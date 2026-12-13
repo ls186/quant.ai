@@ -1635,7 +1635,6 @@ export async function createTradingAgent(intervalMinutes: number = 5, marketData
     getDecisionExecutionState()?.scannerEntryRecheck ? tradingTools.scannerPrecheckedOpenTool : tradingTools.openPositionTool,
     tradingTools.placeRestingLimitOrderTool,
     tradingTools.cancelRestingLimitOrderTool,
-    tradingTools.cancelOrderTool,
     tradingTools.getAccountBalanceTool,
     tradingTools.getPositionsTool,
     tradingTools.getOpenOrdersTool,

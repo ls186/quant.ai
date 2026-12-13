@@ -1,4 +1,5 @@
 import { observedFundingRate } from "../services/fundingRateHistory";
+import { decisionOwnerLabel } from "../quant/quantPositionOwnership";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import {buildScannerDecisionAudit} from "../scanner/utils/scannerDecisionAudit";
 import { getDecisionExecutionState, requireDecisionExecutionState, withDecisionExecutionContext } from '../utils/decisionExecutionContext';
@@ -2059,7 +2060,7 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
     const refreshedPositions = await exchangeClient.getPositions();
     positions = await getPositions(refreshedPositions);
     const ledger = await dbClient.execute(`SELECT position_uid, symbol, side, quantity, leverage,
-      entry_price, opened_at, risk_profile, time_horizon, unrealized_pnl
+      entry_price, opened_at, risk_profile, time_horizon, unrealized_pnl, source, opened_strategy, intent_note, stop_loss, entry_order_id
       FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0`);
     const inventory = refreshedPositions.map((p: any) => ({...p, contract:p.contract || p.symbol}));
     const inventoryDifferences = await decisionInventoryDifferences(inventory, ledger.rows as LogicalPositionRow[],
@@ -2069,6 +2070,8 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
       .map(view => ({
         symbol: view.exchangePosition.contract || view.symbol,
         positionUid: view.positionUid ?? null,
+        ownerLabel: decisionOwnerLabel(view.localRow),
+        stop_loss: (view.localRow as any)?.stop_loss,
         side: view.side,
         quantity: inventoryDifferences.some(item => item.symbol === view.symbol && item.side === view.side) ? undefined : view.quantity,
         ledgerQuantity: view.localRow?.quantity,
