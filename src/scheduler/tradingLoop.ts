@@ -3216,7 +3216,8 @@ export async function startTradingLoop(options?: {
   });
   tradingLoopScheduler.start({ runImmediately: options?.runImmediately !== false, initialDelayMs: options?.initialDelayMs });
   portfolioScanner = createSerialTaskScheduler({
-    name: "portfolio-signal-scan", intervalMs: 60000,
+    // Start shortly after each candle closes. A fixed sleep after REST work drifts toward stale candles.
+    name: "portfolio-signal-scan", intervalMs: 60000, alignOffsetMs: 3000,
     task: async () => {
       const current = () => generation === tradingLifecycleGeneration;
       if (!current() || !(await isTradingLoopsEnabled()) || await getOperationMode() !== "trading_loop") return;
@@ -3243,7 +3244,7 @@ export async function startTradingLoop(options?: {
     },
     onError: () => logger.warn("组合行情扫描失败，等待下一轮"),
   });
-  portfolioScanner.start({runImmediately:true,initialDelayMs:5000});
+  portfolioScanner.start();
   logger.info(`交易循环已调度，间隔: ${interval} 分钟`);
   await startSignalMonitor({ isCurrent });
 }

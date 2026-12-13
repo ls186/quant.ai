@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createSerialTaskScheduler } from "../../src/utils/serialScheduler";
 import { createDecisionDispatchRoutes } from "../../src/api/decisionDispatchRoutes";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
@@ -178,6 +179,27 @@ try {
 		);
 	assert.notEqual(event("1"), event("2"));
 	assert.equal(event("1"), event("1"));
+	// Simulate an overrun across the next close. Resume on the following aligned tick.
+	const wallTime = Date.now;
+	let simulated = now + 59000;
+	const timer = createSerialTaskScheduler({
+		name:"test-aligned-scan", intervalMs:60000, alignOffsetMs:3000,
+		task:()=>{ simulated += 70000; },
+	});
+	try {
+		Date.now = () => simulated;
+		timer.start();
+		assert.equal(Date.parse(timer.getStatus().nextRunAt!), now + 63000);
+		await timer.trigger();
+		assert.equal(Date.parse(timer.getStatus().nextRunAt!), now + 183000);
+		simulated = now + 183000;
+		timer.start();
+		assert.equal(Date.parse(timer.getStatus().nextRunAt!), now + 243000);
+	} finally {
+		timer.stop();
+		Date.now = wallTime;
+	}
+	assert.equal(timer.getStatus().nextRunAt, null);
 	const bars = Array.from({length:11}, (_,i)=>({
 		t:now-(10-i)*60000,c:i>=5 ? 105 : 100,v:i>=5 ? 8 : 1,
 	}));
