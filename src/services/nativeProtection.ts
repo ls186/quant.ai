@@ -157,7 +157,7 @@ export function ensureNativeProtection(db: Client, client: IExchangeClient): Pro
   return runNativeProtectionCheck(db,client);
 }
 
-type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number };
+type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number; portfolioId?: string };
 
 /** The opening caller still holds the symbol lock and owns rollback of this confirmed fill. */
 export function ensureOpeningNativeProtection(db: Client, client: IExchangeClient, opening: OpeningProtection) {
@@ -185,7 +185,18 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
   const environment = quantEnvironment().id;
-  if (opening && (!environment.startsWith("okx:testnet:") ||
+  const portfolioOpening = !!opening?.portfolioId && environment.startsWith("binance:testnet:");
+  if (portfolioOpening && opening) {
+    const { portfolioApproval } = await import("../portfolio/admission");
+    const approval = portfolioApproval.getStore();
+    if (!approval || approval.id !== opening.portfolioId || approval.symbol + "_USDT" !== opening.contract ||
+        approval.side !== opening.side || approval.stop !== opening.stopPrice || opening.quantity > approval.quantity ||
+        !(await db.execute({
+          sql: "SELECT 1 FROM account_risk_reservations WHERE id=? AND environment=? AND symbol=? AND side=? AND owner='ai' AND status='sending' AND quantity>=?",
+          args: [approval.id, environment, approval.symbol, approval.side, opening.quantity],
+        })).rows.length) throw Error("unverified_portfolio_opening");
+  }
+  if (opening && (!(portfolioOpening || (!opening.portfolioId && environment.startsWith("okx:testnet:"))) ||
       ![opening.quantity, opening.stopPrice].every(value => Number.isFinite(value) && value > 0)))
     throw new Error("验证单提前安装止损缺少可核验的环境、数量或价格");
   const assertEnvironment = (state: any) => {
@@ -396,7 +407,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           // An interrupted POST can already be live. Never repeat it or adopt a different ID.
           const env = quantEnvironment();
           if (env.exchange !== "binance" || env.network !== "testnet" ||
-              !checkedRows.some(r => r.opened_strategy === "portfolio") ||
+              !(portfolioOpening || checkedRows.some(r => r.opened_strategy === "portfolio")) ||
               !client.getProtectiveStopByClientId) throw error;
           for (const delay of [0, 350]) {
             if (delay) await new Promise(resolve => setTimeout(resolve, delay));

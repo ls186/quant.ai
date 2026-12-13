@@ -118,9 +118,12 @@ const client = Object.assign(createExchangeClient(), {
 			left: 0,
 			fill_price: 100,
 		};
+		return emergency ? order : { ...order, submissionReceipt: { ...order } };
+	},
+	getOrder: async () => {
+		if (!stopPosts) readsBeforeStop++;
 		return order;
 	},
-	getOrder: async () => order,
 	getOrderByClientId: async () => order,
 	getExecutionFills: async () => [
 		{
@@ -137,6 +140,7 @@ const client = Object.assign(createExchangeClient(), {
 		},
 	],
 } as any);
+let readsBeforeStop = 0, localRowsAtStop = -1;
 let stopPosts = 0,
 	lookups = 0,
 	stopClientId = "";
@@ -149,6 +153,7 @@ Object.assign(client, {
 		key: string,
 	) => {
 		stopPosts++;
+		localRowsAtStop = (await db.execute("SELECT * FROM positions")).rows.length;
 		stopClientId = key;
 		if (!emergency) await post(contract, side, price, key);
 		throw Error("ECONNRESET");
@@ -164,6 +169,7 @@ if (emergency) {
 	const enter = client.placeOrder.bind(client),
 		positions = client.getPositions.bind(client);
 	const fills = client.getExecutionFills.bind(client);
+	const lookup = client.getOrder.bind(client);
 	let exitOrder: any;
 	Object.assign(client, {
 		getPositions: async () => (exitOrder ? [] : positions()),
@@ -182,7 +188,7 @@ if (emergency) {
 				fill_price: 100,
 			});
 		},
-		getOrder: async () => exitOrder ?? order,
+		getOrder: async (id: string, contract: string) => exitOrder ?? lookup(id, contract),
 		getExecutionFills: async (...args: any[]) => {
 			const open = await (fills as any)(...args);
 			return exitOrder
@@ -232,6 +238,8 @@ const result = await dispatchContext.run(
 		}),
 );
 assert.equal(stopPosts, 1, JSON.stringify(result));
+assert.equal(localRowsAtStop, 0, "native stop must precede position accounting");
+assert.equal(readsBeforeStop, emergency ? 1 : 0, "only bare ACK needs a read before protection");
 assert(lookups >= 2);
 if (emergency) {
 	assert.equal(submitted, 2, JSON.stringify(result));

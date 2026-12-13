@@ -99,7 +99,7 @@ import {
 } from "../../config/marketGateProfile";
 import { getQuantoMultiplier } from "../../utils/contractUtils";
 import { writeRejectionAudit } from "../../utils/auditUtils";
-import { confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules } from "../../utils/orderUtils";
+import { confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
 import { getReentryCooldownMinutes } from "../../utils/reentryCooldown";
 import { getExchangePositionSide } from "../../utils/logicalPositionMonitorUtils";
 import { clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
@@ -3798,14 +3798,24 @@ export const openPositionTool = createTool({
       if (!order.id) throw new Error("订单未返回 ID，成交状态待核对");
       if(sizingAudit) sizingAudit.orderId=String(order.id);
       await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "pending", orderId: String(order.id) });
-      //  等待并验证订单状态（带重试）
-      // 增加等待时间，确保 Gate.io API 更新持仓信息；被动 Maker(GTX) 由 confirmQuantOrder 自行轮询等待与超时撤单
-      await new Promise(resolve => setTimeout(resolve, openOrderExecution.executionType === "passive_maker" ? 500 : 2000));
+      // Binance portfolio IOC requests RESULT. Use a bound terminal fill immediately;
+      // a bare ACK or incomplete receipt goes straight to the read-only confirmation loop.
+      const portfolioIoc = approval && exchange === "binance" && quantEnvironment().network === "testnet" &&
+        orderRequest.tif === "ioc" && !quantOrderIntentId ? approval : undefined;
+      const receipt = portfolioIoc ? (order as { submissionReceipt?: any }).submissionReceipt : undefined;
+      const immediate = receipt && receipt.id === order.id && receipt.clientOrderId === portfolioIoc?.id &&
+        receipt.contract === contract && receipt.positionSide === side && receipt.orderType === "limit" &&
+        !receipt.reduceOnly && !receipt.closePosition && Number(receipt.size) === size &&
+        Number(receipt.price) === orderRequest.price && Number(receipt.filled) > 0 &&
+        Number(receipt.filled) <= Math.abs(size) && Number.isFinite(Number(receipt.fill_price)) &&
+        Number(receipt.fill_price) > 0 ? parseFilledOrder(receipt) : undefined;
+      if (!portfolioIoc)
+        await new Promise(resolve => setTimeout(resolve, openOrderExecution.executionType === "passive_maker" ? 500 : 2000));
       
       const confirmedOpen = quantOrderIntentId
         ? await confirmQuantOrder(dbClient, client, quantOrderIntentId, currentPrice,
             openOrderExecution.executionType === "passive_maker" ? { waitTtlMs: openOrderExecution.ttlMs } : undefined)
-        : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
+        : immediate?.isTerminal ? immediate : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
       openOrderUncertain = false;
       entryTiming?.begin('fill_accounting');
       const finalOrderStatus = confirmedOpen.status;
@@ -3815,6 +3825,18 @@ export const openPositionTool = createTool({
       if (actualFillSize <= 0) {
         if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "unfilled", String(order.id));
         return { success: false, message: `开仓失败：订单未成交（订单ID: ${order.id}）` };
+      }
+      // Cover the actual fill before fees, indicators, local accounting and notifications.
+      // The normal post-accounting maintenance and portfolio reconciliation still verify it.
+      if (portfolioIoc) {
+        try {
+          await ensureOpeningNativeProtection(dbClient, client, {
+            contract, side, quantity: actualFillSize, stopPrice: portfolioIoc.stop, portfolioId: portfolioIoc.id,
+          });
+        } catch (error) {
+          await latchAccountHalt(dbClient, `native_stop_failed:${symbol}`, true);
+          logger.error("组合成交提前保护未确认，继续记账并核对持仓", error);
+        }
       }
       if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "accounting", String(order.id));
       if (actualFillSize > 0 && !openPositionActionIntentFilled) {
