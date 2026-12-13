@@ -182,6 +182,15 @@ try {
         await page.locator(`.main-tab-btn[data-tab="tab-${tab}"]`).click();
         await page.locator(`#tab-${tab}.active`).waitFor();
         if (tab === 'portfolio') {
+            await page.setViewportSize({width:390,height:844});
+            await page.evaluate(()=>window.scrollTo(0,0));
+            await page.waitForFunction(()=> {
+                const chart=document.getElementById('trade-kline-chart').getBoundingClientRect();
+                const positions=document.querySelector('.portfolio-positions-section').getBoundingClientRect();
+                return positions.top < chart.top && chart.top < innerHeight - 150 &&
+                    chart.top < document.querySelector('.portfolio-summary').getBoundingClientRect().top;
+            });
+            await page.setViewportSize({width:1440,height:980});
             await page.click('#portfolio-open-monitor');
             await page.waitForSelector('#pm-rows tr:nth-child(2)');
             assert.equal(await text('#pm-gap'),'1808 ms');
@@ -268,6 +277,33 @@ try {
     assert.equal(await text('#language-test button'), 'Save and apply');
     await page.locator('#language-test button').evaluate(el => el.click());
     assert.equal(await page.locator('#language-test').getAttribute('data-clicked'), 'yes');
+
+    // Mock only. Read-only views must never send an apply request, even on a synthetic click.
+    let applications = 0;
+    await page.route('**/api/config/capital-scaling/**', route => {
+        if (route.request().method() === 'POST') {
+            applications++;
+            return route.fulfill({status:405,body:''});
+        }
+        return route.fulfill({json:{success:true,plan:{
+            targetCapitalUsdt:500,liveEquityUsdt:500,changedCount:1,canApply:true,changes:[]
+        }}});
+    });
+    await page.evaluate(()=>window.CapitalScaling.refresh());
+    const confirmation = page.locator('#cs-confirm-check'), apply = page.locator('#cs-apply-btn');
+    assert(await confirmation.isDisabled());
+    await apply.dispatchEvent('click');
+    assert.equal(applications,0);
+    await page.evaluate(()=>document.querySelector('#cfg-edit').click());
+    await confirmation.evaluate(el=>el.click());
+    assert(await apply.isEnabled());
+    await apply.evaluate(el=>el.click());
+    await page.waitForFunction(()=>document.querySelector('#cs-action-status').classList.contains('is-error'));
+    assert.equal(applications,1);
+    assert.doesNotMatch(await text('#cs-action-status'), /Unexpected end|JSON|SyntaxError/);
+    assert(await apply.isDisabled());
+    await page.evaluate(()=>document.querySelector('#cfg-edit').click());
+    assert(await confirmation.isDisabled());
     await page.click('#login-btn');
     await password.waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);

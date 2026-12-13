@@ -1165,6 +1165,27 @@
 
 #portfolio-audit { scroll-margin-top: 140px; }
 #pm-ai .opmode-switch-group { flex-wrap: wrap; }
+#tab-portfolio .portfolio-history-grid {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  grid-template-areas: "ledger" "reconciliation";
+  gap: 18px;
+}
+#tab-portfolio .portfolio-main-grid { grid-template-areas: "positions trades"; }
+@media (max-width: 768px) {
+  #tab-portfolio .portfolio-main-grid { grid-template-areas: "positions" "trades"; }
+  #tab-portfolio .portfolio-history-grid { gap: 12px; }
+  #tab-portfolio .portfolio-positions-section { padding: 10px 12px; }
+  #tab-portfolio .no-positions #position-list { display: none; }
+  #tab-portfolio .portfolio-open-orders-section { margin-top: 8px; padding-top: 8px; }
+  #tab-portfolio .portfolio-open-orders-header { margin-bottom: 0; }
+  #tab-portfolio .portfolio-open-orders-empty { display: none; }
+  #tab-portfolio #open-orders-list:has(.portfolio-open-orders-empty) { display: none; }
+  #tab-portfolio .portfolio-trades-section .panel-header { margin-bottom: 8px; padding-bottom: 6px; }
+  #tab-portfolio .trade-tools-row { gap: 4px; }
+  #tab-portfolio .trade-tools-status { min-height: 18px; }
+  #tab-portfolio .trade-tools-chart-group #trade-chart-indicator { grid-column: 1/-1; }
+}
 #tab-portfolio #portfolio-monitor[hidden] { display: none; }
 #tab-portfolio #portfolio-monitor { display: block; min-width: 0; scroll-margin-top: 140px; }
 #tab-portfolio #portfolio-open-monitor[aria-expanded="true"],

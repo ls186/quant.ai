@@ -431,6 +431,15 @@ class TradingMonitor {
             if (!response.ok) return;
             const features = await response.json();
             this.tokenizedStockModuleEnabled = features.tokenizedStockModule === true;
+            if (features.configReadOnly === true) {
+                this.configLocked = true;
+                document.documentElement.dataset.configLocked = '1';
+                document.querySelectorAll('[data-opmode-set]').forEach(button => { button.disabled = true; });
+                this.isConfigEditable = false;
+                this.setConfigReadOnly(true);
+                const edit = document.getElementById('cfg-edit');
+                if (edit) edit.disabled = true;
+            }
             const tab = document.getElementById('tokenized-equities-tab');
             if (tab) tab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
         } catch (error) {
@@ -1352,7 +1361,8 @@ class TradingMonitor {
         const selection = t => position ? [
             position.symbol, t(String(position.side).toLowerCase() === 'long' ? '多' : '空'),
             Number(position.unrealizedPnl || 0).toFixed(2)
-        ].filter(Boolean).join(' · ') : '';
+        ].filter(Boolean).join(' · ') : positions?.length === 0 ? t('暂无活动持仓') :
+            positions?.length ? t('持仓数 {count}', {count:positions.length}) : '';
         QuantI18n.bind(document.getElementById('position-selection'), selection);
         for (const row of panel.querySelectorAll('[data-pos-key]')) row.classList.toggle('is-selected', row.dataset.posKey === this._selectedPositionKey);
         if (!this.tradeCandleSeries) return;
@@ -5519,6 +5529,7 @@ class TradingMonitor {
         const editBtn = document.getElementById('cfg-edit');
         if (editBtn) {
             editBtn.onclick = () => {
+                if (this.configLocked) return;
                 if (!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
                 if (this.isConfigEditable) {
                     this.isConfigEditable = false;
@@ -9401,6 +9412,7 @@ class TradingMonitor {
 
     // 中文注释：设置配置表单只读/可编辑状态（禁用或启用所有输入控件）
     setConfigReadOnly(readonly) {
+        if (this.configLocked) readonly = true;
         const panel = document.getElementById('tab-config');
         if (!panel) return;
         this.setTxt('config-edit-mode', readonly ? '只读模式' : '编辑模式');
