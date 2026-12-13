@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createClient as createLibsqlClient, type Client, type TransactionMode } from "@libsql/client";
 import { createLogger } from "../utils/loggerUtils";
 import { acquireDatabaseWrite, databaseWriteKey } from "./writeCoordinator";
@@ -25,8 +28,30 @@ async function waitForLock<T>(operation: string, timeoutMs: number, run: () => P
   }
 }
 
+function ensureLocalDatabaseParentDir(url: string): void {
+  if (!url || !url.startsWith("file:")) return;
+  const raw = url.slice(5);
+  if (!raw || raw === ":memory:" || raw.startsWith(":memory:?")) return;
+  const withoutQuery = raw.split("?", 1)[0];
+  let fsPath: string;
+  if (url.startsWith("file://")) {
+    try {
+      fsPath = fileURLToPath(url.split("?", 1)[0]);
+    } catch {
+      fsPath = withoutQuery;
+    }
+  } else {
+    fsPath = withoutQuery;
+  }
+  const parentDir = path.dirname(path.resolve(fsPath));
+  if (parentDir && !fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
+}
+
 /** Local SQLite operations only. Never retries a business callback, exchange call or transaction body. */
 export function createClient(config: Parameters<typeof createLibsqlClient>[0]): Client {
+  ensureLocalDatabaseParentDir(config.url);
   const client = createLibsqlClient(config);
   if (client.protocol !== "file") return client;
   const writeKey = databaseWriteKey(config.url);

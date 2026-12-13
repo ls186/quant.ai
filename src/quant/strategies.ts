@@ -572,7 +572,7 @@ function evaluateWithRules(symbol: string, raw: any[], trendRaw: any[], config: 
 	};
 	const hourlyLast = hourly.at(-1)!;
 	const pbVolMode = liveTuning?.pullbackVolumeMode ?? "min";
-	const pbVolCheck =
+	const pbVolCheck: Record<string, boolean> =
 		pbVolMode === "off"
 			? {}
 			: pbVolMode === "max"

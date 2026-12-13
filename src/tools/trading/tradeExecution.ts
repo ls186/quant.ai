@@ -5317,7 +5317,14 @@ export async function addPositionTool(params: {
     const rowResult = await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0", args: [params.positionUid] });
     const row = rowResult.rows[0];
     if (!row || row.symbol !== symbol || row.side !== side) throw new Error("加仓目标仓位不存在或方向不符");
-    if (isMultiQuantPosition(row.intent_note) || isQuantManagedPosition(row)) {
+    if (
+      isMultiQuantPosition(row.intent_note) ||
+      isQuantManagedPosition({
+        opened_strategy: row.opened_strategy,
+        intent_note: row.intent_note,
+        source: row.source,
+      })
+    ) {
       return { success: false, reasonCode: "quant_pyramiding_disabled", message: "量化引擎托管仓位使用独立预算与止损止盈，禁止通用加仓" };
     }
     const profile = resolvePositionProfile({ riskProfile: row.risk_profile, timeHorizon: row.time_horizon });

@@ -439,13 +439,12 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
               observedAt: now,
               currentPrice,
               intentNote: logicalPosition.localRow?.intent_note,
-              confirmationMode: "immediate_r_target",
+              confirmationMode: "not_applicable",
               state: {
-                midTerm4hTp1: true,
-                rMultiple: plan4h.rMultiple,
-                triggerPrice: plan4h.triggerPrice,
+                pnlRoiPercent: pnlPercent4h,
                 alreadyClosedPercent: alreadyClosed4h,
                 targetClosedPercent: plan4h.totalClosedPercent,
+                remainingClosePercent: plan4h.closePercent,
               },
             }),
           );

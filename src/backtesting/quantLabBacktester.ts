@@ -714,7 +714,8 @@ function runMidTerm4hSimulation(
       }
 
       // Scheme 10: take 50% profit at +2.0R and move remaining stop to fee-buffered breakeven (+0.15%)
-      if (!pos.partialTaken && pos.stopDist > 0 && config.tpRMultiple > 2.05) {
+      const configuredTpR = config.tpRMultiple ?? 4.0;
+      if (!pos.partialTaken && pos.stopDist > 0 && configuredTpR > 2.05) {
         const tp1Price = isLong ? pos.entryPrice + 2.0 * pos.stopDist : pos.entryPrice - 2.0 * pos.stopDist;
         const hitTp1 = isLong ? bar.h >= tp1Price : bar.l <= tp1Price;
         if (hitTp1) {
