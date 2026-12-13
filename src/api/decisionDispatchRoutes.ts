@@ -27,6 +27,8 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
     try{
       const {epoch,policy,confirmation}=await c.req.json();
       const next=portfolioPolicy.parse(policy);
+      if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !(await loadDispatchConfig(db)).enabled)
+        return c.json({success:false,code:"portfolio_dispatch_required"},400);
       if(typeof epoch!=="string"||next.mode==="execute"&&(!executionAvailable()||
          !(await loadDispatchConfig(db)).enabled||confirmation!=="确认启用组合测试网执行"))
          return c.json({success:false,code:"portfolio_unavailable"},400);

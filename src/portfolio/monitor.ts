@@ -9,6 +9,7 @@ export async function portfolioMonitor(db: Client) {
 	const schema = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>r.name));
 	const latest = schema.has("ai_portfolio_cycles") ? (await db.execute({
 		sql: `SELECT c.id,c.as_of,c.mode,c.status,c.reason,c.model,
+          c.cycle, json_extract(c.snapshot,'$.signalBatch.signals') signals,
           json_extract(c.usage,'$.latencyMs') latency,
           json_extract(c.proposal,'$.preferred') choice,
           json_extract(c.snapshot,'$.candidates') candidates,
@@ -30,6 +31,8 @@ export async function portfolioMonitor(db: Client) {
 		const filled = !!r.uid && Number(r.quantity)>0;
 		return {
 			id:r.id, at:r.as_of, mode:r.mode, model:r.model, latency:r.latency,
+			source:r.signals?"scanner":/^\d+$/.test(String(r.cycle))?"periodic":"review",
+			triggers:JSON.parse(String(r.signals??"[]")).map((s:{symbol:string})=>s.symbol),
 			symbol:quote?.symbol??null,side:quote?.side??null,
 			choice:quote?"select":r.choice==="cash"?"cash":r.choice==="keep"?"keep":null,
 			status:r.status, reason:r.reason, count:candidates.length,
@@ -43,7 +46,7 @@ export async function portfolioMonitor(db: Client) {
 		args:uids,
 	})).rows[0].net : null;
 	return {
-		network, mode:policy.mode, rows, net:pnl, held:latest[0]?.held??null, reserved:latest[0]?.reserved??null,
+		network, mode:policy.mode, trigger:policy.trigger??"periodic", rows, net:pnl, held:latest[0]?.held??null, reserved:latest[0]?.reserved??null,
 		at:latest[0]?.as_of??null, cycles:rows.length, calls:rows.filter(r=>r.model).length,
 		entries:rows.filter(r=>r.filled).length,
 	};

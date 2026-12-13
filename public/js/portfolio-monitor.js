@@ -11,6 +11,7 @@
         month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false
     });
     const modes = { execute:'组合执行', shadow:'影子模式', legacy:'传统模式' };
+    const triggerNames = { hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期' };
     const labels = {
         planning:'评估中', validated:'已校验', reserved:'已预留', sending:'发单中',
         closed:'已平仓', active:'止损生效', portfolio_expired:'已过期', portfolio_shadow:'影子模式',
@@ -41,6 +42,7 @@
         get('sync').textContent = failed ? t('监控刷新失败') : updated ? t('更新于 {time}', {time:clock(updated)}) : t('读取监控中');
         get('sync').classList.toggle('text-yellow',failed);
         get('mode').textContent = data ? [t(data.network==='testnet'?'测试网':'正式网'), t(modes[data.mode] || '未知模式'), data.state && label(data.state)].filter(Boolean).join(' · ') : '';
+        if (data?.mode !== 'legacy' && triggerNames[data?.trigger]) get('mode').textContent += ' · '+t(triggerNames[data.trigger]);
         get('scope').textContent = !data ? '' : data.start && data.end
             ? t('连续测试 {start} 至 {end} · 每 5 秒刷新', {start:clock(data.start),end:clock(data.end)})
             : t('最近 50 轮 · 每 5 秒刷新 · 数据截至 {time}', {time:data.at?clock(data.at):'—'});
@@ -84,6 +86,13 @@
                         new CustomEvent('quant:portfolio-detail',{detail:r.id})
                     ));
                     td.replaceChildren(link);
+                    if (r.source) {
+                        const source = document.createElement('div');
+                        source.className='pm-source';
+                        source.textContent = r.source==='scanner' ? t('扫描触发')+' · '+r.triggers.join(' / ')
+                            : t(r.source==='periodic'?'周期触发':'持仓复核');
+                        td.append(source);
+                    }
                 }
                 td.dataset.label = get('scroll').querySelectorAll('th')[i].textContent;
                 if (i===1 && r.side) td.className = r.side==='long'?'text-green':'text-red';

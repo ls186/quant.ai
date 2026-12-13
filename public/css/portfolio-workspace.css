@@ -1200,6 +1200,7 @@
 #tab-portfolio #pm-health .stat-val { white-space: normal; overflow-wrap: anywhere; }
 #tab-portfolio .pm-tools { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:16px 0 8px; }
 #pm-scroll { max-height: 360px; overflow: auto; }
+#pm-scroll .pm-source { color: var(--pf-muted); font-size: 12px; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; max-width: 26ch; }
 #pm-scroll .pm-cycle { color: var(--neon-cyan); font: inherit; padding: 0; border: 0; background: none; cursor: pointer; }
 #pm-scroll .pm-cycle:is(:hover,:focus-visible) { text-decoration: underline; }
 #pm-scroll th { position: sticky; top: 0; z-index: 1; background: #101d2c; }

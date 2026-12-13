@@ -1,4 +1,5 @@
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
+import { signalLifetime, type SignalBatch } from "../scanner/portfolioSignals";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { quantCorrelation } from "../quant/correlation";
 import {
@@ -47,6 +48,7 @@ export type Market = {
 	openInterest: number | null;
 };
 export type SnapshotInput = {
+	signalBatch?: SignalBatch;
 	environment: string;
 	epoch: string;
 	cycle: string;
@@ -371,12 +373,14 @@ export async function buildPortfolioSnapshot(
 	});
 	const base = {
 		version: 1 as const,
+		...(raw.signalBatch ? {signalBatch: structuredClone(raw.signalBatch)} : {}),
 		exitPermission: raw.exitPermission ? { ...raw.exitPermission } : null,
 		environment,
 		epoch,
 		cycle,
 		asOf,
-		expiresAt: asOf + policy.ttlSeconds * 1000,
+		expiresAt: Math.min(asOf + policy.ttlSeconds * 1000,
+			raw.signalBatch ? raw.signalBatch.closedAt + signalLifetime : Infinity),
 		policy,
 		policyHash: digest(policy),
 		account,

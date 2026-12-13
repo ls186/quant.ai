@@ -2873,6 +2873,7 @@ export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: 
         if(reminder)return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式不消费扫描器入场凭据"};
         const interval=tradingIntervalMs(await getRuntimeString("TRADING_INTERVAL_MINUTES",String(DEFAULT_TRADING_INTERVAL_MINUTES)));
         const review=opts?.triggerInfo?.details==="funding_rate_critical"?"funding":opts?.triggerInfo||opts?.focusSymbols?"alert":undefined;
+        if(!review&&policy.trigger==="event")return {started:false,completed:false,reasonCode:"periodic_disabled",message:"仅响应扫描事件"};
         const cycle=String(Math.floor(Date.now()/interval));
         const focusSymbols=opts?.focusSymbols??(opts?.triggerInfo?[opts.triggerInfo.symbol]:[]);
         const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols};
@@ -3214,6 +3215,35 @@ export async function startTradingLoop(options?: {
     },
   });
   tradingLoopScheduler.start({ runImmediately: options?.runImmediately !== false, initialDelayMs: options?.initialDelayMs });
+  portfolioScanner = createSerialTaskScheduler({
+    name: "portfolio-signal-scan", intervalMs: 60000,
+    task: async () => {
+      const current = () => generation === tradingLifecycleGeneration;
+      if (!current() || !(await isTradingLoopsEnabled()) || await getOperationMode() !== "trading_loop") return;
+      const {policy,epoch}=await portfolioConfiguration(dbClient);
+      if (policy.mode==="legacy" || !policy.trigger || policy.trigger==="periodic") return;
+      const {loadDispatchConfig,portfolioScanReady}=await import("../services/decisionDispatch");
+      const config=await loadDispatchConfig(dbClient);
+      const dueSoon = () => {
+        const state=tradingLoopScheduler?.getStatus();
+        return policy.trigger==="hybrid" && (!state || state.running ||
+          // Leave at most two minutes of cooldown inside the three-minute periodic queue TTL.
+          Date.parse(state.nextRunAt || "")-Date.now()<Math.max(1,config.minIntervalMinutes-2)*60000);
+      };
+      const environment=quantEnvironment().id;
+      if(dueSoon() || !await portfolioScanReady(dbClient,environment,config))return;
+      const {scanPortfolioSignals}=await import("../scanner/portfolioSignals");
+      const signalBatch=await scanPortfolioSignals(createExchangeClient(),await getSymbols());
+      if(!signalBatch || !current() || dueSoon() || environment!==quantEnvironment().id ||
+        (await portfolioConfiguration(dbClient)).epoch!==epoch || await getOperationMode()!=="trading_loop")return;
+      const {dispatchDecision}=await import("./unifiedDecisionScheduler");
+      const options={dispatchKind:"portfolio",epoch,cycle:"event-"+signalBatch.closedAt,signalBatch};
+      if(!current())return;
+      await dispatchDecision(options,"scanner",async()=>{throw Error("dispatch_required");});
+    },
+    onError: () => logger.warn("组合行情扫描失败，等待下一轮"),
+  });
+  portfolioScanner.start({runImmediately:true,initialDelayMs:5000});
   logger.info(`交易循环已调度，间隔: ${interval} 分钟`);
   await startSignalMonitor({ isCurrent });
 }
@@ -3757,6 +3787,7 @@ async function checkAndTriggerSignals() {
 
 // 交易循环任务句柄
 let tradingLoopScheduler: SerialTaskScheduler | null = null;
+let portfolioScanner: SerialTaskScheduler | null = null;
 let tradingLifecycleGeneration = 0;
 
 /** 获取交易循环运行状态 */
@@ -3775,6 +3806,8 @@ export function getTradingLoopRuntimeStatus() {
 /** 停止交易循环（优雅关闭） */
 export function stopTradingLoop() {
   tradingLifecycleGeneration++;
+  portfolioScanner?.stop();
+  portfolioScanner=null;
   try {
     if (tradingLoopScheduler) {
       tradingLoopScheduler.stop();

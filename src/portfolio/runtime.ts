@@ -1,4 +1,5 @@
 import type { Client } from "@libsql/client";
+import { signalBatch, freshSignals, type SignalBatch } from "../scanner/portfolioSignals";
 import { completePortfolio } from "./completion";
 import {
 	dispatchExecutionGuard,
@@ -131,11 +132,22 @@ export async function runPortfolio(
 		cycle: string;
 		review?: string;
 		focusSymbols?: string[];
+		signalBatch?: SignalBatch;
 	},
 ): Promise<DispatchOutcome> {
 	const { policy, epoch } = await configuration(db);
 	const environment = quantEnvironment().id;
 	const readOnly = !!options.review;
+	const batch = options.signalBatch && signalBatch.parse(options.signalBatch);
+	if (batch) {
+		const job = dispatchContext.getStore()?.job;
+		if (readOnly || !["event","hybrid"].includes(policy.trigger ?? "") ||
+			job?.sources.length !== 1 || job.sources[0] !== "scanner" || job.symbol !== "ALL" ||
+			options.cycle !== "event-" + batch.closedAt || !freshSignals(batch, Date.now()))
+			throw Error("invalid_portfolio_event");
+	} else if (!readOnly && policy.trigger === "event") {
+		throw Error("periodic_disabled");
+	}
 	if (policy.mode === "execute" && !readOnly && !dispatchContext.getStore())
 		return {
 			started: false,
@@ -151,6 +163,7 @@ export async function runPortfolio(
 			)
 		).rows[0]?.value;
 		if (
+			(batch && !freshSignals(batch,Date.now())) ||
 			mode !== "trading_loop" ||
 			epoch !== options.epoch ||
 			epoch !== active.epoch ||
@@ -167,15 +180,16 @@ export async function runPortfolio(
 	const { getLatestLiveAccountRisk } = await import(
 		"../scheduler/riskCoordinator"
 	);
+	const allowed = readOnly ? (options.focusSymbols ?? []) : await getPortfolioSymbols();
+	if (batch?.signals.some(item=>!allowed.includes(item.symbol))) throw Error("portfolio_scope");
 	const s = await capturePortfolio({
 		db,
 		client: createExchangeClient(),
 		policy: readOnly ? { ...policy, mode: "shadow" } : policy,
 		epoch,
 		cycle: options.cycle,
-		allowed: readOnly
-			? (options.focusSymbols ?? [])
-			: await getPortfolioSymbols(),
+		allowed,
+		signalBatch: batch,
 		risk: getLatestLiveAccountRisk,
 		eventRisk: async () => {
 			const r = await evaluateCurrentEventRisk("open", { client: db });

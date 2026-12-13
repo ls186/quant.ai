@@ -283,6 +283,7 @@ export async function capturePortfolio(input: {
 	epoch: string;
 	policy: Policy;
 	cycle: string;
+	signalBatch?: import("../scanner/portfolioSignals").SignalBatch;
 	allowed: string[];
 	risk: () => LiveAccountRisk | null;
 	eventRisk: () => Promise<{ blocked: boolean; reasons: string[] }>;
@@ -367,6 +368,7 @@ export async function capturePortfolio(input: {
 			epoch,
 			policy,
 			cycle,
+			signalBatch: input.signalBatch,
 			allowed,
 			holdings,
 			orders,

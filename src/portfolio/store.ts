@@ -189,6 +189,8 @@ export async function history(db: Client, environment: string, limit = 20, cycle
 			return {
 				id: row.id,
 				asOf: row.as_of,
+				signalBatch: s.signalBatch,
+				source: s.signalBatch ? "scanner" : /^\d+$/.test(s.cycle) ? "periodic" : "review",
 				status: row.status,
 				mode: row.mode,
 				model: row.model,

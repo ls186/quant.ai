@@ -200,7 +200,7 @@
         const { mode, tradingLoopsEnabled, parallelQuota } = operationModeState;
         const isAiLoop = mode === 'trading_loop';
         const noteText = t => [
-            t('信号扫描按事件筛选机会，可按配置调用 AI。AI 循环按周期评估，两种主模式互斥。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。'),
+            t('扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。'),
             parallelQuota && t('AI 上限 {slots} 仓、{leverage} 倍，全局上限 {max} 仓。', {
                 slots: parallelQuota.aiMaxPositions, leverage: parallelQuota.aiMaxLeverage,
                 max: parallelQuota.globalMaxPositions

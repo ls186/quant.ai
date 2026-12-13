@@ -35,7 +35,7 @@ try {
             assert.equal(request.headers().authorization, 'Bearer mock-session');
             return route.fulfill({json:{success:true, mode:'execute',network:'testnet',cycles:2,calls:2,entries:1,
                 held:0,reserved:0,net:0.00874866,at:Date.now(),rows:[
-                    {id:'b'.repeat(64),at:Date.now(),status:'reviewed',choice:'cash'},
+                    {id:'b'.repeat(64),at:Date.now(),status:'reviewed',choice:'cash',source:'scanner',triggers:['SOL','ETH']},
                     {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
                 ]}});
         }
@@ -194,6 +194,10 @@ try {
             await page.click('#portfolio-open-monitor');
             await page.waitForSelector('#pm-rows tr:nth-child(2)');
             assert.equal(await text('#pm-gap'),'1808 ms');
+            assert.match(await text('#pm-rows'), /Scanner event · SOL \/ ETH/);
+            await page.setViewportSize({width:390,height:844});
+            assert(await page.locator('#pm-rows .pm-source').filter({hasText:'Scanner event'}).isVisible());
+            await page.setViewportSize({width:1440,height:980});
             assert.equal(await text('#pm-net'),'+0.00874866');
             await page.click('#pm-rows .pm-cycle');
             await page.waitForSelector('#tab-ai-logs.active #portfolio-history > details[open]');
@@ -218,6 +222,9 @@ try {
     await page.evaluate(()=>document.querySelector('#portfolio-panel').open=true);
     await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='shadow');
     assert.equal(await page.inputValue('#portfolio-riskPercent'),'0.2');
+    assert.equal(await page.inputValue('#portfolio-trigger'),'periodic');
+    assert(await page.locator('#portfolio-trigger').isDisabled());
+    assert.equal(await page.locator('#portfolio-trigger option').count(),3);
     assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);
     assert.equal(await text('#portfolio-feedback'),'Portfolio settings loaded');
     await page.setViewportSize({width:390,height:844});

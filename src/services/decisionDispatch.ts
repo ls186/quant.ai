@@ -80,6 +80,16 @@ export async function scannerAlertDispatchReady(db: Pick<Client,'execute'>, envi
   return !last || now-last.at>=config.minIntervalMinutes*60_000;
 }
 export class ScannerEntryReminderChanged extends Error {}
+export class PortfolioEventSuppressed extends Error {}
+
+// Check before spending exchange requests, then recheck in the enqueue transaction.
+export async function portfolioScanReady(db:Pick<Client,'execute'>, environment:string, config:DispatchConfig, now=Date.now()){
+  if(!config.enabled)return false;
+  const last=await read<{at:number}>(db,'decision-last:'+environment+':ALL');
+  if(last&&now-last.at<config.minIntervalMinutes*60000)return false;
+  const recent=await read<{at:number}>(db,'portfolio-event-last:'+environment);
+  return !recent||now-recent.at>=300000;
+}
 
 export async function enqueueDispatch(db:Client,input:{source:DispatchSource;symbol:string;options:any;environment:string;
   reminder?:ScannerEntryReminderSnapshot},now=Date.now()){
@@ -88,6 +98,20 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     const event=hash([input.environment,dispatchEventKey(input.source,input.symbol,input.options,now)]), seen=await read<{id:string}>(tx,EVENT+event);
     if(seen){const job=await read<DispatchJob>(tx,JOB+seen.id);if(job){await tx.commit();return {job,duplicate:true};}}
     const jobs=await activeDispatchJobs(tx),candidateId=input.options?.triggerInfo?.positionCycleCandidateId;
+    let signalExpiry: number | undefined;
+    if(input.options?.dispatchKind==='portfolio'&&input.options.signalBatch){
+      const {freshSignals,signalBatch,signalLifetime}=await import('../scanner/portfolioSignals');
+      const batch=signalBatch.parse(input.options.signalBatch);
+      signalExpiry=batch.closedAt+signalLifetime;
+      const config=await loadDispatchConfig(tx);
+      const key='portfolio-event-last:'+input.environment;
+      if(input.source!=='scanner'||input.symbol!=='ALL'||
+        !freshSignals(batch,now)||input.options.cycle!=='event-'+batch.closedAt||
+        jobs.some(j=>j.environment===input.environment&&j.symbol==='ALL'&&j.expiresAt>now)||
+        !(await portfolioScanReady(tx,input.environment,config,now)))throw new PortfolioEventSuppressed();
+      await tx.execute(statement(key,{at:now}));
+      input.options={...input.options,signalBatch:batch};
+    }
     const pending=jobs.filter(j=>j.status==='pending'&&j.expiresAt>now&&j.symbol===input.symbol&&j.environment===input.environment&&
       (j.options.dispatchKind||'main')===(input.options?.dispatchKind||'main')&&
       (input.options?.dispatchKind!=="portfolio"||(j.options.epoch===input.options.epoch&&j.options.cycle===input.options.cycle))&&
@@ -108,12 +132,14 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     const job:DispatchJob=pending||{id:randomUUID(),symbol:input.symbol,candidateId,options:input.options,sources:[],events:[],
       status:'pending',createdAt:now,expiresAt:Number.isSafeInteger(alertExpiry)?Math.min(now+180_000,alertExpiry):now+180_000,
       updatedAt:now,environment:input.environment};
+    if(signalExpiry)job.expiresAt=Math.min(job.expiresAt,signalExpiry);
     const previousTriggers=job.options.dispatchTriggers||[];
     if(pending&&(candidateId||job.sources.every(s=>s==='gap')||(input.source==='scanner'&&!job.candidateId))){job.options=input.options;job.candidateId=candidateId;}
     if(!job.sources.includes(input.source))job.sources.push(input.source);
     job.events.push(event);job.updatedAt=now;
     // Preserve each trigger as data, not additional instructions or trade authorization.
-    job.options={...job.options,dispatchTriggers:[...previousTriggers,{source:input.source,details:input.options?.triggerInfo?.details||'定期补漏'}].slice(-12)};
+    const details=input.options?.triggerInfo?.details||(signalExpiry?'portfolio_scan':input.source==='periodic'?'periodic':'定期补漏');
+    job.options={...job.options,dispatchTriggers:[...previousTriggers,{source:input.source,details}].slice(-12)};
     await tx.execute(statement(JOB+job.id,job));await tx.execute(statement(EVENT+event,{id:job.id,at:now}));await tx.commit();return {job,duplicate:false};
   }catch(e){await tx.rollback();throw e;}finally{tx.close();}
 }

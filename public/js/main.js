@@ -3605,6 +3605,7 @@ class TradingMonitor {
             return `<article class="decision-history-card is-neutral" data-index="${index}" tabindex="0" role="button">
                 <div class="decision-history-main">
                     <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
+                    ${p.triggerSymbols ? `<span class="decision-chip">${esc(t('扫描触发'))} · ${esc(p.triggerSymbols)}</span>` : ''}
                     <span class="decision-chip" translate="no">${esc(p.mode)} · ${esc(p.status)}</span></div>
                     <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))} · <span translate="no">${esc(p.reason)}</span></p>
                 </div>

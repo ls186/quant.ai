@@ -20,7 +20,8 @@ import {
 	readRuntimeLlmConfig,
 } from "../../src/agents/llmConfig";
 import { generateText } from "ai";
-import { dispatchEventKey } from "../../src/services/decisionDispatch";
+import { dispatchEventKey, enqueueDispatch, DISPATCH_DEFAULTS, saveDispatchConfig, PortfolioEventSuppressed, portfolioScanReady } from "../../src/services/decisionDispatch";
+import { scanPortfolioSignals, freshSignals } from "../../src/scanner/portfolioSignals";
 import { quantEnvironment } from "../../src/quant/environment";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -79,12 +80,13 @@ try {
 		getOpenInterest: async () => ({ openInterest: 50 }),
 		getFundingRate: async () => ({ r: 0 }),
 	};
-	const capture = (cycle: string) =>
+	const capture = (cycle: string, signalBatch?: import("../../src/scanner/portfolioSignals").SignalBatch) =>
 		capturePortfolio({
 			db,
 			client: client as any,
 			...config,
 			cycle,
+			signalBatch,
 			allowed: ["ETH", "SOL", "BTC"],
 			now: () => now,
 			eventRisk: async () => ({ blocked: false, reasons: [] }),
@@ -176,6 +178,36 @@ try {
 		);
 	assert.notEqual(event("1"), event("2"));
 	assert.equal(event("1"), event("1"));
+	const bars = Array.from({length:11}, (_,i)=>({
+		t:now-(10-i)*60000,c:i>=5 ? 105 : 100,v:i>=5 ? 8 : 1,
+	}));
+	const scan = await scanPortfolioSignals({getFuturesCandles: async()=>bars},["SOL","SOL","ETH"],now+5000);
+	assert(scan && scan.signals.length===2 && scan.closedAt===now);
+	assert(!freshSignals(scan,now+90000));
+	assert(!freshSignals(scan,now-1));
+	assert.equal(await scanPortfolioSignals({getFuturesCandles: async()=>bars.slice(1)},["SOL"],now),undefined);
+	assert.equal(await scanPortfolioSignals({getFuturesCandles: async()=>bars.map(b=>({...b,c:100}))},["ETH"],now),undefined);
+	const eventInput = {source:"scanner" as const,symbol:"ALL",environment:quantEnvironment().id,
+		options:{epoch:config.epoch,cycle:"event-"+now,dispatchKind:"portfolio",signalBatch:scan}};
+	await assert.rejects(enqueueDispatch(db,eventInput,now),PortfolioEventSuppressed);
+	await saveDispatchConfig(db,{...DISPATCH_DEFAULTS,enabled:true});
+	await assert.rejects(enqueueDispatch(db,eventInput,now+90000),PortfolioEventSuppressed);
+	const firstEvent=await enqueueDispatch(db,eventInput,now);
+	assert.equal(firstEvent.duplicate,false);
+	assert.equal(firstEvent.job.expiresAt,now+90000);
+	assert.equal(firstEvent.job.options.dispatchTriggers[0].details,"portfolio_scan");
+	const timing = {...DISPATCH_DEFAULTS, enabled:true};
+	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+299999),false);
+	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+300000),true);
+	await db.execute({sql:"INSERT INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
+		args:["decision-last:"+eventInput.environment+":ALL",JSON.stringify({at:now})]});
+	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+599999),false);
+	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+600000),true);
+	await assert.rejects(enqueueDispatch(db,{...eventInput,source:"periodic",environment:"different"},now),PortfolioEventSuppressed);
+	assert.equal((await enqueueDispatch(db,eventInput,now+1)).duplicate,true);
+	const second={...eventInput,options:{...eventInput.options,cycle:"event-"+(now+60000),signalBatch:{...scan,closedAt:now+60000}}};
+	await assert.rejects(enqueueDispatch(db,second,now+60000),PortfolioEventSuppressed);
+	await saveDispatchConfig(db,DISPATCH_DEFAULTS);
 	const app = createDecisionDispatchRoutes(
 		(c) =>
 			c.req.header("authorization") === "fixture"
@@ -221,6 +253,28 @@ try {
 	const data = (await response.json()) as any;
 	assert.equal(data.cycles.length, 3);
 	assert.equal(data.policy.mode, "shadow");
+	const triggered = await capture(eventInput.options.cycle, scan);
+	assert.deepEqual(triggered.signalBatch, scan);
+	const older = await capture("event-"+(now-60000),{...scan,closedAt:now-60000});
+	assert.equal(older.expiresAt, now+30000);
+	assert.equal(triggered.candidates.length, 3);
+	const evaluation = await evaluatePortfolio(db, triggered, {
+		...deps,
+		complete: async prompt => {
+			assert(prompt.includes('"signalBatch"') && prompt.includes('"volumeRatio"'));
+			return { text: JSON.stringify(baseline(triggered)), model: "scanner-model", usage: {} };
+		},
+	});
+	assert.equal(evaluation.reasonCode, "portfolio_shadow");
+	const scanStats = await (await app.request("/portfolio/monitor", { headers })).json() as any;
+	const row = scanStats.rows.find((r:any) => r.source === "scanner");
+	assert.deepEqual(row.triggers, scan.signals.map(s => s.symbol));
+	const searchable = await db.execute({
+		sql: "SELECT * FROM " + source.sql + " WHERE market_analysis LIKE ?",
+		args: [...source.args, "%扫描触发 scanner%"],
+	});
+	assert.equal(searchable.rows.length, 1);
+	assert.equal(JSON.parse(String(searchable.rows[0].portfolio)).triggerSymbols, row.triggers.join(" / "));
 	const originalModel = process.env.AI_MODEL_NAME;
 	try {
 		const requests: any[] = [];
@@ -369,6 +423,7 @@ try {
 			method: "PUT",
 			body: JSON.stringify({ epoch, policy, confirmation }),
 		});
+	assert.equal((await save({ ...data.policy, trigger: "hybrid" })).status, 400);
 	assert.equal((await save({ ...data.policy, leverage: 4 })).status, 400);
 	assert.equal((await save({ ...data.policy, mode: "legacy" })).status, 200);
 	assert.equal((await save(data.policy)).status, 409);
@@ -377,9 +432,6 @@ try {
 	const current = (await configuration(db)).epoch;
 	const phrase = "确认启用组合测试网执行";
 	assert.equal((await save(execute, phrase, current)).status, 400);
-	const { saveDispatchConfig, DISPATCH_DEFAULTS } = await import(
-		"../../src/services/decisionDispatch"
-	);
 	await saveDispatchConfig(db, { ...DISPATCH_DEFAULTS, enabled: true });
 	assert.equal((await save(execute, "", current)).status, 400);
 	assert.equal((await save(execute, phrase, current)).status, 200);

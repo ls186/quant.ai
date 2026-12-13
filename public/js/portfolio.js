@@ -49,6 +49,7 @@
 	function lock() {
 		for (const item of [...Object.values(fields), el("mode"), el("save")])
 			item.disabled = busy || !epoch || readonly();
+		el("trigger").disabled = busy || !epoch || readonly() || el("mode").value === "legacy";
 		el("mode").querySelector('[value="execute"]').disabled =
 			!executionAvailable;
 		el("load").disabled = el("reload").disabled = busy;
@@ -92,6 +93,7 @@
 				),
 			);
 			for (const [label, value] of [
+				["触发证据", c.signalBatch || c.source],
 				["模型计划", c.plan],
 				["规则对照", c.baseline],
 				["组合约束", [c.reason, ...c.blocks].filter(Boolean)],
@@ -133,6 +135,7 @@
 		}
 		const policy = {
 			mode: el("mode").value,
+			trigger: el("trigger").value,
 			...Object.fromEntries(
 				Object.entries(fields).map(([k, f]) => [k, f.valueAsNumber]),
 			),
@@ -158,6 +161,7 @@
 				for (const [key, field] of Object.entries(fields))
 					field.value = data.policy[key];
 				el("mode").value = data.policy.mode;
+				el("trigger").value = data.policy.trigger || "periodic";
 				executionAvailable = data.executionAvailable ?? executionAvailable;
 				bind(el("feedback"), save ? "组合设置已保存" : "已读取组合设置");
 			}
@@ -165,6 +169,7 @@
 			if (cycleId && data.cycles?.[0]?.id === cycleId) el("history").firstElementChild.open = true;
 		} catch (e) {
 			const message =
+				e.message === "portfolio_dispatch_required" ? "请先启用统一调度，再启用扫描事件。" :
 				e.message === "portfolio_version_conflict"
 					? "组合设置已变化，请重新读取"
 					: "组合请求失败，请检查参数及登录状态";
@@ -176,6 +181,7 @@
 			lock();
 		}
 	}
+	el("mode").addEventListener("change",lock);
 	for (const action of ["save", "load", "reload"])
 		el(action).addEventListener("click", () => request(action));
 	el("panel").addEventListener("toggle", () => {

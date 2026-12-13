@@ -1,6 +1,7 @@
 import { createClient } from "../database/runtimeClient";
 import {generateText} from 'ai';
 import {configuration as portfolioConfiguration} from '../portfolio/store';
+import {PortfolioEventSuppressed} from '../services/decisionDispatch';
 import {getOperationMode} from '../system/operationMode';
 async function portfolioActive(){
  return await getOperationMode()==="trading_loop"&&(await portfolioConfiguration(db)).policy.mode!=="legacy";
@@ -90,7 +91,10 @@ async function evaluateGap(job:DispatchJob,positions:any[]):Promise<DispatchOutc
 }
 export async function dispatchDecision(options:any,source:DispatchSource,legacy:()=>Promise<DispatchOutcome>,
   reminder?:ScannerEntryReminderSnapshot):Promise<DispatchOutcome>{
-  const config=await loadDispatchConfig(db);if(!config.enabled&&!reminder)return legacy();
+  const config=await loadDispatchConfig(db);
+  if(options?.dispatchKind==='portfolio'&&options.signalBatch&&!config.enabled)
+    return {started:false,completed:false,reasonCode:'dispatch_required',message:'事件评估需要统一调度'};
+  if(!config.enabled&&!reminder)return legacy();
   if(dispatchContext.getStore())throw new Error('禁止从评估内部递归调度新的评估');
   if(!await isTradingLoopsEnabled())return {started:false,completed:false,reasonCode:'trading_loops_disabled',message:'自动交易总开关关闭'};
   const environment=quantEnvironment().id;
@@ -103,9 +107,11 @@ export async function dispatchDecision(options:any,source:DispatchSource,legacy:
   const symbol=options?.triggerInfo?.symbol||options?.focusSymbols?.[0]||'ALL';
   const queued=await enqueueDispatch(db,{source,symbol,options:options||{},environment,reminder}).catch(error=>{
     if(error instanceof ScannerEntryReminderChanged)return null;
+    if(error instanceof PortfolioEventSuppressed)return 'suppressed' as const;
     throw error;
   });
   if(!queued)return claimLost;
+  if(queued==='suppressed')return {started:false,completed:false,reasonCode:'portfolio_event_suppressed',message:'事件已过期、已有评估或仍在冷却期'};
   const {job,duplicate}=queued;
   startUnifiedDecisionScheduler();
   if(duplicate)return {started:false,completed:false,reasonCode:'dispatch_duplicate',message:`相同事件已记录，任务 ${job.id}`};

@@ -163,7 +163,9 @@ export async function executePortfolio(
 		if (
 			!ctx?.valid ||
 			!ctx.leaseOwner ||
-			!ctx.job.sources.every((x) => x === "periodic") ||
+			ctx.job.sources.length !== 1 ||
+			ctx.job.sources[0] !== (s.signalBatch ? "scanner" : "periodic") ||
+			JSON.stringify(ctx.job.options.signalBatch) !== JSON.stringify(s.signalBatch) ||
 			ctx.job.symbol !== "ALL" ||
 			ctx.job.options.dispatchKind !== "portfolio" ||
 			ctx.job.options.epoch !== s.epoch ||
