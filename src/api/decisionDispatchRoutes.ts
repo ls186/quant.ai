@@ -5,8 +5,14 @@ import {quantEnvironment} from '../quant/environment';
 import {configuration,saveConfiguration,history} from '../portfolio/store';
 import {portfolioPolicy} from '../portfolio/policy';
 import {executionAvailable} from '../portfolio/reservation';
-export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client){
+import {portfolioMonitor} from '../portfolio/monitor';
+export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
+  app.get('/portfolio/monitor',async c=>{
+    c.header('Cache-Control','no-store');
+    try { return c.json({success:true,...await readMonitor(db)}); }
+    catch { return c.json({success:false,code:'portfolio_monitor_unavailable'},503); }
+  });
   app.get('/portfolio',async c=>{
     try{
       const config=await configuration(db);

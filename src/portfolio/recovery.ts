@@ -422,6 +422,9 @@ async function reconcile(
 		fee,
 		price,
 		stopId: stop.id,
+		stopPrice: stop.triggerPrice,
+		protectionGapMs: stop.createdAt && stop.createdAt >= Date.parse(timestamp)
+			? stop.createdAt - Date.parse(timestamp) : null,
 		fillIds: fills.map((f) => f.id),
 	});
 }

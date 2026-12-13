@@ -176,6 +176,15 @@ try {
 		authorization: "fixture",
 		"content-type": "application/json",
 	};
+	assert.equal((await app.request("/portfolio/monitor")).status, 401);
+	const monitor = await app.request("/portfolio/monitor", { headers });
+	assert.equal(monitor.status, 200);
+	assert.equal(monitor.headers.get("cache-control"), "no-store");
+	const stats = (await monitor.json()) as any;
+	assert.equal(stats.cycles, 3);
+	assert.equal(stats.mode, "shadow");
+	assert.equal(stats.entries, 0);
+	assert(!("proposal" in stats.rows[0]) && !("snapshot" in stats.rows[0]));
 	const response = await app.request("/portfolio", { headers });
 	const data = (await response.json()) as any;
 	assert.equal(data.cycles.length, 3);

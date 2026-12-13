@@ -1376,6 +1376,7 @@ async function loadReportDecisionRows(limit: number, horizonBars?: number): Prom
 }
 
 export interface ApiRoutesOptions {
+	portfolioMonitor?: typeof import("../portfolio/monitor").portfolioMonitor;
 	tokenizedStockContractClient?: Partial<IExchangeClient>;
 }
 
@@ -11654,7 +11655,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   }, createOperationalReviewService(dbClient, readOpsSafetySnapshot)));
   app.route('/api/decision-dispatch',createDecisionDispatchRoutes(c=>{
     const auth=requireDashboardAuth(c);return auth.ok?undefined:auth.response;
-  },dbClient));
+  },dbClient,options.portfolioMonitor));
   app.route("/api/quant/events", createQuantEventRoutes(c => {
     const auth = requireDashboardAuth(c); return auth.ok ? undefined : auth.response;
   }));

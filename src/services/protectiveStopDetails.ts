@@ -7,6 +7,7 @@ export interface ProtectiveStopDetails {
   active: boolean;
   side: "long" | "short" | "unknown";
   triggerPrice: number | null;
+  createdAt?: number;
   markPrice: boolean;
   stopMarket: boolean;
   closeAll: boolean;
@@ -38,6 +39,7 @@ export function binanceProtectiveStop(r: any, contract: string, id: string): Pro
     quantity !== null && quantity > 0 && triggeredAt !== null && Number.isSafeInteger(triggeredAt) && triggeredAt > 0
     ? { orderId: exchangeIdentifier(r.actualOrderId), clientOrderId: r.clientAlgoId, quantity, triggeredAt } : undefined;
   return { id, contract, active: isActive, side, triggerPrice: number(r.triggerPrice), markPrice: r.workingType === "MARK_PRICE",
+    ...(Number.isSafeInteger(Number(r.createTime)) && Number(r.createTime)>0 ? {createdAt:Number(r.createTime)} : {}),
     stopMarket: r.algoType === "CONDITIONAL" && r.orderType === "STOP_MARKET" && no(r.priceProtect),
     closeAll: yes(r.closePosition), reduceOnly: yes(r.closePosition) && side !== "unknown",
     expiresAt: expiry === 0 ? null : expiry ?? 0, ...(execution ? {execution} : {}) };

@@ -31,6 +31,14 @@ try {
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });
+        if (url.pathname === '/api/decision-dispatch/portfolio/monitor') {
+            assert.equal(request.headers().authorization, 'Bearer mock-session');
+            return route.fulfill({json:{success:true, mode:'execute',network:'testnet',cycles:2,calls:2,entries:1,
+                held:0,reserved:0,net:0.00874866,at:Date.now(),rows:[
+                    {at:Date.now(),status:'reviewed',choice:'cash'},
+                    {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
+                ]}});
+        }
         if (url.pathname === '/api/decision-dispatch/portfolio') {
             assert.equal(request.headers().authorization,'Bearer mock-session');
             return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles:[]}});
@@ -169,6 +177,23 @@ try {
     for (const tab of ['portfolio', 'scan', 'quant', 'tokenized-equities', 'intelligent-backtest', 'ai-logs', 'diagnostics', 'config']) {
         await page.locator(`.main-tab-btn[data-tab="tab-${tab}"]`).click();
         await page.locator(`#tab-${tab}.active`).waitFor();
+        if (tab === 'portfolio') {
+            await page.click('#portfolio-open-monitor');
+            await page.waitForSelector('#pm-rows tr:nth-child(2)');
+            assert.equal(await text('#pm-gap'),'1808 ms');
+            assert.equal(await text('#pm-net'),'+0.00874866');
+            await page.click('#pm-filter');
+            assert.equal(await page.locator('#pm-rows tr').count(),1);
+            await page.setViewportSize({width:390,height:844});
+            assert(await page.locator('#portfolio-monitor').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+            await page.setViewportSize({width:1440,height:980});
+            await page.click('#pm-plans');
+            await page.waitForSelector('#tab-ai-logs.active #pm-ai-summary');
+            assert.match(await text('#pm-ai-summary'), /Portfolio execution.*Keep cash/);
+            await page.click('#pm-ai-monitor');
+            await page.waitForSelector('#tab-portfolio.active #portfolio-monitor');
+            await page.click('#portfolio-open-monitor');
+        }
         if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
         if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
     }

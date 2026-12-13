@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261213-modules">
+<html lang="zh-CN" data-asset-version="20261213-monitor3">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-i18n">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-monitor3">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261213-capital-scaling-4">
 </head>
@@ -478,6 +478,7 @@
                                     <h1 id="portfolio-title" tabindex="-1" class="panel-title" data-i18n>持仓 / 交易</h1>
                                 </div>
                                 <div class="portfolio-secondary-tools">
+                                    <button id="portfolio-open-monitor" type="button" class="cyber-btn" aria-expanded="false" aria-controls="portfolio-monitor" data-i18n>组合监控</button>
                                     <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
                                     <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
                                 </div>
@@ -513,6 +514,43 @@
                             </div>
                         </section>
 
+                        <section id="portfolio-monitor" class="hud-panel portfolio-summary" hidden aria-labelledby="pm-title">
+                            <div class="panel-header portfolio-summary-header">
+                                <div class="portfolio-title-wrap">
+                                    <h2 class="panel-title" id="pm-title" data-i18n>组合交易监控</h2>
+                                    <span class="portfolio-subtitle" id="pm-mode"></span>
+                                </div>
+                                <div class="portfolio-secondary-tools">
+                                    <span id="pm-sync" role="status" class="portfolio-subtitle"></span>
+                                    <button type="button" class="cyber-btn" id="pm-plans" data-i18n>查看组合计划</button>
+                                    <button type="button" class="cyber-btn" id="pm-refresh" data-i18n>刷新监控</button>
+                                </div>
+                            </div>
+                            <div id="pm-scope" class="portfolio-subtitle"></div>
+                            <div class="portfolio-kpi-grid" id="pm-metrics">
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>决策轮次</span><strong class="stat-val" id="pm-cycles">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>模型调用</span><strong class="stat-val" id="pm-calls">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>开仓成交</span><strong class="stat-val" id="pm-entries">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>已实现净额 (USDT)</span><strong class="stat-val" id="pm-net">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>保护空窗</span><strong class="stat-val" id="pm-gap">—</strong></div>
+                            </div>
+                            <div class="portfolio-health-strip" id="pm-health">
+                                <div class="portfolio-health-item"><span class="stat-label" data-i18n>最近成交</span><strong id="pm-fill" class="stat-val" translate="no">—</strong></div>
+                                <div class="portfolio-health-item"><span class="stat-label" data-i18n>原生止损</span><strong id="pm-stop" class="stat-val">—</strong></div>
+                                <div class="portfolio-health-item"><span class="stat-label" id="pm-count-label" data-i18n>快照持仓 / 预留</span><strong id="pm-held" class="stat-val">—</strong></div>
+                            </div>
+                            <div class="pm-tools">
+                                <span class="cfg-mini-title" data-i18n>决策与执行记录</span>
+                                <button type="button" id="pm-filter" class="cyber-btn" aria-pressed="false" data-i18n>仅成交与异常</button>
+                            </div>
+                            <div class="portfolio-table-scroll" id="pm-scroll">
+                                <table class="cyber-table">
+                                    <thead><tr><th data-i18n>决策时间</th><th data-i18n>组合选择</th><th data-i18n>执行结果</th><th data-i18n>成交量 / 均价</th><th data-i18n>止损价</th><th data-i18n>保护空窗</th><th data-i18n>模型耗时</th></tr></thead>
+                                    <tbody id="pm-rows"></tbody>
+                                </table>
+                            </div>
+                            <p class="portfolio-subtitle" id="pm-note" data-i18n>保护空窗为首次成交至交易所创建止损的时间。止损价为成交时记录，当前状态以持仓与挂单为准。</p>
+                        </section>
                         <div class="portfolio-main-grid">
                             <section class="hud-panel portfolio-positions-section">
                                 <div class="panel-header">
@@ -1844,6 +1882,17 @@
                             <div class="opmode-switch-group" role="group" aria-label="切换主运行模式">
                                 <button type="button" class="cyber-btn opmode-btn" data-opmode-set="market_scanner" disabled>信号扫描模式</button>
                                 <button type="button" class="cyber-btn opmode-btn" data-opmode-set="trading_loop" disabled>AI 交易循环</button>
+                            </div>
+                        </div>
+                        <div class="scanner-pipeline-banner" id="pm-ai">
+                            <div class="scanner-pipeline-copy">
+                                <div class="scanner-pipeline-title" data-i18n>AI 循环决策方式</div>
+                                <span class="scanner-pipeline-note" id="pm-ai-summary"></span>
+                                <span class="scanner-pipeline-note" data-i18n>组合计划与执行回执单独记录，下方关键词搜索仅覆盖原有决策日志。</span>
+                            </div>
+                            <div class="opmode-switch-group">
+                                <button type="button" class="cyber-btn" id="pm-ai-plans" data-i18n>查看组合计划</button>
+                                <button type="button" class="cyber-btn" id="pm-ai-monitor" data-i18n>组合监控</button>
                             </div>
                         </div>
                         <div class="workspace-toolbar ai-logs-search" role="search" aria-label="筛选 AI 决策记录">
@@ -4412,7 +4461,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261213-portfolio2"></script>
+    <script src="/locales/en-US.js?v=20261213-monitor3"></script>
     <script src="/locales/modules-en-US.js?v=20261213-audit"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4844,6 +4893,7 @@
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
     <script src="/js/portfolio.js?v=20261213-portfolio2"></script>
+    <script src="/js/portfolio-monitor.js?v=20261213-monitor3"></script>
     <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
     <script src="/js/config-help.js?v=20261213-modules"></script>
     <script src="/js/main.js?v=20261213-audit"></script>
