@@ -19,12 +19,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/yourusername/quant.ai.git"
+    "url": "https://github.com/huangkingcd/quant.ai.git"
   },
   "bugs": {
-    "url": "https://github.com/yourusername/quant.ai/issues"
+    "url": "https://github.com/huangkingcd/quant.ai/issues"
   },
-  "homepage": "https://github.com/yourusername/quant.ai#readme",
+  "homepage": "https://github.com/huangkingcd/quant.ai#readme",
   "scripts": {
     "dev": "tsx watch --clear-screen=false --exclude .voltagent --exclude data --exclude data_cache --exclude data_log --exclude dist --exclude logs --env-file=.env ./src/dev.ts",
     "devRun": "npm run trading:start",

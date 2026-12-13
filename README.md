@@ -197,8 +197,8 @@ flowchart TB
 ### 2. 安装依赖
 
 ```bash
-git clone <your-repository-url>
-cd quant-ai-oss
+git clone https://github.com/huangkingcd/quant.ai.git
+cd quant.ai
 npm ci
 ```
 

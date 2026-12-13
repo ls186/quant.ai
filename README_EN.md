@@ -185,8 +185,8 @@ flowchart TB
 ### 2. Install
 
 ```bash
-git clone <your-repository-url>
-cd quant-ai-oss
+git clone https://github.com/huangkingcd/quant.ai.git
+cd quant.ai
 npm ci
 ```
 

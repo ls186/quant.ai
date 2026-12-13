@@ -85,8 +85,8 @@
 ### 설치 및 실행
 
 ```bash
-git clone <your-repository-url>
-cd quant-ai-oss
+git clone https://github.com/huangkingcd/quant.ai.git
+cd quant.ai
 npm ci
 cp .env.example .env
 # .env 파일에 거래소 테스트넷 API 키와 관리자 비밀번호 입력
