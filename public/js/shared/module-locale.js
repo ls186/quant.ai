@@ -64,9 +64,12 @@
             return text.replace(trimmed, () => output);
         }
         // Several renderers join independent status strings and hints at runtime.
-        const parts = text.split(/( · | \| | \/ |\n|。\s*|；)/);
-        return parts.length === 1 ? text : parts.map((part, i) =>
-            i % 2 ? part : translate(part, depth + 1)).join('');
+        // Keep slashes inside a complete warning (for example CPI / payrolls).
+        const parts = text.includes('；') ? text.split(/(；)/) : text.split(/( · | \| | \/ |\n|。\s*)/);
+        if (parts.length === 1) return text;
+        const translated = parts.map((part, i) => i % 2 ? part : translate(part, depth + 1));
+        if (!translated.some((part, i) => part !== parts[i])) return text;
+        return translated.map((part, i) => i % 2 && part === '；' ? '; ' : part).join('');
     }
 
     function source(node, name) {

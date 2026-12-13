@@ -2117,7 +2117,7 @@ class TradingMonitor {
     async loadStrategyData() {
         try {
             const data = await this.fetchJsonOnce('strategy', '/api/strategy', { timeoutMs: 8000, cacheMs: 10000 });
-            QuantI18n.bind(document.getElementById('strategy-badge'), () => data.strategyName || 'AI-HYBRID');
+            QuantI18n.bind(document.getElementById('strategy-badge'), t => t(data.strategyName || 'AI-HYBRID'));
             this.setTxt('strategy-info-inline', `${data.intervalMinutes}m | ${data.leverageRange}x | PROT:${data.enableCodeLevelProtection?'HARD':'SOFT'}`);
         } catch (e) {
             const inlineEl = document.getElementById('strategy-info-inline');
