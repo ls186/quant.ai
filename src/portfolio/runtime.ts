@@ -1,7 +1,5 @@
 import type { Client } from "@libsql/client";
-import { generateText } from "ai";
-import { createRuntimeOpenAIClient } from "../agents/llmConfig";
-import { extractLlmUsage } from "../utils/llmUsage";
+import { completePortfolio } from "./completion";
 import {
 	dispatchExecutionGuard,
 	dispatchContext,
@@ -16,7 +14,12 @@ import type { PortfolioSnapshot } from "./snapshot";
 import { baseline, portfolioPrompt, adjudicate, type Verdict } from "./planner";
 import { configuration, claimCycle, recordPlan } from "./store";
 
-type ModelResult = { text: string; model: string; usage: unknown };
+type ModelResult = {
+	text: string;
+	model: string;
+	usage: unknown;
+	finishReason?: string;
+};
 export async function evaluatePortfolio(
 	db: Client,
 	s: PortfolioSnapshot,
@@ -45,6 +48,17 @@ export async function evaluatePortfolio(
 		reason = "portfolio_provider_failed";
 		started = true;
 		result = await deps.complete(portfolioPrompt(s));
+		if (result.finishReason !== undefined && result.finishReason !== "stop") {
+			reason =
+				result.finishReason === "length"
+					? "portfolio_output_truncated"
+					: "portfolio_incomplete";
+			throw Error(reason);
+		}
+		if (!result.text.trim()) {
+			reason = "portfolio_empty_response";
+			throw Error(reason);
+		}
 		reason = "portfolio_changed";
 		await deps.assertCurrent();
 		reason = "portfolio_invalid_plan";
@@ -170,31 +184,6 @@ export async function runPortfolio(
 				getLatestLiveAccountRisk,
 			);
 		},
-		complete: async (prompt) => {
-			const { openai, modelName } = await createRuntimeOpenAIClient();
-			const remaining = s.expiresAt - Date.now();
-			if (remaining <= 0) throw Error("expired");
-			const started = Date.now();
-			const response = await generateText({
-				model: openai.chat(modelName),
-				temperature: 0.1,
-				maxRetries: 0,
-				maxOutputTokens: 4096,
-				abortSignal: AbortSignal.timeout(Math.min(remaining, 60000)),
-				prompt,
-			});
-			if (response.finishReason !== "stop") throw Error("incomplete");
-			return {
-				text: response.text,
-				model: modelName,
-				usage: {
-					...extractLlmUsage(response),
-					latencyMs: Date.now() - started,
-					temperature: 0.1,
-					maxOutputTokens: 4096,
-					finishReason: response.finishReason,
-				},
-			};
-		},
+		complete: (prompt) => completePortfolio(prompt, s.expiresAt),
 	});
 }

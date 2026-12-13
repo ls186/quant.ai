@@ -252,6 +252,12 @@ B 可分配额度更大，不代表 B 的预期收益更高。若 AI 只有一�
 3. execute 仅支持已配置的 Binance 测试网账户，并要求统一调度、显式确认和有效租约。切换账户后原执行授权不适用，按影子模式读取。测试网会提交模拟资金订单。程序没有按收益自动切换模式的入口。
 4. 回退时先保存 shadow 撤销旧代次，核对所有 sending、uncertain、check_required 及保护状态。恢复按原环境运行，不自动补发或解除账户熔断。核实未决单、剩余仓位及退出责任后再保存 legacy。切换模式不会撤销交易所已有订单或平掉仓位。需保留新表和恢复代码，直到无未决订单。
 
+### 组合模型默认设置
+
+影子和执行路径共享[组合模型调用](../src/portfolio/completion.ts)。每次请求只接收一个 JSON 对象，不提供工具。对项目已适配的 `deepseek-flash`、`deepseek-v4-flash` 和 `deepseek-v4-pro`，包括带供应商前缀的模型名，默认发送 `thinking.type=disabled`。其他模型只发送通用的 `response_format.type=json_object`，需由所选兼容接口支持。原交易 Agent 的推理配置不受影响，启用组合的总开关仍默认保留 legacy。
+
+单次输出上限 4,096 tokens，超时取计划剩余寿命和 60 秒中的较小值。模型调用不自动重试。只接受正常结束、非空且通过结构与权限核验的提案。截断、其他异常结束和空正文分别记为 `portfolio_output_truncated`、`portfolio_incomplete` 和 `portfolio_empty_response`。有模型回执时，审计记录保留用量、耗时、结束原因和请求模式。未收到回执的失败没有可核实的用量。
+
 ### 代码与约束
 
 | 位置 | 实际行为 |

@@ -11,6 +11,12 @@ import {
 import { capturePortfolio } from "../../src/portfolio/capture";
 import { baseline } from "../../src/portfolio/planner";
 import { evaluatePortfolio } from "../../src/portfolio/runtime";
+import { completePortfolio } from "../../src/portfolio/completion";
+import {
+	createOpenAIClient,
+	readRuntimeLlmConfig,
+} from "../../src/agents/llmConfig";
+import { generateText } from "ai";
 import { dispatchEventKey } from "../../src/services/decisionDispatch";
 import { quantEnvironment } from "../../src/quant/environment";
 import { mkdtempSync } from "node:fs";
@@ -174,6 +180,102 @@ try {
 	const data = (await response.json()) as any;
 	assert.equal(data.cycles.length, 3);
 	assert.equal(data.policy.mode, "shadow");
+	const originalModel = process.env.AI_MODEL_NAME;
+	try {
+		const requests: any[] = [];
+		let content = "",
+			finish = "stop";
+		const transport: typeof fetch = async (_url, init) => {
+			const request = JSON.parse(String(init?.body));
+			requests.push(request);
+			return Response.json({
+				id: "chatcmpl-1",
+				object: "chat.completion",
+				created: 1,
+				model: request.model,
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content },
+						finish_reason: finish,
+					},
+				],
+				usage: {
+					prompt_tokens: 400,
+					completion_tokens: 200,
+					total_tokens: 600,
+				},
+			});
+		};
+		process.env.AI_MODEL_NAME = "deepseek-flash";
+		await assert.rejects(
+			completePortfolio("JSON", Date.now() - 1, transport),
+			/expired/,
+		);
+		assert.equal(requests.length, 0);
+		for (const [termination, expected] of [
+			["length", "portfolio_output_truncated"],
+			["stop", "portfolio_empty_response"],
+			["content_filter", "portfolio_incomplete"],
+			["stop", "portfolio_shadow"],
+		]) {
+			const sample = await capture(expected);
+			finish = termination;
+			// Even syntactically valid truncated output must never be accepted.
+			content =
+				expected === "portfolio_empty_response"
+					? "  "
+					: JSON.stringify(baseline(sample));
+			const evaluated = await evaluatePortfolio(db, sample, {
+				...deps,
+				complete: (prompt) =>
+					completePortfolio(prompt, Date.now() + 5000, transport),
+			});
+			assert.equal(evaluated.reasonCode, expected);
+			const request = requests.at(-1);
+			assert.equal(request.thinking.type, "disabled");
+			assert.equal(request.response_format.type, "json_object");
+			assert.equal(request.tools, undefined);
+			const row = (await history(db, sample.environment)).find(
+				(r) => r.id === sample.snapshotId,
+			)!;
+			assert.equal(row.usage.totalTokens, 600);
+			assert.equal(row.usage.thinkingDisabled, true);
+			assert.equal(row.usage.responseFormat, "json_object");
+			assert.equal(row.model, "deepseek-flash");
+			if (!evaluated.completed) assert.equal(row.actions.length, 0);
+		}
+		assert.equal(requests.length, 4);
+		const ordinary = createOpenAIClient(
+			await readRuntimeLlmConfig(),
+			transport,
+		);
+		await generateText({
+			model: ordinary.chat("deepseek-flash"),
+			prompt: "fixture",
+			maxRetries: 0,
+		});
+		assert.equal(requests.at(-1).thinking, undefined);
+		assert.equal(requests.at(-1).response_format, undefined);
+		for (const name of [
+			"deepseek/deepseek-v4-flash",
+			"deepseek-v4-pro",
+			"gpt-4o-mini",
+		]) {
+			process.env.AI_MODEL_NAME = name;
+			await completePortfolio("JSON", Date.now() + 5000, transport);
+			const request = requests.at(-1);
+			assert.equal(request.model, name);
+			assert.equal(request.response_format.type, "json_object");
+			assert.equal(
+				request.thinking?.type,
+				name === "gpt-4o-mini" ? undefined : "disabled",
+			);
+		}
+	} finally {
+		if (originalModel === undefined) delete process.env.AI_MODEL_NAME;
+		else process.env.AI_MODEL_NAME = originalModel;
+	}
 	const { dueReview } = await import("../../src/portfolio/review");
 	const { dayLoss } = await import("../../src/portfolio/loss");
 	const next = await capture("wait");
