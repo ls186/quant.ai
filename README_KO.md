@@ -85,7 +85,7 @@
 ### 설치 및 실행
 
 ```bash
-git clone https://github.com/huangkingcd/quant.ai.git
+git clone https://github.com/ls186/quant.ai.git
 cd quant.ai
 npm ci
 cp .env.example .env

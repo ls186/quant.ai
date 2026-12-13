@@ -178,7 +178,7 @@ flowchart TB
 ### 2. インストール
 
 ```bash
-git clone https://github.com/huangkingcd/quant.ai.git
+git clone https://github.com/ls186/quant.ai.git
 cd quant.ai
 npm ci
 ```
