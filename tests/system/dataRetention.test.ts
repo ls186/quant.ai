@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createClient } from '@libsql/client';
-import { cleanupRetainedData, prepareRetentionIndexes, readRetentionConfig } from '../../src/database/dataRetention';
+import { createClient as createRuntimeClient } from '../../src/database/runtimeClient';
+import { cleanupRetainedData, prepareRetentionIndexes, readRetentionConfig, reclaimIncrementalVacuumPages } from '../../src/database/dataRetention';
 import { CREATE_TABLES_SQL } from '../../src/database/schema';
 
 const day = 86_400_000;
@@ -144,4 +148,33 @@ try {
   assert.equal((await cleanupRetainedData(protectedBacklog, limits, { now, dry: false })).deletedCount, 0, 'first run examines at most four protected candidates');
   assert.equal((await cleanupRetainedData(protectedBacklog, limits, { now, dry: false })).deletedCount, 2, 'cursor progresses past protected backlog next run');
 } finally { protectedBacklog.close(); }
-console.log('PASS data retention: boundaries, protected ledgers, evaluation state, preview, budgets, legacy fail-closed');
+// Incremental vacuum must reclaim the full requested page batch and never leave a SQLITE_BUSY writer lock for concurrent clients.
+{
+  const vacDir = mkdtempSync(join(tmpdir(), 'data-retention-vac-'));
+  const vacUrl = `file:${join(vacDir, 'vac.db').replaceAll('\\', '/')}`;
+  const prevBusy = process.env.DATABASE_BUSY_RETRY_MS;
+  process.env.DATABASE_BUSY_RETRY_MS = '800';
+  const c1 = createRuntimeClient({ url: vacUrl });
+  const c2 = createRuntimeClient({ url: vacUrl });
+  try {
+    await c1.executeMultiple('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);');
+    for (let i = 0; i < 120; i++) await c1.execute({ sql: 'INSERT INTO t(v) VALUES(?)', args: ['x'.repeat(4000)] });
+    await c1.execute('DELETE FROM t WHERE id <= 100');
+    const vac = await reclaimIncrementalVacuumPages(c1, 64);
+    assert.equal(vac.mode, 2);
+    assert.equal(vac.reclaimedPages, 64, 'incremental_vacuum must reclaim all requested pages via native executeMultiple');
+    const tx = await c2.transaction('write');
+    try {
+      await tx.execute({ sql: 'INSERT INTO t(v) VALUES(?)', args: ['concurrent-after-vacuum'] });
+      await tx.commit();
+    } finally {
+      tx.close();
+    }
+  } finally {
+    if (prevBusy === undefined) delete process.env.DATABASE_BUSY_RETRY_MS;
+    else process.env.DATABASE_BUSY_RETRY_MS = prevBusy;
+    c1.close();
+    c2.close();
+  }
+}
+console.log('PASS data retention: boundaries, protected ledgers, evaluation state, preview, budgets, legacy fail-closed, incremental_vacuum concurrency');

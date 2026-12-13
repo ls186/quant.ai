@@ -6,7 +6,7 @@ type RetentionLogger = { info(message: string): void; warn(message: string): voi
 
 /** Delayed startup avoids doing maintenance on the trading bootstrap path. */
 export function createDataRetentionScheduler(
-  db: Pick<Client, 'execute'>,
+  db: Pick<Client, 'execute'> & Partial<Pick<Client, 'executeMultiple'>>,
   options: {
     env?: Record<string, string | undefined>;
     logger?: RetentionLogger;
