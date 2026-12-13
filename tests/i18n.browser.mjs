@@ -27,13 +27,18 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (url.pathname === '/api/system/mode') return route.fulfill({json: {
+            success:true, mode:'trading_loop', tradingLoopsEnabled:true,
+        }});
         if (url.pathname === '/api/ops/safety-status') return route.fulfill({ json: {
+            mode:'trading_loop', tradingLoopsEnabled:true, tradingLoop:{tradingLoopScheduled:true},
+            scanner:{isRunning:false}, runtimeLoad:{schedulers:{'portfolio-signal-scan':{stopped:false}}},
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });
         if (url.pathname === '/api/decision-dispatch/portfolio/monitor') {
             assert.equal(request.headers().authorization, 'Bearer mock-session');
-            return route.fulfill({json:{success:true, mode:'execute',network:'testnet',cycles:2,calls:2,entries:1,
+            return route.fulfill({json:{success:true, mode:'execute',trigger:'hybrid',network:'testnet',cycles:2,calls:2,entries:1,
                 held:0,reserved:0,net:0.00874866,at:Date.now(),rows:[
                     {id:'b'.repeat(64),at:Date.now(),status:'reviewed',choice:'cash',source:'scanner',triggers:['SOL','ETH']},
                     {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
@@ -128,12 +133,17 @@ try {
         assert.deepEqual(clipped, [], `Navigation overflow at ${width}px: ${clipped}`);
     }
     await page.evaluate(() => window.monitor.loadOpsSafetyStatus());
+    await page.waitForFunction(()=>document.querySelector('#wallet-mode-badge').textContent.includes('Hybrid'));
+    assert.equal(await text('#wallet-mode-badge'), 'Portfolio execution · Hybrid');
+    assert.equal(await text('#ops-scanner-status'),'Running');
     assert.equal(await text('#ops-safety-mode'), 'New positions paused');
     assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), 'Stop loss/Close -1.25');
     assert.equal(await page.evaluate(() => QuantI18n.message('当日亏损限额（USDT）')), 'Daily loss limit (USDT)');
     assert.match(await text('#overview-risk-reason'), /12.30%.*42s/);
     await page.click('#account-menu-button');
     await account.selectOption('zh-CN');
+    assert.equal(await text('#wallet-mode-badge'), '组合执行 · 混合驱动');
+    assert.equal(await text('#ops-scanner-status'),'运行中');
     assert.equal(await text('#ops-safety-mode'), '暂停开新仓');
     assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), '止损/平 -1.25');
     assert.equal(await page.locator('#ops-safety-mode').getAttribute('title'), '暂停开新仓');

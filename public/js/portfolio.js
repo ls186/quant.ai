@@ -165,6 +165,7 @@
 				executionAvailable = data.executionAvailable ?? executionAvailable;
 				bind(el("feedback"), save ? "组合设置已保存" : "已读取组合设置");
 			}
+			if (save) window.refreshOperationMode?.();
 			if (data.cycles) render(data.cycles);
 			if (cycleId && data.cycles?.[0]?.id === cycleId) el("history").firstElementChild.open = true;
 		} catch (e) {

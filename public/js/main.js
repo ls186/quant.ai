@@ -2145,8 +2145,8 @@ class TradingMonitor {
             if (!data.success) return;
             const loopRunning = Boolean(data.tradingLoop?.tradingLoopScheduled);
             this.setOpsText('ops-loop-status', loopRunning ? '运行中' : '未调度', loopRunning ? 'ok' : 'warn');
-            const scannerRunning = Boolean(data.scanner?.isRunning);
-            this.setOpsText('ops-scanner-status', scannerRunning ? '运行中' : '停止', scannerRunning ? 'ok' : 'warn');
+            if (typeof data.tradingLoopsEnabled === 'boolean') this.tradingLoopsEnabled = data.tradingLoopsEnabled;
+            this.renderTradingRuntime();
             const keys = data.apiKeys || {};
             const okCount = ['openai', 'gate', 'okx', 'binance'].filter(k => !!keys[k]).length;
             const keyTone = okCount >= 4 ? 'ok' : okCount > 0 ? 'warn' : 'danger';
@@ -8466,6 +8466,35 @@ class TradingMonitor {
 
     // --- CONFIG RUNTIME ---
     // 中文注释：读取当前系统运行模式（无需登录），并更新前端显示
+    renderTradingRuntime() {
+        const safety = this._overviewSafety;
+        const mode = safety?.mode || this.currentMode;
+        const master = this.tradingLoopsEnabled;
+        const policy = this._overviewPortfolio;
+        const portfolio = mode === 'trading_loop' && ['execute', 'shadow'].includes(policy?.mode);
+        const eventScan = portfolio && ['event', 'hybrid'].includes(policy.trigger);
+        const task = safety?.runtimeLoad?.schedulers?.['portfolio-signal-scan'];
+        const scan = document.getElementById('ops-scanner-status');
+        if (scan && safety) {
+            QuantI18n.bind(scan.previousElementSibling, eventScan ? '组合行情扫描' : '独立扫描交易');
+            const scheduled = eventScan
+                ? master === true && safety.tradingLoop?.tradingLoopScheduled && task?.stopped === false
+                : safety.scanner?.isRunning;
+            this.setOpsText('ops-scanner-status', scheduled ? '运行中' : '停止', scheduled ? 'ok' : 'warn');
+        }
+        const badge = document.getElementById('wallet-mode-badge');
+        if (!badge || !mode) return;
+        const name = mode === 'market_scanner' ? '信号扫描' : !portfolio ? 'LLM轮询'
+            : policy.mode === 'execute' ? '组合执行' : '组合影子评估';
+        const trigger = portfolio && ({hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期'})[policy.trigger];
+        const scheduled = mode === 'market_scanner' ? safety?.scanner?.isRunning : safety?.tradingLoop?.tradingLoopScheduled;
+        const suffix = master === false ? ' · 总开关关闭' : master === undefined ? ' · 总开关状态未知'
+            : scheduled === false ? ' · 主循环未调度' : '';
+        QuantI18n.bind(badge, t => t(name) + (trigger ? ' · ' + t(trigger) : '') + (suffix ? t(suffix) : ''));
+        badge.classList.toggle('mode-scanner', mode === 'market_scanner');
+        badge.classList.toggle('mode-loop', mode !== 'market_scanner');
+    }
+
     async loadOperationMode() {
         try {
             const res = await fetch('/api/system/mode');
@@ -8476,14 +8505,17 @@ class TradingMonitor {
             const mode = data.mode;
             this.currentMode = mode;
             this.tradingLoopsEnabled = typeof data.tradingLoopsEnabled === 'boolean' ? data.tradingLoopsEnabled : undefined;
-            // 更新 WALLET 模式徽标
-            const badge = document.getElementById('wallet-mode-badge');
-            if (badge) {
-                const name = mode === 'market_scanner' ? '信号扫描' : 'LLM轮询';
-                const suffix = this.tradingLoopsEnabled === false ? ' · 总开关关闭' : this.tradingLoopsEnabled === undefined ? ' · 总开关状态未知' : '';
-                QuantI18n.bind(badge, t => t(name) + t(suffix));
-                badge.classList.remove('mode-scanner', 'mode-loop');
-                badge.classList.add(mode === 'market_scanner' ? 'mode-scanner' : 'mode-loop');
+            this._overviewPortfolio = null;
+            this.renderTradingRuntime();
+            const token = window.TradingAuditUI?.getAuthToken?.() || sessionStorage.getItem('auth_token');
+            if (mode === 'trading_loop' && token) {
+                fetch('/api/decision-dispatch/portfolio/monitor', {
+                    cache: 'no-store', headers: { Authorization: 'Bearer ' + token }
+                }).then(r => r.ok ? r.json() : null).then(status => {
+                    if (!status?.success || this.currentMode !== mode) return;
+                    this._overviewPortfolio = { mode: status.mode, trigger: status.trigger };
+                    this.renderTradingRuntime();
+                }).catch(() => {});
             }
             return data;
         } catch (e) {
