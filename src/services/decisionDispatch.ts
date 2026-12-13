@@ -15,12 +15,12 @@ export type DispatchJob={id:string;symbol:string;candidateId?:string;options:any
   result?:DispatchOutcome;reviews?:any[];executions?:any[];environment:string;
   gapScope?:GapRetryScope;retry?:GapRetryState;
   modelCall?:{model:string;startedAt:number;durationMs?:number;finishReason:string;usage:LlmUsage;textChars?:number;reasoningChars?:number;httpStatus?:number;maxOutputTokens:number;timeoutMs:number}};
-export const dispatchContext=new AsyncLocalStorage<{job:DispatchJob;positions:any[];valid:boolean}>();
+export const dispatchContext=new AsyncLocalStorage<{job:DispatchJob;positions:any[];valid:boolean;leaseOwner?:string}>();
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const JOB='audit:decision-dispatch:', COVER='decision-coverage:', EVENT='decision-event:';
 const LEASE='decision-dispatch:lease';
 const leaseMs=35*60_000; // Longer than the bounded main-agent timeout; never reclaim an active call.
-export function positionFingerprint(p:any){return hash([p.position_uid,p.entry_order_id,p.symbol,p.side,p.quantity,p.entry_price,p.leverage,p.stop_loss,p.profit_target,p.partial_close_percentage,p.intent_note]);}
+export function positionFingerprint(p:any){return hash([p.position_uid,p.entry_order_id,p.symbol,p.side,p.quantity,p.entry_price,p.leverage,p.stop_loss,p.profit_target,p.partial_close_percentage,p.intent_note,p.source,p.opened_strategy,p.risk_profile,p.time_horizon]);}
 export function dispatchPositionGuard(p:any):string|undefined {
   const context=dispatchContext.getStore();if(!context)return;
   if(!context.valid)return '评估执行权已失效';
@@ -33,6 +33,10 @@ export function dispatchCallGuard():string|undefined {
 export async function dispatchExecutionGuard(db:Pick<Client,'execute'>):Promise<string|undefined>{
   const context=dispatchContext.getStore();if(!context)return;
   const expired=dispatchCallGuard();if(expired)return expired;
+  if(context.leaseOwner){
+    const lease=await read<{owner:string;until:number}>(db,LEASE);
+    if(lease?.owner!==context.leaseOwner||lease.until<=Date.now())return "评估执行权已失效";
+  }
   const {quantEnvironment}=await import('../quant/environment');
   if(context.job.environment!==quantEnvironment().id)return '评估期间交易账户或环境已变化';
   const config=await loadDispatchConfig(db);
@@ -184,7 +188,7 @@ export class DecisionDispatcher {
         claimedAt=now();await tx.execute(statement('decision-last:'+job.environment+':'+job.symbol,{at:claimedAt}));await tx.commit();
       }catch(e){await tx.rollback();throw e;}finally{tx.close();}
       if(!job)return;
-      const context={job,positions:[] as any[],valid:true};let executionEntered=false;
+      const context={job,positions:[] as any[],valid:true,leaseOwner:owner};let executionEntered=false;
       const heartbeat=setInterval(()=>{
         void this.db.execute({sql:'UPDATE system_config SET value=? WHERE key=? AND json_extract(value,\'$.owner\')=?',
           args:[JSON.stringify({owner,until:now()+leaseMs}),LEASE,owner!]}).then(r=>{if(r.rowsAffected!==1)context.valid=false;}).catch(()=>{context.valid=false;});

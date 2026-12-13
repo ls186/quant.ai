@@ -48,7 +48,19 @@ export async function evaluatePortfolio(
 		reason = "portfolio_changed";
 		await deps.assertCurrent();
 		reason = "portfolio_invalid_plan";
-		const verdict = adjudicate(s, JSON.parse(result.text), deps.now());
+		let verdict: Verdict;
+		try {
+			verdict = adjudicate(s, JSON.parse(result.text), deps.now());
+		} catch (error) {
+			if (
+				error instanceof Error &&
+				/^(?:entry_[a-z_]+|review_scope|candidate_scope|exit_evidence|invalid_wait|invalid_review_rule|selection_conflict|stale_plan|unbound_evidence)$/.test(
+					error.message,
+				)
+			)
+				reason = "portfolio_" + error.message;
+			throw error;
+		}
 		reason = "portfolio_audit_failed";
 		await recordPlan(db, s, verdict, result.model, result.usage, deps.now());
 		if (s.policy.mode === "shadow")
@@ -63,7 +75,7 @@ export async function evaluatePortfolio(
 		return await deps.execute(s, verdict);
 	} catch {
 		await db.execute({
-			sql: "UPDATE ai_portfolio_cycles SET status='rejected',reason=?,model=?,usage=?,updated=? WHERE id=? AND status IN ('planning','validated')",
+			sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'rejected' END,reason=?,model=?,usage=?,updated=? WHERE id=? AND status IN ('planning','validated','reviewing')",
 			args: [
 				reason,
 				result?.model ?? null,
@@ -82,10 +94,23 @@ export async function evaluatePortfolio(
 }
 export async function runPortfolio(
 	db: Client,
-	options: { epoch: string; cycle: string },
+	options: {
+		epoch: string;
+		cycle: string;
+		review?: string;
+		focusSymbols?: string[];
+	},
 ): Promise<DispatchOutcome> {
 	const { policy, epoch } = await configuration(db);
 	const environment = quantEnvironment().id;
+	const readOnly = !!options.review;
+	if (policy.mode === "execute" && !readOnly && !dispatchContext.getStore())
+		return {
+			started: false,
+			completed: false,
+			reasonCode: "dispatch_required",
+			message: "组合执行需要统一调度",
+		};
 	const assertCurrent = async () => {
 		const active = await configuration(db);
 		const mode = (
@@ -100,7 +125,7 @@ export async function runPortfolio(
 			environment !== quantEnvironment().id ||
 			!(await isTradingLoopsEnabled()) ||
 			policy.mode === "legacy" ||
-			(policy.mode === "execute" && !dispatchContext.getStore()) ||
+			(policy.mode === "execute" && !readOnly && !dispatchContext.getStore()) ||
 			(await dispatchExecutionGuard(db))
 		)
 			throw Error("portfolio_changed");
@@ -113,23 +138,43 @@ export async function runPortfolio(
 	const s = await capturePortfolio({
 		db,
 		client: createExchangeClient(),
-		policy,
+		policy: readOnly ? { ...policy, mode: "shadow" } : policy,
 		epoch,
 		cycle: options.cycle,
-		allowed: await getPortfolioSymbols(),
+		allowed: readOnly
+			? (options.focusSymbols ?? [])
+			: await getPortfolioSymbols(),
 		risk: getLatestLiveAccountRisk,
 		eventRisk: async () => {
 			const r = await evaluateCurrentEventRisk("open", { client: db });
-			return { blocked: r?.action === "block", reasons: r?.reasons ?? [] };
+			return {
+				blocked: readOnly || r?.action === "block",
+				reasons: [
+					...(r?.reasons ?? []),
+					...(readOnly ? ["review_only", options.review!] : []),
+				],
+			};
 		},
 	});
 	return evaluatePortfolio(db, s, {
 		assertCurrent,
 		now: Date.now,
+		execute: async (snapshot, plan) => {
+			const { executePortfolio } = await import("./executor");
+			return executePortfolio(
+				db,
+				createExchangeClient(),
+				snapshot,
+				plan,
+				assertCurrent,
+				getLatestLiveAccountRisk,
+			);
+		},
 		complete: async (prompt) => {
 			const { openai, modelName } = await createRuntimeOpenAIClient();
 			const remaining = s.expiresAt - Date.now();
 			if (remaining <= 0) throw Error("expired");
+			const started = Date.now();
 			const response = await generateText({
 				model: openai.chat(modelName),
 				temperature: 0.1,
@@ -142,7 +187,13 @@ export async function runPortfolio(
 			return {
 				text: response.text,
 				model: modelName,
-				usage: extractLlmUsage(response),
+				usage: {
+					...extractLlmUsage(response),
+					latencyMs: Date.now() - started,
+					temperature: 0.1,
+					maxOutputTokens: 4096,
+					finishReason: response.finishReason,
+				},
 			};
 		},
 	});

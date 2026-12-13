@@ -1,5 +1,7 @@
 // Exact source strings are the zh-CN fallback. Only opt-in UI elements use this catalog.
 window.QuantEnglish = Object.freeze({
+    '此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。': 'This mode can submit orders on Binance testnet. Type “确认启用组合测试网执行” to continue.',
+    '组合执行需要币安测试网及已启用的统一调度。': 'Execution requires Binance testnet and unified scheduling.',
     '组合计划与执行记录': 'Portfolio plans and execution',
     '刷新组合记录': 'Refresh portfolio history',
     'AI 投资组合决策': 'AI portfolio decisions',
@@ -24,7 +26,7 @@ window.QuantEnglish = Object.freeze({
     '已读取组合设置': 'Portfolio settings loaded',
     '组合设置已变化，请重新读取': 'Portfolio settings changed. Reload to continue.',
     '组合请求失败，请检查参数及登录状态': 'Portfolio request failed. Check settings and sign-in status.',
-    '单笔风险（%）': 'Risk per entry (%)',
+    '组合单笔风险（%）': 'Portfolio risk per entry (%)',
     '往返费用与滑点（基点）': 'Round-trip costs and slippage (bps)',
     '最大点差（基点）': 'Max spread (bps)',
     '单笔损失上限 (USDT)': 'Loss limit per entry (USDT)',

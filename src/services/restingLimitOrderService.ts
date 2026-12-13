@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import {acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
 import { getDecisionExecutionState } from "../utils/decisionExecutionContext";
 import { getAiLoopMaxLeverage, getAiLoopMaxPositions, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
@@ -66,6 +67,8 @@ export function initRestingLimitOrdersStorage(db: Client = defaultDb): Promise<v
         const columns = await tx.execute("PRAGMA table_info(llm_resting_orders)");
         if (!columns.rows.some(row => row.name === "owner"))
           await tx.execute("ALTER TABLE llm_resting_orders ADD COLUMN owner TEXT");
+        for(const column of ["decision_id","strategy_version"])
+          if(!columns.rows.some(row=>row.name===column))await tx.execute("ALTER TABLE llm_resting_orders ADD COLUMN "+column+" TEXT");
         await tx.commit();
       } catch (error) { await tx.rollback(); throw error; }
       finally { tx.close(); }
@@ -210,7 +213,7 @@ export async function readProvisionalRestingOrderStop(
 
 async function aiRestingGuard(db: Client, symbol: string, leverage: number, self?: string) {
   const state = getDecisionExecutionState();
-  if (!state || state.scannerAlertReadOnly || state.scannerEntryRecheck) return "resting_scope_denied";
+  if (!state || state.scannerAlertReadOnly || state.scannerEntryRecheck || await staleDecision(db)) return "resting_scope_denied";
   if (state.allowedSymbols && !state.allowedSymbols.has(symbol)) return "symbol_scope";
   if (state.inventoryMismatch) return "inventory_mismatch";
   if (!await isTradingLoopsEnabled() || await dispatchExecutionGuard(db)) return "decision_expired";
@@ -233,6 +236,9 @@ export async function placeLlmRestingLimitOrder(
   const isMidTerm4h = input.sourceMode === "midterm_4h_trend";
   if (isMidTerm4h && getDecisionExecutionState())
     return {success:false, reasonCode:"owner_mismatch", message:"禁止跨引擎提交挂单"};
+  const decision=getDecisionExecutionState();
+  if(!isMidTerm4h&&(input.positionCycleCandidateId||decision?.candidate))
+    return {success:false,reasonCode:"candidate_scope",message:"候选凭据仅用于原执行路径"};
   const enabled = isMidTerm4h
     ? (await getRuntimeString(
         "MIDTERM_4H_TREND_ENGINE_ENABLED",
@@ -325,7 +331,8 @@ export async function placeLlmRestingLimitOrder(
     }
   }
 
-  const release = tryAcquireTradeExecution(symbol, false);
+  let admission:Admission|undefined;
+  const release = tryAcquireTradeExecution(symbol, true);
   if (!release) {
     return { success: false, reasonCode: "symbol_busy", message: `${symbol} 正在执行其他交易操作，请稍后再试。` };
   }
@@ -342,6 +349,7 @@ export async function placeLlmRestingLimitOrder(
       ? 4.5
       : Math.max(0.3, Math.min(5, await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_DISTANCE_PERCENT", 2.5)));
 
+    admission=await acquireAdmission(db,isMidTerm4h?"4h":"gtx");
     const denied = !isMidTerm4h && await aiRestingGuard(db, symbol, leverage);
     if (denied) return {success:false, reasonCode:denied, message:"挂单未通过 AI 交易权限检查"};
     const activeOrders = await getActiveLlmRestingOrders(db);
@@ -487,18 +495,20 @@ export async function placeLlmRestingLimitOrder(
         id, environment, symbol, contract, side, order_id, limit_price, quantity, leverage, margin_usdt,
         stop_loss, take_profit, invalidation_price, runaway_price, risk_profile, time_horizon,
         position_cycle_candidate_id, intent_note, exit_risk_json, status, filled_quantity, expires_at, created_at, updated_at
-        , owner
-      ) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing',0,?,?,?,?)`,
+        , owner,decision_id,strategy_version
+      ) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing',0,?,?,?,?,?,?)`,
       args: [
         clientOrderId, envId, symbol, contract, input.side, alignedLimit, qty, leverage, actualMargin,
         alignedStop, alignedTp ?? null, invalidationPrice, runawayPrice, input.riskProfile, input.timeHorizon,
         input.positionCycleCandidateId || null, input.intentNote, JSON.stringify(exitRisk),
         expiresAt, nowIso, nowIso, isMidTerm4h ? "midterm_4h_trend" : "llm",
+        decision?.decisionId??clientOrderId,isMidTerm4h?"midterm_4h_trend:v1":"llm_gtx:v1:"+(decision?.decisionEpoch??"initial"),
       ],
     });
 
     let attempted = false;
     const beforeSend = async () => {
+      await admission!.check();
       const key = isMidTerm4h ? "MIDTERM_4H_TREND_ENGINE_ENABLED" : "LLM_RESTING_LIMIT_ORDER_ENABLED";
       if (quantEnvironment().id !== envId || await getAccountHalt(db) ||
           await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal") !== "normal" ||
@@ -579,6 +589,7 @@ export async function placeLlmRestingLimitOrder(
     }
   } finally {
     release();
+    await admission?.release();
   }
 }
 
@@ -602,7 +613,7 @@ export async function cancelLlmRestingLimitOrder(
       : [];
   const targets = rows as unknown as RestingLimitOrderRecord[];
   const state = getDecisionExecutionState();
-  if (!state || state.scannerAlertReadOnly || state.scannerEntryRecheck ||
+  if (!state || state.scannerAlertReadOnly || state.scannerEntryRecheck || state.inventoryMismatch || await staleDecision(db) ||
       !await isTradingLoopsEnabled() || await dispatchExecutionGuard(db) ||
       targets.some(order => order.owner !== "llm" || (state.allowedSymbols && !state.allowedSymbols.has(order.symbol))))
     return {success:false, cancelledCount:0, message:"挂单归属或撤单权限不匹配"};
@@ -615,6 +626,7 @@ export async function cancelLlmRestingLimitOrder(
     const release = tryAcquireTradeExecution(order.symbol, false);
     if (!release) continue;
     try {
+      if(await staleDecision(db)||await dispatchExecutionGuard(db)||!await isTradingLoopsEnabled())break;
       await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "llm_cancelled");
       cancelledCount++;
     } finally {

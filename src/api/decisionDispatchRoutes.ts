@@ -4,20 +4,23 @@ import {dispatchJobs,dispatchCoverage,loadDispatchConfig,saveDispatchConfig} fro
 import {quantEnvironment} from '../quant/environment';
 import {configuration,saveConfiguration,history} from '../portfolio/store';
 import {portfolioPolicy} from '../portfolio/policy';
+import {executionAvailable} from '../portfolio/reservation';
 export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
   app.get('/portfolio',async c=>{
     try{
       const config=await configuration(db);
       const cycles=await history(db,quantEnvironment().id);
-      return c.json({success:true,...config,cycles,executionAvailable:false});
+      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(db)).enabled});
     }catch{return c.json({success:false,code:"portfolio_read_error"},500);}
   });
   app.put('/portfolio',async c=>{
     try{
-      const {epoch,policy}=await c.req.json();
+      const {epoch,policy,confirmation}=await c.req.json();
       const next=portfolioPolicy.parse(policy);
-      if(typeof epoch!=="string"||next.mode==="execute")return c.json({success:false,code:"portfolio_unavailable"},400);
+      if(typeof epoch!=="string"||next.mode==="execute"&&(!executionAvailable()||
+         !(await loadDispatchConfig(db)).enabled||confirmation!=="确认启用组合测试网执行"))
+         return c.json({success:false,code:"portfolio_unavailable"},400);
       const saved=await saveConfiguration(db,next,epoch);
       return c.json({success:true,...saved});
     }catch(e){

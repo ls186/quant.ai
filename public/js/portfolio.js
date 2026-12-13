@@ -1,9 +1,9 @@
 (() => {
 	const el = (id) => document.getElementById("portfolio-" + id);
 	if (!el("panel")) return;
-	const { bind } = window.QuantI18n;
+	const bind = (...args) => window.QuantI18n.bind(...args);
 	const labels = {
-		riskPercent: "单笔风险（%）",
+		riskPercent: "组合单笔风险（%）",
 		costBps: "往返费用与滑点（基点）",
 		maxSpreadBps: "最大点差（基点）",
 		tradeLoss: "单笔损失上限 (USDT)",
@@ -122,6 +122,15 @@
 		const save = action === "save";
 		if (save && (!epoch || readonly())) return;
 		if (save && Object.values(fields).some((f) => !f.reportValidity())) return;
+		let confirmation;
+		if (save && el("mode").value === "execute") {
+			confirmation = window.prompt(
+				window.QuantI18n.t(
+					"此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。",
+				),
+			);
+			if (confirmation !== "确认启用组合测试网执行") return;
+		}
 		const policy = {
 			mode: el("mode").value,
 			...Object.fromEntries(
@@ -137,7 +146,9 @@
 					Authorization: "Bearer " + token,
 					"Content-Type": "application/json",
 				},
-				body: save ? JSON.stringify({ epoch, policy }) : undefined,
+				body: save
+					? JSON.stringify({ epoch, policy, confirmation })
+					: undefined,
 			});
 			const data = await response.json();
 			if (!response.ok || !data.success) throw Error(data.code);

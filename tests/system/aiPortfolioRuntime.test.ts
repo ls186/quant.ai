@@ -174,16 +174,73 @@ try {
 	const data = (await response.json()) as any;
 	assert.equal(data.cycles.length, 3);
 	assert.equal(data.policy.mode, "shadow");
-	const save = (policy: unknown) =>
+	const { dueReview } = await import("../../src/portfolio/review");
+	const { dayLoss } = await import("../../src/portfolio/loss");
+	const next = await capture("wait");
+	const waiting = baseline(next);
+	waiting.preferred = "cash";
+	const w = waiting.choices.find((c) => c.action === "select")!;
+	w.action = "wait";
+	const candidate = next.candidates.find((c) => c.id === w.candidateId)!;
+	w.ruleId = candidate.ruleId;
+	waiting.nextReviewRuleId = w.ruleId;
+	const outcome = await evaluatePortfolio(db, next, {
+		...deps,
+		complete: async () => ({
+			text: JSON.stringify(waiting),
+			usage: null,
+			model: "test",
+		}),
+	});
+	assert(outcome.completed);
+	await db.execute({
+		sql: "UPDATE ai_portfolio_cycles SET as_of=as_of+1 WHERE id=?",
+		args: [next.snapshotId],
+	});
+	const due = () =>
+		dueReview(db, client as any, next.environment, next.epoch, now + 70000, 0);
+	assert.deepEqual(await due(), [candidate.quote.symbol]);
+	assert.deepEqual(await due(), []);
+	await db.executeMultiple(
+		"CREATE TABLE quant_funding_payments(environment TEXT,timestamp INTEGER,amount REAL); CREATE TABLE quant_owned_fills(environment TEXT,position_uid TEXT,order_id TEXT,type TEXT,timestamp INTEGER,pnl REAL,payload TEXT)",
+	);
+	await db.execute({
+		sql: "INSERT INTO quant_funding_payments VALUES(?,?,-1),('other',?,-50)",
+		args: [next.environment, now, now],
+	});
+	for (const type of ["open", "close"])
+		await db.execute({
+			sql: "INSERT INTO quant_owned_fills VALUES(?,'p',?,?,?,-3,?)",
+			args: [
+				next.environment,
+				type,
+				type,
+				now,
+				JSON.stringify({ quantity: 1, fee: 0.2 }),
+			],
+		});
+	assert.equal(await dayLoss(db, next.environment, now), 4);
+	const save = (policy: unknown, confirmation?: string, epoch = data.epoch) =>
 		app.request("/portfolio", {
 			headers,
 			method: "PUT",
-			body: JSON.stringify({ epoch: data.epoch, policy }),
+			body: JSON.stringify({ epoch, policy, confirmation }),
 		});
 	assert.equal((await save({ ...data.policy, leverage: 4 })).status, 400);
 	assert.equal((await save({ ...data.policy, mode: "legacy" })).status, 200);
 	assert.equal((await save(data.policy)).status, 409);
 	assert.equal((await configuration(db)).policy.mode, "legacy");
+	const execute = { ...data.policy, mode: "execute" };
+	const current = (await configuration(db)).epoch;
+	const phrase = "确认启用组合测试网执行";
+	assert.equal((await save(execute, phrase, current)).status, 400);
+	const { saveDispatchConfig, DISPATCH_DEFAULTS } = await import(
+		"../../src/services/decisionDispatch"
+	);
+	await saveDispatchConfig(db, { ...DISPATCH_DEFAULTS, enabled: true });
+	assert.equal((await save(execute, "", current)).status, 400);
+	assert.equal((await save(execute, phrase, current)).status, 200);
+	assert.equal((await save(execute, phrase, current)).status, 409);
 	console.log(
 		"PASS AI portfolio read-only capture, shadow audit, dedup, malformed model response, provider failure and isolation",
 	);

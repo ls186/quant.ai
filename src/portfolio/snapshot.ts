@@ -59,6 +59,7 @@ export type SnapshotInput = {
 	markets: Market[];
 	blocks: string[];
 	events: string[];
+	exitPermission?: { strategy: string; allowed: boolean };
 };
 const hour = 3600000;
 
@@ -303,7 +304,9 @@ export async function buildPortfolioSnapshot(raw: SnapshotInput) {
 		const sign = p.side === "long" ? 1 : -1;
 		const broken =
 			!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
-		const weakening = !!f && sign * f.return4h < 0;
+		const weakening =
+			!!f &&
+			(sign * f.return4h < 0 || (!!p.thesis && p.thesis.expires <= asOf));
 		return {
 			...p,
 			manageable: p.owner === "ai" && p.canExit && p.protected,
@@ -319,6 +322,7 @@ export async function buildPortfolioSnapshot(raw: SnapshotInput) {
 	});
 	const base = {
 		version: 1 as const,
+		exitPermission: raw.exitPermission ? { ...raw.exitPermission } : null,
 		environment,
 		epoch,
 		cycle,

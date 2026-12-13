@@ -140,6 +140,11 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
         tightened = side === "long" ? Math.max(tightened, localStop) : Math.min(tightened, localStop);
       }
     }
+    if (row.opened_strategy === "portfolio" || row.opened_strategy === "llm_resting_limit") {
+      const stop = Number(row.stop_loss);
+      if (!Number.isFinite(stop) || stop <= 0) throw new Error("缺少已核定的结构止损价");
+      tightened = side === "long" ? Math.max(tightened, stop) : Math.min(tightened, stop);
+    }
     return tightened;
   }));
   if (!levels.length) levels.push(Number(position.entryPrice) * (1 + (side === "long" ? 1 : -1) * globalStop / (100 * Number(position.leverage))));

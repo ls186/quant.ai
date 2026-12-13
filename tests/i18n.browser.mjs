@@ -31,6 +31,10 @@ try {
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });
+        if (url.pathname === '/api/decision-dispatch/portfolio') {
+            assert.equal(request.headers().authorization,'Bearer mock-session');
+            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles:[]}});
+        }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
         if (url.pathname === '/api/close-position') {
@@ -168,6 +172,14 @@ try {
         if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
         if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
     }
+    await page.evaluate(()=>document.querySelector('#portfolio-panel').open=true);
+    await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='shadow');
+    assert.equal(await page.inputValue('#portfolio-riskPercent'),'0.2');
+    assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);
+    assert.equal(await text('#portfolio-feedback'),'Portfolio settings loaded');
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await page.locator('#portfolio-fields input').count(),15);
+    await page.setViewportSize({width:1440,height:980});
     const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用'];
     const remaining = await page.evaluate(allowed => {
         const texts = new Set();

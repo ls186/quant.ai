@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
+import { quantEnvironment } from "../quant/environment";
 import { defaults, portfolioPolicy, type Policy } from "./policy";
 import type { PortfolioSnapshot } from "./snapshot";
 import type { Verdict } from "./planner";
@@ -16,17 +17,21 @@ export async function configuration(db: Pick<Client, "execute">) {
 	const raw = JSON.parse(String(row.value));
 	if (typeof raw.epoch !== "string" || !raw.epoch)
 		throw Error("invalid_portfolio_epoch");
-	return {
-		epoch: raw.epoch as string,
-		policy: portfolioPolicy.parse(raw.policy),
-	};
+	const policy = portfolioPolicy.parse(raw.policy);
+	if (policy.mode === "execute" && raw.environment !== quantEnvironment().id)
+		policy.mode = "shadow";
+	return { epoch: raw.epoch as string, policy };
 }
 export async function saveConfiguration(
 	db: Client,
 	policy: Policy,
 	expectedEpoch?: string,
 ) {
-	const value = { epoch: randomUUID(), policy: portfolioPolicy.parse(policy) };
+	const value = {
+		epoch: randomUUID(),
+		policy: portfolioPolicy.parse(policy),
+		environment: quantEnvironment().id,
+	};
 	const now = new Date().toISOString();
 	const tx = await db.transaction("write");
 	try {

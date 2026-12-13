@@ -1,5 +1,6 @@
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
+import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
 import {assessScannerEntryAlert, readScannerAlertExecutionPrice, scannerEntryOrderBlock, scannerAlertIocLimit} from '../../scanner/utils/scannerEntryAlert';
 import {createEntryTiming} from "../../quant/entryTiming";
 import {buildOpenOrderExecutionParams} from "../../services/openOrderExecution";
@@ -1739,7 +1740,9 @@ export async function preTradeRiskCheck(params: {
     }
     const activePositions = allPositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) !== 0);
     const logicalCountResult = await dbClient.execute("SELECT COUNT(*) AS count FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
-    const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length);
+    const {getActiveLlmRestingOrders}=await import("../../services/restingLimitOrderService");
+    const resting=await getActiveLlmRestingOrders(dbClient);
+    const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length)+resting.length;
     const mergeableLogicalPosition = await findMergeableLogicalOpenPosition({
       symbol,
       side,
@@ -1768,7 +1771,8 @@ export async function preTradeRiskCheck(params: {
         getAiLoopMaxLeverage(),
         dbClient.execute("SELECT opened_strategy, intent_note, source FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0"),
       ]);
-      const aiOwnedCount = (openRowsRes.rows as any[]).filter((row) => !isQuantManagedPosition(row)).length;
+      const aiOwnedCount = (openRowsRes.rows as any[]).filter((row) => !isQuantManagedPosition(row)).length+
+        resting.filter(r=>r.owner!=="midterm_4h_trend").length;
       if (!mergeableLogicalPosition && aiOwnedCount >= aiMaxPositions) {
         return rejectOpenRisk(
           { ...base, activePositionsCount, meta: { aiOwnedCount, aiMaxPositions, maxPositions: effectiveMaxPositions } },
@@ -2298,6 +2302,11 @@ export const openPositionTool = createTool({
     let positionCycleExecution: PositionCycleExecutionContext | undefined;
     let positionCycleCandidateOrderFilled = false;
     let positionCycleCandidateLinked = false;
+    const approval=portfolioApproval.getStore();
+    if(approval && (symbol!==approval.symbol||side!==approval.side||currentQuantContext||riskProfile!=="medium_term"||source!=="llm"))
+      return {success:false,reasonCode:"portfolio_scope",message:"组合授权与订单不匹配"};
+    if (approval) strategyForProfile="portfolio";
+    let admission:Admission|undefined;
     const openPositionActionIntentId = `open:${symbol}:${side}:${randomUUID()}`;
     let openPositionActionIntentStarted = false;
     let openPositionActionIntentFilled = false;
@@ -2337,6 +2346,7 @@ export const openPositionTool = createTool({
       ()=> (currentQuantContext.entryEstimate??currentQuantContext.entryPreparationEstimate)?.reference):undefined;
     
     try {
+      admission=await acquireAdmission(dbClient,currentQuantContext?"quant":"ai",approval?.id);
       const requiredCandidate = getDecisionExecutionState()?.candidate;
       if (
         requiredCandidate &&
@@ -2485,7 +2495,7 @@ export const openPositionTool = createTool({
           scannerSizingPlan = await planScannerRiskSizing(client,{symbol,side,leverage,
             riskProfile:positionProfile.riskProfile,advisoryMargin:amountUsdt,config:sizingConfig});
           riskSizing = scannerSizingPlan.sizing;
-          amountUsdt = requestedMarginBudget = riskSizing.margin;
+          amountUsdt = requestedMarginBudget = approval?Math.min(requestedMarginBudget,riskSizing.margin):riskSizing.margin;
           executionContext.accountSnapshot = scannerSizingPlan.account;
         }
         traceSizing("执行入口额度",amountUsdt,leverage);
@@ -3270,13 +3280,19 @@ export const openPositionTool = createTool({
       const referenceForSizing = executionReferencePrice > 0 ? executionReferencePrice : currentPrice;
       const estimateContext=quantExecutionContext.getStore();
       const estimateRevision=riskConfigRevision();
-      const executionInput = {contractInfo, executionReferencePrice, side, scannerEntryRecheck: Boolean(scannerAlert)};
+      const executionInput = {contractInfo, executionReferencePrice, side, scannerEntryRecheck: Boolean(scannerAlert||approval)};
       const executionSnapshot=estimateContext&&quantBudget?
         await withRuntimeConfigSnapshot(async()=>({execution:await buildOpenOrderExecutionParams({...executionInput,
           quantBook:executionReferenceSource==="orderbook"?{signal:estimateContext.signal,config:quantBudget}:undefined}),
           quoteMaxAgeMs:Number(await getRuntimeString('QUANT_ENTRY_QUOTE_MAX_AGE_MS','30000'))})):
         {value:{execution:await buildOpenOrderExecutionParams(executionInput),quoteMaxAgeMs:30000},digest:undefined};
       const openOrderExecution=executionSnapshot.value.execution;
+      if(approval){
+        if(exchange!=="binance"||openOrderExecution.executionType!=="protected_ioc"||executionReferenceSource!=="orderbook"||
+          adjustedLeverage!==approval.leverage|| (side==="long"?executionReferencePrice>approval.price:executionReferencePrice<approval.price))
+          return {success:false,reasonCode:"portfolio_quote",message:"组合报价或杠杆已变化"};
+        openOrderExecution.price=side==="long"?Math.min(openOrderExecution.price,approval.price):Math.max(openOrderExecution.price,approval.price);
+      }
       const binanceQuantIoc = exchange === "binance" && quantSignalForSizing &&
         (openOrderExecution.executionType === "protected_ioc" || openOrderExecution.executionType === "passive_maker");
       if (binanceQuantIoc && !quantSignalForSizing.validation && quantSignalForSizing.strategy !== "minute_scalp" &&
@@ -3391,7 +3407,8 @@ export const openPositionTool = createTool({
         maxSize,
       );
 
-      let size = side === "long" ? quantity : -quantity;
+      const boundedQuantity=approval?Math.min(quantity,approval.quantity):quantity;
+      let size = side === "long" ? boundedQuantity : -boundedQuantity;
 
       // 保护：任何情况下不允许 size 为 0
       if (size === 0) {
@@ -3503,6 +3520,9 @@ export const openPositionTool = createTool({
       assertQuantEntryAllowed();
       if (await existingContractLeverage(dbClient, client, symbol) !== sharedLeverage) throw new Error("提交前共享仓位杠杆发生变化");
       if (sharedLeverage === undefined) {
+        await admission!.check();
+        if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
+        await approval?.beforeLeverage();
         const leverageConfirmation = await client.setLeverage(contract, adjustedLeverage);
         if (quantExecutionContext.getStore()) assertQuantLeverageConfirmation(leverageConfirmation, adjustedLeverage, Math.abs(size) * quantoMultiplier * sizingPrice);
       }
@@ -3539,6 +3559,9 @@ export const openPositionTool = createTool({
         const readAccount = submissionAccountRead(() => client.getFuturesAccount());
         await assertSizingBudget(readAccount);
         await assertAccountRiskIncreaseAllowed(dbClient, readAccount);
+        await admission!.check();
+        if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
+        if(approval)await approval.beforeSend(openPositionActionIntentId,size,openOrderExecution.price,adjustedLeverage);
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };
@@ -3549,6 +3572,7 @@ export const openPositionTool = createTool({
         tif: openOrderExecution.tif,
         ...(validatedPositionCycleCandidateId || bridgeOrderContext.getStore()?.signalId ? { clientOrderId: `c${randomUUID().replaceAll("-", "").slice(0, 24)}` } : {}),
         ...(quantExecutionContext.getStore() || validatedPositionCycleCandidateId ? { expectedLeverage: adjustedLeverage } : {}),
+        ...(approval?{clientOrderId:approval.id,expectedLeverage:approval.leverage}:{}),
         beforeSend: recheckOpenBeforeSend,
       };
       const quantSubmission = quantExecutionContext.getStore();
@@ -3901,9 +3925,9 @@ export const openPositionTool = createTool({
       let fee = positionValue * (feeRates.taker ?? 0.0005);
       
   // 中文注释：计算初始止损/止盈（基于ATR与趋势通道）
-  let initialStopLoss: number | null = positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
+  let initialStopLoss: number | null = approval?.stop ?? positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
   let initialTakeProfit: number | null = positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null;
-  if (!quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
+  if (!approval && !quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
   try {
     // 中文注释：获取15m与1h K线用于 ATR 与通道估算
     const candles15m = await client.getFuturesCandles(contract, "15m", 80);
@@ -4408,6 +4432,7 @@ export const openPositionTool = createTool({
           logger.warn(`更新开仓动作意图失败: ${openPositionActionIntentId} ${intentError?.message || intentError}`);
         });
       }
+      await admission?.release().catch(e=>logger.error("释放开仓预留失败",e));
       releaseSymbolActionLock(openActionLock);
       releaseExecution();
       if (
@@ -4625,6 +4650,7 @@ export const closePositionTool = createTool({
       closeDbClient = createClient({
         url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
       });
+      if(await staleDecision(closeDbClient))return {success:false,reasonCode:"decision_changed",message:"决策权限已失效"};
       const dispatchExecutionBlock=await dispatchExecutionGuard(closeDbClient);
       if(dispatchExecutionBlock)return {success:false,reasonCode:'dispatch_expired',message:dispatchExecutionBlock};
       const symbolLookup = positionUid ? await closeDbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid = ?", args: [positionUid] }) : null;
@@ -4645,7 +4671,8 @@ export const closePositionTool = createTool({
       const validationProfit = validationContext?.reason === VALIDATION_PROFIT_EXIT_REASON;
       releaseExecution = tryAcquireTradeExecution(executionSymbol, false);
       if (!releaseExecution) {
-        if (!validationProfit && !previousHalt?.closeRequired && force && closePercentage===100) {
+        if (!getDecisionExecutionState() && tradeExitContext.getStore()?.source!=="unified_position_review" &&
+            !validationProfit && !previousHalt?.closeRequired && force && closePercentage===100) {
           const busyRows = symbolLookup?.rows ?? (await closeDbClient.execute({sql:"SELECT * FROM positions WHERE symbol=? AND ABS(CAST(quantity AS REAL))>0",args:[executionSymbol]})).rows;
           const matches = busyRows.filter(row => (!requestedSide || row.side===requestedSide) && (!requestedSymbol || normalizeSymbol(String(row.symbol))===requestedSymbol));
           const busyPosition = matches.length===1 ? matches[0] : undefined;
@@ -4697,6 +4724,13 @@ export const closePositionTool = createTool({
           reasonCode: "quant_position_protected",
           message: `${targetPosition.symbol} 仓位（${targetPosition.position_uid}）属于【${ownerTag}】，由量化引擎独立风控与退出，AI 循环仅可只读参考，禁止平仓`,
         };
+      }
+      if(isAiManagedCloseAttempt){
+        const scope=getDecisionExecutionState();
+        if(!targetPosition||!positionUid||scope?.scannerAlertReadOnly||scope?.inventoryMismatch||
+           !["llm","scanner"].includes(String(targetPosition.source))||
+           !(await closeDbClient.execute({sql:"SELECT 1 FROM trades WHERE position_uid=? AND order_id=? AND symbol=? AND side=? AND type='open' AND status='filled' LIMIT 1",args:[positionUid,targetPosition.entry_order_id,targetPosition.symbol,targetPosition.side]})).rows.length)
+          return {success:false,reasonCode:"ai_position_unverified",message:"AI 平仓需指定已核验归属的持仓 UID"};
       }
       // The trade execution lock is held: a reduction while AI was reviewing invalidates its old basis.
       // Check before persisting any full-exit authorization or preparing an exchange order.
@@ -4914,6 +4948,8 @@ export const closePositionTool = createTool({
         reduceOnly: true,
       };
       const recheckDispatchClose=async()=>{
+        if(await staleDecision(closeDbClient!))throw new OrderNotSubmittedError("decision_changed");
+        await portfolioExitCheck.getStore()?.();
         if(!dispatchContext.getStore())return;
         const block=await dispatchExecutionGuard(closeDbClient!);
         if(block)throw new OrderNotSubmittedError(block);
@@ -5312,7 +5348,9 @@ export async function addPositionTool(params: {
   if (!release) return { success: false, message: "账户增仓或该币种交易正在执行" };
   let accountingPending = false;
   let additionIntentId: string | undefined;
+  let admission:Admission|undefined;
   try {
+    admission=await acquireAdmission(dbClient,"addition");
     if (!params.positionUid || !Number.isFinite(params.qty) || params.qty <= 0) throw new Error("加仓必须指定逻辑仓与有效数量");
     const rowResult = await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0", args: [params.positionUid] });
     const row = rowResult.rows[0];
@@ -5358,6 +5396,8 @@ export async function addPositionTool(params: {
           persistLayer:process.env.DISABLE_LAYER_PERSISTENCE!=="true",reason:params.reason||"position_add"}}});
     const order = await submitQuantOrder(dbClient, client, additionIntentId, assertQuantEntryAllowed, async () => {
       await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount());
+      await admission!.check();
+      if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
       assertQuantEntryAllowed();
     });
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -5382,7 +5422,7 @@ export async function addPositionTool(params: {
       catch(protectionError) {await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);}
     }
     return { success: false, message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
-  } finally { release(); }
+  } finally { release(); await admission?.release(); }
 }
 
 /**

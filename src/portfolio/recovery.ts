@@ -1,0 +1,328 @@
+import type { Client } from "@libsql/client";
+import type { IExchangeClient } from "../services/exchangeClient";
+import { quantEnvironment } from "../quant/environment";
+import { parseFilledOrder } from "../utils/orderUtils";
+import { acquireAdmission } from "./admission";
+import {
+	buildExchangePositionKey,
+	createPositionUid,
+} from "../utils/positionProfiles";
+import { ensureNativeProtection } from "../services/nativeProtection";
+import { protectiveStopMatches } from "../services/protectiveStopDetails";
+import { latchAccountHalt } from "../services/accountSafety";
+import { executionAvailable, finishReservation } from "./reservation";
+import { adjudicate } from "./planner";
+import type { PortfolioSnapshot } from "./snapshot";
+
+const pending = ["sending", "uncertain"];
+export async function resolvePortfolioOrder(
+	db: Client,
+	client: IExchangeClient,
+	id: string,
+) {
+	const writer = await acquireAdmission(db, "portfolio_recovery", id);
+	try {
+		return await reconcile(db, client, id, writer.check);
+	} finally {
+		await writer.release();
+	}
+}
+async function reconcile(
+	db: Client,
+	client: IExchangeClient,
+	id: string,
+	check: () => Promise<void>,
+) {
+	const env = quantEnvironment();
+	if (!executionAvailable()) throw Error("testnet_only");
+	const row = (
+		await db.execute({
+			sql: `SELECT r.*,c.snapshot,c.proposal,a.receipt FROM account_risk_reservations r
+ JOIN ai_portfolio_cycles c ON c.id=r.cycle_id JOIN ai_portfolio_actions a ON a.intent_id=r.id
+ WHERE r.id=? AND r.environment=? AND r.owner='ai'`,
+			args: [id, env.id],
+		})
+	).rows[0];
+	if (!row || !pending.includes(String(row.status))) return false;
+	const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
+	const v = adjudicate(s, JSON.parse(String(row.proposal)), s.asOf);
+	if (!v.entry || s.environment !== env.id || s.snapshotId !== row.cycle_id)
+		throw Error("recovery_binding");
+	const q = v.entry.candidate.quote;
+	const request = JSON.parse(String(row.receipt));
+	const contract = q.symbol + "_USDT";
+	const raw = await client.getOrderByClientId(id, contract);
+	if (
+		!raw ||
+		!raw.id ||
+		raw.clientOrderId !== id ||
+		raw.contract !== contract ||
+		raw.positionSide !== q.side ||
+		raw.reduceOnly ||
+		raw.closePosition ||
+		raw.orderType !== "limit" ||
+		Number(raw.size) !== request.size ||
+		Number(raw.price) !== request.price ||
+		Math.abs(request.size) > v.entry.sizing.quantity ||
+		(q.side === "long" ? request.size <= 0 : request.size >= 0) ||
+		raw.filled == null
+	)
+		throw Error("unverified_receipt");
+	const parsed = parseFilledOrder(raw);
+	const orderId = String(raw.id);
+	if (
+		!parsed.isTerminal ||
+		!Number.isFinite(Number(raw.filled)) ||
+		String(raw.filled).trim() === "" ||
+		Number(raw.filled) < 0 ||
+		Number(raw.filled) !== parsed.filledSize ||
+		parsed.filledSize > Math.abs(request.size)
+	)
+		return false;
+	if (parsed.filledSize === 0) {
+		if (!["cancelled", "expired", "rejected"].includes(parsed.status))
+			return false;
+		await db.execute({
+			sql: "UPDATE position_action_intents SET status='failed' WHERE intent_id=? AND status IN ('uncertain','pending')",
+			args: [request.intent],
+		});
+		return finishReservation(db, id, pending, "released", "unfilled", {
+			orderId,
+			quantity: 0,
+		});
+	}
+	const qty = parsed.filledSize;
+	const positions = await client.getPositions(2, { forceRefresh: true });
+	const matching = positions.filter(
+		(p) => p.contract === contract && Number(p.size) !== 0,
+	);
+	if (
+		matching.length !== 1 ||
+		!Number.isFinite(Number(matching[0].size)) ||
+		Math.abs(Math.abs(Number(matching[0].size)) - qty) > 1e-9 ||
+		(String(matching[0].positionSide || "").toLowerCase() ||
+			(Number(matching[0].size) < 0 ? "short" : "long")) !== q.side
+	)
+		throw Error("recovery_inventory");
+	const fills = (
+		await client.getExecutionFills(contract, {
+			startTime: s.asOf - 60000,
+			endTime: Date.now() + 5000,
+			expectedOrder: { id: orderId, quantity: qty },
+		})
+	).filter((f) => f.orderId === orderId);
+	if (
+		!fills.length ||
+		new Set(fills.map((f) => f.id)).size !== fills.length ||
+		fills.some(
+			(f) =>
+				f.contract !== contract ||
+				f.positionSide !== q.side ||
+				f.side !== (q.side === "long" ? "buy" : "sell") ||
+				f.feeCurrency !== "USDT" ||
+				!Number.isFinite(f.fee) ||
+				!f.id ||
+				!Number.isFinite(f.price) ||
+				!Number.isFinite(f.quantity) ||
+				!(f.price > 0) ||
+				!(f.quantity > 0),
+		) ||
+		Math.abs(fills.reduce((n, f) => n + f.quantity, 0) - qty) > 1e-9
+	)
+		throw Error("recovery_fills");
+	const price = fills.reduce((n, f) => n + f.price * f.quantity, 0) / qty;
+	const fee = fills.reduce((n, f) => n + f.fee, 0);
+	if (
+		!Number.isFinite(price) ||
+		price <= 0 ||
+		(q.side === "long"
+			? price > request.price + 1e-8 || price <= q.stop
+			: price < request.price - 1e-8 || price >= q.stop)
+	)
+		throw Error("fill_outside_plan");
+	const uid = createPositionUid({ ...q, riskProfile: "medium_term", orderId });
+	const timestamp = new Date(
+		Math.min(...fills.map((f) => f.timestamp)),
+	).toISOString();
+	await check();
+	const tx = await db.transaction("write");
+	try {
+		const p = (
+			await tx.execute({
+				sql: "SELECT * FROM positions WHERE position_uid=? OR (symbol=? AND ABS(quantity)>0)",
+				args: [uid, q.symbol],
+			})
+		).rows;
+		if (
+			p.length > 1 ||
+			(p.length &&
+				!(
+					p[0].position_uid === uid &&
+					String(p[0].entry_order_id) === orderId &&
+					p[0].side === q.side &&
+					p[0].source === "llm" &&
+					Math.abs(Number(p[0].quantity) - qty) < 1e-9
+				))
+		)
+			throw Error("recovery_conflict");
+		if (!p.length)
+			await tx.execute({
+				sql: `INSERT INTO positions(position_uid,exchange,exchange_position_key,symbol,side,quantity,entry_price,current_price,
+   liquidation_price,unrealized_pnl,leverage,stop_loss,entry_order_id,opened_at,risk_profile,time_horizon,source,opened_strategy,intent_note)
+   VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?,'medium_term','medium_term','llm','portfolio',?)`,
+				args: [
+					uid,
+					env.exchange,
+					buildExchangePositionKey({
+						exchange: env.exchange,
+						symbol: q.symbol,
+						side: q.side,
+					}),
+					q.symbol,
+					q.side,
+					qty,
+					price,
+					price,
+					request.leverage,
+					q.stop,
+					orderId,
+					timestamp,
+					"portfolio:" + id,
+				],
+			});
+		const existing = (
+			await tx.execute({
+				sql: "SELECT position_uid,quantity FROM trades WHERE symbol=? AND order_id=? AND type='open'",
+				args: [q.symbol, orderId],
+			})
+		).rows;
+		if (
+			existing.length > 1 ||
+			(existing.length &&
+				(existing[0].position_uid !== uid ||
+					Math.abs(Number(existing[0].quantity) - qty) > 1e-9))
+		)
+			throw Error("recovery_trade_conflict");
+		if (!existing.length)
+			await tx.execute({
+				sql: `INSERT INTO trades(order_id,symbol,position_uid,side,type,price,quantity,leverage,fee,timestamp,status)
+    VALUES(?,?,?,?,'open',?,?,?,?,?,'filled')`,
+				args: [
+					orderId,
+					q.symbol,
+					uid,
+					q.side,
+					price,
+					qty,
+					request.leverage,
+					fee,
+					timestamp,
+				],
+			});
+		const thesis = {
+			id: v.entry.candidate.id,
+			exitPermission: s.exitPermission,
+			evidence: v.plan.evidenceIds,
+			nextReview: v.plan.nextReviewRuleId,
+			invalidation: "hourly_close_crosses_stop",
+			invalidAt: q.stop,
+			expires: s.asOf + 86400000,
+			reason: v.plan.choices.find((c) => c.action === "select")?.reasonCode,
+		};
+		await tx.execute({
+			sql: "INSERT INTO ai_position_theses VALUES(?,?,1,?,?,?) ON CONFLICT DO NOTHING",
+			args: [env.id, uid, s.snapshotId, JSON.stringify(thesis), Date.now()],
+		});
+		await tx.execute({
+			sql: "UPDATE position_action_intents SET status='committed',order_id=? WHERE intent_id=?",
+			args: [orderId, request.intent],
+		});
+		await tx.commit();
+	} catch (e) {
+		await tx.rollback();
+		throw e;
+	} finally {
+		tx.close();
+	}
+	await ensureNativeProtection(db, client);
+	const native = (
+		await db.execute({
+			sql: "SELECT order_id FROM native_protection_intents WHERE environment=? AND contract=? AND side=? AND status='verified' ORDER BY updated_at DESC LIMIT 1",
+			args: [env.id, contract, q.side],
+		})
+	).rows[0];
+	const stop =
+		native?.order_id && client.getProtectiveStop
+			? await client.getProtectiveStop(contract, String(native.order_id))
+			: null;
+	if (
+		!stop ||
+		stop.id !== native?.order_id ||
+		!protectiveStopMatches(stop, { contract, side: q.side, price: q.stop })
+	)
+		throw Error("recovery_protection");
+	return finishReservation(db, id, pending, "settled", "protected", {
+		uid,
+		orderId,
+		quantity: qty,
+		fee,
+		price,
+		stopId: stop.id,
+		fillIds: fills.map((f) => f.id),
+	});
+}
+
+// Reconcile without resubmission, including after switching back to the legacy runtime.
+export async function recoverPortfolio(db: Client, client: IExchangeClient) {
+	if (!executionAvailable()) return;
+	const exists = (
+		await db.execute(
+			"SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_risk_reservations'",
+		)
+	).rows.length;
+	if (!exists) return;
+	const env = quantEnvironment().id;
+	const now = Date.now();
+	await db.execute({
+		sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'expired' END,reason='interrupted',updated=? WHERE environment=? AND status IN ('planning','validated','reviewing') AND expires<?",
+		args: [now, env, now - 120000],
+	});
+	const rows = (
+		await db.execute({
+			sql: `SELECT r.id,r.status,c.expires FROM account_risk_reservations r JOIN ai_portfolio_cycles c ON c.id=r.cycle_id
+ WHERE r.environment=? AND r.owner='ai' AND r.status IN ('reserved','sending','uncertain')
+ AND NOT EXISTS(SELECT 1 FROM system_config WHERE key=? AND json_extract(value,'$.until')>?)`,
+			args: [env, "entry-writer:" + env, Date.now()],
+		})
+	).rows;
+	for (const row of rows) {
+		const id = String(row.id);
+		if (row.status === "reserved") {
+			if (Number(row.expires) <= Date.now())
+				await finishReservation(
+					db,
+					id,
+					["reserved"],
+					"released",
+					"expired_before_send",
+				);
+			continue;
+		}
+		try {
+			if (await resolvePortfolioOrder(db, client, id)) continue;
+		} catch (e) {
+			if (String(e).includes("risk_writer_busy")) continue;
+		}
+		if (
+			!(await finishReservation(
+				db,
+				id,
+				pending,
+				"uncertain",
+				"pending_reconciliation",
+			))
+		)
+			continue;
+		await latchAccountHalt(db, "portfolio_uncertain:" + id);
+	}
+}

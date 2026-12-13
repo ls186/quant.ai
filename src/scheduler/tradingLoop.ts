@@ -1702,8 +1702,15 @@ async function executeTradingDecision(opts: TradingDecisionOptions | undefined,
     if (trigger?.positionCycleCandidateId && trigger.positionCycleTargetProfile)
       setDecisionPositionCycleCandidateContext({candidateId:trigger.positionCycleCandidateId,
         symbol:trigger.symbol,targetProfile:trigger.positionCycleTargetProfile});
-    const outcome = await evaluate(opts);
-    return {...outcome, ...(state.deferredScannerAlertId ? {deferredScannerAlertId:state.deferredScannerAlertId} : {})};
+    state.operationMode=await getOperationMode();
+    const cfg=await portfolioConfiguration(dbClient);
+    state.decisionEpoch=cfg.epoch;
+    if(state.operationMode==="trading_loop"&&cfg.policy.mode!=="legacy")
+      return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式已接管周期决策"};
+    try {
+      const outcome = await evaluate(opts);
+      return {...outcome, ...(state.deferredScannerAlertId ? {deferredScannerAlertId:state.deferredScannerAlertId} : {})};
+    }finally{state.revoked=true;}
   });
 }
 
@@ -2865,8 +2872,11 @@ export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: 
       if(policy.mode!=="legacy"){
         if(reminder)return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式不消费扫描器入场凭据"};
         const interval=tradingIntervalMs(await getRuntimeString("TRADING_INTERVAL_MINUTES",String(DEFAULT_TRADING_INTERVAL_MINUTES)));
-        const options={dispatchKind:"portfolio",epoch,cycle:String(Math.floor(Date.now()/interval))};
-        return dispatchDecision(options,"periodic",async()=>{
+        const review=opts?.triggerInfo?.details==="funding_rate_critical"?"funding":opts?.triggerInfo||opts?.focusSymbols?"alert":undefined;
+        const cycle=String(Math.floor(Date.now()/interval));
+        const focusSymbols=opts?.focusSymbols??(opts?.triggerInfo?[opts.triggerInfo.symbol]:[]);
+        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols};
+        return await dispatchDecision(options,review?"alert":"periodic",async()=>{
           const {runPortfolio}=await import("../portfolio/runtime");
           return runPortfolio(dbClient,options);
         });
@@ -3297,7 +3307,17 @@ async function checkAndTriggerSignals() {
       stopTradingLoop();
       return;
     }
-    if(await getOperationMode()==="trading_loop"&&(await portfolioConfiguration(dbClient)).policy.mode!=="legacy")return;
+    if(await getOperationMode()==="trading_loop"){
+      const cfg=await portfolioConfiguration(dbClient);
+      if(cfg.policy.mode!=="legacy"){
+        const {dueReview}=await import("../portfolio/review");
+        const {quantEnvironment}=await import("../quant/environment");
+        const config=await loadDispatchConfig(dbClient);
+        const focusSymbols=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0);
+        if(focusSymbols.length)await runDecisionOnce({focusSymbols,dispatchSource:"alert"});
+        return;
+      }
+    }
     // 决策执行期间禁用信号触发
     if (isDecisionRunning && !(await loadDispatchConfig(dbClient)).enabled) {
       logger.info("跳过信号触发：交易决策正在执行");

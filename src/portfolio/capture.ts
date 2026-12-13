@@ -28,6 +28,7 @@ import {
 } from "./snapshot";
 import type { Policy } from "./policy";
 import { initPortfolio } from "./store";
+import { dayLoss } from "./loss";
 
 function positive(x: unknown) {
 	const n = Number(x);
@@ -71,12 +72,26 @@ async function readMarket(
 		openInterest: optional(oi?.openInterest),
 	};
 }
+export async function exitPermission() {
+	const { getTradingStrategy, getStrategyParams } = await import(
+		"../agents/tradingAgent"
+	);
+	const strategy = getTradingStrategy(),
+		params = getStrategyParams(strategy);
+	return {
+		strategy,
+		allowed:
+			!params.enableCodeLevelProtection ||
+			params.allowAiOverrideProtection === true,
+	};
+}
 export async function readBook(
 	db: Client,
 	client: IExchangeClient,
 	environment: string,
 	policy: Policy,
 	now: number,
+	selfIntent = "",
 ) {
 	const blocks: string[] = [];
 	const ledger = (
@@ -196,7 +211,14 @@ export async function readBook(
 			fingerprint: positionFingerprint(row),
 			profile: String(row.risk_profile),
 			thesis,
-			canExit: !!(proof && thesis && owner === "ai" && !differences.length),
+			canExit: !!(
+				proof &&
+				thesis?.exitPermission?.allowed === true &&
+				owner === "ai" &&
+				row.opened_strategy === "portfolio" &&
+				!differences.length &&
+				(await exitPermission()).allowed
+			),
 		});
 	}
 	const orders: Reservation[] = [];
@@ -220,6 +242,15 @@ export async function readBook(
 			notional: positive(r.notional) * ratio,
 		});
 	}
+	if (
+		tables.has("quant_order_intents") &&
+		(
+			await db.execute(
+				"SELECT 1 FROM quant_order_intents WHERE status NOT IN ('completed','unfilled','aborted') LIMIT 1",
+			)
+		).rows.length
+	)
+		blocks.push("quant_pending");
 	const pending = await client.getPendingOrderRisk();
 	if (!Array.isArray(pending) || pending.some((p) => p.reduceOnly !== true))
 		blocks.push("pending_order");
@@ -236,9 +267,10 @@ export async function readBook(
 	if (
 		tables.has("position_action_intents") &&
 		(
-			await db.execute(
-				"SELECT 1 FROM position_action_intents WHERE status NOT IN ('failed','committed') LIMIT 1",
-			)
+			await db.execute({
+				sql: "SELECT 1 FROM position_action_intents WHERE status NOT IN ('failed','committed') AND intent_id<>? LIMIT 1",
+				args: [selfIntent],
+			})
 		).rows.length
 	)
 		blocks.push("action_pending");
@@ -323,16 +355,10 @@ export async function capturePortfolio(input: {
 	)
 		throw Error("risk_unavailable");
 	const asOf = now();
-	const start =
-		Math.floor((asOf + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
-	const day = (
-		await db.execute({
-			sql: `SELECT COALESCE(SUM(CASE WHEN pnl<0 THEN -pnl ELSE 0 END),0) loss,
- COUNT(*)-COUNT(pnl) invalid FROM trades WHERE type='close' AND status='filled' AND julianday(timestamp)>=julianday(?)`,
-			args: [new Date(start).toISOString()],
-		})
-	).rows[0];
-	if (day.invalid) blocks.push("daily_loss_unknown");
+	const dailyLoss = await dayLoss(db, environment, asOf).catch(() => {
+		blocks.push("daily_loss_unknown");
+		return policy.dailyLoss;
+	});
 	if (event.blocked) blocks.push("event_risk");
 	if (halt || mode !== "normal") blocks.push("account_halt");
 	return buildPortfolioSnapshot({
@@ -345,6 +371,7 @@ export async function capturePortfolio(input: {
 		orders,
 		blocks,
 		events: event.reasons,
+		exitPermission: await exitPermission(),
 		asOf,
 		markets,
 		account: {
@@ -353,7 +380,7 @@ export async function capturePortfolio(input: {
 			equity: positive(verified.currentEquity),
 			wallet: Number(account.total),
 			available: Number(account.available),
-			dailyLoss: Number(day.loss),
+			dailyLoss,
 			remainingLoss: verified.remainingLossCapacity,
 			blocked: verified.blockNew,
 			warn: verified.warn,

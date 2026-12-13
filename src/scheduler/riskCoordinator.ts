@@ -272,6 +272,12 @@ function initializeRiskCoordinator(manual = false) {
     intervalMs: 5 * 1000,
     task: async () => {
       await syncLlmRestingOrders();
+      const {recoverPortfolio}=await import("../portfolio/recovery");
+      const {executionAvailable}=await import("../portfolio/reservation");
+      if(executionAvailable()){
+        const db=createClient({url:process.env.DATABASE_URL||"file:./.voltagent/trading.db"});
+        try{await recoverPortfolio(db,createExchangeClient());}finally{db.close();}
+      }
     },
     onError: (error) => logger.warn(`中长线被动挂单后台巡检失败: ${String(error)}`),
   });
