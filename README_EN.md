@@ -15,6 +15,10 @@
 
 [简体中文](./README.md) | **English** | [日本語](./README_JA.md) | [한국어](./README_KO.md)
 
+<br />
+
+<img src="./docs/images/01-dashboard.png" alt="Quant.AI Dark HUD Dashboard Overview" width="100%" />
+
 </div>
 
 ---
@@ -28,6 +32,7 @@
 ## Table of Contents
 
 - [Core Features](#core-features)
+- [Screenshots & Highlights](#screenshots--highlights)
 - [System Architecture](#system-architecture)
 - [Supported Exchanges & Tech Stack](#supported-exchanges--tech-stack)
 - [Quick Start](#quick-start)
@@ -72,6 +77,54 @@
 ### 5. Responsive Dark HUD Web Dashboard
 - Designed for **Desktop, Foldable, and Mobile** viewports: real-time equity curve, active positions & open limit orders on interactive K-line charts, quant workspace, backtest lab, AI decision logs, operational diagnostics, and unified configuration;
 - Password/session auth, read-only edit lock, secondary confirmation for sensitive actions, and Telegram / Webhook / Bark notifications.
+
+---
+
+## Screenshots & Highlights
+
+> All screenshots below are captured directly from the real Quant.AI web console rendered with sanitized demo data (no live account or personal data included).
+
+### 1. Dark HUD Trading Overview
+![Dashboard Overview](./docs/images/01-dashboard.png)
+
+- **Unified Risk & Equity Visibility**: Live market ticker bar, operational safety status badge, dual-line wallet balance & real-time equity curve, unrealized PnL, and drawdown tracking from peak equity.
+- **Clear Mode Transparency**: Top-right badges display the active strategy engine profile (e.g., `DUAL-QUANT (15M + 4H)`) and optional pipeline state at a glance.
+
+### 2. Positions, Open Orders & Interactive K-Line Protection Levels
+![Portfolio and K-Line](./docs/images/02-portfolio-kline.png)
+
+- **Real-Time Portfolio Management**: Consolidates active positions (margin, portfolio ROE, leverage, strategy attribution) alongside resting GTX limit orders and exchange-native stop orders.
+- **On-Chart Protection Overlay**: Powered by Lightweight Charts, automatically overlaying entry price, partial take-profit markers, resting limit orders, and native stop levels directly on the candlestick chart.
+
+### 3. Deterministic Dual-Engine Quant Center (15m + 4H)
+![Dual-Engine Quant Center](./docs/images/03-quant-dual-engine.png)
+
+- **Zero LLM Cost, 24×7 Autonomous**: Runs the 15m short-term range-reversion engine and the 4H mid-term EMA20 GTX trend engine independently without relying on the scanner or LLM loops.
+- **Full 4H Structural Telemetry**: Shows the BTC 4H macro bias filter, concurrency & risk caps, `+2.0R` 50% partial TP + breakeven / `4.0R` runner rules, plus per-symbol ADX, Efficiency Ratio (ER), EMA20 distance, and decision reasoning.
+
+### 4. Intelligent Backtest · AI Quant Lab (100% Live-Parity)
+![Intelligent Backtest Lab](./docs/images/04-intelligent-backtest.png)
+
+- **Same Engine as Production**: Replays historical 15m/1H cached candles through the exact live strategy code using pessimistic stop-loss-first intra-bar fills.
+- **Multi-Fold Walk-Forward & Overfitting Review**: Breaks down net PnL, Profit Factor, Calmar ratio, max drawdown, long/short attribution, bull/range/bear fold consistency, per-symbol contribution, and optional read-only LLM overfitting diagnosis with guarded one-click apply.
+
+### 5. Market Signal Scanner & Liquidity-First Discovery
+![Market Signal Scanner](./docs/images/05-market-scanner.png)
+
+- **Hot-Switchable with AI Loop**: Clean mutually exclusive switching between Signal Scanner mode and AI Loop mode; disabling the scanner pipeline saves CPU/DB overhead without interrupting the 15m/4H quant engines.
+- **Graded Signal Stream**: Displays S/A/B graded signals with score, trigger price, direction, and exact triggered filter breakdown backed by liquidity-first weighted symbol discovery.
+
+### 6. One-Click Capital Scaling & Account Risk Guardrails
+![One-Click Capital Scaling](./docs/images/06-capital-scaling-risk.png)
+
+- **Effortless Re-Calibration After Deposits/Withdrawals**: Reads live exchange equity, detects drift against the current 15m budget tier, and previews proportional updates across 7 quant budget parameters + 2 account-level risk floors (while the 4H engine scales automatically by live equity percentage).
+- **Anti-False-Halt Guard**: Validates safe headroom above account stop-loss lines before atomically applying changes.
+
+### 7. Transparent AI Decision Audit Trail (Optional)
+![AI Decision Audit](./docs/images/07-ai-decisions.png)
+
+- **End-to-End Traceability**: Audits every optional AI cycle with structured reasoning, symbol/side/trigger context, and exact tool-call counts and results.
+- **Strict Ownership Isolation**: AI has read-only awareness of deterministic 15m/4H quant positions and is prevented by the unified ownership matrix from closing or altering quant stops.
 
 ---
 
