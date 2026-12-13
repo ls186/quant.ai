@@ -1,0 +1,285 @@
+import {withExecutionCostContext, executionCostEmergency} from '../services/executionCostEvidence';
+import { saveSubmissionReceipt } from './submissionReceipt';
+import {makePoolExitCheckpoint,assertPoolExitCheckpoint,type PoolExitCheckpoint} from "./poolExitCheckpoint";
+import {validateMultiTargetExit,assertMultiTargetDispatch,type MultiTargetExit} from "./multiTargetPoolExit";
+import { assertRuntimeConfigSnapshot,RuntimeConfigChangedError } from "../utils/runtimeConfig";
+import type { EntrySizing } from "../services/entryRiskSizing";
+import {QuantEntryBlockedError} from './entryGuard';
+import type { LeverageSelectionEvidence } from "./leverageSelection";
+import type { EntryCompatibilityEvidence } from "./entryCompatibility";
+import type { GateCloseAllReceipt } from "./externalCloseObservation";
+import type { EmergencyPoolCapture } from './emergencyPool';
+import { randomBytes } from "node:crypto";
+import type { Client } from "@libsql/client";
+import type { IExchangeClient } from "../services/exchangeClient";
+import type { QuantConfig, QuantSignal } from "./strategies";
+import type { QuantAllocation } from "./portfolio";
+import { assertQuantEnvironment } from "./environment";
+import { initQuantStorage } from "./storage";
+import { exchangeIdentifier } from "../utils/exchangeIdentifier";
+import { OrderNotSubmittedError } from "../services/orderSubmissionError";
+import {ConfirmedOrderRejectedError,saveConfirmedOrderRejection} from '../services/confirmedOrderRejection';
+import type { QuantExitRisk } from "./exitPolicy";
+import { matchesExitQuantity, VALIDATION_PROFIT_EXIT_REASON, type TradeExitContext } from "./exitContext";
+import type { RiskResolutionEvidence } from "./riskObservation";
+import type { CloseSizePlan } from "../utils/closeSizePlan";
+import { validatePositionPoolPlan, type PositionPoolClosePlan } from "./positionPoolProof";
+import { validatePositionAddition, type PositionAdditionPlan } from "./positionAddition";
+import {recordStructureReviewSettlement} from './structureReviewSettlement';
+import type {QuantEntryEstimate} from './entryEstimate';
+import type {EntryTimingSnapshot} from './entryTiming';
+import {assertQuantQuoteFresh} from './entryEstimate';
+import {assertQuantSignalConfigRevision,type QuantSignalConfig} from './signalConfig';
+import type {QuantOrderBudget} from './orderBudget';
+import { assertLegacyCloseEnvironment, validateLegacyClose, type LegacyClosePlan } from './legacyCloseSettlement';
+
+export type QuantOrderRequest = Parameters<IExchangeClient["placeOrder"]>[0];
+export type QuantOrderContext = {
+  legacyClose?: LegacyClosePlan;
+  entryTiming?:EntryTimingSnapshot;
+  riskSizing?: EntrySizing;
+  sizingAuditId?: string;
+  entryEstimate?:QuantEntryEstimate;
+  /** Observational submission budget; historical intents may not have this field. */
+  entryBudget?:QuantOrderBudget;
+  signalConfig?:QuantSignalConfig;
+  portfolio?: {ranking:unknown;allocation:QuantAllocation;finalAllocation?:QuantAllocation};
+  signal?: QuantSignal;
+  config?: QuantConfig;
+  intentNote?: string;
+  actionIntentId?: string;
+  leverage?: number;
+  position?: Record<string, unknown>;
+  emergency?: boolean;
+  emergencyPool?: EmergencyPoolCapture;
+  /** Only the original, filled open may authorize its immediate reduce-only rollback. */
+  parentOrderIntentId?: string;
+  exitRisk?: QuantExitRisk;
+  /** Enforce stop-compatible leverage on fills from orders prepared under this rule. */
+  validationStopLeverageVersion?: 1;
+  initialProtection?: RiskResolutionEvidence;
+  entryCompatibility?: EntryCompatibilityEvidence;
+  leverageSelection?: LeverageSelectionEvidence;
+  exitContext?: TradeExitContext;
+  closeSizePlan?: CloseSizePlan;
+  fullExitPositionUid?: string;
+  /** Scanner candidate closes share this journal but retain their own account attribution. */
+  positionCycleCandidateId?: string;
+  positionPool?: PositionPoolClosePlan;
+  poolExitCheckpoint?: PoolExitCheckpoint;
+  multiTargetExit?: MultiTargetExit;
+  positionAddition?: PositionAdditionPlan;
+  /** Imported terminal exchange order; recovery must never submit or cancel it. */
+  externalObservedOrder?: { parentIntentId: string; orderId: string; receipt?: GateCloseAllReceipt };
+};
+export type QuantOrderStatus = "prepared" | "submitted" | "acknowledged" | "uncertain" | "accounting" | "completed" | "unfilled" | "aborted";
+export interface QuantOrderIntent {
+  client_order_id: string;
+  environment: string;
+  execution: "testnet" | "live";
+  symbol: string;
+  action: "open" | "close";
+  order_id: string | null;
+  status: QuantOrderStatus;
+  request_json: string;
+  context_json: string;
+  created_at: string;
+  updated_at: string;
+  last_error: string | null;
+}
+
+export async function pendingQuantOrders(db: Pick<Client, "execute">, symbol?: string): Promise<QuantOrderIntent[]> {
+  const table = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='quant_order_intents'");
+  if (!table.rows.length) return [];
+  const result = await db.execute({ sql: "SELECT * FROM quant_order_intents WHERE status NOT IN ('completed','unfilled','aborted')" +
+    (symbol ? " AND symbol=?" : "") + " ORDER BY created_at", args: symbol ? [symbol] : [] });
+  return result.rows as unknown as QuantOrderIntent[];
+}
+
+export async function prepareQuantOrder(db: Client, input: {
+  execution: "testnet" | "live"; environmentId?: string; symbol: string; action: "open" | "close";
+  request: QuantOrderRequest; context: QuantOrderContext;
+}): Promise<string> {
+  const env = input.context.legacyClose ? assertLegacyCloseEnvironment(input.execution, input.environmentId)
+    : assertQuantEnvironment(input.execution, input.environmentId);
+  if (!input.symbol || input.request.contract !== `${input.symbol}_USDT` || !Number.isFinite(input.request.size) || input.request.size === 0 ||
+      (input.action === "close") !== (input.request.reduceOnly === true)) throw new Error("量化订单请求与动作不一致");
+  if (input.context.positionAddition) {
+    if(input.action!=="open") throw new Error("加仓日志动作必须为开仓");
+    validatePositionAddition(input.context,input.request,env.id,input.symbol);
+  } else if (input.action === "open" && (!input.context.signal || !input.context.config || !input.context.intentNote)) throw new Error("量化开仓缺少恢复上下文");
+  if (input.context.legacyClose) {
+    if (input.action !== "close" || input.context.positionPool || input.context.emergencyPool || input.context.positionCycleCandidateId)
+      throw new Error("旧路径减仓上下文与订单归属矛盾");
+    validateLegacyClose(input.context, input.request, input.symbol);
+  } else if (input.action === "close" && !input.context.position?.position_uid) {
+    throw new Error("量化平仓缺少仓位快照");
+  }
+  const exit = input.context.exitContext;
+  if (input.action === "close" && exit?.reason === VALIDATION_PROFIT_EXIT_REASON) {
+    if (!(Number.isFinite(exit.validationLimitPrice) && exit.validationLimitPrice! > 0) ||
+        input.request.price !== exit.validationLimitPrice || input.request.tif !== "fok")
+      throw new OrderNotSubmittedError("验证单净利退出必须使用保利限价全成全撤");
+    const position = input.context.position!;
+    if (!["short", "long"].includes(String(position.side)) ||
+        Math.sign(input.request.size) !== (position.side === "long" ? -1 : 1) ||
+        !matchesExitQuantity(Math.abs(input.request.size), Number(position.quantity)) || input.context.fullExitPositionUid)
+      throw new OrderNotSubmittedError("验证单净利退出只授权当前全量仓位的即时委托");
+  }
+  if(input.context.multiTargetExit) {
+    if(input.action!=="close") throw new Error("multi_target_close_only");
+    validateMultiTargetExit(input.context,input.request,env.id,input.symbol);
+  }
+  if (input.context.positionPool) {
+    const plan = input.context.positionPool;
+    validatePositionPoolPlan(plan);
+    const target = plan.members.find(member => member.positionUid === plan.targetPositionUid)!;
+    if (input.action !== "close" || plan.environment.id !== env.id || plan.symbol !== input.symbol ||
+        input.context.position?.position_uid !== plan.targetPositionUid || input.context.position?.side !== plan.side ||
+        Math.sign(input.request.size) !== (plan.side === "long" ? -1 : 1) || Math.abs(input.request.size) > target.quantity+1e-10)
+      throw new Error("合并仓位平仓请求与冻结范围不一致");
+  }
+  await initQuantStorage(db);
+  const pending = await pendingQuantOrders(db, input.action === "close" ? input.symbol : undefined);
+  if (pending.length) {
+    const halt = await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'");
+    const hardClose = halt.rows[0] && JSON.parse(String(halt.rows[0].value)).closeRequired === true;
+    if (input.action==='close' && input.context.emergency && pending.some(order=>order.action==='close' &&
+        JSON.parse(order.context_json).position?.position_uid===input.context.position?.position_uid))
+      throw new OrderNotSubmittedError('该逻辑仓已有待核对减仓，禁止重复应急委托；其他成员仍可降险');
+    const parent = pending.length === 1 ? pending[0] : undefined;
+    const rollback = input.action === "close" && parent?.client_order_id === input.context.parentOrderIntentId &&
+      parent?.action === "open" && parent.status === "accounting" && parent.environment === env.id &&
+      parent.order_id === input.context.position?.entry_order_id &&
+      Math.sign(input.request.size) === -Math.sign(JSON.parse(parent.request_json).size) &&
+      Math.abs(input.request.size) <= Number(input.context.position?.quantity);
+    if (!rollback && !(input.action === "close" && input.context.emergency && hardClose)) throw new Error("存在待核对量化订单，禁止再次委托");
+  }
+  // 25 alphanumeric characters fit Binance, OKX and Gate's t- suffix limit; never reused.
+  const id = `q${randomBytes(12).toString("hex")}`, now = new Date().toISOString();
+  const requestJson=JSON.stringify({...input.request,clientOrderId:id});
+  const context={...input.context};
+  if(context.poolExitCheckpoint) throw new Error("pool_exit_checkpoint_must_be_created_before_submission");
+  if(context.positionPool||context.multiTargetExit) context.poolExitCheckpoint=makePoolExitCheckpoint({
+    client_order_id:id,environment:env.id,execution:input.execution,symbol:input.symbol,action:input.action,request_json:requestJson,
+  },context);
+  await db.execute({ sql: "INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,status,request_json,context_json,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',?,?,?,?)",
+    args: [id, env.id, input.execution, input.symbol, input.action, requestJson, JSON.stringify(context), now, now] });
+  return id;
+}
+
+export async function updateQuantOrder(db: Client, id: string, status: QuantOrderStatus, orderId?: string, error?: string) {
+  const statement = { sql: "UPDATE quant_order_intents SET status=?,order_id=COALESCE(?,order_id),updated_at=?,last_error=? WHERE client_order_id=?",
+    args: [status, orderId || null, new Date().toISOString(), error || null, id] };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if(status==='completed') {
+        const captured=(await db.execute({sql:'SELECT * FROM quant_order_intents WHERE client_order_id=?',args:[id]})).rows[0];
+        if(captured && JSON.parse(String(captured.context_json)).exitContext?.metadata?.structureReviewId!==undefined) {
+          const tx=await db.transaction('write');
+          try {
+            const result=await tx.execute(statement);
+            if(result.rowsAffected!==1) throw new Error('量化订单日志缺失');
+            const completed=(await tx.execute({sql:'SELECT * FROM quant_order_intents WHERE client_order_id=?',args:[id]})).rows[0];
+            await recordStructureReviewSettlement(tx,completed as unknown as QuantOrderIntent);
+            await tx.commit();
+          } catch(error) {await tx.rollback();throw error;} finally {tx.close();}
+          return;
+        }
+      }
+      const result = await db.execute(statement);
+      if (result.rowsAffected !== 1) throw new Error("量化订单日志缺失");
+      return;
+    } catch (failure) {
+      // Only retry this idempotent local write. Yield so another connection can commit its transaction.
+      // Never replay exchange submission, ignore disk/schema errors, or clear a persistent safety failure.
+      if ((failure as {code?: string})?.code !== "SQLITE_BUSY" || attempt >= 3) throw failure;
+      await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+    }
+  }
+}
+
+/** A retry may query this intent, but must never call placeOrder again. Caller owns the symbol action lock. */
+export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient, "placeOrder">, id: string,
+  beforeSubmit?: () => void | Promise<void>, beforeTransport?: () => void | Promise<void>) {
+  const row = (await db.execute({ sql: "SELECT * FROM quant_order_intents WHERE client_order_id=?", args: [id] })).rows[0] as unknown as QuantOrderIntent;
+  if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
+  const context: QuantOrderContext = JSON.parse(row.context_json);
+  const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
+  const checkSubmission = async () => {
+    assertEnvironment(row.execution, row.environment);
+    assertPoolExitCheckpoint(row, context);
+    if(context.multiTargetExit) await assertMultiTargetDispatch(db,row,context);
+    await beforeSubmit?.();
+    assertEnvironment(row.execution, row.environment);
+    const exit = context.exitContext;
+    if (row.action === "close" && exit?.reason === VALIDATION_PROFIT_EXIT_REASON &&
+        !(Number.isFinite(exit.submitBefore) && Date.now() < exit.submitBefore!))
+      throw new OrderNotSubmittedError("验证单净利盘口已过期，等待重新核验");
+  };
+  try { await checkSubmission(); }
+  catch (error) {
+    // This caller has not claimed submission. Another process may have advanced
+    // the intent after our read; never relabel its dispatched order as unsent.
+    await db.execute({
+      sql: "UPDATE quant_order_intents SET status='aborted',updated_at=?,last_error=? WHERE client_order_id=? AND status='prepared'",
+      args: [new Date().toISOString(), String(error), id],
+    });
+    throw error;
+  }
+  const claimed = await db.execute({ sql: "UPDATE quant_order_intents SET status='submitted',updated_at=? WHERE client_order_id=? AND status='prepared'", args: [new Date().toISOString(), id] });
+  if (claimed.rowsAffected !== 1) throw new Error("量化订单提交状态已变化，禁止重发");
+  try { await checkSubmission(); }
+  catch (error) { await updateQuantOrder(db, id, "aborted", undefined, String(error)); throw error; }
+  try {
+    const beforeSend = async () => {
+      await checkSubmission();
+      if(row.action==='open'&&context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
+      if(row.action==='open'&&context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
+      const expiresAt=context.positionAddition?.expiresAt ?? context.signal?.expiresAt;
+      if (row.action === "open" && (!Number.isFinite(expiresAt) || Date.now() >= expiresAt!))
+        throw new Error("量化信号已过期，禁止发送开仓请求");
+      if(row.action === "open" && (context.signalConfig || context.entryEstimate || context.entryCompatibility?.mode === "reject")) {
+        const digests=new Set<string>();
+        if(context.signalConfig) digests.add(context.signalConfig.runtimeConfigDigest);
+        if(context.entryEstimate) digests.add(context.entryEstimate.runtimeConfigDigest||'');
+        if(context.entryCompatibility?.mode==='reject') digests.add(context.entryCompatibility.runtimeConfigDigest||'');
+        await Promise.all([...digests].map(digest=>assertRuntimeConfigSnapshot(digest,db))).catch(error=>{
+          if(error instanceof RuntimeConfigChangedError) throw new QuantEntryBlockedError('quant_entry_plan_changed',error.message,
+            {stage:'before_send',estimateHash:context.entryEstimate?.hash,expectedDigests:[...digests]});
+          throw error;
+        });
+        await checkSubmission();
+      }
+      await beforeTransport?.();
+      if (row.action === "open") {
+        assertEnvironment(row.execution, row.environment);
+        if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
+        if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
+        if (Date.now() >= expiresAt!) throw new Error("量化信号已过期，禁止发送开仓请求");
+      }
+    };
+    const result = await withExecutionCostContext({lifecycle: context.positionAddition ? 'add' :
+      context.parentOrderIntentId ? 'rollback' : row.action, intentId: id, emergency: context.emergency === true || executionCostEmergency(),
+      linkage:{candidateId:context.signal?.auditLink?.candidateId??context.positionCycleCandidateId,
+        evaluationId:context.signal?.auditLink?.evaluationId,aiDecisionId:context.signal?.selection?.decisionId??context.signal?.auditLink?.aiDecisionId,
+        positionUid:typeof context.position?.position_uid==='string'?context.position.position_uid:context.fullExitPositionUid,
+        parentIntentId:context.parentOrderIntentId},
+      guardQuote: {strategy:context.signal?.strategy ?? (typeof context.position?.strategy==='string'?context.position.strategy:undefined),referenceAt:context.entryEstimate?.reference.receivedAt,
+        maxAgeMs:context.entryEstimate?.reference.maxAgeMs,estimateHash:context.entryEstimate?.hash}},
+      () => client.placeOrder({...JSON.parse(row.request_json), beforeSend}));
+    if (!result?.id) throw new Error("交易所未返回订单 ID，需按客户端标识核对");
+    if (result.submissionReceipt !== undefined)
+      await saveSubmissionReceipt(db, {...row, order_id: exchangeIdentifier(result.id)}, result.submissionReceipt);
+    await updateQuantOrder(db, id, "acknowledged", exchangeIdentifier(result.id));
+    return result;
+  } catch (error) {
+    if(error instanceof ConfirmedOrderRejectedError) {
+      await saveConfirmedOrderRejection(db,error,id,JSON.parse(row.request_json).contract);
+      await updateQuantOrder(db,id,'aborted',undefined,JSON.stringify({reason:'confirmed_exchange_rejection',receipt:error.receipt}));
+      throw error;
+    }
+    await updateQuantOrder(db, id, error instanceof OrderNotSubmittedError ? "aborted" : "uncertain", undefined, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}

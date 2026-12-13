@@ -1,0 +1,807 @@
+import { randomBytes } from "node:crypto";
+import type { Client } from "@libsql/client";
+import { createLogger } from "../utils/loggerUtils";
+import { createClient } from "../database/runtimeClient";
+import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
+import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
+import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
+import { getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
+import { OrderNotSubmittedError } from "./orderSubmissionError";
+import { quantEnvironment } from "../quant/environment";
+import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
+import { ensureNativeProtection } from "./nativeProtection";
+import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { getChinaTimeISO } from "../utils/timeUtils";
+import { RISK_PARAMS } from "../config/riskParams";
+import { buildExchangePositionKey } from "../utils/positionProfiles";
+import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
+
+const logger = createLogger({ name: "resting-limit-orders", level: "info" });
+
+const defaultDb = createClient({
+  url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
+});
+
+const schemaReady = new WeakMap<Client, Promise<void>>();
+
+export function initRestingLimitOrdersStorage(db: Client = defaultDb): Promise<void> {
+  let ready = schemaReady.get(db);
+  if (!ready) {
+    ready = db.execute(`
+      CREATE TABLE IF NOT EXISTS llm_resting_orders (
+        id TEXT PRIMARY KEY,
+        environment TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        contract TEXT NOT NULL,
+        side TEXT NOT NULL,
+        order_id TEXT,
+        limit_price REAL NOT NULL,
+        quantity REAL NOT NULL,
+        leverage INTEGER NOT NULL,
+        margin_usdt REAL NOT NULL,
+        stop_loss REAL NOT NULL,
+        take_profit REAL,
+        invalidation_price REAL NOT NULL,
+        runaway_price REAL NOT NULL,
+        risk_profile TEXT NOT NULL,
+        time_horizon TEXT NOT NULL,
+        position_cycle_candidate_id TEXT,
+        intent_note TEXT,
+        exit_risk_json TEXT,
+        status TEXT NOT NULL,
+        filled_quantity REAL NOT NULL DEFAULT 0,
+        avg_fill_price REAL,
+        cancel_reason TEXT,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `).then(() => undefined).catch((err) => {
+      schemaReady.delete(db);
+      throw err;
+    });
+    schemaReady.set(db, ready);
+  }
+  return ready;
+}
+
+export interface RestingLimitOrderRecord {
+  id: string;
+  environment: string;
+  symbol: string;
+  contract: string;
+  side: "long" | "short";
+  order_id: string | null;
+  limit_price: number;
+  quantity: number;
+  leverage: number;
+  margin_usdt: number;
+  stop_loss: number;
+  take_profit: number | null;
+  invalidation_price: number;
+  runaway_price: number;
+  risk_profile: "medium_term" | "long_term";
+  time_horizon: "medium_term" | "long_term";
+  position_cycle_candidate_id: string | null;
+  intent_note: string | null;
+  exit_risk_json: string | null;
+  status: "preparing" | "open" | "filled" | "partially_filled" | "cancelled" | "expired" | "failed";
+  filled_quantity: number;
+  avg_fill_price: number | null;
+  cancel_reason: string | null;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlaceLlmRestingLimitOrderInput {
+  symbol: string;
+  side: "long" | "short";
+  limitPrice: number;
+  stopLoss: number;
+  takeProfit?: number;
+  leverage: number;
+  amountUsdt: number;
+  riskProfile: "medium_term" | "long_term";
+  timeHorizon: "medium_term" | "long_term";
+  ttlMinutes?: number;
+  invalidationPrice?: number;
+  positionCycleCandidateId?: string;
+  intentNote: string;
+  /** Internal engine tag (never exposed to LLM tool schema). */
+  sourceMode?: "llm" | "midterm_4h_trend";
+}
+
+export interface PlaceLlmRestingLimitOrderResult {
+  success: boolean;
+  status?: "resting";
+  reasonCode?: string;
+  message: string;
+  orderId?: string;
+  clientOrderId?: string;
+  symbol?: string;
+  side?: "long" | "short";
+  limitPrice?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  invalidationPrice?: number;
+  runawayPrice?: number;
+  quantity?: number;
+  leverage?: number;
+  marginUsdt?: number;
+  expiresAt?: string;
+}
+
+function normalizeSymbol(raw: string): string {
+  return String(raw || "").trim().toUpperCase().replace(/[_/-]?USDT(-SWAP)?$/i, "");
+}
+
+function isBenignCancelError(error: unknown): boolean {
+  const msg = String((error as any)?.message || error || "").toLowerCase();
+  return msg.includes("-2011") || msg.includes("unknown order") || msg.includes("order does not exist") || msg.includes("already");
+}
+
+function extractBestBidAsk(book: any): { bid: number; ask: number } {
+  const bid = Number(book?.bids?.[0]?.p ?? book?.bids?.[0]?.[0] ?? 0);
+  const ask = Number(book?.asks?.[0]?.p ?? book?.asks?.[0]?.[0] ?? 0);
+  return { bid, ask };
+}
+
+export async function getActiveLlmRestingOrders(
+  db: Client = defaultDb,
+  symbol?: string,
+): Promise<RestingLimitOrderRecord[]> {
+  await initRestingLimitOrdersStorage(db);
+  const envId = quantEnvironment().id;
+  const rows = symbol
+    ? (await db.execute({
+        sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','open') AND symbol=? ORDER BY created_at DESC",
+        args: [envId, normalizeSymbol(symbol)],
+      })).rows
+    : (await db.execute({
+        sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','open') ORDER BY created_at DESC",
+        args: [envId],
+      })).rows;
+  return rows as unknown as RestingLimitOrderRecord[];
+}
+
+export async function readProvisionalRestingOrderStop(
+  db: Client,
+  contract: string,
+  side: "long" | "short",
+  leverage: number,
+  size: number,
+  entryPrice: number,
+): Promise<{ riskProfile: "medium_term" | "long_term"; exitRisk?: PositionCycleExitRisk } | null> {
+  const hasTable = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
+  if (!hasTable) return null;
+  const envId = quantEnvironment().id;
+  const rows = (await db.execute({
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND contract=? AND side=?",
+    args: [envId, contract, side],
+  })).rows as unknown as RestingLimitOrderRecord[];
+  const matched = rows.filter(
+    (r) => r.leverage === leverage && Number(r.quantity) >= size - 1e-8 && size > 0 && entryPrice > 0,
+  );
+  if (matched.length !== 1) return null;
+  const rec = matched[0];
+  let exitRisk: PositionCycleExitRisk | undefined;
+  if (rec.exit_risk_json) {
+    try {
+      exitRisk = validateCycleExitRisk(JSON.parse(rec.exit_risk_json), rec.risk_profile);
+    } catch {}
+  }
+  return { riskProfile: rec.risk_profile, exitRisk };
+}
+
+export async function placeLlmRestingLimitOrder(
+  input: PlaceLlmRestingLimitOrderInput,
+  deps: { db?: Client; client?: IExchangeClient } = {},
+): Promise<PlaceLlmRestingLimitOrderResult> {
+  const db = deps.db ?? defaultDb;
+  await initRestingLimitOrdersStorage(db);
+
+  const isMidTerm4h = input.sourceMode === "midterm_4h_trend";
+  const enabled = isMidTerm4h
+    ? (await getRuntimeString(
+        "MIDTERM_4H_TREND_ENGINE_ENABLED",
+        process.env.MIDTERM_4H_TREND_ENGINE_ENABLED || "false",
+      )).trim().toLowerCase() === "true"
+    : (await getRuntimeString(
+        "LLM_RESTING_LIMIT_ORDER_ENABLED",
+        process.env.LLM_RESTING_LIMIT_ORDER_ENABLED || "false",
+      )).trim().toLowerCase() === "true";
+  if (!enabled) {
+    return {
+      success: false,
+      reasonCode: "resting_limit_disabled",
+      message: isMidTerm4h
+        ? "4H 中长线趋势直通引擎（MIDTERM_4H_TREND_ENGINE_ENABLED）当前未启用。"
+        : "中长线 LLM 被动限价挂单（LLM_RESTING_LIMIT_ORDER_ENABLED）当前未启用，请使用 createPriceAlertTask 回调预警或现价评估。",
+    };
+  }
+
+  if (getExchangeType() !== "binance") {
+    return {
+      success: false,
+      reasonCode: "exchange_unsupported",
+      message: "当前中长线 Post-Only(GTX) 异步挂单仅支持 Binance USDT-M 永续合约。",
+    };
+  }
+
+  const halt = await getAccountHalt(db);
+  const configuredSafety = await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal");
+  if (halt || effectiveAccountSafetyMode(configuredSafety, halt) !== "normal") {
+    return {
+      success: false,
+      reasonCode: "account_safety_blocked",
+      message: `账户处于保护/熔断状态（${halt?.reason || configuredSafety}），禁止新建挂单。`,
+    };
+  }
+
+  // 宏观事件窗口风控：仅在 EVENT_RISK_MODE=enforce 时拦截新建挂单，读取失败退回基础策略。
+  try {
+    const eventRisk = await evaluateCurrentEventRisk("open", { client: db });
+    if (eventRisk?.action === "block") {
+      return {
+        success: false,
+        reasonCode: "event_risk_window",
+        message: `当前处于宏观事件风控窗口，暂停新建挂单：${eventRisk.reasons.join("；")}`,
+      };
+    }
+  } catch (error) {
+    logger.warn({ error }, "检查宏观事件风控窗口失败，被动挂单回退基础策略");
+  }
+
+  const symbol = normalizeSymbol(input.symbol);
+  if (!/^[A-Z0-9]{2,20}$/.test(symbol)) {
+    return { success: false, reasonCode: "invalid_symbol", message: `合约符号无效: ${input.symbol}` };
+  }
+  if (input.riskProfile !== input.timeHorizon || !["medium_term", "long_term"].includes(input.riskProfile)) {
+    return {
+      success: false,
+      reasonCode: "invalid_profile",
+      message: "中长线异步限价挂单仅允许 medium_term 或 long_term 且 riskProfile 与 timeHorizon 必须一致。",
+    };
+  }
+
+  const maxLeverage = Math.min(
+    input.riskProfile === "long_term" ? 5 : 10,
+    await getRuntimeNumber("MAX_LEVERAGE", RISK_PARAMS.MAX_LEVERAGE),
+  );
+  const leverage = Math.floor(Number(input.leverage));
+  if (!Number.isInteger(leverage) || leverage < 1 || leverage > maxLeverage) {
+    return {
+      success: false,
+      reasonCode: "invalid_leverage",
+      message: `杠杆 ${input.leverage}x 无效或超出 ${input.riskProfile} 上限（1-${maxLeverage}x）。`,
+    };
+  }
+  if (!Number.isFinite(input.limitPrice) || input.limitPrice <= 0 || !Number.isFinite(input.stopLoss) || input.stopLoss <= 0) {
+    return { success: false, reasonCode: "invalid_price", message: "limitPrice 与 stopLoss 必须为正数。" };
+  }
+  if (input.side === "long" && input.stopLoss >= input.limitPrice) {
+    return { success: false, reasonCode: "invalid_stop_loss", message: "做多挂单止损价必须严格低于挂单入场价。" };
+  }
+  if (input.side === "short" && input.stopLoss <= input.limitPrice) {
+    return { success: false, reasonCode: "invalid_stop_loss", message: "做空挂单止损价必须严格高于挂单入场价。" };
+  }
+  if (input.takeProfit !== undefined) {
+    if (!Number.isFinite(input.takeProfit) || input.takeProfit <= 0 ||
+        (input.side === "long" && input.takeProfit <= input.limitPrice) ||
+        (input.side === "short" && input.takeProfit >= input.limitPrice)) {
+      return { success: false, reasonCode: "invalid_take_profit", message: "止盈价方向与挂单方向冲突。" };
+    }
+  }
+
+  const release = tryAcquireTradeExecution(symbol, false);
+  if (!release) {
+    return { success: false, reasonCode: "symbol_busy", message: `${symbol} 正在执行其他交易操作，请稍后再试。` };
+  }
+
+  try {
+    const llmMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_CONCURRENT", 2))));
+    const midTermMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 3))));
+    const maxConcurrent = isMidTerm4h ? Math.max(llmMaxConcurrent, midTermMaxConcurrent) : llmMaxConcurrent;
+    const maxPositions = Math.max(1, Math.floor(await getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS)));
+    const maxTtlMinutes = isMidTerm4h
+      ? 720
+      : Math.max(10, Math.min(240, Math.floor(await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_TTL_MINUTES", 60))));
+    const maxDistancePct = isMidTerm4h
+      ? 4.5
+      : Math.max(0.3, Math.min(5, await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_DISTANCE_PERCENT", 2.5)));
+
+    const activeOrders = await getActiveLlmRestingOrders(db);
+    if (activeOrders.some((o) => o.symbol === symbol)) {
+      return {
+        success: false,
+        reasonCode: "duplicate_symbol_resting_order",
+        message: `${symbol} 已有活动限价挂单，请先观察或取消后再挂新单。`,
+      };
+    }
+    if (activeOrders.length >= maxConcurrent) {
+      return {
+        success: false,
+        reasonCode: "max_concurrent_resting_orders",
+        message: `当前活动挂单已达上限（${activeOrders.length}/${maxConcurrent}），禁止继续挂单。`,
+      };
+    }
+
+    const client = deps.client ?? createExchangeClient();
+    const contract = `${symbol}_USDT`;
+    const [positions, account, contractInfo, book] = await Promise.all([
+      client.getPositions(2, { forceRefresh: true }),
+      client.getFuturesAccount(),
+      client.getContractInfo(contract),
+      client.getOrderBook(contract, 5),
+    ]);
+
+    const openPosCount = positions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
+    if (positions.some((p: any) => String(p.contract) === contract && Math.abs(Number(p.size || 0)) > 0)) {
+      return { success: false, reasonCode: "position_already_open", message: `${symbol} 当前已有实盘持仓，不再重复挂开仓单。` };
+    }
+    if (openPosCount + activeOrders.length >= maxPositions) {
+      return {
+        success: false,
+        reasonCode: "max_positions_reached",
+        message: `持仓数(${openPosCount}) + 挂单数(${activeOrders.length}) 已达最大持仓上限(${maxPositions})。`,
+      };
+    }
+
+    const { bid, ask } = extractBestBidAsk(book);
+    if (!(bid > 0) || !(ask > 0) || ask < bid) {
+      return { success: false, reasonCode: "invalid_orderbook", message: `无法获取 ${symbol} 有效买卖盘口。` };
+    }
+
+    const tick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.price_tick ?? 0);
+    const alignedLimit = tick > 0
+      ? alignOrderPrice(input.limitPrice, tick, input.side === "long" ? "down" : "up")
+      : input.limitPrice;
+    const alignedStop = tick > 0
+      ? alignOrderPrice(input.stopLoss, tick, input.side === "long" ? "up" : "down")
+      : input.stopLoss;
+    const alignedTp = input.takeProfit && tick > 0
+      ? alignOrderPrice(input.takeProfit, tick, input.side === "long" ? "down" : "up")
+      : input.takeProfit;
+
+    // Must be strictly passive so GTX rests cleanly instead of crossing the book.
+    if (input.side === "long" && alignedLimit >= ask) {
+      return {
+        success: false,
+        reasonCode: "limit_not_passive",
+        message: `做多被动挂单价 ${alignedLimit} 必须低于当前卖一价 ${ask}（建议 ≤ 买一价 ${bid}）；若需现价立即成交请改用 openPosition。`,
+      };
+    }
+    if (input.side === "short" && alignedLimit <= bid) {
+      return {
+        success: false,
+        reasonCode: "limit_not_passive",
+        message: `做空被动挂单价 ${alignedLimit} 必须高于当前买一价 ${bid}（建议 ≥ 卖一价 ${ask}）；若需现价立即成交请改用 openPosition。`,
+      };
+    }
+
+    const distancePct = input.side === "long"
+      ? ((bid - alignedLimit) / bid) * 100
+      : ((alignedLimit - ask) / ask) * 100;
+    if (distancePct > maxDistancePct) {
+      return {
+        success: false,
+        reasonCode: "limit_too_far",
+        message: `挂单价 ${alignedLimit} 距当前盘口偏离 ${distancePct.toFixed(2)}% 超过上限 ${maxDistancePct}%，更远目标请使用 createPriceAlertTask 回调预警。`,
+      };
+    }
+
+    const equity = Number(account?.total || 0) + Number(account?.unrealisedPnl || 0);
+    const available = Number(account?.available || 0);
+    if (!(equity > 0) || !(available > 0)) {
+      return { success: false, reasonCode: "account_unavailable", message: "账户权益或可用余额不足。" };
+    }
+    const maxMarginCap = Math.min(available * 0.9, equity * 0.15);
+    const marginBudget = Math.min(Number(input.amountUsdt), maxMarginCap);
+    if (!(marginBudget > 0)) {
+      return { success: false, reasonCode: "invalid_margin", message: "保证金预算无效。" };
+    }
+
+    const rules = readContractQuantityRules(contractInfo, "limit");
+    const minNotional = contractNumber(contractInfo?.minNotional ?? 5);
+    const qty = floorOrderQuantity((marginBudget * leverage) / (rules.multiplier * alignedLimit), rules.step, rules.max);
+    if (!Number.isFinite(qty) || qty < rules.min) {
+      return {
+        success: false,
+        reasonCode: "below_min_quantity",
+        message: `计算挂单数量 ${qty} 低于交易所最小下单量 ${rules.min}（保证金 ${marginBudget.toFixed(2)} USDT，杠杆 ${leverage}x）。`,
+      };
+    }
+    const notional = qty * rules.multiplier * alignedLimit;
+    if (!meetsMinimumNotional(qty * rules.multiplier, alignedLimit, minNotional)) {
+      return {
+        success: false,
+        reasonCode: "below_min_notional",
+        message: `挂单名义金额 ${notional.toFixed(2)} USDT 低于交易所最低名义 ${minNotional} USDT。`,
+      };
+    }
+
+    // Strict 1.5% equity stop-loss risk cap (including ~12 bps modeled fee/slippage).
+    const stopDistanceRatio = Math.abs(alignedLimit - alignedStop) / alignedLimit;
+    const estimatedLossUsdt = notional * (stopDistanceRatio + 0.0012);
+    const maxRiskUsdt = equity * 0.015;
+    if (estimatedLossUsdt > maxRiskUsdt + 1e-6) {
+      return {
+        success: false,
+        reasonCode: "risk_budget_exceeded",
+        message: `按挂单价 ${alignedLimit} 与止损 ${alignedStop} 计算预估止损 ${estimatedLossUsdt.toFixed(2)} USDT，超出权益 1.5% 上限（${maxRiskUsdt.toFixed(2)} USDT）；请缩小保证金或收紧结构止损。`,
+      };
+    }
+
+    const ttlMinutes = Math.max(5, Math.min(maxTtlMinutes, Math.floor(Number(input.ttlMinutes ?? 30))));
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
+    const invalidationPrice = Number.isFinite(input.invalidationPrice) && (input.invalidationPrice as number) > 0
+      ? Number(input.invalidationPrice)
+      : alignedStop;
+    const runawayPct = Math.max(0.025, Math.min(0.06, stopDistanceRatio * 1.5));
+    const runawayPrice = input.side === "long"
+      ? Number((alignedLimit * (1 + runawayPct)).toFixed(8))
+      : Number((alignedLimit * (1 - runawayPct)).toFixed(8));
+
+    const exitRisk = freezeCycleExitRisk(input.riskProfile);
+    const clientOrderId = `r${randomBytes(12).toString("hex")}`;
+    const envId = quantEnvironment().id;
+    const actualMargin = Number((notional / leverage).toFixed(4));
+
+    await db.execute({
+      sql: `INSERT INTO llm_resting_orders(
+        id, environment, symbol, contract, side, order_id, limit_price, quantity, leverage, margin_usdt,
+        stop_loss, take_profit, invalidation_price, runaway_price, risk_profile, time_horizon,
+        position_cycle_candidate_id, intent_note, exit_risk_json, status, filled_quantity, expires_at, created_at, updated_at
+      ) VALUES(?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing',0,?,?,?)`,
+      args: [
+        clientOrderId, envId, symbol, contract, input.side, alignedLimit, qty, leverage, actualMargin,
+        alignedStop, alignedTp ?? null, invalidationPrice, runawayPrice, input.riskProfile, input.timeHorizon,
+        input.positionCycleCandidateId || null, input.intentNote, JSON.stringify(exitRisk),
+        expiresAt, nowIso, nowIso,
+      ],
+    });
+
+    try {
+      await client.setLeverage(contract, leverage);
+      const signedSize = input.side === "long" ? qty : -qty;
+      const placed = await client.placeOrder({
+        contract,
+        size: signedSize,
+        price: alignedLimit,
+        tif: "gtx",
+        clientOrderId,
+        expectedLeverage: leverage,
+      });
+      const orderId = String(placed?.id || "");
+      const placedStatus = String(placed?.status || "").toLowerCase();
+      if (!orderId || ["expired", "cancelled", "canceled", "rejected"].includes(placedStatus)) {
+        await db.execute({
+          sql: "UPDATE llm_resting_orders SET order_id=?, status='cancelled', cancel_reason=?, updated_at=? WHERE id=?",
+          args: [orderId || null, `immediate_${placedStatus || "rejected"}`, new Date().toISOString(), clientOrderId],
+        });
+        return {
+          success: false,
+          reasonCode: "post_only_rejected",
+          message: `被动挂单 ${symbol} @ ${alignedLimit} 未能挂上盘口（状态: ${placedStatus || "rejected"}），未成交。`,
+        };
+      }
+      await db.execute({
+        sql: "UPDATE llm_resting_orders SET order_id=?, status='open', updated_at=? WHERE id=?",
+        args: [orderId, new Date().toISOString(), clientOrderId],
+      });
+      logger.info(
+        `中长线被动挂单(GTX)已挂出: ${symbol} ${input.side.toUpperCase()} ${qty} @ ${alignedLimit} (${leverage}x, SL=${alignedStop}, TTL=${ttlMinutes}m, orderId=${orderId})`,
+      );
+      return {
+        success: true,
+        status: "resting",
+        orderId,
+        clientOrderId,
+        symbol,
+        side: input.side,
+        limitPrice: alignedLimit,
+        stopLoss: alignedStop,
+        ...(alignedTp ? { takeProfit: alignedTp } : {}),
+        invalidationPrice,
+        runawayPrice,
+        quantity: qty,
+        leverage,
+        marginUsdt: actualMargin,
+        expiresAt,
+        message: `已在交易所挂出 ${symbol} ${input.side === "long" ? "做多" : "做空"} Post-Only(GTX) 限价单：价位 ${alignedLimit}，数量 ${qty}，杠杆 ${leverage}x，止损 ${alignedStop}，有效至 ${expiresAt}（超时、跌破失效价或价格踏空将自动撤单；成交后后台立即记账并安装原生硬止损）。`,
+      };
+    } catch (error: any) {
+      const isPostOnlyCross = error instanceof OrderNotSubmittedError && String(error.message || "").includes("-5022");
+      await db.execute({
+        sql: "UPDATE llm_resting_orders SET status=?, cancel_reason=?, updated_at=? WHERE id=?",
+        args: [isPostOnlyCross ? "cancelled" : "failed", String(error?.message || error).slice(0, 300), new Date().toISOString(), clientOrderId],
+      });
+      if (isPostOnlyCross) {
+        return {
+          success: false,
+          reasonCode: "post_only_would_cross",
+          message: `挂单价 ${alignedLimit} 将立即吃单被交易所 Post-Only(-5022) 拒单，未成交；本轮保持观望不追单。`,
+        };
+      }
+      throw error;
+    }
+  } finally {
+    release();
+  }
+}
+
+export async function cancelLlmRestingLimitOrder(
+  params: { orderId?: string; symbol?: string; reason?: string },
+  deps: { db?: Client; client?: IExchangeClient } = {},
+): Promise<{ success: boolean; cancelledCount: number; message: string }> {
+  const db = deps.db ?? defaultDb;
+  await initRestingLimitOrdersStorage(db);
+  const envId = quantEnvironment().id;
+  const rows = params.orderId
+    ? (await db.execute({
+        sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND (order_id=? OR id=?)",
+        args: [envId, params.orderId, params.orderId],
+      })).rows
+    : params.symbol
+      ? (await db.execute({
+          sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND symbol=?",
+          args: [envId, normalizeSymbol(params.symbol)],
+        })).rows
+      : [];
+  const targets = rows as unknown as RestingLimitOrderRecord[];
+  if (!targets.length) {
+    return { success: true, cancelledCount: 0, message: "未找到匹配的活动挂单。" };
+  }
+  const client = deps.client ?? createExchangeClient();
+  let cancelledCount = 0;
+  for (const order of targets) {
+    const release = tryAcquireTradeExecution(order.symbol, false);
+    if (!release) continue;
+    try {
+      await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "llm_cancelled");
+      cancelledCount++;
+    } finally {
+      release();
+    }
+  }
+  return { success: true, cancelledCount, message: `已处理 ${cancelledCount} 笔活动挂单撤单请求。` };
+}
+
+async function settleRestingOrderFill(
+  db: Client,
+  client: IExchangeClient,
+  order: RestingLimitOrderRecord,
+  filledSize: number,
+  fallbackPrice: number,
+): Promise<void> {
+  const orderId = String(order.order_id || "");
+  let fillPrice = fallbackPrice > 0 ? fallbackPrice : order.limit_price;
+  let totalFee = 0;
+  try {
+    if (typeof client.getExecutionFills === "function") {
+      const fills = await client.getExecutionFills(order.contract, {
+        startTime: Date.parse(order.created_at) - 60_000,
+        endTime: Date.now() + 5_000,
+        expectedOrder: { id: orderId, quantity: filledSize },
+      });
+      const matched = (fills || []).filter((f: any) => String(f.orderId) === orderId);
+      if (matched.length) {
+        const qtySum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)), 0);
+        const notionalSum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)) * Number(f.price || 0), 0);
+        if (qtySum > 0 && notionalSum > 0) fillPrice = notionalSum / qtySum;
+        totalFee = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.fee || 0)), 0);
+      }
+    }
+  } catch (err) {
+    logger.warn(`中长线挂单成交明细读取降级 (${order.symbol} ${orderId}): ${String((err as any)?.message || err)}`);
+  }
+
+  const exchange = getExchangeType();
+  const positionUid = `${order.symbol}-${order.side}-${order.risk_profile}-${orderId}`;
+  const exchangePosKey = buildExchangePositionKey({
+    exchange,
+    symbol: order.symbol,
+    side: order.side,
+  });
+  const openedAt = getChinaTimeISO();
+  const finalStatus = filledSize >= order.quantity - 1e-8 ? "filled" : "partially_filled";
+  const riskUsd = Number((filledSize * Math.abs(fillPrice - order.stop_loss)).toFixed(4));
+  const nowIso = new Date().toISOString();
+
+  const tx = await db.transaction("write");
+  try {
+    const existingPos = await tx.execute({
+      sql: "SELECT 1 FROM positions WHERE position_uid=? LIMIT 1",
+      args: [positionUid],
+    });
+    const isMidTerm4hOrder = Boolean(order.intent_note && order.intent_note.includes('"midTermTrend4h"'));
+    const posSource = isMidTerm4hOrder ? "midterm_4h_trend" : "scanner";
+    const posStrategy = isMidTerm4hOrder ? "midterm_4h_ema20_gtx" : "llm_resting_limit";
+    if (!existingPos.rows.length) {
+      await tx.execute({
+        sql: `INSERT INTO positions(
+          position_uid, exchange, exchange_position_key, symbol, quantity, entry_price, current_price,
+          liquidation_price, unrealized_pnl, leverage, side, profit_target, stop_loss, entry_order_id,
+          opened_at, risk_usd, time_horizon, risk_profile, source, opened_strategy, intent_note
+        ) VALUES(?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        args: [
+          positionUid, exchange, exchangePosKey, order.symbol, filledSize, fillPrice, fillPrice,
+          order.leverage, order.side, order.take_profit ?? null, order.stop_loss, orderId,
+          openedAt, riskUsd, order.time_horizon, order.risk_profile,
+          posSource, posStrategy,
+          order.intent_note || `LLM被动挂单成交(${order.risk_profile})`,
+        ],
+      });
+    }
+    const existingTrade = await tx.execute({
+      sql: "SELECT 1 FROM trades WHERE order_id=? AND type='open' LIMIT 1",
+      args: [orderId],
+    });
+    if (!existingTrade.rows.length) {
+      await tx.execute({
+        sql: `INSERT INTO trades(
+          order_id, symbol, position_uid, time_horizon, risk_profile, side, type, price, quantity, leverage, fee, timestamp, status
+        ) VALUES(?,?,?,?,?,?,'open',?,?,?,?,?,'filled')`,
+        args: [
+          orderId, order.symbol, positionUid, order.time_horizon, order.risk_profile,
+          order.side, fillPrice, filledSize, order.leverage, totalFee, openedAt,
+        ],
+      });
+    }
+    if (order.position_cycle_candidate_id) {
+      try {
+        await tx.execute({
+          sql: "UPDATE position_cycle_candidates SET status='opened', linked_position_uid=?, updated_at=? WHERE id=?",
+          args: [positionUid, nowIso, order.position_cycle_candidate_id],
+        });
+      } catch {}
+    }
+    await tx.execute({
+      sql: "UPDATE llm_resting_orders SET status=?, filled_quantity=?, avg_fill_price=?, updated_at=? WHERE id=?",
+      args: [finalStatus, filledSize, fillPrice, nowIso, order.id],
+    });
+    await tx.commit();
+  } catch (error) {
+    await tx.rollback();
+    throw error;
+  } finally {
+    tx.close();
+  }
+
+  logger.info(
+    `中长线被动挂单(GTX)已成交入账: ${order.symbol} ${order.side.toUpperCase()} ${filledSize} @ ${fillPrice} (fee=${totalFee.toFixed(5)}, uid=${positionUid})`,
+  );
+
+  // Immediately install native STOP_MARKET protection for the newly filled position.
+  await ensureNativeProtection(db, client);
+}
+
+async function cancelAndFinalizeRestingOrder(
+  db: Client,
+  client: IExchangeClient,
+  order: RestingLimitOrderRecord,
+  reason: string,
+): Promise<void> {
+  const orderId = String(order.order_id || "");
+  if (orderId) {
+    try {
+      await client.cancelOrder(orderId, order.contract);
+    } catch (err) {
+      if (!isBenignCancelError(err)) throw err;
+    }
+    const latest = await client.getOrder(orderId, order.contract);
+    const parsed = parseFilledOrder(latest, order.limit_price);
+    if (parsed.filledSize > 0) {
+      await settleRestingOrderFill(db, client, order, parsed.filledSize, parsed.fillPrice);
+      return;
+    }
+  }
+  const finalStatus = reason === "ttl_expired" ? "expired" : "cancelled";
+  await db.execute({
+    sql: "UPDATE llm_resting_orders SET status=?, cancel_reason=?, updated_at=? WHERE id=?",
+    args: [finalStatus, reason, new Date().toISOString(), order.id],
+  });
+  logger.info(`中长线被动挂单(GTX)已撤单关闭: ${order.symbol} ${orderId} (${reason})`);
+}
+
+/**
+ * 后台每 5 秒调用：巡检所有活动中的 LLM 被动限价挂单。
+ * - 已成交/部分成交终态 -> 自动入账 positions/trades + 立即安装原生止损
+ * - 超时 / 账户熔断 / 跌破失效价 / 踏空偏离 -> 自动撤单并核验终态（不遗漏末毫秒成交）
+ */
+export async function syncLlmRestingOrders(
+  deps: { db?: Client; client?: IExchangeClient; now?: number } = {},
+): Promise<{ checked: number; settled: number; cancelled: number }> {
+  const db = deps.db ?? defaultDb;
+  await initRestingLimitOrdersStorage(db);
+  const envId = quantEnvironment().id;
+  const rows = (await db.execute({
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' ORDER BY created_at ASC",
+    args: [envId],
+  })).rows as unknown as RestingLimitOrderRecord[];
+
+  if (!rows.length) return { checked: 0, settled: 0, cancelled: 0 };
+
+  const client = deps.client ?? createExchangeClient();
+  const now = deps.now ?? Date.now();
+  const halt = await getAccountHalt(db);
+  const safety = effectiveAccountSafetyMode(
+    await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal"),
+    halt,
+  );
+  const safetyBlocked = Boolean(halt) || safety !== "normal";
+
+  let settled = 0;
+  let cancelled = 0;
+
+  for (const order of rows) {
+    const release = tryAcquireTradeExecution(order.symbol, false);
+    if (!release) continue;
+    try {
+      const orderId = String(order.order_id || "");
+      if (!orderId) {
+        await db.execute({
+          sql: "UPDATE llm_resting_orders SET status='failed', cancel_reason='missing_order_id', updated_at=? WHERE id=?",
+          args: [new Date().toISOString(), order.id],
+        });
+        continue;
+      }
+
+      const raw = await client.getOrder(orderId, order.contract);
+      const parsed = parseFilledOrder(raw, order.limit_price);
+
+      if (parsed.isTerminal) {
+        if (parsed.filledSize > 0) {
+          await settleRestingOrderFill(db, client, order, parsed.filledSize, parsed.fillPrice);
+          settled++;
+        } else {
+          await db.execute({
+            sql: "UPDATE llm_resting_orders SET status='expired', cancel_reason=?, updated_at=? WHERE id=?",
+            args: [`exchange_${String(parsed.status || "terminal").toLowerCase()}`, new Date().toISOString(), order.id],
+          });
+          cancelled++;
+        }
+        continue;
+      }
+
+      let cancelReason: string | null = null;
+      if (safetyBlocked) {
+        cancelReason = `account_safety:${halt?.reason || safety}`;
+      } else if (now >= Date.parse(order.expires_at)) {
+        cancelReason = "ttl_expired";
+      } else {
+        try {
+          const ticker = await client.getFuturesTicker(order.contract);
+          const mark = Number(ticker?.markPrice ?? ticker?.mark_price ?? ticker?.last ?? 0);
+          if (mark > 0) {
+            if (order.side === "long" && mark <= order.invalidation_price) cancelReason = "structure_invalidated";
+            else if (order.side === "short" && mark >= order.invalidation_price) cancelReason = "structure_invalidated";
+            else if (order.side === "long" && mark >= order.runaway_price) cancelReason = "price_ran_away";
+            else if (order.side === "short" && mark <= order.runaway_price) cancelReason = "price_ran_away";
+          }
+        } catch {}
+      }
+
+      if (cancelReason) {
+        const beforeSettled = settled;
+        await cancelAndFinalizeRestingOrder(db, client, order, cancelReason);
+        const refreshed = (await db.execute({ sql: "SELECT status FROM llm_resting_orders WHERE id=?", args: [order.id] })).rows[0] as any;
+        if (refreshed?.status === "filled" || refreshed?.status === "partially_filled") settled = beforeSettled + 1;
+        else cancelled++;
+      } else if (parsed.filledSize > order.filled_quantity + 1e-10) {
+        await db.execute({
+          sql: "UPDATE llm_resting_orders SET filled_quantity=?, avg_fill_price=?, updated_at=? WHERE id=?",
+          args: [parsed.filledSize, parsed.fillPrice, new Date().toISOString(), order.id],
+        });
+      }
+    } catch (error) {
+      logger.warn(`巡检中长线被动挂单异常 (${order.symbol} ${order.order_id}): ${String((error as any)?.message || error)}`);
+    } finally {
+      release();
+    }
+  }
+
+  return { checked: rows.length, settled, cancelled };
+}

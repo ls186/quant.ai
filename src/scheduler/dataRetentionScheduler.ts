@@ -1,0 +1,88 @@
+import type { Client } from '@libsql/client';
+import { cleanupRetainedData, compactRejectedQuantResearchSnapshots, readRetentionConfig, reclaimIncrementalVacuumPages } from '../database/dataRetention';
+import { createLogger } from '../utils/loggerUtils';
+
+type RetentionLogger = { info(message: string): void; warn(message: string): void };
+
+/** Delayed startup avoids doing maintenance on the trading bootstrap path. */
+export function createDataRetentionScheduler(
+  db: Pick<Client, 'execute'>,
+  options: {
+    env?: Record<string, string | undefined>;
+    logger?: RetentionLogger;
+    initialDelayMs?: number;
+    intervalMs?: number;
+  } = {},
+) {
+  const logger = options.logger ?? createLogger({ name: 'data-retention', level: 'info' });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let started = false;
+  let running: Promise<void> | undefined;
+  let controller: AbortController | undefined;
+
+  function runOnce(): Promise<void> {
+    if (running) return Promise.resolve();
+    controller = new AbortController();
+    const signal = controller.signal;
+    running = (async () => {
+      try {
+        const config = readRetentionConfig(options.env);
+        if (!config.enabled) return;
+        const result = await cleanupRetainedData(db, config, { dry: false, signal });
+        logger.info(`数据保留清理: 删除 ${result.deletedCount} 条; 过程 ${config.processDays} 天, 评估 ${config.evaluationDays} 天; ${JSON.stringify(result.tables)}`);
+        for (const error of result.errors) logger.warn(`数据保留清理跳过 ${error.table}: ${error.message}`);
+        let compacted = { compactedCount: 0, savedBytes: 0 };
+        if (!signal.aborted) {
+          try {
+            const researchRetainDays = Number(options.env?.QUANT_RESEARCH_SNAPSHOT_COMPACT_DAYS ?? process.env.QUANT_RESEARCH_SNAPSHOT_COMPACT_DAYS ?? 14);
+            compacted = await compactRejectedQuantResearchSnapshots(db, {
+              retainDays: Number.isFinite(researchRetainDays) && researchRetainDays >= 1 ? researchRetainDays : 14,
+            });
+            if (compacted.compactedCount > 0) {
+              logger.info(`研究快照瘦身: 压缩 ${compacted.compactedCount} 条未通过研究记录, 释放 ${(compacted.savedBytes / 1048576).toFixed(2)} MB`);
+            }
+          } catch (error) {
+            logger.warn(`研究快照瘦身跳过: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        if ((result.deletedCount >= 200 || compacted.compactedCount > 0) && !signal.aborted) {
+          try {
+            const vacuum = await reclaimIncrementalVacuumPages(db, 64);
+            if (vacuum.reclaimedPages > 0) {
+              logger.info(`SQLite 增量空间回收: 释放 ${vacuum.reclaimedPages} 页 (剩余空闲页 ${vacuum.freelistAfter})`);
+            }
+          } catch {}
+        }
+      } catch (error) {
+        logger.warn(`数据保留清理未完成，等待下一轮: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    })().finally(() => { running = undefined; controller = undefined; });
+    return running;
+  }
+
+  function schedule(delay: number) {
+    timer = setTimeout(() => {
+      timer = undefined;
+      void runOnce().finally(() => {
+        if (started) schedule(options.intervalMs ?? 60 * 60_000);
+      });
+    }, delay);
+    timer.unref();
+  }
+
+  return {
+    runOnce,
+    start() {
+      if (started) return;
+      started = true;
+      schedule(options.initialDelayMs ?? 60_000);
+    },
+    async stop() {
+      started = false;
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      controller?.abort();
+      await running;
+    },
+  };
+}

@@ -1,0 +1,142 @@
+{
+  "name": "quant.ai",
+  "version": "1.0.0",
+  "description": "Deterministic dual-engine crypto quantitative & AI-assisted automated trading system (derived from 195440/nof1.ai)",
+  "type": "module",
+  "license": "AGPL-3.0",
+  "author": "冷面四喜 <huangking.cd@gmail.com>",
+  "keywords": [
+    "crypto",
+    "quant",
+    "automated-trading",
+    "futures",
+    "binance",
+    "okx",
+    "gate-io",
+    "ai-agent",
+    "backtesting",
+    "typescript"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourusername/quant.ai.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yourusername/quant.ai/issues"
+  },
+  "homepage": "https://github.com/yourusername/quant.ai#readme",
+  "scripts": {
+    "dev": "tsx watch --clear-screen=false --exclude .voltagent --exclude data --exclude data_cache --exclude data_log --exclude dist --exclude logs --env-file=.env ./src/dev.ts",
+    "devRun": "npm run trading:start",
+    "build": "tsdown && npm run public:compress",
+    "public:compress": "node scripts/compress-public-assets.mjs",
+    "deploy:bt": "node scripts/deploy-bt.mjs",
+    "start": "node dist/index.js",
+    "lint": "biome check ./src",
+    "lint:fix": "biome check --write ./src",
+    "typecheck": "tsc --noEmit",
+    "test:safety:fast": "node scripts/run-safety-suite.mjs fast",
+    "test:safety:core": "node scripts/run-safety-suite.mjs core",
+    "test:safety": "node scripts/run-safety-suite.mjs all",
+    "test:trading-safety": "tsx ./tests/system/tradingSafetyRegression.test.ts",
+    "volt": "volt",
+    "trading:start": "tsx --env-file=.env ./src/index.ts",
+    "trading:stop": "sh scripts/kill-port.sh",
+    "trading:restart": "npm run trading:stop && npm run trading:start",
+    "db:init": "chcp 65001 >nul && tsx --env-file=.env ./src/database/init.ts",
+    "db:reset": "chcp 65001 >nul && tsx --env-file=.env ./src/database/reset.ts",
+    "db:cleanup:signals": "chcp 65001 >nul && tsx --env-file=.env ./scripts/cleanup-signals.ts",
+    "db:cleanup:signals:all": "chcp 65001 >nul && tsx --env-file=.env ./scripts/cleanup-signals.ts --all",
+    "db:cleanup:process": "tsx --env-file=.env ./scripts/cleanup-process-data.ts",
+    "db:close-and-reset": "bash scripts/close-reset-and-start.sh",
+    "db:status": "bash scripts/db-status.sh",
+    "db:sync": "bash scripts/sync-from-exchange.sh",
+    "db:sync-positions": "bash scripts/sync-positions.sh",
+    "db:check-consistency": "tsx --env-file=.env ./scripts/check-consistency.ts",
+    "db:migrate:peak-pnl": "tsx --env-file=.env ./src/database/add-peak-pnl-column.ts",
+    "db:migrate:partial-close": "tsx --env-file=.env ./src/database/migrate-add-partial-close.ts",
+    "db:migrate:scanner": "tsx ./src/database/add-market-scanner-tables.ts",
+    "scanner:demo": "chcp 65001 >nul && tsx ./src/scanner/demo.ts",
+    "scanner:demo-full": "chcp 65001 >nul && tsx ./src/scanner/demoFull.ts",
+    "analyze:trades": "tsx --env-file=.env ./scripts/analyze-trades-by-symbol.ts",
+    "demo:calculate-pnl": "tsx ./scripts/calculate-pnl-demo.ts",
+    "test:websocket": "tsx --env-file=.env ./scripts/test-okx-websocket.ts",
+    "test:rubik-tools": "tsx --env-file=.env ./scripts/test-rubik-tools.ts",
+    "test:risk-tools": "tsx --env-file=.env ./scripts/test-risk-tools.ts",
+    "pm2:start": "pm2 start ecosystem.config.cjs --only quant.ai",
+    "pm2:start:dev": "pm2 start ecosystem.config.cjs --only quant.ai-dev",
+    "pm2:stop": "pm2 stop quant.ai",
+    "pm2:stop:dev": "pm2 stop quant.ai-dev",
+    "pm2:restart": "pm2 restart quant.ai",
+    "pm2:restart:dev": "pm2 restart quant.ai-dev",
+    "pm2:delete": "pm2 delete quant.ai",
+    "pm2:delete:dev": "pm2 delete quant.ai-dev",
+    "pm2:logs": "pm2 logs quant.ai",
+    "pm2:logs:dev": "pm2 logs quant.ai-dev",
+    "pm2:monit": "pm2 monit",
+    "pm2:list": "pm2 list",
+    "pm2:status": "pm2 status quant.ai",
+    "pm2:flush": "pm2 flush",
+    "analyze:signals": "tsx ./scripts/analyze-signal-consistency.ts",
+    "backtest:anti-chase": "tsx ./scripts/backtest-anti-chase.ts",
+    "backtest:data-smoke": "tsx --env-file=.env ./scripts/backtest-data-smoke.ts",
+    "backtest:intelligent": "tsx --env-file=.env ./scripts/intelligent-backtest.ts",
+    "backtest:strategy-report": "tsx --env-file=.env ./scripts/strategy-spec-audit-report.ts",
+    "config:anti-chop-runtime": "tsx --env-file=.env ./scripts/apply-anti-chop-runtime-config.ts",
+    "mcp:agent": "tsx --env-file=.env ./src/mcp/agentMcpServer.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/openai": "^2.0.53",
+    "@anthropic-ai/sdk": "^0.67.0",
+    "@hono/node-server": "2.1.11",
+    "@libsql/client": "0.15.15",
+    "@types/ws": "^8.18.1",
+    "@voltagent/core": "1.1.30",
+    "@voltagent/libsql": "^1.0.0",
+    "@voltagent/logger": "^1.0.0",
+    "ai": "^5.0.76",
+    "ccxt": "^4.5.12",
+    "chart.js": "^4.4.1",
+    "dotenv": "^16.4.7",
+    "fast-xml-parser": "5.12.1",
+    "gate-api": "^6.61.0",
+    "hono": "4.13.23",
+    "lightweight-charts": "^4.2.3",
+    "node-cron": "^3.0.3",
+    "pino": "^10.1.0",
+    "pino-pretty": "^13.1.2",
+    "pm2": "7.1.4",
+    "ws": "^8.18.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.10.5",
+    "@types/node-cron": "^3.0.11",
+    "playwright": "1.63.0",
+    "tsdown": "^0.15.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  },
+  "optionalDependencies": {
+    "@libsql/win32-x64-msvc": "file:vendor/libsql-windows/libsql-win32-x64-msvc-0.5.22-quant.1.tgz"
+  },
+  "overrides": {
+    "@libsql/win32-x64-msvc": "$@libsql/win32-x64-msvc",
+    "@ai-sdk/provider-utils": {
+      ".": "3.0.48",
+      "undici": "6.29.2"
+    },
+    "@voltagent/core@1.1.30": {
+      "zod-from-json-schema-v3": "npm:zod-from-json-schema@0.5.0",
+      "uuid": "11.1.1"
+    },
+    "node-cron": {
+      "uuid": "11.1.1"
+    },
+    "@opentelemetry/core": "2.8.0"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

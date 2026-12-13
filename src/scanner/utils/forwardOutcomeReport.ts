@@ -1,0 +1,205 @@
+import { createHash } from 'node:crypto';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { settleForwardOutcome, type ForwardOutcomeProtocol } from './forwardOutcomeProtocol';
+import { modelForwardCosts, forwardCostIdentity } from './forwardCostModel';
+
+export type ForwardReportRow = Record<string, unknown>;
+type Observation = {
+  id: string; at: number; protocol?: ForwardOutcomeProtocol; effective: boolean;
+  status: 'resolved' | 'not_due' | 'pending' | 'unverified' | 'invalid'; reason: string;
+  dimensions: Record<string, string>; ret: number | null; mfe: number | null; mae: number | null;
+  predicted: number | null; delayMs: number | null;
+  costs: ReturnType<typeof modelForwardCosts> | null;
+};
+function record(value: unknown): Record<string, any> {
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+const mean = (values: (number | null)[]) => {
+  const present = values.filter((v): v is number => v !== null && Number.isFinite(v));
+  return present.length ? present.reduce((sum, v) => sum + v, 0) / present.length : null;
+};
+const canonical = (value: any): any => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)])) : value;
+
+function summarize(observations: Observation[]) {
+  const resolved = observations.filter(o => o.status === 'resolved');
+  const due = observations.filter(o => o.protocol && o.status !== 'not_due');
+  const scores = resolved.filter(o => o.predicted !== null);
+  const modeled = resolved.filter(o => o.costs?.status === 'modeled');
+  const costReasons: Record<string, number> = {};
+  for (const item of resolved) {
+    const reason = item.costs?.reason || '';
+    if (reason) costReasons[reason] = (costReasons[reason] || 0) + 1;
+  }
+  const reasons: Record<string, number> = {};
+  for (const item of observations) if (item.reason) reasons[item.reason] = (reasons[item.reason] || 0) + 1;
+  return {
+    observations: observations.length, resolved: resolved.length, due: due.length,
+    notDue: observations.filter(o => o.status === 'not_due').length,
+    pending: observations.filter(o => o.status === 'pending').length,
+    unverified: observations.filter(o => o.status === 'unverified').length,
+    invalid: observations.filter(o => o.status === 'invalid').length,
+    dueResolutionRate: due.length ? resolved.length / due.length : null,
+    dueMissingRate: due.length ? (due.length - resolved.length) / due.length : null,
+    directionHitRate: resolved.length ? resolved.filter(o => o.ret! > 0).length / resolved.length : null,
+    meanDirectionReturnPct: mean(resolved.map(o => o.ret)),
+    mfeAvailable: resolved.filter(o => o.mfe !== null).length, meanMfePct: mean(resolved.map(o => o.mfe)),
+    maeAvailable: resolved.filter(o => o.mae !== null).length, meanMaePct: mean(resolved.map(o => o.mae)),
+    scoredPredictions: scores.length,
+    // Target is explicitly positive direction-price return, not profitable execution.
+    brier: mean(scores.map(o => (o.predicted! - (o.ret! > 0 ? 1 : 0)) ** 2)),
+    brierConstantHalf: scores.length ? 0.25 : null,
+    meanSettlementDelayMs: mean(resolved.map(o => o.delayMs)), reasons,
+    simulatedNetReturnPct: mean(modeled.map(o => o.costs!.netReturnPct)),
+    simulatedNetSamples: modeled.length,
+    simulatedCostPartialSamples: resolved.filter(o => o.costs?.status === 'partial').length,
+    simulatedCostMissingSamples: resolved.length - modeled.length,
+    simulatedNetHitRate: modeled.length ? modeled.filter(o => o.costs!.netReturnPct! > 0).length / modeled.length : null,
+    costReasons, actualTradeNetReturnPct: null,
+  };
+}
+
+/** Caller supplies the complete window plus 24h+1m lookback for left-boundary overlap. */
+function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }) {
+  if (![window.from, window.to, window.asOf].every(Number.isSafeInteger) || window.from >= window.to || window.asOf < window.to) {
+    throw new Error('invalid_forward_report_window');
+  }
+  const observations: Observation[] = [];
+  const costModels = new Map<string, Record<string, unknown>>();
+  let legacyRows = 0;
+  const ids = new Set<string>();
+  let processed = 0;
+  for (const row of rows) {
+    if (++processed % 16 === 0) yield;
+    const at = Number(row.timestamp);
+    if (row.timestamp === null || row.timestamp === undefined || !Number.isSafeInteger(at)) throw new Error('invalid_forward_report_timestamp');
+    if (at < window.from - 1441 * 60000 || at >= window.to) continue;
+    const id = String(row.id || '');
+    if (!id || ids.has(id)) throw new Error('duplicate_or_missing_forward_identity');
+    ids.add(id);
+    const inWindow = at >= window.from;
+    if (!row.forward_protocol && !/^capture[45]\|/.test(String(row.forward_dedupe_key || ''))) {
+      if (inWindow) legacyRows++;
+      continue;
+    }
+    const candidate = record(row.candidate), evaluation = record(row.evaluation), evidence = record(row.outcome_evidence);
+    const probability = Number(evaluation.winProbability);
+    const config = { horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
+      executionPolicy: evaluation.executionPolicy ?? null, originalDecision: evaluation.originalDecision ?? null,
+      costModel: forwardCostIdentity(evaluation.simulatedCostModel) };
+    const filters = Array.isArray(candidate.filterResults) ? [...new Set(candidate.filterResults.map((f: any) => String(f?.filterId || 'unknown')))].sort().join('+') : 'unknown';
+    const item: Observation = {
+      id, at, effective: false, status: 'unverified', reason: 'missing_protocol',
+      dimensions: { decision: String(row.decision || 'unknown'), grade: String(row.grade || 'unknown'),
+        regime: String(evaluation.regime || 'unknown'), direction: String(evaluation.direction || 'unknown'),
+        symbol: String(row.symbol || 'unknown'), source: 'unknown', horizon: String(evaluation.horizonMinutes ?? 'unknown'),
+        filters, costModel: config.costModel, configuration: createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex') },
+      ret: null, mfe: null, mae: null, delayMs: null, costs: null,
+      predicted: typeof evaluation.winProbability === 'number' && probability >= 0 && probability <= 1 ? probability : null,
+    };
+    observations.push(item);
+    if (!row.forward_protocol) { item.reason = String(evidence.reason || 'missing_protocol'); continue; }
+    const protocol = record(row.forward_protocol) as ForwardOutcomeProtocol;
+    const validation = settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles: [], now: window.asOf });
+    if (validation.status === 'invalid' || protocol.observedAt !== at || protocol.symbol !== row.symbol
+      || protocol.direction !== evaluation.direction || protocol.horizonMinutes !== evaluation.horizonMinutes
+      || candidate.timestamp !== at || candidate.symbol !== row.symbol || protocol.entryPrice !== candidate.marketData?.price
+      || JSON.stringify(canonical(protocol.source)) !== JSON.stringify(canonical(candidate.marketData?.priceSource))) {
+      item.status = 'invalid'; item.reason = validation.status === 'invalid' ? validation.reason : 'frozen_input_mismatch'; continue;
+    }
+    item.protocol = protocol;
+    item.dimensions.source = `${protocol.source.exchange}:${protocol.source.environment}:${protocol.source.market}`;
+    if (protocol.targetAt > window.asOf) { item.status = 'not_due'; item.reason = 'not_due'; continue; }
+    item.status = 'pending'; item.reason = String(evidence.reason || 'not_resolved');
+    if (row.outcome_status !== 'resolved') {
+      if (row.outcome_status === 'invalid') item.status = 'invalid';
+      continue;
+    }
+    if (!Number.isSafeInteger(evidence.resolvedAt) || evidence.resolvedAt > window.asOf) {
+      item.reason = 'outcome_after_cutoff_or_missing_time'; continue;
+    }
+    const replay = settleForwardOutcome(protocol, { source: evidence.source, symbol: evidence.symbol, candles: evidence.candles, now: evidence.resolvedAt });
+    if (replay.status !== 'resolved' || replay.candleHash !== evidence.candleHash || replay.inputHash !== evidence.inputHash
+      || replay.directionReturnPct !== evidence.directionReturnPct || replay.outcomePrice !== evidence.outcomePrice
+      || replay.mfePct !== evidence.mfePct || replay.maePct !== evidence.maePct
+      || replay.directionReturnPct !== row.outcome_return_pct || replay.outcomePrice !== row.outcome_price
+      || replay.mfePct !== row.outcome_mfe_pct || replay.maePct !== row.outcome_mae_pct
+      || Number(row.outcome_success) !== (replay.directionReturnPct > 0 ? 1 : 0)) {
+      item.status = 'invalid'; item.reason = 'settlement_evidence_mismatch'; continue;
+    }
+    item.status = 'resolved'; item.reason = ''; item.ret = replay.directionReturnPct;
+    item.mfe = replay.mfePct; item.mae = replay.maePct; item.delayMs = replay.delayMs;
+    item.costs = modelForwardCosts(protocol, replay.outcomePrice, evaluation.simulatedCostModel);
+    if (inWindow && (item.costs.status === 'modeled' || item.costs.status === 'partial')) {
+      const { capturedAt: _at, hash: _hash, ...assumptions } = evaluation.simulatedCostModel.model;
+      costModels.set(item.dimensions.costModel, assumptions);
+    }
+  }
+  // Choose on frozen inputs, BEFORE examining results. Pending/failed outcomes still reserve their window.
+  observations.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  const reserved = new Map<string, number>();
+  for (const item of observations) {
+    if (!item.protocol) continue;
+    const key = `${item.protocol.symbol}|${item.dimensions.source}`;
+    if (item.at < (reserved.get(key) ?? -Infinity)) continue;
+    item.effective = true;
+    reserved.set(key, item.protocol.targetAt);
+  }
+  const selected = observations.filter(o => o.at >= window.from);
+  const effective = selected.filter(o => o.effective);
+  const dimensions = ['decision', 'grade', 'direction', 'regime', 'symbol', 'source', 'horizon', 'filters', 'configuration', 'costModel'];
+  const groups: Record<string, Array<{ key: string; raw: ReturnType<typeof summarize>; effective: ReturnType<typeof summarize> }>> = {};
+  for (const dimension of dimensions) {
+    yield;
+    const buckets = new Map<string, Observation[]>();
+    for (const item of selected) { const key = item.dimensions[dimension]; const bucket = buckets.get(key) || []; bucket.push(item); buckets.set(key, bucket); }
+    if (dimension === 'decision') for (const key of ['pass', 'wait', 'block']) if (!buckets.has(key)) buckets.set(key, []);
+    const output = [];
+    let summarized = 0;
+    for (const [key, items] of [...buckets].sort(([a], [b]) => a.localeCompare(b))) {
+      if (++summarized % 32 === 0) yield;
+      output.push({ key, raw: summarize(items), effective: summarize(items.filter(o => o.effective)) });
+    }
+    groups[dimension] = output;
+  }
+
+  return {
+    protocolVersion: 1, window, scope: 'persisted_candidates_reaching_forward_layer',
+    selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
+    selectionUsesOutcomes: false, legacyRows, raw: summarize(selected), effective: summarize(effective),
+    overlapExcluded: selected.filter(o => o.protocol && !o.effective).length, groups,
+    costModels: [...costModels].sort(([a], [b]) => a.localeCompare(b)).map(([identity, assumptions]) => ({ identity, assumptions })),
+    effectiveIds: effective.map(o => o.id),
+    captureRetentionRate: null,
+    limitations: [
+      'Capture attempt coverage must be supplied separately; observations alone cannot measure retention.',
+      'Nonoverlapping windows are not independent samples; cross-symbol and market correlations remain.',
+      'Window selection starts at the bounded lookback boundary and can differ for differently anchored reports.',
+      'Results use the current read snapshot; this is not a historical as-of reconstruction.',
+      'Price-direction returns exclude fees, funding, slippage and model costs; no executable-profit claim.',
+      'Simulated net returns use explicitly frozen fixed-notional assumptions; missing cost components remain unknown, not zero.',
+      'No confidence upgrade, threshold recommendation or automatic parameter change is produced.',
+    ],
+    recommendation: null,
+  };
+}
+
+/** Synchronous entry for small offline fixtures; online callers use the cooperative variant. */
+export function buildForwardOutcomeReport(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }) {
+  const iterator = iterateForwardOutcomeReport(rows, window);
+  for (;;) { const step = iterator.next(); if (step.done) return step.value; }
+}
+
+/** Yield only while processing an already closed read snapshot, never while holding a database transaction. */
+export async function buildForwardOutcomeReportAsync(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }) {
+  const iterator = iterateForwardOutcomeReport(rows, window);
+  await yieldToEventLoop();
+  for (;;) {
+    const step = iterator.next();
+    if (step.done) return step.value;
+    await yieldToEventLoop();
+  }
+}

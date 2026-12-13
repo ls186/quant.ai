@@ -1,0 +1,314 @@
+import type { Client, InValue } from '@libsql/client';
+import { setImmediate } from 'node:timers/promises';
+
+const DAY_MS = 86_400_000;
+export interface RetentionConfig {
+  enabled: boolean;
+  processDays: number;
+  evaluationDays: number;
+  batchSize: number;
+  maxBatches: number;
+  tableDays?: Partial<Record<RetentionTable, number>>;
+}
+
+/** Reject invalid settings instead of silently selecting a shorter retention window. */
+export function readRetentionConfig(env: Record<string, string | undefined> = process.env): RetentionConfig {
+  const integer = (key: string, fallback: number, maximum: number) => {
+    const raw = env[key];
+    const value = raw === undefined ? fallback : Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`Invalid ${key}: expected integer 1..${maximum}`);
+    return value;
+  };
+  if (env.DATA_RETENTION_ENABLED !== undefined && !['true', 'false'].includes(env.DATA_RETENTION_ENABLED)) {
+    throw new Error('Invalid DATA_RETENTION_ENABLED: expected true or false');
+  }
+  return {
+    enabled: env.DATA_RETENTION_ENABLED !== 'false',
+    processDays: integer('DATA_RETENTION_PROCESS_DAYS', 30, 3650),
+    evaluationDays: integer('DATA_RETENTION_EVALUATION_DAYS', 90, 3650),
+    batchSize: integer('DATA_RETENTION_BATCH_SIZE', 500, 5000),
+    maxBatches: integer('DATA_RETENTION_MAX_BATCHES', 4, 100),
+    tableDays: readTableDays(env.DATA_RETENTION_TABLE_DAYS),
+  };
+}
+
+// SQL identifiers/expressions are fixed in code. No caller-supplied table names.
+const policies = [
+  { table: 'trading_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
+  { table: 'regime_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
+  { table: 'market_signals', clock: 'timestamp', group: 'process', guard: 'processed = 1' },
+  { table: 'quant_events', clock: 'julianday(created_at)', group: 'process', guard: "status IN ('evaluated','risk_config_observed') AND id NOT LIKE 'signal:%' AND id NOT LIKE 'exit:%'" },
+  { table: 'scanner_forward_evaluations', clock: 'outcome_checked_at', group: 'evaluation', guard: "outcome_status IN ('resolved','checked','completed','unverified','invalid')" },
+  { table: 'scanner_forward_capture_attempts', clock: 'finished_at', group: 'evaluation', guard: "status IN ('inserted','duplicate','failed')" },
+  { table: 'scanner_gate_shadow_outcomes', clock: 'julianday(resolved_at)', group: 'evaluation', guard: "outcome_status IN ('resolved','unavailable')" },
+  { table: 'signal_reflections', clock: 'julianday(evaluated_at)', group: 'evaluation', guard: '1' },
+] as const;
+
+type RetentionTable = typeof policies[number]['table'];
+
+function readTableDays(raw?: string): RetentionConfig['tableDays'] {
+  if (raw === undefined) return undefined;
+  const invalid = () => new Error('Invalid DATA_RETENTION_TABLE_DAYS: expected an object of retention table names and integer days 0..3650');
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw invalid(); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+  for (const [table, days] of Object.entries(value)) {
+    if (!policies.some(policy => policy.table === table) || !Number.isSafeInteger(days) || days < 0 || days > 3650)
+      throw invalid();
+  }
+  return value as RetentionConfig['tableDays'];
+}
+
+const marketReferences = [
+  ['scanner_decisions', 'signal_id', '1'], ['scanner_executions', 'id', '1'],
+  ['scanner_bridge_orders', 'signal_id', '1'], ['scanner_cooldown_receipts', 'signal_id', '1'],
+  ['position_cycle_candidates', 'source_signal_id', '1'],
+  ['scanner_bridge_terminals', 'signal_id', "COALESCE(outcome, 'unknown') != 'rejected'"],
+  ['tokenized_equity_auto_states', 'last_signal_id', '1'],
+  ['paper_positions', "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.signalId') END", '1'],
+  ['paper_trades', "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.signalId') END", '1'],
+] as const;
+
+// Memory-only scan progress; a restart safely starts over. Never add maintenance state to a trading ledger.
+const scanCursors = new WeakMap<object, Map<string, { clock: number; rowid: number; days: number }>>();
+
+/** Explicit maintenance step; never called by the scheduler. Large index builds need a maintenance window. */
+export async function prepareRetentionIndexes(db: Pick<Client, 'execute'>, config?: RetentionConfig): Promise<void> {
+  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
+  for (const policy of policies) {
+    if (tables.has(policy.table) && config?.tableDays?.[policy.table] !== 0)
+      await db.execute(`CREATE INDEX IF NOT EXISTS idx_retention_${policy.table} ON ${policy.table}(${policy.clock})`);
+  }
+  if (tables.has('market_signals') && config?.tableDays?.market_signals !== 0) {
+    for (const [table, column] of marketReferences) {
+      if (tables.has(table)) await db.execute(`CREATE INDEX IF NOT EXISTS idx_retention_ref_${table} ON ${table}(${column})`);
+    }
+  }
+}
+
+export interface RetentionResult {
+  dry: boolean;
+  deletedCount: number;
+  tables: Array<{ table: string; deletedCount: number; matchedCount?: number }>;
+  errors: Array<{ table: string; message: string }>;
+}
+
+/** Preview by default. Each DELETE is an independent short transaction, never a full-table purge. */
+export async function cleanupRetainedData(
+  db: Pick<Client, 'execute'>,
+  config: RetentionConfig,
+  options: { dry?: boolean; now?: number; signal?: AbortSignal } = {},
+): Promise<RetentionResult> {
+  // Also validate programmatic callers before constructing any SQL.
+  const validated = readRetentionConfig({
+    DATA_RETENTION_ENABLED: String(config.enabled),
+    DATA_RETENTION_PROCESS_DAYS: String(config.processDays),
+    DATA_RETENTION_EVALUATION_DAYS: String(config.evaluationDays),
+    DATA_RETENTION_BATCH_SIZE: String(config.batchSize),
+    DATA_RETENTION_MAX_BATCHES: String(config.maxBatches),
+    DATA_RETENTION_TABLE_DAYS: JSON.stringify(config.tableDays),
+  });
+  const now = options.now ?? Date.now();
+  if (!Number.isSafeInteger(now) || now <= 0) throw new Error('Invalid retention timestamp');
+  const result: RetentionResult = { dry: options.dry !== false, deletedCount: 0, tables: [], errors: [] };
+  if (!config.enabled || options.signal?.aborted) return result;
+  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
+  const indexes = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='index'")).rows.map(r => String(r.name)));
+  let cursors = scanCursors.get(db);
+  if (!cursors) { cursors = new Map(); scanCursors.set(db, cursors); }
+  for (const policy of policies) {
+    if (options.signal?.aborted) break;
+    if (!tables.has(policy.table)) continue;
+    const days = validated.tableDays?.[policy.table] ?? (policy.group === 'process' ? validated.processDays : validated.evaluationDays);
+    if (days === 0) continue;
+    const entry: RetentionResult['tables'][number] = { table: policy.table, deletedCount: 0 };
+    result.tables.push(entry);
+    try {
+      const requireIndex = (name: string) => {
+        if (!result.dry && !indexes.has(name)) throw new Error(`Missing retention index ${name}; run npm run db:cleanup:process -- --prepare-indexes during maintenance`);
+      };
+      requireIndex(`idx_retention_${policy.table}`);
+      const guards: string[] = [policy.guard];
+      const protectReference = async (table: string, column: string, predicate = '1') => {
+        if (!tables.has(table)) return;
+        requireIndex(`idx_retention_ref_${table}`);
+        guards.push(`NOT EXISTS (SELECT 1 FROM ${table} WHERE ${column} = market_signals.id AND (${predicate}))`);
+      };
+      if (policy.table === 'market_signals') {
+        // These are durable execution/decision/recovery references, regardless of their age.
+        for (const [table, column, predicate] of marketReferences) await protectReference(table, column, predicate);
+        if (tables.has('scanner_forward_evaluations')) {
+          guards.push('NOT EXISTS (SELECT 1 FROM scanner_forward_evaluations WHERE scanner_forward_evaluations.id = market_signals.id)');
+        }
+        if (tables.has('signal_reflections')) {
+          guards.push('NOT EXISTS (SELECT 1 FROM signal_reflections WHERE signal_reflections.signal_id = market_signals.id)');
+        }
+      }
+      if (policy.table === 'scanner_forward_capture_attempts' && tables.has('scanner_forward_evaluations')) {
+        // Retain the capture evidence for any assessment still retained (including pending).
+        guards.push('NOT EXISTS (SELECT 1 FROM scanner_forward_evaluations WHERE scanner_forward_evaluations.id = scanner_forward_capture_attempts.observation_id)');
+      }
+      const cutoff = now - days * DAY_MS;
+      const cutoffValue = policy.clock.startsWith('julianday') ? cutoff / DAY_MS + 2440587.5 : cutoff;
+      // Unknown, malformed or non-positive timestamps are never eligible.
+      const where = `${policy.clock} > 0 AND ${policy.clock} < ? AND (${guards.join(' AND ')})`;
+      const args: InValue[] = [cutoffValue];
+      if (result.dry) {
+        entry.matchedCount = Number((await db.execute({ sql: `SELECT COUNT(*) AS n FROM ${policy.table} WHERE ${where}`, args })).rows[0].n);
+        continue;
+      }
+      // The expression indexes were prepared offline; automatic cleanup never builds indexes.
+      for (let batch = 0; batch < config.maxBatches && !options.signal?.aborted; batch++) {
+        let cursor = cursors.get(policy.table);
+        if (cursor?.days !== days) cursor = undefined;
+        // Bound candidates BEFORE reference checks. Otherwise millions of protected old rows
+        // could be examined inside a DELETE while holding SQLite's writer reservation.
+        const seek = cursor ? `AND (${policy.clock}, rowid) > (?, ?)` : '';
+        const candidates = (await db.execute({
+          sql: `SELECT rowid AS retention_rowid, ${policy.clock} AS retention_clock FROM ${policy.table}
+            WHERE ${policy.clock} > 0 AND ${policy.clock} < ? ${seek}
+            ORDER BY ${policy.clock}, rowid LIMIT ?`,
+          args: [cutoffValue, ...(cursor ? [cursor.clock, cursor.rowid] : []), config.batchSize],
+        })).rows;
+        if (options.signal?.aborted) break;
+        if (candidates.length === 0) { cursors.delete(policy.table); break; }
+        const ids = candidates.map(row => {
+          const id = Number(row.retention_rowid);
+          if (!Number.isSafeInteger(id)) throw new Error('Unsafe retention rowid');
+          return id;
+        });
+        const deleted = await db.execute({
+          // Recheck time, status and references atomically with deletion after the read.
+          sql: `DELETE FROM ${policy.table} WHERE rowid IN (${ids.map(() => '?').join(',')}) AND ${where}`,
+          args: [...ids, ...args],
+        });
+        entry.deletedCount += deleted.rowsAffected;
+        result.deletedCount += deleted.rowsAffected;
+        const last = candidates[candidates.length - 1];
+        cursors.set(policy.table, { clock: Number(last.retention_clock), rowid: ids[ids.length - 1], days });
+        if (candidates.length < config.batchSize) { cursors.delete(policy.table); break; }
+        await setImmediate();
+      }
+    } catch (error) {
+      // Fail closed for this table, report it, and allow unrelated process tables to progress.
+      result.errors.push({ table: policy.table, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return result;
+}
+
+/**
+ * Compact heavyweight raw candle arrays inside expired rejected/failed quant_rule_research rows.
+ * Never touches quant_research_windows (preserving OOS non-reuse), quant_rule_versions, or
+ * needs_shadow_validation candidates.
+ */
+export async function compactRejectedQuantResearchSnapshots(
+  db: Pick<Client, 'execute'>,
+  options: { retainDays?: number; now?: number; limit?: number; dry?: boolean } = {},
+): Promise<{ compactedCount: number; savedBytes: number }> {
+  const retainDays = Math.max(1, Math.floor(options.retainDays ?? 14));
+  const now = options.now ?? Date.now();
+  const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)));
+  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
+  if (!tables.has('quant_rule_research') || !tables.has('quant_research_windows')) return { compactedCount: 0, savedBytes: 0 };
+  const hasVersions = tables.has('quant_rule_versions');
+  const cutoff = now - retainDays * DAY_MS;
+  const eligibilityPredicate = `updated_at < ?
+        AND (status IN ('failed','interrupted')
+          OR (status = 'completed' AND json_valid(report_json) AND json_extract(report_json, '$.conclusion') = 'research_rejected'))
+        AND EXISTS (SELECT 1 FROM quant_research_windows w WHERE w.research_id = quant_rule_research.id)
+        ${hasVersions ? 'AND NOT EXISTS (SELECT 1 FROM quant_rule_versions v WHERE v.research_id = quant_rule_research.id)' : ''}`;
+  const rows = (await db.execute({
+    sql: `SELECT id, snapshot_json, report_json FROM quant_rule_research
+      WHERE ${eligibilityPredicate}
+        AND LENGTH(snapshot_json) > 8192
+      ORDER BY updated_at ASC LIMIT ?`,
+    args: [cutoff, limit],
+  })).rows;
+
+  let compactedCount = 0;
+  let savedBytes = 0;
+  for (const row of rows) {
+    try {
+      const rawSnapshot = String(row.snapshot_json || '');
+      const snapshot = JSON.parse(rawSnapshot);
+      if (snapshot?.data?.compacted === true) continue;
+      const candles = Array.isArray(snapshot?.data?.candles) ? snapshot.data.candles : [];
+      const compactSnapshot = {
+        ...snapshot,
+        data: {
+          compacted: true,
+          compactedAt: now,
+          timeframe: snapshot?.data?.timeframe ?? null,
+          duration: snapshot?.data?.duration ?? null,
+          candleCount: candles.length,
+          from: candles[0]?.timestamp ?? null,
+          through: candles.length && snapshot?.data?.duration ? candles[candles.length - 1].timestamp + snapshot.data.duration : null,
+          startIndex: snapshot?.data?.startIndex ?? null,
+          splitIndex: snapshot?.data?.splitIndex ?? null,
+          hash: snapshot?.data?.hash ?? null,
+        },
+      };
+      let nextReport = row.report_json ? String(row.report_json) : null;
+      if (nextReport && nextReport.length > 8192) {
+        try {
+          const report = JSON.parse(nextReport);
+          const stripTrades = (seg: any) => seg && typeof seg === 'object' ? { ...seg, trades: [] } : seg;
+          const compactReport = {
+            ...report,
+            training: stripTrades(report.training),
+            validation: stripTrades(report.validation),
+            baseline: stripTrades(report.baseline),
+            stress: stripTrades(report.stress),
+            rolling: report.rolling ? {
+              ...report.rolling,
+              folds: Array.isArray(report.rolling.folds)
+                ? report.rolling.folds.map((f: any) => ({
+                    ...f,
+                    candidate: stripTrades(f.candidate),
+                    baseline: stripTrades(f.baseline),
+                    stress: stripTrades(f.stress),
+                  }))
+                : report.rolling.folds,
+            } : undefined,
+            compactedTrades: true,
+          };
+          nextReport = JSON.stringify(compactReport);
+        } catch {}
+      }
+      const nextSnapshot = JSON.stringify(compactSnapshot);
+      const beforeLen = rawSnapshot.length + (row.report_json ? String(row.report_json).length : 0);
+      const afterLen = nextSnapshot.length + (nextReport ? nextReport.length : 0);
+      if (afterLen >= beforeLen) continue;
+      if (!options.dry) {
+        const updated = await db.execute({
+          sql: `UPDATE quant_rule_research SET snapshot_json = ?, report_json = ? WHERE id = ? AND ${eligibilityPredicate}`,
+          args: [nextSnapshot, nextReport, row.id, cutoff],
+        });
+        if (!updated.rowsAffected) continue;
+      }
+      compactedCount++;
+      savedBytes += beforeLen - afterLen;
+    } catch {}
+  }
+  return { compactedCount, savedBytes };
+}
+
+/**
+ * Reclaim freed SQLite pages back to the OS without blocking writers when the database
+ * uses PRAGMA auto_vacuum = INCREMENTAL (2). Safe no-op on auto_vacuum = 0/1 or empty freelist.
+ */
+export async function reclaimIncrementalVacuumPages(
+  db: Pick<Client, 'execute'>,
+  maxPages = 256,
+): Promise<{ mode: number; freelistBefore: number; freelistAfter: number; reclaimedPages: number }> {
+  const mode = Number((await db.execute('PRAGMA auto_vacuum')).rows[0]?.auto_vacuum ?? 0);
+  const freelistBefore = Number((await db.execute('PRAGMA freelist_count')).rows[0]?.freelist_count ?? 0);
+  if (mode !== 2 || freelistBefore <= 0) {
+    return { mode, freelistBefore, freelistAfter: freelistBefore, reclaimedPages: 0 };
+  }
+  const pages = Math.max(1, Math.min(4096, Math.floor(maxPages)));
+  await db.execute(`PRAGMA incremental_vacuum(${pages})`);
+  const freelistAfter = Number((await db.execute('PRAGMA freelist_count')).rows[0]?.freelist_count ?? 0);
+  return { mode, freelistBefore, freelistAfter, reclaimedPages: Math.max(0, freelistBefore - freelistAfter) };
+}

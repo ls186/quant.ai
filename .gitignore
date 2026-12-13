@@ -1,0 +1,127 @@
+# ===========================================
+# 环境变量和敏感信息
+# ===========================================
+.env
+.env.*
+.env *
+!.env.example
+
+# ===========================================
+# 依赖目录
+# ===========================================
+node_modules/
+.pnp
+.pnp.js
+
+# ===========================================
+# 构建输出
+# ===========================================
+dist/
+build/
+*.tsbuildinfo
+public/**/*.br
+public/**/*.gz
+public-compressed/
+
+# ===========================================
+# 日志文件
+# ===========================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ===========================================
+# 测试覆盖率
+# ===========================================
+coverage/
+*.lcov
+.nyc_output/
+
+# ===========================================
+# 编辑器和 IDE
+# ===========================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.specstory
+
+# ===========================================
+# VoltAgent 本地数据
+# ===========================================
+.voltagent/
+*.db
+*.db-shm
+*.db-wal
+
+# ===========================================
+# 操作系统文件
+# ===========================================
+.DS_Store
+Thumbs.db
+
+# ===========================================
+# 临时文件
+# ===========================================
+*.tmp
+*.temp
+.cache/
+.specstory
+
+# ===========================================
+# 临时 API Key 轮询文件（不要提交）
+# ===========================================
+scripts/temp-*.ts
+scripts/temp-*.js
+scripts/temp-*.json
+scripts/temp-*.sh
+scripts/temp-*.cjs
+scripts/TEMP-*.md
+logs/pm2-temp-*.log
+notepad
+
+# ===========================================
+# IP 黑名单配置（不要提交）
+# ===========================================
+ip-blacklist.txt
+.trae/
+data_cache/
+data_log/
+agent/
+data/
+.playwright-mcp/
+.superpowers/
+.pi-dev-output/
+.claude/settings.local.json
+.codex-attachments/
+.oil-ui/
+pwd.txt
+reports/
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+__pycache__/
+*.py[cod]
+*.db_*.tar.gz
+
+# Deployment certificates and local connection profiles (never commit private keys)
+*_nginx.zip
+*.key
+deploy.local.json
+
+# ===========================================
+# 本地 AI Agent / IDE 辅助规则与临时文件（禁止提交）
+# ===========================================
+AGENTS.md
+CLAUDE.MD
+.cursor/
+.cursorignore
+.claude/

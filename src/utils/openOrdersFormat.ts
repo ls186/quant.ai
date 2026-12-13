@@ -1,0 +1,149 @@
+export interface NormalizedOpenOrder {
+  id: string;
+  clientOrderId: string;
+  symbol: string;
+  contract: string;
+  side: "long" | "short";
+  orderSide: "buy" | "sell";
+  reduceOnly: boolean;
+  orderType: string;
+  tif: string;
+  price: number;
+  stopPrice: number;
+  quantity: number;
+  filledQuantity: number;
+  remainingQuantity: number;
+  notional: number;
+  status: "open" | "partially_filled";
+  createdAt: string;
+  source: "quant_maker" | "quant" | "llm_resting" | "exchange";
+  strategy?: string;
+  expiresAt?: string;
+  stopLoss?: number;
+  riskProfile?: string;
+}
+
+export interface OpenOrderIntentMeta {
+  clientOrderId?: string;
+  orderId?: string;
+  strategy?: string;
+  tif?: string;
+  source?: "quant_maker" | "quant" | "llm_resting";
+  expiresAt?: string;
+  stopLoss?: number;
+  riskProfile?: string;
+}
+
+function toNumber(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toIsoTimestamp(raw: unknown): string {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    const ms = n > 1e12 ? n : n * 1000;
+    return new Date(ms).toISOString();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+export function normalizeExchangeOpenOrders(
+  rawOrders: any[],
+  intents: OpenOrderIntentMeta[] = [],
+): NormalizedOpenOrder[] {
+  if (!Array.isArray(rawOrders) || rawOrders.length === 0) return [];
+  const intentByClientId = new Map<string, OpenOrderIntentMeta>();
+  const intentByOrderId = new Map<string, OpenOrderIntentMeta>();
+  for (const intent of intents) {
+    if (intent.clientOrderId) intentByClientId.set(String(intent.clientOrderId), intent);
+    if (intent.orderId) intentByOrderId.set(String(intent.orderId), intent);
+  }
+
+  const normalized: NormalizedOpenOrder[] = [];
+  for (const o of rawOrders) {
+    if (!o) continue;
+    const id = String(o.id ?? o.orderId ?? o.ordId ?? "").trim();
+    const contract = String(o.contract ?? o.symbol ?? "").trim();
+    if (!id || !contract) continue;
+    const symbol = contract.replace(/[_-]?USDT(-SWAP)?$/i, "").toUpperCase();
+    const signedSize = toNumber(o.size ?? o.amount ?? o.origQty ?? 0);
+    const quantity = Math.abs(signedSize);
+    if (!(quantity > 0)) continue;
+
+    const rawLeft = o.left ?? o.remaining;
+    const rawFilled = o.filled ?? o.executedQty;
+    const filledQuantity = rawFilled !== undefined && rawFilled !== null
+      ? Math.max(0, Math.min(quantity, Math.abs(toNumber(rawFilled, 0))))
+      : rawLeft !== undefined && rawLeft !== null
+        ? Math.max(0, Math.min(quantity, quantity - Math.abs(toNumber(rawLeft, 0))))
+        : 0;
+    const remainingQuantity = Math.max(0, Number((quantity - filledQuantity).toFixed(10)));
+
+    const explicitSide = String(o.side ?? "").toLowerCase();
+    const orderSide: "buy" | "sell" =
+      explicitSide === "buy" ? "buy" :
+      explicitSide === "sell" ? "sell" :
+      signedSize < 0 ? "sell" : "buy";
+
+    const reduceOnly = Boolean(o.is_reduce_only ?? o.reduceOnly ?? o.isReduceOnly);
+    const posSideRaw = String(o.positionSide ?? o.posSide ?? "").toLowerCase();
+    const side: "long" | "short" =
+      posSideRaw === "long" ? "long" :
+      posSideRaw === "short" ? "short" :
+      reduceOnly ? (orderSide === "sell" ? "long" : "short") : (orderSide === "buy" ? "long" : "short");
+
+    const price = Math.max(0, toNumber(o.price ?? 0));
+    const stopPrice = Math.max(0, toNumber(o.stopPrice ?? o.triggerPrice ?? 0));
+    const effectivePrice = price > 0 ? price : stopPrice;
+    const notional = effectivePrice > 0 ? Number((quantity * effectivePrice).toFixed(4)) : 0;
+
+    const orderType = String(o.order_type ?? o.type ?? "limit").trim().toLowerCase() || "limit";
+    const clientOrderId = String(o.clientOrderId ?? o.text ?? "").trim();
+    const matchedIntent = (clientOrderId ? intentByClientId.get(clientOrderId) : undefined) ?? intentByOrderId.get(id);
+    const tif = String(o.tif ?? o.timeInForce ?? matchedIntent?.tif ?? "").trim().toUpperCase();
+    const status: "open" | "partially_filled" = filledQuantity > 1e-10 ? "partially_filled" : "open";
+    const source: NormalizedOpenOrder["source"] =
+      matchedIntent?.source
+        ? matchedIntent.source
+        : matchedIntent && (tif === "GTX" || String(matchedIntent.tif || "").toUpperCase() === "GTX")
+          ? "quant_maker"
+          : matchedIntent || clientOrderId.startsWith("q")
+            ? (tif === "GTX" ? "quant_maker" : "quant")
+            : clientOrderId.startsWith("r")
+              ? "llm_resting"
+              : "exchange";
+
+    normalized.push({
+      id,
+      clientOrderId,
+      symbol,
+      contract,
+      side,
+      orderSide,
+      reduceOnly,
+      orderType,
+      tif,
+      price,
+      stopPrice,
+      quantity,
+      filledQuantity,
+      remainingQuantity,
+      notional,
+      status,
+      createdAt: toIsoTimestamp(o.create_time ?? o.timestamp ?? o.time),
+      source,
+      ...(matchedIntent?.strategy ? { strategy: matchedIntent.strategy } : {}),
+      ...(matchedIntent?.expiresAt ? { expiresAt: matchedIntent.expiresAt } : {}),
+      ...(matchedIntent?.stopLoss ? { stopLoss: matchedIntent.stopLoss } : {}),
+      ...(matchedIntent?.riskProfile ? { riskProfile: matchedIntent.riskProfile } : {}),
+    });
+  }
+
+  normalized.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return normalized;
+}

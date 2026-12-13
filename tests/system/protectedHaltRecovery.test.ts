@@ -1,0 +1,176 @@
+import "./helpers/offlineTrading.mjs";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
+import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { ensureNativeProtection } from "../../src/services/nativeProtection";
+import { recoverTransientReadHalt as recover } from "../../src/services/automaticHaltRecovery";
+import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
+import { NativeProtectionError, recordNativeProtectionFailure } from "../../src/services/nativeProtectionFailure";
+import { ExchangeReadUnavailableError } from "../../src/services/exchangeReadFailure";
+import { tryAcquireTradeExecution } from "../../src/utils/tradeExecutionLock";
+import { mockNativeStops } from "./helpers/protectiveStops";
+
+Object.assign(process.env, { EXCHANGE: "okx", OKX_USE_TESTNET: "true", EXTREME_STOP_LOSS_PERCENT: "-30" });
+async function fixture(split = false, side: "long" | "short" = "short") {
+  const file = join(mkdtempSync(join(tmpdir(), "protected-halt-")), "test.db").replaceAll("\\", "/");
+  const db = createClient({ url: `file:${file}` });
+  await db.executeMultiple(CREATE_TABLES_SQL);
+  const insert = async (id: string, quantity: number) => db.execute({ sql: `INSERT INTO positions
+    (position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile)
+    VALUES(?,'okx','XRP',?,?,1.4278,1.4278,2,0,3,?,?,'medium_term')`, args: [id, side, quantity, id, new Date().toISOString()] });
+  await insert("xrp-1", split ? 2 : 4.2);
+  if (split) await insert("xrp-2", 2.2);
+  const remote = [{ contract: "XRP_USDT", size: side === "short" ? "-4.2" : "4.2", positionSide: side, entryPrice: "1.4278", leverage: "3" }];
+  const client: any = {
+    ...mockNativeStops("42"),
+    getPositions: async () => structuredClone(remote),
+    getFuturesAccount: async () => ({ total: 5000, unrealisedPnl: 0 }),
+    getContractInfo: async () => ({ priceTick: 0.0001 }),
+    getOpenOrders: async () => [],
+    getOpenConditionalOrders: async () => [{ algoId: "42" }],
+    getPendingOrderRisk: async () => [{ id: "42", contract: "XRP-USDT-SWAP", kind: "conditional", reduceOnly: true }],
+  };
+  await ensureNativeProtection(db, client);
+  await recordNativeProtectionFailure(db, new NativeProtectionError("get_positions", undefined, new ExchangeReadUnavailableError("snapshot invalidated")));
+  // Recovery itself is strictly read-only on the exchange.
+  client.placeProtectiveStop = client.cancelProtectiveStop = async () => assert.fail("recovery must not write to exchange");
+  return { db, client, remote, now: Date.now() + 120_000 };
+}
+
+for (const side of ["long", "short"] as const) for (const split of [false, true]) {
+  const { db, client, now } = await fixture(split, side);
+  try {
+    await assert.rejects(clearAccountHaltAfterReconciliation(db, client), /仍有持仓/);
+    assert.equal(await recover(db, client, now), true);
+    assert.equal(await getAccountHalt(db), null);
+    const audit = JSON.parse(String((await db.execute("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'")).rows[0].value));
+    assert.equal(audit.recoveryBasis, "protected_positions");
+    assert.equal(audit.positions, 1); assert.equal(audit.logicalPositions, split ? 2 : 1);
+    assert.equal(audit.conditionalOrders, 1); assert.equal(audit.protection[0].id, "42");
+    assert.equal(Number((await db.execute("SELECT SUM(quantity) AS n FROM positions")).rows[0].n), 4.2);
+  } finally { db.close(); }
+}
+
+const scenarios = ["missing_stop", "inactive_stop", "loose_stop", "wrong_id", "partial_stop", "last_price", "expiring_stop",
+  "extra_regular", "extra_conditional", "wrong_contract", "non_reduce", "duplicate_order", "missing_order", "invalid_orders",
+  "local_quantity", "local_entry", "local_leverage", "foreign_local", "foreign_pointer", "missing_pointer", "untracked_position",
+  "pending_quant", "pending_scanner", "pending_protection", "pending_exit", "positions_change", "local_change", "config_change",
+  "new_failure", "new_reason", "bad_equity", "busy_execution", "execution_during_read", "environment_change", "audit_failure",
+  "unavailable_positions", "unavailable_orders", "unavailable_details", "unavailable_account", "missing_capability", "disabled", "fresh_halt", "protection_fault",
+  "duplicate_remote", "shared_stop_id", "late_pending", "late_protection_fault", "pointer_change", "history_change", "late_bad_equity"];
+for (const scenario of scenarios) {
+  const { db, client, remote, now } = await fixture();
+  let release: (() => void) | undefined;
+  const oldStop = client.getProtectiveStop, oldOrders = client.getPendingOrderRisk;
+  try {
+    if (["missing_stop", "inactive_stop", "loose_stop", "wrong_id", "partial_stop", "last_price", "expiring_stop"].includes(scenario)) {
+      client.getProtectiveStop = async (...args: any[]) => {
+        const stop = await oldStop(...args);
+        if (scenario === "missing_stop") return null;
+        if (scenario === "inactive_stop") stop.active = false;
+        if (scenario === "loose_stop") stop.triggerPrice = 10;
+        if (scenario === "wrong_id") stop.id = "other";
+        if (scenario === "partial_stop") stop.closeAll = false;
+        if (scenario === "last_price") stop.markPrice = false;
+        if (scenario === "expiring_stop") stop.expiresAt = Date.now() + 1000;
+        return stop;
+      };
+    }
+    if (["extra_regular", "extra_conditional", "wrong_contract", "non_reduce", "duplicate_order", "missing_order", "invalid_orders"].includes(scenario)) {
+      client.getPendingOrderRisk = async () => {
+        const orders = await oldOrders();
+        if (scenario === "extra_regular") orders.push({ ...orders[0], id: "43", kind: "regular" });
+        if (scenario === "extra_conditional") orders.push({ ...orders[0], id: "43" });
+        if (scenario === "wrong_contract") orders[0].contract = "BTC-USDT-SWAP";
+        if (scenario === "non_reduce") orders[0].reduceOnly = false;
+        if (scenario === "duplicate_order") orders.push(orders[0]);
+        if (scenario === "missing_order") return [];
+        if (scenario === "invalid_orders") return null;
+        return orders;
+      };
+    }
+    if (scenario === "local_quantity") await db.execute("UPDATE positions SET quantity=4.1");
+    if (scenario === "local_entry") await db.execute("UPDATE positions SET entry_price=1.5");
+    if (scenario === "local_leverage") await db.execute("UPDATE positions SET leverage=5");
+    if (scenario === "foreign_local") await db.execute("UPDATE positions SET exchange='binance'");
+    if (scenario === "missing_pointer") await db.execute("DELETE FROM system_config WHERE key LIKE 'safety:native_stop:%'");
+    if (scenario === "foreign_pointer") await db.execute("UPDATE system_config SET value=json_set(value,'$.environment','foreign') WHERE key LIKE 'safety:native_stop:%'");
+    if (scenario === "untracked_position") remote.push({ ...remote[0], contract: "BTC_USDT" });
+    if (scenario === "duplicate_remote") remote.push({ ...remote[0] });
+    if (scenario === "shared_stop_id") {
+      await db.execute("INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile) VALUES('xrp-long','okx','XRP','long',4.2,1.4278,1.4278,1,0,3,'long-order','now','medium_term')");
+      await db.execute("INSERT INTO system_config(key,value,updated_at) SELECT 'safety:native_stop:XRP_USDT:long',json_set(value,'$.side','long'),updated_at FROM system_config WHERE key='safety:native_stop:XRP_USDT:short'");
+      remote.push({ ...remote[0], size: "4.2", positionSide: "long" });
+    }
+    if (scenario === "pending_quant") {
+      await db.execute("CREATE TABLE quant_order_intents(status TEXT,created_at TEXT)");
+      await db.execute("INSERT INTO quant_order_intents VALUES('submitted','now')");
+    }
+    if (scenario === "pending_scanner") {
+      await db.execute("INSERT INTO position_cycle_candidates(id,symbol,side,target_profile,grade,score,status,claim_token,created_at,updated_at,expires_at) VALUES('candidate','XRP','short','medium_term','S',90,'promoted_to_llm','claim','now','now','future')");
+    }
+    if (scenario === "pending_protection") await db.execute("UPDATE system_config SET value=json_set(value,'$.pending',json('{\"clientOrderId\":\"unknown\"}')) WHERE key LIKE 'safety:native_stop:%'");
+    if (scenario === "pending_exit") {
+      await db.execute("CREATE TABLE quant_exit_requests(position_uid TEXT)");
+      await db.execute("INSERT INTO quant_exit_requests VALUES('xrp-1')");
+    }
+    let positionReads = 0;
+    const readPositions = client.getPositions;
+    client.getPositions = async () => {
+      positionReads++;
+      if (positionReads === 3) {
+        if (scenario === "positions_change") remote[0].size = "-2";
+        if (scenario === "local_change") await db.execute("UPDATE positions SET quantity=2");
+        if (scenario === "config_change") await db.execute("INSERT INTO system_config(key,value,updated_at) VALUES('account_stop_loss_usdt','6000','now')");
+        if (scenario === "new_failure") await recordNativeProtectionFailure(db, new NativeProtectionError("get_positions", undefined, new ExchangeReadUnavailableError("again")));
+        if (scenario === "new_reason") await latchAccountHalt(db, "unknown_close_order:XRP");
+        if (scenario === "environment_change") process.env.OKX_API_KEY = "other-account";
+        if (scenario === "execution_during_read") { const done = tryAcquireTradeExecution("XRP", false); done?.(); }
+        if (scenario === "late_pending") {
+          await db.execute("CREATE TABLE quant_order_intents(status TEXT,created_at TEXT)");
+          await db.execute("INSERT INTO quant_order_intents VALUES('submitted','now')");
+        }
+        if (scenario === "late_protection_fault") await recordNativeProtectionFailure(db, new NativeProtectionError("sync_position", "XRP_USDT", new Error("missing")));
+        if (scenario === "pointer_change") await db.execute("UPDATE system_config SET value=json_set(value,'$.id','other') WHERE key LIKE 'safety:native_stop:%'");
+        if (scenario === "history_change") await db.execute({
+          sql: "INSERT INTO account_history(total_value,available_cash,unrealized_pnl,realized_pnl,return_percent,timestamp) VALUES(9000,9000,0,0,0,?)",
+          args: [new Date(now).toISOString()],
+        });
+      }
+      return readPositions();
+    };
+    if (scenario === "bad_equity") client.getFuturesAccount = async () => ({ total: 1, unrealisedPnl: 0 });
+    if (scenario === "late_bad_equity") {
+      let accounts = 0;
+      client.getFuturesAccount = async () => ({ total: ++accounts === 1 ? 5000 : 1, unrealisedPnl: 0 });
+    }
+    if (scenario === "busy_execution") release = tryAcquireTradeExecution("XRP", false) || undefined;
+    if (scenario === "audit_failure") await db.execute("CREATE TRIGGER fail_recovery_audit BEFORE INSERT ON system_config WHEN NEW.key='safety:last_account_halt_reset' BEGIN SELECT RAISE(ABORT,'audit failed'); END");
+    const failureMethods: Record<string, string> = { unavailable_positions: "getPositions", unavailable_orders: "getPendingOrderRisk", unavailable_details: "getProtectiveStop", unavailable_account: "getFuturesAccount" };
+    if (failureMethods[scenario]) client[failureMethods[scenario]] = async () => { throw new ExchangeReadUnavailableError("503 fixture"); };
+    if (scenario === "missing_capability") delete client.getPendingOrderRisk;
+    if (scenario === "disabled") process.env.AUTO_RECOVER_TRANSIENT_READ_HALT = "false";
+    if (scenario === "protection_fault") await recordNativeProtectionFailure(db, new NativeProtectionError("sync_position", "XRP_USDT", new Error("unverified stop")));
+    let outcome: unknown;
+    try { outcome = await recover(db, client, scenario === "fresh_halt" ? Date.now() : now); }
+    catch (error) { outcome = error; }
+    if (outcome instanceof Error && scenario !== "audit_failure") assert(!outcome.message.startsWith("SQLITE_"), `${scenario}: fixture SQL must succeed: ${outcome.message}`);
+    if (["positions_change", "local_change", "config_change", "new_failure", "new_reason", "environment_change", "execution_during_read",
+      "late_pending", "late_protection_fault", "pointer_change", "history_change"].includes(scenario)) assert.equal(positionReads, 3, `${scenario}: final recheck must be reached`);
+    assert.notEqual(outcome, true, scenario);
+    assert(await getAccountHalt(db), `${scenario}: must retain halt`);
+    assert.equal((await db.execute("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'")).rows.length, 0, scenario);
+    if (scenario === "missing_stop") {
+      client.getProtectiveStop = oldStop;
+      assert.equal(await recover(db, client, now), false, "observed protection failure blocks later automatic recovery even if repaired");
+    }
+  } finally {
+    release?.(); delete process.env.AUTO_RECOVER_TRANSIENT_READ_HALT;
+    process.env.OKX_API_KEY = "offline-fixture";
+    db.close();
+  }
+}
+console.log(`PASS protected halt recovery: long/short and split positions, preserved manual gate, audit and ${scenarios.length} failure/concurrency guards`);

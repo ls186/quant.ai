@@ -1,0 +1,602 @@
+import { observedFundingRate } from "../services/fundingRateHistory";
+import { registerAdvancedReload } from "../utils/advancedSettingsRuntime";
+import { PROTECTION_CHECK_INTERVAL_MS } from "../quant/protectionEvidence";
+import { runStructureExitObservations } from "../services/structureExitObserver";
+import { sharedMarketDataCache } from "../services/SharedMarketDataCache";
+import { continuePositionExits } from "../quant/exitRequests";
+import {continuePositionReductions} from '../quant/reductionRequests';
+import {readContractQuantityRules} from '../utils/orderUtils';
+import { quantDb } from "../quant/storage";
+import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fundingMonitor";
+import { runNativeProtectionCheck } from "../services/nativeProtection";
+import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
+import { runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
+import { runMultiQuant } from "../quant/runtime";
+import { getAllowedSymbols } from "../system/symbolRegistry";
+import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
+import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
+import { createLogger } from "../utils/loggerUtils";
+import { globalBusySymbols } from "../utils/monitoring";
+import { createExchangeClient } from "../services/exchangeClient";
+import { runStopLossCheck, startStopLossMonitor, stopStopLossMonitor } from "./stopLossMonitor";
+import { runTrailingStopCheck, startTrailingStopMonitor, stopTrailingStopMonitor } from "./trailingStopMonitor";
+import { runPartialProfitCheck, startPartialProfitMonitor, stopPartialProfitMonitor } from "./partialProfitMonitor";
+import { runPositionAdjustCheck, startPositionAdjustMonitor, stopPositionAdjustMonitor } from "./positionAdjustMonitor";
+import { runFundingRateCheck, getFundingMonitorSummary } from "./fundingRateMonitor";
+import { recordAccountAssets } from "./accountRecorder";
+import { getTradingStrategy, getStrategyParams } from "../agents/tradingAgent";
+import { RISK_PARAMS } from "../config/riskParams";
+import { getFundingRateFromCache, setFundingRateCache, CACHE_TTLS } from "../services/cacheTools";
+import { createClient } from "../database/runtimeClient";
+import { deferTradeReconciliationRepair, getInconsistentTradeReconciliations, reconcileLocalPositionsWithExchange, repairTradeReconciliationMismatch } from "../utils/tradeReconciliation";
+import { peekCandidatePoolManager } from "../scanner/dataAcquisition/candidatePoolManager";
+import { createSerialTaskScheduler, type SerialTaskScheduler } from "../utils/serialScheduler";
+import { recordTradeActionArbitrationCycle, type TradeActionIntent } from "../utils/tradeActionArbiter";
+import { evaluateAccountLossGuard, type AccountLossGuardResult } from "./accountLossGuard";
+
+const logger = createLogger({ name: "risk-coordinator", level: "info" });
+
+let scheduler: SerialTaskScheduler | null = null;
+let accountSafetyScheduler: SerialTaskScheduler | null = null;
+let nativeProtectionScheduler: SerialTaskScheduler | null = null;
+let positionExitScheduler: SerialTaskScheduler | null = null;
+let orderRecoveryScheduler: SerialTaskScheduler | null = null;
+let structureObservationScheduler: SerialTaskScheduler | null = null;
+let restingLimitScheduler: SerialTaskScheduler | null = null;
+let midTermTrendScheduler: SerialTaskScheduler | null = null;
+let multiQuantStandaloneScheduler: SerialTaskScheduler | null = null;
+let structureObservationStop: AbortController | null = null;
+let running = false;
+let accountPeakBalance: number = 0;
+let accountCheckCount: number = 0;
+let latestPositions: any[] = [];
+let latestAccount: ({ totalBalance: number; availableBalance: number; unrealisedPnl: number; returnPercent: number; timestamp: string; dashboardBalance?: { walletBalanceUsdt: number | null; equityCurrency: "USD" | "USDT" | null } } & AccountLossGuardResult) | null = null;
+let latestLiveAccountRisk: LiveAccountRisk | null = null;
+let initialBalance: number | null = null;
+let lastRecordedAt: number = 0;
+let lastReconciliationCheckAt: number = 0;
+let lastAlertedReconciliationId: number = 0;
+const recordIntervalMs = () => Math.max(1, Number.parseInt(process.env.ACCOUNT_RECORD_INTERVAL_MINUTES || "10")) * 60 * 1000;
+const reconciliationCheckIntervalMs = () => Math.max(30, Number.parseInt(process.env.TRADE_RECONCILIATION_CHECK_SECONDS || "60")) * 1000;
+// 资金费率缓存统一由 cacheTools 维护（TTL见 CACHE_TTLS）
+
+function normalizeBaseSymbol(input: unknown): string {
+  return String(input || "").toUpperCase().replace(/[-_]?USDT$/i, "").trim();
+}
+
+function extractPositionSymbol(position: unknown): string {
+  const rawPosition = position as { contract?: unknown; symbol?: unknown };
+  return normalizeBaseSymbol(rawPosition.contract || rawPosition.symbol || "");
+}
+
+async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  const limit = Math.max(1, concurrency);
+  let index = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function buildFundingPrefetchSymbols(positions: unknown[]): Promise<string[]> {
+  const { getWhitelist } = await import("../system/symbolRegistry");
+  const active = positions.map(extractPositionSymbol).filter(Boolean);
+  const whitelist = await getWhitelist().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
+  const candidateSymbols = (peekCandidatePoolManager()?.getCandidateSymbols() || [])
+    .map((symbol) => normalizeBaseSymbol(symbol))
+    .filter(Boolean);
+  const limit = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_SYMBOL_LIMIT || "40") || 40);
+  return Array.from(new Set([...active, ...candidateSymbols, ...whitelist])).slice(0, limit);
+}
+
+const POSITION_MUTATING_ACTION_KINDS = new Set<TradeActionIntent["actionKind"]>([
+  "force_close",
+  "close",
+  "partial_close",
+  "reduce",
+  "add",
+  "open",
+]);
+
+function hasPositionMutatingIntent(intents: TradeActionIntent[]): boolean {
+  return intents.some((intent) => POSITION_MUTATING_ACTION_KINDS.has(intent.actionKind));
+}
+
+function startMonitorStateMachinesForCoordinator() {
+  const previousMode = process.env.RISK_COORDINATOR_MODE;
+  process.env.RISK_COORDINATOR_MODE = "true";
+  try {
+    startTrailingStopMonitor();
+    startStopLossMonitor();
+    startPartialProfitMonitor();
+    startPositionAdjustMonitor();
+  } finally {
+    if (previousMode === undefined) {
+      delete process.env.RISK_COORDINATOR_MODE;
+    } else {
+      process.env.RISK_COORDINATOR_MODE = previousMode;
+    }
+  }
+}
+
+const manualTasks = new Map<string, () => Promise<void>>();
+let manualScheduling = false;
+function coordinatorScheduler(options: Parameters<typeof createSerialTaskScheduler>[0]) {
+  const scheduler = createSerialTaskScheduler(options);
+  if (manualScheduling) {
+    manualTasks.set(options.name, async () => { await options.task(); });
+    scheduler.start = () => {};
+    return scheduler;
+  }
+  return scheduler;
+}
+export function startRiskCoordinator() { initializeRiskCoordinator(false); }
+/** Offline harness invokes the same registered tasks, without creating live timers. */
+export const __riskCoordinatorReplay = {
+  start() {
+    if (running) throw new Error("risk_coordinator_already_running");
+    initializeRiskCoordinator(true);
+  },
+  async cycle() {
+    if (!running || !manualScheduling) throw new Error("manual_coordinator_not_started");
+    const completed: string[] = [];
+    for (const name of ["account-safety", "order-recovery", "native-protection", "position-exit", "structure-exit-observation", "risk-coordinator"]) {
+      const task = manualTasks.get(name);
+      if (!task) throw new Error(`missing_coordinator_task:${name}`);
+      await task(); completed.push(name);
+    }
+    return completed;
+  },
+  stop: () => stopRiskCoordinator(),
+};
+function initializeRiskCoordinator(manual = false) {
+  if (running) return;
+  manualScheduling = manual;
+  manualTasks.clear();
+  running = true;
+  const strategy = getTradingStrategy();
+  const params = getStrategyParams(strategy);
+  logger.info(`启动风控协调器（统一10秒调度窗口） - 策略: ${params.name}`);
+  // 中文注释：只启动各监控器的状态机与日志，由协调器统一执行单次检查，避免重复定时调度。
+  startMonitorStateMachinesForCoordinator();
+  if (!manual) startQuantFundingMonitor();
+  accountSafetyScheduler = coordinatorScheduler({
+    name: "account-safety", intervalMs: 5000,
+    task: async () => {
+      const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+      try {
+        const storedHalt = await getAccountHalt(cli);
+        let halt = storedHalt;
+        if (!halt?.closeRequired) {
+          const checked = await inspectAndApplyAccountSafety(cli, await createExchangeClient().getFuturesAccount());
+          latestLiveAccountRisk = checked.risk;
+          halt = checked.halt;
+        }
+        if (halt?.closeRequired) {
+          const { closeAllPositions } = await import("./tradingLoop");
+          await closeAllPositions(halt.reason);
+        }
+      } finally { cli.close(); }
+    },
+    onError: error => logger.error("独立账户风控检查失败，下一轮重试", error),
+  });
+  accountSafetyScheduler.start({ runImmediately: true });
+  nativeProtectionScheduler = coordinatorScheduler({
+    name: "native-protection", intervalMs: PROTECTION_CHECK_INTERVAL_MS,
+    task: async () => {
+      const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+      try {
+        await runNativeProtectionCheck(cli, createExchangeClient);
+        try { await recoverTransientReadHalt(cli, createExchangeClient()); }
+        catch (error) { logger.warn({error}, "自动恢复核验未通过，保留熔断等待下一轮巡检"); }
+      }
+      finally { cli.close(); }
+    },
+    onError: error => logger.error(error, "原生止损维护失败"),
+  });
+  nativeProtectionScheduler.start({ runImmediately: true });
+  // Order recovery must progress even when account/market snapshot collection fails.
+  orderRecoveryScheduler = coordinatorScheduler({
+    name: "order-recovery", intervalMs: 10000,
+    task: async () => {
+      const { recoverQuantOrders } = await import("../quant/orderRecovery");
+      const { recoverTokenizedStockContractOrders } = await import("../services/tokenizedStockContractTradingService");
+      const { recoverPositionCycleCandidateLinks } = await import("../scanner/utils/positionCycleRecovery");
+      const client = createExchangeClient();
+      const { recoverBridgeOrders } = await import("../scanner/utils/bridgeOrderRecovery");
+      const recoveries = [
+        ["position_cycle", () => recoverPositionCycleCandidateLinks(quantDb, undefined, client)],
+        ["quant", () => recoverQuantOrders(quantDb, client)],
+        ["bridge", () => recoverBridgeOrders(quantDb, client)],
+        ["tokenized_stock", () => recoverTokenizedStockContractOrders({ client })],
+      ] as const;
+      for (const [source, recover] of recoveries) {
+        try { await recover(); }
+        catch (error) { logger.warn({ source, error }, "订单恢复批次失败，保留凭据并继续其他批次"); }
+      }
+    },
+    onError: error => logger.warn({error}, "独立订单恢复失败，保留委托等待下一轮"),
+  });
+  orderRecoveryScheduler.start({ runImmediately: true });
+  positionExitScheduler = coordinatorScheduler({
+    name: "position-exit", intervalMs: 5000,
+    task: async () => {
+      for (const result of await continuePositionExits(quantDb)) {
+        if (!result.success) logger.warn(`持仓全平请求等待重试 ${result.positionUid}: ${result.reason}`);
+      }
+      for(const result of await continuePositionReductions(quantDb)) {
+        if(!result.success) logger.warn(`授权减仓等待核验 ${result.actionKey}: ${result.reason}`);
+      }
+    },
+    onError: error => logger.error("持仓全平推进失败，保留请求等待下一轮", error),
+  });
+  positionExitScheduler.start({ runImmediately: true });
+
+  // Existing execution plans must remain managed when observation or new-entry admission is disabled.
+  {
+    const stop = new AbortController();
+    structureObservationStop = stop;
+    const seconds = Number(process.env.STRUCTURE_EXIT_OBSERVATION_INTERVAL_SECONDS || 60);
+    structureObservationScheduler = coordinatorScheduler({
+      name: "structure-exit-observation", intervalMs: (Number.isFinite(seconds) ? Math.max(10, seconds) : 60) * 1000,
+      task: async () => {
+        const db = createClient({url: process.env.DATABASE_URL || "file:./.voltagent/trading.db"});
+        try {
+          const result = await runStructureExitObservations(db, {
+            active: () => !stop.signal.aborted,
+            observeEnabled: process.env.STRUCTURE_EXIT_OBSERVATION_ENABLED !== "false",
+            enqueueExit: async(eventId:string)=>{
+              const {enqueueStructureExit}=await import("../services/structureExitExecution");
+              return enqueueStructureExit(quantDb,eventId,Date.now(),async symbol=>readContractQuantityRules(
+                await createExchangeClient().getContractInfo(`${symbol.replace(/_USDT$/,"")}_USDT`),"market"));
+            },
+            candles: (contract, timeframe, limit) => sharedMarketDataCache.getCandles(contract, timeframe, limit, createExchangeClient()),
+            ...(process.env.STRUCTURE_EXIT_OBSERVATION_REVIEW_ENABLED === "true" ? {review:async(eventId:string)=>{
+              const {reviewStructureExitObservation}=await import("../services/structureExitReview");
+              return reviewStructureExitObservation(db,eventId);
+            }} : {}),
+          });
+          if (result.unavailable || result.reviewAlerts || result.errors.length || result.exitWaiting.length) logger.warn({result}, "结构退出观察或处理需要关注，现有保护继续独立运行");
+        } finally {db.close();}
+      },
+      onError: error => logger.warn({error}, "结构退出观察失败，下一轮重试"),
+    });
+    structureObservationScheduler.start();
+  }
+
+  restingLimitScheduler = coordinatorScheduler({
+    name: "resting-limit-orders",
+    intervalMs: 5 * 1000,
+    task: async () => {
+      await syncLlmRestingOrders();
+    },
+    onError: (error) => logger.warn(`中长线被动挂单后台巡检失败: ${String(error)}`),
+  });
+  restingLimitScheduler.start();
+
+  midTermTrendScheduler = coordinatorScheduler({
+    name: "midterm-4h-trend",
+    intervalMs: 5 * 60 * 1000,
+    task: async () => {
+      await runMidTerm4hTrendScan();
+    },
+    onError: (error) => logger.warn(`4H中长线趋势直通引擎扫描失败: ${String(error)}`),
+  });
+  midTermTrendScheduler.start({ runImmediately: false });
+
+  // 中文注释：独立 15m/多策略量化兜底调度器。
+  // 当运行模式切换为 AI 交易循环（marketScanner 停机）时，仍保持多策略量化与 4H 中长线引擎 24x7 并行运行；
+  // 若 marketScanner 处于运行态，则交由其现有主循环驱动，不重复执行。
+  // 安全护栏：若全局处于黑名单模式且扫描器停机，绝不直接扫描全交易所 500+ 合约，仅扫描「核心白名单 - 黑名单」（上限 30）。
+  multiQuantStandaloneScheduler = coordinatorScheduler({
+    name: "multi-quant-standalone",
+    intervalMs: 15 * 1000,
+    task: async () => {
+      const { getMarketScanner } = await import("../scanner/marketScanner");
+      if (getMarketScanner().getStats().isRunning) return;
+      const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
+      const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
+      let symbols: string[];
+      if (mode === "blacklist") {
+        const [wl, bl, allowed] = await Promise.all([
+          getWhitelist().catch(() => RISK_PARAMS.TRADING_SYMBOLS),
+          getBlacklist().catch(() => [] as string[]),
+          getAllowedSymbols().catch(() => [] as string[]),
+        ]);
+        const blSet = new Set(bl.map((s) => s.toUpperCase()));
+        const allowedSet = new Set(allowed.map((s) => s.toUpperCase()));
+        const core = (wl.length ? wl : RISK_PARAMS.TRADING_SYMBOLS)
+          .map((s) => s.toUpperCase())
+          .filter((s) => !blSet.has(s) && (allowedSet.size === 0 || allowedSet.has(s)));
+        symbols = core.slice(0, 30);
+      } else {
+        symbols = await getAllowedSymbols().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
+      }
+      const markets = (symbols.length ? symbols : RISK_PARAMS.TRADING_SYMBOLS).map((symbol) => ({ symbol }));
+      await runMultiQuant(markets, {
+        isCurrent: () => running && !getMarketScanner().getStats().isRunning,
+        marketReadBudgetMs: 25_000,
+      });
+    },
+    onError: (error) => logger.warn(`独立多策略量化扫描失败: ${String(error)}`),
+  });
+  multiQuantStandaloneScheduler.start({ runImmediately: false });
+
+
+  // 统一调度：每10秒采集一次持仓快照并分发
+  const exec = async () => {
+    try {
+      const exchangeClient = createExchangeClient();
+      let cyclePositions: any[] | null = null;
+      // 账户净值峰值监控（统一）
+      try {
+        accountCheckCount++;
+        const account = await exchangeClient.getFuturesAccount();
+        const accountTotal = Number.parseFloat(account.total || "0");
+        const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
+        const totalBalance = accountTotal + unrealisedPnl;
+        const availableBalance = Number.parseFloat(account.available || "0");
+        if (initialBalance === null) {
+          try {
+            const { createClient } = await import("../database/runtimeClient");
+            const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+            try {
+              const initRes = await cli.execute("SELECT total_value FROM account_history WHERE CAST(total_value AS REAL) > 0 ORDER BY timestamp ASC LIMIT 1");
+              initialBalance = initRes.rows[0] ? Number.parseFloat((initRes.rows[0] as any).total_value as string) : totalBalance;
+            } finally { cli.close(); }
+          } catch {}
+        }
+        const returnPercent = initialBalance && initialBalance > 0 ? ((totalBalance - initialBalance) / initialBalance) * 100 : 0;
+        const lossGuard = evaluateAccountLossGuard({
+          currentEquity: totalBalance,
+          stopLossEquity: Number.parseFloat(process.env.ACCOUNT_STOP_LOSS_USDT || "50"),
+          initialEquity: initialBalance,
+          maxLossUsdt: Number.parseFloat(process.env.ACCOUNT_MAX_LOSS_USDT || "0"),
+        });
+        latestAccount = {
+          totalBalance,
+          availableBalance,
+          unrealisedPnl,
+          returnPercent,
+          timestamp: new Date().toISOString(),
+          dashboardBalance: account.dashboardBalance,
+          ...lossGuard,
+        };
+        if (accountPeakBalance === 0) {
+          accountPeakBalance = totalBalance;
+        }
+        const newPeak = totalBalance > accountPeakBalance;
+        if (newPeak) {
+          const oldPeak = accountPeakBalance;
+          accountPeakBalance = totalBalance;
+          logger.info(`💰 账户净值创新高: ${oldPeak.toFixed(2)} USDT → ${accountPeakBalance.toFixed(2)} USDT`);
+        }
+        const nowTs = Date.now();
+        if (newPeak || nowTs - lastRecordedAt >= recordIntervalMs()) {
+          if (await recordAccountAssets(true, account)) lastRecordedAt = nowTs;
+        }
+        if (nowTs - lastReconciliationCheckAt >= reconciliationCheckIntervalMs()) {
+          lastReconciliationCheckAt = nowTs;
+          let cli: ReturnType<typeof createClient> | null = null;
+          try {
+            cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+            const inconsistent = await getInconsistentTradeReconciliations(cli, {
+              afterId: lastAlertedReconciliationId,
+              limit: 20,
+            });
+            for (const item of inconsistent) {
+              logger.error(
+                `交易后对账不一致: id=${item.id}, order=${item.orderId}, ${item.symbol} ${item.type}/${item.side}, ` +
+                `exchange=${item.exchangePositionStatus}:${item.exchangePositionSize}, ` +
+                `local=${item.localPositionStatus}:${item.localPositionSize}, status=${item.internalOrderStatus}`,
+              );
+              lastAlertedReconciliationId = Math.max(lastAlertedReconciliationId, item.id);
+            }
+            const due = await getInconsistentTradeReconciliations(cli, { repairDueAt: nowTs, limit: 20 });
+            for (const item of due) {
+              const retryAt = nowTs + reconciliationCheckIntervalMs();
+              await deferTradeReconciliationRepair(cli, item.id, retryAt);
+              try {
+                const repair = await repairTradeReconciliationMismatch({
+                  dbClient: cli,
+                  exchangeClient,
+                  reconciliation: { ...item, details: { ...item.details, nextRepairAt: retryAt } },
+                });
+                if (repair.repaired) {
+                  logger.warn(
+                    `自动对账已按交易所修正本地持仓: id=${item.id}, ${item.symbol}, action=${repair.action}, ` +
+                    `exchange=${repair.exchangePositionStatus}:${repair.exchangePositionSize}`,
+                  );
+                } else {
+                  logger.warn(`自动对账未修正本地持仓: id=${item.id}, ${item.symbol}, reason=${repair.reason || "unknown"}`);
+                }
+              } catch (error) {
+                logger.warn({ error, reconciliationId: item.id }, "逐笔对账等待下次重试");
+              }
+            }
+            const fullPositionRepairs = await reconcileLocalPositionsWithExchange({
+              dbClient: cli,
+              exchangeClient,
+              // 中文注释：开平仓动作尚未完成本地落库时跳过对应币种，避免生成重复 reconciled 仓位。
+              skipSymbols: globalBusySymbols,
+            });
+            for (const repair of fullPositionRepairs) {
+              logger.warn(
+                `全量持仓对账已按交易所修正本地持仓: ${repair.symbol}, action=${repair.action}, reason=${repair.reason}, ` +
+                `exchange=${repair.exchangePositionStatus}:${repair.exchangePositionSize}`,
+              );
+            }
+          } catch (reconcileError: any) {
+            logger.warn(`交易后对账巡检失败: ${reconcileError?.message || reconcileError}`);
+          } finally {
+            cli?.close();
+          }
+        }
+      } catch (e: any) {
+        logger.warn(`账户净值峰值监控失败: ${e.message || e}`);
+      }
+      let positions = cyclePositions ?? await exchangeClient.getPositions();
+      latestPositions = positions;
+      const autoCloseEnabled = getStrategyParams(getTradingStrategy()).enableCodeLevelProtection === true;
+      // 改为串行执行，确保优先级顺序
+      const cycleId = `risk-${Date.now()}`;
+      const tradeActionIntents: TradeActionIntent[] = [];
+      const refreshPositionsAfterTradeActions = async (intents: TradeActionIntent[], source: string) => {
+        if (!hasPositionMutatingIntent(intents)) {
+          return;
+        }
+        cyclePositions = await exchangeClient.getPositions(2, { forceRefresh: true });
+        positions = cyclePositions;
+        latestPositions = positions;
+        logger.info(`风控动作后已刷新持仓快照: ${source}, 动作数=${intents.length}`);
+      };
+
+      let dispatchStage = "stop_loss";
+      let dispatchCompleted = false;
+      try {
+        const stopLossIntents = await runStopLossCheck(positions, { cycleId }) || [];
+        tradeActionIntents.push(...stopLossIntents);
+        dispatchStage = "stop_loss_refresh";
+        await refreshPositionsAfterTradeActions(stopLossIntents, "stop_loss");
+
+        dispatchStage = "trailing_stop";
+        const trailingStopIntents = await runTrailingStopCheck(autoCloseEnabled, positions, { cycleId }) || [];
+        tradeActionIntents.push(...trailingStopIntents);
+        dispatchStage = "trailing_stop_refresh";
+        await refreshPositionsAfterTradeActions(trailingStopIntents, "trailing_stop");
+
+        dispatchStage = "partial_profit";
+        const partialProfitIntents = await runPartialProfitCheck(positions, { cycleId }) || [];
+        tradeActionIntents.push(...partialProfitIntents);
+        dispatchStage = "partial_profit_refresh";
+        await refreshPositionsAfterTradeActions(partialProfitIntents, "partial_profit");
+
+        dispatchStage = "position_adjust";
+        const positionAdjustIntents = await runPositionAdjustCheck(positions, { cycleId }) || [];
+        tradeActionIntents.push(...positionAdjustIntents);
+        dispatchStage = "position_adjust_refresh";
+        await refreshPositionsAfterTradeActions(positionAdjustIntents, "position_adjust");
+        dispatchCompleted = true;
+      } finally {
+        // Retain observed intents even when the post-trade refresh aborts dispatch.
+        // This describes dispatch progress, not exchange execution success.
+        try {
+          await recordTradeActionArbitrationCycle(tradeActionIntents.map(intent => ({
+            ...intent,
+            metadata: { ...intent.metadata, coordinatorDispatch: dispatchCompleted ? "complete" : "incomplete", coordinatorLastStage: dispatchStage },
+          })), { cycleId, shadowOnly: true });
+        } catch (auditError) {
+          if (dispatchCompleted) throw auditError;
+          logger.warn({ error: auditError, cycleId, dispatchStage }, "中断风控周期的动作审计写入失败，保留原始调度错误");
+        }
+      }
+      try {
+        // 中文注释：运行时动态获取允许的符号列表（支持黑白名单模式）
+        const { getSymbolFilterMode, addToBlacklist } = await import("../system/symbolRegistry");
+        const symbols: string[] = await buildFundingPrefetchSymbols(positions);
+        const filterMode = await getSymbolFilterMode().catch(() => "whitelist" as const);
+        const concurrency = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_FETCH_CONCURRENCY || "3") || 3);
+        await runWithConcurrency(symbols, concurrency, async (sym) => {
+          const cached = getFundingRateFromCache(sym);
+          if (cached === null) {
+            try {
+              // 统一通过交易所客户端并走限流器获取资金费率，避免大币池并发打满接口。
+              const fundingRate: any = await exchangeClient.getFundingRate(`${sym}_USDT`);
+              const r = observedFundingRate(fundingRate?.r ?? fundingRate?.funding_rate ?? fundingRate?.rate);
+              if (Number.isFinite(r)) setFundingRateCache(sym, r);
+            } catch (e: any) {
+              // OKX 51001 错误表示合约不存在；黑名单模式下自动排除，避免下一轮继续请求。
+              if (filterMode === "blacklist" && e?.message?.includes("51001")) {
+                try {
+                  await addToBlacklist(sym);
+                  logger.info(`交易所不支持 ${sym}_USDT，已自动加入黑名单`);
+                } catch {}
+              }
+              // 其他资金费率错误静默处理，避免风控循环日志过载。
+            }
+          }
+        });
+      } catch {}
+      // 资金费率累计监控（在更新资金费率缓存后执行）
+      await runFundingRateCheck(positions);
+    } catch (err: any) {
+      logger.warn(`风控协调器执行失败: ${err.message || err}`);
+      if (manualScheduling) throw err;
+    }
+  };
+  scheduler = coordinatorScheduler({
+    name: "risk-coordinator",
+    intervalMs: 10 * 1000,
+    task: exec,
+    onError: (error) => logger.warn(`风控协调器调度失败: ${String(error)}`),
+  });
+  scheduler.start({ runImmediately: true });
+}
+
+export function stopRiskCoordinator() {
+  if (!running) return;
+  running = false;
+  manualTasks.clear();
+  manualScheduling = false;
+  stopQuantFundingMonitor();
+  if (scheduler) { scheduler.stop(); scheduler = null; }
+  accountSafetyScheduler?.stop();
+  accountSafetyScheduler = null;
+  nativeProtectionScheduler?.stop();
+  nativeProtectionScheduler = null;
+  positionExitScheduler?.stop();
+  positionExitScheduler = null;
+  orderRecoveryScheduler?.stop();
+  orderRecoveryScheduler = null;
+  structureObservationStop?.abort();
+  structureObservationStop = null;
+  structureObservationScheduler?.stop();
+  structureObservationScheduler = null;
+  restingLimitScheduler?.stop();
+  restingLimitScheduler = null;
+  midTermTrendScheduler?.stop();
+  midTermTrendScheduler = null;
+  multiQuantStandaloneScheduler?.stop();
+  multiQuantStandaloneScheduler = null;
+  stopTrailingStopMonitor();
+  stopStopLossMonitor();
+  stopPartialProfitMonitor();
+  stopPositionAdjustMonitor();
+  logger.info("风控协调器已停止");
+}
+
+export function getRiskCoordinatorRuntimeStatus() {
+  return scheduler?.getStatus() || null;
+}
+
+export function getLatestAccountSnapshot() {
+  return latestAccount;
+}
+
+export function getLatestLiveAccountRisk() {
+  return latestLiveAccountRisk;
+}
+
+export function getLatestPositionsSnapshot() {
+  return latestPositions;
+}
+
+export function getLatestFundingRate(symbol: string): number | null {
+  return getFundingRateFromCache(symbol);
+}
+
+/**
+ * 获取资金费率监控状态（供 API 和仪表盘使用）
+ */
+export function getFundingRateMonitorStatus() {
+  return getFundingMonitorSummary();
+}
+
+registerAdvancedReload("risk-observation-interval", updates => () => {
+  if (updates.STRUCTURE_EXIT_OBSERVATION_INTERVAL_SECONDS !== undefined) {
+    structureObservationScheduler?.updateInterval(Math.max(10, Number(updates.STRUCTURE_EXIT_OBSERVATION_INTERVAL_SECONDS)) * 1000);
+  }
+});

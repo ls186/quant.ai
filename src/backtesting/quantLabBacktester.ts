@@ -1,0 +1,1308 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Client } from "@libsql/client";
+import { createClient } from "../database/runtimeClient";
+import { evaluate4hEma20PullbackSetup } from "../services/midTermTrendEngine";
+import { computeWilderAdx14 } from "../quant/regimeQuality";
+
+export type QuantLabStrategyId = "midterm_4h_ema20_gtx" | "range_reversion_15m_gtx";
+
+export interface QuantLabBacktestConfig {
+  strategy: QuantLabStrategyId;
+  symbols: string[];
+  days: number;
+  initialEquity: number;
+  riskPercent: number;
+  maxConcurrent: number;
+  folds: number;
+  // 4H midterm parameters
+  minAdx?: number;
+  minEr?: number;
+  slAtrMult?: number;
+  tpRMultiple?: number;
+  ttlHours?: number;
+  requireBtcMacro?: boolean;
+  // 15m range reversion parameters
+  maxHourAdx?: number;
+  rsi14Oversold?: number;
+  rsi7Oversold?: number;
+  min2hReturnPct?: number;
+  rangeTargetAtr?: number;
+  rangeSlAtr?: number;
+  maxHoldingHours?: number;
+  btcCascade1hPct?: number;
+  postSlCooldownMinutes?: number;
+  allowCounterTrend?: boolean;
+  label?: string;
+}
+
+export interface OhlcvBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
+export interface QuantLabTradeRecord {
+  symbol: string;
+  side: "long" | "short";
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  leverage: number;
+  notional: number;
+  pnlUsdt: number;
+  pnlPct: number;
+  exitReason: "take_profit" | "stop_loss" | "max_holding" | "end_of_test";
+  foldIndex: number;
+}
+
+export interface QuantLabFoldStat {
+  fold: number;
+  startAt: string;
+  endAt: string;
+  btcReturnPct: number;
+  btcRegime: "bull" | "range" | "bear";
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  netPnlUsdt: number;
+  profitFactor: number;
+}
+
+export interface QuantLabSymbolStat {
+  symbol: string;
+  trades: number;
+  wins: number;
+  winRatePct: number;
+  netPnlUsdt: number;
+  profitFactor: number;
+}
+
+export interface QuantLabBacktestResult {
+  id: string;
+  createdAt: string;
+  durationMs: number;
+  config: QuantLabBacktestConfig;
+  dataWindow: {
+    startAt: string;
+    endAt: string;
+    interval: "1h" | "15m";
+    btcReturnPct: number;
+    cachedSymbols: number;
+    fetchedSymbols: number;
+  };
+  summary: {
+    initialEquity: number;
+    finalEquity: number;
+    netPnlUsdt: number;
+    returnPct: number;
+    trades: number;
+    wins: number;
+    losses: number;
+    winRatePct: number;
+    profitFactor: number;
+    expectancyUsdt: number;
+    maxDrawdownUsdt: number;
+    maxDrawdownPct: number;
+    maxConsecutiveLosses: number;
+    calmarRatio: number;
+    positiveFolds: number;
+    totalFolds: number;
+    avgWinUsdt: number;
+    avgLossUsdt: number;
+    longTrades: number;
+    longPnlUsdt: number;
+    shortTrades: number;
+    shortPnlUsdt: number;
+  };
+  folds: QuantLabFoldStat[];
+  bySymbol: QuantLabSymbolStat[];
+  equityCurve: Array<{ t: number; equity: number; drawdownPct: number }>;
+  recentTrades: QuantLabTradeRecord[];
+}
+
+export interface QuantLabSavedRunSummary {
+  id: string;
+  createdAt: string;
+  strategy: QuantLabStrategyId;
+  label: string;
+  config: QuantLabBacktestConfig;
+  summary: QuantLabBacktestResult["summary"];
+  hasAiDiagnosis: boolean;
+  appliedAt: string | null;
+}
+
+const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+const initializedDbs = new WeakSet<object>();
+const CACHE_DIR = path.resolve(process.cwd(), ".voltagent", "quant-lab-cache");
+const BINANCE_VISION_KLINES = "https://data-api.binance.vision/api/v3/klines";
+const DEFAULT_4H_SYMBOLS = ["ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
+const DEFAULT_15M_SYMBOLS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
+const HOUR_MS = 3600_000;
+const FOUR_H_MS = 4 * HOUR_MS;
+const MIN15_MS = 15 * 60_000;
+
+function clamp(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeSymbols(raw: unknown, fallback: string[]): string[] {
+  const parts = Array.isArray(raw)
+    ? raw.map((x) => String(x || ""))
+    : typeof raw === "string"
+      ? raw.split(/[,;\s]+/)
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const sym = part.trim().toUpperCase().replace(/_USDT$/i, "").replace(/USDT$/i, "");
+    if (/^[A-Z0-9]{2,16}$/.test(sym) && !seen.has(sym)) {
+      seen.add(sym);
+      out.push(sym);
+      if (out.length >= 12) break;
+    }
+  }
+  return out.length ? out : [...fallback];
+}
+
+export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = {}): QuantLabBacktestConfig {
+  const strategy: QuantLabStrategyId =
+    input.strategy === "range_reversion_15m_gtx" ? "range_reversion_15m_gtx" : "midterm_4h_ema20_gtx";
+
+  if (strategy === "midterm_4h_ema20_gtx") {
+    const days = Math.round(clamp(input.days, 60, 730, 365));
+    const defaultFolds = days >= 300 ? 4 : 3;
+    return {
+      strategy,
+      symbols: normalizeSymbols(input.symbols, DEFAULT_4H_SYMBOLS),
+      days,
+      initialEquity: Number(clamp(input.initialEquity, 50, 100000, 200).toFixed(2)),
+      riskPercent: Number(clamp(input.riskPercent, 0.2, 2.0, 1.0).toFixed(2)),
+      maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 6, 3)),
+      folds: Math.round(clamp(input.folds, 2, 6, defaultFolds)),
+      minAdx: Number(clamp(input.minAdx, 12, 40, 22).toFixed(1)),
+      minEr: Number(clamp(input.minEr, 0.05, 0.6, 0.25).toFixed(2)),
+      slAtrMult: Number(clamp(input.slAtrMult, 1.2, 5.0, 2.5).toFixed(2)),
+      tpRMultiple: Number(clamp(input.tpRMultiple, 1.5, 6.0, 4.0).toFixed(2)),
+      ttlHours: Math.round(clamp(input.ttlHours, 4, 24, 12)),
+      requireBtcMacro: input.requireBtcMacro !== false,
+      label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
+    };
+  }
+
+  const days = Math.round(clamp(input.days, 15, 90, 60));
+  return {
+    strategy,
+    symbols: normalizeSymbols(input.symbols, DEFAULT_15M_SYMBOLS),
+    days,
+    initialEquity: Number(clamp(input.initialEquity, 50, 100000, 200).toFixed(2)),
+    riskPercent: Number(clamp(input.riskPercent, 0.2, 2.0, 1.0).toFixed(2)),
+    maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 5, 3)),
+    folds: Math.round(clamp(input.folds, 2, 5, 3)),
+    maxHourAdx: Number(clamp(input.maxHourAdx, 12, 35, 22).toFixed(1)),
+    rsi14Oversold: Number(clamp(input.rsi14Oversold, 15, 40, 26).toFixed(1)),
+    rsi7Oversold: Number(clamp(input.rsi7Oversold, 0, 35, 14).toFixed(1)),
+    min2hReturnPct: Number(clamp(input.min2hReturnPct, 0, 5.0, 1.5).toFixed(2)),
+    rangeTargetAtr: Number(clamp(input.rangeTargetAtr, 1.5, 4.5, 2.6).toFixed(2)),
+    rangeSlAtr: Number(clamp(input.rangeSlAtr, 1.0, 3.0, 1.5).toFixed(2)),
+    maxHoldingHours: Number(clamp(input.maxHoldingHours, 1, 6, 2).toFixed(1)),
+    btcCascade1hPct: Number(clamp(input.btcCascade1hPct, 0.4, 3.0, 1.0).toFixed(2)),
+    postSlCooldownMinutes: Math.round(clamp(input.postSlCooldownMinutes, 0, 240, 60)),
+    allowCounterTrend: input.allowCounterTrend !== false,
+    label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
+  };
+}
+
+export async function initQuantLabStorage(db: Client = defaultDb): Promise<void> {
+  if (initializedDbs.has(db as unknown as object)) return;
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS quant_lab_backtest_runs (
+      id TEXT PRIMARY KEY,
+      strategy TEXT NOT NULL,
+      label TEXT,
+      config_json TEXT NOT NULL,
+      summary_json TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      ai_diagnosis_json TEXT,
+      applied_at TEXT,
+      applied_keys_json TEXT,
+      created_at TEXT NOT NULL
+    )
+  `);
+  // Non-destructive column upgrade for existing DBs
+  for (const col of ["applied_at TEXT", "applied_keys_json TEXT"]) {
+    try {
+      await db.execute(`ALTER TABLE quant_lab_backtest_runs ADD COLUMN ${col}`);
+    } catch {
+      // Column already exists
+    }
+  }
+  await db.execute(
+    "CREATE INDEX IF NOT EXISTS idx_quant_lab_runs_created ON quant_lab_backtest_runs(created_at DESC)",
+  );
+  initializedDbs.add(db as unknown as object);
+}
+
+async function fetchBinanceKlinesRange(
+  symbol: string,
+  interval: "1h" | "15m",
+  startMs: number,
+  endMs: number,
+): Promise<OhlcvBar[]> {
+  const stepMs = interval === "1h" ? HOUR_MS : MIN15_MS;
+  const out: OhlcvBar[] = [];
+  let cursor = startMs;
+  let guard = 0;
+  while (cursor < endMs && guard < 30) {
+    guard++;
+    const url = `${BINANCE_VISION_KLINES}?symbol=${encodeURIComponent(symbol)}USDT&interval=${interval}&startTime=${cursor}&endTime=${endMs}&limit=1000`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!resp.ok) {
+      throw new Error(`Binance 历史行情读取失败 (${symbol} ${interval} HTTP ${resp.status})`);
+    }
+    const raw = (await resp.json()) as any[];
+    if (!Array.isArray(raw) || raw.length === 0) break;
+    for (const k of raw) {
+      const t = Number(k[0]);
+      if (t >= startMs && t <= endMs) {
+        out.push({
+          t,
+          o: Number(k[1]),
+          h: Number(k[2]),
+          l: Number(k[3]),
+          c: Number(k[4]),
+          v: Number(k[5]),
+        });
+      }
+    }
+    const lastOpen = Number(raw[raw.length - 1][0]);
+    if (lastOpen + stepMs <= cursor) break;
+    cursor = lastOpen + stepMs;
+    if (raw.length < 1000) break;
+  }
+  // Deduplicate & sort ascending
+  const map = new Map<number, OhlcvBar>();
+  for (const b of out) map.set(b.t, b);
+  return [...map.values()].sort((a, b) => a.t - b.t);
+}
+
+async function loadCachedBars(
+  symbol: string,
+  interval: "1h" | "15m",
+  startMs: number,
+  endMs: number,
+  customLoader?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>,
+): Promise<{ bars: OhlcvBar[]; fromCache: boolean }> {
+  if (customLoader) {
+    return { bars: await customLoader(symbol, interval, startMs, endMs), fromCache: false };
+  }
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}.json`);
+  let cached: OhlcvBar[] = [];
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (Array.isArray(parsed)) cached = parsed;
+    }
+  } catch {
+    cached = [];
+  }
+
+  const freshToleranceMs = 6 * HOUR_MS;
+  const hasStart = cached.length > 0 && cached[0].t <= startMs + 24 * HOUR_MS;
+  const hasEnd = cached.length > 0 && cached[cached.length - 1].t >= endMs - freshToleranceMs;
+
+  if (hasStart && hasEnd) {
+    return { bars: cached.filter((b) => b.t >= startMs && b.t <= endMs), fromCache: true };
+  }
+
+  const fetched = await fetchBinanceKlinesRange(symbol, interval, startMs, endMs);
+  const merged = new Map<number, OhlcvBar>();
+  for (const b of cached) merged.set(b.t, b);
+  for (const b of fetched) merged.set(b.t, b);
+  const all = [...merged.values()].sort((a, b) => a.t - b.t);
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(all), "utf8");
+  } catch {
+    // Non-fatal cache write failure
+  }
+  return { bars: all.filter((b) => b.t >= startMs && b.t <= endMs), fromCache: false };
+}
+
+function aggregateBars(bars: OhlcvBar[], bucketMs: number): OhlcvBar[] {
+  const out: OhlcvBar[] = [];
+  let cur: OhlcvBar | null = null;
+  let curBucket = -1;
+  for (const b of bars) {
+    const bucket = Math.floor(b.t / bucketMs) * bucketMs;
+    if (bucket !== curBucket) {
+      if (cur) out.push(cur);
+      curBucket = bucket;
+      cur = { t: bucket, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v };
+    } else if (cur) {
+      if (b.h > cur.h) cur.h = b.h;
+      if (b.l < cur.l) cur.l = b.l;
+      cur.c = b.c;
+      cur.v += b.v;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function computeRsiSeries(closes: number[], period: number): number[] {
+  const out = new Array<number>(closes.length).fill(50);
+  if (closes.length <= period) return out;
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) avgGain += diff;
+    else avgLoss -= diff;
+  }
+  avgGain /= period;
+  avgLoss /= period;
+  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  }
+  return out;
+}
+
+function computeAtrSeries(bars: OhlcvBar[], period = 14): number[] {
+  const out = new Array<number>(bars.length).fill(0);
+  if (bars.length <= period) return out;
+  let sum = 0;
+  let atr = 0;
+  for (let i = 1; i < bars.length; i++) {
+    const tr = Math.max(
+      bars[i].h - bars[i].l,
+      Math.abs(bars[i].h - bars[i - 1].c),
+      Math.abs(bars[i].l - bars[i - 1].c),
+    );
+    if (i <= period) {
+      sum += tr;
+      if (i === period) {
+        atr = sum / period;
+        out[i] = atr;
+      }
+    } else {
+      atr = (atr * (period - 1) + tr) / period;
+      out[i] = atr;
+    }
+  }
+  return out;
+}
+
+function computeEmaSeries(values: number[], period: number): number[] {
+  const out = new Array<number>(values.length).fill(0);
+  if (!values.length) return out;
+  const k = 2 / (period + 1);
+  let prev = values[0];
+  out[0] = prev;
+  for (let i = 1; i < values.length; i++) {
+    prev = values[i] * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+
+function finalizeMetrics(
+  config: QuantLabBacktestConfig,
+  trades: QuantLabTradeRecord[],
+  equityPoints: Array<{ t: number; equity: number }>,
+  windowStartMs: number,
+  windowEndMs: number,
+  btcBars: OhlcvBar[],
+  meta: { interval: "1h" | "15m"; cachedSymbols: number; fetchedSymbols: number; startedAt: number },
+): QuantLabBacktestResult {
+  const initialEquity = config.initialEquity;
+  const totalTrades = trades.length;
+  let wins = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let longTrades = 0;
+  let longPnl = 0;
+  let shortTrades = 0;
+  let shortPnl = 0;
+  let maxConsecLoss = 0;
+  let curConsecLoss = 0;
+
+  for (const tr of trades) {
+    if (tr.pnlUsdt > 0) {
+      wins++;
+      grossProfit += tr.pnlUsdt;
+      curConsecLoss = 0;
+    } else {
+      grossLoss += Math.abs(tr.pnlUsdt);
+      curConsecLoss++;
+      if (curConsecLoss > maxConsecLoss) maxConsecLoss = curConsecLoss;
+    }
+    if (tr.side === "long") {
+      longTrades++;
+      longPnl += tr.pnlUsdt;
+    } else {
+      shortTrades++;
+      shortPnl += tr.pnlUsdt;
+    }
+  }
+
+  let peak = initialEquity;
+  let maxDdUsdt = 0;
+  let maxDdPct = 0;
+  const rawCurve: Array<{ t: number; equity: number; drawdownPct: number }> = [];
+  for (const pt of equityPoints) {
+    if (pt.equity > peak) peak = pt.equity;
+    const ddUsdt = peak - pt.equity;
+    const ddPct = peak > 0 ? (ddUsdt / peak) * 100 : 0;
+    if (ddUsdt > maxDdUsdt) maxDdUsdt = ddUsdt;
+    if (ddPct > maxDdPct) maxDdPct = ddPct;
+    rawCurve.push({
+      t: pt.t,
+      equity: Number(pt.equity.toFixed(2)),
+      drawdownPct: Number(ddPct.toFixed(2)),
+    });
+  }
+
+  // Downsample equity curve cleanly to <= 220 points
+  const step = Math.max(1, Math.ceil(rawCurve.length / 220));
+  const equityCurve = rawCurve.filter((_, i) => i === 0 || i === rawCurve.length - 1 || i % step === 0);
+
+  const finalEquity = rawCurve.length ? rawCurve[rawCurve.length - 1].equity : initialEquity;
+  const netPnlUsdt = finalEquity - initialEquity;
+  const returnPct = initialEquity > 0 ? (netPnlUsdt / initialEquity) * 100 : 0;
+  const losses = totalTrades - wins;
+  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 9.99 : 0;
+  const expectancyUsdt = totalTrades > 0 ? netPnlUsdt / totalTrades : 0;
+  const calmarRatio = maxDdPct > 0 ? returnPct / maxDdPct : returnPct > 0 ? 9.99 : 0;
+
+  // Walk-forward folds
+  const foldSpan = (windowEndMs - windowStartMs) / config.folds;
+  const folds: QuantLabFoldStat[] = [];
+  let positiveFolds = 0;
+  for (let f = 0; f < config.folds; f++) {
+    const fStart = windowStartMs + f * foldSpan;
+    const fEnd = f === config.folds - 1 ? windowEndMs : windowStartMs + (f + 1) * foldSpan;
+    const fTrades = trades.filter((t) => t.entryTime >= fStart && t.entryTime < (f === config.folds - 1 ? fEnd + 1 : fEnd));
+    let fWins = 0;
+    let fGp = 0;
+    let fGl = 0;
+    for (const tr of fTrades) {
+      if (tr.pnlUsdt > 0) {
+        fWins++;
+        fGp += tr.pnlUsdt;
+      } else {
+        fGl += Math.abs(tr.pnlUsdt);
+      }
+    }
+    const fNet = fGp - fGl;
+    if (fNet > 0) positiveFolds++;
+    const fBtcBars = btcBars.filter((b) => b.t >= fStart && b.t <= fEnd);
+    const btcRet =
+      fBtcBars.length >= 2 && fBtcBars[0].o > 0
+        ? ((fBtcBars[fBtcBars.length - 1].c - fBtcBars[0].o) / fBtcBars[0].o) * 100
+        : 0;
+    const btcRegime: "bull" | "range" | "bear" = btcRet >= 10 ? "bull" : btcRet <= -10 ? "bear" : "range";
+    folds.push({
+      fold: f + 1,
+      startAt: new Date(fStart).toISOString(),
+      endAt: new Date(fEnd).toISOString(),
+      btcReturnPct: Number(btcRet.toFixed(2)),
+      btcRegime,
+      trades: fTrades.length,
+      wins: fWins,
+      winRatePct: fTrades.length ? Number(((fWins / fTrades.length) * 100).toFixed(1)) : 0,
+      netPnlUsdt: Number(fNet.toFixed(2)),
+      profitFactor: Number((fGl > 0 ? fGp / fGl : fGp > 0 ? 9.99 : 0).toFixed(2)),
+    });
+  }
+
+  // Per-symbol attribution
+  const symMap = new Map<string, { trades: number; wins: number; gp: number; gl: number }>();
+  for (const s of config.symbols) symMap.set(s, { trades: 0, wins: 0, gp: 0, gl: 0 });
+  for (const tr of trades) {
+    const cur = symMap.get(tr.symbol) || { trades: 0, wins: 0, gp: 0, gl: 0 };
+    cur.trades++;
+    if (tr.pnlUsdt > 0) {
+      cur.wins++;
+      cur.gp += tr.pnlUsdt;
+    } else {
+      cur.gl += Math.abs(tr.pnlUsdt);
+    }
+    symMap.set(tr.symbol, cur);
+  }
+  const bySymbol: QuantLabSymbolStat[] = [...symMap.entries()]
+    .map(([symbol, st]) => ({
+      symbol,
+      trades: st.trades,
+      wins: st.wins,
+      winRatePct: st.trades ? Number(((st.wins / st.trades) * 100).toFixed(1)) : 0,
+      netPnlUsdt: Number((st.gp - st.gl).toFixed(2)),
+      profitFactor: Number((st.gl > 0 ? st.gp / st.gl : st.gp > 0 ? 9.99 : 0).toFixed(2)),
+    }))
+    .sort((a, b) => b.netPnlUsdt - a.netPnlUsdt);
+
+  const windowBtcBars = btcBars.filter((b) => b.t >= windowStartMs && b.t <= windowEndMs);
+  const btcReturnPct =
+    windowBtcBars.length >= 2 && windowBtcBars[0].o > 0
+      ? ((windowBtcBars[windowBtcBars.length - 1].c - windowBtcBars[0].o) / windowBtcBars[0].o) * 100
+      : 0;
+
+  return {
+    id: `qlb_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+    createdAt: new Date().toISOString(),
+    durationMs: Date.now() - meta.startedAt,
+    config,
+    dataWindow: {
+      startAt: new Date(windowStartMs).toISOString(),
+      endAt: new Date(windowEndMs).toISOString(),
+      interval: meta.interval,
+      btcReturnPct: Number(btcReturnPct.toFixed(2)),
+      cachedSymbols: meta.cachedSymbols,
+      fetchedSymbols: meta.fetchedSymbols,
+    },
+    summary: {
+      initialEquity,
+      finalEquity: Number(finalEquity.toFixed(2)),
+      netPnlUsdt: Number(netPnlUsdt.toFixed(2)),
+      returnPct: Number(returnPct.toFixed(2)),
+      trades: totalTrades,
+      wins,
+      losses,
+      winRatePct: totalTrades ? Number(((wins / totalTrades) * 100).toFixed(1)) : 0,
+      profitFactor: Number(profitFactor.toFixed(2)),
+      expectancyUsdt: Number(expectancyUsdt.toFixed(3)),
+      maxDrawdownUsdt: Number(maxDdUsdt.toFixed(2)),
+      maxDrawdownPct: Number(maxDdPct.toFixed(2)),
+      maxConsecutiveLosses: maxConsecLoss,
+      calmarRatio: Number(calmarRatio.toFixed(2)),
+      positiveFolds,
+      totalFolds: config.folds,
+      avgWinUsdt: wins ? Number((grossProfit / wins).toFixed(2)) : 0,
+      avgLossUsdt: losses ? Number((grossLoss / losses).toFixed(2)) : 0,
+      longTrades,
+      longPnlUsdt: Number(longPnl.toFixed(2)),
+      shortTrades,
+      shortPnlUsdt: Number(shortPnl.toFixed(2)),
+    },
+    folds,
+    bySymbol,
+    equityCurve,
+    recentTrades: trades.slice(-60).reverse(),
+  };
+}
+
+function runMidTerm4hSimulation(
+  config: QuantLabBacktestConfig,
+  bars1hBySymbol: Map<string, OhlcvBar[]>,
+  windowStartMs: number,
+  windowEndMs: number,
+  meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
+): QuantLabBacktestResult {
+  const btc1h = bars1hBySymbol.get("BTC") || [];
+  const btc4h = aggregateBars(btc1h, FOUR_H_MS);
+  const bars4hBySymbol = new Map<string, OhlcvBar[]>();
+  const bars1hMapBySymbol = new Map<string, Map<number, OhlcvBar>>();
+  const btc4hIdxByTime = new Map<number, number>();
+  btc4h.forEach((b, idx) => btc4hIdxByTime.set(b.t, idx));
+
+  const allHours = new Set<number>();
+  for (const sym of config.symbols) {
+    const h1 = bars1hBySymbol.get(sym) || [];
+    bars4hBySymbol.set(sym, aggregateBars(h1, FOUR_H_MS));
+    const m = new Map<number, OhlcvBar>();
+    for (const b of h1) {
+      m.set(b.t, b);
+      if (b.t >= windowStartMs && b.t <= windowEndMs) allHours.add(b.t);
+    }
+    bars1hMapBySymbol.set(sym, m);
+  }
+  const timeline = [...allHours].sort((a, b) => a - b);
+
+  const bars4hIdxBySymbol = new Map<string, Map<number, number>>();
+  for (const [sym, arr] of bars4hBySymbol.entries()) {
+    const idxMap = new Map<number, number>();
+    arr.forEach((b, idx) => idxMap.set(b.t, idx));
+    bars4hIdxBySymbol.set(sym, idxMap);
+  }
+
+  interface OpenPos {
+    symbol: string;
+    side: "long" | "short";
+    entryTime: number;
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    stopDist: number;
+    leverage: number;
+    notional: number;
+    remFrac: number;
+    realizedPnl: number;
+    partialTaken: boolean;
+  }
+  interface PendingOrder {
+    symbol: string;
+    side: "long" | "short";
+    limitPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    stopDist: number;
+    leverage: number;
+    notional: number;
+    expiresAt: number;
+  }
+
+  let equity = config.initialEquity;
+  const openPositions = new Map<string, OpenPos>();
+  const pendingOrders = new Map<string, PendingOrder>();
+  const trades: QuantLabTradeRecord[] = [];
+  const equityPoints: Array<{ t: number; equity: number }> = [{ t: windowStartMs, equity }];
+
+  const foldSpan = (windowEndMs - windowStartMs) / config.folds;
+  const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
+  const feeMakerSlRoundTrip = 0.0002 + 0.0005 + 0.0005; // 2bp maker + 5bp taker + 5bp slip = 12bp
+  const feeMakerTpRoundTrip = 0.0002 + 0.0002; // 4bp maker+maker
+  const feeTimeExitRoundTrip = 0.0002 + 0.0005 + 0.0002; // 9bp
+  const maxHoldMs = 168 * HOUR_MS;
+
+  for (const t of timeline) {
+    // 1. Check active positions at 1H resolution (ultra-pessimistic: SL checked BEFORE partial/TP; +2.0R 50% TP1 + BE + 168h timeout)
+    for (const [sym, pos] of [...openPositions.entries()]) {
+      const bar = bars1hMapBySymbol.get(sym)?.get(t);
+      if (!bar) continue;
+      const isLong = pos.side === "long";
+      const hitSl = isLong ? bar.l <= pos.stopLoss : bar.h >= pos.stopLoss;
+      const hitTp = isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
+      if (hitSl) {
+        const exitPrice = pos.stopLoss;
+        const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
+        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeMakerSlRoundTrip);
+        const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
+        equity += pnl;
+        trades.push({
+          symbol: sym,
+          side: pos.side,
+          entryTime: pos.entryTime,
+          exitTime: t + HOUR_MS,
+          entryPrice: Number(pos.entryPrice.toFixed(6)),
+          exitPrice: Number(exitPrice.toFixed(6)),
+          stopLoss: Number(pos.stopLoss.toFixed(6)),
+          takeProfit: Number(pos.takeProfit.toFixed(6)),
+          leverage: pos.leverage,
+          notional: Number(pos.notional.toFixed(2)),
+          pnlUsdt: Number(pnl.toFixed(3)),
+          pnlPct: Number((netRet * 100).toFixed(2)),
+          exitReason: "stop_loss",
+          foldIndex: foldOf(pos.entryTime),
+        });
+        openPositions.delete(sym);
+        continue;
+      }
+
+      // Scheme 10: take 50% profit at +2.0R and move remaining stop to fee-buffered breakeven (+0.15%)
+      if (!pos.partialTaken && pos.stopDist > 0 && config.tpRMultiple > 2.05) {
+        const tp1Price = isLong ? pos.entryPrice + 2.0 * pos.stopDist : pos.entryPrice - 2.0 * pos.stopDist;
+        const hitTp1 = isLong ? bar.h >= tp1Price : bar.l <= tp1Price;
+        if (hitTp1) {
+          const grossRet1 = isLong ? (tp1Price - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - tp1Price) / pos.entryPrice;
+          pos.realizedPnl += pos.notional * 0.5 * (grossRet1 - feeMakerTpRoundTrip);
+          pos.remFrac = 0.5;
+          pos.partialTaken = true;
+          const beStop = isLong ? pos.entryPrice * 1.0015 : pos.entryPrice * 0.9985;
+          pos.stopLoss = isLong ? Math.max(pos.stopLoss, beStop) : Math.min(pos.stopLoss, beStop);
+        }
+      }
+
+      if (hitTp) {
+        const exitPrice = pos.takeProfit;
+        const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
+        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeMakerTpRoundTrip);
+        const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
+        equity += pnl;
+        trades.push({
+          symbol: sym,
+          side: pos.side,
+          entryTime: pos.entryTime,
+          exitTime: t + HOUR_MS,
+          entryPrice: Number(pos.entryPrice.toFixed(6)),
+          exitPrice: Number(exitPrice.toFixed(6)),
+          stopLoss: Number(pos.stopLoss.toFixed(6)),
+          takeProfit: Number(pos.takeProfit.toFixed(6)),
+          leverage: pos.leverage,
+          notional: Number(pos.notional.toFixed(2)),
+          pnlUsdt: Number(pnl.toFixed(3)),
+          pnlPct: Number((netRet * 100).toFixed(2)),
+          exitReason: "take_profit",
+          foldIndex: foldOf(pos.entryTime),
+        });
+        openPositions.delete(sym);
+        continue;
+      }
+
+      if (t - pos.entryTime >= maxHoldMs) {
+        const exitPrice = bar.c;
+        const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
+        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeTimeExitRoundTrip);
+        const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
+        equity += pnl;
+        trades.push({
+          symbol: sym,
+          side: pos.side,
+          entryTime: pos.entryTime,
+          exitTime: t + HOUR_MS,
+          entryPrice: Number(pos.entryPrice.toFixed(6)),
+          exitPrice: Number(exitPrice.toFixed(6)),
+          stopLoss: Number(pos.stopLoss.toFixed(6)),
+          takeProfit: Number(pos.takeProfit.toFixed(6)),
+          leverage: pos.leverage,
+          notional: Number(pos.notional.toFixed(2)),
+          pnlUsdt: Number(pnl.toFixed(3)),
+          pnlPct: Number((netRet * 100).toFixed(2)),
+          exitReason: "max_holding",
+          foldIndex: foldOf(pos.entryTime),
+        });
+        openPositions.delete(sym);
+      }
+    }
+
+    // 2. Check pending GTX limit fills / expirations at 1H resolution
+    for (const [sym, ord] of [...pendingOrders.entries()]) {
+      if (t >= ord.expiresAt) {
+        pendingOrders.delete(sym);
+        continue;
+      }
+      const bar = bars1hMapBySymbol.get(sym)?.get(t);
+      if (!bar) continue;
+      const isLong = ord.side === "long";
+      // Invalidation before fill
+      if ((isLong && bar.l <= ord.stopLoss) || (!isLong && bar.h >= ord.stopLoss)) {
+        pendingOrders.delete(sym);
+        continue;
+      }
+      const filled = isLong ? bar.l <= ord.limitPrice : bar.h >= ord.limitPrice;
+      if (filled) {
+        if (openPositions.size < config.maxConcurrent && !openPositions.has(sym)) {
+          openPositions.set(sym, {
+            symbol: sym,
+            side: ord.side,
+            entryTime: t,
+            entryPrice: ord.limitPrice,
+            stopLoss: ord.stopLoss,
+            takeProfit: ord.takeProfit,
+            stopDist: ord.stopDist,
+            leverage: ord.leverage,
+            notional: ord.notional,
+            remFrac: 1,
+            realizedPnl: 0,
+            partialTaken: false,
+          });
+        }
+        pendingOrders.delete(sym);
+      }
+    }
+
+    // 3. On 4H boundary, evaluate closed 4H candles using production evaluate4hEma20PullbackSetup
+    if (t % FOUR_H_MS === 0) {
+      const closedBarOpen = t - FOUR_H_MS;
+      const btcIdx = btc4hIdxByTime.get(closedBarOpen);
+      const btcSlice = config.requireBtcMacro && btcIdx !== undefined && btcIdx >= 60 ? btc4h.slice(Math.max(0, btcIdx - 239), btcIdx + 1) : undefined;
+
+      for (const sym of config.symbols) {
+        if (openPositions.has(sym) || pendingOrders.has(sym)) continue;
+        if (openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
+
+        const arr4h = bars4hBySymbol.get(sym);
+        const idx4h = bars4hIdxBySymbol.get(sym)?.get(closedBarOpen);
+        if (!arr4h || idx4h === undefined || idx4h < 205) continue;
+
+        const slice = arr4h.slice(Math.max(0, idx4h - 239), idx4h + 1);
+        const setup = evaluate4hEma20PullbackSetup(
+          sym,
+          slice,
+          btcSlice,
+          {
+            minAdx: config.minAdx,
+            minEr: config.minEr,
+            slAtrMult: config.slAtrMult,
+            tpRMultiple: config.tpRMultiple,
+            ttlMinutes: (config.ttlHours ?? 12) * 60,
+          },
+          t,
+        );
+
+        if (setup.qualified && setup.side && setup.limitPrice && setup.stopLoss && setup.takeProfit && setup.stopPct) {
+          const riskBudget = Math.max(0, equity) * (config.riskPercent / 100);
+          const maxNotional = Math.max(0, equity) * 0.30;
+          const notional = Math.min(maxNotional, riskBudget / (setup.stopPct + 0.0012));
+          if (notional >= 5) {
+            pendingOrders.set(sym, {
+              symbol: sym,
+              side: setup.side,
+              limitPrice: setup.limitPrice,
+              stopLoss: setup.stopLoss,
+              takeProfit: setup.takeProfit,
+              stopDist: Math.abs(setup.limitPrice - setup.stopLoss),
+              leverage: setup.recommendedLeverage ?? 2,
+              notional,
+              expiresAt: t + (config.ttlHours ?? 12) * HOUR_MS,
+            });
+          }
+        }
+      }
+
+      equityPoints.push({ t, equity });
+    }
+  }
+
+  // Mark-to-market close remaining positions at end of test
+  for (const [sym, pos] of openPositions.entries()) {
+    const h1 = bars1hBySymbol.get(sym);
+    const lastBar = h1?.[h1.length - 1];
+    if (!lastBar) continue;
+    const isLong = pos.side === "long";
+    const grossRet = isLong ? (lastBar.c - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - lastBar.c) / pos.entryPrice;
+    const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeTimeExitRoundTrip);
+    const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
+    equity += pnl;
+    trades.push({
+      symbol: sym,
+      side: pos.side,
+      entryTime: pos.entryTime,
+      exitTime: lastBar.t,
+      entryPrice: Number(pos.entryPrice.toFixed(6)),
+      exitPrice: Number(lastBar.c.toFixed(6)),
+      stopLoss: Number(pos.stopLoss.toFixed(6)),
+      takeProfit: Number(pos.takeProfit.toFixed(6)),
+      leverage: pos.leverage,
+      notional: Number(pos.notional.toFixed(2)),
+      pnlUsdt: Number(pnl.toFixed(3)),
+      pnlPct: Number((netRet * 100).toFixed(2)),
+      exitReason: "end_of_test",
+      foldIndex: foldOf(pos.entryTime),
+    });
+  }
+  equityPoints.push({ t: windowEndMs, equity });
+
+  return finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc1h, {
+    interval: "1h",
+    ...meta,
+  });
+}
+
+function runRange15mSimulation(
+  config: QuantLabBacktestConfig,
+  bars15mBySymbol: Map<string, OhlcvBar[]>,
+  windowStartMs: number,
+  windowEndMs: number,
+  meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
+): QuantLabBacktestResult {
+  const btc15 = bars15mBySymbol.get("BTC") || [];
+  const btc1h = aggregateBars(btc15, HOUR_MS);
+  const btc1hByTime = new Map<number, { adx: number; ret1hPct: number; ema20: number; ema50: number }>();
+  if (btc1h.length >= 60) {
+    const closes = btc1h.map((b) => b.c);
+    const ema20 = computeEmaSeries(closes, 20);
+    const ema50 = computeEmaSeries(closes, 50);
+    for (let i = 30; i < btc1h.length; i++) {
+      const adx = computeWilderAdx14(btc1h.slice(Math.max(0, i - 39), i + 1));
+      const prevC = btc1h[i - 1].c;
+      const ret1hPct = prevC > 0 ? ((btc1h[i].c - prevC) / prevC) * 100 : 0;
+      btc1hByTime.set(btc1h[i].t, { adx, ret1hPct, ema20: ema20[i], ema50: ema50[i] });
+    }
+  }
+
+  interface Precomputed15m {
+    bars: OhlcvBar[];
+    idxByTime: Map<number, number>;
+    rsi14: number[];
+    rsi7: number[];
+    atr14: number[];
+    hourState: Map<number, { adx: number; trendDown: boolean; trendUp: boolean }>;
+  }
+
+  const preBySymbol = new Map<string, Precomputed15m>();
+  const timelineSet = new Set<number>();
+  for (const sym of config.symbols) {
+    const bars = bars15mBySymbol.get(sym) || [];
+    if (bars.length < 100) continue;
+    const closes = bars.map((b) => b.c);
+    const idxByTime = new Map<number, number>();
+    bars.forEach((b, i) => {
+      idxByTime.set(b.t, i);
+      if (b.t >= windowStartMs && b.t <= windowEndMs) timelineSet.add(b.t);
+    });
+    const h1 = aggregateBars(bars, HOUR_MS);
+    const h1Closes = h1.map((b) => b.c);
+    const h1Ema20 = computeEmaSeries(h1Closes, 20);
+    const h1Ema50 = computeEmaSeries(h1Closes, 50);
+    const hourState = new Map<number, { adx: number; trendDown: boolean; trendUp: boolean }>();
+    for (let i = 30; i < h1.length; i++) {
+      const adx = computeWilderAdx14(h1.slice(Math.max(0, i - 39), i + 1));
+      hourState.set(h1[i].t, {
+        adx,
+        trendDown: h1Ema20[i] < h1Ema50[i] && h1[i].c < h1Ema20[i],
+        trendUp: h1Ema20[i] > h1Ema50[i] && h1[i].c > h1Ema20[i],
+      });
+    }
+    preBySymbol.set(sym, {
+      bars,
+      idxByTime,
+      rsi14: computeRsiSeries(closes, 14),
+      rsi7: computeRsiSeries(closes, 7),
+      atr14: computeAtrSeries(bars, 14),
+      hourState,
+    });
+  }
+
+  const timeline = [...timelineSet].sort((a, b) => a - b);
+  const maxHourAdx = config.maxHourAdx ?? 22;
+  const rsi14Oversold = config.rsi14Oversold ?? 26;
+  const rsi14Overbought = 100 - rsi14Oversold;
+  const rsi7Oversold = config.rsi7Oversold ?? 14;
+  const rsi7Overbought = 100 - rsi7Oversold;
+  const min2hRet = config.min2hReturnPct ?? 1.5;
+  const slAtr = config.rangeSlAtr ?? 1.5;
+  const tpAtr = config.rangeTargetAtr ?? 2.6;
+  const maxHoldMs = (config.maxHoldingHours ?? 2) * HOUR_MS;
+  const btcCascadePct = config.btcCascade1hPct ?? 1.0;
+  const postSlCooldownMs = (config.postSlCooldownMinutes ?? 0) * 60_000;
+  const allowCounterTrend = config.allowCounterTrend !== false;
+
+  interface OpenPos {
+    symbol: string;
+    side: "long" | "short";
+    entryTime: number;
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    notional: number;
+    expiresAt: number;
+  }
+
+  let equity = config.initialEquity;
+  const openPositions = new Map<string, OpenPos>();
+  const slCooldownUntil = new Map<string, number>();
+  const trades: QuantLabTradeRecord[] = [];
+  const equityPoints: Array<{ t: number; equity: number }> = [{ t: windowStartMs, equity }];
+  const foldSpan = (windowEndMs - windowStartMs) / config.folds;
+  const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
+  const feeRoundTrip = 0.0012; // 12 bps Maker entry + Taker/Maker exit
+
+  for (let ti = 0; ti < timeline.length; ti++) {
+    const t = timeline[ti];
+    // 1. Exit checks on current bar (Pure Exit: SL -> TP -> maxHolding)
+    for (const [sym, pos] of [...openPositions.entries()]) {
+      const pre = preBySymbol.get(sym);
+      const idx = pre?.idxByTime.get(t);
+      if (!pre || idx === undefined) continue;
+      const bar = pre.bars[idx];
+      const isLong = pos.side === "long";
+      const hitSl = isLong ? bar.l <= pos.stopLoss : bar.h >= pos.stopLoss;
+      const hitTp = isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
+      const hitTime = t + MIN15_MS >= pos.expiresAt;
+      if (hitSl || hitTp || hitTime) {
+        const exitPrice = hitSl ? pos.stopLoss : hitTp ? pos.takeProfit : bar.c;
+        const exitReason = hitSl ? "stop_loss" : hitTp ? "take_profit" : "max_holding";
+        const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
+        const netRet = grossRet - feeRoundTrip;
+        const pnl = pos.notional * netRet;
+        equity += pnl;
+        trades.push({
+          symbol: sym,
+          side: pos.side,
+          entryTime: pos.entryTime,
+          exitTime: t + MIN15_MS,
+          entryPrice: Number(pos.entryPrice.toFixed(6)),
+          exitPrice: Number(exitPrice.toFixed(6)),
+          stopLoss: Number(pos.stopLoss.toFixed(6)),
+          takeProfit: Number(pos.takeProfit.toFixed(6)),
+          leverage: 2,
+          notional: Number(pos.notional.toFixed(2)),
+          pnlUsdt: Number(pnl.toFixed(3)),
+          pnlPct: Number((netRet * 100).toFixed(2)),
+          exitReason,
+          foldIndex: foldOf(pos.entryTime),
+        });
+        if (hitSl && postSlCooldownMs > 0) {
+          slCooldownUntil.set(`${sym}:${pos.side}`, t + MIN15_MS + postSlCooldownMs);
+        }
+        openPositions.delete(sym);
+      }
+    }
+
+    // 2. Entry scan on closed previous 15m bar -> passive GTX fill attempt at -5 bps on bar t
+    const closedHourOpen = Math.floor(t / HOUR_MS) * HOUR_MS - HOUR_MS;
+    const btcHour = btc1hByTime.get(closedHourOpen);
+
+    for (const sym of config.symbols) {
+      if (openPositions.has(sym) || openPositions.size >= config.maxConcurrent) continue;
+      const pre = preBySymbol.get(sym);
+      const idx = pre?.idxByTime.get(t);
+      if (!pre || idx === undefined || idx < 20) continue;
+
+      const hr = pre.hourState.get(closedHourOpen);
+      if (!hr || hr.adx <= 0 || hr.adx > maxHourAdx) continue;
+
+      const curIdx = idx - 1; // last closed 15m bar
+      const prevIdx = idx - 2;
+      const curBar = pre.bars[curIdx];
+      const prevBar = pre.bars[prevIdx];
+      const bar2hAgo = pre.bars[Math.max(0, prevIdx - 8)];
+      const atr = pre.atr14[curIdx];
+      if (!atr || curBar.c <= 0) continue;
+      const atrPct = atr / curBar.c;
+      if (atrPct <= 0 || atrPct >= 0.03) continue;
+
+      const prev2hRetPct = bar2hAgo.c > 0 ? ((prevBar.c - bar2hAgo.c) / bar2hAgo.c) * 100 : 0;
+      const rsi14 = pre.rsi14[curIdx];
+      const prevRsi14 = pre.rsi14[prevIdx];
+      const rsi7 = pre.rsi7[curIdx];
+      const prevRsi7 = pre.rsi7[prevIdx];
+
+      let side: "long" | "short" | null = null;
+      const longHit = (prevRsi14 <= rsi14Oversold || prevRsi7 <= rsi7Oversold) &&
+        prev2hRetPct <= -min2hRet &&
+        (rsi14 > prevRsi14 || rsi7 > prevRsi7) &&
+        curBar.c > prevBar.c;
+      const shortHit = (prevRsi14 >= rsi14Overbought || prevRsi7 >= rsi7Overbought) &&
+        prev2hRetPct >= min2hRet &&
+        (rsi14 < prevRsi14 || rsi7 < prevRsi7) &&
+        curBar.c < prevBar.c;
+
+      if (longHit) side = "long";
+      else if (shortHit) side = "short";
+      if (!side) continue;
+
+      // Counter-trend option
+      if (!allowCounterTrend) {
+        if (side === "long" && hr.trendDown) continue;
+        if (side === "short" && hr.trendUp) continue;
+      }
+
+      // Post-SL same-symbol same-side cooldown
+      const cdUntil = slCooldownUntil.get(`${sym}:${side}`) || 0;
+      if (t < cdUntil) continue;
+
+      // BTC cascade protection (exact production invariant)
+      if (btcHour) {
+        if (side === "long" && (btcHour.ret1hPct <= -btcCascadePct || (btcHour.adx >= 28 && btcHour.ret1hPct <= -0.2))) {
+          continue;
+        }
+        if (side === "short" && (btcHour.ret1hPct >= btcCascadePct || (btcHour.adx >= 28 && btcHour.ret1hPct >= 0.2))) {
+          continue;
+        }
+      }
+
+      const stopPct = Math.max(0.002, Math.min(0.015, atrPct * slAtr));
+      if (stopPct < atrPct) continue;
+      const targetPct = Math.min(0.035, Math.max(0.004, atrPct * tpAtr), stopPct * (tpAtr / slAtr));
+      // Net Maker R:R check (12 bps round-trip)
+      const netReward = targetPct - feeRoundTrip;
+      const netRisk = stopPct + feeRoundTrip;
+      if (netReward < 0.001 || netReward / netRisk < 1.2) continue;
+
+      // Passive GTX limit at -5 bps improvement, filled if current bar touches limit price
+      const barNow = pre.bars[idx];
+      const limitPrice = side === "long" ? curBar.c * (1 - 0.0005) : curBar.c * (1 + 0.0005);
+      const filled = side === "long" ? barNow.l <= limitPrice : barNow.h >= limitPrice;
+      if (!filled) continue;
+
+      const riskBudget = Math.max(0, equity) * (config.riskPercent / 100);
+      const notional = Math.min(Math.max(0, equity) * 0.4, riskBudget / (stopPct + feeRoundTrip));
+      if (notional < 5) continue;
+
+      openPositions.set(sym, {
+        symbol: sym,
+        side,
+        entryTime: t,
+        entryPrice: limitPrice,
+        stopLoss: side === "long" ? limitPrice * (1 - stopPct) : limitPrice * (1 + stopPct),
+        takeProfit: side === "long" ? limitPrice * (1 + targetPct) : limitPrice * (1 - targetPct),
+        notional,
+        expiresAt: t + maxHoldMs,
+      });
+    }
+
+    if (ti % 16 === 0) equityPoints.push({ t, equity });
+  }
+
+  equityPoints.push({ t: windowEndMs, equity });
+  return finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc15, {
+    interval: "15m",
+    ...meta,
+  });
+}
+
+export async function runQuantLabBacktest(
+  rawConfig: Partial<QuantLabBacktestConfig>,
+  deps: {
+    db?: Client;
+    now?: number;
+    persist?: boolean;
+    loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
+  } = {},
+): Promise<QuantLabBacktestResult> {
+  const startedAt = Date.now();
+  const config = validateQuantLabConfig(rawConfig);
+  const now = deps.now ?? Date.now();
+  const db = deps.db ?? defaultDb;
+
+  const interval: "1h" | "15m" = config.strategy === "midterm_4h_ema20_gtx" ? "1h" : "15m";
+  const stepMs = interval === "1h" ? HOUR_MS : MIN15_MS;
+  const windowEndMs = Math.floor(now / stepMs) * stepMs;
+  const windowStartMs = windowEndMs - config.days * 24 * HOUR_MS;
+  // Warmup bars: 40d for 4H EMA200, 4d for 15m/1h ADX
+  const warmupMs = interval === "1h" ? 42 * 24 * HOUR_MS : 4 * 24 * HOUR_MS;
+  const fetchStartMs = windowStartMs - warmupMs;
+
+  const fetchList = Array.from(new Set(["BTC", ...config.symbols]));
+  const barsBySymbol = new Map<string, OhlcvBar[]>();
+  let cachedSymbols = 0;
+  let fetchedSymbols = 0;
+
+  for (const sym of fetchList) {
+    const { bars, fromCache } = await loadCachedBars(sym, interval, fetchStartMs, windowEndMs, deps.loadBars);
+    barsBySymbol.set(sym, bars);
+    if (fromCache) cachedSymbols++;
+    else fetchedSymbols++;
+  }
+
+  const result =
+    config.strategy === "midterm_4h_ema20_gtx"
+      ? runMidTerm4hSimulation(config, barsBySymbol, windowStartMs, windowEndMs, {
+          cachedSymbols,
+          fetchedSymbols,
+          startedAt,
+        })
+      : runRange15mSimulation(config, barsBySymbol, windowStartMs, windowEndMs, {
+          cachedSymbols,
+          fetchedSymbols,
+          startedAt,
+        });
+
+  if (deps.persist !== false) {
+    await initQuantLabStorage(db);
+    await db.execute({
+      sql: `INSERT INTO quant_lab_backtest_runs(id, strategy, label, config_json, summary_json, result_json, ai_diagnosis_json, created_at)
+            VALUES(?,?,?,?,?,?,NULL,?)`,
+      args: [
+        result.id,
+        result.config.strategy,
+        result.config.label || "",
+        JSON.stringify(result.config),
+        JSON.stringify(result.summary),
+        JSON.stringify(result),
+        result.createdAt,
+      ],
+    });
+  }
+
+  return result;
+}
+
+export async function listQuantLabRuns(db: Client = defaultDb, limit = 20): Promise<QuantLabSavedRunSummary[]> {
+  await initQuantLabStorage(db);
+  const res = await db.execute({
+    sql: `SELECT id, strategy, label, config_json, summary_json, ai_diagnosis_json, applied_at, created_at
+          FROM quant_lab_backtest_runs
+          ORDER BY created_at DESC
+          LIMIT ?`,
+    args: [Math.max(1, Math.min(50, limit))],
+  });
+  return (res.rows as any[]).map((r) => ({
+    id: String(r.id),
+    createdAt: String(r.created_at),
+    strategy: String(r.strategy) as QuantLabStrategyId,
+    label: String(r.label || ""),
+    config: JSON.parse(String(r.config_json)),
+    summary: JSON.parse(String(r.summary_json)),
+    hasAiDiagnosis: Boolean(r.ai_diagnosis_json),
+    appliedAt: r.applied_at ? String(r.applied_at) : null,
+  }));
+}
+
+export async function getQuantLabRun(
+  id: string,
+  db: Client = defaultDb,
+): Promise<{ result: QuantLabBacktestResult; aiDiagnosis: unknown | null; appliedAt: string | null; appliedKeys: string[] } | null> {
+  await initQuantLabStorage(db);
+  const res = await db.execute({
+    sql: "SELECT result_json, ai_diagnosis_json, applied_at, applied_keys_json FROM quant_lab_backtest_runs WHERE id=? LIMIT 1",
+    args: [id],
+  });
+  const row = res.rows[0] as any;
+  if (!row) return null;
+  let appliedKeys: string[] = [];
+  try {
+    if (row.applied_keys_json) appliedKeys = JSON.parse(String(row.applied_keys_json));
+  } catch {}
+  return {
+    result: JSON.parse(String(row.result_json)),
+    aiDiagnosis: row.ai_diagnosis_json ? JSON.parse(String(row.ai_diagnosis_json)) : null,
+    appliedAt: row.applied_at ? String(row.applied_at) : null,
+    appliedKeys,
+  };
+}
+
+export async function saveQuantLabDiagnosis(id: string, diagnosis: unknown, db: Client = defaultDb): Promise<void> {
+  await initQuantLabStorage(db);
+  await db.execute({
+    sql: "UPDATE quant_lab_backtest_runs SET ai_diagnosis_json=? WHERE id=?",
+    args: [JSON.stringify(diagnosis), id],
+  });
+}
+
+export async function markQuantLabRunApplied(id: string, appliedKeys: string[], db: Client = defaultDb): Promise<string> {
+  await initQuantLabStorage(db);
+  const nowIso = new Date().toISOString();
+  await db.execute({
+    sql: "UPDATE quant_lab_backtest_runs SET applied_at=?, applied_keys_json=? WHERE id=?",
+    args: [nowIso, JSON.stringify(appliedKeys), id],
+  });
+  return nowIso;
+}
+
+export async function deleteQuantLabRun(id: string, db: Client = defaultDb): Promise<boolean> {
+  await initQuantLabStorage(db);
+  const res = await db.execute({
+    sql: "DELETE FROM quant_lab_backtest_runs WHERE id=?",
+    args: [id],
+  });
+  return Number(res.rowsAffected || 0) > 0;
+}
+
+export async function pruneQuantLabRuns(
+  opts: { keepApplied?: boolean; keepRunId?: string | null } = {},
+  db: Client = defaultDb,
+): Promise<number> {
+  await initQuantLabStorage(db);
+  const clauses: string[] = [];
+  const args: any[] = [];
+  if (opts.keepApplied !== false) {
+    clauses.push("(applied_at IS NULL OR applied_at = '')");
+  }
+  if (opts.keepRunId) {
+    clauses.push("id != ?");
+    args.push(opts.keepRunId);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const res = await db.execute({
+    sql: `DELETE FROM quant_lab_backtest_runs ${where}`,
+    args,
+  });
+  return Number(res.rowsAffected || 0);
+}

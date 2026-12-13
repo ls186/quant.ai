@@ -1,0 +1,143 @@
+import { createClient as createLibsqlClient, type Client, type TransactionMode } from "@libsql/client";
+import { createLogger } from "../utils/loggerUtils";
+import { acquireDatabaseWrite, databaseWriteKey } from "./writeCoordinator";
+
+export type { Client } from "@libsql/client";
+const logger = createLogger({ name: "database-contention", level: "info" });
+
+/** Yield the event loop: synchronous busy_timeout prevents local lock owners from progressing. */
+async function waitForLock<T>(operation: string, timeoutMs: number, run: () => Promise<T>): Promise<T> {
+  const started = performance.now();
+  let attempts = 0;
+  for (;;) {
+    try { return await run(); }
+    catch (error) {
+      // A stale WAL snapshot requires rollback/revalidation, never a statement retry.
+      const failure = error as { code?: string; rawCode?: number };
+      if (failure?.code !== "SQLITE_BUSY" || (failure.rawCode !== undefined && failure.rawCode !== 5)) throw error;
+      const remaining = timeoutMs - (performance.now() - started);
+      if (remaining <= 0) {
+        logger.warn({ operation, attempts, waitMs: Math.round(performance.now() - started) }, "数据库锁等待超时，保留原错误和风控失败处理");
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 10 * 2 ** Math.min(attempts++, 4))));
+    }
+  }
+}
+
+/** Local SQLite operations only. Never retries a business callback, exchange call or transaction body. */
+export function createClient(config: Parameters<typeof createLibsqlClient>[0]): Client {
+  const client = createLibsqlClient(config);
+  if (client.protocol !== "file") return client;
+  const writeKey = databaseWriteKey(config.url);
+  const timeoutMs = Number(process.env.DATABASE_BUSY_RETRY_MS ?? 5000);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 30000) {
+    client.close();
+    throw new Error("DATABASE_BUSY_RETRY_MS must be an integer between 0 and 30000");
+  }
+  const execute = client.execute.bind(client);
+  const transaction = client.transaction.bind(client);
+  const reconnect = client.reconnect.bind(client);
+  async function writing<T>(operation: string, run: () => Promise<T>): Promise<T> {
+    const release = await acquireDatabaseWrite(writeKey, operation, timeoutMs);
+    try { return await run(); } finally { release(); }
+  }
+  let tail: Promise<unknown> = Promise.resolve();
+  let synchronousApplied = process.env.DATABASE_SYNCHRONOUS?.toUpperCase() === "FULL";
+  // Serialize each native attempt (not the retry delay or a detached transaction).
+  // Otherwise reconnecting after one failure could close a concurrent operation's connection.
+  function attempt<T>(run: () => T | Promise<T>): Promise<T> {
+    const pending = tail.then(async () => {
+      if (client.closed) throw new Error("Database client is closed");
+      if (!synchronousApplied) {
+        try {
+          await execute("PRAGMA synchronous=NORMAL");
+          synchronousApplied = true;
+        } catch {
+          // Best-effort WAL tuning; retry on a later call without disrupting callers.
+        }
+      }
+      try { return await run(); }
+      catch (error) {
+        // libsql 0.5.22 can retain native statement state after BUSY, even when ROLLBACK
+        // says no transaction is active. Never reuse that idle connection for another write.
+        if ((error as { code?: string })?.code === "SQLITE_BUSY" && !client.closed) {
+          await reconnect();
+          synchronousApplied = process.env.DATABASE_SYNCHRONOUS?.toUpperCase() === "FULL";
+        }
+        throw error;
+      }
+    });
+    tail = pending.catch(() => {});
+    return pending;
+  }
+  client.execute = ((...args: Parameters<Client["execute"]>) => {
+    const input = args[0] as string | { sql: string };
+    const sql = typeof input === "string" ? input : input.sql;
+    const leadingSql = sql.replace(/^(?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/, "");
+    if (/^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(leadingSql)) {
+      return Promise.reject(new Error("Use client.transaction() for transaction control so the database write reservation covers its lifetime"));
+    }
+    const run = () => waitForLock("execute", timeoutMs, () => attempt(() => execute(...args)));
+    // Only unambiguous reads bypass the writer queue. WITH/PRAGMA and unknown SQL
+    // conservatively reserve it; no business SQL is rewritten or replayed.
+    return /^(SELECT|EXPLAIN)\b/i.test(leadingSql) ? run() : writing("execute", run);
+  }) as Client["execute"];
+  client.transaction = async (mode?: TransactionMode) => {
+    const release = mode === "read" ? () => {} : await acquireDatabaseWrite(writeKey, "transaction", timeoutMs);
+    let tx: Awaited<ReturnType<Client["transaction"]>>;
+    try { tx = await waitForLock("transaction.begin", timeoutMs, () => attempt(() => transaction(mode))); }
+    catch (error) { release(); throw error; }
+    const rollback = tx.rollback.bind(tx), close = tx.close.bind(tx);
+    // A read transaction must not silently become an uncoordinated writer.
+    if (mode === "read") {
+      try { await tx.execute("PRAGMA query_only=ON"); }
+      catch (error) { close(); throw error; }
+    }
+    const releaseIfClosed = () => { if (tx.closed) release(); };
+    // Native exec finalizes a failed COMMIT; the driver's prepared COMMIT retains a busy
+    // statement and can keep the database locked even after rollback/close until GC.
+    tx.commit = async () => {
+      try { await waitForLock("transaction.commit", timeoutMs, () => tx.executeMultiple("COMMIT")); }
+      finally { releaseIfClosed(); }
+    };
+    tx.rollback = async () => { try { await rollback(); } finally { releaseIfClosed(); } };
+    tx.close = () => { try { close(); } finally { releaseIfClosed(); } };
+    return tx;
+  };
+  // Acquire the write reservation before executing a default batch, avoiding read-to-write
+  // upgrade races. Read-only callers can explicitly request "read".
+  // Only BEGIN/COMMIT may wait. Never replay the body: cleanup can fail after COMMIT,
+  // and a rollback failure does not prove that replaying the writes is safe.
+  client.batch = async (statements, mode = "write") => {
+    const tx = await client.transaction(mode);
+    let committed = false;
+    let failure: unknown;
+    let failed = false;
+    try {
+      const results = await tx.batch(statements.map(stmt => Array.isArray(stmt) ? { sql: stmt[0], args: stmt[1] ?? [] } : stmt));
+      await tx.commit();
+      committed = true;
+      return results;
+    } catch (error) {
+      failed = true;
+      failure = error;
+      throw error;
+    } finally {
+      try { tx.close(); }
+      catch (cleanupError) {
+        // Do not expose SQLITE_BUSY as the top-level code: callers must not retry
+        // a committed batch or one whose rollback could not be established.
+        throw new AggregateError(failed ? [failure, cleanupError] : [cleanupError],
+          `Database batch cleanup failed (${committed ? "committed" : "rollback unconfirmed"}); do not replay`);
+      }
+    }
+  };
+  // Transaction statements and business callbacks are never retried.
+  // Scripts may commit partially, so executeMultiple/migrate are serialized but never retried.
+  const executeMultiple = client.executeMultiple.bind(client), migrate = client.migrate.bind(client);
+  client.executeMultiple = sql => writing("executeMultiple", () => attempt(() => executeMultiple(sql)));
+  client.migrate = stmts => writing("migrate", () => attempt(() => migrate(stmts)));
+  client.reconnect = () => attempt(reconnect);
+  return client;
+}

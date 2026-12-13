@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
+import { CREATE_TABLES_SQL } from "../../src/database/schema";
+
+async function main() {
+  const folder=mkdtempSync(join(tmpdir(),"entry-risk-sizing-"));
+  process.env.DATABASE_URL=`file:${join(folder,"test.db").replaceAll("\\","/")}`;
+  const db=createClient({url:process.env.DATABASE_URL});await db.executeMultiple(CREATE_TABLES_SQL);
+  const {calculateEntrySizing,DEFAULT_ENTRY_SIZING,validateEntrySizingConfig,loadEntrySizingConfig,
+    saveEntrySizingConfig,writeEntrySizingAudit,sizingFillRisk,updateEntrySizing}=await import("../../src/services/entryRiskSizing");
+  const base={equity:5000,riskPercent:0.2,entryPrice:100,stopPrice:99,side:"long" as const,leverage:5,costBps:24};
+  const near=(a:number,b:number)=>assert(Math.abs(a-b)<1e-8,`${a} != ${b}`);
+  const initial=calculateEntrySizing(base);
+  near(initial.budgetUsdt,10);near(initial.notional,10/0.0124);near(initial.estimatedLoss,10);
+  const low=calculateEntrySizing({...base,leverage:2});near(low.notional,initial.notional);near(low.margin/initial.margin,2.5);
+  const short=calculateEntrySizing({...base,side:"short",stopPrice:101});near(short.margin,initial.margin);
+  const capped=calculateEntrySizing({...base,riskCaps:[{reason:"组合剩余",value:3}],marginCaps:[{reason:"保证金",value:20}]});
+  near(capped.approvedRiskUsdt,3);near(capped.margin,20);assert.deepEqual(capped.steps.map(x=>x.reason),["组合剩余","保证金"]);
+  assert.equal(calculateEntrySizing({...base,riskCaps:[{reason:"已用尽",value:0}]}).margin,0);
+  assert.throws(()=>calculateEntrySizing({...base,equity:NaN}));
+  assert.throws(()=>calculateEntrySizing({...base,stopPrice:101}));
+  assert.throws(()=>calculateEntrySizing({...base,marginCaps:[{reason:"缺失",value:NaN}]}));
+  assert.throws(()=>validateEntrySizingConfig({riskPercent:0}));
+  assert.throws(()=>validateEntrySizingConfig({enabled:"true"}));
+  assert.throws(()=>validateEntrySizingConfig({riskPercent:NaN}));
+  assert.throws(()=>validateEntrySizingConfig({unknown:1}));
+  assert.throws(()=>validateEntrySizingConfig(JSON.parse('{"constructor":1}')));
+  assert.equal(sizingFillRisk(initial,initial.notional/100,100),"");
+  assert.match(sizingFillRisk(initial,initial.notional/100,101),/预算/);
+  assert.match(sizingFillRisk({...initial,approvedRiskUsdt:NaN},1,100),/无效/);
+  assert.match(sizingFillRisk(short,short.notional/100,99),/预算/);
+  updateEntrySizing(capped,19.9,5,"数量取整");near(capped.notional,99.5);assert.equal(capped.steps.at(-1)?.reason,"数量取整");
+  assert.deepEqual(await loadEntrySizingConfig(db),DEFAULT_ENTRY_SIZING,"existing installations remain unchanged");
+  const config={...DEFAULT_ENTRY_SIZING,enabled:true};await saveEntrySizingConfig(db,config);
+  assert.deepEqual(await loadEntrySizingConfig(db),config);
+  const {allocateQuantRisk}=await import("../../src/quant/portfolio");
+  const {DEFAULT_QUANT_CONFIG}=await import("../../src/quant/strategies");
+  const signal:any={strategy:"trend_pullback",symbol:"BTC",side:"long",entry:100,stopPct:0.01,targetPct:0.04};
+  const qc={...DEFAULT_QUANT_CONFIG,marginUsdt:1000,leverage:5,maxTradeLossUsdt:50,maxPortfolioLossUsdt:100,
+    maxCorrelatedLossUsdt:50,maxDailyLossUsdt:100,maxSideNotionalUsdt:10000};
+  const quant=allocateQuantRisk(signal,qc,[],100,5,0,undefined,{equity:5000,config});
+  near(quant.margin,initial.margin);near(quant.riskBudget,10);assert(quant.sizing);
+  const portfolio=allocateQuantRisk(signal,{...qc,maxPortfolioLossUsdt:12},[{symbol:"ETH",side:"long",notional:200,risk:9}],100,5,0,undefined,{equity:5000,config});
+  near(portfolio.riskBudget,3);assert(portfolio.risk<=3+1e-8);
+  const fixed=allocateQuantRisk(signal,{...qc,marginUsdt:20},[],100,5,0,undefined,{equity:5000,config});
+  near(fixed.margin,20);assert(fixed.sizing?.steps.some(s=>s.reason==="量化单笔保证金上限"));
+  const {createEntrySizingRoutes}=await import("../../src/api/entrySizingRoutes");
+  const app=createEntrySizingRoutes(c=>c.req.header("Authorization")==="Bearer fixture"?undefined:c.json({success:false},403),db);
+  const request=(method="GET",body?:unknown)=>app.request("http://localhost/",{method,headers:{Authorization:"Bearer fixture","Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  assert.equal((await app.request("http://localhost/")).status,403);
+  assert.equal((await request("PUT",{riskPercent:-1})).status,400);
+  assert.deepEqual(await loadEntrySizingConfig(db),config,"invalid write must not alter budget");
+  await writeEntrySizingAudit(db,{id:"test",symbol:"BTC",route:"quant",execution:"testnet",status:"filled",sizing:initial});
+  const result=await (await request()).json() as any;assert.equal(result.records.length,1);near(result.records[0].sizing.margin,initial.margin);
+  await writeEntrySizingAudit(db,{id:"test",symbol:"BTC",route:"quant",execution:"testnet",status:"uncertain",sizing:initial});
+  assert.equal(((await (await request()).json()) as any).records.length,1,"retry must update the same audit");
+  await db.execute("UPDATE system_config SET value='not-json' WHERE key='runtime:ENTRY_RISK_SIZING'");
+  await assert.rejects(()=>loadEntrySizingConfig(db));
+  db.close();console.log("entry risk sizing: formulas, caps, invalid data, parity, persistence and authenticated API passed");
+}
+main().catch(error=>{console.error(error);process.exitCode=1;});

@@ -1,0 +1,26 @@
+name: 功能或策略建议 / Feature Request
+description: 提出新功能、量化策略改进或交互优化建议 / Suggest an idea or strategy improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题或场景 / Motivation
+      description: 描述当前使用痛点、交易场景或策略短板。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案 / Proposed Solution
+      description: 尽量写明预期行为、风控边界以及是否需要新增配置项。
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 回测数据或参考资料（可选）/ Backtest Evidence or References
+      description: 如涉及策略逻辑调整，建议附上回测区间、样本量、胜率、PF 与最大回撤对比。

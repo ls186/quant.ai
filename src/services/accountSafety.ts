@@ -1,0 +1,211 @@
+import type { Client } from "@libsql/client";
+import { getRuntimeStringUncached } from "../utils/runtimeConfig";
+import { OrderNotSubmittedError } from "./orderSubmissionError";
+import { quantEnvironment } from "../quant/environment";
+import { readTokenizedStockExecutionOwnership } from "./tokenizedStockOrderOwnership";
+import { evaluateAccountSafetySnapshot } from "../quant/accountSafetyMath";
+import { pendingQuantOrders } from "../quant/orderJournal";
+import { pendingNativeProtections } from "./nativeProtectionJournal";
+import { validateExchangePositions } from "../utils/positionStateUtils";
+import { reconciliationRead } from "./exchangeReadFailure";
+import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
+import { operationalHaltTarget } from "./operationalHaltPolicy";
+import { BINANCE_USDT_RISK_PRINCIPAL, binanceUsdtRiskEnabled, readBinanceUsdtRisk, type BinanceUsdtRiskAccount } from "./binanceUsdtRisk";
+
+export const ACCOUNT_HALT_KEY = "safety:account_halt";
+export interface AccountHalt {
+  reason: string;
+  closeRequired: boolean;
+  triggeredAt: string;
+  /** First pause in this uninterrupted halt; escalation still gets its own triggeredAt. */
+  initialTriggeredAt?: string;
+  recoveryVersion?: 1;
+  autoRecoveryBlocked?: boolean;
+  recoveryReasons?: string[];
+}
+
+export function effectiveAccountSafetyMode(configured: string, halt: AccountHalt | null): string {
+ if (!halt) return configured;
+ return halt.closeRequired || configured === "close_only" ? "close_only" : "pause_new_positions";
+}
+
+export async function clearAccountHaltAfterReconciliation(db: Client, client: {
+  getPositions: (retries?: number, options?: { forceRefresh?: boolean }) => Promise<any[]>;
+  getOpenOrders: () => Promise<any[]>;
+  getOpenConditionalOrders?: () => Promise<any[]>;
+}, expectedHalt?: AccountHalt, automaticFailureValue?: string): Promise<void> {
+  const originalHalt = await getAccountHalt(db);
+  if (!originalHalt) {
+    if (expectedHalt) throw new Error("账户熔断已变化，请刷新后重试");
+    return;
+  }
+  if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) throw new Error("账户熔断已变化，请刷新后重试");
+  if ((await pendingQuantOrders(db)).length) throw new Error("量化订单仍待恢复核对，不能解除账户熔断");
+  if ((await pendingPositionCycleOrders(db)).length) throw new Error("扫描器开仓候选仍待恢复核对，不能解除账户熔断");
+  if ((await pendingNativeProtections(db)).length) throw new Error("原生保护单仍待恢复核对，不能解除账户熔断");
+  if (!client.getOpenConditionalOrders) throw new Error("当前交易所未支持条件单核验，不能在线解除熔断");
+  const tokenized = await readTokenizedStockExecutionOwnership(db, quantEnvironment().id);
+  if (tokenized.pending.length || tokenized.positions.length || tokenized.legacyUnattributed)
+    throw new Error("美股代币合约仍待恢复或对账，不能解除账户熔断");
+  const orders = await reconciliationRead("regular_orders", () => client.getOpenOrders());
+  const conditionalOrders = await reconciliationRead("conditional_orders", () => client.getOpenConditionalOrders!());
+  if (!Array.isArray(orders) || !Array.isArray(conditionalOrders)) throw new Error("核验返回格式异常，不能解除熔断");
+  // A conditional order may trigger while these snapshots are read.
+  const positions = await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true }));
+  validateExchangePositions(positions);
+  const local = await db.execute("SELECT COUNT(*) AS n FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
+  if (positions.some(p => !Number.isFinite(Number(p.size)) || Number(p.size) !== 0) || orders.length || conditionalOrders.length || !Number.isFinite(Number(local.rows[0]?.n)) || Number(local.rows[0]?.n)) {
+    throw new Error("交易所或本地仍有持仓/挂单，不能解除熔断");
+  }
+  // Submissions already in flight may have reached the journal during the exchange reads.
+  if ((await pendingQuantOrders(db)).length) throw new Error("量化订单仍待恢复核对，不能解除账户熔断");
+  if ((await pendingPositionCycleOrders(db)).length) throw new Error("扫描器开仓候选仍待恢复核对，不能解除账户熔断");
+  if ((await pendingNativeProtections(db)).length) throw new Error("原生保护单仍待恢复核对，不能解除账户熔断");
+  const lastTokenized = await readTokenizedStockExecutionOwnership(db, quantEnvironment().id);
+  if (lastTokenized.pending.length || lastTokenized.positions.length || lastTokenized.legacyUnattributed)
+    throw new Error("美股代币合约状态在核验期间发生变化，不能解除账户熔断");
+  const failureGuard = automaticFailureValue === undefined ? "" : " AND EXISTS (SELECT 1 FROM system_config WHERE key='safety:native_protection_failure' AND value=?)";
+  const guardArgs = automaticFailureValue === undefined ? [] : [automaticFailureValue];
+  const results = await db.batch([
+    {sql: "INSERT INTO system_config(key,value,updated_at) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?" + failureGuard + ") ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", args:["safety:last_account_halt_reset",JSON.stringify({previousHalt:originalHalt,reconciledAt:new Date().toISOString(),positions:0,regularOrders:0,conditionalOrders:0,mode:automaticFailureValue === undefined ? "manual" : "automatic_transient_read"}),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs]},
+    {sql:"DELETE FROM system_config WHERE key=? AND value=?" + failureGuard,args:[ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs]}
+  ], "write");
+  if (results[1].rowsAffected !== 1) throw new Error("熔断状态在核验期间发生变化，未解除");
+}
+
+/** 持久熔断不能因反弹或进程重启自动解除。数据库不可用时调用方必须禁止增仓。 */
+export async function getAccountHalt(db: Client): Promise<AccountHalt | null> {
+  const result = await db.execute({ sql: "SELECT value FROM system_config WHERE key = ?", args: [ACCOUNT_HALT_KEY] });
+  return result.rows[0] ? JSON.parse(String(result.rows[0].value)) as AccountHalt : null;
+}
+
+export async function latchAccountHalt(db: Client, reason: string, closeRequired = false): Promise<AccountHalt> {
+  const previous = await getAccountHalt(db);
+  if (previous?.recoveryVersion === 1 && !previous.autoRecoveryBlocked && operationalHaltTarget(reason) && !closeRequired) {
+    const reasons=previous.recoveryReasons || [previous.reason];
+    if (!reasons.some(item=>JSON.stringify(operationalHaltTarget(item))===JSON.stringify(operationalHaltTarget(reason)))) {
+      const changed=reasons.length>=16?{...previous,autoRecoveryBlocked:true}:{...previous,recoveryReasons:[...reasons,reason]};
+      await db.execute({sql:"UPDATE system_config SET value=?,updated_at=? WHERE key=? AND value=?",
+        args:[JSON.stringify(changed),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(previous)]});
+      return latchAccountHalt(db,reason,closeRequired);
+    }
+  }
+  // An unrelated fault during reconciliation must not be hidden behind the first reason.
+  if (previous?.recoveryVersion === 1 && !previous.autoRecoveryBlocked &&
+      (!operationalHaltTarget(reason) || closeRequired)) {
+    await db.execute({sql:"UPDATE system_config SET value=json_set(value,'$.autoRecoveryBlocked',json('true')),updated_at=? WHERE key=? AND value=?",
+      args:[new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(previous)]});
+    return latchAccountHalt(db,reason,closeRequired);
+  }
+  // A new non-transient reason must prevent recovery of an earlier read outage.
+  if (previous?.reason === "native_stop_verification_failed" && !previous.closeRequired &&
+      !closeRequired && reason !== previous.reason) {
+    const changed = {...previous, reason};
+    const result = await db.execute({sql:"UPDATE system_config SET value=?,updated_at=? WHERE key=? AND value=?",
+      args:[JSON.stringify(changed),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(previous)]});
+    if (result.rowsAffected !== 1) return latchAccountHalt(db, reason, closeRequired);
+    return (await getAccountHalt(db))!;
+  }
+  if (previous && (previous.closeRequired || !closeRequired)) return previous;
+  const halt = { reason, closeRequired, triggeredAt: new Date().toISOString(),
+    ...(!previous && !closeRequired && operationalHaltTarget(reason) ? {recoveryVersion:1 as const} : {}) };
+  const written = await db.execute({
+    sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=json_set(excluded.value,'$.initialTriggeredAt',COALESCE(json_extract(system_config.value,'$.initialTriggeredAt'),json_extract(system_config.value,'$.triggeredAt'))), updated_at=excluded.updated_at WHERE COALESCE(json_extract(system_config.value,'$.closeRequired'),0)=0 AND json_extract(excluded.value,'$.closeRequired')=1",
+    args: [ACCOUNT_HALT_KEY, JSON.stringify(halt), halt.triggeredAt],
+  });
+  if (!written.rowsAffected) return latchAccountHalt(db, reason, closeRequired);
+  return (await getAccountHalt(db)) || halt;
+}
+
+export type AccountSafetyInput = { total?: unknown; unrealisedPnl?: unknown; binanceUsdtRisk?: BinanceUsdtRiskAccount };
+
+export async function readAccountRiskPolicy(db: Pick<Client, "execute">) {
+  const configRows = await db.execute(`SELECT key,value FROM system_config WHERE key IN ('account_stop_loss_usdt',
+    'account_take_profit_usdt','account_max_loss_usdt','runtime:ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT',
+    'runtime:ACCOUNT_DRAWDOWN_WARNING_PERCENT','runtime:ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT')`);
+  const config = new Map(configRows.rows.map(row => [String(row.key), String(row.value)]));
+  const read = (key: string, env: string, fallback: number) => {
+    const value = Number(config.get(key) ?? process.env[env] ?? fallback);
+    if (!Number.isFinite(value) || value < 0) throw new Error(`账户风控参数无效: ${key}`);
+    return value;
+  };
+  const policy = { stopLossEquity:read("account_stop_loss_usdt","ACCOUNT_STOP_LOSS_USDT",50),
+      maxLossUsdt:read("account_max_loss_usdt","ACCOUNT_MAX_LOSS_USDT",0),
+      takeProfitEquity:read("account_take_profit_usdt","ACCOUNT_TAKE_PROFIT_USDT",20000),
+      drawdownPercent:read("runtime:ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT","ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT",20) };
+  const threshold = (key: string, fallback: number) => {
+    const value = Number(config.get(`runtime:${key}`) ?? process.env[key] ?? fallback);
+    return Number.isFinite(value) ? value : fallback;
+  };
+  return { policy, warningThreshold: threshold("ACCOUNT_DRAWDOWN_WARNING_PERCENT", 10),
+    noNewThreshold: threshold("ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT", 15) };
+}
+
+/** All live account gates consume this decision, with the hard floor evaluated before any ledger request. */
+export async function inspectAndApplyAccountSafety(db: Client, account: AccountSafetyInput) {
+  const equity = Number(account.total) + Number(account.unrealisedPnl ?? 0);
+  if (!Number.isFinite(equity)) throw new Error("账户权益无效，禁止增加风险");
+  const { policy, warningThreshold, noNewThreshold } = await readAccountRiskPolicy(db);
+  const basis = binanceUsdtRiskEnabled() ? "native_usdt" as const : "exchange_equity" as const;
+  const observedAt = new Date().toISOString();
+  const unavailable = { basis, status:"unavailable" as const, observedAt, liquidationEquity:equity,
+    currentEquity:null, baselineEquity:BINANCE_USDT_RISK_PRINCIPAL, peakEquity:null, cumulativeLoss:null,
+    remainingLossCapacity:null, drawdownPercent:null, warn:false, blockNew:true, noNewThreshold:null,
+    stopLossEquity:policy.stopLossEquity, maxLossUsdt:policy.maxLossUsdt };
+  let native: Awaited<ReturnType<typeof readBinanceUsdtRisk>> | undefined;
+  if (basis === "native_usdt") {
+    if (equity <= policy.stopLossEquity)
+      return { risk:unavailable, halt:await latchAccountHalt(db,"account_equity_floor_reached",true) };
+    try {
+      native = await readBinanceUsdtRisk(db, account.binanceUsdtRisk);
+    } catch {
+      const halt = policy.takeProfitEquity > 0 && equity >= policy.takeProfitEquity
+        ? await latchAccountHalt(db,"account_take_profit_reached",true) : await getAccountHalt(db);
+      return { risk:unavailable, halt };
+    }
+  }
+
+  const currentEquity = native?.equity ?? equity;
+  let baseline = native?.baseline ?? equity;
+  let peak = native?.peak ?? equity;
+  if (!native) {
+    const result = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history) AS peak,
+      (SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
+    baseline = Number(result.rows[0]?.baseline ?? equity);
+    peak = Math.max(equity, Number(result.rows[0]?.peak ?? 0));
+  }
+  const decision=evaluateAccountSafetySnapshot({protocol:1,currentEquity,initialEquity:baseline,peakEquity:peak,
+    liquidationEquity:equity,policy});
+  const halt = decision.selected ? await latchAccountHalt(db,decision.selected,true) : await getAccountHalt(db);
+  return { halt,risk:{ basis,status:"verified" as const,observedAt,liquidationEquity:equity,currentEquity,
+    baselineEquity:baseline,peakEquity:decision.peakEquity,cumulativeLoss:decision.guard.cumulativeLoss,
+    remainingLossCapacity:decision.guard.remainingLossCapacity,drawdownPercent:decision.drawdownPercent,
+    warn:decision.drawdownPercent >= warningThreshold,
+    blockNew:decision.drawdownPercent >= noNewThreshold,noNewThreshold,
+    stopLossEquity:policy.stopLossEquity,maxLossUsdt:policy.maxLossUsdt } };
+}
+
+export type LiveAccountRisk = Awaited<ReturnType<typeof inspectAndApplyAccountSafety>>["risk"];
+
+/** Read current account evidence at the adapter's risk-increasing send boundary. */
+export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: () => Promise<AccountSafetyInput>): Promise<void> {
+  const assertAdmissionOpen = async () => {
+    const mode = await getRuntimeStringUncached("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal", db);
+    if (mode !== "normal") throw new OrderNotSubmittedError("当前账户模式不允许增加风险");
+    const halt = await getAccountHalt(db);
+    if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
+  };
+  await assertAdmissionOpen();
+  const { risk, halt } = await inspectAndApplyAccountSafety(db, await readAccount());
+  if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
+  if (risk.blockNew) throw new OrderNotSubmittedError(risk.status === "unavailable"
+    ? "提交前账户风控证据不可用，禁止增加风险"
+    : "提交前账户回撤超过准入阈值，禁止增加风险");
+  await assertAdmissionOpen();
+}
+
+export async function checkAccountSafety(db: Client, account: AccountSafetyInput): Promise<AccountHalt | null> {
+  const { risk,halt } = await inspectAndApplyAccountSafety(db,account);
+  if (!halt && risk.status === "unavailable") throw new Error("USDT 风控证据未通过核验，禁止增加风险");
+  return halt;
+}

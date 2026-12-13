@@ -1,0 +1,109 @@
+import type { Client, InValue } from "@libsql/client";
+import type { IExchangeClient } from "../services/exchangeClient";
+import { calculateRoundTripFee, getTakerFeeRate } from "../utils/feeUtils";
+import { getExchangePositionSide } from "../utils/logicalPositionMonitorUtils";
+import { parseFilledOrder, toTradeDbStatus } from "../utils/orderUtils";
+import { syncPositionRecordFromExchange, validateExchangePositions } from "../utils/positionStateUtils";
+import { getChinaTimeISO } from "../utils/timeUtils";
+import { quantEnvironment } from "./environment";
+import type { QuantOrderContext, QuantOrderIntent, QuantOrderRequest } from "./orderJournal";
+
+export interface LegacyClosePlan {
+  side: "long" | "short";
+  quantity: number;
+  entryPrice: number;
+  leverage: number;
+  multiplier: number;
+  partialClosedPercent: number;
+}
+
+const near = (a: number, b: number) => Math.abs(a - b) <= 8 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b));
+
+export function validateLegacyClose(context: QuantOrderContext, request: QuantOrderRequest, symbol: string): LegacyClosePlan {
+  const plan = context.legacyClose;
+  const position = context.position;
+  if (!plan || (plan.side !== "long" && plan.side !== "short") || request.reduceOnly !== true ||
+      request.contract !== symbol + "_USDT" || Math.sign(request.size) !== (plan.side === "long" ? -1 : 1) ||
+      Math.abs(request.size) > plan.quantity && !near(Math.abs(request.size), plan.quantity) ||
+      ![plan.quantity, plan.entryPrice, plan.leverage, plan.multiplier].every(n => Number.isFinite(n) && n > 0) ||
+      !Number.isFinite(plan.partialClosedPercent) || plan.partialClosedPercent < 0 || plan.partialClosedPercent > 100 ||
+      (position && (position.symbol !== symbol || position.side !== plan.side || !position.position_uid)))
+    throw new Error("旧路径减仓缺少可核验的仓位和请求凭据");
+  return plan;
+}
+
+/** Exact account identity is required. Reductions stay available for previously configured live accounts. */
+export function assertLegacyCloseEnvironment(network: string, expected?: string) {
+  const env = quantEnvironment();
+  if (env.account === "unconfigured" || env.network !== network || (expected && expected !== env.id))
+    throw new Error("旧路径减仓账户或交易环境已变化");
+  return env;
+}
+
+export async function settleLegacyClose(db: Client, client: IExchangeClient, intent: QuantOrderIntent,
+  order: { id: string; quantity: number; price: number; status: ReturnType<typeof parseFilledOrder>["internalStatus"] }) {
+  const context = JSON.parse(intent.context_json) as QuantOrderContext;
+  const request = JSON.parse(intent.request_json) as QuantOrderRequest;
+  const env = assertLegacyCloseEnvironment(intent.execution, intent.environment);
+  const plan = validateLegacyClose(context, request, intent.symbol);
+  if (!(order.quantity > 0 && order.price > 0 && Number.isFinite(order.price)) ||
+      (order.quantity > Math.abs(request.size) && !near(order.quantity, Math.abs(request.size))))
+    throw new Error("旧路径减仓成交价或数量不可核验");
+  const uid = context.position?.position_uid ? String(context.position.position_uid) : null;
+  const exchangePositions = uid ? undefined : await client.getPositions(2, { forceRefresh: true });
+  if (exchangePositions) validateExchangePositions(exchangePositions);
+  const rate = await getTakerFeeRate(client, request.contract);
+  const fee = calculateRoundTripFee({ entryPrice: plan.entryPrice, exitPrice: order.price,
+    quantity: order.quantity, quantoMultiplier: plan.multiplier, takerRate: rate });
+  const pnl = (order.price - plan.entryPrice) * (plan.side === "long" ? 1 : -1) * order.quantity * plan.multiplier - fee;
+  const tx = await db.transaction("write");
+  try {
+    const current = (await tx.execute({ sql: "SELECT status,order_id FROM quant_order_intents WHERE client_order_id=?", args: [intent.client_order_id] })).rows[0];
+    if (current?.status !== "accounting" || current.order_id !== order.id) throw new Error("旧路径成交记账状态已变化");
+    const beforeQuantity = uid ? Number(context.position?.quantity) : plan.quantity;
+    if (!Number.isFinite(beforeQuantity) || beforeQuantity <= 0 || order.quantity > beforeQuantity && !near(order.quantity, beforeQuantity))
+      throw new Error("旧路径减仓成交量超过实际本地归属");
+    let remaining = near(beforeQuantity, order.quantity) ? 0 : Math.max(0, beforeQuantity - order.quantity);
+    if (uid) {
+      const row = (await tx.execute({ sql: "SELECT symbol,side,quantity,unrealized_pnl FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
+      if (!row || row.symbol !== intent.symbol || row.side !== plan.side ||
+          !near(Number(row.quantity), Number(context.position?.quantity)))
+        throw new Error("旧路径成交对应的逻辑仓数量或方向已变化");
+      if (remaining > 0) {
+        await tx.execute({ sql: "UPDATE positions SET quantity=?,current_price=?,unrealized_pnl=? WHERE position_uid=?",
+          args: [remaining, order.price, (Number(row.unrealized_pnl) || 0) * remaining / beforeQuantity, uid] });
+      } else {
+        await tx.execute({ sql: "DELETE FROM positions WHERE position_uid=?", args: [uid] });
+      }
+    } else {
+      const matching = exchangePositions!.filter(position => position.contract === request.contract &&
+        Number(position.size) !== 0 && getExchangePositionSide(position) === plan.side);
+      if (matching.length > 1 || !near(matching.reduce((size, position) => size + Math.abs(Number(position.size)), 0), remaining))
+        throw new Error("旧路径交易所仓位变化无法仅用本次成交解释");
+      const synced = await syncPositionRecordFromExchange({ dbClient: { execute: query => tx.execute(typeof query === "string" ? query : { sql: query.sql, args: query.args as InValue[] | undefined }) },
+        exchangeClient: client, exchange: env.exchange,
+        exchangePositions, symbol: intent.symbol, fallbackPrice: order.price, fallbackLeverage: plan.leverage, fallbackSide: plan.side });
+      remaining = synced.quantity;
+    }
+    const partialClosePercentage = remaining > 0
+      ? plan.partialClosedPercent + (100 - plan.partialClosedPercent) * Math.min(1, order.quantity / beforeQuantity)
+      : 100;
+    if (remaining > 0) await tx.execute({
+      sql: uid ? "UPDATE positions SET partial_close_percentage=? WHERE position_uid=?"
+        : "UPDATE positions SET partial_close_percentage=? WHERE symbol=? AND side=?",
+      args: uid ? [partialClosePercentage, uid] : [partialClosePercentage, intent.symbol, plan.side],
+    });
+    await tx.execute({
+      sql: "INSERT INTO trades (order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,pnl,fee,timestamp,status) VALUES (?,?,?,?,?,?,'close',?,?,?,?,?,?,?)",
+      args: [order.id, intent.symbol, uid, String(context.position?.time_horizon || "medium_term"),
+        String(context.position?.risk_profile || "medium_term"), plan.side, order.price, order.quantity, plan.leverage, pnl, fee,
+        getChinaTimeISO(), toTradeDbStatus(order.status, true)],
+    });
+    await tx.execute({ sql: "UPDATE quant_order_intents SET status='completed',updated_at=?,last_error=NULL WHERE client_order_id=?",
+      args: [new Date().toISOString(), intent.client_order_id] });
+    await tx.commit();
+    return { remaining, partialClosePercentage, price: order.price, pnl, fee };
+  } finally {
+    tx.close();
+  }
+}

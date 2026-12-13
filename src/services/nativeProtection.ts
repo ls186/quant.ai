@@ -1,0 +1,568 @@
+import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
+import type { Client } from "@libsql/client";
+import type { IExchangeClient } from "./exchangeClient";
+import { getPositionExtremeStopLossPercent, normalizePositionRiskProfile } from "../utils/positionProfiles";
+import { readPositionCycleExitRisk, validateCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
+import { isMidTerm4hTrendPosition } from "../quant/executionContext";
+import { createQuantExitPolicy, readQuantExitPolicy } from "../quant/exitPolicy";
+import { recordQuantProtection } from "../quant/protectionEvidence";
+import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
+import { quantEnvironment } from "../quant/environment";
+import { NativeProtectionError, recordNativeProtectionFailure } from "./nativeProtectionFailure";
+import { PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
+import { createLogger } from "../utils/loggerUtils";
+export { NATIVE_PROTECTION_FAILURE_KEY } from "./nativeProtectionFailure";
+import { alignContractPrice } from "../utils/orderUtils";
+import { validateExchangePositions } from "../utils/positionStateUtils";
+import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { isQuantPosition, settleOwnedPositionChange } from "../quant/fillReconciliation";
+import { pendingQuantOrders, type QuantOrderContext } from "../quant/orderJournal";
+import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
+import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
+import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
+
+const prefix = nativeProtectionPrefix;
+const logger = createLogger({ name: "native-protection", level: "info" });
+let maintenanceTail: Promise<void> = Promise.resolve();
+
+class MissingProtectionReceipt extends Error {}
+
+/** Shared by maintenance and read-only halt recovery; never trust a saved stop price alone. */
+export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
+  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<number> {
+  const globalStop = Number(process.env.EXTREME_STOP_LOSS_PERCENT || -30);
+  if (!Number.isFinite(globalStop) || globalStop >= 0) throw new Error("极端止损参数无效");
+  if (!rows.length && quantEnvironment().exchange === "binance") {
+    // A fill can reach positionRisk while its durable opening intent still owns the accounting.
+    const contract = String(position.contract);
+    const intents = (await pendingQuantOrders(db, contract.replace(/_USDT$/, "")))
+      .filter(intent => intent.action === "open" && intent.status !== "prepared" &&
+        intent.environment === quantEnvironment().id);
+    if (intents.length === 1) {
+      const intent = intents[0];
+      const context: QuantOrderContext = JSON.parse(intent.context_json);
+      const request = JSON.parse(intent.request_json);
+      const size = Math.abs(Number(position.size));
+      const leverage = Number(position.leverage);
+      const entry = Number(position.entryPrice);
+      const signal = context.signal;
+      if (!context.positionAddition && signal?.symbol === intent.symbol && signal.side === side &&
+        context.config?.execution === intent.execution && request.contract === contract && request.reduceOnly !== true &&
+        typeof request.size === "number" && Number.isFinite(request.size) &&
+        request.size * (side === "long" ? 1 : -1) >= size - 1e-8 && size > 0 &&
+        context.leverage === leverage && leverage > 0 && entry > 0) {
+        let policy;
+        try { policy = createQuantExitPolicy(signal, context.config, entry, leverage, context.exitRisk); }
+        catch { policy = createQuantExitPolicy(signal, context.config, signal.entry, leverage, context.exitRisk); }
+        rows = [{ entry_price: entry, leverage, risk_profile: "scalp", opened_strategy: "multi_quant:",
+          intent_note: JSON.stringify({ multiQuant: { exitPolicy: policy } }) }];
+      }
+    }
+    // Also check active position_cycle opening candidates so background protection never places a loose globalStop
+    // before openPositionTool finishes inserting the medium_term/long_term local position row.
+    if (!rows.length) {
+      const symbol = contract.replace(/_USDT$/, "");
+      const hasTable = (await db.execute("PRAGMA table_info(position_cycle_candidates)")).rows.some(r => r.name === "execution_context");
+      if (hasTable) {
+        const candidates = (await db.execute({
+          sql: `SELECT execution_context, execution_environment FROM position_cycle_candidates
+                WHERE status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL AND claim_token<>''
+                  AND execution_context IS NOT NULL AND symbol=?`,
+          args: [symbol],
+        })).rows;
+        const size = Math.abs(Number(position.size));
+        const leverage = Number(position.leverage);
+        const entry = Number(position.entryPrice);
+        const envId = quantEnvironment().id;
+        const matched: Array<{ riskProfile: string; exitRisk?: ReturnType<typeof validateCycleExitRisk> }> = [];
+        for (const candidate of candidates as any[]) {
+          try {
+            const savedEnv = candidate.execution_environment ? JSON.parse(String(candidate.execution_environment)) : null;
+            if (savedEnv?.id && savedEnv.id !== envId) continue;
+            const ctx = JSON.parse(String(candidate.execution_context));
+            const req = ctx?.request;
+            const openPlan = ctx?.openPlan;
+            if (!req || !openPlan || req.contract !== contract || req.reduceOnly === true) continue;
+            if (typeof req.size !== "number" || !Number.isFinite(req.size)) continue;
+            if (req.size * (side === "long" ? 1 : -1) < size - 1e-8 || size <= 0) continue;
+            if (ctx.leverage !== leverage || !(leverage > 0) || !(entry > 0)) continue;
+            const riskProfile = String(openPlan.riskProfile || "");
+            if (!["medium_term", "long_term"].includes(riskProfile)) continue;
+            const exitRisk = openPlan.exitRisk ? validateCycleExitRisk(openPlan.exitRisk, riskProfile) : undefined;
+            matched.push({ riskProfile, exitRisk });
+          } catch {}
+        }
+        if (matched.length === 1) {
+          rows = [{
+            entry_price: entry,
+            leverage,
+            risk_profile: matched[0].riskProfile,
+            opened_strategy: "position_cycle:provisional",
+            provisionalCycleExitRisk: matched[0].exitRisk,
+          }];
+        }
+      }
+    }
+    if (!rows.length) {
+      const resting = await readProvisionalRestingOrderStop(
+        db,
+        contract,
+        side,
+        Number(position.leverage),
+        Math.abs(Number(position.size)),
+        Number(position.entryPrice),
+      );
+      if (resting) {
+        rows = [{
+          entry_price: Number(position.entryPrice),
+          leverage: Number(position.leverage),
+          risk_profile: resting.riskProfile,
+          opened_strategy: "llm_resting_limit:provisional",
+          provisionalCycleExitRisk: resting.exitRisk,
+        }];
+      }
+    }
+  }
+  const levels = await Promise.all(rows.map(async row => {
+    const cycleRisk = row.provisionalCycleExitRisk ?? await readPositionCycleExitRisk(db, row);
+    const roi = Math.max(cycleRisk?.extremeRoiPercent ?? -Infinity,
+      getPositionExtremeStopLossPercent(normalizePositionRiskProfile(row.risk_profile), globalStop));
+    const price = Number(row.entry_price) * (1 + (side === "long" ? 1 : -1) * roi / (100 * Number(row.leverage)));
+    const policy = String(row.opened_strategy || "").startsWith("multi_quant:") ? readQuantExitPolicy(row.intent_note) : undefined;
+    let tightened = policy ? (side === "long" ? Math.max(price, policy.stopPrice) : Math.min(price, policy.stopPrice)) : price;
+    // 4H 中长线趋势仓位（含 TP1 平半后收紧至保本位）：若本地 stop_loss 比灾难保护位更紧且距标记价留有 >=0.3% 安全缓冲，则同步收紧交易所原生止损。
+    if (isMidTerm4hTrendPosition(row.intent_note, row.opened_strategy)) {
+      const localStop = Number(row.stop_loss);
+      const mark = Number(position.markPrice || position.lastPrice || 0);
+      const hasMark = Number.isFinite(mark) && mark > 0;
+      const safeFromMark = !hasMark || (side === "long" ? localStop < mark * 0.997 : localStop > mark * 1.003);
+      if (Number.isFinite(localStop) && localStop > 0 && safeFromMark) {
+        tightened = side === "long" ? Math.max(tightened, localStop) : Math.min(tightened, localStop);
+      }
+    }
+    return tightened;
+  }));
+  if (!levels.length) levels.push(Number(position.entryPrice) * (1 + (side === "long" ? 1 : -1) * globalStop / (100 * Number(position.leverage))));
+  const raw = side === "long" ? Math.min(...levels) : Math.max(...levels);
+  return alignContractPrice(raw, await client.getContractInfo(String(position.contract)), side === "long" ? "up" : "down");
+}
+
+/** 每个交易所聚合方向使用全平灾难保护，逻辑仓的更紧退出由本地监控管理。 */
+export function ensureNativeProtection(db: Client, client: IExchangeClient): Promise<void> {
+  return runNativeProtectionCheck(db,client);
+}
+
+type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number };
+
+/** The opening caller still holds the symbol lock and owns rollback of this confirmed fill. */
+export function ensureOpeningNativeProtection(db: Client, client: IExchangeClient, opening: OpeningProtection) {
+  return runNativeProtectionCheck(db, client, opening);
+}
+
+export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>IExchangeClient),opening?:OpeningProtection):Promise<void>{
+  const task = maintenanceTail.then(async () => {
+    let resolved:IExchangeClient;
+    try{resolved=typeof client==="function"?client():client;}
+    catch(error){throw new NativeProtectionError("client_initialization",undefined,error);}
+    await syncNativeProtection(db,resolved,opening);
+  }).catch(async error => {
+    if (opening && error instanceof ProtectiveStopTriggerCrossedError) throw error;
+    const failure=error instanceof NativeProtectionError?error:new NativeProtectionError("maintenance",undefined,error);
+    await recordNativeProtectionFailure(db,failure);
+    throw failure;
+  });
+  maintenanceTail = task.catch(() => {});
+  return task;
+}
+
+async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection): Promise<void> {
+  if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.cancelProtectiveStop) throw new Error("交易所未实现原生止损完整参数核验");
+  try { await initNativeProtectionJournal(db); }
+  catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
+  const environment = quantEnvironment().id;
+  if (opening && (!environment.startsWith("okx:testnet:") ||
+      ![opening.quantity, opening.stopPrice].every(value => Number.isFinite(value) && value > 0)))
+    throw new Error("验证单提前安装止损缺少可核验的环境、数量或价格");
+  const assertEnvironment = (state: any) => {
+    if (quantEnvironment().id !== environment || (state.environment && state.environment !== environment))
+      throw new Error("原生保护账户或交易环境不一致，保留记录等待核对");
+  };
+  const resolvePending = async (key: string, state: any): Promise<ProtectiveStopDetails | null> => {
+    assertEnvironment(state);
+    if (state.pending.id) {
+      const details = await client.getProtectiveStop!(state.contract, state.pending.id);
+      if (state.pending.operation === "amend") {
+        if (!details) throw new Error("原生止损改单结果待核对，保留原单标识");
+        return details;
+      }
+      if (details || !state.pending.clientOrderId || !client.getProtectiveStopByClientId) return details;
+      // A pending-list endpoint may omit terminal orders; client-ID details can prove the terminal state.
+    }
+    if (!state.pending.clientOrderId || !client.getProtectiveStopByClientId)
+      throw new Error("原生保护提交结果未知，当前交易所不能按客户端标识恢复；保留追踪，禁止重复提交");
+    const details = await client.getProtectiveStopByClientId(state.contract, state.pending.clientOrderId);
+    if (!details) throw new Error("原生保护提交结果未知，保留追踪等待查询，禁止重复提交");
+    if (details.contract !== state.contract || !details.id) throw new Error("恢复保护单合约或编号不一致");
+    assertEnvironment(state);
+    state.pending.id = details.id;
+    await saveNativeProtection(db, key, state, state.pending, "identified");
+    return details;
+  };
+  const cancel = async (contract: string, id: string) => {
+    const read = async () => {
+      const details = await client.getProtectiveStop!(contract, id);
+      if (details === null) throw new MissingProtectionReceipt(`原生保护终态尚不可查询，保留追踪: ${contract}:${id}`);
+      if (!details) throw new Error("原生保护查询结果无效，保留追踪");
+      if (details.id !== id || details.contract !== contract || typeof details.active !== "boolean")
+        throw new Error("原生保护查询归属或状态不一致，保留追踪");
+      assertEnvironment(details);
+      return details;
+    };
+    let details = await read();
+    if (details.active) {
+      await client.cancelProtectiveStop!(contract, id);
+      details = await read();
+      if (details.active) throw new Error(`原生保护撤单尚未确认: ${contract}:${id}`);
+    }
+    await closeNativeProtectionJournal(db, environment, details);
+  };
+  const snapshotStartedAt = Date.now();
+  let positions;
+  try {
+    // An opening/closing order may invalidate a read already in flight. Retry only
+    // this typed race, before any protection writes/cleanup or persistent failure.
+    // Network retries remain owned by the adapter; no exchange write is replayed.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        positions = await client.getPositions(2, { forceRefresh: true });
+        break;
+      } catch (error) {
+        if (!(error instanceof PositionSnapshotInvalidatedError) || attempt >= 2) throw error;
+        logger.info({ retry: attempt + 1 }, "下单使持仓快照失效，重新读取后核验原生止损");
+      }
+    }
+    // Validate the entire snapshot before any write or flat-position cleanup.
+    if (!Array.isArray(positions)) throw new Error("原生止损检查收到无效持仓快照");
+    for (const position of positions) {
+      if (!position || !["number", "string"].includes(typeof position.size) || String(position.size).trim() === "" ||
+          !Number.isFinite(Number(position.size))) throw new Error("原生止损检查收到无效持仓数量");
+      if (typeof position.contract !== "string" || !position.contract.trim()) throw new Error("原生止损检查收到无效持仓合约");
+    }
+  } catch (error) {
+    const failure=new NativeProtectionError("get_positions",undefined,error);
+    // Even a failed position fetch is evidence; it must not disappear between good checks.
+    try {
+      await recordNativeProtectionFailure(db,failure);
+      const locals = await db.execute("SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0 AND opened_strategy LIKE 'multi_quant:%'");
+      for (const row of locals.rows) await recordQuantProtection(db, [row], {
+        contract: `${row.symbol}_USDT`, side: String(row.side), startedAt: snapshotStartedAt, error: failure.message,
+      });
+    } catch (auditError) { throw new AggregateError([error, auditError], `保护快照与失败记录均失败: ${String(error)}; ${String(auditError)}`); }
+    throw failure;
+  }
+  const failures: Array<{ scope: string; error: unknown }> = [];
+  const failed = async (scope: string, error: NativeProtectionError) => {
+    failures.push({ scope, error });
+    // Pause new risk as soon as a failure is known, while continuing coverage elsewhere.
+    try { await recordNativeProtectionFailure(db,error); }
+    catch (haltError) { failures.push({ scope: "account_halt", error: haltError }); }
+  };
+  const activeKeys = new Set<string>();
+  if (opening) {
+    positions = positions.filter(position => position.contract === opening.contract && Number(position.size) !== 0 &&
+      (String(position.positionSide || position.posSide || "").toLowerCase() === "short" || Number(position.size) < 0 ? "short" : "long") === opening.side);
+    if (positions.length !== 1 || Math.abs(Math.abs(Number(positions[0].size)) - opening.quantity) > 1e-8)
+      throw new NativeProtectionError("opening_position", opening.contract, "交易所仓位与本次开仓成交数量或方向不一致");
+  }
+  for (const position of positions) {
+    const size = Number(position.size);
+    if (size === 0) continue;
+    const contract = String(position.contract);
+    const symbol = contract.replace(/_USDT$/, "");
+    const side = String(position.positionSide || position.posSide || "").toLowerCase() === "short" || size < 0 ? "short" : "long";
+    const key = `${prefix}${contract}:${side}`;
+    activeKeys.add(key);
+    const startedAt = snapshotStartedAt;
+    let checkedRows: Array<Record<string, any>> = [];
+    let verifiedStop: { id: string; price: number; details: ProtectiveStopDetails } | undefined;
+    const task = (async () => {
+      const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
+      checkedRows = rows.rows;
+      await assertNativeProtectionPointers(db, environment, { contract, side });
+      if (opening && checkedRows.length) throw new Error("同侧仓位已有本地归属，不能按单笔成交调整全仓止损");
+      const price = opening ? alignContractPrice(opening.stopPrice, await client.getContractInfo(contract), side === "long" ? "up" : "down")
+        : await getRequiredNativeStopPrice(db, client, position, side, rows.rows);
+      const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
+      let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
+      if (state.contract !== contract || state.side !== side) throw new Error("原生保护本地归属冲突");
+      assertEnvironment(state);
+      const save = (intent?: {clientOrderId?: string; id?: string}, status?: "identified" | "verified" | "closed") => {
+        assertEnvironment(state);
+        return saveNativeProtection(db, key, state, intent, status);
+      };
+      const accept = async (details: ProtectiveStopDetails) => {
+        const intent = state.pending;
+        const retiredIds = [...new Set<string>([...(state.retiredIds || []), ...(state.id && state.id !== details.id ? [state.id] : [])])].filter(id => id !== details.id);
+        state = { id: details.id, price: details.triggerPrice, contract, side, environment, retiredIds };
+        await save(intent, "verified");
+        verifiedStop = { id: details.id, price: details.triggerPrice!, details };
+        // Only retire previous coverage after its replacement has passed the full parameter check.
+        for (const id of retiredIds) await cancel(contract, id);
+        if (retiredIds.length) { state.retiredIds = []; await save(); }
+      };
+      const confirmPending = async (details: ProtectiveStopDetails | null) => {
+        if (!details) throw new Error(`原生止损未确认生效: ${contract}:${state.pending.id}`);
+        const frozenAmendmentSatisfied = state.pending.operation !== "amend" ||
+          protectiveStopMatches(details, { contract, side, price: state.pending.price });
+        if (!frozenAmendmentSatisfied || !protectiveStopMatches(details, { contract, side, price })) {
+          if (state.pending.operation === "amend") throw new Error("原生止损改单尚未满足保护要求，保留原单等待核对");
+          await cancel(contract, state.pending.id);
+          const intent = state.pending;
+          delete state.pending; await save(intent, "closed");
+          throw new Error("原生保护返回参数与冻结止损不一致，已撤销不合格候选并保留旧保护");
+        }
+        await accept(details);
+      };
+      if (state.pending) {
+        // A failed lookup keeps the ID durable and cannot create another order on the next cycle.
+        const pending = await resolvePending(key, state);
+        if (pending?.active && state.pending.operation === "amend" &&
+            protectiveStopMatches(pending,{contract,side,price:state.pending.price}) &&
+            !protectiveStopMatches(pending,{contract,side,price})) {
+          // The prior amendment is confirmed. Retain coverage while advancing to the new risk target.
+          const intent=state.pending;
+          state.id=pending.id; state.price=pending.triggerPrice;
+          delete state.pending; await save(intent,"verified");
+        } else {
+          if (!pending || pending.active) { await confirmPending(pending); return; }
+          const intent = state.pending;
+          delete state.pending; await save(intent, "closed");
+        }
+      }
+      const current = state.id ? await client.getProtectiveStop!(contract, state.id) : null;
+      if (protectiveStopMatches(current, { contract, side, price })) { await accept(current!); return; }
+      const adoptOrAmend = async (existing: ProtectiveStopDetails | null) => {
+        if (!existing) return false;
+        if (protectiveStopMatches(existing, { contract, side, price })) { await accept(existing); return true; }
+        const matchesStopShape = existing.active && existing.contract === contract && existing.side === side &&
+          existing.closeAll && existing.reduceOnly && existing.markPrice && existing.stopMarket && Boolean(existing.triggerPrice);
+        if (!matchesStopShape)
+          throw new Error("已有全仓条件单不符合止损保护要求，保留原单并暂停新增风险");
+        if (!client.amendProtectiveStop) {
+          // On exchanges without atomic algo-stop amendment (Binance), safely cancel-and-replace ONLY our own
+          // previously verified tracked stop (state.id === existing.id); unknown external orders remain rejected.
+          if (state.id && existing.id === state.id) {
+            logger.info({ contract, side, oldId: existing.id, oldPrice: existing.triggerPrice, newPrice: price },
+              "交易所不支持原生止损改单，先撤回本系统已追踪旧止损后重建目标止损");
+            await cancel(contract, existing.id);
+            state.id = undefined;
+            state.price = undefined;
+            await save();
+            return false;
+          }
+          throw new Error("已有全仓条件单不符合止损保护要求，保留原单并暂停新增风险");
+        }
+        assertEnvironment(state);
+        state.pending = { clientOrderId: newNativeProtectionId(), id: existing.id, operation: "amend", price, createdAt: Date.now() };
+        await prepareNativeProtection(db, key, state);
+        try { await client.amendProtectiveStop(contract, existing.id, side, price, state.pending.clientOrderId); }
+        catch (error) {
+          if (!(error instanceof ProtectiveStopTriggerCrossedError) || (state.id && state.id !== existing.id)) throw error;
+          const rejected = state.pending;
+          state.id = existing.id; state.price = existing.triggerPrice;
+          delete state.pending;
+          await save(rejected, "closed");
+          throw error;
+        }
+        await confirmPending(await client.getProtectiveStop!(contract, existing.id));
+        return true;
+      };
+      if (client.findProtectiveStop && await adoptOrAmend(await client.findProtectiveStop(contract, side))) return;
+      assertEnvironment(state);
+      state.environment = environment;
+      state.pending = { clientOrderId: newNativeProtectionId(), price, createdAt: Date.now() };
+      await prepareNativeProtection(db, key, state);
+      assertEnvironment(state);
+      let id: string;
+      try { id = await client.placeProtectiveStop!(contract, side, price, state.pending.clientOrderId); }
+      catch (error) {
+        if (!(error instanceof ProtectiveStopAlreadyExistsError) && !(error instanceof ProtectiveStopTriggerCrossedError) &&
+            !(error instanceof ProtectiveStopPositionMissingError)) throw error;
+        // These responses prove no new order was created. Close only the rejected intent.
+        const rejected = state.pending;
+        delete state.pending; await save(rejected, "closed");
+        if (error instanceof ProtectiveStopPositionMissingError) {
+          const verifyFlat = async () => {
+            const fresh = await client.getPositions(2, { forceRefresh: true });
+            validateExchangePositions(fresh);
+            if (fresh.some(row => Number(row.size) !== 0 && (typeof row.contract !== "string" || row.contract === contract))) throw error;
+          };
+          await verifyFlat();
+          const local = await db.execute({ sql: "SELECT 1 FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0 LIMIT 1", args: [symbol, side] });
+          if (local.rows.length) {
+            if (!client.getOpenConditionalOrders) throw error;
+            const orders = await client.getOpenOrders(contract);
+            const conditions = await client.getOpenConditionalOrders(contract);
+            if (!Array.isArray(orders) || orders.length || !Array.isArray(conditions) || conditions.length) throw error;
+            await verifyFlat();
+            // Read local positions and the durable close journal together: accounting may finish between exchange reads.
+            // Only existing full reduce-only closes may account for a remaining local position.
+            const uncovered = await db.execute({
+              sql: `SELECT 1 FROM positions p WHERE p.symbol=? AND p.side=? AND ABS(CAST(p.quantity AS REAL))>0
+                AND NOT EXISTS (
+                  SELECT 1 FROM quant_order_intents q
+                  WHERE q.symbol=p.symbol AND q.environment=? AND q.action='close'
+                    AND q.status IN ('submitted','acknowledged','uncertain','accounting')
+                    AND json_extract(q.context_json,'$.position.position_uid')=p.position_uid
+                    AND json_extract(q.context_json,'$.position.symbol')=p.symbol
+                    AND json_extract(q.context_json,'$.position.side')=p.side
+                    AND json_extract(q.request_json,'$.contract')=?
+                    AND json_type(q.request_json,'$.reduceOnly')='true'
+                    AND json_type(q.request_json,'$.size') IN ('integer','real')
+                    AND CAST(json_extract(q.request_json,'$.size') AS REAL) * ? > 0
+                    AND CAST(json_extract(q.request_json,'$.size') AS REAL) * ? >= ABS(CAST(p.quantity AS REAL)) - 1e-8
+                ) LIMIT 1`,
+              args: [symbol, side, environment, contract, side === "long" ? -1 : 1, side === "long" ? -1 : 1],
+            });
+            if (uncovered.rows.length) {
+              const readLocals = () => db.execute({
+                sql: "SELECT * FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0",
+                args: [symbol, side],
+              });
+              const release = tryAcquireTradeExecution(symbol, false);
+              if (!release) {
+                // Reconciliation already holding the lock may have finished during the fresh read.
+                await verifyFlat();
+                if ((await readLocals()).rows.length) throw error;
+              } else {
+                try {
+                  await verifyFlat();
+                  assertEnvironment(state);
+                  const { rows: locals } = await readLocals();
+                  if (locals.length) {
+                    if (!locals.every(isQuantPosition) || (await pendingQuantOrders(db, symbol)).length ||
+                        (await pendingPositionCycleOrders(db)).some(order => order.symbol === symbol)) throw error;
+                    const actionTable = await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='position_action_intents'");
+                    if (actionTable.rows.length && (await db.execute({
+                      sql: "SELECT 1 FROM position_action_intents WHERE symbol=? AND status IN ('pending','filled','uncertain') LIMIT 1",
+                      args: [symbol],
+                    })).rows.length) throw error;
+                    const settled = await settleOwnedPositionChange({ dbClient: db, exchangeClient: client, locals, exchangeSize: 0 });
+                    if (!settled.settled) throw new Error(settled.reason || error.message);
+                    logger.info({ contract, side }, "已用交易所成交完成全平对账");
+                  }
+                } finally { release(); }
+              }
+            } else {
+              logger.info({ contract, side }, "已确认交易所空仓且无挂单，由原平仓流程继续完成本地记账");
+            }
+          }
+          assertEnvironment(state);
+          checkedRows = [];
+          activeKeys.delete(key);
+          logger.info({ contract, side }, "保护委托明确拒绝，重新核对确认仓位已归零");
+          return;
+        }
+        if (error instanceof ProtectiveStopTriggerCrossedError || !client.findProtectiveStop) throw error;
+        if (await adoptOrAmend(await client.findProtectiveStop(contract, side))) return;
+        throw new Error("OKX 拒绝重复全仓保护单，但原单尚未查明，保留待核对");
+      }
+      state.pending.id = id; await save(state.pending, "identified");
+      await confirmPending(await client.getProtectiveStop!(contract, id));
+    })();
+    try {
+      await task;
+      if (opening && !verifiedStop) throw new Error("验证单尚未取得原生止损生效证据");
+      await recordQuantProtection(db, checkedRows, { contract, side, startedAt, stop: verifiedStop });
+    } catch (error) {
+      if (opening && error instanceof ProtectiveStopTriggerCrossedError) throw error;
+      const failure=new NativeProtectionError("sync_position",contract,error);
+      await failed(`${contract}:${side}`, failure);
+      try { await recordQuantProtection(db, checkedRows, { contract, side, startedAt, error: failure.message }); }
+      catch (auditError) { await failed(`${contract}:${side}:audit`, new NativeProtectionError("protection_audit",contract,auditError)); }
+    }
+  }
+  if (opening) {
+    if (failures.length) throw failures[0].error;
+    return;
+  }
+  const stops = await db.execute({ sql: "SELECT key,value FROM system_config WHERE key LIKE ?", args: [`${prefix}%`] });
+  for (const row of stops.rows) {
+    if (activeKeys.has(String(row.key))) continue;
+    let contract:string|undefined;
+    let stop: any;
+    let cleanupStateText = String(row.value);
+    try {
+      stop = JSON.parse(String(row.value));
+      contract=stop.contract;
+      assertEnvironment(stop);
+      await assertNativeProtectionPointers(db, environment, { contract: stop.contract, side: stop.side });
+      if (!stop.cleanupPending) {
+        stop.cleanupPending = true;
+        await saveNativeProtection(db, String(row.key), stop);
+        cleanupStateText = JSON.stringify(stop);
+      }
+      if (stop.pending) await resolvePending(String(row.key), stop);
+      for (const id of new Set<string>([stop.id, stop.pending?.id, ...(stop.retiredIds || [])].filter(Boolean))) await cancel(stop.contract, id);
+      if (stop.pending) {
+        const intent = stop.pending;
+        delete stop.pending;
+        await saveNativeProtection(db, String(row.key), stop, intent, "closed");
+      }
+      await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [String(row.key)] });
+    } catch (error) {
+      if (error instanceof MissingProtectionReceipt && stop?.cleanupPending && !stop.pending && !stop.retiredIds?.length &&
+          typeof stop.id === "string" && stop.id && contract && ["long", "short"].includes(stop.side) &&
+          row.key === `${prefix}${contract}:${stop.side}` && stop.environment === environment &&
+          environment.startsWith("okx:") && client.getOpenConditionalOrders) {
+        try {
+          const owned = await db.execute({
+            sql: "SELECT environment,contract,side,status FROM native_protection_intents WHERE order_id=?",
+            args: [stop.id],
+          });
+          if (owned.rows.some(item => item.status === "verified") && owned.rows.every(item =>
+            item.environment === environment && item.contract === contract && item.side === stop.side &&
+            (item.status === "verified" || item.status === "closed"))) {
+            const orders = await client.getOpenOrders(contract);
+            const conditional = await client.getOpenConditionalOrders(contract);
+            const fresh = await client.getPositions(2, { forceRefresh: true });
+            validateExchangePositions(fresh);
+            const local = await db.execute({
+              sql: "SELECT 1 FROM positions WHERE symbol=? AND ABS(CAST(quantity AS REAL))>0 LIMIT 1",
+              args: [contract.replace(/_USDT$/, "")],
+            });
+            if (Array.isArray(orders) && !orders.length && Array.isArray(conditional) && !conditional.length &&
+                !fresh.some(item => Number(item.size) !== 0 && (typeof item.contract !== "string" || item.contract === contract)) &&
+                !local.rows.length) {
+              assertEnvironment(stop);
+              if (!stop.cleanupReceiptDeferred) {
+                const change = await db.execute({
+                  sql: "UPDATE system_config SET value=?,updated_at=? WHERE key=? AND value=?",
+                  args: [JSON.stringify({ ...stop, cleanupReceiptDeferred: true }), new Date().toISOString(), String(row.key), cleanupStateText],
+                });
+                if (change.rowsAffected !== 1) throw new Error("保护单清理状态在核对期间变化");
+                logger.info({ contract, side: stop.side }, "合约已归零且无挂单，保留保护单终态追踪");
+              }
+              continue;
+            }
+          }
+        } catch (recheckError) {
+          error = recheckError;
+        }
+      }
+      await failed(String(row.key), new NativeProtectionError("cleanup_stop",contract,error));
+      if (stop?.cleanupReceiptDeferred) {
+        delete stop.cleanupReceiptDeferred;
+        await db.execute({
+          sql: "UPDATE system_config SET value=?,updated_at=? WHERE key=? AND value=?",
+          args: [JSON.stringify(stop), new Date().toISOString(), String(row.key), cleanupStateText],
+        });
+      }
+    }
+  }
+  // Also surface orphaned submissions with neither a position nor an operational pointer.
+  try { await assertNativeProtectionPointers(db, environment); }
+  catch (error) { await failed("journal", new NativeProtectionError("journal",undefined,error)); }
+  if (failures.length) throw new AggregateError(failures.map(item => item.error),
+    `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
+}

@@ -1,0 +1,104 @@
+import type { Client } from "@libsql/client";
+import { createHash } from "node:crypto";
+import { ADVANCED_GROUPS, ADVANCED_SETTINGS, RELOADABLE_ADVANCED_KEYS, advancedEffectNote, validateAdvancedRelations, validateAdvancedValue } from "../config/advancedSettings";
+import { prepareAdvancedReload } from "../utils/advancedSettingsRuntime";
+
+const prefix = "startup:";
+const active = new Map<string, string>();
+const definitions = new Map(ADVANCED_SETTINGS.map(s => [s.key, s]));
+type Reader = Pick<Client, "execute">;
+export class AdvancedSettingsConflict extends Error {}
+async function savedValues(db: Reader) {
+  const result = await db.execute("SELECT key,value FROM system_config WHERE key LIKE 'startup:%' ORDER BY key");
+  return Object.fromEntries(result.rows.filter(r => definitions.has(String(r.key).slice(prefix.length))).map(r => [String(r.key).slice(prefix.length), String(r.value)]));
+}
+function revision(values: Record<string, string>) {
+  return createHash("sha256").update(JSON.stringify(Object.entries(values).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
+}
+function baseline(key: string) { return active.get(key) ?? process.env[key] ?? definitions.get(key)!.defaultValue; }
+function merged(values: Record<string, string>) {
+  return Object.fromEntries(ADVANCED_SETTINGS.map(s => [s.key, values[s.key] ?? baseline(s.key)]));
+}
+
+/** Called before any business module imports. Never writes .env or changes existing records. */
+export async function initializeAdvancedSettings(db: Client) {
+  await db.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
+  const saved = await savedValues(db);
+  const legacyRows = await db.execute("SELECT key,value FROM system_config WHERE key LIKE 'runtime:%'");
+  const legacy = Object.fromEntries(legacyRows.rows.filter(r => definitions.has(String(r.key).slice(8))).map(r => [String(r.key).slice(8), String(r.value)]));
+  // Existing runtime values keep their database precedence. Freeze the resolved startup
+  // value for both environment readers and runtime getters (some numeric getters ignore env).
+  const configured = Object.fromEntries(ADVANCED_SETTINGS.filter(s => process.env[s.key] !== undefined).map(s => [s.key, process.env[s.key]!]));
+  const resolved = { ...configured, ...legacy, ...saved };
+  // Validate the complete staged set before touching environment or overrides.
+  for (const [key, value] of Object.entries(saved)) validateAdvancedValue(definitions.get(key)!, value);
+  if (Object.keys(saved).length) validateAdvancedRelations(merged(resolved));
+  for (const [key, value] of Object.entries(resolved)) {
+    // An inherited numeric value must be absent: Number("") would silently become zero.
+    if (value === "") delete process.env[key];
+    else process.env[key] = value;
+  }
+  const { setRuntimeConfigOverrides } = await import("../utils/runtimeConfig");
+  setRuntimeConfigOverrides(resolved);
+  for (const s of ADVANCED_SETTINGS) active.set(s.key, process.env[s.key] ?? s.defaultValue);
+}
+
+export async function readAdvancedSettings(db: Reader) {
+  const saved = await savedValues(db);
+  return {
+    groups: ADVANCED_GROUPS, revision: revision(saved),
+    settings: ADVANCED_SETTINGS.map(s => ({ ...s, effect: RELOADABLE_ADVANCED_KEYS.has(s.key) ? "reload" : "restart", effectNote: advancedEffectNote(s),
+      value: saved[s.key] ?? baseline(s.key), activeValue: baseline(s.key),
+      pendingRestart: saved[s.key] !== undefined && saved[s.key] !== baseline(s.key),
+      source: saved[s.key] !== undefined ? "database" : process.env[s.key] !== undefined ? "environment" : "default",
+    })),
+  };
+}
+
+export async function reloadAdvancedSettings(db: Reader, expected: string, group: string) {
+  const { setRuntimeConfigOverrides } = await import("../utils/runtimeConfig");
+  const saved = await savedValues(db);
+  if (expected !== revision(saved)) throw new AdvancedSettingsConflict("配置已变化，请刷新显示后重载");
+  if (!ADVANCED_GROUPS[group]) throw new Error("未知配置组");
+  const updates = Object.fromEntries(Object.entries(saved).filter(([key, value]) => RELOADABLE_ADVANCED_KEYS.has(key) && definitions.get(key)!.group === group && value !== baseline(key)));
+  for (const [key, value] of Object.entries(updates)) validateAdvancedValue(definitions.get(key)!, value);
+  // Validate against what is actually active, not unrelated staged restart-only values.
+  validateAdvancedRelations(merged(updates));
+  const commit = await prepareAdvancedReload(updates);
+  if (expected !== revision(await savedValues(db))) throw new AdvancedSettingsConflict("准备重载期间配置已变化，请刷新后重试");
+  validateAdvancedRelations(merged(updates));
+  for (const [key, value] of Object.entries(updates)) {
+    if (value === "") delete process.env[key]; else process.env[key] = value;
+  }
+  setRuntimeConfigOverrides(updates);
+  // Prepared lifecycle updates are synchronous: readers cannot observe half-applied values.
+  commit();
+  for (const [key, value] of Object.entries(updates)) active.set(key, value);
+  return readAdvancedSettings(db);
+}
+
+/** Atomically persist only edited fields. Runtime mutation requires explicit reload or restart. */
+export async function saveAdvancedSettings(db: Client, body: unknown) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("配置请求格式无效");
+  const { updates, revision: expected } = body as { updates?: unknown; revision?: unknown };
+  if (!updates || typeof updates !== "object" || Array.isArray(updates) || !Object.keys(updates).length) throw new Error("没有待保存的配置");
+  const validated: Record<string, string> = {};
+  for (const [key, value] of Object.entries(updates)) {
+    const setting = definitions.get(key);
+    if (!setting) throw new Error(`不允许修改配置：${key}`);
+    validated[key] = validateAdvancedValue(setting, value);
+  }
+  const tx = await db.transaction("write");
+  try {
+    const saved = await savedValues(tx);
+    if (expected !== revision(saved)) throw new AdvancedSettingsConflict("配置已被其他页面修改，请重新加载后再保存");
+    validateAdvancedRelations(merged({ ...saved, ...validated }));
+    await tx.batch(Object.entries(validated).map(([key, value]) => ({
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+      args: [prefix + key, value, new Date().toISOString()],
+    })));
+    await tx.commit();
+  } catch (error) { await tx.rollback(); throw error; }
+  finally { tx.close(); }
+  return readAdvancedSettings(db);
+}

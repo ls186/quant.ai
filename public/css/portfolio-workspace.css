@@ -1,0 +1,1172 @@
+/* ==========================================================================
+   Quant.AI Mobile Single-Row Topbar & Portfolio/Trading Terminal Upgrade
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. STRICT SINGLE-ROW TOPBAR ON MOBILE & TABLET (<= 768px)
+   -------------------------------------------------------------------------- */
+@media (max-width: 768px) {
+  body {
+    --topbar-height: 54px;
+    --main-tabs-height: 52px;
+  }
+
+  .top-bar {
+    height: var(--topbar-height);
+    min-height: var(--topbar-height);
+    padding: 0 12px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .top-bar .logo-area {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 7px;
+    white-space: nowrap;
+  }
+
+  .top-bar .logo-img {
+    width: 24px !important;
+    height: 24px !important;
+    flex: 0 0 24px;
+  }
+
+  .top-bar .logo-text {
+    font-size: 15px;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .top-bar .system-status {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  /* Trim redundant clock & verbose text on mobile to guarantee single row */
+  .top-bar #lastUpdate,
+  .top-bar .system-heartbeat #sync-health-label {
+    display: none;
+  }
+
+  .top-bar .system-heartbeat {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    flex: 0 0 auto;
+  }
+
+  .top-bar .system-heartbeat .status-dot {
+    width: 8px;
+    height: 8px;
+    margin: 0;
+  }
+
+  .top-bar #google-bound-label {
+    font-size: 11px;
+    line-height: 1;
+    padding: 4px 6px;
+    border: 1px solid rgba(10, 255, 96, 0.32);
+    background: rgba(10, 255, 96, 0.08);
+    color: #8ee8b5;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .top-bar #google-bind-btn {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 8px;
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .top-bar #login-btn {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 11px;
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+}
+
+@media (max-width: 375px) {
+  .top-bar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .top-bar .logo-text {
+    font-size: 14px;
+  }
+  .top-bar #google-bound-label {
+    font-size: 10px;
+    padding: 3px 5px;
+  }
+  .top-bar #google-bind-btn,
+  .top-bar #login-btn {
+    padding: 0 8px;
+    font-size: 11px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   2. PORTFOLIO / TRADING TERMINAL UPGRADE (#tab-portfolio)
+   -------------------------------------------------------------------------- */
+#tab-portfolio {
+  --pf-line: rgba(159, 194, 215, 0.16);
+  --pf-line-strong: rgba(0, 243, 255, 0.28);
+  --pf-surface-card: rgba(12, 22, 38, 0.72);
+  --pf-surface-subtle: rgba(159, 194, 215, 0.04);
+  --pf-muted: #93aab8;
+  font-family: var(--font-cn-sans), sans-serif;
+}
+
+#tab-portfolio .portfolio-layout {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+#tab-portfolio .panel-title {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+  margin: 0;
+}
+
+#tab-portfolio .cyber-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 0;
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 12px;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+#tab-portfolio .cyber-btn:not(.btn-danger, .ops-btn-warning, .btn-muted, .is-active):hover:not(:disabled) {
+  background: rgba(0, 243, 255, 0.1);
+  color: var(--neon-cyan);
+}
+
+#tab-portfolio .cyber-input {
+  min-height: 36px;
+  margin: 0;
+  border-radius: 0;
+  background: var(--surface-input, #0b1520);
+  border-color: rgba(159, 194, 215, 0.28);
+  color: var(--text-main);
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 13px;
+}
+
+#tab-portfolio .cyber-input:focus {
+  border-color: var(--neon-cyan);
+}
+
+/* --- Top Summary Command Strip --- */
+#tab-portfolio .portfolio-summary {
+  padding: 18px 20px 16px;
+}
+
+#tab-portfolio .portfolio-summary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-subtitle {
+  font-size: 12px;
+  color: var(--pf-muted);
+}
+
+#tab-portfolio .portfolio-secondary-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+#tab-portfolio .portfolio-secondary-tools .cyber-btn {
+  min-width: auto;
+  padding: 6px 14px;
+  white-space: nowrap;
+}
+
+/* Primary 4 KPI cards */
+#tab-portfolio .portfolio-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+#tab-portfolio .portfolio-kpi-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--pf-surface-card);
+  border: 1px solid var(--pf-line);
+  border-top: 2px solid rgba(0, 243, 255, 0.35);
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-kpi-card.is-pnl {
+  border-top-color: rgba(10, 255, 96, 0.45);
+}
+
+#tab-portfolio .portfolio-kpi-card .stat-label {
+  font-size: 12px;
+  color: var(--pf-muted);
+  letter-spacing: 0.02em;
+}
+
+#tab-portfolio .portfolio-kpi-card .stat-val {
+  font-family: var(--font-mono);
+  font-size: clamp(18px, 1.8vw, 24px);
+  font-weight: 600;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+/* Secondary Health / Audit Status Strip */
+#tab-portfolio .portfolio-health-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin-top: 12px;
+  padding: 9px 12px;
+  background: var(--pf-surface-subtle);
+  border: 1px solid var(--pf-line);
+  font-size: 12px;
+}
+
+#tab-portfolio .portfolio-health-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-health-item .stat-label {
+  color: var(--pf-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+#tab-portfolio .portfolio-health-item .stat-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+#tab-portfolio .portfolio-health-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--pf-line);
+}
+
+/* --- Main Grid: Positions Top, Trades (1.55fr) + Reconciliation (0.85fr) --- */
+#tab-portfolio .portfolio-main-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.85fr);
+  grid-template-areas:
+    "positions positions"
+    "trades reconciliation";
+  gap: 18px;
+  align-items: start;
+}
+
+/* --- Positions Panel --- */
+#tab-portfolio .portfolio-positions-section {
+  padding: 18px 20px;
+}
+
+#tab-portfolio .portfolio-positions-section .panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-positions-hint {
+  font-size: 12px;
+  color: var(--pf-muted);
+}
+
+#tab-portfolio .portfolio-positions-table {
+  border-collapse: collapse;
+}
+
+#tab-portfolio .portfolio-positions-table th {
+  background: rgba(159, 194, 215, 0.05);
+  color: var(--pf-muted);
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 10px 10px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-positions-table td {
+  padding: 11px 10px;
+  border-bottom: 1px solid var(--pf-line);
+  font-size: 13px;
+}
+
+#tab-portfolio .portfolio-positions-table tbody tr:not(.portfolio-empty-row):hover {
+  background: rgba(0, 243, 255, 0.04);
+}
+
+#tab-portfolio .portfolio-positions-table th:nth-child(1),
+#tab-portfolio .portfolio-positions-table td:nth-child(1) { width: 19%; }
+#tab-portfolio .portfolio-positions-table th:nth-child(2),
+#tab-portfolio .portfolio-positions-table td:nth-child(2) { width: 12%; }
+#tab-portfolio .portfolio-positions-table th:nth-child(3),
+#tab-portfolio .portfolio-positions-table td:nth-child(3) { width: 20%; }
+#tab-portfolio .portfolio-positions-table th:nth-child(4),
+#tab-portfolio .portfolio-positions-table td:nth-child(4) { width: 18%; }
+#tab-portfolio .portfolio-positions-table th:nth-child(5),
+#tab-portfolio .portfolio-positions-table td:nth-child(5) { width: 11%; }
+#tab-portfolio .portfolio-positions-table th:nth-child(6),
+#tab-portfolio .portfolio-positions-table td:nth-child(6) { width: 20%; }
+
+#tab-portfolio .portfolio-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 14px 16px;
+  background: var(--pf-surface-subtle);
+  border: 1px dashed var(--pf-line);
+  text-align: left;
+}
+
+#tab-portfolio .portfolio-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+#tab-portfolio .portfolio-empty-copy strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+
+#tab-portfolio .portfolio-empty-copy span {
+  font-size: 12px;
+  color: var(--pf-muted);
+}
+
+/* --- Trades & K-Line Terminal Panel --- */
+#tab-portfolio .portfolio-trades-section {
+  padding: 18px 20px;
+}
+
+#tab-portfolio .portfolio-trades-section .panel-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-trades-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#tab-portfolio #tradesCount {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 2px 8px;
+  border: 1px solid var(--pf-line);
+  background: var(--pf-surface-subtle);
+  color: var(--pf-muted);
+}
+
+#tab-portfolio .trade-chart-panel {
+  border: 1px solid var(--pf-line);
+  background: rgba(6, 12, 22, 0.85);
+  padding: 12px;
+  margin-bottom: 16px;
+}
+
+#tab-portfolio .trade-tools-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+#tab-portfolio .trade-tools-chart-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 auto;
+}
+
+#tab-portfolio .trade-tools-row .cyber-input.trade-chart-input {
+  width: 120px;
+  flex: 0 0 120px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+#tab-portfolio .trade-tools-row .cyber-input.trade-chart-select {
+  width: 78px;
+  flex: 0 0 78px;
+  font-family: var(--font-mono);
+}
+
+#tab-portfolio .trade-tf-pills {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--pf-line);
+  background: rgba(11, 21, 32, 0.9);
+}
+
+#tab-portfolio .trade-tf-pill {
+  border: 0;
+  border-right: 1px solid var(--pf-line);
+  background: transparent;
+  color: var(--pf-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 0 9px;
+  min-height: 34px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+#tab-portfolio .trade-tf-pill:last-child {
+  border-right: 0;
+}
+
+#tab-portfolio .trade-tf-pill:hover {
+  color: var(--text-main);
+  background: rgba(0, 243, 255, 0.06);
+}
+
+#tab-portfolio .trade-tf-pill.is-active {
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.14);
+  font-weight: 600;
+}
+
+#tab-portfolio .trade-marker-toggle-btn.is-off {
+  opacity: 0.65;
+  border-style: dashed;
+}
+
+#tab-portfolio .trade-marker-layer.is-hidden {
+  display: none !important;
+}
+
+#tab-portfolio .trade-tools-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+#tab-portfolio .trade-chart-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--pf-muted);
+  white-space: nowrap;
+}
+
+#tab-portfolio .trade-chart-canvas-wrap {
+  height: clamp(340px, 44vh, 460px);
+  border: 1px solid rgba(159, 194, 215, 0.12);
+  background: #060b14;
+}
+
+/* --- Trade Table Toolbar & Table --- */
+#tab-portfolio .trade-table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--pf-line);
+  margin-bottom: 6px;
+}
+
+#tab-portfolio .trade-table-toolbar-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+#tab-portfolio .trade-table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#tab-portfolio .portfolio-trades-table th {
+  background: rgba(159, 194, 215, 0.05);
+  color: var(--pf-muted);
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-trades-table td {
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--pf-line);
+  font-size: 12.5px;
+}
+
+#tab-portfolio .portfolio-trades-table tbody tr:not(.portfolio-empty-row):hover {
+  background: rgba(0, 243, 255, 0.05);
+}
+
+#tab-portfolio .portfolio-trades-table tbody tr.trade-row-active {
+  background: rgba(0, 243, 255, 0.11);
+  box-shadow: inset 2px 0 0 var(--neon-cyan);
+}
+
+/* --- Reconciliation Panel --- */
+#tab-portfolio .portfolio-reconciliation-section {
+  padding: 18px 20px;
+}
+
+#tab-portfolio .portfolio-reconciliation-section .panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-reconciliation-section .reconciliation-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+#tab-portfolio .portfolio-reconciliation-section .reconciliation-metric {
+  border: 1px solid var(--pf-line);
+  background: var(--pf-surface-card);
+  padding: 9px 11px;
+  min-height: 0;
+}
+
+#tab-portfolio .portfolio-reconciliation-section .reconciliation-metric .stat-label {
+  font-size: 11.5px;
+  color: var(--pf-muted);
+}
+
+#tab-portfolio .portfolio-reconciliation-section .reconciliation-metric .stat-val {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+#tab-portfolio .portfolio-reconciliation-section .startup-check-details {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--pf-line);
+  background: var(--pf-surface-subtle);
+  font-size: 12px;
+  color: var(--pf-muted);
+  line-height: 1.5;
+}
+
+/* --------------------------------------------------------------------------
+   3. RESPONSIVE PORTFOLIO LAYOUT (TABLET & MOBILE)
+   -------------------------------------------------------------------------- */
+@media (max-width: 1200px) {
+  #tab-portfolio .portfolio-main-grid {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "positions"
+      "trades"
+      "reconciliation";
+  }
+  #tab-portfolio .portfolio-reconciliation-section .reconciliation-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  }
+  #tab-portfolio .portfolio-reconciliation-section #reconciliation-refresh {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 768px) {
+  #tab-portfolio .hud-panel {
+    padding: 14px;
+  }
+
+  #tab-portfolio .portfolio-layout,
+  #tab-portfolio .portfolio-main-grid {
+    gap: 12px;
+  }
+
+  #tab-portfolio .portfolio-summary-header {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+    gap: 8px;
+  }
+
+  #tab-portfolio .portfolio-title-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  #tab-portfolio .portfolio-subtitle,
+  #tab-portfolio .portfolio-positions-hint {
+    display: none;
+  }
+
+  #tab-portfolio .portfolio-secondary-tools {
+    width: auto;
+    display: inline-flex !important;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    flex: 0 0 auto;
+    gap: 6px;
+    margin-left: auto;
+  }
+
+  #tab-portfolio .portfolio-secondary-tools .cyber-btn {
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+    width: auto;
+    white-space: nowrap;
+  }
+
+  /* Compact 2x2 KPI cards on mobile */
+  #tab-portfolio .portfolio-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  #tab-portfolio .portfolio-kpi-card {
+    padding: 10px 11px;
+    gap: 4px;
+  }
+
+  #tab-portfolio .portfolio-kpi-card .stat-val {
+    font-size: 17px;
+  }
+
+  #tab-portfolio .portfolio-health-strip {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 8px 10px;
+    margin-top: 10px;
+  }
+
+  #tab-portfolio .portfolio-health-divider {
+    display: none;
+  }
+
+  /* Compact single-row chart controls on mobile: [Symbol] [TF] [Refresh] */
+  #tab-portfolio .trade-tf-pills {
+    display: none;
+  }
+
+  #tab-portfolio .trade-tools-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  #tab-portfolio .trade-tools-chart-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 62px;
+    gap: 6px;
+    width: 100%;
+  }
+
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-input,
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-select {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+    padding: 0 8px;
+  }
+
+  #tab-portfolio .trade-tools-chart-group #trade-chart-refresh {
+    grid-column: auto;
+    min-height: 40px;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+
+  #tab-portfolio .trade-tools-status {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
+  #tab-portfolio .trade-chart-canvas-wrap {
+    height: 300px;
+  }
+
+  /* Compact trade table filter + pager */
+  #tab-portfolio .trade-table-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  #tab-portfolio .trade-table-filter {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  #tab-portfolio .trade-tools-filter-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    flex: 1 1 auto;
+  }
+
+  #tab-portfolio .trade-table-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  #tab-portfolio .trade-pager {
+    width: auto;
+    flex: 1 1 auto;
+  }
+
+  /* Compact 2x2 reconciliation summary on mobile */
+  #tab-portfolio .portfolio-reconciliation-section .reconciliation-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  #tab-portfolio .portfolio-reconciliation-section #reconciliation-refresh {
+    grid-column: 1 / -1;
+    min-height: 42px;
+  }
+
+  /* Mobile Position Cards: clean terminal layout (override desktop column widths & legacy grid-row) */
+  #tab-portfolio .portfolio-positions-table th:nth-child(n),
+  #tab-portfolio .portfolio-positions-table td:nth-child(n) {
+    width: auto;
+    max-width: none;
+    text-align: left;
+    grid-column: auto;
+    grid-row: auto;
+    padding: 0;
+    border-bottom: 0;
+    overflow: visible;
+    white-space: normal;
+  }
+
+  #tab-portfolio .portfolio-positions-table tr:not(.portfolio-empty-row) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+    padding: 12px;
+    background: var(--pf-surface-card);
+    border: 1px solid var(--pf-line);
+    border-left: 3px solid var(--neon-cyan);
+  }
+
+  #tab-portfolio .portfolio-positions-table td.portfolio-symbol-cell {
+    grid-column: 1 / -1;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--pf-line);
+  }
+
+  #tab-portfolio .portfolio-positions-table td.portfolio-symbol-cell::before {
+    display: none;
+  }
+
+  #tab-portfolio .portfolio-positions-table tr.portfolio-empty-row {
+    display: block;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  #tab-portfolio .portfolio-positions-table tr.portfolio-empty-row td {
+    display: block;
+    width: 100%;
+    padding: 0;
+  }
+
+  #tab-portfolio .portfolio-positions-table tr.portfolio-empty-row td::before {
+    display: none;
+  }
+
+  #tab-portfolio .portfolio-empty-state {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  #tab-portfolio .portfolio-empty-state .cyber-btn {
+    width: 100%;
+    min-height: 40px;
+  }
+
+  #tab-portfolio .portfolio-positions-table td.portfolio-action-cell {
+    grid-column: 1 / -1;
+    padding-top: 8px;
+    border-top: 1px dashed var(--pf-line);
+    justify-content: flex-end;
+  }
+
+  #tab-portfolio .portfolio-positions-table td.portfolio-action-cell::before {
+    display: none;
+  }
+
+  #tab-portfolio .portfolio-positions-table .portfolio-action-group {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1.2fr 1fr 1fr;
+    gap: 6px;
+  }
+
+  #tab-portfolio .portfolio-positions-table .portfolio-action-group .cyber-btn {
+    width: 100%;
+    min-height: 40px;
+    padding: 0 8px;
+  }
+}
+/* Shared header */
+.top-bar .system-status { align-items: center; gap: 10px; }
+.top-bar .system-heartbeat { gap: 6px; }
+.top-bar .system-heartbeat .status-dot { margin: 0; width: 6px; height: 6px; box-shadow: none; }
+.top-bar .system-heartbeat[data-health="idle"] .status-dot { background: transparent; border: 1px solid var(--text-dim); }
+.top-bar .system-heartbeat #sync-health-label { display: inline; }
+.top-bar #lastUpdate { color: var(--text-dim); font: 12px var(--font-mono); font-variant-numeric: tabular-nums; }
+.top-bar #lastUpdate:empty, .top-bar [hidden] { display: none !important; }
+.top-account { border-left: 1px solid rgba(159,194,215,.25); padding-left: 12px; }
+.top-bar .top-account .cyber-btn { min-height: 38px; }
+#account-menu[popover] { position: fixed; inset: var(--topbar-height) 16px auto auto; margin: 0; padding: 12px; border: 1px solid var(--text-dim); color: var(--text-main); background: var(--bg-panel-solid); }
+#account-menu:popover-open { display: grid; gap: 10px; }
+#tab-portfolio [hidden] { display: none !important; }
+#tab-portfolio .portfolio-main-grid { grid-template-columns: minmax(310px, 3fr) minmax(0, 7fr); grid-template-areas: "positions trades" "ledger ledger" "reconciliation reconciliation"; }
+#tab-portfolio .portfolio-ledger { grid-area: ledger; min-width: 0; }
+#tab-portfolio .portfolio-kpi-card { border: 0; border-left: 1px solid var(--pf-line); background: transparent; padding: 4px 12px; }
+#tab-portfolio .portfolio-health-strip { border: 0; padding-block: 4px; }
+#tab-portfolio .portfolio-health-item.cyber-btn { align-items: center; flex-direction: row; gap: 8px; }
+#tab-portfolio .trade-chart-panel { border: 0; background: transparent; padding: 0; margin: 0; }
+#tab-portfolio .trade-chart-canvas-wrap { height: clamp(345px, 48vh, 530px); }
+#tab-portfolio .trade-chart-meta { white-space: normal; font-variant-numeric: tabular-nums; }
+#tab-portfolio .trade-tools-status { min-height: 18px; width: 100%; }
+#tab-portfolio .chart-view-actions { display: flex; gap: 6px; }
+#tab-portfolio #trade-marker-toggle[aria-pressed="true"] { color: var(--neon-cyan); }
+#tab-portfolio .trade-marker { font: 12px var(--font-mono); padding: 0; border: 0; background: transparent; }
+#tab-portfolio .trade-marker-tooltip { overflow: auto; max-height: 70%; }
+#tab-portfolio .portfolio-reconciliation-section { scroll-margin-top: calc(var(--topbar-height) + var(--main-tabs-height) + 12px); }
+#tab-portfolio .position-switch { display: none; }
+#position-selection { font: 12px var(--font-mono); color: var(--text-dim); }
+#tab-portfolio .portfolio-positions-table .is-selected { background: rgba(0,243,255,.07); }
+#tab-portfolio .portfolio-trades-section { scroll-margin-top: calc(var(--topbar-height) + var(--main-tabs-height) + 12px); }
+@media (min-width: 769px) {
+  #tab-portfolio .portfolio-positions-table, #tab-portfolio .portfolio-positions-table tbody { display: block; width: 100%; min-width: 0; }
+  #tab-portfolio .portfolio-positions-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #tab-portfolio .portfolio-positions-table tr[data-pos-key] { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); align-items: center; padding: 10px 0; border-bottom: 1px solid var(--pf-line); gap: 8px; }
+  #tab-portfolio .portfolio-positions-table tr td:nth-child(n) { width: auto; text-align: left; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  #tab-portfolio .portfolio-positions-table .portfolio-symbol-cell { grid-column: span 2; }
+  #tab-portfolio .portfolio-positions-table .portfolio-action-cell { grid-column: 1 / -1; }
+  #tab-portfolio .portfolio-positions-table .portfolio-action-group { display: flex; justify-content: flex-start; gap: 6px; }
+  #tab-portfolio .portfolio-positions-table .portfolio-dual-cell::before, #tab-portfolio .portfolio-positions-table [data-label="收益率"]::before { content: attr(data-label); display: block; color: var(--text-dim); font-size: 11px; }
+  #tab-portfolio .portfolio-summary { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; }
+  #tab-portfolio .portfolio-summary-header { grid-column: 1 / -1; margin: 0; padding-bottom: 8px; }
+}
+@media (max-width: 768px) {
+  .top-bar .top-account .cyber-btn, #tab-portfolio .cyber-btn { min-height: 44px; }
+  #tab-portfolio .portfolio-main-grid { grid-template-columns: minmax(0,1fr); grid-template-areas: "positions" "trades" "ledger" "reconciliation"; }
+  #tab-portfolio .position-switch { display: inline-flex; }
+  #tab-portfolio .no-positions .position-switch,
+  #tab-portfolio .portfolio-positions-section:has(#position-switch[aria-expanded="false"]):not(.no-positions) #position-list { display: none; }
+  #tab-portfolio .portfolio-positions-section .panel-header { flex-wrap: wrap; }
+  #tab-portfolio .portfolio-trades-section { padding: 12px; }
+  #tab-portfolio .trade-chart-canvas-wrap { height: clamp(275px, 38vh, 380px); }
+  #tab-portfolio .trade-tools-filter-group { grid-template-columns: minmax(0,1fr) auto auto; }
+  #tab-portfolio .trade-tools-row .cyber-input { min-height: 44px; }
+}
+@media (max-width: 768px) {
+  #tab-portfolio .trade-tools-status { min-height: 36px; align-items: flex-start; }
+  #tab-portfolio .trade-chart-meta { line-height: 18px; }
+  #tab-portfolio .portfolio-trades-table .show-detail .hide-mobile { display: flex; }
+}
+#tab-portfolio .no-positions #position-order { display: none; }
+#tab-portfolio #position-order { min-height: 38px; font-size: 12px; }
+#tab-portfolio .portfolio-positions-table tr[data-pos-key] { cursor: pointer; }
+#tab-portfolio .trade-detail-toggle { display: none; }
+@media (max-width: 768px) {
+  #tab-portfolio #position-order { min-height: 44px; }
+  #tab-portfolio .trade-detail-toggle::before { content: '▾'; }
+  #tab-portfolio .trade-detail-toggle[aria-expanded="true"]::before { content: '▴'; }
+  #tab-portfolio .trade-detail-toggle { display: inline-flex; min-width: 44px; margin-left: 6px; }
+  #tab-portfolio .portfolio-health-strip { flex-direction: row; align-items: center; justify-content: space-between; }
+}
+#tab-portfolio .trade-other-period { display: inline-flex; align-items: center; position: relative; margin: 0; }
+#tab-portfolio .trade-other-period > span { display: none; }
+#tab-portfolio #position-order { width: auto; margin-bottom: 6px; }
+#tab-portfolio .portfolio-positions-status:empty { display: none; }
+@media (min-width: 769px) {
+  #tab-portfolio .trade-other-period > span { display: inline-flex; align-items: center; padding: 0 9px; min-height: 38px; font-size: 12px; border: 1px solid var(--pf-line); }
+  #tab-portfolio .trade-other-period:focus-within { outline: 1px solid var(--neon-cyan); }
+  #tab-portfolio .trade-tools-row .trade-other-period select { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+  #tab-portfolio .trade-tools-row #trade-chart-indicator { width: auto; min-width: 132px; max-width: 168px; flex: 0 0 auto; min-height: 38px; margin: 0; padding: 0 10px; font-size: 12px; }
+  #tab-portfolio .trade-tools-status { width: auto; margin: 0; }
+  #tab-portfolio .trade-tools-row { position: relative; }
+  #tab-portfolio .trade-tools-status:has(.candle-detail) { position: absolute; right: 0; top: calc(100% + 10px); z-index: 4; background: var(--bg-panel-solid); pointer-events: none; }
+}
+@media (max-width: 768px) {
+  #tab-portfolio .portfolio-positions-section:has(#position-switch[aria-expanded="false"]) .panel-header { padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
+  #tab-portfolio .trade-tools-row .trade-other-period select { width: 100%; }
+  #tab-portfolio .trade-tools-chart-group #trade-chart-indicator { grid-column: 1 / -1; width: 100%; min-width: 0; margin: 0; }
+  #tab-portfolio .trade-tools-status { min-height: 36px; }
+}
+
+/* --- Live Open Orders Sub-Section inside Positions Panel --- */
+#tab-portfolio .portfolio-open-orders-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-open-orders-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+#tab-portfolio .portfolio-open-orders-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-open-orders-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+  letter-spacing: 0.03em;
+}
+
+#tab-portfolio .portfolio-open-orders-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  border: 1px solid var(--pf-line);
+  background: var(--pf-surface-subtle);
+}
+
+#tab-portfolio .portfolio-open-orders-count.has-orders {
+  border-color: var(--pf-line-strong);
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.08);
+}
+
+#tab-portfolio .portfolio-open-orders-status {
+  font-size: 11px;
+  color: var(--neon-yellow);
+  font-family: var(--font-cn-sans), sans-serif;
+}
+
+#tab-portfolio .portfolio-open-orders-status:empty {
+  display: none;
+}
+
+#tab-portfolio .portfolio-open-orders-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#tab-portfolio .portfolio-open-orders-empty {
+  font-size: 12px;
+  color: var(--pf-muted);
+  padding: 8px 10px;
+  border: 1px dashed var(--pf-line);
+  background: var(--pf-surface-subtle);
+}
+
+#tab-portfolio .portfolio-open-order-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--pf-line);
+  border-left: 2px solid var(--neon-cyan);
+  background: var(--pf-surface-card);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+#tab-portfolio .portfolio-open-order-row.is-sell {
+  border-left-color: var(--neon-yellow);
+}
+
+#tab-portfolio .portfolio-open-order-row.is-reduce {
+  border-left-color: var(--neon-green);
+}
+
+#tab-portfolio .portfolio-open-order-row:hover,
+#tab-portfolio .portfolio-open-order-row.is-selected {
+  border-color: var(--pf-line-strong);
+  background: rgba(0, 243, 255, 0.06);
+}
+
+#tab-portfolio .portfolio-open-order-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#tab-portfolio .portfolio-open-order-ident {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-open-order-symbol {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+#tab-portfolio .portfolio-open-order-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--pf-line);
+  color: var(--text-main);
+  background: rgba(159, 194, 215, 0.08);
+  white-space: nowrap;
+}
+
+#tab-portfolio .portfolio-open-order-badge.is-buy {
+  border-color: rgba(10, 255, 96, 0.35);
+  color: var(--neon-green);
+  background: rgba(10, 255, 96, 0.08);
+}
+
+#tab-portfolio .portfolio-open-order-badge.is-sell {
+  border-color: rgba(255, 190, 85, 0.42);
+  color: var(--neon-yellow);
+  background: rgba(255, 190, 85, 0.08);
+}
+
+#tab-portfolio .portfolio-open-order-badge.is-maker {
+  border-color: var(--pf-line-strong);
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.08);
+}
+
+#tab-portfolio .portfolio-open-order-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--pf-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#tab-portfolio .portfolio-open-order-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+#tab-portfolio .portfolio-open-order-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+#tab-portfolio .portfolio-open-order-metric .stat-label {
+  font-size: 11px;
+  color: var(--pf-muted);
+}
+
+#tab-portfolio .portfolio-open-order-metric .stat-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}

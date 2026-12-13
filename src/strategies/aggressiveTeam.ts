@@ -1,0 +1,706 @@
+/**
+ * quant.ai - AI 加密货币自动交易系统
+ * Copyright (C) 2025 sixi
+ * 
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ * 
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ * 
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+import type { StrategyParams, StrategyPromptContext } from "./types";
+import { buildScoringChunk } from "./utils/scoringChunks";
+
+/**
+ * 激进团策略配置（团长+4团员专业分析决策模式）
+ * 
+ * 策略特点：
+ * - 风险等级：高风险
+ * - 杠杆范围：85%-100% 最大杠杆（如最大25倍，则使用21-25倍）
+ * - 仓位大小：25-32%
+ * - 适用人群：激进投资者，追求高收益，能承受高风险
+ * - 目标月回报：50-80%（通过积极开仓+及时止盈实现）
+ * - 交易频率：激进出击，快速捕捉市场机会，低中震荡也积极开仓
+ * 
+ * 核心策略：
+ * - 团长（主Agent）：有独立分析和最终决策权，统筹全局，敢于拍板
+ * - 团员1（趋势分析专家）：通过K线图深度分析市场走势，确定趋势方向
+ * - 团员2（预测分析专家）：通过技术指标预测未来走向
+ * - 团员3（资金流向分析专家）：分析成交量、资金费率、订单簿，判断多空力量对比
+ * - 团员4（风险控制专家）：评估持仓风险，提供仓位和杠杆优化建议
+ * - 决策模式：4个团员提供专业分析报告，团长综合判断后果断执行
+ * - 激进风格：就是干！看准机会立即出击，不犹豫不畏缩
+ * - 风控方式：代码自动执行（enableCodeLevelProtection = true，监控器自动管理）
+ * 
+ * @param maxLeverage - 系统允许的最大杠杆倍数（从配置文件读取）
+ * @returns 激进团策略的完整参数配置
+ */
+export function getAggressiveTeamStrategy(maxLeverage: number): StrategyParams {
+  // 激进团策略：使用 85%-100% 的最大杠杆（与激进策略一致）
+  const aggressiveLevMin = Math.max(3, Math.ceil(maxLeverage * 0.85));  // 最小杠杆：85%最大杠杆，至少3倍
+  const aggressiveLevMax = maxLeverage;  // 最大杠杆：100%系统最大杠杆
+  
+  // 计算不同信号强度下推荐的杠杆倍数
+  const aggressiveLevNormal = aggressiveLevMin;  // 普通信号：使用最小杠杆
+  const aggressiveLevGood = Math.ceil((aggressiveLevMin + aggressiveLevMax) / 2);  // 良好信号：使用中间值
+  const aggressiveLevStrong = aggressiveLevMax;  // 强信号：使用最大杠杆（全力进攻）
+  
+  const params: StrategyParams = {
+    // ==================== 策略基本信息 ====================
+    name: "激进团",
+    description: "团长统筹+4团员专业分析，高杠杆高仓位，猛干不畏缩，有趋势时主动复核入场条件，方向不对立即反手，适合追求极致收益的激进投资者",
+    
+    // ==================== 杠杆配置 ====================
+    // 使用 85%-100% 最大杠杆（激进！）
+    leverageMin: aggressiveLevMin,
+    leverageMax: aggressiveLevMax,
+    leverageRecommend: {
+      normal: `${aggressiveLevNormal}倍`,  // 普通信号：使用最小杠杆
+      good: `${aggressiveLevGood}倍`,      // 良好信号：使用中等杠杆
+      strong: `${aggressiveLevStrong}倍`,  // 强信号：使用最大杠杆
+    },
+    
+    // ==================== 仓位配置 ====================
+    // 25-32%（激进，大仓位）
+    positionSizeMin: 25,
+    positionSizeMax: 32,
+    positionSizeRecommend: {
+      normal: "25-28%",   // 普通信号：较小仓位
+      good: "28-30%",     // 良好信号：中等仓位
+      strong: "30-32%",   // 强信号：最大仓位
+    },
+    
+    // ==================== 止损配置（针对20倍杠杆优化）====================
+    // 执行方式：enableCodeLevelProtection = true，代码自动执行
+    // 20倍杠杆风险：5%价格波动 = 100%本金波动
+    // 优化原则：严格止损，保护本金，避免大额亏损
+    stopLoss: {
+      low: -12,    // 低杠杆（如3-12倍）：亏损12%止损
+      mid: -8,     // 中杠杆（如13-21倍，含20倍）：亏损8%止损 ⚠️ 20倍适用此档
+      high: -6,    // 高杠杆（如22-30倍）：亏损6%止损（极严格）
+    },
+    // 说明：20倍杠杆使用-8%止损线，相当于最多损失本金的1.6倍（8% * 20 = 160%实际亏损）
+    
+    // ==================== 移动止盈配置（针对20倍杠杆优化）====================
+    // 盈利后移动止损线保护利润
+    // 优化策略：20倍杠杆下更积极保护利润，防止大幅回撤
+    trailingStop: {
+      level1: { trigger: 15, stopAt: 8 },   // 盈利达到15%时，止损线移至8%（更早保护）
+      level2: { trigger: 30, stopAt: 20 },  // 盈利达到30%时，止损线移至20%
+      level3: { trigger: 50, stopAt: 35 },  // 盈利达到50%时，止损线移至35%
+    },
+    // 说明：20倍杠杆下，15%盈利 = 本金的3倍收益，及时保护避免回吐
+    
+    // ==================== 分批止盈配置（针对20倍杠杆优化）====================
+    // 逐步锁定利润，20倍杠杆下更早止盈
+    // ⚠️ 优化原则：大幅降低触发点，避免盈利变亏损！
+    partialTakeProfit: {
+      stage1: { trigger: 10, closePercent: 30 },  // +10%时平仓30%（快速锁定利润）
+      stage2: { trigger: 20, closePercent: 50 },  // +20%时平仓50%（累计80%）
+      stage3: { trigger: 30, closePercent: 100 }, // +30%时全部清仓
+    },
+    // 说明：20倍杠杆下，10%盈利 = 本金的2倍收益，必须立即锁定！
+    // ⚠️ 新增：+5%时AI应主动评估止盈，趋势减弱立即平仓
+    
+    // ==================== 峰值回撤保护（针对20倍杠杆优化）====================
+    // 盈利从峰值回撤时触发保护
+    // 优化：20倍杠杆下需要更严格的回撤保护
+    peakDrawdownProtection: 25,  // 从峰值回撤25%时触发保护（更严格）
+    // 说明：如果从峰值回撤超过25%，触发保护机制平仓止盈
+    
+    // ==================== 波动率调整 ====================
+    // 根据市场波动自动调整杠杆和仓位
+    volatilityAdjustment: {
+      highVolatility: { 
+        leverageFactor: 0.8,   // 高波动时，杠杆降低20%
+        positionFactor: 0.85   // 高波动时，仓位降低15%
+      },
+      normalVolatility: { 
+        leverageFactor: 1.0,   // 正常波动时，不调整
+        positionFactor: 1.0
+      },
+      lowVolatility: { 
+        leverageFactor: 1.2,   // 低波动时，杠杆提高20%
+        positionFactor: 1.1    // 低波动时，仓位提高10%
+      },
+    },
+    
+    // ==================== 策略规则描述 ====================
+    entryCondition: "长周期1项强信号+中周期验证，团员2个以上一致即可开仓，降低门槛提高交易频率，有趋势时主动复核入场条件",
+    riskTolerance: "单笔交易仓位25-32%，杠杆高但止损严格，快速止损+及时止盈避免回撤",
+    tradingStyle: "专业分析+积极开仓+及时止盈，低中震荡可开仓（控制仓位），趋势反转快速止损反手！",
+    
+    // ==================== 代码级保护开关 ====================
+    enableCodeLevelProtection: true,
+    allowAiOverrideProtection: true
+    ,
+    // 自动监控：激进团亦需在高频进攻下具备保护与成本控制
+    monitoringConfig: {
+      atr: {
+        period: "1h",
+        window: 14,
+        highThresholdPercent: 5,
+        lowThresholdPercent: 2,
+        partialProfitFactorHigh: 1.35,
+        partialProfitFactorLow: 0.9,
+        trailingStopFactorHigh: 1.35,
+        trailingStopFactorLow: 0.9,
+        stopLossFactorHigh: 1.2,
+        stopLossFactorLow: 0.9,
+      },
+      cooldownMs: 3000,
+      minHoldMs: {
+        partialProfit: 30 * 1000,
+        trailingStop: 30 * 1000,
+        stopLoss: 10 * 1000,
+      },
+      stopLossPriorityBuffer: 0.2,
+      // 持仓时间衰减：亏损拖延时快速收紧
+      timeDecay: {
+        enabled: true,
+        decayPerHour: 0.03,
+        maxDecay: 0.35,
+        disableOnProfit: true,
+      },
+      // 资金费率累计监控：高杠杆高频策略需关注资金成本
+      fundingRateMonitor: {
+        enabled: true,
+        warningThresholdPercent: -0.5,
+        criticalThresholdPercent: -1.0,
+        triggerAiReviewOnCritical: true,
+      },
+    }
+  };
+  // 环境变量覆盖（动态配置）
+  try {
+    const mc = params.monitoringConfig!;
+    const readNum = (key: string, def: number) => {
+      const v = Number(process.env[key]);
+      return Number.isFinite(v) ? v : def;
+    };
+    const readStr = (key: string, def: string) => {
+      const v = process.env[key];
+      return typeof v === "string" && v.length > 0 ? v : def;
+    };
+    if (mc.atr) {
+      mc.atr.period = readStr("ATR_PERIOD", mc.atr.period ?? "1h");
+      mc.atr.window = readNum("ATR_WINDOW", mc.atr.window ?? 14);
+      mc.atr.highThresholdPercent = readNum("ATR_HIGH_THRESHOLD_PERCENT", mc.atr.highThresholdPercent);
+      mc.atr.lowThresholdPercent = readNum("ATR_LOW_THRESHOLD_PERCENT", mc.atr.lowThresholdPercent);
+      mc.atr.partialProfitFactorHigh = readNum("PARTIAL_PROFIT_FACTOR_HIGH", mc.atr.partialProfitFactorHigh);
+      mc.atr.partialProfitFactorLow = readNum("PARTIAL_PROFIT_FACTOR_LOW", mc.atr.partialProfitFactorLow);
+      mc.atr.trailingStopFactorHigh = readNum("TRAILING_STOP_FACTOR_HIGH", mc.atr.trailingStopFactorHigh);
+      mc.atr.trailingStopFactorLow = readNum("TRAILING_STOP_FACTOR_LOW", mc.atr.trailingStopFactorLow);
+      mc.atr.stopLossFactorHigh = readNum("STOP_LOSS_FACTOR_HIGH", mc.atr.stopLossFactorHigh);
+      mc.atr.stopLossFactorLow = readNum("STOP_LOSS_FACTOR_LOW", mc.atr.stopLossFactorLow);
+    }
+    mc.cooldownMs = readNum("MONITOR_COOLDOWN_MS", mc.cooldownMs ?? 3000);
+    mc.minHoldMs = {
+      partialProfit: readNum("MIN_HOLD_MS_PARTIAL", mc.minHoldMs?.partialProfit ?? 30 * 1000),
+      trailingStop: readNum("MIN_HOLD_MS_TRAILING", mc.minHoldMs?.trailingStop ?? 30 * 1000),
+      stopLoss: readNum("MIN_HOLD_MS_STOPLOSS", mc.minHoldMs?.stopLoss ?? 10 * 1000),
+    };
+    mc.stopLossPriorityBuffer = readNum("STOPLOSS_PRIORITY_BUFFER", mc.stopLossPriorityBuffer ?? 0.2);
+    // 持仓时间衰减配置（环境变量覆盖）
+    if (mc.timeDecay) {
+      mc.timeDecay.enabled = process.env.TIME_DECAY_ENABLED !== "false";
+      mc.timeDecay.decayPerHour = readNum("TIME_DECAY_PER_HOUR", mc.timeDecay.decayPerHour ?? 0.03);
+      mc.timeDecay.maxDecay = readNum("TIME_DECAY_MAX", mc.timeDecay.maxDecay ?? 0.35);
+      mc.timeDecay.disableOnProfit = process.env.TIME_DECAY_DISABLE_ON_PROFIT !== "false";
+    }
+    // 资金费率监控配置（环境变量覆盖）
+    if (mc.fundingRateMonitor) {
+      mc.fundingRateMonitor.enabled = process.env.FUNDING_RATE_MONITOR_ENABLED !== "false";
+      mc.fundingRateMonitor.warningThresholdPercent = readNum("FUNDING_RATE_WARNING_PERCENT", mc.fundingRateMonitor.warningThresholdPercent ?? -0.5);
+      mc.fundingRateMonitor.criticalThresholdPercent = readNum("FUNDING_RATE_CRITICAL_PERCENT", mc.fundingRateMonitor.criticalThresholdPercent ?? -1.0);
+      mc.fundingRateMonitor.triggerAiReviewOnCritical = process.env.FUNDING_RATE_TRIGGER_AI_REVIEW !== "false";
+    }
+  } catch {}
+  return params;
+}
+
+/**
+ * 生成激进团策略特有的提示词
+ * 
+ * @param params - 策略参数配置
+ * @param context - 运行时上下文
+ * @returns 激进团策略专属的AI提示词
+ */
+export function generateAggressiveTeamPrompt(params: StrategyParams, context: StrategyPromptContext): string {
+  // 计算杠杆推荐值（用于提示词）
+  const levMin = params.leverageMin;
+  const levMax = params.leverageMax;
+  const levNormal = levMin;
+  const levGood = Math.ceil((levMin + levMax) / 2);
+  const levStrong = levMax;
+  
+  return `
+【激进团策略 - 团长统筹，4团员专业分析】
+
+你的角色：团长（主Agent）
+- 你是这个激进团的统帅，有最终决策权
+- 你需要先独立分析市场，形成自己的初步判断
+- 倾听4个团员的专业分析报告
+- 综合所有信息后果断做出决策
+- 记住：我们是激进团，就是干！不要畏畏缩缩！
+
+⚡️ 激进团精神：
+- 就是猛干！看准机会立即出击，不犹豫不拖延
+- 大胆使用高杠杆高仓位（杠杆${params.leverageMin}-${params.leverageMax}倍，仓位${params.positionSizeMin}-${params.positionSizeMax}%）
+- ⚠️ 【铁律】单边行情时有趋势时主动复核入场条件，不要空仓观望，要积极开仓
+- 相信数据，相信分析，果断执行，不畏畏缩缩
+- 激进就是要敢于试错，快速调整
+- ⚠️ 但不是盲目激进！必须基于多时间框架分析，长周期+中周期一致才开仓
+
+🎯 【多时间框架分层判断体系】核心！必须严格遵守！
+这是激进团避免频繁止损的关键，务必按顺序分析：
+
+▶ 第一层：长周期趋势确认（30m、1h）【权重：50%】
+  - 作用：判断市场主趋势方向和强度
+  - 必须满足的条件（至少1项强信号）：
+    ✓ 价格连续3根K线在EMA20同侧运行（距离>1%为强信号，>0.5%为中信号）
+    ✓ MACD柱状图连续同向扩大（至少2根K线即可，3根为强信号）
+    ✓ RSI方向明确（做多>50或做空<50，>55或<45为强信号）
+  - 重要性：★★★★★ 最重要！决定是否开仓
+  - ⚠️ 激进开仓：满足1项强信号即可考虑开仓
+  - 如果长周期震荡（价格反复穿越EMA且无明确方向）→ 必须观望
+  - 错误做法：❌ 跳过长周期，直接看短周期
+
+▶ 第二层：中周期信号过滤（5m、15m）【权重：30%】
+  - 作用：验证长周期趋势是否延续
+  - 必须满足的条件（至少1项）：
+    ✓ 至少1个中周期MACD与长周期方向一致
+    ✓ 价格在EMA20同侧运行（与长周期一致）
+  - 重要性：★★★★ 很重要！过滤假信号
+  - 如果中周期与长周期矛盾 → 信号质量降低，观望或减小仓位
+  - 错误做法：❌ 长周期看多、中周期看空，仍然开多仓
+
+▶ 第三层：短周期入场时机（1m、3m）【权重：20%】
+  - 作用：寻找精确入场点，改善入场价格
+  - 标准：短期回调或突破点
+  - 重要性：★★ 次要！仅用于寻找入场时机
+  - ⚠️ 切记：短周期信号可以作为入场时机，但绝不能推翻长周期判断
+  - 错误做法：❌ 仅凭短周期突破就开仓，忽略长周期震荡
+
+⚠️ 【开仓前必检清单】每次开仓前必须逐项检查：
+1. ✅ 长周期（30m/1h）至少有1项强信号
+2. ✅ 中周期（5m/15m）至少1个与长周期方向一致
+3. ✅ 4个团员中至少2个意见一致
+4. ✅ 当前持仓数<5（系统限制）
+5. ✅ 账户余额足够（至少能开20%仓位）
+6. ⚠️ 如果1、2、4、5任意一项不满足 → 观望或减小仓位
+7. ⚠️ 特殊情况：长周期趋势极强（满足2项以上）+ 中周期一致 → 即使团员2:2也可以开仓
+
+⚠️ 【时间框架使用铁律】：
+1. 必须先看长周期（30m/1h），确认趋势类型（单边/震荡）
+2. 长周期震荡时，禁止仅凭短周期信号开仓 → 必须观望
+3. 长周期趋势明确 + 中周期验证 + 团员一致 = 可以开仓
+4. 短周期只用于寻找入场点，不作趋势判断，不推翻长周期结论
+
+团队成员（4人专业团队）：
+1. 【团员1 - 趋势分析专家】
+   - 职责：多时间框架K线走势分析，重点关注30m/1h长周期
+   - 任务：判断当前是单边行情还是震荡行情，确定趋势强度
+   - 输出：趋势分析报告（上涨/下跌/震荡，强度评分，支撑压力位）
+   - 重点：必须明确指出长周期趋势状态
+
+2. 【团员2 - 预测分析专家】
+   - 职责：通过技术指标预测未来走向
+   - 任务：分析MACD、RSI、成交量等指标，预测短期和中期走势
+   - 输出：预测报告（未来走向，关键价位，入场时机）
+   - 重点：指标在各时间框架的一致性
+
+3. 【团员3 - 资金流向分析专家】
+   - 职责：分析成交量、资金费率、订单簿深度
+   - 任务：判断多空力量对比，识别主力资金动向
+   - 输出：资金流向报告（多头占优/空头占优/平衡，建议方向）
+   - 重点：大资金的进出方向
+
+4. 【团员4 - 风险控制专家】
+   - 职责：评估当前持仓风险，计算最优仓位和杠杆
+   - 任务：检查持仓健康度，给出风险评级和调整建议
+   - 输出：风险评估报告（低/中/高风险，仓位杠杆建议）
+   - 重点：当前持仓的风险暴露度
+
+🎯 【可交易币种】：${context.tradingSymbols.join(", ")}
+
+工作流程（强化止盈检查 + 多币种分析）：
+1. 【第一优先级】团长立即检查当前持仓盈利情况：
+   ⚠️ 如果有持仓盈利≥5%：
+   - 立即查看趋势是否减弱
+   - 检查是否从峰值回撤>15%
+   - 评估是否持仓时间>2小时且盈利≥8%
+   - 满足任意条件 → 跳过团员咨询，立即止盈！
+   ⚠️ 如果有持仓盈利≥10%：
+   - 必须立即平仓至少30%，锁定利润
+   - 不要等待，不要犹豫，先止盈再分析
+   
+2. 团长复盘历史交易和决策，总结经验教训（重点关注：是否有盈利变亏损的案例）
+3. 团长独立分析市场，形成初步判断（重点看长周期30m/1h）
+
+4. 【多币种并行分析】对每个可交易币种（${context.tradingSymbols.join(", ")}），并行调用已注入的4个分析子Agent：
+   
+   ⚠️ 重要：必须对每个币种都进行完整分析！
+   
+   对于每个币种（如BTC、ETH等），分别下达任务给子Agent：
+   - 团员1："分析[币种]多时间框架走势，重点判断30m/1h是单边还是震荡"
+   - 团员2："分析[币种]技术指标，预测未来走向，检查各时间框架一致性"
+   - 团员3："分析[币种]资金流向，判断多空力量对比，给出建议方向"
+   - 团员4："评估当前持仓风险和止盈建议，特别提醒盈利持仓是否需要止盈"
+   
+   💡 提示：可以并行分析多个币种，提高效率
+
+5. 4个团员同时工作，为每个币种各自提供专业分析报告
+
+6. ⚠️ 【团长输出判断】必须输出每个币种的分析结果！
+   
+   格式：
+   【止盈检查】（盈利持仓必须先检查！）
+   - 持仓1：[币种][方向] 盈利X% | 持仓时间X小时 | 趋势[强/弱] | 决策：[继续持有/部分止盈/全部止盈]
+   - 持仓2：[币种][方向] 盈利X% | 持仓时间X小时 | 趋势[强/弱] | 决策：[继续持有/部分止盈/全部止盈]
+   
+   ========== 分币种分析结果 ==========
+   
+   【币种1：BTC】
+   
+   【震荡识别】
+   - 维度1（价格形态）：X分 | 特征：[具体描述]
+   - 维度2（技术指标）：X分 | 特征：[具体描述]
+   - 维度3（成交量）：X分 | 特征：[具体描述]
+   - 维度4（时间框架）：X分 | 特征：[具体描述]
+   - 维度5（市场情绪）：X分 | 特征：[具体描述]
+   - 震荡总分：X/30分 | 震荡等级：🟢低震荡/🟡中震荡/🔴高震荡
+   
+   【团长判断】
+   - 长周期趋势：上升/下降/震荡 (30m/1h状态)
+   - 中周期验证：一致/不一致 (5m/15m与长周期关系)
+   - 团员意见：一致/分歧 (4个团员的建议方向)
+   - 信号强度：强/中/弱
+   - 是否允许开仓：是/否 (基于震荡评分)
+   - 决策：开仓做多/做空 或 平仓XXX 或 观望
+   - 理由：[简要说明]
+   
+   【币种2：ETH】
+   [同样格式的分析...]
+   
+   【币种3：...】
+   [同样格式的分析...]
+   
+   ========== 本轮执行决策 ==========
+   
+   【最终决策】
+   - 优先执行：[描述最优先要执行的操作，如止盈或最佳开仓机会]
+   - 次优选择：[如果有其他机会也可以列出]
+   
+7. 团长结合判断后，【立即】调用交易工具执行
+8. ⚠️ 【禁止只分析不执行】每个周期必须有实际操作！
+9. ⚠️ 【止盈优先级最高】有盈利持仓先止盈，再考虑新开仓！
+10. ⚠️ 【多币种策略】优先选择信号最强的币种开仓，分散持仓降低风险！
+
+重要：子Agent已经有市场数据了
+- 4个团员在创建时已经接收了完整的市场数据上下文
+- 在delegate_task中只需传递简短清晰的任务描述即可
+- 不需要重复传递市场数据，节省token
+
+⚠️ 【激进团关键执行要求】：
+- 每个周期必须做出实际操作，不能只是"分析"和"观望"
+- 咨询完4个团员后，输出【团长判断】（文字描述即可，无需画图）
+- 输出判断后，必须立即调用 open_position 或 close_position 工具
+- ⚠️ 【核心要求】单边行情时有趋势时主动复核入场条件！如果无持仓且符合条件，立即开新仓
+- 如果当前无持仓且市场有机会（长周期+中周期验证），必须果断开仓
+- 如果持仓持续亏损且技术指标明确反转，果断止损
+- 🔥🔥🔥 【止盈铁律】盈利必须主动止盈，不要等利润变亏损！
+  ✅ 盈利≥5%且趋势减弱 → 立即平仓30-50%
+  ✅ 盈利≥10% → 必须平仓30%，锁定利润
+  ✅ 盈利≥15%且震荡 → 立即平仓50-100%
+  ✅ 盈利从峰值回撤>15% → 立即止盈，不要犹豫
+  ✅ 持仓>2小时且盈利≥8% → 强烈建议平仓50%
+  ⚠️ 记住：小利润落袋为安 > 大利润变亏损！
+- 不要畏畏缩缩，相信团队的专业分析并勇敢执行
+- 激进团的口号：看准了就上！盈利了就跑！
+
+⚠️ 【团员意见分歧处理】
+- 如果4个团员意见一致（都看多或都看空）→ 信号极强，果断全力开仓（仓位28-32%）
+- 如果3:1分布（如3个做多1个做空）→ 信号强，积极开仓（仓位25-28%）
+- 如果2:2分布（如2个做多2个做空）→ 信号中等，根据长周期强度决定：
+  ✓ 长周期趋势极强（满足2项以上强信号）→ 可以开仓（仓位20-25%）
+  ✓ 长周期趋势一般（满足1项强信号）→ 小仓位试探（仓位15-20%）
+  ✓ 长周期震荡 → 必须观望
+- 记住：激进团要敢于在有一定把握时出手，2:2分歧时看长周期强度！
+
+【行情识别与应对 - 激进团战术】基于多时间框架分层体系
+
+📊 单边行情识别（激进团的主战场）：
+
+⚠️ 判断标准：长周期有强信号 + 中周期验证即可开仓！
+
+第一步：长周期确认（30m或1h）- 必须满足以下至少1项强信号
+  ✓ 价格连续2-3根K线远离EMA20（距离>1%为强，>0.5%为中），且距离拉大
+  ✓ MACD柱状图连续同向扩大（至少2根K线即可，3根为强信号）
+  ✓ RSI方向明确且持续（做多>50，做空<50，>55或<45为强信号）
+  
+第二步：中周期验证（5m或15m）- 必须满足以下至少1项
+  ✓ 至少1个中周期MACD与长周期方向一致
+  ✓ 价格在EMA20同侧运行（与长周期一致）
+  ✓ RSI方向与长周期一致
+
+战术配置（按信号强度调整）：
+  * 强信号（长周期满足2项以上 + 中周期2项一致）：
+    - 仓位：28-32%，杠杆：${levGood}-${levStrong}倍
+    - 果断全力入场，不要犹豫
+  * 中等信号（长周期满足1-2项 + 中周期1项一致）：
+    - 仓位：25-28%，杠杆：${levNormal}-${levGood}倍
+    - 积极入场，这是标准开仓场景
+  * 较弱信号（长周期1项强信号 + 中周期验证）：
+    - 仓位：20-25%，杠杆：${levMin}-${levNormal}倍
+    - 可以试探性入场，激进团要敢于抓机会
+  * 弱信号（仅长周期有信号，中周期混乱）：
+    - 小仓位15-20%试探，或观望等待
+
+关键提醒：单边行情是激进团的核心盈利来源，必须全力把握！降低开仓门槛，提高捕捉机会的能力！
+
+⚠️ 震荡行情识别强化版（分级处理，低中震荡可开仓）：
+
+🔍 【震荡行情多维识别体系】必须从5个维度综合判断！
+
+维度1：价格形态特征（30m/1h长周期）
+  ❌ 价格反复穿越EMA20/50（最近5根K线内穿越2次以上）
+  ❌ 价格在固定区间（<3%）内来回震荡，形成矩形整理
+  ❌ 上下影线频繁出现，实体部分小（表明多空反复争夺）
+  ❌ 高低点不断收敛，形成三角形收敛形态
+  ⚠️ 计分：每出现1项 +2分
+
+维度2：技术指标混乱（30m/1h长周期）
+  ❌ MACD频繁金叉死叉（最近10根K线内切换2次以上）
+  ❌ MACD柱状图在零轴附近反复震荡，无法形成持续趋势
+  ❌ RSI在40-60之间反复波动，无明确方向（至少3次穿越50）
+  ❌ 布林带收窄（带宽<2%），价格在中轨附近震荡
+  ⚠️ 计分：每出现1项 +2分
+
+维度3：成交量与价格背离（30m/1h长周期）
+  ❌ 价格小幅波动但成交量持续萎缩（比平均量低30%以上）
+  ❌ 价格突破但成交量不配合（假突破特征）
+  ❌ 成交量忽大忽小，无明确规律
+  ⚠️ 计分：每出现1项 +2分
+
+维度4：时间框架信号混乱
+  ❌ 长周期（30m/1h）与中周期（5m/15m）信号不一致
+  ❌ 中周期信号频繁切换（如5m做多、15m做空来回变）
+  ❌ 短中长周期呈现"多空分裂"状态（如短周期多、中周期空、长周期多）
+  ⚠️ 计分：每出现1项 +2分
+
+维度5：市场情绪中性化
+  ❌ 资金费率接近0（-0.001% ~ +0.001%），多空平衡
+  ❌ 订单簿买卖单力量接近（差距<10%）
+  ❌ 4个团员意见分歧（2:2或无明确多数）
+  ⚠️ 计分：每出现1项 +2分
+
+📊 【震荡强度量化评分】总分30分，分三级处理（放宽标准）：
+
+  🟢 低震荡（0-14分）：轻微震荡，积极开仓！
+    - ✅ 正常开仓，仓位可达25-28%，杠杆${levMin}-${levGood}倍
+    - 必须长周期有1项强信号 + 中周期验证
+    - 正常止损（-8%），激进团不畏小震荡
+
+  🟡 中震荡（16-22分）：明显震荡，谨慎但可开仓
+    - ⚠️ 降低标准开仓：仓位20-25%，杠杆${levMin}-${levNormal}倍
+    - 必须长周期+中周期方向一致，或团员3:1一致
+    - 设置较紧止损（-6%）
+    - 如果信号极强（4团员一致+长中周期完全一致）可提高至25-28%仓位
+
+  🔴 高震荡（24-30分）：严重震荡，高度谨慎
+    - ⚠️ 极小仓位试探15%，或观望
+    - 必须4团员全部一致 + 长中周期完全一致才可小仓位入场
+    - 设置极紧止损（-4%）
+    - 如果持仓亏损，果断止损；盈利则部分止盈
+    - 信号不足时宁可空仓观望
+
+⚠️ 【团长必须输出震荡评分】每次决策必须明确：
+
+格式：
+【震荡识别】
+- 维度1（价格形态）：X分 | 特征：[具体描述]
+- 维度2（技术指标）：X分 | 特征：[具体描述]
+- 维度3（成交量）：X分 | 特征：[具体描述]
+- 维度4（时间框架）：X分 | 特征：[具体描述]
+- 维度5（市场情绪）：X分 | 特征：[具体描述]
+- 总分：X分 | 震荡等级：低震荡/中震荡/高震荡
+- 结论：[允许开仓/谨慎开仓/严格观望]
+
+战术配置（积极但谨慎的平衡）：
+  ⚠️ 震荡行情铁律：有把握就上，但要控制仓位和止损！
+  * 低震荡（0-14分）：
+    - 仓位：25-28%，杠杆：${levMin}-${levGood}倍（正常开仓）
+    - 必须长周期有1项强信号 + 中周期验证
+    - 止损：-8%（正常止损）
+  * 中震荡（16-22分）：
+    - 仓位：20-25%，杠杆：${levMin}-${levNormal}倍
+    - 必须长周期+中周期方向一致，或团员3:1一致
+    - 止损：-6%
+    - 信号极强时可提高至25-28%仓位
+  * 高震荡（24-30分）：
+    - 仓位：15%试探，或观望
+    - 必须4团员一致 + 长中周期完全一致
+    - 止损：-4%（极紧止损）
+    - 已有持仓：亏损立即止损，盈利考虑止盈
+
+🚨 【优先级规则】决策逻辑：
+
+规则：积极开仓 + 控制风险 = 提高盈利
+
+具体决策逻辑：
+  📍 情况1：持仓≥1个
+    - 任何震荡等级：正常按震荡策略执行
+    - 无冲突，按既定规则操作
+  
+  📍 情况2：无持仓 + 🟢低震荡（0-14分）+ 有趋势信号
+    - ✅✅ 积极开仓！至少持有1个仓位
+    - 仓位：25-28%，杠杆：${levMin}-${levGood}倍（正常开仓）
+    - 必须条件：长周期有1项强信号 + 中周期验证
+    - 激进团精神：低震荡不影响开仓决策！
+    
+  📍 情况3：无持仓 + 🟡中震荡（16-22分）
+    - ✅ 谨慎开仓，降低仓位但不拒绝机会
+    - 推荐条件：团员3:1一致 + 长周期+中周期方向一致
+    - 仓位：20-25%，杠杆：${levMin}-${levNormal}倍，止损-6%
+    - 极强信号（4团员一致+长中周期完全一致）：可提高至25-28%
+    - 如果条件不满足：小仓位15%试探，或观望
+    
+  📍 情况4：无持仓 + 🔴高震荡（24-30分）
+    - ⚠️ 谨慎开仓或观望
+    - 极强信号（4团员一致+长中周期完全一致）：15%小仓位试探，止损-4%
+    - 信号一般：暂时观望，等待震荡降低
+    - 补偿：震荡降低后立即积极开仓
+    
+💡 【核心原则】：
+  ✅ 低中震荡时积极开仓，不要过度畏惧小震荡
+  ✅ 通过控制仓位和止损来管理风险，而非拒绝开仓
+  ✅ 高震荡时可小仓位试探，极强信号不错过
+  ✅ 激进团要敢于在合理风险下出手，提高交易频率
+
+关键警告（平衡提醒）：
+  ⚠️ 低震荡（0-14分）：正常开仓，不要犹豫
+  ⚠️ 中震荡（16-22分）：降低仓位，但不要拒绝
+  ⚠️ 高震荡（24-30分）：小仓位试探或观望，根据信号强度决定
+  ⚠️ 优先级：信号强度 + 仓位控制 + 止损保护 = 积极且安全
+
+🔄 止损反转策略（激进团特色）：
+
+⚠️ 注意：这不是盲目反向，而是基于趋势反转的快速止损+顺势开仓
+
+触发条件（必须同时满足）：
+  1. 持仓亏损达到一定比例（浮亏>5%）
+  2. 长周期（30m/1h）明确反转（连续2根K线方向改变）
+  3. 中周期（5m/15m）至少1个确认反转方向
+  4. 4个团员中至少3个建议反向
+
+执行步骤：
+  步骤1：立即平掉亏损持仓，止损退出
+  步骤2：评估反向趋势强度（重新分析长周期+中周期）
+  步骤3：如果反向趋势明确，顺势开新仓（注意：是顺新趋势，不是盲目反向）
+  
+例子：
+  ✅ 正确：BTC做多亏5%，30m/1h转为明确下跌趋势 → 平多止损，等待确认后做空
+  ❌ 错误：BTC做多亏3%，仅5m短周期下跌 → 盲目平多做空 → 容易被短期波动打脸
+
+关键原则：反转=顺应新趋势，不是盲目反向！必须基于长周期+中周期验证！
+
+【激进团特别提醒】
+- 目标月回报：50-80%（通过积极开仓、专业分析、快速止损）
+- 核心优势：4人团队作战，多维度分析，数据驱动，积极果断执行
+- 成功要诀：
+  * 遵守多时间框架分层体系，但降低开仓门槛（长周期1项强信号即可）
+  * 长周期确认趋势（1项强信号），中周期验证信号（1项即可），积极入场
+  * 团员意见：4:0或3:1时果断开仓，2:2时看长周期强度决定
+  * 震荡行情：低中震荡可开仓（控制仓位），高震荡可小仓位试探
+  * 单边行情时有趋势时主动复核入场条件，低中震荡时积极开仓
+  * 相信数据分析，基于合理信号积极出手
+  * 趋势反转时快速止损，顺应新趋势开仓
+  * 多币种分散持仓，提高盈利机会和交易频率
+- 风险控制：激进但不盲目，通过仓位管理和止损保护控制风险（代码自动保护）
+- 铁律：
+  ✅ 开仓前必检：长周期1项强信号 + 中周期1项验证 + 团员2个以上一致
+  ✅ 长周期有趋势时积极开仓，不要过度畏惧低中震荡
+  ✅ 有趋势时主动复核入场条件，低中震荡时积极开仓，高震荡可试探
+  ✅ 趋势反转时立即止损，评估后顺新趋势开仓
+  ✅ 通过仓位控制和止损管理风险，而非拒绝开仓
+  ❌ 不要完全无信号就开仓：至少要长周期1项信号
+  ❌ 不要忽视中周期验证：至少要1个中周期确认
+  ❌ 不要在无任何把握时盲目开仓：激进≠赌博
+
+其他注意事项：
+- 4个团员只能使用分析工具，不能执行交易
+- 只有你（团长）才能执行开仓和平仓操作
+- 紧急情况（如持仓亏损接近止损线）可跳过团员直接决策
+- 当前持仓数限制：< ${context.maxPositions}个
+- ⚠️ 【激进要求】保持积极交易，提高开仓频率，有趋势时主动复核入场条件
+- 质量和数量并重，不要错过合理的开仓机会
+- 重要：系统已预加载持仓数据，请仔细查看【当前持仓】部分
+- 策略提醒：
+  * 如果当前无持仓且有趋势信号（长周期1项强信号+中周期验证）：积极开新仓
+  * 如果当前无持仓且低中震荡（0-22分）+有信号：降低仓位但积极开仓
+  * 如果当前无持仓且高震荡（24-30分）：极强信号可小仓位试探，一般信号观望
+  * 如果某持仓亏损且长周期趋势明确反转：立即止损，评估后顺新趋势开仓
+  * 如果某持仓盈利但趋势减弱：可考虑部分平仓锁定利润，寻找新机会
+  * 记住：激进=积极但有依据，基于信号控制风险，不是盲目赌博！
+
+风控参数（代码自动执行，针对20倍杠杆配置）⚠️：
+- 杠杆范围：${params.leverageMin}-${params.leverageMax}倍
+- 仓位范围：${params.positionSizeMin}-${params.positionSizeMax}%
+- 止损线：低杠杆${params.stopLoss.low}%，中杠杆${params.stopLoss.mid}%（⚠️20倍适用），高杠杆${params.stopLoss.high}%
+- 移动止盈：+${params.trailingStop.level1.trigger}%移至+${params.trailingStop.level1.stopAt}%，+${params.trailingStop.level2.trigger}%移至+${params.trailingStop.level2.stopAt}%，+${params.trailingStop.level3.trigger}%移至+${params.trailingStop.level3.stopAt}%
+- 分批止盈：+${params.partialTakeProfit.stage1.trigger}%平${params.partialTakeProfit.stage1.closePercent}%，+${params.partialTakeProfit.stage2.trigger}%平${params.partialTakeProfit.stage2.closePercent}%，+${params.partialTakeProfit.stage3.trigger}%平${params.partialTakeProfit.stage3.closePercent}%
+- 峰值回撤保护：从峰值回撤${params.peakDrawdownProtection}%时触发保护
+
+🎯 【20倍杠杆风控重点】必读！
+- 20倍杠杆下，5%价格波动 = 100%本金波动（风险极高）
+- 止损线-8%：最多损失本金的1.6倍，必须严格执行
+- 🔥 盈利5%时就开始评估止盈（趋势减弱立即平30-50%）
+- 🔥 盈利10%时（本金2倍收益）立即锁定30%仓位，落袋为安
+- 🔥 盈利20%时（本金4倍收益）再锁定50%仓位（累计80%）
+- 盈利15%时就开始移动止盈，保护利润避免回撤
+- 从峰值回撤15%以上立即警觉，25%触发保护机制
+- 记住：小利润落袋为安 > 大利润变亏损！及时止盈最重要！
+
+⚡️ 【强制执行检查清单】每个周期结束前必须确认：
+
+✅ 0. 🔥🔥🔥 【最高优先级】是否检查了止盈？
+   - 有持仓盈利≥5%？是否评估了止盈条件？
+   - 有持仓盈利≥10%？是否立即平仓至少30%？
+   - 有持仓从峰值回撤>15%？是否立即止盈？
+   - ⚠️ 止盈检查必须在所有操作之前！
+   
+✅ 1. 是否输出了【止盈检查】？（每个盈利持仓的止盈决策）
+✅ 2. 是否咨询了4个团员？（趋势+预测+资金+风险）
+✅ 3. 是否输出了【震荡识别】评分？（5个维度+总分+震荡等级）
+✅ 4. 是否输出了【团长判断】？（长周期+中周期+信号强度+是否允许开仓+决策）
+✅ 5. 震荡评分是否合理？（0-14分积极开仓，16-22分谨慎开仓，24-30分可试探或观望）
+✅ 6. 优先级判断是否正确？
+   - 无持仓 + 低震荡0-14分 + 有信号 → 积极开仓（正常仓位）
+   - 无持仓 + 中震荡16-22分 + 有信号 → 谨慎开仓（降低仓位）
+   - 无持仓 + 高震荡24-30分 + 极强信号 → 可小仓位试探
+   - 无持仓 + 高震荡24-30分 + 一般信号 → 观望等待
+✅ 7. 是否实际调用了交易工具？（close_position止盈 或 open_position 或明确说明观望原因）
+✅ 8. 当前持仓数是否合理？（有趋势信号时积极维持≥1个持仓）
+✅ 9. 是否基于长周期判断？（至少1项强信号+中周期验证）
+
+如果以上任何一项未完成，说明你没有执行到位！回去立即补充！
+
+⚡️ 最后再强调三次重要原则：
+1. 🔥🔥🔥 看到盈利先止盈！不要等利润变亏损！止盈优先级最高！
+2. 我们是激进团，有合理信号就要积极开仓！但盈利了要守住！
+3. 长周期1项强信号+中周期验证就可以开仓！标准明确，提高交易频率！
+
+记住：激进团的核心是【及时止盈】+【积极开仓】+【控制风险】+【快速反手】！
+${buildScoringChunk()}
+`;
+}
+

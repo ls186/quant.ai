@@ -1,0 +1,167 @@
+export type SerialTaskSchedulerStatus = {
+	name: string;
+	intervalMs: number;
+	running: boolean;
+	stopped: boolean;
+	runCount: number;
+	skippedRuns: number;
+	overrunCount: number;
+	errorCount: number;
+	lastStartedAt: string | null;
+	lastFinishedAt: string | null;
+	lastDurationMs: number | null;
+	lastError: string | null;
+	nextRunAt: string | null;
+};
+
+type SerialTaskSchedulerOptions = {
+	name: string;
+	intervalMs: number;
+	task: () => Promise<void> | void;
+	onError?: (error: unknown) => void;
+};
+
+const registry = new Map<string, SerialTaskScheduler>();
+
+function formatError(error: unknown): string {
+	if (error instanceof Error) return error.message;
+	return String(error);
+}
+
+export class SerialTaskScheduler {
+	private readonly name: string;
+	private intervalMs: number;
+	private readonly task: () => Promise<void> | void;
+	private readonly onError?: (error: unknown) => void;
+	private timer: ReturnType<typeof setTimeout> | null = null;
+	private stopped = true;
+	private running = false;
+	private runCount = 0;
+	private skippedRuns = 0;
+	private overrunCount = 0;
+	private errorCount = 0;
+	private lastStartedAt: string | null = null;
+	private lastFinishedAt: string | null = null;
+	private lastDurationMs: number | null = null;
+	private lastError: string | null = null;
+	private nextRunAt: string | null = null;
+
+	constructor(options: SerialTaskSchedulerOptions) {
+		this.name = options.name;
+		this.intervalMs = Math.max(1, Math.floor(options.intervalMs));
+		this.task = options.task;
+		this.onError = options.onError;
+		registry.set(this.name, this);
+	}
+
+	start(options: { runImmediately?: boolean; initialDelayMs?: number } = {}): void {
+		this.stopTimer();
+		this.stopped = false;
+		const delay = options.runImmediately
+			? Math.max(0, Math.floor(options.initialDelayMs ?? 0))
+			: this.intervalMs;
+		this.schedule(delay);
+	}
+
+	stop(): void {
+		this.stopped = true;
+		this.stopTimer();
+		this.nextRunAt = null;
+	}
+
+	/** Preserve running work and stopped state; never creates a second task instance. */
+	updateInterval(intervalMs: number): void {
+		if (!Number.isFinite(intervalMs) || intervalMs < 1) throw new Error("Invalid task interval");
+		this.intervalMs = Math.floor(intervalMs);
+		this.stopTimer();
+		this.nextRunAt = null;
+		if (!this.stopped && !this.running) this.schedule(this.intervalMs);
+	}
+
+	async trigger(): Promise<boolean> {
+		if (this.stopped) return false;
+		if (this.running) {
+			this.skippedRuns++;
+			return false;
+		}
+		this.stopTimer();
+		return this.runOnce(true);
+	}
+
+	getStatus(): SerialTaskSchedulerStatus {
+		return {
+			name: this.name,
+			intervalMs: this.intervalMs,
+			running: this.running,
+			stopped: this.stopped,
+			runCount: this.runCount,
+			skippedRuns: this.skippedRuns,
+			overrunCount: this.overrunCount,
+			errorCount: this.errorCount,
+			lastStartedAt: this.lastStartedAt,
+			lastFinishedAt: this.lastFinishedAt,
+			lastDurationMs: this.lastDurationMs,
+			lastError: this.lastError,
+			nextRunAt: this.nextRunAt,
+		};
+	}
+
+	private schedule(delayMs: number): void {
+		if (this.stopped) return;
+		this.stopTimer();
+		const delay = Math.max(1, Math.floor(delayMs));
+		this.nextRunAt = new Date(Date.now() + delay).toISOString();
+		this.timer = setTimeout(() => {
+			this.timer = null;
+			void this.runOnce(false);
+		}, delay);
+	}
+
+	private async runOnce(manual: boolean): Promise<boolean> {
+		if (this.stopped) return false;
+		if (this.running) {
+			this.skippedRuns++;
+			if (!manual) this.schedule(this.intervalMs);
+			return false;
+		}
+
+		this.running = true;
+		this.runCount++;
+		this.lastStartedAt = new Date().toISOString();
+		this.lastError = null;
+		const startedAt = Date.now();
+		try {
+			await this.task();
+		} catch (error) {
+			this.errorCount++;
+			this.lastError = formatError(error);
+			this.onError?.(error);
+		} finally {
+			this.lastDurationMs = Date.now() - startedAt;
+			if (this.lastDurationMs > this.intervalMs) this.overrunCount++;
+			this.lastFinishedAt = new Date().toISOString();
+			this.running = false;
+			if (!this.stopped) this.schedule(this.intervalMs);
+		}
+		return true;
+	}
+
+	private stopTimer(): void {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+	}
+}
+
+export function createSerialTaskScheduler(options: SerialTaskSchedulerOptions): SerialTaskScheduler {
+	return new SerialTaskScheduler(options);
+}
+
+export function getSerialTaskSchedulerStats(): Record<string, SerialTaskSchedulerStatus> {
+	const out: Record<string, SerialTaskSchedulerStatus> = {};
+	for (const [name, scheduler] of registry.entries()) {
+		out[name] = scheduler.getStatus();
+	}
+	return out;
+}

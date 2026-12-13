@@ -1,0 +1,651 @@
+/* Scoped Dark-HUD styles for Quant Backtest Lab (#quant-lab-root) */
+.quant-lab-root {
+  --ql-muted: #93aab8;
+  --ql-line: rgba(159, 194, 215, .16);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-cn-sans), sans-serif;
+  color: var(--text-main);
+}
+.quant-lab-root > section,
+.ql-two-col > div,
+.ql-ai-lists > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.quant-lab-root [hidden],
+#tab-intelligent-backtest > .hud-panel > :not(#quant-lab-root),
+#tab-intelligent-backtest .panel-header[hidden],
+#tab-intelligent-backtest .backtest-workbench[hidden],
+#tab-intelligent-backtest #legacy-intelligent-backtest {
+  display: none !important;
+}
+.ql-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ql-line);
+}
+.ql-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ql-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+}
+.ql-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  border: 1px solid var(--ql-line);
+  color: var(--ql-muted);
+  background: rgba(159, 194, 215, .07);
+  white-space: nowrap;
+}
+.ql-badge[data-tone="ok"] {
+  color: var(--neon-green);
+  border-color: rgba(0, 255, 136, .35);
+  background: rgba(0, 255, 136, .08);
+}
+.ql-badge[data-tone="warn"] {
+  color: var(--neon-yellow);
+  border-color: rgba(255, 204, 0, .35);
+  background: rgba(255, 204, 0, .08);
+}
+.ql-badge[data-tone="error"] {
+  color: var(--neon-red);
+  border-color: rgba(255, 68, 102, .38);
+  background: rgba(255, 68, 102, .08);
+}
+.ql-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--ql-line);
+}
+.ql-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.ql-subtitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-main);
+}
+.ql-muted {
+  color: var(--ql-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 0;
+}
+.ql-prompt-box {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: stretch;
+}
+.ql-prompt-input {
+  min-height: 40px;
+  resize: vertical;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 8px 12px;
+}
+.ql-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.ql-preset-btn {
+  min-height: 32px !important;
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  color: var(--ql-muted) !important;
+  border-color: var(--ql-line) !important;
+}
+.ql-preset-btn:hover {
+  color: var(--neon-cyan) !important;
+  border-color: var(--neon-cyan) !important;
+}
+.ql-form-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+  align-items: start;
+}
+.ql-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.ql-field-wide {
+  grid-column: span 2;
+}
+.ql-field-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding-top: 18px;
+}
+.ql-field label,
+.ql-field > span {
+  font-size: 12px;
+  color: var(--ql-muted);
+}
+.ql-field .cyber-input {
+  min-height: 38px;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+.ql-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.ql-status-line {
+  font-size: 12px;
+  color: var(--ql-muted);
+  margin: 8px 0 0;
+}
+.ql-status-line[data-tone="error"] {
+  color: var(--neon-red);
+}
+.ql-status-line[data-tone="ok"] {
+  color: var(--neon-green);
+}
+.ql-compare-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  padding: 12px 14px;
+  border: 1px solid rgba(0, 243, 255, .28);
+  background: rgba(0, 243, 255, .05);
+  font-size: 12px;
+}
+.ql-compare-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ql-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 14px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--ql-line);
+}
+.ql-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ql-kpi > span {
+  font-size: 12px;
+  color: var(--ql-muted);
+}
+.ql-kpi > strong {
+  font-size: 20px;
+  font-weight: 500;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.ql-kpi > small {
+  font-size: 11px;
+  color: var(--ql-muted);
+}
+.ql-pos { color: var(--neon-green); }
+.ql-neg { color: var(--neon-red); }
+.ql-warn { color: var(--neon-yellow); }
+.ql-chart-box {
+  width: 100%;
+  border: 1px solid var(--ql-line);
+  background: rgba(7, 13, 21, .72);
+  padding: 10px 12px;
+  box-sizing: border-box;
+}
+.ql-chart-svg {
+  width: 100%;
+  height: 190px;
+  display: block;
+}
+.ql-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.ql-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--ql-line);
+}
+.ql-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  text-align: left;
+}
+.ql-table th {
+  color: var(--ql-muted);
+  font-weight: 400;
+  background: rgba(159, 194, 215, .04);
+  white-space: nowrap;
+}
+.ql-table th,
+.ql-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--ql-line);
+  white-space: nowrap;
+}
+.ql-table td.ql-wrap {
+  white-space: normal;
+  min-width: 160px;
+}
+.ql-num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.ql-ai-card {
+  padding: 14px 16px;
+  border: 1px solid rgba(0, 243, 255, .24);
+  background: rgba(8, 17, 28, .76);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ql-ai-lists {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.ql-ai-lists ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: #cfe0ea;
+}
+.ql-exp-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.ql-exp-card {
+  padding: 12px;
+  border: 1px solid var(--ql-line);
+  background: rgba(159, 194, 215, .03);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ql-exp-card h5 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+}
+.ql-exp-card p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ql-muted);
+  line-height: 1.55;
+}
+.ql-history-row {
+  cursor: pointer;
+}
+.ql-history-row:hover {
+  background: rgba(0, 243, 255, .06);
+}
+.ql-history-row.is-active {
+  background: rgba(0, 243, 255, .1);
+}
+.ql-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ql-mini-btn {
+  min-height: 28px !important;
+  padding: 2px 8px !important;
+  font-size: 11px !important;
+}
+.ql-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Centered Dark-HUD Busy Mask Overlay */
+.ql-busy-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 9, 15, .74);
+  backdrop-filter: blur(4px);
+}
+.ql-busy-overlay[hidden] {
+  display: none !important;
+}
+.ql-busy-card {
+  width: min(440px, 100%);
+  padding: 22px 24px;
+  border: 1px solid rgba(0, 243, 255, .45);
+  background: var(--bg-panel-solid, #0b1420);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .65), inset 0 0 0 1px rgba(0, 243, 255, .1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.ql-busy-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid rgba(0, 243, 255, .2);
+  border-top-color: var(--neon-cyan, #00f3ff);
+  animation: qlSpin .8s linear infinite;
+}
+@keyframes qlSpin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ql-busy-spinner { animation: none; }
+}
+.ql-busy-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--neon-cyan, #00f3ff);
+}
+.ql-busy-detail {
+  margin: 0;
+  font-size: 12px;
+  color: #cfe0ea;
+  line-height: 1.6;
+}
+.ql-busy-elapsed {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: #93aab8;
+}
+
+/* Native Apply Preview & Confirm Dialog */
+dialog.ql-apply-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(820px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 1px solid rgba(0, 243, 255, .42);
+  background: var(--bg-panel-solid, #0b1420);
+  color: var(--text-main, #e5f1f8);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .75);
+}
+dialog.ql-apply-dialog:not([open]) {
+  display: none;
+}
+dialog.ql-apply-dialog .ql-table th,
+dialog.ql-apply-dialog .ql-table td {
+  white-space: normal;
+  word-break: break-word;
+}
+dialog.ql-apply-dialog .ql-table td:last-child,
+dialog.ql-apply-dialog .ql-table th:last-child {
+  white-space: nowrap;
+}
+dialog.ql-apply-dialog::backdrop {
+  background: rgba(4, 9, 15, .78);
+  backdrop-filter: blur(3px);
+}
+.ql-dialog-inner {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: calc(100dvh - 36px);
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.ql-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(159, 194, 215, .16);
+}
+.ql-dialog-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--neon-cyan, #00f3ff);
+}
+.ql-warn-box {
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 204, 0, .38);
+  background: rgba(255, 204, 0, .07);
+  font-size: 12px;
+  color: var(--neon-yellow, #ffcc00);
+  line-height: 1.6;
+}
+.ql-warn-box ul,
+.ql-note-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.ql-note-list {
+  font-size: 12px;
+  color: #93aab8;
+  line-height: 1.6;
+}
+.ql-diff-changed td {
+  background: rgba(0, 243, 255, .05);
+}
+.ql-diff-next {
+  color: var(--neon-cyan, #00f3ff);
+  font-weight: 500;
+}
+.ql-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: #dce9f2;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.ql-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(159, 194, 215, .16);
+}
+
+/* Scanner default-OFF pipeline banner */
+.scanner-pipeline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border: 1px solid rgba(159, 194, 215, .22);
+  background: rgba(8, 15, 24, .75);
+}
+.scanner-pipeline-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.scanner-pipeline-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.scanner-pipeline-note {
+  font-size: 12px;
+  color: #93aab8;
+}
+.opmode-switch-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.opmode-btn.is-active,
+.opmode-btn.is-active:disabled {
+  opacity: 1;
+  color: var(--neon-cyan);
+  border-color: var(--neon-cyan);
+  background: rgba(0, 243, 255, .14);
+  cursor: default;
+}
+
+/* Quant Lab 4-step workflow guide & history pagination/params summary */
+.ql-flow-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.ql-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(159, 194, 215, .16);
+  background: rgba(8, 15, 24, .65);
+  min-width: 0;
+}
+.ql-step.is-active {
+  border-color: rgba(0, 243, 255, .52);
+  background: rgba(0, 243, 255, .07);
+}
+.ql-step.is-done {
+  border-color: rgba(10, 255, 96, .32);
+}
+.ql-step-num {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(159, 194, 215, .35);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #93aab8;
+}
+.ql-step.is-active .ql-step-num {
+  border-color: var(--neon-cyan);
+  color: var(--neon-cyan);
+}
+.ql-step.is-done .ql-step-num {
+  border-color: var(--neon-green);
+  color: var(--neon-green);
+}
+.ql-step strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-main);
+  line-height: 1.4;
+}
+.ql-step small {
+  display: block;
+  font-size: 11px;
+  color: #93aab8;
+  line-height: 1.45;
+  margin-top: 2px;
+}
+.ql-history-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ql-history-filter {
+  width: auto !important;
+  min-width: 120px;
+  min-height: 32px !important;
+  padding: 4px 10px !important;
+  margin: 0 !important;
+  font-size: 12px !important;
+}
+.ql-plan-name {
+  font-size: 13px;
+  color: var(--text-main);
+  line-height: 1.4;
+}
+.ql-plan-params {
+  font-size: 11px;
+  color: #93aab8;
+  line-height: 1.45;
+  margin-top: 2px;
+}
+.ql-history-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+@media (max-width: 960px) {
+  .ql-flow-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .ql-flow-steps { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 1100px) {
+  .ql-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ql-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ql-two-col, .ql-ai-lists, .ql-exp-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 650px) {
+  .ql-prompt-box { grid-template-columns: 1fr; }
+  .ql-form-grid { grid-template-columns: 1fr; }
+  .ql-field-wide { grid-column: auto; }
+  .ql-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ql-actions .cyber-btn { min-height: 44px; flex: 1 1 140px; }
+  .scanner-pipeline-banner .cyber-btn { min-height: 44px; width: 100%; }
+}

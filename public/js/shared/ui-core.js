@@ -1,0 +1,782 @@
+/**
+ * Quant.AI Shared Frontend Core (P0/P1/P2 Unified Foundation)
+ * Provides: escapeHtml, el, downloadBlob, apiFetch (timeout + 401 sync),
+ * SyncHealth (real backend heartbeat), Overlay (ref-counted),
+ * Modal (ARIA + Escape + focus trap + backdrop close + native confirm dialog),
+ * AppNav (URL hash deep-linking + cross-module context navigation),
+ * TableKit (sortable headers + CSV export + filter persistence).
+ */
+(function () {
+    'use strict';
+
+    if (window.QuantUI) return;
+
+    // =========================================
+    // 1. BASIC UTILITIES
+    // =========================================
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function el(tag, attrs = {}, children = []) {
+        const node = document.createElement(tag);
+        if (attrs && typeof attrs === 'object') {
+            for (const [k, v] of Object.entries(attrs)) {
+                if (v == null || v === false) continue;
+                if (k === 'className' || k === 'class') node.className = String(v);
+                else if (k === 'text') node.textContent = String(v);
+                else if (k === 'dataset' && typeof v === 'object') {
+                    for (const [dk, dv] of Object.entries(v)) {
+                        if (dv != null) node.dataset[dk] = String(dv);
+                    }
+                } else if (k.startsWith('on') && typeof v === 'function') {
+                    node.addEventListener(k.slice(2).toLowerCase(), v);
+                } else if (v === true) {
+                    node.setAttribute(k, '');
+                } else {
+                    node.setAttribute(k, String(v));
+                }
+            }
+        }
+        const list = Array.isArray(children) ? children : [children];
+        for (const child of list) {
+            if (child == null || child === false) continue;
+            node.appendChild(typeof child === 'string' || typeof child === 'number'
+                ? document.createTextNode(String(child))
+                : child);
+        }
+        return node;
+    }
+
+    function downloadBlob(content, filename, mimeType = 'application/octet-stream') {
+        const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }
+
+    function formatTime(value) {
+        if (!value) return '--';
+        const d = value instanceof Date ? value : new Date(value);
+        if (Number.isNaN(d.getTime())) return String(value);
+        try {
+            return d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+        } catch {
+            return d.toLocaleTimeString('zh-CN', { hour12: false });
+        }
+    }
+
+    function debounce(fn, delayMs = 280) {
+        let timer = null;
+        return function debounced(...args) {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                timer = null;
+                fn.apply(this, args);
+            }, delayMs);
+        };
+    }
+
+    // =========================================
+    // 2. REAL BACKEND SYNC HEALTH HEARTBEAT
+    // =========================================
+    const SyncHealth = (() => {
+        let lastSuccessAt = 0;
+        let consecutiveErrors = 0;
+        let lastErrorMessage = '';
+
+        function render() {
+            const hb = document.querySelector('.top-bar .system-heartbeat');
+            const dot = hb?.querySelector('.status-dot');
+            const textEl = document.getElementById('sync-health-label');
+            const timeEl = document.getElementById('lastUpdate');
+            const now = Date.now();
+
+            let state = 'idle';
+            let label = '待同步';
+            if (consecutiveErrors >= 3) {
+                state = 'error';
+                label = '异常';
+            } else if (consecutiveErrors > 0) {
+                state = 'warn';
+                label = '重试';
+            } else if (lastSuccessAt > 0) {
+                const ageSec = Math.floor((now - lastSuccessAt) / 1000);
+                if (ageSec > 90) {
+                    state = 'warn';
+                    label = '延迟';
+                } else {
+                    state = 'ok';
+                    label = '在线';
+                }
+            } else {
+                label = '待同步';
+            }
+
+            if (hb) {
+                hb.dataset.health = state;
+                hb.title = lastSuccessAt
+                    ? `最近成功同步: ${formatTime(lastSuccessAt)}${lastErrorMessage ? ` | 最近异常: ${lastErrorMessage}` : ''}`
+                    : (lastErrorMessage ? `最近异常: ${lastErrorMessage}` : '等待首次后端数据同步');
+            }
+            if (dot) {
+                dot.dataset.health = state;
+            }
+            if (textEl) {
+                textEl.textContent = label;
+            }
+            if (timeEl && lastSuccessAt > 0) {
+                timeEl.textContent = formatTime(lastSuccessAt);
+                timeEl.title = `最近成功同步时间 (${Math.max(0, Math.floor((now - lastSuccessAt) / 1000))}秒前)`;
+            }
+        }
+
+        function recordSuccess() {
+            lastSuccessAt = Date.now();
+            consecutiveErrors = 0;
+            lastErrorMessage = '';
+            render();
+        }
+
+        function recordError(msg = '') {
+            consecutiveErrors += 1;
+            lastErrorMessage = String(msg || '请求失败');
+            render();
+        }
+
+        function getState() {
+            return { lastSuccessAt, consecutiveErrors, lastErrorMessage };
+        }
+
+        setInterval(() => {
+            if (document.visibilityState !== 'hidden' && lastSuccessAt > 0) render();
+        }, 5000);
+
+        return { recordSuccess, recordError, render, getState };
+    })();
+
+    // =========================================
+    // 3. UNIFIED API FETCH (AUTH + TIMEOUT + 401 SYNC)
+    // =========================================
+    async function apiFetch(url, options = {}) {
+        const {
+            timeoutMs,
+            auth = true,
+            trackHealth = true,
+            headers: rawHeaders = {},
+            signal: externalSignal,
+            ...rest
+        } = options;
+
+        const method = String(rest.method || 'GET').toUpperCase();
+        const effectiveTimeout = Number.isFinite(timeoutMs)
+            ? timeoutMs
+            : (method === 'GET' || method === 'HEAD' ? 20000 : 35000);
+
+        const headers = new Headers(rawHeaders);
+        if (auth) {
+            const token = sessionStorage.getItem('auth_token');
+            if (token && !headers.has('Authorization')) {
+                headers.set('Authorization', `Bearer ${token}`);
+            }
+        }
+
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = effectiveTimeout > 0
+            ? setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, effectiveTimeout)
+            : null;
+
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted) controller.abort();
+            else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+
+        try {
+            const res = await fetch(url, {
+                cache: method === 'GET' ? 'no-store' : rest.cache,
+                ...rest,
+                headers,
+                signal: controller.signal
+            });
+            if (res.status === 401 || res.status === 403) {
+                const path = String(url || '');
+                const isAuthEndpoint = path.includes('/api/login') || path.includes('/api/auth/');
+                if (!isAuthEndpoint && auth && sessionStorage.getItem('auth_token')) {
+                    window.monitor?.handleAuthFailureResponse?.(res);
+                }
+            } else if (trackHealth) {
+                if (res.ok) SyncHealth.recordSuccess();
+                else if (res.status >= 500) SyncHealth.recordError(`HTTP ${res.status}`);
+            }
+            return res;
+        } catch (error) {
+            if (timedOut) {
+                if (trackHealth) SyncHealth.recordError('请求超时');
+                throw new Error('请求超时，请稍后重试');
+            }
+            if (trackHealth && error?.name !== 'AbortError') {
+                SyncHealth.recordError(error?.message || '网络异常');
+            }
+            throw error;
+        } finally {
+            if (timer) clearTimeout(timer);
+            if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+    }
+
+    // Intercept global window.fetch lightly ONLY to track backend /api/ sync health & 401 session sync
+    // without altering response semantics for any existing callers or tests.
+    if (typeof window.fetch === 'function' && !window.fetch.__quantUiWrapped) {
+        const nativeFetch = window.fetch.bind(window);
+        const wrappedFetch = function quantFetchProxy(input, init) {
+            const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+            const isApi = url.startsWith('/api/') || url.includes('/api/');
+            const p = nativeFetch(input, init);
+            if (!isApi) return p;
+            return p.then((res) => {
+                if (res.ok) {
+                    SyncHealth.recordSuccess();
+                } else if (res.status >= 500) {
+                    SyncHealth.recordError(`HTTP ${res.status}`);
+                } else if ((res.status === 401 || res.status === 403) && sessionStorage.getItem('auth_token')) {
+                    const isAuth = url.includes('/api/login') || url.includes('/api/auth/') || url.includes('/api/logout');
+                    const isOptional = url.includes('/api/scanner/review/') || url.includes('/api/agent/');
+                    if (!isAuth && !isOptional && window.monitor?.isLoggedIn) {
+                        // Let caller inspect response first; if session is genuinely expired and still logged in on microtask, sync state
+                        const authHeader = (init?.headers && (init.headers.Authorization || init.headers.authorization || (init.headers instanceof Headers ? init.headers.get('Authorization') : ''))) || '';
+                        if (authHeader) {
+                            queueMicrotask(() => {
+                                if (window.monitor?.isLoggedIn && res.status === 401) {
+                                    window.monitor.clearAuthSession('会话已失效，请重新登录', 'error');
+                                }
+                            });
+                        }
+                    }
+                }
+                return res;
+            }, (err) => {
+                if (err?.name !== 'AbortError') SyncHealth.recordError(err?.message || '网络异常');
+                throw err;
+            });
+        };
+        wrappedFetch.__quantUiWrapped = true;
+        window.fetch = wrappedFetch;
+    }
+
+    // =========================================
+    // 4. REF-COUNTED GLOBAL OVERLAY
+    // =========================================
+    const Overlay = (() => {
+        let count = 0;
+        const messages = [];
+
+        function show(text = '处理中...') {
+            count += 1;
+            messages.push(String(text || '处理中...'));
+            const ov = document.getElementById('global-overlay');
+            const tx = document.getElementById('overlay-text');
+            if (tx) tx.textContent = messages[messages.length - 1];
+            if (ov) ov.style.display = 'flex';
+        }
+
+        function hide(force = false) {
+            if (force) {
+                count = 0;
+                messages.length = 0;
+            } else {
+                count = Math.max(0, count - 1);
+                if (messages.length > 0) messages.pop();
+            }
+            const ov = document.getElementById('global-overlay');
+            const tx = document.getElementById('overlay-text');
+            if (count <= 0) {
+                if (ov) ov.style.display = 'none';
+            } else if (tx && messages.length > 0) {
+                tx.textContent = messages[messages.length - 1];
+            }
+        }
+
+        return { show, hide, getCount: () => count };
+    })();
+
+    // =========================================
+    // 5. UNIFIED MODAL ACCESSIBILITY, ESC, FOCUS TRAP & CONFIRM DIALOG
+    // =========================================
+    const Modal = (() => {
+        const BACKDROP_CLOSABLE_IDS = new Set([
+            'decision-modal',
+            'spread-modal',
+            'report-modal',
+            'scanner-perf-modal'
+        ]);
+        const CANCEL_BUTTON_MAP = {
+            'decision-modal': '#decision-modal-close',
+            'spread-modal': '#spread-modal-close',
+            'report-modal': '#report-modal-close',
+            'scanner-perf-modal': '#scanner-perf-close',
+            'paper-action-confirm-modal': '#paper-action-confirm-cancel',
+            'cb-reset-confirm-modal': '#cb-reset-cancel',
+            'init-data-confirm-modal': '#init-data-cancel',
+            'reset-config-confirm-modal': '#reset-config-cancel',
+            'config-template-confirm-modal': '#config-template-cancel',
+            'config-backup-import-modal': '#config-backup-import-cancel',
+            'reset-data-confirm-modal': '#reset-data-cancel',
+            'manual-order-modal': '#manual-order-cancel',
+            'mode-confirm-modal': '#mode-confirm-cancel',
+            'scalp-optimization-apply-confirm-modal': '#scalp-optimization-apply-confirm-cancel',
+            'close-confirm-modal': '#close-confirm-cancel',
+            'filter-config-modal': '#filter-config-cancel',
+            'preset-preview-modal': '#preset-preview-cancel',
+            'backtest-apply-preview-modal': '#backtest-apply-preview-cancel',
+            'backtest-force-confirm-modal': '#backtest-force-confirm-cancel'
+        };
+
+        const focusReturnStack = new Map();
+        const confirmQueue = [];
+        let activeConfirm = null;
+
+        function getFocusable(root) {
+            return Array.from(root.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'))
+                .filter((el) => !el.disabled && !el.hidden && el.getClientRects().length > 0);
+        }
+
+        function closeModalElement(modal) {
+            if (!modal) return;
+            const cancelSel = CANCEL_BUTTON_MAP[modal.id];
+            const cancelBtn = cancelSel ? modal.querySelector(cancelSel) : null;
+            if (cancelBtn) {
+                cancelBtn.click();
+            } else {
+                modal.classList.remove('show');
+            }
+        }
+
+        function enhanceModals() {
+            const modals = document.querySelectorAll('.modal');
+            modals.forEach((modal) => {
+                if (!modal.getAttribute('role')) modal.setAttribute('role', 'dialog');
+                if (!modal.getAttribute('aria-modal')) modal.setAttribute('aria-modal', 'true');
+                if (!modal.getAttribute('aria-labelledby')) {
+                    const heading = modal.querySelector('h2, h3, .panel-title');
+                    if (heading) {
+                        if (!heading.id) heading.id = `${modal.id || 'modal'}-heading`;
+                        modal.setAttribute('aria-labelledby', heading.id);
+                    }
+                }
+                if (!modal.dataset.quantModalBound) {
+                    modal.dataset.quantModalBound = '1';
+                    // Backdrop click for non-destructive info modals
+                    modal.addEventListener('click', (event) => {
+                        if (event.target === modal && BACKDROP_CLOSABLE_IDS.has(modal.id)) {
+                            closeModalElement(modal);
+                        }
+                    });
+                    // Focus trap inside open modal
+                    modal.addEventListener('keydown', (event) => {
+                        if (event.key !== 'Tab' || !modal.classList.contains('show')) return;
+                        const focusables = getFocusable(modal);
+                        if (focusables.length === 0) return;
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        if (event.shiftKey && document.activeElement === first) {
+                            event.preventDefault();
+                            last.focus();
+                        } else if (!event.shiftKey && document.activeElement === last) {
+                            event.preventDefault();
+                            first.focus();
+                        }
+                    });
+                    // Track show/hide to manage focus enter/return automatically
+                    const mo = new MutationObserver(() => {
+                        const isOpen = modal.classList.contains('show');
+                        if (isOpen && !focusReturnStack.has(modal)) {
+                            focusReturnStack.set(modal, document.activeElement instanceof HTMLElement ? document.activeElement : null);
+                            requestAnimationFrame(() => {
+                                if (!modal.classList.contains('show')) return;
+                                if (modal.contains(document.activeElement)) return;
+                                const focusables = getFocusable(modal);
+                                const target = modal.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled])') || focusables[0];
+                                target?.focus?.();
+                            });
+                        } else if (!isOpen && focusReturnStack.has(modal)) {
+                            const prev = focusReturnStack.get(modal);
+                            focusReturnStack.delete(modal);
+                            if (prev && prev.isConnected && prev.getClientRects().length > 0) {
+                                prev.focus();
+                            }
+                        }
+                    });
+                    mo.observe(modal, { attributes: true, attributeFilter: ['class'] });
+                }
+            });
+        }
+
+        // Global Escape closes the topmost open custom .modal
+        document.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape') return;
+            // Native <dialog> handles Escape natively
+            const openDialogs = document.querySelectorAll('dialog[open]');
+            if (openDialogs.length > 0) return;
+            const openModals = Array.from(document.querySelectorAll('.modal.show'));
+            if (openModals.length === 0) return;
+            const top = openModals[openModals.length - 1];
+            event.preventDefault();
+            closeModalElement(top);
+        });
+
+        function ensureConfirmDialog() {
+            let dlg = document.getElementById('quant-ui-confirm-dialog');
+            if (dlg) return dlg;
+            dlg = el('dialog', { id: 'quant-ui-confirm-dialog', className: 'quant-confirm-dialog', 'aria-labelledby': 'quant-ui-confirm-title' }, [
+                el('div', { className: 'quant-confirm-inner' }, [
+                    el('h3', { id: 'quant-ui-confirm-title', className: 'panel-title', text: '操作确认' }),
+                    el('p', { id: 'quant-ui-confirm-message', className: 'quant-confirm-message' }),
+                    el('p', { id: 'quant-ui-confirm-detail', className: 'quant-confirm-detail', hidden: true }),
+                    el('div', { className: 'quant-confirm-actions' }, [
+                        el('button', { type: 'button', id: 'quant-ui-confirm-cancel', className: 'cyber-btn btn-muted', text: '取消' }),
+                        el('button', { type: 'button', id: 'quant-ui-confirm-ok', className: 'cyber-btn', text: '确认' })
+                    ])
+                ])
+            ]);
+            document.body.appendChild(dlg);
+
+            const finish = (confirmed) => {
+                const current = activeConfirm;
+                activeConfirm = null;
+                if (dlg.open) dlg.close();
+                if (current) current.resolve(Boolean(confirmed));
+                pumpConfirmQueue();
+            };
+
+            dlg.querySelector('#quant-ui-confirm-cancel').addEventListener('click', () => finish(false));
+            dlg.querySelector('#quant-ui-confirm-ok').addEventListener('click', () => finish(true));
+            dlg.addEventListener('cancel', (e) => {
+                e.preventDefault();
+                finish(false);
+            });
+            return dlg;
+        }
+
+        function pumpConfirmQueue() {
+            if (activeConfirm || confirmQueue.length === 0) return;
+            activeConfirm = confirmQueue.shift();
+            const dlg = ensureConfirmDialog();
+            const { title = '请确认操作', message = '', detail = '', confirmText = '确认', cancelText = '取消', tone = 'default' } = activeConfirm.opts;
+            dlg.querySelector('#quant-ui-confirm-title').textContent = title;
+            dlg.querySelector('#quant-ui-confirm-message').textContent = message;
+            const detailEl = dlg.querySelector('#quant-ui-confirm-detail');
+            detailEl.textContent = detail;
+            detailEl.hidden = !detail;
+            dlg.querySelector('#quant-ui-confirm-cancel').textContent = cancelText;
+            const okBtn = dlg.querySelector('#quant-ui-confirm-ok');
+            okBtn.textContent = confirmText;
+            okBtn.className = `cyber-btn${tone === 'danger' ? ' btn-danger' : tone === 'warning' ? ' ops-btn-warning' : ''}`;
+            if (typeof dlg.showModal === 'function') {
+                dlg.showModal();
+            } else {
+                dlg.setAttribute('open', '');
+            }
+        }
+
+        function confirm(opts) {
+            const normalized = typeof opts === 'string' ? { message: opts } : (opts || {});
+            return new Promise((resolve) => {
+                confirmQueue.push({ opts: normalized, resolve });
+                pumpConfirmQueue();
+            });
+        }
+
+        return { enhanceModals, confirm, closeModalElement };
+    })();
+
+    // =========================================
+    // 6. APP NAVIGATION & URL HASH DEEP-LINKING
+    // =========================================
+    const AppNav = (() => {
+        function parseHash() {
+            const raw = String(window.location.hash || '').replace(/^#/, '');
+            if (!raw || !raw.includes('=')) return {};
+            const params = new URLSearchParams(raw);
+            return {
+                tab: params.get('tab') || '',
+                subTab: params.get('sub') || '',
+                symbol: params.get('symbol') || '',
+                focus: params.get('focus') || ''
+            };
+        }
+
+        function writeHash({ tab, subTab, symbol }) {
+            try {
+                const params = new URLSearchParams();
+                if (tab) params.set('tab', tab);
+                if (subTab) params.set('sub', subTab);
+                if (symbol) params.set('symbol', symbol);
+                const next = `#${params.toString()}`;
+                if (window.location.hash !== next) {
+                    history.replaceState(null, '', next);
+                }
+            } catch {}
+        }
+
+        function normalizeSymbol(sym) {
+            return String(sym || '').trim().toUpperCase().replace(/[_-]?USDT$/i, '');
+        }
+
+        function go({ tab, subTab, symbol, focus, updateHash = true } = {}) {
+            if (tab) {
+                const btn = document.querySelector(`.main-tab-btn[data-tab="${tab}"]`);
+                if (btn && btn.style.display !== 'none') {
+                    btn.click();
+                }
+            }
+
+            if (subTab) {
+                if (tab === 'tab-config') {
+                    const subBtn = document.querySelector(`#tab-config .tab-btn[data-tab="${subTab}"]`);
+                    subBtn?.click();
+                } else if (tab === 'tab-quant') {
+                    const quantBtn = document.querySelector(`#quant-workspace .quant-view-button[data-quant-view="${subTab}"]`);
+                    quantBtn?.click();
+                } else if (tab === 'tab-intelligent-backtest') {
+                    const btBtn = document.querySelector(`#tab-intelligent-backtest [data-bt-tab="${subTab}"]`);
+                    btBtn?.click();
+                }
+            }
+
+            const cleanSym = normalizeSymbol(symbol);
+            if (cleanSym) {
+                if (tab === 'tab-portfolio') {
+                    const symSel = document.getElementById('trade-chart-symbol');
+                    if (symSel) {
+                        symSel.value = cleanSym;
+                        symSel.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                } else if (tab === 'tab-ai-logs') {
+                    const searchInput = document.getElementById('decisions-search');
+                    if (searchInput) {
+                        searchInput.value = cleanSym;
+                        window.monitor?.applyDecisionSearch?.();
+                    }
+                } else if (tab === 'tab-diagnostics') {
+                    const diagSym = document.getElementById('diagnostics-symbol');
+                    if (diagSym) {
+                        diagSym.value = cleanSym;
+                        diagSym.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                } else if (tab === 'tab-scan') {
+                    const scanSym = document.getElementById('scan-symbol');
+                    if (scanSym) {
+                        scanSym.value = cleanSym;
+                        scanSym.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                } else if (tab === 'tab-intelligent-backtest') {
+                    const btSym = document.getElementById('bt-symbols') || document.getElementById('backtest-symbols');
+                    if (btSym && !btSym.value.toUpperCase().includes(cleanSym)) {
+                        btSym.focus();
+                    }
+                }
+            }
+
+            if (focus) {
+                setTimeout(() => {
+                    const target = document.getElementById(focus);
+                    if (target) {
+                        const details = target.closest('details');
+                        if (details) details.open = true;
+                        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        if (typeof target.focus === 'function') target.focus({ preventScroll: true });
+                    }
+                }, 120);
+            }
+
+            if (updateHash && tab) {
+                writeHash({ tab, subTab, symbol: cleanSym });
+            }
+        }
+
+        function syncFromHash() {
+            const state = parseHash();
+            if (state.tab) {
+                go({ ...state, updateHash: false });
+                return true;
+            }
+            return false;
+        }
+
+        return { go, parseHash, writeHash, syncFromHash, normalizeSymbol };
+    })();
+
+    // =========================================
+    // 7. UNIVERSAL TABLE ENHANCEMENTS (SORT + CSV EXPORT + FILTER PERSISTENCE)
+    // =========================================
+    const TableKit = (() => {
+        function parseCellSortValue(text) {
+            const raw = String(text || '').trim();
+            if (!raw || raw === '--' || raw === '-' || raw === '—') return { type: 'empty', val: Number.NEGATIVE_INFINITY };
+            // Try timestamp (YYYY-MM-DD HH:mm:ss or ISO)
+            if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(raw)) {
+                const ts = Date.parse(raw.replace(' ', 'T'));
+                if (!Number.isNaN(ts)) return { type: 'num', val: ts };
+            }
+            // Try numeric (strip $, %, +, commas, x, ms, s, USDT)
+            const cleaned = raw.replace(/[,$%+]/g, '').replace(/(?:USDT|USD|ms|s|x)$/i, '').trim();
+            if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
+                return { type: 'num', val: Number(cleaned) };
+            }
+            return { type: 'str', val: raw.toLowerCase() };
+        }
+
+        function sortTableByColumn(table, colIdx) {
+            const tbody = table.tBodies?.[0];
+            if (!tbody) return;
+            const rows = Array.from(tbody.rows).filter((r) => !r.classList.contains('portfolio-empty-row') && r.cells.length > colIdx);
+            if (rows.length <= 1) return;
+
+            const headers = Array.from(table.tHead?.rows?.[0]?.cells || []);
+            const targetTh = headers[colIdx];
+            const currentDir = targetTh?.getAttribute('aria-sort');
+            const nextDir = currentDir === 'ascending' ? 'descending' : 'ascending';
+
+            headers.forEach((th) => th.removeAttribute('aria-sort'));
+            if (targetTh) targetTh.setAttribute('aria-sort', nextDir);
+
+            const mul = nextDir === 'ascending' ? 1 : -1;
+            rows.sort((a, b) => {
+                const av = parseCellSortValue(a.cells[colIdx]?.textContent);
+                const bv = parseCellSortValue(b.cells[colIdx]?.textContent);
+                if (av.type === 'empty' && bv.type === 'empty') return 0;
+                if (av.type === 'empty') return 1;
+                if (bv.type === 'empty') return -1;
+                if (av.type === 'num' && bv.type === 'num') return (av.val - bv.val) * mul;
+                return String(av.val).localeCompare(String(bv.val), 'zh-CN') * mul;
+            });
+
+            const frag = document.createDocumentFragment();
+            rows.forEach((r) => frag.appendChild(r));
+            tbody.appendChild(frag);
+        }
+
+        function exportTableCsv(table, filenamePrefix = 'quant-table') {
+            if (!table) return;
+            const lines = [];
+            const headerCells = Array.from(table.tHead?.rows?.[0]?.cells || []);
+            if (headerCells.length > 0) {
+                lines.push(headerCells.map((th) => `"${String(th.textContent || '').replace(/[▲▼↕]/g, '').trim().replace(/"/g, '""')}"`).join(','));
+            }
+            const rows = Array.from(table.tBodies?.[0]?.rows || []);
+            rows.forEach((row) => {
+                if (row.cells.length <= 1) return;
+                const cols = Array.from(row.cells).map((td) => `"${String(td.textContent || '').replace(/\s+/g, ' ').trim().replace(/"/g, '""')}"`);
+                lines.push(cols.join(','));
+            });
+            if (lines.length <= 1) {
+                window.monitor?.showToast?.('导出', '当前表格暂无可导出数据', 'error');
+                return;
+            }
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+            downloadBlob(`\uFEFF${lines.join('\n')}`, `${filenamePrefix}-${stamp}.csv`, 'text/csv;charset=utf-8;');
+            window.monitor?.showToast?.('导出成功', `已导出 ${lines.length - 1} 条记录`, 'success');
+        }
+
+        function bindSortableTables() {
+            document.addEventListener('click', (event) => {
+                const th = event.target.closest('thead th');
+                if (!th) return;
+                const table = th.closest('table');
+                if (!table || table.dataset.noSort === 'true') return;
+                if (th.textContent.trim() === '操作' || th.dataset.noSort === 'true') return;
+                const row = th.parentElement;
+                if (!row) return;
+                const colIdx = Array.from(row.cells).indexOf(th);
+                if (colIdx >= 0) sortTableByColumn(table, colIdx);
+            });
+        }
+
+        function bindFilterPersistence(ids = []) {
+            ids.forEach((id) => {
+                const input = document.getElementById(id);
+                if (!input || input.dataset.persistBound) return;
+                input.dataset.persistBound = '1';
+                const key = `quant_filter:${id}`;
+                try {
+                    const saved = localStorage.getItem(key);
+                    if (saved !== null && saved !== '' && input.value !== saved) {
+                        if (input.tagName === 'SELECT') {
+                            const hasOption = Array.from(input.options).some((o) => o.value === saved);
+                            if (hasOption) input.value = saved;
+                        } else if (input.type === 'checkbox') {
+                            input.checked = saved === '1';
+                        } else {
+                            input.value = saved;
+                        }
+                    }
+                } catch {}
+                const save = () => {
+                    try {
+                        const val = input.type === 'checkbox' ? (input.checked ? '1' : '0') : String(input.value || '');
+                        localStorage.setItem(key, val);
+                    } catch {}
+                };
+                input.addEventListener('change', save);
+                if (input.tagName === 'INPUT' && input.type !== 'checkbox') {
+                    input.addEventListener('input', debounce(save, 300));
+                }
+            });
+        }
+
+        return { sortTableByColumn, exportTableCsv, bindSortableTables, bindFilterPersistence };
+    })();
+
+    // =========================================
+    // 8. AUTO-INIT ON DOM READY
+    // =========================================
+    function init() {
+        Modal.enhanceModals();
+        TableKit.bindSortableTables();
+        TableKit.bindFilterPersistence([
+            'scan-symbol',
+            'trades-symbol-filter',
+            'decisions-search',
+            'ai-eff-window',
+            'forward-report-window',
+            'holding-diag-env',
+            'holding-diag-strategy'
+        ]);
+        SyncHealth.render();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+    window.QuantUI = {
+        escapeHtml,
+        el,
+        downloadBlob,
+        formatTime,
+        debounce,
+        apiFetch,
+        SyncHealth,
+        Overlay,
+        Modal,
+        AppNav,
+        TableKit
+    };
+})();

@@ -1,0 +1,525 @@
+/* ==========================================================================
+   Quant.AI Unified UI Polish, Token Repair, Accessibility & UX Enhancements
+   ========================================================================== */
+
+/* 1. Repair missing global tokens & elevate dim-text contrast (WCAG AA) */
+:root {
+  --border-color: rgba(159, 194, 215, 0.22);
+  --text-primary: #e0f7ff;
+  --text-muted: #93aab8;
+  --text-dim: #8ca7b7;
+  --line-subtle: rgba(159, 194, 215, 0.16);
+  --surface-input: #0b1520;
+  --surface-panel-clean: rgba(9, 16, 29, 0.94);
+}
+
+/* 2. Typography consistency & long-session visual noise reduction */
+.panel-title {
+  font-family: var(--font-display), var(--font-cn-sans), sans-serif;
+}
+
+.text-cyan,
+.text-green,
+.text-red,
+.text-yellow {
+  text-shadow: none;
+}
+
+.hud-panel,
+.filter-card {
+  backdrop-filter: none;
+  background: var(--surface-panel-clean);
+}
+
+/* Calm active tab indicator (remove distracting infinite pulse & glow) */
+.main-tab-btn.active,
+#main-nav-more.is-current-secondary {
+  text-shadow: none;
+}
+
+.main-tab-btn.active svg {
+  filter: none;
+}
+
+.main-tab-btn.active::after {
+  animation: none;
+  height: 2px;
+  background: var(--neon-cyan);
+}
+
+/* Desktop narrow viewport (1025px-1360px) overflow guard for 10 main tabs */
+@media (min-width: 1025px) and (max-width: 1380px) {
+  .main-tabs {
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+}
+
+/* 3. Real backend sync health indicator in top bar */
+.top-bar .system-heartbeat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .top-bar .system-heartbeat {
+    display: inline-flex;
+  }
+  .top-bar .system-heartbeat #sync-health-label {
+    display: none;
+  }
+}
+
+.top-bar .system-heartbeat .status-dot {
+  animation: none;
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.top-bar .system-heartbeat[data-health="ok"] {
+  color: #8ee8b5;
+}
+
+.top-bar .system-heartbeat[data-health="ok"] .status-dot {
+  background: var(--neon-green);
+  box-shadow: 0 0 6px rgba(10, 255, 96, 0.45);
+}
+
+.top-bar .system-heartbeat[data-health="warn"] {
+  color: var(--neon-yellow);
+}
+
+.top-bar .system-heartbeat[data-health="warn"] .status-dot {
+  background: var(--neon-yellow);
+  box-shadow: 0 0 6px rgba(252, 238, 10, 0.55);
+}
+
+.top-bar .system-heartbeat[data-health="error"] {
+  color: #ff7b7b;
+}
+
+.top-bar .system-heartbeat[data-health="error"] .status-dot {
+  background: var(--neon-red);
+  box-shadow: 0 0 8px rgba(255, 42, 42, 0.7);
+}
+
+/* 4. Non-blocking scoped tab loading mask (NEVER lock top-bar or main-tabs!) */
+.main-tab-pane.loading::before {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  z-index: 41;
+  transform: none;
+}
+
+.tab-loading-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  min-height: 180px;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 48px;
+  background: rgba(3, 7, 13, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+/* 5. Unified modals, responsive sizing & native confirm dialog */
+.modal .modal-content {
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 32px);
+  box-sizing: border-box;
+}
+
+.modal .modal-content:not(.decision-modal-content):not(.tool-modal-content):not(.scanner-perf-modal-content):not(.backtest-apply-preview-modal):not(.reset-config-modal-content):not(.paper-action-modal-content) {
+  width: min(520px, calc(100vw - 24px));
+  overflow-y: auto;
+}
+
+.modal .modal-content[style*="max-width"] {
+  width: calc(100vw - 24px);
+}
+
+.modal .modal-content.decision-modal-content {
+  width: min(960px, calc(100vw - 28px));
+  height: auto;
+  overflow: hidden;
+}
+
+.modal .modal-content.decision-modal-content .modal-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 36px);
+  box-sizing: border-box;
+}
+
+.modal .modal-content.decision-modal-content .decision-modal-body {
+  height: auto;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.modal .modal-content.tool-modal-content,
+.modal .modal-content.backtest-apply-preview-modal {
+  overflow-y: auto;
+}
+
+#manual-order-modal .modal-content {
+  width: min(820px, calc(100vw - 24px));
+}
+
+.modal .cyber-btn {
+  min-height: 38px;
+  border-radius: 0;
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 12px;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+.modal .cyber-btn:not(.btn-danger, .ops-btn-warning, .btn-muted):hover:not(:disabled) {
+  background: rgba(0, 243, 255, 0.12);
+  color: var(--neon-cyan);
+}
+
+.modal .cyber-btn.btn-danger {
+  border-color: var(--neon-red);
+  color: var(--neon-red);
+}
+
+.modal .cyber-btn.btn-danger:hover:not(:disabled) {
+  background: rgba(255, 42, 42, 0.16);
+  color: #ff6b6b;
+}
+
+.modal .cyber-btn.btn-muted {
+  border-color: rgba(159, 194, 215, 0.35);
+  color: var(--text-muted);
+}
+
+.modal .cyber-btn.btn-muted:hover:not(:disabled) {
+  border-color: var(--text-main);
+  color: var(--text-main);
+  background: rgba(159, 194, 215, 0.08);
+}
+
+.modal .cyber-input {
+  background: var(--surface-input);
+  color: var(--text-main);
+  border-color: rgba(159, 194, 215, 0.3);
+  border-radius: 0;
+  font-family: var(--font-cn-sans), sans-serif;
+}
+
+dialog.quant-confirm-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid rgba(0, 243, 255, 0.35);
+  background: var(--bg-panel-solid);
+  color: var(--text-main);
+  width: min(460px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.65);
+  font-family: var(--font-cn-sans), sans-serif;
+}
+
+dialog.quant-confirm-dialog::backdrop {
+  background: rgba(3, 5, 10, 0.72);
+  backdrop-filter: blur(2px);
+}
+
+.quant-confirm-inner {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quant-confirm-inner .panel-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+}
+
+.quant-confirm-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-main);
+}
+
+.quant-confirm-detail {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 2px solid var(--neon-yellow);
+  background: rgba(252, 238, 10, 0.06);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.quant-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+/* 6. Cross-module action links, stream status & stale snapshot banners */
+.portfolio-action-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.portfolio-link-btn,
+.signal-quick-btn,
+.diagnostic-jump-btn {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 11px;
+  border-color: rgba(159, 194, 215, 0.3);
+  color: var(--text-muted);
+}
+
+.portfolio-link-btn:hover:not(:disabled),
+.signal-quick-btn:hover:not(:disabled),
+.diagnostic-jump-btn:hover:not(:disabled) {
+  border-color: var(--neon-cyan);
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.09);
+}
+
+.signal-action-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.signal-action-block > .cyber-btn {
+  flex: 0 0 auto;
+  width: auto;
+  white-space: nowrap;
+}
+
+.signal-card-quick-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.signal-quick-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.scanner-stream-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  border: 1px solid var(--line-subtle);
+  color: var(--text-muted);
+  margin-left: 8px;
+}
+
+.scanner-stream-badge[data-tone="ok"] {
+  border-color: rgba(10, 255, 96, 0.35);
+  color: #8ee8b5;
+}
+
+.scanner-stream-badge[data-tone="warn"] {
+  border-color: rgba(252, 238, 10, 0.45);
+  color: var(--neon-yellow);
+}
+
+.dashboard-position-row[data-dash-symbol] {
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.dashboard-position-row[data-dash-symbol]:hover {
+  background: rgba(0, 243, 255, 0.05);
+}
+
+.dashboard-position-more {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line-subtle);
+}
+
+.dashboard-position-more-btn {
+  width: 100%;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-color: rgba(159, 194, 215, 0.28);
+}
+
+.dashboard-stale-note {
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--neon-yellow);
+  border: 1px solid rgba(252, 238, 10, 0.35);
+  background: rgba(252, 238, 10, 0.06);
+}
+
+.diagnostic-jump-btn {
+  margin-left: 6px;
+  margin-top: 4px;
+  white-space: nowrap;
+}
+
+/* 7. Universal sortable table headers */
+table:not([data-no-sort="true"]) thead th:not([data-no-sort="true"]) {
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+}
+
+table:not([data-no-sort="true"]) thead th:not([data-no-sort="true"]):hover {
+  color: var(--neon-cyan);
+}
+
+table thead th[aria-sort="ascending"]::after {
+  content: " ▲";
+  font-size: 0.72em;
+  color: var(--neon-cyan);
+}
+
+table thead th[aria-sort="descending"]::after {
+  content: " ▼";
+  font-size: 0.72em;
+  color: var(--neon-cyan);
+}
+
+/* 8. Global keyboard accessibility (:focus-visible) */
+:where(button, a[href], input, select, textarea, summary, [tabindex="0"]):focus-visible,
+.cyber-input:focus-visible,
+.decision-history-card:focus-visible {
+  outline: 2px solid var(--neon-cyan);
+  outline-offset: 2px;
+}
+
+/* 9. Mobile touch targets (>= 44px) & preserve backtest candidate visibility */
+@media (max-width: 768px) {
+  .trade-page-btn,
+  .scanner-review-mini-btn,
+  .backtest-archive-tabs button,
+  .holding-filters button,
+  .holding-filters input,
+  .holding-filters select,
+  .holding-pager button,
+  .trading-audit .cyber-btn,
+  .trading-audit .audit-workspace-links button,
+  .portfolio-link-btn,
+  .signal-quick-btn,
+  .diagnostic-jump-btn,
+  .modal .cyber-btn,
+  dialog.quant-confirm-dialog .cyber-btn {
+    min-height: 44px;
+  }
+
+  #quant-view-workbench #sw-drafts button.sw-delete {
+    min-height: 44px;
+  }
+
+  .config-help-trigger {
+    position: relative;
+  }
+
+  .config-help-trigger::after {
+    content: "";
+    position: absolute;
+    inset: -11px;
+  }
+
+  /* Keep all backtest candidates reachable on mobile instead of silently hiding >=4th */
+  .backtest-candidate-rows .backtest-candidate-row:nth-child(n+4) {
+    display: flex;
+  }
+
+  #manual-order-modal .modal-inner > div:last-child {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  #manual-order-modal .modal-inner > div:last-child .cyber-btn {
+    white-space: nowrap;
+    flex: 1 1 auto;
+  }
+}
+
+/* 10. Complete prefers-reduced-motion coverage */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 11. Google OAuth callback & session restore busy indicator in login modal */
+#login-modal .login-busy-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border: 1px solid rgba(0, 243, 255, 0.42);
+  background: rgba(0, 243, 255, 0.08);
+  box-shadow: inset 3px 0 0 var(--neon-cyan);
+}
+
+#login-modal .login-busy-spinner {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border: 2.5px solid rgba(0, 243, 255, 0.22);
+  border-top-color: var(--neon-cyan);
+  border-radius: 50%;
+  animation: spin 0.85s linear infinite;
+}
+
+#login-modal .login-busy-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+#login-modal .login-busy-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--neon-cyan);
+  line-height: 1.4;
+}
+
+#login-modal .login-busy-copy span {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#login-modal[data-auth-busy] #login-form,
+#login-modal[data-auth-busy] #google-login-options {
+  opacity: 0.42;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}

@@ -1,0 +1,60 @@
+name: Bug 反馈 / Bug Report
+description: 反馈程序缺陷、交易所兼容问题或界面异常 / Report a bug or unexpected behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **安全提示**：请勿在 Issue 中粘贴任何 `.env`、API Key / Secret、账户密码、真实私钥或私人服务器 IP！
+        若发现可被利用的安全漏洞，请依照 `SECURITY.md` 私密上报，不要公开披露。
+
+  - type: dropdown
+    id: exchange
+    attributes:
+      label: 交易所与环境 / Exchange & Environment
+      options:
+        - Binance USDT-M (Testnet)
+        - Binance USDT-M (Mainnet)
+        - OKX (Testnet)
+        - OKX (Mainnet)
+        - Gate.io (Testnet)
+        - Gate.io (Mainnet)
+        - 本地离线 / 回测
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 清晰描述发生了什么，以及你预期的正常行为。
+      placeholder: 例如：在 4H 引擎触发 +2.0R 分批止盈时，页面未刷新原生止损价……
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 启动配置与运行模式（纯量化 / AI循环 / 信号扫描）
+        2. 执行的操作
+        3. 观察到的异常现象
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关脱敏日志 / Sanitized Logs
+      description: 请粘贴关键错误堆栈，并确保已移除任何凭据、IP 与域名。
+      render: shell
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境 / Runtime Environment
+      placeholder: "Node.js v20.19.0 / Ubuntu 22.04 / Windows 11"
+    validations:
+      required: true
