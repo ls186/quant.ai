@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { evaluateMidTerm4hPartialTpPlan } from "../../src/quant/rangeAdaptiveExit";
+import { evaluateMidTerm4hPartialTpPlan, isRangeAdaptiveEligiblePosition } from "../../src/quant/rangeAdaptiveExit";
 
 const solIntent = JSON.stringify({
   midTermTrend4h: {
@@ -76,4 +76,18 @@ const longHit = evaluateMidTerm4hPartialTpPlan({
 assert.equal(longHit.triggered, true);
 assert.ok(longHit.breakevenStopPrice !== null && Math.abs(longHit.breakevenStopPrice - 100.15) < 1e-6);
 
-console.log("PASS midTerm4hPartialTp: +2.0R 50% TP1, fee-buffered breakeven, dust guard & dedup verified");
+// 6. 4H 中长线趋势引擎单必须豁免 1h ADX 震荡态自适应止盈计算与日志
+assert.equal(
+  isRangeAdaptiveEligiblePosition({ riskProfile: "medium_term", intentNote: solIntent, openedStrategy: "midterm_4h_ema20_gtx" }),
+  false,
+);
+assert.equal(
+  isRangeAdaptiveEligiblePosition({ riskProfile: "medium_term", intentNote: "", openedStrategy: "midterm_4h_ema20_gtx" }),
+  false,
+);
+assert.equal(
+  isRangeAdaptiveEligiblePosition({ riskProfile: "medium_term", intentNote: "AI 自主趋势", openedStrategy: "ai_autonomous" }),
+  true,
+);
+
+console.log("PASS midTerm4hPartialTp: +2.0R 50% TP1, fee-buffered breakeven, dust guard, adaptive-exit exclusion & dedup verified");
