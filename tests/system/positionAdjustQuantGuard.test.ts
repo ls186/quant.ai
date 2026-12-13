@@ -81,6 +81,7 @@ assert.deepEqual(own4h, {
 	allowMidTerm4hTp1: true,
 	allowTrailingStop: false,
 	allowDynamicAdjust: false,
+	allowGeneralSoftStopLoss: false,
 	reason: "midterm_4h_trend_engine",
 });
 const own15m = resolvePositionMonitorOwnership({ pureRangeExitEnabled: true, intentNote: pureQuantIntent, openedStrategy: "multi_quant:range_reversion" });
@@ -90,6 +91,7 @@ assert.deepEqual(own15m, {
 	allowMidTerm4hTp1: false,
 	allowTrailingStop: false,
 	allowDynamicAdjust: false,
+	allowGeneralSoftStopLoss: false,
 	reason: "pure_quant_range_exit",
 });
 const ownGeneral = resolvePositionMonitorOwnership({ pureRangeExitEnabled: true, intentNote: "AI", openedStrategy: "ai_autonomous" });
@@ -99,6 +101,7 @@ assert.deepEqual(ownGeneral, {
 	allowMidTerm4hTp1: false,
 	allowTrailingStop: true,
 	allowDynamicAdjust: true,
+	allowGeneralSoftStopLoss: true,
 });
 
 console.log("PASS positionAdjustQuantGuard: ownership matrix, 4H midterm & 15m pure-exit bypass verified");

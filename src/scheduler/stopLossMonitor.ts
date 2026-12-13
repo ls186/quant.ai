@@ -1,6 +1,6 @@
 import { calculateSoftStopThreshold, nextAccumulatedConfirmation, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
-import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hTrendPosition } from "../quant/executionContext";
+import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hTrendPosition, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { readQuantExitPolicy, quantExitAtPrice } from "../quant/exitPolicy";
 import { capturePositionExitBasis, tradeExitContext, VALIDATION_PROFIT_EXIT_REASON, type PositionExitBasis } from "../quant/exitContext";
 import { readValidationProfitExit } from "../quant/validationProfitExit";
@@ -368,6 +368,8 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       WHERE ABS(CAST(quantity AS REAL)) > 0
     `);
     const logicalPositions = composeLogicalMonitorPositions(activePositions, dbResult.rows as any[]);
+    const pureRangeExitEnabled =
+      (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "false")).trim().toLowerCase() === "true";
     const validationChecks: Array<{ position: (typeof logicalPositions)[number]; expiresAt: number;
       close: typeof executeStopLossClose; hardPnl: number; threshold: number }> = [];
 
@@ -861,6 +863,18 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       }
 
       // 固定退出、持仓到期和 scalp 结构退出不受软止损开关/等待时间影响。
+      const stopOwnership = resolvePositionMonitorOwnership({
+        pureRangeExitEnabled,
+        intentNote: logicalPosition.localRow?.intent_note,
+        openedStrategy: logicalPosition.localRow?.opened_strategy,
+      });
+      const hasExplicitStopPrice = Number.isFinite(stopPrice as number) && (stopPrice as number) > 0;
+      if (!stopOwnership.allowGeneralSoftStopLoss && hasExplicitStopPrice) {
+        pendingStopLoss.delete(key);
+        pendingStopLossTiming.delete(key);
+        logger.debug(`${symbol} 持仓归属 ${stopOwnership.owner} 且已设显式止损价 ${String(stopPrice)}，跳过通用软ROI止损（保留硬价位止损与极端止损底线）`);
+        continue;
+      }
       if (!paramsBase.enableCodeLevelProtection) { pendingStopLoss.delete(key); pendingStopLossTiming.delete(key); continue; }
       const minHoldMs = getMinHoldMs(effectiveParamsForPosition, "stopLoss");
       if (openedAt > 0 && now - openedAt < minHoldMs) { pendingStopLoss.delete(key); pendingStopLossTiming.delete(key); continue; }

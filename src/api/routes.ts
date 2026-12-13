@@ -11459,7 +11459,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   app.get("/api/midterm-4h/status", async (c) => {
     try {
       const { getMidTerm4hTrendStatus } = await import("../services/midTermTrendEngine");
-      return c.json({ success: true, ...(await getMidTerm4hTrendStatus(dbClient)) });
+      return c.json({ success: true, ...(await getMidTerm4hTrendStatus(dbClient, Date.now(), getLatestPositionsSnapshot() || undefined)) });
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     }

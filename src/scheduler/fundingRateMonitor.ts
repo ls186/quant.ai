@@ -37,6 +37,7 @@ import { createClient } from "../database/runtimeClient";
 import { getFundingRateFromCache } from "../services/cacheTools";
 import { getTradingStrategy, getStrategyParams } from "../agents/tradingAgent";
 import { getEffectiveProtectionParams } from "../services/riskConfigService";
+import { getRuntimeNumber } from "../utils/runtimeConfig";
 import { runDecisionOnce } from "./tradingLoop";
 
 const logger = createLogger({ name: "funding-rate-monitor", level: "info" });
@@ -157,6 +158,7 @@ export async function runFundingRateCheck(positionsSnapshot?: any[]): Promise<vo
     const activeKeys = new Set<string>();
     const client = createExchangeClient();
     const historyCache = new Map<string, FundingRateHistoryPoint[]>();
+    const refreshTtlMs = Math.max(60_000, await getRuntimeNumber("FUNDING_RATE_CACHE_TTL_MS", 300_000));
     for (const row of dbResult.rows) {
       const symbol = normalizeFundingSymbol(row.symbol);
       if (!activeSymbols.has(symbol)) continue;
@@ -166,7 +168,7 @@ export async function runFundingRateCheck(positionsSnapshot?: any[]): Promise<vo
       const positionKey = String(row.position_uid || `${symbol}:${side}:${openedAt}`);
       activeKeys.add(positionKey);
       const cached = fundingAccumulators.get(positionKey);
-      if (cached && Date.now() - cached.lastUpdateAt < 60000) continue;
+      if (cached && Date.now() - cached.lastUpdateAt < refreshTtlMs) continue;
       let history = historyCache.get(symbol);
       if (!history) {
         const earliest = Math.min(...dbResult.rows.filter(r => normalizeFundingSymbol(r.symbol) === symbol).map(r => new Date(String(r.opened_at)).getTime()).filter(Number.isFinite));

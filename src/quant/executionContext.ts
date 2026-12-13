@@ -217,12 +217,14 @@ export interface PositionMonitorOwnership {
 	allowTrailingStop: boolean;
 	/** 允许通用 1h 动态仓位（金字塔加仓 / 主动减仓 / 低效退出 / 回本退出） */
 	allowDynamicAdjust: boolean;
+	/** 允许通用软 ROI% 止损（含时间衰减与盈利感知止损线；硬价位止损与极端亏损底线始终生效） */
+	allowGeneralSoftStopLoss: boolean;
 	reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit";
 }
 
 /**
  * 统一持仓退出监控所有权矩阵（单一真源）：
- * partialProfitMonitor / trailingStopMonitor / positionAdjustMonitor 统一查询此矩阵，
+ * partialProfitMonitor / trailingStopMonitor / positionAdjustMonitor / stopLossMonitor 统一查询此矩阵，
  * 避免新增策略引擎时某一监控器漏加豁免导致跨策略误平。
  */
 export function resolvePositionMonitorOwnership(input: {
@@ -237,6 +239,7 @@ export function resolvePositionMonitorOwnership(input: {
 			allowMidTerm4hTp1: true,
 			allowTrailingStop: false,
 			allowDynamicAdjust: false,
+			allowGeneralSoftStopLoss: false,
 			reason: "midterm_4h_trend_engine",
 		};
 	}
@@ -247,6 +250,7 @@ export function resolvePositionMonitorOwnership(input: {
 			allowMidTerm4hTp1: false,
 			allowTrailingStop: false,
 			allowDynamicAdjust: false,
+			allowGeneralSoftStopLoss: false,
 			reason: "pure_quant_range_exit",
 		};
 	}
@@ -256,6 +260,7 @@ export function resolvePositionMonitorOwnership(input: {
 		allowMidTerm4hTp1: false,
 		allowTrailingStop: true,
 		allowDynamicAdjust: true,
+		allowGeneralSoftStopLoss: true,
 	};
 }
 

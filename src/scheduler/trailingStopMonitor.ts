@@ -418,6 +418,13 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
         durablePeakAt = saved.at;
       }
       
+      const trailingOwnership = resolvePositionMonitorOwnership({
+        pureRangeExitEnabled,
+        intentNote: logicalPosition.localRow?.intent_note,
+        openedStrategy: logicalPosition.localRow?.opened_strategy,
+      });
+      const trailingAutoCloseActive = autoCloseEnabled && trailingOwnership.allowTrailingStop;
+
       // 获取或初始化盈利历史记录
       let history = positionPnlHistory.get(key);
       if (!history) {
@@ -428,7 +435,7 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
           peakHoldSince: durablePeakAt > 0 ? durablePeakAt : now,
         };
         positionPnlHistory.set(key, history);
-        logger.info(`${symbol} 开始跟踪峰值盈利${autoCloseEnabled ? '和移动止盈' : '（仅更新峰值）'}，初始盈利: ${pnlPercent.toFixed(2)}%`);
+        logger.info(`${symbol} 开始跟踪峰值盈利${trailingAutoCloseActive ? '和移动止盈' : '（仅更新峰值）'}，初始盈利: ${pnlPercent.toFixed(2)}%`);
       }
       
       // 增加检查次数
@@ -449,25 +456,20 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
       // 更新最后检查时间
       history.lastCheckTime = now;
 
-      if (openedAtMs > 0 && now - openedAtMs < minHoldMs) {
-        pendingTrailingStop.delete(key);
-        logger.info(`${symbol} 最小持仓时长保护：已持仓 ${Math.floor((now - openedAtMs)/1000)} 秒，暂不执行移动止盈`);
-        continue;
-      }
-      
-      // ===== 可选功能：移动止盈自动平仓（仅波段策略）=====
+      // ===== 可选功能：移动止盈自动平仓（仅通用波段策略）=====
       if (!autoCloseEnabled) {
         // 非波段策略：仅更新峰值，不执行自动平仓
         continue;
       }
-      const trailingOwnership = resolvePositionMonitorOwnership({
-        pureRangeExitEnabled,
-        intentNote: logicalPosition.localRow?.intent_note,
-        openedStrategy: logicalPosition.localRow?.opened_strategy,
-      });
       if (!trailingOwnership.allowTrailingStop) {
         pendingTrailingStop.delete(key);
         logger.debug(`${symbol} 持仓归属 ${trailingOwnership.owner}，跳过通用移动止盈`);
+        continue;
+      }
+
+      if (openedAtMs > 0 && now - openedAtMs < minHoldMs) {
+        pendingTrailingStop.delete(key);
+        logger.info(`${symbol} 最小持仓时长保护：已持仓 ${Math.floor((now - openedAtMs)/1000)} 秒，暂不执行移动止盈`);
         continue;
       }
       

@@ -2,6 +2,7 @@
 export const safetySuites = {
   fast: [
     'positionAdjustQuantGuard.test.ts',
+    'binancePositionFundingOverlap.test.ts',
     'midTerm4hPartialTp.test.ts',
     'capitalScaling.test.ts',
     'auditRetentionAnd4hSizing.test.ts',

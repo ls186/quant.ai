@@ -702,6 +702,7 @@ function parseDetailsMetrics(rawJson: unknown): MidTerm4hSymbolStatus["metrics"]
 export async function getMidTerm4hTrendStatus(
   db: Client = defaultDb,
   now = Date.now(),
+  livePositions?: any[],
 ): Promise<MidTerm4hStatusSnapshot> {
   await initMidTermTrendStorage(db);
 
@@ -810,18 +811,48 @@ export async function getMidTerm4hTrendStatus(
        WHERE opened_strategy='midterm_4h_ema20_gtx'
        ORDER BY opened_at DESC`,
     );
-    activePositions = (posRes.rows as any[]).map((r) => ({
-      symbol: normalizeSymbol(String(r.symbol || "")),
-      side: String(r.side || "").toLowerCase(),
-      quantity: Number(r.quantity || 0),
-      entryPrice: Number(r.entry_price || 0),
-      currentPrice: Number(r.current_price || 0),
-      unrealizedPnl: Number(r.unrealized_pnl || 0),
-      leverage: Number(r.leverage || 1),
-      stopLoss: Number(r.stop_loss) > 0 ? Number(r.stop_loss) : null,
-      takeProfit: Number(r.profit_target) > 0 ? Number(r.profit_target) : null,
-      openedAt: r.opened_at ? String(r.opened_at) : null,
-    }));
+    const liveByKey = new Map<string, { markPrice: number; unrealizedPnl: number | null; size: number }>();
+    for (const lp of Array.isArray(livePositions) ? livePositions : []) {
+      const rawSize = Number(lp?.size ?? lp?.positionAmt ?? 0);
+      if (!Number.isFinite(rawSize) || rawSize === 0) continue;
+      const lpSym = normalizeSymbol(String(lp?.contract || lp?.symbol || ""));
+      const rawSide = String(lp?.positionSide || lp?.side || "").toLowerCase();
+      const lpSide = rawSide === "long" || rawSide === "short" ? rawSide : rawSize > 0 ? "long" : "short";
+      const markPrice = Number(lp?.markPrice ?? lp?.mark_price ?? lp?.currentPrice ?? lp?.lastPrice ?? 0);
+      const uplRaw = lp?.unrealisedPnl ?? lp?.unrealizedPnl ?? lp?.unRealizedProfit;
+      const unrealizedPnl = uplRaw !== undefined && uplRaw !== null && Number.isFinite(Number(uplRaw)) ? Number(uplRaw) : null;
+      if (lpSym && Number.isFinite(markPrice) && markPrice > 0) {
+        liveByKey.set(`${lpSym}:${lpSide}`, { markPrice, unrealizedPnl, size: Math.abs(rawSize) });
+      }
+    }
+    activePositions = (posRes.rows as any[]).map((r) => {
+      const symbol = normalizeSymbol(String(r.symbol || ""));
+      const side = String(r.side || "").toLowerCase();
+      const quantity = Number(r.quantity || 0);
+      const entryPrice = Number(r.entry_price || 0);
+      const live = liveByKey.get(`${symbol}:${side}`);
+      const currentPrice = live && live.markPrice > 0 ? live.markPrice : Number(r.current_price || 0);
+      let unrealizedPnl = Number(r.unrealized_pnl || 0);
+      if (live && live.markPrice > 0) {
+        if (live.unrealizedPnl !== null && live.size > 0 && Math.abs(live.size - quantity) <= Math.max(1e-8, quantity * 1e-4)) {
+          unrealizedPnl = live.unrealizedPnl;
+        } else if (entryPrice > 0 && quantity > 0) {
+          unrealizedPnl = (side === "short" ? entryPrice - live.markPrice : live.markPrice - entryPrice) * quantity;
+        }
+      }
+      return {
+        symbol,
+        side,
+        quantity,
+        entryPrice,
+        currentPrice,
+        unrealizedPnl,
+        leverage: Number(r.leverage || 1),
+        stopLoss: Number(r.stop_loss) > 0 ? Number(r.stop_loss) : null,
+        takeProfit: Number(r.profit_target) > 0 ? Number(r.profit_target) : null,
+        openedAt: r.opened_at ? String(r.opened_at) : null,
+      };
+    });
   } catch {
     activePositions = [];
   }

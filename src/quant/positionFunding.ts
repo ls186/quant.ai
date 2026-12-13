@@ -13,6 +13,13 @@ import { inspectPositionFundingEvidence } from "./positionFundingEvidence";
 
 const logger = createLogger({ name: "position-funding", level: "info" });
 
+// Binance 资金费账单不提供持仓方向，已平仓且跨越结算点的仓位重试永远无法自动归属；
+// 后台轮询仅在新成交写入后或显式调用 reconcilePositionFunding 时复核，避免每 15 分钟持续重复请求与告警刷屏。
+const BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS = [
+  "Binance 仓位接近或跨越资金费结算，账单未提供方向，资金费归属待核验",
+  "Binance 账户资金费账单与零资金费结算证据不一致",
+] as const;
+
 type FundingClient = Pick<IExchangeClient, "getPositionStatements" | "getExecutionFills" | "getFundingPayments"> &
   Partial<Pick<IExchangeClient, "getFundingRateHistory">>;
 type MatchResult = ReturnType<typeof matchBinancePositionFunding | typeof matchOkxPositionFunding>;
@@ -116,9 +123,18 @@ export async function syncPositionFunding(db: Client, client: FundingClient) {
     LEFT JOIN quant_position_funding_checks c ON c.environment=f.environment AND c.position_uid=f.position_uid
     WHERE f.environment=? AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.position_uid=f.position_uid AND CAST(p.quantity AS REAL)<>0)
     GROUP BY f.position_uid HAVING SUM(CASE WHEN f.type='close' THEN 1 ELSE 0 END)>0
-    ${binance ? "AND MAX(f.timestamp) BETWEEN ? AND ? AND MAX(c.proof_id) IS NULL AND COALESCE(MAX(c.checked_at),0) <= ?" : ""}
+    ${binance ? `AND MAX(f.timestamp) BETWEEN ? AND ? AND MAX(c.proof_id) IS NULL
+      AND COALESCE(MAX(c.checked_at),0) <= ?
+      AND NOT (COALESCE(MAX(c.last_error),'') IN (?,?) AND MAX(f.timestamp) <= COALESCE(MAX(c.checked_at),0))` : ""}
     ORDER BY COALESCE(MAX(c.checked_at),0),MAX(f.timestamp) DESC LIMIT ?`, args: [environment,
-      ...(binance ? [now - 79 * 86400000, now - BINANCE_POSITION_FUNDING_DELAY_MS, now - 15 * 60_000, 1] : [3])] })).rows;
+      ...(binance ? [
+        now - 79 * 86400000,
+        now - BINANCE_POSITION_FUNDING_DELAY_MS,
+        now - 15 * 60_000,
+        BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[0],
+        BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[1],
+        1,
+      ] : [3])] })).rows;
   for (const row of due) {
     try { await reconcilePositionFunding(db, client, String(row.position_uid)); }
     catch (error) { logger.warn(`仓位资金费核验未完成 (${String(row.position_uid)}): ${tradingErrorMessage(error)}`); }
