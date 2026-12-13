@@ -932,7 +932,7 @@
   #tab-portfolio .portfolio-positions-table .portfolio-symbol-cell { grid-column: span 2; }
   #tab-portfolio .portfolio-positions-table .portfolio-action-cell { grid-column: 1 / -1; }
   #tab-portfolio .portfolio-positions-table .portfolio-action-group { display: flex; justify-content: flex-start; gap: 6px; }
-  #tab-portfolio .portfolio-positions-table .portfolio-dual-cell::before, #tab-portfolio .portfolio-positions-table [data-label="收益率"]::before { content: attr(data-label); display: block; color: var(--text-dim); font-size: 11px; }
+  #tab-portfolio .portfolio-positions-table .portfolio-dual-cell::before, #tab-portfolio .portfolio-positions-table .portfolio-roe-cell::before { content: attr(data-label); display: block; color: var(--text-dim); font-size: 11px; }
   #tab-portfolio .portfolio-summary { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; }
   #tab-portfolio .portfolio-summary-header { grid-column: 1 / -1; margin: 0; padding-bottom: 8px; }
 }

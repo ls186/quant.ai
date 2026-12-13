@@ -888,7 +888,7 @@ class TradingMonitor {
             if (!current()) return;
             if (!Array.isArray(data.history)) throw new Error('账户历史响应无效');
             this.equityChartCurrency = data.equityCurrency === 'USD' ? 'USD' : 'USDT';
-            this.setTxt('equity-chart-label', this.equityChartCurrency === 'USD' ? '折算权益（USD）' : '账户权益（USDT）');
+            QuantI18n.bind(document.getElementById('equity-chart-label'), this.equityChartCurrency === 'USD' ? '折算权益（USD）' : '账户权益（USDT）');
             this.equityHistory = this.normalizeEquityHistory(data.history);
             const hasWallet = this.equityHistory.some(row => row.walletBalanceUsdt !== null);
             const walletLegend = document.getElementById('wallet-chart-label');
@@ -1342,11 +1342,11 @@ class TradingMonitor {
         const matches = positions?.filter(pos => this.normalizeChartSymbol(pos.symbol) === this.tradeChart.symbol) || [];
         const position = matches.find(pos => this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid) === this._selectedPositionKey) || matches[0];
         this._selectedPositionKey = position ? this.posKey(position.symbol, position.side, position.positionUid || position.position_uid) : '';
-        const selection = position ? [
-            position.symbol, String(position.side).toLowerCase() === 'long' ? '多' : '空',
+        const selection = t => position ? [
+            position.symbol, t(String(position.side).toLowerCase() === 'long' ? '多' : '空'),
             Number(position.unrealizedPnl || 0).toFixed(2)
         ].filter(Boolean).join(' · ') : '';
-        this.setTxt('position-selection', selection);
+        QuantI18n.bind(document.getElementById('position-selection'), selection);
         for (const row of panel.querySelectorAll('[data-pos-key]')) row.classList.toggle('is-selected', row.dataset.posKey === this._selectedPositionKey);
         if (!this.tradeCandleSeries) return;
         const lines = this._positionLines ??= new Map();
@@ -2039,7 +2039,7 @@ class TradingMonitor {
                 walletValue.textContent = Number.isFinite(usdt) ? usdt.toFixed(2) : '--';
                 walletValue.title = Number.isFinite(usdt) ? `${usdt} USDT` : '';
             }
-            this.setTxt('account-equity-label', equityCurrency === 'USD' ? '折算权益' : '账户权益');
+            QuantI18n.bind(document.getElementById('account-equity-label'), equityCurrency === 'USD' ? '折算权益' : '账户权益');
             this.setTxt('account-equity-unit', equityCurrency || '--');
             this.setTxt('account-value', equityCurrency ? `$${totalVal.toFixed(2)}` : '--');
             this.setTxt('available-balance', `$${data.availableBalance.toFixed(2)}`);
@@ -2071,10 +2071,10 @@ class TradingMonitor {
             if (changeCaption) {
                 const change = summary.dayChange;
                 const reasons = { insufficient_history: '历史不足 24 小时', reference_gap: '24 小时前记录缺失', invalid_reference: '历史基准无效', invalid_account: '账户数据无效' };
-                changeCaption.textContent = change?.available
+                const caption = change?.available
                     ? (equityCurrency === 'USD' ? 'USD 折算权益差' : '滚动权益差 · 非平仓盈亏')
                     : (reasons[change?.reason] || '暂无可用对比数据');
-                if (data.stale) changeCaption.textContent += ' · 历史快照';
+                QuantI18n.bind(changeCaption, t => t(caption) + (data.stale ? t(' · 历史快照') : ''));
             }
             const drawdownPercent = summary.nativeDrawdown ? summary.nativeDrawdown.percent : Number(summary.drawdownPercent || 0);
             const drawdownEl = document.getElementById('asset-drawdown');
@@ -2082,7 +2082,7 @@ class TradingMonitor {
                 drawdownEl.textContent = Number.isFinite(drawdownPercent) ? `${drawdownPercent.toFixed(2)}%` : '--';
                 drawdownEl.style.color = drawdownPercent >= 10 ? 'var(--neon-red)' : drawdownPercent >= 5 ? 'var(--neon-yellow)' : 'var(--text-main)';
             }
-            this.setTxt('asset-drawdown-caption', summary.nativeDrawdown ? '相对 USDT 风控峰值' : '相对历史峰值');
+            QuantI18n.bind(document.getElementById('asset-drawdown-caption'), summary.nativeDrawdown ? '相对 USDT 风控峰值' : '相对历史峰值');
             const riskMeter = document.getElementById('asset-risk-meter');
             if (riskMeter) {
                 const riskPos = Number(summary.riskPositionPercent || 0);
@@ -2099,16 +2099,16 @@ class TradingMonitor {
                 riskDistanceEl.textContent = Number.isFinite(distanceToStop) ? `距止损 ${distanceToStop.toFixed(2)}` : '--';
                 riskDistanceEl.style.color = distanceToStop <= 0 ? 'var(--neon-red)' : distanceToStop <= Math.max(100, equity * 0.05) ? 'var(--neon-yellow)' : 'var(--neon-green)';
             }
-            this.setTxt('dashboard-account-status', data.stale ? '正在展示历史账户快照，实时数据待核验。' : '');
+            QuantI18n.bind(document.getElementById('dashboard-account-status'), data.stale ? '正在展示历史账户快照，实时数据待核验。' : '');
         } catch {
-            this.setTxt('dashboard-account-status', '账户数据读取失败；已有数据可能过期。');
+            QuantI18n.bind(document.getElementById('dashboard-account-status'), '账户数据读取失败；已有数据可能过期。');
         }
     }
 
     async loadStrategyData() {
         try {
             const data = await this.fetchJsonOnce('strategy', '/api/strategy', { timeoutMs: 8000, cacheMs: 10000 });
-            this.setTxt('strategy-badge', data.strategyName || 'AI-HYBRID');
+            QuantI18n.bind(document.getElementById('strategy-badge'), () => data.strategyName || 'AI-HYBRID');
             this.setTxt('strategy-info-inline', `${data.intervalMinutes}m | ${data.leverageRange}x | PROT:${data.enableCodeLevelProtection?'HARD':'SOFT'}`);
         } catch (e) {
             const inlineEl = document.getElementById('strategy-info-inline');
@@ -2216,12 +2216,12 @@ class TradingMonitor {
             tone = 'danger';
             const restriction = mode === 'close_only' ? '只允许平仓' : '暂停开新仓';
             const cause = safety.accountHalt.reason || '请核对恢复条件';
-            reason = [restriction, cause].join(' · ');
+            reason = t => [t(restriction), t(cause)].join(' · ');
         } else if (accountRisk?.riskBasisUnavailable || accountRisk?.blockNewByDrawdown) {
             label = '暂停开新仓';
             tone = 'danger';
             reason = accountRisk.riskBasisUnavailable
-                ? 'USDT 风控数据待核验。' : `账户回撤 ${Number(accountRisk.drawdownPercent).toFixed(2)}%，已达禁开线。`;
+                ? 'USDT 风控数据待核验。' : t => t('账户回撤 {percent}%，已达禁开线。', { percent: Number(accountRisk.drawdownPercent).toFixed(2) });
         } else if (accountRisk?.lossLocked) {
             label = '账户亏损锁定';
             tone = 'danger';
@@ -2243,18 +2243,20 @@ class TradingMonitor {
             tone = dataQuality?.ok === true ? 'ok' : 'warn';
             reason = '开仓仍需通过策略和单笔风控检查。';
         }
-        if (dataQuality?.ok === false) {
-            const age = dataQuality.lastProcessAgeMs;
-            reason += Number.isFinite(age) && age >= 0
-                ? ` · 扫描数据 ${Math.round(age / 1000)} 秒未更新`
-                : ' · 数据质量异常';
-        }
+        const age = dataQuality?.lastProcessAgeMs;
         this.setOpsText('ops-safety-mode', label, tone);
-        this.setTxt('overview-risk-reason', reason);
+        QuantI18n.bind(document.getElementById('ops-safety-mode'), label);
+        QuantI18n.bind(document.getElementById('overview-risk-reason'), t => {
+            const message = typeof reason === 'function' ? reason(t) : t(reason);
+            if (dataQuality?.ok !== false) return message;
+            return message + (Number.isFinite(age) && age >= 0
+                ? t(' · 扫描数据 {seconds} 秒未更新', { seconds: Math.round(age / 1000) })
+                : t(' · 数据质量异常'));
+        });
         const observed = accountRisk?.observedAt ? new Date(accountRisk.observedAt) : null;
-        this.setTxt('overview-risk-time', observed && Number.isFinite(observed.getTime())
-            ? `账户快照 ${observed.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}`
-            : '账户快照时间未知');
+        QuantI18n.bind(document.getElementById('overview-risk-time'), t => observed && Number.isFinite(observed.getTime())
+            ? t('账户快照 {time}', { time: observed.toLocaleString(document.documentElement.lang, { timeZone: 'Asia/Shanghai', hour12: false }) })
+            : t('账户快照时间未知'));
     }
 
     async runRiskDrill() {
@@ -2503,7 +2505,11 @@ class TradingMonitor {
 
             if (!listEl) return;
             if (positions.length === 0) {
-                listEl.innerHTML = '<div class="dashboard-empty">暂无活动仓位</div>';
+                const empty = document.createElement('div');
+                empty.className = 'dashboard-empty';
+                QuantI18n.bind(empty, '暂无活动仓位');
+                listEl.replaceChildren(empty);
+                listEl._dashPosMarkup = null;
                 return;
             }
 
@@ -2537,12 +2543,15 @@ class TradingMonitor {
                 `;
             }).join('');
             const moreHtml = remainCount > 0
-                ? `<div class="dashboard-position-more"><button type="button" class="cyber-btn btn-muted dashboard-position-more-btn" data-open-portfolio-all="1">还有 ${remainCount} 个活动持仓 · 点击查看全部与管理</button></div>`
+                ? `<div class="dashboard-position-more"><button type="button" class="cyber-btn btn-muted dashboard-position-more-btn" data-open-portfolio-all="1"></button></div>`
                 : '';
             const nextMarkup = rowsHtml + moreHtml;
             if (listEl._dashPosMarkup !== nextMarkup) {
                 listEl.innerHTML = nextMarkup;
                 listEl._dashPosMarkup = nextMarkup;
+            }
+            if (remainCount > 0) {
+                QuantI18n.bind(listEl.querySelector('[data-open-portfolio-all]'), '还有 {count} 个活动持仓 · 点击查看全部与管理', { count: remainCount });
             }
             this._hasLoadedDashPositions = true;
         } catch (e) {
@@ -2550,14 +2559,20 @@ class TradingMonitor {
                 if (!listEl.querySelector('.dashboard-stale-note')) {
                     const note = document.createElement('div');
                     note.className = 'dashboard-stale-note';
-                    note.textContent = '仓位摘要刷新失败，以下为上次成功快照。';
+                    QuantI18n.bind(note, '仓位摘要刷新失败，以下为上次成功快照。');
                     listEl.prepend(note);
                 }
                 return;
             }
             for (const id of ['dash-position-count', 'dash-position-margin', 'dash-position-pnl']) this.setTxt(id, '--');
             document.getElementById('dash-position-pnl')?.style.removeProperty('color');
-            if (listEl) listEl.innerHTML = '<div class="dashboard-empty">仓位摘要加载失败</div>';
+            if (listEl) {
+                const empty = document.createElement('div');
+                empty.className = 'dashboard-empty';
+                QuantI18n.bind(empty, '仓位摘要加载失败');
+                listEl._dashPosMarkup = null;
+                listEl.replaceChildren(empty);
+            }
         }
     }
 
@@ -2570,7 +2585,7 @@ class TradingMonitor {
             const filtered = data.positions.filter(pos => !this._recentlyClosedSymbols.has(this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid)));
             const riskStates = {queued:'等待退出', closing:'退出中', reconciling:'成交待核对', blocked:'退出需核对'};
             const alerts = filtered.filter(pos => riskStates[pos.exitProgress?.state]);
-            this.setTxt('portfolio-positions-status', alerts.map(pos => pos.symbol + ' ' + riskStates[pos.exitProgress.state]).join(' · '));
+            QuantI18n.bind(document.getElementById('portfolio-positions-status'), t => alerts.map(pos => pos.symbol + ' ' + t(riskStates[pos.exitProgress.state])).join(' · '));
             this.updatePortfolioPositionSummary(filtered);
             this._portfolioPositions = filtered;
             if (!this._tradeChartDefaultResolved && filtered.length) {
@@ -2585,9 +2600,10 @@ class TradingMonitor {
             this._positionMetaByKey.clear();
             if (filtered.length === 0) {
                 this.updateChartPosition();
-                const emptyMarkup = `<tr class="portfolio-empty-row"><td colspan="6"><div class="portfolio-empty-state"><div class="portfolio-empty-copy"><strong>暂无活动持仓</strong></div><button type="button" class="cyber-btn" data-jump-quant="1">前往量化交易</button></div></td></tr>`;
+                const emptyMarkup = `<tr class="portfolio-empty-row"><td colspan="6"><div class="portfolio-empty-state"><div class="portfolio-empty-copy"><strong data-i18n>暂无活动持仓</strong></div><button type="button" class="cyber-btn" data-jump-quant="1" data-i18n>前往量化交易</button></div></td></tr>`;
                 if (tbody._posMarkup !== emptyMarkup) {
                     tbody.innerHTML = emptyMarkup;
+                    QuantI18n.apply(tbody);
                     tbody._posMarkup = emptyMarkup;
                 }
                 return;
@@ -2607,12 +2623,12 @@ class TradingMonitor {
                 const rawSide = String(pos.side || '');
                 const rawUid = String(pos.positionUid || pos.position_uid || '');
                 const btn = exitLabel
-                    ? `<span class="tag portfolio-closing-tag" title="${this.escapeHtml(pos.exitProgress.message || '')}">${this.escapeHtml(exitLabel)}</span>`
+                    ? `<span class="tag portfolio-closing-tag" data-i18n data-i18n-attrs title="${this.escapeHtml(pos.exitProgress.message || '')}">${this.escapeHtml(exitLabel)}</span>`
                     : this.isLoggedIn
                     ? (this._closingSymbols.has(this.posKey(rawSymbol, rawSide, rawUid))
-                        ? `<span class="tag portfolio-closing-tag">处理中</span>`
-                        : `<button type="button" class="cyber-btn btn-danger portfolio-close-btn" title="平仓" data-close-position="1" data-close-symbol="${this.escapeHtml(rawSymbol)}" data-close-side="${this.escapeHtml(rawSide)}" data-close-uid="${this.escapeHtml(rawUid)}">平仓</button>`)
-                    : `<span style="color:#444;">锁定</span>`;
+                        ? `<span class="tag portfolio-closing-tag" data-i18n>处理中</span>`
+                        : `<button type="button" class="cyber-btn btn-danger portfolio-close-btn" data-i18n data-i18n-attrs title="平仓" data-close-position="1" data-close-symbol="${this.escapeHtml(rawSymbol)}" data-close-side="${this.escapeHtml(rawSide)}" data-close-uid="${this.escapeHtml(rawUid)}">平仓</button>`)
+                    : `<span style="color:#444;" data-i18n>锁定</span>`;
                 const symbol = this.escapeHtml(rawSymbol || '--');
                 const sideText = this.escapeHtml(isLong ? '多' : side === 'short' ? '空' : side.toUpperCase() || '--');
                 const leverage = Number(pos.leverage) || 0;
@@ -2636,11 +2652,11 @@ class TradingMonitor {
                     shortUid: uidText,
                     exitProgress: pos.exitProgress
                 });
-                const jumpChartBtn = `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-kline="${this.escapeHtml(rawSymbol)}" title="定位该币种 K 线">K线</button>`;
-                const jumpAiBtn = this.isLoggedIn ? `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-ai="${this.escapeHtml(rawSymbol)}" title="查看该币种 AI 决策">决策</button>` : '';
+                const jumpChartBtn = `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-kline="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="定位该币种 K 线">K线</button>`;
+                const jumpAiBtn = this.isLoggedIn ? `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-ai="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="查看该币种 AI 决策">决策</button>` : '';
                 return `
                     <tr data-pos-symbol="${this.escapeHtml(rawSymbol)}" data-pos-key="${this.escapeHtml(positionKey)}">
-                        <td class="text-cyan portfolio-symbol-cell" data-label="合约" data-priority="primary">
+                        <td class="text-cyan portfolio-symbol-cell" data-i18n-attrs data-label="合约" data-priority="primary">
                             <span class="portfolio-symbol-stack" title="${this.escapeHtml(profileTitle)}">
                                 <span class="portfolio-symbol-line">
                                     <span class="portfolio-symbol-name">${symbol}</span>
@@ -2649,32 +2665,33 @@ class TradingMonitor {
                                 ${uidText ? `<span class="position-uid-mini">${this.escapeHtml(uidText)}</span>` : ''}
                             </span>
                         </td>
-                        <td class="portfolio-side-leverage-cell" data-label="方向/杠杆">
-                            <span class="tag ${isLong?'long':'short'}">${sideText}</span>
+                        <td class="portfolio-side-leverage-cell" data-i18n-attrs data-label="方向/杠杆">
+                            <span class="tag ${isLong?'long':'short'}" data-i18n>${sideText}</span>
                             <span class="portfolio-cell-sub mono">${leverage}x</span>
                         </td>
-                        <td class="portfolio-dual-cell mono" data-label="入场/现价">
+                        <td class="portfolio-dual-cell mono" data-i18n-attrs data-label="入场/现价">
                             <span class="portfolio-cell-main">${entryPrice.toFixed(4)}</span>
-                            <span class="portfolio-cell-sub">现 ${currentPrice.toFixed(4)}</span>
+                            <span class="portfolio-cell-sub"><span data-i18n>现</span> ${currentPrice.toFixed(4)}</span>
                         </td>
-                        <td class="portfolio-dual-cell mono" data-label="数量/盈亏">
+                        <td class="portfolio-dual-cell mono" data-i18n-attrs data-label="数量/盈亏">
                             <span class="portfolio-cell-main">${this.escapeHtml(quantityText)}</span>
                             <span class="portfolio-cell-sub" style="color:${pnlColor}">${pnl>0?'+':''}${pnl.toFixed(2)}</span>
                         </td>
-                        <td class="mono" data-label="收益率" style="color:${pnlColor}"><span class="portfolio-cell-value">${this.escapeHtml(roe)}%</span></td>
-                        <td class="portfolio-action-cell" data-label="操作"><span class="portfolio-action-group">${btn}${jumpChartBtn}${jumpAiBtn}</span></td>
+                        <td class="mono portfolio-roe-cell" data-i18n-attrs data-label="收益率" style="color:${pnlColor}"><span class="portfolio-cell-value">${this.escapeHtml(roe)}%</span></td>
+                        <td class="portfolio-action-cell" data-i18n-attrs data-label="操作"><span class="portfolio-action-group">${btn}${jumpChartBtn}${jumpAiBtn}</span></td>
                     </tr>
                 `;
             }).join('');
             if (tbody._posMarkup !== nextMarkup) {
                 tbody.innerHTML = nextMarkup;
+                QuantI18n.apply(tbody);
                 tbody._posMarkup = nextMarkup;
             }
             this.updateChartPosition();
         } catch (e) {
             this._portfolioPositions = undefined;
             this.updateChartPosition();
-            this.setTxt('portfolio-positions-status', '当前持仓读取失败，已显示的记录可能过期。');
+            QuantI18n.bind(document.getElementById('portfolio-positions-status'), '当前持仓读取失败，已显示的记录可能过期。');
             if (!tbody.querySelector('[data-pos-key]')) tbody.replaceChildren();
         }
     }
@@ -3686,7 +3703,7 @@ class TradingMonitor {
             if (pwdInput) pwdInput.disabled = false;
             if (confirmBtn && !this._passwordLoginPending) {
                 confirmBtn.disabled = false;
-                confirmBtn.textContent = '登录';
+                QuantI18n.bind(confirmBtn, '登录');
             }
             return;
         }
@@ -3694,12 +3711,12 @@ class TradingMonitor {
         const baseSub = subtitle || '请稍候…';
         if (modal) modal.dataset.authBusy = mode;
         if (banner) banner.hidden = false;
-        if (titleEl && title) titleEl.textContent = title;
-        if (subEl) subEl.textContent = baseSub;
+        if (titleEl && title) QuantI18n.bind(titleEl, title);
+        if (subEl) QuantI18n.bind(subEl, baseSub);
         if (pwdInput) pwdInput.disabled = true;
         if (confirmBtn) {
             confirmBtn.disabled = true;
-            confirmBtn.textContent = mode === 'google' ? 'Google 验证中…' : '会话恢复中…';
+            QuantI18n.bind(confirmBtn, mode === 'google' ? 'Google 验证中…' : '会话恢复中…');
         }
         this._loginBusyTimer = setInterval(() => {
             if (!modal || !modal.dataset.authBusy || !subEl) {
@@ -3707,9 +3724,10 @@ class TradingMonitor {
                 return;
             }
             const sec = Math.max(1, Math.floor((Date.now() - startedAt) / 1000));
-            subEl.textContent = sec >= 4 && mode === 'google'
-                ? `${baseSub}（已等待 ${sec} 秒，正在等待 Google 接口响应）`
-                : `${baseSub}（已等待 ${sec} 秒）`;
+            const suffix = sec >= 4 && mode === 'google'
+                ? '（已等待 {sec} 秒，正在等待 Google 接口响应）'
+                : '（已等待 {sec} 秒）';
+            QuantI18n.bind(subEl, t => t(baseSub) + t(suffix, { sec }));
         }, 1000);
     }
 
@@ -3809,7 +3827,7 @@ class TradingMonitor {
         sessionStorage.removeItem('google_auth_state');
         this.setLoginStatus(type === 'error' ? message : '', type === 'error');
         this.updateUIForAuth();
-        if (type === 'success') this.showToast('注销成功', message, 'success');
+        if (type === 'success') this.showToast(QuantI18n.t('注销成功'), QuantI18n.t(message), 'success');
     }
 
     handleAuthFailureResponse(res, message = '会话已失效，请重新登录') {
@@ -3842,7 +3860,7 @@ class TradingMonitor {
         const protectedArea = document.getElementById('insights-container');
 
         if(this.isLoggedIn) {
-            btn.textContent = '退出';
+            QuantI18n.bind(btn, '退出');
             btn.style.borderColor = 'var(--neon-red)';
             btn.style.color = 'var(--neon-red)';
 
@@ -3873,7 +3891,7 @@ class TradingMonitor {
             const editBtn = document.getElementById('cfg-edit');
             if (editBtn) { editBtn.textContent = '编辑'; editBtn.style.borderColor = '#888'; editBtn.style.color = '#888'; }
         } else {
-            btn.textContent = '登录';
+            QuantI18n.bind(btn, '登录');
             btn.style.borderColor = 'var(--neon-cyan)';
             btn.style.color = 'var(--neon-cyan)';
 
@@ -3919,7 +3937,7 @@ class TradingMonitor {
                 if (!response.ok) throw new Error('注销请求失败');
                 this.clearAuthSession('会话已成功注销。', 'success');
             } catch {
-                this.showToast('注销失败', '请重试注销。', 'error');
+                this.showToast(QuantI18n.t('注销失败'), QuantI18n.t('请重试注销。'), 'error');
             } finally {
                 button.disabled = false;
             }
@@ -3954,9 +3972,9 @@ class TradingMonitor {
         if (!modal.open) modal.showModal();
     }
 
-    setLoginStatus(message, error = false) {
+    setLoginStatus(message, error = false, suffix = '', values) {
         const status = document.getElementById('login-status');
-        status.textContent = message;
+        QuantI18n.bind(status, t => t(message) + t(suffix, values));
         status.toggleAttribute('data-error', error);
     }
 
@@ -3999,10 +4017,10 @@ class TradingMonitor {
         const bind = document.getElementById('google-bind-btn');
         document.getElementById('google-login-options').hidden = this.isLoggedIn || !status?.enabled;
         login.disabled = !status?.bound || Boolean(this._passwordLoginPending || this._googleAuthPending);
-        document.getElementById('google-login-hint').textContent = status?.bound ? '' : '首次使用，请先用管理密码登录并绑定 Google 账号。';
+        QuantI18n.bind(document.getElementById('google-login-hint'), status?.bound ? '' : '首次使用，请先用管理密码登录并绑定 Google 账号。');
         bind.hidden = !this.isLoggedIn || !status?.canBind;
         bind.disabled = Boolean(this._googleAuthPending);
-        bind.textContent = this._googleAuthPending ? '正在验证 Google…' : '绑定 Google';
+        QuantI18n.bind(bind, this._googleAuthPending ? '正在验证 Google…' : '绑定 Google');
         document.getElementById('google-bound-label').hidden = !this.isLoggedIn || !status?.bound;
     }
 
@@ -4011,7 +4029,7 @@ class TradingMonitor {
             this.setLoginStatus(message, type === 'error');
             return;
         }
-        if (message) this.showToast('Google 授权', message, type);
+        if (message) this.showToast(QuantI18n.t('Google 授权'), QuantI18n.t(message), type);
     }
 
     async googleAuthRequest(action, body) {
@@ -4103,7 +4121,7 @@ class TradingMonitor {
         const confirm = document.getElementById('btn-confirm');
         this._passwordLoginPending = true;
         confirm.disabled = true;
-        confirm.textContent = '验证中…';
+        QuantI18n.bind(confirm, '验证中…');
         this.setLoginStatus('');
         this.renderGoogleAuthControls();
         try {
@@ -4116,7 +4134,7 @@ class TradingMonitor {
                 input.value = '';
                 this.updateUIForAuth();
                 void this.loadInitialDashboard();
-                this.showToast('登录成功', '权限级别：管理员', 'success');
+                this.showToast(QuantI18n.t('登录成功'), QuantI18n.t('权限级别：管理员'), 'success');
                 // 中文注释：如有等待登录的操作，调用回调后清除
                 if (typeof this._onAuthSuccess === 'function') {
                     try { this._onAuthSuccess(); } finally { this._onAuthSuccess = null; }
@@ -4128,7 +4146,7 @@ class TradingMonitor {
                     this.setLoginStatus(msg, true);
                 } else {
                     const left = Math.max(0, 5 - this._loginFailCount);
-                    this.setLoginStatus(left > 0 ? `${msg}（再失败 ${left} 次将被封禁 IP）` : msg, true);
+                    this.setLoginStatus(msg, true, left > 0 ? '（再失败 {left} 次将被封禁 IP）' : '', { left });
                 }
             }
         } catch {
@@ -4136,7 +4154,7 @@ class TradingMonitor {
         } finally {
             this._passwordLoginPending = false;
             confirm.disabled = false;
-            confirm.textContent = '登录';
+            QuantI18n.bind(confirm, '登录');
             this.renderGoogleAuthControls();
         }
     }
@@ -4676,10 +4694,11 @@ class TradingMonitor {
     }
 
     async closePosition(symbol, side, positionUid) {
-        if(!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
+        const { t } = QuantI18n;
+        if(!this.isLoggedIn) { this.showToast('ERROR', t('请先登录'), 'error'); return; }
         const key = this.posKey(symbol, side, positionUid);
         const meta = this._positionMetaByKey.get(key) || {};
-        if (this._closingSymbols.has(key)) { this.showToast('INFO', '正在平仓，请稍候', 'success'); return; }
+        if (this._closingSymbols.has(key)) { this.showToast('INFO', t('正在平仓，请稍候'), 'success'); return; }
         this._closingSymbols.add(key);
         // 立即刷新持仓行，显示 CLOSING...
         try { this.loadPositionsData(); } catch {}
@@ -4704,12 +4723,15 @@ class TradingMonitor {
             if (data?.success && priceEl) priceEl.textContent = `$${Number(data.lastPrice || 0).toFixed(2)}`;
         } catch {}
         const txt = document.getElementById('close-confirm-text');
-        if (txt) txt.textContent = `确认：是否终止 ${symbol}${meta.profileText ? `（${meta.profileText}）` : ''} 的持仓？`;
+        QuantI18n.bind(txt, meta.profileText
+            ? '确认：是否终止 {symbol}（{profile}） 的持仓？'
+            : '确认：是否终止 {symbol} 的持仓？', { symbol, profile: meta.profileText });
         const modal = document.getElementById('close-confirm-modal');
         if (modal) modal.classList.add('show');
     }
 
     async executeClosePosition() {
+        const { t } = QuantI18n;
         const info = this._pendingCloseSymbol;
         if(!info || (!info.symbol && !info.positionUid)) return;
         const symbol = info.symbol;
@@ -4736,7 +4758,7 @@ class TradingMonitor {
             if(result.success) {
                 const closed = result.state === 'closed' && result.data?.positionStatus === 'closed';
                 this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
-                this.showToast(closed ? '持仓已关闭' : '退出进度', result.message || '请查看剩余仓位', closed ? 'success' : 'info');
+                this.showToast(t(closed ? '持仓已关闭' : '退出进度'), t(result.message || '请查看剩余仓位'), closed ? 'success' : 'info');
                 if (closed) {
                     this.removePositionRow(symbol, side, positionUid);
                     this._recentlyClosedSymbols.add(this.posKey(symbol, side, positionUid));
@@ -4753,14 +4775,14 @@ class TradingMonitor {
                 const msg = String(result?.message || '执行失败');
                 if (Array.isArray(result?.activeSymbols)) {
                     const list = result.activeSymbols.join(', ');
-                    this.showToast('提示', `当前有效持仓: ${list || '无'}`, 'error');
+                    this.showToast(t('提示'), t('当前有效持仓: {list}', { list: list || t('无') }), 'error');
                     try { this.loadPositionsData(); } catch {}
                 }
                 if (msg.includes('令牌已过期') || msg.toLowerCase().includes('token')) {
                     this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
                     this.clearAuthSession('令牌已过期，请重新登录', 'error');
                 } else {
-                    this.showToast('错误', msg, 'error');
+                    this.showToast(t('错误'), t(msg), 'error');
                     // 回滚关闭状态
                     this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
                     try { this.loadPositionsData(); } catch {}
@@ -4768,7 +4790,7 @@ class TradingMonitor {
             }
         } catch(e) {
             this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
-            this.showToast('结果待核对', '未收到确认，请刷新持仓核对退出状态', 'info');
+            this.showToast(t('结果待核对'), t('未收到确认，请刷新持仓核对退出状态'), 'info');
             try { this.loadPositionsData(); } catch {}
         }
         finally { this.hideOverlay(); this._pendingCloseSymbol = null; }
@@ -8418,7 +8440,8 @@ class TradingMonitor {
             const badge = document.getElementById('wallet-mode-badge');
             if (badge) {
                 const name = mode === 'market_scanner' ? '信号扫描' : 'LLM轮询';
-                badge.textContent = `${name}${this.tradingLoopsEnabled === false ? ' · 总开关关闭' : this.tradingLoopsEnabled === undefined ? ' · 总开关状态未知' : ''}`;
+                const suffix = this.tradingLoopsEnabled === false ? ' · 总开关关闭' : this.tradingLoopsEnabled === undefined ? ' · 总开关状态未知' : '';
+                QuantI18n.bind(badge, t => t(name) + t(suffix));
                 badge.classList.remove('mode-scanner', 'mode-loop');
                 badge.classList.add(mode === 'market_scanner' ? 'mode-scanner' : 'mode-loop');
             }
@@ -8426,7 +8449,7 @@ class TradingMonitor {
         } catch (e) {
             this.tradingLoopsEnabled = undefined;
             const badge = document.getElementById('wallet-mode-badge');
-            if (badge) badge.textContent = '运行模式状态未知';
+            QuantI18n.bind(badge, '运行模式状态未知');
             return null;
         }
     }

@@ -96,6 +96,7 @@
         let lastErrorMessage = '';
 
         function render() {
+            const { t } = QuantI18n;
             const hb = document.querySelector('.top-bar .system-heartbeat');
             const dot = hb?.querySelector('.status-dot');
             const textEl = document.getElementById('sync-health-label');
@@ -126,18 +127,18 @@
             if (hb) {
                 hb.dataset.health = state;
                 hb.title = lastSuccessAt
-                    ? `最近成功同步: ${formatTime(lastSuccessAt)}${lastErrorMessage ? ` | 最近异常: ${lastErrorMessage}` : ''}`
-                    : (lastErrorMessage ? `最近异常: ${lastErrorMessage}` : '等待首次后端数据同步');
+                    ? `${t('最近成功同步: ')}${formatTime(lastSuccessAt)}${lastErrorMessage ? ` | ${t('最近异常: ')}${lastErrorMessage}` : ''}`
+                    : (lastErrorMessage ? `${t('最近异常: ')}${lastErrorMessage}` : t('等待首次后端数据同步'));
             }
             if (dot) {
                 dot.dataset.health = state;
             }
             if (textEl) {
-                textEl.textContent = label;
+                textEl.textContent = t(label);
             }
             if (timeEl && lastSuccessAt > 0) {
                 timeEl.textContent = formatTime(lastSuccessAt);
-                timeEl.title = `最近成功同步时间 (${Math.max(0, Math.floor((now - lastSuccessAt) / 1000))}秒前)`;
+                timeEl.title = t('最近成功同步时间 ({seconds}秒前)', { seconds: Math.max(0, Math.floor((now - lastSuccessAt) / 1000)) });
             }
         }
 
@@ -290,7 +291,7 @@
             messages.push(String(text || '处理中...'));
             const ov = document.getElementById('global-overlay');
             const tx = document.getElementById('overlay-text');
-            if (tx) tx.textContent = messages[messages.length - 1];
+            if (tx) QuantI18n.bind(tx, messages[messages.length - 1]);
             if (ov) ov.style.display = 'flex';
         }
 
@@ -307,7 +308,7 @@
             if (count <= 0) {
                 if (ov) ov.style.display = 'none';
             } else if (tx && messages.length > 0) {
-                tx.textContent = messages[messages.length - 1];
+                QuantI18n.bind(tx, messages[messages.length - 1]);
             }
         }
 

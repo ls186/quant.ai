@@ -2774,6 +2774,7 @@ body {
     line-height: 1.1;
   }
   .portfolio-responsive-table td[data-priority="primary"],
+  .portfolio-responsive-table td.portfolio-action-cell,
   .portfolio-responsive-table td[data-label="操作"],
   .portfolio-responsive-table td[data-label="状态"] {
     grid-column: 1 / -1;
@@ -7374,3 +7375,15 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 @media(max-width:640px) {
   #tab-intelligent-backtest .backtest-primary-actions #bt-config-toggle { grid-column:1 / -1; }
 }
+
+#login-modal .login-brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.language-picker {
+    min-height: 38px;
+    padding: 0 8px;
+    font: 14px system-ui, sans-serif;
+    color: var(--text-main);
+    background: var(--bg-panel-solid);
+    border: 1px solid var(--text-dim);
+    border-radius: 6px;
+}
+.language-picker[hidden] { display: none; }

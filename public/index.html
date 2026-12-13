@@ -6,10 +6,10 @@
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261213-symbol-filter-unify">
+        <link rel="preload" as="script" href="/js/main.js?v=20261213-i18n">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261211-font-fix">
+        <link rel="stylesheet" href="/css/main.css?v=20261213-i18n">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
         <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
 
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261205-contract-diagnostics">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261212-news-ui">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261210-open-orders">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-i18n">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261213-capital-scaling-4">
 </head>
@@ -41,13 +41,14 @@
         </div>
         <div class="system-status">
             <span class="system-heartbeat" data-health="idle"><span class="status-dot" aria-hidden="true"></span><span id="sync-health-label">待同步</span></span>
-            <span id="lastUpdate" class="mono" aria-label="最近成功同步时间"></span>
+            <span id="lastUpdate" class="mono" aria-label="最近成功同步时间" data-i18n-attrs></span>
             <div class="top-account">
-                <button class="cyber-btn" id="account-menu-button" popovertarget="account-menu" hidden>账户</button>
+                <button class="cyber-btn" id="account-menu-button" popovertarget="account-menu" hidden data-i18n>账户</button>
                 <div id="account-menu">
-                    <button class="cyber-btn" id="google-bind-btn" type="button" hidden>绑定 Google</button>
-                    <span id="google-bound-label" hidden>Google 已绑定</span>
-                    <button class="cyber-btn" id="login-btn">登录</button>
+                    <select hidden class="language-picker" data-language-picker aria-label="语言 / Language"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en-US" lang="en-US">English</option></select>
+                    <button class="cyber-btn" id="google-bind-btn" type="button" hidden data-i18n>绑定 Google</button>
+                    <span id="google-bound-label" hidden data-i18n>Google 已绑定</span>
+                    <button class="cyber-btn" id="login-btn" data-i18n>登录</button>
                 </div>
             </div>
         </div>
@@ -57,48 +58,48 @@
     <div id="global-overlay" class="overlay" style="display:none;">
         <div class="overlay-content">
             <div class="spinner"></div>
-            <div id="overlay-text" style="margin-top:10px; font-size:0.9rem;">处理中...</div>
+            <div id="overlay-text" style="margin-top:10px; font-size:0.9rem;" data-i18n>处理中...</div>
         </div>
     </div>
 
     <!-- DASHBOARD -->
-    <p id="dashboard-sign-in" class="app-container text-dim" role="status">登录后查看交易总览和运行诊断。</p>
+    <p id="dashboard-sign-in" class="app-container text-dim" role="status" data-i18n>登录后查看交易总览和运行诊断。</p>
     <div id="dashboard-workspace" class="app-container" hidden>
 
         <!-- MAIN TAB NAVIGATION -->
         <section class="main-tab-section">
-            <nav class="main-tabs" aria-label="主导航">
-                <button class="main-tab-btn active" data-tab="tab-dashboard" aria-label="总览（仪表盘）" aria-current="page">
+            <nav class="main-tabs" aria-label="主导航" data-i18n-attrs>
+                <button class="main-tab-btn active" data-tab="tab-dashboard" aria-label="总览（仪表盘）" aria-current="page" data-i18n-attrs>
                     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <rect x="3" y="3" width="7" height="7"></rect>
                         <rect x="14" y="3" width="7" height="7"></rect>
                         <rect x="14" y="14" width="7" height="7"></rect>
                         <rect x="3" y="14" width="7" height="7"></rect>
                     </svg>
-                    <span class="nav-full-label">仪表盘</span><span class="nav-short-label" aria-hidden="true">总览</span>
+                    <span class="nav-full-label" data-i18n>仪表盘</span><span class="nav-short-label" aria-hidden="true" data-i18n>总览</span>
                 </button>
-                <button class="main-tab-btn" data-tab="tab-portfolio" aria-label="持仓/交易">
+                <button class="main-tab-btn" data-tab="tab-portfolio" aria-label="持仓/交易" data-i18n-attrs>
                     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
                         <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
                         <line x1="12" y1="22.08" x2="12" y2="12"></line>
                     </svg>
-                    <span class="nav-full-label">持仓/交易</span><span class="nav-short-label" aria-hidden="true">持仓</span>
+                    <span class="nav-full-label" data-i18n>持仓/交易</span><span class="nav-short-label" aria-hidden="true" data-i18n>持仓</span>
                 </button>
-                <button class="main-tab-btn" data-tab="tab-scan" aria-label="信号扫描">
+                <button class="main-tab-btn" data-tab="tab-scan" aria-label="信号扫描" data-i18n-attrs>
                     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <circle cx="12" cy="12" r="3"></circle>
                         <path d="M2 12h6M16 12h6M12 2v6M12 16v6"></path>
                     </svg>
-                    <span class="nav-full-label">信号扫描</span><span class="nav-short-label" aria-hidden="true">扫描</span>
+                    <span class="nav-full-label" data-i18n>信号扫描</span><span class="nav-short-label" aria-hidden="true" data-i18n>扫描</span>
                 </button>
-                <button class="main-tab-btn" data-tab="tab-quant" id="quant-tab" aria-label="量化交易" title="量化交易" style="display:none;">
+                <button class="main-tab-btn" data-tab="tab-quant" id="quant-tab" aria-label="量化交易" title="量化交易" style="display:none;" data-i18n-attrs>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 19V5M4 19h16M8 15l4-6 4 3 4-8"></path></svg>
-                    <span class="nav-full-label">量化交易</span><span class="nav-short-label" aria-hidden="true">量化</span>
+                    <span class="nav-full-label" data-i18n>量化交易</span><span class="nav-short-label" aria-hidden="true" data-i18n>量化</span>
                 </button>
                 <button type="button" id="main-nav-more" class="main-tab-btn" aria-controls="main-nav-secondary" aria-expanded="false">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
-                    <span>更多</span>
+                    <span data-i18n>更多</span>
                 </button>
                 <div id="main-nav-secondary" class="main-nav-secondary">
                     <div class="main-nav-group">
@@ -108,16 +109,16 @@
                                 <path d="M20 19H4"></path>
                                 <path d="M8 15l3-4 3 2 4-7"></path>
                             </svg>
-                            <span>美股代币合约</span>
+                            <span data-i18n>美股代币合约</span>
                         </button>
                     </div>
-                    <div class="main-nav-group" role="group" aria-label="研究与复盘">
-                        <span class="main-nav-group-label" aria-hidden="true">研究与复盘</span>
+                    <div class="main-nav-group" role="group" aria-label="研究与复盘" data-i18n-attrs>
+                        <span class="main-nav-group-label" aria-hidden="true" data-i18n>研究与复盘</span>
                         <button class="main-tab-btn" data-tab="tab-paper" id="paper-tab" data-retired-tab="true" hidden style="display:none;">
                             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M4 4h16v16H4z"></path><path d="M8 12h8"></path>
                             </svg>
-                            <span>影子账户</span>
+                            <span data-i18n>影子账户</span>
                         </button>
                         <button class="main-tab-btn" data-tab="tab-intelligent-backtest" id="backtest-tab" style="display:none;">
                             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -125,29 +126,29 @@
                                 <path d="M7 15l3-3 3 2 5-7"></path>
                                 <path d="M17 7h1v1"></path>
                             </svg>
-                            <span>智能回测</span>
+                            <span data-i18n>智能回测</span>
                         </button>
                         <button class="main-tab-btn" data-tab="tab-ai-logs" id="ai-logs-tab" style="display:none;">
                             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
                             </svg>
-                            <span>AI决策</span>
+                            <span data-i18n>AI决策</span>
                         </button>
                     </div>
-                    <div class="main-nav-group" role="group" aria-label="运维">
-                        <span class="main-nav-group-label" aria-hidden="true">运维</span>
-                        <button class="main-tab-btn" data-tab="tab-diagnostics" id="diagnostics-tab" aria-label="运行诊断" title="运行诊断" style="display:none;">
+                    <div class="main-nav-group" role="group" aria-label="运维" data-i18n-attrs>
+                        <span class="main-nav-group-label" aria-hidden="true" data-i18n>运维</span>
+                        <button class="main-tab-btn" data-tab="tab-diagnostics" id="diagnostics-tab" aria-label="运行诊断" title="运行诊断" style="display:none;" data-i18n-attrs>
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                                 <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
                             </svg>
-                            <span>运行诊断</span>
+                            <span data-i18n>运行诊断</span>
                         </button>
                         <button class="main-tab-btn" data-tab="tab-config" id="config-tab" style="display:none;">
                             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <circle cx="12" cy="12" r="3"></circle>
                                 <path d="M12 1v6m0 6v6m5.657-14.657l-4.243 4.243m-2.828 2.828l-4.243 4.243M23 12h-6m-6 0H1m14.657 5.657l-4.243-4.243m-2.828-2.828l-4.243-4.243"></path>
                             </svg>
-                            <span>配置</span>
+                            <span data-i18n>配置</span>
                         </button>
                     </div>
                 </div>
@@ -167,71 +168,71 @@
                 <div id="tab-dashboard" class="main-tab-pane active">
                     <section class="hud-panel overview-summary" aria-labelledby="overview-title">
                     <div class="panel-header overview-heading">
-                    <h1 id="overview-title" class="panel-title">交易总览</h1>
+                    <h1 id="overview-title" class="panel-title" data-i18n>交易总览</h1>
                     <div class="dashboard-badge-row">
-                                    <span class="tag mode-loop" id="wallet-mode-badge">运行模式待确认</span>
-                                    <span class="tag strategy-badge" id="strategy-badge">策略待确认</span>
+                                    <span class="tag mode-loop" id="wallet-mode-badge" data-i18n>运行模式待确认</span>
+                                    <span class="tag strategy-badge" id="strategy-badge" data-i18n>策略待确认</span>
                                 </div>
                     </div>
                     <div class="overview-risk-summary">
                         <div class="overview-risk-copy">
                             <div class="overview-risk-main" role="status">
-                                <span>开仓状态</span>
-                                <strong class="ops-value is-warn" id="ops-safety-mode">待确认</strong>
+                                <span data-i18n>开仓状态</span>
+                                <strong class="ops-value is-warn" id="ops-safety-mode" data-i18n data-i18n-title>待确认</strong>
                             </div>
-                            <p id="overview-risk-reason">正在读取安全模式与熔断状态…</p>
+                            <p id="overview-risk-reason" data-i18n>正在读取安全模式与熔断状态…</p>
                             <span id="overview-risk-time" class="overview-caption"></span>
                         </div>
-                        <button type="button" class="cyber-btn" id="overview-risk-link">查看运行诊断</button>
+                        <button type="button" class="cyber-btn" id="overview-risk-link" data-i18n>查看运行诊断</button>
                     </div>
                     <p id="dashboard-account-status" class="workspace-read-status" role="status"></p>
-                    <div class="overview-metrics" aria-label="账户关键指标">
-                    <div class="overview-metric" id="account-wallet-metric" hidden><span class="overview-label">USDT 钱包余额</span>
+                    <div class="overview-metrics" aria-label="账户关键指标" data-i18n-attrs>
+                    <div class="overview-metric" id="account-wallet-metric" hidden><span class="overview-label" data-i18n>USDT 钱包余额</span>
                     <strong id="account-wallet-usdt">--</strong><span class="overview-caption">USDT</span>
                     </div>
-                    <div class="overview-metric"><span class="overview-label" id="account-equity-label">账户权益</span>
+                    <div class="overview-metric"><span class="overview-label" id="account-equity-label" data-i18n>账户权益</span>
                     <div class="account-big-val text-cyan" id="account-value">--</div><span class="overview-caption" id="account-equity-unit">--</span>
                     </div>
-                    <div class="overview-metric"><span class="overview-label">24H 权益变化</span><strong id="asset-change-24h">--</strong><span class="overview-caption" id="asset-change-24h-caption">滚动权益差 · 非平仓盈亏</span>
+                    <div class="overview-metric"><span class="overview-label" data-i18n>24H 权益变化</span><strong id="asset-change-24h">--</strong><span class="overview-caption" id="asset-change-24h-caption" data-i18n>滚动权益差 · 非平仓盈亏</span>
                     </div>
-                    <div class="overview-metric"><span class="overview-label">持仓浮盈亏</span><span class="stat-val" id="unrealised-pnl">--</span><span class="overview-caption">当前未平仓</span>
+                    <div class="overview-metric"><span class="overview-label" data-i18n>持仓浮盈亏</span><span class="stat-val" id="unrealised-pnl">--</span><span class="overview-caption" data-i18n>当前未平仓</span>
                     </div>
-                    <div class="overview-metric"><span class="overview-label">当前回撤</span><strong id="asset-drawdown">--</strong><span class="overview-caption" id="asset-drawdown-caption">相对历史峰值</span>
+                    <div class="overview-metric"><span class="overview-label" data-i18n>当前回撤</span><strong id="asset-drawdown">--</strong><span class="overview-caption" id="asset-drawdown-caption" data-i18n>相对历史峰值</span>
                     </div>
                     </div>
                     </section>
                     <div class="dashboard-grid overview-grid">
                     <section class="hud-panel positions-summary-section">
                             <div class="panel-header dashboard-panel-header">
-                                <div class="panel-title">当前仓位</div>
-                                <button class="cyber-btn" id="dashboard-open-portfolio">查看全部</button>
+                                <div class="panel-title" data-i18n>当前仓位</div>
+                                <button class="cyber-btn" id="dashboard-open-portfolio" data-i18n>查看全部</button>
                             </div>
                             <div class="positions-summary-grid">
-                                <div class="metric-tile"><span class="stat-label">持仓数</span><span class="stat-val" id="dash-position-count">--</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>持仓数</span><span class="stat-val" id="dash-position-count">--</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">保证金</span><span class="stat-val" id="dash-position-margin">--</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>保证金</span><span class="stat-val" id="dash-position-margin">--</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">浮盈亏</span><span class="stat-val" id="dash-position-pnl">--</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>浮盈亏</span><span class="stat-val" id="dash-position-pnl">--</span>
                     </div>
                             </div>
                             <div class="dashboard-position-list custom-scroll" id="dash-position-list">
-                                <div class="dashboard-empty">正在读取持仓…</div>
+                                <div class="dashboard-empty" data-i18n>正在读取持仓…</div>
                             </div>
                             </section>
                     <section class="hud-panel asset-performance-section">
                             <div class="panel-header dashboard-panel-header">
-                                <div class="panel-title">资产走势</div>
+                                <div class="panel-title" data-i18n>资产走势</div>
 
                             </div>
 
                             <div class="asset-performance-layout">
                                 <div class="asset-chart-pane chart-section">
                                     <div class="asset-chart-toolbar">
-                                        <div class="asset-chart-legend" aria-label="资产曲线图例">
-                                            <span class="chart-kicker asset-chart-key" id="equity-chart-label">账户权益</span>
-                                            <span class="chart-kicker asset-chart-key asset-chart-key-wallet" id="wallet-chart-label" hidden>钱包余额（USDT）</span>
+                                        <div class="asset-chart-legend" aria-label="资产曲线图例" data-i18n-attrs>
+                                            <span class="chart-kicker asset-chart-key" id="equity-chart-label" data-i18n>账户权益</span>
+                                            <span class="chart-kicker asset-chart-key asset-chart-key-wallet" id="wallet-chart-label" hidden data-i18n>钱包余额（USDT）</span>
                                         </div>
-                                        <div class="segmented-control" aria-label="资产曲线时间范围">
+                                        <div class="segmented-control" aria-label="资产曲线时间范围" data-i18n-attrs>
                                             <button class="equity-range-btn active" type="button" data-range="24h">24H</button>
                                             <button class="equity-range-btn" type="button" data-range="7d">7D</button>
                                             <button class="equity-range-btn" type="button" data-range="30d">30D</button>
@@ -251,23 +252,23 @@
                             </div>
 
                             <details class="overview-details">
-                    <summary>资金分布与策略表现</summary>
+                    <summary data-i18n>资金分布与策略表现</summary>
                     <div class="overview-account-details">
                     <aside class="asset-summary-pane">
 
                                     <div class="stat-row">
-                                        <span class="stat-label">可用余额</span>
+                                        <span class="stat-label" data-i18n>可用余额</span>
                                         <span class="stat-val" id="available-balance">0.00</span>
                                     </div>
 
                                     <div class="stat-row">
-                                        <span class="stat-label">资产变化</span>
+                                        <span class="stat-label" data-i18n>资产变化</span>
                                         <span class="stat-val" id="value-change">--</span>
                                     </div>
 
                                     <div class="asset-composition">
                                         <div class="asset-subhead">
-                                            <span>资金分布</span>
+                                            <span data-i18n>资金分布</span>
                                             <strong id="asset-margin-usage">--</strong>
                                         </div>
                                         <div class="asset-composition-bar" id="asset-composition-bar">
@@ -275,14 +276,14 @@
                                             <span class="asset-margin-fill" id="asset-margin-fill"></span>
                                         </div>
                                         <div class="asset-composition-legend">
-                                            <span>可用 <strong id="asset-cash-ratio">--</strong></span>
-                                            <span>占用 <strong id="asset-margin-ratio">--</strong></span>
+                                            <span><span data-i18n>可用</span> <strong id="asset-cash-ratio">--</strong></span>
+                                            <span><span data-i18n>占用</span> <strong id="asset-margin-ratio">--</strong></span>
                                         </div>
                                     </div>
 
                                     <div class="asset-mini-grid">
                                         <div class="asset-mini-item">
-                                            <span class="stat-label">保证金</span>
+                                            <span class="stat-label" data-i18n>保证金</span>
                                             <strong id="asset-margin-used">$0.00</strong>
                                         </div>
 
@@ -296,19 +297,19 @@
                                     <div class="strategy-inline-info" id="strategy-info-inline">LOADING...</div>
                                 </aside>
                     <div id="stats-grid" class="performance-metric-grid">
-                                <div class="metric-tile"><span class="stat-label">胜率</span><span class="stat-val text-cyan" id="stat-winRate">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>胜率</span><span class="stat-val text-cyan" id="stat-winRate">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">盈亏比</span><span class="stat-val" id="stat-profitFactor">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>盈亏比</span><span class="stat-val" id="stat-profitFactor">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">总盈亏</span><span class="stat-val" id="stat-totalPnl">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>总盈亏</span><span class="stat-val" id="stat-totalPnl">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">交易次数</span><span class="stat-val" id="stat-totalTrades">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>交易次数</span><span class="stat-val" id="stat-totalTrades">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">盈利次数</span><span class="stat-val" id="stat-winTrades">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>盈利次数</span><span class="stat-val" id="stat-winTrades">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">亏损次数</span><span class="stat-val" id="stat-lossTrades">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>亏损次数</span><span class="stat-val" id="stat-lossTrades">-</span>
                     </div>
-                                <div class="metric-tile"><span class="stat-label">夏普率</span><span class="stat-val" id="stat-sharpeRatio">-</span>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>夏普率</span><span class="stat-val" id="stat-sharpeRatio">-</span>
                     </div>
                             </div>
                     </div>
@@ -474,39 +475,39 @@
                         <section class="hud-panel portfolio-summary" aria-labelledby="portfolio-title">
                             <div class="panel-header portfolio-summary-header">
                                 <div class="portfolio-title-wrap">
-                                    <h1 id="portfolio-title" tabindex="-1" class="panel-title">持仓 / 交易</h1>
+                                    <h1 id="portfolio-title" tabindex="-1" class="panel-title" data-i18n>持仓 / 交易</h1>
                                 </div>
                                 <div class="portfolio-secondary-tools">
-                                    <button id="portfolio-open-spread" type="button" class="cyber-btn">价差扫描</button>
-                                    <button id="portfolio-open-report" type="button" class="cyber-btn">交易报告</button>
+                                    <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
+                                    <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
                                 </div>
                             </div>
                             <div class="portfolio-kpi-grid">
                                 <div class="portfolio-kpi-card">
-                                    <span class="stat-label">持仓数</span>
+                                    <span class="stat-label" data-i18n>持仓数</span>
                                     <strong class="stat-val" id="portfolio-summary-positions">--</strong>
                                 </div>
                                 <div class="portfolio-kpi-card">
-                                    <span class="stat-label">占用保证金</span>
+                                    <span class="stat-label" data-i18n>占用保证金</span>
                                     <strong class="stat-val" id="portfolio-summary-margin">--</strong>
                                 </div>
                                 <div class="portfolio-kpi-card is-pnl">
-                                    <span class="stat-label">未实现盈亏</span>
+                                    <span class="stat-label" data-i18n>未实现盈亏</span>
                                     <strong class="stat-val" id="portfolio-summary-pnl">--</strong>
                                 </div>
                                 <div class="portfolio-kpi-card is-pnl">
-                                    <span class="stat-label">组合 ROE</span>
+                                    <span class="stat-label" data-i18n>组合 ROE</span>
                                     <strong class="stat-val" id="portfolio-summary-roe">--</strong>
                                 </div>
                             </div>
                             <div class="portfolio-health-strip" role="status">
                                 <button type="button" class="portfolio-health-item cyber-btn" id="portfolio-show-reconciliation" aria-expanded="false" aria-controls="portfolio-reconciliation">
-                                    <span class="stat-label">对账</span>
+                                    <span class="stat-label" data-i18n>对账</span>
                                     <strong class="stat-val" id="portfolio-summary-reconciliation">检查中</strong>
                                 </button>
                                 <span class="portfolio-health-divider" aria-hidden="true"></span>
                                 <div class="portfolio-health-item">
-                                    <span class="stat-label">最近检查</span>
+                                    <span class="stat-label" data-i18n>最近检查</span>
                                     <strong class="stat-val" id="portfolio-summary-check">等待自检</strong>
                                 </div>
                             </div>
@@ -515,28 +516,28 @@
                         <div class="portfolio-main-grid">
                             <section class="hud-panel portfolio-positions-section">
                                 <div class="panel-header">
-                                    <div class="panel-title">当前持仓</div>
+                                    <div class="panel-title" data-i18n>当前持仓</div>
                                     <span id="position-selection"></span>
-                                    <button type="button" class="cyber-btn position-switch" id="position-switch" aria-expanded="false" aria-controls="position-list">切换持仓</button>
+                                    <button type="button" class="cyber-btn position-switch" id="position-switch" aria-expanded="false" aria-controls="position-list" data-i18n>切换持仓</button>
                                 </div>
                                 <p id="portfolio-positions-status" class="portfolio-positions-status text-yellow" role="status"></p>
                                 <div id="position-list" class="portfolio-table-scroll portfolio-positions-scroll">
-                                    <select id="position-order" class="cyber-input" aria-label="持仓排序">
-                                        <option value="">默认排序</option><option value="symbol">合约排序</option><option value="pnl">盈亏优先</option><option value="roe">收益率优先</option>
+                                    <select id="position-order" class="cyber-input" aria-label="持仓排序" data-i18n-attrs>
+                                        <option value="" data-i18n>默认排序</option><option value="symbol" data-i18n>合约排序</option><option value="pnl" data-i18n>盈亏优先</option><option value="roe" data-i18n>收益率优先</option>
                                     </select>
                                     <table class="cyber-table portfolio-responsive-table portfolio-positions-table">
                                         <thead>
                                             <tr>
-                                                <th>合约</th>
-                                                <th>方向/杠杆</th>
-                                                <th>入场/现价</th>
-                                                <th>数量/盈亏</th>
-                                                <th>收益率</th>
-                                                <th data-no-sort="true">操作</th>
+                                                <th data-i18n>合约</th>
+                                                <th data-i18n>方向/杠杆</th>
+                                                <th data-i18n>入场/现价</th>
+                                                <th data-i18n>数量/盈亏</th>
+                                                <th data-i18n>收益率</th>
+                                                <th data-no-sort="true" data-i18n>操作</th>
                                             </tr>
                                         </thead>
                                         <tbody id="positions-body">
-                                            <tr class="portfolio-empty-row"><td colspan="6">扫描中...</td></tr>
+                                            <tr class="portfolio-empty-row"><td colspan="6" data-i18n>扫描中...</td></tr>
                                         </tbody>
                                     </table>
                                 </div>
@@ -4361,33 +4362,45 @@
         <div class="toast-container" id="login-toast-container" role="status" aria-atomic="false"></div>
         <div class="modal-content">
             <div class="modal-inner">
-                <div class="login-brand">Quant.AI</div>
-                <h3 id="login-title">登录交易仪表盘</h3>
+                <div class="login-brand">Quant.AI
+                    <select hidden class="language-picker" data-language-picker aria-label="语言 / Language"><option value="zh-CN" lang="zh-CN">简体中文</option><option value="en-US" lang="en-US">English</option></select>
+                </div>
+                <h3 id="login-title" data-i18n>登录交易仪表盘</h3>
                 <div id="login-busy-banner" class="login-busy-banner" role="status" aria-live="polite" hidden>
                     <span class="login-busy-spinner" aria-hidden="true"></span>
                     <div class="login-busy-copy">
-                        <strong id="login-busy-title">正在验证 Google 登录…</strong>
-                        <span id="login-busy-sub">正在确认授权并建立安全会话，请稍候</span>
+                        <strong id="login-busy-title" data-i18n>正在验证 Google 登录…</strong>
+                        <span id="login-busy-sub" data-i18n>正在确认授权并建立安全会话，请稍候</span>
                     </div>
                 </div>
                 <form id="login-form">
-                    <label for="password-input">管理密码</label>
+                    <label for="password-input" data-i18n>管理密码</label>
                     <input type="password" id="password-input" class="cyber-input" autocomplete="current-password" aria-describedby="login-status" required autofocus>
                     <div id="login-status" role="status"></div>
                     <div class="login-actions">
-                        <button class="cyber-btn" id="btn-confirm" type="submit">登录</button>
+                        <button class="cyber-btn" id="btn-confirm" type="submit" data-i18n>登录</button>
                     </div>
                 </form>
                 <div id="google-login-options" hidden>
                     <button id="google-login-btn" type="button" aria-describedby="google-login-hint" disabled>
-                        <img src="/images/google-g.png" width="18" height="18" alt="">使用 Google 登录
+                        <img src="/images/google-g.png" width="18" height="18" alt=""><span data-i18n>使用 Google 登录</span>
                     </button>
                     <p id="google-login-hint"></p>
                 </div>
             </div>
         </div>
     </dialog>
+    <script src="/locales/en-US.js?v=20261213-i18n"></script>
+    <script src="/js/shared/i18n.js?v=20261213-i18n"></script>
     <script>
+        // Keep sign-in usable even if the localization script fails to load.
+        window.QuantI18n ??= {
+            t: (text, values) => text.replace(/\{(\w+)\}/g, (match, key) => values?.[key] ?? match),
+            bind(el, text, values) {
+                if (el) el.textContent = typeof text === 'function' ? text(this.t) : this.t(text, values);
+            },
+            apply() {}
+        };
         (function () {
             try {
                 var params = new URLSearchParams(location.search);
@@ -4403,16 +4416,16 @@
                 if (googleAuth === 'complete') {
                     modal.dataset.authBusy = 'google';
                     banner.hidden = false;
-                    if (title) title.textContent = '正在完成 Google 快捷登录…';
-                    if (sub) sub.textContent = '正在向 Google 核验授权并建立会话，请勿关闭页面';
-                    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Google 验证中…'; }
+                    if (title) QuantI18n.bind(title, '正在完成 Google 快捷登录…');
+                    if (sub) QuantI18n.bind(sub, '正在向 Google 核验授权并建立会话，请勿关闭页面');
+                    if (confirmBtn) { confirmBtn.disabled = true; QuantI18n.bind(confirmBtn, 'Google 验证中…'); }
                     if (pwdInput) pwdInput.disabled = true;
                 } else if (hasToken && !googleAuth) {
                     modal.dataset.authBusy = 'session';
                     banner.hidden = false;
-                    if (title) title.textContent = '正在恢复登录会话…';
-                    if (sub) sub.textContent = '正在校验本地会话有效性，即将进入仪表盘';
-                    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = '会话恢复中…'; }
+                    if (title) QuantI18n.bind(title, '正在恢复登录会话…');
+                    if (sub) QuantI18n.bind(sub, '正在校验本地会话有效性，即将进入仪表盘');
+                    if (confirmBtn) { confirmBtn.disabled = true; QuantI18n.bind(confirmBtn, '会话恢复中…'); }
                     if (pwdInput) pwdInput.disabled = true;
                 }
             } catch (e) {}
@@ -4702,26 +4715,26 @@
     <div class="modal" id="close-confirm-modal">
         <div class="modal-content" style="max-width: 520px;">
             <div class="modal-inner">
-                <h3>确认终止持仓</h3>
+                <h3 data-i18n>确认终止持仓</h3>
                 <div class="text-dim" id="close-confirm-text" style="font-size:0.85rem; margin-bottom:10px;">
                     请确认是否终止该持仓
                 </div>
                 <div style="border:1px dashed var(--neon-cyan); padding:10px; margin-bottom:10px;">
-                    <div style="color:var(--neon-yellow); font-size:0.8rem;">风险提示：</div>
+                    <div style="color:var(--neon-yellow); font-size:0.8rem;" data-i18n>风险提示：</div>
                     <ul style="margin:6px 0 0 16px; font-size:0.8rem; color:#aaa;">
-                        <li>市价平仓可能存在滑点与手续费</li>
-                        <li>该操作不可撤销，请谨慎确认</li>
+                        <li data-i18n>市价平仓可能存在滑点与手续费</li>
+                        <li data-i18n>该操作不可撤销，请谨慎确认</li>
                     </ul>
                 </div>
                 <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-bottom:10px;">
-                    <div>交易对：<span id="close-symbol" class="mono">-</span></div>
-                    <div>仓位档案：<span id="close-profile" class="mono">-</span></div>
-                    <div>逻辑ID：<span id="close-position-uid" class="mono">-</span></div>
-                    <div>当前价格：<span id="close-price" class="mono">-</span></div>
+                    <div><span data-i18n>交易对：</span><span id="close-symbol" class="mono">-</span></div>
+                    <div><span data-i18n>仓位档案：</span><span id="close-profile" class="mono">-</span></div>
+                    <div><span data-i18n>逻辑ID：</span><span id="close-position-uid" class="mono">-</span></div>
+                    <div><span data-i18n>当前价格：</span><span id="close-price" class="mono">-</span></div>
                 </div>
                 <div style="display:flex; justify-content:space-between; gap:10px; margin-top:10px;">
-                    <button class="cyber-btn btn-muted" id="close-confirm-cancel">取消</button>
-                    <button class="cyber-btn btn-danger" id="close-confirm-confirm">确认平仓</button>
+                    <button class="cyber-btn btn-muted" id="close-confirm-cancel" data-i18n>取消</button>
+                    <button class="cyber-btn btn-danger" id="close-confirm-confirm" data-i18n>确认平仓</button>
                 </div>
             </div>
         </div>
@@ -4796,16 +4809,16 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261209-portfolio"></script>
+    <script src="/js/shared/ui-core.js?v=20261213-i18n"></script>
     <script src="/js/operational-review.js?v=20261208-ui-optimization"></script>
-    <script src="/js/tabs.js?v=20261213-slim-config-tabs"></script>
+    <script src="/js/tabs.js?v=20261213-i18n"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/decision-dispatch.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
     <script src="/js/config-help.js?v=20261208-ui-optimization"></script>
-    <script src="/js/main.js?v=20261213-symbol-filter-unify"></script>
+    <script src="/js/main.js?v=20261213-i18n"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261206-session-confirm"></script>
     <script src="/js/quant-holdings.js?v=20261007"></script>

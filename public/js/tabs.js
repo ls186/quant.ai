@@ -58,7 +58,7 @@
         if (!pane) return;
         const mask = active ? getLoadingMask(pane) : findLoadingMask(pane);
         const textEl = mask?.querySelector('.tab-loading-text');
-        if (textEl && text) textEl.textContent = text;
+        if (textEl && text) QuantI18n.bind(textEl, text);
         pane.classList.toggle('loading', active);
         pane.classList.toggle('tab-loading-active', active);
         if (active) {

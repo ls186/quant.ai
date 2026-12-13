@@ -35,6 +35,7 @@
     "lint": "biome check ./src",
     "lint:fix": "biome check --write ./src",
     "typecheck": "tsc --noEmit",
+    "test:i18n": "node tests/i18n.browser.mjs",
     "test:safety:fast": "node scripts/run-safety-suite.mjs fast",
     "test:safety:core": "node scripts/run-safety-suite.mjs core",
     "test:safety": "node scripts/run-safety-suite.mjs all",
