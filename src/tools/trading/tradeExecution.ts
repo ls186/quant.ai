@@ -1351,7 +1351,235 @@ async function checkScannerSignalWhipsaw(params: {
   );
 }
 
+function entryBand(bars15m: any[], bars1h: any[]) {
+  const candles15m = bars15m;
+  const closes15m = candles15m
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const midMA = (arr: number[], period: number) => {
+    if (arr.length < period) return 0;
+    const recent = arr.slice(-period);
+    const sum = recent.reduce((a, b) => a + b, 0);
+    return sum / period;
+  };
+  const stdDev = (arr: number[], period: number) => {
+    if (arr.length < period) return 0;
+    const recent = arr.slice(-period);
+    const mean = recent.reduce((a, b) => a + b, 0) / period;
+    const variance = recent.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / period;
+    return Math.sqrt(variance);
+  };
+  const bbPeriod = 20;
+  const k = 2;
+  const mid = midMA(closes15m, bbPeriod);
+  const sd = stdDev(closes15m, bbPeriod);
+  const upper = mid + k * sd;
+  const lower = mid - k * sd;
+  const bbWidthPercent = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
+  const midPrev = midMA(closes15m.slice(0, -1), bbPeriod);
+  const bandSlopePercent = (midPrev > 0 && mid > 0) ? ((mid - midPrev) / midPrev) * 100 : 0;
+  // 计算15m MACD 绝对值（用于过滤零轴附近震荡）
+  const calcEMA = (prices: number[], period: number) => {
+    if (prices.length === 0) return 0;
+    const kf = 2 / (period + 1);
+    let ema = prices[0];
+    for (let i = 1; i < prices.length; i++) {
+      ema = prices[i] * kf + ema * (1 - kf);
+    }
+    return ema;
+  };
+  const calcMACD = (prices: number[]) => {
+    if (prices.length < 26) return 0;
+    const ema12 = calcEMA(prices, 12);
+    const ema26 = calcEMA(prices, 26);
+    return ema12 - ema26;
+  };
+  const macd15mAbs = Math.abs(calcMACD(closes15m));
+  // 计算1h EMA20/50 用于方向一致性检查
+  const candles1hDir = bars1h;
+  const closes1h = candles1hDir
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const ema20_1h = calcEMA(closes1h, 20);
+  const ema50_1h = calcEMA(closes1h, 50);
+  const upTrend1h = ema20_1h >= ema50_1h;
+  const downTrend1h = ema20_1h <= ema50_1h && Math.abs(ema20_1h - ema50_1h) > 0;
+  // 中文注释：窄带分级（更宽容）
+  // 中文注释：适度放宽“普通窄带”识别阈值：0.9% → 0.8%，增强强通过比例
+  const narrowWidth = bbWidthPercent < 0.8;
+  const flatBand = Math.abs(bandSlopePercent) < 0.25;
+  const macdNearZero = macd15mAbs < 0.25;
+  const superNarrow = (bbWidthPercent < 0.6) && (Math.abs(bandSlopePercent) < 0.15) && (macd15mAbs < 0.1);
+  return { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow };
+}
+
+function entryConfirmation(bars15m: any[], bars1h: any[], windowTime: number,
+  side: "long" | "short", scannerTrustedSignal: boolean, directionBandNeeded: boolean, minChecks: number) {
+  const candles15m2 = entryWindowCandles(bars15m, 900000, windowTime);
+  const highs15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "h" in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const lows15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "l" in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const closes15m2 = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const vols15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "v" in c) ? Number.parseFloat(c.v) : Array.isArray(c) ? Number.parseFloat(c[1]) : 0)
+    .filter((n: number) => Number.isFinite(n) && n >= 0);
+
+  const ema = (prices: number[], period: number) => {
+    if (prices.length === 0) return 0;
+    const k = 2 / (period + 1);
+    let e = prices[0];
+    for (let i = 1; i < prices.length; i++) e = prices[i] * k + e * (1 - k);
+    return e;
+  };
+
+  const lastClose = closes15m2.at(-1) || 0;
+  const lastCandle = candles15m2.at(-1);
+  const lastOpen = lastCandle ? (lastCandle.o ? Number.parseFloat(lastCandle.o) : Array.isArray(lastCandle) ? Number.parseFloat(lastCandle[5]) : NaN) : NaN;
+  const ema20_15m = ema(closes15m2, 20);
+  const avgVol15m = vols15m.length ? (vols15m.reduce((a, b) => a + b, 0) / vols15m.length) : 0;
+  const lastVol = vols15m.at(-1) || 0;
+
+  // 中文注释：计算15m ATR（近20根），用于将突破与回测容差自适应到波动率
+  // 这样不同交易对与不同波动阶段的门槛不至于过严/过松
+  const calcATR = (highs: number[], lows: number[], closes: number[], period: number) => {
+    const len = Math.min(highs.length, lows.length, closes.length);
+    if (len < period + 1) return 0;
+    const start = len - period;
+    let sumTR = 0;
+    for (let i = start; i < len; i++) {
+      const h = highs[i];
+      const l = lows[i];
+      const prevC = closes[i - 1];
+      const tr = Math.max(
+        h - l,
+        Math.abs(h - prevC),
+        Math.abs(l - prevC),
+      );
+      sumTR += tr;
+    }
+    return sumTR / period;
+  };
+  const atr15 = calcATR(highs15m, lows15m, closes15m2, 20);
+  const atrRel = lastClose > 0 ? (atr15 / lastClose) : 0; // ATR相对比例
+  // 中文注释：入场窗口容差适度放宽以提高趋势突破的识别与通过率
+  const tolBreak = Math.max(0.0005, 0.15 * atrRel); // 突破容差：至少0.05%，随ATR放宽（从0.2降至0.15）
+  const tolRetest = Math.max(0.0015, 0.6 * atrRel); // 回测容差：至少0.15%，随ATR放宽（从0.5升至0.6）
+
+  // Keep raw bars aligned; neither retest nor confirmation defines its own historical level.
+  const breakout = evaluateBreakoutRetest(candles15m2.map((c: any) => ({
+    high: Number.parseFloat(Array.isArray(c) ? c[3] : c?.h),
+    low: Number.parseFloat(Array.isArray(c) ? c[4] : c?.l),
+    close: Number.parseFloat(Array.isArray(c) ? c[2] : c?.c),
+    volume: Number.parseFloat(Array.isArray(c) ? c[1] : c?.v),
+  })), tolBreak, tolRetest);
+
+  // 中文注释：EMA20贴近容差略放宽 0.5% → 0.7%
+  const nearEma20 = ema20_15m > 0 ? (Math.abs(lastClose - ema20_15m) / ema20_15m) <= 0.007 : false; // 距离≤0.7%
+  const candles1hDir2 = entryWindowCandles(bars1h, 3600000, windowTime);
+  const closes1h2 = candles1hDir2
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const ema20_1h_2 = ema(closes1h2, 20);
+  const ema50_1h_2 = ema(closes1h2, 50);
+  const upTrend1h2 = ema20_1h_2 >= ema50_1h_2;
+  const downTrend1h2 = ema20_1h_2 <= ema50_1h_2 && Math.abs(ema20_1h_2 - ema50_1h_2) > 0;
+
+  const entryWindowOk = side === "long"
+    ? (breakout.long || nearEma20) && upTrend1h2
+    : (breakout.short || nearEma20) && downTrend1h2;
+
+  // ====== 进一步时机优化：RSI上穿与布林中轨条件 + 大阴阳线过滤 ======
+  const calcRSI = (prices: number[], period: number) => {
+    if (prices.length < period + 1) return 50;
+    let gains = 0, losses = 0;
+    for (let i = prices.length - period; i < prices.length; i++) {
+      const change = prices[i] - prices[i - 1];
+      if (change > 0) gains += change; else losses -= change;
+    }
+    const avgGain = gains / period;
+    const avgLoss = losses / period;
+    if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
+    const rs = avgGain / avgLoss;
+    const rsi = 100 - 100 / (1 + rs);
+    return Math.max(0, Math.min(100, rsi));
+  };
+  const rsi14Cur = calcRSI(closes15m2, 14);
+  const rsi14Prev = calcRSI(closes15m2.slice(0, -1), 14);
+  const longRsiCross = ((rsi14Prev <= 35) && (rsi14Cur > rsi14Prev)) || ((rsi14Cur - rsi14Prev) >= 2);
+  const shortRsiCross = ((rsi14Prev >= 65) && (rsi14Cur < rsi14Prev)) || ((rsi14Prev - rsi14Cur) >= 2);
+
+  // 布林中轨（MB）作为方向过滤：多单收盘需在MB之上，空单在MB之下
+  const mean20 = (arr: number[]) => {
+    if (arr.length < 20) return 0;
+    const recent = arr.slice(-20);
+    return recent.reduce((a, b) => a + b, 0) / recent.length;
+  };
+  const mb20 = mean20(closes15m2);
+  const bandOk = side === "long" ? (lastClose >= mb20) : (lastClose <= mb20);
+
+  // 大阴阳线过滤：使用真实K线实体，并随ATR自适应，避免把高波动下的正常回踩误判为硬反杀
+  const prevClose2 = closes15m2.length >= 2 ? closes15m2[closes15m2.length - 2] : lastClose;
+
+  const rsiOk = side === "long" ? longRsiCross : shortRsiCross;
+  const bandCheckOk = directionBandNeeded ? bandOk : true;
+  const oppositeCandleGuard = evaluateOppositeCandleGuard({
+    side,
+    scannerTrustedSignal,
+    open: Number.isFinite(lastOpen) ? lastOpen : prevClose2,
+    close: lastClose,
+    previousClose: prevClose2,
+    atrRel,
+    lastVolume: lastVol,
+    avgVolume: avgVol15m,
+    entryWindowOk,
+    rsiOk,
+    bandOk,
+  });
+  const checksMet = (entryWindowOk ? 1 : 0) + (rsiOk ? 1 : 0) + (bandCheckOk ? 1 : 0);
+  const requiredEntryChecks = Math.max(1, Math.min(3, minChecks));
+  const allEntryChecksOk = (checksMet >= requiredEntryChecks) && !oppositeCandleGuard.shouldReject;
+  const allowDegraded = !oppositeCandleGuard.shouldReject && checksMet === 1 && requiredEntryChecks <= 2;
+  return { windowTime, candles15m2, lastCandle, lastClose, ema20_15m, entryWindowOk, rsiOk, bandCheckOk, oppositeCandleGuard, checksMet, requiredEntryChecks, allEntryChecksOk, rsi14Cur, rsi14Prev, allowDegraded };
+}
+
+function chopProbeScoreMin() {
+  return getRuntimeNumber("PROBE_IN_CHOP_SCORE_MIN", Number.parseFloat(process.env.PROBE_IN_CHOP_SCORE_MIN ?? "85") || 85);
+}
+
+async function chopHighScoreMin() {
+  const value = await getRuntimeNumber("CHOP_HIGH_SCORE_MIN", Number.parseFloat(process.env.CHOP_HIGH_SCORE_MIN ?? "75") || 75);
+  return Number.isFinite(value) ? value : 75;
+}
+
+// Advisory only. Submission repeats the full risk check against a fresh quote.
+export async function portfolioMarketGate(symbol: string, side: "long" | "short", amountUsdt: number, leverage: number) {
+  const warnings: string[] = [];
+  const result = await checkExecutionMarketGate({
+    source: "llm", symbol, side, riskProfile: "medium_term", portfolioPreview: true,
+    base: { symbol, side, amountUsdt, leverage, warnings }, activePositionsCount: 0,
+  });
+  if (warnings.length) return "check_failed";
+  if (result) return result.reasonCode || "check_failed";
+  const client = createExchangeClient();
+  const contract = symbol + "_USDT";
+  const now = Date.now();
+  const [m, h] = await Promise.all([
+    client.getFuturesCandles(contract, "15m", 60), client.getFuturesCandles(contract, "1h", 120),
+  ]);
+  const band = entryBand(m, h);
+  if (band.superNarrow && !(side === "long" ? band.upTrend1h : band.downTrend1h)) return "entry_window_wait";
+  const window = entryConfirmation(m, h, now, side, false, band.narrowWidth || band.macdNearZero,
+    POSITION_PROFILES.medium_term.entryGate.minConfirmationChecks);
+  return window.allEntryChecksOk || window.allowDegraded ? null : "entry_window_wait";
+}
+
 async function checkExecutionMarketGate(params: {
+  portfolioPreview?: boolean;
   source?: "llm" | "scanner";
   symbol: string;
   side: "long" | "short";
@@ -1398,6 +1626,11 @@ async function checkExecutionMarketGate(params: {
     }
     const regime = String(regimeRes?.regime || "chop");
     const score = Number(regimeRes?.score || 0);
+    if (params.portfolioPreview && regime === "chop" &&
+        !(score >= Math.min(await chopProbeScoreMin(), await chopHighScoreMin()))) {
+      return rejectOpenRisk({ ...params.base, activePositionsCount: params.activePositionsCount },
+        "execution_market_gate", "regime=chop");
+    }
     const indicators15m = (regimeRes?.indicators15m || {}) as Record<string, unknown>;
     const adx14 = Number(regimeRes?.adx14 ?? indicators15m.adx14 ?? 0);
     const volume = Number(indicators15m.volume || 0);
@@ -2715,7 +2948,7 @@ export const openPositionTool = createTool({
             const PROBE_ENABLED = positionProfile.definition.entryGate.allowChopProbe
               && ((await getRuntimeString('PROBE_IN_CHOP_ENABLED', String(process.env.PROBE_IN_CHOP_ENABLED ?? 'true'))) || 'true') !== 'false';
             if (PROBE_ENABLED) {
-              const scoreMin = await getRuntimeNumber('PROBE_IN_CHOP_SCORE_MIN', Number.parseFloat(String(process.env.PROBE_IN_CHOP_SCORE_MIN ?? '85')) || 85);
+              const scoreMin = await chopProbeScoreMin();
               const volRMin = await getRuntimeNumber('PROBE_IN_CHOP_VOL_RATIO_MIN', Number.parseFloat(String(process.env.PROBE_IN_CHOP_VOL_RATIO_MIN ?? '1.2')) || 1.2);
               const capPercent = await getRuntimeNumber('PROBE_IN_CHOP_CAP_PERCENT', Number.parseFloat(String(process.env.PROBE_IN_CHOP_CAP_PERCENT ?? '0.07')) || 0.07);
               const maxProbeLeverage = await getRuntimeNumber('PROBE_IN_CHOP_MAX_LEVERAGE', Number.parseFloat(String(process.env.PROBE_IN_CHOP_MAX_LEVERAGE ?? '2')) || 2);
@@ -2736,8 +2969,7 @@ export const openPositionTool = createTool({
             if (!chopProbeOverrideActive) {
             const HS_ENABLED = positionProfile.definition.entryGate.allowChopProbe
               && ((await getRuntimeString('CHOP_HIGH_SCORE_ENABLED', String(process.env.CHOP_HIGH_SCORE_ENABLED ?? 'true'))) || 'true') !== 'false';
-              const hsScoreMinRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_MIN', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_MIN ?? '75')) || 75);
-              const hsScoreMin = Number.isFinite(hsScoreMinRaw) ? hsScoreMinRaw : 75;
+              const hsScoreMin = await chopHighScoreMin();
               const hsCapPercentRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_CAP_PERCENT', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_CAP_PERCENT ?? '0.10')) || 0.10);
               const hsCapPercent = Number.isFinite(hsCapPercentRaw) ? hsCapPercentRaw : 0.10;
               const hsMaxLevRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_MAX_LEVERAGE', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_MAX_LEVERAGE ?? '5')) || 5);
@@ -2842,64 +3074,8 @@ export const openPositionTool = createTool({
       let directionBandNeeded = false;
       if (!scannerTrustedSignal) {
       try {
-        const candles15m = await client.getFuturesCandles(contract, "15m", 60);
-        const closes15m = candles15m
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const midMA = (arr: number[], period: number) => {
-          if (arr.length < period) return 0;
-          const recent = arr.slice(-period);
-          const sum = recent.reduce((a, b) => a + b, 0);
-          return sum / period;
-        };
-        const stdDev = (arr: number[], period: number) => {
-          if (arr.length < period) return 0;
-          const recent = arr.slice(-period);
-          const mean = recent.reduce((a, b) => a + b, 0) / period;
-          const variance = recent.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / period;
-          return Math.sqrt(variance);
-        };
-        const bbPeriod = 20;
-        const k = 2;
-        const mid = midMA(closes15m, bbPeriod);
-        const sd = stdDev(closes15m, bbPeriod);
-        const upper = mid + k * sd;
-        const lower = mid - k * sd;
-        const bbWidthPercent = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
-        const midPrev = midMA(closes15m.slice(0, -1), bbPeriod);
-        const bandSlopePercent = (midPrev > 0 && mid > 0) ? ((mid - midPrev) / midPrev) * 100 : 0;
-        // 计算15m MACD 绝对值（用于过滤零轴附近震荡）
-        const calcEMA = (prices: number[], period: number) => {
-          if (prices.length === 0) return 0;
-          const kf = 2 / (period + 1);
-          let ema = prices[0];
-          for (let i = 1; i < prices.length; i++) {
-            ema = prices[i] * kf + ema * (1 - kf);
-          }
-          return ema;
-        };
-        const calcMACD = (prices: number[]) => {
-          if (prices.length < 26) return 0;
-          const ema12 = calcEMA(prices, 12);
-          const ema26 = calcEMA(prices, 26);
-          return ema12 - ema26;
-        };
-        const macd15mAbs = Math.abs(calcMACD(closes15m));
-        // 计算1h EMA20/50 用于方向一致性检查
-        const candles1hDir = await client.getFuturesCandles(contract, "1h", 120);
-        const closes1h = candles1hDir
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const ema20_1h = calcEMA(closes1h, 20);
-        const ema50_1h = calcEMA(closes1h, 50);
-        const upTrend1h = ema20_1h >= ema50_1h;
-        const downTrend1h = ema20_1h <= ema50_1h && Math.abs(ema20_1h - ema50_1h) > 0;
-        // 中文注释：窄带分级（更宽容）
-        // 中文注释：适度放宽“普通窄带”识别阈值：0.9% → 0.8%，增强强通过比例
-        const narrowWidth = bbWidthPercent < 0.8;
-        const flatBand = Math.abs(bandSlopePercent) < 0.25;
-        const macdNearZero = macd15mAbs < 0.25;
-        const superNarrow = (bbWidthPercent < 0.6) && (Math.abs(bandSlopePercent) < 0.15) && (macd15mAbs < 0.1);
+        const { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow } =
+          entryBand(await client.getFuturesCandles(contract, "15m", 60), await client.getFuturesCandles(contract, "1h", 120));
         directionBandNeeded = narrowWidth || macdNearZero;
         // 规则：仅在“超窄带”且方向不一致时拒绝；普通窄带不拒绝但保守化参数
         if (superNarrow) {
@@ -2939,134 +3115,10 @@ export const openPositionTool = createTool({
         logger.info(quantExecutionContext.getStore() ? "多策略信号已完成专属入场判断，执行层复核盘口与风险" : "入场窗口确认已关闭（运行时配置），跳过窗口检查");
       } else try {
         const windowTime = Date.now();
-        const candles15m2 = entryWindowCandles(await client.getFuturesCandles(contract, "15m", 60), 900000, windowTime);
-        const highs15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "h" in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const lows15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "l" in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const closes15m2 = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const vols15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "v" in c) ? Number.parseFloat(c.v) : Array.isArray(c) ? Number.parseFloat(c[1]) : 0)
-          .filter((n: number) => Number.isFinite(n) && n >= 0);
-
-        const ema = (prices: number[], period: number) => {
-          if (prices.length === 0) return 0;
-          const k = 2 / (period + 1);
-          let e = prices[0];
-          for (let i = 1; i < prices.length; i++) e = prices[i] * k + e * (1 - k);
-          return e;
-        };
-
-        const lastClose = closes15m2.at(-1) || 0;
-        const lastCandle = candles15m2.at(-1);
-        const lastOpen = lastCandle ? (lastCandle.o ? Number.parseFloat(lastCandle.o) : Array.isArray(lastCandle) ? Number.parseFloat(lastCandle[5]) : NaN) : NaN;
-        const ema20_15m = ema(closes15m2, 20);
-        const avgVol15m = vols15m.length ? (vols15m.reduce((a, b) => a + b, 0) / vols15m.length) : 0;
-        const lastVol = vols15m.at(-1) || 0;
-
-        // 中文注释：计算15m ATR（近20根），用于将突破与回测容差自适应到波动率
-        // 这样不同交易对与不同波动阶段的门槛不至于过严/过松
-        const calcATR = (highs: number[], lows: number[], closes: number[], period: number) => {
-          const len = Math.min(highs.length, lows.length, closes.length);
-          if (len < period + 1) return 0;
-          const start = len - period;
-          let sumTR = 0;
-          for (let i = start; i < len; i++) {
-            const h = highs[i];
-            const l = lows[i];
-            const prevC = closes[i - 1];
-            const tr = Math.max(
-              h - l,
-              Math.abs(h - prevC),
-              Math.abs(l - prevC),
-            );
-            sumTR += tr;
-          }
-          return sumTR / period;
-        };
-        const atr15 = calcATR(highs15m, lows15m, closes15m2, 20);
-        const atrRel = lastClose > 0 ? (atr15 / lastClose) : 0; // ATR相对比例
-        // 中文注释：入场窗口容差适度放宽以提高趋势突破的识别与通过率
-        const tolBreak = Math.max(0.0005, 0.15 * atrRel); // 突破容差：至少0.05%，随ATR放宽（从0.2降至0.15）
-        const tolRetest = Math.max(0.0015, 0.6 * atrRel); // 回测容差：至少0.15%，随ATR放宽（从0.5升至0.6）
-
-        // Keep raw bars aligned; neither retest nor confirmation defines its own historical level.
-        const breakout = evaluateBreakoutRetest(candles15m2.map((c: any) => ({
-          high: Number.parseFloat(Array.isArray(c) ? c[3] : c?.h),
-          low: Number.parseFloat(Array.isArray(c) ? c[4] : c?.l),
-          close: Number.parseFloat(Array.isArray(c) ? c[2] : c?.c),
-          volume: Number.parseFloat(Array.isArray(c) ? c[1] : c?.v),
-        })), tolBreak, tolRetest);
-
-        // 中文注释：EMA20贴近容差略放宽 0.5% → 0.7%
-        const nearEma20 = ema20_15m > 0 ? (Math.abs(lastClose - ema20_15m) / ema20_15m) <= 0.007 : false; // 距离≤0.7%
-        const candles1hDir2 = entryWindowCandles(await client.getFuturesCandles(contract, "1h", 120), 3600000, windowTime);
-        const closes1h2 = candles1hDir2
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const ema20_1h_2 = ema(closes1h2, 20);
-        const ema50_1h_2 = ema(closes1h2, 50);
-        const upTrend1h2 = ema20_1h_2 >= ema50_1h_2;
-        const downTrend1h2 = ema20_1h_2 <= ema50_1h_2 && Math.abs(ema20_1h_2 - ema50_1h_2) > 0;
-
-        const entryWindowOk = side === "long"
-          ? (breakout.long || nearEma20) && upTrend1h2
-          : (breakout.short || nearEma20) && downTrend1h2;
-
-        // ====== 进一步时机优化：RSI上穿与布林中轨条件 + 大阴阳线过滤 ======
-        const calcRSI = (prices: number[], period: number) => {
-          if (prices.length < period + 1) return 50;
-          let gains = 0, losses = 0;
-          for (let i = prices.length - period; i < prices.length; i++) {
-            const change = prices[i] - prices[i - 1];
-            if (change > 0) gains += change; else losses -= change;
-          }
-          const avgGain = gains / period;
-          const avgLoss = losses / period;
-          if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
-          const rs = avgGain / avgLoss;
-          const rsi = 100 - 100 / (1 + rs);
-          return Math.max(0, Math.min(100, rsi));
-        };
-        const rsi14Cur = calcRSI(closes15m2, 14);
-        const rsi14Prev = calcRSI(closes15m2.slice(0, -1), 14);
-        const longRsiCross = ((rsi14Prev <= 35) && (rsi14Cur > rsi14Prev)) || ((rsi14Cur - rsi14Prev) >= 2);
-        const shortRsiCross = ((rsi14Prev >= 65) && (rsi14Cur < rsi14Prev)) || ((rsi14Prev - rsi14Cur) >= 2);
-
-        // 布林中轨（MB）作为方向过滤：多单收盘需在MB之上，空单在MB之下
-        const mean20 = (arr: number[]) => {
-          if (arr.length < 20) return 0;
-          const recent = arr.slice(-20);
-          return recent.reduce((a, b) => a + b, 0) / recent.length;
-        };
-        const mb20 = mean20(closes15m2);
-        const bandOk = side === "long" ? (lastClose >= mb20) : (lastClose <= mb20);
-
-        // 大阴阳线过滤：使用真实K线实体，并随ATR自适应，避免把高波动下的正常回踩误判为硬反杀
-        const prevClose2 = closes15m2.length >= 2 ? closes15m2[closes15m2.length - 2] : lastClose;
-
-        const rsiOk = side === "long" ? longRsiCross : shortRsiCross;
-        const bandCheckOk = directionBandNeeded ? bandOk : true;
-        const oppositeCandleGuard = evaluateOppositeCandleGuard({
-          side,
-          scannerTrustedSignal,
-          open: Number.isFinite(lastOpen) ? lastOpen : prevClose2,
-          close: lastClose,
-          previousClose: prevClose2,
-          atrRel,
-          lastVolume: lastVol,
-          avgVolume: avgVol15m,
-          entryWindowOk,
-          rsiOk,
-          bandOk,
-        });
-        const checksMet = (entryWindowOk ? 1 : 0) + (rsiOk ? 1 : 0) + (bandCheckOk ? 1 : 0);
-        const requiredEntryChecks = Math.max(1, Math.min(3, positionProfile.definition.entryGate.minConfirmationChecks));
-        const allEntryChecksOk = (checksMet >= requiredEntryChecks) && !oppositeCandleGuard.shouldReject;
+        const { candles15m2, lastCandle, lastClose, ema20_15m, entryWindowOk, rsiOk, bandCheckOk, oppositeCandleGuard, checksMet, requiredEntryChecks, allEntryChecksOk, rsi14Cur, rsi14Prev, allowDegraded } =
+          entryConfirmation(await client.getFuturesCandles(contract, "15m", 60),
+            await client.getFuturesCandles(contract, "1h", 120), windowTime, side, scannerTrustedSignal,
+            directionBandNeeded, positionProfile.definition.entryGate.minConfirmationChecks);
 
         // 中文注释：软护栏策略
         // - 普通LLM开仓遇到反向实体仍硬拒绝；scanner信号先降级，只有放量且确认条件恶化才硬拒绝
@@ -3107,7 +3159,7 @@ export const openPositionTool = createTool({
           );
         }
         if (!allEntryChecksOk) {
-          if (checksMet === 1 && requiredEntryChecks <= 2) {
+          if (allowDegraded) {
             // 中文注释：仅满足1项确认时，保守化参数略放宽以提升成交频率
             leverage = Math.min(leverage, 8);
             amountUsdt = Math.max(10, amountUsdt * 0.85);
@@ -4608,6 +4660,25 @@ export async function unsafeOpenPosition(params: { symbol: string; side: "long"|
 /**
  * 平仓工具
  */
+export async function closeUnprotectedPortfolio(id: string, uid: string, orderId: string, qty: number) {
+  // Re-bind the recovery client to the database used by the normal close tool.
+  const env = quantEnvironment();
+  const guard = portfolioExitCheck.getStore();
+  if (!guard || env.network !== "testnet" || env.exchange !== "binance" ||
+      !(await getAccountHalt(dbClient))?.closeRequired) throw Error("emergency_scope");
+  const owned = await dbClient.execute({
+    sql: `SELECT 1 FROM positions p JOIN account_risk_reservations r ON p.symbol=r.symbol AND p.side=r.side
+          WHERE r.id=? AND r.environment=? AND r.owner='ai' AND r.status IN ('sending','uncertain')
+          AND p.position_uid=? AND p.entry_order_id=? AND p.source='llm' AND p.opened_strategy='portfolio'
+          AND ABS(ABS(p.quantity)-?)<1e-9`,
+    args: [id, env.id, uid, orderId, qty],
+  });
+  if (owned.rows.length !== 1) throw Error("emergency_ownership");
+  const result = await closePositionTool.execute!({positionUid:uid, percentage:100, force:true} as any, {} as any);
+  if (!result || typeof result !== "object" || !("success" in result) || result.success !== true)
+    throw Error("emergency_close_pending");
+}
+
 export const closePositionTool = createTool({
   name: "closePosition",
   description: "平仓 - 关闭指定币种的持仓",

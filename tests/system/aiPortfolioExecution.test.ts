@@ -78,9 +78,9 @@ try {
 		funding: null,
 		openInterest: null,
 	}));
-	assert.equal(cfg.environment,quantEnvironment().id);
+	assert.equal(cfg.environment, quantEnvironment().id);
 	const prepare = async (symbol: string, cycle: string) => {
-		const s = await buildPortfolioSnapshot({
+		const input = {
 			cycle,
 			asOf: now,
 			...cfg,
@@ -108,7 +108,29 @@ try {
 				aiHeld: 0,
 				aiReserved: 0,
 			},
+		};
+		const fallback = await buildPortfolioSnapshot(
+			{ ...input, allowed: markets.map((m) => m.symbol) },
+			async (name) => name === "BTC" ? null : "entry_window_wait",
+		);
+		assert.deepEqual(fallback.candidates.map(c => c.quote.symbol), ["BTC"]);
+		assert.equal(fallback.coverage, 1);
+		const blocked = await buildPortfolioSnapshot(
+			input,
+			async () => "execution_market_gate",
+		);
+		assert.equal(blocked.candidates.length, 0);
+		assert(
+			blocked.excluded.some(
+				(e) => e.symbol === symbol && e.reason === "execution_market_gate",
+			),
+		);
+		const unavailable = await buildPortfolioSnapshot(input, async () => {
+			throw Error("offline");
 		});
+		assert.equal(unavailable.candidates.length, 0);
+		assert(unavailable.excluded.some((e) => e.reason === "check_failed"));
+		const s = await buildPortfolioSnapshot(input);
 		const plan = baseline(s),
 			v = adjudicate(s, plan, now);
 		assert(v.entry);

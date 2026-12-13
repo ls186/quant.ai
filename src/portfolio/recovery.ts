@@ -2,7 +2,9 @@ import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { quantEnvironment } from "../quant/environment";
 import { parseFilledOrder } from "../utils/orderUtils";
-import { acquireAdmission } from "./admission";
+import { acquireAdmission, portfolioExitCheck } from "./admission";
+import { validateExchangePositions } from "../utils/positionStateUtils";
+import { dispatchContext } from "../services/decisionDispatch";
 import {
 	buildExchangePositionKey,
 	createPositionUid,
@@ -26,6 +28,105 @@ export async function resolvePortfolioOrder(
 	} finally {
 		await writer.release();
 	}
+}
+async function settleFlat(
+	db: Client,
+	client: IExchangeClient,
+	id: string,
+	uid: string,
+	orderId: string,
+	contract: string,
+	side: "long" | "short",
+	qty: number,
+	startTime: number,
+	check: () => Promise<void>,
+) {
+	const symbol = contract.replace(/_USDT$/, "");
+	const trades = (
+		await db.execute({
+			sql: "SELECT type,order_id,quantity FROM trades WHERE position_uid=? AND symbol=? AND side=? AND status='filled'",
+			args: [uid, symbol, side],
+		})
+	).rows;
+	const opens = trades.filter((t) => t.type === "open");
+	const exits = trades.filter((t) => t.type === "close");
+	if (
+		opens.length !== 1 ||
+		opens[0].order_id !== orderId ||
+		!exits.length ||
+		trades.length !== exits.length + 1 ||
+		new Set(trades.map((t) => t.order_id)).size !== trades.length ||
+		trades.some((t) => !t.order_id || !(Number(t.quantity) > 0)) ||
+		Math.abs(Number(opens[0].quantity) - qty) > 1e-9 ||
+		Math.abs(exits.reduce((n, t) => n + Number(t.quantity), 0) - qty) > 1e-9
+	)
+		throw Error("flat_trade_conflict");
+
+	const fillIds = new Set<string>();
+	for (const trade of trades) {
+		const expected = {
+			id: String(trade.order_id),
+			quantity: Number(trade.quantity),
+		};
+		const buy = (trade.type === "open") === (side === "long");
+		const fills = (
+			await client.getExecutionFills(contract, {
+				startTime,
+				endTime: Date.now() + 5000,
+				expectedOrder: expected,
+			})
+		).filter((f) => f.orderId === expected.id);
+		if (
+			!fills.length ||
+			Math.abs(fills.reduce((n, f) => n + f.quantity, 0) - expected.quantity) >
+				1e-9
+		)
+			throw Error("flat_fill_quantity");
+		for (const f of fills) {
+			if (
+				!f.id ||
+				fillIds.has(f.id) ||
+				f.contract !== contract ||
+				f.positionSide !== side ||
+				f.side !== (buy ? "buy" : "sell") ||
+				!Number.isFinite(f.quantity) ||
+				f.quantity <= 0 ||
+				!Number.isFinite(f.price) ||
+				f.price <= 0 ||
+				!Number.isFinite(f.fee) ||
+				f.feeCurrency !== "USDT"
+			)
+				throw Error("flat_fill_conflict");
+			fillIds.add(f.id);
+		}
+	}
+	const orders = await client.getPendingOrderRisk();
+	const fresh = await client.getPositions(2, { forceRefresh: true });
+	validateExchangePositions(fresh);
+	if (
+		orders.some(
+			(o) => o.contract === contract || o.contract === symbol + "USDT",
+		) ||
+		fresh.some(
+			(p) => Number(p.size) !== 0 && (!p.contract || p.contract === contract),
+		) ||
+		(
+			await db.execute({
+				sql: "SELECT 1 FROM positions WHERE symbol=? AND ABS(quantity)>0",
+				args: [symbol],
+			})
+		).rows.length
+	)
+		throw Error("flat_inventory_conflict");
+	await check();
+	// Retain the account halt and stop journal. Only the entry risk is reconciled here.
+	return finishReservation(db, id, pending, "released", "closed_after_fill", {
+		uid,
+		orderId,
+		quantity: qty,
+		closeOrders: exits.map((t) => t.order_id),
+		fillIds: [...fillIds],
+	});
 }
 async function reconcile(
 	db: Client,
@@ -93,9 +194,25 @@ async function reconcile(
 	}
 	const qty = parsed.filledSize;
 	const positions = await client.getPositions(2, { forceRefresh: true });
+	validateExchangePositions(positions);
+	const uid = createPositionUid({ ...q, riskProfile: "medium_term", orderId });
+	const flat = () =>
+		settleFlat(
+			db,
+			client,
+			id,
+			uid,
+			orderId,
+			contract,
+			q.side,
+			qty,
+			s.asOf - 60000,
+			check,
+		);
 	const matching = positions.filter(
 		(p) => p.contract === contract && Number(p.size) !== 0,
 	);
+	if (!matching.length) return flat();
 	if (
 		matching.length !== 1 ||
 		!Number.isFinite(Number(matching[0].size)) ||
@@ -140,7 +257,6 @@ async function reconcile(
 			: price < request.price - 1e-8 || price >= q.stop)
 	)
 		throw Error("fill_outside_plan");
-	const uid = createPositionUid({ ...q, riskProfile: "medium_term", orderId });
 	const timestamp = new Date(
 		Math.min(...fills.map((f) => f.timestamp)),
 	).toISOString();
@@ -244,23 +360,61 @@ async function reconcile(
 	} finally {
 		tx.close();
 	}
-	await ensureNativeProtection(db, client);
-	const native = (
-		await db.execute({
-			sql: "SELECT order_id FROM native_protection_intents WHERE environment=? AND contract=? AND side=? AND status='verified' ORDER BY updated_at DESC LIMIT 1",
-			args: [env.id, contract, q.side],
-		})
-	).rows[0];
-	const stop =
-		native?.order_id && client.getProtectiveStop
-			? await client.getProtectiveStop(contract, String(native.order_id))
-			: null;
-	if (
-		!stop ||
-		stop.id !== native?.order_id ||
-		!protectiveStopMatches(stop, { contract, side: q.side, price: q.stop })
-	)
-		throw Error("recovery_protection");
+	const verifiedStop = async () => {
+		// Maintenance covers the entire account. A failure on another contract
+		// must not cause liquidation of a position whose own stop is verified.
+		await ensureNativeProtection(db, client).catch(() => undefined);
+		const native = (
+			await db.execute({
+				sql: "SELECT order_id FROM native_protection_intents WHERE environment=? AND contract=? AND side=? AND status='verified' ORDER BY updated_at DESC LIMIT 1",
+				args: [env.id, contract, q.side],
+			})
+		).rows[0];
+		const stop =
+			native?.order_id && client.getProtectiveStop
+				? await client.getProtectiveStop(contract, String(native.order_id))
+				: null;
+		if (
+			!stop ||
+			stop.id !== native?.order_id ||
+			!protectiveStopMatches(stop, { contract, side: q.side, price: q.stop })
+		)
+			throw Error("recovery_protection");
+		return stop;
+	};
+	let stop;
+	try {
+		stop = await verifiedStop();
+	} catch {
+		await latchAccountHalt(db, "native_stop_failed:" + q.symbol, true);
+		const guard = async () => {
+			await check();
+			if (!executionAvailable() || quantEnvironment().id !== env.id)
+				throw Error("scope_changed");
+			const fresh = await client.getPositions(2, { forceRefresh: true });
+			validateExchangePositions(fresh);
+			const legs = fresh.filter(
+				(p) => p.contract === contract && Number(p.size) !== 0,
+			);
+			if (
+				legs.length !== 1 ||
+				String(legs[0].positionSide).toLowerCase() !== q.side ||
+				Math.abs(Math.abs(Number(legs[0].size)) - qty) > 1e-9
+			)
+				throw Error("emergency_inventory");
+		};
+		await guard();
+		const { closeUnprotectedPortfolio } = await import(
+			"../tools/trading/tradeExecution"
+		);
+		// Emergency risk reduction has its own ownership guard, independent of the expired AI lease.
+		await dispatchContext.exit(() =>
+			portfolioExitCheck.run(guard, () =>
+				closeUnprotectedPortfolio(id, uid, orderId, qty),
+			),
+		);
+		return flat();
+	}
 	return finishReservation(db, id, pending, "settled", "protected", {
 		uid,
 		orderId,

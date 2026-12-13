@@ -247,12 +247,17 @@ export async function executePortfolio(
 					denial = response.reasonCode;
 			});
 			if (sent && (await resolvePortfolioOrder(db, client, id))) {
-				const status = (
+				const { status, reason } = (
 					await db.execute({
-						sql: "SELECT status FROM account_risk_reservations WHERE id=?",
+						sql: "SELECT r.status,c.reason FROM account_risk_reservations r JOIN ai_portfolio_cycles c ON c.id=r.cycle_id WHERE r.id=?",
 						args: [id],
 					})
-				).rows[0].status;
+				).rows[0];
+				if (reason === "closed_after_fill")
+					return {
+						...result(false, "closed_after_fill"),
+						openedPosition: false,
+					};
 				return {
 					...result(true, String(status)),
 					openedPosition: status === "settled",

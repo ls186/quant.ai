@@ -121,7 +121,15 @@ function freeze<T>(v: T): T {
 	}
 	return v;
 }
-export async function buildPortfolioSnapshot(raw: SnapshotInput) {
+export async function buildPortfolioSnapshot(
+	raw: SnapshotInput,
+	marketGate?: (
+		symbol: string,
+		side: Side,
+		margin: number,
+		leverage: number,
+	) => Promise<string | null>,
+) {
 	const {
 		environment,
 		epoch,
@@ -278,6 +286,47 @@ export async function buildPortfolioSnapshot(raw: SnapshotInput) {
 			a.quote.spreadBps - b.quote.spreadBps ||
 			bySymbol(a.quote, b.quote),
 	);
+	// Check the next ranked names too, so a rejected leader cannot consume a shortlist slot.
+	// Bound I/O to six per side and six concurrent reads, preserving deterministic ranking.
+	if (marketGate && policy.mode === "execute" && !blocks.size) {
+		const eligible = entries.filter((c) => c.budget.ok);
+		const pool = (["long", "short"] as const).flatMap((side) =>
+			eligible.filter((c) => c.quote.side === side).slice(0, 6),
+		);
+		const reasons = new Map<string, string | null>();
+		for (let start = 0; start < pool.length; start += 6) {
+			await Promise.all(
+				pool.slice(start, start + 6).map(async ({ quote, budget }) => {
+					if (!budget.ok) return;
+					try {
+						reasons.set(
+							quote.symbol,
+							await marketGate(
+								quote.symbol,
+								quote.side,
+								budget.margin,
+								budget.leverage,
+							),
+						);
+					} catch {
+						reasons.set(quote.symbol, "check_failed");
+					}
+				}),
+			);
+		}
+		for (let i = entries.length - 1; i >= 0; --i) {
+			const { quote, budget } = entries[i];
+			const reason = !budget.ok
+				? budget.reason
+				: reasons.has(quote.symbol)
+					? reasons.get(quote.symbol)
+					: "shortlist";
+			if (reason) {
+				excluded.push({ symbol: quote.symbol, reason });
+				entries.splice(i, 1);
+			}
+		}
+	}
 	const candidates: typeof entries = [];
 	for (const side of ["long", "short"]) {
 		const ranked = entries.filter((c) => c.quote.side === side);

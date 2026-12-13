@@ -361,36 +361,41 @@ export async function capturePortfolio(input: {
 	});
 	if (event.blocked) blocks.push("event_risk");
 	if (halt || mode !== "normal") blocks.push("account_halt");
-	return buildPortfolioSnapshot({
-		environment,
-		epoch,
-		policy,
-		cycle,
-		allowed,
-		holdings,
-		orders,
-		blocks,
-		events: event.reasons,
-		exitPermission: await exitPermission(),
-		asOf,
-		markets,
-		account: {
-			basis: verified.basis,
-			asOf: Date.parse(verified.observedAt),
-			equity: positive(verified.currentEquity),
-			wallet: Number(account.total),
-			available: Number(account.available),
-			dailyLoss,
-			remainingLoss: verified.remainingLossCapacity,
-			blocked: verified.blockNew,
-			warn: verified.warn,
-			held: holdings.length,
-			reserved: orders.length,
-			maxPositions,
-			aiHeld: holdings.filter((p) => p.owner === "ai").length,
-			aiReserved: orders.filter((p) => p.owner === "ai").length,
-			aiSlots,
-			aiLeverage,
+	return buildPortfolioSnapshot(
+		{
+			environment,
+			epoch,
+			policy,
+			cycle,
+			allowed,
+			holdings,
+			orders,
+			blocks,
+			events: event.reasons,
+			exitPermission: await exitPermission(),
+			asOf,
+			markets,
+			account: {
+				basis: verified.basis,
+				asOf: Date.parse(verified.observedAt),
+				equity: positive(verified.currentEquity),
+				wallet: Number(account.total),
+				available: Number(account.available),
+				dailyLoss,
+				remainingLoss: verified.remainingLossCapacity,
+				blocked: verified.blockNew,
+				warn: verified.warn,
+				held: holdings.length,
+				reserved: orders.length,
+				maxPositions,
+				aiHeld: holdings.filter((p) => p.owner === "ai").length,
+				aiReserved: orders.filter((p) => p.owner === "ai").length,
+				aiSlots,
+				aiLeverage,
+			},
 		},
-	});
+		policy.mode === "execute"
+			? (await import("../tools/trading/tradeExecution")).portfolioMarketGate
+			: undefined,
+	);
 }

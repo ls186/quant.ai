@@ -392,7 +392,23 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       try { id = await client.placeProtectiveStop!(contract, side, price, state.pending.clientOrderId); }
       catch (error) {
         if (!(error instanceof ProtectiveStopAlreadyExistsError) && !(error instanceof ProtectiveStopTriggerCrossedError) &&
-            !(error instanceof ProtectiveStopPositionMissingError)) throw error;
+            !(error instanceof ProtectiveStopPositionMissingError)) {
+          // An interrupted POST can already be live. Never repeat it or adopt a different ID.
+          const env = quantEnvironment();
+          if (env.exchange !== "binance" || env.network !== "testnet" ||
+              !checkedRows.some(r => r.opened_strategy === "portfolio") ||
+              !client.getProtectiveStopByClientId) throw error;
+          for (const delay of [0, 350]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            assertEnvironment(state);
+            const recovered = await resolvePending(key, state).catch(() => null);
+            if (recovered) {
+              await confirmPending(recovered);
+              return;
+            }
+          }
+          throw error;
+        }
         // These responses prove no new order was created. Close only the rejected intent.
         const rejected = state.pending;
         delete state.pending; await save(rejected, "closed");

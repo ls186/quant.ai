@@ -45,6 +45,23 @@ export async function evaluatePortfolio(
 	try {
 		await deps.assertCurrent();
 		adjudicate(s, rules, deps.now());
+		if (
+			s.policy.mode === "execute" &&
+			!s.holdings.length &&
+			!s.candidates.length &&
+			!s.blocks.length
+		) {
+			await db.execute({
+				sql: "UPDATE ai_portfolio_cycles SET status='reviewed',reason='no_eligible_entry',updated=? WHERE id=? AND status='planning'",
+				args: [deps.now(), s.snapshotId],
+			});
+			return {
+				started: false,
+				completed: true,
+				reasonCode: "no_eligible_entry",
+				message: "组合裁决已处理",
+			};
+		}
 		reason = "portfolio_provider_failed";
 		started = true;
 		result = await deps.complete(portfolioPrompt(s));
