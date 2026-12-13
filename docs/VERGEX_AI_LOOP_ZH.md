@@ -4,6 +4,8 @@
 
 **建议在现有 AI 周期循环内增加组合决策选项。** 扫描器继续处理单标的事件。组合路径定期比较保留现仓、留出现金和选择新标的，模型提出一份计划，程序核验归属、风险预算与执行资格。首版沿用现有 AI 名额，先做只读对照。具体设计见第五章，交付与验收见第六章。
 
+> 实施更新见第七章。前六章保留改造前的调查、复现和设计约束，原代码行号以基线提交为准。功能分支默认保留原有决策路径，未开通正式网组合交易。
+
 ## 一、先分清三个产品层次
 
 [VergeX 官网](https://vergex.trade/)将自己定位为 AI 交易层，另有[策略发现页](https://vergex.trade/explore)。[NoFxAiOS 组织](https://github.com/NoFxAiOS)和[仓库说明](https://github.com/NoFxAiOS/nofx/blob/65e9037b452707c216d9746ea2c942fd1843badc/README.md)仍使用 NOFX 名称。Frontier 由人批准交易，Autopilot 可持续下单。本报告对标 Autopilot 的方向交易路径，不涵盖网格和人工批准流程。
@@ -239,4 +241,46 @@ B 可分配额度更大，不代表 B 的预期收益更高。若 AI 只有一�
 
 **切换门槛。** 功能安全测试全部通过后方可测试网验证。模拟成交不能证明实盘收益。后续只有样本外净增益区间下界大于零、预先登记的风险约束达标且没有未解决的越权或订单恢复故障，才进入执行切换评审。若仅选币环节有效，只保留该环节，其他部分继续采用规则基线。
 
-本次已离线运行组合算例及仓库 quantPortfolio、decisionDispatch、entryRiskSizing 测试，前一轮还验证了 quantOrderRecovery。这些结果只覆盖已有组件和示例。P0 至 P4 尚未实施，缺少真实模型轨迹与可归因的前向对照，不能给出收益提升百分比。本次仅更新报告和离线诊断材料，不改动生产交易逻辑、配置或账户。
+## 七、功能分支实施与验收
+
+分支 `feature/ai-portfolio-decision` 从 `578b1ad` 建立。**默认 legacy，建议先用 shadow 收集证据。** 选择 shadow 或 execute 后，周期循环停止调用原交易 Agent。扫描器工作模式保留原入口。账户保护、独立量化引擎和订单对账仍在各自调度器运行。即使在 legacy 下，权限收紧、挂单恢复、账户写锁和原生保护修正也会生效。
+
+### 操作与回退
+
+1. 在配置页展开「AI 投资组合决策」，先核对自动循环总开关、运行模式、币种池、费用和风险上限。授权接口为 `GET/PUT /api/decision-dispatch/portfolio`。保存需携带当前 epoch，旧页面并发覆盖返回 409。交易凭据不进入模型。
+2. 影子模式会调用模型并可能产生费用。AI 日志页提供规则基线、模型计划、持仓及保护、裁决和回执。每轮使用真实账户只读快照，适合单轮选择对照。跨轮收益需要下文的独立账本和成交轨迹。影子评估不会写入交易、预留、真实提醒消费或正式持仓覆盖记录。
+3. execute 仅支持已配置的 Binance 测试网账户，并要求统一调度、显式确认和有效租约。切换账户后原执行授权不适用，按影子模式读取。测试网会提交模拟资金订单。程序没有按收益自动切换模式的入口。
+4. 回退时先保存 shadow 撤销旧代次，核对所有 sending、uncertain、check_required 及保护状态。恢复按原环境运行，不自动补发或解除账户熔断。核实未决单、剩余仓位及退出责任后再保存 legacy。切换模式不会撤销交易所已有订单或平掉仓位。需保留新表和恢复代码，直到无未决订单。
+
+### 代码与约束
+
+| 位置 | 实际行为 |
+|---|---|
+| [交易工具](../src/tools/trading/tradeExecution.ts)、[挂单服务](../src/services/restingLimitOrderService.ts)、[主 Agent](../src/agents/tradingAgent.ts) | 取消通用撤单、风险配置和紧急越权工具。AI 主动平仓核验 UID、来源与开仓成交。存量无 owner 挂单禁止 AI 撤改。委托和部分成交按同一订单累计，旧单继续巡检。 |
+| [快照](../src/portfolio/capture.ts)、[特征](../src/portfolio/snapshot.ts)、[预算](../src/portfolio/policy.ts)、[日损](../src/portfolio/loss.ts) | BTC、ETH 为基准，使用已收盘 1h 数据，覆盖率低于 80% 或保护不明禁止开仓。按结构止损、保证金、方向、相关组和账户余量向下取整。上海日界统计负损，普通仓按已入账净平仓损益，量化逐笔手续费及已归集资金费按日入账，排除镜像交易。未知外部费用不能据此推断为零。 |
+| [提案](../src/portfolio/planner.ts)、[运行](../src/portfolio/runtime.ts)、[观察](../src/portfolio/review.ts) | 单次无工具模型调用，严格 JSON 和证据绑定。多空各至多三个候选，每轮至多新开一个。等待条件为一小时内回到原候选价带且点差合格，最早一分钟后观察。同一快照合并一次复核。提醒、补漏和资金费风险只触发只读复核，下一周期重新选币。 |
+| [账户准入](../src/portfolio/admission.ts)、[预留](../src/portfolio/reservation.ts)、[执行](../src/portfolio/executor.ts) | 所有相关增险路径共享按环境加锁的数据库写入权。组合另有逐单预留，旧引擎沿用其订单和意图表。存在未决操作或活动入场挂单时组合暂停增险。部分挂单采用保守占用，期间可能少开仓。只允许已有组合假设、开仓时与当前策略均授权的 AI 仓减险。到期假设只触发减弱复核，不自动平仓。 |
+| [恢复](../src/portfolio/recovery.ts)、[审计](../src/portfolio/store.ts) | 入场流程为 reserved → sending → settled / released / uncertain。仅未发出且过期或已核验零成交的请求释放。按客户订单号、成交 ID、实际仓位和保护单核对。异常退出继续由既有平仓日志和账户对账处理，复核记录保留 check_required，不自动重试。 |
+
+### P4 离线效果评审
+
+使用 `node --import tsx scripts/evaluate-ai-portfolio.mjs study.json`。输入格式和可运行样例分别见 [校验与核算](../src/portfolio/evaluation.ts) 和 [合成轨迹测试](../tests/system/aiPortfolioEvaluation.test.ts)。只读取指定文件，不连接交易所、模型或 VergeX。
+
+- `registration` 在观察期前固定初始权益、UTC 起始日序号、观察天数、校准期、隔离期、留出长度、分块天数、主对照、成本口径与风险上限。保存原始登记和输出哈希供复核。登记时间和费用真实性仍需外部凭证。
+- `frames` 为连续、不跨 UTC 日界的观察区间。每帧给出开始、结束、当时的市场分层、期末标记价和每组独立轨迹。A 为旧循环，涉及 GTX 时提供 A_queue 与 A_touch 两组排队边界。B 从快照重算规则，C 只选择，D 可改变风险档，E 可减险，F 还要记录外部证据可见时间。各组按实际成交价计价，手续费为正数，资金费带符号。每组从空仓开始，账户、成交、保护、未决订单和模型输出必须对应本组自身历史。
+- 核算器核验前后持仓、现金、未决订单和裁决，拒绝缺帧、重复成交、迟到提案与未来外部数据。不会用行情高低点捏造 GTX 成交或从同一个模型输出推测多组反事实决策。需要另行提供逐组前向或仿真轨迹。平均敞口归一化只作敏感性分析。缺账单时净收益和区间返回 null，列出已知成本后的盈亏平衡余量。
+- 主指标为留出日配对差，方向为后一组减前一组。分块重采样 2,000 次，不跨隔离日。低于十个留出日、少于两个完整留出窗口、区间下界未超过零、风险超限或有未解故障，均保留影子。通过只产生 review_only。该工具不能证明输入成交的可实现性，执行授权仍需单独评审。
+
+### 离线复验
+
+```powershell
+npm run typecheck
+npm run build
+npm run test:i18n
+npm run test:safety
+node --import tsx scripts/inspect-ai-resting-offline.mjs
+node --import tsx scripts/inspect-ai-portfolio-offline.mjs
+git diff --check
+```
+
+交易回归使用临时数据库、假凭据、断网预加载和模拟交易所。重点覆盖双进程抢最后名额、模型拒绝和超时、旧配置失效、等待去重、故障恢复、部分成交、止损缺失、按 UID 完成开平仓、授权接口、语言切换及效果核算。测试结果不能替代真实测试网成交验证。当前缺少真实模型、各对照组前向轨迹及费用账单，未得出收益提升结论。

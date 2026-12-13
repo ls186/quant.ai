@@ -78,11 +78,10 @@ try {
 		funding: null,
 		openInterest: null,
 	}));
-	const environment = quantEnvironment().id;
+	assert.equal(cfg.environment,quantEnvironment().id);
 	const prepare = async (symbol: string, cycle: string) => {
 		const s = await buildPortfolioSnapshot({
 			cycle,
-			environment,
 			asOf: now,
 			...cfg,
 			markets,
