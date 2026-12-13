@@ -307,6 +307,24 @@ try {
         }}});
     });
     await page.evaluate(()=>window.CapitalScaling.refresh());
+    assert.equal(await page.locator('#scalp-quant-llm-fallback-enabled').count(),0);
+    assert.equal(await page.locator('#tab-backtest-advanced').count(),1);
+    assert.equal(await page.locator('#config-categories [data-tab=tab-backtest-advanced]').count(),1);
+    await page.evaluate(()=>{
+        document.querySelector('.main-tab-btn[data-tab=tab-config]').click();
+        document.querySelector('#config-categories [data-tab=tab-account-risk]').click();
+    });
+    for (const width of [360, 821, 900, 1024, 1440]) {
+        await page.setViewportSize({width,height:900});
+        await page.waitForSelector('#capital-scaling-card');
+        assert(await page.locator('#capital-scaling-card').evaluate(card=>{
+            const bounds=card.getBoundingClientRect();
+            return bounds.right <= innerWidth && [...card.querySelectorAll('.cs-controls :is(input,button)')].every(e=>{
+                const rect=e.getBoundingClientRect();
+                return rect.width>0 && rect.right <= bounds.right+1 && rect.left >= bounds.left-1;
+            });
+        }), 'capital inputs exceed card at width '+width);
+    }
     const confirmation = page.locator('#cs-confirm-check'), apply = page.locator('#cs-apply-btn');
     assert(await confirmation.isDisabled());
     await apply.dispatchEvent('click');

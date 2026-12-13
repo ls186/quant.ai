@@ -159,6 +159,10 @@
             panel.hidden=true; button.setAttribute('aria-expanded','false'); render();
         }
     }
+    byId('portfolio-scan-link')?.addEventListener('click',()=>{
+        deepLink=true;
+        sync();
+    });
     button.addEventListener('click',()=>{
         panel.hidden=!panel.hidden;
         button.setAttribute('aria-expanded',String(!panel.hidden));

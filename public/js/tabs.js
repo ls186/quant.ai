@@ -141,7 +141,7 @@
             badge.dataset.tone = scannerPipelineEnabledState ? 'ok' : 'warn';
         }
         if (btn) {
-            btn.disabled = false;
+            btn.disabled = document.documentElement.dataset.configLocked === '1';
             btn.textContent = scannerPipelineEnabledState ? '关闭信号扫描' : '开启信号扫描';
         }
     }
@@ -171,7 +171,7 @@
                     renderScannerPipelineBanner(data.enabled);
                     window.monitor?.showToast?.('信号扫描', data.message || (data.enabled ? '已开启' : '已关闭'), 'success');
                 } catch (err) {
-                    btn.disabled = false;
+                    btn.disabled = document.documentElement.dataset.configLocked === '1';
                     window.monitor?.showToast?.('信号扫描', `切换失败：${err.message}`, 'error');
                 }
             });

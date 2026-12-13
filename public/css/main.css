@@ -6920,6 +6920,8 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 }
 
 .filter-card .card-header-info {
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -7264,6 +7266,32 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 }
 #tab-config .config-workspace .tab-panes { min-width: 0; padding: 16px; }
 #tab-config .config-current-title { margin: 0 0 12px; }
+#tab-config .config-help-trigger { margin-inline-end: 11px; }
+#tab-config .filter-card .card-header { flex-wrap: wrap; gap: 8px; }
+#tab-config .config-heading { flex-wrap: wrap; }
+#portfolio-scan-state[hidden] { display: none; }
+#portfolio-scan-state { margin-bottom: 10px; }
+#tab-config .config-workspace .tab-panes { container: settings / inline-size; }
+#tab-config :is(.cfg-grid,.cfg-item,.cfg-dependent-group,.filter-card,.card-body,.stat-label) { min-width: 0; }
+#tab-config :is(.cfg-item,.forward-regime-field) .cyber-input { min-width: 0; max-width: 100%; }
+#tab-config :is(.stat-label,.cfg-group-note,.cyber-btn,.cfg-mini-title,.config-heading) {
+    white-space: normal; overflow-wrap: anywhere;
+}
+#tab-config .filter-card-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%,300px),1fr)); }
+#tab-config .filter-card .param-item { flex-wrap: wrap; gap: 4px 8px; overflow-wrap: anywhere; }
+#tab-config .filter-card .param-item .val { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+@container settings (max-width: 680px) {
+    #tab-config .cfg-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    #tab-config .forward-regime-header { display: none; }
+    #tab-config .forward-regime-row { grid-template-columns: minmax(0,1fr); gap: 8px; }
+    #tab-config .forward-regime-field { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: center; gap: 8px; }
+    #tab-config .forward-regime-field .stat-label { display: block; }
+}
+@container settings (max-width: 480px) {
+    #tab-config .cfg-grid { grid-template-columns: minmax(0,1fr); }
+    #tab-config .cfg-item-inline { flex-wrap: wrap; }
+    #tab-config .cyber-btn { max-width: 100%; height: auto; min-height: 38px; }
+}
 #tab-config .config-workspace .tab-pane.active > :first-child { margin-top: 0; }
 #tab-config .config-workspace .config-section-save { justify-content: space-between; }
 #tab-config .config-workspace .config-save-status { text-align: left; }

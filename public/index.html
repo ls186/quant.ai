@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-runtime1">
+<html lang="zh-CN" data-asset-version="20261214-config3">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261214-runtime1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261214-config3">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261213-modules">
+        <link rel="stylesheet" href="/css/main.css?v=20261214-config3">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
         <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
 
@@ -26,9 +26,9 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-runtime1">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-config3">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
-    <link rel="stylesheet" href="/css/capital-scaling.css?v=20261213-capital-scaling-4">
+    <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-config3">
 </head>
 <body data-auth-locked>
 
@@ -738,7 +738,7 @@
                     <section class="hud-panel scanner-overview-panel" aria-labelledby="scanner-title">
                         <header class="panel-header workspace-heading scanner-toolbar">
                             <div class="scanner-heading">
-                                <h1 id="scanner-title" class="panel-title">信号扫描</h1>
+                                <h1 id="scanner-title" class="panel-title" data-i18n>独立扫描交易</h1>
                                 <div id="scanner-status-indicator" class="text-dim" role="status"><span id="scanner-status-text">状态未知</span></div>
                             </div>
                             <div class="scanner-primary-actions">
@@ -747,6 +747,16 @@
                                 <button id="scanner-perf-open" class="cyber-btn">性能统计</button>
                             </div>
                         </header>
+                        <div class="scanner-pipeline-banner" id="portfolio-scan-state" hidden>
+                            <div class="scanner-pipeline-copy">
+                                <div class="scanner-pipeline-title">
+                                    <span data-i18n>组合行情扫描</span>
+                                    <span class="ql-badge" id="portfolio-scan-badge"></span>
+                                </div>
+                                <span class="scanner-pipeline-note" data-i18n>组合 AI 独立读取收盘行情。上方启动按钮、过滤管线和统计仅适用于独立扫描交易。</span>
+                            </div>
+                            <button class="cyber-btn" type="button" id="portfolio-scan-link" data-i18n>查看组合监控</button>
+                        </div>
                         <div class="scanner-pipeline-banner" data-opmode-banner="scan" role="region" aria-label="自动运行模式互斥切换">
                             <div class="scanner-pipeline-copy">
                                 <div class="scanner-pipeline-title">
@@ -1193,9 +1203,6 @@
                                     </label>
                                     <label class="cfg-item"><span class="stat-label">量化排序窗口(ms)</span>
                                         <input id="scalp-quant-ranking-window-ms" type="number" class="cyber-input" min="1000" max="60000" step="1000" />
-                                    </label>
-                                    <label class="cfg-item cfg-item-inline" title="旧开关已停用。量化质量门失败直接记录拒绝；异步复盘使用下方独立配置。"><span class="stat-label">量化转主LLM（已停用）</span>
-                                        <input id="scalp-quant-llm-fallback-enabled" type="checkbox" disabled />
                                     </label>
                                     <label class="cfg-item cfg-item-inline" title="默认开启。关闭后，Direct 严格信号不再要求 Paper 样本数、胜率、利润因子及净收益达标；仍执行信号、成本、仓位、亏损限额和主网权限检查。Paper 自动升降级暂停，模拟记录继续保留。测试网引导的额度限制仍有效。"><span class="stat-label">Paper 历史验证</span>
                                         <input id="scalp-paper-validation-enabled" type="checkbox" checked />
@@ -2048,6 +2055,7 @@
                                     <span class="config-category-heading" aria-hidden="true">核心量化与风控</span>
                                     <button type="button" class="tab-btn active" aria-current="true" data-tab="tab-account-risk">账户与风控底线</button>
                                     <button type="button" class="tab-btn" data-tab="tab-quant-tuning">量化策略调优</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-backtest-advanced" data-i18n>回测与量化研究</button>
                                     <button type="button" class="tab-btn" data-tab="tab-monitoring">监控保护</button>
                                     <button type="button" class="tab-btn" data-tab="tab-dynamic-position">动态仓位</button>
                                 </div>
@@ -2300,9 +2308,10 @@
                                 <section class="config-field-section"><h4>决策节奏</h4><div class="cfg-grid"><label class="cfg-item" title="一次决策结束后等待多久再允许下一次决策。默认60秒；保存并生效后用于后续决策，不缩短已经开始的冷却。"><span class="stat-label">决策完成后冷却（秒）</span><input id="cfg-DECISION_MIN_INTERVAL_SECONDS" data-dashboard-setting class="cyber-input" type="number" value="60" step="1" min="1" max="86400"></label></div></section>
                                 <details id="portfolio-panel" class="trading-audit">
                                     <summary class="cfg-mini-title" data-i18n>AI 投资组合决策</summary>
-                                    <p class="cfg-group-note" data-i18n>仅影响 AI 周期模式。影子模式会调用模型并记录计划，不提交订单。独立风控和量化引擎继续运行。</p>
+                                    <p class="cfg-group-note" data-i18n>适用于 AI 交易循环。影子模式会调用模型并记录计划，不提交订单。独立风控和量化引擎继续运行。</p>
                                     <p class="cfg-group-note" data-i18n>组合执行需要币安测试网及已启用的统一调度。</p>
                                     <p class="cfg-group-note" data-i18n>混合模式保留周期评估，扫描命中时可提前复核整个组合。仅事件模式跳过周期选仓。事件需要统一调度，不走扫描器下单通道。</p>
+                                    <p class="cfg-group-note" data-i18n>组合扫描每分钟收盘后第 3 秒检查行情，信号有效 90 秒，事件冷却 5 分钟。三个时间均固定。周期和扫描共享统一调度的最小调用间隔。</p>
                                     <div class="cfg-grid" id="portfolio-fields">
                                         <label class="cfg-item"><span class="stat-label" data-i18n>组合触发方式</span>
                                             <select id="portfolio-trigger" class="cyber-input" disabled>
@@ -2327,6 +2336,7 @@
                                     <summary class="cfg-mini-title">统一 LLM 调度与持仓补漏参数</summary>
                                     <p id="decision-dispatch-inactive-note" class="audit-inactive-note" hidden>当前「启用自动交易循环」处于关闭状态，统一 LLM 调度与持仓补漏暂不运行（15m 量化与 4H 中长线引擎继续独立运行）。</p>
                                     <p class="cfg-group-note">扫描桥接、预警和周期决策统一排队；量化仓与短线仓补漏仅记建议，不干预代码级硬止损。修改需单独保存。</p>
+                                    <p class="cfg-group-note" data-i18n>组合 AI 自行复核持仓，仅使用统一调度开关和最小调用间隔。补漏间隔与补漏执行开关适用于原有决策路径。</p>
                                     <form id="decision-dispatch-form">
                                         <div class="cfg-grid">
                                             <label class="cfg-item">统一调度<select id="decision-dispatch-enabled" class="cyber-input"><option value="false">关闭（沿用原流程）</option><option value="true">启用</option></select></label>
@@ -4219,6 +4229,9 @@
                                     <button type="button" class="cyber-btn config-save-action" id="dp-save-apply" data-dynamic-position-save="tab-dynamic-position">保存并生效</button>
                                 </div>
                             </div>
+                            <div id="tab-backtest-advanced" class="tab-pane">
+                                <p class="cfg-group-note" data-i18n>回测验证、模拟成本、AI 预算与量化研究分别保存。研究流水线只生成研究记录和影子版本。</p>
+                            </div>
                             <div id="tab-intelligent-backtest" class="tab-pane">
                                 <div id="quant-lab-root" class="quant-lab-root"></div>
                             </div>
@@ -4231,7 +4244,7 @@
                                 </div>
                                 <!-- 中文注释：批量预设快捷选择栏，支持5套参数配置，一键预览与应用 -->
                                 <div id="filter-preset-bar" class="preset-bar" style="margin:8px 0 12px 0;">
-                                    <label class="cfg-item" style="min-width:260px;">
+                                    <label class="cfg-item" style="min-width:min(100%, 260px);">
                                         <span class="stat-label">批量预设</span>
                                         <select id="filter-preset-select" class="cyber-input">
                                             <option value="anti_chop" selected>震荡防守型（推荐测试）</option>
@@ -4472,7 +4485,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261214-runtime1"></script>
+    <script src="/locales/en-US.js?v=20261214-config3"></script>
     <script src="/locales/modules-en-US.js?v=20261213-audit"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4898,25 +4911,25 @@
 
     <script src="/js/shared/ui-core.js?v=20261213-modules"></script>
     <script src="/js/operational-review.js?v=20261208-ui-optimization"></script>
-    <script src="/js/tabs.js?v=20261214-runtime1"></script>
+    <script src="/js/tabs.js?v=20261214-config3"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
-    <script src="/js/portfolio.js?v=20261214-runtime1"></script>
-    <script src="/js/portfolio-monitor.js?v=20261214-runtime1"></script>
-    <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
+    <script src="/js/portfolio.js?v=20261214-config3"></script>
+    <script src="/js/portfolio-monitor.js?v=20261214-config3"></script>
+    <script src="/js/advanced-settings.js?v=20261214-config3"></script>
     <script src="/js/config-help.js?v=20261213-modules"></script>
-    <script src="/js/main.js?v=20261214-runtime1"></script>
+    <script src="/js/main.js?v=20261214-config3"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261213-modules"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
     <script src="/js/forward-outcome-report.js?v=20261213-modules"></script>
-    <script src="/js/ai-efficiency-report.js?v=20261214-runtime1"></script>
+    <script src="/js/ai-efficiency-report.js?v=20261214-config3"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>
     <script src="/js/quant-lab-backtest.js?v=20261213-modules"></script>
-    <script src="/js/capital-scaling.js?v=20261214-runtime1"></script>
+    <script src="/js/capital-scaling.js?v=20261214-config3"></script>
 </body>
 </html>

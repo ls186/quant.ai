@@ -1068,13 +1068,13 @@ class ScannerManager {
 				if (stopBtn) {
 					stopBtn.style.borderColor = 'var(--neon-red)';
 					stopBtn.style.color = 'var(--neon-red)';
-					stopBtn.disabled = false;
+					stopBtn.disabled = document.documentElement.dataset.configLocked === '1';
 				}
 			} else {
 				if (startBtn) {
 					startBtn.style.borderColor = 'var(--neon-green)';
 					startBtn.style.color = 'var(--neon-green)';
-					startBtn.disabled = false;
+					startBtn.disabled = document.documentElement.dataset.configLocked === '1';
 				}
 				if (stopBtn) {
 					stopBtn.style.borderColor = '#888';
@@ -3863,7 +3863,6 @@ class ScannerManager {
 			const scalpQuantMaxPerMinute = document.getElementById('scalp-quant-max-per-minute');
 			const scalpQuantTopN = document.getElementById('scalp-quant-top-n');
 			const scalpQuantRankingWindow = document.getElementById('scalp-quant-ranking-window-ms');
-			const scalpQuantLlmFallback = document.getElementById('scalp-quant-llm-fallback-enabled');
 			const scalpQuantAggressiveDirect = document.getElementById('scalp-quant-aggressive-direct-enabled');
 			const scalpPaperValidation = document.getElementById('scalp-paper-validation-enabled');
 			const scalpTestnetValidation = document.getElementById('scalp-testnet-validation-enabled');
@@ -3926,7 +3925,6 @@ class ScannerManager {
 			if (scalpQuantMaxPerMinute) scalpQuantMaxPerMinute.value = String(cfg.scalpQuantMaxPerMinute ?? 2);
 			if (scalpQuantTopN) scalpQuantTopN.value = String(cfg.scalpQuantTopN ?? 1);
 			if (scalpQuantRankingWindow) scalpQuantRankingWindow.value = String(cfg.scalpQuantRankingWindowMs ?? 5000);
-			if (scalpQuantLlmFallback) { scalpQuantLlmFallback.checked = false; scalpQuantLlmFallback.disabled = true; }
 			if (scalpPaperValidation) scalpPaperValidation.checked = cfg.scalpPaperValidationEnabled !== false;
 			if (scalpTestnetValidation) scalpTestnetValidation.checked = cfg.scalpTestnetValidationEnabled === true;
 			if (scalpQuantAggressiveDirect) scalpQuantAggressiveDirect.checked = cfg.scalpQuantAggressiveDirectEnabled === true;
@@ -3988,7 +3986,6 @@ class ScannerManager {
 				if (scalpQuantMaxPerMinute) scalpQuantMaxPerMinute.value = String(runtimeCfg.SCANNER_SCALP_QUANT_MAX_PER_MINUTE || cfg.scalpQuantMaxPerMinute || 2);
 				if (scalpQuantTopN) scalpQuantTopN.value = String(runtimeCfg.SCANNER_SCALP_QUANT_TOP_N || cfg.scalpQuantTopN || 1);
 				if (scalpQuantRankingWindow) scalpQuantRankingWindow.value = String(runtimeCfg.SCANNER_SCALP_QUANT_RANKING_WINDOW_MS || cfg.scalpQuantRankingWindowMs || 5000);
-				if (scalpQuantLlmFallback) { scalpQuantLlmFallback.checked = false; scalpQuantLlmFallback.disabled = true; }
 				if (scalpQuantAggressiveDirect) scalpQuantAggressiveDirect.checked = String(runtimeCfg.SCANNER_SCALP_QUANT_AGGRESSIVE_DIRECT_ENABLED || (cfg.scalpQuantAggressiveDirectEnabled ? 'true' : 'false')) === 'true';
 				if (scalpQuantShortBackoff) scalpQuantShortBackoff.value = String(runtimeCfg.SCANNER_SCALP_QUANT_SHORT_BACKOFF_MS ?? cfg.scalpQuantShortBackoffMs ?? 20000);
 				if (scalpBootstrapMaxOpenedTrades) scalpBootstrapMaxOpenedTrades.value = String(runtimeCfg.SCANNER_SCALP_BOOTSTRAP_MAX_OPENED_TRADES ?? cfg.scalpBootstrapMaxOpenedTrades ?? 10);
@@ -4068,7 +4065,6 @@ class ScannerManager {
 				scalpQuantMaxPerMinute: Number.parseInt(document.getElementById('scalp-quant-max-per-minute')?.value || '2'),
 				scalpQuantTopN: Number.parseInt(document.getElementById('scalp-quant-top-n')?.value || '1'),
 				scalpQuantRankingWindowMs: Number.parseInt(document.getElementById('scalp-quant-ranking-window-ms')?.value || '5000'),
-				scalpQuantLlmFallbackEnabled: !!document.getElementById('scalp-quant-llm-fallback-enabled')?.checked,
 				scalpQuantAggressiveDirectEnabled: !!document.getElementById('scalp-quant-aggressive-direct-enabled')?.checked,
 				scalpPaperValidationEnabled: document.getElementById('scalp-paper-validation-enabled')?.checked !== false,
 				scalpTestnetValidationEnabled: !!document.getElementById('scalp-testnet-validation-enabled')?.checked,
@@ -4120,7 +4116,6 @@ class ScannerManager {
 				SCANNER_SCALP_QUANT_MAX_PER_MINUTE: Number.parseInt(document.getElementById('scalp-quant-max-per-minute')?.value || '2'),
 				SCANNER_SCALP_QUANT_TOP_N: Number.parseInt(document.getElementById('scalp-quant-top-n')?.value || '1'),
 				SCANNER_SCALP_QUANT_RANKING_WINDOW_MS: Number.parseInt(document.getElementById('scalp-quant-ranking-window-ms')?.value || '5000'),
-				SCANNER_SCALP_QUANT_LLM_FALLBACK_ENABLED: !!document.getElementById('scalp-quant-llm-fallback-enabled')?.checked,
 				SCANNER_SCALP_QUANT_AGGRESSIVE_DIRECT_ENABLED: !!document.getElementById('scalp-quant-aggressive-direct-enabled')?.checked,
 				SCANNER_SCALP_QUANT_SHORT_BACKOFF_MS: Number.parseInt(document.getElementById('scalp-quant-short-backoff-ms')?.value || '20000'),
 				SCANNER_SCALP_BOOTSTRAP_MAX_OPENED_TRADES: Number.parseInt(document.getElementById('scalp-bootstrap-max-opened-trades')?.value || '10'),
@@ -8560,7 +8555,6 @@ class ScannerManager {
 			scalpQuantMaxPerMinute: '短线量化每分钟上限',
 			scalpQuantTopN: '短线量化Top N',
 			scalpQuantRankingWindowMs: '短线量化排序窗口(ms)',
-			scalpQuantLlmFallbackEnabled: '量化转主LLM（已停用）',
 			scalpPaperValidationEnabled: 'Paper 历史验证',
 			scalpTestnetValidationEnabled: '测试网严格信号验证',
 			scalpQuantAggressiveDirectEnabled: '测试网单证据引导',
@@ -8638,7 +8632,6 @@ class ScannerManager {
 			SCANNER_SCALP_QUANT_MAX_PER_MINUTE: '短线量化每分钟上限',
 			SCANNER_SCALP_QUANT_TOP_N: '短线量化Top N',
 			SCANNER_SCALP_QUANT_RANKING_WINDOW_MS: '短线量化排序窗口(ms)',
-			SCANNER_SCALP_QUANT_LLM_FALLBACK_ENABLED: '短线量化LLM复盘建议',
 			SCANNER_SCALP_QUANT_AGGRESSIVE_DIRECT_ENABLED: '测试网单证据引导',
 			SCANNER_SCALP_QUANT_SHORT_BACKOFF_MS: '失败短退避(ms)',
 			SCANNER_SCALP_BOOTSTRAP_MAX_OPENED_TRADES: '累计引导成交上限',
@@ -8998,7 +8991,7 @@ class ScannerManager {
 		const shownCount = shown.length;
 
 		const html = `
-      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap:15px;">
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap:15px;">
         <div class="cfg-item">
           <span class="stat-label">全局过滤模式</span>
           <select id="symbol-filter-mode" class="cyber-input">

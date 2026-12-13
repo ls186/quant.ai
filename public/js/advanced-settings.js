@@ -6,7 +6,7 @@
     const element = (tag, cls, text) => { const el = document.createElement(tag); if (cls) el.className = cls; if (text) el.textContent = text; return el; };
     function syncDisabled() {
         for (const { control } of fields.values()) control.disabled = !editable || loading || saving;
-        for (const { button, reload } of sections.values()) { button.disabled = !editable || loading || saving; reload.disabled = !editable || loading || saving; }
+        for (const { button, reload, edit } of sections.values()) { edit.disabled = document.documentElement.dataset.configLocked === '1'; button.disabled = !editable || loading || saving; reload.disabled = !editable || loading || saving; }
     }
     function status(group, message, error = false) {
         const el = sections.get(group)?.status;
@@ -51,12 +51,14 @@
         const reload = element('button', 'cyber-btn advanced-reload', '重载已保存项'); reload.type = 'button'; reload.hidden = true;
         reload.addEventListener('click', () => reloadGroup(group));
         footer.append(state, edit, button, reload); body.append(footer); section.append(body); pane.append(section);
-        sections.set(group, { section, grid, status: state, button, reload, countBadge, summaryStatus });
+        sections.set(group, { section, grid, status: state, button, reload, edit, countBadge, summaryStatus });
     }
     function render(data, reset = false, savedGroup = null) {
         revision = data.revision;
         for (const [group, info] of Object.entries(data.groups)) if (!sections.has(group)) makeSection(group, info);
         for (const setting of data.settings) {
+            // Kept in old experiment snapshots. The research assistant reads BACKTEST_RESEARCH_*.
+            if (/^BACKTEST_(?:PROPOSAL_)?LLM_(?:MAX_TOKENS|TEMPERATURE|TIMEOUT_MS)$/.test(setting.key)) continue;
             if (!sections.has(setting.group)) continue;
             let field = fields.get(setting.key);
             if (!field) {

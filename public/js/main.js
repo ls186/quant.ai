@@ -434,7 +434,7 @@ class TradingMonitor {
             if (features.configReadOnly === true) {
                 this.configLocked = true;
                 document.documentElement.dataset.configLocked = '1';
-                document.querySelectorAll('[data-opmode-set]').forEach(button => { button.disabled = true; });
+                document.querySelectorAll('[data-opmode-set], #scanner-start-btn, #scanner-stop-btn, #scanner-pipeline-toggle-btn, #init-data-btn, #config-template-btn, #config-backup-import-btn, #reset-config-btn, #reset-data-btn').forEach(button => { button.disabled = true; });
                 this.isConfigEditable = false;
                 this.setConfigReadOnly(true);
                 const edit = document.getElementById('cfg-edit');
@@ -520,7 +520,7 @@ class TradingMonitor {
         }, 10000);
         this.addLoopTimer(() => {
             if (!this._isPageVisible || !this.isLoggedIn) return;
-            if (this.isActiveTab('tab-dashboard') || this.isActiveTab('tab-diagnostics') || this.isActiveTab('tab-portfolio')) {
+            if (this.isActiveTab('tab-dashboard') || this.isActiveTab('tab-diagnostics') || this.isActiveTab('tab-portfolio') || this.isActiveTab('tab-scan')) {
                 this.loadOpsSafetyStatus();
             }
         }, 10000);
@@ -8474,6 +8474,17 @@ class TradingMonitor {
         const portfolio = mode === 'trading_loop' && ['execute', 'shadow'].includes(policy?.mode);
         const eventScan = portfolio && ['event', 'hybrid'].includes(policy.trigger);
         const task = safety?.runtimeLoad?.schedulers?.['portfolio-signal-scan'];
+        const banner = document.getElementById('portfolio-scan-state');
+        if (banner) {
+            banner.hidden = !eventScan;
+            if (eventScan) {
+                const status = document.getElementById('portfolio-scan-badge');
+                const scheduled = master === true && safety?.tradingLoop?.tradingLoopScheduled && task?.stopped === false;
+                status.dataset.tone = scheduled ? 'ok' : 'warn';
+                QuantI18n.bind(status, !safety ? '待确认' : scheduled ? '已调度 · 最近启动 {time}' : '组合扫描未调度',
+                    { time: task?.lastStartedAt ? new Date(task.lastStartedAt).toLocaleTimeString() : '—' });
+            }
+        }
         const scan = document.getElementById('ops-scanner-status');
         if (scan && safety) {
             QuantI18n.bind(scan.previousElementSibling, eventScan ? '组合行情扫描' : '独立扫描交易');
@@ -9448,7 +9459,7 @@ class TradingMonitor {
         if (this.configLocked) readonly = true;
         const panel = document.getElementById('tab-config');
         if (!panel) return;
-        this.setTxt('config-edit-mode', readonly ? '只读模式' : '编辑模式');
+        this.setTxt('config-edit-mode', this.configLocked ? '服务端只读 · 已禁用修改' : readonly ? '只读模式' : '编辑模式');
         const inputs = panel.querySelectorAll('input, select, textarea');
         inputs.forEach(el => {
             // 中文注释：带有 data-readonly-exempt="1" 的控件（例如筛选输入）不受只读开关影响
