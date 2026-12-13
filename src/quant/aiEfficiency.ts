@@ -15,7 +15,7 @@ type Call = { chain: string; model: string; environment: string; execution: stri
   protocol: number | null; scope: string; usage: unknown; status: string; complete: boolean | null; duration: number | null };
 type Tokens = Record<LlmTokenField, { tokens: number | null; reportedCalls: number; overflow: boolean }>;
 
-export async function summarizeAiEfficiency(quant: Row[], decisions: Row[]) {
+export async function summarizeAiEfficiency(quant: Row[], decisions: Row[], portfolio: Row[] = []) {
   const calls: Call[] = [];
   let malformedDecisionRows = 0, decisionRowsWithoutCall = 0, multipleCallsPerDecision = 0;
   let processed = 0;
@@ -27,6 +27,15 @@ export async function summarizeAiEfficiency(quant: Row[], decisions: Row[]) {
       protocol: number(row.protocol) ? row.protocol : null, scope: label(usage?.scope), usage,
       status: label(row.status), complete: null,
       duration: number(row.created_at) && number(row.completed_at) && row.completed_at >= row.created_at ? row.completed_at-row.created_at : null });
+  }
+  for (const row of portfolio) {
+    if(++processed%32===0)await yieldLoop();
+    const usage=parse(row.usage);
+    calls.push({chain:'portfolio',model:label(row.model),environment:label(row.environment),
+      execution:label(row.environment?.split(':')[1]),provider:'unknown',endpointHash:'unknown',
+      protocol:null,scope:label(usage?.scope),usage,status:label(usage?.finishReason),
+      complete:usage?.finishReason ? usage.finishReason==='stop' : null,
+      duration:number(usage?.latencyMs)?usage.latencyMs:null});
   }
   for (const row of decisions) {
     if(++processed%32===0)await yieldLoop();
@@ -74,7 +83,7 @@ export async function summarizeAiEfficiency(quant: Row[], decisions: Row[]) {
       if(!item.overflow){const sum=(item.tokens??0)+normalized[field]!;item.overflow=!Number.isSafeInteger(sum);item.tokens=item.overflow?null:sum;}
     }
   }
-  return { cadence:summarizeQuantAiCadence(quant), counts:{quantAttempts:quant.length,mainDecisionRows:decisions.length,mainRecordedCalls:calls.length-quant.length,
+  return { cadence:summarizeQuantAiCadence(quant), counts:{quantAttempts:quant.length,mainDecisionRows:decisions.length,mainRecordedCalls:calls.length-quant.length-portfolio.length,portfolioCalls:portfolio.length,
     malformedDecisionRows,decisionRowsWithoutCall,multipleCallsPerDecision}, groups:[...groups.values()].map(group=>{
     const duration=group.durations.sort((a,b)=>a-b), percentile=(p:number)=>duration.length?duration[Math.max(0,Math.ceil(duration.length*p)-1)]:null;
     return {...group.identity,calls:group.calls,statuses:group.statuses,tokens:group.tokens,
@@ -100,7 +109,7 @@ export async function readAiEfficiency(db: Client, input: {from:string;to:string
   if(![from,to].every(Number.isSafeInteger)||from>=to||to>asOf||to-from>7*86400000)throw new Error('invalid_ai_efficiency_window');
   if(running.has(db))throw new Error('ai_efficiency_busy');running.add(db);
   try {
-    const tx=await db.transaction('read');let quant:Row[]=[],decisions:Row[]=[];
+    const tx=await db.transaction('read');let quant:Row[]=[],decisions:Row[]=[],portfolio:Row[]=[];
     const coverage={quantAttempts:false,quantUsage:false,mainDecisions:false};
     try {
       const tables=new Set((await tx.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(row=>String(row.name)));
@@ -117,6 +126,12 @@ export async function readAiEfficiency(db: Client, input: {from:string;to:string
           ${coverage.quantUsage?'u.usage_json':'NULL AS usage_json'} FROM quant_ai_attempts a ${coverage.quantUsage?'LEFT JOIN quant_ai_usage u ON u.attempt_id=a.id':''}
           WHERE a.created_at>=? AND a.created_at<? ORDER BY a.created_at,a.id`,args:[from,to]})).rows;
       }
+      if(tables.has('ai_portfolio_cycles')){
+        const where='as_of>=? AND as_of<? AND model IS NOT NULL',args=[from,to];
+        const budget=(await tx.execute({sql:`SELECT COUNT(*) AS n,COALESCE(SUM(length(CAST(usage AS BLOB))),0) AS bytes FROM ai_portfolio_cycles WHERE ${where}`,args})).rows[0];
+        if(Number(budget.n)>10000||Number(budget.bytes)>16*1024*1024)throw new Error('ai_efficiency_window_too_large');
+        portfolio=(await tx.execute({sql:`SELECT model,environment,usage FROM ai_portfolio_cycles WHERE ${where} ORDER BY as_of,id`,args})).rows;
+      }
       if(coverage.mainDecisions){
         const where='julianday(timestamp)>=julianday(?) AND julianday(timestamp)<julianday(?)',args=[input.from,input.to];
         const budget=(await tx.execute({sql:`SELECT COUNT(*) AS n,COALESCE(SUM(length(CAST(actions_taken AS BLOB))),0) AS bytes FROM agent_decisions WHERE ${where}`,args})).rows[0];
@@ -125,6 +140,6 @@ export async function readAiEfficiency(db: Client, input: {from:string;to:string
       }
     } finally { tx.close(); }
     return {window:{from,to,asOf},coverage,completeStoredWindow:coverage.quantAttempts&&coverage.quantUsage&&coverage.mainDecisions,
-      ...await summarizeAiEfficiency(quant,decisions)};
+      ...await summarizeAiEfficiency(quant,decisions,portfolio)};
   }finally{running.delete(db);}
 }

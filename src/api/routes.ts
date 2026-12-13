@@ -29,6 +29,7 @@ import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
 import { quantEnvironment } from "../quant/environment";
+import { decisionSource } from "../portfolio/decisionHistory";
 import { getTradableBaseSymbols, shouldIncludeInScannerUniverse } from "../system/tradableUniverse";
 import { rankWhitelistSymbols, whitelistMetrics } from "../system/whitelistRanking";
 import { quantLeverageLimit } from "../quant/leverage";
@@ -1377,6 +1378,7 @@ async function loadReportDecisionRows(limit: number, horizonBars?: number): Prom
 
 export interface ApiRoutesOptions {
 	portfolioMonitor?: typeof import("../portfolio/monitor").portfolioMonitor;
+	decisionReadDb?: import("@libsql/client").Client;
 	tokenizedStockContractClient?: Partial<IExchangeClient>;
 }
 
@@ -6137,15 +6139,18 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				? `WHERE ${whereClauses.join(" AND ")}`
 				: "";
 
-			const result = await dbClient.execute({
-				sql: `SELECT * FROM agent_decisions ${whereSql}
+			const reader = options.decisionReadDb ?? dbClient;
+			const source = await decisionSource(reader, !isPublicLatestRead || requireDashboardAuth(c).ok);
+			args.unshift(...source.args);
+			const result = await reader.execute({
+				sql: `SELECT * FROM ${source.sql} ${whereSql}
               ORDER BY julianday(timestamp) DESC, id DESC
               LIMIT ? OFFSET ?`,
 				args: [...args, pageSize, offset],
 			});
 
-			const countRes = await dbClient.execute({
-				sql: `SELECT COUNT(*) AS total FROM agent_decisions ${whereSql}`,
+			const countRes = await reader.execute({
+				sql: `SELECT COUNT(*) AS total FROM ${source.sql} ${whereSql}`,
 				args,
 			});
 			const total = (countRes.rows[0] as any).total || 0;
@@ -6166,6 +6171,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					id: row.id,
 					timestamp: row.timestamp,
 					iteration: row.iteration,
+					...(row.portfolio ? { portfolio: JSON.parse(row.portfolio) } : {}),
 					decision: row.decision,
 					decisionCompletion,
 					postProcessing,
@@ -11655,7 +11661,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   }, createOperationalReviewService(dbClient, readOpsSafetySnapshot)));
   app.route('/api/decision-dispatch',createDecisionDispatchRoutes(c=>{
     const auth=requireDashboardAuth(c);return auth.ok?undefined:auth.response;
-  },dbClient,options.portfolioMonitor));
+  },dbClient,options.portfolioMonitor,options.decisionReadDb));
   app.route("/api/quant/events", createQuantEventRoutes(c => {
     const auth = requireDashboardAuth(c); return auth.ok ? undefined : auth.response;
   }));
@@ -12576,7 +12582,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 
 	app.route('/api/scanner/forward-outcome-report', createForwardOutcomeReportRoutes());
-	app.route('/api/ai/efficiency', createAiEfficiencyRoutes(dbClient, c => {
+	app.route('/api/ai/efficiency', createAiEfficiencyRoutes(options.decisionReadDb ?? dbClient, c => {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
 	}));

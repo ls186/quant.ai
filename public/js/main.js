@@ -3585,6 +3585,25 @@ class TradingMonitor {
     }
 
     renderDecisionHistoryCard(log, index) {
+        if (log.portfolio) {
+            const p = log.portfolio, t = key => window.QuantI18n.t(key);
+            const esc = v => this.escapeHtml(String(v ?? '—'));
+            const choice = p.symbol ? p.symbol + ' ' + (p.side==='long'?t('做多'):p.side==='short'?t('做空'):'')
+                : p.choice==='cash'?t('保留现金'):p.choice==='keep'?t('维持持仓'):'—';
+            const ms = n => Number.isFinite(n) ? n+' ms' : '—';
+            const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
+            return `<article class="decision-history-card is-neutral" data-index="${index}" tabindex="0" role="button">
+                <div class="decision-history-main">
+                    <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
+                    <span class="decision-chip" translate="no">${esc(p.mode)} · ${esc(p.status)}</span></div>
+                    <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))} · <span translate="no">${esc(p.reason)}</span></p>
+                </div>
+                <div class="decision-history-metrics">
+                    ${metric('成交量 / 均价',p.quantity>0?p.quantity+' / '+p.price:'—')}
+                    ${metric('止损价',p.stop)}${metric('保护空窗',ms(p.gap))}
+                    ${Number.isFinite(p.localNet)?metric('本地已实现净额 (USDT)',p.localNet.toFixed(8)):''}
+                </div></article>`;
+        }
         const actions = this.parseActionList(log.actionsTaken);
         const view = this.buildDecisionViewModel(log, actions);
         const actionToneClass = view.actionErrors > 0 ? 'danger' : view.actionCount > 0 ? 'success' : 'neutral';
@@ -10626,6 +10645,11 @@ class TradingMonitor {
     }
 
     openDecisionByIndex(index) {
+        const cycle = this.decisionsCache?.[index]?.portfolio?.id;
+        if (cycle) {
+            document.dispatchEvent(new CustomEvent('quant:portfolio-detail',{detail:cycle}));
+            return;
+        }
         this.openDecisionLog((this.decisionsCache || [])[index], '历史判断');
     }
 

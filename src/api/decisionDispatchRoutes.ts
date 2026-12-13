@@ -6,18 +6,21 @@ import {configuration,saveConfiguration,history} from '../portfolio/store';
 import {portfolioPolicy} from '../portfolio/policy';
 import {executionAvailable} from '../portfolio/reservation';
 import {portfolioMonitor} from '../portfolio/monitor';
-export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor){
+export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor, reader = db){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
   app.get('/portfolio/monitor',async c=>{
     c.header('Cache-Control','no-store');
-    try { return c.json({success:true,...await readMonitor(db)}); }
+    try { return c.json({success:true,...await readMonitor(reader)}); }
     catch { return c.json({success:false,code:'portfolio_monitor_unavailable'},503); }
   });
   app.get('/portfolio',async c=>{
     try{
-      const config=await configuration(db);
-      const cycles=await history(db,quantEnvironment().id);
-      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(db)).enabled});
+      c.header('Cache-Control','no-store');
+      const config=await configuration(reader);
+      const id=c.req.query('cycleId');
+      if(id!==undefined&&!/^[a-f0-9]{64}$/.test(id))return c.json({success:false,code:'invalid_cycle_id'},400);
+      const cycles=await history(reader,quantEnvironment().id,20,id);
+      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled});
     }catch{return c.json({success:false,code:"portfolio_read_error"},500);}
   });
   app.put('/portfolio',async c=>{
@@ -34,8 +37,8 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       return c.json({success:false,code:"portfolio_invalid_config"},400);
     }
   });
-  app.get('/',async c=>{try{const config=await loadDispatchConfig(db);return c.json({success:true,config,
-    jobs:(await dispatchJobs(db)).slice(0,100),positions:await dispatchCoverage(db,config,quantEnvironment().id)});
+  app.get('/',async c=>{try{const config=await loadDispatchConfig(reader);return c.json({success:true,config,
+    jobs:(await dispatchJobs(reader)).slice(0,100),positions:await dispatchCoverage(reader,config,quantEnvironment().id)});
   }catch(e){return c.json({success:false,message:String(e)},500);}});
   app.put('/',async c=>{try{return c.json({success:true,config:await saveDispatchConfig(db,await c.req.json())});}
     catch(e){return c.json({success:false,message:String(e)},400);}});return app;

@@ -112,7 +112,7 @@
 			area.append(box);
 		}
 	}
-	async function request(action) {
+	async function request(action, cycleId) {
 		if (busy) return;
 		const token =
 			window.TradingAuditUI?.getAuthToken?.() ||
@@ -140,7 +140,8 @@
 		busy = true;
 		lock();
 		try {
-			const response = await fetch("/api/decision-dispatch/portfolio", {
+			const query = cycleId ? "?cycleId=" + encodeURIComponent(cycleId) : "";
+			const response = await fetch("/api/decision-dispatch/portfolio" + query, {
 				method: save ? "PUT" : "GET",
 				headers: {
 					Authorization: "Bearer " + token,
@@ -161,6 +162,7 @@
 				bind(el("feedback"), save ? "组合设置已保存" : "已读取组合设置");
 			}
 			if (data.cycles) render(data.cycles);
+			if (cycleId && data.cycles?.[0]?.id === cycleId) el("history").firstElementChild.open = true;
 		} catch (e) {
 			const message =
 				e.message === "portfolio_version_conflict"
@@ -182,6 +184,14 @@
 	document
 		.querySelectorAll('.main-tab-btn[data-tab="tab-ai-logs"]')
 		.forEach((b) => b.addEventListener("click", () => request("reload")));
+	document.addEventListener("quant:portfolio-detail", async event => {
+		if (busy || !/^[a-f0-9]{64}$/.test(event.detail)) return;
+		const pending = request("reload",event.detail);
+		if (!document.getElementById("tab-ai-logs").classList.contains("active"))
+			document.getElementById("ai-logs-tab").click();
+		await pending;
+		el("audit").scrollIntoView({block:"start"});
+	});
 	window.addEventListener("quant:config-readonly-change", lock);
 	lock();
 })();

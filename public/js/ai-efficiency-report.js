@@ -9,7 +9,7 @@
   const rate=v=>typeof v==='number'&&Number.isFinite(v)?`${(v*100).toFixed(1)}%`:'未知';
   const date=v=>typeof v==='number'&&Number.isFinite(v)?new Date(v).toLocaleString(document.documentElement.lang,{hour12:false}):'未知';
   const names={quant_selector:'量化选择器',main_trading_agent:'主交易 Agent',all_steps:'全步骤',completed_steps_only:'中断前已完成步骤',reported:'供应商报告',unknown:'未知',legacy_scope_unknown:'历史口径未知'};
-  const label=v=>esc(names[v]||v);
+  const label=v=>esc(v==='portfolio'?window.QuantI18n.t('组合决策'):names[v]||v);
   const tokens=(value,calls)=>`${n(value?.tokens)}<small>有记录 ${n(value?.reportedCalls)} / ${n(calls)} 次${value?.overflow?'；合计溢出，未显示数值':''}</small>`;
   const identity=g=>`${esc(g.model)}<small>${label(g.environment)} · ${label(g.execution)}<br>${esc(g.provider)}<br><span title="${esc(g.endpointHash)}">端点 ${g.endpointHash==='unknown'?'未知':esc(String(g.endpointHash).slice(0,12))}</span> · 协议 ${n(g.protocol)}</small>`;
   function table(kind,rows,headers,row){
@@ -26,6 +26,7 @@
       <dl class="ai-efficiency-metrics" aria-label="全链路窗口概览">
         <div><dt>量化尝试 · 全窗口</dt><dd>${n(c.quantAttempts)}</dd></div>
         <div><dt>主 Agent 调用 · 全窗口</dt><dd>${n(c.mainRecordedCalls)}</dd></div>
+        <div><dt>${esc(window.QuantI18n.t('组合调用 · 全窗口'))}</dt><dd>${n(c.portfolioCalls)}</dd></div>
         <div><dt>主 Agent 决策记录</dt><dd>${n(c.mainDecisionRows)}</dd></div>
       </dl>
       <details class="ai-efficiency-notes"><summary>统计口径与数据完整性</summary>
@@ -38,7 +39,7 @@
       <p>正常返回不等于结论完整；选择采纳不等于成交或盈利。旧步骤用量不代表完整工具循环成本。</p>
       <h4>量化同币调用间隔</h4>
       <p>仅比较窗口内相邻尝试。身份不明 ${n(report.cadence.unknownIdentityAttempts)} 次；主 Agent 暂无可靠同币口径。</p>
-      ${chain.value==='main_trading_agent'?'<p>当前链路不提供同币间隔。</p>':report.cadence.groups.length?table('cadence',report.cadence.groups,['币种 / 模型身份','尝试数','间隔配对 / 异常时间','最短 / p50 / p95（秒）','输入哈希同 / 异 / 未知','同输入下提示词同 / 异 / 未知'],g=>`<tr><td>${esc(g.symbol)}<br>${identity(g)}</td><td>${n(g.attempts)}</td><td>${n(g.intervalMs.pairs)} / ${n(g.invalidTimeAttempts)}</td><td>${[g.intervalMs.min,g.intervalMs.p50,g.intervalMs.p95].map(v=>n(typeof v==='number'?v/1000:null,2)).join(' / ')}</td><td>${n(g.storedHashPairs.sameInput)} / ${n(g.storedHashPairs.differentInput)} / ${n(g.storedHashPairs.unknownInput)}</td><td>${n(g.storedHashPairs.sameInputAndPrompt)} / ${n(g.storedHashPairs.sameInputDifferentPrompt)} / ${n(g.storedHashPairs.sameInputUnknownPrompt)}</td></tr>`):'<p>没有可按身份分组的量化调用。</p>'}
+      ${['portfolio','main_trading_agent'].includes(chain.value)?'<p>当前链路不提供同币间隔。</p>':report.cadence.groups.length?table('cadence',report.cadence.groups,['币种 / 模型身份','尝试数','间隔配对 / 异常时间','最短 / p50 / p95（秒）','输入哈希同 / 异 / 未知','同输入下提示词同 / 异 / 未知'],g=>`<tr><td>${esc(g.symbol)}<br>${identity(g)}</td><td>${n(g.attempts)}</td><td>${n(g.intervalMs.pairs)} / ${n(g.invalidTimeAttempts)}</td><td>${[g.intervalMs.min,g.intervalMs.p50,g.intervalMs.p95].map(v=>n(typeof v==='number'?v/1000:null,2)).join(' / ')}</td><td>${n(g.storedHashPairs.sameInput)} / ${n(g.storedHashPairs.differentInput)} / ${n(g.storedHashPairs.unknownInput)}</td><td>${n(g.storedHashPairs.sameInputAndPrompt)} / ${n(g.storedHashPairs.sameInputDifferentPrompt)} / ${n(g.storedHashPairs.sameInputUnknownPrompt)}</td></tr>`):'<p>没有可按身份分组的量化调用。</p>'}
       <p>相同哈希不证明调用浪费或响应可以复用；不同哈希不证明行情发生重要变化。没有自动缓存或阈值调整。</p>`;
     result.hidden=false;
   }

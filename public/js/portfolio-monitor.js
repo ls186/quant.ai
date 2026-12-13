@@ -22,6 +22,9 @@
         reviewed:'已评估', shadow:'影子模式', reviewing:'评估中', check_required:'待核验',
         expired:'已过期', protected:'止损已核验', closed_after_fill:'成交后已平仓', unfilled:'未成交',
         no_eligible_entry:'无合格候选', portfolio_quote:'报价已变化', execution_market_gate:'行情拦截',
+        budget_changed:'可用预算已变化', request_changed:'订单参数已变化', price_changed:'报价已变化',
+        stale_account:'账户快照已过期', book_changed:'持仓或预留已变化', event_blocked:'事件风控拦截',
+        strategy_changed:'决策条件已变化', lease_required:'调度授权失效', open_execution_error:'开仓执行失败',
         entry_window_wait:'等待入场窗口', execution_market_timing:'等待入场时机',
         receipt_pending:'回执待核验', entry_denied:'开仓被拒绝', portfolio_review:'已评估',
         paused:'保护暂停', running:'运行中', done:'已结束', stale:'心跳超时',
@@ -71,6 +74,17 @@
             fields.forEach((value,i)=>{
                 const td = document.createElement('td');
                 td.textContent = value;
+                if (i===0 && /^[a-f0-9]{64}$/.test(r.id)) {
+                    const link = document.createElement('button');
+                    link.type = 'button';
+                    link.className = 'pm-cycle';
+                    link.textContent = value;
+                    link.title = t('查看组合计划');
+                    link.addEventListener('click',()=>document.dispatchEvent(
+                        new CustomEvent('quant:portfolio-detail',{detail:r.id})
+                    ));
+                    td.replaceChildren(link);
+                }
                 td.dataset.label = get('scroll').querySelectorAll('th')[i].textContent;
                 if (i===1 && r.side) td.className = r.side==='long'?'text-green':'text-red';
                 if (i===2 && issue) td.className='text-yellow';

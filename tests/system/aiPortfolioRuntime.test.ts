@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createDecisionDispatchRoutes } from "../../src/api/decisionDispatchRoutes";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { bootstrapSchema } from "../../src/database/bootstrapSchema";
 import { defaults } from "../../src/portfolio/policy";
+import { decisionSource } from "../../src/portfolio/decisionHistory";
+import { readAiEfficiency } from "../../src/quant/aiEfficiency";
 import {
 	configuration,
 	saveConfiguration,
@@ -33,7 +36,16 @@ const db = createClient({
 });
 const now = Date.UTC(2026, 3, 20, 12);
 try {
+	const fresh = createClient({url: "file:" + join(mkdtempSync(join(tmpdir(),"first-run-")), "fresh.db").replaceAll("\\","/")});
+	try {
+		await bootstrapSchema(fresh);
+		assert.equal((await configuration(fresh)).policy.mode, "shadow");
+		await saveConfiguration(fresh, {...defaults,mode:"legacy"});
+		await bootstrapSchema(fresh);
+		assert.equal((await configuration(fresh)).policy.mode, "legacy");
+	} finally { fresh.close(); }
 	await db.executeMultiple(CREATE_TABLES_SQL);
+	await bootstrapSchema(db);
 	assert.equal((await configuration(db)).policy.mode, "legacy");
 	const config = await saveConfiguration(db, { ...defaults, mode: "shadow" });
 	const client = {
@@ -182,6 +194,26 @@ try {
 	assert.equal(monitor.headers.get("cache-control"), "no-store");
 	const stats = (await monitor.json()) as any;
 	assert.equal(stats.cycles, 3);
+	const guest = await decisionSource(db, false);
+	assert.equal((await db.execute("SELECT * FROM " + guest.sql)).rows.length, 0);
+	const source = await decisionSource(db, true);
+	const filtered = await db.execute({
+		sql: "SELECT * FROM " + source.sql + " WHERE decision LIKE ?",
+		args: [...source.args, "%fixture%"],
+	});
+	assert.equal(filtered.rows.length, 2);
+	assert(filtered.rows.every(row => JSON.parse(String(row.portfolio)).model === "fixture"));
+	assert.equal((await db.execute({sql:"SELECT * FROM " + source.sql,args:["different"]})).rows.length, 0);
+	const single = await app.request("/portfolio?cycleId=" + snapshot.snapshotId, {headers});
+	const historyPage = await single.json() as any;
+	assert.deepEqual(historyPage.cycles.map((c:any)=>c.id), [snapshot.snapshotId]);
+	assert.equal((await app.request("/portfolio?cycleId=bad", {headers})).status, 400);
+	const report = await readAiEfficiency(db, {
+		from: new Date(now - 10000).toISOString(), to: new Date(now + 10000).toISOString(),
+	});
+	assert.equal(report.counts.portfolioCalls, 2);
+	assert.equal(report.counts.mainRecordedCalls, 0);
+	assert.equal(report.groups.find(g=>g.chain==="portfolio")?.calls, 2);
 	assert.equal(stats.mode, "shadow");
 	assert.equal(stats.entries, 0);
 	assert(!("proposal" in stats.rows[0]) && !("snapshot" in stats.rows[0]));

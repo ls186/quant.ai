@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import { completePortfolio } from "./completion";
 import {
 	dispatchExecutionGuard,
+	recordDispatchModelCall,
 	dispatchContext,
 	type DispatchOutcome,
 } from "../services/decisionDispatch";
@@ -201,6 +202,16 @@ export async function runPortfolio(
 				getLatestLiveAccountRisk,
 			);
 		},
-		complete: (prompt) => completePortfolio(prompt, s.expiresAt),
+		complete: async (prompt) => {
+			const startedAt = Date.now();
+			const response = await completePortfolio(prompt, s.expiresAt);
+			await recordDispatchModelCall(db, {
+				model: response.model, startedAt, durationMs: response.usage.latencyMs,
+				finishReason: response.finishReason, usage: response.usage,
+				textChars: response.text.length, maxOutputTokens: response.usage.maxOutputTokens,
+				timeoutMs: Math.min(60000, s.expiresAt - startedAt),
+			});
+			return response;
+		},
 	});
 }

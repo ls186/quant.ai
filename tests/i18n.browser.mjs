@@ -35,13 +35,17 @@ try {
             assert.equal(request.headers().authorization, 'Bearer mock-session');
             return route.fulfill({json:{success:true, mode:'execute',network:'testnet',cycles:2,calls:2,entries:1,
                 held:0,reserved:0,net:0.00874866,at:Date.now(),rows:[
-                    {at:Date.now(),status:'reviewed',choice:'cash'},
+                    {id:'b'.repeat(64),at:Date.now(),status:'reviewed',choice:'cash'},
                     {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
                 ]}});
         }
         if (url.pathname === '/api/decision-dispatch/portfolio') {
             assert.equal(request.headers().authorization,'Bearer mock-session');
-            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles:[]}});
+            const id=url.searchParams.get('cycleId');
+            const cycles=id ? [{id,asOf:Date.now(),mode:'execute',status:'reviewed',
+                account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
+                holdings:[],blocks:[],plan:{preferred:'cash'},candidates:[],actions:[]}] : [];
+            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles}});
         }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
@@ -182,6 +186,11 @@ try {
             await page.waitForSelector('#pm-rows tr:nth-child(2)');
             assert.equal(await text('#pm-gap'),'1808 ms');
             assert.equal(await text('#pm-net'),'+0.00874866');
+            await page.click('#pm-rows .pm-cycle');
+            await page.waitForSelector('#tab-ai-logs.active #portfolio-history > details[open]');
+            assert.match(await text('#portfolio-history'), /cash/);
+            await page.click('#pm-ai-monitor');
+            await page.waitForSelector('#tab-portfolio.active #pm-rows tr:nth-child(2)');
             await page.click('#pm-filter');
             assert.equal(await page.locator('#pm-rows tr').count(),1);
             await page.setViewportSize({width:390,height:844});

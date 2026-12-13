@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261213-monitor3">
+<html lang="zh-CN" data-asset-version="20261213-loop2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261213-audit">
+        <link rel="preload" as="script" href="/js/main.js?v=20261213-loop2">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261213-modules">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-monitor3">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-loop2">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261213-capital-scaling-4">
 </head>
@@ -1888,7 +1888,7 @@
                             <div class="scanner-pipeline-copy">
                                 <div class="scanner-pipeline-title" data-i18n>AI 循环决策方式</div>
                                 <span class="scanner-pipeline-note" id="pm-ai-summary"></span>
-                                <span class="scanner-pipeline-note" data-i18n>组合计划与执行回执单独记录，下方关键词搜索仅覆盖原有决策日志。</span>
+                                <span class="scanner-pipeline-note" data-i18n>可搜索组合与原有决策记录，点击组合记录查看该轮计划和执行回执。</span>
                             </div>
                             <div class="opmode-switch-group">
                                 <button type="button" class="cyber-btn" id="pm-ai-plans" data-i18n>查看组合计划</button>
@@ -1925,7 +1925,7 @@
                         </div><a class="cyber-btn workspace-jump" href="#ai-decision-history">决策记录</a></header>
                         <div class="workspace-toolbar ai-efficiency-controls ai-efficiency-filters" role="group" aria-label="筛选调用效率">
                             <label class="workspace-field">时间窗口 <select class="cyber-input" data-ai-window><option value="6">近 6 小时</option><option value="24" selected>近 24 小时</option><option value="57">近 57 小时</option><option value="168">近 7 天</option></select></label>
-                            <label class="workspace-field">调用链路 <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="main_trading_agent">主交易 Agent</option></select></label>
+                            <label class="workspace-field">调用链路 <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="portfolio" data-i18n>组合决策</option><option value="main_trading_agent">主交易 Agent</option></select></label>
                             <button type="button" class="cyber-btn" data-ai-load>加载效率报告</button>
                         </div>
                         <p role="status" aria-live="polite" data-ai-status data-state="idle">选择时间窗口后加载报告。</p>
@@ -4461,7 +4461,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261213-monitor3"></script>
+    <script src="/locales/en-US.js?v=20261213-loop2"></script>
     <script src="/locales/modules-en-US.js?v=20261213-audit"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4892,16 +4892,16 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
-    <script src="/js/portfolio.js?v=20261213-portfolio2"></script>
-    <script src="/js/portfolio-monitor.js?v=20261213-monitor3"></script>
+    <script src="/js/portfolio.js?v=20261213-loop2"></script>
+    <script src="/js/portfolio-monitor.js?v=20261213-loop2"></script>
     <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
     <script src="/js/config-help.js?v=20261213-modules"></script>
-    <script src="/js/main.js?v=20261213-audit"></script>
+    <script src="/js/main.js?v=20261213-loop2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261213-modules"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
     <script src="/js/forward-outcome-report.js?v=20261213-modules"></script>
-    <script src="/js/ai-efficiency-report.js?v=20261213-modules"></script>
+    <script src="/js/ai-efficiency-report.js?v=20261213-loop2"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>

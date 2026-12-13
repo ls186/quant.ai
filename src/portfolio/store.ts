@@ -167,12 +167,14 @@ export async function recordPlan(
 		tx.close();
 	}
 }
-export async function history(db: Client, environment: string, limit = 20) {
-	await initPortfolio(db);
+export async function history(db: Client, environment: string, limit = 20, cycleId?: string) {
+	if (!(await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_cycles'")).rows.length)
+		return [];
 	const rows = (
 		await db.execute({
-			sql: "SELECT * FROM ai_portfolio_cycles WHERE environment=? ORDER BY as_of DESC LIMIT ?",
-			args: [environment, limit],
+			sql: "SELECT * FROM ai_portfolio_cycles WHERE environment=?" +
+				(cycleId ? " AND id=?" : "") + " ORDER BY as_of DESC LIMIT ?",
+			args: cycleId ? [environment, cycleId, 1] : [environment, limit],
 		})
 	).rows;
 	return Promise.all(

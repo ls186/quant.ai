@@ -220,6 +220,8 @@ export async function executePortfolio(
 								await markSending(db, s, id, { intent, size, price, leverage });
 								sent = true;
 							} catch (e) {
+								if (e instanceof Error && /^(budget_changed|request_changed|stale_account|book_changed|event_blocked|price_changed|strategy_changed|lease_required)$/.test(e.message))
+									denial = e.message;
 								throw new OrderNotSubmittedError(e);
 							}
 						},
@@ -240,7 +242,7 @@ export async function executePortfolio(
 						),
 				);
 				if (
-					!sent &&
+					!sent && denial === "entry_denied" &&
 					typeof response?.reasonCode === "string" &&
 					/^[a-z_]{1,64}$/.test(response.reasonCode)
 				)

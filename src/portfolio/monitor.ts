@@ -8,7 +8,7 @@ export async function portfolioMonitor(db: Client) {
 	const { policy } = await configuration(db);
 	const schema = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>r.name));
 	const latest = schema.has("ai_portfolio_cycles") ? (await db.execute({
-		sql: `SELECT c.as_of,c.mode,c.status,c.reason,c.model,
+		sql: `SELECT c.id,c.as_of,c.mode,c.status,c.reason,c.model,
           json_extract(c.usage,'$.latencyMs') latency,
           json_extract(c.proposal,'$.preferred') choice,
           json_extract(c.snapshot,'$.candidates') candidates,
@@ -29,7 +29,7 @@ export async function portfolioMonitor(db: Client) {
 		const quote = candidates.find((c:{id:string})=>c.id===r.choice)?.quote;
 		const filled = !!r.uid && Number(r.quantity)>0;
 		return {
-			at:r.as_of, mode:r.mode, model:r.model, latency:r.latency,
+			id:r.id, at:r.as_of, mode:r.mode, model:r.model, latency:r.latency,
 			symbol:quote?.symbol??null,side:quote?.side??null,
 			choice:quote?"select":r.choice==="cash"?"cash":r.choice==="keep"?"keep":null,
 			status:r.status, reason:r.reason, count:candidates.length,
