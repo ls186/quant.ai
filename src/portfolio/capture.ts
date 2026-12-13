@@ -1,0 +1,369 @@
+import type { Client } from "@libsql/client";
+import type { IExchangeClient } from "../services/exchangeClient";
+import type { LiveAccountRisk } from "../services/accountSafety";
+import { getAccountHalt } from "../services/accountSafety";
+import { protectiveStopMatches } from "../services/protectiveStopDetails";
+import { positionFingerprint } from "../services/decisionDispatch";
+import { quantEnvironment } from "../quant/environment";
+import {
+	isQuantManagedPosition,
+	getAiLoopMaxLeverage,
+	getAiLoopMaxPositions,
+} from "../quant/quantPositionOwnership";
+import { exposure } from "../quant/portfolio";
+import { readQuantExitPolicy } from "../quant/exitPolicy";
+import {
+	decisionInventoryDifferences,
+	getExchangePositionSide,
+	type LogicalPositionRow,
+} from "../utils/logicalPositionMonitorUtils";
+import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
+import { readContractQuantityRules } from "../utils/orderUtils";
+import { RISK_PARAMS } from "../config/riskParams";
+import {
+	buildPortfolioSnapshot,
+	type Holding,
+	type Market,
+	type Reservation,
+} from "./snapshot";
+import type { Policy } from "./policy";
+import { initPortfolio } from "./store";
+
+function positive(x: unknown) {
+	const n = Number(x);
+	if (!Number.isFinite(n) || n <= 0) throw Error("unverified_number");
+	return n;
+}
+function optional(x: unknown) {
+	return x == null || x === "" || !Number.isFinite(Number(x))
+		? null
+		: Number(x);
+}
+async function readMarket(
+	client: IExchangeClient,
+	symbol: string,
+	now: () => number,
+): Promise<Market> {
+	const contract = symbol + "_USDT";
+	const [hourly, info, rate, oi] = await Promise.all([
+		client.getFuturesCandles(contract, "1h", 80),
+		client.getContractInfo(contract),
+		client.getFundingRate(contract).catch(() => null),
+		client.getOpenInterest(contract).catch(() => null),
+	]);
+	const book = await client.getOrderBook(contract, 5);
+	const rules = readContractQuantityRules(info);
+	const price = (row: any) => positive(row?.p ?? row?.[0]);
+	const capacity = (row: any) =>
+		price(row) * positive(row?.s ?? row?.[1]) * rules.multiplier;
+	return {
+		symbol,
+		hourly,
+		observedAt: Number(book.exchangeTimestamp || now()),
+		bid: price(book.bids[0]),
+		ask: price(book.asks[0]),
+		buyCapacity: capacity(book.asks[0]),
+		sellCapacity: capacity(book.bids[0]),
+		tick: positive(info.priceTick ?? info.tickSize ?? info.price_tick),
+		...rules,
+		minNotional: positive(info.minNotional),
+		funding: optional(rate?.r ?? rate?.fundingRate),
+		openInterest: optional(oi?.openInterest),
+	};
+}
+export async function readBook(
+	db: Client,
+	client: IExchangeClient,
+	environment: string,
+	policy: Policy,
+	now: number,
+) {
+	const blocks: string[] = [];
+	const ledger = (
+		await db.execute(
+			"SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0 ORDER BY position_uid",
+		)
+	).rows;
+	const actual = await client.getPositions(2, { forceRefresh: true });
+	const differences = await decisionInventoryDifferences(
+		actual,
+		ledger as LogicalPositionRow[],
+		async (c) => Number((await client.getContractInfo(c)).lotSize),
+	);
+	if (differences.length) blocks.push("inventory_mismatch");
+	const tables = new Set(
+		(
+			await db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+		).rows.map((r) => String(r.name)),
+	);
+	const holdings: Holding[] = [];
+	for (const row of ledger) {
+		const symbol = String(row.symbol).replace(/_USDT$/, ""),
+			contract = symbol + "_USDT",
+			uid = String(row.position_uid ?? "");
+		if (!uid || !["long", "short"].includes(String(row.side)))
+			throw Error("invalid_ledger");
+		const side = row.side as "long" | "short";
+		const exchange = actual.find(
+			(p) => p.contract === contract && getExchangePositionSide(p) === side,
+		);
+		const mark = positive(exchange?.markPrice ?? row.current_price),
+			entry = positive(row.entry_price);
+		const info = await client.getContractInfo(contract);
+		const quantity = positive(Math.abs(Number(row.quantity)));
+		const units =
+			quantity * positive(info.quantoMultiplier ?? info.quanto_multiplier);
+		const proof = (
+			await db.execute({
+				sql: "SELECT 1 FROM trades WHERE position_uid=? AND order_id=? AND symbol=? AND side=? AND type='open' AND status='filled' LIMIT 1",
+				args: [uid, row.entry_order_id, row.symbol, side],
+			})
+		).rows.length;
+		const owner = isQuantManagedPosition({
+			source: row.source,
+			opened_strategy: row.opened_strategy,
+			intent_note: row.intent_note,
+		})
+			? "quant"
+			: proof && row.source === "llm"
+				? "ai"
+				: row.source === "manual"
+					? "manual"
+					: "unknown";
+		const thesisRow = (
+			await db.execute({
+				sql: "SELECT thesis FROM ai_position_theses WHERE environment=? AND uid=? ORDER BY revision DESC LIMIT 1",
+				args: [environment, uid],
+			})
+		).rows[0];
+		const thesis = thesisRow ? JSON.parse(String(thesisRow.thesis)) : undefined;
+		const native = tables.has("native_protection_intents")
+			? (
+					await db.execute({
+						sql: "SELECT order_id,price FROM native_protection_intents WHERE environment=? AND contract=? AND side=? AND status='verified' ORDER BY updated_at DESC LIMIT 1",
+						args: [environment, contract, side],
+					})
+				).rows[0]
+			: null;
+		const details =
+			native?.order_id && client.getProtectiveStop
+				? await client
+						.getProtectiveStop(contract, String(native.order_id))
+						.catch(() => null)
+				: null;
+		const stop = optional(row.stop_loss) ?? optional(native?.price);
+		const strategyStop =
+			readQuantExitPolicy(row.intent_note)?.strategyStopPrice ?? stop;
+		const protectedPosition = !!(
+			exchange &&
+			stop &&
+			strategyStop &&
+			details &&
+			details.id === native?.order_id &&
+			protectiveStopMatches(details, { contract, side, price: stop }, now) &&
+			(mark - stop) * (side === "long" ? 1 : -1) > 0
+		);
+		const strategy = thesis
+			? "portfolio"
+			: String(row.opened_strategy || "unknown");
+		const risk = protectedPosition
+			? exposure(
+					symbol,
+					side,
+					units,
+					entry,
+					mark,
+					stop!,
+					strategyStop!,
+					policy.costBps / 2,
+					0,
+					policy.maxSpreadBps,
+				).risk
+			: units * mark;
+		holdings.push({
+			uid,
+			symbol,
+			owner,
+			side,
+			strategy,
+			quantity,
+			entry,
+			mark,
+			stop,
+			risk,
+			notional: units * mark,
+			protected: protectedPosition,
+			fingerprint: positionFingerprint(row),
+			profile: String(row.risk_profile),
+			thesis,
+			canExit: !!(proof && thesis && owner === "ai" && !differences.length),
+		});
+	}
+	const orders: Reservation[] = [];
+	for (const r of (
+		await db.execute({
+			sql: "SELECT * FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled')",
+			args: [environment],
+		})
+	).rows) {
+		const ratio = positive(r.remaining) / positive(r.quantity);
+		if (ratio > 1) throw Error("reservation_overflow");
+		orders.push({
+			id: String(r.id),
+			remaining: Number(r.remaining),
+			owner: String(r.owner),
+			strategy: r.owner === "ai" ? "portfolio" : String(r.owner),
+			symbol: String(r.symbol),
+			side: r.side as "long" | "short",
+			status: String(r.status),
+			risk: positive(r.risk) * ratio,
+			notional: positive(r.notional) * ratio,
+		});
+	}
+	const pending = await client.getPendingOrderRisk();
+	if (!Array.isArray(pending) || pending.some((p) => p.reduceOnly !== true))
+		blocks.push("pending_order");
+	if (
+		tables.has("llm_resting_orders") &&
+		(
+			await db.execute({
+				sql: "SELECT 1 FROM llm_resting_orders WHERE environment=? AND status IN ('uncertain','preparing','open') LIMIT 1",
+				args: [environment],
+			})
+		).rows.length
+	)
+		blocks.push("resting_pending");
+	if (
+		tables.has("position_action_intents") &&
+		(
+			await db.execute(
+				"SELECT 1 FROM position_action_intents WHERE status NOT IN ('failed','committed') LIMIT 1",
+			)
+		).rows.length
+	)
+		blocks.push("action_pending");
+	return { holdings, orders, blocks };
+}
+
+export async function capturePortfolio(input: {
+	db: Client;
+	client: IExchangeClient;
+	epoch: string;
+	policy: Policy;
+	cycle: string;
+	allowed: string[];
+	risk: () => LiveAccountRisk | null;
+	eventRisk: () => Promise<{ blocked: boolean; reasons: string[] }>;
+	now?: () => number;
+}) {
+	const {
+		db,
+		client,
+		epoch,
+		policy,
+		cycle,
+		allowed,
+		risk,
+		eventRisk,
+		now = Date.now,
+	} = input;
+	await initPortfolio(db);
+	const environment = quantEnvironment().id;
+	const symbols = [
+		...new Set([
+			"BTC",
+			"ETH",
+			...allowed,
+			...(
+				await db.execute(
+					"SELECT symbol FROM positions WHERE ABS(CAST(quantity AS REAL))>0",
+				)
+			).rows.map((p) => String(p.symbol).replace(/_USDT$/, "")),
+		]),
+	].sort();
+	const markets: Market[] = [];
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: 4 }, async () => {
+			while (next < symbols.length) {
+				const symbol = symbols[next++];
+				try {
+					markets.push(await readMarket(client, symbol, now));
+				} catch {
+					/* Coverage and exclusion are recorded by the snapshot builder. */
+				}
+			}
+		}),
+	);
+	const { holdings, orders, blocks } = await readBook(
+		db,
+		client,
+		environment,
+		policy,
+		now(),
+	);
+	const [account, halt, event, aiSlots, aiLeverage, maxPositions, mode] =
+		await Promise.all([
+			client.getFuturesAccount(),
+			getAccountHalt(db),
+			eventRisk(),
+			getAiLoopMaxPositions(),
+			getAiLoopMaxLeverage(),
+			getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),
+			getRuntimeString(
+				"OPERATION_SAFETY_MODE",
+				process.env.OPERATION_SAFETY_MODE || "normal",
+			),
+		]);
+	const verified = risk();
+	if (
+		!verified ||
+		verified.status !== "verified" ||
+		quantEnvironment().id !== environment
+	)
+		throw Error("risk_unavailable");
+	const asOf = now();
+	const start =
+		Math.floor((asOf + 8 * 3600000) / 86400000) * 86400000 - 8 * 3600000;
+	const day = (
+		await db.execute({
+			sql: `SELECT COALESCE(SUM(CASE WHEN pnl<0 THEN -pnl ELSE 0 END),0) loss,
+ COUNT(*)-COUNT(pnl) invalid FROM trades WHERE type='close' AND status='filled' AND julianday(timestamp)>=julianday(?)`,
+			args: [new Date(start).toISOString()],
+		})
+	).rows[0];
+	if (day.invalid) blocks.push("daily_loss_unknown");
+	if (event.blocked) blocks.push("event_risk");
+	if (halt || mode !== "normal") blocks.push("account_halt");
+	return buildPortfolioSnapshot({
+		environment,
+		epoch,
+		policy,
+		cycle,
+		allowed,
+		holdings,
+		orders,
+		blocks,
+		events: event.reasons,
+		asOf,
+		markets,
+		account: {
+			basis: verified.basis,
+			asOf: Date.parse(verified.observedAt),
+			equity: positive(verified.currentEquity),
+			wallet: Number(account.total),
+			available: Number(account.available),
+			dailyLoss: Number(day.loss),
+			remainingLoss: verified.remainingLossCapacity,
+			blocked: verified.blockNew,
+			warn: verified.warn,
+			held: holdings.length,
+			reserved: orders.length,
+			maxPositions,
+			aiHeld: holdings.filter((p) => p.owner === "ai").length,
+			aiReserved: orders.filter((p) => p.owner === "ai").length,
+			aiSlots,
+			aiLeverage,
+		},
+	});
+}

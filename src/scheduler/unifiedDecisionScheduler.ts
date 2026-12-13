@@ -1,5 +1,10 @@
 import { createClient } from "../database/runtimeClient";
 import {generateText} from 'ai';
+import {configuration as portfolioConfiguration} from '../portfolio/store';
+import {getOperationMode} from '../system/operationMode';
+async function portfolioActive(){
+ return await getOperationMode()==="trading_loop"&&(await portfolioConfiguration(db)).policy.mode!=="legacy";
+}
 import {DecisionDispatcher,cancelPendingDispatch,dispatchContext,dispatchJobs,duePositions,enqueueDispatch,loadDispatchConfig,
   readDispatchJob,recordDispatchExecution,recordDispatchModelCall,reviewPrompt,ScannerEntryReminderChanged,
   type DispatchJob,type DispatchOutcome,type DispatchSource} from '../services/decisionDispatch';
@@ -17,6 +22,11 @@ const logger=createLogger({name:'unified-decision-scheduler',level:'info'});
 const db=createClient({url:process.env.DATABASE_URL||'file:./.voltagent/trading.db'});
 let timer:ReturnType<typeof setInterval>|undefined,checking=false,lastGapCheck=0;
 const dispatcher=new DecisionDispatcher(db,{environment:()=>quantEnvironment().id,enabled:isTradingLoopsEnabled,run:async(job,positions)=>{
+  if(job.options.dispatchKind==='portfolio'){
+    const {runPortfolio}=await import('../portfolio/runtime');
+    return runPortfolio(db,job.options);
+  }
+  if(await portfolioActive())return {started:false,completed:false,reasonCode:"portfolio_scope",message:"已切换到组合评估"};
   if(job.sources.every(s=>s==='gap'))return evaluateGap(job,positions);
   if(job.options.dispatchKind==='scanner-auto'){
     const {runUnifiedScannerAuto}=await import('../scanner/signalBridge');return runUnifiedScannerAuto(job.options.fastArgs);
@@ -115,7 +125,7 @@ async function tick(){
   if(checking)return;checking=true;
   try{
     const config=await loadDispatchConfig(db);if(!config.enabled||!await isTradingLoopsEnabled())return;
-    if(Date.now()-lastGapCheck>=60000){
+    if(Date.now()-lastGapCheck>=60000&&!await portfolioActive()){
       lastGapCheck=Date.now();const environment=quantEnvironment().id;
       const due=await duePositions(db,config,environment);const jobs=await dispatchJobs(db);
       const {loadRuntimeLlmConfig}=await import('../agents/llmConfig');const llm=await loadRuntimeLlmConfig();

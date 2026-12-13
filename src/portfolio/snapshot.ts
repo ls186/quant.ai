@@ -1,0 +1,346 @@
+import { closedRegimeCandles } from "../utils/closedRegimeCandles";
+import { alignOrderPrice } from "../utils/orderUtils";
+import { quantCorrelation } from "../quant/correlation";
+import {
+	type Account,
+	type Exposure,
+	type Policy,
+	type Side,
+	allocate,
+	digest,
+	portfolioPolicy,
+	summarize,
+} from "./policy";
+
+export type Holding = Exposure & {
+	uid: string;
+	fingerprint: string;
+	quantity: number;
+	entry: number;
+	mark: number;
+	stop: number | null;
+	protected: boolean;
+	canExit: boolean;
+	profile: string;
+	thesis?: { id: string; invalidAt: number; expires: number; reason: string };
+};
+export type Reservation = Exposure & {
+	id: string;
+	remaining: number;
+	status: string;
+};
+export type Market = {
+	symbol: string;
+	hourly: unknown[];
+	observedAt: number;
+	bid: number;
+	ask: number;
+	buyCapacity: number;
+	sellCapacity: number;
+	tick: number;
+	step: number;
+	min: number;
+	max: number;
+	multiplier: number;
+	minNotional: number;
+	funding: number | null;
+	openInterest: number | null;
+};
+export type SnapshotInput = {
+	environment: string;
+	epoch: string;
+	cycle: string;
+	asOf: number;
+	policy: Policy;
+	account: Account;
+	allowed: string[];
+	holdings: Holding[];
+	orders: Reservation[];
+	markets: Market[];
+	blocks: string[];
+	events: string[];
+};
+const hour = 3600000;
+
+function metrics(m: Market, now: number) {
+	if (
+		!Number.isSafeInteger(m.observedAt) ||
+		m.observedAt > now ||
+		now - m.observedAt > 30000
+	)
+		throw Error("stale_quote");
+	if (
+		![
+			m.bid,
+			m.ask,
+			m.tick,
+			m.step,
+			m.min,
+			m.max,
+			m.multiplier,
+			m.minNotional,
+		].every((n) => Number.isFinite(n) && n > 0) ||
+		m.ask < m.bid
+	)
+		throw Error("invalid_quote");
+	const bars = closedRegimeCandles(m.hourly, hour, now, 73).slice(-73);
+	const last = Number(bars[72].c);
+	const change = (n: number) => last / Number(bars[72 - n].c) - 1;
+	const ranges = bars
+		.slice(1)
+		.map(
+			(b, i) =>
+				Math.max(Number(b.h), Number(bars[i].c)) -
+				Math.min(Number(b.l), Number(bars[i].c)),
+		);
+	const atr = ranges.slice(-14).reduce((s, v) => s + v, 0) / 14;
+	const volatilityRank = ranges.filter((n) => n <= ranges[71]).length / 72;
+	const spreadBps = ((m.ask - m.bid) * 20000) / (m.ask + m.bid);
+	return {
+		symbol: m.symbol,
+		hourlyHash: digest(bars),
+		closedThrough: Math.floor(now / hour) * hour,
+		observedAt: m.observedAt,
+		return4h: change(4),
+		return24h: change(24),
+		volatilityRank,
+		atr,
+		last,
+		spreadBps,
+		funding: m.funding,
+		openInterest: m.openInterest,
+		low: Math.min(...bars.slice(-6).map((b) => Number(b.l))),
+		high: Math.max(...bars.slice(-6).map((b) => Number(b.h))),
+	};
+}
+function freeze<T>(v: T): T {
+	if (v && typeof v === "object") {
+		for (const child of Object.values(v)) freeze(child);
+		Object.freeze(v);
+	}
+	return v;
+}
+export async function buildPortfolioSnapshot(raw: SnapshotInput) {
+	const {
+		environment,
+		epoch,
+		cycle,
+		asOf,
+		account,
+		holdings,
+		orders,
+		markets,
+		events,
+	} = structuredClone(raw);
+	const policy = portfolioPolicy.parse(raw.policy);
+	if (!environment || !epoch || !cycle || !Number.isSafeInteger(asOf))
+		throw Error("snapshot_identity");
+	const blocks = new Set(raw.blocks);
+	const unique = (ids: string[]) =>
+		ids.every(Boolean) && new Set(ids).size === ids.length;
+	if (
+		!unique(holdings.map((p) => p.uid)) ||
+		!unique(orders.map((o) => o.id)) ||
+		!unique(markets.map((m) => m.symbol))
+	)
+		throw Error("duplicate_identity");
+	const bySymbol = (a: { symbol: string }, b: { symbol: string }) =>
+		a.symbol.localeCompare(b.symbol);
+	holdings.sort((a, b) => a.uid.localeCompare(b.uid));
+	orders.sort((a, b) => a.id.localeCompare(b.id));
+	markets.sort(bySymbol);
+	if (
+		!Number.isSafeInteger(account.asOf) ||
+		account.asOf > asOf ||
+		asOf - account.asOf > 30000
+	)
+		blocks.add("stale_account");
+	if (account.blocked) blocks.add("account_blocked");
+	if (
+		account.held !== holdings.length ||
+		account.reserved !== orders.length ||
+		account.aiHeld !== holdings.filter((p) => p.owner === "ai").length ||
+		account.aiReserved !== orders.filter((o) => o.owner === "ai").length
+	)
+		blocks.add("count_mismatch");
+	if (holdings.some((p) => !p.protected || !p.stop || p.owner === "unknown"))
+		blocks.add("unverified_position");
+	if (orders.some((o) => o.owner === "unknown" || o.status === "uncertain"))
+		blocks.add("unverified_order");
+	const book = [...holdings, ...orders];
+	const totals = summarize(book);
+	const allowed = [...new Set(raw.allowed)].sort();
+	const excluded: { symbol: string; reason: string }[] = [];
+	const series = new Map(markets.map((m) => [m.symbol, m.hourly]));
+	const facts = new Map<string, ReturnType<typeof metrics>>();
+	for (const m of markets) {
+		try {
+			facts.set(m.symbol, metrics(m, asOf));
+		} catch {
+			excluded.push({ symbol: m.symbol, reason: "market_unverified" });
+		}
+	}
+	for (const symbol of allowed)
+		if (!series.has(symbol))
+			excluded.push({ symbol, reason: "missing_market" });
+	const pool = [...facts.values()].filter((f) => allowed.includes(f.symbol));
+	const coverage = pool.length / Math.max(1, allowed.length);
+	const btc = facts.get("BTC"),
+		eth = facts.get("ETH");
+	if (!btc || !eth || coverage < 0.8) blocks.add("market_coverage");
+	const breadth = pool.length
+		? pool.filter((f) => f.return24h > 0).length / pool.length
+		: null;
+	const universe = [...facts.values()].map((f) => ({
+		...f,
+		relative24h: btc ? f.return24h - btc.return24h : null,
+	}));
+	const entries = [];
+	for (const m of markets) {
+		const f = facts.get(m.symbol);
+		if (!f || !allowed.includes(m.symbol)) continue;
+		const reject = (reason: string) =>
+			excluded.push({ symbol: m.symbol, reason });
+		if (book.some((p) => p.symbol === m.symbol)) {
+			reject("occupied");
+			continue;
+		}
+		if (f.spreadBps > policy.maxSpreadBps) {
+			reject("spread");
+			continue;
+		}
+		if (f.return4h * f.return24h <= 0 || f.atr <= 0) {
+			reject("trend_conflict");
+			continue;
+		}
+		const side: Side = f.return24h > 0 ? "long" : "short";
+		const long = side === "long";
+		const entry = long ? m.ask : m.bid;
+		const stop = alignOrderPrice(
+			long ? f.low : f.high,
+			m.tick,
+			long ? "up" : "down",
+		);
+		const distance = (entry - stop) * (long ? 1 : -1);
+		if (!(distance > 0 && distance <= 4 * f.atr)) {
+			reject("structure");
+			continue;
+		}
+		const q = {
+			symbol: m.symbol,
+			side,
+			entry,
+			stop,
+			capacity: long ? m.buyCapacity : m.sellCapacity,
+			step: m.step,
+			min: m.min,
+			max: m.max,
+			multiplier: m.multiplier,
+			minNotional: m.minNotional,
+			spreadBps: f.spreadBps,
+		};
+		const correlation = await quantCorrelation(
+			q,
+			book,
+			async (symbol) => series.get(symbol) ?? [],
+			asOf,
+		);
+		const budget = allocate(
+			policy,
+			account,
+			book,
+			q,
+			correlation.usedRisk,
+			"normal",
+		);
+		const score = (long ? 1 : -1) * (f.return24h - (btc?.return24h ?? 0));
+		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
+			0,
+			24,
+		);
+		const band = Math.min(distance * 0.1, entry * 0.001);
+		entries.push({
+			id,
+			quote: q,
+			score,
+			range: [entry - band, entry + band],
+			profile: "medium_term" as const,
+			ruleId: "wait-" + id,
+			groupUsed: correlation.usedRisk,
+			members: correlation.members,
+			budget,
+		});
+	}
+	entries.sort(
+		(a, b) =>
+			b.score - a.score ||
+			a.quote.spreadBps - b.quote.spreadBps ||
+			bySymbol(a.quote, b.quote),
+	);
+	const candidates: typeof entries = [];
+	for (const side of ["long", "short"]) {
+		const ranked = entries.filter((c) => c.quote.side === side);
+		const chosen: typeof entries = [];
+		for (const c of ranked) {
+			if (chosen.length === 3) break;
+			const corr = await quantCorrelation(
+				c.quote,
+				chosen.map((p) => ({ ...p.quote, notional: 0, risk: 0 })),
+				async (s) => series.get(s) ?? [],
+				asOf,
+			);
+			if (corr.members.length === 1) chosen.push(c);
+		}
+		for (const c of ranked)
+			if (!chosen.includes(c)) {
+				if (chosen.length < 3) chosen.push(c);
+				else excluded.push({ symbol: c.quote.symbol, reason: "shortlist" });
+			}
+		candidates.push(...chosen);
+	}
+	const reviews = holdings.map((p) => {
+		const f = facts.get(p.symbol);
+		const sign = p.side === "long" ? 1 : -1;
+		const broken =
+			!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
+		const weakening = !!f && sign * f.return4h < 0;
+		return {
+			...p,
+			manageable: p.owner === "ai" && p.canExit && p.protected,
+			evidenceId: "position-" + p.uid,
+			exitEvidence: broken
+				? "invalidated"
+				: weakening
+					? "weakening"
+					: f
+						? "intact"
+						: "unknown",
+		};
+	});
+	const base = {
+		version: 1 as const,
+		environment,
+		epoch,
+		cycle,
+		asOf,
+		expiresAt: asOf + policy.ttlSeconds * 1000,
+		policy,
+		policyHash: digest(policy),
+		account,
+		totals,
+		holdings: reviews,
+		orders,
+		allowed,
+		coverage,
+		breadth,
+		universe,
+		candidates,
+		excluded,
+		events,
+		blocks: [...blocks].sort(),
+	};
+	return freeze({ ...base, snapshotId: digest(base) });
+}
+export type PortfolioSnapshot = Awaited<
+	ReturnType<typeof buildPortfolioSnapshot>
+>;

@@ -1,0 +1,176 @@
+(() => {
+	const el = (id) => document.getElementById("portfolio-" + id);
+	if (!el("panel")) return;
+	const { bind } = window.QuantI18n;
+	const labels = {
+		riskPercent: "单笔风险（%）",
+		costBps: "往返费用与滑点（基点）",
+		maxSpreadBps: "最大点差（基点）",
+		tradeLoss: "单笔损失上限 (USDT)",
+		accountLoss: "账户风险预算 (USDT)",
+		aiLoss: "AI 风险预算 (USDT)",
+		dailyLoss: "日内损失预算 (USDT)",
+		groupLoss: "相关组风险预算 (USDT)",
+		strategyLoss: "组合策略风险预算 (USDT)",
+		grossLimit: "总名义敞口上限 (USDT)",
+		sideLimit: "单方向名义敞口上限 (USDT)",
+		symbolLimit: "单币名义敞口上限 (USDT)",
+		marginLimit: "单笔保证金上限 (USDT)",
+		leverage: "组合杠杆上限（1–3 倍）",
+		ttlSeconds: "组合计划有效期（秒）",
+	};
+	const fields = {};
+	const node = (tag, key, values) => {
+		const n = document.createElement(tag);
+		if (key) bind(n, key, values);
+		return n;
+	};
+	for (const [key, label] of Object.entries(labels)) {
+		const item = node("label"),
+			title = node("span", label),
+			input = node("input");
+		item.className = "cfg-item";
+		title.className = "stat-label";
+		input.className = "cyber-input";
+		input.id = "portfolio-" + key;
+		input.type = "number";
+		input.min = "0";
+		input.step = "any";
+		input.required = true;
+		fields[key] = input;
+		item.append(title, input);
+		el("fields").append(item);
+	}
+	let epoch = null,
+		busy = false,
+		executionAvailable = false;
+	const readonly = () =>
+		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
+	function lock() {
+		for (const item of [...Object.values(fields), el("mode"), el("save")])
+			item.disabled = busy || !epoch || readonly();
+		el("mode").querySelector('[value="execute"]').disabled =
+			!executionAvailable;
+		el("load").disabled = el("reload").disabled = busy;
+	}
+	function render(cycles) {
+		const area = el("history");
+		area.replaceChildren();
+		if (!cycles.length) area.append(node("p", "暂无组合决策记录"));
+		for (const c of cycles) {
+			const box = node("details");
+			box.className = "trading-audit";
+			const header = node("summary");
+			header.className = "cfg-mini-title";
+			header.textContent =
+				new Date(c.asOf).toLocaleString(document.documentElement.lang) +
+				" · " +
+				c.mode +
+				" · " +
+				c.status;
+			box.append(
+				header,
+				node(
+					"p",
+					"权益 {equity} · 可用 {available} · 总敞口 {gross} · 净敞口 {net} USDT",
+					{
+						equity: c.account.equity,
+						available: c.account.available,
+						gross: c.totals.gross.toFixed(2),
+						net: c.totals.net.toFixed(2),
+					},
+				),
+				node(
+					"p",
+					"AI 名额已用 {used} / {limit} · 预留 {reserved} · 只读仓位 {locked}",
+					{
+						used: c.account.aiHeld,
+						limit: c.account.aiSlots,
+						reserved: c.account.aiReserved,
+						locked: c.holdings.filter((p) => !p.manageable).length,
+					},
+				),
+			);
+			for (const [label, value] of [
+				["模型计划", c.plan],
+				["规则对照", c.baseline],
+				["组合约束", [c.reason, ...c.blocks].filter(Boolean)],
+				["持仓与保护", c.holdings],
+				["候选与预算", c.candidates],
+				["执行与回执", c.actions],
+				["模型用量", c.usage],
+			]) {
+				const detail = node("details"),
+					content = node("pre");
+				content.style.cssText =
+					"white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto";
+				content.setAttribute("translate", "no");
+				content.textContent = JSON.stringify(value, null, 2);
+				detail.append(node("summary", label), content);
+				box.append(detail);
+			}
+			area.append(box);
+		}
+	}
+	async function request(action) {
+		if (busy) return;
+		const token =
+			window.TradingAuditUI?.getAuthToken?.() ||
+			sessionStorage.getItem("auth_token") ||
+			localStorage.getItem("auth_token");
+		if (!token) return;
+		const save = action === "save";
+		if (save && (!epoch || readonly())) return;
+		if (save && Object.values(fields).some((f) => !f.reportValidity())) return;
+		const policy = {
+			mode: el("mode").value,
+			...Object.fromEntries(
+				Object.entries(fields).map(([k, f]) => [k, f.valueAsNumber]),
+			),
+		};
+		busy = true;
+		lock();
+		try {
+			const response = await fetch("/api/decision-dispatch/portfolio", {
+				method: save ? "PUT" : "GET",
+				headers: {
+					Authorization: "Bearer " + token,
+					"Content-Type": "application/json",
+				},
+				body: save ? JSON.stringify({ epoch, policy }) : undefined,
+			});
+			const data = await response.json();
+			if (!response.ok || !data.success) throw Error(data.code);
+			if (action !== "reload") {
+				epoch = data.epoch;
+				for (const [key, field] of Object.entries(fields))
+					field.value = data.policy[key];
+				el("mode").value = data.policy.mode;
+				executionAvailable = data.executionAvailable ?? executionAvailable;
+				bind(el("feedback"), save ? "组合设置已保存" : "已读取组合设置");
+			}
+			if (data.cycles) render(data.cycles);
+		} catch (e) {
+			const message =
+				e.message === "portfolio_version_conflict"
+					? "组合设置已变化，请重新读取"
+					: "组合请求失败，请检查参数及登录状态";
+			if (action === "reload")
+				el("history").replaceChildren(node("p", message));
+			else bind(el("feedback"), message);
+		} finally {
+			busy = false;
+			lock();
+		}
+	}
+	for (const action of ["save", "load", "reload"])
+		el(action).addEventListener("click", () => request(action));
+	el("panel").addEventListener("toggle", () => {
+		if (el("panel").open && !epoch) request("load");
+	});
+	document
+		.querySelectorAll('.main-tab-btn[data-tab="tab-ai-logs"]')
+		.forEach((b) => b.addEventListener("click", () => request("reload")));
+	window.addEventListener("quant:config-readonly-change", lock);
+	lock();
+})();

@@ -1882,6 +1882,11 @@
                         <p role="status" aria-live="polite" data-ai-status data-state="idle">选择时间窗口后加载报告。</p>
                         <div data-ai-result hidden></div>
                     </section>
+                    <section id="portfolio-audit" class="hud-panel" tabindex="-1">
+                        <div class="audit-workspace-head"><h2 data-i18n>组合计划与执行记录</h2>
+                            <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
+                        <div id="portfolio-history" aria-live="polite"></div>
+                    </section>
                     <section id="ai-dispatch-audit" class="hud-panel" aria-label="统一 LLM 调度与持仓补漏审计" tabindex="-1">
                         <header class="panel-header workspace-heading ai-efficiency-header">
                             <div>
@@ -2241,6 +2246,22 @@
                                     </div>
                                 </div>
                                 <section class="config-field-section"><h4>决策节奏</h4><div class="cfg-grid"><label class="cfg-item" title="一次决策结束后等待多久再允许下一次决策。默认60秒；保存并生效后用于后续决策，不缩短已经开始的冷却。"><span class="stat-label">决策完成后冷却（秒）</span><input id="cfg-DECISION_MIN_INTERVAL_SECONDS" data-dashboard-setting class="cyber-input" type="number" value="60" step="1" min="1" max="86400"></label></div></section>
+                                <details id="portfolio-panel" class="trading-audit">
+                                    <summary class="cfg-mini-title" data-i18n>AI 投资组合决策</summary>
+                                    <p class="cfg-group-note" data-i18n>仅影响 AI 周期模式。影子模式会调用模型并记录计划，不提交订单。独立风控和量化引擎继续运行。</p>
+                                    <div class="cfg-grid" id="portfolio-fields">
+                                        <label class="cfg-item"><span class="stat-label" data-i18n>组合决策路径</span>
+                                            <select id="portfolio-mode" class="cyber-input" disabled>
+                                                <option value="legacy" data-i18n>原有 AI 策略</option>
+                                                <option value="shadow" data-i18n>组合影子评估</option>
+                                                <option value="execute" data-i18n disabled>组合执行（仅测试网）</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <button id="portfolio-load" type="button" class="cyber-btn" data-i18n>读取组合设置</button>
+                                    <button id="portfolio-save" type="button" class="cyber-btn" data-i18n disabled>保存组合设置</button>
+                                    <span id="portfolio-feedback" role="status"></span>
+                                </details>
                                 <details id="decision-dispatch-panel" class="trading-audit">
                                     <summary class="cfg-mini-title">统一 LLM 调度与持仓补漏参数</summary>
                                     <p id="decision-dispatch-inactive-note" class="audit-inactive-note" hidden>当前「启用自动交易循环」处于关闭状态，统一 LLM 调度与持仓补漏暂不运行（15m 量化与 4H 中长线引擎继续独立运行）。</p>
@@ -4390,7 +4411,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261213-i18n"></script>
+    <script src="/locales/en-US.js?v=20261213-portfolio"></script>
     <script src="/locales/modules-en-US.js?v=20261213-audit"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4821,6 +4842,7 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
+    <script src="/js/portfolio.js?v=20261213-portfolio"></script>
     <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
     <script src="/js/config-help.js?v=20261213-modules"></script>
     <script src="/js/main.js?v=20261213-audit"></script>

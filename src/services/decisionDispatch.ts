@@ -61,6 +61,7 @@ async function read<T>(db:Pick<Client,'execute'>,key:string):Promise<T|undefined
 export async function dispatchJobs(db:Pick<Client,'execute'>):Promise<DispatchJob[]>{return (await db.execute({sql:'SELECT value FROM system_config WHERE key LIKE ? ORDER BY updated_at DESC LIMIT 500',args:[JOB+'%']})).rows.map(r=>JSON.parse(String(r.value)));}
 async function activeDispatchJobs(db:Pick<Client,'execute'>):Promise<DispatchJob[]>{return (await db.execute({sql:"SELECT value FROM system_config WHERE key LIKE ? AND json_extract(value,'$.status') IN ('pending','running')",args:[JOB+'%']})).rows.map(r=>JSON.parse(String(r.value)));}
 export function dispatchEventKey(source:DispatchSource,symbol:string,options:any,now:number){
+  if(options?.dispatchKind==="portfolio")return hash(["portfolio",options.epoch,options.cycle]);
   const t=options?.triggerInfo;
   if (t?.scannerEntryRecheck?.id) return hash([source,symbol,t.scannerEntryRecheck.id]);
   if (t?.scannerRrReviewOnly) return hash([source,symbol,'rr_read_only',t.positionCycleCandidateId,t.signal?.signalId]);
@@ -85,6 +86,7 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     const jobs=await activeDispatchJobs(tx),candidateId=input.options?.triggerInfo?.positionCycleCandidateId;
     const pending=jobs.filter(j=>j.status==='pending'&&j.expiresAt>now&&j.symbol===input.symbol&&j.environment===input.environment&&
       (j.options.dispatchKind||'main')===(input.options?.dispatchKind||'main')&&
+      (input.options?.dispatchKind!=="portfolio"||(j.options.epoch===input.options.epoch&&j.options.cycle===input.options.cycle))&&
       j.options?.triggerInfo?.scannerEntryRecheck?.id === input.options?.triggerInfo?.scannerEntryRecheck?.id &&
       Boolean(j.options?.triggerInfo?.scannerAlertReadOnly) === Boolean(input.options?.triggerInfo?.scannerAlertReadOnly) &&
       Boolean(j.options?.triggerInfo?.scannerRrReviewOnly) === Boolean(input.options?.triggerInfo?.scannerRrReviewOnly) &&

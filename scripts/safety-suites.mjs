@@ -15,6 +15,8 @@ export const safetySuites = {
     'entryRiskSizing.test.ts',
     'entryLiquidity.test.ts',
     'quantPortfolio.test.ts',
+    'aiPortfolio.test.ts',
+    'aiPortfolioRuntime.test.ts',
     'quantOrderBudget.test.ts',
     'multiQuant.test.ts',
     'dailyLossFreshRead.test.ts',

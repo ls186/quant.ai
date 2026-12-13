@@ -1,5 +1,6 @@
 import { observedFundingRate } from "../services/fundingRateHistory";
 import { decisionOwnerLabel } from "../quant/quantPositionOwnership";
+import { configuration as portfolioConfiguration } from "../portfolio/store";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import {buildScannerDecisionAudit} from "../scanner/utils/scannerDecisionAudit";
 import { getDecisionExecutionState, requireDecisionExecutionState, withDecisionExecutionContext } from '../utils/decisionExecutionContext';
@@ -114,6 +115,7 @@ function getReusableRiskPositionSnapshot(): any[] | null {
 }
 
 // 中文注释：运行时动态获取本轮AI决策币种；黑名单模式下优先候选池，避免把全市场 universe 当逐币扫描池。
+export {getSymbols as getPortfolioSymbols};
 async function getSymbols(): Promise<string[]> {
   const allowed = await getAllowedSymbols();
   const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
@@ -2858,6 +2860,18 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
 export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: ScannerEntryReminderSnapshot): Promise<TradingDecisionOutcome> {
   try{
     const {dispatchDecision}=await import('./unifiedDecisionScheduler');
+    if(await getOperationMode()==="trading_loop"){
+      const {policy,epoch}=await portfolioConfiguration(dbClient);
+      if(policy.mode!=="legacy"){
+        if(reminder)return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式不消费扫描器入场凭据"};
+        const interval=tradingIntervalMs(await getRuntimeString("TRADING_INTERVAL_MINUTES",String(DEFAULT_TRADING_INTERVAL_MINUTES)));
+        const options={dispatchKind:"portfolio",epoch,cycle:String(Math.floor(Date.now()/interval))};
+        return dispatchDecision(options,"periodic",async()=>{
+          const {runPortfolio}=await import("../portfolio/runtime");
+          return runPortfolio(dbClient,options);
+        });
+      }
+    }
     return await dispatchDecision(opts,opts?.dispatchSource||(opts?.triggerInfo?'scanner':'periodic'),()=>runDispatchedDecision(opts),reminder);
   }catch(error){
     logger.warn(`统一评估入口不可用：${String(error)}`);
@@ -3283,6 +3297,7 @@ async function checkAndTriggerSignals() {
       stopTradingLoop();
       return;
     }
+    if(await getOperationMode()==="trading_loop"&&(await portfolioConfiguration(dbClient)).policy.mode!=="legacy")return;
     // 决策执行期间禁用信号触发
     if (isDecisionRunning && !(await loadDispatchConfig(dbClient)).enabled) {
       logger.info("跳过信号触发：交易决策正在执行");
