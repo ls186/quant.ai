@@ -60,7 +60,7 @@
   return {title:title || '暂无说明', facts, original:title !== reason ? reason : ''};
  }
  const modeName = mode => mode === 'multi' ? '多策略量化' : '原超短线';
- const stamp = value => value ? new Date(value).toLocaleString('zh-CN',{hour12:false}) : '尚未运行';
+ const stamp = value => value ? new Date(value).toLocaleString(document.documentElement.lang,{hour12:false}) : '尚未运行';
  const make = (tag, className, text) => {const node=document.createElement(tag);if(className)node.className=className;if(text!==undefined)node.textContent=String(text);return node;};
  const badge = (text,tone='') => {const node=make('span','quant-badge',text);node.dataset.tone=tone;return node;};
  const tone = status => status === 'error' || status === 'config_infeasible' ? 'error' : status === 'opened' || status === 'evaluated' ? 'ok' : 'wait';
@@ -246,7 +246,7 @@
   if(feedback.usage){
    root.append(make('h4','quant-subtitle','量化选择器 Token 用量'));
    root.append(make('p','quant-muted',`最近 ${feedback.usage.windowAttempts}/${feedback.usage.maximumAttempts} 次选择尝试；仅汇总供应商已返回用量。历史和失败请求可能缺失，未知不计为零；不包含主交易 Agent，也不代表费用账单。`));
-   const count=metric=>metric?.tokens==null?'未知':`${Number(metric.tokens).toLocaleString('zh-CN')}（${metric.calls} 次有记录）`;
+   const count=metric=>metric?.tokens==null?'未知':`${Number(metric.tokens).toLocaleString(document.documentElement.lang)}（${metric.calls} 次有记录）`;
    for(const group of feedback.usage.groups||[])root.append(make('p','quant-muted',`${group.model} · ${labels[group.execution]||group.execution} · ${cohort(group)} · 协议 ${group.protocol} · 已报告 ${group.reportedCalls}/${group.attempts} 次 · 输入 ${count(group.inputTokens)} · 输出 ${count(group.outputTokens)} · 总计 ${count(group.totalTokens)} · 缓存输入 ${count(group.cachedInputTokens)} · 推理 ${count(group.reasoningTokens)}`));
   }
   const forecasts=feedback.forecasts;
@@ -298,9 +298,9 @@
     if(position.status==='verified'){
      item.append(make('strong','',`${position.contract} · ${position.side==='long'?'多仓':'空仓'} · 资金费已归属`));
      item.append(make('p','',`资金费净收支 ${Number(position.fundingFee).toFixed(4)} USDT · 含资金费净盈亏 ${Number(position.netPnlAfterFunding).toFixed(4)} USDT`));
-     item.append(make('p','quant-muted',`平仓 ${new Date(position.through).toLocaleString('zh-CN',{hour12:false})}`));
+     item.append(make('p','quant-muted',`平仓 ${new Date(position.through).toLocaleString(document.documentElement.lang,{hour12:false})}`));
     }else item.append(make('p','quant-muted',`${position.contract||'仓位'} · 待核验：${position.error}`));
-    item.append(make('small','quant-muted',`核验时间 ${new Date(Number(position.checkedAt)).toLocaleString('zh-CN',{hour12:false})}`));
+    item.append(make('small','quant-muted',`核验时间 ${new Date(Number(position.checkedAt)).toLocaleString(document.documentElement.lang,{hour12:false})}`));
     fundingRoot.append(item);
    }
   }
@@ -309,7 +309,7 @@
   const opened=(data.summary||[]).filter(row=>row.status==='opened').reduce((sum,row)=>sum+Number(row.count),0);
   el('health').replaceChildren();
   for(const [label,value,note] of [
-   ['最近扫描',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleTimeString('zh-CN',{hour12:false}):'尚未运行',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleDateString('zh-CN'):'等待扫描器'],
+   ['最近扫描',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleTimeString(document.documentElement.lang,{hour12:false}):'尚未运行',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleDateString(document.documentElement.lang):'等待扫描器'],
    ['扫描币种',String(data.health.markets),'本轮覆盖'],
    ['当前 AI 异常',String(errors),errors?'将按配置重试 / 回退':'与历史累计异常分开统计'],
    ['累计开仓记录',String(opened),'含影子、测试网与正式盘记录']]) {

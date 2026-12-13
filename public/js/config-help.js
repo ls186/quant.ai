@@ -269,7 +269,10 @@
             clearTimeout(hideTimer);
             active = { label, control, text };
             // Risk previews may update their input's explanation after initial loading.
-            tooltip.textContent = control.title || text;
+            QuantI18n.bind(tooltip, () => {
+                const title = QuantI18n.sourceAttr(control, 'title');
+                return title ? QuantI18n.message(title) : text();
+            });
             tooltip.hidden = false;
             const rect = label.getBoundingClientRect();
             const width = tooltip.offsetWidth;
@@ -308,19 +311,27 @@
                     }
                     label.prepend(caption);
                 }
-                const labelText = [...caption.childNodes].filter(n => n.nodeType === 3 || n.nodeType === 1 && !n.matches('input,select,textarea,small')).map(n => n.textContent).join(' ').trim();
-                const existing = control.getAttribute('title') || label.getAttribute('title');
-                const inline = label.querySelector('.cfg-hint, small')?.textContent?.trim();
+                const labelText = [...caption.childNodes].filter(n => n.nodeType === 3 || n.nodeType === 1 && !n.matches('input,select,textarea,small')).map(n => QuantI18n.sourceText(n)).join(' ').trim();
+                const existing = QuantI18n.sourceAttr(control, 'title') || QuantI18n.sourceAttr(label, 'title');
+                const inline = QuantI18n.sourceText(label.querySelector('.cfg-hint, small')).trim();
                 let text = existing || help[control.id] || resolveLegacy(control.id, labelText) || inline;
                 if (!text && /^(agent-(token|job|audit)-filter-)/.test(control.id)) text = `按“${labelText.split(/\s/)[0]}”筛选管理记录；仅影响查询结果。`;
                 if (!text) continue; // Missing semantics stay visible in the coverage audit, never invent a save behavior.
+                const base = text;
                 const limits = [];
                 if (control.type === 'number' && control.id !== 'cfg-AUTH_TOKEN_TTL_HOURS') {
                     if (control.min !== '') limits.push(`最小 ${control.min}`);
                     if (control.max !== '') limits.push(`最大 ${control.max}`);
                     if (limits.length) text += ` 输入范围：${limits.join('，')}。`;
                 }
-                if (inline && !text.includes(inline)) text += ` ${inline}`;
+                const extra = inline && !text.includes(inline) ? inline : '';
+                if (extra) text += ` ${extra}`;
+                const describe = () => {
+                    if (document.documentElement.lang !== 'en-US') return text;
+                    const translate = QuantI18n.message;
+                    const range = limits.length ? 'Input range: ' + limits.map(value => translate(value)).join(', ') + '.' : '';
+                    return [translate(base), range, translate(extra)].filter(Boolean).join(' ');
+                };
                 control.dataset.helpReady = 'true';
                 control.dataset.configHelp = text;
                 // One explanation for the whole label, including disabled controls.
@@ -329,7 +340,7 @@
                 const description = document.createElement('span');
                 description.id = `${control.id}-help`;
                 description.className = 'config-help-description';
-                description.textContent = text;
+                QuantI18n.bind(description, describe);
                 const describedBy = control.getAttribute('aria-describedby') || '';
                 control.setAttribute('aria-describedby', `${describedBy} ${description.id}`.trim());
                 const trigger = document.createElement('span');
@@ -340,14 +351,14 @@
                 trigger.setAttribute('aria-label', `${labelText || '配置项'}说明`);
                 trigger.setAttribute('aria-describedby', description.id);
                 trigger.dataset.readonlyExempt = '1';
-                const toggle = event => { event.preventDefault(); event.stopPropagation(); show(label, control, text); };
+                const toggle = event => { event.preventDefault(); event.stopPropagation(); show(label, control, describe); };
                 trigger.addEventListener('click', toggle);
                 trigger.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') toggle(event); });
                 label.append(description);
                 caption.append(trigger);
-                label.addEventListener('mouseenter', () => show(label, control, text));
+                label.addEventListener('mouseenter', () => show(label, control, describe));
                 label.addEventListener('mouseleave', scheduleHide);
-                label.addEventListener('focusin', () => show(label, control, text));
+                label.addEventListener('focusin', () => show(label, control, describe));
                 label.addEventListener('focusout', event => { if (!label.contains(event.relatedTarget)) scheduleHide(); });
             }
         }

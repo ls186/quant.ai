@@ -99,7 +99,7 @@
   #tab-diagnostics tbody th, #tab-diagnostics tbody td { padding: 0; border: 0; }
   #tab-diagnostics tbody th { align-self: center; }
   #tab-diagnostics tbody td:nth-child(n+3) { grid-column: 1 / -1; }
-  #tab-diagnostics tbody td:last-child::before { content: '下一步'; display: block; color: var(--diagnostics-muted); font-size: 10px; margin: 3px 0; }
+  #tab-diagnostics tbody td:last-child::before { content: var(--i18n-next, "下一步"); display: block; color: var(--diagnostics-muted); font-size: 10px; margin: 3px 0; }
   .diagnostics-workspace { gap: 16px; margin-top: 16px; }
   #tab-diagnostics #preview-form {
     display: grid;

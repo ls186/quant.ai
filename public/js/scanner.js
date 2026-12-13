@@ -836,7 +836,7 @@ class ScannerManager {
 			scopeId,
 			label: definition.label || '配置',
 			button,
-			originalText: button?.textContent || '',
+			originalText: QuantI18n.sourceText(button) || '',
 		};
 		this.setScannerConfigSaveStatus(scopeId, 'saving', '保存中...');
 		if (button) {
@@ -1354,7 +1354,7 @@ class ScannerManager {
 		for (const config of Object.values(configs)) {
 			const button = document.getElementById(config.id);
 			if (!button) continue;
-			if (!button.dataset.originalText) button.dataset.originalText = button.textContent || config.label;
+			if (!button.dataset.originalText) button.dataset.originalText = QuantI18n.sourceText(button) || config.label;
 			const isActive = config === configs[action];
 			button.disabled = busy;
 			button.setAttribute('aria-busy', busy && isActive ? 'true' : 'false');
@@ -4751,7 +4751,7 @@ class ScannerManager {
 		const gradeColor = signal.grade === 'S' ? 'var(--neon-purple)' : signal.grade === 'A' ? 'var(--neon-green)' : signal.grade === 'B' ? 'var(--neon-cyan)' : 'var(--text-dim)';
 		const tagText = isCandidate ? `候选/${signal.grade || 'C'}` : `${signal.grade}级`;
 		const hasTimestamp = signal.timestamp != null && signal.timestamp !== '' && Number.isFinite(Number(signal.timestamp));
-		const timestamp = hasTimestamp ? new Date(Number(signal.timestamp)).toLocaleString('zh-CN', {
+		const timestamp = hasTimestamp ? new Date(Number(signal.timestamp)).toLocaleString(document.documentElement.lang, {
 			month: '2-digit',
 			day: '2-digit',
 			hour: '2-digit',
@@ -5217,7 +5217,7 @@ class ScannerManager {
 			const modal = document.getElementById('manual-order-modal');
 			// 填充基础信息
 			this.updateElement('mo-symbol', symbol);
-			this.updateElement('mo-time', new Date().toLocaleString('zh-CN'));
+			this.updateElement('mo-time', new Date().toLocaleString(document.documentElement.lang));
 			const sideSel = document.getElementById('mo-side');
 			if (sideSel && sideHint) sideSel.value = sideHint;
 			const hintProfile = typeof profileHint === 'string'
@@ -6388,7 +6388,7 @@ class ScannerManager {
 	async revokeAgentToken(id) {
 		const tokenId = Number(id);
 		if (!Number.isFinite(tokenId) || tokenId <= 0) return;
-		if (!window.confirm(`确认吊销 Agent Token #${tokenId}？`)) return;
+		if (!window.confirm(QuantI18n.message(`确认吊销 Agent Token #${tokenId}？`))) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/tokens/${tokenId}`, {
 				method: 'DELETE',
@@ -6403,7 +6403,7 @@ class ScannerManager {
 	async cancelAgentJob(jobId) {
 		const id = String(jobId || '').trim();
 		if (!id) return;
-		if (!window.confirm(`确认取消 Agent job ${id}？仅排队中的任务会被取消。`)) return;
+		if (!window.confirm(QuantI18n.message(`确认取消 Agent job ${id}？仅排队中的任务会被取消。`))) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
 			this.showToast('AGENT', 'Agent job 已取消', 'success');
@@ -6416,7 +6416,7 @@ class ScannerManager {
 	async retryAgentJob(jobId) {
 		const id = String(jobId || '').trim();
 		if (!id) return;
-		if (!window.confirm(`确认重试 Agent job ${id}？系统会创建一个新的异步任务。`)) return;
+		if (!window.confirm(QuantI18n.message(`确认重试 Agent job ${id}？系统会创建一个新的异步任务。`))) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' });
 			this.showToast('AGENT', 'Agent job 重试任务已创建', 'success');
@@ -6615,7 +6615,7 @@ class ScannerManager {
 		const dev = Number(protocol.developmentCandles || 0);
 		const hold = Number(protocol.holdoutCandles || 0);
 		const share = 100 * dev / Math.max(1, dev + hold);
-		const date = value => value ? new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '--';
+		const date = value => value ? new Date(value).toLocaleString(document.documentElement.lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '--';
 		const status = (passed, yes = '通过', no = '未通过') => `<span class="backtest-validation-state ${passed ? 'is-good' : 'is-bad'}">${passed ? yes : no}</span>`;
 		const foldRows = (walk.folds || []).map(fold => {
 			const trainShare = Math.min(100, Number(fold.trainCandles) / Math.max(1, dev + hold) * 100);
@@ -7791,7 +7791,7 @@ class ScannerManager {
 		if (!ok) return;
 		const item = (this.intelligentBacktestHistory || []).find((x) => Number(x.id) === Number(id));
 		const label = item?.selectedName || item?.result?.selected?.proposal?.name || `#${id}`;
-		const confirmed = window.confirm(`确认删除历史回测方案 ${label}？此操作不可恢复。`);
+		const confirmed = window.confirm(QuantI18n.message(`确认删除历史回测方案 ${label}？此操作不可恢复。`));
 		if (!confirmed) return;
 		try {
 			const res = await fetch(`/api/backtest/intelligent/history/${Number(id)}`, {
@@ -7898,7 +7898,7 @@ class ScannerManager {
 		if (!ok) return;
 		let config;
 		try{config=this.getIntelligentBacktestForm();}catch(error){this.showToast('BACKTEST',error.message,'error');return;}
-		if(replaceExisting&&!window.confirm(`确认重新拉取并覆盖？\n交易对：${config.symbol}\n周期：${config.dataTimeframe}\n目标文件：${config.csvPath}\n仅保留本次拉取的最近最多 ${config.dataFetchLimit} 根已收盘 K 线，不合并旧历史。校验成功后备份旧文件并替换；拉取失败保留原文件。`))return;
+		if(replaceExisting&&!window.confirm(QuantI18n.message(`确认重新拉取并覆盖？\n交易对：${config.symbol}\n周期：${config.dataTimeframe}\n目标文件：${config.csvPath}\n仅保留本次拉取的最近最多 ${config.dataFetchLimit} 根已收盘 K 线，不合并旧历史。校验成功后备份旧文件并替换；拉取失败保留原文件。`)))return;
 		if (!this.beginBacktestOperation('正在拉取回测K线...')) return;
 		this.showToast('BACKTEST', '正在从交易所拉取回测K线...', 'success');
 		try {
@@ -8005,7 +8005,7 @@ class ScannerManager {
 		if (!ok) return;
 		const config = this.getIntelligentBacktestForm();
 		const target = this.formatBacktestPath(config.csvPath) || config.csvPath || '--';
-		const confirmed = window.confirm(`确认清除当前回测数据文件？\n${target}\n\n此操作只删除CSV数据文件，不删除历史回测记录。`);
+		const confirmed = window.confirm(QuantI18n.message(`确认清除当前回测数据文件？\n${target}\n\n此操作只删除CSV数据文件，不删除历史回测记录。`));
 		if (!confirmed) return;
 		if (!this.beginBacktestOperation('正在清除回测数据...')) return;
 		try {
@@ -8217,7 +8217,7 @@ class ScannerManager {
 		const meta = document.getElementById('backtest-apply-preview-meta');
 		const content = document.getElementById('backtest-apply-preview-content');
 		if (!modal || !content) {
-			return window.confirm(`确认应用最新回测方案：${proposal.name}？`);
+			return window.confirm(QuantI18n.message(`确认应用最新回测方案：${proposal.name}？`));
 		}
 		const backendPreview = await this.fetchBacktestApplyPreview(result);
 		this._backtestApplyExpectation = backendPreview?.expectation;
@@ -8290,7 +8290,13 @@ class ScannerManager {
 		const reasons = result?.qualityGate?.reasons || [];
 		if (message) {
 			const detail = reasons.length ? `未通过原因：${reasons.join('；')}` : '该方案未通过质量门槛。';
-			message.textContent = customMessage || `${detail} 若仍要继续，请输入“${phrase}”后确认。`;
+			// The confirmation value is validated verbatim, regardless of UI language.
+			QuantI18n.bind(message, () => {
+				if (customMessage) return QuantI18n.message(customMessage);
+				return document.documentElement.lang === 'en-US'
+					? `${QuantI18n.message(detail)} To continue, enter “${phrase}” and confirm.`
+					: `${detail} 若仍要继续，请输入“${phrase}”后确认。`;
+			});
 		}
 		input.value = '';
 		if (error) error.style.display = 'none';
@@ -9205,7 +9211,7 @@ class ScannerManager {
 		const status = document.getElementById('whitelist-ranking-status');
 		if (button.disabled || !limit.reportValidity()) return;
 		const query = new URLSearchParams({ metric: metric.value, limit: limit.value });
-		const label = metric.selectedOptions[0].textContent;
+		const label = QuantI18n.sourceText(metric.selectedOptions[0]);
 		button.disabled = true;
 		status.textContent = '正在读取交易所排行…';
 		try {

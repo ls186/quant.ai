@@ -1749,7 +1749,7 @@ body {
   transition: transform 0.18s ease;
 }
 .decision-detail summary::after {
-  content: "展开阅读";
+  content: var(--i18n-read-more, "展开阅读");
   color: var(--neon-cyan);
   font-family: var(--font-ui), var(--font-cn-sans);
   font-size: 0.68rem;
@@ -1761,7 +1761,7 @@ body {
   transform: rotate(90deg);
 }
 .decision-detail[open] summary::after {
-  content: "收起";
+  content: var(--i18n-collapse, "收起");
 }
 .decision-markdown {
   margin-top: 10px;
@@ -2775,8 +2775,8 @@ body {
   }
   .portfolio-responsive-table td[data-priority="primary"],
   .portfolio-responsive-table td.portfolio-action-cell,
-  .portfolio-responsive-table td[data-label="操作"],
-  .portfolio-responsive-table td[data-label="状态"] {
+  .portfolio-responsive-table td:is([data-label="操作"],[data-label="Actions"]),
+  .portfolio-responsive-table td:is([data-label="状态"],[data-label="Status"]) {
     grid-column: 1 / -1;
   }
   .portfolio-positions-table tbody {
@@ -3641,15 +3641,15 @@ body {
     font-size: 0.7rem;
   }
   .paper-responsive-table td[data-priority="primary"],
-  .paper-responsive-table td[data-label="来源"] { grid-column: 1 / -1; }
-  .tokenized-suggestions-grid .paper-responsive-table td[data-label="状态"],
-  .tokenized-suggestions-grid .paper-responsive-table td[data-label="操作"] {
+  .paper-responsive-table td:is([data-label="来源"],[data-label="Source"]) { grid-column: 1 / -1; }
+  .tokenized-suggestions-grid .paper-responsive-table td:is([data-label="状态"],[data-label="Status"]),
+  .tokenized-suggestions-grid .paper-responsive-table td:is([data-label="操作"],[data-label="Actions"]) {
     grid-column: 1 / -1;
     display: grid;
     grid-template-columns: minmax(54px, auto) minmax(0, 1fr);
     align-items: start;
   }
-  .tokenized-suggestions-grid .paper-responsive-table td[data-label="操作"] .cyber-btn {
+  .tokenized-suggestions-grid .paper-responsive-table td:is([data-label="操作"],[data-label="Actions"]) .cyber-btn {
     width: 100%;
   }
   .paper-empty-row { display: block !important; }
@@ -5268,7 +5268,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   display: none;
 }
 .backtest-config-section summary::after {
-  content: "收起";
+  content: var(--i18n-collapse, "收起");
   float: right;
   color: var(--text-dim);
   font-size: 0.72rem;
@@ -5278,7 +5278,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   border-bottom: 0;
 }
 .backtest-config-section:not([open]) summary::after {
-  content: "展开";
+  content: var(--i18n-expand, "展开");
 }
 .backtest-config-section .cfg-grid {
   grid-template-columns: 1fr;
@@ -5338,14 +5338,14 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   display: none;
 }
 .backtest-data-actions summary::after {
-  content: "展开";
+  content: var(--i18n-expand, "展开");
   margin-left: 8px;
   color: var(--text-dim);
   font-size: 0.68rem;
   font-weight: 600;
 }
 .backtest-data-actions[open] summary::after {
-  content: "收起";
+  content: var(--i18n-collapse, "收起");
 }
 .backtest-data-action-menu {
   position: absolute;
@@ -5842,13 +5842,13 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   display: none;
 }
 .backtest-candidate-samples summary::after {
-  content: "展开";
+  content: var(--i18n-expand, "展开");
   margin-left: 8px;
   color: var(--text-dim);
   font-size: 0.68rem;
 }
 .backtest-candidate-samples[open] summary::after {
-  content: "收起";
+  content: var(--i18n-collapse, "收起");
 }
 .backtest-candidate-sample-row {
   display: grid;
@@ -6482,11 +6482,11 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
     display: none;
   }
   .backtest-preview-cell:nth-child(2)::before {
-    content: "当前值：";
+    content: var(--i18n-current, "当前值：");
     color: var(--text-dim);
   }
   .backtest-preview-cell:nth-child(3)::before {
-    content: "应用后：";
+    content: var(--i18n-proposed, "应用后：");
     color: var(--text-dim);
   }
 }
@@ -7209,9 +7209,9 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 #ai-efficiency-report small { display: block; font-size: 0.75rem; line-height: 1.5; color: var(--text-dim); white-space: normal; overflow-wrap: anywhere; }
 #ai-efficiency-report .ai-efficiency-scroll { max-width: 100%; overflow-x: auto; margin: 12px 0; }
 #ai-efficiency-report table { min-width: 1300px; table-layout: fixed; font-size: 0.82rem; line-height: 1.5; }
-#ai-efficiency-report [aria-label^="调用间隔"] table { min-width: 900px; }
+#ai-efficiency-report [data-ai-table="cadence"] table { min-width: 900px; }
 #ai-efficiency-report th, #ai-efficiency-report td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
-#ai-efficiency-report [aria-label^="用量分组"] th:nth-child(2) { width: 210px; }
+#ai-efficiency-report [data-ai-table="usage"] th:nth-child(2) { width: 210px; }
 #ai-efficiency-report h4 { margin-top: 24px; }
 
 /* Config hierarchy and help work with mouse, keyboard and touch. */
@@ -7387,3 +7387,62 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
     border-radius: 6px;
 }
 .language-picker[hidden] { display: none; }
+
+html:lang(en) {
+    --i18n-read-more: "Read more";
+    --i18n-expand: "Expand";
+    --i18n-collapse: "Collapse";
+    --i18n-current: "Current: ";
+    --i18n-proposed: "After applying: ";
+    --i18n-next: "Next step";
+}
+html:lang(en) :is(.cfg-item, .cfg-group-note, .panel-title, .stat-label, .quant-muted, .config-help-popover) {
+    overflow-wrap: anywhere;
+}
+html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
+    white-space: normal;
+    height: auto;
+}
+@media (min-width: 1025px) and (max-width: 1399px) {
+    html:lang(en) .main-tabs .main-tab-btn {
+        font-size: 13px;
+        padding-inline: 7px;
+        gap: 4px;
+    }
+}
+@media (min-width: 1025px) and (max-width: 1180px) {
+    html:lang(en) .main-tabs .main-tab-btn svg { display: none; }
+}
+
+@media (max-width: 768px) {
+    html:lang(en) :is(#cfg-load, #cs-apply-btn, #scanner-start-btn, #scanner-stop-btn, #scanner-perf-open,
+        #entry-sizing-save, #entry-sizing-refresh, #entry-sizing-open-audit-btn, #trade-chart-refresh) {
+        min-width: 0;
+        height: auto;
+        white-space: normal;
+        padding-inline: 4px;
+        letter-spacing: normal;
+        font-size: 12px;
+    }
+    html:lang(en) #tab-portfolio .portfolio-summary { grid-template-columns: minmax(0, 1fr); }
+    html:lang(en) #tab-portfolio .portfolio-layout { grid-template-columns: minmax(0, 1fr); }
+    html:lang(en) #tab-portfolio .portfolio-summary-header { flex-wrap: wrap; }
+    html:lang(en) #tab-portfolio .trade-tools-chart-group #trade-chart-refresh { padding-inline: 2px; }
+    html:lang(en) #tab-portfolio .portfolio-health-strip { flex-wrap: wrap; }
+    html:lang(en) #tab-config .audit-actions:has(#entry-sizing-save) {
+        display: flex;
+        flex-wrap: wrap;
+    }
+    html:lang(en) #tab-config .audit-actions:has(#entry-sizing-save) button {
+        flex: 1 1 100px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    html:lang(en) #tab-tokenized-equities .tokenized-contract-tab-btn {
+        white-space: normal;
+        min-width: 0;
+        height: auto;
+        font-size: 12px;
+        letter-spacing: normal;
+    }
+}

@@ -100,7 +100,7 @@
         const d = new Date(val);
         if (Number.isNaN(d.getTime())) return '--';
         try {
-            return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' });
+            return d.toLocaleString(document.documentElement.lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' });
         } catch {
             return d.toISOString().slice(5, 16);
         }

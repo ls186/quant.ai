@@ -70,9 +70,9 @@
         const d = value instanceof Date ? value : new Date(value);
         if (Number.isNaN(d.getTime())) return String(value);
         try {
-            return d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+            return d.toLocaleTimeString(document.documentElement.lang, { hour12: false, timeZone: 'Asia/Shanghai' });
         } catch {
-            return d.toLocaleTimeString('zh-CN', { hour12: false });
+            return d.toLocaleTimeString(document.documentElement.lang, { hour12: false });
         }
     }
 
@@ -658,8 +658,8 @@
 
             const mul = nextDir === 'ascending' ? 1 : -1;
             rows.sort((a, b) => {
-                const av = parseCellSortValue(a.cells[colIdx]?.textContent);
-                const bv = parseCellSortValue(b.cells[colIdx]?.textContent);
+                const av = parseCellSortValue(QuantI18n.sourceText(a.cells[colIdx]));
+                const bv = parseCellSortValue(QuantI18n.sourceText(b.cells[colIdx]));
                 if (av.type === 'empty' && bv.type === 'empty') return 0;
                 if (av.type === 'empty') return 1;
                 if (bv.type === 'empty') return -1;
@@ -677,12 +677,12 @@
             const lines = [];
             const headerCells = Array.from(table.tHead?.rows?.[0]?.cells || []);
             if (headerCells.length > 0) {
-                lines.push(headerCells.map((th) => `"${String(th.textContent || '').replace(/[▲▼↕]/g, '').trim().replace(/"/g, '""')}"`).join(','));
+                lines.push(headerCells.map((th) => `"${QuantI18n.sourceText(th).replace(/[▲▼↕]/g, '').trim().replace(/"/g, '""')}"`).join(','));
             }
             const rows = Array.from(table.tBodies?.[0]?.rows || []);
             rows.forEach((row) => {
                 if (row.cells.length <= 1) return;
-                const cols = Array.from(row.cells).map((td) => `"${String(td.textContent || '').replace(/\s+/g, ' ').trim().replace(/"/g, '""')}"`);
+                const cols = Array.from(row.cells).map((td) => `"${QuantI18n.sourceText(td).replace(/\s+/g, ' ').trim().replace(/"/g, '""')}"`);
                 lines.push(cols.join(','));
             });
             if (lines.length <= 1) {
@@ -700,7 +700,7 @@
                 if (!th) return;
                 const table = th.closest('table');
                 if (!table || table.dataset.noSort === 'true') return;
-                if (th.textContent.trim() === '操作' || th.dataset.noSort === 'true') return;
+                if (QuantI18n.sourceText(th).trim() === '操作' || th.dataset.noSort === 'true') return;
                 const row = th.parentElement;
                 if (!row) return;
                 const colIdx = Array.from(row.cells).indexOf(th);

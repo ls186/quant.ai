@@ -502,7 +502,7 @@
                     targetSubPane.classList.add('active');
                 }
                 if (categories?.contains(button)) {
-                    const label = button.textContent.trim();
+                    const label = QuantI18n.sourceText(button).trim();
                     categories.querySelector('[aria-current]')?.removeAttribute('aria-current');
                     button.setAttribute('aria-current', 'true');
                     document.getElementById('config-current-category').textContent = label;

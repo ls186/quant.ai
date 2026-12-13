@@ -6,7 +6,7 @@
   client_initialization:'交易所连接初始化',journal_initialization:'保护记录表初始化',journal:'保护单记录核对',protection_audit:'保护核验记录',maintenance:'原生止损维护'};
  const formatTime=value=>{
   const date=new Date(value);
-  return value && Number.isFinite(date.getTime()) ? `${new Intl.DateTimeFormat('zh-CN',{
+  return value && Number.isFinite(date.getTime()) ? `${new Intl.DateTimeFormat(document.documentElement.lang,{
    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',
   }).format(date)}（北京时间）` : '未记录';
  };

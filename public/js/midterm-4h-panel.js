@@ -30,7 +30,7 @@
         const d = typeof val === 'number' ? new Date(val) : new Date(val);
         if (Number.isNaN(d.getTime())) return '--';
         try {
-            return d.toLocaleString('zh-CN', {
+            return d.toLocaleString(document.documentElement.lang, {
                 month: '2-digit',
                 day: '2-digit',
                 hour: '2-digit',
@@ -39,7 +39,7 @@
                 timeZone: 'Asia/Shanghai',
             });
         } catch {
-            return d.toLocaleString('zh-CN', { hour12: false });
+            return d.toLocaleString(document.documentElement.lang, { hour12: false });
         }
     }
 

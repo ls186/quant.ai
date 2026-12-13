@@ -11,7 +11,7 @@
   const number = (value, digits = 0) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '未知';
   const rate = value => typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '未知';
   const percent = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)}%` : '未知';
-  const date = value => Number.isFinite(value) ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未知';
+  const date = value => Number.isFinite(value) ? new Date(value).toLocaleString(document.documentElement.lang, { hour12: false }) : '未知';
   const labels = { pass: '通过', wait: '等待', block: '拒绝', long: '多', short: '空' };
   function render() {
     if (!report) return;

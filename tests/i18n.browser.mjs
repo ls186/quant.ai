@@ -31,6 +31,7 @@ try {
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });
+        if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
         if (url.pathname === '/api/close-position') {
             closes.push(request.postDataJSON());
@@ -55,12 +56,15 @@ try {
     assert.equal(await text('#login-title'), '登录交易仪表盘');
     assert.deepEqual(await page.evaluate(() => {
         const missing = [];
-        for (const el of document.querySelectorAll('[data-i18n]')) {
+        for (const el of document.querySelectorAll('[data-i18n]:not(.config-help-description)')) {
             if (el.children.length || (el.textContent && !Object.hasOwn(QuantEnglish, el.textContent))) missing.push(el.outerHTML);
         }
         for (const [key, value] of Object.entries(QuantEnglish)) {
             const slots = s => (s.match(/\{\w+\}/g) || []).sort().join();
             if (slots(key) !== slots(value)) missing.push(key);
+        }
+        for (const [key, value] of Object.entries(QuantModuleEnglish)) {
+            if (!value.trim() || key.split('@').length !== value.split('@').length) missing.push(key);
         }
         return missing;
     }), []);
@@ -72,6 +76,18 @@ try {
     assert.equal(await page.locator('.main-tabs').getAttribute('aria-label'), 'Main navigation');
     assert.equal(await page.locator('#google-login-btn img').count(), 1);
     assert.equal(await page.evaluate(() => QuantI18n.t('未知消息')), '未知消息');
+    assert.deepEqual(await page.evaluate(() => {
+        // Exercise the runtime matcher rather than only checking placeholder counts.
+        const failures = [];
+        function sample(s) {
+            let i = 0;
+            return s.replace(/@/g, () => 'X' + (++i) + 'X');
+        }
+        for (const [key, expected] of Object.entries(QuantModuleEnglish)) {
+            if (QuantI18n.message(sample(key)) !== sample(expected)) failures.push(key);
+        }
+        return failures;
+    }), []);
     await page.click('#btn-confirm');
     await page.waitForFunction(() => document.querySelector('#login-status').textContent.includes('Incorrect password'));
     await login.selectOption('zh-CN');
@@ -89,7 +105,7 @@ try {
     assert.equal(await text('#login-btn'), 'Sign out');
     assert.equal(await text('#overview-title'), 'Trading overview');
     assert.equal(await page.locator('.main-tab-btn.active').getAttribute('data-tab'), 'tab-dashboard');
-    for (const width of [1280, 1024, 360]) {
+    for (const width of [1400, 1280, 1181, 1025, 1024, 360]) {
         await page.setViewportSize({ width, height: 740 });
         const clipped = await page.locator('.main-tab-btn:visible').evaluateAll(buttons =>
             buttons.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.innerText));
@@ -97,10 +113,13 @@ try {
     }
     await page.evaluate(() => window.monitor.loadOpsSafetyStatus());
     assert.equal(await text('#ops-safety-mode'), 'New positions paused');
+    assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), 'Stop loss/Close -1.25');
+    assert.equal(await page.evaluate(() => QuantI18n.message('当日亏损限额（USDT）')), 'Daily loss limit (USDT)');
     assert.match(await text('#overview-risk-reason'), /12.30%.*42s/);
     await page.click('#account-menu-button');
     await account.selectOption('zh-CN');
     assert.equal(await text('#ops-safety-mode'), '暂停开新仓');
+    assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), '止损/平 -1.25');
     assert.equal(await page.locator('#ops-safety-mode').getAttribute('title'), '暂停开新仓');
     assert.equal(await text('#overview-risk-reason'), '账户回撤 12.30%，已达禁开线。 · 扫描数据 42 秒未更新');
     assert.ok(await page.locator('#ops-safety-mode').evaluate(el => el.classList.contains('is-danger')));
@@ -142,14 +161,74 @@ try {
         // A separate fixture starts the second run with the same open position.
         await page.evaluate(() => window.monitor._recentlyClosedSymbols.clear());
     }
+    await page.setViewportSize({ width: 1440, height: 980 });
+    for (const tab of ['portfolio', 'scan', 'quant', 'tokenized-equities', 'intelligent-backtest', 'ai-logs', 'diagnostics', 'config']) {
+        await page.locator(`.main-tab-btn[data-tab="tab-${tab}"]`).click();
+        await page.locator(`#tab-${tab}.active`).waitFor();
+        if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
+        if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
+    }
+    const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用'];
+    const remaining = await page.evaluate(allowed => {
+        const texts = new Set();
+        const inspect = value => {
+            if (value && /\p{Script=Han}/u.test(value) && !allowed.includes(value.trim())) texts.add(value.trim());
+        };
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            if (!node.parentElement.closest('script,style,pre,code,textarea,[data-language-picker]')) inspect(node.data);
+        }
+        for (const el of document.querySelectorAll('[title],[placeholder],[aria-label],[data-label]')) {
+            if (el.hasAttribute('data-language-picker')) continue;
+            for (const name of ['title', 'placeholder', 'aria-label', 'data-label']) inspect(el.getAttribute(name));
+        }
+        return [...texts];
+    }, phrases.map(phrase => 'Enter exactly ' + phrase));
+    assert.deepEqual(remaining, []);
+    await page.evaluate(() => {
+        window.forceDialogResult = window.scannerManager.showBacktestForceConfirm();
+    });
+    assert.match(await text('#backtest-force-confirm-message'), /强制应用/);
+    await page.fill('#backtest-force-confirm-input', 'Force apply');
+    await page.click('#backtest-force-confirm-ok');
+    await page.locator('#backtest-force-confirm-error').waitFor();
+    await page.click('#backtest-force-confirm-cancel');
+    assert.equal(await page.evaluate(() => window.forceDialogResult), false);
+
+    // Locale changes must preserve drafts, selected enum values and event listeners.
+    await page.evaluate(() => {
+        document.querySelector('#ql-prompt').value = '测试草稿 BTC';
+        const fixture = document.createElement('div');
+        fixture.id = 'language-test';
+        fixture.innerHTML = '<button>保存并生效</button><pre>交易循环</pre><span></span>';
+        fixture.querySelector('button').onclick = () => fixture.dataset.clicked = 'yes';
+        document.body.appendChild(fixture);
+        fixture.querySelector('span').textContent = '已显示 3 / 5 条';
+    });
+    const snapshot = () => page.evaluate(() => [...document.querySelectorAll('select:not([data-language-picker]), input, textarea')]
+        .map(el => [el.id, el.value, el.checked, el.disabled]));
+    assert.equal(await text('#language-test span'), 'Showing 3 / 5 records');
+    assert.equal(await text('#language-test pre'), '交易循环');
     await page.click('#account-menu-button');
+    const before = await snapshot();
+    await account.selectOption('zh-CN');
+    assert.equal(await text('#language-test button'), '保存并生效');
+    assert.equal(await text('#language-test span'), '已显示 3 / 5 条');
+    assert.equal(await page.inputValue('#ql-prompt'), '测试草稿 BTC');
+    assert.deepEqual(await snapshot(), before);
+    await account.selectOption('en-US');
+    assert.deepEqual(await snapshot(), before);
+    assert.equal(await text('#language-test button'), 'Save and apply');
+    await page.locator('#language-test button').evaluate(el => el.click());
+    assert.equal(await page.locator('#language-test').getAttribute('data-clicked'), 'yes');
     await page.click('#login-btn');
     await password.waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);
     assert.deepEqual(logins, [{ password: 'wrong' }, { password: 'valid' }]);
     assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), '/api/logout']);
 
-    for (missingAsset of ['/locales/en-US.js', '/js/shared/i18n.js']) {
+    for (missingAsset of ['/locales/en-US.js', '/locales/modules-en-US.js', '/js/shared/module-locale.js', '/js/shared/i18n.js']) {
         await page.reload();
         await password.waitFor();
         assert.equal(await text('#login-title'), '登录交易仪表盘');
@@ -159,7 +238,7 @@ try {
         await page.waitForFunction(() => document.querySelector('#login-status').textContent.includes('密码错误'));
     }
     assert.deepEqual(errors, []);
-    console.log('Bilingual login, navigation, risk, position close, persistence and fallback checks passed.');
+    console.log('Bilingual modules, catalog, forms, trading actions, persistence and fallback checks passed.');
 } finally {
     await browser.close();
 }

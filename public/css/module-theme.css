@@ -225,7 +225,7 @@
 
 #tab-paper #quant-shadow-panel { min-width: 0; }
 #tab-paper #quant-shadow-panel :is(p, td) { overflow-wrap: anywhere; }
-#tab-paper #quant-shadow-events td[data-label="原因"] { white-space: normal; max-width: 640px; }
+#tab-paper #quant-shadow-events td:is([data-label="原因"],[data-label="Reason"]) { white-space: normal; max-width: 640px; }
 #tab-paper #quant-shadow-panel h3 { margin: 0; font-size: 16px; font-weight: 500; }
 #tab-paper #quant-shadow-panel summary { padding: 12px 0; cursor: pointer; font-size: 13px; }
 #tab-paper #quant-shadow-panel summary:focus-visible { outline: 1px solid var(--neon-cyan); outline-offset: 2px; }

@@ -7,14 +7,14 @@
   const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
   const n=(v,d=0)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(d):'未知';
   const rate=v=>typeof v==='number'&&Number.isFinite(v)?`${(v*100).toFixed(1)}%`:'未知';
-  const date=v=>typeof v==='number'&&Number.isFinite(v)?new Date(v).toLocaleString('zh-CN',{hour12:false}):'未知';
+  const date=v=>typeof v==='number'&&Number.isFinite(v)?new Date(v).toLocaleString(document.documentElement.lang,{hour12:false}):'未知';
   const names={quant_selector:'量化选择器',main_trading_agent:'主交易 Agent',all_steps:'全步骤',completed_steps_only:'中断前已完成步骤',reported:'供应商报告',unknown:'未知',legacy_scope_unknown:'历史口径未知'};
   const label=v=>esc(names[v]||v);
   const tokens=(value,calls)=>`${n(value?.tokens)}<small>有记录 ${n(value?.reportedCalls)} / ${n(calls)} 次${value?.overflow?'；合计溢出，未显示数值':''}</small>`;
   const identity=g=>`${esc(g.model)}<small>${label(g.environment)} · ${label(g.execution)}<br>${esc(g.provider)}<br><span title="${esc(g.endpointHash)}">端点 ${g.endpointHash==='unknown'?'未知':esc(String(g.endpointHash).slice(0,12))}</span> · 协议 ${n(g.protocol)}</small>`;
   function table(kind,rows,headers,row){
     const total=Math.max(1,Math.ceil(rows.length/size));pages[kind]=Math.min(pages[kind],total-1);
-    return `<div class="ai-efficiency-scroll" tabindex="0" role="region" aria-label="${kind==='usage'?'用量分组':'调用间隔'}，可横向滚动"><table class="cyber-table"><thead><tr>${headers.map(x=>`<th scope="col">${x}</th>`).join('')}</tr></thead><tbody>${rows.slice(pages[kind]*size,(pages[kind]+1)*size).map(row).join('')}</tbody></table></div>
+    return `<div class="ai-efficiency-scroll" data-ai-table="${kind}" tabindex="0" role="region" aria-label="${kind==='usage'?'用量分组':'调用间隔'}，可横向滚动"><table class="cyber-table"><thead><tr>${headers.map(x=>`<th scope="col">${x}</th>`).join('')}</tr></thead><tbody>${rows.slice(pages[kind]*size,(pages[kind]+1)*size).map(row).join('')}</tbody></table></div>
       <div class="ai-efficiency-controls"><button type="button" class="cyber-btn" data-ai-page="${kind}" data-step="-1" ${pages[kind]===0?'disabled':''}>上一页</button><span>${kind==='usage'?'用量':'间隔'}分组 ${rows.length} 个 · 第 ${pages[kind]+1} / ${total} 页</span><button type="button" class="cyber-btn" data-ai-page="${kind}" data-step="1" ${pages[kind]+1===total?'disabled':''}>下一页</button></div>`;
   }
   function render(){

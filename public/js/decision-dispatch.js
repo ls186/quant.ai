@@ -1,7 +1,7 @@
 (() => {
   const el = id => document.getElementById('decision-dispatch-' + id);
   if (!el('panel') && !el('jobs')) return;
-  const time = v => v ? new Date(v).toLocaleString('zh-CN') : '尚无有效评估';
+  const time = v => v ? new Date(v).toLocaleString(document.documentElement.lang) : '尚无有效评估';
   const PAGE_SIZE = 20;
   const keys = ['enabled', 'gapMinutes', 'minIntervalMinutes', 'executeGapExits'];
   let loaded = false, busy = false, visibleLimit = PAGE_SIZE;

@@ -1,6 +1,12 @@
 // 中文注释：主脚本从 index.html 的内联 <script> 拆分，依赖 Chart.js 与 Marked
 class TradingMonitor {
     constructor() {
+        document.addEventListener('quant:locale', ({ detail: locale }) => {
+            const charts = [this.paperTradesChartInstance, this.tokenizedTrendChartInstance,
+                this.equityChart, this.tradeChartInstance, this.tokenizedStockContracts?.chartInstance];
+            for (const chart of charts) chart?.applyOptions({ localization: { locale } });
+            if (this.tradeCandleSeries) this.updateChartPosition();
+        });
         this.cryptoPrices = new Map();
         this.accountData = null;
         this.equityChart = null;
@@ -591,6 +597,7 @@ class TradingMonitor {
                 tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
             },
             localization: {
+                locale: document.documentElement.lang,
                 timeFormatter: (time) => this.formatTradeChartCrosshairTime(time),
                 priceFormatter: (price) => this.formatPaperSignedMoney(price)
             },
@@ -666,7 +673,7 @@ class TradingMonitor {
                 tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
             },
             localization: {
-                locale: 'zh-CN',
+                locale: document.documentElement.lang,
                 timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
             },
             handleScroll: true,
@@ -818,7 +825,7 @@ class TradingMonitor {
                     tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
                 },
                 localization: {
-                    locale: 'zh-CN',
+                    locale: document.documentElement.lang,
                     timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
                 },
                 handleScroll: true,
@@ -894,7 +901,7 @@ class TradingMonitor {
             const walletLegend = document.getElementById('wallet-chart-label');
             if (walletLegend) walletLegend.hidden = !hasWallet && data.walletHistorySupported !== true;
             if (this.equityChartTooltip) this.equityChartTooltip.style.display = 'none';
-            const formatDate = (row) => new Date(row.timestamp).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+            const formatDate = (row) => new Date(row.timestamp).toLocaleString(document.documentElement.lang, { timeZone: 'Asia/Shanghai', hour12: false });
             const walletStatus = data.walletHistorySupported && !hasWallet ? ' · 暂无钱包余额历史' : '';
             if (status) status.textContent = this.equityHistory.length
                 ? `实际记录 ${formatDate(this.equityHistory[0])} — ${formatDate(this.equityHistory.at(-1))} · 北京时间 · 保留峰谷${walletStatus}`
@@ -1019,7 +1026,7 @@ class TradingMonitor {
                 tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
             },
             localization: {
-                locale: 'zh-CN',
+                locale: document.documentElement.lang,
                 timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
             },
             handleScroll: true,
@@ -1352,13 +1359,14 @@ class TradingMonitor {
         const lines = this._positionLines ??= new Map();
         const active = this._renderedChartSymbol === this.tradeChart.symbol ? position : null;
         const pnl = active?.unrealizedPnl;
-        const side = String(active?.side).toLowerCase() === 'long' ? '多' : '空';
+        const { t } = QuantI18n;
+        const side = t(String(active?.side).toLowerCase() === 'long' ? '多' : '空');
         const entry = pnl != null && Number.isFinite(Number(pnl))
-            ? side + ' · ' + (Number(pnl) >= 0 ? '+' : '') + Number(pnl).toFixed(2) + ' USDT' : '入场';
+            ? side + ' · ' + (Number(pnl) >= 0 ? '+' : '') + Number(pnl).toFixed(2) + ' USDT' : t('入场');
         for (const [key, title, rawPrice, color] of [
             ['entry', entry, active?.entryPrice, '#88bac8'],
-            ['stop', '止损', active?.stopLoss, '#ff7373'],
-            ['target', '止盈', active?.profitTarget, '#63d99c']
+            ['stop', t('止损'), active?.stopLoss, '#ff7373'],
+            ['target', t('止盈'), active?.profitTarget, '#63d99c']
         ]) {
             const previous = lines.get(key);
             const price = Number(rawPrice);
@@ -1392,7 +1400,7 @@ class TradingMonitor {
         const qty = this.formatPositionQuantity(order?.quantity);
         const filled = Number(order?.filledQuantity || 0);
         const qtyPart = filled > 1e-10 ? `${this.formatPositionQuantity(filled)}/${qty}` : qty;
-        return `${prefix} ${tag} · ${qtyPart}`;
+        return `${QuantI18n.t(prefix)} ${QuantI18n.t(tag)} · ${qtyPart}`;
     }
 
     updateChartOpenOrders() {
@@ -1441,7 +1449,7 @@ class TradingMonitor {
     updateCandleReadout(candle) {
         const latest = this.tradeChart.candles.at(-1);
         const value = candle
-            ? [new Date(Number(candle.time) * 1000).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}), ...['open','high','low','close'].map((key, i) => ['开','高','低','收'][i] + ' ' + this.formatChartPrice(candle[key]))].join('  ')
+            ? [new Date(Number(candle.time) * 1000).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}), ...['open','high','low','close'].map((key, i) => QuantI18n.t(['开','高','低','收'][i]) + ' ' + this.formatChartPrice(candle[key]))].join('  ')
             : latest ? this.formatChartPrice(latest.close) : '';
         const meta = document.getElementById('trade-chart-meta');
         meta?.classList?.toggle('candle-detail', Boolean(candle));
@@ -1711,7 +1719,7 @@ class TradingMonitor {
                     <span>${this.escapeHtml(trade.symbol)} · ${this.escapeHtml(String(trade.type || '').toUpperCase())}</span>
                     <span style="color:${pnlColor}">${pnlText}</span>
                 </div>
-                <div class="trade-marker-tooltip-row"><span>时间</span><strong>${new Date(trade.timestamp).toLocaleString('zh-CN')}</strong></div>
+                <div class="trade-marker-tooltip-row"><span>时间</span><strong>${new Date(trade.timestamp).toLocaleString(document.documentElement.lang)}</strong></div>
                 <div class="trade-marker-tooltip-row"><span>方向</span><strong>${this.escapeHtml(String(trade.side || '').toUpperCase())}</strong></div>
                 <div class="trade-marker-tooltip-row"><span>价格</span><strong>${this.formatChartPrice(trade.price)}</strong></div>
                 <div class="trade-marker-tooltip-row"><span>数量</span><strong>${Number(trade.quantity || 0)}</strong></div>
@@ -1769,11 +1777,12 @@ class TradingMonitor {
 
     getTradeMarkerText(trade, active = false) {
         const isOpen = trade.type === 'open';
-        if (isOpen) return active ? (trade.side === 'long' ? '选中 开多' : '选中 开空') : (trade.side === 'long' ? '开多' : '开空');
+        const { t } = QuantI18n;
+        if (isOpen) return t(active ? (trade.side === 'long' ? '选中 开多' : '选中 开空') : (trade.side === 'long' ? '开多' : '开空'));
         const pnl = trade.pnl === null || trade.pnl === undefined ? NaN : Number(trade.pnl);
-        if (!Number.isFinite(pnl)) return active ? '选中 平仓' : '平仓';
-        const label = pnl >= 0 ? '止盈/平' : '止损/平';
-        return `${active ? '选中 ' : ''}${label} ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}`;
+        if (!Number.isFinite(pnl)) return t(active ? '选中 平仓' : '平仓');
+        const label = t(pnl >= 0 ? '止盈/平' : '止损/平');
+        return `${active ? t('选中') + ' ' : ''}${label} ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}`;
     }
 
     focusTradeOnChart(tradeId) {
@@ -1830,7 +1839,7 @@ class TradingMonitor {
             const index = Math.floor((candles.length - 1) * (i / Math.max(1, ticks - 1)));
             const candle = candles[index];
             const x = xForIndex(index);
-            const label = new Date(Number(candle.time) * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+            const label = new Date(Number(candle.time) * 1000).toLocaleString(document.documentElement.lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
             ctx.fillText(label, Math.min(width - 56, Math.max(padding.left + 34, x)), height - padding.bottom + 9);
         }
     }
@@ -1849,9 +1858,9 @@ class TradingMonitor {
             const active = String(trade.id) === String(this.tradeChart.activeTradeId);
             const color = isOpen ? (isLong ? '#ff4d4d' : '#0aff60') : (pnl >= 0 ? '#0aff60' : '#ffcc00');
             const closeText = Number.isFinite(pnl)
-                ? `${pnl >= 0 ? '止盈/平' : '止损/平'} ${pnl >= 0 ? '+' : ''}${pnl.toFixed(1)}`
-                : '平仓';
-            const text = isOpen ? (isLong ? '开多' : '开空') : closeText;
+                ? `${QuantI18n.t(pnl >= 0 ? '止盈/平' : '止损/平')} ${pnl >= 0 ? '+' : ''}${pnl.toFixed(1)}`
+                : QuantI18n.t('平仓');
+            const text = isOpen ? QuantI18n.t(isLong ? '开多' : '开空') : closeText;
 
             ctx.save();
             ctx.fillStyle = color;
@@ -2451,7 +2460,7 @@ class TradingMonitor {
                 const remMs = order.expiresAt ? Date.parse(order.expiresAt) - Date.now() : NaN;
                 const ttlBadge = Number.isFinite(remMs) && remMs > 0 ? ` · 剩${Math.max(1, Math.ceil(remMs / 60000))}m` : '';
                 const timeText = order.createdAt
-                    ? new Date(order.createdAt).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ttlBadge
+                    ? new Date(order.createdAt).toLocaleTimeString(document.documentElement.lang, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ttlBadge
                     : '--';
                 return `
                     <div class="${rowClass}" role="button" tabindex="0" data-open-order-id="${this.escapeHtml(order.id)}" data-open-order-symbol="${this.escapeHtml(sym)}" title="点击切换到 ${this.escapeHtml(sym)} K线并查看挂单价位线">
@@ -2747,7 +2756,7 @@ class TradingMonitor {
                 const pnlTxt = type === 'close' ? `<span class="${pnlClass} mono">${pnl>0?'+':''}${pnl.toFixed(2)}</span>` : '-';
                 return `
                     <tr data-trade-id="${this.escapeHtml(t.id)}" data-trade-symbol="${this.escapeHtml(t.symbol)}">
-                        <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(t.timestamp).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}<button type="button" class="cyber-btn trade-detail-toggle" aria-label="成交明细" aria-expanded="${String(t.id) === this._expandedTradeId}"></button></td>
+                        <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(t.timestamp).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}<button type="button" class="cyber-btn trade-detail-toggle" aria-label="成交明细" aria-expanded="${String(t.id) === this._expandedTradeId}"></button></td>
                         <td data-label="合约" style="color:#fff;">${this.escapeHtml(t.symbol || '-')}</td>
                         <td data-label="类型" style="font-size:0.75rem; color:${type==='open'?'var(--neon-blue)':'var(--neon-yellow)'}">${this.escapeHtml(type.toUpperCase() || '-')}</td>
                         <td data-label="方向"><span style="color:${side==='long'?'var(--neon-red)':'var(--neon-green)'}">${this.escapeHtml(side.toUpperCase() || '-')}</span></td>
@@ -2846,7 +2855,7 @@ class TradingMonitor {
                 const trigger = row.details?.trigger ? ` · ${this.escapeHtml(row.details.trigger)}` : '';
                 return `
                     <tr>
-                        <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(row.createdAt).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}</td>
+                        <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(row.createdAt).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}</td>
                         <td class="text-cyan" data-label="合约">${this.escapeHtml(row.symbol || '-')}</td>
                         <td class="mono" data-label="订单" title="${orderId}">${orderId}</td>
                         <td data-label="类型">${this.escapeHtml(row.type || '-')}${trigger}</td>
@@ -2889,7 +2898,7 @@ class TradingMonitor {
             statusEl.textContent = result.ok ? '通过' : `${issues.length}项异常`;
             statusEl.style.color = result.ok ? 'var(--neon-green)' : 'var(--neon-red)';
 
-            const checkedAt = result.checkedAt ? new Date(result.checkedAt).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}) : '--';
+            const checkedAt = result.checkedAt ? new Date(result.checkedAt).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}) : '--';
             if (result.ok) {
                 detailEl.textContent = `最近检查 ${checkedAt}，交易所持仓 ${result.exchangeOpenPositions || 0}，本地持仓 ${result.localOpenPositions || 0}`;
                 this.setPortfolioSummaryValue('portfolio-summary-check', checkedAt, 'ok');
@@ -4723,9 +4732,9 @@ class TradingMonitor {
             if (data?.success && priceEl) priceEl.textContent = `$${Number(data.lastPrice || 0).toFixed(2)}`;
         } catch {}
         const txt = document.getElementById('close-confirm-text');
-        QuantI18n.bind(txt, meta.profileText
+        QuantI18n.bind(txt, t => t(meta.profileText
             ? '确认：是否终止 {symbol}（{profile}） 的持仓？'
-            : '确认：是否终止 {symbol} 的持仓？', { symbol, profile: meta.profileText });
+            : '确认：是否终止 {symbol} 的持仓？', { symbol, profile: t(meta.profileText || '') }));
         const modal = document.getElementById('close-confirm-modal');
         if (modal) modal.classList.add('show');
     }
@@ -4828,7 +4837,7 @@ class TradingMonitor {
         percentage.textContent = `${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`;
         el.replaceChildren(amount, separator, percentage);
         el.style.color = usdt >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
-        const formatTime = value => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+        const formatTime = value => new Date(value).toLocaleString(document.documentElement.lang, { timeZone: 'Asia/Shanghai', hour12: false });
         if (change.referenceAt && change.observedAt) {
             el.title = `权益差：账户权益减去历史权益，含浮盈亏、手续费、资金费和资金转入转出。随滚动窗口变化，不等于平仓收益。\n基准：${formatTime(change.referenceAt)}（北京时间） / ${Number(change.referenceEquity).toFixed(2)} USDT\n账户快照：${formatTime(change.observedAt)}（北京时间）`;
         }
@@ -5818,7 +5827,7 @@ class TradingMonitor {
     setPaperButtonLoading(id, loading, loadingText = '处理中...') {
         const btn = document.getElementById(id);
         if (!btn) return;
-        if (!btn.dataset.defaultText) btn.dataset.defaultText = btn.textContent || '';
+        if (!btn.dataset.defaultText) btn.dataset.defaultText = QuantI18n.sourceText(btn) || '';
         btn.disabled = !!loading;
         btn.textContent = loading ? loadingText : btn.dataset.defaultText;
     }
@@ -6041,7 +6050,7 @@ class TradingMonitor {
             if (performanceData.success) this.tokenizedEquities.performance = performanceData.performance || null;
             this.tokenizedEquities.selectedSymbol = this.getTokenizedSelectedSymbol();
             this.renderTokenizedEquities();
-            const refreshText = `${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+            const refreshText = `${new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false })}`;
             if (deferRemote) {
                 this.setTxt('tokenized-last-refresh', `打开 ${refreshText} · 后台刷新中`);
                 void this.loadTokenizedEquityRemotePanels({ force: false, silent: true });
@@ -6097,7 +6106,7 @@ class TradingMonitor {
             await this.loadTokenizedQuotesPreview();
             this.renderTokenizedEquities();
             await this.loadTokenizedTrend(this.tokenizedEquities.selectedSymbol, { silent: true });
-            this.setTxt('tokenized-last-refresh', `刷新 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
+            this.setTxt('tokenized-last-refresh', `刷新 ${new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false })}`);
         } catch (error) {
             if (!silent) this.showToast('TOKENIZED', error.message || '代币化股票加载失败', 'error');
             this.renderTokenizedEquities();
@@ -6331,7 +6340,7 @@ class TradingMonitor {
         if (!value) return '--';
         const date = new Date(value);
         if (Number.isNaN(date.getTime())) return '--';
-        return date.toLocaleString('zh-CN', { hour12: false });
+        return date.toLocaleString(document.documentElement.lang, { hour12: false });
     }
 
     labelTokenizedContractSide(side) {
@@ -6555,7 +6564,7 @@ class TradingMonitor {
                 this.renderTokenizedStockContracts(cached.data);
                 this.setTxt(
                     'tokenized-contract-last-refresh',
-                    `正在刷新，显示 ${new Date(cached.savedAt).toLocaleTimeString('zh-CN', { hour12: false })} 快照`
+                    `正在刷新，显示 ${new Date(cached.savedAt).toLocaleTimeString(document.documentElement.lang, { hour12: false })} 快照`
                 );
             }
         }
@@ -6576,14 +6585,14 @@ class TradingMonitor {
             this.renderTokenizedStockContracts(statusData);
             void this.loadTokenizedContractConfig({ silent: true });
             void this.loadTokenizedContractMarketPanels({ silent: true, force });
-            this.setTxt('tokenized-contract-last-refresh', `刷新 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
+            this.setTxt('tokenized-contract-last-refresh', `刷新 ${new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false })}`);
         } catch (error) {
             // 刷新失败时保留最后一次成功快照，避免短暂网络抖动把整个页面清空。
             if (this.tokenizedStockContracts.status) {
                 this.renderTokenizedStockContracts(this.tokenizedStockContracts.status);
                 this.setTxt(
                     'tokenized-contract-last-refresh',
-                    `刷新失败，保留 ${new Date(this.tokenizedStockContracts.statusSnapshotAt || Date.now()).toLocaleTimeString('zh-CN', { hour12: false })} 快照`
+                    `刷新失败，保留 ${new Date(this.tokenizedStockContracts.statusSnapshotAt || Date.now()).toLocaleTimeString(document.documentElement.lang, { hour12: false })} 快照`
                 );
             } else {
                 this.renderTokenizedStockContracts(null);
@@ -6703,7 +6712,7 @@ class TradingMonitor {
                 confirmText: '确认全平',
                 tone: 'danger'
             })
-            : window.confirm('确认全平该美股代币合约持仓？');
+            : window.confirm(QuantI18n.message('确认全平该美股代币合约持仓？'));
         if (!confirmed) return;
         try {
             const res = await fetch(`/api/tokenized-stock-contracts/positions/${encodeURIComponent(positionId)}/close`, {
@@ -7065,7 +7074,7 @@ class TradingMonitor {
         this.setTxt('tokenized-contract-ask', this.formatTokenizedContractPrice(summary.bestAsk));
         this.setTxt('tokenized-contract-spread', Number.isFinite(Number(summary.spreadBps)) ? `${Number(summary.spreadBps).toFixed(1)} bps` : '--');
         this.setTxt('tokenized-contract-depth', Number(summary.depthUsdt) > 0 ? this.formatPaperMoney(summary.depthUsdt) : '--');
-        this.setTxt('tokenized-contract-market-refresh', data ? new Date().toLocaleTimeString('zh-CN', { hour12: false }) : '--');
+        this.setTxt('tokenized-contract-market-refresh', data ? new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false }) : '--');
         if (summary.mid) this.setTxt('tokenized-contract-last-price', this.formatTokenizedContractPrice(summary.mid));
     }
 
@@ -7103,7 +7112,7 @@ class TradingMonitor {
                 tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
             },
             localization: {
-                locale: 'zh-CN',
+                locale: document.documentElement.lang,
                 timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
             },
             crosshair: {
@@ -7408,7 +7417,7 @@ class TradingMonitor {
         const button = event.target?.closest?.('[data-tokenized-suggestion-action]');
         if (!button || button.dataset.tokenizedSuggestionAction !== 'apply') return;
         if (!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
-        const confirmText = window.prompt('输入 PAPER_ONLY 确认影子执行');
+        const confirmText = window.prompt(QuantI18n.message('输入 PAPER_ONLY 确认影子执行'));
         if (confirmText !== 'PAPER_ONLY') {
             this.showToast('TOKENIZED', '已取消影子执行', 'error');
             return;
@@ -7423,7 +7432,7 @@ class TradingMonitor {
             confirmText
         };
         button.disabled = true;
-        const originalText = button.textContent;
+        const originalText = QuantI18n.sourceText(button);
         button.textContent = '执行中';
         try {
             const res = await fetch('/api/tokenized-equities/paper/apply-suggestion', {
@@ -7740,7 +7749,7 @@ class TradingMonitor {
             this.setTxt('paper-positions', String((state.positions || []).length));
             this.setTxt('paper-closed-loop-scope', state.closedLoopScope || '最终执行候选');
             this.setTxt('paper-current-equity-readonly', state.equity == null ? '待更新' : this.formatPaperMoney(equity));
-            this.setTxt('paper-last-refresh', `刷新 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
+            this.setTxt('paper-last-refresh', `刷新 ${new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false })}`);
             const statusKpi = document.getElementById('paper-enabled')?.closest('.paper-kpi');
             statusKpi?.classList.toggle('is-enabled', !!state.enabled || standalone);
             statusKpi?.classList.toggle('is-disabled', !state.enabled && !standalone);
@@ -8074,7 +8083,7 @@ class TradingMonitor {
             if (tbody) tbody.innerHTML = rows || '<tr><td colspan="8" style="text-align:center;">暂无数据</td></tr>';
             await this.loadTradeActionArbiterStatus(token);
             await this.loadScannerReviewSuggestions(token);
-            if (last) last.textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+            if (last) last.textContent = new Date().toLocaleTimeString(document.documentElement.lang, { hour12: false });
             const btn = document.getElementById('perf-refresh');
             if (btn) btn.onclick = () => this.loadScannerPerf();
         } catch (e) {
@@ -8151,7 +8160,7 @@ class TradingMonitor {
                 suppressed: '压制',
             })[decision] || decision || '-';
             tbody.innerHTML = rows.length ? rows.map((row) => {
-                const time = row.createdAt ? new Date(row.createdAt).toLocaleTimeString('zh-CN', { hour12: false }) : '-';
+                const time = row.createdAt ? new Date(row.createdAt).toLocaleTimeString(document.documentElement.lang, { hour12: false }) : '-';
                 return `<tr>
                     <td>${this.escapeHtml(time)}</td>
                     <td>${this.escapeHtml(row.symbol || '-')}</td>
@@ -8196,7 +8205,7 @@ class TradingMonitor {
                 const scheduler = data.scheduler || {};
                 const last = scheduler.lastResult;
                 const scheduledText = scheduler.scheduled ? '定时已启用' : '定时未启用';
-                const lastText = last?.createdAt ? `，最近${last.status || '--'} ${new Date(last.createdAt).toLocaleString('zh-CN', { hour12: false })}` : '';
+                const lastText = last?.createdAt ? `，最近${last.status || '--'} ${new Date(last.createdAt).toLocaleString(document.documentElement.lang, { hour12: false })}` : '';
                 summaryEl.textContent = `${scheduledText}${scheduler.running ? '，运行中' : ''}${lastText}`;
             }
         } catch (error) {
@@ -8297,7 +8306,7 @@ class TradingMonitor {
                     confirmText: '确认应用',
                     tone: 'warning'
                 })
-                : window.confirm('确认应用这条参数建议？应用前会检查当前值是否变化。');
+                : window.confirm(QuantI18n.message('确认应用这条参数建议？应用前会检查当前值是否变化。'));
             if (!ok) return;
         }
         const body = action === 'reject' ? { reason: '前端人工拒绝' } : {};
@@ -8845,8 +8854,8 @@ class TradingMonitor {
         const latest = data.latest || null;
         const scheduler = data.scheduler || {};
         const lastRun = data.lastRun || {};
-        const localTime = value => value ? new Date(value).toLocaleString('zh-CN') : '暂无';
-        const shortTime = value => value ? new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '暂无';
+        const localTime = value => value ? new Date(value).toLocaleString(document.documentElement.lang) : '暂无';
+        const shortTime = value => value ? new Date(value).toLocaleString(document.documentElement.lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '暂无';
         const labels = { success: '正常', not_modified: '无更新', skipped: '跳过', failed: '失败' };
         const reasons = { partial_feed_failure: '部分来源失败', no_recent_items: '没有近期新闻', not_modified: '新闻源没有更新', not_modified_partial: '可用来源无更新，部分来源失败' };
         const eligibility = latest ? (data.eligible ? '快照校验通过' : '快照已过期') : '暂无快照';
@@ -8979,8 +8988,8 @@ class TradingMonitor {
             span.textContent = String(text);
             return span;
         };
-        const localTime = value => value ? new Date(value).toLocaleString('zh-CN') : '暂无';
-        const shortTime = value => value ? new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '暂无';
+        const localTime = value => value ? new Date(value).toLocaleString(document.documentElement.lang) : '暂无';
+        const shortTime = value => value ? new Date(value).toLocaleString(document.documentElement.lang, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '暂无';
         const modeLabels = { off: '关闭', shadow: '影子模式', enforce: '强制模式' };
         const modeEl = document.getElementById('news-calendar-mode-status');
         if (modeEl) {
@@ -9148,7 +9157,7 @@ class TradingMonitor {
             if (data.calendar) this.renderMacroCalendarStatus(data.calendar);
             if (data.scheduler) {
                 const nextEl = document.getElementById('news-insight-scheduler-status');
-                const localTime = value => value ? new Date(value).toLocaleString('zh-CN') : '暂无';
+                const localTime = value => value ? new Date(value).toLocaleString(document.documentElement.lang) : '暂无';
                 if (nextEl) {
                     const reason = data.scheduler.nextRunReason && data.scheduler.nextRunReason !== 'scheduled' ? ` (${data.scheduler.nextRunReason})` : '';
                     nextEl.textContent = data.scheduler.running ? '运行中' : (data.scheduler.scheduled ? `下次 ${localTime(data.scheduler.nextRunAt)}${reason}` : '未调度');
@@ -9839,7 +9848,7 @@ class TradingMonitor {
             this.showToast('CONFIG', `${label}没有可保存字段`, 'error');
             return false;
         }
-        const originalText = button?.textContent;
+        const originalText = QuantI18n.sourceText(button);
         let saved = false;
         this.setConfigSaveStatus(scopeId, 'saving', '保存中...');
         if (button) {
@@ -9910,7 +9919,7 @@ class TradingMonitor {
             }
         }
         const updates = this.collectDynamicPositionConfigFromForm();
-        const originalText = button?.textContent;
+        const originalText = QuantI18n.sourceText(button);
         let saved = false;
         this.setConfigSaveStatus(scopeId, 'saving', '保存中...');
         if (button) {
@@ -10055,7 +10064,7 @@ class TradingMonitor {
         if (!token) { this.showToast('ERROR', '请先登录', 'error'); return; }
         const button = document.getElementById('llm-config-test-btn');
         const status = document.getElementById('llm-config-test-status');
-        const originalText = button?.textContent;
+        const originalText = QuantI18n.sourceText(button);
         const setStatus = (state, text, title = '') => {
             if (!status) return;
             status.classList.remove('is-dirty', 'is-saving', 'is-saved', 'is-error');

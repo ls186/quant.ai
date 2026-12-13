@@ -1,8 +1,8 @@
 (() => {
  const root=document.getElementById('quant-holdings-root'); if(!root)return;
  const make=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n;};
- const time=v=>v?new Date(v).toLocaleString('zh-CN',{hour12:false}):'未知';
- const num=v=>typeof v==='number'&&Number.isFinite(v)?v.toLocaleString('zh-CN',{maximumFractionDigits:6}):'未知';
+ const time=v=>v?new Date(v).toLocaleString(document.documentElement.lang,{hour12:false}):'未知';
+ const num=v=>typeof v==='number'&&Number.isFinite(v)?v.toLocaleString(document.documentElement.lang,{maximumFractionDigits:6}):'未知';
  const duration=v=>typeof v==='number'?`${num(v/60000)} 分钟`:'未知';
  const labels={stop_loss:'止损',trailing_stop:'移动止盈',partial_profit:'分批止盈',strategy_stop:'策略止损',risk_stop:'硬风险止损',soft_stop:'软止损',take_profit:'止盈',max_holding:'持仓到期',native_protection:'原生保护',external_close:'外部退出',account_exit:'账户退出',manual:'手工退出',rollback:'成交回滚',structure_exit:'结构退出',dynamic_reduce:'动态减仓',unknown:'未知原因'};
  const title=make('h3','持仓与退出诊断');

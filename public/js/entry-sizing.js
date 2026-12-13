@@ -2,7 +2,7 @@
   const el = key => document.getElementById(`entry-sizing-${key}`);
   if (!el('panel') && !el('records')) return;
   const money = value => Number.isFinite(value) ? value.toFixed(2) : '未知';
-  const price = value => Number.isFinite(value) ? value.toLocaleString('zh-CN',{maximumSignificantDigits:10,useGrouping:false}) : '未知';
+  const price = value => Number.isFinite(value) ? value.toLocaleString(document.documentElement.lang,{maximumSignificantDigits:10,useGrouping:false}) : '未知';
   const PAGE_SIZE = 20;
   let loaded = false, busy = false, visibleLimit = PAGE_SIZE;
   let allRecords = [];
@@ -61,7 +61,7 @@
       box.append(summary(
         `${record.symbol} · ${routeLabel(record.route)} · ${filled ? '成交' : '计划'}保证金 ${money(s.margin)} U`,
         statusLabel(record.status),
-        record.updatedAt ? new Date(record.updatedAt).toLocaleString('zh-CN') : '时间未知',
+        record.updatedAt ? new Date(record.updatedAt).toLocaleString(document.documentElement.lang) : '时间未知',
       ));
       box.append(metrics([
         [filled ? '实际成交保证金' : '最终计划保证金', `${money(s.margin)} U`],

@@ -2,20 +2,22 @@
 (() => {
     'use strict';
     const storageKey = 'quant.ui.locale';
-    const english = window.QuantEnglish;
+    const english = window.QuantModuleLocale && window.QuantEnglish;
     let locale = 'zh-CN';
     try {
         if (english && localStorage.getItem(storageKey) === 'en-US') locale = 'en-US';
     } catch { /* Storage is optional, including in private browsing. */ }
 
     function t(source, values) {
-        const text = locale === 'en-US' && Object.hasOwn(english, source) ? english[source] : source;
+        const text = locale !== 'en-US' ? source
+            : Object.hasOwn(english, source) ? english[source] : modules.message(source);
         if (!values) return text;
         return text.replace(/\{(\w+)\}/g, (match, key) => Object.hasOwn(values, key) ? String(values[key]) : match);
     }
 
     // Keep bindings on the original elements. Removed rows can be garbage collected.
     const bindings = new WeakMap();
+    const boundSources = new WeakMap();
     function updateText(element, format) {
         const text = format(t);
         if (element.textContent !== text) element.textContent = text;
@@ -26,6 +28,8 @@
         if (!element) return;
         const format = typeof source === 'function' ? source : () => t(source, values);
         bindings.set(element, format);
+        if (typeof source === 'string' && !values) boundSources.set(element, source);
+        else boundSources.delete(element);
         element.setAttribute('data-i18n', '');
         updateText(element, format);
     }
@@ -46,6 +50,7 @@
         }
     }
 
+    const modules = window.QuantModuleLocale;
     function render() {
         document.documentElement.lang = locale;
         apply(document);
@@ -54,6 +59,8 @@
             picker.hidden = !english;
         }
         window.QuantUI?.SyncHealth?.render();
+        modules?.render();
+        document.dispatchEvent(new CustomEvent('quant:locale', { detail: locale }));
     }
 
     for (const picker of document.querySelectorAll('[data-language-picker]')) {
@@ -63,7 +70,13 @@
             render();
         });
     }
-    window.QuantI18n = { t, bind, apply };
+    window.QuantI18n = {
+        t, bind, apply,
+        boundSource: element => boundSources.get(element),
+        message: modules?.message || (text => text),
+        sourceText: modules?.sourceText || (node => node?.textContent || ''),
+        sourceAttr: modules?.source || ((el, name) => el.getAttribute(name)),
+    };
     document.addEventListener('DOMContentLoaded', () => apply(document));
     render();
 })();
