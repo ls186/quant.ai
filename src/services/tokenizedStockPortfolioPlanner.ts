@@ -31,10 +31,14 @@ import {
 import {
 	type ExecutionClient,
 	type TokenizedStockContractSide,
+	cancelTokenizedStockRestingOrder,
 	executeTokenizedStockContractClose,
 	executeTokenizedStockContractOpen,
 	getTokenizedStockContractState,
+	listTokenizedStockRestingOrders,
+	placeTokenizedStockRestingOrder,
 	syncTokenizedStockPositionProtections,
+	syncTokenizedStockRestingOrders,
 } from "./tokenizedStockContractTradingService";
 import {
 	type TokenizedStockUniverseResult,
@@ -153,6 +157,29 @@ export interface UsEquityCandidateMetric {
 	} | null;
 }
 
+export interface UsEquityRestingOrderReview {
+	id: string;
+	orderId: string | null;
+	symbol: string;
+	contract: string;
+	side: TokenizedStockContractSide;
+	limitPrice: number;
+	currentPrice: number | null;
+	distancePct: number | null;
+	quantity: number;
+	leverage: number;
+	marginUsdt: number;
+	stopLoss: number;
+	takeProfit: number | null;
+	invalidationPrice: number;
+	runawayPrice: number;
+	strategy: string | null;
+	expiresAt: string;
+	remainingMinutes: number;
+	executionMode: string;
+	status: string;
+}
+
 export interface UsEquityPortfolioSnapshot {
 	cycleId: string;
 	asOf: number;
@@ -171,13 +198,19 @@ export interface UsEquityPortfolioSnapshot {
 		usedMarginUsdt: number;
 		remainingMarginUsdt: number;
 		openCount: number;
+		restingCount: number;
 		maxConcurrentPositions: number;
 		maxSectorPositions: number;
 		maxLeverage: number;
 		riskPercent: number;
+		restingLimitEnabled: boolean;
+		restingMaxConcurrent: number;
+		restingMaxTtlMinutes: number;
+		restingMaxDistancePct: number;
 		availableCashUsdt: number | null;
 	};
 	holdings: UsEquityHoldingReview[];
+	restingOrders: UsEquityRestingOrderReview[];
 	candidates: UsEquityCandidateMetric[];
 	activeWaitTarget?: UsEquityWaitTarget | null;
 	excluded: Array<{ symbol: string; reason: string }>;
@@ -189,8 +222,18 @@ export interface UsEquityPlanSelect {
 	side: TokenizedStockContractSide;
 	confidence: number;
 	strategy?: string;
+	execution?: "market" | "limit";
+	limitPrice?: number;
+	ttlMinutes?: number;
+	invalidationPrice?: number;
 	thesis: string;
 	invalidation: string;
+}
+
+export interface UsEquityPlanOrderReview {
+	orderId: string;
+	action: "keep" | "cancel";
+	reason: string;
 }
 
 export interface UsEquityPlanExit {
@@ -204,6 +247,7 @@ export interface UsEquityPortfolioPlan {
 	mode: "hold" | "enter" | "manage" | "wait";
 	select?: UsEquityPlanSelect;
 	waitTarget?: UsEquityWaitTarget;
+	orderReviews?: UsEquityPlanOrderReview[];
 	exits: UsEquityPlanExit[];
 	rationale: string;
 	waitFor: string;
@@ -216,7 +260,7 @@ export interface UsEquityAdjudicatedPlan {
 }
 
 export interface UsEquityCycleActionReceipt {
-	type: "open" | "close" | "protection";
+	type: "open" | "close" | "place_limit" | "cancel_limit" | "protection";
 	symbol: string;
 	positionId?: string;
 	side?: TokenizedStockContractSide;
@@ -250,6 +294,10 @@ const rawPlanSchema = z.object({
 			symbol: z.string().min(1),
 			side: z.enum(["long", "short"]),
 			confidence: z.number().min(0).max(1),
+			execution: z.enum(["market", "limit"]).optional().default("market"),
+			limitPrice: z.number().positive().optional(),
+			ttlMinutes: z.number().min(10).max(720).optional(),
+			invalidationPrice: z.number().positive().optional(),
 			thesis: z.string().optional().default(""),
 			invalidation: z.string().optional().default(""),
 		})
@@ -263,6 +311,16 @@ const rawPlanSchema = z.object({
 			reason: z.string().optional().default(""),
 		})
 		.optional(),
+	orderReviews: z
+		.array(
+			z.object({
+				orderId: z.string().min(1),
+				action: z.enum(["keep", "cancel"]).default("keep"),
+				reason: z.string().optional().default(""),
+			}),
+		)
+		.optional()
+		.default([]),
 	exits: z
 		.array(
 			z.object({
@@ -535,6 +593,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const universe =
 		options.universe || (await getTokenizedStockContractUniverse({ client }));
 	const state = await getTokenizedStockContractState({ tradesLimit: 20, refreshMarket: false });
+	const activeRestingRaw = await listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []);
 	const contexts = await getLatestTokenizedStockContextBySymbols(
 		settings.watchlist.map((w) => w.symbol),
 	).catch(() => ({} as Record<string, TokenizedStockContextSnapshot>));
@@ -607,10 +666,50 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		});
 	}
 
+	const restingOrders: UsEquityRestingOrderReview[] = [];
+	for (const ro of activeRestingRaw) {
+		usedMarginUsdt += ro.marginUsdt;
+		const ticker = await client.getFuturesTicker(ro.contract).catch(() => null);
+		const currentPrice = optNum(ticker?.last ?? ticker?.markPrice ?? ticker?.price);
+		const distancePct =
+			currentPrice && currentPrice > 0
+				? Number((Math.abs(currentPrice - ro.limitPrice) / currentPrice * 100).toFixed(2))
+				: null;
+		const expMs = Date.parse(ro.expiresAt);
+		const remainingMinutes = Number.isFinite(expMs) ? Math.max(0, Math.round((expMs - nowMs) / 60_000)) : 0;
+		restingOrders.push({
+			id: ro.id,
+			orderId: ro.orderId,
+			symbol: ro.symbol,
+			contract: ro.contract,
+			side: ro.side,
+			limitPrice: ro.limitPrice,
+			currentPrice,
+			distancePct,
+			quantity: ro.quantity,
+			leverage: ro.leverage,
+			marginUsdt: ro.marginUsdt,
+			stopLoss: ro.stopLoss,
+			takeProfit: ro.takeProfit,
+			invalidationPrice: ro.invalidationPrice,
+			runawayPrice: ro.runawayPrice,
+			strategy: ro.strategy,
+			expiresAt: ro.expiresAt,
+			remainingMinutes,
+			executionMode: ro.executionMode,
+			status: ro.status,
+		});
+	}
+
 	const heldContracts = new Set(holdings.map((h) => h.contract));
+	const restingContracts = new Set(restingOrders.map((r) => r.contract));
 	const openSectorCounts = new Map<string, number>();
 	for (const h of holdings) {
 		const sec = getUsEquitySector(h.symbol);
+		openSectorCounts.set(sec.id, (openSectorCounts.get(sec.id) || 0) + 1);
+	}
+	for (const r of restingOrders) {
+		const sec = getUsEquitySector(r.symbol);
 		openSectorCounts.set(sec.id, (openSectorCounts.get(sec.id) || 0) + 1);
 	}
 	const remainingTotalMargin = Math.max(0, settings.budgetUsdt * settings.maxTotalMarginPct - usedMarginUsdt);
@@ -772,7 +871,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			else if (session.session === "overnight" && !settings.allowOvernightEntries) budgetReason = "overnight_entries_disabled";
 			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) budgetReason = "pre_weekend_guard";
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
-			else if (holdings.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
+			else if (restingContracts.has(item.contract)) budgetReason = "already_resting";
+			else if (holdings.length + restingOrders.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
 			else if ((openSectorCounts.get(sector.id) || 0) >= settings.maxSectorPositions) budgetReason = "sector_limit_exceeded";
 			else if (ctx?.overallBias === "no_new_position") budgetReason = "context_no_new_position";
 			else if (ctx?.eventRiskLevel === "high") budgetReason = "context_event_risk_high";
@@ -883,13 +983,19 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			usedMarginUsdt: Number(usedMarginUsdt.toFixed(4)),
 			remainingMarginUsdt: Number(remainingTotalMargin.toFixed(4)),
 			openCount: holdings.length,
+			restingCount: restingOrders.length,
 			maxConcurrentPositions: settings.maxConcurrentPositions,
 			maxSectorPositions: settings.maxSectorPositions,
 			maxLeverage: settings.maxLeverage,
 			riskPercent: settings.riskPercent,
+			restingLimitEnabled: settings.restingLimitEnabled,
+			restingMaxConcurrent: settings.restingMaxConcurrent,
+			restingMaxTtlMinutes: settings.restingMaxTtlMinutes,
+			restingMaxDistancePct: settings.restingMaxDistancePct,
 			availableCashUsdt,
 		},
 		holdings,
+		restingOrders,
 		candidates,
 		activeWaitTarget,
 		excluded,
@@ -917,19 +1023,50 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 	}
 	const best = eligible[0];
 	if (best.quantSignal) {
+		const canRest =
+			snapshot.account.restingLimitEnabled &&
+			snapshot.account.restingCount < snapshot.account.restingMaxConcurrent;
+		const suggested = best.quantSignal.suggestedLimitPrice;
+		const useLimit =
+			canRest &&
+			best.quantSignal.strategy === "midterm_4h_trend" &&
+			typeof suggested === "number" &&
+			suggested > 0 &&
+			((best.side === "long" &&
+				suggested < best.ask &&
+				suggested > best.stopLoss &&
+				((best.bid - suggested) / best.bid) * 100 >= 0.08 &&
+				((best.bid - suggested) / best.bid) * 100 <= Math.max(snapshot.account.restingMaxDistancePct, 4.5)) ||
+				(best.side === "short" &&
+					suggested > best.bid &&
+					suggested < best.stopLoss &&
+					((suggested - best.ask) / best.ask) * 100 >= 0.08 &&
+					((suggested - best.ask) / best.ask) * 100 <= Math.max(snapshot.account.restingMaxDistancePct, 4.5)));
 		return {
 			mode: "enter",
 			select: {
 				symbol: best.symbol,
 				side: best.side,
 				strategy: best.quantSignal.strategy,
+				execution: useLimit ? "limit" : "market",
+				...(useLimit
+					? {
+							limitPrice: suggested,
+							ttlMinutes: Math.max(snapshot.account.restingMaxTtlMinutes, 240),
+							invalidationPrice: best.stopLoss,
+						}
+					: {}),
 				confidence: Math.min(0.88, Math.max(snapshot.sessionRisk.minConfidence, best.quantSignal.score / 100)),
 				thesis: `${best.quantSignal.strategy}: ${best.quantSignal.reason}`,
 				invalidation: `触及止损位 ${best.stopLoss}`,
 			},
 			exits: [],
-			rationale: `量化策略 ${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，盈亏比 ${best.quantSignal.rewardRisk}R，止损 ${best.stopLoss}。`,
-			waitFor: "跟踪币安原生止损、移动保本与目标止盈。",
+			rationale: useLimit
+				? `4H 波段策略命中 ${best.symbol} (${best.side})，挂出 Post-Only(GTX) 回踩单 @ ${suggested}（止损 ${best.stopLoss}）。`
+				: `量化策略 ${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，盈亏比 ${best.quantSignal.rewardRisk}R，止损 ${best.stopLoss}。`,
+			waitFor: useLimit
+				? "等待被动限价单回踩成交（成交后自动安装原生止损）或失效撤单。"
+				: "跟踪币安原生止损、移动保本与目标止盈。",
 		};
 	}
 	if (snapshot.decisionMode === "quant_only") {
@@ -992,11 +1129,25 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 			holdingHours: h.holdingHours,
 			maxHoldingHours: h.maxHoldingHours,
 		})),
+		restingOrders: snapshot.restingOrders.map((r) => ({
+			orderId: r.id,
+			symbol: r.symbol,
+			side: r.side,
+			limitPrice: r.limitPrice,
+			currentPrice: r.currentPrice,
+			distancePct: r.distancePct,
+			stopLoss: r.stopLoss,
+			takeProfit: r.takeProfit,
+			remainingMinutes: r.remainingMinutes,
+			strategy: r.strategy,
+		})),
 		candidates: snapshot.candidates.slice(0, 12).map((c) => ({
 			symbol: c.symbol,
 			sector: c.sector.label,
 			side: c.side,
 			price: c.price,
+			bid: c.bid,
+			ask: c.ask,
 			indexPrice: c.indexPrice,
 			indexDeviationBps: c.indexDeviationBps,
 			spreadBps: c.spreadBps,
@@ -1011,6 +1162,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 			quantSignal: c.quantSignal
 				? {
 						strategy: c.quantSignal.strategy,
+						suggestedLimitPrice: c.quantSignal.suggestedLimitPrice ?? null,
 						score: c.quantSignal.score,
 						rewardRisk: c.quantSignal.rewardRisk,
 						edgeBps: c.quantSignal.edgeBps,
@@ -1031,24 +1183,37 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 
 硬规则：
 1. 参考基准是美股 SPYUSDT 与 QQQUSDT，不参考加密货币大盘。
-2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开 1 个标的；优先审查 quantSignal 非空或 recheckTriggered=true 的标的。
-3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估是否入场（select）、设定回调等待区间（mode="wait"+waitTarget）或退出已有持仓（exits）。
-4. confidence 必须在 0~1 之间，且开仓时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
+2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开/新挂 1 个标的；优先审查 quantSignal 非空或 recheckTriggered=true 的标的。
+3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
+   - 立即市价入场（select, execution="market"）
+   - 若 account.restingLimitEnabled=true 且希望挂被动限价回踩单享受 Maker 低费率（不追高），可设 select.execution="limit" 并提供严格被动的 limitPrice（做多必须 < ask 且 > stopLoss，做空必须 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%）和可选 ttlMinutes（10~${snapshot.account.restingMaxTtlMinutes}）
+   - 若 restingOrders 非空且结构已破坏，可在 orderReviews 中输出 { "orderId": "...", "action": "cancel", "reason": "..." } 主动撤单
+   - 设定回调等待区间（mode="wait"+waitTarget）或退出已有持仓（exits）。
+4. confidence 必须在 0~1 之间，且开仓/挂单时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
 5. 若 blocks 非空或 allowNewEntries=false，严禁输出 select。
-6. 若认为结构不错但当前价格略高/点差偏宽，可返回 mode="wait" 并提供 waitTarget（{ symbol, side, targetLow, targetHigh, reason }）供下轮触发复评；否则返回 mode="hold"。
+6. 若认为结构不错但不适合立刻挂单，可返回 mode="wait" 并提供 waitTarget；否则返回 mode="hold"。
 7. rationale 不超过 140 字，waitFor 不超过 100 字，使用简洁中文。
 
 输出 JSON 模板：
 {
   "mode": "hold",
+  "orderReviews": [],
   "exits": [],
   "rationale": "简洁中文理由",
   "waitFor": "下一轮重点观察的条件"
 }
-入场示例：
+市价入场示例：
 {
   "mode": "enter",
-  "select": { "symbol": "NVDAUSDT", "side": "long", "confidence": 0.78, "thesis": "...", "invalidation": "..." },
+  "select": { "symbol": "NVDAUSDT", "side": "long", "execution": "market", "confidence": 0.78, "thesis": "...", "invalidation": "..." },
+  "exits": [],
+  "rationale": "...",
+  "waitFor": "..."
+}
+被动限价挂单(GTX)示例：
+{
+  "mode": "enter",
+  "select": { "symbol": "NVDAUSDT", "side": "long", "execution": "limit", "limitPrice": 124.8, "ttlMinutes": 90, "confidence": 0.80, "thesis": "回踩1H均线挂Maker单", "invalidation": "跌破止损" },
   "exits": [],
   "rationale": "...",
   "waitFor": "..."
@@ -1077,6 +1242,9 @@ function stripEmptyFields(raw: unknown): Record<string, unknown> {
 	}
 	if (obj.exits === null) {
 		obj.exits = [];
+	}
+	if (obj.orderReviews === null) {
+		obj.orderReviews = [];
 	}
 	return obj;
 }
@@ -1127,6 +1295,20 @@ export function adjudicateUsEquityPlan(
 
 	const data = parsed.data;
 	const holdingsById = new Map(snapshot.holdings.map((h) => [h.positionId, h]));
+	const restingById = new Map((snapshot.restingOrders || []).map((r) => [r.id, r]));
+	const validOrderReviews: UsEquityPlanOrderReview[] = [];
+	for (const rev of data.orderReviews || []) {
+		if (!restingById.has(rev.orderId)) {
+			rejectedReasons.push(`unknown_resting_order:${rev.orderId}`);
+			continue;
+		}
+		validOrderReviews.push({
+			orderId: rev.orderId,
+			action: rev.action,
+			reason: clipText(rev.reason || "模型审查美股挂单", 120),
+		});
+	}
+
 	const validExits: UsEquityPlanExit[] = [];
 	for (const ex of data.exits) {
 		if (!holdingsById.has(ex.positionId)) {
@@ -1141,10 +1323,14 @@ export function adjudicateUsEquityPlan(
 		});
 	}
 
+	const cancelledRestingCount = validOrderReviews.filter((r) => r.action === "cancel").length;
+	const closedHoldingCount = validExits.filter((e) => e.action === "close").length;
+
 	let validSelect: UsEquityPlanSelect | undefined;
 	if (data.select) {
 		const sym = data.select.symbol.trim().toUpperCase().replace("_USDT", "USDT");
 		const candidate = snapshot.candidates.find((c) => c.symbol === sym);
+		const wantsLimit = data.select.execution === "limit";
 		if (snapshot.blocks.length > 0) {
 			rejectedReasons.push(`blocked:${snapshot.blocks.join(",")}`);
 		} else if (!snapshot.sessionRisk.allowNewEntries) {
@@ -1160,15 +1346,60 @@ export function adjudicateUsEquityPlan(
 				`confidence_below_threshold:${data.select.confidence.toFixed(2)}<${snapshot.sessionRisk.minConfidence.toFixed(2)}`,
 			);
 		} else if (
-			snapshot.account.openCount - validExits.filter((e) => e.action === "close").length >=
+			snapshot.account.openCount + (snapshot.account.restingCount || 0) - closedHoldingCount - cancelledRestingCount >=
 			snapshot.account.maxConcurrentPositions
 		) {
 			rejectedReasons.push("max_concurrent_positions");
+		} else if (wantsLimit) {
+			const lim = Number(data.select.limitPrice || 0);
+			const maxDist =
+				candidate.quantSignal?.strategy === "midterm_4h_trend"
+					? Math.max(snapshot.account.restingMaxDistancePct || 3.0, 4.5)
+					: snapshot.account.restingMaxDistancePct || 3.0;
+			const distPct =
+				candidate.side === "long"
+					? ((candidate.bid - lim) / candidate.bid) * 100
+					: ((lim - candidate.ask) / candidate.ask) * 100;
+			if (!snapshot.account.restingLimitEnabled) {
+				rejectedReasons.push("resting_limit_disabled");
+			} else if ((snapshot.account.restingCount || 0) - cancelledRestingCount >= (snapshot.account.restingMaxConcurrent || 2)) {
+				rejectedReasons.push("max_concurrent_resting_orders");
+			} else if (
+				!(lim > 0) ||
+				(candidate.side === "long" && (lim >= candidate.ask || lim <= candidate.stopLoss)) ||
+				(candidate.side === "short" && (lim <= candidate.bid || lim >= candidate.stopLoss))
+			) {
+				rejectedReasons.push("invalid_passive_limit_price");
+			} else if (distPct > maxDist) {
+				rejectedReasons.push("limit_too_far");
+			} else {
+				validSelect = {
+					symbol: candidate.symbol,
+					side: candidate.side,
+					strategy: candidate.quantSignal?.strategy,
+					execution: "limit",
+					limitPrice: Number(lim.toFixed(4)),
+					ttlMinutes: data.select.ttlMinutes
+						? Math.max(10, Math.min(720, Math.round(data.select.ttlMinutes)))
+						: snapshot.account.restingMaxTtlMinutes || 120,
+					invalidationPrice:
+						data.select.invalidationPrice && data.select.invalidationPrice > 0
+							? Number(data.select.invalidationPrice.toFixed(4))
+							: candidate.stopLoss,
+					confidence: Number(data.select.confidence.toFixed(3)),
+					thesis: clipText(data.select.thesis || `${candidate.symbol} 限价回踩挂单`, 140),
+					invalidation: clipText(
+						data.select.invalidation || `触及止损价 ${candidate.stopLoss}`,
+						100,
+					),
+				};
+			}
 		} else {
 			validSelect = {
 				symbol: candidate.symbol,
 				side: candidate.side,
 				strategy: candidate.quantSignal?.strategy,
+				execution: "market",
 				confidence: Number(data.select.confidence.toFixed(3)),
 				thesis: clipText(data.select.thesis || `${candidate.symbol} 趋势入场`, 140),
 				invalidation: clipText(
@@ -1197,7 +1428,7 @@ export function adjudicateUsEquityPlan(
 
 	const finalMode: UsEquityPortfolioPlan["mode"] = validSelect
 		? "enter"
-		: validExits.length > 0
+		: validExits.length > 0 || cancelledRestingCount > 0
 			? "manage"
 			: validWaitTarget
 				? "wait"
@@ -1208,6 +1439,7 @@ export function adjudicateUsEquityPlan(
 			mode: finalMode,
 			...(validSelect ? { select: validSelect } : {}),
 			...(validWaitTarget ? { waitTarget: validWaitTarget } : {}),
+			...(validOrderReviews.length ? { orderReviews: validOrderReviews } : {}),
 			exits: validExits,
 			rationale: clipText(
 				data.rationale ||
@@ -1240,7 +1472,21 @@ export async function runUsEquityPortfolioCycle(options: {
 	const actions: UsEquityCycleActionReceipt[] = [];
 	const settings = await getTokenizedStockContractSettings();
 
-	// First run deterministic exit/protection check on open positions
+	// First sync resting limit orders and run deterministic exit/protection check on open positions
+	const restingSync = await syncTokenizedStockRestingOrders({
+		client: options.client as ExecutionClient | undefined,
+		nowMs,
+	}).catch(() => ({ checked: 0, settled: 0, cancelled: 0, actions: [] }));
+	for (const ra of restingSync.actions) {
+		actions.push({
+			type: ra.action === "filled" || ra.action === "partially_filled" ? "open" : "cancel_limit",
+			symbol: ra.symbol,
+			orderId: ra.id,
+			success: ra.action !== "error",
+			message: ra.detail,
+		});
+	}
+
 	const protectionActions = await syncTokenizedStockPositionProtections({
 		client: options.client as ExecutionClient | undefined,
 		nowMs,
@@ -1266,8 +1512,8 @@ export async function runUsEquityPortfolioCycle(options: {
 	let usage: Record<string, unknown> | null = null;
 	let proposal: UsEquityAdjudicatedPlan;
 
-	// If hard-blocked AND no holdings to manage, skip paid LLM call cleanly
-	if (snapshot.blocks.length > 0 && snapshot.holdings.length === 0) {
+	// If hard-blocked AND no holdings/resting orders to manage, skip paid LLM call cleanly
+	if (snapshot.blocks.length > 0 && snapshot.holdings.length === 0 && snapshot.restingOrders.length === 0) {
 		proposal = {
 			plan: baseline,
 			source: "baseline_fallback",
@@ -1324,6 +1570,25 @@ export async function runUsEquityPortfolioCycle(options: {
 		}
 	}
 
+	// Execute resting order cancellations first
+	for (const rev of proposal.plan.orderReviews || []) {
+		if (rev.action !== "cancel") continue;
+		const resting = snapshot.restingOrders.find((r) => r.id === rev.orderId);
+		if (!resting) continue;
+		const res = await cancelTokenizedStockRestingOrder(
+			{ id: resting.id, reason: `planner_cancel:${rev.reason || "review"}` },
+			options.client ? { client: options.client as ExecutionClient, nowMs } : { nowMs },
+		);
+		actions.push({
+			type: "cancel_limit",
+			symbol: resting.symbol,
+			side: resting.side,
+			orderId: resting.orderId || resting.id,
+			success: res.success,
+			message: res.message,
+		});
+	}
+
 	// Execute exits first
 	for (const ex of proposal.plan.exits) {
 		const holding = snapshot.holdings.find((h) => h.positionId === ex.positionId);
@@ -1351,51 +1616,93 @@ export async function runUsEquityPortfolioCycle(options: {
 		});
 	}
 
-	// Execute select if approved
+	// Execute select if approved (market or Post-Only GTX limit)
 	if (proposal.plan.select) {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
-			const res = await executeTokenizedStockContractOpen(
-				{
+			const orderSource =
+				proposal.source === "quant_direct"
+					? `us_equity_quant:${proposal.plan.select.strategy || "rule"}`
+					: proposal.plan.select.strategy
+						? `us_equity_quant_ai:${proposal.plan.select.strategy}`
+						: "us_equity_portfolio_planner";
+			if (proposal.plan.select.execution === "limit" && proposal.plan.select.limitPrice) {
+				const res = await placeTokenizedStockRestingOrder(
+					{
+						symbol: candidate.symbol,
+						side: candidate.side,
+						limitPrice: proposal.plan.select.limitPrice,
+						stopLoss: candidate.stopLoss,
+						takeProfit: candidate.takeProfit,
+						leverage: candidate.budget.leverage,
+						marginUsdt: candidate.budget.marginUsdt,
+						confidence: proposal.plan.select.confidence,
+						ttlMinutes: proposal.plan.select.ttlMinutes,
+						invalidationPrice: proposal.plan.select.invalidationPrice ?? candidate.stopLoss,
+						maxHoldingHours: settings.maxHoldingHours,
+						session: snapshot.session,
+						market: {
+							price: candidate.price,
+							bid: candidate.bid,
+							ask: candidate.ask,
+							depthUsdt: candidate.depthUsdt,
+							referencePrice: candidate.indexPrice ?? undefined,
+							referenceStale: false,
+						},
+						strategy: proposal.plan.select.strategy,
+						source: `${orderSource}:gtx`,
+						llmDecisionId: snapshot.cycleId,
+						intentNote: proposal.plan.select.thesis,
+					},
+					options.client ? { client: options.client as ExecutionClient, nowMs } : { nowMs },
+				);
+				actions.push({
+					type: "place_limit",
 					symbol: candidate.symbol,
 					side: candidate.side,
-					leverage: candidate.budget.leverage,
-					marginUsdt: candidate.budget.marginUsdt,
-					confidence: proposal.plan.select.confidence,
-					stopLoss: candidate.stopLoss,
-					takeProfit: candidate.takeProfit,
-					riskUsd: candidate.budget.riskUsd,
-					maxHoldingHours: settings.maxHoldingHours,
-					session: snapshot.session,
-					market: {
-						price: candidate.price,
-						bid: candidate.bid,
-						ask: candidate.ask,
-						depthUsdt: candidate.depthUsdt,
-						referencePrice: candidate.indexPrice ?? undefined,
-						referenceStale: false,
+					success: res.success,
+					dryRun: res.dryRun,
+					message: res.message,
+					orderId: res.order?.orderId || res.order?.id,
+				});
+			} else {
+				const res = await executeTokenizedStockContractOpen(
+					{
+						symbol: candidate.symbol,
+						side: candidate.side,
+						leverage: candidate.budget.leverage,
+						marginUsdt: candidate.budget.marginUsdt,
+						confidence: proposal.plan.select.confidence,
+						stopLoss: candidate.stopLoss,
+						takeProfit: candidate.takeProfit,
+						riskUsd: candidate.budget.riskUsd,
+						maxHoldingHours: settings.maxHoldingHours,
+						session: snapshot.session,
+						market: {
+							price: candidate.price,
+							bid: candidate.bid,
+							ask: candidate.ask,
+							depthUsdt: candidate.depthUsdt,
+							referencePrice: candidate.indexPrice ?? undefined,
+							referenceStale: false,
+						},
+						source: orderSource,
+						llmDecisionId: snapshot.cycleId,
+						idempotencyKey: `eq-open-${snapshot.cycleId}-${candidate.symbol}`,
 					},
-					source:
-						proposal.source === "quant_direct"
-							? `us_equity_quant:${proposal.plan.select.strategy || "rule"}`
-							: proposal.plan.select.strategy
-								? `us_equity_quant_ai:${proposal.plan.select.strategy}`
-								: "us_equity_portfolio_planner",
-					llmDecisionId: snapshot.cycleId,
-					idempotencyKey: `eq-open-${snapshot.cycleId}-${candidate.symbol}`,
-				},
-				options.client ? { client: options.client as ExecutionClient } : {},
-			);
-			actions.push({
-				type: "open",
-				symbol: candidate.symbol,
-				positionId: res.position?.positionId,
-				side: candidate.side,
-				success: res.success,
-				dryRun: res.dryRun,
-				message: res.message,
-				orderId: (res.order as any)?.id ? String((res.order as any).id) : undefined,
-			});
+					options.client ? { client: options.client as ExecutionClient } : {},
+				);
+				actions.push({
+					type: "open",
+					symbol: candidate.symbol,
+					positionId: res.position?.positionId,
+					side: candidate.side,
+					success: res.success,
+					dryRun: res.dryRun,
+					message: res.message,
+					orderId: (res.order as any)?.id ? String((res.order as any).id) : undefined,
+				});
+			}
 		}
 	}
 
@@ -1441,6 +1748,7 @@ export interface UsEquityPerformanceSummary {
 	failedCycles: number;
 	abstentionRatePct: number;
 	closedTrades: number;
+	activeRestingCount: number;
 	activeWaitTarget: UsEquityWaitTarget | null;
 	latestQuantSignals: Array<{
 		symbol: string;
@@ -1458,13 +1766,14 @@ export interface UsEquityPerformanceSummary {
 }
 
 export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerformanceSummary> {
-	const [cycles, state] = await Promise.all([
+	const [cycles, state, activeResting] = await Promise.all([
 		listTokenizedStockCycles(50).catch(() => []),
 		getTokenizedStockContractState({ tradesLimit: 200, refreshMarket: false }).catch(() => ({
 			positions: [],
 			trades: [],
 			generatedAt: new Date().toISOString(),
 		})),
+		listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []),
 	]);
 	const counts = { executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
 	for (const c of cycles) {
@@ -1509,6 +1818,7 @@ export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerforman
 		failedCycles: counts.failed,
 		abstentionRatePct,
 		closedTrades,
+		activeRestingCount: activeResting.length,
 		activeWaitTarget,
 		latestQuantSignals,
 	};

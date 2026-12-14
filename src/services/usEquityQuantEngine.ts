@@ -29,6 +29,7 @@ export interface UsEquityQuantSignal {
 	strategy: UsEquityQuantStrategyId;
 	side: "long" | "short";
 	entry: number;
+	suggestedLimitPrice?: number;
 	stopLoss: number;
 	takeProfit: number;
 	rewardRisk: number;
@@ -281,12 +282,23 @@ function evaluateMidTerm4hEquitySignal(input: {
 
 	const trendStrength = Math.min(30, Math.abs(trendGap) * 2000);
 	const score = Number((55 + trendStrength + Math.min(15, edgeBps * 0.15)).toFixed(2));
+	const alignedLimit = alignOrderPrice(
+		ema20_1h,
+		input.tickSize,
+		side === "long" ? "down" : "up",
+	);
+	const validSuggestedLimit =
+		(side === "long" && alignedLimit < entry && alignedLimit > stopLoss) ||
+		(side === "short" && alignedLimit > entry && alignedLimit < stopLoss)
+			? alignedLimit
+			: undefined;
 	return {
 		signal: {
 			symbol: input.symbol,
 			strategy: "midterm_4h_trend",
 			side,
 			entry: Number(entry.toFixed(4)),
+			...(validSuggestedLimit ? { suggestedLimitPrice: validSuggestedLimit } : {}),
 			stopLoss,
 			takeProfit,
 			rewardRisk: Number(rewardRisk.toFixed(2)),

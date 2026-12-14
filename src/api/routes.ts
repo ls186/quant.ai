@@ -152,9 +152,12 @@ import {
 	getSessionRiskProfile,
 } from "../services/tokenizedStockContractSession";
 import {
+	cancelTokenizedStockRestingOrder,
 	evaluateTokenizedStockContractRisk,
 	executeTokenizedStockContractClose,
 	getTokenizedStockContractState,
+	listTokenizedStockRestingOrders,
+	placeTokenizedStockRestingOrder,
 	type TokenizedStockContractSide,
 } from "../services/tokenizedStockContractTradingService";
 import {
@@ -2660,7 +2663,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const session = classifyTokenizedStockSession();
 			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
-			const [settings, state, contextResult, catalogResult, cycles, performance] = await Promise.all([
+			const [settings, state, contextResult, catalogResult, cycles, performance, restingOrders, recentRestingOrders] = await Promise.all([
 				getTokenizedStockContractSettings(),
 				getTokenizedStockContractState({ refreshMarket: true }),
 				getTokenizedStockContextStatus()
@@ -2677,11 +2680,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					})),
 				listTokenizedStockCycles(20).catch(() => []),
 				getUsEquityPerformanceSummary().catch(() => null),
+				listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []),
+				listTokenizedStockRestingOrders({ limit: 30 }).catch(() => []),
 			]);
 			if (contextResult.error) {
 				logger.warn(`美股代币合约上下文状态读取失败，返回其余可用状态: ${contextResult.error}`);
 			}
-			const usedMarginUsdt = state.positions.reduce((s, p) => s + Number(p.marginUsdt || 0), 0);
+			const usedMarginUsdt =
+				state.positions.reduce((s, p) => s + Number(p.marginUsdt || 0), 0) +
+				restingOrders.reduce((s, r) => s + Number(r.marginUsdt || 0), 0);
 			const totalRiskUsd = state.positions.reduce((s, p) => s + Number(p.riskUsd || 0), 0);
 			const maxTotalMarginUsdt = settings.budgetUsdt * settings.maxTotalMarginPct;
 			const warnings: Array<{ source: string; message: string }> = [];
@@ -2694,6 +2701,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				sessionRisk: getSessionRiskProfile(session),
 				scheduler: getTokenizedStockContractLoopStatus(),
 				state,
+				restingOrders,
+				recentRestingOrders,
 				context: contextResult.context,
 				cycles,
 				performance,
@@ -2708,6 +2717,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					remainingMarginUsdt: Number(Math.max(0, maxTotalMarginUsdt - usedMarginUsdt).toFixed(4)),
 					maxTotalMarginUsdt: Number(maxTotalMarginUsdt.toFixed(4)),
 					openPositions: state.positions.length,
+					activeRestingOrders: restingOrders.length,
 					maxConcurrentPositions: settings.maxConcurrentPositions,
 					totalRiskUsd: Number(totalRiskUsd.toFixed(4)),
 				},
@@ -2780,6 +2790,61 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				price: Number(body?.price) > 0 ? Number(body.price) : undefined,
 				source: "dashboard_manual",
 				idempotencyKey: body?.idempotencyKey ? String(body.idempotencyKey) : undefined,
+			});
+			return c.json({ success: result.success, result }, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.get("/api/tokenized-stock-contracts/resting-orders", async (c) => {
+		try {
+			const activeOnly = String(c.req.query("activeOnly") || "false").toLowerCase() === "true";
+			const symbol = c.req.query("symbol") || undefined;
+			const limit = Number(c.req.query("limit") || 30);
+			const orders = await listTokenizedStockRestingOrders({ activeOnly, symbol, limit });
+			return c.json({ success: true, orders });
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/resting-orders", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const side: TokenizedStockContractSide =
+				String(body.side || "long").toLowerCase() === "short" ? "short" : "long";
+			const result = await placeTokenizedStockRestingOrder({
+				symbol: String(body.symbol || ""),
+				side,
+				limitPrice: Number(body.limitPrice),
+				stopLoss: Number(body.stopLoss),
+				takeProfit: Number(body.takeProfit) > 0 ? Number(body.takeProfit) : undefined,
+				leverage: Number(body.leverage || 2),
+				marginUsdt: Number(body.marginUsdt),
+				confidence: Number(body.confidence ?? 0.85),
+				ttlMinutes: Number(body.ttlMinutes) > 0 ? Number(body.ttlMinutes) : undefined,
+				invalidationPrice: Number(body.invalidationPrice) > 0 ? Number(body.invalidationPrice) : undefined,
+				strategy: body.strategy ? String(body.strategy) : undefined,
+				source: "dashboard_manual_gtx",
+				intentNote: body.intentNote ? String(body.intentNote) : "美股工作台手动 Post-Only(GTX) 挂单",
+			});
+			return c.json({ success: result.success, result }, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/resting-orders/:orderId/cancel", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result = await cancelTokenizedStockRestingOrder({
+				id: c.req.param("orderId"),
+				reason: body?.reason ? String(body.reason) : "dashboard_manual_cancel",
 			});
 			return c.json({ success: result.success, result }, result.success ? 200 : 400);
 		} catch (e: any) {
@@ -2994,6 +3059,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS: String(config.maxSectorPositions ?? 1),
 				TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES: config.allowOvernightEntries ? "true" : "false",
 				TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE: String(config.breakevenRMultiple ?? 1.2),
+				TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED: config.restingLimitEnabled ? "true" : "false",
+				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT: String(config.restingMaxConcurrent ?? 2),
+				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES: String(config.restingMaxTtlMinutes ?? 120),
+				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT: String(config.restingMaxDistancePct ?? 3.0),
 			};
 			const hasContextObject =
 				body.context && typeof body.context === "object" && !Array.isArray(body.context);
@@ -5790,6 +5859,26 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 								tif: "GTX",
 								source: "llm_resting",
 								riskProfile: row.risk_profile ? String(row.risk_profile) : undefined,
+								stopLoss: Number(row.stop_loss) > 0 ? Number(row.stop_loss) : undefined,
+								expiresAt: row.expires_at ? String(row.expires_at) : undefined,
+							});
+						}
+					} catch {}
+					try {
+						const eqRestingRows = await dbClient.execute(`
+							SELECT id, order_id, strategy, stop_loss, expires_at
+							FROM tokenized_stock_resting_orders
+							WHERE execution_mode <> 'dry_run' AND status IN ('preparing', 'open')
+							ORDER BY created_at DESC
+							LIMIT 20
+						`);
+						for (const row of eqRestingRows.rows as any[]) {
+							intents.push({
+								clientOrderId: row.id ? String(row.id) : undefined,
+								orderId: row.order_id ? String(row.order_id) : undefined,
+								tif: "GTX",
+								source: "us_equity_resting",
+								strategy: row.strategy ? String(row.strategy) : "us_equity_gtx",
 								stopLoss: Number(row.stop_loss) > 0 ? Number(row.stop_loss) : undefined,
 								expiresAt: row.expires_at ? String(row.expires_at) : undefined,
 							});

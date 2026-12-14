@@ -19,6 +19,7 @@ import { isQuantPosition, settleOwnedPositionChange } from "../quant/fillReconci
 import { pendingQuantOrders, type QuantOrderContext } from "../quant/orderJournal";
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
+import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
 import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
 
 const prefix = nativeProtectionPrefix;
@@ -292,6 +293,9 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       (String(position.positionSide || position.posSide || "").toLowerCase() === "short" || Number(position.size) < 0 ? "short" : "long") === opening.side);
     if (positions.length !== 1 || Math.abs(Math.abs(Number(positions[0].size)) - opening.quantity) > 1e-8)
       throw new NativeProtectionError("opening_position", opening.contract, "交易所仓位与本次开仓成交数量或方向不一致");
+  } else {
+    // Isolate Binance US Equity Perpetual ledger positions so crypto native protection never overwrites or halts on them.
+    positions = await filterOutTokenizedStockExchangePositions(db, environment, positions);
   }
   for (const position of positions) {
     const size = Number(position.size);

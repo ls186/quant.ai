@@ -203,6 +203,20 @@
 		return t(map[level] || "未知");
 	}
 
+	function restingStatusLabel(status) {
+		const map = {
+			preparing: "准备提交",
+			uncertain: "待回查",
+			open: "挂单中",
+			filled: "已成交",
+			partially_filled: "部分成交",
+			cancelled: "已撤单",
+			expired: "已过期",
+			failed: "失败",
+		};
+		return t(map[status] || status || "挂单中");
+	}
+
 	function setTab(target) {
 		state.activeTab = target || "dashboard";
 		root.querySelectorAll("[data-equity-tab-target]").forEach((btn) => {
@@ -320,14 +334,16 @@
 			});
 		}
 
-		// KPI 5: Open Positions & Risk
+		// KPI 5: Open Positions & Resting Orders
 		const kpiPos = el("equity-kpi-positions");
 		const kpiPosSub = el("equity-kpi-positions-sub");
 		const openCount = Number(riskSummary.openPositions ?? data.state?.positions?.length ?? 0);
+		const restingCount = Number(riskSummary.activeRestingOrders ?? data.restingOrders?.length ?? 0);
 		const maxPos = Number(riskSummary.maxConcurrentPositions ?? settings.maxConcurrentPositions ?? 2);
 		if (kpiPos) kpiPos.textContent = `${openCount} / ${maxPos}`;
 		if (kpiPosSub) {
-			kpiPosSub.textContent = t("持仓风险 {risk} USDT · 流水 {trades} 笔", {
+			kpiPosSub.textContent = t("活动挂单 {resting} · 风险 {risk} USDT · 流水 {trades} 笔", {
+				resting: restingCount,
 				risk: fmtNum(riskSummary.totalRiskUsd || 0, 2),
 				trades: data.state?.trades?.length || 0,
 			});
@@ -811,7 +827,7 @@
 
 				const selectHtml = plan.select
 					? `<div class="equity-candidate-row">
-							<strong translate="no">${esc(plan.select.symbol)} · ${esc(plan.select.side.toUpperCase())}</strong>
+							<strong translate="no">${esc(plan.select.symbol)} · ${esc(plan.select.side.toUpperCase())}${plan.select.execution === "limit" && plan.select.limitPrice ? ` · GTX @$${esc(fmtPrice(plan.select.limitPrice))}` : ""}</strong>
 							<span>${esc(t("置信度 {pct}%", { pct: (Number(plan.select.confidence || 0) * 100).toFixed(0) }))}</span>
 							<span translate="no">${esc(plan.select.thesis || "")}</span>
 						</div>`
@@ -944,6 +960,130 @@
 					.join("");
 			}
 		}
+
+		renderRestingOrders();
+	}
+
+	function renderRestingOrders() {
+		const tbody = el("equity-resting-orders-body");
+		if (!tbody) return;
+		const recent = Array.isArray(state.status?.recentRestingOrders)
+			? state.status.recentRestingOrders
+			: Array.isArray(state.status?.restingOrders)
+				? state.status.restingOrders
+				: [];
+		if (!recent.length) {
+			tbody.innerHTML = `<tr class="paper-empty-row"><td colspan="9">${esc(t("暂无美股限价挂单"))}</td></tr>`;
+			return;
+		}
+		tbody.innerHTML = recent
+			.map((o) => {
+				const isActive = ["open", "preparing", "uncertain"].includes(o.status);
+				const expMs = Date.parse(o.expiresAt);
+				const remMin = Number.isFinite(expMs) ? Math.max(0, Math.ceil((expMs - Date.now()) / 60000)) : 0;
+				const ttlText = isActive ? t("剩余 {min} 分", { min: remMin }) : fmtTime(o.updatedAt || o.expiresAt);
+				const statusCls =
+					o.status === "open"
+						? "equity-badge-info"
+						: o.status === "filled" || o.status === "partially_filled"
+							? "equity-badge-ok"
+							: o.status === "failed"
+								? "equity-badge-bad"
+								: "equity-badge-warn";
+				const actionCell = isActive
+					? `<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>`
+					: `<span class="text-dim" translate="no">${esc(o.cancelReason || "--")}</span>`;
+				return `<tr>
+					<td translate="no"><strong>${esc(o.symbol)}</strong></td>
+					<td><span class="equity-badge ${o.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(o.side === "long" ? t("做多") : t("做空"))}</span></td>
+					<td translate="no">$${esc(fmtPrice(o.limitPrice))} / SL $${esc(fmtPrice(o.stopLoss))}${o.takeProfit ? ` / TP $${esc(fmtPrice(o.takeProfit))}` : ""}</td>
+					<td translate="no">${esc(fmtNum(o.marginUsdt, 2))} USDT (${esc(fmtNum(o.leverage, 0))}x)</td>
+					<td translate="no">$${esc(fmtPrice(o.invalidationPrice))} / $${esc(fmtPrice(o.runawayPrice))}</td>
+					<td translate="no">${esc(ttlText)}</td>
+					<td translate="no"><span class="equity-badge equity-badge-info">${esc(o.executionMode || "dry_run")}</span> ${esc(o.strategy || o.source || "--")}</td>
+					<td><span class="equity-badge ${statusCls}">${esc(restingStatusLabel(o.status))}</span></td>
+					<td>${actionCell}</td>
+				</tr>`;
+			})
+			.join("");
+	}
+
+	function prefillLimitFormFromMarket() {
+		const sym = state.selectedSymbol || "NVDAUSDT";
+		const side = el("equity-limit-side")?.value === "short" ? "short" : "long";
+		const summary = state.orderbook?.summary || {};
+		const bid = Number(summary.bestBid || state.orderbook?.lastPrice || 0);
+		const ask = Number(summary.bestAsk || state.orderbook?.lastPrice || 0);
+		const refPx = side === "long" ? bid : ask;
+		if (el("equity-limit-symbol")) el("equity-limit-symbol").value = sym;
+		if (refPx > 0) {
+			const limitPx = side === "long" ? refPx * 0.996 : refPx * 1.004;
+			const stopPx = side === "long" ? limitPx * 0.975 : limitPx * 1.025;
+			const tpPx = side === "long" ? limitPx * 1.06 : limitPx * 0.94;
+			if (el("equity-limit-price")) el("equity-limit-price").value = limitPx.toFixed(2);
+			if (el("equity-limit-stop")) el("equity-limit-stop").value = stopPx.toFixed(2);
+			if (el("equity-limit-tp")) el("equity-limit-tp").value = tpPx.toFixed(2);
+		}
+		if (state.config?.maxLeverage && el("equity-limit-leverage")) {
+			el("equity-limit-leverage").value = String(state.config.maxLeverage);
+		}
+	}
+
+	async function placeManualRestingOrder() {
+		const btn = el("equity-limit-submit");
+		const payload = {
+			symbol: String(el("equity-limit-symbol")?.value || "").trim().toUpperCase(),
+			side: el("equity-limit-side")?.value === "short" ? "short" : "long",
+			limitPrice: Number(el("equity-limit-price")?.value || 0),
+			stopLoss: Number(el("equity-limit-stop")?.value || 0),
+			takeProfit: Number(el("equity-limit-tp")?.value || 0) || undefined,
+			marginUsdt: Number(el("equity-limit-margin")?.value || 0),
+			leverage: Number(el("equity-limit-leverage")?.value || 2),
+			ttlMinutes: Number(el("equity-limit-ttl")?.value || 120),
+		};
+		if (!payload.symbol || !(payload.limitPrice > 0) || !(payload.stopLoss > 0) || !(payload.marginUsdt > 0)) {
+			toast("限价挂单", t("请完整填写合约、挂单价、止损价和保证金"), "warning");
+			return;
+		}
+		if (btn) btn.disabled = true;
+		try {
+			const res = await fetch("/api/tokenized-stock-contracts/resting-orders", {
+				method: "POST",
+				headers: getAuthHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify(payload),
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok || !data.success) {
+				toast("限价挂单失败", data.error || data.result?.message || t("挂单未通过风控或盘口被动校验"), "error");
+			} else {
+				toast("限价挂单已提交", data.result?.message || t("美股被动限价单已挂出"), "success");
+			}
+			await load({ force: true });
+		} finally {
+			if (btn) btn.disabled = false;
+		}
+	}
+
+	async function cancelRestingOrder(id, symbol) {
+		if (!id) return;
+		const ok = await window.QuantUI?.Modal?.confirm?.({
+			message: t("确认撤销 {symbol} 美股被动限价挂单？", { symbol: symbol || id }),
+			detail: t("撤单前将自动核验交易所终态，若已成交则立即建仓并挂载原生止损。"),
+			tone: "warning",
+		});
+		if (!ok) return;
+		const res = await fetch(`/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}/cancel`, {
+			method: "POST",
+			headers: getAuthHeaders({ "Content-Type": "application/json" }),
+			body: JSON.stringify({ reason: "dashboard_manual_cancel" }),
+		});
+		const data = await res.json().catch(() => ({}));
+		if (!res.ok || !data.success) {
+			toast("撤单失败", data.error || data.result?.message || t("请稍后重试"), "error");
+		} else {
+			toast("撤单已处理", data.result?.message || t("美股限价挂单已撤销"), "success");
+		}
+		await load({ force: true });
 	}
 
 	function renderContext() {
@@ -1052,6 +1192,10 @@
 		setVal("equity-cfg-allow-overnight", Boolean(cfg.allowOvernightEntries));
 		setVal("equity-cfg-max-sector", cfg.maxSectorPositions ?? 1);
 		setVal("equity-cfg-breakeven-r", cfg.breakevenRMultiple ?? 1.2);
+		setVal("equity-cfg-resting-enabled", cfg.restingLimitEnabled !== false);
+		setVal("equity-cfg-resting-max-concurrent", cfg.restingMaxConcurrent ?? 2);
+		setVal("equity-cfg-resting-max-ttl", cfg.restingMaxTtlMinutes ?? 120);
+		setVal("equity-cfg-resting-max-distance", cfg.restingMaxDistancePct ?? 3.0);
 		const enabledStrats = Array.isArray(cfg.enabledStrategies)
 			? cfg.enabledStrategies
 			: ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
@@ -1274,6 +1418,10 @@
 			maxSectorPositions: Number(el("equity-cfg-max-sector")?.value || 1),
 			allowOvernightEntries: Boolean(el("equity-cfg-allow-overnight")?.checked),
 			breakevenRMultiple: Number(el("equity-cfg-breakeven-r")?.value ?? 1.2),
+			restingLimitEnabled: Boolean(el("equity-cfg-resting-enabled")?.checked),
+			restingMaxConcurrent: Number(el("equity-cfg-resting-max-concurrent")?.value || 2),
+			restingMaxTtlMinutes: Number(el("equity-cfg-resting-max-ttl")?.value || 120),
+			restingMaxDistancePct: Number(el("equity-cfg-resting-max-distance")?.value || 3.0),
 			liveEnabled,
 			confirmation,
 			context: {
@@ -1351,6 +1499,11 @@
 				void closePosition(closeBtn.dataset.equityCloseId, closeBtn.dataset.equityCloseSym);
 				return;
 			}
+			const cancelRestBtn = event.target.closest("[data-equity-cancel-resting-id]");
+			if (cancelRestBtn) {
+				void cancelRestingOrder(cancelRestBtn.dataset.equityCancelRestingId, cancelRestBtn.dataset.equityCancelRestingSym);
+				return;
+			}
 		});
 
 		el("equity-refresh-all")?.addEventListener("click", () => void load({ force: true }));
@@ -1358,6 +1511,8 @@
 		el("equity-decision-run")?.addEventListener("click", () => void runDecisionNow());
 		el("equity-bt-run")?.addEventListener("click", () => void runBacktest());
 		el("equity-context-run")?.addEventListener("click", () => void runContextNow());
+		el("equity-limit-prefill")?.addEventListener("click", () => prefillLimitFormFromMarket());
+		el("equity-limit-submit")?.addEventListener("click", () => void placeManualRestingOrder());
 		el("equity-config-save")?.addEventListener("click", () => void saveConfig());
 		el("equity-config-lock-toggle")?.addEventListener("click", () => {
 			state.configUnlocked = !state.configUnlocked;

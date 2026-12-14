@@ -2476,7 +2476,7 @@ class TradingMonitor {
                 const rowClass = `portfolio-open-order-row${order.reduceOnly ? ' is-reduce' : isSell ? ' is-sell' : ''}${sym === this.tradeChart.symbol ? ' is-selected' : ''}`;
                 const sideBadgeClass = `portfolio-open-order-badge ${isSell ? 'is-sell' : 'is-buy'}`;
                 const tifText = order.tif ? String(order.tif).toUpperCase() : String(order.orderType || 'LIMIT').toUpperCase();
-                const sourceText = order.source === 'llm_resting' ? '中长线' : order.source === 'quant_maker' ? '量化Maker' : order.source === 'quant' ? '量化' : '';
+                const sourceText = order.source === 'us_equity_resting' ? '美股GTX' : order.source === 'llm_resting' ? '中长线' : order.source === 'quant_maker' ? '量化Maker' : order.source === 'quant' ? '量化' : '';
                 const priceNum = Number(order.price) > 0 ? Number(order.price) : Number(order.stopPrice);
                 const priceText = priceNum > 0 ? this.formatChartPrice(priceNum) : '--';
                 const qtyText = this.formatPositionQuantity(order.quantity);

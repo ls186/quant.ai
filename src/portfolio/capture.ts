@@ -428,6 +428,46 @@ export async function readBook(
 		}
 		if (hasBlockingResting) blocks.push("resting_pending");
 	}
+	if (tables.has("tokenized_stock_resting_orders")) {
+		const eqRestingRows = (
+			await db.execute({
+				sql: "SELECT id,symbol,contract,side,order_id,limit_price,quantity,filled_quantity,stop_loss,status,expires_at FROM tokenized_stock_resting_orders WHERE environment=? AND execution_mode<>'dry_run' AND status IN ('preparing','uncertain','open')",
+				args: [environment],
+			})
+		).rows;
+		for (const row of eqRestingRows) {
+			const orderId = typeof row.order_id === "string" ? row.order_id.trim() : "";
+			if (String(row.status) === "open" && orderId) {
+				verifiedRestingIds.add(orderId);
+				const symbol = String(row.symbol || "").replace(/_?USDT$/i, "");
+				const side = row.side === "short" ? "short" : "long";
+				const entry = Number(row.limit_price || 0);
+				const stop = Number(row.stop_loss || 0);
+				const remaining = Math.max(0, Number(row.quantity || 0) - Number(row.filled_quantity || 0));
+				if (entry > 0 && remaining > 0) {
+					const notional = remaining * entry;
+					const validStop = side === "short" ? stop > entry : stop > 0 && stop < entry;
+					const risk = validStop
+						? exposure(symbol, side, remaining, entry, entry, stop, stop, policy.costBps / 2, 0, policy.maxSpreadBps).risk
+						: notional * 0.03;
+					orders.push({
+						id: "eq:" + String(row.id),
+						remaining,
+						owner: "equity_perp",
+						strategy: "us_equity_gtx",
+						limit: entry,
+						stop: validStop ? stop : undefined,
+						expires: Date.parse(String(row.expires_at)),
+						symbol,
+						side,
+						status: "open",
+						risk,
+						notional,
+					});
+				}
+			}
+		}
+	}
 	if (
 		!Array.isArray(pending) ||
 		pending.some((p) => p.reduceOnly !== true && !verifiedRestingIds.has(p.id))

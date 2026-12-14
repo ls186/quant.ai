@@ -16,7 +16,7 @@ export interface NormalizedOpenOrder {
   notional: number;
   status: "open" | "partially_filled";
   createdAt: string;
-  source: "quant_maker" | "quant" | "llm_resting" | "exchange";
+  source: "quant_maker" | "quant" | "llm_resting" | "us_equity_resting" | "exchange";
   strategy?: string;
   expiresAt?: string;
   stopLoss?: number;
@@ -28,7 +28,7 @@ export interface OpenOrderIntentMeta {
   orderId?: string;
   strategy?: string;
   tif?: string;
-  source?: "quant_maker" | "quant" | "llm_resting";
+  source?: "quant_maker" | "quant" | "llm_resting" | "us_equity_resting";
   expiresAt?: string;
   stopLoss?: number;
   riskProfile?: string;
@@ -114,9 +114,11 @@ export function normalizeExchangeOpenOrders(
           ? "quant_maker"
           : matchedIntent || clientOrderId.startsWith("q")
             ? (tif === "GTX" ? "quant_maker" : "quant")
-            : clientOrderId.startsWith("r")
-              ? "llm_resting"
-              : "exchange";
+            : clientOrderId.startsWith("eqr")
+              ? "us_equity_resting"
+              : clientOrderId.startsWith("r")
+                ? "llm_resting"
+                : "exchange";
 
     normalized.push({
       id,

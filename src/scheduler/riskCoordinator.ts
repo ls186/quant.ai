@@ -282,6 +282,17 @@ function initializeRiskCoordinator(manual = false) {
     intervalMs: 5 * 1000,
     task: async () => {
       await syncLlmRestingOrders();
+      try {
+        const { syncTokenizedStockRestingOrders } = await import("../services/tokenizedStockContractTradingService");
+        const eqRes = await syncTokenizedStockRestingOrders();
+        if (eqRes.settled > 0 || eqRes.cancelled > 0) {
+          logger.info(
+            `美股被动限价挂单巡检完成: checked=${eqRes.checked}, settled=${eqRes.settled}, cancelled=${eqRes.cancelled}`,
+          );
+        }
+      } catch (eqErr) {
+        logger.warn(`美股被动限价挂单后台巡检失败: ${String(eqErr)}`);
+      }
       const {recoverPortfolio}=await import("../portfolio/recovery");
       const {executionAvailable}=await import("../portfolio/reservation");
       if(executionAvailable()){

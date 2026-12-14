@@ -81,6 +81,10 @@ export interface TokenizedStockContractSettings {
 	maxSectorPositions: number;
 	allowOvernightEntries: boolean;
 	breakevenRMultiple: number;
+	restingLimitEnabled: boolean;
+	restingMaxConcurrent: number;
+	restingMaxTtlMinutes: number;
+	restingMaxDistancePct: number;
 }
 
 export interface TokenizedStockContractConfigPayload {
@@ -103,6 +107,10 @@ export interface TokenizedStockContractConfigPayload {
 	maxSectorPositions?: number;
 	allowOvernightEntries?: boolean;
 	breakevenRMultiple?: number;
+	restingLimitEnabled?: boolean;
+	restingMaxConcurrent?: number;
+	restingMaxTtlMinutes?: number;
+	restingMaxDistancePct?: number;
 }
 
 export const TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE = "确认启用美股永续正式盘实盘执行";
@@ -131,6 +139,10 @@ export const TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS = [
 	"TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS",
 	"TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES",
 	"TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
+	"TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED",
+	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
+	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
+	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT",
 ] as const;
 
 const DEFAULT_MAX_LEVERAGE = 2;
@@ -145,6 +157,10 @@ const DEFAULT_DECISION_MODE: UsEquityDecisionMode = "quant_ai";
 const DEFAULT_WEEKEND_GUARD: UsEquityWeekendGuardMode = "block_new";
 const DEFAULT_MAX_SECTOR_POSITIONS = 1;
 const DEFAULT_BREAKEVEN_R_MULTIPLE = 1.2;
+const DEFAULT_RESTING_LIMIT_ENABLED = true;
+const DEFAULT_RESTING_MAX_CONCURRENT = 2;
+const DEFAULT_RESTING_MAX_TTL_MINUTES = 120;
+const DEFAULT_RESTING_MAX_DISTANCE_PCT = 3.0;
 const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
 	// Binance US Equity USDT Perpetuals (TRADIFI_PERPETUAL / EQUITY)
 	"NVDA",
@@ -328,6 +344,10 @@ export function normalizeTokenizedStockContractConfigPayload(
 		maxSectorPositions: Math.max(1, Math.min(4, Math.round(finiteNumber(input.maxSectorPositions, DEFAULT_MAX_SECTOR_POSITIONS)))),
 		allowOvernightEntries: parseBoolean(input.allowOvernightEntries, false),
 		breakevenRMultiple: Math.max(0, Math.min(5.0, finiteNumber(input.breakevenRMultiple, DEFAULT_BREAKEVEN_R_MULTIPLE))),
+		restingLimitEnabled: parseBoolean(input.restingLimitEnabled, DEFAULT_RESTING_LIMIT_ENABLED),
+		restingMaxConcurrent: Math.max(1, Math.min(5, Math.round(finiteNumber(input.restingMaxConcurrent, DEFAULT_RESTING_MAX_CONCURRENT)))),
+		restingMaxTtlMinutes: Math.max(10, Math.min(720, Math.round(finiteNumber(input.restingMaxTtlMinutes, DEFAULT_RESTING_MAX_TTL_MINUTES)))),
+		restingMaxDistancePct: Math.max(0.3, Math.min(5.0, finiteNumber(input.restingMaxDistancePct, DEFAULT_RESTING_MAX_DISTANCE_PCT))),
 	};
 }
 
@@ -354,6 +374,10 @@ export function settingsToTokenizedStockContractConfigPayload(
 		maxSectorPositions: settings.maxSectorPositions,
 		allowOvernightEntries: settings.allowOvernightEntries,
 		breakevenRMultiple: settings.breakevenRMultiple,
+		restingLimitEnabled: settings.restingLimitEnabled,
+		restingMaxConcurrent: settings.restingMaxConcurrent,
+		restingMaxTtlMinutes: settings.restingMaxTtlMinutes,
+		restingMaxDistancePct: settings.restingMaxDistancePct,
 	};
 }
 
@@ -527,6 +551,47 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
 					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE || String(DEFAULT_BREAKEVEN_R_MULTIPLE)) || DEFAULT_BREAKEVEN_R_MULTIPLE,
+				),
+			),
+		),
+		restingLimitEnabled: parseBoolean(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED",
+				process.env.TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED || String(DEFAULT_RESTING_LIMIT_ENABLED),
+			),
+			DEFAULT_RESTING_LIMIT_ENABLED,
+		),
+		restingMaxConcurrent: Math.max(
+			1,
+			Math.min(
+				5,
+				Math.round(
+					await getRuntimeNumber(
+						"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
+						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT || String(DEFAULT_RESTING_MAX_CONCURRENT)) || DEFAULT_RESTING_MAX_CONCURRENT,
+					),
+				),
+			),
+		),
+		restingMaxTtlMinutes: Math.max(
+			10,
+			Math.min(
+				720,
+				Math.round(
+					await getRuntimeNumber(
+						"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
+						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES || String(DEFAULT_RESTING_MAX_TTL_MINUTES)) || DEFAULT_RESTING_MAX_TTL_MINUTES,
+					),
+				),
+			),
+		),
+		restingMaxDistancePct: Math.max(
+			0.3,
+			Math.min(
+				5.0,
+				await getRuntimeNumber(
+					"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT",
+					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT || String(DEFAULT_RESTING_MAX_DISTANCE_PCT)) || DEFAULT_RESTING_MAX_DISTANCE_PCT,
 				),
 			),
 		),

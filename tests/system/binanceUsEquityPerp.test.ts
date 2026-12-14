@@ -344,7 +344,7 @@ try {
 		],
 		getAllContracts: async () => [],
 		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),
-		getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.01, orderSizeMin: 0.01, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5 }),
+		getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.01, orderSizeMin: 0.01, orderSizeMax: 1000, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5 }),
 		getFuturesTicker: async (contract: string) => {
 			if (contract === "SPY_USDT") return { last: 600, markPrice: 600, indexPrice: 600.05, fundingRate: 0.0001, quoteVolume24h: 200_000_000, changePercent24h: 0.4 };
 			if (contract === "QQQ_USDT") return { last: 520, markPrice: 520, indexPrice: 520.02, fundingRate: 0.0001, quoteVolume24h: 300_000_000, changePercent24h: 0.8 };
@@ -422,11 +422,147 @@ try {
 	});
 	assert.equal(tpActions.some((a) => a.action === "take_profit_closed"), true, "Take profit monitor must close position on target hit");
 
+	// 7. Native stop isolation (ensureNativeProtection) + external exchange stop-trigger auto-reconciliation
+	const { ensureNativeProtection } = await import("../../src/services/nativeProtection");
+	const { getAccountHalt } = await import("../../src/services/accountSafety");
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "testnet",
+		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "false",
+	});
+	const openForStopTest = await tradingService.executeTokenizedStockContractOpen(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			leverage: 2,
+			marginUsdt: 60,
+			confidence: 0.88,
+			stopLoss: 184.5,
+			takeProfit: 205,
+			market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			idempotencyKey: "nvda-open-reconcile-1",
+		},
+		{ client: execClient },
+	);
+	assert.equal(openForStopTest.success, true, openForStopTest.message);
+	await ensureNativeProtection(db, execClient);
+	assert.equal(await getAccountHalt(db), null, "Crypto ensureNativeProtection must ignore US equity position and never halt");
+
+	// Simulate exchange native STOP_MARKET triggered and flattened exchangeQty to 0
+	exchangeQty = 0;
+	const stopEntry = stops.get(openForStopTest.position!.nativeStopOrderId!);
+	if (stopEntry) stopEntry.status = "triggered";
+	const reconActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: execClient,
+		nowMs: fixedNow + 120_000,
+	});
+	assert.equal(
+		reconActions.some((a) => a.action === "external_stop_reconciled"),
+		true,
+		`Protection sync must auto-reconcile exchange-triggered native stop: ${JSON.stringify(reconActions)}`,
+	);
+	const afterReconState = await tradingService.getTokenizedStockContractState();
+	assert.equal(afterReconState.positions.length, 0, "Position slot must be freed after native stop auto-reconciliation");
+
+	// 8. US Equity Post-Only (GTX) resting limit order lifecycle (dry_run fill + expiry + AI limit/orderReviews adjudication)
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
+		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "false",
+		TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED: "true",
+		TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT: "2",
+		TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES: "120",
+		TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT: "3.0",
+	});
+	const nonPassiveRes = await tradingService.placeTokenizedStockRestingOrder(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			limitPrice: 195.5, // >= ask -> must be rejected as non-passive
+			stopLoss: 185,
+			leverage: 2,
+			marginUsdt: 50,
+			confidence: 0.85,
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			market: { price: 195, bid: 194.98, ask: 195.02, depthUsdt: 50_000, referencePrice: 195 },
+		},
+		{ client: plannerClient, nowMs: fixedNow },
+	);
+	assert.equal(nonPassiveRes.success, false, "Non-passive long GTX order above ask must be rejected");
+	assert.equal(nonPassiveRes.reasonCode, "limit_not_passive");
+
+	const dryRestRes = await tradingService.placeTokenizedStockRestingOrder(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			limitPrice: 193.0,
+			stopLoss: 186.0,
+			takeProfit: 207.0,
+			leverage: 2,
+			marginUsdt: 50,
+			confidence: 0.86,
+			ttlMinutes: 60,
+			strategy: "midterm_4h_trend",
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			market: { price: 195, bid: 194.98, ask: 195.02, depthUsdt: 50_000, referencePrice: 195 },
+		},
+		{ client: plannerClient, nowMs: fixedNow },
+	);
+	assert.equal(dryRestRes.success, true, `Dry-run GTX order should succeed: ${dryRestRes.message}`);
+	assert.equal(dryRestRes.order?.status, "open");
+
+	// Capture snapshot should see active resting order & adjudicator should validate orderReviews cancel
+	const snapWithRest = await planner.captureUsEquityPortfolioSnapshot({
+		client: plannerClient,
+		nowMs: fixedNow + 10_000,
+	});
+	assert.equal(snapWithRest.restingOrders.length, 1);
+	const reviewAdj = planner.adjudicateUsEquityPlan(snapWithRest, {
+		mode: "manage",
+		orderReviews: [{ orderId: dryRestRes.order!.id, action: "cancel", reason: "结构变化撤单" }],
+		exits: [],
+		rationale: "撤销不再占优的回踩挂单",
+	});
+	assert.equal(reviewAdj.plan.mode, "manage");
+	assert.equal(reviewAdj.plan.orderReviews?.length, 1);
+
+	// Dry-run price touches limit -> auto-fill into open position
+	const fillSync = await tradingService.syncTokenizedStockRestingOrders({
+		client: { getFuturesTicker: async () => ({ last: 192.9, markPrice: 192.9 }) },
+		nowMs: fixedNow + 30_000,
+	});
+	assert.equal(fillSync.settled, 1, "Dry-run GTX order must auto-fill when mark <= limitPrice");
+	const stateAfterRestFill = await tradingService.getTokenizedStockContractState();
+	assert.equal(stateAfterRestFill.positions.length, 1, "Filled GTX order must open US equity position");
+	assert.equal(stateAfterRestFill.positions[0].entryPrice, 193.0);
+
+	// Adjudicator approves valid passive limit selection when slot is available
+	const limitAdj = planner.adjudicateUsEquityPlan(cycle.snapshot!, {
+		mode: "enter",
+		select: {
+			symbol: "NVDAUSDT",
+			side: "long",
+			execution: "limit",
+			limitPrice: 193.5,
+			ttlMinutes: 90,
+			confidence: 0.85,
+			thesis: "回踩挂单",
+		},
+		exits: [],
+		rationale: "挂 Maker 限价单",
+	});
+	assert.equal(limitAdj.plan.mode, "enter");
+	assert.equal(limitAdj.plan.select?.execution, "limit");
+	assert.equal(limitAdj.plan.select?.limitPrice, 193.5);
+
 	console.log("Binance US Equity Perpetual full unit & integration test suite PASSED");
 } finally {
 	clearRuntimeConfigOverrides([
 		"TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE",
 		"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",
+		"TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED",
+		"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
+		"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
+		"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT",
 	]);
 	Date.now = actualNow;
 	db.close();
