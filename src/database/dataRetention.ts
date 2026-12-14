@@ -366,20 +366,22 @@ export async function compactRejectedQuantResearchSnapshots(
 }
 
 /**
- * Reclaim freed SQLite pages back to the OS without blocking writers when the database
- * uses PRAGMA auto_vacuum = INCREMENTAL (2). Safe no-op on auto_vacuum = 0/1 or empty freelist.
+ * Reclaim freed SQLite pages back to the OS without leaking a writer lock when the database
+ * uses PRAGMA auto_vacuum = INCREMENTAL (2). Uses native executeMultiple because prepared
+ * execute('PRAGMA incremental_vacuum(N)') in libsql 0.5.22 stops after 1 step and leaves an
+ * active C-level write lock that causes SQLITE_BUSY on other connections.
  */
 export async function reclaimIncrementalVacuumPages(
-  db: Pick<Client, 'execute'>,
+  db: Pick<Client, 'execute'> & Partial<Pick<Client, 'executeMultiple'>>,
   maxPages = 256,
 ): Promise<{ mode: number; freelistBefore: number; freelistAfter: number; reclaimedPages: number }> {
   const mode = Number((await db.execute('PRAGMA auto_vacuum')).rows[0]?.auto_vacuum ?? 0);
   const freelistBefore = Number((await db.execute('PRAGMA freelist_count')).rows[0]?.freelist_count ?? 0);
-  if (mode !== 2 || freelistBefore <= 0) {
+  if (mode !== 2 || freelistBefore <= 0 || typeof db.executeMultiple !== 'function') {
     return { mode, freelistBefore, freelistAfter: freelistBefore, reclaimedPages: 0 };
   }
   const pages = Math.max(1, Math.min(4096, Math.floor(maxPages)));
-  await db.execute(`PRAGMA incremental_vacuum(${pages})`);
+  await db.executeMultiple(`PRAGMA incremental_vacuum(${pages})`);
   const freelistAfter = Number((await db.execute('PRAGMA freelist_count')).rows[0]?.freelist_count ?? 0);
   return { mode, freelistBefore, freelistAfter, reclaimedPages: Math.max(0, freelistBefore - freelistAfter) };
 }

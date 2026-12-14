@@ -250,6 +250,9 @@
                 mode: data.mode || nextMode,
                 tradingLoopsEnabled: data.tradingLoopsEnabled !== false,
             });
+            window.refreshOperationMode?.();
+            window.monitor?.loadOpsSafetyStatus?.();
+            window.scannerManager?.updateStatus?.();
             const label = (data.mode || nextMode) === 'trading_loop'
                 ? QuantI18n.t('已选择 AI 交易循环，量化开关保持不变。')
                 : QuantI18n.t('已选择信号扫描，量化开关保持不变。');
@@ -291,6 +294,7 @@
             renderOperationModeBanners();
         }
     }
+    window.refreshOperationModeBanners = refreshOperationModeBanners;
 
     function loadBacktestWorkbench() {
         return window.quantLabBacktest?.activate?.();

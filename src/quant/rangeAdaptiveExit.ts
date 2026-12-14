@@ -1,7 +1,7 @@
 import type { StrategyParams } from "../strategies/types";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { normalizePositionRiskProfile } from "../utils/positionProfiles";
-import { isMultiQuantPosition } from "./executionContext";
+import { isMidTerm4hTrendPosition, isMultiQuantPosition, isPortfolioPosition } from "./executionContext";
 import { computeWilderAdx14 } from "./regimeQuality";
 
 export interface RangeAdaptiveExitConfig {
@@ -69,7 +69,7 @@ export function isQuantManagedPosition(input: {
 
 /**
  * 震荡态自适应止盈仅作用于非量化固定退出的中/长周期持仓：
- * - 绝不干扰 multi_quant 15m 规则仓位的固定止盈止损契约；
+ * - 绝不干扰 multi_quant 15m 规则仓位、midterm_4h 4H 趋势引擎仓位与 portfolio AI 组合仓位的专属退出契约；
  * - 短线/超短线止盈阈值本身已紧凑，无需再压缩。
  */
 export function isRangeAdaptiveEligiblePosition(input: {
@@ -77,7 +77,11 @@ export function isRangeAdaptiveEligiblePosition(input: {
   intentNote?: unknown;
   openedStrategy?: unknown;
 }): boolean {
-  if (isQuantManagedPosition(input)) return false;
+  if (
+    isQuantManagedPosition(input) ||
+    isMidTerm4hTrendPosition(input.intentNote, input.openedStrategy) ||
+    isPortfolioPosition(input.intentNote, input.openedStrategy)
+  ) return false;
   const profile = normalizePositionRiskProfile(input.riskProfile);
   return profile === "medium_term" || profile === "long_term";
 }

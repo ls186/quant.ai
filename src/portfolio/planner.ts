@@ -16,6 +16,8 @@ const choice = z.strictObject({
 	reasonCode: z.enum([
 		"relative_strength",
 		"spread",
+		"liquidity",
+		"budget",
 		"no_slot",
 		"same_risk_group",
 		"trend_conflict",
@@ -56,7 +58,7 @@ export function portfolioPrompt(s: PortfolioSnapshot) {
 		] : []),
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause，evidenceIds 引用所列证据。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
-		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
+		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		"严格遵守结构，附加字段禁止：" + JSON.stringify(z.toJSONSchema(schema)),
 		"可引用证据：" + JSON.stringify(evidence(s)),
 		"快照：" + JSON.stringify(facts),
@@ -69,7 +71,31 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		throw Error("snapshot_tampered");
 	if (!Number.isSafeInteger(now) || now < s.asOf || now >= s.expiresAt)
 		throw Error("stale_plan");
-	const parsed = schema.safeParse(raw);
+	const normalized =
+		raw && typeof raw === "object" && !Array.isArray(raw)
+			? {
+					...(raw as Record<string, unknown>),
+					...(Array.isArray((raw as any).reviews)
+						? {
+								reviews: (raw as any).reviews.map((r: any) =>
+									r && typeof r === "object" && r.reduction === null
+										? (({ reduction: _omitted, ...rest }) => rest)(r)
+										: r,
+								),
+							}
+						: {}),
+					...(Array.isArray((raw as any).choices)
+						? {
+								choices: (raw as any).choices.map((c: any) =>
+									c && typeof c === "object" && c.ruleId === null
+										? (({ ruleId: _omitted, ...rest }) => rest)(c)
+										: c,
+								),
+							}
+						: {}),
+				}
+			: raw;
+	const parsed = schema.safeParse(normalized);
 	if (!parsed.success) throw Error("invalid_plan");
 	const plan = parsed.data;
 	if (

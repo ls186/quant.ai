@@ -64,14 +64,22 @@ async function currentEntry(
 		Date.now(),
 		intent,
 	);
+	const otherOrderIds = new Set(s.orders.map((o) => o.id));
+	const nonSelfOrders = orders.filter((o) => o.id !== id);
+	const relevantNow = holdings.filter(
+		(h) => h.owner !== "quant" || h.symbol === q.symbol,
+	);
+	const relevantBefore = s.holdings.filter(
+		(p) => p.owner !== "quant" || p.symbol === q.symbol,
+	);
 	if (
 		blocks.length ||
-		orders.length !== 1 ||
-		orders[0].id !== id ||
-		orders[0].status !== "reserved" ||
-		holdings.some(
+		!orders.some((o) => o.id === id && o.status === "reserved") ||
+		nonSelfOrders.some((o) => o.owner !== "quant" || !otherOrderIds.has(o.id) || o.symbol === q.symbol) ||
+		relevantNow.length !== relevantBefore.length ||
+		relevantNow.some(
 			(h) =>
-				!s.holdings.some(
+				!relevantBefore.some(
 					(p) =>
 						p.uid === h.uid &&
 						p.fingerprint === h.fingerprint &&
@@ -108,6 +116,7 @@ async function currentEntry(
 			Math.abs(Date.now() - Number(book.exchangeTimestamp)) > 5000)
 	)
 		throw Error("price_changed");
+	const liveBook = [...holdings, ...nonSelfOrders];
 	const updated = allocate(
 		s.policy,
 		{
@@ -121,12 +130,16 @@ async function currentEntry(
 			maxPositions,
 			aiSlots,
 			aiLeverage,
+			held: holdings.length,
+			reserved: nonSelfOrders.length,
+			aiHeld: holdings.filter((p) => p.owner === "ai" || p.owner === "scanner").length,
+			aiReserved: nonSelfOrders.filter((o) => o.owner === "ai").length,
 			warn: risk.warn || s.account.warn,
 			remainingLoss: risk.remainingLossCapacity,
 		},
-		holdings,
+		liveBook,
 		{ ...q, capacity, spreadBps: ((ask - bid) * 20000) / (ask + bid) },
-		holdings
+		liveBook
 			.filter((p) =>
 				candidate.members.some(
 					(m) => m.symbol === p.symbol && m.side === p.side,
@@ -150,7 +163,7 @@ export async function executePortfolio(
 	assertCurrent: () => Promise<void>,
 	risk: () => LiveAccountRisk | null,
 ): Promise<DispatchOutcome> {
-	const check = async () => {
+	const check = async (forEntry: boolean) => {
 		await assertCurrent();
 		await assertRevision(db, s, Date.now());
 		if (
@@ -160,13 +173,21 @@ export async function executePortfolio(
 		)
 			throw Error("strategy_changed");
 		const ctx = dispatchContext.getStore();
+		const validSource = forEntry
+			? ctx?.job.sources.length === 1 &&
+				ctx.job.sources[0] === (s.signalBatch ? "scanner" : "periodic") &&
+				ctx.job.symbol === "ALL"
+			: Boolean(
+					ctx?.job.sources.length &&
+						ctx.job.sources.every((src) =>
+							["alert", "periodic", "scanner"].includes(src),
+						),
+				);
 		if (
 			!ctx?.valid ||
 			!ctx.leaseOwner ||
-			ctx.job.sources.length !== 1 ||
-			ctx.job.sources[0] !== (s.signalBatch ? "scanner" : "periodic") ||
+			!validSource ||
 			JSON.stringify(ctx.job.options.signalBatch) !== JSON.stringify(s.signalBatch) ||
-			ctx.job.symbol !== "ALL" ||
 			ctx.job.options.dispatchKind !== "portfolio" ||
 			ctx.job.options.epoch !== s.epoch ||
 			ctx.job.options.cycle !== s.cycle ||
@@ -174,8 +195,8 @@ export async function executePortfolio(
 		)
 			throw Error("lease_required");
 	};
-	await check();
 	const v = adjudicate(s, verdict.plan, Date.now());
+	await check(Boolean(v.entry));
 	const { openPositionTool, closePositionTool } = await import(
 		"../tools/trading/tradeExecution"
 	);
@@ -203,7 +224,7 @@ export async function executePortfolio(
 						price: q.entry,
 						quantity: sizing.quantity,
 						leverage: sizing.leverage,
-						beforeLeverage: check,
+						beforeLeverage: () => check(true),
 						beforeSend: async (intent, size, price, leverage) => {
 							try {
 								if (
@@ -218,7 +239,7 @@ export async function executePortfolio(
 								)
 									throw Error("request_changed");
 								await currentEntry(db, client, s, v, id, intent, risk());
-								await check();
+								await check(true);
 								await markSending(db, s, id, { intent, size, price, leverage });
 								sent = true;
 							} catch (e) {
@@ -308,12 +329,16 @@ export async function executePortfolio(
 		args: [Date.now(), s.snapshotId, JSON.stringify(v.plan)],
 	});
 	if (!claim.rowsAffected) throw Error("cycle_consumed");
-	await assertBookUnchanged(db, s);
+	await assertBookUnchanged(
+		db,
+		s,
+		v.exits.map((exit) => s.holdings.find((h) => h.uid === exit.uid)!.symbol),
+	);
 	let complete = true;
 	for (const exit of v.exits) {
 		const p = s.holdings.find((h) => h.uid === exit.uid)!;
 		const recheck = async () => {
-			await check();
+			await check(false);
 			const current = (
 				await db.execute({
 					sql: "SELECT * FROM positions WHERE position_uid=?",
@@ -402,10 +427,15 @@ export async function executePortfolio(
 			}
 			if (!verified) await latchAccountHalt(db, "portfolio_exit:" + p.uid);
 		}
+		const actionStatus = verified
+			? "settled"
+			: response.success || response.orderId || Number(response.closedSize) > 0
+				? "check_required"
+				: "rejected";
 		await db.execute({
 			sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=?",
 			args: [
-				verified ? "settled" : "check_required",
+				actionStatus,
 				JSON.stringify({
 					orderId: response.orderId,
 					quantity: response.closedSize,

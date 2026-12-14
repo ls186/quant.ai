@@ -1,4 +1,5 @@
 import type { QuantConfig } from "../quant/strategies";
+import type { Policy as PortfolioPolicy } from "../portfolio/policy";
 
 export interface CapitalScalingRatios {
   marginPerTradePct: number;
@@ -27,7 +28,7 @@ export interface CapitalScalingAccountRisk {
 }
 
 export interface CapitalScalingDiffItem {
-  group: "quant" | "account";
+  group: "quant" | "account" | "portfolio";
   key: string;
   label: string;
   current: number;
@@ -41,8 +42,10 @@ export interface CapitalScalingPlanInput {
   targetCapitalUsdt?: number;
   currentQuant: QuantConfig;
   currentAccount: CapitalScalingAccountRisk;
+  currentPortfolio?: PortfolioPolicy;
   includeQuantBudget?: boolean;
   includeAccountRisk?: boolean;
+  includePortfolioBudget?: boolean;
   accountStopLossRatio?: number;
   accountMaxLossPct?: number;
   ratios?: Partial<CapitalScalingRatios>;
@@ -56,12 +59,14 @@ export interface CapitalScalingPlan {
   needsAttention: boolean;
   includeQuantBudget: boolean;
   includeAccountRisk: boolean;
+  includePortfolioBudget: boolean;
   canApply: boolean;
   blockReason: string | null;
   warnings: string[];
   ratios: CapitalScalingRatios;
   proposedQuant: QuantConfig;
   proposedAccount: CapitalScalingAccountRisk;
+  proposedPortfolio?: PortfolioPolicy;
   changes: CapitalScalingDiffItem[];
   changedCount: number;
 }
@@ -103,6 +108,7 @@ export function buildCapitalScalingPlan(input: CapitalScalingPlanInput): Capital
 
   const includeQuantBudget = input.includeQuantBudget !== false;
   const includeAccountRisk = input.includeAccountRisk !== false;
+  const includePortfolioBudget = Boolean(input.currentPortfolio) && input.includePortfolioBudget === true;
 
   const ratios: CapitalScalingRatios = {
     marginPerTradePct: resolveRatio(input.ratios?.marginPerTradePct, DEFAULT_CAPITAL_SCALING_RATIOS.marginPerTradePct, 0.05, 0.5),
@@ -199,6 +205,37 @@ export function buildCapitalScalingPlan(input: CapitalScalingPlanInput): Capital
       }
     : { ...input.currentAccount };
 
+  let proposedPortfolio: PortfolioPolicy | undefined;
+  if (input.currentPortfolio) {
+    const p = input.currentPortfolio;
+    if (includePortfolioBudget) {
+      const pTradeLoss = clamp(round1(Math.max(1, targetCapitalUsdt * (p.riskPercent / 100) * 1.5)), 1, 1000);
+      const pAiLoss = clamp(round1(Math.max(pTradeLoss * 2, targetCapitalUsdt * 0.01)), pTradeLoss, 2000);
+      const pGroupLoss = clamp(round1(Math.max(pTradeLoss * 1.5, targetCapitalUsdt * 0.008)), pTradeLoss, pAiLoss);
+      const pAccountLoss = clamp(round1(Math.max(pAiLoss * 2, targetCapitalUsdt * ratios.portfolioLossPct)), pAiLoss, 5000);
+      const pDailyLoss = clamp(round1(Math.max(pAccountLoss, targetCapitalUsdt * ratios.dailyLossPct)), pAccountLoss, 5000);
+      const pMarginLimit = clamp(roundToStep(targetCapitalUsdt * 0.25, targetCapitalUsdt >= 200 ? 5 : 1, "nearest"), 10, 50000);
+      const pSymbolLimit = clamp(roundToStep(pMarginLimit * Math.max(1, p.leverage) * 2, 10, "nearest"), 20, 200000);
+      const pSideLimit = clamp(roundToStep(pSymbolLimit * 2.5, 10, "nearest"), pSymbolLimit, 500000);
+      const pGrossLimit = clamp(roundToStep(pSideLimit * 1.6, 10, "nearest"), pSideLimit, 1000000);
+      proposedPortfolio = {
+        ...p,
+        tradeLoss: pTradeLoss,
+        accountLoss: pAccountLoss,
+        aiLoss: pAiLoss,
+        dailyLoss: pDailyLoss,
+        groupLoss: pGroupLoss,
+        strategyLoss: pAiLoss,
+        grossLimit: pGrossLimit,
+        sideLimit: pSideLimit,
+        symbolLimit: pSymbolLimit,
+        marginLimit: pMarginLimit,
+      };
+    } else {
+      proposedPortfolio = { ...p };
+    }
+  }
+
   const changes: CapitalScalingDiffItem[] = [];
   if (includeQuantBudget) {
     const quantFields: Array<[keyof QuantConfig, string]> = [
@@ -244,11 +281,39 @@ export function buildCapitalScalingPlan(input: CapitalScalingPlanInput): Capital
     }
   }
 
+  if (includePortfolioBudget && input.currentPortfolio && proposedPortfolio) {
+    const portfolioFields: Array<[keyof PortfolioPolicy, string]> = [
+      ["tradeLoss", "组合单笔损失上限"],
+      ["aiLoss", "组合 AI 风险预算"],
+      ["groupLoss", "组合相关组风险预算"],
+      ["strategyLoss", "组合策略风险预算"],
+      ["accountLoss", "组合账户风险预算"],
+      ["dailyLoss", "组合日内损失预算"],
+      ["marginLimit", "组合单笔保证金上限"],
+      ["symbolLimit", "组合单币名义上限"],
+      ["sideLimit", "组合单方向名义上限"],
+      ["grossLimit", "组合总名义上限"],
+    ];
+    for (const [key, label] of portfolioFields) {
+      const current = Number(input.currentPortfolio[key]);
+      const proposed = Number(proposedPortfolio[key]);
+      changes.push({
+        group: "portfolio",
+        key: String(key),
+        label,
+        current,
+        proposed,
+        unit: "USDT",
+        changed: Math.abs(current - proposed) > 1e-9,
+      });
+    }
+  }
+
   const warnings: string[] = [];
   let blockReason: string | null = null;
 
-  if (!includeQuantBudget && !includeAccountRisk) {
-    blockReason = "请至少勾选一项要联动更新的参数组（15m 量化预算或账户风控线）";
+  if (!includeQuantBudget && !includeAccountRisk && !includePortfolioBudget) {
+    blockReason = "请至少勾选一项要联动更新的参数组（15m 量化预算、账户风控线或 AI 组合预算）";
   } else if (liveEquityUsdt <= 0) {
     blockReason = "当前实时账户权益不可用，请刷新后再试";
   } else if (!Number.isFinite(targetCapitalUsdt) || targetCapitalUsdt < 20 || targetCapitalUsdt > 100_000) {
@@ -272,12 +337,14 @@ export function buildCapitalScalingPlan(input: CapitalScalingPlanInput): Capital
     needsAttention,
     includeQuantBudget,
     includeAccountRisk,
+    includePortfolioBudget,
     canApply: blockReason === null,
     blockReason,
     warnings,
     ratios,
     proposedQuant,
     proposedAccount,
+    ...(proposedPortfolio ? { proposedPortfolio } : {}),
     changes,
     changedCount: changes.filter((c) => c.changed).length,
   };

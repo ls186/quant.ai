@@ -77,16 +77,27 @@ export async function assertNoPending(
 		).rows.length
 	)
 		throw new OrderNotSubmittedError("quant_pending");
-	if (
-		tables.has("llm_resting_orders") &&
-		(
-			await db.execute({
-				sql: "SELECT 1 FROM llm_resting_orders WHERE environment=? AND (status IN ('uncertain','preparing') OR (status='open' AND ?=1)) LIMIT 1",
-				args: [env, exclusive ? 1 : 0],
-			})
-		).rows.length
-	)
-		throw new OrderNotSubmittedError("resting_pending");
+	if (tables.has("llm_resting_orders")) {
+		const restingCols = new Set(
+			(await db.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)),
+		);
+		const ownerExpr = restingCols.has("owner")
+			? restingCols.has("intent_note")
+				? "COALESCE(NULLIF(owner,''), CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END)"
+				: "COALESCE(owner,'')"
+			: restingCols.has("intent_note")
+				? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
+				: "''";
+		if (
+			(
+				await db.execute({
+					sql: `SELECT 1 FROM llm_resting_orders WHERE environment=? AND (status IN ('uncertain','preparing') OR (status='open' AND ${ownerExpr}<>'midterm_4h_trend' AND ?=1)) LIMIT 1`,
+					args: [env, exclusive ? 1 : 0],
+				})
+			).rows.length
+		)
+			throw new OrderNotSubmittedError("resting_pending");
+	}
 }
 // Account-wide writer, not a symbol lock. Every increase rechecks ownership
 // at the adapter boundary. Expiring a writer never frees a submitted reservation.

@@ -21,6 +21,12 @@ window.QuantEnglish = Object.freeze({
     '扫描触发': 'Scanner event',
     '周期触发': 'Scheduled',
     '请先启用统一调度，再启用扫描事件。': 'Enable unified dispatch before scanner events.',
+    '请先开启扫描页的信号过滤管线，再启用仅扫描事件。': 'Enable the scanner signal pipeline before using scanner-events-only mode.',
+    '组合设置已保存（请开启扫描页过滤管线以接收扫描事件）': 'Portfolio settings saved. Enable the scanner signal pipeline to receive scan events.',
+    '组合设置已保存（当前主模式非 AI 交易循环，切换后生效）': 'Portfolio settings saved. Switch the primary mode to AI trading loop to activate.',
+    ' · 扫描管线未就绪': ' · Scan pipeline inactive',
+    '默认关闭以节省 CPU 与数据库写入；开启后可驱动独立信号扫描及组合 AI 的事件/混合触发，关闭时不影响 15m 多策略量化与 4H 中长线趋势引擎。': 'Off by default to save CPU and database writes. Enabling it drives standalone scanning and Portfolio AI event/hybrid triggers; turning it off does not affect 15m multi-quant or the 4H trend engine.',
+    '联动 AI 组合预算（10 项固定 USDT 风险与敞口上限）': 'Scale AI portfolio budgets (10 fixed USDT risk and exposure caps)',
     '持仓数 {count}': '{count} positions',
     '已选择 AI 交易循环，量化开关保持不变。': 'AI loop selected. Quant switches are unchanged.',
     '已选择信号扫描，量化开关保持不变。': 'Signal scanning selected. Quant switches are unchanged.',
@@ -425,4 +431,5 @@ window.QuantEnglish = Object.freeze({
     ' · 总开关关闭': ' · Master switch off',
     ' · 总开关状态未知': ' · Master switch status unknown',
     '运行模式状态未知': 'Mode unknown',
+    '此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。': 'This mode submits live real-fund orders on Binance mainnet. Enter 确认启用组合正式盘实盘执行 to continue.',
 });

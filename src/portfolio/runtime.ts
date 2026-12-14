@@ -185,16 +185,21 @@ export async function runPortfolio(
 	);
 	const allowed = readOnly ? (options.focusSymbols ?? []) : await getPortfolioSymbols();
 	if (batch?.signals.some(item=>!allowed.includes(item.symbol))) throw Error("portfolio_scope");
+	const reviewCanExecute = readOnly && policy.mode === "execute" && Boolean(dispatchContext.getStore());
 	const s = await capturePortfolio({
 		db,
 		client: createExchangeClient(),
-		policy: readOnly || batch?.signals.every(e => e.readOnly) ? { ...policy, mode: "shadow" } : policy,
+		policy:
+			(readOnly && !reviewCanExecute) || batch?.signals.every((e) => e.readOnly)
+				? { ...policy, mode: "shadow" }
+				: policy,
 		epoch,
 		cycle: options.cycle,
 		allowed,
 		signalBatch: batch,
 		reviewSignals: readOnly ? options.reviewSignals : undefined,
 		risk: getLatestLiveAccountRisk,
+		marketGate: true,
 		eventRisk: async () => {
 			const r = await evaluateCurrentEventRisk("open", { client: db });
 			return {

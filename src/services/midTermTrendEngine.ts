@@ -348,7 +348,16 @@ export async function runMidTerm4hTrendScan(
     "MIDTERM_4H_TREND_SYMBOLS",
     process.env.MIDTERM_4H_TREND_SYMBOLS || DEFAULT_MIDTERM_4H_SYMBOLS,
   );
-  const symbols = parseConfiguredSymbols(symbolsRaw);
+  const configuredSymbols = parseConfiguredSymbols(symbolsRaw);
+  const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
+  const filterMode = await getSymbolFilterMode().catch(() => "whitelist" as const);
+  const whitelistSet = filterMode === "whitelist" ? new Set((await getWhitelist().catch(() => [])).map((s) => s.toUpperCase())) : null;
+  const blacklistSet = new Set((await getBlacklist().catch(() => [])).map((s) => s.toUpperCase()));
+  const symbols = configuredSymbols.filter((s) => {
+    if (blacklistSet.has(s)) return false;
+    if (whitelistSet && whitelistSet.size > 0 && !whitelistSet.has(s)) return false;
+    return true;
+  });
   const envId = quantEnvironment().id;
 
   const existing = await db.execute({

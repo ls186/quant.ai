@@ -3467,7 +3467,7 @@ class TradingMonitor {
                     <span>方向 <strong>${this.escapeHtml(sides)}</strong></span>
                 </div>
                 ${this.formatDecisionAuditNotices(log)}
-                <p class="decision-home-excerpt">${this.escapeHtml(view.excerpt || '暂无决策摘要')}</p>
+                <p class="decision-home-excerpt" translate="no">${this.escapeHtml(view.excerpt || '暂无决策摘要')}</p>
                 <div class="decision-home-footer">
                     <span>完整分析与执行记录</span>
                     <button type="button" class="cyber-btn" data-open-latest-decision aria-haspopup="dialog">查看详情</button>
@@ -3682,7 +3682,7 @@ class TradingMonitor {
                             <span class="decision-chip is-${actionToneClass}">动作 ${view.actionCount}${view.actionErrors ? ` / 失败 ${view.actionErrors}` : ''}</span>
                         </div>
                     </div>
-                    <p class="decision-history-excerpt">${this.escapeHtml(view.excerpt)}</p>
+                    <p class="decision-history-excerpt" translate="no">${this.escapeHtml(view.excerpt)}</p>
                 </div>
                 <div class="decision-history-metrics">
                     <div><span>${this.escapeHtml(priceMetric.label)}</span><strong class="decision-metric-value">${priceMetric.html}</strong></div>
@@ -8536,20 +8536,26 @@ class TradingMonitor {
         }
         const scan = document.getElementById('ops-scanner-status');
         if (scan && safety) {
-            QuantI18n.bind(scan.previousElementSibling, eventScan ? '组合行情扫描' : '独立扫描交易');
-            const scheduled = eventScan
+            const isPortfolioScan = eventScan || Boolean(safety.scanner?.portfolioSource);
+            QuantI18n.bind(scan.previousElementSibling, isPortfolioScan ? '组合行情扫描' : '独立扫描交易');
+            const scheduled = isPortfolioScan
                 ? sourceActive
-                : safety.scanner?.isRunning;
+                : Boolean(safety.scanner?.isRunning && !safety.scanner?.portfolioSource);
             this.setOpsText('ops-scanner-status', scheduled ? '运行中' : '停止', scheduled ? 'ok' : 'warn');
         }
         const badge = document.getElementById('wallet-mode-badge');
         if (!badge || !mode) return;
         const name = mode === 'market_scanner' ? '信号扫描' : !portfolio ? 'LLM轮询'
             : policy.mode === 'execute' ? '组合执行' : '组合影子评估';
-        const trigger = portfolio && ({hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期'})[policy.trigger];
-        const scheduled = mode === 'market_scanner' ? safety?.scanner?.isRunning : safety?.tradingLoop?.tradingLoopScheduled;
+        const effectiveTrigger = portfolio ? (policy.trigger || 'periodic') : null;
+        const trigger = portfolio && ({hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期'})[effectiveTrigger];
+        const scheduled = mode === 'market_scanner'
+            ? Boolean(safety?.scanner?.isRunning && !safety?.scanner?.portfolioSource)
+            : safety?.tradingLoop?.tradingLoopScheduled;
+        const eventNotReady = portfolio && effectiveTrigger === 'event' && safety && !sourceActive;
         const suffix = master === false ? ' · 总开关关闭' : master === undefined ? ' · 总开关状态未知'
-            : scheduled === false ? ' · 主循环未调度' : '';
+            : scheduled === false ? ' · 主循环未调度'
+            : eventNotReady ? ' · 扫描管线未就绪' : '';
         QuantI18n.bind(badge, t => t(name) + (trigger ? ' · ' + t(trigger) : '') + (suffix ? t(suffix) : ''));
         badge.classList.toggle('mode-scanner', mode === 'market_scanner');
         badge.classList.toggle('mode-loop', mode !== 'market_scanner');
@@ -8661,6 +8667,9 @@ class TradingMonitor {
             const data = await res.json();
             if (res.ok && data.success) {
                 await this.loadOperationMode();
+                window.refreshOperationModeBanners?.();
+                this.loadOpsSafetyStatus?.();
+                window.scannerManager?.updateStatus?.();
                 const tip = data.tradingLoopsEnabled === false
                     ? `${data.message || '模式已保存，自动交易总开关已关闭，未启动循环'}。请前往配置启用自动交易循环，并保存并生效。`
                     : data.starting === true ? '模式已保存，正在后台启动；请在对应页面确认实际运行状态。'
@@ -9016,7 +9025,13 @@ class TradingMonitor {
         setText('news-insight-snapshot-time', latest?.completedAt ? localTime(latest.completedAt) : '--');
         const summary = document.getElementById('news-insight-summary');
         if (summary) {
-            summary.textContent = latest?.summary || '暂无新闻洞察快照';
+            if (latest?.summary) {
+                summary.setAttribute('translate', 'no');
+                summary.textContent = latest.summary;
+            } else {
+                summary.removeAttribute('translate');
+                summary.textContent = '暂无新闻洞察快照';
+            }
         }
 
         const feedList = document.getElementById('news-insight-feeds');
@@ -9932,6 +9947,7 @@ class TradingMonitor {
         if (!scope) return {};
         const allowedKeys = new Set(
             Array.from(scope.querySelectorAll('[id^="cfg-"]'))
+                .filter((el) => !el.closest('[hidden]'))
                 .map((el) => String(el.id || '').replace(/^cfg-/, ''))
                 .filter(Boolean)
         );

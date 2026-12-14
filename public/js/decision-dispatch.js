@@ -106,7 +106,11 @@
       box.append(summary(`${job.symbol} · ${job.sources.map(s => sourceMap[s] || s).join('＋')}`, statusMap[job.status] || job.status, time(job.createdAt)));
       box.append(node('p', `合并 ${job.events.length} 个触发事件`, 'audit-meta'));
       for (const t of job.options.dispatchTriggers || []) box.append(node('p', `${sourceMap[t.source] || t.source}：${t.details}`));
-      if (job.result) box.append(node('p', job.result.message));
+      if (job.result) {
+        const msg = node('p', job.result.message);
+        msg.setAttribute('translate', 'no');
+        box.append(msg);
+      }
       if (job.modelCall) {
         const call = job.modelCall, usage = call.usage || {};
         const count = v => Number.isFinite(v) ? String(v) : '未知';
@@ -123,7 +127,9 @@
       if (job.retry?.nextRetryAt) box.append(node('p', `本次任务记录的重试下限：${time(job.retry.nextRetryAt)} · 连续失败 ${job.retry.failures} 次。当前安排以持仓评估覆盖区为准。`, 'audit-meta'));
       for (const r of job.reviews || []) {
         const review = node('section', undefined, 'audit-position');
-        review.append(node('strong', `${actionMap[r.action] || r.action}${r.percentage ? ' · ' + r.percentage + '%' : ''}`), node('p', r.reason));
+        const reasonNode = node('p', r.reason);
+        reasonNode.setAttribute('translate', 'no');
+        review.append(node('strong', `${actionMap[r.action] || r.action}${r.percentage ? ' · ' + r.percentage + '%' : ''}`), reasonNode);
         review.append(node('p', `${r.valid ? '有效评估' : '仓位已变化／身份无效，未刷新覆盖'} · ${r.positionUid}`, 'audit-meta'));
         box.append(review);
       }
@@ -138,11 +144,20 @@
           let label = states[e.status] || '工具记录';
           if (e.toolName) label = e.toolName + ' · ' + (e.isError || e.output?.success === false ? '工具返回失败' : e.output === undefined ? '尚无返回结果' : '已记录返回结果');
           if (e.status === 'returned' && typeof e.result?.success === 'boolean') label = e.result.success ? '工具返回成功' : '工具返回失败';
-          box.append(node('p', `${label}${e.reason || e.message || e.result?.message ? ' · ' + (e.reason || e.message || e.result?.message) : ''}`));
+          const detailText = e.reason || e.message || e.result?.message;
+          const entryLine = node('p', label);
+          if (detailText) {
+            const detailSpan = node('span', ' · ' + detailText);
+            detailSpan.setAttribute('translate', 'no');
+            entryLine.append(detailSpan);
+          }
+          box.append(entryLine);
         }
         if (key === 'trading') box.append(node('p', '工具返回不等于成交，成交以订单及仓位核对结果为准。', 'audit-meta'));
         const raw = node('details', undefined, 'audit-raw');
-        raw.append(node('summary', '查看完整记录'), node('pre', JSON.stringify(entries, null, 2)));
+        const rawPre = node('pre', JSON.stringify(entries, null, 2));
+        rawPre.setAttribute('translate', 'no');
+        raw.append(node('summary', '查看完整记录'), rawPre);
         box.append(raw);
       }
       if (!groups.trading.length) box.append(node('p', '没有交易执行回报；分析工具调用和评估建议不等于成交。', 'audit-meta'));

@@ -15,6 +15,7 @@
     mlPctInput: document.getElementById('cs-ml-pct'),
     includeQuant: document.getElementById('cs-include-quant'),
     includeAccount: document.getElementById('cs-include-account'),
+    includePortfolio: document.getElementById('cs-include-portfolio'),
     confirmCheck: document.getElementById('cs-confirm-check'),
     banner: document.getElementById('cs-banner'),
     tbody: document.getElementById('cs-diff-tbody'),
@@ -28,7 +29,8 @@
   let busy = false;
   let previewTimer = null;
   let revision = 0;
-  let queued = false;
+  let queuedInput = false;
+  let portfolioTouched = false;
   const readOnly = () => document.getElementById('tab-config')?.dataset.configReadonly !== '0';
   const t = key => window.QuantI18n?.t(key) || key;
   const canApply = () => !readOnly() && !busy && latestPlan?.canApply &&
@@ -148,8 +150,8 @@
         const tdGroup = document.createElement('td');
         tdGroup.dataset.label = '分组';
         const tag = document.createElement('span');
-        tag.className = `cs-group-tag ${item.group === 'quant' ? 'is-quant' : 'is-account'}`;
-        tag.textContent = item.group === 'quant' ? '15m 量化' : '账户风控';
+        tag.className = `cs-group-tag ${item.group === 'quant' ? 'is-quant' : item.group === 'portfolio' ? 'is-portfolio' : 'is-account'}`;
+        tag.textContent = item.group === 'quant' ? '15m 量化' : item.group === 'portfolio' ? '组合 AI' : '账户风控';
         tdGroup.append(tag);
 
         const tdName = document.createElement('td');
@@ -188,7 +190,10 @@
   }
 
   async function loadPreview(options = {}) {
-    if (busy) { queued = true; return; }
+    if (busy) {
+      if (options.useInput || options.refresh) queuedInput = true;
+      return;
+    }
     const requested = ++revision;
     latestPlan = null;
     if (els.confirmCheck) els.confirmCheck.checked = false;
@@ -213,6 +218,9 @@
       }
       if (els.includeQuant) params.set('includeQuantBudget', String(els.includeQuant.checked));
       if (els.includeAccount) params.set('includeAccountRisk', String(els.includeAccount.checked));
+      if (els.includePortfolio && (portfolioTouched || options.useInput)) {
+        params.set('includePortfolioBudget', String(els.includePortfolio.checked));
+      }
       if (els.slRatioInput && els.slRatioInput.value.trim() !== '') {
         const pct = Number(els.slRatioInput.value);
         if (Number.isFinite(pct) && pct > 0) params.set('accountStopLossRatio', String(pct / 100));
@@ -228,13 +236,16 @@
       const data = await readResult(res);
       if (requested !== revision) return;
       if (!res.ok || !data.success || !data.plan) throw new Error(data.message || '读取本金联动预览失败');
+      if (els.includePortfolio && !portfolioTouched && typeof data.plan.includePortfolioBudget === 'boolean') {
+        els.includePortfolio.checked = data.plan.includePortfolioBudget;
+      }
       renderPlan(data, Boolean(options.useInput));
     } catch (err) {
       setStatus(`预览失败：${err.message || err}`, 'error');
     } finally {
       busy = false;
       if (els.refreshBtn) els.refreshBtn.disabled = false;
-      if (queued) { queued = false; schedulePreview(); }
+      if (queuedInput) { queuedInput = false; schedulePreview(); }
       updateApplyState();
     }
   }
@@ -266,6 +277,7 @@
         targetCapitalUsdt: Number(els.targetInput?.value || latestPlan.targetCapitalUsdt),
         includeQuantBudget: els.includeQuant ? els.includeQuant.checked : true,
         includeAccountRisk: els.includeAccount ? els.includeAccount.checked : true,
+        includePortfolioBudget: els.includePortfolio ? els.includePortfolio.checked : false,
         accountStopLossRatio: Number.isFinite(slPct) ? slPct / 100 : 0.82,
         accountMaxLossPct: Number.isFinite(mlPct) ? mlPct / 100 : 0.15,
       };
@@ -295,7 +307,7 @@
     } finally {
       busy = false;
       if (els.confirmCheck) els.confirmCheck.checked = false;
-      if (queued) { queued = false; schedulePreview(); }
+      if (queuedInput) { queuedInput = false; schedulePreview(); }
       updateApplyState();
     }
   }
@@ -307,6 +319,7 @@
   els.mlPctInput?.addEventListener('input', schedulePreview);
   els.includeQuant?.addEventListener('change', schedulePreview);
   els.includeAccount?.addEventListener('change', schedulePreview);
+  els.includePortfolio?.addEventListener('change', () => { portfolioTouched = true; schedulePreview(); });
   els.confirmCheck?.addEventListener('change', updateApplyState);
 
   els.fillEquityBtn?.addEventListener('click', () => {

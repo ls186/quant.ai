@@ -27,10 +27,12 @@
 	};
 	for (const [key, label] of Object.entries(labels)) {
 		const item = node("label"),
-			title = node("span", label),
+			title = node("span"),
+			titleText = node("span", label),
 			input = node("input");
 		item.className = "cfg-item";
 		title.className = "stat-label";
+		title.append(titleText);
 		input.className = "cyber-input";
 		input.id = "portfolio-" + key;
 		input.type = "number";
@@ -43,7 +45,16 @@
 	}
 	let epoch = null,
 		busy = false,
-		executionAvailable = false;
+		executionAvailable = false,
+		executionNetwork = "testnet",
+		executionPhrase = "确认启用组合测试网执行",
+		lastCycles = null;
+	const modeLabels = { execute: "组合执行", shadow: "影子模式", legacy: "传统模式" };
+	const statusLabels = {
+		planning: "评估中", validated: "已校验", reserved: "已预留", sending: "发单中",
+		settled: "已结清", released: "已释放", uncertain: "待核验", rejected: "已拒绝",
+		reviewed: "已评估", shadow: "影子模式", reviewing: "评估中", check_required: "待核验", expired: "已过期",
+	};
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
 	function lock() {
@@ -55,6 +66,7 @@
 		el("load").disabled = el("reload").disabled = busy;
 	}
 	function render(cycles) {
+		lastCycles = cycles;
 		const area = el("history");
 		area.replaceChildren();
 		if (!cycles.length) area.append(node("p", "暂无组合决策记录"));
@@ -63,12 +75,14 @@
 			box.className = "trading-audit";
 			const header = node("summary");
 			header.className = "cfg-mini-title";
+			const modeText = window.QuantI18n.t(modeLabels[c.mode] || c.mode);
+			const statusText = window.QuantI18n.t(statusLabels[c.status] || c.status);
 			header.textContent =
 				new Date(c.asOf).toLocaleString(document.documentElement.lang) +
 				" · " +
-				c.mode +
+				modeText +
 				" · " +
-				c.status;
+				statusText;
 			box.append(
 				header,
 				node(
@@ -126,12 +140,12 @@
 		if (save && Object.values(fields).some((f) => !f.reportValidity())) return;
 		let confirmation;
 		if (save && el("mode").value === "execute") {
-			confirmation = window.prompt(
-				window.QuantI18n.t(
-					"此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。",
-				),
-			);
-			if (confirmation !== "确认启用组合测试网执行") return;
+			const promptText =
+				executionNetwork === "live"
+					? "此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。"
+					: "此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。";
+			confirmation = window.prompt(window.QuantI18n.t(promptText));
+			if (confirmation !== executionPhrase) return;
 		}
 		const policy = {
 			mode: el("mode").value,
@@ -163,14 +177,26 @@
 				el("mode").value = data.policy.mode;
 				el("trigger").value = data.policy.trigger || "periodic";
 				executionAvailable = data.executionAvailable ?? executionAvailable;
-				bind(el("feedback"), save ? "组合设置已保存" : "已读取组合设置");
+				executionNetwork = data.executionNetwork || executionNetwork;
+				executionPhrase = data.executionPhrase || executionPhrase;
+				const warnKey =
+					save && data.warnings?.includes("portfolio_pipeline_disabled")
+						? "组合设置已保存（请开启扫描页过滤管线以接收扫描事件）"
+						: save && data.warnings?.includes("operation_mode_not_trading_loop")
+							? "组合设置已保存（当前主模式非 AI 交易循环，切换后生效）"
+							: save ? "组合设置已保存" : "已读取组合设置";
+				bind(el("feedback"), warnKey);
 			}
-			if (save) window.refreshOperationMode?.();
+			if (save) {
+				window.refreshOperationMode?.();
+				window.monitor?.loadOpsSafetyStatus?.();
+			}
 			if (data.cycles) render(data.cycles);
 			if (cycleId && data.cycles?.[0]?.id === cycleId) el("history").firstElementChild.open = true;
 		} catch (e) {
 			const message =
 				e.message === "portfolio_dispatch_required" ? "请先启用统一调度，再启用扫描事件。" :
+				e.message === "portfolio_pipeline_required" ? "请先开启扫描页的信号过滤管线，再启用仅扫描事件。" :
 				e.message === "portfolio_version_conflict"
 					? "组合设置已变化，请重新读取"
 					: "组合请求失败，请检查参数及登录状态";
@@ -200,5 +226,8 @@
 		el("audit").scrollIntoView({block:"start"});
 	});
 	window.addEventListener("quant:config-readonly-change", lock);
+	document.addEventListener("quant:locale", () => {
+		if (lastCycles) render(lastCycles);
+	});
 	lock();
 })();

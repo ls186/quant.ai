@@ -65,12 +65,13 @@ export type SnapshotInput = {
 	exitPermission?: { strategy: string; allowed: boolean };
 };
 const hour = 3600000;
+export const portfolioQuoteMaxAgeMs = 30000;
 
 function metrics(m: Market, now: number) {
 	if (
 		!Number.isSafeInteger(m.observedAt) ||
 		m.observedAt > now ||
-		now - m.observedAt > 30000
+		now - m.observedAt > portfolioQuoteMaxAgeMs
 	)
 		throw Error("stale_quote");
 	if (
@@ -171,7 +172,7 @@ export async function buildPortfolioSnapshot(
 	if (
 		account.held !== holdings.length ||
 		account.reserved !== orders.length ||
-		account.aiHeld !== holdings.filter((p) => p.owner === "ai").length ||
+		account.aiHeld !== holdings.filter((p) => p.owner === "ai" || p.owner === "scanner").length ||
 		account.aiReserved !== orders.filter((o) => o.owner === "ai").length
 	)
 		blocks.add("count_mismatch");

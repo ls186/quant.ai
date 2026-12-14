@@ -1,5 +1,5 @@
 import { observedFundingRate } from "../services/fundingRateHistory";
-import { decisionOwnerLabel } from "../quant/quantPositionOwnership";
+import { decisionOwnerLabel, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { configuration as portfolioConfiguration } from "../portfolio/store";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import {buildScannerDecisionAudit} from "../scanner/utils/scannerDecisionAudit";
@@ -1910,6 +1910,9 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
     }
 
     for (const pos of positionsForForcedRisk) {
+      if (isQuantManagedPosition(pos.localRow || pos)) {
+        continue;
+      }
       const symbol = pos.symbol;
       const side = pos.side;
       const leverage = pos.leverage;
@@ -3220,8 +3223,9 @@ export async function startTradingLoop(options?: {
   if (!isCurrent()) return;
   const source = portfolioBridge(dbClient, () => generation === tradingLifecycleGeneration, minutes => {
     const state = tradingLoopScheduler?.getStatus();
+    const reserveMs = Math.min(Math.max(1, minutes - 2) * 60000, Math.floor(intervalMs * 0.4));
     return !state || state.running ||
-      Date.parse(state.nextRunAt || "") - Date.now() < Math.max(1, minutes - 2) * 60000;
+      Date.parse(state.nextRunAt || "") - Date.now() < reserveMs;
   });
   stopPortfolioBridge = source.stop;
   portfolioScanner = createSerialTaskScheduler({
@@ -3296,8 +3300,10 @@ let MONITOR_CONSUME_ONLY = false;
 
 export async function startSignalMonitor(opts?: { consumeTasksOnly?: boolean; isCurrent?: () => boolean }) {
   const generation = tradingLifecycleGeneration;
-  if (!(await isTradingLoopsEnabled()) || !SIGNAL_TRIGGER_ENABLED) return;
+  if (!(await isTradingLoopsEnabled())) return;
   const mode = await getOperationMode();
+  const portfolioReviewActive = mode === "trading_loop" && (await portfolioConfiguration(dbClient)).policy.mode !== "legacy";
+  if (!SIGNAL_TRIGGER_ENABLED && !portfolioReviewActive) return;
   if (generation !== tradingLifecycleGeneration || opts?.isCurrent?.() === false) return;
   MONITOR_CONSUME_ONLY = !!opts?.consumeTasksOnly || mode === "market_scanner";
   if (signalMonitorScheduler) return;
@@ -3334,6 +3340,7 @@ async function checkAndTriggerSignals() {
         return;
       }
     }
+    if (!SIGNAL_TRIGGER_ENABLED) return;
     // 决策执行期间禁用信号触发
     if (isDecisionRunning && !(await loadDispatchConfig(dbClient)).enabled) {
       logger.info("跳过信号触发：交易决策正在执行");

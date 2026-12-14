@@ -205,13 +205,19 @@ export class DecisionDispatcher {
               await tx.execute(statement(JOB+candidate.id,candidate));continue;
             }
           }
-          const last=await read<{at:number}>(tx,'decision-last:'+candidate.environment+':'+candidate.symbol);
+          const isPortfolioReview = candidate.options?.dispatchKind === 'portfolio' && Boolean(candidate.options?.review);
+          const last=isPortfolioReview ? undefined : await read<{at:number}>(tx,'decision-last:'+candidate.environment+':'+candidate.symbol);
           if(!last||now()-last.at>=config.minIntervalMinutes*60000){job=candidate;break;}
         }
         if(!job){await tx.commit();return;}
         owner=randomUUID();job.status='running';job.updatedAt=now();
         await tx.execute(statement(LEASE,{owner,until:now()+leaseMs}));await tx.execute(statement(JOB+job.id,job));
-        claimedAt=now();await tx.execute(statement('decision-last:'+job.environment+':'+job.symbol,{at:claimedAt}));await tx.commit();
+        claimedAt=now();
+        const isPortfolioReviewJob = job.options?.dispatchKind === 'portfolio' && Boolean(job.options?.review);
+        if (!isPortfolioReviewJob) {
+          await tx.execute(statement('decision-last:'+job.environment+':'+job.symbol,{at:claimedAt}));
+        }
+        await tx.commit();
       }catch(e){await tx.rollback();throw e;}finally{tx.close();}
       if(!job)return;
       const context={job,positions:[] as any[],valid:true,leaseOwner:owner};let executionEntered=false;

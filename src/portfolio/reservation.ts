@@ -6,31 +6,78 @@ import { configuration } from "./store";
 import { assertNoPending } from "./admission";
 import { digest } from "./policy";
 import { positionFingerprint } from "../services/decisionDispatch";
+import { isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { quantEnvironment } from "../quant/environment";
+
+export const PORTFOLIO_TESTNET_CONFIRM_PHRASE = "确认启用组合测试网执行";
+export const PORTFOLIO_LIVE_CONFIRM_PHRASE = "确认启用组合正式盘实盘执行";
+
+export function portfolioLiveExecutionAllowed() {
+	return process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION === "true";
+}
+
+export function requiredPortfolioExecutionPhrase() {
+	return quantEnvironment().network === "live"
+		? PORTFOLIO_LIVE_CONFIRM_PHRASE
+		: PORTFOLIO_TESTNET_CONFIRM_PHRASE;
+}
 
 export function executionAvailable() {
 	const env = quantEnvironment();
-	return (
-		env.exchange === "binance" &&
-		env.network === "testnet" &&
-		env.account !== "unconfigured" &&
-		process.env.BINANCE_USE_TESTNET === "true"
-	);
+	if (env.exchange !== "binance" || env.account === "unconfigured") return false;
+	if (env.network === "testnet") return process.env.BINANCE_USE_TESTNET === "true";
+	if (env.network === "live") {
+		return (
+			process.env.BINANCE_USE_TESTNET === "false" &&
+			portfolioLiveExecutionAllowed()
+		);
+	}
+	return false;
 }
 export async function assertBookUnchanged(
 	db: Pick<Client, "execute">,
 	s: PortfolioSnapshot,
+	focusSymbols?: string | ReadonlyArray<string>,
 ) {
 	const rows = (
 		await db.execute(
 			"SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0",
 		)
 	).rows;
+	if (!focusSymbols) {
+		if (
+			rows.length !== s.holdings.length ||
+			rows.some(
+				(r) =>
+					!s.holdings.some(
+						(p) =>
+							p.uid === r.position_uid &&
+							p.fingerprint === positionFingerprint(r),
+					),
+			)
+		)
+			throw Error("portfolio_inventory_changed");
+		return;
+	}
+	const symbolSet = new Set(
+		Array.isArray(focusSymbols) ? focusSymbols : [focusSymbols],
+	);
+	const relevantNow = rows.filter(
+		(r) =>
+			!isQuantManagedPosition({
+				source: r.source,
+				opened_strategy: r.opened_strategy,
+				intent_note: r.intent_note,
+			}) || symbolSet.has(String(r.symbol).replace(/_USDT$/, "")),
+	);
+	const relevantBefore = s.holdings.filter(
+		(p) => p.owner !== "quant" || symbolSet.has(p.symbol),
+	);
 	if (
-		rows.length !== s.holdings.length ||
-		rows.some(
+		relevantNow.length !== relevantBefore.length ||
+		relevantNow.some(
 			(r) =>
-				!s.holdings.some(
+				!relevantBefore.some(
 					(p) =>
 						p.uid === r.position_uid &&
 						p.fingerprint === positionFingerprint(r),
@@ -72,7 +119,7 @@ export async function reserveEntry(
 	const tx = await db.transaction("write");
 	try {
 		await assertRevision(tx, s, now);
-		await assertBookUnchanged(tx, s);
+		await assertBookUnchanged(tx, s, q.symbol);
 		const writer = await tx.execute({
 			sql: "SELECT 1 FROM system_config WHERE key=? AND json_extract(value,'$.until')>?",
 			args: ["entry-writer:" + s.environment, now],
@@ -82,7 +129,7 @@ export async function reserveEntry(
 			sql: "SELECT id FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled')",
 			args: [s.environment],
 		});
-		if (active.rows.length || s.orders.length)
+		if (active.rows.length || s.orders.some((o) => o.owner !== "quant" || o.symbol === q.symbol))
 			throw Error("risk_reservation_pending");
 		await assertNoPending(tx, s.environment, true);
 		const claim = await tx.execute({
@@ -133,7 +180,17 @@ export async function markSending(
 	try {
 		const now = Date.now();
 		await assertRevision(tx, s, now);
-		await assertBookUnchanged(tx, s);
+		const target = (
+			await tx.execute({
+				sql: "SELECT symbol FROM account_risk_reservations WHERE id=? AND cycle_id=?",
+				args: [id, s.snapshotId],
+			})
+		).rows[0];
+		await assertBookUnchanged(
+			tx,
+			s,
+			target?.symbol ? String(target.symbol) : undefined,
+		);
 		const row = await tx.execute({
 			sql: "UPDATE account_risk_reservations SET status='sending',revision=revision+1,updated=? WHERE id=? AND cycle_id=? AND status='reserved' AND quantity>=?",
 			args: [now, id, s.snapshotId, Math.abs(request.size)],

@@ -511,4 +511,85 @@ export async function recoverPortfolio(db: Client, client: IExchangeClient) {
 			continue;
 		await latchAccountHalt(db, "portfolio_uncertain:" + id);
 	}
+	await reconcilePendingPortfolioExits(db, client, env);
+}
+
+/**
+ * Reconcile portfolio exit actions stuck in `check_required` (e.g. transient protection
+ * sync or readBook failure right after a filled close/reduce) so verified exits settle
+ * and `portfolio_exit:<uid>` halts can clear via reconciled halt recovery.
+ */
+export async function reconcilePendingPortfolioExits(
+	db: Client,
+	client: IExchangeClient,
+	env = quantEnvironment().id,
+) {
+	const tables = new Set(
+		(await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map((r) => String(r.name)),
+	);
+	if (!tables.has("ai_portfolio_actions") || !tables.has("ai_portfolio_cycles")) return;
+	const pendingExits = (
+		await db.execute({
+			sql: `SELECT a.cycle_id, a.target, a.receipt
+			      FROM ai_portfolio_actions a
+			      JOIN ai_portfolio_cycles c ON c.id = a.cycle_id
+			      WHERE c.environment = ? AND a.target LIKE 'position:%' AND a.status = 'check_required'`,
+			args: [env],
+		})
+	).rows;
+	if (!pendingExits.length) return;
+	const { readBook } = await import("./capture");
+	const { defaults } = await import("./policy");
+	for (const row of pendingExits) {
+		const target = String(row.target);
+		const uid = target.slice("position:".length);
+		const cycleId = String(row.cycle_id);
+		let receipt: { orderId?: string; quantity?: number } | null = null;
+		try {
+			receipt = row.receipt ? JSON.parse(String(row.receipt)) : null;
+		} catch {
+			receipt = null;
+		}
+		const orderId = String(receipt?.orderId || "");
+		const closedQty = Number(receipt?.quantity);
+		if (!uid || !orderId || !(closedQty > 0)) continue;
+		const trades = (
+			await db.execute({
+				sql: "SELECT quantity FROM trades WHERE position_uid = ? AND order_id = ? AND type = 'close' AND status = 'filled'",
+				args: [uid, orderId],
+			})
+		).rows;
+		if (
+			trades.length !== 1 ||
+			Math.abs(Number(trades[0].quantity) - closedQty) > closedQty * 1e-8
+		) {
+			continue;
+		}
+		try {
+			await ensureNativeProtection(db, client);
+			const book = await readBook(db, client, env, defaults, Date.now());
+			if (book.blocks.includes("inventory_mismatch")) continue;
+			const remaining = book.holdings.find((h) => h.uid === uid);
+			if (remaining && !remaining.protected) continue;
+		} catch {
+			continue;
+		}
+		const settledAt = Date.now();
+		await db.execute({
+			sql: "UPDATE ai_portfolio_actions SET status = 'settled', updated = ? WHERE cycle_id = ? AND target = ? AND status = 'check_required'",
+			args: [settledAt, cycleId, target],
+		});
+		const unresolved = (
+			await db.execute({
+				sql: "SELECT 1 FROM ai_portfolio_actions WHERE cycle_id = ? AND status IN ('submitting', 'check_required') LIMIT 1",
+				args: [cycleId],
+			})
+		).rows.length;
+		if (!unresolved) {
+			await db.execute({
+				sql: "UPDATE ai_portfolio_cycles SET status = 'reviewed', updated = ? WHERE id = ? AND status = 'check_required'",
+				args: [settledAt, cycleId],
+			});
+		}
+	}
 }

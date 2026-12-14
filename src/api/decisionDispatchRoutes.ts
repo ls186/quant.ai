@@ -4,7 +4,7 @@ import {dispatchJobs,dispatchCoverage,loadDispatchConfig,saveDispatchConfig} fro
 import {quantEnvironment} from '../quant/environment';
 import {configuration,saveConfiguration,history} from '../portfolio/store';
 import {portfolioPolicy} from '../portfolio/policy';
-import {executionAvailable} from '../portfolio/reservation';
+import {executionAvailable,requiredPortfolioExecutionPhrase} from '../portfolio/reservation';
 import {portfolioMonitor} from '../portfolio/monitor';
 export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor, reader = db){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
@@ -19,21 +19,31 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       const config=await configuration(reader);
       const id=c.req.query('cycleId');
       if(id!==undefined&&!/^[a-f0-9]{64}$/.test(id))return c.json({success:false,code:'invalid_cycle_id'},400);
-      const cycles=await history(reader,quantEnvironment().id,20,id);
-      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled});
+      const env=quantEnvironment();
+      const cycles=await history(reader,env.id,20,id);
+      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled,executionNetwork:env.network,executionPhrase:requiredPortfolioExecutionPhrase()});
     }catch{return c.json({success:false,code:"portfolio_read_error"},500);}
   });
   app.put('/portfolio',async c=>{
     try{
       const {epoch,policy,confirmation}=await c.req.json();
       const next=portfolioPolicy.parse(policy);
-      if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !(await loadDispatchConfig(db)).enabled)
+      const dispatchEnabled=(await loadDispatchConfig(db)).enabled;
+      if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !dispatchEnabled)
         return c.json({success:false,code:"portfolio_dispatch_required"},400);
+      const { signalPipelineEnabled } = await import('../scanner/portfolioBridge');
+      const pipelineOn = await signalPipelineEnabled();
+      if(next.mode!=="legacy" && next.trigger==="event" && !pipelineOn)
+        return c.json({success:false,code:"portfolio_pipeline_required"},400);
       if(typeof epoch!=="string"||next.mode==="execute"&&(!executionAvailable()||
-         !(await loadDispatchConfig(db)).enabled||confirmation!=="确认启用组合测试网执行"))
+         !dispatchEnabled||confirmation!==requiredPortfolioExecutionPhrase()))
          return c.json({success:false,code:"portfolio_unavailable"},400);
       const saved=await saveConfiguration(db,next,epoch);
-      return c.json({success:true,...saved});
+      const warnings: string[] = [];
+      if(next.mode!=="legacy" && next.trigger==="hybrid" && !pipelineOn) warnings.push("portfolio_pipeline_disabled");
+      const opMode = (await db.execute("SELECT value FROM system_config WHERE key='operation_mode'")).rows[0]?.value;
+      if(next.mode!=="legacy" && opMode!=="trading_loop") warnings.push("operation_mode_not_trading_loop");
+      return c.json({success:true,...saved,warnings});
     }catch(e){
       if(e instanceof Error&&e.message==="portfolio_version_conflict")return c.json({success:false,code:e.message},409);
       return c.json({success:false,code:"portfolio_invalid_config"},400);
@@ -42,6 +52,14 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
   app.get('/',async c=>{try{const config=await loadDispatchConfig(reader);return c.json({success:true,config,
     jobs:(await dispatchJobs(reader)).slice(0,100),positions:await dispatchCoverage(reader,config,quantEnvironment().id)});
   }catch(e){return c.json({success:false,message:String(e)},500);}});
-  app.put('/',async c=>{try{return c.json({success:true,config:await saveDispatchConfig(db,await c.req.json())});}
-    catch(e){return c.json({success:false,message:String(e)},400);}});return app;
+  app.put('/',async c=>{try{
+    const body=await c.req.json();
+    if(body && body.enabled===false){
+      const current=await configuration(db);
+      if(current.policy.mode==="execute"||(current.policy.mode!=="legacy"&&["event","hybrid"].includes(current.policy.trigger??""))){
+        return c.json({success:false,code:"portfolio_requires_dispatch",message:"当前组合模式依赖统一调度，请先切换为组合影子（仅周期）或原有 AI 策略后再关闭统一调度"},400);
+      }
+    }
+    return c.json({success:true,config:await saveDispatchConfig(db,body)});
+  }catch(e){return c.json({success:false,message:String(e)},400);}});return app;
 }

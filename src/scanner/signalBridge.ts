@@ -4904,7 +4904,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 		const scannerAutoAiWillRun =
 			!portfolio && !positionCycleTargetProfile &&
 			shouldRunScannerAutoAi(grade, effectiveGrade, cfg, bridgeSignal);
-		const shortCycleLlmFallbackSkipped = shouldSkipShortCycleLlmFallback(
+		const shortCycleLlmFallbackSkipped = !portfolio && shouldSkipShortCycleLlmFallback(
 			cfg,
 			bridgeSignal,
 			positionCycleTargetProfile,
@@ -4917,6 +4917,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 			positionCycleTargetProfile,
 		);
 		if (
+			!portfolio &&
 			shouldRunPreLlmOpenGateForDownstream({
 				directOpenResult,
 				positionCycleTargetProfile,
@@ -5586,13 +5587,21 @@ async function handleScalpQuantSignal(signal: Signal) {
 }
 
 export async function installScannerSignalBridge(isCurrent = () => true, portfolio?: PortfolioSink) {
-	if (installed || !isCurrent()) return;
+	if (!isCurrent()) return;
+	if (installed) {
+		if (!portfolio || portfolio === portfolioSink) return;
+		uninstallScannerSignalBridge();
+	}
 	if (!(await isTradingLoopsEnabled())) {
 		logger.info("自动交易循环总开关已关闭，跳过安装 Scanner 桥接");
 		return;
 	}
 	await refreshBridgeConfig();
-	if (installed || !isCurrent()) return;
+	if (!isCurrent()) return;
+	if (installed) {
+		if (!portfolio || portfolio === portfolioSink) return;
+		uninstallScannerSignalBridge();
+	}
 
 	signalListener = (signal: Signal) => {
 		void handleSignal(signal, portfolio);

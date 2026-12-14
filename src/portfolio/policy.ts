@@ -105,7 +105,7 @@ export function summarize(exposures: Exposure[]) {
 			throw Error("invalid_exposure");
 		totals[p.side] += p.notional;
 		totals.risk += p.risk;
-		if (p.owner === "ai" || p.owner === "unknown") totals.aiRisk += p.risk;
+		if (p.owner === "ai" || p.owner === "scanner" || p.owner === "unknown") totals.aiRisk += p.risk;
 		if (p.strategy === "portfolio") totals.strategyRisk += p.risk;
 	}
 	totals.gross = totals.long + totals.short;

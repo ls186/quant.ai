@@ -1521,10 +1521,12 @@ export class MarketScanner {
 		this.lifecycleGeneration += 1;
 		this.dataAcquisitionGeneration += 1;
 		if (!this.isRunning) {
+			this.portfolioSource = false;
 			return;
 		}
 
 		this.isRunning = false;
+		this.portfolioSource = false;
 
 		logger.info("停止 Market Scanner...");
 

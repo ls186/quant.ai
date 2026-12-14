@@ -217,11 +217,23 @@ async function main() {
 	await initTradingSystem();
 	await initializeScannerConnectionSettings();
 	// Resolve persisted execution state before exposing manual or automated entry paths.
+	const startupClient = createExchangeClient();
 	if ((await pendingPositionCycleExecutions(quantDb)).length || (await pendingQuantOrders(quantDb)).length) {
-		const client = createExchangeClient();
 		// Candidate opens have their own checkpoints; restore ownership before recovering any later closes.
-		await recoverPositionCycleCandidateLinks(quantDb, undefined, client);
-		await recoverQuantOrders(quantDb, client);
+		await recoverPositionCycleCandidateLinks(quantDb, undefined, startupClient);
+		await recoverQuantOrders(quantDb, startupClient);
+	}
+	try {
+		const { recoverPortfolio } = await import("./portfolio/recovery");
+		await recoverPortfolio(quantDb, startupClient);
+	} catch (error) {
+		logger.warn(`启动阶段组合订单恢复检查失败（后续巡检将继续重试）: ${String(error)}`);
+	}
+	try {
+		const { syncLlmRestingOrders } = await import("./services/restingLimitOrderService");
+		await syncLlmRestingOrders();
+	} catch (error) {
+		logger.warn(`启动阶段被动挂单恢复检查失败（后续巡检将继续重试）: ${String(error)}`);
 	}
 
 	// 3. 启动 API 服务器

@@ -6,7 +6,7 @@ import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { ADVANCED_SETTINGS, validateAdvancedValue, validateAdvancedRelations } from "../config/advancedSettings";
 import { startTokenizedStockContractLoop, stopTokenizedStockContractLoop } from "../scheduler/tokenizedStockContractLoop";
 import { restartTokenizedStockContextScheduler, stopTokenizedStockContextScheduler, getTokenizedStockContextSchedulerStatus } from "../scheduler/tokenizedStockContextScheduler";
-import { readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
+import { readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
@@ -38,7 +38,12 @@ import { createQuantResearchRoutes } from "./quantResearchRoutes";
 import { createQuantRuleRoutes } from "./quantRuleRoutes";
 import { readScannerConnectionSettings, saveScannerConnectionSettings } from "../services/scannerConnectionSettings";
 import { evaluateAccountSafetySnapshot } from "../quant/accountSafetyMath";
-import { getAccountHalt, effectiveAccountSafetyMode, clearAccountHaltAfterReconciliation, readAccountRiskPolicy } from "../services/accountSafety";
+import { getAccountHalt, effectiveAccountSafetyMode, clearAccountHaltAfterReconciliation, readAccountRiskPolicy, type AccountHalt } from "../services/accountSafety";
+import {
+	PROTECTED_HALT_RECOVERY_PHRASE,
+	clearProtectedAccountHaltAfterManualReconciliation,
+	readProtectedHaltRecoveryPreview,
+} from "../services/protectedHaltRecovery";
 import { AccountReconciliationReadError } from "../services/exchangeReadFailure";
 import { getNativeProtectionFailure } from "../services/nativeProtectionFailure";
 /**
@@ -1972,8 +1977,34 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const body = await c.req.json();
       if (body.acknowledged !== true || !body.expectedHalt || typeof body.expectedHalt.reason !== "string" || typeof body.expectedHalt.triggeredAt !== "string" || typeof body.expectedHalt.closeRequired !== "boolean") return c.json({success:false,message:"请确认已处理故障并刷新熔断状态"},400);
       if (body.expectedHalt.initialTriggeredAt !== undefined && typeof body.expectedHalt.initialTriggeredAt !== "string") return c.json({success:false,message:"熔断起始时间无效，请刷新后重试"},400);
-      const expected = {reason:body.expectedHalt.reason,closeRequired:body.expectedHalt.closeRequired,triggeredAt:body.expectedHalt.triggeredAt,
-        ...(body.expectedHalt.initialTriggeredAt !== undefined ? {initialTriggeredAt:body.expectedHalt.initialTriggeredAt} : {})};
+      if (body.expectedHalt.recoveryVersion !== undefined && body.expectedHalt.recoveryVersion !== 1) return c.json({success:false,message:"熔断版本无效，请刷新后重试"},400);
+      if (body.expectedHalt.autoRecoveryBlocked !== undefined && typeof body.expectedHalt.autoRecoveryBlocked !== "boolean") return c.json({success:false,message:"熔断恢复标记无效，请刷新后重试"},400);
+      if (body.expectedHalt.recoveryReasons !== undefined && (!Array.isArray(body.expectedHalt.recoveryReasons) || body.expectedHalt.recoveryReasons.some((item: unknown) => typeof item !== "string"))) return c.json({success:false,message:"熔断原因列表无效，请刷新后重试"},400);
+      const expected: AccountHalt = {
+        reason: body.expectedHalt.reason,
+        closeRequired: body.expectedHalt.closeRequired,
+        triggeredAt: body.expectedHalt.triggeredAt,
+        ...(body.expectedHalt.initialTriggeredAt !== undefined ? { initialTriggeredAt: body.expectedHalt.initialTriggeredAt } : {}),
+        ...(body.expectedHalt.recoveryVersion === 1 ? { recoveryVersion: 1 as const } : {}),
+        ...(body.expectedHalt.autoRecoveryBlocked !== undefined ? { autoRecoveryBlocked: body.expectedHalt.autoRecoveryBlocked } : {}),
+        ...(body.expectedHalt.recoveryReasons !== undefined ? { recoveryReasons: body.expectedHalt.recoveryReasons } : {}),
+      };
+      if (body.allowProtectedPositions === true) {
+        if (String(body.protectedPositionsPhrase || "").trim() !== PROTECTED_HALT_RECOVERY_PHRASE) {
+          return c.json({success:false,message:"请输入完整的确认短语后再执行带仓解除"},400);
+        }
+        if (expected.closeRequired) {
+          return c.json({success:false,message:"当前熔断要求先平仓，不支持带仓解除"},409);
+        }
+        const recovered = await clearProtectedAccountHaltAfterManualReconciliation(dbClient, createExchangeClient(), expected);
+        return c.json({
+          success: true,
+          recoveryBasis: "protected_positions",
+          positionCount: recovered.positions,
+          protectionCount: recovered.conditionalOrders,
+          message: "已核验在持仓位与交易所原生止损，账户熔断已解除并记录审计。请刷新安全状态确认是否允许开仓；原有运行模式、持仓保护和风控阈值仍然有效。",
+        });
+      }
       await clearAccountHaltAfterReconciliation(dbClient, createExchangeClient(), expected);
       return c.json({success:true,message:"账户熔断已解除并记录审计。请刷新安全状态确认是否允许开仓；原有运行模式和风控阈值仍然有效。"});
     } catch(error: any) {
@@ -2045,6 +2076,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				}
 			}
 			const persistentAccountHalt = await getAccountHalt(dbClient);
+			const protectedRecoveryPreview = persistentAccountHalt ? await readProtectedHaltRecoveryPreview(dbClient).catch(() => null) : null;
 			const accountSnapshot = getLatestAccountSnapshot();
 			const nativeRisk = binanceUsdtRiskEnabled();
 			const liveRisk = getLatestLiveAccountRisk();
@@ -2059,6 +2091,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				effectiveSafetyMode: effectiveAccountSafetyMode(safetyMode, persistentAccountHalt),
 				accountHalt: persistentAccountHalt,
 				nativeProtectionFailure: await getNativeProtectionFailure(dbClient, persistentAccountHalt),
+				protectedRecoveryPreview,
+				protectedRecoveryPhrase: PROTECTED_HALT_RECOVERY_PHRASE,
 				tradingLoop: getTradingLoopRuntimeStatus(),
 				runtimeLoad: {
 					process: getProcessHealthSnapshot(),
@@ -9979,11 +10013,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	app.get("/api/config/capital-scaling/preview", async (c) => {
 		try {
 			const { buildCapitalScalingPlan } = await import("../services/capitalScaling");
+			const { configuration: readPortfolioConfiguration } = await import("../portfolio/store");
 			const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
 			const ctx = await readCapitalScalingContext(refresh);
+			const portfolioCfg = await readPortfolioConfiguration(dbClient);
 			const qTarget = c.req.query("targetCapitalUsdt");
 			const qQuant = c.req.query("includeQuantBudget");
 			const qAccount = c.req.query("includeAccountRisk");
+			const qPortfolio = c.req.query("includePortfolioBudget");
 			const qSlRatio = c.req.query("accountStopLossRatio");
 			const qMlPct = c.req.query("accountMaxLossPct");
 			const plan = buildCapitalScalingPlan({
@@ -9991,8 +10028,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				targetCapitalUsdt: qTarget !== undefined && qTarget !== "" ? Number(qTarget) : undefined,
 				currentQuant: ctx.quantCfg,
 				currentAccount: ctx.currentAccount,
+				currentPortfolio: portfolioCfg.policy,
 				includeQuantBudget: qQuant === undefined ? true : qQuant !== "false" && qQuant !== "0",
 				includeAccountRisk: qAccount === undefined ? true : qAccount !== "false" && qAccount !== "0",
+				includePortfolioBudget:
+					qPortfolio === undefined
+						? portfolioCfg.policy.mode !== "legacy"
+						: qPortfolio !== "false" && qPortfolio !== "0",
 				accountStopLossRatio: qSlRatio !== undefined && qSlRatio !== "" ? Number(qSlRatio) : undefined,
 				accountMaxLossPct: qMlPct !== undefined && qMlPct !== "" ? Number(qMlPct) : undefined,
 			});
@@ -10000,6 +10042,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				success: true,
 				equitySource: ctx.equitySource,
 				quantRevision: ctx.revision,
+				portfolioEpoch: portfolioCfg.epoch,
 				plan,
 			});
 		} catch (error: any) {
@@ -10012,8 +10055,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		if (!auth.ok) return auth.response;
 		try {
 			const { buildCapitalScalingPlan } = await import("../services/capitalScaling");
+			const { configuration: readPortfolioConfiguration, saveConfiguration: savePortfolioConfiguration } = await import("../portfolio/store");
 			const body = await c.req.json().catch(() => ({}));
 			const ctx = await readCapitalScalingContext(true);
+			const portfolioCfg = await readPortfolioConfiguration(dbClient);
 			const plan = buildCapitalScalingPlan({
 				liveEquityUsdt: ctx.liveEquityUsdt,
 				targetCapitalUsdt:
@@ -10022,8 +10067,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						: undefined,
 				currentQuant: ctx.quantCfg,
 				currentAccount: ctx.currentAccount,
+				currentPortfolio: portfolioCfg.policy,
 				includeQuantBudget: body?.includeQuantBudget !== false,
 				includeAccountRisk: body?.includeAccountRisk !== false,
+				includePortfolioBudget: body?.includePortfolioBudget === true,
 				accountStopLossRatio:
 					body?.accountStopLossRatio !== undefined && body?.accountStopLossRatio !== ""
 						? Number(body.accountStopLossRatio)
@@ -10055,6 +10102,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					plan.proposedAccount.takeProfitUsdt,
 					plan.proposedAccount.maxLossUsdt,
 				);
+			}
+			if (plan.includePortfolioBudget && plan.proposedPortfolio) {
+				await savePortfolioConfiguration(dbClient, plan.proposedPortfolio, portfolioCfg.epoch);
 			}
 			await dbClient.execute({
 				sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
@@ -11243,21 +11293,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 5) {
         return c.json({ success: false, message: "最大并发持仓/挂单数须在 1 ~ 5 之间" }, 400);
       }
-      const nowIso = new Date().toISOString();
-      const entries: Array<[string, string]> = [
-        ["runtime:MIDTERM_4H_TREND_ENGINE_ENABLED", enabled ? "true" : "false"],
-        ["runtime:MIDTERM_4H_TREND_SYMBOLS", cleanSyms.join(",")],
-        ["runtime:MIDTERM_4H_TREND_RISK_PERCENT", String(Number(riskPercent.toFixed(2)))],
-        ["runtime:MIDTERM_4H_TREND_MAX_CONCURRENT", String(maxConcurrent)],
-      ];
-      for (const [key, value] of entries) {
-        await dbClient.execute({
-          sql: `INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-          args: [key, value, nowIso],
-        });
-      }
-      invalidateRuntimeConfigCache();
+      await syncRuntimeBackedAdvancedSettings(dbClient, {
+        MIDTERM_4H_TREND_ENGINE_ENABLED: enabled ? "true" : "false",
+        MIDTERM_4H_TREND_SYMBOLS: cleanSyms.join(","),
+        MIDTERM_4H_TREND_RISK_PERCENT: String(Number(riskPercent.toFixed(2))),
+        MIDTERM_4H_TREND_MAX_CONCURRENT: String(maxConcurrent),
+      });
       const { getMidTerm4hTrendStatus } = await import("../services/midTermTrendEngine");
       return c.json({ success: true, message: "4H 中长线引擎配置已保存，下一轮 4H 收盘生效", ...(await getMidTerm4hTrendStatus(dbClient)) });
     } catch (error: any) {
@@ -11851,6 +11892,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			try {
 				const cfgPayload: any = {
 					dedupCooldownMs: updates.cooldownMs,
+					dedupCooldownByGrade: updates.cooldownByGrade,
 					dedupCleanupInterval: updates.cleanupInterval,
 					dedupMinScoreDelta: updates.minScoreDelta,
 					dedupGradeUpgradeBypass: updates.gradeUpgradeBypass,
@@ -11867,6 +11909,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						applyScannerConfigToInstance,
 					} = await import("../scanner/config");
 					await saveScannerConfig(cfgPayload);
+					const advSync: Record<string, string> = {};
+					if (updates.minScoreDelta !== undefined) advSync.SCANNER_DEDUP_MIN_SCORE_DELTA = String(updates.minScoreDelta);
+					if (updates.gradeUpgradeBypass !== undefined) advSync.SCANNER_DEDUP_GRADE_UPGRADE_BYPASS = String(Boolean(updates.gradeUpgradeBypass));
+					if (Object.keys(advSync).length > 0) await syncRuntimeBackedAdvancedSettings(dbClient, advSync);
 					const cfgNow = await loadScannerConfig();
 					applyScannerConfigToInstance(scanner, cfgNow);
 				}
@@ -11891,13 +11937,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const body = await c.req.json().catch(() => ({}));
 			const enabled = body?.enabled === true || String(body?.enabled).trim().toLowerCase() === "true";
 			const value = enabled ? "true" : "false";
-			const nowIso = new Date().toISOString();
-			await dbClient.execute({
-				sql: `INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)
-				      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-				args: ["runtime:SCANNER_SIGNAL_PIPELINE_ENABLED", value, nowIso],
+			await syncRuntimeBackedAdvancedSettings(dbClient, {
+				SCANNER_SIGNAL_PIPELINE_ENABLED: value,
 			});
-			invalidateRuntimeConfigCache();
 			scannerStatusCache = null;
 			return c.json({
 				success: true,

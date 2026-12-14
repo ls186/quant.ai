@@ -185,7 +185,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
   const environment = quantEnvironment().id;
-  const portfolioOpening = !!opening?.portfolioId && environment.startsWith("binance:testnet:");
+  const portfolioOpening = !!opening?.portfolioId && (
+    environment.startsWith("binance:testnet:") ||
+    (environment.startsWith("binance:live:") && process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION === "true")
+  );
   if (portfolioOpening && opening) {
     const { portfolioApproval } = await import("../portfolio/admission");
     const approval = portfolioApproval.getStore();

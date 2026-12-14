@@ -1,6 +1,7 @@
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
 import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
+import { executionAvailable } from "../../portfolio/reservation";
 import {assessScannerEntryAlert, readScannerAlertExecutionPrice, scannerEntryOrderBlock, scannerAlertIocLimit} from '../../scanner/utils/scannerEntryAlert';
 import {createEntryTiming} from "../../quant/entryTiming";
 import {buildOpenOrderExecutionParams} from "../../services/openOrderExecution";
@@ -25,7 +26,7 @@ import { requestPositionExit, pendingPositionExits, reconciledCloseHalt, type Po
 import { readRecentCloseTrades } from "../../database/tradeHistory";
 import { calculateRoundTripFee, getTakerFeeRate } from "../../utils/feeUtils";
 import { loadQuantConfig } from "../../quant/storage";
-import { quantExecutionContext, validateQuantExecution, quantMarginBudgetAllows, quantUnrealizedLoss, isMultiQuantPosition, assertQuantEntryAllowed } from "../../quant/executionContext";
+import { quantExecutionContext, validateQuantExecution, quantMarginBudgetAllows, quantUnrealizedLoss, isMultiQuantPosition, isPortfolioPosition, assertQuantEntryAllowed } from "../../quant/executionContext";
 import { isQuantManagedPosition, getQuantPositionOwnerTag, getAiLoopMaxPositions, getAiLoopMaxLeverage } from "../../quant/quantPositionOwnership";
 import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../../quant/environment";
 import { checkpointPositionCycleExecution, type PositionCycleExecutionContext } from "../../scanner/utils/positionCycleRecovery";
@@ -1869,7 +1870,28 @@ export async function preTradeRiskCheck(params: {
       assertQuantEntryAllowed();
       assertQuantLeverage(params.leverage);
       await syncQuantFunding(dbClient, client);
-      await assertPendingOrdersReduceOnly(client);
+      const allowed4hOrderIds = new Set<string>();
+      const hasResting = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
+      if (hasResting) {
+        const restingCols = new Set((await dbClient.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)));
+        const ownerExpr = restingCols.has("owner")
+          ? restingCols.has("intent_note")
+            ? "COALESCE(NULLIF(owner,''), CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END)"
+            : "COALESCE(owner,'')"
+          : restingCols.has("intent_note")
+            ? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
+            : "''";
+        const resting4h = await dbClient.execute({
+          sql: `SELECT order_id, symbol FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
+          args: [quantEnvironment().id],
+        });
+        for (const r of resting4h.rows) {
+          if (normalizeSymbol(String(r.symbol)) !== normalizeSymbol(params.symbol) && String(r.order_id).trim()) {
+            allowed4hOrderIds.add(String(r.order_id));
+          }
+        }
+      }
+      await assertPendingOrdersReduceOnly(client, allowed4hOrderIds);
       if (params.amountUsdt > quantRiskMargin(quantContext.signal, quantContext.config, quantContext.signal.entry, params.leverage) + 1e-8)
         return rejectOpenRisk({...params,warnings:[]},"quant_budget_exceeded","下单超出量化单笔止损预算");
     } catch (error) {
@@ -2159,14 +2181,17 @@ export async function preTradeRiskCheck(params: {
       logger.warn({ error }, "检查宏观事件风控窗口失败，退回基础策略");
     }
 
-    leverage = quantContext ? Math.min(leverage, quantLeverageLimit()) : clampLeverageForPositionProfile(leverage, profile.riskProfile, RISK_PARAMS.MAX_LEVERAGE);
-    const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext));
-    const profileCappedAmount = clampMarginForPositionProfile(amountUsdt, profile.riskProfile, totalBalance, leverage, Boolean(quantContext));
-    if (profileCappedAmount < amountUsdt) {
-      warnings.push(
-        `${profile.definition.label} 单笔保证金上限为账户 ${(effectiveMaxMarginPct * 100).toFixed(0)}%，开仓金额 ${amountUsdt.toFixed(2)} USDT 已收缩为 ${profileCappedAmount.toFixed(2)} USDT`,
-      );
-      amountUsdt = profileCappedAmount;
+    const approval = portfolioApproval.getStore();
+    if (!approval) {
+      leverage = quantContext ? Math.min(leverage, quantLeverageLimit()) : clampLeverageForPositionProfile(leverage, profile.riskProfile, RISK_PARAMS.MAX_LEVERAGE);
+      const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext));
+      const profileCappedAmount = clampMarginForPositionProfile(amountUsdt, profile.riskProfile, totalBalance, leverage, Boolean(quantContext));
+      if (profileCappedAmount < amountUsdt) {
+        warnings.push(
+          `${profile.definition.label} 单笔保证金上限为账户 ${(effectiveMaxMarginPct * 100).toFixed(0)}%，开仓金额 ${amountUsdt.toFixed(2)} USDT 已收缩为 ${profileCappedAmount.toFixed(2)} USDT`,
+        );
+        amountUsdt = profileCappedAmount;
+      }
     }
 
     const cycleRelationDecision = evaluatePositionCycleTransitionDecision({
@@ -2209,7 +2234,7 @@ export async function preTradeRiskCheck(params: {
     let idleTrialOverrideActive = false;
     try {
       const enableIdleTrialOverride = ((await getRuntimeString("ENABLE_IDLE_TRIAL_OVERRIDE", String(process.env.ENABLE_IDLE_TRIAL_OVERRIDE ?? "true"))) || "true") !== "false";
-      if (enableIdleTrialOverride) {
+      if (enableIdleTrialOverride && !approval) {
         const { getStrategyParams, getTradingStrategy } = await import("../../agents/tradingAgent.js");
         const strategy = getTradingStrategy();
         const strategyParams = getStrategyParams(strategy);
@@ -2712,7 +2737,7 @@ export const openPositionTool = createTool({
       }
 
       sizingConfig = await loadEntrySizingConfig();
-      if (sizingConfig.enabled) {
+      if (sizingConfig.enabled && !approval) {
         if (currentQuantContext) {
           riskSizing = structuredClone(currentQuantContext.portfolio?.allocation.sizing);
           if (!riskSizing) {
@@ -2831,7 +2856,7 @@ export const openPositionTool = createTool({
       const dayOfWeek = now.getUTCDay(); // 0=周日，6=周六
       
       // 低流动性时段警告（UTC 2:00-6:00，亚洲时段凌晨）
-      if (hourUTC >= 2 && hourUTC <= 6) {
+      if (!approval && hourUTC >= 2 && hourUTC <= 6) {
         logger.warn(`⚠️  当前处于低流动性时段 (UTC ${hourUTC}:00)，建议谨慎交易`);
         // 在低流动性时段降低仓位
         amountUsdt = Math.max(10, amountUsdt * 0.7);
@@ -2839,7 +2864,7 @@ export const openPositionTool = createTool({
       }
       
       // 周末流动性检查
-      if ((dayOfWeek === 5 && hourUTC >= 22) || dayOfWeek === 6 || (dayOfWeek === 0 && hourUTC < 20)) {
+      if (!approval && ((dayOfWeek === 5 && hourUTC >= 22) || dayOfWeek === 6 || (dayOfWeek === 0 && hourUTC < 20))) {
         logger.warn(`⚠️  当前处于周末时段，流动性可能较低`);
         amountUsdt = Math.max(10, amountUsdt * 0.8);
         traceSizing("周末流动性折扣",amountUsdt,leverage);
@@ -2889,7 +2914,7 @@ export const openPositionTool = createTool({
       // 中文注释：通过环境变量控制是否启用硬门槛（灰度开关），默认启用
       const ENABLE_REGIME_GATE = ((await getRuntimeString('ENABLE_REGIME_GATE', String(process.env.ENABLE_REGIME_GATE ?? 'true'))) || 'true') !== 'false';
       const ENABLE_IDLE_TRIAL_OVERRIDE = ((await getRuntimeString('ENABLE_IDLE_TRIAL_OVERRIDE', String(process.env.ENABLE_IDLE_TRIAL_OVERRIDE ?? 'true'))) || 'true') !== 'false';
-      if (ENABLE_REGIME_GATE && !scannerTrustedSignal) {
+      if (ENABLE_REGIME_GATE && !scannerTrustedSignal && !approval) {
         try {
           // 中文注释：从同目录的市场工具模块动态导入，避免循环依赖
           const mdMod: any = await import("./marketData.js");
@@ -3087,12 +3112,14 @@ export const openPositionTool = createTool({
               message: `拒绝开仓：15m 窄带震荡且方向不一致 (布林宽度 ${bbWidthPercent.toFixed(2)}% , MACD≈0)。仅在1h方向一致时才允许尝试。`,
             };
           }
-          // 中文注释：方向一致时，保守化参数适度放宽，提升入场频率
-          leverage = Math.min(leverage, 7);
-          amountUsdt = Math.max(10, amountUsdt * 0.8);
-          traceSizing("超窄布林带折扣",amountUsdt,leverage);
-          logger.warn(`超窄带保守化：杠杆≤7x，仓位下调为 ${amountUsdt.toFixed(0)} USDT (宽度 ${bbWidthPercent.toFixed(2)}%)`);
-        } else if (narrowWidth && flatBand) {
+          if (!approval) {
+            // 中文注释：方向一致时，保守化参数适度放宽，提升入场频率
+            leverage = Math.min(leverage, 7);
+            amountUsdt = Math.max(10, amountUsdt * 0.8);
+            traceSizing("超窄布林带折扣",amountUsdt,leverage);
+            logger.warn(`超窄带保守化：杠杆≤7x，仓位下调为 ${amountUsdt.toFixed(0)} USDT (宽度 ${bbWidthPercent.toFixed(2)}%)`);
+          }
+        } else if (!approval && narrowWidth && flatBand) {
           // 中文注释：普通窄带保守化参数略放宽，提升强通过概率
           leverage = Math.min(leverage, 9);
           amountUsdt = Math.max(10, amountUsdt * 0.9);
@@ -3150,7 +3177,7 @@ export const openPositionTool = createTool({
           });
           return wait;
         }
-        if (oppositeCandleGuard.shouldDegrade) {
+        if (!approval && oppositeCandleGuard.shouldDegrade) {
           leverage = Math.max(1, Math.floor(leverage * 0.75));
           amountUsdt = Math.max(10, amountUsdt * 0.65);
           traceSizing("反向实体软降级",amountUsdt,leverage);
@@ -3160,11 +3187,13 @@ export const openPositionTool = createTool({
         }
         if (!allEntryChecksOk) {
           if (allowDegraded) {
-            // 中文注释：仅满足1项确认时，保守化参数略放宽以提升成交频率
-            leverage = Math.min(leverage, 8);
-            amountUsdt = Math.max(10, amountUsdt * 0.85);
-            traceSizing("确认不足软护栏",amountUsdt,leverage);
-            logger.warn(`软护栏触发：仅满足1项确认，杠杆≤8x，仓位降至 ${amountUsdt.toFixed(0)} USDT`);
+            if (!approval) {
+              // 中文注释：仅满足1项确认时，保守化参数略放宽以提升成交频率
+              leverage = Math.min(leverage, 8);
+              amountUsdt = Math.max(10, amountUsdt * 0.85);
+              traceSizing("确认不足软护栏",amountUsdt,leverage);
+              logger.warn(`软护栏触发：仅满足1项确认，杠杆≤8x，仓位降至 ${amountUsdt.toFixed(0)} USDT`);
+            }
           } else {
             const reasons: string[] = [];
             if (!entryWindowOk) reasons.push("入场窗口未满足");
@@ -3241,8 +3270,10 @@ export const openPositionTool = createTool({
         logger.warn(`计算波动率失败: ${error}`);
       }
       
-      // 根据波动率调整参数
-      if (volatilityLevel === "high") {
+      // 根据波动率调整参数（组合授权订单已由组合预算与结构止损定仓，禁止旧策略波动率因子改写杠杆与仓位）
+      if (approval) {
+        logger.info(`🌊 组合授权订单保持核准参数：杠杆 ${adjustedLeverage}x，保证金 ${adjustedAmountUsdt.toFixed(2)} USDT`);
+      } else if (volatilityLevel === "high") {
         const adjustment = strategyParams.volatilityAdjustment.highVolatility;
         adjustedLeverage = Math.max(1, Math.round(leverage * adjustment.leverageFactor));
         adjustedAmountUsdt = Math.max(10, amountUsdt * adjustment.positionFactor);
@@ -3260,23 +3291,25 @@ export const openPositionTool = createTool({
       traceSizing("波动率调整",adjustedAmountUsdt,adjustedLeverage);
       const leverageBeforeProfileClamp = adjustedLeverage;
       const amountBeforeProfileClamp = adjustedAmountUsdt;
-      adjustedLeverage = quantExecutionContext.getStore() ? Math.min(adjustedLeverage, quantLeverageLimit()) : clampLeverageForPositionProfile(
-        adjustedLeverage,
-        positionProfile.riskProfile,
-        RISK_PARAMS.MAX_LEVERAGE,
-      );
       const quantBudget = quantExecutionContext.getStore()?.config;
-      const profileCeiling = Number.isFinite(totalBalance) && totalBalance > 0
-        ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget))
-        : 0;
-      const balanceCeiling = idleTrialOverrideActive && Number.isFinite(totalBalance) && totalBalance > 0
-        ? Math.min(profileCeiling, totalBalance * 0.1)
-        : profileCeiling;
-      // Leave a 0.5% balance-jitter buffer when near a balance-proportional cap
-      // (profile cap or idle-trial cap) so a tiny equity dip before final_risk_check
-      // does not spuriously reject an otherwise valid order.
-      const jitterSafeBalanceCap = balanceCeiling * 0.995;
-      adjustedAmountUsdt = Math.max(0, Math.min(adjustedAmountUsdt, jitterSafeBalanceCap));
+      if (!approval) {
+        adjustedLeverage = quantExecutionContext.getStore() ? Math.min(adjustedLeverage, quantLeverageLimit()) : clampLeverageForPositionProfile(
+          adjustedLeverage,
+          positionProfile.riskProfile,
+          RISK_PARAMS.MAX_LEVERAGE,
+        );
+        const profileCeiling = Number.isFinite(totalBalance) && totalBalance > 0
+          ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget))
+          : 0;
+        const balanceCeiling = idleTrialOverrideActive && Number.isFinite(totalBalance) && totalBalance > 0
+          ? Math.min(profileCeiling, totalBalance * 0.1)
+          : profileCeiling;
+        // Leave a 0.5% balance-jitter buffer when near a balance-proportional cap
+        // (profile cap or idle-trial cap) so a tiny equity dip before final_risk_check
+        // does not spuriously reject an otherwise valid order.
+        const jitterSafeBalanceCap = balanceCeiling * 0.995;
+        adjustedAmountUsdt = Math.max(0, Math.min(adjustedAmountUsdt, jitterSafeBalanceCap));
+      }
       if (quantBudget) {
         // 通用波动率建议只能缩减量化风险，不能先提高杠杆再被最终预算拒绝。
         adjustedLeverage = Math.min(adjustedLeverage, leverage, requestedLeverage, quantBudget.leverage);
@@ -3414,13 +3447,13 @@ export const openPositionTool = createTool({
             };
           }
 
-          // 偏离较大时降级处理：降低杠杆和仓位
-          if (deviationAbs >= slippageWarnPct * 1.5) {
+          // 偏离较大时降级处理：降低杠杆和仓位（组合授权订单由 beforeSend 严校验价格区间，禁止此处私自改杠杆）
+          if (!approval && deviationAbs >= slippageWarnPct * 1.5) {
             adjustedLeverage = Math.max(1, Math.floor(adjustedLeverage * 0.7));
             adjustedAmountUsdt = Math.max(10, adjustedAmountUsdt * 0.7);
             traceSizing("不利滑点降级",adjustedAmountUsdt,adjustedLeverage);
             logger.warn(`滑点降级：杠杆降至 ${adjustedLeverage}x，仓位降至 ${adjustedAmountUsdt.toFixed(0)} USDT`);
-          } else if (deviationAbs >= slippageWarnPct) {
+          } else if (!approval && deviationAbs >= slippageWarnPct) {
             adjustedLeverage = Math.max(1, Math.floor(adjustedLeverage * 0.85));
             adjustedAmountUsdt = Math.max(10, adjustedAmountUsdt * 0.85);
             traceSizing("不利滑点警告折扣",adjustedAmountUsdt,adjustedLeverage);
@@ -3800,7 +3833,7 @@ export const openPositionTool = createTool({
       await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "pending", orderId: String(order.id) });
       // Binance portfolio IOC requests RESULT. Use a bound terminal fill immediately;
       // a bare ACK or incomplete receipt goes straight to the read-only confirmation loop.
-      const portfolioIoc = approval && exchange === "binance" && quantEnvironment().network === "testnet" &&
+      const portfolioIoc = approval && exchange === "binance" && executionAvailable() &&
         orderRequest.tif === "ioc" && !quantOrderIntentId ? approval : undefined;
       const receipt = portfolioIoc ? (order as { submissionReceipt?: any }).submissionReceipt : undefined;
       const immediate = receipt && receipt.id === order.id && receipt.clientOrderId === portfolioIoc?.id &&
@@ -3909,7 +3942,7 @@ export const openPositionTool = createTool({
           entryTiming?.begin("fill_accounting");
         }
       }
-      if (quantPlanError || (!positionCycleExecution && rollbackThreshold > 0 && priceDeviation > rollbackThreshold)) {
+      if (quantPlanError || (!positionCycleExecution && !approval && rollbackThreshold > 0 && priceDeviation > rollbackThreshold)) {
         if(sizingAudit)sizingAudit.message=quantPlanError || "成交滑点超限，执行保护退出";
         const rollbackReason = quantPlanError || `成交价偏离${executionReferenceSource}基准超过${(rollbackThreshold * 100).toFixed(2)}% (${slippageBasePrice.toFixed(2)} -> ${actualFillPrice.toFixed(2)})`;
         logger.error(`${rollbackReason}，执行审计回滚`);
@@ -4686,7 +4719,7 @@ export async function closeUnprotectedPortfolio(id: string, uid: string, orderId
   // Re-bind the recovery client to the database used by the normal close tool.
   const env = quantEnvironment();
   const guard = portfolioExitCheck.getStore();
-  if (!guard || env.network !== "testnet" || env.exchange !== "binance" ||
+  if (!guard || !executionAvailable() ||
       !(await getAccountHalt(dbClient))?.closeRequired) throw Error("emergency_scope");
   const owned = await dbClient.execute({
     sql: `SELECT 1 FROM positions p JOIN account_risk_reservations r ON p.symbol=r.symbol AND p.side=r.side
@@ -5457,6 +5490,9 @@ export async function addPositionTool(params: {
       })
     ) {
       return { success: false, reasonCode: "quant_pyramiding_disabled", message: "量化引擎托管仓位使用独立预算与止损止盈，禁止通用加仓" };
+    }
+    if (isPortfolioPosition(row.intent_note, row.opened_strategy)) {
+      return { success: false, reasonCode: "portfolio_pyramiding_disabled", message: "AI 投资组合仓位使用独立预留与论点风控，禁止通用加仓" };
     }
     const profile = resolvePositionProfile({ riskProfile: row.risk_profile, timeHorizon: row.time_horizon });
     const leverage = Number(row.leverage);

@@ -104,12 +104,15 @@ export async function gatePendingOrderRisk(request: (conditional: boolean, param
 }
 
 /** External opening orders have no verified strategy stop budget. Never guess it or cancel them. */
-export async function assertPendingOrdersReduceOnly(client: {getPendingOrderRisk?:()=>Promise<PendingOrderRisk[]>}):Promise<PendingOrderEvidence>{
+export async function assertPendingOrdersReduceOnly(
+  client: {getPendingOrderRisk?:()=>Promise<PendingOrderRisk[]>},
+  allowedOrderIds?: ReadonlySet<string>,
+):Promise<PendingOrderEvidence>{
   if(!client.getPendingOrderRisk)throw new Error("交易所缺少完整挂单风险核验，暂停量化开仓");
   const rows=unique(array(await client.getPendingOrderRisk()));
   for(const r of rows){
     order(r.id,r.contract,r.kind,r.reduceOnly);
-    if(r.reduceOnly!==true)throw new Error(`未成交委托 ${r.contract} ${r.kind}:${r.id} 不能确认为只减仓，暂停量化开仓`);
+    if(r.reduceOnly!==true && !allowedOrderIds?.has(r.id))throw new Error(`未成交委托 ${r.contract} ${r.kind}:${r.id} 不能确认为只减仓，暂停量化开仓`);
   }
   const sorted=rows.slice().sort((a,b)=>`${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
   return {checkedAt:Date.now(),count:rows.length,fingerprint:createHash("sha256").update(JSON.stringify(sorted)).digest("hex")};

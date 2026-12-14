@@ -19,7 +19,12 @@ export async function configuration(db: Pick<Client, "execute">) {
 	if (typeof raw.epoch !== "string" || !raw.epoch)
 		throw Error("invalid_portfolio_epoch");
 	const policy = portfolioPolicy.parse(raw.policy);
-	if (policy.mode === "execute" && raw.environment !== quantEnvironment().id)
+	const env = quantEnvironment();
+	if (
+		policy.mode === "execute" &&
+		(raw.environment !== env.id ||
+			(env.network === "live" && process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION !== "true"))
+	)
 		policy.mode = "shadow";
 	return { epoch: raw.epoch as string, policy };
 }

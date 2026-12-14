@@ -102,3 +102,46 @@ export async function saveAdvancedSettings(db: Client, body: unknown) {
   finally { tx.close(); }
   return readAdvancedSettings(db);
 }
+
+/** Synchronize shared settings edited from business panels across startup:*, runtime:*, env and memory overrides. */
+export async function syncRuntimeBackedAdvancedSettings(db: Client, updates: Record<string, string>) {
+  const entries = Object.entries(updates);
+  if (!entries.length) return;
+  const nowIso = new Date().toISOString();
+  const validated: Record<string, string> = {};
+  for (const [key, rawValue] of entries) {
+    const setting = definitions.get(key);
+    validated[key] = setting ? validateAdvancedValue(setting, rawValue) : String(rawValue);
+  }
+  const statements = Object.entries(validated).flatMap(([key, value]) => {
+    const rows = [{
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+      args: ["runtime:" + key, value, nowIso],
+    }];
+    if (definitions.has(key)) {
+      rows.push({
+        sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        args: [prefix + key, value, nowIso],
+      });
+    }
+    return rows;
+  });
+  const tx = await db.transaction("write");
+  try {
+    await tx.batch(statements);
+    await tx.commit();
+  } catch (error) {
+    await tx.rollback();
+    throw error;
+  } finally {
+    tx.close();
+  }
+  const { setRuntimeConfigOverrides, invalidateRuntimeConfigCache } = await import("../utils/runtimeConfig");
+  for (const [key, value] of Object.entries(validated)) {
+    if (value === "") delete process.env[key];
+    else process.env[key] = value;
+    if (definitions.has(key)) active.set(key, value);
+  }
+  setRuntimeConfigOverrides(validated);
+  invalidateRuntimeConfigCache();
+}

@@ -732,6 +732,11 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
                     `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +
                     `(入场=${entryPrice.toFixed(6)}, 缓冲=+${rangeAdaptiveConfig.postTp1BreakevenBufferPct.toFixed(2)}%, 原止损=${logicalPosition.stopLoss ?? "无"})`,
                   );
+                  try {
+                    await ensureNativeProtection(dbClient, exchangeClient);
+                  } catch (nativeErr: any) {
+                    logger.warn(`${symbol} TP1 后保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+                  }
                 }
               } catch (beErr: any) {
                 logger.warn(`${symbol} TP1 后保本止损更新失败（不影响已成交减仓）: ${beErr?.message || beErr}`);

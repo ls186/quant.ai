@@ -9,9 +9,17 @@ import { ensureLegacyScannerForwardColumns } from './scannerLegacySchema';
 export async function bootstrapSchema(client: Pick<Client, 'transaction'>): Promise<void> {
   const transaction = await client.transaction('write');
   try {
-    const fresh = !(await transaction.execute(
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('system_config','positions','agent_decisions','trades') LIMIT 1"
-    )).rows.length;
+    const hasCoreTables = (await transaction.execute(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('positions','agent_decisions','trades') LIMIT 1"
+    )).rows.length > 0;
+    const hasSystemConfig = (await transaction.execute(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_config' LIMIT 1"
+    )).rows.length > 0;
+    // loadStartupSettings creates system_config before bootstrapSchema; only non-startup keys indicate an upgraded DB.
+    const hasLegacyRuntime = hasSystemConfig && (await transaction.execute(
+      "SELECT 1 FROM system_config WHERE key NOT LIKE 'startup:%' LIMIT 1"
+    )).rows.length > 0;
+    const fresh = !hasCoreTables && !hasLegacyRuntime;
     await ensureLegacyScannerForwardColumns(transaction);
     await transaction.executeMultiple(CREATE_TABLES_SQL);
     // New installations use portfolio evaluation when the operator enables the AI loop.
@@ -26,6 +34,22 @@ export async function bootstrapSchema(client: Pick<Client, 'transaction'>): Prom
     }
     await transaction.executeMultiple(GATE_SHADOW_SCHEMA);
     await transaction.executeMultiple(SCANNER_DECISION_SCHEMA);
+    const hasRestingTable = (await transaction.execute(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1"
+    )).rows.length > 0;
+    if (hasRestingTable) {
+      const cols = (await transaction.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name));
+      for (const col of ["owner", "decision_id", "strategy_version"]) {
+        if (!cols.includes(col)) {
+          await transaction.execute(`ALTER TABLE llm_resting_orders ADD COLUMN ${col} TEXT`);
+        }
+      }
+      if (cols.includes("intent_note")) {
+        await transaction.execute(
+          "UPDATE llm_resting_orders SET owner='midterm_4h_trend' WHERE (owner IS NULL OR owner='') AND intent_note LIKE '%midterm_4h%'"
+        );
+      }
+    }
     await prepareRetentionIndexes(transaction,undefined,true);
     await transaction.commit();
   } catch (error) {

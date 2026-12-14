@@ -69,6 +69,8 @@ export function initRestingLimitOrdersStorage(db: Client = defaultDb): Promise<v
           await tx.execute("ALTER TABLE llm_resting_orders ADD COLUMN owner TEXT");
         for(const column of ["decision_id","strategy_version"])
           if(!columns.rows.some(row=>row.name===column))await tx.execute("ALTER TABLE llm_resting_orders ADD COLUMN "+column+" TEXT");
+        if (columns.rows.some(row => row.name === "intent_note"))
+          await tx.execute("UPDATE llm_resting_orders SET owner='midterm_4h_trend' WHERE (owner IS NULL OR owner='') AND intent_note LIKE '%midterm_4h%'");
         await tx.commit();
       } catch (error) { await tx.rollback(); throw error; }
       finally { tx.close(); }

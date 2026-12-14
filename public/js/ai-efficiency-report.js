@@ -8,8 +8,8 @@
   const n=(v,d=0)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(d):'未知';
   const rate=v=>typeof v==='number'&&Number.isFinite(v)?`${(v*100).toFixed(1)}%`:'未知';
   const date=v=>typeof v==='number'&&Number.isFinite(v)?new Date(v).toLocaleString(document.documentElement.lang,{hour12:false}):'未知';
-  const names={quant_selector:'量化选择器',main_trading_agent:'主交易 Agent',all_steps:'全步骤',completed_steps_only:'中断前已完成步骤',reported:'供应商报告',unknown:'未知',legacy_scope_unknown:'历史口径未知'};
-  const label=v=>esc(v==='portfolio'?window.QuantI18n.t('组合决策'):names[v]||v);
+  const names={quant_selector:'量化选择器',portfolio:'组合决策',main_trading_agent:'主交易 Agent',all_steps:'全步骤',completed_steps_only:'中断前已完成步骤',reported:'供应商报告',unknown:'未知',legacy_scope_unknown:'历史口径未知'};
+  const label=v=>esc(names[v]||v);
   const tokens=(value,calls)=>`${n(value?.tokens)}<small>有记录 ${n(value?.reportedCalls)} / ${n(calls)} 次${value?.overflow?'；合计溢出，未显示数值':''}</small>`;
   const identity=g=>`${esc(g.model)}<small>${label(g.environment)} · ${label(g.execution)}<br>${esc(g.provider)}<br><span title="${esc(g.endpointHash)}">端点 ${g.endpointHash==='unknown'?'未知':esc(String(g.endpointHash).slice(0,12))}</span> · 协议 ${n(g.protocol)}</small>`;
   function table(kind,rows,headers,row){
@@ -26,7 +26,7 @@
       <dl class="ai-efficiency-metrics" aria-label="全链路窗口概览">
         <div><dt>量化尝试 · 全窗口</dt><dd>${n(c.quantAttempts)}</dd></div>
         <div><dt>主 Agent 调用 · 全窗口</dt><dd>${n(c.mainRecordedCalls)}</dd></div>
-        <div><dt>${esc(window.QuantI18n.t('组合调用 · 全窗口'))}</dt><dd>${n(c.portfolioCalls)}</dd></div>
+        <div><dt>组合调用 · 全窗口</dt><dd>${n(c.portfolioCalls)}</dd></div>
         <div><dt>主 Agent 决策记录</dt><dd>${n(c.mainDecisionRows)}</dd></div>
       </dl>
       <details class="ai-efficiency-notes"><summary>统计口径与数据完整性</summary>
@@ -44,6 +44,7 @@
     result.hidden=false;
   }
   chain.addEventListener('change',()=>{pages={usage:0,cadence:0};render();});
+  document.addEventListener('quant:locale',()=>{if(report)render();});
   result.addEventListener('click',event=>{const button=event.target.closest('[data-ai-page]');if(!button||button.disabled)return;pages[button.dataset.aiPage]+=Number(button.dataset.step);render();});
   root.querySelector('[data-ai-load]').addEventListener('click',async()=>{
     const current=++sequence;controller?.abort();controller=new AbortController();const active=controller;

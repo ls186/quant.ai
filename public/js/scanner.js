@@ -1064,8 +1064,16 @@ class ScannerManager {
 
 			if (portfolioSource) {
 				// Mode changes use the existing confirmation control. Pipeline toggles keep both quant engines alive.
-				if (startBtn) startBtn.disabled = true;
-				if (stopBtn) stopBtn.disabled = true;
+				if (startBtn) {
+					startBtn.style.borderColor = '#888';
+					startBtn.style.color = '#888';
+					startBtn.disabled = true;
+				}
+				if (stopBtn) {
+					stopBtn.style.borderColor = '#888';
+					stopBtn.style.color = '#888';
+					stopBtn.disabled = true;
+				}
 			} else if (stats.isRunning) {
 				if (startBtn) {
 					startBtn.style.borderColor = '#888';
