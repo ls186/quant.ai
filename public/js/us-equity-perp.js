@@ -294,14 +294,12 @@
 		const mode = settings.executionMode || "dry_run";
 		const liveReady = mode === "live" && settings.liveEnabled && data.liveExecutionAllowed;
 
-		const banner = el("equity-risk-banner");
 		const pill = el("equity-mode-pill");
 		const decisionPill = el("equity-decision-mode-pill");
-		const bannerText = el("equity-risk-banner-text");
 		if (decisionPill) {
 			setBound(decisionPill, decisionModeLabel(settings.decisionMode));
 		}
-		if (banner && pill && bannerText) {
+		if (pill) {
 			pill.dataset.mode = mode;
 			setBound(
 				pill,
@@ -311,27 +309,15 @@
 						? "测试网执行 (testnet)"
 						: "模拟演练 (dry_run)",
 			);
-			if (mode === "live") {
-				banner.dataset.tone = liveReady ? "danger" : "warning";
-				setBound(
-					bannerText,
-					liveReady
-						? "当前处于币安正式盘实盘模式，新开仓将提交真实 USDT 订单并强制挂载币安原生止损。"
-						: "已选择 live 模式但实盘闸门未完全开启（需同时满足环境变量与人工确认），当前禁止真实下单。",
-				);
-			} else if (mode === "testnet") {
-				banner.dataset.tone = "warning";
-				setBound(
-					bannerText,
-					"当前连接币安测试网（demo-fapi.binance.com），所有美股永续订单仅在测试网执行，与加密引擎完全隔离。",
-				);
-			} else {
-				banner.dataset.tone = "info";
-				setBound(
-					bannerText,
-					"当前为 dry_run 模拟演练模式，使用币安真实美股行情与指数价进行决策和独立模拟记账，不向交易所发单。",
-				);
-			}
+			const tip =
+				mode === "live"
+					? liveReady
+						? t("当前处于币安正式盘实盘模式，新开仓将提交真实 USDT 订单并强制挂载币安原生止损。")
+						: t("已选择 live 模式但实盘闸门未完全开启（需同时满足环境变量与人工确认），当前禁止真实下单。")
+					: mode === "testnet"
+						? t("当前连接币安测试网（demo-fapi.binance.com），所有美股永续订单仅在测试网执行，与加密引擎完全隔离。")
+						: t("当前为 dry_run 模拟演练模式，使用币安真实美股行情与指数价进行决策和独立模拟记账，不向交易所发单。");
+			pill.title = tip;
 		}
 
 		const refreshEl = el("equity-last-refresh");
@@ -1159,16 +1145,18 @@
 				if (map[opt.value]) opt.textContent = map[opt.value];
 			});
 		}
-		const wg = el("equity-cfg-weekend-guard");
-		if (wg) {
-			const map = {
-				block_new: t("周五尾盘禁开新仓"),
-				close_before_weekend: t("周五尾盘自动平仓"),
-				allow: t("不限制"),
-			};
-			Array.from(wg.options).forEach((opt) => {
-				if (map[opt.value]) opt.textContent = map[opt.value];
-			});
+		for (const wgId of ["equity-cfg-weekend-guard", "equity-bt-weekend"]) {
+			const wg = el(wgId);
+			if (wg) {
+				const map = {
+					block_new: t("周五尾盘禁开新仓"),
+					close_before_weekend: t("周五尾盘自动平仓"),
+					allow: t("不限制"),
+				};
+				Array.from(wg.options).forEach((opt) => {
+					if (map[opt.value]) opt.textContent = map[opt.value];
+				});
+			}
 		}
 		const limSide = el("equity-limit-side");
 		if (limSide) {
@@ -1819,6 +1807,29 @@
 		void load({ force: false });
 	}
 
+	function jumpToUsEquityBacktest() {
+		const navBtn = document.querySelector('[data-tab="tab-intelligent-backtest"]');
+		if (navBtn) navBtn.click();
+		setTimeout(() => {
+			if (window.scannerLab && typeof window.scannerLab.activate === "function") {
+				window.scannerLab.activate("us_equity");
+			} else {
+				el("lab-us-equity")?.click();
+			}
+		}, 30);
+	}
+
+	function syncBacktestPanel() {
+		syncSelectOptionLabels();
+		const wl = state.config?.watchlist || (state.status?.settings?.watchlist || []).map((w) => w.symbol).join(",");
+		if (wl && el("equity-bt-symbols") && !state.backtestResult) {
+			el("equity-bt-symbols").value = wl;
+		}
+		renderBacktestResult();
+		const labEl = el("us-equity-lab");
+		if (labEl) window.QuantI18n?.apply?.(labEl);
+	}
+
 	async function runDecisionNow() {
 		const btn = el("equity-decision-run");
 		if (btn) {
@@ -2068,6 +2079,7 @@
 		});
 
 		el("equity-refresh-all")?.addEventListener("click", () => void load({ force: true }));
+		el("equity-jump-backtest")?.addEventListener("click", () => jumpToUsEquityBacktest());
 		el("equity-market-reload")?.addEventListener("click", () => void loadMarketPanels());
 		el("equity-decision-run")?.addEventListener("click", () => void runDecisionNow());
 		el("equity-bt-run")?.addEventListener("click", () => void runBacktest());
@@ -2121,6 +2133,8 @@
 			renderWatchlistRecommendation();
 			populateConfigForm();
 			window.QuantI18n?.apply?.(root);
+			const labEl = el("us-equity-lab");
+			if (labEl) window.QuantI18n?.apply?.(labEl);
 		});
 	}
 
@@ -2138,6 +2152,8 @@
 		refresh: () => load({ force: true }),
 		setTab,
 		resizeChart,
+		syncBacktestPanel,
+		jumpToBacktest: jumpToUsEquityBacktest,
 		getState: () => state,
 	};
 })();

@@ -117,6 +117,34 @@
   box-shadow: 0 0 12px rgba(0, 240, 255, 0.16);
 }
 
+.equity-header-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.equity-header-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.position-profile-mini.equity {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.us-equity-lab {
+  margin-top: 12px;
+}
+
+.us-equity-lab[hidden] {
+  display: none !important;
+}
+
 .equity-kpi-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));

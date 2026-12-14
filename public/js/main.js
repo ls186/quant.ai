@@ -193,6 +193,9 @@ class TradingMonitor {
 
     // 中文注释：把后端逻辑仓位档案转成前端可读标签，避免多周期仓位只显示同一个币种。
     formatPositionProfile(pos) {
+        if (pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity') {
+            return '美股永续';
+        }
         const horizonMap = {
             long_term: '长线',
             medium_term: '中线',
@@ -226,6 +229,9 @@ class TradingMonitor {
 
     // 中文注释：持仓表合约列使用单字档案标识，悬停查看完整档案。
     formatPositionProfileBadge(pos) {
+        if (pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity') {
+            return { text: '美股', className: 'equity' };
+        }
         const horizonKey = String(pos?.timeHorizon || pos?.time_horizon || 'medium_term');
         const textMap = {
             long_term: '长',
@@ -2684,7 +2690,9 @@ class TradingMonitor {
                     profileTitle,
                     positionUid: rawUid,
                     shortUid: uidText,
-                    exitProgress: pos.exitProgress
+                    exitProgress: pos.exitProgress,
+                    assetClass: pos.assetClass || null,
+                    equityPositionId: pos.equityPositionId || null
                 });
                 const jumpChartBtn = `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-kline="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="定位该币种 K 线">K线</button>`;
                 const jumpAiBtn = this.isLoggedIn ? `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-ai="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="查看该币种 AI 决策">决策</button>` : '';
@@ -2779,10 +2787,13 @@ class TradingMonitor {
                 const isWin = pnl >= 0;
                 const pnlClass = isWin ? 'text-green' : 'text-red';
                 const pnlTxt = type === 'close' ? `<span class="${pnlClass} mono">${pnl>0?'+':''}${pnl.toFixed(2)}</span>` : '-';
+                const eqBadge = t.assetClass === 'us_equity'
+                    ? ' <span class="position-profile-mini equity" style="margin-left:4px;">美股</span>'
+                    : '';
                 return `
                     <tr data-trade-id="${this.escapeHtml(t.id)}" data-trade-symbol="${this.escapeHtml(t.symbol)}">
                         <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(t.timestamp).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}<button type="button" class="cyber-btn trade-detail-toggle" aria-label="成交明细" aria-expanded="${String(t.id) === this._expandedTradeId}"></button></td>
-                        <td data-label="合约" style="color:#fff;">${this.escapeHtml(t.symbol || '-')}</td>
+                        <td data-label="合约" style="color:#fff;">${this.escapeHtml(t.symbol || '-')}${eqBadge}</td>
                         <td data-label="类型" style="font-size:0.75rem; color:${type==='open'?'var(--neon-blue)':'var(--neon-yellow)'}">${this.escapeHtml(type.toUpperCase() || '-')}</td>
                         <td data-label="方向"><span style="color:${side==='long'?'var(--neon-red)':'var(--neon-green)'}">${this.escapeHtml(side.toUpperCase() || '-')}</span></td>
                         <td class="mono" data-label="价格">${this.formatChartPrice(price)}</td>
@@ -4789,7 +4800,15 @@ class TradingMonitor {
         this._closingSymbols.add(key);
         // 立即刷新持仓行，显示 CLOSING...
         try { this.loadPositionsData(); } catch {}
-        this._pendingCloseSymbol = { symbol, side, positionUid, profileText: meta.profileText || '', positionTitle: meta.profileTitle || '' };
+        this._pendingCloseSymbol = {
+            symbol,
+            side,
+            positionUid,
+            profileText: meta.profileText || '',
+            positionTitle: meta.profileTitle || '',
+            assetClass: meta.assetClass || null,
+            equityPositionId: meta.equityPositionId || null
+        };
         // 中文注释：填充弹窗信息
         const symEl = document.getElementById('close-symbol');
         if (symEl) symEl.textContent = symbol;
@@ -4832,24 +4851,37 @@ class TradingMonitor {
                 this.clearAuthSession('会话已失效，请重新登录', 'error');
                 return;
             }
-            const res = await fetch('/api/close-position', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`},
-                body: JSON.stringify({ symbol, side, positionUid })
-            });
+            const isUsEquity = info.assetClass === 'us_equity' && Boolean(info.equityPositionId);
+            const res = isUsEquity
+                ? await fetch(`/api/tokenized-stock-contracts/positions/${encodeURIComponent(info.equityPositionId)}/close`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`},
+                    body: JSON.stringify({ percent: 100 })
+                })
+                : await fetch('/api/close-position', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`},
+                    body: JSON.stringify({ symbol, side, positionUid })
+                });
             if (this.handleAuthFailureResponse(res, '令牌已过期，请重新登录')) {
                 this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
                 return;
             }
             const result = await res.json();
             if(result.success) {
-                const closed = result.state === 'closed' && result.data?.positionStatus === 'closed';
+                const closed = isUsEquity
+                    ? (result.result?.position?.status === 'CLOSED' || result.success === true)
+                    : (result.state === 'closed' && result.data?.positionStatus === 'closed');
                 this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
-                this.showToast(t(closed ? '持仓已关闭' : '退出进度'), t(result.message || '请查看剩余仓位'), closed ? 'success' : 'info');
+                const okMsg = isUsEquity ? (result.result?.message || '美股永续持仓已平仓') : (result.message || '请查看剩余仓位');
+                this.showToast(t(closed ? '持仓已关闭' : '退出进度'), t(okMsg), closed ? 'success' : 'info');
                 if (closed) {
                     this.removePositionRow(symbol, side, positionUid);
                     this._recentlyClosedSymbols.add(this.posKey(symbol, side, positionUid));
                     setTimeout(() => { try { this._recentlyClosedSymbols.delete(this.posKey(symbol, side, positionUid)); this.loadPositionsData(); } catch {} }, 15000);
+                }
+                if (isUsEquity) {
+                    try { window.UsEquityPerp?.refresh?.(); } catch {}
                 }
                 // Partial fills and queued exits retain their row; persisted status survives reloads.
                 try {

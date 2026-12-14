@@ -5789,7 +5789,54 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const exitProgress = await positionExitProgress(dbClient, dbResult.rows);
 			const logicalPositions = composeLogicalMonitorPositions(gatePositions, dbResult.rows as any[]);
 			const logicalPnlTotals = getLogicalMonitorPositionGroupQuantityTotals(logicalPositions);
-			const positions = logicalPositions.length > 0
+
+			// 关联美股永续独立账本（仅用于统一只读展示与前端安全路由到美股专用平仓接口，不改变后端风控隔离）
+			const equityPosByKey = new Map<string, any>();
+			try {
+				const eqRows = (
+					await dbClient.execute(
+						`SELECT position_id, symbol, contract, side, leverage, quantity, entry_price, mark_price,
+						        margin_usdt, stop_loss, take_profit, native_stop_order_id, opened_at, source, metadata_json
+						 FROM tokenized_stock_contract_positions
+						 WHERE status = 'OPEN'`,
+					)
+				).rows as any[];
+				for (const eq of eqRows) {
+					let meta: Record<string, unknown> = {};
+					try {
+						if (typeof eq.metadata_json === "string" && eq.metadata_json) meta = JSON.parse(eq.metadata_json);
+					} catch {}
+					if (meta.executionMode === "dry_run") continue;
+					const base = String(eq.symbol || eq.contract || "").replace(/[_-]?USDT$/i, "").toUpperCase();
+					const side = String(eq.side || "long").toLowerCase();
+					if (base) equityPosByKey.set(`${base}:${side}`, { ...eq, _meta: meta });
+				}
+			} catch {}
+
+			const enrichWithUsEquity = (item: Record<string, any>) => {
+				const base = String(item.symbol || "").replace(/[_-]?USDT$/i, "").toUpperCase();
+				const side = String(item.side || "").toLowerCase();
+				const eq = equityPosByKey.get(`${base}:${side}`);
+				if (!eq) return item;
+				return {
+					...item,
+					assetClass: "us_equity",
+					equityPositionId: String(eq.position_id),
+					positionUid: String(eq.position_id),
+					position_uid: String(eq.position_id),
+					stopLoss: Number(eq.stop_loss) > 0 ? Number(eq.stop_loss) : item.stopLoss,
+					profitTarget: Number(eq.take_profit) > 0 ? Number(eq.take_profit) : item.profitTarget,
+					nativeStopOrderId: eq.native_stop_order_id ? String(eq.native_stop_order_id) : null,
+					openedAt: eq.opened_at || item.openedAt,
+					timeHorizon: "us_equity",
+					riskProfile: "us_equity",
+					source: "us_equity",
+					openedStrategy: String(eq._meta?.strategy || eq.source || "us_equity_perp"),
+					intentNote: String(eq._meta?.intentNote || "美股永续独立持仓"),
+				};
+			};
+
+			const positions = (logicalPositions.length > 0
 				? logicalPositions.map((pos) => {
 					const row = pos.localRow as any;
 					return {
@@ -5822,7 +5869,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						intentNote: row?.intent_note,
 					};
 				})
-				: exchangePositions;
+				: exchangePositions).map(enrichWithUsEquity);
 
 			return c.json({
 				positions,
@@ -6061,6 +6108,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			);
 			const offset = Math.max(0, (page - 1) * pageSize);
 			const symbol = (c.req.query("symbol") || "").trim();
+			const assetClass = String(c.req.query("assetClass") || "all").trim().toLowerCase();
 			let start: string | undefined, end: string | undefined;
 			try { ({ start, end } = parseAccountHistoryQuery({ start: c.req.query("start"), end: c.req.query("end") })); }
 			catch (error) { return c.json({ error: String((error as Error).message) }, 400); }
@@ -6084,38 +6132,120 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				: "";
 
 			logger.info(
-				`查询交易记录: page=${page}, pageSize=${pageSize}, symbol=${symbol || "all"}, start=${start || "-"}, end=${end || "-"}`,
+				`查询交易记录: page=${page}, pageSize=${pageSize}, symbol=${symbol || "all"}, assetClass=${assetClass}, start=${start || "-"}, end=${end || "-"}`,
 			);
 
-			const result = await dbClient.execute({
-				sql: `SELECT * FROM trades ${whereSql} ORDER BY julianday(timestamp) DESC, id DESC LIMIT ? OFFSET ?`,
-				args: [...whereArgs, pageSize, offset],
-			});
+			const includeCrypto = assetClass !== "us_equity";
+			const includeEquity = assetClass !== "crypto";
+			const fetchLimit = offset + pageSize;
 
-			const countRes = await dbClient.execute({
-				sql: `SELECT COUNT(*) AS total FROM trades ${whereSql}`,
-				args: whereArgs,
-			});
-			const total = (countRes.rows[0] as any).total || 0;
+			let cryptoTrades: any[] = [];
+			let cryptoTotal = 0;
+			if (includeCrypto) {
+				const [result, countRes] = await Promise.all([
+					dbClient.execute({
+						sql: `SELECT * FROM trades ${whereSql} ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?`,
+						args: [...whereArgs, fetchLimit],
+					}),
+					dbClient.execute({
+						sql: `SELECT COUNT(*) AS total FROM trades ${whereSql}`,
+						args: whereArgs,
+					}),
+				]);
+				cryptoTotal = Number((countRes.rows[0] as any)?.total || 0);
+				cryptoTrades = (result.rows || []).map((row: any) => ({
+					id: row.id,
+					orderId: row.order_id,
+					positionUid: row.position_uid || null,
+					position_uid: row.position_uid || null,
+					symbol: row.symbol,
+					side: row.side,
+					type: row.type,
+					price: Number.parseFloat(row.price || "0"),
+					quantity: Number.parseFloat(row.quantity || "0"),
+					leverage: Number.parseInt(row.leverage || "1"),
+					pnl: row.pnl != null ? Number.parseFloat(row.pnl) : null,
+					fee: Number.parseFloat(row.fee || "0"),
+					timestamp: row.timestamp,
+					status: row.status,
+					timeHorizon: row.time_horizon || null,
+					riskProfile: row.risk_profile || null,
+					assetClass: "crypto",
+				}));
+			}
 
-			const trades = (result.rows || []).map((row: any) => ({
-				id: row.id,
-				orderId: row.order_id,
-				positionUid: row.position_uid || null,
-				position_uid: row.position_uid || null,
-				symbol: row.symbol,
-				side: row.side,
-				type: row.type,
-				price: Number.parseFloat(row.price || "0"),
-				quantity: Number.parseFloat(row.quantity || "0"),
-				leverage: Number.parseInt(row.leverage || "1"),
-				pnl: row.pnl != null ? Number.parseFloat(row.pnl) : null,
-				fee: Number.parseFloat(row.fee || "0"),
-				timestamp: row.timestamp,
-				status: row.status,
-				timeHorizon: row.time_horizon || null,
-				riskProfile: row.risk_profile || null,
-			}));
+			let equityTrades: any[] = [];
+			let equityTotal = 0;
+			if (includeEquity) {
+				try {
+					const eqWhere: string[] = ["COALESCE(metadata_json,'') NOT LIKE '%\"dry_run\"%'"];
+					const eqArgs: any[] = [];
+					if (symbol) {
+						const normBase = symbol.replace(/[_-]?USDT$/i, "").toUpperCase();
+						eqWhere.push("(UPPER(symbol)=? OR UPPER(symbol)=? OR UPPER(contract)=?)");
+						eqArgs.push(symbol.toUpperCase(), `${normBase}USDT`, `${normBase}_USDT`);
+					}
+					if (start) {
+						eqWhere.push("julianday(timestamp) >= julianday(?)");
+						eqArgs.push(start);
+					}
+					if (end) {
+						eqWhere.push("julianday(timestamp) <= julianday(?)");
+						eqArgs.push(end);
+					}
+					const eqWhereSql = `WHERE ${eqWhere.join(" AND ")}`;
+					const [eqRes, eqCountRes] = await Promise.all([
+						dbClient.execute({
+							sql: `SELECT * FROM tokenized_stock_contract_trades ${eqWhereSql} ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?`,
+							args: [...eqArgs, fetchLimit],
+						}),
+						dbClient.execute({
+							sql: `SELECT COUNT(*) AS total FROM tokenized_stock_contract_trades ${eqWhereSql}`,
+							args: eqArgs,
+						}),
+					]);
+					equityTotal = Number((eqCountRes.rows[0] as any)?.total || 0);
+					equityTrades = (eqRes.rows || []).map((row: any) => {
+						let meta: Record<string, any> = {};
+						try {
+							if (typeof row.metadata_json === "string" && row.metadata_json) meta = JSON.parse(row.metadata_json);
+						} catch {}
+						const feeFromFills = Array.isArray(meta.fills)
+							? meta.fills.reduce((s: number, f: any) => s + Math.abs(Number(f?.fee || 0)), 0)
+							: Number(meta.fee || 0);
+						const pnlVal =
+							meta.realizedPnl != null && Number.isFinite(Number(meta.realizedPnl))
+								? Number(meta.realizedPnl)
+								: null;
+						return {
+							id: `eq_${row.id}`,
+							orderId: row.order_id || null,
+							positionUid: row.position_id || null,
+							position_uid: row.position_id || null,
+							symbol: String(row.symbol || "").replace(/USDT$/i, ""),
+							side: row.side,
+							type: row.type,
+							price: Number.parseFloat(row.price || "0"),
+							quantity: Number.parseFloat(row.quantity || "0"),
+							leverage: Number.parseFloat(row.leverage || "1"),
+							pnl: pnlVal,
+							fee: Number.isFinite(feeFromFills) ? feeFromFills : 0,
+							timestamp: row.timestamp,
+							status: "filled",
+							timeHorizon: "us_equity",
+							riskProfile: "us_equity",
+							source: row.source || "us_equity",
+							assetClass: "us_equity",
+						};
+					});
+				} catch {}
+			}
+
+			const total = cryptoTotal + equityTotal;
+			const merged = [...cryptoTrades, ...equityTrades].sort(
+				(a, b) => Date.parse(String(b.timestamp || "")) - Date.parse(String(a.timestamp || "")),
+			);
+			const trades = merged.slice(offset, offset + pageSize);
 
 			return c.json({ trades, page, pageSize, total });
 		} catch (error: any) {

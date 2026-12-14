@@ -1022,23 +1022,38 @@
 			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 		}
 	});
-	function activate(scan) {
+	function activate(target) {
+		const mode =
+			target === true || target === "scanner"
+				? "scanner"
+				: target === "us_equity"
+					? "us_equity"
+					: "quant";
 		window.QuantUI?.AppNav?.writeHash({
 			tab: "tab-intelligent-backtest",
-			subTab: scan ? "scanner" : "quant",
+			subTab: mode,
 		});
-		root.hidden = !scan;
-		quant.hidden = scan;
-		el("lab-quant").setAttribute("aria-pressed", String(!scan));
-		el("lab-scan").setAttribute("aria-pressed", String(scan));
-		if (scan) void open();
-		else window.quantLabBacktest.activate();
+		const eqLab = el("us-equity-lab");
+		root.hidden = mode !== "scanner";
+		quant.hidden = mode !== "quant";
+		if (eqLab) eqLab.hidden = mode !== "us_equity";
+		el("lab-quant")?.setAttribute("aria-pressed", String(mode === "quant"));
+		el("lab-scan")?.setAttribute("aria-pressed", String(mode === "scanner"));
+		el("lab-us-equity")?.setAttribute("aria-pressed", String(mode === "us_equity"));
+		if (mode === "scanner") void open();
+		else if (mode === "us_equity") {
+			if (eqLab) window.QuantI18n?.apply?.(eqLab);
+			window.UsEquityPerp?.syncBacktestPanel?.();
+		} else {
+			window.quantLabBacktest.activate();
+		}
 	}
-	el("lab-scan").addEventListener("click", () => activate(true));
-	el("lab-quant").addEventListener("click", () => activate(false));
+	el("lab-scan")?.addEventListener("click", () => activate("scanner"));
+	el("lab-quant")?.addEventListener("click", () => activate("quant"));
+	el("lab-us-equity")?.addEventListener("click", () => activate("us_equity"));
 	document.addEventListener("quant:locale", () => {
 		if (apply.open && !saving) apply.close();
 		if (state) render(true);
 	});
-	window.scannerLab = { active: () => !root.hidden, open };
+	window.scannerLab = { active: () => !root.hidden, open, activate };
 })();

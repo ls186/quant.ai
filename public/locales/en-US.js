@@ -1203,4 +1203,5 @@ window.QuantEnglish = Object.freeze({
     '当前时段禁开新仓': 'Session Blocks Entry',
     '模型调用异常': 'LLM Call Failed',
     '置信度低于门槛': 'Confidence Too Low',
+    '美股永续回测': 'US Equity Backtest',
 });

@@ -5862,5 +5862,7 @@ window.QuantModuleEnglish = Object.freeze({
     "手动日历未生效：@": "Manual calendar unavailable: @",
     "@ 已连续失败 @ 次：@": "@ failed @ times in a row: @",
     "@ @ 各来源时间不一致（@），风控窗口已取并集，请人工核对": "@ @ has conflicting source times (@). Risk controls cover all reported windows. Please verify manually.",
-    "美股GTX": "US Equity GTX"
+    "美股GTX": "US Equity GTX",
+    "美股": "Equity",
+    "美股永续": "US Equity Perp"
 });
