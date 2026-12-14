@@ -7277,7 +7277,19 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   outline-offset: -2px;
 }
 #tab-config .config-workspace .tab-panes { min-width: 0; padding: 16px; }
-#tab-config .config-current-title { margin: 0 0 12px; }
+/* The sidebar or mobile picker already identifies the current category. */
+#tab-config .config-current-title {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; margin: 0; padding: 0;
+}
+#tab-config .ai-slot-link:not([hidden]) {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 8px 14px; font-size: .88rem; color: var(--text-dim); overflow-wrap: anywhere;
+}
+#tab-config .ai-slot-link strong { color: var(--neon-cyan); }
+#tab-config .ai-slot-link span { flex: 1 1 240px; }
+#tab-config .ai-slot-link button { max-width: 100%; min-height: 40px; padding: 6px 12px; }
+#tab-config .ai-slot-target:focus-within { outline: 2px solid var(--neon-cyan); outline-offset: 3px; }
 #tab-config .config-help-trigger { margin-inline-end: 11px; }
 #tab-config .filter-card .card-header { flex-wrap: wrap; gap: 8px; }
 #tab-config .config-heading { flex-wrap: wrap; }
@@ -7330,7 +7342,6 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   #tab-config .config-category-group { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1px 4px; }
   #tab-config .config-category-heading { grid-column: 1 / -1; padding: 4px 8px 0; }
   #tab-config .config-categories .tab-btn { min-height: 44px; padding: 6px 8px; }
-  #tab-config .config-current-title { display: none; }
   #tab-config .config-maintenance-trigger { gap: 4px; padding-inline: 4px; }
   #tab-config .config-workspace .tab-panes { padding: 12px; }
 }

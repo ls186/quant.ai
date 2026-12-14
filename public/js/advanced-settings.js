@@ -15,6 +15,35 @@
     const DEFAULT_OPEN_GROUPS = new Set([
         'quantTuning', 'midterm4h', 'execution', 'exitTuning', 'arbiter', 'circuit', 'scanner', 'exchange', 'retention'
     ]);
+    const aiLimitKey = 'AI_LOOP_MAX_POSITIONS';
+    const aiLinks = document.querySelectorAll('[data-ai-slot-link]');
+    function updateAiLimit() {
+        const field = fields.get(aiLimitKey);
+        if (!field) return;
+        for (const link of aiLinks) {
+            link.hidden = false;
+            const key = field.setting.pendingRestart
+                ? 'AI 持仓上限 {active} · 已保存 {saved}，待重载'
+                : 'AI 持仓上限 {active}';
+            window.QuantI18n.bind(link.querySelector('[data-ai-slot-value]'), key, {
+                active: field.setting.activeValue ?? '—', saved: field.saved,
+            });
+        }
+    }
+    for (const link of aiLinks) {
+        link.querySelector('[data-ai-slot-jump]').addEventListener('click', () => {
+            const field = fields.get(aiLimitKey);
+            if (!field) return;
+            const {section} = sections.get(field.setting.group);
+            const pane = section.closest('.tab-pane');
+            document.querySelector('#config-categories [data-tab="' + pane.id + '"]')?.click();
+            section.open = true;
+            const label = field.control.closest('label');
+            label.tabIndex = -1;
+            (field.control.disabled ? label : field.control).focus({preventScroll:true});
+            label.scrollIntoView({block:'center'});
+        });
+    }
     function refreshGroup(group) {
         const rows = [...fields.values()].filter(f => f.setting.group === group);
         const dirty = rows.filter(f => f.control.value !== f.saved).length;
@@ -65,6 +94,9 @@
                 const label = element('label', 'cfg-item');
                 const caption = element('span', 'stat-label', setting.label);
                 const control = element(setting.type === 'boolean' || setting.type === 'select' ? 'select' : setting.type === 'json' ? 'textarea' : 'input', 'cyber-input');
+                if (setting.key === aiLimitKey) {
+                    label.classList.add('ai-slot-target');
+                }
                 control.id = `advanced-${setting.key}`;
                 if (control.tagName === 'SELECT') {
                     for (const value of setting.type === 'boolean' ? ['true', 'false'] : setting.options) {
@@ -73,7 +105,7 @@
                 } else {
                     if (setting.type === 'json') control.rows = 6;
                     else control.type = setting.type === 'number' ? 'number' : 'text';
-                    if (setting.type === 'number') { control.min = setting.min; control.max = setting.max; control.step = setting.integer ? '1' : 'any'; }
+                    if (setting.type === 'number') { control.min = setting.min; control.max = setting.max; control.step = (setting.integer || setting.key === aiLimitKey) ? '1' : 'any'; }
                     control.placeholder = setting.defaultValue === '' ? '留空继承默认行为' : setting.defaultValue;
                 }
                 label.title = `${setting.help} 生效方式：${setting.effect === 'reload' ? '保存后可线上重载' : '保存后需重启服务'}。${setting.effectNote || ''}。配置键：${setting.key}。`;
@@ -91,6 +123,7 @@
             field.effect.textContent = setting.pendingRestart ? `待${action} · 当前加载：${setting.activeValue || '自动 / 继承'}` : `保存后需${action}`;
             if (setting.effect === 'reload') sections.get(setting.group).reload.hidden = false;
         }
+        updateAiLimit();
         for (const group of sections.keys()) refreshGroup(group);
         syncDisabled();
     }

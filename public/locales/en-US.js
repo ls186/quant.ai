@@ -1,5 +1,10 @@
 // Exact source strings are the zh-CN fallback. Only opt-in UI elements use this catalog.
 window.QuantEnglish = Object.freeze({
+    '全账户最大持仓': 'Account-wide position limit',
+    'AI 持仓上限 {active}': 'AI position limit {active}',
+    'AI 持仓上限 {active} · 已保存 {saved}，待重载': 'AI position limit {active} · Saved {saved}, pending reload',
+    '受全账户上限约束，组合挂单占用名额。设为 0 时禁止 AI 新开仓。': 'The account-wide cap also applies. Resting portfolio orders reserve slots. Set to 0 to block new AI entries.',
+    '设置 AI 持仓上限': 'Set AI position limit',
     "待核验": "To verify",
     "已评估": "Evaluated",
     "周期评估": "Cycle evaluation",

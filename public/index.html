@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-gtx1">
+<html lang="zh-CN" data-asset-version="20261214-slots1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -9,7 +9,7 @@
         <link rel="preload" as="script" href="/js/main.js?v=20261214-symbol-save1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261214-portfolio-audit2">
+        <link rel="stylesheet" href="/css/main.css?v=20261214-slots1">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
         <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
 
@@ -2212,7 +2212,12 @@
                                     </label>
                                     <!-- 中文注释：系统底线 -->
                                     <h4 class="config-grid-heading">仓位与持仓底线</h4>
-                                    <label class="cfg-item"><span class="stat-label">最大持仓</span>
+                                    <div class="ai-slot-link" data-ai-slot-link hidden>
+                                        <strong data-ai-slot-value></strong>
+                                        <span data-i18n>受全账户上限约束，组合挂单占用名额。设为 0 时禁止 AI 新开仓。</span>
+                                        <button type="button" class="cyber-btn" data-ai-slot-jump data-readonly-exempt="1" data-i18n>设置 AI 持仓上限</button>
+                                    </div>
+                                    <label class="cfg-item"><span class="stat-label"><span data-i18n>全账户最大持仓</span></span>
                                         <input id="cfg-MAX_POSITIONS" type="number" class="cyber-input" min="1" />
                                     </label>
                                     <label class="cfg-item"><span class="stat-label">最大杠杆</span>
@@ -2287,6 +2292,11 @@
                                 <div class="cfg-grid">
                                     <!-- 中文注释：策略调度 -->
                                     <h4 class="config-grid-heading">策略与调度</h4>
+                                    <div class="ai-slot-link" data-ai-slot-link hidden>
+                                        <strong data-ai-slot-value></strong>
+                                        <span data-i18n>受全账户上限约束，组合挂单占用名额。设为 0 时禁止 AI 新开仓。</span>
+                                        <button type="button" class="cyber-btn" data-ai-slot-jump data-readonly-exempt="1" data-i18n>设置 AI 持仓上限</button>
+                                    </div>
                                     <label class="cfg-item cfg-item-inline"><span class="stat-label">启用自动交易循环</span>
                                         <input id="cfg-TRADING_LOOPS_ENABLED" type="checkbox" />
                                     </label>
@@ -4270,7 +4280,7 @@
 
                             <!-- 新：过滤器配置（从市场扫描器中拆分） -->
                             <div id="tab-filter-config" class="tab-pane">
-                                <div class="panel-header" style="margin-top: 20px;">
+                                <div class="panel-header">
                                     <div class="panel-title">过滤器配置</div>
                                 </div>
                                 <!-- 中文注释：批量预设快捷选择栏，支持5套参数配置，一键预览与应用 -->
@@ -4517,7 +4527,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261214-gtx1"></script>
+    <script src="/locales/en-US.js?v=20261214-slots1"></script>
     <script src="/locales/modules-en-US.js?v=20261214-symbol-save1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4950,7 +4960,7 @@
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/portfolio.js?v=20261214-gtx1"></script>
     <script src="/js/portfolio-monitor.js?v=20261214-gtx1"></script>
-    <script src="/js/advanced-settings.js?v=20261214-portfolio-audit2"></script>
+    <script src="/js/advanced-settings.js?v=20261214-slots1"></script>
     <script src="/js/config-help.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/main.js?v=20261214-symbol-save1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
