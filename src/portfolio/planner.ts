@@ -41,13 +41,16 @@ const schema = z.strictObject({
 export type Proposal = z.infer<typeof schema>;
 
 function evidence(s: PortfolioSnapshot) {
-	return [
-		"coverage",
-		...(s.breadth === null ? [] : ["breadth"]),
-		"account",
-		"exposure",
-		...s.universe.map((f) => "market-" + f.symbol),
-	];
+	return Array.from(
+		new Set([
+			"coverage",
+			...(s.breadth === null ? [] : ["breadth"]),
+			"account",
+			"exposure",
+			...s.universe.map((f) => "market-" + f.symbol),
+			...s.holdings.map((h) => h.evidenceId),
+		]),
+	);
 }
 export function portfolioPrompt(s: PortfolioSnapshot) {
 	const { environment, epoch, policyHash, cycle, excluded, ...facts } = s;
@@ -56,7 +59,7 @@ export function portfolioPrompt(s: PortfolioSnapshot) {
 		...(s.signalBatch || s.reviewSignals ? [
 			"扫描候选通过 signalId 关联原信号。结合原方向、等级、过滤器、前瞻胜率与盈亏比、触发价及当前报价，独立判断延续或反转。4h 和 24h 趋势是背景，冲突时评估风险，禁止反向或选择无关币种。缺失的字段不能当作证据。reviewSignals 是历史等待条件，只供复评。",
 		] : []),
-		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause，evidenceIds 引用所列证据。",
+		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
 		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		"严格遵守结构，附加字段禁止：" + JSON.stringify(z.toJSONSchema(schema)),

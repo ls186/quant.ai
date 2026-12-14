@@ -15,6 +15,9 @@ import { capturePortfolio } from "./capture";
 import type { PortfolioSnapshot } from "./snapshot";
 import { baseline, portfolioPrompt, adjudicate, type Verdict } from "./planner";
 import { configuration, claimCycle, recordPlan } from "./store";
+import { createLogger } from "../utils/loggerUtils";
+
+const logger = createLogger({ name: "ai-portfolio", level: "info" });
 
 type ModelResult = {
 	text: string;
@@ -82,8 +85,10 @@ export async function evaluatePortfolio(
 		await deps.assertCurrent();
 		reason = "portfolio_invalid_plan";
 		let verdict: Verdict;
+		let parsedProposal: unknown;
 		try {
-			verdict = adjudicate(s, JSON.parse(result.text), deps.now());
+			parsedProposal = JSON.parse(result.text);
+			verdict = adjudicate(s, parsedProposal, deps.now());
 		} catch (error) {
 			if (
 				error instanceof Error &&
@@ -92,6 +97,24 @@ export async function evaluatePortfolio(
 				)
 			)
 				reason = "portfolio_" + error.message;
+			const diag =
+				parsedProposal && typeof parsedProposal === "object" && !Array.isArray(parsedProposal)
+					? {
+							snapshotMatch: (parsedProposal as Record<string, unknown>).snapshotId === s.snapshotId,
+							evidenceIds: Array.isArray((parsedProposal as Record<string, unknown>).evidenceIds)
+								? ((parsedProposal as Record<string, unknown>).evidenceIds as unknown[]).slice(0, 12)
+								: null,
+							preferred: (parsedProposal as Record<string, unknown>).preferred ?? null,
+							stance: (parsedProposal as Record<string, unknown>).stance ?? null,
+						}
+					: { parseOk: parsedProposal !== undefined };
+			logger.warn("组合计划校验未通过", {
+				cycleId: s.snapshotId,
+				reason,
+				model: result.model,
+				error: error instanceof Error ? error.message : String(error),
+				diag,
+			});
 			throw error;
 		}
 		reason = "portfolio_audit_failed";
