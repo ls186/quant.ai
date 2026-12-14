@@ -26,6 +26,7 @@ export async function staleDecision(db: Client) {
 }
 
 export type Approval = {
+	resting?: { cycle: string; epoch: string };
 	id: string;
 	symbol: string;
 	side: string;

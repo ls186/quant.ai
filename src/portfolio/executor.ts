@@ -63,6 +63,7 @@ async function currentEntry(
 		s.policy,
 		Date.now(),
 		intent,
+		v.entry?.maker ? id : "",
 	);
 	const otherOrderIds = new Set(s.orders.map((o) => o.id));
 	const nonSelfOrders = orders.filter((o) => o.id !== id);
@@ -207,7 +208,7 @@ export async function executePortfolio(
 		message: completed ? "组合裁决已处理" : "组合执行已阻断或等待订单核验",
 	});
 	if (v.entry) {
-		const { candidate, sizing } = v.entry;
+		const { candidate, sizing, maker } = v.entry;
 		const q = candidate.quote;
 		const id = await reserveEntry(db, s, v);
 		let sent = false,
@@ -218,6 +219,7 @@ export async function executePortfolio(
 				const response: any = await portfolioApproval.run(
 					{
 						id,
+						...(maker ? { resting: {cycle:s.snapshotId, epoch:s.epoch} } : {}),
 						symbol: q.symbol,
 						side: q.side,
 						stop: q.stop,
@@ -240,6 +242,13 @@ export async function executePortfolio(
 									throw Error("request_changed");
 								await currentEntry(db, client, s, v, id, intent, risk());
 								await check(true);
+								if (maker) {
+									if (intent !== id || price !== q.entry ||
+										!await (await import("../system/symbolRegistry")).isSymbolAllowed(q.symbol))
+										throw Error("request_changed");
+									await check(true);
+									return;
+								}
 								await markSending(db, s, id, { intent, size, price, leverage });
 								sent = true;
 							} catch (e) {
@@ -249,8 +258,14 @@ export async function executePortfolio(
 							}
 						},
 					},
-					() =>
-						openPositionTool.execute!(
+					async () => maker
+						? (await import("../services/restingLimitOrderService")).placeLlmRestingLimitOrder({
+							symbol:q.symbol, side:q.side, limitPrice:q.entry, stopLoss:q.stop,
+							amountUsdt:sizing.margin, leverage:sizing.leverage, timeHorizon:"medium_term",
+							riskProfile:"medium_term", ttlMinutes:15,
+							intentNote:JSON.stringify({portfolio:id,exitPermission:s.exitPermission}),
+						},{db,client})
+						: openPositionTool.execute!(
 							{
 								symbol: q.symbol,
 								side: q.side,
@@ -297,6 +312,24 @@ export async function executePortfolio(
 		} catch {
 			/* Below, only never-dispatched requests can be released. */
 		}
+		if (maker) {
+			// Reconcile immediately for fills racing the initial acknowledgement.
+			const {syncLlmRestingOrders} = await import("../services/restingLimitOrderService");
+			await syncLlmRestingOrders({db,client,onlyId:id});
+			const order = (await db.execute({
+				sql:"SELECT status FROM llm_resting_orders WHERE id=? AND environment=? AND decision_id=? AND owner='portfolio'",
+				args:[id,s.environment,s.snapshotId],
+			})).rows[0];
+			if (order) {
+				if (order.status === "filled" || order.status === "partially_filled")
+					return { ...result(true, String(order.status)), openedPosition:true,
+						...(candidate.signalId ? {openedSignalId:candidate.signalId} : {}) };
+				const active = order.status === "open";
+				if (order.status === "uncertain" || order.status === "preparing")
+					return result(false, "receipt_pending");
+				return { ...result(active, active ? "portfolio_resting" : denial), openedPosition:false };
+			}
+		}
 		if (await finishReservation(db, id, ["reserved"], "released", denial))
 			return result(false, denial);
 		if (
@@ -334,6 +367,17 @@ export async function executePortfolio(
 		s,
 		v.exits.map((exit) => s.holdings.find((h) => h.uid === exit.uid)!.symbol),
 	);
+	for (const review of v.plan.orderReviews ?? []) {
+		if (review.action === "keep") continue;
+		const order = s.orders.find(o => o.id === review.orderId && o.owner === "ai" && o.status === "resting");
+		if (!order) throw Error("order_scope");
+		const {cancelPortfolioOrder} = await import("../services/restingLimitOrderService");
+		const status = await cancelPortfolioOrder(db,client,order.id,order.symbol,review.action,()=>check(true));
+		await db.execute({
+			sql:"UPDATE ai_portfolio_actions SET status=?,updated=? WHERE cycle_id=? AND target=?",
+			args:[status,Date.now(),s.snapshotId,"order:"+order.id],
+		});
+	}
 	let complete = true;
 	for (const exit of v.exits) {
 		const p = s.holdings.find((h) => h.uid === exit.uid)!;

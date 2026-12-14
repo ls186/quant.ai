@@ -41,11 +41,12 @@ export async function saveConfiguration(
 	const now = new Date().toISOString();
 	const tx = await db.transaction("write");
 	try {
-		if (
-			expectedEpoch !== undefined &&
-			(await configuration(tx)).epoch !== expectedEpoch
-		)
+		const current = await configuration(tx);
+		if (expectedEpoch !== undefined && current.epoch !== expectedEpoch)
 			throw Error("portfolio_version_conflict");
+		// Older clients may omit new settings. Never reset an explicit trigger on an unrelated save.
+		value.policy.trigger ??= current.policy.trigger ?? "periodic";
+		value.policy.resting ??= current.policy.resting ?? false;
 		for (const key of [portfolioKey, "audit:portfolio:" + value.epoch])
 			await tx.execute({
 				sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
@@ -143,11 +144,11 @@ export async function recordPlan(
 			],
 		});
 		if (!result.rowsAffected) throw Error("plan_not_pending");
-		for (const a of [...v.plan.reviews, ...v.plan.choices]) {
+		for (const a of [...v.plan.reviews, ...v.plan.choices, ...(v.plan.orderReviews ?? [])]) {
 			const target =
 				"positionUid" in a
 					? "position:" + a.positionUid
-					: "candidate:" + a.candidateId;
+					: "orderId" in a ? "order:" + a.orderId : "candidate:" + a.candidateId;
 			const bound =
 				"positionUid" in a
 					? v.exits.find((x) => x.uid === a.positionUid)
@@ -216,6 +217,9 @@ export async function history(db: Client, environment: string, limit = 20, cycle
 			account: s.account,
 			totals: s.totals,
 			blocks: s.blocks,
+			trigger: s.policy?.trigger ?? "periodic",
+			orders: s.orders ?? [],
+			excluded: s.excluded ?? [],
 			holdings: s.holdings,
 			candidates: s.candidates,
 			actions,

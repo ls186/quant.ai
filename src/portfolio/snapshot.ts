@@ -26,6 +26,9 @@ export type Holding = Exposure & {
 	thesis?: { id: string; invalidAt: number; expires: number; reason: string };
 };
 export type Reservation = Exposure & {
+	limit?: number;
+	stop?: number;
+	expires?: number;
 	id: string;
 	remaining: number;
 	status: string;
@@ -48,6 +51,7 @@ export type Market = {
 	openInterest: number | null;
 };
 export type SnapshotInput = {
+	makerEnabled?: boolean;
 	signalBatch?: SignalBatch;
 	reviewSignals?: BridgeEvidence[];
 	environment: string;
@@ -281,7 +285,13 @@ export async function buildPortfolioSnapshot(
 			24,
 		);
 		const band = Math.min(distance * 0.1, entry * 0.001);
+		// Only offer a maker quote within the original approved price band.
+		const passive = alignOrderPrice(long ? Math.min(m.bid, entry - band / 2) : Math.max(m.ask, entry + band / 2),
+			m.tick, long ? "down" : "up");
+		const gtx = policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
+			(long ? passive < entry && passive > stop : passive > entry && passive < stop);
 		entries.push({
+			...(gtx ? { makerPrice: passive } : {}),
 			id,
 			quote: q,
 			...(signal ? {signalId: signal.signalId} : {}),

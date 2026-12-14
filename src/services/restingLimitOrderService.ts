@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import {acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
+import {installRestingProjection,restingStillEnabled} from "../portfolio/resting";
+import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
 import { getDecisionExecutionState } from "../utils/decisionExecutionContext";
 import { getAiLoopMaxLeverage, getAiLoopMaxPositions, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
@@ -103,7 +104,9 @@ export interface RestingLimitOrderRecord {
   position_cycle_candidate_id: string | null;
   intent_note: string | null;
   exit_risk_json: string | null;
-  owner: "llm" | "midterm_4h_trend" | null;
+  owner: "llm" | "midterm_4h_trend" | "portfolio" | null;
+  decision_id?: string;
+  strategy_version?: string;
   status: "preparing" | "uncertain" | "open" | "filled" | "partially_filled" | "cancelled" | "expired" | "failed";
   filled_quantity: number;
   avg_fill_price: number | null;
@@ -235,6 +238,11 @@ export async function placeLlmRestingLimitOrder(
   const db = deps.db ?? defaultDb;
   await initRestingLimitOrdersStorage(db);
 
+  const approval = portfolioApproval.getStore();
+  const maker = approval?.resting;
+  if (approval && (!maker || input.sourceMode || input.symbol !== approval.symbol || input.side !== approval.side ||
+      input.limitPrice !== approval.price || input.stopLoss !== approval.stop || input.leverage !== approval.leverage))
+    throw new OrderNotSubmittedError("resting_approval_mismatch");
   const isMidTerm4h = input.sourceMode === "midterm_4h_trend";
   if (isMidTerm4h && getDecisionExecutionState())
     return {success:false, reasonCode:"owner_mismatch", message:"禁止跨引擎提交挂单"};
@@ -351,7 +359,7 @@ export async function placeLlmRestingLimitOrder(
       ? 4.5
       : Math.max(0.3, Math.min(5, await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_DISTANCE_PERCENT", 2.5)));
 
-    admission=await acquireAdmission(db,isMidTerm4h?"4h":"gtx");
+    admission=await acquireAdmission(db,isMidTerm4h?"4h":"gtx",approval?.id);
     const denied = !isMidTerm4h && await aiRestingGuard(db, symbol, leverage);
     if (denied) return {success:false, reasonCode:denied, message:"挂单未通过 AI 交易权限检查"};
     const activeOrders = await getActiveLlmRestingOrders(db);
@@ -447,7 +455,10 @@ export async function placeLlmRestingLimitOrder(
 
     const rules = readContractQuantityRules(contractInfo, "limit");
     const minNotional = contractNumber(contractInfo?.minNotional ?? 5);
-    const qty = floorOrderQuantity((marginBudget * leverage) / (rules.multiplier * alignedLimit), rules.step, rules.max);
+    const qty = floorOrderQuantity(Math.min(approval?.quantity ?? Infinity,
+      (marginBudget * leverage) / (rules.multiplier * alignedLimit)), rules.step, rules.max);
+    if (approval && (qty !== approval.quantity || alignedLimit !== approval.price || alignedStop !== approval.stop))
+      throw new OrderNotSubmittedError("resting_budget_changed");
     if (!Number.isFinite(qty) || qty < rules.min) {
       return {
         success: false,
@@ -488,8 +499,9 @@ export async function placeLlmRestingLimitOrder(
       : Number((alignedLimit * (1 - runawayPct)).toFixed(8));
 
     const exitRisk = freezeCycleExitRisk(input.riskProfile);
-    const clientOrderId = `r${randomBytes(12).toString("hex")}`;
+    const clientOrderId = approval?.id ?? `r${randomBytes(12).toString("hex")}`;
     const envId = quantEnvironment().id;
+    if (maker) await installRestingProjection(db);
     const actualMargin = Number((notional / leverage).toFixed(4));
 
     await db.execute({
@@ -503,14 +515,15 @@ export async function placeLlmRestingLimitOrder(
         clientOrderId, envId, symbol, contract, input.side, alignedLimit, qty, leverage, actualMargin,
         alignedStop, alignedTp ?? null, invalidationPrice, runawayPrice, input.riskProfile, input.timeHorizon,
         input.positionCycleCandidateId || null, input.intentNote, JSON.stringify(exitRisk),
-        expiresAt, nowIso, nowIso, isMidTerm4h ? "midterm_4h_trend" : "llm",
-        decision?.decisionId??clientOrderId,isMidTerm4h?"midterm_4h_trend:v1":"llm_gtx:v1:"+(decision?.decisionEpoch??"initial"),
+        expiresAt, nowIso, nowIso, maker ? "portfolio" : isMidTerm4h ? "midterm_4h_trend" : "llm",
+        maker?.cycle??decision?.decisionId??clientOrderId,maker?"portfolio_gtx:"+maker.epoch:isMidTerm4h?"midterm_4h_trend:v1":"llm_gtx:v1:"+(decision?.decisionEpoch??"initial"),
       ],
     });
 
     let attempted = false;
     const beforeSend = async () => {
       await admission!.check();
+      if (approval) await approval.beforeLeverage();
       const key = isMidTerm4h ? "MIDTERM_4H_TREND_ENGINE_ENABLED" : "LLM_RESTING_LIMIT_ORDER_ENABLED";
       if (quantEnvironment().id !== envId || await getAccountHalt(db) ||
           await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal") !== "normal" ||
@@ -525,7 +538,13 @@ export async function placeLlmRestingLimitOrder(
       const signedSize = input.side === "long" ? qty : -qty;
       attempted = true;
       const placed = await client.placeOrder({
-        beforeSend,
+        beforeSend: async () => {
+          await beforeSend();
+          if (approval) {
+            await approval.beforeSend(clientOrderId, signedSize, alignedLimit, leverage);
+            await beforeSend();
+          }
+        },
         contract,
         size: signedSize,
         price: alignedLimit,
@@ -593,6 +612,22 @@ export async function placeLlmRestingLimitOrder(
     release();
     await admission?.release();
   }
+}
+
+export async function cancelPortfolioOrder(db: Client, client: IExchangeClient, id: string,
+  symbol: string, action: "cancel" | "reprice", check: () => Promise<void>) {
+  const release = tryAcquireTradeExecution(symbol, false);
+  if (!release) throw Error("order_busy");
+  try {
+    const row = (await db.execute({
+      sql:"SELECT * FROM llm_resting_orders WHERE environment=? AND id=? AND symbol=? AND owner='portfolio' AND status='open' AND order_id IS NOT NULL",
+      args:[quantEnvironment().id,id,symbol],
+    })).rows[0] as unknown as RestingLimitOrderRecord;
+    if (!row?.order_id) throw Error("order_scope");
+    await check();
+    await cancelAndFinalizeRestingOrder(db,client,row,"portfolio_"+action);
+    return String((await db.execute({sql:"SELECT status FROM llm_resting_orders WHERE id=?",args:[id]})).rows[0].status);
+  } finally { release(); }
 }
 
 export async function cancelLlmRestingLimitOrder(
@@ -700,8 +735,8 @@ async function settleRestingOrderFill(
     });
     const isMidTerm4hOrder = order.owner === "midterm_4h_trend" ||
       (!order.owner && Boolean(order.intent_note?.includes('"midTermTrend4h"')));
-    const posSource = isMidTerm4hOrder ? "midterm_4h_trend" : order.owner || "unknown";
-    const posStrategy = isMidTerm4hOrder ? "midterm_4h_ema20_gtx" : "llm_resting_limit";
+    const posSource = order.owner === "portfolio" ? "llm" : isMidTerm4hOrder ? "midterm_4h_trend" : order.owner || "unknown";
+    const posStrategy = order.owner === "portfolio" ? "portfolio" : isMidTerm4hOrder ? "midterm_4h_ema20_gtx" : "llm_resting_limit";
     if (delta > 0 && existingPos.rows.length) {
       if (!previous) throw new Error("unmatched_resting_position");
       const held = Number(existingPos.rows[0].quantity);
@@ -739,6 +774,14 @@ async function settleRestingOrderFill(
           orderId, order.symbol, positionUid, order.time_horizon, order.risk_profile,
           order.side, fillPrice, filledSize, order.leverage, totalFee, openedAt,
         ],
+      });
+    }
+    if (order.owner === "portfolio" && !previous) {
+      const thesis = { id:order.id, invalidAt:order.stop_loss, expires:Date.now()+86400000,
+        reason:"portfolio_gtx", exitPermission:JSON.parse(order.intent_note || "{}").exitPermission };
+      await tx.execute({
+        sql:"INSERT OR IGNORE INTO ai_position_theses(environment,uid,revision,cycle_id,thesis,created) VALUES(?,?,1,?,?,?)",
+        args:[order.environment,positionUid,order.decision_id!,JSON.stringify(thesis),Date.now()],
       });
     }
     if (order.position_cycle_candidate_id) {
@@ -783,6 +826,9 @@ async function cancelAndFinalizeRestingOrder(
       if (!isBenignCancelError(err)) throw err;
     }
     const latest = await client.getOrder(orderId, order.contract);
+    if (order.owner === "portfolio" && (String(latest.id) !== orderId ||
+        latest.contract !== order.contract || latest.clientOrderId !== order.id))
+      throw new Error("resting_cancel_receipt_mismatch");
     const parsed = parseFilledOrder(latest, order.limit_price);
     if (!parsed.isTerminal || parsed.filledSize < order.filled_quantity) throw new Error("resting_cancel_unconfirmed");
     if (parsed.filledSize > 0) {
@@ -804,7 +850,7 @@ async function cancelAndFinalizeRestingOrder(
  * - 超时 / 账户熔断 / 跌破失效价 / 踏空偏离 -> 自动撤单并核验终态（不遗漏末毫秒成交）
  */
 export async function syncLlmRestingOrders(
-  deps: { db?: Client; client?: IExchangeClient; now?: number } = {},
+  deps: { db?: Client; client?: IExchangeClient; now?: number; onlyId?: string } = {},
 ): Promise<{ checked: number; settled: number; cancelled: number }> {
   const db = deps.db ?? defaultDb;
   await initRestingLimitOrdersStorage(db);
@@ -829,6 +875,7 @@ export async function syncLlmRestingOrders(
   let cancelled = 0;
 
   for (const order of rows) {
+    if (deps.onlyId && deps.onlyId !== order.id) continue;
     const release = tryAcquireTradeExecution(order.symbol, false);
     if (!release) continue;
     try {
@@ -841,6 +888,9 @@ export async function syncLlmRestingOrders(
         await db.execute({sql:"UPDATE llm_resting_orders SET order_id=?,status='open',updated_at=? WHERE id=? AND status IN ('preparing','uncertain','open')",
           args:[order.order_id,new Date().toISOString(),order.id]});
       }
+      if (order.owner === "portfolio" && (String(raw.id) !== order.order_id ||
+          raw.contract !== order.contract || raw.clientOrderId !== order.id))
+        throw new Error("resting_receipt_mismatch");
       const parsed = parseFilledOrder(raw, order.limit_price);
       if (parsed.filledSize < order.filled_quantity) throw new Error("regressing_resting_receipt");
       if (!parsed.isTerminal && parsed.filledSize > 0) {
@@ -872,6 +922,8 @@ export async function syncLlmRestingOrders(
       let cancelReason: string | null = null;
       if (safetyBlocked) {
         cancelReason = `account_safety:${halt?.reason || safety}`;
+      } else if (order.owner === "portfolio" && !await restingStillEnabled(db,order.strategy_version || "")) {
+        cancelReason = "portfolio_disabled";
       } else if (now >= Date.parse(order.expires_at)) {
         cancelReason = "ttl_expired";
       } else {

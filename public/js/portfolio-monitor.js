@@ -13,6 +13,9 @@
     const modes = { execute:'组合执行', shadow:'影子模式', legacy:'传统模式' };
     const triggerNames = { hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期' };
     const labels = {
+        resting:'挂单中',cancelled:'已撤单',partially_filled:'部分成交',portfolio_cancel:'组合决定撤单',
+        portfolio_unbound_evidence:'快照或证据编号不匹配，计划未通过校验',portfolio_reprice:'已撤单，等待重新报价',
+        portfolio_disabled:'组合挂单已停用',ttl_expired:'挂单到期',
         planning:'评估中', validated:'已校验', reserved:'已预留', sending:'发单中',
         closed:'已平仓', active:'止损生效', portfolio_expired:'已过期', portfolio_shadow:'影子模式',
         portfolio_provider_failed:'模型请求失败', portfolio_output_truncated:'模型输出被截断',

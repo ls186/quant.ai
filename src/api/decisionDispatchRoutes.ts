@@ -1,3 +1,4 @@
+import {getRuntimeString} from "../utils/runtimeConfig";
 import {Hono,type Context} from 'hono';
 import type {Client} from '@libsql/client';
 import {dispatchJobs,dispatchCoverage,loadDispatchConfig,saveDispatchConfig} from '../services/decisionDispatch';
@@ -8,6 +9,11 @@ import {executionAvailable,requiredPortfolioExecutionPhrase} from '../portfolio/
 import {portfolioMonitor} from '../portfolio/monitor';
 export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor, reader = db){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
+  async function switches(){
+    const {signalPipelineEnabled}=await import("../scanner/portfolioBridge");
+    return {pipelineOn:await signalPipelineEnabled(),makerOn:(await getRuntimeString("LLM_RESTING_LIMIT_ORDER_ENABLED",
+      process.env.LLM_RESTING_LIMIT_ORDER_ENABLED || "false")).trim().toLowerCase()==="true"};
+  }
   app.get('/portfolio/monitor',async c=>{
     c.header('Cache-Control','no-store');
     try { return c.json({success:true,...await readMonitor(reader)}); }
@@ -21,13 +27,16 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       if(id!==undefined&&!/^[a-f0-9]{64}$/.test(id))return c.json({success:false,code:'invalid_cycle_id'},400);
       const env=quantEnvironment();
       const cycles=await history(reader,env.id,20,id);
-      return c.json({success:true,...config,cycles,executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled,executionNetwork:env.network,executionPhrase:requiredPortfolioExecutionPhrase()});
+      return c.json({success:true,...config,cycles,...await switches(),executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled,executionNetwork:env.network,executionPhrase:requiredPortfolioExecutionPhrase()});
     }catch{return c.json({success:false,code:"portfolio_read_error"},500);}
   });
   app.put('/portfolio',async c=>{
     try{
       const {epoch,policy,confirmation}=await c.req.json();
       const next=portfolioPolicy.parse(policy);
+      const current=await configuration(db);
+      next.trigger ??= current.policy.trigger ?? "periodic";
+      next.resting ??= current.policy.resting ?? false;
       const dispatchEnabled=(await loadDispatchConfig(db)).enabled;
       if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !dispatchEnabled)
         return c.json({success:false,code:"portfolio_dispatch_required"},400);
@@ -43,7 +52,7 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       if(next.mode!=="legacy" && next.trigger==="hybrid" && !pipelineOn) warnings.push("portfolio_pipeline_disabled");
       const opMode = (await db.execute("SELECT value FROM system_config WHERE key='operation_mode'")).rows[0]?.value;
       if(next.mode!=="legacy" && opMode!=="trading_loop") warnings.push("operation_mode_not_trading_loop");
-      return c.json({success:true,...saved,warnings});
+      return c.json({success:true,...saved,warnings,...await switches()});
     }catch(e){
       if(e instanceof Error&&e.message==="portfolio_version_conflict")return c.json({success:false,code:e.message},409);
       return c.json({success:false,code:"portfolio_invalid_config"},400);

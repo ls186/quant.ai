@@ -103,6 +103,7 @@ export async function readBook(
 	policy: Policy,
 	now: number,
 	selfIntent = "",
+	preparingId = "",
 ) {
 	const blocks: string[] = [];
 	const ledger = (
@@ -265,7 +266,7 @@ export async function readBook(
 	)
 		blocks.push("quant_pending");
 	const pending = await client.getPendingOrderRisk();
-	const verified4hOrderIds = new Set<string>();
+	const verifiedRestingIds = new Set<string>();
 	if (tables.has("llm_resting_orders")) {
 		const restingCols = new Set(
 			(await db.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)),
@@ -279,22 +280,25 @@ export async function readBook(
 				: "'' AS owner";
 		const restingRows = (
 			await db.execute({
-				sql: `SELECT id,symbol,contract,side,order_id,limit_price,quantity,filled_quantity,stop_loss,${ownerSelect},status FROM llm_resting_orders WHERE environment=? AND status IN ('uncertain','preparing','open')`,
+				sql: `SELECT id,symbol,contract,side,order_id,limit_price,quantity,filled_quantity,stop_loss,${ownerSelect},status,expires_at FROM llm_resting_orders WHERE environment=? AND status IN ('uncertain','preparing','open')`,
 				args: [environment],
 			})
 		).rows;
 		let hasBlockingResting = false;
 		for (const row of restingRows) {
 			const status = String(row.status);
-			const isOpen4h =
+			if (preparingId && row.id === preparingId && row.owner === "portfolio" && status === "preparing") continue;
+			const portfolio = row.owner === "portfolio";
+			const known =
 				status === "open" &&
-				row.owner === "midterm_4h_trend" &&
+				(row.owner === "midterm_4h_trend" || portfolio) &&
 				typeof row.order_id === "string" &&
 				row.order_id.trim().length > 0 &&
 				Number(row.limit_price) > 0 &&
 				Number(row.stop_loss) > 0 &&
 				Number(row.quantity) > Number(row.filled_quantity || 0);
-			if (!isOpen4h) {
+			if (!known || (portfolio && (!Array.isArray(pending) ||
+				!pending.some(p => !p.reduceOnly && p.id === row.order_id && p.contract.replace(/_?USDT$/, "") === row.symbol)))) {
 				hasBlockingResting = true;
 				continue;
 			}
@@ -324,15 +328,16 @@ export async function readBook(
 				0,
 				policy.maxSpreadBps,
 			).risk;
-			verified4hOrderIds.add(String(row.order_id));
+			verifiedRestingIds.add(String(row.order_id));
 			orders.push({
-				id: "4h:" + String(row.id),
+				id: portfolio ? String(row.id) : "4h:" + String(row.id),
 				remaining,
-				owner: "quant",
-				strategy: "midterm_4h",
+				owner: portfolio ? "ai" : "quant",
+				strategy: portfolio ? "portfolio" : "midterm_4h",
+				...(portfolio ? { limit: entry, stop, expires: Date.parse(String(row.expires_at)) } : {}),
 				symbol,
 				side,
-				status: "open",
+				status: portfolio ? "resting" : "open",
 				risk,
 				notional,
 			});
@@ -341,7 +346,7 @@ export async function readBook(
 	}
 	if (
 		!Array.isArray(pending) ||
-		pending.some((p) => p.reduceOnly !== true && !verified4hOrderIds.has(p.id))
+		pending.some((p) => p.reduceOnly !== true && !verifiedRestingIds.has(p.id))
 	)
 		blocks.push("pending_order");
 	if (
@@ -462,6 +467,9 @@ export async function capturePortfolio(input: {
 		blocks.push("daily_loss_unknown");
 		return policy.dailyLoss;
 	});
+	const makerEnabled = policy.resting === true &&
+		(await getRuntimeString("LLM_RESTING_LIMIT_ORDER_ENABLED", process.env.LLM_RESTING_LIMIT_ORDER_ENABLED || "false"))
+			.trim().toLowerCase() === "true";
 	if (event.blocked) blocks.push("event_risk");
 	if (halt || mode !== "normal") blocks.push("account_halt");
 	return buildPortfolioSnapshot(
@@ -470,6 +478,7 @@ export async function capturePortfolio(input: {
 			epoch,
 			policy,
 			cycle,
+			makerEnabled,
 			signalBatch: input.signalBatch,
 			reviewSignals: input.reviewSignals,
 			allowed,

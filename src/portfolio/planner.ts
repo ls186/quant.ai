@@ -27,6 +27,7 @@ const choice = z.strictObject({
 		"cost",
 	]),
 	ruleId: id.optional(),
+	execution: z.enum(["ioc","gtx"]).optional(),
 });
 const schema = z.strictObject({
 	version: z.literal(1),
@@ -35,6 +36,10 @@ const schema = z.strictObject({
 	evidenceIds: z.array(id).min(1).max(12),
 	reviews: z.array(review),
 	choices: z.array(choice),
+	orderReviews: z.array(z.strictObject({
+		orderId: id,
+		action: z.enum(["keep","cancel","reprice"]),
+	})).optional(),
 	preferred: id,
 	nextReviewRuleId: id,
 });
@@ -62,6 +67,9 @@ export function portfolioPrompt(s: PortfolioSnapshot) {
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
 		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
+		s.policy.resting
+			? "select 默认 ioc 保护限价立即成交。仅当候选有 makerPrice 且适合等待回调时可填 execution=gtx，此价为唯一批准价，15分钟后撤单。wait 不发单。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有组合挂单时不可 select。"
+			: "本轮禁止挂单，不填 execution 和 orderReviews。",
 		"严格遵守结构，附加字段禁止：" + JSON.stringify(z.toJSONSchema(schema)),
 		"可引用证据：" + JSON.stringify(evidence(s)),
 		"快照：" + JSON.stringify(facts),
@@ -125,6 +133,12 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		)
 	)
 		throw Error("candidate_scope");
+	const managed = s.orders.filter(o => o.owner === "ai" && o.status === "resting");
+	const orderReviews = plan.orderReviews ?? [];
+	if (orderReviews.length && (!s.policy.resting || !complete(orderReviews.map(o => o.orderId),managed.map(o => o.id))))
+		throw Error("order_scope");
+	const changes = orderReviews.filter(o => o.action !== "keep");
+	if (changes.length > 1 || (changes.length && s.reviewSignals)) throw Error("order_scope");
 	const exits = [];
 	for (const r of plan.reviews) {
 		const p = expected.find((p) => p.uid === r.positionUid)!;
@@ -148,6 +162,7 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 	}
 	for (const c of plan.choices) {
 		const candidate = s.candidates.find((q) => q.id === c.candidateId)!;
+		if (c.execution && c.action !== "select") throw Error("entry_method");
 		if (c.ruleId !== (c.action === "wait" ? candidate.ruleId : undefined))
 			throw Error("invalid_wait");
 	}
@@ -171,7 +186,7 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		planHash: digest(plan),
 	};
 	if (!selected.length) return { ...decision, entry: null };
-	if (exits.length || s.blocks.length) throw Error("entry_blocked");
+	if (managed.length || exits.length || s.blocks.length) throw Error("entry_blocked");
 	const c = s.candidates.find((c) => c.id === selected[0].candidateId)!;
 	if (s.signalBatch || s.reviewSignals) {
 		const evidence = (s.signalBatch?.signals ?? s.reviewSignals)?.find(e => e.signalId === c.signalId);
@@ -179,20 +194,26 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 			(s.policy.mode === "execute" && (s.reviewSignals || evidence.readOnly)))
 			throw Error("entry_signal_scope");
 	}
+	const maker = selected[0].execution === "gtx";
+	if (maker && (!s.policy.resting || !c.makerPrice || s.reviewSignals ||
+		c.makerPrice < c.range[0] || c.makerPrice > c.range[1] ||
+		!(c.quote.side === "long" ? c.quote.stop < c.makerPrice && c.makerPrice < c.quote.entry :
+			c.quote.stop > c.makerPrice && c.makerPrice > c.quote.entry))) throw Error("entry_method");
+	const quote = maker ? {...c.quote, entry: c.makerPrice!} : c.quote;
 	const sizing = allocate(
 		s.policy,
 		s.account,
 		[...s.holdings, ...s.orders],
-		c.quote,
+		quote,
 		c.groupUsed,
 		plan.stance,
 	);
 	if (!sizing.ok) throw Error("entry_" + sizing.reason);
-	return { ...decision, entry: { candidate: c, sizing } };
+	return { ...decision, entry: { candidate: { ...c, quote }, sizing, maker } };
 }
 export type Verdict = ReturnType<typeof adjudicate>;
 export function baseline(s: PortfolioSnapshot): Proposal {
-	const winner = s.blocks.length
+	const winner = s.blocks.length || s.orders.some(o => o.status === "resting")
 		? undefined
 		: s.candidates
 				.filter((c) => c.budget.ok && c.score > 0)

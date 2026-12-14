@@ -6,6 +6,7 @@ import { floorOrderQuantity, meetsMinimumNotional } from "../utils/orderUtils";
 const money = z.number().positive().max(1e9);
 export const portfolioPolicy = z.strictObject({
 	mode: z.enum(["legacy", "shadow", "execute"]),
+	resting: z.boolean().optional(),
 	trigger: z.enum(["periodic", "event", "hybrid"]).optional(),
 	riskPercent: z.number().min(0.01).max(2),
 	costBps: z.number().min(1).max(200),

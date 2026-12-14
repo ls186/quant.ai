@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-symbol-save1">
+<html lang="zh-CN" data-asset-version="20261214-gtx1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-portfolio-audit2">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-gtx1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
 </head>
@@ -1953,6 +1953,19 @@
                     <section id="portfolio-audit" class="hud-panel" tabindex="-1">
                         <div class="audit-workspace-head"><h2 data-i18n>组合计划与执行记录</h2>
                             <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
+                        <div id="portfolio-drive"></div>
+                        <div class="ph-tools">
+                            <span id="portfolio-counts"></span>
+                            <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
+                                <option value="all" data-i18n>全部记录</option>
+                                <option value="issue" data-i18n>需关注</option>
+                                <option value="filled" data-i18n>已成交</option>
+                                <option value="pending" data-i18n>挂单中</option>
+                                <option value="scanner" data-i18n>扫描触发</option>
+                                <option value="periodic" data-i18n>周期评估</option>
+                                <option value="review" data-i18n>评估与复核</option>
+                            </select>
+                        </div>
                         <div id="portfolio-history" aria-live="polite"></div>
                     </section>
                     <section id="ai-dispatch-audit" class="hud-panel" aria-label="统一 LLM 调度与持仓补漏审计" tabindex="-1">
@@ -2320,10 +2333,17 @@
                                 <details id="portfolio-panel" class="trading-audit">
                                     <summary class="cfg-mini-title" data-i18n>AI 投资组合决策</summary>
                                     <p class="cfg-group-note" data-i18n>适用于 AI 交易循环。影子模式会调用模型并记录计划，不提交订单。独立风控和量化引擎继续运行。</p>
-                                    <p class="cfg-group-note" data-i18n>组合执行需要币安测试网及已启用的统一调度。</p>
+                                    <p class="cfg-group-note" data-i18n>组合执行需要统一调度和交易授权。正式盘会提交真实订单。</p>
                                     <p class="cfg-group-note" data-i18n>混合模式保留周期评估，扫描命中时可提前复核整个组合。仅事件模式跳过周期选仓。事件需要统一调度，不走扫描器下单通道。</p>
                                     <p class="cfg-group-note" data-i18n>事件模式和混合模式需要开启扫描页的过滤管线。沿用扫描器评级和 LLM 准入条件。信号有效 90 秒，事件冷却 5 分钟，与周期决策共享最小调用间隔。</p>
+                                    <p class="cfg-group-note" data-i18n>组合挂单需同时开启 LLM 被动限价挂单。GTX 最长 15 分钟，部分成交后撤销余量。改价先撤单，下一轮重新评估。</p>
                                     <div class="cfg-grid" id="portfolio-fields">
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>组合开仓方式</span></span>
+                                            <select id="portfolio-resting" class="cyber-input" disabled>
+                                                <option value="false" data-i18n>仅即时限价 IOC</option>
+                                                <option value="true" data-i18n>AI 选择 IOC 或被动挂单 GTX</option>
+                                            </select>
+                                        </label>
                                         <label class="cfg-item"><span class="stat-label"><span data-i18n>组合触发方式</span></span>
                                             <select id="portfolio-trigger" class="cyber-input" disabled>
                                                 <option value="periodic" data-i18n>仅周期</option>
@@ -2335,7 +2355,7 @@
                                             <select id="portfolio-mode" class="cyber-input" disabled>
                                                 <option value="legacy" data-i18n>原有 AI 策略</option>
                                                 <option value="shadow" data-i18n>组合影子评估</option>
-                                                <option value="execute" data-i18n disabled>组合执行（仅测试网）</option>
+                                                <option value="execute" data-i18n disabled>组合执行</option>
                                             </select>
                                         </label>
                                     </div>
@@ -4497,7 +4517,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261214-portfolio-audit2"></script>
+    <script src="/locales/en-US.js?v=20261214-gtx1"></script>
     <script src="/locales/modules-en-US.js?v=20261214-symbol-save1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4928,8 +4948,8 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio-monitor.js?v=20261214-portfolio-audit2"></script>
+    <script src="/js/portfolio.js?v=20261214-gtx1"></script>
+    <script src="/js/portfolio-monitor.js?v=20261214-gtx1"></script>
     <script src="/js/advanced-settings.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-help.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/main.js?v=20261214-symbol-save1"></script>

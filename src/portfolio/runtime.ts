@@ -53,6 +53,7 @@ export async function evaluatePortfolio(
 		if (
 			s.policy.mode === "execute" &&
 			!s.holdings.length &&
+			!s.orders.some(o => o.status === "resting") &&
 			!s.candidates.length &&
 			!s.blocks.length
 		) {
@@ -92,7 +93,7 @@ export async function evaluatePortfolio(
 		} catch (error) {
 			if (
 				error instanceof Error &&
-				/^(?:entry_[a-z_]+|review_scope|candidate_scope|exit_evidence|invalid_wait|invalid_review_rule|selection_conflict|stale_plan|unbound_evidence)$/.test(
+				/^(?:entry_[a-z_]+|review_scope|order_scope|candidate_scope|exit_evidence|invalid_wait|invalid_review_rule|selection_conflict|stale_plan|unbound_evidence)$/.test(
 					error.message,
 				)
 			)
