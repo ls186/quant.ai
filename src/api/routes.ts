@@ -11306,6 +11306,32 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     }
   });
   let quantLabRunning = false;
+  const scannerLab = () => import("../backtesting/scannerLab/service");
+  app.get("/api/scanner-lab", async c => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    try { return c.json({success:true,...await (await scannerLab()).scannerLabStatus()}); }
+    catch { return c.json({success:false,error:"unavailable"},503); }
+  });
+  app.get("/api/scanner-lab/runs/:id", async c => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    try { return c.json({success:true,report:await (await scannerLab()).scannerLabReport(c.req.param("id"))}); }
+    catch { return c.json({success:false,error:"not_found"},404); }
+  });
+  app.post("/api/scanner-lab/run", async c => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const input=await c.req.json();
+      if(quantLabRunning)return c.json({success:false,error:"busy"},409);
+      const id=await (await scannerLab()).submit(input);
+      return c.json({success:true,id},202);
+    } catch(e:any) {
+      const error=["busy","stale","invalid_filter"].includes(e.message)?e.message:"invalid";
+      return c.json({success:false,error},error==="busy"||error==="stale"?409:400);
+    }
+  });
   app.get("/api/quant-lab/runs", async (c) => {
     try {
       const { listQuantLabRuns } = await import("../backtesting/quantLabBacktester");
@@ -11340,7 +11366,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   app.post("/api/quant-lab/run", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
-    if (quantLabRunning) {
+    if (quantLabRunning || (await scannerLab()).running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     quantLabRunning = true;

@@ -1,3 +1,4 @@
+import { rollingCapture } from "../backtesting/scannerLab/archive";
 import { evaluateLiquidityEvidence } from "./utils/liquidityEvidence";
 import { refreshSymbolSideCooldownPolicy, symbolSideCooldownPolicy } from './utils/symbolSideCooldown';
 import { liveSignalCooldown, cooldownCandidate } from './utils/durableSignalCooldown';
@@ -599,6 +600,9 @@ export class MarketScanner {
 					persistedConfigHash = await readScannerReplayPersistence();
 					if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 					replay = beginScannerReplayCapture(process.env.SCANNER_REPLAY_CAPTURE_FILE, marketData, readReplayConfiguration, readScannerReplayPersistence);
+                } else if (marketData.length) {
+                    const archive = rollingCapture(quantEnvironment().id);
+                    if (archive) replay = beginScannerReplayCapture(archive.path, marketData, readReplayConfiguration, undefined, archive.save);
 				}
 				const filterDeadline = new AbortController();
 				const filterBatch = () => this.filterPipeline.process(marketData, filterDeadline.signal);
@@ -1677,6 +1681,13 @@ export class MarketScanner {
 	/**
 	 * 获取过滤器注册表（用于外部配置）
 	 */
+    async replaySettings() {
+        await this.configReadyPromise;
+        const stats=this.signalAggregator.getStats();
+        return structuredClone({filters:this.filterRegistry.getAllConfigs(),pipeline:this.filterPipeline.getStats().config,
+            dedup:this.getDeduplicatorConfig(),aggregator:stats.config,background:stats.maAlignmentBackgroundOnly});
+    }
+
 	getFilterRegistry(): FilterRegistry {
 		return this.filterRegistry;
 	}

@@ -1,0 +1,702 @@
+(() => {
+	"use strict";
+	const el = (id) => document.getElementById(id);
+	const root = el("scanner-lab"),
+		quant = el("quant-lab-root");
+	const t = (key) => window.QuantI18n.t(key);
+	const esc = (value) =>
+		String(value ?? "").replace(
+			/[&<>"']/g,
+			(x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[x],
+		);
+	const en = () => document.documentElement.lang.startsWith("en");
+	const time = (at) => (at ? new Date(at).toLocaleString(en() ? "en-US" : "zh-CN", { hour12: false }) : "—");
+	const inputTime = (at) => new Date(at - new Date(at).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+	const englishName = (s) =>
+		s
+			.replace(/_/g, " ")
+			.replace(/([a-z])([A-Z])/g, "$1 $2")
+			.replace(/^./, (x) => x.toUpperCase());
+	const filterName = (f) => (f ? esc(en() ? englishName(f.id) : f.name) : "—");
+	const settingLabels = {
+		minGrade: "聚合最低等级",
+		bridgeMinGrade: "桥接最低等级",
+		llmTriggerMinGrade: "复核最低等级",
+		lowLiquidityMinGrade: "低流动性最低等级",
+		forwardMinWinProbability: "前瞻最低胜率",
+		forwardMinRiskReward: "前瞻最低盈亏比",
+		llmReviewMinForwardWinProbability: "复核最低胜率",
+		llmReviewMinRiskReward: "复核最低盈亏比",
+		llmReviewMaxUncertainty: "复核最大不确定性",
+		cooldownMinutes: "统一冷却（分钟）",
+		antiChase: "防追高",
+	};
+	const stageLabels = {
+		raw: "原始观测",
+		primary: "主过滤器命中",
+		direction: "方向证据",
+		grade: "通过评级",
+		forward: "前瞻评估后",
+		emit: "聚合发出",
+		liquidity: "满足流动性",
+		bridge: "桥接等级通过",
+		review: "通过高价值审查",
+		selected: "批次入选",
+	};
+	const reasons = {
+		primary: "未命中主结构",
+		direction: "方向不一致",
+		dependencies: "依赖未满足",
+		scoring: "评分不足",
+		coverage: "证据覆盖不足",
+		temporal: "时间不一致",
+		conflicts: "证据冲突",
+		anti_chase: "防追高",
+		grade: "等级不足",
+		forward: "前瞻拦截",
+		cooldown: "冷却去重",
+		unknown_liquidity: "流动性未知",
+		low_liquidity: "流动性不足",
+		bridge_grade: "桥接等级不足",
+		review_grade: "复核等级不足",
+		high_value: "高价值条件未满足",
+		readonly: "只读复核",
+		batch: "批次冲突",
+		selected: "批次入选",
+	};
+	const kinds = {
+		added: "候选新增",
+		lost: "候选流失",
+		reversed: "方向反转",
+		kept: "入选不变",
+		stage: "中间阶段变化",
+	};
+	const samples = {
+		baseline: "当前入选",
+		variant: "候选入选",
+		added: "候选新增",
+		lost: "候选流失",
+		emittedBase: "当前发出",
+		emittedVariant: "候选发出",
+		baseEarly: "当前 · 前段样本",
+		early: "候选 · 前段样本",
+		baseLate: "当前 · 后段样本",
+		late: "候选 · 后段样本",
+	};
+	const errors = {
+		busy: "已有任务正在运行",
+		invalid: "请检查币种、时段和参数范围",
+		invalid_filter: "请检查过滤器参数范围",
+		stale: "实盘参数已变化，请重新读取基线",
+		no_capture: "该时段没有匹配的快照",
+		market_unavailable: "币安合约行情暂不可用",
+		history_gap: "历史行情不完整",
+		worker: "回测失败，请检查行情和时间范围",
+	};
+	const book = (id) =>
+		["spread_quality", "orderbook_imbalance", "depth_quality", "open_interest_anomaly"].includes(id);
+	let state,
+		report,
+		loading = false,
+		timer,
+		status = "",
+		failed = false,
+		waiting = "",
+		source = "history",
+		horizon = 60;
+	const field = (title, control) => "<label><span>" + esc(t(title)) + "</span>" + control + "</label>";
+	const input = (id, value, type = "number", attrs = "") =>
+		'<input class="cyber-input" id="sl-' +
+		id +
+		'" type="' +
+		type +
+		'" required value="' +
+		esc(value) +
+		'" ' +
+		attrs +
+		">";
+	function select(id, value, opts) {
+		return (
+			'<select class="cyber-input" id="sl-' +
+			id +
+			'">' +
+			Object.entries(opts)
+				.map(
+					([key, title]) =>
+						'<option value="' +
+						esc(key) +
+						'" ' +
+						(String(value) === key ? "selected" : "") +
+						">" +
+						esc(t(title)) +
+						"</option>",
+				)
+				.join("") +
+			"</select>"
+		);
+	}
+	const control = (id) => el("sl-" + id);
+	const val = (id) => control(id).value;
+	const btn = (id, key) => '<button class="cyber-btn" type="button" id="sl-' + id + '">' + t(key) + "</button>";
+	const changed = (a, b) =>
+		a === b
+			? "—"
+			: '<b class="' + (b > a ? "sl-plus" : "sl-minus") + '">' + (b > a ? "+" : "") + (b - a) + "</b>";
+	const fmt = (x) => (x == null ? "—" : Number(x).toFixed(1));
+	const table = (headers, rows) =>
+		'<div class="sl-scroll"><table><thead><tr>' +
+		headers.map((h) => "<th>" + t(h) + "</th>").join("") +
+		"</tr></thead><tbody>" +
+		rows.map((r) => "<tr>" + r.map((v) => "<td>" + v + "</td>").join("") + "</tr>").join("") +
+		"</tbody></table></div>";
+	const box = (title, inside, open = false) =>
+		"<details " + (open ? "open" : "") + "><summary>" + t(title) + "</summary>" + inside + "</details>";
+	function settings() {
+		return (
+			'<div class="sl-grid">' +
+			Object.entries(state.values)
+				.map(([k, v]) => {
+					const choices =
+						k === "antiChase"
+							? { degrade: "降级", block: "拦截" }
+							: typeof v === "string"
+								? { S: "S", A: "A", B: "B", C: "C" }
+								: null;
+					if (choices && !Object.hasOwn(choices, v)) choices[v] = v;
+					return field(
+						settingLabels[k],
+						choices
+							? select(k, v, choices)
+							: input(
+									k,
+									v,
+									"number",
+									k === "cooldownMinutes"
+										? 'min="1" max="1440" step="any"'
+										: 'min="0" step="any" max="' + (k.includes("RiskReward") ? 10 : 1) + '"',
+								),
+					);
+				})
+				.join("") +
+			"</div><p>" +
+			t("注意：调整冷却将覆盖各等级的独立时长。") +
+			" " +
+			t("等级策略") +
+			" · " +
+			esc(state.mode) +
+			"</p>"
+		);
+	}
+	function filters() {
+		return state.filters
+			.map((f) => {
+				const id = esc(f.id);
+				return (
+					'<fieldset data-book="' +
+					book(f.id) +
+					'"><div class="sl-line"><label class="sl-check"><input type="checkbox" id="sl-e-' +
+					id +
+					'" ' +
+					(f.enabled ? "checked" : "") +
+					">" +
+					filterName(f) +
+					"</label>" +
+					(book(f.id) ? "<small>" + t("仅实采") + "</small>" : "") +
+					field("权重", input("w-" + id, f.weight, "number", 'min="0.01" max="5" step="any"')) +
+					"</div>" +
+					(f.params.length
+						? box(
+								"过滤器参数",
+								'<div class="sl-grid">' +
+									f.params
+										.map((p) =>
+											field(
+												en() ? englishName(p.key) : p.label,
+												input(
+													"p-" + id + "-" + esc(p.key),
+													p.value,
+													"number",
+													'step="any" min="' + p.min + '" max="' + p.max + '"',
+												),
+											),
+										)
+										.join("") +
+									"</div>",
+							)
+						: "") +
+					"</fieldset>"
+				);
+			})
+			.join("");
+	}
+	function updateSource() {
+		source = val("source");
+		root.querySelectorAll('[data-book="true"]').forEach((node) => (node.disabled = source === "history"));
+		control("hint").textContent = t(
+			source === "history"
+				? "合约行情按分钟收盘近似。盘口和持仓量过滤器仅可用实采快照评估。"
+				: "按当前参数重放最近 240 个匹配时段内快照。采样间隔约 1 分钟，实际覆盖以报告为准。",
+		);
+	}
+	function render(preserve = false) {
+		const draft = preserve
+			? [...root.querySelectorAll("input,select")].map((n) => [n.id, n.value, n.checked])
+			: [];
+		const opened = preserve ? [...root.querySelectorAll("details")].map((n) => n.open) : [];
+		if (!state) {
+			root.innerHTML =
+				'<div class="sl-line"><span>' + esc(t(status)) + "</span>" + btn("reload", "读取当前参数") + "</div>";
+			return;
+		}
+		const c = state.capture;
+		root.innerHTML =
+			'<div class="sl-line sl-head"><div><h2>' +
+			t("信号放行对照") +
+			"</h2><p>" +
+			t("不调用模型，不下单，不修改实盘配置。") +
+			'</p></div><span class="sl-tag">' +
+			t("只读研究") +
+			"</span></div>" +
+			'<div class="sl-layout"><form id="sl-form"><div class="sl-grid">' +
+			field("回放数据", select("source", source, { history: "合约 K 线近似", capture: "实采扫描快照" })) +
+			field("币种（最多 3 个）", input("symbols", "BTC, ETH", "text", 'maxlength="70"')) +
+			field("结束时间（本地）", input("end", inputTime(Date.now()), "datetime-local")) +
+			field("回看小时数", input("hours", 24, "number", 'min="1" max="72"')) +
+			field("单边手续费（基点）", input("fee", 5, "number", 'step="any" min="0" max="100"')) +
+			field("单边滑点（基点）", input("slip", 2, "number", 'step="any" min="0" max="200"')) +
+			"</div><p>" +
+			t("以当前扫描参数为基线。最多 72 小时，币种数乘小时数不超过 96。") +
+			"</p>" +
+			'<div class="sl-note"><span id="sl-hint"></span><p>' +
+			t(c.enabled ? "可用快照" : "采集已关闭") +
+			" <b>" +
+			c.count +
+			"</b> · " +
+			t("最近采集") +
+			" " +
+			time(c.last) +
+			" · " +
+			t("单次采集失败") +
+			" " +
+			c.missed +
+			"</p></div>" +
+			box("扫描与桥接门槛", settings(), true) +
+			box("过滤器链", filters()) +
+			'<div class="sl-actions">' +
+			btn("reset", "恢复基线") +
+			'<button type="submit" class="cyber-btn" id="sl-run">' +
+			t("开始对照回测") +
+			"</button></div>" +
+			'<p role="status" id="sl-status"></p></form><section><div class="sl-line sl-reports">' +
+			field(
+				"回测记录",
+				select("runs", report?.id || "", {
+					"": "选择历史报告",
+					...Object.fromEntries(state.runs.map((n) => [n, time(+n.slice(0, 13))])),
+				}),
+			) +
+			"<small>" +
+			t("保存最近 20 份报告") +
+			"</small>" +
+			btn("reload", "读取当前参数") +
+			'</div><div id="sl-output"></div></section></div>';
+		output();
+		for (const [id, value, checked] of draft) {
+			const n = el(id);
+			if (n) {
+				n.value = value;
+				if (n.type === "checkbox") n.checked = checked;
+			}
+		}
+		root.querySelectorAll("details").forEach((n, i) => {
+			if (i < opened.length) n.open = opened[i];
+		});
+		updateSource();
+		show(status, failed);
+	}
+	function show(key, error = false) {
+		status = key;
+		failed = error;
+		if (control("status")) {
+			control("status").textContent = t(key);
+			control("status").classList.toggle("sl-error", error);
+		}
+		for (const id of ["run", "reset", "reload", "runs"])
+			if (control(id)) control(id).disabled = !!waiting || loading;
+	}
+	function output() {
+		const dst = control("output");
+		if (!report) {
+			dst.innerHTML =
+				'<div class="sl-empty"><div class="sl-icon"><i></i><i></i><i></i><i></i></div>' +
+				t("请先运行回测或选择历史报告") +
+				"</div>";
+			return;
+		}
+		const r = report,
+			a = r.baseline,
+			b = r.variant;
+		const line = (key, x, y) =>
+			'<div class="sl-stage"><span>' +
+			t(key) +
+			"</span><b>" +
+			x +
+			"</b><b>" +
+			y +
+			"</b><span>" +
+			changed(x, y) +
+			"</span>" +
+			'<div class="sl-bars"><i style="width:' +
+			(100 * x) / Math.max(1, x, y) +
+			'%"></i><i style="width:' +
+			(100 * y) / Math.max(1, x, y) +
+			'%"></i></div></div>';
+		const keys = (x, y) => [...new Set([...Object.keys(x), ...Object.keys(y)])];
+		const comparison = (x, y, name) =>
+			table(
+				["筛选", "当前参数", "候选参数", "净变化"],
+				keys(x, y)
+					.filter((k) => k !== "selected")
+					.map((k) => [name(k), x[k] || 0, y[k] || 0, changed(x[k] || 0, y[k] || 0)]),
+			);
+		const metricRows = Object.entries(samples).map(([key, title]) => {
+			const m = r.metrics[key]?.find((x) => x.minutes === horizon);
+			if (!m) return [];
+			return [
+				t(title),
+				m.n + " / " + m.total,
+				fmt(m.gross),
+				fmt(m.funding),
+				fmt(m.net),
+				m.positive == null ? "—" : fmt(m.positive * 100) + "%",
+				fmt(m.mfe),
+				fmt(m.mae),
+			];
+		});
+		const describe = (o) =>
+			esc(t(reasons[o.reason] || o.reason)) +
+			" · " +
+			esc(o.grade || "—") +
+			" " +
+			(o.side ? t(o.side === "long" ? "多头" : "空头") : "") +
+			" " +
+			fmt(o.score) +
+			"<small>" +
+			esc(o.matched.join(" · ")) +
+			"</small>";
+		const params = Object.entries(r.request.settings).map(([key, value]) => [
+			t(settingLabels[key]),
+			esc(r.defaults[key]),
+			esc(value),
+		]);
+		for (const change of r.request.filters) {
+			const f = r.filters.find((x) => x.id === change.id);
+			for (const k of ["weight", "enabled"])
+				if (change[k] !== undefined)
+					params.push([
+						filterName(f) + " · " + t(k === "weight" ? "权重" : "启用"),
+						String(f[k]),
+						String(change[k]),
+					]);
+			for (const [key, value] of Object.entries(change.params || {}))
+				params.push([
+					filterName(f) + " · " + esc(key),
+					esc(f.params.find((p) => p.key === key)?.value),
+					esc(value),
+				]);
+		}
+		const coverage = [
+			t("快照与基线不一致") + " " + a.diverged + " / " + a.checked,
+			t("跳过快照") + " " + r.skipped,
+			t("未覆盖过滤器") +
+				" · " +
+				(keys(
+					Object.fromEntries(a.excluded.map((k) => [k, 1])),
+					Object.fromEntries(b.excluded.map((k) => [k, 1])),
+				).join(", ") || t("无")),
+			t("缺失输入") +
+				" · " +
+				(keys(a.missing, b.missing)
+					.map((k) => k + " " + (a.missing[k] || 0) + " / " + (b.missing[k] || 0))
+					.join(", ") || t("无")),
+		];
+		if (r.fundingMissing?.length) coverage.push(t("资金费数据缺失") + " · " + r.fundingMissing.join(", "));
+		if (r.observedFrom)
+			coverage.push(t("观测区间") + " · " + time(r.observedFrom) + " — " + time(r.observedTo));
+		const count = (x, k) => (x.hits[k] ? x.hits[k].matched + " / " + x.hits[k].tested : "—");
+		const incomplete =
+			r.fundingMissing?.length ||
+			r.skipped ||
+			a.diverged ||
+			a.excluded.length ||
+			b.excluded.length ||
+			keys(a.missing, b.missing).length;
+		dst.innerHTML =
+			'<div class="sl-line"><b>' +
+			esc(r.request.symbols.join(" · ")) +
+			" · " +
+			t(r.request.source === "capture" ? "实采扫描快照" : "合约 K 线近似") +
+			"</b>" +
+			btn("export", "导出报告") +
+			"</div>" +
+			"<p>" +
+			time(r.from) +
+			" — " +
+			time(r.end) +
+			" · " +
+			t("单边手续费（基点）") +
+			" " +
+			r.request.fee +
+			" · " +
+			t("单边滑点（基点）") +
+			" " +
+			r.request.slippage +
+			"</p>" +
+			'<div class="sl-kpi">' +
+			Object.entries({
+				added: r.changes.added,
+				lost: r.changes.lost,
+				reversed: r.changes.reversed,
+				kept: r.changes.kept,
+			})
+				.map(([k, n]) => "<div><small>" + t(kinds[k]) + "</small><strong>" + n + "</strong></div>")
+				.join("") +
+			"</div>" +
+			(incomplete ? '<p class="sl-warn">' + t("输入不足或采样不完整，仅供研究。") + "</p>" : "") +
+			box(
+				"参数差异",
+				params.length ? table(["过滤器参数", "当前参数", "候选参数"], params) : t("同参数一致性检查"),
+				!!params.length,
+			) +
+			'<div class="sl-stage sl-top">' +
+			["分阶段放行", "当前参数", "候选参数", "净变化"].map((k) => "<span>" + t(k) + "</span>").join("") +
+			"</div>" +
+			Object.entries(stageLabels)
+				.map(([k, title]) => line(title, a.counts[k], b.counts[k]))
+				.join("") +
+			line("入选批次", a.batches, b.batches) +
+			"<p>" +
+			t("按扫描时刻模拟分批。未模拟账户名额、周期冲突、限频和 AI 实际决策，入选不代表成交。") +
+			"</p>" +
+			box("数据覆盖", coverage.map((v) => "<p>" + esc(v) + "</p>").join(""), !!incomplete) +
+			box(
+				"拦截原因",
+				comparison(a.reasons, b.reasons, (k) => esc(t(reasons[k] || k))),
+			) +
+			box(
+				"各过滤器命中次数",
+				table(
+					["过滤器链", "当前参数", "候选参数"],
+					keys(a.hits, b.hits).map((k) => [
+						filterName(r.filters.find((f) => f.id === k)),
+						count(a, k),
+						count(b, k),
+					]),
+				),
+			) +
+			'<div class="sl-line"><h3>' +
+			t("信号质量") +
+			"</h3>" +
+			select("horizon", horizon, Object.fromEntries([15, 60, 240].map((v) => [v, v + " " + t("分钟")]))) +
+			"</div>" +
+			table(
+				[
+					"观察期",
+					"有效样本",
+					"毛收益",
+					"资金费支出",
+					"净收益",
+					"净正收益占比",
+					"最大有利波动",
+					"最大不利波动",
+				],
+				metricRows,
+			) +
+			"<p>" +
+			t(
+				"未到期样本不计。下一完整分钟开盘价入场，按观察期末收盘价计算，扣除双边手续费和滑点。按可用数据计入资金费，未模拟挂单排队。数值为平均基点。",
+			) +
+			" " +
+			t("前后段以时间的 70% 为界，前段预留 241 分钟隔离期。") +
+			"</p>" +
+			box(
+				"差异明细",
+				r.details.length
+					? "<p>" +
+							t("观测明细最多显示 100 条，优先展示入选变化。") +
+							"</p>" +
+							table(
+								["时间（本地）", "币种", "变化", "当前参数", "候选参数"],
+								r.details.map((d) => [
+									time(d.x.at),
+									esc(d.x.symbol),
+									t(kinds[d.kind]),
+									describe(d.x),
+									describe(d.y),
+								]),
+							)
+					: t("暂无可比较记录"),
+			);
+	}
+	function payload() {
+		const settings = {},
+			filters = [];
+		for (const [key, value] of Object.entries(state.values)) {
+			const v = typeof value === "number" ? Number(val(key)) : val(key);
+			if (v !== value) settings[key] = v;
+		}
+		for (const f of state.filters) {
+			if (book(f.id) && source === "history") continue;
+			const diff = { id: f.id },
+				params = {};
+			if (control("e-" + f.id).checked !== f.enabled) diff.enabled = !f.enabled;
+			if (+val("w-" + f.id) !== f.weight) diff.weight = +val("w-" + f.id);
+			for (const p of f.params) {
+				const v = +val("p-" + f.id + "-" + p.key);
+				if (v !== p.value) params[p.key] = v;
+			}
+			if (Object.keys(params).length) diff.params = params;
+			if (Object.keys(diff).length > 1) filters.push(diff);
+		}
+		return {
+			source,
+			revision: state.revision,
+			filters,
+			settings,
+			hours: +val("hours"),
+			end: new Date(val("end")).getTime(),
+			fee: +val("fee"),
+			slippage: +val("slip"),
+			symbols: val("symbols")
+				.toUpperCase()
+				.trim()
+				.split(/[,，\s]+/)
+				.map((s) => s.replace(/_?USDT$/, "")),
+		};
+	}
+	async function api(path = "", body) {
+		const token = sessionStorage.getItem("auth_token");
+		const response = await fetch("/api/scanner-lab" + path, {
+			method: body ? "POST" : "GET",
+			cache: "no-store",
+			headers: {
+				...(token ? { Authorization: "Bearer " + token } : {}),
+				...(body ? { "Content-Type": "application/json" } : {}),
+			},
+			body: body ? JSON.stringify(body) : undefined,
+		});
+		const data = await response.json();
+		if (!data.success || !response.ok) throw Error(data.error);
+		return data;
+	}
+	function error(e) {
+		loading = false;
+		waiting = "";
+		show(errors[e.message] || "请求失败，请重试", true);
+		if (!state) render();
+	}
+	async function detail(name) {
+		const data = name ? await api("/runs/" + encodeURIComponent(name)) : null;
+		if (!control("runs") || control("runs").value !== name) return;
+		report = data?.report;
+		output();
+	}
+	async function poll() {
+		clearTimeout(timer);
+		try {
+			const data = await api();
+			if (data.job?.state === "running" && waiting === data.job.id) {
+				timer = setTimeout(poll, 2500);
+				return;
+			}
+			if (!data.runs.includes(waiting)) throw Error(data.job?.error || "failed");
+			state.runs = data.runs;
+			state.capture = data.capture;
+			report = (await api("/runs/" + encodeURIComponent(waiting))).report;
+			waiting = "";
+			show("已完成");
+			render(true);
+			control("runs").value = report.id;
+			if (root.offsetParent) control("output").scrollIntoView({ block: "start", behavior: "smooth" });
+		} catch (e) {
+			error(e);
+		}
+	}
+	async function open(force = false) {
+		if (loading || waiting || (state && !force)) return;
+		loading = true;
+		status = "正在读取参数…";
+		render();
+		try {
+			state = await api();
+			report = null;
+			loading = false;
+			waiting = state.job?.state === "running" ? state.job.id : "";
+			show(waiting ? "正在回放两组参数…" : "");
+			render();
+			if (waiting) void poll();
+			else if (state.runs.length) {
+				control("runs").value = state.runs[0];
+				await detail(state.runs[0]);
+			}
+		} catch (e) {
+			error(e);
+		}
+	}
+	root.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		if (waiting || loading) return;
+		loading = true;
+		show("已送入回放队列");
+		try {
+			const data = await api("/run", payload());
+			waiting = data.id;
+			loading = false;
+			show("正在回放两组参数…");
+			timer = setTimeout(poll, 1200);
+		} catch (e) {
+			error(e);
+		}
+	});
+	root.addEventListener("change", (event) => {
+		if (event.target.id === "sl-source") updateSource();
+		if (event.target.id === "sl-runs")
+			detail(val("runs")).catch((e) => show(errors[e.message] || "请求失败，请重试", true));
+		if (event.target.id === "sl-horizon") {
+			horizon = +val("horizon");
+			output();
+		}
+	});
+	root.addEventListener("click", (event) => {
+		const id = event.target.closest("button")?.id;
+		if (id === "sl-reset") {
+			const names = ["symbols", "end", "hours", "fee", "slip"];
+			const old = names.map(val);
+			render();
+			names.forEach((k, i) => (control(k).value = old[i]));
+		}
+		if (id === "sl-reload" && (!state || confirm(t("确认重新加载参数并清空本页改动？")))) void open(true);
+		if (id === "sl-export" && report) {
+			const a = document.createElement("a");
+			a.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+			a.download = "scanner-" + report.id;
+			a.click();
+			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+		}
+	});
+	function activate(scan) {
+		window.QuantUI?.AppNav?.writeHash({ tab: "tab-intelligent-backtest", subTab: scan ? "scanner" : "quant" });
+		root.hidden = !scan;
+		quant.hidden = scan;
+		el("lab-quant").setAttribute("aria-pressed", String(!scan));
+		el("lab-scan").setAttribute("aria-pressed", String(scan));
+		if (scan) void open();
+		else window.quantLabBacktest.activate();
+	}
+	el("lab-scan").addEventListener("click", () => activate(true));
+	el("lab-quant").addEventListener("click", () => activate(false));
+	document.addEventListener("quant:locale", () => {
+		if (state) render(true);
+	});
+	window.scannerLab = { active: () => !root.hidden, open };
+})();

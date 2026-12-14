@@ -136,7 +136,7 @@
   box-sizing: border-box;
 }
 
-.modal .modal-content:not(.decision-modal-content):not(.tool-modal-content):not(.scanner-perf-modal-content):not(.backtest-apply-preview-modal):not(.reset-config-modal-content):not(.paper-action-modal-content) {
+.modal .modal-content:not(.decision-modal-content):not(.tool-modal-content):not(.scanner-perf-modal-content):not(.reset-config-modal-content):not(.paper-action-modal-content) {
   width: min(520px, calc(100vw - 24px));
   overflow-y: auto;
 }
@@ -166,8 +166,7 @@
   overflow-x: hidden;
 }
 
-.modal .modal-content.tool-modal-content,
-.modal .modal-content.backtest-apply-preview-modal {
+.modal .modal-content.tool-modal-content {
   overflow-y: auto;
 }
 
@@ -417,7 +416,6 @@ table thead th[aria-sort="descending"]::after {
 @media (max-width: 768px) {
   .trade-page-btn,
   .scanner-review-mini-btn,
-  .backtest-archive-tabs button,
   .holding-filters button,
   .holding-filters input,
   .holding-filters select,
@@ -444,11 +442,6 @@ table thead th[aria-sort="descending"]::after {
     content: "";
     position: absolute;
     inset: -11px;
-  }
-
-  /* Keep all backtest candidates reachable on mobile instead of silently hiding >=4th */
-  .backtest-candidate-rows .backtest-candidate-row:nth-child(n+4) {
-    display: flex;
   }
 
   #manual-order-modal .modal-inner > div:last-child {

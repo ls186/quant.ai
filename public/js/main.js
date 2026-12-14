@@ -5356,23 +5356,6 @@ class TradingMonitor {
             'tiered-pool-size': '进入精扫候选池的最大币种数量。',
             'tiered-min-volume': '进入扫描池的最低成交额门槛。',
             'filter-preset-select': '选择一组过滤器参数预设，应用前可先预览差异。',
-            'bt-csv-path': '智能回测数据文件路径。',
-            'bt-symbol': '智能回测使用的交易对。',
-            'bt-timeframe': '回测K线周期，单位分钟。',
-            'bt-horizon-bars': '前瞻评估向后观察的K线数量。',
-            'bt-fee-rate': '单边手续费率，用于回测收益估算。',
-            'bt-min-trades': '筛选策略时要求的最小交易样本数。',
-            'bt-min-win-rate': '筛选策略时要求的最低胜率。',
-            'bt-min-profit-factor': '筛选策略时要求的最低利润因子。',
-            'bt-min-expectancy': '筛选策略时要求的最低单笔期望。',
-            'bt-top-n': '回测后保留的候选方案数量。',
-            'bt-proposal-style': 'AI生成或筛选方案时偏好的风格。',
-            'bt-interval-hours': '自动回测执行间隔。',
-            'bt-data-timeframe': '拉取回测数据使用的K线周期。',
-            'bt-data-limit': '每次拉取回测K线的数量。',
-            'bt-collect-interval': '运行期增量采集间隔。',
-            'bt-collect-limit': '每次增量采集的K线数量。',
-            'bt-live-lookback': '用于对比实盘表现的历史交易笔数。',
         };
         if (helpMap[controlId]) return helpMap[controlId];
         if (controlId?.startsWith('agg-')) return `${labelText || '聚合器参数'}：影响扫描信号评分、冲突惩罚或时序容忍。`;

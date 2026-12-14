@@ -2,7 +2,8 @@ import { z } from "zod";
 import type { Signal } from "./types";
 import type { DispatchOutcome } from "../services/decisionDispatch";
 
-export const signalLifetime = 90_000;
+import { signalLifetime, rankSignalBatch } from "./batchRanking";
+export { signalLifetime, rankSignalBatch };
 const grade = z.enum(["S", "A", "B", "C"]);
 export const bridgeEvidence = z.strictObject({
     symbol: z.string().regex(/^[A-Z0-9]{1,24}$/),
@@ -58,30 +59,6 @@ export function scannerEvidence(signal: Signal, symbol: string, side: string, ef
 
 export function skipped(reasonCode: string): DispatchOutcome {
     return { started: false, completed: false, reasonCode, message: "本次扫描未转交组合决策" };
-}
-
-// Both the production bridge and read-only comparisons use the same ordering,
-// freshness and direction-conflict rules. A conflict excludes the entire symbol.
-export function rankSignalBatch<T>(items: T[], evidence: (item:T)=>BridgeEvidence, now:number) {
-    const fresh = items.filter(item=>{
-        const age = now - evidence(item).timestamp;
-        return age>=0 && age<signalLifetime;
-    });
-    const directions = new Map<string, Set<string>>();
-    for (const item of fresh) {
-        const {symbol,side} = evidence(item);
-        if (!directions.has(symbol)) directions.set(symbol,new Set());
-        directions.get(symbol)!.add(side);
-    }
-    const rank = (e:BridgeEvidence)=>["S","A","B","C"].indexOf(e.grade);
-    fresh.sort((a,b)=>{
-        const x=evidence(a), y=evidence(b);
-        return rank(x)-rank(y) || y.score-x.score || y.timestamp-x.timestamp;
-    });
-    return fresh.filter(item=>{
-        const {symbol}=evidence(item);
-        return directions.get(symbol)?.size===1 && directions.delete(symbol);
-    }).slice(0,5);
 }
 
 // Share a model call across simultaneous bridge events. Never report a dropped signal as forwarded.

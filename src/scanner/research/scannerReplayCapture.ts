@@ -245,7 +245,7 @@ export function scannerReplaySignalHash({ id, timestamp, metadata, ...signal }: 
 }
 
 export function beginScannerReplayCapture(filename: string | undefined, market: readonly MarketData[], readConfiguration: () => object,
-  readFinalPersistence?: () => Promise<string | null>) {
+  readFinalPersistence?: () => Promise<string | null>, archive?: (payload: unknown) => Promise<void>) {
   if (!market.length || !scannerReplayCaptureRequested(filename)) return;
   const destination = resolve(filename);
 
@@ -312,6 +312,7 @@ export function beginScannerReplayCapture(filename: string | undefined, market: 
           policyReads: state.policy, omittedPolicyReads: state.omittedPolicyReads, phaseTimeouts: state.phaseTimeouts,
           downstreamCoverage: { execution: 'unknown', ai: 'unknown', settlement: 'unknown' },
         };
+        if (archive) return await archive(payload);
         const jsonPayload = JSON.parse(JSON.stringify(payload));
         await writeFile(temporary, JSON.stringify({ ...jsonPayload, contentHash: identityHash(jsonPayload) }), { flag: 'wx', mode: 0o600 });
         await link(temporary, destination);
@@ -319,7 +320,7 @@ export function beginScannerReplayCapture(filename: string | undefined, market: 
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code !== 'EEXIST') logger.warn({ code }, '扫描回放快照写入失败');
       } finally {
-        await rm(temporary, { force: true }).catch(() => {});
+        if (!archive) await rm(temporary, { force: true }).catch(() => {});
         pending.delete(destination);
       }
     },

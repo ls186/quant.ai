@@ -16,11 +16,7 @@
   min-width: 0;
   max-width: 100%;
 }
-.quant-lab-root [hidden],
-#tab-intelligent-backtest > .hud-panel > :not(#quant-lab-root),
-#tab-intelligent-backtest .panel-header[hidden],
-#tab-intelligent-backtest .backtest-workbench[hidden],
-#tab-intelligent-backtest #legacy-intelligent-backtest {
+.quant-lab-root [hidden] {
   display: none !important;
 }
 .ql-header {

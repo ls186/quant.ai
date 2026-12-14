@@ -297,7 +297,7 @@
     window.refreshOperationModeBanners = refreshOperationModeBanners;
 
     function loadBacktestWorkbench() {
-        return window.quantLabBacktest?.activate?.();
+        return window.scannerLab?.active() ? window.scannerLab.open() : window.quantLabBacktest?.activate?.();
     }
 
     function loadQuantWorkspace() {
