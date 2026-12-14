@@ -17,7 +17,13 @@
     --font-cn-sans: 'MiSans','PingFang SC','Microsoft YaHei','Hiragino Sans GB','Source Han Sans SC','Noto Sans SC','WenQuanYi Micro Hei','STHeiti',sans-serif;
     --font-cn-mono: 'JetBrains Mono','Sarasa Mono SC','Noto Sans Mono CJK SC','Cascadia Mono','SFMono-Regular','Menlo','Monaco','Consolas','Microsoft YaHei','PingFang SC',monospace;
     --font-display: 'Orbitron', var(--font-cn-sans);
-    --font-ui: 'Rajdhani', var(--font-cn-sans);
+    --font-ui: var(--font-cn-sans);
+    --ui-title: 500 16px/1.4 var(--font-display);
+    --ui-kpi: 500 20px/1.4 var(--font-mono);
+    --ui-field: 13px var(--font-mono);
+    --ui-label: 12px/1.6 var(--font-cn-sans);
+    --ui-button: 12px/1.5 var(--font-cn-sans);
+    --ui-input-bg: rgba(0,0,0,.5);
     --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', var(--font-cn-sans);
     --grid-line: rgba(0, 243, 255, 0.03);
     --ticker-duration: 50s; /* 中文注释：价格滚动速度，数值越大越慢 */
@@ -196,7 +202,7 @@ body {
 .hud-panel::before { top: 0; left: 0; border-top: 2px solid var(--neon-cyan); border-left: 2px solid var(--neon-cyan); }
 .hud-panel::after { bottom: 0; right: 0; border-bottom: 2px solid var(--neon-cyan); border-right: 2px solid var(--neon-cyan); }
 .panel-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.1); padding-bottom: 10px; margin-bottom: 15px; }
-.panel-title { font-family: var(--font-display); font-size: 1rem; color: var(--neon-cyan); display: flex; align-items: center; gap: 10px; }
+.panel-title { font: var(--ui-title); color: var(--neon-cyan); display: flex; align-items: center; gap: 10px; }
 .panel-title::before { content: ''; display: block; width: 4px; height: 16px; background: var(--neon-cyan); box-shadow: 0 0 8px var(--neon-cyan); }
 .portfolio-secondary-tools { display: flex; gap: 8px; align-items: center; margin-left: auto; }
 .portfolio-secondary-tools .cyber-btn { min-width: 96px; }
@@ -3683,7 +3689,7 @@ body {
 /* =========================================
    BUTTONS & INPUTS
    ========================================= */
-.cyber-btn { background: transparent; border: 1px solid var(--neon-cyan); color: var(--neon-cyan); padding: 6px 16px; font-family: var(--font-display); font-size: 0.8rem; cursor: pointer; transition: all 0.3s; position: relative; overflow: hidden; text-transform: uppercase; }
+.cyber-btn { background: transparent; border: 1px solid var(--neon-cyan); color: var(--neon-cyan); padding: 6px 16px; font: var(--ui-button); cursor: pointer; transition: all 0.3s; position: relative; overflow: hidden; text-transform: uppercase; }
 .cyber-btn:hover { background: var(--neon-cyan); color: #000; box-shadow: 0 0 15px var(--neon-cyan); }
 .cyber-btn:active { transform: scale(0.98); }
 .cyber-btn:disabled { cursor: default; pointer-events: none; opacity: 0.6; background: transparent !important; box-shadow: none !important; border-color: rgba(0,243,255,0.4); color: var(--text-dim); }
@@ -3719,7 +3725,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 #login-modal .modal-content { width: min(100%, 400px); max-height: 100%; overflow: auto; }
 #login-modal .modal-inner { padding: clamp(16px, 5vw, 24px); }
 #login-modal .login-brand { color: var(--text-dim); font-family: var(--font-display); font-size: 14px; }
-#login-modal h3 { margin: 6px 0 20px; text-align: left; font-size: 20px; }
+#login-modal h3 { margin: 6px 0 20px; text-align: left; font: var(--ui-title); }
 #login-form label { display: block; margin-bottom: 6px; font-size: 13px; }
 #password-input { width: 100%; min-height: 44px; box-sizing: border-box; font-size: 16px; }
 #login-status, #google-login-hint { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -3917,7 +3923,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 .tool-modal-inner { max-height: calc(100vh - 52px); display: flex; flex-direction: column; overflow: hidden; padding: 18px; }
 .tool-modal-body { overflow-y: auto; overflow-x: hidden; padding-right: 4px; }
 .tool-modal-actions { display: flex; gap: 8px; align-items: center; margin-left: auto; }
-.cyber-input { width: 100%; background: rgba(0,0,0,0.5); border: 1px solid #333; color: var(--neon-cyan); padding: 10px; font-family: var(--font-mono); margin-bottom: 15px; outline: none; }
+.cyber-input { width: 100%; background: var(--ui-input-bg); border: 1px solid #333; color: var(--neon-cyan); padding: 10px; font: var(--ui-field); margin-bottom: 15px; outline: none; }
 .cyber-input:focus { border-color: var(--neon-cyan); box-shadow: 0 0 10px rgba(0,243,255,0.2); }
 .control-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; align-items: end; }
 .control-grid .cyber-input { margin-bottom: 0; }
@@ -3983,7 +3989,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
    CONFIG PANEL (RESPONSIVE TABS)
    ========================================= */
 .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.tab-btn { background: rgba(0,0,0,0.4); border: 1px solid #333; color: var(--text-main); padding: 6px 10px; font-family: var(--font-display); font-size: 0.8rem; cursor: pointer; }
+.tab-btn { background: rgba(0,0,0,0.4); border: 1px solid #333; color: var(--text-main); padding: 6px 10px; font: var(--ui-button); cursor: pointer; }
 .tab-btn.active { border-color: var(--neon-cyan); color: var(--neon-cyan); box-shadow: 0 0 10px rgba(0,243,255,0.2); }
 .tab-panes { background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); padding: 10px; }
 .tab-pane { display: none; }
@@ -5112,7 +5118,7 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
 }
 .scanner-overview-stats .stat-row:first-child { padding-left: 0; border-left: 0; }
 .scanner-overview-stats .stat-label { color: var(--scanner-muted); font: 400 12px/1.4 var(--font-cn-sans), sans-serif; }
-#tab-scan .scanner-overview-stats .stat-val { color: var(--text-main); font-size: 21px; font-weight: 500; line-height: 1.3; text-align: left; font-variant-numeric: tabular-nums; }
+#tab-scan .scanner-overview-stats .stat-val { color: var(--text-main); font: var(--ui-kpi); line-height: 1.3; text-align: left; font-variant-numeric: tabular-nums; }
 #tab-scan .scanner-overview-stats #scanner-total-signals { color: var(--neon-cyan); }
 .scanner-section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 16px; }
 .scanner-section-heading h3 { margin: 0; font: 500 15px var(--font-cn-sans), sans-serif; color: var(--text-main); }

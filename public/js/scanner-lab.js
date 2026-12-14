@@ -144,7 +144,7 @@
 			: '<b class="' + (b > a ? "sl-plus" : "sl-minus") + '">' + (b > a ? "+" : "") + (b - a) + "</b>";
 	const fmt = (x) => (x == null ? "—" : Number(x).toFixed(1));
 	const table = (headers, rows) =>
-		'<div class="sl-scroll"><table><thead><tr>' +
+		'<div class="sl-scroll"><table class="ql-table"><thead><tr>' +
 		headers.map((h) => "<th>" + t(h) + "</th>").join("") +
 		"</tr></thead><tbody>" +
 		rows.map((r) => "<tr>" + r.map((v) => "<td>" + v + "</td>").join("") + "</tr>").join("") +
@@ -250,13 +250,13 @@
 		}
 		const c = state.capture;
 		root.innerHTML =
-			'<div class="sl-line sl-head"><div><h2>' +
+			'<header class="ql-header"><div class="ql-title-wrap"><h2 class="ql-title">' +
 			t("信号放行对照") +
-			"</h2><p>" +
-			t("不调用模型，不下单，不修改实盘配置。") +
-			'</p></div><span class="sl-tag">' +
+			'</h2><span class="ql-badge" data-tone="ok">' +
 			t("只读研究") +
-			"</span></div>" +
+			'</span></div><p class="ql-muted">' +
+			t("不调用模型，不下单，不修改实盘配置。") +
+			"</p></header>" +
 			'<div class="sl-layout"><form id="sl-form"><div class="sl-grid">' +
 			field("回放数据", select("source", source, { history: "合约 K 线近似", capture: "实采扫描快照" })) +
 			field("币种（最多 3 个）", input("symbols", "BTC, ETH", "text", 'maxlength="70"')) +
@@ -452,14 +452,14 @@
 			" " +
 			r.request.slippage +
 			"</p>" +
-			'<div class="sl-kpi">' +
+			'<div class="sl-kpi ql-kpi-grid">' +
 			Object.entries({
 				added: r.changes.added,
 				lost: r.changes.lost,
 				reversed: r.changes.reversed,
 				kept: r.changes.kept,
 			})
-				.map(([k, n]) => "<div><small>" + t(kinds[k]) + "</small><strong>" + n + "</strong></div>")
+				.map(([k, n]) => '<div class="ql-kpi"><span>' + t(kinds[k]) + "</span><strong>" + n + "</strong></div>")
 				.join("") +
 			"</div>" +
 			(incomplete ? '<p class="sl-warn">' + t("输入不足或采样不完整，仅供研究。") + "</p>" : "") +
@@ -494,7 +494,7 @@
 					]),
 				),
 			) +
-			'<div class="sl-line"><h3>' +
+			'<div class="sl-line"><h3 class="ql-subtitle">' +
 			t("信号质量") +
 			"</h3>" +
 			select("horizon", horizon, Object.fromEntries([15, 60, 240].map((v) => [v, v + " " + t("分钟")]))) +

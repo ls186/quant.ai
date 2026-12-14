@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-replay1">
+<html lang="zh-CN" data-asset-version="20261214-ui2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -9,9 +9,9 @@
         <link rel="preload" as="script" href="/js/main.js?v=20261214-replay1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261214-replay1">
+        <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
-        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
+        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261214-ui2">
 
         <script defer src="/vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
         <script defer src="/vendor/marked/marked.min.js"></script>
@@ -22,13 +22,13 @@
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261211-ux-pack">
+    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261214-ui2">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-replay1">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-gtx1">
-    <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-replay1">
-    <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-replay1">
+    <link rel="stylesheet" href="/css/module-theme.css?v=20261214-ui2">
+    <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-ui2">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-ui2">
+    <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-ui2">
+    <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-ui2">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
 </head>
 <body data-auth-locked>
@@ -1952,9 +1952,9 @@
                         <div data-ai-result hidden></div>
                     </section>
                     <section id="portfolio-audit" class="hud-panel" tabindex="-1">
-                        <div class="audit-workspace-head"><h2 data-i18n>组合计划与执行记录</h2>
+                        <div class="audit-workspace-head ql-header">
+                            <div class="ql-title-wrap"><h2 class="ql-title" data-i18n>组合计划与执行记录</h2><span id="portfolio-drive"></span></div>
                             <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
-                        <div id="portfolio-drive"></div>
                         <div class="ph-tools">
                             <span id="portfolio-counts"></span>
                             <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
@@ -4946,7 +4946,7 @@
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>
     <script src="/js/quant-lab-backtest.js?v=20261213-modules"></script>
-    <script src="/js/scanner-lab.js?v=20261214-replay1"></script>
+    <script src="/js/scanner-lab.js?v=20261214-ui2"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
 </body>
 </html>

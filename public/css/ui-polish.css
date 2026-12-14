@@ -9,14 +9,41 @@
   --text-muted: #93aab8;
   --text-dim: #8ca7b7;
   --line-subtle: rgba(159, 194, 215, 0.16);
-  --surface-input: #0b1520;
+  --surface-input: var(--ui-input-bg);
   --surface-panel-clean: rgba(9, 16, 29, 0.94);
 }
 
 /* 2. Typography consistency & long-session visual noise reduction */
-.panel-title {
-  font-family: var(--font-display), var(--font-cn-sans), sans-serif;
+.main-tab-pane .panel-title,
+.modal .modal-content > h3,
+#login-title {
+  font: var(--ui-title);
+  overflow-wrap: anywhere;
 }
+.main-tab-pane, .modal, .account-menu {
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.main-tab-pane :is(.stat-label, .workspace-field > span, .cfg-item > label, .form-label),
+.modal label {
+  font: var(--ui-label);
+}
+.main-tab-pane :is(.data-table, .cyber-table, .quant-table, .portfolio-responsive-table) {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.main-tab-pane :is(.data-table, .cyber-table, .quant-table, .portfolio-responsive-table) th {
+  font: var(--ui-label);
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text-muted);
+  background-color: rgba(159,194,215,.04);
+}
+.main-tab-pane .stat-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 
 .text-cyan,
 .text-green,
@@ -210,11 +237,8 @@
 }
 
 .modal .cyber-input {
-  background: var(--surface-input);
-  color: var(--text-main);
-  border-color: rgba(159, 194, 215, 0.3);
   border-radius: 0;
-  font-family: var(--font-cn-sans), sans-serif;
+  font: var(--ui-field);
 }
 
 dialog.quant-confirm-dialog {

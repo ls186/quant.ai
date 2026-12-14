@@ -9,7 +9,7 @@
 .quant-mode-bar>label {display:grid;gap:6px;min-width:240px;color:var(--quant-muted);font-size:12px}
 .quant-mode-bar strong {font-size:15px;font-weight:500;color:var(--neon-cyan)}
 .quant-mode-bar p,.quant-muted {color:var(--quant-muted);font-size:12px;margin:4px 0;font-weight:400;line-height:1.7}
-.quant-workspace .cyber-input {font-family:inherit;font-size:13px;min-height:38px;width:100%;border-color:rgba(159,194,215,.3);color:var(--text-main);background:#0b1520;box-shadow:none}
+.quant-workspace .cyber-input {min-height:38px;width:100%;box-shadow:none}
 .quant-workspace .cyber-btn {font-family:inherit;font-size:12px;min-height:38px;box-shadow:none;transition:background .15s,border-color .15s}
 .quant-workspace .cyber-btn.secondary {color:var(--quant-muted);border-color:var(--quant-line);background:transparent}
 .quant-workspace .cyber-btn:hover {background:rgba(0,243,255,.09)}
@@ -45,7 +45,7 @@
 .quant-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:22px 0;margin-top:12px;border-bottom:1px solid var(--quant-line);gap:24px}
 .quant-metric {display:flex;flex-direction:column;gap:6px;min-width:0}
 .quant-metric>span {font-size:12px;color:var(--quant-muted)}
-.quant-metric>strong {font-family:var(--font-mono);font-size:22px;font-weight:500;line-height:1.4;font-variant-numeric:tabular-nums}
+.quant-metric>strong {font:var(--ui-kpi);font-variant-numeric:tabular-nums}
 .quant-metric>small {color:var(--quant-muted);font-size:11px;overflow-wrap:anywhere}
 .quant-table-wrap {overflow-x:auto}
 .quant-table {width:100%;border-collapse:collapse;font-size:12px;text-align:left}
