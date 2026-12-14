@@ -74,15 +74,46 @@
 		...statusLabels, ...sourceLabels,
 		review_only:"本轮仅复核已有仓位，开仓权限以其他轮次为准", event_risk:"市场事件限制", group:"相关组预算不足",
 		group_data_missing:"相关性样本不足，保守合组", wait_scope:"超出重评范围",
-		resting:"挂单中", cancelled:"已撤单", partially_filled:"部分成交", filled:"已成交", failed:"失败",
+		open:"挂单中", resting:"挂单中", cancelled:"已撤单", partially_filled:"部分成交", filled:"已成交", failed:"失败",
+		portfolio_execution_unavailable:"组合执行不可用或执行前校验未通过",
+		portfolio_audit_failed:"组合审计写入失败", portfolio_shadow:"影子模式已记录",
+		portfolio_resting:"组合限价挂单已提交", portfolio_review:"持仓复核已完成",
 		portfolio_unbound_evidence:"快照或证据编号不匹配，计划未通过校验",
 		portfolio_invalid_plan:"模型返回的计划格式无效", portfolio_provider_failed:"模型请求失败",
 		portfolio_output_truncated:"模型输出被截断", portfolio_entry_blocked:"开仓受组合规则限制",
 		portfolio_review_scope:"持仓复核范围不匹配", portfolio_candidate_scope:"候选范围不匹配",
 		portfolio_order_scope:"挂单复核范围不匹配", portfolio_entry_method:"挂单价格或权限无效",
+		portfolio_entry_method_disabled:"组合挂单方式未启用", portfolio_entry_limit_invalid:"挂单入场价无效",
+		portfolio_entry_budget:"开仓超出风控预算", portfolio_exit_evidence:"平仓依据不满足要求",
+		portfolio_invalid_wait:"等待复评参数无效", portfolio_invalid_review_rule:"持仓复核规则无效",
+		portfolio_selection_conflict:"候选选择冲突", portfolio_stale_plan:"组合计划已过期",
+		portfolio_changed:"组合配置已变更", portfolio_exit_changed:"平仓前持仓状态已变化",
+		portfolio_inventory_changed:"账本与持仓已变化",
 		no_eligible_entry:"无合格候选", receipt_pending:"回执待核验", entry_denied:"开仓被拒绝",
 		portfolio_cancel:"组合决定撤单", portfolio_reprice:"已撤单，等待重新报价", ttl_expired:"挂单到期",
 		structure_invalidated:"入场结构失效", price_ran_away:"偏离挂单价格", portfolio_disabled:"组合挂单已停用",
+		inventory_mismatch:"账本与交易所持仓不一致", quant_pending:"量化存在待确认委托",
+		action_pending:"存在待确认仓位操作", daily_loss_unknown:"日内亏损数据暂不可用",
+		stale_account:"账户快照已过期", account_blocked:"账户禁止开新仓",
+		count_mismatch:"持仓数量校验不一致", unverified_order:"存在未核验挂单",
+		paused:"已暂停开仓", invalid_budget:"预算配置无效", account_slots:"账户总持仓名额已满",
+		ai_slots:"AI 持仓名额已满", symbol_occupied:"该标的已有持仓或挂单", occupied:"已有持仓或挂单",
+		leverage:"可用杠杆不足", minimum_order:"低于最小下单量", rounding:"数量步长取整后无效",
+		trade:"单笔损失预算不足", account:"账户风险预算不足", daily:"日内损失预算不足",
+		strategy:"组合策略风险预算不足", safety:"安全亏损余量不足", available:"可用保证金不足",
+		margin:"超出单笔保证金上限", gross:"总名义敞口预算不足", side:"同方向敞口预算不足",
+		symbol:"单币敞口预算不足", market_unverified:"行情未核验", missing_market:"缺少行情数据",
+		signal_read_only:"仅读复核不触发开仓", shortlist:"未进入候选前列", check_failed:"风控校验未通过",
+		book_changed:"下单前账户或盘口已变化", event_blocked:"市场事件窗口禁止下单",
+		price_changed:"下单前行情偏离过大", budget_changed:"下单前风险预算已变化",
+		strategy_changed:"下单前策略状态已变化", lease_required:"缺少执行锁租约",
+		request_changed:"下单请求状态已变化", closed_after_fill:"成交后仓位已平仓",
+		cycle_consumed:"该决策轮次已执行", exit_consumed:"平仓指令已执行",
+		execution_scope_changed:"执行范围已变化", unbound_entry:"开仓计划与候选不匹配",
+		risk_writer_busy:"风控写入锁正忙", risk_reservation_pending:"存在待结清风控预留",
+		expired_before_send:"发单前计划已过期", pending_reconciliation:"待对账恢复",
+		dispatch_required:"需要通过统一调度执行", periodic_disabled:"周期评估已关闭",
+		invalid_portfolio_event:"扫描事件已过期或无效",
 		keep:"保留", cancel:"撤单", reprice:"撤单后重新评估", hold:"持有", reduce:"减仓", close:"平仓",
 		select:"选中", wait:"等待复评", reject:"跳过", relative_strength:"相对强度", spread:"价差",
 		liquidity:"流动性", budget:"预算限制", no_slot:"无可用名额", same_risk_group:"相关风险集中",
@@ -91,8 +122,25 @@
 		resting_pending:"存在待核验挂单", pending_order:"存在未知挂单", unverified_position:"持仓保护待核验",
 		quant:"量化", ai:"组合 AI", manual:"手动", equity_perp:"美股永续", unknown:"未知", long:"做多", short:"做空",
 	};
-	const label = key => Object.hasOwn(codes,key) ? text(codes[key]) : key || "—";
-	const num = (v,d=8) => Number.isFinite(v) ? v.toLocaleString(document.documentElement.lang,{maximumFractionDigits:d,useGrouping:false}) : "—";
+	const label = key => {
+		if (!key) return "—";
+		if (Object.hasOwn(codes, key)) return text(codes[key]);
+		if (typeof key === "string") {
+			if (key.startsWith("portfolio_uncertain:")) return text("组合执行待核验");
+			if (key.startsWith("portfolio_exit:")) return text("平仓待核验");
+			const base = key.split(":")[0];
+			if (base && Object.hasOwn(codes, base)) return text(codes[base]);
+			if (key.startsWith("portfolio_entry_")) return text(codes.portfolio_entry_blocked);
+		}
+		return String(key);
+	};
+	const num = (v,d=4) => Number.isFinite(v) ? v.toLocaleString(document.documentElement.lang,{maximumFractionDigits:d,useGrouping:false}) : "—";
+	const usd = (v) => {
+		if (!Number.isFinite(v)) return "—";
+		const abs = Math.abs(v);
+		const d = abs > 0 && abs < 1 ? 3 : 2;
+		return v.toLocaleString(document.documentElement.lang,{minimumFractionDigits:2,maximumFractionDigits:d,useGrouping:false});
+	};
 	const at = ms => Number.isFinite(ms) ? new Date(ms).toLocaleString(document.documentElement.lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}) : "—";
 	function part(tag, cls, value) {
 		const n = node(tag);
@@ -240,92 +288,286 @@
 		return {head,note,group};
 	}
 	function detail(c,box) {
-		const grid=node("div"); grid.className="ph-body";
-		function section(title,rows) {
-			if (!rows.length) return;
-			const block=node("section");
-			block.append(part("h4","",text(title)));
-			for(const [key,value] of rows) {
-				const row=node("div"); row.className="ph-line";
-				row.append(part("span","",key),part("strong","",value));
-				block.append(row);
+		const wrap=node("div"); wrap.className="ph-body";
+		const a=c.account || {}, t=c.totals || {}, plan=c.plan, policy=c.policy;
+		const badge=(cls,val,title)=>{
+			const b=part("span","ph-badge "+(cls||""),val);
+			if(title) b.title=title;
+			return b;
+		};
+
+		/* 1. Top Overview Strip: Decision Meta/Reasons + Account KPIs */
+		const overview=node("div"); overview.className="ph-overview";
+		const verdictBox=node("div"); verdictBox.className="ph-verdict-box";
+		const metaRow=node("div"); metaRow.className="ph-meta-row";
+		metaRow.append(
+			badge("is-muted",label(c.source)),
+			badge("is-muted",text(modeLabels[c.mode]||c.mode)),
+			plan
+				? badge(plan.stance==="normal"?"is-ok":plan.stance==="defensive"?"is-warn":"is-danger",text("风险姿态")+" · "+label(plan.stance))
+				: badge("is-danger",text("未生成有效计划"))
+		);
+		if(c.model) metaRow.append(badge("is-mono",c.model+(Number.isFinite(c.usage?.latencyMs)?" · "+num(c.usage.latencyMs,0)+" ms":"")));
+		verdictBox.append(metaRow);
+
+		const rawReasons=[...new Set([c.reason,...(c.blocks||[])].filter(Boolean))];
+		if(rawReasons.length){
+			const reasonRow=node("div"); reasonRow.className="ph-reason-row";
+			for(const code of rawReasons){
+				const isWarn=["rejected","failed","uncertain","check_required","expired","released"].includes(c.status)
+					|| ["account_halt","portfolio_execution_unavailable","inventory_mismatch","pending_order","unverified_position"].includes(code);
+				reasonRow.append(badge(isWarn?"is-danger":"is-warn",label(code),code));
 			}
-			grid.append(block);
+			verdictBox.append(reasonRow);
 		}
-		const a=c.account || {}, t=c.totals || {}, plan=c.plan;
-		const line=(key,value)=>[text(key),value];
-		const triggers=(c.signalBatch?.signals||[]).map(s=>[s.symbol,[label(s.side),s.grade,s.score].filter(v=>v!=null).join(" · ")]);
-		section("决策依据",[
-			line("本轮来源",label(c.source)),
-			...triggers,
-			line("运行模式",text(modeLabels[c.mode]||c.mode)),
-			...(plan?[line("风险姿态",label(plan.stance))]:[line("计划状态",text("未生成有效计划"))]),
-			...[...new Set([c.reason,...(c.blocks||[])].filter(Boolean))].map(r=>line("约束与原因",label(r))),
-			...(c.model?[line("模型",c.model)]:[]),
-			...(Number.isFinite(c.usage?.latencyMs)?[line("模型耗时",num(c.usage.latencyMs)+" ms")]:[]),
-		]);
-		section("账户与预算",[
-			line("账户权益",num(a.equity)+" USDT"),line("可用余额",num(a.available)+" USDT"),
-			line("总敞口 / 净敞口",num(t.gross)+" / "+num(t.net)+" USDT"),
-			line("AI 已用 / 上限",num(a.aiHeld)+" / "+num(a.aiSlots)),
-			line("AI 预留名额",num(a.aiReserved)),
-		]);
-		const policy=c.policy;
-		if(policy && c.source!=="review"){
-			const riskRows=[["accountLoss",t.risk],["aiLoss",t.aiRisk],["strategyLoss",t.strategyRisk],["dailyLoss",a.dailyLoss+t.risk]];
-			const scale=a.warn || plan?.stance==="defensive"?0.5:1;
-			section("本轮风险预算 · 上限 / 已用 / 剩余（USDT）",[
-				...riskRows.map(([key,used])=>line(labels[key],[policy[key],used,policy[key]-used].map(v=>num(v,4)).join(" / "))),
-				line("本轮单笔目标",num(Math.min(a.equity*policy.riskPercent/100,policy.tradeLoss)*scale,4)+" USDT")
-			]);
-			section("风险占用明细",[...(c.holdings||[]),...(c.orders||[])].map(x=>[
-				[x.symbol,label(x.side),label(x.owner),x.status && label(x.status)].filter(Boolean).join(" · "),num(x.risk,4)+" USDT"]));
+		const triggers=c.signalBatch?.signals||[];
+		if(triggers.length){
+			const sigRow=node("div"); sigRow.className="ph-reason-row";
+			sigRow.append(part("span","ph-inline-label",text("触发信号")));
+			for(const s of triggers){
+				sigRow.append(badge("is-cyan",[s.symbol,label(s.side),s.grade,s.score!=null?num(s.score,1):null].filter(Boolean).join(" · ")));
+			}
+			verdictBox.append(sigRow);
 		}
-		if(c.source!=="review")section("候选比较与等待条件",(c.candidates||[]).flatMap(x=>{
-			const choice=plan?.choices?.find(r=>r.candidateId===x.id);
-			const rule=c.baseline?.choices?.some(r=>r.candidateId===x.id && r.action==="select");
-			if(!choice || !(choice.rationale || choice.waitFor || choice.change || rule))return [];
-			const notes=[choice.rationale,choice.waitFor && text("等待条件")+" · "+choice.waitFor,
-				choice.change && text("相对上轮变化")+" · "+choice.change];
-			return [[x.quote.symbol+(rule?" · "+text("规则首选"):""),[label(choice.action),...notes].filter(Boolean).join(" · ")]];
+
+		const kpiStrip=node("div"); kpiStrip.className="ph-kpi-strip";
+		const addKpi=(k,v,sub)=>{
+			const cell=node("div"); cell.className="ph-kpi";
+			cell.append(part("span","ph-kpi-k",text(k)),part("strong","ph-kpi-v",v));
+			if(sub) cell.append(part("small","ph-kpi-sub",sub));
+			kpiStrip.append(cell);
+		};
+		addKpi("账户权益",usd(a.equity)+" USDT");
+		addKpi("可用余额",usd(a.available)+" USDT");
+		addKpi("总/净敞口",usd(t.gross)+" / "+usd(t.net),"USDT");
+		addKpi("AI 名额",num(a.aiHeld,0)+" / "+num(a.aiSlots,0),Number(a.aiReserved)>0?text("预留")+" "+num(a.aiReserved,0):"");
+		overview.append(verdictBox,kpiStrip);
+		wrap.append(overview);
+
+		/* 2. Primary 2-Column Content Area */
+		const candidates=c.source!=="review" ? (c.candidates||[]) : [];
+		const holdings=c.holdings||[];
+		const orders=c.orders||[];
+		const execActions=(c.actions||[]).filter(act=>!["wait","reject","hold","keep"].includes(act.action));
+		const hasSide=holdings.length || orders.length || execActions.length;
+
+		const mainGrid=node("div");
+		mainGrid.className="ph-main-grid"+(candidates.length?"":" is-single");
+
+		if(candidates.length){
+			const candSec=node("section"); candSec.className="ph-card ph-candidates-card";
+			candSec.append(part("h4","",text("候选比较与等待条件")));
+			const list=node("div"); list.className="ph-cand-list";
+			for(const x of candidates){
+				const choice=plan?.choices?.find(r=>r.candidateId===x.id);
+				const rule=c.baseline?.choices?.some(r=>r.candidateId===x.id && r.action==="select");
+				const budget=x.budget;
+				const item=node("article");
+				item.className="ph-cand-item"+(choice?.action==="select"?" is-selected":choice?.action==="wait"?" is-wait":"");
+
+				const head=node("div"); head.className="ph-cand-head";
+				const left=node("div"); left.className="ph-cand-title";
+				left.append(part("strong","",x.quote.symbol),badge(x.quote.side==="long"?"is-ok":"is-danger",label(x.quote.side)));
+				if(rule) left.append(badge("is-cyan",text("规则首选")));
+				if(choice?.reasonCode) left.append(badge("is-muted",label(choice.reasonCode),choice.reasonCode));
+				if(choice?.action==="select"){
+					left.append(badge("is-mono",choice.execution==="gtx"?"GTX "+num(x.makerPrice,4):"IOC "+num(x.quote.entry,4)));
+				}
+				const right=node("div"); right.className="ph-cand-action";
+				const actCls=choice?.action==="select"?"is-ok":choice?.action==="wait"?"is-cyan":"is-muted";
+				right.append(badge(actCls,choice?label(choice.action):text("未裁决")));
+				head.append(left,right);
+				item.append(head);
+
+				if(choice?.rationale){
+					item.append(part("p","ph-cand-text",choice.rationale));
+				}
+				const subNotes=[];
+				if(choice?.waitFor) subNotes.push([text("等待条件"),choice.waitFor]);
+				if(choice?.change) subNotes.push([text("相对上轮变化"),choice.change]);
+				if(subNotes.length){
+					const notesEl=node("div"); notesEl.className="ph-cand-notes";
+					for(const [nk,nv] of subNotes){
+						const nr=node("div"); nr.className="ph-cand-note";
+						nr.append(part("span","",nk),part("p","",nv));
+						notesEl.append(nr);
+					}
+					item.append(notesEl);
+				}
+
+				const footBits=[];
+				if(budget?.ok) footBits.push(text("风险预算")+" "+usd(budget.risk)+" USDT");
+				else if(budget?.reason) footBits.push(label(budget.reason));
+				if(budget?.ok && choice?.reasonCode==="budget") footBits.push(text("初始预算已通过"));
+				if(policy && Number.isFinite(x.groupUsed)){
+					footBits.push(text(labels.groupLoss)+" "+usd(policy.groupLoss-x.groupUsed)+" / "+usd(policy.groupLoss)+" USDT");
+				}
+				if(x.correlationMissing) footBits.push(label("group_data_missing"));
+				if(x.members?.length>1) footBits.push(text("同组标的")+" "+x.members.map(m=>m.symbol+" "+label(m.side)).join(", "));
+				if(footBits.length){
+					item.append(part("div","ph-cand-foot",footBits.join(" · ")));
+				}
+				list.append(item);
+			}
+			candSec.append(list);
+			mainGrid.append(candSec);
+		}
+
+		const sideCol=node("div"); sideCol.className="ph-side-col";
+		const addEntityCard=(title,items)=>{
+			if(!items.length) return;
+			const sec=node("section"); sec.className="ph-card";
+			sec.append(part("h4","",text(title)));
+			const ul=node("div"); ul.className="ph-entity-list";
+			for(const it of items){
+				const row=node("div"); row.className="ph-entity-row";
+				const top=node("div"); top.className="ph-entity-top";
+				const titleSpan=part("strong","",it.title);
+				top.append(titleSpan);
+				if(it.tags?.length){
+					const tagBox=node("div"); tagBox.className="ph-entity-tags";
+					for(const tg of it.tags) tagBox.append(badge(tg.cls,tg.text,tg.raw));
+					top.append(tagBox);
+				}
+				row.append(top);
+				if(it.meta) row.append(part("div","ph-entity-meta",it.meta));
+				ul.append(row);
+			}
+			sec.append(ul);
+			sideCol.append(sec);
+		};
+
+		addEntityCard("持仓与保护",holdings.map(p=>{
+			const rev=p.manageable ? plan?.reviews?.find(r=>r.positionUid===p.uid)?.action : null;
+			return {
+				title:p.symbol,
+				tags:[
+					{cls:p.side==="long"?"is-ok":"is-danger",text:label(p.side)},
+					{cls:"is-muted",text:label(p.owner)},
+					{cls:p.manageable?"is-cyan":"is-muted",text:p.manageable?label(rev||"hold"):text("只读")},
+					{cls:p.protected?"is-ok":"is-warn",text:p.protected?text("止损已核验")+" "+num(p.stop,4):text("持仓保护待核验")},
+				],
+				meta:[text("数量")+" "+num(p.quantity,4),text("入场价")+" "+num(p.entry,4),text("标记价")+" "+num(p.mark,4)].join(" · ")
+			};
 		}));
-		if(c.source!=="review")section("候选与预算",(c.candidates||[]).map(x=>{
-			const choice=plan?.choices?.find(r=>r.candidateId===x.id);
-			const budget=x.budget;
-			return [[x.quote.symbol,label(x.quote.side)].join(" "),[
-				choice?label(choice.action):text("未裁决"),choice?.reasonCode && label(choice.reasonCode),
-				budget?.ok && choice?.reasonCode==="budget" && text("初始预算已通过"),
-				choice?.action==="select" && (choice.execution==="gtx"?"GTX "+num(x.makerPrice):"IOC "+num(x.quote.entry)),
-				x.correlationMissing && label("group_data_missing"),
-				policy && Number.isFinite(x.groupUsed) && text(labels.groupLoss)+" "+num(policy.groupLoss,4)+" − "+num(x.groupUsed,4)+" = "+num(policy.groupLoss-x.groupUsed,4),
-				x.members?.length>1 && text("同组标的")+" "+x.members.map(m=>m.symbol+" "+label(m.side)).join(", "),
-				budget?.ok ? text("风险预算")+" "+num(budget.risk)+" USDT" : budget?.reason && label(budget.reason),
-			].filter(Boolean).join(" · ")];
+
+		addEntityCard("挂单与预留",orders.map(o=>{
+			const ordAct=plan?.orderReviews?.find(r=>r.orderId===o.id)?.action;
+			const tags=[
+				{cls:o.side==="long"?"is-ok":"is-danger",text:label(o.side)},
+				{cls:"is-muted",text:label(o.owner)},
+				{cls:"is-cyan",text:label(o.status),raw:o.status},
+			];
+			if(ordAct) tags.push({cls:"is-warn",text:label(ordAct),raw:ordAct});
+			return {
+				title:o.symbol,
+				tags,
+				meta:[o.limit && text("挂单价")+" "+num(o.limit,4),text("剩余数量")+" "+num(o.remaining,4),o.expires && at(o.expires)].filter(Boolean).join(" · ")
+			};
 		}));
-		if(c.source!=="review")section("候选排除原因",(c.excluded||[]).filter(x=>Object.hasOwn(codes,x.reason)).map(x=>[x.symbol,label(x.reason)]));
-		section("持仓与保护",(c.holdings||[]).map(p=>[
-			[p.symbol,label(p.side),label(p.owner)].join(" · "),
-			[p.manageable?label(plan?.reviews?.find(r=>r.positionUid===p.uid)?.action):text("只读"),
-				text("数量")+" "+num(p.quantity),text("入场价")+" "+num(p.entry),text("标记价")+" "+num(p.mark),
-				p.protected?text("止损已核验")+" "+num(p.stop):text("持仓保护待核验")].join(" · ")]));
-		section("挂单与预留",(c.orders||[]).map(o=>[
-			[o.symbol,label(o.side),label(o.owner)].join(" · "),
-			[label(o.status),o.limit && num(o.limit),text("剩余数量")+" "+num(o.remaining),o.expires && at(o.expires),
-				label(plan?.orderReviews?.find(r=>r.orderId===o.id)?.action)].filter(x=>x && x!=="—").join(" · ")]));
-		section("执行与回执",(c.actions||[]).filter(a=>!["wait","reject","hold","keep"].includes(a.action)).map(a=>{
+
+		addEntityCard("执行与回执",execActions.map(act=>{
 			let r={};
-			try { r=(typeof a.receipt==="string"?JSON.parse(a.receipt):a.receipt)||{}; } catch {}
-			return [label(a.action)+" · "+label(a.status),[
-				r.execution?.toUpperCase(),r.limit && text("挂单价")+" "+num(r.limit),r.requested && text("委托量")+" "+num(r.requested),
-				r.quantity!=null && text("成交量")+" "+num(r.quantity),r.price && text("成交价")+" "+num(r.price),
-				r.stopPrice && text("止损价")+" "+num(r.stopPrice),r.fee!=null && text("手续费")+" "+num(r.fee),
-				r.expires && at(Date.parse(r.expires)),r.orderId && "#"+r.orderId,r.reasonCode && label(r.reasonCode),
-			].filter(Boolean).join(" · ")||label(a.status)];
+			try { r=(typeof act.receipt==="string"?JSON.parse(act.receipt):act.receipt)||{}; } catch {}
+			const tags=[
+				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed","uncertain"].includes(act.status)?"is-danger":"is-cyan",text:label(act.status),raw:act.status},
+			];
+			if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
+			if(r.reasonCode) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
+			const meta=[
+				r.limit && text("挂单价")+" "+num(r.limit,4),
+				r.requested && text("委托量")+" "+num(r.requested,4),
+				r.quantity!=null && text("成交量")+" "+num(r.quantity,4),
+				r.price && text("成交价")+" "+num(r.price,4),
+				r.stopPrice && text("止损价")+" "+num(r.stopPrice,4),
+				r.fee!=null && text("手续费")+" "+usd(r.fee)+" USDT",
+				r.expires && at(Date.parse(r.expires)),
+				r.orderId && "#"+r.orderId,
+			].filter(Boolean).join(" · ");
+			return { title:label(act.action), tags, meta };
 		}));
+
+		if(!hasSide && candidates.length){
+			const emptyCard=node("section"); emptyCard.className="ph-card ph-empty-side";
+			emptyCard.append(part("p","",text("本轮无持仓、挂单或执行回执")));
+			sideCol.append(emptyCard);
+		}
+		if(sideCol.childElementCount) mainGrid.append(sideCol);
+		if(mainGrid.childElementCount) wrap.append(mainGrid);
+
+		/* 3. Collapsible Secondary Details: Risk Budget, Risk Breakdown & Exclusions */
+		const hasRisk=!!(policy && c.source!=="review");
+		const riskItems=hasRisk ? [...holdings,...orders] : [];
+		const excluded=c.source!=="review" ? (c.excluded||[]).filter(x=>x.reason) : [];
+		if(hasRisk || excluded.length){
+			const more=node("details"); more.className="ph-more-details";
+			const summaryBits=[text("风控预算与排除明细")];
+			if(hasRisk){
+				summaryBits.push(window.QuantI18n.t("账户风险剩余 {left} / {limit} USDT",{left:usd(policy.accountLoss-t.risk),limit:usd(policy.accountLoss)}));
+			}
+			if(excluded.length){
+				summaryBits.push(window.QuantI18n.t("排除 {n} 个标的",{n:excluded.length}));
+			}
+			more.append(part("summary","",summaryBits.join(" · ")));
+
+			const subGrid=node("div"); subGrid.className="ph-sub-grid";
+			if(hasRisk){
+				const scale=a.warn || plan?.stance==="defensive"?0.5:1;
+				const riskRows=[
+					[labels.accountLoss,policy.accountLoss,t.risk],
+					[labels.aiLoss,policy.aiLoss,t.aiRisk],
+					[labels.strategyLoss,policy.strategyLoss,t.strategyRisk],
+					[labels.dailyLoss,policy.dailyLoss,(a.dailyLoss||0)+(t.risk||0)],
+				];
+				const budSec=node("section"); budSec.className="ph-card";
+				budSec.append(part("h4","",text("本轮风险预算 · 上限 / 已用 / 剩余（USDT）")));
+				const tbl=node("div"); tbl.className="ph-budget-table";
+				const hdr=node("div"); hdr.className="ph-budget-row is-head";
+				hdr.append(part("span","",text("预算项")),part("span","",text("已用")),part("span","",text("上限")),part("span","",text("剩余")));
+				tbl.append(hdr);
+				for(const [k,cap,used] of riskRows){
+					const r=node("div"); r.className="ph-budget-row";
+					r.append(part("span","",text(k)),part("strong","",usd(used)),part("span","",usd(cap)),part("strong","is-cyan",usd(cap-used)));
+					tbl.append(r);
+				}
+				const targetRow=node("div"); targetRow.className="ph-budget-foot";
+				targetRow.append(part("span","",text("本轮单笔目标")),part("strong","",usd(Math.min(a.equity*policy.riskPercent/100,policy.tradeLoss)*scale)+" USDT"));
+				budSec.append(tbl,targetRow);
+				subGrid.append(budSec);
+
+				if(riskItems.length){
+					const occSec=node("section"); occSec.className="ph-card";
+					occSec.append(part("h4","",text("风险占用明细")));
+					for(const x of riskItems){
+						const r=node("div"); r.className="ph-line";
+						r.append(
+							part("span","",[x.symbol,label(x.side),label(x.owner),x.status && label(x.status)].filter(Boolean).join(" · ")),
+							part("strong","",usd(x.risk)+" USDT")
+						);
+						occSec.append(r);
+					}
+					subGrid.append(occSec);
+				}
+			}
+
+			if(excluded.length){
+				const exSec=node("section"); exSec.className="ph-card ph-excluded-card";
+				exSec.append(part("h4","",text("候选排除原因")));
+				const chips=node("div"); chips.className="ph-chip-list";
+				for(const x of excluded){
+					chips.append(badge("is-muted",x.symbol+" · "+label(x.reason),x.reason));
+				}
+				exSec.append(chips);
+				subGrid.append(exSec);
+			}
+			more.append(subGrid);
+			wrap.append(more);
+		}
+
 		const raw=node("details"); raw.className="ph-raw";
 		raw.append(node("summary","原始审计数据"));
 		raw.addEventListener("toggle",()=>{if(raw.open && !raw.querySelector("pre")) raw.append(part("pre","",JSON.stringify(c,null,2)));});
-		box.append(grid,raw);
+		box.append(wrap,raw);
 	}
 	function render(cycles,focus) {
 		lastCycles = cycles;
