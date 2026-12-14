@@ -344,6 +344,28 @@ async function performDatabaseInitialization() {
     });
 
     await runMigration(client, chronologicalIndexesMigration);
+    // Bootstrap creates the covering indexes first. Keep any customized indexes intact.
+    await runMigration(client, {
+      id: "20261214_history_prefix_indexes",
+      description: "移除已由组合索引覆盖的历史查询前缀索引",
+      checksum: "history-prefix-indexes:v1",
+      up: async (db) => {
+        for (const [table, name, columns, replacement] of [
+          ["trading_signals","idx_signals_symbol","symbol","idx_signals_symbol_instant"],
+          ["market_signals","idx_market_signals_symbol","symbol","idx_market_signals_symbol_time"],
+          ["scanner_gate_events","idx_scanner_gate_events_symbol","symbol","idx_scanner_gate_events_symbol_created"],
+          ["scanner_gate_events","idx_scanner_gate_events_stage_action","stage,action","idx_scanner_gate_events_stage_action_created"],
+          ["scanner_gate_events","idx_scanner_gate_events_reason","reason_code","idx_scanner_gate_events_reason_created"],
+        ]) {
+          const indexes = (await db.execute({sql:"SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND name IN (?,?)",
+            args:[table,name,replacement]})).rows;
+          const definition = (index:string) => String(indexes.find(i=>i.name===index)?.sql??"").replace(/\s/g,"").toLowerCase();
+          if (definition(name) === `createindex${name}on${table}(${columns})` &&
+              definition(replacement).startsWith(`createindex${replacement}on${table}(${columns},`) &&
+              !definition(replacement).includes("where")) await db.execute("DROP INDEX IF EXISTS "+name);
+        }
+      },
+    });
 
     await runMigration(client, {
       id: "20260620_trade_action_arbitrations",

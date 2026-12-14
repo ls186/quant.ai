@@ -29,6 +29,7 @@ import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
 import { quantEnvironment } from "../quant/environment";
+import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
 import { getTradableBaseSymbols, shouldIncludeInScannerUniverse } from "../system/tradableUniverse";
 import { rankWhitelistSymbols, whitelistMetrics } from "../system/whitelistRanking";
@@ -918,7 +919,6 @@ async function getDashboardPrices(symbols: string[]): Promise<DashboardPricesPay
 	}
 }
 
-type AntiChaseSignal = { timestamp: number; reasons: string[] };
 type ReportAction = Record<string, unknown>;
 type UnknownRecord = Record<string, unknown>;
 type ReportDbRow = {
@@ -928,18 +928,6 @@ type ReportDbRow = {
 	account_value?: unknown;
 	actions_taken?: unknown;
 };
-type ReportDecisionRow = {
-	timestamp: string;
-	model: string;
-	strategy: string;
-	accountValue: number;
-	actions: ReportAction[];
-	actionErrors: number;
-	chaseRisk: boolean;
-	usage: { inputTokens: number; outputTokens: number; totalTokens: number };
-	forward?: { samples: number; returnPct: number };
-};
-
 function parseJsonObject(value: unknown): Record<string, any> {
 	try {
 		const parsed = JSON.parse(String(value || "{}"));
@@ -947,110 +935,6 @@ function parseJsonObject(value: unknown): Record<string, any> {
 	} catch {
 		return {};
 	}
-}
-
-function readActionToolName(action: any): string {
-	return String(action?.toolName || action?.tool || action?.name || action?.action || "");
-}
-
-function readActionSymbol(action: any): string {
-	return String(action?.input?.symbol || action?.args?.symbol || action?.symbol || "").toUpperCase();
-}
-
-function extractOpenActions(actions: any[]): Array<{ symbol: string; side: string }> {
-	const result: Array<{ symbol: string; side: string }> = [];
-	const seen = new Set<string>();
-	for (const action of actions) {
-		const tool = readActionToolName(action);
-		if (!["openPosition", "open_position", "scannerSignalDirectOpen"].includes(tool)) continue;
-		const symbol = readActionSymbol(action).replace("-USDT", "_USDT");
-		const side = String(action?.input?.side || action?.args?.side || action?.side || "").toLowerCase();
-		if (!symbol) continue;
-		const key = `${symbol}|${side}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		result.push({ symbol, side });
-	}
-	return result;
-}
-
-function extractOpenActionSymbols(actions: any[]): string[] {
-	return extractOpenActions(actions).map((item) => item.symbol);
-}
-
-function extractActionUsage(actions: any[]): { inputTokens: number; outputTokens: number; totalTokens: number } {
-	const total = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-	for (const action of actions) {
-		const usage = action?.output?.usage || action?.usage || {};
-		const inputTokens = Number(usage.inputTokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0);
-		const outputTokens = Number(usage.outputTokens ?? usage.completionTokens ?? usage.completion_tokens ?? 0);
-		const totalTokens = Number(usage.totalTokens ?? usage.total_tokens ?? (inputTokens + outputTokens));
-		total.inputTokens += Number.isFinite(inputTokens) ? inputTokens : 0;
-		total.outputTokens += Number.isFinite(outputTokens) ? outputTokens : 0;
-		total.totalTokens += Number.isFinite(totalTokens) ? totalTokens : 0;
-	}
-	return total;
-}
-
-async function loadAntiChaseSignalIndex(fromTs: number, toTs: number): Promise<Map<string, AntiChaseSignal[]>> {
-	const index = new Map<string, AntiChaseSignal[]>();
-	if (!Number.isFinite(fromTs) || !Number.isFinite(toTs)) return index;
-	const result = await dbClient.execute({
-		sql: `SELECT symbol, timestamp, metadata FROM market_signals WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC`,
-		args: [fromTs, toTs],
-	});
-	for (const row of result.rows as any[]) {
-		const metadata = parseJsonObject(row.metadata);
-		const antiChase = metadata._antiChase as any;
-		const reasons = Array.isArray(antiChase?.reasons) ? antiChase.reasons.map((item: unknown) => String(item)) : [];
-		if (reasons.length === 0) continue;
-		const symbol = String(row.symbol || "").toUpperCase();
-		const items = index.get(symbol) || [];
-		items.push({ timestamp: Number(row.timestamp || 0), reasons });
-		index.set(symbol, items);
-	}
-	return index;
-}
-
-function findAntiChaseSignalReasons(index: Map<string, AntiChaseSignal[]>, symbol: string, timestamp: number): string[] {
-	const items = index.get(symbol.toUpperCase()) || [];
-	const matched = items.filter((item) => item.timestamp <= timestamp && timestamp - item.timestamp <= 60 * 60 * 1000);
-	return matched.at(-1)?.reasons || [];
-}
-
-async function calculateForwardActionReturn(action: { symbol: string; side: string }, timestamp: string, horizonBars: number): Promise<number | undefined> {
-	const base = action.symbol.replace("_USDT", "");
-	const result = await dbClient.execute({
-		sql: `SELECT price FROM trading_signals WHERE symbol IN (?, ?) AND julianday(timestamp) >= julianday(?) ORDER BY julianday(timestamp) ASC, id ASC LIMIT ?`,
-		args: [base, action.symbol, timestamp, Math.max(2, horizonBars + 1)],
-	});
-	if (result.rows.length < 2) return undefined;
-	const entry = Number((result.rows[0] as any).price || 0);
-	const exit = Number((result.rows[result.rows.length - 1] as any).price || 0);
-	if (!Number.isFinite(entry) || !Number.isFinite(exit) || entry <= 0 || exit <= 0) return undefined;
-	const direction = action.side === "short" ? -1 : 1;
-	return ((exit - entry) / entry) * 100 * direction;
-}
-
-async function calculateForwardActionsReturn(actions: any[], timestamp: string, horizonBars: number): Promise<{ samples: number; returnPct: number }> {
-	const returns: number[] = [];
-	for (const action of extractOpenActions(actions)) {
-		const value = await calculateForwardActionReturn(action, timestamp, horizonBars);
-		if (value !== undefined) returns.push(value);
-	}
-	return {
-		samples: returns.length,
-		returnPct: returns.length > 0 ? returns.reduce((sum, value) => sum + value, 0) / returns.length : 0,
-	};
-}
-
-function parseDecisionMeta(row: ReportDbRow): { model?: string; strategy?: string } {
-	const analysis = parseJsonObject(row.market_analysis);
-	const meta = analysis.__meta && typeof analysis.__meta === "object" ? analysis.__meta : {};
-	return {
-		model: typeof meta.model === "string" && meta.model.trim() ? meta.model.trim() : undefined,
-		strategy: typeof meta.strategy === "string" && meta.strategy.trim() ? meta.strategy.trim() : undefined,
-	};
 }
 
 function parseActionsTaken(row: ReportDbRow): ReportAction[] {
@@ -1331,49 +1215,6 @@ function extractDecisionSignalContext(row: ReportDbRow): Record<string, unknown>
 		filters,
 		triggers,
 	};
-}
-
-async function loadReportDecisionRows(limit: number, horizonBars?: number): Promise<ReportDecisionRow[]> {
-	const result = await dbClient.execute({
-		// 中文注释：先取最近 N 条，再恢复时间升序，避免 LIMIT 命中最早历史数据。
-		sql: `SELECT id, timestamp, market_analysis, decision, account_value, actions_taken
-		      FROM (
-		        SELECT id, timestamp, market_analysis, decision, account_value, actions_taken
-		        FROM agent_decisions
-		        ORDER BY julianday(timestamp) DESC, id DESC
-		        LIMIT ?
-		      )
-		      ORDER BY julianday(timestamp) ASC, id ASC`,
-		args: [limit],
-	});
-	const rawRows = result.rows as ReportDbRow[];
-	const decisionTimes = rawRows.map((row) => Date.parse(String(row.timestamp || ""))).filter(Number.isFinite);
-	const signalIndex = decisionTimes.length > 0
-		? await loadAntiChaseSignalIndex(Math.min(...decisionTimes) - 60 * 60 * 1000, Math.max(...decisionTimes) + 5 * 60 * 1000)
-		: new Map<string, AntiChaseSignal[]>();
-	const rows: ReportDecisionRow[] = [];
-	for (const row of rawRows) {
-		const meta = parseDecisionMeta(row);
-		const accountValue = Number(row.account_value || 0);
-		// 中文注释：没有模型/策略元数据或账户值为 0 的记录多来自监控器/扫描器审计，不能参与账户表现归因。
-		if (!meta.model || !meta.strategy || !Number.isFinite(accountValue) || accountValue <= 0) continue;
-		const actions = parseActionsTaken(row);
-		const timestamp = String(row.timestamp || "");
-		const timestampMs = Date.parse(timestamp);
-		const chaseReasons = extractOpenActionSymbols(actions).flatMap((symbol) => findAntiChaseSignalReasons(signalIndex, symbol, timestampMs));
-		rows.push({
-			timestamp,
-			model: meta.model,
-			strategy: meta.strategy,
-			accountValue,
-			actions,
-			actionErrors: actions.filter((a) => a?.isError).length,
-			chaseRisk: chaseReasons.length > 0,
-			usage: extractActionUsage(actions),
-			forward: horizonBars ? await calculateForwardActionsReturn(actions, timestamp, horizonBars) : undefined,
-		});
-	}
-	return rows;
 }
 
 export interface ApiRoutesOptions {
@@ -6140,16 +5981,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				: "";
 
 			const reader = options.decisionReadDb ?? dbClient;
-			const source = await decisionSource(reader, !isPublicLatestRead || requireDashboardAuth(c).ok);
+			const source = await decisionSource(reader, !isPublicLatestRead || requireDashboardAuth(c).ok,
+				q ? undefined : {size:pageSize, offset, start:start ? range.start : undefined, end:end ? range.end : undefined});
 			args.unshift(...source.args);
 			const result = await reader.execute({
 				sql: `SELECT * FROM ${source.sql} ${whereSql}
               ORDER BY julianday(timestamp) DESC, id DESC
               LIMIT ? OFFSET ?`,
-				args: [...args, pageSize, offset],
+				args: [...args, pageSize, source.count ? 0 : offset],
 			});
 
-			const countRes = await reader.execute({
+			const countRes = await reader.execute(source.count ?? {
 				sql: `SELECT COUNT(*) AS total FROM ${source.sql} ${whereSql}`,
 				args,
 			});
@@ -6394,112 +6236,23 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
-	app.get("/api/reports/model-performance", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-
-			const limit = Math.max(20, Math.min(1000, Number.parseInt(c.req.query("limit") || "300")));
-			const horizonBars = Math.max(1, Math.min(96, Number.parseInt(c.req.query("horizonBars") || "12")));
-			const rows = await loadReportDecisionRows(limit, horizonBars);
-			const groups = new Map<string, { model: string; decisions: number; samples: number; wins: number; losses: number; chaseRiskCount: number; actionErrors: number; accountDelta: number; inputTokens: number; outputTokens: number; totalTokens: number; forwardSamples: number; forwardReturnPct: number; strategySet: Set<string> }>();
-			for (let i = 0; i < rows.length; i++) {
-				const row = rows[i];
-				const item = groups.get(row.model) || { model: row.model, decisions: 0, samples: 0, wins: 0, losses: 0, chaseRiskCount: 0, actionErrors: 0, accountDelta: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, forwardSamples: 0, forwardReturnPct: 0, strategySet: new Set<string>() };
-				item.decisions += 1;
-				item.actionErrors += row.actionErrors;
-				item.inputTokens += row.usage.inputTokens;
-				item.outputTokens += row.usage.outputTokens;
-				item.totalTokens += row.usage.totalTokens;
-				item.forwardSamples += row.forward?.samples || 0;
-				item.forwardReturnPct += (row.forward?.returnPct || 0) * (row.forward?.samples || 0);
-				if (row.chaseRisk) item.chaseRiskCount += 1;
-				item.strategySet.add(row.strategy);
-				const next = rows[i + 1];
-				if (next && next.model === row.model && Number.isFinite(row.accountValue) && Number.isFinite(next.accountValue)) {
-					const delta = next.accountValue - row.accountValue;
-					item.accountDelta += delta;
-					item.samples += 1;
-					if (delta > 0) item.wins += 1;
-					if (delta < 0) item.losses += 1;
-				}
-				groups.set(row.model, item);
+	// Keep both historical URLs, but the dashboard only needs one request.
+	for (const path of ["/api/reports/model-performance","/api/reports/strategy-performance"]) {
+		app.get(path, async (c) => {
+			try {
+				const bearer = c.req.header("Authorization") || "";
+				const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
+				const auth = verifyToken(token, process.env.CLOSE_POSITION_PASSWORD || "");
+				if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
+				const limit = Math.max(20, Math.min(1000, Number.parseInt(c.req.query("limit") || "300") || 300));
+				const horizon = Math.max(1, Math.min(96, Number.parseInt(c.req.query("horizonBars") || "12") || 12));
+				c.header("Cache-Control","no-store");
+				return c.json(await decisionPerformance(options.decisionReadDb ?? dbClient,limit,horizon));
+			} catch (error: any) {
+				return c.json({ success:false,message:error.message },500);
 			}
-			const models = Array.from(groups.values()).map((item) => ({
-				model: item.model,
-				decisions: item.decisions,
-				samples: item.samples,
-				wins: item.wins,
-				losses: item.losses,
-				winRate: item.samples > 0 ? item.wins / item.samples : 0,
-				avgDelta: item.samples > 0 ? item.accountDelta / item.samples : 0,
-				chaseRiskCount: item.chaseRiskCount,
-				chaseRiskRate: item.decisions > 0 ? item.chaseRiskCount / item.decisions : 0,
-				inputTokens: item.inputTokens,
-				outputTokens: item.outputTokens,
-				totalTokens: item.totalTokens,
-				forwardSamples: item.forwardSamples,
-				avgForwardReturnPct: item.forwardSamples > 0 ? item.forwardReturnPct / item.forwardSamples : 0,
-				actionErrors: item.actionErrors,
-				accountDelta: item.accountDelta,
-				strategies: Array.from(item.strategySet),
-			})).sort((a, b) => b.accountDelta - a.accountDelta);
-			return c.json({ success: true, models, total: rows.length, horizonBars });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.get("/api/reports/strategy-performance", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-
-			const limit = Math.max(20, Math.min(1000, Number.parseInt(c.req.query("limit") || "300")));
-			const rows = await loadReportDecisionRows(limit);
-			const groups = new Map<string, { strategy: string; decisions: number; samples: number; wins: number; losses: number; chaseRiskCount: number; actionErrors: number; accountDelta: number; modelSet: Set<string> }>();
-			for (let i = 0; i < rows.length; i++) {
-				const row = rows[i];
-				const item = groups.get(row.strategy) || { strategy: row.strategy, decisions: 0, samples: 0, wins: 0, losses: 0, chaseRiskCount: 0, actionErrors: 0, accountDelta: 0, modelSet: new Set<string>() };
-				item.decisions += 1;
-				item.actionErrors += row.actionErrors;
-				if (row.chaseRisk) item.chaseRiskCount += 1;
-				item.modelSet.add(row.model);
-				const next = rows[i + 1];
-				if (next && next.strategy === row.strategy && Number.isFinite(row.accountValue) && Number.isFinite(next.accountValue)) {
-					const delta = next.accountValue - row.accountValue;
-					item.accountDelta += delta;
-					item.samples += 1;
-					if (delta > 0) item.wins += 1;
-					if (delta < 0) item.losses += 1;
-				}
-				groups.set(row.strategy, item);
-			}
-			const strategies = Array.from(groups.values()).map((item) => ({
-				strategy: item.strategy,
-				decisions: item.decisions,
-				samples: item.samples,
-				wins: item.wins,
-				losses: item.losses,
-				winRate: item.samples > 0 ? item.wins / item.samples : 0,
-				avgDelta: item.samples > 0 ? item.accountDelta / item.samples : 0,
-				chaseRiskCount: item.chaseRiskCount,
-				chaseRiskRate: item.decisions > 0 ? item.chaseRiskCount / item.decisions : 0,
-				actionErrors: item.actionErrors,
-				accountDelta: item.accountDelta,
-				models: Array.from(item.modelSet),
-			})).sort((a, b) => b.accountDelta - a.accountDelta);
-			return c.json({ success: true, strategies, total: rows.length });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
+		});
+	}
 
 	/**
 	 * 获取当前预警任务列表（价格预警/指标任务/持仓突破）

@@ -3064,8 +3064,6 @@ window.QuantModuleEnglish = Object.freeze({
     "动态仓位@：@": "Dynamic position @: @",
     "暂无策略表现数据": "Strategy performance loading failed",
     "策略表现加载失败": "Strategy performance loading failed",
-    "可比较模型 @ 个；当前最佳 @（账户变化 @），最低 @（@）": "Comparable models @; current best @ (account change @), lowest @ (@)",
-    "当前仅记录 1 个模型：@": "Only 1 model recorded: @",
     "暂无模型表现数据": "No model performance data",
     "模型表现加载失败": "Model performance loading failed",
     "获取 Telegram Chat ID...": "Getting Telegram Chat ID...",

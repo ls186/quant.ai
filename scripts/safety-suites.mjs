@@ -19,6 +19,7 @@ export const safetySuites = {
     'aiPortfolioRuntime.test.ts',
     'portfolioBridge.test.ts',
     'portfolioThresholdStudy.test.ts',
+    'decisionHistory.test.ts',
     'aiPortfolioExecution.test.ts',
     'aiPortfolioAdapter.test.ts',
     'aiPortfolioEvaluation.test.ts',

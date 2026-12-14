@@ -288,6 +288,18 @@ try {
 	const response = await app.request("/portfolio", { headers });
 	const data = (await response.json()) as any;
 	assert.equal(data.cycles.length, 3);
+	let historyQueries = 0;
+	const counted = new Proxy(db, {get(target, key) {
+		if (key === "execute") return (...args:Parameters<typeof db.execute>) => {
+			historyQueries++;
+			return target.execute(...args);
+		};
+		return Reflect.get(target, key);
+	}});
+	const pageRows = await history(counted, snapshot.environment, 20);
+	assert.equal(pageRows.length,3);
+	assert.equal(historyQueries,3);
+	assert(pageRows.every(row=>row.actions.every(a=>a.cycle_id===row.id)));
 	assert.equal(data.policy.mode, "shadow");
 	const triggered = await capture(eventInput.options.cycle, scan);
 	assert.deepEqual(triggered.signalBatch, scan);

@@ -27,6 +27,12 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (url.pathname === '/api/reports/model-performance') {
+            const stats={decisions:7,samples:2,winRate:0.5,netPnl:-0.0345,avgNetPnl:-0.01725,chaseRiskCount:0,chaseRiskRate:0,actionErrors:0};
+            return route.fulfill({json:{success:true,basis:'closed_position_net_pnl',
+                models:[{...stats,model:'fixture',strategies:['portfolio']}],
+                strategies:[{...stats,strategy:'portfolio',models:['fixture'],samples:0}]}});
+        }
         if (url.pathname === '/api/logs') {
             const member=request.headers().authorization==='Bearer mock-session';
             const portfolio={id:'b'.repeat(64),source:'scanner',triggerSymbols:'SOL / ETH',mode:'execute',
@@ -159,11 +165,17 @@ try {
     assert.equal(await text('#overview-title'), '交易总览');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), 'mock-session');
     await page.evaluate(()=>window.monitor.loadLogsData());
+    await page.evaluate(()=>window.monitor.loadDecisionPerformanceReport());
+    assert.equal((await text('#report-model-body td:nth-child(4)')).trim(),'-0.0345');
+    assert.equal((await text('#report-strategy-body td:nth-child(4)')).trim(),'—');
     assert.match(await text('#decision-content'),/组合决策/);
     assert.match(await text('#decision-content'),/0.00687704/);
     assert.doesNotMatch(await text('#decision-meta-simple'),/#0/);
     await account.selectOption('en-US');
     assert.match(await text('#decision-content'),/Portfolio decision/);
+    assert.match(await text('#report-model-body'),/7 \/ 2/);
+    assert.match(await text('#report-model-body'),/-0.0345/);
+    assert.match(await text('#report-model-body'),/portfolio/);
     await page.click('#account-menu-button');
     await page.evaluate(() => window.monitor.loadPositionsData());
     assert.equal(await text('#positions-body [data-close-position]'), 'Close');

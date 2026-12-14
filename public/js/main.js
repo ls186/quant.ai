@@ -8097,8 +8097,7 @@ class TradingMonitor {
             if (filterBody) filterBody.innerHTML = filters.length ? filters.map(item => `
                 <tr><td>${this.escapeHtml(item.filter)}</td><td>${item.count}</td></tr>
             `).join('') : '<tr><td colspan="2" style="text-align:center;">本周期暂无Scanner信号</td></tr>';
-            await this.loadStrategyPerformanceReport();
-            await this.loadModelPerformanceReport();
+            await this.loadDecisionPerformanceReport();
         } catch (e) {
             this.showToast('NETWORK ERROR', '报告生成失败', 'error');
         }
@@ -10088,72 +10087,44 @@ class TradingMonitor {
         }
     }
 
-    async loadStrategyPerformanceReport() {
+    async loadDecisionPerformanceReport() {
         const token = sessionStorage.getItem('auth_token');
         if (!token) return;
-        const tbody = document.getElementById('report-strategy-body');
-        try {
-            const res = await fetch('/api/reports/strategy-performance', { headers: { 'Authorization': `Bearer ${token}` } });
-            if (this.handleAuthFailureResponse(res)) return;
-            const data = await res.json();
-            if (!data.success) return;
-            const rows = data.strategies || [];
-            if (tbody) tbody.innerHTML = rows.length ? rows.map((item) => `
-                <tr>
-                    <td>${this.escapeHtml(item.strategy)}</td>
-                    <td>${item.decisions}</td>
-                    <td>${(Number(item.winRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${Number(item.accountDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgDelta || 0).toFixed(2)}</td>
-                    <td>${item.chaseRiskCount || 0} / ${(Number(item.chaseRiskRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${item.actionErrors}</td>
-                    <td>${this.escapeHtml((item.models || []).join(', '))}</td>
-                </tr>
-            `).join('') : '<tr><td colspan="8" style="text-align:center;">暂无策略表现数据</td></tr>';
-        } catch (e) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;">策略表现加载失败</td></tr>';
-        }
-    }
-
-    async loadModelPerformanceReport() {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) return;
-        const tbody = document.getElementById('report-model-body');
+        const tables = [
+            ['strategies', 'report-strategy-body', 8, '暂无策略表现数据', '策略表现加载失败'],
+            ['models', 'report-model-body', 10, '暂无模型表现数据', '模型表现加载失败']
+        ];
+        const render = (data) => {
+            for (const [group, id, cols, empty, error] of tables) {
+                const body = document.getElementById(id);
+                if (!body) continue;
+                const models = group === 'models';
+                const rows = data?.[group] || [];
+                body.innerHTML = rows.length ? rows.map(item => {
+                    const pnl = item.samples ? Number(item.netPnl).toFixed(4) : '—';
+                    const avg = item.samples ? Number(item.avgNetPnl).toFixed(4) : '—';
+                    const win = item.samples ? (100 * item.winRate).toFixed(1) + '%' : '—';
+                    const forward = item.forwardSamples ? Number(item.avgForwardReturnPct).toFixed(2) + '% (' + item.forwardSamples + ')' : '—';
+                    return `<tr>
+                        <td translate="no">${this.escapeHtml(models ? item.model : item.strategy)}</td>
+                        <td>${Number(item.decisions)} / ${Number(item.samples)}</td>
+                        <td>${win}</td><td>${pnl}</td><td>${avg}</td>
+                        ${models ? `<td>${forward}</td><td>${Number(item.totalTokens || 0).toLocaleString()}</td>` : ''}
+                        <td>${Number(item.chaseRiskCount)} / ${(100 * item.chaseRiskRate).toFixed(1)}%</td>
+                        <td>${Number(item.actionErrors)}</td>
+                        <td translate="no">${this.escapeHtml((models ? item.strategies : item.models).join(', '))}</td>
+                    </tr>`;
+                }).join('') : `<tr><td colspan="${cols}" style="text-align:center;">${data ? empty : error}</td></tr>`;
+                window.QuantI18n.apply(body);
+            }
+        };
         try {
             const res = await fetch('/api/reports/model-performance', { headers: { 'Authorization': `Bearer ${token}` } });
             if (this.handleAuthFailureResponse(res)) return;
             const data = await res.json();
-            if (!data.success) return;
-            const rows = data.models || [];
-            const summary = document.getElementById('report-model-summary');
-            if (summary) {
-                if (rows.length >= 2) {
-                    const best = rows[0];
-                    const worst = rows[rows.length - 1];
-                    summary.textContent = `可比较模型 ${rows.length} 个；当前最佳 ${best.model}（账户变化 ${Number(best.accountDelta || 0).toFixed(2)}），最低 ${worst.model}（${Number(worst.accountDelta || 0).toFixed(2)}）`;
-                } else if (rows.length === 1) {
-                    summary.textContent = `当前仅记录 1 个模型：${rows[0].model}`;
-                } else {
-                    summary.textContent = '暂无模型表现数据';
-                }
-            }
-            if (tbody) tbody.innerHTML = rows.length ? rows.map((item) => `
-                <tr>
-                    <td>${this.escapeHtml(item.model)}</td>
-                    <td>${item.decisions}</td>
-                    <td>${(Number(item.winRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${Number(item.accountDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgForwardReturnPct || 0).toFixed(2)}% (${item.forwardSamples || 0})</td>
-                    <td>${Number(item.totalTokens || 0).toLocaleString()}</td>
-                    <td>${item.chaseRiskCount || 0} / ${(Number(item.chaseRiskRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${item.actionErrors}</td>
-                    <td>${this.escapeHtml((item.strategies || []).join(', '))}</td>
-                </tr>
-            `).join('') : '<tr><td colspan="10" style="text-align:center;">暂无模型表现数据</td></tr>';
-        } catch (e) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;">模型表现加载失败</td></tr>';
-        }
+            if (token !== sessionStorage.getItem('auth_token')) return;
+            render(data.success && data.basis === 'closed_position_net_pnl' ? data : null);
+        } catch { render(null); }
     }
 
     async loadTelegramChatIdGuide() {

@@ -177,34 +177,40 @@ export async function history(db: Client, environment: string, limit = 20, cycle
 			args: cycleId ? [environment, cycleId, 1] : [environment, limit],
 		})
 	).rows;
-	return Promise.all(
-		rows.map(async (row) => {
-			const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
-			const actions = (
-				await db.execute({
-					sql: "SELECT * FROM ai_portfolio_actions WHERE cycle_id=? ORDER BY target",
-					args: [row.id],
-				})
-			).rows;
-			return {
-				id: row.id,
-				asOf: row.as_of,
-				signalBatch: s.signalBatch,
-				source: s.signalBatch ? "scanner" : /^\d+$/.test(s.cycle) ? "periodic" : "review",
-				status: row.status,
-				mode: row.mode,
-				model: row.model,
-				reason: row.reason,
-				usage: JSON.parse(String(row.usage)),
-				plan: JSON.parse(String(row.proposal)),
-				baseline: JSON.parse(String(row.baseline)),
-				account: s.account,
-				totals: s.totals,
-				blocks: s.blocks,
-				holdings: s.holdings,
-				candidates: s.candidates,
-				actions,
-			};
-		}),
-	);
+	if (!rows.length) return [];
+	const allActions = (await db.execute({
+		sql: `SELECT * FROM ai_portfolio_actions WHERE cycle_id IN (SELECT value FROM json_each(?))
+			ORDER BY cycle_id,target`,
+		args: [JSON.stringify(rows.map(row=>row.id))],
+	})).rows;
+	const grouped = new Map<string, typeof allActions>();
+	for (const action of allActions) {
+		const id = String(action.cycle_id);
+		const list = grouped.get(id) ?? [];
+		list.push(action);
+		grouped.set(id,list);
+	}
+	return rows.map(row => {
+		const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
+		const actions = grouped.get(String(row.id)) ?? [];
+		return {
+			id: row.id,
+			asOf: row.as_of,
+			signalBatch: s.signalBatch,
+			source: s.signalBatch ? "scanner" : /^\d+$/.test(s.cycle) ? "periodic" : "review",
+			status: row.status,
+			mode: row.mode,
+			model: row.model,
+			reason: row.reason,
+			usage: JSON.parse(String(row.usage)),
+			plan: JSON.parse(String(row.proposal)),
+			baseline: JSON.parse(String(row.baseline)),
+			account: s.account,
+			totals: s.totals,
+			blocks: s.blocks,
+			holdings: s.holdings,
+			candidates: s.candidates,
+			actions,
+		};
+	});
 }
