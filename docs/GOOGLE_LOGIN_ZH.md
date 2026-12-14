@@ -41,7 +41,7 @@ GOOGLE_OAUTH_REDIRECT_URI=https://quant.example.com/api/auth/google/callback
 
 - 未绑定时，使用管理密码登录后，页头显示 **绑定 Google**。绑定成功后，页头改为 **Google 已绑定**，且隐藏绑定按钮。
 - Google 登录成功、完成绑定和注销都使用约 4 秒自动消失的 Toast。手机上的仪表盘 Toast 显示在底部安全区。会话或授权失效时，登录框保留重试提示。
-- `node tests/system/authToastBrowser.test.mjs` 使用模拟授权，覆盖 390 px 和 1440 px 视口、绑定前后控件互斥、登录回调不重复提示、注销后的登录框和减少动态效果的系统设置。
+- 当前仓库通过 `npm run test:i18n` 检查模拟登录和语言切换。真实 OAuth 授权和绑定回调需单独验证。
 
 ## 常见问题
 

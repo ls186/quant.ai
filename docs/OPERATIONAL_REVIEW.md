@@ -31,16 +31,10 @@ npm run test:safety:core
 npm run test:safety
 ```
 
-策略工作台、策略回归与 Chromium 浏览器 CI 已接入，使用方法与边界见 [策略工作台与自动化回归](STRATEGY_WORKBENCH.md)。
-
-套件清单在 `scripts/safety-suites.mjs`。每个测试独立子进程，导入应用前先配置临时数据库与模拟凭证，禁止 HTTP 和原始 socket 联网，不继承交易凭证、生产数据库地址或项目 `.env`。单测试最多 120 秒，任一失败使套件非零退出。完整日志和 JSON 结果位于 `reports/core-safety/`。
-
-浏览器验收使用锁定的 Playwright 开发依赖（不增加生产依赖）：先运行 `npx playwright install chromium`，再运行 `npm run test:browser`。也可通过 `QA_PLAYWRIGHT_MODULE` 指定外置模块绝对路径，通过 `QA_BROWSER_CHANNEL=msedge` 使用已安装的 Edge。仅启动 loopback 页面，API 全部为模拟数据，截图位于 `reports/core-safety/browser/`。
+浏览器双语回归使用 `npm run test:i18n`，需要 Playwright 可用的 Chromium 或 Chrome。扫描器回放与参数应用的隔离测试使用 `npm run test:scanner-lab`。组合计划、桥接与执行回归列在 [安全套件清单](../scripts/safety-suites.mjs)。
 
 ## CI 与测试网
 
-`.github/workflows/core-safety.yml` 在 PR、main/dev push、手工触发及默认分支工作日 UTC 02:20 执行类型检查、构建、快速/核心安全、策略及浏览器回归；检查不设置 `continue-on-error`。快速层覆盖 Node 20.19/24，其余任务使用 Node 24。日志作为 artifact 保留 14 天，工作流仅有仓库读取权限，不读取交易 secrets。
+[当前工作流](../.github/workflows/core-safety.yml)使用 Node.js 20.19 和 22 构建，并分别运行仓位调整、4H 分批止盈、本金联动、审计保留与定仓、扫描发现排名及候选池六项测试。完整安全套件、浏览器测试和扫描回测专项需要另行执行。
 
-合并强制阻断还需仓库管理员在分支保护/Rulesets 中将该工作流的 fast 两个 matrix job 与 `Core trading safety regression` 设置为 Required status checks；工作流文件本身不能修改远端分支保护。
-
-真实交易所 smoke 与离线 CI 分开，按 `BINANCE_QUANT_SMOKE.md` 使用专用空测试网账户执行。本次接口与 UI 测试不需要真实下单，部署或真实交易验收仍遵守原有测试网流程。
+真实交易所冒烟测试与离线 CI 分开。仅在专用测试网账户按[测试网验收说明](BINANCE_QUANT_SMOKE.md)操作。检查组合 AI 未成交的步骤见[扫描器排查指南](MARKET_SCANNER_DESIGN.md#排查未成交)。

@@ -14,6 +14,16 @@
 
 在「配置 → 账户与风控底线」点击「设置 AI 持仓上限」。账户最大持仓数约束全局，组合挂单占用 AI 名额，AI 上限设为 0 会禁止 AI 新开仓。先用影子模式检查计划。执行模式下，可选的 GTX 挂单需要等待交易所回执，核对实际成交和保护状态时请区分计划、挂单和成交。正式盘执行还受服务端 `PORTFOLIO_ALLOW_LIVE_EXECUTION` 和界面确认约束。
 
+## 如何判断未成交发生在哪一步
+
+先按环境和时间范围筛选组合记录，区分周期、扫描和复评。独立统计每个来源的轮次、候选、选择、委托和成交，避免将一次等待及其后续复评当成两次入场机会。
+
+- 有扫描信号但无扫描决策时，按信号 ID 核对有效评级、桥接原因和调度结果。聚合通过和 LLM 准入是两道检查。
+- 有组合计划但全部为 `wait` 时，先查看预算是否通过，再看模型理由。`review_only` 表示本轮不允许开新仓，不能只根据 `event_risk` 推断存在市场事件。
+- 有开仓选择时，沿执行记录核对订单意图、交易所回执和实际成交数量。若有 GTX 挂单，还需确认是否仍在等待、部分成交、撤销或过期。
+
+[查看各阶段的实现与只读检查接口](MARKET_SCANNER_DESIGN.md#排查未成交)
+
 ## 复现一次扫描对照
 
 1. 进入「智能回测 → 扫描器回测」，读取当前参数。先不调整任何值运行一次，检查基线和回放的一致性。每次最多 3 个币种、72 小时，币种数乘以小时数不得超过 96。例如 3 个币种可以回看 32 小时。
@@ -29,6 +39,8 @@
 **Read the trigger and the mode separately.** A scheduled review can appear in hybrid mode. Hybrid mode also accepts scanner events through the existing bridge. Standalone scanner trading and the AI loop share the primary mode selector. The 15m and 4H engines own their positions and share account risk limits with portfolio AI.
 
 **Check capacity before execution.** Open the AI position limit shortcut under account risk settings. Pending portfolio orders reserve AI slots. A limit of zero blocks new AI entries. Start with shadow mode to review plans. For optional post-only GTX orders, check fills and protection independently of the plan. Live execution also requires the server gate `PORTFOLIO_ALLOW_LIVE_EXECUTION` and explicit confirmation.
+
+**Trace missing fills.** Separate scheduled, scanner and follow-up reviews. Check bridge rejection codes before counting model calls. A budget approval still permits the model to wait. A `review_only` snapshot can produce `event_risk` without a market event. For selected entries, trace the order intent, exchange receipt and filled quantity. Pending GTX orders may also expire or be cancelled.
 
 **Compare one change at a time.** Open the scanner tab in Intelligent Backtest and load the current settings. Run an unchanged baseline first. The limits are three symbols, 72 hours and 96 symbol-hours per run. Use captured snapshots for order book and open interest filters. Minute candles approximate the market and can lack those inputs. Check missing inputs and replay discrepancies before interpreting results.
 

@@ -160,8 +160,8 @@ node scripts/deploy-ecs.mjs logs --apply
 
 - 服务器真实验证：域名解析到 `YOUR_SERVER_IP`，HTTP 308，HTTPS 首页和 `/api/healthz` 200，`/.env` 404，证书信任链验证成功，伪造转发头不改变 Nginx 传递来源，流式代理关闭缓冲。
 - 现有业务构建身份仍为 `84eb2745c1170baad6b8269bd58d637dd4b397ae` / `sourceHash=8b60eaa90e74311c40acec83a3383f56efb56e127814171e5cb43dd0142079f5`，未发布本地其他任务修改。
-- `python tests/system/ecsDeployment.test.py`：隔离文件发布、删除、回滚、校验失败、健康失败、代理恢复和旧 PID 恢复测试。
-- `node --test tests/system/ecsDeploymentCli.test.mjs`：CLI 参数、文件范围和跨平台依赖指纹测试。
+- 历史 Python 测试（当前仓库未收录）：隔离文件发布、删除、回滚、校验失败、健康失败、代理恢复和旧 PID 恢复测试。
+- 历史 CLI 测试（当前仓库未收录）：CLI 参数、文件范围和跨平台依赖指纹测试。
 - 本机 13 项 Python + 3 项 Node 测试通过，服务器 13 项 Python 测试通过；`node scripts/deploy-ecs.mjs plan` 完成真实本机构建与远端哈希预检，未执行应用文件更新。
 - 同一 Python 文件测试也在服务器临时目录运行，不访问交易 API 或真实数据库。测试完成清理临时目录。
 

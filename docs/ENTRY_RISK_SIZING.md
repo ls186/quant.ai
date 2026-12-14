@@ -41,21 +41,4 @@ OKX 的普通挂单和算法挂单列表共用独立的只读限流，每两秒�
 
 ## 离线验证
 
-以下测试使用临时数据库及模拟交易所，不连接真实交易接口：
-
-```powershell
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/entryRiskSizing.test.ts
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/positionPoolOpen.test.ts --risk-sizing
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/positionPoolOpen.test.ts --risk-sizing --recovery
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/positionPoolOpen.test.ts --risk-sizing --sizing-race
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/positionPoolOpen.test.ts --risk-sizing --sizing-account-race
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/quantQueuedSubmission.test.ts
-node --import ./tests/system/helpers/offlineTrading.mjs --import tsx tests/system/quantSimulationExecution.test.ts --risk-sizing
-$env:QUANT_TEST_ALLOCATED_BUDGET = '1'
-$env:QUANT_TEST_IOC_ESTIMATE = '1'
-node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/quantLiveExecution.test.ts
-Remove-Item Env:QUANT_TEST_ALLOCATED_BUDGET, Env:QUANT_TEST_IOC_ESTIMATE
-node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/quantPendingOrders.test.ts
-```
-
-部署后仍需在测试网显式启用并观察实际定仓记录，再决定参数；本次开发未启用任何线上账户。
+运行 `npm run test:safety`，或按[套件清单](../scripts/safety-suites.mjs)查看独立测试。定仓计算见 [entryRiskSizing.test.ts](../tests/system/entryRiskSizing.test.ts)，组合预算与执行见 [aiPortfolioExecution.test.ts](../tests/system/aiPortfolioExecution.test.ts)。实际成交需要另外在测试网验证。
