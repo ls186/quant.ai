@@ -8474,14 +8474,17 @@ class TradingMonitor {
         const portfolio = mode === 'trading_loop' && ['execute', 'shadow'].includes(policy?.mode);
         const eventScan = portfolio && ['event', 'hybrid'].includes(policy.trigger);
         const task = safety?.runtimeLoad?.schedulers?.['portfolio-signal-scan'];
+        const sourceActive = master === true && safety?.tradingLoop?.tradingLoopScheduled &&
+            task?.stopped === false && safety?.scanner?.isRunning && safety.scanner.portfolioSource &&
+            safety.scannerBridge?.signalBridge?.portfolio && safety.scannerBridge.healthy;
         const banner = document.getElementById('portfolio-scan-state');
         if (banner) {
             banner.hidden = !eventScan;
             if (eventScan) {
                 const status = document.getElementById('portfolio-scan-badge');
-                const scheduled = master === true && safety?.tradingLoop?.tradingLoopScheduled && task?.stopped === false;
+                const scheduled = sourceActive;
                 status.dataset.tone = scheduled ? 'ok' : 'warn';
-                QuantI18n.bind(status, !safety ? '待确认' : scheduled ? '已调度 · 最近启动 {time}' : '组合扫描未调度',
+                QuantI18n.bind(status, !safety ? '待确认' : scheduled ? '桥接运行中 · 最近检查 {time}' : '组合扫描未调度',
                     { time: task?.lastStartedAt ? new Date(task.lastStartedAt).toLocaleTimeString() : '—' });
             }
         }
@@ -8489,7 +8492,7 @@ class TradingMonitor {
         if (scan && safety) {
             QuantI18n.bind(scan.previousElementSibling, eventScan ? '组合行情扫描' : '独立扫描交易');
             const scheduled = eventScan
-                ? master === true && safety.tradingLoop?.tradingLoopScheduled && task?.stopped === false
+                ? sourceActive
                 : safety.scanner?.isRunning;
             this.setOpsText('ops-scanner-status', scheduled ? '运行中' : '停止', scheduled ? 'ok' : 'warn');
         }

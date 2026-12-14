@@ -302,7 +302,7 @@ function initializeRiskCoordinator(manual = false) {
     intervalMs: 15 * 1000,
     task: async () => {
       const { getMarketScanner } = await import("../scanner/marketScanner");
-      if (getMarketScanner().getStats().isRunning) return;
+      if (getMarketScanner().ownsQuantScan()) return;
       const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
       const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
       let symbols: string[];
@@ -323,7 +323,7 @@ function initializeRiskCoordinator(manual = false) {
       }
       const markets = (symbols.length ? symbols : RISK_PARAMS.TRADING_SYMBOLS).map((symbol) => ({ symbol }));
       await runMultiQuant(markets, {
-        isCurrent: () => running && !getMarketScanner().getStats().isRunning,
+        isCurrent: () => running && !getMarketScanner().ownsQuantScan(),
         marketReadBudgetMs: 25_000,
       });
     },

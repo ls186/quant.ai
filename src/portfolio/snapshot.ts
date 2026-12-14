@@ -1,5 +1,5 @@
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
-import { signalLifetime, type SignalBatch } from "../scanner/portfolioSignals";
+import { signalLifetime, type SignalBatch, type BridgeEvidence } from "../scanner/portfolioSignals";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { quantCorrelation } from "../quant/correlation";
 import {
@@ -49,6 +49,7 @@ export type Market = {
 };
 export type SnapshotInput = {
 	signalBatch?: SignalBatch;
+	reviewSignals?: BridgeEvidence[];
 	environment: string;
 	epoch: string;
 	cycle: string;
@@ -206,12 +207,21 @@ export async function buildPortfolioSnapshot(
 		...f,
 		relative24h: btc ? f.return24h - btc.return24h : null,
 	}));
+	// Keep the full universe for breadth, coverage and exposure. Only a fresh
+	// bridge candidate may authorize an event entry, never an unrelated symbol.
+	const signals = raw.signalBatch?.signals ?? raw.reviewSignals;
 	const entries = [];
 	for (const m of markets) {
 		const f = facts.get(m.symbol);
 		if (!f || !allowed.includes(m.symbol)) continue;
 		const reject = (reason: string) =>
 			excluded.push({ symbol: m.symbol, reason });
+		const signal = signals?.find(e => e.symbol === m.symbol);
+		if (signals && !signal) continue;
+		if (signal?.readOnly && policy.mode === "execute") {
+			reject("signal_read_only");
+			continue;
+		}
 		if (book.some((p) => p.symbol === m.symbol)) {
 			reject("occupied");
 			continue;
@@ -220,11 +230,11 @@ export async function buildPortfolioSnapshot(
 			reject("spread");
 			continue;
 		}
-		if (f.return4h * f.return24h <= 0 || f.atr <= 0) {
+		if ((!signal && f.return4h * f.return24h <= 0) || f.atr <= 0) {
 			reject("trend_conflict");
 			continue;
 		}
-		const side: Side = f.return24h > 0 ? "long" : "short";
+		const side: Side = signal?.side ?? (f.return24h > 0 ? "long" : "short");
 		const long = side === "long";
 		const entry = long ? m.ask : m.bid;
 		const stop = alignOrderPrice(
@@ -264,7 +274,7 @@ export async function buildPortfolioSnapshot(
 			correlation.usedRisk,
 			"normal",
 		);
-		const score = (long ? 1 : -1) * (f.return24h - (btc?.return24h ?? 0));
+		const score = signal ? signal.score / 100 : (long ? 1 : -1) * (f.return24h - (btc?.return24h ?? 0));
 		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
 			0,
 			24,
@@ -273,6 +283,7 @@ export async function buildPortfolioSnapshot(
 		entries.push({
 			id,
 			quote: q,
+			...(signal ? {signalId: signal.signalId} : {}),
 			score,
 			range: [entry - band, entry + band],
 			profile: "medium_term" as const,
@@ -373,6 +384,7 @@ export async function buildPortfolioSnapshot(
 	});
 	const base = {
 		version: 1 as const,
+		...(raw.reviewSignals ? {reviewSignals: structuredClone(raw.reviewSignals)} : {}),
 		...(raw.signalBatch ? {signalBatch: structuredClone(raw.signalBatch)} : {}),
 		exitPermission: raw.exitPermission ? { ...raw.exitPermission } : null,
 		environment,

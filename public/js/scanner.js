@@ -1027,6 +1027,9 @@ class ScannerManager {
 			}
 
 			const stats = data.status;
+			const portfolioSource = stats.portfolioSource === true;
+			const title = document.getElementById('scanner-title');
+			if (title) window.QuantI18n.bind(title, portfolioSource ? '组合行情扫描' : '独立扫描交易');
 
 			// 更新状态指示器
 			const statusText = document.getElementById('scanner-status-text');
@@ -1059,7 +1062,11 @@ class ScannerManager {
 			const startBtn = document.getElementById('scanner-start-btn');
 			const stopBtn = document.getElementById('scanner-stop-btn');
 
-			if (stats.isRunning) {
+			if (portfolioSource) {
+				// Mode changes use the existing confirmation control. Pipeline toggles keep both quant engines alive.
+				if (startBtn) startBtn.disabled = true;
+				if (stopBtn) stopBtn.disabled = true;
+			} else if (stats.isRunning) {
 				if (startBtn) {
 					startBtn.style.borderColor = '#888';
 					startBtn.style.color = '#888';

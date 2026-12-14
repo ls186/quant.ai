@@ -1667,6 +1667,7 @@ type DecisionTriggerInfo = {
 };
 
 type TradingDecisionOptions = {
+  reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
   dispatchSource?: DispatchSource;
   focusSymbols?: string[];
   strategyOverride?: string;
@@ -2876,7 +2877,7 @@ export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: 
         if(!review&&policy.trigger==="event")return {started:false,completed:false,reasonCode:"periodic_disabled",message:"仅响应扫描事件"};
         const cycle=String(Math.floor(Date.now()/interval));
         const focusSymbols=opts?.focusSymbols??(opts?.triggerInfo?[opts.triggerInfo.symbol]:[]);
-        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols};
+        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols,reviewSignals:opts?.reviewSignals};
         return await dispatchDecision(options,review?"alert":"periodic",async()=>{
           const {runPortfolio}=await import("../portfolio/runtime");
           return runPortfolio(dbClient,options);
@@ -3215,36 +3216,20 @@ export async function startTradingLoop(options?: {
     },
   });
   tradingLoopScheduler.start({ runImmediately: options?.runImmediately !== false, initialDelayMs: options?.initialDelayMs });
-  portfolioScanner = createSerialTaskScheduler({
-    // Start shortly after each candle closes. A fixed sleep after REST work drifts toward stale candles.
-    name: "portfolio-signal-scan", intervalMs: 60000, alignOffsetMs: 3000,
-    task: async () => {
-      const current = () => generation === tradingLifecycleGeneration;
-      if (!current() || !(await isTradingLoopsEnabled()) || await getOperationMode() !== "trading_loop") return;
-      const {policy,epoch}=await portfolioConfiguration(dbClient);
-      if (policy.mode==="legacy" || !policy.trigger || policy.trigger==="periodic") return;
-      const {loadDispatchConfig,portfolioScanReady}=await import("../services/decisionDispatch");
-      const config=await loadDispatchConfig(dbClient);
-      const dueSoon = () => {
-        const state=tradingLoopScheduler?.getStatus();
-        return policy.trigger==="hybrid" && (!state || state.running ||
-          // Leave at most two minutes of cooldown inside the three-minute periodic queue TTL.
-          Date.parse(state.nextRunAt || "")-Date.now()<Math.max(1,config.minIntervalMinutes-2)*60000);
-      };
-      const environment=quantEnvironment().id;
-      if(dueSoon() || !await portfolioScanReady(dbClient,environment,config))return;
-      const {scanPortfolioSignals}=await import("../scanner/portfolioSignals");
-      const signalBatch=await scanPortfolioSignals(createExchangeClient(),await getSymbols());
-      if(!signalBatch || !current() || dueSoon() || environment!==quantEnvironment().id ||
-        (await portfolioConfiguration(dbClient)).epoch!==epoch || await getOperationMode()!=="trading_loop")return;
-      const {dispatchDecision}=await import("./unifiedDecisionScheduler");
-      const options={dispatchKind:"portfolio",epoch,cycle:"event-"+signalBatch.closedAt,signalBatch};
-      if(!current())return;
-      await dispatchDecision(options,"scanner",async()=>{throw Error("dispatch_required");});
-    },
-    onError: () => logger.warn("组合行情扫描失败，等待下一轮"),
+  const {portfolioBridge} = await import("../scanner/portfolioBridge");
+  if (!isCurrent()) return;
+  const source = portfolioBridge(dbClient, () => generation === tradingLifecycleGeneration, minutes => {
+    const state = tradingLoopScheduler?.getStatus();
+    return !state || state.running ||
+      Date.parse(state.nextRunAt || "") - Date.now() < Math.max(1, minutes - 2) * 60000;
   });
-  portfolioScanner.start();
+  stopPortfolioBridge = source.stop;
+  portfolioScanner = createSerialTaskScheduler({
+    name: "portfolio-signal-scan", intervalMs: 15000,
+    task: source.sync,
+    onError: error => logger.warn({error}, "组合扫描桥接同步失败，等待下一轮"),
+  });
+  portfolioScanner.start({runImmediately:true});
   logger.info(`交易循环已调度，间隔: ${interval} 分钟`);
   await startSignalMonitor({ isCurrent });
 }
@@ -3344,8 +3329,8 @@ async function checkAndTriggerSignals() {
         const {dueReview}=await import("../portfolio/review");
         const {quantEnvironment}=await import("../quant/environment");
         const config=await loadDispatchConfig(dbClient);
-        const focusSymbols=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0);
-        if(focusSymbols.length)await runDecisionOnce({focusSymbols,dispatchSource:"alert"});
+        const due=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0);
+        if(due)await runDecisionOnce({...due,dispatchSource:"alert"});
         return;
       }
     }
@@ -3788,6 +3773,7 @@ async function checkAndTriggerSignals() {
 
 // 交易循环任务句柄
 let tradingLoopScheduler: SerialTaskScheduler | null = null;
+let stopPortfolioBridge: (() => void) | undefined;
 let portfolioScanner: SerialTaskScheduler | null = null;
 let tradingLifecycleGeneration = 0;
 
@@ -3809,6 +3795,8 @@ export function stopTradingLoop() {
   tradingLifecycleGeneration++;
   portfolioScanner?.stop();
   portfolioScanner=null;
+  stopPortfolioBridge?.();
+  stopPortfolioBridge = undefined;
   try {
     if (tradingLoopScheduler) {
       tradingLoopScheduler.stop();

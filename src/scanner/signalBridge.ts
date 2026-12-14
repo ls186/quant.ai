@@ -1,3 +1,4 @@
+import {scannerEvidence, skipped, type PortfolioSink} from "./portfolioSignals";
 import {captureNewsShadowEvidence, recordRuntimeNewsShadowAssessment} from "../services/newsInsightService";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import type { FrozenScannerBridgeInput } from "./research/executionChainTape";
@@ -194,6 +195,7 @@ function buildExecutablePaperMetadata(
 }
 
 let installed = false;
+let portfolioSink: PortfolioSink | undefined;
 let signalListener: ((signal: Signal) => void) | null = null;
 let highQualityListener: ((signal: Signal) => void) | null = null;
 let scalpQuantListener: ((signal: Signal) => void) | null = null;
@@ -956,6 +958,7 @@ export async function getScannerSignalAttribution(
 export function getScannerSignalBridgeStatus() {
 	return {
 		installed,
+		portfolio: !!portfolioSink,
 		signalListener:
 			!!signalListener &&
 			scannerEventBus.hasListener("scanner:signal", signalListener),
@@ -2062,6 +2065,13 @@ async function isRuntimeEnabled(
 	return (
 		value !== "false" && value !== "0" && value !== "no" && value !== "off"
 	);
+}
+
+// TRX and AVAX also end in X. Only override the legacy suffix heuristic
+// for positively identified perpetuals from the portfolio scanner.
+function portfolioEquitySignal(signal: Signal) {
+	return signal.metadata?.assetClass === "tokenized_equity_spot" ||
+		(signal.marketData?.assetClass !== "crypto_perp" && !!getTokenizedSignalSymbol(signal));
 }
 
 function getTokenizedSignalSymbol(signal: Signal): string | undefined {
@@ -3583,6 +3593,7 @@ function takeRankedDirectOpenCandidates(
 }
 
 export const __signalBridgeTesting = {
+	portfolioEquitySignal,
 	finishBridgeSignal,
 	forwardToDecision,
 	reserveScannerReviewSlot,
@@ -4398,6 +4409,7 @@ async function forwardToDecision(
 		targetProfile?: PositionCycleTargetProfile | null;
     side?: DirectSide;
 		rrReadOnly?: boolean;
+		portfolio?: {submit: PortfolioSink; original: Signal; effectiveGrade: string};
 	},
 	run: typeof runDecisionOnce = runDecisionOnce,
 ): Promise<DecisionForwardResult> {
@@ -4425,7 +4437,14 @@ async function forwardToDecision(
 			};
 		}
 	}
-	const outcome = await bridgeOrderContext.run({signalId: signal.signalId || "", symbol}, () => run({
+	// Portfolio batches may contain several signals. Never bind an entire batch to
+	// one legacy scanner order or carry that identity into the scheduler timer.
+	const destination = positionCycle?.portfolio;
+	const evidence = destination && scannerEvidence(destination.original, symbol, positionCycle?.side || "",
+		destination.effectiveGrade, signal.forwardEvaluation, !!positionCycle?.rrReadOnly, positionCycle?.targetProfile);
+	const outcome = destination
+		? evidence?.success ? await destination.submit(evidence.data) : skipped("portfolio_invalid_signal")
+		: await bridgeOrderContext.run({signalId: signal.signalId || "", symbol}, () => run({
 		focusSymbols: [symbol],
 		// 中文注释：扫描器触发的决策强制使用扫描驱动策略，避免沿用平衡/激进等周期策略导致反应变慢。
 		strategyOverride: "scanner-driven",
@@ -4491,7 +4510,7 @@ async function forwardScalpQuantToLlm(params: {
 	return { forwardResult, llmOutcome };
 }
 
-async function handleHighQualitySignal(signal: Signal) {
+async function handleHighQualitySignal(signal: Signal, portfolio?: PortfolioSink) {
 	let candleReservation: CandleTriggerReservation | undefined;
 	let terminalEmitted = false;
 	const rejectWithTerminal = async (event: Omit<SignalAttribution, "timestamp">) => {
@@ -4514,7 +4533,7 @@ async function handleHighQualitySignal(signal: Signal) {
 				route:"blocked",reasonCode:"trading_loops_disabled",reason:"自动交易循环已关闭"});
 			return;
 		}
-		if ((await getOperationMode()) !== "market_scanner") {
+		if ((await getOperationMode()) !== (portfolio ? "trading_loop" : "market_scanner")) {
 			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
 				route:"blocked",reasonCode:"operation_mode_not_scanner",reason:"当前运行模式不接收扫描器交易信号"});
 			return;
@@ -4545,7 +4564,12 @@ async function handleHighQualitySignal(signal: Signal) {
 
 		terminalBridgeSignal = bridgeSignal;
 		terminalSide = inferredSide;
-		const tokenizedResult = await tryTokenizedEquityAutoPaper({
+		if (portfolio && portfolioEquitySignal(signal)) {
+			await rejectWithTerminal({symbol: signal.symbol, grade, score: bridgeSignal.score,
+				route:"blocked", reasonCode:"portfolio_scope", reason:"组合扫描不接管代币化股票"});
+			return;
+		}
+		const tokenizedResult = portfolio ? undefined : await tryTokenizedEquityAutoPaper({
 			signal,
 			bridgeSignal,
 			side: inferredSide,
@@ -4736,7 +4760,7 @@ async function handleHighQualitySignal(signal: Signal) {
 		const positionCycleContext =
 			resolvePositionCycleCandidateContext(bridgeSignal);
 		const positionCycleTargetProfile = positionCycleContext.targetProfile;
-		const positionCycleCandidateId = positionCycleTargetProfile
+		const positionCycleCandidateId = !portfolio && positionCycleTargetProfile
 			? await createPositionCycleCandidateFromSignal({
 					signal,
 					bridgeSignal,
@@ -4807,7 +4831,7 @@ async function handleHighQualitySignal(signal: Signal) {
 		}
 
 		const directOpenResult =
-			llmReviewOnly || positionCycleTargetProfile
+			portfolio || llmReviewOnly || positionCycleTargetProfile
 				? "pass"
 				: await tryRankedDirectOpen(symbol, inferredSide, bridgeSignal);
 		if (directOpenResult === "opened") {
@@ -4846,7 +4870,7 @@ async function handleHighQualitySignal(signal: Signal) {
 		}
 
 		const scannerAutoAiWillRun =
-			!positionCycleTargetProfile &&
+			!portfolio && !positionCycleTargetProfile &&
 			shouldRunScannerAutoAi(grade, effectiveGrade, cfg, bridgeSignal);
 		const shortCycleLlmFallbackSkipped = shouldSkipShortCycleLlmFallback(
 			cfg,
@@ -4999,7 +5023,7 @@ async function handleHighQualitySignal(signal: Signal) {
 		logger.info(
 			`扫描器信号触发 LLM 决策: ${symbol} (${effectiveGrade}级 评分${bridgeSignal.score.toFixed(1)})`,
 		);
-		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, positionCycleCandidateId ? positionCycleTargetProfile : null);
+		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, (portfolio || positionCycleCandidateId) ? positionCycleTargetProfile : null);
 		if (llmGate.retestFloor !== undefined) {
 			void captureScannerRrRetest(symbol, inferredSide, bridgeSignal, positionCycleTargetProfile, llmGate.retestFloor)
 				.catch(error => logger.warn(`Scanner 回踩影子采集失败: ${errorMessage(error)}`));
@@ -5069,6 +5093,7 @@ async function handleHighQualitySignal(signal: Signal) {
 				targetProfile: positionCycleTargetProfile,
         side: inferredSide,
 				rrReadOnly: llmGate.readOnly,
+				portfolio: portfolio ? { submit: portfolio, original: signal, effectiveGrade } : undefined,
 			},
 		);
 		const forwarded = forwardResult.forwarded;
@@ -5085,7 +5110,7 @@ async function handleHighQualitySignal(signal: Signal) {
 				},
 			);
 		}
-		if (forwarded && !positionCycleTargetProfile) {
+		if (!portfolio && forwarded && !positionCycleTargetProfile) {
 			await simulateExecutablePaperCandidate({
 				symbol,
 				side: inferredSide,
@@ -5145,7 +5170,7 @@ async function handleHighQualitySignal(signal: Signal) {
 	}
 }
 
-async function handleSignal(signal: Signal) {
+async function handleSignal(signal: Signal, portfolio?: PortfolioSink) {
 	let candleReservation: CandleTriggerReservation | undefined;
 	let shouldMarkProcessed = false;
 	let terminalEmitted = false;
@@ -5171,7 +5196,7 @@ async function handleSignal(signal: Signal) {
 				route:"blocked",reasonCode:"trading_loops_disabled",reason:"自动交易循环已关闭"});
 			return;
 		}
-		if ((await getOperationMode()) !== "market_scanner") {
+		if ((await getOperationMode()) !== (portfolio ? "trading_loop" : "market_scanner")) {
 			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
 				route:"blocked",reasonCode:"operation_mode_not_scanner",reason:"当前运行模式不接收扫描器交易信号"});
 			return;
@@ -5188,7 +5213,7 @@ async function handleSignal(signal: Signal) {
 
 		const bridgeSignal = toBridgeSignal(signal);
 		const inferredSide = inferSide(signal, bridgeSignal);
-		if (gradeBReview && getTokenizedSignalSymbol(signal)) {
+		if (gradeBReview && (portfolio ? portfolioEquitySignal(signal) : getTokenizedSignalSymbol(signal))) {
 			await rejectWithTerminal({
 				symbol: signal.symbol, grade, score: bridgeSignal.score,
 				route: "blocked", reasonCode: "grade_b_tokenized_review_unavailable",
@@ -5196,7 +5221,12 @@ async function handleSignal(signal: Signal) {
 			});
 			return;
 		}
-		const tokenizedResult = await tryTokenizedEquityAutoPaper({
+		if (portfolio && portfolioEquitySignal(signal)) {
+			await rejectWithTerminal({symbol: signal.symbol, grade, score: bridgeSignal.score,
+				route:"blocked", reasonCode:"portfolio_scope", reason:"组合扫描不接管代币化股票"});
+			return;
+		}
+		const tokenizedResult = portfolio ? undefined : await tryTokenizedEquityAutoPaper({
 			signal,
 			bridgeSignal,
 			side: inferredSide,
@@ -5377,7 +5407,7 @@ async function handleSignal(signal: Signal) {
 		const positionCycleContext =
 			resolvePositionCycleCandidateContext(bridgeSignal);
 		const positionCycleTargetProfile = positionCycleContext.targetProfile;
-		const positionCycleCandidateId = positionCycleTargetProfile
+		const positionCycleCandidateId = !portfolio && positionCycleTargetProfile
 			? await createPositionCycleCandidateFromSignal({
 					signal,
 					bridgeSignal,
@@ -5449,7 +5479,7 @@ async function handleSignal(signal: Signal) {
 		}
 
 		const directOpenResult =
-			llmReviewOnly || positionCycleTargetProfile
+			portfolio || llmReviewOnly || positionCycleTargetProfile
 				? "pass"
 				: await tryRankedDirectOpen(symbol, inferredSide, bridgeSignal);
 		if (directOpenResult === "opened") {
@@ -5475,7 +5505,7 @@ async function handleSignal(signal: Signal) {
 		}
 
 		const scannerAutoAiWillRun =
-			!positionCycleTargetProfile &&
+			!portfolio && !positionCycleTargetProfile &&
 			shouldRunScannerAutoAi(grade, effectiveGrade, cfg, bridgeSignal);
 		const shortCycleLlmFallbackSkipped = shouldSkipShortCycleLlmFallback(
 			cfg,
@@ -5620,7 +5650,7 @@ async function handleSignal(signal: Signal) {
 			releaseCandleReservation();
 			return;
 		}
-		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, positionCycleCandidateId ? positionCycleTargetProfile : null);
+		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, (portfolio || positionCycleCandidateId) ? positionCycleTargetProfile : null);
 		if (llmGate.retestFloor !== undefined) {
 			void captureScannerRrRetest(symbol, inferredSide, bridgeSignal, positionCycleTargetProfile, llmGate.retestFloor)
 				.catch(error => logger.warn(`Scanner 回踩影子采集失败: ${errorMessage(error)}`));
@@ -5689,6 +5719,7 @@ async function handleSignal(signal: Signal) {
 				targetProfile: positionCycleTargetProfile,
         side: inferredSide,
 				rrReadOnly: llmGate.readOnly,
+				portfolio: portfolio ? { submit: portfolio, original: signal, effectiveGrade } : undefined,
 			},
 		);
 		const forwarded = forwardResult.forwarded;
@@ -5705,7 +5736,7 @@ async function handleSignal(signal: Signal) {
 				},
 			);
 		}
-		if (forwarded && !positionCycleTargetProfile) {
+		if (!portfolio && forwarded && !positionCycleTargetProfile) {
 			await simulateExecutablePaperCandidate({
 				symbol,
 				side: inferredSide,
@@ -6131,7 +6162,7 @@ async function handleScalpQuantSignal(signal: Signal) {
 	}
 }
 
-export async function installScannerSignalBridge(isCurrent = () => true) {
+export async function installScannerSignalBridge(isCurrent = () => true, portfolio?: PortfolioSink) {
 	if (installed || !isCurrent()) return;
 	if (!(await isTradingLoopsEnabled())) {
 		logger.info("自动交易循环总开关已关闭，跳过安装 Scanner 桥接");
@@ -6141,10 +6172,10 @@ export async function installScannerSignalBridge(isCurrent = () => true) {
 	if (installed || !isCurrent()) return;
 
 	signalListener = (signal: Signal) => {
-		void handleSignal(signal);
+		void handleSignal(signal, portfolio);
 	};
 	highQualityListener = (signal: Signal) => {
-		void handleHighQualitySignal(signal);
+		void handleHighQualitySignal(signal, portfolio);
 	};
 	scalpQuantListener = (signal: Signal) => {
 		void handleScalpQuantSignal(signal);
@@ -6157,10 +6188,11 @@ export async function installScannerSignalBridge(isCurrent = () => true) {
 
 	scannerEventBus.on("scanner:signal", signalListener);
 	scannerEventBus.on("scanner:high_quality_signal", highQualityListener);
-	scannerEventBus.on("scanner:scalp_quant_signal", scalpQuantListener);
+	if (!portfolio) scannerEventBus.on("scanner:scalp_quant_signal", scalpQuantListener);
 	scannerEventBus.on("config:scanner_updated", configListener);
+	portfolioSink = portfolio;
 	installed = true;
-	logger.info("Scanner 到 LLM/直接开仓桥接已安装");
+	logger.info(portfolio ? "Scanner 到组合 AI 桥接已安装" : "Scanner 到 LLM/直接开仓桥接已安装");
 }
 
 export function uninstallScannerSignalBridge() {
@@ -6177,6 +6209,7 @@ export function uninstallScannerSignalBridge() {
 	highQualityListener = null;
 	scalpQuantListener = null;
 	configListener = null;
+	portfolioSink = undefined;
 	installed = false;
 	logger.info("Scanner 到 LLM/直接开仓桥接已卸载");
 }

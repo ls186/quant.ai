@@ -1,3 +1,4 @@
+import {signalBatch} from "../scanner/portfolioSignals";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { PortfolioSnapshot } from "./snapshot";
@@ -20,7 +21,7 @@ export async function dueReview(
 			args: [environment, epoch],
 		})
 	).rows[0];
-	if (!row || now - Number(row.as_of) < 60000) return [];
+	if (!row || now - Number(row.as_of) < 60000) return null;
 	const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
 	if (
 		(
@@ -30,7 +31,7 @@ export async function dueReview(
 			})
 		).rows.length
 	)
-		return [];
+		return null;
 	const plan = JSON.parse(String(row.proposal)) as Proposal;
 	const due = new Set<string>();
 	if (gapMinutes > 0 && now - s.asOf >= gapMinutes * 60000) {
@@ -64,7 +65,7 @@ export async function dueReview(
 				due.add(c.quote.symbol);
 		}
 	}
-	if (!due.size) return [];
+	if (!due.size) return null;
 	const claim = await db.execute({
 		sql: "INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
 		args: [
@@ -73,5 +74,10 @@ export async function dueReview(
 			new Date(now).toISOString(),
 		],
 	});
-	return claim.rowsAffected ? [...due].sort() : [];
+	if (!claim.rowsAffected) return null;
+	// Legacy rows may only contain volume observations. They cannot grant a bridge direction.
+	const batch = signalBatch.safeParse(s.signalBatch);
+	const original = batch.success ? batch.data.signals.filter(e => due.has(e.symbol)) : [];
+	return {focusSymbols: [...due].sort(),
+		...(original.length ? {reviewSignals: original.map(e => ({...e,readOnly:true}))} : {})};
 }

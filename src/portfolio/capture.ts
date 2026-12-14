@@ -284,6 +284,7 @@ export async function capturePortfolio(input: {
 	policy: Policy;
 	cycle: string;
 	signalBatch?: import("../scanner/portfolioSignals").SignalBatch;
+	reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
 	allowed: string[];
 	risk: () => LiveAccountRisk | null;
 	eventRisk: () => Promise<{ blocked: boolean; reasons: string[] }>;
@@ -369,6 +370,7 @@ export async function capturePortfolio(input: {
 			policy,
 			cycle,
 			signalBatch: input.signalBatch,
+			reviewSignals: input.reviewSignals,
 			allowed,
 			holdings,
 			orders,

@@ -32,7 +32,7 @@ try {
         }});
         if (url.pathname === '/api/ops/safety-status') return route.fulfill({ json: {
             mode:'trading_loop', tradingLoopsEnabled:true, tradingLoop:{tradingLoopScheduled:true},
-            scanner:{isRunning:false}, runtimeLoad:{schedulers:{'portfolio-signal-scan':{stopped:false}}},
+            scanner:{isRunning:true,portfolioSource:true}, scannerBridge:{healthy:true,signalBridge:{portfolio:true}}, runtimeLoad:{schedulers:{'portfolio-signal-scan':{stopped:false}}},
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });

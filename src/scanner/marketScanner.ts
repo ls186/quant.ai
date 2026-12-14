@@ -210,6 +210,12 @@ export interface MarketScannerConfig extends DiscoveryConfig {
 export class MarketScanner {
 	private config: MarketScannerConfig;
 	private isRunning: boolean = false;
+	private portfolioSource = false;
+
+	/** In portfolio mode the independent quant scheduler retains ownership. */
+	ownsQuantScan() {
+		return this.isRunning && !this.portfolioSource;
+	}
 	private scannerProcessRunning = false;
 	private pendingScannerProcess: any[] | null = null;
 	private scannerProcessMergedCount = 0;
@@ -562,7 +568,7 @@ export class MarketScanner {
 				// 多策略只替代超短线通道，异常也不能中断原有中长周期扫描。
 				// 等待量化任务结束再继续，避免其他扫描阶段失败后释放锁却遗留量化任务。
 				const quantStarted = Date.now();
-				const multiQuantActive = await runMultiQuant(marketData, {
+				const multiQuantActive = this.portfolioSource || await runMultiQuant(marketData, {
 					isCurrent: () => this.isRunning && this.lifecycleGeneration === quantGeneration,
 					marketReadBudgetMs: processTimeoutMs,
 				}).catch(error => {
@@ -1387,7 +1393,7 @@ export class MarketScanner {
 	/**
 	 * 启动扫描器
 	 */
-	async start(): Promise<void> {
+	async start(portfolioSource = false): Promise<void> {
 		const startGeneration = this.lifecycleGeneration;
 		await this.configReadyPromise;
     if (symbolSideCooldownPolicy.mode === "unified") {
@@ -1417,6 +1423,7 @@ export class MarketScanner {
 		}
 
 		this.signalDeduplicator.start();
+		this.portfolioSource = portfolioSource;
 		this.isRunning = true;
 		this.stats.startTime = Date.now();
 
@@ -1604,6 +1611,7 @@ export class MarketScanner {
 			marketDataSource: scannerMarketSource(),
 			executionEnvironment: process.env[`${this.config.exchange.toUpperCase()}_USE_TESTNET`] === "true" ? "testnet" : "mainnet",
 			isRunning: this.isRunning,
+			portfolioSource: this.isRunning && this.portfolioSource,
 			runtime,
 			runtimeFormatted: this.formatRuntime(runtime),
 			signals: this.stats,

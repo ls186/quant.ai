@@ -265,6 +265,7 @@ export async function executePortfolio(
 				return {
 					...result(true, String(status)),
 					openedPosition: status === "settled",
+					...(status === "settled" && candidate.signalId ? {openedSignalId: candidate.signalId} : {}),
 					reviews: v.plan.reviews.map((r) => ({
 						positionUid: r.positionUid,
 						action: r.action,
@@ -296,6 +297,7 @@ export async function executePortfolio(
 				return {
 					...result(true, String(state)),
 					openedPosition: state === "settled",
+					...(state === "settled" && candidate.signalId ? {openedSignalId: candidate.signalId} : {}),
 				};
 		}
 		await latchAccountHalt(db, "portfolio_uncertain:" + id);

@@ -133,6 +133,7 @@ export async function runPortfolio(
 		review?: string;
 		focusSymbols?: string[];
 		signalBatch?: SignalBatch;
+		reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
 	},
 ): Promise<DispatchOutcome> {
 	const { policy, epoch } = await configuration(db);
@@ -156,6 +157,8 @@ export async function runPortfolio(
 			message: "组合执行需要统一调度",
 		};
 	const assertCurrent = async () => {
+		if (batch && !(await (await import("../scanner/portfolioBridge")).signalPipelineEnabled()))
+			throw Error("portfolio_changed");
 		const active = await configuration(db);
 		const mode = (
 			await db.execute(
@@ -185,11 +188,12 @@ export async function runPortfolio(
 	const s = await capturePortfolio({
 		db,
 		client: createExchangeClient(),
-		policy: readOnly ? { ...policy, mode: "shadow" } : policy,
+		policy: readOnly || batch?.signals.every(e => e.readOnly) ? { ...policy, mode: "shadow" } : policy,
 		epoch,
 		cycle: options.cycle,
 		allowed,
 		signalBatch: batch,
+		reviewSignals: readOnly ? options.reviewSignals : undefined,
 		risk: getLatestLiveAccountRisk,
 		eventRisk: async () => {
 			const r = await evaluateCurrentEventRisk("open", { client: db });

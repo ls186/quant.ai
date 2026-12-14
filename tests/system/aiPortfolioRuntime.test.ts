@@ -22,7 +22,7 @@ import {
 } from "../../src/agents/llmConfig";
 import { generateText } from "ai";
 import { dispatchEventKey, enqueueDispatch, DISPATCH_DEFAULTS, saveDispatchConfig, PortfolioEventSuppressed, portfolioScanReady } from "../../src/services/decisionDispatch";
-import { scanPortfolioSignals, freshSignals } from "../../src/scanner/portfolioSignals";
+import { scannerEvidence, signalBatch, createPortfolioBatcher, freshSignals, skipped } from "../../src/scanner/portfolioSignals";
 import { quantEnvironment } from "../../src/quant/environment";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -200,15 +200,29 @@ try {
 		Date.now = wallTime;
 	}
 	assert.equal(timer.getStatus().nextRunAt, null);
-	const bars = Array.from({length:11}, (_,i)=>({
-		t:now-(10-i)*60000,c:i>=5 ? 105 : 100,v:i>=5 ? 8 : 1,
-	}));
-	const scan = await scanPortfolioSignals({getFuturesCandles: async()=>bars},["SOL","SOL","ETH"],now+5000);
-	assert(scan && scan.signals.length===2 && scan.closedAt===now);
+	const signal = (symbol:string): import("../../src/scanner/types").Signal => ({
+		id:"signal-"+symbol,symbol,timestamp:now,grade:"A",score:91,filters:["trend"],
+		marketData:{symbol,timestamp:now,price:100,priceChange5m:1,volumeAvg5m:10,volume5m:20},metadata:{},
+	});
+	const evidence = (sym:string,side:string)=>scannerEvidence(signal(sym),sym,side,"A",{decision:"pass",riskReward:2},false);
+	assert(!evidence("SOL","").success);
+	const scan = signalBatch.parse({closedAt:now,signals:[evidence("SOL","short").data,evidence("ETH","long").data]});
 	assert(!freshSignals(scan,now+90000));
 	assert(!freshSignals(scan,now-1));
-	assert.equal(await scanPortfolioSignals({getFuturesCandles: async()=>bars.slice(1)},["SOL"],now),undefined);
-	assert.equal(await scanPortfolioSignals({getFuturesCandles: async()=>bars.map(b=>({...b,c:100}))},["ETH"],now),undefined);
+	assert(!signalBatch.safeParse({...scan,signals:[scan.signals[0],scan.signals[0]]}).success);
+	let sends=0;
+	const batcher=createPortfolioBatcher(async batch=>{
+		sends++;
+		assert.equal(batch.signals.length,2);
+		return {started:true,completed:true,reasonCode:"test",message:"test"};
+	},5);
+	const live=scan.signals.map(s=>({...s,timestamp:Date.now()}));
+	const batched=await Promise.all([live[0],live[1],live[0]].map(batcher.submit));
+	assert.equal(sends,1);
+	assert.equal(batched.filter(r=>r.started).length,2);
+	const cancelled=batcher.submit(live[0]);
+	batcher.stop();
+	assert.deepEqual(await cancelled,skipped("portfolio_bridge_inactive"));
 	const eventInput = {source:"scanner" as const,symbol:"ALL",environment:quantEnvironment().id,
 		options:{epoch:config.epoch,cycle:"event-"+now,dispatchKind:"portfolio",signalBatch:scan}};
 	await assert.rejects(enqueueDispatch(db,eventInput,now),PortfolioEventSuppressed);
@@ -227,7 +241,7 @@ try {
 	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+600000),true);
 	await assert.rejects(enqueueDispatch(db,{...eventInput,source:"periodic",environment:"different"},now),PortfolioEventSuppressed);
 	assert.equal((await enqueueDispatch(db,eventInput,now+1)).duplicate,true);
-	const second={...eventInput,options:{...eventInput.options,cycle:"event-"+(now+60000),signalBatch:{...scan,closedAt:now+60000}}};
+	const second={...eventInput,options:{...eventInput.options,cycle:"event-"+(now+60000),signalBatch:{...scan,closedAt:now+60000,signals:scan.signals.map(e=>({...e,timestamp:now+60000}))}}};
 	await assert.rejects(enqueueDispatch(db,second,now+60000),PortfolioEventSuppressed);
 	await saveDispatchConfig(db,DISPATCH_DEFAULTS);
 	const app = createDecisionDispatchRoutes(
@@ -277,9 +291,11 @@ try {
 	assert.equal(data.policy.mode, "shadow");
 	const triggered = await capture(eventInput.options.cycle, scan);
 	assert.deepEqual(triggered.signalBatch, scan);
-	const older = await capture("event-"+(now-60000),{...scan,closedAt:now-60000});
+	const older = await capture("event-"+(now-60000),{...scan,closedAt:now-60000,signals:scan.signals.map(e=>({...e,timestamp:now-60000}))});
 	assert.equal(older.expiresAt, now+30000);
-	assert.equal(triggered.candidates.length, 3);
+	assert.equal(triggered.candidates.length, 2);
+	assert.equal(triggered.candidates.find(c=>c.quote.symbol==="SOL")?.quote.side,"short");
+	assert(triggered.candidates.every(c=>c.signalId==="signal-"+c.quote.symbol));
 	const evaluation = await evaluatePortfolio(db, triggered, {
 		...deps,
 		complete: async prompt => {
@@ -395,50 +411,57 @@ try {
 	}
 	const { dueReview } = await import("../../src/portfolio/review");
 	const { dayLoss } = await import("../../src/portfolio/loss");
-	const next = await capture("wait");
-	const waiting = baseline(next);
-	waiting.preferred = "cash";
-	const w = waiting.choices.find((c) => c.action === "select")!;
-	w.action = "wait";
-	const candidate = next.candidates.find((c) => c.id === w.candidateId)!;
-	w.ruleId = candidate.ruleId;
-	waiting.nextReviewRuleId = w.ruleId;
-	const outcome = await evaluatePortfolio(db, next, {
-		...deps,
-		complete: async () => ({
-			text: JSON.stringify(waiting),
-			usage: null,
-			model: "test",
-		}),
-	});
-	assert(outcome.completed);
-	await db.execute({
-		sql: "UPDATE ai_portfolio_cycles SET as_of=as_of+1 WHERE id=?",
-		args: [next.snapshotId],
-	});
-	const due = () =>
-		dueReview(db, client as any, next.environment, next.epoch, now + 70000, 0);
-	assert.deepEqual(await due(), [candidate.quote.symbol]);
-	assert.deepEqual(await due(), []);
+	const {environment} = snapshot;
+	for (const next of [await capture("wait"), await capture("wait-event", scan)]) {
+		const waiting = baseline(next);
+		waiting.preferred = "cash";
+		const w = waiting.choices.find((c) => c.action === "select")!;
+		w.action = "wait";
+		const candidate = next.candidates.find((c) => c.id === w.candidateId)!;
+		w.ruleId = candidate.ruleId;
+		waiting.nextReviewRuleId = w.ruleId;
+		const outcome = await evaluatePortfolio(db, next, {
+			...deps,
+			complete: async () => ({
+				text: JSON.stringify(waiting),
+				usage: null,
+				model: "test",
+			}),
+		});
+		assert(outcome.completed);
+		await db.execute({
+			sql: "UPDATE ai_portfolio_cycles SET as_of=as_of+? WHERE id=?",
+			args: [next.signalBatch ? 2 : 1, next.snapshotId],
+		});
+		const due = () =>
+			dueReview(db, client as any, next.environment, next.epoch, now + 70000, 0);
+		const focusSymbols = [candidate.quote.symbol];
+		const origin = next.signalBatch?.signals.find(e => e.signalId === candidate.signalId);
+		if (next.signalBatch) assert(origin);
+		assert.deepEqual(await due(), origin
+			? {focusSymbols, reviewSignals:[{...JSON.parse(JSON.stringify(origin)),readOnly:true}]}
+			: {focusSymbols});
+		assert.equal(await due(), null);
+	}
 	await db.executeMultiple(
 		"CREATE TABLE quant_funding_payments(environment TEXT,timestamp INTEGER,amount REAL); CREATE TABLE quant_owned_fills(environment TEXT,position_uid TEXT,order_id TEXT,type TEXT,timestamp INTEGER,pnl REAL,payload TEXT)",
 	);
 	await db.execute({
 		sql: "INSERT INTO quant_funding_payments VALUES(?,?,-1),('other',?,-50)",
-		args: [next.environment, now, now],
+		args: [environment, now, now],
 	});
 	for (const type of ["open", "close"])
 		await db.execute({
 			sql: "INSERT INTO quant_owned_fills VALUES(?,'p',?,?,?,-3,?)",
 			args: [
-				next.environment,
+				environment,
 				type,
 				type,
 				now,
 				JSON.stringify({ quantity: 1, fee: 0.2 }),
 			],
 		});
-	assert.equal(await dayLoss(db, next.environment, now), 4);
+	assert.equal(await dayLoss(db, environment, now), 4);
 	const save = (policy: unknown, confirmation?: string, epoch = data.epoch) =>
 		app.request("/portfolio", {
 			headers,
