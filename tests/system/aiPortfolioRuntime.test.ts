@@ -559,6 +559,35 @@ try {
 	assert.equal(reads,1);
 	assert(study.rows[0].baseline && study.rows[0].state==="scored");
 	assert.equal(study.rows[1].state,"pending");
+	const picked=await assess([{...sampleCycle,plan:{...sampleCycle.plan,choices:[{candidateId:"x",action:"select",reasonCode:"structure"}]}}] as any,
+		{getFuturesCandles:async()=>bars},4100000);
+	assert.equal(picked.counts.selected,1);
+	assert.equal(picked.rows.length,0);
+	assert.equal(picked.picks.length,1);
+	assert.equal(picked.picks[0].baseline,true);
+	assert.equal(picked.picks[0].bps,study.rows[0].bps);
+	const {recentWaits}=await import("../../src/portfolio/runtime");
+	const {comparison,adjudicate,portfolioPrompt}=await import("../../src/portfolio/planner");
+	const earlier=await capture("8001");
+	const waiting={...baseline(earlier),preferred:"cash",choices:earlier.candidates.map(c=>({
+		candidateId:c.id,action:"wait",reasonCode:"spread",ruleId:c.ruleId,
+		rationale:"fixture-private-prose",waitFor:"spread below entry threshold"
+	}))};
+	assert.equal(adjudicate(earlier,waiting,now).entry,null);
+	assert.throws(()=>adjudicate(earlier,{...waiting,choices:waiting.choices.map(c=>({...c,change:"x".repeat(121)}))},now),/invalid_plan/);
+	await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,proposal,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+		args:[earlier.snapshotId,earlier.environment,earlier.epoch,earlier.cycle,"shadow",now+100,earlier.expiresAt,JSON.stringify(earlier),"shadow",JSON.stringify(waiting),now+101]});
+	const later={...earlier,asOf:now+600000};
+	const observations=await recentWaits(db,later);
+	assert.equal(observations.length,3);
+	assert.deepEqual(await recentWaits(db,{...later,epoch:"other"}),[]);
+	assert.deepEqual(await recentWaits(db,{...later,blocks:["review_only"]}),[]);
+	const ranking=comparison(later,observations);
+	assert.equal(ranking.filter(x=>x.rulePick).length,1);
+	assert(ranking.some(x=>x.defensiveIoc.ok && x.previousWait?.ageMinutes===10));
+	assert(!portfolioPrompt(later,observations).includes("fixture-private-prose"));
+	assert(!comparison(later,observations.map(x=>({...x,at:now-7*3600000}))).some(x=>x.previousWait));
+	assert(!comparison(later,observations.map(x=>({...x,side:"other"}))).some(x=>x.previousWait));
 	console.log(
 		"PASS AI portfolio read-only capture, shadow audit, dedup, malformed model response, provider failure and isolation",
 	);

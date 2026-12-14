@@ -5726,7 +5726,7 @@ class ScannerManager {
 	async revokeAgentToken(id) {
 		const tokenId = Number(id);
 		if (!Number.isFinite(tokenId) || tokenId <= 0) return;
-		if (!window.confirm(QuantI18n.message(`确认吊销 Agent Token #${tokenId}？`))) return;
+		if (!await window.QuantUI?.Modal?.confirm?.({message: QuantI18n.message(`确认吊销 Agent Token #${tokenId}？`), tone: 'warning'})) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/tokens/${tokenId}`, {
 				method: 'DELETE',
@@ -5741,7 +5741,7 @@ class ScannerManager {
 	async cancelAgentJob(jobId) {
 		const id = String(jobId || '').trim();
 		if (!id) return;
-		if (!window.confirm(QuantI18n.message(`确认取消 Agent job ${id}？仅排队中的任务会被取消。`))) return;
+		if (!await window.QuantUI?.Modal?.confirm?.({message: QuantI18n.message(`确认取消 Agent job ${id}？仅排队中的任务会被取消。`), tone: 'warning'})) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
 			this.showToast('AGENT', 'Agent job 已取消', 'success');
@@ -5754,7 +5754,7 @@ class ScannerManager {
 	async retryAgentJob(jobId) {
 		const id = String(jobId || '').trim();
 		if (!id) return;
-		if (!window.confirm(QuantI18n.message(`确认重试 Agent job ${id}？系统会创建一个新的异步任务。`))) return;
+		if (!await window.QuantUI?.Modal?.confirm?.({message: QuantI18n.message(`确认重试 Agent job ${id}？系统会创建一个新的异步任务。`), tone: 'warning'})) return;
 		try {
 			await this.fetchAgentAdmin(`/api/agent/v1/admin/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' });
 			this.showToast('AGENT', 'Agent job 重试任务已创建', 'success');

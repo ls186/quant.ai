@@ -540,3 +540,8 @@ table thead th[aria-sort="descending"]::after {
   pointer-events: none;
   transition: opacity 0.18s ease;
 }
+
+.quant-confirm-message, .quant-confirm-detail {white-space:pre-wrap;overflow-wrap:anywhere}
+#quant-ui-confirm-field[hidden] {display:none}
+#quant-ui-confirm-input {display:block;width:100%;min-width:0;box-sizing:border-box;margin-top:6px}
+.quant-confirm-actions {flex-wrap:wrap}

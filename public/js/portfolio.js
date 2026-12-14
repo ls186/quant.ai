@@ -127,7 +127,13 @@
 			box.append(part("p","",text("模型未选原因")+" · "+summary.join("  /  ")));
 			if(reasons.has("budget"))box.append(node("p","初始预算已通过，但模型仍以预算为由等待或拒绝。请核对防守姿态与最终定仓限制。"));
 		}
-		for(const [title,rows] of [["全部未选候选",data.rows],["规则首选未入场",data.rows.filter(x=>x.baseline)]]) {
+		const observations=[...data.rows,...(data.picks||[])].sort((a,b)=>b.asOf-a.asOf);
+		for(const [title,rows] of [
+			["全部未选候选",data.rows],["规则首选未入场",data.rows.filter(x=>x.baseline)],
+			["模型选中（不代表成交）",observations.filter(x=>x.action==="select")],
+			["全部规则首选",observations.filter(x=>x.baseline)],
+			["等待重评候选",observations.filter(x=>x.source==="recheck")],
+		]) {
 			const a=rows.map(x=>x.bps).filter(Number.isFinite).sort((a,b)=>a-b);
 			const n=a.length;
 			metrics(title,[["有效样本",n],["净变动为正",a.filter(x=>x>0).length],
@@ -141,7 +147,7 @@
 		const details=node("details");
 		details.open=!!open;
 		details.append(node("summary","查看逐项结果"));
-		for (const x of data.rows){
+		for (const x of observations){
 			const row=node("div");
 			row.className="ph-result";
 			row.append(part("span","",at(x.asOf)+" · "+label(x.source)),
@@ -274,6 +280,14 @@
 			section("风险占用明细",[...(c.holdings||[]),...(c.orders||[])].map(x=>[
 				[x.symbol,label(x.side),label(x.owner),x.status && label(x.status)].filter(Boolean).join(" · "),num(x.risk,4)+" USDT"]));
 		}
+		if(c.source!=="review")section("候选比较与等待条件",(c.candidates||[]).flatMap(x=>{
+			const choice=plan?.choices?.find(r=>r.candidateId===x.id);
+			const rule=c.baseline?.choices?.some(r=>r.candidateId===x.id && r.action==="select");
+			if(!choice || !(choice.rationale || choice.waitFor || choice.change || rule))return [];
+			const notes=[choice.rationale,choice.waitFor && text("等待条件")+" · "+choice.waitFor,
+				choice.change && text("相对上轮变化")+" · "+choice.change];
+			return [[x.quote.symbol+(rule?" · "+text("规则首选"):""),[label(choice.action),...notes].filter(Boolean).join(" · ")]];
+		}));
 		if(c.source!=="review")section("候选与预算",(c.candidates||[]).map(x=>{
 			const choice=plan?.choices?.find(r=>r.candidateId===x.id);
 			const budget=x.budget;
@@ -351,20 +365,9 @@
 		const save = action === "save" || quick;
 		if (save && (!epoch || readonly())) return;
 		if (save && (quick?budgetKeys.map(k=>fields[k]):Object.values(fields)).some(f=>!f.reportValidity()))return;
-		if(quick){
-			const changes=budgetChanges();
-			if(!changes.length)return bind(el("budget-status"),"没有预算变更");
-			if(!window.confirm([text("仅保存下列预算变更，其他草稿不提交。"),...changes].join("\n")))return;
-		}
+		const changes=quick?budgetChanges():[];
+		if(quick && !changes.length)return bind(el("budget-status"),"没有预算变更");
 		let confirmation;
-		if (save && (quick?saved.mode:el("mode").value) === "execute") {
-			const promptText =
-				executionNetwork === "live"
-					? "此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。"
-					: "此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。";
-			confirmation = window.prompt(window.QuantI18n.t(promptText));
-			if (confirmation !== executionPhrase) return;
-		}
 		const policy = quick ? {...saved,...Object.fromEntries(budgetKeys.map(k=>[k,fields[k].valueAsNumber]))} : {
 			mode: el("mode").value,
 			trigger: el("trigger").value,
@@ -378,6 +381,19 @@
 		busy = true;
 		lock();
 		try {
+			if(quick && !await window.QuantUI?.Modal?.confirm?.({
+				message:text("仅保存下列预算变更，其他草稿不提交。"),detail:changes.join("\n"),tone:"warning"
+			}))return;
+			if(save && policy.mode==="execute"){
+				const promptText=executionNetwork==="live"
+					? "此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。"
+					: "此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。";
+				if(!executionPhrase || !await window.QuantUI?.Modal?.confirm?.({
+					message:text(promptText),phrase:executionPhrase,tone:"danger"
+				}))return;
+				confirmation=executionPhrase;
+			}
+			if(save && readonly())return;
 			const query = cycleId ? "?cycleId=" + encodeURIComponent(cycleId) : "";
 			const response = await fetch("/api/decision-dispatch/portfolio" + query, {
 				method: save ? "PUT" : "GET",

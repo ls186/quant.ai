@@ -9,6 +9,8 @@ const errors = [];
 const logins = [];
 const writes = [];
 let budgetRequest;
+let liveFixture=false;
+const livePhrase="确认启用组合正式盘实盘执行";
 const closes = [];
 const position = { symbol: 'BTC_USDT', side: 'long', positionUid: 'fixture-1', quantity: 1,
     leverage: 2, entryPrice: 100, currentPrice: 103, openValue: 50, unrealizedPnl: 3 };
@@ -72,7 +74,7 @@ try {
             const cycles=id ? [{id,asOf:Date.now(),mode:'execute',status:'reviewed',
                 account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
                 holdings:[],blocks:[],plan:{preferred:'cash'},candidates:[],actions:[]}] : [];
-            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2,tradeLoss:1,groupLoss:3,accountLoss:8,aiLoss:4,dailyLoss:8,strategyLoss:4,marginLimit:25,leverage:2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:false,cycles}});
+            return route.fulfill({json:{success:true,epoch:'fixture',executionNetwork:liveFixture?'live':'testnet',executionPhrase:liveFixture?livePhrase:'确认启用组合测试网执行',policy:{mode:liveFixture?'execute':'shadow',riskPercent:0.2,tradeLoss:1,groupLoss:3,accountLoss:8,aiLoss:4,dailyLoss:8,strategyLoss:4,marginLimit:25,leverage:2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:liveFixture,cycles}});
         }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
@@ -291,13 +293,49 @@ try {
     await page.fill('#portfolio-groupLoss','3.25');
     await page.fill('#portfolio-leverage','1');
     assert.match(await text('#portfolio-changes'),/3 → 3.25/);
-    page.once('dialog',d=>d.accept());
+    page.on('dialog',d=>{errors.push('Unexpected native dialog');void d.dismiss()});
     await page.click('#portfolio-save-budget');
+    await page.waitForSelector('#quant-ui-confirm-dialog[open]');
+    assert.match(await text('#quant-ui-confirm-detail'),/3 → 3.25/);
+    await page.click('#quant-ui-confirm-cancel');
+    assert.equal(budgetRequest,undefined);
+    await page.click('#portfolio-save-budget');
+    await page.click('#quant-ui-confirm-ok');
     await page.waitForFunction(()=>document.querySelector('#portfolio-budget-status').textContent.includes("Budgets saved"));
     assert.equal(budgetRequest.policy.leverage,2);
     assert.equal(budgetRequest.policy.groupLoss,3.25);
     assert.equal(budgetRequest.epoch,'fixture');
     assert.equal(await page.inputValue('#portfolio-leverage'),'1');
+    liveFixture=true;
+    await page.click('#portfolio-load');
+    await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='execute');
+    await page.fill('#portfolio-groupLoss','3.5');
+    const input=page.locator('#quant-ui-confirm-input');
+    const ok=page.locator('#quant-ui-confirm-ok');
+    await page.click('#portfolio-save-budget');
+    await ok.click();
+    await input.waitFor();
+    assert.match(await text('#quant-ui-confirm-message'), /mainnet/);
+    assert(await ok.isDisabled());
+    assert(await page.locator('#quant-ui-confirm-dialog').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await input.fill(livePhrase+' ');
+    assert(await ok.isDisabled());
+    await page.keyboard.press('Escape');
+    await input.waitFor({state:'hidden'});
+    assert.equal(budgetRequest.policy.groupLoss,3.25);
+    await page.click('#portfolio-save-budget');
+    await ok.click();
+    await input.waitFor();
+    assert.equal(await input.inputValue(),'');
+    await input.fill(livePhrase);
+    assert(await ok.isEnabled());
+    await ok.click();
+    await page.waitForFunction(()=>document.querySelector('#portfolio-budget-status').textContent.includes("Budgets saved"));
+    assert.equal(budgetRequest.confirmation,livePhrase);
+    assert.equal(budgetRequest.policy.groupLoss,3.5);
+    assert.equal(await input.inputValue(),'');
+    await page.evaluate(()=>{void window.QuantUI.Modal.confirm({message:"Cancel check"})});
+    await page.click('#quant-ui-confirm-cancel');
     await page.click('#cfg-edit');
     await page.setViewportSize({width:1440,height:980});
     const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断'];
@@ -395,7 +433,7 @@ try {
     await password.waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);
     assert.deepEqual(logins, [{ password: 'wrong' }, { password: 'valid' }]);
-    assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), '/api/decision-dispatch/portfolio', '/api/logout']);
+    assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), ...Array(2).fill('/api/decision-dispatch/portfolio'), '/api/logout']);
 
     for (missingAsset of ['/locales/en-US.js', '/locales/modules-en-US.js', '/js/shared/module-locale.js', '/js/shared/i18n.js']) {
         await page.reload();

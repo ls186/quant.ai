@@ -13,7 +13,7 @@ import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { quantEnvironment } from "../quant/environment";
 import { capturePortfolio } from "./capture";
 import type { PortfolioSnapshot } from "./snapshot";
-import { baseline, portfolioPrompt, adjudicate, type Verdict } from "./planner";
+import { baseline, portfolioPrompt, adjudicate, type Verdict, type WaitObservation } from "./planner";
 import { configuration, claimCycle, recordPlan } from "./store";
 import { createLogger } from "../utils/loggerUtils";
 
@@ -25,6 +25,30 @@ type ModelResult = {
 	usage: unknown;
 	finishReason?: string;
 };
+// Read only the most recent eligible decision in this environment, epoch and mode.
+// Never relay old model prose, prior signal permissions or executable identifiers.
+export async function recentWaits(db:Client,s:PortfolioSnapshot):Promise<WaitObservation[]> {
+	if(s.blocks.length || !s.candidates.length)return [];
+	const row=(await db.execute({
+		sql:`SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND mode=?
+			AND as_of>=? AND as_of<? AND updated<=? AND status IN ('reviewed','shadow')
+			AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%'
+			ORDER BY as_of DESC LIMIT 1`,
+		args:[s.environment,s.epoch,s.policy.mode,s.asOf-6*3600000,s.asOf,s.asOf]
+	})).rows[0];
+	if(!row?.proposal || (s.recheck && row.id!==s.recheck.parent))return [];
+	const {readSnapshots}=await import("../database/portfolioArchive");
+	const [last]=await readSnapshots(db,[row]);
+	if(last.blocks.length || last.reviewSignals)return [];
+	const plan=adjudicate(last,JSON.parse(String(row.proposal)),last.asOf);
+	return plan.waits.flatMap(w=>{
+		const candidate=last.candidates.find(c=>c.id===w.candidateId && c.budget.ok);
+		if(!candidate)return [];
+		const {symbol,side,entry,spreadBps}=candidate.quote;
+		return [{symbol,side,entry,spreadBps,at:last.asOf,reason:w.reasonCode}];
+	});
+}
+
 export async function evaluatePortfolio(
 	db: Client,
 	s: PortfolioSnapshot,
@@ -68,9 +92,11 @@ export async function evaluatePortfolio(
 				message: "组合裁决已处理",
 			};
 		}
+		const prior=await recentWaits(db,s).catch(()=>[]);
+		if(deps.now()>=s.expiresAt)throw Error("stale_plan");
 		reason = "portfolio_provider_failed";
 		started = true;
-		result = await deps.complete(portfolioPrompt(s));
+		result = await deps.complete(portfolioPrompt(s,prior));
 		if (result.finishReason !== undefined && result.finishReason !== "stop") {
 			reason =
 				result.finishReason === "length"

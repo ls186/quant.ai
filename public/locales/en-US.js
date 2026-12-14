@@ -1,5 +1,12 @@
 // Exact source strings are the zh-CN fallback. Only opt-in UI elements use this catalog.
 window.QuantEnglish = Object.freeze({
+    "模型选中（不代表成交）": "Model selections (not fills)",
+    "全部规则首选": "All rule picks",
+    "等待重评候选": "Wait recheck candidates",
+    "逐字输入确认短语": "Type the confirmation phrase exactly",
+    "候选比较与等待条件": "Candidate comparison and wait conditions",
+    "等待条件": "Wait condition",
+    "相对上轮变化": "Change since last review",
     "模型未选原因": "Reasons for skipping",
     "初始预算已通过": "Initial budget approved",
     "初始预算已通过，但模型仍以预算为由等待或拒绝。请核对防守姿态与最终定仓限制。": "The model cited budget despite initial approval. Check defensive sizing and final limits.",

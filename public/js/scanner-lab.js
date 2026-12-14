@@ -999,7 +999,7 @@
 			output();
 		}
 	});
-	root.addEventListener("click", (event) => {
+	root.addEventListener("click", async (event) => {
 		const id = event.target.closest("button")?.id;
 		if (id === "sl-progress" && tick) progress.showModal();
 		if (id === "sl-preview") void previewApply();
@@ -1009,7 +1009,7 @@
 			render();
 			names.forEach((k, i) => (control(k).value = old[i]));
 		}
-		if (id === "sl-reload" && (!state || confirm(t("确认重新加载参数并清空本页改动？")))) void open(true);
+		if (id === "sl-reload" && (!state || await window.QuantUI?.Modal?.confirm?.({message:t("确认重新加载参数并清空本页改动？"),tone:"warning"}))) void open(true);
 		if (id === "sl-export" && report) {
 			const a = document.createElement("a");
 			a.href = URL.createObjectURL(

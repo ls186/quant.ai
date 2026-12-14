@@ -2341,7 +2341,8 @@ class TradingMonitor {
     async setOpsSafetyMode(safetyMode, { skipConfirm = false } = {}) {
         const token = sessionStorage.getItem('auth_token');
         if (!token) { this.showToast('ERROR', '请先登录', 'error'); return; }
-        if (!skipConfirm && window.QuantUI?.Modal?.confirm) {
+        if (!skipConfirm) {
+            if (!window.QuantUI?.Modal?.confirm) return;
             const modeMeta = {
                 normal: { title: '确认恢复正常交易模式', msg: '恢复正常模式后，系统将重新允许自动开新仓。请确认当前风控与持仓状态正常。', tone: 'warning', btn: '确认恢复正常' },
                 pause_new_positions: { title: '确认暂停开新仓', msg: '暂停开新仓后，系统将停止建立新仓位，但继续监控并管理现有持仓。', tone: 'warning', btn: '确认暂停开新仓' },
@@ -6766,14 +6767,12 @@ class TradingMonitor {
         const token = sessionStorage.getItem('auth_token');
         if (!token) { this.showToast('ERROR', '请先登录', 'error'); return; }
         if (!positionId) return;
-        const confirmed = window.QuantUI?.Modal?.confirm
-            ? await window.QuantUI.Modal.confirm({
+        const confirmed = await window.QuantUI?.Modal?.confirm?.({
                 title: '确认平仓美股代币合约',
                 message: '确认全平该美股代币合约持仓？该操作将立即提交平仓且不可撤销。',
                 confirmText: '确认全平',
                 tone: 'danger'
-            })
-            : window.confirm(QuantI18n.message('确认全平该美股代币合约持仓？'));
+            });
         if (!confirmed) return;
         try {
             const res = await fetch(`/api/tokenized-stock-contracts/positions/${encodeURIComponent(positionId)}/close`, {
@@ -7478,8 +7477,10 @@ class TradingMonitor {
         const button = event.target?.closest?.('[data-tokenized-suggestion-action]');
         if (!button || button.dataset.tokenizedSuggestionAction !== 'apply') return;
         if (!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
-        const confirmText = window.prompt(QuantI18n.message('输入 PAPER_ONLY 确认影子执行'));
-        if (confirmText !== 'PAPER_ONLY') {
+        const confirmText = 'PAPER_ONLY';
+        if (!await window.QuantUI?.Modal?.confirm?.({
+            message: QuantI18n.message('输入 PAPER_ONLY 确认影子执行'), phrase: confirmText, tone: 'warning'
+        })) {
             this.showToast('TOKENIZED', '已取消影子执行', 'error');
             return;
         }
@@ -8359,14 +8360,12 @@ class TradingMonitor {
         const id = button.dataset.id;
         if (!id || !action) return;
         if (action === 'apply') {
-            const ok = window.QuantUI?.Modal?.confirm
-                ? await window.QuantUI.Modal.confirm({
+            const ok = await window.QuantUI?.Modal?.confirm?.({
                     title: '确认应用复盘参数建议',
                     message: '确认应用这条参数建议？应用前后端会检查当前参数值是否已变化。',
                     confirmText: '确认应用',
                     tone: 'warning'
-                })
-                : window.confirm(QuantI18n.message('确认应用这条参数建议？应用前会检查当前值是否变化。'));
+                });
             if (!ok) return;
         }
         const body = action === 'reject' ? { reason: '前端人工拒绝' } : {};

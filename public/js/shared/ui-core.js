@@ -446,6 +446,12 @@
                     el('h3', { id: 'quant-ui-confirm-title', className: 'panel-title', text: '操作确认' }),
                     el('p', { id: 'quant-ui-confirm-message', className: 'quant-confirm-message' }),
                     el('p', { id: 'quant-ui-confirm-detail', className: 'quant-confirm-detail', hidden: true }),
+                    el('label', { id: 'quant-ui-confirm-field', hidden: true }, [
+                        el('span', { className: 'stat-label', 'data-i18n': true, text: '逐字输入确认短语' }),
+                        el('input', { type:'text', className:'cyber-input', id:'quant-ui-confirm-input',
+                            autocomplete:'off', autocapitalize:'off', spellcheck:'false', translate:'no',
+                            'aria-describedby':'quant-ui-confirm-message' })
+                    ]),
                     el('div', { className: 'quant-confirm-actions' }, [
                         el('button', { type: 'button', id: 'quant-ui-confirm-cancel', className: 'cyber-btn btn-muted', text: '取消' }),
                         el('button', { type: 'button', id: 'quant-ui-confirm-ok', className: 'cyber-btn', text: '确认' })
@@ -454,7 +460,16 @@
             ]);
             document.body.appendChild(dlg);
 
+            const input = dlg.querySelector('#quant-ui-confirm-input');
+            const matches = () => activeConfirm && (activeConfirm.opts.phrase === undefined ||
+                (typeof activeConfirm.opts.phrase === 'string' && activeConfirm.opts.phrase.length > 0 &&
+                    input.value === activeConfirm.opts.phrase));
+            input.addEventListener('input', () => {
+                dlg.querySelector('#quant-ui-confirm-ok').disabled = !matches();
+            });
             const finish = (confirmed) => {
+                if (confirmed && !matches()) return;
+                input.value = '';
                 const current = activeConfirm;
                 activeConfirm = null;
                 if (dlg.open) dlg.close();
@@ -483,6 +498,12 @@
             detailEl.hidden = !detail;
             dlg.querySelector('#quant-ui-confirm-cancel').textContent = cancelText;
             const okBtn = dlg.querySelector('#quant-ui-confirm-ok');
+            const typed = activeConfirm.opts.phrase !== undefined;
+            const input = dlg.querySelector('#quant-ui-confirm-input');
+            dlg.querySelector('#quant-ui-confirm-field').hidden = !typed;
+            input.value = '';
+            input.disabled = !typed;
+            okBtn.disabled = typed;
             okBtn.textContent = confirmText;
             okBtn.className = `cyber-btn${tone === 'danger' ? ' btn-danger' : tone === 'warning' ? ' ops-btn-warning' : ''}`;
             if (typeof dlg.showModal === 'function') {
@@ -490,6 +511,8 @@
             } else {
                 dlg.setAttribute('open', '');
             }
+            window.QuantI18n?.apply?.(dlg);
+            if (typed) input.focus();
         }
 
         function confirm(opts) {

@@ -103,6 +103,16 @@ const p = baseline(s);
 const { entry } = adjudicate(s, p, now);
 assert(entry);
 assert.equal(entry.candidate.quote.symbol, "ADA");
+assert.throws(()=>adjudicate(s,{...p,choices:p.choices.map(c=>c.action==="select" ?
+	{...c,ruleId:entry.candidate.ruleId}:c)},now),/invalid_wait/);
+const contract=JSON.parse(portfolioPrompt(s).split("严格遵守结构，附加字段禁止：")[1].split("\n")[0]);
+const variants=contract.properties.choices.items.oneOf ?? contract.properties.choices.items.anyOf;
+assert.equal(variants.length,3);
+for(const variant of variants) {
+	const waiting=variant.properties.action.const==="wait";
+	assert.equal(!!variant.properties.ruleId,waiting);
+	assert.equal(variant.required.includes("waitFor"),waiting);
+}
 assert(entry.sizing.risk <= 1);
 const defensive = adjudicate(s, { ...p, stance: "defensive" }, now);
 assert(defensive.entry && defensive.entry.sizing.risk <= 0.5);
