@@ -142,6 +142,7 @@ import {
 import {
 	getUsEquityPerformanceSummary,
 	listTokenizedStockCycles,
+	listTokenizedStockCyclesPaged,
 } from "../services/tokenizedStockPortfolioPlanner";
 import { runUsEquityBacktest } from "../services/usEquityBacktestService";
 import {
@@ -2700,7 +2701,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						catalog: undefined,
 						error: String((error as Error)?.message || error),
 					})),
-				listTokenizedStockCycles(20).catch(() => []),
+				listTokenizedStockCyclesPaged({ page: 1, pageSize: 6 }).catch(() => ({
+					items: [],
+					total: 0,
+					page: 1,
+					pageSize: 6,
+					totalPages: 1,
+				})),
 				getUsEquityPerformanceSummary().catch(() => null),
 				listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []),
 				listTokenizedStockRestingOrders({ limit: 30 }).catch(() => []),
@@ -2716,6 +2723,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const warnings: Array<{ source: string; message: string }> = [];
 			if (contextResult.error) warnings.push({ source: "context", message: contextResult.error });
 			if (catalogResult.error) warnings.push({ source: "catalog", message: catalogResult.error });
+			const cyclesList = Array.isArray((cycles as any)?.items) ? (cycles as any).items : [];
+			const cyclesMeta = {
+				total: Number((cycles as any)?.total ?? cyclesList.length),
+				page: Number((cycles as any)?.page ?? 1),
+				pageSize: Number((cycles as any)?.pageSize ?? 6),
+				totalPages: Number((cycles as any)?.totalPages ?? 1),
+			};
 			return c.json({
 				success: true,
 				settings,
@@ -2726,9 +2740,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				restingOrders,
 				recentRestingOrders,
 				context: contextResult.context,
-				cycles,
+				cycles: cyclesList,
+				cyclesMeta,
 				performance,
-				benchmarks: cycles[0]?.snapshot?.benchmarks || null,
+				benchmarks: cyclesList[0]?.snapshot?.benchmarks || null,
 				catalogCount: catalogResult.catalog?.items.length ?? 0,
 				presets: catalogResult.catalog?.presets || [],
 				liveExecutionAllowed: isTokenizedStockLiveExecutionAllowed(),
@@ -2745,6 +2760,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				},
 				warnings,
 			});
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.get("/api/tokenized-stock-contracts/cycles", async (c) => {
+		try {
+			const page = Number(c.req.query("page") || 1);
+			const pageSize = Number(c.req.query("pageSize") || 6);
+			const result = await listTokenizedStockCyclesPaged({ page, pageSize });
+			return c.json({ success: true, ...result });
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}

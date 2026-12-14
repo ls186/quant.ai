@@ -548,14 +548,8 @@ function safeParseJson<T>(raw: unknown, fallback: T): T {
 	}
 }
 
-export async function listTokenizedStockCycles(limit = 20): Promise<UsEquityPortfolioCycleRecord[]> {
-	await ensureCycleTable();
-	const safeLimit = Math.max(1, Math.min(50, Math.floor(limit || 20)));
-	const res = await dbClient.execute({
-		sql: "SELECT * FROM tokenized_stock_contract_cycles ORDER BY as_of DESC LIMIT ?",
-		args: [safeLimit],
-	});
-	return (res.rows as unknown as Record<string, unknown>[]).map((row) => ({
+function mapCycleRow(row: Record<string, unknown>): UsEquityPortfolioCycleRecord {
+	return {
 		id: String(row.id || ""),
 		environment: String(row.environment || ""),
 		executionMode: String(row.execution_mode || "dry_run"),
@@ -570,7 +564,47 @@ export async function listTokenizedStockCycles(limit = 20): Promise<UsEquityPort
 		reason: String(row.reason || ""),
 		asOf: String(row.as_of || ""),
 		updatedAt: String(row.updated_at || ""),
-	}));
+	};
+}
+
+export async function listTokenizedStockCycles(limit = 20): Promise<UsEquityPortfolioCycleRecord[]> {
+	await ensureCycleTable();
+	const safeLimit = Math.max(1, Math.min(50, Math.floor(limit || 20)));
+	const res = await dbClient.execute({
+		sql: "SELECT * FROM tokenized_stock_contract_cycles ORDER BY as_of DESC LIMIT ?",
+		args: [safeLimit],
+	});
+	return (res.rows as unknown as Record<string, unknown>[]).map(mapCycleRow);
+}
+
+export async function listTokenizedStockCyclesPaged(options: {
+	page?: number;
+	pageSize?: number;
+} = {}): Promise<{
+	items: UsEquityPortfolioCycleRecord[];
+	total: number;
+	page: number;
+	pageSize: number;
+	totalPages: number;
+}> {
+	await ensureCycleTable();
+	const pageSize = Math.max(1, Math.min(50, Math.floor(options.pageSize || 6)));
+	const countRes = await dbClient.execute("SELECT COUNT(*) AS cnt FROM tokenized_stock_contract_cycles");
+	const total = Number((countRes.rows[0] as any)?.cnt || 0);
+	const totalPages = Math.max(1, Math.ceil(total / pageSize));
+	const page = Math.max(1, Math.min(totalPages, Math.floor(options.page || 1)));
+	const offset = (page - 1) * pageSize;
+	const res = await dbClient.execute({
+		sql: "SELECT * FROM tokenized_stock_contract_cycles ORDER BY as_of DESC LIMIT ? OFFSET ?",
+		args: [pageSize, offset],
+	});
+	return {
+		items: (res.rows as unknown as Record<string, unknown>[]).map(mapCycleRow),
+		total,
+		page,
+		pageSize,
+		totalPages,
+	};
 }
 
 export async function captureUsEquityPortfolioSnapshot(options: {

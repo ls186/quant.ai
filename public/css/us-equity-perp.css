@@ -542,9 +542,98 @@
 }
 
 .dash-equity-summary[hidden],
+.dash-equity-decision-box[hidden],
+.equity-cycles-pagination[hidden],
 .equity-chart-legend-strip[hidden],
 .equity-recommend-preview[hidden] {
   display: none !important;
+}
+
+/* Main Dashboard Overview -> Right Bottom US Equity Latest Decision */
+.dash-equity-decision-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dash-equity-decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dash-equity-dec-time {
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-equity-decision-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  background: rgba(8, 15, 28, 0.78);
+}
+
+.dash-equity-decision-main {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: #00f0ff;
+}
+
+.dash-equity-decision-meta {
+  font-size: 0.75rem;
+  color: var(--text-dim, #94a3b8);
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-equity-decision-rationale {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-main, #e2e8f0);
+}
+
+.dash-equity-decision-kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.dash-equity-decision-kv > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  background: rgba(15, 23, 42, 0.55);
+  font-size: 0.75rem;
+}
+
+.dash-equity-decision-kv span {
+  color: var(--text-dim, #94a3b8);
+  font-size: 0.7rem;
+}
+
+.dash-equity-decision-kv strong {
+  color: var(--text-main, #f8fafc);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dash-equity-dec-btn {
+  width: 100%;
+  justify-content: center;
 }
 
 .dash-equity-latest {
@@ -621,16 +710,26 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 440px;
+  max-height: 460px;
   overflow-y: auto;
-  padding-right: 2px;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .equity-cycle-item {
+  flex: 0 0 auto;
   border: 1px solid rgba(148, 163, 184, 0.2);
   border-radius: 6px;
   background: rgba(15, 23, 42, 0.52);
-  overflow: hidden;
+}
+
+.equity-cycles-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
 }
 
 .equity-cycle-summary {

@@ -6,7 +6,7 @@
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261215-equity6">
+        <link rel="preload" as="script" href="/js/main.js?v=20261215-equity8">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
-    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity7">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity8">
 </head>
 <body data-auth-locked>
 
@@ -502,6 +502,27 @@
                                 </div>
                                 <div class="log-content custom-scroll" id="decision-content">
                                     <p>初始化加载...</p>
+                                </div>
+                                <div class="dash-equity-decision-box" id="dash-equity-decision-panel" hidden>
+                                    <div class="dash-equity-decision-head">
+                                        <div class="dash-equity-title-group">
+                                            <span class="dash-equity-title" data-i18n>美股永续最新决策</span>
+                                            <span class="equity-cycle-status" id="dash-equity-dec-status" data-status="hold">--</span>
+                                            <span class="equity-session-badge dash-equity-session" id="dash-equity-dec-session" data-session="closed">--</span>
+                                        </div>
+                                        <span class="text-dim dash-equity-dec-time" id="dash-equity-dec-time" translate="no">--</span>
+                                    </div>
+                                    <div class="dash-equity-decision-card">
+                                        <div class="dash-equity-decision-main" id="dash-equity-dec-headline">--</div>
+                                        <div class="dash-equity-decision-meta" id="dash-equity-dec-meta" translate="no">--</div>
+                                        <p class="dash-equity-decision-rationale" id="dash-equity-dec-rationale" translate="no">--</p>
+                                        <div class="dash-equity-decision-kv">
+                                            <div><span data-i18n>目标标的</span><strong id="dash-equity-dec-target" translate="no">--</strong></div>
+                                            <div><span data-i18n>止损 / 止盈</span><strong id="dash-equity-dec-sltp" translate="no">--</strong></div>
+                                            <div><span data-i18n>本轮回执</span><strong id="dash-equity-dec-receipt">--</strong></div>
+                                        </div>
+                                        <button type="button" class="cyber-btn dash-equity-dec-btn" id="dash-open-us-equity-decision" data-i18n>查看美股决策详情</button>
+                                    </div>
                                 </div>
                             </section>
                     </div>
@@ -1572,8 +1593,13 @@
                                             <button type="button" class="cyber-btn" id="equity-decision-run" data-i18n>立即运行组合决策</button>
                                         </div>
                                         <div class="equity-wait-banner" id="equity-wait-banner" hidden></div>
-                                        <div class="equity-cycles-list" id="equity-cycles-list">
+                                        <div class="equity-cycles-list custom-scroll" id="equity-cycles-list">
                                             <div class="equity-empty" data-i18n>正在加载决策历史…</div>
+                                        </div>
+                                        <div class="equity-cycles-pagination" id="equity-cycles-pagination" hidden>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cycles-prev" data-i18n>上一页</button>
+                                            <span class="equity-refresh-meta" id="equity-cycles-page-info">--</span>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cycles-next" data-i18n>下一页</button>
                                         </div>
                                     </div>
                                 </div>
@@ -1660,8 +1686,8 @@
                                         <label class="equity-config-field">
                                             <span class="equity-config-label" data-i18n>方向</span>
                                             <select id="equity-limit-side" class="cyber-input">
-                                                <option value="long">long</option>
-                                                <option value="short">short</option>
+                                                <option value="long">做多 (long)</option>
+                                                <option value="short">做空 (short)</option>
                                             </select>
                                         </label>
                                         <label class="equity-config-field">
@@ -1880,30 +1906,30 @@
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>执行模式</span>
                                         <select id="equity-cfg-execution-mode" class="cyber-input">
-                                            <option value="dry_run">dry_run</option>
-                                            <option value="testnet">testnet</option>
-                                            <option value="live">live</option>
+                                            <option value="dry_run">模拟演练 (dry_run)</option>
+                                            <option value="testnet">测试网执行 (testnet)</option>
+                                            <option value="live">正式盘实盘 (live)</option>
                                         </select>
                                     </label>
                                     <label class="equity-config-field equity-config-field-inline">
-                                        <span class="equity-config-label" data-i18n>正式盘实盘闸门 (live)</span>
+                                        <span class="equity-config-label" data-i18n>正式盘实盘开关</span>
                                         <input id="equity-cfg-live-enabled" type="checkbox" />
                                     </label>
 
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>决策驱动模式</span>
                                         <select id="equity-cfg-decision-mode" class="cyber-input">
-                                            <option value="quant_ai">quant_ai</option>
-                                            <option value="quant_only">quant_only</option>
-                                            <option value="ai_only">ai_only</option>
+                                            <option value="quant_ai">量化信号 + AI 裁决</option>
+                                            <option value="quant_only">纯量化直通</option>
+                                            <option value="ai_only">仅 AI 组合</option>
                                         </select>
                                     </label>
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>周末防跳空策略</span>
                                         <select id="equity-cfg-weekend-guard" class="cyber-input">
-                                            <option value="block_new">block_new</option>
-                                            <option value="close_before_weekend">close_before_weekend</option>
-                                            <option value="allow">allow</option>
+                                            <option value="block_new">周五尾盘禁开新仓</option>
+                                            <option value="close_before_weekend">周五尾盘自动平仓</option>
+                                            <option value="allow">不限制</option>
                                         </select>
                                     </label>
                                     <label class="equity-config-field equity-config-field-inline">
@@ -4716,8 +4742,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261215-equity6"></script>
-    <script src="/locales/modules-en-US.js?v=20261215-equity6"></script>
+    <script src="/locales/en-US.js?v=20261215-equity8"></script>
+    <script src="/locales/modules-en-US.js?v=20261215-equity8"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5119,8 +5145,8 @@
     <script src="/js/portfolio-monitor.js?v=20261214-admission1"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261215-equity6"></script>
-    <script src="/js/us-equity-perp.js?v=20261215-equity6"></script>
+    <script src="/js/main.js?v=20261215-equity8"></script>
+    <script src="/js/us-equity-perp.js?v=20261215-equity8"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
