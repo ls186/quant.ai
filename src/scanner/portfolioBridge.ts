@@ -1,6 +1,6 @@
 import type {Client} from "@libsql/client";
 import { getMarketScanner } from "./marketScanner";
-import { installScannerSignalBridge, uninstallScannerSignalBridge, getScannerSignalBridgeStatus } from "./signalBridge";
+import { withPortfolioQuota, installScannerSignalBridge, uninstallScannerSignalBridge, getScannerSignalBridgeStatus } from "./signalBridge";
 import { createPortfolioBatcher, freshSignals, skipped } from "./portfolioSignals";
 import { configuration } from "../portfolio/store";
 import { loadDispatchConfig, portfolioScanReady } from "../services/decisionDispatch";
@@ -47,8 +47,8 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
                 await getOperationMode() !== "trading_loop" || (await configuration(db)).epoch !== epoch ||
                 quantEnvironment().id !== environment || !valid())
                 return skipped("portfolio_event_suppressed");
-            return dispatchDecision({dispatchKind:"portfolio", epoch, cycle:"event-"+batch.closedAt, signalBatch:batch},
-                "scanner",async()=>skipped("dispatch_required"));
+            return withPortfolioQuota(batch, () => dispatchDecision({dispatchKind:"portfolio", epoch, cycle:"event-"+batch.closedAt, signalBatch:batch},
+                "scanner",async()=>skipped("dispatch_required")));
         });
         const owner = {epoch,environment,stop:batcher.stop};
         active = owner;

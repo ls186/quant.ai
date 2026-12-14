@@ -254,6 +254,8 @@ if (emergency) {
 	await recoverPortfolio(db, client);
 	assert.equal(submitted, 2);
 	assert.equal(stopPosts, 1);
+	assert.equal((await db.execute("SELECT fee FROM trades WHERE type='open'")).rows[0].fee,0.01);
+	assert.equal((await db.execute("SELECT fee FROM trades WHERE type='close'")).rows[0].fee,0.02);
 	assert.equal(
 		(await db.execute("SELECT count(*) n FROM positions WHERE ABS(quantity)>0"))
 			.rows[0].n,
@@ -302,9 +304,15 @@ if (emergency) {
 	// A new plan can only reduce the exact position. Use a completed candle below
 	// the original stop and a recovered mark, so independent protection remains active.
 	await db.execute("UPDATE positions SET opened_at=datetime('now','-2 hours')");
+	assert.equal((await db.execute("SELECT fee FROM trades WHERE type='open'")).rows[0].fee, 0.01);
 	const original = order;
 	const oldCandles = client.getFuturesCandles.bind(client);
 	Object.assign(client, {
+		getExecutionFills: async () => [0,1].map(i=>({
+			id: "exit-"+i, contract:original.contract, side:"sell", positionSide:"long",
+			orderId:"988", quantity:original.size/2, price:100, fee:i ? 0.002 : 0.003,
+			feeCurrency:"USDT", timestamp:Date.now(),
+		})),
 		getFuturesCandles: async (...args: any[]) => {
 			const bars = await oldCandles(...args);
 			const last = bars.at(-1);
@@ -388,6 +396,9 @@ if (emergency) {
 			.length,
 		0,
 	);
+	const closed = (await db.execute("SELECT fee,pnl FROM trades WHERE type='close'")).rows[0];
+	assert.equal(closed.fee,0.015);
+	assert.equal(closed.pnl,-0.015);
 	db.close();
 	console.log("PASS portfolio adapter");
 	execFileSync(

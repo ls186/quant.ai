@@ -1,6 +1,12 @@
 // Exact source strings are the zh-CN fallback. Only opt-in UI elements use this catalog.
 window.QuantEnglish = Object.freeze({
     '组合交易监控': 'Portfolio execution monitor',
+    '查看组合详情': 'View portfolio details',
+    '只读复核': 'Read-only review',
+    '开仓手续费 (USDT)': 'Entry fee (USDT)',
+    '影子模式': 'Shadow mode',
+    '传统 AI 决策': 'Legacy AI decision',
+    '旧版决策与审计': 'Legacy decisions and audit',
     '组合决策': 'Portfolio decision',
     '混合模式保留周期评估，扫描命中时可提前复核整个组合。仅事件模式跳过周期选仓。事件需要统一调度，不走扫描器下单通道。': 'Hybrid mode adds event-driven portfolio reviews to scheduled decisions. Events-only mode skips scheduled selection. Events require unified dispatch and cannot submit scanner orders.',
     '组合触发方式': 'Portfolio trigger',

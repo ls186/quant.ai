@@ -52,9 +52,34 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
   const uid = context.position?.position_uid ? String(context.position.position_uid) : null;
   const exchangePositions = uid ? undefined : await client.getPositions(2, { forceRefresh: true });
   if (exchangePositions) validateExchangePositions(exchangePositions);
-  const rate = await getTakerFeeRate(client, request.contract);
-  const fee = calculateRoundTripFee({ entryPrice: plan.entryPrice, exitPrice: order.price,
-    quantity: order.quantity, quantoMultiplier: plan.multiplier, takerRate: rate });
+  // Only a settled portfolio entry has an authoritative entry commission here.
+  // An emergency exit during entry recovery is reconciled separately by settleFlat.
+  const entry = uid && context.position?.opened_strategy === "portfolio" ? (await db.execute({
+    sql: `SELECT json_extract(a.receipt,'$.fee') fee,json_extract(a.receipt,'$.quantity') quantity
+      FROM ai_position_theses h JOIN ai_portfolio_actions a ON a.cycle_id=h.cycle_id
+      WHERE h.environment=? AND h.uid=? AND h.revision=1 AND a.action='select' AND a.status='settled'
+      AND json_extract(a.receipt,'$.uid')=? AND json_extract(a.receipt,'$.orderId')=?`,
+    args: [env.id, uid, uid, String(context.position.entry_order_id)]
+  })).rows[0] : undefined;
+  let fee: number;
+  if (entry) {
+    const fills = (await client.getExecutionFills(request.contract, {
+      startTime: Date.parse(intent.created_at) - 60_000, endTime: Date.now() + 5000,
+      expectedOrder: {id:order.id, quantity:order.quantity},
+    })).filter(f => f.orderId === order.id);
+    if (!Number.isFinite(entry.fee) || !(Number(entry.quantity) >= order.quantity) ||
+        !fills.length || new Set(fills.map(f=>f.id)).size !== fills.length ||
+        fills.some(f => !f.id || f.contract !== request.contract || f.positionSide !== plan.side ||
+          f.side !== (plan.side === "long" ? "sell" : "buy") || !Number.isFinite(f.fee) ||
+          f.feeCurrency !== "USDT" || !Number.isFinite(f.quantity) || f.quantity <= 0) ||
+        Math.abs(fills.reduce((sum,f)=>sum+f.quantity,0)-order.quantity) > 1e-9)
+      throw Error("portfolio_exit_fills_unverified");
+    fee = Number(entry.fee) * order.quantity / Number(entry.quantity) + fills.reduce((sum,f)=>sum+f.fee,0);
+  } else {
+    const rate = await getTakerFeeRate(client, request.contract);
+    fee = calculateRoundTripFee({ entryPrice: plan.entryPrice, exitPrice: order.price,
+      quantity: order.quantity, quantoMultiplier: plan.multiplier, takerRate: rate });
+  }
   const pnl = (order.price - plan.entryPrice) * (plan.side === "long" ? 1 : -1) * order.quantity * plan.multiplier - fee;
   const tx = await db.transaction("write");
   try {

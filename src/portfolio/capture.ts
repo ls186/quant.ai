@@ -40,8 +40,8 @@ function optional(x: unknown) {
 		? null
 		: Number(x);
 }
-async function readMarket(
-	client: IExchangeClient,
+export async function readMarket(
+	client: Pick<IExchangeClient,"getFuturesCandles"|"getContractInfo"|"getFundingRate"|"getOpenInterest"|"getOrderBook">,
 	symbol: string,
 	now: () => number,
 ): Promise<Market> {

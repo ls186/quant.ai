@@ -27,6 +27,12 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (url.pathname === '/api/logs') {
+            const member=request.headers().authorization==='Bearer mock-session';
+            const portfolio={id:'b'.repeat(64),source:'scanner',triggerSymbols:'SOL / ETH',mode:'execute',
+                model:'fixture',status:'settled',symbol:'SOL',side:'long',price:101,quantity:1,fee:0.00687704};
+            return route.fulfill({json:{logs:member?[{timestamp:1700000000000,portfolio}]:[],total:member?1:0}});
+        }
         if (url.pathname === '/api/system/mode') return route.fulfill({json: {
             success:true, mode:'trading_loop', tradingLoopsEnabled:true,
         }});
@@ -152,7 +158,12 @@ try {
     assert.equal(await text('#login-btn'), '退出');
     assert.equal(await text('#overview-title'), '交易总览');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), 'mock-session');
+    await page.evaluate(()=>window.monitor.loadLogsData());
+    assert.match(await text('#decision-content'),/组合决策/);
+    assert.match(await text('#decision-content'),/0.00687704/);
+    assert.doesNotMatch(await text('#decision-meta-simple'),/#0/);
     await account.selectOption('en-US');
+    assert.match(await text('#decision-content'),/Portfolio decision/);
     await page.click('#account-menu-button');
     await page.evaluate(() => window.monitor.loadPositionsData());
     assert.equal(await text('#positions-body [data-close-position]'), 'Close');

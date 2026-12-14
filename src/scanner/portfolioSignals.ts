@@ -60,6 +60,30 @@ export function skipped(reasonCode: string): DispatchOutcome {
     return { started: false, completed: false, reasonCode, message: "本次扫描未转交组合决策" };
 }
 
+// Both the production bridge and read-only comparisons use the same ordering,
+// freshness and direction-conflict rules. A conflict excludes the entire symbol.
+export function rankSignalBatch<T>(items: T[], evidence: (item:T)=>BridgeEvidence, now:number) {
+    const fresh = items.filter(item=>{
+        const age = now - evidence(item).timestamp;
+        return age>=0 && age<signalLifetime;
+    });
+    const directions = new Map<string, Set<string>>();
+    for (const item of fresh) {
+        const {symbol,side} = evidence(item);
+        if (!directions.has(symbol)) directions.set(symbol,new Set());
+        directions.get(symbol)!.add(side);
+    }
+    const rank = (e:BridgeEvidence)=>["S","A","B","C"].indexOf(e.grade);
+    fresh.sort((a,b)=>{
+        const x=evidence(a), y=evidence(b);
+        return rank(x)-rank(y) || y.score-x.score || y.timestamp-x.timestamp;
+    });
+    return fresh.filter(item=>{
+        const {symbol}=evidence(item);
+        return directions.get(symbol)?.size===1 && directions.delete(symbol);
+    }).slice(0,5);
+}
+
 // Share a model call across simultaneous bridge events. Never report a dropped signal as forwarded.
 export function createPortfolioBatcher(send: (batch: SignalBatch) => Promise<DispatchOutcome>, delay = 500) {
     type Item = { event: BridgeEvidence; resolve: (result: DispatchOutcome) => void };
@@ -70,17 +94,9 @@ export function createPortfolioBatcher(send: (batch: SignalBatch) => Promise<Dis
         timer = undefined;
         const items = pending;
         pending = [];
-        const selected: Item[] = [];
-        const seen = new Set<string>();
-        const rank = (e: BridgeEvidence) => ["S","A","B","C"].indexOf(e.grade);
-        for (const item of items.sort((a,b) => rank(a.event)-rank(b.event) || b.event.score-a.event.score)) {
-            const e = item.event;
-            if (seen.has(e.symbol) || selected.length >= 5 || e.timestamp > Date.now() || Date.now()-e.timestamp >= signalLifetime) {
-                item.resolve(skipped("portfolio_signal_skipped"));
-                continue;
-            }
-            selected.push(item);
-            seen.add(e.symbol);
+        const selected = rankSignalBatch(items,item=>item.event,Date.now());
+        for (const item of items) {
+            if (!selected.includes(item)) item.resolve(skipped("portfolio_signal_skipped"));
         }
         if (!selected.length) return;
         let outcome: DispatchOutcome;

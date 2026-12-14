@@ -4400,19 +4400,7 @@ export async function runUnifiedScannerAuto(input:{symbol:string;side:DirectSide
     message:called?`扫描快速 AI ${completed?'评估完成':'评估失败或结论无效'}：${result==='pass'?'转交主决策':'已处理'}；未形成逐仓结论的不更新覆盖`:'扫描快速 AI 被原有准入或冷却规则拦截'};
 }
 
-async function forwardToDecision(
-	symbol: string,
-	details: string,
-	signal: BridgeSignal,
-	positionCycle?: {
-		candidateId?: string | null;
-		targetProfile?: PositionCycleTargetProfile | null;
-    side?: DirectSide;
-		rrReadOnly?: boolean;
-		portfolio?: {submit: PortfolioSink; original: Signal; effectiveGrade: string};
-	},
-	run: typeof runDecisionOnce = runDecisionOnce,
-): Promise<DecisionForwardResult> {
+async function reserveReviewQuota(hourly: boolean): Promise<{release: () => void} | (DecisionForwardResult & {release?: never})> {
 	const releaseMinuteSlot = reserveScannerReviewSlot(llmMinuteWindow, 60_000, llmMaxPerMinute);
 	if (!releaseMinuteSlot) {
 		logger.warn(`LLM 触发已达每分钟上限：${llmMaxPerMinute}`);
@@ -4423,7 +4411,7 @@ async function forwardToDecision(
 		};
 	}
 	let releaseHourSlot: (() => void) | undefined;
-	if (positionCycle?.targetProfile) {
+	if (hourly) {
 		const cfg = await loadScannerConfig();
 		const maxPerHour = Math.max(1, Math.floor(Number(cfg.positionCycleLlmMaxPerHour || 6)));
 		releaseHourSlot = reserveScannerReviewSlot(positionCycleLlmHourWindow, 60 * 60_000, maxPerHour);
@@ -4437,9 +4425,40 @@ async function forwardToDecision(
 			};
 		}
 	}
+	return { release() { releaseMinuteSlot(); releaseHourSlot?.(); } };
+}
+
+export async function withPortfolioQuota(
+	batch: import("./portfolioSignals").SignalBatch,
+	send: () => Promise<import("../services/decisionDispatch").DispatchOutcome>,
+) {
+	const quota = await reserveReviewQuota(batch.signals.some(s => !!s.profile));
+	if (!quota.release) return skipped(quota.reasonCode);
+	// Keep the slot on an ambiguous error. Only a confirmed skip refunds it.
+	const result = await send();
+	if (!result.started) quota.release();
+	return result;
+}
+
+async function forwardToDecision(
+	symbol: string,
+	details: string,
+	signal: BridgeSignal,
+	positionCycle?: {
+		candidateId?: string | null;
+		targetProfile?: PositionCycleTargetProfile | null;
+    side?: DirectSide;
+		rrReadOnly?: boolean;
+		portfolio?: {submit: PortfolioSink; original: Signal; effectiveGrade: string};
+	},
+	run: typeof runDecisionOnce = runDecisionOnce,
+): Promise<DecisionForwardResult> {
 	// Portfolio batches may contain several signals. Never bind an entire batch to
 	// one legacy scanner order or carry that identity into the scheduler timer.
 	const destination = positionCycle?.portfolio;
+	// A portfolio slot is reserved once the batch has been selected.
+	const quota = destination ? undefined : await reserveReviewQuota(!!positionCycle?.targetProfile);
+	if (quota && !quota.release) return quota;
 	const evidence = destination && scannerEvidence(destination.original, symbol, positionCycle?.side || "",
 		destination.effectiveGrade, signal.forwardEvaluation, !!positionCycle?.rrReadOnly, positionCycle?.targetProfile);
 	const outcome = destination
@@ -4464,8 +4483,7 @@ async function forwardToDecision(
 		},
 	}));
 	if (!outcome.started) {
-		releaseMinuteSlot();
-		releaseHourSlot?.();
+		quota?.release();
 		const reasonCode = `llm_not_started_${normalizeForwardReasonCode(outcome.reasonCode)}`;
 		return {
 			forwarded: false,

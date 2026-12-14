@@ -44,7 +44,7 @@ async function settleFlat(
 	const symbol = contract.replace(/_USDT$/, "");
 	const trades = (
 		await db.execute({
-			sql: "SELECT type,order_id,quantity FROM trades WHERE position_uid=? AND symbol=? AND side=? AND status='filled'",
+			sql: "SELECT id,type,order_id,quantity FROM trades WHERE position_uid=? AND symbol=? AND side=? AND status='filled'",
 			args: [uid, symbol, side],
 		})
 	).rows;
@@ -63,6 +63,7 @@ async function settleFlat(
 		throw Error("flat_trade_conflict");
 
 	const fillIds = new Set<string>();
+	const fees = new Map<string, number>();
 	for (const trade of trades) {
 		const expected = {
 			id: String(trade.order_id),
@@ -98,6 +99,7 @@ async function settleFlat(
 			)
 				throw Error("flat_fill_conflict");
 			fillIds.add(f.id);
+			fees.set(expected.id,(fees.get(expected.id) ?? 0) + f.fee);
 		}
 	}
 	const orders = await client.getPendingOrderRisk();
@@ -119,11 +121,29 @@ async function settleFlat(
 	)
 		throw Error("flat_inventory_conflict");
 	await check();
+	// Protection failure may have closed the position before normal settlement.
+	// Replace provisional costs only after all fills and the flat book agree.
+	const entryFee = fees.get(orderId)!;
+	const tx = await db.transaction("write");
+	try {
+		for (const trade of trades) {
+			const fee = trade.type === "open" ? entryFee :
+				fees.get(String(trade.order_id))! + entryFee * Number(trade.quantity) / qty;
+			const updated = await tx.execute({
+				sql: `UPDATE trades SET pnl=CASE WHEN type='close' THEN pnl+(fee-?) ELSE pnl END,fee=?
+					WHERE id=? AND position_uid=? AND order_id=? AND type=? AND quantity=? AND status='filled'`,
+				args: [fee,fee,trade.id,uid,trade.order_id,trade.type,trade.quantity],
+			});
+			if (updated.rowsAffected !== 1) throw Error("flat_trade_changed");
+		}
+		await tx.commit();
+	} finally { tx.close(); }
 	// Retain the account halt and stop journal. Only the entry risk is reconciled here.
 	return finishReservation(db, id, pending, "released", "closed_after_fill", {
 		uid,
 		orderId,
 		quantity: qty,
+		fee: entryFee,
 		closeOrders: exits.map((t) => t.order_id),
 		fillIds: [...fillIds],
 	});
@@ -308,14 +328,15 @@ async function reconcile(
 			});
 		const existing = (
 			await tx.execute({
-				sql: "SELECT position_uid,quantity FROM trades WHERE symbol=? AND order_id=? AND type='open'",
+				sql: "SELECT id,position_uid,side,quantity,status FROM trades WHERE symbol=? AND order_id=? AND type='open'",
 				args: [q.symbol, orderId],
 			})
 		).rows;
 		if (
 			existing.length > 1 ||
 			(existing.length &&
-				(existing[0].position_uid !== uid ||
+				(existing[0].position_uid !== uid || existing[0].side !== q.side ||
+					existing[0].status !== "filled" ||
 					Math.abs(Number(existing[0].quantity) - qty) > 1e-9))
 		)
 			throw Error("recovery_trade_conflict");
@@ -335,6 +356,14 @@ async function reconcile(
 					timestamp,
 				],
 			});
+		else {
+			// The trade tool writes a provisional taker estimate. The verified
+			// fills above are authoritative, including zero fees and rebates.
+			await tx.execute({
+				sql: "UPDATE trades SET fee=? WHERE id=? AND position_uid=? AND order_id=?",
+				args: [fee, existing[0].id, uid, orderId],
+			});
+		}
 		const thesis = {
 			id: v.entry.candidate.id,
 			exitPermission: s.exitPermission,

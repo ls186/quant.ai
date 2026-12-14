@@ -6,6 +6,7 @@ import type { ScannerBridgeTerminalEvent } from "../../src/scanner/types/decisio
 Object.assign(process.env, {
 	TRADING_LOOPS_ENABLED: "true",
 	SCANNER_BRIDGE_MIN_GRADE: "S",
+	SCANNER_LLM_TRIGGER_MAX_PER_MINUTE: "1",
 	SCANNER_LLM_TRIGGER_MIN_GRADE: "S",
 });
 const { bootstrapSchema } = await import("../../src/database/bootstrapSchema");
@@ -13,7 +14,7 @@ const { quantDb: db } = await import("../../src/quant/storage");
 await bootstrapSchema(db);
 await (await import("../../src/system/operationMode")).setOperationMode("trading_loop");
 const { scannerEventBus: bus } = await import("../../src/scanner/utils/eventBus");
-const { installScannerSignalBridge, uninstallScannerSignalBridge, getScannerSignalBridgeStatus: status,
+const { withPortfolioQuota, installScannerSignalBridge, uninstallScannerSignalBridge, getScannerSignalBridgeStatus: status,
 	__signalBridgeTesting: bridge } = await import("../../src/scanner/signalBridge");
 const { bridgeOrderContext } = await import("../../src/scanner/utils/bridgeOrderRecovery");
 const { buildScannerBridgeHealth } = await import("../../src/scanner/bridgeHealth");
@@ -26,14 +27,14 @@ const original: Signal = {
 	marketData: { assetClass: "crypto_perp", symbol: "TRX", timestamp, price: 1 },
 };
 let calls = 0;
-const batcher = createPortfolioBatcher(async batch => {
+const batcher = createPortfolioBatcher(batch => withPortfolioQuota(batch, async () => {
 	calls++;
 	assert.equal(bridgeOrderContext.getStore(), undefined);
 	assert.deepEqual(batch.signals.map(e => [e.signalId, e.side, e.readOnly, e.winProbability]),
 		[["fixture-1", "short", false, 0.8], ["fixture-2", "short", true, 0.8]]);
 	return {started: true, completed: true, openedPosition: true, openedSignalId: original.id,
 		message: "fixture", reasonCode: "settled"};
-}, 10);
+}), 10);
 try {
 	await installScannerSignalBridge(() => true, batcher.submit);
 	const installed = status();
@@ -58,6 +59,12 @@ try {
 			side:s.direction, rrReadOnly:i===1,
 			portfolio:{submit:batcher.submit, original:s, effectiveGrade:s.grade},
 		}, async () => {throw Error("legacy decision called");})));
+	assert.equal(calls, 1);
+	const throttled = await bridge.forwardToDecision("TRX", "scanner:high_quality_signal", {
+		...original, signalId:original.id, timestamp:new Date(timestamp).toISOString(),
+	}, {side:"short", portfolio:{submit:batcher.submit,original,effectiveGrade:"S"}});
+	assert.equal(throttled.forwarded, false);
+	assert.equal(throttled.outcome?.reasonCode, "llm_rate_limited");
 	assert.equal(calls, 1);
 	assert(outcomes.every(r => r.forwarded));
 	assert.deepEqual(outcomes.map(r=>r.outcome?.openedPosition), [true, false]);

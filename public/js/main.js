@@ -6,6 +6,20 @@ class TradingMonitor {
                 this.equityChart, this.tradeChartInstance, this.tokenizedStockContracts?.chartInstance];
             for (const chart of charts) chart?.applyOptions({ localization: { locale } });
             if (this.tradeCandleSeries) this.updateChartPosition();
+            if (this.latestDecisionLog) this.renderLatestLog(this.latestDecisionLog);
+            document.querySelectorAll('.decision-history-card[data-index]').forEach(card => {
+                const index = Number(card.dataset.index), log = this.decisionsCache?.[index];
+                if (!log) return;
+                if (!log.portfolio) {
+                    const label = card.querySelector('.decision-history-iteration');
+                    if (label) label.textContent = this.legacyRecordLabel(log);
+                    return;
+                }
+                const template = document.createElement('template');
+                template.innerHTML = this.renderPortfolioDecision(log, index);
+                card.replaceChildren(...template.content.firstElementChild.childNodes);
+                window.QuantI18n.apply(card);
+            });
         });
         this.cryptoPrices = new Map();
         this.accountData = null;
@@ -2927,34 +2941,52 @@ class TradingMonitor {
         }
     }
 
+    legacyRecordLabel(log) {
+        return Number(log.iteration) > 0 ? window.QuantI18n.t('传统 AI 决策') + ' #' + log.iteration
+            : window.QuantI18n.t('旧版决策与审计');
+    }
+
+    renderLatestLog(log) {
+        const time = new Date(log.timestamp).toLocaleTimeString(document.documentElement.lang);
+        this.setTxt('decision-meta-simple', log.portfolio ? time : this.legacyRecordLabel(log) + ' // ' + time);
+        const content = document.getElementById('decision-content');
+        if (!content) return;
+        let markup;
+        if (log.portfolio) markup = this.renderPortfolioDecision(log);
+        else {
+            const actions = this.parseActionList(log.actionsTaken);
+            markup = this.renderDecisionPanel(log, actions, this.buildDecisionViewModel(log, actions));
+        }
+        if (content._decisionMarkup !== markup) {
+            content.innerHTML = markup;
+            content._decisionMarkup = markup;
+            window.QuantI18n.apply(content);
+        }
+    }
+
     async loadLogsData() {
         try {
-            const data = await this.fetchJsonOnce('logs-latest', '/api/logs?limit=1', {
+            const token = this.isLoggedIn ? sessionStorage.getItem('auth_token') : null;
+            const scope = token ? 'member-' + (this._decisionSession || 0) : 'guest';
+            const data = await this.fetchJsonOnce('logs-latest-' + scope, '/api/logs?limit=1', {
                 timeoutMs: 10000,
-                cacheMs: 5000
+                cacheMs: 5000,
+                fetchOptions: token ? {headers: {Authorization: 'Bearer ' + token}} : {}
             });
+            if (token !== (this.isLoggedIn ? sessionStorage.getItem('auth_token') : null)) return;
             if(data.logs && data.logs.length > 0) {
                 const log = data.logs[0];
                 this.latestDecisionLog = log;
-                const actions = this.parseActionList(log.actionsTaken);
-                const decisionView = this.buildDecisionViewModel(log, actions);
-                this.setTxt('decision-meta-simple', `#${log.iteration} // ${new Date(log.timestamp).toLocaleTimeString()}`);
-                const content = document.getElementById('decision-content');
-                const markup = this.renderDecisionPanel(log, actions, decisionView);
-                // 同一条决策轮询时保留摘要入口的键盘焦点。
-                if (content && content._decisionMarkup !== markup) {
-                    content.innerHTML = markup;
-                    content._decisionMarkup = markup;
-                }
+                this.renderLatestLog(log);
             } else {
                 const content = document.getElementById('decision-content');
                 this.latestDecisionLog = null;
+                this.setTxt('decision-meta-simple', '—');
                 if (content) {
                     content.innerHTML = '<div class="decision-empty-state">暂无新的决策内容。</div>';
                     content._decisionMarkup = null;
                 }
             }
-            if (this.isLoggedIn && this.isActiveTab('tab-ai-logs')) this.loadDecisionsHistory();
         } catch (e) {
             const content = document.getElementById('decision-content');
             if (content && !content._decisionMarkup) {
@@ -3476,7 +3508,7 @@ class TradingMonitor {
                 <header class="decision-detail-hero is-${view.tone}">
                     <div class="decision-detail-hero-top">
                         <span>${this.escapeHtml(eyebrow)} · ${this.escapeHtml(fullTimeText)}</span>
-                        <span class="decision-history-iteration">#${this.escapeHtml(log.iteration || '--')}</span>
+                        <span class="decision-history-iteration">${this.escapeHtml(this.legacyRecordLabel(log))}</span>
                     </div>
                     <div class="decision-detail-hero-main">
                         <strong class="decision-verdict decision-detail-verdict is-${view.tone}">${this.escapeHtml(view.verdict)}</strong>
@@ -3594,27 +3626,36 @@ class TradingMonitor {
         if (next) next.disabled = this.decisionsPage >= totalPages;
     }
 
+    renderPortfolioDecision(log, index) {
+        const p = log.portfolio, t = key => window.QuantI18n.t(key);
+        const esc = v => this.escapeHtml(String(v ?? '—'));
+        const choice = p.symbol ? p.symbol + ' ' + (p.side==='long'?t('做多'):p.side==='short'?t('做空'):'')
+            : p.choice==='cash'?t('保留现金'):p.choice==='keep'?t('维持持仓'):'—';
+        const ms = n => Number.isFinite(n) ? n+' ms' : '—';
+        const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
+        const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration)>0 ? 'periodic' : 'review');
+        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':'只读复核');
+        const state = p.mode === 'execute' ? t('组合执行') : t('影子模式');
+        const detail = index === undefined;
+        return `<article class="decision-history-card is-neutral" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>
+            <div class="decision-history-main">
+                <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
+                <span class="decision-chip">${esc(trigger)}</span>
+                <span class="decision-chip">${esc(state)} · <span translate="no">${esc(p.status)}</span></span></div>
+                <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))}${p.reason ? ' · <span translate="no">'+esc(p.reason)+'</span>' : ''}</p>
+            </div>
+            <div class="decision-history-metrics">
+                ${metric('成交量 / 均价',p.quantity>0?p.quantity+' / '+p.price:'—')}
+                ${metric('止损价',p.stop)}${metric('保护空窗',ms(p.gap))}
+                ${Number.isFinite(p.fee)?metric('开仓手续费 (USDT)',p.fee):''}
+                ${Number.isFinite(p.localNet)?metric('本地已实现净额 (USDT)',p.localNet.toFixed(8)):''}
+            </div>
+            ${detail ? '<button type="button" class="cyber-btn" data-open-latest-decision>'+esc(t('查看组合详情'))+'</button>' : ''}
+        </article>`;
+    }
+
     renderDecisionHistoryCard(log, index) {
-        if (log.portfolio) {
-            const p = log.portfolio, t = key => window.QuantI18n.t(key);
-            const esc = v => this.escapeHtml(String(v ?? '—'));
-            const choice = p.symbol ? p.symbol + ' ' + (p.side==='long'?t('做多'):p.side==='short'?t('做空'):'')
-                : p.choice==='cash'?t('保留现金'):p.choice==='keep'?t('维持持仓'):'—';
-            const ms = n => Number.isFinite(n) ? n+' ms' : '—';
-            const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
-            return `<article class="decision-history-card is-neutral" data-index="${index}" tabindex="0" role="button">
-                <div class="decision-history-main">
-                    <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
-                    ${p.triggerSymbols ? `<span class="decision-chip">${esc(t('扫描触发'))} · ${esc(p.triggerSymbols)}</span>` : ''}
-                    <span class="decision-chip" translate="no">${esc(p.mode)} · ${esc(p.status)}</span></div>
-                    <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))} · <span translate="no">${esc(p.reason)}</span></p>
-                </div>
-                <div class="decision-history-metrics">
-                    ${metric('成交量 / 均价',p.quantity>0?p.quantity+' / '+p.price:'—')}
-                    ${metric('止损价',p.stop)}${metric('保护空窗',ms(p.gap))}
-                    ${Number.isFinite(p.localNet)?metric('本地已实现净额 (USDT)',p.localNet.toFixed(8)):''}
-                </div></article>`;
-        }
+        if (log.portfolio) return this.renderPortfolioDecision(log, index);
         const actions = this.parseActionList(log.actionsTaken);
         const view = this.buildDecisionViewModel(log, actions);
         const actionToneClass = view.actionErrors > 0 ? 'danger' : view.actionCount > 0 ? 'success' : 'neutral';
@@ -3630,7 +3671,7 @@ class TradingMonitor {
                 <div class="decision-history-main">
                     <div class="decision-history-top">
                         <span class="decision-history-time">${this.escapeHtml(timeText)}</span>
-                        <span class="decision-history-iteration">#${this.escapeHtml(log.iteration || '--')}</span>
+                        <span class="decision-history-iteration">${this.escapeHtml(this.legacyRecordLabel(log))}</span>
                     </div>
                     <div class="decision-history-title-row">
                         <strong class="decision-verdict is-${view.tone}">${this.escapeHtml(view.verdict)}</strong>
@@ -3862,6 +3903,12 @@ class TradingMonitor {
         this._loginFailCount = 0;
         this.isConfigEditable = false;
         this._requestCache.clear();
+        this._decisionSession = (this._decisionSession || 0) + 1;
+        this.latestDecisionLog = null;
+        this.decisionsCache = [];
+        const latest = document.getElementById('decision-content');
+        if (latest) { latest.replaceChildren(); latest._decisionMarkup = null; }
+        this.setTxt('decision-meta-simple', '—');
         this.clearPaperStatusRefresh();
         sessionStorage.removeItem('google_auth_state');
         this.setLoginStatus(type === 'error' ? message : '', type === 'error');
@@ -10704,11 +10751,6 @@ class TradingMonitor {
     }
 
     openDecisionByIndex(index) {
-        const cycle = this.decisionsCache?.[index]?.portfolio?.id;
-        if (cycle) {
-            document.dispatchEvent(new CustomEvent('quant:portfolio-detail',{detail:cycle}));
-            return;
-        }
         this.openDecisionLog((this.decisionsCache || [])[index], '历史判断');
     }
 
@@ -10721,6 +10763,10 @@ class TradingMonitor {
 
     openDecisionLog(log, eyebrow = '最新判断') {
         if (!log) return;
+        if (log.portfolio?.id) {
+            document.dispatchEvent(new CustomEvent('quant:portfolio-detail',{detail:log.portfolio.id}));
+            return;
+        }
         this._decisionModalTrigger = document.activeElement;
         const actions = this.parseActionList(log.actionsTaken);
         const view = this.buildDecisionViewModel(log, actions);

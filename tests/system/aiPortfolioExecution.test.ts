@@ -263,9 +263,12 @@ try {
 			.status,
 		"uncertain",
 	);
+	// Simulate the provisional fee recorded by the execution tool before recovery.
+	await db.execute("UPDATE trades SET fee=9 WHERE order_id='987'");
 	client.getProtectiveStop = stop;
 	assert(await resolvePortfolioOrder(peer, client, id));
 	assert(!(await resolvePortfolioOrder(db, client, id)));
+	assert.equal((await db.execute("SELECT fee FROM trades WHERE order_id='987'")).rows[0].fee, 0.01);
 	assert.equal(
 		(await db.execute("SELECT status FROM account_risk_reservations")).rows[0]
 			.status,
