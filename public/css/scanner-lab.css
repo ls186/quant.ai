@@ -304,3 +304,16 @@
 		white-space: normal;
 	}
 }
+
+#scanner-lab .sl-research {
+	margin: 14px 0;
+	padding: 12px;
+	border: 1px solid var(--ql-line);
+	background: rgba(0, 243, 255, .025);
+}
+#scanner-lab .sl-research :is(label, article) { margin-top: 12px; }
+#scanner-lab .sl-research .cyber-input { margin: 0; }
+#scanner-lab .sl-research textarea { resize: vertical; }
+#scanner-lab .sl-research small { margin-top: 6px; }
+#scanner-lab .sl-research article { border-left: 2px solid var(--neon-cyan); padding-left: 10px; }
+#scanner-lab .sl-research article p { margin: 4px 0; }

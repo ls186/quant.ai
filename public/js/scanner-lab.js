@@ -7,7 +7,14 @@
 	const esc = (value) =>
 		String(value ?? "").replace(
 			/[&<>"']/g,
-			(x) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[x],
+			(x) =>
+				({
+					"&": "&amp;",
+					"<": "&lt;",
+					">": "&gt;",
+					'"': "&quot;",
+					"'": "&#39;",
+				})[x],
 		);
 	const en = () => document.documentElement.lang.startsWith("en");
 	const time = (at) => (at ? new Date(at).toLocaleString(en() ? "en-US" : "zh-CN", { hour12: false }) : "—");
@@ -84,6 +91,7 @@
 		late: "候选 · 后段样本",
 	};
 	const errors = {
+		research_disabled: "AI 回测研究未启用，请重新读取当前参数。",
 		busy: "已有任务正在运行",
 		invalid: "请检查币种、时段和参数范围",
 		invalid_filter: "请检查过滤器参数范围",
@@ -93,8 +101,7 @@
 		history_gap: "历史行情不完整",
 		worker: "回测失败，请检查行情和时间范围",
 	};
-	const book = (id) =>
-		["spread_quality", "orderbook_imbalance", "depth_quality", "open_interest_anomaly"].includes(id);
+	const book = (id) => ["spread_quality", "orderbook_imbalance", "depth_quality", "open_interest_anomaly"].includes(id);
 	let state,
 		report,
 		loading = false,
@@ -139,9 +146,7 @@
 	const val = (id) => control(id).value;
 	const btn = (id, key) => '<button class="cyber-btn" type="button" id="sl-' + id + '">' + t(key) + "</button>";
 	const changed = (a, b) =>
-		a === b
-			? "—"
-			: '<b class="' + (b > a ? "sl-plus" : "sl-minus") + '">' + (b > a ? "+" : "") + (b - a) + "</b>";
+		a === b ? "—" : '<b class="' + (b > a ? "sl-plus" : "sl-minus") + '">' + (b > a ? "+" : "") + (b - a) + "</b>";
 	const fmt = (x) => (x == null ? "—" : Number(x).toFixed(1));
 	const table = (headers, rows) =>
 		'<div class="sl-scroll"><table class="ql-table"><thead><tr>' +
@@ -238,9 +243,144 @@
 				: "按当前参数重放最近 240 个匹配时段内快照。采样间隔约 1 分钟，实际覆盖以报告为准。",
 		);
 	}
+	function researchControls() {
+		const available = state.research?.enabled;
+		return (
+			'<div class="sl-research">' +
+			'<h3 class="ql-subtitle">' +
+			t("AI 回测研究") +
+			"</h3>" +
+			(available
+				? field(
+						"研究方式",
+						select("research", "off", {
+							off: "仅规则回放",
+							diagnosis: "AI 诊断",
+							candidates: "AI 诊断与多方案回放",
+						}),
+					) +
+					'<div id="sl-intent" hidden>' +
+					field(
+						"研究目标（可选）",
+						'<textarea id="sl-goal" class="cyber-input" maxlength="400" rows="3" translate="no"></textarea>',
+					) +
+					"<small>" +
+					t("每轮最多调用模型一次，可能产生费用。请勿输入密钥或账户信息。") +
+					"</small>" +
+					"<small>" +
+					t("仅研究当前基线的前 70% 样本。AI 方案从基线独立生成，后 30% 用于验证。") +
+					"</small>" +
+					"<small>" +
+					t("候选上限") +
+					" · " +
+					esc(state.research.maxCandidates) +
+					"</small></div>"
+				: "<p>" + t("AI 研究已关闭。可在配置 → 回测与量化研究中启用受限 AI 回测研究，重载后读取当前参数。") + "</p>") +
+			"</div>"
+		);
+	}
+	function updateResearch() {
+		const active = control("research") && val("research") !== "off";
+		if (control("intent")) control("intent").hidden = !active;
+		control("run").textContent = t(active ? "运行回测并调用 AI" : "开始对照回测");
+	}
+	function studyView(study, incomplete) {
+		if (!study) return "";
+		const title = '<h3 class="ql-subtitle">' + t("AI 研究报告") + "</h3>";
+		const audit = !study.model
+			? ""
+			: '<small translate="no">' +
+				esc(study.model) +
+				" · " +
+				esc(study.elapsedMs ?? "—") +
+				" ms · " +
+				esc(study.usage?.inputTokens ?? "—") +
+				" / " +
+				esc(study.usage?.outputTokens ?? "—") +
+				" tokens</small>";
+		if (study.status !== "validated")
+			return (
+				'<div class="sl-research">' +
+				title +
+				audit +
+				'<p class="sl-warn">' +
+				t("AI 未返回可验证结果，已保留规则回测。未自动重试。") +
+				"</p></div>"
+			);
+		const findings = study.findings
+			.map(
+				(f) =>
+					'<article><strong translate="no">' +
+					esc(f.finding) +
+					'</strong><small translate="no">' +
+					f.evidence.map((e) => esc(e.field) + " = " + esc(e.value)).join(" · ") +
+					"</small>" +
+					[
+						["假设", f.hypothesis],
+						["反证", f.counterEvidence],
+						["验证建议", f.nextExperiment],
+					]
+						.map(([k, v]) => "<p>" + t(k) + ' · <span translate="no">' + esc(v) + "</span></p>")
+						.join("") +
+					"</article>",
+			)
+			.join("");
+		const labels = { "-1": "手动对照" };
+		const rows = study.trials.map((trial, i) => {
+			labels[i] = "AI " + (i + 1);
+			const metric = (k) => trial.metrics[k].find((x) => x.minutes === horizon);
+			const early = metric("early"),
+				late = metric("late"),
+				base = metric("baseLate"),
+				start = metric("baseEarly");
+			const delta = (x, y) => (x.n && y.n ? fmt(x.net - y.net) : "—");
+			const sparse = [early, late, base, start].some((x) => x.n < 20 || x.n !== x.total);
+			const missing = incomplete || trial.variant.excluded.length || Object.keys(trial.variant.missing).length;
+			const shadow = early.net > start.net && late.net > base.net && late.net > 0;
+			return [
+				labels[i],
+				trial.changes.added + " / " + trial.changes.lost,
+				early.n + " / " + late.n,
+				delta(early, start),
+				delta(late, base),
+				t(missing || sparse ? "样本不足，仅观察" : shadow ? "建议影子复核" : "保留基线"),
+			];
+		});
+		return (
+			'<div class="sl-research">' +
+			title +
+			audit +
+			(report.request.research?.goal ? '<p translate="no">' + esc(report.request.research.goal) + "</p>" : "") +
+			"<p>" +
+			t("样本外起点") +
+			" · " +
+			time(study.split) +
+			"</p>" +
+			(findings || "<p>" + t("没有通过证据校验的诊断。") + "</p>") +
+			(study.rejected
+				? '<p class="sl-warn">' + t("未通过校验或回放的方案") + " · " + esc(study.rejected) + "</p>"
+				: "") +
+			(rows.length
+				? table(
+						["回放方案", "新增 / 流失", "前段 / 后段样本", "前段净变化（基点）", "后段净变化（基点）", "规则建议"],
+						rows,
+					) +
+					"<small>" +
+					horizon +
+					" " +
+					t("分钟") +
+					" · " +
+					t("与基线比较。前后段均需完整且各至少 20 个样本，净值均改善且后段为正，才建议影子复核。") +
+					"</small>" +
+					field("下方对照方案", select("trial", trialIndex, labels))
+				: "") +
+			"</div>"
+		);
+	}
+	let trialIndex = -1;
 	function render(preserve = false) {
 		const draft = preserve
-			? [...root.querySelectorAll("input,select")].map((n) => [n.id, n.value, n.checked])
+			? [...root.querySelectorAll("input,select,textarea")].map((n) => [n.id, n.value, n.checked])
 			: [];
 		const opened = preserve ? [...root.querySelectorAll("details")].map((n) => n.open) : [];
 		if (!state) {
@@ -255,15 +395,24 @@
 			'</h2><span class="ql-badge" data-tone="ok">' +
 			t("只读研究") +
 			'</span></div><p class="ql-muted">' +
-			t("不调用模型，不下单，不修改实盘配置。") +
+			t("默认仅规则回放。AI 研究需主动选择，不下单，不修改实盘配置。") +
 			"</p></header>" +
 			'<div class="sl-layout"><form id="sl-form"><div class="sl-grid">' +
-			field("回放数据", select("source", source, { history: "合约 K 线近似", capture: "实采扫描快照" })) +
+			field(
+				"回放数据",
+				select("source", source, {
+					history: "合约 K 线近似",
+					capture: "实采扫描快照",
+				}),
+			) +
 			field("币种（最多 3 个）", input("symbols", state.defaults?.symbols ?? "BTC, ETH", "text", 'maxlength="70"')) +
 			field("结束时间（本地）", input("end", inputTime(Date.now()), "datetime-local")) +
 			field("回看小时数", input("hours", state.defaults?.hours ?? 24, "number", 'min="1" max="72"')) +
 			field("单边手续费（基点）", input("fee", state.defaults?.fee ?? 5, "number", 'step="any" min="0" max="100"')) +
-			field("单边滑点（基点）", input("slip", state.defaults?.slippage ?? 2, "number", 'step="any" min="0" max="200"')) +
+			field(
+				"单边滑点（基点）",
+				input("slip", state.defaults?.slippage ?? 2, "number", 'step="any" min="0" max="200"'),
+			) +
 			"</div><p>" +
 			t("以当前扫描参数为基线。最多 72 小时，币种数乘小时数不超过 96。") +
 			"</p>" +
@@ -280,6 +429,7 @@
 			" " +
 			c.missed +
 			"</p></div>" +
+			researchControls() +
 			box("扫描与桥接门槛", settings(), true) +
 			box("过滤器链", filters()) +
 			'<div class="sl-actions">' +
@@ -312,6 +462,7 @@
 			if (i < opened.length) n.open = opened[i];
 		});
 		updateSource();
+		updateResearch();
 		show(status, failed);
 	}
 	function show(key, error = false) {
@@ -321,8 +472,7 @@
 			control("status").textContent = t(key);
 			control("status").classList.toggle("sl-error", error);
 		}
-		for (const id of ["run", "reset", "reload", "runs"])
-			if (control(id)) control(id).disabled = !!waiting || loading;
+		for (const id of ["run", "reset", "reload", "runs"]) if (control(id)) control(id).disabled = !!waiting || loading;
 	}
 	function output() {
 		const dst = control("output");
@@ -333,7 +483,14 @@
 				"</div>";
 			return;
 		}
-		const r = report,
+		const trial = report.study?.trials?.[trialIndex];
+		const r = trial
+				? {
+						...report,
+						...trial,
+						request: { ...report.request, ...trial.patch },
+					}
+				: report,
 			a = r.baseline,
 			b = r.variant;
 		const line = (key, x, y) =>
@@ -393,17 +550,9 @@
 			const f = r.filters.find((x) => x.id === change.id);
 			for (const k of ["weight", "enabled"])
 				if (change[k] !== undefined)
-					params.push([
-						filterName(f) + " · " + t(k === "weight" ? "权重" : "启用"),
-						String(f[k]),
-						String(change[k]),
-					]);
+					params.push([filterName(f) + " · " + t(k === "weight" ? "权重" : "启用"), String(f[k]), String(change[k])]);
 			for (const [key, value] of Object.entries(change.params || {}))
-				params.push([
-					filterName(f) + " · " + esc(key),
-					esc(f.params.find((p) => p.key === key)?.value),
-					esc(value),
-				]);
+				params.push([filterName(f) + " · " + esc(key), esc(f.params.find((p) => p.key === key)?.value), esc(value)]);
 		}
 		const coverage = [
 			t("快照与基线不一致") + " " + a.diverged + " / " + a.checked,
@@ -421,8 +570,7 @@
 					.join(", ") || t("无")),
 		];
 		if (r.fundingMissing?.length) coverage.push(t("资金费数据缺失") + " · " + r.fundingMissing.join(", "));
-		if (r.observedFrom)
-			coverage.push(t("观测区间") + " · " + time(r.observedFrom) + " — " + time(r.observedTo));
+		if (r.observedFrom) coverage.push(t("观测区间") + " · " + time(r.observedFrom) + " — " + time(r.observedTo));
 		const count = (x, k) => (x.hits[k] ? x.hits[k].matched + " / " + x.hits[k].tested : "—");
 		const incomplete =
 			r.fundingMissing?.length ||
@@ -452,6 +600,16 @@
 			" " +
 			r.request.slippage +
 			"</p>" +
+			studyView(
+				r.study,
+				r.fundingMissing?.length ||
+					r.skipped ||
+					a.diverged ||
+					a.excluded.length ||
+					Object.keys(a.missing).length ||
+					r.configurations > 1 ||
+					r.versions > 1,
+			) +
 			'<div class="sl-kpi ql-kpi-grid">' +
 			Object.entries({
 				added: r.changes.added,
@@ -487,11 +645,7 @@
 				"各过滤器命中次数",
 				table(
 					["过滤器链", "当前参数", "候选参数"],
-					keys(a.hits, b.hits).map((k) => [
-						filterName(r.filters.find((f) => f.id === k)),
-						count(a, k),
-						count(b, k),
-					]),
+					keys(a.hits, b.hits).map((k) => [filterName(r.filters.find((f) => f.id === k)), count(a, k), count(b, k)]),
 				),
 			) +
 			'<div class="sl-line"><h3 class="ql-subtitle">' +
@@ -500,16 +654,7 @@
 			select("horizon", horizon, Object.fromEntries([15, 60, 240].map((v) => [v, v + " " + t("分钟")]))) +
 			"</div>" +
 			table(
-				[
-					"观察期",
-					"有效样本",
-					"毛收益",
-					"资金费支出",
-					"净收益",
-					"净正收益占比",
-					"最大有利波动",
-					"最大不利波动",
-				],
+				["观察期", "有效样本", "毛收益", "资金费支出", "净收益", "净正收益占比", "最大有利波动", "最大不利波动"],
 				metricRows,
 			) +
 			"<p>" +
@@ -527,13 +672,7 @@
 							"</p>" +
 							table(
 								["时间（本地）", "币种", "变化", "当前参数", "候选参数"],
-								r.details.map((d) => [
-									time(d.x.at),
-									esc(d.x.symbol),
-									t(kinds[d.kind]),
-									describe(d.x),
-									describe(d.y),
-								]),
+								r.details.map((d) => [time(d.x.at), esc(d.x.symbol), t(kinds[d.kind]), describe(d.x), describe(d.y)]),
 							)
 					: t("暂无可比较记录"),
 			);
@@ -559,6 +698,15 @@
 			if (Object.keys(diff).length > 1) filters.push(diff);
 		}
 		return {
+			...(control("research") && val("research") !== "off"
+				? {
+						research: {
+							mode: val("research"),
+							goal: val("goal"),
+							language: en() ? "en-US" : "zh-CN",
+						},
+					}
+				: {}),
 			source,
 			revision: state.revision,
 			filters,
@@ -598,6 +746,7 @@
 	async function detail(name) {
 		const data = name ? await api("/runs/" + encodeURIComponent(name)) : null;
 		if (!control("runs") || control("runs").value !== name) return;
+		trialIndex = -1;
 		report = data?.report;
 		output();
 	}
@@ -612,12 +761,17 @@
 			if (!data.runs.includes(waiting)) throw Error(data.job?.error || "failed");
 			state.runs = data.runs;
 			state.capture = data.capture;
+			trialIndex = -1;
 			report = (await api("/runs/" + encodeURIComponent(waiting))).report;
 			waiting = "";
 			show("已完成");
 			render(true);
 			control("runs").value = report.id;
-			if (root.offsetParent) control("output").scrollIntoView({ block: "start", behavior: "smooth" });
+			if (root.offsetParent)
+				control("output").scrollIntoView({
+					block: "start",
+					behavior: "smooth",
+				});
 		} catch (e) {
 			error(e);
 		}
@@ -661,6 +815,11 @@
 		}
 	});
 	root.addEventListener("change", (event) => {
+		if (event.target.id === "sl-research") updateResearch();
+		if (event.target.id === "sl-trial") {
+			trialIndex = Number(val("trial"));
+			output();
+		}
 		if (event.target.id === "sl-source") updateSource();
 		if (event.target.id === "sl-runs")
 			detail(val("runs")).catch((e) => show(errors[e.message] || "请求失败，请重试", true));
@@ -680,14 +839,21 @@
 		if (id === "sl-reload" && (!state || confirm(t("确认重新加载参数并清空本页改动？")))) void open(true);
 		if (id === "sl-export" && report) {
 			const a = document.createElement("a");
-			a.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+			a.href = URL.createObjectURL(
+				new Blob([JSON.stringify(report, null, 2)], {
+					type: "application/json",
+				}),
+			);
 			a.download = "scanner-" + report.id;
 			a.click();
 			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 		}
 	});
 	function activate(scan) {
-		window.QuantUI?.AppNav?.writeHash({ tab: "tab-intelligent-backtest", subTab: scan ? "scanner" : "quant" });
+		window.QuantUI?.AppNav?.writeHash({
+			tab: "tab-intelligent-backtest",
+			subTab: scan ? "scanner" : "quant",
+		});
 		root.hidden = !scan;
 		quant.hidden = scan;
 		el("lab-quant").setAttribute("aria-pressed", String(!scan));

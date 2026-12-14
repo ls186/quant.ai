@@ -35,7 +35,7 @@
     "lint": "biome check ./src",
     "lint:fix": "biome check --write ./src",
     "typecheck": "tsc --noEmit",
-    "test:scanner-lab": "node scripts/build-scanner-replay.mjs && node --import tsx scripts/scanner-lab.test.ts",
+    "test:scanner-lab": "node scripts/build-scanner-replay.mjs && node --import tsx scripts/scanner-lab.test.ts && node --import tsx scripts/scanner-research.test.ts",
     "test:i18n": "node tests/i18n.browser.mjs",
     "test:safety:fast": "node scripts/run-safety-suite.mjs fast",
     "test:safety:core": "node scripts/run-safety-suite.mjs core",

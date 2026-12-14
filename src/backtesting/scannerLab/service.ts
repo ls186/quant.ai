@@ -1,3 +1,5 @@
+import { catalog, evidenceFor, patchFor, propose, researchEnabled, researchInput } from "./research";
+import { researchBudget } from "../backtestResearchAssistant";
 import { scannerLabDefaults } from "../../config/advancedSettings";
 import { randomUUID, createHash } from "node:crypto";
 import { readFile, writeFile, rename, unlink, readdir } from "node:fs/promises";
@@ -37,6 +39,7 @@ const filterChange = z.strictObject({
 	params: z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,60}$/), z.number().finite()).optional(),
 });
 export const requestSchema = z.strictObject({
+	research: researchInput.optional(),
 	source: z.enum(["history", "capture"]),
 	symbols: z
 		.array(z.string().regex(/^[A-Z0-9]{1,20}$/))
@@ -189,6 +192,7 @@ export async function scannerLabStatus() {
 		filters,
 		values,
 		defaults: scannerLabDefaults(),
+		research: { enabled: researchEnabled(), maxCandidates: researchBudget().maxCandidates },
 		unified: config.runtime.SCANNER_COOLDOWN_MODE === "unified",
 		mode: config.runtime.SCANNER_GRADE_MODE,
 		capture: {
@@ -207,6 +211,7 @@ export async function scannerLabReport(name: string) {
 }
 export async function submit(input: unknown) {
 	const req = requestSchema.parse(input);
+	if (req.research && !researchEnabled()) throw Error("research_disabled");
 	const now = Date.now(),
 		end = Math.floor(req.end / 60000) * 60000,
 		from = end - req.hours * 3600000;
@@ -255,7 +260,37 @@ export async function submit(input: unknown) {
 			from + (end - from) * 0.7,
 			market.funding,
 		);
+		// Reuse the exact market snapshot, cost assumptions and split. Never mutate the live scanner.
+		async function runStudy(options: NonNullable<Inputs["research"]>) {
+			const split = from + (end - from) * 0.7;
+			const evidence = evidenceFor(baseline.rows, split);
+			for (const row of result.metrics.baseEarly) {
+				evidence["early.n." + row.minutes] = row.n;
+				if (row.net != null) evidence["early.netBps." + row.minutes] = Number(row.net.toFixed(3));
+			}
+			const edits = catalog(base.values, base.filters, req.source);
+			const { plans, ...audit } = await propose(name, options, evidence, edits);
+			const trials = [];
+			let rejected = 0;
+			for (const ids of plans) {
+				try {
+					const patch = patchFor(ids, edits);
+					const input = requestSchema.parse({ ...req, ...patch });
+					const config = variantOf(base, input);
+					const arm = await evaluateArm({ ...data, config });
+					const comparison = compare(baseline, arm, market.history, 2 * (req.fee + req.slippage), split, market.funding);
+					trials.push({ patch, ...comparison });
+				} catch {
+					rejected++;
+				}
+			}
+			return { ...audit, split, trials, rejected };
+		}
+		const study = req.research
+			? await runStudy(req.research).catch(() => ({ status: "fallback", trials: [] }))
+			: undefined;
 		const report = {
+			study,
 			id: name,
 			from,
 			end,

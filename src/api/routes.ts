@@ -11328,7 +11328,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const id=await (await scannerLab()).submit(input);
       return c.json({success:true,id},202);
     } catch(e:any) {
-      const error=["busy","stale","invalid_filter"].includes(e.message)?e.message:"invalid";
+      const error=["busy","stale","invalid_filter","research_disabled"].includes(e.message)?e.message:"invalid";
       return c.json({success:false,error},error==="busy"||error==="stale"?409:400);
     }
   });
