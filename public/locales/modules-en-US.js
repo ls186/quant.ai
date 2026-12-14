@@ -1,5 +1,10 @@
 // English UI messages. Each @ is a positional value from the source template.
 window.QuantModuleEnglish = Object.freeze({
+    "账户风控与币种名单没有待保存的修改": "No pending account risk or symbol list changes.",
+    "币种名单没有待保存的修改": "No pending symbol list changes.",
+    "白名单模式下至少保留一个币种，清空会触发默认名单": "Keep at least one symbol in whitelist mode. An empty list loads the defaults.",
+    "无法确认币种名单已生效，已保留草稿，请核对后重试": "Could not verify the active symbol list. Your draft is preserved. Check the list before retrying.",
+    "请先保存币种名单草稿，再快捷添加币种": "Save your symbol list draft before using quick add.",
     "语言 / Language": "语言 / Language",
     "隐藏或显示K线上的开平仓标记": "Show or hide entry and exit markers on the chart",
     "图表合约": "Chart symbol",

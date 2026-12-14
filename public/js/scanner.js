@@ -8895,6 +8895,7 @@ class ScannerManager {
 				return false;
 			}
 
+			if (this._savingSymbolFilter || this.hasSymbolFilterChanges()) return false;
 			// 中文注释：缓存配置，便于本地筛选与展开/收起重渲染
 			this._symbolFilterConfig = data.config;
 			this.renderSymbolFilter(data.config);
@@ -9245,80 +9246,80 @@ class ScannerManager {
 		}
 	}
 
+	symbolFilterChanges() {
+		const config = this._symbolFilterConfig;
+		const mode = document.getElementById('symbol-filter-mode');
+		const white = document.getElementById('symbol-whitelist');
+		const black = document.getElementById('symbol-blacklist');
+		if (!config || !mode || !white || !black) return {};
+		const parse = (value) => [...new Set(value.split(/[,\n]/)
+			.map((s) => s.trim().toUpperCase().replace(/[-_]?USDT$/, '')).filter(Boolean))];
+		const draft = { mode: mode.value, whitelist: parse(white.value), blacklist: parse(black.value) };
+		return Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+			JSON.stringify(value) !== JSON.stringify(config[key])));
+	}
+
+	hasSymbolFilterChanges() {
+		return Object.keys(this.symbolFilterChanges()).length > 0;
+	}
+
 	async saveSymbolFilter() {
-		const modeElem = document.getElementById('symbol-filter-mode');
-		const whitelistElem = document.getElementById('symbol-whitelist');
-		const blacklistElem = document.getElementById('symbol-blacklist');
-
-		if (!modeElem || !whitelistElem || !blacklistElem) {
-			console.error('找不到符号过滤配置元素');
-			return;
+		const monitor = window.monitor;
+		if (!monitor?.isConfigEditable || monitor.configLocked || this._savingSymbolFilter) return false;
+		const payload = this.symbolFilterChanges();
+		if (!Object.keys(payload).length) {
+			this.showToast('CONFIG', '币种名单没有待保存的修改', 'info');
+			return false;
 		}
-
-		const mode = modeElem.value;
-		const whitelist = whitelistElem.value
-			.split('\n')
-			.map((s) => s.trim().toUpperCase())
-			.filter(Boolean);
-		const blacklist = blacklistElem.value
-			.split('\n')
-			.map((s) => s.trim().toUpperCase())
-			.filter(Boolean);
-		const payload = { mode, whitelist, blacklist };
-		if (document.getElementById('symbol-tiered-enabled')) {
-			const getNum = (id, def) => {
-				const el = document.getElementById(id);
-				const n = Number.parseFloat(el?.value || String(def));
-				return Number.isFinite(n) ? n : def;
-			};
-			const scannerConfig = {
-				tieredScanEnabled: !!document.getElementById('symbol-tiered-enabled')?.checked,
-				blacklistDiscoveryOnly: !!document.getElementById('symbol-blacklist-discovery-only')?.checked,
-				tieredCoarseInterval: Math.max(10000, Math.floor(getNum('symbol-tiered-coarse', 60000))),
-				tieredFineInterval: Math.max(5000, Math.floor(getNum('symbol-tiered-fine', 15000))),
-				tieredPoolSize: Math.max(5, Math.floor(getNum('symbol-tiered-pool-size', 30))),
-				maxScanSymbols: Math.max(5, Math.floor(getNum('symbol-max-scan-symbols', 50))),
-				tieredMinVolume: Math.max(0, Math.floor(getNum('symbol-tiered-min-volume', 10000000))),
-				tieredMaxSpreadPct: Math.max(0, getNum('symbol-tiered-max-spread', 0.003)),
-				cacheTtlMs: Math.max(10000, Math.floor(getNum('symbol-cache-ttl', 120000))),
-				cacheMaxConcurrency: Math.max(1, Math.floor(getNum('symbol-cache-concurrency', 3))),
-				cacheMinFetchIntervalMs: Math.max(0, Math.floor(getNum('symbol-cache-min-interval', 300))),
-			};
-			try { Object.assign(scannerConfig, this.readDiscoveryConfigFields('symbol')); }
-			catch (error) { this.showToast('SCANNER', error.message, 'error'); return; }
-			payload.scannerConfig = scannerConfig;
+		// 空白名单会回退到环境配置或默认币种，不能当作禁止所有交易。
+		if (payload.whitelist?.length === 0 && (payload.mode || this._symbolFilterConfig.mode) === 'whitelist') {
+			this.showToast('CONFIG', '白名单模式下至少保留一个币种，清空会触发默认名单', 'error');
+			return false;
 		}
-
-		const ok = await this.ensureAuthenticated();
-		if (!ok) return;
-
+		const panel = document.getElementById('global-symbol-filter-panel');
+		this._savingSymbolFilter = true;
+		panel.inert = true;
+		monitor.setConfigSaveStatus('tab-account-risk', 'saving', '保存中...');
 		try {
-			const res = await fetch('/api/scanner/symbol-filter', {
-				method: 'PATCH',
-				headers: {
-					'Content-Type': 'application/json',
-					Authorization: `Bearer ${this.authToken}`,
-				},
-				body: JSON.stringify(payload),
-			});
-
-			const data = await res.json();
-
-			if (data.success) {
-				this.showToast('配置', '全局交易币种名单已保存并同步生效', 'success');
-				this.loadSymbolFilter(); // 重新加载并刷新两处摘要
-				this.loadTieredScanConfig();
-				this.loadScannerAdmissionConfig();
-			} else {
-				this.showToast('ERROR', data.message || '保存失败', 'error');
+			if (!await this.ensureAuthenticated() || !monitor.isConfigEditable || monitor.configLocked) return false;
+			const url = '/api/scanner/symbol-filter';
+			const headers = this.getAuthHeaders();
+			const res = await fetch(url, { method: 'PATCH', headers, body: JSON.stringify(payload) });
+			const data = await res.json().catch(() => null);
+			if (!res.ok || !data?.success) {
+				this.showToast('CONFIG', data?.message || data?.error || '保存失败', 'error');
+				return false;
 			}
-		} catch (error) {
-			console.error('保存符号过滤配置失败:', error);
-			this.showToast('NETWORK ERROR', '保存失败: ' + error.message, 'error');
+
+			// 以实际生效值为准，未确认前保留草稿，不刷新其他配置表单。
+			const check = await fetch(url, { headers, cache: 'no-store' });
+			const result = await check.json().catch(() => null);
+			const config = result?.config;
+			if (!check.ok || !result?.success || !['whitelist', 'blacklist'].includes(config?.mode) ||
+				!Array.isArray(config.whitelist) || !Array.isArray(config.blacklist) ||
+				Object.entries(payload).some(([key, value]) => JSON.stringify(config[key]) !== JSON.stringify(value))) {
+				throw new Error('symbol-filter readback');
+			}
+			this._symbolFilterConfig = config;
+			this.renderSymbolFilter(config);
+			this.showToast('配置', '全局交易币种名单已保存并同步生效', 'success');
+			return true;
+		} catch {
+			this.showToast('CONFIG', '无法确认币种名单已生效，已保留草稿，请核对后重试', 'error');
+			return false;
+		} finally {
+			this._savingSymbolFilter = false;
+			panel.inert = false;
+			monitor.syncSymbolFilterStatus?.('已保存并生效');
 		}
 	}
 
 	async addToWhitelistOperation(symbolFromChip) {
+		if (!window.monitor?.isConfigEditable || this._savingSymbolFilter) return;
+		if (this.hasSymbolFilterChanges()) {
+			this.showToast('CONFIG', '请先保存币种名单草稿，再快捷添加币种', 'error');
+			return;
+		}
 		const input = document.getElementById('whitelist-add-input');
 		const rawInput = input
 			? String(input.value || '')
@@ -9358,6 +9359,11 @@ class ScannerManager {
 	}
 
 	async addToBlacklistOperation(symbol) {
+		if (!window.monitor?.isConfigEditable || this._savingSymbolFilter) return;
+		if (this.hasSymbolFilterChanges()) {
+			this.showToast('CONFIG', '请先保存币种名单草稿，再快捷添加币种', 'error');
+			return;
+		}
 		const raw = String(symbol || '')
 			.trim()
 			.toUpperCase();

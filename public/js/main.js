@@ -9889,6 +9889,12 @@ class TradingMonitor {
         const markDirty = (event) => {
             const target = event.target;
             if (!this.isConfigEditable || !target?.matches?.('input, select, textarea') || target.closest('.advanced-settings-section')) return;
+            if (scopeId === 'tab-account-risk' && !target.id.startsWith('cfg-')) {
+                if (target.matches('#symbol-filter-mode, #symbol-whitelist, #symbol-blacklist')) {
+                    this.syncSymbolFilterStatus();
+                }
+                return;
+            }
             this.markConfigScopeDirty(scopeId);
         };
         scope.addEventListener('input', markDirty, true);
@@ -9921,6 +9927,15 @@ class TradingMonitor {
         status.textContent = text;
     }
 
+    syncSymbolFilterStatus(text = '已加载') {
+        const scope = 'tab-account-risk';
+        if (this.configSaveScopes.get(scope)?.dirty || window.scannerManager?.hasSymbolFilterChanges?.()) {
+            this.setConfigSaveStatus(scope, 'dirty', '有未保存修改');
+        } else {
+            this.setConfigSaveStatus(scope, text === '已加载' ? 'clean' : 'saved', text);
+        }
+    }
+
     markConfigScopeDirty(scopeId) {
         const state = this.configSaveScopes.get(scopeId) || { label: this.getConfigScopeLabel(scopeId), dirty: false };
         state.dirty = true;
@@ -9932,6 +9947,7 @@ class TradingMonitor {
         const state = this.configSaveScopes.get(scopeId) || { label: this.getConfigScopeLabel(scopeId), dirty: false };
         state.dirty = false;
         this.configSaveScopes.set(scopeId, state);
+        if (scopeId === 'tab-account-risk') return this.syncSymbolFilterStatus(text);
         this.setConfigSaveStatus(scopeId, text === '已加载' ? 'clean' : 'saved', text);
     }
 
@@ -9973,9 +9989,18 @@ class TradingMonitor {
         const showToast = options.showToast !== false;
         if (requireEditable && !this.isConfigEditable) { this.showToast('CONFIG', '请先进入编辑模式', 'error'); return false; }
         const label = this.getConfigScopeLabel(scopeId);
+        const account = scopeId === 'tab-account-risk';
+        const symbols = account && window.scannerManager?.hasSymbolFilterChanges?.();
+        // 名单、联动调参、统一定仓各自持久化。单独改名单不能连带提交账户风控。
+        if (account && !this.configSaveScopes.get(scopeId)?.dirty) {
+            if (symbols) return window.scannerManager.saveSymbolFilter();
+            this.showToast('CONFIG', '账户风控与币种名单没有待保存的修改', 'info');
+            return false;
+        }
         const scopeEl = document.getElementById(scopeId);
         if (scopeEl) {
-            const invalidField = Array.from(scopeEl.querySelectorAll('input, select, textarea'))
+            const fields = account ? '[id^="cfg-"]' : 'input, select, textarea';
+            const invalidField = Array.from(scopeEl.querySelectorAll(fields))
                 .find((el) => !el.disabled && el.offsetParent !== null && typeof el.checkValidity === 'function' && !el.checkValidity());
             if (invalidField) {
                 invalidField.reportValidity?.();
@@ -9998,6 +10023,7 @@ class TradingMonitor {
         this.showOverlay(`保存${label}...`);
         try {
             const fetcher = window.QuantUI?.apiFetch || fetch;
+            if (symbols && !await window.scannerManager.saveSymbolFilter()) return false;
             // 先持久化落库校验，成功后再应用到运行态，防止内存生效但落库失败造成状态分裂
             const saveRes = await fetcher('/api/config/runtime', {
                 method: 'POST',
