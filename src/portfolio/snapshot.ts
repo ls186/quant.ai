@@ -54,6 +54,8 @@ export type SnapshotInput = {
 	makerEnabled?: boolean;
 	signalBatch?: SignalBatch;
 	reviewSignals?: BridgeEvidence[];
+	recheck?: import("./review").WaitWindow;
+	extraSeries?: Map<string, unknown[]>;
 	environment: string;
 	epoch: string;
 	cycle: string;
@@ -189,6 +191,7 @@ export async function buildPortfolioSnapshot(
 	const allowed = [...new Set(raw.allowed)].sort();
 	const excluded: { symbol: string; reason: string }[] = [];
 	const series = new Map(markets.map((m) => [m.symbol, m.hourly]));
+	for (const [symbol,bars] of raw.extraSeries ?? []) if (!series.has(symbol)) series.set(symbol,bars);
 	const facts = new Map<string, ReturnType<typeof metrics>>();
 	for (const m of markets) {
 		try {
@@ -218,7 +221,7 @@ export async function buildPortfolioSnapshot(
 	const entries = [];
 	for (const m of markets) {
 		const f = facts.get(m.symbol);
-		if (!f || !allowed.includes(m.symbol)) continue;
+		if (!f || !allowed.includes(m.symbol) || (raw.recheck && m.symbol !== raw.recheck.symbol)) continue;
 		const reject = (reason: string) =>
 			excluded.push({ symbol: m.symbol, reason });
 		const signal = signals?.find(e => e.symbol === m.symbol);
@@ -242,6 +245,11 @@ export async function buildPortfolioSnapshot(
 		const side: Side = signal?.side ?? (f.return24h > 0 ? "long" : "short");
 		const long = side === "long";
 		const entry = long ? m.ask : m.bid;
+		const w = raw.recheck;
+		if (w && (side !== w.side || asOf >= w.until || !(entry >= w.low && entry <= w.high))) {
+			reject("wait_scope");
+			continue;
+		}
 		const stop = alignOrderPrice(
 			long ? f.low : f.high,
 			m.tick,
@@ -288,7 +296,7 @@ export async function buildPortfolioSnapshot(
 		// Only offer a maker quote within the original approved price band.
 		const passive = alignOrderPrice(long ? Math.min(m.bid, entry - band / 2) : Math.max(m.ask, entry + band / 2),
 			m.tick, long ? "down" : "up");
-		const gtx = policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
+		const gtx = !raw.recheck && policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
 			(long ? passive < entry && passive > stop : passive > entry && passive < stop);
 		entries.push({
 			...(gtx ? { makerPrice: passive } : {}),
@@ -296,10 +304,11 @@ export async function buildPortfolioSnapshot(
 			quote: q,
 			...(signal ? {signalId: signal.signalId} : {}),
 			score,
-			range: [entry - band, entry + band],
+			range: [Math.max(entry - band, w?.low ?? 0), Math.min(entry + band, w?.high ?? Infinity)],
 			profile: "medium_term" as const,
 			ruleId: "wait-" + id,
 			groupUsed: correlation.usedRisk,
+			correlationMissing: correlation.pairs.some(p => p.directional === null),
 			members: correlation.members,
 			budget,
 		});
@@ -341,7 +350,7 @@ export async function buildPortfolioSnapshot(
 		for (let i = entries.length - 1; i >= 0; --i) {
 			const { quote, budget } = entries[i];
 			const reason = !budget.ok
-				? budget.reason
+				? budget.reason === "group" && entries[i].correlationMissing ? "group_data_missing" : budget.reason
 				: reasons.has(quote.symbol)
 					? reasons.get(quote.symbol)
 					: "shortlist";
@@ -395,6 +404,7 @@ export async function buildPortfolioSnapshot(
 	});
 	const base = {
 		version: 1 as const,
+		...(raw.recheck ? {recheck: structuredClone(raw.recheck)} : {}),
 		...(raw.reviewSignals ? {reviewSignals: structuredClone(raw.reviewSignals)} : {}),
 		...(raw.signalBatch ? {signalBatch: structuredClone(raw.signalBatch)} : {}),
 		exitPermission: raw.exitPermission ? { ...raw.exitPermission } : null,
@@ -403,7 +413,7 @@ export async function buildPortfolioSnapshot(
 		cycle,
 		asOf,
 		expiresAt: Math.min(asOf + policy.ttlSeconds * 1000,
-			raw.signalBatch ? raw.signalBatch.closedAt + signalLifetime : Infinity),
+			raw.signalBatch ? raw.signalBatch.closedAt + signalLifetime : Infinity, raw.recheck?.until ?? Infinity),
 		policy,
 		policyHash: digest(policy),
 		account,

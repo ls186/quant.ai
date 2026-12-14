@@ -3634,7 +3634,7 @@ class TradingMonitor {
         const ms = n => Number.isFinite(n) ? n+' ms' : '—';
         const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
         const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration)>0 ? 'periodic' : 'review');
-        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':'只读复核');
+        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':source==='recheck'?'等待重评':'只读复核');
         const state = p.mode === 'execute' ? t('组合执行') : t('影子模式');
         const detail = index === undefined;
         return `<article class="decision-history-card is-neutral" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>

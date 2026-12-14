@@ -53,7 +53,7 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
         const owner = {epoch,environment,stop:batcher.stop};
         active = owner;
         try {
-            await installScannerSignalBridge(valid, batcher.submit);
+            await installScannerSignalBridge(valid, Object.assign(batcher.submit, {controlledA: policy.controlledA === true}));
             if (!valid()) return;
             if (!getScannerSignalBridgeStatus().portfolio) throw Error("portfolio_bridge_conflict");
             await scanner.start(true);

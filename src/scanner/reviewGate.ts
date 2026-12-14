@@ -178,6 +178,19 @@ export function isGradeBReviewRoute(originalGrade: string, metadata: BridgeSigna
 	);
 }
 
+// Additional portfolio route only. Never upgrade a downgraded, blocked or incomplete signal.
+export function controlledAReview(original: string, effective: string, cfg: ScannerRuntimeConfig, signal: BridgeSignal) {
+	const f = signal.forwardEvaluation;
+	const floor = Math.max(86, cfg.positionCycleLlmMinScore ?? 86);
+	if (original !== "A" || effective !== "A" || cfg.llmTriggerMinGrade !== "S" ||
+		!gradeMeets(effective, cfg.bridgeMinGrade) || !Number.isFinite(signal.score) || !(signal.score >= floor) ||
+		!f || f.decision !== "pass" || getForwardExecutionPolicy(signal).executionPolicy !== "normal") return false;
+	const { winProbability: win, riskReward: rr, uncertainty } = f;
+	return typeof win === "number" && win >= cfg.llmReviewMinForwardWinProbability && win <= 1 &&
+		typeof rr === "number" && Number.isFinite(rr) && rr >= cfg.llmReviewMinRiskReward &&
+		typeof uncertainty === "number" && uncertainty >= 0 && uncertainty <= cfg.llmReviewMaxUncertainty;
+}
+
 export function reviewEligible(
 	originalGrade: string,
 	effectiveGrade: string,

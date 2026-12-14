@@ -64,6 +64,8 @@ export function portfolioPrompt(s: PortfolioSnapshot) {
 		...(s.signalBatch || s.reviewSignals ? [
 			"扫描候选通过 signalId 关联原信号。结合原方向、等级、过滤器、前瞻胜率与盈亏比、触发价及当前报价，独立判断延续或反转。4h 和 24h 趋势是背景，冲突时评估风险，禁止反向或选择无关币种。缺失的字段不能当作证据。reviewSignals 是历史等待条件，只供复评。",
 		] : []),
+		"budget.ok 表示本轮已核验定仓上限，无须重复估算，不能把预算通过当作交易依据。若无其他风险且证据充分可 select，否则给出具体等待或拒绝原因；仅预算失败使用 budget。缺失相关性数据已按保守合组处理。",
+		...(s.policy.waitRecheck && /^\d+$/.test(s.cycle) ? ["仅当价格向有利方向回调后值得重新判断时，nextReviewRuleId 才选择一个 wait 的 ruleId，否则填 periodic。复评将读取新行情并重新核验预算。"] : []),
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
 		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",

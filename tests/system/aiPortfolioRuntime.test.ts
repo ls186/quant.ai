@@ -421,7 +421,18 @@ try {
 		if (originalModel === undefined) delete process.env.AI_MODEL_NAME;
 		else process.env.AI_MODEL_NAME = originalModel;
 	}
-	const { dueReview } = await import("../../src/portfolio/review");
+	const { dueReview, resolveRecheck, waitWindow } = await import("../../src/portfolio/review");
+	const {controlledAReview} = await import("../../src/scanner/reviewGate");
+	const cfg = {llmTriggerMinGrade:"S", bridgeMinGrade:"A", positionCycleLlmMinScore:86,
+		llmReviewMinForwardWinProbability:0.58, llmReviewMinRiskReward:1.15, llmReviewMaxUncertainty:0.62} as any;
+	const forward = {decision:"pass",winProbability:0.61,riskReward:1.3,uncertainty:0.5};
+	const admit=(score:number,patch:object={})=>controlledAReview("A","A",cfg,{score,forwardEvaluation:{...forward,...patch}} as any);
+	assert(admit(86));
+	assert(!admit(85.99));
+	for(const patch of [{decision:"wait"},{executionPolicy:"block"},{uncertainty:undefined},{uncertainty:0.7},
+		{winProbability:0.5},{riskReward:1.1},{winProbability:NaN}]) assert(!admit(90,patch));
+	assert(!controlledAReview("S","A",cfg,{score:94,forwardEvaluation:forward} as any));
+	assert(!controlledAReview("A","B",cfg,{score:94,forwardEvaluation:forward} as any));
 	const { dayLoss } = await import("../../src/portfolio/loss");
 	const {environment} = snapshot;
 	for (const next of [await capture("wait"), await capture("wait-event", scan)]) {
@@ -454,6 +465,40 @@ try {
 			? {focusSymbols, reviewSignals:[{...JSON.parse(JSON.stringify(origin)),readOnly:true}]}
 			: {focusSymbols});
 		assert.equal(await due(), null);
+	}
+	{
+		const parent = await capture("910");
+		const p = baseline(parent);
+		const choice = p.choices.find(x=>x.action==="select")!;
+		const c = parent.candidates.find(x=>x.id===choice.candidateId)!;
+		choice.action="wait";
+		choice.ruleId=c.ruleId;
+		p.preferred="cash";
+		p.nextReviewRuleId=c.ruleId;
+		const enabled={...parent,policy:{...parent.policy,waitRecheck:true}};
+		const at=now+11*60000;
+		assert(!waitWindow(parent,p,at,10));
+		assert(!waitWindow(enabled,p,now+60000,10));
+		assert(!waitWindow(enabled,p,now+3600000,10));
+		assert(!waitWindow({...enabled,signalBatch:scan},p,at,10));
+		assert(!waitWindow(enabled,{...p,nextReviewRuleId:"periodic"},at,10));
+		const w=waitWindow(enabled,p,at,10)!;
+		assert(w && w.high<c.quote.entry);
+		const quote=(w.low+w.high)/2;
+		await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,proposal,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+			args:[parent.snapshotId,parent.environment,parent.epoch,parent.cycle,"execute",now+9,at,JSON.stringify(enabled),"reviewed",JSON.stringify(p),now]});
+		const due=(price:number)=>dueReview(db,{getOrderBook:async()=>({bids:[{p:price-0.01}],asks:[{p:price}],exchangeTimestamp:at})} as any,parent.environment,parent.epoch,at,60,10);
+		assert.equal(await due(c.quote.entry),null);
+		assert.deepEqual(await due(quote),{recheckOf:parent.snapshotId});
+		assert.equal(await due(quote),null);
+		assert.deepEqual(await resolveRecheck(db,parent.environment,parent.epoch,parent.snapshotId,at,10),w);
+		await assert.rejects(resolveRecheck(db,parent.environment,parent.epoch,"wrong",at,10));
+		const {admissionStats}=await import("../../src/portfolio/admissionStats");
+		const stats=await admissionStats(db,"unrelated",at);
+		assert.deepEqual(stats.rows,[]);
+		const counted=await admissionStats(db,parent.environment,at);
+		assert(counted.rows.some(r=>r.source==="periodic" && Number(r.cycles)>=1 && Number(r.fills)===0));
+		await db.execute({sql:"DELETE FROM ai_portfolio_cycles WHERE id=?",args:[parent.snapshotId]});
 	}
 	await db.executeMultiple(
 		"CREATE TABLE quant_funding_payments(environment TEXT,timestamp INTEGER,amount REAL); CREATE TABLE quant_owned_fills(environment TEXT,position_uid TEXT,order_id TEXT,type TEXT,timestamp INTEGER,pnl REAL,payload TEXT)",

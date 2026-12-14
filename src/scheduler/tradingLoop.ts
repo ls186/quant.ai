@@ -1667,6 +1667,7 @@ type DecisionTriggerInfo = {
 };
 
 type TradingDecisionOptions = {
+  recheckOf?: string;
   reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
   dispatchSource?: DispatchSource;
   focusSymbols?: string[];
@@ -2878,9 +2879,9 @@ export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: 
         const interval=tradingIntervalMs(await getRuntimeString("TRADING_INTERVAL_MINUTES",String(DEFAULT_TRADING_INTERVAL_MINUTES)));
         const review=opts?.triggerInfo?.details==="funding_rate_critical"?"funding":opts?.triggerInfo||opts?.focusSymbols?"alert":undefined;
         if(!review&&policy.trigger==="event")return {started:false,completed:false,reasonCode:"periodic_disabled",message:"仅响应扫描事件"};
-        const cycle=String(Math.floor(Date.now()/interval));
+        const cycle=opts?.recheckOf ? "recheck-"+opts.recheckOf : String(Math.floor(Date.now()/interval));
         const focusSymbols=opts?.focusSymbols??(opts?.triggerInfo?[opts.triggerInfo.symbol]:[]);
-        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols,reviewSignals:opts?.reviewSignals};
+        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols,recheckOf:opts?.recheckOf,reviewSignals:opts?.reviewSignals};
         return await dispatchDecision(options,review?"alert":"periodic",async()=>{
           const {runPortfolio}=await import("../portfolio/runtime");
           return runPortfolio(dbClient,options);
@@ -3335,7 +3336,7 @@ async function checkAndTriggerSignals() {
         const {dueReview}=await import("../portfolio/review");
         const {quantEnvironment}=await import("../quant/environment");
         const config=await loadDispatchConfig(dbClient);
-        const due=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0);
+        const due=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0,config.minIntervalMinutes);
         if(due)await runDecisionOnce({...due,dispatchSource:"alert"});
         return;
       }

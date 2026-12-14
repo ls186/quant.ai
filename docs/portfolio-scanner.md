@@ -40,7 +40,7 @@
 
 **Check capacity before execution.** Open the AI position limit shortcut under account risk settings. Pending portfolio orders reserve AI slots. A limit of zero blocks new AI entries. Start with shadow mode to review plans. For optional post-only GTX orders, check fills and protection independently of the plan. Live execution also requires the server gate `PORTFOLIO_ALLOW_LIVE_EXECUTION` and explicit confirmation.
 
-**Trace missing fills.** Separate scheduled, scanner and follow-up reviews. Check bridge rejection codes before counting model calls. A budget approval still permits the model to wait. A `review_only` snapshot can produce `event_risk` without a market event. For selected entries, trace the order intent, exchange receipt and filled quantity. Pending GTX orders may also expire or be cancelled.
+**Trace missing fills.** Separate scheduled, scanner and follow-up reviews. Check bridge rejection codes before counting model calls. A budget approval still permits the model to wait. Older `review_only` snapshots could show `event_risk` without a market event. For selected entries, trace the order intent, exchange receipt and filled quantity. Pending GTX orders may also expire or be cancelled.
 
 **Compare one change at a time.** Open the scanner tab in Intelligent Backtest and load the current settings. Run an unchanged baseline first. The limits are three symbols, 72 hours and 96 symbol-hours per run. Use captured snapshots for order book and open interest filters. Minute candles approximate the market and can lack those inputs. Check missing inputs and replay discrepancies before interpreting results.
 
@@ -58,3 +58,15 @@ npm run test:scanner-lab
 npm run test:i18n
 npm run test:safety
 ```
+
+## 可选的组合准入路径
+
+在配置 → AI 循环决策 → 组合设置中独立开启，两项缺省均关闭。执行模式可能产生新订单，影子模式仅记录计划。
+
+- **受控 A 级复核**。仅在组合扫描桥接的 LLM 等级门槛为 S 时提供额外入口。原始、有效等级均须为 A，通过桥接等级，评分至少为 86 和现有周期复核最低分中的较大值。前瞻须正常放行且胜率、盈亏比和不确定性均达标。高价值检查、冷却、调度配额和开仓风控仍生效。
+- **等待条件满足后重评**。统一调度和补漏开启时，最近有效周期计划须明确指定预算通过的等待规则，未暂停且未选中开仓。至少等待 5 分钟或更长的调度最小间隔，满 60 分钟失效。多头买价须回落至原区间下界与原入场价的中点或更低，空头卖价反向判断，均不得越过原区间。每个计划最多请求一次，仍须通过最新轮次与配置校验。重新采集行情、趋势和风险预算，限定原币种、方向与价格区间，只允许 IOC。扫描信号需重新通过桥接。持仓复核仍禁止开仓，使用 `review_only` 与市场事件限制区分。
+- **诊断**。AI 决策页的近 24 小时扫描事件按全策略计数，组合执行按当前环境和触发来源分别统计轮次。模型列按保存了模型名的轮次统计，成交列要求开仓回执含持仓标识与正数量。挂单回执不代表已成交。相关性数据不足时保守合组，补取持仓和挂单行情不扩大可交易范围。
+
+### Optional portfolio admission paths
+
+Both switches default to off. Controlled grade A review supplements the S threshold only for original and effective A signals scoring at least the higher of 86 and the configured cycle minimum. Bridge, forward quality, quota and risk checks still apply. A periodic wait can request one new evaluation after the longer of five minutes and the dispatch interval, before one hour elapses. Price must move at least halfway toward the favorable boundary and stay in range. Fresh checks constrain entry to the same symbol and side via IOC. Scanner evidence cannot be reused. The 24-hour view separates scanner events from execution cycles. Only entry receipts with a position identifier and positive quantity count as fills.

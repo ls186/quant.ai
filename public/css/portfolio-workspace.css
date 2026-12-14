@@ -1267,3 +1267,10 @@
  .ph-line { grid-template-columns:1fr; gap:3px; }
  .ph-line strong { text-align:left; }
 }
+
+.ph-admission:not(:empty) { margin: 12px 0; font-size: 13px; color: var(--text-secondary, #98afc0); }
+.ph-admission h4 { margin: 12px 0 6px; font-size: inherit; color: #63dfe6; }
+.ph-stages { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(125px,100%),1fr)); gap: 6px; margin: 6px 0; }
+.ph-stages > * { background: #0b1b29; padding: 7px 10px; overflow-wrap: anywhere; }
+.ph-stages > strong { border-left: 2px solid #20c8cd; align-content: center; }
+.ph-stages b { display: block; font: 600 15px var(--font-mono, monospace); color: #daf4ff; }

@@ -83,7 +83,7 @@ export async function settings() {
 	);
 	const bridge = Object.fromEntries(
 		Object.entries(cfg).filter(([k]) =>
-			/^(bridgeMinGrade|lowLiquidityMinGrade|llmTriggerMinGrade|llmReview.*|llmOpportunityReview.*|positionCycleLlmMin.*)$/.test(
+			/^(portfolioControlledA|bridgeMinGrade|lowLiquidityMinGrade|llmTriggerMinGrade|llmReview.*|llmOpportunityReview.*|positionCycleLlmMin.*)$/.test(
 				k,
 			),
 		),

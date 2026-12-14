@@ -369,6 +369,8 @@ export async function capturePortfolio(input: {
 	policy: Policy;
 	cycle: string;
 	signalBatch?: import("../scanner/portfolioSignals").SignalBatch;
+	recheck?: import("./review").WaitWindow;
+	reviewOnly?: boolean;
 	reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
 	allowed: string[];
 	risk: () => LiveAccountRisk | null;
@@ -422,6 +424,16 @@ export async function capturePortfolio(input: {
 		policy,
 		now(),
 	);
+	// Read the final book before filling gaps so out-of-universe resting orders
+	// contribute real hourly returns without expanding the entry universe.
+	const extraSeries = new Map<string, unknown[]>();
+	const missing = [...new Set([...holdings,...orders].map(o=>o.symbol))].filter(symbol=>!markets.some(m=>m.symbol===symbol));
+	for (let i=0; i<missing.length; i+=4) {
+		await Promise.all(missing.slice(i,i+4).map(async symbol=>{
+			const bars = await client.getFuturesCandles(symbol+"_USDT","1h",80).catch(()=>[]);
+			extraSeries.set(symbol,bars);
+		}));
+	}
 	const [account, halt, event, aiSlots, aiLeverage, maxPositions, mode] =
 		await Promise.all([
 			client.getFuturesAccount(),
@@ -471,6 +483,7 @@ export async function capturePortfolio(input: {
 		(await getRuntimeString("LLM_RESTING_LIMIT_ORDER_ENABLED", process.env.LLM_RESTING_LIMIT_ORDER_ENABLED || "false"))
 			.trim().toLowerCase() === "true";
 	if (event.blocked) blocks.push("event_risk");
+	if (input.reviewOnly) blocks.push("review_only");
 	if (halt || mode !== "normal") blocks.push("account_halt");
 	return buildPortfolioSnapshot(
 		{
@@ -481,6 +494,8 @@ export async function capturePortfolio(input: {
 			makerEnabled,
 			signalBatch: input.signalBatch,
 			reviewSignals: input.reviewSignals,
+			recheck: input.recheck,
+			extraSeries,
 			allowed,
 			holdings,
 			orders,

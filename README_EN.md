@@ -140,7 +140,7 @@ Rule replay needs no model. Optional AI diagnosis and proposals require the shar
 
 ## System Architecture
 
-The primary mode selects standalone scanner trading or the AI loop. Hybrid mode sends scheduled and event requests to the same portfolio scheduler. Follow-up reviews cannot open new positions. The two quant engines run independently within shared account limits.
+The primary mode selects standalone scanner trading or the AI loop. Hybrid mode sends scheduled and event requests to the same portfolio scheduler. Position reviews cannot open new positions. Optional controlled grade A review and periodic wait rechecks have separate switches. Rechecks require fresh market data and budget approval. The two quant engines run independently within shared account limits.
 
 ```mermaid
 flowchart TD
@@ -149,7 +149,8 @@ flowchart TD
     B --> E["Eligible events"]
     E --> D["Shared scheduler and quotas"]
     P["Scheduled review"] --> D
-    R["Wait or position review"] --> D
+    W["Periodic wait condition met"] --> D
+    R["Position review without entry"] --> D
     D --> A["Portfolio plan and budget"]
     D --> L["Legacy AI loop"]
     A --> H["Shadow record"]
