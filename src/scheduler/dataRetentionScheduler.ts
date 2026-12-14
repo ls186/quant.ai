@@ -6,7 +6,7 @@ type RetentionLogger = { info(message: string): void; warn(message: string): voi
 
 /** Delayed startup avoids doing maintenance on the trading bootstrap path. */
 export function createDataRetentionScheduler(
-  db: Pick<Client, 'execute'> & Partial<Pick<Client, 'executeMultiple'>>,
+  db: Pick<Client, 'execute'> & Partial<Pick<Client,'transaction' | 'executeMultiple'>>,
   options: {
     env?: Record<string, string | undefined>;
     logger?: RetentionLogger;
@@ -30,6 +30,7 @@ export function createDataRetentionScheduler(
         if (!config.enabled) return;
         const result = await cleanupRetainedData(db, config, { dry: false, signal });
         logger.info(`数据保留清理: 删除 ${result.deletedCount} 条; 过程 ${config.processDays} 天, 评估 ${config.evaluationDays} 天; ${JSON.stringify(result.tables)}`);
+        if (result.archive) logger.info(`组合快照归档 ${JSON.stringify(result.archive)}`);
         for (const error of result.errors) logger.warn(`数据保留清理跳过 ${error.table}: ${error.message}`);
         let compacted = { compactedCount: 0, savedBytes: 0 };
         if (!signal.aborted) {
@@ -45,7 +46,7 @@ export function createDataRetentionScheduler(
             logger.warn(`研究快照瘦身跳过: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        if ((result.deletedCount >= 200 || compacted.compactedCount > 0) && !signal.aborted) {
+        if ((result.deletedCount >= 200 || compacted.compactedCount > 0 || result.archive?.archived) && !signal.aborted) {
           try {
             const vacuum = await reclaimIncrementalVacuumPages(db, 64);
             if (vacuum.reclaimedPages > 0) {

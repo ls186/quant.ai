@@ -6,6 +6,20 @@ class TradingMonitor {
                 this.equityChart, this.tradeChartInstance, this.tokenizedStockContracts?.chartInstance];
             for (const chart of charts) chart?.applyOptions({ localization: { locale } });
             if (this.tradeCandleSeries) this.updateChartPosition();
+            if (this.latestDecisionLog) this.renderLatestLog(this.latestDecisionLog);
+            document.querySelectorAll('.decision-history-card[data-index]').forEach(card => {
+                const index = Number(card.dataset.index), log = this.decisionsCache?.[index];
+                if (!log) return;
+                if (!log.portfolio) {
+                    const label = card.querySelector('.decision-history-iteration');
+                    if (label) label.textContent = this.legacyRecordLabel(log);
+                    return;
+                }
+                const template = document.createElement('template');
+                template.innerHTML = this.renderPortfolioDecision(log, index);
+                card.replaceChildren(...template.content.firstElementChild.childNodes);
+                window.QuantI18n.apply(card);
+            });
         });
         this.cryptoPrices = new Map();
         this.accountData = null;
@@ -431,6 +445,15 @@ class TradingMonitor {
             if (!response.ok) return;
             const features = await response.json();
             this.tokenizedStockModuleEnabled = features.tokenizedStockModule === true;
+            if (features.configReadOnly === true) {
+                this.configLocked = true;
+                document.documentElement.dataset.configLocked = '1';
+                document.querySelectorAll('[data-opmode-set], #scanner-start-btn, #scanner-stop-btn, #scanner-pipeline-toggle-btn, #init-data-btn, #config-template-btn, #config-backup-import-btn, #reset-config-btn, #reset-data-btn').forEach(button => { button.disabled = true; });
+                this.isConfigEditable = false;
+                this.setConfigReadOnly(true);
+                const edit = document.getElementById('cfg-edit');
+                if (edit) edit.disabled = true;
+            }
             const tab = document.getElementById('tokenized-equities-tab');
             if (tab) tab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
         } catch (error) {
@@ -511,7 +534,7 @@ class TradingMonitor {
         }, 10000);
         this.addLoopTimer(() => {
             if (!this._isPageVisible || !this.isLoggedIn) return;
-            if (this.isActiveTab('tab-dashboard') || this.isActiveTab('tab-diagnostics') || this.isActiveTab('tab-portfolio')) {
+            if (this.isActiveTab('tab-dashboard') || this.isActiveTab('tab-diagnostics') || this.isActiveTab('tab-portfolio') || this.isActiveTab('tab-scan')) {
                 this.loadOpsSafetyStatus();
             }
         }, 10000);
@@ -1352,7 +1375,8 @@ class TradingMonitor {
         const selection = t => position ? [
             position.symbol, t(String(position.side).toLowerCase() === 'long' ? '多' : '空'),
             Number(position.unrealizedPnl || 0).toFixed(2)
-        ].filter(Boolean).join(' · ') : '';
+        ].filter(Boolean).join(' · ') : positions?.length === 0 ? t('暂无活动持仓') :
+            positions?.length ? t('持仓数 {count}', {count:positions.length}) : '';
         QuantI18n.bind(document.getElementById('position-selection'), selection);
         for (const row of panel.querySelectorAll('[data-pos-key]')) row.classList.toggle('is-selected', row.dataset.posKey === this._selectedPositionKey);
         if (!this.tradeCandleSeries) return;
@@ -2135,8 +2159,8 @@ class TradingMonitor {
             if (!data.success) return;
             const loopRunning = Boolean(data.tradingLoop?.tradingLoopScheduled);
             this.setOpsText('ops-loop-status', loopRunning ? '运行中' : '未调度', loopRunning ? 'ok' : 'warn');
-            const scannerRunning = Boolean(data.scanner?.isRunning);
-            this.setOpsText('ops-scanner-status', scannerRunning ? '运行中' : '停止', scannerRunning ? 'ok' : 'warn');
+            if (typeof data.tradingLoopsEnabled === 'boolean') this.tradingLoopsEnabled = data.tradingLoopsEnabled;
+            this.renderTradingRuntime();
             const keys = data.apiKeys || {};
             const okCount = ['openai', 'gate', 'okx', 'binance'].filter(k => !!keys[k]).length;
             const keyTone = okCount >= 4 ? 'ok' : okCount > 0 ? 'warn' : 'danger';
@@ -2917,34 +2941,52 @@ class TradingMonitor {
         }
     }
 
+    legacyRecordLabel(log) {
+        return Number(log.iteration) > 0 ? window.QuantI18n.t('传统 AI 决策') + ' #' + log.iteration
+            : window.QuantI18n.t('旧版决策与审计');
+    }
+
+    renderLatestLog(log) {
+        const time = new Date(log.timestamp).toLocaleTimeString(document.documentElement.lang);
+        this.setTxt('decision-meta-simple', log.portfolio ? time : this.legacyRecordLabel(log) + ' // ' + time);
+        const content = document.getElementById('decision-content');
+        if (!content) return;
+        let markup;
+        if (log.portfolio) markup = this.renderPortfolioDecision(log);
+        else {
+            const actions = this.parseActionList(log.actionsTaken);
+            markup = this.renderDecisionPanel(log, actions, this.buildDecisionViewModel(log, actions));
+        }
+        if (content._decisionMarkup !== markup) {
+            content.innerHTML = markup;
+            content._decisionMarkup = markup;
+            window.QuantI18n.apply(content);
+        }
+    }
+
     async loadLogsData() {
         try {
-            const data = await this.fetchJsonOnce('logs-latest', '/api/logs?limit=1', {
+            const token = this.isLoggedIn ? sessionStorage.getItem('auth_token') : null;
+            const scope = token ? 'member-' + (this._decisionSession || 0) : 'guest';
+            const data = await this.fetchJsonOnce('logs-latest-' + scope, '/api/logs?limit=1', {
                 timeoutMs: 10000,
-                cacheMs: 5000
+                cacheMs: 5000,
+                fetchOptions: token ? {headers: {Authorization: 'Bearer ' + token}} : {}
             });
+            if (token !== (this.isLoggedIn ? sessionStorage.getItem('auth_token') : null)) return;
             if(data.logs && data.logs.length > 0) {
                 const log = data.logs[0];
                 this.latestDecisionLog = log;
-                const actions = this.parseActionList(log.actionsTaken);
-                const decisionView = this.buildDecisionViewModel(log, actions);
-                this.setTxt('decision-meta-simple', `#${log.iteration} // ${new Date(log.timestamp).toLocaleTimeString()}`);
-                const content = document.getElementById('decision-content');
-                const markup = this.renderDecisionPanel(log, actions, decisionView);
-                // 同一条决策轮询时保留摘要入口的键盘焦点。
-                if (content && content._decisionMarkup !== markup) {
-                    content.innerHTML = markup;
-                    content._decisionMarkup = markup;
-                }
+                this.renderLatestLog(log);
             } else {
                 const content = document.getElementById('decision-content');
                 this.latestDecisionLog = null;
+                this.setTxt('decision-meta-simple', '—');
                 if (content) {
                     content.innerHTML = '<div class="decision-empty-state">暂无新的决策内容。</div>';
                     content._decisionMarkup = null;
                 }
             }
-            if (this.isLoggedIn && this.isActiveTab('tab-ai-logs')) this.loadDecisionsHistory();
         } catch (e) {
             const content = document.getElementById('decision-content');
             if (content && !content._decisionMarkup) {
@@ -3425,7 +3467,7 @@ class TradingMonitor {
                     <span>方向 <strong>${this.escapeHtml(sides)}</strong></span>
                 </div>
                 ${this.formatDecisionAuditNotices(log)}
-                <p class="decision-home-excerpt">${this.escapeHtml(view.excerpt || '暂无决策摘要')}</p>
+                <p class="decision-home-excerpt" translate="no">${this.escapeHtml(view.excerpt || '暂无决策摘要')}</p>
                 <div class="decision-home-footer">
                     <span>完整分析与执行记录</span>
                     <button type="button" class="cyber-btn" data-open-latest-decision aria-haspopup="dialog">查看详情</button>
@@ -3466,7 +3508,7 @@ class TradingMonitor {
                 <header class="decision-detail-hero is-${view.tone}">
                     <div class="decision-detail-hero-top">
                         <span>${this.escapeHtml(eyebrow)} · ${this.escapeHtml(fullTimeText)}</span>
-                        <span class="decision-history-iteration">#${this.escapeHtml(log.iteration || '--')}</span>
+                        <span class="decision-history-iteration">${this.escapeHtml(this.legacyRecordLabel(log))}</span>
                     </div>
                     <div class="decision-detail-hero-main">
                         <strong class="decision-verdict decision-detail-verdict is-${view.tone}">${this.escapeHtml(view.verdict)}</strong>
@@ -3584,7 +3626,36 @@ class TradingMonitor {
         if (next) next.disabled = this.decisionsPage >= totalPages;
     }
 
+    renderPortfolioDecision(log, index) {
+        const p = log.portfolio, t = key => window.QuantI18n.t(key);
+        const esc = v => this.escapeHtml(String(v ?? '—'));
+        const choice = p.symbol ? p.symbol + ' ' + (p.side==='long'?t('做多'):p.side==='short'?t('做空'):'')
+            : p.choice==='cash'?t('保留现金'):p.choice==='keep'?t('维持持仓'):'—';
+        const ms = n => Number.isFinite(n) ? n+' ms' : '—';
+        const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
+        const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration)>0 ? 'periodic' : 'review');
+        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':'只读复核');
+        const state = p.mode === 'execute' ? t('组合执行') : t('影子模式');
+        const detail = index === undefined;
+        return `<article class="decision-history-card is-neutral" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>
+            <div class="decision-history-main">
+                <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
+                <span class="decision-chip">${esc(trigger)}</span>
+                <span class="decision-chip">${esc(state)} · <span translate="no">${esc(p.status)}</span></span></div>
+                <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))}${p.reason ? ' · <span translate="no">'+esc(p.reason)+'</span>' : ''}</p>
+            </div>
+            <div class="decision-history-metrics">
+                ${metric('成交量 / 均价',p.quantity>0?p.quantity+' / '+p.price:'—')}
+                ${metric('止损价',p.stop)}${metric('保护空窗',ms(p.gap))}
+                ${Number.isFinite(p.fee)?metric('开仓手续费 (USDT)',p.fee):''}
+                ${Number.isFinite(p.localNet)?metric('本地已实现净额 (USDT)',p.localNet.toFixed(8)):''}
+            </div>
+            ${detail ? '<button type="button" class="cyber-btn" data-open-latest-decision>'+esc(t('查看组合详情'))+'</button>' : ''}
+        </article>`;
+    }
+
     renderDecisionHistoryCard(log, index) {
+        if (log.portfolio) return this.renderPortfolioDecision(log, index);
         const actions = this.parseActionList(log.actionsTaken);
         const view = this.buildDecisionViewModel(log, actions);
         const actionToneClass = view.actionErrors > 0 ? 'danger' : view.actionCount > 0 ? 'success' : 'neutral';
@@ -3600,7 +3671,7 @@ class TradingMonitor {
                 <div class="decision-history-main">
                     <div class="decision-history-top">
                         <span class="decision-history-time">${this.escapeHtml(timeText)}</span>
-                        <span class="decision-history-iteration">#${this.escapeHtml(log.iteration || '--')}</span>
+                        <span class="decision-history-iteration">${this.escapeHtml(this.legacyRecordLabel(log))}</span>
                     </div>
                     <div class="decision-history-title-row">
                         <strong class="decision-verdict is-${view.tone}">${this.escapeHtml(view.verdict)}</strong>
@@ -3611,7 +3682,7 @@ class TradingMonitor {
                             <span class="decision-chip is-${actionToneClass}">动作 ${view.actionCount}${view.actionErrors ? ` / 失败 ${view.actionErrors}` : ''}</span>
                         </div>
                     </div>
-                    <p class="decision-history-excerpt">${this.escapeHtml(view.excerpt)}</p>
+                    <p class="decision-history-excerpt" translate="no">${this.escapeHtml(view.excerpt)}</p>
                 </div>
                 <div class="decision-history-metrics">
                     <div><span>${this.escapeHtml(priceMetric.label)}</span><strong class="decision-metric-value">${priceMetric.html}</strong></div>
@@ -3832,6 +3903,12 @@ class TradingMonitor {
         this._loginFailCount = 0;
         this.isConfigEditable = false;
         this._requestCache.clear();
+        this._decisionSession = (this._decisionSession || 0) + 1;
+        this.latestDecisionLog = null;
+        this.decisionsCache = [];
+        const latest = document.getElementById('decision-content');
+        if (latest) { latest.replaceChildren(); latest._decisionMarkup = null; }
+        this.setTxt('decision-meta-simple', '—');
         this.clearPaperStatusRefresh();
         sessionStorage.removeItem('google_auth_state');
         this.setLoginStatus(type === 'error' ? message : '', type === 'error');
@@ -5279,23 +5356,6 @@ class TradingMonitor {
             'tiered-pool-size': '进入精扫候选池的最大币种数量。',
             'tiered-min-volume': '进入扫描池的最低成交额门槛。',
             'filter-preset-select': '选择一组过滤器参数预设，应用前可先预览差异。',
-            'bt-csv-path': '智能回测数据文件路径。',
-            'bt-symbol': '智能回测使用的交易对。',
-            'bt-timeframe': '回测K线周期，单位分钟。',
-            'bt-horizon-bars': '前瞻评估向后观察的K线数量。',
-            'bt-fee-rate': '单边手续费率，用于回测收益估算。',
-            'bt-min-trades': '筛选策略时要求的最小交易样本数。',
-            'bt-min-win-rate': '筛选策略时要求的最低胜率。',
-            'bt-min-profit-factor': '筛选策略时要求的最低利润因子。',
-            'bt-min-expectancy': '筛选策略时要求的最低单笔期望。',
-            'bt-top-n': '回测后保留的候选方案数量。',
-            'bt-proposal-style': 'AI生成或筛选方案时偏好的风格。',
-            'bt-interval-hours': '自动回测执行间隔。',
-            'bt-data-timeframe': '拉取回测数据使用的K线周期。',
-            'bt-data-limit': '每次拉取回测K线的数量。',
-            'bt-collect-interval': '运行期增量采集间隔。',
-            'bt-collect-limit': '每次增量采集的K线数量。',
-            'bt-live-lookback': '用于对比实盘表现的历史交易笔数。',
         };
         if (helpMap[controlId]) return helpMap[controlId];
         if (controlId?.startsWith('agg-')) return `${labelText || '聚合器参数'}：影响扫描信号评分、冲突惩罚或时序容忍。`;
@@ -5500,6 +5560,7 @@ class TradingMonitor {
         const editBtn = document.getElementById('cfg-edit');
         if (editBtn) {
             editBtn.onclick = () => {
+                if (this.configLocked) return;
                 if (!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
                 if (this.isConfigEditable) {
                     this.isConfigEditable = false;
@@ -8019,8 +8080,7 @@ class TradingMonitor {
             if (filterBody) filterBody.innerHTML = filters.length ? filters.map(item => `
                 <tr><td>${this.escapeHtml(item.filter)}</td><td>${item.count}</td></tr>
             `).join('') : '<tr><td colspan="2" style="text-align:center;">本周期暂无Scanner信号</td></tr>';
-            await this.loadStrategyPerformanceReport();
-            await this.loadModelPerformanceReport();
+            await this.loadDecisionPerformanceReport();
         } catch (e) {
             this.showToast('NETWORK ERROR', '报告生成失败', 'error');
         }
@@ -8435,6 +8495,55 @@ class TradingMonitor {
 
     // --- CONFIG RUNTIME ---
     // 中文注释：读取当前系统运行模式（无需登录），并更新前端显示
+    renderTradingRuntime() {
+        const safety = this._overviewSafety;
+        const mode = safety?.mode || this.currentMode;
+        const master = this.tradingLoopsEnabled;
+        const policy = this._overviewPortfolio;
+        const portfolio = mode === 'trading_loop' && ['execute', 'shadow'].includes(policy?.mode);
+        const eventScan = portfolio && ['event', 'hybrid'].includes(policy.trigger);
+        const task = safety?.runtimeLoad?.schedulers?.['portfolio-signal-scan'];
+        const sourceActive = master === true && safety?.tradingLoop?.tradingLoopScheduled &&
+            task?.stopped === false && safety?.scanner?.isRunning && safety.scanner.portfolioSource &&
+            safety.scannerBridge?.signalBridge?.portfolio && safety.scannerBridge.healthy;
+        const banner = document.getElementById('portfolio-scan-state');
+        if (banner) {
+            banner.hidden = !eventScan;
+            if (eventScan) {
+                const status = document.getElementById('portfolio-scan-badge');
+                const scheduled = sourceActive;
+                status.dataset.tone = scheduled ? 'ok' : 'warn';
+                QuantI18n.bind(status, !safety ? '待确认' : scheduled ? '桥接运行中 · 最近检查 {time}' : '组合扫描未调度',
+                    { time: task?.lastStartedAt ? new Date(task.lastStartedAt).toLocaleTimeString() : '—' });
+            }
+        }
+        const scan = document.getElementById('ops-scanner-status');
+        if (scan && safety) {
+            const isPortfolioScan = eventScan || Boolean(safety.scanner?.portfolioSource);
+            QuantI18n.bind(scan.previousElementSibling, isPortfolioScan ? '组合行情扫描' : '独立扫描交易');
+            const scheduled = isPortfolioScan
+                ? sourceActive
+                : Boolean(safety.scanner?.isRunning && !safety.scanner?.portfolioSource);
+            this.setOpsText('ops-scanner-status', scheduled ? '运行中' : '停止', scheduled ? 'ok' : 'warn');
+        }
+        const badge = document.getElementById('wallet-mode-badge');
+        if (!badge || !mode) return;
+        const name = mode === 'market_scanner' ? '信号扫描' : !portfolio ? 'LLM轮询'
+            : policy.mode === 'execute' ? '组合执行' : '组合影子评估';
+        const effectiveTrigger = portfolio ? (policy.trigger || 'periodic') : null;
+        const trigger = portfolio && ({hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期'})[effectiveTrigger];
+        const scheduled = mode === 'market_scanner'
+            ? Boolean(safety?.scanner?.isRunning && !safety?.scanner?.portfolioSource)
+            : safety?.tradingLoop?.tradingLoopScheduled;
+        const eventNotReady = portfolio && effectiveTrigger === 'event' && safety && !sourceActive;
+        const suffix = master === false ? ' · 总开关关闭' : master === undefined ? ' · 总开关状态未知'
+            : scheduled === false ? ' · 主循环未调度'
+            : eventNotReady ? ' · 扫描管线未就绪' : '';
+        QuantI18n.bind(badge, t => t(name) + (trigger ? ' · ' + t(trigger) : '') + (suffix ? t(suffix) : ''));
+        badge.classList.toggle('mode-scanner', mode === 'market_scanner');
+        badge.classList.toggle('mode-loop', mode !== 'market_scanner');
+    }
+
     async loadOperationMode() {
         try {
             const res = await fetch('/api/system/mode');
@@ -8445,14 +8554,17 @@ class TradingMonitor {
             const mode = data.mode;
             this.currentMode = mode;
             this.tradingLoopsEnabled = typeof data.tradingLoopsEnabled === 'boolean' ? data.tradingLoopsEnabled : undefined;
-            // 更新 WALLET 模式徽标
-            const badge = document.getElementById('wallet-mode-badge');
-            if (badge) {
-                const name = mode === 'market_scanner' ? '信号扫描' : 'LLM轮询';
-                const suffix = this.tradingLoopsEnabled === false ? ' · 总开关关闭' : this.tradingLoopsEnabled === undefined ? ' · 总开关状态未知' : '';
-                QuantI18n.bind(badge, t => t(name) + t(suffix));
-                badge.classList.remove('mode-scanner', 'mode-loop');
-                badge.classList.add(mode === 'market_scanner' ? 'mode-scanner' : 'mode-loop');
+            this._overviewPortfolio = null;
+            this.renderTradingRuntime();
+            const token = window.TradingAuditUI?.getAuthToken?.() || sessionStorage.getItem('auth_token');
+            if (mode === 'trading_loop' && token) {
+                fetch('/api/decision-dispatch/portfolio/monitor', {
+                    cache: 'no-store', headers: { Authorization: 'Bearer ' + token }
+                }).then(r => r.ok ? r.json() : null).then(status => {
+                    if (!status?.success || this.currentMode !== mode) return;
+                    this._overviewPortfolio = { mode: status.mode, trigger: status.trigger };
+                    this.renderTradingRuntime();
+                }).catch(() => {});
             }
             return data;
         } catch (e) {
@@ -8538,6 +8650,9 @@ class TradingMonitor {
             const data = await res.json();
             if (res.ok && data.success) {
                 await this.loadOperationMode();
+                window.refreshOperationModeBanners?.();
+                this.loadOpsSafetyStatus?.();
+                window.scannerManager?.updateStatus?.();
                 const tip = data.tradingLoopsEnabled === false
                     ? `${data.message || '模式已保存，自动交易总开关已关闭，未启动循环'}。请前往配置启用自动交易循环，并保存并生效。`
                     : data.starting === true ? '模式已保存，正在后台启动；请在对应页面确认实际运行状态。'
@@ -8893,7 +9008,13 @@ class TradingMonitor {
         setText('news-insight-snapshot-time', latest?.completedAt ? localTime(latest.completedAt) : '--');
         const summary = document.getElementById('news-insight-summary');
         if (summary) {
-            summary.textContent = latest?.summary || '暂无新闻洞察快照';
+            if (latest?.summary) {
+                summary.setAttribute('translate', 'no');
+                summary.textContent = latest.summary;
+            } else {
+                summary.removeAttribute('translate');
+                summary.textContent = '暂无新闻洞察快照';
+            }
         }
 
         const feedList = document.getElementById('news-insight-feeds');
@@ -9382,9 +9503,10 @@ class TradingMonitor {
 
     // 中文注释：设置配置表单只读/可编辑状态（禁用或启用所有输入控件）
     setConfigReadOnly(readonly) {
+        if (this.configLocked) readonly = true;
         const panel = document.getElementById('tab-config');
         if (!panel) return;
-        this.setTxt('config-edit-mode', readonly ? '只读模式' : '编辑模式');
+        this.setTxt('config-edit-mode', this.configLocked ? '服务端只读 · 已禁用修改' : readonly ? '只读模式' : '编辑模式');
         const inputs = panel.querySelectorAll('input, select, textarea');
         inputs.forEach(el => {
             // 中文注释：带有 data-readonly-exempt="1" 的控件（例如筛选输入）不受只读开关影响
@@ -9750,6 +9872,12 @@ class TradingMonitor {
         const markDirty = (event) => {
             const target = event.target;
             if (!this.isConfigEditable || !target?.matches?.('input, select, textarea') || target.closest('.advanced-settings-section')) return;
+            if (scopeId === 'tab-account-risk' && !target.id.startsWith('cfg-')) {
+                if (target.matches('#symbol-filter-mode, #symbol-whitelist, #symbol-blacklist')) {
+                    this.syncSymbolFilterStatus();
+                }
+                return;
+            }
             this.markConfigScopeDirty(scopeId);
         };
         scope.addEventListener('input', markDirty, true);
@@ -9782,6 +9910,15 @@ class TradingMonitor {
         status.textContent = text;
     }
 
+    syncSymbolFilterStatus(text = '已加载') {
+        const scope = 'tab-account-risk';
+        if (this.configSaveScopes.get(scope)?.dirty || window.scannerManager?.hasSymbolFilterChanges?.()) {
+            this.setConfigSaveStatus(scope, 'dirty', '有未保存修改');
+        } else {
+            this.setConfigSaveStatus(scope, text === '已加载' ? 'clean' : 'saved', text);
+        }
+    }
+
     markConfigScopeDirty(scopeId) {
         const state = this.configSaveScopes.get(scopeId) || { label: this.getConfigScopeLabel(scopeId), dirty: false };
         state.dirty = true;
@@ -9793,6 +9930,7 @@ class TradingMonitor {
         const state = this.configSaveScopes.get(scopeId) || { label: this.getConfigScopeLabel(scopeId), dirty: false };
         state.dirty = false;
         this.configSaveScopes.set(scopeId, state);
+        if (scopeId === 'tab-account-risk') return this.syncSymbolFilterStatus(text);
         this.setConfigSaveStatus(scopeId, text === '已加载' ? 'clean' : 'saved', text);
     }
 
@@ -9808,6 +9946,7 @@ class TradingMonitor {
         if (!scope) return {};
         const allowedKeys = new Set(
             Array.from(scope.querySelectorAll('[id^="cfg-"]'))
+                .filter((el) => !el.closest('[hidden]'))
                 .map((el) => String(el.id || '').replace(/^cfg-/, ''))
                 .filter(Boolean)
         );
@@ -9833,9 +9972,18 @@ class TradingMonitor {
         const showToast = options.showToast !== false;
         if (requireEditable && !this.isConfigEditable) { this.showToast('CONFIG', '请先进入编辑模式', 'error'); return false; }
         const label = this.getConfigScopeLabel(scopeId);
+        const account = scopeId === 'tab-account-risk';
+        const symbols = account && window.scannerManager?.hasSymbolFilterChanges?.();
+        // 名单、联动调参、统一定仓各自持久化。单独改名单不能连带提交账户风控。
+        if (account && !this.configSaveScopes.get(scopeId)?.dirty) {
+            if (symbols) return window.scannerManager.saveSymbolFilter();
+            this.showToast('CONFIG', '账户风控与币种名单没有待保存的修改', 'info');
+            return false;
+        }
         const scopeEl = document.getElementById(scopeId);
         if (scopeEl) {
-            const invalidField = Array.from(scopeEl.querySelectorAll('input, select, textarea'))
+            const fields = account ? '[id^="cfg-"]' : 'input, select, textarea';
+            const invalidField = Array.from(scopeEl.querySelectorAll(fields))
                 .find((el) => !el.disabled && el.offsetParent !== null && typeof el.checkValidity === 'function' && !el.checkValidity());
             if (invalidField) {
                 invalidField.reportValidity?.();
@@ -9858,6 +10006,7 @@ class TradingMonitor {
         this.showOverlay(`保存${label}...`);
         try {
             const fetcher = window.QuantUI?.apiFetch || fetch;
+            if (symbols && !await window.scannerManager.saveSymbolFilter()) return false;
             // 先持久化落库校验，成功后再应用到运行态，防止内存生效但落库失败造成状态分裂
             const saveRes = await fetcher('/api/config/runtime', {
                 method: 'POST',
@@ -9963,72 +10112,44 @@ class TradingMonitor {
         }
     }
 
-    async loadStrategyPerformanceReport() {
+    async loadDecisionPerformanceReport() {
         const token = sessionStorage.getItem('auth_token');
         if (!token) return;
-        const tbody = document.getElementById('report-strategy-body');
-        try {
-            const res = await fetch('/api/reports/strategy-performance', { headers: { 'Authorization': `Bearer ${token}` } });
-            if (this.handleAuthFailureResponse(res)) return;
-            const data = await res.json();
-            if (!data.success) return;
-            const rows = data.strategies || [];
-            if (tbody) tbody.innerHTML = rows.length ? rows.map((item) => `
-                <tr>
-                    <td>${this.escapeHtml(item.strategy)}</td>
-                    <td>${item.decisions}</td>
-                    <td>${(Number(item.winRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${Number(item.accountDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgDelta || 0).toFixed(2)}</td>
-                    <td>${item.chaseRiskCount || 0} / ${(Number(item.chaseRiskRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${item.actionErrors}</td>
-                    <td>${this.escapeHtml((item.models || []).join(', '))}</td>
-                </tr>
-            `).join('') : '<tr><td colspan="8" style="text-align:center;">暂无策略表现数据</td></tr>';
-        } catch (e) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;">策略表现加载失败</td></tr>';
-        }
-    }
-
-    async loadModelPerformanceReport() {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) return;
-        const tbody = document.getElementById('report-model-body');
+        const tables = [
+            ['strategies', 'report-strategy-body', 8, '暂无策略表现数据', '策略表现加载失败'],
+            ['models', 'report-model-body', 10, '暂无模型表现数据', '模型表现加载失败']
+        ];
+        const render = (data) => {
+            for (const [group, id, cols, empty, error] of tables) {
+                const body = document.getElementById(id);
+                if (!body) continue;
+                const models = group === 'models';
+                const rows = data?.[group] || [];
+                body.innerHTML = rows.length ? rows.map(item => {
+                    const pnl = item.samples ? Number(item.netPnl).toFixed(4) : '—';
+                    const avg = item.samples ? Number(item.avgNetPnl).toFixed(4) : '—';
+                    const win = item.samples ? (100 * item.winRate).toFixed(1) + '%' : '—';
+                    const forward = item.forwardSamples ? Number(item.avgForwardReturnPct).toFixed(2) + '% (' + item.forwardSamples + ')' : '—';
+                    return `<tr>
+                        <td translate="no">${this.escapeHtml(models ? item.model : item.strategy)}</td>
+                        <td>${Number(item.decisions)} / ${Number(item.samples)}</td>
+                        <td>${win}</td><td>${pnl}</td><td>${avg}</td>
+                        ${models ? `<td>${forward}</td><td>${Number(item.totalTokens || 0).toLocaleString()}</td>` : ''}
+                        <td>${Number(item.chaseRiskCount)} / ${(100 * item.chaseRiskRate).toFixed(1)}%</td>
+                        <td>${Number(item.actionErrors)}</td>
+                        <td translate="no">${this.escapeHtml((models ? item.strategies : item.models).join(', '))}</td>
+                    </tr>`;
+                }).join('') : `<tr><td colspan="${cols}" style="text-align:center;">${data ? empty : error}</td></tr>`;
+                window.QuantI18n.apply(body);
+            }
+        };
         try {
             const res = await fetch('/api/reports/model-performance', { headers: { 'Authorization': `Bearer ${token}` } });
             if (this.handleAuthFailureResponse(res)) return;
             const data = await res.json();
-            if (!data.success) return;
-            const rows = data.models || [];
-            const summary = document.getElementById('report-model-summary');
-            if (summary) {
-                if (rows.length >= 2) {
-                    const best = rows[0];
-                    const worst = rows[rows.length - 1];
-                    summary.textContent = `可比较模型 ${rows.length} 个；当前最佳 ${best.model}（账户变化 ${Number(best.accountDelta || 0).toFixed(2)}），最低 ${worst.model}（${Number(worst.accountDelta || 0).toFixed(2)}）`;
-                } else if (rows.length === 1) {
-                    summary.textContent = `当前仅记录 1 个模型：${rows[0].model}`;
-                } else {
-                    summary.textContent = '暂无模型表现数据';
-                }
-            }
-            if (tbody) tbody.innerHTML = rows.length ? rows.map((item) => `
-                <tr>
-                    <td>${this.escapeHtml(item.model)}</td>
-                    <td>${item.decisions}</td>
-                    <td>${(Number(item.winRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${Number(item.accountDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgDelta || 0).toFixed(2)}</td>
-                    <td>${Number(item.avgForwardReturnPct || 0).toFixed(2)}% (${item.forwardSamples || 0})</td>
-                    <td>${Number(item.totalTokens || 0).toLocaleString()}</td>
-                    <td>${item.chaseRiskCount || 0} / ${(Number(item.chaseRiskRate || 0) * 100).toFixed(1)}%</td>
-                    <td>${item.actionErrors}</td>
-                    <td>${this.escapeHtml((item.strategies || []).join(', '))}</td>
-                </tr>
-            `).join('') : '<tr><td colspan="10" style="text-align:center;">暂无模型表现数据</td></tr>';
-        } catch (e) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;">模型表现加载失败</td></tr>';
-        }
+            if (token !== sessionStorage.getItem('auth_token')) return;
+            render(data.success && data.basis === 'closed_position_net_pnl' ? data : null);
+        } catch { render(null); }
     }
 
     async loadTelegramChatIdGuide() {
@@ -10638,6 +10759,10 @@ class TradingMonitor {
 
     openDecisionLog(log, eyebrow = '最新判断') {
         if (!log) return;
+        if (log.portfolio?.id) {
+            document.dispatchEvent(new CustomEvent('quant:portfolio-detail',{detail:log.portfolio.id}));
+            return;
+        }
         this._decisionModalTrigger = document.activeElement;
         const actions = this.parseActionList(log.actionsTaken);
         const view = this.buildDecisionViewModel(log, actions);

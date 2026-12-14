@@ -205,7 +205,12 @@ export function isMidTerm4hTrendPosition(note: unknown, openedStrategy?: unknown
 	}
 }
 
-export type PositionMonitorOwner = "midterm_4h" | "quant_15m_pure" | "general";
+export function isPortfolioPosition(note: unknown, openedStrategy?: unknown): boolean {
+	if (String(openedStrategy || "").trim().toLowerCase() === "portfolio") return true;
+	return typeof note === "string" && note.trim().toLowerCase().startsWith("portfolio:");
+}
+
+export type PositionMonitorOwner = "midterm_4h" | "quant_15m_pure" | "portfolio" | "general";
 
 export interface PositionMonitorOwnership {
 	owner: PositionMonitorOwner;
@@ -219,7 +224,7 @@ export interface PositionMonitorOwnership {
 	allowDynamicAdjust: boolean;
 	/** 允许通用软 ROI% 止损（含时间衰减与盈利感知止损线；硬价位止损与极端亏损底线始终生效） */
 	allowGeneralSoftStopLoss: boolean;
-	reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit";
+	reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit" | "portfolio_strategy";
 }
 
 /**
@@ -254,6 +259,17 @@ export function resolvePositionMonitorOwnership(input: {
 			reason: "pure_quant_range_exit",
 		};
 	}
+	if (isPortfolioPosition(input.intentNote, input.openedStrategy)) {
+		return {
+			owner: "portfolio",
+			allowGeneralPartialProfit: false,
+			allowMidTerm4hTp1: false,
+			allowTrailingStop: false,
+			allowDynamicAdjust: false,
+			allowGeneralSoftStopLoss: false,
+			reason: "portfolio_strategy",
+		};
+	}
 	return {
 		owner: "general",
 		allowGeneralPartialProfit: true,
@@ -265,14 +281,14 @@ export function resolvePositionMonitorOwnership(input: {
 }
 
 /**
- * 15m Pure Exit 量化单与 4H 中长线趋势引擎单由各自引擎闭环管理，
+ * 15m Pure Exit 量化单、4H 中长线趋势引擎单与组合 AI 仓位由各自引擎闭环管理，
  * 必须全量豁免通用 1h 动态仓位监控器（金字塔加仓、主动减仓、低效持仓退出、回本退出）。
  */
 export function shouldBypassDynamicPositionAdjust(input: {
 	pureRangeExitEnabled: boolean;
 	intentNote?: unknown;
 	openedStrategy?: unknown;
-}): { bypass: boolean; reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit" } {
+}): { bypass: boolean; reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit" | "portfolio_strategy" } {
 	const ownership = resolvePositionMonitorOwnership(input);
 	return ownership.allowDynamicAdjust ? { bypass: false } : { bypass: true, reason: ownership.reason };
 }

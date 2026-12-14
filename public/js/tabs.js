@@ -141,7 +141,7 @@
             badge.dataset.tone = scannerPipelineEnabledState ? 'ok' : 'warn';
         }
         if (btn) {
-            btn.disabled = false;
+            btn.disabled = document.documentElement.dataset.configLocked === '1';
             btn.textContent = scannerPipelineEnabledState ? '关闭信号扫描' : '开启信号扫描';
         }
     }
@@ -171,7 +171,7 @@
                     renderScannerPipelineBanner(data.enabled);
                     window.monitor?.showToast?.('信号扫描', data.message || (data.enabled ? '已开启' : '已关闭'), 'success');
                 } catch (err) {
-                    btn.disabled = false;
+                    btn.disabled = document.documentElement.dataset.configLocked === '1';
                     window.monitor?.showToast?.('信号扫描', `切换失败：${err.message}`, 'error');
                 }
             });
@@ -199,10 +199,13 @@
         if (state) operationModeState = { ...operationModeState, ...state };
         const { mode, tradingLoopsEnabled, parallelQuota } = operationModeState;
         const isAiLoop = mode === 'trading_loop';
-        const quotaText = parallelQuota
-            ? `AI 独立配额 ≤${parallelQuota.aiMaxPositions} 仓 / ≤${parallelQuota.aiMaxLeverage}x（全局上限 ${parallelQuota.globalMaxPositions} 仓），`
-            : '';
-        const noteText = `${quotaText}信号扫描与 AI 主循环互斥；15m 区间回归与 4H 中长线引擎独立并行运行，AI 仅只读感知量化仓位、不可平仓或改止损。`;
+        const noteText = t => [
+            t('扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。'),
+            parallelQuota && t('AI 上限 {slots} 仓、{leverage} 倍，全局上限 {max} 仓。', {
+                slots: parallelQuota.aiMaxPositions, leverage: parallelQuota.aiMaxLeverage,
+                max: parallelQuota.globalMaxPositions
+            })
+        ].filter(Boolean).join(' ');
 
         document.querySelectorAll('[data-opmode-banner]').forEach((banner) => {
             const badge = banner.querySelector('[data-opmode-badge]');
@@ -216,18 +219,19 @@
                     badge.dataset.tone = 'ok';
                 }
             }
-            if (note) note.textContent = noteText;
+            if (note) QuantI18n.bind(note, noteText);
             banner.querySelectorAll('[data-opmode-set]').forEach((btn) => {
                 const target = btn.getAttribute('data-opmode-set');
                 const active = target === mode;
                 btn.classList.toggle('is-active', active);
                 btn.setAttribute('aria-pressed', String(active));
-                btn.disabled = active;
+                btn.disabled = active || document.documentElement.dataset.configLocked === '1';
             });
         });
     }
 
     async function switchOperationMode(nextMode) {
+        if (document.documentElement.dataset.configLocked === '1') return;
         const token = sessionStorage.getItem('auth_token');
         if (!token) {
             window.monitor?.showToast?.('运行模式', '请先登录后切换运行模式', 'error');
@@ -246,9 +250,12 @@
                 mode: data.mode || nextMode,
                 tradingLoopsEnabled: data.tradingLoopsEnabled !== false,
             });
+            window.refreshOperationMode?.();
+            window.monitor?.loadOpsSafetyStatus?.();
+            window.scannerManager?.updateStatus?.();
             const label = (data.mode || nextMode) === 'trading_loop'
-                ? '已切换至 AI 交易循环（信号扫描器已停，15m/4H 双量化引擎继续独立运行）'
-                : '已切换至信号扫描模式（AI 主循环已停，15m/4H 双量化引擎继续运行）';
+                ? QuantI18n.t('已选择 AI 交易循环，量化开关保持不变。')
+                : QuantI18n.t('已选择信号扫描，量化开关保持不变。');
             window.monitor?.showToast?.('运行模式', data.message || label, 'success');
         } catch (err) {
             renderOperationModeBanners();
@@ -287,9 +294,10 @@
             renderOperationModeBanners();
         }
     }
+    window.refreshOperationModeBanners = refreshOperationModeBanners;
 
     function loadBacktestWorkbench() {
-        return window.quantLabBacktest?.activate?.();
+        return window.scannerLab?.active() ? window.scannerLab.open() : window.quantLabBacktest?.activate?.();
     }
 
     function loadQuantWorkspace() {

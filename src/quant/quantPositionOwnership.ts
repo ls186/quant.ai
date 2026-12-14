@@ -56,6 +56,13 @@ export function getQuantPositionOwnerTag(row?: PositionOwnershipLike | null): st
   return "AI自管";
 }
 
+/** Display only. Trading authority also requires matching order and ledger evidence. */
+export function decisionOwnerLabel(row?: PositionOwnershipLike | null): string {
+  if (isQuantManagedPosition(row)) return getQuantPositionOwnerTag(row);
+  if (row?.source === "llm" || row?.source === "scanner") return "AI自管";
+  return "归属待核验·只读";
+}
+
 export async function getAiLoopMaxPositions(): Promise<number> {
   const n = await getRuntimeNumber("AI_LOOP_MAX_POSITIONS", DEFAULT_AI_LOOP_MAX_POSITIONS);
   if (!Number.isFinite(n)) return DEFAULT_AI_LOOP_MAX_POSITIONS;

@@ -89,7 +89,7 @@ async function main() {
   (testnet as any).signedFetch = async () => [rawMarketClose, { ...rawMarketClose, orderId: "8", positionSide: "LONG" }];
   const testnetOrders = await testnet.getOpenOrders();
   assert.deepEqual(testnetOrders.map(row => [row.order_type, row.is_reduce_only]), [["market", true], ["market", false]]);
-  mainnet.exchange.fetchOpenOrders = async () => [{ id: "7", symbol: "BTC/USDT:USDT", side: "buy", amount: 2, info: rawMarketClose }];
+  mainnet.signedFetch = async (path: string) => { assert.equal(path, "/fapi/v1/openOrders"); return [rawMarketClose]; };
   const [mainnetOrder] = await mainnet.getOpenOrders();
   assert.equal(mainnetOrder.order_type, "market");
   assert.equal(mainnetOrder.is_reduce_only, true);

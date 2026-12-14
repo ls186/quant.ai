@@ -9,14 +9,41 @@
   --text-muted: #93aab8;
   --text-dim: #8ca7b7;
   --line-subtle: rgba(159, 194, 215, 0.16);
-  --surface-input: #0b1520;
+  --surface-input: var(--ui-input-bg);
   --surface-panel-clean: rgba(9, 16, 29, 0.94);
 }
 
 /* 2. Typography consistency & long-session visual noise reduction */
-.panel-title {
-  font-family: var(--font-display), var(--font-cn-sans), sans-serif;
+.main-tab-pane .panel-title,
+.modal .modal-content > h3,
+#login-title {
+  font: var(--ui-title);
+  overflow-wrap: anywhere;
 }
+.main-tab-pane, .modal, .account-menu {
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.main-tab-pane :is(.stat-label, .workspace-field > span, .cfg-item > label, .form-label),
+.modal label {
+  font: var(--ui-label);
+}
+.main-tab-pane :is(.data-table, .cyber-table, .quant-table, .portfolio-responsive-table) {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.main-tab-pane :is(.data-table, .cyber-table, .quant-table, .portfolio-responsive-table) th {
+  font: var(--ui-label);
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text-muted);
+  background-color: rgba(159,194,215,.04);
+}
+.main-tab-pane .stat-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 
 .text-cyan,
 .text-green,
@@ -136,7 +163,7 @@
   box-sizing: border-box;
 }
 
-.modal .modal-content:not(.decision-modal-content):not(.tool-modal-content):not(.scanner-perf-modal-content):not(.backtest-apply-preview-modal):not(.reset-config-modal-content):not(.paper-action-modal-content) {
+.modal .modal-content:not(.decision-modal-content):not(.tool-modal-content):not(.scanner-perf-modal-content):not(.reset-config-modal-content):not(.paper-action-modal-content) {
   width: min(520px, calc(100vw - 24px));
   overflow-y: auto;
 }
@@ -166,8 +193,7 @@
   overflow-x: hidden;
 }
 
-.modal .modal-content.tool-modal-content,
-.modal .modal-content.backtest-apply-preview-modal {
+.modal .modal-content.tool-modal-content {
   overflow-y: auto;
 }
 
@@ -211,11 +237,8 @@
 }
 
 .modal .cyber-input {
-  background: var(--surface-input);
-  color: var(--text-main);
-  border-color: rgba(159, 194, 215, 0.3);
   border-radius: 0;
-  font-family: var(--font-cn-sans), sans-serif;
+  font: var(--ui-field);
 }
 
 dialog.quant-confirm-dialog {
@@ -417,7 +440,6 @@ table thead th[aria-sort="descending"]::after {
 @media (max-width: 768px) {
   .trade-page-btn,
   .scanner-review-mini-btn,
-  .backtest-archive-tabs button,
   .holding-filters button,
   .holding-filters input,
   .holding-filters select,
@@ -444,11 +466,6 @@ table thead th[aria-sort="descending"]::after {
     content: "";
     position: absolute;
     inset: -11px;
-  }
-
-  /* Keep all backtest candidates reachable on mobile instead of silently hiding >=4th */
-  .backtest-candidate-rows .backtest-candidate-row:nth-child(n+4) {
-    display: flex;
   }
 
   #manual-order-modal .modal-inner > div:last-child {

@@ -1,3 +1,4 @@
+import {trimGateDiagnostics} from '../../database/dataRetention';
 import { recordGateShadow } from './gateShadowOutcomes';
 /**
  * 扫描链路统一 gate 事件持久化。
@@ -165,9 +166,6 @@ CREATE TABLE IF NOT EXISTS scanner_gate_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_created ON scanner_gate_events(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_symbol ON scanner_gate_events(symbol);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_stage_action ON scanner_gate_events(stage, action);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_reason ON scanner_gate_events(reason_code);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_symbol_created ON scanner_gate_events(symbol, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_stage_action_created ON scanner_gate_events(stage, action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_reason_created ON scanner_gate_events(reason_code, created_at DESC);
@@ -188,15 +186,7 @@ async function pruneScannerGateEvents(): Promise<void> {
 		const retentionRows = Number.isFinite(configuredRows)
 			? Math.max(1000, Math.min(200000, configuredRows))
 			: 20000;
-		await dbClient.execute({
-			sql: `DELETE FROM scanner_gate_events
-			      WHERE id NOT IN (
-			        SELECT id FROM scanner_gate_events
-			        ORDER BY created_at DESC, id DESC
-			        LIMIT ?
-			      )`,
-			args: [retentionRows],
-		});
+		await trimGateDiagnostics(dbClient,retentionRows);
 	} catch {
 		// 中文注释：清理失败不影响扫描链路，下一轮节流窗口再尝试。
 	}

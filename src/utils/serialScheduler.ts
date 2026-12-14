@@ -17,6 +17,8 @@ export type SerialTaskSchedulerStatus = {
 type SerialTaskSchedulerOptions = {
 	name: string;
 	intervalMs: number;
+	/** Align recurring ticks to wall-clock boundaries plus this offset. Missed ticks are skipped. */
+	alignOffsetMs?: number;
 	task: () => Promise<void> | void;
 	onError?: (error: unknown) => void;
 };
@@ -31,6 +33,7 @@ function formatError(error: unknown): string {
 export class SerialTaskScheduler {
 	private readonly name: string;
 	private intervalMs: number;
+	private readonly alignOffsetMs?: number;
 	private readonly task: () => Promise<void> | void;
 	private readonly onError?: (error: unknown) => void;
 	private timer: ReturnType<typeof setTimeout> | null = null;
@@ -49,6 +52,9 @@ export class SerialTaskScheduler {
 	constructor(options: SerialTaskSchedulerOptions) {
 		this.name = options.name;
 		this.intervalMs = Math.max(1, Math.floor(options.intervalMs));
+		if (options.alignOffsetMs !== undefined && !Number.isSafeInteger(options.alignOffsetMs))
+			throw new Error("Invalid scheduler offset");
+		this.alignOffsetMs = options.alignOffsetMs;
 		this.task = options.task;
 		this.onError = options.onError;
 		registry.set(this.name, this);
@@ -59,7 +65,7 @@ export class SerialTaskScheduler {
 		this.stopped = false;
 		const delay = options.runImmediately
 			? Math.max(0, Math.floor(options.initialDelayMs ?? 0))
-			: this.intervalMs;
+			: this.nextDelay();
 		this.schedule(delay);
 	}
 
@@ -75,7 +81,7 @@ export class SerialTaskScheduler {
 		this.intervalMs = Math.floor(intervalMs);
 		this.stopTimer();
 		this.nextRunAt = null;
-		if (!this.stopped && !this.running) this.schedule(this.intervalMs);
+		if (!this.stopped && !this.running) this.schedule(this.nextDelay());
 	}
 
 	async trigger(): Promise<boolean> {
@@ -106,6 +112,12 @@ export class SerialTaskScheduler {
 		};
 	}
 
+	private nextDelay(): number {
+		if (this.alignOffsetMs === undefined) return this.intervalMs;
+		const elapsed = (Date.now() - this.alignOffsetMs) % this.intervalMs;
+		return elapsed < 0 ? -elapsed : this.intervalMs - elapsed;
+	}
+
 	private schedule(delayMs: number): void {
 		if (this.stopped) return;
 		this.stopTimer();
@@ -121,7 +133,7 @@ export class SerialTaskScheduler {
 		if (this.stopped) return false;
 		if (this.running) {
 			this.skippedRuns++;
-			if (!manual) this.schedule(this.intervalMs);
+			if (!manual) this.schedule(this.nextDelay());
 			return false;
 		}
 
@@ -141,7 +153,7 @@ export class SerialTaskScheduler {
 			if (this.lastDurationMs > this.intervalMs) this.overrunCount++;
 			this.lastFinishedAt = new Date().toISOString();
 			this.running = false;
-			if (!this.stopped) this.schedule(this.intervalMs);
+			if (!this.stopped) this.schedule(this.nextDelay());
 		}
 		return true;
 	}

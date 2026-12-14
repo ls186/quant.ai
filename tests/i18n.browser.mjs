@@ -27,10 +27,43 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (url.pathname === '/api/reports/model-performance') {
+            const stats={decisions:7,samples:2,winRate:0.5,netPnl:-0.0345,avgNetPnl:-0.01725,chaseRiskCount:0,chaseRiskRate:0,actionErrors:0};
+            return route.fulfill({json:{success:true,basis:'closed_position_net_pnl',
+                models:[{...stats,model:'fixture',strategies:['portfolio']}],
+                strategies:[{...stats,strategy:'portfolio',models:['fixture'],samples:0}]}});
+        }
+        if (url.pathname === '/api/logs') {
+            const member=request.headers().authorization==='Bearer mock-session';
+            const portfolio={id:'b'.repeat(64),source:'scanner',triggerSymbols:'SOL / ETH',mode:'execute',
+                model:'fixture',status:'settled',symbol:'SOL',side:'long',price:101,quantity:1,fee:0.00687704};
+            return route.fulfill({json:{logs:member?[{timestamp:1700000000000,portfolio}]:[],total:member?1:0}});
+        }
+        if (url.pathname === '/api/system/mode') return route.fulfill({json: {
+            success:true, mode:'trading_loop', tradingLoopsEnabled:true,
+        }});
         if (url.pathname === '/api/ops/safety-status') return route.fulfill({ json: {
+            mode:'trading_loop', tradingLoopsEnabled:true, tradingLoop:{tradingLoopScheduled:true},
+            scanner:{isRunning:true,portfolioSource:true}, scannerBridge:{healthy:true,signalBridge:{portfolio:true}}, runtimeLoad:{schedulers:{'portfolio-signal-scan':{stopped:false}}},
             success: true, safetyMode: 'normal', accountRisk: { blockNewByDrawdown: true, drawdownPercent: 12.3 },
             dataQuality: { ok: false, lastProcessAgeMs: 42000 },
         } });
+        if (url.pathname === '/api/decision-dispatch/portfolio/monitor') {
+            assert.equal(request.headers().authorization, 'Bearer mock-session');
+            return route.fulfill({json:{success:true, mode:'execute',trigger:'hybrid',network:'testnet',cycles:2,calls:2,entries:1,
+                held:0,reserved:0,net:0.00874866,at:Date.now(),rows:[
+                    {id:'b'.repeat(64),at:Date.now(),status:'reviewed',choice:'cash',source:'scanner',triggers:['SOL','ETH']},
+                    {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
+                ]}});
+        }
+        if (url.pathname === '/api/decision-dispatch/portfolio') {
+            assert.equal(request.headers().authorization,'Bearer mock-session');
+            const id=url.searchParams.get('cycleId');
+            const cycles=id ? [{id,asOf:Date.now(),mode:'execute',status:'reviewed',
+                account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
+                holdings:[],blocks:[],plan:{preferred:'cash'},candidates:[],actions:[]}] : [];
+            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles}});
+        }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
         if (url.pathname === '/api/close-position') {
@@ -112,12 +145,17 @@ try {
         assert.deepEqual(clipped, [], `Navigation overflow at ${width}px: ${clipped}`);
     }
     await page.evaluate(() => window.monitor.loadOpsSafetyStatus());
+    await page.waitForFunction(()=>document.querySelector('#wallet-mode-badge').textContent.includes('Hybrid'));
+    assert.equal(await text('#wallet-mode-badge'), 'Portfolio execution · Hybrid');
+    assert.equal(await text('#ops-scanner-status'),'Running');
     assert.equal(await text('#ops-safety-mode'), 'New positions paused');
     assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), 'Stop loss/Close -1.25');
     assert.equal(await page.evaluate(() => QuantI18n.message('当日亏损限额（USDT）')), 'Daily loss limit (USDT)');
     assert.match(await text('#overview-risk-reason'), /12.30%.*42s/);
     await page.click('#account-menu-button');
     await account.selectOption('zh-CN');
+    assert.equal(await text('#wallet-mode-badge'), '组合执行 · 混合驱动');
+    assert.equal(await text('#ops-scanner-status'),'运行中');
     assert.equal(await text('#ops-safety-mode'), '暂停开新仓');
     assert.equal(await page.evaluate(() => window.monitor.getTradeMarkerText({ type: 'close', pnl: -1.25 })), '止损/平 -1.25');
     assert.equal(await page.locator('#ops-safety-mode').getAttribute('title'), '暂停开新仓');
@@ -126,7 +164,18 @@ try {
     assert.equal(await text('#login-btn'), '退出');
     assert.equal(await text('#overview-title'), '交易总览');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), 'mock-session');
+    await page.evaluate(()=>window.monitor.loadLogsData());
+    await page.evaluate(()=>window.monitor.loadDecisionPerformanceReport());
+    assert.equal((await text('#report-model-body td:nth-child(4)')).trim(),'-0.0345');
+    assert.equal((await text('#report-strategy-body td:nth-child(4)')).trim(),'—');
+    assert.match(await text('#decision-content'),/组合决策/);
+    assert.match(await text('#decision-content'),/0.00687704/);
+    assert.doesNotMatch(await text('#decision-meta-simple'),/#0/);
     await account.selectOption('en-US');
+    assert.match(await text('#decision-content'),/Portfolio decision/);
+    assert.match(await text('#report-model-body'),/7 \/ 2/);
+    assert.match(await text('#report-model-body'),/-0.0345/);
+    assert.match(await text('#report-model-body'),/portfolio/);
     await page.click('#account-menu-button');
     await page.evaluate(() => window.monitor.loadPositionsData());
     assert.equal(await text('#positions-body [data-close-position]'), 'Close');
@@ -165,9 +214,55 @@ try {
     for (const tab of ['portfolio', 'scan', 'quant', 'tokenized-equities', 'intelligent-backtest', 'ai-logs', 'diagnostics', 'config']) {
         await page.locator(`.main-tab-btn[data-tab="tab-${tab}"]`).click();
         await page.locator(`#tab-${tab}.active`).waitFor();
+        if (tab === 'portfolio') {
+            await page.setViewportSize({width:390,height:844});
+            await page.evaluate(()=>window.scrollTo(0,0));
+            await page.waitForFunction(()=> {
+                const chart=document.getElementById('trade-kline-chart').getBoundingClientRect();
+                const positions=document.querySelector('.portfolio-positions-section').getBoundingClientRect();
+                return positions.top < chart.top && chart.top < innerHeight - 150 &&
+                    chart.top < document.querySelector('.portfolio-summary').getBoundingClientRect().top;
+            });
+            await page.setViewportSize({width:1440,height:980});
+            await page.click('#portfolio-open-monitor');
+            await page.waitForSelector('#pm-rows tr:nth-child(2)');
+            assert.equal(await text('#pm-gap'),'1808 ms');
+            assert.match(await text('#pm-rows'), /Scanner event · SOL \/ ETH/);
+            await page.setViewportSize({width:390,height:844});
+            assert(await page.locator('#pm-rows .pm-source').filter({hasText:'Scanner event'}).isVisible());
+            await page.setViewportSize({width:1440,height:980});
+            assert.equal(await text('#pm-net'),'+0.00874866');
+            await page.click('#pm-rows .pm-cycle');
+            await page.waitForSelector('#tab-ai-logs.active #portfolio-history > details[open]');
+            assert.match(await text('#portfolio-history'), /Keep cash|Cash|cash|保留现金/);
+            await page.click('#pm-ai-monitor');
+            await page.waitForSelector('#tab-portfolio.active #pm-rows tr:nth-child(2)');
+            await page.click('#pm-filter');
+            assert.equal(await page.locator('#pm-rows tr').count(),1);
+            await page.setViewportSize({width:390,height:844});
+            assert(await page.locator('#portfolio-monitor').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+            await page.setViewportSize({width:1440,height:980});
+            await page.click('#pm-plans');
+            await page.waitForSelector('#tab-ai-logs.active #pm-ai-summary');
+            assert.match(await text('#pm-ai-summary'), /Portfolio execution.*Keep cash/);
+            await page.click('#pm-ai-monitor');
+            await page.waitForSelector('#tab-portfolio.active #portfolio-monitor');
+            await page.click('#portfolio-open-monitor');
+        }
         if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
         if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
     }
+    await page.evaluate(()=>document.querySelector('#portfolio-panel').open=true);
+    await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='shadow');
+    assert.equal(await page.inputValue('#portfolio-riskPercent'),'0.2');
+    assert.equal(await page.inputValue('#portfolio-trigger'),'periodic');
+    assert(await page.locator('#portfolio-trigger').isDisabled());
+    assert.equal(await page.locator('#portfolio-trigger option').count(),3);
+    assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);
+    assert.equal(await text('#portfolio-feedback'),'Portfolio settings loaded');
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await page.locator('#portfolio-fields input').count(),15);
+    await page.setViewportSize({width:1440,height:980});
     const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断'];
     const remaining = await page.evaluate(allowed => {
         const texts = new Set();
@@ -186,15 +281,7 @@ try {
         return [...texts];
     }, phrases.map(phrase => 'Enter exactly ' + phrase));
     assert.deepEqual(remaining, []);
-    await page.evaluate(() => {
-        window.forceDialogResult = window.scannerManager.showBacktestForceConfirm();
-    });
-    assert.match(await text('#backtest-force-confirm-message'), /强制应用/);
-    await page.fill('#backtest-force-confirm-input', 'Force apply');
-    await page.click('#backtest-force-confirm-ok');
-    await page.locator('#backtest-force-confirm-error').waitFor();
-    await page.click('#backtest-force-confirm-cancel');
-    assert.equal(await page.evaluate(() => window.forceDialogResult), false);
+    assert.equal(await page.locator('#backtest-force-confirm-modal').count(),0);
 
     // Locale changes must preserve drafts, selected enum values and event listeners.
     await page.evaluate(() => {
@@ -222,6 +309,51 @@ try {
     assert.equal(await text('#language-test button'), 'Save and apply');
     await page.locator('#language-test button').evaluate(el => el.click());
     assert.equal(await page.locator('#language-test').getAttribute('data-clicked'), 'yes');
+
+    // Mock only. Read-only views must never send an apply request, even on a synthetic click.
+    let applications = 0;
+    await page.route('**/api/config/capital-scaling/**', route => {
+        if (route.request().method() === 'POST') {
+            applications++;
+            return route.fulfill({status:405,body:''});
+        }
+        return route.fulfill({json:{success:true,plan:{
+            targetCapitalUsdt:500,liveEquityUsdt:500,changedCount:1,canApply:true,changes:[]
+        }}});
+    });
+    await page.evaluate(()=>window.CapitalScaling.refresh());
+    assert.equal(await page.locator('#scalp-quant-llm-fallback-enabled').count(),0);
+    assert.equal(await page.locator('#tab-backtest-advanced').count(),1);
+    assert.equal(await page.locator('#config-categories [data-tab=tab-backtest-advanced]').count(),1);
+    await page.evaluate(()=>{
+        document.querySelector('.main-tab-btn[data-tab=tab-config]').click();
+        document.querySelector('#config-categories [data-tab=tab-account-risk]').click();
+    });
+    for (const width of [360, 821, 900, 1024, 1440]) {
+        await page.setViewportSize({width,height:900});
+        await page.waitForSelector('#capital-scaling-card');
+        assert(await page.locator('#capital-scaling-card').evaluate(card=>{
+            const bounds=card.getBoundingClientRect();
+            return bounds.right <= innerWidth && [...card.querySelectorAll('.cs-controls :is(input,button)')].every(e=>{
+                const rect=e.getBoundingClientRect();
+                return rect.width>0 && rect.right <= bounds.right+1 && rect.left >= bounds.left-1;
+            });
+        }), 'capital inputs exceed card at width '+width);
+    }
+    const confirmation = page.locator('#cs-confirm-check'), apply = page.locator('#cs-apply-btn');
+    assert(await confirmation.isDisabled());
+    await apply.dispatchEvent('click');
+    assert.equal(applications,0);
+    await page.evaluate(()=>document.querySelector('#cfg-edit').click());
+    await confirmation.evaluate(el=>el.click());
+    assert(await apply.isEnabled());
+    await apply.evaluate(el=>el.click());
+    await page.waitForFunction(()=>document.querySelector('#cs-action-status').classList.contains('is-error'));
+    assert.equal(applications,1);
+    assert.doesNotMatch(await text('#cs-action-status'), /Unexpected end|JSON|SyntaxError/);
+    assert(await apply.isDisabled());
+    await page.evaluate(()=>document.querySelector('#cfg-edit').click());
+    assert(await confirmation.isDisabled());
     await page.click('#login-btn');
     await password.waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);

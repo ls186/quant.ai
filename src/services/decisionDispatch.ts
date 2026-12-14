@@ -8,19 +8,19 @@ import {consumeScannerEntryAlert,type ScannerEntryReminderSnapshot} from '../sca
 export const DISPATCH_DEFAULTS={enabled:false,gapMinutes:60,minIntervalMinutes:10,executeGapExits:false};
 export type DispatchConfig=typeof DISPATCH_DEFAULTS;
 export type DispatchSource='scanner'|'alert'|'periodic'|'gap';
-export type DispatchOutcome={started:boolean;completed:boolean;reasonCode:string;message:string;iteration?:number;openedPosition?:boolean;reviews?:PositionReview[];executionSummary?:unknown};
+export type DispatchOutcome={started:boolean;completed:boolean;reasonCode:string;message:string;iteration?:number;openedPosition?:boolean;openedSignalId?:string;reviews?:PositionReview[];executionSummary?:unknown};
 export type PositionReview={positionUid:string;action:'hold'|'reduce'|'close';percentage?:number;reason:string};
 export type DispatchJob={id:string;symbol:string;candidateId?:string;options:any;sources:DispatchSource[];events:string[];
   status:'pending'|'running'|'completed'|'failed'|'expired'|'interrupted'|'skipped';createdAt:number;expiresAt:number;updatedAt:number;
   result?:DispatchOutcome;reviews?:any[];executions?:any[];environment:string;
   gapScope?:GapRetryScope;retry?:GapRetryState;
   modelCall?:{model:string;startedAt:number;durationMs?:number;finishReason:string;usage:LlmUsage;textChars?:number;reasoningChars?:number;httpStatus?:number;maxOutputTokens:number;timeoutMs:number}};
-export const dispatchContext=new AsyncLocalStorage<{job:DispatchJob;positions:any[];valid:boolean}>();
+export const dispatchContext=new AsyncLocalStorage<{job:DispatchJob;positions:any[];valid:boolean;leaseOwner?:string}>();
 const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const JOB='audit:decision-dispatch:', COVER='decision-coverage:', EVENT='decision-event:';
 const LEASE='decision-dispatch:lease';
 const leaseMs=35*60_000; // Longer than the bounded main-agent timeout; never reclaim an active call.
-export function positionFingerprint(p:any){return hash([p.position_uid,p.entry_order_id,p.symbol,p.side,p.quantity,p.entry_price,p.leverage,p.stop_loss,p.profit_target,p.partial_close_percentage,p.intent_note]);}
+export function positionFingerprint(p:any){return hash([p.position_uid,p.entry_order_id,p.symbol,p.side,p.quantity,p.entry_price,p.leverage,p.stop_loss,p.profit_target,p.partial_close_percentage,p.intent_note,p.source,p.opened_strategy,p.risk_profile,p.time_horizon]);}
 export function dispatchPositionGuard(p:any):string|undefined {
   const context=dispatchContext.getStore();if(!context)return;
   if(!context.valid)return '评估执行权已失效';
@@ -33,6 +33,10 @@ export function dispatchCallGuard():string|undefined {
 export async function dispatchExecutionGuard(db:Pick<Client,'execute'>):Promise<string|undefined>{
   const context=dispatchContext.getStore();if(!context)return;
   const expired=dispatchCallGuard();if(expired)return expired;
+  if(context.leaseOwner){
+    const lease=await read<{owner:string;until:number}>(db,LEASE);
+    if(lease?.owner!==context.leaseOwner||lease.until<=Date.now())return "评估执行权已失效";
+  }
   const {quantEnvironment}=await import('../quant/environment');
   if(context.job.environment!==quantEnvironment().id)return '评估期间交易账户或环境已变化';
   const config=await loadDispatchConfig(db);
@@ -61,6 +65,7 @@ async function read<T>(db:Pick<Client,'execute'>,key:string):Promise<T|undefined
 export async function dispatchJobs(db:Pick<Client,'execute'>):Promise<DispatchJob[]>{return (await db.execute({sql:'SELECT value FROM system_config WHERE key LIKE ? ORDER BY updated_at DESC LIMIT 500',args:[JOB+'%']})).rows.map(r=>JSON.parse(String(r.value)));}
 async function activeDispatchJobs(db:Pick<Client,'execute'>):Promise<DispatchJob[]>{return (await db.execute({sql:"SELECT value FROM system_config WHERE key LIKE ? AND json_extract(value,'$.status') IN ('pending','running')",args:[JOB+'%']})).rows.map(r=>JSON.parse(String(r.value)));}
 export function dispatchEventKey(source:DispatchSource,symbol:string,options:any,now:number){
+  if(options?.dispatchKind==="portfolio")return hash(["portfolio",options.epoch,options.cycle]);
   const t=options?.triggerInfo;
   if (t?.scannerEntryRecheck?.id) return hash([source,symbol,t.scannerEntryRecheck.id]);
   if (t?.scannerRrReviewOnly) return hash([source,symbol,'rr_read_only',t.positionCycleCandidateId,t.signal?.signalId]);
@@ -75,6 +80,16 @@ export async function scannerAlertDispatchReady(db: Pick<Client,'execute'>, envi
   return !last || now-last.at>=config.minIntervalMinutes*60_000;
 }
 export class ScannerEntryReminderChanged extends Error {}
+export class PortfolioEventSuppressed extends Error {}
+
+// Check before spending exchange requests, then recheck in the enqueue transaction.
+export async function portfolioScanReady(db:Pick<Client,'execute'>, environment:string, config:DispatchConfig, now=Date.now()){
+  if(!config.enabled)return false;
+  const last=await read<{at:number}>(db,'decision-last:'+environment+':ALL');
+  if(last&&now-last.at<config.minIntervalMinutes*60000)return false;
+  const recent=await read<{at:number}>(db,'portfolio-event-last:'+environment);
+  return !recent||now-recent.at>=300000;
+}
 
 export async function enqueueDispatch(db:Client,input:{source:DispatchSource;symbol:string;options:any;environment:string;
   reminder?:ScannerEntryReminderSnapshot},now=Date.now()){
@@ -83,8 +98,23 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     const event=hash([input.environment,dispatchEventKey(input.source,input.symbol,input.options,now)]), seen=await read<{id:string}>(tx,EVENT+event);
     if(seen){const job=await read<DispatchJob>(tx,JOB+seen.id);if(job){await tx.commit();return {job,duplicate:true};}}
     const jobs=await activeDispatchJobs(tx),candidateId=input.options?.triggerInfo?.positionCycleCandidateId;
+    let signalExpiry: number | undefined;
+    if(input.options?.dispatchKind==='portfolio'&&input.options.signalBatch){
+      const {freshSignals,signalBatch,signalLifetime}=await import('../scanner/portfolioSignals');
+      const batch=signalBatch.parse(input.options.signalBatch);
+      signalExpiry=batch.closedAt+signalLifetime;
+      const config=await loadDispatchConfig(tx);
+      const key='portfolio-event-last:'+input.environment;
+      if(input.source!=='scanner'||input.symbol!=='ALL'||
+        !freshSignals(batch,now)||input.options.cycle!=='event-'+batch.closedAt||
+        jobs.some(j=>j.environment===input.environment&&j.symbol==='ALL'&&j.expiresAt>now)||
+        !(await portfolioScanReady(tx,input.environment,config,now)))throw new PortfolioEventSuppressed();
+      await tx.execute(statement(key,{at:now}));
+      input.options={...input.options,signalBatch:batch};
+    }
     const pending=jobs.filter(j=>j.status==='pending'&&j.expiresAt>now&&j.symbol===input.symbol&&j.environment===input.environment&&
       (j.options.dispatchKind||'main')===(input.options?.dispatchKind||'main')&&
+      (input.options?.dispatchKind!=="portfolio"||(j.options.epoch===input.options.epoch&&j.options.cycle===input.options.cycle))&&
       j.options?.triggerInfo?.scannerEntryRecheck?.id === input.options?.triggerInfo?.scannerEntryRecheck?.id &&
       Boolean(j.options?.triggerInfo?.scannerAlertReadOnly) === Boolean(input.options?.triggerInfo?.scannerAlertReadOnly) &&
       Boolean(j.options?.triggerInfo?.scannerRrReviewOnly) === Boolean(input.options?.triggerInfo?.scannerRrReviewOnly) &&
@@ -102,12 +132,14 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     const job:DispatchJob=pending||{id:randomUUID(),symbol:input.symbol,candidateId,options:input.options,sources:[],events:[],
       status:'pending',createdAt:now,expiresAt:Number.isSafeInteger(alertExpiry)?Math.min(now+180_000,alertExpiry):now+180_000,
       updatedAt:now,environment:input.environment};
+    if(signalExpiry)job.expiresAt=Math.min(job.expiresAt,signalExpiry);
     const previousTriggers=job.options.dispatchTriggers||[];
     if(pending&&(candidateId||job.sources.every(s=>s==='gap')||(input.source==='scanner'&&!job.candidateId))){job.options=input.options;job.candidateId=candidateId;}
     if(!job.sources.includes(input.source))job.sources.push(input.source);
     job.events.push(event);job.updatedAt=now;
     // Preserve each trigger as data, not additional instructions or trade authorization.
-    job.options={...job.options,dispatchTriggers:[...previousTriggers,{source:input.source,details:input.options?.triggerInfo?.details||'定期补漏'}].slice(-12)};
+    const details=input.options?.triggerInfo?.details||(signalExpiry?'portfolio_scan':input.source==='periodic'?'periodic':'定期补漏');
+    job.options={...job.options,dispatchTriggers:[...previousTriggers,{source:input.source,details}].slice(-12)};
     await tx.execute(statement(JOB+job.id,job));await tx.execute(statement(EVENT+event,{id:job.id,at:now}));await tx.commit();return {job,duplicate:false};
   }catch(e){await tx.rollback();throw e;}finally{tx.close();}
 }
@@ -173,16 +205,22 @@ export class DecisionDispatcher {
               await tx.execute(statement(JOB+candidate.id,candidate));continue;
             }
           }
-          const last=await read<{at:number}>(tx,'decision-last:'+candidate.environment+':'+candidate.symbol);
+          const isPortfolioReview = candidate.options?.dispatchKind === 'portfolio' && Boolean(candidate.options?.review);
+          const last=isPortfolioReview ? undefined : await read<{at:number}>(tx,'decision-last:'+candidate.environment+':'+candidate.symbol);
           if(!last||now()-last.at>=config.minIntervalMinutes*60000){job=candidate;break;}
         }
         if(!job){await tx.commit();return;}
         owner=randomUUID();job.status='running';job.updatedAt=now();
         await tx.execute(statement(LEASE,{owner,until:now()+leaseMs}));await tx.execute(statement(JOB+job.id,job));
-        claimedAt=now();await tx.execute(statement('decision-last:'+job.environment+':'+job.symbol,{at:claimedAt}));await tx.commit();
+        claimedAt=now();
+        const isPortfolioReviewJob = job.options?.dispatchKind === 'portfolio' && Boolean(job.options?.review);
+        if (!isPortfolioReviewJob) {
+          await tx.execute(statement('decision-last:'+job.environment+':'+job.symbol,{at:claimedAt}));
+        }
+        await tx.commit();
       }catch(e){await tx.rollback();throw e;}finally{tx.close();}
       if(!job)return;
-      const context={job,positions:[] as any[],valid:true};let executionEntered=false;
+      const context={job,positions:[] as any[],valid:true,leaseOwner:owner};let executionEntered=false;
       const heartbeat=setInterval(()=>{
         void this.db.execute({sql:'UPDATE system_config SET value=? WHERE key=? AND json_extract(value,\'$.owner\')=?',
           args:[JSON.stringify({owner,until:now()+leaseMs}),LEASE,owner!]}).then(r=>{if(r.rowsAffected!==1)context.valid=false;}).catch(()=>{context.valid=false;});

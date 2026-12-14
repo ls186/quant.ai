@@ -53,6 +53,7 @@ const KEYS = {
 	BLACKLIST_DISCOVERY_ONLY: "runtime:SCANNER_BLACKLIST_DISCOVERY_ONLY",
 	LOW_LIQUIDITY_MIN_GRADE: "runtime:SCANNER_LOW_LIQUIDITY_MIN_GRADE",
 	// 去重器配置键（新增持久化）
+	DEDUP_GRADE_MS: "runtime:SCANNER_DEDUP_GRADE_COOLDOWN_MS",
 	DEDUP_COOLDOWN_MS: "runtime:SCANNER_DEDUP_COOLDOWN_MS",
 	DEDUP_CLEANUP_INTERVAL: "runtime:SCANNER_DEDUP_CLEANUP_INTERVAL",
 	DEDUP_MIN_SCORE_DELTA: "runtime:SCANNER_DEDUP_MIN_SCORE_DELTA",
@@ -226,6 +227,18 @@ const KEYS = {
 	REFLECTION_ACTION: "runtime:SCANNER_REFLECTION_ACTION",
 } as const;
 
+function gradeCooldowns(raw?: string): Partial<Record<Grade, number>> | undefined {
+	if (!raw) return;
+	try {
+		const values = JSON.parse(raw);
+		if (values && typeof values === "object" && !Array.isArray(values) &&
+			Object.entries(values).every(([key, ms]) => /^[SABC]$/.test(key) && typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0))
+			return values;
+	} catch {
+		// Keep built-in defaults for invalid legacy rows.
+	}
+}
+
 export type Grade = "S" | "A" | "B" | "C";
 export type ScalpQuantExecutionMode = "shadow" | "paper" | "direct";
 
@@ -301,6 +314,7 @@ export interface ScannerRuntimeConfig extends DiscoveryConfig {
 	blacklistDiscoveryOnly: boolean; // 中文注释：黑名单模式只开放发现，精扫仍受候选池/上限约束
 	// 中文注释：去重器持久化配置
 	dedupCooldownMs: number;
+	dedupCooldownByGrade?: Partial<Record<Grade, number>>;
 	lowLiquidityMinGrade: Grade; // 低流动性信号进入后续链路的最低等级
 	dedupCleanupInterval: number;
 	dedupMinScoreDelta: number;
@@ -612,6 +626,7 @@ export async function loadScannerConfig(frozenRuntimeRows?: readonly Record<stri
 			lowLiquidityMinGrade: (kv[KEYS.LOW_LIQUIDITY_MIN_GRADE] ||
 				env.SCANNER_LOW_LIQUIDITY_MIN_GRADE ||
 				SCANNER_CORE_DEFAULTS.lowLiquidityMinGrade) as Grade,
+			dedupCooldownByGrade: gradeCooldowns(kv[KEYS.DEDUP_GRADE_MS]),
 			dedupCooldownMs: parseNumber(
 				kv[KEYS.DEDUP_COOLDOWN_MS] ?? env.SCANNER_DEDUP_COOLDOWN_MS,
 				parseNumber(
@@ -1818,6 +1833,11 @@ export function scannerConfigStatements(updates: Partial<ScannerRuntimeConfig>, 
 			value: String(updates.lowLiquidityMinGrade),
 		});
 	// 去重器配置项
+	if (updates.dedupCooldownByGrade !== undefined) {
+		const value = JSON.stringify(updates.dedupCooldownByGrade);
+		if (!gradeCooldowns(value)) throw Error("Invalid grade cooldown");
+		entries.push({ key: KEYS.DEDUP_GRADE_MS, value });
+	}
 	if (updates.dedupCooldownMs !== undefined)
 		entries.push({
 			key: KEYS.DEDUP_COOLDOWN_MS,
@@ -2510,6 +2530,7 @@ export function applyScannerConfigToInstance(
 		try {
 			scanner.updateDeduplicatorConfig({
 				cooldownMs: cfg.dedupCooldownMs ?? cfg.signalCooldown,
+				...(cfg.dedupCooldownByGrade ? { cooldownByGrade: cfg.dedupCooldownByGrade } : {}),
 				cleanupInterval: cfg.dedupCleanupInterval,
 				minScoreDelta: cfg.dedupMinScoreDelta,
 				gradeUpgradeBypass: cfg.dedupGradeUpgradeBypass,

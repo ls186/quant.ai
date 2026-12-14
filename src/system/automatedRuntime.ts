@@ -66,8 +66,10 @@ const transition = createAutomatedRuntimeTransition<{ firstDecisionDelayMs?: num
       if (!isCurrent()) return;
       await installScannerSignalBridge(isCurrent);
     } else {
-      getMarketScanner().stop();
-      uninstallScannerSignalBridge();
+      if (!getMarketScanner().getStats().portfolioSource) {
+        getMarketScanner().stop();
+        uninstallScannerSignalBridge();
+      }
       await startTradingLoop({
         runImmediately: options.firstDecisionDelayMs !== undefined,
         initialDelayMs: options.firstDecisionDelayMs,
@@ -110,7 +112,7 @@ export function stopAutomatedRuntime() {
 }
 
 export function getActiveOperationMode(): "market_scanner" | "trading_loop" | "idle" | "conflict" {
-  const scannerRunning = getMarketScanner().getStats().isRunning;
+  const scannerRunning = getMarketScanner().ownsQuantScan();
   const periodicDecisionScheduled = getTradingLoopRuntimeStatus().tradingLoopScheduled;
   if (scannerRunning && periodicDecisionScheduled) return "conflict";
   if (scannerRunning) return "market_scanner";

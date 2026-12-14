@@ -140,6 +140,11 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
         tightened = side === "long" ? Math.max(tightened, localStop) : Math.min(tightened, localStop);
       }
     }
+    if (row.opened_strategy === "portfolio" || row.opened_strategy === "llm_resting_limit") {
+      const stop = Number(row.stop_loss);
+      if (!Number.isFinite(stop) || stop <= 0) throw new Error("缺少已核定的结构止损价");
+      tightened = side === "long" ? Math.max(tightened, stop) : Math.min(tightened, stop);
+    }
     return tightened;
   }));
   if (!levels.length) levels.push(Number(position.entryPrice) * (1 + (side === "long" ? 1 : -1) * globalStop / (100 * Number(position.leverage))));
@@ -152,7 +157,7 @@ export function ensureNativeProtection(db: Client, client: IExchangeClient): Pro
   return runNativeProtectionCheck(db,client);
 }
 
-type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number };
+type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number; portfolioId?: string };
 
 /** The opening caller still holds the symbol lock and owns rollback of this confirmed fill. */
 export function ensureOpeningNativeProtection(db: Client, client: IExchangeClient, opening: OpeningProtection) {
@@ -180,7 +185,21 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
   const environment = quantEnvironment().id;
-  if (opening && (!environment.startsWith("okx:testnet:") ||
+  const portfolioOpening = !!opening?.portfolioId && (
+    environment.startsWith("binance:testnet:") ||
+    (environment.startsWith("binance:live:") && process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION === "true")
+  );
+  if (portfolioOpening && opening) {
+    const { portfolioApproval } = await import("../portfolio/admission");
+    const approval = portfolioApproval.getStore();
+    if (!approval || approval.id !== opening.portfolioId || approval.symbol + "_USDT" !== opening.contract ||
+        approval.side !== opening.side || approval.stop !== opening.stopPrice || opening.quantity > approval.quantity ||
+        !(await db.execute({
+          sql: "SELECT 1 FROM account_risk_reservations WHERE id=? AND environment=? AND symbol=? AND side=? AND owner='ai' AND status='sending' AND quantity>=?",
+          args: [approval.id, environment, approval.symbol, approval.side, opening.quantity],
+        })).rows.length) throw Error("unverified_portfolio_opening");
+  }
+  if (opening && (!(portfolioOpening || (!opening.portfolioId && environment.startsWith("okx:testnet:"))) ||
       ![opening.quantity, opening.stopPrice].every(value => Number.isFinite(value) && value > 0)))
     throw new Error("验证单提前安装止损缺少可核验的环境、数量或价格");
   const assertEnvironment = (state: any) => {
@@ -387,7 +406,23 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       try { id = await client.placeProtectiveStop!(contract, side, price, state.pending.clientOrderId); }
       catch (error) {
         if (!(error instanceof ProtectiveStopAlreadyExistsError) && !(error instanceof ProtectiveStopTriggerCrossedError) &&
-            !(error instanceof ProtectiveStopPositionMissingError)) throw error;
+            !(error instanceof ProtectiveStopPositionMissingError)) {
+          // An interrupted POST can already be live. Never repeat it or adopt a different ID.
+          const env = quantEnvironment();
+          if (env.exchange !== "binance" || env.network !== "testnet" ||
+              !(portfolioOpening || checkedRows.some(r => r.opened_strategy === "portfolio")) ||
+              !client.getProtectiveStopByClientId) throw error;
+          for (const delay of [0, 350]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            assertEnvironment(state);
+            const recovered = await resolvePending(key, state).catch(() => null);
+            if (recovered) {
+              await confirmPending(recovered);
+              return;
+            }
+          }
+          throw error;
+        }
         // These responses prove no new order was created. Close only the rejected intent.
         const rejected = state.pending;
         delete state.pending; await save(rejected, "closed");

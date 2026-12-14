@@ -1,0 +1,229 @@
+import { z } from "zod";
+import { createHash } from "node:crypto";
+import { calculateEntrySizing } from "../services/entryRiskSizing";
+import { floorOrderQuantity, meetsMinimumNotional } from "../utils/orderUtils";
+
+const money = z.number().positive().max(1e9);
+export const portfolioPolicy = z.strictObject({
+	mode: z.enum(["legacy", "shadow", "execute"]),
+	resting: z.boolean().optional(),
+	trigger: z.enum(["periodic", "event", "hybrid"]).optional(),
+	riskPercent: z.number().min(0.01).max(2),
+	costBps: z.number().min(1).max(200),
+	maxSpreadBps: z.number().positive().max(100),
+	tradeLoss: money,
+	accountLoss: money,
+	aiLoss: money,
+	dailyLoss: money,
+	groupLoss: money,
+	strategyLoss: money,
+	grossLimit: money,
+	sideLimit: money,
+	symbolLimit: money,
+	marginLimit: money,
+	leverage: z.number().int().min(1).max(3),
+	ttlSeconds: z.number().int().min(15).max(300),
+});
+export type Policy = z.infer<typeof portfolioPolicy>;
+// Defaults never activate either model calls or trading.
+export const defaults: Policy = {
+	mode: "legacy",
+	riskPercent: 0.2,
+	costBps: 24,
+	maxSpreadBps: 10,
+	tradeLoss: 1,
+	accountLoss: 5,
+	aiLoss: 2,
+	dailyLoss: 5,
+	groupLoss: 2,
+	strategyLoss: 2,
+	grossLimit: 500,
+	sideLimit: 300,
+	symbolLimit: 100,
+	marginLimit: 25,
+	leverage: 1,
+	ttlSeconds: 90,
+};
+export const digest = (v: unknown) =>
+	createHash("sha256").update(JSON.stringify(v)).digest("hex");
+export type Side = "long" | "short";
+export type Exposure = {
+	symbol: string;
+	side: Side;
+	notional: number;
+	risk: number;
+	owner: string;
+	strategy: string;
+};
+export type Account = {
+	basis: string;
+	asOf: number;
+	equity: number;
+	wallet: number;
+	available: number;
+	dailyLoss: number;
+	remainingLoss: number | null;
+	blocked: boolean;
+	warn: boolean;
+	maxPositions: number;
+	aiSlots: number;
+	aiLeverage: number;
+	held: number;
+	reserved: number;
+	aiHeld: number;
+	aiReserved: number;
+};
+export type Quote = {
+	entry: number;
+	stop: number;
+	side: Side;
+	symbol: string;
+	capacity: number;
+	step: number;
+	min: number;
+	max: number;
+	multiplier: number;
+	minNotional: number;
+	spreadBps: number;
+};
+export type Stance = "pause" | "defensive" | "normal";
+
+export function summarize(exposures: Exposure[]) {
+	const totals = {
+		long: 0,
+		short: 0,
+		gross: 0,
+		net: 0,
+		risk: 0,
+		aiRisk: 0,
+		strategyRisk: 0,
+	};
+	for (const p of exposures) {
+		if (
+			![p.risk, p.notional].every((x) => Number.isFinite(x) && x >= 0) ||
+			!["long", "short"].includes(p.side)
+		)
+			throw Error("invalid_exposure");
+		totals[p.side] += p.notional;
+		totals.risk += p.risk;
+		if (p.owner === "ai" || p.owner === "scanner" || p.owner === "unknown") totals.aiRisk += p.risk;
+		if (p.strategy === "portfolio") totals.strategyRisk += p.risk;
+	}
+	totals.gross = totals.long + totals.short;
+	totals.net = totals.long - totals.short;
+	return totals;
+}
+
+export function allocate(
+	policy: Policy,
+	a: Account,
+	book: Exposure[],
+	q: Quote,
+	groupUsed: number,
+	stance: Stance,
+) {
+	const totals = summarize(book);
+	const deny = (reason: string) => ({ ok: false as const, reason });
+	if (a.blocked || stance === "pause") return deny("paused");
+	if (
+		![
+			a.maxPositions,
+			a.held,
+			a.reserved,
+			a.aiSlots,
+			a.aiHeld,
+			a.aiReserved,
+			a.aiLeverage,
+		].every((v) => Number.isSafeInteger(v) && v >= 0) ||
+		![
+			a.dailyLoss,
+			a.available,
+			groupUsed,
+			q.spreadBps,
+			a.remainingLoss ?? 0,
+		].every((v) => Number.isFinite(v) && v >= 0) ||
+		![
+			a.equity,
+			q.capacity,
+			q.step,
+			q.min,
+			q.max,
+			q.multiplier,
+			q.minNotional,
+		].every((v) => Number.isFinite(v) && v > 0)
+	)
+		return deny("invalid_budget");
+	if (a.held + a.reserved >= a.maxPositions) return deny("account_slots");
+	if (a.aiHeld + a.aiReserved >= a.aiSlots) return deny("ai_slots");
+	if (book.some((p) => p.symbol === q.symbol)) return deny("symbol_occupied");
+	if (q.spreadBps > policy.maxSpreadBps) return deny("spread");
+	const leverage = Math.min(policy.leverage, a.aiLeverage);
+	if (leverage < 1) return deny("leverage");
+	const scale = a.warn || stance === "defensive" ? 0.5 : 1;
+	const rooms = {
+		trade: policy.tradeLoss * scale,
+		account: policy.accountLoss - totals.risk,
+		ai: policy.aiLoss - totals.aiRisk,
+		daily: policy.dailyLoss - a.dailyLoss - totals.risk,
+		group: policy.groupLoss - groupUsed,
+		strategy: policy.strategyLoss - totals.strategyRisk,
+		...(a.remainingLoss === null
+			? {}
+			: { safety: a.remainingLoss - totals.risk }),
+	};
+	const margins = {
+		available: a.available,
+		margin: policy.marginLimit,
+		gross: (policy.grossLimit - totals.gross) / leverage,
+		side: (policy.sideLimit - totals[q.side]) / leverage,
+		symbol: policy.symbolLimit / leverage,
+		liquidity: q.capacity / leverage,
+	};
+	for (const [key, value] of Object.entries({ ...rooms, ...margins }))
+		if (!(value > 0)) return deny(key);
+	const caps = (limits: Record<string, number>) =>
+		Object.entries(limits).map(([reason, value]) => ({ reason, value }));
+	const costBps = policy.costBps + q.spreadBps;
+	const sizing = calculateEntrySizing({
+		equity: a.equity,
+		riskPercent: policy.riskPercent * scale,
+		entryPrice: q.entry,
+		stopPrice: q.stop,
+		side: q.side,
+		costBps,
+		leverage,
+		riskCaps: caps(rooms),
+		marginCaps: caps(margins),
+	});
+	const quantity = floorOrderQuantity(
+		sizing.notional / (q.entry * q.multiplier),
+		q.step,
+		q.max,
+	);
+	if (
+		!(quantity >= q.min) ||
+		!meetsMinimumNotional(quantity * q.multiplier, q.entry, q.minNotional)
+	)
+		return deny("minimum_order");
+	const notional = quantity * q.multiplier * q.entry;
+	const risk =
+		notional * (Math.abs(q.entry - q.stop) / q.entry + costBps / 10000);
+	if (
+		!Number.isFinite(risk) ||
+		risk > sizing.approvedRiskUsdt + 1e-9 ||
+		notional > sizing.notional + 1e-9
+	)
+		return deny("rounding");
+	return {
+		ok: true as const,
+		quantity,
+		notional,
+		leverage,
+		margin: notional / leverage,
+		risk,
+		approved: sizing.approvedRiskUsdt,
+		rooms,
+		margins,
+		limits: sizing.steps,
+	};
+}

@@ -1,5 +1,7 @@
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
+import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
+import { executionAvailable } from "../../portfolio/reservation";
 import {assessScannerEntryAlert, readScannerAlertExecutionPrice, scannerEntryOrderBlock, scannerAlertIocLimit} from '../../scanner/utils/scannerEntryAlert';
 import {createEntryTiming} from "../../quant/entryTiming";
 import {buildOpenOrderExecutionParams} from "../../services/openOrderExecution";
@@ -24,7 +26,7 @@ import { requestPositionExit, pendingPositionExits, reconciledCloseHalt, type Po
 import { readRecentCloseTrades } from "../../database/tradeHistory";
 import { calculateRoundTripFee, getTakerFeeRate } from "../../utils/feeUtils";
 import { loadQuantConfig } from "../../quant/storage";
-import { quantExecutionContext, validateQuantExecution, quantMarginBudgetAllows, quantUnrealizedLoss, isMultiQuantPosition, assertQuantEntryAllowed } from "../../quant/executionContext";
+import { quantExecutionContext, validateQuantExecution, quantMarginBudgetAllows, quantUnrealizedLoss, isMultiQuantPosition, isPortfolioPosition, assertQuantEntryAllowed } from "../../quant/executionContext";
 import { isQuantManagedPosition, getQuantPositionOwnerTag, getAiLoopMaxPositions, getAiLoopMaxLeverage } from "../../quant/quantPositionOwnership";
 import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../../quant/environment";
 import { checkpointPositionCycleExecution, type PositionCycleExecutionContext } from "../../scanner/utils/positionCycleRecovery";
@@ -98,7 +100,7 @@ import {
 } from "../../config/marketGateProfile";
 import { getQuantoMultiplier } from "../../utils/contractUtils";
 import { writeRejectionAudit } from "../../utils/auditUtils";
-import { confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules } from "../../utils/orderUtils";
+import { confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
 import { getReentryCooldownMinutes } from "../../utils/reentryCooldown";
 import { getExchangePositionSide } from "../../utils/logicalPositionMonitorUtils";
 import { clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
@@ -1350,7 +1352,235 @@ async function checkScannerSignalWhipsaw(params: {
   );
 }
 
+function entryBand(bars15m: any[], bars1h: any[]) {
+  const candles15m = bars15m;
+  const closes15m = candles15m
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const midMA = (arr: number[], period: number) => {
+    if (arr.length < period) return 0;
+    const recent = arr.slice(-period);
+    const sum = recent.reduce((a, b) => a + b, 0);
+    return sum / period;
+  };
+  const stdDev = (arr: number[], period: number) => {
+    if (arr.length < period) return 0;
+    const recent = arr.slice(-period);
+    const mean = recent.reduce((a, b) => a + b, 0) / period;
+    const variance = recent.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / period;
+    return Math.sqrt(variance);
+  };
+  const bbPeriod = 20;
+  const k = 2;
+  const mid = midMA(closes15m, bbPeriod);
+  const sd = stdDev(closes15m, bbPeriod);
+  const upper = mid + k * sd;
+  const lower = mid - k * sd;
+  const bbWidthPercent = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
+  const midPrev = midMA(closes15m.slice(0, -1), bbPeriod);
+  const bandSlopePercent = (midPrev > 0 && mid > 0) ? ((mid - midPrev) / midPrev) * 100 : 0;
+  // 计算15m MACD 绝对值（用于过滤零轴附近震荡）
+  const calcEMA = (prices: number[], period: number) => {
+    if (prices.length === 0) return 0;
+    const kf = 2 / (period + 1);
+    let ema = prices[0];
+    for (let i = 1; i < prices.length; i++) {
+      ema = prices[i] * kf + ema * (1 - kf);
+    }
+    return ema;
+  };
+  const calcMACD = (prices: number[]) => {
+    if (prices.length < 26) return 0;
+    const ema12 = calcEMA(prices, 12);
+    const ema26 = calcEMA(prices, 26);
+    return ema12 - ema26;
+  };
+  const macd15mAbs = Math.abs(calcMACD(closes15m));
+  // 计算1h EMA20/50 用于方向一致性检查
+  const candles1hDir = bars1h;
+  const closes1h = candles1hDir
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const ema20_1h = calcEMA(closes1h, 20);
+  const ema50_1h = calcEMA(closes1h, 50);
+  const upTrend1h = ema20_1h >= ema50_1h;
+  const downTrend1h = ema20_1h <= ema50_1h && Math.abs(ema20_1h - ema50_1h) > 0;
+  // 中文注释：窄带分级（更宽容）
+  // 中文注释：适度放宽“普通窄带”识别阈值：0.9% → 0.8%，增强强通过比例
+  const narrowWidth = bbWidthPercent < 0.8;
+  const flatBand = Math.abs(bandSlopePercent) < 0.25;
+  const macdNearZero = macd15mAbs < 0.25;
+  const superNarrow = (bbWidthPercent < 0.6) && (Math.abs(bandSlopePercent) < 0.15) && (macd15mAbs < 0.1);
+  return { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow };
+}
+
+function entryConfirmation(bars15m: any[], bars1h: any[], windowTime: number,
+  side: "long" | "short", scannerTrustedSignal: boolean, directionBandNeeded: boolean, minChecks: number) {
+  const candles15m2 = entryWindowCandles(bars15m, 900000, windowTime);
+  const highs15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "h" in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const lows15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "l" in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const closes15m2 = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const vols15m = candles15m2
+    .map((c: any) => (c && typeof c === "object" && "v" in c) ? Number.parseFloat(c.v) : Array.isArray(c) ? Number.parseFloat(c[1]) : 0)
+    .filter((n: number) => Number.isFinite(n) && n >= 0);
+
+  const ema = (prices: number[], period: number) => {
+    if (prices.length === 0) return 0;
+    const k = 2 / (period + 1);
+    let e = prices[0];
+    for (let i = 1; i < prices.length; i++) e = prices[i] * k + e * (1 - k);
+    return e;
+  };
+
+  const lastClose = closes15m2.at(-1) || 0;
+  const lastCandle = candles15m2.at(-1);
+  const lastOpen = lastCandle ? (lastCandle.o ? Number.parseFloat(lastCandle.o) : Array.isArray(lastCandle) ? Number.parseFloat(lastCandle[5]) : NaN) : NaN;
+  const ema20_15m = ema(closes15m2, 20);
+  const avgVol15m = vols15m.length ? (vols15m.reduce((a, b) => a + b, 0) / vols15m.length) : 0;
+  const lastVol = vols15m.at(-1) || 0;
+
+  // 中文注释：计算15m ATR（近20根），用于将突破与回测容差自适应到波动率
+  // 这样不同交易对与不同波动阶段的门槛不至于过严/过松
+  const calcATR = (highs: number[], lows: number[], closes: number[], period: number) => {
+    const len = Math.min(highs.length, lows.length, closes.length);
+    if (len < period + 1) return 0;
+    const start = len - period;
+    let sumTR = 0;
+    for (let i = start; i < len; i++) {
+      const h = highs[i];
+      const l = lows[i];
+      const prevC = closes[i - 1];
+      const tr = Math.max(
+        h - l,
+        Math.abs(h - prevC),
+        Math.abs(l - prevC),
+      );
+      sumTR += tr;
+    }
+    return sumTR / period;
+  };
+  const atr15 = calcATR(highs15m, lows15m, closes15m2, 20);
+  const atrRel = lastClose > 0 ? (atr15 / lastClose) : 0; // ATR相对比例
+  // 中文注释：入场窗口容差适度放宽以提高趋势突破的识别与通过率
+  const tolBreak = Math.max(0.0005, 0.15 * atrRel); // 突破容差：至少0.05%，随ATR放宽（从0.2降至0.15）
+  const tolRetest = Math.max(0.0015, 0.6 * atrRel); // 回测容差：至少0.15%，随ATR放宽（从0.5升至0.6）
+
+  // Keep raw bars aligned; neither retest nor confirmation defines its own historical level.
+  const breakout = evaluateBreakoutRetest(candles15m2.map((c: any) => ({
+    high: Number.parseFloat(Array.isArray(c) ? c[3] : c?.h),
+    low: Number.parseFloat(Array.isArray(c) ? c[4] : c?.l),
+    close: Number.parseFloat(Array.isArray(c) ? c[2] : c?.c),
+    volume: Number.parseFloat(Array.isArray(c) ? c[1] : c?.v),
+  })), tolBreak, tolRetest);
+
+  // 中文注释：EMA20贴近容差略放宽 0.5% → 0.7%
+  const nearEma20 = ema20_15m > 0 ? (Math.abs(lastClose - ema20_15m) / ema20_15m) <= 0.007 : false; // 距离≤0.7%
+  const candles1hDir2 = entryWindowCandles(bars1h, 3600000, windowTime);
+  const closes1h2 = candles1hDir2
+    .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
+    .filter((n: number) => Number.isFinite(n));
+  const ema20_1h_2 = ema(closes1h2, 20);
+  const ema50_1h_2 = ema(closes1h2, 50);
+  const upTrend1h2 = ema20_1h_2 >= ema50_1h_2;
+  const downTrend1h2 = ema20_1h_2 <= ema50_1h_2 && Math.abs(ema20_1h_2 - ema50_1h_2) > 0;
+
+  const entryWindowOk = side === "long"
+    ? (breakout.long || nearEma20) && upTrend1h2
+    : (breakout.short || nearEma20) && downTrend1h2;
+
+  // ====== 进一步时机优化：RSI上穿与布林中轨条件 + 大阴阳线过滤 ======
+  const calcRSI = (prices: number[], period: number) => {
+    if (prices.length < period + 1) return 50;
+    let gains = 0, losses = 0;
+    for (let i = prices.length - period; i < prices.length; i++) {
+      const change = prices[i] - prices[i - 1];
+      if (change > 0) gains += change; else losses -= change;
+    }
+    const avgGain = gains / period;
+    const avgLoss = losses / period;
+    if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
+    const rs = avgGain / avgLoss;
+    const rsi = 100 - 100 / (1 + rs);
+    return Math.max(0, Math.min(100, rsi));
+  };
+  const rsi14Cur = calcRSI(closes15m2, 14);
+  const rsi14Prev = calcRSI(closes15m2.slice(0, -1), 14);
+  const longRsiCross = ((rsi14Prev <= 35) && (rsi14Cur > rsi14Prev)) || ((rsi14Cur - rsi14Prev) >= 2);
+  const shortRsiCross = ((rsi14Prev >= 65) && (rsi14Cur < rsi14Prev)) || ((rsi14Prev - rsi14Cur) >= 2);
+
+  // 布林中轨（MB）作为方向过滤：多单收盘需在MB之上，空单在MB之下
+  const mean20 = (arr: number[]) => {
+    if (arr.length < 20) return 0;
+    const recent = arr.slice(-20);
+    return recent.reduce((a, b) => a + b, 0) / recent.length;
+  };
+  const mb20 = mean20(closes15m2);
+  const bandOk = side === "long" ? (lastClose >= mb20) : (lastClose <= mb20);
+
+  // 大阴阳线过滤：使用真实K线实体，并随ATR自适应，避免把高波动下的正常回踩误判为硬反杀
+  const prevClose2 = closes15m2.length >= 2 ? closes15m2[closes15m2.length - 2] : lastClose;
+
+  const rsiOk = side === "long" ? longRsiCross : shortRsiCross;
+  const bandCheckOk = directionBandNeeded ? bandOk : true;
+  const oppositeCandleGuard = evaluateOppositeCandleGuard({
+    side,
+    scannerTrustedSignal,
+    open: Number.isFinite(lastOpen) ? lastOpen : prevClose2,
+    close: lastClose,
+    previousClose: prevClose2,
+    atrRel,
+    lastVolume: lastVol,
+    avgVolume: avgVol15m,
+    entryWindowOk,
+    rsiOk,
+    bandOk,
+  });
+  const checksMet = (entryWindowOk ? 1 : 0) + (rsiOk ? 1 : 0) + (bandCheckOk ? 1 : 0);
+  const requiredEntryChecks = Math.max(1, Math.min(3, minChecks));
+  const allEntryChecksOk = (checksMet >= requiredEntryChecks) && !oppositeCandleGuard.shouldReject;
+  const allowDegraded = !oppositeCandleGuard.shouldReject && checksMet === 1 && requiredEntryChecks <= 2;
+  return { windowTime, candles15m2, lastCandle, lastClose, ema20_15m, entryWindowOk, rsiOk, bandCheckOk, oppositeCandleGuard, checksMet, requiredEntryChecks, allEntryChecksOk, rsi14Cur, rsi14Prev, allowDegraded };
+}
+
+function chopProbeScoreMin() {
+  return getRuntimeNumber("PROBE_IN_CHOP_SCORE_MIN", Number.parseFloat(process.env.PROBE_IN_CHOP_SCORE_MIN ?? "85") || 85);
+}
+
+async function chopHighScoreMin() {
+  const value = await getRuntimeNumber("CHOP_HIGH_SCORE_MIN", Number.parseFloat(process.env.CHOP_HIGH_SCORE_MIN ?? "75") || 75);
+  return Number.isFinite(value) ? value : 75;
+}
+
+// Advisory only. Submission repeats the full risk check against a fresh quote.
+export async function portfolioMarketGate(symbol: string, side: "long" | "short", amountUsdt: number, leverage: number) {
+  const warnings: string[] = [];
+  const result = await checkExecutionMarketGate({
+    source: "llm", symbol, side, riskProfile: "medium_term", portfolioPreview: true,
+    base: { symbol, side, amountUsdt, leverage, warnings }, activePositionsCount: 0,
+  });
+  if (warnings.length) return "check_failed";
+  if (result) return result.reasonCode || "check_failed";
+  const client = createExchangeClient();
+  const contract = symbol + "_USDT";
+  const now = Date.now();
+  const [m, h] = await Promise.all([
+    client.getFuturesCandles(contract, "15m", 60), client.getFuturesCandles(contract, "1h", 120),
+  ]);
+  const band = entryBand(m, h);
+  if (band.superNarrow && !(side === "long" ? band.upTrend1h : band.downTrend1h)) return "entry_window_wait";
+  const window = entryConfirmation(m, h, now, side, false, band.narrowWidth || band.macdNearZero,
+    POSITION_PROFILES.medium_term.entryGate.minConfirmationChecks);
+  return window.allEntryChecksOk || window.allowDegraded ? null : "entry_window_wait";
+}
+
 async function checkExecutionMarketGate(params: {
+  portfolioPreview?: boolean;
   source?: "llm" | "scanner";
   symbol: string;
   side: "long" | "short";
@@ -1397,6 +1627,11 @@ async function checkExecutionMarketGate(params: {
     }
     const regime = String(regimeRes?.regime || "chop");
     const score = Number(regimeRes?.score || 0);
+    if (params.portfolioPreview && regime === "chop" &&
+        !(score >= Math.min(await chopProbeScoreMin(), await chopHighScoreMin()))) {
+      return rejectOpenRisk({ ...params.base, activePositionsCount: params.activePositionsCount },
+        "execution_market_gate", "regime=chop");
+    }
     const indicators15m = (regimeRes?.indicators15m || {}) as Record<string, unknown>;
     const adx14 = Number(regimeRes?.adx14 ?? indicators15m.adx14 ?? 0);
     const volume = Number(indicators15m.volume || 0);
@@ -1635,7 +1870,28 @@ export async function preTradeRiskCheck(params: {
       assertQuantEntryAllowed();
       assertQuantLeverage(params.leverage);
       await syncQuantFunding(dbClient, client);
-      await assertPendingOrdersReduceOnly(client);
+      const allowed4hOrderIds = new Set<string>();
+      const hasResting = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
+      if (hasResting) {
+        const restingCols = new Set((await dbClient.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)));
+        const ownerExpr = restingCols.has("owner")
+          ? restingCols.has("intent_note")
+            ? "COALESCE(NULLIF(owner,''), CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END)"
+            : "COALESCE(owner,'')"
+          : restingCols.has("intent_note")
+            ? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
+            : "''";
+        const resting4h = await dbClient.execute({
+          sql: `SELECT order_id, symbol FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
+          args: [quantEnvironment().id],
+        });
+        for (const r of resting4h.rows) {
+          if (normalizeSymbol(String(r.symbol)) !== normalizeSymbol(params.symbol) && String(r.order_id).trim()) {
+            allowed4hOrderIds.add(String(r.order_id));
+          }
+        }
+      }
+      await assertPendingOrdersReduceOnly(client, allowed4hOrderIds);
       if (params.amountUsdt > quantRiskMargin(quantContext.signal, quantContext.config, quantContext.signal.entry, params.leverage) + 1e-8)
         return rejectOpenRisk({...params,warnings:[]},"quant_budget_exceeded","下单超出量化单笔止损预算");
     } catch (error) {
@@ -1739,7 +1995,9 @@ export async function preTradeRiskCheck(params: {
     }
     const activePositions = allPositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) !== 0);
     const logicalCountResult = await dbClient.execute("SELECT COUNT(*) AS count FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
-    const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length);
+    const {getActiveLlmRestingOrders}=await import("../../services/restingLimitOrderService");
+    const resting=await getActiveLlmRestingOrders(dbClient);
+    const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length)+resting.length;
     const mergeableLogicalPosition = await findMergeableLogicalOpenPosition({
       symbol,
       side,
@@ -1768,7 +2026,8 @@ export async function preTradeRiskCheck(params: {
         getAiLoopMaxLeverage(),
         dbClient.execute("SELECT opened_strategy, intent_note, source FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0"),
       ]);
-      const aiOwnedCount = (openRowsRes.rows as any[]).filter((row) => !isQuantManagedPosition(row)).length;
+      const aiOwnedCount = (openRowsRes.rows as any[]).filter((row) => !isQuantManagedPosition(row)).length+
+        resting.filter(r=>r.owner!=="midterm_4h_trend").length;
       if (!mergeableLogicalPosition && aiOwnedCount >= aiMaxPositions) {
         return rejectOpenRisk(
           { ...base, activePositionsCount, meta: { aiOwnedCount, aiMaxPositions, maxPositions: effectiveMaxPositions } },
@@ -1922,14 +2181,17 @@ export async function preTradeRiskCheck(params: {
       logger.warn({ error }, "检查宏观事件风控窗口失败，退回基础策略");
     }
 
-    leverage = quantContext ? Math.min(leverage, quantLeverageLimit()) : clampLeverageForPositionProfile(leverage, profile.riskProfile, RISK_PARAMS.MAX_LEVERAGE);
-    const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext));
-    const profileCappedAmount = clampMarginForPositionProfile(amountUsdt, profile.riskProfile, totalBalance, leverage, Boolean(quantContext));
-    if (profileCappedAmount < amountUsdt) {
-      warnings.push(
-        `${profile.definition.label} 单笔保证金上限为账户 ${(effectiveMaxMarginPct * 100).toFixed(0)}%，开仓金额 ${amountUsdt.toFixed(2)} USDT 已收缩为 ${profileCappedAmount.toFixed(2)} USDT`,
-      );
-      amountUsdt = profileCappedAmount;
+    const approval = portfolioApproval.getStore();
+    if (!approval) {
+      leverage = quantContext ? Math.min(leverage, quantLeverageLimit()) : clampLeverageForPositionProfile(leverage, profile.riskProfile, RISK_PARAMS.MAX_LEVERAGE);
+      const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext));
+      const profileCappedAmount = clampMarginForPositionProfile(amountUsdt, profile.riskProfile, totalBalance, leverage, Boolean(quantContext));
+      if (profileCappedAmount < amountUsdt) {
+        warnings.push(
+          `${profile.definition.label} 单笔保证金上限为账户 ${(effectiveMaxMarginPct * 100).toFixed(0)}%，开仓金额 ${amountUsdt.toFixed(2)} USDT 已收缩为 ${profileCappedAmount.toFixed(2)} USDT`,
+        );
+        amountUsdt = profileCappedAmount;
+      }
     }
 
     const cycleRelationDecision = evaluatePositionCycleTransitionDecision({
@@ -1972,7 +2234,7 @@ export async function preTradeRiskCheck(params: {
     let idleTrialOverrideActive = false;
     try {
       const enableIdleTrialOverride = ((await getRuntimeString("ENABLE_IDLE_TRIAL_OVERRIDE", String(process.env.ENABLE_IDLE_TRIAL_OVERRIDE ?? "true"))) || "true") !== "false";
-      if (enableIdleTrialOverride) {
+      if (enableIdleTrialOverride && !approval) {
         const { getStrategyParams, getTradingStrategy } = await import("../../agents/tradingAgent.js");
         const strategy = getTradingStrategy();
         const strategyParams = getStrategyParams(strategy);
@@ -2298,6 +2560,11 @@ export const openPositionTool = createTool({
     let positionCycleExecution: PositionCycleExecutionContext | undefined;
     let positionCycleCandidateOrderFilled = false;
     let positionCycleCandidateLinked = false;
+    const approval=portfolioApproval.getStore();
+    if(approval && (symbol!==approval.symbol||side!==approval.side||currentQuantContext||riskProfile!=="medium_term"||source!=="llm"))
+      return {success:false,reasonCode:"portfolio_scope",message:"组合授权与订单不匹配"};
+    if (approval) strategyForProfile="portfolio";
+    let admission:Admission|undefined;
     const openPositionActionIntentId = `open:${symbol}:${side}:${randomUUID()}`;
     let openPositionActionIntentStarted = false;
     let openPositionActionIntentFilled = false;
@@ -2337,6 +2604,7 @@ export const openPositionTool = createTool({
       ()=> (currentQuantContext.entryEstimate??currentQuantContext.entryPreparationEstimate)?.reference):undefined;
     
     try {
+      admission=await acquireAdmission(dbClient,currentQuantContext?"quant":"ai",approval?.id);
       const requiredCandidate = getDecisionExecutionState()?.candidate;
       if (
         requiredCandidate &&
@@ -2469,7 +2737,7 @@ export const openPositionTool = createTool({
       }
 
       sizingConfig = await loadEntrySizingConfig();
-      if (sizingConfig.enabled) {
+      if (sizingConfig.enabled && !approval) {
         if (currentQuantContext) {
           riskSizing = structuredClone(currentQuantContext.portfolio?.allocation.sizing);
           if (!riskSizing) {
@@ -2485,7 +2753,7 @@ export const openPositionTool = createTool({
           scannerSizingPlan = await planScannerRiskSizing(client,{symbol,side,leverage,
             riskProfile:positionProfile.riskProfile,advisoryMargin:amountUsdt,config:sizingConfig});
           riskSizing = scannerSizingPlan.sizing;
-          amountUsdt = requestedMarginBudget = riskSizing.margin;
+          amountUsdt = requestedMarginBudget = approval?Math.min(requestedMarginBudget,riskSizing.margin):riskSizing.margin;
           executionContext.accountSnapshot = scannerSizingPlan.account;
         }
         traceSizing("执行入口额度",amountUsdt,leverage);
@@ -2588,7 +2856,7 @@ export const openPositionTool = createTool({
       const dayOfWeek = now.getUTCDay(); // 0=周日，6=周六
       
       // 低流动性时段警告（UTC 2:00-6:00，亚洲时段凌晨）
-      if (hourUTC >= 2 && hourUTC <= 6) {
+      if (!approval && hourUTC >= 2 && hourUTC <= 6) {
         logger.warn(`⚠️  当前处于低流动性时段 (UTC ${hourUTC}:00)，建议谨慎交易`);
         // 在低流动性时段降低仓位
         amountUsdt = Math.max(10, amountUsdt * 0.7);
@@ -2596,7 +2864,7 @@ export const openPositionTool = createTool({
       }
       
       // 周末流动性检查
-      if ((dayOfWeek === 5 && hourUTC >= 22) || dayOfWeek === 6 || (dayOfWeek === 0 && hourUTC < 20)) {
+      if (!approval && ((dayOfWeek === 5 && hourUTC >= 22) || dayOfWeek === 6 || (dayOfWeek === 0 && hourUTC < 20))) {
         logger.warn(`⚠️  当前处于周末时段，流动性可能较低`);
         amountUsdt = Math.max(10, amountUsdt * 0.8);
         traceSizing("周末流动性折扣",amountUsdt,leverage);
@@ -2646,7 +2914,7 @@ export const openPositionTool = createTool({
       // 中文注释：通过环境变量控制是否启用硬门槛（灰度开关），默认启用
       const ENABLE_REGIME_GATE = ((await getRuntimeString('ENABLE_REGIME_GATE', String(process.env.ENABLE_REGIME_GATE ?? 'true'))) || 'true') !== 'false';
       const ENABLE_IDLE_TRIAL_OVERRIDE = ((await getRuntimeString('ENABLE_IDLE_TRIAL_OVERRIDE', String(process.env.ENABLE_IDLE_TRIAL_OVERRIDE ?? 'true'))) || 'true') !== 'false';
-      if (ENABLE_REGIME_GATE && !scannerTrustedSignal) {
+      if (ENABLE_REGIME_GATE && !scannerTrustedSignal && !approval) {
         try {
           // 中文注释：从同目录的市场工具模块动态导入，避免循环依赖
           const mdMod: any = await import("./marketData.js");
@@ -2705,7 +2973,7 @@ export const openPositionTool = createTool({
             const PROBE_ENABLED = positionProfile.definition.entryGate.allowChopProbe
               && ((await getRuntimeString('PROBE_IN_CHOP_ENABLED', String(process.env.PROBE_IN_CHOP_ENABLED ?? 'true'))) || 'true') !== 'false';
             if (PROBE_ENABLED) {
-              const scoreMin = await getRuntimeNumber('PROBE_IN_CHOP_SCORE_MIN', Number.parseFloat(String(process.env.PROBE_IN_CHOP_SCORE_MIN ?? '85')) || 85);
+              const scoreMin = await chopProbeScoreMin();
               const volRMin = await getRuntimeNumber('PROBE_IN_CHOP_VOL_RATIO_MIN', Number.parseFloat(String(process.env.PROBE_IN_CHOP_VOL_RATIO_MIN ?? '1.2')) || 1.2);
               const capPercent = await getRuntimeNumber('PROBE_IN_CHOP_CAP_PERCENT', Number.parseFloat(String(process.env.PROBE_IN_CHOP_CAP_PERCENT ?? '0.07')) || 0.07);
               const maxProbeLeverage = await getRuntimeNumber('PROBE_IN_CHOP_MAX_LEVERAGE', Number.parseFloat(String(process.env.PROBE_IN_CHOP_MAX_LEVERAGE ?? '2')) || 2);
@@ -2726,8 +2994,7 @@ export const openPositionTool = createTool({
             if (!chopProbeOverrideActive) {
             const HS_ENABLED = positionProfile.definition.entryGate.allowChopProbe
               && ((await getRuntimeString('CHOP_HIGH_SCORE_ENABLED', String(process.env.CHOP_HIGH_SCORE_ENABLED ?? 'true'))) || 'true') !== 'false';
-              const hsScoreMinRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_MIN', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_MIN ?? '75')) || 75);
-              const hsScoreMin = Number.isFinite(hsScoreMinRaw) ? hsScoreMinRaw : 75;
+              const hsScoreMin = await chopHighScoreMin();
               const hsCapPercentRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_CAP_PERCENT', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_CAP_PERCENT ?? '0.10')) || 0.10);
               const hsCapPercent = Number.isFinite(hsCapPercentRaw) ? hsCapPercentRaw : 0.10;
               const hsMaxLevRaw = await getRuntimeNumber('CHOP_HIGH_SCORE_MAX_LEVERAGE', Number.parseFloat(String(process.env.CHOP_HIGH_SCORE_MAX_LEVERAGE ?? '5')) || 5);
@@ -2832,64 +3099,8 @@ export const openPositionTool = createTool({
       let directionBandNeeded = false;
       if (!scannerTrustedSignal) {
       try {
-        const candles15m = await client.getFuturesCandles(contract, "15m", 60);
-        const closes15m = candles15m
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const midMA = (arr: number[], period: number) => {
-          if (arr.length < period) return 0;
-          const recent = arr.slice(-period);
-          const sum = recent.reduce((a, b) => a + b, 0);
-          return sum / period;
-        };
-        const stdDev = (arr: number[], period: number) => {
-          if (arr.length < period) return 0;
-          const recent = arr.slice(-period);
-          const mean = recent.reduce((a, b) => a + b, 0) / period;
-          const variance = recent.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / period;
-          return Math.sqrt(variance);
-        };
-        const bbPeriod = 20;
-        const k = 2;
-        const mid = midMA(closes15m, bbPeriod);
-        const sd = stdDev(closes15m, bbPeriod);
-        const upper = mid + k * sd;
-        const lower = mid - k * sd;
-        const bbWidthPercent = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
-        const midPrev = midMA(closes15m.slice(0, -1), bbPeriod);
-        const bandSlopePercent = (midPrev > 0 && mid > 0) ? ((mid - midPrev) / midPrev) * 100 : 0;
-        // 计算15m MACD 绝对值（用于过滤零轴附近震荡）
-        const calcEMA = (prices: number[], period: number) => {
-          if (prices.length === 0) return 0;
-          const kf = 2 / (period + 1);
-          let ema = prices[0];
-          for (let i = 1; i < prices.length; i++) {
-            ema = prices[i] * kf + ema * (1 - kf);
-          }
-          return ema;
-        };
-        const calcMACD = (prices: number[]) => {
-          if (prices.length < 26) return 0;
-          const ema12 = calcEMA(prices, 12);
-          const ema26 = calcEMA(prices, 26);
-          return ema12 - ema26;
-        };
-        const macd15mAbs = Math.abs(calcMACD(closes15m));
-        // 计算1h EMA20/50 用于方向一致性检查
-        const candles1hDir = await client.getFuturesCandles(contract, "1h", 120);
-        const closes1h = candles1hDir
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const ema20_1h = calcEMA(closes1h, 20);
-        const ema50_1h = calcEMA(closes1h, 50);
-        const upTrend1h = ema20_1h >= ema50_1h;
-        const downTrend1h = ema20_1h <= ema50_1h && Math.abs(ema20_1h - ema50_1h) > 0;
-        // 中文注释：窄带分级（更宽容）
-        // 中文注释：适度放宽“普通窄带”识别阈值：0.9% → 0.8%，增强强通过比例
-        const narrowWidth = bbWidthPercent < 0.8;
-        const flatBand = Math.abs(bandSlopePercent) < 0.25;
-        const macdNearZero = macd15mAbs < 0.25;
-        const superNarrow = (bbWidthPercent < 0.6) && (Math.abs(bandSlopePercent) < 0.15) && (macd15mAbs < 0.1);
+        const { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow } =
+          entryBand(await client.getFuturesCandles(contract, "15m", 60), await client.getFuturesCandles(contract, "1h", 120));
         directionBandNeeded = narrowWidth || macdNearZero;
         // 规则：仅在“超窄带”且方向不一致时拒绝；普通窄带不拒绝但保守化参数
         if (superNarrow) {
@@ -2901,12 +3112,14 @@ export const openPositionTool = createTool({
               message: `拒绝开仓：15m 窄带震荡且方向不一致 (布林宽度 ${bbWidthPercent.toFixed(2)}% , MACD≈0)。仅在1h方向一致时才允许尝试。`,
             };
           }
-          // 中文注释：方向一致时，保守化参数适度放宽，提升入场频率
-          leverage = Math.min(leverage, 7);
-          amountUsdt = Math.max(10, amountUsdt * 0.8);
-          traceSizing("超窄布林带折扣",amountUsdt,leverage);
-          logger.warn(`超窄带保守化：杠杆≤7x，仓位下调为 ${amountUsdt.toFixed(0)} USDT (宽度 ${bbWidthPercent.toFixed(2)}%)`);
-        } else if (narrowWidth && flatBand) {
+          if (!approval) {
+            // 中文注释：方向一致时，保守化参数适度放宽，提升入场频率
+            leverage = Math.min(leverage, 7);
+            amountUsdt = Math.max(10, amountUsdt * 0.8);
+            traceSizing("超窄布林带折扣",amountUsdt,leverage);
+            logger.warn(`超窄带保守化：杠杆≤7x，仓位下调为 ${amountUsdt.toFixed(0)} USDT (宽度 ${bbWidthPercent.toFixed(2)}%)`);
+          }
+        } else if (!approval && narrowWidth && flatBand) {
           // 中文注释：普通窄带保守化参数略放宽，提升强通过概率
           leverage = Math.min(leverage, 9);
           amountUsdt = Math.max(10, amountUsdt * 0.9);
@@ -2929,134 +3142,10 @@ export const openPositionTool = createTool({
         logger.info(quantExecutionContext.getStore() ? "多策略信号已完成专属入场判断，执行层复核盘口与风险" : "入场窗口确认已关闭（运行时配置），跳过窗口检查");
       } else try {
         const windowTime = Date.now();
-        const candles15m2 = entryWindowCandles(await client.getFuturesCandles(contract, "15m", 60), 900000, windowTime);
-        const highs15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "h" in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const lows15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "l" in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const closes15m2 = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const vols15m = candles15m2
-          .map((c: any) => (c && typeof c === "object" && "v" in c) ? Number.parseFloat(c.v) : Array.isArray(c) ? Number.parseFloat(c[1]) : 0)
-          .filter((n: number) => Number.isFinite(n) && n >= 0);
-
-        const ema = (prices: number[], period: number) => {
-          if (prices.length === 0) return 0;
-          const k = 2 / (period + 1);
-          let e = prices[0];
-          for (let i = 1; i < prices.length; i++) e = prices[i] * k + e * (1 - k);
-          return e;
-        };
-
-        const lastClose = closes15m2.at(-1) || 0;
-        const lastCandle = candles15m2.at(-1);
-        const lastOpen = lastCandle ? (lastCandle.o ? Number.parseFloat(lastCandle.o) : Array.isArray(lastCandle) ? Number.parseFloat(lastCandle[5]) : NaN) : NaN;
-        const ema20_15m = ema(closes15m2, 20);
-        const avgVol15m = vols15m.length ? (vols15m.reduce((a, b) => a + b, 0) / vols15m.length) : 0;
-        const lastVol = vols15m.at(-1) || 0;
-
-        // 中文注释：计算15m ATR（近20根），用于将突破与回测容差自适应到波动率
-        // 这样不同交易对与不同波动阶段的门槛不至于过严/过松
-        const calcATR = (highs: number[], lows: number[], closes: number[], period: number) => {
-          const len = Math.min(highs.length, lows.length, closes.length);
-          if (len < period + 1) return 0;
-          const start = len - period;
-          let sumTR = 0;
-          for (let i = start; i < len; i++) {
-            const h = highs[i];
-            const l = lows[i];
-            const prevC = closes[i - 1];
-            const tr = Math.max(
-              h - l,
-              Math.abs(h - prevC),
-              Math.abs(l - prevC),
-            );
-            sumTR += tr;
-          }
-          return sumTR / period;
-        };
-        const atr15 = calcATR(highs15m, lows15m, closes15m2, 20);
-        const atrRel = lastClose > 0 ? (atr15 / lastClose) : 0; // ATR相对比例
-        // 中文注释：入场窗口容差适度放宽以提高趋势突破的识别与通过率
-        const tolBreak = Math.max(0.0005, 0.15 * atrRel); // 突破容差：至少0.05%，随ATR放宽（从0.2降至0.15）
-        const tolRetest = Math.max(0.0015, 0.6 * atrRel); // 回测容差：至少0.15%，随ATR放宽（从0.5升至0.6）
-
-        // Keep raw bars aligned; neither retest nor confirmation defines its own historical level.
-        const breakout = evaluateBreakoutRetest(candles15m2.map((c: any) => ({
-          high: Number.parseFloat(Array.isArray(c) ? c[3] : c?.h),
-          low: Number.parseFloat(Array.isArray(c) ? c[4] : c?.l),
-          close: Number.parseFloat(Array.isArray(c) ? c[2] : c?.c),
-          volume: Number.parseFloat(Array.isArray(c) ? c[1] : c?.v),
-        })), tolBreak, tolRetest);
-
-        // 中文注释：EMA20贴近容差略放宽 0.5% → 0.7%
-        const nearEma20 = ema20_15m > 0 ? (Math.abs(lastClose - ema20_15m) / ema20_15m) <= 0.007 : false; // 距离≤0.7%
-        const candles1hDir2 = entryWindowCandles(await client.getFuturesCandles(contract, "1h", 120), 3600000, windowTime);
-        const closes1h2 = candles1hDir2
-          .map((c: any) => (c && typeof c === "object" && "c" in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-          .filter((n: number) => Number.isFinite(n));
-        const ema20_1h_2 = ema(closes1h2, 20);
-        const ema50_1h_2 = ema(closes1h2, 50);
-        const upTrend1h2 = ema20_1h_2 >= ema50_1h_2;
-        const downTrend1h2 = ema20_1h_2 <= ema50_1h_2 && Math.abs(ema20_1h_2 - ema50_1h_2) > 0;
-
-        const entryWindowOk = side === "long"
-          ? (breakout.long || nearEma20) && upTrend1h2
-          : (breakout.short || nearEma20) && downTrend1h2;
-
-        // ====== 进一步时机优化：RSI上穿与布林中轨条件 + 大阴阳线过滤 ======
-        const calcRSI = (prices: number[], period: number) => {
-          if (prices.length < period + 1) return 50;
-          let gains = 0, losses = 0;
-          for (let i = prices.length - period; i < prices.length; i++) {
-            const change = prices[i] - prices[i - 1];
-            if (change > 0) gains += change; else losses -= change;
-          }
-          const avgGain = gains / period;
-          const avgLoss = losses / period;
-          if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
-          const rs = avgGain / avgLoss;
-          const rsi = 100 - 100 / (1 + rs);
-          return Math.max(0, Math.min(100, rsi));
-        };
-        const rsi14Cur = calcRSI(closes15m2, 14);
-        const rsi14Prev = calcRSI(closes15m2.slice(0, -1), 14);
-        const longRsiCross = ((rsi14Prev <= 35) && (rsi14Cur > rsi14Prev)) || ((rsi14Cur - rsi14Prev) >= 2);
-        const shortRsiCross = ((rsi14Prev >= 65) && (rsi14Cur < rsi14Prev)) || ((rsi14Prev - rsi14Cur) >= 2);
-
-        // 布林中轨（MB）作为方向过滤：多单收盘需在MB之上，空单在MB之下
-        const mean20 = (arr: number[]) => {
-          if (arr.length < 20) return 0;
-          const recent = arr.slice(-20);
-          return recent.reduce((a, b) => a + b, 0) / recent.length;
-        };
-        const mb20 = mean20(closes15m2);
-        const bandOk = side === "long" ? (lastClose >= mb20) : (lastClose <= mb20);
-
-        // 大阴阳线过滤：使用真实K线实体，并随ATR自适应，避免把高波动下的正常回踩误判为硬反杀
-        const prevClose2 = closes15m2.length >= 2 ? closes15m2[closes15m2.length - 2] : lastClose;
-
-        const rsiOk = side === "long" ? longRsiCross : shortRsiCross;
-        const bandCheckOk = directionBandNeeded ? bandOk : true;
-        const oppositeCandleGuard = evaluateOppositeCandleGuard({
-          side,
-          scannerTrustedSignal,
-          open: Number.isFinite(lastOpen) ? lastOpen : prevClose2,
-          close: lastClose,
-          previousClose: prevClose2,
-          atrRel,
-          lastVolume: lastVol,
-          avgVolume: avgVol15m,
-          entryWindowOk,
-          rsiOk,
-          bandOk,
-        });
-        const checksMet = (entryWindowOk ? 1 : 0) + (rsiOk ? 1 : 0) + (bandCheckOk ? 1 : 0);
-        const requiredEntryChecks = Math.max(1, Math.min(3, positionProfile.definition.entryGate.minConfirmationChecks));
-        const allEntryChecksOk = (checksMet >= requiredEntryChecks) && !oppositeCandleGuard.shouldReject;
+        const { candles15m2, lastCandle, lastClose, ema20_15m, entryWindowOk, rsiOk, bandCheckOk, oppositeCandleGuard, checksMet, requiredEntryChecks, allEntryChecksOk, rsi14Cur, rsi14Prev, allowDegraded } =
+          entryConfirmation(await client.getFuturesCandles(contract, "15m", 60),
+            await client.getFuturesCandles(contract, "1h", 120), windowTime, side, scannerTrustedSignal,
+            directionBandNeeded, positionProfile.definition.entryGate.minConfirmationChecks);
 
         // 中文注释：软护栏策略
         // - 普通LLM开仓遇到反向实体仍硬拒绝；scanner信号先降级，只有放量且确认条件恶化才硬拒绝
@@ -3088,7 +3177,7 @@ export const openPositionTool = createTool({
           });
           return wait;
         }
-        if (oppositeCandleGuard.shouldDegrade) {
+        if (!approval && oppositeCandleGuard.shouldDegrade) {
           leverage = Math.max(1, Math.floor(leverage * 0.75));
           amountUsdt = Math.max(10, amountUsdt * 0.65);
           traceSizing("反向实体软降级",amountUsdt,leverage);
@@ -3097,12 +3186,14 @@ export const openPositionTool = createTool({
           );
         }
         if (!allEntryChecksOk) {
-          if (checksMet === 1 && requiredEntryChecks <= 2) {
-            // 中文注释：仅满足1项确认时，保守化参数略放宽以提升成交频率
-            leverage = Math.min(leverage, 8);
-            amountUsdt = Math.max(10, amountUsdt * 0.85);
-            traceSizing("确认不足软护栏",amountUsdt,leverage);
-            logger.warn(`软护栏触发：仅满足1项确认，杠杆≤8x，仓位降至 ${amountUsdt.toFixed(0)} USDT`);
+          if (allowDegraded) {
+            if (!approval) {
+              // 中文注释：仅满足1项确认时，保守化参数略放宽以提升成交频率
+              leverage = Math.min(leverage, 8);
+              amountUsdt = Math.max(10, amountUsdt * 0.85);
+              traceSizing("确认不足软护栏",amountUsdt,leverage);
+              logger.warn(`软护栏触发：仅满足1项确认，杠杆≤8x，仓位降至 ${amountUsdt.toFixed(0)} USDT`);
+            }
           } else {
             const reasons: string[] = [];
             if (!entryWindowOk) reasons.push("入场窗口未满足");
@@ -3179,8 +3270,10 @@ export const openPositionTool = createTool({
         logger.warn(`计算波动率失败: ${error}`);
       }
       
-      // 根据波动率调整参数
-      if (volatilityLevel === "high") {
+      // 根据波动率调整参数（组合授权订单已由组合预算与结构止损定仓，禁止旧策略波动率因子改写杠杆与仓位）
+      if (approval) {
+        logger.info(`🌊 组合授权订单保持核准参数：杠杆 ${adjustedLeverage}x，保证金 ${adjustedAmountUsdt.toFixed(2)} USDT`);
+      } else if (volatilityLevel === "high") {
         const adjustment = strategyParams.volatilityAdjustment.highVolatility;
         adjustedLeverage = Math.max(1, Math.round(leverage * adjustment.leverageFactor));
         adjustedAmountUsdt = Math.max(10, amountUsdt * adjustment.positionFactor);
@@ -3198,23 +3291,25 @@ export const openPositionTool = createTool({
       traceSizing("波动率调整",adjustedAmountUsdt,adjustedLeverage);
       const leverageBeforeProfileClamp = adjustedLeverage;
       const amountBeforeProfileClamp = adjustedAmountUsdt;
-      adjustedLeverage = quantExecutionContext.getStore() ? Math.min(adjustedLeverage, quantLeverageLimit()) : clampLeverageForPositionProfile(
-        adjustedLeverage,
-        positionProfile.riskProfile,
-        RISK_PARAMS.MAX_LEVERAGE,
-      );
       const quantBudget = quantExecutionContext.getStore()?.config;
-      const profileCeiling = Number.isFinite(totalBalance) && totalBalance > 0
-        ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget))
-        : 0;
-      const balanceCeiling = idleTrialOverrideActive && Number.isFinite(totalBalance) && totalBalance > 0
-        ? Math.min(profileCeiling, totalBalance * 0.1)
-        : profileCeiling;
-      // Leave a 0.5% balance-jitter buffer when near a balance-proportional cap
-      // (profile cap or idle-trial cap) so a tiny equity dip before final_risk_check
-      // does not spuriously reject an otherwise valid order.
-      const jitterSafeBalanceCap = balanceCeiling * 0.995;
-      adjustedAmountUsdt = Math.max(0, Math.min(adjustedAmountUsdt, jitterSafeBalanceCap));
+      if (!approval) {
+        adjustedLeverage = quantExecutionContext.getStore() ? Math.min(adjustedLeverage, quantLeverageLimit()) : clampLeverageForPositionProfile(
+          adjustedLeverage,
+          positionProfile.riskProfile,
+          RISK_PARAMS.MAX_LEVERAGE,
+        );
+        const profileCeiling = Number.isFinite(totalBalance) && totalBalance > 0
+          ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget))
+          : 0;
+        const balanceCeiling = idleTrialOverrideActive && Number.isFinite(totalBalance) && totalBalance > 0
+          ? Math.min(profileCeiling, totalBalance * 0.1)
+          : profileCeiling;
+        // Leave a 0.5% balance-jitter buffer when near a balance-proportional cap
+        // (profile cap or idle-trial cap) so a tiny equity dip before final_risk_check
+        // does not spuriously reject an otherwise valid order.
+        const jitterSafeBalanceCap = balanceCeiling * 0.995;
+        adjustedAmountUsdt = Math.max(0, Math.min(adjustedAmountUsdt, jitterSafeBalanceCap));
+      }
       if (quantBudget) {
         // 通用波动率建议只能缩减量化风险，不能先提高杠杆再被最终预算拒绝。
         adjustedLeverage = Math.min(adjustedLeverage, leverage, requestedLeverage, quantBudget.leverage);
@@ -3270,13 +3365,19 @@ export const openPositionTool = createTool({
       const referenceForSizing = executionReferencePrice > 0 ? executionReferencePrice : currentPrice;
       const estimateContext=quantExecutionContext.getStore();
       const estimateRevision=riskConfigRevision();
-      const executionInput = {contractInfo, executionReferencePrice, side, scannerEntryRecheck: Boolean(scannerAlert)};
+      const executionInput = {contractInfo, executionReferencePrice, side, scannerEntryRecheck: Boolean(scannerAlert||approval)};
       const executionSnapshot=estimateContext&&quantBudget?
         await withRuntimeConfigSnapshot(async()=>({execution:await buildOpenOrderExecutionParams({...executionInput,
           quantBook:executionReferenceSource==="orderbook"?{signal:estimateContext.signal,config:quantBudget}:undefined}),
           quoteMaxAgeMs:Number(await getRuntimeString('QUANT_ENTRY_QUOTE_MAX_AGE_MS','30000'))})):
         {value:{execution:await buildOpenOrderExecutionParams(executionInput),quoteMaxAgeMs:30000},digest:undefined};
       const openOrderExecution=executionSnapshot.value.execution;
+      if(approval){
+        if(exchange!=="binance"||openOrderExecution.executionType!=="protected_ioc"||executionReferenceSource!=="orderbook"||
+          adjustedLeverage!==approval.leverage|| (side==="long"?executionReferencePrice>approval.price:executionReferencePrice<approval.price))
+          return {success:false,reasonCode:"portfolio_quote",message:"组合报价或杠杆已变化"};
+        openOrderExecution.price=side==="long"?Math.min(openOrderExecution.price,approval.price):Math.max(openOrderExecution.price,approval.price);
+      }
       const binanceQuantIoc = exchange === "binance" && quantSignalForSizing &&
         (openOrderExecution.executionType === "protected_ioc" || openOrderExecution.executionType === "passive_maker");
       if (binanceQuantIoc && !quantSignalForSizing.validation && quantSignalForSizing.strategy !== "minute_scalp" &&
@@ -3346,13 +3447,13 @@ export const openPositionTool = createTool({
             };
           }
 
-          // 偏离较大时降级处理：降低杠杆和仓位
-          if (deviationAbs >= slippageWarnPct * 1.5) {
+          // 偏离较大时降级处理：降低杠杆和仓位（组合授权订单由 beforeSend 严校验价格区间，禁止此处私自改杠杆）
+          if (!approval && deviationAbs >= slippageWarnPct * 1.5) {
             adjustedLeverage = Math.max(1, Math.floor(adjustedLeverage * 0.7));
             adjustedAmountUsdt = Math.max(10, adjustedAmountUsdt * 0.7);
             traceSizing("不利滑点降级",adjustedAmountUsdt,adjustedLeverage);
             logger.warn(`滑点降级：杠杆降至 ${adjustedLeverage}x，仓位降至 ${adjustedAmountUsdt.toFixed(0)} USDT`);
-          } else if (deviationAbs >= slippageWarnPct) {
+          } else if (!approval && deviationAbs >= slippageWarnPct) {
             adjustedLeverage = Math.max(1, Math.floor(adjustedLeverage * 0.85));
             adjustedAmountUsdt = Math.max(10, adjustedAmountUsdt * 0.85);
             traceSizing("不利滑点警告折扣",adjustedAmountUsdt,adjustedLeverage);
@@ -3391,7 +3492,8 @@ export const openPositionTool = createTool({
         maxSize,
       );
 
-      let size = side === "long" ? quantity : -quantity;
+      const boundedQuantity=approval?Math.min(quantity,approval.quantity):quantity;
+      let size = side === "long" ? boundedQuantity : -boundedQuantity;
 
       // 保护：任何情况下不允许 size 为 0
       if (size === 0) {
@@ -3503,6 +3605,9 @@ export const openPositionTool = createTool({
       assertQuantEntryAllowed();
       if (await existingContractLeverage(dbClient, client, symbol) !== sharedLeverage) throw new Error("提交前共享仓位杠杆发生变化");
       if (sharedLeverage === undefined) {
+        await admission!.check();
+        if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
+        await approval?.beforeLeverage();
         const leverageConfirmation = await client.setLeverage(contract, adjustedLeverage);
         if (quantExecutionContext.getStore()) assertQuantLeverageConfirmation(leverageConfirmation, adjustedLeverage, Math.abs(size) * quantoMultiplier * sizingPrice);
       }
@@ -3539,6 +3644,9 @@ export const openPositionTool = createTool({
         const readAccount = submissionAccountRead(() => client.getFuturesAccount());
         await assertSizingBudget(readAccount);
         await assertAccountRiskIncreaseAllowed(dbClient, readAccount);
+        await admission!.check();
+        if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
+        if(approval)await approval.beforeSend(openPositionActionIntentId,size,openOrderExecution.price,adjustedLeverage);
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };
@@ -3549,6 +3657,7 @@ export const openPositionTool = createTool({
         tif: openOrderExecution.tif,
         ...(validatedPositionCycleCandidateId || bridgeOrderContext.getStore()?.signalId ? { clientOrderId: `c${randomUUID().replaceAll("-", "").slice(0, 24)}` } : {}),
         ...(quantExecutionContext.getStore() || validatedPositionCycleCandidateId ? { expectedLeverage: adjustedLeverage } : {}),
+        ...(approval?{clientOrderId:approval.id,expectedLeverage:approval.leverage}:{}),
         beforeSend: recheckOpenBeforeSend,
       };
       const quantSubmission = quantExecutionContext.getStore();
@@ -3722,14 +3831,24 @@ export const openPositionTool = createTool({
       if (!order.id) throw new Error("订单未返回 ID，成交状态待核对");
       if(sizingAudit) sizingAudit.orderId=String(order.id);
       await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "pending", orderId: String(order.id) });
-      //  等待并验证订单状态（带重试）
-      // 增加等待时间，确保 Gate.io API 更新持仓信息；被动 Maker(GTX) 由 confirmQuantOrder 自行轮询等待与超时撤单
-      await new Promise(resolve => setTimeout(resolve, openOrderExecution.executionType === "passive_maker" ? 500 : 2000));
+      // Binance portfolio IOC requests RESULT. Use a bound terminal fill immediately;
+      // a bare ACK or incomplete receipt goes straight to the read-only confirmation loop.
+      const portfolioIoc = approval && exchange === "binance" && executionAvailable() &&
+        orderRequest.tif === "ioc" && !quantOrderIntentId ? approval : undefined;
+      const receipt = portfolioIoc ? (order as { submissionReceipt?: any }).submissionReceipt : undefined;
+      const immediate = receipt && receipt.id === order.id && receipt.clientOrderId === portfolioIoc?.id &&
+        receipt.contract === contract && receipt.positionSide === side && receipt.orderType === "limit" &&
+        !receipt.reduceOnly && !receipt.closePosition && Number(receipt.size) === size &&
+        Number(receipt.price) === orderRequest.price && Number(receipt.filled) > 0 &&
+        Number(receipt.filled) <= Math.abs(size) && Number.isFinite(Number(receipt.fill_price)) &&
+        Number(receipt.fill_price) > 0 ? parseFilledOrder(receipt) : undefined;
+      if (!portfolioIoc)
+        await new Promise(resolve => setTimeout(resolve, openOrderExecution.executionType === "passive_maker" ? 500 : 2000));
       
       const confirmedOpen = quantOrderIntentId
         ? await confirmQuantOrder(dbClient, client, quantOrderIntentId, currentPrice,
             openOrderExecution.executionType === "passive_maker" ? { waitTtlMs: openOrderExecution.ttlMs } : undefined)
-        : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
+        : immediate?.isTerminal ? immediate : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
       openOrderUncertain = false;
       entryTiming?.begin('fill_accounting');
       const finalOrderStatus = confirmedOpen.status;
@@ -3739,6 +3858,18 @@ export const openPositionTool = createTool({
       if (actualFillSize <= 0) {
         if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "unfilled", String(order.id));
         return { success: false, message: `开仓失败：订单未成交（订单ID: ${order.id}）` };
+      }
+      // Cover the actual fill before fees, indicators, local accounting and notifications.
+      // The normal post-accounting maintenance and portfolio reconciliation still verify it.
+      if (portfolioIoc) {
+        try {
+          await ensureOpeningNativeProtection(dbClient, client, {
+            contract, side, quantity: actualFillSize, stopPrice: portfolioIoc.stop, portfolioId: portfolioIoc.id,
+          });
+        } catch (error) {
+          await latchAccountHalt(dbClient, `native_stop_failed:${symbol}`, true);
+          logger.error("组合成交提前保护未确认，继续记账并核对持仓", error);
+        }
       }
       if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "accounting", String(order.id));
       if (actualFillSize > 0 && !openPositionActionIntentFilled) {
@@ -3811,7 +3942,7 @@ export const openPositionTool = createTool({
           entryTiming?.begin("fill_accounting");
         }
       }
-      if (quantPlanError || (!positionCycleExecution && rollbackThreshold > 0 && priceDeviation > rollbackThreshold)) {
+      if (quantPlanError || (!positionCycleExecution && !approval && rollbackThreshold > 0 && priceDeviation > rollbackThreshold)) {
         if(sizingAudit)sizingAudit.message=quantPlanError || "成交滑点超限，执行保护退出";
         const rollbackReason = quantPlanError || `成交价偏离${executionReferenceSource}基准超过${(rollbackThreshold * 100).toFixed(2)}% (${slippageBasePrice.toFixed(2)} -> ${actualFillPrice.toFixed(2)})`;
         logger.error(`${rollbackReason}，执行审计回滚`);
@@ -3901,9 +4032,9 @@ export const openPositionTool = createTool({
       let fee = positionValue * (feeRates.taker ?? 0.0005);
       
   // 中文注释：计算初始止损/止盈（基于ATR与趋势通道）
-  let initialStopLoss: number | null = positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
+  let initialStopLoss: number | null = approval?.stop ?? positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
   let initialTakeProfit: number | null = positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null;
-  if (!quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
+  if (!approval && !quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
   try {
     // 中文注释：获取15m与1h K线用于 ATR 与通道估算
     const candles15m = await client.getFuturesCandles(contract, "15m", 80);
@@ -4408,6 +4539,7 @@ export const openPositionTool = createTool({
           logger.warn(`更新开仓动作意图失败: ${openPositionActionIntentId} ${intentError?.message || intentError}`);
         });
       }
+      await admission?.release().catch(e=>logger.error("释放开仓预留失败",e));
       releaseSymbolActionLock(openActionLock);
       releaseExecution();
       if (
@@ -4583,6 +4715,25 @@ export async function unsafeOpenPosition(params: { symbol: string; side: "long"|
 /**
  * 平仓工具
  */
+export async function closeUnprotectedPortfolio(id: string, uid: string, orderId: string, qty: number) {
+  // Re-bind the recovery client to the database used by the normal close tool.
+  const env = quantEnvironment();
+  const guard = portfolioExitCheck.getStore();
+  if (!guard || !executionAvailable() ||
+      !(await getAccountHalt(dbClient))?.closeRequired) throw Error("emergency_scope");
+  const owned = await dbClient.execute({
+    sql: `SELECT 1 FROM positions p JOIN account_risk_reservations r ON p.symbol=r.symbol AND p.side=r.side
+          WHERE r.id=? AND r.environment=? AND r.owner='ai' AND r.status IN ('sending','uncertain')
+          AND p.position_uid=? AND p.entry_order_id=? AND p.source='llm' AND p.opened_strategy='portfolio'
+          AND ABS(ABS(p.quantity)-?)<1e-9`,
+    args: [id, env.id, uid, orderId, qty],
+  });
+  if (owned.rows.length !== 1) throw Error("emergency_ownership");
+  const result = await closePositionTool.execute!({positionUid:uid, percentage:100, force:true} as any, {} as any);
+  if (!result || typeof result !== "object" || !("success" in result) || result.success !== true)
+    throw Error("emergency_close_pending");
+}
+
 export const closePositionTool = createTool({
   name: "closePosition",
   description: "平仓 - 关闭指定币种的持仓",
@@ -4625,6 +4776,7 @@ export const closePositionTool = createTool({
       closeDbClient = createClient({
         url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
       });
+      if(await staleDecision(closeDbClient))return {success:false,reasonCode:"decision_changed",message:"决策权限已失效"};
       const dispatchExecutionBlock=await dispatchExecutionGuard(closeDbClient);
       if(dispatchExecutionBlock)return {success:false,reasonCode:'dispatch_expired',message:dispatchExecutionBlock};
       const symbolLookup = positionUid ? await closeDbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid = ?", args: [positionUid] }) : null;
@@ -4645,7 +4797,8 @@ export const closePositionTool = createTool({
       const validationProfit = validationContext?.reason === VALIDATION_PROFIT_EXIT_REASON;
       releaseExecution = tryAcquireTradeExecution(executionSymbol, false);
       if (!releaseExecution) {
-        if (!validationProfit && !previousHalt?.closeRequired && force && closePercentage===100) {
+        if (!getDecisionExecutionState() && tradeExitContext.getStore()?.source!=="unified_position_review" &&
+            !validationProfit && !previousHalt?.closeRequired && force && closePercentage===100) {
           const busyRows = symbolLookup?.rows ?? (await closeDbClient.execute({sql:"SELECT * FROM positions WHERE symbol=? AND ABS(CAST(quantity AS REAL))>0",args:[executionSymbol]})).rows;
           const matches = busyRows.filter(row => (!requestedSide || row.side===requestedSide) && (!requestedSymbol || normalizeSymbol(String(row.symbol))===requestedSymbol));
           const busyPosition = matches.length===1 ? matches[0] : undefined;
@@ -4697,6 +4850,13 @@ export const closePositionTool = createTool({
           reasonCode: "quant_position_protected",
           message: `${targetPosition.symbol} 仓位（${targetPosition.position_uid}）属于【${ownerTag}】，由量化引擎独立风控与退出，AI 循环仅可只读参考，禁止平仓`,
         };
+      }
+      if(isAiManagedCloseAttempt){
+        const scope=getDecisionExecutionState();
+        if(!targetPosition||!positionUid||scope?.scannerAlertReadOnly||scope?.inventoryMismatch||
+           !["llm","scanner"].includes(String(targetPosition.source))||
+           !(await closeDbClient.execute({sql:"SELECT 1 FROM trades WHERE position_uid=? AND order_id=? AND symbol=? AND side=? AND type='open' AND status='filled' LIMIT 1",args:[positionUid,targetPosition.entry_order_id,targetPosition.symbol,targetPosition.side]})).rows.length)
+          return {success:false,reasonCode:"ai_position_unverified",message:"AI 平仓需指定已核验归属的持仓 UID"};
       }
       // The trade execution lock is held: a reduction while AI was reviewing invalidates its old basis.
       // Check before persisting any full-exit authorization or preparing an exchange order.
@@ -4914,6 +5074,8 @@ export const closePositionTool = createTool({
         reduceOnly: true,
       };
       const recheckDispatchClose=async()=>{
+        if(await staleDecision(closeDbClient!))throw new OrderNotSubmittedError("decision_changed");
+        await portfolioExitCheck.getStore()?.();
         if(!dispatchContext.getStore())return;
         const block=await dispatchExecutionGuard(closeDbClient!);
         if(block)throw new OrderNotSubmittedError(block);
@@ -5312,7 +5474,9 @@ export async function addPositionTool(params: {
   if (!release) return { success: false, message: "账户增仓或该币种交易正在执行" };
   let accountingPending = false;
   let additionIntentId: string | undefined;
+  let admission:Admission|undefined;
   try {
+    admission=await acquireAdmission(dbClient,"addition");
     if (!params.positionUid || !Number.isFinite(params.qty) || params.qty <= 0) throw new Error("加仓必须指定逻辑仓与有效数量");
     const rowResult = await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0", args: [params.positionUid] });
     const row = rowResult.rows[0];
@@ -5326,6 +5490,9 @@ export async function addPositionTool(params: {
       })
     ) {
       return { success: false, reasonCode: "quant_pyramiding_disabled", message: "量化引擎托管仓位使用独立预算与止损止盈，禁止通用加仓" };
+    }
+    if (isPortfolioPosition(row.intent_note, row.opened_strategy)) {
+      return { success: false, reasonCode: "portfolio_pyramiding_disabled", message: "AI 投资组合仓位使用独立预留与论点风控，禁止通用加仓" };
     }
     const profile = resolvePositionProfile({ riskProfile: row.risk_profile, timeHorizon: row.time_horizon });
     const leverage = Number(row.leverage);
@@ -5358,6 +5525,8 @@ export async function addPositionTool(params: {
           persistLayer:process.env.DISABLE_LAYER_PERSISTENCE!=="true",reason:params.reason||"position_add"}}});
     const order = await submitQuantOrder(dbClient, client, additionIntentId, assertQuantEntryAllowed, async () => {
       await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount());
+      await admission!.check();
+      if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
       assertQuantEntryAllowed();
     });
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -5382,7 +5551,7 @@ export async function addPositionTool(params: {
       catch(protectionError) {await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);}
     }
     return { success: false, message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
-  } finally { release(); }
+  } finally { release(); await admission?.release(); }
 }
 
 /**

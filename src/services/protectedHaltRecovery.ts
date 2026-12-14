@@ -175,9 +175,22 @@ function remoteSnapshot(rows: unknown) {
 async function assertNoPending(db: Reader) {
   if ((await pendingQuantOrders(db)).length || (await pendingPositionCycleOrders(db)).length || (await pendingNativeProtections(db)).length)
     throw new Error("仍有待核对委托，不能带仓自动恢复");
-  const table = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='quant_exit_requests'");
-  if (table.rows.length && (await db.execute("SELECT 1 FROM quant_exit_requests e JOIN positions p ON p.position_uid=e.position_uid WHERE ABS(CAST(p.quantity AS REAL))>0 LIMIT 1")).rows.length)
+  const env = quantEnvironment().id;
+  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(row => String(row.name)));
+  if (tables.has("quant_exit_requests") && (await db.execute("SELECT 1 FROM quant_exit_requests e JOIN positions p ON p.position_uid=e.position_uid WHERE ABS(CAST(p.quantity AS REAL))>0 LIMIT 1")).rows.length)
     throw new Error("仍有未完成全平请求，不能带仓自动恢复");
+  if (tables.has("account_risk_reservations") &&
+      (await db.execute({ sql: "SELECT 1 FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled') LIMIT 1", args: [env] })).rows.length)
+    throw new Error("仍有待核对组合风险预留，不能带仓自动恢复");
+  if (tables.has("ai_portfolio_actions") &&
+      (await db.execute("SELECT 1 FROM ai_portfolio_actions WHERE status IN ('submitting','check_required') LIMIT 1")).rows.length)
+    throw new Error("仍有待核对组合执行动作，不能带仓自动恢复");
+  if (tables.has("llm_resting_orders") &&
+      (await db.execute({ sql: "SELECT 1 FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','uncertain') LIMIT 1", args: [env] })).rows.length)
+    throw new Error("仍有待核对被动限价挂单，不能带仓自动恢复");
+  if (tables.has("position_action_intents") &&
+      (await db.execute("SELECT 1 FROM position_action_intents WHERE status NOT IN ('committed','failed') LIMIT 1")).rows.length)
+    throw new Error("仍有未完成持仓执行意图，不能带仓自动恢复");
 }
 async function localSnapshot(db: Reader) {
   const positions = (await db.execute(`SELECT position_uid,exchange,symbol,side,quantity,entry_order_id,entry_price,leverage,

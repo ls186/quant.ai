@@ -15,6 +15,7 @@
     mlPctInput: document.getElementById('cs-ml-pct'),
     includeQuant: document.getElementById('cs-include-quant'),
     includeAccount: document.getElementById('cs-include-account'),
+    includePortfolio: document.getElementById('cs-include-portfolio'),
     confirmCheck: document.getElementById('cs-confirm-check'),
     banner: document.getElementById('cs-banner'),
     tbody: document.getElementById('cs-diff-tbody'),
@@ -27,6 +28,20 @@
   let latestPlan = null;
   let busy = false;
   let previewTimer = null;
+  let revision = 0;
+  let queuedInput = false;
+  let portfolioTouched = false;
+  const readOnly = () => document.getElementById('tab-config')?.dataset.configReadonly !== '0';
+  const t = key => window.QuantI18n?.t(key) || key;
+  const canApply = () => !readOnly() && !busy && latestPlan?.canApply &&
+    latestPlan.changedCount > 0 && els.confirmCheck?.checked;
+
+  async function readResult(res) {
+    if ([401,403,405].includes(res.status)) throw new Error(t('当前会话不允许此操作，请检查登录状态和编辑权限。'));
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data.success !== 'boolean') throw new Error(t('未收到有效响应，请刷新配置核对结果。'));
+    return data;
+  }
 
   function getAuthToken() {
     try {
@@ -58,8 +73,13 @@
 
   function updateApplyState() {
     if (!els.applyBtn) return;
-    const can = Boolean(latestPlan && latestPlan.canApply && latestPlan.changedCount > 0 && els.confirmCheck?.checked && !busy);
-    els.applyBtn.disabled = !can;
+    if (els.confirmCheck) {
+      els.confirmCheck.disabled = readOnly() || busy || !latestPlan?.canApply || !latestPlan.changedCount;
+      if (readOnly()) els.confirmCheck.checked = false;
+    }
+    els.applyBtn.disabled = !canApply();
+    const hint = document.getElementById('cs-readonly-note');
+    if (hint) hint.hidden = !readOnly();
   }
 
   function renderPlan(data, preserveTargetInput = false) {
@@ -130,8 +150,8 @@
         const tdGroup = document.createElement('td');
         tdGroup.dataset.label = '分组';
         const tag = document.createElement('span');
-        tag.className = `cs-group-tag ${item.group === 'quant' ? 'is-quant' : 'is-account'}`;
-        tag.textContent = item.group === 'quant' ? '15m 量化' : '账户风控';
+        tag.className = `cs-group-tag ${item.group === 'quant' ? 'is-quant' : item.group === 'portfolio' ? 'is-portfolio' : 'is-account'}`;
+        tag.textContent = item.group === 'quant' ? '15m 量化' : item.group === 'portfolio' ? '组合 AI' : '账户风控';
         tdGroup.append(tag);
 
         const tdName = document.createElement('td');
@@ -170,7 +190,14 @@
   }
 
   async function loadPreview(options = {}) {
-    if (busy) return;
+    if (busy) {
+      if (options.useInput || options.refresh) queuedInput = true;
+      return;
+    }
+    const requested = ++revision;
+    latestPlan = null;
+    if (els.confirmCheck) els.confirmCheck.checked = false;
+    updateApplyState();
     const token = getAuthToken();
     if (!token) {
       if (els.badge) {
@@ -191,6 +218,9 @@
       }
       if (els.includeQuant) params.set('includeQuantBudget', String(els.includeQuant.checked));
       if (els.includeAccount) params.set('includeAccountRisk', String(els.includeAccount.checked));
+      if (els.includePortfolio && (portfolioTouched || options.useInput)) {
+        params.set('includePortfolioBudget', String(els.includePortfolio.checked));
+      }
       if (els.slRatioInput && els.slRatioInput.value.trim() !== '') {
         const pct = Number(els.slRatioInput.value);
         if (Number.isFinite(pct) && pct > 0) params.set('accountStopLossRatio', String(pct / 100));
@@ -203,26 +233,34 @@
       const res = await fetch(`/api/config/capital-scaling/preview?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || '读取本金联动预览失败');
+      const data = await readResult(res);
+      if (requested !== revision) return;
+      if (!res.ok || !data.success || !data.plan) throw new Error(data.message || '读取本金联动预览失败');
+      if (els.includePortfolio && !portfolioTouched && typeof data.plan.includePortfolioBudget === 'boolean') {
+        els.includePortfolio.checked = data.plan.includePortfolioBudget;
+      }
       renderPlan(data, Boolean(options.useInput));
     } catch (err) {
       setStatus(`预览失败：${err.message || err}`, 'error');
     } finally {
       busy = false;
       if (els.refreshBtn) els.refreshBtn.disabled = false;
+      if (queuedInput) { queuedInput = false; schedulePreview(); }
       updateApplyState();
     }
   }
 
   function schedulePreview() {
+    revision++;
+    latestPlan = null;
+    updateApplyState();
     if (els.confirmCheck) els.confirmCheck.checked = false;
     clearTimeout(previewTimer);
     previewTimer = setTimeout(() => { void loadPreview({ useInput: true }); }, 220);
   }
 
   async function applyScaling() {
-    if (busy || !latestPlan || !latestPlan.canApply) return;
+    if (!canApply()) return;
     const token = getAuthToken();
     if (!token) {
       setStatus('请先登录后再执行一键应用', 'error');
@@ -239,6 +277,7 @@
         targetCapitalUsdt: Number(els.targetInput?.value || latestPlan.targetCapitalUsdt),
         includeQuantBudget: els.includeQuant ? els.includeQuant.checked : true,
         includeAccountRisk: els.includeAccount ? els.includeAccount.checked : true,
+        includePortfolioBudget: els.includePortfolio ? els.includePortfolio.checked : false,
         accountStopLossRatio: Number.isFinite(slPct) ? slPct / 100 : 0.82,
         accountMaxLossPct: Number.isFinite(mlPct) ? mlPct / 100 : 0.15,
       };
@@ -250,8 +289,8 @@
         },
         body: JSON.stringify(body),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
+      const data = await readResult(res);
+      if (!res.ok || !data.success || !data.plan) {
         if (data?.plan) renderPlan({ plan: data.plan, equitySource: 'exchange' }, true);
         throw new Error(data.message || '一键应用失败');
       }
@@ -267,15 +306,20 @@
       window.monitor?.showToast?.('本金联动', err.message || '应用失败', 'error');
     } finally {
       busy = false;
+      if (els.confirmCheck) els.confirmCheck.checked = false;
+      if (queuedInput) { queuedInput = false; schedulePreview(); }
       updateApplyState();
     }
   }
 
+  window.addEventListener('quant:config-readonly-change', updateApplyState);
+  updateApplyState();
   els.targetInput?.addEventListener('input', schedulePreview);
   els.slRatioInput?.addEventListener('input', schedulePreview);
   els.mlPctInput?.addEventListener('input', schedulePreview);
   els.includeQuant?.addEventListener('change', schedulePreview);
   els.includeAccount?.addEventListener('change', schedulePreview);
+  els.includePortfolio?.addEventListener('change', () => { portfolioTouched = true; schedulePreview(); });
   els.confirmCheck?.addEventListener('change', updateApplyState);
 
   els.fillEquityBtn?.addEventListener('click', () => {

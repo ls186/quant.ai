@@ -57,12 +57,12 @@
   - Places Post-Only (GTX) limit orders anchored at 4H EMA20 with 2.5×ATR hard stop-loss and 12h TTL expiration;
   - Built-in **`+2.0R` 50% partial take-profit + fee-buffered breakeven tightening + automatic exchange-native stop sync + `4.0R` runner target + 168h max holding time**.
 
-### 2. Optional AI Trading Loop & Market Signal Scanner (Hot-Switchable)
-- **AI Decision Loop**: OpenAI-compatible multi-model support (DeepSeek, Claude, GPT, Grok, Gemini, etc.) with isolated position/leverage quotas, resting GTX limit order support, and full tool-call audit trails;
+### 2. Portfolio AI and market scanning
+- Portfolio reviews can run on a schedule, on scanner events, or on both. Shadow mode records plans. Execution mode checks risk limits before submitting orders and can use optional post-only GTX orders.
 - **Market Signal Scanner**: Unified global **Whitelist / Blacklist** governance; blacklist mode features **liquidity-first weighted discovery rankings** (50% volume / 20% gainers / 20% losers / 10% liquid new listings), automatic stablecoin exclusion, sideways core-anchor retention, and 5% boundary hysteresis;
 - **Tokenized Equities Module**: Dedicated workspace and background context analysis for tokenized equity contracts.
 
-### 3. Intelligent Backtest · AI Quant Lab (100% Live-Parity)
+### 3. Intelligent Backtest · AI Quant Lab
 - Reuses the exact production 15m and 4H engines on 15m/1H historical candles with local disk caching;
 - Pessimistic intra-bar execution (stop-loss checked before take-profit), round-trip maker/taker fee & slippage modeling, and multi-fold walk-forward statistics;
 - Optional read-only AI diagnosis, saved backtest history, and diff-preview parameter application with robustness guards.
@@ -102,7 +102,7 @@
 - **Zero LLM Cost, 24×7 Autonomous**: Runs the 15m short-term range-reversion engine and the 4H mid-term EMA20 GTX trend engine independently without relying on the scanner or LLM loops.
 - **Full 4H Structural Telemetry**: Shows the BTC 4H macro bias filter, concurrency & risk caps, `+2.0R` 50% partial TP + breakeven / `4.0R` runner rules, plus per-symbol ADX, Efficiency Ratio (ER), EMA20 distance, and decision reasoning.
 
-### 4. Intelligent Backtest · AI Quant Lab (100% Live-Parity)
+### 4. Intelligent Backtest · AI Quant Lab
 ![Intelligent Backtest Lab](./docs/images/04-intelligent-backtest.png)
 
 - **Same Engine as Production**: Replays historical 15m/1H cached candles through the exact live strategy code using pessimistic stop-loss-first intra-bar fills.
@@ -111,7 +111,7 @@
 ### 5. Market Signal Scanner & Liquidity-First Discovery
 ![Market Signal Scanner](./docs/images/05-market-scanner.png)
 
-- **Hot-Switchable with AI Loop**: Clean mutually exclusive switching between Signal Scanner mode and AI Loop mode; disabling the scanner pipeline saves CPU/DB overhead without interrupting the 15m/4H quant engines.
+- Standalone scanner trading and the AI loop share one primary mode. Hybrid AI reuses the scanner pipeline for candidates. The independent 15m and 4H engines retain control of their positions.
 - **Graded Signal Stream**: Displays S/A/B graded signals with score, trigger price, direction, and exact triggered filter breakdown backed by liquidity-first weighted symbol discovery.
 
 ### 6. One-Click Capital Scaling & Account Risk Guardrails
@@ -123,8 +123,18 @@
 ### 7. Transparent AI Decision Audit Trail (Optional)
 ![AI Decision Audit](./docs/images/07-ai-decisions.png)
 
-- **End-to-End Traceability**: Audits every optional AI cycle with structured reasoning, symbol/side/trigger context, and exact tool-call counts and results.
+- Each portfolio review shows its trigger, candidate budgets, protected positions, pending orders and execution receipts. The screenshot uses synthetic data in shadow mode.
 - **Strict Ownership Isolation**: AI has read-only awareness of deterministic 15m/4H quant positions and is prevented by the unified ownership matrix from closing or altering quant stops.
+
+### 8. Scanner replay and parameter comparison
+
+![Demo replay comparing candidate counts at each stage with minimum grades A and B](./docs/images/08-scanner-replay.png)
+
+Open **Intelligent Backtest → Scanner Replay** and choose historical candles or captured snapshots. Compare grade, cooldown, liquidity and bridge decisions, then check the holdout results. The example uses synthetic signals. Candidate counts do not measure fills.
+
+Rule replay needs no model. Optional AI diagnosis and proposals require the shared research switch and may incur fees. Minimize the progress dialog to work in the background. Review the current and proposed values before explicitly confirming any change to system settings.
+
+[Portfolio and scanner guide](./docs/portfolio-scanner.md#english)
 
 ---
 
@@ -154,6 +164,7 @@ flowchart TB
         WEB["Hono Web Server & HUD Dashboard<br/>(Default Port 3100)"]
     end
 
+    SCAN -.->|Scanner events| AI
     Q15 & Q4H & AI & SCAN & STOCK --> SIZE --> EX
     EX --> OWN --> SL --> NP --> EX
     GUARD --> EX
@@ -247,7 +258,7 @@ Most runtime parameters can be inspected and updated live from the Web **Config*
 | **Account & Risk Baseline** | `ACCOUNT_STOP_LOSS_USDT`, `MAX_POSITIONS`, `MAX_LEVERAGE`, Capital Scaling, Global Symbol List | Account floors, concurrency/leverage caps, unified risk sizing, one-click capital scaling, and global whitelist/blacklist |
 | **Quant Tuning** | `QUANT_RANGE_*`, `MIDTERM_4H_TREND_*` | 15m range reversion (GTX / Pure Exit / SL cooldown) and 4H EMA20 GTX trend engine (`+2R` TP1 breakeven / `4R` target) |
 | **Monitoring & Dynamic Position** | `EXTREME_STOP_LOSS_PERCENT`, `PYRAMID_*`, `DYNREDUCE_*` | Hard code-level stop protections; pyramid/reduce/low-efficiency rules apply only to AI/scanner positions (15m/4H exempt) |
-| **AI & Scanner (Optional)** | `TRADING_LOOPS_ENABLED`, `SCANNER_SIGNAL_PIPELINE_ENABLED`, `NEWS_INSIGHT_ENABLED` | Mutually exclusive AI loop vs. 12-filter market scanner, plus macro calendar & news insight risk guard |
+| **AI & Scanner (Optional)** | `TRADING_LOOPS_ENABLED`, `SCANNER_SIGNAL_PIPELINE_ENABLED`, `NEWS_INSIGHT_ENABLED` | Standalone scanner trading and the AI loop share one primary mode. Hybrid AI reuses the scanner pipeline for candidates. The independent 15m and 4H engines retain control of their positions. |
 | **Exchange & Notifications** | `EXCHANGE`, `BINANCE_USE_WEBSOCKET`, `NOTIFICATION_*` | Exchange credentials/endpoints and Telegram / Webhook / Bark alerts |
 
 See [.env.example](./.env.example) for the full variable reference.
@@ -273,6 +284,7 @@ npm run pm2:logs
 npm run typecheck
 npm run lint
 npm run test:safety:fast
+npm run test:scanner-lab
 npm run test:trading-safety
 
 # Core strategy & risk unit tests

@@ -1,5 +1,7 @@
 /* 本金变动一键联动调参卡片（严格作用域于 .cs-card，沿用深色 HUD 视觉规范） */
 .cs-card {
+  min-width: 0;
+  container: capital / inline-size;
   grid-column: 1 / -1;
   margin: 4px 0 8px;
   padding: 16px 18px;
@@ -130,10 +132,13 @@
 .cs-field-label {
   font-size: 12px;
   color: #93aab8;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .cs-controls .cyber-input {
+  width: 100%;
+  min-width: 0;
   height: 38px;
   min-height: 38px;
   margin: 0;
@@ -151,8 +156,8 @@
 }
 
 .cs-input-row .cyber-input {
-  flex: 1 1 auto;
-  min-width: 90px;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .cs-input-row .cyber-btn {
@@ -315,6 +320,19 @@
 .cs-card .cyber-btn {
   min-height: 38px;
   white-space: nowrap;
+}
+
+@container capital (max-width: 650px) {
+  .cs-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cs-controls > :first-child { grid-column: 1 / -1; }
+  .cs-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cs-kpi-grid > :last-child { grid-column: 1 / -1; }
+}
+@container capital (max-width: 390px) {
+  .cs-controls, .cs-kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .cs-input-row { flex-wrap: wrap; }
+  .cs-input-row .cyber-input { flex: 1 1 125px; }
+  .cs-input-row .cyber-btn { max-width: 100%; white-space: normal; }
 }
 
 @media (max-width: 820px) {

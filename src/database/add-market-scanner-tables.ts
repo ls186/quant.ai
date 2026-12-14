@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS market_signals (
   created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_market_signals_symbol ON market_signals(symbol);
+CREATE INDEX IF NOT EXISTS idx_market_signals_symbol_time ON market_signals(symbol,timestamp);
 CREATE INDEX IF NOT EXISTS idx_market_signals_timestamp ON market_signals(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_market_signals_grade ON market_signals(grade);
 CREATE INDEX IF NOT EXISTS idx_market_signals_processed ON market_signals(processed);
@@ -110,9 +110,6 @@ CREATE TABLE IF NOT EXISTS scanner_gate_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_created ON scanner_gate_events(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_symbol ON scanner_gate_events(symbol);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_stage_action ON scanner_gate_events(stage, action);
-CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_reason ON scanner_gate_events(reason_code);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_symbol_created ON scanner_gate_events(symbol, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_stage_action_created ON scanner_gate_events(stage, action, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_reason_created ON scanner_gate_events(reason_code, created_at DESC);

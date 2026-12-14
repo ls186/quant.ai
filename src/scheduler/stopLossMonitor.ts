@@ -6,6 +6,7 @@ import { capturePositionExitBasis, tradeExitContext, VALIDATION_PROFIT_EXIT_REAS
 import { readValidationProfitExit } from "../quant/validationProfitExit";
 import { VALIDATION_QUOTE_MAX_AGE_MS } from "../quant/testnetCadence";
 import { latchAccountHalt } from "../services/accountSafety";
+import { ensureNativeProtection } from "../services/nativeProtection";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
 import { requestPositionExit } from "../quant/exitRequests";
 import { readPositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -567,6 +568,11 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
               logger.warn(`【保本线重锚】${symbol} 加仓后止损价已调整至保本线: ${breakevenStopPrice.toFixed(4)} (入场价: ${dbEntry.toFixed(4)}, 缓冲: ${bufferPct.toFixed(3)}%)`);
               // 更新本地缓存以便本周期使用新止损价
               logicalPosition.stopLoss = breakevenStopPrice;
+              try {
+                await ensureNativeProtection(dbClient, exchangeClient);
+              } catch (nativeErr: any) {
+                logger.warn(`${symbol} 保本线重锚原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+              }
             } catch (e: any) {
               logger.error(`${symbol} 保本线重锚失败: ${e?.message || e}`);
             }

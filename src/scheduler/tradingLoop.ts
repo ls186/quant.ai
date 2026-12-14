@@ -1,4 +1,6 @@
 import { observedFundingRate } from "../services/fundingRateHistory";
+import { decisionOwnerLabel, isQuantManagedPosition } from "../quant/quantPositionOwnership";
+import { configuration as portfolioConfiguration } from "../portfolio/store";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import {buildScannerDecisionAudit} from "../scanner/utils/scannerDecisionAudit";
 import { getDecisionExecutionState, requireDecisionExecutionState, withDecisionExecutionContext } from '../utils/decisionExecutionContext';
@@ -113,6 +115,7 @@ function getReusableRiskPositionSnapshot(): any[] | null {
 }
 
 // 中文注释：运行时动态获取本轮AI决策币种；黑名单模式下优先候选池，避免把全市场 universe 当逐币扫描池。
+export {getSymbols as getPortfolioSymbols};
 async function getSymbols(): Promise<string[]> {
   const allowed = await getAllowedSymbols();
   const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
@@ -1664,6 +1667,7 @@ type DecisionTriggerInfo = {
 };
 
 type TradingDecisionOptions = {
+  reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
   dispatchSource?: DispatchSource;
   focusSymbols?: string[];
   strategyOverride?: string;
@@ -1699,8 +1703,15 @@ async function executeTradingDecision(opts: TradingDecisionOptions | undefined,
     if (trigger?.positionCycleCandidateId && trigger.positionCycleTargetProfile)
       setDecisionPositionCycleCandidateContext({candidateId:trigger.positionCycleCandidateId,
         symbol:trigger.symbol,targetProfile:trigger.positionCycleTargetProfile});
-    const outcome = await evaluate(opts);
-    return {...outcome, ...(state.deferredScannerAlertId ? {deferredScannerAlertId:state.deferredScannerAlertId} : {})};
+    state.operationMode=await getOperationMode();
+    const cfg=await portfolioConfiguration(dbClient);
+    state.decisionEpoch=cfg.epoch;
+    if(state.operationMode==="trading_loop"&&cfg.policy.mode!=="legacy")
+      return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式已接管周期决策"};
+    try {
+      const outcome = await evaluate(opts);
+      return {...outcome, ...(state.deferredScannerAlertId ? {deferredScannerAlertId:state.deferredScannerAlertId} : {})};
+    }finally{state.revoked=true;}
   });
 }
 
@@ -1899,6 +1910,9 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
     }
 
     for (const pos of positionsForForcedRisk) {
+      if (isQuantManagedPosition(pos.localRow || pos)) {
+        continue;
+      }
       const symbol = pos.symbol;
       const side = pos.side;
       const leverage = pos.leverage;
@@ -2059,7 +2073,7 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
     const refreshedPositions = await exchangeClient.getPositions();
     positions = await getPositions(refreshedPositions);
     const ledger = await dbClient.execute(`SELECT position_uid, symbol, side, quantity, leverage,
-      entry_price, opened_at, risk_profile, time_horizon, unrealized_pnl
+      entry_price, opened_at, risk_profile, time_horizon, unrealized_pnl, source, opened_strategy, intent_note, stop_loss, entry_order_id
       FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0`);
     const inventory = refreshedPositions.map((p: any) => ({...p, contract:p.contract || p.symbol}));
     const inventoryDifferences = await decisionInventoryDifferences(inventory, ledger.rows as LogicalPositionRow[],
@@ -2069,6 +2083,8 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
       .map(view => ({
         symbol: view.exchangePosition.contract || view.symbol,
         positionUid: view.positionUid ?? null,
+        ownerLabel: decisionOwnerLabel(view.localRow),
+        stop_loss: (view.localRow as any)?.stop_loss,
         side: view.side,
         quantity: inventoryDifferences.some(item => item.symbol === view.symbol && item.side === view.side) ? undefined : view.quantity,
         ledgerQuantity: view.localRow?.quantity,
@@ -2855,6 +2871,22 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
 export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: ScannerEntryReminderSnapshot): Promise<TradingDecisionOutcome> {
   try{
     const {dispatchDecision}=await import('./unifiedDecisionScheduler');
+    if(await getOperationMode()==="trading_loop"){
+      const {policy,epoch}=await portfolioConfiguration(dbClient);
+      if(policy.mode!=="legacy"){
+        if(reminder)return {started:false,completed:false,reasonCode:"portfolio_scope",message:"组合模式不消费扫描器入场凭据"};
+        const interval=tradingIntervalMs(await getRuntimeString("TRADING_INTERVAL_MINUTES",String(DEFAULT_TRADING_INTERVAL_MINUTES)));
+        const review=opts?.triggerInfo?.details==="funding_rate_critical"?"funding":opts?.triggerInfo||opts?.focusSymbols?"alert":undefined;
+        if(!review&&policy.trigger==="event")return {started:false,completed:false,reasonCode:"periodic_disabled",message:"仅响应扫描事件"};
+        const cycle=String(Math.floor(Date.now()/interval));
+        const focusSymbols=opts?.focusSymbols??(opts?.triggerInfo?[opts.triggerInfo.symbol]:[]);
+        const options={dispatchKind:"portfolio",epoch,cycle:review?[review,cycle,...focusSymbols].join("-"):cycle,review,focusSymbols,reviewSignals:opts?.reviewSignals};
+        return await dispatchDecision(options,review?"alert":"periodic",async()=>{
+          const {runPortfolio}=await import("../portfolio/runtime");
+          return runPortfolio(dbClient,options);
+        });
+      }
+    }
     return await dispatchDecision(opts,opts?.dispatchSource||(opts?.triggerInfo?'scanner':'periodic'),()=>runDispatchedDecision(opts),reminder);
   }catch(error){
     logger.warn(`统一评估入口不可用：${String(error)}`);
@@ -3187,6 +3219,21 @@ export async function startTradingLoop(options?: {
     },
   });
   tradingLoopScheduler.start({ runImmediately: options?.runImmediately !== false, initialDelayMs: options?.initialDelayMs });
+  const {portfolioBridge} = await import("../scanner/portfolioBridge");
+  if (!isCurrent()) return;
+  const source = portfolioBridge(dbClient, () => generation === tradingLifecycleGeneration, minutes => {
+    const state = tradingLoopScheduler?.getStatus();
+    const reserveMs = Math.min(Math.max(1, minutes - 2) * 60000, Math.floor(intervalMs * 0.4));
+    return !state || state.running ||
+      Date.parse(state.nextRunAt || "") - Date.now() < reserveMs;
+  });
+  stopPortfolioBridge = source.stop;
+  portfolioScanner = createSerialTaskScheduler({
+    name: "portfolio-signal-scan", intervalMs: 15000,
+    task: source.sync,
+    onError: error => logger.warn({error}, "组合扫描桥接同步失败，等待下一轮"),
+  });
+  portfolioScanner.start({runImmediately:true});
   logger.info(`交易循环已调度，间隔: ${interval} 分钟`);
   await startSignalMonitor({ isCurrent });
 }
@@ -3253,8 +3300,10 @@ let MONITOR_CONSUME_ONLY = false;
 
 export async function startSignalMonitor(opts?: { consumeTasksOnly?: boolean; isCurrent?: () => boolean }) {
   const generation = tradingLifecycleGeneration;
-  if (!(await isTradingLoopsEnabled()) || !SIGNAL_TRIGGER_ENABLED) return;
+  if (!(await isTradingLoopsEnabled())) return;
   const mode = await getOperationMode();
+  const portfolioReviewActive = mode === "trading_loop" && (await portfolioConfiguration(dbClient)).policy.mode !== "legacy";
+  if (!SIGNAL_TRIGGER_ENABLED && !portfolioReviewActive) return;
   if (generation !== tradingLifecycleGeneration || opts?.isCurrent?.() === false) return;
   MONITOR_CONSUME_ONLY = !!opts?.consumeTasksOnly || mode === "market_scanner";
   if (signalMonitorScheduler) return;
@@ -3280,6 +3329,18 @@ async function checkAndTriggerSignals() {
       stopTradingLoop();
       return;
     }
+    if(await getOperationMode()==="trading_loop"){
+      const cfg=await portfolioConfiguration(dbClient);
+      if(cfg.policy.mode!=="legacy"){
+        const {dueReview}=await import("../portfolio/review");
+        const {quantEnvironment}=await import("../quant/environment");
+        const config=await loadDispatchConfig(dbClient);
+        const due=await dueReview(dbClient,createExchangeClient(),quantEnvironment().id,cfg.epoch,Date.now(),config.enabled?config.gapMinutes:0);
+        if(due)await runDecisionOnce({...due,dispatchSource:"alert"});
+        return;
+      }
+    }
+    if (!SIGNAL_TRIGGER_ENABLED) return;
     // 决策执行期间禁用信号触发
     if (isDecisionRunning && !(await loadDispatchConfig(dbClient)).enabled) {
       logger.info("跳过信号触发：交易决策正在执行");
@@ -3719,6 +3780,8 @@ async function checkAndTriggerSignals() {
 
 // 交易循环任务句柄
 let tradingLoopScheduler: SerialTaskScheduler | null = null;
+let stopPortfolioBridge: (() => void) | undefined;
+let portfolioScanner: SerialTaskScheduler | null = null;
 let tradingLifecycleGeneration = 0;
 
 /** 获取交易循环运行状态 */
@@ -3737,6 +3800,10 @@ export function getTradingLoopRuntimeStatus() {
 /** 停止交易循环（优雅关闭） */
 export function stopTradingLoop() {
   tradingLifecycleGeneration++;
+  portfolioScanner?.stop();
+  portfolioScanner=null;
+  stopPortfolioBridge?.();
+  stopPortfolioBridge = undefined;
   try {
     if (tradingLoopScheduler) {
       tradingLoopScheduler.stop();

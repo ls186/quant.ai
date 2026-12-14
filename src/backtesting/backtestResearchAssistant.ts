@@ -1,3 +1,4 @@
+import { selectionRequestBody, selectionResponseText } from '../quant/aiCompletion';
 import { generateText } from 'ai';
 import { createOpenAIClient, readRuntimeLlmConfig } from '../agents/llmConfig';
 import { backtestResearchPrompt, BACKTEST_RESEARCH_PROMPT_VERSION } from '../agents/backtestResearchPrompt';
@@ -21,6 +22,7 @@ export interface ResearchAudit {
   budget: ReturnType<typeof researchBudget>; rawResponse?: string; validationErrors: string[];
   findings?: ResearchFinding[]; accepted?: BacktestStrategySpec[]; rejected?: Array<{ index: number; reason: string }>;
   usage?: { inputTokens: number | null; outputTokens: number | null; costUsd: number | null };
+  scannerPlans?: number[][];
   cached?: boolean; elapsedMs?: number;
   providerModel?: string; rawResponseHash?: string; rawResponseLength?: number; rawResponseTruncated?: boolean;
 }
@@ -92,12 +94,18 @@ export function validateResearchCandidates(raw: unknown, templates: BacktestStra
   });
   return { accepted, rejected };
 }
-export type ResearchTransport = (request: { prompt: string; model: string; maxOutputTokens: number; signal: AbortSignal }) => Promise<{ text: string; inputTokens?: number; outputTokens?: number; providerModel?: string }>;
+export type ResearchTransport = (request: { prompt: string; model: string; maxOutputTokens: number; scanner?: boolean; signal: AbortSignal }) => Promise<{ text: string; inputTokens?: number; outputTokens?: number; providerModel?: string }>;
 const liveTransport: ResearchTransport = async request => {
   const config = await readRuntimeLlmConfig();
   if (!config.apiKey) throw new Error('未配置模型凭据');
-  const response = await generateText({ model: createOpenAIClient(config).chat(request.model), prompt: request.prompt, maxOutputTokens: request.maxOutputTokens, temperature: 0, maxRetries: 0, abortSignal: request.signal });
-  return { text: response.text, inputTokens: response.usage.inputTokens, outputTokens: response.usage.outputTokens, providerModel: response.response.modelId };
+  const client = request.scanner ? createOpenAIClient(config, (url, init) => {
+    if (typeof init?.body !== 'string') throw Error('invalid_request');
+    const body = JSON.parse(selectionRequestBody(init.body));
+    body.response_format = { type: 'json_object' };
+    return fetch(url, { ...init, body: JSON.stringify(body) });
+  }) : createOpenAIClient(config);
+  const response = await generateText({ model: client.chat(request.model), prompt: request.prompt, maxOutputTokens: request.maxOutputTokens, temperature: 0, maxRetries: 0, abortSignal: request.signal });
+  return { text: request.scanner ? selectionResponseText(response, request.model) : response.text, inputTokens: response.usage.inputTokens, outputTokens: response.usage.outputTokens, providerModel: response.response.modelId };
 };
 export async function ensureResearchTables() {
   const db = experimentDb();
@@ -111,20 +119,24 @@ export function researchAuditSummary(audit: ResearchAudit): Omit<ResearchAudit, 
   const { rawResponse: _, prompt: _prompt, sampling: _sampling, ...summary } = audit as ResearchAudit & { prompt?: unknown; sampling?: unknown };
   return summary;
 }
-export async function runResearchAssistant(request: { experimentId: string; kind: ResearchAudit['kind']; scope: ResearchScope; evidence: Record<string, number>; templates?: BacktestStrategySpec[]; protocol?: ReturnType<typeof researchProtocol>; enabled: boolean }, transport: ResearchTransport = liveTransport): Promise<ResearchAudit> {
+export async function runResearchAssistant(request: { experimentId: string; kind: ResearchAudit['kind']; scope: ResearchScope; evidence: Record<string, number>; templates?: BacktestStrategySpec[]; protocol?: ReturnType<typeof researchProtocol>; enabled: boolean;
+  scanner?: { prompt: string; validate: (value: unknown) => Pick<ResearchAudit,'findings'|'scannerPlans'> };
+}, transport: ResearchTransport = liveTransport): Promise<ResearchAudit> {
   if (request.kind === 'candidates' && request.scope !== 'research') throw new Error('候选生成仅允许研究段，禁止验证结果回流');
   const budget = researchBudget(), templates = request.templates || [];
   const input = { evidence: request.evidence, templates, budget, protocol: request.protocol || null, scope: request.scope, enabled: request.enabled };
-  const inputHash = identityHash(input), model = getBacktestEnv('BACKTEST_LLM_MODEL') || getBacktestEnv('AI_MODEL_NAME') || 'deepseek/deepseek-v3.2-exp';
+  const scanner = request.scanner;
+  if (scanner && request.scope !== 'research') throw Error('invalid_scope');
+  const inputHash = identityHash(scanner ? { ...input, prompt: scanner.prompt } : input), model = getBacktestEnv('BACKTEST_LLM_MODEL') || (scanner ? (await readRuntimeLlmConfig()).modelName : getBacktestEnv('AI_MODEL_NAME')) || 'deepseek/deepseek-v3.2-exp';
   const id = identityHash({ experimentId: request.experimentId, kind: request.kind, scope: request.scope });
-  let audit: ResearchAudit = { id, experimentId: request.experimentId, kind: request.kind, scope: request.scope, inputHash, promptVersion: BACKTEST_RESEARCH_PROMPT_VERSION, model, status: 'running', budget, validationErrors: [] };
-  const prompt = backtestResearchPrompt(request.kind, input), started = Date.now();
+  let audit: ResearchAudit = { id, experimentId: request.experimentId, kind: request.kind, scope: request.scope, inputHash, promptVersion: scanner ? 'scanner-v1' : BACKTEST_RESEARCH_PROMPT_VERSION, model, status: 'running', budget, validationErrors: [] };
+  const prompt = scanner?.prompt ?? backtestResearchPrompt(request.kind, input), started = Date.now();
   await ensureResearchTables(); const db = experimentDb();
   try {
     const reserved = await db.execute({ sql: 'INSERT OR IGNORE INTO backtest_research_calls VALUES(?,?,?)', args: [id, request.experimentId, JSON.stringify({ ...audit, prompt, sampling: { temperature: 0, maxOutputTokens: budget.maxOutputTokens } })] });
     if (!reserved.rowsAffected) {
       const existing = JSON.parse(String((await db.execute({ sql: 'SELECT audit_json FROM backtest_research_calls WHERE id=?', args: [id] })).rows[0].audit_json));
-      if (existing.inputHash !== inputHash || existing.model !== model || existing.promptVersion !== BACKTEST_RESEARCH_PROMPT_VERSION) throw new Error('研究输入或模型已改变，请创建新实验');
+      if (existing.inputHash !== inputHash || existing.model !== model || existing.promptVersion !== audit.promptVersion) throw new Error('研究输入或模型已改变，请创建新实验');
       return { ...existing, cached: true, ...(existing.status === 'running' ? { status: 'interrupted', findings: fallbackFindings(request.evidence), accepted: [], validationErrors: ['已有调用未完成，不重试或追加预算'] } : {}) };
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -132,18 +144,19 @@ export async function runResearchAssistant(request: { experimentId: string; kind
     try {
       if (!request.enabled) throw new Error('新增 AI 研究调用关闭，使用规则诊断');
       if (Buffer.byteLength(prompt) > budget.maxInputBytes) throw new Error('输入超预算');
-      const response = await Promise.race([transport({ prompt, model, maxOutputTokens: budget.maxOutputTokens, signal: controller.signal }), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('模型超时，停止且不重试')); }, budget.timeoutMs); })]);
+      const response = await Promise.race([transport({ prompt, model, ...(scanner ? { scanner:true } : {}), maxOutputTokens: budget.maxOutputTokens, signal: controller.signal }), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('模型超时，停止且不重试')); }, budget.timeoutMs); })]);
       audit.rawResponse = response.text.slice(0, 64000);
       audit.rawResponseHash = identityHash(response.text); audit.rawResponseLength = response.text.length; audit.rawResponseTruncated = response.text.length > 64000;
       audit.providerModel = response.providerModel || 'unknown';
       audit.usage = { inputTokens: response.inputTokens ?? null, outputTokens: response.outputTokens ?? null, costUsd: null };
       if (response.text.length > 64000 || (response.outputTokens ?? 0) > budget.maxOutputTokens) throw new Error('模型响应超预算');
       const parsed = JSON.parse(response.text);
-      if (request.kind === 'diagnosis') audit.findings = validateFindings(parsed, request.evidence);
+      if (scanner) Object.assign(audit, scanner.validate(parsed));
+      else if (request.kind === 'diagnosis') audit.findings = validateFindings(parsed, request.evidence);
       else Object.assign(audit, validateResearchCandidates(parsed, templates, budget.maxCandidates));
       audit.status = 'validated';
     } catch (error) {
-      audit.status = 'fallback'; audit.validationErrors.push(error instanceof Error ? error.message : '模型调用失败');
+      audit.status = 'fallback'; audit.validationErrors.push(scanner ? (controller.signal.aborted ? 'timeout' : 'invalid_or_unavailable') : error instanceof Error ? error.message : '模型调用失败');
       audit.findings = request.kind === 'diagnosis' ? fallbackFindings(request.evidence) : undefined; audit.accepted = [];
     } finally { if (timer) clearTimeout(timer); controller.abort(); }
     audit.elapsedMs = Date.now() - started;

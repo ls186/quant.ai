@@ -14,7 +14,12 @@ export function operationalHaltTarget(reason: string) {
   const order = /^(add_accounting_failed|unknown_add_order|close_accounting_failed|unknown_close_order):([A-Z0-9]+):(q[a-f0-9]{24})$/.exec(reason);
   if (order) return {symbol:order[2],clientOrderId:order[3]};
   const reconciliation = /^(quant_reconciliation|quant_order_recovery|position_cycle_reconciliation|position_pool_reconciliation):([A-Z0-9]+):.+/.exec(reason);
-  return reconciliation ? {symbol:reconciliation[2],clientOrderId:undefined} : null;
+  if (reconciliation) return {symbol:reconciliation[2],clientOrderId:undefined};
+  const portfolioUncertain = /^portfolio_uncertain:(pf[a-f0-9]{28})$/.exec(reason);
+  if (portfolioUncertain) return {symbol:undefined,clientOrderId:portfolioUncertain[1],action:"portfolio_uncertain" as const};
+  const portfolioExit = /^portfolio_exit:([A-Za-z0-9:_-]{4,128})$/.exec(reason);
+  if (portfolioExit) return {symbol:undefined,clientOrderId:portfolioExit[1],action:"portfolio_exit" as const};
+  return null;
 }
 export function canRecoverOperationalHalt(halt: AccountHalt) {
   return halt.recoveryVersion === 1 && !halt.autoRecoveryBlocked && !halt.closeRequired && !!operationalHaltTarget(halt.reason);
@@ -33,8 +38,13 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
   const target=operationalHaltTarget(halt.reason);
   if (!target || !canRecoverOperationalHalt(halt)) throw new Error("此熔断不支持已对账自动恢复");
   const environment=quantEnvironment();
-  if (target.action === "open" && target.clientOrderId)
+  if (target.action === "portfolio_uncertain" && target.clientOrderId)
+    return portfolioUncertainRecoveryProof(db, halt, target.clientOrderId, environment.id);
+  if (target.action === "portfolio_exit" && target.clientOrderId)
+    return portfolioExitRecoveryProof(db, halt, target.clientOrderId);
+  if (target.action === "open" && target.clientOrderId && target.symbol)
     return openingRecoveryProof(db, halt, {symbol:target.symbol,clientOrderId:target.clientOrderId}, environment);
+  if (!target.symbol) throw new Error("此熔断缺少目标标的");
   const orders=(await db.execute({sql:`SELECT client_order_id,order_id,action,status,environment,execution,updated_at,context_json,request_json FROM quant_order_intents
     WHERE environment=? AND symbol=? ORDER BY client_order_id`,args:[environment.id,target.symbol]})).rows;
   const exact = target.clientOrderId && orders.find(row => row.client_order_id === target.clientOrderId);
@@ -176,4 +186,75 @@ async function openingRecoveryProof(db: Pick<Client,"execute">, halt: AccountHal
       throw new Error("未知开仓的成交回执与已入账数量不一致");
   }
   return JSON.stringify({order,observations,fills,trades});
+}
+
+async function portfolioUncertainRecoveryProof(db: Pick<Client, "execute">, halt: AccountHalt, reservationId: string, environment: string) {
+  const triggeredMs = Date.parse(halt.triggeredAt);
+  const { rows } = await db.execute({
+    sql: `SELECT r.id, r.environment, r.owner, r.cycle_id, r.symbol, r.side, r.status, r.remaining, r.updated,
+                 a.status AS action_status, a.receipt, c.status AS cycle_status, c.reason AS cycle_reason
+          FROM account_risk_reservations r
+          LEFT JOIN ai_portfolio_actions a ON a.intent_id = r.id
+          LEFT JOIN ai_portfolio_cycles c ON c.id = r.cycle_id
+          WHERE r.id = ? AND r.environment = ? AND r.owner = 'ai'`,
+    args: [reservationId, environment],
+  });
+  const row = rows[0];
+  if (rows.length !== 1 || !["settled", "released"].includes(String(row.status)) ||
+      Number(row.remaining) !== 0 || !(Number(row.updated) >= triggeredMs) ||
+      ["submitting", "check_required", "sending", "uncertain"].includes(String(row.action_status || "")) ||
+      ["planning", "validated", "reserved", "sending", "reviewing", "check_required", "uncertain"].includes(String(row.cycle_status || ""))) {
+    throw new Error("组合未知开仓尚无熔断后对账终态记录");
+  }
+  const receipt = row.receipt ? JSON.parse(String(row.receipt)) : null;
+  if (String(row.status) === "settled") {
+    const uid = String(receipt?.uid || ""), orderId = String(receipt?.orderId || "");
+    const qty = Number(receipt?.quantity);
+    if (!uid || !orderId || !(qty > 0)) throw new Error("组合已结算开仓缺少成交凭据");
+    const trades = (await db.execute({
+      sql: "SELECT id, quantity FROM trades WHERE position_uid=? AND order_id=? AND symbol=? AND side=? AND type='open' AND status='filled'",
+      args: [uid, orderId, String(row.symbol), String(row.side)],
+    })).rows;
+    if (trades.length !== 1 || Math.abs(Number(trades[0].quantity) - qty) > qty * 1e-8) {
+      throw new Error("组合开仓成交回执与本地交易账本不一致");
+    }
+    return JSON.stringify({ row, trades });
+  }
+  return JSON.stringify({ row });
+}
+
+async function portfolioExitRecoveryProof(db: Pick<Client, "execute">, halt: AccountHalt, positionUid: string) {
+  const triggeredMs = Date.parse(halt.triggeredAt);
+  const actions = (await db.execute({
+    sql: "SELECT cycle_id, status, receipt, updated FROM ai_portfolio_actions WHERE target = ? ORDER BY updated DESC LIMIT 5",
+    args: ["position:" + positionUid],
+  })).rows;
+  if (actions.some(a => ["submitting", "check_required"].includes(String(a.status)))) {
+    throw new Error("组合减仓或平仓动作仍待人工核验");
+  }
+  const settledAfter = actions.find(a => String(a.status) === "settled" && Number(a.updated) >= triggeredMs);
+  const openPos = (await db.execute({
+    sql: "SELECT position_uid, quantity FROM positions WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
+    args: [positionUid],
+  })).rows;
+  if (!settledAfter && openPos.length > 0) {
+    throw new Error("组合退出熔断尚未核验平仓终态");
+  }
+  if (settledAfter) {
+    const receipt = settledAfter.receipt ? JSON.parse(String(settledAfter.receipt)) : null;
+    const orderId = String(receipt?.orderId || "");
+    const qty = Number(receipt?.quantity);
+    if (!orderId || !(qty > 0)) {
+      throw new Error("组合退出已结算动作缺少成交凭据");
+    }
+    const trades = (await db.execute({
+      sql: "SELECT id, quantity FROM trades WHERE position_uid = ? AND order_id = ? AND type = 'close' AND status = 'filled'",
+      args: [positionUid, orderId],
+    })).rows;
+    if (trades.length !== 1 || Math.abs(Number(trades[0].quantity) - qty) > qty * 1e-8) {
+      throw new Error("组合退出成交回执与本地交易账本不一致");
+    }
+    return JSON.stringify({ positionUid, actions, openPos, trades });
+  }
+  return JSON.stringify({ positionUid, actions, openPos });
 }

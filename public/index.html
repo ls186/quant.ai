@@ -1,17 +1,17 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-protected-halt">
+<html lang="zh-CN" data-asset-version="20261214-labapply1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261213-audit">
+        <link rel="preload" as="script" href="/js/main.js?v=20261214-replay1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261214-protected-halt">
+        <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
-        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
+        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261214-ui2">
 
         <script defer src="/vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
         <script defer src="/vendor/marked/marked.min.js"></script>
@@ -22,13 +22,14 @@
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261211-ux-pack">
+    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/module-theme.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/ui-polish.css?v=20261208-google-auth-ux">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261213-i18n">
-    <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261211-ux-pack">
-    <link rel="stylesheet" href="/css/capital-scaling.css?v=20261213-capital-scaling-4">
+    <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
+    <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-ui2">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-mobile1">
+    <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
+    <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
+    <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
 </head>
 <body data-auth-locked>
 
@@ -457,7 +458,7 @@
                                         <p class="halt-recovery-caption">首次故障记录，不代表当前巡检结果。</p>
                                         <pre id="account-halt-recover-raw"></pre>
                                     </details>
-                                    <p id="account-halt-recover-note" class="halt-recovery-note">解除前将核验本地与交易所持仓、普通挂单及条件单均为空，且无待核对委托。解除不会修复故障，自动交易可能重新开仓。</p>
+                                    <p class="halt-recovery-note" id="account-halt-recover-note">解除前将核验本地与交易所持仓、普通挂单及条件单均为空，且无待核对委托。解除不会修复故障，自动交易可能重新开仓。</p>
                                     <label class="halt-recovery-ack"><input type="checkbox" id="account-halt-recover-ack" /><span>已处理故障并核对成交及账目，确认解除后可继续交易</span></label>
                                     <div class="halt-recovery-actions">
                                         <button type="button" class="cyber-btn" id="account-halt-recover-confirm">核验并解除</button>
@@ -482,47 +483,6 @@
                 <!-- TAB: PORTFOLIO (Positions + Trades) -->
                 <div id="tab-portfolio" class="main-tab-pane">
                     <div class="portfolio-layout">
-                        <section class="hud-panel portfolio-summary" aria-labelledby="portfolio-title">
-                            <div class="panel-header portfolio-summary-header">
-                                <div class="portfolio-title-wrap">
-                                    <h1 id="portfolio-title" tabindex="-1" class="panel-title" data-i18n>持仓 / 交易</h1>
-                                </div>
-                                <div class="portfolio-secondary-tools">
-                                    <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
-                                    <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
-                                </div>
-                            </div>
-                            <div class="portfolio-kpi-grid">
-                                <div class="portfolio-kpi-card">
-                                    <span class="stat-label" data-i18n>持仓数</span>
-                                    <strong class="stat-val" id="portfolio-summary-positions">--</strong>
-                                </div>
-                                <div class="portfolio-kpi-card">
-                                    <span class="stat-label" data-i18n>占用保证金</span>
-                                    <strong class="stat-val" id="portfolio-summary-margin">--</strong>
-                                </div>
-                                <div class="portfolio-kpi-card is-pnl">
-                                    <span class="stat-label" data-i18n>未实现盈亏</span>
-                                    <strong class="stat-val" id="portfolio-summary-pnl">--</strong>
-                                </div>
-                                <div class="portfolio-kpi-card is-pnl">
-                                    <span class="stat-label" data-i18n>组合 ROE</span>
-                                    <strong class="stat-val" id="portfolio-summary-roe">--</strong>
-                                </div>
-                            </div>
-                            <div class="portfolio-health-strip" role="status">
-                                <button type="button" class="portfolio-health-item cyber-btn" id="portfolio-show-reconciliation" aria-expanded="false" aria-controls="portfolio-reconciliation">
-                                    <span class="stat-label" data-i18n>对账</span>
-                                    <strong class="stat-val" id="portfolio-summary-reconciliation">检查中</strong>
-                                </button>
-                                <span class="portfolio-health-divider" aria-hidden="true"></span>
-                                <div class="portfolio-health-item">
-                                    <span class="stat-label" data-i18n>最近检查</span>
-                                    <strong class="stat-val" id="portfolio-summary-check">等待自检</strong>
-                                </div>
-                            </div>
-                        </section>
-
                         <div class="portfolio-main-grid">
                             <section class="hud-panel portfolio-positions-section">
                                 <div class="panel-header">
@@ -614,6 +574,87 @@
                                     </div>
                                 </div>
                             </section>
+                        </div>
+                        <section class="hud-panel portfolio-summary" aria-labelledby="portfolio-title">
+                            <div class="panel-header portfolio-summary-header">
+                                <div class="portfolio-title-wrap">
+                                    <h1 id="portfolio-title" tabindex="-1" class="panel-title" data-i18n>持仓 / 交易</h1>
+                                </div>
+                                <div class="portfolio-secondary-tools">
+                                    <button id="portfolio-open-monitor" type="button" class="cyber-btn" aria-expanded="false" aria-controls="portfolio-monitor" data-i18n>组合监控</button>
+                                    <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
+                                    <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
+                                </div>
+                            </div>
+                            <div class="portfolio-kpi-grid">
+                                <div class="portfolio-kpi-card">
+                                    <span class="stat-label" data-i18n>持仓数</span>
+                                    <strong class="stat-val" id="portfolio-summary-positions">--</strong>
+                                </div>
+                                <div class="portfolio-kpi-card">
+                                    <span class="stat-label" data-i18n>占用保证金</span>
+                                    <strong class="stat-val" id="portfolio-summary-margin">--</strong>
+                                </div>
+                                <div class="portfolio-kpi-card is-pnl">
+                                    <span class="stat-label" data-i18n>未实现盈亏</span>
+                                    <strong class="stat-val" id="portfolio-summary-pnl">--</strong>
+                                </div>
+                                <div class="portfolio-kpi-card is-pnl">
+                                    <span class="stat-label" data-i18n>组合 ROE</span>
+                                    <strong class="stat-val" id="portfolio-summary-roe">--</strong>
+                                </div>
+                            </div>
+                            <div class="portfolio-health-strip" role="status">
+                                <button type="button" class="portfolio-health-item cyber-btn" id="portfolio-show-reconciliation" aria-expanded="false" aria-controls="portfolio-reconciliation">
+                                    <span class="stat-label" data-i18n>对账</span>
+                                    <strong class="stat-val" id="portfolio-summary-reconciliation">检查中</strong>
+                                </button>
+                                <span class="portfolio-health-divider" aria-hidden="true"></span>
+                                <div class="portfolio-health-item">
+                                    <span class="stat-label" data-i18n>最近检查</span>
+                                    <strong class="stat-val" id="portfolio-summary-check">等待自检</strong>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section id="portfolio-monitor" class="hud-panel portfolio-summary" hidden aria-labelledby="pm-title">
+                            <div class="panel-header portfolio-summary-header">
+                                <div class="portfolio-title-wrap">
+                                    <h2 class="panel-title" id="pm-title" data-i18n>组合交易监控</h2>
+                                    <span class="portfolio-subtitle" id="pm-mode"></span>
+                                </div>
+                                <div class="portfolio-secondary-tools">
+                                    <span id="pm-sync" role="status" class="portfolio-subtitle"></span>
+                                    <button type="button" class="cyber-btn" id="pm-plans" data-i18n>查看组合计划</button>
+                                    <button type="button" class="cyber-btn" id="pm-refresh" data-i18n>刷新监控</button>
+                                </div>
+                            </div>
+                            <div id="pm-scope" class="portfolio-subtitle"></div>
+                            <div class="portfolio-kpi-grid" id="pm-metrics">
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>决策轮次</span><strong class="stat-val" id="pm-cycles">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>模型调用</span><strong class="stat-val" id="pm-calls">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>开仓成交</span><strong class="stat-val" id="pm-entries">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>已实现净额 (USDT)</span><strong class="stat-val" id="pm-net">—</strong></div>
+                                <div class="portfolio-kpi-card"><span class="stat-label" data-i18n>保护空窗</span><strong class="stat-val" id="pm-gap">—</strong></div>
+                            </div>
+                            <div class="portfolio-health-strip" id="pm-health">
+                                <div class="portfolio-health-item"><span class="stat-label" data-i18n>最近成交</span><strong id="pm-fill" class="stat-val" translate="no">—</strong></div>
+                                <div class="portfolio-health-item"><span class="stat-label" data-i18n>原生止损</span><strong id="pm-stop" class="stat-val">—</strong></div>
+                                <div class="portfolio-health-item"><span class="stat-label" id="pm-count-label" data-i18n>快照持仓 / 预留</span><strong id="pm-held" class="stat-val">—</strong></div>
+                            </div>
+                            <div class="pm-tools">
+                                <span class="cfg-mini-title" data-i18n>决策与执行记录</span>
+                                <button type="button" id="pm-filter" class="cyber-btn" aria-pressed="false" data-i18n>仅成交与异常</button>
+                            </div>
+                            <div class="portfolio-table-scroll" id="pm-scroll">
+                                <table class="cyber-table">
+                                    <thead><tr><th data-i18n>决策时间</th><th data-i18n>组合选择</th><th data-i18n>执行结果</th><th data-i18n>成交量 / 均价</th><th data-i18n>止损价</th><th data-i18n>保护空窗</th><th data-i18n>模型耗时</th></tr></thead>
+                                    <tbody id="pm-rows"></tbody>
+                                </table>
+                            </div>
+                            <p class="portfolio-subtitle" id="pm-note" data-i18n>保护空窗为首次成交至交易所创建止损的时间。止损价为成交时记录，当前状态以持仓与挂单为准。</p>
+                        </section>
+                        <div class="portfolio-history-grid">
                             <section class="hud-panel portfolio-ledger">
                                 <div class="trade-table-toolbar">
                                     <div class="trade-table-filter">
@@ -708,7 +749,7 @@
                     <section class="hud-panel scanner-overview-panel" aria-labelledby="scanner-title">
                         <header class="panel-header workspace-heading scanner-toolbar">
                             <div class="scanner-heading">
-                                <h1 id="scanner-title" class="panel-title">信号扫描</h1>
+                                <h1 id="scanner-title" class="panel-title" data-i18n>独立扫描交易</h1>
                                 <div id="scanner-status-indicator" class="text-dim" role="status"><span id="scanner-status-text">状态未知</span></div>
                             </div>
                             <div class="scanner-primary-actions">
@@ -717,13 +758,23 @@
                                 <button id="scanner-perf-open" class="cyber-btn">性能统计</button>
                             </div>
                         </header>
+                        <div class="scanner-pipeline-banner" id="portfolio-scan-state" hidden>
+                            <div class="scanner-pipeline-copy">
+                                <div class="scanner-pipeline-title">
+                                    <span data-i18n>组合行情扫描</span>
+                                    <span class="ql-badge" id="portfolio-scan-badge"></span>
+                                </div>
+                                <span class="scanner-pipeline-note" data-i18n>原扫描器将合格信号交给组合 AI，不直接开仓。过滤管线控制事件来源，关闭后量化继续运行。</span>
+                            </div>
+                            <button class="cyber-btn" type="button" id="portfolio-scan-link" data-i18n>查看组合监控</button>
+                        </div>
                         <div class="scanner-pipeline-banner" data-opmode-banner="scan" role="region" aria-label="自动运行模式互斥切换">
                             <div class="scanner-pipeline-copy">
                                 <div class="scanner-pipeline-title">
                                     <span>主运行模式（互斥）</span>
                                     <span class="ql-badge" data-opmode-badge>读取中…</span>
                                 </div>
-                                <span class="scanner-pipeline-note" data-opmode-note>信号扫描与 AI 交易循环互斥；15m 区间回归与 4H 中长线引擎独立并行运行，不受切换影响。</span>
+                                <span class="scanner-pipeline-note" data-opmode-note data-i18n>扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。</span>
                             </div>
                             <div class="opmode-switch-group" role="group" aria-label="切换主运行模式">
                                 <button type="button" class="cyber-btn opmode-btn" data-opmode-set="market_scanner" disabled>信号扫描模式</button>
@@ -736,7 +787,7 @@
                                     <span>信号扫描过滤管线</span>
                                     <span id="scanner-pipeline-badge" class="ql-badge">读取中…</span>
                                 </div>
-                                <span id="scanner-pipeline-note" class="scanner-pipeline-note">默认关闭以节省 CPU 与数据库写入；关闭时不影响 15m 多策略量化与 4H 中长线趋势引擎。</span>
+                                <span id="scanner-pipeline-note" class="scanner-pipeline-note" data-i18n>默认关闭以节省 CPU 与数据库写入；开启后可驱动独立信号扫描及组合 AI 的事件/混合触发，关闭时不影响 15m 多策略量化与 4H 中长线趋势引擎。</span>
                             </div>
                             <button type="button" id="scanner-pipeline-toggle-btn" class="cyber-btn" disabled>切换管线开关</button>
                         </div>
@@ -1163,9 +1214,6 @@
                                     </label>
                                     <label class="cfg-item"><span class="stat-label">量化排序窗口(ms)</span>
                                         <input id="scalp-quant-ranking-window-ms" type="number" class="cyber-input" min="1000" max="60000" step="1000" />
-                                    </label>
-                                    <label class="cfg-item cfg-item-inline" title="旧开关已停用。量化质量门失败直接记录拒绝；异步复盘使用下方独立配置。"><span class="stat-label">量化转主LLM（已停用）</span>
-                                        <input id="scalp-quant-llm-fallback-enabled" type="checkbox" disabled />
                                     </label>
                                     <label class="cfg-item cfg-item-inline" title="默认开启。关闭后，Direct 严格信号不再要求 Paper 样本数、胜率、利润因子及净收益达标；仍执行信号、成本、仓位、亏损限额和主网权限检查。Paper 自动升降级暂停，模拟记录继续保留。测试网引导的额度限制仍有效。"><span class="stat-label">Paper 历史验证</span>
                                         <input id="scalp-paper-validation-enabled" type="checkbox" checked />
@@ -1849,11 +1897,22 @@
                                     <span>主运行模式（与信号扫描互斥）</span>
                                     <span class="ql-badge" data-opmode-badge>读取中…</span>
                                 </div>
-                                <span class="scanner-pipeline-note" data-opmode-note>开启 AI 交易循环后将停用信号扫描器；15m/4H 量化引擎继续独立运行，AI 仅只读感知量化仓位且不可平仓或改止损。</span>
+                                <span class="scanner-pipeline-note" data-opmode-note data-i18n>扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。</span>
                             </div>
                             <div class="opmode-switch-group" role="group" aria-label="切换主运行模式">
                                 <button type="button" class="cyber-btn opmode-btn" data-opmode-set="market_scanner" disabled>信号扫描模式</button>
                                 <button type="button" class="cyber-btn opmode-btn" data-opmode-set="trading_loop" disabled>AI 交易循环</button>
+                            </div>
+                        </div>
+                        <div class="scanner-pipeline-banner" id="pm-ai">
+                            <div class="scanner-pipeline-copy">
+                                <div class="scanner-pipeline-title" data-i18n>AI 循环决策方式</div>
+                                <span class="scanner-pipeline-note" id="pm-ai-summary"></span>
+                                <span class="scanner-pipeline-note" data-i18n>可搜索组合与原有决策记录，点击组合记录查看该轮计划和执行回执。</span>
+                            </div>
+                            <div class="opmode-switch-group">
+                                <button type="button" class="cyber-btn" id="pm-ai-plans" data-i18n>查看组合计划</button>
+                                <button type="button" class="cyber-btn" id="pm-ai-monitor" data-i18n>组合监控</button>
                             </div>
                         </div>
                         <div class="workspace-toolbar ai-logs-search" role="search" aria-label="筛选 AI 决策记录">
@@ -1886,11 +1945,29 @@
                         </div><a class="cyber-btn workspace-jump" href="#ai-decision-history">决策记录</a></header>
                         <div class="workspace-toolbar ai-efficiency-controls ai-efficiency-filters" role="group" aria-label="筛选调用效率">
                             <label class="workspace-field">时间窗口 <select class="cyber-input" data-ai-window><option value="6">近 6 小时</option><option value="24" selected>近 24 小时</option><option value="57">近 57 小时</option><option value="168">近 7 天</option></select></label>
-                            <label class="workspace-field">调用链路 <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="main_trading_agent">主交易 Agent</option></select></label>
+                            <label class="workspace-field">调用链路 <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="portfolio" data-i18n>组合决策</option><option value="main_trading_agent">主交易 Agent</option></select></label>
                             <button type="button" class="cyber-btn" data-ai-load>加载效率报告</button>
                         </div>
                         <p role="status" aria-live="polite" data-ai-status data-state="idle">选择时间窗口后加载报告。</p>
                         <div data-ai-result hidden></div>
+                    </section>
+                    <section id="portfolio-audit" class="hud-panel" tabindex="-1">
+                        <div class="audit-workspace-head ql-header">
+                            <div class="ql-title-wrap"><h2 class="ql-title" data-i18n>组合计划与执行记录</h2><span id="portfolio-drive"></span></div>
+                            <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
+                        <div class="ph-tools">
+                            <span id="portfolio-counts"></span>
+                            <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
+                                <option value="all" data-i18n>全部记录</option>
+                                <option value="issue" data-i18n>需关注</option>
+                                <option value="filled" data-i18n>已成交</option>
+                                <option value="pending" data-i18n>挂单中</option>
+                                <option value="scanner" data-i18n>扫描触发</option>
+                                <option value="periodic" data-i18n>周期评估</option>
+                                <option value="review" data-i18n>评估与复核</option>
+                            </select>
+                        </div>
+                        <div id="portfolio-history" aria-live="polite"></div>
                     </section>
                     <section id="ai-dispatch-audit" class="hud-panel" aria-label="统一 LLM 调度与持仓补漏审计" tabindex="-1">
                         <header class="panel-header workspace-heading ai-efficiency-header">
@@ -2002,6 +2079,7 @@
                                     <span class="config-category-heading" aria-hidden="true">核心量化与风控</span>
                                     <button type="button" class="tab-btn active" aria-current="true" data-tab="tab-account-risk">账户与风控底线</button>
                                     <button type="button" class="tab-btn" data-tab="tab-quant-tuning">量化策略调优</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-backtest-advanced" data-i18n>回测与量化研究</button>
                                     <button type="button" class="tab-btn" data-tab="tab-monitoring">监控保护</button>
                                     <button type="button" class="tab-btn" data-tab="tab-dynamic-position">动态仓位</button>
                                 </div>
@@ -2081,6 +2159,7 @@
                                         <div class="cs-checks">
                                             <label class="cs-check"><input id="cs-include-quant" type="checkbox" checked data-readonly-exempt="1" /><span>联动 15m 量化预算（7 项，不改动 V0 策略阈值）</span></label>
                                             <label class="cs-check"><input id="cs-include-account" type="checkbox" checked data-readonly-exempt="1" /><span>联动账户兜底风控线（2 项，内置防误触熔断守卫）</span></label>
+                                            <label class="cs-check"><input id="cs-include-portfolio" type="checkbox" data-readonly-exempt="1" /><span data-i18n>联动 AI 组合预算（10 项固定 USDT 风险与敞口上限）</span></label>
                                         </div>
                                         <div id="cs-banner" class="cs-banner" role="alert" hidden></div>
                                         <div class="cs-table-wrap">
@@ -2098,11 +2177,12 @@
                                         </div>
                                         <div class="cs-footer">
                                             <div class="cs-footer-left">
-                                                <label class="cs-check"><input id="cs-confirm-check" type="checkbox" data-readonly-exempt="1" /><span>我已确认 Binance 划转已到账并核对上方前后差异</span></label>
+                                                <span class="cs-status" id="cs-readonly-note" data-i18n>只读模式仅供预览，不会更改量化预算或账户风控。</span>
+                                                <label class="cs-check"><input id="cs-confirm-check" type="checkbox" disabled /><span>我已确认 Binance 划转已到账并核对上方前后差异</span></label>
                                                 <span id="cs-action-status" class="cs-status" role="status" aria-live="polite">就绪</span>
                                             </div>
                                             <div class="cs-footer-actions">
-                                                <button type="button" id="cs-apply-btn" class="cyber-btn" data-readonly-exempt="1" disabled>一键应用联动参数</button>
+                                                <button type="button" id="cs-apply-btn" class="cyber-btn" disabled>一键应用联动参数</button>
                                             </div>
                                         </div>
                                     </section>
@@ -2133,7 +2213,12 @@
                                     </label>
                                     <!-- 中文注释：系统底线 -->
                                     <h4 class="config-grid-heading">仓位与持仓底线</h4>
-                                    <label class="cfg-item"><span class="stat-label">最大持仓</span>
+                                    <div class="ai-slot-link" data-ai-slot-link hidden>
+                                        <strong data-ai-slot-value></strong>
+                                        <span data-i18n>受全账户上限约束，组合挂单占用名额。设为 0 时禁止 AI 新开仓。</span>
+                                        <button type="button" class="cyber-btn" data-ai-slot-jump data-readonly-exempt="1" data-i18n>设置 AI 持仓上限</button>
+                                    </div>
+                                    <label class="cfg-item"><span class="stat-label"><span data-i18n>全账户最大持仓</span></span>
                                         <input id="cfg-MAX_POSITIONS" type="number" class="cyber-input" min="1" />
                                     </label>
                                     <label class="cfg-item"><span class="stat-label">最大杠杆</span>
@@ -2208,6 +2293,11 @@
                                 <div class="cfg-grid">
                                     <!-- 中文注释：策略调度 -->
                                     <h4 class="config-grid-heading">策略与调度</h4>
+                                    <div class="ai-slot-link" data-ai-slot-link hidden>
+                                        <strong data-ai-slot-value></strong>
+                                        <span data-i18n>受全账户上限约束，组合挂单占用名额。设为 0 时禁止 AI 新开仓。</span>
+                                        <button type="button" class="cyber-btn" data-ai-slot-jump data-readonly-exempt="1" data-i18n>设置 AI 持仓上限</button>
+                                    </div>
                                     <label class="cfg-item cfg-item-inline"><span class="stat-label">启用自动交易循环</span>
                                         <input id="cfg-TRADING_LOOPS_ENABLED" type="checkbox" />
                                     </label>
@@ -2251,10 +2341,44 @@
                                     </div>
                                 </div>
                                 <section class="config-field-section"><h4>决策节奏</h4><div class="cfg-grid"><label class="cfg-item" title="一次决策结束后等待多久再允许下一次决策。默认60秒；保存并生效后用于后续决策，不缩短已经开始的冷却。"><span class="stat-label">决策完成后冷却（秒）</span><input id="cfg-DECISION_MIN_INTERVAL_SECONDS" data-dashboard-setting class="cyber-input" type="number" value="60" step="1" min="1" max="86400"></label></div></section>
+                                <details id="portfolio-panel" class="trading-audit">
+                                    <summary class="cfg-mini-title" data-i18n>AI 投资组合决策</summary>
+                                    <p class="cfg-group-note" data-i18n>适用于 AI 交易循环。影子模式会调用模型并记录计划，不提交订单。独立风控和量化引擎继续运行。</p>
+                                    <p class="cfg-group-note" data-i18n>组合执行需要统一调度和交易授权。正式盘会提交真实订单。</p>
+                                    <p class="cfg-group-note" data-i18n>混合模式保留周期评估，扫描命中时可提前复核整个组合。仅事件模式跳过周期选仓。事件需要统一调度，不走扫描器下单通道。</p>
+                                    <p class="cfg-group-note" data-i18n>事件模式和混合模式需要开启扫描页的过滤管线。沿用扫描器评级和 LLM 准入条件。信号有效 90 秒，事件冷却 5 分钟，与周期决策共享最小调用间隔。</p>
+                                    <p class="cfg-group-note" data-i18n>组合挂单需同时开启 LLM 被动限价挂单。GTX 最长 15 分钟，部分成交后撤销余量。改价先撤单，下一轮重新评估。</p>
+                                    <div class="cfg-grid" id="portfolio-fields">
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>组合开仓方式</span></span>
+                                            <select id="portfolio-resting" class="cyber-input" disabled>
+                                                <option value="false" data-i18n>仅即时限价 IOC</option>
+                                                <option value="true" data-i18n>AI 选择 IOC 或被动挂单 GTX</option>
+                                            </select>
+                                        </label>
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>组合触发方式</span></span>
+                                            <select id="portfolio-trigger" class="cyber-input" disabled>
+                                                <option value="periodic" data-i18n>仅周期</option>
+                                                <option value="event" data-i18n>仅扫描事件</option>
+                                                <option value="hybrid" data-i18n>混合驱动</option>
+                                            </select>
+                                        </label>
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>组合决策路径</span></span>
+                                            <select id="portfolio-mode" class="cyber-input" disabled>
+                                                <option value="legacy" data-i18n>原有 AI 策略</option>
+                                                <option value="shadow" data-i18n>组合影子评估</option>
+                                                <option value="execute" data-i18n disabled>组合执行</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <button id="portfolio-load" type="button" class="cyber-btn" data-i18n>读取组合设置</button>
+                                    <button id="portfolio-save" type="button" class="cyber-btn" data-i18n disabled>保存组合设置</button>
+                                    <span id="portfolio-feedback" role="status"></span>
+                                </details>
                                 <details id="decision-dispatch-panel" class="trading-audit">
                                     <summary class="cfg-mini-title">统一 LLM 调度与持仓补漏参数</summary>
                                     <p id="decision-dispatch-inactive-note" class="audit-inactive-note" hidden>当前「启用自动交易循环」处于关闭状态，统一 LLM 调度与持仓补漏暂不运行（15m 量化与 4H 中长线引擎继续独立运行）。</p>
                                     <p class="cfg-group-note">扫描桥接、预警和周期决策统一排队；量化仓与短线仓补漏仅记建议，不干预代码级硬止损。修改需单独保存。</p>
+                                    <p class="cfg-group-note" data-i18n>组合 AI 自行复核持仓，仅使用统一调度开关和最小调用间隔。补漏间隔与补漏执行开关适用于原有决策路径。</p>
                                     <form id="decision-dispatch-form">
                                         <div class="cfg-grid">
                                             <label class="cfg-item">统一调度<select id="decision-dispatch-enabled" class="cyber-input"><option value="false">关闭（沿用原流程）</option><option value="true">启用</option></select></label>
@@ -3414,7 +3538,7 @@
 <div class="panel-header" style="margin-top: 10px;">
                                     <div class="panel-title">反追价 / 异动保护</div>
                                 </div>
-                                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:10px; margin-bottom: 20px;">
+                                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap:10px; margin-bottom: 20px;">
                                     <label class="cfg-item"><span class="stat-label">价格突刺(%)</span>
                                         <input id="price-spike-percent" type="number" class="cyber-input" step="0.1" value="1" />
                                     </label>
@@ -3443,7 +3567,7 @@
                                 <div class="panel-header" style="margin-top: 20px;">
                                     <div class="panel-title">聚合器评分与冲突策略</div>
                                 </div>
-                                <div id="scanner-aggregator-container" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom: 20px;">
+                                <div id="scanner-aggregator-container" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap:10px; margin-bottom: 20px;">
                                     <!-- 中文注释：冲突惩罚与依赖策略 -->
                                     <label class="cfg-item"><span class="stat-label">Error冲突惩罚(乘数)</span>
                                         <input id="agg-conflictPenalty" type="number" class="cyber-input" step="0.01" min="0" max="1" />
@@ -3569,7 +3693,7 @@
 <div class="panel-header" style="margin-top: 20px;">
                                     <div class="panel-title">信号历史清理</div>
                                 </div>
-                                <div id="scanner-cleanup-container" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom: 10px;">
+                                <div id="scanner-cleanup-container" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap:10px; margin-bottom: 10px;">
                                     <label class="cfg-item cfg-item-inline"><span class="stat-label">清空全部</span>
                                         <input id="sig-clean-all" type="checkbox" />
                                     </label>
@@ -4147,19 +4271,27 @@
                                     <button type="button" class="cyber-btn config-save-action" id="dp-save-apply" data-dynamic-position-save="tab-dynamic-position">保存并生效</button>
                                 </div>
                             </div>
+                            <div id="tab-backtest-advanced" class="tab-pane">
+                                <p class="cfg-group-note" data-i18n>回测验证、模拟成本、AI 预算与量化研究分别保存。研究流水线只生成研究记录和影子版本。</p>
+                            </div>
                             <div id="tab-intelligent-backtest" class="tab-pane">
+                                <div class="lab-switch">
+                                    <button class="cyber-btn" id="lab-quant" type="button" aria-pressed="true" data-i18n>量化策略</button>
+                                    <button class="cyber-btn" id="lab-scan" type="button" aria-pressed="false" data-i18n>扫描器回测</button>
+                                </div>
                                 <div id="quant-lab-root" class="quant-lab-root"></div>
+                                <div id="scanner-lab" hidden></div>
                             </div>
                             <!-- 新：符号过滤配置（从市场扫描器中拆分） -->
 
                             <!-- 新：过滤器配置（从市场扫描器中拆分） -->
                             <div id="tab-filter-config" class="tab-pane">
-                                <div class="panel-header" style="margin-top: 20px;">
+                                <div class="panel-header">
                                     <div class="panel-title">过滤器配置</div>
                                 </div>
                                 <!-- 中文注释：批量预设快捷选择栏，支持5套参数配置，一键预览与应用 -->
                                 <div id="filter-preset-bar" class="preset-bar" style="margin:8px 0 12px 0;">
-                                    <label class="cfg-item" style="min-width:260px;">
+                                    <label class="cfg-item" style="min-width:min(100%, 260px);">
                                         <span class="stat-label">批量预设</span>
                                         <select id="filter-preset-select" class="cyber-input">
                                             <option value="anti_chop" selected>震荡防守型（推荐测试）</option>
@@ -4349,17 +4481,18 @@
                         </table>
                     </div>
                     <div class="panel-header" style="margin-top:10px;"><div class="panel-title">策略表现</div></div>
+                    <div class="text-dim" data-i18n>仅统计可核对的完整平仓，按开仓决策归因。影子复核不计入，暂无完整样本时显示 —。</div>
                     <div style="overflow-x:auto; margin-bottom:10px;">
                         <table class="cyber-table">
-                            <thead><tr><th>策略</th><th>决策数</th><th>胜率</th><th>账户变化</th><th>单次均值</th><th>追涨风险</th><th>工具错误</th><th>模型</th></tr></thead>
+                            <thead><tr><th>策略</th><th data-i18n>决策数 / 已平仓</th><th>胜率</th><th data-i18n>已平仓净盈亏</th><th data-i18n>每仓均值</th><th>追涨风险</th><th>工具错误</th><th>模型</th></tr></thead>
                             <tbody id="report-strategy-body"><tr><td colspan="8" style="text-align:center;">等待生成</td></tr></tbody>
                         </table>
                     </div>
                     <div class="panel-header" style="margin-top:10px;"><div class="panel-title">模型表现</div></div>
-                    <div class="text-dim" id="report-model-summary" style="font-size:0.78rem; margin-bottom:8px;">等待生成</div>
+
                     <div style="overflow-x:auto;">
                         <table class="cyber-table">
-                            <thead><tr><th>模型</th><th>决策数</th><th>胜率</th><th>账户变化</th><th>单次均值</th><th>后续N线</th><th>Token</th><th>追涨风险</th><th>工具错误</th><th>策略</th></tr></thead>
+                            <thead><tr><th>模型</th><th data-i18n>决策数 / 已平仓</th><th>胜率</th><th data-i18n>已平仓净盈亏</th><th data-i18n>每仓均值</th><th>后续N线</th><th>Token</th><th>追涨风险</th><th>工具错误</th><th>策略</th></tr></thead>
                             <tbody id="report-model-body"><tr><td colspan="10" style="text-align:center;">等待生成</td></tr></tbody>
                         </table>
                     </div>
@@ -4400,8 +4533,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261213-i18n"></script>
-    <script src="/locales/modules-en-US.js?v=20261213-audit"></script>
+    <script src="/locales/en-US.js?v=20261214-labapply1"></script>
+    <script src="/locales/modules-en-US.js?v=20261214-mobile1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -4612,7 +4745,7 @@
                 <h3>手工下单</h3>
                 <!-- 中文注释：基本信息展示区（时间、价格、费率等，由前端填充） -->
                 <div id="manual-order-info" class="mono" style="font-size:0.85rem; margin-bottom:10px;">
-                    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:8px;">
+                    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap:8px;">
                         <div>交易对：<span id="mo-symbol">-</span></div>
                         <div>时间：<span id="mo-time">-</span></div>
                         <div>最新价：<span id="mo-last">-</span></div>
@@ -4789,60 +4922,31 @@
         </div>
     </div>
 
-    <!-- BACKTEST APPLY PREVIEW MODAL -->
-    <div class="modal" id="backtest-apply-preview-modal">
-        <div class="modal-content backtest-apply-preview-modal">
-            <div class="modal-inner">
-                <h3 id="backtest-apply-preview-title">应用预览</h3>
-                <div class="text-dim" id="backtest-apply-preview-meta" style="font-size:0.8rem; margin-bottom:10px;"></div>
-                <div id="backtest-apply-preview-content" class="custom-scroll backtest-apply-preview-content"></div>
-                <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:15px;">
-                    <button class="cyber-btn" id="backtest-apply-preview-cancel" style="border-color:#555; color:#888;">取消</button>
-                    <button class="cyber-btn" id="backtest-apply-preview-force" style="border-color:var(--neon-red); color:var(--neon-red); display:none;">强制应用</button>
-                    <button class="cyber-btn" id="backtest-apply-preview-confirm">确认应用</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- BACKTEST FORCE APPLY CONFIRM MODAL -->
-    <div class="modal" id="backtest-force-confirm-modal">
-        <div class="modal-content" style="max-width: 520px;">
-            <div class="modal-inner">
-                <h3>强制应用确认</h3>
-                <div class="text-dim" id="backtest-force-confirm-message" style="font-size:0.82rem; line-height:1.7; margin-bottom:12px;"></div>
-                <input id="backtest-force-confirm-input" type="text" class="cyber-input" autocomplete="off" placeholder="输入确认短语：强制应用" style="margin-bottom:10px;" />
-                <div class="text-red" id="backtest-force-confirm-error" style="display:none; font-size:0.78rem; margin-bottom:12px;">输入内容不匹配，请重新确认。</div>
-                <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:15px;">
-                    <button class="cyber-btn" id="backtest-force-confirm-cancel" style="border-color:#555; color:#888;">取消</button>
-                    <button class="cyber-btn" id="backtest-force-confirm-ok" style="border-color:var(--neon-red); color:var(--neon-red);">强制应用</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261213-modules"></script>
+    <script src="/js/shared/ui-core.js?v=20261214-replay1"></script>
     <script src="/js/operational-review.js?v=20261208-ui-optimization"></script>
-    <script src="/js/tabs.js?v=20261213-modules"></script>
+    <script src="/js/tabs.js?v=20261214-replay1"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
-    <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
-    <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
-    <script src="/js/config-help.js?v=20261214-protected-halt"></script>
-    <script src="/js/main.js?v=20261213-audit"></script>
+    <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
+    <script src="/js/portfolio.js?v=20261214-gtx1"></script>
+    <script src="/js/portfolio-monitor.js?v=20261214-gtx1"></script>
+    <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
+    <script src="/js/config-help.js?v=20261214-integrated"></script>
+    <script src="/js/main.js?v=20261214-replay1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
-    <script src="/js/account-halt-recovery.js?v=20261214-protected-halt"></script>
+    <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
     <script src="/js/forward-outcome-report.js?v=20261213-modules"></script>
-    <script src="/js/ai-efficiency-report.js?v=20261213-modules"></script>
+    <script src="/js/ai-efficiency-report.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>
     <script src="/js/quant-lab-backtest.js?v=20261213-modules"></script>
-    <script src="/js/capital-scaling.js?v=20261213-account-risk-split"></script>
+    <script src="/js/scanner-lab.js?v=20261214-labapply1"></script>
+    <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
 </body>
 </html>

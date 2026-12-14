@@ -343,8 +343,6 @@
             'close-confirm-modal': '#close-confirm-cancel',
             'filter-config-modal': '#filter-config-cancel',
             'preset-preview-modal': '#preset-preview-cancel',
-            'backtest-apply-preview-modal': '#backtest-apply-preview-cancel',
-            'backtest-force-confirm-modal': '#backtest-force-confirm-cancel'
         };
 
         const focusReturnStack = new Map();
@@ -554,7 +552,7 @@
                     const quantBtn = document.querySelector(`#quant-workspace .quant-view-button[data-quant-view="${subTab}"]`);
                     quantBtn?.click();
                 } else if (tab === 'tab-intelligent-backtest') {
-                    const btBtn = document.querySelector(`#tab-intelligent-backtest [data-bt-tab="${subTab}"]`);
+                    const btBtn = document.getElementById(subTab === 'scanner' ? 'lab-scan' : 'lab-quant');
                     btBtn?.click();
                 }
             }
@@ -584,11 +582,6 @@
                     if (scanSym) {
                         scanSym.value = cleanSym;
                         scanSym.dispatchEvent(new Event('input', { bubbles: true }));
-                    }
-                } else if (tab === 'tab-intelligent-backtest') {
-                    const btSym = document.getElementById('bt-symbols') || document.getElementById('backtest-symbols');
-                    if (btSym && !btSym.value.toUpperCase().includes(cleanSym)) {
-                        btSym.focus();
                     }
                 }
             }

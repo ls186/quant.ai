@@ -1,0 +1,264 @@
+import type { Client } from "@libsql/client";
+import { signalBatch, freshSignals, type SignalBatch } from "../scanner/portfolioSignals";
+import { completePortfolio } from "./completion";
+import {
+	dispatchExecutionGuard,
+	recordDispatchModelCall,
+	dispatchContext,
+	type DispatchOutcome,
+} from "../services/decisionDispatch";
+import { createExchangeClient } from "../services/exchangeClient";
+import { evaluateCurrentEventRisk } from "../services/eventRiskOverlay";
+import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
+import { quantEnvironment } from "../quant/environment";
+import { capturePortfolio } from "./capture";
+import type { PortfolioSnapshot } from "./snapshot";
+import { baseline, portfolioPrompt, adjudicate, type Verdict } from "./planner";
+import { configuration, claimCycle, recordPlan } from "./store";
+import { createLogger } from "../utils/loggerUtils";
+
+const logger = createLogger({ name: "ai-portfolio", level: "info" });
+
+type ModelResult = {
+	text: string;
+	model: string;
+	usage: unknown;
+	finishReason?: string;
+};
+export async function evaluatePortfolio(
+	db: Client,
+	s: PortfolioSnapshot,
+	deps: {
+		complete: (prompt: string) => Promise<ModelResult>;
+		assertCurrent: () => Promise<void>;
+		now: () => number;
+		execute?: (s: PortfolioSnapshot, v: Verdict) => Promise<DispatchOutcome>;
+	},
+): Promise<DispatchOutcome> {
+	if (s.policy.mode === "legacy") throw Error("legacy_request");
+	const rules = baseline(s);
+	if (!(await claimCycle(db, s, rules)))
+		return {
+			started: false,
+			completed: false,
+			reasonCode: "duplicate_cycle",
+			message: "组合周期已领取",
+		};
+	let started = false,
+		reason = "portfolio_expired";
+	let result: ModelResult | undefined;
+	try {
+		await deps.assertCurrent();
+		adjudicate(s, rules, deps.now());
+		if (
+			s.policy.mode === "execute" &&
+			!s.holdings.length &&
+			!s.orders.some(o => o.status === "resting") &&
+			!s.candidates.length &&
+			!s.blocks.length
+		) {
+			await db.execute({
+				sql: "UPDATE ai_portfolio_cycles SET status='reviewed',reason='no_eligible_entry',updated=? WHERE id=? AND status='planning'",
+				args: [deps.now(), s.snapshotId],
+			});
+			return {
+				started: false,
+				completed: true,
+				reasonCode: "no_eligible_entry",
+				message: "组合裁决已处理",
+			};
+		}
+		reason = "portfolio_provider_failed";
+		started = true;
+		result = await deps.complete(portfolioPrompt(s));
+		if (result.finishReason !== undefined && result.finishReason !== "stop") {
+			reason =
+				result.finishReason === "length"
+					? "portfolio_output_truncated"
+					: "portfolio_incomplete";
+			throw Error(reason);
+		}
+		if (!result.text.trim()) {
+			reason = "portfolio_empty_response";
+			throw Error(reason);
+		}
+		reason = "portfolio_changed";
+		await deps.assertCurrent();
+		reason = "portfolio_invalid_plan";
+		let verdict: Verdict;
+		let parsedProposal: unknown;
+		try {
+			parsedProposal = JSON.parse(result.text);
+			verdict = adjudicate(s, parsedProposal, deps.now());
+		} catch (error) {
+			if (
+				error instanceof Error &&
+				/^(?:entry_[a-z_]+|review_scope|order_scope|candidate_scope|exit_evidence|invalid_wait|invalid_review_rule|selection_conflict|stale_plan|unbound_evidence)$/.test(
+					error.message,
+				)
+			)
+				reason = "portfolio_" + error.message;
+			const diag =
+				parsedProposal && typeof parsedProposal === "object" && !Array.isArray(parsedProposal)
+					? {
+							snapshotMatch: (parsedProposal as Record<string, unknown>).snapshotId === s.snapshotId,
+							evidenceIds: Array.isArray((parsedProposal as Record<string, unknown>).evidenceIds)
+								? ((parsedProposal as Record<string, unknown>).evidenceIds as unknown[]).slice(0, 12)
+								: null,
+							preferred: (parsedProposal as Record<string, unknown>).preferred ?? null,
+							stance: (parsedProposal as Record<string, unknown>).stance ?? null,
+						}
+					: { parseOk: parsedProposal !== undefined };
+			logger.warn("组合计划校验未通过", {
+				cycleId: s.snapshotId,
+				reason,
+				model: result.model,
+				error: error instanceof Error ? error.message : String(error),
+				diag,
+			});
+			throw error;
+		}
+		reason = "portfolio_audit_failed";
+		await recordPlan(db, s, verdict, result.model, result.usage, deps.now());
+		if (s.policy.mode === "shadow")
+			return {
+				started,
+				completed: true,
+				reasonCode: "portfolio_shadow",
+				message: "组合影子计划已记录",
+			};
+		reason = "portfolio_execution_unavailable";
+		if (!deps.execute) throw Error(reason);
+		return await deps.execute(s, verdict);
+	} catch {
+		await db.execute({
+			sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'rejected' END,reason=?,model=?,usage=?,updated=? WHERE id=? AND status IN ('planning','validated','reviewing')",
+			args: [
+				reason,
+				result?.model ?? null,
+				JSON.stringify(result?.usage ?? null),
+				deps.now(),
+				s.snapshotId,
+			],
+		});
+		return {
+			started,
+			completed: false,
+			reasonCode: reason,
+			message: "组合评估未通过，已记录原因",
+		};
+	}
+}
+export async function runPortfolio(
+	db: Client,
+	options: {
+		epoch: string;
+		cycle: string;
+		review?: string;
+		focusSymbols?: string[];
+		signalBatch?: SignalBatch;
+		reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
+	},
+): Promise<DispatchOutcome> {
+	const { policy, epoch } = await configuration(db);
+	const environment = quantEnvironment().id;
+	const readOnly = !!options.review;
+	const batch = options.signalBatch && signalBatch.parse(options.signalBatch);
+	if (batch) {
+		const job = dispatchContext.getStore()?.job;
+		if (readOnly || !["event","hybrid"].includes(policy.trigger ?? "") ||
+			job?.sources.length !== 1 || job.sources[0] !== "scanner" || job.symbol !== "ALL" ||
+			options.cycle !== "event-" + batch.closedAt || !freshSignals(batch, Date.now()))
+			throw Error("invalid_portfolio_event");
+	} else if (!readOnly && policy.trigger === "event") {
+		throw Error("periodic_disabled");
+	}
+	if (policy.mode === "execute" && !readOnly && !dispatchContext.getStore())
+		return {
+			started: false,
+			completed: false,
+			reasonCode: "dispatch_required",
+			message: "组合执行需要统一调度",
+		};
+	const assertCurrent = async () => {
+		if (batch && !(await (await import("../scanner/portfolioBridge")).signalPipelineEnabled()))
+			throw Error("portfolio_changed");
+		const active = await configuration(db);
+		const mode = (
+			await db.execute(
+				"SELECT value FROM system_config WHERE key='operation_mode'",
+			)
+		).rows[0]?.value;
+		if (
+			(batch && !freshSignals(batch,Date.now())) ||
+			mode !== "trading_loop" ||
+			epoch !== options.epoch ||
+			epoch !== active.epoch ||
+			environment !== quantEnvironment().id ||
+			!(await isTradingLoopsEnabled()) ||
+			policy.mode === "legacy" ||
+			(policy.mode === "execute" && !readOnly && !dispatchContext.getStore()) ||
+			(await dispatchExecutionGuard(db))
+		)
+			throw Error("portfolio_changed");
+	};
+	await assertCurrent();
+	const { getPortfolioSymbols } = await import("../scheduler/tradingLoop");
+	const { getLatestLiveAccountRisk } = await import(
+		"../scheduler/riskCoordinator"
+	);
+	const allowed = readOnly ? (options.focusSymbols ?? []) : await getPortfolioSymbols();
+	if (batch?.signals.some(item=>!allowed.includes(item.symbol))) throw Error("portfolio_scope");
+	const reviewCanExecute = readOnly && policy.mode === "execute" && Boolean(dispatchContext.getStore());
+	const s = await capturePortfolio({
+		db,
+		client: createExchangeClient(),
+		policy:
+			(readOnly && !reviewCanExecute) || batch?.signals.every((e) => e.readOnly)
+				? { ...policy, mode: "shadow" }
+				: policy,
+		epoch,
+		cycle: options.cycle,
+		allowed,
+		signalBatch: batch,
+		reviewSignals: readOnly ? options.reviewSignals : undefined,
+		risk: getLatestLiveAccountRisk,
+		marketGate: true,
+		eventRisk: async () => {
+			const r = await evaluateCurrentEventRisk("open", { client: db });
+			return {
+				blocked: readOnly || r?.action === "block",
+				reasons: [
+					...(r?.reasons ?? []),
+					...(readOnly ? ["review_only", options.review!] : []),
+				],
+			};
+		},
+	});
+	return evaluatePortfolio(db, s, {
+		assertCurrent,
+		now: Date.now,
+		execute: async (snapshot, plan) => {
+			const { executePortfolio } = await import("./executor");
+			return executePortfolio(
+				db,
+				createExchangeClient(),
+				snapshot,
+				plan,
+				assertCurrent,
+				getLatestLiveAccountRisk,
+			);
+		},
+		complete: async (prompt) => {
+			const startedAt = Date.now();
+			const response = await completePortfolio(prompt, s.expiresAt);
+			await recordDispatchModelCall(db, {
+				model: response.model, startedAt, durationMs: response.usage.latencyMs,
+				finishReason: response.finishReason, usage: response.usage,
+				textChars: response.text.length, maxOutputTokens: response.usage.maxOutputTokens,
+				timeoutMs: Math.min(60000, s.expiresAt - startedAt),
+			});
+			return response;
+		},
+	});
+}

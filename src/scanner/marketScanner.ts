@@ -1,3 +1,4 @@
+import { rollingCapture } from "../backtesting/scannerLab/archive";
 import { evaluateLiquidityEvidence } from "./utils/liquidityEvidence";
 import { refreshSymbolSideCooldownPolicy, symbolSideCooldownPolicy } from './utils/symbolSideCooldown';
 import { liveSignalCooldown, cooldownCandidate } from './utils/durableSignalCooldown';
@@ -210,6 +211,12 @@ export interface MarketScannerConfig extends DiscoveryConfig {
 export class MarketScanner {
 	private config: MarketScannerConfig;
 	private isRunning: boolean = false;
+	private portfolioSource = false;
+
+	/** In portfolio mode the independent quant scheduler retains ownership. */
+	ownsQuantScan() {
+		return this.isRunning && !this.portfolioSource;
+	}
 	private scannerProcessRunning = false;
 	private pendingScannerProcess: any[] | null = null;
 	private scannerProcessMergedCount = 0;
@@ -562,7 +569,7 @@ export class MarketScanner {
 				// 多策略只替代超短线通道，异常也不能中断原有中长周期扫描。
 				// 等待量化任务结束再继续，避免其他扫描阶段失败后释放锁却遗留量化任务。
 				const quantStarted = Date.now();
-				const multiQuantActive = await runMultiQuant(marketData, {
+				const multiQuantActive = this.portfolioSource || await runMultiQuant(marketData, {
 					isCurrent: () => this.isRunning && this.lifecycleGeneration === quantGeneration,
 					marketReadBudgetMs: processTimeoutMs,
 				}).catch(error => {
@@ -593,6 +600,9 @@ export class MarketScanner {
 					persistedConfigHash = await readScannerReplayPersistence();
 					if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 					replay = beginScannerReplayCapture(process.env.SCANNER_REPLAY_CAPTURE_FILE, marketData, readReplayConfiguration, readScannerReplayPersistence);
+                } else if (marketData.length) {
+                    const archive = rollingCapture(quantEnvironment().id);
+                    if (archive) replay = beginScannerReplayCapture(archive.path, marketData, readReplayConfiguration, undefined, archive.save);
 				}
 				const filterDeadline = new AbortController();
 				const filterBatch = () => this.filterPipeline.process(marketData, filterDeadline.signal);
@@ -1387,7 +1397,7 @@ export class MarketScanner {
 	/**
 	 * 启动扫描器
 	 */
-	async start(): Promise<void> {
+	async start(portfolioSource = false): Promise<void> {
 		const startGeneration = this.lifecycleGeneration;
 		await this.configReadyPromise;
     if (symbolSideCooldownPolicy.mode === "unified") {
@@ -1417,6 +1427,7 @@ export class MarketScanner {
 		}
 
 		this.signalDeduplicator.start();
+		this.portfolioSource = portfolioSource;
 		this.isRunning = true;
 		this.stats.startTime = Date.now();
 
@@ -1514,10 +1525,12 @@ export class MarketScanner {
 		this.lifecycleGeneration += 1;
 		this.dataAcquisitionGeneration += 1;
 		if (!this.isRunning) {
+			this.portfolioSource = false;
 			return;
 		}
 
 		this.isRunning = false;
+		this.portfolioSource = false;
 
 		logger.info("停止 Market Scanner...");
 
@@ -1604,6 +1617,7 @@ export class MarketScanner {
 			marketDataSource: scannerMarketSource(),
 			executionEnvironment: process.env[`${this.config.exchange.toUpperCase()}_USE_TESTNET`] === "true" ? "testnet" : "mainnet",
 			isRunning: this.isRunning,
+			portfolioSource: this.isRunning && this.portfolioSource,
 			runtime,
 			runtimeFormatted: this.formatRuntime(runtime),
 			signals: this.stats,
@@ -1667,6 +1681,15 @@ export class MarketScanner {
 	/**
 	 * 获取过滤器注册表（用于外部配置）
 	 */
+    hasTemporaryGradeLimit() { return this.burstMinGradeActive; }
+
+    async replaySettings() {
+        await this.configReadyPromise;
+        const stats=this.signalAggregator.getStats();
+        return structuredClone({filters:this.filterRegistry.getAllConfigs(),pipeline:this.filterPipeline.getStats().config,
+            dedup:this.getDeduplicatorConfig(),aggregator:stats.config,background:stats.maAlignmentBackgroundOnly});
+    }
+
 	getFilterRegistry(): FilterRegistry {
 		return this.filterRegistry;
 	}

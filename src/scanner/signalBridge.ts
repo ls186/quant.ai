@@ -1,3 +1,5 @@
+import { reviewEligible, applyForwardGradePolicy, isForwardPassForReview, isGradeBReviewRoute, canEnterPositionCycleLlmReview, asRecord, gradeOrder, gradeMeets, getForwardExecutionPolicy, getForwardBlockReason, passesLlmHighValueGate } from "./reviewGate";
+import {scannerEvidence, skipped, type PortfolioSink} from "./portfolioSignals";
 import {captureNewsShadowEvidence, recordRuntimeNewsShadowAssessment} from "../services/newsInsightService";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
 import type { FrozenScannerBridgeInput } from "./research/executionChainTape";
@@ -138,9 +140,8 @@ type DecisionForwardResult = {
 	outcome?: TradingDecisionOutcome;
 };
 
-const gradeOrder: Record<Grade, number> = { S: 4, A: 3, B: 2, C: 1 };
 
-type BridgeSignal = {
+export type BridgeSignal = {
 	signalId?: string;
 	sourceSignalHash?: string;
 	grade: string;
@@ -194,12 +195,12 @@ function buildExecutablePaperMetadata(
 }
 
 let installed = false;
+let portfolioSink: PortfolioSink | undefined;
 let signalListener: ((signal: Signal) => void) | null = null;
 let highQualityListener: ((signal: Signal) => void) | null = null;
 let scalpQuantListener: ((signal: Signal) => void) | null = null;
 let configListener: (() => void) | null = null;
 
-let bridgeMinGrade: Grade = "A";
 let llmMaxPerMinute = 10;
 const llmMinuteWindow = { start: Date.now(), count: 0 };
 const positionCycleLlmHourWindow = { start: Date.now(), count: 0 };
@@ -629,7 +630,7 @@ type CandleTriggerReservation = {
 	slot: number;
 };
 
-type ForwardExecutionPolicy = {
+export type ForwardExecutionPolicy = {
 	decision: string;
 	originalDecision: string;
 	executionPolicy: "normal" | "degrade" | "block";
@@ -956,6 +957,7 @@ export async function getScannerSignalAttribution(
 export function getScannerSignalBridgeStatus() {
 	return {
 		installed,
+		portfolio: !!portfolioSink,
 		signalListener:
 			!!signalListener &&
 			scannerEventBus.hasListener("scanner:signal", signalListener),
@@ -1009,11 +1011,6 @@ function tfToMs(tf?: string): number {
 	return tf ? (map[tf] ?? 300_000) : 300_000;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === "object"
-		? (value as Record<string, unknown>)
-		: undefined;
-}
 
 function readString(
 	record: Record<string, unknown> | undefined,
@@ -1717,106 +1714,6 @@ function createScalpQuantOpenOutcomeReporter(
 	};
 }
 
-function getForwardExecutionPolicy(
-	signal: BridgeSignal,
-): ForwardExecutionPolicy {
-	const forward = signal.forwardEvaluation || {};
-	const decision = String(forward.decision || "").toLowerCase();
-	const originalDecision = String(
-		forward.originalDecision || decision || "",
-	).toLowerCase();
-	const rawPolicy = String(forward.executionPolicy || "").toLowerCase();
-	const executionPolicy =
-		rawPolicy === "block" || decision === "block"
-			? "block"
-			: rawPolicy === "degrade" ||
-					originalDecision === "wait" ||
-					decision === "wait"
-				? "degrade"
-				: "normal";
-	const reasonCodes = Array.isArray(forward.reasonCodes)
-		? forward.reasonCodes.map((item) => String(item)).filter(Boolean)
-		: [];
-	const riskFamilies = Array.isArray(forward.riskFamilies)
-		? forward.riskFamilies.map((item) => String(item)).filter(Boolean)
-		: [];
-	return {
-		decision,
-		originalDecision,
-		executionPolicy,
-		isBlock: executionPolicy === "block",
-		isDegrade: executionPolicy === "degrade",
-		reasonCodes,
-		riskFamilies,
-	};
-}
-
-function degradeGradeOnce(grade: string): string {
-	if (grade === "S") return "A";
-	if (grade === "A") return "B";
-	if (grade === "B") return "C";
-	return grade;
-}
-
-function applyForwardGradePolicy(
-	grade: string,
-	bridgeSignal: BridgeSignal,
-): { effectiveGrade: string; policy: ForwardExecutionPolicy } {
-	const policy = getForwardExecutionPolicy(bridgeSignal);
-	const riskMetadata = asRecord(bridgeSignal.metadata?._riskFamilies) || {};
-	const alreadyAdjusted = Array.isArray(riskMetadata.confidenceAdjusted)
-		? riskMetadata.confidenceAdjusted.map((item) => String(item))
-		: [];
-	const overlapsAdjustedFamily = policy.riskFamilies.some((family) =>
-		alreadyAdjusted.includes(family),
-	);
-	const effectiveGrade =
-		policy.isDegrade && !overlapsAdjustedFamily
-			? degradeGradeOnce(grade)
-			: grade;
-	if (effectiveGrade !== bridgeSignal.grade)
-		bridgeSignal.grade = effectiveGrade;
-	return { effectiveGrade, policy };
-}
-
-function getForwardBlockReason(signal: BridgeSignal): string | undefined {
-	const policy = getForwardExecutionPolicy(signal);
-	const forward = signal.forwardEvaluation || {};
-	if (!policy.isBlock) return undefined;
-	const reasons = Array.isArray(forward.reasons)
-		? forward.reasons.map((item) => String(item)).filter(Boolean)
-		: [];
-	const detail =
-		reasons.length > 0 ? `；原因：${reasons.slice(0, 4).join("；")}` : "";
-	return `${signal.forwardSummary || "前瞻评估为 block"}，禁止进入执行链${detail}`;
-}
-
-function gradeMeets(grade: string, minGrade: Grade): boolean {
-	return (gradeOrder[grade as Grade] || 0) >= gradeOrder[minGrade];
-}
-
-function isForwardPassForReview(signal: BridgeSignal): boolean {
-	const forward = signal.forwardEvaluation || {};
-	const policy = getForwardExecutionPolicy(signal);
-	const decision = String(forward.decision || "").toLowerCase();
-	return decision === "pass" && !policy.isBlock && !policy.isDegrade;
-}
-
-function isOriginalSToEffectiveAReviewPath(
-	originalGrade: string,
-	effectiveGrade: string,
-	signal: BridgeSignal,
-): boolean {
-	return (
-		originalGrade === "S" &&
-		effectiveGrade === "A" &&
-		isForwardPassForReview(signal)
-	);
-}
-
-function isGradeBReviewRoute(originalGrade: string, metadata: BridgeSignal["metadata"]): boolean {
-	return originalGrade === "B" && metadata?.gateCalibrationGradeMode === "b" && metadata?.gateCalibrationBRoute === "llm";
-}
 
 function canEnterLlmReview(
 	originalGrade: string,
@@ -1825,47 +1722,8 @@ function canEnterLlmReview(
 	signal: BridgeSignal,
 	positionCycleTargetProfile: PositionCycleTargetProfile | null = null,
 ): boolean {
-	if (isGradeBReviewRoute(originalGrade, signal.metadata)) {
-		if (effectiveGrade !== "B") return false;
-		return positionCycleTargetProfile
-			? canEnterPositionCycleLlmReview(effectiveGrade, cfg, signal, positionCycleTargetProfile)
-			: gradeMeets(effectiveGrade, cfg.llmTriggerMinGrade);
-	}
-	if (
-		canEnterPositionCycleLlmReview(
-			effectiveGrade,
-			cfg,
-			signal,
-			positionCycleTargetProfile,
-		)
-	) {
-		return true;
-	}
-	if (gradeMeets(effectiveGrade, cfg.llmTriggerMinGrade)) return true;
-	if (canEnterShortCycleFallbackReview(effectiveGrade, cfg, signal))
-		return true;
-	return isOriginalSToEffectiveAReviewPath(
-		originalGrade,
-		effectiveGrade,
-		signal,
-	);
-}
-
-function canEnterPositionCycleLlmReview(
-	effectiveGrade: string,
-	cfg: Awaited<ReturnType<typeof loadScannerConfig>>,
-	signal: BridgeSignal,
-	positionCycleTargetProfile: PositionCycleTargetProfile | null,
-): boolean {
-	if (!positionCycleTargetProfile) return false;
-	const minGrade = cfg.positionCycleLlmMinGrade || "A";
-	const minScore = Number(cfg.positionCycleLlmMinScore ?? 86);
-	const score = Number(signal.score || 0);
-	return (
-		gradeMeets(effectiveGrade, minGrade) &&
-		Number.isFinite(score) &&
-		score >= (Number.isFinite(minScore) ? minScore : 86)
-	);
+    return reviewEligible(originalGrade, effectiveGrade, cfg, signal, positionCycleTargetProfile,
+        () => canEnterShortCycleFallbackReview(effectiveGrade, cfg, signal));
 }
 
 function canEnterShortCycleFallbackReview(
@@ -1956,85 +1814,6 @@ function parseLlmJson(text: string): any {
 	throw new Error("未找到可解析的 JSON 内容");
 }
 
-async function passesLlmHighValueGate(
-	signal: BridgeSignal,
-	cfg: Awaited<ReturnType<typeof loadScannerConfig>>,
-	targetProfile: PositionCycleTargetProfile | null,
-	enableRrReview?: boolean,
-): Promise<{ ok: boolean; reason: string; retestFloor?: number; readOnly?: boolean }> {
-	if (!cfg.llmReviewHighValueOnly)
-		return { ok: true, reason: "未启用高价值审查门槛" };
-	const forward = signal.forwardEvaluation || {};
-	const policy = getForwardExecutionPolicy(signal);
-	const decision = String(forward.decision || "").toLowerCase();
-	if (!decision) {
-		return { ok: true, reason: "未找到前瞻评估，转交 LLM 复核" };
-	}
-	if (policy.isBlock) {
-		return {
-			ok: false,
-			reason: getForwardBlockReason(signal) || "前瞻评估为 block",
-		};
-	}
-	const win = Number(forward.winProbability || 0);
-	const rr = Number(forward.riskReward || 0);
-	const uncertainty = typeof forward.uncertainty === "number" ? forward.uncertainty : 1;
-	const opportunityReviewEnabled = cfg.llmOpportunityReviewEnabled !== false;
-	const opportunityScoreMin = Number.isFinite(cfg.llmOpportunityReviewScoreMin)
-		? cfg.llmOpportunityReviewScoreMin
-		: 92;
-	if (
-		opportunityReviewEnabled &&
-		signal.grade === "S" &&
-		signal.score >= opportunityScoreMin
-	) {
-		return {
-			ok: true,
-			reason: `S级高分机会进入 LLM 复核：score=${signal.score.toFixed(1)} >= ${opportunityScoreMin}`,
-		};
-	}
-	if (
-		cfg.llmReviewRequireForwardPass &&
-		decision !== "pass" &&
-		!policy.isDegrade
-	) {
-		return { ok: false, reason: `前瞻决策不是 pass：${decision || "unknown"}` };
-	}
-	if (win < cfg.llmReviewMinForwardWinProbability) {
-		return {
-			ok: false,
-			reason: `前瞻胜率 ${win.toFixed(3)} < ${cfg.llmReviewMinForwardWinProbability}`,
-		};
-	}
-	if (rr < cfg.llmReviewMinRiskReward) {
-		const retestFloor = rr > 0 && uncertainty <= cfg.llmReviewMaxUncertainty
-			? Math.max(1.1, cfg.llmReviewMinRiskReward) : undefined;
-		const reason = `风险收益 ${rr.toFixed(2)} < ${cfg.llmReviewMinRiskReward}`;
-		if (
-			targetProfile && signal.signalId && gradeMeets(signal.grade, "A") &&
-			policy.isDegrade && policy.originalDecision === "block" &&
-			asRecord(forward.atrInput)?.status === "validated" &&
-			Number.isFinite(win) && Number.isFinite(rr) && Number.isFinite(uncertainty) &&
-			retestFloor !== undefined && policy.reasonCodes.includes("forward_risk_reward_low") &&
-			policy.reasonCodes.every(code => code === "forward_risk_reward_low" || code === "forward_timing_degrade") &&
-			(enableRrReview ?? (await getRuntimeString("SCANNER_LLM_RR_READ_ONLY_REVIEW", "false")) === "true")
-		) {
-			return { ok: true, readOnly: true, reason, retestFloor };
-		}
-		return {
-			ok: false,
-			reason,
-			retestFloor,
-		};
-	}
-	if (uncertainty > cfg.llmReviewMaxUncertainty) {
-		return {
-			ok: false,
-			reason: `不确定性 ${uncertainty.toFixed(2)} > ${cfg.llmReviewMaxUncertainty}`,
-		};
-	}
-	return { ok: true, reason: "达到 LLM 高价值审查门槛" };
-}
 
 function reserveScannerReviewSlot(window: {start: number; count: number}, duration: number, limit: number, now = Date.now()) {
 	if (now - window.start >= duration) {
@@ -2062,6 +1841,13 @@ async function isRuntimeEnabled(
 	return (
 		value !== "false" && value !== "0" && value !== "no" && value !== "off"
 	);
+}
+
+// TRX and AVAX also end in X. Only override the legacy suffix heuristic
+// for positively identified perpetuals from the portfolio scanner.
+function portfolioEquitySignal(signal: Signal) {
+	return signal.metadata?.assetClass === "tokenized_equity_spot" ||
+		(signal.marketData?.assetClass !== "crypto_perp" && !!getTokenizedSignalSymbol(signal));
 }
 
 function getTokenizedSignalSymbol(signal: Signal): string | undefined {
@@ -2139,7 +1925,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 				lastAction: "not_watchlisted",
 			},
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 	if (!policy.enabled) {
@@ -2149,7 +1934,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 			"ignored",
 			{ lastAction: "disabled" },
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 	if (!gradeMeetsTokenizedAutoMin(params.grade, policy.minGrade)) {
@@ -2159,7 +1943,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 			"blocked",
 			{ lastAction: "grade_block" },
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 	if (params.side !== "long") {
@@ -2169,7 +1952,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 			"blocked",
 			{ lastAction: "direction_block" },
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 
@@ -2190,7 +1972,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 				cooldownUntil: autoState?.cooldownUntil,
 			},
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 
@@ -2206,7 +1987,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 			lastAction: "risk_block",
 			metadata: { health },
 		});
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 
@@ -2225,7 +2005,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 				lastAction: "amount_block",
 			},
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 
@@ -2260,7 +2039,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 				metadata: { amountUsdt, health },
 			},
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	} catch (error) {
 		await record(
@@ -2269,7 +2047,6 @@ async function tryTokenizedEquityAutoPaper(params: {
 			"blocked",
 			{ lastAction: "buy_failed" },
 		);
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
 		return "handled";
 	}
 }
@@ -2526,7 +2303,6 @@ function takeAutoRateSlot(limit: number): boolean {
 
 async function refreshBridgeConfig() {
 	const cfg = await loadScannerConfig();
-	bridgeMinGrade = cfg.bridgeMinGrade;
 	llmMaxPerMinute = Number(cfg.llmTriggerMaxPerMinute || 10);
 }
 
@@ -2877,7 +2653,6 @@ async function finishBridgeSignal(params: {
 	candleReservation?: CandleTriggerReservation;
 	releaseReservation?: boolean;
 	recordAttribution?: boolean;
-	markProcessed?: boolean;
 }) {
 	if (params.recordAttribution !== false) {
 		recordSignalAttribution({
@@ -2916,9 +2691,7 @@ async function finishBridgeSignal(params: {
 	await recordBridgeTerminal(dbClient, terminal);
 	try { scannerEventBus.emit("scanner:bridge_terminal", terminal); }
 	catch (error) { logger.warn(`桥接终态已落库，监听器通知失败，保留证据供对账: ${errorMessage(error)}`); }
-	if (params.markProcessed !== false) {
-		await markSignalAsProcessed(params.signal.id).catch(() => {});
-	}
+	await markSignalAsProcessed(params.signal.id).catch(() => {});
 }
 
 async function passesDirectOpenEntryWindow(
@@ -3583,6 +3356,7 @@ function takeRankedDirectOpenCandidates(
 }
 
 export const __signalBridgeTesting = {
+	portfolioEquitySignal,
 	finishBridgeSignal,
 	forwardToDecision,
 	reserveScannerReviewSlot,
@@ -4389,18 +4163,7 @@ export async function runUnifiedScannerAuto(input:{symbol:string;side:DirectSide
     message:called?`扫描快速 AI ${completed?'评估完成':'评估失败或结论无效'}：${result==='pass'?'转交主决策':'已处理'}；未形成逐仓结论的不更新覆盖`:'扫描快速 AI 被原有准入或冷却规则拦截'};
 }
 
-async function forwardToDecision(
-	symbol: string,
-	details: string,
-	signal: BridgeSignal,
-	positionCycle?: {
-		candidateId?: string | null;
-		targetProfile?: PositionCycleTargetProfile | null;
-    side?: DirectSide;
-		rrReadOnly?: boolean;
-	},
-	run: typeof runDecisionOnce = runDecisionOnce,
-): Promise<DecisionForwardResult> {
+async function reserveReviewQuota(hourly: boolean): Promise<{release: () => void} | (DecisionForwardResult & {release?: never})> {
 	const releaseMinuteSlot = reserveScannerReviewSlot(llmMinuteWindow, 60_000, llmMaxPerMinute);
 	if (!releaseMinuteSlot) {
 		logger.warn(`LLM 触发已达每分钟上限：${llmMaxPerMinute}`);
@@ -4411,7 +4174,7 @@ async function forwardToDecision(
 		};
 	}
 	let releaseHourSlot: (() => void) | undefined;
-	if (positionCycle?.targetProfile) {
+	if (hourly) {
 		const cfg = await loadScannerConfig();
 		const maxPerHour = Math.max(1, Math.floor(Number(cfg.positionCycleLlmMaxPerHour || 6)));
 		releaseHourSlot = reserveScannerReviewSlot(positionCycleLlmHourWindow, 60 * 60_000, maxPerHour);
@@ -4425,7 +4188,45 @@ async function forwardToDecision(
 			};
 		}
 	}
-	const outcome = await bridgeOrderContext.run({signalId: signal.signalId || "", symbol}, () => run({
+	return { release() { releaseMinuteSlot(); releaseHourSlot?.(); } };
+}
+
+export async function withPortfolioQuota(
+	batch: import("./portfolioSignals").SignalBatch,
+	send: () => Promise<import("../services/decisionDispatch").DispatchOutcome>,
+) {
+	const quota = await reserveReviewQuota(batch.signals.some(s => !!s.profile));
+	if (!quota.release) return skipped(quota.reasonCode);
+	// Keep the slot on an ambiguous error. Only a confirmed skip refunds it.
+	const result = await send();
+	if (!result.started) quota.release();
+	return result;
+}
+
+async function forwardToDecision(
+	symbol: string,
+	details: string,
+	signal: BridgeSignal,
+	positionCycle?: {
+		candidateId?: string | null;
+		targetProfile?: PositionCycleTargetProfile | null;
+    side?: DirectSide;
+		rrReadOnly?: boolean;
+		portfolio?: {submit: PortfolioSink; original: Signal; effectiveGrade: string};
+	},
+	run: typeof runDecisionOnce = runDecisionOnce,
+): Promise<DecisionForwardResult> {
+	// Portfolio batches may contain several signals. Never bind an entire batch to
+	// one legacy scanner order or carry that identity into the scheduler timer.
+	const destination = positionCycle?.portfolio;
+	// A portfolio slot is reserved once the batch has been selected.
+	const quota = destination ? undefined : await reserveReviewQuota(!!positionCycle?.targetProfile);
+	if (quota && !quota.release) return quota;
+	const evidence = destination && scannerEvidence(destination.original, symbol, positionCycle?.side || "",
+		destination.effectiveGrade, signal.forwardEvaluation, !!positionCycle?.rrReadOnly, positionCycle?.targetProfile);
+	const outcome = destination
+		? evidence?.success ? await destination.submit(evidence.data) : skipped("portfolio_invalid_signal")
+		: await bridgeOrderContext.run({signalId: signal.signalId || "", symbol}, () => run({
 		focusSymbols: [symbol],
 		// 中文注释：扫描器触发的决策强制使用扫描驱动策略，避免沿用平衡/激进等周期策略导致反应变慢。
 		strategyOverride: "scanner-driven",
@@ -4445,8 +4246,7 @@ async function forwardToDecision(
 		},
 	}));
 	if (!outcome.started) {
-		releaseMinuteSlot();
-		releaseHourSlot?.();
+		quota?.release();
 		const reasonCode = `llm_not_started_${normalizeForwardReasonCode(outcome.reasonCode)}`;
 		return {
 			forwarded: false,
@@ -4491,14 +4291,28 @@ async function forwardScalpQuantToLlm(params: {
 	return { forwardResult, llmOutcome };
 }
 
-async function handleHighQualitySignal(signal: Signal) {
+// Both bus events share the same admission, reservation, dispatch and terminal path.
+// A/S signals are also broadcast on the ordinary channel for subscribers.
+async function handleSignal(signal: Signal, portfolio?: PortfolioSink) {
+	if (gradeOrder[String(signal.grade) as Grade] >= gradeOrder.A) return;
+	return handleBridgeSignal(signal, false, portfolio);
+}
+
+async function handleHighQualitySignal(signal: Signal, portfolio?: PortfolioSink) {
+	return handleBridgeSignal(signal, true, portfolio);
+}
+
+async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: PortfolioSink) {
 	let candleReservation: CandleTriggerReservation | undefined;
 	let terminalEmitted = false;
+	const finishTerminal = async (params: Parameters<typeof finishBridgeSignal>[0]) => {
+		await finishBridgeSignal(params);
+		terminalEmitted = true;
+	};
 	const rejectWithTerminal = async (event: Omit<SignalAttribution, "timestamp">) => {
 		const bridgeSignal = terminalBridgeSignal || toBridgeSignal(signal);
-		await finishBridgeSignal({ ...event, signal, grade:String(signal.grade || ''), effectiveGrade:event.grade, bridgeSignal,
+		await finishTerminal({ ...event, signal, grade:String(signal.grade || ''), effectiveGrade:event.grade, bridgeSignal,
 			side: inferSide(signal, bridgeSignal), accepted: false });
-		terminalEmitted = true;
 	};
 	let terminalSymbol = signal.symbol;
 	let terminalSide: DirectSide = "";
@@ -4509,50 +4323,64 @@ async function handleHighQualitySignal(signal: Signal) {
 		candleReservation = undefined;
 	};
 	try {
+		const source = high ? "scanner:high_quality_signal" : "scanner:signal";
 		if (!(await isTradingLoopsEnabled())) {
 			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
 				route:"blocked",reasonCode:"trading_loops_disabled",reason:"自动交易循环已关闭"});
 			return;
 		}
-		if ((await getOperationMode()) !== "market_scanner") {
+		if ((await getOperationMode()) !== (portfolio ? "trading_loop" : "market_scanner")) {
 			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
 				route:"blocked",reasonCode:"operation_mode_not_scanner",reason:"当前运行模式不接收扫描器交易信号"});
 			return;
 		}
-		const cfg = await loadScannerConfig();
 		const grade = String(signal.grade || "");
+		const gradeBReview = !high && isGradeBReviewRoute(grade, signal.metadata);
+		const cfg = await loadScannerConfig();
 		const bridgeSignal = toBridgeSignal(signal);
 		const inferredSide = inferSide(signal, bridgeSignal);
-		if (
-			!gradeMeets(grade, signal.metadata?.gateCalibrationGradeMode === 'b' ? 'A' : cfg.bridgeMinGrade) &&
-			!canEnterShortCycleFallbackReview(grade, cfg, bridgeSignal)
+		const minGrade = high && signal.metadata?.gateCalibrationGradeMode === 'b' ? 'A' : cfg.bridgeMinGrade;
+		if (!gradeMeets(grade, minGrade) && !gradeBReview &&
+			!(high && canEnterShortCycleFallbackReview(grade, cfg, bridgeSignal))
 		) {
-			await finishBridgeSignal({
+			await finishTerminal({
 				signal,
 				symbol: signal.symbol,
 				grade,
 				score: Number(signal.score || 0),
 				route: "ignored",
 				reasonCode: "below_bridge_min_grade",
-				reason: `信号低于执行桥接门槛 ${cfg.bridgeMinGrade}`,
+				reason: `信号低于执行桥接门槛 ${minGrade}`,
 			});
-			terminalEmitted = true;
 			logger.info(
-				`高质量信号低于执行桥接门槛，已忽略：${signal.symbol} 等级=${grade}，门槛=${cfg.bridgeMinGrade}`,
+				`信号低于执行桥接门槛，已忽略：${signal.symbol} 等级=${grade}，门槛=${minGrade}`,
 			);
 			return;
 		}
 
 		terminalBridgeSignal = bridgeSignal;
 		terminalSide = inferredSide;
-		const tokenizedResult = await tryTokenizedEquityAutoPaper({
+		if (gradeBReview && (portfolio ? portfolioEquitySignal(signal) : getTokenizedSignalSymbol(signal))) {
+			await rejectWithTerminal({
+				symbol: signal.symbol, grade, score: bridgeSignal.score,
+				route: "blocked", reasonCode: "grade_b_tokenized_review_unavailable",
+				reason: "当前代币化股票没有B级LLM复核入口",
+			});
+			return;
+		}
+		if (portfolio && portfolioEquitySignal(signal)) {
+			await rejectWithTerminal({symbol: signal.symbol, grade, score: bridgeSignal.score,
+				route:"blocked", reasonCode:"portfolio_scope", reason:"组合扫描不接管代币化股票"});
+			return;
+		}
+		const tokenizedResult = portfolio ? undefined : await tryTokenizedEquityAutoPaper({
 			signal,
 			bridgeSignal,
 			side: inferredSide,
 			grade,
 		});
 		if (tokenizedResult === "handled") {
-			await finishBridgeSignal({
+			await finishTerminal({
 				signal,
 				symbol: signal.symbol,
 				grade,
@@ -4565,7 +4393,6 @@ async function handleHighQualitySignal(signal: Signal) {
 				accepted: true,
 				recordAttribution: false,
 			});
-			terminalEmitted = true;
 			return;
 		}
 
@@ -4580,10 +4407,20 @@ async function handleHighQualitySignal(signal: Signal) {
 				reasonCode: "symbol_not_tradable",
 				reason: "交易对不在白名单、在黑名单或交易所合约不可用",
 			});
-			await markSignalAsProcessed(signal.id).catch(() => {});
 			return;
 		}
 
+		if (!high && !(await getAllowedSymbols()).includes(symbol)) {
+			await rejectWithTerminal({
+				symbol,
+				grade,
+				score: Number(signal.score || 0),
+				route: "blocked",
+				reasonCode: "symbol_not_allowed",
+				reason: "交易对不在允许列表",
+			});
+			return;
+		}
 		const forwardBlockReason = getForwardBlockReason(bridgeSignal);
 		if (forwardBlockReason) {
 			await rejectWithTerminal({
@@ -4606,11 +4443,10 @@ async function handleHighQualitySignal(signal: Signal) {
 			logger.warn(
 				`前瞻评估阻止执行链：${symbol} ${inferredSide || "unknown"}，${forwardBlockReason}`,
 			);
-			await markSignalAsProcessed(signal.id).catch(() => {});
 			return;
 		}
-		emitAiTerminal(symbol, "scanner:high_quality_signal", bridgeSignal);
-		void notifyScannerSignal({
+		emitAiTerminal(symbol, source, bridgeSignal);
+		if (high) void notifyScannerSignal({
 			symbol,
 			grade,
 			score: bridgeSignal.score,
@@ -4631,7 +4467,6 @@ async function handleHighQualitySignal(signal: Signal) {
 			});
 			logger.warn(`${cbStatus.reason}，跳过本次信号：${symbol}`);
 			releaseCandleReservation();
-			await markSignalAsProcessed(signal.id).catch(() => {});
 			return;
 		}
 
@@ -4663,7 +4498,6 @@ async function handleHighQualitySignal(signal: Signal) {
 				`Reflection 准入阻止信号：${symbol} ${inferredSide || "unknown"}，${reflectionGate.reason}`,
 			);
 			releaseCandleReservation();
-			await markSignalAsProcessed(signal.id).catch(() => {});
 			return;
 		}
 		let effectiveGrade =
@@ -4736,7 +4570,7 @@ async function handleHighQualitySignal(signal: Signal) {
 		const positionCycleContext =
 			resolvePositionCycleCandidateContext(bridgeSignal);
 		const positionCycleTargetProfile = positionCycleContext.targetProfile;
-		const positionCycleCandidateId = positionCycleTargetProfile
+		const positionCycleCandidateId = !portfolio && positionCycleTargetProfile
 			? await createPositionCycleCandidateFromSignal({
 					signal,
 					bridgeSignal,
@@ -4745,651 +4579,9 @@ async function handleHighQualitySignal(signal: Signal) {
 					grade,
 					effectiveGrade,
 					targetProfile: positionCycleTargetProfile,
-					source: "scanner:high_quality_signal",
+					source,
 				})
 			: null;
-		if (!positionCycleTargetProfile) {
-			recordSignalAttribution({
-				signalId: bridgeSignal.signalId,
-				symbol,
-				side: inferredSide || undefined,
-				grade: effectiveGrade,
-				score: bridgeSignal.score,
-				route: "position_cycle",
-				reasonCode: positionCycleContext.reasonCode,
-				reason: positionCycleContext.reason,
-				metadata: { diagnostics: positionCycleContext.diagnostics },
-			});
-			const whipsaw = await checkScannerWhipsawGuard(symbol, inferredSide);
-			if (whipsaw.blocked) {
-				await rejectWithTerminal({
-					symbol,
-					grade: effectiveGrade,
-					score: bridgeSignal.score,
-					route: "blocked",
-					reasonCode: "signal_whipsaw_cooldown",
-					reason: whipsaw.reason,
-				});
-				await recordBridgeBlockedDecision({
-					symbol,
-					side: inferredSide,
-					grade: effectiveGrade,
-					score: bridgeSignal.score,
-					reasonCode: "signal_whipsaw_cooldown",
-					reason: whipsaw.reason,
-					signal: bridgeSignal,
-				});
-				logger.warn(
-					`扫描器抖动保护阻止信号：${symbol} ${inferredSide || "unknown"}，${whipsaw.reason}`,
-				);
-				releaseCandleReservation();
-				await markSignalAsProcessed(signal.id).catch(() => {});
-				return;
-			}
-		}
-
-		const llmReviewOnly = isLlmReviewOnlyPath(
-			grade,
-			effectiveGrade,
-			cfg,
-			bridgeSignal,
-		);
-		if (llmReviewOnly) {
-			recordSignalAttribution({
-				symbol,
-				grade: effectiveGrade,
-				score: bridgeSignal.score,
-				route: "llm",
-				reasonCode: "original_s_effective_a_llm_review_only",
-				reason:
-					"原始S级被后验降为A级，但前瞻通过，仅允许进入LLM复核，禁止直接开仓",
-			});
-		}
-
-		const directOpenResult =
-			llmReviewOnly || positionCycleTargetProfile
-				? "pass"
-				: await tryRankedDirectOpen(symbol, inferredSide, bridgeSignal);
-		if (directOpenResult === "opened") {
-			await finishBridgeSignal({
-				signal,
-				symbol,
-				grade,
-				effectiveGrade,
-				score: bridgeSignal.score,
-				route: "direct_open",
-				reasonCode: "direct_open_success",
-				reason: "直接信号开仓成功",
-				side: inferredSide,
-				bridgeSignal,
-				accepted: true,
-			});
-			terminalEmitted = true;
-			return;
-		}
-		if (directOpenResult === "blocked") {
-			await finishBridgeSignal({
-				signal,
-				symbol,
-				grade,
-				effectiveGrade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "direct_open_ranking_not_selected",
-				reason: "直开组合排序未入选",
-				side: inferredSide,
-				bridgeSignal,
-				recordAttribution: false,
-			});
-			terminalEmitted = true;
-			return;
-		}
-
-		const scannerAutoAiWillRun =
-			!positionCycleTargetProfile &&
-			shouldRunScannerAutoAi(grade, effectiveGrade, cfg, bridgeSignal);
-		const shortCycleLlmFallbackSkipped = shouldSkipShortCycleLlmFallback(
-			cfg,
-			bridgeSignal,
-			positionCycleTargetProfile,
-		);
-		const canEnterMainLlmReview = canEnterLlmReview(
-			grade,
-			effectiveGrade,
-			cfg,
-			bridgeSignal,
-			positionCycleTargetProfile,
-		);
-		if (
-			shouldRunPreLlmOpenGateForDownstream({
-				directOpenResult,
-				positionCycleTargetProfile,
-				scannerAutoAiWillRun,
-				shortCycleLlmFallbackSkipped,
-				canEnterMainLlmReview,
-			})
-		) {
-			const preLlmGate = await checkPreLlmOpenGate(
-				symbol,
-				inferredSide,
-				cfg,
-				effectiveGrade,
-				bridgeSignal,
-			);
-			if (!preLlmGate.ok) {
-				await rejectWithTerminal({
-					symbol,
-					grade: effectiveGrade,
-					score: bridgeSignal.score,
-					route: "blocked",
-					reasonCode: "pre_llm_open_gate",
-					reason: preLlmGate.reason,
-				});
-				await recordBridgeBlockedDecision({
-					symbol,
-					side: inferredSide,
-					grade: effectiveGrade,
-					score: bridgeSignal.score,
-					reasonCode: "pre_llm_open_gate",
-					reason: preLlmGate.reason,
-					signal: bridgeSignal,
-				});
-				logger.warn(
-					`LLM 前开仓预检阻止信号：${symbol} ${inferredSide || "unknown"}，${preLlmGate.reason}`,
-				);
-				releaseCandleReservation();
-				await markSignalAsProcessed(signal.id).catch(() => {});
-				return;
-			}
-		}
-
-		if (scannerAutoAiWillRun) {
-			candleReservation = reserveCandleTrigger(
-				symbol,
-				inferredSide,
-				signal.timestamp,
-				bridgeSignal,
-			);
-			if (!candleReservation) {
-				await finishBridgeSignal({
-					signal,
-					symbol,
-					grade,
-					effectiveGrade,
-					score: bridgeSignal.score,
-					route: "blocked",
-					reasonCode: "per_candle_cooldown",
-					reason: "同一根 K 线同方向已触发过执行动作",
-					side: inferredSide,
-					bridgeSignal,
-				});
-				terminalEmitted = true;
-				return;
-			}
-			const autoResult = await tryAutoAiDecision(
-				symbol,
-				inferredSide,
-				signal,
-				bridgeSignal,
-				cfg,
-			);
-			if (autoResult === "handled") {
-				await finishBridgeSignal({
-					signal,
-					symbol,
-					grade,
-					effectiveGrade,
-					score: bridgeSignal.score,
-					route: "auto_ai",
-					reasonCode: "auto_ai_handled",
-					reason: "扫描端 AI 已处理本次信号",
-					side: inferredSide,
-					bridgeSignal,
-					accepted: true,
-					candleReservation,
-					recordAttribution: false,
-				});
-				terminalEmitted = true;
-				return;
-			}
-			releaseCandleReservation();
-		}
-
-		if (shortCycleLlmFallbackSkipped) {
-			await finishBridgeSignal({
-				signal,
-				symbol,
-				grade,
-				effectiveGrade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "short_cycle_llm_fallback_disabled",
-				reason: buildShortCycleLlmFallbackDisabledReason(bridgeSignal),
-				side: inferredSide,
-				bridgeSignal,
-			});
-			terminalEmitted = true;
-			return;
-		}
-
-		if (!canEnterMainLlmReview) {
-			await rejectWithTerminal({
-				symbol,
-				grade: effectiveGrade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "below_llm_min_grade",
-				reason: `信号低于 LLM 审查门槛 ${cfg.llmTriggerMinGrade}`,
-			});
-			await markPositionCycleCandidateRejected(
-				positionCycleCandidateId,
-				"below_llm_min_grade",
-				`信号低于 LLM 审查门槛 ${cfg.llmTriggerMinGrade}`,
-				{
-					grade,
-					effectiveGrade,
-					llmTriggerMinGrade: cfg.llmTriggerMinGrade,
-					diagnostics: positionCycleContext.diagnostics,
-				},
-			);
-			releaseCandleReservation();
-			await markSignalAsProcessed(signal.id).catch(() => {});
-			return;
-		}
-		logger.info(
-			`扫描器信号触发 LLM 决策: ${symbol} (${effectiveGrade}级 评分${bridgeSignal.score.toFixed(1)})`,
-		);
-		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, positionCycleCandidateId ? positionCycleTargetProfile : null);
-		if (llmGate.retestFloor !== undefined) {
-			void captureScannerRrRetest(symbol, inferredSide, bridgeSignal, positionCycleTargetProfile, llmGate.retestFloor)
-				.catch(error => logger.warn(`Scanner 回踩影子采集失败: ${errorMessage(error)}`));
-		}
-		if (!llmGate.ok) {
-			await rejectWithTerminal({
-				symbol,
-				grade: effectiveGrade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "llm_not_high_value",
-				reason: llmGate.reason,
-			});
-			await recordBridgeBlockedDecision({
-				symbol,
-				side: inferredSide,
-				grade: effectiveGrade,
-				score: bridgeSignal.score,
-				reasonCode: "llm_not_high_value",
-				reason: llmGate.reason,
-				signal: bridgeSignal,
-			});
-			await markPositionCycleCandidateRejected(
-				positionCycleCandidateId,
-				"llm_not_high_value",
-				llmGate.reason,
-				{ grade, effectiveGrade, diagnostics: positionCycleContext.diagnostics },
-			);
-			releaseCandleReservation();
-			await markSignalAsProcessed(signal.id).catch(() => {});
-			return;
-		}
-		candleReservation = reserveCandleTrigger(
-			symbol,
-			inferredSide,
-			signal.timestamp,
-			bridgeSignal,
-		);
-		if (!candleReservation) {
-			await markPositionCycleCandidateRejected(
-				positionCycleCandidateId,
-				"per_candle_cooldown",
-				"同一根 K 线同方向已触发过执行动作",
-				{ grade, effectiveGrade, diagnostics: positionCycleContext.diagnostics },
-			);
-			await finishBridgeSignal({
-				signal,
-				symbol,
-				grade,
-				effectiveGrade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "per_candle_cooldown",
-				reason: "同一根 K 线同方向已触发过执行动作",
-				side: inferredSide,
-				bridgeSignal,
-			});
-			terminalEmitted = true;
-			return;
-		}
-		const forwardResult = await forwardToDecision(
-			symbol,
-			"scanner:high_quality_signal",
-			bridgeSignal,
-			{
-				candidateId: positionCycleCandidateId,
-				targetProfile: positionCycleTargetProfile,
-        side: inferredSide,
-				rrReadOnly: llmGate.readOnly,
-			},
-		);
-		const forwarded = forwardResult.forwarded;
-		if (!forwarded) {
-			await markPositionCycleCandidateRejected(
-				positionCycleCandidateId,
-				forwardResult.reasonCode,
-				forwardResult.reason,
-				{
-					grade,
-					effectiveGrade,
-					llmOutcome: forwardResult.outcome,
-					diagnostics: positionCycleContext.diagnostics,
-				},
-			);
-		}
-		if (forwarded && !positionCycleTargetProfile) {
-			await simulateExecutablePaperCandidate({
-				symbol,
-				side: inferredSide,
-				signal: bridgeSignal,
-				cfg,
-				route: "llm_forwarded",
-				reason: "通过全部前置门禁，已转交主 LLM 审查",
-			});
-		}
-		await finishBridgeSignal({
-			signal,
-			symbol,
-			grade,
-			effectiveGrade,
-			score: bridgeSignal.score,
-			route: forwarded ? "llm" : "blocked",
-			reasonCode: forwardResult.reasonCode,
-			reason: forwardResult.reason,
-			side: inferredSide,
-			bridgeSignal,
-			accepted: forwarded,
-			candleReservation,
-			releaseReservation: !forwarded,
-		});
-		terminalEmitted = true;
-	} catch (error: unknown) {
-		releaseCandleReservation();
-		logger.error(`处理扫描器高质量信号失败: ${errorMessage(error)}`);
-		if (!terminalEmitted) terminalEmitted = await persistScannerBridgeError(signal, error);
-	} finally {
-		if (!terminalEmitted && terminalBridgeSignal) {
-			const policy = getForwardExecutionPolicy(terminalBridgeSignal);
-			const terminal = {
-				signalId: signal.id,
-				symbol: terminalSymbol,
-				grade: String(signal.grade || ""),
-				effectiveGrade: terminalEffectiveGrade,
-				direction:
-					terminalSide === "long" || terminalSide === "short"
-						? terminalSide
-						: undefined,
-				route: "blocked",
-				reasonCode: "bridge_terminal_unaccepted",
-				accepted: false,
-				createdAt: getChinaTimeISO(),
-				forwardOriginalDecision: policy.originalDecision,
-				executionPolicy: policy.executionPolicy,
-				riskFamilies: policy.riskFamilies,
-			} satisfies ScannerBridgeTerminalEvent;
-			try {
-				await recordBridgeTerminal(dbClient, terminal);
-				scannerEventBus.emit("scanner:bridge_terminal", terminal);
-			} catch (error) {
-				logger.warn(`桥接兜底终态未能持久化或通知，占位保留: ${errorMessage(error)}`);
-			}
-		}
-	}
-}
-
-async function handleSignal(signal: Signal) {
-	let candleReservation: CandleTriggerReservation | undefined;
-	let shouldMarkProcessed = false;
-	let terminalEmitted = false;
-	const finishTerminal = async (params: Parameters<typeof finishBridgeSignal>[0]) => {
-		await finishBridgeSignal(params);
-		terminalEmitted = true;
-	};
-	const rejectWithTerminal = async (event: Omit<SignalAttribution, "timestamp">) => {
-		const bridgeSignal = toBridgeSignal(signal);
-		await finishTerminal({ ...event, signal, grade:String(signal.grade || ''), effectiveGrade:event.grade, bridgeSignal,
-			side: inferSide(signal, bridgeSignal), accepted: false });
-		terminalEmitted = true;
-	};
-	const releaseCandleReservation = () => {
-		releaseCandleTrigger(candleReservation);
-		candleReservation = undefined;
-	};
-	try {
-		// A/S signals have exactly one owner: the high_quality_signal listener.
-		if (gradeOrder[String(signal.grade) as Grade] >= gradeOrder.A) return;
-		if (!(await isTradingLoopsEnabled())) {
-			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
-				route:"blocked",reasonCode:"trading_loops_disabled",reason:"自动交易循环已关闭"});
-			return;
-		}
-		if ((await getOperationMode()) !== "market_scanner") {
-			await rejectWithTerminal({symbol:signal.symbol,grade:String(signal.grade||""),score:Number(signal.score||0),
-				route:"blocked",reasonCode:"operation_mode_not_scanner",reason:"当前运行模式不接收扫描器交易信号"});
-			return;
-		}
-		const grade = String(signal.grade || "");
-		const gradeBReview = isGradeBReviewRoute(grade, signal.metadata);
-
-		shouldMarkProcessed = true;
-		if (!gradeMeets(grade, bridgeMinGrade) && !gradeBReview) {
-			await finishTerminal({signal,symbol:signal.symbol,grade,score:Number(signal.score||0),
-				route:"ignored",reasonCode:"below_bridge_min_grade",reason:"信号低于执行桥接门槛",accepted:false});
-			return;
-		}
-
-		const bridgeSignal = toBridgeSignal(signal);
-		const inferredSide = inferSide(signal, bridgeSignal);
-		if (gradeBReview && getTokenizedSignalSymbol(signal)) {
-			await rejectWithTerminal({
-				symbol: signal.symbol, grade, score: bridgeSignal.score,
-				route: "blocked", reasonCode: "grade_b_tokenized_review_unavailable",
-				reason: "当前代币化股票没有B级LLM复核入口",
-			});
-			return;
-		}
-		const tokenizedResult = await tryTokenizedEquityAutoPaper({
-			signal,
-			bridgeSignal,
-			side: inferredSide,
-			grade,
-		});
-		if (tokenizedResult === "handled") {
-			await finishTerminal({signal,symbol:signal.symbol,grade,score:bridgeSignal.score,
-				route:"tokenized_auto_paper",reasonCode:"tokenized_auto_paper_success",reason:"影子处理完成",
-				side:inferredSide,bridgeSignal,accepted:true,recordAttribution:false});
-			return;
-		}
-
-		const symbol = await ensureSymbolTradable(signal.symbol);
-		if (!symbol) {
-			await rejectWithTerminal({
-				symbol: signal.symbol,
-				grade,
-				score: Number(signal.score || 0),
-				route: "blocked",
-				reasonCode: "symbol_not_tradable",
-				reason: "交易对不在白名单、在黑名单或交易所合约不可用",
-			});
-			return;
-		}
-
-		const allowedSymbols = await getAllowedSymbols();
-		if (!allowedSymbols.includes(symbol)) {
-			await rejectWithTerminal({
-				symbol,
-				grade,
-				score: Number(signal.score || 0),
-				route: "blocked",
-				reasonCode: "symbol_not_allowed",
-				reason: "交易对不在允许列表",
-			});
-			return;
-		}
-
-		const cfg = await loadScannerConfig();
-		const forwardBlockReason = getForwardBlockReason(bridgeSignal);
-		if (forwardBlockReason) {
-			await rejectWithTerminal({
-				symbol,
-				grade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "forward_eval_block",
-				reason: forwardBlockReason,
-			});
-			await recordBridgeBlockedDecision({
-				symbol,
-				side: inferredSide,
-				grade,
-				score: bridgeSignal.score,
-				reasonCode: "forward_eval_block",
-				reason: forwardBlockReason,
-				signal: bridgeSignal,
-			});
-			logger.warn(
-				`前瞻评估阻止执行链：${symbol} ${inferredSide || "unknown"}，${forwardBlockReason}`,
-			);
-			return;
-		}
-		emitAiTerminal(symbol, "scanner:signal", bridgeSignal);
-
-		const cbStatus = checkCircuitBreaker();
-		if (cbStatus.isBlocked) {
-			await rejectWithTerminal({
-				symbol,
-				grade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: "circuit_breaker",
-				reason: cbStatus.reason || "熔断器阻止",
-			});
-			logger.warn(`${cbStatus.reason}，跳过本次信号：${symbol}`);
-			releaseCandleReservation();
-			return;
-		}
-
-		const reflectionGate = await evaluateReflectionGate(
-			symbol,
-			grade,
-			bridgeSignal,
-			cfg,
-		);
-		if (reflectionGate.action === "block") {
-			await rejectWithTerminal({
-				symbol,
-				grade,
-				score: bridgeSignal.score,
-				route: "blocked",
-				reasonCode: reflectionGate.reasonCode || "reflection_gate_block",
-				reason: reflectionGate.reason || "Reflection 后验准入阻止",
-			});
-			await recordBridgeBlockedDecision({
-				symbol,
-				side: inferredSide,
-				grade,
-				score: bridgeSignal.score,
-				reasonCode: reflectionGate.reasonCode || "reflection_gate_block",
-				reason: reflectionGate.reason || "Reflection 后验准入阻止",
-				signal: bridgeSignal,
-			});
-			logger.warn(
-				`Reflection 准入阻止信号：${symbol} ${inferredSide || "unknown"}，${reflectionGate.reason}`,
-			);
-			releaseCandleReservation();
-			return;
-		}
-		let effectiveGrade =
-			reflectionGate.action === "degrade"
-				? reflectionGate.preserveGrade
-					? grade
-					: grade === "S"
-						? "A"
-						: grade === "A"
-							? "B"
-							: grade === "B"
-								? "C"
-								: grade
-				: grade;
-		if (reflectionGate.action === "degrade") {
-			bridgeSignal.grade = effectiveGrade;
-			bridgeSignal.metadata = {
-				...bridgeSignal.metadata,
-				_originalGrade: grade,
-				_effectiveGrade: effectiveGrade,
-				_executionAdjustments: {
-					...(asRecord(bridgeSignal.metadata?._executionAdjustments) || {}),
-					sizingMultiplier: reflectionGate.sizingMultiplier,
-					reasonCode: reflectionGate.reasonCode,
-				},
-				_riskFamilies: {
-					...(asRecord(bridgeSignal.metadata?._riskFamilies) || {}),
-					confidenceAdjusted: Array.from(
-						new Set([
-							...readStringList(
-								asRecord(bridgeSignal.metadata?._riskFamilies)
-									?.confidenceAdjusted,
-							),
-							...(reflectionGate.riskFamilies || []),
-						]),
-					),
-				},
-			};
-			recordSignalAttribution({
-				symbol,
-				grade,
-				score: bridgeSignal.score,
-				route: "reflection_gate",
-				reasonCode: reflectionGate.reasonCode || "reflection_gate_degrade",
-				reason: `${reflectionGate.reason || "Reflection 后验准入降级"}；${grade} -> ${effectiveGrade}`,
-			});
-			logger.warn(
-				`Reflection 准入降级信号：${symbol} ${grade} -> ${effectiveGrade}，${reflectionGate.reason}`,
-			);
-		}
-		const forwardGradePolicy = applyForwardGradePolicy(
-			effectiveGrade,
-			bridgeSignal,
-		);
-		if (forwardGradePolicy.effectiveGrade !== effectiveGrade) {
-			recordSignalAttribution({
-				signalId: bridgeSignal.signalId,
-				symbol,
-				side: inferredSide || undefined,
-				grade: effectiveGrade,
-				effectiveGrade: forwardGradePolicy.effectiveGrade,
-				score: bridgeSignal.score,
-				route: "forward_policy",
-				reasonCode: "forward_wait_degrade",
-				reason: `前瞻等待按执行策略降级：${effectiveGrade} -> ${forwardGradePolicy.effectiveGrade}`,
-			});
-			effectiveGrade = forwardGradePolicy.effectiveGrade;
-		}
-
-		const positionCycleContext =
-			resolvePositionCycleCandidateContext(bridgeSignal);
-		const positionCycleTargetProfile = positionCycleContext.targetProfile;
-		const positionCycleCandidateId = positionCycleTargetProfile
-			? await createPositionCycleCandidateFromSignal({
-					signal,
-					bridgeSignal,
-					symbol,
-					side: inferredSide,
-					grade,
-					effectiveGrade,
-					targetProfile: positionCycleTargetProfile,
-					source: "scanner:signal",
-				})
-			: null;
-
 		if (!positionCycleTargetProfile) {
 			recordSignalAttribution({
 				signalId: bridgeSignal.signalId,
@@ -5449,35 +4641,47 @@ async function handleSignal(signal: Signal) {
 		}
 
 		const directOpenResult =
-			llmReviewOnly || positionCycleTargetProfile
+			portfolio || llmReviewOnly || positionCycleTargetProfile
 				? "pass"
 				: await tryRankedDirectOpen(symbol, inferredSide, bridgeSignal);
 		if (directOpenResult === "opened") {
-			recordSignalAttribution({
+			await finishTerminal({
+				signal,
 				symbol,
-				grade: effectiveGrade,
+				grade,
+				effectiveGrade,
 				score: bridgeSignal.score,
 				route: "direct_open",
 				reasonCode: "direct_open_success",
 				reason: "直接信号开仓成功",
+				side: inferredSide,
+				bridgeSignal,
+				accepted: true,
 			});
-			await finishTerminal({signal,symbol,grade,effectiveGrade,score:bridgeSignal.score,
-				route:"direct_open",reasonCode:"direct_open_success",reason:"直接信号开仓成功",
-				side:inferredSide,bridgeSignal,accepted:true,recordAttribution:false});
 			return;
 		}
 		if (directOpenResult === "blocked") {
-			await finishTerminal({signal,symbol,grade,effectiveGrade,score:bridgeSignal.score,
-				route:'blocked',reasonCode:'direct_open_ranking_not_selected',reason:'直开组合排序未入选',
-				side:inferredSide,bridgeSignal,recordAttribution:false});
+			await finishTerminal({
+				signal,
+				symbol,
+				grade,
+				effectiveGrade,
+				score: bridgeSignal.score,
+				route: "blocked",
+				reasonCode: "direct_open_ranking_not_selected",
+				reason: "直开组合排序未入选",
+				side: inferredSide,
+				bridgeSignal,
+				recordAttribution: false,
+			});
 			releaseCandleReservation();
 			return;
 		}
 
 		const scannerAutoAiWillRun =
-			!positionCycleTargetProfile &&
+			!portfolio && !positionCycleTargetProfile &&
 			shouldRunScannerAutoAi(grade, effectiveGrade, cfg, bridgeSignal);
-		const shortCycleLlmFallbackSkipped = shouldSkipShortCycleLlmFallback(
+		const shortCycleLlmFallbackSkipped = !portfolio && shouldSkipShortCycleLlmFallback(
 			cfg,
 			bridgeSignal,
 			positionCycleTargetProfile,
@@ -5490,6 +4694,7 @@ async function handleSignal(signal: Signal) {
 			positionCycleTargetProfile,
 		);
 		if (
+			!portfolio &&
 			shouldRunPreLlmOpenGateForDownstream({
 				directOpenResult,
 				positionCycleTargetProfile,
@@ -5620,7 +4825,10 @@ async function handleSignal(signal: Signal) {
 			releaseCandleReservation();
 			return;
 		}
-		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, positionCycleCandidateId ? positionCycleTargetProfile : null);
+		logger.info(
+			`扫描器信号触发 LLM 决策: ${symbol} (${effectiveGrade}级 评分${bridgeSignal.score.toFixed(1)})`,
+		);
+		const llmGate = await passesLlmHighValueGate(bridgeSignal, cfg, (portfolio || positionCycleCandidateId) ? positionCycleTargetProfile : null);
 		if (llmGate.retestFloor !== undefined) {
 			void captureScannerRrRetest(symbol, inferredSide, bridgeSignal, positionCycleTargetProfile, llmGate.retestFloor)
 				.catch(error => logger.warn(`Scanner 回踩影子采集失败: ${errorMessage(error)}`));
@@ -5652,7 +4860,6 @@ async function handleSignal(signal: Signal) {
 			releaseCandleReservation();
 			return;
 		}
-
 		candleReservation = reserveCandleTrigger(
 			symbol,
 			inferredSide,
@@ -5682,13 +4889,14 @@ async function handleSignal(signal: Signal) {
 		}
 		const forwardResult = await forwardToDecision(
 			symbol,
-			"scanner:signal",
+			source,
 			bridgeSignal,
 			{
 				candidateId: positionCycleCandidateId,
 				targetProfile: positionCycleTargetProfile,
         side: inferredSide,
 				rrReadOnly: llmGate.readOnly,
+				portfolio: portfolio ? { submit: portfolio, original: signal, effectiveGrade } : undefined,
 			},
 		);
 		const forwarded = forwardResult.forwarded;
@@ -5705,7 +4913,7 @@ async function handleSignal(signal: Signal) {
 				},
 			);
 		}
-		if (forwarded && !positionCycleTargetProfile) {
+		if (!portfolio && forwarded && !positionCycleTargetProfile) {
 			await simulateExecutablePaperCandidate({
 				symbol,
 				side: inferredSide,
@@ -5741,8 +4949,32 @@ async function handleSignal(signal: Signal) {
 			score: signal.score,
 		});
 	} finally {
-		if (shouldMarkProcessed && terminalEmitted)
-			await markSignalAsProcessed(signal.id).catch(() => {});
+		if (!terminalEmitted && terminalBridgeSignal) {
+			const policy = getForwardExecutionPolicy(terminalBridgeSignal);
+			const terminal = {
+				signalId: signal.id,
+				symbol: terminalSymbol,
+				grade: String(signal.grade || ""),
+				effectiveGrade: terminalEffectiveGrade,
+				direction:
+					terminalSide === "long" || terminalSide === "short"
+						? terminalSide
+						: undefined,
+				route: "blocked",
+				reasonCode: "bridge_terminal_unaccepted",
+				accepted: false,
+				createdAt: getChinaTimeISO(),
+				forwardOriginalDecision: policy.originalDecision,
+				executionPolicy: policy.executionPolicy,
+				riskFamilies: policy.riskFamilies,
+			} satisfies ScannerBridgeTerminalEvent;
+			try {
+				await recordBridgeTerminal(dbClient, terminal);
+				scannerEventBus.emit("scanner:bridge_terminal", terminal);
+			} catch (error) {
+				logger.warn(`桥接兜底终态未能持久化或通知，占位保留: ${errorMessage(error)}`);
+			}
+		}
 	}
 }
 
@@ -6131,20 +5363,28 @@ async function handleScalpQuantSignal(signal: Signal) {
 	}
 }
 
-export async function installScannerSignalBridge(isCurrent = () => true) {
-	if (installed || !isCurrent()) return;
+export async function installScannerSignalBridge(isCurrent = () => true, portfolio?: PortfolioSink) {
+	if (!isCurrent()) return;
+	if (installed) {
+		if (!portfolio || portfolio === portfolioSink) return;
+		uninstallScannerSignalBridge();
+	}
 	if (!(await isTradingLoopsEnabled())) {
 		logger.info("自动交易循环总开关已关闭，跳过安装 Scanner 桥接");
 		return;
 	}
 	await refreshBridgeConfig();
-	if (installed || !isCurrent()) return;
+	if (!isCurrent()) return;
+	if (installed) {
+		if (!portfolio || portfolio === portfolioSink) return;
+		uninstallScannerSignalBridge();
+	}
 
 	signalListener = (signal: Signal) => {
-		void handleSignal(signal);
+		void handleSignal(signal, portfolio);
 	};
 	highQualityListener = (signal: Signal) => {
-		void handleHighQualitySignal(signal);
+		void handleHighQualitySignal(signal, portfolio);
 	};
 	scalpQuantListener = (signal: Signal) => {
 		void handleScalpQuantSignal(signal);
@@ -6157,10 +5397,11 @@ export async function installScannerSignalBridge(isCurrent = () => true) {
 
 	scannerEventBus.on("scanner:signal", signalListener);
 	scannerEventBus.on("scanner:high_quality_signal", highQualityListener);
-	scannerEventBus.on("scanner:scalp_quant_signal", scalpQuantListener);
+	if (!portfolio) scannerEventBus.on("scanner:scalp_quant_signal", scalpQuantListener);
 	scannerEventBus.on("config:scanner_updated", configListener);
+	portfolioSink = portfolio;
 	installed = true;
-	logger.info("Scanner 到 LLM/直接开仓桥接已安装");
+	logger.info(portfolio ? "Scanner 到组合 AI 桥接已安装" : "Scanner 到 LLM/直接开仓桥接已安装");
 }
 
 export function uninstallScannerSignalBridge() {
@@ -6177,6 +5418,7 @@ export function uninstallScannerSignalBridge() {
 	highQualityListener = null;
 	scalpQuantListener = null;
 	configListener = null;
+	portfolioSink = undefined;
 	installed = false;
 	logger.info("Scanner 到 LLM/直接开仓桥接已卸载");
 }

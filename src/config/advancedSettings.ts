@@ -22,6 +22,7 @@ export const ADVANCED_GROUPS: Record<string, { label: string; tab: string }> = {
   api: { label: "接口缓存与响应预算", tab: "tab-system-advanced" },
   jobs: { label: "后台任务与行情缓存", tab: "tab-system-advanced" },
   retention: { label: "数据保留与存储治理", tab: "tab-system-advanced" },
+  scannerLab: { label: "扫描器回测与快照采集", tab: "tab-backtest-advanced" },
   backtest: { label: "回测数据与验证门槛", tab: "tab-backtest-advanced" },
   simulation: { label: "回测模拟与稳健性检验", tab: "tab-backtest-advanced" },
   backtestAi: { label: "回测 AI 与任务预算", tab: "tab-backtest-advanced" },
@@ -98,7 +99,8 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   b("execution", "OPEN_POSITION_STATE_CHECK_BLOCK_ON_ERROR", "状态自检接口报错时保守阻断", true, "开仓前状态自检查询失败时默认 fail-closed 拒绝开仓。"),
   b("execution", "FORWARD_BLOCK_AS_HARD_GATE", "前向验证阻断作为硬门槛", true, "将前向验证阻断结果用于开仓硬检查；关闭会改变开仓准入，其他风险检查仍保留。"),
   b("execution", "BINANCE_QUANT_BUDGET_IOC_ENABLED", "Binance 量化预算受限改用保护 IOC", false, "当市价保守滑点预算触发盈亏比拦截、但实时盘口仍满足阈值时，自动改用固定 0.03% 限价保护 IOC 下单；绝不放宽风控。"),
-  b("execution", "QUANT_AUTO_LOWER_LEVERAGE", "量化超预算自动降杠杆", false, "默认杠杆受交易所档位或风险预算限制时，允许按既定规则自动尝试更低杠杆而非直接放弃开仓；绝不提高杠杆或放宽单笔止损上限。"),
+  { ...t("execution", "QUANT_ENTRY_COMPATIBILITY_MODE", "量化开仓兼容模式", "observe", "observe 仅记录预算与杠杆兼容告警；reject 严格拒绝超预算委托（启用量化超预算自动降杠杆前须设为拒绝模式）。", ["observe", "reject"]), optionLabels: { observe: "仅观察记录", reject: "严格拒绝" } },
+  b("execution", "QUANT_AUTO_LOWER_LEVERAGE", "量化超预算自动降杠杆", false, "默认杠杆受交易所档位或风险预算限制时，允许按既定规则自动尝试更低杠杆而非直接放弃开仓；须同时将量化开仓兼容模式设为严格拒绝。"),
   { ...t("execution", "QUANT_CANDIDATE_EXECUTION_MODE", "量化候选执行前评估模式", "observe", "观察记录模式仅在排序阶段记录盘口与数量评估，执行前硬检查仍生效；强拦截模式在候选筛选阶段即淘汰不可执行候选。", ["observe", "enforce"]), optionLabels: { observe: "观察记录", enforce: "强拦截" } },
   { ...t("quantTuning", "QUANT_ADX_REGIME_GATE_MODE", "量化小时 ADX 状态质量闸门", "shadow", "根据小时 ADX(14) 过滤低质量伪趋势与强单边误判震荡：趋势/突破要求不低于趋势门槛，均值回归要求不高于震荡门槛。影子模式仅记录证据。", ["off", "shadow", "block"]), optionLabels: { off: "关闭", shadow: "影子对照", block: "开启拦截" } },
   n("quantTuning", "QUANT_TREND_MIN_ADX", "趋势/突破最低小时 ADX(14)", 25, 0, 60, "趋势回踩与放量突破要求的小时 ADX(14) 下限；25 过滤无方向锯齿震荡，实证可显著削减假突破回撤。", false),
@@ -186,6 +188,8 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("jobs", "TRADABLE_UNIVERSE_EMPTY_TTL_MS", "空币种集合重查间隔（毫秒）", 60000, 10000, 3600000, "上游返回空集合时的短缓存期限，避免持续密集重试。"),
   n("jobs", "NOTIFICATION_DEDUP_WINDOW_MS", "通知去重窗口（毫秒）", 1800000, 0, 86400000, "相同通知在此窗口内抑制重复发送；1800000 表示 30 分钟。"),
   b("retention", "DATA_RETENTION_ENABLED", "启用定时数据保留清理", true, "每小时按小批次清理超期过程表与评估表并执行增量空间回收；永久保留订单、成交、持仓、资金费和研究窗口账本。"),
+  n("retention", "DATA_RETENTION_GATE_DAYS", "扫描过程保留天数", 14, 0, 3650, "清理过期的扫描候选、聚合和前瞻诊断。保留关联交易、风控和待结算证据。0 关闭扫描过程的时间及行数清理。"),
+  n("retention", "DATA_RETENTION_SNAPSHOT_DAYS", "组合快照在线保留天数", 60, 0, 3650, "到期后压缩归档无交易关联的已结束快照。历史详情自动还原，成交与订单回执永久保留。0 关闭归档。"),
   n("retention", "DATA_RETENTION_PROCESS_DAYS", "过程类数据保留天数", 30, 1, 3650, "trading_signals、regime_signals、已处理 market_signals 及量化评估日志的默认保留天数。"),
   n("retention", "DATA_RETENTION_EVALUATION_DAYS", "评估类数据保留天数", 90, 1, 3650, "已完成的前向评估、门控影子结算结果与信号复盘的默认保留天数。"),
   n("retention", "DATA_RETENTION_BATCH_SIZE", "单批清理记录数", 500, 1, 5000, "每次短事务最多删除的行数，避免大事务阻塞实时交易写入。"),
@@ -196,6 +200,13 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("retention", "RUNTIME_MONITORING_SLOW_FILTER_MS", "慢过滤器写盘阈值（毫秒）", 500, 50, 60000, "仅耗时达到此阈值或报错的过滤器事件写入 runtime-monitoring.jsonl，控制诊断日志体积。"),
   b("retention", "RUNTIME_MONITORING_VERBOSE_FILTERS", "全量记录过滤器运行日志", false, "开启后所有过滤器开始/结束事件均写入 runtime-monitoring.jsonl，仅短时排障使用，注意磁盘增长。"),
   b("retention", "EXECUTION_COST_EVIDENCE_INCLUDE_PASSIVE_QUOTES", "落库被动盘口成本采样", false, "默认仅在真实开平仓生命周期内写入盘口与合约成本证据；开启后会记录全部被动采样，显著增大日志体积。"),
+  b("scannerLab", "SCANNER_LAB_CAPTURE", "采集扫描快照", true, "关闭后停止新增快照，已有快照仍可回放。不会启停扫描器。"),
+  { ...t("scannerLab", "SCANNER_LAB_SOURCE", "默认回放数据", "history", "重载后在回测页读取当前参数。不修改实盘扫描参数。", ["history","capture"]), optionLabels: { history:"合约 K 线近似", capture:"实采扫描快照" } },
+  t("scannerLab", "SCANNER_LAB_SYMBOLS", "默认回放币种", "BTC,ETH", "最多三个币种，用英文逗号分隔。币种数乘回看小时数不能超过 96。"),
+  n("scannerLab", "SCANNER_LAB_HOURS", "默认回看小时数", 24, 1, 72, "最多 72 小时，币种数乘回看小时数不能超过 96。"),
+  n("scannerLab", "SCANNER_LAB_FEE_BPS", "单边手续费（基点）", 5, 0, 100, "仅用于扫描器回放，往返扣除两次。", false),
+  n("scannerLab", "SCANNER_LAB_SLIPPAGE_BPS", "单边滑点（基点）", 2, 0, 200, "仅用于扫描器回放，往返扣除两次。", false),
+  t("scannerLab", "SCANNER_LAB_HORIZON", "默认评估窗口（分钟）", "60", "只切换报告的初始显示窗口，三个窗口均会计算。", ["15","60","240"]),
   b("backtest", "BACKTEST_FUNDING_HISTORY_FETCH_ENABLED", "回补历史资金费率", true, "回测数据准备时允许获取历史资金费率。"),
   n("backtest", "BACKTEST_FUNDING_INTERVAL_HOURS", "资金费率结算间隔兜底（小时）", 8, 1, 24, "缺少结算间隔信息时使用，不覆盖交易所明确提供的结算时间。", false),
   b("backtest", "INTELLIGENT_BACKTEST_BLOCK_DATA_GAPS", "数据缺口阻断验证通过", true, "数据缺口达到阈值时阻止验证通过，避免用不完整样本上线。"),
@@ -226,12 +237,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("simulation", "BACKTEST_STRESS_SEED", "压力抽样种子", 20261018, 1, 2147483647, "实验入队冻结，重复计算使用相同伪随机序列。"),
   n("simulation", "BACKTEST_STRESS_ITERATIONS", "压力抽样次数", 200, 50, 1000, "同时计算逐笔和时间块重采样。"),
   n("simulation", "BACKTEST_STRESS_BLOCK_HOURS", "时间块长度（小时）", 24, 1, 168, "按 UTC 固定时段聚合含空块；选参前固定，不按留出结果调整。"),
-  n("backtestAi", "BACKTEST_LLM_MAX_TOKENS", "回测分析最大输出 Token", 900, 100, 32768, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_LLM_TEMPERATURE", "回测分析温度", .1, 0, 2, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。", false),
-  n("backtestAi", "BACKTEST_LLM_TIMEOUT_MS", "回测分析超时（毫秒）", 12000, 1000, 600000, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_MAX_TOKENS", "回测提案最大输出 Token", 1200, 100, 32768, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_TEMPERATURE", "回测提案温度", .25, 0, 2, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。", false),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_TIMEOUT_MS", "回测提案超时（毫秒）", 15000, 1000, 600000, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
   n("backtestAi", "INTELLIGENT_BACKTEST_PERF_WARN_MS", "回测总耗时告警（毫秒）", 60000, 1, 86400000, "回测耗时超过阈值记录性能告警，不主动停止回测。"),
   n("backtestAi", "INTELLIGENT_BACKTEST_STAGE_WARN_MS", "回测阶段耗时告警（毫秒）", 20000, 1, 86400000, "单阶段耗时超过阈值记录性能告警。"),
   b("quantResearch", "QUANT_RESEARCH_PIPELINE_ENABLED", "启用量化规则自动研究流水线", false, "定时拉取连续 K 线、执行独立样本外 OOS 研究、自动注册通过版本并启动影子对照；绝不自动启用实盘规则。"),
@@ -310,11 +315,31 @@ export function validateAdvancedValue(setting: AdvancedSetting, input: unknown):
   if (setting.type === "boolean" && !["true", "false"].includes(value)) throw new Error(`${setting.label}：必须为 true 或 false`);
   if (setting.options && !setting.options.includes(value)) throw new Error(`${setting.label}：选项无效`);
   if (value.length > 500 || /[\r\n\x00]/.test(value)) throw new Error(`${setting.label}：文本过长或含控制字符`);
+  if (setting.key === "SCANNER_LAB_SYMBOLS") {
+    const symbols = value.toUpperCase().split(/[,，]/).map(v => v.trim().replace(/_?USDT$/, ""));
+    if (symbols.length > 3 || new Set(symbols).size !== symbols.length || symbols.some(v => !/^[A-Z0-9]{1,20}$/.test(v) || v.endsWith("USDT")))
+      throw new Error("请输入一至三个不同的币种，用英文逗号分隔");
+    return symbols.join(",");
+  }
   if (setting.key === "DEFAULT_COMPOSITE_SYMBOLS" && !/^[A-Z0-9]+(?:,[A-Z0-9]+)*$/.test(value)) throw new Error("默认预警币种须使用大写币种代码及英文逗号");
   return value;
 }
 
+export function scannerLabDefaults() {
+  const env = process.env;
+  return {
+    source: env.SCANNER_LAB_SOURCE === "capture" ? "capture" : "history",
+    symbols: env.SCANNER_LAB_SYMBOLS || "BTC,ETH",
+    hours: Number(env.SCANNER_LAB_HOURS ?? 24),
+    fee: Number(env.SCANNER_LAB_FEE_BPS ?? 5),
+    slippage: Number(env.SCANNER_LAB_SLIPPAGE_BPS ?? 2),
+    horizon: Number(env.SCANNER_LAB_HORIZON ?? 60),
+  };
+}
+
 export function validateAdvancedRelations(values: Record<string, string>): void {
+  if (values.SCANNER_LAB_SYMBOLS?.split(/[,，]/).length * Number(values.SCANNER_LAB_HOURS) > 96)
+    throw new Error("币种数乘回看小时数不能超过 96");
   for (const [fresh, stale] of [["API_PRICE_CACHE_TTL_MS", "API_PRICE_STALE_TTL_MS"], ["API_SCANNER_STATUS_CACHE_TTL_MS", "API_SCANNER_STATUS_STALE_TTL_MS"]]) {
     if (Number(values[stale]) < Number(values[fresh])) throw new Error(`${stale} 必须不小于 ${fresh}`);
   }

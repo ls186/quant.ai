@@ -18,9 +18,7 @@
 }
 :is(#tab-scan, #tab-tokenized-equities, #tab-paper, #tab-ai-logs, #tab-config, #tab-quant) .cyber-input:not(#tab-intelligent-backtest *) {
   border-radius: 0;
-  font-family: var(--font-cn-sans), sans-serif;
   font-size: 13px;
-  background: #0b1520;
 }
 :is(#tab-scan, #tab-tokenized-equities, #tab-paper, #tab-ai-logs, #tab-config, #tab-quant) :is(button, input, select, summary):not(#tab-intelligent-backtest *):focus-visible {
   outline: 2px solid var(--neon-cyan);
@@ -42,7 +40,8 @@
   margin: 0;
   font: 500 16px/1.4 var(--font-display), var(--font-cn-sans);
 }
-:is(#tab-paper, #tab-ai-logs, #tab-tokenized-equities, #tab-diagnostics) .workspace-subtitle {
+:is(#tab-paper, #tab-ai-logs, #tab-tokenized-equities, #tab-diagnostics) .workspace-subtitle,
+#tab-ai-logs .workspace-heading p {
   margin: 4px 0 0;
   color: #93aab8;
   font: 13px/1.5 var(--font-cn-sans);
@@ -517,4 +516,32 @@
 }
 @media (prefers-reduced-motion: reduce) {
   #tab-news-insight .ni-fold-summary::before { transition: none; }
+}
+
+/* Keep each tool within its grid cell even when translated labels wrap. */
+#tab-diagnostics #preview-form .workspace-field,
+#tab-tokenized-equities .tokenized-market-toolbar .workspace-field,
+#tab-scan .scan-filter-fields .workspace-field {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  #tab-scan .scan-filter-fields,
+  #tab-tokenized-equities .tokenized-market-toolbar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #tab-scan .scan-filter-fields .cyber-btn,
+  #tab-tokenized-equities .tokenized-market-toolbar .cyber-btn {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #tab-tokenized-equities #tokenized-contract-market-reload { grid-column: 1 / -1; }
+}
+#tab-diagnostics #preview-form .stat-label {
+  white-space: normal;
+  flex-wrap: wrap;
+}
+@media (max-width: 768px) {
+  #preview-form .config-help-trigger { margin-inline-end: 11px; }
 }

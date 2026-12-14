@@ -1,10 +1,13 @@
 import type { Client, InValue } from '@libsql/client';
+import {archiveSnapshots,archiveSchema} from './portfolioArchive';
 import { setImmediate } from 'node:timers/promises';
 
 const DAY_MS = 86_400_000;
 export interface RetentionConfig {
   enabled: boolean;
   processDays: number;
+  snapshotDays?: number;
+  gateDays?: number;
   evaluationDays: number;
   batchSize: number;
   maxBatches: number;
@@ -24,6 +27,8 @@ export function readRetentionConfig(env: Record<string, string | undefined> = pr
   }
   return {
     enabled: env.DATA_RETENTION_ENABLED !== 'false',
+    snapshotDays: env.DATA_RETENTION_SNAPSHOT_DAYS === '0' ? 0 : integer('DATA_RETENTION_SNAPSHOT_DAYS', 60, 3650),
+    gateDays: env.DATA_RETENTION_GATE_DAYS === '0' ? 0 : integer('DATA_RETENTION_GATE_DAYS', 14, 3650),
     processDays: integer('DATA_RETENTION_PROCESS_DAYS', 30, 3650),
     evaluationDays: integer('DATA_RETENTION_EVALUATION_DAYS', 90, 3650),
     batchSize: integer('DATA_RETENTION_BATCH_SIZE', 500, 5000),
@@ -34,6 +39,7 @@ export function readRetentionConfig(env: Record<string, string | undefined> = pr
 
 // SQL identifiers/expressions are fixed in code. No caller-supplied table names.
 const policies = [
+  { table: 'scanner_gate_events', clock: 'julianday(created_at)', group: 'gate', guard: "stage IN ('pipeline','aggregator','forward')" },
   { table: 'trading_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
   { table: 'regime_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
   { table: 'market_signals', clock: 'timestamp', group: 'process', guard: 'processed = 1' },
@@ -69,25 +75,74 @@ const marketReferences = [
   ['paper_trades', "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.signalId') END", '1'],
 ] as const;
 
+async function gateSchemaSupported(db:Pick<Client,'execute'>) {
+  const columns = new Set((await db.execute('PRAGMA table_info(scanner_gate_events)')).rows.map(r => r.name));
+  return ['id','created_at','stage','signal_id'].every(key=>columns.has(key));
+}
+
+// The age policy and the scanner row cap must agree about protected evidence.
+function gateReferences(tables:Set<string>) {
+  const guards = ['1'];
+  if (tables.has('scanner_gate_shadow_outcomes')) guards.push(
+    'NOT EXISTS (SELECT 1 FROM scanner_gate_shadow_outcomes s WHERE s.gate_event_id=scanner_gate_events.id)');
+  if (tables.has('market_signals')) guards.push(
+    'NOT EXISTS (SELECT 1 FROM market_signals m WHERE m.id=scanner_gate_events.signal_id)');
+  for (const [table,column,predicate] of marketReferences) {
+    if (tables.has(table)) guards.push(`NOT EXISTS (SELECT 1 FROM ${table} WHERE ${column}=scanner_gate_events.signal_id AND (${predicate}))`);
+  }
+  return guards.join(' AND ');
+}
+
+export async function trimGateDiagnostics(db:Pick<Client,'execute'>,cap:number,config=readRetentionConfig()) {
+  if (!config.enabled || !(config.tableDays?.scanner_gate_events ?? config.gateDays) || !Number.isSafeInteger(cap) || cap<1) return;
+  const tables=new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>String(r.name)));
+  const indexes=await retentionIndexes(db);
+  if (marketReferences.some(([table])=>tables.has(table) && !indexes.has('idx_retention_ref_'+table))) return;
+  const guard=gateReferences(tables);
+  // Leave old records if the schema or time cannot be verified.
+  await db.execute({sql:`DELETE FROM scanner_gate_events WHERE id IN (
+    SELECT id FROM scanner_gate_events WHERE (created_at,id)<(
+      SELECT created_at,id FROM scanner_gate_events ORDER BY created_at DESC,id DESC LIMIT 1 OFFSET ?)
+      AND julianday(created_at)>0 AND ${policies[0].guard} AND ${guard}
+      ORDER BY created_at,id LIMIT ?)`,args:[cap-1,config.batchSize]});
+}
+
 // Memory-only scan progress; a restart safely starts over. Never add maintenance state to a trading ledger.
 const scanCursors = new WeakMap<object, Map<string, { clock: number; rowid: number; days: number }>>();
 
-/** Explicit maintenance step; never called by the scheduler. Large index builds need a maintenance window. */
-export async function prepareRetentionIndexes(db: Pick<Client, 'execute'>, config?: RetentionConfig): Promise<void> {
-  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
-  for (const policy of policies) {
-    if (tables.has(policy.table) && config?.tableDays?.[policy.table] !== 0)
-      await db.execute(`CREATE INDEX IF NOT EXISTS idx_retention_${policy.table} ON ${policy.table}(${policy.clock})`);
+// Reuse existing time indexes and primary/leading reference keys.
+async function retentionIndexes(db:Pick<Client,'execute'>) {
+  const names=new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='index'")).rows.map(r=>String(r.name)));
+  if (names.has('idx_market_signals_timestamp')) names.add('idx_retention_market_signals');
+  const leading=(await db.execute(`SELECT t.name tbl,c.name col FROM sqlite_master t,
+    pragma_index_list(t.name) i,pragma_index_info(i.name) c
+    WHERE t.type='table' AND i.partial=0 AND c.seqno=0 AND t.name IN (${marketReferences.map(([name])=>"'"+name+"'").join(',')})`)).rows;
+  for (const [table,column] of marketReferences)
+    if (leading.some(r=>r.tbl===table && r.col===column)) names.add('idx_retention_ref_'+table);
+  return names;
+}
+
+// Startup prepares small tables only. Large index builds remain an explicit maintenance step.
+export async function prepareRetentionIndexes(db: Pick<Client,'execute'>, config?: RetentionConfig, startup=false): Promise<void> {
+  const tables=new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>String(r.name)));
+  const indexes=await retentionIndexes(db);
+  async function prepare(name:string,table:string,column:string) {
+    if (!tables.has(table) || indexes.has(name)) return;
+    if (startup && (await db.execute(`SELECT 1 FROM ${table} LIMIT 1 OFFSET 10000`)).rows.length) return;
+    await db.execute(`CREATE INDEX IF NOT EXISTS ${name} ON ${table}(${column})`);
   }
-  if (tables.has('market_signals') && config?.tableDays?.market_signals !== 0) {
-    for (const [table, column] of marketReferences) {
-      if (tables.has(table)) await db.execute(`CREATE INDEX IF NOT EXISTS idx_retention_ref_${table} ON ${table}(${column})`);
-    }
+  for (const policy of policies)
+    if (config?.tableDays?.[policy.table]!==0) await prepare('idx_retention_'+policy.table,policy.table,policy.clock);
+  if (tables.has('market_signals') || tables.has('scanner_gate_events'))
+    for (const [table,column] of marketReferences) await prepare('idx_retention_ref_'+table,table,column);
+  if (['ai_portfolio_cycles','account_risk_reservations','ai_position_theses'].every(t=>tables.has(t))) {
+    for (const statement of archiveSchema.split(';').filter(sql=>sql.trim())) await db.execute(statement);
   }
 }
 
 export interface RetentionResult {
   dry: boolean;
+  archive?: Awaited<ReturnType<typeof archiveSnapshots>>;
   deletedCount: number;
   tables: Array<{ table: string; deletedCount: number; matchedCount?: number }>;
   errors: Array<{ table: string; message: string }>;
@@ -95,13 +150,15 @@ export interface RetentionResult {
 
 /** Preview by default. Each DELETE is an independent short transaction, never a full-table purge. */
 export async function cleanupRetainedData(
-  db: Pick<Client, 'execute'>,
+  db: Pick<Client, 'execute'> & Partial<Pick<Client,'transaction'>>,
   config: RetentionConfig,
   options: { dry?: boolean; now?: number; signal?: AbortSignal } = {},
 ): Promise<RetentionResult> {
   // Also validate programmatic callers before constructing any SQL.
   const validated = readRetentionConfig({
     DATA_RETENTION_ENABLED: String(config.enabled),
+    DATA_RETENTION_GATE_DAYS: String(config.gateDays ?? 14),
+    DATA_RETENTION_SNAPSHOT_DAYS: String(config.snapshotDays ?? 60),
     DATA_RETENTION_PROCESS_DAYS: String(config.processDays),
     DATA_RETENTION_EVALUATION_DAYS: String(config.evaluationDays),
     DATA_RETENTION_BATCH_SIZE: String(config.batchSize),
@@ -113,14 +170,15 @@ export async function cleanupRetainedData(
   const result: RetentionResult = { dry: options.dry !== false, deletedCount: 0, tables: [], errors: [] };
   if (!config.enabled || options.signal?.aborted) return result;
   const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
-  const indexes = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='index'")).rows.map(r => String(r.name)));
+  const indexes = await retentionIndexes(db);
   let cursors = scanCursors.get(db);
   if (!cursors) { cursors = new Map(); scanCursors.set(db, cursors); }
   for (const policy of policies) {
     if (options.signal?.aborted) break;
     if (!tables.has(policy.table)) continue;
-    const days = validated.tableDays?.[policy.table] ?? (policy.group === 'process' ? validated.processDays : validated.evaluationDays);
+    const days = validated.tableDays?.[policy.table] ?? (policy.group === 'gate' ? validated.gateDays! : policy.group === 'process' ? validated.processDays : validated.evaluationDays);
     if (days === 0) continue;
+    if (policy.group === 'gate' && !(await gateSchemaSupported(db))) continue;
     const entry: RetentionResult['tables'][number] = { table: policy.table, deletedCount: 0 };
     result.tables.push(entry);
     try {
@@ -129,6 +187,10 @@ export async function cleanupRetainedData(
       };
       requireIndex(`idx_retention_${policy.table}`);
       const guards: string[] = [policy.guard];
+      if (policy.group === 'gate') {
+        for (const [table] of marketReferences) if (tables.has(table)) requireIndex('idx_retention_ref_'+table);
+        guards.push(gateReferences(tables));
+      }
       const protectReference = async (table: string, column: string, predicate = '1') => {
         if (!tables.has(table)) return;
         requireIndex(`idx_retention_ref_${table}`);
@@ -192,6 +254,15 @@ export async function cleanupRetainedData(
     } catch (error) {
       // Fail closed for this table, report it, and allow unrelated process tables to progress.
       result.errors.push({ table: policy.table, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  if (!options.signal?.aborted && validated.snapshotDays && tables.has('ai_portfolio_cycles')) {
+    try {
+      result.archive = await archiveSnapshots(db, {days:validated.snapshotDays,now,dry:result.dry,
+        limit:Math.min(100,validated.batchSize * validated.maxBatches),signal:options.signal});
+      if (result.archive.failed) result.errors.push({table:'ai_portfolio_cycles',message:`${result.archive.failed} snapshots could not be verified or archived`});
+    } catch (error) {
+      result.errors.push({table:'ai_portfolio_cycles',message:error instanceof Error ? error.message : String(error)});
     }
   }
   return result;

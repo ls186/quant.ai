@@ -412,22 +412,7 @@ ${tradesCompact}
 • createIndicatorAlertTask: 创建指标预警任务（MACD/RSI/成交量/ATR，命中后触发一次交易决策）
   - 参数: symbol、rules（规则数组）、timeframe、expires_minutes、logic（and/or）、require_count（至少命中数）、cooldown_seconds（每币种冷却秒数）、min_candles_cooldown（K线去重）
 
-• setStopLossRules: 设置止损阈值（按symbol或ALL）
-  - 参数: symbol、low/mid/high（负值%）
-
-• setTrailingStopRules: 设置移动止盈三级规则
-  - 参数: level1/2/3 { trigger, stopAt }（%）
-
-• setPartialTakeProfitRules: 设置分批止盈三阶段
-  - 参数: stage1/2/3 { trigger, closePercent }（%）
-
-• setMonitoringConfig: 设置冷却/最小持仓/ATR因子/缓冲
-  - 参数: cooldownMs、minHoldMs、stopLossPriorityBuffer、atr因子
-
-• resetRiskConfigToStrategyDefaults: 清除覆盖恢复策略默认
-
-• emergencyStopLoss: 紧急止损（绕过最小持仓保护）
-  - 参数: symbol、closePercent（1-100）
+• 风控参数和紧急保护由独立监控管理，模型只能报告风险。
 
 • getOpenInterest: 获取合约持仓量（OI）
   - 参数: symbol（币种）
@@ -533,9 +518,7 @@ export function generateTradingPrompt(data: {
   const decisionActionLine = canAiClosePosition
     ? "1. 分析持仓管理需求（止损/止盈/加仓）→ 调用 closePosition / openPosition 执行"
     : "1. 分析持仓风险和加仓需求 → 不主动平仓；如需加仓才调用 openPosition";
-  const riskConfigActionLine = canAiClosePosition
-    ? "4. 风控参数管理 → 调用 set*Rules / setMonitoringConfig；极端风险 → 调用 emergencyStopLoss"
-    : "4. 风控参数管理 → 调用 set*Rules / setMonitoringConfig；极端风险只报告并交由自动监控执行";
+  const riskConfigActionLine = "4. 报告风险，由独立监控执行保护并由管理员调整参数";
 
   // 如果是AI自主策略，使用极简的提示词格式
   if (strategy === "ai-autonomous") {
@@ -611,15 +594,7 @@ ${isCodeLevelProtectionEnabled ? (allowAiOverride ? `│                        
 │   • 盈利${params.trailingStop.level3.trigger}%→止损线${params.trailingStop.level3.stopAt}%   │`}
 └─────────────────────────────────────────┘
 
-【动态风控工具】
-• setStopLossRules: 按symbol/ALL设置止损线（负值%）
-• setTrailingStopRules: 设置三级移动止盈（trigger/stopAt）
-• setPartialTakeProfitRules: 设置分批止盈（stage1/2/3）
-• setMonitoringConfig: 设置冷却/最小持仓/ATR因子/缓冲
-• resetRiskConfigToStrategyDefaults: 清除覆盖恢复默认
-• emergencyStopLoss: 紧急止损（绕过最小持仓保护）
-
-建议：开新仓或行情剧烈变化时，优先调用以上工具设定/调整参数；出现极端风险时立即调用 emergencyStopLoss。
+【动态风控】由独立监控负责，模型不得更改保护与监控参数。
 
 【决策流程 - 按优先级执行】
 (1) 持仓管理（最优先）：
@@ -1465,7 +1440,7 @@ ${toolsChunk}
 
 可用工具：
 - 市场数据：getMarketPrice、getTechnicalIndicators、getFundingRate、getOrderBook
-- 持仓管理：checkOpenEligibility（只读资格检查）、openPosition（市价单）、closePosition（市价单）、cancelOrder
+- 持仓管理：checkOpenEligibility（只读资格检查）、openPosition（市价单）、closePosition（市价单）、cancelRestingLimitOrder（仅本人授权挂单）
 - 账户信息：getAccountBalance、getPositions、getOpenOrders
 - 风险分析：calculateRisk、checkOrderStatus
 
@@ -1635,7 +1610,6 @@ export async function createTradingAgent(intervalMinutes: number = 5, marketData
     getDecisionExecutionState()?.scannerEntryRecheck ? tradingTools.scannerPrecheckedOpenTool : tradingTools.openPositionTool,
     tradingTools.placeRestingLimitOrderTool,
     tradingTools.cancelRestingLimitOrderTool,
-    tradingTools.cancelOrderTool,
     tradingTools.getAccountBalanceTool,
     tradingTools.getPositionsTool,
     tradingTools.getOpenOrdersTool,
@@ -1645,15 +1619,17 @@ export async function createTradingAgent(intervalMinutes: number = 5, marketData
     tradingTools.createPriceAlertTaskTool,
     tradingTools.createIndicatorAlertTaskTool,
   ];
-  if (strategy !== "scanner-driven") tools.push(
-    tradingTools.autoSetDynamicRiskRulesTool, tradingTools.setStopLossRulesTool,
-    tradingTools.setTrailingStopRulesTool, tradingTools.setPartialTakeProfitRulesTool,
-    tradingTools.setMonitoringConfigTool, tradingTools.resetRiskConfigToStrategyDefaultsTool,
-  );
-
-  if (allowClosePositionTool) {
-    tools.push(tradingTools.closePositionTool, tradingTools.emergencyStopLossTool);
+  const scope=getDecisionExecutionState();
+  const observe=scope?.scannerAlertReadOnly || scope?.inventoryMismatch;
+  if(observe||scope?.scannerEntryRecheck||scope?.candidate){
+    for(const tool of [tradingTools.placeRestingLimitOrderTool,tradingTools.cancelRestingLimitOrderTool,
+        ...(observe?[tradingTools.openPositionTool,tradingTools.scannerPrecheckedOpenTool,tradingTools.syncPositionsTool,
+          tradingTools.buyTokenizedEquityPaperTool,tradingTools.sellTokenizedEquityPaperTool,
+          tradingTools.createPriceAlertTaskTool,tradingTools.createIndicatorAlertTaskTool]:[])]){
+      const i=tools.indexOf(tool);if(i>=0)tools.splice(i,1);
+    }
   }
+  if (allowClosePositionTool&&!observe) tools.push(tradingTools.closePositionTool);
 
   const agent = new Agent({
     name: "trading-agent",

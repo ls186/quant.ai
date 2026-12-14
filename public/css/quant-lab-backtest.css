@@ -1,7 +1,9 @@
-/* Scoped Dark-HUD styles for Quant Backtest Lab (#quant-lab-root) */
+/* Shared lab and decision history typography and dividers. */
+:root {
+  --ql-muted: var(--text-muted);
+  --ql-line: var(--line-subtle);
+}
 .quant-lab-root {
-  --ql-muted: #93aab8;
-  --ql-line: rgba(159, 194, 215, .16);
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -16,11 +18,7 @@
   min-width: 0;
   max-width: 100%;
 }
-.quant-lab-root [hidden],
-#tab-intelligent-backtest > .hud-panel > :not(#quant-lab-root),
-#tab-intelligent-backtest .panel-header[hidden],
-#tab-intelligent-backtest .backtest-workbench[hidden],
-#tab-intelligent-backtest #legacy-intelligent-backtest {
+.quant-lab-root [hidden] {
   display: none !important;
 }
 .ql-header {
@@ -33,6 +31,8 @@
   border-bottom: 1px solid var(--ql-line);
 }
 .ql-title-wrap {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -40,12 +40,11 @@
 }
 .ql-title {
   margin: 0;
-  font-family: var(--font-display);
-  font-size: 16px;
-  font-weight: 500;
+  font: var(--ui-title);
   color: var(--neon-cyan);
 }
 .ql-badge {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
@@ -53,7 +52,7 @@
   border: 1px solid var(--ql-line);
   color: var(--ql-muted);
   background: rgba(159, 194, 215, .07);
-  white-space: nowrap;
+  white-space: normal;
 }
 .ql-badge[data-tone="ok"] {
   color: var(--neon-green);
@@ -151,7 +150,8 @@
   font-size: 12px;
   color: var(--ql-muted);
 }
-.ql-field .cyber-input {
+.ql-field .cyber-input,
+#scanner-lab .cyber-input {
   min-height: 38px;
   width: 100%;
   box-sizing: border-box;
@@ -207,9 +207,7 @@
   color: var(--ql-muted);
 }
 .ql-kpi > strong {
-  font-size: 20px;
-  font-weight: 500;
-  font-family: var(--font-mono);
+  font: var(--ui-kpi);
   font-variant-numeric: tabular-nums;
 }
 .ql-kpi > small {

@@ -29,6 +29,32 @@ export function effectiveAccountSafetyMode(configured: string, halt: AccountHalt
  return halt.closeRequired || configured === "close_only" ? "close_only" : "pause_new_positions";
 }
 
+async function assertNoPendingPortfolioOrResting(db: Pick<Client, "execute">, includeOpenResting: boolean): Promise<void> {
+  const env = quantEnvironment().id;
+  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(row => String(row.name)));
+  if (tables.has("account_risk_reservations") &&
+      (await db.execute({ sql: "SELECT 1 FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled') LIMIT 1", args: [env] })).rows.length) {
+    throw new Error("组合风险预留仍待恢复核对，不能解除账户熔断");
+  }
+  if (tables.has("ai_portfolio_actions") &&
+      (await db.execute("SELECT 1 FROM ai_portfolio_actions WHERE status IN ('submitting','check_required') LIMIT 1")).rows.length) {
+    throw new Error("组合执行动作仍待核对，不能解除账户熔断");
+  }
+  if (tables.has("llm_resting_orders") &&
+      (await db.execute({
+        sql: includeOpenResting
+          ? "SELECT 1 FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','uncertain','open') LIMIT 1"
+          : "SELECT 1 FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','uncertain') LIMIT 1",
+        args: [env],
+      })).rows.length) {
+    throw new Error("被动限价挂单仍待恢复核对，不能解除账户熔断");
+  }
+  if (tables.has("position_action_intents") &&
+      (await db.execute("SELECT 1 FROM position_action_intents WHERE status NOT IN ('committed','failed') LIMIT 1")).rows.length) {
+    throw new Error("持仓执行意图仍待核对，不能解除账户熔断");
+  }
+}
+
 export async function clearAccountHaltAfterReconciliation(db: Client, client: {
   getPositions: (retries?: number, options?: { forceRefresh?: boolean }) => Promise<any[]>;
   getOpenOrders: () => Promise<any[]>;
@@ -43,6 +69,7 @@ export async function clearAccountHaltAfterReconciliation(db: Client, client: {
   if ((await pendingQuantOrders(db)).length) throw new Error("量化订单仍待恢复核对，不能解除账户熔断");
   if ((await pendingPositionCycleOrders(db)).length) throw new Error("扫描器开仓候选仍待恢复核对，不能解除账户熔断");
   if ((await pendingNativeProtections(db)).length) throw new Error("原生保护单仍待恢复核对，不能解除账户熔断");
+  await assertNoPendingPortfolioOrResting(db, true);
   if (!client.getOpenConditionalOrders) throw new Error("当前交易所未支持条件单核验，不能在线解除熔断");
   const tokenized = await readTokenizedStockExecutionOwnership(db, quantEnvironment().id);
   if (tokenized.pending.length || tokenized.positions.length || tokenized.legacyUnattributed)
@@ -61,6 +88,7 @@ export async function clearAccountHaltAfterReconciliation(db: Client, client: {
   if ((await pendingQuantOrders(db)).length) throw new Error("量化订单仍待恢复核对，不能解除账户熔断");
   if ((await pendingPositionCycleOrders(db)).length) throw new Error("扫描器开仓候选仍待恢复核对，不能解除账户熔断");
   if ((await pendingNativeProtections(db)).length) throw new Error("原生保护单仍待恢复核对，不能解除账户熔断");
+  await assertNoPendingPortfolioOrResting(db, true);
   const lastTokenized = await readTokenizedStockExecutionOwnership(db, quantEnvironment().id);
   if (lastTokenized.pending.length || lastTokenized.positions.length || lastTokenized.legacyUnattributed)
     throw new Error("美股代币合约状态在核验期间发生变化，不能解除账户熔断");

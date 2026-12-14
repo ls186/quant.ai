@@ -165,7 +165,7 @@ export function formatTradeHistoryCompact(tradeHistory: any[], maxRecords: numbe
   return output;
 }
 
-import { getQuantPositionOwnerTag } from "../quant/quantPositionOwnership";
+import { decisionOwnerLabel as getQuantPositionOwnerTag } from "../quant/quantPositionOwnership";
 
 /**
  * 格式化持仓信息为紧凑格式
