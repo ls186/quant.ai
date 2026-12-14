@@ -1,3 +1,4 @@
+import { scannerLabDefaults } from "../../config/advancedSettings";
 import { randomUUID, createHash } from "node:crypto";
 import { readFile, writeFile, rename, unlink, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -187,6 +188,7 @@ export async function scannerLabStatus() {
 		revision,
 		filters,
 		values,
+		defaults: scannerLabDefaults(),
 		unified: config.runtime.SCANNER_COOLDOWN_MODE === "unified",
 		mode: config.runtime.SCANNER_GRADE_MODE,
 		capture: {

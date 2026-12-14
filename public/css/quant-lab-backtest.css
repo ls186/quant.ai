@@ -31,6 +31,8 @@
   border-bottom: 1px solid var(--ql-line);
 }
 .ql-title-wrap {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -42,6 +44,7 @@
   color: var(--neon-cyan);
 }
 .ql-badge {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
@@ -49,7 +52,7 @@
   border: 1px solid var(--ql-line);
   color: var(--ql-muted);
   background: rgba(159, 194, 215, .07);
-  white-space: nowrap;
+  white-space: normal;
 }
 .ql-badge[data-tone="ok"] {
   color: var(--neon-green);

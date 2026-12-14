@@ -86,8 +86,6 @@
         revision = data.revision;
         for (const [group, info] of Object.entries(data.groups)) if (!sections.has(group)) makeSection(group, info);
         for (const setting of data.settings) {
-            // Kept in old experiment snapshots. The research assistant reads BACKTEST_RESEARCH_*.
-            if (/^BACKTEST_(?:PROPOSAL_)?LLM_(?:MAX_TOKENS|TEMPERATURE|TIMEOUT_MS)$/.test(setting.key)) continue;
             if (!sections.has(setting.group)) continue;
             let field = fields.get(setting.key);
             if (!field) {

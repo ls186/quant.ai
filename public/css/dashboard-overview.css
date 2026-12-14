@@ -188,3 +188,13 @@
 #tab-dashboard .asset-chart-key-wallet::before {
   background: var(--neon-yellow);
 }
+
+#tab-dashboard .decision-history-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 98px), 1fr));
+  overflow-wrap: anywhere;
+}
+#tab-dashboard .decision-history-card,
+#tab-dashboard .decision-history-title-row {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}

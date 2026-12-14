@@ -1,4 +1,7 @@
 // Run with node --import tsx scripts/scanner-lab.test.ts after building the isolated worker.
+import { createClient } from "@libsql/client";
+import { scannerLabDefaults } from "../src/config/advancedSettings";
+import { initializeAdvancedSettings, readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings } from "../src/services/advancedSettingsService";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { marketAt, historyWindow, type Bar } from "../src/backtesting/scannerLab/history";
@@ -65,3 +68,30 @@ assert(!/\bfetch\s*\(|@libsql|node:fs|node:http|from "openai"|node:child_process
 console.log(
 	"PASS scanner replay isolation, frozen time, same settings, missing data, filtering, cost and reversal checks",
 );
+
+async function testReplaySettings() {
+	const db = createClient({ url: "file::memory:?cache=shared" });
+	try {
+		await initializeAdvancedSettings(db);
+		const { revision, settings } = await readAdvancedSettings(db);
+		assert.equal(settings.filter(s => s.group === "scannerLab").length, 7);
+		assert(!settings.some(s => /^BACKTEST_(PROPOSAL_)?LLM_(MAX_TOKENS|TIMEOUT_MS|TEMPERATURE)$/.test(s.key)));
+		const save = (updates: Record<string,string>) => saveAdvancedSettings(db, { revision, updates });
+		await assert.rejects(save({ SCANNER_LAB_SYMBOLS: "BTC,BTCUSDT" }));
+		await assert.rejects(save({ SCANNER_LAB_SYMBOLS: "BTC,ETH", SCANNER_LAB_HOURS: "49" }));
+		await assert.rejects(save({ SCANNER_LAB_HORIZON: "120" }));
+		await assert.rejects(save({ SCANNER_LAB_FEE_BPS: "-1" }));
+		const before = scannerLabDefaults();
+		const saved = await save({ SCANNER_LAB_SYMBOLS: "btc, SOLUSDT", SCANNER_LAB_HOURS: "48",
+			SCANNER_LAB_SOURCE: "capture", SCANNER_LAB_FEE_BPS: "0", SCANNER_LAB_SLIPPAGE_BPS: "1.5",
+			SCANNER_LAB_HORIZON: "240", SCANNER_LAB_CAPTURE: "false" });
+		assert.deepEqual(scannerLabDefaults(), before);
+		await reloadAdvancedSettings(db, saved.revision, "scannerLab");
+		assert.deepEqual(scannerLabDefaults(), { symbols:"BTC,SOL", hours:48, fee:0, slippage:1.5, source:"capture", horizon:240 });
+		assert.equal(process.env.SCANNER_LAB_CAPTURE, "false");
+		console.log("PASS scanner defaults validation, persistence and group reload");
+	} finally {
+		db.close();
+	}
+}
+testReplaySettings().catch(error => { console.error(error); process.exitCode = 1; });

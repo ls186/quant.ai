@@ -22,6 +22,7 @@ export const ADVANCED_GROUPS: Record<string, { label: string; tab: string }> = {
   api: { label: "接口缓存与响应预算", tab: "tab-system-advanced" },
   jobs: { label: "后台任务与行情缓存", tab: "tab-system-advanced" },
   retention: { label: "数据保留与存储治理", tab: "tab-system-advanced" },
+  scannerLab: { label: "扫描器回测与快照采集", tab: "tab-backtest-advanced" },
   backtest: { label: "回测数据与验证门槛", tab: "tab-backtest-advanced" },
   simulation: { label: "回测模拟与稳健性检验", tab: "tab-backtest-advanced" },
   backtestAi: { label: "回测 AI 与任务预算", tab: "tab-backtest-advanced" },
@@ -199,6 +200,13 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("retention", "RUNTIME_MONITORING_SLOW_FILTER_MS", "慢过滤器写盘阈值（毫秒）", 500, 50, 60000, "仅耗时达到此阈值或报错的过滤器事件写入 runtime-monitoring.jsonl，控制诊断日志体积。"),
   b("retention", "RUNTIME_MONITORING_VERBOSE_FILTERS", "全量记录过滤器运行日志", false, "开启后所有过滤器开始/结束事件均写入 runtime-monitoring.jsonl，仅短时排障使用，注意磁盘增长。"),
   b("retention", "EXECUTION_COST_EVIDENCE_INCLUDE_PASSIVE_QUOTES", "落库被动盘口成本采样", false, "默认仅在真实开平仓生命周期内写入盘口与合约成本证据；开启后会记录全部被动采样，显著增大日志体积。"),
+  b("scannerLab", "SCANNER_LAB_CAPTURE", "采集扫描快照", true, "关闭后停止新增快照，已有快照仍可回放。不会启停扫描器。"),
+  { ...t("scannerLab", "SCANNER_LAB_SOURCE", "默认回放数据", "history", "重载后在回测页读取当前参数。不修改实盘扫描参数。", ["history","capture"]), optionLabels: { history:"合约 K 线近似", capture:"实采扫描快照" } },
+  t("scannerLab", "SCANNER_LAB_SYMBOLS", "默认回放币种", "BTC,ETH", "最多三个币种，用英文逗号分隔。币种数乘回看小时数不能超过 96。"),
+  n("scannerLab", "SCANNER_LAB_HOURS", "默认回看小时数", 24, 1, 72, "最多 72 小时，币种数乘回看小时数不能超过 96。"),
+  n("scannerLab", "SCANNER_LAB_FEE_BPS", "单边手续费（基点）", 5, 0, 100, "仅用于扫描器回放，往返扣除两次。", false),
+  n("scannerLab", "SCANNER_LAB_SLIPPAGE_BPS", "单边滑点（基点）", 2, 0, 200, "仅用于扫描器回放，往返扣除两次。", false),
+  t("scannerLab", "SCANNER_LAB_HORIZON", "默认评估窗口（分钟）", "60", "只切换报告的初始显示窗口，三个窗口均会计算。", ["15","60","240"]),
   b("backtest", "BACKTEST_FUNDING_HISTORY_FETCH_ENABLED", "回补历史资金费率", true, "回测数据准备时允许获取历史资金费率。"),
   n("backtest", "BACKTEST_FUNDING_INTERVAL_HOURS", "资金费率结算间隔兜底（小时）", 8, 1, 24, "缺少结算间隔信息时使用，不覆盖交易所明确提供的结算时间。", false),
   b("backtest", "INTELLIGENT_BACKTEST_BLOCK_DATA_GAPS", "数据缺口阻断验证通过", true, "数据缺口达到阈值时阻止验证通过，避免用不完整样本上线。"),
@@ -229,12 +237,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("simulation", "BACKTEST_STRESS_SEED", "压力抽样种子", 20261018, 1, 2147483647, "实验入队冻结，重复计算使用相同伪随机序列。"),
   n("simulation", "BACKTEST_STRESS_ITERATIONS", "压力抽样次数", 200, 50, 1000, "同时计算逐笔和时间块重采样。"),
   n("simulation", "BACKTEST_STRESS_BLOCK_HOURS", "时间块长度（小时）", 24, 1, 168, "按 UTC 固定时段聚合含空块；选参前固定，不按留出结果调整。"),
-  n("backtestAi", "BACKTEST_LLM_MAX_TOKENS", "回测分析最大输出 Token", 900, 100, 32768, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_LLM_TEMPERATURE", "回测分析温度", .1, 0, 2, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。", false),
-  n("backtestAi", "BACKTEST_LLM_TIMEOUT_MS", "回测分析超时（毫秒）", 12000, 1000, 600000, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_MAX_TOKENS", "回测提案最大输出 Token", 1200, 100, 32768, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_TEMPERATURE", "回测提案温度", .25, 0, 2, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。", false),
-  n("backtestAi", "BACKTEST_PROPOSAL_LLM_TIMEOUT_MS", "回测提案超时（毫秒）", 15000, 1000, 600000, "旧版兼容字段；当前受限研究使用 BACKTEST_RESEARCH_* 预算，采样温度固定为 0。"),
   n("backtestAi", "INTELLIGENT_BACKTEST_PERF_WARN_MS", "回测总耗时告警（毫秒）", 60000, 1, 86400000, "回测耗时超过阈值记录性能告警，不主动停止回测。"),
   n("backtestAi", "INTELLIGENT_BACKTEST_STAGE_WARN_MS", "回测阶段耗时告警（毫秒）", 20000, 1, 86400000, "单阶段耗时超过阈值记录性能告警。"),
   b("quantResearch", "QUANT_RESEARCH_PIPELINE_ENABLED", "启用量化规则自动研究流水线", false, "定时拉取连续 K 线、执行独立样本外 OOS 研究、自动注册通过版本并启动影子对照；绝不自动启用实盘规则。"),
@@ -313,11 +315,31 @@ export function validateAdvancedValue(setting: AdvancedSetting, input: unknown):
   if (setting.type === "boolean" && !["true", "false"].includes(value)) throw new Error(`${setting.label}：必须为 true 或 false`);
   if (setting.options && !setting.options.includes(value)) throw new Error(`${setting.label}：选项无效`);
   if (value.length > 500 || /[\r\n\x00]/.test(value)) throw new Error(`${setting.label}：文本过长或含控制字符`);
+  if (setting.key === "SCANNER_LAB_SYMBOLS") {
+    const symbols = value.toUpperCase().split(/[,，]/).map(v => v.trim().replace(/_?USDT$/, ""));
+    if (symbols.length > 3 || new Set(symbols).size !== symbols.length || symbols.some(v => !/^[A-Z0-9]{1,20}$/.test(v) || v.endsWith("USDT")))
+      throw new Error("请输入一至三个不同的币种，用英文逗号分隔");
+    return symbols.join(",");
+  }
   if (setting.key === "DEFAULT_COMPOSITE_SYMBOLS" && !/^[A-Z0-9]+(?:,[A-Z0-9]+)*$/.test(value)) throw new Error("默认预警币种须使用大写币种代码及英文逗号");
   return value;
 }
 
+export function scannerLabDefaults() {
+  const env = process.env;
+  return {
+    source: env.SCANNER_LAB_SOURCE === "capture" ? "capture" : "history",
+    symbols: env.SCANNER_LAB_SYMBOLS || "BTC,ETH",
+    hours: Number(env.SCANNER_LAB_HOURS ?? 24),
+    fee: Number(env.SCANNER_LAB_FEE_BPS ?? 5),
+    slippage: Number(env.SCANNER_LAB_SLIPPAGE_BPS ?? 2),
+    horizon: Number(env.SCANNER_LAB_HORIZON ?? 60),
+  };
+}
+
 export function validateAdvancedRelations(values: Record<string, string>): void {
+  if (values.SCANNER_LAB_SYMBOLS?.split(/[,，]/).length * Number(values.SCANNER_LAB_HOURS) > 96)
+    throw new Error("币种数乘回看小时数不能超过 96");
   for (const [fresh, stale] of [["API_PRICE_CACHE_TTL_MS", "API_PRICE_STALE_TTL_MS"], ["API_SCANNER_STATUS_CACHE_TTL_MS", "API_SCANNER_STATUS_STALE_TTL_MS"]]) {
     if (Number(values[stale]) < Number(values[fresh])) throw new Error(`${stale} 必须不小于 ${fresh}`);
   }

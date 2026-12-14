@@ -259,11 +259,11 @@
 			"</p></header>" +
 			'<div class="sl-layout"><form id="sl-form"><div class="sl-grid">' +
 			field("回放数据", select("source", source, { history: "合约 K 线近似", capture: "实采扫描快照" })) +
-			field("币种（最多 3 个）", input("symbols", "BTC, ETH", "text", 'maxlength="70"')) +
+			field("币种（最多 3 个）", input("symbols", state.defaults?.symbols ?? "BTC, ETH", "text", 'maxlength="70"')) +
 			field("结束时间（本地）", input("end", inputTime(Date.now()), "datetime-local")) +
-			field("回看小时数", input("hours", 24, "number", 'min="1" max="72"')) +
-			field("单边手续费（基点）", input("fee", 5, "number", 'step="any" min="0" max="100"')) +
-			field("单边滑点（基点）", input("slip", 2, "number", 'step="any" min="0" max="200"')) +
+			field("回看小时数", input("hours", state.defaults?.hours ?? 24, "number", 'min="1" max="72"')) +
+			field("单边手续费（基点）", input("fee", state.defaults?.fee ?? 5, "number", 'step="any" min="0" max="100"')) +
+			field("单边滑点（基点）", input("slip", state.defaults?.slippage ?? 2, "number", 'step="any" min="0" max="200"')) +
 			"</div><p>" +
 			t("以当前扫描参数为基线。最多 72 小时，币种数乘小时数不超过 96。") +
 			"</p>" +
@@ -629,6 +629,8 @@
 		render();
 		try {
 			state = await api();
+			source = state.defaults?.source ?? "history";
+			horizon = state.defaults?.horizon ?? 60;
 			report = null;
 			loading = false;
 			waiting = state.job?.state === "running" ? state.job.id : "";
