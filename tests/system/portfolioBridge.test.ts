@@ -26,6 +26,19 @@ const original: Signal = {
 	direction: "short", timestamp, metadata: {},
 	marketData: { assetClass: "crypto_perp", symbol: "TRX", timestamp, price: 1 },
 };
+// Production may disable global forward scoring. The additional route still needs fresh evidence.
+const {SignalAggregator} = await import("../../src/scanner/signals/signalAggregator");
+const {SignalScorer} = await import("../../src/scanner/signals/signalScorer");
+const {SignalDeduplicator} = await import("../../src/scanner/signals/signalDeduplicator");
+const dedup = new SignalDeduplicator();
+dedup.stop();
+const aggregator = new SignalAggregator(new SignalScorer(), dedup, {enableForwardEvaluation:false});
+const candidate = {symbol:original.symbol, timestamp, marketData:original.marketData, filterResults:[]};
+const forward = (required:boolean) => (aggregator as any).applyForwardEvaluation(candidate,87,"short",{},required);
+assert.equal(await forward(false),undefined);
+const evaluated = await forward(true);
+assert(Number.isFinite(evaluated.winProbability) && Number.isFinite(evaluated.riskReward) && Number.isFinite(evaluated.uncertainty));
+assert.equal(await forward(false),undefined);
 let calls = 0;
 const batcher = createPortfolioBatcher(batch => withPortfolioQuota(batch, async () => {
 	calls++;

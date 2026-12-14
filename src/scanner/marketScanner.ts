@@ -212,6 +212,7 @@ export class MarketScanner {
 	private config: MarketScannerConfig;
 	private isRunning: boolean = false;
 	private portfolioSource = false;
+	private controlledA = false;
 
 	/** In portfolio mode the independent quant scheduler retains ownership. */
 	ownsQuantScan() {
@@ -657,7 +658,9 @@ export class MarketScanner {
 
 				if (candidates.length > 0) {
 					// 生成信号
-					const aggregate = () => this.signalAggregator.generateSignals(candidates);
+					const ensureForward = this.portfolioSource && this.controlledA &&
+						await getRuntimeString("SCANNER_LLM_TRIGGER_MIN_GRADE", process.env.SCANNER_LLM_TRIGGER_MIN_GRADE || "A") === "S";
+					const aggregate = () => this.signalAggregator.generateSignals(candidates, ensureForward);
 					const signals = await withScannerTaskTimeout(
 						replay ? replay.run('aggregation', aggregate) : aggregate(),
 						processTimeoutMs,
@@ -1397,7 +1400,7 @@ export class MarketScanner {
 	/**
 	 * 启动扫描器
 	 */
-	async start(portfolioSource = false): Promise<void> {
+	async start(portfolioSource = false, controlledA = false): Promise<void> {
 		const startGeneration = this.lifecycleGeneration;
 		await this.configReadyPromise;
     if (symbolSideCooldownPolicy.mode === "unified") {
@@ -1428,6 +1431,7 @@ export class MarketScanner {
 
 		this.signalDeduplicator.start();
 		this.portfolioSource = portfolioSource;
+		this.controlledA = portfolioSource && controlledA;
 		this.isRunning = true;
 		this.stats.startTime = Date.now();
 

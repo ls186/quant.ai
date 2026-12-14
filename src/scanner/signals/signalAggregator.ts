@@ -3,6 +3,7 @@ import { liveSignalCooldown, cooldownCandidate } from '../utils/durableSignalCoo
 import { evaluateAntiChase } from '../utils/antiChase';
 import { scoreReachability } from '../utils/scoreReachability';
 import { AggregationEvidence } from '../utils/aggregationEvidence';
+import { controlledAScore } from "../reviewGate";
 import { forwardAtrCandidate, projectIndicatorCandidate } from '../utils/indicatorComparison';
 import { closedMacdEvent } from '../utils/closedMacdEvent';
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
@@ -287,7 +288,7 @@ export class SignalAggregator {
    * @param candidates 信号候选数组
    * @returns 最终信号数组
    */
-  async generateSignals(candidates: SignalCandidate[]): Promise<Signal[]> {
+  async generateSignals(candidates: SignalCandidate[], controlledA = false): Promise<Signal[]> {
     const signals: Signal[] = [];
     this.stats.candidatesProcessed += candidates.length;
     // 中文注释：收集“覆盖度不足（缺少信号层）”的符号，统一合并日志，避免刷屏
@@ -636,7 +637,8 @@ export class SignalAggregator {
 
       trace.enter("forward");
       const aggregatedDirection = this.getAggregatedDirection(candidate, { score, grade: finalGradeAC });
-      const forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison);
+      const forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
+        controlledA && controlledAScore(finalGradeAC, score) && candidate.marketData.assetClass !== "tokenized_equity_spot");
       if (forwardEvaluation) {
         const event = { candidate, evaluation: forwardEvaluation, score, grade: finalGradeAC };
         const captured = await saveForwardEvaluation(event);
@@ -1103,13 +1105,14 @@ export class SignalAggregator {
     score: number,
     direction?: "long" | "short",
     comparison?: Record<string, unknown>,
+    requirePortfolioEvidence = false,
   ): Promise<ForwardEvaluation | undefined> {
     const enabledRaw = await getRuntimeString(
       "FORWARD_EVAL_ENABLED",
       String(this.config.enableForwardEvaluation !== false),
     );
     const enabled = enabledRaw.toLowerCase() !== "false";
-    if (!enabled) {
+    if (!enabled && !requirePortfolioEvidence) {
       if (comparison) comparison.forward = { status: "not_evaluated", reason: "forward_disabled" };
       return undefined;
     }

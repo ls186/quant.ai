@@ -56,7 +56,7 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
             await installScannerSignalBridge(valid, Object.assign(batcher.submit, {controlledA: policy.controlledA === true}));
             if (!valid()) return;
             if (!getScannerSignalBridgeStatus().portfolio) throw Error("portfolio_bridge_conflict");
-            await scanner.start(true);
+            await scanner.start(true, policy.controlledA === true);
         } catch (error) {
             if (valid()) stop();
             throw error;

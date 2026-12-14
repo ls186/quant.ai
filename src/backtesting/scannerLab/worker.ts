@@ -99,7 +99,7 @@ async function main(input: any) {
 			return row.stats;
 		};
 		const candidates = await pipeline.process(frame.market);
-		const signals = await aggregator.generateSignals(candidates);
+		const signals = await aggregator.generateSignals(candidates, cfg.portfolioControlledA === true && cfg.llmTriggerMinGrade === "S");
 		const pending: any[] = [];
 		const outcomes = new Map<string, any>();
 		for (const market of frame.market) {

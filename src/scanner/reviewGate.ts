@@ -178,12 +178,16 @@ export function isGradeBReviewRoute(originalGrade: string, metadata: BridgeSigna
 	);
 }
 
+export function controlledAScore(grade: string, score: number) {
+	// Independent of position-cycle admission. Scores >= 90 are native S signals, even if downgraded upstream.
+	return grade === "A" && Number.isFinite(score) && score >= 86 && score < 90;
+}
+
 // Additional portfolio route only. Never upgrade a downgraded, blocked or incomplete signal.
 export function controlledAReview(original: string, effective: string, cfg: ScannerRuntimeConfig, signal: BridgeSignal) {
 	const f = signal.forwardEvaluation;
-	// Independent of position-cycle admission. Scores >= 90 are native S signals, even if downgraded upstream.
-	if (original !== "A" || effective !== "A" || cfg.llmTriggerMinGrade !== "S" ||
-		!gradeMeets(effective, cfg.bridgeMinGrade) || !Number.isFinite(signal.score) || signal.score < 86 || signal.score >= 90 ||
+	if (!controlledAScore(original, signal.score) || effective !== "A" || cfg.llmTriggerMinGrade !== "S" ||
+		!gradeMeets(effective, cfg.bridgeMinGrade) ||
 		!f || f.decision !== "pass" || getForwardExecutionPolicy(signal).executionPolicy !== "normal") return false;
 	const { winProbability: win, riskReward: rr, uncertainty } = f;
 	return typeof win === "number" && win >= cfg.llmReviewMinForwardWinProbability && win <= 1 &&
