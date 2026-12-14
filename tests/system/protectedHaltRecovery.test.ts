@@ -7,6 +7,11 @@ import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { recoverTransientReadHalt as recover } from "../../src/services/automaticHaltRecovery";
+import {
+  clearProtectedAccountHaltAfterManualReconciliation,
+  readProtectedHaltRecoveryPreview,
+} from "../../src/services/protectedHaltRecovery";
+import { AccountReconciliationReadError } from "../../src/services/exchangeReadFailure";
 import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
 import { NativeProtectionError, recordNativeProtectionFailure } from "../../src/services/nativeProtectionFailure";
 import { ExchangeReadUnavailableError } from "../../src/services/exchangeReadFailure";
@@ -174,3 +179,76 @@ for (const scenario of scenarios) {
   }
 }
 console.log(`PASS protected halt recovery: long/short and split positions, preserved manual gate, audit and ${scenarios.length} failure/concurrency guards`);
+
+// Manual audited recovery with verified protected open positions (e.g., autoRecoveryBlocked sync_position fault)
+{
+  const { db, client, now } = await fixture(true, "short");
+  try {
+    await recordNativeProtectionFailure(db, new NativeProtectionError("sync_position", "XRP_USDT", new Error("SQLITE_BUSY: database is locked")));
+    const halt = await getAccountHalt(db);
+    assert(halt && !halt.closeRequired);
+    assert.equal(await recover(db, client, now), false, "blocked protection fault must stay blocked for automatic recovery");
+    await assert.rejects(clearAccountHaltAfterReconciliation(db, client, halt), /仍有持仓/);
+
+    const preview = await readProtectedHaltRecoveryPreview(db);
+    assert.equal(preview.positions.length, 1);
+    assert.equal(preview.logicalPositions, 2);
+    assert.equal(preview.allLocallyProtected, true);
+    assert.equal(preview.positions[0].nativeStop?.id, "42");
+
+    const recovered = await clearProtectedAccountHaltAfterManualReconciliation(db, client, halt);
+    assert.equal(recovered.positions, 1);
+    assert.equal(recovered.logicalPositions, 2);
+    assert.equal(recovered.conditionalOrders, 1);
+    assert.equal(await getAccountHalt(db), null);
+    const audit = JSON.parse(String((await db.execute("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'")).rows[0].value));
+    assert.equal(audit.mode, "manual_protected_position_reconciled");
+    assert.equal(audit.recoveryBasis, "protected_positions");
+    assert.equal(audit.positions, 1);
+    assert.equal(audit.logicalPositions, 2);
+    assert.equal(audit.conditionalOrders, 1);
+    assert.equal(audit.protection[0].id, "42");
+    assert.equal(Number((await db.execute("SELECT SUM(quantity) AS n FROM positions")).rows[0].n), 4.2);
+  } finally { db.close(); }
+}
+
+// Manual protected recovery refusal guards
+const manualRefusals = [
+  "close_required", "expected_mismatch", "flat_exchange", "missing_stop", "extra_order",
+  "unmatched_local", "bad_equity", "retryable_read", "pending_exit",
+];
+for (const scenario of manualRefusals) {
+  const { db, client, remote } = await fixture();
+  try {
+    if (scenario === "close_required") await latchAccountHalt(db, "account_equity_floor_reached", true);
+    const halt = (await getAccountHalt(db))!;
+    let expected = halt;
+    if (scenario === "expected_mismatch") expected = { ...halt, reason: "other_reason" };
+    if (scenario === "flat_exchange") remote.length = 0;
+    if (scenario === "missing_stop") client.getProtectiveStop = async () => null;
+    if (scenario === "extra_order") {
+      const oldOrders = client.getPendingOrderRisk;
+      client.getPendingOrderRisk = async () => [...(await oldOrders()), { id: "99", contract: "XRP-USDT-SWAP", kind: "regular", reduceOnly: false }];
+    }
+    if (scenario === "unmatched_local") await db.execute("UPDATE positions SET quantity=4.1");
+    if (scenario === "bad_equity") client.getFuturesAccount = async () => ({ total: 1, unrealisedPnl: 0 });
+    if (scenario === "retryable_read") client.getProtectiveStop = async () => { throw new ExchangeReadUnavailableError("503 fixture"); };
+    if (scenario === "pending_exit") {
+      await db.execute("CREATE TABLE quant_exit_requests(position_uid TEXT)");
+      await db.execute("INSERT INTO quant_exit_requests VALUES('xrp-1')");
+    }
+    let caught: unknown;
+    try {
+      await clearProtectedAccountHaltAfterManualReconciliation(db, client, expected);
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof Error, `${scenario}: must reject`);
+    if (scenario === "retryable_read") {
+      assert(caught instanceof AccountReconciliationReadError && caught.retryable === true, "retryable read must surface as retryable reconciliation error");
+    }
+    assert(await getAccountHalt(db), `${scenario}: must retain halt`);
+    assert.equal((await db.execute("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'")).rows.length, 0, scenario);
+  } finally { db.close(); }
+}
+console.log(`PASS manual protected halt recovery: audited clear + preview + ${manualRefusals.length} safety guards`);

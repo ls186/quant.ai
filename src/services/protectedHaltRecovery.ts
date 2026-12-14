@@ -1,6 +1,6 @@
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
-import { ACCOUNT_HALT_KEY, checkAccountSafety, type AccountHalt } from "./accountSafety";
+import { ACCOUNT_HALT_KEY, checkAccountSafety, getAccountHalt, type AccountHalt } from "./accountSafety";
 import { NATIVE_PROTECTION_FAILURE_KEY, NativeProtectionError, recordNativeProtectionFailure } from "./nativeProtectionFailure";
 import { getRequiredNativeStopPrice } from "./nativeProtection";
 import { nativeProtectionPrefix, pendingNativeProtections } from "./nativeProtectionJournal";
@@ -11,11 +11,137 @@ import { quantEnvironment } from "../quant/environment";
 import { captureTradeExecutionState } from "../utils/tradeExecutionLock";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { canRecoverOperationalHalt, isReconciledHaltRecoveryEnabled, operationalRecoveryProof } from "./operationalHaltPolicy";
+import { readTokenizedStockExecutionOwnership } from "./tokenizedStockOrderOwnership";
+import { reconciliationRead } from "./exchangeReadFailure";
 
 type Reader = Pick<Client, "execute">;
 type RequiredStop = { contract: string; side: "long" | "short"; price: number; id: string };
 export type ProtectedRecoveryClient = Pick<IExchangeClient, "getPositions" | "getFuturesAccount"> &
   Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo">>;
+
+export const PROTECTED_HALT_RECOVERY_PHRASE = "保留已保护持仓解除熔断";
+
+export interface ProtectedHaltRecoveryPreviewPosition {
+  symbol: string;
+  contract: string;
+  side: "long" | "short";
+  quantity: number;
+  entryPrice: number;
+  leverage: number;
+  stopLoss: number | null;
+  nativeStop: { id: string; price: number | null } | null;
+}
+
+export interface ProtectedHaltRecoveryPreview {
+  environmentId: string;
+  logicalPositions: number;
+  positions: ProtectedHaltRecoveryPreviewPosition[];
+  allLocallyProtected: boolean;
+}
+
+export interface ProtectedManualRecoveryResult {
+  positions: number;
+  logicalPositions: number;
+  conditionalOrders: number;
+  protection: RequiredStop[];
+}
+
+export async function readProtectedHaltRecoveryPreview(db: Reader): Promise<ProtectedHaltRecoveryPreview> {
+  const environment = quantEnvironment();
+  const posRows = (await db.execute(
+    `SELECT exchange, symbol, side, quantity, entry_price, leverage, stop_loss
+     FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0 ORDER BY symbol, side, position_uid`,
+  )).rows;
+  const stopRows = (await db.execute(
+    "SELECT key, value FROM system_config WHERE key LIKE 'safety:native_stop:%'",
+  )).rows;
+  const stopMap = new Map<string, any>();
+  for (const row of stopRows) {
+    try {
+      stopMap.set(String(row.key), JSON.parse(String(row.value)));
+    } catch {
+      stopMap.set(String(row.key), null);
+    }
+  }
+  const grouped = new Map<string, {
+    symbol: string;
+    contract: string;
+    side: "long" | "short";
+    quantity: number;
+    notional: number;
+    leverage: number;
+    stopLoss: number | null;
+    valid: boolean;
+  }>();
+  for (const row of posRows) {
+    const symbol = String(row.symbol || "").trim().toUpperCase();
+    const side = row.side === "long" || row.side === "short" ? row.side : null;
+    const quantity = Number(row.quantity);
+    const entryPrice = Number(row.entry_price);
+    const leverage = Number(row.leverage);
+    const stopLoss = Number(row.stop_loss);
+    if (!symbol || !side || !Number.isFinite(quantity) || quantity <= 0) continue;
+    const contract = `${symbol}_USDT`;
+    const key = `${contract}:${side}`;
+    const existing = grouped.get(key);
+    const rowValid = row.exchange === environment.exchange &&
+      Number.isFinite(entryPrice) && entryPrice > 0 &&
+      Number.isFinite(leverage) && leverage > 0;
+    if (!existing) {
+      grouped.set(key, {
+        symbol,
+        contract,
+        side,
+        quantity,
+        notional: rowValid ? quantity * entryPrice : 0,
+        leverage: rowValid ? leverage : 0,
+        stopLoss: Number.isFinite(stopLoss) && stopLoss > 0 ? stopLoss : null,
+        valid: rowValid,
+      });
+    } else {
+      existing.quantity += quantity;
+      if (rowValid) existing.notional += quantity * entryPrice;
+      if (!rowValid || !closeEnough(existing.leverage, leverage)) existing.valid = false;
+      if (Number.isFinite(stopLoss) && stopLoss > 0) {
+        if (existing.stopLoss === null) existing.stopLoss = stopLoss;
+        else existing.stopLoss = side === "long" ? Math.max(existing.stopLoss, stopLoss) : Math.min(existing.stopLoss, stopLoss);
+      }
+    }
+  }
+  const positions: ProtectedHaltRecoveryPreviewPosition[] = [];
+  for (const [key, item] of grouped.entries()) {
+    const state = stopMap.get(`${nativeProtectionPrefix}${key}`);
+    const hasConfirmedStop = item.valid &&
+      state &&
+      state.environment === environment.id &&
+      state.contract === item.contract &&
+      state.side === item.side &&
+      typeof state.id === "string" &&
+      Boolean(state.id) &&
+      !state.pending &&
+      !state.cleanupPending &&
+      !(Array.isArray(state.retiredIds) && state.retiredIds.length > 0);
+    const stopPrice = hasConfirmedStop && Number.isFinite(Number(state.price)) && Number(state.price) > 0
+      ? Number(state.price)
+      : null;
+    positions.push({
+      symbol: item.symbol,
+      contract: item.contract,
+      side: item.side,
+      quantity: item.quantity,
+      entryPrice: item.quantity > 0 && item.notional > 0 ? item.notional / item.quantity : 0,
+      leverage: item.leverage,
+      stopLoss: item.stopLoss,
+      nativeStop: hasConfirmedStop ? { id: state.id, price: stopPrice } : null,
+    });
+  }
+  return {
+    environmentId: environment.id,
+    logicalPositions: posRows.length,
+    positions,
+    allLocallyProtected: positions.length > 0 && positions.every(item => item.nativeStop !== null),
+  };
+}
 
 export function isTransientReadHalt(halt: AccountHalt, failure: any): boolean {
   return halt.reason === "native_stop_verification_failed" && !halt.closeRequired &&
@@ -168,6 +294,149 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
         positions: positions.length, logicalPositions: before.positions.length, regularOrders: 0, conditionalOrders: expected.size,
         protection: [...expected.values()] }), new Date().toISOString()] });
     await tx.commit();
+  } catch (error) { await tx.rollback(); throw error; }
+  finally { tx.close(); }
+}
+
+/** Manual audited recovery that keeps verified natively-protected open positions without writing to the exchange. */
+export async function clearProtectedAccountHaltAfterManualReconciliation(
+  db: Client,
+  client: ProtectedRecoveryClient,
+  expectedHalt?: AccountHalt,
+): Promise<ProtectedManualRecoveryResult> {
+  const originalHalt = await getAccountHalt(db);
+  if (!originalHalt) {
+    if (expectedHalt) throw new Error("账户熔断已变化，请刷新后重试");
+    return { positions: 0, logicalPositions: 0, conditionalOrders: 0, protection: [] };
+  }
+  if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) {
+    throw new Error("账户熔断已变化，请刷新后重试");
+  }
+  if (originalHalt.closeRequired) {
+    throw new Error("当前熔断要求先平仓，不支持带仓解除");
+  }
+  if (!client.getPendingOrderRisk || !client.getProtectiveStop || !client.getContractInfo) {
+    throw new Error("交易所缺少完整挂单或止损核验能力，不能带仓解除熔断");
+  }
+  const started = Date.now(), environment = quantEnvironment(), environmentBefore = environmentSnapshot();
+  const execution = captureTradeExecutionState();
+  if (execution.busySymbols.size) throw new Error("当前有交易正在执行，请稍后重试");
+  await assertNoPending(db);
+  const tokenizedBefore = await readTokenizedStockExecutionOwnership(db, environment.id);
+  if (tokenizedBefore.pending.length || tokenizedBefore.positions.length || tokenizedBefore.legacyUnattributed) {
+    throw new Error("美股代币合约仍待恢复或对账，不能带仓解除账户熔断");
+  }
+  const before = await localSnapshot(db);
+  const positions = remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })));
+  if (!positions.length) {
+    throw new Error("当前已无交易所持仓，请取消勾选带仓选项后按常规空仓核验解除");
+  }
+  const locals = new Map<string, Array<Record<string, any>>>();
+  for (const row of before.positions) {
+    if (!row.position_uid || row.exchange !== environment.exchange || !["long", "short"].includes(String(row.side)) || !/^[A-Z0-9]+$/.test(String(row.symbol))) {
+      throw new Error("本地持仓账户、方向或身份不完整，不能带仓解除熔断");
+    }
+    positive(row.quantity); positive(row.entry_price); positive(row.leverage);
+    const key = `${row.symbol}_USDT:${row.side}`;
+    locals.set(key, [...(locals.get(key) || []), row]);
+  }
+  if (locals.size !== positions.length) throw new Error("本地与交易所持仓不一致，不能带仓解除熔断");
+  const expected = new Map<string, RequiredStop>();
+  for (const position of positions) {
+    const rows = locals.get(position.key);
+    if (!rows?.length) throw new Error("交易所存在未入账持仓，不能带仓解除熔断");
+    const quantity = rows.reduce((sum, row) => sum + Number(row.quantity), 0);
+    const entryPrice = rows.reduce((sum, row) => sum + Number(row.quantity) * Number(row.entry_price), 0) / quantity;
+    if (!closeEnough(quantity, position.size) || !closeEnough(entryPrice, position.entryPrice, 1e-6) || rows.some(row => !closeEnough(Number(row.leverage), position.leverage))) {
+      throw new Error("本地与交易所持仓数量、入场价或杠杆不一致，不能带仓解除熔断");
+    }
+    const raw = before.config.find(row => row.key === `${nativeProtectionPrefix}${position.key}`)?.value;
+    const state = raw ? JSON.parse(String(raw)) : null;
+    if (!state || state.environment !== environment.id || state.contract !== position.contract || state.side !== position.side ||
+        typeof state.id !== "string" || !state.id || state.pending || state.cleanupPending || state.retiredIds?.length) {
+      throw new Error("持仓缺少已确认的原生保护归属，不能带仓解除熔断");
+    }
+    const price = await getRequiredNativeStopPrice(db, { getContractInfo: client.getContractInfo.bind(client) }, position, position.side, rows);
+    if (expected.has(`${position.contract}:${state.id}`)) throw new Error("多个持仓方向共用了同一原生止损编号，不能带仓解除熔断");
+    expected.set(`${position.contract}:${state.id}`, { contract: position.contract, side: position.side, price, id: state.id });
+  }
+  const readOrders = async () => {
+    const orders = await reconciliationRead("conditional_orders", () => client.getPendingOrderRisk!());
+    if (!Array.isArray(orders) || orders.length !== expected.size) throw new Error("存在额外挂单或缺少原生止损挂单，不能带仓解除熔断");
+    const seen = new Set<string>();
+    for (const order of orders) {
+      const contract = String(order?.contract || "").replace(/-USDT-SWAP$/, "_USDT").replace(/^([A-Z0-9]+)USDT$/, "$1_USDT");
+      const key = `${contract}:${order?.id}`;
+      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || !expected.has(key) || seen.has(key)) {
+        throw new Error("存在非原生保护挂单或重复挂单，不能带仓解除熔断");
+      }
+      seen.add(key);
+    }
+  };
+  await readOrders();
+  const verified: Array<{ stop: ProtectiveStopDetails; expected: RequiredStop }> = [];
+  for (const requirement of expected.values()) {
+    const stop = await reconciliationRead("conditional_orders", () => client.getProtectiveStop!(requirement.contract, requirement.id));
+    if (stop?.id !== requirement.id || !protectiveStopMatches(stop, requirement)) {
+      throw new Error("原生止损覆盖核验失败，不能带仓解除熔断");
+    }
+    verified.push({ stop: stop!, expected: requirement });
+  }
+  await readOrders();
+  const account = await reconciliationRead("positions", () => client.getFuturesAccount());
+  if (JSON.stringify(await checkAccountSafety(db, account)) !== JSON.stringify(originalHalt)) {
+    throw new Error("账户风险已变化，保留熔断");
+  }
+  if (JSON.stringify(remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })))) !== JSON.stringify(positions)) {
+    throw new Error("核验期间交易所持仓发生变化，保留熔断");
+  }
+  if (Date.now() - started > 60_000) throw new Error("账户熔断恢复核验超过 60 秒，保留熔断");
+  const tx = await db.transaction("write");
+  try {
+    await assertNoPending(tx);
+    const tokenizedAfter = await readTokenizedStockExecutionOwnership(tx, environment.id);
+    if (tokenizedAfter.pending.length || tokenizedAfter.positions.length || tokenizedAfter.legacyUnattributed) {
+      throw new Error("美股代币合约状态在核验期间发生变化，不能带仓解除账户熔断");
+    }
+    if (JSON.stringify(await localSnapshot(tx)) !== JSON.stringify(before) || environmentSnapshot() !== environmentBefore ||
+        captureTradeExecutionState().revision !== execution.revision ||
+        verified.some(item => !protectiveStopMatches(item.stop, item.expected))) {
+      throw new Error("核验期间本地持仓、保护配置或执行状态发生变化，保留熔断");
+    }
+    if (Date.now() - started > 60_000) throw new Error("账户熔断恢复核验超过 60 秒，保留熔断");
+    const result = await tx.execute({
+      sql: "DELETE FROM system_config WHERE key=? AND value=?",
+      args: [ACCOUNT_HALT_KEY, JSON.stringify(originalHalt)],
+    });
+    if (result.rowsAffected !== 1) throw new Error("熔断状态在核验期间发生变化，未解除");
+    const nowIso = new Date().toISOString();
+    const protection = [...expected.values()];
+    await tx.execute({
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+      args: [
+        "safety:last_account_halt_reset",
+        JSON.stringify({
+          previousHalt: originalHalt,
+          reconciledAt: nowIso,
+          mode: "manual_protected_position_reconciled",
+          recoveryBasis: "protected_positions",
+          environment: environment.id,
+          positions: positions.length,
+          logicalPositions: before.positions.length,
+          regularOrders: 0,
+          conditionalOrders: expected.size,
+          protection,
+        }),
+        nowIso,
+      ],
+    });
+    await tx.commit();
+    return {
+      positions: positions.length,
+      logicalPositions: before.positions.length,
+      conditionalOrders: expected.size,
+      protection,
+    };
   } catch (error) { await tx.rollback(); throw error; }
   finally { tx.close(); }
 }

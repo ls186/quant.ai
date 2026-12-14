@@ -168,7 +168,7 @@ try {
         if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
         if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
     }
-    const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用'];
+    const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断'];
     const remaining = await page.evaluate(allowed => {
         const texts = new Set();
         const inspect = value => {

@@ -1,6 +1,9 @@
 (() => {
  const el=id=>document.getElementById(`account-halt-recover-${id}`);
- let expectedHalt=null,viewVersion=0;
+ const DEFAULT_PHRASE='保留已保护持仓解除熔断';
+ const FLAT_NOTE='解除前将核验本地与交易所持仓、普通挂单及条件单均为空，且无待核对委托。解除不会修复故障，自动交易可能重新开仓。';
+ const PROTECTED_NOTE='解除前将实时核验本地与交易所持仓一致、每笔在持仓位均有有效交易所原生硬止损、无普通挂单及多余条件单、无待核对委托且账户风控正常。解除不会修复故障，自动交易可能重新开仓。';
+ let expectedHalt=null,protectedPhrase=DEFAULT_PHRASE,viewVersion=0;
  const result=(message,tone='info')=>{el('result').textContent=message;el('result').dataset.tone=tone;};
  const stages={cleanup_stop:'旧止损单清理',sync_position:'持仓止损维护',get_positions:'交易所持仓查询',
   client_initialization:'交易所连接初始化',journal_initialization:'保护记录表初始化',journal:'保护单记录核对',protection_audit:'保护核验记录',maintenance:'原生止损维护'};
@@ -12,8 +15,71 @@
  };
  const previousResult=sessionStorage.getItem("account_halt_recovery_result");
  if(previousResult){result(previousResult,'success');sessionStorage.removeItem("account_halt_recovery_result");}
- const close=()=>{viewVersion++;el('panel').hidden=true;el('ack').checked=false;expectedHalt=null;};
+ const syncProtectedMode=()=>{
+  const keep=el('keep-positions');
+  const active=Boolean(keep && !el('protected').hidden && !el('keep-wrap').hidden && !keep.disabled && keep.checked);
+  if(el('phrase-wrap'))el('phrase-wrap').hidden=!active;
+  if(!active && el('phrase'))el('phrase').value='';
+  if(el('note'))el('note').textContent=active?PROTECTED_NOTE:FLAT_NOTE;
+  if(el('confirm'))el('confirm').textContent=active?'核验保护并带仓解除':'核验并解除';
+ };
+ const close=()=>{
+  viewVersion++;
+  el('panel').hidden=true;
+  el('ack').checked=false;
+  if(el('keep-positions')){el('keep-positions').checked=false;el('keep-positions').disabled=false;}
+  if(el('protected'))el('protected').hidden=true;
+  if(el('protected-list')){el('protected-list').replaceChildren();el('protected-list').hidden=true;}
+  if(el('keep-wrap'))el('keep-wrap').hidden=false;
+  if(el('phrase-wrap'))el('phrase-wrap').hidden=true;
+  if(el('phrase'))el('phrase').value='';
+  expectedHalt=null;
+  protectedPhrase=DEFAULT_PHRASE;
+  syncProtectedMode();
+ };
  el('cancel').onclick=()=>{close();result('');el('btn').focus();};
+ if(el('keep-positions'))el('keep-positions').onchange=syncProtectedMode;
+ const renderProtectedPreview=(halt,preview,phrase)=>{
+  const box=el('protected'),list=el('protected-list'),keepWrap=el('keep-wrap'),keep=el('keep-positions');
+  if(!box || !list)return;
+  list.replaceChildren();list.hidden=true;
+  if(keep){keep.checked=false;keep.disabled=false;}
+  protectedPhrase=typeof phrase==='string' && phrase.trim()?phrase.trim():DEFAULT_PHRASE;
+  if(el('phrase-target'))el('phrase-target').textContent=protectedPhrase;
+  if(el('phrase')){el('phrase').placeholder=`输入确认短语：${protectedPhrase}`;el('phrase').value='';}
+  const positions=Array.isArray(preview?.positions)?preview.positions:[];
+  if(!positions.length){box.hidden=true;syncProtectedMode();return;}
+  box.hidden=false;
+  for(const pos of positions.slice(0,6)){
+   const item=document.createElement('li');
+   const sideLabel=pos.side==='short'?'空单':'多单';
+   if(pos.nativeStop?.id){
+    const stopPrice=Number.isFinite(Number(pos.nativeStop.price))?String(pos.nativeStop.price):'已挂单';
+    item.textContent=`${pos.symbol} · ${sideLabel} · 数量 ${pos.quantity} · 原生止损 ${stopPrice} (#${pos.nativeStop.id})`;
+   }else{
+    item.textContent=`${pos.symbol} · ${sideLabel} · 数量 ${pos.quantity} · 未确认原生止损`;
+   }
+   list.appendChild(item);
+  }
+  if(positions.length>6){
+   const item=document.createElement('li');
+   item.textContent=`另有 ${positions.length-6} 笔在持仓位，解除时将全部核验。`;
+   list.appendChild(item);
+  }
+  list.hidden=false;
+  if(halt.closeRequired){
+   el('protected-state').textContent=`检测到 ${positions.length} 笔本地在持仓位；当前为仅允许平仓熔断，必须清仓后再解除，不支持带仓解除。`;
+   if(keepWrap)keepWrap.hidden=true;
+   if(keep)keep.disabled=true;
+  }else if(preview.allLocallyProtected){
+   el('protected-state').textContent=`检测到 ${positions.length} 笔本地在持仓位均已记录原生止损；勾选下方选项后可按带仓复核路径解除（不平仓）。`;
+   if(keepWrap)keepWrap.hidden=false;
+  }else{
+   el('protected-state').textContent=`检测到 ${positions.length} 笔本地在持仓位，但存在未确认原生止损的持仓；解除时服务端将逐笔核验，未受保护将拒绝解除。`;
+   if(keepWrap)keepWrap.hidden=false;
+  }
+  syncProtectedMode();
+ };
  const renderPending=data=>{
   const list=el('pending-list');list.replaceChildren();list.hidden=true;
   if(!data?.success || !Array.isArray(data.pendingOrders)){
@@ -52,6 +118,7 @@
    }
    el('raw').textContent=detail.join('\n');el('details').open=false;
    el('pending-state').textContent='正在读取待核对委托…';el('pending-list').replaceChildren();el('pending-list').hidden=true;
+   renderProtectedPreview(expectedHalt,data.protectedRecoveryPreview,data.protectedRecoveryPhrase);
    el('panel').hidden=false;result('');el('title').focus();
    // Display-only evidence; the recovery endpoint still performs all mandatory checks.
    const captured=viewVersion;
@@ -64,10 +131,22 @@
  el('confirm').onclick=async()=>{
   if(el('confirm').disabled)return;
   if(!expectedHalt || !el('ack').checked){result('请先确认故障已处理并完成账目核对。','error');return;}
+  const keep=el('keep-positions');
+  const allowProtectedPositions=Boolean(keep && !el('protected').hidden && !el('keep-wrap').hidden && !keep.disabled && keep.checked);
+  const phraseValue=el('phrase')?el('phrase').value.trim():'';
+  if(allowProtectedPositions && phraseValue!==protectedPhrase){
+   result('请输入完整的确认短语后再执行带仓解除。','error');
+   el('phrase')?.focus();
+   return;
+  }
   const token=sessionStorage.getItem('auth_token');if(!token){result('请先登录。','error');return;}
-  el('confirm').disabled=true;el('btn').disabled=true;el('cancel').disabled=true;result('正在核验持仓、挂单及待核对委托，请稍候…');
+  el('confirm').disabled=true;el('btn').disabled=true;el('cancel').disabled=true;
+  result(allowProtectedPositions?'正在核验交易所实盘持仓、原生硬止损、挂单及账户风控，请稍候…':'正在核验持仓、挂单及待核对委托，请稍候…');
   try {
-   const res=await fetch('/api/ops/account-halt/recover',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`},body:JSON.stringify({acknowledged:true,expectedHalt})});
+   const payload=allowProtectedPositions
+    ? {acknowledged:true,expectedHalt,allowProtectedPositions:true,protectedPositionsPhrase:phraseValue}
+    : {acknowledged:true,expectedHalt};
+   const res=await fetch('/api/ops/account-halt/recover',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`},body:JSON.stringify(payload)});
    const data=await res.json();if(!res.ok || !data.success){
     if(data.retryable===true){result(`核验暂未完成\n${data.message}`,'error');return;}
     throw new Error(data.message || '恢复失败');

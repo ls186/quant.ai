@@ -36,7 +36,12 @@ import { createQuantResearchRoutes } from "./quantResearchRoutes";
 import { createQuantRuleRoutes } from "./quantRuleRoutes";
 import { readScannerConnectionSettings, saveScannerConnectionSettings } from "../services/scannerConnectionSettings";
 import { evaluateAccountSafetySnapshot } from "../quant/accountSafetyMath";
-import { getAccountHalt, effectiveAccountSafetyMode, clearAccountHaltAfterReconciliation, readAccountRiskPolicy } from "../services/accountSafety";
+import { getAccountHalt, effectiveAccountSafetyMode, clearAccountHaltAfterReconciliation, readAccountRiskPolicy, type AccountHalt } from "../services/accountSafety";
+import {
+	PROTECTED_HALT_RECOVERY_PHRASE,
+	clearProtectedAccountHaltAfterManualReconciliation,
+	readProtectedHaltRecoveryPreview,
+} from "../services/protectedHaltRecovery";
 import { AccountReconciliationReadError } from "../services/exchangeReadFailure";
 import { getNativeProtectionFailure } from "../services/nativeProtectionFailure";
 /**
@@ -2128,8 +2133,34 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const body = await c.req.json();
       if (body.acknowledged !== true || !body.expectedHalt || typeof body.expectedHalt.reason !== "string" || typeof body.expectedHalt.triggeredAt !== "string" || typeof body.expectedHalt.closeRequired !== "boolean") return c.json({success:false,message:"请确认已处理故障并刷新熔断状态"},400);
       if (body.expectedHalt.initialTriggeredAt !== undefined && typeof body.expectedHalt.initialTriggeredAt !== "string") return c.json({success:false,message:"熔断起始时间无效，请刷新后重试"},400);
-      const expected = {reason:body.expectedHalt.reason,closeRequired:body.expectedHalt.closeRequired,triggeredAt:body.expectedHalt.triggeredAt,
-        ...(body.expectedHalt.initialTriggeredAt !== undefined ? {initialTriggeredAt:body.expectedHalt.initialTriggeredAt} : {})};
+      if (body.expectedHalt.recoveryVersion !== undefined && body.expectedHalt.recoveryVersion !== 1) return c.json({success:false,message:"熔断版本无效，请刷新后重试"},400);
+      if (body.expectedHalt.autoRecoveryBlocked !== undefined && typeof body.expectedHalt.autoRecoveryBlocked !== "boolean") return c.json({success:false,message:"熔断恢复标记无效，请刷新后重试"},400);
+      if (body.expectedHalt.recoveryReasons !== undefined && (!Array.isArray(body.expectedHalt.recoveryReasons) || body.expectedHalt.recoveryReasons.some((item: unknown) => typeof item !== "string"))) return c.json({success:false,message:"熔断原因列表无效，请刷新后重试"},400);
+      const expected: AccountHalt = {
+        reason: body.expectedHalt.reason,
+        closeRequired: body.expectedHalt.closeRequired,
+        triggeredAt: body.expectedHalt.triggeredAt,
+        ...(body.expectedHalt.initialTriggeredAt !== undefined ? { initialTriggeredAt: body.expectedHalt.initialTriggeredAt } : {}),
+        ...(body.expectedHalt.recoveryVersion === 1 ? { recoveryVersion: 1 as const } : {}),
+        ...(body.expectedHalt.autoRecoveryBlocked !== undefined ? { autoRecoveryBlocked: body.expectedHalt.autoRecoveryBlocked } : {}),
+        ...(body.expectedHalt.recoveryReasons !== undefined ? { recoveryReasons: body.expectedHalt.recoveryReasons } : {}),
+      };
+      if (body.allowProtectedPositions === true) {
+        if (String(body.protectedPositionsPhrase || "").trim() !== PROTECTED_HALT_RECOVERY_PHRASE) {
+          return c.json({success:false,message:"请输入完整的确认短语后再执行带仓解除"},400);
+        }
+        if (expected.closeRequired) {
+          return c.json({success:false,message:"当前熔断要求先平仓，不支持带仓解除"},409);
+        }
+        const recovered = await clearProtectedAccountHaltAfterManualReconciliation(dbClient, createExchangeClient(), expected);
+        return c.json({
+          success: true,
+          recoveryBasis: "protected_positions",
+          positionCount: recovered.positions,
+          protectionCount: recovered.conditionalOrders,
+          message: "已核验在持仓位与交易所原生止损，账户熔断已解除并记录审计。请刷新安全状态确认是否允许开仓；原有运行模式、持仓保护和风控阈值仍然有效。",
+        });
+      }
       await clearAccountHaltAfterReconciliation(dbClient, createExchangeClient(), expected);
       return c.json({success:true,message:"账户熔断已解除并记录审计。请刷新安全状态确认是否允许开仓；原有运行模式和风控阈值仍然有效。"});
     } catch(error: any) {
@@ -2201,6 +2232,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				}
 			}
 			const persistentAccountHalt = await getAccountHalt(dbClient);
+			const protectedRecoveryPreview = persistentAccountHalt ? await readProtectedHaltRecoveryPreview(dbClient).catch(() => null) : null;
 			const accountSnapshot = getLatestAccountSnapshot();
 			const nativeRisk = binanceUsdtRiskEnabled();
 			const liveRisk = getLatestLiveAccountRisk();
@@ -2215,6 +2247,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				effectiveSafetyMode: effectiveAccountSafetyMode(safetyMode, persistentAccountHalt),
 				accountHalt: persistentAccountHalt,
 				nativeProtectionFailure: await getNativeProtectionFailure(dbClient, persistentAccountHalt),
+				protectedRecoveryPreview,
+				protectedRecoveryPhrase: PROTECTED_HALT_RECOVERY_PHRASE,
 				tradingLoop: getTradingLoopRuntimeStatus(),
 				runtimeLoad: {
 					process: getProcessHealthSnapshot(),

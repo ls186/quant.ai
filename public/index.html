@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261213-modules">
+<html lang="zh-CN" data-asset-version="20261214-protected-halt">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -9,7 +9,7 @@
         <link rel="preload" as="script" href="/js/main.js?v=20261213-audit">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261213-modules">
+        <link rel="stylesheet" href="/css/main.css?v=20261214-protected-halt">
         <link rel="stylesheet" href="/css/tabs.css?v=20261211-cfg-audit">
         <link rel="stylesheet" href="/css/quant-workspace.css?v=20261211-font-fix">
 
@@ -442,12 +442,22 @@
                                         <p id="account-halt-recover-pending-state" role="status"></p>
                                         <ul id="account-halt-recover-pending-list" hidden></ul>
                                     </div>
+                                    <div id="account-halt-recover-protected" class="halt-recovery-protected" hidden>
+                                        <h4>在持仓位与原生止损</h4>
+                                        <p id="account-halt-recover-protected-state" role="status"></p>
+                                        <ul id="account-halt-recover-protected-list" hidden></ul>
+                                        <label id="account-halt-recover-keep-wrap" class="halt-recovery-ack halt-recovery-keep"><input type="checkbox" id="account-halt-recover-keep-positions" /><span>保留已核验原生止损的在持仓位，仅解除账户熔断（不平仓）</span></label>
+                                        <div id="account-halt-recover-phrase-wrap" class="halt-recovery-phrase" hidden>
+                                            <label for="account-halt-recover-phrase"><span>逐字输入确认短语：</span><code id="account-halt-recover-phrase-target" translate="no">保留已保护持仓解除熔断</code></label>
+                                            <input type="text" class="cyber-input" id="account-halt-recover-phrase" autocomplete="off" placeholder="输入确认短语：保留已保护持仓解除熔断" />
+                                        </div>
+                                    </div>
                                     <details id="account-halt-recover-details" class="halt-recovery-details">
                                         <summary>查看技术详情</summary>
                                         <p class="halt-recovery-caption">首次故障记录，不代表当前巡检结果。</p>
                                         <pre id="account-halt-recover-raw"></pre>
                                     </details>
-                                    <p class="halt-recovery-note">解除前将核验本地与交易所持仓、普通挂单及条件单均为空，且无待核对委托。解除不会修复故障，自动交易可能重新开仓。</p>
+                                    <p id="account-halt-recover-note" class="halt-recovery-note">解除前将核验本地与交易所持仓、普通挂单及条件单均为空，且无待核对委托。解除不会修复故障，自动交易可能重新开仓。</p>
                                     <label class="halt-recovery-ack"><input type="checkbox" id="account-halt-recover-ack" /><span>已处理故障并核对成交及账目，确认解除后可继续交易</span></label>
                                     <div class="halt-recovery-actions">
                                         <button type="button" class="cyber-btn" id="account-halt-recover-confirm">核验并解除</button>
@@ -4822,10 +4832,10 @@
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261213-modules"></script>
     <script src="/js/advanced-settings.js?v=20261213-slim-config-tabs"></script>
-    <script src="/js/config-help.js?v=20261213-modules"></script>
+    <script src="/js/config-help.js?v=20261214-protected-halt"></script>
     <script src="/js/main.js?v=20261213-audit"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
-    <script src="/js/account-halt-recovery.js?v=20261213-modules"></script>
+    <script src="/js/account-halt-recovery.js?v=20261214-protected-halt"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
     <script src="/js/forward-outcome-report.js?v=20261213-modules"></script>
     <script src="/js/ai-efficiency-report.js?v=20261213-modules"></script>

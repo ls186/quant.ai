@@ -221,6 +221,8 @@
         'symbol-tiered-min-volume': '粗筛要求的最少24小时成交额，单位USDT。',
         'symbol-tiered-max-spread': '粗筛允许的买卖价差比例，使用当前表单单位。',
         'account-halt-recover-ack': '仅在故障处理完成并核对成交和账目后勾选；解除仍需后端安全核验。',
+        'account-halt-recover-keep-positions': '仅适用于非强制平仓熔断；解除时服务端将实时核验交易所实盘持仓、原生硬止损、挂单与账户风控，不会平仓。',
+        'account-halt-recover-phrase': '逐字输入确认短语以防误触带仓解除；所有实盘安全核验仍由服务端强制执行。',
         'forward-validation-merge-symbol': '合并不同交易对的后验统计，仅影响报告分组。',
         'quant-research-symbol': '选择离线规则研究标的；研究不会自动启用新规则或下单。',
         'multi-quant-event-scope': '筛选策略执行或AI选择事件，仅影响列表。',

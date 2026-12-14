@@ -660,6 +660,18 @@ body {
 .halt-recovery-pending p { margin: 0; }
 .halt-recovery-pending ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
 .halt-recovery-pending li + li { margin-top: 6px; }
+.halt-recovery-protected { margin: 16px 0; padding-left: 12px; border-left: 2px solid var(--neon-cyan); }
+.halt-recovery-protected[hidden] { display: none; }
+.halt-recovery-protected h4 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.halt-recovery-protected p { margin: 0; }
+.halt-recovery-protected ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.halt-recovery-protected li + li { margin-top: 6px; }
+.halt-recovery-keep { margin-top: 10px; }
+.halt-recovery-keep[hidden] { display: none; }
+.halt-recovery-phrase { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.halt-recovery-phrase[hidden] { display: none; }
+.halt-recovery-phrase label { font-size: 12px; color: #c7d9e4; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.halt-recovery-phrase code { padding: 1px 6px; border-radius: 4px; background: rgba(0,243,255,.1); border: 1px solid rgba(0,243,255,.28); color: var(--neon-cyan); font-family: var(--font-mono),var(--font-cn-mono); font-size: 12px; }
 .halt-recovery .halt-recovery-details summary { font-family: inherit; font-size: 12px; font-weight: 400; min-height: 32px; padding: 5px 0; }
 .halt-recovery-caption { margin: 4px 0 8px; font-size: 12px; }
 .halt-recovery-details pre { margin: 0; padding: 12px; background: rgba(0,0,0,.22); font-family: var(--font-mono),var(--font-cn-mono); font-size: 11px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
