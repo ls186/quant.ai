@@ -2523,16 +2523,22 @@ export async function placeTokenizedStockRestingOrder(
 				message: `已在币安挂出 ${normalized.symbol} ${side === "long" ? "做多" : "做空"} Post-Only(GTX) 限价单 @ ${alignedLimit}（orderId=${orderId}，止损 ${alignedStop}，有效 ${ttlMinutes} 分钟）。`,
 			};
 		} catch (error) {
+			const rawMsg = message(error);
 			const isPostOnlyCross =
-				error instanceof OrderNotSubmittedError && String(error.message || "").includes("-5022");
+				(error instanceof OrderNotSubmittedError || /failed:\s*400\b/.test(rawMsg)) &&
+				rawMsg.includes("-5022");
+			const isDefiniteExchangeReject =
+				error instanceof OrderNotSubmittedError ||
+				/failed:\s*4\d\d\b/.test(rawMsg) ||
+				/\(code -4411\)|\(code -2019\)|\(code -4003\)|\(code -4164\)|\(code -1111\)|TradFi-Perps agreement/i.test(rawMsg);
 			const nextStatus: TokenizedStockRestingOrderStatus = isPostOnlyCross
 				? "cancelled"
-				: attempted && !(error instanceof OrderNotSubmittedError)
+				: attempted && !isDefiniteExchangeReject
 					? "uncertain"
 					: "failed";
 			await dbClient.execute({
 				sql: "UPDATE tokenized_stock_resting_orders SET status=?, cancel_reason=?, updated_at=? WHERE id=?",
-				args: [nextStatus, message(error).slice(0, 300), new Date().toISOString(), clientOrderId],
+				args: [nextStatus, rawMsg.slice(0, 300), new Date().toISOString(), clientOrderId],
 			});
 			if (isPostOnlyCross) {
 				return {
@@ -2541,10 +2547,17 @@ export async function placeTokenizedStockRestingOrder(
 					message: `挂单价 ${alignedLimit} 将立即吃单被币安 Post-Only(-5022) 拒绝，未成交；保持观望不追单。`,
 				};
 			}
+			if (/code -4411|TradFi-Perps agreement/i.test(rawMsg)) {
+				return {
+					success: false,
+					reasonCode: "tradfi_agreement_required",
+					message: "币安账户尚未签署 TradFi-Perps（美股永续）合约协议（-4411），请先在币安网页端/App 打开任意美股永续合约完成协议签署。",
+				};
+			}
 			return {
 				success: false,
 				reasonCode: "resting_submit_failed",
-				message: `美股限价挂单提交失败: ${message(error)}`,
+				message: `美股限价挂单提交失败: ${rawMsg}`,
 			};
 		}
 	} finally {
@@ -2701,9 +2714,31 @@ export async function syncTokenizedStockRestingOrders(
 			}
 
 			// Real mode (testnet / live)
-			const raw = order.orderId
-				? await client.getOrder?.(order.orderId, order.contract)
-				: await client.getOrderByClientId?.(order.id, order.contract);
+			let raw: unknown;
+			try {
+				raw = order.orderId
+					? await client.getOrder?.(order.orderId, order.contract)
+					: await client.getOrderByClientId?.(order.id, order.contract);
+			} catch (lookupErr) {
+				const lookupMsg = message(lookupErr);
+				const missingOnExchange =
+					lookupMsg.includes("-2013") || /order does not exist|unknown order/i.test(lookupMsg);
+				if (missingOnExchange && !order.orderId && order.status === "uncertain") {
+					await dbClient.execute({
+						sql: "UPDATE tokenized_stock_resting_orders SET status='failed', cancel_reason=?, updated_at=? WHERE id=?",
+						args: ["exchange_order_not_found_after_uncertain", new Date(nowMs).toISOString(), order.id],
+					});
+					cancelled++;
+					actions.push({
+						id: order.id,
+						symbol: order.symbol,
+						action: "cancelled",
+						detail: "回查确认交易所不存在该挂单，已释放占用的挂单槽位",
+					});
+					continue;
+				}
+				throw lookupErr;
+			}
 			if (!raw) continue;
 			if (!order.orderId) {
 				const recId = String((raw as any)?.id || (raw as any)?.orderId || "").trim();
