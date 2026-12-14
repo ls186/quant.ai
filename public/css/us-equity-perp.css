@@ -252,7 +252,9 @@
 }
 
 .equity-market-controls .cyber-btn {
-  padding: 0 14px;
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 14px !important;
   white-space: nowrap;
 }
 
@@ -537,6 +539,12 @@
 
 .dash-equity-item-row:hover {
   border-color: rgba(0, 240, 255, 0.5);
+}
+
+.dash-equity-summary[hidden],
+.equity-chart-legend-strip[hidden],
+.equity-recommend-preview[hidden] {
+  display: none !important;
 }
 
 .dash-equity-latest {
