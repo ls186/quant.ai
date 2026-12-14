@@ -413,16 +413,32 @@
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+}
+
+.equity-config-field .equity-watchlist-recommend-bar .cyber-input,
+.equity-config-field .equity-watchlist-recommend-bar .cyber-btn {
+  height: 34px !important;
+  min-height: 34px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
 }
 
 .equity-recommend-select {
   width: auto !important;
-  min-width: 195px;
-  height: 30px !important;
-  min-height: 30px !important;
-  padding: 0 8px !important;
-  font-size: 0.76rem !important;
+  min-width: 205px;
+  padding: 0 10px !important;
+  font-size: 0.78rem !important;
+}
+
+.equity-watchlist-recommend-bar .cyber-btn {
+  padding: 0 12px !important;
+  font-size: 0.78rem !important;
+  white-space: nowrap;
 }
 
 .equity-recommend-preview {
@@ -910,6 +926,7 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+  align-items: end;
 }
 
 .equity-config-wide {
@@ -923,11 +940,37 @@
   min-width: 0;
 }
 
+.equity-config-field .cyber-input:not(textarea),
+.equity-config-field select.cyber-input,
+.equity-bt-controls .cyber-input:not(textarea),
+.equity-bt-controls select.cyber-input {
+  height: 38px !important;
+  min-height: 38px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 36px;
+}
+
+.equity-config-field .cyber-btn {
+  height: 38px !important;
+  min-height: 38px !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .equity-config-field-inline {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 10px;
+  height: 38px;
+  min-height: 38px;
+  box-sizing: border-box;
+  padding: 0 10px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.16);
   background: rgba(15, 23, 42, 0.45);
@@ -1040,7 +1083,8 @@
   .equity-bt-two-col {
     grid-template-columns: 1fr;
   }
-  .equity-bt-controls {
+  .equity-bt-controls,
+  .equity-config-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -1066,7 +1110,11 @@
   }
   .equity-search-input,
   .equity-symbol-select,
-  #equity-timeframe-select {
+  #equity-timeframe-select,
+  .equity-market-controls .cyber-btn,
+  .equity-watchlist-recommend-bar,
+  .equity-watchlist-recommend-bar .cyber-input,
+  .equity-watchlist-recommend-bar .cyber-btn {
     width: 100% !important;
     max-width: 100%;
   }
@@ -1081,5 +1129,9 @@
   }
   .equity-card {
     padding: 11px;
+  }
+  .dash-equity-metrics,
+  .dash-equity-decision-kv {
+    grid-template-columns: 1fr;
   }
 }
