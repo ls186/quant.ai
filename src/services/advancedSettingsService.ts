@@ -136,6 +136,10 @@ export async function syncRuntimeBackedAdvancedSettings(db: Client, updates: Rec
   } finally {
     tx.close();
   }
+  await publishPersistedOverrides(validated);
+}
+
+export async function publishPersistedOverrides(validated: Record<string,string>) {
   const { setRuntimeConfigOverrides, invalidateRuntimeConfigCache } = await import("../utils/runtimeConfig");
   for (const [key, value] of Object.entries(validated)) {
     if (value === "") delete process.env[key];

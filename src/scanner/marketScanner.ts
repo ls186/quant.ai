@@ -1681,6 +1681,8 @@ export class MarketScanner {
 	/**
 	 * 获取过滤器注册表（用于外部配置）
 	 */
+    hasTemporaryGradeLimit() { return this.burstMinGradeActive; }
+
     async replaySettings() {
         await this.configReadyPromise;
         const stats=this.signalAggregator.getStats();

@@ -69,7 +69,7 @@ const runtimeDefaults = {
 	ANTI_CHASE_EMA_DEVIATION_PCT: "2",
 	ANTI_CHASE_CONSECUTIVE_MOVE_PCT: "3",
 };
-async function settings() {
+export async function settings() {
 	const scanner = getMarketScanner();
 	const base = await scanner.replaySettings();
 	const cfg = await loadScannerConfig();
@@ -137,7 +137,7 @@ async function settings() {
 	return { config, revision, filters, values };
 }
 type Inputs = z.infer<typeof requestSchema>;
-function variantOf(base: Awaited<ReturnType<typeof settings>>, request: Inputs) {
+export function variantOf(base: Awaited<ReturnType<typeof settings>>, request: Inputs) {
 	const config = structuredClone(base.config);
 	const defs = createDefaultFilters();
 	for (const change of request.filters) {
@@ -179,7 +179,8 @@ async function reports(id: string) {
 		.sort()
 		.reverse();
 }
-let job: { environment: string; id: string; state: string; error?: string } | undefined;
+type Job = { environment: string; id: string; state: string; error?: string; stage:string; started:number; index?:number; total?:number };
+let job: Job | undefined;
 export function running() {
 	return job?.state === "running";
 }
@@ -201,7 +202,7 @@ export async function scannerLabStatus() {
 			missed: missedCaptures(),
 			enabled: process.env.SCANNER_LAB_CAPTURE !== "false",
 		},
-		job: job?.environment === id ? { id: job.id, state: job.state, error: job.error } : null,
+		job: job?.environment === id ? { id: job.id, state: job.state, error: job.error,stage:job.stage,elapsed:Date.now()-job.started,index:job.index,total:job.total } : null,
 		runs: (await reports(id)).slice(0, 20),
 	};
 }
@@ -230,7 +231,8 @@ export async function submit(input: unknown) {
 	const variant = variantOf(base, req);
 	if (running()) throw Error("busy");
 	const name = now + "-" + randomUUID() + ".json";
-	const active: { environment: string; id: string; state: string; error?: string } = {
+	const active: Job = {
+		stage:"snapshots",started:Date.now(),
 		environment,
 		id: name,
 		state: "running",
@@ -244,13 +246,16 @@ export async function submit(input: unknown) {
 				? await loadFrames(environment, from, end, req.symbols)
 				: { frames: null, skipped: 0 };
 		if (frames && !frames.length) throw Error("no_capture");
+		active.stage="market";
 		const market = await fetchHistory(
 			req.symbols,
 			from,
 			Math.min(Math.floor(now / 60000) * 60000, end + 241 * 60000),
 		);
 		const data = { history: market.history, warm: market.warm, frames, from, end };
+		active.stage="baseline";
 		const baseline = await evaluateArm({ ...data, config: base.config });
+		active.stage="manual";
 		const candidate = await evaluateArm({ ...data, config: variant });
 		const result = compare(
 			baseline,
@@ -269,10 +274,13 @@ export async function submit(input: unknown) {
 				if (row.net != null) evidence["early.netBps." + row.minutes] = Number(row.net.toFixed(3));
 			}
 			const edits = catalog(base.values, base.filters, req.source);
+			active.stage="research";
 			const { plans, ...audit } = await propose(name, options, evidence, edits);
 			const trials = [];
 			let rejected = 0;
-			for (const ids of plans) {
+			active.total=plans.length;
+			for (const [index,ids] of plans.entries()) {
+				active.stage="trial"; active.index=index+1;
 				try {
 					const patch = patchFor(ids, edits);
 					const input = requestSchema.parse({ ...req, ...patch });
@@ -289,6 +297,7 @@ export async function submit(input: unknown) {
 		const study = req.research
 			? await runStudy(req.research).catch(() => ({ status: "fallback", trials: [] }))
 			: undefined;
+		active.stage="save";
 		const report = {
 			study,
 			id: name,

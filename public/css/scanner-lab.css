@@ -317,3 +317,22 @@
 #scanner-lab .sl-research small { margin-top: 6px; }
 #scanner-lab .sl-research article { border-left: 2px solid var(--neon-cyan); padding-left: 10px; }
 #scanner-lab .sl-research article p { margin: 4px 0; }
+
+dialog.sl-progress { width: min(430px, calc(100vw - 24px)); }
+.sl-progress .ql-busy-card { width: 100%; border: 0; }
+.sl-dialog { padding: 20px; font: 13px/1.6 var(--font-cn-sans); overflow-wrap: anywhere; }
+.sl-dialog p { margin: 12px 0; }
+.sl-dialog .sl-scroll { overflow: auto; max-height: 38dvh; }
+.sl-dialog .sl-notice, .sl-dialog .sl-feedback { color: #ffd087; }
+.sl-dialog-actions, .sl-consent { display: flex; align-items: center; gap: 10px; }
+.sl-dialog-actions { justify-content: flex-end; flex-wrap: wrap; }
+.sl-consent { min-height: 44px; cursor: pointer; }
+.sl-consent input { width: 18px; height: 18px; flex-shrink: 0; }
+.sl-dialog button, .sl-progress button { min-height: 42px; white-space: normal; }
+#scanner-lab #sl-progress:not([hidden]) { display:block; width:100%; margin:12px 0; }
+#scanner-lab #sl-progress[hidden] { display:none; }
+@media(max-width:520px) {
+  .sl-dialog { padding: 14px; }
+  .sl-dialog-actions button { flex:1 1 104px; padding:6px; }
+  dialog.sl-apply .ql-table :is(th,td) { white-space: normal; overflow-wrap: anywhere; padding:8px 5px; }
+}

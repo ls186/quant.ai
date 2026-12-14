@@ -11319,6 +11319,23 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     try { return c.json({success:true,report:await (await scannerLab()).scannerLabReport(c.req.param("id"))}); }
     catch { return c.json({success:false,error:"not_found"},404); }
   });
+  for (const preview of [true,false]) {
+    app.post(preview ? "/api/scanner-lab/apply/preview" : "/api/scanner-lab/apply", async c => {
+      const auth=requireDashboardAuth(c);
+      if(!auth.ok)return auth.response;
+      try {
+        const { previewScannerApply, applyScannerRun }=await import("../backtesting/scannerLab/apply");
+        const input=await c.req.json();
+        if (preview)return c.json({success:true,preview:await previewScannerApply(dbClient,input)});
+        const applied=await applyScannerRun(dbClient,input);
+        scannerStatusCache=null;
+        return c.json({success:true,...applied});
+      }catch(e:any){
+        const error=["busy","stale","saved_reload_failed","invalid_filter"].includes(e.message)?e.message:"invalid";
+        return c.json({success:false,error},error==="invalid"?400:409);
+      }
+    });
+  }
   app.post("/api/scanner-lab/run", async c => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;

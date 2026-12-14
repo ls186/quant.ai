@@ -91,6 +91,7 @@
 		late: "候选 · 后段样本",
 	};
 	const errors = {
+		saved_reload_failed: "配置已保存，运行状态待核验，请勿重复提交。",
 		research_disabled: "AI 回测研究未启用，请重新读取当前参数。",
 		busy: "已有任务正在运行",
 		invalid: "请检查币种、时段和参数范围",
@@ -393,9 +394,9 @@
 			'<header class="ql-header"><div class="ql-title-wrap"><h2 class="ql-title">' +
 			t("信号放行对照") +
 			'</h2><span class="ql-badge" data-tone="ok">' +
-			t("只读研究") +
+			t("手动确认应用") +
 			'</span></div><p class="ql-muted">' +
-			t("默认仅规则回放。AI 研究需主动选择，不下单，不修改实盘配置。") +
+			t("回测不下单。AI 研究按需调用，参数变更需单独确认。") +
 			"</p></header>" +
 			'<div class="sl-layout"><form id="sl-form"><div class="sl-grid">' +
 			field(
@@ -429,6 +430,7 @@
 			" " +
 			c.missed +
 			"</p></div>" +
+			'<button id="sl-progress" type="button" class="cyber-btn" hidden></button>' +
 			researchControls() +
 			box("扫描与桥接门槛", settings(), true) +
 			box("过滤器链", filters()) +
@@ -451,7 +453,12 @@
 			btn("reload", "读取当前参数") +
 			'</div><div id="sl-output"></div></section></div>';
 		output();
+		if (tick) {
+			control("progress").hidden = false;
+			paintProgress();
+		}
 		for (const [id, value, checked] of draft) {
+			if (id === "sl-trial") continue;
 			const n = el(id);
 			if (n) {
 				n.value = value;
@@ -465,6 +472,159 @@
 		updateResearch();
 		show(status, failed);
 	}
+	const progress = document.createElement("dialog");
+	progress.className = "ql-apply-dialog sl-progress";
+	progress.setAttribute("aria-labelledby", "sl-progress-title");
+	document.body.append(progress);
+	const stages = {
+		snapshots: "读取实采快照",
+		market: "准备历史行情",
+		baseline: "回放当前基线",
+		manual: "回放手动方案",
+		research: "等待 AI 诊断",
+		trial: "验证 AI 方案",
+		save: "保存回测报告",
+	};
+	let tick, started, currentJob;
+	function updateClock() {
+		const seconds = Math.floor((Date.now() - started) / 1000);
+		const stage = t(stages[currentJob?.stage] || "正在准备回测");
+		const count = currentJob?.stage === "trial" ? " " + currentJob.index + " / " + currentJob.total : "";
+		const message = stage + count + " · " + seconds + " s";
+		if (control("elapsed")) control("elapsed").textContent = message;
+		if (control("progress")) control("progress").textContent = message + " ↗";
+	}
+	function paintProgress() {
+		progress.innerHTML =
+			'<div class="ql-busy-card"><div class="ql-busy-spinner" aria-hidden="true"></div><h4 class="ql-busy-title" id="sl-progress-title">' +
+			t("扫描器回测进行中") +
+			'</h4><div class="ql-busy-elapsed" id="sl-elapsed"></div><p class="ql-muted">' +
+			t("离开此窗口不会中断回测。") +
+			"</p>" +
+			btn("minimize", "后台运行") +
+			"</div>";
+		control("minimize").onclick = () => progress.close();
+		updateClock();
+	}
+	function startProgress(job) {
+		clearInterval(tick);
+		currentJob = job;
+		started = Date.now() - (job?.elapsed || 0);
+		control("progress").hidden = false;
+		paintProgress();
+		if (root.offsetParent && !progress.open) progress.showModal();
+		tick = setInterval(updateClock, 1000);
+	}
+	function stopProgress() {
+		clearInterval(tick);
+		tick = null;
+		progress.close();
+		if (control("progress")) control("progress").hidden = true;
+	}
+	const apply = document.createElement("dialog");
+	apply.className = "ql-apply-dialog sl-apply";
+	apply.setAttribute("aria-labelledby", "sl-apply-title");
+	document.body.append(apply);
+	let saving = false;
+	apply.oncancel = (e) => {
+		if (saving) e.preventDefault();
+	};
+	function fieldName(key) {
+		const [group, param] = key.split(".");
+		if (group === "cooldownMinutes" && param) return esc(param) + " · " + t("等级冷却（分钟）");
+		if (!param) return esc(t(settingLabels[group] || group));
+		const f = report.filters.find((v) => v.id === group);
+		return filterName(f) + " · " + esc(param === "weight" ? t("权重") : param === "enabled" ? t("启用") : param);
+	}
+	async function previewApply() {
+		if (!report || loading || waiting || apply.open) return;
+		const choice = { id: report.id, trial: trialIndex };
+		const trial = report.study?.trials?.[trialIndex] || report;
+		const metric = (key) => trial.metrics[key].find((v) => v.minutes === horizon);
+		const before = metric("baseLate"),
+			after = metric("late");
+		apply.innerHTML =
+			'<div class="sl-dialog"><h3 id="sl-apply-title" class="ql-title">' +
+			t("应用扫描参数") +
+			'</h3><div id="sl-diff">' +
+			t("正在读取参数…") +
+			'</div><p class="sl-feedback" role="alert" id="sl-feedback"></p><div class="sl-dialog-actions">' +
+			btn("cancel", "取消") +
+			btn("confirm", "确认应用到系统") +
+			"</div></div>";
+		const cancel = control("cancel"),
+			submit = control("confirm"),
+			feedback = control("feedback"),
+			diff = control("diff");
+		cancel.onclick = () => apply.close();
+		submit.disabled = true;
+		apply.showModal();
+		try {
+			const { preview: p } = await api("/apply/preview", choice);
+			if (!apply.open || !diff.isConnected) return;
+			const badge = trialIndex < 0 ? t("手动对照") : "AI " + (trialIndex + 1);
+			const title = badge + " · " + esc(report.request.symbols.join(" / ")) + " · " + time(report.end);
+			const warnings = p.stale ? t("基线已变化，请重新回测。") : !p.changes.length ? t("没有可应用的差异。") : "";
+			diff.innerHTML =
+				"<p>" +
+				title +
+				'</p><p class="sl-notice">' +
+				(p.network === "live" ? t("实盘环境") : esc(p.network)) +
+				" · " +
+				t("仅写入下表中的扫描参数，可能影响后续交易。") +
+				"</p>" +
+				table(
+					["扫描参数项", "当前系统值", "回测目标值"],
+					p.changes.map((c) => [fieldName(c.key), esc(c.before), esc(c.after)]),
+				) +
+				"<p>" +
+				horizon +
+				" " +
+				t("分钟") +
+				" · " +
+				t("样本外数量") +
+				" " +
+				before.n +
+				" → " +
+				after.n +
+				" · " +
+				t("平均净变化（基点）") +
+				" " +
+				fmt(before.net) +
+				" → " +
+				fmt(after.net) +
+				"</p>" +
+				'<p class="sl-notice">' +
+				t("信号回放不代表成交。样本不足或输入缺失时，请先进行影子复核。") +
+				"</p>" +
+				(p.token
+					? '<label class="sl-consent"><input type="checkbox" id="sl-ack">' +
+						t("已核对差异，允许修改系统扫描参数") +
+						"</label>"
+					: "");
+			feedback.textContent = warnings;
+			if (!p.token) return;
+			const ack = control("ack");
+			ack.onchange = () => {
+				submit.disabled = !ack.checked;
+			};
+			submit.onclick = async () => {
+				if (!ack.checked || saving) return;
+				saving = submit.disabled = cancel.disabled = ack.disabled = true;
+				try {
+					await api("/apply", { ...choice, token: p.token, acknowledged: true });
+					feedback.textContent = t("已保存并核验生效。请读取当前参数后再次回测。");
+					cancel.textContent = t("完成并关闭");
+				} catch (e) {
+					feedback.textContent = t(errors[e.message] || "保存状态未知，请核对系统配置后再操作。");
+				} finally {
+					saving = cancel.disabled = false;
+				}
+			};
+		} catch (e) {
+			feedback.textContent = t(errors[e.message] || "请求失败，请重试");
+		}
+	}
 	function show(key, error = false) {
 		status = key;
 		failed = error;
@@ -472,7 +632,8 @@
 			control("status").textContent = t(key);
 			control("status").classList.toggle("sl-error", error);
 		}
-		for (const id of ["run", "reset", "reload", "runs"]) if (control(id)) control(id).disabled = !!waiting || loading;
+		for (const id of ["run", "reset", "reload", "runs", "preview"])
+			if (control(id)) control(id).disabled = !!waiting || loading;
 	}
 	function output() {
 		const dst = control("output");
@@ -585,7 +746,10 @@
 			" · " +
 			t(r.request.source === "capture" ? "实采扫描快照" : "合约 K 线近似") +
 			"</b>" +
+			'<div class="sl-line">' +
+			btn("preview", "对比并应用") +
 			btn("export", "导出报告") +
+			"</div>" +
 			"</div>" +
 			"<p>" +
 			time(r.from) +
@@ -738,6 +902,7 @@
 		return data;
 	}
 	function error(e) {
+		stopProgress();
 		loading = false;
 		waiting = "";
 		show(errors[e.message] || "请求失败，请重试", true);
@@ -755,7 +920,9 @@
 		try {
 			const data = await api();
 			if (data.job?.state === "running" && waiting === data.job.id) {
-				timer = setTimeout(poll, 2500);
+				currentJob = data.job;
+				updateClock();
+				timer = setTimeout(poll, 1800);
 				return;
 			}
 			if (!data.runs.includes(waiting)) throw Error(data.job?.error || "failed");
@@ -764,6 +931,7 @@
 			trialIndex = -1;
 			report = (await api("/runs/" + encodeURIComponent(waiting))).report;
 			waiting = "";
+			stopProgress();
 			show("已完成");
 			render(true);
 			control("runs").value = report.id;
@@ -790,8 +958,10 @@
 			waiting = state.job?.state === "running" ? state.job.id : "";
 			show(waiting ? "正在回放两组参数…" : "");
 			render();
-			if (waiting) void poll();
-			else if (state.runs.length) {
+			if (waiting) {
+				startProgress(state.job);
+				void poll();
+			} else if (state.runs.length) {
 				control("runs").value = state.runs[0];
 				await detail(state.runs[0]);
 			}
@@ -804,6 +974,7 @@
 		if (waiting || loading) return;
 		loading = true;
 		show("已送入回放队列");
+		startProgress();
 		try {
 			const data = await api("/run", payload());
 			waiting = data.id;
@@ -830,6 +1001,8 @@
 	});
 	root.addEventListener("click", (event) => {
 		const id = event.target.closest("button")?.id;
+		if (id === "sl-progress" && tick) progress.showModal();
+		if (id === "sl-preview") void previewApply();
 		if (id === "sl-reset") {
 			const names = ["symbols", "end", "hours", "fee", "slip"];
 			const old = names.map(val);
@@ -864,6 +1037,7 @@
 	el("lab-scan").addEventListener("click", () => activate(true));
 	el("lab-quant").addEventListener("click", () => activate(false));
 	document.addEventListener("quant:locale", () => {
+		if (apply.open && !saving) apply.close();
 		if (state) render(true);
 	});
 	window.scannerLab = { active: () => !root.hidden, open };
