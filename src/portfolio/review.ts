@@ -1,7 +1,7 @@
 import {signalBatch} from "../scanner/portfolioSignals";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
-import type { PortfolioSnapshot } from "./snapshot";
+import {readSnapshots} from "../database/portfolioArchive";
 import type { Proposal } from "./planner";
 import { initPortfolio } from "./store";
 
@@ -22,7 +22,7 @@ export async function dueReview(
 		})
 	).rows[0];
 	if (!row || now - Number(row.as_of) < 60000) return null;
-	const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
+	const [s] = await readSnapshots(db,[row]);
 	if (
 		(
 			await db.execute({

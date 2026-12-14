@@ -1,3 +1,4 @@
+import {archiveSchema,readSnapshots} from "../database/portfolioArchive";
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { quantEnvironment } from "../quant/environment";
@@ -78,6 +79,7 @@ export function initPortfolio(db: Client) {
     quantity REAL NOT NULL,remaining REAL NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL,updated INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS active_reservations ON account_risk_reservations(environment,status);
+   ${archiveSchema}
   `)
 			.catch((e) => {
 				initialized.delete(db);
@@ -190,8 +192,9 @@ export async function history(db: Client, environment: string, limit = 20, cycle
 		list.push(action);
 		grouped.set(id,list);
 	}
-	return rows.map(row => {
-		const s = JSON.parse(String(row.snapshot)) as PortfolioSnapshot;
+	const snapshots=await readSnapshots(db,rows);
+	return rows.map((row,index) => {
+		const s = snapshots[index];
 		const actions = grouped.get(String(row.id)) ?? [];
 		return {
 			id: row.id,

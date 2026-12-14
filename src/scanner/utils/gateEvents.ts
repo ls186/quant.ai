@@ -1,3 +1,4 @@
+import {trimGateDiagnostics} from '../../database/dataRetention';
 import { recordGateShadow } from './gateShadowOutcomes';
 /**
  * 扫描链路统一 gate 事件持久化。
@@ -185,14 +186,7 @@ async function pruneScannerGateEvents(): Promise<void> {
 		const retentionRows = Number.isFinite(configuredRows)
 			? Math.max(1000, Math.min(200000, configuredRows))
 			: 20000;
-		await dbClient.execute({
-			sql: `DELETE FROM scanner_gate_events
-			      WHERE (created_at, id) < (
-			        SELECT created_at, id FROM scanner_gate_events
-			        ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?
-			      )`,
-			args: [retentionRows - 1],
-		});
+		await trimGateDiagnostics(dbClient,retentionRows);
 	} catch {
 		// 中文注释：清理失败不影响扫描链路，下一轮节流窗口再尝试。
 	}

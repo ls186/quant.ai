@@ -1,3 +1,4 @@
+import {prepareRetentionIndexes} from './dataRetention';
 import { SCANNER_DECISION_SCHEMA } from "./scannerDecisionSchema";
 import { GATE_SHADOW_SCHEMA } from '../scanner/utils/gateShadowSchema';
 import type { Client } from '@libsql/client';
@@ -25,6 +26,7 @@ export async function bootstrapSchema(client: Pick<Client, 'transaction'>): Prom
     }
     await transaction.executeMultiple(GATE_SHADOW_SCHEMA);
     await transaction.executeMultiple(SCANNER_DECISION_SCHEMA);
+    await prepareRetentionIndexes(transaction,undefined,true);
     await transaction.commit();
   } catch (error) {
     if (!transaction.closed) await transaction.rollback();

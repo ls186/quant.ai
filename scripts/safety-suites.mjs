@@ -29,6 +29,7 @@ export const safetySuites = {
   ],
   core: [
     'dataRetention.test.ts',
+    'tieredHistory.test.ts',
     'dataRetentionScheduler.test.ts',
     'databaseWalConcurrency.test.ts',
     'databaseStartupPreflight.test.ts',

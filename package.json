@@ -48,7 +48,7 @@
     "db:reset": "chcp 65001 >nul && tsx --env-file=.env ./src/database/reset.ts",
     "db:cleanup:signals": "chcp 65001 >nul && tsx --env-file=.env ./scripts/cleanup-signals.ts",
     "db:cleanup:signals:all": "chcp 65001 >nul && tsx --env-file=.env ./scripts/cleanup-signals.ts --all",
-    "db:cleanup:process": "tsx --env-file=.env ./scripts/cleanup-process-data.ts",
+    "db:cleanup:process": "tsx ./scripts/cleanup-process-data.ts",
     "db:close-and-reset": "bash scripts/close-reset-and-start.sh",
     "db:status": "bash scripts/db-status.sh",
     "db:sync": "bash scripts/sync-from-exchange.sh",

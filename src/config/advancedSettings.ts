@@ -186,6 +186,8 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("jobs", "TRADABLE_UNIVERSE_EMPTY_TTL_MS", "空币种集合重查间隔（毫秒）", 60000, 10000, 3600000, "上游返回空集合时的短缓存期限，避免持续密集重试。"),
   n("jobs", "NOTIFICATION_DEDUP_WINDOW_MS", "通知去重窗口（毫秒）", 1800000, 0, 86400000, "相同通知在此窗口内抑制重复发送；1800000 表示 30 分钟。"),
   b("retention", "DATA_RETENTION_ENABLED", "启用定时数据保留清理", true, "每小时按小批次清理超期过程表与评估表并执行增量空间回收；永久保留订单、成交、持仓、资金费和研究窗口账本。"),
+  n("retention", "DATA_RETENTION_GATE_DAYS", "扫描过程保留天数", 14, 0, 3650, "清理过期的扫描候选、聚合和前瞻诊断。保留关联交易、风控和待结算证据。0 关闭扫描过程的时间及行数清理。"),
+  n("retention", "DATA_RETENTION_SNAPSHOT_DAYS", "组合快照在线保留天数", 60, 0, 3650, "到期后压缩归档无交易关联的已结束快照。历史详情自动还原，成交与订单回执永久保留。0 关闭归档。"),
   n("retention", "DATA_RETENTION_PROCESS_DAYS", "过程类数据保留天数", 30, 1, 3650, "trading_signals、regime_signals、已处理 market_signals 及量化评估日志的默认保留天数。"),
   n("retention", "DATA_RETENTION_EVALUATION_DAYS", "评估类数据保留天数", 90, 1, 3650, "已完成的前向评估、门控影子结算结果与信号复盘的默认保留天数。"),
   n("retention", "DATA_RETENTION_BATCH_SIZE", "单批清理记录数", 500, 1, 5000, "每次短事务最多删除的行数，避免大事务阻塞实时交易写入。"),
