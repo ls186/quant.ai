@@ -2363,10 +2363,12 @@ export async function placeTokenizedStockRestingOrder(
 		const invalidationRaw = toOptionalPositive(input.invalidationPrice);
 		const invalidationPrice = invalidationRaw ?? alignedStop;
 		const runawayPct = Math.max(0.025, Math.min(0.06, stopDistanceRatio * 1.5));
+		const runawayBase =
+			side === "long" ? Math.max(ask, alignedLimit) : Math.min(bid, alignedLimit);
 		const runawayPrice =
 			side === "long"
-				? Number((alignedLimit * (1 + runawayPct)).toFixed(4))
-				: Number((alignedLimit * (1 - runawayPct)).toFixed(4));
+				? Number((runawayBase * (1 + runawayPct)).toFixed(4))
+				: Number((runawayBase * (1 - runawayPct)).toFixed(4));
 
 		const envObj = execMode === "dry_run" ? quantEnvironment() : assertQuantEnvironment(execMode);
 		const environment = envObj.id;

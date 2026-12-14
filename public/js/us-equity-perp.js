@@ -41,6 +41,8 @@
 		backtestResult: null,
 		chart: null,
 		candleSeries: null,
+		priceLines: [],
+		recommendedWatchlist: null,
 		resizeObserver: null,
 		lastRefreshAt: null,
 	};
@@ -591,8 +593,225 @@
 		}
 		if (emptyEl) emptyEl.hidden = true;
 		state.candleSeries.setData(mapped);
+		renderChartOverlays();
 		state.chart.timeScale().fitContent();
 		resizeChart();
+	}
+
+	function clearChartPriceLines() {
+		if (!state.candleSeries || !Array.isArray(state.priceLines)) {
+			state.priceLines = [];
+			return;
+		}
+		for (const line of state.priceLines) {
+			try {
+				state.candleSeries.removePriceLine(line);
+			} catch {}
+		}
+		state.priceLines = [];
+	}
+
+	function renderChartOverlays() {
+		const legendEl = el("equity-chart-overlay-legend");
+		clearChartPriceLines();
+		if (!state.candleSeries || !state.status) {
+			if (legendEl) {
+				legendEl.hidden = true;
+				legendEl.innerHTML = "";
+			}
+			return;
+		}
+		const sym = state.selectedSymbol;
+		const positions = (state.status.state?.positions || []).filter((p) => p.symbol === sym);
+		const resting = (state.status.restingOrders || []).filter(
+			(o) => o.symbol === sym && ["open", "preparing", "uncertain"].includes(o.status),
+		);
+		const lineStyle = window.LightweightCharts?.LineStyle || { Solid: 0, Dotted: 1, Dashed: 2, LargeDashed: 3 };
+		const legendItems = [];
+
+		const addLine = (price, color, style, title, legendLabel) => {
+			const n = Number(price);
+			if (!Number.isFinite(n) || n <= 0) return;
+			try {
+				const pl = state.candleSeries.createPriceLine({
+					price: n,
+					color,
+					lineWidth: 1,
+					lineStyle: style,
+					axisLabelVisible: true,
+					title,
+				});
+				state.priceLines.push(pl);
+				legendItems.push({ color, text: `${legendLabel} $${fmtPrice(n)}` });
+			} catch {}
+		};
+
+		for (const p of positions) {
+			const dir = p.side === "long" ? "LONG" : "SHORT";
+			addLine(p.entryPrice, "#38bdf8", lineStyle.Solid, `${dir} ${p.quantity}`, t("持仓均价"));
+			if (p.stopLoss) addLine(p.stopLoss, "#ef4444", lineStyle.Dashed, "SL", t("止损"));
+			if (p.takeProfit) addLine(p.takeProfit, "#22c55e", lineStyle.Dashed, "TP", t("止盈"));
+		}
+
+		for (const o of resting) {
+			const dir = o.side === "long" ? "LONG" : "SHORT";
+			addLine(o.limitPrice, "#f59e0b", lineStyle.Dashed, `GTX ${dir} ${o.quantity}`, t("GTX 挂单"));
+			if (o.stopLoss) addLine(o.stopLoss, "#f87171", lineStyle.Dotted, "GTX SL", t("挂单止损"));
+			if (o.takeProfit) addLine(o.takeProfit, "#4ade80", lineStyle.Dotted, "GTX TP", t("挂单止盈"));
+		}
+
+		if (legendEl) {
+			if (!legendItems.length) {
+				legendEl.hidden = true;
+				legendEl.innerHTML = "";
+			} else {
+				legendEl.hidden = false;
+				legendEl.innerHTML = legendItems
+					.map(
+						(item) =>
+							`<span class="equity-chart-legend-item"><span class="equity-chart-legend-dot" style="background:${item.color}"></span><span translate="no">${esc(item.text)}</span></span>`,
+					)
+					.join("");
+			}
+		}
+	}
+
+	function renderChartLinkedOrders() {
+		const listEl = el("equity-chart-orders-list");
+		const metaEl = el("equity-chart-orders-meta");
+		if (!listEl) return;
+		const positions = state.status?.state?.positions || [];
+		const resting = (state.status?.restingOrders || []).filter((o) =>
+			["open", "preparing", "uncertain"].includes(o.status),
+		);
+		if (metaEl) {
+			metaEl.textContent = t("持仓 {pos} · 挂单 {rest}", {
+				pos: positions.length,
+				rest: resting.length,
+			});
+		}
+		if (!positions.length && !resting.length) {
+			listEl.innerHTML = `<div class="equity-empty-inline">${esc(t("暂无美股活动持仓或限价挂单"))}</div>`;
+			return;
+		}
+		const posRows = positions.map((p) => {
+			const isSel = p.symbol === state.selectedSymbol;
+			const pnl = Number(p.unrealizedPnl || 0);
+			const pnlCls = pnl > 0 ? "equity-positive" : pnl < 0 ? "equity-negative" : "";
+			return `<div class="equity-chart-order-row${isSel ? " is-selected" : ""}" data-equity-focus-symbol="${esc(p.symbol)}">
+				<div class="equity-chart-order-main">
+					<span class="equity-badge equity-badge-info">${esc(t("持仓"))}</span>
+					<strong translate="no">${esc(p.symbol)}</strong>
+					<span class="equity-badge ${p.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(p.side === "long" ? t("做多") : t("做空"))}</span>
+					<span translate="no">$${esc(fmtPrice(p.entryPrice))} · SL $${esc(fmtPrice(p.stopLoss))}${p.takeProfit ? ` · TP $${esc(fmtPrice(p.takeProfit))}` : ""}</span>
+					<span class="${pnlCls}" translate="no">${pnl >= 0 ? "+" : ""}${esc(fmtNum(pnl, 2))} USDT</span>
+				</div>
+				<div class="equity-chart-order-actions">
+					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-close-id="${esc(p.positionId)}" data-equity-close-sym="${esc(p.symbol)}">${esc(t("平仓"))}</button>
+				</div>
+			</div>`;
+		});
+		const restRows = resting.map((o) => {
+			const isSel = o.symbol === state.selectedSymbol;
+			const expMs = Date.parse(o.expiresAt);
+			const remMin = Number.isFinite(expMs) ? Math.max(0, Math.ceil((expMs - Date.now()) / 60000)) : 0;
+			return `<div class="equity-chart-order-row${isSel ? " is-selected" : ""}" data-equity-focus-symbol="${esc(o.symbol)}">
+				<div class="equity-chart-order-main">
+					<span class="equity-badge equity-badge-warn">GTX</span>
+					<strong translate="no">${esc(o.symbol)}</strong>
+					<span class="equity-badge ${o.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(o.side === "long" ? t("做多") : t("做空"))}</span>
+					<span translate="no">@$${esc(fmtPrice(o.limitPrice))} · SL $${esc(fmtPrice(o.stopLoss))}${o.takeProfit ? ` · TP $${esc(fmtPrice(o.takeProfit))}` : ""} · ${esc(t("剩余 {min} 分", { min: remMin }))}</span>
+				</div>
+				<div class="equity-chart-order-actions">
+					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>
+				</div>
+			</div>`;
+		});
+		listEl.innerHTML = [...posRows, ...restRows].join("");
+	}
+
+	function renderDashboardSummary() {
+		const box = el("dash-equity-summary");
+		if (!box) return;
+		const data = state.status;
+		if (!data || !data.success) {
+			box.hidden = true;
+			return;
+		}
+		box.hidden = false;
+		const settings = data.settings || {};
+		const session = data.session || {};
+		const risk = data.riskSummary || {};
+		const mode = settings.executionMode || "dry_run";
+		const positions = data.state?.positions || [];
+		const resting = (data.restingOrders || []).filter((o) =>
+			["open", "preparing", "uncertain"].includes(o.status),
+		);
+
+		const modePill = el("dash-equity-mode-pill");
+		if (modePill) {
+			modePill.dataset.mode = mode;
+			modePill.textContent = mode === "live" ? "LIVE" : mode === "testnet" ? "TESTNET" : "DRY_RUN";
+		}
+		const sessBadge = el("dash-equity-session-badge");
+		if (sessBadge) {
+			sessBadge.dataset.session = session.session || "closed";
+			sessBadge.textContent = sessionLabel(session.session, session.label);
+		}
+		const countsEl = el("dash-equity-counts");
+		if (countsEl) {
+			countsEl.textContent = `${positions.length} / ${resting.length}`;
+		}
+		const budgetEl = el("dash-equity-budget");
+		if (budgetEl) {
+			budgetEl.textContent = `$${fmtNum(risk.usedMarginUsdt || 0, 1)} / $${fmtNum(risk.budgetUsdt ?? settings.budgetUsdt ?? 0, 0)}`;
+		}
+		const benchEl = el("dash-equity-bench");
+		if (benchEl) {
+			const bm = data.benchmarks;
+			if (bm?.spy?.available || bm?.qqq?.available) {
+				const sRet = bm?.spy?.return24h !== null && bm?.spy?.return24h !== undefined ? fmtPct(bm.spy.return24h * 100, 1) : "--";
+				const qRet = bm?.qqq?.return24h !== null && bm?.qqq?.return24h !== undefined ? fmtPct(bm.qqq.return24h * 100, 1) : "--";
+				benchEl.textContent = `${sRet} / ${qRet}`;
+			} else {
+				benchEl.textContent = "--";
+			}
+		}
+
+		const itemsEl = el("dash-equity-items");
+		if (itemsEl) {
+			const rows = [];
+			for (const p of positions.slice(0, 2)) {
+				const pnl = Number(p.unrealizedPnl || 0);
+				const cls = pnl > 0 ? "equity-positive" : pnl < 0 ? "equity-negative" : "";
+				rows.push(`<div class="dash-equity-item-row" data-dash-equity-symbol="${esc(p.symbol)}">
+					<span translate="no"><strong>${esc(p.symbol)}</strong> <span class="equity-badge ${p.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(p.side.toUpperCase())}</span> ${esc(fmtNum(p.leverage, 0))}x</span>
+					<span class="${cls}" translate="no">${pnl >= 0 ? "+" : ""}${esc(fmtNum(pnl, 2))} USDT</span>
+				</div>`);
+			}
+			for (const o of resting.slice(0, 2)) {
+				rows.push(`<div class="dash-equity-item-row" data-dash-equity-symbol="${esc(o.symbol)}">
+					<span translate="no"><strong>${esc(o.symbol)}</strong> <span class="equity-badge equity-badge-warn">GTX ${esc(o.side.toUpperCase())}</span> @$${esc(fmtPrice(o.limitPrice))}</span>
+					<span class="text-dim" translate="no">SL $${esc(fmtPrice(o.stopLoss))}</span>
+				</div>`);
+			}
+			if (!rows.length) {
+				const wlCount = Array.isArray(settings.watchlist) ? settings.watchlist.length : 0;
+				rows.push(`<div class="equity-empty-inline">${esc(t("当前空仓 · 监控 {n} 只美股合约", { n: wlCount }))}</div>`);
+			}
+			itemsEl.innerHTML = rows.join("");
+		}
+
+		const latestEl = el("dash-equity-latest");
+		if (latestEl) {
+			const latestCycle = Array.isArray(data.cycles) ? data.cycles[0] : null;
+			if (latestCycle) {
+				latestEl.textContent = `${cycleStatusLabel(latestCycle.status)} · ${latestCycle.reason || ""}`;
+			} else {
+				latestEl.textContent = settings.enabled ? t("自动调度待命中") : t("美股模块未启用");
+			}
+		}
+		window.QuantI18n?.apply?.(box);
 	}
 
 	function renderQuantSignalsAndPerf() {
@@ -802,6 +1021,18 @@
 				allow: t("allow · 不限制"),
 			};
 			Array.from(wg.options).forEach((opt) => {
+				if (map[opt.value]) opt.textContent = map[opt.value];
+			});
+		}
+		const recSel = el("equity-cfg-recommend-profile");
+		if (recSel) {
+			const map = {
+				balanced: t("均衡精选 (成交额+点差+分散)"),
+				high_liquidity: t("高流动性优先 (24h成交额)"),
+				momentum: t("趋势动量优先 (活跃波幅)"),
+				low_vol_etf: t("稳健指数与蓝筹"),
+			};
+			Array.from(recSel.options).forEach((opt) => {
 				if (map[opt.value]) opt.textContent = map[opt.value];
 			});
 		}
@@ -1150,6 +1381,10 @@
 
 		if (form) {
 			form.querySelectorAll("input, select, textarea").forEach((field) => {
+				if (field.dataset.keepEnabled === "true") {
+					field.disabled = false;
+					return;
+				}
 				field.disabled = !unlocked;
 			});
 		}
@@ -1281,7 +1516,9 @@
 				if (!state.configUnlocked) populateConfigForm();
 			}
 			renderHeaderAndKpis();
+			renderDashboardSummary();
 			renderCatalogControls();
+			renderChartLinkedOrders();
 			renderQuantSignalsAndPerf();
 			renderCycles();
 			renderLedger();
@@ -1292,6 +1529,94 @@
 		} finally {
 			state.loading = false;
 		}
+	}
+
+	async function fetchDashboardSummaryOnly() {
+		try {
+			const res = await fetch("/api/tokenized-stock-contracts/status", { headers: getAuthHeaders() });
+			if (!res.ok) return;
+			const data = await res.json().catch(() => null);
+			if (data?.success) {
+				state.status = data;
+				renderDashboardSummary();
+			}
+		} catch {}
+	}
+
+	function renderWatchlistRecommendation() {
+		const box = el("equity-cfg-recommend-preview");
+		if (!box) return;
+		const rec = state.recommendedWatchlist;
+		if (!rec || !Array.isArray(rec.items) || !rec.items.length) {
+			box.hidden = true;
+			box.innerHTML = "";
+			return;
+		}
+		box.hidden = false;
+		const chips = rec.items
+			.map(
+				(item) =>
+					`<span class="equity-recommend-chip" translate="no"><strong>${esc(item.symbol)}</strong> <span class="text-dim">${esc(item.sector)}</span> <span>${esc(item.reason)}</span></span>`,
+			)
+			.join("");
+		const applyBtn = state.configUnlocked
+			? ""
+			: ` <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cfg-recommend-apply">${esc(t("解锁并填入列表"))}</button>`;
+		box.innerHTML = `<div><span translate="no">${esc(rec.criteriaSummary)}</span>${applyBtn}</div><div class="equity-recommend-chips">${chips}</div>`;
+	}
+
+	async function recommendWatchlist() {
+		const btn = el("equity-cfg-recommend-btn");
+		const profile = el("equity-cfg-recommend-profile")?.value || "balanced";
+		if (btn) {
+			btn.disabled = true;
+			btn.textContent = t("筛选推荐中...");
+		}
+		try {
+			const res = await fetch("/api/tokenized-stock-contracts/watchlist/recommend", {
+				method: "POST",
+				headers: getAuthHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify({ profile, limit: 6 }),
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok || !data.success || !data.result) {
+				toast("一键推荐失败", data.error || t("请稍后重试"), "error");
+				return;
+			}
+			state.recommendedWatchlist = data.result;
+			renderWatchlistRecommendation();
+			if (state.configUnlocked && el("equity-cfg-watchlist")) {
+				el("equity-cfg-watchlist").value = data.result.watchlist;
+				toast(
+					"已填入推荐监控列表",
+					t("已按实时成交额与点差填入 {count} 个美股合约，点击保存配置生效。", {
+						count: data.result.symbols?.length || 0,
+					}),
+					"success",
+				);
+			} else {
+				toast(
+					"智能推荐完成",
+					t("已生成 {count} 个推荐美股合约，点击“解锁并填入列表”即可应用。", {
+						count: data.result.symbols?.length || 0,
+					}),
+					"info",
+				);
+			}
+		} finally {
+			if (btn) {
+				btn.disabled = false;
+				btn.textContent = t("一键智能推荐");
+			}
+		}
+	}
+
+	function jumpToUsEquityTab(symbol) {
+		if (symbol) state.selectedSymbol = symbol;
+		const navBtn = document.querySelector('[data-tab="tab-tokenized-equities"]');
+		if (navBtn) navBtn.click();
+		setTab("dashboard");
+		void load({ force: false });
 	}
 
 	async function runDecisionNow() {
@@ -1501,9 +1826,38 @@
 			}
 			const cancelRestBtn = event.target.closest("[data-equity-cancel-resting-id]");
 			if (cancelRestBtn) {
+				event.stopPropagation();
 				void cancelRestingOrder(cancelRestBtn.dataset.equityCancelRestingId, cancelRestBtn.dataset.equityCancelRestingSym);
 				return;
 			}
+			const focusRow = event.target.closest("[data-equity-focus-symbol]");
+			if (focusRow && !event.target.closest("button")) {
+				const sym = focusRow.dataset.equityFocusSymbol;
+				if (sym && sym !== state.selectedSymbol) {
+					state.selectedSymbol = sym;
+					renderCatalogControls();
+					renderChartLinkedOrders();
+					void loadMarketPanels();
+				}
+				return;
+			}
+			const applyRecBtn = event.target.closest("#equity-cfg-recommend-apply");
+			if (applyRecBtn && state.recommendedWatchlist?.watchlist) {
+				state.configUnlocked = true;
+				applyConfigLockState();
+				if (el("equity-cfg-watchlist")) {
+					el("equity-cfg-watchlist").value = state.recommendedWatchlist.watchlist;
+				}
+				renderWatchlistRecommendation();
+				toast("已填入推荐监控列表", t("已解锁并填入推荐列表，点击保存配置生效。"), "success");
+				return;
+			}
+		});
+
+		el("dash-open-us-equity")?.addEventListener("click", () => jumpToUsEquityTab());
+		el("dash-equity-items")?.addEventListener("click", (event) => {
+			const row = event.target.closest("[data-dash-equity-symbol]");
+			if (row) jumpToUsEquityTab(row.dataset.dashEquitySymbol);
 		});
 
 		el("equity-refresh-all")?.addEventListener("click", () => void load({ force: true }));
@@ -1513,6 +1867,7 @@
 		el("equity-context-run")?.addEventListener("click", () => void runContextNow());
 		el("equity-limit-prefill")?.addEventListener("click", () => prefillLimitFormFromMarket());
 		el("equity-limit-submit")?.addEventListener("click", () => void placeManualRestingOrder());
+		el("equity-cfg-recommend-btn")?.addEventListener("click", () => void recommendWatchlist());
 		el("equity-config-save")?.addEventListener("click", () => void saveConfig());
 		el("equity-config-lock-toggle")?.addEventListener("click", () => {
 			state.configUnlocked = !state.configUnlocked;
@@ -1527,6 +1882,7 @@
 
 		el("equity-symbol-select")?.addEventListener("change", (event) => {
 			state.selectedSymbol = event.target.value || "NVDAUSDT";
+			renderChartLinkedOrders();
 			void loadMarketPanels();
 		});
 
@@ -1545,13 +1901,17 @@
 		document.addEventListener("quant:locale", () => {
 			syncPlaceholder();
 			renderHeaderAndKpis();
+			renderDashboardSummary();
 			renderCatalogControls();
+			renderChartOverlays();
+			renderChartLinkedOrders();
 			renderOrderbook();
 			renderQuantSignalsAndPerf();
 			renderCycles();
 			renderLedger();
 			renderContext();
 			renderBacktestResult();
+			renderWatchlistRecommendation();
 			populateConfigForm();
 			window.QuantI18n?.apply?.(root);
 		});
@@ -1559,6 +1919,12 @@
 
 	bindEvents();
 	applyConfigLockState();
+	// Hydrate main dashboard US Equity summary panel on initial page load & keep fresh every 30s
+	setTimeout(() => void fetchDashboardSummaryOnly(), 600);
+	setInterval(() => {
+		const dashActive = document.getElementById("tab-dashboard")?.classList.contains("active");
+		if (dashActive) void fetchDashboardSummaryOnly();
+	}, 30000);
 
 	window.UsEquityPerp = {
 		load,

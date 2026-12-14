@@ -9,6 +9,7 @@ import {
 	type TokenizedStockContractExecutionMode,
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
+	getUsEquitySector,
 	normalizeTokenizedStockContract,
 	registerDynamicTokenizedStockBaseSymbols,
 } from "./tokenizedStockContractConfig";
@@ -425,4 +426,246 @@ export async function getBinanceUsEquityCatalog(options?: {
 		});
 	}
 	return result;
+}
+
+export type UsEquityWatchlistRecommendProfile =
+	| "balanced"
+	| "high_liquidity"
+	| "momentum"
+	| "low_vol_etf";
+
+export interface UsEquityWatchlistRecommendationItem {
+	symbol: string;
+	baseSymbol: string;
+	sector: string;
+	lastPrice: number | null;
+	quoteVolume24h: number | null;
+	changePercent24h: number | null;
+	spreadBps: number | null;
+	score: number;
+	reason: string;
+}
+
+export interface UsEquityWatchlistRecommendationResult {
+	profile: UsEquityWatchlistRecommendProfile;
+	watchlist: string;
+	symbols: string[];
+	items: UsEquityWatchlistRecommendationItem[];
+	criteriaSummary: string;
+	generatedAt: string;
+}
+
+const LEVERAGED_OR_INVERSE_ETFS = new Set([
+	"SOXL",
+	"SOXS",
+	"TQQQ",
+	"SQQQ",
+	"SPXL",
+	"SPXS",
+	"UVXY",
+	"SVXY",
+	"NVDL",
+	"NVDS",
+	"TSLL",
+	"TSLS",
+	"CONL",
+	"MSTU",
+	"MSTX",
+]);
+
+const BLUE_CHIP_AND_ETF_BASES = new Set([
+	"SPY",
+	"QQQ",
+	"NVDA",
+	"MSFT",
+	"AAPL",
+	"AMZN",
+	"GOOGL",
+	"META",
+	"TSLA",
+	"AMD",
+	"AVGO",
+	"NFLX",
+	"COIN",
+	"MSTR",
+	"PLTR",
+]);
+
+export async function recommendBinanceUsEquityWatchlist(options: {
+	profile?: UsEquityWatchlistRecommendProfile;
+	limit?: number;
+	minVolume24hUsdt?: number;
+	maxSpreadBps?: number;
+	client?: Partial<IExchangeClient>;
+} = {}): Promise<UsEquityWatchlistRecommendationResult> {
+	const rawProfile = String(options.profile || "balanced").toLowerCase();
+	const profile: UsEquityWatchlistRecommendProfile =
+		rawProfile === "high_liquidity" ||
+		rawProfile === "momentum" ||
+		rawProfile === "low_vol_etf"
+			? rawProfile
+			: "balanced";
+	const limit = Math.max(3, Math.min(10, Math.round(options.limit ?? 6)));
+	const minVol = Math.max(
+		0,
+		options.minVolume24hUsdt ?? (profile === "high_liquidity" ? 30_000_000 : 10_000_000),
+	);
+	const maxSpreadBps = Math.max(2, Math.min(50, options.maxSpreadBps ?? 15));
+
+	const settings = await getTokenizedStockContractSettings();
+	const client =
+		options.client ||
+		(settings.executionMode === "dry_run"
+			? createExchangeClient()
+			: createExchangeClientForExecutionMode(settings.executionMode));
+	const catalog = await getBinanceUsEquityCatalog({ client, forceRefresh: true });
+
+	// Filter initial liquid pool
+	let pool = catalog.items.filter((item) => {
+		const vol = item.quoteVolume24h ?? 0;
+		const px = item.lastPrice ?? 0;
+		if (!(px > 0)) return false;
+		if (profile !== "low_vol_etf" && vol < minVol) return false;
+		if (profile === "balanced" && LEVERAGED_OR_INVERSE_ETFS.has(item.baseSymbol)) return false;
+		if (profile === "low_vol_etf" && !BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol)) return false;
+		return true;
+	});
+	// Fallback when testnet / quiet hours have lower 24h volume
+	if (pool.length < limit) {
+		pool = catalog.items
+			.filter((item) => {
+				if (profile === "balanced" && LEVERAGED_OR_INVERSE_ETFS.has(item.baseSymbol)) return false;
+				return (item.lastPrice ?? 0) > 0 || BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol);
+			})
+			.slice(0, 24);
+	}
+
+	// Measure live bid-ask spread for top 18 candidates (in parallel batches of 6)
+	const probePool = pool.slice(0, 18);
+	const spreadMap = new Map<string, number | null>();
+	if (typeof client.getOrderBook === "function") {
+		for (let i = 0; i < probePool.length; i += 6) {
+			await Promise.all(
+				probePool.slice(i, i + 6).map(async (item) => {
+					try {
+						const ob: any = await client.getOrderBook!(item.contract, 5);
+						const bid = Number(ob?.bids?.[0]?.p ?? ob?.bids?.[0]?.[0] ?? 0);
+						const ask = Number(ob?.asks?.[0]?.p ?? ob?.asks?.[0]?.[0] ?? 0);
+						if (bid > 0 && ask >= bid) {
+							spreadMap.set(item.symbol, Number((((ask - bid) / ((ask + bid) / 2)) * 10000).toFixed(2)));
+						} else {
+							spreadMap.set(item.symbol, null);
+						}
+					} catch {
+						spreadMap.set(item.symbol, null);
+					}
+				}),
+			);
+		}
+	}
+
+	const scored = probePool
+		.map((item) => {
+			const sector = getUsEquitySector(item.symbol);
+			const vol = Math.max(0, item.quoteVolume24h ?? 0);
+			const volM = vol / 1e6;
+			const absChg = Math.abs(item.changePercent24h ?? 0);
+			const spread = spreadMap.get(item.symbol) ?? null;
+			const isCore = BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol);
+
+			let score = 0;
+			const volScore = Math.min(45, Math.log10(Math.max(1, volM)) * 16);
+			const spreadScore = spread !== null ? Math.max(0, 25 - spread * 1.4) : 10;
+			const sweetSpotMove = absChg >= 0.8 && absChg <= 8 ? 18 : absChg > 8 ? 8 : 10;
+
+			if (profile === "high_liquidity") {
+				score = volScore * 1.5 + spreadScore * 1.2 + (isCore ? 6 : 0);
+			} else if (profile === "momentum") {
+				score = volScore * 0.9 + spreadScore * 0.8 + Math.min(35, absChg * 4.5) + (isCore ? 4 : 0);
+			} else if (profile === "low_vol_etf") {
+				const calmBonus = absChg <= 3.5 ? 24 : Math.max(0, 20 - absChg * 2);
+				score = volScore + spreadScore * 1.3 + calmBonus + (sector.id === "broad_etf" ? 12 : 6);
+			} else {
+				// balanced
+				score = volScore + spreadScore + sweetSpotMove + (isCore ? 12 : 0);
+			}
+			if (spread !== null && spread > maxSpreadBps) {
+				score -= 30;
+			}
+
+			const reasonParts: string[] = [];
+			if (volM >= 1) reasonParts.push(`24h $${volM >= 100 ? volM.toFixed(0) : volM.toFixed(1)}M`);
+			if (spread !== null) reasonParts.push(`点差 ${spread.toFixed(1)}bps`);
+			if (item.changePercent24h !== null) {
+				reasonParts.push(`24h ${item.changePercent24h >= 0 ? "+" : ""}${item.changePercent24h.toFixed(2)}%`);
+			}
+			return {
+				symbol: item.symbol,
+				baseSymbol: item.baseSymbol,
+				sectorId: sector.id,
+				sector: sector.label,
+				lastPrice: item.lastPrice,
+				quoteVolume24h: item.quoteVolume24h,
+				changePercent24h: item.changePercent24h,
+				spreadBps: spread,
+				score: Number(score.toFixed(2)),
+				reason: reasonParts.join(" · ") || sector.label,
+			};
+		})
+		.sort((a, b) => b.score - a.score);
+
+	// Sector diversification: at most 2 symbols per sector for balanced/low_vol_etf
+	const maxPerSector = profile === "high_liquidity" ? 3 : 2;
+	const sectorCounts = new Map<string, number>();
+	const picked: UsEquityWatchlistRecommendationItem[] = [];
+	for (const row of scored) {
+		if (picked.length >= limit) break;
+		const cnt = sectorCounts.get(row.sectorId) || 0;
+		if (cnt >= maxPerSector && scored.length > limit) continue;
+		sectorCounts.set(row.sectorId, cnt + 1);
+		picked.push({
+			symbol: row.symbol,
+			baseSymbol: row.baseSymbol,
+			sector: row.sector,
+			lastPrice: row.lastPrice,
+			quoteVolume24h: row.quoteVolume24h,
+			changePercent24h: row.changePercent24h,
+			spreadBps: row.spreadBps,
+			score: row.score,
+			reason: row.reason,
+		});
+	}
+	if (picked.length < limit) {
+		for (const row of scored) {
+			if (picked.length >= limit) break;
+			if (picked.some((p) => p.symbol === row.symbol)) continue;
+			picked.push({
+				symbol: row.symbol,
+				baseSymbol: row.baseSymbol,
+				sector: row.sector,
+				lastPrice: row.lastPrice,
+				quoteVolume24h: row.quoteVolume24h,
+				changePercent24h: row.changePercent24h,
+				spreadBps: row.spreadBps,
+				score: row.score,
+				reason: row.reason,
+			});
+		}
+	}
+
+	const summaryMap: Record<UsEquityWatchlistRecommendProfile, string> = {
+		balanced: `均衡精选：剔除杠杆反向ETF，按24h成交额(≥$${(minVol / 1e6).toFixed(0)}M)、实时点差(≤${maxSpreadBps}bps)与跨板块分散自动筛选 Top ${picked.length}`,
+		high_liquidity: `流动性优先：按币安实时 24h 成交额与最窄盘口点差筛选 Top ${picked.length} 最活跃美股合约`,
+		momentum: `趋势动量优先：在高流动性池内筛选 24h 波幅活跃且点差达标的 Top ${picked.length} 趋势标的`,
+		low_vol_etf: `稳健指数与蓝筹：聚焦 SPY/QQQ 宽基与高流动科技龙头，优先低点差与低波动 Top ${picked.length}`,
+	};
+
+	return {
+		profile,
+		watchlist: picked.map((p) => p.symbol).join(","),
+		symbols: picked.map((p) => p.symbol),
+		items: picked,
+		criteriaSummary: summaryMap[profile],
+		generatedAt: new Date().toISOString(),
+	};
 }

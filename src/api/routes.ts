@@ -135,7 +135,10 @@ import {
 	normalizeTokenizedStockContractConfigPayload,
 	settingsToTokenizedStockContractConfigPayload,
 } from "../services/tokenizedStockContractConfig";
-import { getBinanceUsEquityCatalog } from "../services/tokenizedStockContractUniverse";
+import {
+	getBinanceUsEquityCatalog,
+	recommendBinanceUsEquityWatchlist,
+} from "../services/tokenizedStockContractUniverse";
 import {
 	getUsEquityPerformanceSummary,
 	listTokenizedStockCycles,
@@ -2654,6 +2657,25 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				success: true,
 				...catalog,
 			});
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/watchlist/recommend", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
+			const result = await recommendBinanceUsEquityWatchlist({
+				profile: body.profile as any,
+				limit: body.limit !== undefined ? Number(body.limit) : undefined,
+				minVolume24hUsdt: body.minVolume24hUsdt !== undefined ? Number(body.minVolume24hUsdt) : undefined,
+				maxSpreadBps: body.maxSpreadBps !== undefined ? Number(body.maxSpreadBps) : undefined,
+				client,
+			});
+			return c.json({ success: true, result });
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}

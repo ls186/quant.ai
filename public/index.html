@@ -6,7 +6,7 @@
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261215-equity5">
+        <link rel="preload" as="script" href="/js/main.js?v=20261215-equity6">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
-    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity5">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity6">
 </head>
 <body data-auth-locked>
 
@@ -219,6 +219,32 @@
                             </div>
                             <div class="dashboard-position-list custom-scroll" id="dash-position-list">
                                 <div class="dashboard-empty" data-i18n>正在读取持仓…</div>
+                            </div>
+                            <div class="dash-equity-summary" id="dash-equity-summary" hidden>
+                                <div class="dash-equity-head">
+                                    <div class="dash-equity-title-group">
+                                        <span class="dash-equity-title" data-i18n>美股永续</span>
+                                        <span class="equity-mode-pill dash-equity-pill" id="dash-equity-mode-pill" data-mode="dry_run">--</span>
+                                        <span class="equity-session-badge dash-equity-session" id="dash-equity-session-badge" data-session="closed">--</span>
+                                    </div>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" id="dash-open-us-equity" data-i18n>美股工作台</button>
+                                </div>
+                                <div class="dash-equity-metrics">
+                                    <div class="dash-equity-metric">
+                                        <span class="stat-label" data-i18n>持仓 / 挂单</span>
+                                        <strong id="dash-equity-counts">0 / 0</strong>
+                                    </div>
+                                    <div class="dash-equity-metric">
+                                        <span class="stat-label" data-i18n>预算占用</span>
+                                        <strong id="dash-equity-budget">--</strong>
+                                    </div>
+                                    <div class="dash-equity-metric">
+                                        <span class="stat-label" translate="no">SPY / QQQ</span>
+                                        <strong id="dash-equity-bench" translate="no">--</strong>
+                                    </div>
+                                </div>
+                                <div class="dash-equity-items" id="dash-equity-items"></div>
+                                <div class="dash-equity-latest" id="dash-equity-latest"></div>
                             </div>
                             </section>
                     <section class="hud-panel asset-performance-section">
@@ -1504,6 +1530,16 @@
                                         <div id="equity-kline-canvas" class="equity-chart-canvas"></div>
                                         <div id="equity-chart-empty" class="equity-chart-empty" data-i18n>正在加载 K 线数据…</div>
                                     </div>
+                                    <div class="equity-chart-legend-strip" id="equity-chart-overlay-legend" hidden></div>
+                                    <div class="equity-chart-orders-box" id="equity-chart-orders-box">
+                                        <div class="equity-chart-orders-head">
+                                            <span class="equity-kpi-label" data-i18n>当前美股持仓与挂单联动</span>
+                                            <span class="equity-refresh-meta" id="equity-chart-orders-meta">--</span>
+                                        </div>
+                                        <div class="equity-chart-orders-list" id="equity-chart-orders-list">
+                                            <div class="equity-empty-inline" data-i18n>暂无美股活动持仓或限价挂单</div>
+                                        </div>
+                                    </div>
                                 </div>
 
                                 <div class="equity-side-stack">
@@ -1894,10 +1930,22 @@
                                     </label>
                                     <div class="equity-config-field"></div>
 
-                                    <label class="equity-config-field equity-config-wide">
-                                        <span class="equity-config-label" data-i18n>监控列表 (Watchlist，逗号分隔)</span>
+                                    <div class="equity-config-field equity-config-wide">
+                                        <div class="equity-watchlist-head">
+                                            <span class="equity-config-label" data-i18n>监控列表 (Watchlist，逗号分隔)</span>
+                                            <div class="equity-watchlist-recommend-bar">
+                                                <select id="equity-cfg-recommend-profile" class="cyber-input equity-recommend-select" data-keep-enabled="true" aria-label="推荐筛选条件" data-i18n-attrs>
+                                                    <option value="balanced">均衡精选 (成交额+点差+分散)</option>
+                                                    <option value="high_liquidity">高流动性优先 (24h成交额)</option>
+                                                    <option value="momentum">趋势动量优先 (活跃波幅)</option>
+                                                    <option value="low_vol_etf">稳健指数与蓝筹</option>
+                                                </select>
+                                                <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cfg-recommend-btn" data-keep-enabled="true" data-i18n>一键智能推荐</button>
+                                            </div>
+                                        </div>
                                         <input id="equity-cfg-watchlist" type="text" class="cyber-input" placeholder="NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT" />
-                                    </label>
+                                        <div class="equity-recommend-preview" id="equity-cfg-recommend-preview" hidden></div>
+                                    </div>
 
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>独立预算 (USDT)</span>
@@ -4668,8 +4716,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261215-equity5"></script>
-    <script src="/locales/modules-en-US.js?v=20261215-equity5"></script>
+    <script src="/locales/en-US.js?v=20261215-equity6"></script>
+    <script src="/locales/modules-en-US.js?v=20261215-equity6"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5071,8 +5119,8 @@
     <script src="/js/portfolio-monitor.js?v=20261214-admission1"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261215-equity5"></script>
-    <script src="/js/us-equity-perp.js?v=20261215-equity5"></script>
+    <script src="/js/main.js?v=20261215-equity6"></script>
+    <script src="/js/us-equity-perp.js?v=20261215-equity6"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
