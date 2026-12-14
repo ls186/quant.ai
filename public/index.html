@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-admission1">
+<html lang="zh-CN" data-asset-version="20261214-budget1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-ui2">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-admission1">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-budget1">
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
@@ -1955,6 +1955,11 @@
                         <div class="audit-workspace-head ql-header">
                             <div class="ql-title-wrap"><h2 class="ql-title" data-i18n>组合计划与执行记录</h2><span id="portfolio-drive"></span></div>
                             <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
+                        <div class="ph-actions">
+                            <button id="portfolio-budget" class="cyber-btn" type="button" data-i18n>快捷调整预算</button>
+                            <button id="portfolio-assess" class="cyber-btn" type="button" data-i18n>复盘等待与拒绝</button>
+                        </div>
+                        <div class="ph-admission" id="portfolio-study" aria-live="polite"></div>
                         <div class="ph-admission" id="portfolio-admission"></div>
                         <div class="ph-tools">
                             <span id="portfolio-counts"></span>
@@ -1966,7 +1971,7 @@
                                 <option value="scanner" data-i18n>扫描触发</option>
                                 <option value="periodic" data-i18n>周期评估</option>
                                 <option value="recheck" data-i18n>等待重评</option>
-                                <option value="review" data-i18n>评估与复核</option>
+                                <option value="review" data-i18n>持仓复核</option>
                             </select>
                         </div>
                         <div id="portfolio-history" aria-live="polite"></div>
@@ -2350,6 +2355,12 @@
                                     <p class="cfg-group-note" data-i18n>混合模式保留周期评估，扫描命中时可提前复核整个组合。仅事件模式跳过周期选仓。事件需要统一调度，不走扫描器下单通道。</p>
                                     <p class="cfg-group-note" data-i18n>事件模式和混合模式需要开启扫描页的过滤管线。沿用扫描器评级和 LLM 准入条件。信号有效 90 秒，事件冷却 5 分钟，与周期决策共享最小调用间隔。</p>
                                     <p class="cfg-group-note" data-i18n>组合挂单需同时开启 LLM 被动限价挂单。GTX 最长 15 分钟，部分成交后撤销余量。改价先撤单，下一轮重新评估。</p>
+                                    <div id="portfolio-budget-area">
+                                        <div class="cfg-grid" id="portfolio-budgets"></div>
+                                        <div id="portfolio-changes" class="ph-admission"></div>
+                                        <button id="portfolio-save-budget" class="cyber-btn" type="button" disabled data-i18n>仅保存预算</button>
+                                        <span id="portfolio-budget-status" role="status"></span>
+                                    </div>
                                     <div class="cfg-grid" id="portfolio-fields">
                                         <label class="cfg-item"><span class="stat-label"><span data-i18n>组合开仓方式</span></span>
                                             <select id="portfolio-resting" class="cyber-input" disabled>
@@ -4549,7 +4560,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261214-admission1"></script>
+    <script src="/locales/en-US.js?v=20261214-budget1"></script>
     <script src="/locales/modules-en-US.js?v=20261214-mobile1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4948,7 +4959,7 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261214-admission1"></script>
+    <script src="/js/portfolio.js?v=20261214-budget1"></script>
     <script src="/js/portfolio-monitor.js?v=20261214-admission1"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>

@@ -541,6 +541,24 @@ try {
 	assert.equal((await save(execute, "", current)).status, 400);
 	assert.equal((await save(execute, phrase, current)).status, 200);
 	assert.equal((await save(execute, phrase, current)).status, 409);
+	const {assess,outcome}=await import("../../src/portfolio/abstention");
+	const bars=Array.from({length:12},(_,i)=>({t:300*(i+1),o:"100",l:"99",h:"101",c:"101"}));
+	assert.equal(outcome(bars.slice(1),300000,"long",95,25),null);
+	assert(Math.abs(outcome(bars,300000,"long",95,25)!-75)<1e-6);
+	assert(Math.abs(outcome(bars,300000,"short",105,25)!+125)<1e-6);
+	assert(Math.abs(outcome([{...bars[0],l:"94"}],300000,"long",95,25)!+525)<1e-6);
+	assert.equal(outcome(bars,300000,"long",101,25),null);
+	const sampleCycle={mode:"execute",source:"periodic",asOf:1000,updated:2000,policy:{costBps:24},orders:[],blocks:[],
+		candidates:[{id:"x",budget:{ok:true},quote:{symbol:"SOL",stop:95,side:"long",spreadBps:1}}],
+		plan:{stance:"defensive",reviews:[],choices:[{candidateId:"x",action:"wait",reasonCode:"risk"}]},
+		baseline:{choices:[{candidateId:"x",action:"select"}]}};
+	let reads=0;
+	const study=await assess([sampleCycle,{...sampleCycle,mode:"shadow"},{...sampleCycle,source:"review"},{...sampleCycle,blocks:["event_risk"]},
+		{...sampleCycle,plan:null},{...sampleCycle,asOf:4000000,updated:4000000}] as any,{getFuturesCandles:async()=>{reads++;return bars;}},4100000);
+	assert.deepEqual(study.counts,{eligible:2,defensive:2,selected:0,wait:2,reject:0,review:1,blocked:1,invalid:1});
+	assert.equal(reads,1);
+	assert(study.rows[0].baseline && study.rows[0].state==="scored");
+	assert.equal(study.rows[1].state,"pending");
 	console.log(
 		"PASS AI portfolio read-only capture, shadow audit, dedup, malformed model response, provider failure and isolation",
 	);

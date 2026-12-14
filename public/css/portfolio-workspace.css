@@ -1274,3 +1274,15 @@
 .ph-stages > * { background: #0b1b29; padding: 7px 10px; overflow-wrap: anywhere; }
 .ph-stages > strong { border-left: 2px solid #20c8cd; align-content: center; }
 .ph-stages b { display: block; font: 600 15px var(--font-mono, monospace); color: #daf4ff; }
+
+.ph-actions {display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+#portfolio-budget-area {border:1px solid #224052;padding:14px;margin:14px 0;scroll-margin-top:180px;min-width:0;overflow-wrap:anywhere}
+#portfolio-budget-area .cfg-item {min-width:0}
+#portfolio-budget-area input {width:100%;min-width:0}
+#portfolio-budget-status {display:inline-block;color:#6adbe2;margin:8px}
+#portfolio-study:not(:empty) {padding:12px;border:1px solid #224052;overflow-wrap:anywhere}
+#portfolio-study summary {cursor:pointer;color:#65e1ee;padding:8px 0}
+.ph-result {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:6px;border-bottom:1px solid #203345;padding:9px 0}
+.ph-result b {color:#c4f5fa}
+.ph-result .negative {color:#ff986a}
+.ph-result .positive {color:#58deb1}

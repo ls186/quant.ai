@@ -70,3 +70,15 @@ npm run test:safety
 ### Optional portfolio admission paths
 
 Both switches default to off. Controlled grade A review supplements the S threshold only for original and effective A signals scoring 86 or more but below 90, independently of the position-cycle minimum. These candidates receive a forward evaluation even when the global evaluator is off. Bridge, forward quality, quota and risk checks still apply. A periodic wait can request one new evaluation after the longer of five minutes and the dispatch interval, before one hour elapses. Price must move at least halfway toward the favorable boundary and stay in range. Fresh checks constrain entry to the same symbol and side via IOC. Scanner evidence cannot be reused. The 24-hour view separates scanner events from execution cycles. Only entry receipts with a position identifier and positive quantity count as fills.
+
+## 预算调整与模型等待复盘
+
+在 AI 决策页点「快捷调整预算」打开组合预算。进入编辑模式后，「仅保存预算」会展示前后差异，按照已保存的交易模式确认，保留其他未提交的表单草稿。与完整保存共用版本检查。历史记录按决策时的参数展示，调参不回写历史。相关组按候选方向分别计算，持仓与挂单均可能占用额度。持仓复核单列，不参与入场统计。
+
+点「复盘等待与拒绝」按需读取当前环境最近 48 轮中的近 24 小时执行记录，排除持仓复核、硬限制、无通过预算的候选、无有效计划和有减平仓动作的轮次。只复盘整轮未选开仓时通过初始预算的等待或拒绝候选，并单列当时已保存的规则首选，避免事后挑选最优币种。模型说预算不足与初始定仓通过可以同时出现，防守定仓和执行前复核仍可能改变结果。
+
+从记录完成后的下一根 5 分钟 K 线开盘价开始，按原方向计算一小时变动，触及原止损时提前退出，跳空按更差价格计，扣除快照中的点差与往返成本。历史报价和下单条件不会被重新验证。未模拟撮合、挂单、动态退出和资金费。最多查询 24 个币种，结果缓存 5 分钟，未满期、行情缺失和入场失效均不计入均值。重复候选、相邻重评与同一市场下的相关标的不能视为独立样本。
+
+### Budget editing and missed opportunities
+
+Use Quick budget edit in AI decisions to open the existing editor. Save budgets only preserves other drafts, checks the original revision and requires confirmation according to the saved execution mode. Historical budgets remain unchanged. Review waits and rejections compares eligible skipped candidates with the original rule picks. It uses the last 24 hours within 48 cycles, up to 24 symbols and a five-minute cache. One-hour directional changes start at the next five-minute open and account for the original stop, spread and estimated costs. Missing or immature observations are excluded. These overlapping samples do not establish profitability or simulate execution.

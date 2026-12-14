@@ -20,6 +20,14 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
     try { return c.json({success:true,...await readMonitor(reader)}); }
     catch { return c.json({success:false,code:'portfolio_monitor_unavailable'},503); }
   });
+  app.get('/portfolio/abstention',async c=>{
+    c.header('Cache-Control','no-store');
+    try {
+      const {assessment}=await import('../portfolio/abstention');
+      const {createExchangeClient}=await import('../services/exchangeClient');
+      return c.json({success:true,...await assessment(reader,quantEnvironment().id,createExchangeClient())});
+    } catch {return c.json({success:false,code:'assessment_unavailable'},503);}
+  });
   app.get('/portfolio',async c=>{
     try{
       c.header('Cache-Control','no-store');

@@ -8,6 +8,7 @@ const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {}
 const errors = [];
 const logins = [];
 const writes = [];
+let budgetRequest;
 const closes = [];
 const position = { symbol: 'BTC_USDT', side: 'long', positionUid: 'fixture-1', quantity: 1,
     leverage: 2, entryPrice: 100, currentPrice: 103, openValue: 50, unrealizedPnl: 3 };
@@ -56,13 +57,22 @@ try {
                     {at:Date.now(),symbol:'SKL',side:'long',price:0.002281,quantity:7452,filled:true,stop:0.002243,gap:1808,status:'settled',reason:'protected'}
                 ]}});
         }
+        if(url.pathname==='/api/decision-dispatch/portfolio/abstention'){
+            assert.equal(request.method(),'GET');
+            return route.fulfill({json:{success:true,now:Date.now(),counts:{eligible:1,defensive:1,selected:0,invalid:0,blocked:0,review:2},
+                rows:[{asOf:Date.now(),source:'periodic',symbol:'BTC',side:'long',reason:'risk',action:'wait',state:'scored',baseline:true,bps:-21}]}});
+        }
         if (url.pathname === '/api/decision-dispatch/portfolio') {
+            if(request.method()==='PUT'){
+                budgetRequest=request.postDataJSON();
+                return route.fulfill({json:{success:true,epoch:'changed',policy:budgetRequest.policy}});
+            }
             assert.equal(request.headers().authorization,'Bearer mock-session');
             const id=url.searchParams.get('cycleId');
             const cycles=id ? [{id,asOf:Date.now(),mode:'execute',status:'reviewed',
                 account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
                 holdings:[],blocks:[],plan:{preferred:'cash'},candidates:[],actions:[]}] : [];
-            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:false,cycles}});
+            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2,tradeLoss:1,groupLoss:3,accountLoss:8,aiLoss:4,dailyLoss:8,strategyLoss:4,marginLimit:25,leverage:2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:false,cycles}});
         }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
@@ -267,7 +277,28 @@ try {
     assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);
     assert.equal(await text('#portfolio-feedback'),'Portfolio settings loaded');
     await page.setViewportSize({width:390,height:844});
-    assert.equal(await page.locator('#portfolio-fields input').count(),15);
+    assert.equal(await page.locator('#portfolio-panel input').count(),15);
+    await page.evaluate(()=>document.querySelector('#ai-logs-tab').click());
+    await page.click('#portfolio-assess');
+    await page.waitForSelector('#portfolio-study details');
+    assert.match(await text('#portfolio-study'),/Median/);
+    assert(await page.locator('#portfolio-study').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await page.click('#portfolio-budget');
+    await page.waitForSelector('#portfolio-budget-area');
+    assert(await page.locator('#portfolio-budget-area').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    assert(await page.locator('#portfolio-save-budget').isDisabled());
+    await page.click('#cfg-edit');
+    await page.fill('#portfolio-groupLoss','3.25');
+    await page.fill('#portfolio-leverage','1');
+    assert.match(await text('#portfolio-changes'),/3 → 3.25/);
+    page.once('dialog',d=>d.accept());
+    await page.click('#portfolio-save-budget');
+    await page.waitForFunction(()=>document.querySelector('#portfolio-budget-status').textContent.includes("Budgets saved"));
+    assert.equal(budgetRequest.policy.leverage,2);
+    assert.equal(budgetRequest.policy.groupLoss,3.25);
+    assert.equal(budgetRequest.epoch,'fixture');
+    assert.equal(await page.inputValue('#portfolio-leverage'),'1');
+    await page.click('#cfg-edit');
     await page.setViewportSize({width:1440,height:980});
     const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断'];
     const remaining = await page.evaluate(allowed => {
@@ -364,7 +395,7 @@ try {
     await password.waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);
     assert.deepEqual(logins, [{ password: 'wrong' }, { password: 'valid' }]);
-    assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), '/api/logout']);
+    assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), '/api/decision-dispatch/portfolio', '/api/logout']);
 
     for (missingAsset of ['/locales/en-US.js', '/locales/modules-en-US.js', '/js/shared/module-locale.js', '/js/shared/i18n.js']) {
         await page.reload();

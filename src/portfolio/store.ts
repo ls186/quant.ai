@@ -205,6 +205,8 @@ export async function history(db: Client, environment: string, limit = 20, cycle
 		return {
 			id: row.id,
 			asOf: row.as_of,
+			updated: row.updated,
+			policy: s.policy,
 			signalBatch: s.signalBatch,
 			source: s.signalBatch ? "scanner" : s.cycle.startsWith("recheck-") ? "recheck" : /^\d+$/.test(s.cycle) ? "periodic" : "review",
 			status: row.status,

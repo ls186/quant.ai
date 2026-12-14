@@ -20,6 +20,8 @@
 		ttlSeconds: "组合计划有效期（秒）",
 	};
 	const fields = {};
+	const budgetKeys=["riskPercent","tradeLoss","accountLoss","aiLoss","dailyLoss","groupLoss","strategyLoss","marginLimit"];
+	let saved=null;
 	const node = (tag, key, values) => {
 		const n = document.createElement(tag);
 		if (key) bind(n, key, values);
@@ -41,7 +43,7 @@
 		input.required = true;
 		fields[key] = input;
 		item.append(title, input);
-		el("fields").append(item);
+		el(budgetKeys.includes(key)?"budgets":"fields").append(item);
 	}
 	let epoch = null,
 		busy = false,
@@ -58,8 +60,9 @@
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
 	function lock() {
-		for (const item of [...Object.values(fields), el("mode"), el("save"), el("resting"), el("controlledA"), el("waitRecheck")])
+		for (const item of [...Object.values(fields), el("mode"), el("save-budget"), el("save"), el("resting"), el("controlledA"), el("waitRecheck")])
 			item.disabled = busy || !epoch || readonly();
+		if(readonly())bind(el("budget-status"),"请先点击配置页的编辑按钮。");
 		el("trigger").disabled = busy || !epoch || readonly() || el("mode").value === "legacy";
 		el("mode").querySelector('[value="execute"]').disabled =
 			!executionAvailable;
@@ -69,7 +72,7 @@
 	const sourceLabels = { periodic:"周期评估", scanner:"扫描触发", review:"持仓复核", recheck:"等待重评" };
 	const codes = {
 		...statusLabels, ...sourceLabels,
-		review_only:"仅复核，禁止新开仓", event_risk:"市场事件限制", group:"相关组预算不足",
+		review_only:"本轮仅复核已有仓位，开仓权限以其他轮次为准", event_risk:"市场事件限制", group:"相关组预算不足",
 		group_data_missing:"相关性样本不足，保守合组", wait_scope:"超出重评范围",
 		resting:"挂单中", cancelled:"已撤单", partially_filled:"部分成交", filled:"已成交", failed:"失败",
 		portfolio_unbound_evidence:"快照或证据编号不匹配，计划未通过校验",
@@ -98,6 +101,88 @@
 		n.setAttribute("translate","no");
 		return n;
 	}
+		let study;
+	function renderStudy(data) {
+		const box=el("study"), counts=data.counts;
+		const open=box.querySelector("details")?.open;
+		box.replaceChildren(part("h4","",text("复盘时间")+" · "+at(data.now)),
+			node("p","近 24 小时，最多 48 轮。仅统计有可用预算且允许开仓的执行轮次。"));
+		function metrics(title,pairs) {
+			const row=node("div");
+			row.className="ph-stages";
+			if(title) row.append(part("strong","",text(title)));
+			for(const [name,value] of pairs){
+				const cell=part("span","",text(name));
+				cell.append(part("b","",num(value,2)));
+				row.append(cell);
+			}
+			box.append(row);
+		}
+		metrics("",[["可开仓轮次",counts.eligible],["防守轮次",counts.defensive],["已选开仓轮次",counts.selected],
+			["排除持仓复核",counts.review],["其他限制或无有效计划",counts.invalid+counts.blocked]]);
+		const reasons=new Map();
+		for(const row of data.rows)reasons.set(row.reason,(reasons.get(row.reason)||0)+1);
+		if(reasons.size){
+			const summary=[...reasons].sort((a,b)=>b[1]-a[1]).map(([k,v])=>label(k)+" × "+v);
+			box.append(part("p","",text("模型未选原因")+" · "+summary.join("  /  ")));
+			if(reasons.has("budget"))box.append(node("p","初始预算已通过，但模型仍以预算为由等待或拒绝。请核对防守姿态与最终定仓限制。"));
+		}
+		for(const [title,rows] of [["全部未选候选",data.rows],["规则首选未入场",data.rows.filter(x=>x.baseline)]]) {
+			const a=rows.map(x=>x.bps).filter(Number.isFinite).sort((a,b)=>a-b);
+			const n=a.length;
+			metrics(title,[["有效样本",n],["净变动为正",a.filter(x=>x>0).length],
+				["均值（基点）",n?a.reduce((s,v)=>s+v,0)/n:null],
+				["中位数（基点）",n?(a[Math.floor(n/2)]+a[Math.floor((n-1)/2)])/2:null],
+				["尚未满一小时",rows.filter(x=>x.state==="pending").length],
+				["行情不足或入场失效",rows.filter(x=>x.state==="missing").length]]);
+		}
+		box.append(node("p","决策完成后下一根 5 分钟 K 线开盘起算，观察 1 小时，计入原止损、点差与配置成本。未模拟撮合或资金费，不能视为实际收益。"),
+			node("p","每轮最多一个规则首选。候选可能重复，样本少时无法判断是否过于保守。"));
+		const details=node("details");
+		details.open=!!open;
+		details.append(node("summary","查看逐项结果"));
+		for (const x of data.rows){
+			const row=node("div");
+			row.className="ph-result";
+			row.append(part("span","",at(x.asOf)+" · "+label(x.source)),
+				part("b","",x.symbol+" "+label(x.side)+(x.baseline?" · "+text("规则首选"):"")),
+				part("span","",label(x.action)+" · "+label(x.reason)),
+				part("span",x.bps>0?"positive":x.bps<0?"negative":"",
+					x.state==="scored"?num(x.bps,2)+" "+text("基点"):text(x.state==="pending"?"尚未满一小时":"行情不足或入场失效")));
+			details.append(row);
+		}
+		box.append(details);
+	}
+	el("assess").addEventListener("click",async()=>{
+		const token=window.TradingAuditUI?.getAuthToken?.();
+		if(!token)return;
+		el("assess").disabled=true;
+		study=null;
+		el("study").replaceChildren(node("p","正在读取已收盘行情"));
+		try{
+			const r=await fetch("/api/decision-dispatch/portfolio/abstention",{headers:{Authorization:"Bearer "+token}});
+			const data=await r.json();
+			if(!r.ok || !data.success)throw Error();
+			renderStudy(data);
+			study=data;
+		}catch{el("study").replaceChildren(node("p","复盘数据暂不可用"));}
+		finally{el("assess").disabled=false;}
+	});
+	function budgetChanges() {
+		return saved ? budgetKeys.filter(k=>saved[k]!==fields[k].valueAsNumber)
+			.map(k=>text(labels[k])+"  "+num(saved[k])+" → "+num(fields[k].valueAsNumber)) : [];
+	}
+	function previewBudget() {
+		const changes=budgetChanges();
+		el("changes").replaceChildren();
+		if(changes.length)el("changes").append(node("h4","当前配置 → 修改后"),...changes.map(v=>part("div","",v)));
+	}
+	el("budgets").addEventListener("input",()=>{el("budget-status").replaceChildren();previewBudget();});
+	el("budget").addEventListener("click",()=>{
+		window.TradingAuditUI.openConfigPanel("tab-ai-loop","portfolio-panel");
+		requestAnimationFrame(()=>el("budget-area").scrollIntoView({block:"start"}));
+	});
+	el("save-budget").addEventListener("click",()=>request("budget"));
 	let lastAdmission;
 	function renderAdmission(data) {
 		lastAdmission = data;
@@ -122,10 +207,12 @@
 		if (data.gates) stages(null,data.gates,{hits:"结构命中",emitted:"信号发出",gradeRejected:"等级拦截"});
 		else box.append(part("span","",text("放行统计暂不可用")));
 		box.append(part("h4","",text("组合执行 · 按开仓评估轮次统计")));
-		for (const row of data.rows) stages(label(row.source),row,{
+		for (const row of data.rows.filter(r=>r.source!=="review")) stages(label(row.source),row,{
 			cycles:"评估轮次",calls:"模型调用",selected:"选择开仓",intents:"下单意图",receipts:"订单回执",fills:"确认成交"
 		});
-		if (!data.rows.length) box.append(part("span","",text("暂无组合执行轮次")));
+		const reviews=data.rows.find(r=>r.source==="review");
+		if(reviews)box.append(part("p","",text("持仓复核独立统计，不计入开仓评估")+" · "+num(reviews.cycles,0)));
+		if (!data.rows.some(r=>r.source!=="review")) box.append(part("span","",text("暂无组合执行轮次")));
 	}
 	function describe(c) {
 		const plan = c.plan;
@@ -176,17 +263,31 @@
 			line("AI 已用 / 上限",num(a.aiHeld)+" / "+num(a.aiSlots)),
 			line("AI 预留名额",num(a.aiReserved)),
 		]);
-		section("候选与预算",(c.candidates||[]).map(x=>{
+		const policy=c.policy;
+		if(policy && c.source!=="review"){
+			const riskRows=[["accountLoss",t.risk],["aiLoss",t.aiRisk],["strategyLoss",t.strategyRisk],["dailyLoss",a.dailyLoss+t.risk]];
+			const scale=a.warn || plan?.stance==="defensive"?0.5:1;
+			section("本轮风险预算 · 上限 / 已用 / 剩余（USDT）",[
+				...riskRows.map(([key,used])=>line(labels[key],[policy[key],used,policy[key]-used].map(v=>num(v,4)).join(" / "))),
+				line("本轮单笔目标",num(Math.min(a.equity*policy.riskPercent/100,policy.tradeLoss)*scale,4)+" USDT")
+			]);
+			section("风险占用明细",[...(c.holdings||[]),...(c.orders||[])].map(x=>[
+				[x.symbol,label(x.side),label(x.owner),x.status && label(x.status)].filter(Boolean).join(" · "),num(x.risk,4)+" USDT"]));
+		}
+		if(c.source!=="review")section("候选与预算",(c.candidates||[]).map(x=>{
 			const choice=plan?.choices?.find(r=>r.candidateId===x.id);
 			const budget=x.budget;
 			return [[x.quote.symbol,label(x.quote.side)].join(" "),[
 				choice?label(choice.action):text("未裁决"),choice?.reasonCode && label(choice.reasonCode),
+				budget?.ok && choice?.reasonCode==="budget" && text("初始预算已通过"),
 				choice?.action==="select" && (choice.execution==="gtx"?"GTX "+num(x.makerPrice):"IOC "+num(x.quote.entry)),
 				x.correlationMissing && label("group_data_missing"),
+				policy && Number.isFinite(x.groupUsed) && text(labels.groupLoss)+" "+num(policy.groupLoss,4)+" − "+num(x.groupUsed,4)+" = "+num(policy.groupLoss-x.groupUsed,4),
+				x.members?.length>1 && text("同组标的")+" "+x.members.map(m=>m.symbol+" "+label(m.side)).join(", "),
 				budget?.ok ? text("风险预算")+" "+num(budget.risk)+" USDT" : budget?.reason && label(budget.reason),
 			].filter(Boolean).join(" · ")];
 		}));
-		section("候选排除原因",(c.excluded||[]).filter(x=>Object.hasOwn(codes,x.reason)).map(x=>[x.symbol,label(x.reason)]));
+		if(c.source!=="review")section("候选排除原因",(c.excluded||[]).filter(x=>Object.hasOwn(codes,x.reason)).map(x=>[x.symbol,label(x.reason)]));
 		section("持仓与保护",(c.holdings||[]).map(p=>[
 			[p.symbol,label(p.side),label(p.owner)].join(" · "),
 			[p.manageable?label(plan?.reviews?.find(r=>r.positionUid===p.uid)?.action):text("只读"),
@@ -221,7 +322,8 @@
 		bind(el("counts"),"最近 {n} 轮 · 成交 {filled} · 挂单中 {open} · 需关注 {issue}",{
 			n:rows.length,filled:rows.filter(x=>x.group==="filled").length,open:rows.filter(x=>x.group==="pending").length,issue:rows.filter(x=>x.group==="issue").length});
 		for (const {c,head,note,group} of rows) {
-			if(filter.value!=="all" && filter.value!==group && filter.value!==c.source) continue;
+			if(filter.value==="review" ? c.source!=="review" :
+				filter.value!=="all" && filter.value!==group && filter.value!==c.source) continue;
 			const box=node("details"), header=node("summary");
 			box.className="ph-cycle"; box.dataset.id=c.id; box.dataset.group=group;
 			const time=part("span","ph-time",at(c.asOf));
@@ -245,11 +347,17 @@
 			sessionStorage.getItem("auth_token") ||
 			localStorage.getItem("auth_token");
 		if (!token) return;
-		const save = action === "save";
+		const quick=action==="budget";
+		const save = action === "save" || quick;
 		if (save && (!epoch || readonly())) return;
-		if (save && Object.values(fields).some((f) => !f.reportValidity())) return;
+		if (save && (quick?budgetKeys.map(k=>fields[k]):Object.values(fields)).some(f=>!f.reportValidity()))return;
+		if(quick){
+			const changes=budgetChanges();
+			if(!changes.length)return bind(el("budget-status"),"没有预算变更");
+			if(!window.confirm([text("仅保存下列预算变更，其他草稿不提交。"),...changes].join("\n")))return;
+		}
 		let confirmation;
-		if (save && el("mode").value === "execute") {
+		if (save && (quick?saved.mode:el("mode").value) === "execute") {
 			const promptText =
 				executionNetwork === "live"
 					? "此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。"
@@ -257,7 +365,7 @@
 			confirmation = window.prompt(window.QuantI18n.t(promptText));
 			if (confirmation !== executionPhrase) return;
 		}
-		const policy = {
+		const policy = quick ? {...saved,...Object.fromEntries(budgetKeys.map(k=>[k,fields[k].valueAsNumber]))} : {
 			mode: el("mode").value,
 			trigger: el("trigger").value,
 			controlledA: el("controlledA").value === "true",
@@ -285,23 +393,31 @@
 			if (!response.ok || !data.success) throw Error(data.code);
 			if (action !== "reload") {
 				epoch = data.epoch;
-				for (const [key, field] of Object.entries(fields))
-					field.value = data.policy[key];
-				el("mode").value = data.policy.mode;
-				el("trigger").value = data.policy.trigger || "periodic";
-				el("controlledA").value = String(data.policy.controlledA === true);
-				el("waitRecheck").value = String(data.policy.waitRecheck === true);
-				el("resting").value = String(data.policy.resting === true);
-				executionAvailable = data.executionAvailable ?? executionAvailable;
-				executionNetwork = data.executionNetwork || executionNetwork;
-				executionPhrase = data.executionPhrase || executionPhrase;
-				const warnKey =
-					save && data.warnings?.includes("portfolio_pipeline_disabled")
-						? "组合设置已保存（请开启扫描页过滤管线以接收扫描事件）"
-						: save && data.warnings?.includes("operation_mode_not_trading_loop")
-							? "组合设置已保存（当前主模式非 AI 交易循环，切换后生效）"
-							: save ? "组合设置已保存" : "已读取组合设置";
-				bind(el("feedback"), warnKey);
+				saved = data.policy;
+				if(quick){
+					previewBudget();
+					bind(el("budget-status"),"预算已保存，历史快照保持不变");
+				}else{
+					for (const [key, field] of Object.entries(fields))
+						field.value = data.policy[key];
+					el("mode").value = data.policy.mode;
+					el("trigger").value = data.policy.trigger || "periodic";
+					el("controlledA").value = String(data.policy.controlledA === true);
+					el("waitRecheck").value = String(data.policy.waitRecheck === true);
+					el("resting").value = String(data.policy.resting === true);
+					executionAvailable = data.executionAvailable ?? executionAvailable;
+					executionNetwork = data.executionNetwork || executionNetwork;
+					executionPhrase = data.executionPhrase || executionPhrase;
+					const warnKey =
+						save && data.warnings?.includes("portfolio_pipeline_disabled")
+							? "组合设置已保存（请开启扫描页过滤管线以接收扫描事件）"
+							: save && data.warnings?.includes("operation_mode_not_trading_loop")
+								? "组合设置已保存（当前主模式非 AI 交易循环，切换后生效）"
+								: save ? "组合设置已保存" : "已读取组合设置";
+					bind(el("feedback"), warnKey);
+					previewBudget();
+					el("budget-status").replaceChildren();
+				}
 			}
 			if (save) {
 				window.refreshOperationMode?.();
@@ -327,7 +443,7 @@
 					: "组合请求失败，请检查参数及登录状态";
 			if (action === "reload")
 				el("history").replaceChildren(node("p", message));
-			else bind(el("feedback"), message);
+			else bind(el(quick?"budget-status":"feedback"), message);
 		} finally {
 			busy = false;
 			lock();
@@ -350,9 +466,11 @@
 		await pending;
 		el("audit").scrollIntoView({block:"start"});
 	});
-	window.addEventListener("quant:config-readonly-change", lock);
+	window.addEventListener("quant:config-readonly-change",()=>{el("budget-status").replaceChildren();lock();});
 	document.addEventListener("quant:locale", () => {
 		if (lastAdmission !== undefined) renderAdmission(lastAdmission);
+		if(study)renderStudy(study);
+		previewBudget();
 		if (lastCycles) render(lastCycles);
 	});
 	lock();
