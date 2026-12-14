@@ -2,6 +2,57 @@ import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 
 export type TokenizedStockContractExecutionMode = "dry_run" | "testnet" | "live";
+export type UsEquityDecisionMode = "quant_ai" | "quant_only" | "ai_only";
+export type UsEquityQuantStrategyId =
+	| "trend_pullback"
+	| "volatility_breakout"
+	| "midterm_4h_trend";
+export type UsEquityWeekendGuardMode = "allow" | "block_new" | "close_before_weekend";
+
+export const US_EQUITY_QUANT_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
+	"trend_pullback",
+	"volatility_breakout",
+	"midterm_4h_trend",
+] as const;
+
+export const US_EQUITY_SECTOR_MAP: Record<string, { id: string; label: string }> = {
+	NVDA: { id: "semiconductors", label: "半导体" },
+	AMD: { id: "semiconductors", label: "半导体" },
+	MU: { id: "semiconductors", label: "半导体" },
+	INTC: { id: "semiconductors", label: "半导体" },
+	SOXL: { id: "semiconductors", label: "半导体" },
+	SOXS: { id: "semiconductors", label: "半导体" },
+	TSM: { id: "semiconductors", label: "半导体" },
+	AVGO: { id: "semiconductors", label: "半导体" },
+	ARM: { id: "semiconductors", label: "半导体" },
+	COIN: { id: "crypto_proxies", label: "加密概念" },
+	MSTR: { id: "crypto_proxies", label: "加密概念" },
+	HOOD: { id: "crypto_proxies", label: "加密概念" },
+	CRCL: { id: "crypto_proxies", label: "加密概念" },
+	RIOT: { id: "crypto_proxies", label: "加密概念" },
+	MARA: { id: "crypto_proxies", label: "加密概念" },
+	IBIT: { id: "crypto_proxies", label: "加密概念" },
+	AAPL: { id: "mega_tech", label: "科技龙头" },
+	MSFT: { id: "mega_tech", label: "科技龙头" },
+	AMZN: { id: "mega_tech", label: "科技龙头" },
+	META: { id: "mega_tech", label: "科技龙头" },
+	GOOGL: { id: "mega_tech", label: "科技龙头" },
+	GOOG: { id: "mega_tech", label: "科技龙头" },
+	TSLA: { id: "mega_tech", label: "科技龙头" },
+	NFLX: { id: "mega_tech", label: "科技龙头" },
+	PLTR: { id: "mega_tech", label: "科技龙头" },
+	SPY: { id: "broad_etf", label: "宽基ETF" },
+	QQQ: { id: "broad_etf", label: "宽基ETF" },
+	IWM: { id: "broad_etf", label: "宽基ETF" },
+	DIA: { id: "broad_etf", label: "宽基ETF" },
+	EWJ: { id: "broad_etf", label: "宽基ETF" },
+	KORU: { id: "broad_etf", label: "宽基ETF" },
+};
+
+export function getUsEquitySector(symbolOrContract: string): { id: string; label: string } {
+	const base = normalizeTokenizedStockContract(symbolOrContract).baseSymbol;
+	return US_EQUITY_SECTOR_MAP[base] || { id: `single_${base || "other"}`, label: "个股" };
+}
 
 export interface TokenizedStockContractRef {
 	symbol: string;
@@ -24,6 +75,12 @@ export interface TokenizedStockContractSettings {
 	takeProfitRMultiple: number;
 	maxHoldingHours: number;
 	maxConcurrentPositions: number;
+	decisionMode: UsEquityDecisionMode;
+	enabledStrategies: UsEquityQuantStrategyId[];
+	weekendGuardMode: UsEquityWeekendGuardMode;
+	maxSectorPositions: number;
+	allowOvernightEntries: boolean;
+	breakevenRMultiple: number;
 }
 
 export interface TokenizedStockContractConfigPayload {
@@ -40,6 +97,12 @@ export interface TokenizedStockContractConfigPayload {
 	takeProfitRMultiple?: number;
 	maxHoldingHours?: number;
 	maxConcurrentPositions?: number;
+	decisionMode?: UsEquityDecisionMode;
+	enabledStrategies?: UsEquityQuantStrategyId[];
+	weekendGuardMode?: UsEquityWeekendGuardMode;
+	maxSectorPositions?: number;
+	allowOvernightEntries?: boolean;
+	breakevenRMultiple?: number;
 }
 
 export const TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE = "确认启用美股永续正式盘实盘执行";
@@ -62,6 +125,12 @@ export const TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS = [
 	"TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE",
 	"TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS",
 	"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
+	"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",
+	"TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES",
+	"TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+	"TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS",
+	"TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES",
+	"TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
 ] as const;
 
 const DEFAULT_MAX_LEVERAGE = 2;
@@ -72,6 +141,10 @@ const DEFAULT_STOP_ATR_MULT = 2.0;
 const DEFAULT_TP_R_MULTIPLE = 2.5;
 const DEFAULT_MAX_HOLDING_HOURS = 72;
 const DEFAULT_MAX_CONCURRENT_POSITIONS = 2;
+const DEFAULT_DECISION_MODE: UsEquityDecisionMode = "quant_ai";
+const DEFAULT_WEEKEND_GUARD: UsEquityWeekendGuardMode = "block_new";
+const DEFAULT_MAX_SECTOR_POSITIONS = 1;
+const DEFAULT_BREAKEVEN_R_MULTIPLE = 1.2;
 const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
 	// Binance US Equity USDT Perpetuals (TRADIFI_PERPETUAL / EQUITY)
 	"NVDA",
@@ -124,6 +197,37 @@ function parseExecutionMode(value: unknown): TokenizedStockContractExecutionMode
 	if (text === "live") return "live";
 	if (text === "testnet") return "testnet";
 	return "dry_run";
+}
+
+function parseDecisionMode(value: unknown): UsEquityDecisionMode {
+	const text = String(value ?? "")
+		.trim()
+		.toLowerCase();
+	if (text === "quant_only") return "quant_only";
+	if (text === "ai_only") return "ai_only";
+	return DEFAULT_DECISION_MODE;
+}
+
+function parseWeekendGuardMode(value: unknown): UsEquityWeekendGuardMode {
+	const text = String(value ?? "")
+		.trim()
+		.toLowerCase();
+	if (text === "allow") return "allow";
+	if (text === "close_before_weekend") return "close_before_weekend";
+	return DEFAULT_WEEKEND_GUARD;
+}
+
+export function parseEnabledQuantStrategies(value: unknown): UsEquityQuantStrategyId[] {
+	const rawList = Array.isArray(value)
+		? value.map((v) => String(v || "").trim().toLowerCase())
+		: String(value ?? "")
+				.split(/[,\s]+/)
+				.map((v) => v.trim().toLowerCase());
+	const valid = rawList.filter((v): v is UsEquityQuantStrategyId =>
+		(US_EQUITY_QUANT_STRATEGIES as readonly string[]).includes(v),
+	);
+	const deduped = Array.from(new Set(valid));
+	return deduped.length > 0 ? deduped : [...US_EQUITY_QUANT_STRATEGIES];
 }
 
 export function normalizeTokenizedStockContract(
@@ -218,6 +322,12 @@ export function normalizeTokenizedStockContractConfigPayload(
 		takeProfitRMultiple: Math.max(1.0, Math.min(6.0, finiteNumber(input.takeProfitRMultiple, DEFAULT_TP_R_MULTIPLE))),
 		maxHoldingHours: Math.max(4, Math.min(336, Math.round(finiteNumber(input.maxHoldingHours, DEFAULT_MAX_HOLDING_HOURS)))),
 		maxConcurrentPositions: Math.max(1, Math.min(5, Math.round(finiteNumber(input.maxConcurrentPositions, DEFAULT_MAX_CONCURRENT_POSITIONS)))),
+		decisionMode: parseDecisionMode(input.decisionMode),
+		enabledStrategies: parseEnabledQuantStrategies(input.enabledStrategies),
+		weekendGuardMode: parseWeekendGuardMode(input.weekendGuardMode),
+		maxSectorPositions: Math.max(1, Math.min(4, Math.round(finiteNumber(input.maxSectorPositions, DEFAULT_MAX_SECTOR_POSITIONS)))),
+		allowOvernightEntries: parseBoolean(input.allowOvernightEntries, false),
+		breakevenRMultiple: Math.max(0, Math.min(5.0, finiteNumber(input.breakevenRMultiple, DEFAULT_BREAKEVEN_R_MULTIPLE))),
 	};
 }
 
@@ -238,6 +348,12 @@ export function settingsToTokenizedStockContractConfigPayload(
 		takeProfitRMultiple: settings.takeProfitRMultiple,
 		maxHoldingHours: settings.maxHoldingHours,
 		maxConcurrentPositions: settings.maxConcurrentPositions,
+		decisionMode: settings.decisionMode,
+		enabledStrategies: settings.enabledStrategies,
+		weekendGuardMode: settings.weekendGuardMode,
+		maxSectorPositions: settings.maxSectorPositions,
+		allowOvernightEntries: settings.allowOvernightEntries,
+		breakevenRMultiple: settings.breakevenRMultiple,
 	};
 }
 
@@ -364,6 +480,53 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 						"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
 						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS || String(DEFAULT_MAX_CONCURRENT_POSITIONS)) || DEFAULT_MAX_CONCURRENT_POSITIONS,
 					),
+				),
+			),
+		),
+		decisionMode: parseDecisionMode(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",
+				process.env.TOKENIZED_STOCK_CONTRACT_DECISION_MODE || DEFAULT_DECISION_MODE,
+			),
+		),
+		enabledStrategies: parseEnabledQuantStrategies(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES",
+				process.env.TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES || US_EQUITY_QUANT_STRATEGIES.join(","),
+			),
+		),
+		weekendGuardMode: parseWeekendGuardMode(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+				process.env.TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD || DEFAULT_WEEKEND_GUARD,
+			),
+		),
+		maxSectorPositions: Math.max(
+			1,
+			Math.min(
+				4,
+				Math.round(
+					await getRuntimeNumber(
+						"TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS",
+						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS || String(DEFAULT_MAX_SECTOR_POSITIONS)) || DEFAULT_MAX_SECTOR_POSITIONS,
+					),
+				),
+			),
+		),
+		allowOvernightEntries: parseBoolean(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES",
+				process.env.TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES || "false",
+			),
+			false,
+		),
+		breakevenRMultiple: Math.max(
+			0,
+			Math.min(
+				5.0,
+				await getRuntimeNumber(
+					"TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
+					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE || String(DEFAULT_BREAKEVEN_R_MULTIPLE)) || DEFAULT_BREAKEVEN_R_MULTIPLE,
 				),
 			),
 		),

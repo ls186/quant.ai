@@ -136,7 +136,11 @@ import {
 	settingsToTokenizedStockContractConfigPayload,
 } from "../services/tokenizedStockContractConfig";
 import { getBinanceUsEquityCatalog } from "../services/tokenizedStockContractUniverse";
-import { listTokenizedStockCycles } from "../services/tokenizedStockPortfolioPlanner";
+import {
+	getUsEquityPerformanceSummary,
+	listTokenizedStockCycles,
+} from "../services/tokenizedStockPortfolioPlanner";
+import { runUsEquityBacktest } from "../services/usEquityBacktestService";
 import {
 	getTokenizedStockContextConfig,
 	getLatestTokenizedStockContextSnapshot,
@@ -2656,7 +2660,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const session = classifyTokenizedStockSession();
 			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
-			const [settings, state, contextResult, catalogResult, cycles] = await Promise.all([
+			const [settings, state, contextResult, catalogResult, cycles, performance] = await Promise.all([
 				getTokenizedStockContractSettings(),
 				getTokenizedStockContractState({ refreshMarket: true }),
 				getTokenizedStockContextStatus()
@@ -2672,6 +2676,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						error: String((error as Error)?.message || error),
 					})),
 				listTokenizedStockCycles(20).catch(() => []),
+				getUsEquityPerformanceSummary().catch(() => null),
 			]);
 			if (contextResult.error) {
 				logger.warn(`美股代币合约上下文状态读取失败，返回其余可用状态: ${contextResult.error}`);
@@ -2691,6 +2696,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				state,
 				context: contextResult.context,
 				cycles,
+				performance,
 				benchmarks: cycles[0]?.snapshot?.benchmarks || null,
 				catalogCount: catalogResult.catalog?.items.length ?? 0,
 				presets: catalogResult.catalog?.presets || [],
@@ -2717,6 +2723,50 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		if (!auth.ok) return auth.response;
 		const result = await runTokenizedStockContractDecisionOnce("dashboard_manual");
 		return c.json({ success: result.status !== "failed", result });
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const symbols = Array.isArray(body.symbols)
+				? body.symbols.map((s) => String(s || ""))
+				: typeof body.symbols === "string" && body.symbols.trim()
+					? body.symbols.split(/[,\s]+/).filter(Boolean)
+					: undefined;
+			const client =
+				tokenizedStockContractClient ||
+				(await createTokenizedStockContractMarketClient().catch(() => undefined));
+			const result = await runUsEquityBacktest({
+				symbols,
+				days: body.days !== undefined ? Number(body.days) : undefined,
+				budgetUsdt: body.budgetUsdt !== undefined ? Number(body.budgetUsdt) : undefined,
+				riskPercent: body.riskPercent !== undefined ? Number(body.riskPercent) : undefined,
+				maxLeverage: body.maxLeverage !== undefined ? Number(body.maxLeverage) : undefined,
+				stopAtrMult: body.stopAtrMult !== undefined ? Number(body.stopAtrMult) : undefined,
+				takeProfitRMultiple:
+					body.takeProfitRMultiple !== undefined ? Number(body.takeProfitRMultiple) : undefined,
+				breakevenRMultiple:
+					body.breakevenRMultiple !== undefined ? Number(body.breakevenRMultiple) : undefined,
+				maxHoldingHours:
+					body.maxHoldingHours !== undefined ? Number(body.maxHoldingHours) : undefined,
+				enabledStrategies: Array.isArray(body.enabledStrategies)
+					? (body.enabledStrategies as any)
+					: undefined,
+				weekendGuardMode: body.weekendGuardMode as any,
+				allowOvernightEntries:
+					body.allowOvernightEntries !== undefined
+						? Boolean(body.allowOvernightEntries)
+						: undefined,
+				client: client?.getFuturesCandles
+					? (client as Pick<IExchangeClient, "getFuturesCandles">)
+					: undefined,
+			});
+			return c.json({ success: true, result });
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
 	});
 
 	app.post("/api/tokenized-stock-contracts/positions/:positionId/close", async (c) => {
@@ -2933,9 +2983,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: config.liveEnabled ? "true" : "false",
 				TOKENIZED_STOCK_CONTRACT_RISK_PERCENT: String(config.riskPercent),
 				TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT: String(config.stopAtrMult),
-				TOKENIZED_STOCK_CONTRACT_TP_R_MULT: String(config.takeProfitRMultiple),
+				TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE: String(config.takeProfitRMultiple),
 				TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS: String(config.maxHoldingHours),
 				TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: String(config.maxConcurrentPositions),
+				TOKENIZED_STOCK_CONTRACT_DECISION_MODE: String(config.decisionMode || "quant_ai"),
+				TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES: Array.isArray(config.enabledStrategies)
+					? config.enabledStrategies.join(",")
+					: "trend_pullback,volatility_breakout,midterm_4h_trend",
+				TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: String(config.weekendGuardMode || "block_new"),
+				TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS: String(config.maxSectorPositions ?? 1),
+				TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES: config.allowOvernightEntries ? "true" : "false",
+				TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE: String(config.breakevenRMultiple ?? 1.2),
 			};
 			const hasContextObject =
 				body.context && typeof body.context === "object" && !Array.isArray(body.context);

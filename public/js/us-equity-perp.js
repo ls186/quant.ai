@@ -38,6 +38,7 @@
 		configUnlocked: false,
 		liveExecutionAllowed: false,
 		liveExecutionPhrase: LIVE_PHRASE_DEFAULT,
+		backtestResult: null,
 		chart: null,
 		candleSeries: null,
 		resizeObserver: null,
@@ -140,11 +141,39 @@
 	function cycleStatusLabel(status) {
 		const map = {
 			executed: "已执行",
+			wait: "等待回调",
 			hold: "观望",
 			blocked: "已阻断",
 			failed: "执行失败",
 		};
 		return t(map[status] || status || "观望");
+	}
+
+	function decisionModeLabel(mode) {
+		if (mode === "quant_only") return "纯量化直通";
+		if (mode === "ai_only") return "仅 AI 组合";
+		return "量化+AI 裁决";
+	}
+
+	function strategyLabel(id) {
+		const map = {
+			trend_pullback: "趋势回踩 (15m)",
+			volatility_breakout: "波动突破 (15m)",
+			midterm_4h_trend: "4H 波段趋势",
+		};
+		return id ? t(map[id] || id) : t("无命中");
+	}
+
+	function exitReasonLabel(reason) {
+		const map = {
+			stop_loss: "硬止损",
+			breakeven_stop: "保本止损",
+			take_profit: "目标止盈",
+			max_holding: "持仓超时",
+			weekend_guard: "周五防跳空",
+			end_of_test: "回测结束平仓",
+		};
+		return t(map[reason] || reason || "--");
 	}
 
 	function trendLabel(dir) {
@@ -202,7 +231,11 @@
 
 		const banner = el("equity-risk-banner");
 		const pill = el("equity-mode-pill");
+		const decisionPill = el("equity-decision-mode-pill");
 		const bannerText = el("equity-risk-banner-text");
+		if (decisionPill) {
+			setBound(decisionPill, decisionModeLabel(settings.decisionMode));
+		}
 		if (banner && pill && bannerText) {
 			pill.dataset.mode = mode;
 			setBound(
@@ -546,6 +579,218 @@
 		resizeChart();
 	}
 
+	function renderQuantSignalsAndPerf() {
+		const perf = state.status?.performance;
+		const perfStrip = el("equity-perf-strip");
+		if (perfStrip) {
+			if (!perf || !perf.totalCycles) {
+				perfStrip.textContent = t("尚无周期统计");
+			} else {
+				perfStrip.textContent = t(
+					"近 {total} 轮：执行 {exec} · 等待 {wait} · 观望 {hold} · 观望率 {rate}%",
+					{
+						total: perf.totalCycles,
+						exec: perf.executedCycles,
+						wait: perf.waitCycles,
+						hold: perf.holdCycles,
+						rate: perf.abstentionRatePct,
+					},
+				);
+			}
+		}
+
+		const waitBanner = el("equity-wait-banner");
+		if (waitBanner) {
+			const wt = perf?.activeWaitTarget;
+			if (!wt) {
+				waitBanner.hidden = true;
+				waitBanner.innerHTML = "";
+			} else {
+				waitBanner.hidden = false;
+				waitBanner.innerHTML = `<span class="equity-badge equity-badge-warn">${esc(t("等待重评"))}</span> <strong translate="no">${esc(wt.symbol)} (${esc(wt.side.toUpperCase())})</strong> <span translate="no">$${esc(fmtPrice(wt.targetLow))} – $${esc(fmtPrice(wt.targetHigh))}</span> <span translate="no">${esc(wt.reason || "")}</span>`;
+			}
+		}
+
+		const tbody = el("equity-quant-signals-body");
+		if (!tbody) return;
+		const rows = perf?.latestQuantSignals || [];
+		if (!rows.length) {
+			tbody.innerHTML = `<tr class="paper-empty-row"><td colspan="8">${esc(t("运行一次组合决策后显示美股量化策略信号明细"))}</td></tr>`;
+			return;
+		}
+		tbody.innerHTML = rows
+			.map((row) => {
+				const hit = Boolean(row.strategy);
+				return `<tr>
+					<td translate="no"><strong>${esc(row.symbol)}</strong></td>
+					<td translate="no"><span class="equity-badge equity-badge-info">${esc(row.sector)}</span></td>
+					<td><span class="equity-badge ${row.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(row.side === "long" ? t("做多") : t("做空"))}</span></td>
+					<td><span class="equity-badge ${hit ? "equity-badge-ok" : "equity-badge-warn"}">${esc(strategyLabel(row.strategy))}</span></td>
+					<td translate="no">${esc(fmtNum(row.score, 1))}</td>
+					<td translate="no">$${esc(fmtPrice(row.price))} / SL $${esc(fmtPrice(row.stopLoss))} / TP $${esc(fmtPrice(row.takeProfit))}</td>
+					<td><span class="equity-badge ${row.budgetOk ? "equity-badge-ok" : "equity-badge-warn"}">${esc(row.budgetOk ? t("可开仓") : row.budgetReason || t("不可开仓"))}</span></td>
+					<td translate="no">${esc(row.reason || "--")}</td>
+				</tr>`;
+			})
+			.join("");
+	}
+
+	function renderBacktestResult() {
+		const res = state.backtestResult;
+		if (!res) return;
+		const s = res.summary || {};
+		const setTxt = (id, val, cls = "") => {
+			const node = el(id);
+			if (!node) return;
+			node.textContent = val;
+			node.classList.remove("equity-positive", "equity-negative");
+			if (cls) node.classList.add(cls);
+		};
+		setTxt("equity-bt-trades", `${s.totalTrades ?? 0}`);
+		setTxt(
+			"equity-bt-winrate",
+			t("胜 {w} / 负 {l} · 胜率 {rate}%", {
+				w: s.wins ?? 0,
+				l: s.losses ?? 0,
+				rate: fmtNum(s.winRatePct ?? 0, 1),
+			}),
+		);
+		const pnl = Number(s.netPnlUsdt || 0);
+		setTxt(
+			"equity-bt-pnl",
+			`${pnl >= 0 ? "+" : ""}${fmtNum(pnl, 2)} USDT`,
+			pnl > 0 ? "equity-positive" : pnl < 0 ? "equity-negative" : "",
+		);
+		setTxt("equity-bt-return", t("区间收益 {pct}", { pct: fmtPct(s.returnPct ?? 0) }));
+		setTxt("equity-bt-pf", fmtNum(s.profitFactor ?? 0, 2));
+		setTxt("equity-bt-exp-r", t("单笔期望 {r}R", { r: fmtNum(s.expectancyR ?? 0, 2) }));
+		setTxt("equity-bt-dd", `${fmtNum(s.maxDrawdownPct ?? 0, 2)}%`, Number(s.maxDrawdownPct || 0) > 5 ? "equity-negative" : "");
+		setTxt("equity-bt-bars", t("评估 {bars} 根闭合 K 线", { bars: s.barsEvaluated ?? 0 }));
+		setTxt("equity-bt-fees", `${fmtNum(s.totalFeesUsdt ?? 0, 2)} USDT`);
+		setTxt("equity-bt-hold", `${fmtNum(s.avgHoldingHours ?? 0, 1)}h`);
+		setTxt("equity-bt-time", fmtTime(res.generatedAt));
+
+		const renderGroups = (tbodyId, groups, emptyMsg) => {
+			const tbody = el(tbodyId);
+			if (!tbody) return;
+			if (!Array.isArray(groups) || !groups.length) {
+				tbody.innerHTML = `<tr class="paper-empty-row"><td colspan="6">${esc(t(emptyMsg))}</td></tr>`;
+				return;
+			}
+			tbody.innerHTML = groups
+				.map((g) => {
+					const cls = g.netPnlUsdt > 0 ? "equity-positive" : g.netPnlUsdt < 0 ? "equity-negative" : "";
+					return `<tr>
+						<td translate="no"><strong>${esc(g.label)}</strong></td>
+						<td translate="no">${esc(g.trades)}</td>
+						<td translate="no">${esc(fmtNum(g.winRatePct, 1))}%</td>
+						<td translate="no">${esc(fmtNum(g.profitFactor, 2))}</td>
+						<td translate="no">${g.avgR >= 0 ? "+" : ""}${esc(fmtNum(g.avgR, 2))}R</td>
+						<td class="${cls}" translate="no">${g.netPnlUsdt >= 0 ? "+" : ""}${esc(fmtNum(g.netPnlUsdt, 2))} USDT</td>
+					</tr>`;
+				})
+				.join("");
+		};
+
+		renderGroups("equity-bt-by-strategy", res.byStrategy, "本次回测窗口内暂无触发交易");
+		renderGroups("equity-bt-by-symbol", res.bySymbol, "本次回测窗口内暂无触发交易");
+
+		const tradesBody = el("equity-bt-trades-body");
+		if (tradesBody) {
+			const trades = Array.isArray(res.trades) ? res.trades : [];
+			if (!trades.length) {
+				tradesBody.innerHTML = `<tr class="paper-empty-row"><td colspan="7">${esc(t("本次回测窗口内暂无触发交易（可尝试增加回测天数或调整策略）"))}</td></tr>`;
+			} else {
+				tradesBody.innerHTML = trades
+					.map((tr) => {
+						const cls = tr.netPnlUsdt > 0 ? "equity-positive" : tr.netPnlUsdt < 0 ? "equity-negative" : "";
+						return `<tr>
+							<td translate="no">${esc(fmtTime(tr.entryTime))} → ${esc(fmtTime(tr.exitTime))}</td>
+							<td translate="no"><strong>${esc(tr.symbol)}</strong></td>
+							<td>${esc(strategyLabel(tr.strategy))}</td>
+							<td><span class="equity-badge ${tr.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(tr.side === "long" ? t("做多") : t("做空"))}</span></td>
+							<td translate="no">$${esc(fmtPrice(tr.entryPrice))} → $${esc(fmtPrice(tr.exitPrice))}</td>
+							<td><span class="equity-badge equity-badge-info">${esc(exitReasonLabel(tr.exitReason))}</span></td>
+							<td class="${cls}" translate="no">${tr.netPnlUsdt >= 0 ? "+" : ""}${esc(fmtNum(tr.netPnlUsdt, 2))} (${tr.rMultiple >= 0 ? "+" : ""}${esc(fmtNum(tr.rMultiple, 2))}R)</td>
+						</tr>`;
+					})
+					.join("");
+			}
+		}
+	}
+
+	async function runBacktest() {
+		const btn = el("equity-bt-run");
+		if (btn) {
+			btn.disabled = true;
+			btn.textContent = t("回测计算中...");
+		}
+		try {
+			const enabledStrategies = [];
+			if (el("equity-bt-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
+			if (el("equity-bt-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
+			if (el("equity-bt-strat-4h")?.checked) enabledStrategies.push("midterm_4h_trend");
+			const payload = {
+				symbols: String(el("equity-bt-symbols")?.value || "").trim(),
+				days: Number(el("equity-bt-days")?.value || 14),
+				budgetUsdt: Number(el("equity-bt-budget")?.value || 300),
+				riskPercent: Number(el("equity-bt-risk")?.value || 0.5),
+				weekendGuardMode: el("equity-bt-weekend")?.value || "block_new",
+				enabledStrategies,
+			};
+			const res = await fetch("/api/tokenized-stock-contracts/backtest", {
+				method: "POST",
+				headers: getAuthHeaders({ "Content-Type": "application/json" }),
+				body: JSON.stringify(payload),
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok || !data.success) {
+				toast("美股回测", data.error || t("回测运行失败"), "error");
+				return;
+			}
+			state.backtestResult = data.result;
+			renderBacktestResult();
+			toast(
+				"美股回测完成",
+				t("评估 {bars} 根 K 线，生成 {n} 笔模拟成交", {
+					bars: data.result?.summary?.barsEvaluated ?? 0,
+					n: data.result?.summary?.totalTrades ?? 0,
+				}),
+				"success",
+			);
+		} finally {
+			if (btn) {
+				btn.disabled = false;
+				btn.textContent = t("运行真实 K 线回测");
+			}
+		}
+	}
+
+	function syncSelectOptionLabels() {
+		const dm = el("equity-cfg-decision-mode");
+		if (dm) {
+			const map = {
+				quant_ai: t("quant_ai · 量化信号 + AI 裁决"),
+				quant_only: t("quant_only · 纯量化直通"),
+				ai_only: t("ai_only · 仅 AI 组合"),
+			};
+			Array.from(dm.options).forEach((opt) => {
+				if (map[opt.value]) opt.textContent = map[opt.value];
+			});
+		}
+		const wg = el("equity-cfg-weekend-guard");
+		if (wg) {
+			const map = {
+				block_new: t("block_new · 周五尾盘禁开新仓"),
+				close_before_weekend: t("close_before_weekend · 周五尾盘自动平仓"),
+				allow: t("allow · 不限制"),
+			};
+			Array.from(wg.options).forEach((opt) => {
+				if (map[opt.value]) opt.textContent = map[opt.value];
+			});
+		}
+	}
+
 	function renderCycles() {
 		const container = el("equity-cycles-list");
 		if (!container) return;
@@ -802,7 +1047,22 @@
 		setVal("equity-cfg-max-holding-hours", cfg.maxHoldingHours ?? 72);
 		setVal("equity-cfg-max-concurrent", cfg.maxConcurrentPositions ?? 2);
 		setVal("equity-cfg-live-enabled", cfg.liveEnabled);
+		setVal("equity-cfg-decision-mode", cfg.decisionMode || "quant_ai");
+		setVal("equity-cfg-weekend-guard", cfg.weekendGuardMode || "block_new");
+		setVal("equity-cfg-allow-overnight", Boolean(cfg.allowOvernightEntries));
+		setVal("equity-cfg-max-sector", cfg.maxSectorPositions ?? 1);
+		setVal("equity-cfg-breakeven-r", cfg.breakevenRMultiple ?? 1.2);
+		const enabledStrats = Array.isArray(cfg.enabledStrategies)
+			? cfg.enabledStrategies
+			: ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
+		setVal("equity-cfg-strat-pullback", enabledStrats.includes("trend_pullback"));
+		setVal("equity-cfg-strat-breakout", enabledStrats.includes("volatility_breakout"));
+		setVal("equity-cfg-strat-4h", enabledStrats.includes("midterm_4h_trend"));
 		setVal("equity-cfg-context-enabled", ctx.enabled);
+		if (cfg.watchlist && el("equity-bt-symbols") && !state.backtestResult) {
+			el("equity-bt-symbols").value = cfg.watchlist;
+		}
+		syncSelectOptionLabels();
 		setVal("equity-cfg-context-interval", ctx.intervalMinutes ?? 60);
 		setVal("equity-cfg-context-lookback", ctx.lookbackHours ?? 72);
 		setVal("equity-cfg-context-feeds", Array.isArray(ctx.feedUrls) ? ctx.feedUrls.join("\n") : "");
@@ -878,9 +1138,11 @@
 			}
 			renderHeaderAndKpis();
 			renderCatalogControls();
+			renderQuantSignalsAndPerf();
 			renderCycles();
 			renderLedger();
 			renderContext();
+			renderBacktestResult();
 			await loadMarketPanels();
 			window.QuantI18n?.apply?.(root);
 		} finally {
@@ -988,6 +1250,11 @@
 			confirmation = phrase;
 		}
 
+		const enabledStrategies = [];
+		if (el("equity-cfg-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
+		if (el("equity-cfg-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
+		if (el("equity-cfg-strat-4h")?.checked) enabledStrategies.push("midterm_4h_trend");
+
 		const payload = {
 			enabled: Boolean(el("equity-cfg-enabled")?.checked),
 			watchlist: String(el("equity-cfg-watchlist")?.value || "").trim(),
@@ -1001,6 +1268,12 @@
 			takeProfitRMultiple: Number(el("equity-cfg-tp-r-mult")?.value || 2.5),
 			maxHoldingHours: Number(el("equity-cfg-max-holding-hours")?.value || 72),
 			maxConcurrentPositions: Number(el("equity-cfg-max-concurrent")?.value || 2),
+			decisionMode: el("equity-cfg-decision-mode")?.value || "quant_ai",
+			enabledStrategies,
+			weekendGuardMode: el("equity-cfg-weekend-guard")?.value || "block_new",
+			maxSectorPositions: Number(el("equity-cfg-max-sector")?.value || 1),
+			allowOvernightEntries: Boolean(el("equity-cfg-allow-overnight")?.checked),
+			breakevenRMultiple: Number(el("equity-cfg-breakeven-r")?.value ?? 1.2),
 			liveEnabled,
 			confirmation,
 			context: {
@@ -1083,6 +1356,7 @@
 		el("equity-refresh-all")?.addEventListener("click", () => void load({ force: true }));
 		el("equity-market-reload")?.addEventListener("click", () => void loadMarketPanels());
 		el("equity-decision-run")?.addEventListener("click", () => void runDecisionNow());
+		el("equity-bt-run")?.addEventListener("click", () => void runBacktest());
 		el("equity-context-run")?.addEventListener("click", () => void runContextNow());
 		el("equity-config-save")?.addEventListener("click", () => void saveConfig());
 		el("equity-config-lock-toggle")?.addEventListener("click", () => {
@@ -1109,6 +1383,7 @@
 		const syncPlaceholder = () => {
 			const searchEl = el("equity-symbol-search");
 			if (searchEl) searchEl.placeholder = t("搜索 NVDA / TSLA");
+			syncSelectOptionLabels();
 		};
 		syncPlaceholder();
 
@@ -1117,9 +1392,11 @@
 			renderHeaderAndKpis();
 			renderCatalogControls();
 			renderOrderbook();
+			renderQuantSignalsAndPerf();
 			renderCycles();
 			renderLedger();
 			renderContext();
+			renderBacktestResult();
 			populateConfigForm();
 			window.QuantI18n?.apply?.(root);
 		});

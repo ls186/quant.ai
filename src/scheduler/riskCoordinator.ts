@@ -199,11 +199,13 @@ function initializeRiskCoordinator(manual = false) {
   });
   nativeProtectionScheduler.start({ runImmediately: true });
   // Order recovery must progress even when account/market snapshot collection fails.
+  let lastEquityProtectionSyncMs = 0;
   orderRecoveryScheduler = coordinatorScheduler({
     name: "order-recovery", intervalMs: 10000,
     task: async () => {
       const { recoverQuantOrders } = await import("../quant/orderRecovery");
-      const { recoverTokenizedStockContractOrders } = await import("../services/tokenizedStockContractTradingService");
+      const { isTokenizedStockModuleEnabled } = await import("../config/tokenizedStockModule");
+      const { recoverTokenizedStockContractOrders, syncTokenizedStockPositionProtections } = await import("../services/tokenizedStockContractTradingService");
       const { recoverPositionCycleCandidateLinks } = await import("../scanner/utils/positionCycleRecovery");
       const client = createExchangeClient();
       const { recoverBridgeOrders } = await import("../scanner/utils/bridgeOrderRecovery");
@@ -212,6 +214,14 @@ function initializeRiskCoordinator(manual = false) {
         ["quant", () => recoverQuantOrders(quantDb, client)],
         ["bridge", () => recoverBridgeOrders(quantDb, client)],
         ["tokenized_stock", () => recoverTokenizedStockContractOrders({ client })],
+        ["tokenized_stock_protection", async () => {
+          if (!isTokenizedStockModuleEnabled()) return;
+          const now = Date.now();
+          if (now - lastEquityProtectionSyncMs < 30_000) return;
+          lastEquityProtectionSyncMs = now;
+          const actions = await syncTokenizedStockPositionProtections();
+          if (actions.length) logger.info({ actions }, "美股永续独立仓位保护巡检执行");
+        }],
       ] as const;
       for (const [source, recover] of recoveries) {
         try { await recover(); }

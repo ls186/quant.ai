@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261215-equity2">
+<html lang="zh-CN" data-asset-version="20261215-equity3">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
-    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity2">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity4">
 </head>
 <body data-auth-locked>
 
@@ -1424,6 +1424,7 @@
                         <div id="equity-risk-banner" class="equity-risk-banner" data-tone="info">
                             <div class="equity-risk-banner-main">
                                 <span class="equity-mode-pill" id="equity-mode-pill" data-mode="dry_run" data-i18n>模拟演练 (dry_run)</span>
+                                <span class="equity-decision-pill" id="equity-decision-mode-pill" data-i18n>量化+AI 裁决</span>
                                 <span id="equity-risk-banner-text" data-i18n>正在读取币安美股永续配置与运行状态…</span>
                             </div>
                         </div>
@@ -1431,6 +1432,7 @@
                         <nav class="equity-subtabs" aria-label="美股永续工作区导航" data-i18n-attrs>
                             <button type="button" class="cyber-btn equity-subtab-btn is-active" aria-current="true" data-equity-tab-target="dashboard" data-i18n>交易看板</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="ledger" data-i18n>持仓与流水</button>
+                            <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="backtest" data-i18n>美股回测</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="context" data-i18n>标的上下文</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="config" data-i18n>配置与风控</button>
                         </nav>
@@ -1533,10 +1535,40 @@
                                             </div>
                                             <button type="button" class="cyber-btn" id="equity-decision-run" data-i18n>立即运行组合决策</button>
                                         </div>
+                                        <div class="equity-wait-banner" id="equity-wait-banner" hidden></div>
                                         <div class="equity-cycles-list" id="equity-cycles-list">
                                             <div class="equity-empty" data-i18n>正在加载决策历史…</div>
                                         </div>
                                     </div>
+                                </div>
+                            </div>
+
+                            <div class="equity-card" style="margin-top:14px;">
+                                <div class="equity-card-head">
+                                    <div>
+                                        <h2 class="equity-card-title" data-i18n>量化策略信号与板块风控</h2>
+                                        <p class="equity-card-sub" data-i18n>趋势回踩 (15m) · 波动突破 (15m) · 4H 波段趋势 · 自动过滤周末休市 K 线与同板块限额。</p>
+                                    </div>
+                                    <span class="equity-refresh-meta" id="equity-perf-strip">--</span>
+                                </div>
+                                <div class="equity-table-wrap">
+                                    <table class="cyber-table">
+                                        <thead>
+                                            <tr>
+                                                <th data-i18n>合约</th>
+                                                <th data-i18n>板块</th>
+                                                <th data-i18n>方向</th>
+                                                <th data-i18n>命中策略</th>
+                                                <th data-i18n>得分</th>
+                                                <th data-i18n>现价 / 止损 / 目标</th>
+                                                <th data-i18n>预算校验</th>
+                                                <th data-i18n>策略诊断</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="equity-quant-signals-body">
+                                            <tr class="paper-empty-row"><td colspan="8" data-i18n>运行一次组合决策后显示美股量化策略信号明细</td></tr>
+                                        </tbody>
+                                    </table>
                                 </div>
                             </div>
                         </div>
@@ -1604,7 +1636,102 @@
                             </div>
                         </div>
 
-                        <!-- SUB-TAB 3: CONTEXT -->
+                        <!-- SUB-TAB 3: BACKTEST -->
+                        <div data-equity-tab-panel="backtest" hidden>
+                            <div class="equity-side-stack">
+                                <div class="equity-card">
+                                    <div class="equity-card-head">
+                                        <div>
+                                            <h2 class="equity-card-title" data-i18n>币安美股真实 K 线回测实验室</h2>
+                                            <p class="equity-card-sub" data-i18n>与实盘 100% 同源的量化策略内核 · 计入双边费率/滑点/移动保本与周末防跳空平仓。</p>
+                                        </div>
+                                        <button type="button" class="cyber-btn control-btn" id="equity-bt-run" data-i18n>运行真实 K 线回测</button>
+                                    </div>
+                                    <div class="equity-bt-controls">
+                                        <label class="equity-config-field equity-bt-wide">
+                                            <span class="equity-config-label" data-i18n>回测标的（逗号分隔，最多 8 个）</span>
+                                            <input id="equity-bt-symbols" type="text" class="cyber-input" value="NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT,COINUSDT" />
+                                        </label>
+                                        <label class="equity-config-field">
+                                            <span class="equity-config-label" data-i18n>回测天数</span>
+                                            <select id="equity-bt-days" class="cyber-input">
+                                                <option value="7">7d</option>
+                                                <option value="14" selected>14d</option>
+                                                <option value="21">21d</option>
+                                                <option value="30">30d</option>
+                                                <option value="45">45d</option>
+                                            </select>
+                                        </label>
+                                        <label class="equity-config-field">
+                                            <span class="equity-config-label" data-i18n>回测预算 (USDT)</span>
+                                            <input id="equity-bt-budget" type="number" class="cyber-input" value="300" min="50" step="50" />
+                                        </label>
+                                        <div class="equity-config-field equity-bt-wide">
+                                            <span class="equity-config-label" data-i18n>启用回测策略</span>
+                                            <div class="equity-strategy-checks">
+                                                <label class="equity-strategy-check-item"><input type="checkbox" id="equity-bt-strat-pullback" checked /> <span data-i18n>趋势回踩 (15m)</span></label>
+                                                <label class="equity-strategy-check-item"><input type="checkbox" id="equity-bt-strat-breakout" checked /> <span data-i18n>波动突破 (15m)</span></label>
+                                                <label class="equity-strategy-check-item"><input type="checkbox" id="equity-bt-strat-4h" checked /> <span data-i18n>4H 波段趋势</span></label>
+                                            </div>
+                                        </div>
+                                        <label class="equity-config-field">
+                                            <span class="equity-config-label" data-i18n>单笔风险 (%)</span>
+                                            <input id="equity-bt-risk" type="number" class="cyber-input" value="0.5" min="0.1" max="3" step="0.1" />
+                                        </label>
+                                        <label class="equity-config-field">
+                                            <span class="equity-config-label" data-i18n>周末防跳空策略</span>
+                                            <select id="equity-bt-weekend" class="cyber-input">
+                                                <option value="block_new" selected>block_new</option>
+                                                <option value="close_before_weekend">close_before_weekend</option>
+                                                <option value="allow">allow</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                </div>
+
+                                <div class="equity-kpi-grid" id="equity-bt-kpis">
+                                    <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>模拟交易数 / 胜率</span><strong class="equity-kpi-value" id="equity-bt-trades">--</strong><span class="equity-kpi-sub" id="equity-bt-winrate">--</span></div>
+                                    <div class="equity-kpi-card is-highlight"><span class="equity-kpi-label" data-i18n>净盈亏 / 收益率</span><strong class="equity-kpi-value" id="equity-bt-pnl">--</strong><span class="equity-kpi-sub" id="equity-bt-return">--</span></div>
+                                    <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>盈亏比 (PF)</span><strong class="equity-kpi-value" id="equity-bt-pf">--</strong><span class="equity-kpi-sub" id="equity-bt-exp-r">--</span></div>
+                                    <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>最大回撤</span><strong class="equity-kpi-value" id="equity-bt-dd">--</strong><span class="equity-kpi-sub" id="equity-bt-bars">--</span></div>
+                                    <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>总费率与滑点</span><strong class="equity-kpi-value" id="equity-bt-fees">--</strong><span class="equity-kpi-sub" data-i18n>双边 4bps 费 + 2bps 滑点</span></div>
+                                    <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>平均持仓时长</span><strong class="equity-kpi-value" id="equity-bt-hold">--</strong><span class="equity-kpi-sub" id="equity-bt-time">--</span></div>
+                                </div>
+
+                                <div class="equity-bt-two-col">
+                                    <div class="equity-card">
+                                        <h3 class="equity-card-title" data-i18n>分策略表现对比</h3>
+                                        <div class="equity-table-wrap">
+                                            <table class="cyber-table">
+                                                <thead><tr><th data-i18n>策略</th><th data-i18n>交易数</th><th data-i18n>胜率</th><th data-i18n>盈亏比</th><th data-i18n>均值 R</th><th data-i18n>净盈亏</th></tr></thead>
+                                                <tbody id="equity-bt-by-strategy"><tr class="paper-empty-row"><td colspan="6" data-i18n>点击上方“运行真实 K 线回测”生成分策略报告</td></tr></tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                    <div class="equity-card">
+                                        <h3 class="equity-card-title" data-i18n>分标的与板块归因</h3>
+                                        <div class="equity-table-wrap">
+                                            <table class="cyber-table">
+                                                <thead><tr><th data-i18n>标的 (板块)</th><th data-i18n>交易数</th><th data-i18n>胜率</th><th data-i18n>盈亏比</th><th data-i18n>均值 R</th><th data-i18n>净盈亏</th></tr></thead>
+                                                <tbody id="equity-bt-by-symbol"><tr class="paper-empty-row"><td colspan="6" data-i18n>点击上方“运行真实 K 线回测”生成分标的归因</td></tr></tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="equity-card">
+                                    <h3 class="equity-card-title" data-i18n>回测模拟成交明细（最近 50 笔）</h3>
+                                    <div class="equity-table-wrap">
+                                        <table class="cyber-table">
+                                            <thead><tr><th data-i18n>入场 / 离场时间</th><th data-i18n>合约</th><th data-i18n>策略</th><th data-i18n>方向</th><th data-i18n>入场 / 离场价</th><th data-i18n>离场原因</th><th data-i18n>净盈亏 (R)</th></tr></thead>
+                                            <tbody id="equity-bt-trades-body"><tr class="paper-empty-row"><td colspan="7" data-i18n>暂无回测成交记录</td></tr></tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- SUB-TAB 4: CONTEXT -->
                         <div data-equity-tab-panel="context" hidden>
                             <div class="equity-card">
                                 <div class="equity-card-head">
@@ -1654,6 +1781,46 @@
                                         <span class="equity-config-label" data-i18n>正式盘实盘闸门 (live)</span>
                                         <input id="equity-cfg-live-enabled" type="checkbox" />
                                     </label>
+
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>决策驱动模式</span>
+                                        <select id="equity-cfg-decision-mode" class="cyber-input">
+                                            <option value="quant_ai">quant_ai</option>
+                                            <option value="quant_only">quant_only</option>
+                                            <option value="ai_only">ai_only</option>
+                                        </select>
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>周末防跳空策略</span>
+                                        <select id="equity-cfg-weekend-guard" class="cyber-input">
+                                            <option value="block_new">block_new</option>
+                                            <option value="close_before_weekend">close_before_weekend</option>
+                                            <option value="allow">allow</option>
+                                        </select>
+                                    </label>
+                                    <label class="equity-config-field equity-config-field-inline">
+                                        <span class="equity-config-label" data-i18n>允许美东夜盘开仓</span>
+                                        <input id="equity-cfg-allow-overnight" type="checkbox" />
+                                    </label>
+
+                                    <div class="equity-config-field equity-config-wide">
+                                        <span class="equity-config-label" data-i18n>启用的美股量化策略</span>
+                                        <div class="equity-strategy-checks">
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-pullback" type="checkbox" checked /> <span data-i18n>趋势回踩 (15m)</span></label>
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-breakout" type="checkbox" checked /> <span data-i18n>波动突破 (15m)</span></label>
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-4h" type="checkbox" checked /> <span data-i18n>4H 波段趋势</span></label>
+                                        </div>
+                                    </div>
+
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>同板块最大持仓数</span>
+                                        <input id="equity-cfg-max-sector" type="number" class="cyber-input" min="1" max="4" step="1" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>移动保本触发倍数 (R)</span>
+                                        <input id="equity-cfg-breakeven-r" type="number" class="cyber-input" min="0" max="5" step="0.1" />
+                                    </label>
+                                    <div class="equity-config-field"></div>
 
                                     <label class="equity-config-field equity-config-wide">
                                         <span class="equity-config-label" data-i18n>监控列表 (Watchlist，逗号分隔)</span>
@@ -4814,7 +4981,7 @@
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
     <script src="/js/main.js?v=20261215-equity1"></script>
-    <script src="/js/us-equity-perp.js?v=20261215-equity2"></script>
+    <script src="/js/us-equity-perp.js?v=20261215-equity3"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>

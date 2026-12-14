@@ -598,16 +598,100 @@
 .equity-positive { color: #4ade80 !important; }
 .equity-negative { color: #f87171 !important; }
 
+.equity-decision-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #a78bfa;
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  white-space: nowrap;
+}
+
+.equity-wait-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(250, 204, 21, 0.32);
+  background: rgba(250, 204, 21, 0.08);
+  font-size: 0.78rem;
+}
+
+.equity-wait-banner[hidden] {
+  display: none !important;
+}
+
+.equity-strategy-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.equity-strategy-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--text-main, #e2e8f0);
+  cursor: pointer;
+}
+
+.equity-bt-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.equity-bt-wide {
+  grid-column: span 2;
+}
+
+.equity-bt-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.equity-bt-two-col .equity-table-wrap table {
+  min-width: 460px;
+}
+
+.equity-cycle-status[data-status="wait"] {
+  color: #c084fc;
+  background: rgba(192, 132, 252, 0.16);
+}
+
 @media (max-width: 1200px) {
   .equity-kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-  .equity-dashboard-grid {
+  .equity-dashboard-grid,
+  .equity-bt-two-col {
     grid-template-columns: 1fr;
+  }
+  .equity-bt-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 768px) {
+  .equity-bt-controls {
+    grid-template-columns: 1fr;
+  }
+  .equity-bt-wide {
+    grid-column: auto;
+  }
   .equity-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

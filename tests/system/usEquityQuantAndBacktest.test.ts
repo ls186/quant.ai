@@ -1,0 +1,291 @@
+import "./helpers/offlineTrading.mjs";
+import assert from "node:assert/strict";
+import { createClient } from "@libsql/client";
+
+Object.assign(process.env, {
+	EXCHANGE: "binance",
+	BINANCE_USE_TESTNET: "true",
+	BINANCE_USE_WEBSOCKET: "false",
+	TOKENIZED_STOCK_MODULE_ENABLED: "true",
+	TOKENIZED_STOCK_CONTRACT_ENABLED: "true",
+	TOKENIZED_STOCK_CONTRACT_WATCHLIST: "NVDAUSDT,AMDUSDT,COINUSDT,SPYUSDT,QQQUSDT",
+	TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
+	TOKENIZED_STOCK_CONTRACT_BUDGET_USDT: "500",
+	TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE: "2",
+	TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT: "0.40",
+	TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT: "0.80",
+	TOKENIZED_STOCK_CONTRACT_RISK_PERCENT: "1.0",
+	TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: "3",
+	TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS: "1",
+	TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: "block_new",
+	TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES: "false",
+	TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE: "1.2",
+});
+
+const actualNow = Date.now;
+const fridayRegular = Date.parse("2026-12-04T15:00:00Z"); // Friday 10:00 ET
+const fridayPreWeekend = Date.parse("2026-12-04T20:45:00Z"); // Friday 15:45 ET
+const weekdayOvernight = Date.parse("2026-12-03T03:00:00Z"); // Wed 22:00 ET
+Date.now = () => fridayRegular;
+
+const db = createClient({ url: process.env.DATABASE_URL! });
+const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
+await db.executeMultiple(CREATE_TABLES_SQL);
+
+const {
+	getUsEquitySector,
+	parseEnabledQuantStrategies,
+} = await import("../../src/services/tokenizedStockContractConfig");
+const {
+	classifyTokenizedStockSession,
+	isUsEquityOpenCloseNoiseWindow,
+	isUsEquityPreWeekendWindow,
+} = await import("../../src/services/tokenizedStockContractSession");
+const {
+	evaluateUsEquityQuantSignals,
+	filterEquityCandlesBySession,
+} = await import("../../src/services/usEquityQuantEngine");
+const tradingService = await import("../../src/services/tokenizedStockContractTradingService");
+const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
+const { runUsEquityBacktest } = await import("../../src/services/usEquityBacktestService");
+const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
+
+function makeTrendPullback1h(endTs: number, count = 160) {
+	// Strong uptrend over 158 bars, then pullback touch to EMA20 and bullish close on last bar
+	const bars: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	let px = 100;
+	for (let i = 0; i < count; i++) {
+		const t = endTs - (count - 1 - i) * 3_600_000;
+		const isPullback = i === count - 2;
+		const isBounce = i === count - 1;
+		const o = px;
+		let c = px + 0.55;
+		let l = o - 0.35;
+		let h = c + 0.35;
+		if (isPullback) {
+			c = px - 2.6;
+			l = c - 1.2;
+			h = o + 0.2;
+		} else if (isBounce) {
+			c = px + 2.8;
+			l = px - 0.8;
+			h = c + 0.4;
+		}
+		bars.push({ t, o, h, l, c, v: 5000 });
+		px = c;
+	}
+	return bars;
+}
+
+function makeSyntheticHistory1h(endTs: number, count = 240) {
+	const bars: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	let px = 120;
+	for (let i = 0; i < count; i++) {
+		const t = endTs - (count - 1 - i) * 3_600_000;
+		const wave = Math.sin(i / 7) * 1.4;
+		const drift = 0.28;
+		const o = px;
+		const c = Math.max(50, px + drift + wave * 0.65);
+		const h = Math.max(o, c) + 1.2;
+		const l = Math.min(o, c) - 1.2;
+		bars.push({ t, o, h, l, c, v: 4000 });
+		px = c;
+	}
+	return bars;
+}
+
+try {
+	// 1. Sector mapping & session window helpers
+	assert.equal(getUsEquitySector("NVDAUSDT").id, "semiconductors");
+	assert.equal(getUsEquitySector("AMDUSDT").id, "semiconductors");
+	assert.equal(getUsEquitySector("COINUSDT").id, "crypto_proxies");
+	assert.deepEqual(parseEnabledQuantStrategies("trend_pullback,midterm_4h_trend"), [
+		"trend_pullback",
+		"midterm_4h_trend",
+	]);
+	assert.equal(isUsEquityPreWeekendWindow(classifyTokenizedStockSession(new Date(fridayRegular))), false);
+	assert.equal(isUsEquityPreWeekendWindow(classifyTokenizedStockSession(new Date(fridayPreWeekend))), true);
+	assert.equal(
+		isUsEquityOpenCloseNoiseWindow(classifyTokenizedStockSession(new Date("2026-12-04T14:32:00Z"))),
+		true,
+		"09:32 ET must be flagged as open noise window",
+	);
+
+	// 2. Weekend K-line session filter
+	const mixedBars = [];
+	const mondayStart = Date.parse("2026-11-30T15:00:00Z"); // Monday 10:00 ET
+	for (let i = 0; i < 168; i++) {
+		mixedBars.push({ t: mondayStart + i * 3_600_000, o: 100, h: 101, l: 99, c: 100.5, v: 100 });
+	}
+	const weekdayOnly = filterEquityCandlesBySession(mixedBars, "weekday_only", 30);
+	assert.ok(weekdayOnly.length < mixedBars.length && weekdayOnly.length >= 110, "Weekend closed bars must be filtered out");
+
+	// 3. 4H Swing Trend quant signal & SPY/QQQ alignment filter
+	const trend1h = makeTrendPullback1h(fridayRegular, 160);
+	const qEvalBull = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: [],
+		candles1h: trend1h,
+		enabledStrategies: ["midterm_4h_trend"],
+		stopAtrMult: 2.0,
+		takeProfitRMultiple: 2.5,
+		nowMs: fridayRegular,
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+	});
+	assert.ok(qEvalBull.bestSignal, "4H swing uptrend pullback should trigger a long quant signal");
+	assert.equal(qEvalBull.bestSignal?.strategy, "midterm_4h_trend");
+	assert.equal(qEvalBull.bestSignal?.side, "long");
+
+	const qEvalBlockedByBenchmark = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: [],
+		candles1h: trend1h,
+		enabledStrategies: ["midterm_4h_trend"],
+		stopAtrMult: 2.0,
+		takeProfitRMultiple: 2.5,
+		nowMs: fridayRegular,
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+		benchmarkTrend: { spy: "bearish", qqq: "bearish" },
+	});
+	assert.equal(qEvalBlockedByBenchmark.bestSignal, null, "Counter-trend long signal must be filtered when both SPY & QQQ are bearish");
+
+	// 4. Risk guards: overnight block, pre-weekend block, sector cap, and breakeven stop re-anchor
+	const overnightRisk = await tradingService.evaluateTokenizedStockContractRisk({
+		symbol: "NVDAUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 50,
+		confidence: 0.9,
+		market: { price: 180, bid: 179.98, ask: 180.02, depthUsdt: 50_000, referencePrice: 180 },
+		session: classifyTokenizedStockSession(new Date(weekdayOvernight)),
+	});
+	assert.equal(overnightRisk.allowed, false);
+	assert.ok(overnightRisk.reasons.some((r) => r.reasonCode === "overnight_entries_disabled"));
+
+	const preWeekendRisk = await tradingService.evaluateTokenizedStockContractRisk({
+		symbol: "NVDAUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 50,
+		confidence: 0.9,
+		market: { price: 180, bid: 179.98, ask: 180.02, depthUsdt: 50_000, referencePrice: 180 },
+		session: classifyTokenizedStockSession(new Date(fridayPreWeekend)),
+	});
+	assert.equal(preWeekendRisk.allowed, false);
+	assert.ok(preWeekendRisk.reasons.some((r) => r.reasonCode === "pre_weekend_guard"));
+
+	// Open NVDA (semiconductors) in dry_run -> AMD (same sector) must be blocked by maxSectorPositions=1
+	const nvdaOpen = await tradingService.executeTokenizedStockContractOpen({
+		symbol: "NVDAUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 60,
+		confidence: 0.85,
+		stopLoss: 170,
+		takeProfit: 210,
+		riskUsd: 6,
+		market: { price: 180, bid: 179.98, ask: 180.02, depthUsdt: 50_000, referencePrice: 180 },
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+		idempotencyKey: "sector-test-nvda-1",
+	});
+	assert.equal(nvdaOpen.success, true, nvdaOpen.message);
+
+	const amdSameSector = await tradingService.evaluateTokenizedStockContractRisk({
+		symbol: "AMDUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 60,
+		confidence: 0.85,
+		market: { price: 140, bid: 139.98, ask: 140.02, depthUsdt: 50_000, referencePrice: 140 },
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+	});
+	assert.equal(amdSameSector.allowed, false, "Same-sector AMD must be blocked when NVDA holds the semiconductor slot");
+	assert.ok(amdSameSector.reasons.some((r) => r.reasonCode === "sector_limit_exceeded"));
+
+	// Breakeven stop re-anchor when markPrice reaches +1.2R (entry 180, stop 170 => +12 => 192.5)
+	const beActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: { getFuturesTicker: async () => ({ markPrice: 193, last: 193 }) },
+		nowMs: fridayRegular + 300_000,
+	});
+	assert.ok(beActions.some((a) => a.action === "breakeven_moved"), "Stop must move to breakeven at >= 1.2R");
+	const stateAfterBe = await tradingService.getTokenizedStockContractState();
+	assert.ok((stateAfterBe.positions[0].stopLoss || 0) > 180, "Breakeven stop must be above entry price to cover fees");
+
+	// Pre-weekend auto close when weekendGuardMode = close_before_weekend
+	setRuntimeConfigOverrides({ TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: "close_before_weekend" });
+	const wkActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: { getFuturesTicker: async () => ({ markPrice: 193, last: 193 }) },
+		nowMs: fridayPreWeekend,
+	});
+	assert.ok(wkActions.some((a) => a.action === "weekend_closed"), "Pre-weekend guard must flatten open position when configured");
+	clearRuntimeConfigOverrides(["TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD"]);
+
+	// 5. Planner quant_only mode & wait-recheck adjudication
+	setRuntimeConfigOverrides({ TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_only" });
+	let llmCalls = 0;
+	const quantOnlyClient: any = {
+		getTradFiEquityContracts: async () => [
+			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+		],
+		getAllContracts: async () => [],
+		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),
+		getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.01, orderSizeMin: 0.01, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5 }),
+		getFuturesTicker: async () => ({ last: trend1h.at(-1)!.c, markPrice: trend1h.at(-1)!.c, indexPrice: trend1h.at(-1)!.c }),
+		getOrderBook: async () => {
+			const p = trend1h.at(-1)!.c;
+			return { bids: [[p - 0.02, 500]], asks: [[p + 0.02, 500]] };
+		},
+		getFuturesCandles: async (_c: string, tf: string) => (tf === "1h" ? trend1h : []),
+	};
+	const quantOnlyCycle = await planner.runUsEquityPortfolioCycle({
+		reason: "quant_only_test",
+		client: quantOnlyClient,
+		nowMs: fridayRegular,
+		llmCompleter: async () => {
+			llmCalls += 1;
+			return { text: "{}", model: "should-not-be-called", usage: {} };
+		},
+	});
+	assert.equal(llmCalls, 0, "quant_only mode must never invoke LLM");
+	assert.equal(quantOnlyCycle.status, "executed", `quant_only should execute verified 4H signal: ${quantOnlyCycle.reason}`);
+	assert.equal(quantOnlyCycle.proposal?.source, "quant_direct");
+
+	// Wait target adjudication check
+	const waitAdj = planner.adjudicateUsEquityPlan(quantOnlyCycle.snapshot!, {
+		mode: "wait",
+		waitTarget: { symbol: "NVDAUSDT", side: "long", targetLow: 181.5, targetHigh: 183.0, reason: "等回踩小时均线" },
+		exits: [],
+		rationale: "等待回调入场",
+		waitFor: "回踩 181.5-183.0",
+	});
+	assert.equal(waitAdj.plan.mode, "wait");
+	assert.equal(waitAdj.plan.waitTarget?.symbol, "NVDAUSDT");
+
+	// 6. Causal historical K-line backtest engine
+	const synthBars = makeSyntheticHistory1h(fridayRegular, 320);
+	const btResult = await runUsEquityBacktest({
+		symbols: ["NVDAUSDT"],
+		days: 10,
+		budgetUsdt: 500,
+		enabledStrategies: ["midterm_4h_trend"],
+		weekendGuardMode: "block_new",
+		client: {
+			getFuturesCandles: async (_c: string, tf: string) => (tf === "1h" ? synthBars : []),
+		},
+	});
+	assert.ok(btResult.summary.barsEvaluated >= 150, "Backtest must evaluate closed 1h bars");
+	assert.ok(Array.isArray(btResult.equityCurve) && btResult.equityCurve.length >= 1);
+
+	const perf = await planner.getUsEquityPerformanceSummary();
+	assert.ok(perf.totalCycles >= 1);
+
+	console.log("US Equity Quant Engine, Risk Guards & Historical Backtest suite PASSED");
+} finally {
+	clearRuntimeConfigOverrides([
+		"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",
+		"TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+	]);
+	Date.now = actualNow;
+	db.close();
+}

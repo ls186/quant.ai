@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createClient } from "../database/runtimeClient";
 import { completePortfolio } from "../portfolio/completion";
 import { quantEnvironment } from "../quant/environment";
+import { quantCorrelation } from "../quant/correlation";
 import { alignOrderPrice, floorOrderQuantity, meetsMinimumNotional, readContractQuantityRules } from "../utils/orderUtils";
 import { createLogger } from "../utils/loggerUtils";
 import {
@@ -16,17 +17,19 @@ import {
 } from "./tokenizedStockContextService";
 import {
 	type TokenizedStockContractSettings,
+	type UsEquityDecisionMode,
 	getTokenizedStockContractSettings,
+	getUsEquitySector,
 } from "./tokenizedStockContractConfig";
 import {
 	type TokenizedStockSessionInfo,
 	type TokenizedStockSessionRiskProfile,
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
+	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 import {
 	type ExecutionClient,
-	type TokenizedStockContractPosition,
 	type TokenizedStockContractSide,
 	executeTokenizedStockContractClose,
 	executeTokenizedStockContractOpen,
@@ -37,6 +40,11 @@ import {
 	type TokenizedStockUniverseResult,
 	getTokenizedStockContractUniverse,
 } from "./tokenizedStockContractUniverse";
+import {
+	type UsEquityQuantSignal,
+	type UsEquityStrategyCheckDiagnostic,
+	evaluateUsEquityQuantSignals,
+} from "./usEquityQuantEngine";
 
 const logger = createLogger({
 	name: "us-equity-portfolio-planner",
@@ -94,10 +102,20 @@ export interface UsEquityCandidateBudget {
 	riskUsd: number;
 }
 
+export interface UsEquityWaitTarget {
+	symbol: string;
+	side: TokenizedStockContractSide;
+	targetLow: number;
+	targetHigh: number;
+	reason: string;
+	expiresAt?: string;
+}
+
 export interface UsEquityCandidateMetric {
 	symbol: string;
 	contract: string;
 	baseSymbol: string;
+	sector: { id: string; label: string };
 	side: TokenizedStockContractSide;
 	price: number;
 	bid: number;
@@ -120,6 +138,10 @@ export interface UsEquityCandidateMetric {
 	stopLoss: number;
 	takeProfit: number;
 	score: number;
+	quantSignal: UsEquityQuantSignal | null;
+	quantDiagnostics: UsEquityStrategyCheckDiagnostic[];
+	correlatedMembers: string[];
+	recheckTriggered?: boolean;
 	budget: UsEquityCandidateBudget;
 	context: {
 		overallBias: string;
@@ -137,6 +159,7 @@ export interface UsEquityPortfolioSnapshot {
 	asOfIso: string;
 	environment: string;
 	executionMode: TokenizedStockContractSettings["executionMode"];
+	decisionMode: UsEquityDecisionMode;
 	session: TokenizedStockSessionInfo;
 	sessionRisk: TokenizedStockSessionRiskProfile;
 	benchmarks: {
@@ -149,12 +172,14 @@ export interface UsEquityPortfolioSnapshot {
 		remainingMarginUsdt: number;
 		openCount: number;
 		maxConcurrentPositions: number;
+		maxSectorPositions: number;
 		maxLeverage: number;
 		riskPercent: number;
 		availableCashUsdt: number | null;
 	};
 	holdings: UsEquityHoldingReview[];
 	candidates: UsEquityCandidateMetric[];
+	activeWaitTarget?: UsEquityWaitTarget | null;
 	excluded: Array<{ symbol: string; reason: string }>;
 	blocks: string[];
 }
@@ -163,6 +188,7 @@ export interface UsEquityPlanSelect {
 	symbol: string;
 	side: TokenizedStockContractSide;
 	confidence: number;
+	strategy?: string;
 	thesis: string;
 	invalidation: string;
 }
@@ -175,8 +201,9 @@ export interface UsEquityPlanExit {
 }
 
 export interface UsEquityPortfolioPlan {
-	mode: "hold" | "enter" | "manage";
+	mode: "hold" | "enter" | "manage" | "wait";
 	select?: UsEquityPlanSelect;
+	waitTarget?: UsEquityWaitTarget;
 	exits: UsEquityPlanExit[];
 	rationale: string;
 	waitFor: string;
@@ -184,7 +211,7 @@ export interface UsEquityPortfolioPlan {
 
 export interface UsEquityAdjudicatedPlan {
 	plan: UsEquityPortfolioPlan;
-	source: "llm" | "baseline_fallback";
+	source: "llm" | "quant_direct" | "baseline_fallback";
 	rejectedReasons: string[];
 }
 
@@ -204,7 +231,7 @@ export interface UsEquityPortfolioCycleRecord {
 	environment: string;
 	executionMode: string;
 	session: string;
-	status: "executed" | "hold" | "blocked" | "failed";
+	status: "executed" | "wait" | "hold" | "blocked" | "failed";
 	model: string;
 	usage: Record<string, unknown> | null;
 	snapshot: UsEquityPortfolioSnapshot | null;
@@ -217,7 +244,7 @@ export interface UsEquityPortfolioCycleRecord {
 }
 
 const rawPlanSchema = z.object({
-	mode: z.enum(["hold", "enter", "manage"]).default("hold"),
+	mode: z.enum(["hold", "enter", "manage", "wait"]).default("hold"),
 	select: z
 		.object({
 			symbol: z.string().min(1),
@@ -225,6 +252,15 @@ const rawPlanSchema = z.object({
 			confidence: z.number().min(0).max(1),
 			thesis: z.string().optional().default(""),
 			invalidation: z.string().optional().default(""),
+		})
+		.optional(),
+	waitTarget: z
+		.object({
+			symbol: z.string().min(1),
+			side: z.enum(["long", "short"]),
+			targetLow: z.number().positive(),
+			targetHigh: z.number().positive(),
+			reason: z.string().optional().default(""),
 		})
 		.optional(),
 	exits: z
@@ -513,7 +549,24 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const blocks: string[] = [];
 	if (!settings.enabled) blocks.push("module_disabled");
 	if (!sessionRisk.allowNewEntries) blocks.push(`session_${session.session}`);
+	if (session.session === "overnight" && !settings.allowOvernightEntries) {
+		blocks.push("overnight_entries_disabled");
+	}
+	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
+		blocks.push("pre_weekend_guard");
+	}
 	if (settings.executionMode === "live" && !settings.liveEnabled) blocks.push("live_gate_closed");
+
+	// Read active wait-recheck target from most recent cycle (valid within 4 hours)
+	const recentCycles = await listTokenizedStockCycles(5).catch(() => []);
+	let activeWaitTarget: UsEquityWaitTarget | null = null;
+	const latestWait = recentCycles[0]?.proposal?.plan?.waitTarget;
+	if (latestWait) {
+		const expMs = latestWait.expiresAt ? Date.parse(latestWait.expiresAt) : Date.parse(recentCycles[0].asOf) + 4 * 3_600_000;
+		if (Number.isFinite(expMs) && expMs > nowMs) {
+			activeWaitTarget = latestWait;
+		}
+	}
 
 	const holdings: UsEquityHoldingReview[] = [];
 	let usedMarginUsdt = 0;
@@ -555,12 +608,22 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	}
 
 	const heldContracts = new Set(holdings.map((h) => h.contract));
+	const openSectorCounts = new Map<string, number>();
+	for (const h of holdings) {
+		const sec = getUsEquitySector(h.symbol);
+		openSectorCounts.set(sec.id, (openSectorCounts.get(sec.id) || 0) + 1);
+	}
 	const remainingTotalMargin = Math.max(0, settings.budgetUsdt * settings.maxTotalMarginPct - usedMarginUsdt);
 	const symbolMarginCap = settings.budgetUsdt * settings.maxSymbolMarginPct * sessionRisk.sizeMultiplier;
 	const maxDeviationPct = Math.max(
 		0.005,
 		Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_PRICE_DEVIATION_PCT || "0.05") || 0.05,
 	);
+	const hourlySeriesByBase = new Map<string, unknown[]>();
+	for (const h of holdings) {
+		const hCandles = await client.getFuturesCandles(h.contract, "1h", 80).catch(() => []);
+		hourlySeriesByBase.set(h.contract.replace(/_USDT$/, ""), hCandles);
+	}
 
 	const candidates: UsEquityCandidateMetric[] = [];
 	const excluded: Array<{ symbol: string; reason: string }> = universe.blocked.map((b) => ({
@@ -570,12 +633,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 
 	for (const item of universe.tradable) {
 		try {
-			const [ticker, orderBook, rawCandles, info] = await Promise.all([
+			const [ticker, orderBook, rawCandles1h, rawCandles15m, info] = await Promise.all([
 				client.getFuturesTicker(item.contract),
 				client.getOrderBook(item.contract, 10),
-				client.getFuturesCandles(item.contract, "1h", 80),
+				client.getFuturesCandles(item.contract, "1h", 180),
+				client.getFuturesCandles(item.contract, "15m", 120).catch(() => []),
 				client.getContractInfo(item.contract).catch(() => null),
 			]);
+			hourlySeriesByBase.set(item.baseSymbol, Array.isArray(rawCandles1h) ? rawCandles1h : []);
 			const rules = readContractQuantityRules(info || item.raw, "market");
 			const tick = num(info?.priceTick ?? info?.tickSize ?? (item.raw as any)?.tickSize, 0.01);
 			const minNotional = num(info?.minNotional ?? (item.raw as any)?.minNotional, 5);
@@ -599,7 +664,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const quoteVolume24h = optNum(ticker?.quoteVolume24h ?? ticker?.quoteVolume);
 			const changePercent24h = optNum(ticker?.changePercent24h ?? ticker?.priceChangePercent);
 
-			const bars = normalizeCandleRows(rawCandles);
+			const bars = normalizeCandleRows(rawCandles1h);
 			const closes = bars.map((b) => b.c);
 			const ema20 = computeEma(closes, 20);
 			const ema50 = computeEma(closes, 50);
@@ -613,13 +678,32 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				return24h !== null && qqq.return24h !== null ? return24h - qqq.return24h : null;
 
 			const ctx = contexts[item.symbol] || null;
+			const sector = getUsEquitySector(item.symbol);
 
-			// Deterministic direction & stops
-			let side: TokenizedStockContractSide = "long";
-			if (ema20 !== null && ema50 !== null) {
-				side = ema20 >= ema50 ? "long" : "short";
-			} else if (return4h !== null) {
-				side = return4h >= 0 ? "long" : "short";
+			// Run multi-strategy US Equity Quant Engine (trend_pullback + volatility_breakout + midterm_4h_trend)
+			const quantEval = evaluateUsEquityQuantSignals({
+				symbol: item.symbol,
+				candles15m: Array.isArray(rawCandles15m) ? rawCandles15m : [],
+				candles1h: Array.isArray(rawCandles1h) ? rawCandles1h : [],
+				enabledStrategies: settings.enabledStrategies,
+				stopAtrMult: settings.stopAtrMult,
+				takeProfitRMultiple: settings.takeProfitRMultiple,
+				tickSize: tick,
+				nowMs,
+				session,
+				benchmarkTrend: { spy: spy.trend, qqq: qqq.trend },
+				spreadBps,
+			});
+			const quantSignal = quantEval.bestSignal;
+
+			// Deterministic direction & stops (prefer verified quantSignal when present)
+			let side: TokenizedStockContractSide = quantSignal?.side ?? "long";
+			if (!quantSignal) {
+				if (ema20 !== null && ema50 !== null) {
+					side = ema20 >= ema50 ? "long" : "short";
+				} else if (return4h !== null) {
+					side = return4h >= 0 ? "long" : "short";
+				}
 			}
 			if (ctx?.overallBias === "short_only") side = "short";
 			if (ctx?.overallBias === "long_only") side = "long";
@@ -630,8 +714,44 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				side === "long"
 					? price + stopDistance * settings.takeProfitRMultiple
 					: price - stopDistance * settings.takeProfitRMultiple;
-			const stopLoss = alignOrderPrice(rawStop, tick, side === "long" ? "down" : "up");
-			const takeProfit = alignOrderPrice(rawTp, tick, side === "long" ? "up" : "down");
+			const stopLoss =
+				quantSignal && quantSignal.side === side
+					? quantSignal.stopLoss
+					: alignOrderPrice(rawStop, tick, side === "long" ? "down" : "up");
+			const takeProfit =
+				quantSignal && quantSignal.side === side
+					? quantSignal.takeProfit
+					: alignOrderPrice(rawTp, tick, side === "long" ? "up" : "down");
+
+			// Correlation against open equity holdings (reusing src/quant/correlation.ts)
+			let correlatedMembers: string[] = [];
+			if (holdings.length > 0) {
+				const corr = await quantCorrelation(
+					{ symbol: item.baseSymbol, side },
+					holdings.map((h) => ({
+						symbol: h.contract.replace(/_USDT$/, ""),
+						side: h.side,
+						notional: h.notionalUsdt,
+						risk: h.stopLoss ? Math.abs(h.entryPrice - h.stopLoss) * h.quantity : h.marginUsdt,
+					})),
+					async (s) => hourlySeriesByBase.get(s) ?? [],
+					nowMs,
+				).catch(() => null);
+				if (corr && corr.members.length > 1) {
+					correlatedMembers = corr.members
+						.map((m) => m.symbol)
+						.filter((sym) => sym !== item.baseSymbol);
+				}
+			}
+
+			// Check wait-recheck trigger
+			const recheckTriggered = Boolean(
+				activeWaitTarget &&
+					activeWaitTarget.symbol === item.symbol &&
+					activeWaitTarget.side === side &&
+					price >= Math.min(activeWaitTarget.targetLow, activeWaitTarget.targetHigh) &&
+					price <= Math.max(activeWaitTarget.targetLow, activeWaitTarget.targetHigh),
+			);
 
 			// Deterministic risk-based sizing
 			const targetRiskUsd = settings.budgetUsdt * (settings.riskPercent / 100) * sessionRisk.sizeMultiplier;
@@ -649,8 +769,11 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 
 			let budgetReason: string | undefined;
 			if (!sessionRisk.allowNewEntries) budgetReason = "session_closed";
+			else if (session.session === "overnight" && !settings.allowOvernightEntries) budgetReason = "overnight_entries_disabled";
+			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) budgetReason = "pre_weekend_guard";
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
 			else if (holdings.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
+			else if ((openSectorCounts.get(sector.id) || 0) >= settings.maxSectorPositions) budgetReason = "sector_limit_exceeded";
 			else if (ctx?.overallBias === "no_new_position") budgetReason = "context_no_new_position";
 			else if (ctx?.eventRiskLevel === "high") budgetReason = "context_event_risk_high";
 			else if (spreadBps > sessionRisk.maxSpreadBps) budgetReason = "spread_too_wide";
@@ -674,12 +797,15 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const momentumScore =
 				((return4h ?? 0) * (side === "long" ? 1 : -1) * 100) +
 				((relativeStrengthVsQqq ?? 0) * (side === "long" ? 1 : -1) * 60) -
-				spreadBps * 0.08;
+				spreadBps * 0.08 +
+				(quantSignal ? quantSignal.score * 0.15 : 0) +
+				(recheckTriggered ? 4 : 0);
 
 			candidates.push({
 				symbol: item.symbol,
 				contract: item.contract,
 				baseSymbol: item.baseSymbol,
+				sector,
 				side,
 				price: Number(price.toFixed(4)),
 				bid: Number(bid.toFixed(4)),
@@ -703,6 +829,10 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				stopLoss,
 				takeProfit,
 				score: Number(momentumScore.toFixed(3)),
+				quantSignal,
+				quantDiagnostics: quantEval.diagnostics,
+				correlatedMembers,
+				recheckTriggered,
 				budget: {
 					ok: !budgetReason,
 					reason: budgetReason,
@@ -731,7 +861,12 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		}
 	}
 
-	candidates.sort((a, b) => Number(b.budget.ok) - Number(a.budget.ok) || b.score - a.score);
+	candidates.sort(
+		(a, b) =>
+			Number(b.budget.ok) - Number(a.budget.ok) ||
+			Number(Boolean(b.quantSignal)) - Number(Boolean(a.quantSignal)) ||
+			b.score - a.score,
+	);
 
 	return {
 		cycleId,
@@ -739,6 +874,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		asOfIso,
 		environment: quantEnvironment().id,
 		executionMode: settings.executionMode,
+		decisionMode: settings.decisionMode,
 		session,
 		sessionRisk,
 		benchmarks: { spy, qqq },
@@ -748,12 +884,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			remainingMarginUsdt: Number(remainingTotalMargin.toFixed(4)),
 			openCount: holdings.length,
 			maxConcurrentPositions: settings.maxConcurrentPositions,
+			maxSectorPositions: settings.maxSectorPositions,
 			maxLeverage: settings.maxLeverage,
 			riskPercent: settings.riskPercent,
 			availableCashUsdt,
 		},
 		holdings,
 		candidates,
+		activeWaitTarget,
 		excluded,
 		blocks,
 	};
@@ -778,6 +916,30 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 		};
 	}
 	const best = eligible[0];
+	if (best.quantSignal) {
+		return {
+			mode: "enter",
+			select: {
+				symbol: best.symbol,
+				side: best.side,
+				strategy: best.quantSignal.strategy,
+				confidence: Math.min(0.88, Math.max(snapshot.sessionRisk.minConfidence, best.quantSignal.score / 100)),
+				thesis: `${best.quantSignal.strategy}: ${best.quantSignal.reason}`,
+				invalidation: `触及止损位 ${best.stopLoss}`,
+			},
+			exits: [],
+			rationale: `量化策略 ${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，盈亏比 ${best.quantSignal.rewardRisk}R，止损 ${best.stopLoss}。`,
+			waitFor: "跟踪币安原生止损、移动保本与目标止盈。",
+		};
+	}
+	if (snapshot.decisionMode === "quant_only") {
+		return {
+			mode: "hold",
+			exits: [],
+			rationale: "纯量化模式下当前无策略信号触发，保持观望。",
+			waitFor: "等待 trend_pullback / volatility_breakout / midterm_4h_trend 策略信号触发。",
+		};
+	}
 	if (best.score < 0.8) {
 		return {
 			mode: "hold",
@@ -805,6 +967,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 	const compact = {
 		asOf: snapshot.asOfIso,
 		executionMode: snapshot.executionMode,
+		decisionMode: snapshot.decisionMode,
 		session: {
 			code: snapshot.session.session,
 			label: snapshot.session.label,
@@ -816,6 +979,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 		benchmarks: snapshot.benchmarks,
 		account: snapshot.account,
 		blocks: snapshot.blocks,
+		activeWaitTarget: snapshot.activeWaitTarget || null,
 		holdings: snapshot.holdings.map((h) => ({
 			positionId: h.positionId,
 			symbol: h.symbol,
@@ -830,6 +994,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 		})),
 		candidates: snapshot.candidates.slice(0, 12).map((c) => ({
 			symbol: c.symbol,
+			sector: c.sector.label,
 			side: c.side,
 			price: c.price,
 			indexPrice: c.indexPrice,
@@ -843,6 +1008,17 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 			stopLoss: c.stopLoss,
 			takeProfit: c.takeProfit,
 			score: c.score,
+			quantSignal: c.quantSignal
+				? {
+						strategy: c.quantSignal.strategy,
+						score: c.quantSignal.score,
+						rewardRisk: c.quantSignal.rewardRisk,
+						edgeBps: c.quantSignal.edgeBps,
+						reason: c.quantSignal.reason,
+					}
+				: null,
+			correlatedMembers: c.correlatedMembers,
+			recheckTriggered: c.recheckTriggered || false,
 			budgetOk: c.budget.ok,
 			budgetReason: c.budget.reason || null,
 			marginUsdt: c.budget.marginUsdt,
@@ -855,11 +1031,12 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 
 硬规则：
 1. 参考基准是美股 SPYUSDT 与 QQQUSDT，不参考加密货币大盘。
-2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开 1 个标的；不满足胜率/盈亏比时必须返回 mode="hold"。
-3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算锁定，你只需评估是否入场（select）或管理/退出已有持仓（exits）。
+2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开 1 个标的；优先审查 quantSignal 非空或 recheckTriggered=true 的标的。
+3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估是否入场（select）、设定回调等待区间（mode="wait"+waitTarget）或退出已有持仓（exits）。
 4. confidence 必须在 0~1 之间，且开仓时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
 5. 若 blocks 非空或 allowNewEntries=false，严禁输出 select。
-6. rationale 不超过 140 字，waitFor 不超过 100 字，使用简洁中文。
+6. 若认为结构不错但当前价格略高/点差偏宽，可返回 mode="wait" 并提供 waitTarget（{ symbol, side, targetLow, targetHigh, reason }）供下轮触发复评；否则返回 mode="hold"。
+7. rationale 不超过 140 字，waitFor 不超过 100 字，使用简洁中文。
 
 输出 JSON 模板：
 {
@@ -868,22 +1045,22 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
   "rationale": "简洁中文理由",
   "waitFor": "下一轮重点观察的条件"
 }
-若决定入场，附加 select：
+入场示例：
 {
   "mode": "enter",
-  "select": {
-    "symbol": "NVDAUSDT",
-    "side": "long",
-    "confidence": 0.78,
-    "thesis": "入场核心依据",
-    "invalidation": "失效条件"
-  },
+  "select": { "symbol": "NVDAUSDT", "side": "long", "confidence": 0.78, "thesis": "...", "invalidation": "..." },
   "exits": [],
   "rationale": "...",
   "waitFor": "..."
 }
-若决定平仓或减仓已有持仓，在 exits 中填入：
-[{ "positionId": "tsc_xxx", "action": "close", "percent": 100, "reason": "趋势破坏" }]
+等待回调示例：
+{
+  "mode": "wait",
+  "waitTarget": { "symbol": "NVDAUSDT", "side": "long", "targetLow": 124.5, "targetHigh": 125.8, "reason": "等待回踩小时均线" },
+  "exits": [],
+  "rationale": "...",
+  "waitFor": "..."
+}
 
 当前快照：
 ${JSON.stringify(compact)}`;
@@ -894,6 +1071,9 @@ function stripEmptyFields(raw: unknown): Record<string, unknown> {
 	const obj = { ...(raw as Record<string, unknown>) };
 	if (obj.select === null || obj.select === "" || (typeof obj.select === "object" && !Object.keys(obj.select as object).length)) {
 		delete obj.select;
+	}
+	if (obj.waitTarget === null || obj.waitTarget === "" || (typeof obj.waitTarget === "object" && !Object.keys(obj.waitTarget as object).length)) {
+		delete obj.waitTarget;
 	}
 	if (obj.exits === null) {
 		obj.exits = [];
@@ -988,6 +1168,7 @@ export function adjudicateUsEquityPlan(
 			validSelect = {
 				symbol: candidate.symbol,
 				side: candidate.side,
+				strategy: candidate.quantSignal?.strategy,
 				confidence: Number(data.select.confidence.toFixed(3)),
 				thesis: clipText(data.select.thesis || `${candidate.symbol} 趋势入场`, 140),
 				invalidation: clipText(
@@ -998,16 +1179,35 @@ export function adjudicateUsEquityPlan(
 		}
 	}
 
+	let validWaitTarget: UsEquityWaitTarget | undefined;
+	if (!validSelect && data.waitTarget) {
+		const sym = data.waitTarget.symbol.trim().toUpperCase().replace("_USDT", "USDT");
+		const candidate = snapshot.candidates.find((c) => c.symbol === sym);
+		if (candidate) {
+			validWaitTarget = {
+				symbol: candidate.symbol,
+				side: data.waitTarget.side,
+				targetLow: Number(Math.min(data.waitTarget.targetLow, data.waitTarget.targetHigh).toFixed(4)),
+				targetHigh: Number(Math.max(data.waitTarget.targetLow, data.waitTarget.targetHigh).toFixed(4)),
+				reason: clipText(data.waitTarget.reason || "等待回调至目标区间后复评", 100),
+				expiresAt: new Date(snapshot.asOf + 4 * 3_600_000).toISOString(),
+			};
+		}
+	}
+
 	const finalMode: UsEquityPortfolioPlan["mode"] = validSelect
 		? "enter"
 		: validExits.length > 0
 			? "manage"
-			: "hold";
+			: validWaitTarget
+				? "wait"
+				: "hold";
 
 	return {
 		plan: {
 			mode: finalMode,
 			...(validSelect ? { select: validSelect } : {}),
+			...(validWaitTarget ? { waitTarget: validWaitTarget } : {}),
 			exits: validExits,
 			rationale: clipText(
 				data.rationale ||
@@ -1015,7 +1215,9 @@ export function adjudicateUsEquityPlan(
 						? `选择 ${validSelect.symbol} (${validSelect.side})`
 						: validExits.length
 							? `执行 ${validExits.length} 笔持仓退出/减仓`
-							: "本轮维持观望"),
+							: validWaitTarget
+								? `等待 ${validWaitTarget.symbol} 回调至 ${validWaitTarget.targetLow}-${validWaitTarget.targetHigh}`
+								: "本轮维持观望"),
 				160,
 			),
 			waitFor: clipText(data.waitFor || "继续跟踪美东时段动量与标指偏离。", 120),
@@ -1091,25 +1293,35 @@ export async function runUsEquityPortfolioCycle(options: {
 		return record;
 	}
 
-	try {
-		const prompt = buildUsEquityPortfolioPrompt(snapshot);
-		const completer = options.llmCompleter || completePortfolio;
-		const llmResp = await completer(prompt, Date.now() + 55_000);
-		model = llmResp.model || "unknown";
-		usage = (llmResp.usage as Record<string, unknown>) || null;
-		proposal = adjudicateUsEquityPlan(snapshot, llmResp.text);
-	} catch (error) {
-		logger.warn(`美股永续单次结构化决策调用 LLM 失败，回退确定性基线: ${String(error)}`);
+	// Mode 1: quant_only bypasses paid LLM and executes deterministic top quant signal directly
+	if (settings.decisionMode === "quant_only") {
+		model = "us_equity_quant_only";
 		proposal = {
-			plan: {
-				mode: "hold",
-				exits: [],
-				rationale: `LLM 调用异常 (${error instanceof Error ? error.message : String(error)})，安全回退观望。`,
-				waitFor: "等待下一轮调度重试。",
-			},
-			source: "baseline_fallback",
-			rejectedReasons: ["llm_call_failed"],
+			plan: baseline,
+			source: "quant_direct",
+			rejectedReasons: [],
 		};
+	} else {
+		try {
+			const prompt = buildUsEquityPortfolioPrompt(snapshot);
+			const completer = options.llmCompleter || completePortfolio;
+			const llmResp = await completer(prompt, Date.now() + 55_000);
+			model = llmResp.model || "unknown";
+			usage = (llmResp.usage as Record<string, unknown>) || null;
+			proposal = adjudicateUsEquityPlan(snapshot, llmResp.text);
+		} catch (error) {
+			logger.warn(`美股永续单次结构化决策调用 LLM 失败，回退确定性基线: ${String(error)}`);
+			proposal = {
+				plan: {
+					mode: "hold",
+					exits: [],
+					rationale: `LLM 调用异常 (${error instanceof Error ? error.message : String(error)})，安全回退观望。`,
+					waitFor: "等待下一轮调度重试。",
+				},
+				source: "baseline_fallback",
+				rejectedReasons: ["llm_call_failed"],
+			};
+		}
 	}
 
 	// Execute exits first
@@ -1163,7 +1375,12 @@ export async function runUsEquityPortfolioCycle(options: {
 						referencePrice: candidate.indexPrice ?? undefined,
 						referenceStale: false,
 					},
-					source: "us_equity_portfolio_planner",
+					source:
+						proposal.source === "quant_direct"
+							? `us_equity_quant:${proposal.plan.select.strategy || "rule"}`
+							: proposal.plan.select.strategy
+								? `us_equity_quant_ai:${proposal.plan.select.strategy}`
+								: "us_equity_portfolio_planner",
 					llmDecisionId: snapshot.cycleId,
 					idempotencyKey: `eq-open-${snapshot.cycleId}-${candidate.symbol}`,
 				},
@@ -1191,7 +1408,9 @@ export async function runUsEquityPortfolioCycle(options: {
 				? "failed"
 				: snapshot.blocks.length > 0
 					? "blocked"
-					: "hold";
+					: proposal.plan.mode === "wait"
+						? "wait"
+						: "hold";
 
 	const record: UsEquityPortfolioCycleRecord = {
 		id: snapshot.cycleId,
@@ -1211,4 +1430,86 @@ export async function runUsEquityPortfolioCycle(options: {
 	};
 	await saveUsEquityCycleRecord(record);
 	return record;
+}
+
+export interface UsEquityPerformanceSummary {
+	totalCycles: number;
+	executedCycles: number;
+	waitCycles: number;
+	holdCycles: number;
+	blockedCycles: number;
+	failedCycles: number;
+	abstentionRatePct: number;
+	closedTrades: number;
+	activeWaitTarget: UsEquityWaitTarget | null;
+	latestQuantSignals: Array<{
+		symbol: string;
+		sector: string;
+		side: TokenizedStockContractSide;
+		strategy: string | null;
+		score: number;
+		price: number;
+		stopLoss: number;
+		takeProfit: number;
+		budgetOk: boolean;
+		budgetReason: string | null;
+		reason: string;
+	}>;
+}
+
+export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerformanceSummary> {
+	const [cycles, state] = await Promise.all([
+		listTokenizedStockCycles(50).catch(() => []),
+		getTokenizedStockContractState({ tradesLimit: 200, refreshMarket: false }).catch(() => ({
+			positions: [],
+			trades: [],
+			generatedAt: new Date().toISOString(),
+		})),
+	]);
+	const counts = { executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
+	for (const c of cycles) {
+		if (c.status in counts) counts[c.status as keyof typeof counts] += 1;
+	}
+	const totalCycles = cycles.length;
+	const abstained = counts.hold + counts.wait + counts.blocked;
+	const abstentionRatePct = totalCycles > 0 ? Number(((abstained / totalCycles) * 100).toFixed(1)) : 0;
+	const closedTrades = state.trades.filter((t) => t.type === "close").length;
+
+	const latest = cycles[0];
+	const activeWaitTarget =
+		latest?.proposal?.plan?.waitTarget &&
+		(!latest.proposal.plan.waitTarget.expiresAt ||
+			Date.parse(latest.proposal.plan.waitTarget.expiresAt) > Date.now())
+			? latest.proposal.plan.waitTarget
+			: null;
+
+	const latestQuantSignals = (latest?.snapshot?.candidates || []).map((c) => ({
+		symbol: c.symbol,
+		sector: c.sector?.label || getUsEquitySector(c.symbol).label,
+		side: c.side,
+		strategy: c.quantSignal?.strategy || null,
+		score: c.quantSignal ? c.quantSignal.score : c.score,
+		price: c.price,
+		stopLoss: c.stopLoss,
+		takeProfit: c.takeProfit,
+		budgetOk: c.budget.ok,
+		budgetReason: c.budget.reason || null,
+		reason:
+			c.quantSignal?.reason ||
+			c.quantDiagnostics?.find((d) => !d.triggered)?.reason ||
+			"观望",
+	}));
+
+	return {
+		totalCycles,
+		executedCycles: counts.executed,
+		waitCycles: counts.wait,
+		holdCycles: counts.hold,
+		blockedCycles: counts.blocked,
+		failedCycles: counts.failed,
+		abstentionRatePct,
+		closedTrades,
+		activeWaitTarget,
+		latestQuantSignals,
+	};
 }

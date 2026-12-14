@@ -22,6 +22,7 @@ import { getLatestTokenizedStockContextSnapshot } from "./tokenizedStockContextS
 import {
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
+	getUsEquitySector,
 	isTokenizedStockLiveExecutionAllowed,
 	normalizeTokenizedStockContract,
 } from "./tokenizedStockContractConfig";
@@ -29,6 +30,7 @@ import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
+	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 
 type DbClient = ReturnType<typeof createClient>;
@@ -606,6 +608,29 @@ export async function evaluateTokenizedStockContractRisk(input: {
 	}
 	if (!sessionRisk.allowNewEntries) {
 		addReason(reasons, "session_closed", "当前时段不允许新开仓", "block");
+	}
+	if (session.session === "overnight" && !settings.allowOvernightEntries) {
+		addReason(reasons, "overnight_entries_disabled", "配置已关闭美东夜盘新开仓", "block");
+	}
+	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
+		addReason(reasons, "pre_weekend_guard", "周五尾盘/周末防跳空保护生效，禁止新开仓", "block");
+	}
+	const candidateSector = getUsEquitySector(normalized.symbol);
+	const sameSectorOpenContracts = new Set(
+		positions
+			.filter((position) => getUsEquitySector(position.symbol).id === candidateSector.id)
+			.map((position) => position.contract),
+	);
+	if (
+		!sameSectorOpenContracts.has(normalized.contract) &&
+		sameSectorOpenContracts.size >= settings.maxSectorPositions
+	) {
+		addReason(
+			reasons,
+			"sector_limit_exceeded",
+			`板块「${candidateSector.label}」持仓已达上限 ${settings.maxSectorPositions}`,
+			"block",
+		);
 	}
 	if (context?.overallBias === "no_new_position") {
 		addReason(reasons, "context_no_new_position", "标的上下文要求禁止新开仓", "block");
@@ -1302,7 +1327,14 @@ export async function getTokenizedStockContractState(
 export interface TokenizedStockProtectionAction {
 	positionId: string;
 	symbol: string;
-	action: "stop_reattached" | "stop_loss_closed" | "take_profit_closed" | "max_holding_closed" | "error";
+	action:
+		| "stop_reattached"
+		| "breakeven_moved"
+		| "weekend_closed"
+		| "stop_loss_closed"
+		| "take_profit_closed"
+		| "max_holding_closed"
+		| "error";
 	detail: string;
 }
 
@@ -1312,6 +1344,8 @@ export async function syncTokenizedStockPositionProtections(options: {
 } = {}): Promise<TokenizedStockProtectionAction[]> {
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
+	const settings = await getTokenizedStockContractSettings();
+	const session = classifyTokenizedStockSession(new Date(nowMs));
 	const positions = await getOpenPositions();
 	if (!positions.length) return [];
 	const actions: TokenizedStockProtectionAction[] = [];
@@ -1347,7 +1381,84 @@ export async function syncTokenizedStockPositionProtections(options: {
 				args: [markPrice, unrealizedPnl, new Date(nowMs).toISOString(), position.positionId, position.quantity],
 			});
 
-			// 1. Real mode: ensure Binance native protective stop is alive
+			// 0. Pre-weekend gap protection close
+			if (
+				settings.weekendGuardMode === "close_before_weekend" &&
+				isUsEquityPreWeekendWindow(session)
+			) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_pre_weekend_guard",
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "weekend_closed" : "error",
+					detail: res.success
+						? `周五尾盘防跳空保护触发，已平仓 @ ${markPrice}`
+						: `周五尾盘平仓失败: ${res.message}`,
+				});
+				continue;
+			}
+
+			// 1. Breakeven stop re-anchor when unrealized profit >= breakevenRMultiple * R
+			const initialStop = toOptionalPositive(position.metadata?.initialStopLoss ?? position.stopLoss);
+			const alreadyBreakeven = position.metadata?.breakevenMoved === true;
+			if (
+				!alreadyBreakeven &&
+				settings.breakevenRMultiple > 0 &&
+				initialStop &&
+				position.entryPrice > 0
+			) {
+				const initialRiskDist = Math.abs(position.entryPrice - initialStop);
+				const favorableMove = (markPrice - position.entryPrice) * dir;
+				if (initialRiskDist > 0 && favorableMove >= initialRiskDist * settings.breakevenRMultiple) {
+					const feeBuffer = position.entryPrice * 0.0012;
+					const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+					const tick = safeNumber(info?.priceTick ?? info?.tickSize ?? 0.01, 0.01);
+					const rawBeStop = position.side === "long" ? position.entryPrice + feeBuffer : position.entryPrice - feeBuffer;
+					const beStop = alignOrderPrice(rawBeStop, tick, position.side === "long" ? "up" : "down");
+					const validBe =
+						(position.side === "long" && beStop < markPrice && beStop > (position.stopLoss || 0)) ||
+						(position.side === "short" && beStop > markPrice && beStop < (position.stopLoss || Infinity));
+					if (validBe) {
+						const prevOrderId = position.nativeStopOrderId;
+						position.stopLoss = beStop;
+						const nextMeta = {
+							...(position.metadata || {}),
+							initialStopLoss: initialStop,
+							stopLoss: beStop,
+							breakevenMoved: true,
+							breakevenMovedAt: new Date(nowMs).toISOString(),
+						};
+						position.metadata = nextMeta;
+						if (executionMode !== "dry_run" && typeof client.placeProtectiveStop === "function") {
+							if (prevOrderId && typeof client.cancelProtectiveStop === "function") {
+								await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
+							}
+							await attachVerifiedNativeStop(client, position, info);
+						} else {
+							await dbClient.execute({
+								sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, metadata_json=?, updated_at=? WHERE position_id=?",
+								args: [beStop, encodeJson(nextMeta), new Date(nowMs).toISOString(), position.positionId],
+							});
+						}
+						actions.push({
+							positionId: position.positionId,
+							symbol: position.symbol,
+							action: "breakeven_moved",
+							detail: `浮盈达到 ${settings.breakevenRMultiple}R，止损已上移至保本价 ${beStop}`,
+						});
+					}
+				}
+			}
+
+			// 2. Real mode: ensure Binance native protective stop is alive
 			if (executionMode !== "dry_run" && position.stopLoss && typeof client.placeProtectiveStop === "function") {
 				let stopAlive = false;
 				if (position.nativeStopOrderId && typeof client.getProtectiveStop === "function") {

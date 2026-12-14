@@ -146,3 +146,22 @@ export function getSessionRiskProfile(
 		llmIntervalMinutes: 360,
 	};
 }
+
+/**
+ * 判断是否处于美股周五尾盘防跳空窗口（周五美东 15:40 之后）或周末休市。
+ */
+export function isUsEquityPreWeekendWindow(info: TokenizedStockSessionInfo): boolean {
+	if (info.session === "closed") return true;
+	if (info.dayOfWeek === 5 && info.minutesOfDay >= 15 * 60 + 40) return true;
+	return false;
+}
+
+/**
+ * 判断是否处于美东常规盘开盘前 5 分钟（09:30-09:35）或收盘前 10 分钟（15:50-16:00）剧烈抖动期。
+ */
+export function isUsEquityOpenCloseNoiseWindow(info: TokenizedStockSessionInfo): boolean {
+	if (info.session !== "regular") return false;
+	const openNoise = info.minutesOfDay >= 9 * 60 + 30 && info.minutesOfDay < 9 * 60 + 35;
+	const closeNoise = info.minutesOfDay >= 15 * 60 + 50 && info.minutesOfDay < 16 * 60;
+	return openNoise || closeNoise;
+}
