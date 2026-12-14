@@ -82,7 +82,6 @@ npm run db:cleanup:process -- --execute
 ```powershell
 node --import tsx tests/system/dataRetention.test.ts
 node --import tsx tests/system/dataRetentionScheduler.test.ts
-node --import tsx tests/system/dataRetentionCli.test.ts
 ```
 
-测试覆盖真实基础 schema 的索引准备、时间边界、SQL/ISO 日期、配置、已完成和未知评估状态、交易关联保护、无索引跳过、只读预览、分批上限、受保护积压的游标推进、旧字段失败保护，以及调度重叠和停止取消。CLI 测试使用独立临时文件库。测试不访问现有数据库或交易所。
+测试覆盖真实基础 schema 的索引准备、时间边界、SQL/ISO 日期、配置、已完成和未知评估状态、交易关联保护、无索引跳过、只读预览、分批上限、受保护积压的游标推进、旧字段失败保护，以及调度重叠和停止取消。测试不访问现有数据库或交易所。

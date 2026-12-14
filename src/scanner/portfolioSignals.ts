@@ -25,7 +25,7 @@ export const bridgeEvidence = z.strictObject({
     readOnly: z.boolean(),
 });
 export type BridgeEvidence = z.infer<typeof bridgeEvidence>;
-export type PortfolioSink = (event: BridgeEvidence) => Promise<DispatchOutcome>;
+export type PortfolioSink = ((event: BridgeEvidence) => Promise<DispatchOutcome>) & { controlledA?: boolean };
 
 // closedAt is the earliest observation in this batch. Never renew an older signal's TTL.
 export const signalBatch = z.strictObject({

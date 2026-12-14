@@ -23,12 +23,11 @@
 ## 验证
 
 ```bash
-npx tsx tests/system/databaseContention.test.ts
 npm run typecheck
 npm run build
 ```
 
-新测试使用临时文件数据库和多个独立连接，覆盖写锁、BEGIN 竞争、提交遇到读锁、提交超时回滚、同一客户端并发、约束错误回滚及恢复后跨连接可见性。测试子进程退出后再清理文件，避免 Windows 下原生句柄影响清理。
+历史专项测试（当前仓库未附带）使用临时文件数据库和多个独立连接，覆盖写锁、BEGIN 竞争、提交遇到读锁、提交超时回滚、同一客户端并发、约束错误回滚及恢复后跨连接可见性。测试子进程退出后再清理文件，避免 Windows 下原生句柄影响清理。
 
 二次审查补充：通过故障注入复现了旧版整批重试在“提交成功、清理报 BUSY”时重复执行更新的问题。现已去掉整批重试，增加提交后清理失败、回滚清理失败、自动提交遇读锁以及更强账户熔断保留的回归用例。
 
@@ -53,8 +52,6 @@ npm run build
 ```bash
 node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/databaseWalConcurrency.test.ts
 node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/databaseStartupPreflight.test.ts
-node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/databaseContention.test.ts
-node --import ./tests/system/helpers/safetyPreload.mjs --import tsx tests/system/nativeProtectionContention.test.ts
 npm run test:safety:core
 ```
 
@@ -72,4 +69,4 @@ npm run test:safety:core
 
 ## 2026-10-20：Windows 原生释放崩溃修复
 
-上述未解决的本机原生异常已定位到 Rust LibSQL 对同一 SQLite 句柄重复关闭。现通过锁定 Windows x64 原生包回移关闭后清空指针的修复；没有调整本页的写队列、重试预算、WAL、事务或熔断逻辑。旧版纯驱动回归失败、单行修复版通过，完整 core 与原有两项争用测试也通过。现场地址映射、包来源、全部回归和发布依赖要求见 [专项验证记录](WINDOWS_LIBSQL_NATIVE_CRASH_20261020_ZH.md)。这不改变 Linux 线上锁问题仍需部署后验证的边界。
+上述未解决的本机原生异常已定位到 Rust LibSQL 对同一 SQLite 句柄重复关闭。现通过锁定 Windows x64 原生包回移关闭后清空指针的修复；没有调整本页的写队列、重试预算、WAL、事务或熔断逻辑。旧版纯驱动回归失败、单行修复版通过，完整 core 与原有两项争用测试也通过。现场地址映射、包来源、全部回归和发布依赖要求见 《专项验证记录》（历史附件未随仓库发布）。这不改变 Linux 线上锁问题仍需部署后验证的边界。

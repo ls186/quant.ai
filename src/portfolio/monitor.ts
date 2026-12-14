@@ -31,7 +31,7 @@ export async function portfolioMonitor(db: Client) {
 		const filled = !!r.uid && Number(r.quantity)>0;
 		return {
 			id:r.id, at:r.as_of, mode:r.mode, model:r.model, latency:r.latency,
-			source:r.signals?"scanner":/^\d+$/.test(String(r.cycle))?"periodic":"review",
+			source:r.signals?"scanner":String(r.cycle).startsWith("recheck-")?"recheck":/^\d+$/.test(String(r.cycle))?"periodic":"review",
 			triggers:JSON.parse(String(r.signals??"[]")).map((s:{symbol:string})=>s.symbol),
 			symbol:quote?.symbol??null,side:quote?.side??null,
 			choice:quote?"select":r.choice==="cash"?"cash":r.choice==="keep"?"keep":null,

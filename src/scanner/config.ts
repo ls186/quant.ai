@@ -287,6 +287,7 @@ export function normalizeScalpQuantExecutionMode(
 export interface ScannerRuntimeConfig extends DiscoveryConfig {
 	minSignalGrade: Grade; // 中文注释：最小信号准入等级
 	bridgeMinGrade: Grade; // 中文注释：信号进入执行桥的最小等级，直接开仓与LLM共用入口
+	portfolioControlledA?: boolean;
 	llmTriggerMinGrade: Grade; // 中文注释：触发LLM的最小信号等级
 	llmTriggerMaxPerMinute: number; // 中文注释：每分钟触发LLM的最大次数
 	llmReviewHighValueOnly: boolean; // 中文注释：是否只把高价值候选交给 LLM 审查
@@ -502,8 +503,10 @@ export async function loadScannerConfig(frozenRuntimeRows?: readonly Record<stri
 
 		const env = process.env;
 
+		const policy = parseJsonObject<{policy?: {controlledA?: boolean}}>(kv["runtime:AI_PORTFOLIO"], {}).policy;
 		const cfg: ScannerRuntimeConfig = {
 			...loadDiscoveryConfig(kv, env),
+			portfolioControlledA: policy?.controlledA === true,
 			minSignalGrade: (kv[KEYS.MIN_GRADE] ||
 				env.SCANNER_MIN_GRADE ||
 				SCANNER_CORE_DEFAULTS.minSignalGrade) as Grade,

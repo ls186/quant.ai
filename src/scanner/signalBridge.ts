@@ -1,4 +1,4 @@
-import { reviewEligible, applyForwardGradePolicy, isForwardPassForReview, isGradeBReviewRoute, canEnterPositionCycleLlmReview, asRecord, gradeOrder, gradeMeets, getForwardExecutionPolicy, getForwardBlockReason, passesLlmHighValueGate } from "./reviewGate";
+import { controlledAReview, reviewEligible, applyForwardGradePolicy, isForwardPassForReview, isGradeBReviewRoute, canEnterPositionCycleLlmReview, asRecord, gradeOrder, gradeMeets, getForwardExecutionPolicy, getForwardBlockReason, passesLlmHighValueGate } from "./reviewGate";
 import {scannerEvidence, skipped, type PortfolioSink} from "./portfolioSignals";
 import {captureNewsShadowEvidence, recordRuntimeNewsShadowAssessment} from "../services/newsInsightService";
 import {withExecutionSnapshot} from "../services/executionSnapshotCapture";
@@ -4686,7 +4686,8 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 			bridgeSignal,
 			positionCycleTargetProfile,
 		);
-		const canEnterMainLlmReview = canEnterLlmReview(
+		const canEnterMainLlmReview = (portfolio?.controlledA === true &&
+			controlledAReview(grade, effectiveGrade, cfg, bridgeSignal)) || canEnterLlmReview(
 			grade,
 			effectiveGrade,
 			cfg,

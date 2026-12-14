@@ -17,7 +17,7 @@ Binance 签名 GET 的暂时网络错误（含请求超时）最多重试一次�
 
 处理底层故障后，通过仪表盘的恢复入口核验交易所持仓、普通挂单、条件挂单和本地持仓全部为空，再确认恢复。解除后自动交易可能重新开仓。不要直接删除熔断记录，也不要通过放宽风控阈值恢复。
 
-离线回归：`npx tsx tests/system/nativeProtectionFailure.test.ts`、`npm run test:trading-safety`。
+离线回归：`npm run test:trading-safety`。
 
 当前维护流程逐合约隔离故障：一份合约失败会立即暂停新增风险，同时继续维护其他合约。撤单后必须查询并确认终态才清理追踪；未知提交仍按客户端标识恢复，禁止重复提交。首故障诊断与完整的逐仓巡检证据并存，诊断保存失败不会解除账户暂停。
 
@@ -27,7 +27,7 @@ Binance 签名 GET 的暂时网络错误（含请求超时）最多重试一次�
 
 初始化现使用显式写事务批次，在开始事务时异步等待锁，并原子创建表、索引及不可篡改触发器。沿用 `DATABASE_BUSY_RETRY_MS`（默认 1500ms），不重放业务操作或交易所写请求；超过期限仍失败并保留熔断。初始化故障单独标记为 `journal_initialization`。此修复不自动解除已经发生的熔断，也不证明所有长期锁占用均已消除。
 
-离线回归：`npx tsx tests/system/nativeProtectionContention.test.ts`，在独立临时数据库的真实连接间验证短锁恢复、无误熔断、完整触发器、持续锁超时及失败后重试。
+保护单恢复与隔离的回归用例见 [恢复测试](../tests/system/nativeProtectionRecovery.test.ts)和[隔离测试](../tests/system/nativeProtectionIsolation.test.ts)。
 
 ## 日志完整性与重复监听器
 
@@ -35,6 +35,6 @@ Binance 签名 GET 的暂时网络错误（含请求超时）最多重试一次�
 
 日志适配器同时兼容 `(message, error/context)` 与现有 Pino 风格的 `(error/context, message)`；单独传入 Error 也保存原因和堆栈。此前风控协调器采用后一种顺序，终端可能只有“原生止损维护失败”的说明。此修复不修改故障分类、账户暂停或解除条件。
 
-`npx tsx tests/system/loggerLifecycle.test.ts` 在测试和生产环境分别验证 80 个模块日志、级别隔离、格式隔离、环境覆盖、模块/子日志字段、两种错误顺序、脱敏，以及自然退出和显式退出时的刷写。
+日志排查时应检查级别、脱敏和进程退出时的刷写情况。
 
-编译服务使用本地 OKX 503 夹具重现空仓查询故障，确认终端保留 `NativeProtectionError`、`get_positions`、HTTP/交易所错误码和堆栈，启动与重启均无监听器超限警告。浏览器、恢复核验、审计与零订单检查通过，服务已停止。见[联调证据](validation/logger-lifecycle-20260920.json)。本次未把历史 Windows 原生访问异常归因于日志线程，也未宣称已经解决全部进程稳定性问题。
+编译服务使用本地 OKX 503 夹具重现空仓查询故障，确认终端保留 `NativeProtectionError`、`get_positions`、HTTP/交易所错误码和堆栈，启动与重启均无监听器超限警告。浏览器、恢复核验、审计与零订单检查通过，服务已停止。见《联调证据》（历史附件未随仓库发布）。本次未把历史 Windows 原生访问异常归因于日志线程，也未宣称已经解决全部进程稳定性问题。

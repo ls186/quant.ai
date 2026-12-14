@@ -58,7 +58,7 @@
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
 	function lock() {
-		for (const item of [...Object.values(fields), el("mode"), el("save"), el("resting")])
+		for (const item of [...Object.values(fields), el("mode"), el("save"), el("resting"), el("controlledA"), el("waitRecheck")])
 			item.disabled = busy || !epoch || readonly();
 		el("trigger").disabled = busy || !epoch || readonly() || el("mode").value === "legacy";
 		el("mode").querySelector('[value="execute"]').disabled =
@@ -66,9 +66,11 @@
 		el("load").disabled = el("reload").disabled = busy;
 	}
 	const text = key => window.QuantI18n.t(key);
-	const sourceLabels = { periodic:"周期评估", scanner:"扫描触发", review:"持仓复核" };
+	const sourceLabels = { periodic:"周期评估", scanner:"扫描触发", review:"持仓复核", recheck:"等待重评" };
 	const codes = {
 		...statusLabels, ...sourceLabels,
+		review_only:"仅复核，禁止新开仓", event_risk:"市场事件限制", group:"相关组预算不足",
+		group_data_missing:"相关性样本不足，保守合组", wait_scope:"超出重评范围",
 		resting:"挂单中", cancelled:"已撤单", partially_filled:"部分成交", filled:"已成交", failed:"失败",
 		portfolio_unbound_evidence:"快照或证据编号不匹配，计划未通过校验",
 		portfolio_invalid_plan:"模型返回的计划格式无效", portfolio_provider_failed:"模型请求失败",
@@ -95,6 +97,35 @@
 		n.textContent = value;
 		n.setAttribute("translate","no");
 		return n;
+	}
+	let lastAdmission;
+	function renderAdmission(data) {
+		lastAdmission = data;
+		const box = el("admission");
+		box.replaceChildren();
+		if (!data) {
+			box.append(part("span","",text("放行统计暂不可用")));
+			return;
+		}
+		function stages(title,values,fields) {
+			const row = node("div");
+			row.className = "ph-stages";
+			if (title) row.append(part("strong","",title));
+			for (const [key,name] of Object.entries(fields)) {
+				const cell = part("span","",text(name));
+				cell.append(part("b","",num(values[key],0)));
+				row.append(cell);
+			}
+			box.append(row);
+		}
+		box.append(part("h4","",text("近 24 小时 · 扫描事件（全策略）")));
+		if (data.gates) stages(null,data.gates,{hits:"结构命中",emitted:"信号发出",gradeRejected:"等级拦截"});
+		else box.append(part("span","",text("放行统计暂不可用")));
+		box.append(part("h4","",text("组合执行 · 按开仓评估轮次统计")));
+		for (const row of data.rows) stages(label(row.source),row,{
+			cycles:"评估轮次",calls:"模型调用",selected:"选择开仓",intents:"下单意图",receipts:"订单回执",fills:"确认成交"
+		});
+		if (!data.rows.length) box.append(part("span","",text("暂无组合执行轮次")));
 	}
 	function describe(c) {
 		const plan = c.plan;
@@ -151,9 +182,11 @@
 			return [[x.quote.symbol,label(x.quote.side)].join(" "),[
 				choice?label(choice.action):text("未裁决"),choice?.reasonCode && label(choice.reasonCode),
 				choice?.action==="select" && (choice.execution==="gtx"?"GTX "+num(x.makerPrice):"IOC "+num(x.quote.entry)),
+				x.correlationMissing && label("group_data_missing"),
 				budget?.ok ? text("风险预算")+" "+num(budget.risk)+" USDT" : budget?.reason && label(budget.reason),
 			].filter(Boolean).join(" · ")];
 		}));
+		section("候选排除原因",(c.excluded||[]).filter(x=>Object.hasOwn(codes,x.reason)).map(x=>[x.symbol,label(x.reason)]));
 		section("持仓与保护",(c.holdings||[]).map(p=>[
 			[p.symbol,label(p.side),label(p.owner)].join(" · "),
 			[p.manageable?label(plan?.reviews?.find(r=>r.positionUid===p.uid)?.action):text("只读"),
@@ -227,6 +260,8 @@
 		const policy = {
 			mode: el("mode").value,
 			trigger: el("trigger").value,
+			controlledA: el("controlledA").value === "true",
+			waitRecheck: el("waitRecheck").value === "true",
 			resting: el("resting").value === "true",
 			...Object.fromEntries(
 				Object.entries(fields).map(([k, f]) => [k, f.valueAsNumber]),
@@ -254,6 +289,8 @@
 					field.value = data.policy[key];
 				el("mode").value = data.policy.mode;
 				el("trigger").value = data.policy.trigger || "periodic";
+				el("controlledA").value = String(data.policy.controlledA === true);
+				el("waitRecheck").value = String(data.policy.waitRecheck === true);
 				el("resting").value = String(data.policy.resting === true);
 				executionAvailable = data.executionAvailable ?? executionAvailable;
 				executionNetwork = data.executionNetwork || executionNetwork;
@@ -270,6 +307,7 @@
 				window.refreshOperationMode?.();
 				window.monitor?.loadOpsSafetyStatus?.();
 			}
+			if (data.admission !== undefined) renderAdmission(data.admission);
 			if (data.cycles) render(data.cycles,cycleId);
 			if (data.policy) {
 				const trigger = {hybrid:"混合驱动",event:"仅扫描事件",periodic:"仅周期"};
@@ -314,6 +352,7 @@
 	});
 	window.addEventListener("quant:config-readonly-change", lock);
 	document.addEventListener("quant:locale", () => {
+		if (lastAdmission !== undefined) renderAdmission(lastAdmission);
 		if (lastCycles) render(lastCycles);
 	});
 	lock();

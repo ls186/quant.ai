@@ -6,6 +6,7 @@ import {quantEnvironment} from '../quant/environment';
 import {configuration,saveConfiguration,history} from '../portfolio/store';
 import {portfolioPolicy} from '../portfolio/policy';
 import {executionAvailable,requiredPortfolioExecutionPhrase} from '../portfolio/reservation';
+import {admissionStats} from "../portfolio/admissionStats";
 import {portfolioMonitor} from '../portfolio/monitor';
 export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|undefined,db:Client, readMonitor = portfolioMonitor, reader = db){
   const app=new Hono();app.use('*',async(c,next)=>{const denied=authorize(c);if(denied)return denied;await next();});
@@ -27,7 +28,8 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       if(id!==undefined&&!/^[a-f0-9]{64}$/.test(id))return c.json({success:false,code:'invalid_cycle_id'},400);
       const env=quantEnvironment();
       const cycles=await history(reader,env.id,20,id);
-      return c.json({success:true,...config,cycles,...await switches(),executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled,executionNetwork:env.network,executionPhrase:requiredPortfolioExecutionPhrase()});
+      const admission=id ? undefined : await admissionStats(reader,env.id).catch(()=>null);
+      return c.json({success:true,...config,cycles,admission,...await switches(),executionAvailable:executionAvailable()&&(await loadDispatchConfig(reader)).enabled,executionNetwork:env.network,executionPhrase:requiredPortfolioExecutionPhrase()});
     }catch{return c.json({success:false,code:"portfolio_read_error"},500);}
   });
   app.put('/portfolio',async c=>{
@@ -37,6 +39,8 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       const current=await configuration(db);
       next.trigger ??= current.policy.trigger ?? "periodic";
       next.resting ??= current.policy.resting ?? false;
+      next.controlledA ??= current.policy.controlledA ?? false;
+      next.waitRecheck ??= current.policy.waitRecheck ?? false;
       const dispatchEnabled=(await loadDispatchConfig(db)).enabled;
       if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !dispatchEnabled)
         return c.json({success:false,code:"portfolio_dispatch_required"},400);

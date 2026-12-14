@@ -155,6 +155,7 @@ export async function runPortfolio(
 		epoch: string;
 		cycle: string;
 		review?: string;
+		recheckOf?: string;
 		focusSymbols?: string[];
 		signalBatch?: SignalBatch;
 		reviewSignals?: import("../scanner/portfolioSignals").BridgeEvidence[];
@@ -207,6 +208,16 @@ export async function runPortfolio(
 	const { getLatestLiveAccountRisk } = await import(
 		"../scheduler/riskCoordinator"
 	);
+	let recheck: import("./review").WaitWindow | undefined;
+	if (options.recheckOf || options.cycle.startsWith("recheck-")) {
+		const ctx = dispatchContext.getStore();
+		const cfg = await (await import("../services/decisionDispatch")).loadDispatchConfig(db);
+		if (!policy.waitRecheck || !cfg.enabled || batch || readOnly || options.reviewSignals || !options.recheckOf ||
+			options.cycle !== "recheck-"+options.recheckOf || !ctx?.valid ||
+			ctx.job.sources.length !== 1 || ctx.job.sources[0] !== "periodic" || ctx.job.symbol !== "ALL" ||
+			ctx.job.options.recheckOf !== options.recheckOf) throw Error("invalid_wait");
+		recheck = await (await import("./review")).resolveRecheck(db,environment,epoch,options.recheckOf,Date.now(),cfg.minIntervalMinutes);
+	}
 	const allowed = readOnly ? (options.focusSymbols ?? []) : await getPortfolioSymbols();
 	if (batch?.signals.some(item=>!allowed.includes(item.symbol))) throw Error("portfolio_scope");
 	const reviewCanExecute = readOnly && policy.mode === "execute" && Boolean(dispatchContext.getStore());
@@ -222,12 +233,14 @@ export async function runPortfolio(
 		allowed,
 		signalBatch: batch,
 		reviewSignals: readOnly ? options.reviewSignals : undefined,
+		reviewOnly: readOnly,
+		recheck,
 		risk: getLatestLiveAccountRisk,
 		marketGate: true,
 		eventRisk: async () => {
 			const r = await evaluateCurrentEventRisk("open", { client: db });
 			return {
-				blocked: readOnly || r?.action === "block",
+				blocked: r?.action === "block",
 				reasons: [
 					...(r?.reasons ?? []),
 					...(readOnly ? ["review_only", options.review!] : []),
@@ -235,6 +248,8 @@ export async function runPortfolio(
 			};
 		},
 	});
+	if (recheck && (s.blocks.length || !s.candidates.some(c => c.budget.ok)))
+		return {started:false,completed:false,reasonCode:"wait_invalidated",message:"等待条件失效，已跳过复评"};
 	return evaluatePortfolio(db, s, {
 		assertCurrent,
 		now: Date.now,

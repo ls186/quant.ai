@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-labapply1">
+<html lang="zh-CN" data-asset-version="20261214-admission1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261214-replay1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261214-admission1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-ui2">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-mobile1">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261214-admission1">
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
@@ -1955,6 +1955,7 @@
                         <div class="audit-workspace-head ql-header">
                             <div class="ql-title-wrap"><h2 class="ql-title" data-i18n>组合计划与执行记录</h2><span id="portfolio-drive"></span></div>
                             <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
+                        <div class="ph-admission" id="portfolio-admission"></div>
                         <div class="ph-tools">
                             <span id="portfolio-counts"></span>
                             <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
@@ -1964,6 +1965,7 @@
                                 <option value="pending" data-i18n>挂单中</option>
                                 <option value="scanner" data-i18n>扫描触发</option>
                                 <option value="periodic" data-i18n>周期评估</option>
+                                <option value="recheck" data-i18n>等待重评</option>
                                 <option value="review" data-i18n>评估与复核</option>
                             </select>
                         </div>
@@ -2361,6 +2363,20 @@
                                                 <option value="event" data-i18n>仅扫描事件</option>
                                                 <option value="hybrid" data-i18n>混合驱动</option>
                                             </select>
+                                        </label>
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>受控 A 级复核</span></span>
+                                            <select id="portfolio-controlledA" class="cyber-input" disabled>
+                                                <option value="false" data-i18n>已关闭</option>
+                                                <option value="true" data-i18n>已开启</option>
+                                            </select>
+                                            <small data-i18n>仅限原始与有效等级均为 A、评分至少 86 且通过前瞻检查的信号。</small>
+                                        </label>
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>等待条件满足后重评</span></span>
+                                            <select id="portfolio-waitRecheck" class="cyber-input" disabled>
+                                                <option value="false" data-i18n>已关闭</option>
+                                                <option value="true" data-i18n>已开启</option>
+                                            </select>
+                                            <small data-i18n>周期计划指定等待条件后，价格改善可触发一次新评估，允许重新决策开仓。</small>
                                         </label>
                                         <label class="cfg-item"><span class="stat-label"><span data-i18n>组合决策路径</span></span>
                                             <select id="portfolio-mode" class="cyber-input" disabled>
@@ -4533,7 +4549,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261214-labapply1"></script>
+    <script src="/locales/en-US.js?v=20261214-admission1"></script>
     <script src="/locales/modules-en-US.js?v=20261214-mobile1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -4932,11 +4948,11 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261214-gtx1"></script>
-    <script src="/js/portfolio-monitor.js?v=20261214-gtx1"></script>
+    <script src="/js/portfolio.js?v=20261214-admission1"></script>
+    <script src="/js/portfolio-monitor.js?v=20261214-admission1"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261214-replay1"></script>
+    <script src="/js/main.js?v=20261214-admission1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>

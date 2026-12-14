@@ -62,7 +62,7 @@ try {
             const cycles=id ? [{id,asOf:Date.now(),mode:'execute',status:'reviewed',
                 account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
                 holdings:[],blocks:[],plan:{preferred:'cash'},candidates:[],actions:[]}] : [];
-            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2},executionAvailable:false,cycles}});
+            return route.fulfill({json:{success:true,epoch:'fixture',policy:{mode:'shadow',riskPercent:0.2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:false,cycles}});
         }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
         if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
@@ -256,6 +256,12 @@ try {
     await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='shadow');
     assert.equal(await page.inputValue('#portfolio-riskPercent'),'0.2');
     assert.equal(await page.inputValue('#portfolio-trigger'),'periodic');
+    for (const name of ['controlledA','waitRecheck']) {
+        assert.equal(await page.inputValue('#portfolio-'+name),'true');
+        assert(await page.locator('#portfolio-'+name).isDisabled());
+    }
+    assert.match(await text('#portfolio-admission'), /Wait recheck/);
+    assert.equal(await text('#portfolio-admission .ph-stages:last-child b:last-of-type >> nth=5'),'0');
     assert(await page.locator('#portfolio-trigger').isDisabled());
     assert.equal(await page.locator('#portfolio-trigger option').count(),3);
     assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);

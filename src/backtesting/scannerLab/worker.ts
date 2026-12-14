@@ -7,7 +7,7 @@ import {
 	passesLlmHighValueGate,
 	gradeMeets,
 	applyForwardGradePolicy,
-	reviewEligible,
+	controlledAReview, reviewEligible,
 	isGradeBReviewRoute,
 } from "../../scanner/reviewGate";
 import { replay } from "./adapters";
@@ -186,7 +186,8 @@ async function main(input: any) {
 			};
 			const { effectiveGrade } = applyForwardGradePolicy(signal.grade, bridge);
 			const profile = metadata.positionCycleTargetProfile ?? null;
-			if (!reviewEligible(signal.grade, effectiveGrade, cfg, bridge, profile)) {
+			if (!reviewEligible(signal.grade, effectiveGrade, cfg, bridge, profile) &&
+				!(cfg.portfolioControlledA && controlledAReview(signal.grade, effectiveGrade, cfg, bridge))) {
 				out.reason = "review_grade";
 				continue;
 			}

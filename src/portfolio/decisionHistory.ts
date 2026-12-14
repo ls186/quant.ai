@@ -70,7 +70,7 @@ function project(legacy:string, restrict:string) {
 				json_extract(c.snapshot,'$.account.equity'),json_extract(c.snapshot,'$.account.held'),
 				json_object('id',c.id,'mode',c.mode,'model',c.model,'status',c.status,'reason',c.reason,
 					'source',CASE WHEN json_type(c.snapshot,'$.signalBatch')='object' THEN 'scanner'
-						WHEN c.cycle NOT GLOB '*[^0-9]*' THEN 'periodic' ELSE 'review' END,
+						WHEN c.cycle LIKE 'recheck-%' THEN 'recheck' WHEN c.cycle NOT GLOB '*[^0-9]*' THEN 'periodic' ELSE 'review' END,
 					'fee',json_extract(a.receipt,'$.fee'),
 					'triggerSymbols',(SELECT group_concat(json_extract(value,'$.symbol'), ' / ') FROM json_each(c.snapshot,'$.signalBatch.signals')),
 					'choice',json_extract(c.proposal,'$.preferred'),'symbol',json_extract(q.value,'$.quote.symbol'),

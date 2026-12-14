@@ -68,8 +68,8 @@
 - Optional read-only AI diagnosis, saved backtest history, and diff-preview parameter application with robustness guards.
 
 ### 4. Multi-Layer Risk & Capital Governance
-- **Exchange-Native Hard Stop-Loss Maintenance**: Atomically verifies, creates, and tightens exchange-hosted `STOP_MARKET` orders for all active positions—keeping funds protected even during restarts or network outages;
-- **Unified Position Monitor Ownership Matrix**: Single source of truth isolating exit permissions across `midterm_4h`, `quant_15m_pure`, and `AI / scanner` positions to eliminate cross-monitor interference;
+- **Exchange-native stops** can be verified, recreated and adjusted. Check the order receipt and protection status separately.
+- **Position ownership** determines which strategy may manage a position. Account limits apply across 4H, 15m, portfolio AI, legacy AI and standalone scanner trading.
 - **Unified Risk Sizing & Audit Trail**: Caps every entry by live equity risk percentage and strategy risk budgets with full downsizing step records;
 - **One-Click Capital Scaling**: Reads live equity after deposits/withdrawals, previews proportional updates for 15m budgets and account circuit breakers, and applies safely with anti-false-halt guards;
 - **Account & Macro Guardrails**: Account equity floor stop, cumulative max loss cap, 3-tier drawdown protection (warn / block new / force close), consecutive-loss circuit breaker, macro economic calendar risk windows (FOMC / CPI / NFP / PCE), and per-symbol execution locks.
@@ -140,37 +140,31 @@ Rule replay needs no model. Optional AI diagnosis and proposals require the shar
 
 ## System Architecture
 
+The primary mode selects standalone scanner trading or the AI loop. Hybrid mode sends scheduled and event requests to the same portfolio scheduler. Position reviews cannot open new positions. Optional controlled grade A review and periodic wait rechecks have separate switches. Rechecks require fresh market data and budget approval. The two quant engines run independently within shared account limits.
+
 ```mermaid
-flowchart TB
-    subgraph Engines["Strategy & Decision Layer"]
-        Q15["15m Multi-Strategy Quant Engine<br/>(Range Reversion / GTX / Pure Exit)"]
-        Q4H["4H Mid-Term Trend Engine<br/>(EMA20 GTX / +2R TP1 BE / 4R)"]
-        AI["AI Trading Loop (Optional)<br/>(OpenAI-Compatible LLMs)"]
-        SCAN["Market Signal Scanner (Optional)<br/>(Weighted Discovery / Filter Pipeline)"]
-        STOCK["Tokenized Equities Module (Optional)"]
-    end
-
-    subgraph Risk["Risk & Monitor Orchestration (RiskCoordinator)"]
-        OWN["Unified Position Monitor Ownership Matrix"]
-        SIZE["Unified Entry Sizing & Capital Scaling"]
-        SL["Stop-Loss / 4H TP1 Breakeven / Time-Exit"]
-        NP["Exchange-Native Hard Stop Sync<br/>(NativeProtection)"]
-        GUARD["Drawdown / Consecutive-Loss / Macro Calendar Guards"]
-    end
-
-    subgraph Infra["Execution & Persistence Layer"]
-        EX["Multi-Exchange Adapters<br/>(Binance USDT-M / OKX / Gate.io<br/>Batched WS Framing + REST Fallback)"]
-        DB["LibSQL (SQLite)<br/>Positions / Trades / Signals / Audits / Backtests"]
-        WEB["Hono Web Server & HUD Dashboard<br/>(Default Port 3100)"]
-    end
-
-    SCAN -.->|Scanner events| AI
-    Q15 & Q4H & AI & SCAN & STOCK --> SIZE --> EX
-    EX --> OWN --> SL --> NP --> EX
-    GUARD --> EX
-    SL & SIZE & AI & SCAN --> DB
-    DB <--> WEB
+flowchart TD
+    S["Shared scanner"] --> F["Filters, grades and deduplication"] --> B["Signal bridge and review gates"]
+    B --> M["Standalone scanner trading"]
+    B --> E["Eligible events"]
+    E --> D["Shared scheduler and quotas"]
+    P["Scheduled review"] --> D
+    W["Periodic wait condition met"] --> D
+    R["Position review without entry"] --> D
+    D --> A["Portfolio plan and budget"]
+    D --> L["Legacy AI loop"]
+    A --> H["Shadow record"]
+    A --> V["Execution checks"]
+    M --> G["Account limits and ownership"]
+    L --> G
+    V --> G
+    Q["Independent 15m and 4H engines"] --> G
+    G --> X["Exchange orders and protection"]
+    X --> U["Audit records and dashboard"]
+    H --> U
 ```
+
+Portfolio execution currently supports Binance only, with separate confirmations for testnet and live trading. Scanner replay runs separately. Only a confirmed application changes system settings.
 
 ---
 
@@ -314,6 +308,7 @@ quant-ai-oss/
 │   ├── backtesting/      # Intelligent Backtest · AI Quant Lab engine
 │   ├── config/           # Risk parameters, advanced settings schema & defaults
 │   ├── database/         # LibSQL schema, migrations & data retention
+│   ├── portfolio/        # Portfolio plans, budgets and receipts
 │   ├── quant/            # 15m quant engine, ownership matrix, sizing & exits
 │   ├── scanner/          # Market scanner, weighted discovery & filter pipeline
 │   ├── scheduler/        # Trading loop, risk coordinator & position monitors

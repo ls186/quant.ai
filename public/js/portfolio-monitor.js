@@ -93,7 +93,7 @@
                         const source = document.createElement('div');
                         source.className='pm-source';
                         source.textContent = r.source==='scanner' ? t('扫描触发')+' · '+r.triggers.join(' / ')
-                            : t(r.source==='periodic'?'周期触发':'持仓复核');
+                            : t(r.source==='periodic'?'周期触发':r.source==='recheck'?'等待重评':'持仓复核');
                         td.append(source);
                     }
                 }
