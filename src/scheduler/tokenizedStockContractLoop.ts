@@ -1,20 +1,17 @@
 import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { createClient } from "../database/runtimeClient";
-import { stepCountIs } from "ai";
 import {
-	buildTokenizedStockContractPrompt,
-	createTokenizedStockContractAgent,
-} from "../agents/tokenizedStockContractAgent";
-import { getLatestTokenizedStockContextBySymbols } from "../services/tokenizedStockContextService";
-import type { TokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
+	type UsEquityPortfolioCycleRecord,
+	runUsEquityPortfolioCycle,
+} from "../services/tokenizedStockPortfolioPlanner";
 import { getTokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
 import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
 } from "../services/tokenizedStockContractSession";
-import { getTokenizedStockContractState } from "../services/tokenizedStockContractTradingService";
 import { getTokenizedStockContractUniverse } from "../services/tokenizedStockContractUniverse";
+import type { TokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { createLogger } from "../utils/loggerUtils";
 import { getRuntimeNumber } from "../utils/runtimeConfig";
@@ -50,6 +47,8 @@ export interface TokenizedStockContractLoopResult {
 		output?: unknown;
 	}>;
 	promptChars?: number;
+	cycleId?: string;
+	cycle?: UsEquityPortfolioCycleRecord;
 }
 
 export interface TokenizedStockContractLoopStatus {
@@ -388,8 +387,8 @@ export async function runTokenizedStockContractDecisionOnce(
 
 	const settings = await getTokenizedStockContractSettings();
 	const session = classifyTokenizedStockSession();
-	const sessionRisk = getSessionRiskProfile(session);
 	const globalTradingLoopsEnabled = await isTradingLoopsEnabled().catch(() => false);
+	const isManualTrigger = reason === "dashboard_manual" || reason === "manual";
 	if (generation !== lifecycleGeneration) return makeResult("skipped", "scheduler_stopped", "调度已停止或重新配置，取消尚未开始的决策");
 	if (!settings.enabled || !globalTradingLoopsEnabled) stopTokenizedStockContractLoop();
 	const firstDecision = resolveTokenizedStockContractLoopDecision({
@@ -397,7 +396,7 @@ export async function runTokenizedStockContractDecisionOnce(
 		session,
 		universeTradableCount: settings.watchlist.length,
 		running,
-		globalTradingLoopsEnabled,
+		globalTradingLoopsEnabled: isManualTrigger ? true : globalTradingLoopsEnabled,
 	});
 	if (
 		!firstDecision.shouldRun &&
@@ -420,62 +419,31 @@ export async function runTokenizedStockContractDecisionOnce(
 			session,
 			universeTradableCount: universe.tradable.length,
 			running: false,
-			globalTradingLoopsEnabled,
+			globalTradingLoopsEnabled: isManualTrigger ? true : globalTradingLoopsEnabled,
 		});
 		if (!decision.shouldRun) {
 			lastResult = makeResult("skipped", decision.reasonCode, decision.reason);
 			return lastResult;
 		}
 
-		const state = await getTokenizedStockContractState({
-			tradesLimit: 20,
-			refreshMarket: true,
-		});
-		const contextBySymbol = await getLatestTokenizedStockContextBySymbols(
-			settings.watchlist.map((item) => item.symbol),
+		const cycle = await runUsEquityPortfolioCycle({ reason });
+		const summaryText = cycle.proposal?.plan?.rationale || cycle.reason || "美股永续组合决策完成";
+		lastResult = makeResult(
+			cycle.status === "failed" ? "failed" : "success",
+			cycle.status === "failed" ? "llm_failed" : "ready",
+			summaryText,
+			{
+				responseText: summaryText,
+				cycleId: cycle.id,
+				cycle,
+				toolEvents: cycle.actions.map((a) => ({
+					toolName: `us_equity_${a.type}`,
+					status: "completed" as const,
+					output: a,
+				})),
+			},
 		);
-		const prompt = buildTokenizedStockContractPrompt({
-			reason,
-			settings,
-			session,
-			sessionRisk,
-			universe,
-			state,
-			contexts: Object.values(contextBySymbol),
-		});
-		const options = await loadLlmRuntimeOptions();
-		const agent = await createTokenizedStockContractAgent();
-		const abortController = new AbortController();
-		const abortTimer = setTimeout(() => {
-			abortController.abort(
-				new Error(
-					`美股代币合约 LLM 决策超时: ${options.timeoutSeconds}s`,
-				),
-			);
-		}, options.timeoutSeconds * 1000);
-		try {
-			const response = await agent.generateText(prompt, {
-				maxOutputTokens: options.maxOutputTokens,
-				stopWhen: stepCountIs(options.maxSteps),
-				temperature: options.temperature,
-				abortSignal: abortController.signal,
-			});
-			const responseText = extractResponseText(response);
-			const toolEvents = extractToolEvents(response);
-			lastResult = makeResult(
-				"success",
-				"ready",
-				"美股代币合约 LLM 决策完成",
-				{
-					responseText,
-					toolEvents,
-					promptChars: prompt.length,
-				},
-			);
-			return lastResult;
-		} finally {
-			clearTimeout(abortTimer);
-		}
+		return lastResult;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		logger.warn(`美股代币合约 LLM 决策失败: ${message}`);

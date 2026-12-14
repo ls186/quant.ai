@@ -647,9 +647,12 @@ export class BinanceClient {
       last: String(last || 0),
       markPrice: String(markPrice || 0),
       indexPrice: String(indexPrice || 0),
+      fundingRate: String(pi.lastFundingRate || 0),
       high24h: String(t.highPrice || 0),
       low24h: String(t.lowPrice || 0),
       volume24h: String(t.volume || 0),
+      quoteVolume24h: String(t.quoteVolume || 0),
+      changePercent24h: String(t.priceChangePercent || 0),
     };
   }
 
@@ -1286,6 +1289,45 @@ export class BinanceClient {
           orderSizeMin: parseFloat(lotFilter.minQty || "0.001"),
           orderSizeMax: parseFloat(lotFilter.maxQty || "1000000"),
           lotSize: parseFloat(lotFilter.stepSize || "0.001"),
+        };
+      });
+  }
+
+  /**
+   * Binance TradFi US Equity USDT perpetual contracts (contractType = TRADIFI_PERPETUAL, underlyingType = EQUITY).
+   * Kept strictly separate from crypto PERPETUAL getAllContracts() so crypto scanner/quant/portfolio stay isolated.
+   */
+  async getTradFiEquityContracts(): Promise<any[]> {
+    const info = await this.readExchangeInfo();
+    return (info.symbols || [])
+      .filter(
+        (s: any) =>
+          s.quoteAsset === "USDT" &&
+          s.marginAsset === "USDT" &&
+          s.contractType === "TRADIFI_PERPETUAL" &&
+          String(s.underlyingType || "").toUpperCase() === "EQUITY" &&
+          s.status === "TRADING",
+      )
+      .map((s: any) => {
+        const gateContract = this.toGateContract(s.symbol);
+        const lotFilter = (s.filters || []).find((f: any) => f.filterType === "LOT_SIZE") || {};
+        const priceFilter = (s.filters || []).find((f: any) => f.filterType === "PRICE_FILTER") || {};
+        const minNotionalFilter = (s.filters || []).find((f: any) => f.filterType === "MIN_NOTIONAL") || {};
+        return {
+          name: gateContract,
+          symbol: s.symbol,
+          status: s.status,
+          listedAt: s.onboardDate,
+          contractType: s.contractType,
+          underlyingType: s.underlyingType,
+          underlyingSubType: Array.isArray(s.underlyingSubType) ? s.underlyingSubType : [],
+          quoteAsset: s.quoteAsset,
+          marginAsset: s.marginAsset,
+          orderSizeMin: parseFloat(lotFilter.minQty || "0.01"),
+          orderSizeMax: parseFloat(lotFilter.maxQty || "100000"),
+          lotSize: parseFloat(lotFilter.stepSize || "0.01"),
+          tickSize: parseFloat(priceFilter.tickSize || "0.01"),
+          minNotional: parseFloat(minNotionalFilter.notional || "5"),
         };
       });
   }

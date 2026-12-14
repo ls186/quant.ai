@@ -7,6 +7,8 @@ import { readValidationProfitExit } from "../quant/validationProfitExit";
 import { VALIDATION_QUOTE_MAX_AGE_MS } from "../quant/testnetCadence";
 import { latchAccountHalt } from "../services/accountSafety";
 import { ensureNativeProtection } from "../services/nativeProtection";
+import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { quantEnvironment } from "../quant/environment";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
 import { requestPositionExit } from "../quant/exitRequests";
 import { readPositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -346,9 +348,10 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     const strategy = getTradingStrategy();
     const paramsBase = getStrategyParams(strategy);
     
-    // 1. 获取所有持仓
+    // 1. 获取所有持仓（过滤美股永续独立台账持仓，禁止加密监控器越权操作）
     const gatePositions = positionsSnapshot ?? await exchangeClient.getPositions();
-    const activePositions = gatePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+    const rawActivePositions = gatePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+    const activePositions = await filterOutTokenizedStockExchangePositions(dbClient, quantEnvironment().id, rawActivePositions);
     
     if (activePositions.length === 0) {
       // 清空内存记录

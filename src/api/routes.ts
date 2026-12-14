@@ -128,11 +128,15 @@ import {
 	getTokenizedEquityPerformance,
 } from "../services/tokenizedEquityClosedLoopService";
 import {
+	TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE,
 	getTokenizedStockContractSettings,
+	isTokenizedStockLiveExecutionAllowed,
 	normalizeTokenizedStockContract,
 	normalizeTokenizedStockContractConfigPayload,
 	settingsToTokenizedStockContractConfigPayload,
 } from "../services/tokenizedStockContractConfig";
+import { getBinanceUsEquityCatalog } from "../services/tokenizedStockContractUniverse";
+import { listTokenizedStockCycles } from "../services/tokenizedStockPortfolioPlanner";
 import {
 	getTokenizedStockContextConfig,
 	getLatestTokenizedStockContextSnapshot,
@@ -1276,7 +1280,7 @@ function normalizeOrderBookLevel(level: unknown): { price: number; size: number 
 	}
 	const raw = (level || {}) as Record<string, unknown>;
 	const price = toFiniteNumber(raw.price ?? raw.p);
-	const size = toFiniteNumber(raw.size ?? raw.amount ?? raw.quantity ?? raw.q);
+	const size = toFiniteNumber(raw.size ?? raw.s ?? raw.amount ?? raw.quantity ?? raw.q);
 	if (!(price > 0) || !(size > 0)) return null;
 	return { price, size };
 }
@@ -2631,10 +2635,28 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 	}
 
+	app.get("/api/tokenized-stock-contracts/catalog", async (c) => {
+		try {
+			const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
+			const catalog = await getBinanceUsEquityCatalog({
+				client,
+				forceRefresh,
+			});
+			return c.json({
+				success: true,
+				...catalog,
+			});
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
 	app.get("/api/tokenized-stock-contracts/status", async (c) => {
 		try {
 			const session = classifyTokenizedStockSession();
-			const [settings, state, contextResult] = await Promise.all([
+			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
+			const [settings, state, contextResult, catalogResult, cycles] = await Promise.all([
 				getTokenizedStockContractSettings(),
 				getTokenizedStockContractState({ refreshMarket: true }),
 				getTokenizedStockContextStatus()
@@ -2643,10 +2665,23 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						context: undefined,
 						error: String((error as Error)?.message || error),
 					})),
+				getBinanceUsEquityCatalog({ client })
+					.then((catalog) => ({ catalog, error: "" }))
+					.catch((error: unknown) => ({
+						catalog: undefined,
+						error: String((error as Error)?.message || error),
+					})),
+				listTokenizedStockCycles(20).catch(() => []),
 			]);
 			if (contextResult.error) {
 				logger.warn(`美股代币合约上下文状态读取失败，返回其余可用状态: ${contextResult.error}`);
 			}
+			const usedMarginUsdt = state.positions.reduce((s, p) => s + Number(p.marginUsdt || 0), 0);
+			const totalRiskUsd = state.positions.reduce((s, p) => s + Number(p.riskUsd || 0), 0);
+			const maxTotalMarginUsdt = settings.budgetUsdt * settings.maxTotalMarginPct;
+			const warnings: Array<{ source: string; message: string }> = [];
+			if (contextResult.error) warnings.push({ source: "context", message: contextResult.error });
+			if (catalogResult.error) warnings.push({ source: "catalog", message: catalogResult.error });
 			return c.json({
 				success: true,
 				settings,
@@ -2655,9 +2690,22 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				scheduler: getTokenizedStockContractLoopStatus(),
 				state,
 				context: contextResult.context,
-				warnings: contextResult.error
-					? [{ source: "context", message: contextResult.error }]
-					: [],
+				cycles,
+				benchmarks: cycles[0]?.snapshot?.benchmarks || null,
+				catalogCount: catalogResult.catalog?.items.length ?? 0,
+				presets: catalogResult.catalog?.presets || [],
+				liveExecutionAllowed: isTokenizedStockLiveExecutionAllowed(),
+				liveExecutionPhrase: TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE,
+				riskSummary: {
+					budgetUsdt: settings.budgetUsdt,
+					usedMarginUsdt: Number(usedMarginUsdt.toFixed(4)),
+					remainingMarginUsdt: Number(Math.max(0, maxTotalMarginUsdt - usedMarginUsdt).toFixed(4)),
+					maxTotalMarginUsdt: Number(maxTotalMarginUsdt.toFixed(4)),
+					openPositions: state.positions.length,
+					maxConcurrentPositions: settings.maxConcurrentPositions,
+					totalRiskUsd: Number(totalRiskUsd.toFixed(4)),
+				},
+				warnings,
 			});
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
@@ -2738,13 +2786,44 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			if (!client.getOrderBook) {
 				return c.json({ success: false, message: "当前交易所客户端不支持盘口接口" }, 500);
 			}
-			const rawOrderBook = await client.getOrderBook(normalized.contract, limit);
+			const [rawOrderBook, rawTicker] = await Promise.all([
+				client.getOrderBook(normalized.contract, limit),
+				client.getFuturesTicker
+					? client.getFuturesTicker(normalized.contract).catch(() => null)
+					: Promise.resolve(null),
+			]);
 			const normalizedOrderBook = summarizeOrderBook(rawOrderBook);
+			const lastPrice = Number(rawTicker?.last ?? rawTicker?.price ?? 0) || normalizedOrderBook.summary?.mid || null;
+			const markPrice = Number(rawTicker?.markPrice ?? rawTicker?.mark_price ?? 0) || null;
+			const indexPrice = Number(rawTicker?.indexPrice ?? rawTicker?.index_price ?? 0) || null;
+			const indexDeviationBps =
+				lastPrice && indexPrice && indexPrice > 0
+					? Number((((lastPrice - indexPrice) / indexPrice) * 10_000).toFixed(2))
+					: null;
+			const fundingRate =
+				rawTicker?.fundingRate !== undefined && Number.isFinite(Number(rawTicker.fundingRate))
+					? Number(rawTicker.fundingRate)
+					: null;
+			const quoteVolume24h =
+				rawTicker?.quoteVolume24h !== undefined && Number.isFinite(Number(rawTicker.quoteVolume24h))
+					? Number(rawTicker.quoteVolume24h)
+					: null;
+			const changePercent24h =
+				rawTicker?.changePercent24h !== undefined && Number.isFinite(Number(rawTicker.changePercent24h))
+					? Number(rawTicker.changePercent24h)
+					: null;
 			return c.json({
 				success: true,
 				symbol: normalized.symbol,
 				contract: normalized.contract,
 				limit,
+				lastPrice,
+				markPrice,
+				indexPrice,
+				indexDeviationBps,
+				fundingRate,
+				quoteVolume24h,
+				changePercent24h,
 				...normalizedOrderBook,
 			});
 		} catch (e: any) {
@@ -2818,7 +2897,31 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const prevSettings = await getTokenizedStockContractSettings();
 			const config = normalizeTokenizedStockContractConfigPayload(body);
+			const requestingLive = config.executionMode === "live" || config.liveEnabled;
+			const wasAlreadyLive = prevSettings.executionMode === "live" && prevSettings.liveEnabled;
+			if (requestingLive && !wasAlreadyLive) {
+				if (!isTokenizedStockLiveExecutionAllowed()) {
+					return c.json(
+						{
+							success: false,
+							error: "服务器未开启环境变量 TOKENIZED_STOCK_ALLOW_LIVE_EXECUTION=true，禁止启用美股永续正式盘实盘",
+						},
+						403,
+					);
+				}
+				const confirmation = String(body.confirmation || "").trim();
+				if (confirmation !== TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE) {
+					return c.json(
+						{
+							success: false,
+							error: `启用美股永续正式盘实盘必须逐字输入确认短语：${TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE}`,
+						},
+						400,
+					);
+				}
+			}
 			const updates: Record<string, string> = {
 				TOKENIZED_STOCK_CONTRACT_ENABLED: config.enabled ? "true" : "false",
 				TOKENIZED_STOCK_CONTRACT_WATCHLIST: config.watchlist,
@@ -2828,6 +2931,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT: String(config.maxSymbolMarginPct),
 				TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT: String(config.maxTotalMarginPct),
 				TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: config.liveEnabled ? "true" : "false",
+				TOKENIZED_STOCK_CONTRACT_RISK_PERCENT: String(config.riskPercent),
+				TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT: String(config.stopAtrMult),
+				TOKENIZED_STOCK_CONTRACT_TP_R_MULT: String(config.takeProfitRMultiple),
+				TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS: String(config.maxHoldingHours),
+				TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: String(config.maxConcurrentPositions),
 			};
 			const hasContextObject =
 				body.context && typeof body.context === "object" && !Array.isArray(body.context);

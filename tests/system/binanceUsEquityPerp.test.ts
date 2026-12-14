@@ -1,0 +1,433 @@
+import "./helpers/offlineTrading.mjs";
+import assert from "node:assert/strict";
+import { createClient } from "@libsql/client";
+
+Object.assign(process.env, {
+	EXCHANGE: "binance",
+	BINANCE_USE_TESTNET: "true",
+	BINANCE_USE_WEBSOCKET: "false",
+	TOKENIZED_STOCK_MODULE_ENABLED: "true",
+	TOKENIZED_STOCK_CONTRACT_ENABLED: "true",
+	TOKENIZED_STOCK_CONTRACT_WATCHLIST: "NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT",
+	TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "testnet",
+	TOKENIZED_STOCK_CONTRACT_BUDGET_USDT: "500",
+	TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE: "2",
+	TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT: "0.40",
+	TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT: "0.80",
+	TOKENIZED_STOCK_CONTRACT_RISK_PERCENT: "1.0",
+	TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: "2",
+});
+delete process.env.TOKENIZED_STOCK_ALLOW_LIVE_EXECUTION;
+
+const actualNow = Date.now;
+const fixedNow = Date.parse("2026-12-04T15:00:00Z"); // Friday 10:00 ET (regular session)
+Date.now = () => fixedNow;
+
+const db = createClient({ url: process.env.DATABASE_URL! });
+const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
+await db.executeMultiple(CREATE_TABLES_SQL);
+
+const { normalizeUnderlyingSymbol } = await import("../../src/services/stockReferencePriceProvider");
+const {
+	isTokenizedStockContractSymbol,
+	isTokenizedStockLiveExecutionAllowed,
+	registerDynamicTokenizedStockBaseSymbols,
+} = await import("../../src/services/tokenizedStockContractConfig");
+const { getBinanceUsEquityCatalog } = await import("../../src/services/tokenizedStockContractUniverse");
+const { filterOutTokenizedStockExchangePositions } = await import("../../src/services/tokenizedStockOrderOwnership");
+const { readBook } = await import("../../src/portfolio/capture");
+const { portfolioPolicy } = await import("../../src/portfolio/policy");
+const { initPortfolio } = await import("../../src/portfolio/store");
+await initPortfolio(db);
+const tradingService = await import("../../src/services/tokenizedStockContractTradingService");
+const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
+const { classifyTokenizedStockSession } = await import("../../src/services/tokenizedStockContractSession");
+const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
+const { quantEnvironment } = await import("../../src/quant/environment");
+
+function makeHourlyCandles(startPrice: number, step: number, count = 75) {
+	const out: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	const baseTs = fixedNow - count * 3_600_000;
+	let px = startPrice;
+	for (let i = 0; i < count; i++) {
+		const o = px;
+		const c = px + step;
+		out.push({
+			t: baseTs + i * 3_600_000,
+			o,
+			h: Math.max(o, c) + Math.abs(step) * 0.5 + 0.5,
+			l: Math.min(o, c) - Math.abs(step) * 0.5 - 0.5,
+			c,
+			v: 1000,
+		});
+		px = c;
+	}
+	return out;
+}
+
+try {
+	// 1. Underlying ticker normalization bugfix
+	assert.equal(normalizeUnderlyingSymbol("NFLX"), "NFLX", "NFLX must NOT be stripped to NFL");
+	assert.equal(normalizeUnderlyingSymbol("BX"), "BX", "BX must NOT be stripped to B");
+	assert.equal(normalizeUnderlyingSymbol("NVDA"), "NVDA");
+	assert.equal(normalizeUnderlyingSymbol("SPAX"), "SPY", "Legacy SPAX alias maps to SPY");
+	assert.equal(normalizeUnderlyingSymbol("NVDX"), "NVDA", "Legacy NVDX alias maps to NVDA");
+
+	// 2. Dynamic TradFi catalog discovery & scanner exclusion
+	const mockCatalogClient: any = {
+		getTradFiEquityContracts: async () => [
+			{
+				name: "NVDA_USDT",
+				symbol: "NVDAUSDT",
+				status: "TRADING",
+				contractType: "TRADIFI_PERPETUAL",
+				underlyingType: "EQUITY",
+				orderSizeMin: 0.01,
+				lotSize: 0.01,
+				minNotional: 5,
+				tickSize: 0.01,
+			},
+			{
+				name: "NFLX_USDT",
+				symbol: "NFLXUSDT",
+				status: "TRADING",
+				contractType: "TRADIFI_PERPETUAL",
+				underlyingType: "EQUITY",
+				orderSizeMin: 0.01,
+				lotSize: 0.01,
+				minNotional: 5,
+				tickSize: 0.01,
+			},
+		],
+		getWhitelistRankingTickers: async () => [
+			{ symbol: "NVDAUSDT", lastPrice: "190.5", priceChangePercent: "3.2", quoteVolume: "750000000" },
+			{ symbol: "NFLXUSDT", lastPrice: "910.0", priceChangePercent: "-0.8", quoteVolume: "120000000" },
+		],
+	};
+	const catalog = await getBinanceUsEquityCatalog({
+		client: mockCatalogClient,
+		exchange: "binance",
+		executionMode: "testnet",
+	});
+	assert.equal(catalog.items.length, 2, "Catalog should contain both TradFi equities");
+	assert.equal(catalog.items[0].symbol, "NVDAUSDT", "Catalog should sort by 24h quote volume descending");
+	assert.equal(isTokenizedStockContractSymbol("NFLXUSDT"), true, "Discovered NFLXUSDT must be dynamically isolated from crypto");
+	registerDynamicTokenizedStockBaseSymbols(["CRCL"]);
+	assert.equal(isTokenizedStockContractSymbol("CRCLUSDT"), true);
+	assert.equal(isTokenizedStockContractSymbol("BTCUSDT"), false);
+	assert.equal(isTokenizedStockLiveExecutionAllowed(), false, "Live execution env gate defaults closed");
+
+	// 3. Real execution: native stop attachment, known crypto resting order coexistence, and cancel on close
+	const envId = quantEnvironment().id;
+	await db.execute(`
+		CREATE TABLE IF NOT EXISTS llm_resting_orders (
+			id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			symbol TEXT NOT NULL,
+			contract TEXT NOT NULL,
+			side TEXT NOT NULL,
+			order_id TEXT,
+			limit_price REAL,
+			quantity REAL,
+			filled_quantity REAL DEFAULT 0,
+			stop_loss REAL,
+			owner TEXT,
+			status TEXT NOT NULL,
+			expires_at TEXT
+		)
+	`);
+	await db.execute({
+		sql: `INSERT INTO llm_resting_orders (id, environment, symbol, contract, side, order_id, limit_price, quantity, filled_quantity, stop_loss, owner, status, expires_at)
+		      VALUES ('rest-zec-1', ?, 'ZEC', 'ZEC_USDT', 'long', 'crypto-rest-999', 42, 1, 0, 38, 'midterm_4h_trend', 'open', '2026-12-05T00:00:00Z')`,
+		args: [envId],
+	});
+
+	let exchangeQty = 0;
+	let orderSeq = 0;
+	let stopSeq = 0;
+	const orders = new Map<string, any>();
+	const stops = new Map<string, { id: string; contract: string; side: "long" | "short"; triggerPrice: number; status: string }>();
+	let failNextStop = false;
+
+	const execClient: any = {
+		getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "1000" }),
+		getPendingOrderRisk: async () => [
+			// Known crypto 4H resting order: must NOT block US equity open!
+			{ id: "crypto-rest-999", contract: "ZECUSDT", kind: "regular", reduceOnly: false },
+		],
+		getPositions: async () =>
+			exchangeQty
+				? [{ contract: "NVDA_USDT", size: exchangeQty, positionSide: "LONG", leverage: 2, entryPrice: 190, markPrice: 192 }]
+				: [],
+		getContractInfo: async () => ({
+			quantoMultiplier: 1,
+			lotSize: 0.01,
+			orderSizeMin: 0.01,
+			marketOrderSizeMax: 1000,
+			priceTick: 0.01,
+			minNotional: 5,
+		}),
+		getFuturesTicker: async () => ({ last: 190, markPrice: 190, indexPrice: 190.05 }),
+		getOrderBook: async () => ({ bids: [[189.98, 500]], asks: [[190.02, 500]] }),
+		setLeverage: async () => ({ leverage: 2 }),
+		placeOrder: async (req: any) => {
+			await req.beforeSend?.();
+			const id = `ord-${++orderSeq}`;
+			exchangeQty = Number((exchangeQty + req.size).toFixed(8));
+			orders.set(id, { id, req });
+			return { id };
+		},
+		getOrder: async (id: string) => {
+			const o = orders.get(id);
+			return { id: o.id, clientOrderId: o.req.clientOrderId, contract: o.req.contract, size: o.req.size, left: 0, status: "finished", fill_price: 190 };
+		},
+		getOrderByClientId: async (cid: string) => {
+			const o = [...orders.values()].find((row) => row.req.clientOrderId === cid);
+			return { id: o.id, clientOrderId: o.req.clientOrderId, contract: o.req.contract, size: o.req.size, left: 0, status: "finished", fill_price: 190 };
+		},
+		getExecutionFills: async (contract: string, range: any) => {
+			const o = orders.get(range.expectedOrder.id);
+			return [
+				{
+					id: `${o.id}-fill`,
+					orderId: o.id,
+					contract,
+					positionSide: "long",
+					side: o.req.size > 0 ? "buy" : "sell",
+					quantity: Math.abs(o.req.size),
+					price: 190,
+					fee: 0.02,
+					feeCurrency: "USDT",
+					timestamp: fixedNow,
+				},
+			];
+		},
+		placeProtectiveStop: async (contract: string, side: "long" | "short", triggerPrice: number) => {
+			if (failNextStop) throw new Error("fixture: native stop rejected");
+			const id = `algo-sl-${++stopSeq}`;
+			stops.set(id, { id, contract, side, triggerPrice, status: "open" });
+			return id;
+		},
+		getProtectiveStop: async (_contract: string, orderId: string) => {
+			const s = stops.get(orderId);
+			if (!s || s.status !== "open") return null;
+			return {
+				id: s.id,
+				contract: s.contract,
+				active: true,
+				side: s.side,
+				triggerPrice: s.triggerPrice,
+				markPrice: true,
+				stopMarket: true,
+				closeAll: true,
+				reduceOnly: true,
+				expiresAt: null,
+			};
+		},
+		cancelProtectiveStop: async (_contract: string, orderId: string) => {
+			const s = stops.get(orderId);
+			if (s) s.status = "canceled";
+			return { ok: true };
+		},
+	};
+
+	const openRes = await tradingService.executeTokenizedStockContractOpen(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			leverage: 2,
+			marginUsdt: 60,
+			confidence: 0.85,
+			stopLoss: 184.5,
+			takeProfit: 204.0,
+			riskUsd: 3.5,
+			maxHoldingHours: 72,
+			market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			idempotencyKey: "nvda-open-native-stop-1",
+		},
+		{ client: execClient },
+	);
+	assert.equal(openRes.success, true, `NVDA open should succeed alongside crypto 4H resting order: ${openRes.message}`);
+	assert.ok(openRes.position?.nativeStopOrderId, "Native stop order ID must be attached and persisted");
+	assert.equal(openRes.position?.stopLoss, 184.5);
+
+	// 4. Cross-engine isolation: crypto readBook & crypto monitors must isolate NVDA_USDT
+	const testPolicy = portfolioPolicy.parse({
+		mode: "shadow",
+		riskPercent: 0.5,
+		costBps: 10,
+		maxSpreadBps: 20,
+		tradeLoss: 20,
+		accountLoss: 60,
+		aiLoss: 40,
+		dailyLoss: 50,
+		groupLoss: 30,
+		strategyLoss: 40,
+		grossLimit: 1000,
+		sideLimit: 700,
+		symbolLimit: 400,
+		marginLimit: 200,
+		leverage: 2,
+		ttlSeconds: 180,
+	});
+	const book = await readBook(db, execClient, envId, testPolicy, fixedNow);
+	assert.equal(book.blocks.includes("inventory_mismatch"), false, `Crypto readBook must not flag US equity as inventory_mismatch: ${book.blocks}`);
+	const eqHolding = book.holdings.find((h) => h.symbol === "NVDA");
+	assert.ok(eqHolding, "Crypto readBook must see US equity exposure as read-only holding");
+	assert.equal(eqHolding?.owner, "equity_perp");
+	assert.equal(eqHolding?.canExit, false);
+	assert.equal(eqHolding?.protected, true);
+
+	const filteredForMonitors = await filterOutTokenizedStockExchangePositions(db, envId, [
+		{ contract: "NVDA_USDT", size: exchangeQty, positionSide: "LONG" },
+		{ contract: "BTC_USDT", size: 0.05, positionSide: "LONG" },
+	]);
+	assert.equal(filteredForMonitors.length, 1, "Crypto stop/trailing/partial monitors must skip US equity positions");
+	assert.equal(filteredForMonitors[0].contract, "BTC_USDT");
+
+	// Close NVDA position and verify native stop is cancelled cleanly
+	const closeRes = await tradingService.executeTokenizedStockContractClose(
+		{ positionId: openRes.position!.positionId, percent: 100, idempotencyKey: "nvda-close-1" },
+		{ client: execClient },
+	);
+	assert.equal(closeRes.success, true, closeRes.message);
+	assert.equal(stops.get(openRes.position!.nativeStopOrderId!)?.status, "canceled", "Native stop must be cancelled after full close");
+
+	// Native stop placement failure must trigger automatic emergency close (zero naked position)
+	failNextStop = true;
+	const failedStopOpen = await tradingService.executeTokenizedStockContractOpen(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			leverage: 2,
+			marginUsdt: 60,
+			confidence: 0.85,
+			stopLoss: 184.5,
+			market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			idempotencyKey: "nvda-open-stop-fail-1",
+		},
+		{ client: execClient },
+	);
+	assert.equal(failedStopOpen.success, false, "Failed native stop must return failure");
+	assert.equal(exchangeQty, 0, "Emergency protective close must flatten exchange position when native stop fails");
+	failNextStop = false;
+
+	// 5. Live env gate check
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "live",
+		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "true",
+	});
+	const liveBlockedRisk = await tradingService.evaluateTokenizedStockContractRisk({
+		symbol: "NVDAUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 50,
+		confidence: 0.9,
+		market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190 },
+		session: classifyTokenizedStockSession(new Date(fixedNow)),
+	});
+	assert.equal(liveBlockedRisk.allowed, false, "Live execution without TOKENIZED_STOCK_ALLOW_LIVE_EXECUTION must be blocked");
+	assert.ok(liveBlockedRisk.reasons.some((r) => r.reasonCode === "live_env_gate_closed"));
+
+	// 6. Single-shot structured US Equity Portfolio Decision Planner (dry_run + SPY/QQQ benchmarks + adjudication + cycle persistence)
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
+		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "false",
+	});
+	const plannerClient: any = {
+		getTradFiEquityContracts: async () => [
+			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "SPY_USDT", symbol: "SPYUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "QQQ_USDT", symbol: "QQQUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+		],
+		getAllContracts: async () => [],
+		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),
+		getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.01, orderSizeMin: 0.01, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5 }),
+		getFuturesTicker: async (contract: string) => {
+			if (contract === "SPY_USDT") return { last: 600, markPrice: 600, indexPrice: 600.05, fundingRate: 0.0001, quoteVolume24h: 200_000_000, changePercent24h: 0.4 };
+			if (contract === "QQQ_USDT") return { last: 520, markPrice: 520, indexPrice: 520.02, fundingRate: 0.0001, quoteVolume24h: 300_000_000, changePercent24h: 0.8 };
+			return { last: 195, markPrice: 195, indexPrice: 195.01, fundingRate: 0.00015, quoteVolume24h: 800_000_000, changePercent24h: 4.5 };
+		},
+		getOrderBook: async (contract: string) => {
+			const px = contract === "SPY_USDT" ? 600 : contract === "QQQ_USDT" ? 520 : 195;
+			return { bids: [[px - 0.02, 400]], asks: [[px + 0.02, 400]] };
+		},
+		getFuturesCandles: async (contract: string) => {
+			if (contract === "SPY_USDT") return makeHourlyCandles(590, 0.14);
+			if (contract === "QQQ_USDT") return makeHourlyCandles(510, 0.14);
+			return makeHourlyCandles(180, 0.22);
+		},
+	};
+
+	const cycle = await planner.runUsEquityPortfolioCycle({
+		reason: "unit_test",
+		client: plannerClient,
+		nowMs: fixedNow,
+		llmCompleter: async () => ({
+			model: "deepseek-flash",
+			usage: { totalTokens: 612, latencyMs: 420 },
+			text: JSON.stringify({
+				mode: "enter",
+				select: {
+					symbol: "NVDAUSDT",
+					side: "long",
+					confidence: 0.84,
+					thesis: "NVDA 相对 QQQ 领涨，点差极窄，趋势延续",
+					invalidation: "跌破小时 ATR 止损位",
+				},
+				exits: [],
+				rationale: "美东常规盘开启，SPY/QQQ 同步走强，优先选择领涨标的 NVDAUSDT 做多。",
+				waitFor: "跟踪止损与 2.5R 目标价。",
+			}),
+		}),
+	});
+	assert.equal(cycle.status, "executed", `Cycle should execute NVDAUSDT dry_run entry: ${cycle.reason}`);
+	assert.equal(cycle.snapshot?.benchmarks.spy.available, true, "SPY benchmark must be populated");
+	assert.equal(cycle.snapshot?.benchmarks.qqq.available, true, "QQQ benchmark must be populated");
+	assert.equal(cycle.actions.some((a) => a.type === "open" && a.symbol === "NVDAUSDT" && a.success), true);
+
+	// Adjudicator hard-guard checks (null stripping + confidence rejection)
+	const lowConfAdj = planner.adjudicateUsEquityPlan(cycle.snapshot!, {
+		mode: "enter",
+		select: { symbol: "NVDAUSDT", side: "long", confidence: 0.35, thesis: "weak" },
+		exits: null,
+		rationale: "too weak",
+	});
+	assert.equal(lowConfAdj.plan.mode, "hold", "Low confidence must be rejected to hold");
+	assert.ok(lowConfAdj.rejectedReasons.some((r) => r.startsWith("confidence_below_threshold")));
+
+	const nullSelectAdj = planner.adjudicateUsEquityPlan(cycle.snapshot!, {
+		mode: "hold",
+		select: null,
+		exits: [],
+		rationale: "观望",
+	});
+	assert.equal(nullSelectAdj.source, "llm", "select: null must be stripped cleanly without falling back");
+	assert.equal(nullSelectAdj.plan.mode, "hold");
+
+	// Verify persistence
+	const storedCycles = await planner.listTokenizedStockCycles(5);
+	assert.equal(storedCycles.length, 1);
+	assert.equal(storedCycles[0].id, cycle.id);
+
+	// Verify syncTokenizedStockPositionProtections closes dry_run position when TP hits
+	const stateAfterOpen = await tradingService.getTokenizedStockContractState();
+	assert.equal(stateAfterOpen.positions.length, 1);
+	const tp = stateAfterOpen.positions[0].takeProfit!;
+	const tpActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: { getFuturesTicker: async () => ({ markPrice: tp + 1, last: tp + 1 }) },
+		nowMs: fixedNow + 60_000,
+	});
+	assert.equal(tpActions.some((a) => a.action === "take_profit_closed"), true, "Take profit monitor must close position on target hit");
+
+	console.log("Binance US Equity Perpetual full unit & integration test suite PASSED");
+} finally {
+	clearRuntimeConfigOverrides([
+		"TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE",
+		"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",
+	]);
+	Date.now = actualNow;
+	db.close();
+}

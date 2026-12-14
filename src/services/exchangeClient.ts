@@ -60,6 +60,8 @@ export interface FundingRateHistoryPoint {
  * 定义所有交易所必须实现的方法
  */
 export interface IExchangeClient {
+  /** Optional Binance TradFi US Equity USDT perpetual catalog (separate from crypto PERPETUAL). */
+  getTradFiEquityContracts?(): Promise<any[]>;
   /** Read-only check of the account's execution universe, distinct from public market data. */
   assertTradingInstrumentAvailable?(contract: string): Promise<void>;
   /** Optional read-only account-specific leverage tiers; actual orders still require setLeverage confirmation. */

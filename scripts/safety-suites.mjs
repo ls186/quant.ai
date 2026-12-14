@@ -47,5 +47,6 @@ export const safetySuites = {
     'decisionDispatch.test.ts',
     'tokenizedStockContractCore.test.ts',
     'tokenizedStockContractRealExecution.test.ts',
+    'binanceUsEquityPerp.test.ts',
   ],
 };

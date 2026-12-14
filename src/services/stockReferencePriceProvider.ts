@@ -47,13 +47,36 @@ function encodeJson(value: unknown): string | null {
 	}
 }
 
+const LEGACY_XSTOCKS_UNDERLYING_ALIASES: Readonly<Record<string, string>> = {
+	SPAX: "SPY",
+	NVDX: "NVDA",
+	TSLX: "TSLA",
+	MSTRX: "MSTR",
+	QQQX: "QQQ",
+	APPLX: "AAPL",
+	AAPLX: "AAPL",
+	NVDAX: "NVDA",
+	TSLAX: "TSLA",
+	AMZNX: "AMZN",
+	GOOGLX: "GOOGL",
+	METAX: "META",
+	MSFTX: "MSFT",
+	COINX: "COIN",
+	PLTRX: "PLTR",
+	HOODX: "HOOD",
+};
+
 export function normalizeUnderlyingSymbol(input: string): string {
-	return String(input || "")
+	const cleaned = String(input || "")
 		.trim()
-		.replace(/x$/i, "")
 		.replace(/[/_]/g, ".")
 		.replace(/[^a-zA-Z0-9.-]/g, "")
 		.toUpperCase();
+	if (!cleaned) return "";
+	if (LEGACY_XSTOCKS_UNDERLYING_ALIASES[cleaned]) {
+		return LEGACY_XSTOCKS_UNDERLYING_ALIASES[cleaned];
+	}
+	return cleaned;
 }
 
 function splitCsvLine(line: string): string[] {

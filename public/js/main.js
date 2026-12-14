@@ -6613,6 +6613,9 @@ class TradingMonitor {
 
     async loadTokenizedStockContracts(options = {}) {
         if (!this.tokenizedStockModuleEnabled) return;
+        if (window.UsEquityPerp && typeof window.UsEquityPerp.load === 'function') {
+            return window.UsEquityPerp.load(options);
+        }
         const { silent = false, force = false } = options;
         if (this.tokenizedStockContracts.loading) return;
         this.tokenizedStockContracts.loading = true;

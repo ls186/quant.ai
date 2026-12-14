@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261214-dialog2">
+<html lang="zh-CN" data-asset-version="20261215-equity2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261214-dialog1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261215-equity1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261214-ui2">
@@ -30,6 +30,7 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity2">
 </head>
 <body data-auth-locked>
 
@@ -110,7 +111,7 @@
                                 <path d="M20 19H4"></path>
                                 <path d="M8 15l3-4 3 2 4-7"></path>
                             </svg>
-                            <span data-i18n>美股代币合约</span>
+                            <span data-i18n>美股永续</span>
                         </button>
                     </div>
                     <div class="main-nav-group" role="group" aria-label="研究与复盘" data-i18n-attrs>
@@ -1408,470 +1409,319 @@
                 </div>
 
                 <div id="tab-tokenized-equities" class="main-tab-pane">
-                    <section class="hud-panel tokenized-workbench" aria-labelledby="tokenized-contract-title">
-                        <header class="panel-header workspace-heading tokenized-header">
+                    <section class="hud-panel equity-workbench" aria-labelledby="equity-workbench-title">
+                        <header class="panel-header workspace-heading equity-header">
                             <div>
-                                <h1 id="tokenized-contract-title" class="panel-title">美股代币合约</h1>
-                                <p class="workspace-subtitle">独立持仓账本与开仓风控</p>
+                                <h1 id="equity-workbench-title" class="panel-title" data-i18n>币安美股永续</h1>
+                                <p class="workspace-subtitle" data-i18n>独立美股 USDT 永续宇宙 · 币安原生止损 · 与加密引擎零干扰隔离</p>
                             </div>
-                            <div class="workspace-toolbar tokenized-status-toolbar" role="group" aria-label="合约状态刷新">
-                                <span class="tokenized-refresh-meta" id="tokenized-contract-last-refresh" role="status">尚未刷新</span>
-                                <button type="button" class="cyber-btn" id="tokenized-contract-refresh">刷新总览</button>
+                            <div class="equity-header-actions" role="group" aria-label="美股永续总览操作" data-i18n-attrs>
+                                <span class="equity-refresh-meta" id="equity-last-refresh" role="status" data-i18n>尚未刷新</span>
+                                <button type="button" class="cyber-btn" id="equity-refresh-all" data-i18n>刷新总览</button>
                             </div>
                         </header>
-                        <div id="tokenized-contract-risk" class="tokenized-risk-strip tokenized-contract-risk" data-tone="warning">
-                            <strong id="tokenized-contract-risk-mode">执行模式待确认</strong>
-                            <span id="tokenized-contract-risk-note">以最新总览、执行环境与交易风控为准。</span>
+
+                        <div id="equity-risk-banner" class="equity-risk-banner" data-tone="info">
+                            <div class="equity-risk-banner-main">
+                                <span class="equity-mode-pill" id="equity-mode-pill" data-mode="dry_run" data-i18n>模拟演练 (dry_run)</span>
+                                <span id="equity-risk-banner-text" data-i18n>正在读取币安美股永续配置与运行状态…</span>
+                            </div>
                         </div>
 
-                        <div class="tokenized-risk-strip" id="tokenized-risk-strip">
-                            <span class="tag mode-loop" id="tokenized-mode-badge">paper</span>
-                            <span id="tokenized-risk-text">等待加载配置</span>
-                        </div>
+                        <nav class="equity-subtabs" aria-label="美股永续工作区导航" data-i18n-attrs>
+                            <button type="button" class="cyber-btn equity-subtab-btn is-active" aria-current="true" data-equity-tab-target="dashboard" data-i18n>交易看板</button>
+                            <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="ledger" data-i18n>持仓与流水</button>
+                            <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="context" data-i18n>标的上下文</button>
+                            <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="config" data-i18n>配置与风控</button>
+                        </nav>
 
-                        <div class="paper-table-section tokenized-contract-panel">
-                            <nav class="tokenized-contract-tabs" aria-label="美股代币合约工作区">
-                                <button class="cyber-btn tokenized-contract-tab-btn is-active" aria-current="true" data-tokenized-contract-tab-target="dashboard">交易看板</button>
-                                <button class="cyber-btn tokenized-contract-tab-btn" data-tokenized-contract-tab-target="ledger">持仓流水</button>
-                                <button class="cyber-btn tokenized-contract-tab-btn" data-tokenized-contract-tab-target="context">标的上下文</button>
-                                <button class="cyber-btn tokenized-contract-tab-btn" data-tokenized-contract-tab-target="config">配置</button>
-                            </nav>
-
-                            <div class="tokenized-contract-tab-panel" data-tokenized-contract-tab="dashboard">
-                                <div class="paper-overview-grid tokenized-contract-grid">
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">模块</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-enabled">--</strong>
-                                        <span class="paper-kpi-sub">模式 <span id="tokenized-contract-mode">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi paper-kpi-primary">
-                                        <span class="paper-kpi-label">美东时段</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-session">--</strong>
-                                        <span class="paper-kpi-sub">LLM <span id="tokenized-contract-llm-interval">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">预算</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-budget">--</strong>
-                                        <span class="paper-kpi-sub">最大杠杆 <span id="tokenized-contract-leverage">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">关注合约</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-watchlist">--</strong>
-                                        <span class="paper-kpi-sub" id="tokenized-contract-watchlist-detail">--</span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">独立持仓</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-position-count">--</strong>
-                                        <span class="paper-kpi-sub">最近流水 <span id="tokenized-contract-trade-count">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">调度</span>
-                                        <strong class="paper-kpi-value" id="tokenized-contract-scheduler">--</strong>
-                                        <span class="paper-kpi-sub" id="tokenized-contract-next-run">--</span>
-                                    </div>
+                        <!-- SUB-TAB 1: DASHBOARD -->
+                        <div data-equity-tab-panel="dashboard">
+                            <div class="equity-kpi-grid">
+                                <div class="equity-kpi-card">
+                                    <span class="equity-kpi-label" data-i18n>模块状态</span>
+                                    <strong class="equity-kpi-value" id="equity-kpi-enabled">--</strong>
+                                    <span class="equity-kpi-sub" id="equity-kpi-mode-sub">--</span>
                                 </div>
+                                <div class="equity-kpi-card is-highlight">
+                                    <span class="equity-kpi-label" data-i18n>美东交易时段</span>
+                                    <div class="equity-kpi-value" id="equity-kpi-session">--</div>
+                                    <span class="equity-kpi-sub" id="equity-kpi-session-sub">--</span>
+                                </div>
+                                <div class="equity-kpi-card">
+                                    <span class="equity-kpi-label" data-i18n>币安美股目录</span>
+                                    <strong class="equity-kpi-value" id="equity-kpi-catalog">--</strong>
+                                    <span class="equity-kpi-sub" id="equity-kpi-catalog-sub">--</span>
+                                </div>
+                                <div class="equity-kpi-card">
+                                    <span class="equity-kpi-label" data-i18n>独立预算</span>
+                                    <strong class="equity-kpi-value" id="equity-kpi-budget">--</strong>
+                                    <span class="equity-kpi-sub" id="equity-kpi-budget-sub">--</span>
+                                </div>
+                                <div class="equity-kpi-card">
+                                    <span class="equity-kpi-label" data-i18n>独立持仓</span>
+                                    <strong class="equity-kpi-value" id="equity-kpi-positions">--</strong>
+                                    <span class="equity-kpi-sub" id="equity-kpi-positions-sub">--</span>
+                                </div>
+                                <div class="equity-kpi-card">
+                                    <span class="equity-kpi-label" data-i18n>组合调度</span>
+                                    <strong class="equity-kpi-value" id="equity-kpi-scheduler">--</strong>
+                                    <span class="equity-kpi-sub" id="equity-kpi-scheduler-sub">--</span>
+                                </div>
+                            </div>
 
-                                <div class="tokenized-contract-dashboard">
-                                    <div class="paper-table-section tokenized-contract-market">
-                                        <header class="panel-header workspace-heading">
-                                            <div>
-                                                <h2 id="tokenized-contract-market-title" class="panel-title">合约行情</h2>
-                                                <p class="workspace-subtitle">只读行情，合约同时用于 <span class="tokenized-market-scope">K 线与盘口</span>。</p>
-                                            </div>
-                                        </header>
-                                        <div class="workspace-toolbar tokenized-market-toolbar" role="group" aria-label="合约行情筛选与刷新">
-                                            <label class="workspace-field" for="tokenized-contract-symbol">合约
-                                                <select id="tokenized-contract-symbol" class="cyber-input">
-                                                    <option value="SPAXUSDT">SPAXUSDT</option>
-                                                </select>
-                                            </label>
-                                            <label class="workspace-field" for="tokenized-contract-timeframe">周期
-                                            <select id="tokenized-contract-timeframe" class="cyber-input">
-                                                <option value="1m">1m</option>
-                                                <option value="3m">3m</option>
-                                                <option value="5m" selected>5m</option>
-                                                <option value="15m">15m</option>
-                                                <option value="30m">30m</option>
+                            <div class="equity-benchmark-strip" id="equity-benchmark-strip" style="margin-top:12px;">
+                                <span class="equity-benchmark-tag" data-i18n>美股基准</span>
+                                <span class="text-dim" data-i18n>等待加载 SPYUSDT / QQQUSDT 基准行情…</span>
+                            </div>
+
+                            <div class="equity-dashboard-grid" style="margin-top:14px;">
+                                <div class="equity-card">
+                                    <div class="equity-card-head">
+                                        <div>
+                                            <h2 class="equity-card-title" data-i18n>美股永续行情与 K 线</h2>
+                                            <p class="equity-card-sub" data-i18n>按 24h 成交额排序的币安上线美股合约，支持搜索切换与多周期图表。</p>
+                                        </div>
+                                        <div class="equity-market-controls">
+                                            <input type="search" id="equity-symbol-search" class="cyber-input equity-search-input" placeholder="NVDA / TSLA" aria-label="搜索美股合约" data-i18n-attrs />
+                                            <select id="equity-symbol-select" class="cyber-input equity-symbol-select" aria-label="选择美股合约" data-i18n-attrs>
+                                                <option value="NVDAUSDT">NVDAUSDT</option>
+                                            </select>
+                                            <select id="equity-timeframe-select" class="cyber-input" aria-label="选择 K 线周期" data-i18n-attrs>
+                                                <option value="5m">5m</option>
+                                                <option value="15m" selected>15m</option>
                                                 <option value="1h">1h</option>
                                                 <option value="4h">4h</option>
                                                 <option value="1d">1d</option>
                                             </select>
-                                            </label>
-                                            <button type="button" class="cyber-btn" id="tokenized-contract-market-reload">刷新行情</button>
+                                            <button type="button" class="cyber-btn" id="equity-market-reload" data-i18n>刷新行情</button>
                                         </div>
-                                        <div class="tokenized-contract-chart">
-                                            <div id="tokenized-contract-kline-chart"></div>
-                                            <div class="tokenized-trend-empty" id="tokenized-contract-chart-empty">等待 K 线数据</div>
+                                    </div>
+                                    <div class="equity-preset-row" id="equity-dashboard-presets"></div>
+                                    <div class="equity-chart-wrap">
+                                        <div id="equity-kline-canvas" class="equity-chart-canvas"></div>
+                                        <div id="equity-chart-empty" class="equity-chart-empty" data-i18n>正在加载 K 线数据…</div>
+                                    </div>
+                                </div>
+
+                                <div class="equity-side-stack">
+                                    <div class="equity-card">
+                                        <div class="equity-card-head">
+                                            <div>
+                                                <h2 class="equity-card-title" data-i18n>盘口与指数基差</h2>
+                                                <p class="equity-card-sub" data-i18n>优先使用币安实时指数价作为标指锚定与风控输入。</p>
+                                            </div>
+                                        </div>
+                                        <div class="equity-metrics-grid">
+                                            <div class="equity-metric-cell"><span data-i18n>最新价</span><strong id="equity-ob-last" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>买一</span><strong id="equity-ob-bid" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>卖一</span><strong id="equity-ob-ask" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>买卖价差</span><strong id="equity-ob-spread" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>盘口深度</span><strong id="equity-ob-depth" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>币安指数价</span><strong id="equity-ob-index" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>标指偏离</span><strong id="equity-ob-deviation" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>资金费率</span><strong id="equity-ob-funding" translate="no">--</strong></div>
+                                            <div class="equity-metric-cell"><span data-i18n>24h 成交额</span><strong id="equity-ob-vol24h" translate="no">--</strong></div>
                                         </div>
                                     </div>
 
-                                    <div class="tokenized-contract-side">
-                                        <div class="paper-table-section">
-                                            <div class="paper-section-head">
-                                                <div>
-                                                    <div class="paper-section-title">盘口</div>
-                                                    <div class="paper-section-sub">价差和深度用于 LLM 风控输入。</div>
-                                                </div>
+                                    <div class="equity-card">
+                                        <div class="equity-card-head">
+                                            <div>
+                                                <h2 class="equity-card-title" data-i18n>结构化组合决策</h2>
+                                                <p class="equity-card-sub" data-i18n>单次 JSON 裁决 · 确定性止损与风险仓位 · 完整周期审计。</p>
                                             </div>
-                                            <div class="tokenized-selected-grid">
-                                                <div><span>最新价</span><strong id="tokenized-contract-last-price">--</strong></div>
-                                                <div><span>买一</span><strong id="tokenized-contract-bid">--</strong></div>
-                                                <div><span>卖一</span><strong id="tokenized-contract-ask">--</strong></div>
-                                                <div><span>价差</span><strong id="tokenized-contract-spread">--</strong></div>
-                                                <div><span>深度</span><strong id="tokenized-contract-depth">--</strong></div>
-                                                <div><span>刷新</span><strong id="tokenized-contract-market-refresh">--</strong></div>
-                                            </div>
+                                            <button type="button" class="cyber-btn" id="equity-decision-run" data-i18n>立即运行组合决策</button>
                                         </div>
-                                        <div class="paper-table-section">
-                                            <div class="paper-section-head">
-                                                <div>
-                                                    <h2 class="panel-title">LLM 决策</h2>
-                                                    <div class="paper-section-sub" id="tokenized-contract-decision-note">按当前执行模式运行，可能产生模型费用；执行仍需通过合约风控。</div>
-                                                </div>
-                                            </div>
-                                            <div class="workspace-toolbar tokenized-decision-toolbar">
-                                                <button type="button" class="cyber-btn" id="tokenized-contract-decision-run" aria-describedby="tokenized-contract-decision-note">立即运行 LLM</button>
-                                            </div>
-                                            <div class="tokenized-contract-result" id="tokenized-contract-last-result">--</div>
-                                            <div class="tokenized-contract-result-history" id="tokenized-contract-result-history">--</div>
+                                        <div class="equity-cycles-list" id="equity-cycles-list">
+                                            <div class="equity-empty" data-i18n>正在加载决策历史…</div>
                                         </div>
                                     </div>
                                 </div>
                             </div>
+                        </div>
 
-                            <div class="tokenized-contract-tab-panel" data-tokenized-contract-tab="context" hidden>
-                                <header class="panel-header workspace-heading">
+                        <!-- SUB-TAB 2: LEDGER -->
+                        <div data-equity-tab-panel="ledger" hidden>
+                            <div class="equity-side-stack">
+                                <div class="equity-card">
+                                    <div class="equity-card-head">
+                                        <div>
+                                            <h2 class="equity-card-title" data-i18n>美股永续独立持仓</h2>
+                                            <p class="equity-card-sub" data-i18n>仅读取美股独立持仓台账，加密监控器与 AI 组合引擎不可干涉。</p>
+                                        </div>
+                                    </div>
+                                    <div class="equity-table-wrap">
+                                        <table class="cyber-table">
+                                            <thead>
+                                                <tr>
+                                                    <th data-i18n>合约</th>
+                                                    <th data-i18n>方向</th>
+                                                    <th data-i18n>杠杆</th>
+                                                    <th data-i18n>保证金</th>
+                                                    <th data-i18n>开仓/标记价</th>
+                                                    <th data-i18n>止损与保护</th>
+                                                    <th data-i18n>目标价</th>
+                                                    <th data-i18n>持仓时长</th>
+                                                    <th data-i18n>浮盈亏</th>
+                                                    <th data-i18n>操作</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="equity-positions-body">
+                                                <tr class="paper-empty-row"><td colspan="10" data-i18n>暂无美股永续持仓</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+
+                                <div class="equity-card">
+                                    <div class="equity-card-head">
+                                        <div>
+                                            <h2 class="equity-card-title" data-i18n>美股永续成交流水</h2>
+                                            <p class="equity-card-sub" data-i18n>按 dry_run / testnet / live 分模式记录独立开平仓成交。</p>
+                                        </div>
+                                    </div>
+                                    <div class="equity-table-wrap">
+                                        <table class="cyber-table">
+                                            <thead>
+                                                <tr>
+                                                    <th data-i18n>时间</th>
+                                                    <th data-i18n>合约</th>
+                                                    <th data-i18n>动作</th>
+                                                    <th data-i18n>方向</th>
+                                                    <th data-i18n>成交价</th>
+                                                    <th data-i18n>保证金</th>
+                                                    <th data-i18n>模式</th>
+                                                    <th data-i18n>来源</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="equity-trades-body">
+                                                <tr class="paper-empty-row"><td colspan="8" data-i18n>暂无美股永续交易流水</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- SUB-TAB 3: CONTEXT -->
+                        <div data-equity-tab-panel="context" hidden>
+                            <div class="equity-card">
+                                <div class="equity-card-head">
                                     <div>
-                                        <h2 class="panel-title">标的上下文</h2>
-                                        <p class="workspace-subtitle">底层映射、长周期趋势、新闻事件与 LLM 入场前提。</p>
+                                        <h2 class="equity-card-title" data-i18n>美股标的上下文</h2>
+                                        <p class="equity-card-sub" data-i18n>币安实时指数价、长周期结构、财报/新闻事件风险与方向偏向。</p>
                                     </div>
-                                    <button type="button" class="cyber-btn" id="tokenized-contract-context-run">刷新上下文</button>
-                                </header>
-                                <div class="tokenized-context-grid" id="tokenized-contract-context-body">
-                                    <div class="tokenized-context-empty">暂无标的上下文</div>
+                                    <button type="button" class="cyber-btn" id="equity-context-run" data-i18n>刷新上下文</button>
+                                </div>
+                                <div class="equity-context-grid" id="equity-context-grid">
+                                    <div class="equity-empty" data-i18n>暂无标的上下文快照</div>
                                 </div>
                             </div>
+                        </div>
 
-                            <div class="tokenized-contract-tab-panel" data-tokenized-contract-tab="ledger" hidden>
-                                <div class="tokenized-contract-layout">
-                                    <div class="paper-table-section">
-                                        <div class="paper-section-head">
-                                            <div>
-                                                <div class="paper-section-title">合约持仓</div>
-                                                <div class="paper-section-sub">只读取 tokenized_stock_contract_positions 独立账本。</div>
-                                            </div>
-                                        </div>
-                                        <div class="paper-table-wrap tokenized-contract-table-wrap">
-                                            <table class="cyber-table paper-responsive-table">
-                                                <thead><tr><th>合约</th><th>方向</th><th>杠杆</th><th>保证金</th><th>名义价值</th><th>开仓价</th><th>浮盈亏</th><th>来源</th><th>操作</th></tr></thead>
-                                                <tbody id="tokenized-contract-positions-body"><tr class="paper-empty-row"><td colspan="9">暂无美股代币合约持仓</td></tr></tbody>
-                                            </table>
-                                        </div>
-                                    </div>
-                                    <div class="paper-table-section">
-                                        <div class="paper-section-head">
-                                            <div>
-                                                <div class="paper-section-title">合约流水</div>
-                                                <div class="paper-section-sub">LLM 决策和 dry-run/testnet/live 执行都会落在独立流水。</div>
-                                            </div>
-                                        </div>
-                                        <div class="paper-table-wrap tokenized-contract-table-wrap">
-                                            <table class="cyber-table paper-responsive-table">
-                                                <thead><tr><th>时间</th><th>合约</th><th>动作</th><th>方向</th><th>价格</th><th>保证金</th><th>来源</th></tr></thead>
-                                                <tbody id="tokenized-contract-trades-body"><tr class="paper-empty-row"><td colspan="7">暂无合约流水</td></tr></tbody>
-                                            </table>
-                                        </div>
+                        <!-- SUB-TAB 4: CONFIG & RISK -->
+                        <div data-equity-tab-panel="config" hidden>
+                            <div class="equity-card">
+                                <div class="equity-card-head">
+                                    <div>
+                                        <h2 class="equity-card-title" data-i18n>美股永续配置与风控</h2>
+                                        <p class="equity-card-sub" data-i18n>独立预算、确定性风险仓位、止损止盈参数与正式盘实盘双闸门。</p>
                                     </div>
                                 </div>
-                            </div>
 
-                            <div class="tokenized-contract-tab-panel" data-tokenized-contract-tab="config" hidden>
-                                <div class="tokenized-contract-config-grid">
-                                    <label class="paper-field paper-field-inline">
-                                        <span class="paper-field-label">启用模块</span>
-                                        <input id="tokenized-contract-config-enabled" title="关闭后停止合约决策和背景分析的自动调度；正在执行的任务正常收尾，持仓保护性监控保持运行。" type="checkbox" />
+                                <div class="equity-config-lockbar">
+                                    <span id="equity-config-lock-status" data-i18n>配置默认处于只读保护状态，防止误触修改交易模式或预算参数。</span>
+                                    <button type="button" class="cyber-btn" id="equity-config-lock-toggle" data-i18n>解锁编辑</button>
+                                </div>
+
+                                <div class="equity-preset-row" id="equity-config-presets"></div>
+
+                                <form id="equity-config-form" class="equity-config-grid" onsubmit="return false;">
+                                    <label class="equity-config-field equity-config-field-inline">
+                                        <span class="equity-config-label" data-i18n>启用美股永续模块</span>
+                                        <input id="equity-cfg-enabled" type="checkbox" />
                                     </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">Watchlist</span>
-                                        <input id="tokenized-contract-config-watchlist" type="text" class="cyber-input" placeholder="SPAXUSDT,NVDXUSDT" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">执行模式</span>
-                                        <select id="tokenized-contract-config-execution-mode" class="cyber-input">
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>执行模式</span>
+                                        <select id="equity-cfg-execution-mode" class="cyber-input">
                                             <option value="dry_run">dry_run</option>
                                             <option value="testnet">testnet</option>
                                             <option value="live">live</option>
                                         </select>
                                     </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">预算 USDT</span>
-                                        <input id="tokenized-contract-config-budget" type="number" class="cyber-input" min="0" step="1" />
+                                    <label class="equity-config-field equity-config-field-inline">
+                                        <span class="equity-config-label" data-i18n>正式盘实盘闸门 (live)</span>
+                                        <input id="equity-cfg-live-enabled" type="checkbox" />
                                     </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">最大杠杆</span>
-                                        <input id="tokenized-contract-config-max-leverage" type="number" class="cyber-input" min="1" max="10" step="1" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">单票保证金比例</span>
-                                        <input id="tokenized-contract-config-max-symbol-margin" type="number" class="cyber-input" min="0" max="1" step="0.01" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">总保证金比例</span>
-                                        <input id="tokenized-contract-config-max-total-margin" type="number" class="cyber-input" min="0" max="1" step="0.01" />
-                                    </label>
-                                    <label class="paper-field paper-field-inline">
-                                        <span class="paper-field-label">Live 闸门</span>
-                                        <input id="tokenized-contract-config-live-enabled" type="checkbox" />
-                                    </label>
-                                    <label class="paper-field paper-field-inline">
-                                        <span class="paper-field-label">标的上下文</span>
-                                        <input id="tokenized-contract-config-context-enabled" type="checkbox" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">上下文间隔分钟</span>
-                                        <input id="tokenized-contract-config-context-interval" type="number" class="cyber-input" min="5" step="5" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">新闻回看小时</span>
-                                        <input id="tokenized-contract-config-context-lookback" type="number" class="cyber-input" min="1" step="1" />
-                                    </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">单标的新闻数</span>
-                                        <input id="tokenized-contract-config-context-max-items" type="number" class="cyber-input" min="1" step="1" />
-                                    </label>
-                                    <label class="paper-field tokenized-contract-config-wide">
-                                        <span class="paper-field-label">新闻源 RSS</span>
-                                        <textarea id="tokenized-contract-config-context-feed-urls" class="cyber-input" rows="3" placeholder="每行一个 RSS/Atom URL"></textarea>
-                                    </label>
-                                    <div class="paper-field tokenized-contract-config-wide">
-                                        <div class="paper-field-label-row">
-                                            <span class="paper-field-label">底层映射</span>
-                                            <button type="button" class="cyber-btn control-btn tokenized-mini-btn" id="tokenized-contract-underlying-map-generate">根据 Watchlist 生成</button>
-                                        </div>
-                                        <div id="tokenized-contract-underlying-map-rows" class="tokenized-underlying-map-rows"></div>
-                                        <textarea id="tokenized-contract-config-underlying-map" class="cyber-input" rows="3" hidden></textarea>
-                                    </div>
-                                    <div class="paper-field">
-                                        <button class="cyber-btn control-btn" id="tokenized-contract-config-save">保存配置</button>
-                                    </div>
-                                </div><details class="module-advanced-config"><summary>高级分析与模型设置</summary><div id="tab-stock-advanced"></div></details>
-                            </div>
-                        </div>
 
-                        <div class="tokenized-decision-grid">
-                            <div class="tokenized-command-stack">
-                                <div class="paper-overview-grid tokenized-overview-grid">
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">资产数</span>
-                                        <strong class="paper-kpi-value" id="tokenized-instrument-count">--</strong>
-                                        <span class="paper-kpi-sub">xStocks 公共资产</span>
-                                    </div>
-                                    <div class="paper-kpi paper-kpi-primary">
-                                        <span class="paper-kpi-label">影子敞口</span>
-                                        <strong class="paper-kpi-value" id="tokenized-exposure">--</strong>
-                                        <span class="paper-kpi-sub">占权益 <span id="tokenized-exposure-pct">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">持仓</span>
-                                        <strong class="paper-kpi-value" id="tokenized-position-count">--</strong>
-                                        <span class="paper-kpi-sub">影子组合</span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">储备状态</span>
-                                        <strong class="paper-kpi-value" id="tokenized-reserve-status">--</strong>
-                                        <span class="paper-kpi-sub">最近查询 <span id="tokenized-reserve-symbol">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">数据健康</span>
-                                        <strong class="paper-kpi-value" id="tokenized-health-count">--</strong>
-                                        <span class="paper-kpi-sub">自动准入 <span id="tokenized-auto-health">--</span></span>
-                                    </div>
-                                    <div class="paper-kpi">
-                                        <span class="paper-kpi-label">自动影子</span>
-                                        <strong class="paper-kpi-value" id="tokenized-auto-status">--</strong>
-                                        <span class="paper-kpi-sub">Watchlist <span id="tokenized-watchlist-count">--</span></span>
-                                    </div>
-                                </div>
-
-                                <div class="tokenized-action-panel">
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">标的</span>
-                                        <input id="tokenized-symbol-input" type="text" class="cyber-input" value="AAPLx" />
+                                    <label class="equity-config-field equity-config-wide">
+                                        <span class="equity-config-label" data-i18n>监控列表 (Watchlist，逗号分隔)</span>
+                                        <input id="equity-cfg-watchlist" type="text" class="cyber-input" placeholder="NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT" />
                                     </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">影子金额</span>
-                                        <input id="tokenized-amount-input" type="number" class="cyber-input" value="100" min="1" step="1" />
+
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>独立预算 (USDT)</span>
+                                        <input id="equity-cfg-budget" type="number" class="cyber-input" min="10" step="10" />
                                     </label>
-                                    <label class="paper-field">
-                                        <span class="paper-field-label">策略账户</span>
-                                        <select id="tokenized-strategy-input" class="cyber-input">
-                                            <option value="balanced">balanced</option>
-                                            <option value="strict-s">strict-s</option>
-                                            <option value="aggressive">aggressive</option>
-                                        </select>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>最大杠杆上限 (x)</span>
+                                        <input id="equity-cfg-max-leverage" type="number" class="cyber-input" min="1" max="10" step="1" />
                                     </label>
-                                    <button class="cyber-btn control-btn" id="tokenized-check-risk">检查风险</button>
-                                    <button class="cyber-btn control-btn" id="tokenized-buy-paper">影子买入</button>
-                                </div>
-                            </div>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>最大并发持仓数</span>
+                                        <input id="equity-cfg-max-concurrent" type="number" class="cyber-input" min="1" max="10" step="1" />
+                                    </label>
 
-                            <div class="paper-table-section tokenized-trend-panel">
-                                <div class="paper-section-head tokenized-trend-head">
-                                    <div>
-                                        <div class="paper-section-title">标的趋势</div>
-                                        <div class="paper-section-sub">选中标的的缓存报价趋势、底层参考价与锚定偏离</div>
-                                    </div>
-                                    <div class="tokenized-trend-tools">
-                                        <span class="paper-count" id="tokenized-trend-symbol">AAPLx</span>
-                                        <button class="cyber-btn tokenized-mini-btn" id="tokenized-trend-refresh">刷新趋势</button>
-                                    </div>
-                                </div>
-                                <div class="tokenized-selected-grid">
-                                    <div>
-                                        <span>底层</span>
-                                        <strong id="tokenized-selected-underlying">--</strong>
-                                    </div>
-                                    <div>
-                                        <span>现价</span>
-                                        <strong id="tokenized-selected-price">--</strong>
-                                    </div>
-                                    <div>
-                                        <span>参考价</span>
-                                        <strong id="tokenized-selected-reference">--</strong>
-                                    </div>
-                                    <div>
-                                        <span>偏离</span>
-                                        <strong id="tokenized-selected-deviation">--</strong>
-                                    </div>
-                                    <div>
-                                        <span>储备</span>
-                                        <strong id="tokenized-selected-reserve">--</strong>
-                                    </div>
-                                    <div>
-                                        <span>趋势</span>
-                                        <strong id="tokenized-selected-change">--</strong>
-                                    </div>
-                                </div>
-                                <div class="tokenized-trend-chart-wrap">
-                                    <div id="tokenized-trend-chart"></div>
-                                    <div class="tokenized-trend-empty" id="tokenized-trend-empty">等待缓存趋势数据</div>
-                                </div>
-                            </div>
-                        </div>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>单标的保证金占比上限</span>
+                                        <input id="equity-cfg-max-symbol-margin" type="number" class="cyber-input" min="0.05" max="1" step="0.05" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>总保证金占比上限</span>
+                                        <input id="equity-cfg-max-total-margin" type="number" class="cyber-input" min="0.05" max="1" step="0.05" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>单笔风险预算 (%)</span>
+                                        <input id="equity-cfg-risk-percent" type="number" class="cyber-input" min="0.1" max="5" step="0.1" />
+                                    </label>
 
-                        <div class="tokenized-layout">
-                            <div class="paper-table-section tokenized-assets-section">
-                                <div class="paper-section-head">
-                                    <div>
-                                        <div class="paper-section-title">资产与锚定</div>
-                                        <div class="paper-section-sub">价格、底层、multiplier 与储备证明状态</div>
-                                    </div>
-                                    <span class="paper-count"><span id="tokenized-assets-count">0</span> 项</span>
-                                </div>
-                                <div class="paper-table-wrap tokenized-table-wrap">
-                                    <table class="cyber-table paper-responsive-table tokenized-assets-table">
-                                        <thead><tr><th>Symbol</th><th>底层</th><th>价格</th><th>参考价</th><th>偏离</th><th>Multiplier</th><th>储备</th><th>操作</th></tr></thead>
-                                        <tbody id="tokenized-assets-body"><tr class="paper-empty-row"><td colspan="8">等待加载资产</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>止损 ATR 倍数</span>
+                                        <input id="equity-cfg-stop-atr-mult" type="number" class="cyber-input" min="0.5" max="6" step="0.1" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>目标止盈盈亏比 (R)</span>
+                                        <input id="equity-cfg-tp-r-mult" type="number" class="cyber-input" min="1" max="10" step="0.1" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>最大持仓时长 (小时)</span>
+                                        <input id="equity-cfg-max-holding-hours" type="number" class="cyber-input" min="1" max="720" step="1" />
+                                    </label>
 
-                            <div class="paper-table-section tokenized-positions-section">
-                                <div class="paper-section-head">
-                                    <div>
-                                        <div class="paper-section-title">影子持仓</div>
-                                        <div class="paper-section-sub">按 xStocks quote 估值，不代表真实账户资产</div>
-                                    </div>
-                                    <span class="paper-count"><span id="tokenized-paper-positions-count">0</span> 个</span>
-                                </div>
-                                <div class="paper-table-wrap tokenized-table-wrap">
-                                    <table class="cyber-table paper-responsive-table tokenized-positions-table">
-                                        <thead><tr><th>标的</th><th>策略</th><th>数量</th><th>成本/现价</th><th>浮盈亏</th><th>操作</th></tr></thead>
-                                        <tbody id="tokenized-positions-body"><tr class="paper-empty-row"><td colspan="6">暂无代币化股票持仓</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </div>
+                                    <label class="equity-config-field equity-config-field-inline">
+                                        <span class="equity-config-label" data-i18n>启用标的上下文分析</span>
+                                        <input id="equity-cfg-context-enabled" type="checkbox" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>上下文刷新间隔 (分钟)</span>
+                                        <input id="equity-cfg-context-interval" type="number" class="cyber-input" min="5" step="5" />
+                                    </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>新闻回看窗口 (小时)</span>
+                                        <input id="equity-cfg-context-lookback" type="number" class="cyber-input" min="1" step="1" />
+                                    </label>
 
-                        <div class="tokenized-suggestions-grid">
-                            <div class="paper-table-section tokenized-rebalance-section">
-                                <div class="paper-section-head">
-                                    <div>
-                                        <div class="paper-section-title">调仓建议</div>
-                                        <div class="paper-section-sub">目标权重 suggest-only；可逐条人工确认影子执行</div>
-                                    </div>
-                                    <span class="paper-count"><span id="tokenized-rebalance-count">0</span> 条 · <span id="tokenized-rebalance-status">--</span></span>
-                                </div>
-                                <div class="paper-table-wrap tokenized-table-wrap">
-                                    <table class="cyber-table paper-responsive-table tokenized-rebalance-table">
-                                        <thead><tr><th>标的</th><th>当前</th><th>目标</th><th>偏离</th><th>建议</th><th>金额</th><th>数量</th><th>状态</th><th>操作</th></tr></thead>
-                                        <tbody id="tokenized-rebalance-body"><tr class="paper-empty-row"><td colspan="9">暂无调仓建议</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
+                                    <label class="equity-config-field equity-config-wide">
+                                        <span class="equity-config-label" data-i18n>美股新闻 RSS 源（每行一个 URL）</span>
+                                        <textarea id="equity-cfg-context-feeds" class="cyber-input" rows="3" placeholder="https://..." ></textarea>
+                                    </label>
+                                </form>
 
-                            <div class="paper-table-section tokenized-exit-section">
-                                <div class="paper-section-head">
-                                    <div>
-                                        <div class="paper-section-title">退出建议</div>
-                                        <div class="paper-section-sub">持仓健康、止盈止损、参考价/储备与目标权重偏离建议</div>
-                                    </div>
-                                    <span class="paper-count"><span id="tokenized-exit-count">0</span> 条 · <span id="tokenized-exit-status">--</span></span>
+                                <div class="equity-config-actions">
+                                    <span class="equity-refresh-meta" id="equity-live-gate-hint" data-i18n>正式盘实盘切换需要服务端环境变量与中文短语双重确认。</span>
+                                    <button type="button" class="cyber-btn control-btn" id="equity-config-save" disabled data-i18n>保存配置</button>
                                 </div>
-                                <div class="paper-table-wrap tokenized-table-wrap">
-                                    <table class="cyber-table paper-responsive-table tokenized-exit-table">
-                                        <thead><tr><th>标的</th><th>占比</th><th>浮盈亏</th><th>持仓</th><th>建议</th><th>金额</th><th>数量</th><th>状态</th><th>操作</th></tr></thead>
-                                        <tbody id="tokenized-exit-body"><tr class="paper-empty-row"><td colspan="9">暂无退出建议</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="paper-table-section">
-                            <div class="paper-section-head">
-                                <div>
-                                    <div class="paper-section-title">自动状态</div>
-                                    <div class="paper-section-sub">watchlist 自动影子执行状态、最近阻断原因与冷却时间</div>
-                                </div>
-                                <span class="paper-count"><span id="tokenized-auto-state-count">0</span> 项</span>
-                            </div>
-                            <div class="paper-table-wrap tokenized-table-wrap">
-                                <table class="cyber-table paper-responsive-table">
-                                    <thead><tr><th>标的</th><th>动作</th><th>原因</th><th>冷却到</th><th>最近买入</th><th>更新时间</th></tr></thead>
-                                    <tbody id="tokenized-auto-state-body"><tr class="paper-empty-row"><td colspan="6">暂无自动状态</td></tr></tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        <div class="paper-table-section">
-                            <div class="paper-section-head">
-                                <div>
-                                    <div class="paper-section-title">复盘归因</div>
-                                    <div class="paper-section-sub">按来源、策略和标的汇总影子交易表现</div>
-                                </div>
-                                <span class="paper-count"><span id="tokenized-performance-count">0</span> 组</span>
-                            </div>
-                            <div class="paper-table-wrap">
-                                <table class="cyber-table paper-responsive-table">
-                                    <thead><tr><th>标的</th><th>来源</th><th>策略</th><th>开/平</th><th>胜率</th><th>已实现</th><th>未实现</th><th>费用</th><th>均持仓</th></tr></thead>
-                                    <tbody id="tokenized-performance-body"><tr class="paper-empty-row"><td colspan="9">暂无复盘数据</td></tr></tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        <div class="paper-table-section">
-                            <div class="paper-section-head">
-                                <div>
-                                    <div class="paper-section-title">调仓流水</div>
-                                    <div class="paper-section-sub">买入、卖出、调仓与风控拒绝记录</div>
-                                </div>
-                                <span class="paper-count"><span id="tokenized-trades-count">0</span> 条</span>
-                            </div>
-                            <div class="paper-table-wrap">
-                                <table class="cyber-table paper-responsive-table">
-                                    <thead><tr><th>时间</th><th>标的</th><th>动作</th><th>价格</th><th>数量</th><th>金额</th><th>盈亏</th></tr></thead>
-                                    <tbody id="tokenized-trades-body"><tr class="paper-empty-row"><td colspan="7">暂无流水</td></tr></tbody>
-                                </table>
                             </div>
                         </div>
                     </section>
@@ -4959,11 +4809,12 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261214-dialog2"></script>
+    <script src="/js/portfolio.js?v=20261215-equity1"></script>
     <script src="/js/portfolio-monitor.js?v=20261214-admission1"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261214-dialog1"></script>
+    <script src="/js/main.js?v=20261215-equity1"></script>
+    <script src="/js/us-equity-perp.js?v=20261215-equity2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>

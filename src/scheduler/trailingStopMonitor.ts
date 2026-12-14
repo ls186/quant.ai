@@ -64,6 +64,8 @@ import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
+import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { quantEnvironment } from "../quant/environment";
 import { computeVolatility, getCachedCandles, getCooldownMs, getMinHoldMs, inCooldown, markCooldown, getStopLossPriorityBuffer, computeTrendStrength, clearMonitoringCache, tryAcquireSymbolActionLock, releaseSymbolActionLock } from "../utils/monitoring";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { resolvePositionMonitorOwnership } from "../quant/executionContext";
@@ -335,9 +337,10 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
       }
     }
     
-    // 2. 获取所有持仓
+    // 2. 获取所有持仓（过滤美股永续独立台账持仓）
     const gatePositions = positionsSnapshot ?? await exchangeClient.getPositions();
-    const activePositions = gatePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+    const rawActivePositions = gatePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+    const activePositions = await filterOutTokenizedStockExchangePositions(dbClient, quantEnvironment().id, rawActivePositions);
     
     if (activePositions.length === 0) {
       // 清空内存记录

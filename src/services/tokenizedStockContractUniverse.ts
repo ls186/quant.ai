@@ -1,14 +1,91 @@
 import { getTradableUniverse } from "../system/tradableUniverse";
 import {
+	type IExchangeClient,
 	createExchangeClient,
 	createExchangeClientForExecutionMode,
 	getExchangeType,
 } from "./exchangeClient";
 import {
+	type TokenizedStockContractExecutionMode,
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
 	normalizeTokenizedStockContract,
+	registerDynamicTokenizedStockBaseSymbols,
 } from "./tokenizedStockContractConfig";
+
+export interface BinanceUsEquityPresetGroup {
+	id: string;
+	label: string;
+	description: string;
+	symbols: string[];
+}
+
+export const BINANCE_US_EQUITY_PRESETS: BinanceUsEquityPresetGroup[] = [
+	{
+		id: "tech_leaders",
+		label: "科技龙头",
+		description: "高流动性美股科技核心标的",
+		symbols: [
+			"NVDAUSDT",
+			"TSLAUSDT",
+			"AMZNUSDT",
+			"METAUSDT",
+			"GOOGLUSDT",
+			"AAPLUSDT",
+			"MSFTUSDT",
+			"AMDUSDT",
+			"PLTRUSDT",
+			"MUUSDT",
+		],
+	},
+	{
+		id: "crypto_proxies",
+		label: "加密概念",
+		description: "与数字资产高度联动的上市标的",
+		symbols: ["COINUSDT", "MSTRUSDT", "HOODUSDT", "CRCLUSDT"],
+	},
+	{
+		id: "index_etfs",
+		label: "宽基与ETF",
+		description: "美股指数基准与行业 ETF 永续合约",
+		symbols: ["SPYUSDT", "QQQUSDT", "SOXLUSDT", "SOXSUSDT", "INTCUSDT"],
+	},
+];
+
+export interface BinanceUsEquityCatalogItem {
+	symbol: string;
+	contract: string;
+	baseSymbol: string;
+	status: string;
+	contractType: string;
+	underlyingType: string;
+	lastPrice: number | null;
+	changePercent24h: number | null;
+	quoteVolume24h: number | null;
+	orderSizeMin?: number;
+	lotSize?: number;
+	minNotional?: number;
+	tickSize?: number;
+	inWatchlist?: boolean;
+}
+
+export interface BinanceUsEquityCatalogResult {
+	exchange: "gate" | "okx" | "binance";
+	executionMode: TokenizedStockContractExecutionMode;
+	items: BinanceUsEquityCatalogItem[];
+	presets: Array<
+		BinanceUsEquityPresetGroup & {
+			availableSymbols: string[];
+		}
+	>;
+	generatedAt: string;
+}
+
+const CATALOG_CACHE_TTL_MS = 60_000;
+const catalogCache = new Map<
+	string,
+	{ expiresAt: number; data: BinanceUsEquityCatalogResult }
+>();
 
 export interface TokenizedStockUniverseContract {
 	name?: string;
@@ -179,27 +256,173 @@ export async function resolveTokenizedStockContractUniverse(input: {
 	});
 }
 
-export async function getTokenizedStockContractUniverse(): Promise<TokenizedStockUniverseResult> {
-	const settings = await getTokenizedStockContractSettings();
-	const exchange = getExchangeType();
-	const client = settings.executionMode === "dry_run"
-		? createExchangeClient()
-		: createExchangeClientForExecutionMode(settings.executionMode);
+function toOptionalFinite(value: unknown): number | null {
+	const num = Number(value);
+	return Number.isFinite(num) ? num : null;
+}
+
+function registerDiscoveredEquityContracts(
+	contracts: TokenizedStockUniverseContract[],
+): void {
+	const bases = contracts
+		.map((raw) => normalizeTokenizedStockContract(getRawContractName(raw)).baseSymbol)
+		.filter(Boolean);
+	if (bases.length > 0) {
+		registerDynamicTokenizedStockBaseSymbols(bases);
+	}
+}
+
+async function loadExchangeEquityContracts(
+	client: Partial<IExchangeClient>,
+	exchange: "gate" | "okx" | "binance",
+): Promise<TokenizedStockUniverseContract[]> {
+	if (exchange === "binance" && typeof client.getTradFiEquityContracts === "function") {
+		const tradFi = await client.getTradFiEquityContracts().catch(() => []);
+		if (Array.isArray(tradFi) && tradFi.length > 0) {
+			registerDiscoveredEquityContracts(tradFi as TokenizedStockUniverseContract[]);
+			return tradFi as TokenizedStockUniverseContract[];
+		}
+	}
 	const tradableUniverseEntries = await getTradableUniverse().catch(() => []);
 	const exchangeContracts =
 		tradableUniverseEntries.length > 0
 			? []
-			: ((await client.getAllContracts()) as
+			: ((await client.getAllContracts?.().catch(() => [])) as
 					| TokenizedStockUniverseContract[]
 					| undefined);
-	const contracts = resolveTokenizedStockContractRawContracts({
+	return resolveTokenizedStockContractRawContracts({
 		tradableUniverseEntries,
 		exchangeContracts: Array.isArray(exchangeContracts) ? exchangeContracts : [],
 	});
+}
+
+export async function getTokenizedStockContractUniverse(options?: {
+	client?: Partial<IExchangeClient>;
+	exchange?: "gate" | "okx" | "binance";
+}): Promise<TokenizedStockUniverseResult> {
+	const settings = await getTokenizedStockContractSettings();
+	const exchange = options?.exchange || getExchangeType();
+	const client =
+		options?.client ||
+		(settings.executionMode === "dry_run"
+			? createExchangeClient()
+			: createExchangeClientForExecutionMode(settings.executionMode));
+	const contracts = await loadExchangeEquityContracts(client, exchange);
 	return resolveTokenizedStockContractUniverse({
 		watchlist: settings.watchlist,
 		contracts: Array.isArray(contracts) ? contracts : [],
 		exchange,
-		getContractInfo: (contract) => client.getContractInfo(contract),
+		getContractInfo: client.getContractInfo
+			? (contract) => client.getContractInfo!(contract)
+			: undefined,
 	});
+}
+
+export async function getBinanceUsEquityCatalog(options?: {
+	client?: Partial<IExchangeClient>;
+	exchange?: "gate" | "okx" | "binance";
+	executionMode?: TokenizedStockContractExecutionMode;
+	watchlistSymbols?: string[];
+	forceRefresh?: boolean;
+}): Promise<BinanceUsEquityCatalogResult> {
+	const settings = await getTokenizedStockContractSettings();
+	const exchange = options?.exchange || getExchangeType();
+	const executionMode = options?.executionMode || settings.executionMode;
+	const cacheKey = `${exchange}:${executionMode}`;
+	const watchlistSet = new Set(
+		(options?.watchlistSymbols || settings.watchlist.map((item) => item.symbol)).map(
+			(s) => normalizeTokenizedStockContract(s).symbol,
+		),
+	);
+	const now = Date.now();
+	const cached = !options?.client && !options?.forceRefresh ? catalogCache.get(cacheKey) : undefined;
+	if (cached && cached.expiresAt > now) {
+		return {
+			...cached.data,
+			items: cached.data.items.map((item) => ({
+				...item,
+				inWatchlist: watchlistSet.has(item.symbol),
+			})),
+		};
+	}
+
+	const client =
+		options?.client ||
+		(executionMode === "dry_run"
+			? createExchangeClient()
+			: createExchangeClientForExecutionMode(executionMode));
+	const rawContracts = await loadExchangeEquityContracts(client, exchange);
+
+	const tickerMap = new Map<
+		string,
+		{ lastPrice: number | null; changePercent24h: number | null; quoteVolume24h: number | null }
+	>();
+	if (typeof client.getWhitelistRankingTickers === "function") {
+		const tickers = await client.getWhitelistRankingTickers(false).catch(() => []);
+		for (const row of Array.isArray(tickers) ? tickers : []) {
+			const symbol = String(row?.symbol || row?.contract || "").trim().toUpperCase();
+			if (!symbol) continue;
+			const norm = normalizeTokenizedStockContract(symbol);
+			if (!norm.symbol) continue;
+			tickerMap.set(norm.symbol, {
+				lastPrice: toOptionalFinite(row.lastPrice ?? row.last ?? row.c),
+				changePercent24h: toOptionalFinite(row.priceChangePercent ?? row.change_percentage),
+				quoteVolume24h: toOptionalFinite(row.quoteVolume ?? row.volume_24h_quote),
+			});
+		}
+	}
+
+	const items: BinanceUsEquityCatalogItem[] = [];
+	const seen = new Set<string>();
+	for (const raw of rawContracts) {
+		const norm = normalizeTokenizedStockContract(getRawContractName(raw));
+		if (!norm.symbol || seen.has(norm.symbol)) continue;
+		const status = normalizeStatus(raw) || "TRADING";
+		if (!isTradingStatus(status)) continue;
+		seen.add(norm.symbol);
+		const ticker = tickerMap.get(norm.symbol);
+		items.push({
+			symbol: norm.symbol,
+			contract: norm.contract,
+			baseSymbol: norm.baseSymbol,
+			status,
+			contractType: String(raw.contractType || "TRADIFI_PERPETUAL"),
+			underlyingType: String(raw.underlyingType || "EQUITY"),
+			lastPrice: ticker?.lastPrice ?? null,
+			changePercent24h: ticker?.changePercent24h ?? null,
+			quoteVolume24h: ticker?.quoteVolume24h ?? null,
+			orderSizeMin: toNumber(raw.orderSizeMin ?? raw.order_size_min ?? raw.minSz),
+			lotSize: toNumber(raw.lotSize ?? raw.lot_size ?? raw.lotSz),
+			minNotional: toNumber(raw.minNotional ?? raw.min_notional),
+			tickSize: toNumber(raw.tickSize ?? raw.order_price_round),
+			inWatchlist: watchlistSet.has(norm.symbol),
+		});
+	}
+
+	items.sort((a, b) => {
+		const volDiff = (b.quoteVolume24h ?? -1) - (a.quoteVolume24h ?? -1);
+		if (volDiff !== 0) return volDiff;
+		return a.symbol.localeCompare(b.symbol);
+	});
+
+	const availableSet = new Set(items.map((item) => item.symbol));
+	const presets = BINANCE_US_EQUITY_PRESETS.map((group) => ({
+		...group,
+		availableSymbols: group.symbols.filter((sym) => availableSet.has(sym)),
+	}));
+
+	const result: BinanceUsEquityCatalogResult = {
+		exchange,
+		executionMode,
+		items,
+		presets,
+		generatedAt: new Date().toISOString(),
+	};
+	if (!options?.client) {
+		catalogCache.set(cacheKey, {
+			expiresAt: now + CATALOG_CACHE_TTL_MS,
+			data: result,
+		});
+	}
+	return result;
 }

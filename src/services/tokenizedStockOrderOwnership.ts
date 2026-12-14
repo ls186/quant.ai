@@ -32,7 +32,7 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
       args: [environmentId],
     }) : { rows: [] },
     names.has("tokenized_stock_contract_positions") ? db.execute(
-      "SELECT position_id,contract,side,quantity,metadata_json FROM tokenized_stock_contract_positions WHERE status='OPEN' AND quantity>0",
+      "SELECT * FROM tokenized_stock_contract_positions WHERE status='OPEN' AND quantity>0",
     ) : { rows: [] },
   ]);
   let legacyUnattributed = false;
@@ -50,7 +50,23 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
     if (row.side !== "long" && row.side !== "short") throw new Error("美股代币合约持仓方向无效");
     const quantity = Number(row.quantity);
     if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("美股代币合约持仓数量无效");
-    return [{ positionId: String(row.position_id), contract, symbol, side: row.side as "long" | "short", quantity }];
+    const stopLossNum = Number(row.stop_loss ?? metadata.stopLoss);
+    const takeProfitNum = Number(row.take_profit ?? metadata.takeProfit);
+    const entryPriceNum = Number(row.entry_price);
+    const leverageNum = Number(row.leverage);
+    const nativeStopOrderId = String(row.native_stop_order_id ?? metadata.nativeStopOrderId ?? "").trim() || undefined;
+    return [{
+      positionId: String(row.position_id),
+      contract,
+      symbol,
+      side: row.side as "long" | "short",
+      quantity,
+      entryPrice: Number.isFinite(entryPriceNum) && entryPriceNum > 0 ? entryPriceNum : undefined,
+      leverage: Number.isFinite(leverageNum) && leverageNum > 0 ? leverageNum : undefined,
+      stopLoss: Number.isFinite(stopLossNum) && stopLossNum > 0 ? stopLossNum : null,
+      takeProfit: Number.isFinite(takeProfitNum) && takeProfitNum > 0 ? takeProfitNum : null,
+      nativeStopOrderId,
+    }];
   });
   return {
     pending: orders.rows.map(row => ({
@@ -61,4 +77,21 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
     legacyUnattributed,
     legacySymbols: [...legacySymbols],
   };
+}
+
+export async function filterOutTokenizedStockExchangePositions<
+  T extends { contract?: string | null; size?: string | number | null; positionSide?: string | null; posSide?: string | null },
+>(db: Pick<Client, "execute">, environmentId: string, exchangePositions: T[]): Promise<T[]> {
+  if (!exchangePositions.length) return exchangePositions;
+  const ownership = await readTokenizedStockExecutionOwnership(db, environmentId).catch(() => null);
+  if (!ownership || !ownership.positions.length) return exchangePositions;
+  const ownedKeys = new Set(
+    ownership.positions.map((pos) => `${pos.contract.toUpperCase()}:${pos.side}`),
+  );
+  return exchangePositions.filter((pos) => {
+    const contract = String(pos.contract || "").trim().toUpperCase();
+    const rawSide = String(pos.positionSide || pos.posSide || "").toLowerCase();
+    const side = rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(pos.size || 0) < 0 ? "short" : "long";
+    return !ownedKeys.has(`${contract}:${side}`);
+  });
 }

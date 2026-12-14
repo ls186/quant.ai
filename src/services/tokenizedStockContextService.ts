@@ -214,8 +214,20 @@ function jsonObject(value: unknown): Record<string, unknown> {
 function arrayText(value: unknown, max = 8): string[] {
 	const arr = Array.isArray(value) ? value : value ? [value] : [];
 	return arr
-		.map((item) => stripNewsHtml(item))
-		.filter(Boolean)
+		.map((item) => {
+			if (item && typeof item === "object" && !Array.isArray(item)) {
+				const rec = item as Record<string, unknown>;
+				const parts = [
+					rec.title ?? rec.event ?? rec.headline ?? rec.summary ?? rec.text ?? "",
+					rec.publishedAt ?? rec.time ?? rec.date ?? "",
+				]
+					.map((v) => stripNewsHtml(v))
+					.filter(Boolean);
+				return parts.join(" · ");
+			}
+			return stripNewsHtml(item);
+		})
+		.filter((text) => Boolean(text) && text !== "[object Object]")
 		.slice(0, max);
 }
 
@@ -296,6 +308,32 @@ export function parseTokenizedStockUnderlyingMap(
 	return out;
 }
 
+const DEFAULT_BINANCE_EQUITY_UNDERLYINGS: Record<
+	string,
+	{ ticker: string; name: string; keywords: string[] }
+> = {
+	NVDAUSDT: { ticker: "NVDA", name: "NVIDIA", keywords: ["NVDA", "NVIDIA", "GeForce", "AI chip"] },
+	TSLAUSDT: { ticker: "TSLA", name: "Tesla", keywords: ["TSLA", "Tesla", "Elon Musk", "EV"] },
+	SPYUSDT: { ticker: "SPY", name: "SPDR S&P 500 ETF", keywords: ["SPY", "S&P 500", "SPX"] },
+	QQQUSDT: { ticker: "QQQ", name: "Invesco QQQ Trust", keywords: ["QQQ", "Nasdaq 100", "NDX"] },
+	AAPLUSDT: { ticker: "AAPL", name: "Apple", keywords: ["AAPL", "Apple", "iPhone"] },
+	MSFTUSDT: { ticker: "MSFT", name: "Microsoft", keywords: ["MSFT", "Microsoft", "Azure"] },
+	AMZNUSDT: { ticker: "AMZN", name: "Amazon", keywords: ["AMZN", "Amazon", "AWS"] },
+	METAUSDT: { ticker: "META", name: "Meta Platforms", keywords: ["META", "Meta", "Facebook", "Instagram"] },
+	GOOGLUSDT: { ticker: "GOOGL", name: "Alphabet", keywords: ["GOOGL", "Alphabet", "Google"] },
+	AMDUSDT: { ticker: "AMD", name: "AMD", keywords: ["AMD", "Advanced Micro Devices"] },
+	COINUSDT: { ticker: "COIN", name: "Coinbase", keywords: ["COIN", "Coinbase"] },
+	MSTRUSDT: { ticker: "MSTR", name: "Strategy (MicroStrategy)", keywords: ["MSTR", "MicroStrategy", "Strategy"] },
+	PLTRUSDT: { ticker: "PLTR", name: "Palantir", keywords: ["PLTR", "Palantir"] },
+	HOODUSDT: { ticker: "HOOD", name: "Robinhood", keywords: ["HOOD", "Robinhood"] },
+	INTCUSDT: { ticker: "INTC", name: "Intel", keywords: ["INTC", "Intel"] },
+	SOXLUSDT: { ticker: "SOXL", name: "Direxion Daily Semiconductor Bull 3X", keywords: ["SOXL", "Semiconductor", "SOX"] },
+	SOXSUSDT: { ticker: "SOXS", name: "Direxion Daily Semiconductor Bear 3X", keywords: ["SOXS", "Semiconductor", "SOX"] },
+	MUUSDT: { ticker: "MU", name: "Micron Technology", keywords: ["MU", "Micron", "HBM"] },
+	CRCLUSDT: { ticker: "CRCL", name: "Circle", keywords: ["CRCL", "Circle", "USDC"] },
+	NFLXUSDT: { ticker: "NFLX", name: "Netflix", keywords: ["NFLX", "Netflix"] },
+};
+
 export function resolveTokenizedStockUnderlying(
 	symbol: string,
 	map: TokenizedStockUnderlyingMap,
@@ -313,8 +351,20 @@ export function resolveTokenizedStockUnderlying(
 			mappingQuality: "configured",
 		};
 	}
+	const builtin = DEFAULT_BINANCE_EQUITY_UNDERLYINGS[normalized.symbol];
+	if (builtin) {
+		return {
+			contractSymbol: normalized.symbol,
+			ticker: builtin.ticker,
+			name: builtin.name,
+			keywords: Array.from(new Set([builtin.ticker, builtin.name, ...builtin.keywords])),
+			mappingQuality: "configured",
+		};
+	}
 	const fallback =
-		normalized.baseSymbol || normalized.symbol.replace(/USDT$/i, "");
+		normalizeUnderlyingSymbol(normalized.baseSymbol || normalized.symbol.replace(/USDT$/i, "")) ||
+		normalized.baseSymbol ||
+		normalized.symbol.replace(/USDT$/i, "");
 	return {
 		contractSymbol: normalized.symbol || fallback,
 		ticker: fallback,
@@ -895,21 +945,36 @@ export async function summarizeTokenizedStockContextWithLlm(input: {
 async function resolveExchangeIndexReference(
 	contract: TokenizedStockContractRef,
 	client: Partial<Pick<IExchangeClient, "getFuturesTicker">>,
+	session?: TokenizedStockSessionInfo,
 ): Promise<TokenizedEquityReferencePrice | undefined> {
 	if (!client.getFuturesTicker) return undefined;
 	const ticker = await client.getFuturesTicker(contract.contract);
 	const price = Number(ticker?.indexPrice ?? ticker?.index_price);
 	if (!Number.isFinite(price) || price <= 0) return undefined;
+	const markPrice = Number(ticker?.markPrice ?? ticker?.mark_price);
+	const fundingRate = Number(ticker?.fundingRate ?? ticker?.funding_rate);
+	const marketSession: TokenizedEquityReferencePrice["marketSession"] =
+		session?.session === "regular"
+			? "open"
+			: session?.session === "closed"
+				? "closed"
+				: session?.session
+					? "delayed"
+					: "unknown";
 	return {
-		underlyingSymbol: contract.baseSymbol,
+		underlyingSymbol: normalizeUnderlyingSymbol(contract.baseSymbol) || contract.baseSymbol,
 		price,
 		currency: "USD",
-		provider: "exchange_index",
-		marketSession: "unknown",
+		provider: "binance_index",
+		marketSession,
 		stale: false,
 		timestamp: new Date().toISOString(),
 		ageMinutes: 0,
-		raw: { contract: contract.contract },
+		raw: {
+			contract: contract.contract,
+			markPrice: Number.isFinite(markPrice) && markPrice > 0 ? markPrice : undefined,
+			fundingRate: Number.isFinite(fundingRate) ? fundingRate : undefined,
+		},
 	};
 }
 
@@ -1127,6 +1192,7 @@ export async function runTokenizedStockContextScan(
 				referencePrice = await resolveExchangeIndexReference(
 					contract,
 					candleClient,
+					session,
 				).catch(() => undefined);
 				if (!referencePrice) {
 					referencePrice = await resolveContextReferencePrice(

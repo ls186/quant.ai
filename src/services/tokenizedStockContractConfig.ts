@@ -19,6 +19,11 @@ export interface TokenizedStockContractSettings {
 	maxSymbolMarginPct: number;
 	maxTotalMarginPct: number;
 	liveEnabled: boolean;
+	riskPercent: number;
+	stopAtrMult: number;
+	takeProfitRMultiple: number;
+	maxHoldingHours: number;
+	maxConcurrentPositions: number;
 }
 
 export interface TokenizedStockContractConfigPayload {
@@ -30,6 +35,17 @@ export interface TokenizedStockContractConfigPayload {
 	maxSymbolMarginPct: number;
 	maxTotalMarginPct: number;
 	liveEnabled: boolean;
+	riskPercent?: number;
+	stopAtrMult?: number;
+	takeProfitRMultiple?: number;
+	maxHoldingHours?: number;
+	maxConcurrentPositions?: number;
+}
+
+export const TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE = "确认启用美股永续正式盘实盘执行";
+
+export function isTokenizedStockLiveExecutionAllowed(): boolean {
+	return process.env.TOKENIZED_STOCK_ALLOW_LIVE_EXECUTION?.trim().toLowerCase() === "true";
 }
 
 export const TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS = [
@@ -41,12 +57,41 @@ export const TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS = [
 	"TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT",
 	"TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT",
 	"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",
+	"TOKENIZED_STOCK_CONTRACT_RISK_PERCENT",
+	"TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT",
+	"TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE",
+	"TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS",
+	"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
 ] as const;
 
 const DEFAULT_MAX_LEVERAGE = 2;
 const DEFAULT_MAX_SYMBOL_MARGIN_PCT = 0.08;
 const DEFAULT_MAX_TOTAL_MARGIN_PCT = 0.2;
+const DEFAULT_RISK_PERCENT = 0.5;
+const DEFAULT_STOP_ATR_MULT = 2.0;
+const DEFAULT_TP_R_MULTIPLE = 2.5;
+const DEFAULT_MAX_HOLDING_HOURS = 72;
+const DEFAULT_MAX_CONCURRENT_POSITIONS = 2;
 const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
+	// Binance US Equity USDT Perpetuals (TRADIFI_PERPETUAL / EQUITY)
+	"NVDA",
+	"TSLA",
+	"SPY",
+	"QQQ",
+	"AAPL",
+	"MSFT",
+	"AMZN",
+	"META",
+	"GOOGL",
+	"AMD",
+	"COIN",
+	"MSTR",
+	"PLTR",
+	"HOOD",
+	"INTC",
+	"SOXL",
+	"MU",
+	// Legacy xStocks / Gate / OKX aliases
 	"SPAX",
 	"NVDX",
 	"TSLX",
@@ -54,6 +99,14 @@ const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
 	"QQQX",
 	"APPLX",
 ];
+const dynamicEquityBaseSymbols = new Set<string>();
+
+export function registerDynamicTokenizedStockBaseSymbols(bases: Iterable<string>): void {
+	for (const raw of bases) {
+		const base = normalizeTokenizedStockContract(raw).baseSymbol;
+		if (base) dynamicEquityBaseSymbols.add(base);
+	}
+}
 
 function parseBoolean(value: unknown, fallback = false): boolean {
 	const text = String(value ?? "")
@@ -114,12 +167,14 @@ function getTokenizedStockContractBaseSet(): Set<string> {
 		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST || "",
 		DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES.join(","),
 	].join(",");
-	return new Set(
+	const set = new Set(
 		raw
 			.split(/[,\s]+/)
 			.map((item) => normalizeTokenizedStockContract(item).baseSymbol)
 			.filter(Boolean),
 	);
+	for (const base of dynamicEquityBaseSymbols) set.add(base);
+	return set;
 }
 
 export function isTokenizedStockContractBaseSymbol(input: string): boolean {
@@ -155,9 +210,14 @@ export function normalizeTokenizedStockContractConfigPayload(
 		executionMode: parseExecutionMode(input.executionMode),
 		budgetUsdt: Math.max(0, finiteNumber(input.budgetUsdt, 0)),
 		maxLeverage: Math.max(1, Math.min(10, finiteNumber(input.maxLeverage, DEFAULT_MAX_LEVERAGE))),
-		maxSymbolMarginPct: Math.max(0, finiteNumber(input.maxSymbolMarginPct, DEFAULT_MAX_SYMBOL_MARGIN_PCT)),
-		maxTotalMarginPct: Math.max(0, finiteNumber(input.maxTotalMarginPct, DEFAULT_MAX_TOTAL_MARGIN_PCT)),
+		maxSymbolMarginPct: Math.max(0, Math.min(1, finiteNumber(input.maxSymbolMarginPct, DEFAULT_MAX_SYMBOL_MARGIN_PCT))),
+		maxTotalMarginPct: Math.max(0, Math.min(1, finiteNumber(input.maxTotalMarginPct, DEFAULT_MAX_TOTAL_MARGIN_PCT))),
 		liveEnabled: parseBoolean(input.liveEnabled, false),
+		riskPercent: Math.max(0.1, Math.min(2.0, finiteNumber(input.riskPercent, DEFAULT_RISK_PERCENT))),
+		stopAtrMult: Math.max(1.0, Math.min(5.0, finiteNumber(input.stopAtrMult, DEFAULT_STOP_ATR_MULT))),
+		takeProfitRMultiple: Math.max(1.0, Math.min(6.0, finiteNumber(input.takeProfitRMultiple, DEFAULT_TP_R_MULTIPLE))),
+		maxHoldingHours: Math.max(4, Math.min(336, Math.round(finiteNumber(input.maxHoldingHours, DEFAULT_MAX_HOLDING_HOURS)))),
+		maxConcurrentPositions: Math.max(1, Math.min(5, Math.round(finiteNumber(input.maxConcurrentPositions, DEFAULT_MAX_CONCURRENT_POSITIONS)))),
 	};
 }
 
@@ -173,6 +233,11 @@ export function settingsToTokenizedStockContractConfigPayload(
 		maxSymbolMarginPct: settings.maxSymbolMarginPct,
 		maxTotalMarginPct: settings.maxTotalMarginPct,
 		liveEnabled: settings.liveEnabled,
+		riskPercent: settings.riskPercent,
+		stopAtrMult: settings.stopAtrMult,
+		takeProfitRMultiple: settings.takeProfitRMultiple,
+		maxHoldingHours: settings.maxHoldingHours,
+		maxConcurrentPositions: settings.maxConcurrentPositions,
 	};
 }
 
@@ -248,6 +313,60 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 			),
 		),
 		liveEnabled,
+		riskPercent: Math.max(
+			0.1,
+			Math.min(
+				2.0,
+				await getRuntimeNumber(
+					"TOKENIZED_STOCK_CONTRACT_RISK_PERCENT",
+					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RISK_PERCENT || String(DEFAULT_RISK_PERCENT)) || DEFAULT_RISK_PERCENT,
+				),
+			),
+		),
+		stopAtrMult: Math.max(
+			1.0,
+			Math.min(
+				5.0,
+				await getRuntimeNumber(
+					"TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT",
+					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT || String(DEFAULT_STOP_ATR_MULT)) || DEFAULT_STOP_ATR_MULT,
+				),
+			),
+		),
+		takeProfitRMultiple: Math.max(
+			1.0,
+			Math.min(
+				6.0,
+				await getRuntimeNumber(
+					"TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE",
+					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE || String(DEFAULT_TP_R_MULTIPLE)) || DEFAULT_TP_R_MULTIPLE,
+				),
+			),
+		),
+		maxHoldingHours: Math.max(
+			4,
+			Math.min(
+				336,
+				Math.round(
+					await getRuntimeNumber(
+						"TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS",
+						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS || String(DEFAULT_MAX_HOLDING_HOURS)) || DEFAULT_MAX_HOLDING_HOURS,
+					),
+				),
+			),
+		),
+		maxConcurrentPositions: Math.max(
+			1,
+			Math.min(
+				5,
+				Math.round(
+					await getRuntimeNumber(
+						"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
+						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS || String(DEFAULT_MAX_CONCURRENT_POSITIONS)) || DEFAULT_MAX_CONCURRENT_POSITIONS,
+					),
+				),
+			),
+		),
 	};
 }
 

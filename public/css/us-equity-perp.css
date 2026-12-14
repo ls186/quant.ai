@@ -1,0 +1,641 @@
+/* ==========================================================================
+   Binance US Equity Perpetual Workbench (TRADIFI_PERPETUAL / EQUITY)
+   ========================================================================== */
+
+.equity-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.equity-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.equity-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.equity-refresh-meta {
+  font-size: 0.78rem;
+  color: var(--text-dim, #94a3b8);
+}
+
+.equity-risk-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  background: rgba(250, 204, 21, 0.08);
+  font-size: 0.84rem;
+}
+
+.equity-risk-banner[data-tone="safe"] {
+  border-color: rgba(34, 197, 94, 0.38);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.equity-risk-banner[data-tone="info"] {
+  border-color: rgba(56, 189, 248, 0.38);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.equity-risk-banner[data-tone="danger"] {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+.equity-risk-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.equity-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.equity-mode-pill[data-mode="dry_run"] { color: #38bdf8; background: rgba(56, 189, 248, 0.12); }
+.equity-mode-pill[data-mode="testnet"] { color: #facc15; background: rgba(250, 204, 21, 0.12); }
+.equity-mode-pill[data-mode="live"] { color: #f87171; background: rgba(248, 113, 113, 0.14); }
+
+.equity-session-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.equity-session-badge[data-session="regular"] { color: #4ade80; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.35); }
+.equity-session-badge[data-session="premarket"] { color: #60a5fa; background: rgba(96, 165, 250, 0.14); border: 1px solid rgba(96, 165, 250, 0.35); }
+.equity-session-badge[data-session="afterhours"] { color: #fb923c; background: rgba(251, 146, 60, 0.14); border: 1px solid rgba(251, 146, 60, 0.35); }
+.equity-session-badge[data-session="overnight"] { color: #c084fc; background: rgba(192, 132, 252, 0.14); border: 1px solid rgba(192, 132, 252, 0.35); }
+.equity-session-badge[data-session="closed"] { color: #94a3b8; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.35); }
+
+.equity-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  padding-bottom: 10px;
+}
+
+.equity-subtab-btn {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 0.84rem;
+}
+
+.equity-subtab-btn.is-active {
+  border-color: var(--accent-cyan, #00f0ff);
+  background: rgba(0, 240, 255, 0.14);
+  color: var(--accent-cyan, #00f0ff);
+  box-shadow: 0 0 12px rgba(0, 240, 255, 0.16);
+}
+
+.equity-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.equity-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 13px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.52);
+  min-width: 0;
+}
+
+.equity-kpi-card.is-highlight {
+  border-color: rgba(0, 240, 255, 0.34);
+  background: rgba(0, 240, 255, 0.06);
+}
+
+.equity-kpi-label {
+  font-size: 0.74rem;
+  color: var(--text-dim, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-kpi-value {
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text-main, #f8fafc);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-kpi-sub {
+  font-size: 0.73rem;
+  color: var(--text-dim, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-benchmark-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.42);
+  font-size: 0.8rem;
+}
+
+.equity-benchmark-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.equity-benchmark-tag {
+  font-weight: 700;
+  color: var(--accent-cyan, #00f0ff);
+}
+
+.equity-dashboard-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.equity-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(10, 17, 32, 0.68);
+  min-width: 0;
+}
+
+.equity-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.equity-card-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text-main, #f8fafc);
+}
+
+.equity-card-sub {
+  margin: 3px 0 0;
+  font-size: 0.76rem;
+  color: var(--text-dim, #94a3b8);
+}
+
+.equity-market-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.equity-market-controls .cyber-input {
+  width: auto;
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 0.82rem;
+}
+
+.equity-search-input {
+  width: 148px !important;
+  max-width: 100%;
+}
+
+.equity-symbol-select {
+  min-width: 210px;
+  max-width: 260px;
+}
+
+#equity-timeframe-select {
+  width: 76px !important;
+}
+
+.equity-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.equity-preset-label {
+  font-size: 0.74rem;
+  color: var(--text-dim, #94a3b8);
+}
+
+.equity-preset-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(56, 189, 248, 0.08);
+  color: #bae6fd;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.equity-preset-chip:hover {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.equity-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 360px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(6, 10, 20, 0.85);
+  overflow: hidden;
+}
+
+.equity-chart-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.equity-chart-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim, #94a3b8);
+  font-size: 0.84rem;
+  pointer-events: none;
+}
+
+.equity-chart-empty[hidden] {
+  display: none !important;
+}
+
+.equity-side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.equity-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.equity-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(15, 23, 42, 0.56);
+  min-width: 0;
+}
+
+.equity-metric-cell span {
+  font-size: 0.72rem;
+  color: var(--text-dim, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-metric-cell strong {
+  font-size: 0.88rem;
+  color: var(--text-main, #f8fafc);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-cycles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 440px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.equity-cycle-item {
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.52);
+  overflow: hidden;
+}
+
+.equity-cycle-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.82rem;
+}
+
+.equity-cycle-summary::-webkit-details-marker {
+  display: none;
+}
+
+.equity-cycle-head-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.equity-cycle-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.equity-cycle-status[data-status="executed"] { color: #4ade80; background: rgba(74, 222, 128, 0.14); }
+.equity-cycle-status[data-status="hold"] { color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+.equity-cycle-status[data-status="blocked"] { color: #facc15; background: rgba(250, 204, 21, 0.14); }
+.equity-cycle-status[data-status="failed"] { color: #f87171; background: rgba(248, 113, 113, 0.14); }
+
+.equity-cycle-body {
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.equity-cycle-rationale {
+  margin: 0;
+  line-height: 1.5;
+  color: var(--text-main, #e2e8f0);
+}
+
+.equity-cycle-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.74rem;
+  color: var(--text-dim, #94a3b8);
+}
+
+.equity-cycle-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.equity-candidate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(10, 17, 32, 0.6);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.equity-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.equity-table-wrap table {
+  width: 100%;
+  min-width: 680px;
+  border-collapse: collapse;
+}
+
+.equity-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.equity-badge-ok { color: #4ade80; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.3); }
+.equity-badge-warn { color: #facc15; background: rgba(250, 204, 21, 0.14); border: 1px solid rgba(250, 204, 21, 0.3); }
+.equity-badge-bad { color: #f87171; background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.3); }
+.equity-badge-info { color: #38bdf8; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.3); }
+
+.equity-context-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+}
+
+.equity-context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.56);
+}
+
+.equity-context-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.equity-context-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  font-size: 0.78rem;
+}
+
+.equity-context-kv div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(10, 17, 32, 0.55);
+  min-width: 0;
+}
+
+.equity-context-kv div span {
+  color: var(--text-dim, #94a3b8);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.equity-context-kv div strong {
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.equity-config-lockbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.08);
+  font-size: 0.82rem;
+}
+
+.equity-config-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.equity-config-wide {
+  grid-column: 1 / -1;
+}
+
+.equity-config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.equity-config-field-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.equity-config-label {
+  font-size: 0.78rem;
+  color: var(--text-dim, #cbd5e1);
+}
+
+.equity-config-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.equity-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--text-dim, #94a3b8);
+  font-size: 0.84rem;
+}
+
+.equity-positive { color: #4ade80 !important; }
+.equity-negative { color: #f87171 !important; }
+
+@media (max-width: 1200px) {
+  .equity-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .equity-dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .equity-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .equity-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .equity-config-grid {
+    grid-template-columns: 1fr;
+  }
+  .equity-chart-wrap {
+    height: 270px;
+  }
+  .equity-search-input,
+  .equity-symbol-select,
+  #equity-timeframe-select {
+    width: 100% !important;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 420px) {
+  .equity-kpi-card {
+    padding: 10px;
+  }
+  .equity-kpi-value {
+    font-size: 0.96rem;
+  }
+  .equity-card {
+    padding: 11px;
+  }
+}

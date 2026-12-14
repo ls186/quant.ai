@@ -3,6 +3,7 @@ import type { IExchangeClient } from "../services/exchangeClient";
 import type { LiveAccountRisk } from "../services/accountSafety";
 import { getAccountHalt } from "../services/accountSafety";
 import { protectiveStopMatches } from "../services/protectiveStopDetails";
+import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
 import { positionFingerprint } from "../services/decisionDispatch";
 import { quantEnvironment } from "../quant/environment";
 import {
@@ -112,8 +113,33 @@ export async function readBook(
 		)
 	).rows;
 	const actual = await client.getPositions(2, { forceRefresh: true });
+	const tokenizedOwnership = await readTokenizedStockExecutionOwnership(db, environment).catch(() => ({
+		pending: [],
+		positions: [],
+		legacyUnattributed: false,
+		legacySymbols: [],
+	}));
+	if (tokenizedOwnership.legacyUnattributed) blocks.push("inventory_mismatch");
+	const tokenizedQtyByKey = new Map<string, number>();
+	for (const tp of tokenizedOwnership.positions) {
+		const key = `${tp.contract}:${tp.side}`;
+		tokenizedQtyByKey.set(key, (tokenizedQtyByKey.get(key) || 0) + tp.quantity);
+	}
+	const cryptoActual = actual.flatMap((row) => {
+		const side = getExchangePositionSide(row);
+		const key = `${row.contract}:${side}`;
+		const ownedQty = tokenizedQtyByKey.get(key) || 0;
+		if (!(ownedQty > 0)) return [row];
+		const rawSize = Number(row.size || 0);
+		const absSize = Math.abs(rawSize);
+		const deduct = Math.min(absSize, ownedQty);
+		tokenizedQtyByKey.set(key, Math.max(0, ownedQty - deduct));
+		const remain = absSize - deduct;
+		if (remain <= 1e-8 * Math.max(absSize, ownedQty, 1)) return [];
+		return [{ ...row, size: rawSize < 0 ? -remain : remain }];
+	});
 	const differences = await decisionInventoryDifferences(
-		actual,
+		cryptoActual,
 		ledger as LogicalPositionRow[],
 		async (c) => Number((await client.getContractInfo(c)).lotSize),
 	);
@@ -233,6 +259,64 @@ export async function readBook(
 				!differences.length &&
 				(await exitPermission()).allowed
 			),
+		});
+	}
+	for (const tp of tokenizedOwnership.positions) {
+		const exchange = actual.find(
+			(p) => p.contract === tp.contract && getExchangePositionSide(p) === tp.side,
+		);
+		const info = await client.getContractInfo(tp.contract).catch(() => null);
+		const multRaw = Number(info?.quantoMultiplier ?? info?.quanto_multiplier ?? 1);
+		const mult = Number.isFinite(multRaw) && multRaw > 0 ? multRaw : 1;
+		const mark = optional(exchange?.markPrice) ?? tp.entryPrice ?? 0;
+		const entry = tp.entryPrice ?? mark;
+		if (!(mark > 0) || !(entry > 0)) continue;
+		const units = tp.quantity * mult;
+		const stop = tp.stopLoss ?? null;
+		const details =
+			tp.nativeStopOrderId && client.getProtectiveStop
+				? await client
+						.getProtectiveStop(tp.contract, tp.nativeStopOrderId)
+						.catch(() => null)
+				: null;
+		const protectedPosition = !!(
+			exchange &&
+			stop &&
+			details &&
+			details.id === tp.nativeStopOrderId &&
+			protectiveStopMatches(details, { contract: tp.contract, side: tp.side, price: stop }, now) &&
+			(mark - stop) * (tp.side === "long" ? 1 : -1) > 0
+		);
+		const risk = protectedPosition
+			? exposure(
+					tp.symbol,
+					tp.side,
+					units,
+					entry,
+					mark,
+					stop!,
+					stop!,
+					policy.costBps / 2,
+					0,
+					policy.maxSpreadBps,
+				).risk
+			: units * mark;
+		holdings.push({
+			uid: `equity:${tp.positionId}`,
+			symbol: tp.symbol,
+			owner: "equity_perp",
+			side: tp.side,
+			strategy: "us_equity_perp",
+			quantity: tp.quantity,
+			entry,
+			mark,
+			stop,
+			risk,
+			notional: units * mark,
+			protected: protectedPosition,
+			fingerprint: `equity:${tp.positionId}:${tp.quantity}`,
+			profile: "us_equity_perp",
+			canExit: false,
 		});
 	}
 	const orders: Reservation[] = [];

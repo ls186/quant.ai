@@ -89,7 +89,7 @@
 		trend_conflict:"趋势冲突", insufficient_evidence:"证据不足", risk:"风险限制", structure:"价格结构", cost:"成本",
 		normal:"正常", defensive:"防守", pause:"暂停开仓", account_halt:"账户熔断", market_coverage:"行情覆盖不足",
 		resting_pending:"存在待核验挂单", pending_order:"存在未知挂单", unverified_position:"持仓保护待核验",
-		quant:"量化", ai:"组合 AI", manual:"手动", unknown:"未知", long:"做多", short:"做空",
+		quant:"量化", ai:"组合 AI", manual:"手动", equity_perp:"美股永续", unknown:"未知", long:"做多", short:"做空",
 	};
 	const label = key => Object.hasOwn(codes,key) ? text(codes[key]) : key || "—";
 	const num = (v,d=8) => Number.isFinite(v) ? v.toLocaleString(document.documentElement.lang,{maximumFractionDigits:d,useGrouping:false}) : "—";

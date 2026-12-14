@@ -4,7 +4,7 @@ import {
 	createExchangeClient,
 	createExchangeClientForExecutionMode,
 } from "./exchangeClient";
-import { assertOrderQuantity, floorOrderQuantity, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
+import { alignOrderPrice, assertOrderQuantity, floorOrderQuantity, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
 import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../quant/environment";
 import { assertQuantLeverage, assertQuantLeverageConfirmation } from "../quant/leverage";
 import { calculateCloseSizePlan } from "../utils/closeSizePlan";
@@ -14,6 +14,7 @@ import { assertRuntimeConfigSnapshot, getRuntimeStringUncached, withRuntimeConfi
 import { assertAccountRiskIncreaseAllowed, getAccountHalt, type AccountSafetyInput } from "./accountSafety";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
+import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { readTokenizedStockExecutionOwnership, TOKENIZED_ORDER_SCHEMA } from "./tokenizedStockOrderOwnership";
 import { claimTokenizedOrder, readTokenizedOrder, reconcileTokenizedOrder, submitTokenizedOrder,
   type TokenizedFill, type TokenizedOrder, type TokenizedOrderContext } from "./tokenizedStockOrderExecution";
@@ -21,6 +22,7 @@ import { getLatestTokenizedStockContextSnapshot } from "./tokenizedStockContextS
 import {
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
+	isTokenizedStockLiveExecutionAllowed,
 	normalizeTokenizedStockContract,
 } from "./tokenizedStockContractConfig";
 import {
@@ -90,6 +92,11 @@ export interface TokenizedStockContractPosition {
 	marginUsdt: number;
 	notionalUsdt: number;
 	unrealizedPnl: number;
+	stopLoss?: number | null;
+	takeProfit?: number | null;
+	nativeStopOrderId?: string | null;
+	riskUsd?: number | null;
+	maxHoldingHours?: number | null;
 	openedAt: string;
 	updatedAt: string;
 	source: string;
@@ -130,6 +137,10 @@ export interface TokenizedStockContractOpenInput {
 	marginUsdt: number;
 	confidence: number;
 	market: TokenizedStockContractMarketInput;
+	stopLoss?: number;
+	takeProfit?: number;
+	riskUsd?: number;
+	maxHoldingHours?: number;
 	session?: TokenizedStockSessionInfo;
 	source?: string;
 	llmDecisionId?: string;
@@ -165,6 +176,14 @@ export type ExecutionClient = {
 	getContractInfo?: (contract: string) => Promise<Record<string, unknown>>;
 	getFuturesTicker?: (contract: string) => Promise<Record<string, unknown>>;
 	getOrderBook?: (contract: string, limit?: number) => Promise<unknown>;
+	placeProtectiveStop?: (
+		contract: string,
+		side: "long" | "short",
+		triggerPrice: number,
+		clientOrderId?: string,
+	) => Promise<string>;
+	getProtectiveStop?: (contract: string, orderId: string) => Promise<ProtectiveStopDetails | null>;
+	cancelProtectiveStop?: (contract: string, orderId: string) => Promise<unknown>;
 };
 
 export interface TokenizedStockContractOpenResult {
@@ -317,7 +336,13 @@ export async function resolveTokenizedStockContractTrustedMarket(
 	);
 }
 
+function toOptionalPositive(value: unknown): number | null {
+	const num = Number(value);
+	return Number.isFinite(num) && num > 0 ? num : null;
+}
+
 function toPosition(row: Record<string, unknown>): TokenizedStockContractPosition {
+	const metadata = decodeJson(row.metadata_json);
 	return {
 		positionId: String(row.position_id || ""),
 		assetClass: "tokenized_equity_derivative",
@@ -332,6 +357,12 @@ function toPosition(row: Record<string, unknown>): TokenizedStockContractPositio
 		marginUsdt: safeNumber(row.margin_usdt, 0),
 		notionalUsdt: safeNumber(row.notional_usdt, 0),
 		unrealizedPnl: safeNumber(row.unrealized_pnl, 0),
+		stopLoss: toOptionalPositive(row.stop_loss ?? metadata?.stopLoss),
+		takeProfit: toOptionalPositive(row.take_profit ?? metadata?.takeProfit),
+		nativeStopOrderId:
+			String(row.native_stop_order_id ?? metadata?.nativeStopOrderId ?? "").trim() || null,
+		riskUsd: toOptionalPositive(row.risk_usd ?? metadata?.riskUsd),
+		maxHoldingHours: toOptionalPositive(row.max_holding_hours ?? metadata?.maxHoldingHours),
 		openedAt: String(row.opened_at || ""),
 		updatedAt: String(row.updated_at || ""),
 		source: String(row.source || ""),
@@ -339,7 +370,7 @@ function toPosition(row: Record<string, unknown>): TokenizedStockContractPositio
 		idempotencyKey: row.idempotency_key
 			? String(row.idempotency_key)
 			: undefined,
-		metadata: decodeJson(row.metadata_json),
+		metadata,
 	};
 }
 
@@ -397,6 +428,11 @@ CREATE TABLE IF NOT EXISTS tokenized_stock_contract_positions (
   margin_usdt REAL NOT NULL,
   notional_usdt REAL NOT NULL,
   unrealized_pnl REAL NOT NULL DEFAULT 0,
+  stop_loss REAL,
+  take_profit REAL,
+  native_stop_order_id TEXT,
+  risk_usd REAL,
+  max_holding_hours INTEGER,
   opened_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   source TEXT NOT NULL,
@@ -440,6 +476,23 @@ CREATE INDEX IF NOT EXISTS idx_tokenized_stock_contract_positions_status ON toke
 CREATE INDEX IF NOT EXISTS idx_tokenized_stock_contract_trades_timestamp ON tokenized_stock_contract_trades(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_tokenized_stock_contract_risk_events_timestamp ON tokenized_stock_contract_risk_events(timestamp DESC);
 `);
+	const cols = new Set(
+		(await client.execute("PRAGMA table_info(tokenized_stock_contract_positions)")).rows.map((r) => String(r.name)),
+	);
+	const migrations: Array<[string, string]> = [
+		["stop_loss", "ALTER TABLE tokenized_stock_contract_positions ADD COLUMN stop_loss REAL"],
+		["take_profit", "ALTER TABLE tokenized_stock_contract_positions ADD COLUMN take_profit REAL"],
+		["native_stop_order_id", "ALTER TABLE tokenized_stock_contract_positions ADD COLUMN native_stop_order_id TEXT"],
+		["risk_usd", "ALTER TABLE tokenized_stock_contract_positions ADD COLUMN risk_usd REAL"],
+		["max_holding_hours", "ALTER TABLE tokenized_stock_contract_positions ADD COLUMN max_holding_hours INTEGER"],
+	];
+	for (const [col, sql] of migrations) {
+		if (!cols.has(col)) {
+			try {
+				await client.execute(sql);
+			} catch {}
+		}
+	}
 }
 
 async function getOpenPositions(): Promise<TokenizedStockContractPosition[]> {
@@ -530,6 +583,26 @@ export async function evaluateTokenizedStockContractRisk(input: {
 	}
 	if (settings.executionMode === "live" && !settings.liveEnabled) {
 		addReason(reasons, "live_gate_closed", "主网实盘闸门未开启", "block");
+	}
+	if (settings.executionMode === "live" && !isTokenizedStockLiveExecutionAllowed()) {
+		addReason(
+			reasons,
+			"live_env_gate_closed",
+			"环境变量 TOKENIZED_STOCK_ALLOW_LIVE_EXECUTION 未开启，禁止美股主网实盘下单",
+			"block",
+		);
+	}
+	const distinctOpenContracts = new Set(positions.map((position) => position.contract));
+	if (
+		!distinctOpenContracts.has(normalized.contract) &&
+		distinctOpenContracts.size >= settings.maxConcurrentPositions
+	) {
+		addReason(
+			reasons,
+			"max_concurrent_positions",
+			`美股永续同时持仓数已达上限 ${settings.maxConcurrentPositions}`,
+			"block",
+		);
 	}
 	if (!sessionRisk.allowNewEntries) {
 		addReason(reasons, "session_closed", "当前时段不允许新开仓", "block");
@@ -710,12 +783,13 @@ async function insertTokenizedPosition(db: TokenizedStoreExecutor, position: Tok
   await db.execute({
     sql: `INSERT INTO tokenized_stock_contract_positions
       (position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,
-       unrealized_pnl,opened_at,updated_at,source,llm_decision_id,idempotency_key,metadata_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       unrealized_pnl,stop_loss,take_profit,native_stop_order_id,risk_usd,max_holding_hours,opened_at,updated_at,source,llm_decision_id,idempotency_key,metadata_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     args: [position.positionId, position.assetClass, position.symbol, position.contract, position.side, position.status,
       position.leverage, position.quantity, position.entryPrice, position.markPrice, position.marginUsdt, position.notionalUsdt,
-      position.unrealizedPnl, position.openedAt, position.updatedAt, position.source, position.llmDecisionId ?? null,
-      position.idempotencyKey ?? null, encodeJson(position.metadata)],
+      position.unrealizedPnl, position.stopLoss ?? null, position.takeProfit ?? null, position.nativeStopOrderId ?? null,
+      position.riskUsd ?? null, position.maxHoldingHours ?? null, position.openedAt, position.updatedAt, position.source,
+      position.llmDecisionId ?? null, position.idempotencyKey ?? null, encodeJson(position.metadata)],
   });
 }
 
@@ -824,8 +898,73 @@ async function assertTokenizedAccountSafety(client: ExecutionClient, margin: num
 
 async function assertTokenizedExecutionMode(environment: QuantEnvironment) {
   const settings = await getTokenizedStockContractSettings();
-  if (!settings.enabled || settings.executionMode !== environment.network || (environment.network === "live" && !settings.liveEnabled))
+  if (
+    !settings.enabled ||
+    settings.executionMode !== environment.network ||
+    (environment.network === "live" && (!settings.liveEnabled || !isTokenizedStockLiveExecutionAllowed()))
+  )
     throw new Error("美股代币下单期间执行配置发生变化");
+}
+
+async function readKnownCryptoRestingOrderIds(environmentId: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  try {
+    const hasTable = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1")).rows.length > 0;
+    if (!hasTable) return ids;
+    const rows = (await dbClient.execute({
+      sql: "SELECT order_id FROM llm_resting_orders WHERE environment=? AND status='open' AND order_id IS NOT NULL AND order_id<>''",
+      args: [environmentId],
+    })).rows;
+    for (const row of rows) {
+      const id = String(row.order_id || "").trim();
+      if (id) ids.add(id);
+    }
+  } catch {}
+  return ids;
+}
+
+async function attachVerifiedNativeStop(
+  client: ExecutionClient,
+  position: TokenizedStockContractPosition,
+  contractInfo: Record<string, unknown> | undefined,
+): Promise<string | null> {
+  const stopPriceRaw = Number(position.stopLoss || 0);
+  if (!(stopPriceRaw > 0) || typeof client.placeProtectiveStop !== "function") return null;
+  const tick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.order_price_round ?? 0.01);
+  const stopPrice = Number.isFinite(tick) && tick > 0
+    ? alignOrderPrice(stopPriceRaw, tick, position.side === "long" ? "down" : "up")
+    : stopPriceRaw;
+  if (!(stopPrice > 0)) throw new Error("原生止损触发价无效");
+  if (position.side === "long" && stopPrice >= position.entryPrice) {
+    throw new Error(`多头原生止损价 ${stopPrice} 不得高于或等于开仓均价 ${position.entryPrice}`);
+  }
+  if (position.side === "short" && stopPrice <= position.entryPrice) {
+    throw new Error(`空头原生止损价 ${stopPrice} 不得低于或等于开仓均价 ${position.entryPrice}`);
+  }
+  const clientOrderId = `eqsl-${position.positionId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20)}-${Date.now().toString(36)}`;
+  const placed = await client.placeProtectiveStop(
+    position.contract,
+    position.side,
+    stopPrice,
+    clientOrderId,
+  );
+  const orderId = String(placed || "").trim();
+  if (!orderId) throw new Error("交易所未返回原生止损订单号");
+  if (typeof client.getProtectiveStop === "function") {
+    const verified = await client.getProtectiveStop(position.contract, orderId).catch(() => null);
+    if (!verified || !protectiveStopMatches(verified, { contract: position.contract, side: position.side, price: stopPrice }, Date.now())) {
+      throw new Error(`原生止损单 ${orderId} 核验未通过`);
+    }
+  }
+  const nextMeta = { ...(position.metadata || {}), stopLoss: stopPrice, nativeStopOrderId: orderId };
+  await dbClient.execute({
+    sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, native_stop_order_id=?, metadata_json=?, updated_at=? WHERE position_id=?",
+    args: [stopPrice, orderId, encodeJson(nextMeta), new Date().toISOString(), position.positionId],
+  });
+  position.stopLoss = stopPrice;
+  position.nativeStopOrderId = orderId;
+  position.metadata = nextMeta;
+  return orderId;
 }
 async function assertTokenizedAccountPermission() {
   const safetyMode = await getRuntimeStringUncached("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal", dbClient);
@@ -929,14 +1068,21 @@ export async function executeTokenizedStockContractOpen(
       source: input.source, llmDecisionId: input.llmDecisionId, idempotencyKey: input.idempotencyKey,
     } });
     if (!risk.allowed) throw new Error(risk.reasons.map(reason => reason.message).join("，"));
+    const stopLossVal = toOptionalPositive(input.stopLoss);
+    const takeProfitVal = toOptionalPositive(input.takeProfit);
+    const riskUsdVal = toOptionalPositive(input.riskUsd);
+    const maxHoldingHoursVal = toOptionalPositive(input.maxHoldingHours ?? settings.maxHoldingHours);
     const timestamp = new Date(Date.now()).toISOString();
     const position = {
       positionId: `tsc_${randomUUID()}`, assetClass: "tokenized_equity_derivative", symbol: normalized.symbol,
       contract: normalized.contract, side: input.side, status: "OPEN", leverage: input.leverage,
       quantity: 0, entryPrice: 0, markPrice: 0, marginUsdt: 0, notionalUsdt: 0, unrealizedPnl: 0,
+      stopLoss: stopLossVal, takeProfit: takeProfitVal, nativeStopOrderId: null,
+      riskUsd: riskUsdVal, maxHoldingHours: maxHoldingHoursVal,
       openedAt: timestamp, updatedAt: timestamp, source: input.source || "tokenized_stock_contract",
       llmDecisionId: input.llmDecisionId, idempotencyKey: input.idempotencyKey,
       metadata: { session: risk.session, riskWarnings: risk.warnings, market: trusted.market,
+        stopLoss: stopLossVal, takeProfit: takeProfitVal, riskUsd: riskUsdVal, maxHoldingHours: maxHoldingHoursVal,
         llmDecisionId: input.llmDecisionId, executionMode: mode, executionEnvironment: environment?.id, quantoMultiplier: multiplier },
     } satisfies TokenizedStockContractPosition;
     const requestedQuantity = risk.exposure.notionalUsdt / (risk.market.price * multiplier);
@@ -973,7 +1119,8 @@ export async function executeTokenizedStockContractOpen(
         return evaluateTokenizedStockContractRisk({ ...trusted, session });
       }, dbClient);
       if (!finalRisk.allowed) throw new Error("美股代币下单期间风险参数或时段发生变化");
-      await assertPendingOrdersReduceOnly(client);
+      const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(environment.id);
+      await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
       await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
       await assertTokenizedAccountSafety(client, input.marginUsdt);
       await assertRuntimeConfigSnapshot(digest, dbClient);
@@ -981,8 +1128,26 @@ export async function executeTokenizedStockContractOpen(
       assertQuantEnvironment(environment.network, environment.id);
       if (Date.now() - markStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
     });
-    return { success: true, dryRun: false, message: "美股代币合约开仓成交已入账", risk, order,
-      ...(await readRealOrderResult(prepared, "open", identity, client)) };
+    const settledResult = await readRealOrderResult(prepared, "open", identity, client);
+    if (settledResult.position.stopLoss && typeof client.placeProtectiveStop === "function") {
+      try {
+        await attachVerifiedNativeStop(client, settledResult.position, info);
+      } catch (stopError) {
+        release?.();
+        release = null;
+        await executeTokenizedStockContractClose(
+          {
+            positionId: settledResult.position.positionId,
+            percent: 100,
+            source: "native_stop_attach_failed",
+            llmDecisionId: input.llmDecisionId,
+          },
+          { client },
+        ).catch(() => null);
+        throw new Error(`原生止损挂单失败，已执行紧急平仓保护: ${message(stopError)}`);
+      }
+    }
+    return { success: true, dryRun: false, message: "美股代币合约开仓成交已入账", risk, order, ...settledResult };
   } catch (error) {
     if (prepared && !submitting) await dbClient.execute({
       sql: "UPDATE tokenized_stock_contract_orders SET status='aborted',last_error=? WHERE client_order_id=? AND status='prepared'",
@@ -1056,8 +1221,15 @@ export async function executeTokenizedStockContractClose(
       await verifyTokenizedExchangePosition(client, position.contract, environment);
       assertQuantEnvironment(mode, environmentId);
     });
-    return { success: true, dryRun: false, message: "美股代币合约减仓成交已入账", order,
-      ...(await readRealOrderResult(prepared, "close", identity, client)) };
+    const closeResult = await readRealOrderResult(prepared, "close", identity, client);
+    if (
+      closeResult.position.status === "CLOSED" &&
+      position.nativeStopOrderId &&
+      typeof client.cancelProtectiveStop === "function"
+    ) {
+      await client.cancelProtectiveStop(position.contract, position.nativeStopOrderId).catch(() => null);
+    }
+    return { success: true, dryRun: false, message: "美股代币合约减仓成交已入账", order, ...closeResult };
   } catch (error) {
     return { success: false, message: message(error), order: prepared ? { clientOrderId: prepared.client_order_id } : undefined };
   } finally { release?.(); }
@@ -1125,6 +1297,171 @@ export async function getTokenizedStockContractState(
 		trades: (tradesRes.rows as unknown as Record<string, unknown>[]).map(toTrade),
 		generatedAt: new Date().toISOString(),
 	};
+}
+
+export interface TokenizedStockProtectionAction {
+	positionId: string;
+	symbol: string;
+	action: "stop_reattached" | "stop_loss_closed" | "take_profit_closed" | "max_holding_closed" | "error";
+	detail: string;
+}
+
+export async function syncTokenizedStockPositionProtections(options: {
+	client?: ExecutionClient;
+	nowMs?: number;
+} = {}): Promise<TokenizedStockProtectionAction[]> {
+	await ensureStorage();
+	const nowMs = options.nowMs ?? Date.now();
+	const positions = await getOpenPositions();
+	if (!positions.length) return [];
+	const actions: TokenizedStockProtectionAction[] = [];
+	const clients = new Map<string, ExecutionClient>();
+
+	for (const position of positions) {
+		try {
+			const recordedMode = String(position.metadata?.executionMode || "dry_run");
+			const executionMode =
+				recordedMode === "testnet" || recordedMode === "live" ? recordedMode : "dry_run";
+			let client = options.client || clients.get(executionMode);
+			if (!client) {
+				client =
+					executionMode === "dry_run"
+						? (createExchangeClient() as ExecutionClient)
+						: (createExchangeClientForExecutionMode(executionMode) as ExecutionClient);
+				clients.set(executionMode, client);
+			}
+
+			let markPrice = position.markPrice || position.entryPrice;
+			if (typeof client.getFuturesTicker === "function") {
+				const ticker = await client.getFuturesTicker(position.contract).catch(() => null);
+				const livePrice = safeNumber(ticker?.markPrice ?? ticker?.last ?? ticker?.price, 0);
+				if (livePrice > 0) markPrice = livePrice;
+			}
+			const quantoMultiplier = Math.max(0, safeNumber(position.metadata?.quantoMultiplier, 1)) || 1;
+			const dir = position.side === "long" ? 1 : -1;
+			const unrealizedPnl = (markPrice - position.entryPrice) * position.quantity * quantoMultiplier * dir;
+			await dbClient.execute({
+				sql: `UPDATE tokenized_stock_contract_positions
+				      SET mark_price = ?, unrealized_pnl = ?, updated_at = ?
+				      WHERE position_id = ? AND status = 'OPEN' AND quantity = ?`,
+				args: [markPrice, unrealizedPnl, new Date(nowMs).toISOString(), position.positionId, position.quantity],
+			});
+
+			// 1. Real mode: ensure Binance native protective stop is alive
+			if (executionMode !== "dry_run" && position.stopLoss && typeof client.placeProtectiveStop === "function") {
+				let stopAlive = false;
+				if (position.nativeStopOrderId && typeof client.getProtectiveStop === "function") {
+					const verified = await client
+						.getProtectiveStop(position.contract, position.nativeStopOrderId)
+						.catch(() => null);
+					stopAlive = Boolean(
+						verified &&
+							protectiveStopMatches(
+								verified,
+								{ contract: position.contract, side: position.side, price: position.stopLoss },
+								nowMs,
+							),
+					);
+				}
+				if (!stopAlive) {
+					const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+					const newOrderId = await attachVerifiedNativeStop(client, position, info);
+					if (newOrderId) {
+						actions.push({
+							positionId: position.positionId,
+							symbol: position.symbol,
+							action: "stop_reattached",
+							detail: `已补挂币安原生止损单 ${newOrderId} @ ${position.stopLoss}`,
+						});
+					}
+				}
+			}
+
+			// 2. Dry-run stop-loss trigger (in real mode, native STOP_MARKET executes on exchange)
+			if (
+				executionMode === "dry_run" &&
+				position.stopLoss &&
+				((position.side === "long" && markPrice <= position.stopLoss) ||
+					(position.side === "short" && markPrice >= position.stopLoss))
+			) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_stop_loss",
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "stop_loss_closed" : "error",
+					detail: res.success
+						? `模拟止损触发平仓 @ ${markPrice}`
+						: `模拟止损平仓失败: ${res.message}`,
+				});
+				continue;
+			}
+
+			// 3. Take-profit trigger
+			if (
+				position.takeProfit &&
+				((position.side === "long" && markPrice >= position.takeProfit) ||
+					(position.side === "short" && markPrice <= position.takeProfit))
+			) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_take_profit",
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "take_profit_closed" : "error",
+					detail: res.success
+						? `触发目标止盈 ${position.takeProfit}，已平仓 @ ${markPrice}`
+						: `目标止盈平仓失败: ${res.message}`,
+				});
+				continue;
+			}
+
+			// 4. Max holding hours expiry
+			const openedMs = Date.parse(position.openedAt);
+			const holdingHours = Number.isFinite(openedMs) ? (nowMs - openedMs) / 3_600_000 : 0;
+			if (position.maxHoldingHours && holdingHours >= position.maxHoldingHours) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_max_holding_timeout",
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "max_holding_closed" : "error",
+					detail: res.success
+						? `持仓达 ${holdingHours.toFixed(1)}h 上限 (${position.maxHoldingHours}h)，已自动平仓`
+						: `超时平仓失败: ${res.message}`,
+				});
+			}
+		} catch (error) {
+			actions.push({
+				positionId: position.positionId,
+				symbol: position.symbol,
+				action: "error",
+				detail: message(error),
+			});
+		}
+	}
+	return actions;
 }
 
 export const __tokenizedStockContractTradingTesting = {
