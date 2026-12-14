@@ -79,7 +79,7 @@ export function assessment(db:Client,env:string,client:Pick<IExchangeClient,"get
 	const now=Date.now();
 	const hit=cache.get(env);
 	if(hit && hit.until>now)return hit.result;
-	const result=history(db,env,48).then(c=>assess(c,client,now));
+	const result=history(db,env,48,undefined,{mode:"execute",since:now-24*hour}).then(c=>assess(c,client,now));
 	cache.set(env,{until:now+step,result});
 	result.catch(()=>{if(cache.get(env)?.result===result)cache.delete(env);});
 	return result;

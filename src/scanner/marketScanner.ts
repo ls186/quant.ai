@@ -1425,6 +1425,10 @@ export class MarketScanner {
 		}
 
 		if (this.isRunning) {
+			if (portfolioSource) {
+				this.portfolioSource = true;
+				this.controlledA = controlledA;
+			}
 			logger.warn("Market Scanner 已在运行");
 			return;
 		}

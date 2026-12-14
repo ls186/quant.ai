@@ -38,7 +38,7 @@ export function waitWindow(s: PortfolioSnapshot, plan: Proposal, now: number, in
 
 export async function resolveRecheck(db: Client, environment:string, epoch:string, parent:string, now:number, minutes:number) {
 	const row = (await db.execute({
-		sql:"SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? ORDER BY as_of DESC LIMIT 1",
+		sql:"SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' ORDER BY as_of DESC LIMIT 1",
 		args:[environment,epoch],
 	})).rows[0];
 	if (!row || row.id !== parent || !["reviewed","shadow"].includes(String(row.status)) || !row.proposal) throw Error("stale_wait");

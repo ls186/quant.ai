@@ -467,6 +467,12 @@
             input.addEventListener('input', () => {
                 dlg.querySelector('#quant-ui-confirm-ok').disabled = !matches();
             });
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && matches()) {
+                    e.preventDefault();
+                    finish(true);
+                }
+            });
             const finish = (confirmed) => {
                 if (confirmed && !matches()) return;
                 input.value = '';

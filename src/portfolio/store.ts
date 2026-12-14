@@ -175,14 +175,34 @@ export async function recordPlan(
 		tx.close();
 	}
 }
-export async function history(db: Client, environment: string, limit = 20, cycleId?: string) {
+export async function history(
+	db: Client,
+	environment: string,
+	limit = 20,
+	cycleId?: string,
+	filter?: { mode?: string; since?: number },
+) {
 	if (!(await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_cycles'")).rows.length)
 		return [];
+	const clauses = ["environment=?"];
+	const args: (string | number)[] = [environment];
+	if (cycleId) {
+		clauses.push("id=?");
+		args.push(cycleId);
+	}
+	if (filter?.mode) {
+		clauses.push("mode=?");
+		args.push(filter.mode);
+	}
+	if (Number.isFinite(filter?.since)) {
+		clauses.push("as_of>=?");
+		args.push(Number(filter!.since));
+	}
+	args.push(cycleId ? 1 : limit);
 	const rows = (
 		await db.execute({
-			sql: "SELECT * FROM ai_portfolio_cycles WHERE environment=?" +
-				(cycleId ? " AND id=?" : "") + " ORDER BY as_of DESC LIMIT ?",
-			args: cycleId ? [environment, cycleId, 1] : [environment, limit],
+			sql: `SELECT * FROM ai_portfolio_cycles WHERE ${clauses.join(" AND ")} ORDER BY as_of DESC LIMIT ?`,
+			args,
 		})
 	).rows;
 	if (!rows.length) return [];

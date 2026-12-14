@@ -495,6 +495,10 @@ try {
 		assert.deepEqual(await due(quote),{recheckOf:parent.snapshotId});
 		assert.equal(await due(quote),null);
 		assert.deepEqual(await resolveRecheck(db,parent.environment,parent.epoch,parent.snapshotId,at,10),w);
+		await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,proposal,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+			args:["alert-after-parent",parent.environment,parent.epoch,"alert-1-SOL","execute",now+20,at,JSON.stringify(enabled),"reviewed",JSON.stringify(p),now+21]});
+		assert.deepEqual(await resolveRecheck(db,parent.environment,parent.epoch,parent.snapshotId,at,10),w);
+		await db.execute({sql:"DELETE FROM ai_portfolio_cycles WHERE id=?",args:["alert-after-parent"]});
 		await assert.rejects(resolveRecheck(db,parent.environment,parent.epoch,"wrong",at,10));
 		const {admissionStats}=await import("../../src/portfolio/admissionStats");
 		const stats=await admissionStats(db,"unrelated",at);
@@ -574,7 +578,9 @@ try {
 		rationale:"fixture-private-prose",waitFor:"spread below entry threshold"
 	}))};
 	assert.equal(adjudicate(earlier,waiting,now).entry,null);
-	assert.throws(()=>adjudicate(earlier,{...waiting,choices:waiting.choices.map(c=>({...c,change:"x".repeat(121)}))},now),/invalid_plan/);
+	const clipped=adjudicate(earlier,{...waiting,orderReviews:null,choices:waiting.choices.map(c=>({...c,execution:null,change:"x".repeat(121)}))},now);
+	assert.equal(clipped.plan.choices[0].change,"x".repeat(120));
+	assert.throws(()=>adjudicate(earlier,{...waiting,choices:waiting.choices.map(c=>({...c,change:123}))},now),/invalid_plan/);
 	await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,proposal,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
 		args:[earlier.snapshotId,earlier.environment,earlier.epoch,earlier.cycle,"shadow",now+100,earlier.expiresAt,JSON.stringify(earlier),"shadow",JSON.stringify(waiting),now+101]});
 	const later={...earlier,asOf:now+600000};

@@ -136,29 +136,41 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		throw Error("snapshot_tampered");
 	if (!Number.isSafeInteger(now) || now < s.asOf || now >= s.expiresAt)
 		throw Error("stale_plan");
+	const normalizeChoice = (c: unknown) => {
+		if (!c || typeof c !== "object" || Array.isArray(c)) return c;
+		const copy: Record<string, unknown> = { ...(c as Record<string, unknown>) };
+		for (const key of ["ruleId", "execution"] as const) {
+			if (copy[key] === null || copy[key] === "") delete copy[key];
+		}
+		for (const [key, max] of [["rationale", 160], ["waitFor", 120], ["change", 120]] as const) {
+			const val = copy[key];
+			if (val === null) {
+				delete copy[key];
+			} else if (typeof val === "string") {
+				const trimmed = val.trim();
+				if (!trimmed) delete copy[key];
+				else if (trimmed.length > max) copy[key] = trimmed.slice(0, max);
+			}
+		}
+		return copy;
+	};
 	const normalized =
 		raw && typeof raw === "object" && !Array.isArray(raw)
-			? {
-					...(raw as Record<string, unknown>),
-					...(Array.isArray((raw as any).reviews)
-						? {
-								reviews: (raw as any).reviews.map((r: any) =>
-									r && typeof r === "object" && r.reduction === null
-										? (({ reduction: _omitted, ...rest }) => rest)(r)
-										: r,
-								),
-							}
-						: {}),
-					...(Array.isArray((raw as any).choices)
-						? {
-								choices: (raw as any).choices.map((c: any) =>
-									c && typeof c === "object" && c.ruleId === null
-										? (({ ruleId: _omitted, ...rest }) => rest)(c)
-										: c,
-								),
-							}
-						: {}),
-				}
+			? (() => {
+					const obj: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+					if (obj.orderReviews === null) delete obj.orderReviews;
+					if (Array.isArray(obj.reviews)) {
+						obj.reviews = obj.reviews.map((r: any) =>
+							r && typeof r === "object" && !Array.isArray(r) && (r.reduction === null || r.reduction === "")
+								? (({ reduction: _omitted, ...rest }) => rest)(r)
+								: r,
+						);
+					}
+					if (Array.isArray(obj.choices)) {
+						obj.choices = obj.choices.map(normalizeChoice);
+					}
+					return obj;
+				})()
 			: raw;
 	const parsed = schema.safeParse(normalized);
 	if (!parsed.success) throw Error("invalid_plan");

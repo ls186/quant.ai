@@ -313,9 +313,9 @@ try {
     const input=page.locator('#quant-ui-confirm-input');
     const ok=page.locator('#quant-ui-confirm-ok');
     await page.click('#portfolio-save-budget');
-    await ok.click();
     await input.waitFor();
     assert.match(await text('#quant-ui-confirm-message'), /mainnet/);
+    assert.match(await text('#quant-ui-confirm-detail'), /3\.5/);
     assert(await ok.isDisabled());
     assert(await page.locator('#quant-ui-confirm-dialog').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
     await input.fill(livePhrase+' ');
@@ -324,12 +324,11 @@ try {
     await input.waitFor({state:'hidden'});
     assert.equal(budgetRequest.policy.groupLoss,3.25);
     await page.click('#portfolio-save-budget');
-    await ok.click();
     await input.waitFor();
     assert.equal(await input.inputValue(),'');
     await input.fill(livePhrase);
     assert(await ok.isEnabled());
-    await ok.click();
+    await input.press('Enter');
     await page.waitForFunction(()=>document.querySelector('#portfolio-budget-status').textContent.includes("Budgets saved"));
     assert.equal(budgetRequest.confirmation,livePhrase);
     assert.equal(budgetRequest.policy.groupLoss,3.5);

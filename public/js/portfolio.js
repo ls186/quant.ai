@@ -175,7 +175,7 @@
 		finally{el("assess").disabled=false;}
 	});
 	function budgetChanges() {
-		return saved ? budgetKeys.filter(k=>saved[k]!==fields[k].valueAsNumber)
+		return saved ? budgetKeys.filter(k=>Number.isFinite(fields[k].valueAsNumber) && saved[k]!==fields[k].valueAsNumber)
 			.map(k=>text(labels[k])+"  "+num(saved[k])+" → "+num(fields[k].valueAsNumber)) : [];
 	}
 	function previewBudget() {
@@ -186,6 +186,7 @@
 	el("budgets").addEventListener("input",()=>{el("budget-status").replaceChildren();previewBudget();});
 	el("budget").addEventListener("click",()=>{
 		window.TradingAuditUI.openConfigPanel("tab-ai-loop","portfolio-panel");
+		if(!epoch && !busy)request("load");
 		requestAnimationFrame(()=>el("budget-area").scrollIntoView({block:"start"}));
 	});
 	el("save-budget").addEventListener("click",()=>request("budget"));
@@ -381,15 +382,16 @@
 		busy = true;
 		lock();
 		try {
-			if(quick && !await window.QuantUI?.Modal?.confirm?.({
+			if(quick && policy.mode!=="execute" && !await window.QuantUI?.Modal?.confirm?.({
 				message:text("仅保存下列预算变更，其他草稿不提交。"),detail:changes.join("\n"),tone:"warning"
 			}))return;
 			if(save && policy.mode==="execute"){
 				const promptText=executionNetwork==="live"
 					? "此模式将在币安正式盘提交真实资金订单。请输入“确认启用组合正式盘实盘执行”继续。"
 					: "此模式可在币安测试网真实提交模拟订单。请输入“确认启用组合测试网执行”继续。";
+				const detail=quick ? text("仅保存下列预算变更，其他草稿不提交。")+"\n"+changes.join("\n") : "";
 				if(!executionPhrase || !await window.QuantUI?.Modal?.confirm?.({
-					message:text(promptText),phrase:executionPhrase,tone:"danger"
+					message:text(promptText),detail,phrase:executionPhrase,tone:"danger"
 				}))return;
 				confirmation=executionPhrase;
 			}
@@ -407,7 +409,7 @@
 			});
 			const data = await response.json();
 			if (!response.ok || !data.success) throw Error(data.code);
-			if (action !== "reload") {
+			if (action !== "reload" || !epoch) {
 				epoch = data.epoch;
 				saved = data.policy;
 				if(quick){
