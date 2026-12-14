@@ -423,14 +423,17 @@ try {
 	}
 	const { dueReview, resolveRecheck, waitWindow } = await import("../../src/portfolio/review");
 	const {controlledAReview} = await import("../../src/scanner/reviewGate");
-	const cfg = {llmTriggerMinGrade:"S", bridgeMinGrade:"A", positionCycleLlmMinScore:86,
+	const cfg = {llmTriggerMinGrade:"S", bridgeMinGrade:"A", positionCycleLlmMinScore:101,
 		llmReviewMinForwardWinProbability:0.58, llmReviewMinRiskReward:1.15, llmReviewMaxUncertainty:0.62} as any;
 	const forward = {decision:"pass",winProbability:0.61,riskReward:1.3,uncertainty:0.5};
 	const admit=(score:number,patch:object={})=>controlledAReview("A","A",cfg,{score,forwardEvaluation:{...forward,...patch}} as any);
 	assert(admit(86));
+	assert(admit(89.99));
+	assert(!admit(90));
+	assert(!admit(NaN));
 	assert(!admit(85.99));
 	for(const patch of [{decision:"wait"},{executionPolicy:"block"},{uncertainty:undefined},{uncertainty:0.7},
-		{winProbability:0.5},{riskReward:1.1},{winProbability:NaN}]) assert(!admit(90,patch));
+		{winProbability:0.5},{riskReward:1.1},{winProbability:NaN}]) assert(!admit(88,patch));
 	assert(!controlledAReview("S","A",cfg,{score:94,forwardEvaluation:forward} as any));
 	assert(!controlledAReview("A","B",cfg,{score:94,forwardEvaluation:forward} as any));
 	const { dayLoss } = await import("../../src/portfolio/loss");
