@@ -166,6 +166,7 @@
 		const map = {
 			trend_pullback: "趋势回踩 (15m)",
 			volatility_breakout: "波动突破 (15m)",
+			orb_30m_regular: "开盘突破 (ORB 30m)",
 			midterm_4h_trend: "4H 波段趋势",
 		};
 		return id ? t(map[id] || id) : t("无命中");
@@ -1617,6 +1618,7 @@
 		const enabledStrats = Array.isArray(cfg.enabledStrategies)
 			? cfg.enabledStrategies
 			: ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
+		setVal("equity-cfg-strat-orb", enabledStrats.includes("orb_30m_regular"));
 		setVal("equity-cfg-strat-pullback", enabledStrats.includes("trend_pullback"));
 		setVal("equity-cfg-strat-breakout", enabledStrats.includes("volatility_breakout"));
 		setVal("equity-cfg-strat-4h", enabledStrats.includes("midterm_4h_trend"));
@@ -1930,6 +1932,7 @@
 		}
 
 		const enabledStrategies = [];
+		if (el("equity-cfg-strat-orb")?.checked) enabledStrategies.push("orb_30m_regular");
 		if (el("equity-cfg-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
 		if (el("equity-cfg-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
 		if (el("equity-cfg-strat-4h")?.checked) enabledStrategies.push("midterm_4h_trend");

@@ -165,3 +165,41 @@ export function isUsEquityOpenCloseNoiseWindow(info: TokenizedStockSessionInfo):
 	const closeNoise = info.minutesOfDay >= 15 * 60 + 50 && info.minutesOfDay < 16 * 60;
 	return openNoise || closeNoise;
 }
+
+/**
+ * 获取美东自然日键（YYYY-MM-DD），用于日内 ORB 区间归集与单日限频。
+ */
+export function getUsEquityEasternDayKey(date: Date = new Date()): string {
+	const parts = new Intl.DateTimeFormat("en-US", {
+		timeZone: "America/New_York",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+	}).formatToParts(date);
+	const get = (type: string) => parts.find((p) => p.type === type)?.value || "";
+	return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/**
+ * 美东常规盘 ORB 开盘前 30 分钟构筑区间（09:30–10:00 ET）。
+ */
+export function isUsEquityOrbRangeWindow(info: TokenizedStockSessionInfo): boolean {
+	return info.session === "regular" && info.minutesOfDay >= 9 * 60 + 30 && info.minutesOfDay < 10 * 60;
+}
+
+/**
+ * 美东常规盘 ORB 允许突破入场窗口（10:00–13:00 ET）。
+ */
+export function isUsEquityOrbEntryWindow(info: TokenizedStockSessionInfo): boolean {
+	return info.session === "regular" && info.minutesOfDay >= 10 * 60 && info.minutesOfDay < 13 * 60;
+}
+
+/**
+ * 日内策略（如 ORB 30m）强制收盘前平仓窗口：美东 15:45 ET 及以后（或已进入盘后/休市）。
+ */
+export function isUsEquityIntradayCloseWindow(info: TokenizedStockSessionInfo): boolean {
+	if (info.session === "regular") {
+		return info.minutesOfDay >= 15 * 60 + 45;
+	}
+	return info.session === "postmarket" || info.session === "overnight" || info.session === "closed";
+}

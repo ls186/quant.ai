@@ -216,6 +216,80 @@ try {
 	assert.equal(vbEval.bestSignal?.strategy, "volatility_breakout");
 	assert.equal(vbEval.bestSignal?.side, "long");
 
+	// 3c. Regular-session ORB 30m breakout signal + intraday-only flags + window guard
+	const orbWindowTs = Date.parse("2026-12-04T15:15:00Z"); // Friday 10:15 ET
+	const bars15mOrb: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	for (let i = 0; i < 24; i++) {
+		const t = orbWindowTs - (23 - i) * 900_000;
+		if (i < 21) {
+			bars15mOrb.push({ t, o: 200, h: 200.6, l: 199.4, c: 200.1, v: 1000 });
+		} else if (i === 21) {
+			// 09:30 ET bar
+			bars15mOrb.push({ t, o: 200.0, h: 201.4, l: 199.5, c: 200.8, v: 1200 });
+		} else if (i === 22) {
+			// 09:45 ET bar
+			bars15mOrb.push({ t, o: 200.8, h: 201.6, l: 199.8, c: 201.1, v: 1200 });
+		} else {
+			// 10:15 ET breakout bar above ORH=201.6 with volume >= 1.15x
+			bars15mOrb.push({ t, o: 201.2, h: 202.8, l: 201.1, c: 202.4, v: 2200 });
+		}
+	}
+	const orbEval = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: bars15mOrb,
+		candles1h: trend1h,
+		enabledStrategies: ["orb_30m_regular"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: orbWindowTs + 900_000,
+		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+		spreadBps: 2,
+	});
+	assert.ok(orbEval.bestSignal, `ORB 30m must trigger on valid 10:15 ET breakout: ${JSON.stringify(orbEval.diagnostics)}`);
+	assert.equal(orbEval.bestSignal?.strategy, "orb_30m_regular");
+	assert.equal(orbEval.bestSignal?.preferMarketExecution, true);
+	assert.equal(orbEval.bestSignal?.intradayOnly, true);
+	assert.equal(orbEval.bestSignal?.suggestedLimitPrice, undefined);
+
+	// Outside ORB entry window (14:00 ET) must not fire
+	const afternoonTs = Date.parse("2026-12-04T19:00:00Z"); // Friday 14:00 ET
+	const orbBlockedAfternoon = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: bars15mOrb,
+		candles1h: trend1h,
+		enabledStrategies: ["orb_30m_regular"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: afternoonTs,
+		session: classifyTokenizedStockSession(new Date(afternoonTs)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+	});
+	assert.equal(orbBlockedAfternoon.bestSignal, null, "ORB 30m must not trigger outside 10:00-13:00 ET window");
+
+	// Intraday EOD auto-close at 15:46 ET for ORB positions
+	const orbOpen = await tradingService.executeTokenizedStockContractOpen({
+		symbol: "NVDAUSDT",
+		side: "long",
+		leverage: 2,
+		marginUsdt: 50,
+		confidence: 0.85,
+		stopLoss: 198,
+		takeProfit: 212,
+		riskUsd: 4,
+		source: "us_equity_quant:orb_30m_regular",
+		market: { price: 202.4, bid: 202.38, ask: 202.42, depthUsdt: 50_000, referencePrice: 202.4 },
+		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
+		idempotencyKey: "orb-eod-test-1",
+	});
+	assert.equal(orbOpen.success, true, orbOpen.message);
+	const eodTs = Date.parse("2026-12-03T20:46:00Z"); // Thursday 15:46 ET (not pre-weekend!)
+	const eodActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: { getFuturesTicker: async () => ({ markPrice: 204.0, last: 204.0 }) },
+		nowMs: eodTs,
+	});
+	assert.ok(eodActions.some((a) => a.action === "intraday_eod_closed"), "ORB 30m position must auto-close at >= 15:45 ET");
+
 	// 4. Risk guards: overnight block, pre-weekend block, sector cap, and breakeven stop re-anchor
 	const overnightRisk = await tradingService.evaluateTokenizedStockContractRisk({
 		symbol: "NVDAUSDT",

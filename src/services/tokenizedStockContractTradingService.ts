@@ -31,6 +31,7 @@ import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
+	isUsEquityIntradayCloseWindow,
 	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 
@@ -1587,6 +1588,7 @@ export interface TokenizedStockProtectionAction {
 		| "stop_reattached"
 		| "breakeven_moved"
 		| "weekend_closed"
+		| "intraday_eod_closed"
 		| "external_stop_reconciled"
 		| "stop_loss_closed"
 		| "take_profit_closed"
@@ -1758,6 +1760,32 @@ export async function syncTokenizedStockPositionProtections(options: {
 					detail: res.success
 						? `周五尾盘防跳空保护触发，已平仓 @ ${markPrice}`
 						: `周五尾盘平仓失败: ${res.message}`,
+				});
+				continue;
+			}
+
+			// 0b. Intraday EOD protection close for ORB 30m regular-session positions (>= 15:45 ET)
+			const isIntradayOrb =
+				String(position.source || position.metadata?.strategy || position.metadata?.source || "").includes(
+					"orb_30m_regular",
+				) || position.metadata?.intradayOnly === true;
+			if (isIntradayOrb && isUsEquityIntradayCloseWindow(session)) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_intraday_eod_guard",
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "intraday_eod_closed" : "error",
+					detail: res.success
+						? `美股日内策略（ORB 30m）收盘前（15:45 ET）自动平仓 @ ${markPrice}`
+						: `美股日内收盘平仓失败: ${res.message}`,
 				});
 				continue;
 			}

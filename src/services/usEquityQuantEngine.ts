@@ -11,7 +11,10 @@ import {
 import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
+	getUsEquityEasternDayKey,
 	isUsEquityOpenCloseNoiseWindow,
+	isUsEquityOrbEntryWindow,
+	isUsEquityOrbRangeWindow,
 } from "./tokenizedStockContractSession";
 
 export interface NormalizedEquityCandle {
@@ -37,6 +40,10 @@ export interface UsEquityQuantSignal {
 	regime: string;
 	reason: string;
 	sector: { id: string; label: string };
+	/** 为 true 时提示执行层优先走市价/IOC，避免被动 GTX 挂单引发突破逆选择 */
+	preferMarketExecution?: boolean;
+	/** 为 true 时表示纯日内策略，须在美东 15:45 ET 收盘前自动平仓不隔夜 */
+	intradayOnly?: boolean;
 }
 
 export interface UsEquityStrategyCheckDiagnostic {
@@ -85,6 +92,8 @@ export interface UsEquityQuantOptions {
 	slippageBpsPerSide?: number;
 	/** 当为 true 时，15m 策略（趋势回踩/波动突破）仅放行与 4H EMA12/24 大趋势同向共振的信号 */
 	require4hAlignment?: boolean;
+	/** 回测场景可选传入当日已归集的 ORB 09:30-10:00 ET 开盘区间，避免重复遍历 */
+	orbRange?: { high: number; low: number; bars: number } | null;
 	/** 回测场景已预先剔除周末休市 K 线时置为 true，避免逐根重复做时区过滤 */
 	preFiltered?: boolean;
 }
@@ -508,6 +517,156 @@ function evaluateVolatilityBreakout15mEquitySignal(input: {
 	};
 }
 
+/**
+ * 美股常规盘 ORB 30m 开盘区间突破策略（115 天跨震荡+趋势复核唯一正期望低回撤策略）：
+ * - 仅在美东常规盘 10:00–13:00 ET 窗口评估，依据当日 09:30–10:00 ET 前两根 15m 闭合 K 线确定 [ORH, ORL]
+ * - 顺 1H EMA20/50 主趋势 + 放量 (>=1.15x) 突破 ORH/ORL 时触发，强制建议市价执行（防 GTX 逆选择）
+ * - 纯日内持仓，须配合美东 15:45 ET 收盘前自动平仓保护，彻底规避隔夜跳空与周末风险
+ */
+function evaluateOrb30mRegularEquitySignal(input: {
+	symbol: string;
+	sector: { id: string; label: string };
+	bars15m: NormalizedEquityCandle[];
+	bars1h: NormalizedEquityCandle[];
+	session: TokenizedStockSessionInfo;
+	nowMs: number;
+	stopAtrMult: number;
+	takeProfitRMultiple: number;
+	tickSize: number;
+	costBpsRoundTrip: number;
+	orbRange?: { high: number; low: number; bars: number } | null;
+}): { signal: UsEquityQuantSignal | null; regime: string; reason: string } {
+	if (!isUsEquityOrbEntryWindow(input.session)) {
+		return { signal: null, regime: "neutral", reason: "非美东 ORB 突破窗口（仅 10:00–13:00 ET）" };
+	}
+	if (input.bars15m.length < 22 || input.bars1h.length < 50) {
+		return { signal: null, regime: "neutral", reason: "ORB 所需 15m/1h K 线样本不足" };
+	}
+
+	let orh = input.orbRange?.high ?? 0;
+	let orl = input.orbRange?.low ?? Number.POSITIVE_INFINITY;
+	let orBars = input.orbRange?.bars ?? 0;
+
+	if (!input.orbRange) {
+		const targetDay = getUsEquityEasternDayKey(new Date(input.bars15m[input.bars15m.length - 1].t));
+		orh = 0;
+		orl = Number.POSITIVE_INFINITY;
+		orBars = 0;
+		for (let i = Math.max(0, input.bars15m.length - 32); i < input.bars15m.length; i++) {
+			const b = input.bars15m[i];
+			const bDate = new Date(b.t);
+			if (getUsEquityEasternDayKey(bDate) !== targetDay) continue;
+			const bSession = classifyTokenizedStockSession(bDate);
+			if (isUsEquityOrbRangeWindow(bSession)) {
+				orh = Math.max(orh, b.h);
+				orl = Math.min(orl, b.l);
+				orBars += 1;
+			}
+		}
+	}
+
+	if (orBars < 2 || !(orh > orl && orl > 0 && Number.isFinite(orl))) {
+		return { signal: null, regime: "neutral", reason: "当日 09:30–10:00 ET 开盘 30m 区间尚未完整" };
+	}
+
+	const last15m = input.bars15m[input.bars15m.length - 1];
+	const entry = last15m.c;
+	const orRange = orh - orl;
+	const orRangePct = orRange / entry;
+	if (orRangePct < 0.003 || orRangePct > 0.04) {
+		return {
+			signal: null,
+			regime: "neutral",
+			reason: `开盘 30m 振幅 ${(orRangePct * 100).toFixed(2)}% 超出有效范围 (0.3%–4.0%)`,
+		};
+	}
+
+	const hist20 = input.bars15m.slice(-21, -1);
+	const avgVol20 = computeMean(hist20.map((b) => b.v));
+	const atr15m = computeAtr14(input.bars15m);
+	if (!atr15m || !(avgVol20 > 0)) {
+		return { signal: null, regime: "neutral", reason: "ORB 15m ATR 或量能基准不足" };
+	}
+
+	const volRatio = last15m.v / avgVol20;
+	if (volRatio < 1.15) {
+		return { signal: null, regime: "neutral", reason: `ORB 突破量能不足 (${volRatio.toFixed(2)}x < 1.15x)` };
+	}
+
+	const closes1h = input.bars1h.map((b) => b.c);
+	const ema20_1h = computeEma(closes1h, 20);
+	const ema50_1h = computeEma(closes1h, 50);
+	if (!ema20_1h || !ema50_1h) {
+		return { signal: null, regime: "neutral", reason: "1H 均线方向尚未就绪" };
+	}
+	const regime = ema20_1h > ema50_1h ? "trend_up" : ema20_1h < ema50_1h ? "trend_down" : "neutral";
+
+	let side: "long" | "short" | null = null;
+	if (entry > orh && ema20_1h > ema50_1h) side = "long";
+	else if (entry < orl && ema20_1h < ema50_1h) side = "short";
+
+	if (!side) {
+		return {
+			signal: null,
+			regime,
+			reason:
+				entry > orh || entry < orl
+					? "开盘区间突破方向与 1H 主趋势不一致"
+					: `价格仍位于开盘 30m 区间内 (${orl.toFixed(2)}–${orh.toFixed(2)})`,
+		};
+	}
+
+	const stopDist = Math.max(orRange * 0.6, atr15m * input.stopAtrMult, entry * 0.006);
+	const rawStop = side === "long" ? entry - stopDist : entry + stopDist;
+	const rawTp =
+		side === "long"
+			? entry + stopDist * input.takeProfitRMultiple
+			: entry - stopDist * input.takeProfitRMultiple;
+	const stopLoss = alignOrderPrice(rawStop, input.tickSize, side === "long" ? "down" : "up");
+	const takeProfit = alignOrderPrice(rawTp, input.tickSize, side === "long" ? "up" : "down");
+	const actualStopDist = Math.abs(entry - stopLoss);
+	const actualTpDist = Math.abs(takeProfit - entry);
+	const costFraction = input.costBpsRoundTrip / 10_000;
+	const riskPct = actualStopDist / entry;
+	const rewardPct = actualTpDist / entry;
+	const netEdgeBps = (rewardPct - costFraction) * 10_000;
+	const netRewardRisk =
+		riskPct + costFraction > 0 ? (rewardPct - costFraction) / (riskPct + costFraction) : 0;
+
+	if (netEdgeBps < 10 || netRewardRisk < 1.35) {
+		return {
+			signal: null,
+			regime,
+			reason: `ORB 扣费空间不足 (净空间 ${netEdgeBps.toFixed(1)} bps · 净RR ${netRewardRisk.toFixed(2)})`,
+		};
+	}
+
+	const score = Number(
+		Math.max(58, Math.min(96, 62 + Math.min(16, (volRatio - 1) * 12) + Math.min(14, netEdgeBps * 0.1))).toFixed(2),
+	);
+
+	return {
+		regime,
+		reason: "美股常规盘 ORB 30m 开盘区间突破命中",
+		signal: {
+			symbol: input.symbol,
+			strategy: "orb_30m_regular",
+			side,
+			entry: Number(entry.toFixed(4)),
+			stopLoss,
+			takeProfit,
+			rewardRisk: Number(netRewardRisk.toFixed(2)),
+			edgeBps: Number(netEdgeBps.toFixed(2)),
+			score,
+			regime,
+			reason: `常规盘开盘30m区间(${orl.toFixed(2)}–${orh.toFixed(2)})放量(${volRatio.toFixed(2)}x)顺势突破${side === "long" ? "上沿" : "下沿"} · 日内15:45 ET清仓`,
+			sector: input.sector,
+			preferMarketExecution: true,
+			intradayOnly: true,
+		},
+	};
+}
+
 function evaluateMidTerm4hEquitySignal(input: {
 	symbol: string;
 	sector: { id: string; label: string };
@@ -763,6 +922,41 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 				enabled: true,
 				triggered: false,
 				reason: openCloseNoise ? "处于美东开/收盘抖动期，暂停 15m 信号" : "15m/1h K线样本不足",
+			});
+		}
+	}
+
+	// 美股常规盘 ORB 30m 开盘区间突破策略（115d 跨震荡+趋势验证通过）
+	if (options.enabledStrategies.includes("orb_30m_regular")) {
+		const orbRes = evaluateOrb30mRegularEquitySignal({
+			symbol: options.symbol,
+			sector,
+			bars15m,
+			bars1h,
+			session,
+			nowMs,
+			stopAtrMult: options.stopAtrMult,
+			takeProfitRMultiple: options.takeProfitRMultiple,
+			tickSize,
+			costBpsRoundTrip: roundTripCostBps,
+			orbRange: options.orbRange,
+		});
+		if (regime === "neutral" && orbRes.regime !== "neutral") regime = orbRes.regime;
+		if (orbRes.signal) {
+			signals.push(orbRes.signal);
+			diagnostics.push({
+				strategy: "orb_30m_regular",
+				enabled: true,
+				triggered: true,
+				side: orbRes.signal.side,
+				reason: orbRes.signal.reason,
+			});
+		} else {
+			diagnostics.push({
+				strategy: "orb_30m_regular",
+				enabled: true,
+				triggered: false,
+				reason: orbRes.reason,
 			});
 		}
 	}

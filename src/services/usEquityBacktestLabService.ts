@@ -298,12 +298,13 @@ function fallbackParsePrompt(
 	const notes: string[] = [];
 
 	const pickedStrategies: UsEquityQuantStrategyId[] = [];
+	if (/orb|开盘突破|开盘区间|日内突破/i.test(text)) pickedStrategies.push("orb_30m_regular");
 	if (/回踩|pullback/i.test(text) && /15m|15分钟|短线/i.test(text)) pickedStrategies.push("trend_pullback");
-	if (/突破|breakout/i.test(text)) pickedStrategies.push("volatility_breakout");
+	if (/波动突破|volatility_breakout/i.test(text)) pickedStrategies.push("volatility_breakout");
 	if (/4h|4小时|波段/i.test(text)) pickedStrategies.push("midterm_4h_trend");
 	if (/三策略|全策略|全部策略/i.test(text)) {
-		patch.enabledStrategies = ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
-		notes.push("启用全部 3 个策略");
+		patch.enabledStrategies = ["orb_30m_regular", "midterm_4h_trend", "trend_pullback", "volatility_breakout"];
+		notes.push("启用全部美股策略");
 	} else if (pickedStrategies.length) {
 		patch.enabledStrategies = pickedStrategies;
 		notes.push(`策略设为 ${pickedStrategies.join(",")}`);
@@ -399,7 +400,7 @@ export async function parsePromptToUsEquityBacktestParams(
 
 	const systemPrompt = [
 		"你是币安美股 USDT 永续量化回测参数解析器。请将用户的中文/英文回测想法解析为严格 JSON 对象，不要输出任何额外文字。",
-		"可用策略 enabledStrategies 数组子集：midterm_4h_trend（4H波段趋势）, trend_pullback（15m趋势回踩）, volatility_breakout（15m波动突破）。",
+		"可用策略 enabledStrategies 数组子集：orb_30m_regular（美股常规盘开盘突破 ORB 30m，纯日内 15:45 ET 平仓）, midterm_4h_trend（4H波段趋势）, trend_pullback（15m趋势回踩）, volatility_breakout（15m波动突破）。",
 		"可用字段：",
 		"- symbols (string[], 如 ['MSTRUSDT','NVDAUSDT','TSLAUSDT','MSFTUSDT','COINUSDT','QQQUSDT'])",
 		"- days (5..180), budgetUsdt (50..100000), riskPercent (0.1..3.0), maxLeverage (1..5)",
@@ -462,7 +463,29 @@ function buildFallbackDiagnosis(result: UsEquityBacktestResult): UsEquityBacktes
 		weaknesses.push(`拖累最明显标的：${worstSym.label}（${worstSym.trades} 笔，净亏 ${worstSym.netPnlUsdt.toFixed(2)} U）`);
 	}
 
+	if (p.executionStyle === "gtx" && p.enabledStrategies.includes("volatility_breakout")) {
+		weaknesses.push("波动突破 (15m) 使用 GTX 被动挂单存在严重逆向选择（真突破不回头成交不了，成交的多为假突破），建议改用 ORB 30m 市价策略。");
+	}
+	if (p.days < 90 && p.enabledStrategies.includes("midterm_4h_trend")) {
+		weaknesses.push(`当前窗口仅 ${p.days}d，建议拉长至 90–120d 跨横盘+趋势全周期验证，避免单边市幸存者偏差。`);
+	}
+
 	// Build targeted experiments
+	if (!p.enabledStrategies.includes("orb_30m_regular")) {
+		const patch: Partial<UsEquityBacktestParams> = {
+			enabledStrategies: ["orb_30m_regular"],
+			days: Math.max(90, p.days),
+			executionStyle: "market",
+			folds: 4,
+			label: "A/B：美股常规盘 ORB 30m（长周期稳健对照）",
+		};
+		experiments.push({
+			title: "切换为美股常规盘 ORB 30m 开盘突破",
+			hypothesis: "仅在 10:00–13:00 ET 机构流动性窗口顺势突破，15:45 ET 自动日内平仓规避隔夜跳空与横盘拉锯",
+			patch,
+			resolvedParams: validateUsEquityBacktestInput({ ...p, ...patch }, p),
+		});
+	}
 	if (p.executionStyle === "market") {
 		const patch: Partial<UsEquityBacktestParams> = { executionStyle: "gtx", label: "A/B：切换 Post-Only GTX 被动挂单" };
 		experiments.push({

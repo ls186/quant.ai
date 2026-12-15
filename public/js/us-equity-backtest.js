@@ -7,64 +7,65 @@
 
     const PRESETS = [
         {
-            name: '4H 波段趋势基准（45d）',
-            prompt: '回测过去45天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的 4H 波段趋势，止损 1.8ATR，止盈 2.2R，3并发，不限制周末',
+            name: '美股常规盘 ORB 30m（115d 长周期）',
+            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的美股常规盘 ORB 30m 开盘区间突破（日内 15:45 ET 自动平仓，4折跨横盘+趋势检验）',
             params: {
                 symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
-                enabledStrategies: ['midterm_4h_trend'],
-                days: 45, budgetUsdt: 300, riskPercent: 2.0, maxLeverage: 2,
-                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
-                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 3,
+                enabledStrategies: ['orb_30m_regular'],
+                days: 115, budgetUsdt: 300, riskPercent: 2.0, maxLeverage: 2,
+                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
+                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
                 executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'allow', allowOvernightEntries: false,
-                label: '4H 波段趋势基准（45d）',
+                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', allowOvernightEntries: false,
+                label: 'ORB 30m 常规盘（115d 长周期）',
             },
         },
         {
-            name: '4H 波段 + GTX 被动挂单',
+            name: 'ORB 30m 精选池（剔除 TSLA · 115d）',
+            prompt: '回测过去115天 MSTR,COIN,NVDA,QQQ,MSFT 的美股常规盘 ORB 30m 开盘突破，单笔风险 1.5%，4折检验',
+            params: {
+                symbols: ['MSTRUSDT', 'COINUSDT', 'NVDAUSDT', 'QQQUSDT', 'MSFTUSDT'],
+                enabledStrategies: ['orb_30m_regular'],
+                days: 115, budgetUsdt: 300, riskPercent: 1.5, maxLeverage: 2,
+                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
+                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
+                executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
+                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', allowOvernightEntries: false,
+                label: 'ORB 30m 精选5股（115d）',
+            },
+        },
+        {
+            name: '4H 波段趋势基准（115d 长周期）',
+            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的 4H 波段趋势，4折检验跨横盘与单边市回撤',
+            params: {
+                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
+                enabledStrategies: ['midterm_4h_trend'],
+                days: 115, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
+                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
+                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
+                executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
+                postSlCooldownMinutes: 0, weekendGuardMode: 'allow', allowOvernightEntries: false,
+                label: '4H 波段趋势（115d 长周期）',
+            },
+        },
+        {
+            name: '4H 波段 + GTX 挂单（45d）',
             prompt: '回测过去45天核心美股的 4H 波段趋势，改用 Post-Only GTX 被动挂单（TTL 90分钟）对比市价成本与盈亏比',
             params: {
                 symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
                 enabledStrategies: ['midterm_4h_trend'],
-                days: 45, budgetUsdt: 300, riskPercent: 2.0, maxLeverage: 2,
+                days: 45, budgetUsdt: 300, riskPercent: 1.5, maxLeverage: 2,
                 stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
                 maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 3,
                 executionStyle: 'gtx', gtxTtlMinutes: 90, require4hAlignment: false,
                 postSlCooldownMinutes: 0, weekendGuardMode: 'allow', allowOvernightEntries: false,
-                label: '4H 波段 + GTX 挂单',
-            },
-        },
-        {
-            name: '4H + 15m 顺势共振（60m冷却）',
-            prompt: '回测过去45天美股启用 4H 波段 + 15m 趋势回踩/波动突破，开启 15m 顺 4H 共振与止损后 60 分钟冷却',
-            params: {
-                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'NVDAUSDT'],
-                enabledStrategies: ['midterm_4h_trend', 'trend_pullback', 'volatility_breakout'],
-                days: 45, budgetUsdt: 300, riskPercent: 1.5, maxLeverage: 2,
-                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
-                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 3,
-                executionStyle: 'gtx', gtxTtlMinutes: 90, require4hAlignment: true,
-                postSlCooldownMinutes: 60, weekendGuardMode: 'block_new', allowOvernightEntries: false,
-                label: '4H + 15m 顺势共振',
-            },
-        },
-        {
-            name: '保守防跳空（周五自动平仓）',
-            prompt: '回测过去60天高流动性美股 4H 波段，单笔风险 1%，周五尾盘自动平仓防周末跳空',
-            params: {
-                symbols: ['MSTRUSDT', 'MSFTUSDT', 'NVDAUSDT', 'TSLAUSDT', 'COINUSDT'],
-                enabledStrategies: ['midterm_4h_trend'],
-                days: 60, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
-                stopAtrMult: 1.8, takeProfitRMultiple: 2.5, breakevenRMultiple: 1.2, maxHoldingHours: 72,
-                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
-                executionStyle: 'gtx', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 60, weekendGuardMode: 'close_before_weekend', allowOvernightEntries: false,
-                label: '保守防跳空（60d）',
+                label: '4H 波段 + GTX 挂单（45d）',
             },
         },
     ];
 
     const STRAT_LABELS = {
+        orb_30m_regular: '开盘突破 (ORB 30m)',
         midterm_4h_trend: '4H 波段趋势',
         trend_pullback: '趋势回踩 (15m)',
         volatility_breakout: '波动突破 (15m)',
@@ -76,6 +77,7 @@
         breakeven_stop: '保本止损',
         max_holding: '持仓超时',
         weekend_guard: '周末防跳空平仓',
+        intraday_eod: '日内收盘平仓 (15:45 ET)',
         end_of_test: '窗口结束平仓',
     };
 
@@ -270,14 +272,15 @@
                     <div class="ql-field ql-field-wide">
                         <label>${t('启用回测策略')}</label>
                         <div class="equity-strategy-checks" style="min-height:38px;align-items:center;">
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-4h" checked /> <span>${t('4H 波段趋势')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-orb" checked /> <span>${t('开盘突破 (ORB 30m)')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-4h" /> <span>${t('4H 波段趋势')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-pullback" /> <span>${t('趋势回踩 (15m)')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-breakout" /> <span>${t('波动突破 (15m)')}</span></label>
                         </div>
                     </div>
                     <div class="ql-field">
                         <label for="eql-days">${t('回测天数（5–180）')}</label>
-                        <input id="eql-days" class="cyber-input" type="number" min="5" max="180" value="45" />
+                        <input id="eql-days" class="cyber-input" type="number" min="5" max="180" value="115" />
                     </div>
                     <div class="ql-field">
                         <label for="eql-budget">${t('初始预算（USDT）')}</label>
@@ -444,6 +447,7 @@
                     <div class="ql-result-actions">
                         <select id="eql-history-filter" class="cyber-input" style="height:30px;padding:0 10px;width:auto;min-width:140px;font-size:12px;">
                             <option value="all">${t('全部策略')}</option>
+                            <option value="orb_30m_regular">${t('含开盘突破 (ORB 30m)')}</option>
                             <option value="midterm_4h_trend">${t('含 4H 波段趋势')}</option>
                             <option value="trend_pullback">${t('含趋势回踩 (15m)')}</option>
                             <option value="volatility_breakout">${t('含波动突破 (15m)')}</option>
@@ -509,10 +513,11 @@
 
     function readForm() {
         const enabledStrategies = [];
+        if (el('eql-strat-orb')?.checked) enabledStrategies.push('orb_30m_regular');
         if (el('eql-strat-4h')?.checked) enabledStrategies.push('midterm_4h_trend');
         if (el('eql-strat-pullback')?.checked) enabledStrategies.push('trend_pullback');
         if (el('eql-strat-breakout')?.checked) enabledStrategies.push('volatility_breakout');
-        if (!enabledStrategies.length) enabledStrategies.push('midterm_4h_trend');
+        if (!enabledStrategies.length) enabledStrategies.push('orb_30m_regular');
 
         const rawSyms = String(el('eql-symbols')?.value || '')
             .split(/[,;\s]+/)
@@ -545,7 +550,8 @@
     function writeForm(p) {
         if (!p) return;
         if (el('eql-symbols') && Array.isArray(p.symbols)) el('eql-symbols').value = p.symbols.join(',');
-        const strats = Array.isArray(p.enabledStrategies) ? p.enabledStrategies : ['midterm_4h_trend'];
+        const strats = Array.isArray(p.enabledStrategies) ? p.enabledStrategies : ['orb_30m_regular'];
+        if (el('eql-strat-orb')) el('eql-strat-orb').checked = strats.includes('orb_30m_regular');
         if (el('eql-strat-4h')) el('eql-strat-4h').checked = strats.includes('midterm_4h_trend');
         if (el('eql-strat-pullback')) el('eql-strat-pullback').checked = strats.includes('trend_pullback');
         if (el('eql-strat-breakout')) el('eql-strat-breakout').checked = strats.includes('volatility_breakout');

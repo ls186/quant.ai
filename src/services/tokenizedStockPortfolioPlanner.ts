@@ -1364,7 +1364,8 @@ export function adjudicateUsEquityPlan(
 	if (data.select) {
 		const sym = data.select.symbol.trim().toUpperCase().replace("_USDT", "USDT");
 		const candidate = snapshot.candidates.find((c) => c.symbol === sym);
-		const wantsLimit = data.select.execution === "limit";
+		const wantsLimit =
+			data.select.execution === "limit" && !candidate?.quantSignal?.preferMarketExecution;
 		if (snapshot.blocks.length > 0) {
 			rejectedReasons.push(`blocked:${snapshot.blocks.join(",")}`);
 		} else if (!snapshot.sessionRisk.allowNewEntries) {

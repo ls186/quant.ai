@@ -17,6 +17,9 @@ import {
 import {
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
+	getUsEquityEasternDayKey,
+	isUsEquityIntradayCloseWindow,
+	isUsEquityOrbRangeWindow,
 	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 import {
@@ -82,6 +85,7 @@ export interface UsEquityBacktestTrade {
 		| "take_profit"
 		| "max_holding"
 		| "weekend_guard"
+		| "intraday_eod"
 		| "end_of_test";
 }
 
@@ -524,6 +528,11 @@ interface SymbolSeriesState {
 	ptrW1h: number;
 	ptrW15m: number;
 	lastEvaluated4hBarTime: number;
+	orbDayKey: string;
+	orbHigh: number;
+	orbLow: number;
+	orbBars: number;
+	orbTradedDay: boolean;
 }
 
 export async function runUsEquityBacktest(
@@ -556,7 +565,8 @@ export async function runUsEquityBacktest(
 
 	const has15mStrategy =
 		params.enabledStrategies.includes("trend_pullback") ||
-		params.enabledStrategies.includes("volatility_breakout");
+		params.enabledStrategies.includes("volatility_breakout") ||
+		params.enabledStrategies.includes("orb_30m_regular");
 	const target1h = Math.max(300, params.days * 24 + 180);
 	const target15m = has15mStrategy ? Math.max(400, params.days * 96 + 140) : 0;
 	const warnings: string[] = [];
@@ -606,6 +616,11 @@ export async function runUsEquityBacktest(
 			ptrW1h: 0,
 			ptrW15m: 0,
 			lastEvaluated4hBarTime: 0,
+			orbDayKey: "",
+			orbHigh: 0,
+			orbLow: Number.POSITIVE_INFINITY,
+			orbBars: 0,
+			orbTradedDay: false,
 		});
 	}
 
@@ -742,12 +757,31 @@ export async function runUsEquityBacktest(
 		const session = classifyTokenizedStockSession(new Date(ts));
 		const sessionRisk = getSessionRiskProfile(session);
 		const preWeekend = isUsEquityPreWeekendWindow(session);
+		const intradayClose = isUsEquityIntradayCloseWindow(session);
+		const needOrbState = params.enabledStrategies.includes("orb_30m_regular");
+		const etDayKey = needOrbState ? getUsEquityEasternDayKey(new Date(ts)) : "";
+		const inOrbRangeWindow = needOrbState && isUsEquityOrbRangeWindow(session);
 
 		// 1. Manage open positions on this timestamp
 		for (const st of seriesStates) {
 			const bar = st.stepMap.get(ts);
 			if (!bar) continue;
 			barsEvaluated += 1;
+
+			if (needOrbState) {
+				if (etDayKey !== st.orbDayKey) {
+					st.orbDayKey = etDayKey;
+					st.orbHigh = 0;
+					st.orbLow = Number.POSITIVE_INFINITY;
+					st.orbBars = 0;
+					st.orbTradedDay = false;
+				}
+				if (inOrbRangeWindow) {
+					st.orbHigh = Math.max(st.orbHigh, bar.h);
+					st.orbLow = Math.min(st.orbLow, bar.l);
+					st.orbBars += 1;
+				}
+			}
 
 			// Advance causal pointers for this symbol
 			while (st.ptrW1h < st.weekday1h.length && st.weekday1h[st.ptrW1h].t + 3_600_000 <= barCloseMs) {
@@ -769,6 +803,7 @@ export async function runUsEquityBacktest(
 					pos.side === "long" ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
 				const holdingHours = (ts - pos.entryTime) / 3_600_000;
 				const weekendExit = params.weekendGuardMode === "close_before_weekend" && preWeekend;
+				const orbIntradayExit = pos.strategy === "orb_30m_regular" && intradayClose;
 
 				let exitPrice: number | null = null;
 				let exitReason: UsEquityBacktestTrade["exitReason"] | null = null;
@@ -778,6 +813,9 @@ export async function runUsEquityBacktest(
 				} else if (tpHit) {
 					exitPrice = pos.takeProfit;
 					exitReason = "take_profit";
+				} else if (orbIntradayExit) {
+					exitPrice = bar.c;
+					exitReason = "intraday_eod";
 				} else if (weekendExit) {
 					exitPrice = bar.c;
 					exitReason = "weekend_guard";
@@ -969,9 +1007,10 @@ export async function runUsEquityBacktest(
 
 			const latestClosed1hTime = st.weekday1h[st.ptrW1h - 1].t;
 			const isNew1hClose = latestClosed1hTime > st.lastEvaluated4hBarTime;
-			const strategiesForBar = use15mStep
+			const strategiesForBar = (use15mStep
 				? params.enabledStrategies.filter((s) => s !== "midterm_4h_trend" || isNew1hClose)
-				: params.enabledStrategies;
+				: params.enabledStrategies
+			).filter((s) => s !== "orb_30m_regular" || !st.orbTradedDay);
 			if (!strategiesForBar.length) continue;
 			if (isNew1hClose && strategiesForBar.includes("midterm_4h_trend")) {
 				st.lastEvaluated4hBarTime = latestClosed1hTime;
@@ -1001,6 +1040,9 @@ export async function runUsEquityBacktest(
 				feeBpsPerSide: effectiveFeeBps,
 				slippageBpsPerSide: effectiveSlipBps,
 				require4hAlignment: params.require4hAlignment,
+				orbRange: needOrbState
+					? { high: st.orbHigh, low: st.orbLow, bars: st.orbBars }
+					: undefined,
 				preFiltered: true,
 			});
 
@@ -1017,7 +1059,7 @@ export async function runUsEquityBacktest(
 			if (openPositions.size + pendingOrders.size >= params.maxConcurrentPositions) break;
 			if (sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
 
-			if (params.executionStyle === "gtx") {
+			if (params.executionStyle === "gtx" && !sig.preferMarketExecution) {
 				const fallbackLimit =
 					sig.side === "long"
 						? Number((sig.entry * 0.9985).toFixed(4))
@@ -1075,6 +1117,7 @@ export async function runUsEquityBacktest(
 					entryFeeBps: params.feeBpsPerSide,
 					entrySlipBps: params.slippageBpsPerSide,
 				});
+				if (sig.strategy === "orb_30m_regular") st.orbTradedDay = true;
 			}
 		}
 	}
@@ -1159,6 +1202,7 @@ export async function runUsEquityBacktest(
 				: 0;
 
 	const strategyLabels: Record<string, string> = {
+		orb_30m_regular: "开盘突破 (ORB 30m)",
 		trend_pullback: "趋势回踩 (15m)",
 		volatility_breakout: "波动突破 (15m)",
 		midterm_4h_trend: "4H 波段趋势",

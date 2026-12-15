@@ -6,13 +6,15 @@ export type UsEquityDecisionMode = "quant_ai" | "quant_only" | "ai_only";
 export type UsEquityQuantStrategyId =
 	| "trend_pullback"
 	| "volatility_breakout"
-	| "midterm_4h_trend";
+	| "midterm_4h_trend"
+	| "orb_30m_regular";
 export type UsEquityWeekendGuardMode = "allow" | "block_new" | "close_before_weekend";
 
 export const US_EQUITY_QUANT_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
 	"trend_pullback",
 	"volatility_breakout",
 	"midterm_4h_trend",
+	"orb_30m_regular",
 ] as const;
 
 export const US_EQUITY_SECTOR_MAP: Record<string, { id: string; label: string }> = {

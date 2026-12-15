@@ -1392,4 +1392,11 @@ window.QuantEnglish = Object.freeze({
     'A/B 基准': 'A/B Baseline',
     '设为基准': 'Set Baseline',
     '单笔期望': 'Expectancy',
+    '开盘突破 (ORB 30m)': 'Opening Range Breakout (ORB 30m)',
+    '含开盘突破 (ORB 30m)': 'Includes ORB 30m',
+    '美股常规盘 ORB 30m（115d 长周期）': 'Regular Session ORB 30m (115d)',
+    'ORB 30m 精选池（剔除 TSLA · 115d）': 'ORB 30m Top-5 (ex-TSLA · 115d)',
+    '4H 波段趋势基准（115d 长周期）': '4H Swing Baseline (115d)',
+    '4H 波段 + GTX 挂单（45d）': '4H Swing + GTX (45d)',
+    '日内收盘平仓 (15:45 ET)': 'Intraday EOD Close (15:45 ET)',
 });
