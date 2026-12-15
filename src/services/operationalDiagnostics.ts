@@ -108,7 +108,7 @@ export type SafetyObservation = {
   nativeProtectionFailure?: { contract?: string; stage?: string; failedAt?: string; message?: string } | Record<string, unknown> | null;
   accountRisk?: { observedAt?: string | null; totalBalance?: number; lossLocked?: boolean; lossReasonCode?: string; remainingLossCapacity?: number | null; drawdownPercent?: number | null };
   dataQuality?: { ok?: boolean; lastProcessAgeMs?: number | null; rest?: { ok?: number; failures?: number } };
-  scanner?: { isRunning?: boolean };
+  scanner?: { isRunning?: boolean; portfolioSource?: boolean };
   scannerBridge?: { expected?: boolean; healthy?: boolean; missingServices?: string[] };
   tradingLoop?: {
     tradingLoopScheduled?: boolean; signalMonitorEnabled?: boolean; signalMonitorRunning?: boolean;
@@ -177,9 +177,14 @@ export function buildOperationalDiagnostics(input: {
         "在运行设置中核对信号触发与模式切换日志");
     }
     if (s.tradingLoopsEnabled && s.mode === "trading_loop") {
-      const ready = s.tradingLoop?.tradingLoopScheduled === true && s.scanner?.isRunning === false;
+      const scannerConflict = s.scanner?.isRunning === true && s.scanner?.portfolioSource !== true;
+      const ready = s.tradingLoop?.tradingLoopScheduled === true && !scannerConflict;
       add("trade_runtime", "轮询调度", ready ? "ok" : "unknown",
-        ready ? "轮询任务已安排" : "轮询任务未运行，或扫描器仍在运行",
+        !ready
+          ? "轮询任务未运行，或扫描器仍在运行"
+          : s.scanner?.portfolioSource === true
+            ? "轮询任务已安排（扫描器作为组合 AI 事件源并行在线）"
+            : "轮询任务已安排",
         "在运行设置中核对模式和交易循环启动日志");
     }
     const marketAge = typeof s.dataQuality?.lastProcessAgeMs === "number" ? s.dataQuality.lastProcessAgeMs + Math.max(0, ageMs) : undefined;

@@ -659,6 +659,62 @@ try {
 	assert.equal(diagOut.checks.find((c) => c.id === "us_equity_channel")?.status, "ok");
 	assert.equal(diagOut.telemetry.elMaxMs, 4200);
 
+	// trading_loop with scanner running as portfolioSource must NOT produce unknown trade_runtime
+	const diagNowIso = new Date(Date.now()).toISOString();
+	const parallelDiag = buildOperationalDiagnostics({
+		observedAt: Date.now(),
+		consistent: true,
+		pendingOrders: 0,
+		model: { configured: true, retryAt: 0, required: false, fallback: "rules" },
+		safety: {
+			mode: "trading_loop",
+			tradingLoopsEnabled: true,
+			effectiveSafetyMode: "normal",
+			accountHalt: null,
+			nativeProtectionFailure: null,
+			accountRisk: { observedAt: diagNowIso, totalBalance: 300, lossLocked: false },
+			tradingLoop: { tradingLoopScheduled: true },
+			scanner: { isRunning: true, portfolioSource: true },
+			scannerBridge: { expected: true, healthy: true, missingServices: [] },
+			runtimeLoad: {
+				schedulers: {
+					"account-safety": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"native-protection": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"order-recovery": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+				},
+			},
+		},
+	});
+	assert.equal(parallelDiag.checks.find((c) => c.id === "trade_runtime")?.status, "ok", "Portfolio event-source scanner must not trigger trade_runtime unknown");
+	assert.equal(parallelDiag.state, "waiting_signal");
+
+	// True conflict (standalone scanner running alongside trading_loop without portfolioSource) must stay unknown
+	const conflictDiag = buildOperationalDiagnostics({
+		observedAt: Date.now(),
+		consistent: true,
+		pendingOrders: 0,
+		model: { configured: true, retryAt: 0, required: false, fallback: "rules" },
+		safety: {
+			mode: "trading_loop",
+			tradingLoopsEnabled: true,
+			effectiveSafetyMode: "normal",
+			accountHalt: null,
+			nativeProtectionFailure: null,
+			accountRisk: { observedAt: diagNowIso, totalBalance: 300, lossLocked: false },
+			tradingLoop: { tradingLoopScheduled: true },
+			scanner: { isRunning: true, portfolioSource: false },
+			runtimeLoad: {
+				schedulers: {
+					"account-safety": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"native-protection": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"order-recovery": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+				},
+			},
+		},
+	});
+	assert.equal(conflictDiag.checks.find((c) => c.id === "trade_runtime")?.status, "unknown");
+	assert.equal(conflictDiag.state, "unknown");
+
 	const eqPreviewReq = parsePreviewRequest({ symbol: "NVDAUSDT", market: "us_equity", runModel: false });
 	assert.equal(eqPreviewReq.market, "us_equity");
 	assert.equal(eqPreviewReq.symbol, "NVDAUSDT");

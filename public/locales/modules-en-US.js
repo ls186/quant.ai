@@ -5961,6 +5961,7 @@ window.QuantModuleEnglish = Object.freeze({
     "自动调度已启用": "Automatic scheduling enabled",
     "模式未知": "Unknown mode",
     "自动调度未启用或状态未知": "Automatic scheduling disabled or status unknown",
+    "轮询任务已安排（扫描器作为组合 AI 事件源并行在线）": "Polling task scheduled (scanner online in parallel as portfolio AI event source)",
     "在运行设置中核对自动交易开关与模式": "Verify auto-trading and mode in runtime settings",
     "账户安全状态": "Account safety status",
     "安全状态未知": "Unknown safety status",
