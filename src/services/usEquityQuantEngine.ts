@@ -83,6 +83,8 @@ export interface UsEquityQuantOptions {
 	spreadBps?: number;
 	feeBpsPerSide?: number;
 	slippageBpsPerSide?: number;
+	/** 当为 true 时，15m 策略（趋势回踩/波动突破）仅放行与 4H EMA12/24 大趋势同向共振的信号 */
+	require4hAlignment?: boolean;
 	/** 回测场景已预先剔除周末休市 K 线时置为 true，避免逐根重复做时区过滤 */
 	preFiltered?: boolean;
 }
@@ -651,6 +653,22 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 	const diagnostics: UsEquityStrategyCheckDiagnostic[] = [];
 	const openCloseNoise = isUsEquityOpenCloseNoiseWindow(session);
 
+	// 预先计算 4H 趋势方向（当开启 15m 顺 4H 共振滤网时使用）
+	let trend4hSide: "long" | "short" | "neutral" = "neutral";
+	if (options.require4hAlignment) {
+		const series4h = bars4h.length >= 25 ? bars4h : aggregateTo4h(bars1h);
+		if (series4h.length >= 25) {
+			const c4h = series4h.map((b) => b.c);
+			const f4 = computeEma(c4h, 12);
+			const s4 = computeEma(c4h, 24);
+			if (f4 && s4) {
+				const gap4 = (f4 - s4) / s4;
+				if (gap4 >= 0.002) trend4hSide = "long";
+				else if (gap4 <= -0.002) trend4hSide = "short";
+			}
+		}
+	}
+
 	let regime = "neutral";
 	const coreEnabled = options.enabledStrategies.filter(
 		(s) => s === "trend_pullback" || s === "volatility_breakout",
@@ -670,7 +688,17 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 				costBpsRoundTrip: roundTripCostBps,
 			});
 			if (pbRes.regime !== "neutral") regime = pbRes.regime;
-			if (pbRes.signal) {
+			if (pbRes.signal && options.require4hAlignment && trend4hSide !== pbRes.signal.side) {
+				diagnostics.push({
+					strategy: "trend_pullback",
+					enabled: true,
+					triggered: false,
+					reason:
+						trend4hSide === "neutral"
+							? "4H 均线纠缠，15m 顺 4H 共振滤网拦截"
+							: `15m ${pbRes.signal.side === "long" ? "多头" : "空头"}与 4H 大趋势反向，共振滤网拦截`,
+				});
+			} else if (pbRes.signal) {
 				signals.push(pbRes.signal);
 				diagnostics.push({
 					strategy: "trend_pullback",
@@ -700,7 +728,17 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 				costBpsRoundTrip: roundTripCostBps,
 			});
 			if (regime === "neutral" && vbRes.regime !== "neutral") regime = vbRes.regime;
-			if (vbRes.signal) {
+			if (vbRes.signal && options.require4hAlignment && trend4hSide !== vbRes.signal.side) {
+				diagnostics.push({
+					strategy: "volatility_breakout",
+					enabled: true,
+					triggered: false,
+					reason:
+						trend4hSide === "neutral"
+							? "4H 均线纠缠，15m 顺 4H 共振滤网拦截"
+							: `15m 突破与 4H 大趋势反向，共振滤网拦截`,
+				});
+			} else if (vbRes.signal) {
 				signals.push(vbRes.signal);
 				diagnostics.push({
 					strategy: "volatility_breakout",

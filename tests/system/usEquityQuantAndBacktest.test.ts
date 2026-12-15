@@ -328,12 +328,13 @@ try {
 	assert.equal(waitAdj.plan.mode, "wait");
 	assert.equal(waitAdj.plan.waitTarget?.symbol, "NVDAUSDT");
 
-	// 6. Causal historical K-line backtest engine
+	// 6. Causal historical K-line backtest engine (portfolio concurrency, Walk-Forward folds, GTX & persistence/apply lab)
 	const synthBars = makeSyntheticHistory1h(fridayRegular, 320);
 	const btResult = await runUsEquityBacktest({
 		symbols: ["NVDAUSDT"],
 		days: 10,
 		budgetUsdt: 500,
+		folds: 3,
 		enabledStrategies: ["midterm_4h_trend"],
 		weekendGuardMode: "block_new",
 		client: {
@@ -341,7 +342,46 @@ try {
 		},
 	});
 	assert.ok(btResult.summary.barsEvaluated >= 150, "Backtest must evaluate closed 1h bars");
+	assert.equal(btResult.folds.length, 3, "Walk-Forward must produce requested fold count");
 	assert.ok(Array.isArray(btResult.equityCurve) && btResult.equityCurve.length >= 1);
+
+	// 6b. Lab persistence, prompt parsing, deterministic diagnosis & safe apply preview/apply
+	const labSvc = await import("../../src/services/usEquityBacktestLabService");
+	await labSvc.saveUsEquityBacktestRun(btResult, db);
+	const savedList = await labSvc.listUsEquityBacktestRuns(10, db);
+	assert.ok(savedList.some((r) => r.id === btResult.id), "Saved backtest run must appear in history list");
+
+	const parsedPrompt = await labSvc.parsePromptToUsEquityBacktestParams(
+		"回测过去60天 MSTR,NVDA 4H波段趋势，使用GTX挂单，止盈2.5R，周五自动平仓，开启4H共振，冷却60分钟",
+		btResult.params,
+		{ llmConfig: { apiKey: "", baseUrl: "http://127.0.0.1", modelName: "none" } },
+	);
+	assert.equal(parsedPrompt.params.days, 60);
+	assert.equal(parsedPrompt.params.executionStyle, "gtx");
+	assert.equal(parsedPrompt.params.takeProfitRMultiple, 2.5);
+	assert.equal(parsedPrompt.params.weekendGuardMode, "close_before_weekend");
+	assert.equal(parsedPrompt.params.require4hAlignment, true);
+	assert.equal(parsedPrompt.params.postSlCooldownMinutes, 60);
+
+	const diag = await labSvc.diagnoseUsEquityBacktestResult(btResult, {
+		llmConfig: { apiKey: "", baseUrl: "http://127.0.0.1", modelName: "none" },
+	});
+	assert.ok(["pass", "caution", "reject"].includes(diag.verdict));
+	assert.ok(diag.experiments.length >= 1, "Diagnosis must propose actionable A/B experiments");
+	await labSvc.saveUsEquityBacktestDiagnosis(btResult.id, diag, db);
+	const fetchedRun = await labSvc.getUsEquityBacktestRun(btResult.id, db);
+	assert.equal(fetchedRun?.diagnosis?.verdict, diag.verdict);
+
+	const preview = await labSvc.previewUsEquityBacktestApply(btResult.id, db);
+	assert.ok(preview.diffs.length >= 10, "Apply preview must enumerate US equity live parameter diffs");
+	assert.ok(
+		!preview.diffs.some((d) => d.key === "TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE" || d.key === "TOKENIZED_STOCK_CONTRACT_BUDGET_USDT"),
+		"Apply preview must never touch executionMode or budgetUsdt safety rails",
+	);
+	const applied = await labSvc.applyUsEquityBacktestToLive(btResult.id, { force: true }, db);
+	assert.ok(applied.appliedAt, "Applying backtest params must record appliedAt timestamp");
+	const deletedOk = await labSvc.deleteUsEquityBacktestRun(btResult.id, db);
+	assert.equal(deletedOk, true);
 
 	const perf = await planner.getUsEquityPerformanceSummary();
 	assert.ok(perf.totalCycles >= 1);

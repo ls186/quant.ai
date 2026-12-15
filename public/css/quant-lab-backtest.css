@@ -18,7 +18,10 @@
   min-width: 0;
   max-width: 100%;
 }
-.quant-lab-root [hidden] {
+.quant-lab-root[hidden],
+.quant-lab-root [hidden],
+.ql-modal-backdrop[hidden],
+.ql-busy-overlay[hidden] {
   display: none !important;
 }
 .ql-header {
@@ -620,6 +623,50 @@ dialog.ql-apply-dialog::backdrop {
   margin-top: 2px;
 }
 .ql-history-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.ql-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ql-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--ql-line);
+  background: rgba(10, 20, 34, 0.58);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.ql-history-item:hover,
+.ql-history-item.is-current {
+  border-color: rgba(0, 243, 255, 0.45);
+  background: rgba(12, 28, 46, 0.78);
+}
+.ql-history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.ql-history-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ql-pager {
   display: flex;
   align-items: center;
   justify-content: flex-end;

@@ -1822,10 +1822,9 @@
 	function syncBacktestPanel() {
 		syncSelectOptionLabels();
 		const wl = state.config?.watchlist || (state.status?.settings?.watchlist || []).map((w) => w.symbol).join(",");
-		if (wl && el("equity-bt-symbols") && !state.backtestResult) {
-			el("equity-bt-symbols").value = wl;
+		if (window.usEquityBacktestLab && typeof window.usEquityBacktestLab.activate === "function") {
+			window.usEquityBacktestLab.activate({ watchlist: wl });
 		}
-		renderBacktestResult();
 		const labEl = el("us-equity-lab");
 		if (labEl) window.QuantI18n?.apply?.(labEl);
 	}

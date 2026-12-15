@@ -146,6 +146,18 @@ import {
 } from "../services/tokenizedStockPortfolioPlanner";
 import { runUsEquityBacktest } from "../services/usEquityBacktestService";
 import {
+	applyUsEquityBacktestToLive,
+	deleteUsEquityBacktestRun,
+	diagnoseUsEquityBacktestResult,
+	getUsEquityBacktestRun,
+	listUsEquityBacktestRuns,
+	parsePromptToUsEquityBacktestParams,
+	previewUsEquityBacktestApply,
+	pruneUsEquityBacktestRuns,
+	saveUsEquityBacktestDiagnosis,
+	saveUsEquityBacktestRun,
+} from "../services/usEquityBacktestLabService";
+import {
 	getTokenizedStockContextConfig,
 	getLatestTokenizedStockContextSnapshot,
 	getTokenizedStockContextStatus,
@@ -2809,6 +2821,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					body.breakevenRMultiple !== undefined ? Number(body.breakevenRMultiple) : undefined,
 				maxHoldingHours:
 					body.maxHoldingHours !== undefined ? Number(body.maxHoldingHours) : undefined,
+				maxConcurrentPositions:
+					body.maxConcurrentPositions !== undefined ? Number(body.maxConcurrentPositions) : undefined,
+				maxSectorPositions:
+					body.maxSectorPositions !== undefined ? Number(body.maxSectorPositions) : undefined,
+				folds: body.folds !== undefined ? Number(body.folds) : undefined,
+				executionStyle: body.executionStyle as any,
+				gtxTtlMinutes: body.gtxTtlMinutes !== undefined ? Number(body.gtxTtlMinutes) : undefined,
+				require4hAlignment:
+					body.require4hAlignment !== undefined ? Boolean(body.require4hAlignment) : undefined,
+				postSlCooldownMinutes:
+					body.postSlCooldownMinutes !== undefined ? Number(body.postSlCooldownMinutes) : undefined,
 				enabledStrategies: Array.isArray(body.enabledStrategies)
 					? (body.enabledStrategies as any)
 					: undefined,
@@ -2817,13 +2840,134 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					body.allowOvernightEntries !== undefined
 						? Boolean(body.allowOvernightEntries)
 						: undefined,
+				label: typeof body.label === "string" ? body.label : undefined,
+				enableCache: body.disableCache !== true,
+				disableCache: Boolean(body.disableCache),
 				client: client?.getFuturesCandles
 					? (client as Pick<IExchangeClient, "getFuturesCandles">)
 					: undefined,
 			});
-			return c.json({ success: true, result });
+			await saveUsEquityBacktestRun(result, dbClient).catch(() => {});
+			let aiDiagnosis = null;
+			if (body.includeAiDiagnosis === true) {
+				aiDiagnosis = await diagnoseUsEquityBacktestResult(result);
+				await saveUsEquityBacktestDiagnosis(result.id, aiDiagnosis, dbClient).catch(() => {});
+			}
+			return c.json({ success: true, result, aiDiagnosis, appliedAt: null });
 		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
+			return c.json({ success: false, error: String(e?.message || e), message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.get("/api/tokenized-stock-contracts/backtest/runs", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const limit = Number(c.req.query("limit") || 40);
+			const runs = await listUsEquityBacktestRuns(limit, dbClient);
+			return c.json({ success: true, runs });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.get("/api/tokenized-stock-contracts/backtest/runs/:id", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const record = await getUsEquityBacktestRun(c.req.param("id"), dbClient);
+			if (!record) return c.json({ success: false, message: "未找到对应的美股回测记录" }, 404);
+			return c.json({
+				success: true,
+				result: record.result,
+				aiDiagnosis: record.diagnosis,
+				appliedAt: record.appliedAt,
+			});
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.delete("/api/tokenized-stock-contracts/backtest/runs/:id", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const deleted = await deleteUsEquityBacktestRun(c.req.param("id"), dbClient);
+			return c.json({ success: deleted, message: deleted ? "已删除回测记录" : "未找到记录" });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/runs/prune", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const keep = Number(body.keep ?? 20);
+			const deletedCount = await pruneUsEquityBacktestRuns(keep, dbClient);
+			return c.json({ success: true, deletedCount });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/parse-prompt", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const parsed = await parsePromptToUsEquityBacktestParams(
+				String(body.prompt || ""),
+				(body.currentParams as any) || {},
+			);
+			return c.json({ success: true, ...parsed });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/diagnose", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const runId = String(body.runId || "").trim();
+			const record = runId ? await getUsEquityBacktestRun(runId, dbClient) : null;
+			if (!record) return c.json({ success: false, message: "未找到对应的美股回测记录" }, 404);
+			const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
+			await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
+			return c.json({ success: true, aiDiagnosis });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/apply/preview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const preview = await previewUsEquityBacktestApply(String(body.runId || "").trim(), dbClient);
+			return c.json({ success: true, preview });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 400);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/apply", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const applied = await applyUsEquityBacktestToLive(
+				String(body.runId || "").trim(),
+				{ force: body.force === true },
+				dbClient,
+			);
+			return c.json({ success: true, ...applied });
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 400);
 		}
 	});
 
