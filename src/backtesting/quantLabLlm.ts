@@ -91,6 +91,9 @@ function fallbackParsePrompt(prompt: string, base: QuantLabBacktestConfig): Quan
   if (/15m|15分钟|区间回归|均值回归|短线|冷却|瀑布/i.test(text)) {
     patch.strategy = "range_reversion_15m_gtx";
     notes.push("策略切换为 15m 区间均值回归");
+  } else if (/双4h|双引擎|keltner|肯特纳|突破|资金费率|3年|三年/i.test(text)) {
+    patch.strategy = "midterm_4h_dual_trend";
+    notes.push("策略切换为 4H 双引擎趋势协同（Keltner + EMA20 GTX）");
   } else if (/4h|4小时|中长线|趋势|ema20|牛熊|2年|两年/i.test(text)) {
     patch.strategy = "midterm_4h_ema20_gtx";
     notes.push("策略切换为 4H 中长线趋势回踩");
@@ -161,9 +164,10 @@ export async function parsePromptToQuantLabConfig(
 
   const systemPrompt = [
     "你是严谨的加密货币量化回测参数解析器。根据用户的中文自然语言需求，将其转换为严格合法的回测配置 JSON。",
-    "仅支持两种真实实盘引擎：",
-    "1) midterm_4h_ema20_gtx：4H 中长线趋势回踩被动 GTX 挂单（days: 60-730, minAdx: 12-40, minEr: 0.05-0.6, slAtrMult: 1.2-5.0, tpRMultiple: 1.5-6.0, ttlHours: 4-24, requireBtcMacro: boolean）。",
-    "2) range_reversion_15m_gtx：15m 短线区间均值回归被动 GTX + Pure Exit（days: 15-90, maxHourAdx: 12-35, rsi14Oversold: 20-40, rsi7Oversold: 10-35, min2hReturnPct: 0-3.0, rangeSlAtr: 1.0-3.0, rangeTargetAtr: 1.5-4.5, maxHoldingHours: 1-6, btcCascade1hPct: 0.4-3.0, postSlCooldownMinutes: 0-240, allowCounterTrend: boolean）。",
+    "仅支持三种真实实盘引擎：",
+    "1) midterm_4h_dual_trend：4H 双引擎趋势协同（Keltner 2.2 突破 Chandelier 2.8ATR 追踪 + EMA20 被动 GTX 共享账户 + 30D 资金费率 Z-Score 拥挤度拦截；days: 60-1095, maxConcurrent: 1-6, maxSameSide: 1-6, keltnerMult: 1.5-3.5, keltnerTrailAtr: 1.8-4.5, keltnerMaxExtAtr: 0.5-3.0, fundingFilterMode: z_block|abs_block|z_half|off, applyRealFunding: boolean）。",
+    "2) midterm_4h_ema20_gtx：4H 中长线趋势回踩被动 GTX 挂单（days: 60-1095, minAdx: 12-40, minEr: 0.05-0.6, slAtrMult: 1.2-5.0, tpRMultiple: 1.5-6.0, ttlHours: 4-24, requireBtcMacro: boolean）。",
+    "3) range_reversion_15m_gtx：15m 短线区间均值回归被动 GTX + Pure Exit（days: 15-90, maxHourAdx: 12-35, rsi14Oversold: 20-40, rsi7Oversold: 10-35, min2hReturnPct: 0-3.0, rangeSlAtr: 1.0-3.0, rangeTargetAtr: 1.5-4.5, maxHoldingHours: 1-6, btcCascade1hPct: 0.4-3.0, postSlCooldownMinutes: 0-240, allowCounterTrend: boolean）。",
     "通用字段：symbols（币种数组，如 [\"ETH\",\"SOL\",\"BNB\"]），initialEquity（50-100000），riskPercent（0.2-2.0），maxConcurrent（1-6），folds（2-6），label（简短中文方案名）。",
     "只返回 JSON，格式：{\"config\": {...}, \"explanation\": \"一两句中文说明解析了哪些参数变化\"}。禁止编造任何回测收益结果。",
   ].join("\n");
@@ -217,7 +221,7 @@ function buildFallbackDiagnosis(result: QuantLabBacktestResult, warning?: string
 
   const experiments: QuantLabExperimentSuggestion[] = [];
   const base = result.config;
-  if (base.strategy === "midterm_4h_ema20_gtx") {
+  if (base.strategy === "midterm_4h_ema20_gtx" || base.strategy === "midterm_4h_dual_trend") {
     const exp1Patch: Partial<QuantLabBacktestConfig> = {
       tpRMultiple: Number(Math.min(4.5, (base.tpRMultiple ?? 3.0) + 0.5).toFixed(1)),
       label: `对照：止盈放宽至 ${Math.min(4.5, (base.tpRMultiple ?? 3.0) + 0.5).toFixed(1)}R`,

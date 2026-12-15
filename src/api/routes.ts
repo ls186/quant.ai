@@ -12162,9 +12162,33 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           body.reversalExitEnabled === true || String(body.reversalExitEnabled).trim().toLowerCase() === "true";
         patchSettings.MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED = reversalExitEnabled ? "true" : "false";
       }
+      if (body?.keltnerEnabled !== undefined) {
+        const keltnerEnabled =
+          body.keltnerEnabled === true || String(body.keltnerEnabled).trim().toLowerCase() === "true";
+        patchSettings.MIDTERM_4H_KELTNER_ENABLED = keltnerEnabled ? "true" : "false";
+      }
+      if (body?.ema20Enabled !== undefined) {
+        const ema20Enabled =
+          body.ema20Enabled === true || String(body.ema20Enabled).trim().toLowerCase() === "true";
+        patchSettings.MIDTERM_4H_EMA20_ENABLED = ema20Enabled ? "true" : "false";
+      }
+      if (body?.maxSameSide !== undefined) {
+        const maxSameSide = Math.floor(Number(body.maxSameSide));
+        if (!Number.isFinite(maxSameSide) || maxSameSide < 1 || maxSameSide > 5) {
+          return c.json({ success: false, message: "单向最大并发数须在 1 ~ 5 之间" }, 400);
+        }
+        patchSettings.MIDTERM_4H_TREND_MAX_SAME_SIDE = String(maxSameSide);
+      }
+      if (body?.fundingFilterMode !== undefined) {
+        const mode = String(body.fundingFilterMode).trim().toLowerCase();
+        if (!["off", "z_block", "abs_block", "z_half"].includes(mode)) {
+          return c.json({ success: false, message: "资金费率拥挤度滤网模式无效" }, 400);
+        }
+        patchSettings.MIDTERM_4H_FUNDING_FILTER_MODE = mode;
+      }
       await syncRuntimeBackedAdvancedSettings(dbClient, patchSettings);
       const { getMidTerm4hTrendStatus } = await import("../services/midTermTrendEngine");
-      return c.json({ success: true, message: "4H 中长线引擎配置已保存，下一轮 4H 收盘生效", ...(await getMidTerm4hTrendStatus(dbClient)) });
+      return c.json({ success: true, message: "4H 双引擎配置已保存，下一轮 4H 收盘生效", ...(await getMidTerm4hTrendStatus(dbClient)) });
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     }

@@ -191,15 +191,32 @@ export function isPureQuantRangeExitPosition(note: unknown, openedStrategy?: unk
 }
 
 /**
- * True when a position was opened by the deterministic 4H EMA20 GTX trend swing engine,
- * whose exits are strictly managed by hard SL (stop_loss + native STOP_MARKET), 2.5R TP
- * (profit_target), and 168h max holding time.
+ * True when a position was opened by the deterministic 4H Keltner Breakout + Chandelier Trail engine,
+ * whose exits are strictly managed by initial hard SL, 1.5R breakeven, Chandelier 2.8×ATR trail synced to
+ * exchange native STOP_MARKET, and 336h (14d) max holding time.
  */
-export function isMidTerm4hTrendPosition(note: unknown, openedStrategy?: unknown): boolean {
-	if (String(openedStrategy || "") === "midterm_4h_ema20_gtx") return true;
+export function isMidTerm4hKeltnerPosition(note: unknown, openedStrategy?: unknown): boolean {
+	if (String(openedStrategy || "") === "midterm_4h_keltner_trail") return true;
 	try {
 		const parsed = typeof note === "string" ? JSON.parse(note) : note;
-		return Boolean((parsed as any)?.midTermTrend4h?.strategy === "midterm_4h_ema20_gtx");
+		return Boolean((parsed as any)?.midTermTrend4h?.strategy === "midterm_4h_keltner_trail");
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * True when a position was opened by either deterministic 4H trend engine:
+ * - midterm_4h_ema20_gtx (EMA20 pullback GTX limit: hard SL + 2.0R 50% TP1/BE + 4.0R TP + resonance reversal + 168h)
+ * - midterm_4h_keltner_trail (Keltner breakout IOC: hard SL + 1.5R BE + Chandelier 2.8×ATR trail + 336h)
+ */
+export function isMidTerm4hTrendPosition(note: unknown, openedStrategy?: unknown): boolean {
+	const strategy = String(openedStrategy || "");
+	if (strategy === "midterm_4h_ema20_gtx" || strategy === "midterm_4h_keltner_trail") return true;
+	try {
+		const parsed = typeof note === "string" ? JSON.parse(note) : note;
+		const nested = String((parsed as any)?.midTermTrend4h?.strategy || "");
+		return nested === "midterm_4h_ema20_gtx" || nested === "midterm_4h_keltner_trail";
 	} catch {
 		return false;
 	}
@@ -216,7 +233,7 @@ export interface PositionMonitorOwnership {
 	owner: PositionMonitorOwner;
 	/** 允许通用 ROI% 分批止盈（非量化 / 扫描器 / AI 自管） */
 	allowGeneralPartialProfit: boolean;
-	/** 允许 4H 专属 +2.0R 平半落袋与原生保本止损 */
+	/** 允许 4H 专属 +2.0R 平半落袋与原生保本止损（仅 EMA20 GTX 回踩单；Keltner 突破追踪全仓吃大趋势） */
 	allowMidTerm4hTp1: boolean;
 	/** 允许通用移动止盈 */
 	allowTrailingStop: boolean;
@@ -237,6 +254,17 @@ export function resolvePositionMonitorOwnership(input: {
 	intentNote?: unknown;
 	openedStrategy?: unknown;
 }): PositionMonitorOwnership {
+	if (isMidTerm4hKeltnerPosition(input.intentNote, input.openedStrategy)) {
+		return {
+			owner: "midterm_4h",
+			allowGeneralPartialProfit: false,
+			allowMidTerm4hTp1: false,
+			allowTrailingStop: false,
+			allowDynamicAdjust: false,
+			allowGeneralSoftStopLoss: false,
+			reason: "midterm_4h_trend_engine",
+		};
+	}
 	if (isMidTerm4hTrendPosition(input.intentNote, input.openedStrategy)) {
 		return {
 			owner: "midterm_4h",

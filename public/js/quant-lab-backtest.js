@@ -4,7 +4,19 @@
 
     const PRESETS = [
         {
-            name: '4H 两年牛熊基准',
+            name: '4H 双引擎 3 年牛熊实盘最优',
+            prompt: '回测过去3年（1095天）ETH,SOL,BNB,XRP,DOGE,ADA,ZEC 的 4H 双引擎协同（Keltner 2.2 突破 Chandelier 2.8ATR 追踪 + EMA20 被动 GTX + 30D 资金费率 Z>2.0 拥挤度拦截），共享最大并发4、同向≤3',
+            config: {
+                strategy: 'midterm_4h_dual_trend',
+                symbols: ['ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'ZEC'],
+                days: 1095, initialEquity: 300, riskPercent: 1.0, maxConcurrent: 4, maxSameSide: 3, folds: 6,
+                minAdx: 22, minEr: 0.25, slAtrMult: 2.5, tpRMultiple: 4.0, ttlHours: 12, requireBtcMacro: true,
+                keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 1.2, fundingFilterMode: 'z_block', applyRealFunding: true,
+                label: '4H 双引擎 3年牛熊（Keltner+EMA20+费率Z拦截）',
+            },
+        },
+        {
+            name: '4H 两年牛熊基准（单 EMA20）',
             prompt: '回测过去2年（730天）ETH,SOL,BNB,XRP,DOGE,ADA,ZEC 的 4H EMA20 趋势策略，ADX>=22，ER>=0.25，止损 2.5ATR，+2R 平半保本，余仓止盈 4R，TTL 12小时',
             config: {
                 strategy: 'midterm_4h_ema20_gtx',
@@ -203,6 +215,7 @@
                     <div class="ql-field ql-field-wide">
                         <label for="ql-strategy">策略引擎</label>
                         <select id="ql-strategy" class="cyber-input">
+                            <option value="midterm_4h_dual_trend">4H 双引擎趋势协同（Keltner 突破 + EMA20 GTX + 费率滤网）</option>
                             <option value="midterm_4h_ema20_gtx">4H 中长线趋势回踩（EMA20 被动 GTX）</option>
                             <option value="range_reversion_15m_gtx">15m 短线区间均值回归（GTX + Pure Exit）</option>
                         </select>
@@ -333,7 +346,8 @@
                     <div class="ql-history-toolbar">
                         <select id="ql-history-filter" class="cyber-input ql-history-filter" aria-label="按策略筛选历史记录">
                             <option value="all">全部策略</option>
-                            <option value="midterm_4h_ema20_gtx">仅 4H 趋势</option>
+                            <option value="midterm_4h_dual_trend">仅 4H 双引擎</option>
+                            <option value="midterm_4h_ema20_gtx">仅 4H EMA20</option>
                             <option value="range_reversion_15m_gtx">仅 15m 回归</option>
                         </select>
                         <button type="button" id="ql-history-prune" class="cyber-btn ql-mini-btn">清理未应用草稿</button>
@@ -484,21 +498,24 @@
     }
 
     function syncStrategyFields() {
-        const strategy = el('ql-strategy')?.value || 'midterm_4h_ema20_gtx';
-        const is4h = strategy === 'midterm_4h_ema20_gtx';
+        const strategy = el('ql-strategy')?.value || 'midterm_4h_dual_trend';
+        const is4h = strategy === 'midterm_4h_ema20_gtx' || strategy === 'midterm_4h_dual_trend';
+        const isDual = strategy === 'midterm_4h_dual_trend';
         if (el('ql-4h-fields')) el('ql-4h-fields').hidden = !is4h;
         if (el('ql-15m-fields')) el('ql-15m-fields').hidden = is4h;
         if (el('ql-strategy-desc')) {
-            el('ql-strategy-desc').textContent = is4h
-                ? '4H 中长线趋势回踩（EMA20/50/100/200 + ADX/ER + BTC 宏观滤网，1H 精度撮合）'
-                : '15m 短线区间均值回归（RSI14/7 + 2h 过冲 + BTC 瀑布保护 + Maker 12bps + Pure Exit）';
+            el('ql-strategy-desc').textContent = isDual
+                ? '4H 双引擎协同（Keltner 2.2 突破 Chandelier 2.8ATR + EMA20 被动 GTX + 真实 8h 资金费率现金流与 30D Z-Score 拥挤度拦截）'
+                : is4h
+                    ? '4H 中长线趋势回踩（EMA20/50/100/200 + ADX/ER + BTC 宏观滤网，1H 精度撮合）'
+                    : '15m 短线区间均值回归（RSI14/7 + 2h 过冲 + BTC 瀑布保护 + Maker 12bps + Pure Exit）';
         }
         const daysInput = el('ql-days');
         if (daysInput) {
             daysInput.min = is4h ? '60' : '15';
-            daysInput.max = is4h ? '730' : '90';
+            daysInput.max = is4h ? '1095' : '90';
             const cur = Number(daysInput.value);
-            if (is4h && cur < 60) daysInput.value = '365';
+            if (is4h && cur < 60) daysInput.value = isDual ? '1095' : '365';
             if (!is4h && cur > 90) daysInput.value = '60';
         }
     }
@@ -546,7 +563,7 @@
             folds: Number(el('ql-folds').value),
             label: String(el('ql-label').value || '').trim(),
         };
-        if (strategy === 'midterm_4h_ema20_gtx') {
+        if (strategy === 'midterm_4h_ema20_gtx' || strategy === 'midterm_4h_dual_trend') {
             return {
                 ...common,
                 minAdx: Number(el('ql-minAdx').value),
@@ -555,6 +572,9 @@
                 tpRMultiple: Number(el('ql-tpRMultiple').value),
                 ttlHours: Number(el('ql-ttlHours').value),
                 requireBtcMacro: Boolean(el('ql-requireBtcMacro').checked),
+                ...(strategy === 'midterm_4h_dual_trend'
+                    ? { maxSameSide: 3, keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 1.2, fundingFilterMode: 'z_block', applyRealFunding: true }
+                    : {}),
             };
         }
         return {
@@ -619,7 +639,7 @@
         setStatus(withAiDiagnosis ? '正在拉取/读取缓存历史 K 线并运行回测与 AI 诊断…' : '正在拉取/读取缓存历史 K 线并运行确定性回测…');
         showBusyOverlay(
             withAiDiagnosis ? '正在运行回测并生成 AI 诊断' : '正在运行确定性历史回测',
-            `策略：${config.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势回踩' : '15m 区间回归'} · ${config.days} 天 · ${(config.symbols || []).length} 币种（首次拉取长周期约需 10–30 秒，后续缓存秒级完成）`,
+            `策略：${config.strategy === 'midterm_4h_dual_trend' ? '4H 双引擎协同' : config.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势回踩' : '15m 区间回归'} · ${config.days} 天 · ${(config.symbols || []).length} 币种（首次拉取长周期约需 10–30 秒，后续缓存秒级完成）`,
         );
         try {
             const data = await api('/api/quant-lab/run', {
@@ -966,7 +986,11 @@
             if (currentAppliedAt) el('ql-applied-badge').textContent = `已应用 · ${fmtDate(currentAppliedAt)}`;
         }
 
-        const stratName = r.config.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势回踩 GTX' : '15m 区间回归 GTX';
+        const stratName = r.config.strategy === 'midterm_4h_dual_trend'
+            ? '4H 双引擎趋势协同'
+            : r.config.strategy === 'midterm_4h_ema20_gtx'
+                ? '4H 趋势回踩 GTX'
+                : '15m 区间回归 GTX';
         el('ql-result-title').textContent = `${r.config.label || stratName}（${r.config.days} 天 · ${r.config.symbols.length} 币种）`;
         el('ql-result-meta').textContent = `${fmtDay(r.dataWindow.startAt)} ~ ${fmtDay(r.dataWindow.endAt)} · 同期 BTC ${fmtSigned(r.dataWindow.btcReturnPct, '%')} · 耗时 ${(r.durationMs / 1000).toFixed(1)}s`;
 
@@ -1128,7 +1152,7 @@
             tr.append(
                 make('td', 'mono', fmtDate(run.createdAt)),
                 tdPlan,
-                make('td', '', run.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势' : '15m 回归'),
+                make('td', '', run.strategy === 'midterm_4h_dual_trend' ? '4H 双引擎' : run.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势' : '15m 回归'),
                 make('td', 'ql-num', s.trades),
                 make('td', `ql-num ${s.netPnlUsdt >= 0 ? 'ql-pos' : 'ql-neg'}`, fmtSigned(s.netPnlUsdt, ' U')),
                 make('td', 'ql-num', s.profitFactor.toFixed(2)),

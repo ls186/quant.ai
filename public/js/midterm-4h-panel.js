@@ -12,10 +12,15 @@
 
     const STATUS_MAP = {
         placed: { label: '已挂 GTX 单', tone: 'ok' },
+        keltner_filled: { label: 'Keltner 已入场', tone: 'ok' },
+        keltner_trail_tightened: { label: '移动止损收紧', tone: 'ok' },
+        keltner_timeout_exit: { label: '14天限时离场', tone: 'wait' },
         evaluated: { label: '观察中', tone: '' },
         pending: { label: '待扫描', tone: '' },
         skipped_open_position: { label: '已有持仓', tone: 'wait' },
         skipped_capacity: { label: '并发已满', tone: 'wait' },
+        skipped_same_side: { label: '同向上限', tone: 'wait' },
+        'blocked:funding_crowding': { label: '费率拥挤拦截', tone: 'wait' },
         reversal_exit: { label: '共振反转离场', tone: 'wait' },
         reversal_exit_failed: { label: '反转离场失败', tone: 'error' },
     };
@@ -90,32 +95,44 @@
             cfgState.dataset.tone = data.enabled ? 'ok' : '';
         }
         if (el('cfg-enabled')) el('cfg-enabled').value = data.enabled ? 'true' : 'false';
+        if (el('cfg-keltner')) el('cfg-keltner').value = data.config?.keltnerEnabled === false ? 'false' : 'true';
+        if (el('cfg-ema20')) el('cfg-ema20').value = data.config?.ema20Enabled === false ? 'false' : 'true';
+        if (el('cfg-funding-filter') && data.config?.fundingFilterMode) el('cfg-funding-filter').value = data.config.fundingFilterMode;
         if (el('cfg-reversal-exit')) el('cfg-reversal-exit').value = data.config?.reversalExitEnabled === false ? 'false' : 'true';
         if (el('cfg-symbols') && Array.isArray(data.config?.symbols)) el('cfg-symbols').value = data.config.symbols.join(',');
         if (el('cfg-risk') && data.config?.riskPercent !== undefined) el('cfg-risk').value = String(data.config.riskPercent);
         if (el('cfg-max') && data.config?.maxConcurrent !== undefined) el('cfg-max').value = String(data.config.maxConcurrent);
+        if (el('cfg-max-same-side') && data.config?.maxSameSide !== undefined) el('cfg-max-same-side').value = String(data.config.maxSameSide);
 
         const metricsBox = el('metrics');
         if (metricsBox) {
             metricsBox.replaceChildren();
             const btc = data.btcMacro || {};
-            const btcBiasText = btc.bias === 'long' ? '多头顺势' : btc.bias === 'short' ? '空头顺势' : '待扫描';
+            const btcBiasText = btc.bias === 'long' ? '4H 多头' : btc.bias === 'short' ? '4H 空头' : '待扫描';
+            const dailyBiasText = btc.dailyBias === 'long' ? '日线多头' : btc.dailyBias === 'short' ? '日线空头' : '日线待读';
             const btcSub = btc.ema20 && btc.ema50
-                ? `EMA20 ${fmtPrice(btc.ema20)} / EMA50 ${fmtPrice(btc.ema50)}`
-                : '仅允许顺 BTC 4H 方向挂单';
+                ? `4H ${fmtPrice(btc.ema20)}/${fmtPrice(btc.ema50)}${btc.dailyEma20 && btc.dailyEma50 ? ` · 1D ${fmtPrice(btc.dailyEma20)}/${fmtPrice(btc.dailyEma50)}` : ''}`
+                : '顺 BTC 4H+日线宏观方向入场';
             const posCount = (data.activePositions || []).length;
             const ordCount = (data.activeRestingOrders || []).length;
             const cfg = data.config || {};
-            const maxConcurrent = cfg.maxConcurrent ?? 3;
+            const maxConcurrent = cfg.maxConcurrent ?? 4;
+            const maxSameSide = cfg.maxSameSide ?? 3;
             const riskPct = Number.isFinite(Number(cfg.riskPercent)) ? Number(cfg.riskPercent).toFixed(1) : '1.0';
+            const frLabel = cfg.fundingFilterMode === 'off' ? '费率滤网关' : cfg.fundingFilterMode === 'abs_block' ? '费率>0.04%拦截' : cfg.fundingFilterMode === 'z_half' ? '费率Z>1.8减半' : '费率Z>2.0拦截';
+            const modeLabel = cfg.keltnerEnabled !== false && cfg.ema20Enabled !== false
+                ? '双引擎协同'
+                : cfg.keltnerEnabled !== false
+                    ? '仅 Keltner 突破'
+                    : '仅 EMA20 GTX';
             metricsBox.append(
-                metricCard('BTC 4H 宏观滤网', btcBiasText, btcSub, btc.bias === 'long' ? 'ok' : btc.bias === 'short' ? 'wait' : ''),
-                metricCard('4H 持仓 / 挂单', `${posCount} 持仓 · ${ordCount} 挂单`, `并发上限 ${maxConcurrent} · 单笔风险 ${riskPct}% · 1–3x`),
+                metricCard('BTC 宏观滤网（4H / 1D）', `${btcBiasText} · ${dailyBiasText}`, btcSub, btc.bias === 'long' ? 'ok' : btc.bias === 'short' ? 'wait' : ''),
+                metricCard('4H 持仓 / 挂单', `${posCount} 持仓 · ${ordCount} 挂单`, `并发 ${maxConcurrent} · 同向≤${maxSameSide} · 风险 ${riskPct}%`),
                 metricCard('最近 4H 收盘扫描', fmtTime(data.latestBarClose), `下次 4H 收盘 ${fmtTime(data.nextBarClose)}`),
                 metricCard(
-                    '挂单规则参数',
-                    '4H EMA20 GTX',
-                    `ADX≥${cfg.minAdx ?? 22} · ER≥${cfg.minEr ?? 0.25} · SL ${cfg.slAtrMult ?? 2.5}ATR · TP1 2R平半保本 / TP2 ${cfg.tpRMultiple ?? 4}R · ${cfg.ttlHours ?? 12}h · ${cfg.reversalExitEnabled === false ? '共振反转关' : '共振反转开'}`,
+                    '双引擎策略与滤网',
+                    modeLabel,
+                    `Keltner ${cfg.keltnerMult ?? 2.2}ATR / Trail ${cfg.keltnerTrailAtr ?? 2.8}ATR · EMA20 2R平半/4R · ${frLabel}`,
                 ),
             );
         }
@@ -131,10 +148,12 @@
                 for (const p of positions) {
                     const row = make('div', 'midterm-4h-active-item');
                     const sideText = p.side === 'short' ? '空' : '多';
+                    const engTag = p.strategy === 'midterm_4h_keltner_trail' ? 'Keltner' : 'EMA20';
                     const pnl = Number(p.unrealizedPnl || 0);
+                    const tpText = p.strategy === 'midterm_4h_keltner_trail' ? 'Chandelier 追踪' : `止盈 ${fmtPrice(p.takeProfit)}`;
                     row.append(
-                        badge(`持仓 · ${p.symbol} ${sideText} ${p.leverage}x`, pnl >= 0 ? 'ok' : 'error'),
-                        make('span', 'mono', `入场 ${fmtPrice(p.entryPrice)} · 现价 ${fmtPrice(p.currentPrice)} · 止损 ${fmtPrice(p.stopLoss)} · 止盈 ${fmtPrice(p.takeProfit)}`),
+                        badge(`${engTag} · ${p.symbol} ${sideText} ${p.leverage}x`, pnl >= 0 ? 'ok' : 'error'),
+                        make('span', 'mono', `入场 ${fmtPrice(p.entryPrice)} · 现价 ${fmtPrice(p.currentPrice)} · 止损 ${fmtPrice(p.stopLoss)} · ${tpText}`),
                         make('span', 'mono', `浮盈 ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U`),
                     );
                     activeList.append(row);
@@ -249,10 +268,14 @@
         }
         const payload = {
             enabled: el('cfg-enabled')?.value === 'true',
+            keltnerEnabled: el('cfg-keltner')?.value !== 'false',
+            ema20Enabled: el('cfg-ema20')?.value !== 'false',
+            fundingFilterMode: el('cfg-funding-filter')?.value || 'z_block',
             reversalExitEnabled: el('cfg-reversal-exit')?.value === 'true',
             symbols: el('cfg-symbols')?.value || '',
             riskPercent: Number(el('cfg-risk')?.value),
             maxConcurrent: Number(el('cfg-max')?.value),
+            maxSameSide: Number(el('cfg-max-same-side')?.value || 3),
         };
         if (btn) btn.disabled = true;
         if (msg) msg.textContent = '正在保存 4H 中长线引擎配置…';

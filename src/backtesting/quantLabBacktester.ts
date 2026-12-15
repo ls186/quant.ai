@@ -3,10 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
-import { evaluate4hEma20PullbackSetup } from "../services/midTermTrendEngine";
+import {
+  evaluate4hEma20PullbackSetup,
+  evaluate4hKeltnerBreakoutSetup,
+  evaluate4hKeltnerTrailPlan,
+} from "../services/midTermTrendEngine";
+import {
+  evaluateFundingCrowding,
+  normalizeFundingCrowdingMode,
+  type FundingCrowdingMode,
+  type FundingRatePoint,
+} from "../services/fundingCrowdingFilter";
 import { computeWilderAdx14 } from "../quant/regimeQuality";
 
-export type QuantLabStrategyId = "midterm_4h_ema20_gtx" | "range_reversion_15m_gtx";
+export type QuantLabStrategyId = "midterm_4h_dual_trend" | "midterm_4h_ema20_gtx" | "range_reversion_15m_gtx";
 
 export interface QuantLabBacktestConfig {
   strategy: QuantLabStrategyId;
@@ -15,6 +25,7 @@ export interface QuantLabBacktestConfig {
   initialEquity: number;
   riskPercent: number;
   maxConcurrent: number;
+  maxSameSide?: number;
   folds: number;
   // 4H midterm parameters
   minAdx?: number;
@@ -23,6 +34,12 @@ export interface QuantLabBacktestConfig {
   tpRMultiple?: number;
   ttlHours?: number;
   requireBtcMacro?: boolean;
+  // 4H Dual / Keltner + Funding parameters
+  keltnerMult?: number;
+  keltnerTrailAtr?: number;
+  keltnerMaxExtAtr?: number;
+  fundingFilterMode?: FundingCrowdingMode;
+  applyRealFunding?: boolean;
   // 15m range reversion parameters
   maxHourAdx?: number;
   rsi14Oversold?: number;
@@ -143,10 +160,12 @@ const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.volta
 const initializedDbs = new WeakSet<object>();
 const CACHE_DIR = path.resolve(process.cwd(), ".voltagent", "quant-lab-cache");
 const BINANCE_VISION_KLINES = "https://data-api.binance.vision/api/v3/klines";
+const BINANCE_FAPI_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate";
 const DEFAULT_4H_SYMBOLS = ["ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
 const DEFAULT_15M_SYMBOLS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
 const HOUR_MS = 3600_000;
 const FOUR_H_MS = 4 * HOUR_MS;
+const DAY_MS = 24 * HOUR_MS;
 const MIN15_MS = 15 * 60_000;
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -176,18 +195,24 @@ function normalizeSymbols(raw: unknown, fallback: string[]): string[] {
 
 export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = {}): QuantLabBacktestConfig {
   const strategy: QuantLabStrategyId =
-    input.strategy === "range_reversion_15m_gtx" ? "range_reversion_15m_gtx" : "midterm_4h_ema20_gtx";
+    input.strategy === "range_reversion_15m_gtx"
+      ? "range_reversion_15m_gtx"
+      : input.strategy === "midterm_4h_dual_trend"
+        ? "midterm_4h_dual_trend"
+        : "midterm_4h_ema20_gtx";
 
-  if (strategy === "midterm_4h_ema20_gtx") {
-    const days = Math.round(clamp(input.days, 60, 730, 365));
-    const defaultFolds = days >= 300 ? 4 : 3;
+  if (strategy === "midterm_4h_ema20_gtx" || strategy === "midterm_4h_dual_trend") {
+    const days = Math.round(clamp(input.days, 60, 1095, 365));
+    const defaultFolds = days >= 600 ? 6 : days >= 300 ? 4 : 3;
+    const isDual = strategy === "midterm_4h_dual_trend";
     return {
       strategy,
       symbols: normalizeSymbols(input.symbols, DEFAULT_4H_SYMBOLS),
       days,
-      initialEquity: Number(clamp(input.initialEquity, 50, 100000, 200).toFixed(2)),
+      initialEquity: Number(clamp(input.initialEquity, 50, 100000, 300).toFixed(2)),
       riskPercent: Number(clamp(input.riskPercent, 0.2, 2.0, 1.0).toFixed(2)),
-      maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 6, 3)),
+      maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 6, isDual ? 4 : 3)),
+      maxSameSide: Math.round(clamp(input.maxSameSide, 1, 6, 3)),
       folds: Math.round(clamp(input.folds, 2, 6, defaultFolds)),
       minAdx: Number(clamp(input.minAdx, 12, 40, 22).toFixed(1)),
       minEr: Number(clamp(input.minEr, 0.05, 0.6, 0.25).toFixed(2)),
@@ -195,6 +220,11 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       tpRMultiple: Number(clamp(input.tpRMultiple, 1.5, 6.0, 4.0).toFixed(2)),
       ttlHours: Math.round(clamp(input.ttlHours, 4, 24, 12)),
       requireBtcMacro: input.requireBtcMacro !== false,
+      keltnerMult: Number(clamp(input.keltnerMult, 1.5, 3.5, 2.2).toFixed(2)),
+      keltnerTrailAtr: Number(clamp(input.keltnerTrailAtr, 1.8, 4.5, 2.8).toFixed(2)),
+      keltnerMaxExtAtr: Number(clamp(input.keltnerMaxExtAtr, 0.5, 3.0, 1.2).toFixed(2)),
+      fundingFilterMode: normalizeFundingCrowdingMode(input.fundingFilterMode, isDual ? "z_block" : "off"),
+      applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : isDual,
       label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
     };
   }
@@ -336,6 +366,63 @@ async function loadCachedBars(
     // Non-fatal cache write failure
   }
   return { bars: all.filter((b) => b.t >= startMs && b.t <= endMs), fromCache: false };
+}
+
+async function fetchBinanceFundingRange(symbol: string, startMs: number, endMs: number): Promise<FundingRatePoint[]> {
+  const out: FundingRatePoint[] = [];
+  let cursor = startMs;
+  let guard = 0;
+  while (cursor < endMs && guard < 15) {
+    guard++;
+    const url = `${BINANCE_FAPI_FUNDING}?symbol=${encodeURIComponent(symbol)}USDT&startTime=${cursor}&endTime=${endMs}&limit=1000`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
+    if (!resp.ok) break;
+    const raw = (await resp.json()) as any[];
+    if (!Array.isArray(raw) || raw.length === 0) break;
+    for (const r of raw) {
+      const t = Number(r.fundingTime);
+      const rate = Number(r.fundingRate);
+      if (t >= startMs && t <= endMs && Number.isFinite(rate)) out.push({ t, r: rate });
+    }
+    const lastT = Number(raw[raw.length - 1].fundingTime);
+    if (lastT <= cursor || raw.length < 1000) break;
+    cursor = lastT + 1;
+  }
+  const map = new Map<number, number>();
+  for (const x of out) map.set(x.t, x.r);
+  return [...map.entries()].sort((a, b) => a[0] - b[0]).map(([t, r]) => ({ t, r }));
+}
+
+async function loadCachedFundingRates(
+  symbol: string,
+  startMs: number,
+  endMs: number,
+  customLoader?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>,
+): Promise<FundingRatePoint[]> {
+  if (customLoader) return customLoader(symbol, startMs, endMs);
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const cacheFile = path.join(CACHE_DIR, `${symbol}_funding.json`);
+    let cached: FundingRatePoint[] = [];
+    if (fs.existsSync(cacheFile)) {
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (Array.isArray(parsed)) cached = parsed;
+    }
+    const hasStart = cached.length > 0 && cached[0].t <= startMs + 32 * HOUR_MS;
+    const hasEnd = cached.length > 0 && cached[cached.length - 1].t >= endMs - 16 * HOUR_MS;
+    if (hasStart && hasEnd) {
+      return cached.filter((p) => p.t >= startMs && p.t <= endMs);
+    }
+    const fetched = await fetchBinanceFundingRange(symbol, startMs, endMs);
+    const merged = new Map<number, number>();
+    for (const p of cached) merged.set(p.t, p.r);
+    for (const p of fetched) merged.set(p.t, p.r);
+    const all = [...merged.entries()].sort((a, b) => a[0] - b[0]).map(([t, r]) => ({ t, r }));
+    try { fs.writeFileSync(cacheFile, JSON.stringify(all), "utf8"); } catch {}
+    return all.filter((p) => p.t >= startMs && p.t <= endMs);
+  } catch {
+    return [];
+  }
 }
 
 function aggregateBars(bars: OhlcvBar[], bucketMs: number): OhlcvBar[] {
@@ -606,24 +693,73 @@ function finalizeMetrics(
   };
 }
 
+function buildCausalFundingMaps(rows: FundingRatePoint[]) {
+  const hourMap = new Map<number, { r: number; z: number }>();
+  const ordered: Array<{ t: number; r: number; z: number }> = [];
+  const win: number[] = [];
+  for (const row of rows) {
+    let z = 0;
+    if (win.length >= 20) {
+      const m = win.reduce((a, b) => a + b, 0) / win.length;
+      const sd = Math.sqrt(win.reduce((a, b) => a + (b - m) ** 2, 0) / win.length);
+      z = sd > 1e-7 ? (row.r - m) / sd : 0;
+    }
+    const hKey = Math.floor(row.t / HOUR_MS) * HOUR_MS;
+    hourMap.set(hKey, { r: row.r, z });
+    ordered.push({ t: row.t, r: row.r, z });
+    win.push(row.r);
+    if (win.length > 90) win.shift();
+  }
+  const latestBefore = (ts: number) => {
+    let lo = 0;
+    let hi = ordered.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ordered[mid].t <= ts) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans >= 0 ? ordered[ans] : null;
+  };
+  return { hourMap, latestBefore };
+}
+
 function runMidTerm4hSimulation(
   config: QuantLabBacktestConfig,
   bars1hBySymbol: Map<string, OhlcvBar[]>,
   windowStartMs: number,
   windowEndMs: number,
   meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
+  fundingBySymbol: Map<string, FundingRatePoint[]> = new Map(),
 ): QuantLabBacktestResult {
+  const isDual = config.strategy === "midterm_4h_dual_trend";
+  const applyFunding = Boolean(config.applyRealFunding);
+  const fundingFilterMode = normalizeFundingCrowdingMode(config.fundingFilterMode, isDual ? "z_block" : "off");
+  const maxSameSide = config.maxSameSide ?? config.maxConcurrent;
+
   const btc1h = bars1hBySymbol.get("BTC") || [];
   const btc4h = aggregateBars(btc1h, FOUR_H_MS);
+  const btc1d = aggregateBars(btc1h, DAY_MS);
   const bars4hBySymbol = new Map<string, OhlcvBar[]>();
+  const atr4hBySymbol = new Map<string, number[]>();
   const bars1hMapBySymbol = new Map<string, Map<number, OhlcvBar>>();
+  const fundingMaps = new Map<string, ReturnType<typeof buildCausalFundingMaps>>();
   const btc4hIdxByTime = new Map<number, number>();
   btc4h.forEach((b, idx) => btc4hIdxByTime.set(b.t, idx));
+  const btc1dIdxByTime = new Map<number, number>();
+  btc1d.forEach((b, idx) => btc1dIdxByTime.set(b.t, idx));
 
   const allHours = new Set<number>();
   for (const sym of config.symbols) {
     const h1 = bars1hBySymbol.get(sym) || [];
-    bars4hBySymbol.set(sym, aggregateBars(h1, FOUR_H_MS));
+    const b4 = aggregateBars(h1, FOUR_H_MS);
+    bars4hBySymbol.set(sym, b4);
+    atr4hBySymbol.set(sym, computeAtrSeries(b4, 14));
+    fundingMaps.set(sym, buildCausalFundingMaps(fundingBySymbol.get(sym) || []));
     const m = new Map<number, OhlcvBar>();
     for (const b of h1) {
       m.set(b.t, b);
@@ -642,9 +778,11 @@ function runMidTerm4hSimulation(
 
   interface OpenPos {
     symbol: string;
+    engine: "ema20_gtx" | "keltner";
     side: "long" | "short";
     entryTime: number;
     entryPrice: number;
+    initialStopLoss: number;
     stopLoss: number;
     takeProfit: number;
     stopDist: number;
@@ -652,7 +790,12 @@ function runMidTerm4hSimulation(
     notional: number;
     remFrac: number;
     realizedPnl: number;
+    accFunding: number;
     partialTaken: boolean;
+    peakPrice: number;
+    breakevenMoved: boolean;
+    trailAtrMult: number;
+    maxHoldMs: number;
   }
   interface PendingOrder {
     symbol: string;
@@ -674,23 +817,44 @@ function runMidTerm4hSimulation(
 
   const foldSpan = (windowEndMs - windowStartMs) / config.folds;
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
-  const feeMakerSlRoundTrip = 0.0002 + 0.0005 + 0.0005; // 2bp maker + 5bp taker + 5bp slip = 12bp
-  const feeMakerTpRoundTrip = 0.0002 + 0.0002; // 4bp maker+maker
-  const feeTimeExitRoundTrip = 0.0002 + 0.0005 + 0.0002; // 9bp
-  const maxHoldMs = 168 * HOUR_MS;
+  const feeMakerSlRoundTrip = 0.0002 + 0.0005 + 0.0005;
+  const feeMakerTpRoundTrip = 0.0002 + 0.0002;
+  const feeTimeExitRoundTrip = 0.0002 + 0.0005 + 0.0002;
+  const feeTakerRoundTrip = (0.0005 + 0.0002) * 2;
+  const maxHoldMsEma20 = 168 * HOUR_MS;
+  const maxHoldMsKeltner = 336 * HOUR_MS;
+
+  const sideCount = (s: "long" | "short") => {
+    let c = 0;
+    for (const p of openPositions.values()) if (p.side === s) c++;
+    for (const p of pendingOrders.values()) if (p.side === s) c++;
+    return c;
+  };
 
   for (const t of timeline) {
-    // 1. Check active positions at 1H resolution (ultra-pessimistic: SL checked BEFORE partial/TP; +2.0R 50% TP1 + BE + 168h timeout)
+    // 1. Apply 8h real funding cashflow + manage open positions at 1H resolution
     for (const [sym, pos] of [...openPositions.entries()]) {
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = pos.side === "long";
+
+      if (applyFunding) {
+        const fr = fundingMaps.get(sym)?.hourMap.get(t);
+        if (fr) {
+          const curNotional = pos.notional * pos.remFrac * (bar.c / pos.entryPrice);
+          pos.accFunding += (isLong ? -1 : 1) * curNotional * fr.r;
+        }
+      }
+
       const hitSl = isLong ? bar.l <= pos.stopLoss : bar.h >= pos.stopLoss;
-      const hitTp = isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
+      const hitTp = pos.takeProfit > 0 && (isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit);
+      const slFee = pos.engine === "keltner" ? feeTakerRoundTrip : feeMakerSlRoundTrip;
+      const timeFee = pos.engine === "keltner" ? feeTakerRoundTrip : feeTimeExitRoundTrip;
+
       if (hitSl) {
         const exitPrice = pos.stopLoss;
         const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
-        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeMakerSlRoundTrip);
+        const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - slFee);
         const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
         equity += pnl;
         trades.push({
@@ -713,9 +877,11 @@ function runMidTerm4hSimulation(
         continue;
       }
 
-      // Scheme 10: take 50% profit at +2.0R and move remaining stop to fee-buffered breakeven (+0.15%)
+      if (isLong && bar.h > pos.peakPrice) pos.peakPrice = bar.h;
+      if (!isLong && bar.l < pos.peakPrice) pos.peakPrice = bar.l;
+
       const configuredTpR = config.tpRMultiple ?? 4.0;
-      if (!pos.partialTaken && pos.stopDist > 0 && configuredTpR > 2.05) {
+      if (pos.engine === "ema20_gtx" && !pos.partialTaken && pos.stopDist > 0 && configuredTpR > 2.05) {
         const tp1Price = isLong ? pos.entryPrice + 2.0 * pos.stopDist : pos.entryPrice - 2.0 * pos.stopDist;
         const hitTp1 = isLong ? bar.h >= tp1Price : bar.l <= tp1Price;
         if (hitTp1) {
@@ -731,7 +897,7 @@ function runMidTerm4hSimulation(
       if (hitTp) {
         const exitPrice = pos.takeProfit;
         const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
-        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeMakerTpRoundTrip);
+        const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - feeMakerTpRoundTrip);
         const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
         equity += pnl;
         trades.push({
@@ -754,10 +920,10 @@ function runMidTerm4hSimulation(
         continue;
       }
 
-      if (t - pos.entryTime >= maxHoldMs) {
+      if (t - pos.entryTime >= pos.maxHoldMs) {
         const exitPrice = bar.c;
         const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
-        const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeTimeExitRoundTrip);
+        const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - timeFee);
         const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
         equity += pnl;
         trades.push({
@@ -777,6 +943,33 @@ function runMidTerm4hSimulation(
           foldIndex: foldOf(pos.entryTime),
         });
         openPositions.delete(sym);
+        continue;
+      }
+
+      // Chandelier ATR trail update on 4H bar close for Keltner positions
+      if (pos.engine === "keltner" && t % FOUR_H_MS === 0) {
+        const closedBarOpen = t - FOUR_H_MS;
+        const idx4h = bars4hIdxBySymbol.get(sym)?.get(closedBarOpen);
+        const atr4 = idx4h !== undefined ? (atr4hBySymbol.get(sym)?.[idx4h] ?? 0) : 0;
+        if (atr4 > 0) {
+          const plan = evaluate4hKeltnerTrailPlan({
+            side: pos.side,
+            entryPrice: pos.entryPrice,
+            currentPrice: bar.c,
+            currentStopLoss: pos.stopLoss,
+            initialStopLoss: pos.initialStopLoss,
+            peakPrice: pos.peakPrice,
+            atr14: atr4,
+            trailAtrMult: pos.trailAtrMult,
+            breakevenMoved: pos.breakevenMoved,
+            minChangePct: 0.0001,
+          });
+          pos.peakPrice = plan.nextPeakPrice;
+          pos.breakevenMoved = plan.breakevenMoved;
+          if (plan.shouldTighten && plan.nextStopLoss !== null) {
+            pos.stopLoss = plan.nextStopLoss;
+          }
+        }
       }
     }
 
@@ -789,7 +982,6 @@ function runMidTerm4hSimulation(
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = ord.side === "long";
-      // Invalidation before fill
       if ((isLong && bar.l <= ord.stopLoss) || (!isLong && bar.h >= ord.stopLoss)) {
         pendingOrders.delete(sym);
         continue;
@@ -797,71 +989,167 @@ function runMidTerm4hSimulation(
       const filled = isLong ? bar.l <= ord.limitPrice : bar.h >= ord.limitPrice;
       if (filled) {
         if (openPositions.size < config.maxConcurrent && !openPositions.has(sym)) {
-          openPositions.set(sym, {
-            symbol: sym,
-            side: ord.side,
-            entryTime: t,
-            entryPrice: ord.limitPrice,
-            stopLoss: ord.stopLoss,
-            takeProfit: ord.takeProfit,
-            stopDist: ord.stopDist,
-            leverage: ord.leverage,
-            notional: ord.notional,
-            remFrac: 1,
-            realizedPnl: 0,
-            partialTaken: false,
-          });
+          if (!isDual || sideCount(ord.side) <= maxSameSide) {
+            openPositions.set(sym, {
+              symbol: sym,
+              engine: "ema20_gtx",
+              side: ord.side,
+              entryTime: t,
+              entryPrice: ord.limitPrice,
+              initialStopLoss: ord.stopLoss,
+              stopLoss: ord.stopLoss,
+              takeProfit: ord.takeProfit,
+              stopDist: ord.stopDist,
+              leverage: ord.leverage,
+              notional: ord.notional,
+              remFrac: 1,
+              realizedPnl: 0,
+              accFunding: 0,
+              partialTaken: false,
+              peakPrice: ord.limitPrice,
+              breakevenMoved: false,
+              trailAtrMult: 0,
+              maxHoldMs: maxHoldMsEma20,
+            });
+          }
         }
         pendingOrders.delete(sym);
       }
     }
 
-    // 3. On 4H boundary, evaluate closed 4H candles using production evaluate4hEma20PullbackSetup
+    // 3. On 4H boundary, evaluate closed 4H candles using production evaluators
     if (t % FOUR_H_MS === 0) {
       const closedBarOpen = t - FOUR_H_MS;
       const btcIdx = btc4hIdxByTime.get(closedBarOpen);
       const btcSlice = config.requireBtcMacro && btcIdx !== undefined && btcIdx >= 60 ? btc4h.slice(Math.max(0, btcIdx - 239), btcIdx + 1) : undefined;
+      const closedDayOpen = Math.floor((t - DAY_MS) / DAY_MS) * DAY_MS;
+      const btcDayIdx = btc1dIdxByTime.get(closedDayOpen);
+      const btcDailySlice = isDual && config.requireBtcMacro && btcDayIdx !== undefined && btcDayIdx >= 55
+        ? btc1d.slice(Math.max(0, btcDayIdx - 89), btcDayIdx + 1)
+        : undefined;
+
+      interface Cand { score: number; exec: () => void; }
+      const cands: Cand[] = [];
 
       for (const sym of config.symbols) {
         if (openPositions.has(sym) || pendingOrders.has(sym)) continue;
-        if (openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
+        if (!isDual && openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
 
         const arr4h = bars4hBySymbol.get(sym);
         const idx4h = bars4hIdxBySymbol.get(sym)?.get(closedBarOpen);
         if (!arr4h || idx4h === undefined || idx4h < 205) continue;
 
         const slice = arr4h.slice(Math.max(0, idx4h - 239), idx4h + 1);
-        const setup = evaluate4hEma20PullbackSetup(
-          sym,
-          slice,
-          btcSlice,
-          {
-            minAdx: config.minAdx,
-            minEr: config.minEr,
-            slAtrMult: config.slAtrMult,
-            tpRMultiple: config.tpRMultiple,
-            ttlMinutes: (config.ttlHours ?? 12) * 60,
-          },
-          t,
-        );
+        const latestFr = fundingMaps.get(sym)?.latestBefore(t);
+        const frStats = latestFr
+          ? { symbol: sym, latestRate: latestFr.r, latestTime: latestFr.t, mean30d: 0, std30d: 0, zScore: latestFr.z, sampleCount: 90 }
+          : null;
 
-        if (setup.qualified && setup.side && setup.limitPrice && setup.stopLoss && setup.takeProfit && setup.stopPct) {
-          const riskBudget = Math.max(0, equity) * (config.riskPercent / 100);
-          const maxNotional = Math.max(0, equity) * 0.30;
-          const notional = Math.min(maxNotional, riskBudget / (setup.stopPct + 0.0012));
-          if (notional >= 5) {
-            pendingOrders.set(sym, {
-              symbol: sym,
-              side: setup.side,
-              limitPrice: setup.limitPrice,
-              stopLoss: setup.stopLoss,
-              takeProfit: setup.takeProfit,
-              stopDist: Math.abs(setup.limitPrice - setup.stopLoss),
-              leverage: setup.recommendedLeverage ?? 2,
-              notional,
-              expiresAt: t + (config.ttlHours ?? 12) * HOUR_MS,
-            });
+        let queued = false;
+        if (isDual) {
+          const kSetup = evaluate4hKeltnerBreakoutSetup(
+            sym,
+            slice,
+            btcSlice,
+            btcDailySlice,
+            {
+              keltnerMult: config.keltnerMult ?? 2.2,
+              maxExtAtr: config.keltnerMaxExtAtr ?? 1.2,
+              slAtrMult: config.slAtrMult ?? 2.5,
+              trailAtrMult: config.keltnerTrailAtr ?? 2.8,
+              requireDailyMacro: config.requireBtcMacro !== false,
+            },
+            t,
+          );
+          if (kSetup.qualified && kSetup.side && kSetup.closePrice && kSetup.stopLoss && kSetup.stopPct) {
+            const frDec = evaluateFundingCrowding(kSetup.side, frStats, { mode: fundingFilterMode });
+            if (frDec.allowed) {
+              queued = true;
+              const score = 100 + kSetup.metrics.er20 * 100 + kSetup.metrics.adx14;
+              cands.push({
+                score,
+                exec: () => {
+                  if (sideCount(kSetup.side!) >= maxSameSide) return;
+                  const riskBudget = Math.max(0, equity) * ((config.riskPercent * frDec.riskScale) / 100);
+                  const maxNotional = Math.max(0, equity) * 0.30;
+                  const notional = Math.min(maxNotional, riskBudget / (kSetup.stopPct! + 0.0014));
+                  if (notional < 5) return;
+                  openPositions.set(sym, {
+                    symbol: sym,
+                    engine: "keltner",
+                    side: kSetup.side!,
+                    entryTime: t,
+                    entryPrice: kSetup.closePrice!,
+                    initialStopLoss: kSetup.stopLoss!,
+                    stopLoss: kSetup.stopLoss!,
+                    takeProfit: 0,
+                    stopDist: Math.abs(kSetup.closePrice! - kSetup.stopLoss!),
+                    leverage: kSetup.recommendedLeverage ?? 2,
+                    notional,
+                    remFrac: 1,
+                    realizedPnl: 0,
+                    accFunding: 0,
+                    partialTaken: false,
+                    peakPrice: kSetup.closePrice!,
+                    breakevenMoved: false,
+                    trailAtrMult: kSetup.trailAtrMult ?? 2.8,
+                    maxHoldMs: maxHoldMsKeltner,
+                  });
+                },
+              });
+            }
           }
+        }
+
+        if (!queued) {
+          const setup = evaluate4hEma20PullbackSetup(
+            sym,
+            slice,
+            btcSlice,
+            {
+              minAdx: config.minAdx,
+              minEr: config.minEr,
+              slAtrMult: config.slAtrMult,
+              tpRMultiple: config.tpRMultiple,
+              ttlMinutes: (config.ttlHours ?? 12) * 60,
+            },
+            t,
+          );
+          if (setup.qualified && setup.side && setup.limitPrice && setup.stopLoss && setup.takeProfit && setup.stopPct) {
+            const frDec = evaluateFundingCrowding(setup.side, frStats, { mode: fundingFilterMode });
+            if (frDec.allowed) {
+              const score = setup.metrics.er20 * 100 + setup.metrics.adx14;
+              const placeEma = () => {
+                if (isDual && sideCount(setup.side!) >= maxSameSide) return;
+                const riskBudget = Math.max(0, equity) * ((config.riskPercent * frDec.riskScale) / 100);
+                const maxNotional = Math.max(0, equity) * 0.30;
+                const notional = Math.min(maxNotional, riskBudget / (setup.stopPct! + 0.0012));
+                if (notional >= 5) {
+                  pendingOrders.set(sym, {
+                    symbol: sym,
+                    side: setup.side!,
+                    limitPrice: setup.limitPrice!,
+                    stopLoss: setup.stopLoss!,
+                    takeProfit: setup.takeProfit!,
+                    stopDist: Math.abs(setup.limitPrice! - setup.stopLoss!),
+                    leverage: setup.recommendedLeverage ?? 2,
+                    notional,
+                    expiresAt: t + (config.ttlHours ?? 12) * HOUR_MS,
+                  });
+                }
+              };
+              if (isDual) cands.push({ score, exec: placeEma });
+              else placeEma();
+            }
+          }
+        }
+      }
+
+      if (isDual) {
+        cands.sort((a, b) => b.score - a.score);
+        for (const c of cands) {
+          if (openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
+          c.exec();
         }
       }
 
@@ -876,7 +1164,8 @@ function runMidTerm4hSimulation(
     if (!lastBar) continue;
     const isLong = pos.side === "long";
     const grossRet = isLong ? (lastBar.c - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - lastBar.c) / pos.entryPrice;
-    const pnl = pos.realizedPnl + pos.notional * pos.remFrac * (grossRet - feeTimeExitRoundTrip);
+    const exitFee = pos.engine === "keltner" ? feeTakerRoundTrip : feeTimeExitRoundTrip;
+    const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - exitFee);
     const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
     equity += pnl;
     trades.push({
@@ -1155,6 +1444,7 @@ export async function runQuantLabBacktest(
     now?: number;
     persist?: boolean;
     loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
+    loadFunding?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>;
   } = {},
 ): Promise<QuantLabBacktestResult> {
   const startedAt = Date.now();
@@ -1162,38 +1452,47 @@ export async function runQuantLabBacktest(
   const now = deps.now ?? Date.now();
   const db = deps.db ?? defaultDb;
 
-  const interval: "1h" | "15m" = config.strategy === "midterm_4h_ema20_gtx" ? "1h" : "15m";
+  const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
+  const interval: "1h" | "15m" = is4h ? "1h" : "15m";
   const stepMs = interval === "1h" ? HOUR_MS : MIN15_MS;
   const windowEndMs = Math.floor(now / stepMs) * stepMs;
   const windowStartMs = windowEndMs - config.days * 24 * HOUR_MS;
-  // Warmup bars: 40d for 4H EMA200, 4d for 15m/1h ADX
-  const warmupMs = interval === "1h" ? 42 * 24 * HOUR_MS : 4 * 24 * HOUR_MS;
+  // Warmup bars: 60d for 4H EMA200 & 1D EMA50, 4d for 15m/1h ADX
+  const warmupMs = interval === "1h" ? 60 * 24 * HOUR_MS : 4 * 24 * HOUR_MS;
   const fetchStartMs = windowStartMs - warmupMs;
 
   const fetchList = Array.from(new Set(["BTC", ...config.symbols]));
   const barsBySymbol = new Map<string, OhlcvBar[]>();
+  const fundingBySymbol = new Map<string, FundingRatePoint[]>();
   let cachedSymbols = 0;
   let fetchedSymbols = 0;
 
+  const needFunding = is4h && (config.applyRealFunding || (config.fundingFilterMode && config.fundingFilterMode !== "off"));
   for (const sym of fetchList) {
     const { bars, fromCache } = await loadCachedBars(sym, interval, fetchStartMs, windowEndMs, deps.loadBars);
     barsBySymbol.set(sym, bars);
     if (fromCache) cachedSymbols++;
     else fetchedSymbols++;
+    if (needFunding && sym !== "BTC") {
+      const fr = await loadCachedFundingRates(sym, fetchStartMs, windowEndMs, deps.loadFunding);
+      fundingBySymbol.set(sym, fr);
+    }
   }
 
-  const result =
-    config.strategy === "midterm_4h_ema20_gtx"
-      ? runMidTerm4hSimulation(config, barsBySymbol, windowStartMs, windowEndMs, {
-          cachedSymbols,
-          fetchedSymbols,
-          startedAt,
-        })
-      : runRange15mSimulation(config, barsBySymbol, windowStartMs, windowEndMs, {
-          cachedSymbols,
-          fetchedSymbols,
-          startedAt,
-        });
+  const result = is4h
+    ? runMidTerm4hSimulation(
+        config,
+        barsBySymbol,
+        windowStartMs,
+        windowEndMs,
+        { cachedSymbols, fetchedSymbols, startedAt },
+        fundingBySymbol,
+      )
+    : runRange15mSimulation(config, barsBySymbol, windowStartMs, windowEndMs, {
+        cachedSymbols,
+        fetchedSymbols,
+        startedAt,
+      });
 
   if (deps.persist !== false) {
     await initQuantLabStorage(db);

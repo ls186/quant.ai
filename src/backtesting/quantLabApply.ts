@@ -107,7 +107,8 @@ export async function previewQuantLabApply(
   const passedQualityGate = warnings.length === 0;
   const diffs: QuantLabApplyDiffItem[] = [];
 
-  if (cfg.strategy === "midterm_4h_ema20_gtx") {
+  if (cfg.strategy === "midterm_4h_ema20_gtx" || cfg.strategy === "midterm_4h_dual_trend") {
+    const isDual = cfg.strategy === "midterm_4h_dual_trend";
     const specs: Array<{ key: string; label: string; nextValue: string; fallback: string; kind: "number" | "csv"; note?: string }> = [
       {
         key: "MIDTERM_4H_TREND_SYMBOLS",
@@ -127,11 +128,50 @@ export async function previewQuantLabApply(
       {
         key: "MIDTERM_4H_TREND_MAX_CONCURRENT",
         label: "4H 最大并发持仓/挂单",
-        nextValue: clampNum(cfg.maxConcurrent, 1, 5, 3, 0),
-        fallback: "3",
+        nextValue: clampNum(cfg.maxConcurrent, 1, 5, isDual ? 4 : 3, 0),
+        fallback: isDual ? "4" : "3",
         kind: "number",
         note: "实盘硬顶 5",
       },
+      ...(isDual
+        ? [
+            {
+              key: "MIDTERM_4H_TREND_MAX_SAME_SIDE",
+              label: "4H 单向最大并发数",
+              nextValue: clampNum(cfg.maxSameSide, 1, 5, 3, 0),
+              fallback: "3",
+              kind: "number" as const,
+            },
+            {
+              key: "MIDTERM_4H_KELTNER_MULT",
+              label: "4H Keltner 通道倍数（ATR）",
+              nextValue: clampNum(cfg.keltnerMult, 1.5, 3.5, 2.2, 2),
+              fallback: "2.2",
+              kind: "number" as const,
+            },
+            {
+              key: "MIDTERM_4H_KELTNER_TRAIL_ATR",
+              label: "4H Chandelier 追踪止损倍数（ATR）",
+              nextValue: clampNum(cfg.keltnerTrailAtr, 1.8, 4.5, 2.8, 2),
+              fallback: "2.8",
+              kind: "number" as const,
+            },
+            {
+              key: "MIDTERM_4H_KELTNER_MAX_EXT_ATR",
+              label: "4H Keltner 防追高上限（ATR）",
+              nextValue: clampNum(cfg.keltnerMaxExtAtr, 0.5, 3.0, 1.2, 2),
+              fallback: "1.2",
+              kind: "number" as const,
+            },
+            {
+              key: "MIDTERM_4H_FUNDING_FILTER_MODE",
+              label: "4H 资金费率拥挤度滤网",
+              nextValue: cfg.fundingFilterMode || "z_block",
+              fallback: "z_block",
+              kind: "csv" as const,
+            },
+          ]
+        : []),
       {
         key: "MIDTERM_4H_TREND_MIN_ADX",
         label: "4H 最低 ADX(14)",
@@ -245,7 +285,12 @@ export async function previewQuantLabApply(
   return {
     runId,
     strategy: cfg.strategy,
-    strategyLabel: cfg.strategy === "midterm_4h_ema20_gtx" ? "4H 中长线趋势回踩（EMA20 GTX）" : "15m 短线区间均值回归（GTX + Pure Exit）",
+    strategyLabel:
+      cfg.strategy === "midterm_4h_dual_trend"
+        ? "4H 双引擎趋势协同（Keltner 突破 + EMA20 GTX + 费率滤网）"
+        : cfg.strategy === "midterm_4h_ema20_gtx"
+          ? "4H 中长线趋势回踩（EMA20 GTX）"
+          : "15m 短线区间均值回归（GTX + Pure Exit）",
     label: cfg.label || runId,
     passedQualityGate,
     warnings,
