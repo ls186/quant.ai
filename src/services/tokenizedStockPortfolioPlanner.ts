@@ -49,6 +49,7 @@ import {
 	type NormalizedEquityCandle,
 	type UsEquityQuantSignal,
 	type UsEquityStrategyCheckDiagnostic,
+	dropUnclosedEquityCandles,
 	evaluateUsEquityQuantSignals,
 	filterEquityCandlesBySession,
 	normalizeEquityCandles,
@@ -143,6 +144,9 @@ export interface UsEquityCandidateMetric {
 	changePercent24h: number | null;
 	ema20: number | null;
 	ema50: number | null;
+	ema20DistPct: number | null;
+	sessionVwap: number | null;
+	vwapDistAtr: number | null;
 	atr14: number | null;
 	atrPct: number | null;
 	return4h: number | null;
@@ -627,6 +631,34 @@ export async function listTokenizedStockCyclesPaged(options: {
 	};
 }
 
+async function readOrbTradedSymbolsToday(
+	etDayKey: string,
+	executionMode: string,
+	nowMs: number,
+): Promise<Set<string>> {
+	const traded = new Set<string>();
+	if (!etDayKey) return traded;
+	try {
+		const sinceIso = new Date(nowMs - 28 * 3_600_000).toISOString();
+		const res = await dbClient.execute({
+			sql: `SELECT symbol, timestamp, metadata_json FROM tokenized_stock_contract_trades
+			      WHERE type = 'open' AND source LIKE '%orb_30m_regular%' AND timestamp >= ?`,
+			args: [sinceIso],
+		});
+		for (const row of res.rows || []) {
+			const metaRaw = String((row as any).metadata_json || "");
+			if (executionMode !== "dry_run" && metaRaw.includes('"dry_run"')) continue;
+			const tsMs = Date.parse(String((row as any).timestamp || ""));
+			if (!Number.isFinite(tsMs)) continue;
+			if (getUsEquityEasternDayKey(new Date(tsMs)) === etDayKey) {
+				const sym = String((row as any).symbol || "").trim().toUpperCase();
+				if (sym) traded.add(sym);
+			}
+		}
+	} catch {}
+	return traded;
+}
+
 export async function captureUsEquityPortfolioSnapshot(options: {
 	client?: IExchangeClient;
 	settings?: TokenizedStockContractSettings;
@@ -661,6 +693,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const qqq = qqqLoaded.metric;
 
 	const etDayKey = getUsEquityEasternDayKey(new Date(nowMs));
+	const orbTradedToday = await readOrbTradedSymbolsToday(etDayKey, settings.executionMode, nowMs);
 	const preMarketGate = await resolveUsEquityPreMarketGate({
 		dayKey: etDayKey,
 		mode: settings.preMarketGateMode,
@@ -806,7 +839,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				client.getFuturesTicker(item.contract),
 				client.getOrderBook(item.contract, 10),
 				client.getFuturesCandles(item.contract, "1h", 180),
-				client.getFuturesCandles(item.contract, "15m", 120).catch(() => []),
+				client.getFuturesCandles(item.contract, "15m", 600).catch(() => []),
 				client.getContractInfo(item.contract).catch(() => null),
 			]);
 			hourlySeriesByBase.set(item.baseSymbol, Array.isArray(rawCandles1h) ? rawCandles1h : []);
@@ -849,12 +882,22 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const ctx = contexts[item.symbol] || null;
 			const sector = getUsEquitySector(item.symbol);
 
-			// Run multi-strategy US Equity Quant Engine (trend_pullback + volatility_breakout + midterm_4h_trend)
+			// 严格剔除尚未收盘的最后一根 15m K 线，避免刚开棒 1~2 分钟量比失真或盘中瞬间插针追底
+			const closed15m = dropUnclosedEquityCandles(
+				normalizeEquityCandles(Array.isArray(rawCandles15m) ? rawCandles15m : []),
+				900_000,
+				nowMs,
+			);
+			const enabledStrategiesForSymbol = settings.enabledStrategies.filter(
+				(s) => s !== "orb_30m_regular" || !orbTradedToday.has(item.symbol),
+			);
+
+			// Run multi-strategy US Equity Quant Engine (trend_pullback + volatility_breakout + orb_30m_regular + midterm_4h_trend)
 			const quantEval = evaluateUsEquityQuantSignals({
 				symbol: item.symbol,
-				candles15m: Array.isArray(rawCandles15m) ? rawCandles15m : [],
+				candles15m: closed15m,
 				candles1h: Array.isArray(rawCandles1h) ? rawCandles1h : [],
-				enabledStrategies: settings.enabledStrategies,
+				enabledStrategies: enabledStrategiesForSymbol,
 				stopAtrMult: settings.stopAtrMult,
 				takeProfitRMultiple: settings.takeProfitRMultiple,
 				tickSize: tick,
@@ -864,6 +907,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				spreadBps,
 			});
 			const quantSignal = quantEval.bestSignal;
+			if (orbTradedToday.has(item.symbol) && settings.enabledStrategies.includes("orb_30m_regular")) {
+				quantEval.diagnostics.push({
+					strategy: "orb_30m_regular",
+					enabled: true,
+					triggered: false,
+					reason: "当日该标的已执行过 1 次 ORB，按日内单次上限跳过重复入场",
+				});
+			}
 
 			// Deterministic direction & stops (prefer verified quantSignal when present)
 			let side: TokenizedStockContractSide = quantSignal?.side ?? "long";
@@ -979,10 +1030,24 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				budgetReason = "insufficient_available_cash";
 			}
 
+			const ema20DistPct =
+				ema20 !== null && ema20 > 0
+					? Number(
+							(
+								((side === "long" ? price - ema20 : ema20 - price) / ema20) *
+								100
+							).toFixed(3),
+						)
+					: null;
+			// 远离 1H EMA20 超过 2.0% 时施加超涨/超跌惩罚，杜绝“跌越深分越高”诱导地板追空
+			const overextensionPenalty =
+				ema20DistPct !== null && ema20DistPct > 2.0 ? (ema20DistPct - 2.0) * 3.5 : 0;
+
 			const momentumScore =
 				((return4h ?? 0) * (side === "long" ? 1 : -1) * 100) +
 				((relativeStrengthVsQqq ?? 0) * (side === "long" ? 1 : -1) * 60) -
-				spreadBps * 0.08 +
+				spreadBps * 0.08 -
+				overextensionPenalty +
 				(quantSignal ? quantSignal.score * 0.15 : 0) +
 				(recheckTriggered ? 4 : 0);
 
@@ -1005,6 +1070,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				changePercent24h: changePercent24h !== null ? Number(changePercent24h.toFixed(2)) : null,
 				ema20: ema20 !== null ? Number(ema20.toFixed(4)) : null,
 				ema50: ema50 !== null ? Number(ema50.toFixed(4)) : null,
+				ema20DistPct,
+				sessionVwap: quantEval.features.sessionVwap,
+				vwapDistAtr: quantEval.features.vwapDistAtr,
 				atr14: Number(atr14.toFixed(4)),
 				atrPct: atrPct !== null ? Number(atrPct.toFixed(3)) : null,
 				return4h: return4h !== null ? Number(return4h.toFixed(5)) : null,
@@ -1155,12 +1223,15 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 				: "跟踪币安原生止损、移动保本与目标止盈。",
 		};
 	}
-	if (snapshot.decisionMode === "quant_only") {
+	if (snapshot.decisionMode === "quant_only" || (snapshot.decisionMode === "quant_ai" && !best.recheckTriggered)) {
 		return {
 			mode: "hold",
 			exits: [],
-			rationale: "纯量化模式下当前无策略信号触发，保持观望。",
-			waitFor: "等待 trend_pullback / volatility_breakout / midterm_4h_trend 策略信号触发。",
+			rationale:
+				snapshot.decisionMode === "quant_only"
+					? "纯量化模式下当前无策略信号触发，保持观望。"
+					: "量化+AI 模式下当前无量化策略信号或等待区触发，保持观望（禁止无信号追单）。",
+			waitFor: "等待已启用量化策略信号触发或回踩至目标观察区间。",
 		};
 	}
 	if (best.score < 0.8) {
@@ -1241,6 +1312,10 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 			return4h: c.return4h,
 			return24h: c.return24h,
 			rsVsQqq: c.relativeStrengthVsQqq,
+			ema20: c.ema20,
+			ema20DistPct: c.ema20DistPct,
+			sessionVwap: c.sessionVwap,
+			vwapDistAtr: c.vwapDistAtr,
 			atrPct: c.atrPct,
 			stopLoss: c.stopLoss,
 			takeProfit: c.takeProfit,
@@ -1269,7 +1344,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 
 硬规则：
 1. 参考基准是美股 SPYUSDT 与 QQQUSDT，不参考加密货币大盘。
-2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开/新挂 1 个标的；优先审查 quantSignal 非空或 recheckTriggered=true 的标的。
+2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开/新挂 1 个标的。当 decisionMode="quant_ai" 时，**严禁**对 quantSignal=null 且 recheckTriggered=false 的标的开仓（AI 仅负责对已触发量化信号做结构/事件复核、选择执行方式或否决观望）；严禁在远离 sessionVwap 或 ema20（ema20DistPct > 3%）处市价追涨杀跌。
 3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
    - 立即市价入场（select, execution="market"）
    - 若 account.restingLimitEnabled=true 且希望挂被动限价回踩单享受 Maker 低费率（不追高），可设 select.execution="limit" 并提供严格被动的 limitPrice（做多必须 < ask 且 > stopLoss，做空必须 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%）和可选 ttlMinutes（10~${snapshot.account.restingMaxTtlMinutes}）
@@ -1426,6 +1501,12 @@ export function adjudicateUsEquityPlan(
 			rejectedReasons.push(`unknown_candidate:${sym}`);
 		} else if (!candidate.budget.ok) {
 			rejectedReasons.push(`candidate_budget_blocked:${candidate.budget.reason || "ineligible"}`);
+		} else if (
+			snapshot.decisionMode === "quant_ai" &&
+			!candidate.quantSignal &&
+			!candidate.recheckTriggered
+		) {
+			rejectedReasons.push("quant_ai_requires_quant_signal");
 		} else if (candidate.side !== data.select.side) {
 			rejectedReasons.push(`side_mismatch:${data.select.side}_expected_${candidate.side}`);
 		} else if (data.select.confidence < snapshot.sessionRisk.minConfidence) {
@@ -1627,8 +1708,24 @@ export async function runUsEquityPortfolioCycle(options: {
 	}
 
 	// Mode 1: quant_only bypasses paid LLM and executes deterministic top quant signal directly
+	const hasActionableQuantCandidate = snapshot.candidates.some(
+		(c) => c.budget.ok && (Boolean(c.quantSignal) || Boolean(c.recheckTriggered)),
+	);
 	if (settings.decisionMode === "quant_only") {
 		model = "us_equity_quant_only";
+		proposal = {
+			plan: baseline,
+			source: "quant_direct",
+			rejectedReasons: [],
+		};
+	} else if (
+		settings.decisionMode === "quant_ai" &&
+		!hasActionableQuantCandidate &&
+		snapshot.holdings.length === 0 &&
+		snapshot.restingOrders.length === 0
+	) {
+		// 量化+AI 模式下无任何量化信号且无持仓/挂单需要复核：零 Token 静默跳过付费 LLM，避免 15m 高频空跑与无信号裸追
+		model = "us_equity_quant_gate_hold";
 		proposal = {
 			plan: baseline,
 			source: "quant_direct",

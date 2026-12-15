@@ -8,7 +8,9 @@ import { getTokenizedStockContractSettings } from "../services/tokenizedStockCon
 import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
+	computeNext15mBarCloseDelayMs,
 	getSessionRiskProfile,
+	isUsEquityOrbAlignedScheduleWindow,
 } from "../services/tokenizedStockContractSession";
 import { getTokenizedStockContractUniverse } from "../services/tokenizedStockContractUniverse";
 import type { TokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
@@ -296,7 +298,12 @@ function recordLoopResult(
 
 export function computeTokenizedStockContractSchedulerIntervalMs(
 	session: TokenizedStockSessionInfo,
+	nowMs = Date.now(),
 ): number {
+	// 美东常规盘 09:45–12:00 ET ORB 活跃窗内精准对齐每根 15m 闭合棒收盘后 +6 秒，杜绝 30 分钟随机漂移错过突破或追地板
+	if (isUsEquityOrbAlignedScheduleWindow(session)) {
+		return computeNext15mBarCloseDelayMs(nowMs, 6_000);
+	}
 	const profile = getSessionRiskProfile(session);
 	return Math.max(1, profile.llmIntervalMinutes) * 60 * 1000;
 }

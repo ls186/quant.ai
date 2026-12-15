@@ -1268,6 +1268,35 @@ async function settleOpen(db: TokenizedStoreExecutor, basis: TokenizedStockContr
   return position;
 }
 
+function computeTokenizedClosePnl(input: {
+  side: TokenizedStockContractSide;
+  entryPrice: number;
+  exitPrice: number;
+  quantity: number;
+  multiplier: number;
+  fills?: Array<{ fee?: number; realizedPnl?: number }>;
+}): { entryPrice: number; grossPnl: number; fee: number; realizedPnl: number } {
+  const dir = input.side === "long" ? 1 : -1;
+  const fills = Array.isArray(input.fills) ? input.fills : [];
+  const fee = fills.reduce((sum, f) => sum + Math.abs(Number(f?.fee || 0)), 0);
+  const fillsWithRealized = fills.filter(
+    (f) => f?.realizedPnl != null && Number.isFinite(Number(f.realizedPnl)) && Number(f.realizedPnl) !== 0,
+  );
+  const mult = Number.isFinite(input.multiplier) && input.multiplier > 0 ? input.multiplier : 1;
+  const grossFromPrice = (input.exitPrice - input.entryPrice) * input.quantity * mult * dir;
+  const grossPnl =
+    fillsWithRealized.length > 0
+      ? fills.reduce((sum, f) => sum + Number(f?.realizedPnl || 0), 0)
+      : grossFromPrice;
+  const realizedPnl = Number((grossPnl - fee).toFixed(6));
+  return {
+    entryPrice: Number(input.entryPrice.toFixed(6)),
+    grossPnl: Number(grossPnl.toFixed(6)),
+    fee: Number(fee.toFixed(6)),
+    realizedPnl,
+  };
+}
+
 async function settleClose(db: TokenizedStoreExecutor, context: TokenizedOrderContext, fill: TokenizedFill, key?: string) {
   const basis = context.position;
   const current = await loadTokenizedPosition(db, basis.positionId);
@@ -1287,12 +1316,21 @@ async function settleClose(db: TokenizedStoreExecutor, context: TokenizedOrderCo
       timestamp, current.positionId, current.quantity],
   });
   if (changed.rowsAffected !== 1) throw new Error("平仓记录已变化，继续等待成交对账");
+  const pnlMetrics = computeTokenizedClosePnl({
+    side: current.side,
+    entryPrice: current.entryPrice,
+    exitPrice: fill.price,
+    quantity: fill.quantity,
+    multiplier: context.multiplier,
+    fills: fill.fills,
+  });
   const trade = await insertTokenizedTrade(db, {
     positionId: current.positionId, timestamp, symbol: current.symbol, contract: current.contract, side: current.side, type: "close",
     quantity: fill.quantity, price: fill.price, marginUsdt: current.marginUsdt - position.marginUsdt,
     notionalUsdt: fill.quantity * fill.price * context.multiplier, leverage: current.leverage, source: context.source,
     orderId: fill.orderId, idempotencyKey: key, metadata: { executionMode: current.metadata?.executionMode,
       executionEnvironment: current.metadata?.executionEnvironment, llmDecisionId: context.llmDecisionId, percent: context.percent,
+      entryPrice: pnlMetrics.entryPrice, grossPnl: pnlMetrics.grossPnl, fee: pnlMetrics.fee, realizedPnl: pnlMetrics.realizedPnl,
       ...(fill.fills.length ? { fills: fill.fills } : {}) },
   });
   return { position, trade };
@@ -2011,6 +2049,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 								closeSource = "native_stop_triggered";
 							}
 						}
+						let closeFills: Array<Record<string, any>> = [];
 						if (typeof client.getExecutionFills === "function") {
 							const openedMs = Date.parse(position.openedAt) || nowMs - 3_600_000;
 							const fills = await client
@@ -2024,11 +2063,20 @@ export async function syncTokenizedStockPositionProtections(options: {
 								(f) => f.side === closingSide && f.price > 0 && f.quantity > 0,
 							);
 							if (recentCloseFills.length > 0) {
+								closeFills = recentCloseFills as Array<Record<string, any>>;
 								const totalQty = recentCloseFills.reduce((s, f) => s + f.quantity, 0);
 								const weighted = recentCloseFills.reduce((s, f) => s + f.price * f.quantity, 0);
 								if (totalQty > 0) exitPrice = weighted / totalQty;
 							}
 						}
+						const reconPnl = computeTokenizedClosePnl({
+							side: position.side,
+							entryPrice: position.entryPrice,
+							exitPrice,
+							quantity: position.quantity,
+							multiplier: quantoMultiplier,
+							fills: closeFills,
+						});
 						const ts = new Date(nowMs).toISOString();
 						const tx = await dbClient.transaction("write");
 						try {
@@ -2058,6 +2106,11 @@ export async function syncTokenizedStockPositionProtections(options: {
 										executionMode,
 										executionEnvironment: position.metadata?.executionEnvironment,
 										reconciledFromExchange: true,
+										entryPrice: reconPnl.entryPrice,
+										grossPnl: reconPnl.grossPnl,
+										fee: reconPnl.fee,
+										realizedPnl: reconPnl.realizedPnl,
+										...(closeFills.length ? { fills: closeFills } : {}),
 									},
 								});
 							}

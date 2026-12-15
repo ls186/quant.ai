@@ -188,10 +188,26 @@ export function isUsEquityOrbRangeWindow(info: TokenizedStockSessionInfo): boole
 }
 
 /**
- * 美东常规盘 ORB 允许突破入场窗口（10:00–13:00 ET）。
+ * 美东常规盘 ORB 允许突破入场窗口（10:00–12:00 ET 早盘黄金 2 小时，避开 12:00–13:00 午盘低流动性假突破）。
  */
 export function isUsEquityOrbEntryWindow(info: TokenizedStockSessionInfo): boolean {
-	return info.session === "regular" && info.minutesOfDay >= 10 * 60 && info.minutesOfDay < 13 * 60;
+	return info.session === "regular" && info.minutesOfDay >= 10 * 60 && info.minutesOfDay < 12 * 60;
+}
+
+/**
+ * 判断是否处于需要对齐 15m K 线闭合时刻触发的常规盘 ORB 活跃窗口（美东 09:45–12:00 ET）。
+ */
+export function isUsEquityOrbAlignedScheduleWindow(info: TokenizedStockSessionInfo): boolean {
+	return info.session === "regular" && info.minutesOfDay >= 9 * 60 + 45 && info.minutesOfDay < 12 * 60;
+}
+
+/**
+ * 计算距离下一根 15m 闭合 K 线收盘后 +bufferMs 的延迟毫秒数，用于实盘精准对齐闭合棒避免漂移与未闭合棒失真。
+ */
+export function computeNext15mBarCloseDelayMs(nowMs = Date.now(), bufferMs = 6_000): number {
+	const barMs = 15 * 60_000;
+	const nextClose = (Math.floor(nowMs / barMs) + 1) * barMs + Math.max(1_000, bufferMs);
+	return Math.max(5_000, nextClose - nowMs);
 }
 
 /**

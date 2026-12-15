@@ -335,6 +335,7 @@ try {
 	setRuntimeConfigOverrides({
 		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
 		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "false",
+		TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "ai_only",
 	});
 	const plannerClient: any = {
 		getTradFiEquityContracts: async () => [
@@ -412,7 +413,7 @@ try {
 	assert.equal(storedCycles.length, 1);
 	assert.equal(storedCycles[0].id, cycle.id);
 
-	// Verify syncTokenizedStockPositionProtections closes dry_run position when TP hits
+	// Verify syncTokenizedStockPositionProtections closes dry_run position when TP hits and persists realizedPnl
 	const stateAfterOpen = await tradingService.getTokenizedStockContractState();
 	assert.equal(stateAfterOpen.positions.length, 1);
 	const tp = stateAfterOpen.positions[0].takeProfit!;
@@ -421,6 +422,40 @@ try {
 		nowMs: fixedNow + 60_000,
 	});
 	assert.equal(tpActions.some((a) => a.action === "take_profit_closed"), true, "Take profit monitor must close position on target hit");
+	const stateAfterTpClose = await tradingService.getTokenizedStockContractState({ tradesLimit: 5 });
+	const tpCloseTrade = stateAfterTpClose.trades.find((t) => t.type === "close");
+	assert.ok(
+		tpCloseTrade && Number(tpCloseTrade.metadata?.realizedPnl) > 0,
+		`Close trade must persist positive realizedPnl on TP hit: ${JSON.stringify(tpCloseTrade?.metadata)}`,
+	);
+
+	// 6b. quant_ai strict gate: must block naked entry when quantSignal is null AND skip paid LLM when idle
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_ai",
+	});
+	let quantAiIdleLlmCalls = 0;
+	const quantAiIdleCycle = await planner.runUsEquityPortfolioCycle({
+		reason: "quant_ai_gate_test",
+		client: plannerClient,
+		nowMs: fixedNow + 70_000,
+		llmCompleter: async () => {
+			quantAiIdleLlmCalls += 1;
+			return { text: "{}", model: "should-not-call", usage: {} };
+		},
+	});
+	assert.equal(quantAiIdleLlmCalls, 0, "quant_ai must skip paid LLM when no quantSignal and no holdings/resting orders");
+	assert.equal(quantAiIdleCycle.status, "hold");
+	const nakedAiAttempt = planner.adjudicateUsEquityPlan(quantAiIdleCycle.snapshot!, {
+		mode: "enter",
+		select: { symbol: "NVDAUSDT", side: "long", confidence: 0.85, thesis: "naked chase" },
+		exits: [],
+		rationale: "attempt naked entry",
+	});
+	assert.equal(nakedAiAttempt.plan.mode, "hold", "quant_ai adjudicator must reject entry when quantSignal is null");
+	assert.ok(nakedAiAttempt.rejectedReasons.includes("quant_ai_requires_quant_signal"));
+	setRuntimeConfigOverrides({
+		TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "ai_only",
+	});
 
 	// 7. Native stop isolation (ensureNativeProtection) + external exchange stop-trigger auto-reconciliation
 	const { ensureNativeProtection } = await import("../../src/services/nativeProtection");
@@ -461,8 +496,13 @@ try {
 		true,
 		`Protection sync must auto-reconcile exchange-triggered native stop: ${JSON.stringify(reconActions)}`,
 	);
-	const afterReconState = await tradingService.getTokenizedStockContractState();
+	const afterReconState = await tradingService.getTokenizedStockContractState({ tradesLimit: 5 });
 	assert.equal(afterReconState.positions.length, 0, "Position slot must be freed after native stop auto-reconciliation");
+	const reconTrade = afterReconState.trades.find((t) => t.idempotencyKey === `eq-reconcile-${openForStopTest.position!.positionId}`);
+	assert.ok(
+		reconTrade && typeof reconTrade.metadata?.realizedPnl === "number" && Number(reconTrade.metadata?.realizedPnl) < 0,
+		`Reconciled stop close trade must persist negative realizedPnl: ${JSON.stringify(reconTrade?.metadata)}`,
+	);
 
 	// 8. US Equity Post-Only (GTX) resting limit order lifecycle (dry_run fill + expiry + AI limit/orderReviews adjudication)
 	setRuntimeConfigOverrides({
@@ -559,6 +599,7 @@ try {
 	clearRuntimeConfigOverrides([
 		"TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE",
 		"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",
+		"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",
 		"TOKENIZED_STOCK_CONTRACT_RESTING_LIMIT_ENABLED",
 		"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
 		"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",

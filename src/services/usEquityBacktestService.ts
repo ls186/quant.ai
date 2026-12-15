@@ -604,6 +604,11 @@ interface SymbolSeriesState {
 	orbLow: number;
 	orbBars: number;
 	orbTradedDay: boolean;
+	vwapDayKey: string;
+	vwapPvSum: number;
+	vwapVolSum: number;
+	todVolHist: Map<number, number[]>;
+	currentBarTodRvol: number | null;
 }
 
 export async function runUsEquityBacktest(
@@ -699,6 +704,11 @@ export async function runUsEquityBacktest(
 			orbLow: Number.POSITIVE_INFINITY,
 			orbBars: 0,
 			orbTradedDay: false,
+			vwapDayKey: "",
+			vwapPvSum: 0,
+			vwapVolSum: 0,
+			todVolHist: new Map<number, number[]>(),
+			currentBarTodRvol: null,
 		});
 	}
 
@@ -872,6 +882,32 @@ export async function runUsEquityBacktest(
 					st.orbHigh = Math.max(st.orbHigh, bar.h);
 					st.orbLow = Math.min(st.orbLow, bar.l);
 					st.orbBars += 1;
+				}
+				// Strictly causal Session VWAP (09:30 ET+) and Time-of-Day RVOL (past 10 trading days at same ET minute)
+				if (session.session === "regular") {
+					if (etDayKey !== st.vwapDayKey) {
+						st.vwapDayKey = etDayKey;
+						st.vwapPvSum = 0;
+						st.vwapVolSum = 0;
+					}
+					const tp = (bar.h + bar.l + bar.c) / 3;
+					st.vwapPvSum += tp * bar.v;
+					st.vwapVolSum += bar.v;
+
+					const todArr = st.todVolHist.get(session.minutesOfDay) || [];
+					if (todArr.length >= 4) {
+						const todAvg = todArr.reduce((a, b) => a + b, 0) / todArr.length;
+						st.currentBarTodRvol = todAvg > 0 ? bar.v / todAvg : null;
+					} else {
+						st.currentBarTodRvol = null;
+					}
+					if (bar.v > 0) {
+						todArr.push(bar.v);
+						if (todArr.length > 10) todArr.shift();
+						st.todVolHist.set(session.minutesOfDay, todArr);
+					}
+				} else {
+					st.currentBarTodRvol = null;
 				}
 			}
 
@@ -1162,6 +1198,11 @@ export async function runUsEquityBacktest(
 				orbRange: needOrbState
 					? { high: st.orbHigh, low: st.orbLow, bars: st.orbBars }
 					: undefined,
+				sessionVwap:
+					needOrbState && st.vwapDayKey === etDayKey && st.vwapVolSum > 0
+						? st.vwapPvSum / st.vwapVolSum
+						: undefined,
+				orbTodRvol: needOrbState ? st.currentBarTodRvol : undefined,
 				preFiltered: true,
 			});
 

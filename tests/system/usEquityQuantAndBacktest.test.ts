@@ -38,13 +38,19 @@ const {
 } = await import("../../src/services/tokenizedStockContractConfig");
 const {
 	classifyTokenizedStockSession,
+	computeNext15mBarCloseDelayMs,
 	isUsEquityOpenCloseNoiseWindow,
+	isUsEquityOrbAlignedScheduleWindow,
 	isUsEquityPreWeekendWindow,
 } = await import("../../src/services/tokenizedStockContractSession");
 const {
+	dropUnclosedEquityCandles,
 	evaluateUsEquityQuantSignals,
 	filterEquityCandlesBySession,
 } = await import("../../src/services/usEquityQuantEngine");
+const {
+	computeTokenizedStockContractSchedulerIntervalMs,
+} = await import("../../src/scheduler/tokenizedStockContractLoop");
 const tradingService = await import("../../src/services/tokenizedStockContractTradingService");
 const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
 const { runUsEquityBacktest } = await import("../../src/services/usEquityBacktestService");
@@ -216,22 +222,26 @@ try {
 	assert.equal(vbEval.bestSignal?.strategy, "volatility_breakout");
 	assert.equal(vbEval.bestSignal?.side, "long");
 
-	// 3c. Regular-session ORB 30m breakout signal + intraday-only flags + window guard
+	// 3c. Regular-session ORB 30m (ORB 2.0 / R5): valid breakout + anti-chase guards + 10:00-12:00 ET window + 15m bar-close alignment
 	const orbWindowTs = Date.parse("2026-12-04T15:15:00Z"); // Friday 10:15 ET
+	const trendBasePx = trend1h.at(-1)!.c - 2.5; // realistic distance (~1.5%) above 1h EMA20
 	const bars15mOrb: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
 	for (let i = 0; i < 24; i++) {
 		const t = orbWindowTs - (23 - i) * 900_000;
-		if (i < 21) {
-			bars15mOrb.push({ t, o: 200, h: 200.6, l: 199.4, c: 200.1, v: 1000 });
-		} else if (i === 21) {
+		if (i < 20) {
+			bars15mOrb.push({ t, o: trendBasePx - 0.5, h: trendBasePx + 0.1, l: trendBasePx - 1.1, c: trendBasePx - 0.4, v: 1000 });
+		} else if (i === 20) {
 			// 09:30 ET bar
-			bars15mOrb.push({ t, o: 200.0, h: 201.4, l: 199.5, c: 200.8, v: 1200 });
-		} else if (i === 22) {
+			bars15mOrb.push({ t, o: trendBasePx - 0.5, h: trendBasePx + 0.9, l: trendBasePx - 1.0, c: trendBasePx + 0.3, v: 1200 });
+		} else if (i === 21) {
 			// 09:45 ET bar
-			bars15mOrb.push({ t, o: 200.8, h: 201.6, l: 199.8, c: 201.1, v: 1200 });
+			bars15mOrb.push({ t, o: trendBasePx + 0.3, h: trendBasePx + 1.1, l: trendBasePx - 0.7, c: trendBasePx + 0.6, v: 1200 });
+		} else if (i === 22) {
+			// 10:00 ET consolidation inside OR
+			bars15mOrb.push({ t, o: trendBasePx + 0.6, h: trendBasePx + 1.0, l: trendBasePx + 0.1, c: trendBasePx + 0.8, v: 1100 });
 		} else {
-			// 10:15 ET breakout bar above ORH=201.6 with volume >= 1.15x
-			bars15mOrb.push({ t, o: 201.2, h: 202.8, l: 201.1, c: 202.4, v: 2200 });
+			// 10:15 ET clean breakout above ORH (trendBasePx + 1.1), ext = 0.65 (~0.31x OR), aligned with Session VWAP & RVOL >= 1.15
+			bars15mOrb.push({ t, o: trendBasePx + 0.85, h: trendBasePx + 1.95, l: trendBasePx + 0.75, c: trendBasePx + 1.75, v: 2200 });
 		}
 	}
 	const orbEval = evaluateUsEquityQuantSignals({
@@ -251,21 +261,73 @@ try {
 	assert.equal(orbEval.bestSignal?.preferMarketExecution, true);
 	assert.equal(orbEval.bestSignal?.intradayOnly, true);
 	assert.equal(orbEval.bestSignal?.suggestedLimitPrice, undefined);
+	assert.ok(orbEval.features.sessionVwap && orbEval.features.sessionVwap > 0, "Session VWAP must be computed");
 
-	// Outside ORB entry window (14:00 ET) must not fire
-	const afternoonTs = Date.parse("2026-12-04T19:00:00Z"); // Friday 14:00 ET
-	const orbBlockedAfternoon = evaluateUsEquityQuantSignals({
+	// Anti-chase guard: single-bar blowout > 1.0x OR range must be blocked
+	const bars15mOrbChase = bars15mOrb.map((b, idx) =>
+		idx === bars15mOrb.length - 1
+			? { ...b, h: trendBasePx + 4.0, c: trendBasePx + 3.6, v: 2600 }
+			: b,
+	);
+	const orbBlockedChase = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: bars15mOrbChase,
+		candles1h: trend1h,
+		enabledStrategies: ["orb_30m_regular"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: orbWindowTs + 900_000,
+		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+		spreadBps: 2,
+	});
+	assert.equal(orbBlockedChase.bestSignal, null, "ORB 30m must block overextended blowout bar (>1.0x OR / >2.2x ATR VWAP)");
+
+	// Time-of-Day RVOL < 1.15 must be blocked even if raw volume looks higher than premarket avg
+	const orbBlockedLowTodRvol = evaluateUsEquityQuantSignals({
 		symbol: "NVDAUSDT",
 		candles15m: bars15mOrb,
 		candles1h: trend1h,
 		enabledStrategies: ["orb_30m_regular"],
 		stopAtrMult: 1.8,
 		takeProfitRMultiple: 2.2,
-		nowMs: afternoonTs,
-		session: classifyTokenizedStockSession(new Date(afternoonTs)),
+		nowMs: orbWindowTs + 900_000,
+		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+		orbTodRvol: 0.92,
+	});
+	assert.equal(orbBlockedLowTodRvol.bestSignal, null, "ORB 30m must block when Time-of-Day RVOL < 1.15");
+
+	// Lunch window (12:15 ET) must be blocked (golden window is 10:00-12:00 ET)
+	const lunchTs = Date.parse("2026-12-04T17:15:00Z"); // Friday 12:15 ET
+	const orbBlockedLunch = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: bars15mOrb,
+		candles1h: trend1h,
+		enabledStrategies: ["orb_30m_regular"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: lunchTs,
+		session: classifyTokenizedStockSession(new Date(lunchTs)),
 		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
 	});
-	assert.equal(orbBlockedAfternoon.bestSignal, null, "ORB 30m must not trigger outside 10:00-13:00 ET window");
+	assert.equal(orbBlockedLunch.bestSignal, null, "ORB 30m must not trigger during lunch chop (>= 12:00 ET)");
+
+	// Unclosed 15m bar stripping & 15m bar-close scheduler alignment
+	const unclosedSample = [
+		...bars15mOrb,
+		{ t: orbWindowTs + 900_000, o: trendBasePx + 1.75, h: trendBasePx + 1.9, l: trendBasePx + 1.6, c: trendBasePx + 1.8, v: 80 },
+	];
+	const stripped = dropUnclosedEquityCandles(unclosedSample, 900_000, orbWindowTs + 900_000 + 120_000);
+	assert.equal(stripped.length, bars15mOrb.length, "Unclosed current 15m bar must be stripped before signal evaluation");
+	const midOrbTs = Date.parse("2026-12-04T15:02:00Z"); // Friday 10:02:00 ET
+	assert.equal(isUsEquityOrbAlignedScheduleWindow(classifyTokenizedStockSession(new Date(midOrbTs))), true);
+	const alignedDelay = computeTokenizedStockContractSchedulerIntervalMs(
+		classifyTokenizedStockSession(new Date(midOrbTs)),
+		midOrbTs,
+	);
+	assert.equal(alignedDelay, computeNext15mBarCloseDelayMs(midOrbTs, 6_000));
+	assert.equal(alignedDelay, 13 * 60_000 + 6_000, "ORB window scheduler must align to 10:15:06 ET (+6s after 15m close)");
 
 	// Intraday EOD auto-close at 15:46 ET for ORB positions
 	const orbOpen = await tradingService.executeTokenizedStockContractOpen({

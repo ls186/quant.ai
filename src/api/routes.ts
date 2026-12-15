@@ -6341,45 +6341,76 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			let equityTotal = 0;
 			if (includeEquity) {
 				try {
-					const eqWhere: string[] = ["COALESCE(metadata_json,'') NOT LIKE '%\"dry_run\"%'"];
+					const eqWhere: string[] = ["COALESCE(t.metadata_json,'') NOT LIKE '%\"dry_run\"%'"];
 					const eqArgs: any[] = [];
 					if (symbol) {
 						const normBase = symbol.replace(/[_-]?USDT$/i, "").toUpperCase();
-						eqWhere.push("(UPPER(symbol)=? OR UPPER(symbol)=? OR UPPER(contract)=?)");
+						eqWhere.push("(UPPER(t.symbol)=? OR UPPER(t.symbol)=? OR UPPER(t.contract)=?)");
 						eqArgs.push(symbol.toUpperCase(), `${normBase}USDT`, `${normBase}_USDT`);
 					}
 					if (start) {
-						eqWhere.push("julianday(timestamp) >= julianday(?)");
+						eqWhere.push("julianday(t.timestamp) >= julianday(?)");
 						eqArgs.push(start);
 					}
 					if (end) {
-						eqWhere.push("julianday(timestamp) <= julianday(?)");
+						eqWhere.push("julianday(t.timestamp) <= julianday(?)");
 						eqArgs.push(end);
 					}
 					const eqWhereSql = `WHERE ${eqWhere.join(" AND ")}`;
 					const [eqRes, eqCountRes] = await Promise.all([
 						dbClient.execute({
-							sql: `SELECT * FROM tokenized_stock_contract_trades ${eqWhereSql} ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?`,
+							sql: `SELECT t.*, p.entry_price AS position_entry_price, p.metadata_json AS position_metadata_json
+							      FROM tokenized_stock_contract_trades t
+							      LEFT JOIN tokenized_stock_contract_positions p ON p.position_id = t.position_id
+							      ${eqWhereSql}
+							      ORDER BY julianday(t.timestamp) DESC, t.id DESC LIMIT ?`,
 							args: [...eqArgs, fetchLimit],
 						}),
 						dbClient.execute({
-							sql: `SELECT COUNT(*) AS total FROM tokenized_stock_contract_trades ${eqWhereSql}`,
+							sql: `SELECT COUNT(*) AS total FROM tokenized_stock_contract_trades t ${eqWhereSql}`,
 							args: eqArgs,
 						}),
 					]);
 					equityTotal = Number((eqCountRes.rows[0] as any)?.total || 0);
 					equityTrades = (eqRes.rows || []).map((row: any) => {
 						let meta: Record<string, any> = {};
+						let posMeta: Record<string, any> = {};
 						try {
 							if (typeof row.metadata_json === "string" && row.metadata_json) meta = JSON.parse(row.metadata_json);
+						} catch {}
+						try {
+							if (typeof row.position_metadata_json === "string" && row.position_metadata_json) {
+								posMeta = JSON.parse(row.position_metadata_json);
+							}
 						} catch {}
 						const feeFromFills = Array.isArray(meta.fills)
 							? meta.fills.reduce((s: number, f: any) => s + Math.abs(Number(f?.fee || 0)), 0)
 							: Number(meta.fee || 0);
-						const pnlVal =
+						const safeFee = Number.isFinite(feeFromFills) ? feeFromFills : 0;
+						const closePrice = Number.parseFloat(row.price || "0");
+						const qty = Number.parseFloat(row.quantity || "0");
+						const isClose = String(row.type || "").toLowerCase() === "close";
+						let pnlVal: number | null =
 							meta.realizedPnl != null && Number.isFinite(Number(meta.realizedPnl))
 								? Number(meta.realizedPnl)
 								: null;
+						if (pnlVal === null && isClose) {
+							const fills = Array.isArray(meta.fills) ? meta.fills : [];
+							const fillsWithRealized = fills.filter(
+								(f: any) => f?.realizedPnl != null && Number.isFinite(Number(f.realizedPnl)) && Number(f.realizedPnl) !== 0,
+							);
+							if (fillsWithRealized.length > 0) {
+								const gross = fills.reduce((s: number, f: any) => s + Number(f?.realizedPnl || 0), 0);
+								pnlVal = Number((gross - safeFee).toFixed(4));
+							} else {
+								const entryPrice = Number(meta.entryPrice || row.position_entry_price || 0);
+								const mult = Math.max(0, Number(posMeta.quantoMultiplier || meta.quantoMultiplier || 1)) || 1;
+								const dir = String(row.side || "").toLowerCase() === "short" ? -1 : 1;
+								if (entryPrice > 0 && closePrice > 0 && qty > 0) {
+									pnlVal = Number((((closePrice - entryPrice) * qty * mult * dir) - safeFee).toFixed(4));
+								}
+							}
+						}
 						return {
 							id: `eq_${row.id}`,
 							orderId: row.order_id || null,
@@ -6388,11 +6419,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 							symbol: String(row.symbol || "").replace(/USDT$/i, ""),
 							side: row.side,
 							type: row.type,
-							price: Number.parseFloat(row.price || "0"),
-							quantity: Number.parseFloat(row.quantity || "0"),
+							price: closePrice,
+							quantity: qty,
 							leverage: Number.parseFloat(row.leverage || "1"),
 							pnl: pnlVal,
-							fee: Number.isFinite(feeFromFills) ? feeFromFills : 0,
+							fee: safeFee,
 							timestamp: row.timestamp,
 							status: "filled",
 							timeHorizon: "us_equity",
