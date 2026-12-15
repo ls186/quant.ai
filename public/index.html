@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261215-equity3">
+<html lang="zh-CN" data-asset-version="20261215-mid4h1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -1189,9 +1189,10 @@
  <details class="quant-config-section" id="midterm-4h-config-panel" open>
   <summary><span>4H 中长线趋势引擎参数（EMA20 被动 GTX · 0 AI 成本）</span><span id="midterm-4h-cfg-state" class="quant-badge">读取中</span></summary>
   <div class="quant-fields">
-    <p class="quant-muted">每根 4H K 线收盘独立评估 EMA20/50/100/200 顺大周期排列 + ADX≥22 + ER≥0.25 + BTC 4H 同向，直接挂 12h Post-Only(GTX) 限价单（2.5×ATR 硬止损 / 3.0R 止盈，与 15m 短线量化共享全局最大持仓与账户熔断）。</p>
+    <p class="quant-muted">每根 4H K 线收盘独立评估 EMA20/50/100/200 顺大周期排列 + ADX≥22 + ER≥0.25 + BTC 4H 同向，直接挂 12h Post-Only(GTX) 限价单（2.5×ATR 硬止损 / +2.0R 平半保本 / 4.0R 止盈 / 168h 到期，支持 BTC+本币共振反转中途离场，与 15m 短线量化共享全局最大持仓与账户熔断）。</p>
     <div class="cfg-grid">
       <label class="cfg-item"><span class="stat-label">4H 趋势引擎开关</span><select class="cyber-input" id="midterm-4h-cfg-enabled"><option value="true">开启运行</option><option value="false">关闭停用</option></select></label>
+      <label class="cfg-item"><span class="stat-label">4H 共振反转中途离场</span><select class="cyber-input" id="midterm-4h-cfg-reversal-exit"><option value="true">开启（BTC+本币双确认）</option><option value="false">关闭（仅 TP/SL/168h）</option></select></label>
       <label class="cfg-item"><span class="stat-label">监控币种池（逗号分隔，BTC 仅作宏观滤网）</span><input class="cyber-input" id="midterm-4h-cfg-symbols" type="text" maxlength="120" value="ETH,SOL,BNB,XRP,DOGE,ADA,ZEC" autocomplete="off" spellcheck="false" /></label>
       <label class="cfg-item"><span class="stat-label">单笔止损风险占比（%，0.2–1.5）</span><input class="cyber-input" id="midterm-4h-cfg-risk" type="number" min="0.2" max="1.5" step="0.1" value="1.0" /></label>
       <label class="cfg-item"><span class="stat-label">最大并发持仓/挂单数（1–5）</span><input class="cyber-input" id="midterm-4h-cfg-max" type="number" min="1" max="5" step="1" value="3" /></label>
@@ -4723,7 +4724,7 @@
         </div>
     </dialog>
     <script src="/locales/en-US.js?v=20261215-ops2"></script>
-    <script src="/locales/modules-en-US.js?v=20261215-equity10"></script>
+    <script src="/locales/modules-en-US.js?v=20261215-mid4h1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5134,7 +5135,7 @@
     <script src="/js/ai-efficiency-report.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
-    <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>
+    <script src="/js/midterm-4h-panel.js?v=20261215-mid4h1"></script>
     <script src="/js/quant-lab-backtest.js?v=20261213-modules"></script>
     <script src="/js/us-equity-backtest.js?v=20261215-equity14"></script>
     <script src="/js/scanner-lab.js?v=20261215-equity10"></script>

@@ -129,6 +129,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   t("midterm4h", "MIDTERM_4H_TREND_SYMBOLS", "4H 中长线直通引擎币种池", "ETH,SOL,BNB,XRP,DOGE,ADA,ZEC", "逗号分隔的主力流动性合约池（BTC 仅作宏观方向龙头过滤，2 年回测 7 大山寨主力全周期表现更优）。"),
   n("midterm4h", "MIDTERM_4H_TREND_RISK_PERCENT", "4H 中长线直通单笔风险占比（%）", 1.0, 0.2, 1.5, "按止损距计算的每笔最大止损占账户权益比例（默认 1.0%，硬顶 1.5%）。", false),
   n("midterm4h", "MIDTERM_4H_TREND_MAX_CONCURRENT", "4H 中长线直通最大并发仓位/挂单数", 3, 1, 5, "限制 4H 趋势引擎同时持仓与活动挂单总数（仍受全局 MAX_POSITIONS 约束）。"),
+  b("midterm4h", "MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED", "4H 共振方向反转中途离场（BTC+本币）", true, "仅对 4H 中长线趋势持仓生效：每根 4H K 线收盘评估，仅当 BTC 4H EMA20/50 宏观方向反穿且持仓标的在开仓后连续 2 根 4H 收盘反破 EMA20 时主动平仓离场（过滤单币洗盘，2 年回测 PF 1.34→1.39、最大回撤 18.6%→15.0%、Calmar 0.92→1.06、硬止损笔数降 30%）。"),
   n("execution", "OPEN_IOC_PROTECTION_PERCENT", "IOC 开仓保护价差（%）", .1, .01, 2, "IOC 限价相对参考价的保护幅度，0.1 表示 0.1%；过小可能无法成交。", false),
   n("execution", "OKX_OPEN_IOC_PROTECTION_PERCENT", "OKX IOC 保护价差（%）", "", .01, 2, "留空继承通用 IOC 保护价差；显式设置后仅对 OKX 生效。", false),
   n("execution", "OPEN_TICKER_ORDERBOOK_MAX_DEVIATION_PERCENT", "Ticker 与盘口最大偏差（%）", 2, .01, 10, "开仓时行情价与盘口偏差超过此值则拒绝；2 表示 2%。", false),

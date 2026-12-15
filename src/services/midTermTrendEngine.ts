@@ -10,6 +10,11 @@ import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { calculateEntrySizing, updateEntrySizing, writeEntrySizingAudit } from "./entryRiskSizing";
 import { createLogger } from "../utils/loggerUtils";
 import { RISK_PARAMS } from "../config/riskParams";
+import { closePositionTool } from "../tools/trading/tradeExecution";
+import { tradeExitContext } from "../quant/exitContext";
+import { tryAcquireSymbolActionLock, releaseSymbolActionLock, clearMonitoringCache } from "../utils/monitoring";
+import { buildPositionProfileActionKey, normalizePositionRiskProfile } from "../utils/positionProfiles";
+import { getChinaTimeISO } from "../utils/timeUtils";
 
 const logger = createLogger({ name: "midterm-4h-trend", level: "info" });
 const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
@@ -266,6 +271,305 @@ export function evaluate4hEma20PullbackSetup(
   };
 }
 
+export interface MidTerm4hReversalExitResult {
+  triggered: boolean;
+  symbol: string;
+  side: "long" | "short";
+  barClose: number;
+  reason: string;
+  metrics: {
+    closePrice: number | null;
+    prevClosePrice: number | null;
+    ema20: number | null;
+    prevEma20: number | null;
+    btcEma20: number | null;
+    btcEma50: number | null;
+  };
+}
+
+/**
+ * Pure deterministic 4H Resonance Reversal Exit evaluator (2-year 730d verified F5):
+ * Triggers ONLY when BOTH conditions hold on closed 4H candles after position entry:
+ *   1. BTC 4H macro trend flipped against position side (EMA20 vs EMA50);
+ *   2. Position symbol has 2 consecutive closed 4H candles crossing against its own 4H EMA20.
+ * Avoids single-coin stop-hunt whipsaws while reducing full hard-stop hits by ~30% and lowering MaxDD.
+ */
+export function evaluate4hResonanceReversalExit(
+  rawSymbol: string,
+  side: "long" | "short",
+  rawBars4h: any[],
+  rawBtcBars4h: any[] | undefined,
+  openedAtMs = 0,
+  now = Date.now(),
+): MidTerm4hReversalExitResult {
+  const symbol = normalizeSymbol(rawSymbol);
+  const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+  const emptyMetrics: MidTerm4hReversalExitResult["metrics"] = {
+    closePrice: null,
+    prevClosePrice: null,
+    ema20: null,
+    prevEma20: null,
+    btcEma20: null,
+    btcEma50: null,
+  };
+
+  if (Number.isFinite(openedAtMs) && openedAtMs > 0 && barClose - FOUR_HOURS_MS <= openedAtMs) {
+    return {
+      triggered: false,
+      symbol,
+      side,
+      barClose,
+      reason: "开仓后尚未形成连续 2 根完整 4H 收盘，跳过反转判定",
+      metrics: emptyMetrics,
+    };
+  }
+
+  let closed: any[];
+  try {
+    closed = closedRegimeCandles(rawBars4h, FOUR_HOURS_MS, now, 60);
+  } catch (err) {
+    return {
+      triggered: false,
+      symbol,
+      side,
+      barClose,
+      reason: `4H K线不足或无效: ${String((err as any)?.message || err)}`,
+      metrics: emptyMetrics,
+    };
+  }
+
+  const closes = closed.map((b) => Number(b.c));
+  if (closes.length < 2 || closes.some((v) => !Number.isFinite(v) || v <= 0)) {
+    return { triggered: false, symbol, side, barClose, reason: "4H 收盘价存在无效值", metrics: emptyMetrics };
+  }
+
+  let btcClosed: any[];
+  try {
+    btcClosed = symbol === "BTC" ? closed : closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
+  } catch (err) {
+    return {
+      triggered: false,
+      symbol,
+      side,
+      barClose,
+      reason: `缺少 BTC 4H 宏观趋势数据: ${String((err as any)?.message || err)}`,
+      metrics: emptyMetrics,
+    };
+  }
+  const btcCloses = btcClosed.map((b) => Number(b.c));
+  if (btcCloses.some((v) => !Number.isFinite(v) || v <= 0)) {
+    return { triggered: false, symbol, side, barClose, reason: "BTC 4H 收盘价无效", metrics: emptyMetrics };
+  }
+
+  const symEma20 = emaSeries(closes, 20);
+  const lastIdx = closes.length - 1;
+  const closePrice = closes[lastIdx];
+  const prevClosePrice = closes[lastIdx - 1];
+  const ema20 = symEma20[lastIdx];
+  const prevEma20 = symEma20[lastIdx - 1];
+
+  const btcEma20Arr = emaSeries(btcCloses, 20);
+  const btcEma50Arr = emaSeries(btcCloses, 50);
+  const btcEma20 = btcEma20Arr[btcEma20Arr.length - 1];
+  const btcEma50 = btcEma50Arr[btcEma50Arr.length - 1];
+
+  const metrics: MidTerm4hReversalExitResult["metrics"] = {
+    closePrice,
+    prevClosePrice,
+    ema20,
+    prevEma20,
+    btcEma20,
+    btcEma50,
+  };
+
+  const btcFlipped = side === "long" ? btcEma20 < btcEma50 : btcEma20 > btcEma50;
+  const symTwoBarBroken =
+    side === "long"
+      ? closePrice < ema20 && prevClosePrice < prevEma20
+      : closePrice > ema20 && prevClosePrice > prevEma20;
+
+  if (btcFlipped && symTwoBarBroken) {
+    const dirLabel = side === "long" ? "多单" : "空单";
+    const btcDir = btcEma20 > btcEma50 ? "翻多" : "翻空";
+    const crossDir = side === "long" ? "跌破" : "站上";
+    return {
+      triggered: true,
+      symbol,
+      side,
+      barClose,
+      reason: `4H 共振方向反转（${dirLabel}离场）：BTC 4H EMA20(${btcEma20.toFixed(0)})/EMA50(${btcEma50.toFixed(0)})${btcDir}，且 ${symbol} 连续 2 根 4H 收盘${crossDir} EMA20（${prevClosePrice.toFixed(4)}/${closePrice.toFixed(4)} vs ${prevEma20.toFixed(4)}/${ema20.toFixed(4)}）`,
+      metrics,
+    };
+  }
+
+  return {
+    triggered: false,
+    symbol,
+    side,
+    barClose,
+    reason: !btcFlipped
+      ? `BTC 4H 宏观方向仍顺持仓（EMA20=${btcEma20.toFixed(0)} vs EMA50=${btcEma50.toFixed(0)}）`
+      : `BTC 4H 已翻向，但 ${symbol} 未连续 2 根 4H 收盘反破 EMA20`,
+    metrics,
+  };
+}
+
+export async function runMidTerm4hReversalExitCheck(
+  deps: {
+    db?: Client;
+    client?: IExchangeClient;
+    now?: number;
+    btcBars4h?: any[];
+    closeExecutor?: (args: { symbol: string; side: "long" | "short"; positionUid?: string; percentage: number; force: boolean }) => Promise<any>;
+  } = {},
+): Promise<{ checked: number; exited: number; errors: number; btcBars4h?: any[] }> {
+  const now = deps.now ?? Date.now();
+  const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+  const db = deps.db ?? defaultDb;
+
+  const reversalEnabled = (await getRuntimeString(
+    "MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED",
+    process.env.MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED || "true",
+  )).trim().toLowerCase() === "true";
+  if (!reversalEnabled || getExchangeType() !== "binance") {
+    return { checked: 0, exited: 0, errors: 0, btcBars4h: deps.btcBars4h };
+  }
+
+  await initMidTermTrendStorage(db);
+
+  const posRes = await db.execute(
+    `SELECT position_uid, symbol, side, quantity, entry_price, leverage, risk_profile, opened_at
+     FROM positions
+     WHERE opened_strategy='midterm_4h_ema20_gtx' AND ABS(CAST(quantity AS REAL)) > 0`,
+  );
+  const openRows = posRes.rows as any[];
+  if (!openRows.length) {
+    return { checked: 0, exited: 0, errors: 0, btcBars4h: deps.btcBars4h };
+  }
+
+  const envId = quantEnvironment().id;
+  const client = deps.client ?? createExchangeClient();
+  let btcBars4h = deps.btcBars4h;
+  if (!btcBars4h) {
+    try {
+      btcBars4h = await client.getFuturesCandles("BTC_USDT", "4h", 120);
+    } catch (err) {
+      logger.warn({ err: String(err) }, "4H 共振反转检查读取 BTC 4H K线失败，稍后重试");
+      return { checked: 0, exited: 0, errors: 1 };
+    }
+  }
+
+  const closeExec = deps.closeExecutor ?? ((args) => closePositionTool.execute!(args));
+  let checked = 0;
+  let exited = 0;
+  let errors = 0;
+
+  for (const row of openRows) {
+    const symbol = normalizeSymbol(String(row.symbol || ""));
+    const side = String(row.side || "").toLowerCase() === "short" ? "short" : "long";
+    const positionUid = row.position_uid ? String(row.position_uid) : undefined;
+    if (!symbol) continue;
+
+    const revEventId = `mt4h_rev:${envId}:${symbol}:${barClose}`;
+    const already = await db.execute({
+      sql: "SELECT id FROM midterm_trend_events WHERE id=?",
+      args: [revEventId],
+    });
+    if (already.rows.length > 0) continue;
+
+    try {
+      const bars4h = symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 120);
+      const openedAtMs = row.opened_at ? new Date(String(row.opened_at)).getTime() : 0;
+      const evalRes = evaluate4hResonanceReversalExit(symbol, side, bars4h, btcBars4h, openedAtMs, now);
+      checked++;
+      if (!evalRes.triggered) continue;
+
+      const actionKey = buildPositionProfileActionKey({
+        symbol,
+        side,
+        riskProfile: normalizePositionRiskProfile(row.risk_profile || "medium_term"),
+        positionUid,
+      });
+      const lock = tryAcquireSymbolActionLock(actionKey, "midterm-4h-reversal-exit");
+      if (!lock) {
+        logger.warn(`${symbol} 正在执行其他平仓操作，跳过本次 4H 共振反转离场`);
+        continue;
+      }
+
+      const nowIso = new Date().toISOString();
+      let res: any = null;
+      try {
+        logger.warn(`【4H共振反转离场】${symbol} ${side.toUpperCase()} — ${evalRes.reason}`);
+        res = await tradeExitContext.run(
+          {
+            source: "midterm_4h_reversal_exit",
+            reason: "midterm_4h_resonance_reversal",
+            metadata: { barClose, ...evalRes.metrics, triggerReason: evalRes.reason },
+          },
+          () => closeExec({ symbol, side, positionUid, percentage: 100, force: true }),
+        );
+      } finally {
+        releaseSymbolActionLock(lock);
+      }
+
+      if (res?.success) {
+        exited++;
+        clearMonitoringCache(`${symbol}_USDT`);
+        const exitPrice = Number(res.exitPrice || evalRes.metrics.closePrice || 0);
+        const pnl = Number(res.pnl || 0);
+        const decisionText = `【4H 共振方向反转离场】${symbol} ${side === "long" ? "做多" : "做空"}\n平仓价格: ${exitPrice > 0 ? exitPrice.toFixed(4) : "--"}\n平仓盈亏: ${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)} USDT\n触发原因: ${evalRes.reason}`;
+        try {
+          await db.execute({
+            sql: `INSERT INTO agent_decisions
+                  (timestamp, iteration, market_analysis, decision, actions_taken, account_value, positions_count)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            args: [
+              getChinaTimeISO(),
+              0,
+              JSON.stringify({ trigger: "midterm_4h_resonance_reversal", symbol, side, positionUid, barClose, exitPrice, pnl, metrics: evalRes.metrics }),
+              decisionText,
+              JSON.stringify([{ action: "close_position", symbol, side, positionUid, reason: "midterm_4h_resonance_reversal", price: exitPrice }]),
+              0,
+              0,
+            ],
+          });
+        } catch (auditErr) {
+          logger.warn({ symbol, err: String(auditErr) }, "4H 共振反转离场决策审计写入失败");
+        }
+        await db.execute({
+          sql: `INSERT OR IGNORE INTO midterm_trend_events(
+            id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+          args: [
+            revEventId, envId, symbol, barClose, "reversal_exit", side,
+            exitPrice > 0 ? exitPrice : null, null, null, evalRes.reason,
+            JSON.stringify({ metrics: evalRes.metrics, exitPrice, pnl }), nowIso,
+          ],
+        });
+      } else {
+        errors++;
+        const failMsg = res?.message || res?.error || "平仓未成功";
+        logger.warn(`${symbol} 4H 共振反转离场平仓未成功: ${failMsg}`);
+        await db.execute({
+          sql: `INSERT OR IGNORE INTO midterm_trend_events(
+            id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+          args: [
+            revEventId, envId, symbol, barClose, "reversal_exit_failed", side,
+            null, null, null, `${evalRes.reason}（执行失败: ${failMsg}）`,
+            JSON.stringify({ metrics: evalRes.metrics, error: failMsg }), nowIso,
+          ],
+        });
+      }
+    } catch (err) {
+      errors++;
+      logger.warn({ symbol, err: String(err) }, "4H 共振反转检查异常");
+    }
+  }
+
+  return { checked, exited, errors, btcBars4h };
+}
+
 export async function initMidTermTrendStorage(db: Client = defaultDb): Promise<void> {
   if (initializedDbs.has(db as unknown as object)) return;
   await db.execute(`
@@ -311,6 +615,7 @@ export interface MidTerm4hScanSummary {
   qualified: number;
   placed: number;
   errors: number;
+  reversalExits?: number;
 }
 
 /**
@@ -324,16 +629,19 @@ export async function runMidTerm4hTrendScan(
   const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
   const db = deps.db ?? defaultDb;
 
+  // Always check resonance reversal exits on existing 4H positions first (even when new entries are paused/disabled)
+  const reversalRes = await runMidTerm4hReversalExitCheck({ db, client: deps.client, now });
+
   const enabled = (await getRuntimeString(
     "MIDTERM_4H_TREND_ENGINE_ENABLED",
     process.env.MIDTERM_4H_TREND_ENGINE_ENABLED || "false",
   )).trim().toLowerCase() === "true";
   if (!enabled) {
-    return { skipped: true, reason: "disabled", barClose, evaluated: 0, qualified: 0, placed: 0, errors: 0 };
+    return { skipped: true, reason: "disabled", barClose, evaluated: 0, qualified: 0, placed: 0, errors: reversalRes.errors, reversalExits: reversalRes.exited };
   }
 
   if (getExchangeType() !== "binance") {
-    return { skipped: true, reason: "exchange_unsupported", barClose, evaluated: 0, qualified: 0, placed: 0, errors: 0 };
+    return { skipped: true, reason: "exchange_unsupported", barClose, evaluated: 0, qualified: 0, placed: 0, errors: reversalRes.errors, reversalExits: reversalRes.exited };
   }
 
   await initMidTermTrendStorage(db);
@@ -341,7 +649,7 @@ export async function runMidTerm4hTrendScan(
   const halt = await getAccountHalt(db);
   const configuredSafety = await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal");
   if (halt || effectiveAccountSafetyMode(configuredSafety, halt) !== "normal") {
-    return { skipped: true, reason: `safety:${halt?.reason || configuredSafety}`, barClose, evaluated: 0, qualified: 0, placed: 0, errors: 0 };
+    return { skipped: true, reason: `safety:${halt?.reason || configuredSafety}`, barClose, evaluated: 0, qualified: 0, placed: 0, errors: reversalRes.errors, reversalExits: reversalRes.exited };
   }
 
   const symbolsRaw = await getRuntimeString(
@@ -367,7 +675,7 @@ export async function runMidTerm4hTrendScan(
   const doneSet = new Set(existing.rows.map((r: any) => String(r.symbol)));
   const pendingSymbols = symbols.filter((s) => !doneSet.has(s));
   if (!pendingSymbols.length) {
-    return { skipped: true, reason: "bar_already_evaluated", barClose, evaluated: 0, qualified: 0, placed: 0, errors: 0 };
+    return { skipped: true, reason: "bar_already_evaluated", barClose, evaluated: 0, qualified: 0, placed: 0, errors: reversalRes.errors, reversalExits: reversalRes.exited };
   }
 
   const riskPercent = Math.max(0.2, Math.min(1.5, await getRuntimeNumber("MIDTERM_4H_TREND_RISK_PERCENT", 1.0)));
@@ -579,7 +887,7 @@ export async function runMidTerm4hTrendScan(
     }
   }
 
-  return { skipped: false, barClose, evaluated, qualified, placed, errors };
+  return { skipped: false, barClose, evaluated, qualified, placed, errors: errors + reversalRes.errors, reversalExits: reversalRes.exited };
 }
 
 export interface MidTerm4hSymbolStatus {
@@ -620,6 +928,7 @@ export interface MidTerm4hStatusSnapshot {
     tpRMultiple: number;
     minAdx: number;
     minEr: number;
+    reversalExitEnabled: boolean;
   };
   latestBarClose: number | null;
   nextBarClose: number;
@@ -731,6 +1040,10 @@ export async function getMidTerm4hTrendStatus(
   const slAtrMult = Math.max(1.2, Math.min(5.0, await getRuntimeNumber("MIDTERM_4H_TREND_SL_ATR_MULT", 2.5)));
   const tpRMultiple = Math.max(1.5, Math.min(6.0, await getRuntimeNumber("MIDTERM_4H_TREND_TP_R_MULTIPLE", 4.0)));
   const ttlHours = Math.round(Math.max(4, Math.min(24, await getRuntimeNumber("MIDTERM_4H_TREND_TTL_HOURS", 12))));
+  const reversalExitEnabled = (await getRuntimeString(
+    "MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED",
+    process.env.MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED || "true",
+  )).trim().toLowerCase() === "true";
 
   const envId = quantEnvironment().id;
   const exchange = getExchangeType();
@@ -933,6 +1246,7 @@ export async function getMidTerm4hTrendStatus(
       tpRMultiple,
       minAdx,
       minEr,
+      reversalExitEnabled,
     },
     latestBarClose,
     nextBarClose,

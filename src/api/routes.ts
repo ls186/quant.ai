@@ -11889,12 +11889,18 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 5) {
         return c.json({ success: false, message: "最大并发持仓/挂单数须在 1 ~ 5 之间" }, 400);
       }
-      await syncRuntimeBackedAdvancedSettings(dbClient, {
+      const patchSettings: Record<string, string> = {
         MIDTERM_4H_TREND_ENGINE_ENABLED: enabled ? "true" : "false",
         MIDTERM_4H_TREND_SYMBOLS: cleanSyms.join(","),
         MIDTERM_4H_TREND_RISK_PERCENT: String(Number(riskPercent.toFixed(2))),
         MIDTERM_4H_TREND_MAX_CONCURRENT: String(maxConcurrent),
-      });
+      };
+      if (body?.reversalExitEnabled !== undefined) {
+        const reversalExitEnabled =
+          body.reversalExitEnabled === true || String(body.reversalExitEnabled).trim().toLowerCase() === "true";
+        patchSettings.MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED = reversalExitEnabled ? "true" : "false";
+      }
+      await syncRuntimeBackedAdvancedSettings(dbClient, patchSettings);
       const { getMidTerm4hTrendStatus } = await import("../services/midTermTrendEngine");
       return c.json({ success: true, message: "4H 中长线引擎配置已保存，下一轮 4H 收盘生效", ...(await getMidTerm4hTrendStatus(dbClient)) });
     } catch (error: any) {

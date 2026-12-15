@@ -16,6 +16,8 @@
         pending: { label: '待扫描', tone: '' },
         skipped_open_position: { label: '已有持仓', tone: 'wait' },
         skipped_capacity: { label: '并发已满', tone: 'wait' },
+        reversal_exit: { label: '共振反转离场', tone: 'wait' },
+        reversal_exit_failed: { label: '反转离场失败', tone: 'error' },
     };
 
     function statusMeta(raw) {
@@ -88,6 +90,7 @@
             cfgState.dataset.tone = data.enabled ? 'ok' : '';
         }
         if (el('cfg-enabled')) el('cfg-enabled').value = data.enabled ? 'true' : 'false';
+        if (el('cfg-reversal-exit')) el('cfg-reversal-exit').value = data.config?.reversalExitEnabled === false ? 'false' : 'true';
         if (el('cfg-symbols') && Array.isArray(data.config?.symbols)) el('cfg-symbols').value = data.config.symbols.join(',');
         if (el('cfg-risk') && data.config?.riskPercent !== undefined) el('cfg-risk').value = String(data.config.riskPercent);
         if (el('cfg-max') && data.config?.maxConcurrent !== undefined) el('cfg-max').value = String(data.config.maxConcurrent);
@@ -109,7 +112,11 @@
                 metricCard('BTC 4H 宏观滤网', btcBiasText, btcSub, btc.bias === 'long' ? 'ok' : btc.bias === 'short' ? 'wait' : ''),
                 metricCard('4H 持仓 / 挂单', `${posCount} 持仓 · ${ordCount} 挂单`, `并发上限 ${maxConcurrent} · 单笔风险 ${riskPct}% · 1–3x`),
                 metricCard('最近 4H 收盘扫描', fmtTime(data.latestBarClose), `下次 4H 收盘 ${fmtTime(data.nextBarClose)}`),
-                metricCard('挂单规则参数', '4H EMA20 GTX', `ADX≥${cfg.minAdx ?? 22} · ER≥${cfg.minEr ?? 0.25} · SL ${cfg.slAtrMult ?? 2.5}ATR · TP1 2R平半保本 / TP2 ${cfg.tpRMultiple ?? 4}R · ${cfg.ttlHours ?? 12}h`),
+                metricCard(
+                    '挂单规则参数',
+                    '4H EMA20 GTX',
+                    `ADX≥${cfg.minAdx ?? 22} · ER≥${cfg.minEr ?? 0.25} · SL ${cfg.slAtrMult ?? 2.5}ATR · TP1 2R平半保本 / TP2 ${cfg.tpRMultiple ?? 4}R · ${cfg.ttlHours ?? 12}h · ${cfg.reversalExitEnabled === false ? '共振反转关' : '共振反转开'}`,
+                ),
             );
         }
 
@@ -242,6 +249,7 @@
         }
         const payload = {
             enabled: el('cfg-enabled')?.value === 'true',
+            reversalExitEnabled: el('cfg-reversal-exit')?.value === 'true',
             symbols: el('cfg-symbols')?.value || '',
             riskPercent: Number(el('cfg-risk')?.value),
             maxConcurrent: Number(el('cfg-max')?.value),
