@@ -9,6 +9,7 @@ export type UsEquityQuantStrategyId =
 	| "midterm_4h_trend"
 	| "orb_30m_regular";
 export type UsEquityWeekendGuardMode = "allow" | "block_new" | "close_before_weekend";
+export type UsEquityPreMarketGateMode = "off" | "balanced" | "strict";
 
 export const US_EQUITY_QUANT_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
 	"trend_pullback",
@@ -87,6 +88,8 @@ export interface TokenizedStockContractSettings {
 	restingMaxConcurrent: number;
 	restingMaxTtlMinutes: number;
 	restingMaxDistancePct: number;
+	preMarketGateMode: UsEquityPreMarketGateMode;
+	preMarketAiAdvisorEnabled: boolean;
 }
 
 export interface TokenizedStockContractConfigPayload {
@@ -113,6 +116,8 @@ export interface TokenizedStockContractConfigPayload {
 	restingMaxConcurrent?: number;
 	restingMaxTtlMinutes?: number;
 	restingMaxDistancePct?: number;
+	preMarketGateMode?: UsEquityPreMarketGateMode;
+	preMarketAiAdvisorEnabled?: boolean;
 }
 
 export const TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE = "确认启用美股永续正式盘实盘执行";
@@ -145,6 +150,8 @@ export const TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS = [
 	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
 	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
 	"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT",
+	"TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE",
+	"TOKENIZED_STOCK_CONTRACT_PREMARKET_AI_ADVISOR",
 ] as const;
 
 const DEFAULT_MAX_LEVERAGE = 2;
@@ -163,6 +170,8 @@ const DEFAULT_RESTING_LIMIT_ENABLED = true;
 const DEFAULT_RESTING_MAX_CONCURRENT = 2;
 const DEFAULT_RESTING_MAX_TTL_MINUTES = 120;
 const DEFAULT_RESTING_MAX_DISTANCE_PCT = 3.0;
+const DEFAULT_PREMARKET_GATE_MODE: UsEquityPreMarketGateMode = "balanced";
+const DEFAULT_PREMARKET_AI_ADVISOR_ENABLED = true;
 const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
 	// Binance US Equity USDT Perpetuals (TRADIFI_PERPETUAL / EQUITY)
 	"NVDA",
@@ -233,6 +242,16 @@ function parseWeekendGuardMode(value: unknown): UsEquityWeekendGuardMode {
 	if (text === "allow") return "allow";
 	if (text === "close_before_weekend") return "close_before_weekend";
 	return DEFAULT_WEEKEND_GUARD;
+}
+
+export function parsePreMarketGateMode(value: unknown): UsEquityPreMarketGateMode {
+	const text = String(value ?? "")
+		.trim()
+		.toLowerCase();
+	if (text === "off" || text === "false" || text === "none" || text === "disabled") return "off";
+	if (text === "strict" || text === "defensive" || text === "conservative") return "strict";
+	if (text === "balanced" || text === "true" || text === "on" || text === "enabled") return "balanced";
+	return DEFAULT_PREMARKET_GATE_MODE;
 }
 
 export function parseEnabledQuantStrategies(value: unknown): UsEquityQuantStrategyId[] {
@@ -350,6 +369,8 @@ export function normalizeTokenizedStockContractConfigPayload(
 		restingMaxConcurrent: Math.max(1, Math.min(5, Math.round(finiteNumber(input.restingMaxConcurrent, DEFAULT_RESTING_MAX_CONCURRENT)))),
 		restingMaxTtlMinutes: Math.max(10, Math.min(720, Math.round(finiteNumber(input.restingMaxTtlMinutes, DEFAULT_RESTING_MAX_TTL_MINUTES)))),
 		restingMaxDistancePct: Math.max(0.3, Math.min(5.0, finiteNumber(input.restingMaxDistancePct, DEFAULT_RESTING_MAX_DISTANCE_PCT))),
+		preMarketGateMode: parsePreMarketGateMode(input.preMarketGateMode),
+		preMarketAiAdvisorEnabled: parseBoolean(input.preMarketAiAdvisorEnabled, DEFAULT_PREMARKET_AI_ADVISOR_ENABLED),
 	};
 }
 
@@ -380,6 +401,8 @@ export function settingsToTokenizedStockContractConfigPayload(
 		restingMaxConcurrent: settings.restingMaxConcurrent,
 		restingMaxTtlMinutes: settings.restingMaxTtlMinutes,
 		restingMaxDistancePct: settings.restingMaxDistancePct,
+		preMarketGateMode: settings.preMarketGateMode,
+		preMarketAiAdvisorEnabled: settings.preMarketAiAdvisorEnabled,
 	};
 }
 
@@ -596,6 +619,19 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT || String(DEFAULT_RESTING_MAX_DISTANCE_PCT)) || DEFAULT_RESTING_MAX_DISTANCE_PCT,
 				),
 			),
+		),
+		preMarketGateMode: parsePreMarketGateMode(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE",
+				process.env.TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE || DEFAULT_PREMARKET_GATE_MODE,
+			),
+		),
+		preMarketAiAdvisorEnabled: parseBoolean(
+			await getRuntimeString(
+				"TOKENIZED_STOCK_CONTRACT_PREMARKET_AI_ADVISOR",
+				process.env.TOKENIZED_STOCK_CONTRACT_PREMARKET_AI_ADVISOR || String(DEFAULT_PREMARKET_AI_ADVISOR_ENABLED),
+			),
+			DEFAULT_PREMARKET_AI_ADVISOR_ENABLED,
 		),
 	};
 }

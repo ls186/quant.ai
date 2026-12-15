@@ -7,8 +7,8 @@
 
     const PRESETS = [
         {
-            name: '美股常规盘 ORB 30m（115d 长周期）',
-            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的美股常规盘 ORB 30m 开盘区间突破（日内 15:45 ET 自动平仓，4折跨横盘+趋势检验）',
+            name: 'ORB 30m + 盘前环境闸门（115d 均衡推荐）',
+            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的美股常规盘 ORB 30m 开盘区间突破，开启均衡盘前环境闸门（5日结构对齐+低波减半）',
             params: {
                 symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
                 enabledStrategies: ['orb_30m_regular'],
@@ -16,22 +16,39 @@
                 stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
                 maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
                 executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', allowOvernightEntries: false,
-                label: 'ORB 30m 常规盘（115d 长周期）',
+                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'balanced',
+                allowOvernightEntries: false,
+                label: 'ORB 30m + 盘前闸门均衡（115d）',
             },
         },
         {
-            name: 'ORB 30m 精选池（剔除 TSLA · 115d）',
-            prompt: '回测过去115天 MSTR,COIN,NVDA,QQQ,MSFT 的美股常规盘 ORB 30m 开盘突破，单笔风险 1.5%，4折检验',
+            name: 'ORB 30m + 严格盘前闸门（115d 低回撤）',
+            prompt: '回测过去115天核心6股的 ORB 30m，开启严格盘前环境闸门（5日结构+低波死水日暂停）检验回撤与胜率',
             params: {
-                symbols: ['MSTRUSDT', 'COINUSDT', 'NVDAUSDT', 'QQQUSDT', 'MSFTUSDT'],
+                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
                 enabledStrategies: ['orb_30m_regular'],
-                days: 115, budgetUsdt: 300, riskPercent: 1.5, maxLeverage: 2,
+                days: 115, budgetUsdt: 300, riskPercent: 2.0, maxLeverage: 2,
                 stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
                 maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
                 executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', allowOvernightEntries: false,
-                label: 'ORB 30m 精选5股（115d）',
+                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'strict',
+                allowOvernightEntries: false,
+                label: 'ORB 30m + 盘前闸门严格（115d）',
+            },
+        },
+        {
+            name: '美股常规盘 ORB 30m 无闸门基准（115d）',
+            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的纯 ORB 30m 开盘区间突破（关闭盘前闸门做对照基准）',
+            params: {
+                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
+                enabledStrategies: ['orb_30m_regular'],
+                days: 115, budgetUsdt: 300, riskPercent: 2.0, maxLeverage: 2,
+                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
+                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
+                executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
+                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'off',
+                allowOvernightEntries: false,
+                label: 'ORB 30m 无闸门基准（115d）',
             },
         },
         {
@@ -44,22 +61,9 @@
                 stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
                 maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
                 executionStyle: 'market', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'allow', allowOvernightEntries: false,
+                postSlCooldownMinutes: 0, weekendGuardMode: 'allow', preMarketGateMode: 'off',
+                allowOvernightEntries: false,
                 label: '4H 波段趋势（115d 长周期）',
-            },
-        },
-        {
-            name: '4H 波段 + GTX 挂单（45d）',
-            prompt: '回测过去45天核心美股的 4H 波段趋势，改用 Post-Only GTX 被动挂单（TTL 90分钟）对比市价成本与盈亏比',
-            params: {
-                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
-                enabledStrategies: ['midterm_4h_trend'],
-                days: 45, budgetUsdt: 300, riskPercent: 1.5, maxLeverage: 2,
-                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 72,
-                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 3,
-                executionStyle: 'gtx', gtxTtlMinutes: 90, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'allow', allowOvernightEntries: false,
-                label: '4H 波段 + GTX 挂单（45d）',
             },
         },
     ];
@@ -154,7 +158,12 @@
         if (!p) return '';
         const strats = (p.enabledStrategies || []).map((s) => t(STRAT_LABELS[s] || s)).join('+');
         const exec = p.executionStyle === 'gtx' ? 'GTX' : t('市价');
-        return `${p.days}d/${(p.symbols || []).length}${t('标的')} · ${p.budgetUsdt}U · ${p.riskPercent}% · ${strats} · ${exec}`;
+        const gate = p.preMarketGateMode === 'strict'
+            ? ` · ${t('盘前严格')}`
+            : p.preMarketGateMode === 'balanced'
+                ? ` · ${t('盘前均衡')}`
+                : '';
+        return `${p.days}d/${(p.symbols || []).length}${t('标的')} · ${p.budgetUsdt}U · ${p.riskPercent}% · ${strats} · ${exec}${gate}`;
     }
 
     function setStatus(text, tone = '') {
@@ -315,6 +324,14 @@
                             <option value="allow">${t('不限制')}</option>
                             <option value="block_new">${t('周五尾盘禁开新仓')}</option>
                             <option value="close_before_weekend">${t('周五尾盘自动平仓')}</option>
+                        </select>
+                    </div>
+                    <div class="ql-field">
+                        <label for="eql-premarket-gate">${t('盘前环境闸门（5日结构+低波）')}</label>
+                        <select id="eql-premarket-gate" class="cyber-input">
+                            <option value="balanced" selected>${t('均衡（5日方向 + 低波 0.5x）')}</option>
+                            <option value="strict">${t('严格（5日方向 + 死水日暂停）')}</option>
+                            <option value="off">${t('关闭（原始策略）')}</option>
                         </select>
                     </div>
                     <div class="ql-field">
@@ -535,6 +552,7 @@
             takeProfitRMultiple: Number(el('eql-tpR')?.value || 2.2),
             breakevenRMultiple: Number(el('eql-beR')?.value || 1.2),
             weekendGuardMode: el('eql-weekend')?.value || 'allow',
+            preMarketGateMode: el('eql-premarket-gate')?.value || 'balanced',
             maxConcurrentPositions: Number(el('eql-concurrent')?.value || 3),
             maxSectorPositions: Number(el('eql-sectorCap')?.value || 2),
             folds: Number(el('eql-folds')?.value || 3),
@@ -564,6 +582,7 @@
             'eql-tpR': p.takeProfitRMultiple,
             'eql-beR': p.breakevenRMultiple,
             'eql-weekend': p.weekendGuardMode || 'allow',
+            'eql-premarket-gate': p.preMarketGateMode || 'off',
             'eql-concurrent': p.maxConcurrentPositions,
             'eql-sectorCap': p.maxSectorPositions,
             'eql-folds': p.folds,

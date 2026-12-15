@@ -460,7 +460,143 @@ try {
 	const perf = await planner.getUsEquityPerformanceSummary();
 	assert.ok(perf.totalCycles >= 1);
 
-	console.log("US Equity Quant Engine, Risk Guards & Historical Backtest suite PASSED");
+	// 7. Route A Pre-Market Regime & AI Gate unit tests (A1 + A6 + A5/A5b + bounded AI tightening)
+	const pmGate = await import("../../src/services/usEquityPreMarketGate");
+	const qBearLowVol = pmGate.evaluateUsEquityPreMarketQuantGate({
+		dayKey: "2026-12-15",
+		mode: "balanced",
+		spyFeature: { close: 580, ema120: 595, ret5d: -0.02, atrPct20h: 0.0019 },
+		qqqFeature: { close: 490, ema120: 505, ret5d: -0.025, atrPct20h: 0.0024 },
+	});
+	assert.equal(qBearLowVol.macroBias, "short_only");
+	assert.equal(qBearLowVol.volRegime, "low_vol");
+	assert.equal(qBearLowVol.riskScale, 0.5);
+
+	const qDeadStrict = pmGate.evaluateUsEquityPreMarketQuantGate({
+		dayKey: "2026-12-15",
+		mode: "strict",
+		spyFeature: { close: 590, ema120: 590, ret5d: 0.001, atrPct20h: 0.0014 },
+		qqqFeature: { close: 500, ema120: 500, ret5d: 0.001, atrPct20h: 0.0016 },
+	});
+	assert.equal(qDeadStrict.volRegime, "dead_chop");
+	assert.equal(qDeadStrict.riskScale, 0);
+	assert.equal(qDeadStrict.macroBias, "paused");
+
+	// AI tightening rail: AI cannot override dead-chop pause or loosen quant riskScale
+	const mergedDead = pmGate.mergeUsEquityPreMarketGate({
+		mode: "strict",
+		aiEnabled: true,
+		quant: qDeadStrict,
+		ai: {
+			dayKey: "2026-12-15",
+			generatedAt: new Date().toISOString(),
+			source: "ai_llm",
+			model: "mock",
+			biasOverride: "both",
+			riskScale: 1,
+			blockedSymbols: [],
+			eventRiskLevel: "low",
+			eventSummary: "平静",
+			rationale: "attempt loosen",
+		},
+	});
+	assert.equal(mergedDead.effectiveRiskScale, 0, "AI must never loosen a quant dead-chop pause");
+	assert.equal(mergedDead.effectiveBias, "paused");
+
+	const mergedBalanced = pmGate.mergeUsEquityPreMarketGate({
+		mode: "balanced",
+		aiEnabled: true,
+		quant: qBearLowVol,
+		ai: {
+			dayKey: "2026-12-15",
+			generatedAt: new Date().toISOString(),
+			source: "ai_llm",
+			model: "mock",
+			biasOverride: "keep",
+			riskScale: 1,
+			blockedSymbols: ["TSLAUSDT"],
+			eventRiskLevel: "elevated",
+			eventSummary: "TSLA 财报日",
+			rationale: "屏蔽 TSLA 财报二元风险",
+		},
+	});
+	assert.equal(mergedBalanced.effectiveRiskScale, 0.5, "Effective risk must be min(quant, ai)");
+	const chkLong = pmGate.checkUsEquityPreMarketSymbolEntry({
+		gate: mergedBalanced,
+		symbol: "NVDAUSDT",
+		side: "long",
+		stockFeature: { close: 130, ema120: 128, ret5d: 0.01, atrPct20h: 0.004 },
+	});
+	assert.equal(chkLong.allowed, false);
+	assert.equal(chkLong.reasonCode, "premarket_macro_bias_blocked");
+
+	const chkEvent = pmGate.checkUsEquityPreMarketSymbolEntry({
+		gate: mergedBalanced,
+		symbol: "TSLAUSDT",
+		side: "short",
+		stockFeature: { close: 240, ema120: 250, ret5d: -0.03, atrPct20h: 0.005 },
+	});
+	assert.equal(chkEvent.allowed, false);
+	assert.equal(chkEvent.reasonCode, "premarket_event_symbol_blocked");
+
+	const chkStockHtf = pmGate.checkUsEquityPreMarketSymbolEntry({
+		gate: mergedBalanced,
+		symbol: "NVDAUSDT",
+		side: "short",
+		stockFeature: { close: 145, ema120: 135, ret5d: 0.035, atrPct20h: 0.004 },
+	});
+	assert.equal(chkStockHtf.allowed, false);
+	assert.equal(chkStockHtf.reasonCode, "premarket_stock_htf_blocked");
+
+	const chkAllowed = pmGate.checkUsEquityPreMarketSymbolEntry({
+		gate: mergedBalanced,
+		symbol: "NVDAUSDT",
+		side: "short",
+		stockFeature: { close: 125, ema120: 132, ret5d: -0.02, atrPct20h: 0.004 },
+	});
+	assert.equal(chkAllowed.allowed, true);
+	assert.equal(chkAllowed.riskScale, 0.5);
+
+	// 8. Portfolio AI equity_perp isolation regression test (assertBookUnchanged must ignore equity_perp holdings)
+	const { assertBookUnchanged } = await import("../../src/portfolio/reservation");
+	const mockSnapWithEquity: any = {
+		holdings: [
+			{
+				uid: "equity:tsc_r_msft_live_1",
+				symbol: "MSFT",
+				owner: "equity_perp",
+				side: "short",
+				fingerprint: "equity:tsc_r_msft_live_1:0.05",
+			},
+			{
+				uid: "SOL-short-medium_term-1",
+				symbol: "SOL",
+				owner: "quant",
+				side: "short",
+				fingerprint: "fp-sol",
+			},
+		],
+	};
+	const mockCryptoDb: any = {
+		execute: async () => ({
+			rows: [
+				{
+					position_uid: "SOL-short-medium_term-1",
+					symbol: "SOL_USDT",
+					side: "short",
+					quantity: 0.5,
+					source: "midterm_4h_trend",
+					opened_strategy: "midterm_4h_ema20_gtx",
+					intent_note: "",
+				},
+			],
+		}),
+	};
+	// Must NOT throw when focusSymbols is provided (crypto entry or wait/review while MSFT equity_perp is open)
+	await assertBookUnchanged(mockCryptoDb, mockSnapWithEquity, ["TRX"]);
+	await assertBookUnchanged(mockCryptoDb, mockSnapWithEquity, []);
+
+	console.log("US Equity Quant Engine, Risk Guards, Pre-Market Gate, Equity Isolation & Backtest suite PASSED");
 } finally {
 	clearRuntimeConfigOverrides([
 		"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",

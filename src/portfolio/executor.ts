@@ -68,15 +68,20 @@ async function currentEntry(
 	const otherOrderIds = new Set(s.orders.map((o) => o.id));
 	const nonSelfOrders = orders.filter((o) => o.id !== id);
 	const relevantNow = holdings.filter(
-		(h) => h.owner !== "quant" || h.symbol === q.symbol,
+		(h) => (h.owner !== "quant" && h.owner !== "equity_perp") || h.symbol === q.symbol,
 	);
 	const relevantBefore = s.holdings.filter(
-		(p) => p.owner !== "quant" || p.symbol === q.symbol,
+		(p) => (p.owner !== "quant" && p.owner !== "equity_perp") || p.symbol === q.symbol,
 	);
 	if (
 		blocks.length ||
 		!orders.some((o) => o.id === id && o.status === "reserved") ||
-		nonSelfOrders.some((o) => o.owner !== "quant" || !otherOrderIds.has(o.id) || o.symbol === q.symbol) ||
+		nonSelfOrders.some(
+			(o) =>
+				(o.owner !== "quant" && o.owner !== "equity_perp") ||
+				!otherOrderIds.has(o.id) ||
+				o.symbol === q.symbol,
+		) ||
 		relevantNow.length !== relevantBefore.length ||
 		relevantNow.some(
 			(h) =>

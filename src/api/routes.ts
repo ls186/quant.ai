@@ -141,6 +141,7 @@ import {
 } from "../services/tokenizedStockContractUniverse";
 import {
 	getUsEquityPerformanceSummary,
+	getUsEquityPreMarketGateStatus,
 	listTokenizedStockCycles,
 	listTokenizedStockCyclesPaged,
 } from "../services/tokenizedStockPortfolioPlanner";
@@ -2742,6 +2743,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				pageSize: Number((cycles as any)?.pageSize ?? 6),
 				totalPages: Number((cycles as any)?.totalPages ?? 1),
 			};
+			const preMarketGate =
+				cyclesList[0]?.snapshot?.preMarketGate ||
+				(await getUsEquityPreMarketGateStatus({ forceRefresh: false }).catch(() => null));
 			return c.json({
 				success: true,
 				settings,
@@ -2756,6 +2760,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				cyclesMeta,
 				performance,
 				benchmarks: cyclesList[0]?.snapshot?.benchmarks || null,
+				preMarketGate,
 				catalogCount: catalogResult.catalog?.items.length ?? 0,
 				presets: catalogResult.catalog?.presets || [],
 				liveExecutionAllowed: isTokenizedStockLiveExecutionAllowed(),
@@ -2793,6 +2798,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		if (!auth.ok) return auth.response;
 		const result = await runTokenizedStockContractDecisionOnce("dashboard_manual");
 		return c.json({ success: result.status !== "failed", result });
+	});
+
+	app.post("/api/tokenized-stock-contracts/premarket-gate/refresh", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const preMarketGate = await getUsEquityPreMarketGateStatus({ forceRefresh: true });
+			return c.json({ success: true, preMarketGate });
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
 	});
 
 	app.post("/api/tokenized-stock-contracts/backtest", async (c) => {
@@ -2836,6 +2852,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					? (body.enabledStrategies as any)
 					: undefined,
 				weekendGuardMode: body.weekendGuardMode as any,
+				preMarketGateMode: body.preMarketGateMode as any,
 				allowOvernightEntries:
 					body.allowOvernightEntries !== undefined
 						? Boolean(body.allowOvernightEntries)
@@ -3255,6 +3272,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT: String(config.restingMaxConcurrent ?? 2),
 				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES: String(config.restingMaxTtlMinutes ?? 120),
 				TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT: String(config.restingMaxDistancePct ?? 3.0),
+				TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE: String(config.preMarketGateMode || "balanced"),
+				TOKENIZED_STOCK_CONTRACT_PREMARKET_AI_ADVISOR: config.preMarketAiAdvisorEnabled === false ? "false" : "true",
 			};
 			const hasContextObject =
 				body.context && typeof body.context === "object" && !Array.isArray(body.context);

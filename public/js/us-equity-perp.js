@@ -239,6 +239,10 @@
 			session_closed: "当前时段休市",
 			overnight_entries_disabled: "夜盘开仓已关闭",
 			pre_weekend_guard: "周五尾盘防跳空",
+			premarket_gate_paused: "盘前环境闸门暂停",
+			premarket_event_symbol_blocked: "盘前AI事件屏蔽",
+			premarket_macro_bias_blocked: "盘前5日方向过滤",
+			premarket_stock_htf_blocked: "个股5日趋势过滤",
 			context_no_new_position: "上下文禁开新仓",
 			context_event_risk_high: "高事件风险拦截",
 			insufficient_available_cash: "可用余额不足",
@@ -407,20 +411,80 @@
 				: t("尚无结构化决策周期");
 		}
 
-		// SPY / QQQ Benchmark Strip
+		// SPY / QQQ Benchmark Strip + Pre-Market Regime & AI Gate summary
 		const benchStrip = el("equity-benchmark-strip");
 		if (benchStrip) {
 			const bm = data.benchmarks;
-			if (!bm || (!bm.spy?.available && !bm.qqq?.available)) {
-				benchStrip.innerHTML = `<span class="equity-benchmark-tag">${esc(t("美股基准"))}</span><span class="text-dim">${esc(t("运行一次组合决策后显示 SPYUSDT / QQQUSDT 实时基准趋势（不依赖 BTC）"))}</span>`;
-			} else {
-				const fmtBm = (item) => {
-					if (!item || !item.available) return `<span class="equity-benchmark-item" translate="no"><strong>${esc(item?.symbol || "--")}</strong> --</span>`;
-					const ret24 = item.return24h !== null ? item.return24h * 100 : null;
-					const cls = ret24 > 0 ? "equity-positive" : ret24 < 0 ? "equity-negative" : "";
-					return `<span class="equity-benchmark-item"><strong translate="no">${esc(item.symbol)}</strong> <span translate="no">$${esc(fmtPrice(item.price))}</span> <span class="${cls}" translate="no">${esc(fmtPct(ret24))}</span> <span class="equity-badge equity-badge-info">${esc(trendLabel(item.trend))}</span></span>`;
+			const pm = data.preMarketGate;
+			const bmHtml = !bm || (!bm.spy?.available && !bm.qqq?.available)
+				? `<span class="equity-benchmark-tag">${esc(t("美股基准"))}</span><span class="text-dim">${esc(t("运行一次组合决策后显示 SPYUSDT / QQQUSDT 实时基准趋势（不依赖 BTC）"))}</span>`
+				: (() => {
+					const fmtBm = (item) => {
+						if (!item || !item.available) return `<span class="equity-benchmark-item" translate="no"><strong>${esc(item?.symbol || "--")}</strong> --</span>`;
+						const ret24 = item.return24h !== null ? item.return24h * 100 : null;
+						const cls = ret24 > 0 ? "equity-positive" : ret24 < 0 ? "equity-negative" : "";
+						return `<span class="equity-benchmark-item"><strong translate="no">${esc(item.symbol)}</strong> <span translate="no">$${esc(fmtPrice(item.price))}</span> <span class="${cls}" translate="no">${esc(fmtPct(ret24))}</span> <span class="equity-badge equity-badge-info">${esc(trendLabel(item.trend))}</span></span>`;
+					};
+					return `<span class="equity-benchmark-tag">${esc(t("美股基准"))}</span>${fmtBm(bm.spy)}${fmtBm(bm.qqq)}`;
+				})();
+
+			let pmHtml = "";
+			if (pm) {
+				const biasMap = {
+					both: t("双向"),
+					long_only: t("仅做多"),
+					short_only: t("仅做空"),
+					paused: t("暂停开仓"),
 				};
-				benchStrip.innerHTML = `<span class="equity-benchmark-tag">${esc(t("美股基准"))}</span>${fmtBm(bm.spy)}${fmtBm(bm.qqq)}`;
+				const modeMap = {
+					off: t("关闭"),
+					balanced: t("均衡"),
+					strict: t("严格"),
+				};
+				const scaleTone = pm.effectiveRiskScale <= 0 ? "equity-badge-danger" : pm.effectiveRiskScale < 1 ? "equity-badge-warn" : "equity-badge-ok";
+				const srcTag = pm.mode === "off"
+					? ""
+					: pm.ai?.source === "ai_llm"
+						? `<span class="equity-badge equity-badge-info">AI+${esc(t("量化"))}</span>`
+						: `<span class="equity-badge">${esc(t("量化基线"))}</span>`;
+				const blockedText = Array.isArray(pm.blockedSymbols) && pm.blockedSymbols.length
+					? ` <span class="equity-badge equity-badge-warn" translate="no">${esc(t("事件屏蔽"))}: ${esc(pm.blockedSymbols.join(","))}</span>`
+					: "";
+				const tipText = [pm.summary, pm.ai?.rationale].filter(Boolean).join(" — ");
+				pmHtml = `<span class="equity-benchmark-item" style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;" title="${esc(tipText)}">
+					<span class="equity-benchmark-tag">${esc(t("盘前闸门"))}</span>
+					<span class="equity-badge">${esc(modeMap[pm.mode] || pm.mode)}</span>
+					<span class="equity-badge ${scaleTone}">${esc(biasMap[pm.effectiveBias] || pm.effectiveBias)} · ${Number(pm.effectiveRiskScale ?? 1).toFixed(1)}x</span>
+					${srcTag}${blockedText}
+					<button type="button" class="cyber-btn equity-mini-btn" id="equity-premarket-refresh-btn" style="padding:2px 8px;font-size:11px;">${esc(t("刷新盘前评估"))}</button>
+				</span>`;
+			}
+			benchStrip.innerHTML = `${bmHtml}${pmHtml}`;
+			const pmRefreshBtn = el("equity-premarket-refresh-btn");
+			if (pmRefreshBtn) {
+				pmRefreshBtn.addEventListener("click", async () => {
+					pmRefreshBtn.disabled = true;
+					pmRefreshBtn.textContent = t("评估中…");
+					try {
+						const resp = await fetch("/api/tokenized-stock-contracts/premarket-gate/refresh", {
+							method: "POST",
+							headers: getAuthHeaders({ "Content-Type": "application/json" }),
+						});
+						const body = await resp.json().catch(() => ({}));
+						if (!resp.ok || body.success === false) {
+							throw new Error(body.error || `HTTP ${resp.status}`);
+						}
+						if (state.status && body.preMarketGate) {
+							state.status.preMarketGate = body.preMarketGate;
+							renderHeaderAndKpis();
+						}
+						toast(t("盘前环境与 AI 事件闸门已更新"), "success");
+					} catch (err) {
+						toast(`${t("刷新盘前评估失败")}: ${err.message}`, "error");
+						pmRefreshBtn.disabled = false;
+						pmRefreshBtn.textContent = t("刷新盘前评估");
+					}
+				});
 			}
 		}
 	}
@@ -1159,6 +1223,17 @@
 				});
 			}
 		}
+		const pmSel = el("equity-cfg-premarket-gate");
+		if (pmSel) {
+			const map = {
+				balanced: t("均衡（5日方向 + 低波 0.5x）"),
+				strict: t("严格（5日方向 + 死水日暂停）"),
+				off: t("关闭（原始策略）"),
+			};
+			Array.from(pmSel.options).forEach((opt) => {
+				if (map[opt.value]) opt.textContent = map[opt.value];
+			});
+		}
 		const limSide = el("equity-limit-side");
 		if (limSide) {
 			const map = { long: t("做多 (long)"), short: t("做空 (short)") };
@@ -1608,7 +1683,9 @@
 		setVal("equity-cfg-live-enabled", cfg.liveEnabled);
 		setVal("equity-cfg-decision-mode", cfg.decisionMode || "quant_ai");
 		setVal("equity-cfg-weekend-guard", cfg.weekendGuardMode || "block_new");
+		setVal("equity-cfg-premarket-gate", cfg.preMarketGateMode || "balanced");
 		setVal("equity-cfg-allow-overnight", Boolean(cfg.allowOvernightEntries));
+		setVal("equity-cfg-premarket-ai", cfg.preMarketAiAdvisorEnabled !== false);
 		setVal("equity-cfg-max-sector", cfg.maxSectorPositions ?? 1);
 		setVal("equity-cfg-breakeven-r", cfg.breakevenRMultiple ?? 1.2);
 		setVal("equity-cfg-resting-enabled", cfg.restingLimitEnabled !== false);
@@ -1953,8 +2030,10 @@
 			decisionMode: el("equity-cfg-decision-mode")?.value || "quant_ai",
 			enabledStrategies,
 			weekendGuardMode: el("equity-cfg-weekend-guard")?.value || "block_new",
+			preMarketGateMode: el("equity-cfg-premarket-gate")?.value || "balanced",
 			maxSectorPositions: Number(el("equity-cfg-max-sector")?.value || 1),
 			allowOvernightEntries: Boolean(el("equity-cfg-allow-overnight")?.checked),
+			preMarketAiAdvisorEnabled: Boolean(el("equity-cfg-premarket-ai")?.checked),
 			breakevenRMultiple: Number(el("equity-cfg-breakeven-r")?.value ?? 1.2),
 			restingLimitEnabled: Boolean(el("equity-cfg-resting-enabled")?.checked),
 			restingMaxConcurrent: Number(el("equity-cfg-resting-max-concurrent")?.value || 2),

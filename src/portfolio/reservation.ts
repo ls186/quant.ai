@@ -44,12 +44,13 @@ export async function assertBookUnchanged(
 			"SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0",
 		)
 	).rows;
+	const cryptoHoldings = s.holdings.filter((p) => p.owner !== "equity_perp");
 	if (!focusSymbols) {
 		if (
-			rows.length !== s.holdings.length ||
+			rows.length !== cryptoHoldings.length ||
 			rows.some(
 				(r) =>
-					!s.holdings.some(
+					!cryptoHoldings.some(
 						(p) =>
 							p.uid === r.position_uid &&
 							p.fingerprint === positionFingerprint(r),
@@ -70,7 +71,7 @@ export async function assertBookUnchanged(
 				intent_note: r.intent_note,
 			}) || symbolSet.has(String(r.symbol).replace(/_USDT$/, "")),
 	);
-	const relevantBefore = s.holdings.filter(
+	const relevantBefore = cryptoHoldings.filter(
 		(p) => p.owner !== "quant" || symbolSet.has(p.symbol),
 	);
 	if (
@@ -129,7 +130,14 @@ export async function reserveEntry(
 			sql: "SELECT id FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled')",
 			args: [s.environment],
 		});
-		if (active.rows.length || s.orders.some((o) => o.owner !== "quant" || o.symbol === q.symbol))
+		if (
+			active.rows.length ||
+			s.orders.some(
+				(o) =>
+					(o.owner !== "quant" && o.owner !== "equity_perp") ||
+					o.symbol === q.symbol,
+			)
+		)
 			throw Error("risk_reservation_pending");
 		await assertNoPending(tx, s.environment, true);
 		const claim = await tx.execute({

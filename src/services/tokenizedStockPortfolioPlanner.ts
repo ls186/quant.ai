@@ -26,6 +26,7 @@ import {
 	type TokenizedStockSessionRiskProfile,
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
+	getUsEquityEasternDayKey,
 	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 import {
@@ -45,10 +46,18 @@ import {
 	getTokenizedStockContractUniverse,
 } from "./tokenizedStockContractUniverse";
 import {
+	type NormalizedEquityCandle,
 	type UsEquityQuantSignal,
 	type UsEquityStrategyCheckDiagnostic,
 	evaluateUsEquityQuantSignals,
+	filterEquityCandlesBySession,
+	normalizeEquityCandles,
 } from "./usEquityQuantEngine";
+import {
+	type UsEquityPreMarketGateDecision,
+	checkUsEquityPreMarketSymbolEntry,
+	resolveUsEquityPreMarketGate,
+} from "./usEquityPreMarketGate";
 
 const logger = createLogger({
 	name: "us-equity-portfolio-planner",
@@ -193,6 +202,7 @@ export interface UsEquityPortfolioSnapshot {
 		spy: UsEquityBenchmarkMetric;
 		qqq: UsEquityBenchmarkMetric;
 	};
+	preMarketGate?: UsEquityPreMarketGateDecision | null;
 	account: {
 		budgetUsdt: number;
 		usedMarginUsdt: number;
@@ -424,24 +434,28 @@ function parseBookLevels(raw: unknown): Array<{ price: number; size: number }> {
 	return out;
 }
 
-async function loadBenchmark(
+async function loadBenchmarkWithBars(
 	client: IExchangeClient,
 	symbol: string,
 	contract: string,
-): Promise<UsEquityBenchmarkMetric> {
+): Promise<{ metric: UsEquityBenchmarkMetric; bars1h: NormalizedEquityCandle[] }> {
 	try {
-		const rawCandles = await client.getFuturesCandles(contract, "1h", 64);
+		const rawCandles = await client.getFuturesCandles(contract, "1h", 180);
+		const normalized1h = filterEquityCandlesBySession(normalizeEquityCandles(rawCandles));
 		const bars = normalizeCandleRows(rawCandles);
 		if (bars.length < 25) {
 			return {
-				symbol,
-				available: false,
-				price: bars.length ? bars[bars.length - 1].c : null,
-				return4h: null,
-				return24h: null,
-				ema20: null,
-				ema50: null,
-				trend: "unknown",
+				metric: {
+					symbol,
+					available: false,
+					price: bars.length ? bars[bars.length - 1].c : null,
+					return4h: null,
+					return24h: null,
+					ema20: null,
+					ema50: null,
+					trend: "unknown",
+				},
+				bars1h: normalized1h,
 			};
 		}
 		const closes = bars.map((b) => b.c);
@@ -459,25 +473,31 @@ async function loadBenchmark(
 			else if (gap < -0.002 && last <= ema20) trend = "bearish";
 		}
 		return {
-			symbol,
-			available: true,
-			price: Number(last.toFixed(4)),
-			return4h: return4h !== null ? Number(return4h.toFixed(5)) : null,
-			return24h: return24h !== null ? Number(return24h.toFixed(5)) : null,
-			ema20: ema20 !== null ? Number(ema20.toFixed(4)) : null,
-			ema50: ema50 !== null ? Number(ema50.toFixed(4)) : null,
-			trend,
+			metric: {
+				symbol,
+				available: true,
+				price: Number(last.toFixed(4)),
+				return4h: return4h !== null ? Number(return4h.toFixed(5)) : null,
+				return24h: return24h !== null ? Number(return24h.toFixed(5)) : null,
+				ema20: ema20 !== null ? Number(ema20.toFixed(4)) : null,
+				ema50: ema50 !== null ? Number(ema50.toFixed(4)) : null,
+				trend,
+			},
+			bars1h: normalized1h,
 		};
 	} catch {
 		return {
-			symbol,
-			available: false,
-			price: null,
-			return4h: null,
-			return24h: null,
-			ema20: null,
-			ema50: null,
-			trend: "unknown",
+			metric: {
+				symbol,
+				available: false,
+				price: null,
+				return4h: null,
+				return24h: null,
+				ema20: null,
+				ema50: null,
+				trend: "unknown",
+			},
+			bars1h: [],
 		};
 	}
 }
@@ -632,11 +652,24 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		settings.watchlist.map((w) => w.symbol),
 	).catch(() => ({} as Record<string, TokenizedStockContextSnapshot>));
 
-	const [spy, qqq, accountInfo] = await Promise.all([
-		loadBenchmark(client, "SPYUSDT", "SPY_USDT"),
-		loadBenchmark(client, "QQQUSDT", "QQQ_USDT"),
+	const [spyLoaded, qqqLoaded, accountInfo] = await Promise.all([
+		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT"),
+		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT"),
 		client.getFuturesAccount().catch(() => null),
 	]);
+	const spy = spyLoaded.metric;
+	const qqq = qqqLoaded.metric;
+
+	const etDayKey = getUsEquityEasternDayKey(new Date(nowMs));
+	const preMarketGate = await resolveUsEquityPreMarketGate({
+		dayKey: etDayKey,
+		mode: settings.preMarketGateMode,
+		aiEnabled: settings.preMarketAiAdvisorEnabled,
+		spyBars1h: spyLoaded.bars1h,
+		qqqBars1h: qqqLoaded.bars1h,
+		watchlistSymbols: settings.watchlist.map((w) => w.symbol),
+		contexts,
+	});
 
 	const availableCashUsdt = optNum(accountInfo?.available);
 	const blocks: string[] = [];
@@ -647,6 +680,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	}
 	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
 		blocks.push("pre_weekend_guard");
+	}
+	if (preMarketGate.mode !== "off" && preMarketGate.effectiveRiskScale <= 0) {
+		blocks.push("premarket_gate_paused");
 	}
 	if (settings.executionMode === "live" && !settings.liveEnabled) blocks.push("live_gate_closed");
 
@@ -886,12 +922,26 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					price <= Math.max(activeWaitTarget.targetLow, activeWaitTarget.targetHigh),
 			);
 
+			// Route A Pre-Market Regime & Event Gate check (shared 1:1 with Backtest Lab)
+			const stockBars1hWeekday = filterEquityCandlesBySession(normalizeEquityCandles(rawCandles1h));
+			const preMarketCheck = checkUsEquityPreMarketSymbolEntry({
+				gate: preMarketGate,
+				symbol: item.symbol,
+				side,
+				stockBars1h: stockBars1hWeekday,
+			});
+			const gateRiskMult = preMarketCheck.allowed ? preMarketCheck.riskScale : 0;
+
 			// Deterministic risk-based sizing
-			const targetRiskUsd = settings.budgetUsdt * (settings.riskPercent / 100) * sessionRisk.sizeMultiplier;
+			const targetRiskUsd =
+				settings.budgetUsdt *
+				(settings.riskPercent / 100) *
+				sessionRisk.sizeMultiplier *
+				gateRiskMult;
 			const stopPct = Math.abs(price - stopLoss) / price;
 			const leverage = Math.max(1, Math.min(settings.maxLeverage, 2));
 			const riskBasedNotional = stopPct > 0 ? targetRiskUsd / stopPct : 0;
-			const maxMarginAllowed = Math.min(symbolMarginCap, remainingTotalMargin);
+			const maxMarginAllowed = Math.min(symbolMarginCap * Math.max(0.1, gateRiskMult || 1), remainingTotalMargin);
 			const maxNotionalByMargin = maxMarginAllowed * leverage;
 			const desiredNotional = Math.min(riskBasedNotional, maxNotionalByMargin);
 			const rawQty = desiredNotional > 0 ? desiredNotional / (price * rules.multiplier) : 0;
@@ -904,6 +954,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			if (!sessionRisk.allowNewEntries) budgetReason = "session_closed";
 			else if (session.session === "overnight" && !settings.allowOvernightEntries) budgetReason = "overnight_entries_disabled";
 			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) budgetReason = "pre_weekend_guard";
+			else if (!preMarketCheck.allowed) budgetReason = preMarketCheck.reasonCode || "premarket_gate_paused";
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
 			else if (restingContracts.has(item.contract)) budgetReason = "already_resting";
 			else if (holdings.length + restingOrders.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
@@ -1012,6 +1063,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		session,
 		sessionRisk,
 		benchmarks: { spy, qqq },
+		preMarketGate,
 		account: {
 			budgetUsdt: settings.budgetUsdt,
 			usedMarginUsdt: Number(usedMarginUsdt.toFixed(4)),
@@ -1857,4 +1909,32 @@ export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerforman
 		activeWaitTarget,
 		latestQuantSignals,
 	};
+}
+
+export async function getUsEquityPreMarketGateStatus(options: {
+	forceRefresh?: boolean;
+} = {}): Promise<UsEquityPreMarketGateDecision> {
+	const nowMs = Date.now();
+	const settings = await getTokenizedStockContractSettings();
+	const client =
+		settings.executionMode === "dry_run"
+			? createExchangeClient()
+			: createExchangeClientForExecutionMode(settings.executionMode);
+	const [spyLoaded, qqqLoaded, contexts] = await Promise.all([
+		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT"),
+		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT"),
+		getLatestTokenizedStockContextBySymbols(settings.watchlist.map((w) => w.symbol)).catch(
+			() => ({} as Record<string, TokenizedStockContextSnapshot>),
+		),
+	]);
+	return resolveUsEquityPreMarketGate({
+		dayKey: getUsEquityEasternDayKey(new Date(nowMs)),
+		mode: settings.preMarketGateMode,
+		aiEnabled: settings.preMarketAiAdvisorEnabled,
+		spyBars1h: spyLoaded.bars1h,
+		qqqBars1h: qqqLoaded.bars1h,
+		watchlistSymbols: settings.watchlist.map((w) => w.symbol),
+		contexts,
+		forceRefresh: options.forceRefresh,
+	});
 }

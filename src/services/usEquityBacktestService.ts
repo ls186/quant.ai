@@ -7,13 +7,22 @@ import {
 	createExchangeClientForExecutionMode,
 } from "./exchangeClient";
 import {
+	type UsEquityPreMarketGateMode,
 	type UsEquityQuantStrategyId,
 	type UsEquityWeekendGuardMode,
 	getTokenizedStockContractSettings,
 	getUsEquitySector,
 	normalizeTokenizedStockContract,
 	parseEnabledQuantStrategies,
+	parsePreMarketGateMode,
 } from "./tokenizedStockContractConfig";
+import {
+	type UsEquityPreMarketFeaturePoint,
+	type UsEquityPreMarketGateDecision,
+	checkUsEquityPreMarketSymbolEntry,
+	evaluateUsEquityPreMarketQuantGate,
+	mergeUsEquityPreMarketGate,
+} from "./usEquityPreMarketGate";
 import {
 	classifyTokenizedStockSession,
 	getSessionRiskProfile,
@@ -50,6 +59,7 @@ export interface UsEquityBacktestInput {
 	postSlCooldownMinutes?: number;
 	enabledStrategies?: UsEquityQuantStrategyId[];
 	weekendGuardMode?: UsEquityWeekendGuardMode;
+	preMarketGateMode?: UsEquityPreMarketGateMode;
 	allowOvernightEntries?: boolean;
 	feeBpsPerSide?: number;
 	slippageBpsPerSide?: number;
@@ -133,6 +143,7 @@ export interface UsEquityBacktestParams {
 	postSlCooldownMinutes: number;
 	enabledStrategies: UsEquityQuantStrategyId[];
 	weekendGuardMode: UsEquityWeekendGuardMode;
+	preMarketGateMode: UsEquityPreMarketGateMode;
 	allowOvernightEntries: boolean;
 	feeBpsPerSide: number;
 	slippageBpsPerSide: number;
@@ -182,6 +193,8 @@ export interface UsEquityBacktestResult {
 		gtxPlaced: number;
 		gtxFilled: number;
 		gtxFillRatePct: number;
+		preMarketBlockedCount?: number;
+		preMarketScaledCount?: number;
 	};
 	folds: UsEquityBacktestFoldStat[];
 	byStrategy: UsEquityBacktestGroupMetric[];
@@ -245,6 +258,57 @@ function computeReturnInWindow(bars: NormalizedEquityCandle[], startMs: number, 
 		return Number((((last - first) / first) * 100).toFixed(2));
 	}
 	return 0;
+}
+
+interface PreMarketSeriesPoint extends UsEquityPreMarketFeaturePoint {
+	t: number;
+}
+
+function buildPreMarketFeatureSeries(bars: NormalizedEquityCandle[]): PreMarketSeriesPoint[] {
+	if (bars.length < 50) return [];
+	const k120 = 2 / 121;
+	const k50 = 2 / 51;
+	let e50 = bars.slice(0, 50).reduce((s, b) => s + b.c, 0) / 50;
+	let e120 = bars.length >= 120 ? bars.slice(0, 120).reduce((s, b) => s + b.c, 0) / 120 : e50;
+	const trArr: number[] = new Array(bars.length).fill(0);
+	for (let i = 1; i < bars.length; i++) {
+		trArr[i] = Math.max(
+			bars[i].h - bars[i].l,
+			Math.abs(bars[i].h - bars[i - 1].c),
+			Math.abs(bars[i].l - bars[i - 1].c),
+		);
+	}
+	let trWinSum = 0;
+	for (let i = 1; i < Math.min(21, bars.length); i++) trWinSum += trArr[i];
+	const out: PreMarketSeriesPoint[] = [];
+	for (let i = 50; i < bars.length; i++) {
+		const c = bars[i].c;
+		e50 = c * k50 + e50 * (1 - k50);
+		if (i === 120) {
+			e120 = bars.slice(0, 120).reduce((s, b) => s + b.c, 0) / 120;
+		} else if (i > 120) {
+			e120 = c * k120 + e120 * (1 - k120);
+		}
+		// rolling 20h true range sum
+		let atrPct20h = 0;
+		if (i >= 20) {
+			let s = 0;
+			for (let j = i - 19; j <= i; j++) s += trArr[j];
+			atrPct20h = c > 0 ? s / 20 / c : 0;
+		} else if (i > 0) {
+			atrPct20h = c > 0 ? trWinSum / i / c : 0;
+		}
+		const refC = i >= 120 ? bars[i - 120].c : bars[0].c;
+		const ret5d = refC > 0 ? (c - refC) / refC : 0;
+		out.push({
+			t: bars[i].t,
+			close: c,
+			ema120: i >= 120 ? e120 : e50,
+			ret5d,
+			atrPct20h,
+		});
+	}
+	return out;
 }
 
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -412,6 +476,7 @@ export function validateUsEquityBacktestInput(
 		maxSectorPositions?: number;
 		enabledStrategies?: UsEquityQuantStrategyId[];
 		weekendGuardMode?: UsEquityWeekendGuardMode;
+		preMarketGateMode?: UsEquityPreMarketGateMode;
 		allowOvernightEntries?: boolean;
 	},
 ): UsEquityBacktestParams {
@@ -470,6 +535,10 @@ export function validateUsEquityBacktestInput(
 		postSlCooldownMinutes: Math.round(clamp(Number(input.postSlCooldownMinutes ?? 0), 0, 240)),
 		enabledStrategies,
 		weekendGuardMode,
+		preMarketGateMode:
+			input.preMarketGateMode !== undefined
+				? parsePreMarketGateMode(input.preMarketGateMode)
+				: defaults?.preMarketGateMode || "off",
 		allowOvernightEntries:
 			input.allowOvernightEntries !== undefined
 				? Boolean(input.allowOvernightEntries)
@@ -527,6 +596,8 @@ interface SymbolSeriesState {
 	stepMap: Map<number, NormalizedEquityCandle>;
 	ptrW1h: number;
 	ptrW15m: number;
+	pmSeries: PreMarketSeriesPoint[];
+	ptrPm: number;
 	lastEvaluated4hBarTime: number;
 	orbDayKey: string;
 	orbHigh: number;
@@ -553,6 +624,7 @@ export async function runUsEquityBacktest(
 		maxSectorPositions: settings.maxSectorPositions,
 		enabledStrategies: settings.enabledStrategies,
 		weekendGuardMode: settings.weekendGuardMode,
+		preMarketGateMode: settings.preMarketGateMode,
 		allowOvernightEntries: settings.allowOvernightEntries,
 	});
 
@@ -579,6 +651,10 @@ export async function runUsEquityBacktest(
 	const qqqBars = qqqFetched.bars;
 	const spyTrendSeries = buildBenchmarkTrendSeries(spyBars);
 	const qqqTrendSeries = buildBenchmarkTrendSeries(qqqBars);
+	const spyWeekday1h = filterEquityCandlesBySession(spyBars, "weekday_only", 30);
+	const qqqWeekday1h = filterEquityCandlesBySession(qqqBars, "weekday_only", 30);
+	const spyPmSeries = buildPreMarketFeatureSeries(spyWeekday1h);
+	const qqqPmSeries = buildPreMarketFeatureSeries(qqqWeekday1h);
 
 	let cachedSymbols = 0;
 	let fetchedSymbols = 0;
@@ -615,6 +691,8 @@ export async function runUsEquityBacktest(
 			stepMap: new Map(),
 			ptrW1h: 0,
 			ptrW15m: 0,
+			pmSeries: buildPreMarketFeatureSeries(weekday1h),
+			ptrPm: 0,
 			lastEvaluated4hBarTime: 0,
 			orbDayKey: "",
 			orbHigh: 0,
@@ -672,6 +750,9 @@ export async function runUsEquityBacktest(
 	let barsEvaluated = 0;
 	let gtxPlaced = 0;
 	let gtxFilled = 0;
+	let preMarketBlockedCount = 0;
+	let preMarketScaledCount = 0;
+	const dailyGateCache = new Map<string, UsEquityPreMarketGateDecision>();
 
 	const equityCurve: Array<{ time: string; t: number; equity: number; drawdownPct: number }> = [
 		{
@@ -738,6 +819,8 @@ export async function runUsEquityBacktest(
 
 	let ptrSpy = 0;
 	let ptrQqq = 0;
+	let ptrSpyPm = 0;
+	let ptrQqqPm = 0;
 
 	for (let stepIdx = 0; stepIdx < timeline.length; stepIdx++) {
 		if (stepIdx % 24 === 0) await yieldToEventLoop();
@@ -751,15 +834,24 @@ export async function runUsEquityBacktest(
 		while (ptrQqq < qqqTrendSeries.length && qqqTrendSeries[ptrQqq].t + 3_600_000 <= barCloseMs) {
 			ptrQqq += 1;
 		}
+		while (ptrSpyPm < spyPmSeries.length && spyPmSeries[ptrSpyPm].t + 3_600_000 <= barCloseMs) {
+			ptrSpyPm += 1;
+		}
+		while (ptrQqqPm < qqqPmSeries.length && qqqPmSeries[ptrQqqPm].t + 3_600_000 <= barCloseMs) {
+			ptrQqqPm += 1;
+		}
 		const spyTrend: BenchmarkTrend = ptrSpy > 0 ? spyTrendSeries[ptrSpy - 1].trend : "unknown";
 		const qqqTrend: BenchmarkTrend = ptrQqq > 0 ? qqqTrendSeries[ptrQqq - 1].trend : "unknown";
+		const spyPmFeat = ptrSpyPm > 0 ? spyPmSeries[ptrSpyPm - 1] : null;
+		const qqqPmFeat = ptrQqqPm > 0 ? qqqPmSeries[ptrQqqPm - 1] : null;
 
 		const session = classifyTokenizedStockSession(new Date(ts));
 		const sessionRisk = getSessionRiskProfile(session);
 		const preWeekend = isUsEquityPreWeekendWindow(session);
 		const intradayClose = isUsEquityIntradayCloseWindow(session);
 		const needOrbState = params.enabledStrategies.includes("orb_30m_regular");
-		const etDayKey = needOrbState ? getUsEquityEasternDayKey(new Date(ts)) : "";
+		const needDayKey = needOrbState || params.preMarketGateMode !== "off";
+		const etDayKey = needDayKey ? getUsEquityEasternDayKey(new Date(ts)) : "";
 		const inOrbRangeWindow = needOrbState && isUsEquityOrbRangeWindow(session);
 
 		// 1. Manage open positions on this timestamp
@@ -792,6 +884,9 @@ export async function runUsEquityBacktest(
 				st.weekday15m[st.ptrW15m].t + 900_000 <= barCloseMs
 			) {
 				st.ptrW15m += 1;
+			}
+			while (st.ptrPm < st.pmSeries.length && st.pmSeries[st.ptrPm].t + 3_600_000 <= barCloseMs) {
+				st.ptrPm += 1;
 			}
 
 			const pos = openPositions.get(st.symbol);
@@ -995,9 +1090,33 @@ export async function runUsEquityBacktest(
 			continue;
 		}
 
+		let activeDayGate: UsEquityPreMarketGateDecision | null = null;
+		if (params.preMarketGateMode !== "off") {
+			activeDayGate = dailyGateCache.get(etDayKey) || null;
+			if (!activeDayGate) {
+				const quantSnap = evaluateUsEquityPreMarketQuantGate({
+					dayKey: etDayKey,
+					mode: params.preMarketGateMode,
+					spyFeature: spyPmFeat,
+					qqqFeature: qqqPmFeat,
+				});
+				activeDayGate = mergeUsEquityPreMarketGate({
+					mode: params.preMarketGateMode,
+					aiEnabled: false,
+					quant: quantSnap,
+					ai: null,
+				});
+				dailyGateCache.set(etDayKey, activeDayGate);
+			}
+			if (activeDayGate.effectiveRiskScale <= 0) {
+				continue;
+			}
+		}
+
 		const candidates: Array<{
 			st: SymbolSeriesState;
 			sig: NonNullable<ReturnType<typeof evaluateUsEquityQuantSignals>["bestSignal"]>;
+			gateScale: number;
 		}> = [];
 
 		for (const st of seriesStates) {
@@ -1050,14 +1169,30 @@ export async function runUsEquityBacktest(
 			if (!sig) continue;
 			const cd = cooldownUntil.get(`${st.symbol}:${sig.side}`) || 0;
 			if (ts < cd) continue;
-			candidates.push({ st, sig });
+			let gateScale = 1;
+			if (activeDayGate) {
+				const pmCheck = checkUsEquityPreMarketSymbolEntry({
+					gate: activeDayGate,
+					symbol: st.symbol,
+					side: sig.side,
+					stockFeature: st.ptrPm > 0 ? st.pmSeries[st.ptrPm - 1] : null,
+				});
+				if (!pmCheck.allowed) {
+					preMarketBlockedCount += 1;
+					continue;
+				}
+				gateScale = pmCheck.riskScale;
+				if (gateScale < 0.99) preMarketScaledCount += 1;
+			}
+			candidates.push({ st, sig, gateScale });
 		}
 
 		candidates.sort((a, b) => b.sig.score - a.sig.score || b.sig.edgeBps - a.sig.edgeBps);
 
-		for (const { st, sig } of candidates) {
+		for (const { st, sig, gateScale } of candidates) {
 			if (openPositions.size + pendingOrders.size >= params.maxConcurrentPositions) break;
 			if (sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
+			const effectiveSizeMult = sessionRisk.sizeMultiplier * gateScale;
 
 			if (params.executionStyle === "gtx" && !sig.preferMarketExecution) {
 				const fallbackLimit =
@@ -1086,7 +1221,7 @@ export async function runUsEquityBacktest(
 					invalidationPrice: sig.stopLoss,
 					createdAt: ts,
 					expiresAt: ts + params.gtxTtlMinutes * 60_000,
-					sizeMultiplier: sessionRisk.sizeMultiplier,
+					sizeMultiplier: effectiveSizeMult,
 				});
 				gtxPlaced += 1;
 			} else {
@@ -1094,7 +1229,7 @@ export async function runUsEquityBacktest(
 					st.sectorId,
 					sig.entry,
 					sig.stopLoss,
-					sessionRisk.sizeMultiplier,
+					effectiveSizeMult,
 				);
 				if (!alloc) continue;
 				openPositions.set(st.symbol, {
@@ -1265,6 +1400,8 @@ export async function runUsEquityBacktest(
 			gtxPlaced,
 			gtxFilled,
 			gtxFillRatePct: gtxPlaced > 0 ? Number(((gtxFilled / gtxPlaced) * 100).toFixed(1)) : 0,
+			preMarketBlockedCount,
+			preMarketScaledCount,
 		},
 		folds,
 		byStrategy: summarizeGroups(trades, (tr) => ({

@@ -156,7 +156,14 @@ export async function evaluatePortfolio(
 		reason = "portfolio_execution_unavailable";
 		if (!deps.execute) throw Error(reason);
 		return await deps.execute(s, verdict);
-	} catch {
+	} catch (err) {
+		if (reason === "portfolio_execution_unavailable") {
+			logger.warn("组合执行阶段异常", {
+				cycleId: s.snapshotId,
+				reason,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
 		await db.execute({
 			sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'rejected' END,reason=?,model=?,usage=?,updated=? WHERE id=? AND status IN ('planning','validated','reviewing')",
 			args: [

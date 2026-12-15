@@ -1833,9 +1833,21 @@
                                             <option value="allow">不限制</option>
                                         </select>
                                     </label>
+                                    <label class="equity-config-field">
+                                        <span class="equity-config-label" data-i18n>盘前环境闸门</span>
+                                        <select id="equity-cfg-premarket-gate" class="cyber-input">
+                                            <option value="balanced">均衡（5日方向 + 低波 0.5x）</option>
+                                            <option value="strict">严格（5日方向 + 死水日暂停）</option>
+                                            <option value="off">关闭（原始策略）</option>
+                                        </select>
+                                    </label>
                                     <label class="equity-config-field equity-config-field-inline">
                                         <span class="equity-config-label" data-i18n>允许美东夜盘开仓</span>
                                         <input id="equity-cfg-allow-overnight" type="checkbox" />
+                                    </label>
+                                    <label class="equity-config-field equity-config-field-inline">
+                                        <span class="equity-config-label" data-i18n>启用每日盘前 AI 事件审查</span>
+                                        <input id="equity-cfg-premarket-ai" type="checkbox" checked />
                                     </label>
 
                                     <div class="equity-config-field equity-config-wide">
@@ -4646,7 +4658,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261215-equity13"></script>
+    <script src="/locales/en-US.js?v=20261215-equity14"></script>
     <script src="/locales/modules-en-US.js?v=20261215-equity10"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5050,7 +5062,7 @@
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
     <script src="/js/main.js?v=20261215-equity10"></script>
-    <script src="/js/us-equity-perp.js?v=20261215-equity13"></script>
+    <script src="/js/us-equity-perp.js?v=20261215-equity14"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5060,7 +5072,7 @@
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261213-modules"></script>
     <script src="/js/quant-lab-backtest.js?v=20261213-modules"></script>
-    <script src="/js/us-equity-backtest.js?v=20261215-equity13"></script>
+    <script src="/js/us-equity-backtest.js?v=20261215-equity14"></script>
     <script src="/js/scanner-lab.js?v=20261215-equity10"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
 </body>

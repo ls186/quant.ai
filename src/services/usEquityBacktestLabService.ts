@@ -345,6 +345,16 @@ function fallbackParsePrompt(
 		patch.require4hAlignment = true;
 		notes.push("开启 15m 顺 4H 共振滤网");
 	}
+	if (/严格盘前|死水暂停|严格闸门/i.test(text)) {
+		patch.preMarketGateMode = "strict";
+		notes.push("盘前环境闸门=严格（5日结构+低波死水暂停）");
+	} else if (/盘前闸门|环境闸门|低波降权|路线a|盘前环境/i.test(text)) {
+		patch.preMarketGateMode = "balanced";
+		notes.push("盘前环境闸门=均衡（5日结构+低波减半）");
+	} else if (/关闭盘前|无盘前闸门|关闸门/i.test(text)) {
+		patch.preMarketGateMode = "off";
+		notes.push("盘前环境闸门=关闭");
+	}
 	if (/自动平仓|周末平仓/i.test(text)) {
 		patch.weekendGuardMode = "close_before_weekend";
 		notes.push("周末守卫=周五尾盘自动平仓");
@@ -408,6 +418,7 @@ export async function parsePromptToUsEquityBacktestParams(
 		"- maxConcurrentPositions (1..6), maxSectorPositions (1..4), folds (2..6)",
 		"- executionStyle ('market' | 'gtx'), gtxTtlMinutes (30..240)",
 		"- require4hAlignment (boolean), postSlCooldownMinutes (0..240), allowOvernightEntries (boolean)",
+		"- preMarketGateMode ('off' | 'balanced' | 'strict', balanced=5日大周期方向+低波减半, strict=5日方向+死水日暂停)",
 		"- weekendGuardMode ('block_new' | 'close_before_weekend' | 'allow'), label (string)",
 		"输出格式：{\"patch\": { ...只放需要变更的字段 }, \"explanation\": \"一句简洁中文说明\"}",
 	].join("\n");
@@ -782,6 +793,13 @@ export async function previewUsEquityBacktestApply(
 			label: "被动限价挂单 (Post-Only GTX)",
 			nextValue: String(p.executionStyle === "gtx"),
 			fallback: String(settings.restingLimitEnabled),
+			kind: "string",
+		},
+		{
+			key: "TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE",
+			label: "盘前环境闸门模式",
+			nextValue: p.preMarketGateMode || "balanced",
+			fallback: settings.preMarketGateMode,
 			kind: "string",
 		},
 	];
