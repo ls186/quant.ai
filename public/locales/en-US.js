@@ -815,6 +815,7 @@ window.QuantEnglish = Object.freeze({
 
     // Binance US Equity Perpetual Workbench
     '美股永续': 'US Equity Perp',
+    '美股': 'Equity',
     '尚未刷新': 'Not refreshed',
     '刷新总览': 'Refresh overview',
     '交易看板': 'Dashboard',

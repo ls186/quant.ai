@@ -303,6 +303,12 @@ details.advanced-settings-section[open] > summary.advanced-section-summary::befo
     .main-tab-section > .ticker-wrap .ticker-item { font-size: 12px; }
 }
 
+@media (max-width: 440px) {
+    .main-tabs > .main-tab-btn {
+        font-size: 11px;
+    }
+}
+
 @media (min-width: 1025px) {
     .main-nav-secondary { flex: 1 1 auto; }
     .main-nav-group:last-child { margin-left: auto; }
