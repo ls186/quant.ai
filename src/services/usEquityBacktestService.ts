@@ -19,6 +19,7 @@ import {
 import {
 	type NormalizedEquityCandle,
 	evaluateUsEquityQuantSignals,
+	filterEquityCandlesBySession,
 	normalizeEquityCandles,
 } from "./usEquityQuantEngine";
 
@@ -122,26 +123,76 @@ function clamp(v: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, v));
 }
 
-function computeBenchmarkTrendAt(
-	bars: NormalizedEquityCandle[],
-	upToTime: number,
-): "bullish" | "bearish" | "neutral" | "unknown" {
-	const slice = bars.filter((b) => b.t <= upToTime);
-	if (slice.length < 50) return "unknown";
-	const closes = slice.slice(-60).map((b) => b.c);
-	const ema = (p: number) => {
-		const k = 2 / (p + 1);
-		let e = closes.slice(0, p).reduce((a, b) => a + b, 0) / p;
-		for (let i = p; i < closes.length; i++) e = closes[i] * k + e * (1 - k);
-		return e;
+type BenchmarkTrend = "bullish" | "bearish" | "neutral" | "unknown";
+
+interface BenchmarkTrendPoint {
+	t: number;
+	trend: BenchmarkTrend;
+}
+
+/**
+ * 一次性 O(N) 预计算基准 1H EMA20/EMA50 趋势序列，避免回测循环中每根 K 线 O(N) 重算阻塞主线程。
+ */
+function buildBenchmarkTrendSeries(bars: NormalizedEquityCandle[]): BenchmarkTrendPoint[] {
+	if (bars.length < 50) return [];
+	const k20 = 2 / 21;
+	const k50 = 2 / 51;
+	let e20 = bars.slice(0, 20).reduce((s, b) => s + b.c, 0) / 20;
+	for (let i = 20; i < 50; i++) e20 = bars[i].c * k20 + e20 * (1 - k20);
+	let e50 = bars.slice(0, 50).reduce((s, b) => s + b.c, 0) / 50;
+
+	const out: BenchmarkTrendPoint[] = [];
+	const classify = (last: number): BenchmarkTrend => {
+		const gap = (e20 - e50) / e50;
+		if (gap > 0.002 && last >= e20) return "bullish";
+		if (gap < -0.002 && last <= e20) return "bearish";
+		return "neutral";
 	};
-	const e20 = ema(20);
-	const e50 = ema(50);
-	const last = closes[closes.length - 1];
-	const gap = (e20 - e50) / e50;
-	if (gap > 0.002 && last >= e20) return "bullish";
-	if (gap < -0.002 && last <= e20) return "bearish";
-	return "neutral";
+	out.push({ t: bars[49].t, trend: classify(bars[49].c) });
+	for (let i = 50; i < bars.length; i++) {
+		const c = bars[i].c;
+		e20 = c * k20 + e20 * (1 - k20);
+		e50 = c * k50 + e50 * (1 - k50);
+		out.push({ t: bars[i].t, trend: classify(c) });
+	}
+	return out;
+}
+
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * 分页拉取完整历史 K 线（突破交易所单次 1000 根上限），并自动去重升序排列。
+ * 若底层 mock 客户端忽略 range 参数返回重复段，自动检测 earliest 不再前移后安全停止。
+ */
+async function fetchPaginatedCandles(
+	client: Pick<IExchangeClient, "getFuturesCandles">,
+	contract: string,
+	interval: "15m" | "1h",
+	targetBars: number,
+): Promise<NormalizedEquityCandle[]> {
+	const pageSize = 1000;
+	const maxPages = Math.min(7, Math.max(1, Math.ceil(targetBars / pageSize)));
+	const byTime = new Map<number, NormalizedEquityCandle>();
+	let endTime: number | undefined;
+	let prevEarliest = Number.POSITIVE_INFINITY;
+
+	for (let page = 0; page < maxPages; page++) {
+		const need = Math.min(pageSize, Math.max(100, targetBars - byTime.size + 20));
+		const raw = await client
+			.getFuturesCandles(contract, interval, need, 2, endTime ? { endTime } : undefined)
+			.catch(() => []);
+		const normalized = normalizeEquityCandles(raw);
+		if (!normalized.length) break;
+		for (const b of normalized) byTime.set(b.t, b);
+		const earliest = normalized[0].t;
+		if (!(earliest < prevEarliest)) break;
+		prevEarliest = earliest;
+		if (byTime.size >= targetBars || normalized.length < Math.min(need, 500)) break;
+		endTime = earliest - 1;
+		await yieldToEventLoop();
+	}
+
+	return [...byTime.values()].sort((a, b) => a.t - b.t);
 }
 
 function summarizeGroups(
@@ -225,16 +276,19 @@ export async function runUsEquityBacktest(
 			? createExchangeClient()
 			: createExchangeClientForExecutionMode(settings.executionMode));
 
-	const limit1h = Math.min(1000, Math.max(300, days * 24 + 180));
-	const limit15m = Math.min(1000, Math.max(360, days * 48));
+	const has15mStrategy =
+		enabledStrategies.includes("trend_pullback") ||
+		enabledStrategies.includes("volatility_breakout");
+	const target1h = Math.max(300, days * 24 + 180);
+	const target15m = has15mStrategy ? Math.max(400, days * 96 + 140) : 0;
 	const warnings: string[] = [];
 
-	const [spyRaw, qqqRaw] = await Promise.all([
-		client.getFuturesCandles("SPY_USDT", "1h", limit1h).catch(() => []),
-		client.getFuturesCandles("QQQ_USDT", "1h", limit1h).catch(() => []),
+	const [spyBars, qqqBars] = await Promise.all([
+		fetchPaginatedCandles(client, "SPY_USDT", "1h", target1h),
+		fetchPaginatedCandles(client, "QQQ_USDT", "1h", target1h),
 	]);
-	const spyBars = normalizeEquityCandles(spyRaw);
-	const qqqBars = normalizeEquityCandles(qqqRaw);
+	const spyTrendSeries = buildBenchmarkTrendSeries(spyBars);
+	const qqqTrendSeries = buildBenchmarkTrendSeries(qqqBars);
 
 	const trades: UsEquityBacktestTrade[] = [];
 	let barsEvaluated = 0;
@@ -242,19 +296,31 @@ export async function runUsEquityBacktest(
 	for (const sym of symbols) {
 		const norm = normalizeTokenizedStockContract(sym);
 		const sector = getUsEquitySector(sym);
-		const [raw1h, raw15m] = await Promise.all([
-			client.getFuturesCandles(norm.contract, "1h", limit1h).catch(() => []),
-			client.getFuturesCandles(norm.contract, "15m", limit15m).catch(() => []),
+		const [bars1h, bars15m] = await Promise.all([
+			fetchPaginatedCandles(client, norm.contract, "1h", target1h),
+			has15mStrategy ? fetchPaginatedCandles(client, norm.contract, "15m", target15m) : Promise.resolve([]),
 		]);
-		const bars1h = normalizeEquityCandles(raw1h);
-		const bars15m = normalizeEquityCandles(raw15m);
 		if (bars1h.length < 70) {
 			warnings.push(`${sym}: 1h 历史 K 线不足 (${bars1h.length} 根)，已跳过`);
 			continue;
 		}
 
-		// Step bar-by-bar over 1h closed bars (strictly causal: no future data visible)
-		const startIdx = Math.max(120, bars1h.length - days * 24);
+		// 预先过滤周末薄流动性 K 线并保留完整因果顺序，避免在步进循环内反复做时区解析
+		const weekday1h = filterEquityCandlesBySession(bars1h, "weekday_only", 30);
+		const weekday15m = bars15m.length ? filterEquityCandlesBySession(bars15m, "weekday_only", 30) : [];
+		const use15mStep = has15mStrategy && bars15m.length >= 80;
+		const stepBars = use15mStep ? bars15m : bars1h;
+		const stepMs = use15mStep ? 15 * 60_000 : 3_600_000;
+		const windowStartMs = stepBars[stepBars.length - 1].t - days * 86_400_000;
+		const minWarmupIdx = use15mStep ? Math.min(stepBars.length - 1, 100) : Math.min(stepBars.length - 1, 120);
+		let startIdx = minWarmupIdx;
+		for (let k = minWarmupIdx; k < stepBars.length; k++) {
+			if (stepBars[k].t >= windowStartMs) {
+				startIdx = k;
+				break;
+			}
+		}
+
 		let openPos: {
 			strategy: UsEquityQuantStrategyId;
 			side: "long" | "short";
@@ -270,13 +336,32 @@ export async function runUsEquityBacktest(
 			riskUsd: number;
 		} | null = null;
 
-		let ptr15m = 0;
-		for (let i = startIdx; i < bars1h.length; i++) {
-			const bar = bars1h[i];
+		let ptrW1h = 0;
+		let ptrW15m = 0;
+		let ptrSpy = 0;
+		let ptrQqq = 0;
+		let lastEvaluated4hBarTime = 0;
+
+		for (let i = startIdx; i < stepBars.length; i++) {
+			if ((i - startIdx) % 24 === 0) await yieldToEventLoop();
+			const bar = stepBars[i];
+			const barCloseMs = bar.t + stepMs;
 			barsEvaluated += 1;
-			while (ptr15m < bars15m.length && bars15m[ptr15m].t <= bar.t) {
-				ptr15m += 1;
+
+			// 严格因果推进已闭合 K 线指针（仅可见 closeTime <= barCloseMs 的 K 线）
+			while (ptrW1h < weekday1h.length && weekday1h[ptrW1h].t + 3_600_000 <= barCloseMs) {
+				ptrW1h += 1;
 			}
+			while (ptrW15m < weekday15m.length && weekday15m[ptrW15m].t + 900_000 <= barCloseMs) {
+				ptrW15m += 1;
+			}
+			while (ptrSpy < spyTrendSeries.length && spyTrendSeries[ptrSpy].t + 3_600_000 <= barCloseMs) {
+				ptrSpy += 1;
+			}
+			while (ptrQqq < qqqTrendSeries.length && qqqTrendSeries[ptrQqq].t + 3_600_000 <= barCloseMs) {
+				ptrQqq += 1;
+			}
+
 			const session = classifyTokenizedStockSession(new Date(bar.t));
 			const sessionRisk = getSessionRiskProfile(session);
 
@@ -305,7 +390,7 @@ export async function runUsEquityBacktest(
 				} else if (holdingHours >= maxHoldingHours) {
 					exitPrice = bar.c;
 					exitReason = "max_holding";
-				} else if (i === bars1h.length - 1) {
+				} else if (i === stepBars.length - 1) {
 					exitPrice = bar.c;
 					exitReason = "end_of_test";
 				}
@@ -358,25 +443,38 @@ export async function runUsEquityBacktest(
 			if (!sessionRisk.allowNewEntries) continue;
 			if (session.session === "overnight" && !allowOvernightEntries) continue;
 			if (weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) continue;
+			if (ptrW1h < 52) continue;
 
-			const slice1h = bars1h.slice(Math.max(0, i - 179), i + 1);
-			const slice15m = bars15m.slice(Math.max(0, ptr15m - 120), ptr15m);
-			const spyTrend = computeBenchmarkTrendAt(spyBars, bar.t);
-			const qqqTrend = computeBenchmarkTrendAt(qqqBars, bar.t);
+			const latestClosed1hTime = weekday1h[ptrW1h - 1].t;
+			const isNew1hClose = latestClosed1hTime > lastEvaluated4hBarTime;
+			const strategiesForBar = use15mStep
+				? enabledStrategies.filter((st) => st !== "midterm_4h_trend" || isNew1hClose)
+				: enabledStrategies;
+			if (!strategiesForBar.length) continue;
+			if (isNew1hClose && strategiesForBar.includes("midterm_4h_trend")) {
+				lastEvaluated4hBarTime = latestClosed1hTime;
+			}
+
+			const slice1h = weekday1h.slice(Math.max(0, ptrW1h - 180), ptrW1h);
+			const slice15m = weekday15m.slice(Math.max(0, ptrW15m - 120), ptrW15m);
+			const spyTrend: BenchmarkTrend = ptrSpy > 0 ? spyTrendSeries[ptrSpy - 1].trend : "unknown";
+			const qqqTrend: BenchmarkTrend = ptrQqq > 0 ? qqqTrendSeries[ptrQqq - 1].trend : "unknown";
 
 			const quantEval = evaluateUsEquityQuantSignals({
 				symbol: sym,
 				candles15m: slice15m,
 				candles1h: slice1h,
-				enabledStrategies,
+				enabledStrategies: strategiesForBar,
 				stopAtrMult,
 				takeProfitRMultiple,
 				tickSize: 0.01,
-				nowMs: bar.t + 60_000,
+				nowMs: barCloseMs,
 				session,
 				benchmarkTrend: { spy: spyTrend, qqq: qqqTrend },
+				spreadBps: 2,
 				feeBpsPerSide,
 				slippageBpsPerSide,
+				preFiltered: true,
 			});
 
 			const sig = quantEval.bestSignal;

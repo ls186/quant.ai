@@ -150,6 +150,72 @@ try {
 	});
 	assert.equal(qEvalBlockedByBenchmark.bestSignal, null, "Counter-trend long signal must be filtered when both SPY & QQQ are bearish");
 
+	// 3b. Dedicated US Equity 15m Trend Pullback & Volatility Breakout (deadlock-free)
+	const bars15mPullback: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	let px15 = 120;
+	for (let i = 0; i < 60; i++) {
+		const t = fridayRegular - (60 - i) * 900_000;
+		const o = px15;
+		let c = px15 + 0.18;
+		let l = o - 0.15;
+		let h = c + 0.15;
+		let v = 1000;
+		if (i === 58) {
+			c = px15 - 1.3;
+			l = c - 0.5;
+			h = o + 0.1;
+		} else if (i === 59) {
+			c = px15 + 1.65;
+			l = px15 - 0.4;
+			h = c + 0.25;
+			v = 1400;
+		}
+		bars15mPullback.push({ t, o, h, l, c, v });
+		px15 = c;
+	}
+	const pbEval = evaluateUsEquityQuantSignals({
+		symbol: "MSTRUSDT",
+		candles15m: bars15mPullback,
+		candles1h: trend1h,
+		enabledStrategies: ["trend_pullback"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: fridayRegular,
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+		spreadBps: 2,
+	});
+	assert.ok(pbEval.bestSignal, `15m trend_pullback must trigger on valid US equity pullback: ${JSON.stringify(pbEval.diagnostics)}`);
+	assert.equal(pbEval.bestSignal?.strategy, "trend_pullback");
+	assert.equal(pbEval.bestSignal?.side, "long");
+
+	const bars15mBreakout: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+	for (let i = 0; i < 60; i++) {
+		const t = fridayRegular - (60 - i) * 900_000;
+		if (i < 59) {
+			const base = 150 + Math.sin(i / 3) * 0.55;
+			bars15mBreakout.push({ t, o: base - 0.2, h: base + 0.55, l: base - 0.55, c: base + 0.1, v: 1000 });
+		} else {
+			// Tight consolidation breakout above 20-bar high (~151.1) with volume surge
+			bars15mBreakout.push({ t, o: 150.7, h: 151.7, l: 150.6, c: 151.55, v: 2200 });
+		}
+	}
+	const vbEval = evaluateUsEquityQuantSignals({
+		symbol: "NVDAUSDT",
+		candles15m: bars15mBreakout,
+		candles1h: trend1h,
+		enabledStrategies: ["volatility_breakout"],
+		stopAtrMult: 1.8,
+		takeProfitRMultiple: 2.2,
+		nowMs: fridayRegular,
+		session: classifyTokenizedStockSession(new Date(fridayRegular)),
+		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
+		spreadBps: 2,
+	});
+	assert.ok(vbEval.bestSignal, `15m volatility_breakout must trigger on tight range volume breakout: ${JSON.stringify(vbEval.diagnostics)}`);
+	assert.equal(vbEval.bestSignal?.strategy, "volatility_breakout");
+	assert.equal(vbEval.bestSignal?.side, "long");
+
 	// 4. Risk guards: overnight block, pre-weekend block, sector cap, and breakeven stop re-anchor
 	const overnightRisk = await tradingService.evaluateTokenizedStockContractRisk({
 		symbol: "NVDAUSDT",

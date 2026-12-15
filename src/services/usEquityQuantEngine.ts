@@ -2,7 +2,6 @@ import {
 	DEFAULT_QUANT_CONFIG,
 	type QuantConfig,
 	type StrategyId,
-	evaluateStrategies,
 } from "../quant/strategies";
 import { alignOrderPrice } from "../utils/orderUtils";
 import {
@@ -84,6 +83,8 @@ export interface UsEquityQuantOptions {
 	spreadBps?: number;
 	feeBpsPerSide?: number;
 	slippageBpsPerSide?: number;
+	/** 回测场景已预先剔除周末休市 K 线时置为 true，避免逐根重复做时区过滤 */
+	preFiltered?: boolean;
 }
 
 function num(value: unknown, fallback = 0): number {
@@ -212,6 +213,299 @@ export function createUsEquityQuantConfig(options: {
 	};
 }
 
+function computeMean(values: number[]): number {
+	return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+}
+
+/**
+ * 美股永续专属 15m 趋势回踩策略：
+ * - 1H 趋势方向（EMA20/EMA50 分离 >= 0.20% 且斜率同向）
+ * - 15m 回踩 EMA20 支撑/阻力区并顺势收盘确认 + 量能不萎缩
+ * - 按美股真实点差与用户配置的止损/止盈倍数核算扣费后净优势与净盈亏比，避免加密 1% 硬止损封顶与 15bps 虚高点差造成的死锁
+ */
+function evaluateTrendPullback15mEquitySignal(input: {
+	symbol: string;
+	sector: { id: string; label: string };
+	bars15m: NormalizedEquityCandle[];
+	bars1h: NormalizedEquityCandle[];
+	stopAtrMult: number;
+	takeProfitRMultiple: number;
+	tickSize: number;
+	costBpsRoundTrip: number;
+}): { signal: UsEquityQuantSignal | null; regime: string; reason: string } {
+	if (input.bars15m.length < 30 || input.bars1h.length < 52) {
+		return { signal: null, regime: "neutral", reason: "15m/1h 有效K线样本不足" };
+	}
+	const closes1h = input.bars1h.map((b) => b.c);
+	const ema20_1h = computeEma(closes1h, 20);
+	const ema20_1hPrev = computeEma(closes1h.slice(0, -1), 20);
+	const ema50_1h = computeEma(closes1h, 50);
+	const last1h = input.bars1h[input.bars1h.length - 1];
+	if (!ema20_1h || !ema20_1hPrev || !ema50_1h || !last1h) {
+		return { signal: null, regime: "neutral", reason: "小时均线指标尚未就绪" };
+	}
+
+	const sep1h = (ema20_1h - ema50_1h) / ema50_1h;
+	const regime = Math.abs(sep1h) < 0.002 ? "range" : sep1h > 0 ? "trend_up" : "trend_down";
+	if (regime === "range") {
+		return { signal: null, regime, reason: "1H 均线纠缠，无明确趋势方向" };
+	}
+
+	const side: "long" | "short" = regime === "trend_up" ? "long" : "short";
+	const slopeAligned =
+		side === "long"
+			? ema20_1h >= ema20_1hPrev && last1h.c >= ema20_1h * 0.998
+			: ema20_1h <= ema20_1hPrev && last1h.c <= ema20_1h * 1.002;
+	if (!slopeAligned) {
+		return {
+			signal: null,
+			regime,
+			reason: side === "long" ? "1H 均线已拐头向下" : "1H 均线已拐头向上",
+		};
+	}
+
+	const closes15m = input.bars15m.map((b) => b.c);
+	const ema20_15m = computeEma(closes15m, 20);
+	const atr15m = computeAtr14(input.bars15m);
+	const last15m = input.bars15m[input.bars15m.length - 1];
+	const prev15m = input.bars15m[input.bars15m.length - 2];
+	const hist20 = input.bars15m.slice(-21, -1);
+	const avgVol20 = computeMean(hist20.map((b) => b.v));
+
+	if (!ema20_15m || !atr15m || !last15m || !prev15m || !(avgVol20 > 0)) {
+		return { signal: null, regime, reason: "15m 回踩指标或量能样本不足" };
+	}
+
+	const entry = last15m.c;
+	const atrPct = atr15m / entry;
+	if (!(atrPct > 0.0008 && atrPct < 0.04)) {
+		return { signal: null, regime, reason: `15m ATR 波动 ${(atrPct * 100).toFixed(2)}% 超出有效范围` };
+	}
+
+	const touchBand = atr15m * 0.3;
+	const touched =
+		side === "long"
+			? Math.min(last15m.l, prev15m.l) <= ema20_15m + touchBand
+			: Math.max(last15m.h, prev15m.h) >= ema20_15m - touchBand;
+	if (!touched) {
+		return {
+			signal: null,
+			regime,
+			reason: side === "long" ? "15m 尚未回踩触及 EMA20 支撑区" : "15m 尚未反抽触及 EMA20 阻力区",
+		};
+	}
+
+	const reclaimed =
+		side === "long"
+			? last15m.c > ema20_15m && last15m.c > prev15m.c
+			: last15m.c < ema20_15m && last15m.c < prev15m.c;
+	if (!reclaimed) {
+		return {
+			signal: null,
+			regime,
+			reason: side === "long" ? "15m 收盘尚未顺势收复均线" : "15m 收盘尚未顺势跌破均线",
+		};
+	}
+
+	const volRatio = last15m.v / avgVol20;
+	if (volRatio < 0.65) {
+		return { signal: null, regime, reason: `回踩确认量能偏弱 (${volRatio.toFixed(2)}x)` };
+	}
+
+	const stopDist = Math.max(atr15m * input.stopAtrMult, entry * 0.0045);
+	const rawStop = side === "long" ? entry - stopDist : entry + stopDist;
+	const rawTp =
+		side === "long"
+			? entry + stopDist * input.takeProfitRMultiple
+			: entry - stopDist * input.takeProfitRMultiple;
+	const stopLoss = alignOrderPrice(rawStop, input.tickSize, side === "long" ? "down" : "up");
+	const takeProfit = alignOrderPrice(rawTp, input.tickSize, side === "long" ? "up" : "down");
+	const actualStopDist = Math.abs(entry - stopLoss);
+	const actualTpDist = Math.abs(takeProfit - entry);
+	const costFraction = input.costBpsRoundTrip / 10_000;
+	const riskPct = actualStopDist / entry;
+	const rewardPct = actualTpDist / entry;
+	const netEdgeBps = (rewardPct - costFraction) * 10_000;
+	const netRewardRisk = riskPct + costFraction > 0 ? (rewardPct - costFraction) / (riskPct + costFraction) : 0;
+
+	if (netEdgeBps < 10 || netRewardRisk < 1.35) {
+		return {
+			signal: null,
+			regime,
+			reason: `15m 扣费空间不足 (净空间 ${netEdgeBps.toFixed(1)} bps · 净RR ${netRewardRisk.toFixed(2)})`,
+		};
+	}
+
+	const alignedLimit = alignOrderPrice(ema20_15m, input.tickSize, side === "long" ? "down" : "up");
+	const validSuggestedLimit =
+		(side === "long" && alignedLimit < entry && alignedLimit > stopLoss) ||
+		(side === "short" && alignedLimit > entry && alignedLimit < stopLoss)
+			? alignedLimit
+			: undefined;
+
+	const trendScore = Math.min(20, Math.abs(sep1h) * 2500);
+	const score = Number(
+		Math.max(50, Math.min(96, 54 + trendScore + Math.min(14, netEdgeBps * 0.12) + Math.min(8, volRatio * 4))).toFixed(2),
+	);
+
+	return {
+		regime,
+		reason: "15m 顺势回踩 EMA20 命中",
+		signal: {
+			symbol: input.symbol,
+			strategy: "trend_pullback",
+			side,
+			entry: Number(entry.toFixed(4)),
+			...(validSuggestedLimit ? { suggestedLimitPrice: validSuggestedLimit } : {}),
+			stopLoss,
+			takeProfit,
+			rewardRisk: Number(netRewardRisk.toFixed(2)),
+			edgeBps: Number(netEdgeBps.toFixed(2)),
+			score,
+			regime,
+			reason: `1H EMA20/50 ${side === "long" ? "多头" : "空头"}趋势 + 15m 回踩 EMA20 收复 (量比 ${volRatio.toFixed(2)}x)`,
+			sector: input.sector,
+		},
+	};
+}
+
+/**
+ * 美股永续专属 15m 波动突破策略：
+ * - 前 20 根 15m 区间充分收敛（宽幅 < 4.5% 且 <= 8.5×ATR），过滤末段追高
+ * - 当前 15m 放量（>= 1.25x 均量）收盘突破前 20 根高/低点，且不逆 1H 强趋势
+ * - 按美股真实点差与用户配置的止损/止盈倍数核算扣费后净空间与净盈亏比
+ */
+function evaluateVolatilityBreakout15mEquitySignal(input: {
+	symbol: string;
+	sector: { id: string; label: string };
+	bars15m: NormalizedEquityCandle[];
+	bars1h: NormalizedEquityCandle[];
+	stopAtrMult: number;
+	takeProfitRMultiple: number;
+	tickSize: number;
+	costBpsRoundTrip: number;
+}): { signal: UsEquityQuantSignal | null; regime: string; reason: string } {
+	if (input.bars15m.length < 30 || input.bars1h.length < 52) {
+		return { signal: null, regime: "neutral", reason: "15m/1h 有效K线样本不足" };
+	}
+	const closes1h = input.bars1h.map((b) => b.c);
+	const ema20_1h = computeEma(closes1h, 20);
+	const ema50_1h = computeEma(closes1h, 50);
+	const last1h = input.bars1h[input.bars1h.length - 1];
+	const atr15m = computeAtr14(input.bars15m);
+	const last15m = input.bars15m[input.bars15m.length - 1];
+	const hist20 = input.bars15m.slice(-21, -1);
+	const avgVol20 = computeMean(hist20.map((b) => b.v));
+
+	if (!ema20_1h || !ema50_1h || !last1h || !atr15m || !last15m || !(avgVol20 > 0)) {
+		return { signal: null, regime: "neutral", reason: "15m 突破指标或量能样本不足" };
+	}
+
+	const sep1h = (ema20_1h - ema50_1h) / ema50_1h;
+	const regime = Math.abs(sep1h) < 0.002 ? "range" : sep1h > 0 ? "trend_up" : "trend_down";
+	const entry = last15m.c;
+	const atrPct = atr15m / entry;
+	if (!(atrPct > 0.0008 && atrPct < 0.04)) {
+		return { signal: null, regime, reason: `15m ATR 波动 ${(atrPct * 100).toFixed(2)}% 超出有效范围` };
+	}
+
+	const high20 = Math.max(...hist20.map((b) => b.h));
+	const low20 = Math.min(...hist20.map((b) => b.l));
+	const rangeWidth = high20 - low20;
+	const rangePct = rangeWidth / entry;
+	const rangeAtr = atr15m > 0 ? rangeWidth / atr15m : 99;
+	if (rangePct >= 0.045 || rangeAtr > 8.5) {
+		return {
+			signal: null,
+			regime,
+			reason: `前20根区间未收敛 (${(rangePct * 100).toFixed(2)}% / ${rangeAtr.toFixed(1)}×ATR)`,
+		};
+	}
+
+	const volRatio = last15m.v / avgVol20;
+	if (volRatio < 1.25) {
+		return { signal: null, regime, reason: `突破量能未达门槛 (${volRatio.toFixed(2)}x < 1.25x)` };
+	}
+
+	const side: "long" | "short" | null = entry > high20 ? "long" : entry < low20 ? "short" : null;
+	if (!side) {
+		return { signal: null, regime, reason: "收盘未突破前20根高低区间" };
+	}
+
+	if ((side === "long" && regime === "trend_down") || (side === "short" && regime === "trend_up")) {
+		return { signal: null, regime, reason: "突破方向与 1H 主趋势冲突" };
+	}
+
+	const ext = side === "long" ? entry - high20 : low20 - entry;
+	const body = side === "long" ? entry - last15m.o : last15m.o - entry;
+	if (ext > atr15m * 0.9 || body > atr15m * 1.8) {
+		return { signal: null, regime, reason: "突破K线延伸过长，避免追单" };
+	}
+
+	const overextended1h =
+		side === "long" ? last1h.c > ema20_1h * 1.035 : last1h.c < ema20_1h * 0.965;
+	if (overextended1h) {
+		return { signal: null, regime, reason: "1H 价格偏离均线过远" };
+	}
+
+	const stopDist = Math.max(atr15m * input.stopAtrMult, entry * 0.0045);
+	const rawStop = side === "long" ? entry - stopDist : entry + stopDist;
+	const rawTp =
+		side === "long"
+			? entry + stopDist * input.takeProfitRMultiple
+			: entry - stopDist * input.takeProfitRMultiple;
+	const stopLoss = alignOrderPrice(rawStop, input.tickSize, side === "long" ? "down" : "up");
+	const takeProfit = alignOrderPrice(rawTp, input.tickSize, side === "long" ? "up" : "down");
+	const actualStopDist = Math.abs(entry - stopLoss);
+	const actualTpDist = Math.abs(takeProfit - entry);
+	const costFraction = input.costBpsRoundTrip / 10_000;
+	const riskPct = actualStopDist / entry;
+	const rewardPct = actualTpDist / entry;
+	const netEdgeBps = (rewardPct - costFraction) * 10_000;
+	const netRewardRisk = riskPct + costFraction > 0 ? (rewardPct - costFraction) / (riskPct + costFraction) : 0;
+
+	if (netEdgeBps < 10 || netRewardRisk < 1.35) {
+		return {
+			signal: null,
+			regime,
+			reason: `15m 突破扣费空间不足 (净空间 ${netEdgeBps.toFixed(1)} bps · 净RR ${netRewardRisk.toFixed(2)})`,
+		};
+	}
+
+	const breakoutAnchor = side === "long" ? high20 : low20;
+	const alignedLimit = alignOrderPrice(breakoutAnchor, input.tickSize, side === "long" ? "down" : "up");
+	const validSuggestedLimit =
+		(side === "long" && alignedLimit < entry && alignedLimit > stopLoss) ||
+		(side === "short" && alignedLimit > entry && alignedLimit < stopLoss)
+			? alignedLimit
+			: undefined;
+
+	const volBonus = Math.min(18, (volRatio - 1.0) * 10);
+	const score = Number(
+		Math.max(52, Math.min(97, 56 + volBonus + Math.min(14, netEdgeBps * 0.12))).toFixed(2),
+	);
+
+	return {
+		regime,
+		reason: "15m 收敛放量突破命中",
+		signal: {
+			symbol: input.symbol,
+			strategy: "volatility_breakout",
+			side,
+			entry: Number(entry.toFixed(4)),
+			...(validSuggestedLimit ? { suggestedLimitPrice: validSuggestedLimit } : {}),
+			stopLoss,
+			takeProfit,
+			rewardRisk: Number(netRewardRisk.toFixed(2)),
+			edgeBps: Number(netEdgeBps.toFixed(2)),
+			score,
+			regime,
+			reason: `前20根收敛(${rangeAtr.toFixed(1)}×ATR) + 放量(${volRatio.toFixed(2)}x)收盘突破${side === "long" ? "上沿" : "下沿"}`,
+			sector: input.sector,
+		},
+	};
+}
+
 function evaluateMidTerm4hEquitySignal(input: {
 	symbol: string;
 	sector: { id: string; label: string };
@@ -326,13 +620,25 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 	const spreadBps = options.spreadBps ?? 3;
 	const roundTripCostBps = feeBps * 2 + slipBps * 2 + spreadBps;
 
-	const raw15m = normalizeEquityCandles(options.candles15m);
-	const raw1h = normalizeEquityCandles(options.candles1h);
-	const raw4h = options.candles4h ? normalizeEquityCandles(options.candles4h) : [];
+	const raw15m = options.preFiltered
+		? (options.candles15m as NormalizedEquityCandle[])
+		: normalizeEquityCandles(options.candles15m);
+	const raw1h = options.preFiltered
+		? (options.candles1h as NormalizedEquityCandle[])
+		: normalizeEquityCandles(options.candles1h);
+	const raw4h = options.candles4h
+		? options.preFiltered
+			? (options.candles4h as NormalizedEquityCandle[])
+			: normalizeEquityCandles(options.candles4h)
+		: [];
 
-	const bars15m = filterEquityCandlesBySession(raw15m, "weekday_only", 30);
-	const bars1h = filterEquityCandlesBySession(raw1h, "weekday_only", 30);
-	const bars4h = raw4h.length ? filterEquityCandlesBySession(raw4h, "weekday_only", 25) : [];
+	const bars15m = options.preFiltered ? raw15m : filterEquityCandlesBySession(raw15m, "weekday_only", 30);
+	const bars1h = options.preFiltered ? raw1h : filterEquityCandlesBySession(raw1h, "weekday_only", 30);
+	const bars4h = raw4h.length
+		? options.preFiltered
+			? raw4h
+			: filterEquityCandlesBySession(raw4h, "weekday_only", 25)
+		: [];
 
 	const closes1h = bars1h.map((b) => b.c);
 	const ema20_1h = computeEma(closes1h, 20);
@@ -349,81 +655,66 @@ export function evaluateUsEquityQuantSignals(options: UsEquityQuantOptions): UsE
 	const coreEnabled = options.enabledStrategies.filter(
 		(s) => s === "trend_pullback" || s === "volatility_breakout",
 	);
-	const hasValid15mSpacing =
-		raw15m.length >= 60 &&
-		raw15m.at(-1)!.t - raw15m.at(-2)!.t > 0 &&
-		raw15m.at(-1)!.t - raw15m.at(-2)!.t <= 20 * 60_000;
+	const hasValid15mSeries = bars15m.length >= 30 && bars1h.length >= 52;
 
-	if (coreEnabled.length > 0 && !openCloseNoise && hasValid15mSpacing && raw1h.length >= 40) {
-		try {
-			const quantCfg = createUsEquityQuantConfig({
-				enabledStrategies: coreEnabled,
-				feeBpsPerSide: feeBps,
-				slippageBpsPerSide: slipBps,
-				maxSpreadBps: Math.max(15, spreadBps + 5),
+	if (coreEnabled.length > 0 && !openCloseNoise && hasValid15mSeries) {
+		if (coreEnabled.includes("trend_pullback")) {
+			const pbRes = evaluateTrendPullback15mEquitySignal({
+				symbol: options.symbol,
+				sector,
+				bars15m,
+				bars1h,
+				stopAtrMult: options.stopAtrMult,
+				takeProfitRMultiple: options.takeProfitRMultiple,
+				tickSize,
+				costBpsRoundTrip: roundTripCostBps,
 			});
-			const evalNow = Math.max(nowMs, raw15m.at(-1)!.t + 15 * 60_000 + 1000);
-			const coreEval = evaluateStrategies(options.symbol, raw15m, raw1h, quantCfg, evalNow, "standard");
-			regime = coreEval.regime || regime;
-			for (const strat of coreEnabled) {
-				const hit = coreEval.signals.find((s) => s.strategy === strat);
-				if (hit) {
-					const rawStop =
-						hit.side === "long"
-							? hit.entry * (1 - hit.stopPct)
-							: hit.entry * (1 + hit.stopPct);
-					const stopLoss = alignOrderPrice(rawStop, tickSize, hit.side === "long" ? "down" : "up");
-					const stopDist = Math.abs(hit.entry - stopLoss);
-					const tpRaw =
-						hit.side === "long"
-							? hit.entry + stopDist * options.takeProfitRMultiple
-							: hit.entry - stopDist * options.takeProfitRMultiple;
-					const takeProfit = alignOrderPrice(tpRaw, tickSize, hit.side === "long" ? "up" : "down");
-					const rr =
-						stopDist > 0
-							? Math.abs(takeProfit - hit.entry) / stopDist
-							: hit.stopPct > 0
-								? hit.targetPct / hit.stopPct
-								: options.takeProfitRMultiple;
-					signals.push({
-						symbol: options.symbol,
-						strategy: strat,
-						side: hit.side,
-						entry: Number(hit.entry.toFixed(4)),
-						stopLoss,
-						takeProfit,
-						rewardRisk: Number(rr.toFixed(2)),
-						edgeBps: Number(hit.edgeBps.toFixed(2)),
-						score: Number(Math.max(45, Math.min(95, 55 + hit.edgeBps * 0.45 + rr * 6)).toFixed(2)),
-						regime: coreEval.regime,
-						reason: hit.reason || `${strat} 15m 量化信号触发`,
-						sector,
-					});
-					diagnostics.push({
-						strategy: strat,
-						enabled: true,
-						triggered: true,
-						side: hit.side,
-						reason: hit.reason || "触发",
-					});
-				} else {
-					const diag = coreEval.diagnostics.find((d) => d.strategy === strat);
-					const firstFail = diag?.checks?.find((c) => c.failed.length > 0)?.failed.slice(0, 2).join(" / ");
-					diagnostics.push({
-						strategy: strat,
-						enabled: true,
-						triggered: false,
-						reason: firstFail || coreEval.reason || "未满足入场条件",
-					});
-				}
-			}
-		} catch (err) {
-			for (const strat of coreEnabled) {
+			if (pbRes.regime !== "neutral") regime = pbRes.regime;
+			if (pbRes.signal) {
+				signals.push(pbRes.signal);
 				diagnostics.push({
-					strategy: strat,
+					strategy: "trend_pullback",
+					enabled: true,
+					triggered: true,
+					side: pbRes.signal.side,
+					reason: pbRes.signal.reason,
+				});
+			} else {
+				diagnostics.push({
+					strategy: "trend_pullback",
 					enabled: true,
 					triggered: false,
-					reason: `15m 规则引擎降级跳过: ${err instanceof Error ? err.message : String(err)}`,
+					reason: pbRes.reason,
+				});
+			}
+		}
+		if (coreEnabled.includes("volatility_breakout")) {
+			const vbRes = evaluateVolatilityBreakout15mEquitySignal({
+				symbol: options.symbol,
+				sector,
+				bars15m,
+				bars1h,
+				stopAtrMult: options.stopAtrMult,
+				takeProfitRMultiple: options.takeProfitRMultiple,
+				tickSize,
+				costBpsRoundTrip: roundTripCostBps,
+			});
+			if (regime === "neutral" && vbRes.regime !== "neutral") regime = vbRes.regime;
+			if (vbRes.signal) {
+				signals.push(vbRes.signal);
+				diagnostics.push({
+					strategy: "volatility_breakout",
+					enabled: true,
+					triggered: true,
+					side: vbRes.signal.side,
+					reason: vbRes.signal.reason,
+				});
+			} else {
+				diagnostics.push({
+					strategy: "volatility_breakout",
+					enabled: true,
+					triggered: false,
+					reason: vbRes.reason,
 				});
 			}
 		}
