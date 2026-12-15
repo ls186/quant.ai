@@ -252,3 +252,64 @@ for (const scenario of manualRefusals) {
   } finally { db.close(); }
 }
 console.log(`PASS manual protected halt recovery: audited clear + preview + ${manualRefusals.length} safety guards`);
+
+// Pure read unavailability in sync_position (e.g. AbortError/timeout on exchangeInfo or getProtectiveStop before any write):
+// 1. Periodic ensureNativeProtection retries once and avoids latching a false halt on single-blip read errors.
+// 2. Persistent read unavailability still halts safely, and automatically recovers once full read-only verification succeeds.
+{
+  const { db, client, now } = await fixture(false, "short");
+  try {
+    // Clear the fixture's pre-seeded get_positions halt first
+    await recover(db, client, now);
+    assert.equal(await getAccountHalt(db), null);
+
+    // Single transient read timeout on getProtectiveStop during periodic sync -> retried once, NO halt!
+    let stopReads = 0;
+    const origGetStop = client.getProtectiveStop;
+    client.getProtectiveStop = async (...args: any[]) => {
+      stopReads++;
+      if (stopReads === 1) throw new ExchangeReadUnavailableError("Binance GET /fapi/v1/algoOrder 请求失败: AbortError: This operation was aborted");
+      return origGetStop(...args);
+    };
+    await ensureNativeProtection(db, client);
+    assert.equal(stopReads, 2, "periodic sync_position must retry once on transient ExchangeReadUnavailableError");
+    assert.equal(await getAccountHalt(db), null, "single transient read blip must not trigger false account_halt");
+
+    // Persistent read unavailability (both attempts fail) -> halts safely AND allows automatic recovery once exchange recovers
+    client.getProtectiveStop = async () => {
+      throw new ExchangeReadUnavailableError("Binance GET /fapi/v1/algoOrder 请求失败: AbortError: This operation was aborted");
+    };
+    await assert.rejects(() => ensureNativeProtection(db, client), /原生止损 sync_position/);
+    const halt = await getAccountHalt(db);
+    assert(halt && halt.reason === "native_stop_verification_failed" && !halt.closeRequired);
+    const diagRow = (await db.execute("SELECT value FROM system_config WHERE key='safety:native_protection_failure'")).rows[0];
+    const diag = JSON.parse(String(diagRow.value));
+    assert.equal(diag.stage, "sync_position");
+    assert.equal(diag.kind, "exchange_read_unavailable");
+    assert.equal(diag.autoRecoveryBlocked, 0);
+
+    // Once read recovers, automatic recovery clears the technical halt after full verification
+    client.getProtectiveStop = origGetStop;
+    assert.equal(await recover(db, client, Date.now() + 120_000), true, "sync_position pure read timeout must auto-recover");
+    assert.equal(await getAccountHalt(db), null);
+
+    // Non-read protection failure (e.g. stop unexpectedly missing and placement fails with read timeout after write)
+    // MUST remain autoRecoveryBlocked = 1 and refuse automatic recovery.
+    let stopLookup = 0;
+    client.getProtectiveStop = async () => {
+      stopLookup++;
+      if (stopLookup === 1) return null; // triggers placeProtectiveStop (wroteExchange = true)
+      throw new ExchangeReadUnavailableError("post-write verify timeout");
+    };
+    client.placeProtectiveStop = async () => "43";
+    await assert.rejects(() => ensureNativeProtection(db, client));
+    const postWriteDiag = JSON.parse(
+      String((await db.execute("SELECT value FROM system_config WHERE key='safety:native_protection_failure'")).rows[0].value),
+    );
+    assert.equal(postWriteDiag.kind, "protection_verification_failed");
+    assert.equal(postWriteDiag.autoRecoveryBlocked, 1);
+    client.getProtectiveStop = origGetStop;
+    assert.equal(await recover(db, client, Date.now() + 240_000), false, "post-write read failure must NOT auto-recover");
+  } finally { db.close(); }
+}
+console.log("PASS sync_position transient read retry & automatic recovery regression");

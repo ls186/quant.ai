@@ -146,7 +146,7 @@ export async function readProtectedHaltRecoveryPreview(db: Reader): Promise<Prot
 export function isTransientReadHalt(halt: AccountHalt, failure: any): boolean {
   return halt.reason === "native_stop_verification_failed" && !halt.closeRequired &&
     failure?.haltTriggeredAt === (halt.initialTriggeredAt ?? halt.triggeredAt) &&
-    failure.kind === "exchange_read_unavailable" && failure.stage === "get_positions" && !failure.autoRecoveryBlocked;
+    failure.kind === "exchange_read_unavailable" && ["get_positions", "sync_position"].includes(failure.stage) && !failure.autoRecoveryBlocked;
 }
 
 function positive(value: unknown): number {

@@ -32,7 +32,7 @@ import { exchangeRateLimiter, noteExchangeRateLimit, type ExchangeEndpointGroup 
 
 const logger = createLogger({ name: "binance-client", level: "info" });
 type ExchangeInfoRead = Awaited<ReturnType<typeof captureReadProvenance<any>>>;
-const exchangeInfoCache = new Map<boolean, { read: ExchangeInfoRead; expiresAt: number }>();
+const exchangeInfoCache = new Map<boolean, { read: ExchangeInfoRead; expiresAt: number; staleUntil: number }>();
 const exchangeInfoInFlight = new Map<boolean, Promise<ExchangeInfoRead>>();
 
 class PreparationReadTimeoutError extends OrderNotSubmittedError {}
@@ -284,11 +284,14 @@ export class BinanceClient {
             continue;
           }
           // 中文注释：5xx 服务端错误可重试（指数退避）；418/403 表示 IP 或访问受限，直接抛错；其它错误解析 code/msg 便于排查
-          if (res.status >= 500 && i < maxRetries) {
-            const delay = 500 * Math.pow(2, i) + Math.floor(Math.random() * 300);
-            logger.warn(`服务端错误(HTTP ${res.status}), 延迟 ${delay}ms 后重试 ${i + 1}/${maxRetries}: GET ${endpoint}`);
-            await new Promise(r => setTimeout(r, delay));
-            continue;
+          if (res.status >= 500) {
+            if (i < maxRetries) {
+              const delay = 500 * Math.pow(2, i) + Math.floor(Math.random() * 300);
+              logger.warn(`服务端错误(HTTP ${res.status}), 延迟 ${delay}ms 后重试 ${i + 1}/${maxRetries}: GET ${endpoint}`);
+              await new Promise(r => setTimeout(r, delay));
+              continue;
+            }
+            throw new ExchangeReadUnavailableError(`Binance GET ${endpoint} 暂不可用: HTTP ${res.status}`);
           }
           if (res.status === 418 || res.status === 403) {
             throw new Error(`访问受限(HTTP ${res.status}): ${text || "Binance 可能限制了该 IP 或权限"}`);
@@ -303,6 +306,7 @@ export class BinanceClient {
         }
         return text ? JSON.parse(text) : {};
       } catch (error: any) {
+        if (error instanceof ExchangeReadUnavailableError) throw error;
         if (this.preparationReads?.getStore()) throw error;
         lastError = error;
         const isDnsError = typeof error?.message === "string" && (error.message.includes("ENOTFOUND") || error.message.includes("getaddrinfo"));
@@ -314,12 +318,19 @@ export class BinanceClient {
             continue;
           }
         }
-        const isNetworkError = error?.name === "TypeError" || error?.name === "AbortError" || (typeof error?.message === "string" && (error.message.includes("fetch failed") || error.message.includes("socket disconnected")));
+        const causeCode = String(error?.cause?.code || "");
+        const msgText = tradingErrorMessage(error, [this.apiKey, this.apiSecret]);
+        const isNetworkError = error?.name === "TypeError" || error?.name === "AbortError" || error?.name === "TimeoutError"
+          || msgText.includes("fetch failed") || msgText.includes("socket disconnected")
+          || ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(causeCode);
         if (isNetworkError && i < maxRetries) {
           const delay = 400 * Math.pow(2, i) + Math.floor(Math.random() * 200);
-          logger.warn(`请求失败，网络重试 ${i + 1}/${maxRetries}: GET ${endpoint} - ${error.name || "Error"}: ${error.message || "unknown"}`);
+          logger.warn(`请求失败，网络重试 ${i + 1}/${maxRetries}: GET ${endpoint} - ${error.name || "Error"}: ${msgText}`);
           await new Promise(r => setTimeout(r, delay));
           continue;
+        }
+        if (isNetworkError) {
+          throw new ExchangeReadUnavailableError(`Binance GET ${endpoint} 请求失败: ${error?.name || "Error"}: ${msgText}${causeCode ? ` (${causeCode})` : ""}`);
         }
         throw error;
       }
@@ -1184,17 +1195,30 @@ export class BinanceClient {
   }
 
   private async readSharedExchangeInfo(): Promise<ExchangeInfoRead> {
+    const now = Date.now();
     const cached = exchangeInfoCache.get(this.isTestnet);
-    if (cached && cached.expiresAt > Date.now()) return cached.read;
+    if (cached && cached.expiresAt > now) return cached.read;
     const pending = exchangeInfoInFlight.get(this.isTestnet);
     if (pending) return pending;
     const load = captureReadProvenance(() => this.publicFetch("/fapi/v1/exchangeInfo", {}, 2), true);
     exchangeInfoInFlight.set(this.isTestnet, load);
     try {
       const read = await load;
-      if (Array.isArray(read.value?.symbols) && read.value.symbols.length)
-        exchangeInfoCache.set(this.isTestnet, { read, expiresAt: Date.now() + 5000 });
+      if (Array.isArray(read.value?.symbols) && read.value.symbols.length) {
+        const refreshedAt = Date.now();
+        exchangeInfoCache.set(this.isTestnet, {
+          read,
+          expiresAt: refreshedAt + 60_000,
+          staleUntil: refreshedAt + 10 * 60_000,
+        });
+      }
       return read;
+    } catch (error) {
+      if (error instanceof ExchangeReadUnavailableError && cached && cached.staleUntil > Date.now()) {
+        logger.warn({ err: error.message }, "Binance exchangeInfo 刷新暂不可用，短期回退使用近期已核验合约规格缓存");
+        return cached.read;
+      }
+      throw error;
     } finally {
       exchangeInfoInFlight.delete(this.isTestnet);
     }

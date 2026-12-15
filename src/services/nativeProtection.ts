@@ -9,7 +9,7 @@ import { recordQuantProtection } from "../quant/protectionEvidence";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { quantEnvironment } from "../quant/environment";
 import { NativeProtectionError, recordNativeProtectionFailure } from "./nativeProtectionFailure";
-import { PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
+import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
 import { createLogger } from "../utils/loggerUtils";
 export { NATIVE_PROTECTION_FAILURE_KEY } from "./nativeProtectionFailure";
 import { alignContractPrice } from "../utils/orderUtils";
@@ -308,13 +308,24 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     const startedAt = snapshotStartedAt;
     let checkedRows: Array<Record<string, any>> = [];
     let verifiedStop: { id: string; price: number; details: ProtectiveStopDetails } | undefined;
+    let wroteExchange = false;
+    const readWithTransientRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (opening || wroteExchange || !(err instanceof ExchangeReadUnavailableError)) throw err;
+        logger.warn({ contract, side, err: err.message }, "原生止损只读巡检遇到瞬时不可用，400ms 后重试一次");
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return fn();
+      }
+    };
     const task = (async () => {
       const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
       checkedRows = rows.rows;
       await assertNativeProtectionPointers(db, environment, { contract, side });
       if (opening && checkedRows.length) throw new Error("同侧仓位已有本地归属，不能按单笔成交调整全仓止损");
       const price = opening ? alignContractPrice(opening.stopPrice, await client.getContractInfo(contract), side === "long" ? "up" : "down")
-        : await getRequiredNativeStopPrice(db, client, position, side, rows.rows);
+        : await readWithTransientRetry(() => getRequiredNativeStopPrice(db, client, position, side, rows.rows));
       const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
       let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
       if (state.contract !== contract || state.side !== side) throw new Error("原生保护本地归属冲突");
@@ -362,7 +373,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           delete state.pending; await save(intent, "closed");
         }
       }
-      const current = state.id ? await client.getProtectiveStop!(contract, state.id) : null;
+      const current = state.id ? await readWithTransientRetry(() => client.getProtectiveStop!(contract, state.id)) : null;
       if (protectiveStopMatches(current, { contract, side, price })) { await accept(current!); return; }
       const adoptOrAmend = async (existing: ProtectiveStopDetails | null) => {
         if (!existing) return false;
@@ -377,6 +388,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           if (state.id && existing.id === state.id) {
             logger.info({ contract, side, oldId: existing.id, oldPrice: existing.triggerPrice, newPrice: price },
               "交易所不支持原生止损改单，先撤回本系统已追踪旧止损后重建目标止损");
+            wroteExchange = true;
             await cancel(contract, existing.id);
             state.id = undefined;
             state.price = undefined;
@@ -388,6 +400,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         assertEnvironment(state);
         state.pending = { clientOrderId: newNativeProtectionId(), id: existing.id, operation: "amend", price, createdAt: Date.now() };
         await prepareNativeProtection(db, key, state);
+        wroteExchange = true;
         try { await client.amendProtectiveStop(contract, existing.id, side, price, state.pending.clientOrderId); }
         catch (error) {
           if (!(error instanceof ProtectiveStopTriggerCrossedError) || (state.id && state.id !== existing.id)) throw error;
@@ -407,6 +420,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       await prepareNativeProtection(db, key, state);
       assertEnvironment(state);
       let id: string;
+      wroteExchange = true;
       try { id = await client.placeProtectiveStop!(contract, side, price, state.pending.clientOrderId); }
       catch (error) {
         if (!(error instanceof ProtectiveStopAlreadyExistsError) && !(error instanceof ProtectiveStopTriggerCrossedError) &&
@@ -515,7 +529,11 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       await recordQuantProtection(db, checkedRows, { contract, side, startedAt, stop: verifiedStop });
     } catch (error) {
       if (opening && error instanceof ProtectiveStopTriggerCrossedError) throw error;
-      const failure=new NativeProtectionError("sync_position",contract,error);
+      // Only a pure pre-write read failure may stay classified as exchange_read_unavailable.
+      const classifiedCause = wroteExchange && error instanceof ExchangeReadUnavailableError
+        ? new Error(error.message)
+        : error;
+      const failure=new NativeProtectionError("sync_position",contract,classifiedCause);
       await failed(`${contract}:${side}`, failure);
       try { await recordQuantProtection(db, checkedRows, { contract, side, startedAt, error: failure.message }); }
       catch (auditError) { await failed(`${contract}:${side}:audit`, new NativeProtectionError("protection_audit",contract,auditError)); }
@@ -602,6 +620,29 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   // Also surface orphaned submissions with neither a position nor an operational pointer.
   try { await assertNativeProtectionPointers(db, environment); }
   catch (error) { await failed("journal", new NativeProtectionError("journal",undefined,error)); }
-  if (failures.length) throw new AggregateError(failures.map(item => item.error),
-    `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
+  if (failures.length) {
+    if (
+      failures.every(
+        (item) =>
+          item.scope !== "account_halt" &&
+          item.error instanceof NativeProtectionError &&
+          item.error.stage === "sync_position" &&
+          item.error.kind === "exchange_read_unavailable",
+      )
+    ) {
+      throw failures.length === 1
+        ? failures[0].error
+        : new NativeProtectionError(
+            "sync_position",
+            undefined,
+            new ExchangeReadUnavailableError(
+              failures
+                .map((item) => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`)
+                .join("; "),
+            ),
+          );
+    }
+    throw new AggregateError(failures.map(item => item.error),
+      `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
+  }
 }
