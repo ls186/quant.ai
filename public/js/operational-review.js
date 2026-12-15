@@ -25,17 +25,9 @@
     idle: t('待机'),
     disabled: t('已关闭'),
   });
-  const outcomeLabels = () => ({
-    stale: t('快照已过期，请重新预演'),
-    blocked: t('当前条件存在阻塞'),
-    unknown: t('运行状态尚不可核验'),
-    degraded: t('运行存在降级项，请检查'),
-    waiting_signal: t('等待策略信号'),
-    requires_execution_checks: t('候选仍需完整执行核验'),
-  });
 
-  let loading, previewBusy = false, generation = 0, expiry = 0, expiryTimer;
-  let lastDiagnostics = null, lastPreview = null, activeHistoryId = null;
+  let loading, generation = 0, expiry = 0, expiryTimer;
+  let lastDiagnostics = null;
   const token = () => sessionStorage.getItem('auth_token') || '';
 
   async function request(path, options = {}) {
@@ -44,7 +36,7 @@
       ...options,
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-      signal: AbortSignal.timeout(options.method ? 180000 : 15000),
+      signal: AbortSignal.timeout(15000),
     });
     const data = await res.json();
     if (!res.ok || !data.success) throw new Error(data.message || t('读取失败，状态未知'));
@@ -347,15 +339,8 @@
   function clear() {
     generation++;
     lastDiagnostics = null;
-    lastPreview = null;
-    activeHistoryId = null;
     expiry = 0;
     unknown(t('登录后查看运行诊断'), false);
-    el('preview-output').replaceChildren();
-    el('preview-history').replaceChildren();
-    el('preview-message').textContent = '';
-    el('preview-download').disabled = true;
-    el('preview-model').checked = false;
   }
 
   async function refresh() {
@@ -370,177 +355,12 @@
     return loading;
   }
 
-  function detail(title, value) {
-    const node = make('details', '');
-    node.append(make('summary', title), make('pre', typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
-    return node;
-  }
-
-  function renderPreviewResult(p, isReplay = false) {
-    if (!p) return;
-    lastPreview = p;
-    activeHistoryId = p.id || null;
-    el('preview-download').disabled = false;
-    const oLabels = outcomeLabels();
-    const isUsEq = p.market === 'us_equity' || p.scope === 'us_equity_preview';
-    const prefix = isReplay ? `${t('历史回放')} · ` : '';
-    const statusText = p.status === 'completed' ? t('预演完成') : p.status === 'stale' ? t('配置或数据已变化，请重试') : t('模型未通过预演');
-    el('preview-message').textContent = `${prefix}${statusText} · ${p.durationMs ?? '--'} ms · ${t('记录')} ${p.id || '--'}`;
-
-    const result = el('preview-output');
-    result.replaceChildren();
-    result.append(make('p', oLabels[p.outcome] || oLabels.unknown,
-      p.outcome === 'blocked' || p.outcome === 'stale' ? 'diagnostic-blocked' : p.outcome === 'requires_execution_checks' ? 'diagnostic-ok' : 'diagnostic-unknown'));
-    result.append(make('p', p.note || ''));
-
-    const cfg = p.snapshot?.config || {};
-    result.append(make('p', `${isUsEq ? t('美股永续') : t('加密多策略')} · ${t('模式')} ${cfg.mode || '--'} / ${cfg.execution || '--'} · ${t('行情')} ${p.snapshot?.source || '--'} · ${p.selection || ''}`));
-
-    if (p.modelError) result.append(make('p', p.modelError, 'diagnostic-blocked'));
-    if (!isUsEq) {
-      result.append(make('p', p.choice
-        ? `${t('模型建议')}：${(p.choice.strategies || []).join('、') || t('暂停')} / ${p.choice.direction} / ${t('适配置信度')} ${p.choice.confidence}`
-        : t('未获得模型建议；以下为确定性规则检查。')));
-    }
-    const cands = Array.isArray(p.candidates) ? p.candidates : [];
-    result.append(make('p', `${t('候选')} ${cands.length} ${t('个')}；${t('通过的候选仅为单笔预估，尚未获得账户组合批准。')}`));
-
-    for (const c of cands) {
-      const strat = c.signal?.strategy || '--';
-      const side = c.signal?.side || '--';
-      const stLabel = c.status === 'blocked' ? t('已拦截') : t('待完整执行核验');
-      result.append(detail(`${strat} · ${side} · ${stLabel}`, c));
-    }
-    if (isUsEq && p.snapshot?.preMarketGate) {
-      result.append(detail(t('路线 A 盘前环境与 AI 闸门'), p.snapshot.preMarketGate));
-    }
-    result.append(
-      detail(t('策略触发诊断'), p.evaluation),
-      detail(t('尚未核验的执行条件'), p.unchecked),
-      detail(t('调用用量（费用未知）'), p.usage),
-      detail(t('冻结输入与配置'), p.snapshot),
-      detail(t('模型原始响应'), p.responseText || t('未调用或未返回正文')),
-    );
-    highlightActiveHistory();
-  }
-
-  function highlightActiveHistory() {
-    el('preview-history')?.querySelectorAll('.preview-history-btn').forEach(btn => {
-      btn.classList.toggle('is-active', Boolean(activeHistoryId && btn.dataset.id === activeHistoryId));
-    });
-  }
-
-  async function loadPreviewRecord(id) {
-    if (!id || previewBusy) return;
-    const epoch = generation, session = token();
-    el('preview-message').textContent = t('正在加载历史预演记录…');
-    try {
-      const data = await request(`decision-previews/${encodeURIComponent(id)}`);
-      if (epoch !== generation || session !== token()) return;
-      renderPreviewResult(data.record, true);
-    } catch (error) {
-      if (epoch === generation) el('preview-message').textContent = error.message;
-    }
-  }
-
-  async function history() {
-    const epoch = generation, session = token();
-    try {
-      const data = await request('decision-previews');
-      if (epoch !== generation || session !== token()) return;
-      const labels = {
-        completed: t('预演完成'),
-        stale: t('快照已变化'),
-        model_failed: t('模型预演失败'),
-        started: t('已开始预演'),
-      };
-      el('preview-history').replaceChildren(...data.records.map(row => {
-        const item = make('li', '');
-        const btn = make('button', '', 'preview-history-btn');
-        btn.type = 'button';
-        btn.dataset.id = row.id;
-        btn.addEventListener('click', () => void loadPreviewRecord(row.id));
-        const top = make('div', '', 'preview-history-top');
-        const mktTag = row.market === 'us_equity' ? `[${t('美股')}] ` : '';
-        top.append(
-          make('strong', `${mktTag}${row.symbol || t('未知标的')}`),
-          make('span', labels[row.status] || row.status, 'preview-history-status'),
-        );
-        btn.append(
-          top,
-          make('p', `${row.model || t('规则预演')} · ${fmtShortTime(row.updatedAt)}`, 'preview-history-meta'),
-          make('span', `${t('记录')} ${row.id}`, 'preview-history-id'),
-        );
-        item.append(btn);
-        return item;
-      }));
-      if (!data.records.length) el('preview-history').append(make('li', t('暂无预演记录'), 'preview-history-empty'));
-      highlightActiveHistory();
-    } catch (error) {
-      if (epoch === generation) el('preview-history').replaceChildren(make('li', error.message));
-    }
-  }
-
-  async function run(event) {
-    event.preventDefault();
-    if (previewBusy) return;
-    const market = el('preview-market')?.value === 'us_equity' ? 'us_equity' : 'crypto';
-    const symbol = el('preview-symbol').value.trim().toUpperCase();
-    if (!/^[A-Z0-9]{1,24}$/.test(symbol)) {
-      el('preview-message').textContent = market === 'us_equity' ? t('请输入美股标的，例如 NVDAUSDT') : t('请输入币种，例如 BTC');
-      return;
-    }
-    const epoch = generation, session = token();
-    previewBusy = true;
-    el('preview-run').disabled = true;
-    lastPreview = null;
-    el('preview-download').disabled = true;
-    el('preview-output').replaceChildren();
-    el('preview-message').textContent = t('正在读取行情并预演，请稍候…');
-    try {
-      const body = market === 'us_equity'
-        ? { symbol, market: 'us_equity', runModel: false }
-        : { symbol, market: 'crypto', runModel: Boolean(el('preview-model')?.checked) };
-      const data = await request('decision-preview', { method: 'POST', body: JSON.stringify(body) });
-      if (epoch !== generation || session !== token()) return;
-      renderPreviewResult(data.preview, false);
-      await history();
-    } catch (error) {
-      if (epoch === generation) el('preview-message').textContent = error.message;
-    } finally {
-      previewBusy = false;
-      el('preview-run').disabled = false;
-    }
-  }
-
-  function syncPreviewMarketUi() {
-    const sel = el('preview-market');
-    const isUsEq = sel?.value === 'us_equity';
-    const wrap = el('preview-model-wrap');
-    if (wrap) wrap.hidden = Boolean(isUsEq);
-    const symInput = el('preview-symbol');
-    if (symInput) {
-      if (isUsEq && (!symInput.value || symInput.value.toUpperCase() === 'BTC')) symInput.value = 'NVDAUSDT';
-      else if (!isUsEq && symInput.value.toUpperCase() === 'NVDAUSDT') symInput.value = 'BTC';
-    }
-    if (sel) {
-      const map = {
-        crypto: t('加密多策略 (Crypto)'),
-        us_equity: t('美股永续 (US Equity)'),
-      };
-      Array.from(sel.options).forEach(opt => {
-        if (map[opt.value]) opt.textContent = map[opt.value];
-      });
-    }
-  }
-
   el('diagnostics-refresh')?.addEventListener('click', refresh);
   el('diagnostics-export')?.addEventListener('click', () => {
     if (!lastDiagnostics || !token()) return;
     const bundle = {
       exportedAt: new Date().toISOString(),
       diagnostics: lastDiagnostics,
-      lastPreview: lastPreview || null,
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }));
     const a = make('a', '');
@@ -549,25 +369,9 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
-  el('preview-market')?.addEventListener('change', syncPreviewMarketUi);
-  el('preview-form')?.addEventListener('submit', run);
-  el('preview-history-refresh')?.addEventListener('click', history);
-  el('preview-download')?.addEventListener('click', () => {
-    if (!lastPreview || !token()) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify(lastPreview, null, 2)], { type: 'application/json' }));
-    const a = make('a', '');
-    a.href = url;
-    a.download = `decision-preview-${lastPreview.id || 'record'}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
-
-  syncPreviewMarketUi();
 
   document.addEventListener('quant:locale', () => {
-    syncPreviewMarketUi();
     if (lastDiagnostics) render(lastDiagnostics);
-    if (lastPreview) renderPreviewResult(lastPreview, Boolean(activeHistoryId));
   });
 
   setInterval(() => {
@@ -580,5 +384,5 @@
     if (!document.hidden && root.classList.contains('active') && token()) void refresh();
   });
 
-  window.operationalReview = { refresh, clear, history };
+  window.operationalReview = { refresh, clear, history: () => Promise.resolve() };
 })();

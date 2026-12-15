@@ -423,7 +423,7 @@
                             case 'tab-intelligent-backtest':
                                 return loadBacktestWorkbench();
                             case 'tab-diagnostics':
-                                return Promise.all([window.operationalReview?.refresh(), window.operationalReview?.history()]);
+                                return window.operationalReview?.refresh();
                             case 'tab-config':
                                 return Promise.allSettled([
                                     window.loadConfig?.(),

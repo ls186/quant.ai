@@ -23,7 +23,7 @@
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261214-mobile1">
-    <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops1">
+    <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-dialog1">
     <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261215-equity11">
@@ -2114,12 +2114,11 @@
                         <header class="panel-header workspace-heading diagnostics-header">
                             <div>
                                 <h1 id="diagnostics-title" tabindex="-1" class="panel-title" data-i18n>运行诊断</h1>
-                                <p class="workspace-subtitle" data-i18n>全开仓渠道健康、逐仓原生止损核验、事件循环遥测与只读决策预演</p>
+                                <p class="workspace-subtitle" data-i18n>全开仓渠道健康、逐仓原生止损核验与事件循环遥测</p>
                             </div>
                             <div class="workspace-toolbar diagnostics-header-actions" role="group" aria-label="运行诊断操作" data-i18n-attrs>
                                 <button type="button" class="cyber-btn" id="diagnostics-refresh"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"></path><path d="M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1"></path></svg>刷新诊断</button>
                                 <button type="button" class="cyber-btn" id="diagnostics-export" disabled data-i18n>导出诊断包</button>
-                                <a class="cyber-btn workspace-jump" href="#diagnostics-preview">只读预演</a>
                             </div>
                         </header>
                         <div class="diagnostics-status-bar">
@@ -2205,28 +2204,6 @@
                             <ul id="diagnostics-incidents-list" class="diagnostics-incidents-list" aria-label="近期异常事件列表" data-i18n-attrs></ul>
                             <div class="diagnostics-empty diagnostics-incidents-empty"><span data-i18n>近 48 小时无风控或执行异常记录</span></div>
                         </section>
-                    </div>
-
-                    <div class="diagnostics-workspace">
-                        <section id="diagnostics-preview" class="hud-panel diagnostics-section diagnostics-preview" aria-labelledby="preview-title" tabindex="-1">
-                            <header class="panel-header workspace-heading diagnostics-toolbar"><h2 id="preview-title" class="panel-title" data-i18n>只读策略决策预演</h2><span class="diagnostics-section-tag">不会执行订单</span></header>
-                            <p class="diagnostics-description" data-i18n>支持加密多策略与美股永续（含 ORB 30m 与路线 A 盘前闸门）零下单规则预演，不会激活策略或改变仓位。</p>
-                            <form id="preview-form" class="workspace-toolbar" aria-label="只读预演参数" data-i18n-attrs>
-                                <label class="workspace-field preview-market-field" for="preview-market"><span data-i18n>预演市场</span>
-                                    <select id="preview-market" class="cyber-input">
-                                        <option value="crypto">加密多策略 (Crypto)</option>
-                                        <option value="us_equity">美股永续 (US Equity)</option>
-                                    </select>
-                                </label>
-                                <label class="workspace-field preview-symbol-field" for="preview-symbol"><span data-i18n>预演标的</span><input id="preview-symbol" class="cyber-input" value="BTC" maxlength="24" pattern="[A-Za-z0-9]{1,24}" required autocomplete="off" spellcheck="false"></label>
-                                <label class="preview-model-field" id="preview-model-wrap"><input type="checkbox" id="preview-model" aria-label="调用模型（可能产生费用）" data-i18n-attrs><span>调用模型<small>使用已配置模型，可能产生费用</small></span></label>
-                                <button type="submit" class="cyber-btn" id="preview-run">开始只读预演<span aria-hidden="true">→</span></button>
-                            </form>
-                            <div class="diagnostics-result-heading"><h3>本次预演</h3><button type="button" class="cyber-btn" id="preview-download" disabled>下载本次记录</button></div>
-                            <p id="preview-message" role="status" aria-live="polite"></p><div id="preview-output"></div>
-                            <div class="diagnostics-empty preview-empty"><span data-i18n>选择市场与标的，开始一次预演</span><span data-i18n>完成后可查看策略检查、盘前闸门、模型建议与输入快照。</span></div>
-                        </section>
-                        <section class="hud-panel diagnostics-section diagnostics-history" aria-labelledby="preview-history-title"><header class="panel-header workspace-heading diagnostics-toolbar"><div><h2 id="preview-history-title" class="panel-title">预演记录</h2><p class="workspace-subtitle" data-i18n>最近 20 次预演（点击可回看详情）</p></div><button type="button" class="cyber-btn" id="preview-history-refresh">刷新记录</button></header><ul id="preview-history" aria-label="最近 20 次预演记录" data-i18n-attrs></ul><div class="diagnostics-empty history-empty">尚未读取记录<span>刷新记录以查看最近的预演。</span></div></section>
                     </div>
                 </div>
                 <!-- TAB: CONFIG -->
@@ -4745,7 +4722,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261215-ops1"></script>
+    <script src="/locales/en-US.js?v=20261215-ops2"></script>
     <script src="/locales/modules-en-US.js?v=20261215-equity10"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5138,8 +5115,8 @@
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
     <script src="/js/shared/ui-core.js?v=20261214-dialog2"></script>
-    <script src="/js/operational-review.js?v=20261215-ops1"></script>
-    <script src="/js/tabs.js?v=20261214-replay1"></script>
+    <script src="/js/operational-review.js?v=20261215-ops2"></script>
+    <script src="/js/tabs.js?v=20261215-ops2"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
