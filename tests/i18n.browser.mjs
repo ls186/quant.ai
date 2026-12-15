@@ -337,7 +337,7 @@ try {
     await page.click('#quant-ui-confirm-cancel');
     await page.click('#cfg-edit');
     await page.setViewportSize({width:1440,height:980});
-    const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断'];
+    const phrases = ['初始化数据', '恢复默认参数', '应用配置模板', '导入配置备份', '清空并重置数据', '强制应用', '保留已保护持仓解除熔断', '确认应用配置变更'];
     const remaining = await page.evaluate(allowed => {
         const texts = new Set();
         const inspect = value => {

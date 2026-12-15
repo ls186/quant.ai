@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261215-mid4h1">
+<html lang="zh-CN" data-asset-version="20261215-quick-copilot">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -31,6 +31,7 @@
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261215-equity12">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
+    <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261215-quick-copilot">
 </head>
 <body data-auth-locked>
 
@@ -2237,47 +2238,152 @@
                             </div>
 
                         </div>
+                        <div id="config-search-bar" class="cfg-search-bar" role="search" aria-label="全局配置搜索与筛选">
+                            <div class="cfg-search-input-wrap">
+                                <input type="search" id="config-global-search" class="cyber-input cfg-search-input" data-readonly-exempt="1" autocomplete="off" placeholder="跨分类搜索参数名称、配置键（如 ADX / LEVERAGE / 保本）…" aria-label="跨分类搜索配置参数" />
+                                <button type="button" id="config-global-search-clear" class="cyber-btn cfg-search-clear" data-readonly-exempt="1" hidden>清空</button>
+                            </div>
+                            <div class="cfg-search-filters" role="group" aria-label="配置状态筛选">
+                                <button type="button" class="cyber-btn cfg-filter-chip active" data-cfg-filter="all" data-readonly-exempt="1">全部</button>
+                                <button type="button" class="cyber-btn cfg-filter-chip" data-cfg-filter="dirty" data-readonly-exempt="1">未保存</button>
+                                <button type="button" class="cyber-btn cfg-filter-chip" data-cfg-filter="pending" data-readonly-exempt="1">待生效</button>
+                            </div>
+                            <span id="config-search-meta" class="cfg-search-meta text-dim" role="status"></span>
+                            <div id="config-search-results" class="cfg-search-results custom-scroll" hidden></div>
+                        </div>
                         <p id="config-load-status" class="workspace-read-status" role="status"></p>
                         <div class="config-workspace">
                             <button type="button" id="config-category-toggle" class="cyber-btn" aria-expanded="false" aria-controls="config-categories">
-                                <span>配置分类</span><strong id="config-current-category">账户与风控底线</strong>
+                                <span>配置分类</span><strong id="config-current-category">快捷设置与 AI 助手</strong>
                             </button>
                             <nav id="config-categories" class="tabs config-categories" aria-label="配置分类">
-                                <div class="config-category-group" role="group" aria-label="核心量化与风控">
-                                    <span class="config-category-heading" aria-hidden="true">核心量化与风控</span>
-                                    <button type="button" class="tab-btn active" aria-current="true" data-tab="tab-account-risk">账户与风控底线</button>
+                                <div class="config-category-group" role="group" aria-label="常用总控">
+                                    <span class="config-category-heading" aria-hidden="true">常用总控</span>
+                                    <button type="button" class="tab-btn active" aria-current="true" data-tab="tab-quick-setup">快捷设置与 AI 助手</button>
+                                </div>
+                                <div class="config-category-group" role="group" aria-label="交易与风控核心">
+                                    <span class="config-category-heading" aria-hidden="true">交易与风控核心</span>
+                                    <button type="button" class="tab-btn" data-tab="tab-account-risk">账户与风控底线</button>
                                     <button type="button" class="tab-btn" data-tab="tab-quant-tuning">量化策略调优</button>
-                                    <button type="button" class="tab-btn" data-tab="tab-backtest-advanced" data-i18n>回测与量化研究</button>
                                     <button type="button" class="tab-btn" data-tab="tab-monitoring">监控保护</button>
                                     <button type="button" class="tab-btn" data-tab="tab-dynamic-position">动态仓位</button>
                                 </div>
-                                <div class="config-category-group" role="group" aria-label="AI 与扫描器（可选）">
-                                    <span class="config-category-heading" aria-hidden="true">AI 与扫描器（可选）</span>
+                                <div class="config-category-group" role="group" aria-label="AI 与扩展市场">
+                                    <span class="config-category-heading" aria-hidden="true">AI 与扩展市场</span>
                                     <button type="button" class="tab-btn" data-tab="tab-ai-loop">AI 循环决策</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-news-insight">新闻洞察</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-stock-advanced">美股与代币合约</button>
+                                </div>
+                                <div class="config-category-group" role="group" aria-label="扫描器与研究（可选）">
+                                    <span class="config-category-heading" aria-hidden="true">扫描器与研究（可选）</span>
                                     <button type="button" class="tab-btn" data-tab="tab-scanner">市场扫描器</button>
                                     <button type="button" class="tab-btn" data-tab="tab-signals">信号触发</button>
                                     <button type="button" class="tab-btn" data-tab="tab-gates">入场门槛</button>
                                     <button type="button" class="tab-btn" data-tab="tab-filter-config">过滤器配置</button>
-                                    <button type="button" class="tab-btn" data-tab="tab-news-insight">新闻洞察</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-backtest-advanced" data-i18n>回测与量化研究</button>
                                 </div>
-                                <div class="config-category-group" role="group" aria-label="连接与管理">
-                                    <span class="config-category-heading" aria-hidden="true">连接与管理</span>
+                                <div class="config-category-group" role="group" aria-label="连接与系统">
+                                    <span class="config-category-heading" aria-hidden="true">连接与系统</span>
                                     <button type="button" class="tab-btn" data-tab="tab-exchange">交易所</button>
                                     <button type="button" class="tab-btn" data-tab="tab-notification">外部通知</button>
                                     <button type="button" class="tab-btn" data-tab="tab-system-advanced">系统设置</button>
                                 </div>
                             </nav>
                         <div class="tab-panes">
-                            <h2 id="config-current-title" class="panel-title config-current-title">账户与风控底线</h2>
+                            <h2 id="config-current-title" class="panel-title config-current-title">快捷设置与 AI 助手</h2>
 
+                            <!-- 中文注释：快捷设置首屏与 AI 配置副驾驶 -->
+                            <div id="tab-quick-setup" class="tab-pane active">
+                                <div class="qs-stack">
+                                    <section class="qs-card qs-engine-bar" aria-label="运行总控概览">
+                                        <div class="qs-card-head">
+                                            <div>
+                                                <h3 class="qs-title">运行总控与高频快调</h3>
+                                                <p class="qs-subtitle">集中调整最高频的风控与策略开关；所有改动均先展示差异预览并自动保存可回滚快照。</p>
+                                            </div>
+                                            <div class="qs-head-actions">
+                                                <button type="button" id="qs-refresh-btn" class="cyber-btn" data-readonly-exempt="1">刷新状态</button>
+                                                <button type="button" id="qs-jump-capital-btn" class="cyber-btn" data-readonly-exempt="1">本金变动联动</button>
+                                            </div>
+                                        </div>
+                                        <div id="qs-engine-pills" class="qs-engine-pills"></div>
+                                        <div id="qs-featured-grid" class="cfg-grid qs-featured-grid"></div>
+                                        <div class="qs-featured-footer">
+                                            <span id="qs-featured-status" class="text-dim" role="status">登录后自动读取快捷状态</span>
+                                            <div class="qs-featured-actions">
+                                                <button type="button" id="qs-featured-reset-btn" class="cyber-btn" data-readonly-exempt="1" disabled>重置未提交</button>
+                                                <button type="button" id="qs-featured-preview-btn" class="cyber-btn config-save-action" data-readonly-exempt="1" disabled>预览并应用变更</button>
+                                            </div>
+                                        </div>
+                                    </section>
 
-<div id="tab-quant-tuning" class="tab-pane"><p class="cfg-group-note">集中管理 15m 多策略量化微调、被动 Maker(GTX)、Pure Exit、60m 同币止损冷却、4H 中长线趋势引擎及中长线 LLM 挂单参数。4H 引擎基础参数也可在「量化交易 → 策略配置」中直接保存。</p></div>
+                                    <section class="qs-card" aria-label="场景快捷预设">
+                                        <div class="qs-card-head">
+                                            <div>
+                                                <h3 class="qs-title">场景快捷预设（局部联动）</h3>
+                                                <p class="qs-subtitle">仅调整对应场景的策略与风控参数，绝不覆盖交易所凭据、通知、币种白名单或新闻源。</p>
+                                            </div>
+                                        </div>
+                                        <div id="qs-presets-grid" class="qs-presets-grid"></div>
+                                    </section>
+
+                                    <section class="qs-card qs-copilot-card" aria-label="AI 配置副驾驶">
+                                        <div class="qs-card-head">
+                                            <div>
+                                                <h3 class="qs-title">AI 配置副驾驶（沿用当前主模型）</h3>
+                                                <p class="qs-subtitle">AI 仅负责理解目标、体检冲突或定位参数并生成结构化草案；所有变更必须经确定性风控校验与人工差异确认。</p>
+                                            </div>
+                                            <span id="qs-copilot-model-badge" class="qs-badge">模型读取中…</span>
+                                        </div>
+                                        <div class="qs-copilot-modes" role="tablist" aria-label="AI 副驾驶模式">
+                                            <button type="button" class="cyber-btn qs-mode-btn active" data-copilot-mode="propose" data-readonly-exempt="1">智能改参草案</button>
+                                            <button type="button" class="cyber-btn qs-mode-btn" data-copilot-mode="diagnose" data-readonly-exempt="1">AI 深度体检</button>
+                                            <button type="button" class="cyber-btn qs-mode-btn" data-copilot-mode="locate" data-readonly-exempt="1">语义找参数</button>
+                                        </div>
+                                        <div id="qs-copilot-examples" class="qs-copilot-examples"></div>
+                                        <div class="qs-copilot-input-row">
+                                            <textarea id="qs-copilot-input" class="cyber-input qs-copilot-textarea" rows="3" data-readonly-exempt="1" placeholder="例如：最近行情震荡剧烈，帮我收紧 15m 过滤门槛、开启 TP1 后保本止损，但不动 4H 策略和安全运行模式。"></textarea>
+                                            <div class="qs-copilot-submit-bar">
+                                                <span id="qs-copilot-status" class="text-dim" role="status">仅读模型生成草案，不会自动修改配置或密钥。</span>
+                                                <button type="button" id="qs-copilot-run-btn" class="cyber-btn config-save-action" data-readonly-exempt="1">生成 AI 建议</button>
+                                            </div>
+                                        </div>
+                                        <div id="qs-copilot-output" class="qs-copilot-output" hidden></div>
+                                    </section>
+
+                                    <div class="qs-two-col">
+                                        <section class="qs-card" aria-label="确定性配置体检">
+                                            <div class="qs-card-head">
+                                                <div>
+                                                    <h3 class="qs-title">配置体检与冲突扫描</h3>
+                                                    <p class="qs-subtitle">零模型依赖，即时检查参数冲突、保护缺口与本金漂移。</p>
+                                                </div>
+                                                <span id="qs-health-badge" class="qs-badge">读取中</span>
+                                            </div>
+                                            <div id="qs-health-list" class="qs-health-list"></div>
+                                        </section>
+
+                                        <section class="qs-card" aria-label="最近变更与一键回滚">
+                                            <div class="qs-card-head">
+                                                <div>
+                                                    <h3 class="qs-title">最近快捷变更与回滚</h3>
+                                                    <p class="qs-subtitle">每次应用快捷预设、体检修复或 AI 草案前自动留档，支持随时预览回滚。</p>
+                                                </div>
+                                            </div>
+                                            <div id="qs-snapshot-list" class="qs-snapshot-list"></div>
+                                        </section>
+                                    </div>
+                                </div>
+                            </div>
+
+<div id="tab-quant-tuning" class="tab-pane"><p class="cfg-group-note">集中管理 15m 多策略量化微调、被动 Maker(GTX)、Pure Exit、60m 同币止损冷却、成交保护与开仓前自检、4H 中长线趋势引擎及中长线 LLM 挂单参数。4H 引擎基础参数也可在「量化交易 → 策略配置」中直接保存。</p></div>
+<div id="tab-stock-advanced" class="tab-pane"><p class="cfg-group-note">集中管理美股与代币化合约背景分析、行情采样与决策预算参数；各项保存后按标注重载或重启生效。</p></div>
 <div id="tab-system-advanced" class="tab-pane"><div id="tab-session" class="embedded-config-section"><section class="config-field-section"><h4>管理员登录</h4><div class="cfg-grid"><label class="cfg-item" title="默认24小时，允许1分钟至30天。保存后新登录签发的令牌采用该时长；现有令牌不续期。关闭标签页后仍需重新登录。"><span class="stat-label">登录有效期（小时）</span><input id="cfg-AUTH_TOKEN_TTL_HOURS" data-dashboard-setting class="cyber-input" type="number" value="24" step="any" min="0.016666666666666666" max="720"></label></div></section>
 <p class="cfg-group-note">保存后下一次登录生效；不会延长当前登录。管理密码仍在服务器环境中配置。</p><div class="config-section-save"><span class="config-save-status" data-config-status-for="tab-session">未加载</span><button type="button" class="cyber-btn config-save-action config-scope-save" data-config-save-scope="tab-session">保存并生效</button></div></div></div>
 
 
                             <!-- 中文注释：全局账户与风控底线（15m 量化、4H 引擎与 AI 循环共用） -->
-                            <div id="tab-account-risk" class="tab-pane active">
+                            <div id="tab-account-risk" class="tab-pane">
                                 <div class="cfg-grid">
                                     <!-- 中文注释：本金变动一键联动调参 -->
                                     <section id="capital-scaling-card" class="cs-card" aria-label="本金变动一键联动调参">
@@ -5112,6 +5218,27 @@
         </div>
     </div>
 
+    <!-- QUICK CONFIG / AI COPILOT DIFF PREVIEW MODAL -->
+    <div class="modal" id="config-quick-preview-modal">
+        <div class="modal-content qs-preview-modal">
+            <div class="modal-inner">
+                <h3 id="qs-preview-title">配置变更差异预览</h3>
+                <div id="qs-preview-meta" class="text-dim qs-preview-meta"></div>
+                <div id="qs-preview-warnings" class="qs-preview-warnings" hidden></div>
+                <div id="qs-preview-list" class="qs-preview-list custom-scroll"></div>
+                <div id="qs-preview-phrase-wrap" class="qs-preview-phrase-wrap" hidden>
+                    <label for="qs-preview-phrase-input"><span>本次变更包含放宽风险项，请逐字输入确认短语：</span><code id="qs-preview-phrase-target" translate="no">确认应用配置变更</code></label>
+                    <input type="text" id="qs-preview-phrase-input" class="cyber-input" data-readonly-exempt="1" autocomplete="off" placeholder="输入确认短语：确认应用配置变更" />
+                </div>
+                <p id="qs-preview-error" class="qs-preview-error" role="alert" hidden></p>
+                <div class="qs-preview-actions">
+                    <button type="button" class="cyber-btn" id="qs-preview-cancel" data-readonly-exempt="1" style="border-color:#555; color:#9ab;">取消</button>
+                    <button type="button" class="cyber-btn config-save-action" id="qs-preview-confirm" data-readonly-exempt="1">确认应用已选变更</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
@@ -5140,5 +5267,6 @@
     <script src="/js/us-equity-backtest.js?v=20261215-equity14"></script>
     <script src="/js/scanner-lab.js?v=20261215-equity10"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
+    <script src="/js/config-quick-copilot.js?v=20261215-quick-copilot"></script>
 </body>
 </html>

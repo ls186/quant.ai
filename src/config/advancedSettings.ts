@@ -10,7 +10,7 @@ export const ADVANCED_GROUPS: Record<string, { label: string; tab: string }> = {
   quantTuning: { label: "15m 量化策略调优与被动 Maker", tab: "tab-quant-tuning" },
   midterm4h: { label: "4H 中长线趋势引擎（EMA20 GTX）", tab: "tab-quant-tuning" },
   llmResting: { label: "中长线 LLM 被动挂单（GTX）", tab: "tab-quant-tuning" },
-  execution: { label: "成交保护与开仓前自检", tab: "tab-gates" },
+  execution: { label: "成交保护与开仓前自检", tab: "tab-quant-tuning" },
   calibration: { label: "扫描门控校准与影子观察", tab: "tab-gates" },
   alerts: { label: "预警生命周期与指标确认", tab: "tab-signals" },
   circuit: { label: "连续亏损熔断", tab: "tab-monitoring" },

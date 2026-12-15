@@ -5,6 +5,7 @@ export const safetySuites = {
     'binancePositionFundingOverlap.test.ts',
     'midTerm4hPartialTp.test.ts',
     'capitalScaling.test.ts',
+    'configQuickCopilot.test.ts',
     'auditRetentionAnd4hSizing.test.ts',
     'scannerDiscoveryRanking.test.ts',
     'scannerDiscoveryPool.test.ts',

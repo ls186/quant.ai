@@ -10737,6 +10737,237 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
+	/** 快捷设置、配置体检、历史快照回滚与 AI 配置副驾驶（沿用当前主模型） */
+	const syncQuickRuntimeEffects = async (immediateUpdates: Record<string, string>) => {
+		const riskKeys = [
+			"MAX_POSITIONS",
+			"MAX_LEVERAGE",
+			"ACCOUNT_DRAWDOWN_WARNING_PERCENT",
+			"ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT",
+			"ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT",
+		];
+		for (const key of riskKeys) {
+			if (!(key in immediateUpdates)) continue;
+			const parsed = Number.parseFloat(immediateUpdates[key]);
+			if (Number.isFinite(parsed)) (RISK_PARAMS as any)[key] = parsed;
+		}
+		if (Object.keys(immediateUpdates).some((k) => k.startsWith("SYMBOL_") || k.startsWith("SCANNER_"))) {
+			await refreshEntryGateConfigFromDB().catch(() => {});
+		}
+	};
+
+	const readConfigCopilotRuntimeContext = async () => {
+		const halt = await getAccountHalt(dbClient).catch(() => null);
+		let activePositions = 0;
+		try {
+			const row = (await dbClient.execute("SELECT COUNT(*) AS n FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0")).rows[0];
+			activePositions = Number(row?.n ?? 0);
+		} catch {}
+		let capitalDriftPercent: number | null = null;
+		let capitalNeedsAttention = false;
+		try {
+			const { buildCapitalScalingPlan } = await import("../services/capitalScaling");
+			const ctx = await readCapitalScalingContext(false);
+			const plan = buildCapitalScalingPlan({
+				liveEquityUsdt: ctx.liveEquityUsdt,
+				currentQuant: ctx.quantCfg,
+				currentAccount: ctx.currentAccount,
+			});
+			capitalDriftPercent = plan.driftPercent;
+			capitalNeedsAttention = plan.needsAttention;
+		} catch {}
+		let recent7dSummary: {
+			totalTrades: number;
+			winRatePct: number | null;
+			netPnlUsdt: number;
+			topBlockedReasons: Array<{ reason: string; count: number }>;
+		} = { totalTrades: 0, winRatePct: null, netPnlUsdt: 0, topBlockedReasons: [] };
+		try {
+			const cutoffIso = new Date(Date.now() - 7 * 86400_000).toISOString();
+			const tradeRow = (await dbClient.execute({
+				sql: `SELECT COUNT(*) AS total,
+				      SUM(CASE WHEN CAST(pnl AS REAL) > 0 THEN 1 ELSE 0 END) AS wins,
+				      COALESCE(SUM(CAST(pnl AS REAL)), 0) AS net_pnl
+				      FROM trades WHERE type = 'close' AND status = 'filled' AND timestamp >= ?`,
+				args: [cutoffIso],
+			})).rows[0];
+			const totalTrades = Number(tradeRow?.total ?? 0);
+			const wins = Number(tradeRow?.wins ?? 0);
+			const netPnlUsdt = Number(Number(tradeRow?.net_pnl ?? 0).toFixed(4));
+			const blockedRows = (await dbClient.execute({
+				sql: `SELECT substr(COALESCE(reason, 'unknown'), 1, 60) AS reason, COUNT(*) AS cnt
+				      FROM quant_events WHERE status = 'blocked' AND created_at >= ?
+				      GROUP BY substr(COALESCE(reason, 'unknown'), 1, 60) ORDER BY cnt DESC LIMIT 5`,
+				args: [cutoffIso],
+			})).rows;
+			recent7dSummary = {
+				totalTrades,
+				winRatePct: totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(1)) : null,
+				netPnlUsdt,
+				topBlockedReasons: blockedRows.map((r) => ({ reason: String(r.reason), count: Number(r.cnt) })),
+			};
+		} catch {}
+		return {
+			accountHaltReason: halt?.reason ?? null,
+			activePositions,
+			capitalDriftPercent,
+			capitalNeedsAttention,
+			recent7dSummary,
+		};
+	};
+
+	app.get("/api/config/quick/overview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const {
+				CONFIG_QUICK_APPLY_PHRASE,
+				QUICK_COPILOT_FIELDS,
+				QUICK_PRESETS,
+				listQuickConfigSnapshots,
+				readCurrentQuickFieldValues,
+				runConfigHealthCheck,
+			} = await import("../services/configQuickCopilot");
+			const { readRuntimeLlmConfig } = await import("../agents/llmConfig");
+			const [values, snapshots, runtimeContext, llmCfg, quantCfg] = await Promise.all([
+				readCurrentQuickFieldValues(dbClient),
+				listQuickConfigSnapshots(dbClient),
+				readConfigCopilotRuntimeContext(),
+				readRuntimeLlmConfig().catch(() => ({ apiKey: "", baseUrl: "", modelName: "" })),
+				loadQuantConfig().catch(() => null),
+			]);
+			const findings = await runConfigHealthCheck(dbClient, runtimeContext);
+			return c.json({
+				success: true,
+				confirmPhrase: CONFIG_QUICK_APPLY_PHRASE,
+				values,
+				featuredFields: QUICK_COPILOT_FIELDS.filter((f) => f.featured),
+				presets: QUICK_PRESETS,
+				findings,
+				snapshots: snapshots.slice(0, 8),
+				runtimeContext,
+				engines: {
+					safetyMode: values.OPERATION_SAFETY_MODE || "normal",
+					quant15mExecution: quantCfg?.execution || "paper",
+					quant15mEnabled: quantCfg?.mode === "multi",
+					midterm4hEnabled: values.MIDTERM_4H_TREND_ENGINE_ENABLED === "true",
+					aiLoopMaxPositions: Number(values.AI_LOOP_MAX_POSITIONS ?? 0),
+					scannerRunning: Boolean(getMarketScanner().getStats()?.isRunning),
+				},
+				copilot: {
+					modelName: llmCfg.modelName || "未配置",
+					configured: Boolean(llmCfg.apiKey),
+				},
+			});
+		} catch (error: any) {
+			return c.json({ success: false, message: error?.message || "读取快捷配置概览失败" }, 500);
+		}
+	});
+
+	app.post("/api/config/quick/preview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const { QUICK_PRESETS, buildQuickConfigPreview } = await import("../services/configQuickCopilot");
+			const body = await c.req.json().catch(() => ({}));
+			let updates: Record<string, unknown> = {};
+			if (typeof body?.presetId === "string" && body.presetId.trim()) {
+				const preset = QUICK_PRESETS.find((p) => p.id === body.presetId.trim());
+				if (!preset) return c.json({ success: false, message: "未知快捷预设" }, 404);
+				updates = { ...preset.updates };
+			} else if (body?.updates && typeof body.updates === "object" && !Array.isArray(body.updates)) {
+				updates = body.updates;
+			} else {
+				return c.json({ success: false, message: "请提供 presetId 或 updates" }, 400);
+			}
+			const reasons = body?.reasons && typeof body.reasons === "object" ? body.reasons : undefined;
+			const preview = await buildQuickConfigPreview(dbClient, updates, reasons, true);
+			return c.json({ success: true, preview });
+		} catch (error: any) {
+			return c.json({ success: false, message: error?.message || "生成配置预览失败" }, 400);
+		}
+	});
+
+	app.post("/api/config/quick/apply", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const { applyQuickConfigPatch } = await import("../services/configQuickCopilot");
+			const body = await c.req.json().catch(() => ({}));
+			if (!body?.updates || typeof body.updates !== "object" || Array.isArray(body.updates)) {
+				return c.json({ success: false, message: "请提供待应用的配置项" }, 400);
+			}
+			const allowedSources = new Set(["preset", "health_fix", "quick_control", "copilot"]);
+			const source = allowedSources.has(body.source) ? body.source : "quick_control";
+			const result = await applyQuickConfigPatch(dbClient, body.updates, {
+				source,
+				summary: typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : "快捷配置变更",
+				confirmPhrase: typeof body.confirmPhrase === "string" ? body.confirmPhrase : undefined,
+				reasons: body?.reasons && typeof body.reasons === "object" ? body.reasons : undefined,
+			});
+			if (Object.keys(result.immediateUpdates).length > 0) {
+				await syncQuickRuntimeEffects(result.immediateUpdates);
+			}
+			logger.info({ source, changedCount: result.preview.changedCount, snapshotId: result.snapshot?.id }, "快捷配置变更已应用");
+			return c.json({
+				success: true,
+				message: result.preview.changedCount > 0
+					? `已应用 ${result.preview.changedCount} 项配置变更${result.preview.restartRequiredCount > 0 ? `（其中 ${result.preview.restartRequiredCount} 项需重启生效）` : "并立即生效"}`
+					: "所有参数均与当前值一致，未产生变更",
+				preview: result.preview,
+				snapshot: result.snapshot,
+			});
+		} catch (error: any) {
+			return c.json({ success: false, message: error?.message || "应用快捷配置失败" }, 400);
+		}
+	});
+
+	app.post("/api/config/quick/rollback", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const { rollbackQuickConfigSnapshot } = await import("../services/configQuickCopilot");
+			const body = await c.req.json().catch(() => ({}));
+			const snapshotId = String(body?.snapshotId || "").trim();
+			if (!snapshotId) return c.json({ success: false, message: "缺少快照编号" }, 400);
+			const result = await rollbackQuickConfigSnapshot(
+				dbClient,
+				snapshotId,
+				typeof body?.confirmPhrase === "string" ? body.confirmPhrase : undefined,
+			);
+			if (Object.keys(result.immediateUpdates).length > 0) {
+				await syncQuickRuntimeEffects(result.immediateUpdates);
+			}
+			logger.info({ snapshotId, changedCount: result.preview.changedCount }, "快捷配置快照回滚已应用");
+			return c.json({
+				success: true,
+				message: result.preview.changedCount > 0
+					? `已回滚 ${result.preview.changedCount} 项配置至变更前状态`
+					: "当前配置与快照前值一致，无需回滚",
+				preview: result.preview,
+				snapshot: result.snapshot,
+			});
+		} catch (error: any) {
+			return c.json({ success: false, message: error?.message || "回滚快照失败" }, 400);
+		}
+	});
+
+	app.post("/api/config/copilot", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const { runConfigCopilot } = await import("../services/configQuickCopilot");
+			const body = await c.req.json().catch(() => ({}));
+			const mode = body?.mode === "diagnose" || body?.mode === "locate" ? body.mode : "propose";
+			const prompt = typeof body?.prompt === "string" ? body.prompt : "";
+			const context = await readConfigCopilotRuntimeContext();
+			const result = await runConfigCopilot(dbClient, { mode, prompt, context });
+			return c.json({ success: true, result });
+		} catch (error: any) {
+			return c.json({ success: false, message: error?.message || "AI 配置副驾驶请求失败" }, 400);
+		}
+	});
+
 	/**
 	 * 动态仓位调整配置（金字塔加仓 / 主动减仓）
 	 * - GET: 读取（优先system_config，其次env，最后默认）
