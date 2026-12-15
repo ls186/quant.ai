@@ -8,6 +8,7 @@ export type OperationalReviewService = {
   diagnostics(): Promise<unknown>;
   preview(request: ReturnType<typeof parsePreviewRequest>): Promise<unknown>;
   history(): Promise<unknown>;
+  getPreview?(id: string): Promise<unknown | null>;
 };
 export function createOperationalReviewRoutes(authorize: (c: Context) => Response | undefined, service: OperationalReviewService,
   options: { now?: () => number; cooldownMs?: number } = {}) {
@@ -28,12 +29,28 @@ export function createOperationalReviewRoutes(authorize: (c: Context) => Respons
     try { return c.json({success:true,records:await service.history()}); }
     catch { return c.json({success:false,message:"预演历史读取失败"},503); }
   });
+  app.get("/decision-previews/:id", async c => {
+    const id = String(c.req.param("id") || "").trim();
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(id)) {
+      return c.json({success:false,message:"无效的预演记录 ID"},400);
+    }
+    if (!service.getPreview) {
+      return c.json({success:false,message:"当前服务不支持按 ID 读取预演详情"},501);
+    }
+    try {
+      const record = await service.getPreview(id);
+      if (!record) return c.json({success:false,message:"未找到对应的预演记录"},404);
+      return c.json({success:true,record});
+    } catch {
+      return c.json({success:false,message:"预演详情读取失败"},503);
+    }
+  });
   app.post("/decision-preview", async c => {
     let request;
     try { request = parsePreviewRequest(await c.req.json()); }
     catch (error) {
       if (error instanceof Error && error.name === "BodyLimitError") throw error;
-      return c.json({success:false,message:"仅接受 symbol（如 BTC）和布尔值 runModel，禁止传入交易动作或覆盖配置"},400);
+      return c.json({success:false,message:"仅接受 symbol（如 BTC / NVDAUSDT）、market 和布尔值 runModel，禁止传入交易动作或覆盖配置"},400);
     }
     if (busy || now() < nextAllowedAt) {
       c.header("Retry-After",String(Math.max(1,Math.ceil((nextAllowedAt-now())/1000))));

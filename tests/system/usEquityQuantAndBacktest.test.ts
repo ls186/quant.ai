@@ -596,7 +596,74 @@ try {
 	await assertBookUnchanged(mockCryptoDb, mockSnapWithEquity, ["TRX"]);
 	await assertBookUnchanged(mockCryptoDb, mockSnapWithEquity, []);
 
-	console.log("US Equity Quant Engine, Risk Guards, Pre-Market Gate, Equity Isolation & Backtest suite PASSED");
+	// 9. Upgraded Operational Diagnostics checks (event loop, portfolio AI consecutive failures, US equity protection) & dual-market preview validation
+	const { buildOperationalDiagnostics } = await import("../../src/services/operationalDiagnostics");
+	const { parsePreviewRequest } = await import("../../src/services/decisionPreview");
+	const diagOut = buildOperationalDiagnostics({
+		observedAt: Date.now(),
+		consistent: true,
+		pendingOrders: 0,
+		model: { configured: true, retryAt: 0, required: false, fallback: "rules" },
+		safety: {
+			mode: "market_scanner",
+			tradingLoopsEnabled: true,
+			effectiveSafetyMode: "normal",
+			accountHalt: null,
+			nativeProtectionFailure: null,
+			accountRisk: { observedAt: new Date().toISOString(), totalBalance: 300, lossLocked: false },
+			scanner: { isRunning: true },
+			scannerBridge: { expected: true, healthy: true, missingServices: [] },
+			dataQuality: { ok: true, lastProcessAgeMs: 1000, rest: { ok: 100, failures: 1 } },
+			runtimeLoad: {
+				process: {
+					uptimeSeconds: 3600,
+					memory: { rssMb: 420, heapUsedMb: 180 },
+					eventLoopDelay: { p95Ms: 32, maxMs: 4200, meanMs: 12 },
+				},
+				schedulers: {
+					"account-safety": { stopped: false, lastFinishedAt: new Date().toISOString(), lastError: null, intervalMs: 15000 },
+					"native-protection": { stopped: false, lastFinishedAt: new Date().toISOString(), lastError: null, intervalMs: 15000 },
+					"order-recovery": { stopped: false, lastFinishedAt: new Date().toISOString(), lastError: null, intervalMs: 15000 },
+				},
+			},
+		},
+		portfolioChannel: {
+			mode: "execute",
+			enabled: true,
+			recentCycles: [
+				{ id: "c1", status: "check_required", reason: "portfolio_execution_unavailable", updatedAt: new Date().toISOString() },
+				{ id: "c2", status: "rejected", reason: "portfolio_execution_unavailable", updatedAt: new Date().toISOString() },
+			],
+			consecutiveFailures: 2,
+			pendingActions: 0,
+			pendingReservations: 0,
+		},
+		usEquityChannel: {
+			enabled: true,
+			executionMode: "live",
+			decisionMode: "quant_ai",
+			session: "regular",
+			enabledStrategies: ["orb_30m_regular"],
+			preMarketGateMode: "balanced",
+			preMarketEffectiveBias: "short_only",
+			preMarketRiskScale: 0.5,
+			openPositions: 1,
+			unprotectedPositions: 0,
+			activeResting: 0,
+			recentFailedResting24h: 0,
+		},
+	});
+	assert.equal(diagOut.state, "blocked", "Consecutive portfolio failures + 4.2s event loop freeze must surface as blocked");
+	assert.equal(diagOut.checks.find((c) => c.id === "event_loop_health")?.status, "blocked");
+	assert.equal(diagOut.checks.find((c) => c.id === "portfolio_ai_channel")?.status, "blocked");
+	assert.equal(diagOut.checks.find((c) => c.id === "us_equity_channel")?.status, "ok");
+	assert.equal(diagOut.telemetry.elMaxMs, 4200);
+
+	const eqPreviewReq = parsePreviewRequest({ symbol: "NVDAUSDT", market: "us_equity", runModel: false });
+	assert.equal(eqPreviewReq.market, "us_equity");
+	assert.equal(eqPreviewReq.symbol, "NVDAUSDT");
+
+	console.log("US Equity Quant Engine, Risk Guards, Pre-Market Gate, Equity Isolation, Ops Diagnostics & Backtest suite PASSED");
 } finally {
 	clearRuntimeConfigOverrides([
 		"TOKENIZED_STOCK_CONTRACT_DECISION_MODE",

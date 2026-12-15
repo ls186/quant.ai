@@ -10,14 +10,22 @@ import { readEntryLiquidity } from "./scannerExecutionGuard";
 import type { QuantAiUsage } from "../quant/aiCompletion";
 import type { buildOperationalDiagnostics } from "./operationalDiagnostics";
 
-export type PreviewRequest = { symbol: string; runModel: boolean };
+export type PreviewMarket = "crypto" | "us_equity";
+export type PreviewRequest = { symbol: string; runModel: boolean; market?: PreviewMarket };
 export function parsePreviewRequest(value: unknown): PreviewRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("预演请求必须为对象");
   const v = value as Record<string, unknown>;
-  if (Object.keys(v).some(k => !["symbol", "runModel"].includes(k)) ||
+  if (Object.keys(v).some(k => !["symbol", "runModel", "market"].includes(k)) ||
       typeof v.symbol !== "string" || !/^[A-Z0-9]{1,24}$/.test(v.symbol) ||
-      (v.runModel !== undefined && typeof v.runModel !== "boolean")) throw new Error("仅接受币种 symbol（如 BTC）和布尔值 runModel");
-  return { symbol: v.symbol, runModel: v.runModel === true };
+      (v.runModel !== undefined && typeof v.runModel !== "boolean") ||
+      (v.market !== undefined && v.market !== "crypto" && v.market !== "us_equity")) {
+    throw new Error("仅接受币种 symbol（如 BTC / NVDAUSDT）、market（crypto|us_equity）和布尔值 runModel");
+  }
+  return {
+    symbol: v.symbol,
+    runModel: v.runModel === true,
+    ...(v.market === "us_equity" ? { market: "us_equity" as const } : {}),
+  };
 }
 export type PreviewSnapshot = {
   observedAt: number; source: string; config: QuantConfig; configDigest: string;
