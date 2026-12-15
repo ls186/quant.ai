@@ -41,6 +41,9 @@
   justify-content: center;
   box-sizing: border-box;
 }
+.cfg-search-bar .cfg-search-clear.cyber-btn[hidden] {
+  display: none;
+}
 .cfg-search-filters {
   display: flex;
   flex-wrap: wrap;

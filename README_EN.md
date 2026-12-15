@@ -4,7 +4,7 @@
 
 # Quant.AI
 
-**Deterministic Dual-Engine Crypto Quantitative Trading + Optional LLM Intelligence + Exchange-Native Risk Controls**
+**Deterministic Dual-Engine Crypto Quant + Binance TradFi US Equity Perpetuals + Optional Portfolio AI / Scanner + AI Config Copilot + Exchange-Native Risk Controls**
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A520.19-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
@@ -25,7 +25,7 @@
 
 > **Origin & Attribution**
 > This project was originally derived from **[195440/nof1.ai](https://github.com/195440/nof1.ai)**. Sincere thanks to the original author and open-source community.
-> Building upon the initial codebase, this repository has been extensively refactored and evolved for live futures trading—shifting from a pure LLM-loop prototype to a **production-grade deterministic dual-engine quantitative system (zero LLM token cost 24×7), optional AI decision / market scanner modules, exchange-native hard stop-loss protection, and a code-aligned backtesting lab**, released under the **[AGPL-3.0](./LICENSE)** license.
+> Building upon the initial codebase, this repository has been extensively refactored and evolved for live futures trading—shifting from a pure LLM-loop prototype to a **production-grade deterministic dual-engine quantitative system (zero LLM token cost 24×7), Binance TradFi US Equity Perpetuals engine, optional Portfolio AI / market scanner, AI Config Copilot, exchange-native hard stop-loss protection, and a code-aligned backtesting lab**, released under the **[AGPL-3.0](./LICENSE)** license.
 
 ---
 
@@ -55,28 +55,37 @@
 - **4H Mid-Term Trend Engine (EMA20 GTX Pullback)**
   - Evaluates closed 4H candles for EMA20/50/100/200 trend alignment + ADX / Efficiency Ratio (ER) + BTC 4H macro trend filter;
   - Places Post-Only (GTX) limit orders anchored at 4H EMA20 with 2.5×ATR hard stop-loss and 12h TTL expiration;
-  - Built-in **`+2.0R` 50% partial take-profit + fee-buffered breakeven tightening + automatic exchange-native stop sync + `4.0R` runner target + 168h max holding time**.
+  - Built-in **`+2.0R` 50% partial take-profit + fee-buffered breakeven tightening + automatic exchange-native stop sync + `4.0R` runner target + 168h max holding time**, plus an optional **BTC + symbol 4H resonance reversal exit**.
 
-### 2. Portfolio AI and market scanning
+### 2. Binance TradFi US Equity Perpetuals Engine
+- **Strict Isolation & Budget Governance**: Dedicated Binance US Equity USDT perpetual universe (`NVDA / TSLA / AAPL / MSFT / META / COIN`, etc.) with isolated capital budgets, concurrency caps, daily loss circuit breakers, and sector concentration guards;
+- **Intraday Strategies + Route A Pre-Market Gate**: Includes `15m pullback / breakout` and Regular-Session **ORB 30m Opening Range Breakout** (with `15:45 ET` EOD close and weekend guard), paired with a `SPY / QQQ` benchmark trend & optional AI event gate to control direction and sizing;
+- **Execution & Protection Closed Loop**: Post-Only (GTX) resting orders, adaptive protected IOC, single unfilled retry, post-fill native stop re-anchoring, `-4130` stop conflict recovery, exchange stop reconciliation, and breakeven tightening.
+
+### 3. Portfolio AI and Market Scanning
 - Portfolio reviews can run on a schedule, on scanner events, or on both. Shadow mode records plans. Execution mode checks risk limits before submitting orders and can use optional post-only GTX orders.
-- **Market Signal Scanner**: Unified global **Whitelist / Blacklist** governance; blacklist mode features **liquidity-first weighted discovery rankings** (50% volume / 20% gainers / 20% losers / 10% liquid new listings), automatic stablecoin exclusion, sideways core-anchor retention, and 5% boundary hysteresis;
-- **Tokenized Equities Module**: Dedicated workspace and background context analysis for tokenized equity contracts.
+- **Market Signal Scanner**: Unified global **Whitelist / Blacklist** governance; blacklist mode features **liquidity-first weighted discovery rankings** (50% volume / 20% gainers / 20% losers / 10% liquid new listings), automatic stablecoin exclusion, sideways core-anchor retention, and 5% boundary hysteresis.
 
-### 3. Intelligent Backtest · AI Quant Lab
-- Reuses the exact production 15m and 4H engines on 15m/1H historical candles with local disk caching;
-- Pessimistic intra-bar execution (stop-loss checked before take-profit), round-trip maker/taker fee & slippage modeling, and multi-fold walk-forward statistics;
-- Optional read-only AI diagnosis, saved backtest history, and diff-preview parameter application with robustness guards.
+### 4. Intelligent Backtest · AI Quant Lab (Crypto + Scanner + US Equity)
+- Reuses the exact production 15m / 4H crypto engines and US Equity perpetual strategy engines on historical candles with local disk caching;
+- Pessimistic intra-bar execution (stop-loss checked before take-profit), GTX vs market execution comparison, round-trip fee & slippage modeling, and multi-fold walk-forward validation;
+- Includes scanner funnel replay, optional read-only AI diagnosis, saved backtest history, and diff-preview parameter application with robustness guards.
 
-### 4. Multi-Layer Risk & Capital Governance
+### 5. Quick Setup, Config Health Check, Rollback Snapshots & AI Config Copilot
+- **5 Task-Oriented Config Groups + Global Search**: Reorganized sidebar (`Quick Control / Trading & Risk Core / AI & Extended Markets / Scanner & Research / System & Alerts`) with cross-tab live search and `Unsaved / Pending` filters;
+- **Presets, Deterministic Health Check & Rollback**: 4 scoped scenario presets (`Defensive / Steady Dual-Quant / Balanced Multi-Engine / Range Chop Shield`), zero-LLM conflict & capital-drift diagnostics, and automatic pre-apply snapshots with one-click rollback;
+- **AI Config Copilot (Reuses Active Model, Read-Only Drafting)**: Supports `Smart Patch Draft / Deep AI Audit / Semantic Parameter Finder` with strict field allowlists, risk tagging, diff preview, and verbatim confirmation phrases for risk-loosening edits.
+
+### 6. Multi-Layer Risk Governance & Multi-Channel Operations Control Room
 - **Exchange-native stops** can be verified, recreated and adjusted. Check the order receipt and protection status separately.
-- **Position ownership** determines which strategy may manage a position. Account limits apply across 4H, 15m, portfolio AI, legacy AI and standalone scanner trading.
-- **Unified Risk Sizing & Audit Trail**: Caps every entry by live equity risk percentage and strategy risk budgets with full downsizing step records;
-- **One-Click Capital Scaling**: Reads live equity after deposits/withdrawals, previews proportional updates for 15m budgets and account circuit breakers, and applies safely with anti-false-halt guards;
-- **Account & Macro Guardrails**: Account equity floor stop, cumulative max loss cap, 3-tier drawdown protection (warn / block new / force close), consecutive-loss circuit breaker, macro economic calendar risk windows (FOMC / CPI / NFP / PCE), and per-symbol execution locks.
+- **Position ownership** determines which strategy may manage a position across 4H, 15m, US Equity Perp, Portfolio AI, legacy AI, and standalone scanner trading. Account limits apply across all engines.
+- **Unified Risk Sizing & Capital Scaling**: Caps entries by live equity risk % and strategy budgets with full downsizing audits, plus one-click capital scaling with anti-false-halt guards;
+- **Operations Diagnostics Control Room & Audited Recovery**: Tracks all-channel health and 7d closed-loop performance (Portfolio AI, 15m Quant, 4H Trend, US Equity Perp, Scanner Bridge), event-loop p95 latency & memory telemetry, cross-asset per-position native stop coverage, and audited manual halt recovery for verified-protected positions;
+- **Account & Macro Guardrails**: Account equity floor stop, cumulative max loss cap, 3-tier drawdown protection, consecutive-loss circuit breaker, macro economic calendar windows (FOMC / CPI / NFP / PCE), and per-symbol execution locks.
 
-### 5. Responsive Dark HUD Web Dashboard
-- Designed for **Desktop, Foldable, and Mobile** viewports: real-time equity curve, active positions & open limit orders on interactive K-line charts, quant workspace, backtest lab, AI decision logs, operational diagnostics, and unified configuration;
-- Password/session auth, read-only edit lock, secondary confirmation for sensitive actions, and Telegram / Webhook / Bark notifications.
+### 7. Responsive Dark HUD Web Dashboard (Bilingual EN / ZH)
+- Designed for **Desktop, Foldable, and Mobile** viewports with prioritized top navigation (full labels on PC, compact labels on small screens) and instant EN/ZH language switching;
+- Password/session/Google auth, read-only edit lock, secondary confirmation for sensitive actions, and Telegram / Webhook / Bark notifications.
 
 ---
 
@@ -87,8 +96,8 @@
 ### 1. Dark HUD Trading Overview
 ![Dashboard Overview](./docs/images/01-dashboard.png)
 
-- **Unified Risk & Equity Visibility**: Live market ticker bar, operational safety status badge, dual-line wallet balance & real-time equity curve, unrealized PnL, and drawdown tracking from peak equity.
-- **Clear Mode Transparency**: Top-right badges display the active strategy engine profile (e.g., `DUAL-QUANT (15M + 4H)`) and optional pipeline state at a glance.
+- **Unified Risk & Equity Visibility**: Prioritized top navigation (`Dashboard / Positions / US Equity / Quant / Scanner`), live market ticker bar, operational safety status badge, wallet balance & real-time equity curve, unrealized PnL, drawdown tracking, and a live US Equity Perpetuals summary widget.
+- **Clear Mode Transparency**: Top-right badges display the active engine profile and optional pipeline state at a glance.
 
 ### 2. Positions, Open Orders & Interactive K-Line Protection Levels
 ![Portfolio and K-Line](./docs/images/02-portfolio-kline.png)
@@ -134,7 +143,25 @@ Open **Intelligent Backtest → Scanner Replay** and choose historical candles o
 
 Rule replay needs no model. Optional AI diagnosis and proposals require the shared research switch and may incur fees. Minimize the progress dialog to work in the background. Review the current and proposed values before explicitly confirming any change to system settings.
 
-[Portfolio and scanner guide](./docs/portfolio-scanner.md#english)
+[Portfolio and scanner guide](./docs/portfolio-scanner.md#english) · [Operational Review & Safety Regression](./docs/OPERATIONAL_REVIEW.md)
+
+### 9. Binance TradFi US Equity Perpetuals Workspace
+![US Equity Perpetuals Workspace](./docs/images/09-us-equity-perp.png)
+
+- **Pre-Market Gate × Intraday Strategies**: Displays live execution mode (`live / shadow`), decision mode, US Eastern session window, isolated USDT budget, `SPY / QQQ` benchmark momentum, and the Route A pre-market direction/sizing gate.
+- **Chart, Orderbook & Protection Loop**: Interactive candlesticks with TP/SL overlays, index basis/funding/depth panel, GTX resting orders, adaptive protected IOC, and integrated US Equity portfolio backtesting.
+
+### 10. Quick Setup, Config Health Check & AI Config Copilot
+![Quick Setup & AI Config Copilot](./docs/images/10-quick-setup-copilot.png)
+
+- **High-Frequency Controls & Scenario Presets**: Landing view for daily risk controls, 4 scoped scenario presets with diff previews, and a cross-tab search bar across all 5 configuration groups.
+- **AI Config Copilot + Automatic Rollback**: Reuses the active primary model for read-only draft patches, deep audits, and semantic parameter lookup—enforcing deterministic validation, risk confirmation phrases, and automatic rollback snapshots.
+
+### 11. Multi-Channel Operations Control Room & Protection Audit
+![Multi-Channel Operations Diagnostics](./docs/images/11-ops-diagnostics.png)
+
+- **Runtime Telemetry KPIs**: Consolidates build version, event-loop p95/peak latency, memory footprint, REST error rate, and native stop-loss coverage in one live view.
+- **Channel Funnels & Cross-Asset Stop Verification**: Tracks 24h evaluation/fill/block funnels and 7d closed-loop metrics for Portfolio AI, 15m Quant, 4H Trend, US Equity Perp, and Scanner Bridge alongside per-position exchange stop verification.
 
 ---
 
@@ -159,9 +186,11 @@ flowchart TD
     L --> G
     V --> G
     Q["Independent 15m and 4H engines"] --> G
+    U_EQ["US Equity Perp Engine (TradFi)"] --> G
     G --> X["Exchange orders and protection"]
-    X --> U["Audit records and dashboard"]
+    X --> U["Diagnostics, audit records & dashboard"]
     H --> U
+    C["Quick Setup / AI Config Copilot"] -.->|"Validated diff + snapshot"| G
 ```
 
 Portfolio execution currently supports Binance only, with separate confirmations for testnet and live trading. Scanner replay runs separately. Only a confirmed application changes system settings.
@@ -249,10 +278,11 @@ Most runtime parameters can be inspected and updated live from the Web **Config*
 
 | Section | Key Controls | Description |
 | --- | --- | --- |
+| **Quick Control (Quick Setup & AI Copilot)** | Scenario Presets, Config Health Check, Rollback Snapshots, AI Copilot | High-frequency switches, global cross-tab search, zero-LLM conflict/drift checks, automatic snapshots, and read-only AI draft patches |
 | **Account & Risk Baseline** | `ACCOUNT_STOP_LOSS_USDT`, `MAX_POSITIONS`, `MAX_LEVERAGE`, Capital Scaling, Global Symbol List | Account floors, concurrency/leverage caps, unified risk sizing, one-click capital scaling, and global whitelist/blacklist |
-| **Quant Tuning** | `QUANT_RANGE_*`, `MIDTERM_4H_TREND_*` | 15m range reversion (GTX / Pure Exit / SL cooldown) and 4H EMA20 GTX trend engine (`+2R` TP1 breakeven / `4R` target) |
+| **Quant Tuning** | `QUANT_RANGE_*`, `MIDTERM_4H_TREND_*` | 15m range reversion (GTX / Pure Exit / SL cooldown), 4H EMA20 GTX trend (`+2R` breakeven / BTC resonance reversal exit), and anti-chase execution guards |
 | **Monitoring & Dynamic Position** | `EXTREME_STOP_LOSS_PERCENT`, `PYRAMID_*`, `DYNREDUCE_*` | Hard code-level stop protections; pyramid/reduce/low-efficiency rules apply only to AI/scanner positions (15m/4H exempt) |
-| **AI & Scanner (Optional)** | `TRADING_LOOPS_ENABLED`, `SCANNER_SIGNAL_PIPELINE_ENABLED`, `NEWS_INSIGHT_ENABLED` | Standalone scanner trading and the AI loop share one primary mode. Hybrid AI reuses the scanner pipeline for candidates. The independent 15m and 4H engines retain control of their positions. |
+| **AI, US Equity & Scanner (Optional)** | `TRADING_LOOPS_ENABLED`, `SCANNER_SIGNAL_PIPELINE_ENABLED`, `TOKENIZED_STOCK_*`, `NEWS_INSIGHT_ENABLED` | Standalone scanner and AI loop share one primary mode; Binance US Equity Perp runs with isolated budgets, pre-market gate, and ORB/15m strategies |
 | **Exchange & Notifications** | `EXCHANGE`, `BINANCE_USE_WEBSOCKET`, `NOTIFICATION_*` | Exchange credentials/endpoints and Telegram / Webhook / Bark alerts |
 
 See [.env.example](./.env.example) for the full variable reference.
@@ -278,10 +308,14 @@ npm run pm2:logs
 npm run typecheck
 npm run lint
 npm run test:safety:fast
+npm run test:i18n
 npm run test:scanner-lab
 npm run test:trading-safety
 
-# Core strategy & risk unit tests
+# Core strategy, US Equity, Quick Config & risk unit tests
+npx tsx tests/system/binanceUsEquityPerp.test.ts
+npx tsx tests/system/usEquityQuantAndBacktest.test.ts
+npx tsx tests/system/configQuickCopilot.test.ts
 npx tsx tests/system/midTerm4hPartialTp.test.ts
 npx tsx tests/system/positionAdjustQuantGuard.test.ts
 npx tsx tests/system/scannerDiscoveryRanking.test.ts
@@ -312,7 +346,7 @@ quant-ai-oss/
 │   ├── quant/            # 15m quant engine, ownership matrix, sizing & exits
 │   ├── scanner/          # Market scanner, weighted discovery & filter pipeline
 │   ├── scheduler/        # Trading loop, risk coordinator & position monitors
-│   ├── services/         # Exchange clients, 4H trend engine, native stops, capital scaling
+│   ├── services/         # Exchange clients, 4H trend, US Equity Perp, native stops, quick config & diagnostics
 │   ├── system/           # Symbol registry, operation mode & runtime toggles
 │   ├── tools/            # Order execution, market data & alert tools
 │   └── utils/            # Indicators, logging, symbol action locks & helpers
