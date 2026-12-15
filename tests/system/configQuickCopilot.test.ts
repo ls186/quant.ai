@@ -11,6 +11,7 @@ import {
   QUICK_PRESETS,
   applyQuickConfigPatch,
   buildQuickConfigPreview,
+  extractJsonObject,
   listQuickConfigSnapshots,
   readCurrentQuickFieldValues,
   rollbackQuickConfigSnapshot,
@@ -202,5 +203,11 @@ assert.equal(QUICK_PRESETS.length, 4);
     db.close();
   }
 }
+
+// 6. extractJsonObject handles <think> blocks and fenced JSON safely
+assert.deepEqual(
+  extractJsonObject("<think>先思考一下</think>\n```json\n{\"summary\":\"ok\",\"changes\":[]}\n```"),
+  { summary: "ok", changes: [] },
+);
 
 console.log("PASS config quick setup & AI copilot: allowlist, risk gating, snapshots/rollback, health check, copilot safety guards");

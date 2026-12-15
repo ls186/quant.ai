@@ -10,6 +10,7 @@ import {
   type AdvancedSetting,
 } from "../config/advancedSettings";
 import { createOpenAIClient, readRuntimeLlmConfig } from "../agents/llmConfig";
+import { selectionRequestBody, selectionResponseText } from "../quant/aiCompletion";
 import { publishPersistedOverrides } from "./advancedSettingsService";
 
 export const CONFIG_QUICK_APPLY_PHRASE = "确认应用配置变更";
@@ -927,17 +928,19 @@ export async function runConfigHealthCheck(
   return findings;
 }
 
-function extractJsonObject(raw: string): any {
-  const trimmed = String(raw || "").trim();
-  if (!trimmed) throw new Error("模型返回为空");
+export function extractJsonObject(raw: string): any {
+  const cleaned = String(raw || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+  if (!cleaned) throw new Error("模型返回为空");
   try {
-    return JSON.parse(trimmed);
+    return JSON.parse(cleaned);
   } catch {
-    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(cleaned);
     if (fenced?.[1]) return JSON.parse(fenced[1].trim());
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) return JSON.parse(trimmed.slice(start, end + 1));
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
     throw new Error("模型输出不是合法 JSON");
   }
 }
@@ -945,18 +948,24 @@ function extractJsonObject(raw: string): any {
 const defaultCopilotTransport: ConfigCopilotTransport = async ({ prompt, system, signal }) => {
   const llm = await readRuntimeLlmConfig();
   if (!llm.apiKey) throw new Error("尚未配置当前 AI 模型 API Key，请先在「AI 循环决策」中配置模型凭据。");
-  const client = createOpenAIClient(llm);
+  const client = createOpenAIClient(llm, (url, init) => {
+    if (typeof init?.body !== "string") return fetch(url, init);
+    const body = JSON.parse(selectionRequestBody(init.body));
+    body.response_format = { type: "json_object" };
+    return fetch(url, { ...init, body: JSON.stringify(body) });
+  });
   const response = await generateText({
     model: client.chat(llm.modelName),
     system,
     prompt,
     temperature: 0.1,
-    maxOutputTokens: 1800,
+    maxOutputTokens: 4096,
     maxRetries: 0,
     abortSignal: signal,
   });
+  const text = selectionResponseText(response, llm.modelName);
   return {
-    text: response.text,
+    text,
     model: response.response?.modelId || llm.modelName,
     inputTokens: response.usage?.inputTokens,
     outputTokens: response.usage?.outputTokens,
@@ -1043,7 +1052,7 @@ export async function runConfigCopilot(
   }
 
   const controller = new AbortController();
-  const timeoutMs = Math.max(5_000, Math.min(60_000, request.timeoutMs ?? 35_000));
+  const timeoutMs = Math.max(5_000, Math.min(60_000, request.timeoutMs ?? 45_000));
   let timer: ReturnType<typeof setTimeout> | undefined;
   let rawResp: ConfigCopilotTransportResult;
   try {
