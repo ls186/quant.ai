@@ -4,7 +4,7 @@ import {
 	createExchangeClient,
 	createExchangeClientForExecutionMode,
 } from "./exchangeClient";
-import { alignOrderPrice, assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
+import { alignOrderPrice, assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, protectedIocPrice, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
 import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../quant/environment";
 import { assertQuantLeverage, assertQuantLeverageConfirmation } from "../quant/leverage";
 import { calculateCloseSizePlan } from "../utils/closeSizePlan";
@@ -144,6 +144,7 @@ export interface TokenizedStockContractOpenInput {
 	stopLoss?: number;
 	takeProfit?: number;
 	riskUsd?: number;
+	atrPct?: number;
 	maxHoldingHours?: number;
 	session?: TokenizedStockSessionInfo;
 	source?: string;
@@ -402,6 +403,212 @@ function getQuantoMultiplier(info: Record<string, unknown> | undefined): number 
 		1,
 	);
 	return multiplier > 0 ? multiplier : 1;
+}
+
+export interface UsEquityProtectedIocPlan {
+	useProtectedIoc: boolean;
+	limitPrice?: number;
+	tif?: "ioc";
+	referencePrice: number;
+	protectionBps: number;
+	priceTick: number;
+}
+
+/**
+ * Compute adaptive protected LIMIT IOC parameters for US Equity immediate entries:
+ * - Protection band: clamp(0.25 * ATR%, 25 bps, 50 bps); default 35 bps when ATR% unavailable.
+ * - Uses fresh top-of-book ask (long) / bid (short) aligned inward to contract price tick.
+ * - Falls back to market order if contract metadata has no positive priceTick.
+ */
+export function computeUsEquityProtectedIocPlan(input: {
+	side: TokenizedStockContractSide;
+	market: TokenizedStockContractMarketInput;
+	contractInfo?: Record<string, unknown>;
+	atrPct?: number;
+}): UsEquityProtectedIocPlan {
+	const atrPct = safeNumber(input.atrPct, 0);
+	const protectionBps =
+		atrPct > 0
+			? Math.max(25, Math.min(50, Math.round(atrPct * 100 * 0.25)))
+			: 35;
+	const refPrice =
+		input.side === "long"
+			? safeNumber(input.market.ask, 0) || safeNumber(input.market.price, 0)
+			: safeNumber(input.market.bid, 0) || safeNumber(input.market.price, 0);
+	const priceTick = safeNumber(
+		input.contractInfo?.priceTick ??
+			input.contractInfo?.tickSize ??
+			input.contractInfo?.orderPriceRound ??
+			input.contractInfo?.order_price_round,
+		0,
+	);
+	if (!(priceTick > 0) || !(refPrice > 0)) {
+		return {
+			useProtectedIoc: false,
+			referencePrice: refPrice,
+			protectionBps,
+			priceTick,
+		};
+	}
+	const limitPrice = protectedIocPrice(
+		refPrice,
+		protectionBps / 100,
+		priceTick,
+		input.side,
+		"inward",
+	);
+	return {
+		useProtectedIoc: true,
+		limitPrice,
+		tif: "ioc",
+		referencePrice: refPrice,
+		protectionBps,
+		priceTick,
+	};
+}
+
+export function evaluateUsEquityIocRetry(input: {
+	side: TokenizedStockContractSide;
+	signalPrice: number;
+	latestReferencePrice: number;
+	stopLoss?: number | null;
+}): {
+	allowed: boolean;
+	adverseDriftPct: number;
+	maxAdverseDriftPct: number;
+	reason: string;
+} {
+	if (!(input.signalPrice > 0) || !(input.latestReferencePrice > 0)) {
+		return {
+			allowed: false,
+			adverseDriftPct: 0,
+			maxAdverseDriftPct: 0.006,
+			reason: "缺少有效价格基准，停止二次重试",
+		};
+	}
+	const sl = safeNumber(input.stopLoss, 0);
+	const validStop =
+		sl > 0 &&
+		(input.side === "long" ? sl < input.signalPrice : sl > input.signalPrice);
+	const stopDistPct = validStop
+		? Math.abs(input.signalPrice - sl) / input.signalPrice
+		: 0;
+	const maxAdverseDriftPct =
+		stopDistPct > 0
+			? Math.min(0.015, Math.max(0.004, stopDistPct * 0.4))
+			: 0.006;
+	const adverseDriftPct =
+		input.side === "long"
+			? (input.latestReferencePrice - input.signalPrice) / input.signalPrice
+			: (input.signalPrice - input.latestReferencePrice) / input.signalPrice;
+	if (adverseDriftPct > maxAdverseDriftPct) {
+		return {
+			allowed: false,
+			adverseDriftPct,
+			maxAdverseDriftPct,
+			reason: `盘口逆向滑移 ${(adverseDriftPct * 100).toFixed(2)}% 超出重试上限 ${(maxAdverseDriftPct * 100).toFixed(2)}%，放弃追单`,
+		};
+	}
+	return {
+		allowed: true,
+		adverseDriftPct,
+		maxAdverseDriftPct,
+		reason: "盘口仍在可追单窗口内，允许刷新盘口重试一次 IOC",
+	};
+}
+
+export function resolveReanchoredStopAfterFill(input: {
+	side: TokenizedStockContractSide;
+	signalPrice: number;
+	actualEntryPrice: number;
+	plannedStopLoss: number | null;
+	plannedTakeProfit?: number | null;
+	priceTick?: number;
+}): {
+	reanchored: boolean;
+	stopLoss: number | null;
+	takeProfit: number | null;
+	slippageBps: number;
+	reason: string;
+} {
+	const plannedSl = toOptionalPositive(input.plannedStopLoss);
+	const plannedTp = toOptionalPositive(input.plannedTakeProfit);
+	if (
+		!plannedSl ||
+		!(input.signalPrice > 0) ||
+		!(input.actualEntryPrice > 0)
+	) {
+		return {
+			reanchored: false,
+			stopLoss: plannedSl,
+			takeProfit: plannedTp,
+			slippageBps: 0,
+			reason: "no_stop_or_price",
+		};
+	}
+	const validPlanned =
+		input.side === "long"
+			? plannedSl < input.signalPrice
+			: plannedSl > input.signalPrice;
+	const origDistPct = validPlanned
+		? Math.abs(input.signalPrice - plannedSl) / input.signalPrice
+		: 0.025;
+	const adverseSlippagePct =
+		input.side === "long"
+			? (input.actualEntryPrice - input.signalPrice) / input.signalPrice
+			: (input.signalPrice - input.actualEntryPrice) / input.signalPrice;
+	const slippageBps = Number((adverseSlippagePct * 10_000).toFixed(2));
+	const stopInvalidOrTooClose =
+		input.side === "long"
+			? plannedSl >= input.actualEntryPrice * (1 - 0.002)
+			: plannedSl <= input.actualEntryPrice * (1 + 0.002);
+
+	if (!stopInvalidOrTooClose && adverseSlippagePct < 0.001) {
+		return {
+			reanchored: false,
+			stopLoss: plannedSl,
+			takeProfit: plannedTp,
+			slippageBps,
+			reason: "within_tolerance",
+		};
+	}
+
+	const rawStop =
+		input.side === "long"
+			? input.actualEntryPrice * (1 - origDistPct)
+			: input.actualEntryPrice * (1 + origDistPct);
+	const tick = safeNumber(input.priceTick, 0);
+	const nextStop =
+		tick > 0
+			? alignOrderPrice(rawStop, tick, input.side === "long" ? "down" : "up")
+			: Number(rawStop.toFixed(6));
+
+	let nextTp = plannedTp;
+	if (plannedTp) {
+		const tpInvalid =
+			input.side === "long"
+				? plannedTp <= input.actualEntryPrice * (1 + 0.002)
+				: plannedTp >= input.actualEntryPrice * (1 - 0.002);
+		if (tpInvalid) {
+			const shifted = plannedTp + (input.actualEntryPrice - input.signalPrice);
+			nextTp =
+				shifted > 0
+					? tick > 0
+						? alignOrderPrice(shifted, tick, input.side === "long" ? "up" : "down")
+						: Number(shifted.toFixed(6))
+					: plannedTp;
+		}
+	}
+
+	return {
+		reanchored: true,
+		stopLoss: nextStop,
+		takeProfit: nextTp,
+		slippageBps,
+		reason: stopInvalidOrTooClose
+			? "stop_invalid_or_too_close_after_fill"
+			: "adverse_fill_slippage_reanchor",
+	};
 }
 
 export async function resolveTokenizedStockContractTrustedMarket(
@@ -1314,8 +1521,14 @@ export async function executeTokenizedStockContractOpen(
   try {
     release = tryAcquireTradeExecution(normalized.baseSymbol, true);
     if (!release) throw new Error("账户增仓或该合约操作正在执行");
-    if (stored) return { success: true, duplicate: true, dryRun: false, message: "返回已核对的开仓结果", risk,
-      ...(await readRealOrderResult(stored, "open", identity, options.client)) };
+    if (stored) {
+      const effectiveStored =
+        stored.status === "unfilled" && input.idempotencyKey
+          ? (await readTokenizedOrder(dbClient, `${input.idempotencyKey}:ioc_retry1`, "idempotency_key")) || stored
+          : stored;
+      return { success: true, duplicate: true, dryRun: false, message: "返回已核对的开仓结果", risk,
+        ...(await readRealOrderResult(effectiveStored, "open", identity, options.client)) };
+    }
     const duplicate = await findDuplicatePosition(input.idempotencyKey);
     if (duplicate) {
       if (duplicate.contract !== normalized.contract || duplicate.side !== input.side || duplicate.leverage !== input.leverage ||
@@ -1379,38 +1592,170 @@ export async function executeTokenizedStockContractOpen(
     }
     assertQuantLeverage(input.leverage, info);
     const rules = readContractQuantityRules(info, "market");
-    const quantity = floorOrderQuantity(requestedQuantity, rules.step, rules.max);
-    assertOrderQuantity(quantity, rules);
+    const signalPrice = safeNumber(input.market?.price, 0) || risk.market.price;
+    const stopLossValInitial = toOptionalPositive(input.stopLoss);
+    const takeProfitValInitial = toOptionalPositive(input.takeProfit);
     const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
     await assertTokenizedAccountSafety(client, input.marginUsdt);
-    prepared = await claimTokenizedOrder(dbClient, environment, "open", {
-      contract: normalized.contract, size: input.side === "long" ? quantity : -quantity,
-      reduceOnly: false, expectedLeverage: input.leverage,
-    }, { identity, position, source: position.source, llmDecisionId: input.llmDecisionId, multiplier }, input.idempotencyKey);
     if (!hasPosition) {
       assertQuantEnvironment(environment.network, environment.id);
       await withRuntimeConfigSnapshot(() => assertTokenizedExecutionMode(environment), dbClient);
       await assertTokenizedAccountPermission();
       assertQuantLeverageConfirmation(await client.setLeverage?.(normalized.contract, input.leverage), input.leverage, risk.exposure.notionalUsdt);
     }
-    submitting = true;
-    const order = await submitTokenizedOrder(dbClient, client, prepared, async () => {
-      const session = classifyTokenizedStockSession(new Date(Date.now()));
-      const { value: finalRisk, digest } = await withRuntimeConfigSnapshot(async () => {
-        await assertTokenizedExecutionMode(environment);
-        return evaluateTokenizedStockContractRisk({ ...trusted, session });
-      }, dbClient);
-      if (!finalRisk.allowed) throw new Error("美股代币下单期间风险参数或时段发生变化");
-      const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(environment.id);
-      await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
-      await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
-      await assertTokenizedAccountSafety(client, input.marginUsdt);
-      await assertRuntimeConfigSnapshot(digest, dbClient);
-      await assertTokenizedAccountPermission();
-      assertQuantEnvironment(environment.network, environment.id);
-      if (Date.now() - markStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
+
+    let order: unknown;
+    let settledResult: { position: TokenizedStockContractPosition; trade: TokenizedStockContractTrade } | undefined;
+    let attemptTrusted = trusted;
+    let attemptRisk = risk;
+    let attemptMarkStartedAt = markStartedAt;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        attemptMarkStartedAt = Date.now();
+        const refreshedMarket = await resolveTrustedExecutionMarket(client, normalized.contract, multiplier);
+        const latestRef =
+          input.side === "long"
+            ? safeNumber(refreshedMarket.ask, 0) || safeNumber(refreshedMarket.price, 0)
+            : safeNumber(refreshedMarket.bid, 0) || safeNumber(refreshedMarket.price, 0);
+        const retryDecision = evaluateUsEquityIocRetry({
+          side: input.side,
+          signalPrice,
+          latestReferencePrice: latestRef,
+          stopLoss: stopLossValInitial,
+        });
+        if (!retryDecision.allowed) {
+          throw new Error(`保护限价 IOC 未成交且${retryDecision.reason}`);
+        }
+        attemptTrusted = {
+          ...input,
+          session: classifyTokenizedStockSession(new Date(attemptMarkStartedAt)),
+          market: refreshedMarket,
+        };
+        attemptRisk = await evaluateTokenizedStockContractRisk(attemptTrusted);
+        if (!attemptRisk.allowed) {
+          throw new Error(`二次重试风控未通过：${attemptRisk.reasons.map(reason => reason.message).join("，")}`);
+        }
+        await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
+        await assertTokenizedAccountSafety(client, input.marginUsdt);
+      }
+
+      const iocPlan = computeUsEquityProtectedIocPlan({
+        side: input.side,
+        market: attemptTrusted.market,
+        contractInfo: info,
+        atrPct: input.atrPct,
+      });
+      const sizingPrice = iocPlan.useProtectedIoc && iocPlan.limitPrice ? iocPlan.limitPrice : attemptRisk.market.price;
+      const attemptRequestedQty = attemptRisk.exposure.notionalUsdt / (sizingPrice * multiplier);
+      const quantity = floorOrderQuantity(attemptRequestedQty, rules.step, rules.max);
+      assertOrderQuantity(quantity, rules);
+
+      const attemptIdempotencyKey =
+        attempt === 0
+          ? input.idempotencyKey
+          : input.idempotencyKey
+            ? `${input.idempotencyKey}:ioc_retry${attempt}`
+            : undefined;
+      const attemptPosition: TokenizedStockContractPosition = {
+        ...position,
+        positionId: attempt === 0 ? position.positionId : `tsc_${randomUUID()}`,
+        idempotencyKey: attemptIdempotencyKey,
+        metadata: {
+          ...(position.metadata || {}),
+          market: attemptTrusted.market,
+          orderProtection: {
+            mode: iocPlan.useProtectedIoc ? "protected_ioc" : "market",
+            protectionBps: iocPlan.protectionBps,
+            limitPrice: iocPlan.limitPrice ?? null,
+            referencePrice: iocPlan.referencePrice,
+            attempt: attempt + 1,
+          },
+        },
+      };
+
+      prepared = await claimTokenizedOrder(
+        dbClient,
+        environment,
+        "open",
+        {
+          contract: normalized.contract,
+          size: input.side === "long" ? quantity : -quantity,
+          reduceOnly: false,
+          expectedLeverage: input.leverage,
+          ...(iocPlan.useProtectedIoc && iocPlan.limitPrice ? { price: iocPlan.limitPrice, tif: iocPlan.tif } : {}),
+        },
+        { identity, position: attemptPosition, source: attemptPosition.source, llmDecisionId: input.llmDecisionId, multiplier },
+        attemptIdempotencyKey,
+      );
+
+      submitting = true;
+      order = await submitTokenizedOrder(dbClient, client, prepared, async () => {
+        const session = classifyTokenizedStockSession(new Date(Date.now()));
+        const { value: finalRisk, digest } = await withRuntimeConfigSnapshot(async () => {
+          await assertTokenizedExecutionMode(environment);
+          return evaluateTokenizedStockContractRisk({ ...attemptTrusted, session });
+        }, dbClient);
+        if (!finalRisk.allowed) throw new Error("美股代币下单期间风险参数或时段发生变化");
+        const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(environment.id);
+        await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
+        await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
+        await assertTokenizedAccountSafety(client, input.marginUsdt);
+        await assertRuntimeConfigSnapshot(digest, dbClient);
+        await assertTokenizedAccountPermission();
+        assertQuantEnvironment(environment.network, environment.id);
+        if (Date.now() - attemptMarkStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
+      });
+
+      const orderStatus = await recoverTokenizedOrder(prepared, client);
+      if (orderStatus === "unfilled" && iocPlan.useProtectedIoc && attempt === 0) {
+        submitting = false;
+        continue;
+      }
+      const latestPrepared = (await readTokenizedOrder(dbClient, prepared.client_order_id, "client_order_id")) || prepared;
+      settledResult = await readRealOrderResult(latestPrepared, "open", identity, client);
+      risk = attemptRisk;
+      break;
+    }
+
+    if (!settledResult) {
+      throw new Error("保护限价 IOC 订单未成交");
+    }
+
+    // Re-anchor stop loss (and take profit if crossed) after real fill to prevent native stop rejection on fast moves
+    const reanchor = resolveReanchoredStopAfterFill({
+      side: settledResult.position.side,
+      signalPrice,
+      actualEntryPrice: settledResult.position.entryPrice,
+      plannedStopLoss: settledResult.position.stopLoss ?? stopLossValInitial,
+      plannedTakeProfit: settledResult.position.takeProfit ?? takeProfitValInitial,
+      priceTick: safeNumber(info?.priceTick ?? info?.tickSize ?? info?.order_price_round, 0),
     });
-    const settledResult = await readRealOrderResult(prepared, "open", identity, client);
+    if (reanchor.reanchored && reanchor.stopLoss) {
+      const nextMeta = {
+        ...(settledResult.position.metadata || {}),
+        stopLoss: reanchor.stopLoss,
+        takeProfit: reanchor.takeProfit,
+        stopReanchored: {
+          fromStopLoss: settledResult.position.stopLoss,
+          toStopLoss: reanchor.stopLoss,
+          fromTakeProfit: settledResult.position.takeProfit,
+          toTakeProfit: reanchor.takeProfit,
+          signalPrice,
+          actualEntryPrice: settledResult.position.entryPrice,
+          slippageBps: reanchor.slippageBps,
+          reason: reanchor.reason,
+        },
+      };
+      await dbClient.execute({
+        sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, take_profit=?, metadata_json=?, updated_at=? WHERE position_id=?",
+        args: [reanchor.stopLoss, reanchor.takeProfit ?? null, encodeJson(nextMeta), new Date().toISOString(), settledResult.position.positionId],
+      });
+      settledResult.position.stopLoss = reanchor.stopLoss;
+      settledResult.position.takeProfit = reanchor.takeProfit;
+      settledResult.position.metadata = nextMeta;
+    }
+
     if (settledResult.position.stopLoss && typeof client.placeProtectiveStop === "function") {
       try {
         await attachVerifiedNativeStop(client, settledResult.position, info);

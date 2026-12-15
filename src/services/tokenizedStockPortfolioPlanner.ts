@@ -1763,6 +1763,7 @@ export async function runUsEquityPortfolioCycle(options: {
 						stopLoss: candidate.stopLoss,
 						takeProfit: candidate.takeProfit,
 						riskUsd: candidate.budget.riskUsd,
+						atrPct: candidate.atrPct ?? undefined,
 						maxHoldingHours: settings.maxHoldingHours,
 						session: snapshot.session,
 						market: {

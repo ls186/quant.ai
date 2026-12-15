@@ -9,7 +9,14 @@ import type { ExecutionFill } from "./executionFills";
 import type { ExecutionClient, TokenizedStockContractPosition } from "./tokenizedStockContractTradingService";
 import { TOKENIZED_ORDER_PENDING } from "./tokenizedStockOrderOwnership";
 
-export type TokenizedOrderRequest = { contract: string; size: number; reduceOnly: boolean; expectedLeverage?: number };
+export type TokenizedOrderRequest = {
+  contract: string;
+  size: number;
+  reduceOnly: boolean;
+  expectedLeverage?: number;
+  price?: number;
+  tif?: "ioc" | "gtc" | "gtx";
+};
 type OrderStatus = "prepared" | "submitted" | "uncertain" | "completed" | "unfilled" | "aborted";
 export type TokenizedOrderContext = {
   identity: string;
