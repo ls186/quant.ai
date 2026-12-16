@@ -258,9 +258,15 @@ try {
 	});
 	assert.ok(orbEval.bestSignal, `ORB 30m must trigger on valid 10:15 ET breakout: ${JSON.stringify(orbEval.diagnostics)}`);
 	assert.equal(orbEval.bestSignal?.strategy, "orb_30m_regular");
-	assert.equal(orbEval.bestSignal?.preferMarketExecution, true);
+	assert.equal(orbEval.bestSignal?.preferMarketExecution, false);
 	assert.equal(orbEval.bestSignal?.intradayOnly, true);
-	assert.equal(orbEval.bestSignal?.suggestedLimitPrice, undefined);
+	assert.ok(
+		typeof orbEval.bestSignal?.suggestedLimitPrice === "number" &&
+			orbEval.bestSignal.suggestedLimitPrice < orbEval.bestSignal.entry &&
+			orbEval.bestSignal.suggestedLimitPrice > orbEval.bestSignal.stopLoss,
+		"ORB 30m must provide an OR-edge retest suggestedLimitPrice inside (stopLoss, entry)",
+	);
+	assert.ok(orbEval.bestSignal?.limitStopLoss && orbEval.bestSignal?.limitTakeProfit, "ORB 30m must anchor limitStopLoss/limitTakeProfit to suggestedLimitPrice");
 	assert.ok(orbEval.features.sessionVwap && orbEval.features.sessionVwap > 0, "Session VWAP must be computed");
 
 	// Anti-chase guard: single-bar blowout > 1.0x OR range must be blocked
@@ -426,6 +432,7 @@ try {
 	// 5. Planner quant_only mode & wait-recheck adjudication
 	setRuntimeConfigOverrides({ TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_only" });
 	let llmCalls = 0;
+	const closedTrend1h = makeTrendPullback1h(fridayRegular - 3_600_000, 160);
 	const quantOnlyClient: any = {
 		getTradFiEquityContracts: async () => [
 			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
@@ -433,12 +440,12 @@ try {
 		getAllContracts: async () => [],
 		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),
 		getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.01, orderSizeMin: 0.01, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5 }),
-		getFuturesTicker: async () => ({ last: trend1h.at(-1)!.c, markPrice: trend1h.at(-1)!.c, indexPrice: trend1h.at(-1)!.c }),
+		getFuturesTicker: async () => ({ last: closedTrend1h.at(-1)!.c, markPrice: closedTrend1h.at(-1)!.c, indexPrice: closedTrend1h.at(-1)!.c }),
 		getOrderBook: async () => {
-			const p = trend1h.at(-1)!.c;
+			const p = closedTrend1h.at(-1)!.c;
 			return { bids: [[p - 0.02, 500]], asks: [[p + 0.02, 500]] };
 		},
-		getFuturesCandles: async (_c: string, tf: string) => (tf === "1h" ? trend1h : []),
+		getFuturesCandles: async (_c: string, tf: string) => (tf === "1h" ? closedTrend1h : []),
 	};
 	const quantOnlyCycle = await planner.runUsEquityPortfolioCycle({
 		reason: "quant_only_test",

@@ -804,6 +804,24 @@ export async function previewUsEquityBacktestApply(
 			kind: "string",
 		},
 		{
+			key: "TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
+			label: "被动限价挂单最长有效时长 (分钟)",
+			nextValue: String(Math.max(10, Math.min(720, Math.round(p.gtxTtlMinutes || 45)))),
+			fallback: String(settings.restingMaxTtlMinutes),
+			kind: "number",
+		},
+		{
+			key: "TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
+			label: "最大并发被动挂单数",
+			nextValue: String(
+				p.executionStyle === "gtx"
+					? Math.max(2, Math.min(5, p.maxConcurrentPositions))
+					: settings.restingMaxConcurrent,
+			),
+			fallback: String(settings.restingMaxConcurrent),
+			kind: "number",
+		},
+		{
 			key: "TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE",
 			label: "盘前环境闸门模式",
 			nextValue: p.preMarketGateMode || "balanced",

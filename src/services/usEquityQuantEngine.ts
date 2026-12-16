@@ -32,6 +32,9 @@ export interface UsEquityQuantSignal {
 	side: "long" | "short";
 	entry: number;
 	suggestedLimitPrice?: number;
+	/** 当采用被动限价回测单 (GTX) 在 suggestedLimitPrice 入场时，锚定挂单价的止损与止盈价 */
+	limitStopLoss?: number;
+	limitTakeProfit?: number;
 	stopLoss: number;
 	takeProfit: number;
 	rewardRisk: number;
@@ -773,6 +776,32 @@ function evaluateOrb30mRegularEquitySignal(input: {
 		Math.max(58, Math.min(96, 62 + Math.min(16, (volRatio - 1) * 12) + Math.min(14, netEdgeBps * 0.1))).toFixed(2),
 	);
 
+	// B1/B2 115天同源实证：OR 沿回测位 (ORH + 0.05×OR / ORL - 0.05×OR) 挂 Post-Only GTX 限价单
+	// 既保留顺势突破过滤，又避免在恐慌单棒地板市价追单；关闭 RESTING_LIMIT_ENABLED 时仍可走保护限价 IOC。
+	const rawRetestLimit = side === "long" ? orh + orRange * 0.05 : orl - orRange * 0.05;
+	const alignedRetestLimit = alignOrderPrice(rawRetestLimit, input.tickSize, side === "long" ? "down" : "up");
+	const validSuggestedLimit =
+		(side === "long" && alignedRetestLimit < entry) || (side === "short" && alignedRetestLimit > entry)
+			? alignedRetestLimit
+			: undefined;
+	let limitStopLoss: number | undefined;
+	let limitTakeProfit: number | undefined;
+	if (validSuggestedLimit !== undefined) {
+		const limitStopDist = Math.max(orRange * 0.6, atr15m * input.stopAtrMult, validSuggestedLimit * 0.006);
+		limitStopLoss = alignOrderPrice(
+			side === "long" ? validSuggestedLimit - limitStopDist : validSuggestedLimit + limitStopDist,
+			input.tickSize,
+			side === "long" ? "down" : "up",
+		);
+		limitTakeProfit = alignOrderPrice(
+			side === "long"
+				? validSuggestedLimit + limitStopDist * input.takeProfitRMultiple
+				: validSuggestedLimit - limitStopDist * input.takeProfitRMultiple,
+			input.tickSize,
+			side === "long" ? "up" : "down",
+		);
+	}
+
 	return {
 		regime,
 		reason: "美股常规盘 ORB 30m 开盘区间突破命中",
@@ -781,15 +810,18 @@ function evaluateOrb30mRegularEquitySignal(input: {
 			strategy: "orb_30m_regular",
 			side,
 			entry: Number(entry.toFixed(4)),
+			...(validSuggestedLimit !== undefined ? { suggestedLimitPrice: validSuggestedLimit } : {}),
+			...(limitStopLoss !== undefined ? { limitStopLoss } : {}),
+			...(limitTakeProfit !== undefined ? { limitTakeProfit } : {}),
 			stopLoss,
 			takeProfit,
 			rewardRisk: Number(netRewardRisk.toFixed(2)),
 			edgeBps: Number(netEdgeBps.toFixed(2)),
 			score,
 			regime,
-			reason: `常规盘开盘30m区间(${orl.toFixed(2)}–${orh.toFixed(2)})顺VWAP放量(${volLabel} ${volRatio.toFixed(2)}x)突破${side === "long" ? "上沿" : "下沿"} · 日内15:45 ET清仓`,
+			reason: `常规盘开盘30m区间(${orl.toFixed(2)}–${orh.toFixed(2)})顺VWAP放量(${volLabel} ${volRatio.toFixed(2)}x)突破${side === "long" ? "上沿" : "下沿"}${validSuggestedLimit !== undefined ? ` · 回测GTX参考 ${validSuggestedLimit}` : ""} · 日内15:45 ET清仓`,
 			sector: input.sector,
-			preferMarketExecution: true,
+			preferMarketExecution: false,
 			intradayOnly: true,
 		},
 	};
@@ -843,6 +875,17 @@ function evaluateMidTerm4hEquitySignal(input: {
 		return {
 			signal: null,
 			reason: side === "long" ? "4H 偏多，但 1H 尚未完成回踩 EMA20 确认" : "4H 偏空，但 1H 尚未完成反抽 EMA20 确认",
+		};
+	}
+
+	// 防地板追空/高位追多护栏：过滤单根大实体急跌/急拉远离 1H EMA20 的极端棒
+	const ema20DistPct =
+		side === "long" ? ((entry - ema20_1h) / ema20_1h) * 100 : ((ema20_1h - entry) / ema20_1h) * 100;
+	const barBody1h = side === "long" ? entry - last1h.o : last1h.o - entry;
+	if (ema20DistPct > 3.2 || (ema20DistPct > 1.2 && barBody1h > atr1h * 2.2)) {
+		return {
+			signal: null,
+			reason: `1H 确认棒偏离 EMA20 过远 (${ema20DistPct.toFixed(2)}% / 实体 ${(barBody1h / atr1h).toFixed(2)}×ATR)，防追单拦截`,
 		};
 	}
 

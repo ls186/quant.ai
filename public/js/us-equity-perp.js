@@ -558,6 +558,13 @@
 		};
 		renderPresetsInto(el("equity-dashboard-presets"), "dashboard");
 		renderPresetsInto(el("equity-config-presets"), "config");
+		const stratPresetBox = el("equity-strategy-presets");
+		if (stratPresetBox) {
+			stratPresetBox.innerHTML =
+				`<span class="equity-preset-label">${esc(t("策略方案快填："))}</span>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b1" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 均衡闸门 + 45m TTL + 1%单笔风险"))}">${esc(t("B1 均衡回测GTX（推荐 · 45m）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b2" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 严格闸门 + 60m TTL + 1%单笔风险"))}">${esc(t("B2 严选高胜率GTX（60m）"))}</button>`;
+		}
 	}
 
 	function renderOrderbook() {
@@ -2111,11 +2118,56 @@
 		void loadMarketPanels();
 	}
 
+	function handleStrategyPresetClick(presetKey) {
+		if (!state.configUnlocked) {
+			toast("配置已锁定", t("请先点击“解锁编辑”后再套用策略方案"), "warning");
+			return;
+		}
+		const isB2 = presetKey === "b2";
+		const setVal = (id, v) => {
+			const node = el(id);
+			if (!node) return;
+			if (node.type === "checkbox") node.checked = Boolean(v);
+			else node.value = String(v);
+		};
+		setVal("equity-cfg-strat-orb", true);
+		setVal("equity-cfg-strat-pullback", false);
+		setVal("equity-cfg-strat-breakout", false);
+		setVal("equity-cfg-strat-4h", false);
+		setVal("equity-cfg-risk-percent", 1.0);
+		setVal("equity-cfg-stop-atr-mult", 1.8);
+		setVal("equity-cfg-tp-r-mult", 2.2);
+		setVal("equity-cfg-breakeven-r", 1.2);
+		setVal("equity-cfg-max-holding-hours", 24);
+		setVal("equity-cfg-max-concurrent", 3);
+		setVal("equity-cfg-max-sector", 2);
+		setVal("equity-cfg-weekend-guard", "block_new");
+		setVal("equity-cfg-allow-overnight", false);
+		setVal("equity-cfg-premarket-gate", isB2 ? "strict" : "balanced");
+		setVal("equity-cfg-resting-enabled", true);
+		setVal("equity-cfg-resting-max-concurrent", 2);
+		setVal("equity-cfg-resting-max-ttl", isB2 ? 60 : 45);
+		setVal("equity-cfg-resting-max-distance", 3.0);
+		syncSelectOptionLabels();
+		toast(
+			"已填入策略方案",
+			isB2
+				? t("已填入 B2 方案（OR沿回测GTX · 严格闸门 · 60m TTL · 1%风险），请点击“保存美股配置”生效")
+				: t("已填入 B1 方案（OR沿回测GTX · 均衡闸门 · 45m TTL · 1%风险），请点击“保存美股配置”生效"),
+			"success",
+		);
+	}
+
 	function bindEvents() {
 		root.addEventListener("click", (event) => {
 			const tabBtn = event.target.closest("[data-equity-tab-target]");
 			if (tabBtn) {
 				setTab(tabBtn.dataset.equityTabTarget);
+				return;
+			}
+			const stratPresetBtn = event.target.closest("[data-equity-strategy-preset]");
+			if (stratPresetBtn) {
+				handleStrategyPresetClick(stratPresetBtn.dataset.equityStrategyPreset);
 				return;
 			}
 			const presetBtn = event.target.closest("[data-equity-preset-id]");

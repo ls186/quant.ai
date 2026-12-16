@@ -442,11 +442,13 @@ async function loadBenchmarkWithBars(
 	client: IExchangeClient,
 	symbol: string,
 	contract: string,
+	nowMs: number = Date.now(),
 ): Promise<{ metric: UsEquityBenchmarkMetric; bars1h: NormalizedEquityCandle[] }> {
 	try {
 		const rawCandles = await client.getFuturesCandles(contract, "1h", 180);
-		const normalized1h = filterEquityCandlesBySession(normalizeEquityCandles(rawCandles));
-		const bars = normalizeCandleRows(rawCandles);
+		const closed1h = dropUnclosedEquityCandles(normalizeEquityCandles(rawCandles), 3_600_000, nowMs);
+		const normalized1h = filterEquityCandlesBySession(closed1h);
+		const bars = closed1h;
 		if (bars.length < 25) {
 			return {
 				metric: {
@@ -685,8 +687,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	).catch(() => ({} as Record<string, TokenizedStockContextSnapshot>));
 
 	const [spyLoaded, qqqLoaded, accountInfo] = await Promise.all([
-		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT"),
-		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT"),
+		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT", nowMs),
+		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT", nowMs),
 		client.getFuturesAccount().catch(() => null),
 	]);
 	const spy = spyLoaded.metric;
@@ -882,10 +884,15 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const ctx = contexts[item.symbol] || null;
 			const sector = getUsEquitySector(item.symbol);
 
-			// 严格剔除尚未收盘的最后一根 15m K 线，避免刚开棒 1~2 分钟量比失真或盘中瞬间插针追底
+			// 严格剔除尚未收盘的最后一根 15m 与 1h K 线，避免盘中暴跌/急拉半截 K 线误触发追单
 			const closed15m = dropUnclosedEquityCandles(
 				normalizeEquityCandles(Array.isArray(rawCandles15m) ? rawCandles15m : []),
 				900_000,
+				nowMs,
+			);
+			const closed1h = dropUnclosedEquityCandles(
+				normalizeEquityCandles(Array.isArray(rawCandles1h) ? rawCandles1h : []),
+				3_600_000,
 				nowMs,
 			);
 			const enabledStrategiesForSymbol = settings.enabledStrategies.filter(
@@ -896,7 +903,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const quantEval = evaluateUsEquityQuantSignals({
 				symbol: item.symbol,
 				candles15m: closed15m,
-				candles1h: Array.isArray(rawCandles1h) ? rawCandles1h : [],
+				candles1h: closed1h,
 				enabledStrategies: enabledStrategiesForSymbol,
 				stopAtrMult: settings.stopAtrMult,
 				takeProfitRMultiple: settings.takeProfitRMultiple,
@@ -974,7 +981,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			);
 
 			// Route A Pre-Market Regime & Event Gate check (shared 1:1 with Backtest Lab)
-			const stockBars1hWeekday = filterEquityCandlesBySession(normalizeEquityCandles(rawCandles1h));
+			const stockBars1hWeekday = filterEquityCandlesBySession(closed1h);
 			const preMarketCheck = checkUsEquityPreMarketSymbolEntry({
 				gate: preMarketGate,
 				symbol: item.symbol,
@@ -1181,21 +1188,31 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 			snapshot.account.restingLimitEnabled &&
 			snapshot.account.restingCount < snapshot.account.restingMaxConcurrent;
 		const suggested = best.quantSignal.suggestedLimitPrice;
+		const effectiveLimitStop = best.quantSignal.limitStopLoss ?? best.stopLoss;
+		const isOrb = best.quantSignal.strategy === "orb_30m_regular";
+		const isMidterm = best.quantSignal.strategy === "midterm_4h_trend";
+		const maxRestDist = isMidterm
+			? Math.max(snapshot.account.restingMaxDistancePct, 4.5)
+			: snapshot.account.restingMaxDistancePct;
+		const minRestDist = isOrb ? 0.02 : 0.08;
 		const useLimit =
 			canRest &&
-			best.quantSignal.strategy === "midterm_4h_trend" &&
+			(isMidterm || isOrb) &&
 			typeof suggested === "number" &&
 			suggested > 0 &&
 			((best.side === "long" &&
 				suggested < best.ask &&
-				suggested > best.stopLoss &&
-				((best.bid - suggested) / best.bid) * 100 >= 0.08 &&
-				((best.bid - suggested) / best.bid) * 100 <= Math.max(snapshot.account.restingMaxDistancePct, 4.5)) ||
+				suggested > effectiveLimitStop &&
+				((best.bid - suggested) / best.bid) * 100 >= minRestDist &&
+				((best.bid - suggested) / best.bid) * 100 <= maxRestDist) ||
 				(best.side === "short" &&
 					suggested > best.bid &&
-					suggested < best.stopLoss &&
-					((suggested - best.ask) / best.ask) * 100 >= 0.08 &&
-					((suggested - best.ask) / best.ask) * 100 <= Math.max(snapshot.account.restingMaxDistancePct, 4.5)));
+					suggested < effectiveLimitStop &&
+					((suggested - best.ask) / best.ask) * 100 >= minRestDist &&
+					((suggested - best.ask) / best.ask) * 100 <= maxRestDist));
+		const limitTtlMinutes = isOrb
+			? Math.max(15, Math.min(180, snapshot.account.restingMaxTtlMinutes || 45))
+			: Math.max(snapshot.account.restingMaxTtlMinutes, 240);
 		return {
 			mode: "enter",
 			select: {
@@ -1206,17 +1223,17 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 				...(useLimit
 					? {
 							limitPrice: suggested,
-							ttlMinutes: Math.max(snapshot.account.restingMaxTtlMinutes, 240),
-							invalidationPrice: best.stopLoss,
+							ttlMinutes: limitTtlMinutes,
+							invalidationPrice: effectiveLimitStop,
 						}
 					: {}),
 				confidence: Math.min(0.88, Math.max(snapshot.sessionRisk.minConfidence, best.quantSignal.score / 100)),
 				thesis: `${best.quantSignal.strategy}: ${best.quantSignal.reason}`,
-				invalidation: `触及止损位 ${best.stopLoss}`,
+				invalidation: `触及止损位 ${useLimit ? effectiveLimitStop : best.stopLoss}`,
 			},
 			exits: [],
 			rationale: useLimit
-				? `4H 波段策略命中 ${best.symbol} (${best.side})，挂出 Post-Only(GTX) 回踩单 @ ${suggested}（止损 ${best.stopLoss}）。`
+				? `${isOrb ? "ORB 30m 突破" : "4H 波段"}命中 ${best.symbol} (${best.side})，挂出 Post-Only(GTX) 回测单 @ ${suggested}（TTL ${limitTtlMinutes}m，止损 ${effectiveLimitStop}）。`
 				: `量化策略 ${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，盈亏比 ${best.quantSignal.rewardRisk}R，止损 ${best.stopLoss}。`,
 			waitFor: useLimit
 				? "等待被动限价单回踩成交（成交后自动安装原生止损）或失效撤单。"
@@ -1347,7 +1364,7 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开/新挂 1 个标的。当 decisionMode="quant_ai" 时，**严禁**对 quantSignal=null 且 recheckTriggered=false 的标的开仓（AI 仅负责对已触发量化信号做结构/事件复核、选择执行方式或否决观望）；严禁在远离 sessionVwap 或 ema20（ema20DistPct > 3%）处市价追涨杀跌。
 3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
    - 立即市价入场（select, execution="market"）
-   - 若 account.restingLimitEnabled=true 且希望挂被动限价回踩单享受 Maker 低费率（不追高），可设 select.execution="limit" 并提供严格被动的 limitPrice（做多必须 < ask 且 > stopLoss，做空必须 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%）和可选 ttlMinutes（10~${snapshot.account.restingMaxTtlMinutes}）
+   - 若 account.restingLimitEnabled=true 且候选的 quantSignal 提供了 suggestedLimitPrice（特别是 orb_30m_regular 的 OR 沿回测位），**优先**使用 select.execution="limit" 挂 Post-Only(GTX) 被动限价回测单（limitPrice 取 suggestedLimitPrice，做多 < ask 且 > stopLoss，做空 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%，ttlMinutes 默认 ${snapshot.account.restingMaxTtlMinutes} 分钟），绝不在地板/高位市价追单
    - 若 restingOrders 非空且结构已破坏，可在 orderReviews 中输出 { "orderId": "...", "action": "cancel", "reason": "..." } 主动撤单
    - 设定回调等待区间（mode="wait"+waitTarget）或退出已有持仓（exits）。
 4. confidence 必须在 0~1 之间，且开仓/挂单时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
@@ -1491,8 +1508,23 @@ export function adjudicateUsEquityPlan(
 	if (data.select) {
 		const sym = data.select.symbol.trim().toUpperCase().replace("_USDT", "USDT");
 		const candidate = snapshot.candidates.find((c) => c.symbol === sym);
+		const orbSuggestedLimit =
+			candidate?.quantSignal?.strategy === "orb_30m_regular" &&
+			Number(candidate.quantSignal.suggestedLimitPrice) > 0
+				? Number(candidate.quantSignal.suggestedLimitPrice)
+				: 0;
+		const orbSuggestedIsPassive =
+			orbSuggestedLimit > 0 &&
+			Boolean(
+				candidate &&
+					((candidate.side === "long" && orbSuggestedLimit < candidate.ask) ||
+						(candidate.side === "short" && orbSuggestedLimit > candidate.bid)),
+			);
+		const enforceOrbGtx =
+			Boolean(snapshot.account.restingLimitEnabled && orbSuggestedIsPassive) &&
+			(snapshot.account.restingCount || 0) - cancelledRestingCount < (snapshot.account.restingMaxConcurrent || 2);
 		const wantsLimit =
-			data.select.execution === "limit" && !candidate?.quantSignal?.preferMarketExecution;
+			(data.select.execution === "limit" || enforceOrbGtx) && !candidate?.quantSignal?.preferMarketExecution;
 		if (snapshot.blocks.length > 0) {
 			rejectedReasons.push(`blocked:${snapshot.blocks.join(",")}`);
 		} else if (!snapshot.sessionRisk.allowNewEntries) {
@@ -1519,7 +1551,8 @@ export function adjudicateUsEquityPlan(
 		) {
 			rejectedReasons.push("max_concurrent_positions");
 		} else if (wantsLimit) {
-			const lim = Number(data.select.limitPrice || 0);
+			const lim = Number(data.select.limitPrice || 0) > 0 ? Number(data.select.limitPrice) : orbSuggestedLimit;
+			const limitStop = candidate.quantSignal?.limitStopLoss ?? candidate.stopLoss;
 			const maxDist =
 				candidate.quantSignal?.strategy === "midterm_4h_trend"
 					? Math.max(snapshot.account.restingMaxDistancePct || 3.0, 4.5)
@@ -1534,13 +1567,17 @@ export function adjudicateUsEquityPlan(
 				rejectedReasons.push("max_concurrent_resting_orders");
 			} else if (
 				!(lim > 0) ||
-				(candidate.side === "long" && (lim >= candidate.ask || lim <= candidate.stopLoss)) ||
-				(candidate.side === "short" && (lim <= candidate.bid || lim >= candidate.stopLoss))
+				(candidate.side === "long" && (lim >= candidate.ask || lim <= limitStop)) ||
+				(candidate.side === "short" && (lim <= candidate.bid || lim >= limitStop))
 			) {
 				rejectedReasons.push("invalid_passive_limit_price");
 			} else if (distPct > maxDist) {
 				rejectedReasons.push("limit_too_far");
 			} else {
+				const defaultTtl =
+					candidate.quantSignal?.strategy === "orb_30m_regular"
+						? Math.max(15, Math.min(180, snapshot.account.restingMaxTtlMinutes || 45))
+						: snapshot.account.restingMaxTtlMinutes || 120;
 				validSelect = {
 					symbol: candidate.symbol,
 					side: candidate.side,
@@ -1549,15 +1586,15 @@ export function adjudicateUsEquityPlan(
 					limitPrice: Number(lim.toFixed(4)),
 					ttlMinutes: data.select.ttlMinutes
 						? Math.max(10, Math.min(720, Math.round(data.select.ttlMinutes)))
-						: snapshot.account.restingMaxTtlMinutes || 120,
+						: defaultTtl,
 					invalidationPrice:
 						data.select.invalidationPrice && data.select.invalidationPrice > 0
 							? Number(data.select.invalidationPrice.toFixed(4))
-							: candidate.stopLoss,
+							: limitStop,
 					confidence: Number(data.select.confidence.toFixed(3)),
-					thesis: clipText(data.select.thesis || `${candidate.symbol} 限价回踩挂单`, 140),
+					thesis: clipText(data.select.thesis || `${candidate.symbol} 限价回测挂单`, 140),
 					invalidation: clipText(
-						data.select.invalidation || `触及止损价 ${candidate.stopLoss}`,
+						data.select.invalidation || `触及止损价 ${limitStop}`,
 						100,
 					),
 				};
@@ -1811,18 +1848,20 @@ export async function runUsEquityPortfolioCycle(options: {
 						? `us_equity_quant_ai:${proposal.plan.select.strategy}`
 						: "us_equity_portfolio_planner";
 			if (proposal.plan.select.execution === "limit" && proposal.plan.select.limitPrice) {
+				const restingStopLoss = candidate.quantSignal?.limitStopLoss ?? candidate.stopLoss;
+				const restingTakeProfit = candidate.quantSignal?.limitTakeProfit ?? candidate.takeProfit;
 				const res = await placeTokenizedStockRestingOrder(
 					{
 						symbol: candidate.symbol,
 						side: candidate.side,
 						limitPrice: proposal.plan.select.limitPrice,
-						stopLoss: candidate.stopLoss,
-						takeProfit: candidate.takeProfit,
+						stopLoss: restingStopLoss,
+						takeProfit: restingTakeProfit,
 						leverage: candidate.budget.leverage,
 						marginUsdt: candidate.budget.marginUsdt,
 						confidence: proposal.plan.select.confidence,
 						ttlMinutes: proposal.plan.select.ttlMinutes,
-						invalidationPrice: proposal.plan.select.invalidationPrice ?? candidate.stopLoss,
+						invalidationPrice: proposal.plan.select.invalidationPrice ?? restingStopLoss,
 						maxHoldingHours: settings.maxHoldingHours,
 						session: snapshot.session,
 						market: {
@@ -2019,8 +2058,8 @@ export async function getUsEquityPreMarketGateStatus(options: {
 			? createExchangeClient()
 			: createExchangeClientForExecutionMode(settings.executionMode);
 	const [spyLoaded, qqqLoaded, contexts] = await Promise.all([
-		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT"),
-		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT"),
+		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT", nowMs),
+		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT", nowMs),
 		getLatestTokenizedStockContextBySymbols(settings.watchlist.map((w) => w.symbol)).catch(
 			() => ({} as Record<string, TokenizedStockContextSnapshot>),
 		),

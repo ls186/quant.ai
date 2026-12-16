@@ -1021,6 +1021,7 @@ export async function runUsEquityBacktest(
 			if (pend) {
 				const expired =
 					ts >= pend.expiresAt ||
+					(pend.strategy === "orb_30m_regular" && intradayClose) ||
 					(params.weekendGuardMode !== "allow" && preWeekend) ||
 					isLastStep;
 				const invalidated =
@@ -1045,6 +1046,7 @@ export async function runUsEquityBacktest(
 					);
 					if (alloc) {
 						gtxFilled += 1;
+						if (pend.strategy === "orb_30m_regular") st.orbTradedDay = true;
 						// Conservative intrabar check: if same bar also pierces stopLoss after fill, close immediately at SL
 						const instantStop =
 							pend.side === "long"
@@ -1241,15 +1243,17 @@ export async function runUsEquityBacktest(
 						? Number((sig.entry * 0.9985).toFixed(4))
 						: Number((sig.entry * 1.0015).toFixed(4));
 				const limitPrice = sig.suggestedLimitPrice ?? fallbackLimit;
+				const limitStop = sig.limitStopLoss ?? sig.stopLoss;
 				const validLimit =
-					(sig.side === "long" && limitPrice < sig.entry && limitPrice > sig.stopLoss) ||
-					(sig.side === "short" && limitPrice > sig.entry && limitPrice < sig.stopLoss);
+					(sig.side === "long" && limitPrice < sig.entry && limitPrice > limitStop) ||
+					(sig.side === "short" && limitPrice > sig.entry && limitPrice < limitStop);
 				if (!validLimit) continue;
-				const stopDist = Math.abs(limitPrice - sig.stopLoss);
+				const stopDist = Math.abs(limitPrice - limitStop);
 				const tpPrice =
-					sig.side === "long"
+					sig.limitTakeProfit ??
+					(sig.side === "long"
 						? limitPrice + stopDist * params.takeProfitRMultiple
-						: limitPrice - stopDist * params.takeProfitRMultiple;
+						: limitPrice - stopDist * params.takeProfitRMultiple);
 				pendingOrders.set(st.symbol, {
 					symbol: st.symbol,
 					sectorId: st.sectorId,
@@ -1257,9 +1261,9 @@ export async function runUsEquityBacktest(
 					strategy: sig.strategy,
 					side: sig.side,
 					limitPrice,
-					stopLoss: sig.stopLoss,
+					stopLoss: limitStop,
 					takeProfit: Number(tpPrice.toFixed(4)),
-					invalidationPrice: sig.stopLoss,
+					invalidationPrice: limitStop,
 					createdAt: ts,
 					expiresAt: ts + params.gtxTtlMinutes * 60_000,
 					sizeMultiplier: effectiveSizeMult,
