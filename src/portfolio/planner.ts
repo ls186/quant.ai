@@ -126,6 +126,19 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 		...(repeat ? ["本轮每个 choice 必须写 change。对 previousWait 说明具体变化或条件仍不满足的原因，其他标的填首次比较。"] : []),
 		"严格遵守结构，附加字段禁止：" + (repeat ? repeatContract : firstContract),
 		"可引用证据：" + JSON.stringify(evidence(s)),
+		...(s.candidates.length
+			? [
+					"必评候选清单（choices 必须逐一覆盖全部 candidateId，禁止遗漏、重复或改写）：" +
+						JSON.stringify(
+							s.candidates.map((c) => ({
+								candidateId: c.id,
+								symbol: c.quote.symbol,
+								side: c.quote.side,
+								ruleId: c.ruleId,
+							})),
+						),
+				]
+			: []),
 		"快照：" + JSON.stringify(facts),
 	].join("\n");
 }

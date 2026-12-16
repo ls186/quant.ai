@@ -292,7 +292,9 @@ export async function buildPortfolioSnapshot(
 			0,
 			24,
 		);
-		const band = Math.min(distance * 0.1, entry * 0.001);
+		// Allow up to 0.35% (capped at 15% of stop distance) so normal 4-6s LLM latency
+		// does not falsely abort valid IOC entries on active altcoins while still preventing chase.
+		const band = Math.min(distance * 0.15, entry * 0.0035);
 		// Only offer a maker quote within the original approved price band.
 		const passive = alignOrderPrice(long ? Math.min(m.bid, entry - band / 2) : Math.max(m.ask, entry + band / 2),
 			m.tick, long ? "down" : "up");
