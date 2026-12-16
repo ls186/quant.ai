@@ -1829,6 +1829,55 @@ async function checkExecutionMarketGate(params: {
 }
 
 /**
+ * 中文注释：读取本系统受控且已绑定明确止损的其他币种被动挂单 ID（4H 中长线直通引擎 GTX 与美股永续 GTX），
+ * 避免量化引擎在开仓前与提交前二次校验中将跨引擎受控挂单误判为“未知外部挂单”。
+ * 同币种、无止损、非 open 状态、dry_run、异环境及普通 LLM 挂单绝不放行。
+ */
+export async function loadAllowedIsolatedRestingOrderIds(
+  targetSymbol: string,
+  db: typeof dbClient = dbClient,
+): Promise<Set<string>> {
+  const allowedOrderIds = new Set<string>();
+  const envId = quantEnvironment().id;
+  const normalizedTarget = normalizeSymbol(targetSymbol);
+  const hasResting = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
+  if (hasResting) {
+    const restingCols = new Set((await db.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)));
+    const ownerExpr = restingCols.has("owner")
+      ? restingCols.has("intent_note")
+        ? "COALESCE(NULLIF(owner,''), CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END)"
+        : "COALESCE(owner,'')"
+      : restingCols.has("intent_note")
+        ? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
+        : "''";
+    const resting4h = await db.execute({
+      sql: `SELECT order_id, symbol FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
+      args: [envId],
+    });
+    for (const r of resting4h.rows) {
+      const orderId = String(r.order_id ?? "").trim();
+      if (orderId && normalizeSymbol(String(r.symbol)) !== normalizedTarget) {
+        allowedOrderIds.add(orderId);
+      }
+    }
+  }
+  const hasStockResting = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tokenized_stock_resting_orders'")).rows.length > 0;
+  if (hasStockResting) {
+    const stockResting = await db.execute({
+      sql: "SELECT order_id, symbol FROM tokenized_stock_resting_orders WHERE environment=? AND execution_mode<>'dry_run' AND status='open' AND stop_loss>0 AND order_id IS NOT NULL AND order_id<>''",
+      args: [envId],
+    });
+    for (const r of stockResting.rows) {
+      const orderId = String(r.order_id ?? "").trim();
+      if (orderId && normalizeSymbol(String(r.symbol)) !== normalizedTarget) {
+        allowedOrderIds.add(orderId);
+      }
+    }
+  }
+  return allowedOrderIds;
+}
+
+/**
  * 中文注释：基础开仓硬风控检查。
  * 这里只处理“任何开仓入口都必须一致”的硬性保护，不包含后续策略门槛、
  * Regime、入场窗口、滑点等更重的执行期检查。
@@ -1870,28 +1919,8 @@ export async function preTradeRiskCheck(params: {
       assertQuantEntryAllowed();
       assertQuantLeverage(params.leverage);
       await syncQuantFunding(dbClient, client);
-      const allowed4hOrderIds = new Set<string>();
-      const hasResting = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
-      if (hasResting) {
-        const restingCols = new Set((await dbClient.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)));
-        const ownerExpr = restingCols.has("owner")
-          ? restingCols.has("intent_note")
-            ? "COALESCE(NULLIF(owner,''), CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END)"
-            : "COALESCE(owner,'')"
-          : restingCols.has("intent_note")
-            ? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
-            : "''";
-        const resting4h = await dbClient.execute({
-          sql: `SELECT order_id, symbol FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
-          args: [quantEnvironment().id],
-        });
-        for (const r of resting4h.rows) {
-          if (normalizeSymbol(String(r.symbol)) !== normalizeSymbol(params.symbol) && String(r.order_id).trim()) {
-            allowed4hOrderIds.add(String(r.order_id));
-          }
-        }
-      }
-      await assertPendingOrdersReduceOnly(client, allowed4hOrderIds);
+      const allowedRestingOrderIds = await loadAllowedIsolatedRestingOrderIds(params.symbol);
+      await assertPendingOrdersReduceOnly(client, allowedRestingOrderIds);
       if (params.amountUsdt > quantRiskMargin(quantContext.signal, quantContext.config, quantContext.signal.entry, params.leverage) + 1e-8)
         return rejectOpenRisk({...params,warnings:[]},"quant_budget_exceeded","下单超出量化单笔止损预算");
     } catch (error) {
@@ -3663,7 +3692,8 @@ export const openPositionTool = createTool({
       const quantSubmission = quantExecutionContext.getStore();
       if(quantSubmission){
         entryTiming?.begin('portfolio_recheck');
-        const pendingOrders=await assertPendingOrdersReduceOnly(client);
+        const allowedRestingOrderIds = await loadAllowedIsolatedRestingOrderIds(symbol);
+        const pendingOrders=await assertPendingOrdersReduceOnly(client, allowedRestingOrderIds);
         const freshPositions=await client.getPositions(2,{forceRefresh:true});
         if(!Array.isArray(freshPositions)||freshPositions.some((p:any)=>!p||p.size===null||p.size===undefined||p.size===""||!Number.isFinite(Number(p.size))||
           (Number(p.size)!==0&&typeof (p.contract||p.symbol||p.instId)!=="string")))

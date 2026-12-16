@@ -353,6 +353,64 @@ async function main() {
   assert.equal(openStops.size, 1, "下轮重试清除旧保护");
   const tracked = await db.execute("SELECT value FROM system_config WHERE key LIKE 'safety:native_stop:%'");
   assert.deepEqual(JSON.parse(String(tracked.rows[0].value)).retiredIds, []);
+
+  // Cross-channel resting order isolation for Multi-Quant pending-order recheck (pre-check & submission recheck)
+  const { loadAllowedIsolatedRestingOrderIds } = await import("../../src/tools/trading/tradeExecution");
+  const { assertPendingOrdersReduceOnly } = await import("../../src/services/pendingOrderRisk");
+  await db.execute(`CREATE TABLE IF NOT EXISTS llm_resting_orders (
+    id TEXT PRIMARY KEY, environment TEXT NOT NULL, symbol TEXT NOT NULL, contract TEXT NOT NULL,
+    side TEXT NOT NULL, order_id TEXT, limit_price REAL, quantity REAL, filled_quantity REAL DEFAULT 0,
+    stop_loss REAL, owner TEXT, intent_note TEXT, status TEXT NOT NULL, expires_at TEXT
+  )`);
+  await db.execute(`CREATE TABLE IF NOT EXISTS tokenized_stock_resting_orders (
+    id TEXT PRIMARY KEY, environment TEXT NOT NULL, execution_mode TEXT NOT NULL, symbol TEXT NOT NULL,
+    contract TEXT NOT NULL, side TEXT NOT NULL, order_id TEXT, limit_price REAL NOT NULL, quantity REAL NOT NULL,
+    leverage REAL NOT NULL, margin_usdt REAL NOT NULL, notional_usdt REAL NOT NULL, stop_loss REAL NOT NULL,
+    invalidation_price REAL NOT NULL, runaway_price REAL NOT NULL, ttl_minutes INTEGER NOT NULL,
+    expires_at TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL
+  )`);
+  const envId = environment.id;
+  await db.execute({
+    sql: `INSERT INTO llm_resting_orders (id, environment, symbol, contract, side, order_id, limit_price, quantity, stop_loss, owner, status, expires_at) VALUES
+      ('r-doge-4h', ?, 'DOGE', 'DOGE_USDT', 'short', '107630430262', 0.04653, 944, 0.04908, 'midterm_4h_trend', 'open', '2026-12-16T08:00:00Z'),
+      ('r-hype-4h', ?, 'HYPE', 'HYPE_USDT', 'short', 'hype-same-4h', 65, 1, 68, 'midterm_4h_trend', 'open', '2026-12-16T08:00:00Z'),
+      ('r-nostop',  ?, 'XRP',  'XRP_USDT',  'short', 'xrp-nostop',   0.76, 10, 0, 'midterm_4h_trend', 'open', '2026-12-16T08:00:00Z'),
+      ('r-llm',     ?, 'ADA',  'ADA_USDT',  'long',  'ada-llm-1',    0.12, 10, 0.11, 'llm', 'open', '2026-12-16T08:00:00Z'),
+      ('r-other',   'binance:live:other', 'BNB', 'BNB_USDT', 'short', 'bnb-other-env', 440, 0.1, 460, 'midterm_4h_trend', 'open', '2026-12-16T08:00:00Z')`,
+    args: [envId, envId, envId, envId],
+  });
+  await db.execute({
+    sql: `INSERT INTO tokenized_stock_resting_orders (id, environment, execution_mode, symbol, contract, side, order_id, limit_price, quantity, leverage, margin_usdt, notional_usdt, stop_loss, invalidation_price, runaway_price, ttl_minutes, expires_at, source, status) VALUES
+      ('eq-nvda-1', ?, 'testnet', 'NVDAUSDT', 'NVDA_USDT', 'short', 'eq-rest-1', 120, 0.5, 2, 30, 60, 123, 123, 117, 120, '2026-12-16T08:00:00Z', 'us_equity', 'open'),
+      ('eq-dry-1',  ?, 'dry_run', 'MSFTUSDT', 'MSFT_USDT', 'short', 'eq-dry-id', 430, 0.1, 2, 21.5, 43, 440, 440, 420, 120, '2026-12-16T08:00:00Z', 'us_equity', 'open')`,
+    args: [envId, envId],
+  });
+  const allowedForHype = await loadAllowedIsolatedRestingOrderIds("HYPE", db);
+  assert.equal(allowedForHype.has("107630430262"), true, "异币种 4H 中长线受控挂单应放行");
+  assert.equal(allowedForHype.has("eq-rest-1"), true, "异币种美股永续受控挂单应放行");
+  assert.equal(allowedForHype.has("hype-same-4h"), false, "同币种 4H 挂单禁止放行");
+  assert.equal(allowedForHype.has("xrp-nostop"), false, "无止损挂单禁止放行");
+  assert.equal(allowedForHype.has("ada-llm-1"), false, "非 4H 引擎普通 LLM 挂单禁止放行");
+  assert.equal(allowedForHype.has("bnb-other-env"), false, "异环境挂单禁止放行");
+  assert.equal(allowedForHype.has("eq-dry-id"), false, "dry_run 美股挂单禁止放行");
+  await assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: async () => [
+      { id: "107630430262", contract: "DOGEUSDT", kind: "regular", reduceOnly: false },
+      { id: "eq-rest-1", contract: "NVDAUSDT", kind: "regular", reduceOnly: false },
+      { id: "stop-sol", contract: "SOLUSDT", kind: "conditional", reduceOnly: true },
+    ],
+  }, allowedForHype);
+  await assert.rejects(() => assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: async () => [
+      { id: "hype-same-4h", contract: "HYPEUSDT", kind: "regular", reduceOnly: false },
+    ],
+  }, allowedForHype), /不能确认为只减仓/);
+  await assert.rejects(() => assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: async () => [
+      { id: "unknown-ext-999", contract: "ETHUSDT", kind: "regular", reduceOnly: false },
+    ],
+  }, allowedForHype), /不能确认为只减仓/);
+
   db.close();
   console.log("交易安全离线回归通过：主网参数、残仓、零/未知成交、熔断、互斥、资金费率、盘中止损、原生保护");
 }
