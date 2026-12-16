@@ -1,4 +1,4 @@
-import { floorOrderQuantity, ceilCloseQuantity, subtractOrderQuantity } from "./orderUtils";
+import { floorOrderQuantity, ceilCloseQuantity, subtractOrderQuantity, snapOrderQuantityToLot } from "./orderUtils";
 
 export interface CloseSizePlan {
   closeSize: number;
@@ -18,12 +18,13 @@ function remainder(quantity: number, closed: number, lotSize: number): number {
 export function calculateCloseSizePlan(params: {
   quantity: number; percentage: number; lotSize: number; minSize: number; maxSize?: number; maxAuthorizedClose?:number;
 }): CloseSizePlan {
-  const { quantity, percentage, lotSize, minSize } = params;
+  const { quantity: rawQuantity, percentage, lotSize, minSize } = params;
   const maxSize = params.maxSize ?? Number.MAX_VALUE;
-  if (!Number.isFinite(quantity) || quantity <= 0) throw new Error(`持仓数量无效: ${quantity}`);
+  if (!Number.isFinite(rawQuantity) || rawQuantity <= 0) throw new Error(`持仓数量无效: ${rawQuantity}`);
   if (!Number.isFinite(percentage) || percentage <= 0 || percentage > 100) throw new Error(`平仓百分比无效: ${percentage}`);
   if (![lotSize, minSize, maxSize].every(n => Number.isFinite(n) && n > 0) || minSize > maxSize)
     throw new Error("平仓数量步长或范围无效");
+  const quantity = snapOrderQuantityToLot(rawQuantity, lotSize);
   const maximum = floorOrderQuantity(maxSize, lotSize, maxSize);
   const minimum = ceilCloseQuantity(minSize, lotSize);
   if (maximum < minimum) throw new Error("平仓数量范围内没有合法步长");

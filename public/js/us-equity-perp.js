@@ -1792,7 +1792,7 @@
 			if (configRes?.success) {
 				state.config = configRes.config;
 				state.contextConfig = configRes.context;
-				if (!state.configUnlocked) populateConfigForm();
+				if (!state.configUnlocked || options.syncConfigForm) populateConfigForm();
 			}
 			renderHeaderAndKpis();
 			renderDashboardSummary();
@@ -2242,7 +2242,7 @@
 
 	window.UsEquityPerp = {
 		load,
-		refresh: () => load({ force: true }),
+		refresh: (opts = {}) => load({ force: true, ...opts }),
 		setTab,
 		resizeChart,
 		syncBacktestPanel,

@@ -4,7 +4,7 @@ import {
 	createExchangeClient,
 	createExchangeClientForExecutionMode,
 } from "./exchangeClient";
-import { alignOrderPrice, assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, protectedIocPrice, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
+import { addOrderQuantities, alignOrderPrice, assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, protectedIocPrice, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
 import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../quant/environment";
 import { assertQuantLeverage, assertQuantLeverageConfirmation } from "../quant/leverage";
 import { calculateCloseSizePlan } from "../utils/closeSizePlan";
@@ -1361,8 +1361,8 @@ async function verifyTokenizedExchangePosition(client: ExecutionClient, contract
     normalizeTokenizedStockContract(String(row.contract ?? row.symbol ?? row.instId)).contract === contract);
   for (const side of ["long", "short"] as const) {
     const sides = exchange.filter(row => (String(row.positionSide || row.posSide || "").toLowerCase() === "short" || Number(row.size) < 0 ? "short" : "long") === side);
-    const actual = sides.reduce((total, row) => total + Math.abs(Number(row.size)), 0);
-    const expected = local.filter(row => row.side === side).reduce((total, row) => total + row.quantity, 0);
+    const actual = addOrderQuantities(sides.map(row => Math.abs(Number(row.size))));
+    const expected = addOrderQuantities(local.filter(row => row.side === side).map(row => row.quantity));
     if (Math.abs(actual - expected) > 1e-8 * Math.max(actual, expected))
       throw new Error("交易所持仓与美股代币独立账本数量不一致，必须先核对归属");
     if (leverage !== undefined && sides.some(row => Number(row.leverage) !== leverage))
@@ -2064,7 +2064,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 							);
 							if (recentCloseFills.length > 0) {
 								closeFills = recentCloseFills as Array<Record<string, any>>;
-								const totalQty = recentCloseFills.reduce((s, f) => s + f.quantity, 0);
+								const totalQty = addOrderQuantities(recentCloseFills.map((f) => f.quantity));
 								const weighted = recentCloseFills.reduce((s, f) => s + f.price * f.quantity, 0);
 								if (totalQty > 0) exitPrice = weighted / totalQty;
 							}
@@ -2393,7 +2393,7 @@ async function settleTokenizedStockRestingFill(
 			});
 			const matched = (rawFills || []).filter((f) => String(f.orderId) === order.orderId);
 			if (matched.length > 0) {
-				const qtySum = matched.reduce((s, f) => s + Math.abs(safeNumber(f.quantity, 0)), 0);
+				const qtySum = addOrderQuantities(matched.map((f) => Math.abs(safeNumber(f.quantity, 0))));
 				const notionalSum = matched.reduce(
 					(s, f) => s + Math.abs(safeNumber(f.quantity, 0)) * safeNumber(f.price, 0),
 					0,

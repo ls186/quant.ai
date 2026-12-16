@@ -1,7 +1,8 @@
 import type { Client } from "@libsql/client";
 import { type LlmClientConfig, readRuntimeLlmConfig } from "../agents/llmConfig";
 import { createClient } from "../database/runtimeClient";
-import { getRuntimeString, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
+import { getRuntimeString, getRuntimeStringUncached, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
+import { syncRuntimeBackedAdvancedSettings } from "./advancedSettingsService";
 import {
 	type UsEquityQuantStrategyId,
 	getTokenizedStockContractSettings,
@@ -647,6 +648,13 @@ export async function diagnoseUsEquityBacktestResult(
 }
 
 async function readLiveConfigValue(db: Client, key: string, fallback: string): Promise<string> {
+	if (db === defaultDb) {
+		try {
+			return await getRuntimeStringUncached(key, fallback, db);
+		} catch {
+			// fall back to DB/runtimeConfig
+		}
+	}
 	try {
 		const r = await db.execute({
 			sql: "SELECT value FROM system_config WHERE key IN (?, ?) ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END LIMIT 1",
@@ -835,27 +843,39 @@ export async function applyUsEquityBacktestToLive(
 	runId: string,
 	options: { force?: boolean } = {},
 	db: Client = defaultDb,
-): Promise<{ preview: UsEquityBacktestApplyPreview; appliedAt: string; message: string }> {
+): Promise<{ preview: UsEquityBacktestApplyPreview; appliedAt: string; appliedKeys: string[]; message: string }> {
 	const preview = await previewUsEquityBacktestApply(runId, db);
 	if (!preview.passedQualityGate && !options.force) {
 		throw new Error(`未通过稳健质量门禁（${preview.warnings.join("；")}），如需强制应用请二次确认`);
 	}
-	const now = new Date().toISOString();
-	for (const d of preview.diffs) {
-		await db.execute({
-			sql: `
-				INSERT INTO system_config (key, value, updated_at)
-				VALUES (?, ?, ?)
-				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-			`,
-			args: [`runtime:${d.key}`, d.nextValue, now],
-		});
+	const changed = preview.diffs.filter((d) => d.changed);
+	const appliedKeys: string[] = [];
+	if (changed.length > 0) {
+		await db.execute(`
+			CREATE TABLE IF NOT EXISTS system_config (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				key TEXT NOT NULL UNIQUE,
+				value TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)
+		`);
+		const updates: Record<string, string> = {};
+		for (const d of changed) {
+			updates[d.key] = d.nextValue;
+			appliedKeys.push(d.key);
+		}
+		await syncRuntimeBackedAdvancedSettings(db, updates);
+	} else {
+		invalidateRuntimeConfigCache();
 	}
-	invalidateRuntimeConfigCache();
 	const appliedAt = await markUsEquityBacktestApplied(runId, db);
 	return {
 		preview: { ...preview, appliedAt },
 		appliedAt,
-		message: `已将美股回测参数应用至运行配置（变更 ${preview.changedCount} 项），下一轮决策立即生效。`,
+		appliedKeys,
+		message:
+			appliedKeys.length > 0
+				? `已将美股回测参数应用至运行配置（变更 ${appliedKeys.length} 项），下一轮决策立即生效。`
+				: "当前美股运行配置已与该回测方案一致，无需写入变更。",
 	};
 }

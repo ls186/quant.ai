@@ -757,9 +757,14 @@
         const confirmBtn = make(
             'button',
             'cyber-btn',
-            preview.passedQualityGate ? t('确认应用到美股运行配置') : t('我已了解风险，强制应用参数'),
+            preview.changedCount === 0
+                ? t('无参数变化')
+                : preview.passedQualityGate
+                    ? t('确认应用到美股运行配置')
+                    : t('我已了解风险，强制应用参数'),
         );
         confirmBtn.type = 'button';
+        confirmBtn.disabled = preview.changedCount === 0;
         confirmBtn.addEventListener('click', () => handleConfirmApply(!preview.passedQualityGate));
         const cancelBtn = make('button', 'cyber-btn', t('取消'));
         cancelBtn.type = 'button';
@@ -780,8 +785,12 @@
             });
             currentAppliedAt = data.appliedAt;
             renderResult();
-            await loadHistory();
-            void window.UsEquityPerp?.refresh?.();
+            await Promise.allSettled([
+                loadHistory(),
+                window.QuantUI?.refreshAfterConfigApply
+                    ? window.QuantUI.refreshAfterConfigApply({ source: 'us_equity_lab', scopes: ['us_equity'] })
+                    : window.UsEquityPerp?.refresh?.({ syncConfigForm: true }),
+            ]);
             setStatus(data.message || t('已应用参数到美股运行配置。'), 'ok');
             window.monitor?.showToast?.(t('美股参数应用'), data.message || t('已应用到运行配置'), 'success');
         } catch (err) {

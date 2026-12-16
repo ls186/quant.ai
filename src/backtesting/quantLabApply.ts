@@ -1,6 +1,7 @@
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
-import { getRuntimeString, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
+import { getRuntimeString, getRuntimeStringUncached, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
+import { syncRuntimeBackedAdvancedSettings } from "../services/advancedSettingsService";
 import {
   getQuantLabRun,
   markQuantLabRunApplied,
@@ -40,12 +41,15 @@ function clampNum(v: unknown, min: number, max: number, fallback: number, digits
   return String(Number(safe.toFixed(digits)));
 }
 
-function normalizeDisplayValue(raw: string, kind: "number" | "csv"): string {
+function normalizeDisplayValue(raw: string, kind: "number" | "csv" | "lower"): string {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return "";
   if (kind === "number") {
     const n = Number(trimmed);
     return Number.isFinite(n) ? String(Number(n.toFixed(6))) : trimmed;
+  }
+  if (kind === "lower") {
+    return trimmed.toLowerCase();
   }
   return trimmed
     .split(",")
@@ -54,7 +58,7 @@ function normalizeDisplayValue(raw: string, kind: "number" | "csv"): string {
     .join(",");
 }
 
-function valuesEqual(currentRaw: string, nextRaw: string, kind: "number" | "csv"): boolean {
+function valuesEqual(currentRaw: string, nextRaw: string, kind: "number" | "csv" | "lower"): boolean {
   if (kind === "number") {
     const a = Number(String(currentRaw ?? "").trim());
     const b = Number(String(nextRaw ?? "").trim());
@@ -66,6 +70,13 @@ function valuesEqual(currentRaw: string, nextRaw: string, kind: "number" | "csv"
 }
 
 async function readLiveVal(db: Client, key: string, fallback: string): Promise<string> {
+  if (db === defaultDb) {
+    try {
+      return await getRuntimeStringUncached(key, fallback, db);
+    } catch {
+      // Fallback to DB/env lookup below
+    }
+  }
   try {
     const r = await db.execute({
       sql: "SELECT value FROM system_config WHERE key IN (?, ?) ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END LIMIT 1",
@@ -109,7 +120,25 @@ export async function previewQuantLabApply(
 
   if (cfg.strategy === "midterm_4h_ema20_gtx" || cfg.strategy === "midterm_4h_dual_trend") {
     const isDual = cfg.strategy === "midterm_4h_dual_trend";
-    const specs: Array<{ key: string; label: string; nextValue: string; fallback: string; kind: "number" | "csv"; note?: string }> = [
+    const specs: Array<{ key: string; label: string; nextValue: string; fallback: string; kind: "number" | "csv" | "lower"; note?: string }> = [
+      ...(isDual
+        ? [
+            {
+              key: "MIDTERM_4H_KELTNER_ENABLED",
+              label: "4H Keltner 突破子引擎",
+              nextValue: "true",
+              fallback: "true",
+              kind: "lower" as const,
+            },
+          ]
+        : []),
+      {
+        key: "MIDTERM_4H_EMA20_ENABLED",
+        label: "4H EMA20 回踩子引擎",
+        nextValue: "true",
+        fallback: "true",
+        kind: "lower",
+      },
       {
         key: "MIDTERM_4H_TREND_SYMBOLS",
         label: "4H 监控币种池",
@@ -166,9 +195,9 @@ export async function previewQuantLabApply(
             {
               key: "MIDTERM_4H_FUNDING_FILTER_MODE",
               label: "4H 资金费率拥挤度滤网",
-              nextValue: cfg.fundingFilterMode || "z_block",
+              nextValue: String(cfg.fundingFilterMode || "z_block").trim().toLowerCase(),
               fallback: "z_block",
-              kind: "csv" as const,
+              kind: "lower" as const,
             },
           ]
         : []),
@@ -321,7 +350,6 @@ export async function applyQuantLabRunToLive(
   }
 
   const changed = preview.diffs.filter((d) => d.changed);
-  const nowIso = new Date().toISOString();
   const appliedKeys: string[] = [];
 
   if (changed.length > 0) {
@@ -333,18 +361,16 @@ export async function applyQuantLabRunToLive(
         updated_at TEXT NOT NULL
       )
     `);
+    const updates: Record<string, string> = {};
+    for (const item of changed) {
+      updates[item.key] = item.nextValue;
+      appliedKeys.push(item.key);
+    }
+    await syncRuntimeBackedAdvancedSettings(db, updates);
+  } else {
+    invalidateRuntimeConfigCache();
   }
 
-  for (const item of changed) {
-    await db.execute({
-      sql: `INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      args: [`runtime:${item.key}`, item.nextValue, nowIso],
-    });
-    appliedKeys.push(item.key);
-  }
-
-  invalidateRuntimeConfigCache();
   const appliedAt = await markQuantLabRunApplied(runId, appliedKeys, db);
   const message = appliedKeys.length
     ? `已应用 ${appliedKeys.length} 项参数到实盘运行配置，下一轮扫描生效。`

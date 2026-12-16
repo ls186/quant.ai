@@ -4,6 +4,7 @@ import type { QuantEnvironment } from "../quant/environment";
 import { assertQuantEnvironment } from "../quant/environment";
 import { inspectRecoveryOrder } from "../quant/orderObservation";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
+import { addOrderQuantities } from "../utils/orderUtils";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import type { ExecutionFill } from "./executionFills";
 import type { ExecutionClient, TokenizedStockContractPosition } from "./tokenizedStockContractTradingService";
@@ -162,9 +163,11 @@ export async function reconcileTokenizedOrder(db: Client, client: ExecutionClien
         !Number.isFinite(f.quantity) || f.quantity <= 0 || !Number.isFinite(f.price) || f.price <= 0 ||
         !Number.isFinite(f.fee) || !f.feeCurrency || !Number.isSafeInteger(f.timestamp) ||
         f.timestamp < current.created_at - 60_000 || f.timestamp > endTime)) throw new Error("成交明细归属或字段未核验");
-      const quantity = fills.reduce((sum, row) => sum + row.quantity, 0);
-      const price = fills.reduce((sum, row) => sum + row.quantity * row.price, 0) / quantity;
-      if (!near(quantity, observed.filledSize) || !Number.isFinite(price)) throw new Error("成交明细与已确认成交数量不一致");
+      const fillSum = addOrderQuantities(fills.map(row => row.quantity));
+      const price = fills.reduce((sum, row) => sum + row.quantity * row.price, 0) / fillSum;
+      if (!near(fillSum, observed.filledSize) || !Number.isFinite(price)) throw new Error("成交明细与已确认成交数量不一致");
+      // Prefer exact decimal fill sum (and align to exact exchange observed.filledSize when matching within float noise).
+      const quantity = observed.filledSize > 0 && near(fillSum, observed.filledSize) ? observed.filledSize : fillSum;
       fill = { orderId: observed.id, quantity, price, fills };
     }
     const tx = await db.transaction("write");

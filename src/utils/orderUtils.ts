@@ -95,6 +95,44 @@ export function subtractOrderQuantity(quantity: number, closed: number): number 
   return Number(`${q.units * 10n ** BigInt(scale - q.scale) - c.units * 10n ** BigInt(scale - c.scale)}e-${scale}`);
 }
 
+/** Exact decimal addition for multi-fill order quantities without IEEE-754 drift (e.g. 0.04 + 0.30 === 0.34). */
+export function addOrderQuantities(values: readonly number[]): number {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  let scale = 0;
+  const parts: Array<ReturnType<typeof decimalParts>> = [];
+  for (const raw of values) {
+    if (!Number.isFinite(raw) || raw < 0) throw new Error(`Invalid order quantity sum item: ${raw}`);
+    if (raw === 0) continue;
+    const p = decimalParts(raw);
+    if (p.scale > scale) scale = p.scale;
+    parts.push(p);
+  }
+  if (parts.length === 0) return 0;
+  let sum = 0n;
+  for (const p of parts) {
+    sum += p.units * 10n ** BigInt(scale - p.scale);
+  }
+  return Number(`${sum}e-${scale}`);
+}
+
+/**
+ * Corrects IEEE-754 representation drift (e.g. 0.33999999999999997 -> 0.34, 0.00999999999999997 -> 0.01)
+ * ONLY when quantity sits within floating-point noise of an exact lot multiple; never rounds up genuine sub-lot amounts.
+ */
+export function snapOrderQuantityToLot(quantity: number, lotSize: number): number {
+  if (!Number.isFinite(quantity) || !Number.isFinite(lotSize) || quantity <= 0 || lotSize <= 0) return quantity;
+  const steps = Math.round(quantity / lotSize);
+  if (steps <= 0) return quantity;
+  const s = decimalParts(lotSize);
+  const scale = Math.max(s.scale, 0);
+  const stepUnits = s.units * 10n ** BigInt(scale - s.scale);
+  const snapped = Number(`${BigInt(steps) * stepUnits}e-${scale}`);
+  if (!Number.isFinite(snapped) || snapped <= 0) return quantity;
+  const diff = Math.abs(quantity - snapped);
+  const tolerance = Math.min(lotSize * 1e-6, Math.max(Number.EPSILON * Math.max(quantity, snapped) * 32, 1e-12 * Math.max(quantity, lotSize)));
+  return diff > 0 && diff <= tolerance ? snapped : quantity;
+}
+
 export function meetsMinimumNotional(quantity:number,price:number,minimum:number):boolean {
   if(![quantity,price].every(n=>Number.isFinite(n)&&n>0)||!Number.isFinite(minimum)||minimum<0)return false;
   const q=decimalParts(quantity),p=decimalParts(price),m=decimalParts(minimum),scale=Math.max(q.scale+p.scale,m.scale,0);

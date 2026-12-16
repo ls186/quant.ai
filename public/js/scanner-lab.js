@@ -613,8 +613,19 @@
 				saving = submit.disabled = cancel.disabled = ack.disabled = true;
 				try {
 					await api("/apply", { ...choice, token: p.token, acknowledged: true });
-					feedback.textContent = t("已保存并核验生效。请读取当前参数后再次回测。");
+					const activeReportId = report?.id || "";
+					try {
+						state = await api();
+						render();
+						if (activeReportId && state.runs?.includes(activeReportId)) {
+							if (control("runs")) control("runs").value = activeReportId;
+							await detail(activeReportId);
+						}
+					} catch {}
+					await window.QuantUI?.refreshAfterConfigApply?.({ source: "scanner_lab", scopes: ["scanner"] });
+					feedback.textContent = t("已保存并核验生效，已同步刷新系统参数。");
 					cancel.textContent = t("完成并关闭");
+					window.monitor?.showToast?.(t("扫描器回测"), t("已保存并核验生效，已同步刷新系统参数。"), "success");
 				} catch (e) {
 					feedback.textContent = t(errors[e.message] || "保存状态未知，请核对系统配置后再操作。");
 				} finally {

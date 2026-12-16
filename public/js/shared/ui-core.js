@@ -1036,7 +1036,41 @@
     })();
 
     // =========================================
-    // 9. AUTO-INIT ON DOM READY
+    // 9. UNIFIED CONFIG / BACKTEST APPLY REFRESH
+    // =========================================
+    async function refreshAfterConfigApply({ source = 'backtest_apply', scopes = [] } = {}) {
+        const scopeSet = new Set(Array.isArray(scopes) ? scopes : [scopes]);
+        try {
+            window.dispatchEvent(new CustomEvent('quant:config-updated', { detail: { source, scopes: [...scopeSet] } }));
+        } catch {}
+        const tasks = [];
+        const push = (fn) => {
+            if (typeof fn !== 'function') return;
+            try {
+                tasks.push(Promise.resolve().then(() => fn()));
+            } catch {}
+        };
+        push(() => window.loadConfig?.());
+        push(() => window.AdvancedSettings?.load?.());
+        push(() => window.ConfigQuickCopilot?.refresh?.());
+        if (scopeSet.has('quant') || scopeSet.has('midterm4h') || scopeSet.has('all')) {
+            push(() => window.midTerm4hPanel?.refresh?.());
+            push(() => window.multiQuantWorkspace?.load?.());
+            push(() => window.quantWorkspaceViews?.refresh?.());
+        }
+        if (scopeSet.has('us_equity') || scopeSet.has('all')) {
+            push(() => window.UsEquityPerp?.refresh?.({ syncConfigForm: true }));
+        }
+        if (scopeSet.has('scanner') || scopeSet.has('all')) {
+            push(() => window.scannerManager?.loadFilters?.({ silent: true }));
+            push(() => window.scannerManager?.loadScannerAdmissionConfig?.());
+            push(() => window.scannerManager?.updateStatus?.());
+        }
+        await Promise.allSettled(tasks);
+    }
+
+    // =========================================
+    // 10. AUTO-INIT ON DOM READY
     // =========================================
     function init() {
         Modal.enhanceModals();
@@ -1071,6 +1105,7 @@
         Modal,
         AppNav,
         TableKit,
-        KlineExtremaOverlay
+        KlineExtremaOverlay,
+        refreshAfterConfigApply
     };
 })();

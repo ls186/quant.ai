@@ -882,6 +882,12 @@
     });
   });
   window.addEventListener('quant:auth-changed', () => loadOverview(true));
+  window.addEventListener('quant:config-updated', () => {
+    if (getToken()) void loadOverview(true);
+  });
+  window.ConfigQuickCopilot = {
+    refresh: () => (getToken() ? loadOverview(true) : Promise.resolve()),
+  };
   if (getToken()) {
     setTimeout(() => loadOverview(true), 250);
   }

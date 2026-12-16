@@ -124,6 +124,7 @@ window.QuantEnglish = Object.freeze({
     "信号回放不代表成交。样本不足或输入缺失时，请先进行影子复核。": "Replayed signals are not fills. Validate in shadow mode first if samples or inputs are incomplete.",
     "已核对差异，允许修改系统扫描参数": "I reviewed the differences and authorize scanner changes",
     "已保存并核验生效。请读取当前参数后再次回测。": "Saved and verified. Load current parameters before another replay.",
+    "已保存并核验生效，已同步刷新系统参数。": "Saved and verified. System parameters have been refreshed.",
     "保存状态未知，请核对系统配置后再操作。": "Save status unknown. Check system settings before proceeding.",
     "对比并应用": "Compare and apply",
     "取消": "Cancel",

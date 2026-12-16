@@ -6065,5 +6065,7 @@ window.QuantModuleEnglish = Object.freeze({
     "费率滤网关": "FR Filter Off",
     "@ 持仓 · @ 挂单": "@ open · @ resting",
     "4H @/@ · 1D @/@": "4H @/@ · 1D @/@",
-    "4H @/@": "4H @/@"
+    "4H @/@": "4H @/@",
+    "4H Keltner 突破子引擎": "4H Keltner Breakout Sub-Engine",
+    "4H EMA20 回踩子引擎": "4H EMA20 Pullback Sub-Engine"
 });

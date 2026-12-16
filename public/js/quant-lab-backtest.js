@@ -766,8 +766,12 @@
             });
             currentAppliedAt = data.appliedAt || new Date().toISOString();
             renderResult();
-            void loadHistory();
-            void window.midTerm4hPanel?.refresh?.();
+            await Promise.allSettled([
+                loadHistory(),
+                window.QuantUI?.refreshAfterConfigApply
+                    ? window.QuantUI.refreshAfterConfigApply({ source: 'quant_lab', scopes: ['quant', 'midterm4h'] })
+                    : window.midTerm4hPanel?.refresh?.(),
+            ]);
             setStatus(data.message || '参数已应用到实盘配置。', 'ok');
             window.monitor?.showToast?.('参数应用', data.message || '已应用到实盘配置', 'success');
         } catch (err) {
