@@ -1089,6 +1089,12 @@ class TradingMonitor {
         this.tradeChartInstance.subscribeClick((param) => this.handleTradeChartClick(param));
         this.tradeChartInstance.timeScale().subscribeVisibleTimeRangeChange(() => this.renderTradeOverlay());
         this.tradeChartInstance.subscribeCrosshairMove((param) => this.handleTradeChartHover(param));
+        this._tradeExtremaOverlay = window.QuantUI?.KlineExtremaOverlay?.attach({
+            chart: this.tradeChartInstance,
+            series: this.tradeCandleSeries,
+            container: this.tradeChartContainer,
+            formatPrice: (price) => this.formatChartPrice(price)
+        }) || null;
         if (window.ResizeObserver) {
             this._tradeChartResizeObserver = new ResizeObserver(() => this.scheduleTradeChartRender());
             this._tradeChartResizeObserver.observe(this.tradeChartContainer);
@@ -1117,6 +1123,7 @@ class TradingMonitor {
         chart.resize(container.clientWidth, container.clientHeight);
         if (range) chart.timeScale().setVisibleRange(range);
         this.renderTradeOverlay();
+        this._tradeExtremaOverlay?.refresh();
     }
 
     async loadTradeChart() {
@@ -1248,6 +1255,7 @@ class TradingMonitor {
             }
             if (updated) {
                 if (!document.getElementById('trade-chart-meta')?.classList.contains('candle-detail')) this.updateCandleReadout();
+                this._tradeExtremaOverlay?.setCandles(this.tradeChart.candles);
                 requestAnimationFrame(() => { if (feed === this._chartFeed) this.positionTradeMarkers(); });
             }
         };
@@ -1338,6 +1346,7 @@ class TradingMonitor {
         if (!candles.length) {
             this.tradeCandleSeries.setData([]);
             this.tradeVolumeSeries?.setData([]);
+            this._tradeExtremaOverlay?.setCandles([]);
             if (resetPriceScale) this.resetTradeChartPriceScale();
             this.renderTradeOverlay();
             return;
@@ -1358,6 +1367,7 @@ class TradingMonitor {
         if (range) this.tradeChartInstance.timeScale().setVisibleRange(range);
         else if (this.tradeChart.activeTradeId) this.focusTradeOnChart(this.tradeChart.activeTradeId);
         else this.showLatestCandles();
+        this._tradeExtremaOverlay?.setCandles(candleData);
         this.renderTradeOverlay();
     }
 
@@ -7230,6 +7240,12 @@ class TradingMonitor {
                 formatter: (price) => this.formatTokenizedContractPrice(price)
             }
         });
+        this.tokenizedStockContracts.extremaOverlay = window.QuantUI?.KlineExtremaOverlay?.attach({
+            chart,
+            series: this.tokenizedStockContracts.candleSeries,
+            container,
+            formatPrice: (price) => this.formatTokenizedContractPrice(price)
+        }) || null;
         if (window.ResizeObserver) {
             this.tokenizedStockContracts.resizeObserver = new ResizeObserver(() => this.resizeTokenizedContractChart());
             this.tokenizedStockContracts.resizeObserver.observe(container);
@@ -7245,6 +7261,7 @@ class TradingMonitor {
         const height = container.clientHeight;
         if (width <= 0 || height <= 0) return;
         chart.applyOptions({ width, height });
+        this.tokenizedStockContracts.extremaOverlay?.refresh();
     }
 
     toggleTokenizedContractChartEmpty(show, text = '等待 K 线数据') {
@@ -7270,6 +7287,7 @@ class TradingMonitor {
             .sort((a, b) => a.time - b.time);
         if (!rows.length) {
             series.setData([]);
+            this.tokenizedStockContracts.extremaOverlay?.setCandles([]);
             this.toggleTokenizedContractChartEmpty(true, '暂无 K 线数据');
             return;
         }
@@ -7277,6 +7295,7 @@ class TradingMonitor {
         this.toggleTokenizedContractChartEmpty(false);
         this.resizeTokenizedContractChart();
         this.tokenizedStockContracts.chartInstance?.timeScale?.().fitContent?.();
+        this.tokenizedStockContracts.extremaOverlay?.setCandles(rows);
     }
 
     renderTokenizedStockContractPositions(positions) {

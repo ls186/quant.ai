@@ -41,6 +41,7 @@
 		backtestResult: null,
 		chart: null,
 		candleSeries: null,
+		extremaOverlay: null,
 		priceLines: [],
 		recommendedWatchlist: null,
 		cycles: [],
@@ -636,6 +637,13 @@
 							wickUpColor: "#22c55e",
 							wickDownColor: "#ef4444",
 						});
+			state.extremaOverlay =
+				window.QuantUI?.KlineExtremaOverlay?.attach({
+					chart: state.chart,
+					series: state.candleSeries,
+					container,
+					formatPrice: (price) => fmtPrice(price),
+				}) || null;
 			if (typeof ResizeObserver === "function") {
 				state.resizeObserver = new ResizeObserver(() => resizeChart());
 				state.resizeObserver.observe(container);
@@ -651,6 +659,7 @@
 		const h = container.clientHeight;
 		if (w > 20 && h > 20) {
 			state.chart.applyOptions({ width: w, height: h });
+			state.extremaOverlay?.refresh();
 		}
 	}
 
@@ -663,6 +672,7 @@
 				emptyEl.textContent = t("暂无 K 线数据");
 			}
 			if (state.candleSeries) state.candleSeries.setData([]);
+			state.extremaOverlay?.setCandles([]);
 			return;
 		}
 		if (!ensureChart()) {
@@ -689,6 +699,7 @@
 		}
 		if (!mapped.length) {
 			if (emptyEl) emptyEl.hidden = false;
+			state.extremaOverlay?.setCandles([]);
 			return;
 		}
 		if (emptyEl) emptyEl.hidden = true;
@@ -696,6 +707,7 @@
 		renderChartOverlays();
 		state.chart.timeScale().fitContent();
 		resizeChart();
+		state.extremaOverlay?.setCandles(mapped);
 	}
 
 	function clearChartPriceLines() {

@@ -2139,6 +2139,90 @@ body {
   height: 12px;
   box-shadow: 0 0 0 2px #00f3ff, 0 0 18px #00f3ff;
 }
+.kline-extrema-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 4;
+  overflow: hidden;
+}
+.kline-extrema-point {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  font-family: var(--font-mono), monospace;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.kline-extrema-point[hidden] {
+  display: none;
+}
+.kline-extrema-high {
+  color: var(--neon-yellow, #facc15);
+}
+.kline-extrema-low {
+  color: var(--neon-cyan, #38bdf8);
+}
+.kline-extrema-dot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: currentColor;
+  border: 1.5px solid #040a12;
+  box-shadow: 0 0 0 1px currentColor, 0 0 8px currentColor;
+}
+.kline-extrema-tag {
+  position: absolute;
+  top: var(--extrema-offset-y, 0px);
+  display: inline-flex;
+  align-items: center;
+  transform: translateY(-50%);
+  white-space: nowrap;
+}
+.kline-extrema-point.is-right .kline-extrema-tag {
+  left: 4px;
+  flex-direction: row;
+}
+.kline-extrema-point.is-left .kline-extrema-tag {
+  right: 4px;
+  flex-direction: row-reverse;
+}
+.kline-extrema-stem {
+  width: 14px;
+  height: 0;
+  border-top: 1px dashed currentColor;
+  opacity: 0.75;
+  flex: 0 0 14px;
+}
+.kline-extrema-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  background: rgba(4, 10, 18, 0.88);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+.kline-extrema-kind {
+  font-size: 10px;
+  opacity: 0.85;
+  font-weight: 600;
+}
+.kline-extrema-price {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
 .trade-extreme-marker {
   position: absolute;
   display: flex;

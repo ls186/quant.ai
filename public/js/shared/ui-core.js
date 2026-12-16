@@ -766,7 +766,277 @@
     })();
 
     // =========================================
-    // 8. AUTO-INIT ON DOM READY
+    // 8. K-LINE VISIBLE RANGE EXTREMA OVERLAY
+    // =========================================
+    const KlineExtremaOverlay = (() => {
+        function defaultFormatPrice(price) {
+            const n = Number(price);
+            if (!Number.isFinite(n)) return '--';
+            const abs = Math.abs(n);
+            if (abs >= 1000) return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            if (abs >= 1) return n.toFixed(4).replace(/\.?0+$/, '');
+            if (abs >= 0.01) return n.toFixed(5);
+            return n.toFixed(7);
+        }
+
+        function attach({ chart, series, container, formatPrice } = {}) {
+            if (!chart || !series || !container) return null;
+            const host = container.parentElement || container;
+            const hostStyle = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(host) : null;
+            if (hostStyle && hostStyle.position === 'static') {
+                host.style.position = 'relative';
+            }
+
+            let layer = host.querySelector(':scope > .kline-extrema-layer');
+            if (!layer) {
+                layer = document.createElement('div');
+                layer.className = 'kline-extrema-layer';
+                layer.setAttribute('aria-hidden', 'true');
+                host.appendChild(layer);
+            }
+
+            const makePoint = (kind) => {
+                const root = document.createElement('div');
+                root.className = `kline-extrema-point kline-extrema-${kind}`;
+                root.dataset.kind = kind;
+                root.hidden = true;
+                const dot = document.createElement('span');
+                dot.className = 'kline-extrema-dot';
+                const tag = document.createElement('span');
+                tag.className = 'kline-extrema-tag';
+                const stem = document.createElement('span');
+                stem.className = 'kline-extrema-stem';
+                const badge = document.createElement('span');
+                badge.className = 'kline-extrema-badge';
+                const kindLabel = document.createElement('span');
+                kindLabel.className = 'kline-extrema-kind';
+                const priceLabel = document.createElement('span');
+                priceLabel.className = 'kline-extrema-price';
+                badge.append(kindLabel, priceLabel);
+                tag.append(stem, badge);
+                root.append(dot, tag);
+                layer.appendChild(root);
+                return { root, dot, tag, stem, badge, kindLabel, priceLabel };
+            };
+
+            const highEl = makePoint('high');
+            const lowEl = makePoint('low');
+
+            let candles = [];
+            let rafId = 0;
+            let destroyed = false;
+            let pointerDragging = false;
+            const fmt = typeof formatPrice === 'function' ? formatPrice : defaultFormatPrice;
+            const t = (key) => (window.QuantI18n && typeof window.QuantI18n.t === 'function' ? window.QuantI18n.t(key) : key);
+
+            const hideAll = () => {
+                highEl.root.hidden = true;
+                lowEl.root.hidden = true;
+            };
+
+            const findVisibleExtrema = (plotWidth) => {
+                if (!candles.length || plotWidth <= 0) return null;
+                const timeScale = chart.timeScale();
+                let startIdx = 0;
+                let endIdx = candles.length - 1;
+                const logical = typeof timeScale.getVisibleLogicalRange === 'function'
+                    ? timeScale.getVisibleLogicalRange()
+                    : null;
+                if (logical && Number.isFinite(logical.from) && Number.isFinite(logical.to)) {
+                    startIdx = Math.max(0, Math.floor(logical.from) - 1);
+                    endIdx = Math.min(candles.length - 1, Math.ceil(logical.to) + 1);
+                } else {
+                    const range = typeof timeScale.getVisibleRange === 'function'
+                        ? timeScale.getVisibleRange()
+                        : null;
+                    if (range && Number.isFinite(Number(range.from)) && Number.isFinite(Number(range.to))) {
+                        const from = Number(range.from);
+                        const to = Number(range.to);
+                        let foundStart = -1;
+                        let foundEnd = -1;
+                        for (let i = 0; i < candles.length; i++) {
+                            const tm = Number(candles[i].time);
+                            if (tm >= from && tm <= to) {
+                                if (foundStart < 0) foundStart = i;
+                                foundEnd = i;
+                            }
+                        }
+                        if (foundStart >= 0) {
+                            startIdx = foundStart;
+                            endIdx = foundEnd;
+                        }
+                    }
+                }
+
+                let highItem = null;
+                let lowItem = null;
+                for (let i = startIdx; i <= endIdx; i++) {
+                    const bar = candles[i];
+                    if (!bar) continue;
+                    const tm = Number(bar.time);
+                    const high = Number(bar.high);
+                    const low = Number(bar.low);
+                    if (!Number.isFinite(tm) || !Number.isFinite(high) || !Number.isFinite(low)) continue;
+                    const x = timeScale.timeToCoordinate(tm);
+                    if (x === null || !Number.isFinite(x) || x < 0 || x > plotWidth) continue;
+                    if (!highItem || high >= highItem.price) {
+                        highItem = { time: tm, price: high, x };
+                    }
+                    if (!lowItem || low <= lowItem.price) {
+                        lowItem = { time: tm, price: low, x };
+                    }
+                }
+                return (highItem || lowItem) ? { high: highItem, low: lowItem } : null;
+            };
+
+            const renderNow = () => {
+                rafId = 0;
+                if (destroyed) return;
+                if (!candles.length || !container.clientWidth || !container.clientHeight) {
+                    hideAll();
+                    return;
+                }
+                const timeScale = chart.timeScale();
+                const paneSize = typeof chart.paneSize === 'function' ? chart.paneSize() : null;
+                const timeScaleWidth = typeof timeScale.width === 'function' ? timeScale.width() : 0;
+                const timeScaleHeight = typeof timeScale.height === 'function' ? timeScale.height() : 26;
+                const plotWidth = timeScaleWidth > 0
+                    ? timeScaleWidth
+                    : (paneSize?.width > 0 ? paneSize.width : Math.max(0, container.clientWidth - 64));
+                const plotHeight = paneSize?.height > 0
+                    ? paneSize.height
+                    : Math.max(0, container.clientHeight - timeScaleHeight);
+
+                if (plotWidth <= 20 || plotHeight <= 20) {
+                    hideAll();
+                    return;
+                }
+
+                layer.style.left = `${container.offsetLeft}px`;
+                layer.style.top = `${container.offsetTop}px`;
+                layer.style.width = `${plotWidth}px`;
+                layer.style.height = `${plotHeight}px`;
+
+                const extrema = findVisibleExtrema(plotWidth);
+                if (!extrema) {
+                    hideAll();
+                    return;
+                }
+
+                const highY = extrema.high ? series.priceToCoordinate(extrema.high.price) : null;
+                const lowY = extrema.low ? series.priceToCoordinate(extrema.low.price) : null;
+                const sameSpot = Boolean(
+                    extrema.high && extrema.low
+                    && Math.abs(extrema.high.x - extrema.low.x) < 120
+                    && highY !== null && lowY !== null
+                    && Math.abs(lowY - highY) < 22
+                );
+
+                const place = (slot, item, rawY, kind, verticalNudge) => {
+                    if (!item || rawY === null || !Number.isFinite(rawY) || rawY < -2 || rawY > plotHeight + 2) {
+                        slot.root.hidden = true;
+                        return;
+                    }
+                    const y = Math.max(4, Math.min(plotHeight - 4, rawY));
+                    const alignLeft = item.x > plotWidth * 0.5;
+                    slot.root.classList.toggle('is-left', alignLeft);
+                    slot.root.classList.toggle('is-right', !alignLeft);
+                    slot.root.style.left = `${item.x.toFixed(1)}px`;
+                    slot.root.style.top = `${y.toFixed(1)}px`;
+
+                    let badgeOffsetY = verticalNudge;
+                    if (y + badgeOffsetY < 12) badgeOffsetY = Math.max(0, 12 - y);
+                    else if (y + badgeOffsetY > plotHeight - 12) badgeOffsetY = Math.min(0, (plotHeight - 12) - y);
+                    slot.tag.style.setProperty('--extrema-offset-y', `${badgeOffsetY.toFixed(1)}px`);
+
+                    slot.kindLabel.textContent = t(kind === 'high' ? '高' : '低');
+                    slot.priceLabel.textContent = fmt(item.price);
+                    slot.root.dataset.price = String(item.price);
+                    slot.root.dataset.time = String(item.time);
+                    slot.root.hidden = false;
+                };
+
+                place(highEl, extrema.high, highY, 'high', sameSpot ? -11 : 0);
+                place(lowEl, extrema.low, lowY, 'low', sameSpot ? 11 : 0);
+            };
+
+            const scheduleRender = () => {
+                if (destroyed || rafId) return;
+                rafId = requestAnimationFrame(renderNow);
+            };
+
+            const timeScale = chart.timeScale();
+            if (typeof timeScale.subscribeVisibleLogicalRangeChange === 'function') {
+                timeScale.subscribeVisibleLogicalRangeChange(scheduleRender);
+            }
+            if (typeof timeScale.subscribeVisibleTimeRangeChange === 'function') {
+                timeScale.subscribeVisibleTimeRangeChange(scheduleRender);
+            }
+            if (typeof timeScale.subscribeSizeChange === 'function') {
+                timeScale.subscribeSizeChange(scheduleRender);
+            }
+
+            const onPointerDown = () => { pointerDragging = true; };
+            const onPointerMove = () => { if (pointerDragging) scheduleRender(); };
+            const onPointerUp = () => {
+                if (!pointerDragging) return;
+                pointerDragging = false;
+                scheduleRender();
+            };
+            const onDblClick = () => { scheduleRender(); };
+            const onWheel = () => { scheduleRender(); };
+            const onLocale = () => { scheduleRender(); };
+
+            container.addEventListener('pointerdown', onPointerDown, { passive: true });
+            window.addEventListener('pointermove', onPointerMove, { passive: true });
+            window.addEventListener('pointerup', onPointerUp, { passive: true });
+            container.addEventListener('dblclick', onDblClick, { passive: true });
+            container.addEventListener('wheel', onWheel, { passive: true });
+            document.addEventListener('quant:locale', onLocale);
+
+            let ro = null;
+            if (typeof ResizeObserver === 'function') {
+                ro = new ResizeObserver(scheduleRender);
+                ro.observe(container);
+            }
+
+            return {
+                setCandles(nextCandles) {
+                    candles = Array.isArray(nextCandles) ? nextCandles : [];
+                    scheduleRender();
+                },
+                refresh() {
+                    scheduleRender();
+                },
+                destroy() {
+                    destroyed = true;
+                    if (rafId) cancelAnimationFrame(rafId);
+                    if (ro) ro.disconnect();
+                    container.removeEventListener('pointerdown', onPointerDown);
+                    window.removeEventListener('pointermove', onPointerMove);
+                    window.removeEventListener('pointerup', onPointerUp);
+                    container.removeEventListener('dblclick', onDblClick);
+                    container.removeEventListener('wheel', onWheel);
+                    document.removeEventListener('quant:locale', onLocale);
+                    if (typeof timeScale.unsubscribeVisibleLogicalRangeChange === 'function') {
+                        timeScale.unsubscribeVisibleLogicalRangeChange(scheduleRender);
+                    }
+                    if (typeof timeScale.unsubscribeVisibleTimeRangeChange === 'function') {
+                        timeScale.unsubscribeVisibleTimeRangeChange(scheduleRender);
+                    }
+                    if (typeof timeScale.unsubscribeSizeChange === 'function') {
+                        timeScale.unsubscribeSizeChange(scheduleRender);
+                    }
+                    layer.remove();
+                }
+            };
+        }
+
+        return { attach };
+    })();
+
+    // =========================================
+    // 9. AUTO-INIT ON DOM READY
     // =========================================
     function init() {
         Modal.enhanceModals();
@@ -800,6 +1070,7 @@
         Overlay,
         Modal,
         AppNav,
-        TableKit
+        TableKit,
+        KlineExtremaOverlay
     };
 })();
