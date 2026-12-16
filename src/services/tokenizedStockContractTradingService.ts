@@ -1268,7 +1268,7 @@ async function settleOpen(db: TokenizedStoreExecutor, basis: TokenizedStockContr
   return position;
 }
 
-function computeTokenizedClosePnl(input: {
+export function computeTokenizedClosePnl(input: {
   side: TokenizedStockContractSide;
   entryPrice: number;
   exitPrice: number;
@@ -1295,6 +1295,32 @@ function computeTokenizedClosePnl(input: {
     fee: Number(fee.toFixed(6)),
     realizedPnl,
   };
+}
+
+export function selectUnrecordedTokenizedCloseFills<
+	T extends { id?: string; orderId?: string; side?: string; price?: number; quantity?: number },
+>(input: {
+	fills: readonly T[];
+	closingSide: "buy" | "sell";
+	stopOrderId?: string | null;
+	recordedFillIds?: ReadonlySet<string>;
+	recordedOrderIds?: ReadonlySet<string>;
+}): T[] {
+	const recordedFills = input.recordedFillIds ?? new Set<string>();
+	const recordedOrders = input.recordedOrderIds ?? new Set<string>();
+	const unrecorded = (Array.isArray(input.fills) ? input.fills : []).filter((f) => {
+		if (!f || f.side !== input.closingSide) return false;
+		if (!(Number(f.price) > 0) || !(Number(f.quantity) > 0)) return false;
+		if (f.id && recordedFills.has(String(f.id))) return false;
+		if (f.orderId && recordedOrders.has(String(f.orderId))) return false;
+		return true;
+	});
+	const targetOrderId = String(input.stopOrderId || "").trim();
+	if (targetOrderId) {
+		const exactOrderFills = unrecorded.filter((f) => String(f.orderId || "").trim() === targetOrderId);
+		if (exactOrderFills.length > 0) return exactOrderFills;
+	}
+	return unrecorded;
 }
 
 async function settleClose(db: TokenizedStoreExecutor, context: TokenizedOrderContext, fill: TokenizedFill, key?: string) {
@@ -2050,7 +2076,30 @@ export async function syncTokenizedStockPositionProtections(options: {
 							}
 						}
 						let closeFills: Array<Record<string, any>> = [];
+						let recordedQuantity = position.quantity;
 						if (typeof client.getExecutionFills === "function") {
+							const recordedFillIds = new Set<string>();
+							const recordedOrderIds = new Set<string>();
+							try {
+								const priorCloses = await dbClient.execute({
+									sql: "SELECT order_id, metadata_json FROM tokenized_stock_contract_trades WHERE position_id = ? AND type = 'close'",
+									args: [position.positionId],
+								});
+								for (const row of priorCloses.rows) {
+									if (row.order_id) recordedOrderIds.add(String(row.order_id));
+									let meta: Record<string, any> = {};
+									try {
+										if (row.metadata_json) meta = JSON.parse(String(row.metadata_json)) || {};
+									} catch {}
+									const prevFills = Array.isArray(meta.fills) ? meta.fills : [];
+									for (const pf of prevFills) {
+										if (pf && typeof pf === "object") {
+											if ((pf as any).id) recordedFillIds.add(String((pf as any).id));
+											if ((pf as any).orderId) recordedOrderIds.add(String((pf as any).orderId));
+										}
+									}
+								}
+							} catch {}
 							const openedMs = Date.parse(position.openedAt) || nowMs - 3_600_000;
 							const fills = await client
 								.getExecutionFills(position.contract, {
@@ -2059,21 +2108,30 @@ export async function syncTokenizedStockPositionProtections(options: {
 								})
 								.catch(() => []);
 							const closingSide = position.side === "long" ? "sell" : "buy";
-							const recentCloseFills = (Array.isArray(fills) ? fills : []).filter(
-								(f) => f.side === closingSide && f.price > 0 && f.quantity > 0,
-							);
+							const recentCloseFills = selectUnrecordedTokenizedCloseFills({
+								fills: Array.isArray(fills) ? fills : [],
+								closingSide,
+								stopOrderId,
+								recordedFillIds,
+								recordedOrderIds,
+							});
 							if (recentCloseFills.length > 0) {
 								closeFills = recentCloseFills as Array<Record<string, any>>;
 								const totalQty = addOrderQuantities(recentCloseFills.map((f) => f.quantity));
 								const weighted = recentCloseFills.reduce((s, f) => s + f.price * f.quantity, 0);
-								if (totalQty > 0) exitPrice = weighted / totalQty;
+								if (totalQty > 0) {
+									exitPrice = weighted / totalQty;
+									if (Math.abs(totalQty - position.quantity) <= 1e-6 * Math.max(totalQty, position.quantity)) {
+										recordedQuantity = totalQty;
+									}
+								}
 							}
 						}
 						const reconPnl = computeTokenizedClosePnl({
 							side: position.side,
 							entryPrice: position.entryPrice,
 							exitPrice,
-							quantity: position.quantity,
+							quantity: recordedQuantity,
 							multiplier: quantoMultiplier,
 							fills: closeFills,
 						});
@@ -2094,10 +2152,10 @@ export async function syncTokenizedStockPositionProtections(options: {
 									contract: position.contract,
 									side: position.side,
 									type: "close",
-									quantity: position.quantity,
+									quantity: recordedQuantity,
 									price: exitPrice,
 									marginUsdt: position.marginUsdt,
-									notionalUsdt: position.quantity * exitPrice * quantoMultiplier,
+									notionalUsdt: recordedQuantity * exitPrice * quantoMultiplier,
 									leverage: position.leverage,
 									source: closeSource,
 									orderId: stopOrderId,

@@ -24,6 +24,10 @@ async function main() {
 		previewUsEquityBacktestApply,
 		applyUsEquityBacktestToLive,
 	} = await import("../../src/services/usEquityBacktestLabService");
+	const {
+		selectUnrecordedTokenizedCloseFills,
+		computeTokenizedClosePnl,
+	} = await import("../../src/services/tokenizedStockContractTradingService");
 
 	// 1. Exact decimal multi-fill addition & IEEE-754 drift snapping
 	assert.equal(addOrderQuantities([0.04, 0.3]), 0.34, "0.04 + 0.30 must equal exact 0.34");
@@ -237,6 +241,42 @@ async function main() {
 
 		const eqPreviewAfter = await previewUsEquityBacktestApply(eqRunId, db);
 		assert.equal(eqPreviewAfter.changedCount, 0, "Re-previewing immediately after US Equity apply must show 0 diffs");
+
+		// 5. Reconciled close fill deduplication: GOOGL partial manual close + residual stop-loss must NOT double-count prior profit
+		const exchangeFills = [
+			{ id: "49289131", orderId: "1122218144", side: "buy", price: 260.03, quantity: 0.33, fee: 0.03432396, realizedPnl: 0.22478823 },
+			{ id: "49317962", orderId: "1123069153", side: "buy", price: 263.31, quantity: 0.01, fee: 0.00105324, realizedPnl: -0.02598823 },
+		];
+		const onlyStopFills = selectUnrecordedTokenizedCloseFills({
+			fills: exchangeFills,
+			closingSide: "buy",
+			stopOrderId: "1123069153",
+			recordedFillIds: new Set(["49289131"]),
+			recordedOrderIds: new Set(["1122218144"]),
+		});
+		assert.equal(onlyStopFills.length, 1);
+		assert.equal(onlyStopFills[0].id, "49317962");
+		const stopPnl = computeTokenizedClosePnl({
+			side: "short",
+			entryPrice: 260.711176,
+			exitPrice: onlyStopFills[0].price,
+			quantity: onlyStopFills[0].quantity,
+			multiplier: 1,
+			fills: onlyStopFills,
+		});
+		assert.equal(stopPnl.fee, 0.001053);
+		assert.equal(stopPnl.grossPnl, -0.025988);
+		assert.equal(stopPnl.realizedPnl, -0.027041);
+
+		// Also works without stopOrderId (external manual close on Binance) purely via recordedFillIds / recordedOrderIds dedup
+		const externalCloseFills = selectUnrecordedTokenizedCloseFills({
+			fills: exchangeFills,
+			closingSide: "buy",
+			recordedFillIds: new Set(["49289131"]),
+			recordedOrderIds: new Set(["1122218144"]),
+		});
+		assert.equal(externalCloseFills.length, 1);
+		assert.equal(externalCloseFills[0].id, "49317962");
 	} finally {
 		clearRuntimeConfigOverrides([
 			"MIDTERM_4H_FUNDING_FILTER_MODE",
