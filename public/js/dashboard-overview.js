@@ -243,9 +243,15 @@
     }
 
     function get15mMode(cfg) {
-        if (typeof cfg?.enabled !== 'boolean') return null;
-        if (!cfg.enabled) return 'off';
-        const mode = String(cfg.executionMode || cfg.execution || '').toLowerCase();
+        if (!cfg || typeof cfg !== 'object') return null;
+        if (typeof cfg.enabled === 'boolean') {
+            if (!cfg.enabled) return 'off';
+        } else if (cfg.mode === 'legacy') {
+            return 'off';
+        } else if (cfg.mode !== 'multi') {
+            return null;
+        }
+        const mode = String(cfg.execution || cfg.executionMode || '').toLowerCase();
         return ['live', 'testnet', 'paper', 'shadow'].includes(mode) ? mode : null;
     }
 
@@ -263,7 +269,11 @@
             window.QuantI18n?.bind?.(badge, '模式待确认');
             const confirmedAt = state.quant15mConfirmedAt;
             if (confirmedAt !== null) {
-                const time = new Date(confirmedAt).toLocaleString();
+                const locale = document.documentElement.lang || 'zh-CN';
+                const time = new Date(confirmedAt).toLocaleString(locale, {
+                    timeZone: 'Asia/Shanghai',
+                    hour12: false,
+                });
                 window.QuantI18n?.bind?.(
                     meta,
                     markets > 0 ? '上次确认：{time} · 扫描 {markets} 币' : '上次确认：{time}',
