@@ -281,6 +281,7 @@
         let rafId = 0;
         let dragging = false;
         let lastPlotHeight = 0;
+        let lastHudHeight = 0;
         let maximized = false;
         let portalPlaceholder = null;
         let maxBackdrop = null;
@@ -561,6 +562,11 @@
                 <span class="tck-ohlc-item"><span class="tck-ohlc-v ${cls}">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%</span></span>
                 ${volStr ? `<span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('量'))}</span><span class="tck-ohlc-v">${esc(volStr)}</span></span>` : ''}
             `;
+            const nextHudH = hudEl.offsetHeight || 0;
+            if (nextHudH !== lastHudHeight) {
+                lastHudHeight = nextHudH;
+                scheduleRender();
+            }
         }
 
         // ---- 2. 原生价格线同步（右轴仅显示干净价格，标签交给左侧交互胶囊防重影） ----
@@ -1007,13 +1013,44 @@
                 }
             }
 
-            // 垂直防重叠错排（按 HUD 实际高度动态留白，手机两行 HUD 也不压胶囊与顶部越界条）
+            // 先渲染顶部与底部越界芯片并计算其真实占位，避免在折叠屏/窄画布下与左侧仓位胶囊横向撞车
+            const toolbarEl = root.querySelector('.tck-toolbar');
+            const toolbarBottom = toolbarEl ? (toolbarEl.offsetTop + toolbarEl.offsetHeight) : 32;
             const hudBottom = showOhlcHud && hudEl && !hudEl.hidden
-                ? (hudEl.offsetTop + hudEl.offsetHeight + 14)
+                ? (hudEl.offsetTop + hudEl.offsetHeight + 10)
                 : 16;
+
+            topDock.innerHTML = offTop.map((item) => `
+                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8593; ${esc(item.shortText)}</button>
+            `).join('');
+            bottomDock.innerHTML = offBottom.map((item) => `
+                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8595; ${esc(item.shortText)}</button>
+            `).join('');
+
+            // 顶部越界芯片先置于右上角工具栏正下方；若水平上与左上角 HUD 交叉，自动下移至 HUD 下方
+            let topDockTop = toolbarBottom + 6;
+            topDock.style.top = `${topDockTop}px`;
+            if (offTop.length && showOhlcHud && hudEl && !hudEl.hidden) {
+                const hudRight = hudEl.offsetLeft + hudEl.offsetWidth;
+                const dockLeft = topDock.offsetLeft;
+                if (dockLeft < hudRight + 8) {
+                    topDockTop = Math.max(topDockTop, hudEl.offsetTop + hudEl.offsetHeight + 6);
+                    topDock.style.top = `${topDockTop}px`;
+                }
+            }
+            const topDockHeight = offTop.length ? (topDock.offsetHeight || 24) : 0;
+            const bottomDockHeight = offBottom.length ? (bottomDock.offsetHeight || 24) : 0;
+
+            // 垂直防重叠错排：窄画布或越界芯片侵入左侧胶囊区时，左侧胶囊自动避让，永不遮挡「管理」按钮
             visiblePills.sort((a, b) => a.y - b.y || a.priority - b.priority);
-            const minTop = Math.max(showOhlcHud ? 44 : 16, hudBottom);
-            const maxBottom = Math.max(minTop + 20, plotH - 34);
+            let minTop = Math.max(showOhlcHud ? 44 : 16, hudBottom + 6);
+            if (offTop.length && topDockHeight > 0 && (plotW < 640 || topDock.offsetLeft < 290)) {
+                minTop = Math.max(minTop, topDockTop + topDockHeight + 14);
+            }
+            let maxBottom = Math.max(minTop + 20, plotH - 34);
+            if (offBottom.length && bottomDockHeight > 0 && (plotW < 640 || bottomDock.offsetLeft < 290)) {
+                maxBottom = Math.max(minTop + 20, plotH - 32 - bottomDockHeight - 14);
+            }
             for (let i = 0; i < visiblePills.length; i++) {
                 let targetY = Math.max(minTop, Math.min(maxBottom, visiblePills[i].y));
                 if (i > 0 && targetY - visiblePills[i - 1].renderY < 24) {
@@ -1029,15 +1066,6 @@
                     : '';
                 return `<div class="tck-pill ${item.cls}" style="top:${item.renderY.toFixed(1)}px${avoidTvLogo}"${dragAttr}>${item.html}</div>`;
             }).join('');
-
-            topDock.style.top = `${Math.max(36, hudBottom - 8)}px`;
-            topDock.innerHTML = offTop.map((item) => `
-                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8593; ${esc(item.shortText)}</button>
-            `).join('');
-
-            bottomDock.innerHTML = offBottom.map((item) => `
-                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8595; ${esc(item.shortText)}</button>
-            `).join('');
         }
 
         // ---- 4. 统一精简历史开平仓标记与悬浮明细卡 ----

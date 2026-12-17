@@ -1239,6 +1239,8 @@ class TradingMonitor {
         this.stopChartFeed();
         this.tradeChart.loading = true;
         this.hideTradeTooltip();
+        const loadingMetaWrap = document.getElementById('trade-chart-meta')?.closest?.('.trade-tools-status');
+        if (loadingMetaWrap) loadingMetaWrap.hidden = false;
         this.setTxt('trade-chart-meta', `${symbol} ${timeframe} 加载中`);
         this.toggleTradeChartEmpty(true, '加载K线中...');
         try {
@@ -1276,6 +1278,8 @@ class TradingMonitor {
             this._renderedChartSymbol = null;
             this.updateChartPosition();
             this.toggleTradeChartEmpty(true, 'K线加载失败');
+            const errMetaWrap = document.getElementById('trade-chart-meta')?.closest?.('.trade-tools-status');
+            if (errMetaWrap) errMetaWrap.hidden = false;
             this.setTxt('trade-chart-meta', `${symbol} ${timeframe} · 加载失败`);
             this.renderTradeChart({ resetPriceScale: chartContextChanged });
         }
@@ -1605,11 +1609,27 @@ class TradingMonitor {
     }
 
     updateCandleReadout(candle) {
+        const meta = document.getElementById('trade-chart-meta');
+        const statusWrap = meta?.closest?.('.trade-tools-status');
+        // 已挂载统一 TradingChartKit（图内左上角自带实时 OHLCV HUD），避免画布外重复渲染 OHLCV 造成截断重叠
+        if (this._tradeChartKit) {
+            meta?.classList?.remove('candle-detail');
+            if (this.tradeChart.loading) {
+                if (statusWrap) statusWrap.hidden = false;
+                return;
+            }
+            if (this.tradeChart.candles.length > 0) {
+                this.setTxt('trade-chart-meta', '');
+                if (statusWrap) statusWrap.hidden = true;
+            } else if (statusWrap) {
+                statusWrap.hidden = false;
+            }
+            return;
+        }
         const latest = this.tradeChart.candles.at(-1);
         const value = candle
             ? [new Date(Number(candle.time) * 1000).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}), ...['open','high','low','close'].map((key, i) => QuantI18n.t(['开','高','低','收'][i]) + ' ' + this.formatChartPrice(candle[key]))].join('  ')
             : latest ? this.formatChartPrice(latest.close) : '';
-        const meta = document.getElementById('trade-chart-meta');
         meta?.classList?.toggle('candle-detail', Boolean(candle));
         this.setTxt('trade-chart-meta', value);
     }
