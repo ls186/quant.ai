@@ -38,6 +38,8 @@ export const exchangeSyncBus = new EventEmitter();
 exchangeSyncBus.setMaxListeners(100);
 
 const KEEPALIVE_INTERVAL_MS = 25 * 60 * 1000;
+const WS_PING_INTERVAL_MS = 30 * 1000;
+const WS_PONG_TIMEOUT_MS = 10 * 1000;
 const DEBOUNCE_MS = 800;
 const BACKOFF_STEPS_MS = [3_000, 6_000, 15_000, 30_000, 60_000];
 
@@ -97,6 +99,21 @@ export function parseBinanceUserDataPayload(raw: unknown): ParsedUserStreamSigna
     };
   }
 
+  // 币安 USDT-M 合约条件单（STOP_MARKET / TAKE_PROFIT_MARKET）迁移至 Algo Order 后通过 ALGO_UPDATE 推送
+  if (eventType === "ALGO_UPDATE") {
+    const o = msg.o && typeof msg.o === "object" ? msg.o : null;
+    if (!o) return { relevant: false, symbols: [], reason: "empty_algo" };
+    const symbol = String(o.s || "").trim().toUpperCase();
+    const orderStatus = String(o.X || "").trim().toUpperCase();
+    const orderType = String(o.o || o.ot || "ALGO").trim().toUpperCase();
+    if (!symbol) return { relevant: false, symbols: [], reason: "missing_algo_symbol" };
+    return {
+      relevant: true,
+      symbols: [symbol],
+      reason: `ALGO:${orderType}:${orderStatus}`,
+    };
+  }
+
   return { relevant: false, symbols: [], reason: eventType || "unknown" };
 }
 
@@ -106,6 +123,8 @@ class BinanceUserDataStreamService {
   private ws: WebSocket | null = null;
   private listenKey: string | null = null;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
+  private pongTimeoutTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
@@ -138,12 +157,24 @@ class BinanceUserDataStreamService {
 
   private buildWsUrl(listenKey: string): string {
     const testnet = this.isTestnet();
-    const configured = String(process.env.BINANCE_WS_URL || "").trim().replace(/\/+$/, "");
-    if (configured && configured.endsWith("/ws")) {
-      return `${configured}/${listenKey}`;
+    // 禁止复用行情专用 BINANCE_WS_URL（如 /market/ws 仅推送公开行情，不会下发私有 ACCOUNT_UPDATE / ORDER_TRADE_UPDATE）
+    const dedicated = String(process.env.BINANCE_USER_DATA_WS_URL || "").trim().replace(/\/+$/, "");
+    if (dedicated) {
+      return `${dedicated}/${listenKey}`;
     }
     const base = testnet ? "wss://stream.binancefuture.com/ws" : "wss://fstream.binance.com/ws";
     return `${base}/${listenKey}`;
+  }
+
+  private clearHeartbeatTimers(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pongTimeoutTimer) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
   }
 
   private async requestListenKey(method: "POST" | "PUT" | "DELETE"): Promise<string | null> {
@@ -192,6 +223,7 @@ class BinanceUserDataStreamService {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    this.clearHeartbeatTimers();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -240,6 +272,7 @@ class BinanceUserDataStreamService {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    this.clearHeartbeatTimers();
 
     try {
       const key = await this.requestListenKey("POST");
@@ -254,7 +287,7 @@ class BinanceUserDataStreamService {
         this.connected = true;
         this.connectedAt = Date.now();
         this.lastError = null;
-        logger.info({ testnet: this.isTestnet() }, "Binance 私有用户数据流已连接（秒级仓位/订单同步生效）");
+        logger.info({ testnet: this.isTestnet(), wsHost: new URL(wsUrl).host + "/ws/<listenKey>" }, "Binance 私有用户数据流已连接（秒级仓位/订单同步生效）");
 
         this.keepaliveTimer = setInterval(() => {
           if (!this.running || !this.listenKey) return;
@@ -263,6 +296,28 @@ class BinanceUserDataStreamService {
             try { ws.close(); } catch {}
           });
         }, KEEPALIVE_INTERVAL_MS);
+
+        // 30 秒主动 ping + 10 秒 pong 探活，防止云服务器 NAT 静默断链导致私有流假活
+        this.clearHeartbeatTimers();
+        this.pingTimer = setInterval(() => {
+          if (!this.running || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          try {
+            ws.ping();
+            if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
+            this.pongTimeoutTimer = setTimeout(() => {
+              if (!this.running || this.ws !== ws) return;
+              logger.warn("Binance 私有用户数据流 pong 超时，主动断线重连");
+              try { ws.terminate(); } catch {}
+            }, WS_PONG_TIMEOUT_MS);
+          } catch {}
+        }, WS_PING_INTERVAL_MS);
+      });
+
+      ws.on("pong", () => {
+        if (this.pongTimeoutTimer) {
+          clearTimeout(this.pongTimeoutTimer);
+          this.pongTimeoutTimer = null;
+        }
       });
 
       ws.on("message", (raw: WebSocket.Data) => {
@@ -290,6 +345,7 @@ class BinanceUserDataStreamService {
           clearInterval(this.keepaliveTimer);
           this.keepaliveTimer = null;
         }
+        this.clearHeartbeatTimers();
         if (this.running && this.ws === ws) {
           this.ws = null;
           this.scheduleReconnect(`ws_closed:${code}`);

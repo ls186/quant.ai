@@ -330,7 +330,27 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     let details = await read();
     if (details.active) {
       await client.cancelProtectiveStop!(contract, id);
-      details = await read();
+      const retryDelaysMs = [300, 500, 800, 1200];
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        try {
+          details = await read();
+        } catch (err) {
+          // 币安 Algo Order 撤单后若查不到已撤销记录，再核验当前活动止损列表中该 ID 已消失即可确认撤单完成
+          if (err instanceof MissingProtectionReceipt && client.findProtectiveStop) {
+            const activeStop = await client.findProtectiveStop(contract, details.side).catch(() => undefined);
+            if (activeStop !== undefined && activeStop?.id !== id) {
+              return;
+            }
+          }
+          if (attempt === retryDelaysMs.length) throw err;
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+          continue;
+        }
+        if (!details.active) break;
+        if (attempt < retryDelaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+        }
+      }
       if (details.active) throw new Error(`原生保护撤单尚未确认: ${contract}:${id}`);
     }
     await closeNativeProtectionJournal(db, environment, details);

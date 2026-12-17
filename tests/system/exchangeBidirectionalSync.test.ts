@@ -258,8 +258,60 @@ async function main() {
   const sigExpired = parseBinanceUserDataPayload({ e: "listenKeyExpired" });
   assert.equal(sigExpired.listenKeyExpired, true);
 
+  const sigAlgo = parseBinanceUserDataPayload({
+    e: "ALGO_UPDATE",
+    o: { s: "XRPUSDT", X: "CANCELED", o: "STOP_MARKET" },
+  });
+  assert.equal(sigAlgo.relevant, true);
+  assert.deepEqual(sigAlgo.symbols, ["XRPUSDT"]);
+
+  // =========================================================================
+  // 6. 币安 Algo 撤单最终一致性短轮询（首次回查仍 active=true，重试后变 false -> 不误熔断）
+  // =========================================================================
+  await db.execute("DELETE FROM positions");
+  await db.execute("DELETE FROM system_config");
+  await db.execute({
+    sql: `INSERT INTO positions (position_uid, exchange, exchange_position_key, symbol, side, quantity, entry_price, current_price,
+            liquidation_price, unrealized_pnl, leverage, entry_order_id, opened_at, risk_profile, time_horizon,
+            stop_loss, profit_target, source, opened_strategy, intent_note)
+          VALUES ('uid-xrp-1', 'binance', 'binance:XRP:short', 'XRP', 'short', 111.7, 0.7528, 0.7648, 1.1, -1.34, 2, 'ord-xrp-1', ?, 'medium_term', 'medium_term', 0.8269, 0.6529, 'midterm_4h', 'midterm_4h_ema20_gtx', ?)`,
+    args: [new Date(now - 3600_000).toISOString(), JSON.stringify({ manualProtection: { stopLoss: 0.8269, source: "dashboard_manual", updatedAt: new Date(now).toISOString() } })],
+  });
+  await db.execute({
+    sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+    args: [`${nativeProtectionPrefix}XRP_USDT:short`, JSON.stringify({ id: "algo-old-xrp", price: 0.7879, contract: "XRP_USDT", side: "short", environment: envId, retiredIds: [] }), new Date().toISOString()],
+  });
+  let oldReadsAfterCancel = 0;
+  let oldCancelled = false;
+  let xrpNewStop: any = null;
+  const xrpClient: any = {
+    getPositions: async () => [{ contract: "XRP_USDT", size: -111.7, positionSide: "short", entryPrice: 0.7528, markPrice: 0.7648, liqPrice: 1.1, unrealisedPnl: -1.34, leverage: 2 }],
+    getContractInfo: async () => ({ priceTick: 0.0001, quantoMultiplier: 1 }),
+    getProtectiveStop: async (_c: string, id: string) => {
+      if (id === "algo-old-xrp") {
+        if (!oldCancelled) return stopDetails("XRP_USDT", "algo-old-xrp", "short", 0.7879);
+        oldReadsAfterCancel++;
+        // 首次回查模拟币安 Algo 撤单延迟，仍返回 active=true；第 2 次变 false
+        return { ...stopDetails("XRP_USDT", "algo-old-xrp", "short", 0.7879), active: oldReadsAfterCancel < 2 };
+      }
+      return xrpNewStop?.id === id ? xrpNewStop : null;
+    },
+    findProtectiveStop: async () => (!oldCancelled ? stopDetails("XRP_USDT", "algo-old-xrp", "short", 0.7879) : xrpNewStop),
+    cancelProtectiveStop: async (_c: string, id: string) => {
+      if (id === "algo-old-xrp") oldCancelled = true;
+    },
+    placeProtectiveStop: async (contract: string, side: "long" | "short", price: number) => {
+      xrpNewStop = stopDetails(contract, "algo-new-xrp-08269", side, price);
+      return xrpNewStop.id;
+    },
+  };
+  await ensureNativeProtection(db, xrpClient);
+  assert.equal(oldReadsAfterCancel, 2, "Cancel verification must retry transient active=true and succeed");
+  assert.equal(xrpNewStop?.id, "algo-new-xrp-08269");
+  assert.equal(await getAccountHalt(db), null, "Transient algo cancel lag must NOT trigger account halt");
+
   db.close();
-  console.log("exchangeBidirectionalSync tests passed (5/5 suites).");
+  console.log("exchangeBidirectionalSync tests passed (6/6 suites).");
 }
 
 main().catch((err) => {

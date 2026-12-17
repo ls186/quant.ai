@@ -32,6 +32,12 @@
         return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     }
 
+    function fmtQty(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return '--';
+        return Number(n.toFixed(8)).toString();
+    }
+
     function fmtPrice(v) {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) return '--';
@@ -476,7 +482,7 @@
 
         $('pos-ops-stat-entry').textContent = `$${fmtPrice(p.entryPrice)}`;
         $('pos-ops-stat-mark').textContent = `$${fmtPrice(p.currentPrice)}`;
-        $('pos-ops-stat-qty').textContent = `${p.quantity}`;
+        $('pos-ops-stat-qty').textContent = fmtQty(p.quantity);
         const pnlEl = $('pos-ops-stat-pnl');
         if (pnlEl) {
             pnlEl.textContent = `${p.unrealizedPnl >= 0 ? '+' : '-'}$${Math.abs(p.unrealizedPnl).toFixed(2)}`;

@@ -608,13 +608,15 @@ class TradingMonitor {
                 if (payload.hasEquity || this.isActiveTab('tab-tokenized-equities')) {
                     window.UsEquityPerp?.refresh?.({ silent: true });
                 }
-                if (this.isActiveTab('tab-portfolio') && !this.tradeChart.loading) {
-                    const hitActiveSym = Array.isArray(payload.symbols) && payload.symbols.some(
-                        (s) => this.normalizeChartSymbol(s) === this.tradeChart.symbol
-                    );
-                    if (hitActiveSym) {
-                        void this.loadTradesPage(this.tradesPage);
-                        void this.loadTradeChart();
+                if (this.isActiveTab('tab-portfolio')) {
+                    void this.loadTradesPage(this.tradesPage);
+                    if (!this.tradeChart.loading) {
+                        const hitActiveSym = Array.isArray(payload.symbols) && payload.symbols.some(
+                            (s) => this.normalizeChartSymbol(s) === this.tradeChart.symbol
+                        );
+                        if (hitActiveSym) {
+                            void this.loadTradeChart();
+                        }
                     }
                 }
             }, 350);

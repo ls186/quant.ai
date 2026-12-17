@@ -24,11 +24,12 @@
  * 获取当前中国时间的 ISO 字符串
  * @returns 中国时间的 ISO 格式字符串
  */
-export function getChinaTimeISO(): string {
-  const now = new Date();
+export function getChinaTimeISO(input?: Date | number | string): string {
+  const now = input === undefined ? new Date() : (input instanceof Date ? input : new Date(input));
+  const safe = Number.isFinite(now.getTime()) ? now : new Date();
   
   // 使用 toLocaleString 获取中国时间，然后转换为 ISO 格式
-  const chinaTimeString = now.toLocaleString('zh-CN', { 
+  const chinaTimeString = safe.toLocaleString('zh-CN', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
     month: '2-digit',

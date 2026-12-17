@@ -391,7 +391,7 @@ async function backfillExternalCryptoFills(params: {
       const netPnl = tradeType === "close"
         ? Number(((hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir) - fee).toFixed(6))
         : null;
-      const tsIso = new Date(maxTs > 0 ? maxTs : Date.now()).toISOString();
+      const tsIso = getChinaTimeISO(maxTs > 0 ? maxTs : Date.now());
       await dbClient.execute({
         sql: `INSERT INTO trades (
           order_id, symbol, position_uid, time_horizon, risk_profile, side, type,
@@ -1252,7 +1252,7 @@ export async function reconcileLogicalPositionsWithExchange(params: {
               const avgPrice = notional / qty;
               const grossPnl = hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir;
               const netPnl = Number((grossPnl - fee).toFixed(6));
-              const tsIso = new Date(maxTs > 0 ? maxTs : Date.now()).toISOString();
+              const tsIso = getChinaTimeISO(maxTs > 0 ? maxTs : Date.now());
               await dbClient.execute({
                 sql: `INSERT INTO trades (
                   order_id, symbol, position_uid, time_horizon, risk_profile, side, type,
