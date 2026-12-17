@@ -25,6 +25,53 @@ body[data-readonly-mode] .dash-resting-cancel-btn {
     pointer-events: auto;
 }
 
+.pos-ops-backdrop.is-picking {
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+.pos-ops-drawer.is-picking-hidden {
+    transform: translateX(106%) !important;
+    pointer-events: none !important;
+}
+
+.pos-ops-floating-pick-bar {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1285;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    max-width: calc(100vw - 24px);
+    padding: 10px 16px;
+    border-radius: 6px;
+    border: 1px solid rgba(0, 243, 255, 0.85);
+    background: rgba(4, 18, 30, 0.96);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65), 0 0 18px rgba(0, 243, 255, 0.28);
+    color: #d7faff;
+    font-size: 13px;
+}
+
+.pos-ops-floating-pick-bar[hidden] {
+    display: none !important;
+}
+
+.pos-ops-floating-pick-price {
+    font-weight: 700;
+    color: #00f3ff;
+    min-width: 72px;
+    text-align: right;
+}
+
+#trade-kline-chart.is-price-picking {
+    outline: 2px dashed rgba(0, 243, 255, 0.85) !important;
+    outline-offset: 2px;
+    box-shadow: 0 0 24px rgba(0, 243, 255, 0.22);
+    cursor: crosshair !important;
+}
+
 .pos-ops-drawer {
     position: fixed;
     top: 0;
@@ -518,6 +565,10 @@ body[data-readonly-mode] .dash-resting-cancel-btn {
 
     .pos-ops-drawer.is-open {
         transform: translateY(0);
+    }
+
+    .pos-ops-drawer.is-picking-hidden {
+        transform: translateY(106%) !important;
     }
 
     .pos-ops-summary-strip {

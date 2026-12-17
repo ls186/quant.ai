@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-pos-ops2">
+<html lang="zh-CN" data-asset-version="20261217-pos-ops3">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261217-pos-ops1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261217-pos-ops3">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -32,7 +32,7 @@
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261215-quick-copilot3">
-    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pos-ops1">
+    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pos-ops3">
 </head>
 <body data-auth-locked>
 
@@ -5316,6 +5316,11 @@
     </div>
 
     <!-- POSITION MANUAL OPERATIONS DRAWER -->
+    <div id="pos-ops-floating-pick-bar" class="pos-ops-floating-pick-bar" role="status" aria-live="polite" hidden>
+        <span id="pos-ops-float-pick-label"></span>
+        <span id="pos-ops-float-pick-price" class="pos-ops-floating-pick-price mono">--</span>
+        <button type="button" id="pos-ops-float-pick-cancel" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>取消取价</button>
+    </div>
     <div id="pos-ops-backdrop" class="pos-ops-backdrop" aria-hidden="true"></div>
     <aside id="pos-ops-drawer" class="pos-ops-drawer" role="dialog" aria-modal="false" aria-hidden="true" aria-labelledby="pos-ops-symbol">
         <div class="pos-ops-header">
@@ -5594,7 +5599,7 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261217-pos-ops1"></script>
+    <script src="/js/main.js?v=20261217-pos-ops3"></script>
     <script src="/js/us-equity-perp.js?v=20261217-pos-ops1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
@@ -5610,6 +5615,6 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
     <script src="/js/dashboard-overview.js?v=20261217-pos-ops1"></script>
-    <script src="/js/position-ops-drawer.js?v=20261217-pos-ops2"></script>
+    <script src="/js/position-ops-drawer.js?v=20261217-pos-ops3"></script>
 </body>
 </html>

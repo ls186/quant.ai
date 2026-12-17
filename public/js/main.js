@@ -1691,6 +1691,10 @@ class TradingMonitor {
     }
 
     handleTradeChartHover(param) {
+        if (typeof this._posOpsPriceHover === 'function' && param?.point && this.tradeCandleSeries?.coordinateToPrice) {
+            const p = this.tradeCandleSeries.coordinateToPrice(param.point.y);
+            if (Number.isFinite(p) && p > 0) this._posOpsPriceHover(p);
+        }
         if (this.tradeChart.loading || !this.tradeChart.candles.length) return;
         this.updateCandleReadout(param?.seriesData?.get(this.tradeCandleSeries));
     }
@@ -1945,6 +1949,7 @@ class TradingMonitor {
             if (Number.isFinite(picked) && picked > 0) {
                 const cb = this._posOpsPricePicker;
                 this._posOpsPricePicker = null;
+                this._posOpsPriceHover = null;
                 cb(picked);
                 return;
             }
@@ -1953,10 +1958,34 @@ class TradingMonitor {
         this.handleTradeChartHover(param);
     }
 
-    setPositionOpsPricePicker(callback) {
+    setPositionOpsPricePicker(callback, hoverCallback) {
         this._posOpsPricePicker = typeof callback === 'function' ? callback : null;
+        this._posOpsPriceHover = typeof hoverCallback === 'function' ? hoverCallback : null;
         if (this.tradeChartContainer) {
             this.tradeChartContainer.style.cursor = this._posOpsPricePicker ? 'crosshair' : '';
+            this.tradeChartContainer.classList.toggle('is-price-picking', Boolean(this._posOpsPricePicker));
+            if (this._posOpsDomPickHandler) {
+                this.tradeChartContainer.removeEventListener('click', this._posOpsDomPickHandler, true);
+                this._posOpsDomPickHandler = null;
+            }
+            if (this._posOpsPricePicker) {
+                this._posOpsDomPickHandler = (ev) => {
+                    if (typeof this._posOpsPricePicker !== 'function' || !this.tradeCandleSeries?.coordinateToPrice) return;
+                    const rect = this.tradeChartContainer.getBoundingClientRect();
+                    const y = ev.clientY - rect.top;
+                    if (y < 0 || y > rect.height) return;
+                    const picked = this.tradeCandleSeries.coordinateToPrice(y);
+                    if (Number.isFinite(picked) && picked > 0) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        const cb = this._posOpsPricePicker;
+                        this._posOpsPricePicker = null;
+                        this._posOpsPriceHover = null;
+                        cb(picked);
+                    }
+                };
+                this.tradeChartContainer.addEventListener('click', this._posOpsDomPickHandler, true);
+            }
         }
     }
 
