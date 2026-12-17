@@ -17,6 +17,8 @@
         midterm4h: null,
         quant15mConfig: null,
         quant15mStatus: null,
+        quant15mChecked: false,
+        quant15mConfirmedAt: null,
         cryptoPosCount: 0,
         equityPosCount: 0,
         equityRestingCount: 0,
@@ -240,39 +242,50 @@
         meta.textContent = `${sessText} · ${counts} · SPY/QQQ ${bench}`;
     }
 
+    function get15mMode(cfg) {
+        if (typeof cfg?.enabled !== 'boolean') return null;
+        if (!cfg.enabled) return 'off';
+        const mode = String(cfg.executionMode || cfg.execution || '').toLowerCase();
+        return ['live', 'testnet', 'paper', 'shadow'].includes(mode) ? mode : null;
+    }
+
     function render15mEngineCard(cfgData, statusData) {
         const badge = $('ov-eng-15m-state');
         const meta = $('ov-eng-15m-meta');
         if (!badge || !meta) return;
-        const cfg = cfgData?.config || statusData?.config || null;
-        const health = statusData?.health || null;
-        if (!cfg && !health) {
-            badge.dataset.tone = '';
-            window.QuantI18n?.bind?.(badge, '待同步');
-            meta.textContent = '--';
+        const cfg = cfgData?.success !== false ? cfgData?.config : null;
+        const mode = get15mMode(cfg);
+        const health = statusData?.success !== false ? statusData?.health : null;
+        const markets = Number(health?.markets ?? 0);
+
+        if (!mode) {
+            badge.dataset.tone = 'warn';
+            window.QuantI18n?.bind?.(badge, '模式待确认');
+            const confirmedAt = state.quant15mConfirmedAt;
+            if (confirmedAt !== null) {
+                const time = new Date(confirmedAt).toLocaleString();
+                window.QuantI18n?.bind?.(
+                    meta,
+                    markets > 0 ? '上次确认：{time} · 扫描 {markets} 币' : '上次确认：{time}',
+                    { time, markets },
+                );
+            } else if (markets > 0) {
+                window.QuantI18n?.bind?.(meta, '扫描 {markets} 币', { markets });
+            } else {
+                window.QuantI18n?.bind?.(meta, '尚未确认模式');
+            }
             return;
         }
-        const enabled = cfg ? Boolean(cfg.enabled) : Boolean(health?.lastScanAt);
-        const execMode = String(cfg?.executionMode || cfg?.execution || 'shadow').toLowerCase();
-        const markets = Number(health?.markets ?? 0);
-        const strategies = Array.isArray(cfg?.strategies) ? cfg.strategies.length : 0;
-        badge.dataset.tone = enabled && execMode === 'live' ? 'ok' : enabled ? 'warn' : '';
-        window.QuantI18n?.bind?.(
-            badge,
-            !enabled ? '已停用' : execMode === 'live' ? '实盘运行' : execMode === 'paper' ? '模拟运行' : '影子观测',
-        );
-        const modeTag = execMode === 'live' ? 'LIVE' : execMode === 'paper' ? 'PAPER' : 'SHADOW';
+
+        badge.dataset.tone = mode === 'live' ? 'ok' : mode === 'off' ? '' : 'warn';
+        const labels = { off: '已停用', live: '实盘模式', testnet: '测试网模式', paper: '模拟模式', shadow: '影子观测' };
+        window.QuantI18n?.bind?.(badge, labels[mode]);
+        const strats = Array.isArray(cfg.strategies) ? cfg.strategies.length : 0;
+        const modeTag = mode.toUpperCase();
         if (markets > 0) {
-            window.QuantI18n?.bind?.(meta, '{mode} · 扫描 {markets} 币 · {strats} 策略', {
-                mode: modeTag,
-                markets,
-                strats: strategies || 1,
-            });
+            window.QuantI18n?.bind?.(meta, '{mode} · 扫描 {markets} 币 · {strats} 策略', { mode: modeTag, markets, strats });
         } else {
-            window.QuantI18n?.bind?.(meta, '{mode} · {strats} 策略就绪', {
-                mode: modeTag,
-                strats: strategies || 1,
-            });
+            window.QuantI18n?.bind?.(meta, '{mode} · {strats} 个已配置策略', { mode: modeTag, strats });
         }
     }
 
@@ -294,11 +307,13 @@
                 render4hEngineCard(res4h);
                 renderRestingOrders();
             }
-            if (res15mCfg || res15mStatus) {
-                state.quant15mConfig = res15mCfg;
-                state.quant15mStatus = res15mStatus;
-                render15mEngineCard(res15mCfg, res15mStatus);
+            state.quant15mChecked = true;
+            state.quant15mConfig = res15mCfg;
+            state.quant15mStatus = res15mStatus;
+            if (res15mCfg?.success !== false && get15mMode(res15mCfg?.config)) {
+                state.quant15mConfirmedAt = Date.now();
             }
+            render15mEngineCard(res15mCfg, res15mStatus);
         } finally {
             state.inFlight = false;
         }
@@ -419,7 +434,7 @@
         syncSafetyBannerTone();
         syncEquityEngineCard();
         if (state.midterm4h) render4hEngineCard(state.midterm4h);
-        if (state.quant15mConfig || state.quant15mStatus) render15mEngineCard(state.quant15mConfig, state.quant15mStatus);
+        if (state.quant15mChecked) render15mEngineCard(state.quant15mConfig, state.quant15mStatus);
         renderRestingOrders();
     });
 
