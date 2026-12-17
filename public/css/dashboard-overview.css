@@ -625,7 +625,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
 }
 
 /* 4-Engine Runtime Matrix */
@@ -848,6 +848,32 @@
 #tab-dashboard .decision-markdown pre { max-width: 100%; overflow-x: auto; }
 #tab-dashboard .decision-home-content-grid > details { width: 100%; min-width: 0; }
 
+#tab-dashboard .decision-panes-stack {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+}
+
+#tab-dashboard .decision-panes-stack[data-mode="all"] #dash-dec-pane-equity:not([hidden]) {
+  padding-top: 12px;
+  border-top: 1px solid var(--overview-line);
+}
+
+#tab-dashboard .decision-panes-stack[data-mode="all"] .dash-equity-decision-card {
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+#tab-dashboard .decision-panes-stack[data-mode="all"] .dash-equity-decision-rationale {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0;
+}
+
 #tab-dashboard .dash-equity-decision-box {
   margin-top: 0;
   border-top: 0;
@@ -855,7 +881,7 @@
 }
 
 #tab-dashboard .decision-section-footer {
-  margin-top: 14px;
+  margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--overview-line);
   display: flex;

@@ -13,9 +13,10 @@
 
     const state = {
         posTab: 'all',
-        decTab: 'crypto',
+        decTab: window.innerWidth > 900 ? 'all' : 'crypto',
         midterm4h: null,
-        quant15m: null,
+        quant15mConfig: null,
+        quant15mStatus: null,
         cryptoPosCount: 0,
         equityPosCount: 0,
         equityRestingCount: 0,
@@ -239,29 +240,40 @@
         meta.textContent = `${sessText} · ${counts} · SPY/QQQ ${bench}`;
     }
 
-    function render15mEngineCard(data) {
+    function render15mEngineCard(cfgData, statusData) {
         const badge = $('ov-eng-15m-state');
         const meta = $('ov-eng-15m-meta');
         if (!badge || !meta) return;
-        if (!data || !data.config) {
+        const cfg = cfgData?.config || statusData?.config || null;
+        const health = statusData?.health || null;
+        if (!cfg && !health) {
             badge.dataset.tone = '';
             window.QuantI18n?.bind?.(badge, '待同步');
             meta.textContent = '--';
             return;
         }
-        const cfg = data.config;
-        const enabled = Boolean(cfg.enabled);
-        const execMode = String(cfg.executionMode || 'shadow').toLowerCase();
-        const openCount = Array.isArray(data.openPositions)
-            ? data.openPositions.length
-            : Number(data.activeCount ?? data.metrics?.openPositions ?? 0);
+        const enabled = cfg ? Boolean(cfg.enabled) : Boolean(health?.lastScanAt);
+        const execMode = String(cfg?.executionMode || cfg?.execution || 'shadow').toLowerCase();
+        const markets = Number(health?.markets ?? 0);
+        const strategies = Array.isArray(cfg?.strategies) ? cfg.strategies.length : 0;
         badge.dataset.tone = enabled && execMode === 'live' ? 'ok' : enabled ? 'warn' : '';
         window.QuantI18n?.bind?.(
             badge,
             !enabled ? '已停用' : execMode === 'live' ? '实盘运行' : execMode === 'paper' ? '模拟运行' : '影子观测',
         );
         const modeTag = execMode === 'live' ? 'LIVE' : execMode === 'paper' ? 'PAPER' : 'SHADOW';
-        window.QuantI18n?.bind?.(meta, '{mode} · {count} 笔活跃持仓', { mode: modeTag, count: openCount });
+        if (markets > 0) {
+            window.QuantI18n?.bind?.(meta, '{mode} · 扫描 {markets} 币 · {strats} 策略', {
+                mode: modeTag,
+                markets,
+                strats: strategies || 1,
+            });
+        } else {
+            window.QuantI18n?.bind?.(meta, '{mode} · {strats} 策略就绪', {
+                mode: modeTag,
+                strats: strategies || 1,
+            });
+        }
     }
 
     async function refreshOverviewEngines() {
@@ -271,8 +283,9 @@
         state.inFlight = true;
         const headers = getAuthHeaders();
         try {
-            const [res4h, res15m] = await Promise.all([
+            const [res4h, res15mCfg, res15mStatus] = await Promise.all([
                 fetch('/api/midterm-4h/status', { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+                fetch('/api/quant/config', { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
                 fetch('/api/quant/status?view=overview', { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
             ]);
             if (res4h && res4h.success !== false) {
@@ -281,16 +294,17 @@
                 render4hEngineCard(res4h);
                 renderRestingOrders();
             }
-            if (res15m) {
-                state.quant15m = res15m;
-                render15mEngineCard(res15m);
+            if (res15mCfg || res15mStatus) {
+                state.quant15mConfig = res15mCfg;
+                state.quant15mStatus = res15mStatus;
+                render15mEngineCard(res15mCfg, res15mStatus);
             }
         } finally {
             state.inFlight = false;
         }
     }
 
-    // 4. L3 Decision 2-Tab Switcher
+    // 4. L3 Decision Tab Switcher (All / Crypto AI / US Equity)
     function syncDecisionTabs() {
         const eqPanel = $('dash-equity-decision-panel');
         const eqHasData = Boolean(eqPanel && !eqPanel.hidden);
@@ -302,6 +316,8 @@
         }
 
         const active = state.decTab;
+        const stack = $('dash-dec-stack');
+        if (stack) stack.dataset.mode = active;
         document.querySelectorAll('#dash-dec-tabs [data-dec-tab]').forEach((btn) => {
             const isAct = btn.getAttribute('data-dec-tab') === active;
             btn.classList.toggle('active', isAct);
@@ -311,9 +327,13 @@
         const cryptoPane = $('dash-dec-pane-crypto');
         const equityPane = $('dash-dec-pane-equity');
         const eqEmpty = $('dash-dec-eq-empty');
-        if (cryptoPane) cryptoPane.hidden = active !== 'crypto';
-        if (equityPane) equityPane.hidden = active !== 'equity';
-        if (eqEmpty) eqEmpty.hidden = eqHasData;
+        if (cryptoPane) cryptoPane.hidden = active === 'equity';
+        if (equityPane) {
+            // In 'all' mode, show US equity pane whenever it has live decision data (so both fit cleanly);
+            // in 'equity' mode, always show pane (with empty fallback if no data yet).
+            equityPane.hidden = active === 'crypto' || (active === 'all' && !eqHasData);
+        }
+        if (eqEmpty) eqEmpty.hidden = active !== 'equity' || eqHasData;
     }
 
     // 5. Auto-expand Emergency Drawer when Account Halt Recovery Panel activates
@@ -399,7 +419,7 @@
         syncSafetyBannerTone();
         syncEquityEngineCard();
         if (state.midterm4h) render4hEngineCard(state.midterm4h);
-        if (state.quant15m) render15mEngineCard(state.quant15m);
+        if (state.quant15mConfig || state.quant15mStatus) render15mEngineCard(state.quant15mConfig, state.quant15mStatus);
         renderRestingOrders();
     });
 

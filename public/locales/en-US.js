@@ -1591,4 +1591,6 @@ window.QuantEnglish = Object.freeze({
     '1D多': '1D Bull',
     '1D空': '1D Bear',
     '1D中性': '1D Neutral',
+    '{mode} · 扫描 {markets} 币 · {strats} 策略': '{mode} · {markets} symbols · {strats} strategies',
+    '{mode} · {strats} 策略就绪': '{mode} · {strats} strategies ready',
 });

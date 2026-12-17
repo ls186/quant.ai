@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-overview-a1">
+<html lang="zh-CN" data-asset-version="20261217-overview-a2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -22,7 +22,7 @@
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261217-overview-a1">
+    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261217-overview-a2">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-dialog1">
@@ -548,42 +548,45 @@
                                 <div class="decision-header-left">
                                     <div class="panel-title" data-i18n>最新决策动态</div>
                                     <div class="overview-pill-tabs dash-dec-tabs" id="dash-dec-tabs" role="tablist" aria-label="决策渠道切换" data-i18n-attrs>
-                                        <button type="button" class="overview-pill-tab active" role="tab" aria-selected="true" data-dec-tab="crypto"><span data-i18n>加密 AI</span></button>
+                                        <button type="button" class="overview-pill-tab active" role="tab" aria-selected="true" data-dec-tab="all"><span data-i18n>全部</span></button>
+                                        <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-dec-tab="crypto"><span data-i18n>加密 AI</span></button>
                                         <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-dec-tab="equity"><span data-i18n>美股永续</span><span class="dash-dec-dot" id="dash-dec-eq-badge" hidden></span></button>
                                     </div>
                                 </div>
                                 <div class="text-dim" id="decision-meta-simple">#0</div>
                             </div>
 
-                            <div id="dash-dec-pane-crypto">
-                                <div class="log-content custom-scroll" id="decision-content">
-                                    <p>初始化加载...</p>
+                            <div class="decision-panes-stack" id="dash-dec-stack" data-mode="all">
+                                <div id="dash-dec-pane-crypto">
+                                    <div class="log-content custom-scroll" id="decision-content">
+                                        <p>初始化加载...</p>
+                                    </div>
                                 </div>
-                            </div>
 
-                            <div id="dash-dec-pane-equity" hidden>
-                                <div class="dash-equity-decision-box" id="dash-equity-decision-panel" hidden>
-                                    <div class="dash-equity-decision-head">
-                                        <div class="dash-equity-title-group">
-                                            <span class="dash-equity-title" data-i18n>美股永续最新决策</span>
-                                            <span class="equity-cycle-status" id="dash-equity-dec-status" data-status="hold">--</span>
-                                            <span class="equity-session-badge dash-equity-session" id="dash-equity-dec-session" data-session="closed">--</span>
+                                <div id="dash-dec-pane-equity">
+                                    <div class="dash-equity-decision-box" id="dash-equity-decision-panel" hidden>
+                                        <div class="dash-equity-decision-head">
+                                            <div class="dash-equity-title-group">
+                                                <span class="dash-equity-title" data-i18n>美股永续最新决策</span>
+                                                <span class="equity-cycle-status" id="dash-equity-dec-status" data-status="hold">--</span>
+                                                <span class="equity-session-badge dash-equity-session" id="dash-equity-dec-session" data-session="closed">--</span>
+                                            </div>
+                                            <span class="text-dim dash-equity-dec-time" id="dash-equity-dec-time" translate="no">--</span>
                                         </div>
-                                        <span class="text-dim dash-equity-dec-time" id="dash-equity-dec-time" translate="no">--</span>
-                                    </div>
-                                    <div class="dash-equity-decision-card">
-                                        <div class="dash-equity-decision-main" id="dash-equity-dec-headline">--</div>
-                                        <div class="dash-equity-decision-meta" id="dash-equity-dec-meta" translate="no">--</div>
-                                        <p class="dash-equity-decision-rationale" id="dash-equity-dec-rationale" translate="no">--</p>
-                                        <div class="dash-equity-decision-kv">
-                                            <div><span data-i18n>目标标的</span><strong id="dash-equity-dec-target" translate="no">--</strong></div>
-                                            <div><span data-i18n>止损 / 止盈</span><strong id="dash-equity-dec-sltp" translate="no">--</strong></div>
-                                            <div><span data-i18n>本轮回执</span><strong id="dash-equity-dec-receipt">--</strong></div>
+                                        <div class="dash-equity-decision-card">
+                                            <div class="dash-equity-decision-main" id="dash-equity-dec-headline">--</div>
+                                            <div class="dash-equity-decision-meta" id="dash-equity-dec-meta" translate="no">--</div>
+                                            <p class="dash-equity-decision-rationale" id="dash-equity-dec-rationale" translate="no">--</p>
+                                            <div class="dash-equity-decision-kv">
+                                                <div><span data-i18n>目标标的</span><strong id="dash-equity-dec-target" translate="no">--</strong></div>
+                                                <div><span data-i18n>止损 / 止盈</span><strong id="dash-equity-dec-sltp" translate="no">--</strong></div>
+                                                <div><span data-i18n>本轮回执</span><strong id="dash-equity-dec-receipt">--</strong></div>
+                                            </div>
+                                            <button type="button" class="cyber-btn dash-equity-dec-btn" id="dash-open-us-equity-decision" data-i18n>查看美股决策详情</button>
                                         </div>
-                                        <button type="button" class="cyber-btn dash-equity-dec-btn" id="dash-open-us-equity-decision" data-i18n>查看美股决策详情</button>
                                     </div>
+                                    <div class="dashboard-empty" id="dash-dec-eq-empty" hidden data-i18n>美股永续暂无决策记录</div>
                                 </div>
-                                <div class="dashboard-empty" id="dash-dec-eq-empty" data-i18n>美股永续暂无决策记录</div>
                             </div>
 
                             <div class="decision-section-footer">
@@ -4898,7 +4901,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261217-overview-a1"></script>
+    <script src="/locales/en-US.js?v=20261217-overview-a2"></script>
     <script src="/locales/modules-en-US.js?v=20261217-overview-a1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5337,6 +5340,6 @@
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
-    <script src="/js/dashboard-overview.js?v=20261217-overview-a1"></script>
+    <script src="/js/dashboard-overview.js?v=20261217-overview-a2"></script>
 </body>
 </html>
