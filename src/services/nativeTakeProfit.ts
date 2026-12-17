@@ -121,7 +121,9 @@ export async function syncNativeTakeProfitForContract(
     const tol = Math.max(tick > 0 ? tick * 0.55 : 0, alignedTp * 1e-5, 1e-8);
 
     if (existing?.active && Math.abs(existing.triggerPrice - alignedTp) <= tol) {
-      await writeStored({ id: existing.id, price: existing.triggerPrice });
+      if (!stored || stored.id !== existing.id || Number(stored.price) !== existing.triggerPrice) {
+        await writeStored({ id: existing.id, price: existing.triggerPrice });
+      }
       return { synced: true, action: "unchanged", orderId: existing.id, triggerPrice: existing.triggerPrice };
     }
 

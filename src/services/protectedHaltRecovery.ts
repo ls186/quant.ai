@@ -196,10 +196,22 @@ async function assertNoPending(db: Reader) {
 async function localSnapshot(db: Reader) {
   const positions = (await db.execute(`SELECT position_uid,exchange,symbol,side,quantity,entry_order_id,entry_price,leverage,
     risk_profile,intent_note,opened_strategy,stop_loss,profit_target FROM positions WHERE ABS(CAST(quantity AS REAL))>0 ORDER BY position_uid`)).rows;
-  const config = (await db.execute(`SELECT key,value FROM system_config WHERE key LIKE 'safety:native_stop:%'
+  const rawConfig = (await db.execute(`SELECT key,value FROM system_config WHERE key LIKE 'safety:native_stop:%'
     OR key LIKE 'safety:native_tp:%'
     OR key IN ('account_stop_loss_usdt','account_take_profit_usdt','account_max_loss_usdt',
       'runtime:ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT','runtime:AUTO_RECOVER_RECONCILED_HALT','quant:execution_environment') ORDER BY key`)).rows;
+  const config = rawConfig.map((row) => {
+    const key = String(row.key || "");
+    if (!key.startsWith(nativeTakeProfitPrefix)) return row;
+    try {
+      const parsed = JSON.parse(String(row.value || "{}"));
+      if (parsed && typeof parsed === "object") {
+        const { updatedAt: _ignore, ...semantic } = parsed as Record<string, unknown>;
+        return { key, value: JSON.stringify(semantic) };
+      }
+    } catch {}
+    return row;
+  });
   const table = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='position_cycle_candidates'");
   const candidates = table.rows.length ? (await db.execute(`SELECT * FROM position_cycle_candidates
     WHERE linked_position_uid IN (SELECT position_uid FROM positions WHERE ABS(CAST(quantity AS REAL))>0)
