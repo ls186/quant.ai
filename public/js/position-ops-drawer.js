@@ -52,18 +52,19 @@
         return Number(n.toFixed(8)).toString();
     }
 
-    function fmtPrice(v) {
+    function fmtPrice(v, isEquity = state.isEquity) {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) return '--';
-        if (n >= 1000) return n.toFixed(2);
-        if (n >= 10) return n.toFixed(3);
-        if (n >= 1) return n.toFixed(4);
-        return n.toFixed(5);
+        return n.toFixed(priceDigits(n, isEquity));
     }
 
-    function priceDigits(v) {
+    function priceDigits(v, isEquity = state.isEquity) {
         const n = Number(v);
-        if (!Number.isFinite(n) || n <= 0) return 4;
+        if (!Number.isFinite(n) || n <= 0) return isEquity ? 2 : 4;
+        if (isEquity) {
+            if (n >= 10) return 2;
+            return 4;
+        }
         if (n >= 1000) return 2;
         if (n >= 10) return 3;
         if (n >= 1) return 4;
@@ -662,6 +663,10 @@
                 applyPickedValue(state.pickTarget, price, { snapped: meta?.snapped || null });
             },
             (hoverPrice, meta) => {
+                if (hoverPrice === null || hoverPrice === undefined) {
+                    renderFloatingPickBar({ syncInput: false });
+                    return;
+                }
                 const floatPrice = $('pos-ops-float-pick-price');
                 if (floatPrice && Number.isFinite(hoverPrice) && hoverPrice > 0) {
                     const d = priceDigits(state.position?.currentPrice || hoverPrice);

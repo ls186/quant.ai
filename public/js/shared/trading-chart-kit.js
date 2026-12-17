@@ -1084,7 +1084,10 @@
             hoverCandle = null;
             renderHud();
             hideTradePopover();
-            if (!lineDragState) hideMagnetDot();
+            if (!lineDragState) {
+                hideMagnetDot();
+                if (typeof pickHoverCallback === 'function') pickHoverCallback(null, { snapped: null });
+            }
         });
 
         // ---- 5b. 价格线胶囊直接上下拖拽（覆盖已有 SL/TP 线直拖 & 待选预览虚线精调） ----
@@ -1225,6 +1228,7 @@
         window.addEventListener('pointermove', onLineDragMove, { passive: false });
         window.addEventListener('pointerup', onLineDragUp, { passive: true });
         window.addEventListener('pointercancel', onLineDragCancel, { passive: true });
+        window.addEventListener('blur', onLineDragCancel);
 
         // 订阅图表交互与缩放
         const timeScale = chart.timeScale();
@@ -1411,6 +1415,7 @@
                 window.removeEventListener('pointermove', onLineDragMove);
                 window.removeEventListener('pointerup', onLineDragUp);
                 window.removeEventListener('pointercancel', onLineDragCancel);
+                window.removeEventListener('blur', onLineDragCancel);
                 setPricePicker(null, null);
                 container.removeEventListener('pointerdown', onPtrDown);
                 window.removeEventListener('pointermove', onPtrMove);
