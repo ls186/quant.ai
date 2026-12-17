@@ -2786,10 +2786,12 @@ class TradingMonitor {
                 const profileText = this.formatPositionProfile(pos);
                 const profileBadge = this.formatPositionProfileBadge(pos);
                 const uidText = this.shortPositionUid(pos);
+                const strategyLabel = pos.openedStrategy
+                    ? (window.PositionOpsDrawer?.formatStrategyLabel ? window.PositionOpsDrawer.formatStrategyLabel(pos.openedStrategy) : pos.openedStrategy)
+                    : '';
                 const profileTitle = [
                     profileText,
-                    pos.openedStrategy ? `策略：${pos.openedStrategy}` : '',
-                    pos.intentNote ? `意图：${pos.intentNote}` : '',
+                    strategyLabel ? `策略：${strategyLabel}` : '',
                     uidText ? `逻辑ID：${rawUid}` : ''
                 ].filter(Boolean).join(' / ');
                 const positionKey = this.posKey(rawSymbol, rawSide, rawUid);

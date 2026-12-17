@@ -541,8 +541,8 @@ export async function placeLlmRestingLimitOrder(
       const key = isMidTerm4h ? "MIDTERM_4H_TREND_ENGINE_ENABLED" : "LLM_RESTING_LIMIT_ORDER_ENABLED";
       if (quantEnvironment().id !== envId || await getAccountHalt(db) ||
           await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal") !== "normal" ||
-          (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true" ||
-          (!isMidTerm4h && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
+          (!isManualBypass && (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true") ||
+          (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
     };
     try {
@@ -1136,14 +1136,15 @@ export async function syncLlmRestingOrders(
       } else if (now >= Date.parse(order.expires_at)) {
         cancelReason = "ttl_expired";
       } else {
+        const isManualAddResting = Boolean(order.intent_note && String(order.intent_note).includes('"addToPositionUid"'));
         try {
           const ticker = await client.getFuturesTicker(order.contract);
           const mark = Number(ticker?.markPrice ?? ticker?.mark_price ?? ticker?.last ?? 0);
           if (mark > 0) {
             if (order.side === "long" && mark <= order.invalidation_price) cancelReason = "structure_invalidated";
             else if (order.side === "short" && mark >= order.invalidation_price) cancelReason = "structure_invalidated";
-            else if (order.side === "long" && mark >= order.runaway_price) cancelReason = "price_ran_away";
-            else if (order.side === "short" && mark <= order.runaway_price) cancelReason = "price_ran_away";
+            else if (!isManualAddResting && order.side === "long" && mark >= order.runaway_price) cancelReason = "price_ran_away";
+            else if (!isManualAddResting && order.side === "short" && mark <= order.runaway_price) cancelReason = "price_ran_away";
           }
         } catch {}
       }

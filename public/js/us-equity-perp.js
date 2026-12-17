@@ -1407,6 +1407,30 @@
 			.join("");
 	}
 
+	function formatEquitySourceLabel(raw) {
+		const key = String(raw || "").trim();
+		if (!key || key === "--") return "--";
+		const map = {
+			orb_30m_regular: "ORB 30m 开盘突破",
+			us_equity_perp: "美股永续策略",
+			us_equity_resting_gtx: "美股被动限价",
+			dashboard_manual_add: "手动加仓",
+			dashboard_manual_limit_add: "手动限价加仓",
+			dashboard_manual_cancel: "手动撤单",
+			dashboard_manual_reprice: "手动改价",
+			manual_close: "手动平仓",
+			ttl_expired: "超时自动撤单",
+			structure_invalidated: "结构失效撤单",
+			price_ran_away: "偏离挂单价撤单",
+			equity_max_holding_timeout: "持仓到期平仓",
+			intraday_eod_closed: "收盘前自动平仓",
+			weekend_close: "周末前自动平仓",
+			stop_loss: "止损平仓",
+			take_profit: "止盈平仓",
+		};
+		return map[key] ? t(map[key]) : key;
+	}
+
 	function renderLedger() {
 		const positionsBody = el("equity-positions-body");
 		const tradesBody = el("equity-trades-body");
@@ -1465,7 +1489,7 @@
 							<td translate="no">$${esc(fmtPrice(tr.price))}</td>
 							<td translate="no">${esc(fmtNum(tr.marginUsdt, 2))} USDT</td>
 							<td translate="no"><span class="equity-badge equity-badge-info">${esc(mode)}</span></td>
-							<td translate="no">${esc(tr.source || "--")}</td>
+							<td>${esc(formatEquitySourceLabel(tr.source))}</td>
 						</tr>`;
 					})
 					.join("");
@@ -1503,7 +1527,7 @@
 								: "equity-badge-warn";
 				const actionCell = isActive
 					? `<span class="portfolio-action-group"><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}">${esc(t("改价/延时"))}</button><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button></span>`
-					: `<span class="text-dim" translate="no">${esc(o.cancelReason || "--")}</span>`;
+					: `<span class="text-dim">${esc(formatEquitySourceLabel(o.cancelReason))}</span>`;
 				return `<tr>
 					<td translate="no"><strong>${esc(o.symbol)}</strong></td>
 					<td><span class="equity-badge ${o.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(o.side === "long" ? t("做多") : t("做空"))}</span></td>
@@ -1511,7 +1535,7 @@
 					<td translate="no">${esc(fmtNum(o.marginUsdt, 2))} USDT (${esc(fmtNum(o.leverage, 0))}x)</td>
 					<td translate="no">$${esc(fmtPrice(o.invalidationPrice))} / $${esc(fmtPrice(o.runawayPrice))}</td>
 					<td translate="no">${esc(ttlText)}</td>
-					<td translate="no"><span class="equity-badge equity-badge-info">${esc(o.executionMode || "dry_run")}</span> ${esc(o.strategy || o.source || "--")}</td>
+					<td><span class="equity-badge equity-badge-info" translate="no">${esc(o.executionMode || "dry_run")}</span> ${esc(formatEquitySourceLabel(o.strategy || o.source))}</td>
 					<td><span class="equity-badge ${statusCls}">${esc(restingStatusLabel(o.status))}</span></td>
 					<td>${actionCell}</td>
 				</tr>`;

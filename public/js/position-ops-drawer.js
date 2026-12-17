@@ -360,6 +360,71 @@
         };
     }
 
+    function formatStrategyLabel(raw) {
+        const key = String(raw || '').trim();
+        if (!key || key === '--') return t('未知策略');
+        if (key.startsWith('multi_quant:')) return t('15m 多策略量化');
+        const map = {
+            midterm_4h_ema20_gtx: '4H 趋势回踩 (EMA20)',
+            midterm_4h_keltner_trail: '4H 通道突破 (Keltner)',
+            midterm_4h_trend: '4H 中长线引擎',
+            midterm_4h: '4H 中长线引擎',
+            portfolio: 'AI 组合决策',
+            ai_portfolio: 'AI 组合决策',
+            llm: 'AI 自主决策',
+            llm_resting_limit: '中长线被动限价',
+            llm_resting: '中长线被动限价',
+            orb_30m_regular: '美股开盘突破 (ORB 30m)',
+            us_equity_perp: '美股永续策略',
+            us_equity_resting_gtx: '美股被动限价 (GTX)',
+            us_equity: '美股永续策略',
+            dashboard_manual: '手动开仓',
+            dashboard_manual_add: '手动加仓',
+            dashboard_manual_limit_add: '手动限价加仓',
+            manual: '手动开仓',
+            scanner: '信号扫描桥接',
+            scanner_bridge: '信号扫描桥接',
+        };
+        if (map[key]) return t(map[key]);
+        if (key.includes('keltner')) return t('4H 通道突破 (Keltner)');
+        if (key.includes('ema20')) return t('4H 趋势回踩 (EMA20)');
+        if (key.includes('orb_30m')) return t('美股开盘突破 (ORB 30m)');
+        if (key.includes('manual')) return t('手动交易');
+        return key;
+    }
+
+    function formatApiError(raw, fallback = '操作执行失败') {
+        const msg = String(raw || '').trim();
+        if (!msg) return t(fallback);
+        const codeMap = {
+            resting_authorization_changed: '挂单授权状态已变化或安全模式限制，请刷新后重试',
+            resting_limit_disabled: '当前被动限价挂单通道未启用',
+            position_already_open: '该标的当前已有实盘持仓',
+            duplicate_symbol_resting_order: '该标的已有活动限价挂单，请先改价或撤单',
+            max_concurrent_resting_orders: '活动限价挂单数量已达上限',
+            max_positions_reached: '持仓与挂单总数已达上限',
+            symbol_busy: '该标的正在执行其他交易操作，请稍后重试',
+            account_safety_blocked: '账户当前处于保护或熔断状态，禁止新开或加仓',
+            event_risk_window: '当前处于宏观事件风控窗口，暂停新增风险',
+            invalid_orderbook: '暂无法获取有效盘口行情，请稍后重试',
+            invalid_price: '输入价格无效，请检查后重试',
+            invalid_stop_loss: '止损价方向或数值不合法',
+            invalid_take_profit: '止盈价方向或数值不合法',
+            resting_missing_receipt: '交易所未返回有效挂单回执，请核查挂单列表',
+            owner_mismatch: '订单引擎归属冲突，拒绝提交',
+        };
+        if (codeMap[msg]) return t(codeMap[msg]);
+        if (/^-?\d{4}\b/.test(msg) || /GTX|Post-Only|would immediately match/i.test(msg)) {
+            if (/GTX|Post-Only|immediately match|-5022/i.test(msg)) {
+                return t('限价价位会立即吃单成交，已被 Post-Only(GTX) 拒绝，请调整为更优挂单价');
+            }
+            if (/-2021|immediately trigger/i.test(msg)) {
+                return t('触发价已穿过当前标记价，交易所拒绝挂单，请调整价位');
+            }
+        }
+        return msg;
+    }
+
     function renderDrawerHeaderAndSummary() {
         const p = state.position;
         if (!p) return;
@@ -378,7 +443,8 @@
         }
         const subEl = $('pos-ops-submeta');
         if (subEl) {
-            subEl.innerHTML = `<span translate="no">${esc(p.strategy)}</span><span>${esc(t('后台自动管理'))}: <strong>${esc(p.pauseAutoManage ? t('已暂停') : t('运行中'))}</strong></span>`;
+            const stratLabel = formatStrategyLabel(p.strategy);
+            subEl.innerHTML = `<span>${esc(stratLabel)}</span><span>${esc(t('后台自动管理'))}: <strong>${esc(p.pauseAutoManage ? t('已暂停') : t('运行中'))}</strong></span>`;
         }
 
         $('pos-ops-stat-entry').textContent = `$${fmtPrice(p.entryPrice)}`;
@@ -526,7 +592,7 @@
                 return;
             }
             if (!ok || !data?.success) {
-                setStatus(data?.message || data?.error || t('更新保护线失败'), 'error');
+                setStatus(formatApiError(data?.message || data?.error, '更新保护线失败'), 'error');
                 return;
             }
             const hasWarn = Boolean(data.nativeWarning || data.nativeTpWarning);
@@ -787,7 +853,7 @@
                 return;
             }
             if (!ok || !data?.success) {
-                setStatus(data?.message || data?.error || t('加仓执行失败'), 'error');
+                setStatus(formatApiError(data?.message || data?.error, '加仓执行失败'), 'error');
                 return;
             }
             setStatus(data.message || t('加仓执行成功'), 'ok');
@@ -863,7 +929,7 @@
                 return;
             }
             if (!ok || !data?.success) {
-                setStatus(data?.message || data?.error || t('更新持仓时限失败'), 'error');
+                setStatus(formatApiError(data?.message || data?.error, '更新持仓时限失败'), 'error');
                 return;
             }
             p.expiresAtMs = data.expiresAtMs ?? null;
@@ -1265,5 +1331,7 @@
         cancelAllOrders,
         openModifyRestingOrder,
         isProtectiveOrder,
+        formatStrategyLabel,
+        formatApiError,
     };
 })();
