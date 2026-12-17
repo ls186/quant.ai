@@ -1000,6 +1000,99 @@ export async function reconcileLogicalPositionsWithExchange(params: {
           localBefore: { exchangePositionKey: key, positions: locals.map(row => ({ ...row })) } };
         await insertPositionScanAudit({ dbClient, result }); results.push(result); continue;
       }
+      // 交易所侧已无持仓（例如触发交易所原生止损/强平/App手动平仓）：
+      // 先尝试从交易所拉取真实平仓成交，补录缺失的 close 交易明细与净盈亏，避免交易流水漏单。
+      let recordedExternalCloses = 0;
+      try {
+        if (typeof exchangeClient?.getExecutionFills === "function" && locals.length > 0) {
+          const sideNorm: "long" | "short" = String(first?.side || "").toLowerCase() === "short" ? "short" : "long";
+          const contract = `${symbol}_USDT`;
+          const openedTimes = locals.map((r) => Date.parse(String(r.opened_at || ""))).filter((t) => Number.isFinite(t) && t > 0);
+          const startTime = openedTimes.length ? Math.min(...openedTimes) - 60_000 : Date.now() - 24 * 3_600_000;
+          const fills = await exchangeClient.getExecutionFills(contract, { startTime, endTime: Date.now() });
+          const closeSide = sideNorm === "long" ? "sell" : "buy";
+          const exitFills = (Array.isArray(fills) ? fills : []).filter((f: any) =>
+            String(f?.side || "").toLowerCase() === closeSide &&
+            (f?.positionSide === sideNorm || f?.positionSide === "net" || !f?.positionSide) &&
+            Number(f?.quantity) > 0 &&
+            Number(f?.timestamp || 0) >= startTime
+          );
+          if (exitFills.length > 0) {
+            const byOrder = new Map<string, any[]>();
+            for (const f of exitFills) {
+              const oid = String(f.orderId || f.id || "");
+              if (!oid) continue;
+              const arr = byOrder.get(oid) || [];
+              arr.push(f);
+              byOrder.set(oid, arr);
+            }
+            const totalLocalQty = locals.reduce((s, r) => s + Math.abs(Number(r.quantity || 0)), 0);
+            const weightedEntry = totalLocalQty > 0
+              ? locals.reduce((s, r) => s + Math.abs(Number(r.quantity || 0)) * Number(r.entry_price || 0), 0) / totalLocalQty
+              : Number(first?.entry_price || 0);
+            const dir = sideNorm === "long" ? 1 : -1;
+            const leverage = Math.max(1, Number(first?.leverage || 1));
+            const riskProfile = String(first?.risk_profile || "medium_term");
+            const timeHorizon = String(first?.time_horizon || riskProfile);
+            const positionUid = String(first?.position_uid || "");
+
+            for (const [oid, orderFills] of byOrder.entries()) {
+              const dup = await dbClient.execute({
+                sql: "SELECT 1 FROM trades WHERE order_id = ? AND type = 'close' LIMIT 1",
+                args: [oid],
+              });
+              if (dup.rows.length > 0) continue;
+              let qty = 0;
+              let notional = 0;
+              let fee = 0;
+              let realizedSum = 0;
+              let hasRealized = false;
+              let maxTs = 0;
+              for (const f of orderFills) {
+                const fq = Math.abs(Number(f.quantity || 0));
+                const fp = Number(f.price || 0);
+                qty += fq;
+                notional += fq * fp;
+                fee += Math.abs(Number(f.fee || 0));
+                if (typeof f.realizedPnl === "number" && Number.isFinite(f.realizedPnl)) {
+                  realizedSum += f.realizedPnl;
+                  hasRealized = true;
+                }
+                if (Number(f.timestamp || 0) > maxTs) maxTs = Number(f.timestamp);
+              }
+              if (!(qty > 0)) continue;
+              const avgPrice = notional / qty;
+              const grossPnl = hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir;
+              const netPnl = Number((grossPnl - fee).toFixed(6));
+              const tsIso = new Date(maxTs > 0 ? maxTs : Date.now()).toISOString();
+              await dbClient.execute({
+                sql: `INSERT INTO trades (
+                  order_id, symbol, position_uid, time_horizon, risk_profile, side, type,
+                  price, quantity, leverage, pnl, fee, timestamp, status
+                ) VALUES (?, ?, ?, ?, ?, ?, 'close', ?, ?, ?, ?, ?, ?, 'filled')`,
+                args: [
+                  oid,
+                  symbol,
+                  positionUid || null,
+                  timeHorizon,
+                  riskProfile,
+                  sideNorm,
+                  Number(avgPrice.toFixed(6)),
+                  Number(qty.toFixed(8)),
+                  leverage,
+                  netPnl,
+                  Number(fee.toFixed(6)),
+                  tsIso,
+                ],
+              });
+              recordedExternalCloses++;
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(`[tradeReconciliation] 交易所外部平仓补录 trades 明细失败 (${symbol}):`, String(err));
+      }
+
       for (const row of locals) {
         await dbClient.execute({ sql: "DELETE FROM positions WHERE id = ?", args: [row.id] });
       }
@@ -1009,7 +1102,9 @@ export async function reconcileLogicalPositionsWithExchange(params: {
         symbol,
         action: "delete_local_position",
         repaired: true,
-        reason: "本地逻辑仓位所在交易所汇总仓已不存在，已删除该侧全部逻辑仓位",
+        reason: recordedExternalCloses > 0
+          ? `本地逻辑仓位所在交易所汇总仓已不存在，已补录 ${recordedExternalCloses} 笔交易所平仓明细并清理本地仓位`
+          : "本地逻辑仓位所在交易所汇总仓已不存在，已删除该侧全部逻辑仓位",
         exchangePositionStatus: "closed",
         exchangePositionSize: 0,
         exchangePositionSide: String(first?.side || "").toLowerCase() === "short" ? "short" : "long",

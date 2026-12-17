@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type IExchangeClient } from "./exchangeClient";
 import { ensureNativeProtection } from "./nativeProtection";
+import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
 import {
   cancelRestingOrderByAdmin,
@@ -336,10 +337,25 @@ export async function updateCryptoPositionProtection(
     });
 
     let nativeSynced = false;
+    let nativeStopOrderId: string | null = null;
+    let exchangeStopPrice: number | null = null;
     let nativeWarning: string | undefined;
     try {
       await ensureNativeProtection(db, client);
-      nativeSynced = true;
+      const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
+      const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
+      const npState = npRow.rows[0]?.value ? JSON.parse(String(npRow.rows[0].value)) : null;
+      if (npState?.id) nativeStopOrderId = String(npState.id);
+      if (Number.isFinite(Number(npState?.price)) && Number(npState.price) > 0) {
+        exchangeStopPrice = Number(npState.price);
+      }
+      const tol = Math.max(tickSize > 0 ? tickSize * 0.55 : 0, alignedStop * 1e-4, 1e-8);
+      if (exchangeStopPrice !== null && Math.abs(exchangeStopPrice - alignedStop) > tol) {
+        nativeSynced = false;
+        nativeWarning = `交易所实际止损价 (${exchangeStopPrice}) 与目标止损价 (${alignedStop}) 不一致，请立即核查`;
+      } else {
+        nativeSynced = true;
+      }
     } catch (err: any) {
       nativeWarning = String(err?.message || err);
       logger.warn(`人工改止损后原生保护同步警告 (${symbol}): ${nativeWarning}`);
@@ -355,10 +371,12 @@ export async function updateCryptoPositionProtection(
       takeProfit: alignedTp,
       pauseAutoManage,
       nativeSynced,
+      nativeStopOrderId,
+      exchangeStopPrice,
       ...(nativeWarning ? { nativeWarning } : {}),
       message: nativeSynced
-        ? `已更新 ${symbol} 保护线（止损 ${alignedStop}${alignedTp ? ` · 止盈 ${alignedTp}` : " · 追踪止盈"}）并完成原生止损同步`
-        : `已更新 ${symbol} 本地保护线（止损 ${alignedStop}），原生止损同步提示：${nativeWarning}`,
+        ? `已更新 ${symbol} 保护线（止损 ${alignedStop}${alignedTp ? ` · 止盈 ${alignedTp}` : " · 追踪止盈"}）并完成交易所原生止损同步${nativeStopOrderId ? ` (#${nativeStopOrderId})` : ""}`
+        : `已更新 ${symbol} 本地保护线（止损 ${alignedStop}），但交易所原生止损同步警告：${nativeWarning}`,
     };
     writeIdempotency(params.idempotencyKey, result);
     return result;

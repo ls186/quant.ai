@@ -11,6 +11,9 @@ import {
   previewCryptoPositionAdd,
   cancelUnifiedManualOrder,
 } from "../../src/services/manualPositionOpsService";
+import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
+import { quantEnvironment } from "../../src/quant/environment";
+import { nativeProtectionPrefix } from "../../src/services/nativeProtectionJournal";
 
 const tempDbFiles: string[] = [];
 async function createInMemoryPositionsDb() {
@@ -21,6 +24,9 @@ async function createInMemoryPositionsDb() {
     CREATE TABLE positions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       position_uid TEXT,
+      exchange TEXT DEFAULT 'binance',
+      exchange_position_key TEXT,
+      entry_order_id TEXT,
       symbol TEXT,
       side TEXT,
       quantity REAL,
@@ -304,7 +310,198 @@ async function runTests() {
     console.log("  ✅ 6. 统一撤单拦截原生止损单并放行普通限价单");
   }
 
-  console.log("🎉 manualPositionOps 全部 6 组单元测试通过！");
+  // 7. 4H 空单高危确认放宽止损（0.04551 -> 0.04667）：必须真实撤销旧原生止损并以新价位重建
+  {
+    const db = await createInMemoryPositionsDb();
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS native_protection_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        environment TEXT NOT NULL,
+        contract TEXT NOT NULL,
+        side TEXT NOT NULL,
+        client_order_id TEXT,
+        order_id TEXT,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const envId = quantEnvironment().id;
+    const nowIso = new Date().toISOString();
+    await db.execute({
+      sql: `INSERT INTO positions (
+        position_uid, symbol, side, quantity, entry_price, current_price, leverage,
+        stop_loss, profit_target, risk_profile, time_horizon, source, opened_strategy, intent_note, status, opened_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)`,
+      args: ["pos-doge-widen", "DOGE", "short", 1525, 0.04358, 0.04525, 1, 0.04551, null, "medium_term", "medium_term", "midterm_4h", "midterm_4h_keltner_trail", JSON.stringify({ midTermTrend4h: { mode: "keltner" } }), nowIso, nowIso],
+    });
+    // 写入既有追踪的交易所旧原生止损单 0.04551
+    await db.execute({
+      sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+      args: [
+        `${nativeProtectionPrefix}DOGE_USDT:short`,
+        JSON.stringify({ id: "algo-old-04551", price: 0.04551, contract: "DOGE_USDT", side: "short", environment: envId, retiredIds: [] }),
+        nowIso,
+      ],
+    });
+
+    const stops = new Map<string, any>([
+      ["algo-old-04551", {
+        id: "algo-old-04551",
+        contract: "DOGE_USDT",
+        active: true,
+        side: "short",
+        triggerPrice: 0.04551,
+        markPrice: true,
+        stopMarket: true,
+        closeAll: true,
+        reduceOnly: true,
+        expiresAt: null,
+        environment: envId,
+      }],
+    ]);
+    const cancelledIds: string[] = [];
+    const placedPrices: number[] = [];
+
+    const fullClient = createMockExchangeClient({
+      getFuturesTicker: async () => ({ markPrice: 0.04525, last: 0.04525 }),
+      getContractInfo: async () => ({
+        tickSize: 0.00001,
+        priceTick: 0.00001,
+        order_price_round: "0.00001",
+        order_size_min: 1,
+        order_size_max: 1000000,
+        order_size_round: 1,
+        marketOrderSizeMin: 1,
+        marketOrderSizeMax: 1000000,
+        marketLotSize: 1,
+        lotSize: 1,
+        quanto_multiplier: "1",
+        quantoMultiplier: 1,
+        minNotional: 5,
+      }),
+      getPositions: async () => ([
+        { contract: "DOGE_USDT", size: -1525, entryPrice: 0.04358, markPrice: 0.04525, leverage: 1, positionSide: "SHORT" },
+      ]),
+      getProtectiveStop: async (_c: string, id: string) => stops.get(id) ?? null,
+      findProtectiveStop: async () => [...stops.values()].find((s) => s.active) ?? null,
+      cancelProtectiveStop: async (_c: string, id: string) => {
+        cancelledIds.push(id);
+        const cur = stops.get(id);
+        if (cur) cur.active = false;
+      },
+      placeProtectiveStop: async (_c: string, side: string, price: number) => {
+        placedPrices.push(price);
+        const newId = `algo-new-${placedPrices.length}`;
+        stops.set(newId, {
+          id: newId,
+          contract: "DOGE_USDT",
+          active: true,
+          side,
+          triggerPrice: price,
+          markPrice: true,
+          stopMarket: true,
+          closeAll: true,
+          reduceOnly: true,
+          expiresAt: null,
+          environment: envId,
+        });
+        return newId;
+      },
+    });
+
+    const widenRes = await updateCryptoPositionProtection(
+      { positionUid: "pos-doge-widen", stopLoss: 0.04667, confirmHighRisk: true },
+      { db, client: fullClient },
+    );
+    assert.equal(widenRes.success, true, (widenRes as any).message);
+    assert.equal((widenRes as any).nativeSynced, true, (widenRes as any).nativeWarning || (widenRes as any).message);
+    assert.deepEqual(cancelledIds, ["algo-old-04551"], "必须先撤销旧的 0.04551 原生止损单");
+    assert.equal(placedPrices.length, 1, "必须重建 1 张新原生止损单");
+    assert.ok(Math.abs(placedPrices[0] - 0.04667) <= 0.00001, `新原生止损价应为 0.04667，实际 ${placedPrices[0]}`);
+    assert.ok(Math.abs(Number((widenRes as any).exchangeStopPrice) - 0.04667) <= 0.00001);
+    console.log("  ✅ 7. 人工高危确认放宽止损已真实撤销旧原生止损并按新价重建");
+  }
+
+  // 8. 交易所原生止损触发清仓后，全量对账必须自动补录 trades 平仓明细与净盈亏（且幂等防重）
+  {
+    const db = await createInMemoryPositionsDb();
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        position_uid TEXT,
+        time_horizon TEXT,
+        risk_profile TEXT,
+        side TEXT NOT NULL,
+        type TEXT NOT NULL,
+        price REAL NOT NULL,
+        quantity REAL NOT NULL,
+        leverage INTEGER NOT NULL,
+        pnl REAL,
+        fee REAL,
+        timestamp TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'filled'
+      )
+    `);
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS position_reconciliation_audits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT,
+        action TEXT,
+        repaired INTEGER,
+        reason TEXT,
+        exchange_position_status TEXT,
+        exchange_position_size REAL,
+        exchange_position_side TEXT,
+        local_before TEXT,
+        local_after TEXT,
+        created_at TEXT
+      )
+    `);
+    const openedIso = new Date(Date.now() - 3600_000).toISOString();
+    await db.execute({
+      sql: `INSERT INTO positions (
+        position_uid, exchange, exchange_position_key, symbol, side, quantity, entry_price, current_price, leverage,
+        stop_loss, risk_profile, time_horizon, source, opened_strategy, intent_note, status, opened_at, updated_at
+      ) VALUES (?, 'binance', 'binance:DOGE:short', 'DOGE', 'short', 1525, 0.04358, 0.04552, 1, 0.04551, 'medium_term', 'medium_term', 'midterm_4h', 'midterm_4h_keltner_trail', '{}', 'OPEN', ?, ?)`,
+      args: ["pos-doge-sl-trigger", openedIso, openedIso],
+    });
+    const recClient = createMockExchangeClient({
+      getPositions: async () => [],
+      getExecutionFills: async () => ([
+        {
+          id: "fill-1",
+          orderId: "107696810586",
+          symbol: "DOGE",
+          side: "buy",
+          positionSide: "short",
+          quantity: 1525,
+          price: 0.04552,
+          fee: 0.034709,
+          realizedPnl: -2.9585,
+          timestamp: Date.now() - 5000,
+        },
+      ]),
+    });
+
+    const results = await reconcileLocalPositionsWithExchange({
+      dbClient: db,
+      exchangeClient: recClient,
+      exchangePositions: [],
+    });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].action, "delete_local_position");
+    const closeTrades = await db.execute("SELECT * FROM trades WHERE symbol='DOGE' AND type='close'");
+    assert.equal(closeTrades.rows.length, 1, "应自动补录 1 笔交易所止损平仓明细");
+    assert.equal(String(closeTrades.rows[0].order_id), "107696810586");
+    assert.equal(Number(closeTrades.rows[0].quantity), 1525);
+    assert.ok(Math.abs(Number(closeTrades.rows[0].price) - 0.04552) < 1e-6);
+    assert.ok(Number(closeTrades.rows[0].pnl) < -2.9, "应准确记录含手续费净亏损");
+    console.log("  ✅ 8. 交易所原生止损触发清仓已自动补录 trades 明细与真实盈亏");
+  }
+
+  console.log("🎉 manualPositionOps 全部 8 组单元测试通过！");
 }
 
 runTests()

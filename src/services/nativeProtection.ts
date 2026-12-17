@@ -28,9 +28,21 @@ let maintenanceTail: Promise<void> = Promise.resolve();
 
 class MissingProtectionReceipt extends Error {}
 
-/** Shared by maintenance and read-only halt recovery; never trust a saved stop price alone. */
-export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
-  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<number> {
+function readManualDashboardStop(rawIntentNote: unknown): number | null {
+  if (!rawIntentNote) return null;
+  try {
+    const parsed = typeof rawIntentNote === "string" ? JSON.parse(rawIntentNote) : rawIntentNote;
+    const mp = parsed && typeof parsed === "object" ? (parsed as any).manualProtection : null;
+    if (mp && mp.source === "dashboard_manual") {
+      const sl = Number(mp.stopLoss);
+      if (Number.isFinite(sl) && sl > 0) return sl;
+    }
+  } catch {}
+  return null;
+}
+
+async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
+  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<{ price: number; exactMatch: boolean; tick: number }> {
   const globalStop = Number(process.env.EXTREME_STOP_LOSS_PERCENT || -30);
   if (!Number.isFinite(globalStop) || globalStop >= 0) throw new Error("极端止损参数无效");
   if (!rows.length && quantEnvironment().exchange === "binance") {
@@ -124,7 +136,14 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
       }
     }
   }
+  let hasManualDashboardStop = false;
   const levels = await Promise.all(rows.map(async row => {
+    // 仪表盘高危确认后的人工止损拥有最高优先级，允许收紧也允许显式放宽，避免被旧周期灾难止损覆盖。
+    const manualStop = readManualDashboardStop(row.intent_note);
+    if (manualStop !== null) {
+      hasManualDashboardStop = true;
+      return manualStop;
+    }
     const cycleRisk = row.provisionalCycleExitRisk ?? await readPositionCycleExitRisk(db, row);
     const roi = Math.max(cycleRisk?.extremeRoiPercent ?? -Infinity,
       getPositionExtremeStopLossPercent(normalizePositionRiskProfile(row.risk_profile), globalStop));
@@ -150,7 +169,19 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
   }));
   if (!levels.length) levels.push(Number(position.entryPrice) * (1 + (side === "long" ? 1 : -1) * globalStop / (100 * Number(position.leverage))));
   const raw = side === "long" ? Math.min(...levels) : Math.max(...levels);
-  return alignContractPrice(raw, await client.getContractInfo(String(position.contract)), side === "long" ? "up" : "down");
+  const info = await client.getContractInfo(String(position.contract));
+  const tick = Number(info?.priceTick ?? info?.tickSize ?? info?.order_price_round ?? 0) || 0;
+  return {
+    price: alignContractPrice(raw, info, side === "long" ? "up" : "down"),
+    exactMatch: hasManualDashboardStop,
+    tick,
+  };
+}
+
+/** Shared by maintenance and read-only halt recovery; never trust a saved stop price alone. */
+export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
+  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<number> {
+  return (await getRequiredNativeStopTarget(db, client, position, side, rows)).price;
 }
 
 /** 每个交易所聚合方向使用全平灾难保护，逻辑仓的更紧退出由本地监控管理。 */
@@ -324,8 +355,16 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       checkedRows = rows.rows;
       await assertNativeProtectionPointers(db, environment, { contract, side });
       if (opening && checkedRows.length) throw new Error("同侧仓位已有本地归属，不能按单笔成交调整全仓止损");
-      const price = opening ? alignContractPrice(opening.stopPrice, await client.getContractInfo(contract), side === "long" ? "up" : "down")
-        : await readWithTransientRetry(() => getRequiredNativeStopPrice(db, client, position, side, rows.rows));
+      const target = opening
+        ? { price: alignContractPrice(opening.stopPrice, await client.getContractInfo(contract), side === "long" ? "up" : "down"), exactMatch: false, tick: 0 }
+        : await readWithTransientRetry(() => getRequiredNativeStopTarget(db, client, position, side, rows.rows));
+      const price = target.price;
+      const matchesTarget = (stop: ProtectiveStopDetails | null, expectedPrice = price) => {
+        if (!protectiveStopMatches(stop, { contract, side, price: expectedPrice })) return false;
+        if (!target.exactMatch) return true;
+        const tol = Math.max(target.tick > 0 ? target.tick * 0.55 : 0, expectedPrice * 1e-5, 1e-8);
+        return typeof stop?.triggerPrice === "number" && Math.abs(stop.triggerPrice - expectedPrice) <= tol;
+      };
       const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
       let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
       if (state.contract !== contract || state.side !== side) throw new Error("原生保护本地归属冲突");
@@ -374,10 +413,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         }
       }
       const current = state.id ? await readWithTransientRetry(() => client.getProtectiveStop!(contract, state.id)) : null;
-      if (protectiveStopMatches(current, { contract, side, price })) { await accept(current!); return; }
+      if (matchesTarget(current)) { await accept(current!); return; }
       const adoptOrAmend = async (existing: ProtectiveStopDetails | null) => {
         if (!existing) return false;
-        if (protectiveStopMatches(existing, { contract, side, price })) { await accept(existing); return true; }
+        if (matchesTarget(existing)) { await accept(existing); return true; }
         const matchesStopShape = existing.active && existing.contract === contract && existing.side === side &&
           existing.closeAll && existing.reduceOnly && existing.markPrice && existing.stopMarket && Boolean(existing.triggerPrice);
         if (!matchesStopShape)
