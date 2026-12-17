@@ -125,6 +125,37 @@ async function main() {
 	const iocAdj = adjudicateUsEquityPlan(iocSnapshot, llmMarketReply);
 	assert.equal(iocAdj.plan.select?.execution, "market");
 
+	// 2b. When enforceOrbGtx is active and LLM supplies a non-passive limitPrice, snap back to orbSuggestedLimit
+	const llmBadLimitReply = JSON.stringify({
+		mode: "enter",
+		select: { symbol: "NVDAUSDT", side: "short", execution: "limit", limitPrice: 120.1, confidence: 0.82, thesis: "ORB short bad limit" },
+		exits: [],
+		rationale: "ORB breakdown",
+		waitFor: "",
+	});
+	const snappedAdj = adjudicateUsEquityPlan(mockSnapshot, llmBadLimitReply);
+	assert.equal(snappedAdj.plan.select?.execution, "limit");
+	assert.equal(snappedAdj.plan.select?.limitPrice, 120.93, "enforceOrbGtx must fall back to orbSuggestedLimit when LLM limitPrice is non-passive");
+
+	// 2c. Adjudicator must reject any snapshot where candidate.side conflicts with quantSignal.side
+	const invertedSnapshot = {
+		...mockSnapshot,
+		candidates: [{ ...mockSnapshot.candidates[0], side: "long" }],
+	};
+	const llmInvertedReply = JSON.stringify({
+		mode: "enter",
+		select: { symbol: "NVDAUSDT", side: "long", execution: "market", confidence: 0.85, thesis: "inverted" },
+		exits: [],
+		rationale: "inverted",
+		waitFor: "",
+	});
+	const invertedAdj = adjudicateUsEquityPlan(invertedSnapshot, llmInvertedReply);
+	assert.equal(invertedAdj.plan.mode, "hold", "Inverted quantSignal side must be rejected");
+	assert.ok(
+		invertedAdj.rejectedReasons.some((r: string) => r.startsWith("quant_signal_side_conflict")),
+		`Expected quant_signal_side_conflict, got ${JSON.stringify(invertedAdj.rejectedReasons)}`,
+	);
+
 	// 3. Verify midterm_4h_trend rejects floor-crash candle far below 1H EMA20 (like GOOGL 23:45)
 	const crash1h = candles1h.slice(0, 64).map((b) => ({ ...b }));
 	const lastNormal = crash1h[crash1h.length - 1];

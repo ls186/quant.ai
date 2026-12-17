@@ -923,7 +923,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				});
 			}
 
-			// Deterministic direction & stops (prefer verified quantSignal when present)
+			// Deterministic direction & stops (prefer verified quantSignal when present;
+			// never allow stale context overallBias to flip a verified quantSignal to the opposite side)
 			let side: TokenizedStockContractSide = quantSignal?.side ?? "long";
 			if (!quantSignal) {
 				if (ema20 !== null && ema50 !== null) {
@@ -931,9 +932,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				} else if (return4h !== null) {
 					side = return4h >= 0 ? "long" : "short";
 				}
+				if (ctx?.overallBias === "short_only") side = "short";
+				if (ctx?.overallBias === "long_only") side = "long";
 			}
-			if (ctx?.overallBias === "short_only") side = "short";
-			if (ctx?.overallBias === "long_only") side = "long";
 
 			const stopDistance = Math.max(atr14 * settings.stopAtrMult, price * 0.008);
 			const rawStop = side === "long" ? price - stopDistance : price + stopDistance;
@@ -1539,6 +1540,11 @@ export function adjudicateUsEquityPlan(
 			!candidate.recheckTriggered
 		) {
 			rejectedReasons.push("quant_ai_requires_quant_signal");
+		} else if (
+			candidate.quantSignal &&
+			candidate.quantSignal.side !== candidate.side
+		) {
+			rejectedReasons.push(`quant_signal_side_conflict:${candidate.quantSignal.side}_vs_${candidate.side}`);
 		} else if (candidate.side !== data.select.side) {
 			rejectedReasons.push(`side_mismatch:${data.select.side}_expected_${candidate.side}`);
 		} else if (data.select.confidence < snapshot.sessionRisk.minConfidence) {
@@ -1551,12 +1557,23 @@ export function adjudicateUsEquityPlan(
 		) {
 			rejectedReasons.push("max_concurrent_positions");
 		} else if (wantsLimit) {
-			const lim = Number(data.select.limitPrice || 0) > 0 ? Number(data.select.limitPrice) : orbSuggestedLimit;
 			const limitStop = candidate.quantSignal?.limitStopLoss ?? candidate.stopLoss;
 			const maxDist =
 				candidate.quantSignal?.strategy === "midterm_4h_trend"
 					? Math.max(snapshot.account.restingMaxDistancePct || 3.0, 4.5)
 					: snapshot.account.restingMaxDistancePct || 3.0;
+			const isPassiveValid = (px: number) =>
+				px > 0 &&
+				(candidate.side === "long"
+					? px < candidate.ask && px > limitStop && ((candidate.bid - px) / candidate.bid) * 100 <= maxDist
+					: px > candidate.bid && px < limitStop && ((px - candidate.ask) / candidate.ask) * 100 <= maxDist);
+			const rawLim = Number(data.select.limitPrice || 0);
+			const lim =
+				rawLim > 0 && (!enforceOrbGtx || isPassiveValid(rawLim))
+					? rawLim
+					: orbSuggestedLimit > 0
+						? orbSuggestedLimit
+						: rawLim;
 			const distPct =
 				candidate.side === "long"
 					? ((candidate.bid - lim) / candidate.bid) * 100
