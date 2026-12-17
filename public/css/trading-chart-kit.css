@@ -23,7 +23,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    max-width: calc(100% - 122px);
+    max-width: calc(100% - 186px);
     padding: 4px 9px;
     border-radius: 4px;
     background: rgba(5, 13, 23, 0.78);
@@ -615,6 +615,59 @@ body[data-readonly-mode] .tck-pill-btn {
     color: #fff;
 }
 
+.tck-tool-btn.is-open-trade {
+    border-color: rgba(14, 203, 129, 0.65);
+    background: rgba(14, 203, 129, 0.16);
+    color: #7ef5c4;
+    padding: 0 8px;
+}
+
+.tck-tool-btn.is-open-trade:hover {
+    border-color: #0ecb81;
+    background: rgba(14, 203, 129, 0.3);
+    color: #ffffff;
+}
+
+.tck-open-plus {
+    font-size: 13px;
+    font-weight: 800;
+    line-height: 1;
+}
+
+body[data-auth-locked] .tck-tool-btn.is-open-trade,
+body[data-readonly-mode] .tck-tool-btn.is-open-trade {
+    display: none !important;
+}
+
+/* 手动开仓红绿盈亏区间层 */
+.tck-plan-zones-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 7;
+}
+
+.tck-plan-zone {
+    position: absolute;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+}
+
+.tck-plan-zone.is-profit {
+    background: linear-gradient(180deg, rgba(14, 203, 129, 0.14), rgba(14, 203, 129, 0.06));
+    border-top: 1px solid rgba(14, 203, 129, 0.32);
+    border-bottom: 1px solid rgba(14, 203, 129, 0.2);
+}
+
+.tck-plan-zone.is-loss {
+    background: linear-gradient(180deg, rgba(246, 70, 93, 0.07), rgba(246, 70, 93, 0.15));
+    border-top: 1px solid rgba(246, 70, 93, 0.22);
+    border-bottom: 1px solid rgba(246, 70, 93, 0.34);
+}
+
 .tck-tool-btn svg[hidden],
 .tck-tool-btn .tck-max-label[hidden] {
     display: none !important;
@@ -711,7 +764,7 @@ body.tck-chart-maximized-open {
         font-size: 10px;
         gap: 5px;
         padding: 3px 6px;
-        max-width: calc(100% - 102px);
+        max-width: calc(100% - 156px);
     }
 
     .tck-toolbar {

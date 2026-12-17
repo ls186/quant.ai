@@ -1,0 +1,157 @@
+/* 统一手动开仓抽屉、图上三线开仓悬浮条与二次确认样式（复用 pos-ops 视觉体系，保证 0px 平行对齐） */
+
+.manual-open-drawer [hidden],
+#manual-open-floating-bar [hidden],
+#manual-open-confirm-modal [hidden] {
+    display: none !important;
+}
+
+.manual-open-drawer .cyber-input,
+#manual-open-floating-bar .cyber-input {
+    margin: 0 !important;
+    box-sizing: border-box;
+}
+
+.mo-side-segmented {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.mo-side-btn {
+    appearance: none;
+    height: 36px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(7, 20, 32, 0.82);
+    color: #9bb8c8;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.mo-side-btn.is-long:hover,
+.mo-side-btn.is-long.is-active {
+    border-color: rgba(14, 203, 129, 0.85);
+    background: rgba(14, 203, 129, 0.22);
+    color: #6df2b8;
+    box-shadow: 0 0 12px rgba(14, 203, 129, 0.2);
+}
+
+.mo-side-btn.is-short:hover,
+.mo-side-btn.is-short.is-active {
+    border-color: rgba(246, 70, 93, 0.85);
+    background: rgba(246, 70, 93, 0.22);
+    color: #ff99a7;
+    box-shadow: 0 0 12px rgba(246, 70, 93, 0.2);
+}
+
+.mo-drawer-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.mo-chart-draw-btn {
+    padding: 4px 9px !important;
+    min-height: 28px !important;
+    height: 28px !important;
+    font-size: 11.5px !important;
+    border-color: rgba(0, 243, 255, 0.55) !important;
+    color: #8af4ff !important;
+    white-space: nowrap;
+}
+
+.mo-existing-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 11px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 196, 77, 0.55);
+    background: rgba(255, 196, 77, 0.12);
+    color: #ffd886;
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.mo-input-unit-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.mo-input-unit-row .cyber-input {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 10px;
+}
+
+.mo-inline-pick-btn {
+    height: 34px;
+    min-height: 34px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 10px;
+    white-space: nowrap;
+}
+
+.mo-submit-btn {
+    width: 100%;
+    min-height: 38px;
+    font-size: 13.5px;
+    font-weight: 700;
+}
+
+.mo-submit-btn.is-long {
+    border-color: rgba(14, 203, 129, 0.85) !important;
+    background: linear-gradient(90deg, rgba(14, 203, 129, 0.28), rgba(0, 243, 255, 0.16)) !important;
+    color: #7ef5c4 !important;
+}
+
+.mo-submit-btn.is-short {
+    border-color: rgba(246, 70, 93, 0.85) !important;
+    background: linear-gradient(90deg, rgba(246, 70, 93, 0.3), rgba(245, 158, 11, 0.14)) !important;
+    color: #ffa3b0 !important;
+}
+
+.mo-fp-seg-entry.is-active {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: rgba(56, 189, 248, 0.72);
+    color: #93dcff;
+}
+
+.mo-confirm-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding: 10px 12px;
+    border-radius: 5px;
+    border: 1px solid rgba(0, 243, 255, 0.22);
+    background: rgba(4, 14, 25, 0.88);
+}
+
+/* PC 宽屏（>= 1280px）Push Split 侧栏推挤停靠，确保左图右轴 100% 完整不被抽屉遮挡 */
+@media (min-width: 1280px) {
+    body.mo-docked-open {
+        padding-right: 430px;
+        box-sizing: border-box;
+    }
+
+    body.mo-docked-open .tck-host.tck-is-maximized {
+        right: 440px !important;
+    }
+}
+
+@media (max-width: 640px) {
+    .mo-confirm-grid {
+        grid-template-columns: 1fr;
+    }
+}

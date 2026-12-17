@@ -240,16 +240,97 @@
         }
     }
 
-    // Intercept global window.fetch lightly ONLY to track backend /api/ sync health & 401 session sync
-    // without altering response semantics for any existing callers or tests.
+    // Intercept global window.fetch lightly to:
+    // 1. Track backend /api/ sync health & 401 session sync
+    // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest\/run|\/backtest\/compare|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const inFlightAutoWrites = new Set();
+    let explicitGuardDepth = 0;
+
+    function inferWriteActionLabel(pathname, method) {
+        const p = String(pathname || '').toLowerCase();
+        if (p.includes('/open-position') || p.endsWith('/open')) return '正在提交开仓并挂载原生保护单...';
+        if (p.includes('/protection')) return '正在同步交易所原生止损与止盈...';
+        if (p.includes('/verify-protection')) return '正在核验交易所原生止损状态...';
+        if (p.includes('/reduce') || p.includes('/close')) return '正在提交平仓/减仓指令...';
+        if (p.includes('/add')) return '正在执行加仓并同步保护单...';
+        if (p.includes('/timeout')) return '正在保存持仓时限与托管策略...';
+        if (p.includes('/cancel') || (method === 'DELETE' && p.includes('order'))) return '正在撤销交易所挂单...';
+        if (p.includes('/resting-orders') && (method === 'POST' || method === 'PATCH')) return '正在提交/修改限价挂单...';
+        if (p.includes('/halt') || p.includes('/recover') || p.includes('/reset')) return '正在执行风控状态更新...';
+        if (p.includes('/apply')) return '正在应用参数配置...';
+        if (p.includes('/config') || p.includes('/settings') || p.includes('/strategy')) return '正在保存系统配置...';
+        return '正在提交保存，请勿重复操作...';
+    }
+
     if (typeof window.fetch === 'function' && !window.fetch.__quantUiWrapped) {
         const nativeFetch = window.fetch.bind(window);
         const wrappedFetch = function quantFetchProxy(input, init) {
             const url = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
             const isApi = url.startsWith('/api/') || url.includes('/api/');
-            const p = nativeFetch(input, init);
+            const method = String((init && init.method) || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
+            const isMutation = isApi && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE');
+
+            let autoGuardKey = '';
+            let autoOverlayShown = false;
+            let slowTimer = null;
+
+            if (isMutation) {
+                const pathname = url.split('?')[0];
+                const headersObj = init?.headers;
+                const noOverlayHeader = headersObj instanceof Headers
+                    ? headersObj.get('X-Quant-No-Overlay')
+                    : (headersObj && (headersObj['X-Quant-No-Overlay'] || headersObj['x-quant-no-overlay']));
+                const skipAuto = Boolean(noOverlayHeader) || WRITE_OVERLAY_SKIP_RE.test(pathname);
+                if (!skipAuto) {
+                    autoGuardKey = `${method}:${pathname}`;
+                    if (inFlightAutoWrites.has(autoGuardKey)) {
+                        const t = (k) => (window.QuantI18n ? window.QuantI18n.t(k) : k);
+                        return Promise.resolve(new Response(JSON.stringify({
+                            success: false,
+                            duplicateBlocked: true,
+                            message: t('当前操作正在提交中，请勿重复点击'),
+                        }), {
+                            status: 429,
+                            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                        }));
+                    }
+                    inFlightAutoWrites.add(autoGuardKey);
+                    if (explicitGuardDepth === 0) {
+                        autoOverlayShown = true;
+                        const label = inferWriteActionLabel(pathname, method);
+                        Overlay.show(label);
+                        slowTimer = setTimeout(() => {
+                            if (autoOverlayShown) {
+                                Overlay.updateMessage(`${label}（响应较慢，请勿重复提交）`);
+                            }
+                        }, 7000);
+                    }
+                }
+            }
+
+            const releaseAutoGuard = () => {
+                if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; }
+                if (autoGuardKey) {
+                    inFlightAutoWrites.delete(autoGuardKey);
+                    autoGuardKey = '';
+                }
+                if (autoOverlayShown) {
+                    autoOverlayShown = false;
+                    Overlay.hide();
+                }
+            };
+
+            let p;
+            try {
+                p = nativeFetch(input, init);
+            } catch (syncErr) {
+                releaseAutoGuard();
+                throw syncErr;
+            }
             if (!isApi) return p;
             return p.then((res) => {
+                releaseAutoGuard();
                 if (res.ok) {
                     SyncHealth.recordSuccess();
                 } else if (res.status >= 500) {
@@ -271,6 +352,7 @@
                 }
                 return res;
             }, (err) => {
+                releaseAutoGuard();
                 if (err?.name !== 'AbortError') SyncHealth.recordError(err?.message || '网络异常');
                 throw err;
             });
@@ -280,7 +362,7 @@
     }
 
     // =========================================
-    // 4. REF-COUNTED GLOBAL OVERLAY
+    // 4. REF-COUNTED GLOBAL OVERLAY & SYSTEM-WIDE ACTION GUARD
     // =========================================
     const Overlay = (() => {
         let count = 0;
@@ -292,7 +374,18 @@
             const ov = document.getElementById('global-overlay');
             const tx = document.getElementById('overlay-text');
             if (tx) QuantI18n.bind(tx, messages[messages.length - 1]);
-            if (ov) ov.style.display = 'flex';
+            if (ov) {
+                ov.style.display = 'flex';
+                ov.setAttribute('aria-busy', 'true');
+            }
+        }
+
+        function updateMessage(text) {
+            if (count <= 0) return;
+            const msg = String(text || '处理中...');
+            if (messages.length > 0) messages[messages.length - 1] = msg;
+            const tx = document.getElementById('overlay-text');
+            if (tx) QuantI18n.bind(tx, msg);
         }
 
         function hide(force = false) {
@@ -306,13 +399,130 @@
             const ov = document.getElementById('global-overlay');
             const tx = document.getElementById('overlay-text');
             if (count <= 0) {
-                if (ov) ov.style.display = 'none';
+                if (ov) {
+                    ov.style.display = 'none';
+                    ov.removeAttribute('aria-busy');
+                }
             } else if (tx && messages.length > 0) {
                 QuantI18n.bind(tx, messages[messages.length - 1]);
             }
         }
 
-        return { show, hide, getCount: () => count };
+        return { show, updateMessage, hide, getCount: () => count };
+    })();
+
+    /**
+     * 全系统写操作统一防重提交与等待遮罩守卫（支持局部遮罩 / 全局遮罩 / 按钮锁定 / 慢响应提示）
+     */
+    const ActionGuard = (() => {
+        const activeKeys = new Set();
+
+        function attachLocalMask(targetEl, label) {
+            if (!targetEl || !(targetEl instanceof HTMLElement)) return null;
+            const pos = window.getComputedStyle(targetEl).position;
+            const prevInlinePos = targetEl.style.position;
+            if (!pos || pos === 'static') {
+                targetEl.style.position = 'relative';
+            }
+            targetEl.setAttribute('aria-busy', 'true');
+            targetEl.classList.add('quant-busy-host');
+
+            const mask = document.createElement('div');
+            mask.className = 'quant-local-busy-mask';
+            mask.setAttribute('role', 'status');
+            mask.setAttribute('aria-live', 'polite');
+            const t = (k) => (window.QuantI18n ? window.QuantI18n.t(k) : k);
+            mask.innerHTML = `
+                <div class="quant-local-busy-card">
+                    <span class="quant-local-busy-spinner" aria-hidden="true"></span>
+                    <div class="quant-local-busy-copy">
+                        <strong class="quant-local-busy-text">${escapeHtml(t(label || '正在处理，请稍候...'))}</strong>
+                        <span class="quant-local-busy-sub" hidden></span>
+                    </div>
+                </div>
+            `;
+            targetEl.appendChild(mask);
+            return {
+                setSlowHint(hint) {
+                    const sub = mask.querySelector('.quant-local-busy-sub');
+                    if (sub) {
+                        sub.textContent = t(hint);
+                        sub.hidden = !hint;
+                    }
+                },
+                destroy() {
+                    mask.remove();
+                    targetEl.removeAttribute('aria-busy');
+                    targetEl.classList.remove('quant-busy-host');
+                    if (prevInlinePos !== undefined && (!pos || pos === 'static')) {
+                        targetEl.style.position = prevInlinePos;
+                    }
+                },
+            };
+        }
+
+        async function run(options, fn) {
+            const opts = typeof options === 'function' ? {} : (options || {});
+            const task = typeof options === 'function' ? options : fn;
+            if (typeof task !== 'function') return { skipped: true };
+
+            const key = String(opts.key || 'default_write_action');
+            if (activeKeys.has(key)) {
+                return { skipped: true, duplicateBlocked: true };
+            }
+            activeKeys.add(key);
+            explicitGuardDepth += 1;
+
+            const scope = opts.scope === 'global' || !opts.targetEl ? 'global' : 'local';
+            const label = String(opts.label || '正在提交，请稍候...');
+            const slowHint = String(opts.slowHint || '交易所/服务响应较慢，请勿重复提交或刷新页面');
+            const btn = opts.button instanceof HTMLElement ? opts.button : null;
+            const prevBtnDisabled = btn ? Boolean(btn.disabled) : false;
+
+            if (btn) {
+                btn.disabled = true;
+                btn.dataset.actionBusy = '1';
+            }
+
+            let localMask = null;
+            if (scope === 'global') {
+                Overlay.show(label);
+            } else {
+                localMask = attachLocalMask(opts.targetEl, label);
+            }
+
+            const slowTimer = setTimeout(() => {
+                if (scope === 'global') {
+                    const t = (k) => (window.QuantI18n ? window.QuantI18n.t(k) : k);
+                    Overlay.updateMessage(`${t(label)} (${t(slowHint)})`);
+                } else if (localMask) {
+                    localMask.setSlowHint(slowHint);
+                }
+            }, Number(opts.slowThresholdMs || 6500));
+
+            try {
+                const value = await task();
+                return { skipped: false, value };
+            } finally {
+                clearTimeout(slowTimer);
+                if (scope === 'global') {
+                    Overlay.hide();
+                } else if (localMask) {
+                    localMask.destroy();
+                }
+                if (btn) {
+                    btn.disabled = prevBtnDisabled;
+                    delete btn.dataset.actionBusy;
+                }
+                explicitGuardDepth = Math.max(0, explicitGuardDepth - 1);
+                activeKeys.delete(key);
+            }
+        }
+
+        return {
+            run,
+            isBusy: (key) => (key ? activeKeys.has(String(key)) : activeKeys.size > 0 || inFlightAutoWrites.size > 0),
+        };
     })();
 
     // =========================================
@@ -1102,6 +1312,7 @@
         apiFetch,
         SyncHealth,
         Overlay,
+        ActionGuard,
         Modal,
         AppNav,
         TableKit,

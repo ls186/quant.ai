@@ -1166,6 +1166,16 @@ class TradingMonitor {
             onManagePosition: (pos) => window.PositionOpsDrawer?.openPosition?.(pos, 'protection'),
             onCancelOrder: (ord) => window.PositionOpsDrawer?.cancelOrder?.(ord),
             onDirectDragProtection: (evt) => window.PositionOpsDrawer?.handleChartDirectDrag?.(evt),
+            onQuickOpen: (ctx) => {
+                const sym = this.tradeChart?.symbol || document.getElementById('trade-chart-symbol')?.value || 'BTC';
+                window.ManualOpenDrawer?.open?.({
+                    symbol: sym,
+                    isEquity: false,
+                    latestPrice: ctx?.latestPrice || 0,
+                    existingPosition: ctx?.position || null,
+                    chartHostKind: 'portfolio',
+                });
+            },
             onSelectTrade: (tr) => {
                 if (!tr) return;
                 this.tradeChart.activeTradeId = tr.id;
@@ -2116,6 +2126,23 @@ class TradingMonitor {
 
     setPositionOpsPickerMagnet(enabled) {
         this._tradeChartKit?.setPricePickerMagnet?.(Boolean(enabled));
+    }
+
+    setManualOpenOrderPlan(plan) {
+        if (!this._tradeChartKit) return;
+        if (!plan || this.normalizeChartSymbol(plan.symbol) !== this.tradeChart.symbol) {
+            this._tradeChartKit.setOrderPlan(null);
+            return;
+        }
+        this._tradeChartKit.setOrderPlan(plan);
+    }
+
+    getLatestChartPrice() {
+        return this._tradeChartKit?.getLatestPrice?.() || 0;
+    }
+
+    getVisibleChartPriceRange() {
+        return this._tradeChartKit?.getVisiblePriceRange?.() || null;
     }
 
     setPositionOpsPreviewLines(spec) {

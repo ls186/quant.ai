@@ -697,6 +697,15 @@
 							});
 						}
 					},
+					onQuickOpen: (ctx) => {
+						window.ManualOpenDrawer?.open?.({
+							symbol: state.selectedSymbol || "NVDAUSDT",
+							isEquity: true,
+							latestPrice: ctx?.latestPrice || 0,
+							existingPosition: ctx?.position ? { ...ctx.position, assetClass: "us_equity" } : null,
+							chartHostKind: "equity",
+						});
+					},
 				}) || null;
 			state.extremaOverlay =
 				window.QuantUI?.KlineExtremaOverlay?.attach({
@@ -2464,6 +2473,23 @@
 		state.chartKit?.setPricePickerMagnet?.(Boolean(enabled));
 	}
 
+	function setManualOpenOrderPlan(plan) {
+		if (!state.chartKit) return;
+		if (!plan || normalizeBaseEquitySym(plan.symbol) !== normalizeBaseEquitySym(state.selectedSymbol)) {
+			state.chartKit.setOrderPlan(null);
+			return;
+		}
+		state.chartKit.setOrderPlan(plan);
+	}
+
+	function getLatestChartPrice() {
+		return state.chartKit?.getLatestPrice?.() || 0;
+	}
+
+	function getVisibleChartPriceRange() {
+		return state.chartKit?.getVisiblePriceRange?.() || null;
+	}
+
 	function setPositionOpsPreviewLines(spec) {
 		if (!state.chartKit) return;
 		if (!spec || normalizeBaseEquitySym(spec.symbol) !== normalizeBaseEquitySym(state.selectedSymbol)) {
@@ -2490,6 +2516,9 @@
 		setPositionOpsPricePicker,
 		setPositionOpsPickerMagnet,
 		setPositionOpsPreviewLines,
+		setManualOpenOrderPlan,
+		getLatestChartPrice,
+		getVisibleChartPriceRange,
 		getState: () => state,
 	};
 })();

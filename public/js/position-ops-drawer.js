@@ -166,6 +166,14 @@
         return { ...base, ...extra };
     }
 
+    async function runGuarded(opts, fn) {
+        if (window.QuantUI?.ActionGuard?.run) {
+            return window.QuantUI.ActionGuard.run(opts, fn);
+        }
+        const value = await fn();
+        return { skipped: false, value };
+    }
+
     async function apiFetch(url, options = {}) {
         const headers = getAuthHeaders({
             'Content-Type': 'application/json',
@@ -1026,56 +1034,74 @@
             confirmHighRisk: Boolean(opts.confirmHighRisk),
         };
 
-        state.busy = true;
-        setFloatingPickError('');
-        renderFloatingPickBar({ syncInput: false });
-        setStatus(t('正在同步交易所原生止损与保护线...'));
-        try {
-            const { ok, status, data } = await apiFetch(url, {
-                method: 'PATCH',
-                headers: { 'Idempotency-Key': genIdempotencyKey('prot') },
-                body: JSON.stringify(payload),
-            });
-            if (status === 409 && data?.requiresHighRiskConfirm) {
-                state.busy = false;
-                setStatus('');
-                renderFloatingPickBar({ syncInput: false });
-                const confirmed = await openHighRiskModal({
-                    title: t('高危操作：放宽止损线'),
-                    message: data.message,
-                    warnings: data.warnings || [],
-                });
-                if (confirmed) return submitProtection({ ...opts, confirmHighRisk: true });
-                return;
-            }
-            if (!ok || !data?.success) {
-                const errMsg = formatApiError(data?.message || data?.error, '更新保护线失败');
-                setStatus(errMsg, 'error');
-                setFloatingPickError(errMsg);
-                showToast(t('保护线更新失败'), errMsg, 'error');
-                return;
-            }
-            const hasWarn = Boolean(data.nativeWarning || data.nativeTpWarning);
-            setStatus(data.message || t('已更新止盈止损线'), hasWarn ? 'error' : 'ok');
-            showToast(t('保护线更新'), data.message || t('已更新止盈止损线'), hasWarn ? 'warning' : 'success');
-            if (data.stopLoss) p.stopLoss = Number(data.stopLoss);
-            if (data.takeProfit !== undefined) p.takeProfit = data.takeProfit ? Number(data.takeProfit) : null;
-            if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
-            if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
-            if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
-            if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
-            p.pauseAutoManage = Boolean(data.pauseAutoManage);
-            if (state.pickTarget) {
-                setPickMode(null);
-            }
-            if (state.open && state.position) {
-                populateProtectionTab();
-                renderDrawerHeaderAndSummary();
-            }
-            await refreshAllViews();
-        } finally {
-            state.busy = false;
+        let highRiskChallenge = null;
+        const guardTarget = opts.fromFloatingBar
+            ? $('pos-ops-floating-pick-bar')
+            : $('pos-ops-drawer');
+        const guardBtn = opts.fromFloatingBar
+            ? $('pos-ops-float-pick-save')
+            : $('pos-ops-save-protection');
+
+        await runGuarded({
+            key: `pos-ops:protection:${p.id}`,
+            scope: guardTarget && !guardTarget.hidden ? 'local' : 'global',
+            targetEl: guardTarget,
+            button: guardBtn,
+            label: '正在同步交易所原生止损与止盈...',
+        }, async () => {
+            state.busy = true;
+            setFloatingPickError('');
             renderFloatingPickBar({ syncInput: false });
+            setStatus(t('正在同步交易所原生止损与保护线...'));
+            try {
+                const { ok, status, data } = await apiFetch(url, {
+                    method: 'PATCH',
+                    headers: { 'Idempotency-Key': genIdempotencyKey('prot') },
+                    body: JSON.stringify(payload),
+                });
+                if (status === 409 && data?.requiresHighRiskConfirm) {
+                    setStatus('');
+                    highRiskChallenge = data;
+                    return;
+                }
+                if (!ok || !data?.success) {
+                    const errMsg = formatApiError(data?.message || data?.error, '更新保护线失败');
+                    setStatus(errMsg, 'error');
+                    setFloatingPickError(errMsg);
+                    showToast(t('保护线更新失败'), errMsg, 'error');
+                    return;
+                }
+                const hasWarn = Boolean(data.nativeWarning || data.nativeTpWarning);
+                setStatus(data.message || t('已更新止盈止损线'), hasWarn ? 'error' : 'ok');
+                showToast(t('保护线更新'), data.message || t('已更新止盈止损线'), hasWarn ? 'warning' : 'success');
+                if (data.stopLoss) p.stopLoss = Number(data.stopLoss);
+                if (data.takeProfit !== undefined) p.takeProfit = data.takeProfit ? Number(data.takeProfit) : null;
+                if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
+                if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
+                if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
+                if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
+                p.pauseAutoManage = Boolean(data.pauseAutoManage);
+                if (state.pickTarget) {
+                    setPickMode(null);
+                }
+                if (state.open && state.position) {
+                    populateProtectionTab();
+                    renderDrawerHeaderAndSummary();
+                }
+                await refreshAllViews();
+            } finally {
+                state.busy = false;
+                renderFloatingPickBar({ syncInput: false });
+            }
+        });
+
+        if (highRiskChallenge) {
+            const confirmed = await openHighRiskModal({
+                title: t('高危操作：放宽止损线'),
+                message: highRiskChallenge.message,
+                warnings: highRiskChallenge.warnings || [],
+            });
+            if (confirmed) return submitProtection({ ...opts, confirmHighRisk: true });
         }
     }
 
@@ -1085,25 +1111,33 @@
         const url = p.isEquity
             ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/verify-protection`
             : `/api/positions/${encodeURIComponent(p.id)}/verify-protection`;
-        state.busy = true;
-        setStatus(t('正在核验交易所原生止损状态...'));
-        try {
-            const { ok, data } = await apiFetch(url, { method: 'POST', body: '{}' });
-            if (!ok || !data?.success) {
-                setStatus(data?.message || data?.error || t('原生止损核验失败'), 'error');
-                return;
+        await runGuarded({
+            key: `pos-ops:verify:${p.id}`,
+            scope: 'local',
+            targetEl: $('pos-ops-drawer'),
+            button: $('pos-ops-verify-protection'),
+            label: '正在核验交易所原生止损状态...',
+        }, async () => {
+            state.busy = true;
+            setStatus(t('正在核验交易所原生止损状态...'));
+            try {
+                const { ok, data } = await apiFetch(url, { method: 'POST', body: '{}' });
+                if (!ok || !data?.success) {
+                    setStatus(data?.message || data?.error || t('原生止损核验失败'), 'error');
+                    return;
+                }
+                if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
+                if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
+                if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
+                if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
+                renderExchangeSyncStatus();
+                setStatus(data.message || t('原生止损在线核验通过'), 'ok');
+                showToast(t('止损核验'), data.message || t('原生止损在线核验通过'), 'success');
+                await refreshAllViews();
+            } finally {
+                state.busy = false;
             }
-            if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
-            if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
-            if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
-            if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
-            renderExchangeSyncStatus();
-            setStatus(data.message || t('原生止损在线核验通过'), 'ok');
-            showToast(t('止损核验'), data.message || t('原生止损在线核验通过'), 'success');
-            await refreshAllViews();
-        } finally {
-            state.busy = false;
-        }
+        });
     }
 
     // ---- Tab 2: 减仓 / 平仓 ----
@@ -1166,41 +1200,48 @@
             return;
         }
 
-        state.busy = true;
-        setStatus(t('正在提交减仓/平仓指令...'));
-        try {
-            let res;
-            if (p.isEquity) {
-                res = await apiFetch('/api/tokenized-stock-contracts/close', {
-                    method: 'POST',
-                    headers: { 'Idempotency-Key': genIdempotencyKey('eq_red') },
-                    body: JSON.stringify({ positionId: p.id, percent: pct }),
-                });
-            } else {
-                res = await apiFetch(`/api/positions/${encodeURIComponent(p.id)}/reduce`, {
-                    method: 'POST',
-                    headers: { 'Idempotency-Key': genIdempotencyKey('red') },
-                    body: JSON.stringify({
-                        percent: pct,
-                        quantity: customQty > 0 ? customQty : undefined,
-                        executionType: state.reduceMode,
-                        limitPrice: state.reduceMode === 'limit' ? limitPrice : undefined,
-                    }),
-                });
+        await runGuarded({
+            key: `pos-ops:reduce:${p.id}`,
+            scope: 'global',
+            button: $('pos-ops-submit-reduce'),
+            label: '正在提交减仓/平仓指令...',
+        }, async () => {
+            state.busy = true;
+            setStatus(t('正在提交减仓/平仓指令...'));
+            try {
+                let res;
+                if (p.isEquity) {
+                    res = await apiFetch('/api/tokenized-stock-contracts/close', {
+                        method: 'POST',
+                        headers: { 'Idempotency-Key': genIdempotencyKey('eq_red') },
+                        body: JSON.stringify({ positionId: p.id, percent: pct }),
+                    });
+                } else {
+                    res = await apiFetch(`/api/positions/${encodeURIComponent(p.id)}/reduce`, {
+                        method: 'POST',
+                        headers: { 'Idempotency-Key': genIdempotencyKey('red') },
+                        body: JSON.stringify({
+                            percent: pct,
+                            quantity: customQty > 0 ? customQty : undefined,
+                            executionType: state.reduceMode,
+                            limitPrice: state.reduceMode === 'limit' ? limitPrice : undefined,
+                        }),
+                    });
+                }
+                if (!res.ok || !res.data?.success) {
+                    setStatus(res.data?.message || res.data?.error || t('减仓执行失败'), 'error');
+                    return;
+                }
+                setStatus(res.data.message || t('已提交减仓/平仓请求'), 'ok');
+                showToast(t('减仓 / 平仓'), res.data.message || t('已提交减仓/平仓请求'), 'success');
+                await refreshAllViews();
+                if (pct >= 100 && state.reduceMode === 'market') {
+                    setTimeout(() => close(), 650);
+                }
+            } finally {
+                state.busy = false;
             }
-            if (!res.ok || !res.data?.success) {
-                setStatus(res.data?.message || res.data?.error || t('减仓执行失败'), 'error');
-                return;
-            }
-            setStatus(res.data.message || t('已提交减仓/平仓请求'), 'ok');
-            showToast(t('减仓 / 平仓'), res.data.message || t('已提交减仓/平仓请求'), 'success');
-            await refreshAllViews();
-            if (pct >= 100 && state.reduceMode === 'market') {
-                setTimeout(() => close(), 650);
-            }
-        } finally {
-            state.busy = false;
-        }
+        });
     }
 
     // ---- Tab 3: 加仓与实时推演 ----
@@ -1293,43 +1334,53 @@
             ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/add`
             : `/api/positions/${encodeURIComponent(p.id)}/add`;
 
-        state.busy = true;
-        setStatus(t('正在执行加仓并同步保护单...'));
-        try {
-            const { ok, status, data } = await apiFetch(url, {
-                method: 'POST',
-                headers: { 'Idempotency-Key': genIdempotencyKey('add') },
-                body: JSON.stringify({
-                    marginUsdt,
-                    executionType: state.addMode,
-                    limitPrice: state.addMode === 'limit' ? limitPrice : undefined,
-                    ttlMinutes: state.addMode === 'limit' ? ttlMinutes : undefined,
-                    confirmHighRisk: Boolean(opts.confirmHighRisk),
-                }),
-            });
-            if (status === 409 && data?.requiresHighRiskConfirm) {
-                state.busy = false;
-                setStatus('');
-                const confirmed = await openHighRiskModal({
-                    title: t('高危操作：加仓风险确认'),
-                    message: data.message,
-                    warnings: data.warnings || [],
+        let highRiskChallenge = null;
+        await runGuarded({
+            key: `pos-ops:add:${p.id}`,
+            scope: 'global',
+            button: $('pos-ops-submit-add'),
+            label: '正在执行加仓并同步保护单...',
+        }, async () => {
+            state.busy = true;
+            setStatus(t('正在执行加仓并同步保护单...'));
+            try {
+                const { ok, status, data } = await apiFetch(url, {
+                    method: 'POST',
+                    headers: { 'Idempotency-Key': genIdempotencyKey('add') },
+                    body: JSON.stringify({
+                        marginUsdt,
+                        executionType: state.addMode,
+                        limitPrice: state.addMode === 'limit' ? limitPrice : undefined,
+                        ttlMinutes: state.addMode === 'limit' ? ttlMinutes : undefined,
+                        confirmHighRisk: Boolean(opts.confirmHighRisk),
+                    }),
                 });
-                if (confirmed) return submitAdd({ ...opts, confirmHighRisk: true });
-                return;
+                if (status === 409 && data?.requiresHighRiskConfirm) {
+                    setStatus('');
+                    highRiskChallenge = data;
+                    return;
+                }
+                if (!ok || !data?.success) {
+                    setStatus(formatApiError(data?.message || data?.error, '加仓执行失败'), 'error');
+                    return;
+                }
+                setStatus(data.message || t('加仓执行成功'), 'ok');
+                showToast(t('仓位加仓'), data.message || t('加仓执行成功'), 'success');
+                if (data.mergedQty) p.quantity = Number(data.mergedQty);
+                if (data.mergedEntry) p.entryPrice = Number(data.mergedEntry);
+                renderDrawerHeaderAndSummary();
+                await refreshAllViews();
+            } finally {
+                state.busy = false;
             }
-            if (!ok || !data?.success) {
-                setStatus(formatApiError(data?.message || data?.error, '加仓执行失败'), 'error');
-                return;
-            }
-            setStatus(data.message || t('加仓执行成功'), 'ok');
-            showToast(t('仓位加仓'), data.message || t('加仓执行成功'), 'success');
-            if (data.mergedQty) p.quantity = Number(data.mergedQty);
-            if (data.mergedEntry) p.entryPrice = Number(data.mergedEntry);
-            renderDrawerHeaderAndSummary();
-            await refreshAllViews();
-        } finally {
-            state.busy = false;
+        });
+        if (highRiskChallenge) {
+            const confirmed = await openHighRiskModal({
+                title: t('高危操作：加仓风险确认'),
+                message: highRiskChallenge.message,
+                warnings: highRiskChallenge.warnings || [],
+            });
+            if (confirmed) return submitAdd({ ...opts, confirmHighRisk: true });
         }
     }
 
@@ -1374,42 +1425,52 @@
             ...(p.isEquity ? { allowOvernight: Boolean($('pos-ops-to-overnight')?.checked) } : {}),
             ...patch,
         };
-        state.busy = true;
-        setStatus(t('正在更新持仓过期时间与托管策略...'));
-        try {
-            const { ok, status, data } = await apiFetch(url, {
-                method: 'PATCH',
-                body: JSON.stringify(payload),
-            });
-            if (status === 409 && data?.requiresHighRiskConfirm) {
-                state.busy = false;
-                setStatus('');
-                const confirmed = await openHighRiskModal({
-                    title: t('高危操作：修改持仓时限/隔夜限制'),
-                    message: data.message,
+        let highRiskChallenge = null;
+        await runGuarded({
+            key: `pos-ops:timeout:${p.id}`,
+            scope: 'local',
+            targetEl: $('pos-ops-drawer'),
+            button: $('pos-ops-to-save-custom'),
+            label: '正在保存持仓时限与托管策略...',
+        }, async () => {
+            state.busy = true;
+            setStatus(t('正在更新持仓过期时间与托管策略...'));
+            try {
+                const { ok, status, data } = await apiFetch(url, {
+                    method: 'PATCH',
+                    body: JSON.stringify(payload),
                 });
-                if (confirmed) return submitTimeout({ ...patch, confirmHighRisk: true });
-                // 取消时回滚复选框视觉
-                $('pos-ops-to-disable').checked = Boolean(p.disableAutoTimeout);
-                if ($('pos-ops-to-overnight')) $('pos-ops-to-overnight').checked = Boolean(p.allowOvernight);
-                return;
+                if (status === 409 && data?.requiresHighRiskConfirm) {
+                    setStatus('');
+                    highRiskChallenge = data;
+                    return;
+                }
+                if (!ok || !data?.success) {
+                    setStatus(formatApiError(data?.message || data?.error, '更新持仓时限失败'), 'error');
+                    return;
+                }
+                p.expiresAtMs = data.expiresAtMs ?? null;
+                p.disableAutoTimeout = Boolean(data.disableAutoTimeout);
+                p.pauseAutoManage = Boolean(data.pauseAutoManage);
+                if (p.isEquity && data.allowOvernight !== undefined) p.allowOvernight = Boolean(data.allowOvernight);
+                $('pos-ops-pause-auto').checked = p.pauseAutoManage;
+                populateTimeoutTab();
+                renderDrawerHeaderAndSummary();
+                setStatus(data.message || t('已更新持仓时限设置'), 'ok');
+                showToast(t('持仓时限'), data.message || t('已更新持仓时限设置'), 'success');
+                await refreshAllViews();
+            } finally {
+                state.busy = false;
             }
-            if (!ok || !data?.success) {
-                setStatus(formatApiError(data?.message || data?.error, '更新持仓时限失败'), 'error');
-                return;
-            }
-            p.expiresAtMs = data.expiresAtMs ?? null;
-            p.disableAutoTimeout = Boolean(data.disableAutoTimeout);
-            p.pauseAutoManage = Boolean(data.pauseAutoManage);
-            if (p.isEquity && data.allowOvernight !== undefined) p.allowOvernight = Boolean(data.allowOvernight);
-            $('pos-ops-pause-auto').checked = p.pauseAutoManage;
-            populateTimeoutTab();
-            renderDrawerHeaderAndSummary();
-            setStatus(data.message || t('已更新持仓时限设置'), 'ok');
-            showToast(t('持仓时限'), data.message || t('已更新持仓时限设置'), 'success');
-            await refreshAllViews();
-        } finally {
-            state.busy = false;
+        });
+        if (highRiskChallenge) {
+            const confirmed = await openHighRiskModal({
+                title: t('高危操作：修改持仓时限/隔夜限制'),
+                message: highRiskChallenge.message,
+            });
+            if (confirmed) return submitTimeout({ ...patch, confirmHighRisk: true });
+            $('pos-ops-to-disable').checked = Boolean(p.disableAutoTimeout);
+            if ($('pos-ops-to-overnight')) $('pos-ops-to-overnight').checked = Boolean(p.allowOvernight);
         }
     }
 
@@ -1439,13 +1500,19 @@
         const url = isEq
             ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}`
             : `/api/open-orders/${encodeURIComponent(id)}?symbol=${encodeURIComponent(sym)}&source=${encodeURIComponent(order.source || '')}`;
-        const { ok, data } = await apiFetch(url, { method: 'DELETE' });
-        if (!ok || !data?.success) {
-            showToast(t('撤单失败'), data?.message || data?.error || t('撤单请求失败'), 'error');
-            return;
-        }
-        showToast(t('撤单成功'), data.message || `${sym} ${t('挂单已撤销')}`, 'success');
-        await refreshAllViews();
+        await runGuarded({
+            key: `pos-ops:cancel:${id}`,
+            scope: 'global',
+            label: '正在撤销交易所挂单...',
+        }, async () => {
+            const { ok, data } = await apiFetch(url, { method: 'DELETE' });
+            if (!ok || !data?.success) {
+                showToast(t('撤单失败'), data?.message || data?.error || t('撤单请求失败'), 'error');
+                return;
+            }
+            showToast(t('撤单成功'), data.message || `${sym} ${t('挂单已撤销')}`, 'success');
+            await refreshAllViews();
+        });
     }
 
     async function cancelAllOrders() {
@@ -1455,13 +1522,20 @@
         }
         const okConfirm = window.confirm(t('确认一键撤销全部普通活动挂单？（交易所原生止损保护单将被自动保留）'));
         if (!okConfirm) return;
-        const { ok, data } = await apiFetch('/api/open-orders?scope=all', { method: 'DELETE' });
-        if (!ok || !data?.success) {
-            showToast(t('批量撤单失败'), data?.message || data?.error || t('批量撤单失败'), 'error');
-            return;
-        }
-        showToast(t('批量撤单完成'), data.message || t('已撤销全部普通挂单'), 'success');
-        await refreshAllViews();
+        await runGuarded({
+            key: 'pos-ops:cancel-all',
+            scope: 'global',
+            button: $('portfolio-cancel-all-orders-btn'),
+            label: '正在批量撤销全部普通挂单...',
+        }, async () => {
+            const { ok, data } = await apiFetch('/api/open-orders?scope=all', { method: 'DELETE' });
+            if (!ok || !data?.success) {
+                showToast(t('批量撤单失败'), data?.message || data?.error || t('批量撤单失败'), 'error');
+                return;
+            }
+            showToast(t('批量撤单完成'), data.message || t('已撤销全部普通挂单'), 'success');
+            await refreshAllViews();
+        });
     }
 
     function openModifyRestingOrder(order) {
@@ -1513,8 +1587,13 @@
         const url = isEq
             ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}/modify`
             : `/api/open-orders/${encodeURIComponent(id)}/modify`;
-        if (btn) btn.disabled = true;
-        try {
+        await runGuarded({
+            key: `pos-ops:modify-order:${id}`,
+            scope: 'local',
+            targetEl: $('resting-order-modify-modal')?.querySelector('.pos-ops-modal-card'),
+            button: btn,
+            label: '正在修改限价挂单...',
+        }, async () => {
             const { ok, data } = await apiFetch(url, {
                 method: 'PATCH',
                 body: JSON.stringify({
@@ -1534,9 +1613,7 @@
             closeModifyRestingOrder();
             showToast(t('挂单已更新'), data.message || t('挂单参数已更新'), 'success');
             await refreshAllViews();
-        } finally {
-            if (btn) btn.disabled = false;
-        }
+        });
     }
 
     // ---- 开关抽屉与 Tab 切换 ----

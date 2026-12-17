@@ -178,17 +178,20 @@ import {
 	cancelTokenizedStockRestingOrder,
 	evaluateTokenizedStockContractRisk,
 	executeTokenizedStockContractClose,
+	executeTokenizedStockManualOpen,
 	executeTokenizedStockPositionAdd,
 	getTokenizedStockContractState,
 	listTokenizedStockRestingOrders,
 	modifyTokenizedStockRestingOrder,
 	placeTokenizedStockRestingOrder,
+	previewTokenizedStockManualOpen,
 	previewTokenizedStockPositionAdd,
 	updateTokenizedStockPositionProtection,
 	updateTokenizedStockPositionTimeout,
 	verifyTokenizedStockPositionProtection,
 	type TokenizedStockContractSide,
 } from "../services/tokenizedStockContractTradingService";
+import { placeLlmRestingLimitOrder } from "../services/restingLimitOrderService";
 import {
 	cancelAllUnifiedManualOrders,
 	cancelUnifiedManualOrder,
@@ -3059,6 +3062,56 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			return c.json({ success: true, ...applied });
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 400);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/open/preview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const side: TokenizedStockContractSide =
+				String(body.side || "long").toLowerCase() === "short" ? "short" : "long";
+			const result = await previewTokenizedStockManualOpen({
+				symbol: String(body.symbol || ""),
+				side,
+				leverage: body.leverage !== undefined ? Number(body.leverage) : undefined,
+				marginUsdt: Number(body.marginUsdt ?? body.amountUsdt ?? 0),
+				executionType: String(body.executionType || "market").toLowerCase() === "limit" ? "limit" : "market",
+				limitPrice: Number(body.limitPrice) > 0 ? Number(body.limitPrice) : undefined,
+				stopLoss: Number(body.stopLoss) > 0 ? Number(body.stopLoss) : undefined,
+				takeProfit: body.takeProfit === null || body.takeProfit === "" ? null : (Number(body.takeProfit) > 0 ? Number(body.takeProfit) : undefined),
+			});
+			return c.json(result, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, allowed: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/open", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const side: TokenizedStockContractSide =
+				String(body.side || "long").toLowerCase() === "short" ? "short" : "long";
+			const result = await executeTokenizedStockManualOpen({
+				symbol: String(body.symbol || ""),
+				side,
+				leverage: body.leverage !== undefined ? Number(body.leverage) : undefined,
+				marginUsdt: Number(body.marginUsdt ?? body.amountUsdt ?? 0),
+				executionType: String(body.executionType || "market").toLowerCase() === "limit" ? "limit" : "market",
+				limitPrice: Number(body.limitPrice) > 0 ? Number(body.limitPrice) : undefined,
+				stopLoss: Number(body.stopLoss ?? 0),
+				takeProfit: body.takeProfit === null || body.takeProfit === "" ? null : (Number(body.takeProfit) > 0 ? Number(body.takeProfit) : undefined),
+				ttlMinutes: Number(body.ttlMinutes) > 0 ? Number(body.ttlMinutes) : undefined,
+				pauseAutoManage: body.pauseAutoManage === true,
+				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
 	});
 
@@ -7707,7 +7760,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			if (!auth.ok)
 				return c.json({ success: false, message: auth.message }, 403);
 			const body = await c.req.json();
-			const { symbol, side, leverage, amountUsdt, force } = body || {};
+			const { symbol, side, leverage, amountUsdt, force, stopLoss, takeProfit, pauseAutoManage } = body || {};
 			const { riskProfile, timeHorizon } = resolveManualOrderProfile(body);
 			const norm = String(symbol || "")
 				.trim()
@@ -7721,6 +7774,20 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				!Number.isFinite(amountUsdt)
 			) {
 				return c.json({ success: false, message: "参数不完整" }, 400);
+			}
+			const parsedSl = Number(stopLoss) > 0 && Number.isFinite(Number(stopLoss)) ? Number(stopLoss) : null;
+			const parsedTp = Number(takeProfit) > 0 && Number.isFinite(Number(takeProfit)) ? Number(takeProfit) : null;
+			if (parsedSl !== null || parsedTp !== null) {
+				const client = createExchangeClient();
+				const markPx = await client.getMarketPrice(`${norm}_USDT`).catch(() => 0);
+				if (markPx > 0) {
+					if (parsedSl !== null && ((side === "long" && parsedSl >= markPx) || (side === "short" && parsedSl <= markPx))) {
+						return c.json({ success: false, message: "止损价方向与开仓方向冲突，请重新调整" }, 400);
+					}
+					if (parsedTp !== null && ((side === "long" && parsedTp <= markPx) || (side === "short" && parsedTp >= markPx))) {
+						return c.json({ success: false, message: "止盈价方向与开仓方向冲突，请重新调整" }, 400);
+					}
+				}
 			}
 			let result: any;
 			const exec = openPositionTool?.execute;
@@ -7747,6 +7814,21 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					400,
 				);
 			}
+			// 若用户在手动开仓界面指定了精准止损/止盈或暂停后台自动管理，成交后立即原子同步至交易所原生保护单
+			let protectionSync: any = null;
+			if (result.positionUid && (parsedSl !== null || parsedTp !== null || pauseAutoManage === true)) {
+				try {
+					protectionSync = await updateCryptoPositionProtection({
+						positionUid: String(result.positionUid),
+						stopLoss: parsedSl ?? undefined,
+						takeProfit: parsedTp,
+						pauseAutoManage: pauseAutoManage === true,
+						confirmHighRisk: true,
+					});
+				} catch (protErr: any) {
+					protectionSync = { success: false, nativeWarning: String(protErr?.message || protErr) };
+				}
+			}
 			// 记录到 agent_decisions
 			try {
 				const client = createExchangeClient();
@@ -7765,10 +7847,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					riskProfile,
 					timeHorizon,
 					price: result.price,
+					stopLoss: parsedSl,
+					takeProfit: parsedTp,
+					pauseAutoManage: pauseAutoManage === true,
 					fundingRate: 0,
 					forced: !!force,
 				};
-				const decisionText = `【手动开仓】${norm} ${side === "long" ? "做多" : "做空"}\n参数: 杠杆${leverage}, 开仓${amountUsdt} USDT\n价格: ${Number(result.price || 0).toFixed(2)}\n校验/执行: ${force ? "用户确认强制提交" : "校验通过"}`;
+				const decisionText = `【手动开仓】${norm} ${side === "long" ? "做多" : "做空"}\n参数: 杠杆${leverage}x, 保证金${amountUsdt} USDT${parsedSl ? `, 止损$${parsedSl}` : ""}${parsedTp ? `, 止盈$${parsedTp}` : ""}\n成交价: ${Number(result.price || 0).toFixed(4)}\n托管: ${pauseAutoManage ? "仅人工管理" : "允许后台自动管理"}`;
 				await dbClient.execute({
 					sql: `INSERT INTO agent_decisions (timestamp, iteration, market_analysis, decision, actions_taken, account_value, positions_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -7784,6 +7869,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 								side,
 								amountUsdt,
 								leverage,
+								stopLoss: parsedSl,
+								takeProfit: parsedTp,
 								riskProfile,
 								timeHorizon,
 								forced: !!force,
@@ -7796,11 +7883,62 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			} catch {}
 			return c.json({
 				success: true,
-				message: result?.message || "已开仓",
+				message: protectionSync?.nativeWarning
+					? `${result?.message || "已开仓"}（原生保护同步提示：${protectionSync.nativeWarning}）`
+					: (result?.message || "已开仓并同步原生保护单"),
 				data: result,
+				protection: protectionSync,
 			});
 		} catch (error: any) {
 			return c.json({ success: false, message: error.message }, 500);
+		}
+	});
+
+	/**
+	 * 加密手动限价开仓 (Post-Only GTX，复用统一限价挂单引擎与成交后原生止损保护)
+	 */
+	app.post("/api/open-position/limit", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const norm = String(body.symbol || "")
+				.trim()
+				.toUpperCase()
+				.replace(/[_-]?USDT$/i, "")
+				.replace(/[^A-Z0-9]/g, "");
+			const side: "long" | "short" = String(body.side || "long").toLowerCase() === "short" ? "short" : "long";
+			const leverage = Math.max(1, Math.floor(Number(body.leverage || 2)));
+			const amountUsdt = Number(body.marginUsdt ?? body.amountUsdt ?? 0);
+			const limitPrice = Number(body.limitPrice || 0);
+			const stopLoss = Number(body.stopLoss || 0);
+			const takeProfit = Number(body.takeProfit) > 0 ? Number(body.takeProfit) : undefined;
+			const ttlMinutes = Math.max(10, Math.min(1440, Math.floor(Number(body.ttlMinutes || 240))));
+			if (!norm || !(amountUsdt > 0) || !(limitPrice > 0) || !(stopLoss > 0)) {
+				return c.json({ success: false, message: "标的、保证金、挂单价与止损价必须为正数" }, 400);
+			}
+			const result = await placeLlmRestingLimitOrder({
+				symbol: norm,
+				side,
+				limitPrice,
+				stopLoss,
+				takeProfit,
+				leverage,
+				amountUsdt,
+				riskProfile: "medium_term",
+				timeHorizon: "medium_term",
+				ttlMinutes,
+				intentNote: body.pauseAutoManage === true
+					? JSON.stringify({ note: "手动限价开仓 (GTX)", manualProtection: { pauseAutoManage: true } })
+					: "手动限价开仓 (GTX)",
+				bypassFeatureGate: true,
+				maxTtlMinutesOverride: 1440,
+				maxDistancePctOverride: 15,
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
 	});
 

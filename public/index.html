@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-pick3">
+<html lang="zh-CN" data-asset-version="20261217-mo1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261217-pick2">
+        <link rel="preload" as="script" href="/js/main.js?v=20261217-mo1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -25,15 +25,16 @@
     <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261217-overview-a2">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
-    <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-dialog1">
+    <link rel="stylesheet" href="/css/ui-polish.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261215-equity11">
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261215-equity12">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261215-quick-copilot3">
-    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pick3">
-    <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261217-pick2">
+    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-mo1">
+    <link rel="stylesheet" href="/css/manual-open-drawer.css?v=20261217-mo1">
+    <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261217-mo1">
 </head>
 <body data-auth-locked>
 
@@ -733,6 +734,7 @@
                                     <h1 id="portfolio-title" tabindex="-1" class="panel-title" data-i18n>持仓 / 交易</h1>
                                 </div>
                                 <div class="portfolio-secondary-tools">
+                                    <button id="portfolio-manual-open-btn" type="button" class="cyber-btn portfolio-manage-btn" data-i18n>+ 手动开仓</button>
                                     <button id="portfolio-open-monitor" type="button" class="cyber-btn" aria-expanded="false" aria-controls="portfolio-monitor" data-i18n>组合监控</button>
                                     <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
                                     <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
@@ -5652,12 +5654,219 @@
         </div>
     </div>
 
+    <!-- MANUAL OPEN FLOATING BAR + DRAWER + CONFIRM MODAL -->
+    <div id="manual-open-floating-bar" class="pos-ops-floating-pick-bar" role="region" aria-label="图上三线开仓精调条" hidden>
+        <div class="pos-ops-fp-top">
+            <div class="pos-ops-fp-head">
+                <span id="mo-fp-symbol" class="pos-ops-fp-symbol mono" translate="no">--</span>
+                <span id="mo-fp-label" class="pos-ops-fp-label"></span>
+                <span id="mo-fp-snap" class="pos-ops-fp-snap" hidden></span>
+            </div>
+            <div class="pos-ops-fp-switches">
+                <div class="pos-ops-fp-target-group" role="group">
+                    <button type="button" class="pos-ops-fp-seg mo-fp-seg-entry" data-mo-fp-target="entry" data-readonly-exempt="1" data-i18n>入场</button>
+                    <button type="button" class="pos-ops-fp-seg is-sl" data-mo-fp-target="sl" data-readonly-exempt="1" data-i18n>止损 SL</button>
+                    <button type="button" class="pos-ops-fp-seg is-tp" data-mo-fp-target="tp" data-readonly-exempt="1" data-i18n>止盈 TP</button>
+                </div>
+                <button type="button" id="mo-fp-magnet-btn" class="pos-ops-fp-magnet is-active" aria-pressed="true" data-readonly-exempt="1" title="自动吸附 K 线高低点（按住 Shift 临时切换）" data-i18n-attrs="title" data-i18n>磁吸</button>
+            </div>
+        </div>
+        <div class="pos-ops-fp-main">
+            <div class="pos-ops-fp-stepper">
+                <button type="button" id="mo-fp-step-down" class="pos-ops-fp-step-btn" data-readonly-exempt="1" aria-label="降低价格" data-i18n-attrs="aria-label">&minus;</button>
+                <input type="number" step="any" id="mo-fp-input" class="cyber-input mono pos-ops-fp-input" aria-label="目标价格" data-i18n-attrs="aria-label">
+                <button type="button" id="mo-fp-step-up" class="pos-ops-fp-step-btn" data-readonly-exempt="1" aria-label="提高价格" data-i18n-attrs="aria-label">+</button>
+            </div>
+            <div class="pos-ops-fp-meta mono">
+                <span id="mo-fp-price" class="pos-ops-floating-pick-price">--</span>
+                <span id="mo-fp-metrics" class="pos-ops-fp-metrics"></span>
+            </div>
+            <div class="pos-ops-fp-actions">
+                <button type="button" id="mo-fp-submit" class="cyber-btn btn-primary portfolio-open-order-mini-btn" data-i18n>下单做多</button>
+                <button type="button" id="mo-fp-back" class="cyber-btn portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>回到开仓单</button>
+                <button type="button" id="mo-fp-cancel" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>取消</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="manual-open-backdrop" class="pos-ops-backdrop" aria-hidden="true"></div>
+    <aside id="manual-open-drawer" class="pos-ops-drawer manual-open-drawer" role="dialog" aria-modal="false" aria-hidden="true" aria-labelledby="mo-d-symbol">
+        <div class="pos-ops-header">
+            <div class="pos-ops-title-block">
+                <div class="pos-ops-symbol-row">
+                    <span id="mo-d-symbol" class="pos-ops-symbol" translate="no">--</span>
+                    <span id="mo-d-asset-badge" class="pos-ops-asset-badge">--</span>
+                </div>
+                <div class="pos-ops-submeta">
+                    <span data-i18n>三线可拖精调 · 成交自动挂原生止损</span>
+                </div>
+            </div>
+            <div class="mo-drawer-header-actions">
+                <button type="button" id="mo-d-chart-draw-btn" class="cyber-btn mo-chart-draw-btn" data-readonly-exempt="1" data-i18n>图上画单</button>
+                <button type="button" id="mo-d-close" class="cyber-btn btn-muted pos-ops-close-btn" data-readonly-exempt="1" aria-label="关闭">&times;</button>
+            </div>
+        </div>
+
+        <div class="pos-ops-summary-strip mono" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>当前行情价</span><span id="mo-d-stat-mark" class="pos-ops-stat-val">--</span></div>
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>计划入场价</span><span id="mo-d-stat-entry" class="pos-ops-stat-val">--</span></div>
+        </div>
+
+        <div class="pos-ops-body custom-scroll">
+            <div id="mo-d-existing-banner" class="mo-existing-banner" hidden>
+                <span data-i18n>该标的已有持仓，避免重复开仓</span>
+                <button type="button" id="mo-d-jump-manage" class="cyber-btn portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>去持仓管理</button>
+            </div>
+            <div id="mo-drawer-status" class="pos-ops-status-msg" role="status" aria-live="polite" hidden></div>
+
+            <div class="mo-side-segmented" role="group">
+                <button type="button" class="mo-side-btn is-long is-active" data-mo-side="long" aria-pressed="true" data-i18n>做多 Long</button>
+                <button type="button" class="mo-side-btn is-short" data-mo-side="short" aria-pressed="false" data-i18n>做空 Short</button>
+            </div>
+
+            <div class="pos-ops-segmented" role="group">
+                <button type="button" class="pos-ops-seg-btn is-active" data-mo-exec="market" aria-pressed="true" data-i18n>市价 / 保护 IOC</button>
+                <button type="button" class="pos-ops-seg-btn" data-mo-exec="limit" aria-pressed="false" data-i18n>限价挂单 (GTX)</button>
+            </div>
+
+            <div id="mo-d-limit-wrap" class="pos-ops-field" hidden>
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-entry-input" data-i18n>GTX 挂单入场价 &amp; 有效分钟</label>
+                    <button type="button" class="pos-ops-chip" data-mo-pick="entry" data-i18n>点图选入场</button>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="any" id="mo-d-entry-input" class="cyber-input mono" placeholder="输入挂单价">
+                    <input type="number" step="10" min="10" max="1440" id="mo-d-ttl" class="cyber-input mono" style="max-width:86px;" value="240" aria-label="有效分钟" data-i18n-attrs="aria-label">
+                </div>
+            </div>
+
+            <div class="pos-ops-field">
+                <div class="pos-ops-segmented" role="group">
+                    <button type="button" class="pos-ops-seg-btn is-active" data-mo-sizing="margin" aria-pressed="true" data-i18n>按保证金 (USDT)</button>
+                    <button type="button" class="pos-ops-seg-btn" data-mo-sizing="risk" aria-pressed="false" data-i18n>以损定仓 (固定风险)</button>
+                </div>
+            </div>
+
+            <div id="mo-d-margin-wrap" class="pos-ops-field">
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-margin-input" data-i18n>开仓保证金 (USDT)</label>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="any" min="1" id="mo-d-margin-input" class="cyber-input mono" value="20">
+                </div>
+                <div class="pos-ops-quick-row">
+                    <button type="button" class="pos-ops-chip" data-mo-margin="10">$10</button>
+                    <button type="button" class="pos-ops-chip" data-mo-margin="20">$20</button>
+                    <button type="button" class="pos-ops-chip" data-mo-margin="50">$50</button>
+                    <button type="button" class="pos-ops-chip" data-mo-margin="100">$100</button>
+                </div>
+            </div>
+
+            <div id="mo-d-risk-wrap" class="pos-ops-field" hidden>
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-risk-input" data-i18n>单笔最大止损风险 (USDT，按止损距离自动反算仓位)</label>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="any" min="0.5" id="mo-d-risk-input" class="cyber-input mono" value="5">
+                </div>
+                <div class="pos-ops-quick-row">
+                    <button type="button" class="pos-ops-chip" data-mo-risk="3">$3</button>
+                    <button type="button" class="pos-ops-chip" data-mo-risk="5">$5</button>
+                    <button type="button" class="pos-ops-chip" data-mo-risk="10">$10</button>
+                    <button type="button" class="pos-ops-chip" data-mo-risk="20">$20</button>
+                </div>
+            </div>
+
+            <div class="pos-ops-field">
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-leverage" data-i18n>杠杆倍数</label>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" class="pos-ops-chip" data-mo-lev="1">1x</button>
+                        <button type="button" class="pos-ops-chip" data-mo-lev="2">2x</button>
+                        <button type="button" class="pos-ops-chip" data-mo-lev="3">3x</button>
+                        <button type="button" class="pos-ops-chip" data-mo-lev="5">5x</button>
+                    </div>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="1" min="1" max="20" id="mo-d-leverage" class="cyber-input mono" value="2">
+                </div>
+            </div>
+
+            <div class="pos-ops-field">
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-sl-input" data-i18n>止损价（必填，自动挂载原生硬止损）</label>
+                    <button type="button" class="pos-ops-chip" data-mo-pick="sl" data-i18n>点图选止损</button>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="any" id="mo-d-sl-input" class="cyber-input mono" placeholder="输入止损价">
+                </div>
+                <div class="pos-ops-quick-row">
+                    <button type="button" class="pos-ops-chip" data-mo-sl-pct="1">1%</button>
+                    <button type="button" class="pos-ops-chip" data-mo-sl-pct="2">2%</button>
+                    <button type="button" class="pos-ops-chip" data-mo-sl-pct="3">3%</button>
+                    <button type="button" class="pos-ops-chip" data-mo-sl-pct="5">5%</button>
+                </div>
+            </div>
+
+            <div class="pos-ops-field">
+                <div class="pos-ops-label-row">
+                    <label for="mo-d-tp-input" data-i18n>止盈价（可选，留空不设硬止盈）</label>
+                    <button type="button" class="pos-ops-chip" data-mo-pick="tp" data-i18n>点图选止盈</button>
+                </div>
+                <div class="mo-input-unit-row">
+                    <input type="number" step="any" id="mo-d-tp-input" class="cyber-input mono" placeholder="输入止盈价（可留空）">
+                </div>
+                <div class="pos-ops-quick-row">
+                    <button type="button" class="pos-ops-chip" data-mo-tp-r="1.5">+1.5R</button>
+                    <button type="button" class="pos-ops-chip" data-mo-tp-r="2">+2R</button>
+                    <button type="button" class="pos-ops-chip" data-mo-tp-r="3">+3R</button>
+                    <button type="button" id="mo-d-clear-tp" class="pos-ops-chip is-danger" data-i18n>清空止盈</button>
+                </div>
+            </div>
+
+            <div class="pos-ops-preview-card mono">
+                <div class="pos-ops-preview-grid">
+                    <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预计开仓数量</span><span id="mo-d-preview-qty" class="pos-ops-preview-v">--</span></div>
+                    <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>所需保证金 / 名义</span><span class="pos-ops-preview-v"><span id="mo-d-preview-margin">--</span> / <span id="mo-d-preview-notional">--</span></span></div>
+                    <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预估强平价</span><span id="mo-d-preview-liq" class="pos-ops-preview-v">--</span></div>
+                    <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>最大止损风险</span><span id="mo-d-preview-risk" class="pos-ops-preview-v">--</span></div>
+                    <div class="pos-ops-preview-item" style="grid-column: span 2;"><span class="pos-ops-preview-k" data-i18n>预计盈亏比 / 目标盈利</span><span id="mo-d-preview-rr" class="pos-ops-preview-v">--</span></div>
+                </div>
+                <div id="mo-d-local-warn" class="pos-ops-warn-box is-danger" hidden></div>
+                <div id="mo-d-server-warnings" hidden></div>
+            </div>
+
+            <label class="pos-ops-check-row">
+                <input type="checkbox" id="mo-d-pause-auto">
+                <span data-i18n>暂停该仓后台自动管理（默认不勾选，允许后台自动追踪保本与保护巡检）</span>
+            </label>
+
+            <div class="pos-ops-footer-actions">
+                <button type="button" id="mo-d-submit-btn" class="cyber-btn mo-submit-btn is-long" data-i18n>确认做多</button>
+            </div>
+        </div>
+    </aside>
+
+    <!-- MANUAL OPEN SECONDARY CONFIRM MODAL -->
+    <div id="manual-open-confirm-modal" class="pos-ops-modal-overlay" role="dialog" aria-modal="true" aria-hidden="true">
+        <div class="pos-ops-modal-card is-info">
+            <div class="pos-ops-modal-title"><span id="mo-confirm-title" data-i18n>确认手动开仓</span></div>
+            <p class="pos-ops-modal-desc" data-i18n>请核对以下开仓参数与风控保护线，确认后将立即提交至交易所：</p>
+            <div id="mo-confirm-grid" class="mo-confirm-grid mono"></div>
+            <ul id="mo-confirm-warns" class="pos-ops-modal-list" hidden></ul>
+            <div class="pos-ops-modal-actions">
+                <button type="button" id="mo-confirm-cancel" class="cyber-btn btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
+                <button type="button" id="mo-confirm-ok" class="cyber-btn btn-primary" data-readonly-exempt="1" data-i18n>确认提交开仓</button>
+            </div>
+        </div>
+    </div>
+
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261217-fix1"></script>
+    <script src="/js/shared/ui-core.js?v=20261217-mo1"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
-    <script src="/js/shared/trading-chart-kit.js?v=20261217-pick3"></script>
+    <script src="/js/shared/trading-chart-kit.js?v=20261217-mo1"></script>
     <script src="/js/operational-review.js?v=20261215-ops2"></script>
     <script src="/js/tabs.js?v=20261215-ops2"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
@@ -5668,8 +5877,8 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261217-pick2"></script>
-    <script src="/js/us-equity-perp.js?v=20261217-pick2"></script>
+    <script src="/js/main.js?v=20261217-mo1"></script>
+    <script src="/js/us-equity-perp.js?v=20261217-mo1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5684,6 +5893,7 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
     <script src="/js/dashboard-overview.js?v=20261217-pos-ops1"></script>
-    <script src="/js/position-ops-drawer.js?v=20261217-pick3"></script>
+    <script src="/js/position-ops-drawer.js?v=20261217-mo1"></script>
+    <script src="/js/manual-open-drawer.js?v=20261217-mo1"></script>
 </body>
 </html>
