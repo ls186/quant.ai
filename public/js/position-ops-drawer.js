@@ -226,16 +226,28 @@
         if (resolver) resolver(Boolean(accepted));
     }
 
-    // ---- K线预览虚线与点图取价联动（加密主图 & 美股图表统一支持） ----
+    // ---- K线预览虚线与点图取价联动（按当前可见图表宿主自动路由：持仓页主图 & 美股页图表均 100% 支持） ----
+    function normalizeBaseSym(raw) {
+        return String(raw || '').trim().toUpperCase().replace(/[_-]?USDT$/i, '');
+    }
+
+    function isElementVisible(el) {
+        return Boolean(el && el.offsetParent !== null && el.clientWidth > 20 && el.clientHeight > 20);
+    }
+
     function getActiveChartHost() {
-        if (state.isEquity && window.UsEquityPerp && typeof window.UsEquityPerp.setPositionOpsPricePicker === 'function') {
+        const eqTabActive = $('tab-tokenized-equities')?.classList.contains('active') === true;
+        const eqCanvas = $('equity-kline-canvas');
+        if (eqTabActive && isElementVisible(eqCanvas) && window.UsEquityPerp && typeof window.UsEquityPerp.setPositionOpsPricePicker === 'function') {
             return {
+                kind: 'equity',
                 setPreviewLines: (spec) => window.UsEquityPerp.setPositionOpsPreviewLines?.(spec),
                 setPricePicker: (cb, hoverCb) => window.UsEquityPerp.setPositionOpsPricePicker?.(cb, hoverCb),
-                chartEl: $('equity-kline-canvas'),
+                chartEl: eqCanvas,
             };
         }
         return {
+            kind: 'portfolio',
             setPreviewLines: (spec) => window.monitor?.setPositionOpsPreviewLines?.(spec),
             setPricePicker: (cb, hoverCb) => window.monitor?.setPositionOpsPricePicker?.(cb, hoverCb),
             chartEl: $('trade-kline-chart'),
@@ -255,12 +267,13 @@
             stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
             takeProfit: Number.isFinite(tp) && tp > 0 ? tp : null,
         };
-        if (state.isEquity) {
+        const host = getActiveChartHost();
+        if (host.kind === 'equity') {
             window.monitor?.setPositionOpsPreviewLines?.(null);
-            window.UsEquityPerp?.setPositionOpsPreviewLines?.(spec);
+            host.setPreviewLines(spec);
         } else {
             window.UsEquityPerp?.setPositionOpsPreviewLines?.(null);
-            window.monitor?.setPositionOpsPreviewLines?.(spec);
+            host.setPreviewLines(spec);
         }
     }
 
@@ -290,10 +303,29 @@
 
         const host = getActiveChartHost();
         // 清理另一侧图表可能残留的取价状态
-        if (state.isEquity) {
+        if (host.kind === 'equity') {
             window.monitor?.setPositionOpsPricePicker?.(null, null);
         } else {
             window.UsEquityPerp?.setPositionOpsPricePicker?.(null, null);
+        }
+
+        // 进入点图取价时自动对齐当前可见图表的标的，防止点到其他币种价格
+        if (target && state.position?.symbol) {
+            const wantBase = normalizeBaseSym(state.position.symbol);
+            if (host.kind === 'portfolio' && window.monitor) {
+                const curBase = normalizeBaseSym(window.monitor.tradeChart?.symbol);
+                if (wantBase && curBase !== wantBase) {
+                    const symInput = $('trade-chart-symbol');
+                    if (symInput) symInput.value = wantBase;
+                    window.monitor.tradeChart.symbol = wantBase;
+                    void window.monitor.loadTradeChart?.();
+                }
+            } else if (host.kind === 'equity' && window.UsEquityPerp) {
+                const curBase = normalizeBaseSym(window.UsEquityPerp.getState?.()?.selectedSymbol);
+                if (wantBase && curBase !== wantBase) {
+                    window.UsEquityPerp.focusSymbol?.(`${wantBase}USDT`);
+                }
+            }
         }
 
         // 进入点图取价时自动收起遮罩与抽屉，露出完整 K 线图（PC/折叠屏/手机均 100% 可点）

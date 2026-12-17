@@ -2431,13 +2431,30 @@
 		if (dashActive) void fetchDashboardSummaryOnly();
 	}, 30000);
 
+	function normalizeBaseEquitySym(raw) {
+		return String(raw || "").trim().toUpperCase().replace(/[_-]?USDT$/i, "");
+	}
+
+	function focusSymbol(symbol) {
+		const base = normalizeBaseEquitySym(symbol);
+		if (!base) return;
+		const full = `${base}USDT`;
+		state.selectedSymbol = full;
+		const sel = el("equity-symbol-select");
+		if (sel && Array.from(sel.options).some((o) => o.value === full)) {
+			sel.value = full;
+		}
+		renderChartLinkedOrders();
+		void loadMarketPanels();
+	}
+
 	function setPositionOpsPricePicker(callback, hoverCallback) {
 		state.chartKit?.setPricePicker(callback, hoverCallback);
 	}
 
 	function setPositionOpsPreviewLines(spec) {
 		if (!state.chartKit) return;
-		if (!spec || String(spec.symbol || "").toUpperCase() !== String(state.selectedSymbol || "").toUpperCase()) {
+		if (!spec || normalizeBaseEquitySym(spec.symbol) !== normalizeBaseEquitySym(state.selectedSymbol)) {
 			state.chartKit.setPreviewLines(null);
 			return;
 		}
@@ -2451,6 +2468,7 @@
 		load,
 		refresh: (opts = {}) => load({ force: true, ...opts }),
 		setTab,
+		focusSymbol,
 		resizeChart,
 		syncBacktestPanel,
 		jumpToBacktest: jumpToUsEquityBacktest,
