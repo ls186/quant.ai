@@ -444,7 +444,23 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       }
       const hardPrice = logicalPosition.stopLoss;
       const hitHardPrice = Number.isFinite(hardPrice) && Number(hardPrice) > 0 && (side === "long" ? currentPrice <= Number(hardPrice) : currentPrice >= Number(hardPrice));
-      if (hitHardPrice || hardPnl <= profileExtremeStopLoss) {
+      // 隐患 1 修复：若用户在仪表盘经高危确认手动放宽了止损价（manualProtection.stopLoss），本地硬止损以人工止损价为准，
+      // 仅保留绝对防穿仓底线（-25%），不再被旧周期的 profileExtremeStopLoss（如 -7%）抢先强平。
+      let hasManualStop = false;
+      let hasManualTakeProfit = false;
+      try {
+        const rawNote = logicalPosition.localRow?.intent_note;
+        const parsedNote = rawNote ? (typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote) : null;
+        const mp = parsedNote?.manualProtection;
+        if (mp && mp.source === "dashboard_manual") {
+          if (Number(mp.stopLoss) > 0) hasManualStop = true;
+          if (Number(mp.takeProfit) > 0) hasManualTakeProfit = true;
+        }
+      } catch {}
+      const effectiveExtremeStopLoss = hasManualStop && Number.isFinite(hardPrice) && Number(hardPrice) > 0
+        ? Math.max(-25, Math.min(profileExtremeStopLoss, calculatePnlPercent(entryPrice, Number(hardPrice), side, leverage) - 0.5))
+        : profileExtremeStopLoss;
+      if (hitHardPrice || hardPnl <= effectiveExtremeStopLoss) {
         const hardStopOptions: StopLossCloseOptions = hitHardPrice ? {
           exitReason: "stop_loss", triggerType: "price", triggerPrice: Number(hardPrice),
           triggerSource: "positions.stop_loss", thresholdDisplayText: String(hardPrice),
@@ -453,7 +469,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           exitReason: "risk_stop", triggerType: "percent", triggerSource: "profile_extreme_roi",
         };
         const hardThreshold = hitHardPrice
-          ? calculatePnlPercent(entryPrice, Number(hardPrice), side, leverage) : profileExtremeStopLoss;
+          ? calculatePnlPercent(entryPrice, Number(hardPrice), side, leverage) : effectiveExtremeStopLoss;
         tradeActionIntents.push(createTradeActionIntent({ cycleId: options.cycleId, symbol, side, positionUid,
           actionKind: "force_close", source: "stop_loss", reasonCode: "hard_stop", percentage: 100, force: true,
           message: hitHardPrice ? "固定止损价格触发" : "极端亏损触发",
@@ -565,12 +581,30 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           const pnlNow = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
           if (pnlNow > 0) {
             try {
-              await dbClient.execute({
-                sql: positionUid
-                  ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
-                  : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
-                args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
-              });
+              let nextNoteStr: string | undefined;
+              try {
+                const parsed = logicalPosition.localRow?.intent_note ? JSON.parse(String(logicalPosition.localRow.intent_note)) : null;
+                if (parsed && typeof parsed === "object" && parsed.manualProtection && typeof parsed.manualProtection === "object") {
+                  parsed.manualProtection.stopLoss = breakevenStopPrice;
+                  parsed.manualProtection.updatedAt = new Date().toISOString();
+                  nextNoteStr = JSON.stringify(parsed);
+                }
+              } catch {}
+              if (nextNoteStr !== undefined) {
+                await dbClient.execute({
+                  sql: positionUid
+                    ? "UPDATE positions SET stop_loss = ?, intent_note = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                    : "UPDATE positions SET stop_loss = ?, intent_note = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
+                  args: [breakevenStopPrice, nextNoteStr, positionUid || logicalPosition.localRow?.id || null],
+                });
+              } else {
+                await dbClient.execute({
+                  sql: positionUid
+                    ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                    : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
+                  args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
+                });
+              }
               logger.warn(`【保本线重锚】${symbol} 加仓后止损价已调整至保本线: ${breakevenStopPrice.toFixed(4)} (入场价: ${dbEntry.toFixed(4)}, 缓冲: ${bufferPct.toFixed(3)}%)`);
               // 更新本地缓存以便本周期使用新止损价
               logicalPosition.stopLoss = breakevenStopPrice;
@@ -622,9 +656,12 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       });
       let cycleTarget = false;
       let midTerm4hTarget = false;
-      if (positionUid && ["medium_term", "long_term"].includes(riskProfile) &&
-          Number.isFinite(tpPrice) && Number(tpPrice) > 0 &&
-          (side === "long" ? currentPrice >= Number(tpPrice) : currentPrice <= Number(tpPrice))) {
+      let manualTarget = false;
+      const hitTpPrice = Number.isFinite(tpPrice) && Number(tpPrice) > 0 &&
+        (side === "long" ? currentPrice >= Number(tpPrice) : currentPrice <= Number(tpPrice));
+      if (positionUid && hitTpPrice && hasManualTakeProfit) {
+        manualTarget = true;
+      } else if (positionUid && ["medium_term", "long_term"].includes(riskProfile) && hitTpPrice) {
         if (isMidTerm4hTrendPosition(logicalPosition.localRow?.intent_note, logicalPosition.localRow?.opened_strategy)) {
           midTerm4hTarget = true;
         } else {
@@ -642,8 +679,8 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           }
         }
       }
-      if ((scalpExit.triggered && scalpExit.reasonCode === "scalp_take_profit_price") || cycleTarget || midTerm4hTarget) {
-        const targetLabel = midTerm4hTarget ? "4H中长线趋势" : cycleTarget ? "中长周期候选" : "短线";
+      if ((scalpExit.triggered && scalpExit.reasonCode === "scalp_take_profit_price") || cycleTarget || midTerm4hTarget || manualTarget) {
+        const targetLabel = manualTarget ? "人工目标" : midTerm4hTarget ? "4H中长线趋势" : cycleTarget ? "中长周期候选" : "短线";
         const cooldownMs = getCooldownMs(effectiveParamsForPosition);
         if (inCooldown(actionKey, cooldownMs, now)) continue;
         const takeProfitPnlPercent = calculatePnlPercent(entryPrice, currentPrice, side, leverage);

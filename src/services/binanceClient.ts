@@ -1292,6 +1292,51 @@ export class BinanceClient {
     await this.signedFetch("/fapi/v1/algoOrder", { algoId: orderId }, "DELETE");
   }
 
+  async placeNativeTakeProfit(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
+    const result = await this.signedFetch("/fapi/v1/algoOrder", {
+      symbol: this.toBinanceSymbol(contract),
+      algoType: "CONDITIONAL",
+      type: "TAKE_PROFIT_MARKET",
+      side: side === "long" ? "SELL" : "BUY",
+      positionSide: side.toUpperCase(),
+      triggerPrice: formatOrderDecimal(triggerPrice),
+      closePosition: "true",
+      workingType: "MARK_PRICE",
+      ...(clientOrderId ? { clientAlgoId: clientOrderId } : {}),
+    }, "POST");
+    if (!result?.algoId) throw new Error("Binance 原生止盈单未返回 algoId");
+    return exchangeIdentifier(result.algoId);
+  }
+
+  async findNativeTakeProfit(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null> {
+    const symbol = this.toBinanceSymbol(contract);
+    const rows = await this.signedFetch("/fapi/v1/openAlgoOrders", { symbol });
+    if (!Array.isArray(rows)) throw new Error("Binance 原生止盈列表格式异常");
+    const matches = rows.filter(
+      (row: any) =>
+        row?.symbol === symbol &&
+        row?.positionSide === side.toUpperCase() &&
+        row?.orderType === "TAKE_PROFIT_MARKET" &&
+        (row?.closePosition === true || row?.closePosition === "true") &&
+        row?.algoStatus === "NEW",
+    );
+    if (!matches.length) return null;
+    const target = matches[0];
+    const tp = Number(target.triggerPrice);
+    if (!Number.isFinite(tp) || tp <= 0) return null;
+    return {
+      id: exchangeIdentifier(target.algoId),
+      contract,
+      side,
+      triggerPrice: tp,
+      active: true,
+    };
+  }
+
+  async cancelNativeTakeProfit(contract: string, orderId: string): Promise<void> {
+    await this.signedFetch("/fapi/v1/algoOrder", { algoId: orderId }, "DELETE");
+  }
+
   async getWhitelistRankingTickers(book: boolean) {
     return this.publicFetch(book ? "/fapi/v1/ticker/bookTicker" : "/fapi/v1/ticker/24hr");
   }

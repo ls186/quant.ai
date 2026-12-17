@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-pos-ops3">
+<html lang="zh-CN" data-asset-version="20261217-pos-ops4">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -5359,6 +5359,13 @@
 
             <!-- Panel 1: 止盈止损 -->
             <div class="pos-ops-panel is-active" data-pos-ops-panel="protection">
+                <div class="pos-ops-preview-card mono" id="pos-ops-exchange-sync-card">
+                    <div class="pos-ops-preview-grid">
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>交易所原生止损</span><span id="pos-ops-ex-sl-val" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>交易所原生止盈</span><span id="pos-ops-ex-tp-val" class="pos-ops-preview-v">--</span></div>
+                    </div>
+                </div>
+
                 <div class="pos-ops-field">
                     <div class="pos-ops-label-row">
                         <label for="pos-ops-sl-input" data-i18n>止损价（必填，同步交易所原生止损）</label>
@@ -5377,7 +5384,7 @@
 
                 <div class="pos-ops-field">
                     <div class="pos-ops-label-row">
-                        <label for="pos-ops-tp-input" data-i18n>止盈价（可选，留空不设硬止盈）</label>
+                        <label for="pos-ops-tp-input" data-i18n>止盈价（可选，同步交易所原生止盈；留空撤单）</label>
                         <button type="button" class="pos-ops-chip" data-pos-pick-price="tp" data-i18n>点图取价</button>
                     </div>
                     <div class="pos-ops-input-row">
@@ -5407,8 +5414,8 @@
                 </label>
 
                 <div class="pos-ops-footer-actions">
-                    <button type="button" id="pos-ops-save-protection" class="cyber-btn" data-pos-write-action="1" data-i18n>保存并同步原生止损</button>
-                    <button type="button" id="pos-ops-verify-protection" class="cyber-btn btn-muted" data-pos-write-action="1" data-i18n>一键核验原生止损</button>
+                    <button type="button" id="pos-ops-save-protection" class="cyber-btn" data-pos-write-action="1" data-i18n>保存并同步止盈止损</button>
+                    <button type="button" id="pos-ops-verify-protection" class="cyber-btn btn-muted" data-pos-write-action="1" data-i18n>核验交易所保护单</button>
                 </div>
             </div>
 
@@ -5615,6 +5622,6 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
     <script src="/js/dashboard-overview.js?v=20261217-pos-ops1"></script>
-    <script src="/js/position-ops-drawer.js?v=20261217-pos-ops3"></script>
+    <script src="/js/position-ops-drawer.js?v=20261217-pos-ops4"></script>
 </body>
 </html>

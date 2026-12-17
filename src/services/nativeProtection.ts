@@ -21,6 +21,7 @@ import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycl
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
 import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
+import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
 
 const prefix = nativeProtectionPrefix;
 const logger = createLogger({ name: "native-protection", level: "info" });
@@ -28,14 +29,21 @@ let maintenanceTail: Promise<void> = Promise.resolve();
 
 class MissingProtectionReceipt extends Error {}
 
-function readManualDashboardStop(rawIntentNote: unknown): number | null {
+function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknown, side?: "long" | "short"): number | null {
   if (!rawIntentNote) return null;
   try {
     const parsed = typeof rawIntentNote === "string" ? JSON.parse(rawIntentNote) : rawIntentNote;
     const mp = parsed && typeof parsed === "object" ? (parsed as any).manualProtection : null;
     if (mp && mp.source === "dashboard_manual") {
       const sl = Number(mp.stopLoss);
-      if (Number.isFinite(sl) && sl > 0) return sl;
+      if (Number.isFinite(sl) && sl > 0) {
+        const rowSl = Number(currentRowStop);
+        // 若后台自动追踪/保本重锚已将 positions.stop_loss 收紧到比人工设置价更紧，取两者中更紧的那个，杜绝回退
+        if (Number.isFinite(rowSl) && rowSl > 0 && side) {
+          return side === "long" ? Math.max(sl, rowSl) : Math.min(sl, rowSl);
+        }
+        return sl;
+      }
     }
   } catch {}
   return null;
@@ -138,8 +146,8 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
   }
   let hasManualDashboardStop = false;
   const levels = await Promise.all(rows.map(async row => {
-    // 仪表盘高危确认后的人工止损拥有最高优先级，允许收紧也允许显式放宽，避免被旧周期灾难止损覆盖。
-    const manualStop = readManualDashboardStop(row.intent_note);
+    // 仪表盘高危确认后的人工止损拥有最高优先级，允许收紧也允许显式放宽，同时不回退已被后台追踪进一步收紧的止损。
+    const manualStop = readManualDashboardStop(row.intent_note, row.stop_loss, side);
     if (manualStop !== null) {
       hasManualDashboardStop = true;
       return manualStop;
@@ -683,5 +691,9 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     }
     throw new AggregateError(failures.map(item => item.error),
       `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
+  }
+  if (!opening) {
+    // 止损核验通过后非阻断同步所有加密在持仓位的交易所原生止盈条件单，失败仅告警绝不触发熔断
+    await syncAllCryptoNativeTakeProfits(db, client).catch(() => {});
   }
 }

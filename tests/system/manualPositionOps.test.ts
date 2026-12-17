@@ -14,6 +14,8 @@ import {
 import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
 import { quantEnvironment } from "../../src/quant/environment";
 import { nativeProtectionPrefix } from "../../src/services/nativeProtectionJournal";
+import { getRequiredNativeStopPrice } from "../../src/services/nativeProtection";
+import { nativeTakeProfitPrefix } from "../../src/services/nativeTakeProfit";
 
 const tempDbFiles: string[] = [];
 async function createInMemoryPositionsDb() {
@@ -501,7 +503,131 @@ async function runTests() {
     console.log("  ✅ 8. 交易所原生止损触发清仓已自动补录 trades 明细与真实盈亏");
   }
 
-  console.log("🎉 manualPositionOps 全部 8 组单元测试通过！");
+  // 9. 交易所原生止盈全闭环：设置挂单 -> 改价先撤旧单再重建新单 -> 清空止盈必须撤销交易所止盈单
+  {
+    const db = await createInMemoryPositionsDb();
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS native_protection_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        environment TEXT NOT NULL,
+        contract TEXT NOT NULL,
+        side TEXT NOT NULL,
+        client_order_id TEXT,
+        order_id TEXT,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const envId = quantEnvironment().id;
+    const nowIso = new Date().toISOString();
+    await db.execute({
+      sql: `INSERT INTO positions (
+        position_uid, symbol, side, quantity, entry_price, current_price, leverage,
+        stop_loss, profit_target, risk_profile, time_horizon, source, opened_strategy, intent_note, status, opened_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)`,
+      args: ["pos-sol-tp-sync", "SOL", "short", 0.5, 58.27, 56.0, 1, 61.51, null, "medium_term", "medium_term", "midterm_4h", "midterm_4h_ema20_gtx", "{}", nowIso, nowIso],
+    });
+    await db.execute({
+      sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
+      args: [
+        `${nativeProtectionPrefix}SOL_USDT:short`,
+        JSON.stringify({ id: "sl-sol-1", price: 61.51, contract: "SOL_USDT", side: "short", environment: envId, retiredIds: [] }),
+        nowIso,
+      ],
+    });
+
+    const slStop: any = {
+      id: "sl-sol-1", contract: "SOL_USDT", active: true, side: "short", triggerPrice: 61.51,
+      markPrice: true, stopMarket: true, closeAll: true, reduceOnly: true, expiresAt: null, environment: envId,
+    };
+    let activeTp: any = null;
+    let tpSeq = 0;
+    const cancelledTpIds: string[] = [];
+    const placedTpPrices: number[] = [];
+
+    const tpClient = createMockExchangeClient({
+      getFuturesTicker: async () => ({ markPrice: 56.0, last: 56.0 }),
+      getPositions: async () => ([
+        { contract: "SOL_USDT", size: -0.5, entryPrice: 58.27, markPrice: 56.0, leverage: 1, positionSide: "SHORT" },
+      ]),
+      getProtectiveStop: async () => slStop,
+      findProtectiveStop: async () => slStop,
+      findNativeTakeProfit: async () => (activeTp && activeTp.active ? activeTp : null),
+      placeNativeTakeProfit: async (contract: string, side: "long" | "short", price: number) => {
+        const id = `tp-sol-${++tpSeq}`;
+        placedTpPrices.push(price);
+        activeTp = { id, contract, side, triggerPrice: price, active: true };
+        return id;
+      },
+      cancelNativeTakeProfit: async (_c: string, id: string) => {
+        cancelledTpIds.push(id);
+        if (activeTp && activeTp.id === id) activeTp.active = false;
+      },
+    });
+
+    // 9a. 首次设止盈 50.0 -> 挂出交易所原生止盈单
+    const r1 = await updateCryptoPositionProtection(
+      { positionUid: "pos-sol-tp-sync", stopLoss: 61.51, takeProfit: 50.0 },
+      { db, client: tpClient },
+    );
+    assert.equal(r1.success, true);
+    assert.equal((r1 as any).nativeTpSynced, true);
+    assert.equal((r1 as any).nativeTpOrderId, "tp-sol-1");
+    assert.equal((r1 as any).exchangeTpPrice, 50.0);
+
+    // 9b. 修改止盈 50.0 -> 48.5 -> 必须先撤 tp-sol-1 再以 48.5 重建 tp-sol-2
+    const r2 = await updateCryptoPositionProtection(
+      { positionUid: "pos-sol-tp-sync", stopLoss: 61.51, takeProfit: 48.5 },
+      { db, client: tpClient },
+    );
+    assert.equal(r2.success, true);
+    assert.equal((r2 as any).nativeTpSynced, true);
+    assert.equal((r2 as any).nativeTpOrderId, "tp-sol-2");
+    assert.equal((r2 as any).exchangeTpPrice, 48.5);
+    assert.deepEqual(cancelledTpIds, ["tp-sol-1"]);
+    assert.deepEqual(placedTpPrices, [50.0, 48.5]);
+
+    // 9c. 清空止盈 -> 必须撤销 tp-sol-2 并清除 system_config
+    const r3 = await updateCryptoPositionProtection(
+      { positionUid: "pos-sol-tp-sync", stopLoss: 61.51, takeProfit: null },
+      { db, client: tpClient },
+    );
+    assert.equal(r3.success, true);
+    assert.equal((r3 as any).nativeTpSynced, true);
+    assert.equal((r3 as any).nativeTpOrderId, null);
+    assert.deepEqual(cancelledTpIds, ["tp-sol-1", "tp-sol-2"]);
+    const tpCfg = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [`${nativeTakeProfitPrefix}SOL_USDT:short`] });
+    assert.equal(tpCfg.rows.length, 0);
+    console.log("  ✅ 9. 原生止盈挂单/改价撤旧重建/清空撤单全闭环验证通过");
+  }
+
+  // 10. 后台追踪收紧 stop_loss 后，不得被旧 manualProtection.stopLoss 回退到更松价位
+  {
+    const db = await createInMemoryPositionsDb();
+    const client = createMockExchangeClient({
+      getContractInfo: async () => ({
+        tickSize: 0.00001, priceTick: 0.00001, order_price_round: "0.00001",
+      }),
+    });
+    const reqPrice = await getRequiredNativeStopPrice(
+      db,
+      client,
+      { contract: "DOGE_USDT", size: -1000, entryPrice: 0.04358, markPrice: 0.041, leverage: 1 },
+      "short",
+      [{
+        entry_price: 0.04358,
+        leverage: 1,
+        risk_profile: "medium_term",
+        opened_strategy: "midterm_4h_keltner_trail",
+        stop_loss: 0.043, // 已被追踪止损收紧至 0.043
+        intent_note: JSON.stringify({ manualProtection: { source: "dashboard_manual", stopLoss: 0.04667 } }),
+      }],
+    );
+    assert.ok(Math.abs(reqPrice - 0.043) <= 0.00002, `应取更紧的 0.043，而非退回 0.04667，实际 ${reqPrice}`);
+    console.log("  ✅ 10. 后台追踪收紧止损与人工止损并存时绝不回退");
+  }
+
+  console.log("🎉 manualPositionOps 全部 10 组单元测试通过！");
 }
 
 runTests()

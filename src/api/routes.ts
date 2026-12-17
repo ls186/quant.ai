@@ -18,6 +18,8 @@ import { createStrategyWorkbench } from '../services/strategyWorkbench';
 import { createOperationalReviewService } from "../services/operationalReviewService";
 import { readDecisionAuditStatus } from "../utils/tradingDecisionCompletion";
 import { getPositionMaxHoldingHours, normalizePositionRiskProfile } from "../utils/positionProfiles";
+import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
+import { nativeTakeProfitPrefix } from "../services/nativeTakeProfit";
 import { buildIdentity, processStartedAt } from "../utils/buildIdentity";
 import { positionExitProgress, pendingExitProgress, parseClosePercentage, closeResponse } from "./positionCloseStatus";
 import { normalizeExchangeOpenOrders, type NormalizedOpenOrder, type OpenOrderIntentMeta } from "../utils/openOrdersFormat";
@@ -6133,6 +6135,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					stopLoss: Number(eq.stop_loss) > 0 ? Number(eq.stop_loss) : item.stopLoss,
 					profitTarget: Number(eq.take_profit) > 0 ? Number(eq.take_profit) : item.profitTarget,
 					nativeStopOrderId: eq.native_stop_order_id ? String(eq.native_stop_order_id) : null,
+					exchangeStopPrice: Number(eqMeta.exchangeStopPrice ?? eq.stop_loss) > 0 ? Number(eqMeta.exchangeStopPrice ?? eq.stop_loss) : null,
+					nativeTpOrderId: eqMeta.nativeTpOrderId ? String(eqMeta.nativeTpOrderId) : null,
+					exchangeTpPrice: Number(eqMeta.exchangeTpPrice) > 0 ? Number(eqMeta.exchangeTpPrice) : null,
 					openedAt: eq.opened_at || item.openedAt,
 					expiresAtMs: eqExpMs,
 					disableAutoTimeout: eqDisableTo,
@@ -6146,6 +6151,28 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				};
 			};
 
+			// 批量读取交易所实测原生止损 & 原生止盈单状态，供抽屉直观展示交易所同步实况
+			const nativeStopByKey = new Map<string, { id: string | null; price: number | null }>();
+			const nativeTpByKey = new Map<string, { id: string | null; price: number | null }>();
+			try {
+				const npRows = await dbClient.execute({
+					sql: "SELECT key, value FROM system_config WHERE key LIKE ? OR key LIKE ?",
+					args: [`${nativeProtectionPrefix}%`, `${nativeTakeProfitPrefix}%`],
+				});
+				for (const r of npRows.rows as any[]) {
+					const k = String(r.key || "");
+					try {
+						const parsed = JSON.parse(String(r.value || "{}"));
+						const rec = {
+							id: parsed?.id ? String(parsed.id) : null,
+							price: Number(parsed?.price) > 0 ? Number(parsed.price) : null,
+						};
+						if (k.startsWith(nativeProtectionPrefix)) nativeStopByKey.set(k.slice(nativeProtectionPrefix.length), rec);
+						else if (k.startsWith(nativeTakeProfitPrefix)) nativeTpByKey.set(k.slice(nativeTakeProfitPrefix.length), rec);
+					} catch {}
+				}
+			} catch {}
+
 			const positions = (logicalPositions.length > 0
 				? logicalPositions.map((pos) => {
 					const row = pos.localRow as any;
@@ -6156,6 +6183,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						? 336
 						: getPositionMaxHoldingHours(normalizePositionRiskProfile(pos.riskProfile || "medium_term"), RISK_PARAMS.MAX_HOLDING_HOURS);
 					const toInfo = resolveManualTimeoutOverride(row?.intent_note, defaultMaxHrs, openedAtMs);
+					const symKey = `${String(pos.symbol || "").toUpperCase().replace(/[_-]?USDT$/i, "")}_USDT:${String(pos.side || "").toLowerCase()}`;
+					const ns = nativeStopByKey.get(symKey);
+					const nt = nativeTpByKey.get(symKey);
 					return {
 						positionUid: pos.positionUid,
 						position_uid: pos.positionUid,
@@ -6176,6 +6206,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						}),
 						profitTarget: pos.profitTarget,
 						stopLoss: pos.stopLoss,
+						nativeStopOrderId: ns?.id ?? null,
+						exchangeStopPrice: ns?.price ?? null,
+						nativeTpOrderId: nt?.id ?? null,
+						exchangeTpPrice: nt?.price ?? null,
 						openedAt: openedAtStr,
 						expiresAtMs: toInfo.effectiveExpiresAtMs,
 						disableAutoTimeout: toInfo.disableAutoTimeout,

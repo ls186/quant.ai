@@ -16,6 +16,7 @@ import { OrderNotSubmittedError } from "./orderSubmissionError";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
+import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { readTokenizedStockExecutionOwnership, TOKENIZED_ORDER_SCHEMA } from "./tokenizedStockOrderOwnership";
 import { claimTokenizedOrder, readTokenizedOrder, reconcileTokenizedOrder, submitTokenizedOrder,
   type TokenizedFill, type TokenizedOrder, type TokenizedOrderContext } from "./tokenizedStockOrderExecution";
@@ -2528,8 +2529,77 @@ async function settleTokenizedStockRestingFill(
 			await tx.commit();
 			return null;
 		}
-		const existingPos = await loadTokenizedPosition(tx, positionId);
-		if (existingPos) {
+		let addTargetPosId: string | null = null;
+		try {
+			const noteObj = order.intentNote ? JSON.parse(String(order.intentNote)) : null;
+			if (noteObj && typeof noteObj.addToPositionId === "string" && noteObj.addToPositionId.trim()) {
+				addTargetPosId = noteObj.addToPositionId.trim();
+			}
+		} catch {}
+		const targetMergePos = addTargetPosId ? await loadTokenizedPosition(tx, addTargetPosId) : null;
+		const existingPos = targetMergePos && targetMergePos.status === "OPEN"
+			? targetMergePos
+			: await loadTokenizedPosition(tx, positionId);
+		const isMergeIntoOther = Boolean(targetMergePos && targetMergePos.status === "OPEN");
+		const effectivePosId = isMergeIntoOther ? targetMergePos!.positionId : positionId;
+		if (existingPos && isMergeIntoOther) {
+			const mult = Math.max(0, safeNumber(existingPos.metadata?.quantoMultiplier, 1)) || 1;
+			const mergedQty = addOrderQuantities([existingPos.quantity, filledSize]);
+			const mergedEntry = mergedQty > 0 ? (existingPos.quantity * existingPos.entryPrice + filledSize * fillPrice) / mergedQty : existingPos.entryPrice;
+			const mergedNotional = mergedQty * mergedEntry * mult;
+			const mergedMargin = mergedNotional / existingPos.leverage;
+			const mergedRisk = existingPos.stopLoss ? Math.abs(mergedEntry - existingPos.stopLoss) * mergedQty * mult : (existingPos.riskUsd ?? null);
+			settledPosition = {
+				...existingPos,
+				quantity: mergedQty,
+				entryPrice: Number(mergedEntry.toFixed(6)),
+				markPrice: fillPrice,
+				marginUsdt: mergedMargin,
+				notionalUsdt: mergedNotional,
+				riskUsd: mergedRisk,
+				updatedAt: nowIso,
+				metadata: {
+					...(existingPos.metadata || {}),
+					manualAdds: [
+						...(Array.isArray(existingPos.metadata?.manualAdds) ? (existingPos.metadata.manualAdds as any[]).slice(-9) : []),
+						{ orderId, qty: filledSize, price: fillPrice, at: nowIso, type: "limit_gtx" },
+					],
+				},
+			};
+			await tx.execute({
+				sql: `UPDATE tokenized_stock_contract_positions
+				      SET quantity=?, entry_price=?, mark_price=?, margin_usdt=?, notional_usdt=?, risk_usd=?, updated_at=?, metadata_json=?
+				      WHERE position_id=?`,
+				args: [
+					settledPosition.quantity,
+					settledPosition.entryPrice,
+					settledPosition.markPrice,
+					settledPosition.marginUsdt,
+					settledPosition.notionalUsdt,
+					settledPosition.riskUsd ?? null,
+					nowIso,
+					encodeJson(settledPosition.metadata),
+					effectivePosId,
+				],
+			});
+			await insertTokenizedTrade(tx, {
+				positionId: effectivePosId,
+				timestamp: nowIso,
+				symbol: order.symbol,
+				contract: order.contract,
+				side: order.side,
+				type: "open",
+				quantity: filledSize,
+				price: fillPrice,
+				marginUsdt,
+				notionalUsdt,
+				leverage: order.leverage,
+				source: "dashboard_manual_limit_add",
+				orderId,
+				idempotencyKey: `resting-add-trade-${order.id}`,
+				metadata: positionMeta,
+			});
+		} else if (existingPos) {
 			settledPosition = {
 				...existingPos,
 				quantity: filledSize,
@@ -2630,6 +2700,26 @@ async function settleTokenizedStockRestingFill(
 			const nativeStopId = await attachVerifiedNativeStop(client, settledPosition, info);
 			if (nativeStopId) {
 				settledPosition.nativeStopOrderId = nativeStopId;
+			}
+			if (settledPosition.takeProfit && settledPosition.takeProfit > 0) {
+				const tpSync = await syncNativeTakeProfitForContract(dbClient, client as any, {
+					contract: settledPosition.contract,
+					side: settledPosition.side,
+					takeProfitPrice: settledPosition.takeProfit,
+					contractInfo: info,
+					persistToSystemConfig: false,
+				});
+				if (tpSync.synced && tpSync.orderId) {
+					settledPosition.metadata = {
+						...(settledPosition.metadata || {}),
+						nativeTpOrderId: tpSync.orderId,
+						exchangeTpPrice: tpSync.triggerPrice,
+					};
+					await dbClient.execute({
+						sql: "UPDATE tokenized_stock_contract_positions SET metadata_json=?, updated_at=? WHERE position_id=?",
+						args: [encodeJson(settledPosition.metadata), new Date().toISOString(), settledPosition.positionId],
+					}).catch(() => {});
+				}
 			}
 		} catch (stopErr) {
 			// Emergency flatten if native protective stop cannot be attached on a newly filled live position
@@ -3473,6 +3563,10 @@ export async function updateTokenizedStockPositionProtection(
 		position.metadata = nextMeta;
 
 		let nativeStopOrderId: string | null = prevOrderId ?? null;
+		let nativeTpOrderId: string | null = position.metadata?.nativeTpOrderId ? String(position.metadata.nativeTpOrderId) : null;
+		let exchangeTpPrice: number | null = Number(position.metadata?.exchangeTpPrice) > 0 ? Number(position.metadata.exchangeTpPrice) : null;
+		let nativeTpSynced = executionMode === "dry_run";
+		let nativeTpWarning: string | undefined;
 		if (executionMode !== "dry_run" && typeof client.placeProtectiveStop === "function") {
 			// 币安同向 closePosition=true 只允许 1 张止损单，attachVerifiedNativeStop 内置 -4130 原子替换兜底
 			const newId = await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
@@ -3480,7 +3574,21 @@ export async function updateTokenizedStockPositionProtection(
 			if (prevOrderId && newId && prevOrderId !== newId && typeof client.cancelProtectiveStop === "function") {
 				await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
 			}
+			const tpSync = await syncNativeTakeProfitForContract(dbClient, client as any, {
+				contract: position.contract,
+				side: position.side,
+				takeProfitPrice: alignedTp,
+				contractInfo: info,
+				persistToSystemConfig: false,
+			});
+			nativeTpSynced = tpSync.synced;
+			nativeTpOrderId = tpSync.orderId;
+			exchangeTpPrice = tpSync.triggerPrice;
+			nativeTpWarning = tpSync.warning;
 		}
+		nextMeta.nativeTpOrderId = nativeTpOrderId;
+		nextMeta.exchangeTpPrice = exchangeTpPrice;
+		nextMeta.exchangeStopPrice = alignedStop;
 
 		await dbClient.execute({
 			sql: `UPDATE tokenized_stock_contract_positions
@@ -3496,8 +3604,13 @@ export async function updateTokenizedStockPositionProtection(
 			stopLoss: alignedStop,
 			takeProfit: alignedTp,
 			nativeStopOrderId,
+			exchangeStopPrice: alignedStop,
+			nativeTpSynced,
+			nativeTpOrderId,
+			exchangeTpPrice,
+			...(nativeTpWarning ? { nativeTpWarning } : {}),
 			pauseAutoManage,
-			message: `已更新美股 ${position.symbol} 保护线（止损 $${alignedStop}${alignedTp ? ` · 止盈 $${alignedTp}` : ""}）`,
+			message: `已更新美股 ${position.symbol} 保护线（止损 $${alignedStop}${nativeStopOrderId ? ` #${nativeStopOrderId}` : ""}${alignedTp ? ` · 止盈 $${alignedTp}${nativeTpOrderId ? ` #${nativeTpOrderId}` : ""}` : " · 已清空止盈"}）`,
 		};
 	} finally {
 		release();
@@ -3672,7 +3785,7 @@ export async function executeTokenizedStockPositionAdd(
 				ttlMinutes: Math.max(10, Math.min(24 * 60, Math.round(Number(params.ttlMinutes) || 60))),
 				strategy: String(position.metadata?.strategy || "manual_add_gtx"),
 				source: "dashboard_manual_limit_add",
-				intentNote: "美股手动限价加仓 GTX",
+				intentNote: JSON.stringify({ addToPositionId: position.positionId, summary: "美股手动限价加仓 GTX" }),
 				allowExistingPositionAdd: true,
 				bypassRestingEnabledGate: true,
 			},
@@ -3916,14 +4029,36 @@ export async function verifyTokenizedStockPositionProtection(
 	const markPrice = safeNumber(tk?.markPrice ?? tk?.last, position.markPrice || position.entryPrice);
 	const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
 	const orderId = await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+	const tpSync = await syncNativeTakeProfitForContract(dbClient, client as any, {
+		contract: position.contract,
+		side: position.side,
+		takeProfitPrice: toOptionalPositive(position.takeProfit) ?? null,
+		contractInfo: info,
+		persistToSystemConfig: false,
+	});
+	const nextMeta = {
+		...(position.metadata || {}),
+		exchangeStopPrice: position.stopLoss ?? null,
+		nativeTpOrderId: tpSync.orderId,
+		exchangeTpPrice: tpSync.triggerPrice,
+	};
+	await dbClient.execute({
+		sql: "UPDATE tokenized_stock_contract_positions SET native_stop_order_id=?, metadata_json=?, updated_at=? WHERE position_id=?",
+		args: [orderId, encodeJson(nextMeta), new Date().toISOString(), positionId],
+	}).catch(() => {});
 	return {
 		success: true,
 		positionId,
 		symbol: position.symbol,
 		stopLoss: position.stopLoss ?? null,
+		takeProfit: position.takeProfit ?? null,
 		nativeStopOrderId: orderId,
+		exchangeStopPrice: position.stopLoss ?? null,
+		nativeTpSynced: tpSync.synced,
+		nativeTpOrderId: tpSync.orderId,
+		exchangeTpPrice: tpSync.triggerPrice,
 		checkedAt: new Date().toISOString(),
-		message: `已完成美股 ${position.symbol} 币安原生止损核验 (${orderId || "--"})`,
+		message: `已完成美股 ${position.symbol} 币安原生止损 (${orderId || "--"}) 与原生止盈 (${tpSync.orderId || "未设"}) 核验`,
 	};
 }
 

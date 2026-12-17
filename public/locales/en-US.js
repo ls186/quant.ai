@@ -1738,4 +1738,10 @@ window.QuantEnglish = Object.freeze({
     '输入追加保证金 USDT': 'Enter additional margin (USDT)',
     '输入限价': 'Enter limit price',
     '有效时长(分钟)': 'TTL (minutes)',
+    '交易所原生止损': 'Exchange Native SL',
+    '交易所原生止盈': 'Exchange Native TP',
+    '止盈价（可选，同步交易所原生止盈；留空撤单）': 'Take Profit (optional, syncs exchange TP; blank cancels)',
+    '保存并同步止盈止损': 'Save & Sync SL / TP',
+    '核验交易所保护单': 'Verify Exchange Orders',
+    '未设止盈': 'No TP set',
 });

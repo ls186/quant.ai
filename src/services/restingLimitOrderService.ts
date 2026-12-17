@@ -16,6 +16,7 @@ import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
 import { ensureNativeProtection } from "./nativeProtection";
+import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { RISK_PARAMS } from "../config/riskParams";
@@ -886,7 +887,26 @@ async function settleRestingOrderFill(
   }
 
   const exchange = getExchangeType();
-  const positionUid = `${order.symbol}-${order.side}-${order.risk_profile}-${orderId}`;
+  // 隐患 4 修复：若限价挂单来自仪表盘手动加仓（intent_note 含 addToPositionUid），成交后直接合并进目标在持仓位，不再新建重复持仓行
+  let addTargetUid: string | null = null;
+  try {
+    const noteObj = order.intent_note ? JSON.parse(String(order.intent_note)) : null;
+    if (noteObj && typeof noteObj.addToPositionUid === "string" && noteObj.addToPositionUid.trim()) {
+      addTargetUid = noteObj.addToPositionUid.trim();
+    }
+  } catch {}
+  let positionUid = `${order.symbol}-${order.side}-${order.risk_profile}-${orderId}`;
+  let isMergeAddToExisting = false;
+  if (addTargetUid) {
+    const targetOpen = await db.execute({
+      sql: "SELECT position_uid FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL)) > 0 LIMIT 1",
+      args: [addTargetUid],
+    });
+    if (targetOpen.rows.length > 0) {
+      positionUid = addTargetUid;
+      isMergeAddToExisting = true;
+    }
+  }
   const exchangePosKey = buildExchangePositionKey({
     exchange,
     symbol: order.symbol,
@@ -917,9 +937,11 @@ async function settleRestingOrderFill(
     const posSource = order.owner === "portfolio" ? "llm" : isMidTerm4hOrder ? "midterm_4h_trend" : order.owner || "unknown";
     const posStrategy = order.owner === "portfolio" ? "portfolio" : isMidTerm4hOrder ? "midterm_4h_ema20_gtx" : "llm_resting_limit";
     if (delta > 0 && existingPos.rows.length) {
-      if (!previous) throw new Error("unmatched_resting_position");
+      if (!previous && !isMergeAddToExisting) throw new Error("unmatched_resting_position");
       const held = Number(existingPos.rows[0].quantity);
-      const additionalCost = filledSize * fillPrice - prior * Number(previous.price);
+      const additionalCost = previous
+        ? filledSize * fillPrice - prior * Number(previous.price)
+        : delta * fillPrice;
       if (!(additionalCost > 0 && held >= 0)) throw new Error("invalid_resting_cost");
       const average = (held * Number(existingPos.rows[0].entry_price) + additionalCost) / (held + delta);
       await tx.execute({sql:"UPDATE positions SET quantity=?,entry_price=?,risk_usd=? WHERE position_uid=?",
@@ -989,6 +1011,14 @@ async function settleRestingOrderFill(
 
   // Immediately install native STOP_MARKET protection for the newly filled position.
   await ensureNativeProtection(db, client);
+  // 若该挂单带目标止盈价（非合并加仓覆盖原止盈），同步挂出交易所原生止盈条件单
+  if (!isMergeAddToExisting && Number(order.take_profit) > 0) {
+    await syncNativeTakeProfitForContract(db, client, {
+      contract: order.contract,
+      side: order.side,
+      takeProfitPrice: Number(order.take_profit),
+    }).catch(() => {});
+  }
 }
 
 async function cancelAndFinalizeRestingOrder(

@@ -79,6 +79,9 @@ export interface IExchangeClient {
   isProtectiveStopOpen?(contract: string, orderId: string): Promise<boolean>;
   getProtectiveStop?(contract: string, orderId: string): Promise<ProtectiveStopDetails | null>;
   cancelProtectiveStop?(contract: string, orderId: string): Promise<void>;
+  placeNativeTakeProfit?(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string>;
+  findNativeTakeProfit?(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null>;
+  cancelNativeTakeProfit?(contract: string, orderId: string): Promise<void>;
   /**
    * 获取合约ticker价格
    */

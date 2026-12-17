@@ -849,7 +849,7 @@ export async function runMidTerm4hReversalExitCheck(
   await initMidTermTrendStorage(db);
 
   const posRes = await db.execute(
-    `SELECT position_uid, symbol, side, quantity, entry_price, leverage, risk_profile, opened_at
+    `SELECT position_uid, symbol, side, quantity, entry_price, leverage, risk_profile, opened_at, intent_note
      FROM positions
      WHERE opened_strategy='midterm_4h_ema20_gtx' AND ABS(CAST(quantity AS REAL)) > 0`,
   );
@@ -880,6 +880,10 @@ export async function runMidTerm4hReversalExitCheck(
     const side = String(row.side || "").toLowerCase() === "short" ? "short" : "long";
     const positionUid = row.position_uid ? String(row.position_uid) : undefined;
     if (!symbol) continue;
+    // 隐患 5 修复：勾选「暂停该仓后台自动管理」时跳过 4H 共振反转自动离场
+    if (resolveManualTimeoutOverride(row.intent_note, 168, row.opened_at ? Date.parse(String(row.opened_at)) : 0).pauseAutoManage) {
+      continue;
+    }
 
     const revEventId = `mt4h_rev:${envId}:${symbol}:${barClose}`;
     const already = await db.execute({
@@ -1169,8 +1173,19 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
           }
         } catch {}
 
+        const syncedManualProt =
+          parsedNote?.manualProtection && typeof parsedNote.manualProtection === "object"
+            ? {
+                manualProtection: {
+                  ...parsedNote.manualProtection,
+                  stopLoss: alignedStop,
+                  updatedAt: new Date().toISOString(),
+                },
+              }
+            : {};
         const updatedNote = JSON.stringify({
           ...parsedNote,
+          ...syncedManualProt,
           midTermTrend4h: {
             ...meta,
             strategy: MIDTERM_4H_KELTNER_STRATEGY,

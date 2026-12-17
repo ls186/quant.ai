@@ -350,6 +350,13 @@
             allowOvernight: Boolean(raw.allowOvernight ?? manualTo.allowOvernight),
             strategy: String(raw.openedStrategy || raw.metadata?.strategy || raw.source || '--'),
             nativeStopOrderId: raw.nativeStopOrderId || null,
+            exchangeStopPrice: Number(raw.exchangeStopPrice ?? raw.metadata?.exchangeStopPrice ?? 0) > 0
+                ? Number(raw.exchangeStopPrice ?? raw.metadata?.exchangeStopPrice)
+                : null,
+            nativeTpOrderId: raw.nativeTpOrderId || raw.metadata?.nativeTpOrderId || null,
+            exchangeTpPrice: Number(raw.exchangeTpPrice ?? raw.metadata?.exchangeTpPrice ?? 0) > 0
+                ? Number(raw.exchangeTpPrice ?? raw.metadata?.exchangeTpPrice)
+                : null,
         };
     }
 
@@ -384,6 +391,39 @@
         }
     }
 
+    function renderExchangeSyncStatus() {
+        const p = state.position;
+        if (!p) return;
+        const slEl = $('pos-ops-ex-sl-val');
+        const tpEl = $('pos-ops-ex-tp-val');
+        if (slEl) {
+            if (p.nativeStopOrderId && p.exchangeStopPrice) {
+                const mismatch = p.stopLoss && Math.abs(p.exchangeStopPrice - p.stopLoss) / Math.max(p.stopLoss, 1e-8) > 0.001;
+                slEl.textContent = `$${fmtPrice(p.exchangeStopPrice)} (#${String(p.nativeStopOrderId).slice(-6)})`;
+                slEl.style.color = mismatch ? 'var(--neon-red)' : 'var(--neon-green)';
+            } else if (p.nativeStopOrderId) {
+                slEl.textContent = `#${String(p.nativeStopOrderId).slice(-6)}`;
+                slEl.style.color = 'var(--neon-green)';
+            } else {
+                slEl.textContent = t('待核验');
+                slEl.style.color = '#ffd68a';
+            }
+        }
+        if (tpEl) {
+            if (p.nativeTpOrderId && p.exchangeTpPrice) {
+                const mismatch = p.takeProfit && Math.abs(p.exchangeTpPrice - p.takeProfit) / Math.max(p.takeProfit, 1e-8) > 0.001;
+                tpEl.textContent = `$${fmtPrice(p.exchangeTpPrice)} (#${String(p.nativeTpOrderId).slice(-6)})`;
+                tpEl.style.color = mismatch ? '#ffd68a' : 'var(--neon-green)';
+            } else if (p.takeProfit) {
+                tpEl.textContent = t('待同步');
+                tpEl.style.color = '#ffd68a';
+            } else {
+                tpEl.textContent = t('未设止盈');
+                tpEl.style.color = '#8ab2c4';
+            }
+        }
+    }
+
     // ---- Tab 1: 止盈止损 ----
     function populateProtectionTab() {
         const p = state.position;
@@ -396,6 +436,7 @@
         document.querySelectorAll('[data-pos-pick-price]').forEach((btn) => {
             btn.hidden = p.isEquity;
         });
+        renderExchangeSyncStatus();
         updateProtectionMetrics();
     }
 
@@ -488,10 +529,15 @@
                 setStatus(data?.message || data?.error || t('更新保护线失败'), 'error');
                 return;
             }
-            setStatus(data.message || t('已更新止盈止损线'), 'ok');
-            showToast(t('保护线更新'), data.message || t('已更新止盈止损线'), 'success');
+            const hasWarn = Boolean(data.nativeWarning || data.nativeTpWarning);
+            setStatus(data.message || t('已更新止盈止损线'), hasWarn ? 'error' : 'ok');
+            showToast(t('保护线更新'), data.message || t('已更新止盈止损线'), hasWarn ? 'warning' : 'success');
             if (data.stopLoss) p.stopLoss = Number(data.stopLoss);
             if (data.takeProfit !== undefined) p.takeProfit = data.takeProfit ? Number(data.takeProfit) : null;
+            if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
+            if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
+            if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
+            if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
             p.pauseAutoManage = Boolean(data.pauseAutoManage);
             populateProtectionTab();
             renderDrawerHeaderAndSummary();
@@ -515,6 +561,11 @@
                 setStatus(data?.message || data?.error || t('原生止损核验失败'), 'error');
                 return;
             }
+            if (data.nativeStopOrderId !== undefined) p.nativeStopOrderId = data.nativeStopOrderId;
+            if (data.exchangeStopPrice !== undefined) p.exchangeStopPrice = data.exchangeStopPrice ? Number(data.exchangeStopPrice) : null;
+            if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
+            if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
+            renderExchangeSyncStatus();
             setStatus(data.message || t('原生止损在线核验通过'), 'ok');
             showToast(t('止损核验'), data.message || t('原生止损在线核验通过'), 'success');
             await refreshAllViews();
