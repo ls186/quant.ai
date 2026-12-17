@@ -11,6 +11,8 @@ export { shouldTriggerDynamicReduce } from "../quant/dynamicReduceMath";
 import { createClient } from "../database/runtimeClient";
 import { getTradingStrategy, getStrategyParams } from "../agents/tradingAgent";
 import { createExchangeClient } from "../services/exchangeClient";
+import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { quantEnvironment } from "../quant/environment";
 import {
 	markPositionExitReviewExecuted,
 	reviewPositionExitBeforeExecution,
@@ -484,7 +486,8 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 	try {
 		const exchangeClient = createExchangeClient();
 		const exchangePositions = positionsSnapshot ?? await exchangeClient.getPositions();
-		const active = exchangePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+		const rawActive = exchangePositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+		const active = await filterOutTokenizedStockExchangePositions(dbClient, quantEnvironment().id, rawActive);
 		if (active.length === 0) {
 			reduceCooldownTs.clear(); reduceConfirmCounts.clear();
 			return tradeActionIntents;

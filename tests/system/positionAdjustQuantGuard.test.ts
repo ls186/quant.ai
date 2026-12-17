@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 
 const { resolvePositionMonitorOwnership, shouldBypassDynamicPositionAdjust } = await import("../../src/quant/executionContext");
 
@@ -104,4 +106,18 @@ assert.deepEqual(ownGeneral, {
 	allowGeneralSoftStopLoss: true,
 });
 
-console.log("PASS positionAdjustQuantGuard: ownership matrix, 4H midterm & 15m pure-exit bypass verified");
+// 5. 全部加密持仓监控器必须过滤美股永续独立台账持仓，禁止越权加仓/减仓/平仓
+for (const monitorFile of [
+	"stopLossMonitor.ts",
+	"trailingStopMonitor.ts",
+	"partialProfitMonitor.ts",
+	"positionAdjustMonitor.ts",
+]) {
+	const src = readFileSync(path.resolve("src/scheduler", monitorFile), "utf8");
+	assert.ok(
+		src.includes("filterOutTokenizedStockExchangePositions("),
+		`${monitorFile} must filter out tokenized stock exchange positions`,
+	);
+}
+
+console.log("PASS positionAdjustQuantGuard: ownership matrix, 4H midterm, 15m pure-exit & US equity monitor isolation verified");
