@@ -220,20 +220,42 @@
         if (resolver) resolver(Boolean(accepted));
     }
 
-    // ---- K线预览虚线与点图取价联动 ----
+    // ---- K线预览虚线与点图取价联动（加密主图 & 美股图表统一支持） ----
+    function getActiveChartHost() {
+        if (state.isEquity && window.UsEquityPerp && typeof window.UsEquityPerp.setPositionOpsPricePicker === 'function') {
+            return {
+                setPreviewLines: (spec) => window.UsEquityPerp.setPositionOpsPreviewLines?.(spec),
+                setPricePicker: (cb, hoverCb) => window.UsEquityPerp.setPositionOpsPricePicker?.(cb, hoverCb),
+                chartEl: $('equity-kline-canvas'),
+            };
+        }
+        return {
+            setPreviewLines: (spec) => window.monitor?.setPositionOpsPreviewLines?.(spec),
+            setPricePicker: (cb, hoverCb) => window.monitor?.setPositionOpsPricePicker?.(cb, hoverCb),
+            chartEl: $('trade-kline-chart'),
+        };
+    }
+
     function syncChartPreviewLines() {
-        if (!window.monitor || typeof window.monitor.setPositionOpsPreviewLines !== 'function') return;
-        if (!state.open || !state.position || state.isEquity) {
-            window.monitor.setPositionOpsPreviewLines(null);
+        if (!state.open || !state.position) {
+            window.monitor?.setPositionOpsPreviewLines?.(null);
+            window.UsEquityPerp?.setPositionOpsPreviewLines?.(null);
             return;
         }
         const sl = Number($('pos-ops-sl-input')?.value || 0);
         const tp = Number($('pos-ops-tp-input')?.value || 0);
-        window.monitor.setPositionOpsPreviewLines({
+        const spec = {
             symbol: state.position.symbol,
             stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
             takeProfit: Number.isFinite(tp) && tp > 0 ? tp : null,
-        });
+        };
+        if (state.isEquity) {
+            window.monitor?.setPositionOpsPreviewLines?.(null);
+            window.UsEquityPerp?.setPositionOpsPreviewLines?.(spec);
+        } else {
+            window.UsEquityPerp?.setPositionOpsPreviewLines?.(null);
+            window.monitor?.setPositionOpsPreviewLines?.(spec);
+        }
     }
 
     function setPickMode(target) {
@@ -260,47 +282,50 @@
         if (label && target) label.textContent = msg;
         if (floatLabel && target) floatLabel.textContent = msg;
 
+        const host = getActiveChartHost();
+        // 清理另一侧图表可能残留的取价状态
+        if (state.isEquity) {
+            window.monitor?.setPositionOpsPricePicker?.(null, null);
+        } else {
+            window.UsEquityPerp?.setPositionOpsPricePicker?.(null, null);
+        }
+
         // 进入点图取价时自动收起遮罩与抽屉，露出完整 K 线图（PC/折叠屏/手机均 100% 可点）
         if (drawer) drawer.classList.toggle('is-picking-hidden', Boolean(target));
         if (backdrop) backdrop.classList.toggle('is-picking', Boolean(target));
-        if (target) {
-            const chartEl = $('trade-kline-chart');
-            if (chartEl) {
-                chartEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }
+        if (target && host.chartEl) {
+            host.chartEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
 
-        if (window.monitor && typeof window.monitor.setPositionOpsPricePicker === 'function') {
-            window.monitor.setPositionOpsPricePicker(
-                target ? (price) => {
-                    if (!Number.isFinite(price) || price <= 0) return;
-                    const activeTarget = state.pickTarget;
-                    const d = priceDigits(state.position?.currentPrice || price);
-                    const formatted = price.toFixed(d);
-                    if (activeTarget === 'sl' && $('pos-ops-sl-input')) {
-                        $('pos-ops-sl-input').value = formatted;
-                        updateProtectionMetrics();
-                    } else if (activeTarget === 'tp' && $('pos-ops-tp-input')) {
-                        $('pos-ops-tp-input').value = formatted;
-                        updateProtectionMetrics();
-                    } else if (activeTarget === 'reduceLimit' && $('pos-ops-reduce-limit-input')) {
-                        $('pos-ops-reduce-limit-input').value = formatted;
-                        updateReducePreview();
-                    } else if (activeTarget === 'addLimit' && $('pos-ops-add-limit-input')) {
-                        $('pos-ops-add-limit-input').value = formatted;
-                        scheduleAddPreview(50);
-                    }
-                    setPickMode(null);
-                    showToast(t('点图取价'), `${t('已填入价格')} $${formatted}`, 'info');
-                } : null,
-                target ? (hoverPrice) => {
-                    if (floatPrice && Number.isFinite(hoverPrice) && hoverPrice > 0) {
-                        const d = priceDigits(state.position?.currentPrice || hoverPrice);
-                        floatPrice.textContent = `$${hoverPrice.toFixed(d)}`;
-                    }
-                } : null,
-            );
-        }
+        host.setPricePicker(
+            target ? (price) => {
+                if (!Number.isFinite(price) || price <= 0) return;
+                const activeTarget = state.pickTarget;
+                const d = priceDigits(state.position?.currentPrice || price);
+                const formatted = price.toFixed(d);
+                if (activeTarget === 'sl' && $('pos-ops-sl-input')) {
+                    $('pos-ops-sl-input').value = formatted;
+                    updateProtectionMetrics();
+                } else if (activeTarget === 'tp' && $('pos-ops-tp-input')) {
+                    $('pos-ops-tp-input').value = formatted;
+                    updateProtectionMetrics();
+                } else if (activeTarget === 'reduceLimit' && $('pos-ops-reduce-limit-input')) {
+                    $('pos-ops-reduce-limit-input').value = formatted;
+                    updateReducePreview();
+                } else if (activeTarget === 'addLimit' && $('pos-ops-add-limit-input')) {
+                    $('pos-ops-add-limit-input').value = formatted;
+                    scheduleAddPreview(50);
+                }
+                setPickMode(null);
+                showToast(t('点图取价'), `${t('已填入价格')} $${formatted}`, 'info');
+            } : null,
+            target ? (hoverPrice) => {
+                if (floatPrice && Number.isFinite(hoverPrice) && hoverPrice > 0) {
+                    const d = priceDigits(state.position?.currentPrice || hoverPrice);
+                    floatPrice.textContent = `$${hoverPrice.toFixed(d)}`;
+                }
+            } : null,
+        );
     }
 
     // ---- 规范化不同来源的持仓对象 ----
@@ -498,9 +523,9 @@
         $('pos-ops-sl-input').value = p.stopLoss ? p.stopLoss.toFixed(d) : '';
         $('pos-ops-tp-input').value = p.takeProfit ? p.takeProfit.toFixed(d) : '';
         $('pos-ops-pause-auto').checked = Boolean(p.pauseAutoManage);
-        // 美股不支持点主图 K 线取价（主图是加密），隐藏点图取价按钮
+        // 加密与美股图表均已接入统一 TradingChartKit，全部开放点图取价按钮
         document.querySelectorAll('[data-pos-pick-price]').forEach((btn) => {
-            btn.hidden = p.isEquity;
+            btn.hidden = false;
         });
         renderExchangeSyncStatus();
         updateProtectionMetrics();

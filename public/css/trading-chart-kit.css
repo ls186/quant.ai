@@ -1,0 +1,455 @@
+/* 公用交易图表视觉与交互套件 (TradingView / Binance Futures 风格，供持仓主图与美股图表共用) */
+
+.tck-host {
+    position: relative !important;
+}
+
+.tck-overlay-root {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 6;
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* 左上角紧凑浮动 OHLCV HUD */
+.tck-ohlc-hud {
+    position: absolute;
+    top: 8px;
+    left: 10px;
+    z-index: 12;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100% - 92px);
+    padding: 4px 9px;
+    border-radius: 4px;
+    background: rgba(5, 13, 23, 0.78);
+    border: 1px solid rgba(125, 165, 195, 0.16);
+    backdrop-filter: blur(5px);
+    font-size: 11px;
+    line-height: 1.3;
+    color: #9cb4c7;
+    pointer-events: none;
+}
+
+.tck-ohlc-hud[hidden] {
+    display: none !important;
+}
+
+.tck-ohlc-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
+    white-space: nowrap;
+}
+
+.tck-ohlc-k {
+    color: #6b859a;
+    font-size: 10px;
+}
+
+.tck-ohlc-v {
+    color: #d7e8f5;
+    font-weight: 600;
+}
+
+.tck-ohlc-v.is-up {
+    color: #0ecb81;
+}
+
+.tck-ohlc-v.is-down {
+    color: #f6465d;
+}
+
+/* 左侧锚定仓位 & 挂单交互胶囊层 */
+.tck-lines-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 9;
+}
+
+.tck-pill {
+    position: absolute;
+    left: 10px;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 22px;
+    padding: 0 7px 0 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    background: rgba(6, 15, 26, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+    color: #e2f1fc;
+    pointer-events: auto;
+    user-select: none;
+    transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.tck-pill.is-entry-long {
+    border-color: rgba(56, 189, 248, 0.72);
+    background: linear-gradient(90deg, rgba(14, 58, 86, 0.92), rgba(7, 19, 32, 0.92));
+}
+
+.tck-pill.is-entry-short {
+    border-color: rgba(245, 158, 11, 0.72);
+    background: linear-gradient(90deg, rgba(78, 48, 10, 0.92), rgba(14, 18, 28, 0.92));
+}
+
+.tck-pill.is-sl {
+    border-color: rgba(246, 70, 93, 0.72);
+    background: rgba(45, 11, 18, 0.9);
+    color: #ffc2ca;
+}
+
+.tck-pill.is-tp {
+    border-color: rgba(14, 203, 129, 0.72);
+    background: rgba(8, 38, 26, 0.9);
+    color: #a9f5d2;
+}
+
+.tck-pill.is-order {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(34, 24, 8, 0.9);
+    color: #fde19e;
+}
+
+.tck-pill.is-order-reduce {
+    border-color: rgba(34, 211, 238, 0.65);
+    background: rgba(8, 31, 39, 0.9);
+    color: #aef4ff;
+}
+
+.tck-pill.is-preview-sl {
+    border-style: dashed;
+    border-color: #ff5c72;
+    background: rgba(65, 14, 24, 0.94);
+    color: #ffd1d8;
+}
+
+.tck-pill.is-preview-tp {
+    border-style: dashed;
+    border-color: #00f3ff;
+    background: rgba(6, 40, 48, 0.94);
+    color: #c8fbff;
+}
+
+.tck-pill-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 5px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}
+
+.tck-pill-badge.is-long {
+    background: rgba(14, 203, 129, 0.22);
+    color: #4ef0aa;
+}
+
+.tck-pill-badge.is-short {
+    background: rgba(246, 70, 93, 0.24);
+    color: #ff8091;
+}
+
+.tck-pill-badge.is-sl {
+    background: rgba(246, 70, 93, 0.24);
+    color: #ff8c9b;
+}
+
+.tck-pill-badge.is-tp {
+    background: rgba(14, 203, 129, 0.22);
+    color: #5cf2b4;
+}
+
+.tck-pill-badge.is-order {
+    background: rgba(245, 158, 11, 0.24);
+    color: #ffd271;
+}
+
+.tck-pill-pnl {
+    font-weight: 700;
+}
+
+.tck-pill-pnl.is-up {
+    color: #0ecb81;
+}
+
+.tck-pill-pnl.is-down {
+    color: #f6465d;
+}
+
+.tck-pill-sync {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    color: #7ee8be;
+    opacity: 0.92;
+}
+
+.tck-pill-sync::before {
+    content: '';
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #0ecb81;
+    box-shadow: 0 0 6px #0ecb81;
+}
+
+.tck-pill-btn {
+    appearance: none;
+    border: 1px solid rgba(0, 243, 255, 0.42);
+    background: rgba(0, 243, 255, 0.12);
+    color: #9bf5ff;
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.1;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.12s ease;
+}
+
+.tck-pill-btn:hover {
+    background: rgba(0, 243, 255, 0.26);
+    color: #fff;
+}
+
+.tck-pill-btn.is-danger {
+    border-color: rgba(246, 70, 93, 0.55);
+    background: rgba(246, 70, 93, 0.16);
+    color: #ff9eaa;
+    padding: 2px 5px;
+}
+
+.tck-pill-btn.is-danger:hover {
+    background: rgba(246, 70, 93, 0.34);
+    color: #fff;
+}
+
+body[data-auth-locked] .tck-pill-btn,
+body[data-readonly-mode] .tck-pill-btn {
+    display: none !important;
+}
+
+/* 越界止损/止盈吸附提示栏（顶部 / 底部） */
+.tck-offscreen-dock {
+    position: absolute;
+    right: 76px;
+    z-index: 11;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    pointer-events: none;
+}
+
+.tck-offscreen-dock.is-top {
+    top: 36px;
+}
+
+.tck-offscreen-dock.is-bottom {
+    bottom: 32px;
+}
+
+.tck-offscreen-chip {
+    appearance: none;
+    pointer-events: auto;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-family: inherit;
+    font-weight: 600;
+    background: rgba(7, 17, 29, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    color: #d6eaf8;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.48);
+}
+
+.tck-offscreen-chip.is-sl {
+    border-color: rgba(246, 70, 93, 0.72);
+    color: #ff9dab;
+}
+
+.tck-offscreen-chip.is-tp {
+    border-color: rgba(14, 203, 129, 0.72);
+    color: #7ef2be;
+}
+
+.tck-offscreen-chip.is-entry {
+    border-color: rgba(56, 189, 248, 0.72);
+    color: #93dcff;
+}
+
+.tck-offscreen-chip:hover {
+    filter: brightness(1.18);
+}
+
+/* 统一精简历史开平仓标记层（TradingView 风格迷你方向三角/圆点） */
+.tck-trades-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 8;
+}
+
+.tck-trades-layer.is-hidden {
+    display: none !important;
+}
+
+.tck-trade-dot {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    padding: 0 5px;
+    height: 17px;
+    min-width: 17px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tck-trade-dot:hover,
+.tck-trade-dot.is-active {
+    transform: translate(-50%, -50%) scale(1.14);
+    box-shadow: 0 0 0 2px rgba(0, 243, 255, 0.55), 0 4px 12px rgba(0, 0, 0, 0.7);
+    z-index: 5;
+}
+
+.tck-trade-dot.is-open-long {
+    background: rgba(14, 203, 129, 0.92);
+    color: #031d13;
+    border-color: #79f7c3;
+}
+
+.tck-trade-dot.is-open-short {
+    background: rgba(246, 70, 93, 0.92);
+    color: #29040a;
+    border-color: #ff9dab;
+}
+
+.tck-trade-dot.is-close-win {
+    background: rgba(6, 36, 26, 0.94);
+    color: #4ef0aa;
+    border-color: #0ecb81;
+}
+
+.tck-trade-dot.is-close-loss {
+    background: rgba(46, 12, 20, 0.94);
+    color: #ff8c9b;
+    border-color: #f6465d;
+}
+
+.tck-trade-dot.is-close-flat {
+    background: rgba(15, 28, 42, 0.92);
+    color: #a3c2d8;
+    border-color: #648299;
+}
+
+/* 成交明细悬浮卡 */
+.tck-trade-popover {
+    position: absolute;
+    z-index: 15;
+    min-width: 196px;
+    max-width: 270px;
+    padding: 8px 10px;
+    border-radius: 5px;
+    background: rgba(5, 14, 25, 0.96);
+    border: 1px solid rgba(0, 243, 255, 0.45);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.68);
+    color: #d9eefc;
+    font-size: 11px;
+    line-height: 1.45;
+    pointer-events: auto;
+}
+
+.tck-trade-popover[hidden] {
+    display: none !important;
+}
+
+.tck-trade-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    color: #8eb3c9;
+    font-size: 10.5px;
+}
+
+.tck-trade-pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 2px 0;
+}
+
+.tck-trade-pop-tag {
+    font-weight: 700;
+}
+
+.tck-trade-pop-tag.is-up { color: #0ecb81; }
+.tck-trade-pop-tag.is-down { color: #f6465d; }
+
+/* 取价模式通用高亮框（加密 & 美股共用） */
+.tck-price-picking {
+    outline: 2px dashed rgba(0, 243, 255, 0.85) !important;
+    outline-offset: 2px;
+    box-shadow: 0 0 24px rgba(0, 243, 255, 0.22);
+    cursor: crosshair !important;
+}
+
+@media (max-width: 640px) {
+    .tck-ohlc-hud {
+        font-size: 10px;
+        gap: 5px;
+        padding: 3px 6px;
+        max-width: calc(100% - 68px);
+    }
+
+    .tck-pill {
+        left: 6px;
+        font-size: 10px;
+        height: 20px;
+        padding: 0 5px;
+        gap: 4px;
+    }
+
+    .tck-offscreen-dock {
+        right: 60px;
+    }
+}

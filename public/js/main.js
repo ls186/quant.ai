@@ -1024,71 +1024,100 @@ class TradingMonitor {
             this.toggleTradeChartEmpty(true, 'K线图库加载失败');
             return;
         }
-        this.tradeChartInstance = LightweightCharts.createChart(this.tradeChartContainer, {
-            width: this.tradeChartContainer.clientWidth,
-            height: this.tradeChartContainer.clientHeight,
-            layout: {
-                background: { type: LightweightCharts.ColorType.Solid, color: '#03070d' },
-                textColor: 'rgba(217, 226, 236, 0.72)',
-                fontFamily: "'JetBrains Mono', monospace",
-                fontSize: 11
-            },
-            grid: {
-                vertLines: { color: 'rgba(0, 243, 255, 0.05)' },
-                horzLines: { color: 'rgba(0, 243, 255, 0.08)' }
-            },
-            crosshair: {
-                mode: LightweightCharts.CrosshairMode.Normal,
-                vertLine: { color: 'rgba(0, 243, 255, 0.45)', labelBackgroundColor: '#001f26' },
-                horzLine: { color: 'rgba(0, 243, 255, 0.45)', labelBackgroundColor: '#001f26' }
-            },
-            rightPriceScale: {
-                borderColor: 'rgba(0, 243, 255, 0.18)',
-                scaleMargins: { top: 0.08, bottom: 0.22 }
-            },
-            timeScale: {
-                borderColor: 'rgba(0, 243, 255, 0.18)',
-                timeVisible: true,
-                secondsVisible: false,
-                rightOffset: 8,
-                barSpacing: 8,
-                tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
-            },
-            localization: {
-                locale: document.documentElement.lang,
-                timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
-            },
-            handleScroll: true,
-            handleScale: true
-        });
-        this.tradeCandleSeries = this.tradeChartInstance.addCandlestickSeries({
-            upColor: '#0aff60',
-            downColor: '#ff2a2a',
-            borderUpColor: '#0aff60',
-            borderDownColor: '#ff2a2a',
-            wickUpColor: '#0aff60',
-            wickDownColor: '#ff2a2a',
-            priceFormat: {
-                type: 'custom',
-                minMove: 0.0000000001,
-                formatter: (price) => this.formatChartPrice(price)
-            }
-        });
-        this.tradeVolumeSeries = this.tradeChartInstance.addHistogramSeries({
-            color: 'rgba(0, 243, 255, 0.18)',
-            priceFormat: { type: 'volume' },
-            priceScaleId: 'volume',
-            lastValueVisible: false,
-            priceLineVisible: false,
-            scaleMargins: { top: 0.82, bottom: 0 }
-        });
+        const kit = window.QuantUI?.TradingChartKit;
+        const chartOptions = kit
+            ? kit.createChartOptions({
+                width: this.tradeChartContainer.clientWidth,
+                height: this.tradeChartContainer.clientHeight
+            })
+            : {
+                width: this.tradeChartContainer.clientWidth,
+                height: this.tradeChartContainer.clientHeight,
+                layout: {
+                    background: { type: LightweightCharts.ColorType.Solid, color: '#050b14' },
+                    textColor: 'rgba(198, 214, 228, 0.78)',
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 11
+                },
+                grid: {
+                    vertLines: { color: 'rgba(125, 165, 195, 0.065)' },
+                    horzLines: { color: 'rgba(125, 165, 195, 0.065)' }
+                },
+                crosshair: {
+                    mode: LightweightCharts.CrosshairMode.Normal,
+                    vertLine: { color: 'rgba(0, 243, 255, 0.42)', labelBackgroundColor: '#0b2232' },
+                    horzLine: { color: 'rgba(0, 243, 255, 0.42)', labelBackgroundColor: '#0b2232' }
+                },
+                rightPriceScale: {
+                    borderColor: 'rgba(125, 165, 195, 0.18)',
+                    scaleMargins: { top: 0.12, bottom: 0.2 }
+                },
+                timeScale: {
+                    borderColor: 'rgba(125, 165, 195, 0.18)',
+                    timeVisible: true,
+                    secondsVisible: false,
+                    rightOffset: 8,
+                    barSpacing: 8,
+                    tickMarkFormatter: (time, tickMarkType) => this.formatTradeChartAxisTime(time, tickMarkType)
+                },
+                localization: {
+                    locale: document.documentElement.lang,
+                    timeFormatter: (time) => this.formatTradeChartCrosshairTime(time)
+                },
+                handleScroll: true,
+                handleScale: true
+            };
+        this.tradeChartInstance = LightweightCharts.createChart(this.tradeChartContainer, chartOptions);
+        this.tradeCandleSeries = this.tradeChartInstance.addCandlestickSeries(
+            kit
+                ? kit.createCandleSeriesOptions({ formatPrice: (price) => this.formatChartPrice(price) })
+                : {
+                    upColor: '#0ecb81',
+                    downColor: '#f6465d',
+                    borderUpColor: '#0ecb81',
+                    borderDownColor: '#f6465d',
+                    wickUpColor: '#0ecb81',
+                    wickDownColor: '#f6465d',
+                    priceFormat: {
+                        type: 'custom',
+                        minMove: 0.0000000001,
+                        formatter: (price) => this.formatChartPrice(price)
+                    }
+                }
+        );
+        this.tradeVolumeSeries = this.tradeChartInstance.addHistogramSeries(
+            kit
+                ? kit.createVolumeSeriesOptions()
+                : {
+                    color: 'rgba(14, 203, 129, 0.28)',
+                    priceFormat: { type: 'volume' },
+                    priceScaleId: 'volume',
+                    lastValueVisible: false,
+                    priceLineVisible: false,
+                    scaleMargins: { top: 0.83, bottom: 0 }
+                }
+        );
         this.tradeChartInstance.priceScale('volume').applyOptions({
-            scaleMargins: { top: 0.82, bottom: 0 },
+            scaleMargins: { top: 0.83, bottom: 0 },
             borderVisible: false
         });
         this.tradeChartInstance.subscribeClick((param) => this.handleTradeChartClick(param));
         this.tradeChartInstance.timeScale().subscribeVisibleTimeRangeChange(() => this.renderTradeOverlay());
         this.tradeChartInstance.subscribeCrosshairMove((param) => this.handleTradeChartHover(param));
+        this._tradeChartKit = kit?.attachOverlay({
+            chart: this.tradeChartInstance,
+            series: this.tradeCandleSeries,
+            container: this.tradeChartContainer,
+            formatPrice: (price) => this.formatChartPrice(price),
+            formatQty: (qty) => this.formatPositionQuantity(qty),
+            onManagePosition: (pos) => window.PositionOpsDrawer?.openPosition?.(pos, 'protection'),
+            onCancelOrder: (ord) => window.PositionOpsDrawer?.cancelOrder?.(ord),
+            onSelectTrade: (tr) => {
+                if (!tr) return;
+                this.tradeChart.activeTradeId = tr.id;
+                this.highlightTradeRow(tr.id);
+            }
+        }) || null;
         this._tradeExtremaOverlay = window.QuantUI?.KlineExtremaOverlay?.attach({
             chart: this.tradeChartInstance,
             series: this.tradeCandleSeries,
@@ -1123,6 +1152,7 @@ class TradingMonitor {
         chart.resize(container.clientWidth, container.clientHeight);
         if (range) chart.timeScale().setVisibleRange(range);
         this.renderTradeOverlay();
+        this._tradeChartKit?.refresh();
         this._tradeExtremaOverlay?.refresh();
     }
 
@@ -1255,6 +1285,7 @@ class TradingMonitor {
             }
             if (updated) {
                 if (!document.getElementById('trade-chart-meta')?.classList.contains('candle-detail')) this.updateCandleReadout();
+                this._tradeChartKit?.setCandles(this.tradeChart.candles);
                 this._tradeExtremaOverlay?.setCandles(this.tradeChart.candles);
                 requestAnimationFrame(() => { if (feed === this._chartFeed) this.positionTradeMarkers(); });
             }
@@ -1323,7 +1354,7 @@ class TradingMonitor {
 
     chartVolumeBar(candle) {
         return {time:Number(candle.time), value:Number(candle.volume) || 0,
-            color:Number(candle.close) >= Number(candle.open) ? 'rgba(10, 255, 96, 0.22)' : 'rgba(255, 42, 42, 0.22)'};
+            color:Number(candle.close) >= Number(candle.open) ? 'rgba(14, 203, 129, 0.28)' : 'rgba(246, 70, 93, 0.28)'};
     }
 
     renderTradeChart(options = {}) {
@@ -1346,6 +1377,7 @@ class TradingMonitor {
         if (!candles.length) {
             this.tradeCandleSeries.setData([]);
             this.tradeVolumeSeries?.setData([]);
+            this._tradeChartKit?.setCandles([]);
             this._tradeExtremaOverlay?.setCandles([]);
             if (resetPriceScale) this.resetTradeChartPriceScale();
             this.renderTradeOverlay();
@@ -1367,6 +1399,7 @@ class TradingMonitor {
         if (range) this.tradeChartInstance.timeScale().setVisibleRange(range);
         else if (this.tradeChart.activeTradeId) this.focusTradeOnChart(this.tradeChart.activeTradeId);
         else this.showLatestCandles();
+        this._tradeChartKit?.setCandles(candles);
         this._tradeExtremaOverlay?.setCandles(candleData);
         this.renderTradeOverlay();
     }
@@ -1396,8 +1429,19 @@ class TradingMonitor {
         QuantI18n.bind(document.getElementById('position-selection'), selection);
         for (const row of panel.querySelectorAll('[data-pos-key]')) row.classList.toggle('is-selected', row.dataset.posKey === this._selectedPositionKey);
         if (!this.tradeCandleSeries) return;
-        const lines = this._positionLines ??= new Map();
         const active = this._renderedChartSymbol === this.tradeChart.symbol ? position : null;
+        if (this._tradeChartKit) {
+            if (this._positionLines?.size) {
+                for (const prev of this._positionLines.values()) {
+                    try { this.tradeCandleSeries.removePriceLine(prev.line); } catch {}
+                }
+                this._positionLines.clear();
+            }
+            this._tradeChartKit.setPosition(active || null);
+            this.updateChartOpenOrders();
+            return;
+        }
+        const lines = this._positionLines ??= new Map();
         const pnl = active?.unrealizedPnl;
         const { t } = QuantI18n;
         const side = t(String(active?.side).toLowerCase() === 'long' ? '多' : '空');
@@ -1451,10 +1495,20 @@ class TradingMonitor {
             }
         }
         if (!this.tradeCandleSeries) return;
-        const lines = this._openOrderLines ??= new Map();
         const orders = this._renderedChartSymbol === this.tradeChart.symbol && Array.isArray(this._portfolioOpenOrders)
             ? this._portfolioOpenOrders.filter(o => this.normalizeChartSymbol(o.symbol) === this.tradeChart.symbol)
             : [];
+        if (this._tradeChartKit) {
+            if (this._openOrderLines?.size) {
+                for (const item of this._openOrderLines.values()) {
+                    try { this.tradeCandleSeries.removePriceLine(item.line); } catch {}
+                }
+                this._openOrderLines.clear();
+            }
+            this._tradeChartKit.setOrders(orders);
+            return;
+        }
+        const lines = this._openOrderLines ??= new Map();
         const activeIds = new Set();
         for (const order of orders) {
             const rawPrice = Number(order.price) > 0 ? Number(order.price) : Number(order.stopPrice);
@@ -1497,7 +1551,16 @@ class TradingMonitor {
     }
 
     renderTradeOverlay() {
-        if (!this.tradeMarkerLayer || !this.tradeChartInstance || !this.tradeCandleSeries) return;
+        if (!this.tradeChartInstance || !this.tradeCandleSeries) return;
+        if (this._tradeChartKit) {
+            if (this.tradeMarkerLayer) this.tradeMarkerLayer.innerHTML = '';
+            this._chartMarkers = [];
+            this.hideTradeTooltip();
+            this._tradeChartKit.setActiveTradeId(this.tradeChart.activeTradeId);
+            this._tradeChartKit.setTrades(this.getVisibleChartTrades());
+            return;
+        }
+        if (!this.tradeMarkerLayer) return;
         this.tradeMarkerLayer.innerHTML = '';
         this._chartMarkers = [];
         const candles = this.tradeChart.candles || [];
@@ -1959,6 +2022,12 @@ class TradingMonitor {
     }
 
     setPositionOpsPricePicker(callback, hoverCallback) {
+        if (this._tradeChartKit) {
+            this._posOpsPricePicker = null;
+            this._posOpsPriceHover = null;
+            this._tradeChartKit.setPricePicker(callback, hoverCallback);
+            return;
+        }
         this._posOpsPricePicker = typeof callback === 'function' ? callback : null;
         this._posOpsPriceHover = typeof hoverCallback === 'function' ? hoverCallback : null;
         if (this.tradeChartContainer) {
@@ -1990,6 +2059,17 @@ class TradingMonitor {
     }
 
     setPositionOpsPreviewLines(spec) {
+        if (this._tradeChartKit) {
+            if (!spec || this.normalizeChartSymbol(spec.symbol) !== this.tradeChart.symbol) {
+                this._tradeChartKit.setPreviewLines(null);
+            } else {
+                this._tradeChartKit.setPreviewLines({
+                    stopLoss: spec.stopLoss,
+                    takeProfit: spec.takeProfit,
+                });
+            }
+            return;
+        }
         if (!this.tradeCandleSeries) return;
         const lines = this._posOpsPreviewLines ??= new Map();
         const clearAll = () => {
@@ -2037,7 +2117,7 @@ class TradingMonitor {
         try {
             this.tradeChartInstance?.priceScale?.('right')?.applyOptions?.({
                 autoScale: true,
-                scaleMargins: { top: 0.08, bottom: 0.22 }
+                scaleMargins: { top: 0.12, bottom: 0.2 }
             });
         } catch (error) {
             console.warn('重置交易记录K线价格轴失败:', error);
@@ -5826,6 +5906,7 @@ class TradingMonitor {
             const layer = document.getElementById('trade-marker-layer');
             if (!layer) return;
             const hidden = layer.classList.toggle('is-hidden');
+            this._tradeChartKit?.setTradesVisible(!hidden);
             markerToggle.setAttribute('aria-pressed', String(!hidden));
             markerToggle.classList.toggle('is-off', hidden);
             markerToggle.title = hidden ? '显示成交标记' : '隐藏成交标记';

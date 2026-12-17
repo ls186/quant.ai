@@ -1785,4 +1785,13 @@ window.QuantEnglish = Object.freeze({
     '限价价位会立即吃单成交，已被 Post-Only(GTX) 拒绝，请调整为更优挂单价': 'Limit price would cross the book (Post-Only GTX rejected); adjust price',
     '触发价已穿过当前标记价，交易所拒绝挂单，请调整价位': 'Trigger price already crossed mark price; adjust trigger price',
     '操作执行失败': 'Operation failed',
+    '量': 'V',
+    '保本损': 'BE SL',
+    '原生': 'Native',
+    '已同步交易所原生止损': 'Synced with exchange native stop-loss',
+    '已同步交易所原生止盈': 'Synced with exchange native take-profit',
+    '卖空': 'Short',
+    '买多': 'Long',
+    '点击重置价格轴将其纳入视野': 'Click to auto-fit price scale',
+    '{count} 笔成交': '{count} fills',
 });

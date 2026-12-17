@@ -1,0 +1,921 @@
+/**
+ * 公用交易图表内核 (QuantUI.TradingChartKit)
+ * 供「持仓/交易」加密主图与「美股永续」图表统一复用：
+ * 1. 现代专业暗色主题（Binance/TradingView 护眼配色 + 北京时间刻度）
+ * 2. 图内左上角实时 OHLCV HUD
+ * 3. TradingView 风格交互式仓位/止损/止盈/挂单胶囊线 + 越界吸附条 + 保护单去重
+ * 4. 精简历史开平仓标记与明细悬浮卡
+ * 5. 统一点图取价 & 预览虚线支持（加密与美股一致）
+ */
+(function () {
+    'use strict';
+
+    const t = (key, params) => (window.QuantI18n ? window.QuantI18n.t(key, params) : key);
+    const esc = (v) => String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    const PALETTE = {
+        bg: '#050b14',
+        text: 'rgba(198, 214, 228, 0.78)',
+        grid: 'rgba(125, 165, 195, 0.065)',
+        border: 'rgba(125, 165, 195, 0.18)',
+        crosshair: 'rgba(0, 243, 255, 0.42)',
+        crosshairLabelBg: '#0b2232',
+        up: '#0ecb81',
+        down: '#f6465d',
+        volUp: 'rgba(14, 203, 129, 0.28)',
+        volDown: 'rgba(246, 70, 93, 0.28)',
+        entryLong: '#38bdf8',
+        entryShort: '#f59e0b',
+        sl: '#f6465d',
+        tp: '#0ecb81',
+        order: '#f59e0b',
+        orderReduce: '#22d3ee',
+        previewSl: '#ff5c72',
+        previewTp: '#00f3ff',
+    };
+
+    function formatBeijingAxisTime(time, tickMarkType) {
+        const sec = Number(time);
+        if (!Number.isFinite(sec)) return '';
+        const d = new Date(sec * 1000);
+        try {
+            if (tickMarkType === 0 || tickMarkType === 1 || tickMarkType === 2) {
+                return d.toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit' });
+            }
+            return d.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false });
+        } catch {
+            return '';
+        }
+    }
+
+    function formatBeijingFullTime(time) {
+        const sec = Number(time);
+        if (!Number.isFinite(sec)) return '';
+        const d = new Date(sec * 1000);
+        try {
+            return d.toLocaleString('zh-CN', {
+                timeZone: 'Asia/Shanghai',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+            });
+        } catch {
+            return '';
+        }
+    }
+
+    function defaultFormatPrice(price) {
+        const n = Number(price);
+        if (!Number.isFinite(n)) return '--';
+        const abs = Math.abs(n);
+        if (abs >= 1000) return n.toFixed(2);
+        if (abs >= 10) return n.toFixed(3);
+        if (abs >= 1) return n.toFixed(4);
+        if (abs >= 0.01) return n.toFixed(5);
+        return n.toFixed(6);
+    }
+
+    function defaultFormatQty(qty) {
+        const n = Number(qty);
+        if (!Number.isFinite(n)) return '--';
+        const abs = Math.abs(n);
+        if (abs >= 100) return Number(n.toFixed(2)).toString();
+        if (abs >= 1) return Number(n.toFixed(4)).toString();
+        return Number(n.toFixed(6)).toString();
+    }
+
+    function formatCompactVol(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) return '';
+        if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+        if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+        if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+        return n.toFixed(1);
+    }
+
+    function createChartOptions({ width, height, backgroundColor } = {}) {
+        const LWC = window.LightweightCharts;
+        return {
+            width: Math.max(240, width || 520),
+            height: Math.max(220, height || 360),
+            layout: {
+                background: { type: LWC?.ColorType?.Solid ?? 'solid', color: backgroundColor || PALETTE.bg },
+                textColor: PALETTE.text,
+                fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+                fontSize: 11,
+            },
+            grid: {
+                vertLines: { color: PALETTE.grid },
+                horzLines: { color: PALETTE.grid },
+            },
+            crosshair: {
+                mode: LWC?.CrosshairMode?.Normal ?? 0,
+                vertLine: { color: PALETTE.crosshair, labelBackgroundColor: PALETTE.crosshairLabelBg, style: 2 },
+                horzLine: { color: PALETTE.crosshair, labelBackgroundColor: PALETTE.crosshairLabelBg, style: 2 },
+            },
+            rightPriceScale: {
+                borderColor: PALETTE.border,
+                scaleMargins: { top: 0.12, bottom: 0.2 },
+            },
+            timeScale: {
+                borderColor: PALETTE.border,
+                timeVisible: true,
+                secondsVisible: false,
+                rightOffset: 8,
+                barSpacing: 8,
+                tickMarkFormatter: (time, tickMarkType) => formatBeijingAxisTime(time, tickMarkType),
+            },
+            localization: {
+                locale: document.documentElement.lang || 'zh-CN',
+                timeFormatter: (time) => formatBeijingFullTime(time),
+            },
+            handleScroll: true,
+            handleScale: true,
+        };
+    }
+
+    function createCandleSeriesOptions({ formatPrice } = {}) {
+        const fmt = typeof formatPrice === 'function' ? formatPrice : defaultFormatPrice;
+        return {
+            upColor: PALETTE.up,
+            downColor: PALETTE.down,
+            borderUpColor: PALETTE.up,
+            borderDownColor: PALETTE.down,
+            wickUpColor: PALETTE.up,
+            wickDownColor: PALETTE.down,
+            borderVisible: true,
+            priceFormat: {
+                type: 'custom',
+                minMove: 0.00000001,
+                formatter: (price) => fmt(price),
+            },
+        };
+    }
+
+    function createVolumeSeriesOptions() {
+        return {
+            color: PALETTE.volUp,
+            priceFormat: { type: 'volume' },
+            priceScaleId: 'volume',
+            lastValueVisible: false,
+            priceLineVisible: false,
+            scaleMargins: { top: 0.83, bottom: 0 },
+        };
+    }
+
+    function mapVolumeBars(candles) {
+        return (candles || [])
+            .filter((c) => Number.isFinite(Number(c.time)) && Number.isFinite(Number(c.volume)))
+            .map((c) => ({
+                time: Number(c.time),
+                value: Math.max(0, Number(c.volume || 0)),
+                color: Number(c.close) >= Number(c.open) ? PALETTE.volUp : PALETTE.volDown,
+            }));
+    }
+
+    function isProtectiveOrderLike(order) {
+        if (!order) return false;
+        const typ = String(order.orderType || order.type || '').toUpperCase();
+        return Boolean(order.closePosition) || typ.includes('STOP') || typ.includes('TAKE_PROFIT_MARKET');
+    }
+
+    /**
+     * 挂载统一交易图表叠加控制器
+     */
+    function attachOverlay(options = {}) {
+        const {
+            chart,
+            series,
+            container,
+            formatPrice = defaultFormatPrice,
+            formatQty = defaultFormatQty,
+            showOhlcHud = true,
+            onManagePosition = null,
+            onCancelOrder = null,
+            onSelectTrade = null,
+        } = options;
+        if (!chart || !series || !container) return null;
+
+        const host = container.parentElement || container;
+        host.classList.add('tck-host');
+
+        // 创建唯一叠加根层
+        let root = host.querySelector(':scope > .tck-overlay-root');
+        if (!root) {
+            root = document.createElement('div');
+            root.className = 'tck-overlay-root';
+            host.appendChild(root);
+        }
+        root.innerHTML = `
+            <div class="tck-ohlc-hud" ${showOhlcHud ? '' : 'hidden'}></div>
+            <div class="tck-trades-layer"></div>
+            <div class="tck-lines-layer"></div>
+            <div class="tck-offscreen-dock is-top"></div>
+            <div class="tck-offscreen-dock is-bottom"></div>
+            <div class="tck-trade-popover" hidden></div>
+        `;
+
+        const hudEl = root.querySelector('.tck-ohlc-hud');
+        const tradesLayer = root.querySelector('.tck-trades-layer');
+        const linesLayer = root.querySelector('.tck-lines-layer');
+        const topDock = root.querySelector('.tck-offscreen-dock.is-top');
+        const bottomDock = root.querySelector('.tck-offscreen-dock.is-bottom');
+        const popoverEl = root.querySelector('.tck-trade-popover');
+
+        let candles = [];
+        let hoverCandle = null;
+        let position = null;
+        let orders = [];
+        let trades = [];
+        let tradesVisible = true;
+        let activeTradeId = null;
+        let previewSpec = null;
+        let priceLines = new Map();
+        let pickCallback = null;
+        let pickHoverCallback = null;
+        let domPickHandler = null;
+        let rafId = 0;
+        let dragging = false;
+        let lastPlotHeight = 0;
+
+        const scheduleRender = () => {
+            if (rafId) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = 0;
+                renderAllOverlays();
+            });
+        };
+
+        function getPlotMetrics() {
+            const timeScale = chart.timeScale();
+            const paneSize = typeof chart.paneSize === 'function' ? chart.paneSize() : null;
+            const tsW = typeof timeScale.width === 'function' ? timeScale.width() : 0;
+            const tsH = typeof timeScale.height === 'function' ? timeScale.height() : 26;
+            const plotW = tsW > 0 ? tsW : (paneSize?.width > 0 ? paneSize.width : Math.max(0, container.clientWidth - 68));
+            const plotH = paneSize?.height > 0 ? paneSize.height : Math.max(0, container.clientHeight - tsH);
+            const left = container.offsetLeft || 0;
+            const top = container.offsetTop || 0;
+            return { left, top, plotW, plotH };
+        }
+
+        // ---- 1. 左上角浮动 OHLCV HUD ----
+        function renderHud() {
+            if (!hudEl || !showOhlcHud) return;
+            const c = hoverCandle || (candles.length ? candles[candles.length - 1] : null);
+            if (!c) {
+                hudEl.hidden = true;
+                return;
+            }
+            hudEl.hidden = false;
+            const open = Number(c.open);
+            const high = Number(c.high);
+            const low = Number(c.low);
+            const close = Number(c.close);
+            const up = close >= open;
+            const cls = up ? 'is-up' : 'is-down';
+            const chgPct = open > 0 ? ((close - open) / open) * 100 : 0;
+            const volStr = formatCompactVol(c.volume);
+            const timeStr = hoverCandle ? formatBeijingFullTime(c.time) : '';
+            hudEl.innerHTML = `
+                ${timeStr ? `<span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(timeStr)}</span></span>` : ''}
+                <span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('开'))}</span><span class="tck-ohlc-v ${cls}">${esc(formatPrice(open))}</span></span>
+                <span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('高'))}</span><span class="tck-ohlc-v ${cls}">${esc(formatPrice(high))}</span></span>
+                <span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('低'))}</span><span class="tck-ohlc-v ${cls}">${esc(formatPrice(low))}</span></span>
+                <span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('收'))}</span><span class="tck-ohlc-v ${cls}">${esc(formatPrice(close))}</span></span>
+                <span class="tck-ohlc-item"><span class="tck-ohlc-v ${cls}">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%</span></span>
+                ${volStr ? `<span class="tck-ohlc-item"><span class="tck-ohlc-k">${esc(t('量'))}</span><span class="tck-ohlc-v">${esc(volStr)}</span></span>` : ''}
+            `;
+        }
+
+        // ---- 2. 原生价格线同步（右轴仅显示干净价格，标签交给左侧交互胶囊防重影） ----
+        function syncPriceLines() {
+            const desired = new Map();
+            const LStyle = window.LightweightCharts?.LineStyle || { Solid: 0, Dotted: 1, Dashed: 2, LargeDashed: 3 };
+
+            if (position) {
+                const isLong = String(position.side || 'long').toLowerCase() === 'long';
+                const entry = Number(position.entryPrice);
+                const sl = Number(position.stopLoss);
+                const tp = Number(position.profitTarget ?? position.takeProfit);
+                if (Number.isFinite(entry) && entry > 0) {
+                    desired.set('pos:entry', {
+                        price: entry,
+                        color: isLong ? PALETTE.entryLong : PALETTE.entryShort,
+                        lineWidth: 1,
+                        lineStyle: LStyle.Solid,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+                if (Number.isFinite(sl) && sl > 0) {
+                    desired.set('pos:sl', {
+                        price: sl,
+                        color: PALETTE.sl,
+                        lineWidth: 1,
+                        lineStyle: LStyle.Dashed,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+                if (Number.isFinite(tp) && tp > 0) {
+                    desired.set('pos:tp', {
+                        price: tp,
+                        color: PALETTE.tp,
+                        lineWidth: 1,
+                        lineStyle: LStyle.Dashed,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+            }
+
+            // 活动普通挂单线（自动过滤已被持仓止损/止盈线覆盖的保护单，彻底消除双标签重影）
+            const visibleOrders = getDedupedOrders();
+            for (const o of visibleOrders) {
+                const rawPx = Number(o.limitPrice ?? o.price ?? o.stopPrice);
+                if (!Number.isFinite(rawPx) || rawPx <= 0) continue;
+                const key = `ord:${o.id || rawPx}`;
+                desired.set(key, {
+                    price: rawPx,
+                    color: o.reduceOnly ? PALETTE.orderReduce : PALETTE.order,
+                    lineWidth: 1,
+                    lineStyle: LStyle.LargeDashed,
+                    axisLabelVisible: true,
+                    title: '',
+                });
+            }
+
+            // 抽屉实时预览虚线
+            if (previewSpec) {
+                const pSl = Number(previewSpec.stopLoss);
+                const pTp = Number(previewSpec.takeProfit);
+                if (Number.isFinite(pSl) && pSl > 0) {
+                    desired.set('prev:sl', {
+                        price: pSl,
+                        color: PALETTE.previewSl,
+                        lineWidth: 2,
+                        lineStyle: LStyle.Dotted,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+                if (Number.isFinite(pTp) && pTp > 0) {
+                    desired.set('prev:tp', {
+                        price: pTp,
+                        color: PALETTE.previewTp,
+                        lineWidth: 2,
+                        lineStyle: LStyle.Dotted,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+            }
+
+            // Diff 更新，避免每次全删闪烁
+            for (const [key, item] of [...priceLines.entries()]) {
+                if (!desired.has(key)) {
+                    try { series.removePriceLine(item.line); } catch {}
+                    priceLines.delete(key);
+                }
+            }
+            for (const [key, opts] of desired.entries()) {
+                const prev = priceLines.get(key);
+                if (!prev) {
+                    try {
+                        const line = series.createPriceLine(opts);
+                        priceLines.set(key, { line, opts });
+                    } catch {}
+                } else if (prev.opts.price !== opts.price || prev.opts.color !== opts.color || prev.opts.lineStyle !== opts.lineStyle) {
+                    try {
+                        prev.line.applyOptions(opts);
+                        prev.opts = opts;
+                    } catch {}
+                }
+            }
+        }
+
+        function getDedupedOrders() {
+            if (!Array.isArray(orders) || !orders.length) return [];
+            const posSl = Number(position?.stopLoss || 0);
+            const posTp = Number(position?.profitTarget ?? position?.takeProfit ?? 0);
+            return orders.filter((o) => {
+                if (isProtectiveOrderLike(o)) {
+                    // 已有持仓止损/止盈线展示，避免原生保护单在同一价位叠画重影
+                    const px = Number(o.stopPrice || o.price || 0);
+                    if (position && (posSl > 0 || posTp > 0)) return false;
+                    if (!(px > 0)) return false;
+                }
+                return true;
+            });
+        }
+
+        // ---- 3. 左侧交互式仓位/挂单胶囊 + 越界吸附条 ----
+        function renderLinePills() {
+            if (!linesLayer || !topDock || !bottomDock) return;
+            const { left, top, plotW, plotH } = getPlotMetrics();
+            if (plotW <= 20 || plotH <= 20) {
+                linesLayer.innerHTML = '';
+                topDock.innerHTML = '';
+                bottomDock.innerHTML = '';
+                return;
+            }
+            lastPlotHeight = plotH;
+            linesLayer.style.left = `${left}px`;
+            linesLayer.style.top = `${top}px`;
+            linesLayer.style.width = `${plotW}px`;
+            linesLayer.style.height = `${plotH}px`;
+
+            const latestClose = candles.length ? Number(candles[candles.length - 1].close) : 0;
+            const markPrice = Number(position?.currentPrice || position?.markPrice || latestClose || position?.entryPrice || 0);
+            const visiblePills = [];
+            const offTop = [];
+            const offBottom = [];
+
+            const classifyItem = (item) => {
+                const y = series.priceToCoordinate(item.price);
+                if (y === null || !Number.isFinite(y)) {
+                    if (markPrice > 0) {
+                        if (item.price > markPrice) offTop.push(item);
+                        else offBottom.push(item);
+                    }
+                    return;
+                }
+                if (y < 26) {
+                    offTop.push(item);
+                } else if (y > plotH - 18) {
+                    offBottom.push(item);
+                } else {
+                    visiblePills.push({ ...item, y });
+                }
+            };
+
+            if (position) {
+                const isLong = String(position.side || 'long').toLowerCase() === 'long';
+                const dir = isLong ? 1 : -1;
+                const entry = Number(position.entryPrice);
+                const qty = Math.abs(Number(position.quantity || 0));
+                const lev = Math.max(1, Number(position.leverage || 1));
+                const sl = Number(position.stopLoss);
+                const tp = Number(position.profitTarget ?? position.takeProfit);
+                const pnl = Number.isFinite(Number(position.unrealizedPnl))
+                    ? Number(position.unrealizedPnl)
+                    : (markPrice > 0 && entry > 0 ? (markPrice - entry) * qty * dir : 0);
+                const margin = Number(position.openValue ?? position.marginUsdt ?? ((qty * entry) / lev));
+                const roe = margin > 0 ? (pnl / margin) * 100 : 0;
+                const pnlCls = pnl >= 0 ? 'is-up' : 'is-down';
+                const sideLabel = isLong ? t('多') : t('空');
+
+                if (Number.isFinite(entry) && entry > 0) {
+                    classifyItem({
+                        kind: 'entry',
+                        priority: 1,
+                        price: entry,
+                        cls: isLong ? 'is-entry-long' : 'is-entry-short',
+                        chipCls: 'is-entry',
+                        shortText: `${sideLabel} ${lev}x $${formatPrice(entry)}`,
+                        html: `
+                            <span class="tck-pill-badge ${isLong ? 'is-long' : 'is-short'}">${esc(sideLabel)} ${esc(lev)}x</span>
+                            <span>${esc(formatQty(qty))}</span>
+                            <span class="tck-pill-pnl ${pnlCls}">${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)} (${roe >= 0 ? '+' : ''}${roe.toFixed(1)}%)</span>
+                            ${typeof onManagePosition === 'function' ? `<button type="button" class="tck-pill-btn" data-tck-manage="1">${esc(t('管理'))}</button>` : ''}
+                        `,
+                    });
+                }
+
+                if (Number.isFinite(sl) && sl > 0) {
+                    const riskUsdt = entry > 0 ? Math.abs(entry - sl) * qty : 0;
+                    const slPctFromEntry = entry > 0 ? ((sl - entry) * dir / entry) * 100 : 0;
+                    const isProfitLock = slPctFromEntry > 0;
+                    const distFromMark = markPrice > 0 ? ((sl - markPrice) / markPrice) * 100 : 0;
+                    const hasNativeSl = Boolean(position.nativeStopOrderId);
+                    const amountText = isProfitLock
+                        ? `+$${riskUsdt.toFixed(2)}`
+                        : `-$${riskUsdt.toFixed(2)}`;
+                    classifyItem({
+                        kind: 'sl',
+                        priority: 2,
+                        price: sl,
+                        cls: 'is-sl',
+                        chipCls: 'is-sl',
+                        shortText: `${t('止损')} $${formatPrice(sl)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%)`,
+                        html: `
+                            <span class="tck-pill-badge is-sl">${esc(isProfitLock ? t('保本损') : t('止损'))}</span>
+                            <span>${esc(amountText)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%)</span>
+                            ${hasNativeSl ? `<span class="tck-pill-sync" title="${esc(t('已同步交易所原生止损'))}">${esc(t('原生'))}</span>` : ''}
+                        `,
+                    });
+                }
+
+                if (Number.isFinite(tp) && tp > 0) {
+                    const gainUsdt = entry > 0 ? Math.abs(tp - entry) * qty : 0;
+                    const distFromMark = markPrice > 0 ? ((tp - markPrice) / markPrice) * 100 : 0;
+                    const rr = sl > 0 && Math.abs(entry - sl) > 0 ? Math.abs(tp - entry) / Math.abs(entry - sl) : 0;
+                    const hasNativeTp = Boolean(position.nativeTpOrderId);
+                    classifyItem({
+                        kind: 'tp',
+                        priority: 3,
+                        price: tp,
+                        cls: 'is-tp',
+                        chipCls: 'is-tp',
+                        shortText: `${t('止盈')} $${formatPrice(tp)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%${rr > 0 ? ` · ${rr.toFixed(1)}R` : ''})`,
+                        html: `
+                            <span class="tck-pill-badge is-tp">${esc(t('止盈'))}</span>
+                            <span>+$${gainUsdt.toFixed(2)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%${rr > 0 ? ` · ${rr.toFixed(1)}R` : ''})</span>
+                            ${hasNativeTp ? `<span class="tck-pill-sync" title="${esc(t('已同步交易所原生止盈'))}">${esc(t('原生'))}</span>` : ''}
+                        `,
+                    });
+                }
+            }
+
+            // 活动普通限价单胶囊
+            for (const o of getDedupedOrders()) {
+                const px = Number(o.limitPrice ?? o.price ?? o.stopPrice);
+                if (!Number.isFinite(px) || px <= 0) continue;
+                const isSell = String(o.orderSide || o.side || '').toLowerCase() === 'sell' || String(o.side || '').toLowerCase() === 'short';
+                const tag = o.reduceOnly
+                    ? (isSell ? t('平多挂单') : t('平空挂单'))
+                    : `GTX ${isSell ? t('卖空') : t('买多')}`;
+                const oid = String(o.id || o.orderId || '');
+                classifyItem({
+                    kind: 'order',
+                    priority: 4,
+                    price: px,
+                    cls: o.reduceOnly ? 'is-order-reduce' : 'is-order',
+                    chipCls: 'is-entry',
+                    shortText: `${tag} $${formatPrice(px)}`,
+                    html: `
+                        <span class="tck-pill-badge is-order">${esc(tag)}</span>
+                        <span>${esc(formatQty(o.quantity))} @ ${esc(formatPrice(px))}</span>
+                        ${oid && typeof onCancelOrder === 'function' ? `<button type="button" class="tck-pill-btn is-danger" data-tck-cancel-order="${esc(oid)}" title="${esc(t('撤单'))}">&times;</button>` : ''}
+                    `,
+                });
+            }
+
+            // 抽屉实时预览虚线胶囊
+            if (previewSpec) {
+                const pSl = Number(previewSpec.stopLoss);
+                const pTp = Number(previewSpec.takeProfit);
+                if (Number.isFinite(pSl) && pSl > 0) {
+                    classifyItem({
+                        kind: 'preview-sl',
+                        priority: 0,
+                        price: pSl,
+                        cls: 'is-preview-sl',
+                        chipCls: 'is-sl',
+                        shortText: `${t('预览止损')} $${formatPrice(pSl)}`,
+                        html: `<span>${esc(t('预览止损'))} $${esc(formatPrice(pSl))}</span>`,
+                    });
+                }
+                if (Number.isFinite(pTp) && pTp > 0) {
+                    classifyItem({
+                        kind: 'preview-tp',
+                        priority: 0,
+                        price: pTp,
+                        cls: 'is-preview-tp',
+                        chipCls: 'is-tp',
+                        shortText: `${t('预览止盈')} $${formatPrice(pTp)}`,
+                        html: `<span>${esc(t('预览止盈'))} $${esc(formatPrice(pTp))}</span>`,
+                    });
+                }
+            }
+
+            // 垂直防重叠错排（按 HUD 实际高度动态留白，手机两行 HUD 也不压胶囊与顶部越界条）
+            const hudBottom = showOhlcHud && hudEl && !hudEl.hidden
+                ? (hudEl.offsetTop + hudEl.offsetHeight + 14)
+                : 16;
+            visiblePills.sort((a, b) => a.y - b.y || a.priority - b.priority);
+            const minTop = Math.max(showOhlcHud ? 44 : 16, hudBottom);
+            const maxBottom = Math.max(minTop + 20, plotH - 34);
+            for (let i = 0; i < visiblePills.length; i++) {
+                let targetY = Math.max(minTop, Math.min(maxBottom, visiblePills[i].y));
+                if (i > 0 && targetY - visiblePills[i - 1].renderY < 24) {
+                    targetY = Math.min(maxBottom, visiblePills[i - 1].renderY + 24);
+                }
+                visiblePills[i].renderY = targetY;
+            }
+
+            linesLayer.innerHTML = visiblePills.map((item) => {
+                const avoidTvLogo = item.renderY > plotH - 44 ? ';left:46px' : '';
+                return `<div class="tck-pill ${item.cls}" style="top:${item.renderY.toFixed(1)}px${avoidTvLogo}">${item.html}</div>`;
+            }).join('');
+
+            topDock.style.top = `${Math.max(36, hudBottom - 8)}px`;
+            topDock.innerHTML = offTop.map((item) => `
+                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8593; ${esc(item.shortText)}</button>
+            `).join('');
+
+            bottomDock.innerHTML = offBottom.map((item) => `
+                <button type="button" class="tck-offscreen-chip ${item.chipCls}" data-tck-focus-price="1" title="${esc(t('点击重置价格轴将其纳入视野'))}">&#8595; ${esc(item.shortText)}</button>
+            `).join('');
+        }
+
+        // ---- 4. 统一精简历史开平仓标记与悬浮明细卡 ----
+        function findCandleTimeForTrade(tsSec) {
+            if (!candles.length || !Number.isFinite(tsSec)) return null;
+            const firstT = Number(candles[0].time);
+            const lastT = Number(candles[candles.length - 1].time);
+            const step = candles.length > 1 ? Math.max(60, Number(candles[1].time) - firstT) : 900;
+            if (tsSec < firstT - step || tsSec > lastT + step) return null;
+            // 二分找到所属 K 线
+            let lo = 0, hi = candles.length - 1, ans = 0;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (Number(candles[mid].time) <= tsSec) {
+                    ans = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return candles[ans];
+        }
+
+        function renderTrades() {
+            if (!tradesLayer) return;
+            tradesLayer.classList.toggle('is-hidden', !tradesVisible);
+            if (!tradesVisible || !candles.length || !trades.length) {
+                tradesLayer.innerHTML = '';
+                hideTradePopover();
+                return;
+            }
+            const { left, top, plotW, plotH } = getPlotMetrics();
+            if (plotW <= 20 || plotH <= 20) return;
+            tradesLayer.style.left = `${left}px`;
+            tradesLayer.style.top = `${top}px`;
+            tradesLayer.style.width = `${plotW}px`;
+            tradesLayer.style.height = `${plotH}px`;
+
+            const groups = new Map();
+            for (const tr of trades) {
+                const rawTs = tr.timestamp ?? tr.time ?? tr.createdAt;
+                const ms = typeof rawTs === 'number' ? (rawTs > 1e11 ? rawTs : rawTs * 1000) : Date.parse(String(rawTs || ''));
+                if (!Number.isFinite(ms)) continue;
+                const candle = findCandleTimeForTrade(Math.floor(ms / 1000));
+                if (!candle) continue;
+                const isClose = String(tr.type || '').toLowerCase() === 'close';
+                const key = `${candle.time}:${isClose ? 'c' : 'o'}`;
+                if (!groups.has(key)) groups.set(key, { candle, isClose, items: [] });
+                groups.get(key).items.push({ ...tr, _ms: ms });
+            }
+
+            const timeScale = chart.timeScale();
+            const frag = document.createDocumentFragment();
+            for (const g of groups.values()) {
+                const x = timeScale.timeToCoordinate(Number(g.candle.time));
+                if (x === null || x < 8 || x > plotW - 8) continue;
+                const first = g.items[0];
+                const isLong = String(first.side || '').toLowerCase() === 'long';
+                const anchorPrice = g.isClose
+                    ? (isLong ? Number(g.candle.high) : Number(g.candle.low))
+                    : (isLong ? Number(g.candle.low) : Number(g.candle.high));
+                const rawY = series.priceToCoordinate(anchorPrice);
+                if (rawY === null || !Number.isFinite(rawY)) continue;
+                const offset = g.isClose ? (isLong ? -14 : 14) : (isLong ? 14 : -14);
+                const y = Math.max(20, Math.min(plotH - 14, rawY + offset));
+
+                let cls = 'is-close-flat';
+                let glyph = '●';
+                if (!g.isClose) {
+                    cls = isLong ? 'is-open-long' : 'is-open-short';
+                    glyph = isLong ? '▲' : '▼';
+                } else {
+                    const totalPnl = g.items.reduce((s, r) => s + (Number(r.pnl ?? r.realizedPnl) || 0), 0);
+                    cls = totalPnl > 0 ? 'is-close-win' : totalPnl < 0 ? 'is-close-loss' : 'is-close-flat';
+                    glyph = totalPnl > 0 ? '✓' : totalPnl < 0 ? '✕' : '●';
+                }
+                const isActive = activeTradeId && g.items.some((r) => String(r.id) === String(activeTradeId));
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `tck-trade-dot ${cls}${isActive ? ' is-active' : ''}`;
+                btn.style.left = `${x.toFixed(1)}px`;
+                btn.style.top = `${y.toFixed(1)}px`;
+                btn.innerHTML = `<span>${glyph}</span>${g.items.length > 1 ? `<span>${g.items.length}</span>` : ''}`;
+                const show = () => showTradePopover(g.items, left + x, top + y, plotW, plotH);
+                btn.addEventListener('mouseenter', show);
+                btn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    activeTradeId = first.id;
+                    show();
+                    if (typeof onSelectTrade === 'function') onSelectTrade(first, g.items);
+                });
+                frag.appendChild(btn);
+            }
+            tradesLayer.replaceChildren(frag);
+        }
+
+        function showTradePopover(items, absX, absY, plotW, plotH) {
+            if (!popoverEl || !items?.length) return;
+            const rows = items.slice(0, 6).map((tr) => {
+                const isClose = String(tr.type || '').toLowerCase() === 'close';
+                const isLong = String(tr.side || '').toLowerCase() === 'long';
+                const act = isClose
+                    ? (isLong ? t('平多') : t('平空'))
+                    : (isLong ? t('开多') : t('开空'));
+                const px = formatPrice(tr.price);
+                const qty = formatQty(tr.quantity);
+                const pnlRaw = tr.pnl ?? tr.realizedPnl;
+                const hasPnl = isClose && pnlRaw != null && Number.isFinite(Number(pnlRaw));
+                const pnlNum = hasPnl ? Number(pnlRaw) : 0;
+                const tagCls = isClose ? (pnlNum >= 0 ? 'is-up' : 'is-down') : (isLong ? 'is-up' : 'is-down');
+                return `
+                    <div class="tck-trade-pop-row">
+                        <span class="tck-trade-pop-tag ${tagCls}">${esc(act)} · ${esc(qty)}</span>
+                        <span>$${esc(px)}${hasPnl ? ` · <strong class="${pnlNum >= 0 ? 'tck-trade-pop-tag is-up' : 'tck-trade-pop-tag is-down'}">${pnlNum >= 0 ? '+' : '-'}$${Math.abs(pnlNum).toFixed(2)}</strong>` : ''}</span>
+                    </div>
+                `;
+            }).join('');
+            const timeStr = formatBeijingFullTime(Math.floor(items[0]._ms / 1000));
+            popoverEl.innerHTML = `
+                <div class="tck-trade-pop-head">
+                    <span>${esc(timeStr)}</span>
+                    <span>${esc(t('{count} 笔成交', { count: items.length }))}</span>
+                </div>
+                ${rows}
+            `;
+            popoverEl.hidden = false;
+            const popW = Math.min(270, popoverEl.offsetWidth || 220);
+            const popH = popoverEl.offsetHeight || 80;
+            const posX = Math.max(10, Math.min(plotW - popW - 8, absX + 12));
+            const posY = Math.max(10, Math.min(plotH - popH - 8, absY - popH / 2));
+            popoverEl.style.left = `${posX}px`;
+            popoverEl.style.top = `${posY}px`;
+        }
+
+        function hideTradePopover() {
+            if (popoverEl) popoverEl.hidden = true;
+        }
+
+        function renderAllOverlays() {
+            renderHud();
+            renderLinePills();
+            renderTrades();
+        }
+
+        // ---- 5. 事件委托（管理仓位 / 图内撤单 / 越界点击自动缩放） ----
+        root.addEventListener('click', (ev) => {
+            const manageBtn = ev.target.closest('[data-tck-manage="1"]');
+            if (manageBtn && position && typeof onManagePosition === 'function') {
+                ev.stopPropagation();
+                onManagePosition(position);
+                return;
+            }
+            const cancelBtn = ev.target.closest('[data-tck-cancel-order]');
+            if (cancelBtn && typeof onCancelOrder === 'function') {
+                ev.stopPropagation();
+                const id = cancelBtn.dataset.tckCancelOrder;
+                const ord = orders.find((o) => String(o.id || o.orderId) === String(id));
+                if (ord) onCancelOrder(ord);
+                return;
+            }
+            const focusBtn = ev.target.closest('[data-tck-focus-price="1"]');
+            if (focusBtn) {
+                ev.stopPropagation();
+                try {
+                    chart.priceScale('right').applyOptions({ autoScale: true });
+                    chart.timeScale().fitContent();
+                } catch {}
+                scheduleRender();
+            }
+        });
+
+        host.addEventListener('mouseleave', () => {
+            hoverCandle = null;
+            renderHud();
+            hideTradePopover();
+        });
+
+        // 订阅图表交互与缩放
+        const timeScale = chart.timeScale();
+        timeScale.subscribeVisibleLogicalRangeChange?.(scheduleRender);
+        timeScale.subscribeVisibleTimeRangeChange?.(scheduleRender);
+        timeScale.subscribeSizeChange?.(scheduleRender);
+        chart.subscribeCrosshairMove?.((param) => {
+            if (typeof pickHoverCallback === 'function' && param?.point && series.coordinateToPrice) {
+                const hp = series.coordinateToPrice(param.point.y);
+                if (Number.isFinite(hp) && hp > 0) pickHoverCallback(hp);
+            }
+            const bar = param?.seriesData?.get?.(series);
+            if (bar && Number.isFinite(Number(bar.close))) {
+                const match = candles.find((c) => Number(c.time) === Number(param.time));
+                hoverCandle = match ? { ...bar, volume: match.volume, time: param.time } : { ...bar, time: param.time };
+            } else {
+                hoverCandle = null;
+            }
+            renderHud();
+        });
+        chart.subscribeClick?.((param) => {
+            if (typeof pickCallback === 'function' && param?.point && series.coordinateToPrice) {
+                const picked = series.coordinateToPrice(param.point.y);
+                if (Number.isFinite(picked) && picked > 0) {
+                    const cb = pickCallback;
+                    setPricePicker(null, null);
+                    cb(picked);
+                    return;
+                }
+            }
+            hideTradePopover();
+        });
+
+        const onPtrDown = () => { dragging = true; };
+        const onPtrMove = () => { if (dragging) scheduleRender(); };
+        const onPtrUp = () => { if (dragging) { dragging = false; scheduleRender(); } };
+        container.addEventListener('pointerdown', onPtrDown, { passive: true });
+        window.addEventListener('pointermove', onPtrMove, { passive: true });
+        window.addEventListener('pointerup', onPtrUp, { passive: true });
+
+        document.addEventListener('quant:locale', () => scheduleRender());
+
+        function setPricePicker(onPick, onHover) {
+            pickCallback = typeof onPick === 'function' ? onPick : null;
+            pickHoverCallback = typeof onHover === 'function' ? onHover : null;
+            container.classList.toggle('tck-price-picking', Boolean(pickCallback));
+            container.style.cursor = pickCallback ? 'crosshair' : '';
+            if (domPickHandler) {
+                container.removeEventListener('click', domPickHandler, true);
+                domPickHandler = null;
+            }
+            if (pickCallback) {
+                domPickHandler = (ev) => {
+                    if (typeof pickCallback !== 'function' || !series.coordinateToPrice) return;
+                    const rect = container.getBoundingClientRect();
+                    const y = ev.clientY - rect.top;
+                    if (y < 0 || y > rect.height) return;
+                    const picked = series.coordinateToPrice(y);
+                    if (Number.isFinite(picked) && picked > 0) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        const cb = pickCallback;
+                        setPricePicker(null, null);
+                        cb(picked);
+                    }
+                };
+                container.addEventListener('click', domPickHandler, true);
+            }
+        }
+
+        return {
+            setCandles(next) {
+                candles = Array.isArray(next) ? next : [];
+                hoverCandle = null;
+                scheduleRender();
+            },
+            setPosition(next) {
+                position = next || null;
+                syncPriceLines();
+                scheduleRender();
+            },
+            setOrders(next) {
+                orders = Array.isArray(next) ? next : [];
+                syncPriceLines();
+                scheduleRender();
+            },
+            setTrades(next) {
+                trades = Array.isArray(next) ? next : [];
+                scheduleRender();
+            },
+            setTradesVisible(visible) {
+                tradesVisible = Boolean(visible);
+                scheduleRender();
+            },
+            setActiveTradeId(id) {
+                activeTradeId = id || null;
+                scheduleRender();
+            },
+            setPreviewLines(spec) {
+                previewSpec = spec || null;
+                syncPriceLines();
+                scheduleRender();
+            },
+            setPricePicker,
+            refresh: scheduleRender,
+            getContainer: () => container,
+            destroy() {
+                setPricePicker(null, null);
+                container.removeEventListener('pointerdown', onPtrDown);
+                window.removeEventListener('pointermove', onPtrMove);
+                window.removeEventListener('pointerup', onPtrUp);
+                for (const item of priceLines.values()) {
+                    try { series.removePriceLine(item.line); } catch {}
+                }
+                priceLines.clear();
+                root.remove();
+            },
+        };
+    }
+
+    window.QuantUI = window.QuantUI || {};
+    window.QuantUI.TradingChartKit = {
+        PALETTE,
+        createChartOptions,
+        createCandleSeriesOptions,
+        createVolumeSeriesOptions,
+        mapVolumeBars,
+        attachOverlay,
+        formatBeijingAxisTime,
+        formatBeijingFullTime,
+    };
+})();

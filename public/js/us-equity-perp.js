@@ -41,6 +41,8 @@
 		backtestResult: null,
 		chart: null,
 		candleSeries: null,
+		volumeSeries: null,
+		chartKit: null,
 		extremaOverlay: null,
 		priceLines: [],
 		recommendedWatchlist: null,
@@ -606,44 +608,88 @@
 		const container = el("equity-kline-canvas");
 		if (!container || !window.LightweightCharts) return false;
 		if (!state.chart) {
-			state.chart = window.LightweightCharts.createChart(container, {
-				width: Math.max(260, container.clientWidth || 520),
-				height: container.clientHeight || 360,
-				layout: {
-					background: { color: "transparent" },
-					textColor: "#94a3b8",
-					fontSize: 11,
-				},
-				grid: {
-					vertLines: { color: "rgba(148, 163, 184, 0.08)" },
-					horzLines: { color: "rgba(148, 163, 184, 0.08)" },
-				},
-				rightPriceScale: {
-					borderColor: "rgba(148, 163, 184, 0.2)",
-				},
-				timeScale: {
-					borderColor: "rgba(148, 163, 184, 0.2)",
-					timeVisible: true,
-					secondsVisible: false,
-				},
-				crosshair: { mode: 0 },
-			});
+			const kit = window.QuantUI?.TradingChartKit;
+			const chartOpts = kit
+				? kit.createChartOptions({
+						width: Math.max(260, container.clientWidth || 520),
+						height: container.clientHeight || 360,
+					})
+				: {
+						width: Math.max(260, container.clientWidth || 520),
+						height: container.clientHeight || 360,
+						layout: {
+							background: { color: "#050b14" },
+							textColor: "rgba(198, 214, 228, 0.78)",
+							fontSize: 11,
+						},
+						grid: {
+							vertLines: { color: "rgba(125, 165, 195, 0.065)" },
+							horzLines: { color: "rgba(125, 165, 195, 0.065)" },
+						},
+						rightPriceScale: {
+							borderColor: "rgba(125, 165, 195, 0.18)",
+							scaleMargins: { top: 0.12, bottom: 0.2 },
+						},
+						timeScale: {
+							borderColor: "rgba(125, 165, 195, 0.18)",
+							timeVisible: true,
+							secondsVisible: false,
+						},
+						crosshair: { mode: 0 },
+					};
+			state.chart = window.LightweightCharts.createChart(container, chartOpts);
+			const candleOpts = kit
+				? kit.createCandleSeriesOptions({ formatPrice: (price) => fmtPrice(price) })
+				: {
+						upColor: "#0ecb81",
+						downColor: "#f6465d",
+						borderVisible: true,
+						borderUpColor: "#0ecb81",
+						borderDownColor: "#f6465d",
+						wickUpColor: "#0ecb81",
+						wickDownColor: "#f6465d",
+					};
 			state.candleSeries =
 				typeof state.chart.addCandlestickSeries === "function"
-					? state.chart.addCandlestickSeries({
-							upColor: "#22c55e",
-							downColor: "#ef4444",
-							borderVisible: false,
-							wickUpColor: "#22c55e",
-							wickDownColor: "#ef4444",
-						})
-					: state.chart.addSeries(window.LightweightCharts.CandlestickSeries, {
-							upColor: "#22c55e",
-							downColor: "#ef4444",
-							borderVisible: false,
-							wickUpColor: "#22c55e",
-							wickDownColor: "#ef4444",
-						});
+					? state.chart.addCandlestickSeries(candleOpts)
+					: state.chart.addSeries(window.LightweightCharts.CandlestickSeries, candleOpts);
+			const volOpts = kit
+				? kit.createVolumeSeriesOptions()
+				: {
+						color: "rgba(14, 203, 129, 0.28)",
+						priceFormat: { type: "volume" },
+						priceScaleId: "volume",
+						lastValueVisible: false,
+						priceLineVisible: false,
+						scaleMargins: { top: 0.83, bottom: 0 },
+					};
+			state.volumeSeries =
+				typeof state.chart.addHistogramSeries === "function"
+					? state.chart.addHistogramSeries(volOpts)
+					: window.LightweightCharts.HistogramSeries
+						? state.chart.addSeries(window.LightweightCharts.HistogramSeries, volOpts)
+						: null;
+			try {
+				state.chart.priceScale("volume")?.applyOptions({
+					scaleMargins: { top: 0.83, bottom: 0 },
+					borderVisible: false,
+				});
+			} catch {}
+			state.chartKit =
+				kit?.attachOverlay({
+					chart: state.chart,
+					series: state.candleSeries,
+					container,
+					formatPrice: (price) => fmtPrice(price),
+					onManagePosition: (pos) => {
+						if (pos && window.PositionOpsDrawer) {
+							window.PositionOpsDrawer.openPosition({ ...pos, assetClass: "us_equity" }, "protection");
+						}
+					},
+					onCancelOrder: (ord) => {
+						if (ord?.id) void cancelRestingOrder(ord.id, ord.symbol);
+					},
+				}) || null;
 			state.extremaOverlay =
 				window.QuantUI?.KlineExtremaOverlay?.attach({
 					chart: state.chart,
@@ -666,6 +712,7 @@
 		const h = container.clientHeight;
 		if (w > 20 && h > 20) {
 			state.chart.applyOptions({ width: w, height: h });
+			state.chartKit?.refresh();
 			state.extremaOverlay?.refresh();
 		}
 	}
@@ -679,6 +726,8 @@
 				emptyEl.textContent = t("暂无 K 线数据");
 			}
 			if (state.candleSeries) state.candleSeries.setData([]);
+			if (state.volumeSeries) state.volumeSeries.setData([]);
+			state.chartKit?.setCandles([]);
 			state.extremaOverlay?.setCandles([]);
 			return;
 		}
@@ -702,18 +751,33 @@
 				high: Number(row.high),
 				low: Number(row.low),
 				close: Number(row.close),
+				volume: Number(row.volume || 0),
 			});
 		}
 		if (!mapped.length) {
 			if (emptyEl) emptyEl.hidden = false;
+			state.chartKit?.setCandles([]);
 			state.extremaOverlay?.setCandles([]);
 			return;
 		}
 		if (emptyEl) emptyEl.hidden = true;
-		state.candleSeries.setData(mapped);
+		state.candleSeries.setData(mapped.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
+		if (state.volumeSeries) {
+			const kit = window.QuantUI?.TradingChartKit;
+			state.volumeSeries.setData(
+				kit
+					? kit.mapVolumeBars(mapped)
+					: mapped.map((c) => ({
+							time: c.time,
+							value: Math.max(0, c.volume || 0),
+							color: c.close >= c.open ? "rgba(14, 203, 129, 0.28)" : "rgba(246, 70, 93, 0.28)",
+						})),
+			);
+		}
 		renderChartOverlays();
 		state.chart.timeScale().fitContent();
 		resizeChart();
+		state.chartKit?.setCandles(mapped);
 		state.extremaOverlay?.setCandles(mapped);
 	}
 
@@ -734,6 +798,9 @@
 		const legendEl = el("equity-chart-overlay-legend");
 		clearChartPriceLines();
 		if (!state.candleSeries || !state.status) {
+			state.chartKit?.setPosition(null);
+			state.chartKit?.setOrders([]);
+			state.chartKit?.setTrades([]);
 			if (legendEl) {
 				legendEl.hidden = true;
 				legendEl.innerHTML = "";
@@ -745,6 +812,18 @@
 		const resting = (state.status.restingOrders || []).filter(
 			(o) => o.symbol === sym && ["open", "preparing", "uncertain"].includes(o.status),
 		);
+		const symbolTrades = (state.status.state?.trades || []).filter((tr) => tr.symbol === sym);
+
+		if (state.chartKit) {
+			state.chartKit.setPosition(positions[0] || null);
+			state.chartKit.setOrders(resting);
+			state.chartKit.setTrades(symbolTrades);
+			if (legendEl) {
+				legendEl.hidden = true;
+				legendEl.innerHTML = "";
+			}
+			return;
+		}
 		const lineStyle = window.LightweightCharts?.LineStyle || { Solid: 0, Dotted: 1, Dashed: 2, LargeDashed: 3 };
 		const legendItems = [];
 
@@ -2336,6 +2415,22 @@
 		if (dashActive) void fetchDashboardSummaryOnly();
 	}, 30000);
 
+	function setPositionOpsPricePicker(callback, hoverCallback) {
+		state.chartKit?.setPricePicker(callback, hoverCallback);
+	}
+
+	function setPositionOpsPreviewLines(spec) {
+		if (!state.chartKit) return;
+		if (!spec || String(spec.symbol || "").toUpperCase() !== String(state.selectedSymbol || "").toUpperCase()) {
+			state.chartKit.setPreviewLines(null);
+			return;
+		}
+		state.chartKit.setPreviewLines({
+			stopLoss: spec.stopLoss,
+			takeProfit: spec.takeProfit,
+		});
+	}
+
 	window.UsEquityPerp = {
 		load,
 		refresh: (opts = {}) => load({ force: true, ...opts }),
@@ -2343,6 +2438,8 @@
 		resizeChart,
 		syncBacktestPanel,
 		jumpToBacktest: jumpToUsEquityBacktest,
+		setPositionOpsPricePicker,
+		setPositionOpsPreviewLines,
 		getState: () => state,
 	};
 })();
