@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-overview-a3">
+<html lang="zh-CN" data-asset-version="20261217-pos-ops1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261216-kline-extrema1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261217-pos-ops1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -32,6 +32,7 @@
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261215-quick-copilot3">
+    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pos-ops1">
 </head>
 <body data-auth-locked>
 
@@ -630,10 +631,13 @@
                                 <div id="portfolio-open-orders-panel" class="portfolio-open-orders-section" aria-labelledby="portfolio-open-orders-title">
                                     <div class="portfolio-open-orders-header">
                                         <div class="portfolio-open-orders-title-wrap">
-                                            <span id="portfolio-open-orders-title" class="portfolio-open-orders-title">当前挂单</span>
+                                            <span id="portfolio-open-orders-title" class="portfolio-open-orders-title" data-i18n>当前挂单</span>
                                             <span id="portfolio-open-orders-count" class="portfolio-open-orders-count">0</span>
                                         </div>
-                                        <span id="portfolio-open-orders-status" class="portfolio-open-orders-status" role="status" aria-live="polite"></span>
+                                        <div class="portfolio-open-orders-header-actions">
+                                            <span id="portfolio-open-orders-status" class="portfolio-open-orders-status" role="status" aria-live="polite"></span>
+                                            <button type="button" id="portfolio-cancel-all-orders-btn" class="cyber-btn btn-danger portfolio-open-order-mini-btn" hidden data-i18n data-i18n-attrs title="仅撤销普通限价挂单，原生止损保护单将自动保留">全部撤单</button>
+                                        </div>
                                     </div>
                                     <div id="open-orders-list" class="portfolio-open-orders-list">
                                         <div class="portfolio-open-orders-empty">暂无活动挂单</div>
@@ -5311,6 +5315,271 @@
         </div>
     </div>
 
+    <!-- POSITION MANUAL OPERATIONS DRAWER -->
+    <div id="pos-ops-backdrop" class="pos-ops-backdrop" aria-hidden="true"></div>
+    <aside id="pos-ops-drawer" class="pos-ops-drawer" role="dialog" aria-modal="false" aria-hidden="true" aria-labelledby="pos-ops-symbol">
+        <div class="pos-ops-header">
+            <div class="pos-ops-title-block">
+                <div class="pos-ops-symbol-row">
+                    <span id="pos-ops-symbol" class="pos-ops-symbol" translate="no">--</span>
+                    <span id="pos-ops-side-badge" class="tag">--</span>
+                    <span id="pos-ops-lev-badge" class="tag" translate="no">--</span>
+                    <span id="pos-ops-asset-badge" class="pos-ops-asset-badge">--</span>
+                </div>
+                <div id="pos-ops-submeta" class="pos-ops-submeta"></div>
+            </div>
+            <button type="button" id="pos-ops-close" class="cyber-btn btn-muted pos-ops-close-btn" data-readonly-exempt="1" aria-label="关闭">&times;</button>
+        </div>
+
+        <div class="pos-ops-summary-strip mono">
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>入场均价</span><span id="pos-ops-stat-entry" class="pos-ops-stat-val">--</span></div>
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>当前标记价</span><span id="pos-ops-stat-mark" class="pos-ops-stat-val">--</span></div>
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>持仓数量</span><span id="pos-ops-stat-qty" class="pos-ops-stat-val">--</span></div>
+            <div class="pos-ops-stat"><span class="pos-ops-stat-label" data-i18n>未实现盈亏</span><span id="pos-ops-stat-pnl" class="pos-ops-stat-val">--</span></div>
+        </div>
+
+        <div class="pos-ops-tabs" role="tablist">
+            <button type="button" class="pos-ops-tab is-active" data-pos-ops-tab="protection" role="tab" aria-selected="true" data-i18n>止盈止损</button>
+            <button type="button" class="pos-ops-tab" data-pos-ops-tab="reduce" role="tab" aria-selected="false" data-i18n>减仓平仓</button>
+            <button type="button" class="pos-ops-tab" data-pos-ops-tab="add" role="tab" aria-selected="false" data-i18n>主动加仓</button>
+            <button type="button" class="pos-ops-tab" data-pos-ops-tab="timeout" role="tab" aria-selected="false" data-i18n>时限与托管</button>
+        </div>
+
+        <div class="pos-ops-body custom-scroll">
+            <div id="pos-ops-pick-banner" class="pos-ops-pick-banner" hidden>
+                <span id="pos-ops-pick-label"></span>
+                <button type="button" id="pos-ops-pick-cancel" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>取消取价</button>
+            </div>
+            <div id="pos-ops-status" class="pos-ops-status-msg" role="status" aria-live="polite" hidden></div>
+
+            <!-- Panel 1: 止盈止损 -->
+            <div class="pos-ops-panel is-active" data-pos-ops-panel="protection">
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row">
+                        <label for="pos-ops-sl-input" data-i18n>止损价（必填，同步交易所原生止损）</label>
+                        <button type="button" class="pos-ops-chip" data-pos-pick-price="sl" data-i18n>点图取价</button>
+                    </div>
+                    <div class="pos-ops-input-row">
+                        <input type="number" step="any" id="pos-ops-sl-input" class="cyber-input mono" placeholder="输入止损价">
+                    </div>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" id="pos-ops-btn-breakeven" class="pos-ops-chip" data-i18n>一键保本</button>
+                        <button type="button" class="pos-ops-chip" data-sl-pct="1" translate="no">±1%</button>
+                        <button type="button" class="pos-ops-chip" data-sl-pct="2" translate="no">±2%</button>
+                        <button type="button" class="pos-ops-chip" data-sl-pct="3" translate="no">±3%</button>
+                    </div>
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row">
+                        <label for="pos-ops-tp-input" data-i18n>止盈价（可选，留空不设硬止盈）</label>
+                        <button type="button" class="pos-ops-chip" data-pos-pick-price="tp" data-i18n>点图取价</button>
+                    </div>
+                    <div class="pos-ops-input-row">
+                        <input type="number" step="any" id="pos-ops-tp-input" class="cyber-input mono" placeholder="输入止盈价（可留空）">
+                    </div>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" class="pos-ops-chip" data-tp-r="1.5" translate="no">+1.5R</button>
+                        <button type="button" class="pos-ops-chip" data-tp-r="2" translate="no">+2R</button>
+                        <button type="button" class="pos-ops-chip" data-tp-r="3" translate="no">+3R</button>
+                        <button type="button" id="pos-ops-btn-clear-tp" class="pos-ops-chip is-danger" data-i18n>清空止盈</button>
+                    </div>
+                </div>
+
+                <div class="pos-ops-preview-card mono">
+                    <div class="pos-ops-preview-grid">
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预计最大止损风险</span><span id="pos-ops-sl-risk-val" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>止损距当前价</span><span id="pos-ops-sl-dist-val" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预计盈亏比 / 目标盈利</span><span id="pos-ops-tp-rr-val" class="pos-ops-preview-v">--</span></div>
+                    </div>
+                </div>
+
+                <div id="pos-ops-sl-widen-warn" class="pos-ops-warn-box" hidden></div>
+
+                <label class="pos-ops-check-row">
+                    <input type="checkbox" id="pos-ops-pause-auto">
+                    <span data-i18n>暂停该仓后台自动追踪/保本/趋势反转（默认不勾选，改动后仍允许后台自动管理）</span>
+                </label>
+
+                <div class="pos-ops-footer-actions">
+                    <button type="button" id="pos-ops-save-protection" class="cyber-btn" data-pos-write-action="1" data-i18n>保存并同步原生止损</button>
+                    <button type="button" id="pos-ops-verify-protection" class="cyber-btn btn-muted" data-pos-write-action="1" data-i18n>一键核验原生止损</button>
+                </div>
+            </div>
+
+            <!-- Panel 2: 减仓平仓 -->
+            <div class="pos-ops-panel" data-pos-ops-panel="reduce">
+                <div class="pos-ops-segmented">
+                    <button type="button" class="pos-ops-seg-btn is-active" data-reduce-mode="market" data-i18n>市价立即平仓</button>
+                    <button type="button" class="pos-ops-seg-btn" data-reduce-mode="limit" data-i18n>限价只减仓 (GTX)</button>
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row"><label for="pos-ops-reduce-pct" data-i18n>减仓比例 (%)</label></div>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" class="pos-ops-chip" data-reduce-pct="25">25%</button>
+                        <button type="button" class="pos-ops-chip is-active" data-reduce-pct="50">50%</button>
+                        <button type="button" class="pos-ops-chip" data-reduce-pct="75">75%</button>
+                        <button type="button" class="pos-ops-chip is-danger" data-reduce-pct="100">100%</button>
+                    </div>
+                    <input type="number" min="1" max="100" step="1" id="pos-ops-reduce-pct" class="cyber-input mono" value="50">
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row"><label for="pos-ops-reduce-qty" data-i18n>或指定精确减仓数量（留空按比例）</label></div>
+                    <input type="number" step="any" min="0" id="pos-ops-reduce-qty" class="cyber-input mono" placeholder="留空则按上方比例计算">
+                </div>
+
+                <div id="pos-ops-reduce-limit-wrap" class="pos-ops-field" hidden>
+                    <div class="pos-ops-label-row">
+                        <label for="pos-ops-reduce-limit-input" data-i18n>Post-Only (GTX) 限价平仓价</label>
+                        <button type="button" class="pos-ops-chip" data-pos-pick-price="reduceLimit" data-i18n>点图取价</button>
+                    </div>
+                    <input type="number" step="any" id="pos-ops-reduce-limit-input" class="cyber-input mono" placeholder="输入只减仓限价">
+                </div>
+
+                <div class="pos-ops-preview-card mono">
+                    <div class="pos-ops-preview-grid">
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预计本次减仓数量</span><span id="pos-ops-reduce-est-qty" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>预计实现盈亏</span><span id="pos-ops-reduce-est-pnl" class="pos-ops-preview-v">--</span></div>
+                    </div>
+                </div>
+
+                <div class="pos-ops-footer-actions">
+                    <button type="button" id="pos-ops-submit-reduce" class="cyber-btn btn-danger" data-pos-write-action="1" data-i18n>执行减仓 / 平仓</button>
+                </div>
+            </div>
+
+            <!-- Panel 3: 主动加仓 -->
+            <div class="pos-ops-panel" data-pos-ops-panel="add">
+                <div class="pos-ops-segmented">
+                    <button type="button" class="pos-ops-seg-btn is-active" data-add-mode="market" data-i18n>市价立即加仓</button>
+                    <button type="button" class="pos-ops-seg-btn" data-add-mode="limit" data-i18n>限价挂单加仓 (GTX)</button>
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row"><label for="pos-ops-add-margin" data-i18n>追加保证金 (USDT)</label></div>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" class="pos-ops-chip" data-add-pct="25">+25%</button>
+                        <button type="button" class="pos-ops-chip" data-add-pct="50">+50%</button>
+                        <button type="button" class="pos-ops-chip" data-add-pct="100">+100%</button>
+                    </div>
+                    <input type="number" step="any" min="1" id="pos-ops-add-margin" class="cyber-input mono" placeholder="输入追加保证金 USDT">
+                </div>
+
+                <div id="pos-ops-add-limit-wrap" class="pos-ops-field" hidden>
+                    <div class="pos-ops-label-row">
+                        <label for="pos-ops-add-limit-input" data-i18n>GTX 限价加仓价 &amp; 有效分钟</label>
+                        <button type="button" class="pos-ops-chip" data-pos-pick-price="addLimit" data-i18n>点图取价</button>
+                    </div>
+                    <div class="pos-ops-input-row">
+                        <input type="number" step="any" id="pos-ops-add-limit-input" class="cyber-input mono" placeholder="输入限价">
+                        <input type="number" min="10" max="1440" id="pos-ops-add-ttl" class="cyber-input mono" style="max-width: 96px;" value="240" data-i18n-attrs title="有效时长(分钟)">
+                    </div>
+                </div>
+
+                <div class="pos-ops-preview-card" id="pos-ops-add-preview-box"></div>
+
+                <div class="pos-ops-footer-actions">
+                    <button type="button" id="pos-ops-add-refresh-preview" class="cyber-btn btn-muted" data-i18n>刷新推演</button>
+                    <button type="button" id="pos-ops-submit-add" class="cyber-btn" data-pos-write-action="1" data-i18n>确认提交加仓</button>
+                </div>
+            </div>
+
+            <!-- Panel 4: 时限与托管 -->
+            <div class="pos-ops-panel" data-pos-ops-panel="timeout">
+                <div class="pos-ops-preview-card mono">
+                    <div class="pos-ops-preview-grid">
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>开仓时间 (北京)</span><span id="pos-ops-to-opened" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item"><span class="pos-ops-preview-k" data-i18n>剩余超时倒计时</span><span id="pos-ops-to-countdown" class="pos-ops-preview-v">--</span></div>
+                        <div class="pos-ops-preview-item" style="grid-column: span 2;"><span class="pos-ops-preview-k" data-i18n>当前到期时间 (北京时间)</span><span id="pos-ops-to-expires" class="pos-ops-preview-v">--</span></div>
+                    </div>
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row"><span data-i18n>快捷增减过期时长</span></div>
+                    <div class="pos-ops-quick-row">
+                        <button type="button" class="pos-ops-chip" data-timeout-delta="-6" data-pos-write-action="1" translate="no">-6h</button>
+                        <button type="button" class="pos-ops-chip" data-timeout-delta="12" data-pos-write-action="1" translate="no">+12h</button>
+                        <button type="button" class="pos-ops-chip" data-timeout-delta="24" data-pos-write-action="1" translate="no">+24h</button>
+                        <button type="button" class="pos-ops-chip" data-timeout-delta="72" data-pos-write-action="1" translate="no">+72h</button>
+                    </div>
+                </div>
+
+                <div class="pos-ops-field">
+                    <div class="pos-ops-label-row"><label for="pos-ops-to-datetime" data-i18n>指定到期时间 (北京时间)</label></div>
+                    <input type="datetime-local" id="pos-ops-to-datetime" class="cyber-input mono">
+                </div>
+
+                <label class="pos-ops-check-row">
+                    <input type="checkbox" id="pos-ops-to-disable">
+                    <span data-i18n>解除该仓自动超时平仓（高危：无限期持有，仅依赖止损/止盈）</span>
+                </label>
+
+                <label id="pos-ops-to-overnight-wrap" class="pos-ops-check-row" hidden>
+                    <input type="checkbox" id="pos-ops-to-overnight">
+                    <span data-i18n>允许该美股日内单隔夜持有（高危：跳过 15:45 ET 收盘强平）</span>
+                </label>
+
+                <label class="pos-ops-check-row">
+                    <input type="checkbox" id="pos-ops-to-pause-auto">
+                    <span data-i18n>暂停该仓后台自动管理（默认不勾选，保持后台正常追踪与保护）</span>
+                </label>
+
+                <div class="pos-ops-footer-actions">
+                    <button type="button" id="pos-ops-to-save-custom" class="cyber-btn" data-pos-write-action="1" data-i18n>保存时限与托管设置</button>
+                </div>
+            </div>
+        </div>
+    </aside>
+
+    <!-- HIGH-RISK OPERATION CONFIRMATION MODAL -->
+    <div id="pos-ops-high-risk-modal" class="pos-ops-modal-overlay" role="dialog" aria-modal="true" aria-hidden="true">
+        <div class="pos-ops-modal-card">
+            <div class="pos-ops-modal-title">
+                <span id="pos-ops-hr-title" data-i18n>高危仓位操作确认</span>
+            </div>
+            <p id="pos-ops-hr-desc" class="pos-ops-modal-desc"></p>
+            <ul id="pos-ops-hr-list" class="pos-ops-modal-list" hidden></ul>
+            <label class="pos-ops-check-row">
+                <input type="checkbox" id="pos-ops-hr-check" data-readonly-exempt="1">
+                <span data-i18n>我已知悉上述高危风险并确认执行</span>
+            </label>
+            <div class="pos-ops-modal-actions">
+                <button type="button" id="pos-ops-hr-cancel" class="cyber-btn btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
+                <button type="button" id="pos-ops-hr-confirm" class="cyber-btn btn-danger" data-readonly-exempt="1" disabled data-i18n>确认高危执行</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- RESTING ORDER MODIFY MODAL -->
+    <div id="resting-order-modify-modal" class="pos-ops-modal-overlay" role="dialog" aria-modal="true" aria-hidden="true">
+        <div class="pos-ops-modal-card is-info">
+            <div class="pos-ops-modal-title"><span id="mod-order-title" data-i18n>修改活动挂单</span></div>
+            <div class="pos-ops-field">
+                <label class="pos-ops-label-row" for="mod-order-price" data-i18n>挂单价格（变更将先撤旧单再重挂 GTX）</label>
+                <input type="number" step="any" id="mod-order-price" class="cyber-input mono">
+            </div>
+            <div class="pos-ops-field">
+                <label class="pos-ops-label-row" for="mod-order-sl" data-i18n>预设止损价</label>
+                <input type="number" step="any" id="mod-order-sl" class="cyber-input mono">
+            </div>
+            <div class="pos-ops-field">
+                <label class="pos-ops-label-row" for="mod-order-tp" data-i18n>预设止盈价（可选，留空清除）</label>
+                <input type="number" step="any" id="mod-order-tp" class="cyber-input mono">
+            </div>
+            <div class="pos-ops-field">
+                <label class="pos-ops-label-row" for="mod-order-extend" data-i18n>延长有效期（分钟，0 为不变）</label>
+                <input type="number" step="5" id="mod-order-extend" class="cyber-input mono" value="60">
+            </div>
+            <div id="mod-order-err" class="pos-ops-status-msg is-error" hidden></div>
+            <div class="pos-ops-modal-actions">
+                <button type="button" id="mod-order-cancel" class="cyber-btn btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
+                <button type="button" id="mod-order-confirm" class="cyber-btn" data-readonly-exempt="1" data-i18n>保存挂单修改</button>
+            </div>
+        </div>
+    </div>
+
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
@@ -5325,8 +5594,8 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261216-kline-extrema1"></script>
-    <script src="/js/us-equity-perp.js?v=20261217-orb-gtx1"></script>
+    <script src="/js/main.js?v=20261217-pos-ops1"></script>
+    <script src="/js/us-equity-perp.js?v=20261217-pos-ops1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5340,6 +5609,7 @@
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
-    <script src="/js/dashboard-overview.js?v=20261217-overview-a3"></script>
+    <script src="/js/dashboard-overview.js?v=20261217-pos-ops1"></script>
+    <script src="/js/position-ops-drawer.js?v=20261217-pos-ops1"></script>
 </body>
 </html>

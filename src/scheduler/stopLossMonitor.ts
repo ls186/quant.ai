@@ -68,6 +68,7 @@ import { getEffectiveProtectionParams } from "../services/riskConfigService";
 import { captureRiskDecisionObservation, type RiskDecisionObservation } from "../quant/riskObservation";
 import { closePositionTool } from "../tools/trading/tradeExecution";
 import { composeLogicalMonitorPositions } from "../utils/logicalPositionMonitorUtils";
+import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
 import {
   applyPositionProfileToParams,
   getPositionExtremeStopLossPercent,
@@ -474,8 +475,10 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         await latchAccountHalt(dbClient, `scalp_exit_policy:${symbol}:${String(error)}`, true);
         logger.error("短线持仓期限规则异常，进入账户清仓保护", error);
       }
-      const maxHoldingHours = Math.min(cycleExitRisk?.maxHoldingHours ?? Infinity, policyHoldingHours);
-      if (openedAt > 0 && maxHoldingHours > 0) {
+      const policyMaxHours = Math.min(cycleExitRisk?.maxHoldingHours ?? Infinity, policyHoldingHours);
+      const manualTimeout = resolveManualTimeoutOverride(logicalPosition.localRow?.intent_note, policyMaxHours, openedAt);
+      const maxHoldingHours = manualTimeout.disableAutoTimeout ? Infinity : manualTimeout.effectiveMaxHoldingHours;
+      if (openedAt > 0 && Number.isFinite(maxHoldingHours) && maxHoldingHours > 0) {
         const holdingHours = (now - openedAt) / 3600000;
         if (holdingHours >= maxHoldingHours) {
           const cooldownMs = getCooldownMs(effectiveParamsForPosition);

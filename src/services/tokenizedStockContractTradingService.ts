@@ -1452,6 +1452,7 @@ async function attachVerifiedNativeStop(
   client: ExecutionClient,
   position: TokenizedStockContractPosition,
   contractInfo: Record<string, unknown> | undefined,
+  options?: { allowProfitLock?: boolean; markPrice?: number },
 ): Promise<string | null> {
   const stopPriceRaw = Number(position.stopLoss || 0);
   if (!(stopPriceRaw > 0) || typeof client.placeProtectiveStop !== "function") return null;
@@ -1460,11 +1461,15 @@ async function attachVerifiedNativeStop(
     ? alignOrderPrice(stopPriceRaw, tick, position.side === "long" ? "down" : "up")
     : stopPriceRaw;
   if (!(stopPrice > 0)) throw new Error("原生止损触发价无效");
-  if (position.side === "long" && stopPrice >= position.entryPrice) {
-    throw new Error(`多头原生止损价 ${stopPrice} 不得高于或等于开仓均价 ${position.entryPrice}`);
+  const refCheckPrice =
+    options?.allowProfitLock && Number.isFinite(Number(options.markPrice)) && Number(options.markPrice) > 0
+      ? Number(options.markPrice)
+      : position.entryPrice;
+  if (position.side === "long" && stopPrice >= refCheckPrice) {
+    throw new Error(`多头原生止损价 ${stopPrice} 不得高于或等于参考价 ${refCheckPrice}`);
   }
-  if (position.side === "short" && stopPrice <= position.entryPrice) {
-    throw new Error(`空头原生止损价 ${stopPrice} 不得低于或等于开仓均价 ${position.entryPrice}`);
+  if (position.side === "short" && stopPrice <= refCheckPrice) {
+    throw new Error(`空头原生止损价 ${stopPrice} 不得低于或等于参考价 ${refCheckPrice}`);
   }
   const clientOrderId = `eqsl-${position.positionId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20)}-${Date.now().toString(36)}`;
   let placed: string;
@@ -2221,11 +2226,16 @@ export async function syncTokenizedStockPositionProtections(options: {
 			}
 
 			// 0b. Intraday EOD protection close for ORB 30m regular-session positions (>= 15:45 ET)
+			const manualTo = (position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
+				? position.metadata.manualTimeoutOverride
+				: {}) as Record<string, any>;
+			const allowOvernightOverride = manualTo.allowOvernight === true;
+			const pauseAutoManage = manualTo.pauseAutoManage === true || (position.metadata?.manualProtection as any)?.pauseAutoManage === true;
 			const isIntradayOrb =
 				String(position.source || position.metadata?.strategy || position.metadata?.source || "").includes(
 					"orb_30m_regular",
 				) || position.metadata?.intradayOnly === true;
-			if (isIntradayOrb && isUsEquityIntradayCloseWindow(session)) {
+			if (isIntradayOrb && !allowOvernightOverride && isUsEquityIntradayCloseWindow(session)) {
 				const res = await executeTokenizedStockContractClose(
 					{
 						positionId: position.positionId,
@@ -2250,6 +2260,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 			const initialStop = toOptionalPositive(position.metadata?.initialStopLoss ?? position.stopLoss);
 			const alreadyBreakeven = position.metadata?.breakevenMoved === true;
 			if (
+				!pauseAutoManage &&
 				!alreadyBreakeven &&
 				settings.breakevenRMultiple > 0 &&
 				initialStop &&
@@ -2281,7 +2292,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 							if (prevOrderId && typeof client.cancelProtectiveStop === "function") {
 								await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
 							}
-							await attachVerifiedNativeStop(client, position, info);
+							await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
 						} else {
 							await dbClient.execute({
 								sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, metadata_json=?, updated_at=? WHERE position_id=?",
@@ -2316,7 +2327,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 				}
 				if (!stopAlive) {
 					const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
-					const newOrderId = await attachVerifiedNativeStop(client, position, info);
+					const newOrderId = await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
 					if (newOrderId) {
 						actions.push({
 							positionId: position.positionId,
@@ -2381,10 +2392,19 @@ export async function syncTokenizedStockPositionProtections(options: {
 				continue;
 			}
 
-			// 4. Max holding hours expiry
+			// 4. Max holding hours expiry (respecting manualTimeoutOverride)
 			const openedMs = Date.parse(position.openedAt);
 			const holdingHours = Number.isFinite(openedMs) ? (nowMs - openedMs) / 3_600_000 : 0;
-			if (position.maxHoldingHours && holdingHours >= position.maxHoldingHours) {
+			const manualExpMs = Number(manualTo.expiresAtMs);
+			const disableAutoTimeout = manualTo.disableAutoTimeout === true;
+			const effectiveExpMs = disableAutoTimeout
+				? null
+				: Number.isFinite(manualExpMs) && manualExpMs > 0
+					? manualExpMs
+					: position.maxHoldingHours && Number.isFinite(openedMs)
+						? openedMs + position.maxHoldingHours * 3_600_000
+						: null;
+			if (effectiveExpMs !== null && nowMs >= effectiveExpMs) {
 				const res = await executeTokenizedStockContractClose(
 					{
 						positionId: position.positionId,
@@ -2399,7 +2419,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 					symbol: position.symbol,
 					action: res.success ? "max_holding_closed" : "error",
 					detail: res.success
-						? `持仓达 ${holdingHours.toFixed(1)}h 上限 (${position.maxHoldingHours}h)，已自动平仓`
+						? `持仓达 ${holdingHours.toFixed(1)}h 到期上限，已自动平仓 @ ${markPrice}`
 						: `超时平仓失败: ${res.message}`,
 				});
 			}
@@ -3338,6 +3358,672 @@ export async function syncTokenizedStockRestingOrders(
 	}
 
 	return { checked: targets.length, settled, cancelled, actions };
+}
+
+export async function updateTokenizedStockPositionProtection(
+	params: {
+		positionId: string;
+		stopLoss?: number;
+		takeProfit?: number | null;
+		moveToBreakeven?: boolean;
+		pauseAutoManage?: boolean;
+		confirmHighRisk?: boolean;
+	},
+	deps: { client?: ExecutionClient } = {},
+) {
+	await ensureStorage();
+	const position = (await getOpenPositions()).find((p) => p.positionId === params.positionId);
+	if (!position) return { success: false, message: "未找到对应的在持美股永续仓位" };
+
+	const executionMode = String(position.metadata?.executionMode || "dry_run") as "dry_run" | "testnet" | "live";
+	const client =
+		deps.client ||
+		(executionMode === "dry_run"
+			? (createExchangeClient() as ExecutionClient)
+			: (createExchangeClientForExecutionMode(executionMode) as ExecutionClient));
+
+	let markPrice = position.markPrice || position.entryPrice;
+	if (typeof client.getFuturesTicker === "function") {
+		const tk = await client.getFuturesTicker(position.contract).catch(() => null);
+		const px = safeNumber(tk?.markPrice ?? tk?.last ?? tk?.price, 0);
+		if (px > 0) markPrice = px;
+	}
+	const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+	const tick = safeNumber(info?.priceTick ?? info?.tickSize ?? 0.01, 0.01);
+	const curStop = toOptionalPositive(position.stopLoss);
+	const curTp = toOptionalPositive(position.takeProfit);
+
+	let rawStop: number;
+	if (params.moveToBreakeven) {
+		const buf = position.entryPrice * 0.0012;
+		rawStop = position.side === "long" ? position.entryPrice + buf : position.entryPrice - buf;
+	} else if (params.stopLoss !== undefined) {
+		rawStop = Number(params.stopLoss);
+	} else if (curStop) {
+		rawStop = curStop;
+	} else {
+		return { success: false, message: "美股仓位必须保留有效止损价，禁止清空止损" };
+	}
+	if (!Number.isFinite(rawStop) || rawStop <= 0) return { success: false, message: "止损价格无效" };
+	const alignedStop = alignOrderPrice(rawStop, tick, position.side === "long" ? "down" : "up");
+
+	if (position.side === "long" && alignedStop >= markPrice * 0.9995) {
+		return { success: false, message: `做多止损价 (${alignedStop}) 必须低于当前价 (${markPrice.toFixed(4)})` };
+	}
+	if (position.side === "short" && alignedStop <= markPrice * 1.0005) {
+		return { success: false, message: `做空止损价 (${alignedStop}) 必须高于当前价 (${markPrice.toFixed(4)})` };
+	}
+
+	let alignedTp: number | null = curTp ?? null;
+	if (params.takeProfit === null || params.takeProfit === 0) {
+		alignedTp = null;
+	} else if (params.takeProfit !== undefined) {
+		const rawTp = Number(params.takeProfit);
+		if (!Number.isFinite(rawTp) || rawTp <= 0) return { success: false, message: "止盈价格无效" };
+		alignedTp = alignOrderPrice(rawTp, tick, position.side === "long" ? "up" : "down");
+		if (position.side === "long" && alignedTp <= markPrice * 1.0005) {
+			return { success: false, message: `做多止盈价 (${alignedTp}) 必须高于当前价 (${markPrice.toFixed(4)})` };
+		}
+		if (position.side === "short" && alignedTp >= markPrice * 0.9995) {
+			return { success: false, message: `做空止盈价 (${alignedTp}) 必须低于当前价 (${markPrice.toFixed(4)})` };
+		}
+	}
+
+	const isWidening =
+		curStop !== undefined && curStop !== null &&
+		(position.side === "long" ? alignedStop < curStop - tick * 0.5 : alignedStop > curStop + tick * 0.5);
+	const mult = Math.max(0, safeNumber(position.metadata?.quantoMultiplier, 1)) || 1;
+	const oldRisk = curStop ? Math.abs(position.entryPrice - curStop) * position.quantity * mult : 0;
+	const newRisk = Math.abs(position.entryPrice - alignedStop) * position.quantity * mult;
+	const riskDeltaUsdt = Number((newRisk - oldRisk).toFixed(2));
+	if (isWidening && !params.confirmHighRisk) {
+		return {
+			success: false,
+			requiresHighRiskConfirm: true,
+			riskType: "widen_stop_loss",
+			riskDeltaUsdt,
+			newRiskUsdt: Number(newRisk.toFixed(2)),
+			message: `放宽美股止损（${curStop} → ${alignedStop}）将把预计最大止损风险扩大 +$${Math.max(0, riskDeltaUsdt).toFixed(2)}（新风险 $${newRisk.toFixed(2)}），请在高危确认弹窗中确认。`,
+		};
+	}
+
+	const release = tryAcquireTradeExecution(position.symbol, false);
+	if (!release) return { success: false, message: `${position.symbol} 当前有并发操作进行中，请稍后重试` };
+	try {
+		const prevOrderId = position.nativeStopOrderId;
+		const nowIso = new Date().toISOString();
+		const pauseAutoManage = params.pauseAutoManage === true;
+		const nextMeta: Record<string, any> = {
+			...(position.metadata || {}),
+			stopLoss: alignedStop,
+			takeProfit: alignedTp,
+			...(params.moveToBreakeven ? { breakevenMoved: true, breakevenMovedAt: nowIso } : {}),
+			manualProtection: {
+				stopLoss: alignedStop,
+				takeProfit: alignedTp,
+				pauseAutoManage,
+				source: "dashboard_manual",
+				updatedAt: nowIso,
+			},
+		};
+		position.stopLoss = alignedStop;
+		position.takeProfit = alignedTp ?? undefined;
+		position.metadata = nextMeta;
+
+		let nativeStopOrderId: string | null = prevOrderId ?? null;
+		if (executionMode !== "dry_run" && typeof client.placeProtectiveStop === "function") {
+			// 币安同向 closePosition=true 只允许 1 张止损单，attachVerifiedNativeStop 内置 -4130 原子替换兜底
+			const newId = await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+			nativeStopOrderId = newId;
+			if (prevOrderId && newId && prevOrderId !== newId && typeof client.cancelProtectiveStop === "function") {
+				await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
+			}
+		}
+
+		await dbClient.execute({
+			sql: `UPDATE tokenized_stock_contract_positions
+			      SET stop_loss = ?, take_profit = ?, native_stop_order_id = ?, metadata_json = ?, updated_at = ?
+			      WHERE position_id = ? AND status = 'OPEN'`,
+			args: [alignedStop, alignedTp, nativeStopOrderId, encodeJson(nextMeta), nowIso, position.positionId],
+		});
+
+		return {
+			success: true,
+			positionId: position.positionId,
+			symbol: position.symbol,
+			stopLoss: alignedStop,
+			takeProfit: alignedTp,
+			nativeStopOrderId,
+			pauseAutoManage,
+			message: `已更新美股 ${position.symbol} 保护线（止损 $${alignedStop}${alignedTp ? ` · 止盈 $${alignedTp}` : ""}）`,
+		};
+	} finally {
+		release();
+	}
+}
+
+export async function previewTokenizedStockPositionAdd(
+	params: {
+		positionId: string;
+		marginUsdt?: number;
+		addPercent?: number;
+		executionType?: "market" | "limit";
+		limitPrice?: number;
+	},
+	deps: { client?: ExecutionClient } = {},
+) {
+	await ensureStorage();
+	const position = (await getOpenPositions()).find((p) => p.positionId === params.positionId);
+	if (!position) return { success: false, message: "未找到对应的在持美股永续仓位" };
+
+	const settings = await getTokenizedStockContractSettings();
+	const executionMode = String(position.metadata?.executionMode || "dry_run") as "dry_run" | "testnet" | "live";
+	const client =
+		deps.client ||
+		(executionMode === "dry_run"
+			? (createExchangeClient() as ExecutionClient)
+			: (createExchangeClientForExecutionMode(executionMode) as ExecutionClient));
+
+	let markPrice = position.markPrice || position.entryPrice;
+	if (typeof client.getFuturesTicker === "function") {
+		const tk = await client.getFuturesTicker(position.contract).catch(() => null);
+		const px = safeNumber(tk?.markPrice ?? tk?.last ?? tk?.price, 0);
+		if (px > 0) markPrice = px;
+	}
+	const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+	const tick = safeNumber(info?.priceTick ?? info?.tickSize ?? 0.01, 0.01);
+	const rules = readContractQuantityRules(info || {}, params.executionType === "limit" ? "limit" : "market");
+	const mult = Math.max(0, safeNumber(position.metadata?.quantoMultiplier ?? rules.multiplier, 1)) || 1;
+	const execType = params.executionType === "limit" ? "limit" : "market";
+	const refPrice =
+		execType === "limit" && Number(params.limitPrice) > 0
+			? alignOrderPrice(Number(params.limitPrice), tick, position.side === "long" ? "down" : "up")
+			: markPrice;
+	if (!(refPrice > 0)) return { success: false, message: "无法获取有效的美股加仓参考价" };
+
+	let reqQty = 0;
+	if (Number.isFinite(Number(params.marginUsdt)) && Number(params.marginUsdt) > 0) {
+		reqQty = (Number(params.marginUsdt) * position.leverage) / (refPrice * mult);
+	} else if (Number.isFinite(Number(params.addPercent)) && Number(params.addPercent) > 0) {
+		reqQty = position.quantity * (Number(params.addPercent) / 100);
+	} else {
+		return { success: false, message: "请输入追加保证金 (USDT) 或加仓比例" };
+	}
+
+	const addQty = floorOrderQuantity(reqQty, rules.step, rules.max);
+	if (!(addQty > 0) || addQty < rules.min) {
+		return { success: false, message: `加仓数量 (${addQty}) 低于合约最小步长 (${rules.min})` };
+	}
+	const minNotional = Math.max(5, safeNumber((info as any)?.minNotional ?? (info as any)?.min_notional, 5));
+	if (!meetsMinimumNotional(addQty * mult, refPrice, minNotional)) {
+		return { success: false, message: `加仓名义金额低于交易所最低要求 ($${minNotional})` };
+	}
+
+	const addNotional = addQty * refPrice * mult;
+	const addMargin = addNotional / position.leverage;
+	const mergedQty = addOrderQuantities([position.quantity, addQty]);
+	const mergedEntry = mergedQty > 0 ? (position.quantity * position.entryPrice + addQty * refPrice) / mergedQty : position.entryPrice;
+	const dir = position.side === "long" ? 1 : -1;
+	const curUnrealized = (markPrice - position.entryPrice) * position.quantity * mult * dir;
+	const isLosingAdd = curUnrealized < -0.01;
+	const estLiqPrice = position.side === "long"
+		? Math.max(0, mergedEntry * (1 - 0.9 / position.leverage))
+		: mergedEntry * (1 + 0.9 / position.leverage);
+	const curStop = toOptionalPositive(position.stopLoss) ?? null;
+	const estRiskUsdt = curStop ? Math.abs(mergedEntry - curStop) * mergedQty * mult : 0;
+
+	const openAll = await getOpenPositions();
+	const usedMargin = openAll.reduce((s, p) => s + (p.marginUsdt || 0), 0);
+	const budgetUsdt = settings.budgetUsdt || 100;
+	const remainingBudget = Math.max(0, budgetUsdt * settings.maxTotalMarginPct - usedMargin);
+
+	const configuredSafety = await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal");
+	const halt = await getAccountHalt(dbClient);
+	const safetyMode = effectiveAccountSafetyMode(configuredSafety, halt);
+	const warnings: string[] = [];
+	let blockedReason: string | null = null;
+	if (halt) blockedReason = "账户处于熔断保护状态，禁止美股加仓";
+	else if (safetyMode !== "normal") blockedReason = `当前安全模式 (${safetyMode}) 禁止加仓`;
+	else if (addMargin > remainingBudget + 0.5) blockedReason = `超出美股可用预算上限（需 $${addMargin.toFixed(2)}，剩余可用 $${remainingBudget.toFixed(2)}）`;
+
+	if (isLosingAdd) warnings.push(`当前美股仓位浮亏 $${curUnrealized.toFixed(2)}，浮亏加仓将放大回撤风险`);
+	if (budgetUsdt > 0 && (estRiskUsdt / budgetUsdt) * 100 > 5) {
+		warnings.push(`加仓后按当前止损计算的最大风险 $${estRiskUsdt.toFixed(2)}（占美股预算 ${((estRiskUsdt / budgetUsdt) * 100).toFixed(1)}%）`);
+	}
+
+	return {
+		success: true,
+		allowed: !blockedReason,
+		blockedReason,
+		requiresHighRiskConfirm: isLosingAdd || warnings.length > 0,
+		isLosingAdd,
+		warnings,
+		preview: {
+			positionId: position.positionId,
+			symbol: position.symbol,
+			side: position.side,
+			leverage: position.leverage,
+			executionType: execType,
+			refPrice: Number(refPrice.toFixed(4)),
+			markPrice: Number(markPrice.toFixed(4)),
+			currentQty: position.quantity,
+			addQty,
+			mergedQty,
+			currentEntry: Number(position.entryPrice.toFixed(4)),
+			mergedEntry: Number(mergedEntry.toFixed(4)),
+			currentMargin: Number(position.marginUsdt.toFixed(2)),
+			addMargin: Number(addMargin.toFixed(2)),
+			mergedMargin: Number((position.marginUsdt + addMargin).toFixed(2)),
+			stopLoss: curStop,
+			estimatedRiskUsdt: Number(estRiskUsdt.toFixed(2)),
+			estimatedRiskPct: budgetUsdt > 0 ? Number(((estRiskUsdt / budgetUsdt) * 100).toFixed(2)) : 0,
+			estimatedLiqPrice: Number(estLiqPrice.toFixed(4)),
+			currentUnrealizedPnl: Number(curUnrealized.toFixed(2)),
+			availableBalance: Number(remainingBudget.toFixed(2)),
+		},
+	};
+}
+
+export async function executeTokenizedStockPositionAdd(
+	params: {
+		positionId: string;
+		marginUsdt?: number;
+		addPercent?: number;
+		executionType?: "market" | "limit";
+		limitPrice?: number;
+		ttlMinutes?: number;
+		confirmHighRisk?: boolean;
+	},
+	deps: { client?: ExecutionClient } = {},
+) {
+	await ensureStorage();
+	const prev = await previewTokenizedStockPositionAdd(params, deps);
+	if (!prev.success || !prev.preview) return prev;
+	if (!prev.allowed) return { success: false, message: prev.blockedReason || "美股风控禁止加仓" };
+	if (prev.requiresHighRiskConfirm && !params.confirmHighRisk) {
+		return {
+			success: false,
+			requiresHighRiskConfirm: true,
+			riskType: prev.isLosingAdd ? "losing_add_position" : "high_risk_add_position",
+			warnings: prev.warnings,
+			preview: prev.preview,
+			message: prev.warnings.join("；") || "高危美股加仓需弹窗确认",
+		};
+	}
+
+	const position = (await getOpenPositions()).find((p) => p.positionId === params.positionId);
+	if (!position) return { success: false, message: "美股目标仓位已不存在" };
+	const p = prev.preview;
+
+	if (p.executionType === "limit") {
+		if (!p.stopLoss) return { success: false, message: "美股仓位缺少止损价，无法限价加仓" };
+		return placeTokenizedStockRestingOrder(
+			{
+				symbol: position.symbol,
+				side: position.side,
+				limitPrice: p.refPrice,
+				stopLoss: p.stopLoss,
+				takeProfit: position.takeProfit ?? undefined,
+				leverage: position.leverage,
+				marginUsdt: p.addMargin,
+				confidence: 0.9,
+				ttlMinutes: Math.max(10, Math.min(24 * 60, Math.round(Number(params.ttlMinutes) || 60))),
+				strategy: String(position.metadata?.strategy || "manual_add_gtx"),
+				source: "dashboard_manual_limit_add",
+				intentNote: "美股手动限价加仓 GTX",
+			},
+			deps,
+		);
+	}
+
+	const executionMode = String(position.metadata?.executionMode || "dry_run") as "dry_run" | "testnet" | "live";
+	const client =
+		deps.client ||
+		(executionMode === "dry_run"
+			? (createExchangeClient() as ExecutionClient)
+			: (createExchangeClientForExecutionMode(executionMode) as ExecutionClient));
+
+	const release = tryAcquireTradeExecution(position.symbol, true);
+	if (!release) return { success: false, message: `${position.symbol} 当前有并发交易执行中，请稍后重试` };
+
+	try {
+		let filledQty = p.addQty;
+		let fillPrice = p.markPrice;
+		let orderId = `sim_add_${Date.now().toString(36)}`;
+		let fee = Number((filledQty * fillPrice * 0.0005).toFixed(6));
+
+		if (executionMode !== "dry_run") {
+			const signedSize = position.side === "long" ? p.addQty : -p.addQty;
+			const placed: any = await client.placeOrder!({
+				contract: position.contract,
+				size: signedSize,
+				price: 0,
+				expectedLeverage: position.leverage,
+			});
+			orderId = String(placed?.id || "");
+			if (!orderId) return { success: false, message: "美股加仓单未返回订单号" };
+			let parsed = parseFilledOrder(placed, p.markPrice);
+			if (parsed.filledSize <= 0 && typeof client.getOrder === "function") {
+				await new Promise((r) => setTimeout(r, 400));
+				const latest = await client.getOrder(orderId, position.contract).catch(() => null);
+				if (latest) parsed = parseFilledOrder(latest, p.markPrice);
+			}
+			filledQty = parsed.filledSize > 0 ? parsed.filledSize : p.addQty;
+			fillPrice = parsed.fillPrice > 0 ? parsed.fillPrice : p.markPrice;
+		}
+
+		const mult = Math.max(0, safeNumber(position.metadata?.quantoMultiplier, 1)) || 1;
+		const newQty = addOrderQuantities([position.quantity, filledQty]);
+		const newEntry = newQty > 0 ? (position.quantity * position.entryPrice + filledQty * fillPrice) / newQty : position.entryPrice;
+		const newNotional = newQty * newEntry * mult;
+		const newMargin = newNotional / position.leverage;
+		const nowIso = new Date().toISOString();
+		const nextMeta: Record<string, any> = {
+			...(position.metadata || {}),
+			manualAdds: [
+				...(Array.isArray(position.metadata?.manualAdds) ? (position.metadata.manualAdds as any[]).slice(-9) : []),
+				{ orderId, qty: filledQty, price: fillPrice, at: nowIso },
+			],
+		};
+
+		const tx = await dbClient.transaction("write");
+		try {
+			await tx.execute({
+				sql: `UPDATE tokenized_stock_contract_positions
+				      SET quantity = ?, entry_price = ?, notional_usdt = ?, margin_usdt = ?, metadata_json = ?, updated_at = ?
+				      WHERE position_id = ? AND status = 'OPEN'`,
+				args: [newQty, Number(newEntry.toFixed(6)), newNotional, newMargin, encodeJson(nextMeta), nowIso, position.positionId],
+			});
+			await tx.execute({
+				sql: `INSERT INTO tokenized_stock_contract_trades (
+					trade_id, position_id, order_id, symbol, contract, side, type, leverage,
+					quantity, price, notional_usdt, margin_usdt, fee_usdt, realized_pnl, source, metadata_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, NULL, 'dashboard_manual_add', ?, ?)`,
+				args: [
+					`tsct_add_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+					position.positionId,
+					orderId,
+					position.symbol,
+					position.contract,
+					position.side,
+					position.leverage,
+					filledQty,
+					fillPrice,
+					filledQty * fillPrice * mult,
+					(filledQty * fillPrice * mult) / position.leverage,
+					fee,
+					encodeJson({ executionMode, source: "dashboard_manual_add" }),
+					nowIso,
+				],
+			});
+			await tx.commit();
+		} catch (e) {
+			await tx.rollback();
+			throw e;
+		} finally {
+			tx.close();
+		}
+
+		// 加仓后重新核验原生止损覆盖合并仓位
+		let nativeSynced = executionMode === "dry_run";
+		if (executionMode !== "dry_run" && position.stopLoss && typeof client.placeProtectiveStop === "function") {
+			position.quantity = newQty;
+			position.entryPrice = newEntry;
+			position.metadata = nextMeta;
+			const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+			try {
+				await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice: p.markPrice });
+				nativeSynced = true;
+			} catch (err) {
+				console.error(`美股加仓后原生止损重挂警告 (${position.symbol}): ${message(err)}`);
+			}
+		}
+
+		return {
+			success: true,
+			executionType: "market",
+			orderId,
+			symbol: position.symbol,
+			addedQty: filledQty,
+			fillPrice,
+			mergedQty: newQty,
+			mergedEntry: Number(newEntry.toFixed(4)),
+			nativeSynced,
+			message: `已加仓美股 ${position.symbol} ${filledQty} @ $${fillPrice.toFixed(4)}，合并数量 ${newQty}、新均价 $${newEntry.toFixed(4)}`,
+		};
+	} finally {
+		release();
+	}
+}
+
+export async function updateTokenizedStockPositionTimeout(params: {
+	positionId: string;
+	deltaHours?: number;
+	expiresAtMs?: number | null;
+	disableAutoTimeout?: boolean;
+	allowOvernight?: boolean;
+	pauseAutoManage?: boolean;
+	confirmHighRisk?: boolean;
+}) {
+	await ensureStorage();
+	const position = (await getOpenPositions()).find((p) => p.positionId === params.positionId);
+	if (!position) return { success: false, message: "未找到对应的在持美股永续仓位" };
+
+	if ((params.disableAutoTimeout === true || params.allowOvernight === true) && !params.confirmHighRisk) {
+		return {
+			success: false,
+			requiresHighRiskConfirm: true,
+			riskType: params.allowOvernight ? "allow_equity_overnight" : "disable_auto_timeout",
+			message: params.allowOvernight
+				? "允许美股日内单隔夜持有将承受盘后/隔夜跳空风险，请在高危确认弹窗中确认。"
+				: "解除美股自动超时限制将使仓位无限期持有（仅依赖止损/止盈），请在高危确认弹窗中确认。",
+		};
+	}
+
+	const settings = await getTokenizedStockContractSettings();
+	const nowMs = Date.now();
+	const openedMs = Date.parse(position.openedAt) || nowMs;
+	const curTo = (position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
+		? position.metadata.manualTimeoutOverride
+		: {}) as Record<string, any>;
+	const defaultHrs = toOptionalPositive(position.maxHoldingHours ?? settings.maxHoldingHours) ?? 24;
+	const curExpMs = Number.isFinite(Number(curTo.expiresAtMs)) && Number(curTo.expiresAtMs) > 0
+		? Number(curTo.expiresAtMs)
+		: openedMs + defaultHrs * 3_600_000;
+
+	let disableAutoTimeout = curTo.disableAutoTimeout === true;
+	let nextExpMs: number | null = disableAutoTimeout ? null : curExpMs;
+	if (params.disableAutoTimeout === true) {
+		disableAutoTimeout = true;
+		nextExpMs = null;
+	} else if (params.expiresAtMs !== undefined && params.expiresAtMs !== null) {
+		const tMs = Number(params.expiresAtMs);
+		if (!Number.isFinite(tMs) || tMs <= nowMs + 5 * 60_000) {
+			return { success: false, message: "新的到期时间必须晚于当前时间至少 5 分钟" };
+		}
+		disableAutoTimeout = false;
+		nextExpMs = Math.round(tMs);
+	} else if (Number.isFinite(Number(params.deltaHours)) && Number(params.deltaHours) !== 0) {
+		const base = nextExpMs && nextExpMs > nowMs ? nextExpMs : nowMs;
+		const cand = base + Number(params.deltaHours) * 3_600_000;
+		if (cand <= nowMs + 5 * 60_000) {
+			return { success: false, message: "调整后的到期时间不能早于当前时间 5 分钟内" };
+		}
+		disableAutoTimeout = false;
+		nextExpMs = Math.round(cand);
+	} else if (params.disableAutoTimeout === false && disableAutoTimeout) {
+		disableAutoTimeout = false;
+		nextExpMs = Math.max(nowMs + 12 * 3_600_000, openedMs + defaultHrs * 3_600_000);
+	}
+
+	const allowOvernight = params.allowOvernight !== undefined ? Boolean(params.allowOvernight) : curTo.allowOvernight === true;
+	const pauseAutoManage = params.pauseAutoManage !== undefined ? Boolean(params.pauseAutoManage) : curTo.pauseAutoManage === true;
+	const nextMaxHours = nextExpMs ? Math.max(1, Math.round((nextExpMs - openedMs) / 3_600_000)) : position.maxHoldingHours ?? defaultHrs;
+	const nowIso = new Date(nowMs).toISOString();
+	const nextMeta = {
+		...(position.metadata || {}),
+		manualTimeoutOverride: {
+			expiresAtMs: nextExpMs,
+			disableAutoTimeout,
+			allowOvernight,
+			pauseAutoManage,
+			updatedAt: nowIso,
+		},
+	};
+	await dbClient.execute({
+		sql: "UPDATE tokenized_stock_contract_positions SET max_holding_hours=?, metadata_json=?, updated_at=? WHERE position_id=? AND status='OPEN'",
+		args: [nextMaxHours, encodeJson(nextMeta), nowIso, position.positionId],
+	});
+	return {
+		success: true,
+		positionId: position.positionId,
+		symbol: position.symbol,
+		expiresAtMs: nextExpMs,
+		disableAutoTimeout,
+		allowOvernight,
+		pauseAutoManage,
+		message: disableAutoTimeout
+			? `已解除美股 ${position.symbol} 自动超时限制`
+			: `已更新美股 ${position.symbol} 过期时间至 ${new Date(nextExpMs!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`,
+	};
+}
+
+export async function verifyTokenizedStockPositionProtection(
+	positionId: string,
+	deps: { client?: ExecutionClient } = {},
+) {
+	await ensureStorage();
+	const position = (await getOpenPositions()).find((p) => p.positionId === positionId);
+	if (!position) return { success: false, message: "未找到对应的在持美股永续仓位" };
+	const executionMode = String(position.metadata?.executionMode || "dry_run") as "dry_run" | "testnet" | "live";
+	if (executionMode === "dry_run") {
+		return {
+			success: true,
+			positionId,
+			symbol: position.symbol,
+			stopLoss: position.stopLoss ?? null,
+			nativeStopOrderId: null,
+			checkedAt: new Date().toISOString(),
+			message: `模拟仓位 ${position.symbol} 虚拟止损 $${position.stopLoss ?? "--"} 已核验`,
+		};
+	}
+	const client = deps.client || (createExchangeClientForExecutionMode(executionMode) as ExecutionClient);
+	const tk = await client.getFuturesTicker?.(position.contract).catch(() => null);
+	const markPrice = safeNumber(tk?.markPrice ?? tk?.last, position.markPrice || position.entryPrice);
+	const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+	const orderId = await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+	return {
+		success: true,
+		positionId,
+		symbol: position.symbol,
+		stopLoss: position.stopLoss ?? null,
+		nativeStopOrderId: orderId,
+		checkedAt: new Date().toISOString(),
+		message: `已完成美股 ${position.symbol} 币安原生止损核验 (${orderId || "--"})`,
+	};
+}
+
+export async function modifyTokenizedStockRestingOrder(
+	params: {
+		id: string;
+		limitPrice?: number;
+		stopLoss?: number;
+		takeProfit?: number | null;
+		extendMinutes?: number;
+		ttlMinutes?: number;
+	},
+	deps: { client?: ExecutionClient } = {},
+) {
+	await ensureStorage();
+	const active = await listTokenizedStockRestingOrders({ activeOnly: true, limit: 50 });
+	const order = active.find((o) => o.id === params.id || o.orderId === params.id);
+	if (!order) return { success: false, message: "未找到可修改的美股活动挂单" };
+
+	const nowMs = Date.now();
+	const curExpMs = Date.parse(order.expiresAt) || nowMs;
+	const nextExpMs =
+		Number.isFinite(Number(params.ttlMinutes)) && Number(params.ttlMinutes) > 0
+			? nowMs + Math.max(5, Math.min(24 * 60, Math.round(Number(params.ttlMinutes)))) * 60_000
+			: Number.isFinite(Number(params.extendMinutes)) && Number(params.extendMinutes) !== 0
+				? Math.max(nowMs + 5 * 60_000, curExpMs + Math.round(Number(params.extendMinutes)) * 60_000)
+				: curExpMs;
+	const nextExpIso = new Date(nextExpMs).toISOString();
+
+	const priceChanged =
+		Number.isFinite(Number(params.limitPrice)) &&
+		Number(params.limitPrice) > 0 &&
+		Math.abs(Number(params.limitPrice) - order.limitPrice) > 1e-8;
+	const slChanged =
+		Number.isFinite(Number(params.stopLoss)) &&
+		Number(params.stopLoss) > 0 &&
+		Math.abs(Number(params.stopLoss) - order.stopLoss) > 1e-8;
+
+	if (!priceChanged) {
+		const nextSl = slChanged ? Number(params.stopLoss) : order.stopLoss;
+		const nextTp =
+			params.takeProfit === undefined
+				? order.takeProfit ?? null
+				: params.takeProfit === null || !(Number(params.takeProfit) > 0)
+					? null
+					: Number(params.takeProfit);
+		if (order.side === "long" && !(nextSl < order.limitPrice)) {
+			return { success: false, message: "做多挂单止损价必须低于挂单价" };
+		}
+		if (order.side === "short" && !(nextSl > order.limitPrice)) {
+			return { success: false, message: "做空挂单止损价必须高于挂单价" };
+		}
+		await dbClient.execute({
+			sql: "UPDATE tokenized_stock_resting_orders SET stop_loss=?, take_profit=?, expires_at=?, updated_at=? WHERE id=? AND status='open'",
+			args: [nextSl, nextTp, nextExpIso, new Date(nowMs).toISOString(), order.id],
+		});
+		return {
+			success: true,
+			id: order.id,
+			expiresAt: nextExpIso,
+			limitPrice: order.limitPrice,
+			stopLoss: nextSl,
+			message: `已更新美股 ${order.symbol} 挂单参数（有效至 ${nextExpIso}）`,
+		};
+	}
+
+	const cancelRes = await cancelTokenizedStockRestingOrder({ id: order.id, reason: "dashboard_manual_reprice" }, deps);
+	if (!cancelRes.success) return { success: false, message: `美股改价前撤单失败：${cancelRes.message}` };
+	if (cancelRes.settledCount > 0) return { success: false, message: "原美股挂单已成交建仓，未重复挂单" };
+
+	const ttlMin = Math.max(5, Math.min(24 * 60, Math.round((nextExpMs - Date.now()) / 60_000)));
+	const nextSl = slChanged ? Number(params.stopLoss) : order.stopLoss;
+	const nextTp =
+		params.takeProfit === undefined
+			? (order.takeProfit ?? undefined)
+			: params.takeProfit === null || !(Number(params.takeProfit) > 0)
+				? undefined
+				: Number(params.takeProfit);
+	const placed = await placeTokenizedStockRestingOrder(
+		{
+			symbol: order.symbol,
+			side: order.side,
+			limitPrice: Number(params.limitPrice),
+			stopLoss: nextSl,
+			takeProfit: nextTp,
+			leverage: order.leverage,
+			marginUsdt: order.marginUsdt,
+			confidence: 0.9,
+			ttlMinutes: ttlMin,
+			strategy: order.strategy || undefined,
+			source: "dashboard_manual_reprice",
+			intentNote: "美股手动改价重挂 GTX",
+		},
+		deps,
+	);
+	return {
+		success: placed.success,
+		id: placed.order?.id,
+		orderId: placed.order?.orderId,
+		expiresAt: placed.order?.expiresAt,
+		limitPrice: placed.order?.limitPrice,
+		stopLoss: placed.order?.stopLoss,
+		message: placed.message,
+	};
 }
 
 export const __tokenizedStockContractTradingTesting = {

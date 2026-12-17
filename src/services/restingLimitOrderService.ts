@@ -132,6 +132,10 @@ export interface PlaceLlmRestingLimitOrderInput {
   intentNote: string;
   /** Internal engine tag (never exposed to LLM tool schema). */
   sourceMode?: "llm" | "midterm_4h_trend";
+  /** Internal dashboard manual override flags (ignored inside LLM decision execution). */
+  bypassFeatureGate?: boolean;
+  maxTtlMinutesOverride?: number;
+  maxDistancePctOverride?: number;
 }
 
 export interface PlaceLlmRestingLimitOrderResult {
@@ -249,7 +253,10 @@ export async function placeLlmRestingLimitOrder(
   const decision=getDecisionExecutionState();
   if(!isMidTerm4h&&(input.positionCycleCandidateId||decision?.candidate))
     return {success:false,reasonCode:"candidate_scope",message:"候选凭据仅用于原执行路径"};
-  const enabled = isMidTerm4h
+  const isManualBypass = Boolean(input.bypassFeatureGate) && !decision && !approval;
+  const enabled = isManualBypass
+    ? true
+    : isMidTerm4h
     ? (await getRuntimeString(
         "MIDTERM_4H_TREND_ENGINE_ENABLED",
         process.env.MIDTERM_4H_TREND_ENGINE_ENABLED || "false",
@@ -352,10 +359,14 @@ export async function placeLlmRestingLimitOrder(
     const midTermMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 3))));
     const maxConcurrent = isMidTerm4h ? Math.max(llmMaxConcurrent, midTermMaxConcurrent) : llmMaxConcurrent;
     const maxPositions = Math.max(1, Math.floor(await getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS)));
-    const maxTtlMinutes = isMidTerm4h
+    const maxTtlMinutes = isManualBypass && Number(input.maxTtlMinutesOverride) > 0
+      ? Math.max(10, Math.min(24 * 60, Math.floor(Number(input.maxTtlMinutesOverride))))
+      : isMidTerm4h
       ? 720
       : Math.max(10, Math.min(240, Math.floor(await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_TTL_MINUTES", 60))));
-    const maxDistancePct = isMidTerm4h
+    const maxDistancePct = isManualBypass && Number(input.maxDistancePctOverride) > 0
+      ? Math.max(0.5, Math.min(15, Number(input.maxDistancePctOverride)))
+      : isMidTerm4h
       ? 4.5
       : Math.max(0.3, Math.min(5, await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_DISTANCE_PERCENT", 2.5)));
 
@@ -671,6 +682,172 @@ export async function cancelLlmRestingLimitOrder(
     }
   }
   return { success: true, cancelledCount, message: `已处理 ${cancelledCount} 笔活动挂单撤单请求。` };
+}
+
+/**
+ * 管理员手工撤销活动 GTX 挂单（覆盖 4H 中长线 / LLM / Portfolio 全部来源，完整复用终态核验与末毫秒部分成交结算闭环）
+ */
+export async function cancelRestingOrderByAdmin(
+  params: { orderId: string; reason?: string },
+  deps: { db?: Client; client?: IExchangeClient } = {},
+): Promise<{ success: boolean; found: boolean; status?: string; symbol?: string; message: string }> {
+  const db = deps.db ?? defaultDb;
+  await initRestingLimitOrdersStorage(db);
+  const envId = quantEnvironment().id;
+  const targetKey = String(params.orderId || "").trim();
+  if (!targetKey) return { success: false, found: false, message: "缺少挂单 ID" };
+
+  const res = await db.execute({
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing') AND (id=? OR order_id=?)",
+    args: [envId, targetKey, targetKey],
+  });
+  const order = res.rows[0] as unknown as RestingLimitOrderRecord | undefined;
+  if (!order) return { success: false, found: false, message: "未找到对应的本地活动挂单" };
+
+  const release = tryAcquireTradeExecution(order.symbol, false);
+  if (!release) return { success: false, found: true, symbol: order.symbol, message: `${order.symbol} 当前有并发交易操作执行中，请稍后重试` };
+  try {
+    const client = deps.client ?? createExchangeClient();
+    await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "dashboard_manual_cancel");
+    const after = await db.execute({ sql: "SELECT status FROM llm_resting_orders WHERE id=?", args: [order.id] });
+    const finalStatus = String(after.rows[0]?.status || "cancelled");
+    return {
+      success: true,
+      found: true,
+      status: finalStatus,
+      symbol: order.symbol,
+      message: finalStatus === "filled" || finalStatus === "partial_filled"
+        ? `挂单 ${order.symbol} 撤单前已成交，已自动记账并安装原生止损`
+        : `已撤销 ${order.symbol} 活动限价挂单 (${order.order_id || order.id})`,
+    };
+  } finally {
+    release();
+  }
+}
+
+/**
+ * 管理员手工修改活动 GTX 挂单（仅延长 TTL 时原地更新不撤单；改价/改止损时安全撤旧单并按新参数重挂 GTX）
+ */
+export async function modifyRestingOrderByAdmin(
+  params: {
+    orderId: string;
+    limitPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number | null;
+    extendMinutes?: number;
+    ttlMinutes?: number;
+  },
+  deps: { db?: Client; client?: IExchangeClient } = {},
+): Promise<{ success: boolean; found: boolean; orderId?: string; expiresAt?: string; limitPrice?: number; stopLoss?: number; message: string }> {
+  const db = deps.db ?? defaultDb;
+  await initRestingLimitOrdersStorage(db);
+  const envId = quantEnvironment().id;
+  const targetKey = String(params.orderId || "").trim();
+  if (!targetKey) return { success: false, found: false, message: "缺少挂单 ID" };
+
+  const res = await db.execute({
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND (id=? OR order_id=?)",
+    args: [envId, targetKey, targetKey],
+  });
+  const order = res.rows[0] as unknown as RestingLimitOrderRecord | undefined;
+  if (!order) return { success: false, found: false, message: "未找到可修改的活动挂单" };
+
+  const nowMs = Date.now();
+  const curExpiresMs = Date.parse(order.expires_at) || nowMs;
+  const nextExpiresMs =
+    Number.isFinite(Number(params.ttlMinutes)) && Number(params.ttlMinutes) > 0
+      ? nowMs + Math.max(5, Math.min(24 * 60, Math.round(Number(params.ttlMinutes)))) * 60_000
+      : Number.isFinite(Number(params.extendMinutes)) && Number(params.extendMinutes) !== 0
+        ? Math.max(nowMs + 5 * 60_000, curExpiresMs + Math.round(Number(params.extendMinutes)) * 60_000)
+        : curExpiresMs;
+  const nextExpiresIso = new Date(nextExpiresMs).toISOString();
+
+  const priceChanged =
+    Number.isFinite(Number(params.limitPrice)) &&
+    Number(params.limitPrice) > 0 &&
+    Math.abs(Number(params.limitPrice) - order.limit_price) > 1e-10;
+  const slChanged =
+    Number.isFinite(Number(params.stopLoss)) &&
+    Number(params.stopLoss) > 0 &&
+    Math.abs(Number(params.stopLoss) - order.stop_loss) > 1e-10;
+  const tpProvided = params.takeProfit !== undefined;
+
+  // 仅修改 TTL 或止盈/止损且不改挂单价时，可安全原地更新不丢失盘口排队位置
+  if (!priceChanged) {
+    const nextSl = slChanged ? Number(params.stopLoss) : order.stop_loss;
+    const nextTp = tpProvided
+      ? (params.takeProfit === null || !(Number(params.takeProfit) > 0) ? null : Number(params.takeProfit))
+      : order.take_profit;
+    if (order.side === "long" && !(nextSl < order.limit_price)) {
+      return { success: false, found: true, message: "做多挂单止损价必须低于挂单价" };
+    }
+    if (order.side === "short" && !(nextSl > order.limit_price)) {
+      return { success: false, found: true, message: "做空挂单止损价必须高于挂单价" };
+    }
+    await db.execute({
+      sql: "UPDATE llm_resting_orders SET stop_loss=?, take_profit=?, expires_at=?, updated_at=? WHERE id=? AND status='open'",
+      args: [nextSl, nextTp, nextExpiresIso, new Date(nowMs).toISOString(), order.id],
+    });
+    return {
+      success: true,
+      found: true,
+      orderId: order.order_id || order.id,
+      expiresAt: nextExpiresIso,
+      limitPrice: order.limit_price,
+      stopLoss: nextSl,
+      message: `已更新 ${order.symbol} 挂单参数（有效至 ${nextExpiresIso}）`,
+    };
+  }
+
+  // 改价：先安全撤销旧挂单（确保若已成交则入账不丢单），再按新价位重挂 GTX
+  const client = deps.client ?? createExchangeClient();
+  const cancelRes = await cancelRestingOrderByAdmin({ orderId: order.id, reason: "dashboard_manual_reprice" }, { db, client });
+  if (!cancelRes.success) {
+    return { success: false, found: true, message: `改价前撤单失败：${cancelRes.message}` };
+  }
+  if (cancelRes.status === "filled" || cancelRes.status === "partial_filled") {
+    return { success: false, found: true, message: `原挂单已成交入账，未重复挂新单` };
+  }
+
+  const nextLimit = Number(params.limitPrice);
+  const nextSl = slChanged ? Number(params.stopLoss) : order.stop_loss;
+  const nextTp = tpProvided
+    ? (params.takeProfit === null || !(Number(params.takeProfit) > 0) ? undefined : Number(params.takeProfit))
+    : (order.take_profit ?? undefined);
+  const ttlMin = Math.max(5, Math.min(24 * 60, Math.round((nextExpiresMs - Date.now()) / 60_000)));
+
+  const placed = await placeLlmRestingLimitOrder(
+    {
+      symbol: order.symbol,
+      side: order.side,
+      limitPrice: nextLimit,
+      stopLoss: nextSl,
+      takeProfit: nextTp,
+      leverage: order.leverage,
+      amountUsdt: order.margin_usdt,
+      ttlMinutes: ttlMin,
+      riskProfile: order.risk_profile === "long_term" ? "long_term" : "medium_term",
+      timeHorizon: order.time_horizon === "long_term" ? "long_term" : "medium_term",
+      intentNote: order.intent_note || "dashboard_manual_reprice",
+      sourceMode: order.owner === "midterm_4h_trend" ? "midterm_4h_trend" : "llm",
+      bypassFeatureGate: true,
+      maxTtlMinutesOverride: Math.max(24 * 60, ttlMin),
+      maxDistancePctOverride: 10,
+    },
+    { db, client },
+  );
+  if (!placed.success) {
+    return { success: false, found: true, message: `旧挂单已撤销，但新价位挂单失败：${placed.message}` };
+  }
+  return {
+    success: true,
+    found: true,
+    orderId: placed.orderId || placed.clientOrderId,
+    expiresAt: placed.expiresAt,
+    limitPrice: placed.limitPrice,
+    stopLoss: placed.stopLoss,
+    message: `已改价重挂 ${order.symbol} GTX 限价单 @ ${placed.limitPrice}`,
+  };
 }
 
 async function settleRestingOrderFill(

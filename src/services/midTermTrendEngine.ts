@@ -16,6 +16,7 @@ import { tradeExitContext } from "../quant/exitContext";
 import { tryAcquireSymbolActionLock, releaseSymbolActionLock, clearMonitoringCache } from "../utils/monitoring";
 import { buildExchangePositionKey, buildPositionProfileActionKey, normalizePositionRiskProfile } from "../utils/positionProfiles";
 import { getChinaTimeISO } from "../utils/timeUtils";
+import { resolveManualTimeoutOverride } from "./manualPositionOpsService";
 import { ensureNativeProtection } from "./nativeProtection";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
@@ -1040,15 +1041,17 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
       parsedNote = {};
     }
     const meta = parsedNote?.midTermTrend4h && typeof parsedNote.midTermTrend4h === "object" ? parsedNote.midTermTrend4h : {};
-    const maxHoldingHours = Number.isFinite(Number(meta.maxHoldingHours)) && Number(meta.maxHoldingHours) > 0
+    const baseMaxHoldingHours = Number.isFinite(Number(meta.maxHoldingHours)) && Number(meta.maxHoldingHours) > 0
       ? Number(meta.maxHoldingHours)
       : 336;
     const openedAtMs = row.opened_at ? new Date(String(row.opened_at)).getTime() : 0;
+    const manualTimeout = resolveManualTimeoutOverride(parsedNote, baseMaxHoldingHours, openedAtMs);
+    const maxHoldingHours = manualTimeout.disableAutoTimeout ? Infinity : manualTimeout.effectiveMaxHoldingHours;
 
     try {
       checked++;
-      // 1. Check 14-day max holding timeout
-      if (Number.isFinite(openedAtMs) && openedAtMs > 0 && now - openedAtMs >= maxHoldingHours * 3600_000) {
+      // 1. Check max holding timeout (respecting manualTimeoutOverride)
+      if (Number.isFinite(openedAtMs) && openedAtMs > 0 && Number.isFinite(maxHoldingHours) && now - openedAtMs >= maxHoldingHours * 3600_000) {
         const timeoutEventId = `mt4h_ktmo:${envId}:${symbol}:${barClose}`;
         const already = await db.execute({ sql: "SELECT id FROM midterm_trend_events WHERE id=?", args: [timeoutEventId] });
         if (already.rows.length > 0) continue;
@@ -1095,6 +1098,10 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
         } else {
           errors++;
         }
+        continue;
+      }
+
+      if (manualTimeout.pauseAutoManage) {
         continue;
       }
 

@@ -1,0 +1,1166 @@
+/**
+ * 统一仓位人工操作抽屉 + 高危确认弹窗 + 活动挂单改价/撤单管理
+ * 覆盖：加密（4H双引擎 / 15m量化 / AI组合） + 美股永续仓位与挂单
+ */
+(function () {
+    'use strict';
+
+    const t = (key, params) => (window.QuantI18n ? window.QuantI18n.t(key, params) : key);
+    const esc = (v) => String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    const $ = (id) => document.getElementById(id);
+
+    const state = {
+        open: false,
+        position: null,
+        isEquity: false,
+        activeTab: 'protection',
+        busy: false,
+        pickTarget: null, // 'sl' | 'tp' | 'reduceLimit' | 'addLimit'
+        reduceMode: 'market',
+        addMode: 'market',
+        addPreviewTimer: null,
+        lastAddPreview: null,
+        countdownTimer: null,
+        highRiskResolver: null,
+        modifyOrder: null,
+    };
+
+    function genIdempotencyKey(prefix) {
+        return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function fmtPrice(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) return '--';
+        if (n >= 1000) return n.toFixed(2);
+        if (n >= 10) return n.toFixed(3);
+        if (n >= 1) return n.toFixed(4);
+        return n.toFixed(5);
+    }
+
+    function priceDigits(v) {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0) return 4;
+        if (n >= 1000) return 2;
+        if (n >= 10) return 3;
+        if (n >= 1) return 4;
+        return 5;
+    }
+
+    function fmtBeijingTime(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n) || n <= 0) return '--';
+        try {
+            return new Date(n).toLocaleString('zh-CN', {
+                timeZone: 'Asia/Shanghai',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: false,
+            });
+        } catch {
+            return new Date(n).toISOString();
+        }
+    }
+
+    function msToBeijingInputValue(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n) || n <= 0) return '';
+        const bj = new Date(n + 8 * 3600 * 1000);
+        const pad = (x) => String(x).padStart(2, '0');
+        return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())}T${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}`;
+    }
+
+    function beijingInputValueToMs(val) {
+        if (!val || typeof val !== 'string') return NaN;
+        const m = val.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+        if (!m) return NaN;
+        return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]) - 8, Number(m[5]), 0, 0);
+    }
+
+    function fmtCountdown(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n) || n <= 0) return '--';
+        const diff = n - Date.now();
+        if (diff <= 0) return t('即将到期');
+        const totalMin = Math.floor(diff / 60000);
+        const d = Math.floor(totalMin / 1440);
+        const h = Math.floor((totalMin % 1440) / 60);
+        const m = totalMin % 60;
+        if (d > 0) return `${d}d ${h}h ${m}m`;
+        if (h > 0) return `${h}h ${m}m`;
+        return `${m}m`;
+    }
+
+    function showToast(title, msg, type = 'info') {
+        if (window.monitor && typeof window.monitor.showToast === 'function') {
+            window.monitor.showToast(title, msg, type);
+        } else {
+            console.log(`[${type}] ${title}: ${msg}`);
+        }
+    }
+
+    function setStatus(text, tone = '') {
+        const box = $('pos-ops-status');
+        if (!box) return;
+        if (!text) {
+            box.hidden = true;
+            box.textContent = '';
+            box.className = 'pos-ops-status-msg';
+            return;
+        }
+        box.hidden = false;
+        box.textContent = text;
+        box.className = `pos-ops-status-msg${tone ? ' is-' + tone : ''}`;
+    }
+
+    function isWriteLocked() {
+        const loggedIn = window.monitor ? Boolean(window.monitor.isLoggedIn) : !document.body.hasAttribute('data-auth-locked');
+        const readonly = document.body.hasAttribute('data-readonly-mode');
+        return !loggedIn || readonly;
+    }
+
+    async function apiFetch(url, options = {}) {
+        const headers = {
+            'Content-Type': 'application/json',
+            ...(options.headers || {}),
+        };
+        const res = await fetch(url, {
+            credentials: 'same-origin',
+            ...options,
+            headers,
+        });
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok, status: res.status, data };
+    }
+
+    async function refreshAllViews() {
+        try {
+            if (window.monitor) {
+                window.monitor._positionsSnapshotPromise = null;
+                window.monitor._openOrdersSnapshotPromise = null;
+                await Promise.allSettled([
+                    window.monitor.loadPositionsData?.(),
+                    window.monitor.loadOpenOrdersData?.(),
+                    window.monitor.loadDashboardPositionsSummary?.(),
+                ]);
+            }
+            if (window.UsEquityPerp && typeof window.UsEquityPerp.refresh === 'function') {
+                await window.UsEquityPerp.refresh().catch(() => {});
+            }
+            if (window.DashboardOverview && typeof window.DashboardOverview.refresh === 'function') {
+                await window.DashboardOverview.refresh().catch(() => {});
+            }
+        } catch {}
+    }
+
+    // ---- 高危确认弹窗 ----
+    function openHighRiskModal({ title, message, warnings = [] }) {
+        return new Promise((resolve) => {
+            state.highRiskResolver = resolve;
+            const modal = $('pos-ops-high-risk-modal');
+            if (!modal) return resolve(false);
+            const titleEl = $('pos-ops-hr-title');
+            const descEl = $('pos-ops-hr-desc');
+            const listEl = $('pos-ops-hr-list');
+            const checkEl = $('pos-ops-hr-check');
+            const confirmBtn = $('pos-ops-hr-confirm');
+
+            if (titleEl) titleEl.textContent = title || t('高危仓位操作确认');
+            if (descEl) descEl.textContent = message || t('该操作将扩大风险或解除保护，请再次确认。');
+            if (listEl) {
+                if (Array.isArray(warnings) && warnings.length) {
+                    listEl.hidden = false;
+                    listEl.innerHTML = warnings.map((w) => `<li>${esc(w)}</li>`).join('');
+                } else {
+                    listEl.hidden = true;
+                    listEl.innerHTML = '';
+                }
+            }
+            if (checkEl) checkEl.checked = false;
+            if (confirmBtn) confirmBtn.disabled = true;
+            modal.classList.add('is-open');
+            modal.setAttribute('aria-hidden', 'false');
+        });
+    }
+
+    function closeHighRiskModal(accepted) {
+        const modal = $('pos-ops-high-risk-modal');
+        if (modal) {
+            modal.classList.remove('is-open');
+            modal.setAttribute('aria-hidden', 'true');
+        }
+        const resolver = state.highRiskResolver;
+        state.highRiskResolver = null;
+        if (resolver) resolver(Boolean(accepted));
+    }
+
+    // ---- K线预览虚线与点图取价联动 ----
+    function syncChartPreviewLines() {
+        if (!window.monitor || typeof window.monitor.setPositionOpsPreviewLines !== 'function') return;
+        if (!state.open || !state.position || state.isEquity) {
+            window.monitor.setPositionOpsPreviewLines(null);
+            return;
+        }
+        const sl = Number($('pos-ops-sl-input')?.value || 0);
+        const tp = Number($('pos-ops-tp-input')?.value || 0);
+        window.monitor.setPositionOpsPreviewLines({
+            symbol: state.position.symbol,
+            stopLoss: Number.isFinite(sl) && sl > 0 ? sl : null,
+            takeProfit: Number.isFinite(tp) && tp > 0 ? tp : null,
+        });
+    }
+
+    function setPickMode(target) {
+        state.pickTarget = target;
+        const banner = $('pos-ops-pick-banner');
+        const label = $('pos-ops-pick-label');
+        if (banner) banner.hidden = !target;
+        if (label && target) {
+            const map = {
+                sl: t('请在左侧 K 线图上点击选择「止损价」'),
+                tp: t('请在左侧 K 线图上点击选择「止盈价」'),
+                reduceLimit: t('请在左侧 K 线图上点击选择「限价平仓价」'),
+                addLimit: t('请在左侧 K 线图上点击选择「限价加仓价」'),
+            };
+            label.textContent = map[target] || t('请在 K 线图上点击取价');
+        }
+        if (window.monitor && typeof window.monitor.setPositionOpsPricePicker === 'function') {
+            window.monitor.setPositionOpsPricePicker(target ? (price) => {
+                if (!Number.isFinite(price) || price <= 0) return;
+                const d = priceDigits(state.position?.currentPrice || price);
+                const formatted = price.toFixed(d);
+                if (state.pickTarget === 'sl' && $('pos-ops-sl-input')) {
+                    $('pos-ops-sl-input').value = formatted;
+                    updateProtectionMetrics();
+                } else if (state.pickTarget === 'tp' && $('pos-ops-tp-input')) {
+                    $('pos-ops-tp-input').value = formatted;
+                    updateProtectionMetrics();
+                } else if (state.pickTarget === 'reduceLimit' && $('pos-ops-reduce-limit-input')) {
+                    $('pos-ops-reduce-limit-input').value = formatted;
+                } else if (state.pickTarget === 'addLimit' && $('pos-ops-add-limit-input')) {
+                    $('pos-ops-add-limit-input').value = formatted;
+                    scheduleAddPreview();
+                }
+                setPickMode(null);
+                showToast(t('点图取价'), `${t('已填入价格')} $${formatted}`, 'info');
+            } : null);
+        }
+    }
+
+    // ---- 规范化不同来源的持仓对象 ----
+    function normalizePosition(raw) {
+        if (!raw) return null;
+        const isEquity =
+            raw.assetClass === 'us_equity' ||
+            raw.assetClass === 'tokenized_equity_derivative' ||
+            Boolean(raw.equityPositionId) ||
+            Boolean(raw.positionId && !raw.positionUid && !raw.position_uid);
+        const id = isEquity
+            ? String(raw.equityPositionId || raw.positionId || raw.positionUid || '')
+            : String(raw.positionUid || raw.position_uid || raw.positionId || '');
+        const entryPrice = Number(raw.entryPrice || 0);
+        const currentPrice = Number(raw.currentPrice || raw.markPrice || entryPrice || 0);
+        const stopLoss = Number(raw.stopLoss || 0) > 0 ? Number(raw.stopLoss) : null;
+        const takeProfit = Number(raw.profitTarget ?? raw.takeProfit ?? 0) > 0
+            ? Number(raw.profitTarget ?? raw.takeProfit)
+            : null;
+        const marginUsdt = Number(raw.openValue ?? raw.marginUsdt ?? 0);
+        const manualTo = (raw.metadata && raw.metadata.manualTimeoutOverride) || {};
+        const openedAtMs = Date.parse(String(raw.openedAt || '')) || 0;
+        const maxHoldHrs = Number(raw.maxHoldingHours || 0);
+        let expiresAtMs = Number(raw.expiresAtMs || manualTo.expiresAtMs || 0) || null;
+        if (!expiresAtMs && !raw.disableAutoTimeout && !manualTo.disableAutoTimeout && openedAtMs > 0 && maxHoldHrs > 0) {
+            expiresAtMs = openedAtMs + maxHoldHrs * 3600000;
+        }
+        return {
+            raw,
+            isEquity,
+            id,
+            symbol: String(raw.symbol || '').toUpperCase(),
+            side: String(raw.side || 'long').toLowerCase() === 'short' ? 'short' : 'long',
+            quantity: Math.abs(Number(raw.quantity || 0)),
+            entryPrice,
+            currentPrice,
+            leverage: Math.max(1, Number(raw.leverage || 1)),
+            marginUsdt,
+            unrealizedPnl: Number(raw.unrealizedPnl || 0),
+            stopLoss,
+            takeProfit,
+            openedAt: raw.openedAt || '',
+            openedAtMs,
+            expiresAtMs,
+            disableAutoTimeout: Boolean(raw.disableAutoTimeout ?? manualTo.disableAutoTimeout),
+            pauseAutoManage: Boolean(raw.pauseAutoManage ?? manualTo.pauseAutoManage ?? raw.metadata?.manualProtection?.pauseAutoManage),
+            allowOvernight: Boolean(raw.allowOvernight ?? manualTo.allowOvernight),
+            strategy: String(raw.openedStrategy || raw.metadata?.strategy || raw.source || '--'),
+            nativeStopOrderId: raw.nativeStopOrderId || null,
+        };
+    }
+
+    function renderDrawerHeaderAndSummary() {
+        const p = state.position;
+        if (!p) return;
+        $('pos-ops-symbol').textContent = p.symbol;
+        const sideEl = $('pos-ops-side-badge');
+        if (sideEl) {
+            sideEl.textContent = p.side === 'long' ? t('做多') : t('做空');
+            sideEl.className = `tag ${p.side === 'long' ? 'long' : 'short'}`;
+        }
+        const levEl = $('pos-ops-lev-badge');
+        if (levEl) levEl.textContent = `${p.leverage}x`;
+        const assetEl = $('pos-ops-asset-badge');
+        if (assetEl) {
+            assetEl.textContent = p.isEquity ? t('美股永续') : t('加密永续');
+            assetEl.className = `pos-ops-asset-badge${p.isEquity ? ' is-equity' : ''}`;
+        }
+        const subEl = $('pos-ops-submeta');
+        if (subEl) {
+            subEl.innerHTML = `<span translate="no">${esc(p.strategy)}</span><span>${esc(t('后台自动管理'))}: <strong>${esc(p.pauseAutoManage ? t('已暂停') : t('运行中'))}</strong></span>`;
+        }
+
+        $('pos-ops-stat-entry').textContent = `$${fmtPrice(p.entryPrice)}`;
+        $('pos-ops-stat-mark').textContent = `$${fmtPrice(p.currentPrice)}`;
+        $('pos-ops-stat-qty').textContent = `${p.quantity}`;
+        const pnlEl = $('pos-ops-stat-pnl');
+        if (pnlEl) {
+            pnlEl.textContent = `${p.unrealizedPnl >= 0 ? '+' : '-'}$${Math.abs(p.unrealizedPnl).toFixed(2)}`;
+            pnlEl.style.color = p.unrealizedPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+        }
+    }
+
+    // ---- Tab 1: 止盈止损 ----
+    function populateProtectionTab() {
+        const p = state.position;
+        if (!p) return;
+        const d = priceDigits(p.currentPrice || p.entryPrice);
+        $('pos-ops-sl-input').value = p.stopLoss ? p.stopLoss.toFixed(d) : '';
+        $('pos-ops-tp-input').value = p.takeProfit ? p.takeProfit.toFixed(d) : '';
+        $('pos-ops-pause-auto').checked = Boolean(p.pauseAutoManage);
+        // 美股不支持点主图 K 线取价（主图是加密），隐藏点图取价按钮
+        document.querySelectorAll('[data-pos-pick-price]').forEach((btn) => {
+            btn.hidden = p.isEquity;
+        });
+        updateProtectionMetrics();
+    }
+
+    function updateProtectionMetrics() {
+        const p = state.position;
+        if (!p) return;
+        const sl = Number($('pos-ops-sl-input')?.value || 0);
+        const tp = Number($('pos-ops-tp-input')?.value || 0);
+        const cur = p.currentPrice || p.entryPrice;
+        const slRiskEl = $('pos-ops-sl-risk-val');
+        const slDistEl = $('pos-ops-sl-dist-val');
+        const tpRREl = $('pos-ops-tp-rr-val');
+        const warnEl = $('pos-ops-sl-widen-warn');
+
+        const riskUsdt = sl > 0 ? Math.abs(p.entryPrice - sl) * p.quantity : 0;
+        const slDistPct = sl > 0 && cur > 0 ? ((sl - cur) / cur) * 100 : 0;
+        if (slRiskEl) slRiskEl.textContent = sl > 0 ? `$${riskUsdt.toFixed(2)}` : '--';
+        if (slDistEl) slDistEl.textContent = sl > 0 ? `${slDistPct >= 0 ? '+' : ''}${slDistPct.toFixed(2)}%` : '--';
+
+        if (tpRREl) {
+            if (sl > 0 && tp > 0 && Math.abs(p.entryPrice - sl) > 0) {
+                const rr = Math.abs(tp - p.entryPrice) / Math.abs(p.entryPrice - sl);
+                const estProfit = Math.abs(tp - p.entryPrice) * p.quantity;
+                tpRREl.textContent = `${rr.toFixed(2)}R (+$${estProfit.toFixed(2)})`;
+            } else {
+                tpRREl.textContent = '--';
+            }
+        }
+
+        const isWidening = p.stopLoss && sl > 0 && (p.side === 'long' ? sl < p.stopLoss - 1e-8 : sl > p.stopLoss + 1e-8);
+        if (warnEl) {
+            warnEl.hidden = !isWidening;
+            if (isWidening) {
+                const oldRisk = Math.abs(p.entryPrice - p.stopLoss) * p.quantity;
+                const delta = Math.max(0, riskUsdt - oldRisk);
+                warnEl.textContent = t('提示：当前新止损较原止损放宽，预计最大风险将增加 +${delta} USDT，提交时将弹出高危确认。', { delta: delta.toFixed(2) });
+            }
+        }
+        syncChartPreviewLines();
+    }
+
+    async function submitProtection(opts = {}) {
+        const p = state.position;
+        if (!p || state.busy) return;
+        const slVal = Number($('pos-ops-sl-input')?.value || 0);
+        const tpRaw = String($('pos-ops-tp-input')?.value || '').trim();
+        const tpVal = tpRaw === '' ? null : Number(tpRaw);
+        const pauseAutoManage = Boolean($('pos-ops-pause-auto')?.checked);
+
+        if (!opts.moveToBreakeven && (!(slVal > 0) || !Number.isFinite(slVal))) {
+            setStatus(t('请填写有效的止损价格（禁止清空止损）'), 'error');
+            return;
+        }
+        if (tpVal !== null && (!(tpVal > 0) || !Number.isFinite(tpVal))) {
+            setStatus(t('止盈价格无效'), 'error');
+            return;
+        }
+
+        const url = p.isEquity
+            ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/protection`
+            : `/api/positions/${encodeURIComponent(p.id)}/protection`;
+        const payload = {
+            stopLoss: opts.moveToBreakeven ? undefined : slVal,
+            takeProfit: tpVal,
+            moveToBreakeven: Boolean(opts.moveToBreakeven),
+            pauseAutoManage,
+            confirmHighRisk: Boolean(opts.confirmHighRisk),
+        };
+
+        state.busy = true;
+        setStatus(t('正在同步交易所原生止损与保护线...'));
+        try {
+            const { ok, status, data } = await apiFetch(url, {
+                method: 'PATCH',
+                headers: { 'Idempotency-Key': genIdempotencyKey('prot') },
+                body: JSON.stringify(payload),
+            });
+            if (status === 409 && data?.requiresHighRiskConfirm) {
+                state.busy = false;
+                setStatus('');
+                const confirmed = await openHighRiskModal({
+                    title: t('高危操作：放宽止损线'),
+                    message: data.message,
+                    warnings: data.warnings || [],
+                });
+                if (confirmed) return submitProtection({ ...opts, confirmHighRisk: true });
+                return;
+            }
+            if (!ok || !data?.success) {
+                setStatus(data?.message || data?.error || t('更新保护线失败'), 'error');
+                return;
+            }
+            setStatus(data.message || t('已更新止盈止损线'), 'ok');
+            showToast(t('保护线更新'), data.message || t('已更新止盈止损线'), 'success');
+            if (data.stopLoss) p.stopLoss = Number(data.stopLoss);
+            if (data.takeProfit !== undefined) p.takeProfit = data.takeProfit ? Number(data.takeProfit) : null;
+            p.pauseAutoManage = Boolean(data.pauseAutoManage);
+            populateProtectionTab();
+            renderDrawerHeaderAndSummary();
+            await refreshAllViews();
+        } finally {
+            state.busy = false;
+        }
+    }
+
+    async function verifyNativeProtection() {
+        const p = state.position;
+        if (!p || state.busy) return;
+        const url = p.isEquity
+            ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/verify-protection`
+            : `/api/positions/${encodeURIComponent(p.id)}/verify-protection`;
+        state.busy = true;
+        setStatus(t('正在核验交易所原生止损状态...'));
+        try {
+            const { ok, data } = await apiFetch(url, { method: 'POST', body: '{}' });
+            if (!ok || !data?.success) {
+                setStatus(data?.message || data?.error || t('原生止损核验失败'), 'error');
+                return;
+            }
+            setStatus(data.message || t('原生止损在线核验通过'), 'ok');
+            showToast(t('止损核验'), data.message || t('原生止损在线核验通过'), 'success');
+            await refreshAllViews();
+        } finally {
+            state.busy = false;
+        }
+    }
+
+    // ---- Tab 2: 减仓 / 平仓 ----
+    function populateReduceTab() {
+        const p = state.position;
+        if (!p) return;
+        state.reduceMode = 'market';
+        syncReduceModeUi();
+        $('pos-ops-reduce-pct').value = '50';
+        $('pos-ops-reduce-qty').value = '';
+        const d = priceDigits(p.currentPrice || p.entryPrice);
+        const suggestedTp = p.takeProfit
+            ? p.takeProfit
+            : p.side === 'long' ? p.currentPrice * 1.015 : p.currentPrice * 0.985;
+        $('pos-ops-reduce-limit-input').value = suggestedTp > 0 ? suggestedTp.toFixed(d) : '';
+        // 美股当前暂仅支持市价/保护IOC立即减仓
+        const limitSeg = document.querySelector('[data-reduce-mode="limit"]');
+        if (limitSeg) limitSeg.hidden = p.isEquity;
+        updateReducePreview();
+    }
+
+    function syncReduceModeUi() {
+        document.querySelectorAll('[data-reduce-mode]').forEach((b) => {
+            b.classList.toggle('is-active', b.dataset.reduceMode === state.reduceMode);
+        });
+        const limitBox = $('pos-ops-reduce-limit-wrap');
+        if (limitBox) limitBox.hidden = state.reduceMode !== 'limit';
+    }
+
+    function updateReducePreview() {
+        const p = state.position;
+        if (!p) return;
+        const customQty = Number($('pos-ops-reduce-qty')?.value || 0);
+        const pct = Math.max(1, Math.min(100, Number($('pos-ops-reduce-pct')?.value || 100)));
+        const estQty = customQty > 0 ? Math.min(p.quantity, customQty) : p.quantity * (pct / 100);
+        const refPx = state.reduceMode === 'limit'
+            ? Number($('pos-ops-reduce-limit-input')?.value || p.currentPrice)
+            : p.currentPrice;
+        const dir = p.side === 'long' ? 1 : -1;
+        const estPnl = (refPx - p.entryPrice) * estQty * dir;
+        $('pos-ops-reduce-est-qty').textContent = `${estQty.toFixed(4).replace(/\.?0+$/, '')}`;
+        const pnlEl = $('pos-ops-reduce-est-pnl');
+        if (pnlEl) {
+            pnlEl.textContent = `${estPnl >= 0 ? '+' : '-'}$${Math.abs(estPnl).toFixed(2)}`;
+            pnlEl.style.color = estPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+        }
+    }
+
+    async function submitReduce() {
+        const p = state.position;
+        if (!p || state.busy) return;
+        const customQty = Number($('pos-ops-reduce-qty')?.value || 0);
+        const pct = customQty > 0
+            ? Math.min(100, Math.max(1, Math.round((customQty / Math.max(p.quantity, 1e-12)) * 100)))
+            : Math.max(1, Math.min(100, Number($('pos-ops-reduce-pct')?.value || 100)));
+        const limitPrice = Number($('pos-ops-reduce-limit-input')?.value || 0);
+
+        if (state.reduceMode === 'limit' && (!(limitPrice > 0) || !Number.isFinite(limitPrice))) {
+            setStatus(t('请输入有效的限价平仓价格'), 'error');
+            return;
+        }
+
+        state.busy = true;
+        setStatus(t('正在提交减仓/平仓指令...'));
+        try {
+            let res;
+            if (p.isEquity) {
+                res = await apiFetch('/api/tokenized-stock-contracts/close', {
+                    method: 'POST',
+                    headers: { 'Idempotency-Key': genIdempotencyKey('eq_red') },
+                    body: JSON.stringify({ positionId: p.id, percent: pct }),
+                });
+            } else {
+                res = await apiFetch(`/api/positions/${encodeURIComponent(p.id)}/reduce`, {
+                    method: 'POST',
+                    headers: { 'Idempotency-Key': genIdempotencyKey('red') },
+                    body: JSON.stringify({
+                        percent: pct,
+                        quantity: customQty > 0 ? customQty : undefined,
+                        executionType: state.reduceMode,
+                        limitPrice: state.reduceMode === 'limit' ? limitPrice : undefined,
+                    }),
+                });
+            }
+            if (!res.ok || !res.data?.success) {
+                setStatus(res.data?.message || res.data?.error || t('减仓执行失败'), 'error');
+                return;
+            }
+            setStatus(res.data.message || t('已提交减仓/平仓请求'), 'ok');
+            showToast(t('减仓 / 平仓'), res.data.message || t('已提交减仓/平仓请求'), 'success');
+            await refreshAllViews();
+            if (pct >= 100 && state.reduceMode === 'market') {
+                setTimeout(() => close(), 650);
+            }
+        } finally {
+            state.busy = false;
+        }
+    }
+
+    // ---- Tab 3: 加仓与实时推演 ----
+    function populateAddTab() {
+        const p = state.position;
+        if (!p) return;
+        state.addMode = 'market';
+        syncAddModeUi();
+        const defMargin = Math.max(10, Math.round((p.marginUsdt || 20) * 0.5));
+        $('pos-ops-add-margin').value = String(defMargin);
+        const d = priceDigits(p.currentPrice || p.entryPrice);
+        const suggestedLimit = p.side === 'long' ? p.currentPrice * 0.994 : p.currentPrice * 1.006;
+        $('pos-ops-add-limit-input').value = suggestedLimit > 0 ? suggestedLimit.toFixed(d) : '';
+        $('pos-ops-add-ttl').value = p.isEquity ? '60' : '240';
+        scheduleAddPreview(50);
+    }
+
+    function syncAddModeUi() {
+        document.querySelectorAll('[data-add-mode]').forEach((b) => {
+            b.classList.toggle('is-active', b.dataset.addMode === state.addMode);
+        });
+        const box = $('pos-ops-add-limit-wrap');
+        if (box) box.hidden = state.addMode !== 'limit';
+    }
+
+    function scheduleAddPreview(delay = 280) {
+        clearTimeout(state.addPreviewTimer);
+        state.addPreviewTimer = setTimeout(() => void runAddPreview(), delay);
+    }
+
+    async function runAddPreview() {
+        const p = state.position;
+        if (!p || !state.open) return;
+        const marginUsdt = Number($('pos-ops-add-margin')?.value || 0);
+        const limitPrice = Number($('pos-ops-add-limit-input')?.value || 0);
+        const box = $('pos-ops-add-preview-box');
+        if (!(marginUsdt > 0)) {
+            if (box) box.innerHTML = `<div class="pos-ops-preview-k">${esc(t('输入追加保证金后自动推演合并均价与新风险'))}</div>`;
+            return;
+        }
+        const url = p.isEquity
+            ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/add/preview`
+            : `/api/positions/${encodeURIComponent(p.id)}/add/preview`;
+        const { ok, data } = await apiFetch(url, {
+            method: 'POST',
+            body: JSON.stringify({
+                marginUsdt,
+                executionType: state.addMode,
+                limitPrice: state.addMode === 'limit' ? limitPrice : undefined,
+            }),
+        });
+        state.lastAddPreview = data;
+        if (!box) return;
+        if (!ok || !data?.success || !data?.preview) {
+            box.innerHTML = `<div class="pos-ops-warn-box is-danger">${esc(data?.message || data?.error || t('加仓推演失败'))}</div>`;
+            return;
+        }
+        const pr = data.preview;
+        const warns = [];
+        if (!data.allowed && data.blockedReason) {
+            warns.push(`<div class="pos-ops-warn-box is-danger">${esc(t('风控已拦截'))}: ${esc(data.blockedReason)}</div>`);
+        }
+        if (Array.isArray(data.warnings) && data.warnings.length) {
+            warns.push(`<div class="pos-ops-warn-box">${data.warnings.map((w) => esc(w)).join('<br>')}</div>`);
+        }
+        box.innerHTML = `
+            <div class="pos-ops-preview-grid mono">
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('追加 / 合并数量'))}</span><span class="pos-ops-preview-v">+${esc(pr.addQty)} → ${esc(pr.mergedQty)}</span></div>
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('合并新均价'))}</span><span class="pos-ops-preview-v">$${esc(fmtPrice(pr.mergedEntry))}</span></div>
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('预估强平价'))}</span><span class="pos-ops-preview-v">$${esc(fmtPrice(pr.estimatedLiqPrice))}</span></div>
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('新总保证金'))}</span><span class="pos-ops-preview-v">$${esc(Number(pr.mergedMargin || 0).toFixed(2))}</span></div>
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('按现止损新风险'))}</span><span class="pos-ops-preview-v">$${esc(Number(pr.estimatedRiskUsdt || 0).toFixed(2))}${pr.estimatedRiskPct ? ` (${esc(pr.estimatedRiskPct)}%)` : ''}</span></div>
+                <div class="pos-ops-preview-item"><span class="pos-ops-preview-k">${esc(t('可用余额 / 预算'))}</span><span class="pos-ops-preview-v">$${esc(Number(pr.availableBalance ?? pr.remainingBudget ?? 0).toFixed(2))}</span></div>
+            </div>
+            ${warns.join('')}
+        `;
+    }
+
+    async function submitAdd(opts = {}) {
+        const p = state.position;
+        if (!p || state.busy) return;
+        const marginUsdt = Number($('pos-ops-add-margin')?.value || 0);
+        const limitPrice = Number($('pos-ops-add-limit-input')?.value || 0);
+        const ttlMinutes = Number($('pos-ops-add-ttl')?.value || 120);
+        if (!(marginUsdt > 0)) {
+            setStatus(t('请输入有效的追加保证金 (USDT)'), 'error');
+            return;
+        }
+        const url = p.isEquity
+            ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/add`
+            : `/api/positions/${encodeURIComponent(p.id)}/add`;
+
+        state.busy = true;
+        setStatus(t('正在执行加仓并同步保护单...'));
+        try {
+            const { ok, status, data } = await apiFetch(url, {
+                method: 'POST',
+                headers: { 'Idempotency-Key': genIdempotencyKey('add') },
+                body: JSON.stringify({
+                    marginUsdt,
+                    executionType: state.addMode,
+                    limitPrice: state.addMode === 'limit' ? limitPrice : undefined,
+                    ttlMinutes: state.addMode === 'limit' ? ttlMinutes : undefined,
+                    confirmHighRisk: Boolean(opts.confirmHighRisk),
+                }),
+            });
+            if (status === 409 && data?.requiresHighRiskConfirm) {
+                state.busy = false;
+                setStatus('');
+                const confirmed = await openHighRiskModal({
+                    title: t('高危操作：加仓风险确认'),
+                    message: data.message,
+                    warnings: data.warnings || [],
+                });
+                if (confirmed) return submitAdd({ ...opts, confirmHighRisk: true });
+                return;
+            }
+            if (!ok || !data?.success) {
+                setStatus(data?.message || data?.error || t('加仓执行失败'), 'error');
+                return;
+            }
+            setStatus(data.message || t('加仓执行成功'), 'ok');
+            showToast(t('仓位加仓'), data.message || t('加仓执行成功'), 'success');
+            if (data.mergedQty) p.quantity = Number(data.mergedQty);
+            if (data.mergedEntry) p.entryPrice = Number(data.mergedEntry);
+            renderDrawerHeaderAndSummary();
+            await refreshAllViews();
+        } finally {
+            state.busy = false;
+        }
+    }
+
+    // ---- Tab 4: 时限与托管 ----
+    function populateTimeoutTab() {
+        const p = state.position;
+        if (!p) return;
+        $('pos-ops-to-opened').textContent = p.openedAtMs ? fmtBeijingTime(p.openedAtMs) : '--';
+        $('pos-ops-to-disable').checked = Boolean(p.disableAutoTimeout);
+        $('pos-ops-to-pause-auto').checked = Boolean(p.pauseAutoManage);
+        const overnightWrap = $('pos-ops-to-overnight-wrap');
+        if (overnightWrap) overnightWrap.hidden = !p.isEquity;
+        if ($('pos-ops-to-overnight')) $('pos-ops-to-overnight').checked = Boolean(p.allowOvernight);
+        $('pos-ops-to-datetime').value = p.expiresAtMs ? msToBeijingInputValue(p.expiresAtMs) : '';
+        updateTimeoutCountdown();
+        clearInterval(state.countdownTimer);
+        state.countdownTimer = setInterval(updateTimeoutCountdown, 15000);
+    }
+
+    function updateTimeoutCountdown() {
+        const p = state.position;
+        if (!p || !state.open) return;
+        const expEl = $('pos-ops-to-expires');
+        const cdEl = $('pos-ops-to-countdown');
+        if (p.disableAutoTimeout) {
+            if (expEl) expEl.textContent = t('已解除自动超时');
+            if (cdEl) cdEl.textContent = t('无限期');
+            return;
+        }
+        if (expEl) expEl.textContent = p.expiresAtMs ? fmtBeijingTime(p.expiresAtMs) : '--';
+        if (cdEl) cdEl.textContent = p.expiresAtMs ? fmtCountdown(p.expiresAtMs) : '--';
+    }
+
+    async function submitTimeout(patch = {}) {
+        const p = state.position;
+        if (!p || state.busy) return;
+        const url = p.isEquity
+            ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/timeout`
+            : `/api/positions/${encodeURIComponent(p.id)}/timeout`;
+        const payload = {
+            pauseAutoManage: Boolean($('pos-ops-to-pause-auto')?.checked),
+            ...(p.isEquity ? { allowOvernight: Boolean($('pos-ops-to-overnight')?.checked) } : {}),
+            ...patch,
+        };
+        state.busy = true;
+        setStatus(t('正在更新持仓过期时间与托管策略...'));
+        try {
+            const { ok, status, data } = await apiFetch(url, {
+                method: 'PATCH',
+                body: JSON.stringify(payload),
+            });
+            if (status === 409 && data?.requiresHighRiskConfirm) {
+                state.busy = false;
+                setStatus('');
+                const confirmed = await openHighRiskModal({
+                    title: t('高危操作：修改持仓时限/隔夜限制'),
+                    message: data.message,
+                });
+                if (confirmed) return submitTimeout({ ...patch, confirmHighRisk: true });
+                // 取消时回滚复选框视觉
+                $('pos-ops-to-disable').checked = Boolean(p.disableAutoTimeout);
+                if ($('pos-ops-to-overnight')) $('pos-ops-to-overnight').checked = Boolean(p.allowOvernight);
+                return;
+            }
+            if (!ok || !data?.success) {
+                setStatus(data?.message || data?.error || t('更新持仓时限失败'), 'error');
+                return;
+            }
+            p.expiresAtMs = data.expiresAtMs ?? null;
+            p.disableAutoTimeout = Boolean(data.disableAutoTimeout);
+            p.pauseAutoManage = Boolean(data.pauseAutoManage);
+            if (p.isEquity && data.allowOvernight !== undefined) p.allowOvernight = Boolean(data.allowOvernight);
+            $('pos-ops-pause-auto').checked = p.pauseAutoManage;
+            populateTimeoutTab();
+            renderDrawerHeaderAndSummary();
+            setStatus(data.message || t('已更新持仓时限设置'), 'ok');
+            showToast(t('持仓时限'), data.message || t('已更新持仓时限设置'), 'success');
+            await refreshAllViews();
+        } finally {
+            state.busy = false;
+        }
+    }
+
+    // ---- 挂单改价/延时弹窗 & 统一撤单 ----
+    function isProtectiveOrder(order) {
+        const typ = String(order?.orderType || order?.type || '').toUpperCase();
+        return Boolean(order?.closePosition) || typ.includes('STOP') || typ.includes('TAKE_PROFIT_MARKET');
+    }
+
+    async function cancelOrder(order) {
+        if (!order) return;
+        if (isWriteLocked()) {
+            showToast(t('只读锁定'), t('请先登录后再执行撤单操作'), 'warning');
+            return;
+        }
+        if (isProtectiveOrder(order)) {
+            showToast(t('禁止撤销保护单'), t('原生止损保护单不可直接撤销，请通过持仓「管理 → 止盈止损」安全调整。'), 'warning');
+            return;
+        }
+        const sym = String(order.symbol || '').toUpperCase();
+        const px = fmtPrice(order.price || order.limitPrice);
+        const okConfirm = window.confirm(t('确认撤销 {symbol} 限价挂单（@${price}）？', { symbol: sym, price: px }));
+        if (!okConfirm) return;
+
+        const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
+        const id = String(order.id || order.orderId || '');
+        const url = isEq
+            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}`
+            : `/api/open-orders/${encodeURIComponent(id)}?symbol=${encodeURIComponent(sym)}&source=${encodeURIComponent(order.source || '')}`;
+        const { ok, data } = await apiFetch(url, { method: 'DELETE' });
+        if (!ok || !data?.success) {
+            showToast(t('撤单失败'), data?.message || data?.error || t('撤单请求失败'), 'error');
+            return;
+        }
+        showToast(t('撤单成功'), data.message || `${sym} ${t('挂单已撤销')}`, 'success');
+        await refreshAllViews();
+    }
+
+    async function cancelAllOrders() {
+        if (isWriteLocked()) {
+            showToast(t('只读锁定'), t('请先登录后再执行撤单操作'), 'warning');
+            return;
+        }
+        const okConfirm = window.confirm(t('确认一键撤销全部普通活动挂单？（交易所原生止损保护单将被自动保留）'));
+        if (!okConfirm) return;
+        const { ok, data } = await apiFetch('/api/open-orders?scope=all', { method: 'DELETE' });
+        if (!ok || !data?.success) {
+            showToast(t('批量撤单失败'), data?.message || data?.error || t('批量撤单失败'), 'error');
+            return;
+        }
+        showToast(t('批量撤单完成'), data.message || t('已撤销全部普通挂单'), 'success');
+        await refreshAllViews();
+    }
+
+    function openModifyRestingOrder(order) {
+        if (!order) return;
+        if (isWriteLocked()) {
+            showToast(t('只读锁定'), t('请先登录后再修改挂单'), 'warning');
+            return;
+        }
+        state.modifyOrder = order;
+        const modal = $('resting-order-modify-modal');
+        if (!modal) return;
+        const sym = String(order.symbol || '').toUpperCase();
+        const px = Number(order.limitPrice ?? order.price ?? 0);
+        const sl = Number(order.stopLoss ?? 0);
+        const tp = Number(order.takeProfit ?? 0);
+        const d = priceDigits(px || sl || 10);
+        $('mod-order-title').textContent = `${t('修改挂单')} · ${sym}`;
+        $('mod-order-price').value = px > 0 ? px.toFixed(d) : '';
+        $('mod-order-sl').value = sl > 0 ? sl.toFixed(d) : '';
+        $('mod-order-tp').value = tp > 0 ? tp.toFixed(d) : '';
+        $('mod-order-extend').value = '60';
+        $('mod-order-err').hidden = true;
+        modal.classList.add('is-open');
+        modal.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeModifyRestingOrder() {
+        state.modifyOrder = null;
+        const modal = $('resting-order-modify-modal');
+        if (modal) {
+            modal.classList.remove('is-open');
+            modal.setAttribute('aria-hidden', 'true');
+        }
+    }
+
+    async function submitModifyRestingOrder() {
+        const order = state.modifyOrder;
+        if (!order) return;
+        const errEl = $('mod-order-err');
+        const btn = $('mod-order-confirm');
+        const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
+        const id = String(order.id || order.orderId || '');
+        const limitPrice = Number($('mod-order-price')?.value || 0);
+        const stopLoss = Number($('mod-order-sl')?.value || 0);
+        const tpRaw = String($('mod-order-tp')?.value || '').trim();
+        const takeProfit = tpRaw === '' ? null : Number(tpRaw);
+        const extendMinutes = Number($('mod-order-extend')?.value || 0);
+
+        const url = isEq
+            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}/modify`
+            : `/api/open-orders/${encodeURIComponent(id)}/modify`;
+        if (btn) btn.disabled = true;
+        try {
+            const { ok, data } = await apiFetch(url, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                    limitPrice: limitPrice > 0 ? limitPrice : undefined,
+                    stopLoss: stopLoss > 0 ? stopLoss : undefined,
+                    takeProfit,
+                    extendMinutes: Number.isFinite(extendMinutes) && extendMinutes !== 0 ? extendMinutes : undefined,
+                }),
+            });
+            if (!ok || !data?.success) {
+                if (errEl) {
+                    errEl.hidden = false;
+                    errEl.textContent = data?.message || data?.error || t('修改挂单失败');
+                }
+                return;
+            }
+            closeModifyRestingOrder();
+            showToast(t('挂单已更新'), data.message || t('挂单参数已更新'), 'success');
+            await refreshAllViews();
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    // ---- 开关抽屉与 Tab 切换 ----
+    function switchTab(tabName) {
+        state.activeTab = tabName || 'protection';
+        document.querySelectorAll('.pos-ops-tab').forEach((b) => {
+            const active = b.dataset.posOpsTab === state.activeTab;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-selected', String(active));
+        });
+        document.querySelectorAll('.pos-ops-panel').forEach((p) => {
+            p.classList.toggle('is-active', p.dataset.posOpsPanel === state.activeTab);
+        });
+        setPickMode(null);
+        setStatus('');
+        if (state.activeTab === 'add') scheduleAddPreview(40);
+        if (state.activeTab === 'protection') syncChartPreviewLines();
+    }
+
+    function openPosition(rawPosition, initialTab = 'protection') {
+        const p = normalizePosition(rawPosition);
+        if (!p || !p.id) {
+            showToast(t('仓位管理'), t('未识别到有效的仓位标识'), 'warning');
+            return;
+        }
+        state.position = p;
+        state.isEquity = p.isEquity;
+        state.open = true;
+
+        // 同步切换加密主图 K 线到该合约，便于实时查看虚线预览
+        if (!p.isEquity && window.monitor) {
+            const input = $('trade-chart-symbol');
+            const normSym = window.monitor.normalizeChartSymbol?.(p.symbol) || p.symbol;
+            if (input && input.value !== normSym) {
+                input.value = normSym;
+                input.dispatchEvent(new Event('change'));
+            }
+        }
+
+        renderDrawerHeaderAndSummary();
+        populateProtectionTab();
+        populateReduceTab();
+        populateAddTab();
+        populateTimeoutTab();
+        switchTab(initialTab);
+
+        const locked = isWriteLocked();
+        document.querySelectorAll('#pos-ops-drawer [data-pos-write-action]').forEach((btn) => {
+            btn.disabled = locked;
+        });
+
+        $('pos-ops-backdrop')?.classList.add('is-open');
+        $('pos-ops-drawer')?.classList.add('is-open');
+        $('pos-ops-drawer')?.setAttribute('aria-hidden', 'false');
+        window.QuantI18n?.apply?.($('pos-ops-drawer'));
+    }
+
+    function close() {
+        state.open = false;
+        state.position = null;
+        clearInterval(state.countdownTimer);
+        clearTimeout(state.addPreviewTimer);
+        setPickMode(null);
+        syncChartPreviewLines();
+        $('pos-ops-backdrop')?.classList.remove('is-open');
+        $('pos-ops-drawer')?.classList.remove('is-open');
+        $('pos-ops-drawer')?.setAttribute('aria-hidden', 'true');
+    }
+
+    function bindEvents() {
+        $('pos-ops-close')?.addEventListener('click', close);
+        $('pos-ops-backdrop')?.addEventListener('click', close);
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                if ($('pos-ops-high-risk-modal')?.classList.contains('is-open')) closeHighRiskModal(false);
+                else if ($('resting-order-modify-modal')?.classList.contains('is-open')) closeModifyRestingOrder();
+                else if (state.open) close();
+            }
+        });
+
+        document.querySelectorAll('.pos-ops-tab').forEach((btn) => {
+            btn.addEventListener('click', () => switchTab(btn.dataset.posOpsTab));
+        });
+
+        // 止盈止损输入与快捷按钮
+        $('pos-ops-sl-input')?.addEventListener('input', updateProtectionMetrics);
+        $('pos-ops-tp-input')?.addEventListener('input', updateProtectionMetrics);
+        $('pos-ops-btn-breakeven')?.addEventListener('click', () => {
+            const p = state.position;
+            if (!p) return;
+            const buf = p.entryPrice * 0.0012;
+            const be = p.side === 'long' ? p.entryPrice + buf : p.entryPrice - buf;
+            $('pos-ops-sl-input').value = be.toFixed(priceDigits(p.entryPrice));
+            updateProtectionMetrics();
+        });
+        document.querySelectorAll('[data-sl-pct]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const p = state.position;
+                if (!p) return;
+                const pct = Number(btn.dataset.slPct) / 100;
+                const ref = p.currentPrice || p.entryPrice;
+                const sl = p.side === 'long' ? ref * (1 - pct) : ref * (1 + pct);
+                $('pos-ops-sl-input').value = sl.toFixed(priceDigits(ref));
+                updateProtectionMetrics();
+            });
+        });
+        document.querySelectorAll('[data-tp-r]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const p = state.position;
+                if (!p) return;
+                const sl = Number($('pos-ops-sl-input')?.value || p.stopLoss || 0);
+                const rDist = sl > 0 ? Math.abs(p.entryPrice - sl) : p.entryPrice * 0.02;
+                const mult = Number(btn.dataset.tpR);
+                const tp = p.side === 'long' ? p.entryPrice + rDist * mult : p.entryPrice - rDist * mult;
+                if (tp > 0) {
+                    $('pos-ops-tp-input').value = tp.toFixed(priceDigits(p.entryPrice));
+                    updateProtectionMetrics();
+                }
+            });
+        });
+        $('pos-ops-btn-clear-tp')?.addEventListener('click', () => {
+            $('pos-ops-tp-input').value = '';
+            updateProtectionMetrics();
+        });
+        document.querySelectorAll('[data-pos-pick-price]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const target = btn.dataset.posPickPrice;
+                setPickMode(state.pickTarget === target ? null : target);
+            });
+        });
+        $('pos-ops-pick-cancel')?.addEventListener('click', () => setPickMode(null));
+        $('pos-ops-save-protection')?.addEventListener('click', () => void submitProtection());
+        $('pos-ops-verify-protection')?.addEventListener('click', () => void verifyNativeProtection());
+
+        // 减仓 / 平仓
+        document.querySelectorAll('[data-reduce-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                state.reduceMode = btn.dataset.reduceMode;
+                syncReduceModeUi();
+                updateReducePreview();
+            });
+        });
+        document.querySelectorAll('[data-reduce-pct]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                $('pos-ops-reduce-pct').value = btn.dataset.reducePct;
+                $('pos-ops-reduce-qty').value = '';
+                document.querySelectorAll('[data-reduce-pct]').forEach((b) => b.classList.toggle('is-active', b === btn));
+                updateReducePreview();
+            });
+        });
+        $('pos-ops-reduce-pct')?.addEventListener('input', () => {
+            $('pos-ops-reduce-qty').value = '';
+            updateReducePreview();
+        });
+        $('pos-ops-reduce-qty')?.addEventListener('input', updateReducePreview);
+        $('pos-ops-reduce-limit-input')?.addEventListener('input', updateReducePreview);
+        $('pos-ops-submit-reduce')?.addEventListener('click', () => void submitReduce());
+
+        // 加仓
+        document.querySelectorAll('[data-add-mode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                state.addMode = btn.dataset.addMode;
+                syncAddModeUi();
+                scheduleAddPreview(60);
+            });
+        });
+        document.querySelectorAll('[data-add-pct]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const p = state.position;
+                if (!p) return;
+                const pct = Number(btn.dataset.addPct) / 100;
+                const est = Math.max(5, Number(((p.marginUsdt || 20) * pct).toFixed(2)));
+                $('pos-ops-add-margin').value = String(est);
+                scheduleAddPreview(50);
+            });
+        });
+        $('pos-ops-add-margin')?.addEventListener('input', () => scheduleAddPreview());
+        $('pos-ops-add-limit-input')?.addEventListener('input', () => scheduleAddPreview());
+        $('pos-ops-add-refresh-preview')?.addEventListener('click', () => void runAddPreview());
+        $('pos-ops-submit-add')?.addEventListener('click', () => void submitAdd());
+
+        // 时限与托管
+        document.querySelectorAll('[data-timeout-delta]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const deltaHours = Number(btn.dataset.timeoutDelta);
+                if (Number.isFinite(deltaHours) && deltaHours !== 0) {
+                    void submitTimeout({ deltaHours });
+                }
+            });
+        });
+        $('pos-ops-to-save-custom')?.addEventListener('click', () => {
+            const disable = Boolean($('pos-ops-to-disable')?.checked);
+            if (disable) {
+                void submitTimeout({ disableAutoTimeout: true });
+                return;
+            }
+            const ms = beijingInputValueToMs($('pos-ops-to-datetime')?.value || '');
+            const patch = { disableAutoTimeout: false };
+            if (Number.isFinite(ms) && ms > 0) patch.expiresAtMs = ms;
+            void submitTimeout(patch);
+        });
+
+        // 高危确认弹窗
+        $('pos-ops-hr-check')?.addEventListener('change', (e) => {
+            if ($('pos-ops-hr-confirm')) $('pos-ops-hr-confirm').disabled = !e.target.checked;
+        });
+        $('pos-ops-hr-cancel')?.addEventListener('click', () => closeHighRiskModal(false));
+        $('pos-ops-hr-confirm')?.addEventListener('click', () => closeHighRiskModal(true));
+
+        // 挂单改价弹窗
+        $('mod-order-cancel')?.addEventListener('click', closeModifyRestingOrder);
+        $('mod-order-confirm')?.addEventListener('click', () => void submitModifyRestingOrder());
+
+        // 全部撤单按钮
+        $('portfolio-cancel-all-orders-btn')?.addEventListener('click', () => void cancelAllOrders());
+
+        const syncPlaceholders = () => {
+            const map = {
+                'pos-ops-sl-input': '输入止损价',
+                'pos-ops-tp-input': '输入止盈价（可留空）',
+                'pos-ops-reduce-qty': '留空则按上方比例计算',
+                'pos-ops-reduce-limit-input': '输入只减仓限价',
+                'pos-ops-add-margin': '输入追加保证金 USDT',
+                'pos-ops-add-limit-input': '输入限价',
+            };
+            for (const [id, key] of Object.entries(map)) {
+                const el = $(id);
+                if (el) el.placeholder = t(key);
+            }
+        };
+        syncPlaceholders();
+
+        // 双语切换重绘
+        document.addEventListener('quant:locale', () => {
+            syncPlaceholders();
+            if (state.open && state.position) {
+                renderDrawerHeaderAndSummary();
+                updateProtectionMetrics();
+                updateReducePreview();
+                updateTimeoutCountdown();
+                window.QuantI18n?.apply?.($('pos-ops-drawer'));
+            }
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bindEvents);
+    } else {
+        bindEvents();
+    }
+
+    window.PositionOpsDrawer = {
+        openPosition,
+        close,
+        cancelOrder,
+        cancelAllOrders,
+        openModifyRestingOrder,
+        isProtectiveOrder,
+    };
+})();

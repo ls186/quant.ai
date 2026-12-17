@@ -82,6 +82,7 @@ import { closedRegimeCandles } from "../utils/closedRegimeCandles";
 import { describePromptCandles } from "../utils/promptOptimizer";
 import { decisionInventoryDifferences, composeLogicalMonitorPositions, type LogicalPositionRow } from "../utils/logicalPositionMonitorUtils";
 import { observePositionPeak } from "../services/positionPeak";
+import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
 import {
   getPositionExtremeStopLossPercent,
   getPositionMaxHoldingHours,
@@ -1959,9 +1960,11 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
       const openedTime = pos.openedAtMs ? new Date(pos.openedAtMs) : new Date(pos.opened_at);
       const now = new Date();
       const holdingHours = (now.getTime() - openedTime.getTime()) / (1000 * 60 * 60);
-      const MAX_HOLDING_HOURS = getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS);
-      
-      if (holdingHours >= MAX_HOLDING_HOURS) {
+      const defaultMaxHours = getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS);
+      const manualTimeout = resolveManualTimeoutOverride(pos.intent_note ?? pos.localRow?.intent_note, defaultMaxHours, openedTime.getTime());
+      const MAX_HOLDING_HOURS = manualTimeout.disableAutoTimeout ? Infinity : manualTimeout.effectiveMaxHoldingHours;
+
+      if (Number.isFinite(MAX_HOLDING_HOURS) && holdingHours >= MAX_HOLDING_HOURS) {
         shouldClose = true;
         closeReason = `持仓时间已达 ${holdingHours.toFixed(1)} 小时，超过${MAX_HOLDING_HOURS}小时限制`;
       }

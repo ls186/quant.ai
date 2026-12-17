@@ -1940,8 +1940,57 @@ class TradingMonitor {
     }
 
     handleTradeChartClick(param) {
+        if (typeof this._posOpsPricePicker === 'function' && param?.point && this.tradeCandleSeries?.coordinateToPrice) {
+            const picked = this.tradeCandleSeries.coordinateToPrice(param.point.y);
+            if (Number.isFinite(picked) && picked > 0) {
+                const cb = this._posOpsPricePicker;
+                this._posOpsPricePicker = null;
+                cb(picked);
+                return;
+            }
+        }
         this.hideTradeTooltip();
         this.handleTradeChartHover(param);
+    }
+
+    setPositionOpsPricePicker(callback) {
+        this._posOpsPricePicker = typeof callback === 'function' ? callback : null;
+        if (this.tradeChartContainer) {
+            this.tradeChartContainer.style.cursor = this._posOpsPricePicker ? 'crosshair' : '';
+        }
+    }
+
+    setPositionOpsPreviewLines(spec) {
+        if (!this.tradeCandleSeries) return;
+        const lines = this._posOpsPreviewLines ??= new Map();
+        const clearAll = () => {
+            for (const item of lines.values()) {
+                try { this.tradeCandleSeries.removePriceLine(item.line); } catch {}
+            }
+            lines.clear();
+        };
+        if (!spec || this.normalizeChartSymbol(spec.symbol) !== this.tradeChart.symbol) {
+            clearAll();
+            return;
+        }
+        const { t } = QuantI18n;
+        for (const [key, title, rawPrice, color] of [
+            ['preview-sl', t('预览止损'), spec.stopLoss, '#ff5c72'],
+            ['preview-tp', t('预览止盈'), spec.takeProfit, '#00f3ff'],
+        ]) {
+            const prev = lines.get(key);
+            const price = Number(rawPrice);
+            if (!Number.isFinite(price) || price <= 0) {
+                if (prev) try { this.tradeCandleSeries.removePriceLine(prev.line); } catch {}
+                lines.delete(key);
+            } else if (!prev) {
+                const line = this.tradeCandleSeries.createPriceLine({ price, title, color, lineWidth: 2, lineStyle: 1 });
+                lines.set(key, { line, price, title });
+            } else if (prev.price !== price || prev.title !== title) {
+                prev.line.applyOptions({ price, title });
+                Object.assign(prev, { price, title });
+            }
+        }
     }
 
     getVisibleChartTrades() {
@@ -2477,6 +2526,8 @@ class TradingMonitor {
                 }
             }
             if (orders.length === 0) {
+                const cancelAllBtn = document.getElementById('portfolio-cancel-all-orders-btn');
+                if (cancelAllBtn) cancelAllBtn.hidden = true;
                 const emptyMarkup = '<div class="portfolio-open-orders-empty">暂无活动挂单</div>';
                 if (listEl._openOrdersMarkup !== emptyMarkup) {
                     listEl.innerHTML = emptyMarkup;
@@ -2485,6 +2536,12 @@ class TradingMonitor {
                 this.updateChartOpenOrders();
                 return;
             }
+            const isProtected = (o) => window.PositionOpsDrawer?.isProtectiveOrder
+                ? window.PositionOpsDrawer.isProtectiveOrder(o)
+                : Boolean(o?.closePosition) || /STOP|TAKE_PROFIT_MARKET/i.test(String(o?.orderType || ''));
+            const cancellableCount = orders.filter((o) => !isProtected(o)).length;
+            const cancelAllBtn = document.getElementById('portfolio-cancel-all-orders-btn');
+            if (cancelAllBtn) cancelAllBtn.hidden = !this.isLoggedIn || cancellableCount === 0;
             const nextMarkup = orders.map((order) => {
                 const sym = this.normalizeChartSymbol(order.symbol);
                 const actionLabel = this.formatOpenOrderActionLabel(order);
@@ -2503,6 +2560,16 @@ class TradingMonitor {
                 const timeText = order.createdAt
                     ? new Date(order.createdAt).toLocaleTimeString(document.documentElement.lang, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ttlBadge
                     : '--';
+                const protectedOrder = isProtected(order);
+                const canModify = !protectedOrder && (order.source === 'llm_resting' || order.source === 'us_equity_resting');
+                const actionRowHtml = protectedOrder
+                    ? `<div class="portfolio-open-order-actions"><span class="portfolio-order-protect-tag" data-i18n>保护单 · 禁止直撤</span></div>`
+                    : (this.isLoggedIn
+                        ? `<div class="portfolio-open-order-actions">
+                            ${canModify ? `<button type="button" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-order-modify="${this.escapeHtml(order.id)}" data-i18n>改价/延时</button>` : ''}
+                            <button type="button" class="cyber-btn btn-danger portfolio-open-order-mini-btn" data-order-cancel="${this.escapeHtml(order.id)}" data-i18n>撤单</button>
+                           </div>`
+                        : '');
                 return `
                     <div class="${rowClass}" role="button" tabindex="0" data-open-order-id="${this.escapeHtml(order.id)}" data-open-order-symbol="${this.escapeHtml(sym)}" title="点击切换到 ${this.escapeHtml(sym)} K线并查看挂单价位线">
                         <div class="portfolio-open-order-head">
@@ -2523,11 +2590,13 @@ class TradingMonitor {
                                 <span class="stat-val">${this.escapeHtml(`${filledText} / ${qtyText}${notionalText}`)}</span>
                             </div>
                         </div>
+                        ${actionRowHtml}
                     </div>
                 `;
             }).join('');
             if (listEl._openOrdersMarkup !== nextMarkup) {
                 listEl.innerHTML = nextMarkup;
+                QuantI18n.apply(listEl);
                 listEl._openOrdersMarkup = nextMarkup;
             }
             this.updateChartOpenOrders();
@@ -2704,6 +2773,9 @@ class TradingMonitor {
                     assetClass: pos.assetClass || null,
                     equityPositionId: pos.equityPositionId || null
                 });
+                const manageBtn = this.isLoggedIn && !exitLabel
+                    ? `<button type="button" class="cyber-btn portfolio-link-btn portfolio-manage-btn" data-manage-position="1" data-manage-key="${this.escapeHtml(positionKey)}" data-i18n data-i18n-attrs title="调整止盈止损、加减仓与过期时间">管理</button>`
+                    : '';
                 const jumpChartBtn = `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-kline="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="定位该币种 K 线">K线</button>`;
                 const jumpAiBtn = this.isLoggedIn ? `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-ai="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="查看该币种 AI 决策">决策</button>` : '';
                 return `
@@ -2730,7 +2802,7 @@ class TradingMonitor {
                             <span class="portfolio-cell-sub" style="color:${pnlColor}">${pnl>0?'+':''}${pnl.toFixed(2)}</span>
                         </td>
                         <td class="mono portfolio-roe-cell" data-i18n-attrs data-label="收益率" style="color:${pnlColor}"><span class="portfolio-cell-value">${this.escapeHtml(roe)}%</span></td>
-                        <td class="portfolio-action-cell" data-i18n-attrs data-label="操作"><span class="portfolio-action-group">${btn}${jumpChartBtn}${jumpAiBtn}</span></td>
+                        <td class="portfolio-action-cell" data-i18n-attrs data-label="操作"><span class="portfolio-action-group">${manageBtn}${btn}${jumpChartBtn}${jumpAiBtn}</span></td>
                     </tr>
                 `;
             }).join('');
@@ -5623,8 +5695,17 @@ class TradingMonitor {
             };
         }
 
-        // 持仓表格事件委托（平仓 + K线定位 + AI决策联动），消除内联 onclick XSS 风险
+        // 持仓表格事件委托（管理抽屉 + 平仓 + K线定位 + AI决策联动），消除内联 onclick XSS 风险
         document.getElementById('positions-body')?.addEventListener('click', (event) => {
+            const manageBtn = event.target.closest('[data-manage-position="1"]');
+            if (manageBtn) {
+                const key = manageBtn.dataset.manageKey || manageBtn.closest('tr')?.dataset?.posKey || '';
+                const target = (this._portfolioPositions || []).find((p) => this.posKey(p.symbol, p.side, p.positionUid || p.position_uid) === key);
+                if (target && window.PositionOpsDrawer) {
+                    window.PositionOpsDrawer.openPosition(target, 'protection');
+                }
+                return;
+            }
             const closeBtn = event.target.closest('[data-close-position="1"]');
             if (closeBtn) {
                 this.closePosition(closeBtn.dataset.closeSymbol || '', closeBtn.dataset.closeSide || '', closeBtn.dataset.closeUid || '');
@@ -5665,6 +5746,20 @@ class TradingMonitor {
             document.querySelector('.portfolio-trades-section')?.scrollIntoView({ block: 'nearest' });
         };
         document.getElementById('open-orders-list')?.addEventListener('click', (event) => {
+            const modBtn = event.target.closest('[data-order-modify]');
+            if (modBtn) {
+                event.stopPropagation();
+                const ord = (this._portfolioOpenOrders || []).find((o) => String(o.id) === String(modBtn.dataset.orderModify));
+                if (ord && window.PositionOpsDrawer) window.PositionOpsDrawer.openModifyRestingOrder(ord);
+                return;
+            }
+            const cancelBtn = event.target.closest('[data-order-cancel]');
+            if (cancelBtn) {
+                event.stopPropagation();
+                const ord = (this._portfolioOpenOrders || []).find((o) => String(o.id) === String(cancelBtn.dataset.orderCancel));
+                if (ord && window.PositionOpsDrawer) window.PositionOpsDrawer.cancelOrder(ord);
+                return;
+            }
             handleOpenOrderJump(event.target.closest('[data-open-order-symbol]'));
         });
         document.getElementById('open-orders-list')?.addEventListener('keydown', (event) => {

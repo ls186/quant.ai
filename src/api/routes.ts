@@ -17,6 +17,7 @@ import { createStrategyWorkbenchRoutes } from './strategyWorkbenchRoutes';
 import { createStrategyWorkbench } from '../services/strategyWorkbench';
 import { createOperationalReviewService } from "../services/operationalReviewService";
 import { readDecisionAuditStatus } from "../utils/tradingDecisionCompletion";
+import { getPositionMaxHoldingHours, normalizePositionRiskProfile } from "../utils/positionProfiles";
 import { buildIdentity, processStartedAt } from "../utils/buildIdentity";
 import { positionExitProgress, pendingExitProgress, parseClosePercentage, closeResponse } from "./positionCloseStatus";
 import { normalizeExchangeOpenOrders, type NormalizedOpenOrder, type OpenOrderIntentMeta } from "../utils/openOrdersFormat";
@@ -172,11 +173,29 @@ import {
 	cancelTokenizedStockRestingOrder,
 	evaluateTokenizedStockContractRisk,
 	executeTokenizedStockContractClose,
+	executeTokenizedStockPositionAdd,
 	getTokenizedStockContractState,
 	listTokenizedStockRestingOrders,
+	modifyTokenizedStockRestingOrder,
 	placeTokenizedStockRestingOrder,
+	previewTokenizedStockPositionAdd,
+	updateTokenizedStockPositionProtection,
+	updateTokenizedStockPositionTimeout,
+	verifyTokenizedStockPositionProtection,
 	type TokenizedStockContractSide,
 } from "../services/tokenizedStockContractTradingService";
+import {
+	cancelAllUnifiedManualOrders,
+	cancelUnifiedManualOrder,
+	executeCryptoPositionAdd,
+	modifyRestingOrderByAdmin,
+	previewCryptoPositionAdd,
+	reduceCryptoPosition,
+	resolveManualTimeoutOverride,
+	updateCryptoPositionProtection,
+	updateCryptoPositionTimeout,
+	verifyCryptoPositionProtection,
+} from "../services/manualPositionOpsService";
 import {
 	getTokenizedStockContractLoopStatus,
 	runTokenizedStockContractDecisionOnce,
@@ -3055,9 +3074,119 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				id: c.req.param("orderId"),
 				reason: body?.reason ? String(body.reason) : "dashboard_manual_cancel",
 			});
+			openOrdersCache = null;
 			return c.json({ success: result.success, result }, result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.patch("/api/tokenized-stock-contracts/resting-orders/:orderId", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result = await modifyTokenizedStockRestingOrder({
+				id: c.req.param("orderId"),
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+				stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : undefined,
+				takeProfit: body.takeProfit === null ? null : body.takeProfit !== undefined ? Number(body.takeProfit) : undefined,
+				extendMinutes: body.extendMinutes !== undefined ? Number(body.extendMinutes) : undefined,
+				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
+			});
+			openOrdersCache = null;
+			return c.json({ success: result.success, result, message: result.message }, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.patch("/api/tokenized-stock-contracts/positions/:positionId/protection", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await updateTokenizedStockPositionProtection({
+				positionId: c.req.param("positionId"),
+				stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : undefined,
+				takeProfit: body.takeProfit === null ? null : body.takeProfit !== undefined ? Number(body.takeProfit) : undefined,
+				moveToBreakeven: body.moveToBreakeven === true,
+				pauseAutoManage: body.pauseAutoManage === true,
+				confirmHighRisk: body.confirmHighRisk === true,
+			});
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/positions/:positionId/add/preview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result = await previewTokenizedStockPositionAdd({
+				positionId: c.req.param("positionId"),
+				marginUsdt: body.marginUsdt !== undefined ? Number(body.marginUsdt) : undefined,
+				addPercent: body.addPercent !== undefined ? Number(body.addPercent) : undefined,
+				executionType: body.executionType === "limit" ? "limit" : "market",
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+			});
+			return c.json(result, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/positions/:positionId/add", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await executeTokenizedStockPositionAdd({
+				positionId: c.req.param("positionId"),
+				marginUsdt: body.marginUsdt !== undefined ? Number(body.marginUsdt) : undefined,
+				addPercent: body.addPercent !== undefined ? Number(body.addPercent) : undefined,
+				executionType: body.executionType === "limit" ? "limit" : "market",
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
+				confirmHighRisk: body.confirmHighRisk === true,
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.patch("/api/tokenized-stock-contracts/positions/:positionId/timeout", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await updateTokenizedStockPositionTimeout({
+				positionId: c.req.param("positionId"),
+				deltaHours: body.deltaHours !== undefined ? Number(body.deltaHours) : undefined,
+				expiresAtMs: body.expiresAtMs === null ? null : body.expiresAtMs !== undefined ? Number(body.expiresAtMs) : undefined,
+				disableAutoTimeout: body.disableAutoTimeout !== undefined ? Boolean(body.disableAutoTimeout) : undefined,
+				allowOvernight: body.allowOvernight !== undefined ? Boolean(body.allowOvernight) : undefined,
+				pauseAutoManage: body.pauseAutoManage !== undefined ? Boolean(body.pauseAutoManage) : undefined,
+				confirmHighRisk: body.confirmHighRisk === true,
+			});
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/positions/:positionId/verify-protection", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const result = await verifyTokenizedStockPositionProtection(c.req.param("positionId"));
+			return c.json(result, result.success ? 200 : 400);
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
 	});
 
@@ -5959,7 +6088,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				const eqRows = (
 					await dbClient.execute(
 						`SELECT position_id, symbol, contract, side, leverage, quantity, entry_price, mark_price,
-						        margin_usdt, stop_loss, take_profit, native_stop_order_id, opened_at, source, metadata_json
+						        margin_usdt, stop_loss, take_profit, native_stop_order_id, max_holding_hours, opened_at, source, metadata_json
 						 FROM tokenized_stock_contract_positions
 						 WHERE status = 'OPEN'`,
 					)
@@ -5981,6 +6110,20 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				const side = String(item.side || "").toLowerCase();
 				const eq = equityPosByKey.get(`${base}:${side}`);
 				if (!eq) return item;
+				const eqMeta = (eq._meta || {}) as Record<string, any>;
+				const eqOpenedMs = Date.parse(String(eq.opened_at || "")) || 0;
+				const eqDefaultHrs = Number(eq.max_holding_hours || 24);
+				const eqTo = eqMeta.manualTimeoutOverride && typeof eqMeta.manualTimeoutOverride === "object"
+					? eqMeta.manualTimeoutOverride
+					: {};
+				const eqDisableTo = eqTo.disableAutoTimeout === true;
+				const eqExpMs = eqDisableTo
+					? null
+					: Number.isFinite(Number(eqTo.expiresAtMs)) && Number(eqTo.expiresAtMs) > 0
+						? Number(eqTo.expiresAtMs)
+						: eqOpenedMs > 0
+							? eqOpenedMs + eqDefaultHrs * 3_600_000
+							: null;
 				return {
 					...item,
 					assetClass: "us_equity",
@@ -5991,17 +6134,28 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					profitTarget: Number(eq.take_profit) > 0 ? Number(eq.take_profit) : item.profitTarget,
 					nativeStopOrderId: eq.native_stop_order_id ? String(eq.native_stop_order_id) : null,
 					openedAt: eq.opened_at || item.openedAt,
+					expiresAtMs: eqExpMs,
+					disableAutoTimeout: eqDisableTo,
+					allowOvernight: eqTo.allowOvernight === true,
+					pauseAutoManage: eqTo.pauseAutoManage === true || eqMeta.manualProtection?.pauseAutoManage === true,
 					timeHorizon: "us_equity",
 					riskProfile: "us_equity",
 					source: "us_equity",
-					openedStrategy: String(eq._meta?.strategy || eq.source || "us_equity_perp"),
-					intentNote: String(eq._meta?.intentNote || "美股永续独立持仓"),
+					openedStrategy: String(eqMeta.strategy || eq.source || "us_equity_perp"),
+					intentNote: String(eqMeta.intentNote || "美股永续独立持仓"),
 				};
 			};
 
 			const positions = (logicalPositions.length > 0
 				? logicalPositions.map((pos) => {
 					const row = pos.localRow as any;
+					const openedAtStr = row?.opened_at || pos.exchangePosition?.create_time || new Date().toISOString();
+					const openedAtMs = Date.parse(String(openedAtStr)) || 0;
+					const isKeltner = String(row?.opened_strategy || "") === "midterm_4h_keltner_trail";
+					const defaultMaxHrs = isKeltner
+						? 336
+						: getPositionMaxHoldingHours(normalizePositionRiskProfile(pos.riskProfile || "medium_term"), RISK_PARAMS.MAX_HOLDING_HOURS);
+					const toInfo = resolveManualTimeoutOverride(row?.intent_note, defaultMaxHrs, openedAtMs);
 					return {
 						positionUid: pos.positionUid,
 						position_uid: pos.positionUid,
@@ -6022,7 +6176,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						}),
 						profitTarget: pos.profitTarget,
 						stopLoss: pos.stopLoss,
-						openedAt: row?.opened_at || pos.exchangePosition?.create_time || new Date().toISOString(),
+						openedAt: openedAtStr,
+						expiresAtMs: toInfo.effectiveExpiresAtMs,
+						disableAutoTimeout: toInfo.disableAutoTimeout,
+						pauseAutoManage: toInfo.pauseAutoManage,
 						partialClosePercentage: pos.partialClosePercentage,
 						peakPnlPercent: pos.peakPnlPercent,
 						timeHorizon: pos.timeHorizon,
@@ -6166,6 +6323,169 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			});
 		} catch (error: any) {
 			return c.json({ error: error.message }, 500);
+		}
+	});
+
+	/**
+	 * 管理员手工仓位操作接口（加密全引擎：调止盈止损 / 分批减仓与限价平仓 / 主动加仓与推演 / 调平仓过期时间 / 核验原生止损 / 统一撤改挂单）
+	 */
+	app.patch("/api/positions/:uid/protection", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await updateCryptoPositionProtection({
+				positionUid: decodeURIComponent(c.req.param("uid")),
+				stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : undefined,
+				takeProfit: body.takeProfit === null ? null : body.takeProfit !== undefined ? Number(body.takeProfit) : undefined,
+				moveToBreakeven: body.moveToBreakeven === true,
+				pauseAutoManage: body.pauseAutoManage === true,
+				confirmHighRisk: body.confirmHighRisk === true,
+				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
+			});
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/positions/:uid/reduce", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await reduceCryptoPosition({
+				positionUid: decodeURIComponent(c.req.param("uid")),
+				percentage: body.percentage !== undefined ? Number(body.percentage) : undefined,
+				quantity: body.quantity !== undefined ? Number(body.quantity) : undefined,
+				executionType: body.executionType === "limit" ? "limit" : "market",
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/positions/:uid/add/preview", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result = await previewCryptoPositionAdd({
+				positionUid: decodeURIComponent(c.req.param("uid")),
+				marginUsdt: body.marginUsdt !== undefined ? Number(body.marginUsdt) : undefined,
+				addPercent: body.addPercent !== undefined ? Number(body.addPercent) : undefined,
+				executionType: body.executionType === "limit" ? "limit" : "market",
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+			});
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/positions/:uid/add", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await executeCryptoPositionAdd({
+				positionUid: decodeURIComponent(c.req.param("uid")),
+				marginUsdt: body.marginUsdt !== undefined ? Number(body.marginUsdt) : undefined,
+				addPercent: body.addPercent !== undefined ? Number(body.addPercent) : undefined,
+				executionType: body.executionType === "limit" ? "limit" : "market",
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
+				confirmHighRisk: body.confirmHighRisk === true,
+				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.patch("/api/positions/:uid/timeout", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await updateCryptoPositionTimeout({
+				positionUid: decodeURIComponent(c.req.param("uid")),
+				deltaHours: body.deltaHours !== undefined ? Number(body.deltaHours) : undefined,
+				expiresAtMs: body.expiresAtMs === null ? null : body.expiresAtMs !== undefined ? Number(body.expiresAtMs) : undefined,
+				disableAutoTimeout: body.disableAutoTimeout !== undefined ? Boolean(body.disableAutoTimeout) : undefined,
+				pauseAutoManage: body.pauseAutoManage !== undefined ? Boolean(body.pauseAutoManage) : undefined,
+				confirmHighRisk: body.confirmHighRisk === true,
+			});
+			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/positions/:uid/verify-protection", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const result = await verifyCryptoPositionProtection(decodeURIComponent(c.req.param("uid")));
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/resting-orders/cancel-all", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const result = await cancelAllUnifiedManualOrders();
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.post("/api/resting-orders/:orderId/cancel", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result: any = await cancelUnifiedManualOrder({
+				orderId: decodeURIComponent(c.req.param("orderId")),
+				symbol: body.symbol ? String(body.symbol) : undefined,
+				contract: body.contract ? String(body.contract) : undefined,
+				reason: body.reason ? String(body.reason) : "dashboard_manual_cancel",
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : result.forbidden ? 403 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
+		}
+	});
+
+	app.patch("/api/resting-orders/:orderId", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const result = await modifyRestingOrderByAdmin({
+				orderId: decodeURIComponent(c.req.param("orderId")),
+				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
+				stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : undefined,
+				takeProfit: body.takeProfit === null ? null : body.takeProfit !== undefined ? Number(body.takeProfit) : undefined,
+				extendMinutes: body.extendMinutes !== undefined ? Number(body.extendMinutes) : undefined,
+				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
+			});
+			openOrdersCache = null;
+			return c.json(result, result.success ? 200 : 400);
+		} catch (error: any) {
+			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
 	});
 

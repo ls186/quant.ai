@@ -826,6 +826,7 @@
 					<span class="${pnlCls}" translate="no">${pnl >= 0 ? "+" : ""}${esc(fmtNum(pnl, 2))} USDT</span>
 				</div>
 				<div class="equity-chart-order-actions">
+					<button type="button" class="cyber-btn tokenized-mini-btn portfolio-manage-btn" data-equity-manage-id="${esc(p.positionId)}">${esc(t("管理"))}</button>
 					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-close-id="${esc(p.positionId)}" data-equity-close-sym="${esc(p.symbol)}">${esc(t("平仓"))}</button>
 				</div>
 			</div>`;
@@ -842,6 +843,7 @@
 					<span translate="no">@$${esc(fmtPrice(o.limitPrice))} · SL $${esc(fmtPrice(o.stopLoss))}${o.takeProfit ? ` · TP $${esc(fmtPrice(o.takeProfit))}` : ""} · ${esc(t("剩余 {min} 分", { min: remMin }))}</span>
 				</div>
 				<div class="equity-chart-order-actions">
+					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}">${esc(t("改价/延时"))}</button>
 					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>
 				</div>
 			</div>`;
@@ -1441,7 +1443,7 @@
 							<td translate="no">${p.takeProfit ? `$${esc(fmtPrice(p.takeProfit))}` : "--"}</td>
 							<td translate="no">${esc(hours.toFixed(1))}h</td>
 							<td class="${pnlCls}" translate="no">${pnl >= 0 ? "+" : ""}${esc(fmtNum(pnl, 2))} USDT</td>
-							<td><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-close-id="${esc(p.positionId)}" data-equity-close-sym="${esc(p.symbol)}">${esc(t("平仓"))}</button></td>
+							<td><span class="portfolio-action-group"><button type="button" class="cyber-btn tokenized-mini-btn portfolio-manage-btn" data-equity-manage-id="${esc(p.positionId)}">${esc(t("管理"))}</button><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-close-id="${esc(p.positionId)}" data-equity-close-sym="${esc(p.symbol)}">${esc(t("平仓"))}</button></span></td>
 						</tr>`;
 					})
 					.join("");
@@ -1500,7 +1502,7 @@
 								? "equity-badge-bad"
 								: "equity-badge-warn";
 				const actionCell = isActive
-					? `<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>`
+					? `<span class="portfolio-action-group"><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}">${esc(t("改价/延时"))}</button><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button></span>`
 					: `<span class="text-dim" translate="no">${esc(o.cancelReason || "--")}</span>`;
 				return `<tr>
 					<td translate="no"><strong>${esc(o.symbol)}</strong></td>
@@ -2173,6 +2175,24 @@
 			const presetBtn = event.target.closest("[data-equity-preset-id]");
 			if (presetBtn) {
 				handlePresetClick(presetBtn.dataset.equityPresetId, presetBtn.dataset.equityPresetMode);
+				return;
+			}
+			const manageBtn = event.target.closest("[data-equity-manage-id]");
+			if (manageBtn) {
+				event.stopPropagation();
+				const pos = (state.status?.state?.positions || []).find((p) => p.positionId === manageBtn.dataset.equityManageId);
+				if (pos && window.PositionOpsDrawer) {
+					window.PositionOpsDrawer.openPosition({ ...pos, assetClass: "us_equity" }, "protection");
+				}
+				return;
+			}
+			const modRestBtn = event.target.closest("[data-equity-modify-resting-id]");
+			if (modRestBtn) {
+				event.stopPropagation();
+				const ord = (state.status?.restingOrders || state.status?.recentRestingOrders || []).find((o) => o.id === modRestBtn.dataset.equityModifyRestingId);
+				if (ord && window.PositionOpsDrawer) {
+					window.PositionOpsDrawer.openModifyRestingOrder({ ...ord, source: "us_equity_resting", isEquity: true });
+				}
 				return;
 			}
 			const closeBtn = event.target.closest("[data-equity-close-id]");

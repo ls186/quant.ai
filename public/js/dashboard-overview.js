@@ -147,6 +147,7 @@
             const sideCls = side === 'long' ? 'long' : 'short';
             const rem = fmtRemainMinutes(o.expiresAt);
             const lev = Number(o.leverage || 1);
+            const orderId = String(o.id || o.orderId || '');
             rows.push(`
                 <div class="dash-resting-row" data-jump-tab="tab-quant" role="button" tabindex="0">
                     <div class="dash-resting-main">
@@ -158,28 +159,40 @@
                     <div class="dash-resting-right" translate="no">
                         ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
                         ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
+                        ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="llm_resting" data-i18n>撤单</button>` : ''}
                     </div>
                 </div>
             `);
         }
 
-        // Mirror US equity GTX rows if present in #dash-equity-items
-        const eqItems = $('dash-equity-items');
-        if (eqItems && state.posTab === 'orders') {
-            eqItems.querySelectorAll('.dash-equity-item-row').forEach((row) => {
-                if (row.textContent && row.textContent.includes('GTX')) {
-                    const sym = row.getAttribute('data-dash-equity-symbol') || '';
-                    rows.push(`
-                        <div class="dash-resting-row" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
-                            <div class="dash-resting-main">
-                                <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
-                                <span class="dash-resting-src" data-i18n>美股-GTX</span>
-                            </div>
-                            <div class="dash-resting-right" translate="no">${esc(row.textContent.replace(/\s+/g, ' ').trim())}</div>
+        // Mirror US equity active GTX resting orders with lightweight cancel action
+        const eqOrders = (window.UsEquityPerp?.getState?.()?.status?.restingOrders || [])
+            .filter((o) => ['open', 'preparing', 'uncertain'].includes(String(o.status || '')));
+        if (eqOrders.length && (state.posTab === 'orders' || state.posTab === 'all')) {
+            for (const o of eqOrders) {
+                const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '');
+                const side = String(o.side || '').toLowerCase();
+                const sideTag = side === 'long' ? 'LONG' : 'SHORT';
+                const sideCls = side === 'long' ? 'long' : 'short';
+                const rem = fmtRemainMinutes(o.expiresAt);
+                const lev = Number(o.leverage || 1);
+                const orderId = String(o.id || o.orderId || '');
+                rows.push(`
+                    <div class="dash-resting-row" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
+                        <div class="dash-resting-main">
+                            <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
+                            <span class="tag ${sideCls}">${esc(sideTag)}</span>
+                            <span class="dash-resting-src" data-i18n>美股-GTX</span>
+                            <span class="dash-resting-meta" translate="no">${esc(lev)}x · @$${esc(fmtPrice(o.limitPrice))}</span>
                         </div>
-                    `);
-                }
-            });
+                        <div class="dash-resting-right" translate="no">
+                            ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
+                            ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
+                            ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(o.symbol || sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="us_equity_resting" data-i18n>撤单</button>` : ''}
+                        </div>
+                    </div>
+                `);
+            }
         }
 
         if (!rows.length) {
@@ -386,6 +399,19 @@
     });
 
     $('dash-resting-orders-list')?.addEventListener('click', (e) => {
+        const cancelBtn = e.target.closest('[data-dash-cancel-order-id]');
+        if (cancelBtn) {
+            e.stopPropagation();
+            if (window.PositionOpsDrawer) {
+                window.PositionOpsDrawer.cancelOrder({
+                    id: cancelBtn.dataset.dashCancelOrderId,
+                    symbol: cancelBtn.dataset.dashCancelOrderSym,
+                    limitPrice: cancelBtn.dataset.dashCancelOrderPrice,
+                    source: cancelBtn.dataset.dashCancelOrderSource || 'llm_resting',
+                });
+            }
+            return;
+        }
         const row = e.target.closest('[data-jump-tab]');
         if (!row) return;
         openMainTab(row.getAttribute('data-jump-tab'));
