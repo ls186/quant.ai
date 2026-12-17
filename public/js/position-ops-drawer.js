@@ -125,11 +125,31 @@
         return !loggedIn || readonly;
     }
 
+    function getAuthHeaders(extra = {}) {
+        let base = {};
+        try {
+            if (window.monitor && typeof window.monitor.getAuthHeaders === 'function') {
+                base = { ...(window.monitor.getAuthHeaders() || {}) };
+            }
+        } catch {}
+        if (!base.Authorization && !base.authorization) {
+            let token = '';
+            try {
+                token = (window.monitor && window.monitor.authToken)
+                    || sessionStorage.getItem('auth_token')
+                    || localStorage.getItem('auth_token')
+                    || '';
+            } catch {}
+            if (token) base.Authorization = `Bearer ${token}`;
+        }
+        return { ...base, ...extra };
+    }
+
     async function apiFetch(url, options = {}) {
-        const headers = {
+        const headers = getAuthHeaders({
             'Content-Type': 'application/json',
             ...(options.headers || {}),
-        };
+        });
         const res = await fetch(url, {
             credentials: 'same-origin',
             ...options,
