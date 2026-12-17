@@ -23,7 +23,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    max-width: calc(100% - 92px);
+    max-width: calc(100% - 122px);
     padding: 4px 9px;
     border-radius: 4px;
     background: rgba(5, 13, 23, 0.78);
@@ -425,6 +425,131 @@ body[data-readonly-mode] .tck-pill-btn {
 .tck-trade-pop-tag.is-up { color: #0ecb81; }
 .tck-trade-pop-tag.is-down { color: #f6465d; }
 
+/* 图内右上角快捷工具栏（最大化查看） */
+.tck-toolbar {
+    position: absolute;
+    top: 8px;
+    right: 76px;
+    z-index: 14;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+}
+
+.tck-tool-btn {
+    appearance: none;
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 24px;
+    min-width: 24px;
+    padding: 0 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(0, 243, 255, 0.34);
+    background: rgba(6, 17, 30, 0.86);
+    color: #9beeff;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(5px);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    transition: all 0.14s ease;
+}
+
+.tck-tool-btn:hover,
+.tck-tool-btn.is-active {
+    border-color: #00f3ff;
+    background: rgba(0, 243, 255, 0.22);
+    color: #fff;
+}
+
+.tck-tool-btn svg[hidden],
+.tck-tool-btn .tck-max-label[hidden] {
+    display: none !important;
+}
+
+/* 图表最大化模态层（通过 body 传送，突破任何祖先 overflow/transform 限制） */
+body.tck-chart-maximized-open {
+    overflow: hidden !important;
+}
+
+.tck-max-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1190;
+    background: rgba(2, 6, 12, 0.86);
+    backdrop-filter: blur(4px);
+}
+
+.tck-host.tck-is-maximized {
+    position: fixed !important;
+    inset: 10px !important;
+    width: auto !important;
+    height: calc(100dvh - 20px) !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    z-index: 1200 !important;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 243, 255, 0.42);
+    background: #050b14;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.82);
+}
+
+.tck-host.tck-is-maximized > #trade-kline-chart,
+.tck-host.tck-is-maximized > #equity-kline-canvas,
+.tck-host.tck-is-maximized > .equity-chart-canvas {
+    width: 100% !important;
+    height: 100% !important;
+}
+
+/* 顶部全局控制按钮（防息屏常亮 + 页面全屏） */
+.top-screen-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.top-tool-btn {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 4px 9px !important;
+    min-height: 30px;
+    font-size: 12px !important;
+    line-height: 1.1;
+    white-space: nowrap;
+}
+
+.top-tool-btn svg {
+    flex-shrink: 0;
+}
+
+.top-tool-btn svg[hidden] {
+    display: none !important;
+}
+
+.top-tool-btn.is-active {
+    border-color: rgba(14, 203, 129, 0.72) !important;
+    background: rgba(14, 203, 129, 0.16) !important;
+    color: #7ef2be !important;
+    box-shadow: 0 0 10px rgba(14, 203, 129, 0.18);
+}
+
+.top-tool-btn.is-pending {
+    border-color: rgba(245, 158, 11, 0.6) !important;
+    color: #fde19e !important;
+}
+
+.top-tool-btn[data-wakelock-state="unsupported"] {
+    opacity: 0.55;
+}
+
 /* 取价模式通用高亮框（加密 & 美股共用） */
 .tck-price-picking {
     outline: 2px dashed rgba(0, 243, 255, 0.85) !important;
@@ -438,7 +563,25 @@ body[data-readonly-mode] .tck-pill-btn {
         font-size: 10px;
         gap: 5px;
         padding: 3px 6px;
-        max-width: calc(100% - 68px);
+        max-width: calc(100% - 102px);
+    }
+
+    .tck-toolbar {
+        right: 60px;
+    }
+
+    .tck-host.tck-is-maximized {
+        inset: 4px !important;
+        height: calc(100dvh - 8px) !important;
+        border-radius: 6px;
+    }
+
+    .top-tool-btn {
+        padding: 4px 7px !important;
+    }
+
+    .top-tool-btn .top-tool-label {
+        display: none;
     }
 
     .tck-pill {

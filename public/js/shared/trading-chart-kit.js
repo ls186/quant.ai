@@ -212,6 +212,23 @@
         }
         root.innerHTML = `
             <div class="tck-ohlc-hud" ${showOhlcHud ? '' : 'hidden'}></div>
+            <div class="tck-toolbar">
+                <button type="button" class="tck-tool-btn" data-tck-maximize="1" aria-pressed="false" title="${esc(t('最大化查看图表'))}">
+                    <svg class="tck-icon-expand" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="15 3 21 3 21 9"></polyline>
+                        <polyline points="9 21 3 21 3 15"></polyline>
+                        <line x1="21" y1="3" x2="14" y2="10"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                    </svg>
+                    <svg class="tck-icon-compress" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                    </svg>
+                    <span class="tck-max-label" hidden>${esc(t('退出最大化'))}</span>
+                </button>
+            </div>
             <div class="tck-trades-layer"></div>
             <div class="tck-lines-layer"></div>
             <div class="tck-offscreen-dock is-top"></div>
@@ -220,6 +237,7 @@
         `;
 
         const hudEl = root.querySelector('.tck-ohlc-hud');
+        const maxBtn = root.querySelector('[data-tck-maximize="1"]');
         const tradesLayer = root.querySelector('.tck-trades-layer');
         const linesLayer = root.querySelector('.tck-lines-layer');
         const topDock = root.querySelector('.tck-offscreen-dock.is-top');
@@ -241,6 +259,82 @@
         let rafId = 0;
         let dragging = false;
         let lastPlotHeight = 0;
+        let maximized = false;
+        let portalPlaceholder = null;
+        let maxBackdrop = null;
+
+        function syncMaximizeButton() {
+            if (!maxBtn) return;
+            maxBtn.classList.toggle('is-active', maximized);
+            maxBtn.setAttribute('aria-pressed', String(maximized));
+            maxBtn.title = maximized ? t('退出最大化 (ESC)') : t('最大化查看图表');
+            maxBtn.setAttribute('aria-label', maxBtn.title);
+            const iconExpand = maxBtn.querySelector('.tck-icon-expand');
+            const iconCompress = maxBtn.querySelector('.tck-icon-compress');
+            const labelEl = maxBtn.querySelector('.tck-max-label');
+            if (iconExpand) iconExpand.hidden = maximized;
+            if (iconCompress) iconCompress.hidden = !maximized;
+            if (labelEl) {
+                labelEl.hidden = !maximized;
+                labelEl.textContent = t('退出最大化');
+            }
+        }
+
+        function applyChartResizeNow() {
+            try {
+                const w = container.clientWidth;
+                const h = container.clientHeight;
+                if (w > 20 && h > 20) {
+                    chart.applyOptions({ width: w, height: h });
+                }
+            } catch {}
+            scheduleRender();
+        }
+
+        function setMaximized(next) {
+            const want = Boolean(next);
+            if (want === maximized) return;
+            maximized = want;
+            if (maximized) {
+                if (!portalPlaceholder && host.parentNode && host.parentNode !== document.body) {
+                    portalPlaceholder = document.createComment('tck-maximized-slot');
+                    host.parentNode.insertBefore(portalPlaceholder, host);
+                    maxBackdrop = document.createElement('div');
+                    maxBackdrop.className = 'tck-max-backdrop';
+                    maxBackdrop.addEventListener('click', () => setMaximized(false));
+                    document.body.appendChild(maxBackdrop);
+                    document.body.appendChild(host);
+                }
+                host.classList.add('tck-is-maximized');
+                document.body.classList.add('tck-chart-maximized-open');
+            } else {
+                host.classList.remove('tck-is-maximized');
+                document.body.classList.remove('tck-chart-maximized-open');
+                if (maxBackdrop) {
+                    maxBackdrop.remove();
+                    maxBackdrop = null;
+                }
+                if (portalPlaceholder && portalPlaceholder.parentNode) {
+                    portalPlaceholder.parentNode.insertBefore(host, portalPlaceholder);
+                    portalPlaceholder.remove();
+                    portalPlaceholder = null;
+                }
+            }
+            syncMaximizeButton();
+            requestAnimationFrame(() => {
+                applyChartResizeNow();
+                window.dispatchEvent(new Event('resize'));
+            });
+        }
+
+        const onEscKeydown = (ev) => {
+            if (ev.key === 'Escape' && maximized) {
+                ev.preventDefault();
+                setMaximized(false);
+            }
+        };
+        window.addEventListener('keydown', onEscKeydown);
+        syncMaximizeButton();
 
         const scheduleRender = () => {
             if (rafId) return;
@@ -755,8 +849,14 @@
             renderTrades();
         }
 
-        // ---- 5. 事件委托（管理仓位 / 图内撤单 / 越界点击自动缩放） ----
+        // ---- 5. 事件委托（最大化 / 管理仓位 / 图内撤单 / 越界点击自动缩放） ----
         root.addEventListener('click', (ev) => {
+            const maxToggle = ev.target.closest('[data-tck-maximize="1"]');
+            if (maxToggle) {
+                ev.stopPropagation();
+                setMaximized(!maximized);
+                return;
+            }
             const manageBtn = ev.target.closest('[data-tck-manage="1"]');
             if (manageBtn && position && typeof onManagePosition === 'function') {
                 ev.stopPropagation();
@@ -827,7 +927,10 @@
         window.addEventListener('pointermove', onPtrMove, { passive: true });
         window.addEventListener('pointerup', onPtrUp, { passive: true });
 
-        document.addEventListener('quant:locale', () => scheduleRender());
+        document.addEventListener('quant:locale', () => {
+            syncMaximizeButton();
+            scheduleRender();
+        });
 
         function setPricePicker(onPick, onHover) {
             pickCallback = typeof onPick === 'function' ? onPick : null;
@@ -891,9 +994,13 @@
                 scheduleRender();
             },
             setPricePicker,
+            setMaximized,
+            isMaximized: () => maximized,
             refresh: scheduleRender,
             getContainer: () => container,
             destroy() {
+                setMaximized(false);
+                window.removeEventListener('keydown', onEscKeydown);
                 setPricePicker(null, null);
                 container.removeEventListener('pointerdown', onPtrDown);
                 window.removeEventListener('pointermove', onPtrMove);
