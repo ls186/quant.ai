@@ -188,8 +188,15 @@ export async function previewQuantLabApply(
             {
               key: "MIDTERM_4H_KELTNER_MAX_EXT_ATR",
               label: "4H Keltner 防追高上限（ATR）",
-              nextValue: clampNum(cfg.keltnerMaxExtAtr, 0.5, 3.0, 1.2, 2),
-              fallback: "1.2",
+              nextValue: clampNum(cfg.keltnerMaxExtAtr, 0.3, 3.0, 0.6, 2),
+              fallback: "0.6",
+              kind: "number" as const,
+            },
+            {
+              key: "MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT",
+              label: "4H Keltner 48h 累计涨跌幅上限（%）",
+              nextValue: clampNum(cfg.keltnerMax48hMovePct, 0, 50, 10, 1),
+              fallback: "10",
               kind: "number" as const,
             },
             {

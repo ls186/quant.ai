@@ -121,13 +121,79 @@ test("evaluate4hKeltnerBreakoutSetup validates fresh breakout, anti-chase cap, a
   assert.equal(blockedDaily.qualified, false);
   assert.match(blockedDaily.reason, /日线/);
 
-  // Giant parabolic spike (>1.2x ATR past upper band) blocked by anti-chase filter
+  // Giant parabolic spike (>0.6x ATR default / >1.2x ATR past upper band) blocked by anti-chase filter
   const chasedBars = symBars.map((b) => ({ ...b }));
   chasedBars[chasedBars.length - 1].c = prevC + 12.0;
   chasedBars[chasedBars.length - 1].h = prevC + 12.5;
   const blockedChase = evaluate4hKeltnerBreakoutSetup("SOL", chasedBars, btc4hBull, btc1dBull, { keltnerMult: 2.2, maxExtAtr: 1.2 }, now);
   assert.equal(blockedChase.qualified, false);
   assert.match(blockedChase.reason, /防追高/);
+
+  // B6 default maxExtAtr=0.6 & max48hMovePct=10% blocks late-stage 48h waterfall floor short (like DOGE -10.1% / 48h)
+  const btc4hBear = makeTrendBars(100, FOUR_H_MS, 90000, -120, now);
+  const dogeBars = makeTrendBars(230, FOUR_H_MS, 200, -0.25, now);
+  // 48h two-leg selloff: drop -6.5% over first 4 bars, consolidate at -5.5% for 7 bars (keeping prevClose well above prevLower),
+  // then flush on the final bar to -12.0% over 48h (fresh modest cross <= 0.6 ATR below lowerBand)
+  const base48Idx = dogeBars.length - 13;
+  const base48Price = dogeBars[base48Idx].c;
+  for (let i = base48Idx + 1; i <= base48Idx + 4; i++) {
+    const frac = (i - base48Idx) / 4;
+    const prev = dogeBars[i - 1].c;
+    const nextC = base48Price * (1 - frac * 0.065);
+    dogeBars[i] = {
+      t: dogeBars[i].t,
+      o: prev,
+      h: Math.max(prev, nextC) + base48Price * 0.014,
+      l: Math.min(prev, nextC) - base48Price * 0.014,
+      c: nextC,
+      v: 1800,
+    };
+  }
+  for (let i = base48Idx + 5; i < dogeBars.length - 1; i++) {
+    const prev = dogeBars[i - 1].c;
+    const nextC = base48Price * 0.945;
+    dogeBars[i] = {
+      t: dogeBars[i].t,
+      o: prev,
+      h: Math.max(prev, nextC) + base48Price * 0.014,
+      l: Math.min(prev, nextC) - base48Price * 0.014,
+      c: nextC,
+      v: 1400,
+    };
+  }
+  const dogePrev = dogeBars[dogeBars.length - 2].c;
+  // First verify B6 default maxExtAtr=0.6 blocks a 1.15x ATR over-extended breakout
+  const dogeOverExt = dogeBars.map((b) => ({ ...b }));
+  dogeOverExt[dogeOverExt.length - 1] = {
+    t: dogeBars[dogeBars.length - 1].t,
+    o: dogePrev,
+    h: dogePrev + base48Price * 0.004,
+    l: base48Price * 0.876,
+    c: base48Price * 0.880,
+    v: 3000,
+  };
+  const blockedExt06 = evaluate4hKeltnerBreakoutSetup("DOGE", dogeOverExt, btc4hBear, btc1dBear, { keltnerMult: 2.2 }, now);
+  assert.equal(blockedExt06.qualified, false);
+  assert.match(blockedExt06.reason, /> 0\.6×ATR（防追高拦截）/);
+
+  // Next verify modest breakout (<=0.6 ATR past lowerBand) with -10.5% 48h move is blocked by 48h late-chase guard
+  const dogeFinal = base48Price * 0.895; // -10.5% in 48h, fresh modest cross (<=0.6 ATR) below lowerBand
+  dogeBars[dogeBars.length - 1] = {
+    t: dogeBars[dogeBars.length - 1].t,
+    o: dogePrev,
+    h: dogePrev + base48Price * 0.004,
+    l: dogeFinal - base48Price * 0.004,
+    c: dogeFinal,
+    v: 3000,
+  };
+  const blocked48h = evaluate4hKeltnerBreakoutSetup("DOGE", dogeBars, btc4hBear, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2 }, now);
+  assert.equal(blocked48h.qualified, false, `Expected 48h waterfall block, got: ${blocked48h.reason}`);
+  assert.match(blocked48h.reason, /防末段追单拦截/);
+  assert.ok((blocked48h.metrics.move48hPct ?? 0) > 10);
+
+  // Disabling 48h guard (max48hMovePct=0) allows the same setup through
+  const allowedWhen48hOff = evaluate4hKeltnerBreakoutSetup("DOGE", dogeBars, btc4hBear, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2, max48hMovePct: 0 }, now);
+  assert.equal(allowedWhen48hOff.qualified, true, allowedWhen48hOff.reason);
 });
 
 test("evaluate4hKeltnerTrailPlan tightens monotonically via 1.5R breakeven and Chandelier 2.8x ATR", () => {

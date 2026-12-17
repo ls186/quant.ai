@@ -6067,5 +6067,11 @@ window.QuantModuleEnglish = Object.freeze({
     "4H @/@ · 1D @/@": "4H @/@ · 1D @/@",
     "4H @/@": "4H @/@",
     "4H Keltner 突破子引擎": "4H Keltner Breakout Sub-Engine",
-    "4H EMA20 回踩子引擎": "4H EMA20 Pullback Sub-Engine"
+    "4H EMA20 回踩子引擎": "4H EMA20 Pullback Sub-Engine",
+    "4H Keltner 突破防追高上限（ATR）": "4H Keltner Breakout Anti-Chase Cap (ATR)",
+    "4H Keltner 突破前 48h 累计涨跌幅上限（%，0=关闭）": "4H Keltner Pre-Breakout 48h Cumulative Move Cap (%, 0=Off)",
+    "4H Keltner 48h 累计涨跌幅上限（%）": "4H Keltner 48h Move Cap (%)",
+    "突破 K 线收盘超出通道上/下轨的最大 ATR 倍数（默认 0.6，过滤暴力插针过延追单）。": "Max ATR multiple beyond the Keltner upper/lower band at breakout close (default 0.6 to filter overextended wick chases).",
+    "突破 4H 收盘相对 48 小时（12 根 4H 棒）前的同向累计涨跌幅超过该阈值时拦截（默认 10%），防止连续急跌/急涨末段在地板/天花板追单（3 年样本外 8 币 Calmar +135%）。": "Blocks breakout entries when the 48h (12 closed 4H bars) cumulative move in the signal direction already exceeds this threshold (default 10%), preventing late-stage floor/ceiling chasing (3Y OOS 8-coin Calmar +135%).",
+    "4H Keltner 突破前 48h 同向累计涨跌幅 @% > @%（防末段追单拦截）": "4H Keltner pre-breakout 48h directional move @% > @% (late-chase blocked)"
 });

@@ -84,6 +84,8 @@ async function main() {
 		setRuntimeConfigOverrides({
 			MIDTERM_4H_FUNDING_FILTER_MODE: "off",
 			MIDTERM_4H_KELTNER_MULT: "2.0",
+			MIDTERM_4H_KELTNER_MAX_EXT_ATR: "1.2",
+			MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT: "0",
 			MIDTERM_4H_KELTNER_ENABLED: "false",
 		});
 		const quantRunId = "ql_regression_dual4h";
@@ -102,7 +104,8 @@ async function main() {
 				maxSameSide: 3,
 				keltnerMult: 2.2,
 				keltnerTrailAtr: 2.8,
-				keltnerMaxExtAtr: 1.2,
+				keltnerMaxExtAtr: 0.6,
+				keltnerMax48hMovePct: 10,
 				fundingFilterMode: "z_block",
 				applyRealFunding: true,
 				minAdx: 22,
@@ -166,6 +169,8 @@ async function main() {
 			"runtimeConfig override must immediately reflect applied lowercase z_block",
 		);
 		assert.equal(await getRuntimeNumber("MIDTERM_4H_KELTNER_MULT", 0), 2.2);
+		assert.equal(await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 0), 0.6);
+		assert.equal(await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT", -1), 10);
 		assert.equal(await getRuntimeString("MIDTERM_4H_KELTNER_ENABLED", "false"), "true");
 
 		const qlPreview2 = await previewQuantLabApply(quantRunId, db);
@@ -281,6 +286,8 @@ async function main() {
 		clearRuntimeConfigOverrides([
 			"MIDTERM_4H_FUNDING_FILTER_MODE",
 			"MIDTERM_4H_KELTNER_MULT",
+			"MIDTERM_4H_KELTNER_MAX_EXT_ATR",
+			"MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT",
 			"MIDTERM_4H_KELTNER_ENABLED",
 			"MIDTERM_4H_EMA20_ENABLED",
 			"TOKENIZED_STOCK_CONTRACT_RISK_PERCENT",

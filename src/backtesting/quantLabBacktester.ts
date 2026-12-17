@@ -38,6 +38,7 @@ export interface QuantLabBacktestConfig {
   keltnerMult?: number;
   keltnerTrailAtr?: number;
   keltnerMaxExtAtr?: number;
+  keltnerMax48hMovePct?: number;
   fundingFilterMode?: FundingCrowdingMode;
   applyRealFunding?: boolean;
   // 15m range reversion parameters
@@ -222,7 +223,8 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       requireBtcMacro: input.requireBtcMacro !== false,
       keltnerMult: Number(clamp(input.keltnerMult, 1.5, 3.5, 2.2).toFixed(2)),
       keltnerTrailAtr: Number(clamp(input.keltnerTrailAtr, 1.8, 4.5, 2.8).toFixed(2)),
-      keltnerMaxExtAtr: Number(clamp(input.keltnerMaxExtAtr, 0.5, 3.0, 1.2).toFixed(2)),
+      keltnerMaxExtAtr: Number(clamp(input.keltnerMaxExtAtr, 0.3, 3.0, 0.6).toFixed(2)),
+      keltnerMax48hMovePct: Number(clamp(input.keltnerMax48hMovePct, 0, 50, 10).toFixed(1)),
       fundingFilterMode: normalizeFundingCrowdingMode(input.fundingFilterMode, isDual ? "z_block" : "off"),
       applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : isDual,
       label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
@@ -1054,7 +1056,8 @@ function runMidTerm4hSimulation(
             btcDailySlice,
             {
               keltnerMult: config.keltnerMult ?? 2.2,
-              maxExtAtr: config.keltnerMaxExtAtr ?? 1.2,
+              maxExtAtr: config.keltnerMaxExtAtr ?? 0.6,
+              max48hMovePct: config.keltnerMax48hMovePct ?? 10,
               slAtrMult: config.slAtrMult ?? 2.5,
               trailAtrMult: config.keltnerTrailAtr ?? 2.8,
               requireDailyMacro: config.requireBtcMacro !== false,

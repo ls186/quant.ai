@@ -11,7 +11,7 @@
                 symbols: ['ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'ZEC'],
                 days: 1095, initialEquity: 300, riskPercent: 1.0, maxConcurrent: 4, maxSameSide: 3, folds: 6,
                 minAdx: 22, minEr: 0.25, slAtrMult: 2.5, tpRMultiple: 4.0, ttlHours: 12, requireBtcMacro: true,
-                keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 1.2, fundingFilterMode: 'z_block', applyRealFunding: true,
+                keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 0.6, keltnerMax48hMovePct: 10, fundingFilterMode: 'z_block', applyRealFunding: true,
                 label: '4H 双引擎 3年牛熊（Keltner+EMA20+费率Z拦截）',
             },
         },
@@ -573,7 +573,7 @@
                 ttlHours: Number(el('ql-ttlHours').value),
                 requireBtcMacro: Boolean(el('ql-requireBtcMacro').checked),
                 ...(strategy === 'midterm_4h_dual_trend'
-                    ? { maxSameSide: 3, keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 1.2, fundingFilterMode: 'z_block', applyRealFunding: true }
+                    ? { maxSameSide: 3, keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 0.6, keltnerMax48hMovePct: 10, fundingFilterMode: 'z_block', applyRealFunding: true }
                     : {}),
             };
         }

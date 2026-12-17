@@ -137,6 +137,7 @@ export interface MidTerm4hKeltnerConfig {
   keltnerMult?: number;
   minEr?: number;
   maxExtAtr?: number;
+  max48hMovePct?: number;
   slAtrMult?: number;
   minStopPct?: number;
   maxStopPct?: number;
@@ -167,6 +168,7 @@ export interface MidTerm4hKeltnerSetupResult {
     upperBand: number;
     lowerBand: number;
     extensionAtr: number;
+    move48hPct?: number;
     distancePct: number;
     btcEma20?: number;
     btcEma50?: number;
@@ -193,7 +195,8 @@ export function evaluate4hKeltnerBreakoutSetup(
   const symbol = normalizeSymbol(rawSymbol);
   const keltnerMult = cfg.keltnerMult ?? 2.2;
   const minEr = cfg.minEr ?? 0.20;
-  const maxExtAtr = cfg.maxExtAtr ?? 1.2;
+  const maxExtAtr = cfg.maxExtAtr ?? 0.6;
+  const max48hMovePct = cfg.max48hMovePct ?? 10;
   const slAtrMult = cfg.slAtrMult ?? 2.5;
   const minStopPct = cfg.minStopPct ?? 0.02;
   const maxStopPct = cfg.maxStopPct ?? 0.10;
@@ -310,14 +313,20 @@ export function evaluate4hKeltnerBreakoutSetup(
   }
 
   const side: "long" | "short" = brokeLong ? "long" : "short";
+  const dir = side === "long" ? 1 : -1;
   const extensionAtr = (side === "long" ? closePrice - upperBand : lowerBand - closePrice) / atr14;
-  const metrics = { ...baseMetrics, extensionAtr };
+  const base48hClose = closes[lastIdx - 12];
+  const move48hPct = base48hClose > 0 ? ((closePrice - base48hClose) / base48hClose) * 100 * dir : 0;
+  const metrics = { ...baseMetrics, extensionAtr, move48hPct: Number(move48hPct.toFixed(2)) };
 
   if (er20 < minEr) {
     return { qualified: false, symbol, barClose, side, metrics, reason: `4H Keltner 突破效率比 ER(${er20.toFixed(2)}) < ${minEr}（噪声突破）` };
   }
   if (maxExtAtr > 0 && extensionAtr > maxExtAtr) {
     return { qualified: false, symbol, barClose, side, metrics, reason: `4H Keltner 破带幅度 ${extensionAtr.toFixed(2)}×ATR > ${maxExtAtr.toFixed(1)}×ATR（防追高拦截）` };
+  }
+  if (max48hMovePct > 0 && move48hPct > max48hMovePct) {
+    return { qualified: false, symbol, barClose, side, metrics, reason: `4H Keltner 突破前 48h 同向累计涨跌幅 ${move48hPct.toFixed(2)}% > ${max48hMovePct.toFixed(1)}%（防末段追单拦截）` };
   }
 
   if (symbol !== "BTC") {
@@ -367,7 +376,6 @@ export function evaluate4hKeltnerBreakoutSetup(
     };
   }
 
-  const dir = side === "long" ? 1 : -1;
   const stopLoss = closePrice - dir * stopDist;
   const recommendedLeverage = Math.max(1, Math.min(3, Math.floor(0.11 / stopPct)));
 
@@ -1742,7 +1750,8 @@ export async function runMidTerm4hTrendScan(
   const keltnerCfg: MidTerm4hKeltnerConfig = {
     keltnerMult: Math.max(1.5, Math.min(3.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_MULT", 2.2))),
     minEr: Math.max(0.05, Math.min(0.6, await getRuntimeNumber("MIDTERM_4H_KELTNER_MIN_ER", 0.20))),
-    maxExtAtr: Math.max(0.5, Math.min(3.0, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 1.2))),
+    maxExtAtr: Math.max(0.3, Math.min(3.0, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 0.6))),
+    max48hMovePct: Math.max(0, Math.min(50, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT", 10))),
     slAtrMult: setupCfg.slAtrMult,
     trailAtrMult: Math.max(1.8, Math.min(4.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_TRAIL_ATR", 2.8))),
     maxHoldingHours: 336,
@@ -2177,6 +2186,7 @@ export interface MidTerm4hStatusSnapshot {
     keltnerMult: number;
     keltnerTrailAtr: number;
     keltnerMaxExtAtr: number;
+    keltnerMax48hMovePct: number;
   };
   latestBarClose: number | null;
   nextBarClose: number;
@@ -2321,7 +2331,8 @@ export async function getMidTerm4hTrendStatus(
   );
   const keltnerMult = Math.max(1.5, Math.min(3.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_MULT", 2.2)));
   const keltnerTrailAtr = Math.max(1.8, Math.min(4.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_TRAIL_ATR", 2.8)));
-  const keltnerMaxExtAtr = Math.max(0.5, Math.min(3.0, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 1.2)));
+  const keltnerMaxExtAtr = Math.max(0.3, Math.min(3.0, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 0.6)));
+  const keltnerMax48hMovePct = Math.max(0, Math.min(50, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_48H_MOVE_PCT", 10)));
 
   const envId = quantEnvironment().id;
   const exchange = getExchangeType();
@@ -2544,6 +2555,7 @@ export async function getMidTerm4hTrendStatus(
       keltnerMult,
       keltnerTrailAtr,
       keltnerMaxExtAtr,
+      keltnerMax48hMovePct,
     },
     latestBarClose,
     nextBarClose,
