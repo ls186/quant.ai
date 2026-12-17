@@ -4,6 +4,7 @@ import { ACCOUNT_HALT_KEY, checkAccountSafety, getAccountHalt, type AccountHalt 
 import { NATIVE_PROTECTION_FAILURE_KEY, NativeProtectionError, recordNativeProtectionFailure } from "./nativeProtectionFailure";
 import { getRequiredNativeStopPrice } from "./nativeProtection";
 import { nativeProtectionPrefix, pendingNativeProtections } from "./nativeProtectionJournal";
+import { nativeTakeProfitPrefix } from "./nativeTakeProfit";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { pendingQuantOrders } from "../quant/orderJournal";
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
@@ -196,6 +197,7 @@ async function localSnapshot(db: Reader) {
   const positions = (await db.execute(`SELECT position_uid,exchange,symbol,side,quantity,entry_order_id,entry_price,leverage,
     risk_profile,intent_note,opened_strategy,stop_loss,profit_target FROM positions WHERE ABS(CAST(quantity AS REAL))>0 ORDER BY position_uid`)).rows;
   const config = (await db.execute(`SELECT key,value FROM system_config WHERE key LIKE 'safety:native_stop:%'
+    OR key LIKE 'safety:native_tp:%'
     OR key IN ('account_stop_loss_usdt','account_take_profit_usdt','account_max_loss_usdt',
       'runtime:ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT','runtime:AUTO_RECOVER_RECONCILED_HALT','quant:execution_environment') ORDER BY key`)).rows;
   const table = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='position_cycle_candidates'");
@@ -238,6 +240,7 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   }
   if (locals.size !== positions.length) throw new Error("本地与交易所持仓不一致，不能自动恢复");
   const expected = new Map<string, RequiredStop>();
+  const expectedTp = new Set<string>();
   for (const position of positions) {
     const rows = locals.get(position.key);
     if (!rows?.length) throw new Error("交易所存在未入账持仓，不能自动恢复");
@@ -253,18 +256,35 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
     const price = await getRequiredNativeStopPrice(db, { getContractInfo: client.getContractInfo.bind(client) }, position, position.side, rows);
     if (expected.has(`${position.contract}:${state.id}`)) throw new Error("多个持仓方向共用了同一原生止损编号，不能自动恢复");
     expected.set(`${position.contract}:${state.id}`, { contract: position.contract, side: position.side, price, id: state.id });
+    const rawTp = before.config.find(row => row.key === `${nativeTakeProfitPrefix}${position.key}`)?.value;
+    if (rawTp) {
+      try {
+        const tpState = JSON.parse(String(rawTp));
+        if (tpState && tpState.environment === environment.id && tpState.contract === position.contract && tpState.side === position.side &&
+            typeof tpState.id === "string" && tpState.id) {
+          expectedTp.add(`${position.contract}:${tpState.id}`);
+        }
+      } catch {}
+    }
   }
   const readOrders = async () => {
     const orders = await client.getPendingOrderRisk!();
-    if (!Array.isArray(orders) || orders.length !== expected.size) throw new Error("存在额外挂单或缺少原生止损挂单，不能自动恢复");
+    if (!Array.isArray(orders) || orders.length < expected.size || orders.length > expected.size + expectedTp.size) {
+      throw new Error("存在额外挂单或缺少原生止损挂单，不能自动恢复");
+    }
     const seen = new Set<string>();
+    const seenStops = new Set<string>();
     for (const order of orders) {
       const contract = String(order?.contract || "").replace(/-USDT-SWAP$/, "_USDT").replace(/^([A-Z0-9]+)USDT$/, "$1_USDT");
       const key = `${contract}:${order?.id}`;
-      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || !expected.has(key) || seen.has(key))
+      const isExpectedStop = expected.has(key);
+      const isExpectedTp = expectedTp.has(key);
+      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || (!isExpectedStop && !isExpectedTp) || seen.has(key))
         throw new Error("存在非原生保护挂单或重复挂单，不能自动恢复");
       seen.add(key);
+      if (isExpectedStop) seenStops.add(key);
     }
+    if (seenStops.size !== expected.size) throw new Error("存在额外挂单或缺少原生止损挂单，不能自动恢复");
   };
   await readOrders();
   const verified: Array<{ stop: ProtectiveStopDetails; expected: RequiredStop }> = [];
@@ -355,6 +375,7 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   }
   if (locals.size !== positions.length) throw new Error("本地与交易所持仓不一致，不能带仓解除熔断");
   const expected = new Map<string, RequiredStop>();
+  const expectedTp = new Set<string>();
   for (const position of positions) {
     const rows = locals.get(position.key);
     if (!rows?.length) throw new Error("交易所存在未入账持仓，不能带仓解除熔断");
@@ -372,19 +393,36 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
     const price = await getRequiredNativeStopPrice(db, { getContractInfo: client.getContractInfo.bind(client) }, position, position.side, rows);
     if (expected.has(`${position.contract}:${state.id}`)) throw new Error("多个持仓方向共用了同一原生止损编号，不能带仓解除熔断");
     expected.set(`${position.contract}:${state.id}`, { contract: position.contract, side: position.side, price, id: state.id });
+    const rawTp = before.config.find(row => row.key === `${nativeTakeProfitPrefix}${position.key}`)?.value;
+    if (rawTp) {
+      try {
+        const tpState = JSON.parse(String(rawTp));
+        if (tpState && tpState.environment === environment.id && tpState.contract === position.contract && tpState.side === position.side &&
+            typeof tpState.id === "string" && tpState.id) {
+          expectedTp.add(`${position.contract}:${tpState.id}`);
+        }
+      } catch {}
+    }
   }
   const readOrders = async () => {
     const orders = await reconciliationRead("conditional_orders", () => client.getPendingOrderRisk!());
-    if (!Array.isArray(orders) || orders.length !== expected.size) throw new Error("存在额外挂单或缺少原生止损挂单，不能带仓解除熔断");
+    if (!Array.isArray(orders) || orders.length < expected.size || orders.length > expected.size + expectedTp.size) {
+      throw new Error("存在额外挂单或缺少原生止损挂单，不能带仓解除熔断");
+    }
     const seen = new Set<string>();
+    const seenStops = new Set<string>();
     for (const order of orders) {
       const contract = String(order?.contract || "").replace(/-USDT-SWAP$/, "_USDT").replace(/^([A-Z0-9]+)USDT$/, "$1_USDT");
       const key = `${contract}:${order?.id}`;
-      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || !expected.has(key) || seen.has(key)) {
+      const isExpectedStop = expected.has(key);
+      const isExpectedTp = expectedTp.has(key);
+      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || (!isExpectedStop && !isExpectedTp) || seen.has(key)) {
         throw new Error("存在非原生保护挂单或重复挂单，不能带仓解除熔断");
       }
       seen.add(key);
+      if (isExpectedStop) seenStops.add(key);
     }
+    if (seenStops.size !== expected.size) throw new Error("存在额外挂单或缺少原生止损挂单，不能带仓解除熔断");
   };
   await readOrders();
   const verified: Array<{ stop: ProtectiveStopDetails; expected: RequiredStop }> = [];

@@ -16,6 +16,7 @@ import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt }
 import { NativeProtectionError, recordNativeProtectionFailure } from "../../src/services/nativeProtectionFailure";
 import { ExchangeReadUnavailableError } from "../../src/services/exchangeReadFailure";
 import { tryAcquireTradeExecution } from "../../src/utils/tradeExecutionLock";
+import { quantEnvironment } from "../../src/quant/environment";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
 Object.assign(process.env, { EXCHANGE: "okx", OKX_USE_TESTNET: "true", EXTREME_STOP_LOSS_PERCENT: "-30" });
@@ -313,3 +314,42 @@ console.log(`PASS manual protected halt recovery: audited clear + preview + ${ma
   } finally { db.close(); }
 }
 console.log("PASS sync_position transient read retry & automatic recovery regression");
+
+// Tracked native TAKE_PROFIT_MARKET coexisting with required native STOP_MARKET must be recognized
+// during manual protected halt recovery, while untracked conditional orders remain strictly rejected.
+{
+  const { db, client } = await fixture(true, "short");
+  try {
+    const envId = quantEnvironment().id;
+    await db.execute({
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+      args: [
+        "safety:native_tp:XRP_USDT:short",
+        JSON.stringify({ id: "tp-9001", price: 0.65, contract: "XRP_USDT", side: "short", environment: envId }),
+        new Date().toISOString(),
+      ],
+    });
+    const halt = (await getAccountHalt(db))!;
+    const baseOrders = client.getPendingOrderRisk;
+    // 1) Unknown extra conditional order alongside SL + TP must still be rejected
+    client.getPendingOrderRisk = async () => [
+      ...(await baseOrders()),
+      { id: "tp-9001", contract: "XRP-USDT-SWAP", kind: "conditional", reduceOnly: true },
+      { id: "unknown-999", contract: "XRP-USDT-SWAP", kind: "conditional", reduceOnly: true },
+    ];
+    await assert.rejects(() => clearProtectedAccountHaltAfterManualReconciliation(db, client, halt), /存在额外挂单/);
+    assert(await getAccountHalt(db));
+
+    // 2) Only verified SL + tracked native TP -> recovery succeeds cleanly
+    client.getPendingOrderRisk = async () => [
+      ...(await baseOrders()),
+      { id: "tp-9001", contract: "XRP-USDT-SWAP", kind: "conditional", reduceOnly: true },
+    ];
+    const res = await clearProtectedAccountHaltAfterManualReconciliation(db, client, halt);
+    assert.equal(res.positions, 1);
+    assert.equal(await getAccountHalt(db), null);
+  } finally {
+    db.close();
+  }
+}
+console.log("PASS protected halt recovery with verified native SL + tracked native TP");
