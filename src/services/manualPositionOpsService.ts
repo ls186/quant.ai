@@ -654,7 +654,7 @@ export async function executeCryptoPositionAdd(
   const contract = `${p.symbol}_USDT`;
   const profile = resolvePositionProfile({ riskProfile: row.risk_profile, timeHorizon: row.time_horizon });
 
-  // 走完整前置风控校验（单币/杠杆/每日亏损/保证金上限）
+  // 走完整前置风控校验（账户熔断/回撤/杠杆/每日亏损/保证金上限），人工针对既有目标仓位加仓允许合并量化托管仓
   const riskCheck = await preTradeRiskCheck({
     symbol: p.symbol,
     side: p.side,
@@ -665,6 +665,7 @@ export async function executeCryptoPositionAdd(
     riskProfile: profile.riskProfile,
     timeHorizon: profile.timeHorizon,
     intentNote: "dashboard_manual_add",
+    allowManualExistingPositionAdd: true,
   });
   if (!riskCheck.allowed) {
     return { success: false, reasonCode: riskCheck.reasonCode, message: `加仓风控拦截：${riskCheck.message}` };
@@ -687,6 +688,7 @@ export async function executeCryptoPositionAdd(
         timeHorizon: profile.timeHorizon === "long_term" ? "long_term" : "medium_term",
         intentNote: "dashboard_manual_limit_add",
         bypassFeatureGate: true,
+        allowExistingPositionAdd: true,
         maxTtlMinutesOverride: 24 * 60,
         maxDistancePctOverride: 10,
       },

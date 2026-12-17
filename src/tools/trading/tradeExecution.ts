@@ -240,6 +240,7 @@ async function findMergeableLogicalOpenPosition(params: {
 	side: "long" | "short";
 	riskProfile: PositionRiskProfile;
 	timeHorizon: PositionTimeHorizon;
+	allowManualExistingPositionAdd?: boolean;
 }): Promise<MergeableLogicalOpenPosition | null> {
 	const result = await dbClient.execute({
 		sql: `SELECT position_uid, quantity, entry_price, intent_note, opened_strategy
@@ -258,7 +259,9 @@ async function findMergeableLogicalOpenPosition(params: {
 	});
 	const row = result.rows[0] as Record<string, unknown> | undefined;
 	if (!row?.position_uid) return null;
-	if (isMultiQuantPosition(row.intent_note) || isQuantManagedPosition(row)) throw new Error("已有量化引擎托管仓位禁止合并增仓，请等待该策略独立退出");
+	if (!params.allowManualExistingPositionAdd && (isMultiQuantPosition(row.intent_note) || isQuantManagedPosition(row))) {
+		throw new Error("已有量化引擎托管仓位禁止合并增仓，请等待该策略独立退出");
+	}
 	return {
 		positionUid: String(row.position_uid),
 		quantity: Math.abs(Number.parseFloat(String(row.quantity || "0"))),
@@ -1894,6 +1897,8 @@ export async function preTradeRiskCheck(params: {
   timeHorizon?: PositionTimeHorizon;
   intentNote?: string | null;
   executionContext?: OpenExecutionContext;
+  /** 仅限仪表盘人工对在持仓位主动加仓（在无 AI/量化决策上下文时才生效），跳过跨引擎合并禁令与新仓重入冷却 */
+  allowManualExistingPositionAdd?: boolean;
 }): Promise<OpenRiskCheckResult> {
   if ((await pendingPositionExits(dbClient)).some(request => request.symbol === normalizeSymbol(params.symbol)))
     return rejectOpenRisk({ ...params, warnings: [] }, "position_exit_pending", "该币种全平尚未完成，暂停新增或追加仓位");
@@ -2027,11 +2032,13 @@ export async function preTradeRiskCheck(params: {
     const {getActiveLlmRestingOrders}=await import("../../services/restingLimitOrderService");
     const resting=await getActiveLlmRestingOrders(dbClient);
     const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length)+resting.length;
+    const isManualExistingAdd = Boolean(params.allowManualExistingPositionAdd) && !getDecisionExecutionState() && !quantContext;
     const mergeableLogicalPosition = await findMergeableLogicalOpenPosition({
       symbol,
       side,
       riskProfile: profile.riskProfile,
       timeHorizon: profile.timeHorizon,
+      allowManualExistingPositionAdd: isManualExistingAdd,
     });
 
     const effectiveMaxPositions = Math.max(
@@ -2087,56 +2094,58 @@ export async function preTradeRiskCheck(params: {
       warnings.push(`${symbol} 已有${side === "long" ? "多" : "空"}单持仓，允许加仓`);
     }
 
-    const recentCloses = await readRecentCloseTrades(dbClient, { symbol, side, riskProfile: profile.riskProfile });
+    if (!isManualExistingAdd) {
+      const recentCloses = await readRecentCloseTrades(dbClient, { symbol, side, riskProfile: profile.riskProfile });
 
-    if (recentCloses.length > 0) {
-      const closeTime = Date.parse(String(recentCloses[0].timestamp));
-      const minutesSinceClose = (Date.now() - closeTime) / (1000 * 60);
-      const cooldownMinutes = await getReentryCooldownMinutes(profile.riskProfile);
+      if (recentCloses.length > 0) {
+        const closeTime = Date.parse(String(recentCloses[0].timestamp));
+        const minutesSinceClose = (Date.now() - closeTime) / (1000 * 60);
+        const cooldownMinutes = await getReentryCooldownMinutes(profile.riskProfile);
 
-      if (minutesSinceClose < cooldownMinutes) {
-        const cooldownRemainingMs = Math.max(0, Math.ceil((cooldownMinutes - minutesSinceClose) * 60_000));
-        const eligibleAt = new Date(Date.now() + cooldownRemainingMs).toISOString();
-        return rejectOpenRisk(
-          {
-            ...base,
-            activePositionsCount,
-            retryAfterMs: cooldownRemainingMs,
-            eligibleAt,
-            meta: {
-              cooldownKey: buildPositionProfileActionKey({ symbol, side, riskProfile: profile.riskProfile }),
-              riskProfile: profile.riskProfile,
-              timeHorizon: profile.timeHorizon,
-              minutesSinceClose,
-              cooldownMinutes,
-              cooldownRemainingMs,
+        if (minutesSinceClose < cooldownMinutes) {
+          const cooldownRemainingMs = Math.max(0, Math.ceil((cooldownMinutes - minutesSinceClose) * 60_000));
+          const eligibleAt = new Date(Date.now() + cooldownRemainingMs).toISOString();
+          return rejectOpenRisk(
+            {
+              ...base,
+              activePositionsCount,
+              retryAfterMs: cooldownRemainingMs,
+              eligibleAt,
+              meta: {
+                cooldownKey: buildPositionProfileActionKey({ symbol, side, riskProfile: profile.riskProfile }),
+                riskProfile: profile.riskProfile,
+                timeHorizon: profile.timeHorizon,
+                minutesSinceClose,
+                cooldownMinutes,
+                cooldownRemainingMs,
+              },
             },
-          },
-          "recent_close_cooldown",
-          `拒绝开仓 ${symbol}：该币种在 ${minutesSinceClose.toFixed(1)} 分钟前刚平仓，${profile.riskProfile} 重入冷却为 ${cooldownMinutes.toFixed(1)} 分钟。`,
-        );
+            "recent_close_cooldown",
+            `拒绝开仓 ${symbol}：该币种在 ${minutesSinceClose.toFixed(1)} 分钟前刚平仓，${profile.riskProfile} 重入冷却为 ${cooldownMinutes.toFixed(1)} 分钟。`,
+          );
+        }
+
+        warnings.push(`${symbol} 距离上次平仓已 ${minutesSinceClose.toFixed(1)} 分钟，通过冷静期检查（冷静期：${cooldownMinutes.toFixed(1)}分钟）`);
       }
 
-      warnings.push(`${symbol} 距离上次平仓已 ${minutesSinceClose.toFixed(1)} 分钟，通过冷静期检查（冷静期：${cooldownMinutes.toFixed(1)}分钟）`);
+      const lossCooldownBlock = await checkSymbolLossCooldown({
+        symbol,
+        side,
+        riskProfile: profile.riskProfile,
+        base,
+        activePositionsCount,
+      });
+      if (lossCooldownBlock) return lossCooldownBlock;
+
+      const whipsawBlock = await checkScannerSignalWhipsaw({
+        symbol,
+        side,
+        riskProfile: profile.riskProfile,
+        base,
+        activePositionsCount,
+      });
+      if (whipsawBlock) return whipsawBlock;
     }
-
-    const lossCooldownBlock = await checkSymbolLossCooldown({
-      symbol,
-      side,
-      riskProfile: profile.riskProfile,
-      base,
-      activePositionsCount,
-    });
-    if (lossCooldownBlock) return lossCooldownBlock;
-
-    const whipsawBlock = await checkScannerSignalWhipsaw({
-      symbol,
-      side,
-      riskProfile: profile.riskProfile,
-      base,
-      activePositionsCount,
-    });
-    if (whipsawBlock) return whipsawBlock;
 
     const marketGateBlock = await checkExecutionMarketGate({
       source: params.source,

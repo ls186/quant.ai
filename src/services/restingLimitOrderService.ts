@@ -134,6 +134,7 @@ export interface PlaceLlmRestingLimitOrderInput {
   sourceMode?: "llm" | "midterm_4h_trend";
   /** Internal dashboard manual override flags (ignored inside LLM decision execution). */
   bypassFeatureGate?: boolean;
+  allowExistingPositionAdd?: boolean;
   maxTtlMinutesOverride?: number;
   maxDistancePctOverride?: number;
 }
@@ -370,8 +371,9 @@ export async function placeLlmRestingLimitOrder(
       ? 4.5
       : Math.max(0.3, Math.min(5, await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_DISTANCE_PERCENT", 2.5)));
 
+    const isManualExistingAdd = isManualBypass && Boolean(input.allowExistingPositionAdd);
     admission=await acquireAdmission(db,isMidTerm4h?"4h":"gtx",approval?.id);
-    const denied = !isMidTerm4h && await aiRestingGuard(db, symbol, leverage);
+    const denied = !isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage);
     if (denied) return {success:false, reasonCode:denied, message:"挂单未通过 AI 交易权限检查"};
     const activeOrders = await getActiveLlmRestingOrders(db);
     if (activeOrders.some((o) => o.symbol === symbol)) {
@@ -399,10 +401,10 @@ export async function placeLlmRestingLimitOrder(
     ]);
 
     const openPosCount = positions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
-    if (positions.some((p: any) => String(p.contract) === contract && Math.abs(Number(p.size || 0)) > 0)) {
+    if (!isManualExistingAdd && positions.some((p: any) => String(p.contract) === contract && Math.abs(Number(p.size || 0)) > 0)) {
       return { success: false, reasonCode: "position_already_open", message: `${symbol} 当前已有实盘持仓，不再重复挂开仓单。` };
     }
-    if (openPosCount + activeOrders.length >= maxPositions) {
+    if (!isManualExistingAdd && openPosCount + activeOrders.length >= maxPositions) {
       return {
         success: false,
         reasonCode: "max_positions_reached",

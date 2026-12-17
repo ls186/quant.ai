@@ -256,6 +256,8 @@ export interface TokenizedStockRestingOrderInput {
 	source?: string;
 	llmDecisionId?: string;
 	intentNote?: string;
+	allowExistingPositionAdd?: boolean;
+	bypassRestingEnabledGate?: boolean;
 }
 
 export interface TokenizedStockRestingOrderResult {
@@ -2692,7 +2694,7 @@ export async function placeTokenizedStockRestingOrder(
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
 	const settings = await getTokenizedStockContractSettings();
-	if (!settings.restingLimitEnabled) {
+	if (!settings.restingLimitEnabled && !input.bypassRestingEnabledGate) {
 		return {
 			success: false,
 			reasonCode: "resting_limit_disabled",
@@ -2748,7 +2750,7 @@ export async function placeTokenizedStockRestingOrder(
 			client.getContractInfo ? client.getContractInfo(normalized.contract).catch(() => undefined) : Promise.resolve(undefined),
 		]);
 
-		if (openPositions.some((p) => p.contract === normalized.contract)) {
+		if (!input.allowExistingPositionAdd && openPositions.some((p) => p.contract === normalized.contract)) {
 			return {
 				success: false,
 				reasonCode: "position_already_open",
@@ -3671,6 +3673,8 @@ export async function executeTokenizedStockPositionAdd(
 				strategy: String(position.metadata?.strategy || "manual_add_gtx"),
 				source: "dashboard_manual_limit_add",
 				intentNote: "美股手动限价加仓 GTX",
+				allowExistingPositionAdd: true,
+				bypassRestingEnabledGate: true,
 			},
 			deps,
 		);
