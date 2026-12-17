@@ -303,7 +303,7 @@ body[data-readonly-mode] .tck-pill-btn {
     filter: brightness(1.18);
 }
 
-/* 统一精简历史开平仓标记层（TradingView 风格迷你方向三角/圆点） */
+/* 统一精简历史开平仓标记层（币安合约风格迷你 B / S 圆形徽标） */
 .tck-trades-layer {
     position: absolute;
     top: 0;
@@ -322,59 +322,85 @@ body[data-readonly-mode] .tck-pill-btn {
     transform: translate(-50%, -50%);
     pointer-events: auto;
     appearance: none;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    padding: 0 5px;
-    height: 17px;
-    min-width: 17px;
-    border-radius: 9px;
+    border: 1px solid rgba(5, 11, 20, 0.9);
+    padding: 0;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 2px;
-    font-family: inherit;
-    font-size: 10px;
-    font-weight: 700;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'JetBrains Mono', sans-serif;
+    font-size: 9px;
+    font-weight: 800;
     line-height: 1;
+    letter-spacing: 0;
+    color: #ffffff;
     cursor: pointer;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
     transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tck-trade-dot::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 0;
+    height: 0;
+    border-left: 3px solid transparent;
+    border-right: 3px solid transparent;
+    pointer-events: none;
+}
+
+.tck-trade-dot.is-buy {
+    background: #0ecb81;
+    color: #ffffff;
+}
+
+.tck-trade-dot.is-buy::after {
+    top: -3.5px;
+    border-bottom: 3.5px solid #0ecb81;
+}
+
+.tck-trade-dot.is-sell {
+    background: #f6465d;
+    color: #ffffff;
+}
+
+.tck-trade-dot.is-sell::after {
+    bottom: -3.5px;
+    border-top: 3.5px solid #f6465d;
 }
 
 .tck-trade-dot:hover,
 .tck-trade-dot.is-active {
-    transform: translate(-50%, -50%) scale(1.14);
-    box-shadow: 0 0 0 2px rgba(0, 243, 255, 0.55), 0 4px 12px rgba(0, 0, 0, 0.7);
+    transform: translate(-50%, -50%) scale(1.24);
+    box-shadow: 0 0 0 2px rgba(0, 243, 255, 0.65), 0 3px 10px rgba(0, 0, 0, 0.72);
     z-index: 5;
 }
 
-.tck-trade-dot.is-open-long {
-    background: rgba(14, 203, 129, 0.92);
-    color: #031d13;
-    border-color: #79f7c3;
+.tck-bs-letter {
+    display: block;
+    transform: translateY(0.2px);
 }
 
-.tck-trade-dot.is-open-short {
-    background: rgba(246, 70, 93, 0.92);
-    color: #29040a;
-    border-color: #ff9dab;
-}
-
-.tck-trade-dot.is-close-win {
-    background: rgba(6, 36, 26, 0.94);
-    color: #4ef0aa;
-    border-color: #0ecb81;
-}
-
-.tck-trade-dot.is-close-loss {
-    background: rgba(46, 12, 20, 0.94);
-    color: #ff8c9b;
-    border-color: #f6465d;
-}
-
-.tck-trade-dot.is-close-flat {
-    background: rgba(15, 28, 42, 0.92);
-    color: #a3c2d8;
-    border-color: #648299;
+.tck-bs-count {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 10px;
+    height: 10px;
+    padding: 0 2px;
+    border-radius: 999px;
+    background: #0b1929;
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    color: #e6f4ff;
+    font-size: 7.5px;
+    font-weight: 700;
+    line-height: 8.5px;
+    text-align: center;
+    pointer-events: none;
 }
 
 /* 成交明细悬浮卡 */

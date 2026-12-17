@@ -751,8 +751,11 @@
                 const candle = findCandleTimeForTrade(Math.floor(ms / 1000));
                 if (!candle) continue;
                 const isClose = String(tr.type || '').toLowerCase() === 'close';
-                const key = `${candle.time}:${isClose ? 'c' : 'o'}`;
-                if (!groups.has(key)) groups.set(key, { candle, isClose, items: [] });
+                const isLong = String(tr.side || '').toLowerCase() === 'long';
+                // 币安标准：开多 / 平空 = 买入(B)挂在K线下方；开空 / 平多 = 卖出(S)挂在K线上方
+                const isBuy = (!isClose && isLong) || (isClose && !isLong);
+                const key = `${candle.time}:${isBuy ? 'b' : 's'}`;
+                if (!groups.has(key)) groups.set(key, { candle, isBuy, items: [] });
                 groups.get(key).items.push({ ...tr, _ms: ms });
             }
 
@@ -762,32 +765,22 @@
                 const x = timeScale.timeToCoordinate(Number(g.candle.time));
                 if (x === null || x < 8 || x > plotW - 8) continue;
                 const first = g.items[0];
-                const isLong = String(first.side || '').toLowerCase() === 'long';
-                const anchorPrice = g.isClose
-                    ? (isLong ? Number(g.candle.high) : Number(g.candle.low))
-                    : (isLong ? Number(g.candle.low) : Number(g.candle.high));
+                const anchorPrice = g.isBuy ? Number(g.candle.low) : Number(g.candle.high);
                 const rawY = series.priceToCoordinate(anchorPrice);
                 if (rawY === null || !Number.isFinite(rawY)) continue;
-                const offset = g.isClose ? (isLong ? -14 : 14) : (isLong ? 14 : -14);
-                const y = Math.max(20, Math.min(plotH - 14, rawY + offset));
+                const offset = g.isBuy ? 12 : -12;
+                const y = Math.max(16, Math.min(plotH - 12, rawY + offset));
 
-                let cls = 'is-close-flat';
-                let glyph = '●';
-                if (!g.isClose) {
-                    cls = isLong ? 'is-open-long' : 'is-open-short';
-                    glyph = isLong ? '▲' : '▼';
-                } else {
-                    const totalPnl = g.items.reduce((s, r) => s + (Number(r.pnl ?? r.realizedPnl) || 0), 0);
-                    cls = totalPnl > 0 ? 'is-close-win' : totalPnl < 0 ? 'is-close-loss' : 'is-close-flat';
-                    glyph = totalPnl > 0 ? '✓' : totalPnl < 0 ? '✕' : '●';
-                }
+                const cls = g.isBuy ? 'is-buy' : 'is-sell';
+                const glyph = g.isBuy ? 'B' : 'S';
                 const isActive = activeTradeId && g.items.some((r) => String(r.id) === String(activeTradeId));
                 const btn = document.createElement('button');
                 btn.type = 'button';
+                btn.setAttribute('translate', 'no');
                 btn.className = `tck-trade-dot ${cls}${isActive ? ' is-active' : ''}`;
                 btn.style.left = `${x.toFixed(1)}px`;
                 btn.style.top = `${y.toFixed(1)}px`;
-                btn.innerHTML = `<span>${glyph}</span>${g.items.length > 1 ? `<span>${g.items.length}</span>` : ''}`;
+                btn.innerHTML = `<span class="tck-bs-letter">${glyph}</span>${g.items.length > 1 ? `<span class="tck-bs-count">${g.items.length}</span>` : ''}`;
                 const show = () => showTradePopover(g.items, left + x, top + y, plotW, plotH);
                 btn.addEventListener('mouseenter', show);
                 btn.addEventListener('click', (ev) => {
