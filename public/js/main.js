@@ -1165,6 +1165,7 @@ class TradingMonitor {
             formatQty: (qty) => this.formatPositionQuantity(qty),
             onManagePosition: (pos) => window.PositionOpsDrawer?.openPosition?.(pos, 'protection'),
             onCancelOrder: (ord) => window.PositionOpsDrawer?.cancelOrder?.(ord),
+            onDirectDragProtection: (evt) => window.PositionOpsDrawer?.handleChartDirectDrag?.(evt),
             onSelectTrade: (tr) => {
                 if (!tr) return;
                 this.tradeChart.activeTradeId = tr.id;
@@ -2074,11 +2075,11 @@ class TradingMonitor {
         this.handleTradeChartHover(param);
     }
 
-    setPositionOpsPricePicker(callback, hoverCallback) {
+    setPositionOpsPricePicker(callback, hoverCallback, options) {
         if (this._tradeChartKit) {
             this._posOpsPricePicker = null;
             this._posOpsPriceHover = null;
-            this._tradeChartKit.setPricePicker(callback, hoverCallback);
+            this._tradeChartKit.setPricePicker(callback, hoverCallback, options);
             return;
         }
         this._posOpsPricePicker = typeof callback === 'function' ? callback : null;
@@ -2101,14 +2102,20 @@ class TradingMonitor {
                         ev.preventDefault();
                         ev.stopPropagation();
                         const cb = this._posOpsPricePicker;
-                        this._posOpsPricePicker = null;
-                        this._posOpsPriceHover = null;
-                        cb(picked);
+                        if (!options?.keepOpen) {
+                            this._posOpsPricePicker = null;
+                            this._posOpsPriceHover = null;
+                        }
+                        cb(picked, { snapped: null, source: 'click' });
                     }
                 };
                 this.tradeChartContainer.addEventListener('click', this._posOpsDomPickHandler, true);
             }
         }
+    }
+
+    setPositionOpsPickerMagnet(enabled) {
+        this._tradeChartKit?.setPricePickerMagnet?.(Boolean(enabled));
     }
 
     setPositionOpsPreviewLines(spec) {
@@ -2119,6 +2126,9 @@ class TradingMonitor {
                 this._tradeChartKit.setPreviewLines({
                     stopLoss: spec.stopLoss,
                     takeProfit: spec.takeProfit,
+                    limitPrice: spec.limitPrice,
+                    limitLabel: spec.limitLabel,
+                    activeTarget: spec.activeTarget,
                 });
             }
             return;

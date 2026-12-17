@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-sync3">
+<html lang="zh-CN" data-asset-version="20261217-pick2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261217-sync2">
+        <link rel="preload" as="script" href="/js/main.js?v=20261217-pick2">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -32,8 +32,8 @@
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261215-quick-copilot3">
-    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pos-ops3">
-    <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261217-chart-kit3">
+    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-pick2">
+    <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261217-pick2">
 </head>
 <body data-auth-locked>
 
@@ -5348,10 +5348,38 @@
     </div>
 
     <!-- POSITION MANUAL OPERATIONS DRAWER -->
-    <div id="pos-ops-floating-pick-bar" class="pos-ops-floating-pick-bar" role="status" aria-live="polite" hidden>
-        <span id="pos-ops-float-pick-label"></span>
-        <span id="pos-ops-float-pick-price" class="pos-ops-floating-pick-price mono">--</span>
-        <button type="button" id="pos-ops-float-pick-cancel" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>取消取价</button>
+    <div id="pos-ops-floating-pick-bar" class="pos-ops-floating-pick-bar" role="region" aria-label="图上精调取价条" hidden>
+        <div class="pos-ops-fp-top">
+            <div class="pos-ops-fp-head">
+                <span id="pos-ops-float-pick-symbol" class="pos-ops-fp-symbol mono" translate="no">--</span>
+                <span id="pos-ops-float-pick-label" class="pos-ops-fp-label"></span>
+                <span id="pos-ops-float-pick-snap" class="pos-ops-fp-snap" hidden></span>
+            </div>
+            <div class="pos-ops-fp-switches">
+                <div id="pos-ops-float-target-group" class="pos-ops-fp-target-group" role="group">
+                    <button type="button" class="pos-ops-fp-seg is-sl" data-float-pick-target="sl" data-readonly-exempt="1" data-i18n>止损 SL</button>
+                    <button type="button" class="pos-ops-fp-seg is-tp" data-float-pick-target="tp" data-readonly-exempt="1" data-i18n>止盈 TP</button>
+                </div>
+                <button type="button" id="pos-ops-float-magnet-btn" class="pos-ops-fp-magnet is-active" aria-pressed="true" data-readonly-exempt="1" title="自动吸附 K 线高低点（按住 Shift 临时切换）" data-i18n-attrs="title" data-i18n>磁吸</button>
+            </div>
+        </div>
+        <div class="pos-ops-fp-main">
+            <div class="pos-ops-fp-stepper">
+                <button type="button" id="pos-ops-float-step-down" class="pos-ops-fp-step-btn" data-readonly-exempt="1" aria-label="降低价格" data-i18n-attrs="aria-label">&minus;</button>
+                <input type="number" step="any" id="pos-ops-float-pick-input" class="cyber-input mono pos-ops-fp-input" aria-label="目标价格" data-i18n-attrs="aria-label">
+                <button type="button" id="pos-ops-float-step-up" class="pos-ops-fp-step-btn" data-readonly-exempt="1" aria-label="提高价格" data-i18n-attrs="aria-label">+</button>
+            </div>
+            <div class="pos-ops-fp-meta mono">
+                <span id="pos-ops-float-pick-price" class="pos-ops-floating-pick-price">--</span>
+                <span id="pos-ops-float-pick-metrics" class="pos-ops-fp-metrics"></span>
+            </div>
+            <div class="pos-ops-fp-actions">
+                <button type="button" id="pos-ops-float-pick-save" class="cyber-btn btn-primary portfolio-open-order-mini-btn" data-pos-write-action="1" data-i18n>保存并同步</button>
+                <button type="button" id="pos-ops-float-pick-apply" class="cyber-btn portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>回到抽屉</button>
+                <button type="button" id="pos-ops-float-pick-cancel" class="cyber-btn btn-muted portfolio-open-order-mini-btn" data-readonly-exempt="1" data-i18n>取消</button>
+            </div>
+        </div>
+        <div id="pos-ops-float-pick-error" class="pos-ops-fp-error" role="alert" hidden></div>
     </div>
     <div id="pos-ops-backdrop" class="pos-ops-backdrop" aria-hidden="true"></div>
     <aside id="pos-ops-drawer" class="pos-ops-drawer" role="dialog" aria-modal="false" aria-hidden="true" aria-labelledby="pos-ops-symbol">
@@ -5629,7 +5657,7 @@
 
     <script src="/js/shared/ui-core.js?v=20261217-fix1"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
-    <script src="/js/shared/trading-chart-kit.js?v=20261217-chart-kit3"></script>
+    <script src="/js/shared/trading-chart-kit.js?v=20261217-pick2"></script>
     <script src="/js/operational-review.js?v=20261215-ops2"></script>
     <script src="/js/tabs.js?v=20261215-ops2"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
@@ -5640,8 +5668,8 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261217-sync2"></script>
-    <script src="/js/us-equity-perp.js?v=20261217-sync3"></script>
+    <script src="/js/main.js?v=20261217-pick2"></script>
+    <script src="/js/us-equity-perp.js?v=20261217-pick2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5656,6 +5684,6 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
     <script src="/js/dashboard-overview.js?v=20261217-pos-ops1"></script>
-    <script src="/js/position-ops-drawer.js?v=20261217-sync3"></script>
+    <script src="/js/position-ops-drawer.js?v=20261217-pick2"></script>
 </body>
 </html>

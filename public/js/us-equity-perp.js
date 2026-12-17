@@ -689,6 +689,14 @@
 					onCancelOrder: (ord) => {
 						if (ord?.id) void cancelRestingOrder(ord.id, ord.symbol);
 					},
+					onDirectDragProtection: (evt) => {
+						if (evt?.position && window.PositionOpsDrawer?.handleChartDirectDrag) {
+							window.PositionOpsDrawer.handleChartDirectDrag({
+								...evt,
+								position: { ...evt.position, assetClass: "us_equity" },
+							});
+						}
+					},
 				}) || null;
 			state.extremaOverlay =
 				window.QuantUI?.KlineExtremaOverlay?.attach({
@@ -2448,8 +2456,12 @@
 		void loadMarketPanels();
 	}
 
-	function setPositionOpsPricePicker(callback, hoverCallback) {
-		state.chartKit?.setPricePicker(callback, hoverCallback);
+	function setPositionOpsPricePicker(callback, hoverCallback, options) {
+		state.chartKit?.setPricePicker(callback, hoverCallback, options);
+	}
+
+	function setPositionOpsPickerMagnet(enabled) {
+		state.chartKit?.setPricePickerMagnet?.(Boolean(enabled));
 	}
 
 	function setPositionOpsPreviewLines(spec) {
@@ -2461,6 +2473,9 @@
 		state.chartKit.setPreviewLines({
 			stopLoss: spec.stopLoss,
 			takeProfit: spec.takeProfit,
+			limitPrice: spec.limitPrice,
+			limitLabel: spec.limitLabel,
+			activeTarget: spec.activeTarget,
 		});
 	}
 
@@ -2473,6 +2488,7 @@
 		syncBacktestPanel,
 		jumpToBacktest: jumpToUsEquityBacktest,
 		setPositionOpsPricePicker,
+		setPositionOpsPickerMagnet,
 		setPositionOpsPreviewLines,
 		getState: () => state,
 	};

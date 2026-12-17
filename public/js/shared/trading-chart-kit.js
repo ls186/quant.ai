@@ -34,6 +34,7 @@
         orderReduce: '#22d3ee',
         previewSl: '#ff5c72',
         previewTp: '#00f3ff',
+        previewLimit: '#f59e0b',
     };
 
     function formatBeijingAxisTime(time, tickMarkType) {
@@ -197,6 +198,7 @@
             onManagePosition = null,
             onCancelOrder = null,
             onSelectTrade = null,
+            onDirectDragProtection = null,
         } = options;
         if (!chart || !series || !container) return null;
 
@@ -231,6 +233,8 @@
             </div>
             <div class="tck-trades-layer"></div>
             <div class="tck-lines-layer"></div>
+            <div class="tck-magnet-dot" hidden></div>
+            <div class="tck-drag-callout" hidden></div>
             <div class="tck-offscreen-dock is-top"></div>
             <div class="tck-offscreen-dock is-bottom"></div>
             <div class="tck-trade-popover" hidden></div>
@@ -240,6 +244,8 @@
         const maxBtn = root.querySelector('[data-tck-maximize="1"]');
         const tradesLayer = root.querySelector('.tck-trades-layer');
         const linesLayer = root.querySelector('.tck-lines-layer');
+        const magnetDotEl = root.querySelector('.tck-magnet-dot');
+        const dragCalloutEl = root.querySelector('.tck-drag-callout');
         const topDock = root.querySelector('.tck-offscreen-dock.is-top');
         const bottomDock = root.querySelector('.tck-offscreen-dock.is-bottom');
         const popoverEl = root.querySelector('.tck-trade-popover');
@@ -255,7 +261,13 @@
         let priceLines = new Map();
         let pickCallback = null;
         let pickHoverCallback = null;
-        let domPickHandler = null;
+        let pickOptions = { keepOpen: false, magnet: false, onDragPreview: null, onDragPreviewEnd: null };
+        let domPickDownHandler = null;
+        let domPickUpHandler = null;
+        let domPickClickGuard = null;
+        let ptrDownMeta = null;
+        let suppressNextClick = false;
+        let lineDragState = null;
         let rafId = 0;
         let dragging = false;
         let lastPlotHeight = 0;
@@ -343,6 +355,152 @@
                 renderAllOverlays();
             });
         };
+
+        function isChartWriteLocked() {
+            return document.body.hasAttribute('data-auth-locked') || document.body.hasAttribute('data-readonly-mode');
+        }
+
+        function setChartInteractionsEnabled(enabled) {
+            try {
+                chart.applyOptions({
+                    handleScroll: Boolean(enabled),
+                    handleScale: Boolean(enabled),
+                });
+            } catch {}
+        }
+
+        function hideMagnetDot() {
+            if (magnetDotEl) magnetDotEl.hidden = true;
+        }
+
+        function showMagnetDot(x, y, label) {
+            if (!magnetDotEl) return;
+            const { left, top, plotW, plotH } = getPlotMetrics();
+            const clampedX = Math.max(8, Math.min(plotW - 8, Number.isFinite(x) ? x : plotW - 18));
+            const clampedY = Math.max(8, Math.min(plotH - 8, y));
+            magnetDotEl.style.left = `${(left + clampedX).toFixed(1)}px`;
+            magnetDotEl.style.top = `${(top + clampedY).toFixed(1)}px`;
+            magnetDotEl.dataset.label = label || '';
+            magnetDotEl.hidden = false;
+        }
+
+        function hideDragCallout() {
+            if (dragCalloutEl) dragCalloutEl.hidden = true;
+        }
+
+        function showDragCallout({ y, kind, price, snapped, isTouch }) {
+            if (!dragCalloutEl) return;
+            const { left, top, plotW, plotH } = getPlotMetrics();
+            const latestClose = candles.length ? Number(candles[candles.length - 1].close) : 0;
+            const mark = Number(position?.currentPrice || position?.markPrice || latestClose || position?.entryPrice || 0);
+            const dist = mark > 0 ? ((price - mark) / mark) * 100 : null;
+            const titleMap = {
+                sl: t('止损'),
+                'preview-sl': t('止损'),
+                tp: t('止盈'),
+                'preview-tp': t('止盈'),
+                'preview-limit': previewSpec?.limitLabel || t('限价'),
+            };
+            const snapHtml = snapped ? `<span class="tck-callout-snap">${esc(snapped.label)}</span>` : '';
+            const distText = dist !== null ? ` (${dist >= 0 ? '+' : ''}${dist.toFixed(2)}%)` : '';
+            dragCalloutEl.innerHTML = `
+                <span class="tck-callout-kind">${esc(titleMap[kind] || t('价格'))}</span>
+                <strong class="tck-callout-price">$${esc(formatPrice(price))}</strong>
+                <span class="tck-callout-dist">${esc(distText)}</span>
+                ${snapHtml}
+            `;
+            dragCalloutEl.className = `tck-drag-callout ${kind === 'sl' || kind === 'preview-sl' ? 'is-sl' : (kind === 'tp' || kind === 'preview-tp' ? 'is-tp' : 'is-limit')}`;
+            dragCalloutEl.hidden = false;
+            const offsetY = isTouch ? -42 : -24;
+            const clampedY = Math.max(14, Math.min(plotH - 28, y + offsetY));
+            dragCalloutEl.style.left = `${(left + Math.min(plotW - 18, Math.max(120, plotW * 0.5))).toFixed(1)}px`;
+            dragCalloutEl.style.top = `${(top + clampedY).toFixed(1)}px`;
+        }
+
+        /**
+         * 将画布内 Y 坐标解析为价格，并在磁吸开启时自动吸附附近 K 线的高低点
+         */
+        function resolvePriceAtPoint(y, x, magnetEnabled) {
+            if (!series.coordinateToPrice) return { price: NaN, snapped: null };
+            const rawPrice = series.coordinateToPrice(y);
+            if (!Number.isFinite(rawPrice) || rawPrice <= 0) return { price: NaN, snapped: null };
+            if (!magnetEnabled || !candles.length) {
+                return { price: rawPrice, snapped: null };
+            }
+
+            const ts = chart.timeScale();
+            const SNAP_RADIUS_PX = 12;
+            const nearbyCandles = [];
+            if (Number.isFinite(x) && x >= 0) {
+                const { plotW } = getPlotMetrics();
+                let bestIdx = -1;
+                let bestDx = Infinity;
+                for (let i = 0; i < candles.length; i++) {
+                    const cx = ts.timeToCoordinate(Number(candles[i].time));
+                    if (cx === null || cx < -20 || cx > plotW + 20) continue;
+                    const dx = Math.abs(cx - x);
+                    if (dx < bestDx) {
+                        bestDx = dx;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx >= 0 && bestDx <= 42) {
+                    for (let j = Math.max(0, bestIdx - 1); j <= Math.min(candles.length - 1, bestIdx + 1); j++) {
+                        nearbyCandles.push(candles[j]);
+                    }
+                }
+            }
+
+            // 如果用户是在最左侧按住胶囊拖动，则对当前可见窗口内所有 K 线的高低点进行磁吸
+            let candidates = nearbyCandles;
+            if (!candidates.length) {
+                const range = ts.getVisibleLogicalRange?.();
+                const from = range ? Math.max(0, Math.floor(range.from)) : Math.max(0, candles.length - 80);
+                const to = range ? Math.min(candles.length - 1, Math.ceil(range.to)) : candles.length - 1;
+                for (let i = from; i <= to; i++) {
+                    if (candles[i]) candidates.push(candles[i]);
+                }
+            }
+
+            let bestSnap = null;
+            for (const c of candidates) {
+                const cx = ts.timeToCoordinate(Number(c.time));
+                const levels = nearbyCandles.length
+                    ? [
+                        { kind: 'high', label: t('吸 K线高'), price: Number(c.high), pri: 0 },
+                        { kind: 'low', label: t('吸 K线低'), price: Number(c.low), pri: 0 },
+                        { kind: 'close', label: t('吸 收盘'), price: Number(c.close), pri: 1 },
+                        { kind: 'open', label: t('吸 开盘'), price: Number(c.open), pri: 2 },
+                    ]
+                    : [
+                        { kind: 'high', label: t('吸 K线高'), price: Number(c.high), pri: 0 },
+                        { kind: 'low', label: t('吸 K线低'), price: Number(c.low), pri: 0 },
+                    ];
+                for (const lv of levels) {
+                    if (!Number.isFinite(lv.price) || lv.price <= 0) continue;
+                    const ly = series.priceToCoordinate(lv.price);
+                    if (ly === null || !Number.isFinite(ly)) continue;
+                    const dy = Math.abs(ly - y);
+                    if (dy > SNAP_RADIUS_PX) continue;
+                    const score = dy + lv.pri * 1.5;
+                    if (!bestSnap || score < bestSnap.score) {
+                        bestSnap = { ...lv, y: ly, x: cx, score };
+                    }
+                }
+            }
+            if (bestSnap) {
+                return {
+                    price: bestSnap.price,
+                    snapped: {
+                        kind: bestSnap.kind,
+                        label: bestSnap.label,
+                        y: bestSnap.y,
+                        x: bestSnap.x,
+                    },
+                };
+            }
+            return { price: rawPrice, snapped: null };
+        }
 
         function getPlotMetrics() {
             const timeScale = chart.timeScale();
@@ -447,12 +605,14 @@
             if (previewSpec) {
                 const pSl = Number(previewSpec.stopLoss);
                 const pTp = Number(previewSpec.takeProfit);
+                const pLim = Number(previewSpec.limitPrice);
+                const activeTarget = previewSpec.activeTarget || null;
                 if (Number.isFinite(pSl) && pSl > 0) {
                     desired.set('prev:sl', {
                         price: pSl,
                         color: PALETTE.previewSl,
-                        lineWidth: 2,
-                        lineStyle: LStyle.Dotted,
+                        lineWidth: activeTarget === 'sl' ? 2 : 1,
+                        lineStyle: activeTarget === 'sl' ? LStyle.Dashed : LStyle.Dotted,
                         axisLabelVisible: true,
                         title: '',
                     });
@@ -461,8 +621,18 @@
                     desired.set('prev:tp', {
                         price: pTp,
                         color: PALETTE.previewTp,
+                        lineWidth: activeTarget === 'tp' ? 2 : 1,
+                        lineStyle: activeTarget === 'tp' ? LStyle.Dashed : LStyle.Dotted,
+                        axisLabelVisible: true,
+                        title: '',
+                    });
+                }
+                if (Number.isFinite(pLim) && pLim > 0) {
+                    desired.set('prev:limit', {
+                        price: pLim,
+                        color: PALETTE.previewLimit,
                         lineWidth: 2,
-                        lineStyle: LStyle.Dotted,
+                        lineStyle: LStyle.Dashed,
                         axisLabelVisible: true,
                         title: '',
                     });
@@ -589,14 +759,18 @@
                     const amountText = isProfitLock
                         ? `+$${riskUsdt.toFixed(2)}`
                         : `-$${riskUsdt.toFixed(2)}`;
+                    const canDragSl = typeof onDirectDragProtection === 'function' && !isChartWriteLocked();
                     classifyItem({
                         kind: 'sl',
                         priority: 2,
                         price: sl,
-                        cls: 'is-sl',
+                        cls: `is-sl${canDragSl ? ' is-draggable' : ''}`,
                         chipCls: 'is-sl',
+                        dragKind: canDragSl ? 'sl' : '',
+                        dragTitle: canDragSl ? t('按住上下拖动调整止损价') : '',
                         shortText: `${t('止损')} $${formatPrice(sl)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%)`,
                         html: `
+                            ${canDragSl ? '<span class="tck-pill-grip" aria-hidden="true">&#8942;&#8942;</span>' : ''}
                             <span class="tck-pill-badge is-sl">${esc(isProfitLock ? t('保本损') : t('止损'))}</span>
                             <span>${esc(amountText)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%)</span>
                             ${hasNativeSl ? `<span class="tck-pill-sync" title="${esc(t('已同步交易所原生止损'))}">${esc(t('原生'))}</span>` : ''}
@@ -609,14 +783,18 @@
                     const distFromMark = markPrice > 0 ? ((tp - markPrice) / markPrice) * 100 : 0;
                     const rr = sl > 0 && Math.abs(entry - sl) > 0 ? Math.abs(tp - entry) / Math.abs(entry - sl) : 0;
                     const hasNativeTp = Boolean(position.nativeTpOrderId);
+                    const canDragTp = typeof onDirectDragProtection === 'function' && !isChartWriteLocked();
                     classifyItem({
                         kind: 'tp',
                         priority: 3,
                         price: tp,
-                        cls: 'is-tp',
+                        cls: `is-tp${canDragTp ? ' is-draggable' : ''}`,
                         chipCls: 'is-tp',
+                        dragKind: canDragTp ? 'tp' : '',
+                        dragTitle: canDragTp ? t('按住上下拖动调整止盈价') : '',
                         shortText: `${t('止盈')} $${formatPrice(tp)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%${rr > 0 ? ` · ${rr.toFixed(1)}R` : ''})`,
                         html: `
+                            ${canDragTp ? '<span class="tck-pill-grip" aria-hidden="true">&#8942;&#8942;</span>' : ''}
                             <span class="tck-pill-badge is-tp">${esc(t('止盈'))}</span>
                             <span>+$${gainUsdt.toFixed(2)} (${distFromMark >= 0 ? '+' : ''}${distFromMark.toFixed(1)}%${rr > 0 ? ` · ${rr.toFixed(1)}R` : ''})</span>
                             ${hasNativeTp ? `<span class="tck-pill-sync" title="${esc(t('已同步交易所原生止盈'))}">${esc(t('原生'))}</span>` : ''}
@@ -649,30 +827,54 @@
                 });
             }
 
-            // 抽屉实时预览虚线胶囊
+            // 抽屉实时预览虚线胶囊（均可直接按住上下拖动精调）
             if (previewSpec) {
                 const pSl = Number(previewSpec.stopLoss);
                 const pTp = Number(previewSpec.takeProfit);
+                const pLim = Number(previewSpec.limitPrice);
+                const activeTarget = previewSpec.activeTarget || null;
+                const dragAllowed = !isChartWriteLocked();
                 if (Number.isFinite(pSl) && pSl > 0) {
+                    const dist = markPrice > 0 ? ((pSl - markPrice) / markPrice) * 100 : null;
                     classifyItem({
                         kind: 'preview-sl',
                         priority: 0,
                         price: pSl,
-                        cls: 'is-preview-sl',
+                        cls: `is-preview-sl${dragAllowed ? ' is-draggable' : ''}${activeTarget === 'sl' ? ' is-active-target' : ''}`,
                         chipCls: 'is-sl',
-                        shortText: `${t('预览止损')} $${formatPrice(pSl)}`,
-                        html: `<span>${esc(t('预览止损'))} $${esc(formatPrice(pSl))}</span>`,
+                        dragKind: dragAllowed ? 'preview-sl' : '',
+                        dragTitle: dragAllowed ? t('按住上下拖动精调止损价') : '',
+                        shortText: `${t('待选止损')} $${formatPrice(pSl)}`,
+                        html: `${dragAllowed ? '<span class="tck-pill-grip" aria-hidden="true">&#8942;&#8942;</span>' : ''}<span>${esc(t('待选止损'))} $${esc(formatPrice(pSl))}${dist !== null ? ` (${dist >= 0 ? '+' : ''}${dist.toFixed(1)}%)` : ''}</span>`,
                     });
                 }
                 if (Number.isFinite(pTp) && pTp > 0) {
+                    const dist = markPrice > 0 ? ((pTp - markPrice) / markPrice) * 100 : null;
                     classifyItem({
                         kind: 'preview-tp',
                         priority: 0,
                         price: pTp,
-                        cls: 'is-preview-tp',
+                        cls: `is-preview-tp${dragAllowed ? ' is-draggable' : ''}${activeTarget === 'tp' ? ' is-active-target' : ''}`,
                         chipCls: 'is-tp',
-                        shortText: `${t('预览止盈')} $${formatPrice(pTp)}`,
-                        html: `<span>${esc(t('预览止盈'))} $${esc(formatPrice(pTp))}</span>`,
+                        dragKind: dragAllowed ? 'preview-tp' : '',
+                        dragTitle: dragAllowed ? t('按住上下拖动精调止盈价') : '',
+                        shortText: `${t('待选止盈')} $${formatPrice(pTp)}`,
+                        html: `${dragAllowed ? '<span class="tck-pill-grip" aria-hidden="true">&#8942;&#8942;</span>' : ''}<span>${esc(t('待选止盈'))} $${esc(formatPrice(pTp))}${dist !== null ? ` (${dist >= 0 ? '+' : ''}${dist.toFixed(1)}%)` : ''}</span>`,
+                    });
+                }
+                if (Number.isFinite(pLim) && pLim > 0) {
+                    const lbl = previewSpec.limitLabel || t('待选限价');
+                    const dist = markPrice > 0 ? ((pLim - markPrice) / markPrice) * 100 : null;
+                    classifyItem({
+                        kind: 'preview-limit',
+                        priority: 0,
+                        price: pLim,
+                        cls: `is-preview-limit${dragAllowed ? ' is-draggable' : ''}${activeTarget === 'reduceLimit' || activeTarget === 'addLimit' ? ' is-active-target' : ''}`,
+                        chipCls: 'is-entry',
+                        dragKind: dragAllowed ? 'preview-limit' : '',
+                        dragTitle: dragAllowed ? t('按住上下拖动精调限价') : '',
+                        shortText: `${lbl} $${formatPrice(pLim)}`,
+                        html: `${dragAllowed ? '<span class="tck-pill-grip" aria-hidden="true">&#8942;&#8942;</span>' : ''}<span>${esc(lbl)} $${esc(formatPrice(pLim))}${dist !== null ? ` (${dist >= 0 ? '+' : ''}${dist.toFixed(1)}%)` : ''}</span>`,
                     });
                 }
             }
@@ -694,7 +896,10 @@
 
             linesLayer.innerHTML = visiblePills.map((item) => {
                 const avoidTvLogo = item.renderY > plotH - 44 ? ';left:46px' : '';
-                return `<div class="tck-pill ${item.cls}" style="top:${item.renderY.toFixed(1)}px${avoidTvLogo}">${item.html}</div>`;
+                const dragAttr = item.dragKind
+                    ? ` data-tck-drag-kind="${esc(item.dragKind)}" data-tck-drag-price="${esc(item.price)}" title="${esc(item.dragTitle || '')}"`
+                    : '';
+                return `<div class="tck-pill ${item.cls}" style="top:${item.renderY.toFixed(1)}px${avoidTvLogo}"${dragAttr}>${item.html}</div>`;
             }).join('');
 
             topDock.style.top = `${Math.max(36, hudBottom - 8)}px`;
@@ -879,7 +1084,147 @@
             hoverCandle = null;
             renderHud();
             hideTradePopover();
+            if (!lineDragState) hideMagnetDot();
         });
+
+        // ---- 5b. 价格线胶囊直接上下拖拽（覆盖已有 SL/TP 线直拖 & 待选预览虚线精调） ----
+        function finishLineDrag(cancelled) {
+            if (!lineDragState) return;
+            const st = lineDragState;
+            lineDragState = null;
+            setChartInteractionsEnabled(true);
+            document.body.classList.remove('tck-line-dragging');
+            hideDragCallout();
+            hideMagnetDot();
+            if (!st.started) return;
+            suppressNextClick = true;
+            setTimeout(() => { suppressNextClick = false; }, 120);
+            const phase = cancelled ? 'cancel' : 'end';
+            const mappedKind = st.kind.startsWith('preview-') ? st.kind.slice(8) : st.kind;
+            if (st.kind.startsWith('preview-') && typeof pickOptions.onDragPreviewEnd === 'function') {
+                pickOptions.onDragPreviewEnd(mappedKind, st.lastPrice, {
+                    cancelled,
+                    snapped: st.lastSnapped,
+                    oldPrice: st.oldPrice,
+                });
+            } else if (typeof onDirectDragProtection === 'function') {
+                onDirectDragProtection({
+                    kind: mappedKind,
+                    phase,
+                    position,
+                    oldPrice: st.oldPrice,
+                    price: st.lastPrice,
+                    snapped: st.lastSnapped,
+                    isPreview: st.kind.startsWith('preview-'),
+                });
+            }
+        }
+
+        const onLineDragMove = (ev) => {
+            if (!lineDragState) return;
+            const st = lineDragState;
+            const dy = ev.clientY - st.startClientY;
+            const threshold = st.kind.startsWith('preview-') ? 2 : 4;
+            if (!st.started) {
+                if (Math.abs(dy) < threshold) return;
+                st.started = true;
+                document.body.classList.add('tck-line-dragging');
+                const mappedKind = st.kind.startsWith('preview-') ? st.kind.slice(8) : st.kind;
+                if (!st.kind.startsWith('preview-') && typeof onDirectDragProtection === 'function') {
+                    onDirectDragProtection({
+                        kind: mappedKind,
+                        phase: 'start',
+                        position,
+                        oldPrice: st.oldPrice,
+                        price: st.oldPrice,
+                        snapped: null,
+                        isPreview: false,
+                    });
+                }
+            }
+            ev.preventDefault();
+            const rect = container.getBoundingClientRect();
+            const { plotH } = getPlotMetrics();
+            const y = Math.max(8, Math.min(Math.max(24, plotH - 8), ev.clientY - rect.top));
+            const x = ev.clientX - rect.left;
+            const magnetActive = Boolean(pickOptions.magnet) !== Boolean(ev.shiftKey);
+            const resolved = resolvePriceAtPoint(y, x, magnetActive);
+            if (!Number.isFinite(resolved.price) || resolved.price <= 0) return;
+
+            st.lastPrice = resolved.price;
+            st.lastSnapped = resolved.snapped;
+            const displayY = resolved.snapped ? resolved.snapped.y : y;
+            if (resolved.snapped) {
+                showMagnetDot(resolved.snapped.x, resolved.snapped.y, resolved.snapped.label);
+            } else {
+                hideMagnetDot();
+            }
+            showDragCallout({
+                y: displayY,
+                kind: st.kind,
+                price: resolved.price,
+                snapped: resolved.snapped,
+                isTouch: ev.pointerType === 'touch',
+            });
+
+            const mappedKind = st.kind.startsWith('preview-') ? st.kind.slice(8) : st.kind;
+            // 即时驱动预览线重绘，保持 60fps 丝滑跟手
+            const nextPreview = { ...(previewSpec || {}) };
+            if (mappedKind === 'sl') nextPreview.stopLoss = resolved.price;
+            else if (mappedKind === 'tp') nextPreview.takeProfit = resolved.price;
+            else if (mappedKind === 'limit') nextPreview.limitPrice = resolved.price;
+            previewSpec = nextPreview;
+            syncPriceLines();
+            scheduleRender();
+
+            if (st.kind.startsWith('preview-') && typeof pickOptions.onDragPreview === 'function') {
+                pickOptions.onDragPreview(mappedKind, resolved.price, {
+                    snapped: resolved.snapped,
+                    oldPrice: st.oldPrice,
+                });
+            } else if (typeof onDirectDragProtection === 'function') {
+                onDirectDragProtection({
+                    kind: mappedKind,
+                    phase: 'move',
+                    position,
+                    oldPrice: st.oldPrice,
+                    price: resolved.price,
+                    snapped: resolved.snapped,
+                    isPreview: st.kind.startsWith('preview-'),
+                });
+            }
+        };
+
+        const onLineDragUp = () => finishLineDrag(false);
+        const onLineDragCancel = () => finishLineDrag(true);
+
+        linesLayer?.addEventListener('pointerdown', (ev) => {
+            if (ev.button !== undefined && ev.button !== 0 && ev.pointerType === 'mouse') return;
+            if (ev.target.closest('button')) return;
+            const pill = ev.target.closest('[data-tck-drag-kind]');
+            if (!pill) return;
+            const kind = String(pill.dataset.tckDragKind || '');
+            if (!kind) return;
+            if (isChartWriteLocked()) return;
+            const oldPrice = Number(pill.dataset.tckDragPrice || 0);
+            if (!Number.isFinite(oldPrice) || oldPrice <= 0) return;
+
+            ev.preventDefault();
+            ev.stopPropagation();
+            lineDragState = {
+                kind,
+                oldPrice,
+                lastPrice: oldPrice,
+                lastSnapped: null,
+                startClientY: ev.clientY,
+                started: false,
+            };
+            setChartInteractionsEnabled(false);
+        });
+
+        window.addEventListener('pointermove', onLineDragMove, { passive: false });
+        window.addEventListener('pointerup', onLineDragUp, { passive: true });
+        window.addEventListener('pointercancel', onLineDragCancel, { passive: true });
 
         // 订阅图表交互与缩放
         const timeScale = chart.timeScale();
@@ -887,9 +1232,17 @@
         timeScale.subscribeVisibleTimeRangeChange?.(scheduleRender);
         timeScale.subscribeSizeChange?.(scheduleRender);
         chart.subscribeCrosshairMove?.((param) => {
-            if (typeof pickHoverCallback === 'function' && param?.point && series.coordinateToPrice) {
-                const hp = series.coordinateToPrice(param.point.y);
-                if (Number.isFinite(hp) && hp > 0) pickHoverCallback(hp);
+            if (typeof pickHoverCallback === 'function' && !lineDragState && param?.point && series.coordinateToPrice) {
+                const magnetActive = Boolean(pickOptions.magnet) !== Boolean(param?.sourceEvent?.shiftKey);
+                const resolved = resolvePriceAtPoint(param.point.y, param.point.x, magnetActive);
+                if (Number.isFinite(resolved.price) && resolved.price > 0) {
+                    if (resolved.snapped) {
+                        showMagnetDot(resolved.snapped.x, resolved.snapped.y, resolved.snapped.label);
+                    } else {
+                        hideMagnetDot();
+                    }
+                    pickHoverCallback(resolved.price, { snapped: resolved.snapped });
+                }
             }
             const bar = param?.seriesData?.get?.(series);
             if (bar && Number.isFinite(Number(bar.close))) {
@@ -900,16 +1253,7 @@
             }
             renderHud();
         });
-        chart.subscribeClick?.((param) => {
-            if (typeof pickCallback === 'function' && param?.point && series.coordinateToPrice) {
-                const picked = series.coordinateToPrice(param.point.y);
-                if (Number.isFinite(picked) && picked > 0) {
-                    const cb = pickCallback;
-                    setPricePicker(null, null);
-                    cb(picked);
-                    return;
-                }
-            }
+        chart.subscribeClick?.(() => {
             hideTradePopover();
         });
 
@@ -925,32 +1269,100 @@
             scheduleRender();
         });
 
-        function setPricePicker(onPick, onHover) {
+        function clearDomPickHandlers() {
+            if (domPickDownHandler) {
+                container.removeEventListener('pointerdown', domPickDownHandler, true);
+                domPickDownHandler = null;
+            }
+            if (domPickUpHandler) {
+                container.removeEventListener('pointerup', domPickUpHandler, true);
+                domPickUpHandler = null;
+            }
+            if (domPickClickGuard) {
+                container.removeEventListener('click', domPickClickGuard, true);
+                domPickClickGuard = null;
+            }
+            ptrDownMeta = null;
+            hideMagnetDot();
+        }
+
+        function setPricePicker(onPick, onHover, optionsArg = {}) {
             pickCallback = typeof onPick === 'function' ? onPick : null;
             pickHoverCallback = typeof onHover === 'function' ? onHover : null;
+            pickOptions = {
+                keepOpen: Boolean(optionsArg?.keepOpen),
+                magnet: Boolean(optionsArg?.magnet),
+                onDragPreview: typeof optionsArg?.onDragPreview === 'function' ? optionsArg.onDragPreview : null,
+                onDragPreviewEnd: typeof optionsArg?.onDragPreviewEnd === 'function' ? optionsArg.onDragPreviewEnd : null,
+            };
             container.classList.toggle('tck-price-picking', Boolean(pickCallback));
             container.style.cursor = pickCallback ? 'crosshair' : '';
-            if (domPickHandler) {
-                container.removeEventListener('click', domPickHandler, true);
-                domPickHandler = null;
-            }
+            clearDomPickHandlers();
+
             if (pickCallback) {
-                domPickHandler = (ev) => {
+                let lastPickHandledAt = 0;
+
+                const triggerPickAtEvent = (ev) => {
                     if (typeof pickCallback !== 'function' || !series.coordinateToPrice) return;
+                    if (lineDragState || suppressNextClick) return;
+                    const now = Date.now();
+                    if (now - lastPickHandledAt < 80) return;
                     const rect = container.getBoundingClientRect();
+                    const x = ev.clientX - rect.left;
                     const y = ev.clientY - rect.top;
-                    if (y < 0 || y > rect.height) return;
-                    const picked = series.coordinateToPrice(y);
-                    if (Number.isFinite(picked) && picked > 0) {
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        const cb = pickCallback;
+                    const { plotW, plotH } = getPlotMetrics();
+                    if (y < 0 || y > plotH || x < 0 || x > plotW) return;
+                    const magnetActive = Boolean(pickOptions.magnet) !== Boolean(ev.shiftKey);
+                    const resolved = resolvePriceAtPoint(y, x, magnetActive);
+                    if (!Number.isFinite(resolved.price) || resolved.price <= 0) return;
+                    lastPickHandledAt = now;
+                    const cb = pickCallback;
+                    if (!pickOptions.keepOpen) {
                         setPricePicker(null, null);
-                        cb(picked);
                     }
+                    cb(resolved.price, { snapped: resolved.snapped, source: 'click' });
                 };
-                container.addEventListener('click', domPickHandler, true);
+
+                domPickDownHandler = (ev) => {
+                    if (ev.button !== undefined && ev.button !== 0 && ev.pointerType === 'mouse') return;
+                    if (lineDragState) return;
+                    ptrDownMeta = {
+                        x: ev.clientX,
+                        y: ev.clientY,
+                        ts: Date.now(),
+                    };
+                };
+
+                domPickUpHandler = (ev) => {
+                    if (!ptrDownMeta) return;
+                    const meta = ptrDownMeta;
+                    ptrDownMeta = null;
+                    const dist = Math.hypot(ev.clientX - meta.x, ev.clientY - meta.y);
+                    // 位移超过 6px 视为看图平移/缩放手势，拦截随后浏览器补发的 click，绝不误触选价
+                    if (dist > 6) {
+                        suppressNextClick = true;
+                        setTimeout(() => { suppressNextClick = false; }, 180);
+                        return;
+                    }
+                    triggerPickAtEvent(ev);
+                };
+
+                // 兜底合成 click（无 pointerdown/pointerup 的脚本触发场景）
+                domPickClickGuard = (ev) => {
+                    if (lineDragState || suppressNextClick) return;
+                    if (Date.now() - lastPickHandledAt < 180) return;
+                    triggerPickAtEvent(ev);
+                };
+
+                container.addEventListener('pointerdown', domPickDownHandler, true);
+                container.addEventListener('pointerup', domPickUpHandler, true);
+                container.addEventListener('click', domPickClickGuard, true);
             }
+        }
+
+        function setPricePickerMagnet(enabled) {
+            pickOptions.magnet = Boolean(enabled);
+            if (!pickOptions.magnet) hideMagnetDot();
         }
 
         return {
@@ -987,13 +1399,18 @@
                 scheduleRender();
             },
             setPricePicker,
+            setPricePickerMagnet,
             setMaximized,
             isMaximized: () => maximized,
             refresh: scheduleRender,
             getContainer: () => container,
             destroy() {
+                finishLineDrag(true);
                 setMaximized(false);
                 window.removeEventListener('keydown', onEscKeydown);
+                window.removeEventListener('pointermove', onLineDragMove);
+                window.removeEventListener('pointerup', onLineDragUp);
+                window.removeEventListener('pointercancel', onLineDragCancel);
                 setPricePicker(null, null);
                 container.removeEventListener('pointerdown', onPtrDown);
                 window.removeEventListener('pointermove', onPtrMove);
