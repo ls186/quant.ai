@@ -406,6 +406,8 @@
             dashboard_manual: '手动开仓',
             dashboard_manual_add: '手动加仓',
             dashboard_manual_limit_add: '手动限价加仓',
+            exchange_manual: '交易所手动（仅观测）',
+            exchange_external_order: '交易所外部挂单',
             manual: '手动开仓',
             scanner: '信号扫描桥接',
             scanner_bridge: '信号扫描桥接',

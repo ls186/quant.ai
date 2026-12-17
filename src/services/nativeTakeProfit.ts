@@ -4,6 +4,7 @@ import type { IExchangeClient } from "./exchangeClient";
 import { quantEnvironment } from "../quant/environment";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { createLogger } from "../utils/loggerUtils";
+import { isExternalObserveOnlyPosition } from "./externalPositionPolicy";
 
 export const nativeTakeProfitPrefix = "safety:native_tp:";
 const logger = createLogger({ name: "native-take-profit", level: "info" });
@@ -191,9 +192,18 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
   }
   try {
     const posRes = await db.execute(
-      "SELECT symbol, side, profit_target FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0",
+      "SELECT position_uid, symbol, side, profit_target, source, opened_strategy, intent_note FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0",
     );
-    const byKey = new Map<string, { contract: string; side: "long" | "short"; tps: Array<number | null> }>();
+    const byKey = new Map<
+      string,
+      {
+        symbol: string;
+        contract: string;
+        side: "long" | "short";
+        tps: Array<number | null>;
+        rows: Array<Record<string, any>>;
+      }
+    >();
     for (const row of posRes.rows as any[]) {
       const sym = String(row.symbol || "").trim().toUpperCase().replace(/[_-]?USDT$/i, "");
       if (!sym) continue;
@@ -201,19 +211,99 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
       const side: "long" | "short" = String(row.side || "").toLowerCase() === "short" ? "short" : "long";
       const key = `${contract}:${side}`;
       const tp = Number(row.profit_target) > 0 ? Number(row.profit_target) : null;
-      const entry = byKey.get(key) || { contract, side, tps: [] };
+      const entry = byKey.get(key) || { symbol: sym, contract, side, tps: [], rows: [] };
       entry.tps.push(tp);
+      entry.rows.push(row);
       byKey.set(key, entry);
     }
 
-    // 同步当前在持仓位
+    // 同步当前在持仓位（支持用户在交易所手动改止盈/撤止盈的反向同步，且对外部仅观测仓只读观测不覆写）
+    const envId = quantEnvironment().id;
     for (const item of byKey.values()) {
+      const cfgKey = `${nativeTakeProfitPrefix}${item.contract}:${item.side}`;
+      const storedRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [cfgKey] }).catch(() => ({ rows: [] }));
+      let stored: { id?: string; price?: number } | null = null;
+      try {
+        stored = storedRow.rows[0]?.value ? JSON.parse(String(storedRow.rows[0].value)) : null;
+      } catch {}
+
+      const existing = await client.findNativeTakeProfit(item.contract, item.side).catch(() => null);
+      const isObserveOnly = item.rows.length > 0 && item.rows.every((r) => isExternalObserveOnlyPosition(r));
+
+      // 情况 A：外部手动仅观测仓 -> 仅以交易所实际止盈单为准反向同步本地展示，绝不下单或撤单
+      if (isObserveOnly) {
+        if (existing?.active && Number(existing.triggerPrice) > 0) {
+          const exTp = Number(existing.triggerPrice);
+          await db.execute({
+            sql: "UPDATE positions SET profit_target = ? WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+            args: [exTp, item.symbol, item.side],
+          });
+          await db.execute({
+            sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            args: [
+              cfgKey,
+              JSON.stringify({ id: existing.id, price: exTp, contract: item.contract, side: item.side, environment: envId, updatedAt: new Date().toISOString() }),
+              new Date().toISOString(),
+            ],
+          }).catch(() => {});
+        } else {
+          if (item.tps.some((v) => v !== null && v > 0)) {
+            await db.execute({
+              sql: "UPDATE positions SET profit_target = NULL WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+              args: [item.symbol, item.side],
+            });
+          }
+          if (stored) await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [cfgKey] }).catch(() => {});
+        }
+        continue;
+      }
+
       const validTps = item.tps.filter((v): v is number => v !== null && v > 0);
-      // 若同向只有一个逻辑仓，或者全部逻辑仓都有止盈，取较保守（最近）目标止盈；若存在明确清空止盈则不挂全平止盈
       const targetTp =
         validTps.length === item.tps.length && validTps.length > 0
           ? (item.side === "long" ? Math.min(...validTps) : Math.max(...validTps))
           : null;
+
+      // 情况 B：托管仓位检测用户在币安 App 手动新增/替换了原生止盈单（existing.id 与本地已追踪 stored.id 不同）
+      if (existing?.active && Number(existing.triggerPrice) > 0) {
+        const exTp = Number(existing.triggerPrice);
+        const localUnchangedSinceSync =
+          !stored?.price || (targetTp !== null && Math.abs(targetTp - Number(stored.price)) <= Math.max(1e-6, exTp * 1e-4));
+        const exchangeOrderReplaced = Boolean(existing.id && stored?.id && existing.id !== stored.id);
+        const exchangeNewWhenLocalEmpty = targetTp === null && !stored?.id;
+        if ((exchangeOrderReplaced && localUnchangedSinceSync) || exchangeNewWhenLocalEmpty) {
+          logger.info(
+            { contract: item.contract, side: item.side, prevId: stored?.id || null, newId: existing.id, newTp: exTp },
+            "检测到用户在交易所手动调整原生止盈单，已反向同步到本地 profit_target",
+          );
+          await db.execute({
+            sql: "UPDATE positions SET profit_target = ? WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+            args: [exTp, item.symbol, item.side],
+          });
+          await db.execute({
+            sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            args: [
+              cfgKey,
+              JSON.stringify({ id: existing.id, price: exTp, contract: item.contract, side: item.side, environment: envId, updatedAt: new Date().toISOString() }),
+              new Date().toISOString(),
+            ],
+          }).catch(() => {});
+          continue;
+        }
+      } else if (!existing && stored?.id && targetTp !== null && stored.price && Math.abs(targetTp - Number(stored.price)) <= Math.max(1e-6, targetTp * 1e-4)) {
+        // 情况 C：之前已同步交易所原生止盈，且本地目标价未变，但交易所挂单已消失（用户在币安 App 撤掉了止盈）-> 反向清空本地止盈
+        logger.info(
+          { contract: item.contract, side: item.side, removedId: stored.id, prevTp: stored.price },
+          "检测到交易所原生止盈单已被外部撤销，已反向清空本地 profit_target",
+        );
+        await db.execute({
+          sql: "UPDATE positions SET profit_target = NULL WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+          args: [item.symbol, item.side],
+        });
+        await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [cfgKey] }).catch(() => {});
+        continue;
+      }
+
       await syncNativeTakeProfitForContract(db, client, {
         contract: item.contract,
         side: item.side,

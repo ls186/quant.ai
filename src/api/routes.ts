@@ -20,6 +20,9 @@ import { readDecisionAuditStatus } from "../utils/tradingDecisionCompletion";
 import { getPositionMaxHoldingHours, normalizePositionRiskProfile } from "../utils/positionProfiles";
 import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
 import { nativeTakeProfitPrefix } from "../services/nativeTakeProfit";
+import { streamSSE } from "hono/streaming";
+import { exchangeSyncBus, getBinanceUserDataStreamStatus } from "../services/binanceUserDataStream";
+import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
 import { buildIdentity, processStartedAt } from "../utils/buildIdentity";
 import { positionExitProgress, pendingExitProgress, parseClosePercentage, closeResponse } from "./positionCloseStatus";
 import { normalizeExchangeOpenOrders, type NormalizedOpenOrder, type OpenOrderIntentMeta } from "../utils/openOrdersFormat";
@@ -2749,9 +2752,59 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			if (contextResult.error) {
 				logger.warn(`美股代币合约上下文状态读取失败，返回其余可用状态: ${contextResult.error}`);
 			}
+			// 合并交易所侧外部手动挂出的普通美股限价挂单（排除保护单与已登记的本地 restingOrders）
+			let mergedRestingOrders = [...restingOrders];
+			if (settings.executionMode !== "dry_run") {
+				try {
+					const exClient = createExchangeClient();
+					if (typeof exClient.getOpenOrders === "function") {
+						const rawExOrders = await exClient.getOpenOrders().catch(() => []);
+						const knownIds = new Set(
+							restingOrders
+								.flatMap((r: any) => [r.id, r.exchangeOrderId, r.clientOrderId])
+								.filter(Boolean)
+								.map((v: any) => String(v)),
+						);
+						for (const o of Array.isArray(rawExOrders) ? rawExOrders : []) {
+							const typ = String((o as any).type || (o as any).orderType || "").toUpperCase();
+							if ((o as any).closePosition || typ.includes("STOP") || typ.includes("TAKE_PROFIT")) continue;
+							const symRaw = String((o as any).symbol || (o as any).contract || "").toUpperCase();
+							if (!symRaw || !(await isUsEquityExchangeSymbol(symRaw))) continue;
+							const exId = String((o as any).orderId || (o as any).id || "");
+							const cid = String((o as any).clientOrderId || "");
+							if ((exId && knownIds.has(exId)) || (cid && knownIds.has(cid))) continue;
+							const px = Number((o as any).price || 0);
+							const qty = Math.abs(Number((o as any).origQty ?? (o as any).quantity ?? (o as any).size ?? 0));
+							if (!(px > 0) || !(qty > 0)) continue;
+							const orderSide = String((o as any).side || "").toLowerCase();
+							const posSide = String((o as any).positionSide || "").toLowerCase();
+							const side = posSide === "short" || (posSide !== "long" && orderSide === "sell") ? "short" : "long";
+							const cleanSym = symRaw.replace(/_USDT$/i, "USDT");
+							mergedRestingOrders.push({
+								id: exId || `ext-eq-${cleanSym}-${px}`,
+								exchangeOrderId: exId || undefined,
+								symbol: cleanSym,
+								contract: `${cleanSym.replace(/USDT$/i, "")}_USDT`,
+								side,
+								status: "open",
+								limitPrice: px,
+								quantity: qty,
+								marginUsdt: (px * qty) / Math.max(1, settings.maxLeverage || 2),
+								leverage: Math.max(1, settings.maxLeverage || 2),
+								executionMode: settings.executionMode,
+								source: "exchange_external_order",
+								reduceOnly: Boolean((o as any).reduceOnly),
+								expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
+								createdAt: (o as any).time ? new Date(Number((o as any).time)).toISOString() : new Date().toISOString(),
+								updatedAt: (o as any).updateTime ? new Date(Number((o as any).updateTime)).toISOString() : new Date().toISOString(),
+							} as any);
+						}
+					}
+				} catch {}
+			}
 			const usedMarginUsdt =
 				state.positions.reduce((s, p) => s + Number(p.marginUsdt || 0), 0) +
-				restingOrders.reduce((s, r) => s + Number(r.marginUsdt || 0), 0);
+				mergedRestingOrders.reduce((s, r) => s + Number(r.marginUsdt || 0), 0);
 			const totalRiskUsd = state.positions.reduce((s, p) => s + Number(p.riskUsd || 0), 0);
 			const maxTotalMarginUsdt = settings.budgetUsdt * settings.maxTotalMarginPct;
 			const warnings: Array<{ source: string; message: string }> = [];
@@ -2774,7 +2827,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				sessionRisk: getSessionRiskProfile(session),
 				scheduler: getTokenizedStockContractLoopStatus(),
 				state,
-				restingOrders,
+				restingOrders: mergedRestingOrders,
 				recentRestingOrders,
 				context: contextResult.context,
 				cycles: cyclesList,
@@ -2792,7 +2845,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					remainingMarginUsdt: Number(Math.max(0, maxTotalMarginUsdt - usedMarginUsdt).toFixed(4)),
 					maxTotalMarginUsdt: Number(maxTotalMarginUsdt.toFixed(4)),
 					openPositions: state.positions.length,
-					activeRestingOrders: restingOrders.length,
+					activeRestingOrders: mergedRestingOrders.length,
 					maxConcurrentPositions: settings.maxConcurrentPositions,
 					totalRiskUsd: Number(totalRiskUsd.toFixed(4)),
 				},
@@ -6142,12 +6195,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					expiresAtMs: eqExpMs,
 					disableAutoTimeout: eqDisableTo,
 					allowOvernight: eqTo.allowOvernight === true,
-					pauseAutoManage: eqTo.pauseAutoManage === true || eqMeta.manualProtection?.pauseAutoManage === true,
+					pauseAutoManage: eqTo.pauseAutoManage === true || eqMeta.manualProtection?.pauseAutoManage === true || isExternalObserveOnlyPosition({ source: eq.source, metadata: eqMeta }),
+					isExternalObserveOnly: isExternalObserveOnlyPosition({ source: eq.source, metadata: eqMeta }),
 					timeHorizon: "us_equity",
 					riskProfile: "us_equity",
-					source: "us_equity",
+					source: eq.source === "exchange_manual" ? "exchange_manual" : "us_equity",
 					openedStrategy: String(eqMeta.strategy || eq.source || "us_equity_perp"),
-					intentNote: String(eqMeta.intentNote || "美股永续独立持仓"),
+					intentNote: String(eqMeta.intentNote || (eq.source === "exchange_manual" ? "交易所外部手动开仓（仅观测）" : "美股永续独立持仓")),
 				};
 			};
 
@@ -6213,7 +6267,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						openedAt: openedAtStr,
 						expiresAtMs: toInfo.effectiveExpiresAtMs,
 						disableAutoTimeout: toInfo.disableAutoTimeout,
-						pauseAutoManage: toInfo.pauseAutoManage,
+						pauseAutoManage: toInfo.pauseAutoManage || isExternalObserveOnlyPosition(row),
+						isExternalObserveOnly: isExternalObserveOnlyPosition(row),
 						partialClosePercentage: pos.partialClosePercentage,
 						peakPnlPercent: pos.peakPnlPercent,
 						timeHorizon: pos.timeHorizon,
@@ -7465,6 +7520,46 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 
 	app.get("/api/market/candles/live", c => portfolioCandleStream(c, portfolioCandles, getExchangeType()));
+
+	/**
+	 * 币安私有用户数据流秒级同步 SSE 推送：
+	 * 当用户在交易所开仓、加减仓、平仓或调整止盈止损时，服务端对账完成后即时推送前端刷新。
+	 */
+	app.get("/api/exchange-sync/stream", (c) => {
+		c.header("X-Accel-Buffering", "no");
+		c.header("Cache-Control", "no-store, no-transform");
+		return streamSSE(c, async (stream) => {
+			let finish!: () => void;
+			const done = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			stream.onAbort(finish);
+			const onSync = (payload: any) => {
+				openOrdersCache = null;
+				void stream.writeSSE({ data: JSON.stringify(payload) }).catch(finish);
+			};
+			exchangeSyncBus.on("sync", onSync);
+			const hb = setInterval(() => {
+				void stream.writeSSE({ event: "ping", data: "{}" }).catch(finish);
+			}, 25_000);
+			const expiry = setTimeout(finish, 5 * 60_000);
+			try {
+				await stream.writeSSE({
+					data: JSON.stringify({ type: "connected", stream: getBinanceUserDataStreamStatus(), timestamp: new Date().toISOString() }),
+					retry: 5000,
+				});
+				await done;
+			} finally {
+				clearInterval(hb);
+				clearTimeout(expiry);
+				exchangeSyncBus.off("sync", onSync);
+			}
+		});
+	});
+
+	app.get("/api/exchange-sync/status", (c) => {
+		return c.json({ success: true, stream: getBinanceUserDataStreamStatus() });
+	});
 
 	app.get("/api/market/candles", async (c) => {
 		try {

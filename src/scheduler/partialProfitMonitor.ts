@@ -42,6 +42,7 @@ import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
  */
 
 import { createLogger } from "../utils/loggerUtils";
+import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
 import {
@@ -300,7 +301,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
     // 2. 从数据库获取持仓信息（获取已平仓比例与开仓时间）
     const dbResult = await dbClient.execute(`
       SELECT id, position_uid, symbol, side, quantity, entry_price, current_price, leverage,
-             partial_close_percentage, stop_loss, opened_at, risk_profile, time_horizon, intent_note, opened_strategy
+             partial_close_percentage, stop_loss, opened_at, risk_profile, time_horizon, intent_note, opened_strategy, source
       FROM positions
       WHERE ABS(CAST(quantity AS REAL)) > 0
     `);
@@ -323,6 +324,9 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
     
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
+      if (isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+        continue;
+      }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
       const historyKey = logicalPosition.historyKey;
       const actionKey = logicalPosition.key;

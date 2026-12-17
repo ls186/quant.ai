@@ -11,6 +11,7 @@ import { recoverQuantOrders } from "../quant/orderRecovery";
 import { pendingQuantOrders } from "../quant/orderJournal";
 import { recoverPositionCycleCandidateLinks } from "../scanner/utils/positionCycleRecovery";
 import { ensurePositionCycleCandidateTable } from "../scanner/utils/positionCycleCandidateSchema";
+import { buildExternalManualIntentNote, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
 
 export interface TradeReconciliationInput {
   dbClient: Client;
@@ -277,15 +278,26 @@ function buildExchangePositionState(exchangePosition: any): {
   };
 }
 
-function logicalEntryPrice(row: any, exchangeEntry: number): number {
+function logicalEntryPrice(row: any, exchangeEntry: number, syncExchangeEntry = false): number {
+  if (syncExchangeEntry && exchangeEntry > 0) return exchangeEntry;
   const entry = toFiniteNumber(row.entry_price);
-  // 正式逻辑仓成本来自自己的成交。交易所聚合均价只属于对账补建仓。
-  return row.position_uid && row.source !== "reconciled" && entry > 0 ? entry : exchangeEntry;
+  const src = String(row.source || "").toLowerCase();
+  // 正式逻辑仓成本来自自己的成交；对账补建仓、外部手动仓或发生外部加减仓时采用交易所聚合均价。
+  return row.position_uid && src !== "reconciled" && src !== "exchange_manual" && entry > 0 ? entry : exchangeEntry;
 }
 
-async function updateReconciledRows(dbClient: Client, exchangeClient: any, rows: any[], state: ReturnType<typeof buildExchangePositionState>, exchange: string, key: string): Promise<void> {
+async function updateReconciledRows(
+  dbClient: Client,
+  exchangeClient: any,
+  rows: any[],
+  state: ReturnType<typeof buildExchangePositionState>,
+  exchange: string,
+  key: string,
+  options?: { syncExchangeEntry?: boolean },
+): Promise<void> {
   const total = rows.reduce((sum, row) => sum + Math.abs(toFiniteNumber(row.quantity)), 0);
-  const needsOwnPnl = rows.some(row => !samePrice(logicalEntryPrice(row, state.entryPrice), state.entryPrice));
+  const syncEntry = Boolean(options?.syncExchangeEntry && rows.length === 1);
+  const needsOwnPnl = rows.some(row => !samePrice(logicalEntryPrice(row, state.entryPrice, syncEntry), state.entryPrice));
   let multiplier = 0;
   if (needsOwnPnl) {
     const info = await exchangeClient.getContractInfo(`${normalizeSymbol(String(rows[0].symbol))}_USDT`);
@@ -294,7 +306,7 @@ async function updateReconciledRows(dbClient: Client, exchangeClient: any, rows:
   }
   await dbClient.batch(rows.map(row => {
     const quantity = rows.length === 1 ? state.size : Math.abs(toFiniteNumber(row.quantity)) * state.size / total;
-    const entry = logicalEntryPrice(row, state.entryPrice);
+    const entry = logicalEntryPrice(row, state.entryPrice, syncEntry);
     const pnl = needsOwnPnl
       ? (state.side === "long" ? state.currentPrice - entry : entry - state.currentPrice) * quantity * multiplier
       : state.unrealizedPnl * quantity / state.size;
@@ -304,6 +316,110 @@ async function updateReconciledRows(dbClient: Client, exchangeClient: any, rows:
       args: [quantity, entry, state.currentPrice, state.liquidationPrice, pnl, state.leverage, state.side!, exchange, key, row.id],
     };
   }), "write");
+}
+
+/**
+ * 幂等补录交易所侧外部成交明细（外部新开仓、外部加仓、外部部分减仓）到 trades 表，
+ * 按 (order_id, type) 去重，确保 K 线 B/S 标记与交易明细完整。
+ */
+async function backfillExternalCryptoFills(params: {
+  dbClient: Client;
+  exchangeClient: any;
+  symbol: string;
+  side: "long" | "short";
+  tradeType: "open" | "close";
+  positionUid: string | null;
+  leverage: number;
+  weightedEntry: number;
+  riskProfile?: string;
+  timeHorizon?: string;
+  startTimeMs: number;
+}): Promise<number> {
+  const { dbClient, exchangeClient, symbol, side, tradeType, positionUid, leverage, weightedEntry, startTimeMs } = params;
+  if (typeof exchangeClient?.getExecutionFills !== "function") return 0;
+  try {
+    const contract = `${symbol}_USDT`;
+    const fills = await exchangeClient.getExecutionFills(contract, { startTime: startTimeMs, endTime: Date.now() + 60_000 });
+    const wantOrderSide = tradeType === "open"
+      ? (side === "long" ? "buy" : "sell")
+      : (side === "long" ? "sell" : "buy");
+    const matched = (Array.isArray(fills) ? fills : []).filter((f: any) =>
+      String(f?.side || "").toLowerCase() === wantOrderSide &&
+      (f?.positionSide === side || f?.positionSide === "net" || !f?.positionSide) &&
+      Number(f?.quantity) > 0 &&
+      Number(f?.timestamp || 0) >= startTimeMs
+    );
+    if (!matched.length) return 0;
+
+    const byOrder = new Map<string, any[]>();
+    for (const f of matched) {
+      const oid = String(f.orderId || f.id || "");
+      if (!oid) continue;
+      const arr = byOrder.get(oid) || [];
+      arr.push(f);
+      byOrder.set(oid, arr);
+    }
+
+    const dir = side === "long" ? 1 : -1;
+    let inserted = 0;
+    for (const [oid, orderFills] of byOrder.entries()) {
+      const dup = await dbClient.execute({
+        sql: "SELECT 1 FROM trades WHERE order_id = ? AND type = ? LIMIT 1",
+        args: [oid, tradeType],
+      });
+      if (dup.rows.length > 0) continue;
+      let qty = 0;
+      let notional = 0;
+      let fee = 0;
+      let realizedSum = 0;
+      let hasRealized = false;
+      let maxTs = 0;
+      for (const f of orderFills) {
+        const fq = Math.abs(Number(f.quantity || 0));
+        const fp = Number(f.price || 0);
+        qty += fq;
+        notional += fq * fp;
+        fee += Math.abs(Number(f.fee || 0));
+        if (typeof f.realizedPnl === "number" && Number.isFinite(f.realizedPnl)) {
+          realizedSum += f.realizedPnl;
+          hasRealized = true;
+        }
+        if (Number(f.timestamp || 0) > maxTs) maxTs = Number(f.timestamp);
+      }
+      if (!(qty > 0)) continue;
+      const avgPrice = notional / qty;
+      const netPnl = tradeType === "close"
+        ? Number(((hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir) - fee).toFixed(6))
+        : null;
+      const tsIso = new Date(maxTs > 0 ? maxTs : Date.now()).toISOString();
+      await dbClient.execute({
+        sql: `INSERT INTO trades (
+          order_id, symbol, position_uid, time_horizon, risk_profile, side, type,
+          price, quantity, leverage, pnl, fee, timestamp, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled')`,
+        args: [
+          oid,
+          symbol,
+          positionUid,
+          params.timeHorizon || params.riskProfile || "medium_term",
+          params.riskProfile || "medium_term",
+          side,
+          tradeType,
+          Number(avgPrice.toFixed(6)),
+          Number(qty.toFixed(8)),
+          leverage,
+          netPnl,
+          Number(fee.toFixed(6)),
+          tsIso,
+        ],
+      });
+      inserted++;
+    }
+    return inserted;
+  } catch (err) {
+    console.warn(`[tradeReconciliation] 交易所外部 ${tradeType} 成交补录失败 (${symbol}):`, String(err));
+    return 0;
+  }
 }
 
 async function applyExchangeStateToLocalPosition(params: {
@@ -812,6 +928,10 @@ async function ensureLogicalPositionColumns(dbClient: Client, exchange: string):
     await addColumnIfMissing("time_horizon", "time_horizon TEXT DEFAULT 'medium_term'");
     await addColumnIfMissing("risk_profile", "risk_profile TEXT DEFAULT 'medium_term'");
     await addColumnIfMissing("source", "source TEXT");
+    await addColumnIfMissing("opened_strategy", "opened_strategy TEXT");
+    await addColumnIfMissing("intent_note", "intent_note TEXT");
+    await addColumnIfMissing("stop_loss", "stop_loss REAL");
+    await addColumnIfMissing("profit_target", "profit_target REAL");
   })().catch((error) => {
     logicalPositionColumnsReady.delete(dbClient);
     throw error;
@@ -886,13 +1006,34 @@ export async function reconcileLogicalPositionsWithExchange(params: {
       const localBefore = { exchangePositionKey: key, positions: locals.map((row) => ({ ...row })), aggregateSize: localSize };
 
       if (locals.length === 0) {
-        const positionUid = `reconciled-${symbol}-${exchangeState.side}-${Date.now()}`;
+        // 美股永续合约交由美股独立双向对账模块接管，避免外部美股开仓串入加密 positions 表
+        if (await isUsEquityExchangeSymbol(symbol)) {
+          continue;
+        }
+        const positionUid = `ext-${symbol}-${exchangeState.side}-${Date.now()}`;
+        const contract = `${symbol}_USDT`;
+        let detectedSl: number | null = null;
+        let detectedTp: number | null = null;
+        try {
+          if (typeof exchangeClient?.findProtectiveStop === "function") {
+            const st = await exchangeClient.findProtectiveStop(contract, exchangeState.side);
+            if (st?.active && Number(st.triggerPrice) > 0) detectedSl = Number(st.triggerPrice);
+          }
+          if (typeof exchangeClient?.findNativeTakeProfit === "function") {
+            const tp = await exchangeClient.findNativeTakeProfit(contract, exchangeState.side);
+            if (tp?.active && Number(tp.triggerPrice) > 0) detectedTp = Number(tp.triggerPrice);
+          }
+        } catch {}
+        const intentNote = buildExternalManualIntentNote(null, {
+          ...(detectedSl ? { exchangeStopPrice: detectedSl } : {}),
+          ...(detectedTp ? { exchangeTpPrice: detectedTp } : {}),
+        });
         await dbClient.execute({
           sql: `INSERT INTO positions
                 (position_uid, exchange, exchange_position_key, symbol, quantity, entry_price, current_price,
                  liquidation_price, unrealized_pnl, leverage, side, entry_order_id, opened_at,
-                 time_horizon, risk_profile, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 time_horizon, risk_profile, source, opened_strategy, intent_note, stop_loss, profit_target)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [
             positionUid,
             exchange,
@@ -909,15 +1050,30 @@ export async function reconcileLogicalPositionsWithExchange(params: {
             getChinaTimeISO(),
             "medium_term",
             "medium_term",
-            "reconciled",
+            "exchange_manual",
+            "exchange_manual",
+            intentNote,
+            detectedSl,
+            detectedTp,
           ],
+        });
+        const filledOpens = await backfillExternalCryptoFills({
+          dbClient,
+          exchangeClient,
+          symbol,
+          side: exchangeState.side,
+          tradeType: "open",
+          positionUid,
+          leverage: exchangeState.leverage,
+          weightedEntry: exchangeState.entryPrice,
+          startTimeMs: Date.now() - 24 * 3_600_000,
         });
         const after = await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid = ?", args: [positionUid] });
         const result: PositionReconciliationResult = {
           symbol,
           action: "upsert_local_position",
           repaired: true,
-          reason: "交易所有汇总持仓但本地缺少逻辑仓位，已补一条对账仓位",
+          reason: `检测到交易所外部新开仓，已按「仅观测不干预」入账${filledOpens > 0 ? `并补录 ${filledOpens} 笔开仓成交` : ""}${detectedSl ? `（同步交易所止损 ${detectedSl}）` : ""}`,
           exchangePositionStatus: "open",
           exchangePositionSize: exchangeState.size,
           exchangePositionSide: exchangeState.side,
@@ -929,8 +1085,14 @@ export async function reconcileLogicalPositionsWithExchange(params: {
         continue;
       }
 
-      const hasReconciledPosition = locals.some((row) => String(row.source || "").toLowerCase() === "reconciled");
-      const hasOwnedLogicalPosition = locals.some((row) => String(row.source || "").toLowerCase() !== "reconciled");
+      const hasReconciledPosition = locals.some((row) => {
+        const s = String(row.source || "").toLowerCase();
+        return s === "reconciled" || s === "exchange_manual";
+      });
+      const hasOwnedLogicalPosition = locals.some((row) => {
+        const s = String(row.source || "").toLowerCase();
+        return s !== "reconciled" && s !== "exchange_manual";
+      });
       if (hasReconciledPosition && hasOwnedLogicalPosition) {
         // 中文注释：自动补仓与正式逻辑仓并存通常意味着“成交后、落库前”发生了对账竞态。
         // 不再按比例缩放两个仓位，保留现场并输出明确审计，等待受控修复。
@@ -969,14 +1131,40 @@ export async function reconcileLogicalPositionsWithExchange(params: {
         }
       }
 
-      await updateReconciledRows(dbClient, exchangeClient, locals, exchangeState, exchange, key);
+      let recordedExternalDelta = 0;
+      if (sizeMismatch) {
+        const firstLocal = locals[0];
+        const openedTimes = locals.map((r) => Date.parse(String(r.opened_at || ""))).filter((t) => Number.isFinite(t) && t > 0);
+        const startTimeMs = openedTimes.length ? Math.min(...openedTimes) - 60_000 : Date.now() - 24 * 3_600_000;
+        const deltaType: "open" | "close" = exchangeState.size > localSize ? "open" : "close";
+        const weightedEntry = localSize > 0
+          ? locals.reduce((s, r) => s + Math.abs(Number(r.quantity || 0)) * Number(r.entry_price || 0), 0) / localSize
+          : exchangeState.entryPrice;
+        recordedExternalDelta = await backfillExternalCryptoFills({
+          dbClient,
+          exchangeClient,
+          symbol,
+          side: exchangeState.side,
+          tradeType: deltaType,
+          positionUid: firstLocal?.position_uid ? String(firstLocal.position_uid) : null,
+          leverage: exchangeState.leverage,
+          weightedEntry,
+          riskProfile: String(firstLocal?.risk_profile || "medium_term"),
+          timeHorizon: String(firstLocal?.time_horizon || firstLocal?.risk_profile || "medium_term"),
+          startTimeMs,
+        });
+      }
+
+      await updateReconciledRows(dbClient, exchangeClient, locals, exchangeState, exchange, key, {
+        syncExchangeEntry: sizeMismatch,
+      });
       const after = await dbClient.execute({ sql: "SELECT * FROM positions WHERE exchange_position_key = ?", args: [key] });
       const result: PositionReconciliationResult = {
         symbol,
         action: "upsert_local_position",
         repaired: true,
         reason: sizeMismatch
-          ? "本地逻辑仓位合计数量与交易所汇总仓不一致，已按比例修正"
+          ? `本地持仓数量与交易所不一致（${localSize} -> ${exchangeState.size}），已同步数量与加权均价${recordedExternalDelta > 0 ? `并补录 ${recordedExternalDelta} 笔外部成交` : ""}`
           : "本地逻辑仓位结构字段与交易所汇总仓不一致，已同步价格/杠杆/方向",
         exchangePositionStatus: "open",
         exchangePositionSize: exchangeState.size,

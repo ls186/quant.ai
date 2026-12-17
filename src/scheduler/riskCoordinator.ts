@@ -9,6 +9,7 @@ import {readContractQuantityRules} from '../utils/orderUtils';
 import { quantDb } from "../quant/storage";
 import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fundingMonitor";
 import { runNativeProtectionCheck } from "../services/nativeProtection";
+import { startBinanceUserDataStream, stopBinanceUserDataStream, getBinanceUserDataStreamStatus } from "../services/binanceUserDataStream";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
@@ -561,6 +562,15 @@ function initializeRiskCoordinator(manual = false) {
     onError: (error) => logger.warn(`风控协调器调度失败: ${String(error)}`),
   });
   scheduler.start({ runImmediately: true });
+  if (!manualScheduling) {
+    startBinanceUserDataStream({
+      onPositionsRefreshed: (freshPositions) => {
+        if (Array.isArray(freshPositions)) {
+          latestPositions = freshPositions;
+        }
+      },
+    });
+  }
 }
 
 export function stopRiskCoordinator() {
@@ -568,6 +578,7 @@ export function stopRiskCoordinator() {
   running = false;
   manualTasks.clear();
   manualScheduling = false;
+  stopBinanceUserDataStream();
   stopQuantFundingMonitor();
   if (scheduler) { scheduler.stop(); scheduler = null; }
   accountSafetyScheduler?.stop();
@@ -620,6 +631,10 @@ export function getLatestFundingRate(symbol: string): number | null {
  */
 export function getFundingRateMonitorStatus() {
   return getFundingMonitorSummary();
+}
+
+export function getExchangeUserDataStreamStatus() {
+  return getBinanceUserDataStreamStatus();
 }
 
 registerAdvancedReload("risk-observation-interval", updates => () => {

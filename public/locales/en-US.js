@@ -1814,4 +1814,10 @@ window.QuantEnglish = Object.freeze({
     '当前浏览器或非 HTTPS 环境不支持屏幕常亮锁': 'Screen Wake Lock requires a supported browser over HTTPS',
     '已开启屏幕常亮，看盘期间不会自动息屏': 'Screen Wake Lock enabled; display will stay awake',
     '已关闭防息屏常亮，恢复系统默认息屏策略': 'Screen Wake Lock disabled; normal display sleep restored',
+    '仅观测': 'Observe Only',
+    '交易所手动（仅观测）': 'Exchange Manual (Observe Only)',
+    '交易所外部挂单': 'Exchange External Order',
+    '交易所外部加仓': 'Exchange External Add',
+    '交易所部分平仓': 'Exchange Partial Close',
+    '交易所外部手动开仓，后台仅观测不自动干预': 'Opened manually on exchange; background auto-management paused (observe only)',
 });

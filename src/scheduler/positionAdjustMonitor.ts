@@ -20,6 +20,7 @@ import { getEffectiveRiskParams } from "../services/riskConfigService";
 import { addPositionTool, closePositionTool } from "../tools/trading/tradeExecution";
 import { getQuantoMultiplier } from "../utils/contractUtils";
 import { createLogger } from "../utils/loggerUtils";
+import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { composeLogicalMonitorPositions, type LogicalMonitorPosition } from "../utils/logicalPositionMonitorUtils";
 import {
 	computeTrendStrength,
@@ -495,7 +496,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 			       last_add_price, opened_at, dynamic_reduce_accumulated, dynamic_reduce_at,
 			       loss_reduce_recovery_pending, loss_reduce_realized_pnl,
 			       partial_close_percentage, peak_pnl_percent, stop_loss, profit_target,
-			       breakeven_reanchor_flag, pyramid_layer_index, risk_profile, time_horizon, intent_note, opened_strategy,
+			       breakeven_reanchor_flag, pyramid_layer_index, risk_profile, time_horizon, intent_note, opened_strategy, source,
 			       (SELECT timestamp FROM trades WHERE trades.position_uid=positions.position_uid AND type='open' AND status='filled' AND order_id<>positions.entry_order_id ORDER BY julianday(timestamp) DESC,id DESC LIMIT 1) AS last_add_at
 			FROM positions
 			WHERE ABS(CAST(quantity AS REAL)) > 0
@@ -508,6 +509,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 		const actedSymbols = new Set<string>();
 
 		for (const position of logicalPositions) {
+			if (isExternalObserveOnlyPosition(position.localRow)) continue;
 			const { symbol, side, quantity, entryPrice, currentPrice, leverage } = position;
 			const now = Date.now();
 			const actionKey = position.key;

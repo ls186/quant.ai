@@ -17,6 +17,7 @@ import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
+import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 import { readTokenizedStockExecutionOwnership, TOKENIZED_ORDER_SCHEMA } from "./tokenizedStockOrderOwnership";
 import { claimTokenizedOrder, readTokenizedOrder, reconcileTokenizedOrder, submitTokenizedOrder,
   type TokenizedFill, type TokenizedOrder, type TokenizedOrderContext } from "./tokenizedStockOrderExecution";
@@ -2007,6 +2008,9 @@ export interface TokenizedStockProtectionAction {
 		| "weekend_closed"
 		| "intraday_eod_closed"
 		| "external_stop_reconciled"
+		| "external_open_reconciled"
+		| "external_size_reconciled"
+		| "external_protection_synced"
 		| "stop_loss_closed"
 		| "take_profit_closed"
 		| "max_holding_closed"
@@ -2023,10 +2027,202 @@ export async function syncTokenizedStockPositionProtections(options: {
 	const settings = await getTokenizedStockContractSettings();
 	const session = classifyTokenizedStockSession(new Date(nowMs));
 	const positions = await getOpenPositions();
-	if (!positions.length) return [];
 	const actions: TokenizedStockProtectionAction[] = [];
 	const clients = new Map<string, ExecutionClient>();
 	const exchangePositionsCache = new Map<string, any[] | null>();
+
+	// -2. 实盘/测试网模式下，先扫描交易所侧外部新开的美股永续持仓并按「仅观测不干预」自动入账
+	const activeExecutionMode = settings.executionMode;
+	if (activeExecutionMode !== "dry_run" || options.client) {
+		try {
+			const scanMode: TokenizedStockContractExecutionMode =
+				activeExecutionMode === "testnet" || activeExecutionMode === "live" ? activeExecutionMode : "live";
+			let scanClient = options.client || clients.get(scanMode);
+			if (!scanClient) {
+				scanClient = createExchangeClientForExecutionMode(scanMode) as ExecutionClient;
+				clients.set(scanMode, scanClient);
+			}
+			if (typeof scanClient.getPositions === "function") {
+				const rawSnap = await scanClient.getPositions(2, { forceRefresh: true }).catch(() => null);
+				const exSnapshot = Array.isArray(rawSnap) ? rawSnap : null;
+				exchangePositionsCache.set(scanMode, exSnapshot);
+				if (exSnapshot && exSnapshot.length > 0) {
+					const envId = quantEnvironment().id;
+					const ownership = await readTokenizedStockExecutionOwnership(dbClient, envId).catch(() => null);
+					const pendingContracts = new Set((ownership?.pending || []).map((o) => String(o.contract).toUpperCase()));
+					const localOpenKeys = new Set(
+						positions.map((p) => `${p.contract.toUpperCase()}:${p.side}`),
+					);
+					for (const exRow of exSnapshot) {
+						const exSize = Math.abs(Number(exRow?.size || 0));
+						if (!(exSize > 0)) continue;
+						const ref = normalizeTokenizedStockContract(String(exRow.contract ?? exRow.symbol ?? exRow.instId ?? ""));
+						if (!ref.contract) continue;
+						if (!(await isUsEquityExchangeSymbol(ref.contract))) continue;
+						const rawSide = String(exRow.positionSide || exRow.posSide || "").toLowerCase();
+						const exSide: TokenizedStockContractSide =
+							rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(exRow.size) < 0 ? "short" : "long";
+						const key = `${ref.contract.toUpperCase()}:${exSide}`;
+						if (localOpenKeys.has(key) || pendingContracts.has(ref.contract.toUpperCase())) continue;
+
+						const entryPrice = safeNumber(exRow.entryPrice ?? exRow.entry_price ?? exRow.avgEntryPrice, 0);
+						const markPrice = safeNumber(exRow.markPrice ?? exRow.mark_price ?? exRow.currentPrice, entryPrice);
+						if (!(entryPrice > 0)) continue;
+						const leverage = Math.max(1, Number.parseInt(String(exRow.leverage || "1"), 10) || 1);
+						const info = await scanClient.getContractInfo?.(ref.contract).catch(() => undefined);
+						const quantoMultiplier = Math.max(0, safeNumber((info as any)?.quantoMultiplier ?? (info as any)?.quanto_multiplier, 1)) || 1;
+						const notionalUsdt = exSize * entryPrice * quantoMultiplier;
+						const marginUsdt = notionalUsdt / leverage;
+						const unrealizedPnl = safeNumber(
+							exRow.unrealisedPnl ?? exRow.unrealizedPnl,
+							(markPrice - entryPrice) * exSize * quantoMultiplier * (exSide === "long" ? 1 : -1),
+						);
+
+						let detectedSl: number | null = null;
+						let detectedSlId: string | null = null;
+						let detectedTp: number | null = null;
+						let detectedTpId: string | null = null;
+						if (typeof scanClient.findProtectiveStop === "function") {
+							const st = await scanClient.findProtectiveStop(ref.contract, exSide).catch(() => null);
+							if (st?.active && Number(st.triggerPrice) > 0) {
+								detectedSl = Number(st.triggerPrice);
+								detectedSlId = st.id || null;
+							}
+						}
+						if (typeof scanClient.findNativeTakeProfit === "function") {
+							const tp = await scanClient.findNativeTakeProfit(ref.contract, exSide).catch(() => null);
+							if (tp?.active && Number(tp.triggerPrice) > 0) {
+								detectedTp = Number(tp.triggerPrice);
+								detectedTpId = tp.id || null;
+							}
+						}
+
+						const ts = new Date(nowMs).toISOString();
+						const positionId = `eq-ext-${ref.baseSymbol.toLowerCase()}-${exSide}-${nowMs}`;
+						const newPosition: TokenizedStockContractPosition = {
+							positionId,
+							assetClass: "tokenized_equity_derivative",
+							symbol: ref.symbol,
+							contract: ref.contract,
+							side: exSide,
+							status: "OPEN",
+							quantity: exSize,
+							entryPrice,
+							markPrice: markPrice || entryPrice,
+							leverage,
+							marginUsdt,
+							notionalUsdt,
+							unrealizedPnl,
+							stopLoss: detectedSl ?? undefined,
+							takeProfit: detectedTp ?? undefined,
+							nativeStopOrderId: detectedSlId,
+							riskUsd: detectedSl ? Math.abs(entryPrice - detectedSl) * exSize * quantoMultiplier : 0,
+							openedAt: ts,
+							updatedAt: ts,
+							source: "exchange_manual",
+							metadata: {
+								executionMode: scanMode,
+								executionEnvironment: envId,
+								quantoMultiplier,
+								externalManual: {
+									observeOnly: true,
+									discoveredAt: ts,
+								},
+								manualProtection: {
+									pauseAutoManage: true,
+									source: "exchange_manual",
+									...(detectedSl ? { stopLoss: detectedSl } : {}),
+									...(detectedTp ? { takeProfit: detectedTp } : {}),
+									updatedAt: ts,
+								},
+								...(detectedSl ? { stopLoss: detectedSl, exchangeStopPrice: detectedSl } : {}),
+								...(detectedSlId ? { nativeStopOrderId: detectedSlId } : {}),
+								...(detectedTp ? { takeProfit: detectedTp, exchangeTpPrice: detectedTp } : {}),
+								...(detectedTpId ? { nativeTpOrderId: detectedTpId } : {}),
+							},
+						};
+
+						const tx = await dbClient.transaction("write");
+						try {
+							await insertTokenizedPosition(tx, newPosition);
+							let recordedOpenFills = 0;
+							if (typeof scanClient.getExecutionFills === "function") {
+								const openSide = exSide === "long" ? "buy" : "sell";
+								const rawFills = await scanClient
+									.getExecutionFills(ref.contract, { startTime: nowMs - 24 * 3_600_000, endTime: nowMs + 60_000 })
+									.catch(() => []);
+								const openFills = (Array.isArray(rawFills) ? rawFills : []).filter(
+									(f: any) => String(f?.side || "").toLowerCase() === openSide && Number(f?.quantity) > 0,
+								);
+								const byOrder = new Map<string, any[]>();
+								for (const f of openFills) {
+									const oid = String(f.orderId || f.id || "");
+									if (!oid) continue;
+									const arr = byOrder.get(oid) || [];
+									arr.push(f);
+									byOrder.set(oid, arr);
+								}
+								for (const [oid, orderFills] of byOrder.entries()) {
+									const existing = await loadTokenizedTrade(tx, oid, "order_id");
+									if (existing) continue;
+									const qty = addOrderQuantities(orderFills.map((f) => Number(f.quantity || 0)));
+									if (!(qty > 0)) continue;
+									const weighted = orderFills.reduce((s, f) => s + Number(f.price || 0) * Number(f.quantity || 0), 0);
+									const avgPx = weighted / qty;
+									const fee = orderFills.reduce((s, f) => s + Math.abs(Number(f.fee || 0)), 0);
+									const maxTs = Math.max(...orderFills.map((f) => Number(f.timestamp || 0)), nowMs);
+									await insertTokenizedTrade(tx, {
+										positionId,
+										timestamp: new Date(maxTs).toISOString(),
+										symbol: ref.symbol,
+										contract: ref.contract,
+										side: exSide,
+										type: "open",
+										quantity: qty,
+										price: avgPx,
+										marginUsdt: (qty * avgPx * quantoMultiplier) / leverage,
+										notionalUsdt: qty * avgPx * quantoMultiplier,
+										leverage,
+										source: "exchange_manual",
+										orderId: oid,
+										idempotencyKey: `eq-ext-open-${oid}`,
+										metadata: {
+											executionMode: scanMode,
+											executionEnvironment: envId,
+											reconciledFromExchange: true,
+											fee,
+											fills: orderFills,
+										},
+									});
+									recordedOpenFills++;
+								}
+							}
+							await tx.commit();
+							localOpenKeys.add(key);
+							positions.push(newPosition);
+							actions.push({
+								positionId,
+								symbol: ref.symbol,
+								action: "external_open_reconciled",
+								detail: `检测到交易所外部新开美股仓位，已按「仅观测不干预」入账（qty=${exSize}, entry=${entryPrice}${recordedOpenFills ? `, 补录 ${recordedOpenFills} 笔开仓成交` : ""}）`,
+							});
+						} finally {
+							tx.close();
+						}
+					}
+				}
+			}
+		} catch (err) {
+			actions.push({
+				positionId: "scan",
+				symbol: "US_EQUITY",
+				action: "error",
+				detail: `扫描交易所外部美股持仓失败: ${String((err as any)?.message || err)}`,
+			});
+		}
+	}
+
+	if (!positions.length) return actions;
 
 	for (const position of positions) {
 		try {
@@ -2192,6 +2388,195 @@ export async function syncTokenizedStockPositionProtections(options: {
 						});
 						continue;
 					}
+
+					// -0.5. Real mode: detect external add / partial close (quantity or entryPrice drift) and reconcile ledger
+					const exRow = matchingEx[0];
+					const exSize = Math.abs(Number(exRow?.size || 0));
+					const exEntry = safeNumber(exRow?.entryPrice ?? exRow?.entry_price ?? exRow?.avgEntryPrice, position.entryPrice);
+					const exLev = Math.max(1, Number.parseInt(String(exRow?.leverage || position.leverage || "1"), 10) || position.leverage);
+					const sizeChanged = Math.abs(exSize - position.quantity) > 1e-8;
+					const entryChanged = exEntry > 0 && Math.abs(exEntry - position.entryPrice) > Math.max(1e-6, position.entryPrice * 0.0002);
+					if (sizeChanged || entryChanged || exLev !== position.leverage) {
+						const prevQty = position.quantity;
+						const prevEntry = position.entryPrice;
+						const nextNotional = exSize * exEntry * quantoMultiplier;
+						const nextMargin = nextNotional / exLev;
+						const nextRiskUsd = position.stopLoss ? Math.abs(exEntry - position.stopLoss) * exSize * quantoMultiplier : 0;
+						const ts = new Date(nowMs).toISOString();
+						let deltaRecorded = 0;
+						if (sizeChanged && typeof client.getExecutionFills === "function") {
+							const isAdd = exSize > prevQty;
+							const wantSide = isAdd
+								? (position.side === "long" ? "buy" : "sell")
+								: (position.side === "long" ? "sell" : "buy");
+							const openedMs = Date.parse(position.openedAt) || nowMs - 24 * 3_600_000;
+							const rawFills = await client
+								.getExecutionFills(position.contract, { startTime: Math.max(0, openedMs - 60_000), endTime: nowMs + 60_000 })
+								.catch(() => []);
+							const matchedFills = (Array.isArray(rawFills) ? rawFills : []).filter(
+								(f: any) => String(f?.side || "").toLowerCase() === wantSide && Number(f?.quantity) > 0,
+							);
+							const byOrder = new Map<string, any[]>();
+							for (const f of matchedFills) {
+								const oid = String(f.orderId || f.id || "");
+								if (!oid) continue;
+								const arr = byOrder.get(oid) || [];
+								arr.push(f);
+								byOrder.set(oid, arr);
+							}
+							for (const [oid, orderFills] of byOrder.entries()) {
+								const dup = await loadTokenizedTrade(dbClient, oid, "order_id");
+								if (dup) continue;
+								const qty = addOrderQuantities(orderFills.map((f) => Number(f.quantity || 0)));
+								if (!(qty > 0)) continue;
+								const avgPx = orderFills.reduce((s, f) => s + Number(f.price || 0) * Number(f.quantity || 0), 0) / qty;
+								const maxTs = Math.max(...orderFills.map((f) => Number(f.timestamp || 0)), nowMs);
+								const pnlInfo = !isAdd
+									? computeTokenizedClosePnl({
+											side: position.side,
+											entryPrice: prevEntry,
+											exitPrice: avgPx,
+											quantity: qty,
+											multiplier: quantoMultiplier,
+											fills: orderFills,
+										})
+									: null;
+								const fee = orderFills.reduce((s, f) => s + Math.abs(Number(f.fee || 0)), 0);
+								await insertTokenizedTrade(dbClient, {
+									positionId: position.positionId,
+									timestamp: new Date(maxTs).toISOString(),
+									symbol: position.symbol,
+									contract: position.contract,
+									side: position.side,
+									type: isAdd ? "open" : "close",
+									quantity: qty,
+									price: avgPx,
+									marginUsdt: (qty * avgPx * quantoMultiplier) / exLev,
+									notionalUsdt: qty * avgPx * quantoMultiplier,
+									leverage: exLev,
+									source: isAdd ? "exchange_external_add" : "exchange_external_partial_close",
+									orderId: oid,
+									idempotencyKey: `eq-ext-delta-${oid}-${isAdd ? "open" : "close"}`,
+									metadata: {
+										executionMode,
+										executionEnvironment: position.metadata?.executionEnvironment,
+										reconciledFromExchange: true,
+										fee,
+										...(pnlInfo
+											? {
+													entryPrice: pnlInfo.entryPrice,
+													grossPnl: pnlInfo.grossPnl,
+													realizedPnl: pnlInfo.realizedPnl,
+												}
+											: {}),
+										fills: orderFills,
+									},
+								});
+								deltaRecorded++;
+							}
+						}
+						await dbClient.execute({
+							sql: `UPDATE tokenized_stock_contract_positions
+							      SET quantity=?, entry_price=?, leverage=?, margin_usdt=?, notional_usdt=?, risk_usd=?, updated_at=?
+							      WHERE position_id=? AND status='OPEN'`,
+							args: [exSize, exEntry, exLev, nextMargin, nextNotional, nextRiskUsd, ts, position.positionId],
+						});
+						position.quantity = exSize;
+						position.entryPrice = exEntry;
+						position.leverage = exLev;
+						position.marginUsdt = nextMargin;
+						position.notionalUsdt = nextNotional;
+						position.riskUsd = nextRiskUsd;
+						actions.push({
+							positionId: position.positionId,
+							symbol: position.symbol,
+							action: "external_size_reconciled",
+							detail: `交易所仓位同步更新（qty ${prevQty} -> ${exSize}, entry ${prevEntry} -> ${exEntry}${deltaRecorded ? `, 补录 ${deltaRecorded} 笔外部成交` : ""}）`,
+						});
+					}
+
+					// -0.25. Real mode: reverse-sync Binance native SL / TP when user modified orders directly on exchange
+					const isObserveOnly = isExternalObserveOnlyPosition(position);
+					let protectionMetaDirty = false;
+					const nextProtMeta: Record<string, any> = { ...(position.metadata || {}) };
+					if (typeof client.findProtectiveStop === "function") {
+						const exStop = await client.findProtectiveStop(position.contract, position.side).catch(() => null);
+						if (exStop?.active && Number(exStop.triggerPrice) > 0) {
+							const exSlPx = Number(exStop.triggerPrice);
+							const validSide = position.side === "long" ? exSlPx < markPrice : exSlPx > markPrice;
+							const idChanged = Boolean(exStop.id && exStop.id !== position.nativeStopOrderId);
+							const pxChanged = !position.stopLoss || Math.abs(exSlPx - position.stopLoss) > Math.max(1e-6, exSlPx * 1e-5);
+							if (validSide && (idChanged || pxChanged)) {
+								position.stopLoss = exSlPx;
+								position.nativeStopOrderId = exStop.id;
+								nextProtMeta.stopLoss = exSlPx;
+								nextProtMeta.nativeStopOrderId = exStop.id;
+								nextProtMeta.exchangeStopPrice = exSlPx;
+								protectionMetaDirty = true;
+								actions.push({
+									positionId: position.positionId,
+									symbol: position.symbol,
+									action: "external_protection_synced",
+									detail: `检测到交易所原生止损变更，已反向同步止损价 ${exSlPx} (#${exStop.id})`,
+								});
+							}
+						} else if (isObserveOnly && (position.stopLoss || position.nativeStopOrderId)) {
+							position.stopLoss = undefined;
+							position.nativeStopOrderId = null;
+							delete nextProtMeta.stopLoss;
+							delete nextProtMeta.nativeStopOrderId;
+							delete nextProtMeta.exchangeStopPrice;
+							protectionMetaDirty = true;
+						}
+					}
+					if (typeof client.findNativeTakeProfit === "function") {
+						const exTp = await client.findNativeTakeProfit(position.contract, position.side).catch(() => null);
+						if (exTp?.active && Number(exTp.triggerPrice) > 0) {
+							const exTpPx = Number(exTp.triggerPrice);
+							const idChanged = Boolean(exTp.id && exTp.id !== nextProtMeta.nativeTpOrderId);
+							const pxChanged = !position.takeProfit || Math.abs(exTpPx - position.takeProfit) > Math.max(1e-6, exTpPx * 1e-5);
+							if (idChanged || pxChanged) {
+								position.takeProfit = exTpPx;
+								nextProtMeta.takeProfit = exTpPx;
+								nextProtMeta.nativeTpOrderId = exTp.id;
+								nextProtMeta.exchangeTpPrice = exTpPx;
+								protectionMetaDirty = true;
+								actions.push({
+									positionId: position.positionId,
+									symbol: position.symbol,
+									action: "external_protection_synced",
+									detail: `检测到交易所原生止盈变更，已反向同步止盈价 ${exTpPx} (#${exTp.id})`,
+								});
+							}
+						} else if ((isObserveOnly || nextProtMeta.nativeTpOrderId) && (position.takeProfit || nextProtMeta.nativeTpOrderId)) {
+							// 若之前已同步交易所原生止盈但交易所已撤单，反向清空避免图面残留旧线
+							position.takeProfit = undefined;
+							delete nextProtMeta.takeProfit;
+							delete nextProtMeta.nativeTpOrderId;
+							delete nextProtMeta.exchangeTpPrice;
+							protectionMetaDirty = true;
+						}
+					}
+					if (protectionMetaDirty) {
+						position.metadata = nextProtMeta;
+						position.riskUsd = position.stopLoss
+							? Math.abs(position.entryPrice - position.stopLoss) * position.quantity * quantoMultiplier
+							: 0;
+						await dbClient.execute({
+							sql: `UPDATE tokenized_stock_contract_positions
+							      SET stop_loss=?, take_profit=?, native_stop_order_id=?, risk_usd=?, metadata_json=?, updated_at=?
+							      WHERE position_id=? AND status='OPEN'`,
+							args: [
+								position.stopLoss ?? null,
+								position.takeProfit ?? null,
+								position.nativeStopOrderId ?? null,
+								position.riskUsd,
+								encodeJson(nextProtMeta),
+								new Date(nowMs).toISOString(),
+								position.positionId,
+							],
+						});
+					}
 				}
 			}
 
@@ -2202,6 +2587,11 @@ export async function syncTokenizedStockPositionProtections(options: {
 				      WHERE position_id = ? AND status = 'OPEN' AND quantity = ?`,
 				args: [markPrice, unrealizedPnl, new Date(nowMs).toISOString(), position.positionId, position.quantity],
 			});
+
+			// 外部手动开仓 · 仅观测不干预：跳过所有自动平仓、保本重锚与强制补挂止损
+			if (isExternalObserveOnlyPosition(position)) {
+				continue;
+			}
 
 			// 0. Pre-weekend gap protection close
 			if (

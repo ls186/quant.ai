@@ -62,6 +62,7 @@ import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
  */
 
 import { createLogger } from "../utils/loggerUtils";
+import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
 import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
@@ -352,7 +353,7 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
     // 3. 从数据库获取持仓信息（获取开仓时间）
     const dbResult = await dbClient.execute(`
       SELECT id, position_uid, entry_order_id, symbol, side, quantity, entry_price, current_price, leverage,
-             opened_at, peak_pnl_percent, peak_pnl_at, risk_profile, time_horizon, intent_note, opened_strategy
+             opened_at, peak_pnl_percent, peak_pnl_at, risk_profile, time_horizon, intent_note, opened_strategy, source
       FROM positions
       WHERE ABS(CAST(quantity AS REAL)) > 0
     `);
@@ -368,6 +369,9 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
     
     // 4. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
+      if (isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+        continue;
+      }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
       const key = logicalPosition.historyKey;
       const actionKey = logicalPosition.key;

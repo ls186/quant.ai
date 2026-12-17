@@ -22,6 +22,7 @@ import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
 import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
 import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
+import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 
 const prefix = nativeProtectionPrefix;
 const logger = createLogger({ name: "native-protection", level: "info" });
@@ -34,12 +35,12 @@ function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknow
   try {
     const parsed = typeof rawIntentNote === "string" ? JSON.parse(rawIntentNote) : rawIntentNote;
     const mp = parsed && typeof parsed === "object" ? (parsed as any).manualProtection : null;
-    if (mp && mp.source === "dashboard_manual") {
+    if (mp && (mp.source === "dashboard_manual" || mp.source === "exchange_manual")) {
       const sl = Number(mp.stopLoss);
       if (Number.isFinite(sl) && sl > 0) {
         const rowSl = Number(currentRowStop);
         // 若后台自动追踪/保本重锚已将 positions.stop_loss 收紧到比人工设置价更紧，取两者中更紧的那个，杜绝回退
-        if (Number.isFinite(rowSl) && rowSl > 0 && side) {
+        if (mp.source === "dashboard_manual" && Number.isFinite(rowSl) && rowSl > 0 && side) {
           return side === "long" ? Math.max(sl, rowSl) : Math.min(sl, rowSl);
         }
         return sl;
@@ -47,6 +48,55 @@ function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknow
     }
   } catch {}
   return null;
+}
+
+async function reverseSyncExchangeStopToLocal(
+  db: Client,
+  symbol: string,
+  side: "long" | "short",
+  rows: Array<Record<string, any>>,
+  stopPrice: number | null,
+  orderId: string | null,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  for (const row of rows) {
+    let noteObj: Record<string, any> = {};
+    try {
+      if (row.intent_note) {
+        const parsed = typeof row.intent_note === "string" ? JSON.parse(row.intent_note) : row.intent_note;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) noteObj = { ...parsed };
+      }
+    } catch {}
+    const prevMp = noteObj.manualProtection && typeof noteObj.manualProtection === "object" ? noteObj.manualProtection : {};
+    if (stopPrice && stopPrice > 0) {
+      noteObj.manualProtection = {
+        ...prevMp,
+        stopLoss: stopPrice,
+        source: "exchange_manual",
+        updatedAt: nowIso,
+      };
+      noteObj.exchangeStopPrice = stopPrice;
+      if (orderId) noteObj.nativeStopOrderId = orderId;
+    } else {
+      if (prevMp && prevMp.source === "exchange_manual") {
+        delete prevMp.stopLoss;
+        noteObj.manualProtection = prevMp;
+      }
+      delete noteObj.exchangeStopPrice;
+      delete noteObj.nativeStopOrderId;
+    }
+    if (row.position_uid) {
+      await db.execute({
+        sql: "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ?",
+        args: [stopPrice, JSON.stringify(noteObj), String(row.position_uid)],
+      });
+    } else {
+      await db.execute({
+        sql: "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+        args: [stopPrice, JSON.stringify(noteObj), symbol, side],
+      });
+    }
+  }
 }
 
 async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
@@ -359,8 +409,41 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       }
     };
     const task = (async () => {
-      const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
+      // 防御性隔离：若交易所出现未登记的新美股永续仓位，跳过加密原生保护（由美股独立模块按仅观测处理）
+      if (!opening && (await isUsEquityExchangeSymbol(symbol))) {
+        return;
+      }
+      const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy,source FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
       checkedRows = rows.rows;
+      // 外部手动开仓（仅观测不干预）：只读同步交易所现有原生止损供前端展示，绝不强制补挂止损或触发熔断
+      if (!opening && checkedRows.length > 0 && checkedRows.every((r) => isExternalObserveOnlyPosition(r))) {
+        try {
+          const existingStop = client.findProtectiveStop
+            ? await readWithTransientRetry(() => client.findProtectiveStop!(contract, side))
+            : null;
+          if (existingStop?.active && Number(existingStop.triggerPrice) > 0) {
+            const exSl = Number(existingStop.triggerPrice);
+            await saveNativeProtection(db, key, {
+              id: existingStop.id,
+              price: exSl,
+              contract,
+              side,
+              environment,
+              retiredIds: [],
+            });
+            await reverseSyncExchangeStopToLocal(db, symbol, side, checkedRows, exSl, existingStop.id);
+            verifiedStop = { id: existingStop.id, price: exSl, details: existingStop };
+          } else {
+            await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
+            if (checkedRows.some((r) => Number(r.stop_loss) > 0)) {
+              await reverseSyncExchangeStopToLocal(db, symbol, side, checkedRows, null, null);
+            }
+          }
+        } catch (err) {
+          logger.warn({ contract, side, err: String(err) }, "外部手动仓原生止损只读同步跳过（不影响观测状态）");
+        }
+        return;
+      }
       await assertNativeProtectionPointers(db, environment, { contract, side });
       if (opening && checkedRows.length) throw new Error("同侧仓位已有本地归属，不能按单笔成交调整全仓止损");
       const target = opening
@@ -431,7 +514,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           throw new Error("已有全仓条件单不符合止损保护要求，保留原单并暂停新增风险");
         if (!client.amendProtectiveStop) {
           // On exchanges without atomic algo-stop amendment (Binance), safely cancel-and-replace ONLY our own
-          // previously verified tracked stop (state.id === existing.id); unknown external orders remain rejected.
+          // previously verified tracked stop (state.id === existing.id); if user manually replaced/placed a valid
+          // protective stop directly on exchange (existing.id !== state.id), reverse-sync it to local instead of halting.
           if (state.id && existing.id === state.id) {
             logger.info({ contract, side, oldId: existing.id, oldPrice: existing.triggerPrice, newPrice: price },
               "交易所不支持原生止损改单，先撤回本系统已追踪旧止损后重建目标止损");
@@ -441,6 +525,25 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
             state.price = undefined;
             await save();
             return false;
+          }
+          const markRef = Number(position.markPrice ?? position.currentPrice ?? position.entryPrice ?? 0);
+          const triggerPx = Number(existing.triggerPrice || 0);
+          const validDirection = markRef > 0 && triggerPx > 0
+            ? (side === "long" ? triggerPx < markRef : triggerPx > markRef)
+            : triggerPx > 0;
+          if (!opening && checkedRows.length > 0 && validDirection) {
+            logger.info(
+              { contract, side, prevId: state.id || null, newId: existing.id, newPrice: triggerPx, prevTarget: price },
+              "检测到用户在交易所手动调整原生止损单，已反向同步至本地保护线（不触发熔断）",
+            );
+            // 若旧追踪单已被用户在交易所撤销（current 为空或非 active），不再加入 retiredIds 重复撤销核验
+            if (!current || !current.active) {
+              state.id = undefined;
+              state.retiredIds = (state.retiredIds || []).filter((rid: string) => rid !== existing.id);
+            }
+            await accept(existing);
+            await reverseSyncExchangeStopToLocal(db, symbol, side, checkedRows, triggerPx, existing.id);
+            return true;
           }
           throw new Error("已有全仓条件单不符合止损保护要求，保留原单并暂停新增风险");
         }

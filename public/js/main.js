@@ -564,14 +564,64 @@ class TradingMonitor {
         }, 30000);
         this.addLoopTimer(() => this.checkTokenExpiry(), 30000);
         this.installChartFeedLifecycle();
+        this.syncExchangeStream();
     }
 
     installChartFeedLifecycle() {
         document.addEventListener('visibilitychange', () => this.handleVisibilityChange());
         const pane = document.getElementById('tab-portfolio');
         if (pane) new MutationObserver(() => this.syncChartFeed()).observe(pane, {attributes:true, attributeFilter:['class']});
-        window.addEventListener('pagehide', () => this.stopChartFeed());
-        window.addEventListener('pageshow', () => this.syncChartFeed());
+        window.addEventListener('pagehide', () => { this.stopChartFeed(); this.stopExchangeStream(); });
+        window.addEventListener('pageshow', () => { this.syncChartFeed(); this.syncExchangeStream(); });
+    }
+
+    stopExchangeStream() {
+        clearTimeout(this._exchangeSyncDebounce);
+        this._exchangeSyncDebounce = null;
+        this._exchangeSyncFeed?.close();
+        this._exchangeSyncFeed = null;
+    }
+
+    syncExchangeStream() {
+        if (!this.isLoggedIn || document.visibilityState === 'hidden' || !window.EventSource) {
+            this.stopExchangeStream();
+            return;
+        }
+        if (this._exchangeSyncFeed) return;
+        const feed = this._exchangeSyncFeed = new EventSource('/api/exchange-sync/stream');
+        feed.onmessage = (event) => {
+            if (feed !== this._exchangeSyncFeed) return;
+            let payload = null;
+            try { payload = JSON.parse(event.data); } catch {}
+            if (!payload || payload.type !== 'exchange_sync') return;
+            clearTimeout(this._exchangeSyncDebounce);
+            this._exchangeSyncDebounce = setTimeout(() => {
+                if (!this.isLoggedIn) return;
+                this._positionsSnapshotPromise = null;
+                this._openOrdersSnapshotPromise = null;
+                void this.loadPositionsData();
+                void this.loadOpenOrdersData();
+                if (this.isActiveTab('tab-dashboard')) {
+                    void this.loadDashboardPositionsSummary();
+                    window.DashboardOverview?.refresh?.();
+                }
+                if (payload.hasEquity || this.isActiveTab('tab-tokenized-equities')) {
+                    window.UsEquityPerp?.refresh?.({ silent: true });
+                }
+                if (this.isActiveTab('tab-portfolio') && !this.tradeChart.loading) {
+                    const hitActiveSym = Array.isArray(payload.symbols) && payload.symbols.some(
+                        (s) => this.normalizeChartSymbol(s) === this.tradeChart.symbol
+                    );
+                    if (hitActiveSym) {
+                        void this.loadTradesPage(this.tradesPage);
+                        void this.loadTradeChart();
+                    }
+                }
+            }, 350);
+        };
+        feed.onerror = () => {
+            // EventSource 原生自动重连，无需手动轮询风暴
+        };
     }
 
     isActiveTab(tabId) {
@@ -760,6 +810,7 @@ class TradingMonitor {
     handleVisibilityChange() {
         this._isPageVisible = document.visibilityState !== 'hidden';
         this.syncChartFeed();
+        this.syncExchangeStream();
         if (!this._isPageVisible) {
             this.clearPaperStatusRefresh();
             return;
@@ -2889,6 +2940,10 @@ class TradingMonitor {
                     : '';
                 const jumpChartBtn = `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-kline="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="定位该币种 K 线">K线</button>`;
                 const jumpAiBtn = this.isLoggedIn ? `<button type="button" class="cyber-btn btn-muted portfolio-link-btn" data-jump-ai="${this.escapeHtml(rawSymbol)}" data-i18n data-i18n-attrs title="查看该币种 AI 决策">决策</button>` : '';
+                const isExternalObs = Boolean(pos.isExternalObserveOnly || pos.source === 'exchange_manual');
+                const extObsBadge = isExternalObs
+                    ? `<span class="position-profile-mini" style="background:rgba(245,158,11,0.18);color:#fde19e;border:1px solid rgba(245,158,11,0.45);" data-i18n data-i18n-attrs title="交易所外部手动开仓，后台仅观测不自动干预">仅观测</span>`
+                    : '';
                 return `
                     <tr data-pos-symbol="${this.escapeHtml(rawSymbol)}" data-pos-key="${this.escapeHtml(positionKey)}">
                         <td class="text-cyan portfolio-symbol-cell" data-i18n-attrs data-label="合约" data-priority="primary">
@@ -2896,6 +2951,7 @@ class TradingMonitor {
                                 <span class="portfolio-symbol-line">
                                     <span class="portfolio-symbol-name">${symbol}</span>
                                     <span class="position-profile-mini ${this.escapeHtml(profileBadge.className)}" aria-label="${this.escapeHtml(profileTitle)}">${this.escapeHtml(profileBadge.text)}</span>
+                                    ${extObsBadge}
                                 </span>
                                 ${uidText ? `<span class="position-uid-mini">${this.escapeHtml(uidText)}</span>` : ''}
                             </span>
@@ -4104,6 +4160,7 @@ class TradingMonitor {
         } catch {}
         this.isLoggedIn = false;
         this.stopChartFeed();
+        this.stopExchangeStream();
         this._onAuthSuccess = null;
         this._loginFailCount = 0;
         this.isConfigEditable = false;

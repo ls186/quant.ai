@@ -1495,6 +1495,10 @@
 			us_equity_resting_gtx: "美股被动限价",
 			dashboard_manual_add: "手动加仓",
 			dashboard_manual_limit_add: "手动限价加仓",
+			exchange_manual: "交易所手动（仅观测）",
+			exchange_external_order: "交易所外部挂单",
+			exchange_external_add: "交易所外部加仓",
+			exchange_external_partial_close: "交易所部分平仓",
 			dashboard_manual_cancel: "手动撤单",
 			dashboard_manual_reprice: "手动改价",
 			manual_close: "手动平仓",
@@ -1680,6 +1684,18 @@
 
 	async function cancelRestingOrder(id, symbol) {
 		if (!id) return;
+		const matchedOrder = (state.status?.restingOrders || []).find((o) => String(o.id) === String(id));
+		if (matchedOrder && matchedOrder.source === "exchange_external_order" && window.PositionOpsDrawer?.cancelOrder) {
+			await window.PositionOpsDrawer.cancelOrder({
+				id: matchedOrder.exchangeOrderId || matchedOrder.id,
+				symbol: matchedOrder.symbol || symbol,
+				contract: matchedOrder.contract,
+				price: matchedOrder.limitPrice,
+				source: "exchange",
+			});
+			await load({ force: true });
+			return;
+		}
 		const ok = await window.QuantUI?.Modal?.confirm?.({
 			message: t("确认撤销 {symbol} 美股被动限价挂单？", { symbol: symbol || id }),
 			detail: t("撤单前将自动核验交易所终态，若已成交则立即建仓并挂载原生止损。"),

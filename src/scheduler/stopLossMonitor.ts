@@ -69,6 +69,7 @@ import { captureRiskDecisionObservation, type RiskDecisionObservation } from "..
 import { closePositionTool } from "../tools/trading/tradeExecution";
 import { composeLogicalMonitorPositions } from "../utils/logicalPositionMonitorUtils";
 import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
+import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import {
   applyPositionProfileToParams,
   getPositionExtremeStopLossPercent,
@@ -368,7 +369,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     const dbResult = await dbClient.execute(`
       SELECT id, position_uid, exchange, entry_order_id, symbol, side, quantity, entry_price, current_price, leverage,
              opened_at, peak_pnl_percent, stop_loss, profit_target,
-             breakeven_reanchor_flag, risk_profile, time_horizon, intent_note, opened_strategy, partial_close_percentage
+             breakeven_reanchor_flag, risk_profile, time_horizon, intent_note, opened_strategy, partial_close_percentage, source
       FROM positions
       WHERE ABS(CAST(quantity AS REAL)) > 0
     `);
@@ -380,6 +381,9 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
 
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
+      if (isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+        continue;
+      }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
       const key = logicalPosition.historyKey;
       const actionKey = logicalPosition.key;
@@ -452,7 +456,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         const rawNote = logicalPosition.localRow?.intent_note;
         const parsedNote = rawNote ? (typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote) : null;
         const mp = parsedNote?.manualProtection;
-        if (mp && mp.source === "dashboard_manual") {
+        if (mp && (mp.source === "dashboard_manual" || mp.source === "exchange_manual")) {
           if (Number(mp.stopLoss) > 0) hasManualStop = true;
           if (Number(mp.takeProfit) > 0) hasManualTakeProfit = true;
         }
