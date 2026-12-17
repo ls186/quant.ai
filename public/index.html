@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261217-keltner-b6">
+<html lang="zh-CN" data-asset-version="20261217-overview-a1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -22,7 +22,7 @@
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261214-mobile1">
+    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261217-overview-a1">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261214-dialog1">
@@ -171,186 +171,253 @@
 
                 <!-- TAB: DASHBOARD -->
                 <div id="tab-dashboard" class="main-tab-pane active">
+                    <!-- L1: Command Topbar & 5-KPI Strip -->
                     <section class="hud-panel overview-summary" aria-labelledby="overview-title">
-                    <div class="panel-header overview-heading">
-                    <h1 id="overview-title" class="panel-title" data-i18n>交易总览</h1>
-                    <div class="dashboard-badge-row">
+                        <div class="overview-topbar">
+                            <div class="overview-topbar-left">
+                                <h1 id="overview-title" class="panel-title" data-i18n>交易总览</h1>
+                                <div class="overview-safety-pill" id="overview-safety-pill" data-tone="warn" role="status">
+                                    <span class="overview-safety-dot" aria-hidden="true"></span>
+                                    <span class="overview-safety-label" data-i18n>开仓状态</span>
+                                    <strong class="ops-value is-warn" id="ops-safety-mode" data-i18n data-i18n-title>待确认</strong>
+                                </div>
+                            </div>
+                            <div class="overview-topbar-right">
+                                <div class="dashboard-badge-row">
                                     <span class="tag mode-loop" id="wallet-mode-badge" data-i18n>运行模式待确认</span>
                                     <span class="tag strategy-badge" id="strategy-badge" data-i18n>策略待确认</span>
                                 </div>
-                    </div>
-                    <div class="overview-risk-summary">
-                        <div class="overview-risk-copy">
-                            <div class="overview-risk-main" role="status">
-                                <span data-i18n>开仓状态</span>
-                                <strong class="ops-value is-warn" id="ops-safety-mode" data-i18n data-i18n-title>待确认</strong>
+                                <button type="button" class="cyber-btn overview-diag-btn" id="overview-risk-link" data-i18n>查看运行诊断</button>
                             </div>
+                        </div>
+
+                        <div class="overview-risk-summary" id="overview-risk-banner" data-tone="warn">
                             <p id="overview-risk-reason" data-i18n>正在读取安全模式与熔断状态…</p>
                             <span id="overview-risk-time" class="overview-caption"></span>
                         </div>
-                        <button type="button" class="cyber-btn" id="overview-risk-link" data-i18n>查看运行诊断</button>
-                    </div>
-                    <p id="dashboard-account-status" class="workspace-read-status" role="status"></p>
-                    <div class="overview-metrics" aria-label="账户关键指标" data-i18n-attrs>
-                    <div class="overview-metric" id="account-wallet-metric" hidden><span class="overview-label" data-i18n>USDT 钱包余额</span>
-                    <strong id="account-wallet-usdt">--</strong><span class="overview-caption">USDT</span>
-                    </div>
-                    <div class="overview-metric"><span class="overview-label" id="account-equity-label" data-i18n>账户权益</span>
-                    <div class="account-big-val text-cyan" id="account-value">--</div><span class="overview-caption" id="account-equity-unit">--</span>
-                    </div>
-                    <div class="overview-metric"><span class="overview-label" data-i18n>24H 权益变化</span><strong id="asset-change-24h">--</strong><span class="overview-caption" id="asset-change-24h-caption" data-i18n>滚动权益差 · 非平仓盈亏</span>
-                    </div>
-                    <div class="overview-metric"><span class="overview-label" data-i18n>持仓浮盈亏</span><span class="stat-val" id="unrealised-pnl">--</span><span class="overview-caption" data-i18n>当前未平仓</span>
-                    </div>
-                    <div class="overview-metric"><span class="overview-label" data-i18n>当前回撤</span><strong id="asset-drawdown">--</strong><span class="overview-caption" id="asset-drawdown-caption" data-i18n>相对历史峰值</span>
-                    </div>
-                    </div>
-                    </section>
-                    <div class="dashboard-grid overview-grid">
-                    <section class="hud-panel positions-summary-section">
-                            <div class="panel-header dashboard-panel-header">
-                                <div class="panel-title" data-i18n>当前仓位</div>
-                                <button class="cyber-btn" id="dashboard-open-portfolio" data-i18n>查看全部</button>
-                            </div>
-                            <div class="positions-summary-grid">
-                                <div class="metric-tile"><span class="stat-label" data-i18n>持仓数</span><span class="stat-val" id="dash-position-count">--</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>保证金</span><span class="stat-val" id="dash-position-margin">--</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>浮盈亏</span><span class="stat-val" id="dash-position-pnl">--</span>
-                    </div>
-                            </div>
-                            <div class="dashboard-position-list custom-scroll" id="dash-position-list">
-                                <div class="dashboard-empty" data-i18n>正在读取持仓…</div>
-                            </div>
-                            <div class="dash-equity-summary" id="dash-equity-summary" hidden>
-                                <div class="dash-equity-head">
-                                    <div class="dash-equity-title-group">
-                                        <span class="dash-equity-title" data-i18n>美股永续</span>
-                                        <span class="equity-mode-pill dash-equity-pill" id="dash-equity-mode-pill" data-mode="dry_run">--</span>
-                                        <span class="equity-session-badge dash-equity-session" id="dash-equity-session-badge" data-session="closed">--</span>
-                                    </div>
-                                    <button type="button" class="cyber-btn tokenized-mini-btn" id="dash-open-us-equity" data-i18n>美股工作台</button>
-                                </div>
-                                <div class="dash-equity-metrics">
-                                    <div class="dash-equity-metric">
-                                        <span class="stat-label" data-i18n>持仓 / 挂单</span>
-                                        <strong id="dash-equity-counts">0 / 0</strong>
-                                    </div>
-                                    <div class="dash-equity-metric">
-                                        <span class="stat-label" data-i18n>预算占用</span>
-                                        <strong id="dash-equity-budget">--</strong>
-                                    </div>
-                                    <div class="dash-equity-metric">
-                                        <span class="stat-label" translate="no">SPY / QQQ</span>
-                                        <strong id="dash-equity-bench" translate="no">--</strong>
-                                    </div>
-                                </div>
-                                <div class="dash-equity-items" id="dash-equity-items"></div>
-                                <div class="dash-equity-latest" id="dash-equity-latest"></div>
-                            </div>
-                            </section>
-                    <section class="hud-panel asset-performance-section">
-                            <div class="panel-header dashboard-panel-header">
-                                <div class="panel-title" data-i18n>资产走势</div>
+                        <p id="dashboard-account-status" class="workspace-read-status" role="status"></p>
 
+                        <div class="overview-metrics" aria-label="账户关键指标" data-i18n-attrs>
+                            <div class="overview-metric">
+                                <span class="overview-label" id="account-equity-label" data-i18n>账户权益</span>
+                                <div class="overview-kpi-main">
+                                    <div class="account-big-val text-cyan" id="account-value">--</div>
+                                    <span class="overview-unit" id="account-equity-unit">--</span>
+                                </div>
+                                <span class="overview-caption overview-wallet-sub" id="account-wallet-metric" hidden><span data-i18n>USDT 钱包余额</span> <strong id="account-wallet-usdt" translate="no">--</strong> USDT</span>
+                            </div>
+
+                            <div class="overview-metric">
+                                <span class="overview-label" data-i18n>24H 权益变化</span>
+                                <strong id="asset-change-24h">--</strong>
+                                <span class="overview-caption" id="asset-change-24h-caption" data-i18n>滚动权益差 · 非平仓盈亏</span>
+                            </div>
+
+                            <div class="overview-metric">
+                                <span class="overview-label" data-i18n>持仓浮盈亏</span>
+                                <span class="stat-val" id="unrealised-pnl">--</span>
+                                <span class="overview-caption" id="overview-pnl-caption" data-i18n>当前未平仓</span>
+                            </div>
+
+                            <div class="overview-metric">
+                                <div class="overview-label-row">
+                                    <span class="overview-label" data-i18n>可用余额</span>
+                                    <span class="overview-caption overview-margin-pct" id="asset-margin-usage">--</span>
+                                </div>
+                                <strong class="overview-avail-val" id="available-balance">0.00</strong>
+                                <div class="asset-composition-bar overview-mini-bar" id="asset-composition-bar">
+                                    <span class="asset-cash-fill" id="asset-cash-fill"></span>
+                                    <span class="asset-margin-fill" id="asset-margin-fill"></span>
+                                </div>
+                                <div class="overview-alloc-foot">
+                                    <span class="overview-caption"><span data-i18n>保证金</span> <strong id="asset-margin-used" translate="no">$0.00</strong> (<span id="asset-margin-ratio">--</span>)</span>
+                                    <span class="overview-caption"><span data-i18n>可用</span> <strong id="asset-cash-ratio">--</strong></span>
+                                </div>
+                            </div>
+
+                            <div class="overview-metric">
+                                <span class="overview-label" data-i18n>当前回撤</span>
+                                <strong id="asset-drawdown">--</strong>
+                                <span class="overview-caption" id="asset-drawdown-caption" data-i18n>相对历史峰值</span>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- L2: Equal-Height Core Deck (Equity Curve + Unified Positions/Orders Hub) -->
+                    <div class="overview-core-grid">
+                        <section class="hud-panel asset-performance-section">
+                            <div class="asset-header-bar">
+                                <div class="asset-header-left">
+                                    <div class="panel-title" data-i18n>资产走势</div>
+                                    <div class="asset-chart-legend" aria-label="资产曲线图例" data-i18n-attrs>
+                                        <span class="chart-kicker asset-chart-key" id="equity-chart-label" data-i18n>账户权益</span>
+                                        <span class="chart-kicker asset-chart-key asset-chart-key-wallet" id="wallet-chart-label" hidden data-i18n>钱包余额（USDT）</span>
+                                    </div>
+                                </div>
+                                <div class="segmented-control" aria-label="资产曲线时间范围" data-i18n-attrs>
+                                    <button class="equity-range-btn active" type="button" data-range="24h">24H</button>
+                                    <button class="equity-range-btn" type="button" data-range="7d">7D</button>
+                                    <button class="equity-range-btn" type="button" data-range="30d">30D</button>
+                                    <button class="equity-range-btn" type="button" data-range="all">ALL</button>
+                                </div>
                             </div>
 
                             <div class="asset-performance-layout">
                                 <div class="asset-chart-pane chart-section">
-                                    <div class="asset-chart-toolbar">
-                                        <div class="asset-chart-legend" aria-label="资产曲线图例" data-i18n-attrs>
-                                            <span class="chart-kicker asset-chart-key" id="equity-chart-label" data-i18n>账户权益</span>
-                                            <span class="chart-kicker asset-chart-key asset-chart-key-wallet" id="wallet-chart-label" hidden data-i18n>钱包余额（USDT）</span>
-                                        </div>
-                                        <div class="segmented-control" aria-label="资产曲线时间范围" data-i18n-attrs>
-                                            <button class="equity-range-btn active" type="button" data-range="24h">24H</button>
-                                            <button class="equity-range-btn" type="button" data-range="7d">7D</button>
-                                            <button class="equity-range-btn" type="button" data-range="30d">30D</button>
-                                            <button class="equity-range-btn" type="button" data-range="all">ALL</button>
-                                        </div>
-                                    </div>
                                     <div class="chart-container">
-                                        <div id="equityChart">
-                    </div>
-                                        <div id="equity-chart-tooltip" class="equity-chart-tooltip" style="display:none;">
-                    </div>
+                                        <div id="equityChart"></div>
+                                        <div id="equity-chart-tooltip" class="equity-chart-tooltip" style="display:none;"></div>
                                     </div>
-                                    <div id="equity-chart-status" class="equity-chart-status" role="status">
-                    </div>
+                                    <div id="equity-chart-status" class="equity-chart-status" role="status"></div>
+                                </div>
+                            </div>
+
+                            <div class="overview-perf-strip">
+                                <div id="stats-grid" class="performance-metric-grid">
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>总盈亏</span>
+                                        <span class="stat-val" id="stat-totalPnl">-</span>
+                                        <span class="perf-sub-val"><span data-i18n>资产变化</span> <span id="value-change">--</span></span>
+                                    </div>
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>胜率</span>
+                                        <span class="stat-val text-cyan" id="stat-winRate">-</span>
+                                        <span class="perf-sub-val"><span id="stat-winTrades">-</span> / <span id="stat-lossTrades">-</span></span>
+                                    </div>
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>盈亏比</span>
+                                        <span class="stat-val" id="stat-profitFactor">-</span>
+                                    </div>
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>交易次数</span>
+                                        <span class="stat-val" id="stat-totalTrades">-</span>
+                                    </div>
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>7D 变化</span>
+                                        <strong class="stat-val" id="asset-change-7d">--</strong>
+                                    </div>
+                                    <div class="metric-tile">
+                                        <span class="stat-label" data-i18n>夏普率</span>
+                                        <span class="stat-val" id="stat-sharpeRatio">-</span>
+                                    </div>
+                                </div>
+                                <div class="strategy-inline-info overview-strategy-line" id="strategy-info-inline">LOADING...</div>
+                            </div>
+                        </section>
+
+                        <section class="hud-panel positions-summary-section">
+                            <div class="panel-header dashboard-panel-header">
+                                <div class="panel-title" data-i18n>持仓与挂单</div>
+                                <button class="cyber-btn" id="dashboard-open-portfolio" data-i18n>查看全部</button>
+                            </div>
+
+                            <div class="overview-pill-tabs" id="dash-pos-tabs" role="tablist" aria-label="持仓与挂单筛选" data-i18n-attrs>
+                                <button type="button" class="overview-pill-tab active" role="tab" aria-selected="true" data-pos-tab="all"><span data-i18n>全部</span><span class="overview-tab-count" id="dash-tab-count-all">0</span></button>
+                                <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-pos-tab="crypto"><span data-i18n>加密</span><span class="overview-tab-count" id="dash-tab-count-crypto">0</span></button>
+                                <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-pos-tab="equity"><span data-i18n>美股</span><span class="overview-tab-count" id="dash-tab-count-equity">0</span></button>
+                                <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-pos-tab="orders"><span data-i18n>挂单</span><span class="overview-tab-count" id="dash-tab-count-orders">0</span></button>
+                            </div>
+
+                            <div class="positions-summary-grid">
+                                <div class="metric-tile"><span class="stat-label" data-i18n>持仓数</span><span class="stat-val" id="dash-position-count">--</span></div>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>保证金</span><span class="stat-val" id="dash-position-margin">--</span></div>
+                                <div class="metric-tile"><span class="stat-label" data-i18n>浮盈亏</span><span class="stat-val" id="dash-position-pnl">--</span></div>
+                            </div>
+
+                            <div class="overview-positions-body custom-scroll">
+                                <div id="dash-sec-crypto">
+                                    <div class="dashboard-position-list" id="dash-position-list">
+                                        <div class="dashboard-empty" data-i18n>正在读取持仓…</div>
+                                    </div>
                                 </div>
 
+                                <div id="dash-sec-equity">
+                                    <div class="dash-equity-summary" id="dash-equity-summary" hidden>
+                                        <div class="dash-equity-head">
+                                            <div class="dash-equity-title-group">
+                                                <span class="dash-equity-title" data-i18n>美股永续</span>
+                                                <span class="equity-mode-pill dash-equity-pill" id="dash-equity-mode-pill" data-mode="dry_run">--</span>
+                                                <span class="equity-session-badge dash-equity-session" id="dash-equity-session-badge" data-session="closed">--</span>
+                                            </div>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="dash-open-us-equity" data-i18n>美股工作台</button>
+                                        </div>
+                                        <div class="dash-equity-metrics">
+                                            <div class="dash-equity-metric">
+                                                <span class="stat-label" data-i18n>持仓 / 挂单</span>
+                                                <strong id="dash-equity-counts">0 / 0</strong>
+                                            </div>
+                                            <div class="dash-equity-metric">
+                                                <span class="stat-label" data-i18n>预算占用</span>
+                                                <strong id="dash-equity-budget">--</strong>
+                                            </div>
+                                            <div class="dash-equity-metric">
+                                                <span class="stat-label" translate="no">SPY / QQQ</span>
+                                                <strong id="dash-equity-bench" translate="no">--</strong>
+                                            </div>
+                                        </div>
+                                        <div class="dash-equity-items" id="dash-equity-items"></div>
+                                        <div class="dash-equity-latest" id="dash-equity-latest"></div>
+                                    </div>
+                                    <div class="dashboard-empty" id="dash-equity-tab-empty" hidden data-i18n>暂无美股永续状态</div>
+                                </div>
+
+                                <div class="dash-resting-orders-block" id="dash-resting-orders-block" hidden>
+                                    <div class="dash-sec-header">
+                                        <span data-i18n>活动限价挂单（GTX）</span>
+                                    </div>
+                                    <div class="dash-resting-orders-list" id="dash-resting-orders-list">
+                                        <div class="dashboard-empty dash-resting-empty" data-i18n>当前无活动限价挂单</div>
+                                    </div>
+                                </div>
                             </div>
-
-                            <details class="overview-details">
-                    <summary data-i18n>资金分布与策略表现</summary>
-                    <div class="overview-account-details">
-                    <aside class="asset-summary-pane">
-
-                                    <div class="stat-row">
-                                        <span class="stat-label" data-i18n>可用余额</span>
-                                        <span class="stat-val" id="available-balance">0.00</span>
-                                    </div>
-
-                                    <div class="stat-row">
-                                        <span class="stat-label" data-i18n>资产变化</span>
-                                        <span class="stat-val" id="value-change">--</span>
-                                    </div>
-
-                                    <div class="asset-composition">
-                                        <div class="asset-subhead">
-                                            <span data-i18n>资金分布</span>
-                                            <strong id="asset-margin-usage">--</strong>
-                                        </div>
-                                        <div class="asset-composition-bar" id="asset-composition-bar">
-                                            <span class="asset-cash-fill" id="asset-cash-fill"></span>
-                                            <span class="asset-margin-fill" id="asset-margin-fill"></span>
-                                        </div>
-                                        <div class="asset-composition-legend">
-                                            <span><span data-i18n>可用</span> <strong id="asset-cash-ratio">--</strong></span>
-                                            <span><span data-i18n>占用</span> <strong id="asset-margin-ratio">--</strong></span>
-                                        </div>
-                                    </div>
-
-                                    <div class="asset-mini-grid">
-                                        <div class="asset-mini-item">
-                                            <span class="stat-label" data-i18n>保证金</span>
-                                            <strong id="asset-margin-used">$0.00</strong>
-                                        </div>
-
-                                        <div class="asset-mini-item">
-                                            <span class="stat-label">7D</span>
-                                            <strong id="asset-change-7d">--</strong>
-                                        </div>
-
-                                    </div>
-
-                                    <div class="strategy-inline-info" id="strategy-info-inline">LOADING...</div>
-                                </aside>
-                    <div id="stats-grid" class="performance-metric-grid">
-                                <div class="metric-tile"><span class="stat-label" data-i18n>胜率</span><span class="stat-val text-cyan" id="stat-winRate">-</span>
+                        </section>
                     </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>盈亏比</span><span class="stat-val" id="stat-profitFactor">-</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>总盈亏</span><span class="stat-val" id="stat-totalPnl">-</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>交易次数</span><span class="stat-val" id="stat-totalTrades">-</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>盈利次数</span><span class="stat-val" id="stat-winTrades">-</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>亏损次数</span><span class="stat-val" id="stat-lossTrades">-</span>
-                    </div>
-                                <div class="metric-tile"><span class="stat-label" data-i18n>夏普率</span><span class="stat-val" id="stat-sharpeRatio">-</span>
-                    </div>
-                            </div>
-                    </div>
-                    </details>
-                    </section>
-                    <section class="hud-panel risk-security-section ops-safety-section">
+
+                    <!-- L3: Engine Matrix & Risk Guardrails + Dual-Channel Latest Decisions -->
+                    <div class="overview-ops-grid">
+                        <section class="hud-panel risk-security-section ops-safety-section">
                             <div class="panel-header dashboard-panel-header">
-                                <div class="panel-title">风险与运行状态</div>
+                                <div class="panel-title" data-i18n>引擎运行态与风险护栏</div>
                                 <div class="dashboard-badge-row">
                                     <span class="tag" id="cb-status-badge">熔断待确认</span>
+                                </div>
+                            </div>
+
+                            <div class="overview-engines-grid">
+                                <div class="overview-engine-card" data-jump-tab="tab-quant" role="button" tabindex="0">
+                                    <div class="overview-engine-head">
+                                        <span class="overview-engine-name" data-i18n>4H 双引擎</span>
+                                        <span class="overview-engine-badge" id="ov-eng-4h-state" data-i18n>待同步</span>
+                                    </div>
+                                    <div class="overview-engine-meta" id="ov-eng-4h-meta">--</div>
+                                </div>
+
+                                <div class="overview-engine-card" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
+                                    <div class="overview-engine-head">
+                                        <span class="overview-engine-name" data-i18n>美股永续</span>
+                                        <span class="overview-engine-badge" id="ov-eng-eq-state" data-i18n>待同步</span>
+                                    </div>
+                                    <div class="overview-engine-meta" id="ov-eng-eq-meta">--</div>
+                                </div>
+
+                                <div class="overview-engine-card" data-jump-tab="tab-quant" role="button" tabindex="0">
+                                    <div class="overview-engine-head">
+                                        <span class="overview-engine-name" data-i18n>15m 量化</span>
+                                        <span class="overview-engine-badge" id="ov-eng-15m-state" data-i18n>待同步</span>
+                                    </div>
+                                    <div class="overview-engine-meta" id="ov-eng-15m-meta">--</div>
+                                </div>
+
+                                <div class="overview-engine-card">
+                                    <div class="overview-engine-head">
+                                        <span class="overview-engine-name" data-i18n>底层链路</span>
+                                    </div>
+                                    <div class="system-health-mini">
+                                        <div class="ops-status-item"><span class="ops-label">交易循环</span><span class="ops-value" id="ops-loop-status">--</span></div>
+                                        <div class="ops-status-item"><span class="ops-label">扫描器</span><span class="ops-value" id="ops-scanner-status">--</span></div>
+                                        <div class="ops-status-item"><span class="ops-label">数据质量</span><span class="ops-value" id="ops-data-quality">--</span></div>
+                                        <div class="ops-status-item"><span class="ops-label">REST</span><span class="ops-value" id="ops-rest-status">--</span></div>
+                                    </div>
                                 </div>
                             </div>
 
@@ -364,80 +431,57 @@
                                     <span class="ops-value" id="cb-consecutive-losses">--</span>
                                 </div>
                                 <div class="ops-status-item risk-core-item">
-                                    <span class="ops-label">累计胜率</span>
-                                    <span class="ops-value" id="cb-win-rate">--</span>
-                                </div>
-                                <div class="ops-status-item risk-core-item risk-core-wide">
                                     <span class="ops-label">亏损锁定</span>
                                     <span class="ops-value" id="ops-loss-lock-status">--</span>
                                 </div>
                             </div>
 
                             <div class="asset-risk-boundary">
-                                        <div class="asset-subhead">
-                                            <span>风险边界</span>
-                                            <strong id="asset-risk-distance">--</strong>
-                                        </div>
-                                        <div class="asset-risk-meter" id="asset-risk-meter">
-                                            <span class="asset-risk-zone stop"></span>
-                                            <span class="asset-risk-zone safe"></span>
-                                            <span class="asset-risk-marker"></span>
-                                        </div>
-                                        <div class="asset-risk-labels">
-                                            <span id="asset-risk-stop">止损 --</span>
-                                            <span id="asset-risk-current">当前 --</span>
-                                            <span id="asset-risk-take">止盈 --</span>
-                                        </div>
-                                    </div>
-                    <div class="overview-quick-action"><button class="cyber-btn ops-btn-warning" id="ops-mode-pause">设为暂停开新仓</button>
-                    </div>
-                    <div class="ops-status-grid system-health-grid">
-                                <div class="ops-status-item">
-                                    <span class="ops-label">交易循环</span>
-                                    <span class="ops-value" id="ops-loop-status">--</span>
+                                <div class="asset-subhead">
+                                    <span>风险边界</span>
+                                    <strong id="asset-risk-distance">--</strong>
                                 </div>
-                                <div class="ops-status-item">
-                                    <span class="ops-label">扫描器</span>
-                                    <span class="ops-value" id="ops-scanner-status">--</span>
+                                <div class="asset-risk-meter" id="asset-risk-meter">
+                                    <span class="asset-risk-zone stop"></span>
+                                    <span class="asset-risk-zone safe"></span>
+                                    <span class="asset-risk-marker"></span>
                                 </div>
-                                <div class="ops-status-item">
-                                    <span class="ops-label">数据质量</span>
-                                    <span class="ops-value" id="ops-data-quality">--</span>
+                                <div class="asset-risk-labels">
+                                    <span id="asset-risk-stop">止损 --</span>
+                                    <span id="asset-risk-current">当前 --</span>
+                                    <span id="asset-risk-take">止盈 --</span>
                                 </div>
-                                <div class="ops-status-item">
-                                    <span class="ops-label">REST</span>
-                                    <span class="ops-value" id="ops-rest-status">--</span>
-                                </div>
+                            </div>
+
+                            <div class="overview-quick-action">
+                                <button class="cyber-btn ops-btn-warning" id="ops-mode-pause">设为暂停开新仓</button>
                             </div>
 
                             <details class="overview-details">
-                    <summary>系统诊断与连接详情</summary>
-                    <div class="ops-section">
-                                <div class="ops-section-title">账户、缓存与 Agent 闸门</div>
-                                <div class="ops-metric-row"><span>密钥状态</span><strong id="ops-api-key-status">--</strong>
-                    </div>
-                                <div class="ops-metric-row"><span>行情缓存</span><strong id="ops-cache-status">--</strong>
-                    </div>
-                                <div class="ops-metric-row"><span>衍生品缓存</span><strong id="ops-derivative-cache-status">--</strong>
-                    </div>
-                                <div class="ops-gate-row">
-                                    <span>写入口</span>
-                                    <strong class="ops-gate-val" id="ops-agent-paper-gate">--</strong>
+                                <summary>系统诊断与连接详情</summary>
+                                <div class="ops-section">
+                                    <div class="ops-section-title">账户、缓存与 Agent 闸门</div>
+                                    <div class="ops-metric-row"><span>累计胜率</span><strong id="cb-win-rate">--</strong></div>
+                                    <div class="ops-metric-row"><span>密钥状态</span><strong id="ops-api-key-status">--</strong></div>
+                                    <div class="ops-metric-row"><span>行情缓存</span><strong id="ops-cache-status">--</strong></div>
+                                    <div class="ops-metric-row"><span>衍生品缓存</span><strong id="ops-derivative-cache-status">--</strong></div>
+                                    <div class="ops-gate-row">
+                                        <span>写入口</span>
+                                        <strong class="ops-gate-val" id="ops-agent-paper-gate">--</strong>
+                                    </div>
+                                    <div class="ops-gate-row">
+                                        <span>Live</span>
+                                        <strong class="ops-gate-val" id="ops-agent-live-gate">--</strong>
+                                    </div>
                                 </div>
-                                <div class="ops-gate-row">
-                                    <span>Live</span>
-                                    <strong class="ops-gate-val" id="ops-agent-live-gate">--</strong>
-                                </div>
-                            </div>
-
                             </details>
-                    <details class="ops-emergency-details">
-                                <summary>应急操作</summary>
+
+                            <details class="ops-emergency-details" id="ops-emergency-details">
+                                <summary data-i18n>应急操作与熔断恢复</summary>
                                 <div class="ops-section ops-actions-section">
                                     <div class="ops-section-title">应急切换</div>
                                     <div class="ops-action-grid">
                                         <button class="cyber-btn" id="ops-mode-normal">恢复正常</button>
-
                                         <button class="cyber-btn btn-danger" id="ops-mode-close-only">只允许平仓</button>
                                     </div>
                                 </div>
@@ -497,15 +541,27 @@
                                 </div>
                                 <p id="account-halt-recover-result" class="halt-recovery-result" role="status" aria-live="polite" aria-atomic="true"></p>
                             </details>
-                            </section>
-                    <section class="hud-panel decision-section">
-                                <div class="panel-header">
-                                    <div class="panel-title">最新决策</div>
-                                    <div class="text-dim" id="decision-meta-simple">#0</div>
+                        </section>
+
+                        <section class="hud-panel decision-section">
+                            <div class="decision-header-bar">
+                                <div class="decision-header-left">
+                                    <div class="panel-title" data-i18n>最新决策动态</div>
+                                    <div class="overview-pill-tabs dash-dec-tabs" id="dash-dec-tabs" role="tablist" aria-label="决策渠道切换" data-i18n-attrs>
+                                        <button type="button" class="overview-pill-tab active" role="tab" aria-selected="true" data-dec-tab="crypto"><span data-i18n>加密 AI</span></button>
+                                        <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-dec-tab="equity"><span data-i18n>美股永续</span><span class="dash-dec-dot" id="dash-dec-eq-badge" hidden></span></button>
+                                    </div>
                                 </div>
+                                <div class="text-dim" id="decision-meta-simple">#0</div>
+                            </div>
+
+                            <div id="dash-dec-pane-crypto">
                                 <div class="log-content custom-scroll" id="decision-content">
                                     <p>初始化加载...</p>
                                 </div>
+                            </div>
+
+                            <div id="dash-dec-pane-equity" hidden>
                                 <div class="dash-equity-decision-box" id="dash-equity-decision-panel" hidden>
                                     <div class="dash-equity-decision-head">
                                         <div class="dash-equity-title-group">
@@ -527,7 +583,13 @@
                                         <button type="button" class="cyber-btn dash-equity-dec-btn" id="dash-open-us-equity-decision" data-i18n>查看美股决策详情</button>
                                     </div>
                                 </div>
-                            </section>
+                                <div class="dashboard-empty" id="dash-dec-eq-empty" data-i18n>美股永续暂无决策记录</div>
+                            </div>
+
+                            <div class="decision-section-footer">
+                                <button type="button" class="cyber-btn" id="dash-open-ai-logs" data-i18n>查看完整 AI 决策日志</button>
+                            </div>
+                        </section>
                     </div>
                 </div>
 
@@ -4836,8 +4898,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261217-orb-gtx1"></script>
-    <script src="/locales/modules-en-US.js?v=20261217-keltner-b6"></script>
+    <script src="/locales/en-US.js?v=20261217-overview-a1"></script>
+    <script src="/locales/modules-en-US.js?v=20261217-overview-a1"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5275,5 +5337,6 @@
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>
+    <script src="/js/dashboard-overview.js?v=20261217-overview-a1"></script>
 </body>
 </html>

@@ -6073,5 +6073,9 @@ window.QuantModuleEnglish = Object.freeze({
     "4H Keltner 48h 累计涨跌幅上限（%）": "4H Keltner 48h Move Cap (%)",
     "突破 K 线收盘超出通道上/下轨的最大 ATR 倍数（默认 0.6，过滤暴力插针过延追单）。": "Max ATR multiple beyond the Keltner upper/lower band at breakout close (default 0.6 to filter overextended wick chases).",
     "突破 4H 收盘相对 48 小时（12 根 4H 棒）前的同向累计涨跌幅超过该阈值时拦截（默认 10%），防止连续急跌/急涨末段在地板/天花板追单（3 年样本外 8 币 Calmar +135%）。": "Blocks breakout entries when the 48h (12 closed 4H bars) cumulative move in the signal direction already exceeds this threshold (default 10%), preventing late-stage floor/ceiling chasing (3Y OOS 8-coin Calmar +135%).",
-    "4H Keltner 突破前 48h 同向累计涨跌幅 @% > @%（防末段追单拦截）": "4H Keltner pre-breakout 48h directional move @% > @% (late-chase blocked)"
+    "4H Keltner 突破前 48h 同向累计涨跌幅 @% > @%（防末段追单拦截）": "4H Keltner pre-breakout 48h directional move @% > @% (late-chase blocked)",
+    "持仓与挂单": "Positions & orders",
+    "引擎运行态与风险护栏": "Engines & risk guardrails",
+    "最新决策动态": "Latest decisions",
+    "应急操作与熔断恢复": "Emergency controls & halt recovery"
 });

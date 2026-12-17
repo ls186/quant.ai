@@ -1,0 +1,417 @@
+(() => {
+    const dashboard = document.getElementById('tab-dashboard');
+    if (!dashboard) return;
+
+    const $ = (id) => document.getElementById(id);
+    const t = (key, params) => (window.QuantI18n?.t ? window.QuantI18n.t(key, params) : key);
+    const esc = (v) => String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const state = {
+        posTab: 'all',
+        decTab: 'crypto',
+        midterm4h: null,
+        quant15m: null,
+        cryptoPosCount: 0,
+        equityPosCount: 0,
+        equityRestingCount: 0,
+        midtermRestingOrders: [],
+        pollingTimer: null,
+        inFlight: false,
+    };
+
+    function getAuthHeaders() {
+        const token = sessionStorage.getItem('auth_token');
+        return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
+    function openMainTab(tabId) {
+        const btn = document.querySelector(`.main-tab-btn[data-tab="${tabId}"]`);
+        if (btn) {
+            btn.click();
+            window.scrollTo(0, 0);
+        }
+    }
+
+    function fmtPrice(val) {
+        const n = Number(val);
+        if (!Number.isFinite(n) || n <= 0) return '--';
+        if (n >= 1000) return n.toFixed(2);
+        if (n >= 10) return n.toFixed(3);
+        if (n >= 1) return n.toFixed(4);
+        return n.toFixed(5);
+    }
+
+    function fmtRemainMinutes(expiresAt) {
+        if (!expiresAt) return '';
+        const ms = (typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt)) - Date.now();
+        if (!Number.isFinite(ms) || ms <= 0) return '';
+        const mins = Math.max(1, Math.round(ms / 60000));
+        if (mins >= 120) return `${(mins / 60).toFixed(1)}h`;
+        return `${mins}m`;
+    }
+
+    // 1. L1 Safety Banner Tone Sync
+    function syncSafetyBannerTone() {
+        const modeEl = $('ops-safety-mode');
+        const banner = $('overview-risk-banner');
+        const pill = $('overview-safety-pill');
+        if (!modeEl) return;
+        let tone = 'warn';
+        if (modeEl.classList.contains('is-danger')) tone = 'danger';
+        else if (modeEl.classList.contains('is-ok')) tone = 'ok';
+        else if (modeEl.classList.contains('is-warn')) tone = 'warn';
+        if (banner) banner.dataset.tone = tone;
+        if (pill) pill.dataset.tone = tone;
+    }
+
+    // 2. L2 Positions & Resting Orders 4-Tab Controller
+    function parseEquityCounts() {
+        const raw = ($('dash-equity-counts')?.textContent || '').trim();
+        const m = raw.match(/(\d+)\s*\/\s*(\d+)/);
+        state.equityPosCount = m ? Number(m[1]) : 0;
+        state.equityRestingCount = m ? Number(m[2]) : 0;
+    }
+
+    function parseCryptoPosCount() {
+        const raw = Number(($('dash-position-count')?.textContent || '').trim());
+        state.cryptoPosCount = Number.isFinite(raw) && raw >= 0 ? raw : 0;
+    }
+
+    function updatePositionTabCounts() {
+        parseCryptoPosCount();
+        parseEquityCounts();
+        const totalOrders = state.midtermRestingOrders.length + state.equityRestingCount;
+        const totalAll = state.cryptoPosCount + state.equityPosCount;
+        const setBadge = (id, val) => {
+            const el = $(id);
+            if (el) el.textContent = String(val);
+        };
+        setBadge('dash-tab-count-all', totalAll);
+        setBadge('dash-tab-count-crypto', state.cryptoPosCount);
+        setBadge('dash-tab-count-equity', state.equityPosCount);
+        setBadge('dash-tab-count-orders', totalOrders);
+
+        const pnlCap = $('overview-pnl-caption');
+        if (pnlCap && totalAll > 0) {
+            window.QuantI18n?.bind?.(pnlCap, '{count} 笔当前未平仓', { count: totalAll });
+        } else if (pnlCap) {
+            window.QuantI18n?.bind?.(pnlCap, '当前未平仓');
+        }
+    }
+
+    function applyPositionTabView() {
+        const active = state.posTab;
+        document.querySelectorAll('#dash-pos-tabs [data-pos-tab]').forEach((btn) => {
+            const isAct = btn.getAttribute('data-pos-tab') === active;
+            btn.classList.toggle('active', isAct);
+            btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        });
+
+        const cryptoSec = $('dash-sec-crypto');
+        const equitySec = $('dash-sec-equity');
+        const ordersSec = $('dash-resting-orders-block');
+        const equityBox = $('dash-equity-summary');
+        const equityEmpty = $('dash-equity-tab-empty');
+
+        if (cryptoSec) cryptoSec.hidden = active !== 'all' && active !== 'crypto';
+        if (equitySec) {
+            const showEq = active === 'all' || active === 'equity';
+            equitySec.hidden = !showEq;
+            if (equityEmpty && equityBox) {
+                equityEmpty.hidden = !(active === 'equity' && equityBox.hidden);
+            }
+        }
+        if (ordersSec) {
+            const hasOrders = state.midtermRestingOrders.length > 0 || state.equityRestingCount > 0;
+            ordersSec.hidden = active === 'orders' ? false : active === 'all' ? !hasOrders : true;
+        }
+    }
+
+    function renderRestingOrders() {
+        const list = $('dash-resting-orders-list');
+        if (!list) return;
+        const rows = [];
+
+        for (const o of state.midtermRestingOrders) {
+            const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '');
+            const side = String(o.side || '').toLowerCase();
+            const sideTag = side === 'long' ? 'LONG' : 'SHORT';
+            const sideCls = side === 'long' ? 'long' : 'short';
+            const rem = fmtRemainMinutes(o.expiresAt);
+            const lev = Number(o.leverage || 1);
+            rows.push(`
+                <div class="dash-resting-row" data-jump-tab="tab-quant" role="button" tabindex="0">
+                    <div class="dash-resting-main">
+                        <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
+                        <span class="tag ${sideCls}">${esc(sideTag)}</span>
+                        <span class="dash-resting-src" data-i18n>4H-GTX</span>
+                        <span class="dash-resting-meta" translate="no">${esc(lev)}x · @$${esc(fmtPrice(o.limitPrice))}</span>
+                    </div>
+                    <div class="dash-resting-right" translate="no">
+                        ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
+                        ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
+                    </div>
+                </div>
+            `);
+        }
+
+        // Mirror US equity GTX rows if present in #dash-equity-items
+        const eqItems = $('dash-equity-items');
+        if (eqItems && state.posTab === 'orders') {
+            eqItems.querySelectorAll('.dash-equity-item-row').forEach((row) => {
+                if (row.textContent && row.textContent.includes('GTX')) {
+                    const sym = row.getAttribute('data-dash-equity-symbol') || '';
+                    rows.push(`
+                        <div class="dash-resting-row" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
+                            <div class="dash-resting-main">
+                                <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
+                                <span class="dash-resting-src" data-i18n>美股-GTX</span>
+                            </div>
+                            <div class="dash-resting-right" translate="no">${esc(row.textContent.replace(/\s+/g, ' ').trim())}</div>
+                        </div>
+                    `);
+                }
+            });
+        }
+
+        if (!rows.length) {
+            list.innerHTML = `<div class="dashboard-empty dash-resting-empty" data-i18n>${esc(t('当前无活动限价挂单'))}</div>`;
+        } else {
+            list.innerHTML = rows.join('');
+        }
+        window.QuantI18n?.apply?.(list);
+        updatePositionTabCounts();
+        applyPositionTabView();
+    }
+
+    // 3. L3 Engine Matrix Sync (4H Dual, US Equity, 15m Quant)
+    function render4hEngineCard(data) {
+        const badge = $('ov-eng-4h-state');
+        const meta = $('ov-eng-4h-meta');
+        if (!badge || !meta) return;
+        if (!data || data.error) {
+            badge.dataset.tone = '';
+            window.QuantI18n?.bind?.(badge, '待同步');
+            meta.textContent = '--';
+            return;
+        }
+        const enabled = Boolean(data.enabled);
+        const posCount = Array.isArray(data.activePositions) ? data.activePositions.length : 0;
+        const ordCount = Array.isArray(data.activeRestingOrders) ? data.activeRestingOrders.length : 0;
+        const bias = data.btcMacro?.bias === 'long' ? '4H多' : data.btcMacro?.bias === 'short' ? '4H空' : '4H中性';
+        const dBias = data.btcMacro?.dailyBias === 'long' ? '1D多' : data.btcMacro?.dailyBias === 'short' ? '1D空' : '1D中性';
+
+        badge.dataset.tone = enabled ? 'ok' : '';
+        window.QuantI18n?.bind?.(badge, enabled ? '运行中' : '已停用');
+        window.QuantI18n?.bind?.(meta, (tr) => tr('{pos} 仓 · {ord} 挂单 · BTC {b4}/{b1d}', {
+            pos: posCount,
+            ord: ordCount,
+            b4: tr(bias),
+            b1d: tr(dBias),
+        }));
+    }
+
+    function syncEquityEngineCard() {
+        const badge = $('ov-eng-eq-state');
+        const meta = $('ov-eng-eq-meta');
+        const summary = $('dash-equity-summary');
+        if (!badge || !meta) return;
+        if (!summary || summary.hidden) {
+            badge.dataset.tone = '';
+            window.QuantI18n?.bind?.(badge, '未启用');
+            window.QuantI18n?.bind?.(meta, '美股模块未启用或待登录');
+            return;
+        }
+        const modePill = $('dash-equity-mode-pill');
+        const sessBadge = $('dash-equity-session-badge');
+        const counts = ($('dash-equity-counts')?.textContent || '0 / 0').trim();
+        const bench = ($('dash-equity-bench')?.textContent || '--').trim();
+        const mode = modePill?.dataset?.mode || 'dry_run';
+        const sessText = (sessBadge?.textContent || '--').trim();
+
+        badge.dataset.tone = mode === 'live' ? 'ok' : mode === 'testnet' ? 'warn' : '';
+        badge.textContent = mode === 'live' ? 'LIVE' : mode === 'testnet' ? 'TESTNET' : 'DRY_RUN';
+        meta.textContent = `${sessText} · ${counts} · SPY/QQQ ${bench}`;
+    }
+
+    function render15mEngineCard(data) {
+        const badge = $('ov-eng-15m-state');
+        const meta = $('ov-eng-15m-meta');
+        if (!badge || !meta) return;
+        if (!data || !data.config) {
+            badge.dataset.tone = '';
+            window.QuantI18n?.bind?.(badge, '待同步');
+            meta.textContent = '--';
+            return;
+        }
+        const cfg = data.config;
+        const enabled = Boolean(cfg.enabled);
+        const execMode = String(cfg.executionMode || 'shadow').toLowerCase();
+        const openCount = Array.isArray(data.openPositions)
+            ? data.openPositions.length
+            : Number(data.activeCount ?? data.metrics?.openPositions ?? 0);
+        badge.dataset.tone = enabled && execMode === 'live' ? 'ok' : enabled ? 'warn' : '';
+        window.QuantI18n?.bind?.(
+            badge,
+            !enabled ? '已停用' : execMode === 'live' ? '实盘运行' : execMode === 'paper' ? '模拟运行' : '影子观测',
+        );
+        const modeTag = execMode === 'live' ? 'LIVE' : execMode === 'paper' ? 'PAPER' : 'SHADOW';
+        window.QuantI18n?.bind?.(meta, '{mode} · {count} 笔活跃持仓', { mode: modeTag, count: openCount });
+    }
+
+    async function refreshOverviewEngines() {
+        if (state.inFlight) return;
+        const token = sessionStorage.getItem('auth_token');
+        if (!token) return;
+        state.inFlight = true;
+        const headers = getAuthHeaders();
+        try {
+            const [res4h, res15m] = await Promise.all([
+                fetch('/api/midterm-4h/status', { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+                fetch('/api/quant/status?view=overview', { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+            ]);
+            if (res4h && res4h.success !== false) {
+                state.midterm4h = res4h;
+                state.midtermRestingOrders = Array.isArray(res4h.activeRestingOrders) ? res4h.activeRestingOrders : [];
+                render4hEngineCard(res4h);
+                renderRestingOrders();
+            }
+            if (res15m) {
+                state.quant15m = res15m;
+                render15mEngineCard(res15m);
+            }
+        } finally {
+            state.inFlight = false;
+        }
+    }
+
+    // 4. L3 Decision 2-Tab Switcher
+    function syncDecisionTabs() {
+        const eqPanel = $('dash-equity-decision-panel');
+        const eqHasData = Boolean(eqPanel && !eqPanel.hidden);
+        const eqBadge = $('dash-dec-eq-badge');
+        if (eqBadge) {
+            const eqStatus = $('dash-equity-dec-status')?.dataset?.status || '';
+            eqBadge.hidden = !eqHasData;
+            eqBadge.dataset.status = eqStatus;
+        }
+
+        const active = state.decTab;
+        document.querySelectorAll('#dash-dec-tabs [data-dec-tab]').forEach((btn) => {
+            const isAct = btn.getAttribute('data-dec-tab') === active;
+            btn.classList.toggle('active', isAct);
+            btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        });
+
+        const cryptoPane = $('dash-dec-pane-crypto');
+        const equityPane = $('dash-dec-pane-equity');
+        const eqEmpty = $('dash-dec-eq-empty');
+        if (cryptoPane) cryptoPane.hidden = active !== 'crypto';
+        if (equityPane) equityPane.hidden = active !== 'equity';
+        if (eqEmpty) eqEmpty.hidden = eqHasData;
+    }
+
+    // 5. Auto-expand Emergency Drawer when Account Halt Recovery Panel activates
+    function syncHaltDrawer() {
+        const panel = $('account-halt-recover-panel');
+        const details = $('ops-emergency-details');
+        if (panel && details && !panel.hidden) {
+            details.open = true;
+        }
+    }
+
+    // Wire interactions
+    $('dash-pos-tabs')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-pos-tab]');
+        if (!btn) return;
+        state.posTab = btn.getAttribute('data-pos-tab') || 'all';
+        renderRestingOrders();
+    });
+
+    $('dash-dec-tabs')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-dec-tab]');
+        if (!btn) return;
+        state.decTab = btn.getAttribute('data-dec-tab') || 'crypto';
+        syncDecisionTabs();
+    });
+
+    $('dash-resting-orders-list')?.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-jump-tab]');
+        if (!row) return;
+        openMainTab(row.getAttribute('data-jump-tab'));
+    });
+
+    $('dash-open-ai-logs')?.addEventListener('click', () => openMainTab('tab-ai-logs'));
+
+    dashboard.querySelectorAll('.overview-engine-card[data-jump-tab]').forEach((card) => {
+        card.addEventListener('click', () => openMainTab(card.getAttribute('data-jump-tab')));
+        card.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openMainTab(card.getAttribute('data-jump-tab'));
+            }
+        });
+    });
+
+    // Observe existing live DOM updates from main.js / us-equity-perp.js / account-halt-recovery.js
+    const observe = (el, opts, fn) => {
+        if (!el || typeof MutationObserver === 'undefined') return;
+        const obs = new MutationObserver(fn);
+        obs.observe(el, opts);
+    };
+
+    observe($('ops-safety-mode'), { attributes: true, childList: true, characterData: true, subtree: true }, syncSafetyBannerTone);
+    observe($('dash-position-count'), { childList: true, characterData: true, subtree: true }, () => {
+        updatePositionTabCounts();
+        applyPositionTabView();
+    });
+    observe($('dash-equity-summary'), { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true }, () => {
+        syncEquityEngineCard();
+        updatePositionTabCounts();
+        applyPositionTabView();
+    });
+    observe($('dash-equity-decision-panel'), { attributes: true, attributeFilter: ['hidden'] }, syncDecisionTabs);
+    observe($('dash-equity-dec-status'), { attributes: true, childList: true }, syncDecisionTabs);
+    observe($('account-halt-recover-panel'), { attributes: true, attributeFilter: ['hidden'] }, syncHaltDrawer);
+
+    // Initial sync
+    syncSafetyBannerTone();
+    syncEquityEngineCard();
+    updatePositionTabCounts();
+    applyPositionTabView();
+    syncDecisionTabs();
+    syncHaltDrawer();
+
+    // Fetch engine statuses on load & periodically when dashboard is visible
+    setTimeout(refreshOverviewEngines, 350);
+    state.pollingTimer = setInterval(() => {
+        if (document.visibilityState === 'visible' && dashboard.classList.contains('active')) {
+            refreshOverviewEngines();
+        }
+    }, 30000);
+
+    window.addEventListener('quant:locale', () => {
+        syncSafetyBannerTone();
+        syncEquityEngineCard();
+        if (state.midterm4h) render4hEngineCard(state.midterm4h);
+        if (state.quant15m) render15mEngineCard(state.quant15m);
+        renderRestingOrders();
+    });
+
+    window.DashboardOverview = {
+        refresh: refreshOverviewEngines,
+        setPosTab(tab) {
+            state.posTab = tab;
+            renderRestingOrders();
+        },
+        setDecTab(tab) {
+            state.decTab = tab;
+            syncDecisionTabs();
+        },
+    };
+})();
