@@ -7811,7 +7811,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const parsedTp = Number(takeProfit) > 0 && Number.isFinite(Number(takeProfit)) ? Number(takeProfit) : null;
 			if (parsedSl !== null || parsedTp !== null) {
 				const client = createExchangeClient();
-				const markPx = await client.getMarketPrice(`${norm}_USDT`).catch(() => 0);
+				const ticker = await client.getFuturesTicker(`${norm}_USDT`).catch(() => null);
+				const markPx = Number.parseFloat(String(ticker?.markPrice || ticker?.last || "0")) || 0;
 				if (markPx > 0) {
 					if (parsedSl !== null && ((side === "long" && parsedSl >= markPx) || (side === "short" && parsedSl <= markPx))) {
 						return c.json({ success: false, message: "止损价方向与开仓方向冲突，请重新调整" }, 400);
