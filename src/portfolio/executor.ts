@@ -43,6 +43,8 @@ async function currentEntry(
 	id: string,
 	intent: string,
 	risk: LiveAccountRisk | null,
+	orderPrice: number,
+	orderQty: number,
 ) {
 	const { candidate, sizing } = v.entry!;
 	const q = candidate.quote;
@@ -119,9 +121,13 @@ async function currentEntry(
 			mark <= candidate.range[1]
 		) ||
 		(book.exchangeTimestamp &&
-			Math.abs(Date.now() - Number(book.exchangeTimestamp)) > 5000)
+			Math.abs(Date.now() - Number(book.exchangeTimestamp)) > 10000)
 	)
 		throw Error("price_changed");
+	const effectiveEntry =
+		q.side === "long"
+			? Math.max(q.entry, orderPrice)
+			: Math.min(q.entry, orderPrice);
 	const liveBook = [...holdings, ...nonSelfOrders];
 	const updated = allocate(
 		s.policy,
@@ -144,7 +150,12 @@ async function currentEntry(
 			remainingLoss: risk.remainingLossCapacity,
 		},
 		liveBook,
-		{ ...q, capacity, spreadBps: ((ask - bid) * 20000) / (ask + bid) },
+		{
+			...q,
+			entry: effectiveEntry,
+			capacity,
+			spreadBps: ((ask - bid) * 20000) / (ask + bid),
+		},
 		liveBook
 			.filter((p) =>
 				candidate.members.some(
@@ -156,7 +167,7 @@ async function currentEntry(
 	);
 	if (
 		!updated.ok ||
-		updated.quantity < sizing.quantity ||
+		orderQty > updated.quantity ||
 		updated.leverage !== sizing.leverage
 	)
 		throw Error("budget_changed");
@@ -229,6 +240,7 @@ export async function executePortfolio(
 						side: q.side,
 						stop: q.stop,
 						price: q.entry,
+						range: [candidate.range[0], candidate.range[1]],
 						quantity: sizing.quantity,
 						leverage: sizing.leverage,
 						beforeLeverage: () => check(true),
@@ -238,14 +250,22 @@ export async function executePortfolio(
 									sent ||
 									!(Math.abs(size) > 0 && Math.abs(size) <= sizing.quantity) ||
 									leverage !== sizing.leverage ||
-									(q.side === "long"
-										? size < 0 || price > q.entry
-										: size > 0 || price < q.entry) ||
+									(q.side === "long" ? size < 0 : size > 0) ||
 									price < candidate.range[0] ||
 									price > candidate.range[1]
 								)
 									throw Error("request_changed");
-								await currentEntry(db, client, s, v, id, intent, risk());
+								await currentEntry(
+									db,
+									client,
+									s,
+									v,
+									id,
+									intent,
+									risk(),
+									price,
+									Math.abs(size),
+								);
 								await check(true);
 								if (maker) {
 									if (intent !== id || price !== q.entry ||

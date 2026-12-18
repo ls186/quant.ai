@@ -100,7 +100,7 @@ import {
 } from "../../config/marketGateProfile";
 import { getQuantoMultiplier } from "../../utils/contractUtils";
 import { writeRejectionAudit } from "../../utils/auditUtils";
-import { confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
+import { alignOrderPrice, confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
 import { getReentryCooldownMinutes } from "../../utils/reentryCooldown";
 import { getExchangePositionSide } from "../../utils/logicalPositionMonitorUtils";
 import { clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
@@ -3411,10 +3411,21 @@ export const openPositionTool = createTool({
         {value:{execution:await buildOpenOrderExecutionParams(executionInput),quoteMaxAgeMs:30000},digest:undefined};
       const openOrderExecution=executionSnapshot.value.execution;
       if(approval){
+        const minApprovedPrice = approval.range ? approval.range[0] : (side==="short" ? approval.price : 0);
+        const maxApprovedPrice = approval.range ? approval.range[1] : (side==="long" ? approval.price : Infinity);
         if(exchange!=="binance"||openOrderExecution.executionType!=="protected_ioc"||executionReferenceSource!=="orderbook"||
-          adjustedLeverage!==approval.leverage|| (side==="long"?executionReferencePrice>approval.price:executionReferencePrice<approval.price))
+          adjustedLeverage!==approval.leverage||executionReferencePrice<minApprovedPrice||executionReferencePrice>maxApprovedPrice)
           return {success:false,reasonCode:"portfolio_quote",message:"组合报价或杠杆已变化"};
-        openOrderExecution.price=side==="long"?Math.min(openOrderExecution.price,approval.price):Math.max(openOrderExecution.price,approval.price);
+        const tick = Number(contractInfo.priceTick ?? contractInfo.tickSize ?? contractInfo.price_tick);
+        const driftedAdversely = side==="long"
+          ? executionReferencePrice > approval.price
+          : executionReferencePrice < approval.price;
+        const limitBound = driftedAdversely
+          ? (tick > 0
+              ? alignOrderPrice(side==="long" ? maxApprovedPrice : minApprovedPrice, tick, side==="long" ? "down" : "up")
+              : (side==="long" ? maxApprovedPrice : minApprovedPrice))
+          : approval.price;
+        openOrderExecution.price=side==="long"?Math.min(openOrderExecution.price,limitBound):Math.max(openOrderExecution.price,limitBound);
       }
       const binanceQuantIoc = exchange === "binance" && quantSignalForSizing &&
         (openOrderExecution.executionType === "protected_ioc" || openOrderExecution.executionType === "passive_maker");
@@ -3530,7 +3541,15 @@ export const openPositionTool = createTool({
         maxSize,
       );
 
-      const boundedQuantity=approval?Math.min(quantity,approval.quantity):quantity;
+      const approvalRiskCapQuantity = approval ? (() => {
+        const baseDist = Math.abs(approval.price - approval.stop);
+        const effDist = Math.abs(openOrderExecution.price - approval.stop);
+        if (effDist > baseDist && baseDist > 0) {
+          return floorOrderQuantity(approval.quantity * (baseDist / effDist), lotSize, maxSize);
+        }
+        return approval.quantity;
+      })() : quantity;
+      const boundedQuantity=approval?Math.min(quantity,approval.quantity,approvalRiskCapQuantity):quantity;
       let size = side === "long" ? boundedQuantity : -boundedQuantity;
 
       // 保护：任何情况下不允许 size 为 0

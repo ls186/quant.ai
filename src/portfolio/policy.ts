@@ -166,7 +166,10 @@ export function allocate(
 		trade: policy.tradeLoss * scale,
 		account: policy.accountLoss - totals.risk,
 		ai: policy.aiLoss - totals.aiRisk,
-		daily: policy.dailyLoss - a.dailyLoss - totals.risk,
+		// Account-wide open risk across all channels is already capped by `account` (and `safety`).
+		// Keep `daily` scoped to realized daily loss + AI/scanner open risk so non-AI 4H swing
+		// positions do not starve Portfolio AI down to near-zero budget when realized dailyLoss is 0.
+		daily: policy.dailyLoss - a.dailyLoss - totals.aiRisk,
 		group: policy.groupLoss - groupUsed,
 		strategy: policy.strategyLoss - totals.strategyRisk,
 		...(a.remainingLoss === null

@@ -74,22 +74,31 @@ export async function evaluatePortfolio(
 	try {
 		await deps.assertCurrent();
 		adjudicate(s, rules, deps.now());
+		const hasManageableHolding = s.holdings.some((h) => h.manageable);
+		const hasAiRestingOrder = s.orders.some(
+			(o) => o.owner === "ai" && o.status === "resting",
+		);
+		const hasEligibleCandidate = s.candidates.some((c) => c.budget.ok);
 		if (
 			s.policy.mode === "execute" &&
-			!s.holdings.length &&
-			!s.orders.some(o => o.status === "resting") &&
-			!s.candidates.length &&
-			!s.blocks.length
+			!hasManageableHolding &&
+			!hasAiRestingOrder &&
+			(s.blocks.length > 0 || !hasEligibleCandidate)
 		) {
+			const skipReason =
+				s.blocks.length > 0 ? "portfolio_entry_blocked" : "no_eligible_entry";
 			await db.execute({
-				sql: "UPDATE ai_portfolio_cycles SET status='reviewed',reason='no_eligible_entry',updated=? WHERE id=? AND status='planning'",
-				args: [deps.now(), s.snapshotId],
+				sql: "UPDATE ai_portfolio_cycles SET status='reviewed',reason=?,updated=? WHERE id=? AND status='planning'",
+				args: [skipReason, deps.now(), s.snapshotId],
 			});
 			return {
 				started: false,
 				completed: true,
-				reasonCode: "no_eligible_entry",
-				message: "组合裁决已处理",
+				reasonCode: skipReason,
+				message:
+					s.blocks.length > 0
+						? "组合存在阻断条件，已跳过无效评估"
+						: "无合格候选，已跳过无效评估",
 			};
 		}
 		const prior=await recentWaits(db,s).catch(()=>[]);

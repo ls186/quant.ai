@@ -110,8 +110,8 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 		] : []),
 		...(s.candidates.length && !s.blocks.length ? [
 			"逐项比较当前候选和保留现金。rulePick 是事先按评分和价差排出的规则首选，仅用于对照，不是开仓要求。必须用当前快照的具体证据说明首选相对其他候选或现金的优劣。禁止为增加成交而选仓。",
-			"normal 为常规风险，defensive 为缩小风险后仍允许开仓，pause 禁止新仓。按本轮证据选择姿态，不能因量化持仓、量化挂单或上轮防守自动延续防守。只读量化敞口已纳入预算，仍需评估市场风险。",
-			"budget.ok 和 defensiveIoc 分别是初始和防守定仓校验。仅定仓确实失败才以 budget 为由。预算通过本身不是交易依据。若净优势能够覆盖成本且证据充分，可在防守姿态 select；否则 wait 或 reject。",
+			"normal 为常规风险，defensive 为缩小风险后仍允许开仓，pause 禁止新仓。按本轮证据客观选择姿态：当 blocks 为空、行情覆盖与点差正常、且候选具备清晰方向优势（如 4h/24h 同向领涨/领跌或高分扫描信号）时，应优先使用 normal；仅在市场广度明显分化、波动或点差异常扩大、或方向把握不足时使用 defensive；仅存在系统性风险时使用 pause。不能因量化持仓、量化挂单或上轮防守习惯性延续防守。只读量化敞口已纳入预算，仍需评估市场风险。",
+			"budget.ok 和 defensiveIoc 分别是初始和防守定仓校验。仅定仓确实失败才以 budget 为由。预算通过本身不是交易依据。若候选方向清晰、相对强弱或信号净优势能够覆盖成本且预算通过，应果断 select（常规姿态用 normal，把握偏弱时可在 defensive 下 select）；否则 wait 或 reject。",
 			"每个 choice 的 rationale 写简短可核验的结论，说明决定性依据。wait 必填 waitFor 指明可观察的改善条件，非 wait 不填。previousWait 只提供上次同方向等待以来的价格、点差变化，不是入场凭据。存在该项时在 change 写明新证据或仍未改善的原因，禁止照抄上轮。没有具体可等条件时用 reject。解释字段不参与执行。",
 			"候选对照："+JSON.stringify(compared),
 		] : []),
@@ -120,7 +120,7 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
 		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		s.policy.resting
-			? "select 默认 ioc 保护限价立即成交。仅当候选有 makerPrice 且适合等待回调时可填 execution=gtx，此价为唯一批准价，15分钟后撤单。wait 不发单。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
+			? "select 默认 execution=ioc（保护限价立即成交，适合动量清晰且点差紧凑时）。当候选预算通过、趋势/相对强弱或信号优势明确、且你仅担心现价追高/追空而希望等待小幅回调时，只要候选提供了 makerPrice，应优先选择 action=select 并填 execution=gtx（系统以 makerPrice 挂出 15 分钟被动限价单，到期自动撤单），不要仅因想等回调而反复输出 wait 空等。只有在方向结构尚未确认或点差/证据本身不足时才用 wait（wait 不发单）。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
 			: "本轮禁止挂单，不填 execution 和 orderReviews。",
 		"输出前按 action 逐项检查。select 只填 candidateId、action、reasonCode、rationale 和按结构要求的 execution、change，禁止复制 ruleId 和 waitFor。reject 同样禁止 ruleId、waitFor、execution。只有 wait 必须同时给出原 ruleId 和 waitFor，禁止 execution。不要用 null 占位。",
 		...(repeat ? ["本轮每个 choice 必须写 change。对 previousWait 说明具体变化或条件仍不满足的原因，其他标的填首次比较。"] : []),
@@ -292,7 +292,7 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 }
 export type Verdict = ReturnType<typeof adjudicate>;
 export function baseline(s: PortfolioSnapshot): Proposal {
-	const winner = s.blocks.length || s.orders.some(o => o.status === "resting")
+	const winner = s.blocks.length || s.orders.some(o => o.owner === "ai" && o.status === "resting")
 		? undefined
 		: s.candidates
 				.filter((c) => c.budget.ok && c.score > 0)

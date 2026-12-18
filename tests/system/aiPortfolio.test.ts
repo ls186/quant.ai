@@ -227,6 +227,37 @@ const missing = await buildPortfolioSnapshot({
 });
 assert(missing.blocks.includes("unverified_position"));
 assert.equal(missing.holdings[0].manageable, false);
+// Non-AI quant holdings must not starve Portfolio AI's daily loss room when accountLoss still has capacity,
+// while accountLoss and realized dailyLoss remain strictly enforced.
+{
+	const liveLikePolicy = { ...defaults, mode: "execute" as const, leverage: 2, tradeLoss: 2.2, aiLoss: 4.4, dailyLoss: 10, accountLoss: 15, marginLimit: 80 };
+	const quantHeavyBook = [
+		{ ...input.holdings[0], owner: "quant", risk: 9.88, notional: 120 },
+	];
+	const okAlloc = allocate(liveLikePolicy, { ...input.account, dailyLoss: 0 }, quantHeavyBook, q, 0, "normal");
+	assert(okAlloc.ok && okAlloc.risk <= 2.2, "non-AI quant risk must not starve AI daily budget");
+	const accountCapAlloc = allocate(liveLikePolicy, { ...input.account, dailyLoss: 0 }, [{ ...input.holdings[0], owner: "quant", risk: 15, notional: 200 }], q, 0, "normal");
+	assert(!accountCapAlloc.ok && accountCapAlloc.reason === "account", "accountLoss must still cap cross-channel risk");
+	const realizedDailyAlloc = allocate(liveLikePolicy, { ...input.account, dailyLoss: 10 }, [], q, 0, "normal");
+	assert(!realizedDailyAlloc.ok && realizedDailyAlloc.reason === "daily", "realized dailyLoss must still block");
+	const aiDailyAlloc = allocate({ ...liveLikePolicy, aiLoss: 12 }, { ...input.account, dailyLoss: 6 }, [{ ...input.holdings[0], owner: "ai", risk: 4.1, notional: 80 }], q, 0, "normal");
+	assert(!aiDailyAlloc.ok && aiDailyAlloc.reason === "daily", "realized + AI open risk must still cap daily room");
+}
+// Non-AI quant resting orders must not suppress baseline rulePick, whereas AI resting orders must.
+{
+	const withQuantOrder = await buildPortfolioSnapshot({
+		...input,
+		orders: [{ id: "q-rest-1", symbol: "DOGE", side: "short", owner: "quant", strategy: "4h", notional: 40, risk: 0.5, remaining: 40, status: "resting" }],
+		account: { ...input.account, reserved: 1, aiReserved: 0 },
+	});
+	assert.notEqual(baseline(withQuantOrder).preferred, "cash");
+	const withAiOrder = await buildPortfolioSnapshot({
+		...input,
+		orders: [{ id: "ai-rest-1", symbol: "DOGE", side: "short", owner: "ai", strategy: "portfolio", notional: 40, risk: 0.5, remaining: 40, status: "resting" }],
+		account: { ...input.account, reserved: 1, aiReserved: 1 },
+	});
+	assert.equal(baseline(withAiOrder).preferred, "cash");
+}
 console.log(
 	"PASS AI portfolio snapshot, ordering, coverage, scope, sizing, stale plans and strict protocol",
 );

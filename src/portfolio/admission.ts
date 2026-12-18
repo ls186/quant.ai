@@ -32,6 +32,7 @@ export type Approval = {
 	side: string;
 	stop: number;
 	price: number;
+	range?: [number, number];
 	quantity: number;
 	leverage: number;
 	beforeLeverage: () => Promise<void>;

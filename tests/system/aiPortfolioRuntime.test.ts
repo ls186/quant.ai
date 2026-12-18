@@ -594,6 +594,151 @@ try {
 	assert(!portfolioPrompt(later,observations).includes("fixture-private-prose"));
 	assert(!comparison(later,observations.map(x=>({...x,at:now-7*3600000}))).some(x=>x.previousWait));
 	assert(!comparison(later,observations.map(x=>({...x,side:"other"}))).some(x=>x.previousWait));
+	// Execute-mode short-circuit: skip paid LLM when no manageable AI holdings and no AI resting orders,
+	// and either no eligible candidates exist or blocks prevent opening.
+	{
+		const { buildPortfolioSnapshot } = await import("../../src/portfolio/snapshot");
+		const execPolicy = { ...defaults, mode: "execute" as const, leverage: 2 };
+		const execMarkets = ["BTC", "ETH", "SOL"].map((symbol, idx) => ({
+			symbol,
+			hourly: Array.from({ length: 73 }, (_, i) => {
+				const c = 100 + (i - 72) * (idx === 2 ? 0.05 : 0.01);
+				return { t: now - (73 - i) * 3600000, o: c, h: c + 1, l: c - 1, c, v: 100 };
+			}),
+			observedAt: now,
+			bid: 99.99,
+			ask: 100,
+			buyCapacity: 400,
+			sellCapacity: 400,
+			tick: 0.01,
+			step: 0.001,
+			min: 0.001,
+			max: 100,
+			multiplier: 1,
+			minNotional: 5,
+			funding: null,
+			openInterest: null,
+		}));
+		const baseExecInput = {
+			environment: snapshot.environment,
+			epoch: snapshot.epoch,
+			asOf: now,
+			policy: execPolicy,
+			markets: execMarkets,
+			allowed: ["BTC", "ETH", "SOL"],
+			holdings: [
+				{
+					uid: "quant-h1",
+					symbol: "BTC",
+					owner: "quant",
+					strategy: "4h",
+					side: "long" as const,
+					notional: 50,
+					risk: 0.5,
+					quantity: 0.5,
+					entry: 100,
+					mark: 100,
+					protected: true,
+					fingerprint: "fp-q",
+					stop: 99,
+					profile: "medium_term",
+					canExit: false,
+				},
+			],
+			orders: [
+				{
+					id: "quant-o1",
+					symbol: "ETH",
+					side: "long" as const,
+					owner: "quant",
+					strategy: "4h",
+					notional: 40,
+					risk: 0.4,
+					remaining: 40,
+					status: "resting",
+				},
+			],
+			account: {
+				basis: "exchange_equity",
+				asOf: now,
+				equity: 500,
+				wallet: 500,
+				available: 400,
+				dailyLoss: 0,
+				remainingLoss: null,
+				blocked: false,
+				warn: false,
+				maxPositions: 4,
+				aiSlots: 1,
+				aiLeverage: 2,
+				held: 1,
+				reserved: 1,
+				aiHeld: 0,
+				aiReserved: 0,
+			},
+			blocks: [] as string[],
+			events: [] as string[],
+		};
+		let skipCalls = 0;
+		const skipDeps = {
+			now: () => now,
+			assertCurrent: async () => {},
+			complete: async () => {
+				skipCalls++;
+				throw Error("must not call LLM when short-circuited");
+			},
+			execute: async () => {
+				throw Error("must not execute when short-circuited");
+			},
+		};
+		const noCandSnap = await buildPortfolioSnapshot(
+			{ ...baseExecInput, cycle: "skip-no-cand" },
+			async () => "entry_window_wait",
+		);
+		assert.equal(noCandSnap.candidates.length, 0);
+		const noCandRes = await evaluatePortfolio(db, noCandSnap, skipDeps);
+		assert.equal(noCandRes.reasonCode, "no_eligible_entry");
+		assert.equal(noCandRes.started, false);
+		assert.equal(noCandRes.completed, true);
+		assert.equal(skipCalls, 0);
+
+		const blockedSnap = await buildPortfolioSnapshot({
+			...baseExecInput,
+			cycle: "skip-blocked",
+			blocks: ["review_only"],
+		});
+		const blockedRes = await evaluatePortfolio(db, blockedSnap, skipDeps);
+		assert.equal(blockedRes.reasonCode, "portfolio_entry_blocked");
+		assert.equal(blockedRes.started, false);
+		assert.equal(blockedRes.completed, true);
+		assert.equal(skipCalls, 0);
+
+		// When a manageable AI holding exists under review_only, LLM MUST still be invoked to review it.
+		const aiReviewSnap = await buildPortfolioSnapshot({
+			...baseExecInput,
+			cycle: "keep-ai-review",
+			blocks: ["review_only"],
+			holdings: [{ ...baseExecInput.holdings[0], uid: "ai-h1", owner: "ai", canExit: true }],
+			account: { ...baseExecInput.account, aiHeld: 1 },
+		});
+		let reviewCalls = 0;
+		const reviewPlan = baseline(aiReviewSnap);
+		const reviewRes = await evaluatePortfolio(db, aiReviewSnap, {
+			...skipDeps,
+			complete: async () => {
+				reviewCalls++;
+				return { text: JSON.stringify(reviewPlan), model: "fixture", usage: {} };
+			},
+			execute: async () => ({
+				started: true,
+				completed: true,
+				reasonCode: "portfolio_review",
+				message: "ok",
+			}),
+		});
+		assert.equal(reviewCalls, 1);
+		assert.equal(reviewRes.reasonCode, "portfolio_review");
+	}
 	console.log(
 		"PASS AI portfolio read-only capture, shadow audit, dedup, malformed model response, provider failure and isolation",
 	);

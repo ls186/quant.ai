@@ -399,6 +399,112 @@ if (emergency) {
 	const closed = (await db.execute("SELECT fee,pnl FROM trades WHERE type='close'")).rows[0];
 	assert.equal(closed.fee,0.015);
 	assert.equal(closed.pnl,-0.015);
+	// Verify IOC slight adverse price drift within approved band succeeds while out-of-band drift rejects with portfolio_quote.
+	{
+		await db.execute("UPDATE trades SET timestamp=datetime('now','-6 hours')");
+		let liveBid = 99.99, liveAsk = 100;
+		let driftedOrder: any = null;
+		let driftSubmitted = 0;
+		Object.assign(client, {
+			getFuturesCandles: oldCandles,
+			getOrderBook: async () => ({
+				bids: [{ p: liveBid, s: 160000 }],
+				asks: [{ p: liveAsk, s: 100000 }],
+			}),
+			getPositions: async () =>
+				driftedOrder
+					? [{
+						contract: driftedOrder.contract,
+						size: driftedOrder.size,
+						positionSide: "long",
+						markPrice: driftedOrder.fill_price,
+						entryPrice: driftedOrder.fill_price,
+						leverage: 1,
+					}]
+					: [],
+			placeOrder: async (p: any) => {
+				await p.beforeSend();
+				driftSubmitted++;
+				driftedOrder = {
+					...p,
+					id: "990",
+					status: "filled",
+					orderType: "limit",
+					positionSide: "long",
+					filled: p.size,
+					left: 0,
+					fill_price: p.price,
+				};
+				return { ...driftedOrder, submissionReceipt: { ...driftedOrder } };
+			},
+			getOrder: async () => driftedOrder,
+			getOrderByClientId: async () => driftedOrder,
+			getExecutionFills: async () => driftedOrder ? [{
+				id: "f-drift",
+				contract: driftedOrder.contract,
+				side: "buy",
+				positionSide: "long",
+				orderId: "990",
+				quantity: driftedOrder.size,
+				price: driftedOrder.fill_price,
+				fee: 0.01,
+				feeCurrency: "USDT",
+				timestamp: Date.now(),
+			}] : [],
+			placeProtectiveStop: async (contract: string, side: "long" | "short", price: number, key: string) =>
+				post(contract, side, price, key),
+			getProtectiveStopByClientId: async (contract: string) =>
+				client.getProtectiveStop!(contract, "native-stop"),
+		});
+		// Out-of-band jump (+2%) must still be rejected with portfolio_quote and 0 orders sent.
+		const sOut = await capturePortfolio({
+			db, client, ...cfg, cycle: "3", allowed: ["BTC", "ETH", "SOL"], risk,
+			eventRisk: async () => ({ blocked: false, reasons: [] }),
+		});
+		const pOut = baseline(sOut);
+		assert.notEqual(pOut.preferred, "cash");
+		job.options.cycle = sOut.cycle;
+		const resOut = await dispatchContext.run(
+			{ job, leaseOwner: "fixture", valid: true, positions: [] },
+			() => evaluatePortfolio(db, sOut, {
+				now: Date.now,
+				assertCurrent: async () => {},
+				complete: async () => {
+					liveBid = 101.99; liveAsk = 102.00;
+					return { text: JSON.stringify(pOut), model: "fixture", usage: {} };
+				},
+				execute: (snapshot, v) => executePortfolio(db, client, snapshot, v, async () => {}, risk),
+			}),
+		);
+		assert.equal(resOut.reasonCode, "portfolio_quote", JSON.stringify(resOut));
+		assert.equal(driftSubmitted, 0);
+
+		// In-band slight adverse drift (+0.08%, inside approved band) must succeed and respect range & risk cap.
+		liveBid = 99.99; liveAsk = 100.00;
+		const sIn = await capturePortfolio({
+			db, client, ...cfg, cycle: "4", allowed: ["BTC", "ETH", "SOL"], risk,
+			eventRisk: async () => ({ blocked: false, reasons: [] }),
+		});
+		const pIn = baseline(sIn);
+		const picked = sIn.candidates.find((c) => c.id === pIn.preferred)!;
+		assert(picked.range[1] > 100.1, `expected wider range[1] > 100.1, got ${picked.range[1]}`);
+		job.options.cycle = sIn.cycle;
+		const resIn = await dispatchContext.run(
+			{ job, leaseOwner: "fixture", valid: true, positions: [] },
+			() => evaluatePortfolio(db, sIn, {
+				now: Date.now,
+				assertCurrent: async () => {},
+				complete: async () => {
+					liveBid = 100.07; liveAsk = 100.08;
+					return { text: JSON.stringify(pIn), model: "fixture", usage: {} };
+				},
+				execute: (snapshot, v) => executePortfolio(db, client, snapshot, v, async () => {}, risk),
+			}),
+		);
+		assert.equal(resIn.reasonCode, "settled", JSON.stringify(resIn));
+		assert.equal(driftSubmitted, 1);
+		assert(driftedOrder.price > 100 && driftedOrder.price <= picked.range[1], `unexpected drifted price ${driftedOrder.price}`);
+	}
 	db.close();
 	console.log("PASS portfolio adapter");
 	execFileSync(
