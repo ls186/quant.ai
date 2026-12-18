@@ -104,6 +104,19 @@ export interface QuantLabSymbolStat {
   profitFactor: number;
 }
 
+export interface QuantLabCalendarTrade {
+  symbol: string;
+  side: "long" | "short";
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  pnlUsdt: number;
+  pnlPct: number;
+  exitReason: "take_profit" | "stop_loss" | "max_holding" | "end_of_test";
+  foldIndex: number;
+}
+
 export interface QuantLabBacktestResult {
   id: string;
   createdAt: string;
@@ -145,6 +158,7 @@ export interface QuantLabBacktestResult {
   bySymbol: QuantLabSymbolStat[];
   equityCurve: Array<{ t: number; equity: number; drawdownPct: number }>;
   recentTrades: QuantLabTradeRecord[];
+  calendarTrades?: QuantLabCalendarTrade[];
 }
 
 export interface QuantLabSavedRunSummary {
@@ -694,6 +708,18 @@ function finalizeMetrics(
     bySymbol,
     equityCurve,
     recentTrades: trades.slice(-60).reverse(),
+    calendarTrades: trades.slice(-2000).map((t) => ({
+      symbol: t.symbol,
+      side: t.side,
+      entryTime: t.entryTime,
+      exitTime: t.exitTime,
+      entryPrice: t.entryPrice,
+      exitPrice: t.exitPrice,
+      pnlUsdt: t.pnlUsdt,
+      pnlPct: t.pnlPct,
+      exitReason: t.exitReason,
+      foldIndex: t.foldIndex,
+    })),
   };
 }
 

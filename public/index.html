@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261218-chartui3">
+<html lang="zh-CN" data-asset-version="20261218-analytics1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261218-chartui2">
+        <link rel="preload" as="script" href="/js/main.js?v=20261218-analytics1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -35,6 +35,8 @@
     <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/manual-open-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261218-chartui2">
+    <link rel="stylesheet" href="/css/trading-calendar.css?v=20261218-analytics1">
+    <link rel="stylesheet" href="/css/analytics-panel.css?v=20261218-analytics1">
 </head>
 <body data-auth-locked>
 
@@ -153,6 +155,14 @@
                 <div id="main-nav-secondary" class="main-nav-secondary">
                     <div class="main-nav-group" role="group" aria-label="研究与复盘" data-i18n-attrs>
                         <span class="main-nav-group-label" aria-hidden="true" data-i18n>研究与复盘</span>
+                        <button class="main-tab-btn" data-tab="tab-analytics" id="analytics-tab" style="display:none;">
+                            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="3" y="4" width="18" height="18" rx="2"></rect>
+                                <path d="M16 2v4M8 2v4M3 10h18"></path>
+                                <path d="M8 14h2v4H8zM13 13h2v5h-2z"></path>
+                            </svg>
+                            <span data-i18n>数据统计</span>
+                        </button>
                         <button class="main-tab-btn" data-tab="tab-paper" id="paper-tab" data-retired-tab="true" hidden style="display:none;">
                             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M4 4h16v16H4z"></path><path d="M8 12h8"></path>
@@ -738,6 +748,7 @@
                                     <button id="portfolio-open-monitor" type="button" class="cyber-btn" aria-expanded="false" aria-controls="portfolio-monitor" data-i18n>组合监控</button>
                                     <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
                                     <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
+                                    <button id="portfolio-open-analytics" type="button" class="cyber-btn" data-i18n>完整统计</button>
                                 </div>
                             </div>
                             <div class="portfolio-kpi-grid">
@@ -2218,6 +2229,11 @@
                             <button type="button" id="decision-dispatch-load-more" class="cyber-btn">加载更多</button>
                         </div>
                     </section>
+                </div>
+
+                <!-- TAB: ANALYTICS & TRADING CALENDAR -->
+                <div id="tab-analytics" class="main-tab-pane">
+                    <div id="analytics-root"></div>
                 </div>
 
                 <!-- TAB: DIAGNOSTICS -->
@@ -4939,7 +4955,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261218-chartui2"></script>
+    <script src="/locales/en-US.js?v=20261218-analytics1"></script>
     <script src="/locales/modules-en-US.js?v=20261218-dual4hp0"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5867,8 +5883,9 @@
     <script src="/js/shared/ui-core.js?v=20261218-chartui1"></script></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261218-chartui2"></script>
+    <script src="/js/shared/trading-calendar.js?v=20261218-analytics1"></script>
     <script src="/js/operational-review.js?v=20261215-ops2"></script>
-    <script src="/js/tabs.js?v=20261215-ops2"></script>
+    <script src="/js/tabs.js?v=20261218-analytics1"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
@@ -5877,7 +5894,7 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261218-chartui2"></script>
+    <script src="/js/main.js?v=20261218-analytics1"></script>
     <script src="/js/us-equity-perp.js?v=20261218-chartui2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
@@ -5887,8 +5904,9 @@
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261218-dual4hp0"></script>
-    <script src="/js/quant-lab-backtest.js?v=20261218-dual4hp0"></script>
-    <script src="/js/us-equity-backtest.js?v=20261217-orb-gtx1"></script>
+    <script src="/js/quant-lab-backtest.js?v=20261218-analytics1"></script>
+    <script src="/js/us-equity-backtest.js?v=20261218-analytics1"></script>
+    <script src="/js/analytics-panel.js?v=20261218-analytics1"></script>
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261217-fix1"></script>

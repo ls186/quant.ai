@@ -336,6 +336,7 @@ import {
 	getScannerSignalAttribution,
 } from "../scanner/signalBridge";
 import { getLifecycleSqlGroupExpression } from "../utils/tradeLifecycle";
+import { computeTradingAnalytics } from "../services/tradingAnalyticsService";
 import { getOperationMode, setOperationMode } from "../system/operationMode";
 import { getActiveOperationMode, scheduleAutomatedRuntime, stopAutomatedRuntime } from "../system/automatedRuntime";
 import { tradingIntervalMs } from "../system/tradingStartupGate";
@@ -7355,6 +7356,37 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				filterStats,
 			});
 		} catch (error: any) {
+			return c.json({ success: false, message: error.message }, 500);
+		}
+	});
+
+	/**
+	 * 只读数据统计与交易日历聚合接口（支持按资产类别、时间范围与资金费率口径筛选）
+	 */
+	app.get("/api/analytics/overview", async (c) => {
+		try {
+			const bearer = c.req.header("Authorization") || "";
+			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
+			const auth = verifyToken(token, process.env.CLOSE_POSITION_PASSWORD || "");
+			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
+
+			const assetClass = c.req.query("assetClass") || "all";
+			const range = c.req.query("range") || "90d";
+			const from = c.req.query("from") || undefined;
+			const to = c.req.query("to") || undefined;
+			const includeFunding = c.req.query("includeFunding") === "1" || c.req.query("includeFunding") === "true";
+
+			const data = await computeTradingAnalytics(dbClient, {
+				assetClass,
+				range,
+				from,
+				to,
+				includeFunding,
+			});
+			c.header("Cache-Control", "no-store");
+			return c.json(data);
+		} catch (error: any) {
+			logger.error("获取数据统计失败:", error);
 			return c.json({ success: false, message: error.message }, 500);
 		}
 	});

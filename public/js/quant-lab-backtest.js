@@ -302,6 +302,14 @@
                     <svg id="ql-chart-svg" class="ql-chart-svg" viewBox="0 0 900 190" preserveAspectRatio="none" role="img" aria-label="回测净值曲线"></svg>
                 </div>
 
+                <div class="ql-chart-box" style="margin-top:14px;">
+                    <div class="ql-section-head" style="margin-bottom:10px;">
+                        <span class="ql-muted">回测交易日历与月度收益矩阵</span>
+                        <span class="ql-muted mono" id="ql-calendar-note"></span>
+                    </div>
+                    <div id="ql-calendar-mount"></div>
+                </div>
+
                 <div class="ql-two-col" style="margin-top:16px;">
                     <div>
                         <h4 class="ql-subtitle" style="margin-bottom:8px;">多折牛熊分段检验（Walk-Forward）</h4>
@@ -1019,6 +1027,42 @@
         addKpi('多空盈亏拆分', `多 ${fmtSigned(s.longPnlUsdt, 'U', 1)}`, `多 ${s.longTrades} 笔 · 空 ${s.shortTrades} 笔 (${fmtSigned(s.shortPnlUsdt, 'U', 1)})`, '');
 
         renderEquityChart(r.equityCurve, s.initialEquity);
+
+        // 回测可视化交易日历（优先使用全周期 calendarTrades，兼容旧回测记录回退 recentTrades）
+        const calHost = el('ql-calendar-mount');
+        if (calHost && window.QuantUI?.TradingCalendar) {
+            const rawTrades = Array.isArray(r.calendarTrades) && r.calendarTrades.length ? r.calendarTrades : (r.recentTrades || []);
+            const calTrades = rawTrades.map((tr) => ({
+                symbol: tr.symbol,
+                assetClass: 'crypto',
+                side: tr.side,
+                strategy: r.config?.strategy || '',
+                exitReason: tr.exitReason || '',
+                entryTime: tr.entryTime,
+                exitTime: tr.exitTime,
+                entryPrice: tr.entryPrice,
+                exitPrice: tr.exitPrice,
+                pnl: tr.pnlUsdt,
+            }));
+            const calNote = el('ql-calendar-note');
+            if (calNote) {
+                const isPartial = !Array.isArray(r.calendarTrades) && (s.trades || 0) > calTrades.length;
+                calNote.textContent = isPartial
+                    ? `旧记录仅含最近 ${calTrades.length} / ${s.trades} 笔，重跑即可展示全周期`
+                    : `共 ${calTrades.length} 笔模拟平仓 · 点击月份可切换逐日明细`;
+            }
+            if (!calHost.__tcalInstance) {
+                calHost.__tcalInstance = window.QuantUI.TradingCalendar.mount(calHost, {
+                    defaultView: 'year',
+                    trades: calTrades,
+                });
+            } else {
+                calHost.__tcalInstance.update({
+                    defaultView: 'year',
+                    trades: calTrades,
+                });
+            }
+        }
 
         // Folds
         const fb = el('ql-folds-body');

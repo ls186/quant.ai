@@ -400,6 +400,14 @@
                     <svg id="eql-chart-svg" class="ql-chart-svg" viewBox="0 0 900 190" preserveAspectRatio="none" role="img" aria-label="${t('美股回测净值曲线')}"></svg>
                 </div>
 
+                <div class="ql-chart-box" style="margin-top:14px;">
+                    <div class="ql-section-head" style="margin-bottom:10px;">
+                        <span class="ql-muted">${t('回测交易日历与月度收益矩阵')}</span>
+                        <span class="ql-muted mono" id="eql-calendar-note"></span>
+                    </div>
+                    <div id="eql-calendar-mount"></div>
+                </div>
+
                 <div class="ql-two-col" style="margin-top:16px;">
                     <div>
                         <h4 class="ql-subtitle" style="margin-bottom:8px;">${t('Walk-Forward 多折检验（同期 SPY / QQQ）')}</h4>
@@ -1044,6 +1052,41 @@
         );
 
         renderEquityChart(r.equityCurve, s.initialEquity, dw);
+
+        // 美股回测可视化交易日历（全量 r.trades）
+        const eqlCalHost = el('eql-calendar-mount');
+        if (eqlCalHost && window.QuantUI?.TradingCalendar) {
+            const calTrades = (r.trades || []).map((tr) => ({
+                symbol: tr.symbol,
+                assetClass: 'us_equity',
+                side: tr.side,
+                strategy: tr.strategy,
+                exitReason: tr.exitReason,
+                entryTime: tr.entryTime,
+                exitTime: tr.exitTime,
+                entryPrice: tr.entryPrice,
+                exitPrice: tr.exitPrice,
+                pnl: tr.netPnlUsdt,
+                fee: tr.feeUsdt,
+                rMultiple: tr.rMultiple,
+                holdingHours: tr.holdingHours,
+            }));
+            const noteNode = el('eql-calendar-note');
+            if (noteNode) {
+                noteNode.textContent = `${t('共')} ${calTrades.length} ${t('笔模拟平仓 · 点击月份可切换逐日明细')}`;
+            }
+            if (!eqlCalHost.__tcalInstance) {
+                eqlCalHost.__tcalInstance = window.QuantUI.TradingCalendar.mount(eqlCalHost, {
+                    defaultView: 'year',
+                    trades: calTrades,
+                });
+            } else {
+                eqlCalHost.__tcalInstance.update({
+                    defaultView: 'year',
+                    trades: calTrades,
+                });
+            }
+        }
 
         // Walk-Forward folds
         const foldsBody = el('eql-folds-body');

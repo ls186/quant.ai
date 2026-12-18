@@ -18,6 +18,7 @@
         'tab-quant': '正在加载量化工作区...',
         'tab-tokenized-equities': '正在加载美股代币合约数据...',
         'tab-paper': '正在加载影子账户数据...',
+        'tab-analytics': '正在加载数据统计与交易日历...',
         'tab-intelligent-backtest': '正在加载回测工作台...',
         'tab-ai-logs': '正在加载AI决策日志...',
         'tab-diagnostics': '正在加载运行诊断...',
@@ -420,6 +421,8 @@
                                     return window.monitor.loadPaperTradingStatus({ withTrades: true });
                                 }
                                 return undefined;
+                            case 'tab-analytics':
+                                return window.QuantAnalytics?.activate?.();
                             case 'tab-intelligent-backtest':
                                 return loadBacktestWorkbench();
                             case 'tab-diagnostics':
@@ -559,11 +562,13 @@
         const aiLogsTab = document.getElementById('ai-logs-tab');
         const configTab = document.getElementById('config-tab');
         const diagnosticsTab = document.getElementById('diagnostics-tab');
+        const analyticsTab = document.getElementById('analytics-tab');
         const backtestTab = document.getElementById('backtest-tab');
         const paperTab = document.getElementById('paper-tab');
         const quantTab = document.getElementById('quant-tab');
         const revealProtected = isAuthenticated && (
             quantTab?.style.display === 'none' ||
+            analyticsTab?.style.display === 'none' ||
             backtestTab?.style.display === 'none' ||
             aiLogsTab?.style.display === 'none' ||
             configTab?.style.display === 'none' ||
@@ -582,6 +587,7 @@
             if (aiLogsTab) aiLogsTab.style.display = 'flex';
             if (configTab) configTab.style.display = 'flex';
             if (diagnosticsTab) diagnosticsTab.style.display = 'flex';
+            if (analyticsTab) analyticsTab.style.display = 'flex';
             if (backtestTab) backtestTab.style.display = 'flex';
             if (quantTab) quantTab.style.display = 'flex';
             if (revealProtected) {
@@ -602,6 +608,7 @@
             if (aiLogsTab) aiLogsTab.style.display = 'none';
             if (configTab) configTab.style.display = 'none';
             if (diagnosticsTab) diagnosticsTab.style.display = 'none';
+            if (analyticsTab) analyticsTab.style.display = 'none';
             if (backtestTab) backtestTab.style.display = 'none';
             window.operationalReview?.clear();
             window.strategyWorkbench?.clear();
