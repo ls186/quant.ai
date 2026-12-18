@@ -15,7 +15,7 @@
                 days: 240, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
                 stopAtrMult: 2.5, takeProfitRMultiple: 2.5, breakevenRMultiple: 0, maxHoldingHours: 360,
                 maxConcurrentPositions: 8, maxSectorPositions: 4, folds: 4,
-                executionStyle: 'gtx', gtxTtlMinutes: 45, require4hAlignment: false,
+                executionStyle: 'gtx', gtxTtlMinutes: 120, require4hAlignment: false,
                 postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'off',
                 allowOvernightEntries: false,
                 label: '方案B · 三引擎全量（横截面+IBS+BTC残差 · 240d）',
@@ -30,7 +30,7 @@
                 days: 240, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
                 stopAtrMult: 2.5, takeProfitRMultiple: 2.5, breakevenRMultiple: 0, maxHoldingHours: 360,
                 maxConcurrentPositions: 8, maxSectorPositions: 4, folds: 4,
-                executionStyle: 'gtx', gtxTtlMinutes: 45, require4hAlignment: false,
+                executionStyle: 'gtx', gtxTtlMinutes: 120, require4hAlignment: false,
                 postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'off',
                 allowOvernightEntries: false,
                 label: '方案A · 纯美股双引擎（横截面+IBS · 240d）',
@@ -45,7 +45,7 @@
                 days: 240, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
                 stopAtrMult: 2.5, takeProfitRMultiple: 2.5, breakevenRMultiple: 0, maxHoldingHours: 168,
                 maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
-                executionStyle: 'gtx', gtxTtlMinutes: 45, require4hAlignment: false,
+                executionStyle: 'gtx', gtxTtlMinutes: 120, require4hAlignment: false,
                 postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'off',
                 allowOvernightEntries: false,
                 label: '蓝筹8股 IBS+RSI(2) 均值回归（240d）',
@@ -183,6 +183,7 @@
         if (!overlay) {
             overlay = make('div', 'ql-busy-overlay');
             overlay.id = 'eql-busy-overlay';
+            overlay.dataset.customBusyOverlay = 'true';
             overlay.setAttribute('role', 'status');
             overlay.setAttribute('aria-live', 'polite');
             overlay.innerHTML = `

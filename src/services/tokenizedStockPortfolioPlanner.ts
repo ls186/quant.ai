@@ -1274,7 +1274,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const xsecOpenPositions = state.positions.filter((p) => inferHoldingStrategy(p) === "xsec_momentum");
 	const sampleDaily = Object.values(rthDailyBySymbol)[0] || [];
 	const xsecDaysSinceLast = countTradingDaysSince(sampleDaily, xsecLastRebalanceDay);
-	const xsecInWindow = hasXSecStrategy && isUsEquityClosingWindow(session);
+	const skipFridayXSecRebalance = settings.weekendGuardMode !== "allow" && session.dayOfWeek === 5;
+	const xsecInWindow = hasXSecStrategy && isUsEquityClosingWindow(session) && !skipFridayXSecRebalance;
 	const xsecRebalanceDue =
 		xsecInWindow && (xsecDaysSinceLast >= 10 || xsecLastRebalanceDay === etDayKey || xsecOpenPositions.length === 0);
 

@@ -936,10 +936,13 @@ export async function runUsEquityBacktest(
 		}
 		const inOrbRangeWindow = needOrbState && isUsEquityOrbRangeWindow(session);
 
-		// 预计算横截面再平衡目标（仅在每 10 个美东交易日收盘窗计算一次）
+		// 预计算横截面再平衡目标（每 10 个美东交易日收盘窗计算一次；
+		// 开启周五防跳空时若恰好落在周五，自动顺延至下一交易日（周一）收盘窗，避免 10 日周期永久锁死周五并被 16:00 ET preWeekend 撤销挂单）
+		const skipFridayRebalance = params.weekendGuardMode !== "allow" && session.dayOfWeek === 5;
 		const xsecDueRebalance =
 			hasXSecStrategy &&
 			isRthClosingStep &&
+			!skipFridayRebalance &&
 			etDayKey !== xsecEvaluatedDayKey &&
 			xsecTradingDayCount - xsecLastRebalanceDayIdx >= 10;
 		const xsecKeepSet = new Set<string>(); // `${symbol}:${side}`
@@ -1173,7 +1176,9 @@ export async function runUsEquityBacktest(
 				const expired =
 					ts >= pend.expiresAt ||
 					(pend.strategy === "orb_30m_regular" && intradayClose) ||
-					(params.weekendGuardMode !== "allow" && preWeekend) ||
+					(pend.strategy !== "crypto_proxy_zscore" &&
+						params.weekendGuardMode !== "allow" &&
+						preWeekend) ||
 					isLastStep;
 				const invalidated =
 					pend.side === "long"
@@ -1480,6 +1485,10 @@ export async function runUsEquityBacktest(
 					(sig.side === "long"
 						? limitPrice + stopDist * params.takeProfitRMultiple
 						: limitPrice - stopDist * params.takeProfitRMultiple);
+				// Signal is emitted at current bar close (barCloseMs = ts + stepMs).
+				// Ensure at least one full subsequent step bar can evaluate the resting GTX order
+				// even when gtxTtlMinutes < stepMs (e.g., 45m TTL on a 1h backtest step).
+				const effectiveTtlMs = Math.max(params.gtxTtlMinutes * 60_000, stepMs);
 				pendingOrders.set(st.symbol, {
 					symbol: st.symbol,
 					sectorId: st.sectorId,
@@ -1490,8 +1499,8 @@ export async function runUsEquityBacktest(
 					stopLoss: limitStop,
 					takeProfit: Number(tpPrice.toFixed(4)),
 					invalidationPrice: limitStop,
-					createdAt: ts,
-					expiresAt: ts + params.gtxTtlMinutes * 60_000,
+					createdAt: barCloseMs,
+					expiresAt: barCloseMs + effectiveTtlMs,
 					sizeMultiplier: effectiveSizeMult,
 				});
 				gtxPlaced += 1;

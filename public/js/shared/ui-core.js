@@ -243,9 +243,35 @@
     // Intercept global window.fetch lightly to:
     // 1. Track backend /api/ sync health & 401 session sync
     // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
-    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest\/run|\/backtest\/compare|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
     const inFlightAutoWrites = new Set();
     let explicitGuardDepth = 0;
+
+    function hasActiveCustomOverlay() {
+        try {
+            if (typeof Overlay !== 'undefined' && typeof Overlay.getCount === 'function' && Overlay.getCount() > 0) {
+                return true;
+            }
+            const selectors = [
+                '[data-custom-busy-overlay]',
+                '.ql-busy-overlay',
+                '#ql-busy-overlay',
+                '#eql-busy-overlay',
+                '.quant-local-busy-mask',
+            ];
+            const nodes = document.querySelectorAll(selectors.join(','));
+            for (const node of nodes) {
+                if (!node || node.hidden) continue;
+                const style = window.getComputedStyle(node);
+                if (style && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
+                    return true;
+                }
+            }
+        } catch {
+            // ignore DOM inspection error
+        }
+        return false;
+    }
 
     function inferWriteActionLabel(pathname, method) {
         const p = String(pathname || '').toLowerCase();
@@ -296,7 +322,7 @@
                         }));
                     }
                     inFlightAutoWrites.add(autoGuardKey);
-                    if (explicitGuardDepth === 0) {
+                    if (explicitGuardDepth === 0 && !hasActiveCustomOverlay()) {
                         autoOverlayShown = true;
                         const label = inferWriteActionLabel(pathname, method);
                         Overlay.show(label);
@@ -408,7 +434,7 @@
             }
         }
 
-        return { show, updateMessage, hide, getCount: () => count };
+        return { show, updateMessage, hide, getCount: () => count, isVisible: () => count > 0 };
     })();
 
     /**

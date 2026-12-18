@@ -143,6 +143,7 @@
         if (!overlay) {
             overlay = make('div', 'ql-busy-overlay');
             overlay.id = 'ql-busy-overlay';
+            overlay.dataset.customBusyOverlay = 'true';
             overlay.setAttribute('role', 'status');
             overlay.setAttribute('aria-live', 'polite');
             overlay.innerHTML = `
