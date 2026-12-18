@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { createDecisionDispatchRoutes } from "../../src/api/decisionDispatchRoutes";
+import { diagnoseQuantLabResult } from "../../src/backtesting/quantLabLlm";
 import { bootstrapSchema } from "../../src/database/bootstrapSchema";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { capturePortfolio } from "../../src/portfolio/capture";
@@ -506,6 +507,163 @@ import { filterOutTokenizedStockExchangePositions } from "../../src/services/tok
 	} finally {
 		emptyDb.close();
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Quant Lab LLM diagnosis: reasoning-model token headroom + JSON mode
+// ---------------------------------------------------------------------------
+{
+	const mockResult = {
+		runId: "test-run-1",
+		createdAt: new Date().toISOString(),
+		config: {
+			strategy: "midterm_4h_dual_trend",
+			symbols: ["ETH", "SOL"],
+			days: 365,
+			initialEquity: 300,
+			riskPercent: 1,
+			maxConcurrent: 3,
+			folds: 4,
+			tpRMultiple: 4,
+			postTp1StopMode: "half_risk",
+		},
+		dataWindow: { startIso: "2025-01-01", endIso: "2026-01-01", days: 365 },
+		summary: {
+			trades: 95,
+			wins: 45,
+			losses: 50,
+			winRatePct: 47.4,
+			netPnlUsdt: 518.57,
+			returnPct: 172.9,
+			profitFactor: 1.77,
+			maxDrawdownPct: 9.1,
+			maxDrawdownUsdt: 50.78,
+			positiveFolds: 4,
+			totalFolds: 4,
+			tripleBarrier: {
+				totalTrades: 95,
+				tpHits: 40,
+				slHits: 45,
+				timeHits: 10,
+				avgMfeR: 2.3,
+				avgMaeR: -0.7,
+				avgRealizedR: 0.65,
+				avgExitEfficiency: 0.61,
+				prematureExitRate: 0.459,
+			},
+		},
+		folds: [],
+		bySymbol: [],
+		equityCurve: [],
+		recentTrades: [],
+	} as any;
+
+	// 5.1 Sends max_tokens >= 4096, response_format=json_object, and tripleBarrier in prompt
+	const requests: any[] = [];
+	const okDiag = await diagnoseQuantLabResult(mockResult, {
+		llmConfig: {
+			apiKey: "test-key",
+			baseUrl: "https://api.deepseek.com",
+			modelName: "deepseek-flash",
+		},
+		fetchImpl: (async (_url: any, init: any) => {
+			requests.push(JSON.parse(String(init.body)));
+			return new Response(
+				JSON.stringify({
+					choices: [
+						{
+							finish_reason: "stop",
+							message: {
+								content: JSON.stringify({
+									verdict: "pass",
+									headline: "策略稳健通过",
+									overfitRisk: "low",
+									overfitReason: "多折全正",
+									strengths: ["回撤可控"],
+									weaknesses: ["过早止盈率偏高"],
+									experiments: [
+										{
+											title: "测试保留原止损",
+											hypothesis: "降低过早止盈率",
+											patch: { postTp1StopMode: "keep_initial" },
+										},
+									],
+								}),
+							},
+						},
+					],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}) as any,
+	});
+	assert.equal(okDiag.source, "llm");
+	assert.equal(okDiag.verdict, "pass");
+	assert.equal(okDiag.experiments[0]?.resolvedConfig.postTp1StopMode, "keep_initial");
+	assert(requests[0].max_tokens >= 4096);
+	assert.deepEqual(requests[0].response_format, { type: "json_object" });
+	assert(String(requests[0].messages[1].content).includes("prematureExitRate"));
+
+	// 5.2 Gracefully retries without response_format if provider rejects it with HTTP 400
+	let calls = 0;
+	const retryDiag = await diagnoseQuantLabResult(mockResult, {
+		llmConfig: {
+			apiKey: "test-key",
+			baseUrl: "https://example.invalid/v1",
+			modelName: "custom-model",
+		},
+		fetchImpl: (async (_url: any, init: any) => {
+			calls += 1;
+			const body = JSON.parse(String(init.body));
+			if (calls === 1) {
+				assert.deepEqual(body.response_format, { type: "json_object" });
+				return new Response("response_format json_object is not supported", { status: 400 });
+			}
+			assert.equal(body.response_format, undefined);
+			return new Response(
+				JSON.stringify({
+					choices: [
+						{
+							finish_reason: "stop",
+							message: {
+								content: JSON.stringify({
+									verdict: "caution",
+									headline: "兼容降级成功",
+									overfitRisk: "medium",
+									overfitReason: "需更多样本",
+									strengths: [],
+									weaknesses: [],
+									experiments: [],
+								}),
+							},
+						},
+					],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}) as any,
+	});
+	assert.equal(calls, 2);
+	assert.equal(retryDiag.source, "llm");
+
+	// 5.3 Clear truncation warning if finish_reason=length exhausts reasoning_tokens
+	const truncDiag = await diagnoseQuantLabResult(mockResult, {
+		llmConfig: {
+			apiKey: "test-key",
+			baseUrl: "https://api.deepseek.com",
+			modelName: "deepseek-flash",
+		},
+		fetchImpl: (async () =>
+			new Response(
+				JSON.stringify({
+					choices: [{ finish_reason: "length", message: { content: "" } }],
+					usage: { completion_tokens_details: { reasoning_tokens: 4096 } },
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			)) as any,
+	});
+	assert.equal(truncDiag.source, "fallback");
+	assert(String(truncDiag.warning || "").includes("长度上限被截断"));
 }
 
 console.log("PASS phase3Integration.test.ts");

@@ -57,30 +57,57 @@ async function callOpenAiJson(
   }
   const fetchFn = deps.fetchImpl ?? globalThis.fetch;
   const endpoint = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-  const resp = await fetchFn(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${cfg.apiKey}`,
-    },
-    body: JSON.stringify({
+  const sendRequest = async (useJsonMode: boolean) => {
+    const payload: Record<string, unknown> = {
       model: cfg.modelName,
       temperature: 0.2,
-      max_tokens: 1400,
+      max_tokens: 4096,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
-    }),
-    signal: AbortSignal.timeout(35000),
-  });
+    };
+    if (useJsonMode) {
+      payload.response_format = { type: "json_object" };
+    }
+    return fetchFn(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(60_000),
+    });
+  };
+
+  let resp = await sendRequest(true);
+  if (!resp.ok && resp.status === 400) {
+    const firstErr = await resp.text().catch(() => "");
+    if (/response_format|json_object/i.test(firstErr)) {
+      resp = await sendRequest(false);
+    } else {
+      throw new Error(`LLM 请求失败 (HTTP ${resp.status}): ${firstErr.slice(0, 160)}`);
+    }
+  }
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
     throw new Error(`LLM 请求失败 (HTTP ${resp.status}): ${errText.slice(0, 160)}`);
   }
   const data = (await resp.json()) as any;
-  const content = String(data?.choices?.[0]?.message?.content || "");
-  return { json: extractJsonObject(content), model: cfg.modelName };
+  const choice = data?.choices?.[0];
+  const content = String(choice?.message?.content || "");
+  try {
+    return { json: extractJsonObject(content), model: cfg.modelName };
+  } catch (err) {
+    const finishReason = String(choice?.finish_reason || "");
+    const reasoningTokens = Number(data?.usage?.completion_tokens_details?.reasoning_tokens || 0);
+    if (finishReason === "length") {
+      const detail = reasoningTokens > 0 ? `（推理消耗 ${reasoningTokens} tokens）` : "";
+      throw new Error(`模型输出达到长度上限被截断${detail}，未能输出完整 JSON`);
+    }
+    throw err;
+  }
 }
 
 function fallbackParsePrompt(prompt: string, base: QuantLabBacktestConfig): QuantLabPromptParseResult {
@@ -297,7 +324,7 @@ export async function diagnoseQuantLabResult(
 ): Promise<QuantLabAiDiagnosis> {
   const systemPrompt = [
     "你是拥有十年加密货币永续合约实盘经验的首席量化研究员。请严格依据提供的真实回测统计数据做反过拟合评审，严禁编造或篡改任何数字。",
-    "评审重点：1) 样本笔数是否充足（<25 笔必须提示）；2) 多折牛熊一致性（k/N 折是否跨牛熊均正收益，是否只靠单边熊市/牛市）；3) 最大回撤与连亏承受度；4) 多空失衡与拖累币种；5) 提出 2~3 个可直接在回测引擎验证的对照实验 patch（每次只改 1~2 个核心变量，方便做消融实验）。",
+    "评审重点：1) 样本笔数是否充足（<25 笔必须提示）；2) 多折牛熊一致性（k/N 折是否跨牛熊均正收益，是否只靠单边熊市/牛市）；3) 最大回撤与连亏承受度；4) 多空失衡、拖累币种以及三重屏障过早止盈率（summary.tripleBarrier.prematureExitRate / exitEfficiency，如有）；5) 提出 2~3 个可直接在回测引擎验证的对照实验 patch（每次只改 1~2 个核心变量，仅使用 config 中已存在的合法字段，例如 tpRMultiple、slAtrMult、postTp1StopMode['breakeven'|'half_risk'|'keep_initial']、minAdx、minEr、keltnerMult、keltnerTrailAtr、symbols、riskPercent、maxConcurrent、postSlCooldownMinutes、allowCounterTrend 等）。",
     "只返回严格 JSON：",
     "{",
     "  \"verdict\": \"pass\" | \"caution\" | \"reject\",",

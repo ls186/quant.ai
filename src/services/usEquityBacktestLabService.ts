@@ -264,30 +264,57 @@ async function callOpenAiJson(
 	}
 	const fetchFn = deps.fetchImpl ?? globalThis.fetch;
 	const endpoint = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-	const resp = await fetchFn(endpoint, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Authorization: `Bearer ${cfg.apiKey}`,
-		},
-		body: JSON.stringify({
+	const sendRequest = async (useJsonMode: boolean) => {
+		const payload: Record<string, unknown> = {
 			model: cfg.modelName,
 			temperature: 0.2,
-			max_tokens: 1400,
+			max_tokens: 4096,
 			messages: [
 				{ role: "system", content: systemPrompt },
 				{ role: "user", content: userPrompt },
 			],
-		}),
-		signal: AbortSignal.timeout(35_000),
-	});
+		};
+		if (useJsonMode) {
+			payload.response_format = { type: "json_object" };
+		}
+		return fetchFn(endpoint, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${cfg.apiKey}`,
+			},
+			body: JSON.stringify(payload),
+			signal: AbortSignal.timeout(60_000),
+		});
+	};
+
+	let resp = await sendRequest(true);
+	if (!resp.ok && resp.status === 400) {
+		const firstErr = await resp.text().catch(() => "");
+		if (/response_format|json_object/i.test(firstErr)) {
+			resp = await sendRequest(false);
+		} else {
+			throw new Error(`LLM 请求失败 (HTTP ${resp.status}): ${firstErr.slice(0, 160)}`);
+		}
+	}
 	if (!resp.ok) {
 		const errText = await resp.text().catch(() => "");
 		throw new Error(`LLM 请求失败 (HTTP ${resp.status}): ${errText.slice(0, 160)}`);
 	}
 	const data = (await resp.json()) as any;
-	const content = String(data?.choices?.[0]?.message?.content || "");
-	return { json: extractJsonObject(content), model: cfg.modelName };
+	const choice = data?.choices?.[0];
+	const content = String(choice?.message?.content || "");
+	try {
+		return { json: extractJsonObject(content), model: cfg.modelName };
+	} catch (err) {
+		const finishReason = String(choice?.finish_reason || "");
+		const reasoningTokens = Number(data?.usage?.completion_tokens_details?.reasoning_tokens || 0);
+		if (finishReason === "length") {
+			const detail = reasoningTokens > 0 ? `（推理消耗 ${reasoningTokens} tokens）` : "";
+			throw new Error(`模型输出达到长度上限被截断${detail}，未能输出完整 JSON`);
+		}
+		throw err;
+	}
 }
 
 function fallbackParsePrompt(
