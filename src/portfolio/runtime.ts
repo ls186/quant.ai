@@ -14,6 +14,7 @@ import { quantEnvironment } from "../quant/environment";
 import { capturePortfolio } from "./capture";
 import type { PortfolioSnapshot } from "./snapshot";
 import { baseline, portfolioPrompt, adjudicate, type Verdict, type WaitObservation } from "./planner";
+import { retrieveCounterfactualCases } from "./counterfactualCases";
 import { configuration, claimCycle, recordPlan } from "./store";
 import { createLogger } from "../utils/loggerUtils";
 
@@ -25,6 +26,55 @@ type ModelResult = {
 	usage: unknown;
 	finishReason?: string;
 };
+
+const REPAIRABLE_ADJUDICATION_ERRORS = new Set([
+	"invalid_plan",
+	"selection_conflict",
+	"unbound_evidence",
+	"review_scope",
+	"candidate_scope",
+	"order_scope",
+	"exit_evidence",
+	"invalid_wait",
+	"invalid_review_rule",
+	"entry_method",
+]);
+const MIN_REPAIR_TTL_MS = 15_000;
+
+function buildRepairPrompt(
+	basePrompt: string,
+	errorCode: string,
+	snapshot: PortfolioSnapshot,
+): string {
+	const hints: Record<string, string> = {
+		selection_conflict:
+			"choices 中 action=select 的数量最多为 1；恰有 1 个 select 时 preferred 必须严格等于该 candidateId，0 个 select 时 preferred 只能填 cash 或 keep。",
+		unbound_evidence:
+			"snapshotId 必须原样等于当前快照 snapshotId，且顶层 evidenceIds 只能从“可引用证据”数组中挑选，不可填入 candidateId、ruleId 或自造字符串。",
+		candidate_scope:
+			"choices 必须逐一、无遗漏、无重复地覆盖“必评候选清单”中的全部 candidateId。",
+		review_scope:
+			"reviews 必须恰好覆盖每个 manageable=true 的持仓 positionUid，不得遗漏或多余。",
+		order_scope:
+			"orderReviews 必须恰好覆盖所有 owner=ai 且 status=resting 的挂单，且至多修改 1 笔。",
+		exit_evidence:
+			"每条 review 的 thesis 必须复制持仓的 exitEvidence，evidenceIds=[evidenceId]；仅 invalidated 允许 close，仅 weakening/invalidated 允许 reduce 并附带 reduction。",
+		invalid_wait:
+			"仅 action=wait 时必须复制候选的 ruleId 并填写 waitFor；select 和 reject 禁止携带 ruleId 或 waitFor。",
+		invalid_review_rule:
+			"nextReviewRuleId 只能填 periodic 或某个 action=wait 项的 ruleId。",
+		entry_method:
+			"仅 action=select 允许填写 execution；选择 gtx 时必须满足候选提供有效 makerPrice 且允许挂单。",
+		invalid_plan:
+			"输出 JSON 未通过严格 Schema 校验，请检查必填字段、枚举值和禁止额外字段约束（不要用 null 占位）。",
+	};
+	const detail = hints[errorCode] ?? hints.invalid_plan;
+	return (
+		basePrompt +
+		`\n\n【格式与约束纠错重试】你上一轮输出的 JSON 未通过校验（错误码：${errorCode}，snapshotId=${snapshot.snapshotId}）。` +
+		`${detail} 请直接重新输出唯一一个完整、合法的严格 JSON 对象，不要附加任何解释或 Markdown。`
+	);
+}
 // Read only the most recent eligible decision in this environment, epoch and mode.
 // Never relay old model prose, prior signal permissions or executable identifiers.
 export async function recentWaits(db:Client,s:PortfolioSnapshot):Promise<WaitObservation[]> {
@@ -102,10 +152,46 @@ export async function evaluatePortfolio(
 			};
 		}
 		const prior=await recentWaits(db,s).catch(()=>[]);
+		const counterfactualCases = s.policy.counterfactualRecall
+			? await retrieveCounterfactualCases(db, s, {
+					candidateRulePickId: rules.choices.find((c) => c.action === "select")
+						?.candidateId,
+				}).catch(() => [])
+			: [];
 		if(deps.now()>=s.expiresAt)throw Error("stale_plan");
+		const basePrompt = portfolioPrompt(s, prior, counterfactualCases);
+		const parseAndValidate = (rawResult: ModelResult) => {
+			if (rawResult.finishReason !== undefined && rawResult.finishReason !== "stop") {
+				reason =
+					rawResult.finishReason === "length"
+						? "portfolio_output_truncated"
+						: "portfolio_incomplete";
+				throw Error(reason);
+			}
+			if (!rawResult.text.trim()) {
+				reason = "portfolio_empty_response";
+				throw Error(reason);
+			}
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(rawResult.text);
+			} catch (parseErr) {
+				return { ok: false as const, parsed: undefined, error: parseErr };
+			}
+			try {
+				return {
+					ok: true as const,
+					parsed,
+					verdict: adjudicate(s, parsed, deps.now()),
+				};
+			} catch (adjErr) {
+				return { ok: false as const, parsed, error: adjErr };
+			}
+		};
+
 		reason = "portfolio_provider_failed";
 		started = true;
-		result = await deps.complete(portfolioPrompt(s,prior));
+		result = await deps.complete(basePrompt);
 		if (result.finishReason !== undefined && result.finishReason !== "stop") {
 			reason =
 				result.finishReason === "length"
@@ -122,10 +208,51 @@ export async function evaluatePortfolio(
 		reason = "portfolio_invalid_plan";
 		let verdict: Verdict;
 		let parsedProposal: unknown;
-		try {
-			parsedProposal = JSON.parse(result.text);
-			verdict = adjudicate(s, parsedProposal, deps.now());
-		} catch (error) {
+		let attempt = parseAndValidate(result);
+		parsedProposal = attempt.parsed;
+		if (
+			!attempt.ok &&
+			parsedProposal &&
+			typeof parsedProposal === "object" &&
+			!Array.isArray(parsedProposal) &&
+			attempt.error instanceof Error &&
+			REPAIRABLE_ADJUDICATION_ERRORS.has(attempt.error.message) &&
+			s.expiresAt - deps.now() >= MIN_REPAIR_TTL_MS
+		) {
+			const repairCode = attempt.error.message;
+			logger.warn("组合计划触发单次纠错重试", {
+				cycleId: s.snapshotId,
+				error: repairCode,
+				remainingTtlMs: s.expiresAt - deps.now(),
+			});
+			reason = "portfolio_changed";
+			await deps.assertCurrent();
+			reason = "portfolio_provider_failed";
+			const repairedResult = await deps.complete(
+				buildRepairPrompt(basePrompt, repairCode, s),
+			);
+			result = repairedResult;
+			if (result.finishReason !== undefined && result.finishReason !== "stop") {
+				reason =
+					result.finishReason === "length"
+						? "portfolio_output_truncated"
+						: "portfolio_incomplete";
+				throw Error(reason);
+			}
+			if (!result.text.trim()) {
+				reason = "portfolio_empty_response";
+				throw Error(reason);
+			}
+			reason = "portfolio_changed";
+			await deps.assertCurrent();
+			reason = "portfolio_invalid_plan";
+			attempt = parseAndValidate(result);
+			parsedProposal = attempt.parsed;
+		}
+		if (attempt.ok) {
+			verdict = attempt.verdict;
+		} else {
+			const error = attempt.error;
 			if (
 				error instanceof Error &&
 				/^(?:entry_[a-z_]+|review_scope|order_scope|candidate_scope|exit_evidence|invalid_wait|invalid_review_rule|selection_conflict|stale_plan|unbound_evidence)$/.test(

@@ -702,6 +702,7 @@ export class BinanceClient {
                 v: String(row[5]),
                 sum: String(row[6] ?? 0),
                 confirm: row[7],
+                ...(row[8] !== undefined && row[8] !== null ? { tbv: String(row[8]) } : {}),
               }));
             }
           }
@@ -738,7 +739,16 @@ export class BinanceClient {
         logger.debug(`Binance 滚动 K 线补读失败 ${contract} ${interval}`, error);
       }
     }
-    return (data || []).map((c: any) => ({ t: Math.floor((c[0] as number) / 1000), o: String(c[1]), h: String(c[2]), l: String(c[3]), c: String(c[4]), v: String(c[5]), sum: String(c[7]) }));
+    return (data || []).map((c: any) => ({
+      t: Math.floor((c[0] as number) / 1000),
+      o: String(c[1]),
+      h: String(c[2]),
+      l: String(c[3]),
+      c: String(c[4]),
+      v: String(c[5]),
+      sum: String(c[7]),
+      ...(c[9] !== undefined && c[9] !== null ? { tbv: String(c[9]) } : {}),
+    }));
   }
 
   private dashboardBalance(account: any) {

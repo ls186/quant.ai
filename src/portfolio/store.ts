@@ -1,4 +1,5 @@
 import {archiveSchema,readSnapshots} from "../database/portfolioArchive";
+import { COUNTERFACTUAL_CASES_SCHEMA } from "./counterfactualCases";
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { quantEnvironment } from "../quant/environment";
@@ -47,6 +48,9 @@ export async function saveConfiguration(
 		// Older clients may omit new settings. Never reset an explicit trigger on an unrelated save.
 		value.policy.trigger ??= current.policy.trigger ?? "periodic";
 		value.policy.resting ??= current.policy.resting ?? false;
+		if (value.policy.counterfactualRecall === undefined && current.policy.counterfactualRecall !== undefined) {
+			value.policy.counterfactualRecall = current.policy.counterfactualRecall;
+		}
 		for (const key of [portfolioKey, "audit:portfolio:" + value.epoch])
 			await tx.execute({
 				sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
@@ -85,6 +89,7 @@ export function initPortfolio(db: Client) {
     quantity REAL NOT NULL,remaining REAL NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,
     created INTEGER NOT NULL,updated INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS active_reservations ON account_risk_reservations(environment,status);
+   ${COUNTERFACTUAL_CASES_SCHEMA}
    ${archiveSchema}
   `)
 			.catch((e) => {

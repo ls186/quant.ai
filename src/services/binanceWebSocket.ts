@@ -228,8 +228,8 @@ export class BinanceWebSocketClient {
         const ch = `kline_${interval}`;
         const key = this.key(ch, symbol);
         const existing = this.candleCache.get(key);
-        const row = data.k; // 中文注释：按最新一根覆盖/插入
-        const k = [row.t, row.o, row.h, row.l, row.c, row.v, row.q, row.x];
+        const row = data.k; // 中文注释：按最新一根覆盖/插入，索引 8 保留主动买入基础量(V)用于 CVD
+        const k = [row.t, row.o, row.h, row.l, row.c, row.v, row.q, row.x, row.V];
         if (existing) {
           const idx = existing.data.findIndex(c => c[0] === row.t);
           if (idx >= 0) existing.data[idx] = k; else {

@@ -6,7 +6,7 @@
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261218-analytics2">
+        <link rel="preload" as="script" href="/js/main.js?v=20261218-micro-p3">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261216-kline-extrema1">
@@ -723,6 +723,7 @@
                                                 <option value="1d">1d</option>
                                             </select>
                                             </label>
+                                            <button id="trade-chart-vp-toggle" type="button" class="cyber-btn" aria-pressed="false" title="叠加成交量分布 POC / VAH / VAL 价值区参考线" data-i18n>VP 价值区</button>
                                             <button id="trade-chart-refresh" type="button" class="cyber-btn">刷新</button>
                                         </div>
                                         <div class="trade-tools-status">
@@ -1312,6 +1313,7 @@
       <label class="cfg-item"><span class="stat-label">Keltner 突破追踪子引擎</span><select class="cyber-input" id="midterm-4h-cfg-keltner"><option value="true">开启（Chandelier 2.8ATR）</option><option value="false">关闭</option></select></label>
       <label class="cfg-item"><span class="stat-label">EMA20 被动回踩子引擎</span><select class="cyber-input" id="midterm-4h-cfg-ema20"><option value="true">开启（GTX 挂单）</option><option value="false">关闭</option></select></label>
       <label class="cfg-item"><span class="stat-label">资金费率拥挤度滤网</span><select class="cyber-input" id="midterm-4h-cfg-funding-filter"><option value="z_block">30D Z-Score 硬拦截（Z>2.0 / |FR|>0.04%）</option><option value="abs_block">绝对费率硬拦截（|FR|>0.04%）</option><option value="z_half">Z-Score 软缩仓（Z>1.8 减半）</option><option value="off">关闭滤网</option></select></label>
+      <label class="cfg-item"><span class="stat-label"><span data-i18n>TP1 平半后余仓止损</span></span><select class="cyber-input" id="midterm-4h-cfg-post-tp1-stop"><option value="breakeven" data-i18n>含费保本（默认）</option><option value="half_risk" data-i18n>收紧至 -0.5R</option><option value="keep_initial" data-i18n>保留原结构止损</option></select></label>
       <label class="cfg-item"><span class="stat-label">4H 共振反转中途离场</span><select class="cyber-input" id="midterm-4h-cfg-reversal-exit"><option value="true">开启（BTC+本币双确认）</option><option value="false">关闭（仅 TP/SL/168h）</option></select></label>
       <label class="cfg-item"><span class="stat-label">监控币种池（逗号分隔，BTC 仅作宏观滤网）</span><input class="cyber-input" id="midterm-4h-cfg-symbols" type="text" maxlength="120" value="ETH,SOL,BNB,XRP,DOGE,ADA,ZEC" autocomplete="off" spellcheck="false" /></label>
       <label class="cfg-item"><span class="stat-label">单笔止损风险占比（%，0.2–1.5）</span><input class="cyber-input" id="midterm-4h-cfg-risk" type="number" min="0.2" max="1.5" step="0.1" value="1.0" /></label>
@@ -2781,6 +2783,14 @@
                                                 <option value="true" data-i18n>已开启</option>
                                             </select>
                                             <small data-i18n>周期计划指定等待条件后，价格改善可触发一次新评估，允许重新决策开仓。</small>
+                                        </label>
+                                        <label class="cfg-item"><span class="stat-label"><span data-i18n>反事实决策档案对照</span></span>
+                                            <select id="portfolio-counterfactualRecall" class="cyber-input" disabled>
+                                                <option value="false" data-i18n>已关闭</option>
+                                                <option value="true" data-i18n>已开启</option>
+                                            </select>
+                                            <small data-i18n>决策时检索最多 3 正 + 3 负已结算相似历史归因样本（deltaR），只读参考不干扰硬风控。</small>
+                                            <small id="portfolio-cf-stats" class="mono"></small>
                                         </label>
                                         <label class="cfg-item"><span class="stat-label"><span data-i18n>组合决策路径</span></span>
                                             <select id="portfolio-mode" class="cyber-input" disabled>
@@ -4955,8 +4965,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261218-analytics1"></script>
-    <script src="/locales/modules-en-US.js?v=20261218-dual4hp0"></script>
+    <script src="/locales/en-US.js?v=20261218-micro-p3"></script>
+    <script src="/locales/modules-en-US.js?v=20261218-micro-p3"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5890,11 +5900,11 @@
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261215-equity11"></script>
+    <script src="/js/portfolio.js?v=20261218-micro-p3"></script>
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
-    <script src="/js/config-help.js?v=20261214-integrated"></script>
-    <script src="/js/main.js?v=20261218-analytics2"></script>
+    <script src="/js/config-help.js?v=20261218-micro-p3"></script>
+    <script src="/js/main.js?v=20261218-micro-p3"></script>
     <script src="/js/us-equity-perp.js?v=20261218-chartui2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
@@ -5903,8 +5913,8 @@
     <script src="/js/ai-efficiency-report.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
-    <script src="/js/midterm-4h-panel.js?v=20261218-dual4hp0"></script>
-    <script src="/js/quant-lab-backtest.js?v=20261218-analytics1"></script>
+    <script src="/js/midterm-4h-panel.js?v=20261218-micro-p3"></script>
+    <script src="/js/quant-lab-backtest.js?v=20261218-micro-p3"></script>
     <script src="/js/us-equity-backtest.js?v=20261218-analytics1"></script>
     <script src="/js/analytics-panel.js?v=20261218-analytics2"></script>
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>

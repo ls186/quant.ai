@@ -98,6 +98,7 @@
         if (el('cfg-keltner')) el('cfg-keltner').value = data.config?.keltnerEnabled === false ? 'false' : 'true';
         if (el('cfg-ema20')) el('cfg-ema20').value = data.config?.ema20Enabled === false ? 'false' : 'true';
         if (el('cfg-funding-filter') && data.config?.fundingFilterMode) el('cfg-funding-filter').value = data.config.fundingFilterMode;
+        if (el('cfg-post-tp1-stop') && data.config?.postTp1StopMode) el('cfg-post-tp1-stop').value = data.config.postTp1StopMode;
         if (el('cfg-reversal-exit')) el('cfg-reversal-exit').value = data.config?.reversalExitEnabled === false ? 'false' : 'true';
         if (el('cfg-symbols') && Array.isArray(data.config?.symbols)) el('cfg-symbols').value = data.config.symbols.join(',');
         if (el('cfg-risk') && data.config?.riskPercent !== undefined) el('cfg-risk').value = String(data.config.riskPercent);
@@ -120,6 +121,7 @@
             const maxSameSide = cfg.maxSameSide ?? 3;
             const riskPct = Number.isFinite(Number(cfg.riskPercent)) ? Number(cfg.riskPercent).toFixed(1) : '1.0';
             const frLabel = cfg.fundingFilterMode === 'off' ? '费率滤网关' : cfg.fundingFilterMode === 'abs_block' ? '费率>0.04%拦截' : cfg.fundingFilterMode === 'z_half' ? '费率Z>1.8减半' : '费率Z>2.0拦截';
+            const postTp1Label = cfg.postTp1StopMode === 'keep_initial' ? '原止损' : cfg.postTp1StopMode === 'half_risk' ? '-0.5R' : '保本';
             const modeLabel = cfg.keltnerEnabled !== false && cfg.ema20Enabled !== false
                 ? '双引擎协同'
                 : cfg.keltnerEnabled !== false
@@ -132,7 +134,7 @@
                 metricCard(
                     '双引擎策略与滤网',
                     modeLabel,
-                    `Keltner ${cfg.keltnerMult ?? 2.2}ATR / Trail ${cfg.keltnerTrailAtr ?? 2.8}ATR · EMA20 2R平半/${cfg.tpRMultiple ?? 4}R · ${frLabel}`,
+                    `Keltner ${cfg.keltnerMult ?? 2.2}ATR / Trail ${cfg.keltnerTrailAtr ?? 2.8}ATR · EMA20 2R平半(${postTp1Label})/${cfg.tpRMultiple ?? 4}R · ${frLabel}`,
                 ),
             );
         }
@@ -271,6 +273,7 @@
             keltnerEnabled: el('cfg-keltner')?.value !== 'false',
             ema20Enabled: el('cfg-ema20')?.value !== 'false',
             fundingFilterMode: el('cfg-funding-filter')?.value || 'z_block',
+            postTp1StopMode: el('cfg-post-tp1-stop')?.value || 'breakeven',
             reversalExitEnabled: el('cfg-reversal-exit')?.value === 'true',
             symbols: el('cfg-symbols')?.value || '',
             riskPercent: Number(el('cfg-risk')?.value),

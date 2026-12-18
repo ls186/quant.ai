@@ -43,6 +43,7 @@ import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
 
 import { createLogger } from "../utils/loggerUtils";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
+import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
 import {
@@ -267,6 +268,39 @@ function getPartialProfitConfig() {
 }
 
 /**
+ * When TP1 partial-profit tightens stop loss (breakeven or -0.5R), also monotonically tighten
+ * any existing `manualProtection.stopLoss` (including `exchange_manual`) inside `intent_note`
+ * so `nativeProtection.ts` will immediately sync the tightened native stop instead of pinning
+ * the stale manual stop price.
+ */
+export function syncTightenedStopToManualProtectionNote(
+  rawNote: unknown,
+  side: "long" | "short",
+  nextStopPrice: number,
+): string | null {
+  if (!rawNote || !Number.isFinite(nextStopPrice) || nextStopPrice <= 0) return null;
+  try {
+    const parsed = typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const mp = (parsed as any).manualProtection;
+    if (!mp || typeof mp !== "object") return null;
+    const prevManualStop = Number(mp.stopLoss);
+    if (!Number.isFinite(prevManualStop) || prevManualStop <= 0) return null;
+    const tighter = side === "long" ? nextStopPrice > prevManualStop : nextStopPrice < prevManualStop;
+    if (!tighter) return null;
+    return JSON.stringify({
+      ...(parsed as Record<string, unknown>),
+      manualProtection: {
+        ...mp,
+        stopLoss: nextStopPrice,
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 检查所有持仓的分批止盈条件
  */
 export async function runPartialProfitCheck(positionsSnapshot?: any[], options: TradeActionMonitorOptions = {}): Promise<TradeActionIntent[]> {
@@ -275,12 +309,10 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
     return tradeActionIntents;
   }
   
-  // 检查是否启用代码级分批止盈
+  // 检查是否启用通用代码级分批止盈（4H 中长线独立量化引擎的 +2.0R TP1 不受主 AI 策略此开关连坐控制）
   const autoCloseEnabled = isPartialProfitEnabled();
   if (!autoCloseEnabled) {
-    // 未启用，不执行自动平仓
     partialMonitorHistory.clear();
-    return tradeActionIntents;
   }
   
   try {
@@ -324,7 +356,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
     
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
-      if (isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+      if (!logicalPosition.localRow || isExternalObserveOnlyPosition(logicalPosition.localRow)) {
         continue;
       }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
@@ -370,14 +402,22 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
         continue;
       }
 
-      // 4H 中长线趋势引擎专属 TP1 分批止盈（+2.0R 平 50% 落袋 + 含费保本 + 同步 Binance 原生止损），
+      // 4H 中长线趋势引擎专属 TP1 分批止盈（+2.0R 平 50% 落袋 + 按模式处理余仓止损 + 同步 Binance 原生止损），
       // 绝不落入下方通用固定 ROI% 分批逻辑。
       if (ownership.allowMidTerm4hTp1) {
         partialMonitorHistory.delete(historyKey);
+        if (resolveManualTimeoutOverride(logicalPosition.localRow?.intent_note, 168, logicalPosition.openedAtMs || now).pauseAutoManage) {
+          continue;
+        }
         if (![entryPrice, currentPrice, leverage].every(value => Number.isFinite(value) && value > 0)) continue;
         const alreadyClosed4h = positionUid ? logicalPosition.partialClosePercentage : dbPartialCloseMap.get(symbol) || 0;
         let quanto4h = 1;
         try { quanto4h = await getQuantoMultiplier(`${symbol}_USDT`); } catch {}
+        const rawPostTp1Mode = (
+          await getRuntimeString("MIDTERM_4H_POST_TP1_STOP_MODE", process.env.MIDTERM_4H_POST_TP1_STOP_MODE || "breakeven")
+        ).trim().toLowerCase();
+        const postTp1StopMode: "breakeven" | "half_risk" | "keep_initial" =
+          rawPostTp1Mode === "keep_initial" || rawPostTp1Mode === "half_risk" ? rawPostTp1Mode : "breakeven";
         const plan4h = evaluateMidTerm4hPartialTpPlan({
           side,
           entryPrice,
@@ -391,6 +431,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           closePercent: 50,
           breakevenBufferPct: 0.15,
           minSliceNotionalUsdt: 5.5,
+          postTp1StopMode,
         });
         if (!plan4h.triggered) continue;
         const lock4h = tryAcquireSymbolActionLock(actionKey, "midterm-4h-partial-profit");
@@ -399,8 +440,14 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           continue;
         }
         const pnlPercent4h = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
+        const stopModeText =
+          postTp1StopMode === "keep_initial"
+            ? "保留原结构止损"
+            : postTp1StopMode === "half_risk"
+              ? "收紧余仓止损至 -0.5R"
+              : "推余仓至含费保本";
         logger.warn(
-          `【4H趋势TP1落袋】${symbol} ${side} 触及 +${plan4h.rMultiple?.toFixed(2)}R (触发价=${plan4h.triggerPrice?.toFixed(4)}, 当前=${currentPrice.toFixed(4)})，平仓 ${plan4h.closePercent}% 并推余仓至保本`,
+          `【4H趋势TP1落袋】${symbol} ${side} 触及 +${plan4h.rMultiple?.toFixed(2)}R (触发价=${plan4h.triggerPrice?.toFixed(4)}, 当前=${currentPrice.toFixed(4)})，平仓 ${plan4h.closePercent}% 并${stopModeText}`,
         );
         tradeActionIntents.push(createTradeActionIntent({
           cycleId: options.cycleId,
@@ -414,7 +461,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           percentage: plan4h.closePercent,
           force: false,
           reasonCode: "midterm_4h_tp1_2r",
-          message: `4H 趋势达 +${plan4h.rMultiple?.toFixed(2)}R，平半落袋 ${plan4h.closePercent}% 并推余仓至含费保本`,
+          message: `4H 趋势达 +${plan4h.rMultiple?.toFixed(2)}R，平半落袋 ${plan4h.closePercent}% 并${stopModeText}`,
           metadata: {
             stage: "midterm_4h_tp1_2r",
             pnlPercent: pnlPercent4h,
@@ -463,11 +510,22 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           try {
             const targetId = positionUid || logicalPosition.localRow?.id || null;
             if (targetId !== null) {
+              const updatedIntentNote = syncTightenedStopToManualProtectionNote(
+                logicalPosition.localRow?.intent_note,
+                side,
+                plan4h.breakevenStopPrice,
+              );
               await dbClient.execute({
-                sql: positionUid
-                  ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                  : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-                args: [plan4h.breakevenStopPrice, targetId],
+                sql: updatedIntentNote !== null
+                  ? (positionUid
+                      ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                      : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
+                  : (positionUid
+                      ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                      : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
+                args: updatedIntentNote !== null
+                  ? [plan4h.breakevenStopPrice, updatedIntentNote, targetId]
+                  : [plan4h.breakevenStopPrice, targetId],
               });
               logger.warn(
                 `【4H趋势TP1保本】${symbol} ${side} 余仓止损已单向收紧至 ${plan4h.breakevenStopPrice.toFixed(6)} (原止损=${logicalPosition.stopLoss ?? "无"})，正在同步交易所原生止损`,
@@ -482,6 +540,10 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
             logger.warn(`${symbol} 4H TP1 后保本止损写入失败（不影响已成交平半）: ${beErr?.message || beErr}`);
           }
         }
+        continue;
+      }
+
+      if (!autoCloseEnabled) {
         continue;
       }
       
@@ -729,11 +791,22 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
               try {
                 const targetId = positionUid || logicalPosition.localRow?.id || null;
                 if (targetId !== null) {
+                  const updatedIntentNote = syncTightenedStopToManualProtectionNote(
+                    logicalPosition.localRow?.intent_note,
+                    side,
+                    beDecision.stopPrice,
+                  );
                   await dbClient.execute({
-                    sql: positionUid
-                      ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                      : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-                    args: [beDecision.stopPrice, targetId],
+                    sql: updatedIntentNote !== null
+                      ? (positionUid
+                          ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                          : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
+                      : (positionUid
+                          ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                          : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
+                    args: updatedIntentNote !== null
+                      ? [beDecision.stopPrice, updatedIntentNote, targetId]
+                      : [beDecision.stopPrice, targetId],
                   });
                   logger.warn(
                     `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +

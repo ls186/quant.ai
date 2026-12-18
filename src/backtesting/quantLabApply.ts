@@ -243,6 +243,17 @@ export async function previewQuantLabApply(
         fallback: "4",
         kind: "number",
       },
+      ...(cfg.postTp1StopMode
+        ? [
+            {
+              key: "MIDTERM_4H_POST_TP1_STOP_MODE",
+              label: "4H 平半后余仓止损模式",
+              nextValue: cfg.postTp1StopMode,
+              fallback: "breakeven",
+              kind: "lower" as const,
+            },
+          ]
+        : []),
       {
         key: "MIDTERM_4H_TREND_TTL_HOURS",
         label: "4H 被动挂单 TTL（小时）",

@@ -36,6 +36,12 @@ import type { StrategyParams, TradingStrategy } from '../strategies/types';
 import { createLogger } from '../utils/loggerUtils';
 import { invalidateRuntimeConfigCache } from '../utils/runtimeConfig';
 import type { TradePerformanceSummary } from './tradePerformanceService';
+import {
+	computeTripleBarrierSample,
+	summarizeTripleBarrier,
+	type TripleBarrierSample,
+	type TripleBarrierSummary,
+} from './tripleBarrierDiagnostics';
 
 const logger = createLogger({ name: 'intelligent-backtest', level: 'info' });
 const dbClient = createClient({
@@ -292,6 +298,7 @@ export interface BacktestMetrics {
 	avgFeeCostPct?: number;
 	avgGrossExecutionReturnPct?: number;
 	signalFunnel?: BacktestSignalFunnel;
+	tripleBarrier?: TripleBarrierSummary;
 }
 
 export interface BacktestSignalFunnel {
@@ -348,6 +355,7 @@ export interface BacktestTradeSample {
 	exitReason: BacktestPositionOutcome['reason'];
 	maxFavorablePct: number;
 	maxAdversePct: number;
+	tripleBarrier?: TripleBarrierSample;
 	grade: Grade;
 	score: number;
 	matchedFilters: string[];
@@ -1584,6 +1592,7 @@ interface BacktestPositionOutcome {
 	slippageCostPct: number;
 	feeCostPct?: number;
 	grossExecutionReturnPct?: number;
+	tripleBarrier?: TripleBarrierSample;
 }
 
 type BacktestLot = { entry: number; weight: number };
@@ -2083,11 +2092,33 @@ function simulatePositionLifecycle(
 		events.at(-1)!.type = 'horizon';
 	}
 
+	const initialStopMarginPct = Math.abs(getStopLossThreshold(params, leverage));
+	const riskPriceFrac = initialStopMarginPct > 0 ? initialStopMarginPct / (100 * leverage) : 0;
+	const firstPartialPct = params.partialTakeProfit?.stage1?.trigger;
+	const tpMarginPct =
+		Number.isFinite(firstPartialPct) && firstPartialPct >= initialStopMarginPct
+			? firstPartialPct
+			: initialStopMarginPct * 1.5;
+	const tpPriceFrac = tpMarginPct > 0 ? tpMarginPct / (100 * leverage) : 0;
+	const realizedReturnPct = realized - exitFees;
+	const tripleBarrier =
+		riskPriceFrac > 0 && tpPriceFrac > 0 && maxIndex > entryIndex
+			? computeTripleBarrierSample({
+					direction,
+					entryPrice: entryExecutionPrice,
+					stopPrice: entryExecutionPrice * (1 + (direction === 'long' ? -1 : 1) * riskPriceFrac),
+					tpPrice: entryExecutionPrice * (1 + (direction === 'long' ? 1 : -1) * tpPriceFrac),
+					futureCandles: candles.slice(entryIndex + 1, maxIndex + 1),
+					realizedMarginReturnPct: realizedReturnPct,
+					leverage,
+				}) ?? undefined
+			: undefined;
+
 	return {
 		equityPath,
 		events,
 		reservedMarginWeight,
-		returnPct: realized - exitFees,
+		returnPct: realizedReturnPct,
 		reason,
 		entryPrice: entryExecutionPrice,
 		exitIndex,
@@ -2102,6 +2133,7 @@ function simulatePositionLifecycle(
 		slippageCostPct,
 		feeCostPct: entryFees + exitFees,
 		grossExecutionReturnPct,
+		...(tripleBarrier ? { tripleBarrier } : {}),
 	};
 }
 
@@ -2797,6 +2829,7 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 		exitReason: trade.outcome.reason,
 		maxFavorablePct: trade.outcome.maxFavorablePct,
 		maxAdversePct: trade.outcome.maxAdversePct,
+		...(trade.outcome.tripleBarrier ? { tripleBarrier: trade.outcome.tripleBarrier } : {}),
 		grade: trade.grade,
 		score: trade.score,
 		matchedFilters: trade.matchedFilters,
@@ -2827,6 +2860,9 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 		legacyScore,
 	});
 	const monteCarloValidation = buildMonteCarloValidation(returns, input);
+	const tripleBarrierSummary = summarizeTripleBarrier(
+		realizedTrades.map((t) => t.outcome.tripleBarrier),
+	);
 
 	return {
 		proposal,
@@ -2878,6 +2914,7 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 			avgFeeCostPct: trades ? realizedTrades.reduce((sum, t) => sum + (t.outcome.feeCostPct ?? 0), 0) / trades : 0,
 			avgGrossExecutionReturnPct: trades ? realizedTrades.reduce((sum, t) => sum + (t.outcome.grossExecutionReturnPct ?? 0), 0) / trades : 0,
 			signalFunnel,
+			...(tripleBarrierSummary ? { tripleBarrier: tripleBarrierSummary } : {}),
 		},
 	};
 }

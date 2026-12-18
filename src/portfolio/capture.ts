@@ -19,6 +19,7 @@ import {
 	type LogicalPositionRow,
 } from "../utils/logicalPositionMonitorUtils";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
+import { readOptionsMacroContext } from "../services/optionsMacroService";
 import { readContractQuantityRules } from "../utils/orderUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import {
@@ -606,6 +607,12 @@ export async function capturePortfolio(input: {
 	const makerEnabled = policy.resting === true &&
 		(await getRuntimeString("LLM_RESTING_LIMIT_ORDER_ENABLED", process.env.LLM_RESTING_LIMIT_ORDER_ENABLED || "false"))
 			.trim().toLowerCase() === "true";
+	const optionsMacroEnabled =
+		(await getRuntimeString("PORTFOLIO_OPTIONS_MACRO_ENABLED", process.env.PORTFOLIO_OPTIONS_MACRO_ENABLED || "false"))
+			.trim().toLowerCase() === "true";
+	const optionsMacro = optionsMacroEnabled
+		? await readOptionsMacroContext({ now: now() }).catch(() => null)
+		: null;
 	if (event.blocked) blocks.push("event_risk");
 	if (input.reviewOnly) blocks.push("review_only");
 	if (halt || mode !== "normal") blocks.push("account_halt");
@@ -616,6 +623,7 @@ export async function capturePortfolio(input: {
 			policy,
 			cycle,
 			makerEnabled,
+			...(optionsMacro ? { optionsMacro } : {}),
 			signalBatch: input.signalBatch,
 			reviewSignals: input.reviewSignals,
 			recheck: input.recheck,

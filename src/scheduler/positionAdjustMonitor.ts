@@ -512,7 +512,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 		const actedSymbols = new Set<string>();
 
 		for (const position of logicalPositions) {
-			if (isExternalObserveOnlyPosition(position.localRow)) continue;
+			if (!position.localRow || isExternalObserveOnlyPosition(position.localRow)) continue;
 			const { symbol, side, quantity, entryPrice, currentPrice, leverage } = position;
 			const now = Date.now();
 			const actionKey = position.key;

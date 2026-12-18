@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CounterfactualReferenceItem } from "./counterfactualCases";
 import type { PortfolioSnapshot } from "./snapshot";
 import { allocate, digest } from "./policy";
 
@@ -99,7 +100,11 @@ export function comparison(s:PortfolioSnapshot, prior:WaitObservation[] = []) {
 	});
 }
 
-export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = []) {
+export function portfolioPrompt(
+	s: PortfolioSnapshot,
+	prior: WaitObservation[] = [],
+	counterfactualCases: CounterfactualReferenceItem[] = [],
+) {
 	const { environment, epoch, policyHash, cycle, excluded, ...facts } = s;
 	const compared=s.blocks.length ? [] : comparison(s,prior);
 	const repeat=compared.some(c=>c.previousWait);
@@ -116,7 +121,7 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 			"候选对照："+JSON.stringify(compared),
 		] : []),
 		...(s.policy.waitRecheck && /^\d+$/.test(s.cycle) ? ["仅当价格向有利方向回调后值得重新判断时，nextReviewRuleId 才选择一个 wait 的 ruleId，否则填 periodic。复评将读取新行情并重新核验预算。"] : []),
-		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
+		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。universe 中的 microstructure（动态成交量分布 vp 的价值区位置/迁移/冻结区接纳或拒绝事件，以及主动成交 flow 的失衡度/CVD背离）以及可选 optionsMacro（BTC/ETH 期权 ATM IV、RR25 偏度、MaxPain、PCR 与 OI 墙）均为客观背景参考证据，缺失不等于零，不得按期权墙单凭推断方向，禁止与收益率或扫描信号重复计票。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
 		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause、减仓或平仓时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		s.policy.resting
@@ -135,6 +140,31 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 								symbol: c.quote.symbol,
 								side: c.quote.side,
 								ruleId: c.ruleId,
+							})),
+						),
+				]
+			: []),
+		...(counterfactualCases.length
+			? [
+					"历史反事实决策档案（仅列已结算相似环境下的原动作与相对不动的净差 deltaR；不含事后教训指令，不保证重现，仅供参考）：" +
+						JSON.stringify(
+							counterfactualCases.map((item) => ({
+								symbol: item.symbol,
+								side: item.side,
+								polarity: item.polarity,
+								sim: item.similarity,
+								action: item.action,
+								...(item.execution ? { execution: item.execution } : {}),
+								reasonCode: item.reasonCode,
+								stance: item.stance,
+								deltaR: item.deltaR,
+								...(item.executionDeltaR !== null
+									? { executionDeltaR: item.executionDeltaR }
+									: {}),
+								...(item.mfeR !== null ? { mfeR: item.mfeR } : {}),
+								...(item.maeR !== null ? { maeR: item.maeR } : {}),
+								...(item.rationale ? { rationale: item.rationale } : {}),
+								context: item.context,
 							})),
 						),
 				]

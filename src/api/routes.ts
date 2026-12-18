@@ -12805,6 +12805,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         }
         patchSettings.MIDTERM_4H_FUNDING_FILTER_MODE = mode;
       }
+      if (body?.postTp1StopMode !== undefined) {
+        const stopMode = String(body.postTp1StopMode).trim().toLowerCase();
+        if (!["breakeven", "half_risk", "keep_initial"].includes(stopMode)) {
+          return c.json({ success: false, message: "4H 平半后余仓止损模式无效" }, 400);
+        }
+        patchSettings.MIDTERM_4H_POST_TP1_STOP_MODE = stopMode;
+      }
       await syncRuntimeBackedAdvancedSettings(dbClient, patchSettings);
       const { getMidTerm4hTrendStatus } = await import("../services/midTermTrendEngine");
       return c.json({ success: true, message: "4H 双引擎配置已保存，下一轮 4H 收盘生效", ...(await getMidTerm4hTrendStatus(dbClient)) });

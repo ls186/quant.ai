@@ -1774,6 +1774,11 @@ export async function runMidTerm4hTrendScan(
     await getRuntimeString("MIDTERM_4H_FUNDING_FILTER_MODE", process.env.MIDTERM_4H_FUNDING_FILTER_MODE || "z_block"),
     "z_block",
   );
+  const rawPostTp1StopMode = (
+    await getRuntimeString("MIDTERM_4H_POST_TP1_STOP_MODE", process.env.MIDTERM_4H_POST_TP1_STOP_MODE || "breakeven")
+  ).trim().toLowerCase();
+  const postTp1StopMode: "breakeven" | "half_risk" | "keep_initial" =
+    rawPostTp1StopMode === "half_risk" || rawPostTp1StopMode === "keep_initial" ? rawPostTp1StopMode : "breakeven";
 
   const setupCfg: MidTerm4hSetupConfig = {
     minAdx: Math.max(12, Math.min(40, await getRuntimeNumber("MIDTERM_4H_TREND_MIN_ADX", 22))),
@@ -2223,6 +2228,7 @@ export interface MidTerm4hStatusSnapshot {
     keltnerEnabled: boolean;
     ema20Enabled: boolean;
     fundingFilterMode: FundingCrowdingMode;
+    postTp1StopMode: "breakeven" | "half_risk" | "keep_initial";
     keltnerMinEr: number;
     keltnerMult: number;
     keltnerTrailAtr: number;
@@ -2370,6 +2376,11 @@ export async function getMidTerm4hTrendStatus(
     await getRuntimeString("MIDTERM_4H_FUNDING_FILTER_MODE", process.env.MIDTERM_4H_FUNDING_FILTER_MODE || "z_block"),
     "z_block",
   );
+  const rawPostTp1StopMode = (
+    await getRuntimeString("MIDTERM_4H_POST_TP1_STOP_MODE", process.env.MIDTERM_4H_POST_TP1_STOP_MODE || "breakeven")
+  ).trim().toLowerCase();
+  const postTp1StopMode: "breakeven" | "half_risk" | "keep_initial" =
+    rawPostTp1StopMode === "half_risk" || rawPostTp1StopMode === "keep_initial" ? rawPostTp1StopMode : "breakeven";
   const keltnerMinEr = Math.max(0.05, Math.min(0.6, await getRuntimeNumber("MIDTERM_4H_KELTNER_MIN_ER", 0.20)));
   const keltnerMult = Math.max(1.5, Math.min(3.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_MULT", 2.2)));
   const keltnerTrailAtr = Math.max(1.8, Math.min(4.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_TRAIL_ATR", 2.8)));
@@ -2594,6 +2605,7 @@ export async function getMidTerm4hTrendStatus(
       keltnerEnabled,
       ema20Enabled,
       fundingFilterMode,
+      postTp1StopMode,
       keltnerMinEr,
       keltnerMult,
       keltnerTrailAtr,

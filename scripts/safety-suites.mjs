@@ -28,6 +28,10 @@ export const safetySuites = {
     'quantOrderBudget.test.ts',
     'multiQuant.test.ts',
     'dailyLossFreshRead.test.ts',
+    'microstructureAndDiagnostics.test.ts',
+    'portfolioCounterfactualCases.test.ts',
+    'midTerm4hPostTp1Study.test.ts',
+    'phase3Integration.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

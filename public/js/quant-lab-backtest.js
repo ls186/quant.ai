@@ -252,6 +252,7 @@
                     <div class="ql-field"><label for="ql-minEr">4H EMA20 最低效率比</label><input id="ql-minEr" class="cyber-input" type="number" min="0.05" max="0.6" step="0.01" value="0.25" /></div>
                     <div class="ql-field"><label for="ql-slAtrMult">止损倍数（×ATR）</label><input id="ql-slAtrMult" class="cyber-input" type="number" min="1.2" max="5.0" step="0.1" value="2.5" /></div>
                     <div class="ql-field"><label for="ql-tpRMultiple">止盈盈亏比（R）</label><input id="ql-tpRMultiple" class="cyber-input" type="number" min="1.5" max="6.0" step="0.1" value="4.0" /></div>
+                    <div class="ql-field"><label for="ql-postTp1StopMode">TP1 平半后余仓止损</label><select id="ql-postTp1StopMode" class="cyber-input"><option value="breakeven">含费保本（默认）</option><option value="half_risk">收紧至 -0.5R</option><option value="keep_initial">保留原结构止损</option></select></div>
                     <div class="ql-field"><label for="ql-ttlHours">挂单 TTL（小时）</label><input id="ql-ttlHours" class="cyber-input" type="number" min="4" max="24" step="1" value="12" /></div>
                     <div class="ql-field ql-field-inline"><input id="ql-requireBtcMacro" type="checkbox" checked /><label for="ql-requireBtcMacro">顺 BTC 4H 宏观滤网</label></div>
                     <div class="ql-field ql-field-wide"><label for="ql-label">方案标签（可选）</label><input id="ql-label" class="cyber-input" type="text" placeholder="例如：4H 基准 / 止盈 3.5R 对照" /></div>
@@ -547,6 +548,7 @@
         setVal('ql-slAtrMult', cfg.slAtrMult);
         setVal('ql-keltnerMinEr', cfg.keltnerMinEr ?? 0.20);
         setVal('ql-tpRMultiple', cfg.tpRMultiple ?? 4);
+        setVal('ql-postTp1StopMode', cfg.postTp1StopMode || 'breakeven');
         setVal('ql-ttlHours', cfg.ttlHours);
         if (cfg.requireBtcMacro !== undefined && el('ql-requireBtcMacro')) el('ql-requireBtcMacro').checked = Boolean(cfg.requireBtcMacro);
         setVal('ql-maxHourAdx', cfg.maxHourAdx);
@@ -582,6 +584,7 @@
                 minEr: Number(el('ql-minEr').value),
                 slAtrMult: Number(el('ql-slAtrMult').value),
                 tpRMultiple: Number(el('ql-tpRMultiple').value),
+                postTp1StopMode: el('ql-postTp1StopMode')?.value || 'breakeven',
                 ttlHours: Number(el('ql-ttlHours').value),
                 requireBtcMacro: Boolean(el('ql-requireBtcMacro').checked),
                 ...(strategy === 'midterm_4h_dual_trend'
@@ -1025,6 +1028,16 @@
         addKpi('最大回撤', `-${s.maxDrawdownPct}%`, `-${s.maxDrawdownUsdt} U · 最大连亏 ${s.maxConsecutiveLosses} 笔`, s.maxDrawdownPct <= 15 ? '' : 'ql-neg');
         addKpi('牛熊分段一致', `${s.positiveFolds} / ${s.totalFolds} 折正`, `Calmar ${s.calmarRatio.toFixed(2)} · 单笔期望 ${fmtSigned(s.expectancyUsdt, ' U', 3)}`, s.positiveFolds === s.totalFolds ? 'ql-pos' : 'ql-warn');
         addKpi('多空盈亏拆分', `多 ${fmtSigned(s.longPnlUsdt, 'U', 1)}`, `多 ${s.longTrades} 笔 · 空 ${s.shortTrades} 笔 (${fmtSigned(s.shortPnlUsdt, 'U', 1)})`, '');
+        if (s.tripleBarrier && s.tripleBarrier.count > 0) {
+            const tb = s.tripleBarrier;
+            const realR = tb.avgRealizedR !== null && tb.avgRealizedR !== undefined ? `${tb.avgRealizedR >= 0 ? '+' : ''}${Number(tb.avgRealizedR).toFixed(2)}R` : '--';
+            addKpi(
+                '三重障碍体检',
+                `均实得 ${realR}`,
+                `均 MFE ${Number(tb.avgMfeR).toFixed(2)}R · 均 MAE ${Number(tb.avgMaeR).toFixed(2)}R · 提前离场 ${(Number(tb.prematureExitRate) * 100).toFixed(1)}%`,
+                tb.prematureExitRate <= 0.45 ? 'ql-pos' : 'ql-warn',
+            );
+        }
 
         renderEquityChart(r.equityCurve, s.initialEquity);
 

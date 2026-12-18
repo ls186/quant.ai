@@ -1722,7 +1722,113 @@ class TradingMonitor {
         else this.showLatestCandles();
         this._tradeChartKit?.setCandles(candles);
         this._tradeExtremaOverlay?.setCandles(candleData);
+        this.updateTradeVolumeProfileOverlay(candles);
         this.renderTradeOverlay();
+    }
+
+    computeChartVolumeProfile(candles) {
+        if (!Array.isArray(candles) || candles.length < 10) return null;
+        const bars = [];
+        for (const row of candles.slice(-300)) {
+            const h = Number(row.high);
+            const l = Number(row.low);
+            const v = Number(row.volume);
+            if (Number.isFinite(h) && Number.isFinite(l) && Number.isFinite(v) && l > 0 && h >= l && v > 0) {
+                bars.push({ h, l, v });
+            }
+        }
+        if (bars.length < 10) return null;
+        let lo = Number.POSITIVE_INFINITY;
+        let hi = Number.NEGATIVE_INFINITY;
+        for (const b of bars) {
+            if (b.l < lo) lo = b.l;
+            if (b.h > hi) hi = b.h;
+        }
+        const refPrice = Number(candles[candles.length - 1]?.close) || ((hi + lo) / 2);
+        const target = Math.max(refPrice * 0.00025, 1e-9);
+        const exp = Math.floor(Math.log10(target));
+        const mant = target / (10 ** exp);
+        const step = mant < 1.5 ? 1 : mant < 3.5 ? 2 : mant < 7.5 ? 5 : 10;
+        const baseBin = step * (10 ** exp);
+        const rawBins = Math.max(1, Math.ceil((hi - lo) / baseBin));
+        const binSize = baseBin * Math.max(1, Math.ceil(rawBins / 120));
+        const binOf = (p) => Math.floor(p / binSize + 1e-9);
+        const startIdx = binOf(lo);
+        const endIdx = binOf(hi);
+        const count = endIdx - startIdx + 1;
+        if (count <= 0 || count > 2000) return null;
+        const vols = new Array(count).fill(0);
+        for (const b of bars) {
+            const a = binOf(b.l);
+            const c = binOf(b.h);
+            const span = b.h - b.l;
+            if (a === c || span <= 1e-12) {
+                vols[a - startIdx] += b.v;
+            } else {
+                for (let i = a; i <= c; i++) {
+                    const segLo = Math.max(b.l, i * binSize);
+                    const segHi = Math.min(b.h, (i + 1) * binSize);
+                    if (segHi > segLo) vols[i - startIdx] += b.v * ((segHi - segLo) / span);
+                }
+            }
+        }
+        const total = vols.reduce((acc, x) => acc + x, 0);
+        if (!(total > 0)) return null;
+        let pocIdx = 0;
+        for (let i = 1; i < count; i++) if (vols[i] > vols[pocIdx]) pocIdx = i;
+        let loIdx = pocIdx;
+        let hiIdx = pocIdx;
+        let acc = vols[pocIdx];
+        while (acc < total * 0.7) {
+            const up = hiIdx + 1 < count ? vols[hiIdx + 1] : -1;
+            const dn = loIdx - 1 >= 0 ? vols[loIdx - 1] : -1;
+            if (up < 0 && dn < 0) break;
+            if (up >= dn) { hiIdx++; acc += up; } else { loIdx--; acc += dn; }
+        }
+        return {
+            poc: (startIdx + pocIdx + 0.5) * binSize,
+            val: (startIdx + loIdx) * binSize,
+            vah: (startIdx + hiIdx + 1) * binSize,
+        };
+    }
+
+    updateTradeVolumeProfileOverlay(candles) {
+        if (!this.tradeCandleSeries) return;
+        const lines = this._vpPriceLines ??= new Map();
+        const clearAll = () => {
+            for (const item of lines.values()) {
+                try { this.tradeCandleSeries.removePriceLine(item.line); } catch {}
+            }
+            lines.clear();
+        };
+        if (!this._vpOverlayEnabled) {
+            clearAll();
+            return;
+        }
+        const vp = this.computeChartVolumeProfile(candles);
+        if (!vp) {
+            clearAll();
+            return;
+        }
+        const specs = [
+            ['poc', 'VP POC', vp.poc, '#f5c542', 2, 0],
+            ['vah', 'VP VAH', vp.vah, 'rgba(99, 217, 156, 0.75)', 1, 2],
+            ['val', 'VP VAL', vp.val, 'rgba(136, 186, 200, 0.75)', 1, 2],
+        ];
+        for (const [key, title, price, color, lineWidth, lineStyle] of specs) {
+            const prev = lines.get(key);
+            if (!Number.isFinite(price) || price <= 0) {
+                if (prev) { try { this.tradeCandleSeries.removePriceLine(prev.line); } catch {} lines.delete(key); }
+                continue;
+            }
+            if (!prev) {
+                const line = this.tradeCandleSeries.createPriceLine({ price, title, color, lineWidth, lineStyle });
+                lines.set(key, { line, price });
+            } else if (prev.price !== price) {
+                prev.line.applyOptions({ price, title, color, lineWidth, lineStyle });
+                prev.price = price;
+            }
+        }
     }
 
     showLatestCandles() {
@@ -6026,6 +6132,21 @@ class TradingMonitor {
         document.getElementById('trades-prev').onclick = () => { if(this.tradesPage > 1) this.loadTradesPage(this.tradesPage - 1); };
         document.getElementById('trades-next').onclick = () => { this.loadTradesPage(this.tradesPage + 1); };
         document.getElementById('trade-chart-refresh')?.addEventListener('click', () => this.loadTradeChart());
+        const vpToggleBtn = document.getElementById('trade-chart-vp-toggle');
+        if (vpToggleBtn) {
+            try { this._vpOverlayEnabled = localStorage.getItem('quant.tradeChart.vpEnabled') === 'true'; } catch { this._vpOverlayEnabled = false; }
+            const syncVpBtn = () => {
+                vpToggleBtn.setAttribute('aria-pressed', String(Boolean(this._vpOverlayEnabled)));
+                vpToggleBtn.classList.toggle('is-active', Boolean(this._vpOverlayEnabled));
+            };
+            syncVpBtn();
+            vpToggleBtn.addEventListener('click', () => {
+                this._vpOverlayEnabled = !this._vpOverlayEnabled;
+                try { localStorage.setItem('quant.tradeChart.vpEnabled', String(this._vpOverlayEnabled)); } catch {}
+                syncVpBtn();
+                this.updateTradeVolumeProfileOverlay(this.tradeChart?.candles || []);
+            });
+        }
         document.getElementById('trade-chart-timeframe')?.addEventListener('change', () => this.loadTradeChart());
         const chartInput = document.getElementById('trade-chart-symbol');
         const chartSearch = document.getElementById('trade-chart-symbol-search');

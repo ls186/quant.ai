@@ -381,7 +381,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
 
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
-      if (isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+      if (!logicalPosition.localRow || isExternalObserveOnlyPosition(logicalPosition.localRow)) {
         continue;
       }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;

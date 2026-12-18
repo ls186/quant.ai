@@ -9,6 +9,7 @@ export const portfolioPolicy = z.strictObject({
 	resting: z.boolean().optional(),
 	controlledA: z.boolean().optional(),
 	waitRecheck: z.boolean().optional(),
+	counterfactualRecall: z.boolean().optional(),
 	trigger: z.enum(["periodic", "event", "hybrid"]).optional(),
 	riskPercent: z.number().min(0.01).max(2),
 	costBps: z.number().min(1).max(200),

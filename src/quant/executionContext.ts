@@ -144,11 +144,18 @@ export function quantHoldingHours(
 	fallback: number,
 ): number {
 	try {
-		const note = JSON.parse(String(intentNote));
-		const hours = Number(note.multiQuant?.maxHoldingHours);
-		return Number.isFinite(hours) && hours > 0
-			? Math.min(fallback, hours)
-			: fallback;
+		const note = typeof intentNote === "string" ? JSON.parse(intentNote) : intentNote;
+		const mqHours = Number((note as any)?.multiQuant?.maxHoldingHours);
+		if (Number.isFinite(mqHours) && mqHours > 0) {
+			return Math.min(fallback, mqHours);
+		}
+		// 4H Keltner breakout explicitly declares a 336h (14d) trend holding horizon;
+		// do not truncate it down to medium_term's 168h default.
+		const midTermHours = Number((note as any)?.midTermTrend4h?.maxHoldingHours);
+		if (Number.isFinite(midTermHours) && midTermHours > 0 && midTermHours <= 720) {
+			return midTermHours;
+		}
+		return fallback;
 	} catch {
 		return fallback;
 	}
@@ -190,6 +197,29 @@ export function isPureQuantRangeExitPosition(note: unknown, openedStrategy?: unk
 	}
 }
 
+export function isFrozenNonRangeMultiQuantExitPosition(note: unknown, openedStrategy?: unknown): boolean {
+	try {
+		const parsed = typeof note === "string" ? JSON.parse(note) : note;
+		const mq = (parsed as any)?.multiQuant;
+		const policy = mq?.exitPolicy;
+		const strategyName = String(mq?.strategy || openedStrategy || "");
+		if (!strategyName || strategyName.includes("range_reversion")) return false;
+		const isKnownMultiQuant =
+			Boolean(mq?.strategy) || strategyName.startsWith("multi_quant:");
+		return Boolean(
+			isKnownMultiQuant &&
+			policy &&
+			Number.isFinite(Number(policy.stopPrice)) &&
+			Number(policy.stopPrice) > 0 &&
+			Number.isFinite(Number(policy.targetPrice)) &&
+			Number(policy.targetPrice) > 0 &&
+			Number.isFinite(Number(policy.maxHoldingHours)) &&
+			Number(policy.maxHoldingHours) > 0,
+		);
+	} catch {
+		return false;
+	}
+}
 /**
  * True when a position was opened by the deterministic 4H Keltner Breakout + Chandelier Trail engine,
  * whose exits are strictly managed by initial hard SL, 1.5R breakeven, Chandelier 2.8×ATR trail synced to
@@ -276,7 +306,10 @@ export function resolvePositionMonitorOwnership(input: {
 			reason: "midterm_4h_trend_engine",
 		};
 	}
-	if (input.pureRangeExitEnabled && isPureQuantRangeExitPosition(input.intentNote, input.openedStrategy)) {
+	if (
+		(input.pureRangeExitEnabled && isPureQuantRangeExitPosition(input.intentNote, input.openedStrategy)) ||
+		isFrozenNonRangeMultiQuantExitPosition(input.intentNote, input.openedStrategy)
+	) {
 		return {
 			owner: "quant_15m_pure",
 			allowGeneralPartialProfit: false,

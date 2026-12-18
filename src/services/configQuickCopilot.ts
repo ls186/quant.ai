@@ -325,7 +325,7 @@ function inferAdvancedRiskRule(s: AdvancedSetting): QuickFieldDefinition["riskRu
   if (/(MIN_ADX|MIN_2H_RETURN|COOLDOWN|PAUSE_MS|LOSSES)/.test(k)) {
     return "lower_riskier";
   }
-  if (/(ADX_REGIME_GATE_MODE|BTC_LEADER_FILTER_MODE|HTF_EXTREME_RISK_SCALE_MODE|COMPATIBILITY_MODE|EXECUTION_MODE)/.test(k)) {
+  if (/(ADX_REGIME_GATE_MODE|BTC_LEADER_FILTER_MODE|HTF_EXTREME_RISK_SCALE_MODE|COMPATIBILITY_MODE|EXECUTION_MODE|POST_TP1_STOP_MODE)/.test(k)) {
     return "gate_mode";
   }
   if (s.type === "boolean") {

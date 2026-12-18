@@ -28,6 +28,16 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       return c.json({success:true,...await assessment(reader,quantEnvironment().id,createExchangeClient())});
     } catch {return c.json({success:false,code:'assessment_unavailable'},503);}
   });
+  app.get('/portfolio/counterfactual-cases',async c=>{
+    c.header('Cache-Control','no-store');
+    try {
+      const {initPortfolio}=await import('../portfolio/store');
+      const {summarizeCounterfactualCases}=await import('../portfolio/counterfactualCases');
+      await initPortfolio(reader);
+      const limit=Number(c.req.query('limit')||20);
+      return c.json({success:true,...await summarizeCounterfactualCases(reader,quantEnvironment().id,Number.isFinite(limit)?limit:20)});
+    } catch {return c.json({success:false,code:'counterfactual_cases_unavailable'},503);}
+  });
   app.get('/portfolio',async c=>{
     try{
       c.header('Cache-Control','no-store');
@@ -49,6 +59,7 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       next.resting ??= current.policy.resting ?? false;
       next.controlledA ??= current.policy.controlledA ?? false;
       next.waitRecheck ??= current.policy.waitRecheck ?? false;
+      next.counterfactualRecall ??= current.policy.counterfactualRecall ?? false;
       const dispatchEnabled=(await loadDispatchConfig(db)).enabled;
       if(next.mode!=="legacy" && next.trigger && next.trigger!=="periodic" && !dispatchEnabled)
         return c.json({success:false,code:"portfolio_dispatch_required"},400);

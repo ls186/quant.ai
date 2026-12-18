@@ -2,6 +2,9 @@ import { closedRegimeCandles } from "../utils/closedRegimeCandles";
 import { signalLifetime, type SignalBatch, type BridgeEvidence } from "../scanner/portfolioSignals";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { quantCorrelation } from "../quant/correlation";
+import { computeTradeflowFeatures } from "../quant/tradeflowFeatures";
+import { computeDynamicVolumeProfile } from "../quant/volumeProfile";
+import type { OptionsMacroContext } from "../services/optionsMacroService";
 import {
 	type Account,
 	type Exposure,
@@ -69,6 +72,7 @@ export type SnapshotInput = {
 	blocks: string[];
 	events: string[];
 	exitPermission?: { strategy: string; allowed: boolean };
+	optionsMacro?: OptionsMacroContext | null;
 };
 const hour = 3600000;
 export const portfolioQuoteMaxAgeMs = 30000;
@@ -107,6 +111,42 @@ function metrics(m: Market, now: number) {
 	const atr = ranges.slice(-14).reduce((s, v) => s + v, 0) / 14;
 	const volatilityRank = ranges.filter((n) => n <= ranges[71]).length / 72;
 	const spreadBps = ((m.ask - m.bid) * 20000) / (m.ask + m.bid);
+	const vp = computeDynamicVolumeProfile(bars, {
+		intervalSec: 3600,
+		atr,
+		price: last,
+	});
+	const flow = computeTradeflowFeatures(bars, 3600, { atr });
+	const microstructure =
+		vp || flow.available
+			? {
+					...(vp
+						? {
+								vp: {
+									location: vp.location,
+									pocMigration: vp.pocMigration,
+									valueAreaShift: vp.valueAreaShift,
+									event: vp.event,
+									distancePocAtr: vp.distancePocAtr,
+									distanceVahAtr: vp.distanceVahAtr,
+									distanceValAtr: vp.distanceValAtr,
+								},
+							}
+						: {}),
+					...(flow.available
+						? {
+								flow: {
+									divergence: flow.divergence,
+									imbalance1h: flow.windows["1h"]?.imbalance ?? null,
+									imbalance4h: flow.windows["4h"]?.imbalance ?? null,
+									imbalance24h: flow.windows["24h"]?.imbalance ?? null,
+									bullishPivotDiv: flow.pivots?.bullishDivergence ?? false,
+									bearishPivotDiv: flow.pivots?.bearishDivergence ?? false,
+								},
+							}
+						: {}),
+				}
+			: undefined;
 	return {
 		symbol: m.symbol,
 		hourlyHash: digest(bars),
@@ -122,6 +162,7 @@ function metrics(m: Market, now: number) {
 		openInterest: m.openInterest,
 		low: Math.min(...bars.slice(-6).map((b) => Number(b.l))),
 		high: Math.max(...bars.slice(-6).map((b) => Number(b.h))),
+		...(microstructure ? { microstructure } : {}),
 	};
 }
 function freeze<T>(v: T): T {
@@ -430,6 +471,12 @@ export async function buildPortfolioSnapshot(
 		candidates,
 		excluded,
 		events,
+		...(raw.optionsMacro &&
+		Number.isSafeInteger(raw.optionsMacro.observedAtMs) &&
+		raw.optionsMacro.observedAtMs <= asOf &&
+		asOf - raw.optionsMacro.observedAtMs <= 300_000
+			? { optionsMacro: structuredClone(raw.optionsMacro) }
+			: {}),
 		blocks: [...blocks].sort(),
 	};
 	return freeze({ ...base, snapshotId: digest(base) });

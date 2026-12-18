@@ -56,6 +56,7 @@ import { pendingQuantOrders } from "./quant/orderJournal";
 import { recoverQuantOrders } from "./quant/orderRecovery";
 import { quantDb } from "./quant/storage";
 import { createDataRetentionScheduler } from "./scheduler/dataRetentionScheduler";
+import { createCounterfactualSettlementScheduler } from "./scheduler/counterfactualSettlementScheduler";
 import { pendingPositionCycleExecutions, recoverPositionCycleCandidateLinks } from "./scanner/utils/positionCycleRecovery";
 import { assertExchangeSupportsLogicalProfiles } from "./utils/positionProfiles";
 import {
@@ -91,6 +92,7 @@ const logger = createLogger({
 let server: any = null;
 let shuttingDown = false;
 const dataRetentionScheduler = createDataRetentionScheduler(quantDb);
+const counterfactualSettlementScheduler = createCounterfactualSettlementScheduler(quantDb);
 let keepAliveTimer: NodeJS.Timeout | null = null;
 let optionalServicesTimer: NodeJS.Timeout | null = null;
 const KEEP_TERMINAL_OPEN =
@@ -248,6 +250,7 @@ async function main() {
 	configureHttpServerTimeouts(server, port);
 	await listenHttpServer(server, port);
 	dataRetentionScheduler.start();
+	counterfactualSettlementScheduler.start();
 
 	logger.info(`Web 服务器已启动: http://localhost:${port}`);
 	logger.info(`监控界面: http://localhost:${port}/`);
@@ -385,6 +388,7 @@ async function gracefulShutdown(signal: string) {
 	if (shuttingDown) return;
 	shuttingDown = true;
 	await dataRetentionScheduler.stop();
+	await counterfactualSettlementScheduler.stop();
 	logger.info(`\n\n收到 ${signal} 信号，正在关闭系统...`);
 
 	try {

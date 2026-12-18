@@ -1,4 +1,5 @@
 import type { Client } from "@libsql/client";
+import { isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 
 export const TOKENIZED_ORDER_PENDING = "('prepared','submitted','uncertain')";
 
@@ -84,14 +85,22 @@ export async function filterOutTokenizedStockExchangePositions<
 >(db: Pick<Client, "execute">, environmentId: string, exchangePositions: T[]): Promise<T[]> {
   if (!exchangePositions.length) return exchangePositions;
   const ownership = await readTokenizedStockExecutionOwnership(db, environmentId).catch(() => null);
-  if (!ownership || !ownership.positions.length) return exchangePositions;
   const ownedKeys = new Set(
-    ownership.positions.map((pos) => `${pos.contract.toUpperCase()}:${pos.side}`),
+    (ownership?.positions ?? []).map((pos) => `${pos.contract.toUpperCase()}:${pos.side}`),
   );
-  return exchangePositions.filter((pos) => {
+  const result: T[] = [];
+  for (const pos of exchangePositions) {
     const contract = String(pos.contract || "").trim().toUpperCase();
     const rawSide = String(pos.positionSide || pos.posSide || "").toLowerCase();
     const side = rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(pos.size || 0) < 0 ? "short" : "long";
-    return !ownedKeys.has(`${contract}:${side}`);
-  });
+    if (ownedKeys.has(`${contract}:${side}`)) continue;
+    // Defensive guard: also exclude unregistered newly-opened US equity perp contracts
+    // before the 30s tokenized-stock sync loop persists them locally.
+    const baseSymbol = contract.replace(/_USDT$/i, "").replace(/USDT$/i, "");
+    if (baseSymbol && (await isUsEquityExchangeSymbol(baseSymbol).catch(() => false))) {
+      continue;
+    }
+    result.push(pos);
+  }
+  return result;
 }

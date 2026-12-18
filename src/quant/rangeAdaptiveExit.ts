@@ -278,6 +278,7 @@ export function evaluateMidTerm4hPartialTpPlan(input: {
   closePercent?: number;
   breakevenBufferPct?: number;
   minSliceNotionalUsdt?: number;
+  postTp1StopMode?: "breakeven" | "half_risk" | "keep_initial";
 }): MidTerm4hPartialTpPlan {
   const triggerR = clamp(input.triggerR ?? 2.0, 1.0, 5.0, 2.0);
   const closePercent = clamp(input.closePercent ?? 50, 10, 80, 50);
@@ -335,16 +336,37 @@ export function evaluateMidTerm4hPartialTpPlan(input: {
     return baseFail("slice_below_min_notional_dust_guard", oneR, rMultiple, triggerPrice);
   }
 
-  const beDecision = computePostTp1BreakevenStop({
-    side: input.side,
-    entryPrice: input.entryPrice,
-    currentPrice: input.currentPrice,
-    currentStopLoss: input.currentStopLoss,
-    bufferPct: breakevenBufferPct,
-    finalTotalClosedPercent: closePercent,
-    stage1ClosePercent: closePercent,
-    isQuant: false,
-  });
+  const stopMode =
+    input.postTp1StopMode === "keep_initial" || input.postTp1StopMode === "half_risk"
+      ? input.postTp1StopMode
+      : "breakeven";
+
+  let nextStopPrice: number | null = null;
+  if (stopMode === "breakeven") {
+    const beDecision = computePostTp1BreakevenStop({
+      side: input.side,
+      entryPrice: input.entryPrice,
+      currentPrice: input.currentPrice,
+      currentStopLoss: input.currentStopLoss,
+      bufferPct: breakevenBufferPct,
+      finalTotalClosedPercent: closePercent,
+      stage1ClosePercent: closePercent,
+      isQuant: false,
+    });
+    nextStopPrice = beDecision.shouldTighten ? beDecision.stopPrice : null;
+  } else if (stopMode === "half_risk") {
+    const candidate = input.side === "long" ? input.entryPrice - 0.5 * oneR : input.entryPrice + 0.5 * oneR;
+    const validSide = input.side === "long" ? candidate > 0 && candidate < input.currentPrice : candidate > input.currentPrice;
+    const tightens =
+      input.currentStopLoss === null ||
+      !Number.isFinite(input.currentStopLoss) ||
+      input.currentStopLoss <= 0 ||
+      (input.side === "long" ? candidate > input.currentStopLoss : candidate < input.currentStopLoss);
+    if (validSide && tightens) {
+      nextStopPrice = candidate;
+    }
+  }
+  // "keep_initial": deliberately keep original structural stop loss untouched (nextStopPrice = null).
 
   return {
     triggered: true,
@@ -354,6 +376,6 @@ export function evaluateMidTerm4hPartialTpPlan(input: {
     triggerPrice,
     closePercent,
     totalClosedPercent: closePercent,
-    breakevenStopPrice: beDecision.shouldTighten ? beDecision.stopPrice : null,
+    breakevenStopPrice: nextStopPrice,
   };
 }

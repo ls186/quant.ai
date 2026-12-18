@@ -60,7 +60,7 @@
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
 	function lock() {
-		for (const item of [...Object.values(fields), el("mode"), el("save-budget"), el("save"), el("resting"), el("controlledA"), el("waitRecheck")])
+		for (const item of [...Object.values(fields), el("mode"), el("save-budget"), el("save"), el("resting"), el("controlledA"), el("waitRecheck"), el("counterfactualRecall")].filter(Boolean))
 			item.disabled = busy || !epoch || readonly();
 		if(readonly())bind(el("budget-status"),"请先点击配置页的编辑按钮。");
 		el("trigger").disabled = busy || !epoch || readonly() || el("mode").value === "legacy";
@@ -616,6 +616,7 @@
 			trigger: el("trigger").value,
 			controlledA: el("controlledA").value === "true",
 			waitRecheck: el("waitRecheck").value === "true",
+			...(el("counterfactualRecall") ? { counterfactualRecall: el("counterfactualRecall").value === "true" } : {}),
 			resting: el("resting").value === "true",
 			...Object.fromEntries(
 				Object.entries(fields).map(([k, f]) => [k, f.valueAsNumber]),
@@ -664,6 +665,22 @@
 					el("trigger").value = data.policy.trigger || "periodic";
 					el("controlledA").value = String(data.policy.controlledA === true);
 					el("waitRecheck").value = String(data.policy.waitRecheck === true);
+					if (el("counterfactualRecall")) el("counterfactualRecall").value = String(data.policy.counterfactualRecall === true);
+					if (el("cf-stats")) {
+						fetch("/api/decision-dispatch/portfolio/counterfactual-cases?limit=1", {
+							headers: { Authorization: "Bearer " + token },
+						}).then((r) => r.ok ? r.json() : null).then((cf) => {
+							if (!cf?.success || !el("cf-stats")) return;
+							const avgTxt = cf.avgDeltaR !== null && cf.avgDeltaR !== undefined ? `${cf.avgDeltaR >= 0 ? "+" : ""}${Number(cf.avgDeltaR).toFixed(2)}R` : "--";
+							bind(el("cf-stats"), "档案库：活跃 {active}（正 {pos} / 负 {neg}）· 归档 {archived} · 均 ΔR {avg}", {
+								active: cf.activeCount ?? 0,
+								pos: cf.positiveCount ?? 0,
+								neg: cf.negativeCount ?? 0,
+								archived: cf.archivedCount ?? 0,
+								avg: avgTxt,
+							});
+						}).catch(() => {});
+					}
 					el("resting").value = String(data.policy.resting === true);
 					executionAvailable = data.executionAvailable ?? executionAvailable;
 					executionNetwork = data.executionNetwork || executionNetwork;

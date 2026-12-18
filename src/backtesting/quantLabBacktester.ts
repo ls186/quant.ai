@@ -15,8 +15,15 @@ import {
   type FundingRatePoint,
 } from "../services/fundingCrowdingFilter";
 import { computeWilderAdx14 } from "../quant/regimeQuality";
+import {
+  computeTripleBarrierSample,
+  summarizeTripleBarrier,
+  type TripleBarrierSample,
+  type TripleBarrierSummary,
+} from "./tripleBarrierDiagnostics";
 
 export type QuantLabStrategyId = "midterm_4h_dual_trend" | "midterm_4h_ema20_gtx" | "range_reversion_15m_gtx";
+export type PostTp1StopMode = "breakeven" | "keep_initial" | "half_risk";
 
 export interface QuantLabBacktestConfig {
   strategy: QuantLabStrategyId;
@@ -34,6 +41,8 @@ export interface QuantLabBacktestConfig {
   tpRMultiple?: number;
   ttlHours?: number;
   requireBtcMacro?: boolean;
+  /** Post-TP1 (+2.0R 50% partial exit) stop policy for 4H EMA20 GTX. Default: "breakeven". */
+  postTp1StopMode?: PostTp1StopMode;
   // 4H Dual / Keltner + Funding parameters
   keltnerMinEr?: number;
   keltnerMult?: number;
@@ -80,6 +89,8 @@ export interface QuantLabTradeRecord {
   pnlPct: number;
   exitReason: "take_profit" | "stop_loss" | "max_holding" | "end_of_test";
   foldIndex: number;
+  initialStopLoss?: number;
+  partialTaken?: boolean;
 }
 
 export interface QuantLabFoldStat {
@@ -115,6 +126,8 @@ export interface QuantLabCalendarTrade {
   pnlPct: number;
   exitReason: "take_profit" | "stop_loss" | "max_holding" | "end_of_test";
   foldIndex: number;
+  initialStopLoss?: number;
+  partialTaken?: boolean;
 }
 
 export interface QuantLabBacktestResult {
@@ -153,6 +166,7 @@ export interface QuantLabBacktestResult {
     longPnlUsdt: number;
     shortTrades: number;
     shortPnlUsdt: number;
+    tripleBarrier?: TripleBarrierSummary;
   };
   folds: QuantLabFoldStat[];
   bySymbol: QuantLabSymbolStat[];
@@ -236,6 +250,11 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       tpRMultiple: Number(clamp(input.tpRMultiple, 1.5, 6.0, 4.0).toFixed(2)),
       ttlHours: Math.round(clamp(input.ttlHours, 4, 24, 12)),
       requireBtcMacro: input.requireBtcMacro !== false,
+      ...(input.postTp1StopMode === "keep_initial" || input.postTp1StopMode === "half_risk"
+        ? { postTp1StopMode: input.postTp1StopMode }
+        : input.postTp1StopMode === "breakeven"
+          ? { postTp1StopMode: "breakeven" as const }
+          : {}),
       keltnerMinEr: Number(clamp(input.keltnerMinEr, 0.05, 0.6, 0.20).toFixed(2)),
       keltnerMult: Number(clamp(input.keltnerMult, 1.5, 3.5, 2.2).toFixed(2)),
       keltnerTrailAtr: Number(clamp(input.keltnerTrailAtr, 1.8, 4.5, 2.8).toFixed(2)),
@@ -758,7 +777,7 @@ function buildCausalFundingMaps(rows: FundingRatePoint[]) {
   return { hourMap, latestBefore };
 }
 
-function runMidTerm4hSimulation(
+export function runMidTerm4hSimulation(
   config: QuantLabBacktestConfig,
   bars1hBySymbol: Map<string, OhlcvBar[]>,
   windowStartMs: number,
@@ -902,6 +921,8 @@ function runMidTerm4hSimulation(
           pnlPct: Number((netRet * 100).toFixed(2)),
           exitReason: "stop_loss",
           foldIndex: foldOf(pos.entryTime),
+          initialStopLoss: Number(pos.initialStopLoss.toFixed(6)),
+          partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
         continue;
@@ -911,6 +932,7 @@ function runMidTerm4hSimulation(
       if (!isLong && bar.l < pos.peakPrice) pos.peakPrice = bar.l;
 
       const configuredTpR = config.tpRMultiple ?? 4.0;
+      const postTp1StopMode: PostTp1StopMode = config.postTp1StopMode ?? "breakeven";
       if (pos.engine === "ema20_gtx" && !pos.partialTaken && pos.stopDist > 0 && configuredTpR > 2.05) {
         const tp1Price = isLong ? pos.entryPrice + 2.0 * pos.stopDist : pos.entryPrice - 2.0 * pos.stopDist;
         const hitTp1 = isLong ? bar.h >= tp1Price : bar.l <= tp1Price;
@@ -919,8 +941,14 @@ function runMidTerm4hSimulation(
           pos.realizedPnl += pos.notional * 0.5 * (grossRet1 - feeMakerTpRoundTrip);
           pos.remFrac = 0.5;
           pos.partialTaken = true;
-          const beStop = isLong ? pos.entryPrice * 1.0015 : pos.entryPrice * 0.9985;
-          pos.stopLoss = isLong ? Math.max(pos.stopLoss, beStop) : Math.min(pos.stopLoss, beStop);
+          if (postTp1StopMode === "breakeven") {
+            const beStop = isLong ? pos.entryPrice * 1.0015 : pos.entryPrice * 0.9985;
+            pos.stopLoss = isLong ? Math.max(pos.stopLoss, beStop) : Math.min(pos.stopLoss, beStop);
+          } else if (postTp1StopMode === "half_risk") {
+            const halfRiskStop = isLong ? pos.entryPrice - 0.5 * pos.stopDist : pos.entryPrice + 0.5 * pos.stopDist;
+            pos.stopLoss = isLong ? Math.max(pos.stopLoss, halfRiskStop) : Math.min(pos.stopLoss, halfRiskStop);
+          }
+          // "keep_initial": retain original structural stop loss to let the remaining 50% breathe toward TP2.
         }
       }
 
@@ -945,6 +973,8 @@ function runMidTerm4hSimulation(
           pnlPct: Number((netRet * 100).toFixed(2)),
           exitReason: "take_profit",
           foldIndex: foldOf(pos.entryTime),
+          initialStopLoss: Number(pos.initialStopLoss.toFixed(6)),
+          partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
         continue;
@@ -971,6 +1001,8 @@ function runMidTerm4hSimulation(
           pnlPct: Number((netRet * 100).toFixed(2)),
           exitReason: "max_holding",
           foldIndex: foldOf(pos.entryTime),
+          initialStopLoss: Number(pos.initialStopLoss.toFixed(6)),
+          partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
         continue;
@@ -1215,14 +1247,45 @@ function runMidTerm4hSimulation(
       pnlPct: Number((netRet * 100).toFixed(2)),
       exitReason: "end_of_test",
       foldIndex: foldOf(pos.entryTime),
+      initialStopLoss: Number(pos.initialStopLoss.toFixed(6)),
+      partialTaken: pos.partialTaken,
     });
   }
   equityPoints.push({ t: windowEndMs, equity });
 
-  return finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc1h, {
+  const tbSamples: TripleBarrierSample[] = [];
+  for (const tr of trades) {
+    const h1 = bars1hBySymbol.get(tr.symbol);
+    const initSl = tr.initialStopLoss ?? tr.stopLoss;
+    const risk = Math.abs(tr.entryPrice - initSl);
+    if (!h1 || !(risk > 0)) continue;
+    const isLong = tr.side === "long";
+    const tp1 = isLong ? tr.entryPrice + 2.0 * risk : tr.entryPrice - 2.0 * risk;
+    const horizonEnd = tr.entryTime + maxHoldMsEma20;
+    const future = h1
+      .filter((b) => b.t > tr.entryTime && b.t <= horizonEnd)
+      .map((b) => ({ high: b.h, low: b.l, close: b.c }));
+    const sample = computeTripleBarrierSample({
+      direction: tr.side,
+      entryPrice: tr.entryPrice,
+      stopPrice: initSl,
+      tpPrice: tp1,
+      futureCandles: future,
+      realizedMarginReturnPct: tr.pnlPct,
+      leverage: 1,
+    });
+    if (sample) tbSamples.push(sample);
+  }
+  const tripleBarrierSummary = summarizeTripleBarrier(tbSamples);
+
+  const finalized = finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc1h, {
     interval: "1h",
     ...meta,
   });
+  if (tripleBarrierSummary) {
+    finalized.summary.tripleBarrier = tripleBarrierSummary;
+  }
+  return finalized;
 }
 
 function runRange15mSimulation(
