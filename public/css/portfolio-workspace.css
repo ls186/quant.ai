@@ -435,6 +435,9 @@
   justify-content: space-between;
   gap: 8px 12px;
   margin-bottom: 10px;
+  width: 100%;
+  container-type: inline-size;
+  container-name: trade-tools;
 }
 
 #tab-portfolio .trade-tools-chart-group {
@@ -1004,6 +1007,55 @@
   #tab-portfolio .trade-other-period { min-width: 0; }
   #tab-portfolio .trade-tools-row .trade-other-period select.trade-chart-select { width: 100%; flex: 1 1 auto; }
   #tab-portfolio .trade-tools-status { min-height: 36px; }
+}
+
+@container trade-tools (max-width: 615px) {
+  #tab-portfolio .trade-tools-chart-group {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+  }
+  #tab-portfolio .trade-symbol-picker {
+    flex: 1 1 auto;
+    display: grid;
+    grid-template-columns: minmax(72px, 0.85fr) minmax(108px, 1.4fr);
+    gap: 6px;
+    min-width: 0;
+  }
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-search,
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-select {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    flex: 1 1 auto;
+  }
+  #tab-portfolio .trade-tf-pills {
+    display: none !important;
+  }
+  #tab-portfolio .trade-other-period > span {
+    display: none !important;
+  }
+  #tab-portfolio .trade-other-period {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+  #tab-portfolio .trade-tools-row .trade-other-period select.trade-chart-select {
+    position: static;
+    inset: auto;
+    opacity: 1;
+    width: 68px;
+    flex: 0 0 68px;
+    height: auto;
+    padding: 0 6px;
+  }
+  #tab-portfolio #trade-chart-refresh {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 6px 10px;
+  }
 }
 
 /* --- Live Open Orders Sub-Section inside Positions Panel --- */
