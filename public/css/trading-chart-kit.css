@@ -23,7 +23,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    max-width: calc(100% - 186px);
+    max-width: calc(100% - 216px);
     padding: 4px 9px;
     border-radius: 4px;
     background: rgba(5, 13, 23, 0.78);
@@ -628,6 +628,20 @@ body[data-readonly-mode] .tck-pill-btn {
     color: #ffffff;
 }
 
+.tck-tool-btn.tck-vp-btn {
+    padding: 0 5px;
+    color: #8fd3e8;
+    border-color: rgba(56, 189, 248, 0.34);
+}
+
+.tck-tool-btn.tck-vp-btn:hover,
+.tck-tool-btn.tck-vp-btn.is-active {
+    border-color: #f59e0b;
+    background: rgba(245, 158, 11, 0.22);
+    color: #fde68a;
+    box-shadow: 0 0 10px rgba(245, 158, 11, 0.28);
+}
+
 .tck-open-plus {
     font-size: 13px;
     font-weight: 800;
@@ -920,7 +934,7 @@ body.tck-chart-maximized-open {
         font-size: 10px;
         gap: 5px;
         padding: 3px 6px;
-        max-width: calc(100% - 156px);
+        max-width: calc(100% - 188px);
     }
 
     .tck-toolbar {

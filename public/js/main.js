@@ -1203,6 +1203,7 @@ class TradingMonitor {
         this.tradeChartInstance.subscribeClick((param) => this.handleTradeChartClick(param));
         this.tradeChartInstance.timeScale().subscribeVisibleTimeRangeChange(() => this.renderTradeOverlay());
         this.tradeChartInstance.subscribeCrosshairMove((param) => this.handleTradeChartHover(param));
+        try { this._vpOverlayEnabled = localStorage.getItem('quant.tradeChart.vpEnabled') === 'true'; } catch { this._vpOverlayEnabled = false; }
         this._tradeChartKit = kit?.attachOverlay({
             chart: this.tradeChartInstance,
             series: this.tradeCandleSeries,
@@ -1212,6 +1213,12 @@ class TradingMonitor {
             onManagePosition: (pos) => window.PositionOpsDrawer?.openPosition?.(pos, 'protection'),
             onCancelOrder: (ord) => window.PositionOpsDrawer?.cancelOrder?.(ord),
             onDirectDragProtection: (evt) => window.PositionOpsDrawer?.handleChartDirectDrag?.(evt),
+            getVolumeProfileEnabled: () => Boolean(this._vpOverlayEnabled),
+            onToggleVolumeProfile: () => {
+                this._vpOverlayEnabled = !this._vpOverlayEnabled;
+                try { localStorage.setItem('quant.tradeChart.vpEnabled', String(this._vpOverlayEnabled)); } catch {}
+                this.updateTradeVolumeProfileOverlay(this.tradeChart?.candles || []);
+            },
             onQuickOpen: (ctx) => {
                 const sym = this.tradeChart?.symbol || document.getElementById('trade-chart-symbol')?.value || 'BTC';
                 window.ManualOpenDrawer?.open?.({
@@ -6132,21 +6139,6 @@ class TradingMonitor {
         document.getElementById('trades-prev').onclick = () => { if(this.tradesPage > 1) this.loadTradesPage(this.tradesPage - 1); };
         document.getElementById('trades-next').onclick = () => { this.loadTradesPage(this.tradesPage + 1); };
         document.getElementById('trade-chart-refresh')?.addEventListener('click', () => this.loadTradeChart());
-        const vpToggleBtn = document.getElementById('trade-chart-vp-toggle');
-        if (vpToggleBtn) {
-            try { this._vpOverlayEnabled = localStorage.getItem('quant.tradeChart.vpEnabled') === 'true'; } catch { this._vpOverlayEnabled = false; }
-            const syncVpBtn = () => {
-                vpToggleBtn.setAttribute('aria-pressed', String(Boolean(this._vpOverlayEnabled)));
-                vpToggleBtn.classList.toggle('is-active', Boolean(this._vpOverlayEnabled));
-            };
-            syncVpBtn();
-            vpToggleBtn.addEventListener('click', () => {
-                this._vpOverlayEnabled = !this._vpOverlayEnabled;
-                try { localStorage.setItem('quant.tradeChart.vpEnabled', String(this._vpOverlayEnabled)); } catch {}
-                syncVpBtn();
-                this.updateTradeVolumeProfileOverlay(this.tradeChart?.candles || []);
-            });
-        }
         document.getElementById('trade-chart-timeframe')?.addEventListener('change', () => this.loadTradeChart());
         const chartInput = document.getElementById('trade-chart-symbol');
         const chartSearch = document.getElementById('trade-chart-symbol-search');

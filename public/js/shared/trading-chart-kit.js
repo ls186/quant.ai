@@ -209,6 +209,8 @@
             indicators = null,
             getIndicator = null,
             onSelectIndicator = null,
+            getVolumeProfileEnabled = null,
+            onToggleVolumeProfile = null,
         } = options;
         if (!chart || !series || !container) return null;
 
@@ -248,6 +250,15 @@
                 </select>` : ''}
             </div>
             <div class="tck-max-topbar-right">
+                ${typeof onToggleVolumeProfile === 'function' ? `
+                <button type="button" class="tck-tool-btn tck-vp-btn" data-tck-vp-toggle="1" aria-pressed="false" title="${esc(t('叠加成交量分布 POC / VAH / VAL 价值区参考线'))}" aria-label="${esc(t('VP 价值区'))}">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="4" y1="4" x2="4" y2="20"></line>
+                        <rect x="6" y="5" width="7" height="3" rx="0.8" fill="currentColor" fill-opacity="0.35"></rect>
+                        <rect x="6" y="10.5" width="13" height="3" rx="0.8" fill="currentColor"></rect>
+                        <rect x="6" y="16" width="9" height="3" rx="0.8" fill="currentColor" fill-opacity="0.35"></rect>
+                    </svg>
+                </button>` : ''}
                 ${typeof onRefresh === 'function' ? `
                 <button type="button" class="tck-tool-btn tck-max-refresh-btn" data-tck-refresh="1" title="${esc(t('刷新'))}" aria-label="${esc(t('刷新'))}">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -282,6 +293,15 @@
         root.innerHTML = `
             <div class="tck-ohlc-hud" ${showOhlcHud ? '' : 'hidden'}></div>
             <div class="tck-toolbar">
+                ${typeof onToggleVolumeProfile === 'function' ? `
+                <button type="button" class="tck-tool-btn tck-vp-btn" data-tck-vp-toggle="1" aria-pressed="false" title="${esc(t('叠加成交量分布 POC / VAH / VAL 价值区参考线'))}" aria-label="${esc(t('VP 价值区'))}">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="4" y1="4" x2="4" y2="20"></line>
+                        <rect x="6" y="5" width="7" height="3" rx="0.8" fill="currentColor" fill-opacity="0.35"></rect>
+                        <rect x="6" y="10.5" width="13" height="3" rx="0.8" fill="currentColor"></rect>
+                        <rect x="6" y="16" width="9" height="3" rx="0.8" fill="currentColor" fill-opacity="0.35"></rect>
+                    </svg>
+                </button>` : ''}
                 ${typeof onQuickOpen === 'function' ? `
                 <button type="button" class="tck-tool-btn is-open-trade" data-tck-quick-open="1" title="${esc(t('手动开仓 / 图上画线开单'))}">
                     <span class="tck-open-plus" aria-hidden="true">+</span>
@@ -314,6 +334,7 @@
         `;
 
         const hudEl = root.querySelector('.tck-ohlc-hud');
+        const vpBtn = root.querySelector('[data-tck-vp-toggle="1"]');
         const quickOpenBtn = root.querySelector('[data-tck-quick-open="1"]');
         const maxBtn = root.querySelector('[data-tck-maximize="1"]');
         const planZonesLayer = root.querySelector('.tck-plan-zones-layer');
@@ -461,6 +482,19 @@
             }
         }
 
+        function syncVpButtons() {
+            const active = typeof getVolumeProfileEnabled === 'function' ? Boolean(getVolumeProfileEnabled()) : false;
+            const titleText = t('叠加成交量分布 POC / VAH / VAL 价值区参考线');
+            const labelText = t('VP 价值区');
+            [vpBtn, maxTopbarEl.querySelector('[data-tck-vp-toggle="1"]')].forEach((btn) => {
+                if (!btn) return;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', String(active));
+                btn.title = titleText;
+                btn.setAttribute('aria-label', labelText);
+            });
+        }
+
         function syncMaximizeButton() {
             if (!maxBtn) return;
             maxBtn.classList.toggle('is-active', maximized);
@@ -482,6 +516,7 @@
                 if (openLbl) openLbl.textContent = t('开仓');
             }
             syncMaxTopbar();
+            syncVpButtons();
         }
 
         function applyChartResizeNow() {
@@ -546,6 +581,13 @@
                 }
                 return;
             }
+            const vpToggle = ev.target.closest('[data-tck-vp-toggle="1"]');
+            if (vpToggle && typeof onToggleVolumeProfile === 'function') {
+                ev.stopPropagation();
+                onToggleVolumeProfile();
+                syncVpButtons();
+                return;
+            }
             const refreshBtn = ev.target.closest('[data-tck-refresh="1"]');
             if (refreshBtn && typeof onRefresh === 'function') {
                 ev.stopPropagation();
@@ -577,6 +619,7 @@
                 applyBuiltInIndicator(mode);
             }
             syncMaxTopbar();
+            syncVpButtons();
         };
         maxTopbarEl.addEventListener('change', onMaxTopbarChange);
 
@@ -1486,6 +1529,13 @@
 
         // ---- 5. 事件委托（开仓 / 最大化 / 管理仓位 / 图内撤单 / 越界点击自动缩放） ----
         root.addEventListener('click', (ev) => {
+            const vpToggle = ev.target.closest('[data-tck-vp-toggle="1"]');
+            if (vpToggle && typeof onToggleVolumeProfile === 'function') {
+                ev.stopPropagation();
+                onToggleVolumeProfile();
+                syncVpButtons();
+                return;
+            }
             const openBtn = ev.target.closest('[data-tck-quick-open="1"]');
             if (openBtn && typeof onQuickOpen === 'function') {
                 ev.stopPropagation();
