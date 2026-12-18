@@ -258,6 +258,17 @@ assert.equal(missing.holdings[0].manageable, false);
 	});
 	assert.equal(baseline(withAiOrder).preferred, "cash");
 }
+// Prompt must explicitly enforce single-select cap right beside GTX guidance and preferred consistency.
+{
+	const restingSnap = await buildPortfolioSnapshot({
+		...input,
+		policy: { ...defaults, resting: true },
+	});
+	const restingPrompt = portfolioPrompt(restingSnap);
+	assert(restingPrompt.includes("严禁同一轮 select 超过 1 个候选"), "prompt must forbid multi-select when multiple candidates pass budget");
+	assert(restingPrompt.includes("严禁同时 select 两个及以上候选"), "prompt must forbid multi-select in GTX guidance");
+	assert(restingPrompt.includes("若 0 个 select，preferred 只能填 cash 或 keep，严禁填任何 candidateId"), "prompt must state preferred invariant for zero-select plans");
+}
 console.log(
 	"PASS AI portfolio snapshot, ordering, coverage, scope, sizing, stale plans and strict protocol",
 );

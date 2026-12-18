@@ -738,6 +738,35 @@ try {
 		});
 		assert.equal(reviewCalls, 1);
 		assert.equal(reviewRes.reasonCode, "portfolio_review");
+
+		// Multi-select proposal must remain strictly rejected as portfolio_selection_conflict with 0 executions.
+		const multiConflictSnap = await capture("multi-select-conflict");
+		assert(multiConflictSnap.candidates.length >= 2);
+		const conflictPlan = {
+			...baseline(multiConflictSnap),
+			choices: multiConflictSnap.candidates.map((c, idx) =>
+				idx < 2
+					? { candidateId: c.id, action: "select" as const, reasonCode: "relative_strength" as const, rationale: "both strong" }
+					: { candidateId: c.id, action: "reject" as const, reasonCode: "risk" as const, rationale: "skip" },
+			),
+			preferred: multiConflictSnap.candidates[0].id,
+		};
+		let conflictExecCalled = false;
+		const conflictRes = await evaluatePortfolio(db, multiConflictSnap, {
+			...deps,
+			complete: async () => ({
+				text: JSON.stringify(conflictPlan),
+				model: "fixture",
+				usage: { tokens: 40 },
+			}),
+			execute: async () => {
+				conflictExecCalled = true;
+				throw Error("should not execute on selection_conflict");
+			},
+		});
+		assert.equal(conflictRes.completed, false);
+		assert.equal(conflictRes.reasonCode, "portfolio_selection_conflict");
+		assert.equal(conflictExecCalled, false);
 	}
 	console.log(
 		"PASS AI portfolio read-only capture, shadow audit, dedup, malformed model response, provider failure and isolation",

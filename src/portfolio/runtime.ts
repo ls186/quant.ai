@@ -133,17 +133,36 @@ export async function evaluatePortfolio(
 				)
 			)
 				reason = "portfolio_" + error.message;
-			const diag =
+			const rawObj =
 				parsedProposal && typeof parsedProposal === "object" && !Array.isArray(parsedProposal)
-					? {
-							snapshotMatch: (parsedProposal as Record<string, unknown>).snapshotId === s.snapshotId,
-							evidenceIds: Array.isArray((parsedProposal as Record<string, unknown>).evidenceIds)
-								? ((parsedProposal as Record<string, unknown>).evidenceIds as unknown[]).slice(0, 12)
-								: null,
-							preferred: (parsedProposal as Record<string, unknown>).preferred ?? null,
-							stance: (parsedProposal as Record<string, unknown>).stance ?? null,
-						}
-					: { parseOk: parsedProposal !== undefined };
+					? (parsedProposal as Record<string, unknown>)
+					: null;
+			const rawChoices = rawObj && Array.isArray(rawObj.choices) ? rawObj.choices : null;
+			const choiceSummaries = rawChoices
+				? rawChoices.slice(0, 12).map((item) => {
+						const c = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+						return {
+							id: typeof c?.candidateId === "string" ? c.candidateId : null,
+							action: typeof c?.action === "string" ? c.action : null,
+							execution: typeof c?.execution === "string" ? c.execution : null,
+							reasonCode: typeof c?.reasonCode === "string" ? c.reasonCode : null,
+						};
+					})
+				: null;
+			const diag = rawObj
+				? {
+						snapshotMatch: rawObj.snapshotId === s.snapshotId,
+						evidenceIds: Array.isArray(rawObj.evidenceIds)
+							? (rawObj.evidenceIds as unknown[]).slice(0, 12)
+							: null,
+						preferred: rawObj.preferred ?? null,
+						stance: rawObj.stance ?? null,
+						selectedCount: choiceSummaries
+							? choiceSummaries.filter((c) => c.action === "select").length
+							: null,
+						choices: choiceSummaries,
+					}
+				: { parseOk: parsedProposal !== undefined };
 			logger.warn("组合计划校验未通过", {
 				cycleId: s.snapshotId,
 				reason,

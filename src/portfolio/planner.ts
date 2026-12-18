@@ -111,18 +111,18 @@ export function portfolioPrompt(s: PortfolioSnapshot, prior:WaitObservation[] = 
 		...(s.candidates.length && !s.blocks.length ? [
 			"逐项比较当前候选和保留现金。rulePick 是事先按评分和价差排出的规则首选，仅用于对照，不是开仓要求。必须用当前快照的具体证据说明首选相对其他候选或现金的优劣。禁止为增加成交而选仓。",
 			"normal 为常规风险，defensive 为缩小风险后仍允许开仓，pause 禁止新仓。按本轮证据客观选择姿态：当 blocks 为空、行情覆盖与点差正常、且候选具备清晰方向优势（如 4h/24h 同向领涨/领跌或高分扫描信号）时，应优先使用 normal；仅在市场广度明显分化、波动或点差异常扩大、或方向把握不足时使用 defensive；仅存在系统性风险时使用 pause。不能因量化持仓、量化挂单或上轮防守习惯性延续防守。只读量化敞口已纳入预算，仍需评估市场风险。",
-			"budget.ok 和 defensiveIoc 分别是初始和防守定仓校验。仅定仓确实失败才以 budget 为由。预算通过本身不是交易依据。若候选方向清晰、相对强弱或信号净优势能够覆盖成本且预算通过，应果断 select（常规姿态用 normal，把握偏弱时可在 defensive 下 select）；否则 wait 或 reject。",
+			"budget.ok 和 defensiveIoc 分别是初始和防守定仓校验。仅定仓确实失败才以 budget 为由。预算通过本身不是交易依据。若候选方向清晰、相对强弱或信号净优势能够覆盖成本且预算通过，应果断 select（常规姿态用 normal，把握偏弱时可在 defensive 下 select）；但整轮最多只能对最强的 1 个候选输出 action=select，其余即使也达标、预算 ok 的候选也必须输出 wait 或 reject（严禁同一轮 select 超过 1 个候选）；均不达标则全部 wait 或 reject。",
 			"每个 choice 的 rationale 写简短可核验的结论，说明决定性依据。wait 必填 waitFor 指明可观察的改善条件，非 wait 不填。previousWait 只提供上次同方向等待以来的价格、点差变化，不是入场凭据。存在该项时在 change 写明新证据或仍未改善的原因，禁止照抄上轮。没有具体可等条件时用 reject。解释字段不参与执行。",
 			"候选对照："+JSON.stringify(compared),
 		] : []),
 		...(s.policy.waitRecheck && /^\d+$/.test(s.cycle) ? ["仅当价格向有利方向回调后值得重新判断时，nextReviewRuleId 才选择一个 wait 的 ruleId，否则填 periodic。复评将读取新行情并重新核验预算。"] : []),
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
 		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
-		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。最多 select 一个预算 ok 的候选。存在 blocks、pause、减仓或平仓时禁止 select。preferred 为所选 id，否则 keep 或 cash。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
+		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause、减仓或平仓时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		s.policy.resting
-			? "select 默认 execution=ioc（保护限价立即成交，适合动量清晰且点差紧凑时）。当候选预算通过、趋势/相对强弱或信号优势明确、且你仅担心现价追高/追空而希望等待小幅回调时，只要候选提供了 makerPrice，应优先选择 action=select 并填 execution=gtx（系统以 makerPrice 挂出 15 分钟被动限价单，到期自动撤单），不要仅因想等回调而反复输出 wait 空等。只有在方向结构尚未确认或点差/证据本身不足时才用 wait（wait 不发单）。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
+			? "select 默认 execution=ioc（保护限价立即成交，适合动量清晰且点差紧凑时）。当唯一最强的候选预算通过、趋势/相对强弱或信号优势明确、且你仅担心现价追高/追空而希望等待小幅回调时，只要该候选提供了 makerPrice，应优先对该唯一最强候选选择 action=select 并填 execution=gtx（系统以 makerPrice 挂出 15 分钟被动限价单，到期自动撤单），不要仅因想等回调而反复输出 wait 空等；但其他次优候选即使同样提供了 makerPrice 且预算通过，也必须填 wait 或 reject（例如 reasonCode=risk 或 no_slot），严禁同时 select 两个及以上候选。只有在方向结构尚未确认或点差/证据本身不足时才用 wait（wait 不发单）。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
 			: "本轮禁止挂单，不填 execution 和 orderReviews。",
-		"输出前按 action 逐项检查。select 只填 candidateId、action、reasonCode、rationale 和按结构要求的 execution、change，禁止复制 ruleId 和 waitFor。reject 同样禁止 ruleId、waitFor、execution。只有 wait 必须同时给出原 ruleId 和 waitFor，禁止 execution。不要用 null 占位。",
+		"输出前按 action 逐项检查，并执行全局唯一性自检：(1) 统计 choices 中 action=select 的数量，必须 <= 1（若超过 1 个，只保留最优 1 个为 select，其余改为 wait 或 reject）；(2) 若恰有 1 个 select，preferred 必须严格等于该唯一 select 的 candidateId；若 0 个 select，preferred 只能填 cash 或 keep，严禁填任何 candidateId；(3) select 只填 candidateId、action、reasonCode、rationale 和按结构要求的 execution、change，禁止复制 ruleId 和 waitFor；reject 同样禁止 ruleId、waitFor、execution；只有 wait 必须同时给出原 ruleId 和 waitFor，禁止 execution。不要用 null 占位。",
 		...(repeat ? ["本轮每个 choice 必须写 change。对 previousWait 说明具体变化或条件仍不满足的原因，其他标的填首次比较。"] : []),
 		"严格遵守结构，附加字段禁止：" + (repeat ? repeatContract : firstContract),
 		"可引用证据：" + JSON.stringify(evidence(s)),
