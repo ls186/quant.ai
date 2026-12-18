@@ -319,6 +319,15 @@ export async function updateCryptoPositionProtection(
         source: "dashboard_manual",
         updatedAt: nowIso,
       },
+      ...(note.manualTimeoutOverride && typeof note.manualTimeoutOverride === "object"
+        ? {
+            manualTimeoutOverride: {
+              ...note.manualTimeoutOverride,
+              pauseAutoManage,
+              updatedAt: nowIso,
+            },
+          }
+        : {}),
     };
     // 若属于 4H 仓位且人工移至保本，同步标记 breakevenMoved，仍保持后台单向收紧追踪
     if (nextNote.midTermTrend4h && typeof nextNote.midTermTrend4h === "object") {
@@ -868,7 +877,13 @@ export async function updateCryptoPositionTimeout(
   const row = await loadCryptoPositionRow(db, params.positionUid);
   if (!row) return { success: false, message: "未找到对应的在持加密仓位" };
 
-  if (params.disableAutoTimeout === true && !params.confirmHighRisk) {
+  const riskProfile = normalizePositionRiskProfile(row.risk_profile || "medium_term");
+  const defaultHours = getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS);
+  const openedAtMs = row.opened_at ? Date.parse(String(row.opened_at)) : Date.now();
+  const current = resolveManualTimeoutOverride(row.intent_note, defaultHours, openedAtMs);
+  const nowMs = Date.now();
+
+  if (params.disableAutoTimeout === true && !current.disableAutoTimeout && !params.confirmHighRisk) {
     return {
       success: false,
       requiresHighRiskConfirm: true,
@@ -876,12 +891,6 @@ export async function updateCryptoPositionTimeout(
       message: "解除自动超时平仓后，仓位将不再按时间上限自动离场（仅依赖止损/止盈），请在高危确认弹窗中确认。",
     };
   }
-
-  const riskProfile = normalizePositionRiskProfile(row.risk_profile || "medium_term");
-  const defaultHours = getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS);
-  const openedAtMs = row.opened_at ? Date.parse(String(row.opened_at)) : Date.now();
-  const current = resolveManualTimeoutOverride(row.intent_note, defaultHours, openedAtMs);
-  const nowMs = Date.now();
 
   let nextExpiresAtMs: number | null = current.effectiveExpiresAtMs;
   let disableAutoTimeout = current.disableAutoTimeout;
@@ -938,7 +947,9 @@ export async function updateCryptoPositionTimeout(
     pauseAutoManage,
     message: disableAutoTimeout
       ? `已解除 ${symbol} 自动超时限制（仍保留原生止损保护）`
-      : `已更新 ${symbol} 平仓过期时间至 ${new Date(nextExpiresAtMs!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`,
+      : nextExpiresAtMs
+        ? `已更新 ${symbol} 平仓过期时间至 ${new Date(nextExpiresAtMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`
+        : `已更新 ${symbol} 持仓托管设置`,
   };
 }
 

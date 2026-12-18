@@ -176,7 +176,9 @@
                 const sideCls = side === 'long' ? 'long' : 'short';
                 const rem = fmtRemainMinutes(o.expiresAt);
                 const lev = Number(o.leverage || 1);
-                const orderId = String(o.id || o.orderId || '');
+                const isExt = o.source === 'exchange_external_order';
+                const orderId = String(isExt ? (o.exchangeOrderId || o.id || o.orderId || '') : (o.id || o.orderId || ''));
+                const cancelSource = isExt ? 'exchange' : 'us_equity_resting';
                 rows.push(`
                     <div class="dash-resting-row" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
                         <div class="dash-resting-main">
@@ -188,7 +190,7 @@
                         <div class="dash-resting-right" translate="no">
                             ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
                             ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
-                            ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(o.symbol || sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="us_equity_resting" data-i18n>撤单</button>` : ''}
+                            ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(o.symbol || sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="${cancelSource}" data-i18n>撤单</button>` : ''}
                         </div>
                     </div>
                 `);

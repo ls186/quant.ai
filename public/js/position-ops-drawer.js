@@ -1254,6 +1254,7 @@
                 if (data.nativeTpOrderId !== undefined) p.nativeTpOrderId = data.nativeTpOrderId;
                 if (data.exchangeTpPrice !== undefined) p.exchangeTpPrice = data.exchangeTpPrice ? Number(data.exchangeTpPrice) : null;
                 p.pauseAutoManage = Boolean(data.pauseAutoManage);
+                if ($('pos-ops-to-pause-auto')) $('pos-ops-to-pause-auto').checked = p.pauseAutoManage;
                 if (state.pickTarget) {
                     setPickMode(null);
                 }
@@ -1321,6 +1322,9 @@
         syncReduceModeUi();
         $('pos-ops-reduce-pct').value = '50';
         $('pos-ops-reduce-qty').value = '';
+        document.querySelectorAll('[data-reduce-pct]').forEach((b) => {
+            b.classList.toggle('is-active', String(b.dataset.reducePct) === '50');
+        });
         const d = priceDigits(p.currentPrice || p.entryPrice);
         const suggestedTp = p.takeProfit
             ? p.takeProfit
@@ -1363,11 +1367,16 @@
         const p = state.position;
         if (!p || state.busy) return;
         const customQty = Number($('pos-ops-reduce-qty')?.value || 0);
-        const pct = customQty > 0
-            ? Math.min(100, Math.max(1, Math.round((customQty / Math.max(p.quantity, 1e-12)) * 100)))
-            : Math.max(1, Math.min(100, Number($('pos-ops-reduce-pct')?.value || 100)));
+        const rawPct = customQty > 0
+            ? Math.min(100, Math.max(1, Number(((customQty / Math.max(p.quantity, 1e-12)) * 100).toFixed(2))))
+            : Math.max(1, Math.min(100, Number($('pos-ops-reduce-pct')?.value || 0)));
+        const pct = Number.isFinite(rawPct) && rawPct > 0 ? rawPct : 0;
         const limitPrice = Number($('pos-ops-reduce-limit-input')?.value || 0);
 
+        if (!(pct > 0)) {
+            setStatus(t('请提供有效的减仓比例 (1-100%) 或数量'), 'error');
+            return;
+        }
         if (state.reduceMode === 'limit' && (!(limitPrice > 0) || !Number.isFinite(limitPrice))) {
             setStatus(t('请输入有效的限价平仓价格'), 'error');
             return;
@@ -1384,16 +1393,17 @@
             try {
                 let res;
                 if (p.isEquity) {
-                    res = await apiFetch('/api/tokenized-stock-contracts/close', {
+                    res = await apiFetch(`/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/close`, {
                         method: 'POST',
                         headers: { 'Idempotency-Key': genIdempotencyKey('eq_red') },
-                        body: JSON.stringify({ positionId: p.id, percent: pct }),
+                        body: JSON.stringify({ percent: pct }),
                     });
                 } else {
                     res = await apiFetch(`/api/positions/${encodeURIComponent(p.id)}/reduce`, {
                         method: 'POST',
                         headers: { 'Idempotency-Key': genIdempotencyKey('red') },
                         body: JSON.stringify({
+                            percentage: pct,
                             percent: pct,
                             quantity: customQty > 0 ? customQty : undefined,
                             executionType: state.reduceMode,
@@ -1401,12 +1411,15 @@
                         }),
                     });
                 }
+                const respMsg = res.data?.message || res.data?.result?.message || res.data?.error;
                 if (!res.ok || !res.data?.success) {
-                    setStatus(res.data?.message || res.data?.error || t('减仓执行失败'), 'error');
+                    const errText = formatApiError(respMsg, '减仓执行失败');
+                    setStatus(errText, 'error');
+                    showToast(t('减仓失败'), errText, 'error');
                     return;
                 }
-                setStatus(res.data.message || t('已提交减仓/平仓请求'), 'ok');
-                showToast(t('减仓 / 平仓'), res.data.message || t('已提交减仓/平仓请求'), 'success');
+                setStatus(respMsg || t('已提交减仓/平仓请求'), 'ok');
+                showToast(t('减仓 / 平仓'), respMsg || t('已提交减仓/平仓请求'), 'success');
                 await refreshAllViews();
                 if (pct >= 100 && state.reduceMode === 'market') {
                     setTimeout(() => close(), 650);
@@ -1429,7 +1442,6 @@
         const suggestedLimit = p.side === 'long' ? p.currentPrice * 0.994 : p.currentPrice * 1.006;
         $('pos-ops-add-limit-input').value = suggestedLimit > 0 ? suggestedLimit.toFixed(d) : '';
         $('pos-ops-add-ttl').value = p.isEquity ? '60' : '240';
-        scheduleAddPreview(50);
     }
 
     function syncAddModeUi() {
@@ -1460,6 +1472,7 @@
             : `/api/positions/${encodeURIComponent(p.id)}/add/preview`;
         const { ok, data } = await apiFetch(url, {
             method: 'POST',
+            headers: { 'X-Quant-No-Overlay': '1' },
             body: JSON.stringify({
                 marginUsdt,
                 executionType: state.addMode,
@@ -1503,6 +1516,10 @@
             setStatus(t('请输入有效的追加保证金 (USDT)'), 'error');
             return;
         }
+        if (state.addMode === 'limit' && (!(limitPrice > 0) || !Number.isFinite(limitPrice))) {
+            setStatus(t('请输入有效的限价加仓价格'), 'error');
+            return;
+        }
         const url = p.isEquity
             ? `/api/tokenized-stock-contracts/positions/${encodeURIComponent(p.id)}/add`
             : `/api/positions/${encodeURIComponent(p.id)}/add`;
@@ -1541,7 +1558,12 @@
                 showToast(t('仓位加仓'), data.message || t('加仓执行成功'), 'success');
                 if (data.mergedQty) p.quantity = Number(data.mergedQty);
                 if (data.mergedEntry) p.entryPrice = Number(data.mergedEntry);
+                if (p.quantity > 0 && p.entryPrice > 0 && p.leverage > 0) {
+                    p.marginUsdt = (p.quantity * p.entryPrice) / p.leverage;
+                }
                 renderDrawerHeaderAndSummary();
+                updateProtectionMetrics({ skipPreviewSync: true });
+                updateReducePreview();
                 await refreshAllViews();
             } finally {
                 state.busy = false;
@@ -1671,19 +1693,26 @@
         const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
         const id = String(order.id || order.orderId || '');
         const url = isEq
-            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}`
-            : `/api/open-orders/${encodeURIComponent(id)}?symbol=${encodeURIComponent(sym)}&source=${encodeURIComponent(order.source || '')}`;
+            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}/cancel`
+            : `/api/resting-orders/${encodeURIComponent(id)}/cancel`;
+        const bodyPayload = isEq
+            ? { reason: 'dashboard_manual_cancel' }
+            : { symbol: sym, contract: order.contract || undefined, reason: 'dashboard_manual_cancel' };
         await runGuarded({
             key: `pos-ops:cancel:${id}`,
             scope: 'global',
             label: '正在撤销交易所挂单...',
         }, async () => {
-            const { ok, data } = await apiFetch(url, { method: 'DELETE' });
+            const { ok, data } = await apiFetch(url, {
+                method: 'POST',
+                body: JSON.stringify(bodyPayload),
+            });
+            const msg = data?.message || data?.result?.message || data?.error;
             if (!ok || !data?.success) {
-                showToast(t('撤单失败'), data?.message || data?.error || t('撤单请求失败'), 'error');
+                showToast(t('撤单失败'), formatApiError(msg, '撤单请求失败'), 'error');
                 return;
             }
-            showToast(t('撤单成功'), data.message || `${sym} ${t('挂单已撤销')}`, 'success');
+            showToast(t('撤单成功'), msg || `${sym} ${t('挂单已撤销')}`, 'success');
             await refreshAllViews();
         });
     }
@@ -1701,12 +1730,16 @@
             button: $('portfolio-cancel-all-orders-btn'),
             label: '正在批量撤销全部普通挂单...',
         }, async () => {
-            const { ok, data } = await apiFetch('/api/open-orders?scope=all', { method: 'DELETE' });
+            const { ok, data } = await apiFetch('/api/resting-orders/cancel-all', {
+                method: 'POST',
+                body: '{}',
+            });
+            const msg = data?.message || data?.error;
             if (!ok || !data?.success) {
-                showToast(t('批量撤单失败'), data?.message || data?.error || t('批量撤单失败'), 'error');
+                showToast(t('批量撤单失败'), formatApiError(msg, '批量撤单失败'), 'error');
                 return;
             }
-            showToast(t('批量撤单完成'), data.message || t('已撤销全部普通挂单'), 'success');
+            showToast(t('批量撤单完成'), msg || t('已撤销全部普通挂单'), 'success');
             await refreshAllViews();
         });
     }
@@ -1720,11 +1753,12 @@
         state.modifyOrder = order;
         const modal = $('resting-order-modify-modal');
         if (!modal) return;
+        const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
         const sym = String(order.symbol || '').toUpperCase();
         const px = Number(order.limitPrice ?? order.price ?? 0);
         const sl = Number(order.stopLoss ?? 0);
         const tp = Number(order.takeProfit ?? 0);
-        const d = priceDigits(px || sl || 10);
+        const d = priceDigits(px || sl || 10, isEq);
         $('mod-order-title').textContent = `${t('修改挂单')} · ${sym}`;
         $('mod-order-price').value = px > 0 ? px.toFixed(d) : '';
         $('mod-order-sl').value = sl > 0 ? sl.toFixed(d) : '';
@@ -1758,8 +1792,8 @@
         const extendMinutes = Number($('mod-order-extend')?.value || 0);
 
         const url = isEq
-            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}/modify`
-            : `/api/open-orders/${encodeURIComponent(id)}/modify`;
+            ? `/api/tokenized-stock-contracts/resting-orders/${encodeURIComponent(id)}`
+            : `/api/resting-orders/${encodeURIComponent(id)}`;
         await runGuarded({
             key: `pos-ops:modify-order:${id}`,
             scope: 'local',
@@ -1776,15 +1810,16 @@
                     extendMinutes: Number.isFinite(extendMinutes) && extendMinutes !== 0 ? extendMinutes : undefined,
                 }),
             });
+            const msg = data?.message || data?.result?.message || data?.error;
             if (!ok || !data?.success) {
                 if (errEl) {
                     errEl.hidden = false;
-                    errEl.textContent = data?.message || data?.error || t('修改挂单失败');
+                    errEl.textContent = formatApiError(msg, '修改挂单失败');
                 }
                 return;
             }
             closeModifyRestingOrder();
-            showToast(t('挂单已更新'), data.message || t('挂单参数已更新'), 'success');
+            showToast(t('挂单已更新'), msg || t('挂单参数已更新'), 'success');
             await refreshAllViews();
         });
     }
@@ -2028,6 +2063,10 @@
         });
         $('pos-ops-reduce-pct')?.addEventListener('input', () => {
             $('pos-ops-reduce-qty').value = '';
+            const curVal = String($('pos-ops-reduce-pct')?.value || '').trim();
+            document.querySelectorAll('[data-reduce-pct]').forEach((b) => {
+                b.classList.toggle('is-active', String(b.dataset.reducePct) === curVal);
+            });
             updateReducePreview();
         });
         $('pos-ops-reduce-qty')?.addEventListener('input', updateReducePreview);

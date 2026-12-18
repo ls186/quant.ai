@@ -3947,6 +3947,15 @@ export async function updateTokenizedStockPositionProtection(
 				source: "dashboard_manual",
 				updatedAt: nowIso,
 			},
+			...(position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
+				? {
+						manualTimeoutOverride: {
+							...(position.metadata.manualTimeoutOverride as Record<string, any>),
+							pauseAutoManage,
+							updatedAt: nowIso,
+						},
+					}
+				: {}),
 		};
 		position.stopLoss = alignedStop;
 		position.takeProfit = alignedTp ?? undefined;
@@ -4316,23 +4325,25 @@ export async function updateTokenizedStockPositionTimeout(params: {
 	const position = (await getOpenPositions()).find((p) => p.positionId === params.positionId);
 	if (!position) return { success: false, message: "未找到对应的在持美股永续仓位" };
 
-	if ((params.disableAutoTimeout === true || params.allowOvernight === true) && !params.confirmHighRisk) {
-		return {
-			success: false,
-			requiresHighRiskConfirm: true,
-			riskType: params.allowOvernight ? "allow_equity_overnight" : "disable_auto_timeout",
-			message: params.allowOvernight
-				? "允许美股日内单隔夜持有将承受盘后/隔夜跳空风险，请在高危确认弹窗中确认。"
-				: "解除美股自动超时限制将使仓位无限期持有（仅依赖止损/止盈），请在高危确认弹窗中确认。",
-		};
-	}
-
 	const settings = await getTokenizedStockContractSettings();
 	const nowMs = Date.now();
 	const openedMs = Date.parse(position.openedAt) || nowMs;
 	const curTo = (position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
 		? position.metadata.manualTimeoutOverride
 		: {}) as Record<string, any>;
+
+	const enablingDisableTimeout = params.disableAutoTimeout === true && curTo.disableAutoTimeout !== true;
+	const enablingOvernight = params.allowOvernight === true && curTo.allowOvernight !== true;
+	if ((enablingDisableTimeout || enablingOvernight) && !params.confirmHighRisk) {
+		return {
+			success: false,
+			requiresHighRiskConfirm: true,
+			riskType: enablingOvernight ? "allow_equity_overnight" : "disable_auto_timeout",
+			message: enablingOvernight
+				? "允许美股日内单隔夜持有将承受盘后/隔夜跳空风险，请在高危确认弹窗中确认。"
+				: "解除美股自动超时限制将使仓位无限期持有（仅依赖止损/止盈），请在高危确认弹窗中确认。",
+		};
+	}
 	const defaultHrs = toOptionalPositive(position.maxHoldingHours ?? settings.maxHoldingHours) ?? 24;
 	const curExpMs = Number.isFinite(Number(curTo.expiresAtMs)) && Number(curTo.expiresAtMs) > 0
 		? Number(curTo.expiresAtMs)
@@ -4376,6 +4387,15 @@ export async function updateTokenizedStockPositionTimeout(params: {
 			pauseAutoManage,
 			updatedAt: nowIso,
 		},
+		...(position.metadata?.manualProtection && typeof position.metadata.manualProtection === "object"
+			? {
+					manualProtection: {
+						...(position.metadata.manualProtection as Record<string, any>),
+						pauseAutoManage,
+						updatedAt: nowIso,
+					},
+				}
+			: {}),
 	};
 	await dbClient.execute({
 		sql: "UPDATE tokenized_stock_contract_positions SET max_holding_hours=?, metadata_json=?, updated_at=? WHERE position_id=? AND status='OPEN'",
@@ -4391,7 +4411,9 @@ export async function updateTokenizedStockPositionTimeout(params: {
 		pauseAutoManage,
 		message: disableAutoTimeout
 			? `已解除美股 ${position.symbol} 自动超时限制`
-			: `已更新美股 ${position.symbol} 过期时间至 ${new Date(nextExpMs!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`,
+			: nextExpMs
+				? `已更新美股 ${position.symbol} 过期时间至 ${new Date(nextExpMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`
+				: `已更新美股 ${position.symbol} 持仓托管设置`,
 	};
 }
 
@@ -4540,7 +4562,11 @@ export async function modifyTokenizedStockRestingOrder(
 			ttlMinutes: ttlMin,
 			strategy: order.strategy || undefined,
 			source: "dashboard_manual_reprice",
-			intentNote: "美股手动改价重挂 GTX",
+			intentNote: order.intentNote || "美股手动改价重挂 GTX",
+			bypassRestingEnabledGate: true,
+			allowExistingPositionAdd:
+				order.source === "dashboard_manual_limit_add" ||
+				String(order.intentNote || "").includes("addToPositionId"),
 		},
 		deps,
 	);

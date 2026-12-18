@@ -3126,9 +3126,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				percent: body?.percent === undefined ? 100 : Number(body.percent),
 				price: Number(body?.price) > 0 ? Number(body.price) : undefined,
 				source: "dashboard_manual",
-				idempotencyKey: body?.idempotencyKey ? String(body.idempotencyKey) : undefined,
+				idempotencyKey: c.req.header("Idempotency-Key") || (body?.idempotencyKey ? String(body.idempotencyKey) : undefined),
 			});
-			return c.json({ success: result.success, result }, result.success ? 200 : 400);
+			return c.json({ success: result.success, message: result.message, result }, result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
@@ -3184,7 +3184,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				reason: body?.reason ? String(body.reason) : "dashboard_manual_cancel",
 			});
 			openOrdersCache = null;
-			return c.json({ success: result.success, result }, result.success ? 200 : 400);
+			return c.json({ success: result.success, message: result.message, result }, result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
@@ -6499,7 +6499,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 			const result: any = await reduceCryptoPosition({
 				positionUid: decodeURIComponent(c.req.param("uid")),
-				percentage: body.percentage !== undefined ? Number(body.percentage) : undefined,
+				percentage:
+					body.percentage !== undefined
+						? Number(body.percentage)
+						: body.percent !== undefined
+							? Number(body.percent)
+							: undefined,
 				quantity: body.quantity !== undefined ? Number(body.quantity) : undefined,
 				executionType: body.executionType === "limit" ? "limit" : "market",
 				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
