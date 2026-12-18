@@ -1,5 +1,6 @@
 // English UI messages. Each @ is a positional value from the source template.
 window.QuantModuleEnglish = Object.freeze({
+    "本金 @U · 风险 @% · @d/@币 · ADX≥@ · EMA20 ER≥@ · Keltner ER≥@ · SL @ATR · TP @R": "Capital @U · risk @% · @d/@ symbols · ADX≥@ · EMA20 ER≥@ · Keltner ER≥@ · SL @ATR · TP @R",
     "本金 @U · 风险 @% · @d/@币 · ADX≥@ · EMA20 ER≥@ · SL @ATR · TP @R": "Capital @U · risk @% · @d/@ symbols · ADX≥@ · EMA20 ER≥@ · SL @ATR · TP @R",
     "Keltner @ATR / Trail @ATR · EMA20 2R平半/@R · @": "Keltner @ATR / Trail @ATR \u00b7 EMA20 half at 2R / @R \u00b7 @",
     "账户风控与币种名单没有待保存的修改": "No pending account risk or symbol list changes.",
