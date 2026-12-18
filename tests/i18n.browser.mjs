@@ -113,9 +113,30 @@ try {
         }
         return missing;
     }), []);
+    await page.route('**/api/quant-lab/runs?*', route => route.fulfill({ json: { runs: [] } }));
+    let labRequest;
+    await page.route('**/api/quant-lab/run', route => {
+        labRequest = route.request().postDataJSON();
+        return route.fulfill({json:{success:false,message:'mock'}});
+    });
+    await page.evaluate(() => window.quantLabBacktest.activate());
+    assert.equal(Number(await page.inputValue('#ql-tpRMultiple')), 4);
+    const er = page.locator('#ql-keltnerMinEr');
+    await er.evaluate(input => { input.value = '0.31'; });
     await password.fill('wrong');
     await login.selectOption('en-US');
     assert.equal(await password.inputValue(), 'wrong');
+    assert.equal(await text('label[for="ql-keltnerMinEr"]'), '4H Keltner minimum ER');
+    assert.equal(await er.inputValue(), '0.31');
+    assert.equal(labRequest, undefined);
+    await Promise.all([
+        page.waitForResponse('**/api/quant-lab/run'),
+        page.evaluate(() => document.querySelector('#ql-run-btn').click()),
+    ]);
+    assert.equal(labRequest.config.keltnerMinEr, 0.31);
+    assert.equal(labRequest.config.minEr, 0.25);
+    assert.equal(labRequest.config.tpRMultiple, 4);
+    assert.equal(labRequest.withAiDiagnosis, false);
     assert.equal(await text('#login-title'), 'Sign in to your dashboard');
     assert.equal(await page.locator('html').getAttribute('lang'), 'en-US');
     assert.equal(await page.locator('.main-tabs').getAttribute('aria-label'), 'Main navigation');

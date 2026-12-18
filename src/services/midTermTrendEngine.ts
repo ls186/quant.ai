@@ -32,6 +32,7 @@ import {
 const logger = createLogger({ name: "midterm-4h-trend", level: "info" });
 const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
 const FOUR_HOURS_MS = 4 * 3600_000;
+export const MIDTERM_4H_SCHEDULE = { intervalMs: 5 * 60_000, alignOffsetMs: 15_000 } as const;
 const DAY_MS = 24 * 3600_000;
 const initializedDbs = new WeakSet<object>();
 
@@ -1753,6 +1754,18 @@ export async function runMidTerm4hTrendScan(
     };
   }
 
+  if (!doneSet.size) {
+    // A missing record can also mean trading was paused. Never replay an old entry.
+    const previous = await db.execute({
+      sql: "SELECT MAX(bar_close) AS last_close FROM midterm_trend_events WHERE environment=? AND bar_close<? AND id LIKE 'mt4h:%'",
+      args: [envId, barClose],
+    });
+    const lastClose = Number(previous.rows[0]?.last_close);
+    if (lastClose > 0 && barClose - lastClose > FOUR_HOURS_MS) {
+      logger.warn({ lastClose, barClose, missingBars: (barClose - lastClose) / FOUR_HOURS_MS - 1 }, "4H 评估记录缺轮");
+    }
+  }
+
   const riskPercent = Math.max(0.2, Math.min(1.5, await getRuntimeNumber("MIDTERM_4H_TREND_RISK_PERCENT", 1.0)));
   const maxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 4))));
   const maxSameSide = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_SAME_SIDE", 3))));
@@ -1785,8 +1798,11 @@ export async function runMidTerm4hTrendScan(
   let btcBars1d: any[] | undefined;
   try {
     btcBars4h = await client.getFuturesCandles("BTC_USDT", "4h", 240);
+    // Do not persist a negative signal if the exchange has not published the close yet.
+    closedRegimeCandles(btcBars4h, FOUR_HOURS_MS, now, 60);
     if (keltnerEnabled) {
       btcBars1d = await client.getFuturesCandles("BTC_USDT", "1d", 90);
+      closedRegimeCandles(btcBars1d, DAY_MS, now, 55);
     }
   } catch (err) {
     logger.warn({ err: String(err) }, "4H 中长线引擎读取 BTC 4H/1D K线失败，稍后重试");
@@ -1856,6 +1872,8 @@ export async function runMidTerm4hTrendScan(
     const nowIso = new Date().toISOString();
     try {
       const bars4h = symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 240);
+      // Leave this symbol pending for the next serial tick on incomplete data.
+      closedRegimeCandles(bars4h, FOUR_HOURS_MS, now, 205);
       evaluated++;
 
       const kSetup = keltnerEnabled
@@ -2205,6 +2223,7 @@ export interface MidTerm4hStatusSnapshot {
     keltnerEnabled: boolean;
     ema20Enabled: boolean;
     fundingFilterMode: FundingCrowdingMode;
+    keltnerMinEr: number;
     keltnerMult: number;
     keltnerTrailAtr: number;
     keltnerMaxExtAtr: number;
@@ -2351,6 +2370,7 @@ export async function getMidTerm4hTrendStatus(
     await getRuntimeString("MIDTERM_4H_FUNDING_FILTER_MODE", process.env.MIDTERM_4H_FUNDING_FILTER_MODE || "z_block"),
     "z_block",
   );
+  const keltnerMinEr = Math.max(0.05, Math.min(0.6, await getRuntimeNumber("MIDTERM_4H_KELTNER_MIN_ER", 0.20)));
   const keltnerMult = Math.max(1.5, Math.min(3.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_MULT", 2.2)));
   const keltnerTrailAtr = Math.max(1.8, Math.min(4.5, await getRuntimeNumber("MIDTERM_4H_KELTNER_TRAIL_ATR", 2.8)));
   const keltnerMaxExtAtr = Math.max(0.3, Math.min(3.0, await getRuntimeNumber("MIDTERM_4H_KELTNER_MAX_EXT_ATR", 0.6)));
@@ -2574,6 +2594,7 @@ export async function getMidTerm4hTrendStatus(
       keltnerEnabled,
       ema20Enabled,
       fundingFilterMode,
+      keltnerMinEr,
       keltnerMult,
       keltnerTrailAtr,
       keltnerMaxExtAtr,

@@ -35,6 +35,7 @@ export interface QuantLabBacktestConfig {
   ttlHours?: number;
   requireBtcMacro?: boolean;
   // 4H Dual / Keltner + Funding parameters
+  keltnerMinEr?: number;
   keltnerMult?: number;
   keltnerTrailAtr?: number;
   keltnerMaxExtAtr?: number;
@@ -221,6 +222,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       tpRMultiple: Number(clamp(input.tpRMultiple, 1.5, 6.0, 4.0).toFixed(2)),
       ttlHours: Math.round(clamp(input.ttlHours, 4, 24, 12)),
       requireBtcMacro: input.requireBtcMacro !== false,
+      keltnerMinEr: Number(clamp(input.keltnerMinEr, 0.05, 0.6, 0.20).toFixed(2)),
       keltnerMult: Number(clamp(input.keltnerMult, 1.5, 3.5, 2.2).toFixed(2)),
       keltnerTrailAtr: Number(clamp(input.keltnerTrailAtr, 1.8, 4.5, 2.8).toFixed(2)),
       keltnerMaxExtAtr: Number(clamp(input.keltnerMaxExtAtr, 0.3, 3.0, 0.6).toFixed(2)),
@@ -1055,6 +1057,7 @@ function runMidTerm4hSimulation(
             btcSlice,
             btcDailySlice,
             {
+              minEr: config.keltnerMinEr ?? 0.20,
               keltnerMult: config.keltnerMult ?? 2.2,
               maxExtAtr: config.keltnerMaxExtAtr ?? 0.6,
               max48hMovePct: config.keltnerMax48hMovePct ?? 10,

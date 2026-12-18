@@ -172,6 +172,13 @@ export async function previewQuantLabApply(
               kind: "number" as const,
             },
             {
+              key: "MIDTERM_4H_KELTNER_MIN_ER",
+              label: "4H Keltner 最低效率比",
+              nextValue: clampNum(cfg.keltnerMinEr, 0.05, 0.6, 0.20, 2),
+              fallback: "0.2",
+              kind: "number" as const,
+            },
+            {
               key: "MIDTERM_4H_KELTNER_MULT",
               label: "4H Keltner 通道倍数（ATR）",
               nextValue: clampNum(cfg.keltnerMult, 1.5, 3.5, 2.2, 2),
@@ -232,8 +239,8 @@ export async function previewQuantLabApply(
       {
         key: "MIDTERM_4H_TREND_TP_R_MULTIPLE",
         label: "4H 目标止盈（R）",
-        nextValue: clampNum(cfg.tpRMultiple, 1.5, 6.0, 3.0, 2),
-        fallback: "3",
+        nextValue: clampNum(cfg.tpRMultiple, 1.5, 6.0, 4.0, 2),
+        fallback: "4",
         kind: "number",
       },
       {

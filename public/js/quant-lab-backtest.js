@@ -73,8 +73,9 @@
         const eq = cfg.initialEquity ?? 200;
         const days = cfg.days ?? '';
         const symCnt = Array.isArray(cfg.symbols) ? cfg.symbols.length : 0;
-        if (cfg.strategy === 'midterm_4h_ema20_gtx') {
-            return `本金 ${eq}U · 风险 ${cfg.riskPercent ?? 1}% · ${days}d/${symCnt}币 · ADX≥${cfg.minAdx ?? 22} · ER≥${cfg.minEr ?? 0.25} · SL ${cfg.slAtrMult ?? 2.5}ATR · TP ${cfg.tpRMultiple ?? 3}R`;
+        if (cfg.strategy === 'midterm_4h_ema20_gtx' || cfg.strategy === 'midterm_4h_dual_trend') {
+            const breakout = cfg.strategy === 'midterm_4h_dual_trend' ? ` · Keltner ER≥${cfg.keltnerMinEr ?? 0.20}` : '';
+            return `本金 ${eq}U · 风险 ${cfg.riskPercent ?? 1}% · ${days}d/${symCnt}币 · ADX≥${cfg.minAdx ?? 22} · EMA20 ER≥${cfg.minEr ?? 0.25}${breakout} · SL ${cfg.slAtrMult ?? 2.5}ATR · TP ${cfg.tpRMultiple ?? 4}R`;
         }
         return `本金 ${eq}U · 风险 ${cfg.riskPercent ?? 1}% · ${days}d/${symCnt}币 · RSI14≤${cfg.rsi14Oversold ?? 26}/RSI7≤${cfg.rsi7Oversold ?? 14} · 2h≥${cfg.min2hReturnPct ?? 1.5}% · 冷却${cfg.postSlCooldownMinutes ?? 60}m`;
     }
@@ -246,10 +247,11 @@
                 </div>
 
                 <div id="ql-4h-fields" class="ql-form-grid" style="margin-top:12px;">
-                    <div class="ql-field"><label for="ql-minAdx">4H 最低 ADX</label><input id="ql-minAdx" class="cyber-input" type="number" min="12" max="40" step="1" value="22" /></div>
-                    <div class="ql-field"><label for="ql-minEr">4H 最低效率比 ER</label><input id="ql-minEr" class="cyber-input" type="number" min="0.05" max="0.6" step="0.01" value="0.25" /></div>
+                    <div class="ql-field"><label for="ql-minAdx">4H EMA20 最低 ADX</label><input id="ql-minAdx" class="cyber-input" type="number" min="12" max="40" step="0.1" value="22" /></div>
+                    <div class="ql-field" id="ql-keltner-er-field"><label for="ql-keltnerMinEr">4H Keltner 最低效率比</label><input id="ql-keltnerMinEr" class="cyber-input" type="number" min="0.05" max="0.6" step="0.01" value="0.20" /></div>
+                    <div class="ql-field"><label for="ql-minEr">4H EMA20 最低效率比</label><input id="ql-minEr" class="cyber-input" type="number" min="0.05" max="0.6" step="0.01" value="0.25" /></div>
                     <div class="ql-field"><label for="ql-slAtrMult">止损倍数（×ATR）</label><input id="ql-slAtrMult" class="cyber-input" type="number" min="1.2" max="5.0" step="0.1" value="2.5" /></div>
-                    <div class="ql-field"><label for="ql-tpRMultiple">止盈盈亏比（R）</label><input id="ql-tpRMultiple" class="cyber-input" type="number" min="1.5" max="6.0" step="0.1" value="3.0" /></div>
+                    <div class="ql-field"><label for="ql-tpRMultiple">止盈盈亏比（R）</label><input id="ql-tpRMultiple" class="cyber-input" type="number" min="1.5" max="6.0" step="0.1" value="4.0" /></div>
                     <div class="ql-field"><label for="ql-ttlHours">挂单 TTL（小时）</label><input id="ql-ttlHours" class="cyber-input" type="number" min="4" max="24" step="1" value="12" /></div>
                     <div class="ql-field ql-field-inline"><input id="ql-requireBtcMacro" type="checkbox" checked /><label for="ql-requireBtcMacro">顺 BTC 4H 宏观滤网</label></div>
                     <div class="ql-field ql-field-wide"><label for="ql-label">方案标签（可选）</label><input id="ql-label" class="cyber-input" type="text" placeholder="例如：4H 基准 / 止盈 3.5R 对照" /></div>
@@ -501,6 +503,7 @@
         const strategy = el('ql-strategy')?.value || 'midterm_4h_dual_trend';
         const is4h = strategy === 'midterm_4h_ema20_gtx' || strategy === 'midterm_4h_dual_trend';
         const isDual = strategy === 'midterm_4h_dual_trend';
+        el('ql-keltner-er-field').hidden = !isDual;
         if (el('ql-4h-fields')) el('ql-4h-fields').hidden = !is4h;
         if (el('ql-15m-fields')) el('ql-15m-fields').hidden = is4h;
         if (el('ql-strategy-desc')) {
@@ -534,7 +537,8 @@
         setVal('ql-minAdx', cfg.minAdx);
         setVal('ql-minEr', cfg.minEr);
         setVal('ql-slAtrMult', cfg.slAtrMult);
-        setVal('ql-tpRMultiple', cfg.tpRMultiple);
+        setVal('ql-keltnerMinEr', cfg.keltnerMinEr ?? 0.20);
+        setVal('ql-tpRMultiple', cfg.tpRMultiple ?? 4);
         setVal('ql-ttlHours', cfg.ttlHours);
         if (cfg.requireBtcMacro !== undefined && el('ql-requireBtcMacro')) el('ql-requireBtcMacro').checked = Boolean(cfg.requireBtcMacro);
         setVal('ql-maxHourAdx', cfg.maxHourAdx);
@@ -573,7 +577,7 @@
                 ttlHours: Number(el('ql-ttlHours').value),
                 requireBtcMacro: Boolean(el('ql-requireBtcMacro').checked),
                 ...(strategy === 'midterm_4h_dual_trend'
-                    ? { maxSameSide: 3, keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 0.6, keltnerMax48hMovePct: 10, fundingFilterMode: 'z_block', applyRealFunding: true }
+                    ? { maxSameSide: 3, keltnerMinEr: Number(el('ql-keltnerMinEr').value), keltnerMult: 2.2, keltnerTrailAtr: 2.8, keltnerMaxExtAtr: 0.6, keltnerMax48hMovePct: 10, fundingFilterMode: 'z_block', applyRealFunding: true }
                     : {}),
             };
         }

@@ -11,7 +11,7 @@ import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fund
 import { runNativeProtectionCheck } from "../services/nativeProtection";
 import { startBinanceUserDataStream, stopBinanceUserDataStream, getBinanceUserDataStreamStatus } from "../services/binanceUserDataStream";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
-import { runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
+import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
 import { getAllowedSymbols } from "../system/symbolRegistry";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
@@ -307,9 +307,22 @@ function initializeRiskCoordinator(manual = false) {
 
   midTermTrendScheduler = coordinatorScheduler({
     name: "midterm-4h-trend",
-    intervalMs: 5 * 60 * 1000,
+    // Keep exit maintenance every five minutes, allowing the exchange to finalize bars.
+    ...MIDTERM_4H_SCHEDULE,
     task: async () => {
-      await runMidTerm4hTrendScan();
+      const started = Date.now();
+      const scan = await runMidTerm4hTrendScan();
+      if (scan.reason === "bar_already_evaluated" && !scan.errors) return;
+      const timing = {
+        barClose: scan.barClose, lagMs: started - scan.barClose,
+        durationMs: Date.now() - started, evaluated: scan.evaluated, errors: scan.errors,
+        reason: scan.reason?.split(":")[0] ?? "completed",
+      };
+      if (scan.errors || (scan.skipped && scan.reason !== "disabled")) {
+        logger.warn(timing, "4H 扫描跳过或存在异常");
+      } else if (!scan.skipped) {
+        logger.info(timing, "4H 扫描完成");
+      }
     },
     onError: (error) => logger.warn(`4H中长线趋势直通引擎扫描失败: ${String(error)}`),
   });

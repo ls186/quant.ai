@@ -4,6 +4,7 @@ export const safetySuites = {
     'positionAdjustQuantGuard.test.ts',
     'binancePositionFundingOverlap.test.ts',
     'midTerm4hPartialTp.test.ts',
+    'midTerm4hP0.test.ts',
     'capitalScaling.test.ts',
     'configQuickCopilot.test.ts',
     'auditRetentionAnd4hSizing.test.ts',

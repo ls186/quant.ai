@@ -1,5 +1,17 @@
 // Exact source strings are the zh-CN fallback. Only opt-in UI elements use this catalog.
 window.QuantEnglish = Object.freeze({
+    "4H EMA20 最低 ADX": "4H EMA20 minimum ADX",
+    "EMA20 回踩所需的最低 ADX(14) 趋势强度。": "Minimum ADX(14) trend strength for EMA20 pullbacks.",
+    "4H EMA20 最低效率比": "4H EMA20 minimum ER",
+    "EMA20 回踩所需的最低 ER(20)，与突破阈值独立。": "Minimum ER(20) for EMA20 pullbacks, independent of breakouts.",
+    "4H Keltner 最低效率比": "4H Keltner minimum ER",
+    "Keltner 突破所需的最低 ER(20)，与回踩阈值独立。": "Minimum ER(20) for Keltner breakouts, independent of pullbacks.",
+    "4H 双引擎初始止损倍数（ATR）": "4H initial stop (ATR)",
+    "两个引擎新开仓的初始止损距离，仍受最小止损距离约束。": "Initial stop distance for both engines, subject to minimum stop distance.",
+    "4H EMA20 目标止盈（R）": "4H EMA20 target (R)",
+    "新回踩挂单的止盈距离，以初始风险 R 为单位。": "Profit target for new pullback orders in units of initial risk R.",
+    "4H EMA20 挂单有效期（小时）": "4H EMA20 order lifetime (hours)",
+    "新 EMA20 GTX 挂单的最长等待时间，按整小时设置。": "Maximum wait for new EMA20 GTX orders in whole hours.",
     "模型选中（不代表成交）": "Model selections (not fills)",
     "全部规则首选": "All rule picks",
     "等待重评候选": "Wait recheck candidates",

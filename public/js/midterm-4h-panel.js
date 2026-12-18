@@ -132,7 +132,7 @@
                 metricCard(
                     '双引擎策略与滤网',
                     modeLabel,
-                    `Keltner ${cfg.keltnerMult ?? 2.2}ATR / Trail ${cfg.keltnerTrailAtr ?? 2.8}ATR · EMA20 2R平半/4R · ${frLabel}`,
+                    `Keltner ${cfg.keltnerMult ?? 2.2}ATR / Trail ${cfg.keltnerTrailAtr ?? 2.8}ATR · EMA20 2R平半/${cfg.tpRMultiple ?? 4}R · ${frLabel}`,
                 ),
             );
         }
