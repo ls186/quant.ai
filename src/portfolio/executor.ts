@@ -22,7 +22,7 @@ import { OrderNotSubmittedError } from "../services/orderSubmissionError";
 import { portfolioApproval, portfolioExitCheck } from "./admission";
 import { readBook, exitPermission } from "./capture";
 import { dayLoss } from "./loss";
-import { allocate } from "./policy";
+import { allocate, computePortfolioFallbackTakeProfit } from "./policy";
 import { adjudicate, type Verdict } from "./planner";
 import {
 	assertRevision,
@@ -226,6 +226,11 @@ export async function executePortfolio(
 	if (v.entry) {
 		const { candidate, sizing, maker } = v.entry;
 		const q = candidate.quote;
+		const fallbackTakeProfit = computePortfolioFallbackTakeProfit(
+			q.side,
+			q.entry,
+			q.stop,
+		);
 		const id = await reserveEntry(db, s, v);
 		let sent = false,
 			denial = "entry_denied";
@@ -239,6 +244,7 @@ export async function executePortfolio(
 						symbol: q.symbol,
 						side: q.side,
 						stop: q.stop,
+						...(fallbackTakeProfit ? { takeProfit: fallbackTakeProfit } : {}),
 						price: q.entry,
 						range: [candidate.range[0], candidate.range[1]],
 						quantity: sizing.quantity,
@@ -286,6 +292,7 @@ export async function executePortfolio(
 					async () => maker
 						? (await import("../services/restingLimitOrderService")).placeLlmRestingLimitOrder({
 							symbol:q.symbol, side:q.side, limitPrice:q.entry, stopLoss:q.stop,
+							...(fallbackTakeProfit ? { takeProfit: fallbackTakeProfit } : {}),
 							amountUsdt:sizing.margin, leverage:sizing.leverage, timeHorizon:"medium_term",
 							riskProfile:"medium_term", ttlMinutes:15,
 							intentNote:JSON.stringify({portfolio:id,exitPermission:s.exitPermission}),

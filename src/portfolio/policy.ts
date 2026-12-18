@@ -232,3 +232,35 @@ export function allocate(
 		limits: sizing.steps,
 	};
 }
+
+// Wide fallback take-profit multiple (in R = |entry - stop|) mounted as exchange-native TAKE_PROFIT
+// for Portfolio AI positions so extreme spikes or restarts lock profits while trailing/AI reviews lead normal exits.
+export const PORTFOLIO_FALLBACK_TP_RR = 3;
+
+export function computePortfolioFallbackTakeProfit(
+	side: Side,
+	entry: number,
+	stop: number,
+	rrMultiple = PORTFOLIO_FALLBACK_TP_RR,
+): number | undefined {
+	if (
+		!Number.isFinite(entry) ||
+		!Number.isFinite(stop) ||
+		!Number.isFinite(rrMultiple) ||
+		!(entry > 0) ||
+		!(stop > 0) ||
+		!(rrMultiple > 0)
+	) {
+		return undefined;
+	}
+	const riskDistance = side === "long" ? entry - stop : stop - entry;
+	if (!(riskDistance > 0)) return undefined;
+	const rawTarget =
+		side === "long"
+			? entry + riskDistance * rrMultiple
+			: Math.max(entry - riskDistance * rrMultiple, entry * 0.1);
+	const rounded = Number(rawTarget.toPrecision(10));
+	if (!Number.isFinite(rounded) || !(rounded > 0)) return undefined;
+	if (side === "long" ? !(rounded > entry) : !(rounded < entry)) return undefined;
+	return rounded;
+}

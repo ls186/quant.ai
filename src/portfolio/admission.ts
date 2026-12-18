@@ -31,6 +31,7 @@ export type Approval = {
 	symbol: string;
 	side: string;
 	stop: number;
+	takeProfit?: number;
 	price: number;
 	range?: [number, number];
 	quantity: number;

@@ -14,6 +14,7 @@ import { protectiveStopMatches } from "../services/protectiveStopDetails";
 import { latchAccountHalt } from "../services/accountSafety";
 import { executionAvailable, finishReservation } from "./reservation";
 import { adjudicate } from "./planner";
+import { computePortfolioFallbackTakeProfit } from "./policy";
 import type { PortfolioSnapshot } from "./snapshot";
 
 const pending = ["sending", "uncertain"];
@@ -301,11 +302,13 @@ async function reconcile(
 				))
 		)
 			throw Error("recovery_conflict");
-		if (!p.length)
+		if (!p.length) {
+			const fallbackTakeProfit =
+				computePortfolioFallbackTakeProfit(q.side, price, q.stop) ?? null;
 			await tx.execute({
 				sql: `INSERT INTO positions(position_uid,exchange,exchange_position_key,symbol,side,quantity,entry_price,current_price,
-   liquidation_price,unrealized_pnl,leverage,stop_loss,entry_order_id,opened_at,risk_profile,time_horizon,source,opened_strategy,intent_note)
-   VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?,'medium_term','medium_term','llm','portfolio',?)`,
+   liquidation_price,unrealized_pnl,leverage,profit_target,stop_loss,entry_order_id,opened_at,risk_profile,time_horizon,source,opened_strategy,intent_note)
+   VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,'medium_term','medium_term','llm','portfolio',?)`,
 				args: [
 					uid,
 					env.exchange,
@@ -320,12 +323,14 @@ async function reconcile(
 					price,
 					price,
 					request.leverage,
+					fallbackTakeProfit,
 					q.stop,
 					orderId,
 					timestamp,
 					"portfolio:" + id,
 				],
 			});
+		}
 		const existing = (
 			await tx.execute({
 				sql: "SELECT id,position_uid,side,quantity,status FROM trades WHERE symbol=? AND order_id=? AND type='open'",

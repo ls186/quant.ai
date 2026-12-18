@@ -504,6 +504,22 @@ if (emergency) {
 		assert.equal(resIn.reasonCode, "settled", JSON.stringify(resIn));
 		assert.equal(driftSubmitted, 1);
 		assert(driftedOrder.price > 100 && driftedOrder.price <= picked.range[1], `unexpected drifted price ${driftedOrder.price}`);
+		const driftedPos = (
+			await db.execute({
+				sql: "SELECT entry_price, stop_loss, profit_target FROM positions WHERE symbol = ? AND ABS(quantity) > 0",
+				args: [picked.quote.symbol],
+			})
+		).rows[0];
+		assert(driftedPos, "expected opened portfolio position row");
+		const expectedFallbackTp =
+			picked.quote.side === "long"
+				? picked.quote.entry + (picked.quote.entry - picked.quote.stop) * 3
+				: Math.max(picked.quote.entry - (picked.quote.stop - picked.quote.entry) * 3, picked.quote.entry * 0.1);
+		assert(
+			Number(driftedPos.profit_target) > 0 &&
+				Math.abs(Number(driftedPos.profit_target) - expectedFallbackTp) <= 0.02,
+			`expected 3R fallback profit_target near ${expectedFallbackTp}, got ${driftedPos.profit_target}`,
+		);
 	}
 	db.close();
 	console.log("PASS portfolio adapter");

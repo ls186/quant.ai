@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { defaults, allocate } from "../../src/portfolio/policy";
+import {
+	defaults,
+	allocate,
+	PORTFOLIO_FALLBACK_TP_RR,
+	computePortfolioFallbackTakeProfit,
+} from "../../src/portfolio/policy";
 import {
 	buildPortfolioSnapshot,
 	type SnapshotInput,
@@ -268,6 +273,18 @@ assert.equal(missing.holdings[0].manageable, false);
 	assert(restingPrompt.includes("严禁同一轮 select 超过 1 个候选"), "prompt must forbid multi-select when multiple candidates pass budget");
 	assert(restingPrompt.includes("严禁同时 select 两个及以上候选"), "prompt must forbid multi-select in GTX guidance");
 	assert(restingPrompt.includes("若 0 个 select，preferred 只能填 cash 或 keep，严禁填任何 candidateId"), "prompt must state preferred invariant for zero-select plans");
+}
+// Deterministic 3.0R fallback take-profit helper must compute valid targets for long/short and guard edge cases.
+{
+	assert.equal(PORTFOLIO_FALLBACK_TP_RR, 3);
+	assert.equal(computePortfolioFallbackTakeProfit("long", 0.02263, 0.02213), 0.02413);
+	assert.equal(computePortfolioFallbackTakeProfit("short", 58.27, 61.51), 48.55);
+	// Extreme wide-stop short clamps to a positive floor below entry rather than <= 0.
+	assert.equal(computePortfolioFallbackTakeProfit("short", 1, 1.5), 0.1);
+	// Invalid or inverted stops yield undefined.
+	assert.equal(computePortfolioFallbackTakeProfit("long", 100, 101), undefined);
+	assert.equal(computePortfolioFallbackTakeProfit("short", 100, 99), undefined);
+	assert.equal(computePortfolioFallbackTakeProfit("long", 0, 10), undefined);
 }
 console.log(
 	"PASS AI portfolio snapshot, ordering, coverage, scope, sizing, stale plans and strict protocol",

@@ -4089,9 +4089,23 @@ export const openPositionTool = createTool({
       } catch {}
       let fee = positionValue * (feeRates.taker ?? 0.0005);
       
-  // 中文注释：计算初始止损/止盈（基于ATR与趋势通道）
+  // 中文注释：计算初始止损/止盈（基于ATR与趋势通道；组合 AI 授权单自带宽幅兜底原生止盈）
   let initialStopLoss: number | null = approval?.stop ?? positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
-  let initialTakeProfit: number | null = positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null;
+  let approvalTakeProfit: number | null = null;
+  if (approval?.takeProfit && Number.isFinite(approval.takeProfit) && approval.takeProfit > 0) {
+    const tpTick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.order_price_round ?? 0) || 0;
+    const alignedApprovalTp = tpTick > 0
+      ? alignOrderPrice(approval.takeProfit, tpTick, side === "long" ? "down" : "up")
+      : approval.takeProfit;
+    if (
+      Number.isFinite(alignedApprovalTp) &&
+      alignedApprovalTp > 0 &&
+      (side === "long" ? alignedApprovalTp > actualFillPrice : alignedApprovalTp < actualFillPrice)
+    ) {
+      approvalTakeProfit = alignedApprovalTp;
+    }
+  }
+  let initialTakeProfit: number | null = approvalTakeProfit ?? positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null;
   if (!approval && !quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
   try {
     // 中文注释：获取15m与1h K线用于 ATR 与通道估算
