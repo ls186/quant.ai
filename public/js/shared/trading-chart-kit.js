@@ -200,11 +200,61 @@
             onSelectTrade = null,
             onDirectDragProtection = null,
             onQuickOpen = null,
+            timeframes = null,
+            getTimeframe = null,
+            getSymbol = null,
+            onSelectTimeframe = null,
+            onRefresh = null,
         } = options;
         if (!chart || !series || !container) return null;
 
         const host = container.parentElement || container;
         host.classList.add('tck-host');
+
+        const tfList = Array.isArray(timeframes)
+            ? timeframes.map((v) => String(v || '').trim()).filter(Boolean)
+            : [];
+
+        // 创建最大化专属顶部控制条（仅最大化时显示：合约徽标 + 周期切换 + 刷新 / 开仓 / 退出最大化）
+        let maxTopbarEl = host.querySelector(':scope > .tck-max-topbar');
+        if (!maxTopbarEl) {
+            maxTopbarEl = document.createElement('div');
+            maxTopbarEl.className = 'tck-max-topbar';
+            maxTopbarEl.hidden = true;
+            host.insertBefore(maxTopbarEl, host.firstChild);
+        }
+        maxTopbarEl.innerHTML = `
+            <div class="tck-max-topbar-left">
+                <span class="tck-max-symbol" data-tck-max-symbol="1" hidden></span>
+                ${tfList.length ? `
+                <div class="tck-max-tf-group" role="group" aria-label="${esc(t('K线周期'))}">
+                    ${tfList.map((tf) => `<button type="button" class="tck-max-tf-btn" data-tck-tf="${esc(tf)}" aria-pressed="false">${esc(tf)}</button>`).join('')}
+                </div>` : ''}
+            </div>
+            <div class="tck-max-topbar-right">
+                ${typeof onRefresh === 'function' ? `
+                <button type="button" class="tck-tool-btn tck-max-refresh-btn" data-tck-refresh="1" title="${esc(t('刷新'))}" aria-label="${esc(t('刷新'))}">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="23 4 23 10 17 10"></polyline>
+                        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                    </svg>
+                </button>` : ''}
+                ${typeof onQuickOpen === 'function' ? `
+                <button type="button" class="tck-tool-btn is-open-trade" data-tck-quick-open="1" title="${esc(t('手动开仓 / 图上画线开单'))}">
+                    <span class="tck-open-plus" aria-hidden="true">+</span>
+                    <span class="tck-open-label">${esc(t('开仓'))}</span>
+                </button>` : ''}
+                <button type="button" class="tck-tool-btn is-active tck-max-exit-btn" data-tck-maximize="1" aria-pressed="true" title="${esc(t('退出最大化 (ESC)'))}">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 14 10 14 10 20"></polyline>
+                        <polyline points="20 10 14 10 14 4"></polyline>
+                        <line x1="14" y1="10" x2="21" y2="3"></line>
+                        <line x1="3" y1="21" x2="10" y2="14"></line>
+                    </svg>
+                    <span class="tck-max-exit-label">${esc(t('退出最大化'))}</span>
+                </button>
+            </div>
+        `;
 
         // 创建唯一叠加根层
         let root = host.querySelector(':scope > .tck-overlay-root');
@@ -285,6 +335,45 @@
         let maximized = false;
         let portalPlaceholder = null;
         let maxBackdrop = null;
+        let metaSymbol = '';
+        let metaTimeframe = '';
+
+        function syncMaxTopbar() {
+            if (!maxTopbarEl) return;
+            maxTopbarEl.hidden = !maximized;
+            const symText = String(metaSymbol || (typeof getSymbol === 'function' ? getSymbol() : '') || '').trim();
+            const symEl = maxTopbarEl.querySelector('[data-tck-max-symbol="1"]');
+            if (symEl) {
+                symEl.textContent = symText;
+                symEl.hidden = !symText;
+            }
+            const curTf = String(metaTimeframe || (typeof getTimeframe === 'function' ? getTimeframe() : '') || '').trim();
+            maxTopbarEl.querySelectorAll('[data-tck-tf]').forEach((btn) => {
+                const active = Boolean(curTf) && btn.dataset.tckTf === curTf;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', String(active));
+            });
+            const tfGroup = maxTopbarEl.querySelector('.tck-max-tf-group');
+            if (tfGroup) tfGroup.setAttribute('aria-label', t('K线周期'));
+            const refreshBtn = maxTopbarEl.querySelector('[data-tck-refresh="1"]');
+            if (refreshBtn) {
+                refreshBtn.title = t('刷新');
+                refreshBtn.setAttribute('aria-label', t('刷新'));
+            }
+            const topOpenBtn = maxTopbarEl.querySelector('[data-tck-quick-open="1"]');
+            if (topOpenBtn) {
+                topOpenBtn.title = t('手动开仓 / 图上画线开单');
+                const lbl = topOpenBtn.querySelector('.tck-open-label');
+                if (lbl) lbl.textContent = t('开仓');
+            }
+            const topExitBtn = maxTopbarEl.querySelector('[data-tck-maximize="1"]');
+            if (topExitBtn) {
+                topExitBtn.title = t('退出最大化 (ESC)');
+                topExitBtn.setAttribute('aria-label', t('退出最大化 (ESC)'));
+                const lbl = topExitBtn.querySelector('.tck-max-exit-label');
+                if (lbl) lbl.textContent = t('退出最大化');
+            }
+        }
 
         function syncMaximizeButton() {
             if (!maxBtn) return;
@@ -306,6 +395,7 @@
                 const openLbl = quickOpenBtn.querySelector('.tck-open-label');
                 if (openLbl) openLbl.textContent = t('开仓');
             }
+            syncMaxTopbar();
         }
 
         function applyChartResizeNow() {
@@ -352,8 +442,50 @@
             requestAnimationFrame(() => {
                 applyChartResizeNow();
                 window.dispatchEvent(new Event('resize'));
+                requestAnimationFrame(() => {
+                    applyChartResizeNow();
+                });
             });
         }
+
+        const onMaxTopbarClick = (ev) => {
+            const tfBtn = ev.target.closest('[data-tck-tf]');
+            if (tfBtn) {
+                ev.stopPropagation();
+                const tf = tfBtn.dataset.tckTf;
+                if (tf) {
+                    metaTimeframe = tf;
+                    syncMaxTopbar();
+                    if (typeof onSelectTimeframe === 'function') onSelectTimeframe(tf);
+                }
+                return;
+            }
+            const refreshBtn = ev.target.closest('[data-tck-refresh="1"]');
+            if (refreshBtn && typeof onRefresh === 'function') {
+                ev.stopPropagation();
+                onRefresh();
+                return;
+            }
+            const openBtn = ev.target.closest('[data-tck-quick-open="1"]');
+            if (openBtn && typeof onQuickOpen === 'function') {
+                ev.stopPropagation();
+                const latestClose = candles.length ? Number(candles[candles.length - 1].close) : 0;
+                onQuickOpen({ position, latestPrice: latestClose });
+                return;
+            }
+            const maxToggle = ev.target.closest('[data-tck-maximize="1"]');
+            if (maxToggle) {
+                ev.stopPropagation();
+                setMaximized(!maximized);
+            }
+        };
+        maxTopbarEl.addEventListener('click', onMaxTopbarClick);
+
+        const onLocaleChange = () => {
+            syncMaximizeButton();
+            scheduleRender();
+        };
+        document.addEventListener('quant:locale', onLocaleChange);
 
         const onEscKeydown = (ev) => {
             if (ev.key === 'Escape' && maximized) {
@@ -530,8 +662,8 @@
             const tsH = typeof timeScale.height === 'function' ? timeScale.height() : 26;
             const plotW = tsW > 0 ? tsW : (paneSize?.width > 0 ? paneSize.width : Math.max(0, container.clientWidth - 68));
             const plotH = paneSize?.height > 0 ? paneSize.height : Math.max(0, container.clientHeight - tsH);
-            const left = container.offsetLeft || 0;
-            const top = container.offsetTop || 0;
+            const left = Math.max(0, (container.offsetLeft || 0) - (root.offsetLeft || 0));
+            const top = Math.max(0, (container.offsetTop || 0) - (root.offsetTop || 0));
             return { left, top, plotW, plotH };
         }
 
@@ -1661,6 +1793,15 @@
             },
             setPricePicker,
             setPricePickerMagnet,
+            setChartMeta(meta = {}) {
+                if (meta && Object.prototype.hasOwnProperty.call(meta, 'symbol')) {
+                    metaSymbol = String(meta.symbol || '').trim();
+                }
+                if (meta && Object.prototype.hasOwnProperty.call(meta, 'timeframe')) {
+                    metaTimeframe = String(meta.timeframe || '').trim();
+                }
+                syncMaxTopbar();
+            },
             setMaximized,
             isMaximized: () => maximized,
             refresh: scheduleRender,
@@ -1668,6 +1809,8 @@
             destroy() {
                 finishLineDrag(true);
                 setMaximized(false);
+                maxTopbarEl?.removeEventListener('click', onMaxTopbarClick);
+                document.removeEventListener('quant:locale', onLocaleChange);
                 window.removeEventListener('keydown', onEscKeydown);
                 window.removeEventListener('pointermove', onLineDragMove);
                 window.removeEventListener('pointerup', onLineDragUp);
@@ -1681,6 +1824,7 @@
                     try { series.removePriceLine(item.line); } catch {}
                 }
                 priceLines.clear();
+                maxTopbarEl?.remove();
                 root.remove();
             },
         };

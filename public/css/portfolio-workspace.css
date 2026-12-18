@@ -445,6 +445,33 @@
   flex: 1 1 auto;
 }
 
+#tab-portfolio .trade-symbol-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+#tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-search {
+  width: 112px;
+  flex: 0 0 112px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+#tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-select {
+  width: 176px;
+  min-width: 142px;
+  max-width: 220px;
+  flex: 0 1 176px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 0 8px;
+}
+
 #tab-portfolio .trade-tools-row .cyber-input.trade-chart-input {
   width: 120px;
   flex: 0 0 120px;
@@ -940,6 +967,9 @@
   #tab-portfolio .trade-chart-canvas-wrap { height: clamp(275px, 38vh, 380px); }
   #tab-portfolio .trade-tools-filter-group { grid-template-columns: minmax(0,1fr) auto auto; }
   #tab-portfolio .trade-tools-row .cyber-input { min-height: 44px; }
+  #tab-portfolio .trade-symbol-picker { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 6px; }
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-search,
+  #tab-portfolio .trade-tools-row .cyber-input.trade-chart-symbol-select { width: 100%; min-width: 0; max-width: none; flex: 1 1 auto; }
 }
 @media (max-width: 768px) {
   #tab-portfolio .trade-tools-status { min-height: 36px; align-items: flex-start; }

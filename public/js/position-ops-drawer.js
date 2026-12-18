@@ -648,8 +648,12 @@
             if (host.kind === 'portfolio' && window.monitor) {
                 const curBase = normalizeBaseSym(window.monitor.tradeChart?.symbol);
                 if (wantBase && curBase !== wantBase) {
-                    const symInput = $('trade-chart-symbol');
-                    if (symInput) symInput.value = wantBase;
+                    if (typeof window.monitor.setTradeChartSymbolValue === 'function') {
+                        window.monitor.setTradeChartSymbolValue(wantBase);
+                    } else {
+                        const symInput = $('trade-chart-symbol');
+                        if (symInput) symInput.value = wantBase;
+                    }
                     window.monitor.tradeChart.symbol = wantBase;
                     void window.monitor.loadTradeChart?.();
                 }
@@ -1649,11 +1653,18 @@
 
         // 同步切换加密主图 K 线到该合约，便于实时查看虚线预览
         if (!p.isEquity && window.monitor) {
-            const input = $('trade-chart-symbol');
             const normSym = window.monitor.normalizeChartSymbol?.(p.symbol) || p.symbol;
-            if (input && input.value !== normSym) {
-                input.value = normSym;
-                input.dispatchEvent(new Event('change'));
+            const curSym = window.monitor.normalizeChartSymbol?.(window.monitor.tradeChart?.symbol || $('trade-chart-symbol')?.value) || '';
+            if (normSym && curSym !== normSym) {
+                if (typeof window.monitor.setTradeChartSymbolValue === 'function') {
+                    window.monitor.setTradeChartSymbolValue(normSym, { triggerChange: true });
+                } else {
+                    const input = $('trade-chart-symbol');
+                    if (input) {
+                        input.value = normSym;
+                        input.dispatchEvent(new Event('change'));
+                    }
+                }
             }
         }
 

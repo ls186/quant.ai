@@ -6,6 +6,7 @@ class TradingMonitor {
                 this.equityChart, this.tradeChartInstance, this.tokenizedStockContracts?.chartInstance];
             for (const chart of charts) chart?.applyOptions({ localization: { locale } });
             if (this.tradeCandleSeries) this.updateChartPosition();
+            if (typeof this.renderTradeChartSymbolOptions === 'function') this.renderTradeChartSymbolOptions({ force: true });
             if (this.latestDecisionLog) this.renderLatestLog(this.latestDecisionLog);
             document.querySelectorAll('.decision-history-card[data-index]').forEach(card => {
                 const index = Number(card.dataset.index), log = this.decisionsCache?.[index];
@@ -31,6 +32,16 @@ class TradingMonitor {
         this.equityRange = '24h';
         this.showWalletBalanceCurve = false;
         this._walletSeriesPoints = [];
+        this.tradeSymbolCatalog = {
+            mode: 'whitelist',
+            whitelist: [],
+            blacklist: [],
+            discovered: [],
+            searchQuery: '',
+            loaded: false,
+            lastSignature: '',
+        };
+        this._trackedTickerMeta = { symbols: [], prices: {}, changes24h: {}, roles: {} };
         this.password = null; 
         this.isLoggedIn = false;
         // 中文注释：前端登录失败计数，用于UI提示（后端将真正封禁IP）
@@ -1211,6 +1222,20 @@ class TradingMonitor {
                     chartHostKind: 'portfolio',
                 });
             },
+            timeframes: ['1m', '3m', '5m', '15m', '30m', '1h', '4h', '1d'],
+            getTimeframe: () => this.tradeChart?.timeframe || document.getElementById('trade-chart-timeframe')?.value || '15m',
+            getSymbol: () => this.tradeChart?.symbol || document.getElementById('trade-chart-symbol')?.value || 'BTC',
+            onSelectTimeframe: (tf) => {
+                const tfSelect = document.getElementById('trade-chart-timeframe');
+                if (tfSelect && tf) {
+                    tfSelect.value = tf;
+                    tfSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                } else if (tf) {
+                    this.tradeChart.timeframe = tf;
+                    void this.loadTradeChart();
+                }
+            },
+            onRefresh: () => void this.loadTradeChart(),
             onSelectTrade: (tr) => {
                 if (!tr) return;
                 this.tradeChart.activeTradeId = tr.id;
@@ -1255,8 +1280,194 @@ class TradingMonitor {
         this._tradeExtremaOverlay?.refresh();
     }
 
+    async loadTradeSymbolCatalog(force = false) {
+        if (this.tradeSymbolCatalog.loaded && !force) return this.tradeSymbolCatalog;
+        try {
+            if (force) this._requestCache?.delete?.('trade-symbol-filter');
+            const data = await this.fetchJsonOnce('trade-symbol-filter', '/api/scanner/symbol-filter', {
+                timeoutMs: 8000,
+                cacheMs: 30000,
+            });
+            const cfg = data?.config || {};
+            const normList = (arr) => Array.from(new Set(
+                (Array.isArray(arr) ? arr : [])
+                    .map((s) => this.normalizeChartSymbol(s))
+                    .filter((s) => /^[A-Z0-9]{2,16}$/.test(s)),
+            ));
+            this.tradeSymbolCatalog.mode = String(cfg.mode || 'whitelist');
+            this.tradeSymbolCatalog.whitelist = normList(cfg.whitelist);
+            this.tradeSymbolCatalog.blacklist = normList(cfg.blacklist);
+            this.tradeSymbolCatalog.discovered = normList(cfg.discoveredSymbols);
+            this.tradeSymbolCatalog.loaded = true;
+            this.renderTradeChartSymbolOptions({ force: true });
+        } catch (err) {
+            console.warn('Load trade symbol catalog failed', err);
+            this.renderTradeChartSymbolOptions();
+        }
+        return this.tradeSymbolCatalog;
+    }
+
+    renderTradeChartSymbolOptions({ force = false } = {}) {
+        const select = document.getElementById('trade-chart-symbol');
+        if (!select) return;
+        // 避免用户正展开原生下拉列表时重绘导致弹窗收起
+        if (!force && document.activeElement === select) return;
+
+        const t = (key) => (window.QuantI18n && typeof window.QuantI18n.t === 'function' ? window.QuantI18n.t(key) : key);
+        const searchEl = document.getElementById('trade-chart-symbol-search');
+        if (searchEl) searchEl.placeholder = t('搜索合约');
+        const cat = this.tradeSymbolCatalog || {};
+        const tracked = this._trackedTickerMeta || {};
+        const query = String(cat.searchQuery || '').trim().toUpperCase();
+        const currentSym = this.normalizeChartSymbol(this.tradeChart?.symbol || select.value || 'BTC');
+
+        const posSet = new Set(
+            (Array.isArray(this._portfolioPositions) ? this._portfolioPositions : [])
+                .map((p) => this.normalizeChartSymbol(p.symbol))
+                .filter(Boolean),
+        );
+        const orderSet = new Set(
+            (Array.isArray(this._portfolioOpenOrders) ? this._portfolioOpenOrders : [])
+                .map((o) => this.normalizeChartSymbol(o.symbol))
+                .filter(Boolean),
+        );
+        const trackedRoles = tracked.roles || {};
+        const fallbackWhitelist = (tracked.symbols || []).filter((s) => trackedRoles[s] === 'whitelist');
+        const defaultMajorWhitelist = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'ZEC'];
+        const whitelistArr = cat.whitelist?.length
+            ? cat.whitelist
+            : (fallbackWhitelist.length ? fallbackWhitelist : defaultMajorWhitelist);
+        const whitelistSet = new Set(whitelistArr);
+        const blacklistSet = new Set(cat.blacklist || []);
+
+        const priorityList = [];
+        const seen = new Set();
+        const pushUnique = (target, raw) => {
+            const sym = this.normalizeChartSymbol(raw);
+            if (!sym || seen.has(sym)) return;
+            seen.add(sym);
+            target.push(sym);
+        };
+
+        // 1. 当前持仓 -> 2. 当前活动挂单 -> 3. 白名单（优先组）
+        posSet.forEach((s) => pushUnique(priorityList, s));
+        orderSet.forEach((s) => pushUnique(priorityList, s));
+        whitelistArr.forEach((s) => {
+            if (!blacklistSet.has(s)) pushUnique(priorityList, s);
+        });
+        if (!query && currentSym && !seen.has(currentSym)) {
+            pushUnique(priorityList, currentSym);
+        }
+
+        // 4. 其他可交易合约（排除黑名单，按字母排序）
+        const otherPool = [];
+        const discoveredAll = [
+            ...(Array.isArray(cat.discovered) ? cat.discovered : []),
+            ...(Array.isArray(tracked.symbols) ? tracked.symbols : []),
+        ];
+        discoveredAll.forEach((raw) => {
+            const sym = this.normalizeChartSymbol(raw);
+            if (!sym || seen.has(sym) || blacklistSet.has(sym)) return;
+            seen.add(sym);
+            otherPool.push(sym);
+        });
+        otherPool.sort((a, b) => a.localeCompare(b));
+
+        const matchesQuery = (sym) => {
+            if (!query) return true;
+            return sym.includes(query) || `${sym}USDT`.includes(query);
+        };
+        const filteredPriority = priorityList.filter(matchesQuery);
+        const filteredOther = otherPool.filter(matchesQuery);
+
+        let customCandidate = '';
+        if (query) {
+            const cleanQuery = this.normalizeChartSymbol(query);
+            if (
+                /^[A-Z0-9]{2,15}$/.test(cleanQuery) &&
+                !filteredPriority.includes(cleanQuery) &&
+                !filteredOther.includes(cleanQuery)
+            ) {
+                customCandidate = cleanQuery;
+            }
+        }
+
+        const prices = tracked.prices || {};
+        const changes = tracked.changes24h || {};
+        const formatOptionLabel = (sym, isCustom = false) => {
+            const tags = [];
+            if (posSet.has(sym)) tags.push(t('[持]'));
+            else if (orderSet.has(sym)) tags.push(t('[挂]'));
+            const star = whitelistSet.has(sym) ? '★ ' : '';
+            const pxNum = Number(prices[sym]);
+            const pxText = Number.isFinite(pxNum) && pxNum > 0 ? ` $${this.formatChartPrice(pxNum)}` : '';
+            const chgNum = changes[sym];
+            const chgText = typeof chgNum === 'number' && Number.isFinite(chgNum)
+                ? ` (${chgNum >= 0 ? '+' : ''}${chgNum.toFixed(2)}%)`
+                : '';
+            const customSuffix = isCustom ? ` (${t('自定义搜索')})` : '';
+            const prefix = tags.length ? `${tags.join('')} ` : '';
+            return `${star}${prefix}${sym}${pxText}${chgText}${customSuffix}`;
+        };
+
+        const activeVal = (filteredPriority.includes(currentSym) || filteredOther.includes(currentSym))
+            ? currentSym
+            : (filteredPriority[0] || filteredOther[0] || customCandidate || currentSym || 'BTC');
+
+        const optHtml = (sym, isCustom = false) =>
+            `<option value="${this.escapeHtml(sym)}"${sym === activeVal ? ' selected' : ''}>${this.escapeHtml(formatOptionLabel(sym, isCustom))}</option>`;
+
+        const groups = [];
+        if (filteredPriority.length) {
+            groups.push(`<optgroup label="${this.escapeHtml(t('★ 白名单与当前持仓'))}">${filteredPriority.map((s) => optHtml(s)).join('')}</optgroup>`);
+        }
+        if (filteredOther.length) {
+            groups.push(`<optgroup label="${this.escapeHtml(t('其他可交易合约'))}">${filteredOther.map((s) => optHtml(s)).join('')}</optgroup>`);
+        }
+        if (customCandidate) {
+            groups.push(`<optgroup label="${this.escapeHtml(t('直接查看合约'))}">${optHtml(customCandidate, true)}</optgroup>`);
+        }
+        if (!groups.length) {
+            groups.push(optHtml(currentSym || 'BTC'));
+        }
+
+        const html = groups.join('');
+        const signature = `${activeVal}|${html}`;
+        if (!force && cat.lastSignature === signature && select.value === activeVal) return;
+        cat.lastSignature = signature;
+        select.innerHTML = html;
+        select.value = activeVal;
+    }
+
+    setTradeChartSymbolValue(rawSym, { triggerChange = false, clearSearch = true } = {}) {
+        const sym = this.normalizeChartSymbol(rawSym || 'BTC');
+        const select = document.getElementById('trade-chart-symbol');
+        if (clearSearch && this.tradeSymbolCatalog) {
+            this.tradeSymbolCatalog.searchQuery = '';
+            const searchEl = document.getElementById('trade-chart-symbol-search');
+            if (searchEl) searchEl.value = '';
+        }
+        if (!select) return sym;
+        const prevTarget = this.tradeChart.symbol;
+        this.tradeChart.symbol = sym;
+        this.renderTradeChartSymbolOptions({ force: true });
+        if (!Array.from(select.options).some((o) => o.value === sym)) {
+            const opt = document.createElement('option');
+            opt.value = sym;
+            opt.textContent = sym;
+            select.appendChild(opt);
+        }
+        select.value = sym;
+        if (!triggerChange) this.tradeChart.symbol = prevTarget || sym;
+        if (triggerChange) {
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return sym;
+    }
+
     async loadTradeChart() {
         if (!this.tradeChartContainer) return;
+        if (!this.tradeSymbolCatalog?.loaded) void this.loadTradeSymbolCatalog();
         const symbolInput = document.getElementById('trade-chart-symbol');
         const timeframeInput = document.getElementById('trade-chart-timeframe');
         const request = this._chartRequest = (this._chartRequest || 0) + 1;
@@ -1269,7 +1480,8 @@ class TradingMonitor {
             (this._renderedChartTimeframe ?? previousTimeframe) !== timeframe;
         this.tradeChart.symbol = symbol;
         this.tradeChart.timeframe = timeframe;
-        if (symbolInput) symbolInput.value = symbol;
+        this.setTradeChartSymbolValue(symbol, { clearSearch: false });
+        this._tradeChartKit?.setChartMeta?.({ symbol, timeframe });
 
         this.stopChartFeed();
         this.tradeChart.loading = true;
@@ -2762,16 +2974,16 @@ class TradingMonitor {
             if (!Array.isArray(data.openOrders)) throw new Error('挂单响应无效');
             const orders = data.openOrders;
             this._portfolioOpenOrders = orders;
+            this.renderTradeChartSymbolOptions();
             if (countEl) {
                 countEl.textContent = String(orders.length);
                 countEl.classList.toggle('has-orders', orders.length > 0);
             }
             this.setTxt('portfolio-open-orders-status', data.stale ? '交易所暂不可达，显示上次快照' : '');
             if (!this._tradeChartDefaultResolved && orders.length > 0 && Array.isArray(this._portfolioPositions) && this._portfolioPositions.length === 0) {
-                const input = document.getElementById('trade-chart-symbol');
                 const symbol = this.normalizeChartSymbol(orders[0].symbol);
-                if (input && symbol) {
-                    input.value = symbol;
+                if (symbol) {
+                    this.setTradeChartSymbolValue(symbol);
                     this.tradesFilters.symbol = symbol;
                     const filterInput = document.getElementById('trades-symbol');
                     if (filterInput) filterInput.value = symbol;
@@ -2961,10 +3173,10 @@ class TradingMonitor {
             QuantI18n.bind(document.getElementById('portfolio-positions-status'), t => alerts.map(pos => pos.symbol + ' ' + t(riskStates[pos.exitProgress.state])).join(' · '));
             this.updatePortfolioPositionSummary(filtered);
             this._portfolioPositions = filtered;
+            this.renderTradeChartSymbolOptions();
             if (!this._tradeChartDefaultResolved && filtered.length) {
-                const input = document.getElementById('trade-chart-symbol');
                 const symbol = this.normalizeChartSymbol(filtered[0].symbol);
-                input.value = symbol;
+                this.setTradeChartSymbolValue(symbol);
                 this.tradesFilters.symbol = symbol;
                 document.getElementById('trades-symbol').value = symbol;
                 this.ensureTradeChartInitialized();
@@ -3100,8 +3312,7 @@ class TradingMonitor {
                 const defaultSymbol = trades.length
                     ? this.normalizeChartSymbol(trades[0].symbol)
                     : 'BTC';
-                const chartSymbol = document.getElementById('trade-chart-symbol');
-                if (chartSymbol) chartSymbol.value = defaultSymbol;
+                this.setTradeChartSymbolValue(defaultSymbol);
                 if (trades.length) {
                     this.tradesFilters.symbol = defaultSymbol;
                     document.getElementById('trades-symbol').value = defaultSymbol;
@@ -3169,7 +3380,7 @@ class TradingMonitor {
                     this.tradeChart.activeTradeId = tradeId;
                     const chartSymbol = document.getElementById('trade-chart-symbol');
                     if (chartSymbol && this.normalizeChartSymbol(chartSymbol.value) !== symbol) {
-                        chartSymbol.value = symbol;
+                        this.setTradeChartSymbolValue(symbol);
                         await this.loadTradeChart();
                         if (this.tradeChart.symbol !== symbol || this.tradeChart.loading) return;
                     }
@@ -3185,8 +3396,7 @@ class TradingMonitor {
             if (request !== this._ledgerRequest) return;
             document.getElementById('trades-body').innerHTML = '<tr class="portfolio-empty-row"><td colspan="8">交易记录读取失败</td></tr>';
             if (!this._tradeChartDefaultResolved && page === 1 && !this.tradesFilters.symbol) {
-                const chartSymbol = document.getElementById('trade-chart-symbol');
-                if (chartSymbol) chartSymbol.value = 'BTC';
+                this.setTradeChartSymbolValue('BTC');
                 this.tradeChart.symbol = 'BTC';
                 this._tradeChartDefaultResolved = true;
                 this.loadTradeChart();
@@ -4081,6 +4291,13 @@ class TradingMonitor {
             const track = document.getElementById('ticker');
             if (!track || !Array.isArray(data.symbols)) return;
             const symbols = [...new Set(data.symbols)].filter(sym => typeof sym === 'string' && /^[A-Z0-9]+$/.test(sym));
+            this._trackedTickerMeta = {
+                symbols,
+                prices: data.prices || {},
+                changes24h: data.changes24h || {},
+                roles: data.roles || {},
+            };
+            this.renderTradeChartSymbolOptions();
             const key = symbols.join(',');
             if (track.dataset.symbols !== key) {
                 track.classList.remove('scrolling');
@@ -5792,8 +6009,7 @@ class TradingMonitor {
         document.getElementById('trades-search').onclick = () => {
             this.tradesFilters.symbol = document.getElementById('trades-symbol').value.toUpperCase();
             if (this.tradesFilters.symbol) {
-                const chartSymbol = document.getElementById('trade-chart-symbol');
-                if (chartSymbol) chartSymbol.value = this.tradesFilters.symbol;
+                this.setTradeChartSymbolValue(this.tradesFilters.symbol);
                 this.loadTradeChart();
             }
             this.loadTradesPage(1);
@@ -5806,15 +6022,39 @@ class TradingMonitor {
         document.getElementById('trade-chart-refresh')?.addEventListener('click', () => this.loadTradeChart());
         document.getElementById('trade-chart-timeframe')?.addEventListener('change', () => this.loadTradeChart());
         const chartInput = document.getElementById('trade-chart-symbol');
+        const chartSearch = document.getElementById('trade-chart-symbol-search');
         const selectSymbol = () => {
+            if (!chartInput) return;
             const symbol = this.normalizeChartSymbol(chartInput.value);
-            document.getElementById('trades-symbol').value = symbol;
+            if (!symbol) return;
+            const filterEl = document.getElementById('trades-symbol');
+            if (filterEl) filterEl.value = symbol;
             this.tradesFilters.symbol = symbol;
             this.loadTradeChart();
             this.loadTradesPage(1);
         };
         chartInput?.addEventListener('change', selectSymbol);
-        chartInput?.addEventListener('keydown', event => { if (event.key === 'Enter') chartInput.blur(); });
+        chartSearch?.addEventListener('input', (event) => {
+            this.tradeSymbolCatalog.searchQuery = String(event.target.value || '').trim();
+            this.renderTradeChartSymbolOptions({ force: true });
+        });
+        chartSearch?.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                if (!chartInput) return;
+                const picked = chartInput.value;
+                if (picked) {
+                    selectSymbol();
+                    chartSearch.blur();
+                }
+            } else if (event.key === 'Escape' && chartSearch.value) {
+                event.preventDefault();
+                chartSearch.value = '';
+                this.tradeSymbolCatalog.searchQuery = '';
+                this.renderTradeChartSymbolOptions({ force: true });
+            }
+        });
+        void this.loadTradeSymbolCatalog();
         document.getElementById('trade-chart-latest')?.addEventListener('click', () => this.showLatestCandles());
         document.getElementById('trade-chart-indicator')?.addEventListener('change', () => this.selectChartIndicator());
         document.getElementById('portfolio-show-reconciliation')?.addEventListener('click', event => {
@@ -5980,9 +6220,7 @@ class TradingMonitor {
                 const sym = klineBtn.dataset.jumpKline || '';
                 this._selectedPositionKey = klineBtn.closest('tr').dataset.posKey;
                 document.getElementById('position-switch')?.setAttribute('aria-expanded','false');
-                const input = document.getElementById('trade-chart-symbol');
-                input.value = sym;
-                input.dispatchEvent(new Event('change'));
+                this.setTradeChartSymbolValue(sym, { triggerChange: true });
                 document.querySelector('.portfolio-trades-section').scrollIntoView({block:'nearest'});
                 return;
             }
@@ -6000,11 +6238,7 @@ class TradingMonitor {
         const handleOpenOrderJump = (row) => {
             const sym = row?.dataset?.openOrderSymbol || '';
             if (!sym) return;
-            const input = document.getElementById('trade-chart-symbol');
-            if (input) {
-                input.value = sym;
-                input.dispatchEvent(new Event('change'));
-            }
+            this.setTradeChartSymbolValue(sym, { triggerChange: true });
             document.querySelector('.portfolio-trades-section')?.scrollIntoView({ block: 'nearest' });
         };
         document.getElementById('open-orders-list')?.addEventListener('click', (event) => {
@@ -10435,6 +10669,7 @@ class TradingMonitor {
             });
             if (this.handleAuthFailureResponse(applyRes)) return false;
             await this.readConfigResponse(applyRes, '应用失败');
+            void this.loadTradeSymbolCatalog(true);
 
             this.markConfigScopeClean(scopeId);
             if (showToast) this.showToast('CONFIG', `${label}已保存并生效`, 'success');
@@ -10504,6 +10739,7 @@ class TradingMonitor {
             });
             if (this.handleAuthFailureResponse(applyRes)) return false;
             await this.readConfigResponse(applyRes, '应用失败');
+            void this.loadTradeSymbolCatalog(true);
 
             this.markConfigScopeClean(scopeId);
             this.showToast('CONFIG', '动态仓位已保存并生效', 'success');

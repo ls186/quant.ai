@@ -799,10 +799,14 @@
             const cleanSym = normalizeSymbol(symbol);
             if (cleanSym) {
                 if (tab === 'tab-portfolio') {
-                    const symSel = document.getElementById('trade-chart-symbol');
-                    if (symSel) {
-                        symSel.value = cleanSym;
-                        symSel.dispatchEvent(new Event('change', { bubbles: true }));
+                    if (typeof window.monitor?.setTradeChartSymbolValue === 'function') {
+                        window.monitor.setTradeChartSymbolValue(cleanSym, { triggerChange: true });
+                    } else {
+                        const symSel = document.getElementById('trade-chart-symbol');
+                        if (symSel) {
+                            symSel.value = cleanSym;
+                            symSel.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
                     }
                 } else if (tab === 'tab-ai-logs') {
                     const searchInput = document.getElementById('decisions-search');

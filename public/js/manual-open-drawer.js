@@ -868,8 +868,12 @@
             const curBase = normalizeBaseSym(window.monitor.tradeChart?.symbol);
             const wantBase = normalizeBaseSym(sym);
             if (wantBase && curBase !== wantBase) {
-                const symInput = $('trade-chart-symbol');
-                if (symInput) symInput.value = wantBase;
+                if (typeof window.monitor.setTradeChartSymbolValue === 'function') {
+                    window.monitor.setTradeChartSymbolValue(wantBase);
+                } else {
+                    const symInput = $('trade-chart-symbol');
+                    if (symInput) symInput.value = wantBase;
+                }
                 window.monitor.tradeChart.symbol = wantBase;
                 void window.monitor.loadTradeChart?.();
             }

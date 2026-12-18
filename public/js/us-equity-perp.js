@@ -706,6 +706,16 @@
 							chartHostKind: "equity",
 						});
 					},
+					timeframes: ["5m", "15m", "1h", "4h", "1d"],
+					getTimeframe: () => state.timeframe || "15m",
+					getSymbol: () => state.selectedSymbol || "NVDAUSDT",
+					onSelectTimeframe: (tf) => {
+						state.timeframe = tf || "15m";
+						const tfSel = el("equity-timeframe-select");
+						if (tfSel) tfSel.value = state.timeframe;
+						void loadMarketPanels();
+					},
+					onRefresh: () => void loadMarketPanels(),
 				}) || null;
 			state.extremaOverlay =
 				window.QuantUI?.KlineExtremaOverlay?.attach({
@@ -794,6 +804,7 @@
 		renderChartOverlays();
 		state.chart.timeScale().fitContent();
 		resizeChart();
+		state.chartKit?.setChartMeta?.({ symbol: state.selectedSymbol || "NVDAUSDT", timeframe: state.timeframe || "15m" });
 		state.chartKit?.setCandles(mapped);
 		state.extremaOverlay?.setCandles(mapped);
 	}
