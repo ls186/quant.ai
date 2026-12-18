@@ -682,7 +682,9 @@
             if (!dragCalloutEl) return;
             const { left, top, plotW, plotH } = getPlotMetrics();
             const latestClose = candles.length ? Number(candles[candles.length - 1].close) : 0;
-            const mark = Number(position?.currentPrice || position?.markPrice || latestClose || position?.entryPrice || 0);
+            const mark = latestClose > 0
+                ? latestClose
+                : Number(position?.currentPrice || position?.markPrice || position?.entryPrice || 0);
             const dist = mark > 0 ? ((price - mark) / mark) * 100 : null;
             const titleMap = {
                 sl: t('止损'),
@@ -1032,7 +1034,9 @@
             linesLayer.style.height = `${plotH}px`;
 
             const latestClose = candles.length ? Number(candles[candles.length - 1].close) : 0;
-            const markPrice = Number(position?.currentPrice || position?.markPrice || latestClose || position?.entryPrice || 0);
+            const markPrice = latestClose > 0
+                ? latestClose
+                : Number(position?.currentPrice || position?.markPrice || position?.entryPrice || 0);
             const visiblePills = [];
             const offTop = [];
             const offBottom = [];
@@ -1063,9 +1067,11 @@
                 const lev = Math.max(1, Number(position.leverage || 1));
                 const sl = Number(position.stopLoss);
                 const tp = Number(position.profitTarget ?? position.takeProfit);
-                const pnl = Number.isFinite(Number(position.unrealizedPnl))
-                    ? Number(position.unrealizedPnl)
-                    : (markPrice > 0 && entry > 0 ? (markPrice - entry) * qty * dir : 0);
+                const pnl = (latestClose > 0 && entry > 0 && qty > 0)
+                    ? (latestClose - entry) * qty * dir
+                    : (Number.isFinite(Number(position.unrealizedPnl))
+                        ? Number(position.unrealizedPnl)
+                        : (markPrice > 0 && entry > 0 ? (markPrice - entry) * qty * dir : 0));
                 const margin = Number(position.openValue ?? position.marginUsdt ?? ((qty * entry) / lev));
                 const roe = margin > 0 ? (pnl / margin) * 100 : 0;
                 const pnlCls = pnl >= 0 ? 'is-up' : 'is-down';
@@ -1888,11 +1894,14 @@
                 hoverCandle = null;
                 rebuildBuiltInIndicator();
                 scheduleRender();
+                window.PositionOpsDrawer?.syncLiveMetrics?.();
+                window.ManualOpenDrawer?.syncLivePrice?.();
             },
             setPosition(next) {
                 position = next || null;
                 syncPriceLines();
                 scheduleRender();
+                window.PositionOpsDrawer?.syncLiveMetrics?.();
             },
             setOrders(next) {
                 orders = Array.isArray(next) ? next : [];

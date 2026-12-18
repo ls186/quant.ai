@@ -38,9 +38,16 @@
         addPreviewTimer: null,
         lastAddPreview: null,
         countdownTimer: null,
+        liveSyncTimer: null,
+        lastPolledPrice: null,
+        lastPolledPnl: null,
         highRiskResolver: null,
         modifyOrder: null,
     };
+
+    function normalizeBaseSym(raw) {
+        return String(raw || '').trim().toUpperCase().replace(/[_-]?USDT$/i, '');
+    }
 
     function genIdempotencyKey(prefix) {
         return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -968,7 +975,7 @@
         updateProtectionMetrics();
     }
 
-    function updateProtectionMetrics() {
+    function updateProtectionMetrics(opts = {}) {
         const p = state.position;
         if (!p) return;
         const sl = Number($('pos-ops-sl-input')?.value || 0);
@@ -1003,7 +1010,169 @@
                 warnEl.textContent = t('提示：当前新止损较原止损放宽，预计最大风险将增加 +${delta} USDT，提交时将弹出高危确认。', { delta: delta.toFixed(2) });
             }
         }
-        syncChartPreviewLines();
+        if (!opts.skipPreviewSync) syncChartPreviewLines();
+    }
+
+    function findLatestPositionRecord(p) {
+        if (!p) return null;
+        const targetBase = normalizeBaseSym(p.symbol);
+        const list = p.isEquity
+            ? (window.UsEquityPerp?.getState?.()?.status?.state?.positions || [])
+            : (window.monitor?._portfolioPositions || []);
+        if (!Array.isArray(list) || !list.length) return null;
+        const byId = list.find((item) => {
+            const itemId = p.isEquity
+                ? String(item?.equityPositionId || item?.positionId || item?.positionUid || '')
+                : String(item?.positionUid || item?.position_uid || item?.positionId || '');
+            return itemId && itemId === p.id;
+        });
+        if (byId) return byId;
+        return list.find((item) =>
+            normalizeBaseSym(item?.symbol) === targetBase &&
+            (String(item?.side || 'long').toLowerCase() === 'short' ? 'short' : 'long') === p.side
+        ) || null;
+    }
+
+    function getLiveChartPriceForPosition(p) {
+        if (!p) return 0;
+        const targetBase = normalizeBaseSym(p.symbol);
+        if (!targetBase) return 0;
+        if (p.isEquity) {
+            const eqState = window.UsEquityPerp?.getState?.();
+            if (!eqState || normalizeBaseSym(eqState.selectedSymbol) !== targetBase) return 0;
+            const px = Number(window.UsEquityPerp?.getLatestChartPrice?.() || 0);
+            return Number.isFinite(px) && px > 0 ? px : 0;
+        }
+        const mon = window.monitor;
+        if (!mon || mon.tradeChart?.loading) return 0;
+        const renderedSym = normalizeBaseSym(mon._renderedChartSymbol || mon.tradeChart?.symbol);
+        if (!renderedSym || renderedSym !== targetBase) return 0;
+        const px = Number(mon.getLatestChartPrice?.() || 0);
+        return Number.isFinite(px) && px > 0 ? px : 0;
+    }
+
+    function syncLiveMetrics(opts = {}) {
+        const p = state.position;
+        if (!p || (!state.open && !opts.allowClosed)) return;
+
+        const freshRaw = findLatestPositionRecord(p);
+        const fresh = freshRaw ? normalizePosition(freshRaw) : null;
+
+        let metaChanged = false;
+        let syncStatusChanged = false;
+        let pauseChanged = false;
+
+        if (fresh) {
+            if (fresh.entryPrice > 0 && Math.abs(fresh.entryPrice - p.entryPrice) > 1e-12) {
+                p.entryPrice = fresh.entryPrice;
+                metaChanged = true;
+            }
+            if (fresh.quantity > 0 && Math.abs(fresh.quantity - p.quantity) > 1e-12) {
+                p.quantity = fresh.quantity;
+                metaChanged = true;
+            }
+            if (fresh.leverage > 0 && fresh.leverage !== p.leverage) {
+                p.leverage = fresh.leverage;
+                metaChanged = true;
+            }
+            if (fresh.marginUsdt > 0 && Math.abs(fresh.marginUsdt - p.marginUsdt) > 1e-8) {
+                p.marginUsdt = fresh.marginUsdt;
+                metaChanged = true;
+            }
+            if (fresh.stopLoss !== p.stopLoss) {
+                p.stopLoss = fresh.stopLoss;
+                metaChanged = true;
+            }
+            if (fresh.takeProfit !== p.takeProfit) {
+                p.takeProfit = fresh.takeProfit;
+                metaChanged = true;
+            }
+            if (fresh.pauseAutoManage !== p.pauseAutoManage) {
+                p.pauseAutoManage = fresh.pauseAutoManage;
+                pauseChanged = true;
+            }
+            if (fresh.disableAutoTimeout !== p.disableAutoTimeout || fresh.expiresAtMs !== p.expiresAtMs || fresh.allowOvernight !== p.allowOvernight) {
+                p.disableAutoTimeout = fresh.disableAutoTimeout;
+                p.expiresAtMs = fresh.expiresAtMs;
+                p.allowOvernight = fresh.allowOvernight;
+            }
+            if (
+                fresh.nativeStopOrderId !== p.nativeStopOrderId ||
+                fresh.exchangeStopPrice !== p.exchangeStopPrice ||
+                fresh.nativeTpOrderId !== p.nativeTpOrderId ||
+                fresh.exchangeTpPrice !== p.exchangeTpPrice
+            ) {
+                p.nativeStopOrderId = fresh.nativeStopOrderId;
+                p.exchangeStopPrice = fresh.exchangeStopPrice;
+                p.nativeTpOrderId = fresh.nativeTpOrderId;
+                p.exchangeTpPrice = fresh.exchangeTpPrice;
+                syncStatusChanged = true;
+            }
+        }
+
+        const chartPx = getLiveChartPriceForPosition(p);
+        const freshPriceChanged = Boolean(
+            fresh && fresh.currentPrice > 0 &&
+            (state.lastPolledPrice === null || Math.abs(fresh.currentPrice - state.lastPolledPrice) > 1e-12)
+        );
+        const freshPnlChanged = Boolean(
+            fresh && Number.isFinite(fresh.unrealizedPnl) &&
+            (state.lastPolledPnl === null || Math.abs(fresh.unrealizedPnl - state.lastPolledPnl) > 1e-6)
+        );
+        if (fresh) {
+            if (fresh.currentPrice > 0) state.lastPolledPrice = fresh.currentPrice;
+            if (Number.isFinite(fresh.unrealizedPnl)) state.lastPolledPnl = fresh.unrealizedPnl;
+        }
+
+        const nextPrice = chartPx > 0
+            ? chartPx
+            : (freshPriceChanged ? fresh.currentPrice : p.currentPrice);
+        const dir = p.side === 'long' ? 1 : -1;
+        let nextPnl = p.unrealizedPnl;
+        if (chartPx > 0 && p.entryPrice > 0 && p.quantity > 0) {
+            nextPnl = (chartPx - p.entryPrice) * p.quantity * dir;
+        } else if (freshPnlChanged) {
+            nextPnl = fresh.unrealizedPnl;
+        } else if (freshPriceChanged && nextPrice > 0 && p.entryPrice > 0 && p.quantity > 0) {
+            nextPnl = (nextPrice - p.entryPrice) * p.quantity * dir;
+        }
+
+        const priceChanged = nextPrice > 0 && Math.abs(nextPrice - p.currentPrice) > 1e-12;
+        const pnlChanged = Number.isFinite(nextPnl) && Math.abs(nextPnl - p.unrealizedPnl) > 1e-6;
+        if (priceChanged) p.currentPrice = nextPrice;
+        if (pnlChanged) p.unrealizedPnl = nextPnl;
+
+        if (opts.silent) return;
+        if (!opts.force && !priceChanged && !pnlChanged && !metaChanged && !syncStatusChanged && !pauseChanged) return;
+
+        const entryEl = $('pos-ops-stat-entry');
+        if (entryEl) entryEl.textContent = `$${fmtPrice(p.entryPrice)}`;
+        const markEl = $('pos-ops-stat-mark');
+        if (markEl) markEl.textContent = `$${fmtPrice(p.currentPrice)}`;
+        const qtyEl = $('pos-ops-stat-qty');
+        if (qtyEl) qtyEl.textContent = fmtQty(p.quantity);
+        const pnlEl = $('pos-ops-stat-pnl');
+        if (pnlEl) {
+            pnlEl.textContent = `${p.unrealizedPnl >= 0 ? '+' : '-'}$${Math.abs(p.unrealizedPnl).toFixed(2)}`;
+            pnlEl.style.color = p.unrealizedPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+        }
+        if (pauseChanged) {
+            const subEl = $('pos-ops-submeta');
+            if (subEl) {
+                const stratLabel = formatStrategyLabel(p.strategy);
+                subEl.innerHTML = `<span>${esc(stratLabel)}</span><span>${esc(t('后台自动管理'))}: <strong>${esc(p.pauseAutoManage ? t('已暂停') : t('运行中'))}</strong></span>`;
+            }
+        }
+        if (syncStatusChanged) {
+            renderExchangeSyncStatus();
+        }
+        if (priceChanged || metaChanged || opts.force) {
+            updateProtectionMetrics({ skipPreviewSync: true });
+            updateReducePreview();
+            if (state.pickTarget) {
+                renderFloatingPickBar({ syncInput: false });
+            }
+        }
     }
 
     async function submitProtection(opts = {}) {
@@ -1650,6 +1819,8 @@
         state.position = p;
         state.isEquity = p.isEquity;
         state.open = true;
+        state.lastPolledPrice = p.currentPrice > 0 ? p.currentPrice : null;
+        state.lastPolledPnl = Number.isFinite(p.unrealizedPnl) ? p.unrealizedPnl : null;
 
         // 同步切换加密主图 K 线到该合约，便于实时查看虚线预览
         if (!p.isEquity && window.monitor) {
@@ -1668,6 +1839,9 @@
             }
         }
 
+        // 打开瞬间即刻对齐最新图表实时价与持仓快照，避免停留在点击前的旧缓存价
+        syncLiveMetrics({ force: true, silent: true });
+
         renderDrawerHeaderAndSummary();
         populateProtectionTab();
         if (opts.preserveDraft) {
@@ -1679,6 +1853,9 @@
         populateAddTab();
         populateTimeoutTab();
         switchTab(initialTab);
+
+        clearInterval(state.liveSyncTimer);
+        state.liveSyncTimer = setInterval(() => syncLiveMetrics(), 1000);
 
         const locked = isWriteLocked();
         document.querySelectorAll('#pos-ops-drawer [data-pos-write-action]').forEach((btn) => {
@@ -1697,6 +1874,8 @@
         state.directDragWithoutDrawer = false;
         state.position = null;
         clearInterval(state.countdownTimer);
+        clearInterval(state.liveSyncTimer);
+        state.liveSyncTimer = null;
         clearTimeout(state.addPreviewTimer);
         setPickMode(null);
         syncChartPreviewLines();
@@ -1955,6 +2134,7 @@
     window.PositionOpsDrawer = {
         openPosition,
         close,
+        syncLiveMetrics,
         cancelOrder,
         cancelAllOrders,
         openModifyRestingOrder,

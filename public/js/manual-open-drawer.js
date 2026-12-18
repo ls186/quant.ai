@@ -35,6 +35,7 @@
         pickMagnet: loadMagnetPref(),
         pickSnapped: null,
         previewTimer: null,
+        livePriceTimer: null,
         lastServerPreview: null,
         busy: false,
         confirmResolver: null,
@@ -381,6 +382,27 @@
 
         syncChartOrderPlan();
         if (state.pickTarget) renderFloatingBar({ syncInput: false });
+    }
+
+    function syncLivePrice() {
+        if (!state.open) return;
+        const host = getChartHost();
+        const wantBase = normalizeBaseSym(state.symbol);
+        if (!wantBase) return;
+        if (host.kind === 'equity') {
+            const curBase = normalizeBaseSym(window.UsEquityPerp?.getState?.()?.selectedSymbol);
+            if (!curBase || curBase !== wantBase) return;
+        } else {
+            const mon = window.monitor;
+            if (!mon || mon.tradeChart?.loading) return;
+            const curBase = normalizeBaseSym(mon._renderedChartSymbol || mon.tradeChart?.symbol);
+            if (!curBase || curBase !== wantBase) return;
+        }
+        const livePx = Number(host.getLatestPrice?.() || 0);
+        if (!Number.isFinite(livePx) || livePx <= 0) return;
+        if (Math.abs(livePx - Number(state.latestPrice || 0)) <= 1e-12) return;
+        state.latestPrice = livePx;
+        updateLocalMetrics();
     }
 
     function scheduleServerPreview(delay = 320) {
@@ -916,6 +938,8 @@
         syncModeUi();
         updateLocalMetrics();
         scheduleServerPreview(120);
+        clearInterval(state.livePriceTimer);
+        state.livePriceTimer = setInterval(() => syncLivePrice(), 1000);
 
         $('manual-open-backdrop')?.classList.add('is-open');
         $('manual-open-drawer')?.classList.add('is-open');
@@ -931,6 +955,8 @@
     function close() {
         state.open = false;
         clearTimeout(state.previewTimer);
+        clearInterval(state.livePriceTimer);
+        state.livePriceTimer = null;
         setPickMode(null);
         window.monitor?.setManualOpenOrderPlan?.(null);
         window.UsEquityPerp?.setManualOpenOrderPlan?.(null);
@@ -1170,6 +1196,7 @@
     window.ManualOpenDrawer = {
         open,
         close,
+        syncLivePrice,
         setPickMode,
         getState: () => ({ ...state }),
     };
