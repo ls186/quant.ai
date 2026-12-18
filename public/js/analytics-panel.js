@@ -60,29 +60,37 @@
         const cleanSym = String(symbol || '').replace(/[_-]?USDT$/i, '').toUpperCase();
         if (!cleanSym) return;
         if (assetClass === 'us_equity') {
-            if (window.QuantUI?.AppNav?.go) {
-                window.QuantUI.AppNav.go('tab-tokenized-equities');
-            } else {
-                document.querySelector('.main-tab-btn[data-tab="tab-tokenized-equities"]')?.click();
-            }
-            setTimeout(() => {
-                if (typeof window.usEquityPerp?.selectSymbol === 'function') {
-                    window.usEquityPerp.selectSymbol(`${cleanSym}USDT`);
+            const eqBtn = document.querySelector('.main-tab-btn[data-tab="tab-tokenized-equities"]');
+            if (eqBtn && eqBtn.style.display !== 'none') {
+                if (window.QuantUI?.AppNav?.go) {
+                    window.QuantUI.AppNav.go({ tab: 'tab-tokenized-equities' });
+                } else {
+                    eqBtn.click();
                 }
-            }, 180);
-            return;
+                setTimeout(() => {
+                    if (typeof window.UsEquityPerp?.focusSymbol === 'function') {
+                        window.UsEquityPerp.focusSymbol(cleanSym);
+                    }
+                    const chartEl = document.getElementById('equity-kline-chart');
+                    chartEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                }, 180);
+                return;
+            }
         }
         if (window.QuantUI?.AppNav?.go) {
-            window.QuantUI.AppNav.go('tab-portfolio', { symbol: cleanSym });
+            window.QuantUI.AppNav.go({ tab: 'tab-portfolio', symbol: cleanSym });
         } else {
             document.querySelector('.main-tab-btn[data-tab="tab-portfolio"]')?.click();
         }
         setTimeout(() => {
-            if (typeof window.monitor?.focusTradeChartSymbol === 'function') {
-                window.monitor.focusTradeChartSymbol(cleanSym);
-            } else if (typeof window.monitor?.loadTradeChart === 'function') {
-                window.monitor.loadTradeChart(cleanSym);
+            if (typeof window.monitor?.setTradeChartSymbolValue === 'function') {
+                window.monitor.setTradeChartSymbolValue(cleanSym, { triggerChange: false });
             }
+            if (typeof window.monitor?.loadTradeChart === 'function') {
+                void window.monitor.loadTradeChart();
+            }
+            const chartEl = document.getElementById('trade-kline-chart') || document.getElementById('trade-chart-container');
+            chartEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
         }, 180);
     }
 

@@ -6324,7 +6324,7 @@ class TradingMonitor {
         document.getElementById('portfolio-open-spread')?.addEventListener('click', () => this.openSpreadModal());
         document.getElementById('portfolio-open-report')?.addEventListener('click', () => this.openReportModal());
         document.getElementById('portfolio-open-analytics')?.addEventListener('click', () => {
-            if (window.QuantUI?.AppNav?.go) window.QuantUI.AppNav.go('tab-analytics');
+            if (window.QuantUI?.AppNav?.go) window.QuantUI.AppNav.go({ tab: 'tab-analytics' });
             else document.getElementById('analytics-tab')?.click();
         });
         document.getElementById('spread-modal-close')?.addEventListener('click', () => this.closeSpreadModal());
