@@ -7835,6 +7835,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				riskProfile,
 				timeHorizon,
 				intentNote: force ? "手工强制提交开仓" : "手工开仓",
+				...(parsedSl !== null ? { manualStopLoss: parsedSl } : {}),
+				manualTakeProfit: parsedTp,
+				pauseAutoManage: pauseAutoManage === true,
 			});
 			if (!result?.success) {
 				return c.json(
@@ -7847,9 +7850,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					400,
 				);
 			}
-			// 若用户在手动开仓界面指定了精准止损/止盈或暂停后台自动管理，成交后立即原子同步至交易所原生保护单
-			let protectionSync: any = null;
-			if (result.positionUid && (parsedSl !== null || parsedTp !== null || pauseAutoManage === true)) {
+			// 若 openPositionTool 已一步到位写入并同步手动保护单则直接复用，不再重复撤挂；仅在未应用（如合并仓位回退）时兜底同步
+			let protectionSync: any = result.manualProtectionApplied
+				? {
+						success: true,
+						stopLoss: result.stopLoss ?? parsedSl,
+						takeProfit: result.takeProfit ?? parsedTp,
+						nativeTpOrderId: result.nativeTpOrderId ?? null,
+						...(result.nativeWarning ? { nativeWarning: result.nativeWarning } : {}),
+					}
+				: null;
+			if (!result.manualProtectionApplied && result.positionUid && (parsedSl !== null || parsedTp !== null || pauseAutoManage === true)) {
 				try {
 					protectionSync = await updateCryptoPositionProtection({
 						positionUid: String(result.positionUid),
@@ -7862,58 +7873,62 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					protectionSync = { success: false, nativeWarning: String(protErr?.message || protErr) };
 				}
 			}
-			// 记录到 agent_decisions
-			try {
-				const client = createExchangeClient();
-				const account = await client.getFuturesAccount();
-				const totalBalance = Number.parseFloat(account.total || "0");
-				const positions = await client.getPositions();
-				const positionsCount = positions.filter(
-					(p: any) => Math.abs(Number.parseFloat(p.size || "0")) !== 0,
-				).length;
-				const market_analysis = {
-					trigger: "manual_open",
-					symbol: norm,
-					side,
-					amountUsdt,
-					leverage,
-					riskProfile,
-					timeHorizon,
-					price: result.price,
-					stopLoss: parsedSl,
-					takeProfit: parsedTp,
-					pauseAutoManage: pauseAutoManage === true,
-					fundingRate: 0,
-					forced: !!force,
-				};
-				const decisionText = `【手动开仓】${norm} ${side === "long" ? "做多" : "做空"}\n参数: 杠杆${leverage}x, 保证金${amountUsdt} USDT${parsedSl ? `, 止损$${parsedSl}` : ""}${parsedTp ? `, 止盈$${parsedTp}` : ""}\n成交价: ${Number(result.price || 0).toFixed(4)}\n托管: ${pauseAutoManage ? "仅人工管理" : "允许后台自动管理"}`;
-				await dbClient.execute({
-					sql: `INSERT INTO agent_decisions (timestamp, iteration, market_analysis, decision, actions_taken, account_value, positions_count)
+			// 后台异步记录到 agent_decisions（不阻塞开仓 HTTP 响应）
+			void (async () => {
+				try {
+					const client = createExchangeClient();
+					const [account, positions] = await Promise.all([
+						client.getFuturesAccount().catch(() => ({ total: "0" })),
+						client.getPositions().catch(() => []),
+					]);
+					const totalBalance = Number.parseFloat(account.total || "0");
+					const positionsCount = positions.filter(
+						(p: any) => Math.abs(Number.parseFloat(p.size || "0")) !== 0,
+					).length;
+					const market_analysis = {
+						trigger: "manual_open",
+						symbol: norm,
+						side,
+						amountUsdt,
+						leverage,
+						riskProfile,
+						timeHorizon,
+						price: result.price,
+						stopLoss: parsedSl,
+						takeProfit: parsedTp,
+						pauseAutoManage: pauseAutoManage === true,
+						fundingRate: 0,
+						forced: !!force,
+					};
+					const decisionText = `【手动开仓】${norm} ${side === "long" ? "做多" : "做空"}\n参数: 杠杆${leverage}x, 保证金${amountUsdt} USDT${parsedSl ? `, 止损$${parsedSl}` : ""}${parsedTp ? `, 止盈$${parsedTp}` : ""}\n成交价: ${Number(result.price || 0).toFixed(4)}\n托管: ${pauseAutoManage ? "仅人工管理" : "允许后台自动管理"}`;
+					await dbClient.execute({
+						sql: `INSERT INTO agent_decisions (timestamp, iteration, market_analysis, decision, actions_taken, account_value, positions_count)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-					args: [
-						getChinaTimeISO(),
-						0,
-						JSON.stringify(market_analysis),
-						decisionText,
-						JSON.stringify([
-							{
-								action: "open_position",
-								symbol: norm,
-								side,
-								amountUsdt,
-								leverage,
-								stopLoss: parsedSl,
-								takeProfit: parsedTp,
-								riskProfile,
-								timeHorizon,
-								forced: !!force,
-							},
-						]),
-						totalBalance,
-						positionsCount,
-					],
-				});
-			} catch {}
+						args: [
+							getChinaTimeISO(),
+							0,
+							JSON.stringify(market_analysis),
+							decisionText,
+							JSON.stringify([
+								{
+									action: "open_position",
+									symbol: norm,
+									side,
+									amountUsdt,
+									leverage,
+									stopLoss: parsedSl,
+									takeProfit: parsedTp,
+									riskProfile,
+									timeHorizon,
+									forced: !!force,
+								},
+							]),
+							totalBalance,
+							positionsCount,
+						],
+					});
+				} catch {}
+			})();
 			return c.json({
 				success: true,
 				message: protectionSync?.nativeWarning

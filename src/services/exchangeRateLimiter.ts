@@ -34,15 +34,18 @@ const DEFAULT_CONFIG: Record<
 	Record<Exclude<ExchangeEndpointGroup, "pendingOrders">, BucketConfig> & Partial<Record<"pendingOrders", BucketConfig>>
 > = {
 	binance: {
-		ticker: { capacity: 20, refillPerSecond: 0.5 },
-		exchangeInfo: { capacity: 10, refillPerSecond: 0.2 },
-		candles: { capacity: 8, refillPerSecond: 2 },
-		orderbook: { capacity: 10, refillPerSecond: 3 },
-		funding: { capacity: 5, refillPerSecond: 1 },
-		openInterest: { capacity: 5, refillPerSecond: 1 },
-		account: { capacity: 5, refillPerSecond: 1 },
-		trading: { capacity: 3, refillPerSecond: 0.8 },
-		other: { capacity: 8, refillPerSecond: 2 },
+		// Binance USD-M official limits: 2400 weight/min (40/s) + 300 orders/10s (30/s).
+		// Keep ample safety headroom while eliminating unnecessary 1.25s/2s artificial client waits.
+		ticker: { capacity: 25, refillPerSecond: 3 },
+		exchangeInfo: { capacity: 10, refillPerSecond: 1 },
+		candles: { capacity: 16, refillPerSecond: 6 },
+		orderbook: { capacity: 16, refillPerSecond: 6 },
+		funding: { capacity: 10, refillPerSecond: 3 },
+		openInterest: { capacity: 10, refillPerSecond: 3 },
+		account: { capacity: 12, refillPerSecond: 5 },
+		pendingOrders: { capacity: 12, refillPerSecond: 6 },
+		trading: { capacity: 10, refillPerSecond: 4 },
+		other: { capacity: 15, refillPerSecond: 5 },
 	},
 	okx: {
 		ticker: { capacity: 6, refillPerSecond: 2 },

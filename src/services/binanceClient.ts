@@ -39,7 +39,7 @@ class PreparationReadTimeoutError extends OrderNotSubmittedError {}
 const PREPARATION_MAX_AGE_MS = 2000;
 const ACCOUNT_CONFIGURATION_PATH = "/fapi/v1/accountConfig";
 
-function classifyBinanceEndpoint(endpoint: string): ExchangeEndpointGroup {
+function classifyBinanceEndpoint(endpoint: string, method = "GET"): ExchangeEndpointGroup {
   if (endpoint.includes("/ticker/")) return "ticker";
   if (endpoint.includes("/exchangeInfo")) return "exchangeInfo";
   if (endpoint.includes("/klines")) return "candles";
@@ -47,7 +47,9 @@ function classifyBinanceEndpoint(endpoint: string): ExchangeEndpointGroup {
   if (endpoint.includes("/fundingRate")) return "funding";
   if (endpoint.includes("/openInterest")) return "openInterest";
   if (endpoint.includes("/account") || endpoint.includes("/position") || endpoint.includes("/balance")) return "account";
-  if (endpoint.toLowerCase().includes("order")) return "trading";
+  if (endpoint.toLowerCase().includes("order")) {
+    return method.toUpperCase() === "GET" ? "pendingOrders" : "trading";
+  }
   return "other";
 }
 
@@ -103,7 +105,7 @@ export class BinanceClient {
   private consumePreparationRead(endpoint: string, method = 'GET'): boolean {
     const scope = this.preparationReads?.getStore();
     if (method !== 'GET' || !scope?.permits.delete(endpoint)) return false;
-    if (exchangeRateLimiter.isCoolingDown('binance', classifyBinanceEndpoint(endpoint)))
+    if (exchangeRateLimiter.isCoolingDown('binance', classifyBinanceEndpoint(endpoint, method)))
       throw new OrderNotSubmittedError(`Binance 提交准备期间接口进入限流冷却：${endpoint}`);
     return true;
   }
@@ -112,7 +114,7 @@ export class BinanceClient {
     // Pay each existing bucket's full cost before creating any expiring evidence. Waiting
     // for exchangeInfo must not hold the account queue or age an already fetched setting.
     await exchangeRateLimiter.acquire('binance', 'exchangeInfo');
-    const groups: ExchangeEndpointGroup[] = ['account', 'other', 'trading', ...finalReads.map(classifyBinanceEndpoint)];
+    const groups: ExchangeEndpointGroup[] = ['account', 'other', 'trading', ...finalReads.map((ep) => classifyBinanceEndpoint(ep, "GET"))];
     await Promise.all(groups.map(group => exchangeRateLimiter.acquire('binance', group)));
     const requestedAt = Date.now(), configurationRequests: number[] = [];
     const scope = {permits: new Set(['/fapi/v1/exchangeInfo', ACCOUNT_CONFIGURATION_PATH, '/fapi/v1/symbolConfig']),
@@ -362,17 +364,17 @@ export class BinanceClient {
     };
     try {
       if(prepared?.rateReserved)prepared.rateReserved=false;
-      else if (!this.consumePreparationRead(endpoint, method)) await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint));
+      else if (!this.consumePreparationRead(endpoint, method)) await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
       const {res, text} = await send();
       const isRateLimited = res.status === 429;
       const contentType = (res.headers.get("Content-Type") || "").toLowerCase();
       if (!res.ok) {
         if (method === 'GET' && this.preparationReads?.getStore()) {
-          if (isRateLimited) noteExchangeRateLimit(classifyBinanceEndpoint(endpoint), `HTTP ${res.status}`, 'binance');
+          if (isRateLimited) noteExchangeRateLimit(classifyBinanceEndpoint(endpoint, method), `HTTP ${res.status}`, 'binance');
           throw new OrderNotSubmittedError(`Binance 提交准备 GET ${endpoint} failed: HTTP ${res.status}`);
         }
         if (isRateLimited && method === "GET") {
-          noteExchangeRateLimit(classifyBinanceEndpoint(endpoint), `HTTP ${res.status}`, "binance");
+          noteExchangeRateLimit(classifyBinanceEndpoint(endpoint, method), `HTTP ${res.status}`, "binance");
           const retryAfterHeader = res.headers.get("Retry-After");
           let delayMs = 800 + Math.floor(Math.random() * 400);
           if (retryAfterHeader) {
@@ -382,7 +384,7 @@ export class BinanceClient {
           logger.warn(`命中限流(HTTP ${res.status}), 延迟 ${delayMs}ms 后重试: ${method} ${endpoint}`);
           await new Promise(r => setTimeout(r, delayMs));
           // 中文注释：限流后重新发起一次（不做多次重试以保护私有接口）
-          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint));
+          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
           const {res: res2, text: t2} = await send();
           if (!res2.ok) {
             if ([500, 502, 503, 504].includes(res2.status))
@@ -396,7 +398,7 @@ export class BinanceClient {
           const delay = 600 + Math.floor(Math.random() * 400);
           logger.warn(`服务端错误(HTTP ${res.status}), 延迟 ${delay}ms 后重试一次: ${method} ${endpoint}`);
           await new Promise(r => setTimeout(r, delay));
-          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint));
+          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
           const {res: res2, text: t2} = await send();
           if (!res2.ok) {
             if ([500, 502, 503, 504].includes(res2.status))
@@ -424,7 +426,7 @@ export class BinanceClient {
           }
           // 中文注释：时间偏移问题，强制刷新时间偏移后重试一次
           await this.ensureTimeOffset(true);
-          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint));
+          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
           const {res: res2, text: t2} = await send(1000);
           if (!res2.ok) {
             throw new Error(`Binance ${method} ${endpoint} failed after time sync: ${res2.status} ${t2}`);

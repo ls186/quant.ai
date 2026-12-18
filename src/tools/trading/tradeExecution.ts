@@ -39,6 +39,7 @@ import { assertQuantLeverage, assertQuantLeverageConfirmation, quantLeverageLimi
 import { validateExecutionMicrostructure } from "../../utils/executionMicrostructure";
 import { checkScannerExecutionMarket } from "../../services/scannerExecutionGuard";
 import { ensureNativeProtection, ensureOpeningNativeProtection } from "../../services/nativeProtection";
+import { syncNativeTakeProfitForContract } from "../../services/nativeTakeProfit";
 import { ProtectiveStopTriggerCrossedError } from "../../services/protectiveStopConflict";
 import { settleOwnedConfirmedOrder } from "../../quant/fillReconciliation";
 import { settlePositionAddition, finalizePositionAddition } from "../../quant/positionAddition";
@@ -2511,8 +2512,11 @@ export const openPositionTool = createTool({
     positionCycleCandidateId: z.string().min(1).optional().describe("中长周期候选ID；scanner 触发的 medium_term/long_term 候选开仓时必须传入，用于开仓和平仓反馈闭环"),
     structureExit: structureExitPlanSchema.optional().describe("中长周期候选显式结构计划：v1 observe 仅观察；v2 execute 为测试网显式启用后的确定性全平、固定目标减仓或限额 AI 复核。review 必须给出 maxPercentage，并启用对应档案退出复核；批准后绑定原仓位和截止时间，同一规则的减仓目标不重复计算。全部模式保留硬保护。EMA 使用固定 3×period+confirmations-1 根已收盘线，以首 period 根 SMA 初始化。不得从含糊文字推断。"),
     intentNote: z.string().max(500).optional().describe("本次开仓意图说明，用于后续按单风控审计"),
+    manualStopLoss: z.number().positive().optional().describe("手动开仓指定的目标原生止损价（可选，直接一步到位挂单避免重复撤挂）"),
+    manualTakeProfit: z.number().positive().nullable().optional().describe("手动开仓指定的目标原生止盈价（可选，null 表示不设硬止盈）"),
+    pauseAutoManage: z.boolean().optional().describe("手动开仓是否暂停后台自动托管"),
   }),
-  execute: async ({ symbol, side, leverage, amountUsdt, signalTriggerPrice, source, timeHorizon, riskProfile, positionCycleCandidateId, intentNote, structureExit }) => {
+  execute: async ({ symbol, side, leverage, amountUsdt, signalTriggerPrice, source, timeHorizon, riskProfile, positionCycleCandidateId, intentNote, structureExit, manualStopLoss, manualTakeProfit, pauseAutoManage }) => {
     const state = getDecisionExecutionState();
     const scannerAlert = state?.scannerEntryRecheck;
     if (state?.scannerAlertReadOnly) return {success:false,reasonCode:"scanner_alert_observe_only",message:"行情观察提醒不允许开仓"};
@@ -4089,11 +4093,56 @@ export const openPositionTool = createTool({
       } catch {}
       let fee = positionValue * (feeRates.taker ?? 0.0005);
       
-  // 中文注释：计算初始止损/止盈（基于ATR与趋势通道；组合 AI 授权单自带宽幅兜底原生止盈）
-  let initialStopLoss: number | null = approval?.stop ?? positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
+  // 中文注释：计算初始止损/止盈（支持手动开仓直接透传用户目标止损/止盈，避免先挂默认再全撤重挂）
+  const priceTickForManual = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.order_price_round ?? 0) || 0;
+  let alignedManualSl: number | null = null;
+  if (manualStopLoss !== undefined && Number.isFinite(manualStopLoss) && manualStopLoss > 0) {
+    const candSl = priceTickForManual > 0
+      ? alignOrderPrice(manualStopLoss, priceTickForManual, side === "long" ? "down" : "up")
+      : Number(manualStopLoss.toFixed(6));
+    if (
+      Number.isFinite(candSl) &&
+      candSl > 0 &&
+      (side === "long" ? candSl < actualFillPrice * 0.9995 : candSl > actualFillPrice * 1.0005)
+    ) {
+      alignedManualSl = candSl;
+    }
+  }
+  let alignedManualTp: number | null | undefined = undefined;
+  if (manualTakeProfit === null) {
+    alignedManualTp = null;
+  } else if (manualTakeProfit !== undefined && Number.isFinite(manualTakeProfit) && manualTakeProfit > 0) {
+    const candTp = priceTickForManual > 0
+      ? alignOrderPrice(manualTakeProfit, priceTickForManual, side === "long" ? "up" : "down")
+      : Number(manualTakeProfit.toFixed(6));
+    if (
+      Number.isFinite(candTp) &&
+      candTp > 0 &&
+      (side === "long" ? candTp > actualFillPrice * 1.0005 : candTp < actualFillPrice * 0.9995)
+    ) {
+      alignedManualTp = candTp;
+    }
+  }
+  const hasManualProtectionOverride =
+    alignedManualSl !== null || alignedManualTp !== undefined || pauseAutoManage === true;
+  if (hasManualProtectionOverride) {
+    const baseNoteText = typeof intentNote === "string" ? intentNote : "手工开仓";
+    intentNote = JSON.stringify({
+      note: baseNoteText,
+      manualProtection: {
+        stopLoss: alignedManualSl,
+        takeProfit: alignedManualTp ?? null,
+        pauseAutoManage: pauseAutoManage === true,
+        source: "dashboard_manual_open",
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  let initialStopLoss: number | null = alignedManualSl ?? approval?.stop ?? positionCycleExecution?.openPlan?.stopPrice ?? scannerSizingPlan?.exits.stopPrice ?? null;
   let approvalTakeProfit: number | null = null;
   if (approval?.takeProfit && Number.isFinite(approval.takeProfit) && approval.takeProfit > 0) {
-    const tpTick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.order_price_round ?? 0) || 0;
+    const tpTick = priceTickForManual;
     const alignedApprovalTp = tpTick > 0
       ? alignOrderPrice(approval.takeProfit, tpTick, side === "long" ? "down" : "up")
       : approval.takeProfit;
@@ -4105,8 +4154,11 @@ export const openPositionTool = createTool({
       approvalTakeProfit = alignedApprovalTp;
     }
   }
-  let initialTakeProfit: number | null = approvalTakeProfit ?? positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null;
-  if (!approval && !quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
+  let initialTakeProfit: number | null =
+    alignedManualTp !== undefined
+      ? alignedManualTp
+      : (approvalTakeProfit ?? positionCycleExecution?.openPlan?.targetPrice ?? scannerSizingPlan?.exits.targetPrice ?? null);
+  if (!hasManualProtectionOverride && !approval && !quantExecutionContext.getStore() && !positionCycleExecution?.openPlan && !scannerSizingPlan) {
   try {
     // 中文注释：获取15m与1h K线用于 ATR 与通道估算
     const candles15m = await client.getFuturesCandles(contract, "15m", 80);
@@ -4532,10 +4584,41 @@ export const openPositionTool = createTool({
         openedStrategy: strategyForProfile || null,
         positionCycleCandidateId: linkedPositionCycleCandidateId,
       });
+      let manualNativeWarning: string | undefined;
+      let manualTpOrderId: string | null = null;
       try { await ensureNativeProtection(dbClient, client); }
       catch (error) {
+        manualNativeWarning = String((error as any)?.message || error);
         await latchAccountHalt(dbClient, `native_stop_failed:${symbol}`, true);
         logger.error("原生止损安装失败，账户进入清仓保护", error);
+      }
+      if (hasManualProtectionOverride && alignedManualTp !== undefined) {
+        try {
+          const tpSync = await syncNativeTakeProfitForContract(dbClient, client, {
+            contract: `${symbol}_USDT`,
+            side,
+            takeProfitPrice: alignedManualTp,
+            tickSize: priceTickForManual || undefined,
+          });
+          if (tpSync?.orderId) manualTpOrderId = String(tpSync.orderId);
+          if (tpSync?.warning) {
+            manualNativeWarning = manualNativeWarning
+              ? `${manualNativeWarning}；${tpSync.warning}`
+              : tpSync.warning;
+          }
+        } catch (tpErr: any) {
+          const tpMsg = String(tpErr?.message || tpErr);
+          manualNativeWarning = manualNativeWarning ? `${manualNativeWarning}；${tpMsg}` : tpMsg;
+        }
+      }
+      if (hasManualProtectionOverride && !mergedLogicalPosition.merged) {
+        Object.assign(result, {
+          manualProtectionApplied: true,
+          stopLoss: initialStopLoss,
+          takeProfit: initialTakeProfit,
+          nativeTpOrderId: manualTpOrderId,
+          ...(manualNativeWarning ? { nativeWarning: manualNativeWarning } : {}),
+        });
       }
       if (quantOrderIntentId) {
         const position = (await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [positionUid] })).rows[0];
