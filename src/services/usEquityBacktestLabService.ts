@@ -438,12 +438,12 @@ export async function parsePromptToUsEquityBacktestParams(
 
 	const systemPrompt = [
 		"你是币安美股 USDT 永续量化回测参数解析器。请将用户的中文/英文回测想法解析为严格 JSON 对象，不要输出任何额外文字。",
-		"可用策略 enabledStrategies 数组子集：orb_30m_regular（美股常规盘开盘突破 ORB 30m，纯日内 15:45 ET 平仓）, midterm_4h_trend（4H波段趋势）, trend_pullback（15m趋势回踩）, volatility_breakout（15m波动突破）。",
+		"可用策略 enabledStrategies 数组子集：xsec_momentum（横截面波动率调整动量 L3/S3，20D动量每10交易日调仓，市场中性）, ibs_rsi2_daily（蓝筹8股恐慌均值回归 IBS<=0.20 & RSI2<=15 + 外部SMA200）, crypto_proxy_zscore（BTC锚定168h因果残差回归，仅COIN/MSTR）, orb_30m_regular（美股常规盘开盘突破 ORB 30m）, midterm_4h_trend（4H波段趋势）, trend_pullback（15m趋势回踩）, volatility_breakout（15m波动突破）。",
 		"可用字段：",
-		"- symbols (string[], 如 ['MSTRUSDT','NVDAUSDT','TSLAUSDT','MSFTUSDT','COINUSDT','QQQUSDT'])",
-		"- days (5..180), budgetUsdt (50..100000), riskPercent (0.1..3.0), maxLeverage (1..5)",
+		"- symbols (string[], 如 ['SPYUSDT','QQQUSDT','NVDAUSDT','TSLAUSDT','MSFTUSDT','AAPLUSDT','GOOGLUSDT','METAUSDT','AMZNUSDT','AMDUSDT','PLTRUSDT','MSTRUSDT','COINUSDT','HOODUSDT'])",
+		"- days (5..320), budgetUsdt (50..100000), riskPercent (0.1..3.0), maxLeverage (1..5)",
 		"- stopAtrMult (1.0..5.0), takeProfitRMultiple (1.0..6.0), breakevenRMultiple (0..5.0)",
-		"- maxConcurrentPositions (1..6), maxSectorPositions (1..4), folds (2..6)",
+		"- maxConcurrentPositions (1..10), maxSectorPositions (1..6), folds (2..6)",
 		"- executionStyle ('market' | 'gtx'), gtxTtlMinutes (30..240)",
 		"- require4hAlignment (boolean), postSlCooldownMinutes (0..240), allowOvernightEntries (boolean)",
 		"- preMarketGateMode ('off' | 'balanced' | 'strict', balanced=5日大周期方向+低波减半, strict=5日方向+死水日暂停)",
@@ -842,7 +842,7 @@ export async function previewUsEquityBacktestApply(
 			label: "最大并发被动挂单数",
 			nextValue: String(
 				p.executionStyle === "gtx"
-					? Math.max(2, Math.min(5, p.maxConcurrentPositions))
+					? Math.max(2, Math.min(8, p.maxConcurrentPositions))
 					: settings.restingMaxConcurrent,
 			),
 			fallback: String(settings.restingMaxConcurrent),

@@ -55,6 +55,22 @@ import {
 	normalizeEquityCandles,
 } from "./usEquityQuantEngine";
 import {
+	type ExternalUsEquitySma200Map,
+	type RthDailyBar,
+	US_EQUITY_CRYPTO_PROXY_BASES,
+	US_EQUITY_IBS_CORE_BASES,
+	buildCrossSectionalQuantSignal,
+	buildRthDailyBarsFromCandles,
+	computeCausalBtcResidualZScore,
+	computeCrossSectionalMomentumPlan,
+	evaluateCryptoProxyZScoreExit,
+	evaluateCryptoProxyZScoreSignal,
+	evaluateIbsRsi2DailySignal,
+	evaluateIbsRsi2Exit,
+	isUsEquityClosingWindow,
+	loadExternalUsEquitySma200Map,
+} from "./usEquityThreeEngines";
+import {
 	type UsEquityPreMarketGateDecision,
 	checkUsEquityPreMarketSymbolEntry,
 	resolveUsEquityPreMarketGate,
@@ -226,6 +242,7 @@ export interface UsEquityPortfolioSnapshot {
 	holdings: UsEquityHoldingReview[];
 	restingOrders: UsEquityRestingOrderReview[];
 	candidates: UsEquityCandidateMetric[];
+	strategyExits?: UsEquityPlanExit[];
 	activeWaitTarget?: UsEquityWaitTarget | null;
 	excluded: Array<{ symbol: string; reason: string }>;
 	blocks: string[];
@@ -661,6 +678,53 @@ async function readOrbTradedSymbolsToday(
 	return traded;
 }
 
+async function readXSecLastRebalanceDay(): Promise<string> {
+	try {
+		const res = await dbClient.execute({
+			sql: "SELECT value FROM system_config WHERE key = 'us_equity:xsec_last_rebalance_day' LIMIT 1",
+			args: [],
+		});
+		return String((res.rows[0] as any)?.value || "").trim();
+	} catch {
+		return "";
+	}
+}
+
+async function writeXSecLastRebalanceDay(dayKey: string): Promise<void> {
+	try {
+		await dbClient.execute({
+			sql: `INSERT INTO system_config (key, value, updated_at) VALUES ('us_equity:xsec_last_rebalance_day', ?, ?)
+			      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			args: [dayKey, new Date().toISOString()],
+		});
+	} catch {}
+}
+
+function countTradingDaysSince(rthBars: RthDailyBar[], lastDayKey: string): number {
+	if (!lastDayKey) return 999;
+	return rthBars.filter((b) => b.dayKey > lastDayKey).length;
+}
+
+function resolveStrategyMaxHoldingHours(strategy: string | undefined, defaultHours: number): number {
+	if (strategy === "xsec_momentum") return Math.max(defaultHours, 360);
+	if (strategy === "ibs_rsi2_daily") return Math.max(defaultHours, 168);
+	if (strategy === "crypto_proxy_zscore") return 96;
+	if (strategy === "orb_30m_regular") return Math.min(defaultHours, 24);
+	return defaultHours;
+}
+
+function inferHoldingStrategy(pos: { source?: string; metadata?: Record<string, unknown> }): string {
+	const metaStrat = String(pos.metadata?.strategy || pos.metadata?.strategyId || "").trim().toLowerCase();
+	if (metaStrat) return metaStrat;
+	const src = String(pos.source || "").toLowerCase();
+	if (src.includes("xsec_momentum")) return "xsec_momentum";
+	if (src.includes("ibs_rsi2_daily")) return "ibs_rsi2_daily";
+	if (src.includes("crypto_proxy_zscore")) return "crypto_proxy_zscore";
+	if (src.includes("orb_30m_regular")) return "orb_30m_regular";
+	if (src.includes("midterm_4h_trend")) return "midterm_4h_trend";
+	return "";
+}
+
 export async function captureUsEquityPortfolioSnapshot(options: {
 	client?: IExchangeClient;
 	settings?: TokenizedStockContractSettings;
@@ -686,13 +750,28 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		settings.watchlist.map((w) => w.symbol),
 	).catch(() => ({} as Record<string, TokenizedStockContextSnapshot>));
 
-	const [spyLoaded, qqqLoaded, accountInfo] = await Promise.all([
+	const hasIbsStrategy = settings.enabledStrategies.includes("ibs_rsi2_daily");
+	const hasXSecStrategy = settings.enabledStrategies.includes("xsec_momentum");
+	const hasCrossProxyStrategy = settings.enabledStrategies.includes("crypto_proxy_zscore");
+	const needLong1hHistory = hasIbsStrategy || hasXSecStrategy || hasCrossProxyStrategy;
+
+	const [spyLoaded, qqqLoaded, accountInfo, externalSma200Map, btcCandlesRaw, xsecLastRebalanceDay] = await Promise.all([
 		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT", nowMs),
 		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT", nowMs),
 		client.getFuturesAccount().catch(() => null),
+		hasIbsStrategy
+			? loadExternalUsEquitySma200Map(settings.watchlist.map((w) => w.symbol), { nowMs })
+			: Promise.resolve({} as ExternalUsEquitySma200Map),
+		hasCrossProxyStrategy
+			? client.getFuturesCandles("BTC_USDT", "1h", 240).catch(() => [])
+			: Promise.resolve([]),
+		hasXSecStrategy ? readXSecLastRebalanceDay() : Promise.resolve(""),
 	]);
 	const spy = spyLoaded.metric;
 	const qqq = qqqLoaded.metric;
+	const btcClosed1h = hasCrossProxyStrategy
+		? dropUnclosedEquityCandles(normalizeEquityCandles(btcCandlesRaw), 3_600_000, nowMs)
+		: [];
 
 	const etDayKey = getUsEquityEasternDayKey(new Date(nowMs));
 	const orbTradedToday = await readOrbTradedSymbolsToday(etDayKey, settings.executionMode, nowMs);
@@ -709,14 +788,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const availableCashUsdt = optNum(accountInfo?.available);
 	const blocks: string[] = [];
 	if (!settings.enabled) blocks.push("module_disabled");
-	if (!sessionRisk.allowNewEntries) blocks.push(`session_${session.session}`);
-	if (session.session === "overnight" && !settings.allowOvernightEntries) {
+	if (!sessionRisk.allowNewEntries && !hasCrossProxyStrategy) blocks.push(`session_${session.session}`);
+	if (session.session === "overnight" && !settings.allowOvernightEntries && !hasCrossProxyStrategy) {
 		blocks.push("overnight_entries_disabled");
 	}
-	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
+	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session) && !hasCrossProxyStrategy) {
 		blocks.push("pre_weekend_guard");
 	}
-	if (preMarketGate.mode !== "off" && preMarketGate.effectiveRiskScale <= 0) {
+	if (preMarketGate.mode !== "off" && preMarketGate.effectiveRiskScale <= 0 && !hasXSecStrategy && !hasIbsStrategy && !hasCrossProxyStrategy) {
 		blocks.push("premarket_gate_paused");
 	}
 	if (settings.executionMode === "live" && !settings.liveEnabled) blocks.push("live_gate_closed");
@@ -830,23 +909,29 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	}
 
 	const candidates: UsEquityCandidateMetric[] = [];
+	const strategyExits: UsEquityPlanExit[] = [];
 	const excluded: Array<{ symbol: string; reason: string }> = universe.blocked.map((b) => ({
 		symbol: b.symbol,
 		reason: b.reasonCode,
 	}));
+	const rthDailyBySymbol: Record<string, RthDailyBar[]> = {};
+	const closed1hBySymbol = new Map<string, NormalizedEquityCandle[]>();
+	const tickBySymbol: Record<string, number> = {};
 
 	for (const item of universe.tradable) {
 		try {
+			const candle1hLimit = needLong1hHistory ? 650 : 180;
 			const [ticker, orderBook, rawCandles1h, rawCandles15m, info] = await Promise.all([
 				client.getFuturesTicker(item.contract),
 				client.getOrderBook(item.contract, 10),
-				client.getFuturesCandles(item.contract, "1h", 180),
+				client.getFuturesCandles(item.contract, "1h", candle1hLimit),
 				client.getFuturesCandles(item.contract, "15m", 600).catch(() => []),
 				client.getContractInfo(item.contract).catch(() => null),
 			]);
 			hourlySeriesByBase.set(item.baseSymbol, Array.isArray(rawCandles1h) ? rawCandles1h : []);
 			const rules = readContractQuantityRules(info || item.raw, "market");
 			const tick = num(info?.priceTick ?? info?.tickSize ?? (item.raw as any)?.tickSize, 0.01);
+			tickBySymbol[item.symbol] = tick;
 			const minNotional = num(info?.minNotional ?? (item.raw as any)?.minNotional, 5);
 			const bids = parseBookLevels((orderBook as any)?.bids);
 			const asks = parseBookLevels((orderBook as any)?.asks);
@@ -895,25 +980,87 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				3_600_000,
 				nowMs,
 			);
-			const enabledStrategiesForSymbol = settings.enabledStrategies.filter(
-				(s) => s !== "orb_30m_regular" || !orbTradedToday.has(item.symbol),
+			closed1hBySymbol.set(item.symbol, closed1h);
+			const rthDaily =
+				hasIbsStrategy || hasXSecStrategy
+					? buildRthDailyBarsFromCandles(closed1h, 4)
+					: [];
+			if (rthDaily.length > 0) rthDailyBySymbol[item.symbol] = rthDaily;
+
+			const enabledLegacyStrategies = settings.enabledStrategies.filter(
+				(s) =>
+					s !== "ibs_rsi2_daily" &&
+					s !== "xsec_momentum" &&
+					s !== "crypto_proxy_zscore" &&
+					(s !== "orb_30m_regular" || !orbTradedToday.has(item.symbol)),
 			);
 
-			// Run multi-strategy US Equity Quant Engine (trend_pullback + volatility_breakout + orb_30m_regular + midterm_4h_trend)
-			const quantEval = evaluateUsEquityQuantSignals({
-				symbol: item.symbol,
-				candles15m: closed15m,
-				candles1h: closed1h,
-				enabledStrategies: enabledStrategiesForSymbol,
-				stopAtrMult: settings.stopAtrMult,
-				takeProfitRMultiple: settings.takeProfitRMultiple,
-				tickSize: tick,
-				nowMs,
-				session,
-				benchmarkTrend: { spy: spy.trend, qqq: qqq.trend },
-				spreadBps,
-			});
-			const quantSignal = quantEval.bestSignal;
+			// Run multi-strategy US Equity Quant Engine (legacy 4 strategies + new IBS/CrossProxy)
+			const quantEval =
+				enabledLegacyStrategies.length > 0
+					? evaluateUsEquityQuantSignals({
+							symbol: item.symbol,
+							candles15m: closed15m,
+							candles1h: closed1h,
+							enabledStrategies: enabledLegacyStrategies,
+							stopAtrMult: settings.stopAtrMult,
+							takeProfitRMultiple: settings.takeProfitRMultiple,
+							tickSize: tick,
+							nowMs,
+							session,
+							benchmarkTrend: { spy: spy.trend, qqq: qqq.trend },
+							spreadBps,
+						})
+					: {
+							bestSignal: null as UsEquityQuantSignal | null,
+							diagnostics: [] as UsEquityStrategyCheckDiagnostic[],
+							features: { sessionVwap: null, vwapDistAtr: null, filteredBars15m: 0, filteredBars1h: closed1h.length },
+						};
+
+			let quantSignal: UsEquityQuantSignal | null = quantEval.bestSignal;
+			if (hasIbsStrategy && US_EQUITY_IBS_CORE_BASES.has(item.baseSymbol)) {
+				const ibsEval = evaluateIbsRsi2DailySignal({
+					symbol: item.symbol,
+					rthDailyBars: rthDaily,
+					session,
+					tickSize: tick,
+					externalSma200Map,
+					stopAtrMult: Math.max(2.0, settings.stopAtrMult),
+				});
+				quantEval.diagnostics.push({
+					strategy: "ibs_rsi2_daily",
+					enabled: true,
+					triggered: Boolean(ibsEval.signal),
+					side: ibsEval.signal?.side,
+					score: ibsEval.signal?.score,
+					reason: ibsEval.reason,
+				});
+				if (ibsEval.signal && (!quantSignal || ibsEval.signal.score > quantSignal.score)) {
+					quantSignal = ibsEval.signal;
+				}
+			}
+			if (hasCrossProxyStrategy && US_EQUITY_CRYPTO_PROXY_BASES.has(item.baseSymbol)) {
+				const zEval = evaluateCryptoProxyZScoreSignal({
+					symbol: item.symbol,
+					stockCandles1h: closed1h,
+					btcCandles1h: btcClosed1h,
+					tickSize: tick,
+					winHours: 168,
+					entryZ: 2.4,
+					stopZ: 4.0,
+				});
+				quantEval.diagnostics.push({
+					strategy: "crypto_proxy_zscore",
+					enabled: true,
+					triggered: Boolean(zEval.signal),
+					side: zEval.signal?.side,
+					score: zEval.signal?.score,
+					reason: zEval.reason,
+				});
+				if (zEval.signal && (!quantSignal || zEval.signal.score > quantSignal.score)) {
+					quantSignal = zEval.signal;
+				}
+			}
 			if (orbTradedToday.has(item.symbol) && settings.enabledStrategies.includes("orb_30m_regular")) {
 				quantEval.diagnostics.push({
 					strategy: "orb_30m_regular",
@@ -1009,11 +1156,12 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const finalMargin = finalNotional / leverage;
 			const actualRiskUsd = finalNotional * stopPct;
 
+			const isCrossProxySig = quantSignal?.strategy === "crypto_proxy_zscore";
 			let budgetReason: string | undefined;
-			if (!sessionRisk.allowNewEntries) budgetReason = "session_closed";
-			else if (session.session === "overnight" && !settings.allowOvernightEntries) budgetReason = "overnight_entries_disabled";
-			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) budgetReason = "pre_weekend_guard";
-			else if (!preMarketCheck.allowed) budgetReason = preMarketCheck.reasonCode || "premarket_gate_paused";
+			if (!sessionRisk.allowNewEntries && !isCrossProxySig) budgetReason = "session_closed";
+			else if (session.session === "overnight" && !settings.allowOvernightEntries && !isCrossProxySig) budgetReason = "overnight_entries_disabled";
+			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session) && !isCrossProxySig) budgetReason = "pre_weekend_guard";
+			else if (!preMarketCheck.allowed && !isCrossProxySig && quantSignal?.strategy !== "ibs_rsi2_daily") budgetReason = preMarketCheck.reasonCode || "premarket_gate_paused";
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
 			else if (restingContracts.has(item.contract)) budgetReason = "already_resting";
 			else if (holdings.length + restingOrders.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
@@ -1122,6 +1270,110 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		}
 	}
 
+	// 3B. 横截面波动率调整动量 L3/S3（需聚合全池 RTH 日线后统一排名，并在美东尾盘 10 交易日再平衡）
+	const xsecOpenPositions = state.positions.filter((p) => inferHoldingStrategy(p) === "xsec_momentum");
+	const sampleDaily = Object.values(rthDailyBySymbol)[0] || [];
+	const xsecDaysSinceLast = countTradingDaysSince(sampleDaily, xsecLastRebalanceDay);
+	const xsecInWindow = hasXSecStrategy && isUsEquityClosingWindow(session);
+	const xsecRebalanceDue =
+		xsecInWindow && (xsecDaysSinceLast >= 10 || xsecLastRebalanceDay === etDayKey || xsecOpenPositions.length === 0);
+
+	if (xsecRebalanceDue) {
+		const topK = Math.min(3, Math.max(1, Math.floor(settings.maxConcurrentPositions / 2)));
+		const xsecPlan = computeCrossSectionalMomentumPlan({
+			rthDailyBySymbol,
+			tickBySymbol,
+			lookbackDays: 20,
+			topK,
+			stopAtrMult: Math.max(3.0, settings.stopAtrMult),
+		});
+		if (xsecPlan) {
+			const targetList = [...xsecPlan.longTargets, ...xsecPlan.shortTargets];
+			const targetKeySet = new Set(targetList.map((t) => `${t.symbol}:${t.side}`));
+			// 先将不再属于新 Top-K/Bottom-K 的旧 xsec 持仓列入退出清单（不触碰手动/外部仓）
+			for (const pos of xsecOpenPositions) {
+				if (pos.metadata?.autoManagePaused || pos.source === "external") continue;
+				if (!targetKeySet.has(`${pos.symbol}:${pos.side}`)) {
+					strategyExits.push({
+						positionId: pos.positionId,
+						action: "close",
+						percent: 100,
+						reason: `横截面动量 10日再平衡：${pos.symbol}(${pos.side}) 移出 Top${topK}/Bottom${topK} 目标池`,
+					});
+				}
+			}
+			// 将目标池中尚未持仓的标的注入候选信号（直接复用该候选的流动性/保证金校验）
+			for (const target of targetList) {
+				const cand = candidates.find((c) => c.symbol === target.symbol);
+				if (!cand) continue;
+				const xsig = buildCrossSectionalQuantSignal(target, 20);
+				cand.quantDiagnostics.push({
+					strategy: "xsec_momentum",
+					enabled: true,
+					triggered: true,
+					side: target.side,
+					score: xsig.score,
+					reason: xsig.reason,
+				});
+				if (!cand.quantSignal || xsig.score >= cand.quantSignal.score) {
+					cand.side = target.side;
+					cand.stopLoss = target.stopLoss;
+					cand.takeProfit = target.takeProfit;
+					cand.quantSignal = xsig;
+					cand.score = Number((cand.score + xsig.score * 0.25).toFixed(3));
+					if (cand.budget.reason === "premarket_gate_paused") {
+						cand.budget.ok = true;
+						cand.budget.reason = undefined;
+					}
+				}
+			}
+		}
+	}
+
+	// 3C. 已有三引擎持仓的主动止盈 / 回归退出检查（IBS 破前高/5日、CrossProxy |Z|<=0.3/4.0/96h）
+	for (const pos of state.positions) {
+		if (pos.metadata?.autoManagePaused || pos.source === "external") continue;
+		if (strategyExits.some((e) => e.positionId === pos.positionId)) continue;
+		const strat = inferHoldingStrategy(pos);
+		const openedMs = Date.parse(pos.openedAt);
+		const holdingHours = Number.isFinite(openedMs) ? Math.max(0, (nowMs - openedMs) / 3_600_000) : 0;
+
+		if (strat === "ibs_rsi2_daily" && isUsEquityClosingWindow(session)) {
+			const bars = rthDailyBySymbol[pos.symbol] || [];
+			const ibsExit = evaluateIbsRsi2Exit({
+				rthDailyBars: bars,
+				entryDayKey: getUsEquityEasternDayKey(new Date(Number.isFinite(openedMs) ? openedMs : nowMs)),
+				holdingHours,
+			});
+			if (ibsExit.shouldExit) {
+				strategyExits.push({
+					positionId: pos.positionId,
+					action: "close",
+					percent: 100,
+					reason: ibsExit.detail || "IBS 均值回归止盈/到期平仓",
+				});
+			}
+		} else if (strat === "crypto_proxy_zscore") {
+			const s1h = closed1hBySymbol.get(pos.symbol) || [];
+			const stats = s1h.length >= 169 && btcClosed1h.length >= 169
+				? computeCausalBtcResidualZScore(s1h, btcClosed1h, 168)
+				: null;
+			const zExit = evaluateCryptoProxyZScoreExit({
+				side: pos.side,
+				stats,
+				holdingHours,
+			});
+			if (zExit.shouldExit) {
+				strategyExits.push({
+					positionId: pos.positionId,
+					action: "close",
+					percent: 100,
+					reason: zExit.detail || "BTC 跨市场残差回归/超时平仓",
+				});
+			}
+		}
+	}
+
 	candidates.sort(
 		(a, b) =>
 			Number(b.budget.ok) - Number(a.budget.ok) ||
@@ -1159,6 +1411,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		holdings,
 		restingOrders,
 		candidates,
+		strategyExits,
 		activeWaitTarget,
 		excluded,
 		blocks,
@@ -1166,7 +1419,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 }
 
 export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEquityPortfolioPlan {
-	if (snapshot.blocks.length > 0) {
+	const autoExits = Array.isArray(snapshot.strategyExits) ? snapshot.strategyExits : [];
+	if (snapshot.blocks.length > 0 && autoExits.length === 0) {
 		return {
 			mode: "hold",
 			exits: [],
@@ -1174,8 +1428,16 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 			waitFor: "等待美东可交易时段开启且阻断项消除后再评估。",
 		};
 	}
-	const eligible = snapshot.candidates.filter((c) => c.budget.ok);
+	const eligible = snapshot.blocks.length === 0 ? snapshot.candidates.filter((c) => c.budget.ok) : [];
 	if (!eligible.length) {
+		if (autoExits.length > 0) {
+			return {
+				mode: "manage",
+				exits: autoExits,
+				rationale: `策略主动退出触发 (${autoExits.length} 笔)：${autoExits.map((e) => e.reason).join("；")}`,
+				waitFor: "平仓完成后等待下一轮策略信号。",
+			};
+		}
 		return {
 			mode: "hold",
 			exits: [],
@@ -1192,13 +1454,17 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 		const effectiveLimitStop = best.quantSignal.limitStopLoss ?? best.stopLoss;
 		const isOrb = best.quantSignal.strategy === "orb_30m_regular";
 		const isMidterm = best.quantSignal.strategy === "midterm_4h_trend";
+		const isThreeEngine =
+			best.quantSignal.strategy === "xsec_momentum" ||
+			best.quantSignal.strategy === "ibs_rsi2_daily" ||
+			best.quantSignal.strategy === "crypto_proxy_zscore";
 		const maxRestDist = isMidterm
 			? Math.max(snapshot.account.restingMaxDistancePct, 4.5)
 			: snapshot.account.restingMaxDistancePct;
-		const minRestDist = isOrb ? 0.02 : 0.08;
+		const minRestDist = isOrb || isThreeEngine ? 0.01 : 0.08;
 		const useLimit =
 			canRest &&
-			(isMidterm || isOrb) &&
+			(isMidterm || isOrb || isThreeEngine) &&
 			typeof suggested === "number" &&
 			suggested > 0 &&
 			((best.side === "long" &&
@@ -1213,7 +1479,9 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 					((suggested - best.ask) / best.ask) * 100 <= maxRestDist));
 		const limitTtlMinutes = isOrb
 			? Math.max(15, Math.min(180, snapshot.account.restingMaxTtlMinutes || 45))
-			: Math.max(snapshot.account.restingMaxTtlMinutes, 240);
+			: isThreeEngine
+				? Math.max(20, Math.min(60, snapshot.account.restingMaxTtlMinutes || 30))
+				: Math.max(snapshot.account.restingMaxTtlMinutes, 240);
 		return {
 			mode: "enter",
 			select: {
@@ -1232,13 +1500,21 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 				thesis: `${best.quantSignal.strategy}: ${best.quantSignal.reason}`,
 				invalidation: `触及止损位 ${useLimit ? effectiveLimitStop : best.stopLoss}`,
 			},
-			exits: [],
+			exits: autoExits,
 			rationale: useLimit
-				? `${isOrb ? "ORB 30m 突破" : "4H 波段"}命中 ${best.symbol} (${best.side})，挂出 Post-Only(GTX) 回测单 @ ${suggested}（TTL ${limitTtlMinutes}m，止损 ${effectiveLimitStop}）。`
+				? `${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，挂出 Post-Only(GTX) 限价单 @ ${suggested}（TTL ${limitTtlMinutes}m，止损 ${effectiveLimitStop}）。`
 				: `量化策略 ${best.quantSignal.strategy} 命中 ${best.symbol} (${best.side})，盈亏比 ${best.quantSignal.rewardRisk}R，止损 ${best.stopLoss}。`,
 			waitFor: useLimit
-				? "等待被动限价单回踩成交（成交后自动安装原生止损）或失效撤单。"
-				: "跟踪币安原生止损、移动保本与目标止盈。",
+				? "等待被动限价单成交（成交后自动安装原生止损）或失效撤单。"
+				: "跟踪币安原生止损、策略主动止盈与周期再平衡。",
+		};
+	}
+	if (autoExits.length > 0) {
+		return {
+			mode: "manage",
+			exits: autoExits,
+			rationale: `策略主动退出触发 (${autoExits.length} 笔)：${autoExits.map((e) => e.reason).join("；")}`,
+			waitFor: "平仓完成后等待下一轮策略信号。",
 		};
 	}
 	if (snapshot.decisionMode === "quant_only" || (snapshot.decisionMode === "quant_ai" && !best.recheckTriggered)) {
@@ -1879,7 +2155,7 @@ export async function runUsEquityPortfolioCycle(options: {
 						confidence: proposal.plan.select.confidence,
 						ttlMinutes: proposal.plan.select.ttlMinutes,
 						invalidationPrice: proposal.plan.select.invalidationPrice ?? restingStopLoss,
-						maxHoldingHours: settings.maxHoldingHours,
+						maxHoldingHours: resolveStrategyMaxHoldingHours(proposal.plan.select.strategy, settings.maxHoldingHours),
 						session: snapshot.session,
 						market: {
 							price: candidate.price,
@@ -1905,6 +2181,9 @@ export async function runUsEquityPortfolioCycle(options: {
 					message: res.message,
 					orderId: res.order?.orderId || res.order?.id,
 				});
+				if (res.success && proposal.plan.select.strategy === "xsec_momentum") {
+					await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
+				}
 			} else {
 				const res = await executeTokenizedStockContractOpen(
 					{
@@ -1917,7 +2196,7 @@ export async function runUsEquityPortfolioCycle(options: {
 						takeProfit: candidate.takeProfit,
 						riskUsd: candidate.budget.riskUsd,
 						atrPct: candidate.atrPct ?? undefined,
-						maxHoldingHours: settings.maxHoldingHours,
+						maxHoldingHours: resolveStrategyMaxHoldingHours(proposal.plan.select.strategy, settings.maxHoldingHours),
 						session: snapshot.session,
 						market: {
 							price: candidate.price,
@@ -1943,6 +2222,9 @@ export async function runUsEquityPortfolioCycle(options: {
 					message: res.message,
 					orderId: (res.order as any)?.id ? String((res.order as any).id) : undefined,
 				});
+				if (res.success && proposal.plan.select.strategy === "xsec_momentum") {
+					await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
+				}
 			}
 		}
 	}

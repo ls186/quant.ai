@@ -350,9 +350,13 @@ function normalizeEquityStrategy(input: {
 	const rawSource = String(input.source || "").trim().toLowerCase();
 	const rawUid = String(input.positionUid || "").trim().toLowerCase();
 
-	if (rawStrategy.includes("orb")) return "us_equity_orb";
-	if (rawStrategy.includes("vwap")) return "us_equity_vwap";
-	if (rawStrategy.includes("gap")) return "us_equity_gap";
+	const combined = `${rawStrategy} ${rawSource}`;
+	if (combined.includes("xsec_momentum")) return "xsec_momentum";
+	if (combined.includes("ibs_rsi2")) return "ibs_rsi2_daily";
+	if (combined.includes("crypto_proxy_zscore")) return "crypto_proxy_zscore";
+	if (combined.includes("orb")) return "us_equity_orb";
+	if (combined.includes("vwap")) return "us_equity_vwap";
+	if (combined.includes("gap")) return "us_equity_gap";
 	if (rawSource.includes("manual") || rawUid.includes("manual")) return "manual";
 	if (rawSource.includes("external") || rawUid.startsWith("eq-ext") || rawUid.startsWith("ext-")) return "external";
 	return "us_equity_other";

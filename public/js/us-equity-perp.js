@@ -167,6 +167,9 @@
 
 	function strategyLabel(id) {
 		const map = {
+			xsec_momentum: "横截面动量 (L3/S3)",
+			ibs_rsi2_daily: "蓝筹恐慌回归 (IBS+RSI2)",
+			crypto_proxy_zscore: "BTC 跨市场残差 (COIN/MSTR)",
 			trend_pullback: "趋势回踩 (15m)",
 			volatility_breakout: "波动突破 (15m)",
 			orb_30m_regular: "开盘突破 (ORB 30m)",
@@ -180,6 +183,7 @@
 			stop_loss: "硬止损",
 			breakeven_stop: "保本止损",
 			take_profit: "目标止盈",
+			signal_exit: "策略主动退出",
 			max_holding: "持仓超时",
 			weekend_guard: "周五防跳空",
 			end_of_test: "回测结束平仓",
@@ -564,7 +568,9 @@
 		if (stratPresetBox) {
 			stratPresetBox.innerHTML =
 				`<span class="equity-preset-label">${esc(t("策略方案快填："))}</span>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b1" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 均衡闸门 + 45m TTL + 1%单笔风险"))}">${esc(t("B1 均衡回测GTX（推荐 · 45m）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN/MSTR残差回归 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（14股 · 动量+IBS+跨市场）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（14股 · 动量+IBS）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b1" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 均衡闸门 + 45m TTL + 1%单笔风险"))}">${esc(t("B1 均衡回测GTX（45m）"))}</button>` +
 				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b2" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 严格闸门 + 60m TTL + 1%单笔风险"))}">${esc(t("B2 严选高胜率GTX（60m）"))}</button>`;
 		}
 	}
@@ -1519,6 +1525,9 @@
 		const key = String(raw || "").trim();
 		if (!key || key === "--") return "--";
 		const map = {
+			xsec_momentum: "横截面动量 (L3/S3)",
+			ibs_rsi2_daily: "蓝筹恐慌回归 (IBS+RSI2)",
+			crypto_proxy_zscore: "BTC 跨市场残差 (COIN/MSTR)",
 			orb_30m_regular: "ORB 30m 开盘突破",
 			us_equity_perp: "美股永续策略",
 			us_equity_resting_gtx: "美股被动限价",
@@ -1864,6 +1873,9 @@
 		const enabledStrats = Array.isArray(cfg.enabledStrategies)
 			? cfg.enabledStrategies
 			: ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
+		setVal("equity-cfg-strat-xsec", enabledStrats.includes("xsec_momentum"));
+		setVal("equity-cfg-strat-ibs", enabledStrats.includes("ibs_rsi2_daily"));
+		setVal("equity-cfg-strat-cross", enabledStrats.includes("crypto_proxy_zscore"));
 		setVal("equity-cfg-strat-orb", enabledStrats.includes("orb_30m_regular"));
 		setVal("equity-cfg-strat-pullback", enabledStrats.includes("trend_pullback"));
 		setVal("equity-cfg-strat-breakout", enabledStrats.includes("volatility_breakout"));
@@ -2178,6 +2190,9 @@
 		}
 
 		const enabledStrategies = [];
+		if (el("equity-cfg-strat-xsec")?.checked) enabledStrategies.push("xsec_momentum");
+		if (el("equity-cfg-strat-ibs")?.checked) enabledStrategies.push("ibs_rsi2_daily");
+		if (el("equity-cfg-strat-cross")?.checked) enabledStrategies.push("crypto_proxy_zscore");
 		if (el("equity-cfg-strat-orb")?.checked) enabledStrategies.push("orb_30m_regular");
 		if (el("equity-cfg-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
 		if (el("equity-cfg-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
@@ -2273,13 +2288,55 @@
 			toast("配置已锁定", t("请先点击“解锁编辑”后再套用策略方案"), "warning");
 			return;
 		}
-		const isB2 = presetKey === "b2";
 		const setVal = (id, v) => {
 			const node = el(id);
 			if (!node) return;
 			if (node.type === "checkbox") node.checked = Boolean(v);
 			else node.value = String(v);
 		};
+		if (presetKey === "three_engine_b" || presetKey === "dual_engine_a") {
+			const isPlanB = presetKey === "three_engine_b";
+			setVal(
+				"equity-cfg-watchlist",
+				"SPYUSDT,QQQUSDT,NVDAUSDT,TSLAUSDT,MSFTUSDT,AAPLUSDT,GOOGLUSDT,METAUSDT,AMZNUSDT,AMDUSDT,PLTRUSDT,MSTRUSDT,COINUSDT,HOODUSDT",
+			);
+			setVal("equity-cfg-strat-xsec", true);
+			setVal("equity-cfg-strat-ibs", true);
+			setVal("equity-cfg-strat-cross", isPlanB);
+			setVal("equity-cfg-strat-orb", false);
+			setVal("equity-cfg-strat-pullback", false);
+			setVal("equity-cfg-strat-breakout", false);
+			setVal("equity-cfg-strat-4h", false);
+			setVal("equity-cfg-risk-percent", 1.0);
+			setVal("equity-cfg-stop-atr-mult", 2.5);
+			setVal("equity-cfg-tp-r-mult", 2.5);
+			setVal("equity-cfg-breakeven-r", 0);
+			setVal("equity-cfg-max-holding-hours", 360);
+			setVal("equity-cfg-max-concurrent", 8);
+			setVal("equity-cfg-max-sector", 4);
+			setVal("equity-cfg-max-symbol-margin", 0.22);
+			setVal("equity-cfg-max-total-margin", 0.8);
+			setVal("equity-cfg-weekend-guard", "block_new");
+			setVal("equity-cfg-allow-overnight", false);
+			setVal("equity-cfg-premarket-gate", "off");
+			setVal("equity-cfg-resting-enabled", true);
+			setVal("equity-cfg-resting-max-concurrent", 6);
+			setVal("equity-cfg-resting-max-ttl", 45);
+			setVal("equity-cfg-resting-max-distance", 3.0);
+			syncSelectOptionLabels();
+			toast(
+				"已填入策略方案",
+				isPlanB
+					? t("已填入方案B三引擎全量参数（横截面动量+蓝筹IBS+BTC残差回归 · 14股），请核对后点击“保存配置”生效")
+					: t("已填入方案A纯美股双引擎参数（横截面动量+蓝筹IBS · 14股），请核对后点击“保存配置”生效"),
+				"success",
+			);
+			return;
+		}
+		const isB2 = presetKey === "b2";
+		setVal("equity-cfg-strat-xsec", false);
+		setVal("equity-cfg-strat-ibs", false);
+		setVal("equity-cfg-strat-cross", false);
 		setVal("equity-cfg-strat-orb", true);
 		setVal("equity-cfg-strat-pullback", false);
 		setVal("equity-cfg-strat-breakout", false);

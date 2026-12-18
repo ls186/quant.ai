@@ -7,7 +7,10 @@ export type UsEquityQuantStrategyId =
 	| "trend_pullback"
 	| "volatility_breakout"
 	| "midterm_4h_trend"
-	| "orb_30m_regular";
+	| "orb_30m_regular"
+	| "ibs_rsi2_daily"
+	| "xsec_momentum"
+	| "crypto_proxy_zscore";
 export type UsEquityWeekendGuardMode = "allow" | "block_new" | "close_before_weekend";
 export type UsEquityPreMarketGateMode = "off" | "balanced" | "strict";
 
@@ -16,6 +19,21 @@ export const US_EQUITY_QUANT_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
 	"volatility_breakout",
 	"midterm_4h_trend",
 	"orb_30m_regular",
+	"ibs_rsi2_daily",
+	"xsec_momentum",
+	"crypto_proxy_zscore",
+] as const;
+
+export const US_EQUITY_THREE_ENGINE_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
+	"xsec_momentum",
+	"ibs_rsi2_daily",
+	"crypto_proxy_zscore",
+] as const;
+
+export const DEFAULT_US_EQUITY_ENABLED_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
+	"trend_pullback",
+	"volatility_breakout",
+	"midterm_4h_trend",
 ] as const;
 
 export const US_EQUITY_SECTOR_MAP: Record<string, { id: string; label: string }> = {
@@ -264,7 +282,7 @@ export function parseEnabledQuantStrategies(value: unknown): UsEquityQuantStrate
 		(US_EQUITY_QUANT_STRATEGIES as readonly string[]).includes(v),
 	);
 	const deduped = Array.from(new Set(valid));
-	return deduped.length > 0 ? deduped : [...US_EQUITY_QUANT_STRATEGIES];
+	return deduped.length > 0 ? deduped : [...DEFAULT_US_EQUITY_ENABLED_STRATEGIES];
 }
 
 export function normalizeTokenizedStockContract(
@@ -357,16 +375,16 @@ export function normalizeTokenizedStockContractConfigPayload(
 		riskPercent: Math.max(0.1, Math.min(2.0, finiteNumber(input.riskPercent, DEFAULT_RISK_PERCENT))),
 		stopAtrMult: Math.max(1.0, Math.min(5.0, finiteNumber(input.stopAtrMult, DEFAULT_STOP_ATR_MULT))),
 		takeProfitRMultiple: Math.max(1.0, Math.min(6.0, finiteNumber(input.takeProfitRMultiple, DEFAULT_TP_R_MULTIPLE))),
-		maxHoldingHours: Math.max(4, Math.min(336, Math.round(finiteNumber(input.maxHoldingHours, DEFAULT_MAX_HOLDING_HOURS)))),
-		maxConcurrentPositions: Math.max(1, Math.min(5, Math.round(finiteNumber(input.maxConcurrentPositions, DEFAULT_MAX_CONCURRENT_POSITIONS)))),
+		maxHoldingHours: Math.max(4, Math.min(480, Math.round(finiteNumber(input.maxHoldingHours, DEFAULT_MAX_HOLDING_HOURS)))),
+		maxConcurrentPositions: Math.max(1, Math.min(10, Math.round(finiteNumber(input.maxConcurrentPositions, DEFAULT_MAX_CONCURRENT_POSITIONS)))),
 		decisionMode: parseDecisionMode(input.decisionMode),
 		enabledStrategies: parseEnabledQuantStrategies(input.enabledStrategies),
 		weekendGuardMode: parseWeekendGuardMode(input.weekendGuardMode),
-		maxSectorPositions: Math.max(1, Math.min(4, Math.round(finiteNumber(input.maxSectorPositions, DEFAULT_MAX_SECTOR_POSITIONS)))),
+		maxSectorPositions: Math.max(1, Math.min(6, Math.round(finiteNumber(input.maxSectorPositions, DEFAULT_MAX_SECTOR_POSITIONS)))),
 		allowOvernightEntries: parseBoolean(input.allowOvernightEntries, false),
 		breakevenRMultiple: Math.max(0, Math.min(5.0, finiteNumber(input.breakevenRMultiple, DEFAULT_BREAKEVEN_R_MULTIPLE))),
 		restingLimitEnabled: parseBoolean(input.restingLimitEnabled, DEFAULT_RESTING_LIMIT_ENABLED),
-		restingMaxConcurrent: Math.max(1, Math.min(5, Math.round(finiteNumber(input.restingMaxConcurrent, DEFAULT_RESTING_MAX_CONCURRENT)))),
+		restingMaxConcurrent: Math.max(1, Math.min(8, Math.round(finiteNumber(input.restingMaxConcurrent, DEFAULT_RESTING_MAX_CONCURRENT)))),
 		restingMaxTtlMinutes: Math.max(10, Math.min(720, Math.round(finiteNumber(input.restingMaxTtlMinutes, DEFAULT_RESTING_MAX_TTL_MINUTES)))),
 		restingMaxDistancePct: Math.max(0.3, Math.min(5.0, finiteNumber(input.restingMaxDistancePct, DEFAULT_RESTING_MAX_DISTANCE_PCT))),
 		preMarketGateMode: parsePreMarketGateMode(input.preMarketGateMode),
@@ -511,7 +529,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		maxHoldingHours: Math.max(
 			4,
 			Math.min(
-				336,
+				480,
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS",
@@ -523,7 +541,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		maxConcurrentPositions: Math.max(
 			1,
 			Math.min(
-				5,
+				10,
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
@@ -553,7 +571,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		maxSectorPositions: Math.max(
 			1,
 			Math.min(
-				4,
+				6,
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS",
@@ -589,7 +607,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		restingMaxConcurrent: Math.max(
 			1,
 			Math.min(
-				5,
+				8,
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",

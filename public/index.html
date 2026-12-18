@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261218-analytics2">
+<html lang="zh-CN" data-asset-version="20261219-eq3eng1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -1977,6 +1977,9 @@
                                     <div class="equity-config-field equity-config-wide">
                                         <span class="equity-config-label" data-i18n>启用的美股量化策略</span>
                                         <div class="equity-strategy-checks">
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-xsec" type="checkbox" /> <span data-i18n>横截面动量 (L3/S3)</span></label>
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-ibs" type="checkbox" /> <span data-i18n>蓝筹恐慌回归 (IBS+RSI2)</span></label>
+                                            <label class="equity-strategy-check-item"><input id="equity-cfg-strat-cross" type="checkbox" /> <span data-i18n>BTC 跨市场残差 (COIN/MSTR)</span></label>
                                             <label class="equity-strategy-check-item"><input id="equity-cfg-strat-orb" type="checkbox" /> <span data-i18n>开盘突破 (ORB 30m)</span></label>
                                             <label class="equity-strategy-check-item"><input id="equity-cfg-strat-pullback" type="checkbox" checked /> <span data-i18n>趋势回踩 (15m)</span></label>
                                             <label class="equity-strategy-check-item"><input id="equity-cfg-strat-breakout" type="checkbox" checked /> <span data-i18n>波动突破 (15m)</span></label>
@@ -1986,7 +1989,7 @@
 
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>同板块最大持仓数</span>
-                                        <input id="equity-cfg-max-sector" type="number" class="cyber-input" min="1" max="4" step="1" />
+                                        <input id="equity-cfg-max-sector" type="number" class="cyber-input" min="1" max="6" step="1" />
                                     </label>
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>移动保本触发倍数 (R)</span>
@@ -2056,7 +2059,7 @@
                                     </label>
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>挂单最大并发数</span>
-                                        <input id="equity-cfg-resting-max-concurrent" type="number" class="cyber-input" min="1" max="5" step="1" />
+                                        <input id="equity-cfg-resting-max-concurrent" type="number" class="cyber-input" min="1" max="8" step="1" />
                                     </label>
                                     <label class="equity-config-field">
                                         <span class="equity-config-label" data-i18n>挂单有效期上限 (分钟)</span>
@@ -4964,7 +4967,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261218-micro-p3"></script>
+    <script src="/locales/en-US.js?v=20261219-eq3eng1"></script>
     <script src="/locales/modules-en-US.js?v=20261218-micro-p3"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5892,7 +5895,7 @@
     <script src="/js/shared/ui-core.js?v=20261218-chartui1"></script></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261218-micro-p4"></script>
-    <script src="/js/shared/trading-calendar.js?v=20261218-analytics1"></script>
+    <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
     <script src="/js/operational-review.js?v=20261215-ops2"></script>
     <script src="/js/tabs.js?v=20261218-analytics1"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
@@ -5904,7 +5907,7 @@
     <script src="/js/advanced-settings.js?v=20261214-mobile1"></script>
     <script src="/js/config-help.js?v=20261218-micro-p3"></script>
     <script src="/js/main.js?v=20261218-micro-p4"></script>
-    <script src="/js/us-equity-perp.js?v=20261218-chartui2"></script>
+    <script src="/js/us-equity-perp.js?v=20261219-eq3eng1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5914,7 +5917,7 @@
     <script src="/js/multi-quant.js?v=20261213-modules"></script>
     <script src="/js/midterm-4h-panel.js?v=20261218-micro-p3"></script>
     <script src="/js/quant-lab-backtest.js?v=20261218-micro-p3"></script>
-    <script src="/js/us-equity-backtest.js?v=20261218-analytics1"></script>
+    <script src="/js/us-equity-backtest.js?v=20261219-eq3eng1"></script>
     <script src="/js/analytics-panel.js?v=20261218-analytics2"></script>
     <script src="/js/scanner-lab.js?v=20261217-fix1"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>

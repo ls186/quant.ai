@@ -195,10 +195,14 @@ export function isUsEquityOrbEntryWindow(info: TokenizedStockSessionInfo): boole
 }
 
 /**
- * 判断是否处于需要对齐 15m K 线闭合时刻触发的常规盘 ORB 活跃窗口（美东 09:45–12:00 ET）。
+ * 判断是否处于需要对齐 15m K 线闭合时刻触发的常规盘 ORB 活跃窗口（美东 09:45–12:00 ET）
+ * 或美东尾盘三引擎（IBS+RSI2 / 横截面动量再平衡）精准调度窗口（美东 15:15–16:00 ET）。
  */
 export function isUsEquityOrbAlignedScheduleWindow(info: TokenizedStockSessionInfo): boolean {
-	return info.session === "regular" && info.minutesOfDay >= 9 * 60 + 45 && info.minutesOfDay < 12 * 60;
+	if (info.session !== "regular") return false;
+	const orbWindow = info.minutesOfDay >= 9 * 60 + 45 && info.minutesOfDay < 12 * 60;
+	const closingWindow = info.minutesOfDay >= 15 * 60 + 15 && info.minutesOfDay < 16 * 60;
+	return orbWindow || closingWindow;
 }
 
 /**

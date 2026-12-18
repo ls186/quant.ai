@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import {
+	DEFAULT_US_EQUITY_ENABLED_STRATEGIES,
+	US_EQUITY_THREE_ENGINE_STRATEGIES,
+	parseEnabledQuantStrategies,
+	normalizeTokenizedStockContractConfigPayload,
+} from "../../src/services/tokenizedStockContractConfig";
+import {
+	buildRthDailyBarsFromCandles,
+	computeCausalBtcResidualZScore,
+	computeCrossSectionalMomentumPlan,
+	evaluateCryptoProxyZScoreExit,
+	evaluateCryptoProxyZScoreSignal,
+	evaluateIbsRsi2DailySignal,
+	evaluateIbsRsi2Exit,
+	type ExternalUsEquitySma200Map,
+	type RthDailyBar,
+} from "../../src/services/usEquityThreeEngines";
+import type { TokenizedStockSessionInfo } from "../../src/services/tokenizedStockContractSession";
+import type { NormalizedEquityCandle } from "../../src/services/usEquityQuantEngine";
+
+function makeClosingSession(): TokenizedStockSessionInfo {
+	return {
+		session: "regular",
+		timeZone: "America/New_York",
+		dayOfWeek: 3, // Wed
+		minutesOfDay: 15 * 60 + 45, // 15:45 ET
+		label: "盘中",
+	};
+}
+
+function makeRthDailySeries(closes: number[], lastOverride?: Partial<RthDailyBar>): RthDailyBar[] {
+	const baseMs = Date.parse("2026-10-01T20:00:00Z");
+	return closes.map((c, idx) => {
+		const ts = baseMs + idx * 86_400_000;
+		const dayKey = new Date(ts).toISOString().slice(0, 10);
+		const bar: RthDailyBar = {
+			dayKey,
+			open: c * 1.002,
+			high: c * 1.015,
+			low: c * 0.985,
+			close: c,
+			volume: 1000,
+			lastTs: ts,
+			barsCount: 20,
+		};
+		if (idx === closes.length - 1 && lastOverride) Object.assign(bar, lastOverride);
+		return bar;
+	});
+}
+
+function run() {
+	// 1. RTH 日线合成必须剔除周末 K 线
+	{
+		const satMs = Date.parse("2026-12-12T15:00:00Z"); // Saturday 10:00 ET
+		const monMs = Date.parse("2026-12-14T15:00:00Z"); // Monday 10:00 ET
+		const candles: NormalizedEquityCandle[] = [
+			{ t: satMs, o: 100, h: 105, l: 95, c: 102, v: 50 },
+			{ t: satMs + 3600_000, o: 102, h: 106, l: 96, c: 103, v: 50 },
+			{ t: satMs + 7200_000, o: 103, h: 107, l: 97, c: 104, v: 50 },
+			{ t: monMs, o: 100, h: 102, l: 99, c: 101, v: 100 },
+			{ t: monMs + 3600_000, o: 101, h: 104, l: 100, c: 103, v: 100 },
+			{ t: monMs + 7200_000, o: 103, h: 105, l: 102, c: 104, v: 100 },
+		];
+		const daily = buildRthDailyBarsFromCandles(candles, 3);
+		assert.equal(daily.length, 1);
+		assert.equal(daily[0].dayKey, "2026-12-14");
+		assert.equal(daily[0].high, 105);
+		assert.equal(daily[0].low, 99);
+	}
+
+	// 2. IBS + RSI(2) 蓝筹恐慌均值回归：高于 SMA200 且超卖放行；低于 SMA200 拦截；非蓝筹跳过
+	{
+		const closes = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 110, 106];
+		const bars = makeRthDailySeries(closes, { open: 110, high: 111, low: 105.5, close: 106 }); // IBS = 0.5/5.5 = 0.09
+		const lastDay = bars[bars.length - 1].dayKey;
+		const smaAbove: ExternalUsEquitySma200Map = { NVDA: { [lastDay]: { close: 106, sma200: 95 } } };
+		const smaBelow: ExternalUsEquitySma200Map = { NVDA: { [lastDay]: { close: 106, sma200: 120 } } };
+
+		const ok = evaluateIbsRsi2DailySignal({
+			symbol: "NVDAUSDT",
+			rthDailyBars: bars,
+			session: makeClosingSession(),
+			externalSma200Map: smaAbove,
+		});
+		assert.ok(ok.signal, `Expected IBS signal, got: ${ok.reason}`);
+		assert.equal(ok.signal!.strategy, "ibs_rsi2_daily");
+		assert.equal(ok.signal!.side, "long");
+		assert.ok(ok.signal!.stopLoss < ok.signal!.entry);
+
+		const blockedBear = evaluateIbsRsi2DailySignal({
+			symbol: "NVDAUSDT",
+			rthDailyBars: bars,
+			session: makeClosingSession(),
+			externalSma200Map: smaBelow,
+		});
+		assert.equal(blockedBear.signal, null);
+
+		const skippedNonCore = evaluateIbsRsi2DailySignal({
+			symbol: "TSLAUSDT",
+			rthDailyBars: bars,
+			session: makeClosingSession(),
+			externalSma200Map: smaAbove,
+		});
+		assert.equal(skippedNonCore.signal, null);
+
+		// 退出：次日收盘站上前日高点 111 -> 立即止盈
+		const nextBars = [
+			...bars,
+			{ ...bars[bars.length - 1], dayKey: "2026-10-19", open: 107, high: 113, low: 106.5, close: 112.2 },
+		];
+		const exitRes = evaluateIbsRsi2Exit({ rthDailyBars: nextBars, entryDayKey: lastDay, holdingHours: 24 });
+		assert.equal(exitRes.shouldExit, true);
+		assert.equal(exitRes.reason, "ibs_prev_high");
+	}
+
+	// 3. 横截面动量 L3/S3：精确排序 + 同侧逆波动率权重和为 1.0
+	{
+		const syms = ["SPY", "QQQ", "NVDA", "TSLA", "MSFT", "AAPL", "GOOGL", "META", "AMZN", "AMD"];
+		const rthDailyBySymbol: Record<string, RthDailyBar[]> = {};
+		syms.forEach((s, idx) => {
+			// idx 越高涨幅越大，后三只应为多头，前三只应为空头
+			const drift = (idx - 4.5) * 0.008;
+			const arr: number[] = [];
+			let p = 100;
+			for (let d = 0; d < 25; d++) {
+				p = p * (1 + drift + ((d % 2 === 0 ? 1 : -1) * 0.003 * (1 + (idx % 3))));
+				arr.push(p);
+			}
+			rthDailyBySymbol[`${s}USDT`] = makeRthDailySeries(arr);
+		});
+		const plan = computeCrossSectionalMomentumPlan({ rthDailyBySymbol, lookbackDays: 20, topK: 3 });
+		assert.ok(plan);
+		assert.equal(plan!.longTargets.length, 3);
+		assert.equal(plan!.shortTargets.length, 3);
+		const longWeightSum = plan!.longTargets.reduce((s, t) => s + t.invVolWeight, 0);
+		const shortWeightSum = plan!.shortTargets.reduce((s, t) => s + t.invVolWeight, 0);
+		assert.ok(Math.abs(longWeightSum - 1) < 0.01);
+		assert.ok(Math.abs(shortWeightSum - 1) < 0.01);
+		assert.ok(plan!.longTargets[0].returnPct > plan!.shortTargets[0].returnPct);
+	}
+
+	// 4. 跨市场 BTC 因果 OLS 残差 Z-Score：正常联动 -> 最后一根 COIN 飙升偏离 -> 触发做空；回归后平仓
+	{
+		const t0 = Date.parse("2026-11-01T00:00:00Z");
+		const btc: NormalizedEquityCandle[] = [];
+		const coin: NormalizedEquityCandle[] = [];
+		let b = 80000;
+		for (let i = 0; i < 180; i++) {
+			const t = t0 + i * 3_600_000;
+			b = b * (1 + Math.sin(i * 0.15) * 0.004 + 0.0002);
+			const noise = Math.cos(i * 0.7) * 0.003;
+			let c = 200 * Math.pow(b / 80000, 1.5) * Math.exp(noise);
+			if (i === 179) c = c * 1.0038; // 最后一根相对 BTC 显著高估 (+2.8~3.2 sigma)
+			btc.push({ t, o: b, h: b * 1.002, l: b * 0.998, c: b, v: 100 });
+			coin.push({ t, o: c, h: c * 1.003, l: c * 0.997, c, v: 100 });
+		}
+		const stats = computeCausalBtcResidualZScore(coin, btc, 168);
+		assert.ok(stats);
+		assert.ok(stats!.beta > 1.2 && stats!.beta < 1.8, `beta=${stats!.beta}`);
+		assert.ok(stats!.zScore > 2.4 && stats!.zScore < 3.6, `z=${stats!.zScore}`);
+
+		const sigRes = evaluateCryptoProxyZScoreSignal({ symbol: "COINUSDT", stockCandles1h: coin, btcCandles1h: btc, entryZ: 2.4, stopZ: 4.0 });
+		assert.ok(sigRes.signal, `Expected zscore signal, got: ${sigRes.reason}`);
+		assert.equal(sigRes.signal!.side, "short");
+
+		// 极端 +6 sigma 脱钩应被防财报护栏拦截
+		const extremeCoin = coin.map((bar, idx) => (idx === 179 ? { ...bar, c: bar.c * 1.02 } : bar));
+		const extremeRes = evaluateCryptoProxyZScoreSignal({ symbol: "COINUSDT", stockCandles1h: extremeCoin, btcCandles1h: btc, entryZ: 2.4, stopZ: 4.0 });
+		assert.equal(extremeRes.signal, null);
+
+		const exitHit = evaluateCryptoProxyZScoreExit({
+			side: "short",
+			stats: { ...stats!, zScore: 0.15 },
+			holdingHours: 12,
+		});
+		assert.equal(exitHit.shouldExit, true);
+		assert.equal(exitHit.reason, "zscore_reverted");
+
+		const hoodBlocked = evaluateCryptoProxyZScoreSignal({ symbol: "HOODUSDT", stockCandles1h: coin, btcCandles1h: btc });
+		assert.equal(hoodBlocked.signal, null);
+	}
+
+	// 5. Three-engine strategies default OFF and are individually toggleable via config
+	{
+		const fallback = parseEnabledQuantStrategies("");
+		assert.deepEqual(fallback, [...DEFAULT_US_EQUITY_ENABLED_STRATEGIES]);
+		for (const id of US_EQUITY_THREE_ENGINE_STRATEGIES) {
+			assert.equal(fallback.includes(id), false, `${id} should default OFF`);
+		}
+		const custom = parseEnabledQuantStrategies(["xsec_momentum", "ibs_rsi2_daily"]);
+		assert.deepEqual(custom, ["xsec_momentum", "ibs_rsi2_daily"]);
+		const normalized = normalizeTokenizedStockContractConfigPayload({
+			enabled: true,
+			watchlist: "SPYUSDT,QQQUSDT,NVDAUSDT,COINUSDT,MSTRUSDT",
+			executionMode: "dry_run",
+			budgetUsdt: 300,
+			maxLeverage: 2,
+			maxSymbolMarginPct: 0.22,
+			maxTotalMarginPct: 0.8,
+			liveEnabled: false,
+			enabledStrategies: ["xsec_momentum", "ibs_rsi2_daily", "crypto_proxy_zscore"],
+			maxHoldingHours: 360,
+			maxConcurrentPositions: 8,
+			maxSectorPositions: 4,
+			restingMaxConcurrent: 6,
+		});
+		assert.deepEqual(normalized.enabledStrategies, ["xsec_momentum", "ibs_rsi2_daily", "crypto_proxy_zscore"]);
+		assert.equal(normalized.maxHoldingHours, 360);
+		assert.equal(normalized.maxConcurrentPositions, 8);
+		assert.equal(normalized.maxSectorPositions, 4);
+		assert.equal(normalized.restingMaxConcurrent, 6);
+	}
+
+	console.log("usEquityThreeEngines.test.ts: ALL PASSED");
+}
+
+run();
