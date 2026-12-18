@@ -87,25 +87,50 @@ export function buildAccountHistoryWhere(query: AccountHistoryQuery): {
 	};
 }
 
-function bucketKey(
-	timestamp: string,
-	bucket: Exclude<AccountHistoryBucket, "raw">,
-): string {
-	const parts = new Intl.DateTimeFormat("en-CA", {
+const SHANGHAI_BUCKET_FMT: Record<Exclude<AccountHistoryBucket, "raw">, Intl.DateTimeFormat> = {
+	day: new Intl.DateTimeFormat("en-CA", {
 		timeZone: "Asia/Shanghai",
 		year: "numeric",
 		month: "2-digit",
 		day: "2-digit",
-		hour: bucket === "day" ? undefined : "2-digit",
-		minute: bucket === "minute" ? "2-digit" : undefined,
+	}),
+	hour: new Intl.DateTimeFormat("en-CA", {
+		timeZone: "Asia/Shanghai",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
 		hourCycle: "h23",
-	}).formatToParts(new Date(timestamp));
-	const values = Object.fromEntries(
-		parts.map((part) => [part.type, part.value]),
-	);
-	return [values.year, values.month, values.day, values.hour, values.minute]
-		.filter(Boolean)
-		.join("-");
+	}),
+	minute: new Intl.DateTimeFormat("en-CA", {
+		timeZone: "Asia/Shanghai",
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		hourCycle: "h23",
+	}),
+};
+
+function bucketKey(
+	timestamp: string,
+	bucket: Exclude<AccountHistoryBucket, "raw">,
+): string {
+	const parts = SHANGHAI_BUCKET_FMT[bucket].formatToParts(new Date(timestamp));
+	let year = "";
+	let month = "";
+	let day = "";
+	let hour = "";
+	let minute = "";
+	for (const part of parts) {
+		if (part.type === "year") year = part.value;
+		else if (part.type === "month") month = part.value;
+		else if (part.type === "day") day = part.value;
+		else if (part.type === "hour") hour = part.value;
+		else if (part.type === "minute") minute = part.value;
+	}
+	return [year, month, day, hour, minute].filter(Boolean).join("-");
 }
 
 export function aggregateAccountHistory(

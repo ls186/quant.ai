@@ -10,7 +10,10 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 	const warm: History = {};
 	const funding: Funding = {};
 	const deadline = AbortSignal.timeout(65000);
-	for (const symbol of symbols) {
+	const concurrency = 3;
+	let nextIdx = 0;
+
+	const fetchOneSymbol = async (symbol: string) => {
 		const rows: Bar[] = [];
 		// One completed day for trailing volume, plus indicator warm-up. Public USD-M only.
 		let cursor = start - 1440 * minute;
@@ -47,72 +50,88 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 			}
 		}
 		history[symbol] = rows;
-		// Labels only. Funding observations are never sent to either replay worker.
-		try {
-			const params = new URLSearchParams({
-				symbol: symbol + "USDT",
-				startTime: String(start),
-				endTime: String(end - 1),
-				limit: "200",
-			});
-			const r = await fetch("https://fapi.binance.com/fapi/v1/fundingRate?" + params, {
-				signal: AbortSignal.timeout(5000),
-				redirect: "error",
-			});
-			if (r.ok) {
-				const payments = (await r.json()) as {
-					symbol: string;
-					fundingTime: number;
-					fundingRate: string;
-					markPrice: string;
-				}[];
-				if (
-					payments.length < 200 &&
-					payments.every(
-						(p) =>
-							p.symbol === symbol + "USDT" &&
-							Number.isFinite(+p.fundingTime) &&
-							Number.isFinite(+p.fundingRate) &&
-							+p.markPrice > 0,
+
+		// Parallelize funding label fetch & higher-timeframe closed warm-up bars for this symbol
+		const fundingTask = (async () => {
+			// Labels only. Funding observations are never sent to either replay worker.
+			try {
+				const params = new URLSearchParams({
+					symbol: symbol + "USDT",
+					startTime: String(start),
+					endTime: String(end - 1),
+					limit: "200",
+				});
+				const r = await fetch("https://fapi.binance.com/fapi/v1/fundingRate?" + params, {
+					signal: AbortSignal.timeout(5000),
+					redirect: "error",
+				});
+				if (r.ok) {
+					const payments = (await r.json()) as {
+						symbol: string;
+						fundingTime: number;
+						fundingRate: string;
+						markPrice: string;
+					}[];
+					if (
+						payments.length < 200 &&
+						payments.every(
+							(p) =>
+								p.symbol === symbol + "USDT" &&
+								Number.isFinite(+p.fundingTime) &&
+								Number.isFinite(+p.fundingRate) &&
+								+p.markPrice > 0,
+						)
 					)
-				)
-					funding[symbol] = payments.map((p) => ({
-						at: +p.fundingTime,
-						rate: +p.fundingRate,
-						mark: +p.markPrice,
-					}));
+						funding[symbol] = payments.map((p) => ({
+							at: +p.fundingTime,
+							rate: +p.fundingRate,
+							mark: +p.markPrice,
+						}));
+				}
+			} catch {
+				/* A missing source must remain visible in the report. */
 			}
-		} catch {
-			/* A missing source must remain visible in the report. */
-		}
+		})();
+
 		// Long windows are fetched as already closed higher-timeframe bars, never as future minute bars.
-		for (const [tf, minutes] of Object.entries({ "5m": 5, "15m": 15, "1h": 60, "4h": 240 })) {
-			const step = minutes * minute,
-				boundary = Math.ceil(rows[0].t / step) * step;
-			const params = new URLSearchParams({
-				symbol: symbol + "USDT",
-				interval: tf,
-				endTime: String(boundary - 1),
-				limit: "300",
-			});
-			const r = await fetch("https://fapi.binance.com/fapi/v1/klines?" + params, {
-				signal: deadline,
-				redirect: "error",
-			});
-			if (!r.ok) throw Error("market_unavailable");
-			const raw = (await r.json()) as number[][];
-			warm[symbol + ":" + tf] = raw.map((k, j) => {
-				const bar = { t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5], q: +k[7] };
-				if (
-					bar.t !== boundary - (raw.length - j) * step ||
-					!Object.values(bar).every(Number.isFinite) ||
-					bar.l <= 0
-				)
-					throw Error("history_gap");
-				return bar;
-			});
-		}
-	}
+		const warmTasks = Object.entries({ "5m": 5, "15m": 15, "1h": 60, "4h": 240 }).map(
+			async ([tf, minutes]) => {
+				const step = minutes * minute,
+					boundary = Math.ceil(rows[0].t / step) * step;
+				const params = new URLSearchParams({
+					symbol: symbol + "USDT",
+					interval: tf,
+					endTime: String(boundary - 1),
+					limit: "300",
+				});
+				const r = await fetch("https://fapi.binance.com/fapi/v1/klines?" + params, {
+					signal: deadline,
+					redirect: "error",
+				});
+				if (!r.ok) throw Error("market_unavailable");
+				const raw = (await r.json()) as number[][];
+				warm[symbol + ":" + tf] = raw.map((k, j) => {
+					const bar = { t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5], q: +k[7] };
+					if (
+						bar.t !== boundary - (raw.length - j) * step ||
+						!Object.values(bar).every(Number.isFinite) ||
+						bar.l <= 0
+					)
+						throw Error("history_gap");
+					return bar;
+				});
+			},
+		);
+		await Promise.all([fundingTask, ...warmTasks]);
+	};
+
+	await Promise.all(
+		Array.from({ length: Math.min(concurrency, symbols.length) }, async () => {
+			while (nextIdx < symbols.length) {
+				await fetchOneSymbol(symbols[nextIdx++]);
+			}
+		}),
+	);
 	return { history, warm, funding };
 }
 

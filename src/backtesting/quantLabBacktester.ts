@@ -1563,16 +1563,26 @@ export async function runQuantLabBacktest(
   let fetchedSymbols = 0;
 
   const needFunding = is4h && (config.applyRealFunding || (config.fundingFilterMode && config.fundingFilterMode !== "off"));
-  for (const sym of fetchList) {
-    const { bars, fromCache } = await loadCachedBars(sym, interval, fetchStartMs, windowEndMs, deps.loadBars);
-    barsBySymbol.set(sym, bars);
-    if (fromCache) cachedSymbols++;
-    else fetchedSymbols++;
-    if (needFunding && sym !== "BTC") {
-      const fr = await loadCachedFundingRates(sym, fetchStartMs, windowEndMs, deps.loadFunding);
-      fundingBySymbol.set(sym, fr);
-    }
-  }
+  // 3 路受控并发拉取各币种 K 线与资金费率，显著缩短冷启动耗时且避免触发交易所限频
+  const fetchConcurrency = 3;
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(fetchConcurrency, fetchList.length) }, async () => {
+      while (nextIdx < fetchList.length) {
+        const sym = fetchList[nextIdx++];
+        const [barRes, fr] = await Promise.all([
+          loadCachedBars(sym, interval, fetchStartMs, windowEndMs, deps.loadBars),
+          needFunding && sym !== "BTC"
+            ? loadCachedFundingRates(sym, fetchStartMs, windowEndMs, deps.loadFunding)
+            : Promise.resolve(null as FundingRatePoint[] | null),
+        ]);
+        barsBySymbol.set(sym, barRes.bars);
+        if (barRes.fromCache) cachedSymbols++;
+        else fetchedSymbols++;
+        if (fr) fundingBySymbol.set(sym, fr);
+      }
+    }),
+  );
 
   const result = is4h
     ? runMidTerm4hSimulation(

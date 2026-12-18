@@ -265,14 +265,16 @@ export function evaluateScalpLiveExitTrigger(input: {
 	};
 }
 
+const SHANGHAI_DAY_FMT = new Intl.DateTimeFormat("en-US", {
+	timeZone: "Asia/Shanghai",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+});
+
 export function getShanghaiDayStartIso(now: Date): string {
 	if (!Number.isFinite(now.getTime())) throw new Error("无效的当前时间");
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: "Asia/Shanghai",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-	}).formatToParts(now);
+	const parts = SHANGHAI_DAY_FMT.formatToParts(now);
 	const readPart = (type: "year" | "month" | "day") =>
 		parts.find((part) => part.type === type)?.value || "";
 	const year = readPart("year");
