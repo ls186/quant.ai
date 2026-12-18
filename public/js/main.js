@@ -1236,6 +1236,9 @@ class TradingMonitor {
                 }
             },
             onRefresh: () => void this.loadTradeChart(),
+            enableIndicators: true,
+            getIndicator: () => this.tradeChart?.indicator || '',
+            onSelectIndicator: (mode) => this.selectChartIndicator(mode),
             onSelectTrade: (tr) => {
                 if (!tr) return;
                 this.tradeChart.activeTradeId = tr.id;
@@ -1632,10 +1635,13 @@ class TradingMonitor {
         }
     }
 
-    selectChartIndicator() {
+    selectChartIndicator(nextMode) {
         if (!this.tradeChartInstance) return;
         for (const line of this._indicatorLines || []) this.tradeChartInstance.removeSeries(line);
-        const mode = document.getElementById('trade-chart-indicator').value;
+        const mode = nextMode !== undefined
+            ? String(nextMode || '')
+            : String(document.getElementById('trade-chart-indicator')?.value || this.tradeChart?.indicator || '');
+        if (this.tradeChart) this.tradeChart.indicator = mode;
         const colors = mode === 'ma' ? ['#f2c864'] : mode === 'boll' ? ['#f2c864','#83b9ed','#83b9ed'] : [];
         this._indicatorLines = colors.map(color => this.tradeChartInstance.addLineSeries({
             color, lineWidth:1, priceLineVisible:false, lastValueVisible:false, crosshairMarkerVisible:false,
@@ -6056,7 +6062,6 @@ class TradingMonitor {
         });
         void this.loadTradeSymbolCatalog();
         document.getElementById('trade-chart-latest')?.addEventListener('click', () => this.showLatestCandles());
-        document.getElementById('trade-chart-indicator')?.addEventListener('change', () => this.selectChartIndicator());
         document.getElementById('portfolio-show-reconciliation')?.addEventListener('click', event => {
             const panel = document.getElementById('portfolio-reconciliation');
             panel.hidden = !panel.hidden;

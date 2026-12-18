@@ -205,6 +205,10 @@
             getSymbol = null,
             onSelectTimeframe = null,
             onRefresh = null,
+            enableIndicators = false,
+            indicators = null,
+            getIndicator = null,
+            onSelectIndicator = null,
         } = options;
         if (!chart || !series || !container) return null;
 
@@ -214,8 +218,16 @@
         const tfList = Array.isArray(timeframes)
             ? timeframes.map((v) => String(v || '').trim()).filter(Boolean)
             : [];
+        const defaultIndicators = [
+            { value: '', label: '指标：关' },
+            { value: 'ma', label: 'MA20 均线' },
+            { value: 'boll', label: '布林带 (20,2)' },
+        ];
+        const indicatorList = Array.isArray(indicators) && indicators.length
+            ? indicators
+            : (enableIndicators || typeof onSelectIndicator === 'function' ? defaultIndicators : []);
 
-        // 创建最大化专属顶部控制条（仅最大化时显示：合约徽标 + 周期切换 + 刷新 / 开仓 / 退出最大化）
+        // 创建最大化专属顶部控制条（仅最大化时显示：合约徽标 + 周期切换 + 指标切换 + 刷新 / 开仓 / 退出最大化）
         let maxTopbarEl = host.querySelector(':scope > .tck-max-topbar');
         if (!maxTopbarEl) {
             maxTopbarEl = document.createElement('div');
@@ -230,6 +242,10 @@
                 <div class="tck-max-tf-group" role="group" aria-label="${esc(t('K线周期'))}">
                     ${tfList.map((tf) => `<button type="button" class="tck-max-tf-btn" data-tck-tf="${esc(tf)}" aria-pressed="false">${esc(tf)}</button>`).join('')}
                 </div>` : ''}
+                ${indicatorList.length ? `
+                <select class="tck-max-indicator-select" data-tck-indicator="1" aria-label="${esc(t('K线参考指标'))}">
+                    ${indicatorList.map((opt) => `<option value="${esc(opt.value)}">${esc(t(opt.label))}</option>`).join('')}
+                </select>` : ''}
             </div>
             <div class="tck-max-topbar-right">
                 ${typeof onRefresh === 'function' ? `
@@ -337,6 +353,60 @@
         let maxBackdrop = null;
         let metaSymbol = '';
         let metaTimeframe = '';
+        let builtInIndicatorMode = '';
+        let builtInIndicatorSeries = [];
+
+        function rebuildBuiltInIndicator() {
+            if (typeof onSelectIndicator === 'function' || !builtInIndicatorSeries.length) return;
+            const list = candles || [];
+            const data = builtInIndicatorSeries.map(() => []);
+            for (let end = 19; end < list.length; end++) {
+                let mean = 0;
+                let sq = 0;
+                for (let i = end - 19; i <= end; i++) {
+                    const close = Number(list[i]?.close);
+                    if (!Number.isFinite(close)) continue;
+                    const d = close - mean;
+                    mean += d / (i - end + 20);
+                    if (builtInIndicatorSeries.length === 3) sq += d * (close - mean);
+                }
+                const ts = Number(list[end].time);
+                if (builtInIndicatorSeries.length === 1) {
+                    data[0].push({ time: ts, value: mean });
+                } else {
+                    const spread = 2 * Math.sqrt(Math.max(0, sq / 20));
+                    data[0].push({ time: ts, value: mean });
+                    data[1].push({ time: ts, value: mean + spread });
+                    data[2].push({ time: ts, value: mean - spread });
+                }
+            }
+            builtInIndicatorSeries.forEach((line, i) => {
+                try { line.setData(data[i]); } catch {}
+            });
+        }
+
+        function applyBuiltInIndicator(mode) {
+            builtInIndicatorMode = String(mode || '');
+            for (const line of builtInIndicatorSeries) {
+                try { chart.removeSeries(line); } catch {}
+            }
+            builtInIndicatorSeries = [];
+            if (typeof onSelectIndicator === 'function') return;
+            const colors = builtInIndicatorMode === 'ma'
+                ? ['#f2c864']
+                : builtInIndicatorMode === 'boll'
+                    ? ['#f2c864', '#83b9ed', '#83b9ed']
+                    : [];
+            builtInIndicatorSeries = colors.map((color) => chart.addLineSeries({
+                color,
+                lineWidth: 1,
+                priceLineVisible: false,
+                lastValueVisible: false,
+                crosshairMarkerVisible: false,
+                priceFormat: { type: 'custom', minMove: 0.0000000001, formatter: (p) => formatPrice(p) },
+            }));
+            rebuildBuiltInIndicator();
+        }
 
         function syncMaxTopbar() {
             if (!maxTopbarEl) return;
@@ -352,7 +422,23 @@
                 const active = Boolean(curTf) && btn.dataset.tckTf === curTf;
                 btn.classList.toggle('is-active', active);
                 btn.setAttribute('aria-pressed', String(active));
+                if (active && maximized && typeof btn.scrollIntoView === 'function') {
+                    try { btn.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } catch {}
+                }
             });
+            const indSel = maxTopbarEl.querySelector('[data-tck-indicator="1"]');
+            if (indSel) {
+                const curInd = String(
+                    typeof getIndicator === 'function' ? getIndicator() : builtInIndicatorMode,
+                );
+                indSel.setAttribute('aria-label', t('K线参考指标'));
+                Array.from(indSel.options).forEach((opt, idx) => {
+                    const spec = indicatorList[idx];
+                    if (spec) opt.textContent = t(spec.label);
+                });
+                indSel.value = curInd;
+                indSel.classList.toggle('is-active', Boolean(curInd));
+            }
             const tfGroup = maxTopbarEl.querySelector('.tck-max-tf-group');
             if (tfGroup) tfGroup.setAttribute('aria-label', t('K线周期'));
             const refreshBtn = maxTopbarEl.querySelector('[data-tck-refresh="1"]');
@@ -480,6 +566,19 @@
             }
         };
         maxTopbarEl.addEventListener('click', onMaxTopbarClick);
+        const onMaxTopbarChange = (ev) => {
+            const indSel = ev.target.closest('[data-tck-indicator="1"]');
+            if (!indSel) return;
+            ev.stopPropagation();
+            const mode = String(indSel.value || '');
+            if (typeof onSelectIndicator === 'function') {
+                onSelectIndicator(mode);
+            } else {
+                applyBuiltInIndicator(mode);
+            }
+            syncMaxTopbar();
+        };
+        maxTopbarEl.addEventListener('change', onMaxTopbarChange);
 
         const onLocaleChange = () => {
             syncMaximizeButton();
@@ -1737,6 +1836,7 @@
             setCandles(next) {
                 candles = Array.isArray(next) ? next : [];
                 hoverCandle = null;
+                rebuildBuiltInIndicator();
                 scheduleRender();
             },
             setPosition(next) {
@@ -1810,6 +1910,11 @@
                 finishLineDrag(true);
                 setMaximized(false);
                 maxTopbarEl?.removeEventListener('click', onMaxTopbarClick);
+                maxTopbarEl?.removeEventListener('change', onMaxTopbarChange);
+                for (const line of builtInIndicatorSeries) {
+                    try { chart.removeSeries(line); } catch {}
+                }
+                builtInIndicatorSeries = [];
                 document.removeEventListener('quant:locale', onLocaleChange);
                 window.removeEventListener('keydown', onEscKeydown);
                 window.removeEventListener('pointermove', onLineDragMove);

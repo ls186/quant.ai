@@ -716,6 +716,7 @@
 						void loadMarketPanels();
 					},
 					onRefresh: () => void loadMarketPanels(),
+					enableIndicators: true,
 				}) || null;
 			state.extremaOverlay =
 				window.QuantUI?.KlineExtremaOverlay?.attach({
