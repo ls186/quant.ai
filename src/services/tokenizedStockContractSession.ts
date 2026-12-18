@@ -25,33 +25,78 @@ export interface TokenizedStockSessionRiskProfile {
 	llmIntervalMinutes: number;
 }
 
+const NY_PARTS_FMT = new Intl.DateTimeFormat("en-US", {
+	timeZone: "America/New_York",
+	year: "numeric",
+	month: "2-digit",
+	day: "2-digit",
+	weekday: "short",
+	hour: "2-digit",
+	minute: "2-digit",
+	hourCycle: "h23",
+});
+
+const NY_DAY_MAP: Record<string, number> = {
+	Sun: 0,
+	Mon: 1,
+	Tue: 2,
+	Wed: 3,
+	Thu: 4,
+	Fri: 5,
+	Sat: 6,
+};
+
+// America/New_York UTC offset is always a whole number of hours (-5h EST / -4h EDT),
+// so dayKey, dayOfWeek, and hour are invariant within any UTC hour bucket.
+interface NyHourBucket {
+	dayKey: string;
+	dayOfWeek: number;
+	hour: number;
+}
+const nyHourCache = new Map<number, NyHourBucket>();
+const NY_HOUR_CACHE_MAX = 24_000;
+
+function getNyHourBucket(ms: number): NyHourBucket {
+	const hourKey = Math.floor(ms / 3_600_000);
+	const cached = nyHourCache.get(hourKey);
+	if (cached) return cached;
+	const parts = NY_PARTS_FMT.formatToParts(new Date(hourKey * 3_600_000));
+	let year = "";
+	let month = "";
+	let day = "";
+	let weekday = "";
+	let hourStr = "0";
+	for (const p of parts) {
+		if (p.type === "year") year = p.value;
+		else if (p.type === "month") month = p.value;
+		else if (p.type === "day") day = p.value;
+		else if (p.type === "weekday") weekday = p.value;
+		else if (p.type === "hour") hourStr = p.value;
+	}
+	const entry: NyHourBucket = {
+		dayKey: `${year}-${month}-${day}`,
+		dayOfWeek: NY_DAY_MAP[weekday] ?? 0,
+		hour: Number.parseInt(hourStr, 10) || 0,
+	};
+	if (nyHourCache.size >= NY_HOUR_CACHE_MAX) {
+		nyHourCache.clear();
+	}
+	nyHourCache.set(hourKey, entry);
+	return entry;
+}
+
 function getNewYorkParts(date: Date): {
 	dayOfWeek: number;
 	hour: number;
 	minute: number;
 } {
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: "America/New_York",
-		weekday: "short",
-		hour: "2-digit",
-		minute: "2-digit",
-		hourCycle: "h23",
-	}).formatToParts(date);
-	const get = (type: string) =>
-		parts.find((part) => part.type === type)?.value || "";
-	const dayMap: Record<string, number> = {
-		Sun: 0,
-		Mon: 1,
-		Tue: 2,
-		Wed: 3,
-		Thu: 4,
-		Fri: 5,
-		Sat: 6,
-	};
+	const ms = date.getTime();
+	const bucket = getNyHourBucket(ms);
+	const remMs = ((ms % 3_600_000) + 3_600_000) % 3_600_000;
 	return {
-		dayOfWeek: dayMap[get("weekday")] ?? 0,
-		hour: Number.parseInt(get("hour") || "0", 10),
-		minute: Number.parseInt(get("minute") || "0", 10),
+		dayOfWeek: bucket.dayOfWeek,
+		hour: bucket.hour,
+		minute: Math.floor(remMs / 60_000),
 	};
 }
 
@@ -170,14 +215,7 @@ export function isUsEquityOpenCloseNoiseWindow(info: TokenizedStockSessionInfo):
  * 获取美东自然日键（YYYY-MM-DD），用于日内 ORB 区间归集与单日限频。
  */
 export function getUsEquityEasternDayKey(date: Date = new Date()): string {
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: "America/New_York",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-	}).formatToParts(date);
-	const get = (type: string) => parts.find((p) => p.type === type)?.value || "";
-	return `${get("year")}-${get("month")}-${get("day")}`;
+	return getNyHourBucket(date.getTime()).dayKey;
 }
 
 /**

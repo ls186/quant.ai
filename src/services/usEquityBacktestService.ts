@@ -705,15 +705,37 @@ export async function runUsEquityBacktest(
 	let fetchedSymbols = 0;
 	const seriesStates: SymbolSeriesState[] = [];
 
-	for (const sym of params.symbols) {
-		const norm = normalizeTokenizedStockContract(sym);
-		const sector = getUsEquitySector(sym);
-		const [res1h, res15m] = await Promise.all([
-			fetchPaginatedCandles(client, norm.contract, "1h", target1h, useDiskCache),
-			has15mStrategy
-				? fetchPaginatedCandles(client, norm.contract, "15m", target15m, useDiskCache)
-				: Promise.resolve({ bars: [] as NormalizedEquityCandle[], fromCache: true }),
-		]);
+	// 3 路受控并发拉取各标的历史 K 线（显著缩短 14 股首次拉取耗时且避免触发交易所限频）
+	const fetchedBySymbol: Array<{
+		sym: string;
+		norm: ReturnType<typeof normalizeTokenizedStockContract>;
+		sector: ReturnType<typeof getUsEquitySector>;
+		res1h: { bars: NormalizedEquityCandle[]; fromCache: boolean };
+		res15m: { bars: NormalizedEquityCandle[]; fromCache: boolean };
+	}> = new Array(params.symbols.length);
+	const fetchConcurrency = 3;
+	let nextFetchIdx = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(fetchConcurrency, params.symbols.length) }, async () => {
+			while (nextFetchIdx < params.symbols.length) {
+				const idx = nextFetchIdx++;
+				const sym = params.symbols[idx];
+				const norm = normalizeTokenizedStockContract(sym);
+				const sector = getUsEquitySector(sym);
+				const [res1h, res15m] = await Promise.all([
+					fetchPaginatedCandles(client, norm.contract, "1h", target1h, useDiskCache),
+					has15mStrategy
+						? fetchPaginatedCandles(client, norm.contract, "15m", target15m, useDiskCache)
+						: Promise.resolve({ bars: [] as NormalizedEquityCandle[], fromCache: true }),
+				]);
+				fetchedBySymbol[idx] = { sym, norm, sector, res1h, res15m };
+			}
+		}),
+	);
+
+	for (const item of fetchedBySymbol) {
+		if (!item) continue;
+		const { sym, norm, sector, res1h, res15m } = item;
 		if (res1h.fromCache && (!has15mStrategy || res15m.fromCache)) cachedSymbols += 1;
 		else fetchedSymbols += 1;
 
