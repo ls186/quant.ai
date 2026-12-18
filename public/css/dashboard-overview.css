@@ -350,6 +350,32 @@
   background: var(--neon-cyan);
 }
 
+#tab-dashboard .asset-chart-key-wallet {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: opacity 0.16s ease, color 0.16s ease;
+}
+
+#tab-dashboard .asset-chart-key-wallet:hover {
+  opacity: 0.92;
+}
+
+#tab-dashboard .asset-chart-key-wallet:focus-visible {
+  outline: 1px solid var(--neon-cyan);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+#tab-dashboard .asset-chart-key-wallet.is-inactive {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
 #tab-dashboard .asset-chart-key-wallet::before {
   background: var(--neon-yellow);
 }

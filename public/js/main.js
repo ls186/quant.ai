@@ -29,6 +29,8 @@ class TradingMonitor {
         this.equityChartTooltip = null;
         this.equityHistory = [];
         this.equityRange = '24h';
+        this.showWalletBalanceCurve = false;
+        this._walletSeriesPoints = [];
         this.password = null; 
         this.isLoggedIn = false;
         // 中文注释：前端登录失败计数，用于UI提示（后端将真正封禁IP）
@@ -925,8 +927,15 @@ class TradingMonitor {
                 color: getComputedStyle(this.equityChartContainer).getPropertyValue('--neon-yellow').trim() || '#ffce56',
                 lineWidth: 2,
                 priceLineVisible: false,
-                lastValueVisible: true
+                visible: Boolean(this.showWalletBalanceCurve),
+                lastValueVisible: Boolean(this.showWalletBalanceCurve)
             });
+            const walletToggle = document.getElementById('wallet-chart-label');
+            if (walletToggle && !walletToggle.dataset.boundWalletToggle) {
+                walletToggle.dataset.boundWalletToggle = '1';
+                walletToggle.addEventListener('click', () => this.toggleWalletBalanceCurve());
+            }
+            this.syncWalletBalanceSeries();
             this.equityChart.subscribeCrosshairMove((param) => this.handleEquityChartHover(param));
             if (window.ResizeObserver) {
                 this.equityChartResizeObserver = new window.ResizeObserver(() => this.resizeEquityChart());
@@ -960,6 +969,32 @@ class TradingMonitor {
             (this.equityChartContainer && !this.equityChartContainer.clientWidth)) return;
         this.equityChart.timeScale().fitContent();
         this._equityFitPending = false;
+    }
+
+    syncWalletBalanceSeries() {
+        const show = Boolean(this.showWalletBalanceCurve);
+        const walletLegend = document.getElementById('wallet-chart-label');
+        if (walletLegend) {
+            walletLegend.classList.toggle('is-inactive', !show);
+            walletLegend.setAttribute('aria-pressed', show ? 'true' : 'false');
+        }
+        if (!this.walletBalanceSeries) return;
+        const points = show ? (this._walletSeriesPoints || []) : [];
+        this.walletBalanceSeries.applyOptions({
+            visible: show,
+            lastValueVisible: show,
+            pointMarkersVisible: show && points.filter(row => row.value !== undefined).length === 1
+        });
+        this.walletBalanceSeries.setData(points);
+    }
+
+    toggleWalletBalanceCurve() {
+        this.showWalletBalanceCurve = !this.showWalletBalanceCurve;
+        this.syncWalletBalanceSeries();
+        if (this.equityChartTooltip) this.equityChartTooltip.style.display = 'none';
+        if (this.equityChart && this.equityHistory.length) {
+            this.equityChart.timeScale().fitContent();
+        }
     }
 
     async updateChart() {
@@ -997,8 +1032,8 @@ class TradingMonitor {
             this.equityAreaSeries.setData(points);
             const wallet = this.equityHistory.map(({ time, walletBalanceUsdt }) =>
                 walletBalanceUsdt === null ? { time } : { time, value: walletBalanceUsdt });
-            this.walletBalanceSeries?.setData(hasWallet ? wallet : []);
-            this.walletBalanceSeries?.applyOptions({ pointMarkersVisible: wallet.filter(row => row.value !== undefined).length === 1 });
+            this._walletSeriesPoints = hasWallet ? wallet : [];
+            this.syncWalletBalanceSeries();
             if (this._equityRenderedRange !== range || !points.length) this._equityFitPending = points.length > 0;
             this._equityRenderedRange = points.length ? range : undefined;
             this.fitEquityChartWhenVisible();
@@ -1042,7 +1077,7 @@ class TradingMonitor {
         const returnColor = row.returnPercent >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
         const currency = this.equityChartCurrency === 'USD' ? 'USD' : 'USDT';
         const returnRow = currency === 'USD' ? '' : `<div class="equity-chart-tooltip-row"><span>收益率</span><strong style="color:${returnColor}">${row.returnPercent >= 0 ? '+' : ''}${row.returnPercent.toFixed(2)}%</strong></div>`;
-        const walletRow = row.walletBalanceUsdt === null ? '' : `<div class="equity-chart-tooltip-row"><span>USDT 钱包余额</span><strong>${row.walletBalanceUsdt.toFixed(2)} USDT</strong></div>`;
+        const walletRow = this.showWalletBalanceCurve && row.walletBalanceUsdt !== null ? `<div class="equity-chart-tooltip-row"><span>USDT 钱包余额</span><strong>${row.walletBalanceUsdt.toFixed(2)} USDT</strong></div>` : '';
         this.equityChartTooltip.innerHTML = `
             <div class="equity-chart-tooltip-title">${this.formatTradeChartCrosshairTime(row.time)}</div>
             <div class="equity-chart-tooltip-row"><span>${currency === 'USD' ? '折算权益' : '账户权益'}</span><strong>${row.totalValue.toFixed(2)} ${currency}</strong></div>

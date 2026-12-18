@@ -689,6 +689,7 @@ window.QuantEnglish = Object.freeze({
     '资产曲线图例': 'Equity chart legend',
     '资产曲线时间范围': 'Equity chart time range',
     '钱包余额（USDT）': 'Wallet balance (USDT)',
+    '点击显示/隐藏钱包余额曲线': 'Click to show/hide wallet balance curve',
     '账户权益（USDT）': 'Account equity (USDT)',
     '折算权益（USD）': 'Equity (USD equivalent)',
     '资金分布与策略表现': 'Allocation and strategy performance',
