@@ -13,6 +13,7 @@ import {
 	evaluateCryptoProxyZScoreSignal,
 	evaluateIbsRsi2DailySignal,
 	evaluateIbsRsi2Exit,
+	resolveThreeEngineTargetNotional,
 	type ExternalUsEquitySma200Map,
 	type RthDailyBar,
 } from "../../src/services/usEquityThreeEngines";
@@ -179,6 +180,28 @@ function run() {
 
 		const hoodBlocked = evaluateCryptoProxyZScoreSignal({ symbol: "HOODUSDT", stockCandles1h: coin, btcCandles1h: btc });
 		assert.equal(hoodBlocked.signal, null);
+		const mstrBlocked = evaluateCryptoProxyZScoreSignal({ symbol: "MSTRUSDT", stockCandles1h: coin, btcCandles1h: btc });
+		assert.equal(mstrBlocked.signal, null, "MSTR should be excluded from crypto_proxy_zscore");
+
+		const xsecNotional = resolveThreeEngineTargetNotional({
+			strategy: "xsec_momentum",
+			baseCapital: 300,
+			riskPercent: 1.0,
+			stopPct: 0.12,
+			sizeMultiplier: 1.0,
+			maxSymbolNotional: 180,
+			sideCount: 3,
+		});
+		const crossNotional = resolveThreeEngineTargetNotional({
+			strategy: "crypto_proxy_zscore",
+			baseCapital: 300,
+			riskPercent: 1.0,
+			stopPct: 0.025,
+			sizeMultiplier: 1.0,
+			maxSymbolNotional: 180,
+		});
+		assert.ok(xsecNotional >= 55 && xsecNotional <= 70, `xsecNotional=${xsecNotional}`);
+		assert.ok(crossNotional <= 75.01, `crossNotional=${crossNotional}`);
 	}
 
 	// 5. Three-engine strategies default OFF and are individually toggleable via config

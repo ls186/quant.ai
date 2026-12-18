@@ -24,8 +24,49 @@ export const US_EQUITY_IBS_CORE_BASES = new Set([
 	"AMZN",
 ]);
 
-/** 经 2026 实盘永续验证通过的纯 BTC 代理美股（剔除 HOOD） */
-export const US_EQUITY_CRYPTO_PROXY_BASES = new Set(["COIN", "MSTR"]);
+/** 经 2026 实盘永续验证通过的纯 BTC 代理美股（剔除高噪音 HOOD 与结构性溢价压缩 MSTR，仅保留 COIN） */
+export const US_EQUITY_CRYPTO_PROXY_BASES = new Set(["COIN"]);
+
+/** 跨市场 1H 残差引擎止损后最短冷却时长（分钟），避免单边脱锚连续接刀 */
+export const US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES = 360;
+
+/**
+ * 三引擎统一定仓计算（回测与实盘 100% 同源）：
+ * - xsec_momentum：按多空对称目标总敞口（1%风险档对应总敞口 1.2x，即单侧 0.6x）按逆波动率权重分配，
+ *   避免日线 3.5 ATR 宽止损把 6 只对称腿压成极小蚂蚁仓；
+ * - ibs_rsi2_daily：蓝筹高胜率低回撤波段，在单笔硬止损风险可控前提下给予 35% 名义目标配比；
+ * - crypto_proxy_zscore：1H 窄止损高频引擎施加 0.55x 风险降权并封顶 25% 名义敞口，防止单腿绑架组合波动。
+ */
+export function resolveThreeEngineTargetNotional(input: {
+	strategy: "xsec_momentum" | "ibs_rsi2_daily" | "crypto_proxy_zscore";
+	baseCapital: number;
+	riskPercent: number;
+	stopPct: number;
+	sizeMultiplier: number;
+	maxSymbolNotional: number;
+	sideCount?: number;
+}): number {
+	const riskScale = Math.max(0.4, Math.min(2.0, input.riskPercent / 1.0));
+	const stopPct = Math.max(0.002, input.stopPct);
+	if (input.strategy === "xsec_momentum") {
+		const sideCount = Math.max(1, Math.min(4, input.sideCount ?? 3));
+		const singleSideNotional = input.baseCapital * 0.6 * riskScale;
+		const perLegTarget = (singleSideNotional / sideCount) * Math.max(0.6, Math.min(1.5, input.sizeMultiplier));
+		// 硬风险兜底：单笔最坏日线硬止损不超过 3.5% 账户净值
+		const maxRiskNotional = (input.baseCapital * (input.riskPercent / 100) * 3.5) / stopPct;
+		return Math.min(perLegTarget, maxRiskNotional, input.maxSymbolNotional);
+	}
+	if (input.strategy === "ibs_rsi2_daily") {
+		const targetNotional = input.baseCapital * 0.35 * riskScale * Math.max(0.5, Math.min(1.5, input.sizeMultiplier));
+		const maxRiskNotional = (input.baseCapital * (input.riskPercent / 100) * 1.8) / stopPct;
+		return Math.min(targetNotional, maxRiskNotional, input.maxSymbolNotional);
+	}
+	// crypto_proxy_zscore: 1H 窄止损降权 0.55x 并封顶 25% 账户名义
+	const reducedRiskUsd = input.baseCapital * (input.riskPercent / 100) * 0.55 * Math.max(0.5, Math.min(1.2, input.sizeMultiplier));
+	const riskNotional = reducedRiskUsd / stopPct;
+	const capNotional = input.baseCapital * 0.25 * riskScale;
+	return Math.min(riskNotional, capNotional, input.maxSymbolNotional);
+}
 
 /** 方案 B 三引擎标准 14 股观察池 */
 export const US_EQUITY_THREE_ENGINE_WATCHLIST = [
@@ -708,7 +749,7 @@ export function evaluateCryptoProxyZScoreSignal(input: {
 	const base = ref.baseSymbol;
 	const sector = getUsEquitySector(ref.symbol);
 	if (!US_EQUITY_CRYPTO_PROXY_BASES.has(base)) {
-		return { signal: null, stats: null, reason: `${base} 不在 BTC 代理回归白名单（仅 COIN/MSTR）` };
+		return { signal: null, stats: null, reason: `${base} 不在 BTC 代理回归白名单（仅 COIN）` };
 	}
 	const winHours = input.winHours ?? 168;
 	const entryZ = input.entryZ ?? 2.4;

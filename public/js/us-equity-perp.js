@@ -169,7 +169,7 @@
 		const map = {
 			xsec_momentum: "横截面动量 (L3/S3)",
 			ibs_rsi2_daily: "蓝筹恐慌回归 (IBS+RSI2)",
-			crypto_proxy_zscore: "BTC 跨市场残差 (COIN/MSTR)",
+			crypto_proxy_zscore: "BTC 跨市场残差 (COIN)",
 			trend_pullback: "趋势回踩 (15m)",
 			volatility_breakout: "波动突破 (15m)",
 			orb_30m_regular: "开盘突破 (ORB 30m)",
@@ -568,7 +568,7 @@
 		if (stratPresetBox) {
 			stratPresetBox.innerHTML =
 				`<span class="equity-preset-label">${esc(t("策略方案快填："))}</span>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN/MSTR残差回归 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（14股 · 动量+IBS+跨市场）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN残差回归（0.55x降权+6h冷却） · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（14股 · 动量+IBS+跨市场）"))}</button>` +
 				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（14股 · 动量+IBS）"))}</button>` +
 				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b1" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 均衡闸门 + 45m TTL + 1%单笔风险"))}">${esc(t("B1 均衡回测GTX（45m）"))}</button>` +
 				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b2" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 严格闸门 + 60m TTL + 1%单笔风险"))}">${esc(t("B2 严选高胜率GTX（60m）"))}</button>`;
@@ -1527,7 +1527,7 @@
 		const map = {
 			xsec_momentum: "横截面动量 (L3/S3)",
 			ibs_rsi2_daily: "蓝筹恐慌回归 (IBS+RSI2)",
-			crypto_proxy_zscore: "BTC 跨市场残差 (COIN/MSTR)",
+			crypto_proxy_zscore: "BTC 跨市场残差 (COIN)",
 			orb_30m_regular: "ORB 30m 开盘突破",
 			us_equity_perp: "美股永续策略",
 			us_equity_resting_gtx: "美股被动限价",

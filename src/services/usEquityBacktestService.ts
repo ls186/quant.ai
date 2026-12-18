@@ -40,6 +40,7 @@ import {
 import {
 	type ExternalUsEquitySma200Map,
 	type RthDailyBar,
+	US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES,
 	US_EQUITY_CRYPTO_PROXY_BASES,
 	US_EQUITY_IBS_CORE_BASES,
 	buildCrossSectionalQuantSignal,
@@ -51,6 +52,7 @@ import {
 	evaluateIbsRsi2DailySignal,
 	evaluateIbsRsi2Exit,
 	loadExternalUsEquitySma200Map,
+	resolveThreeEngineTargetNotional,
 } from "./usEquityThreeEngines";
 
 export type UsEquityBacktestExecutionStyle = "market" | "gtx";
@@ -853,26 +855,45 @@ export async function runUsEquityBacktest(
 		stopLoss: number,
 		sizeMultiplier: number,
 		isPendingFill = false,
+		strategy?: UsEquityQuantStrategyId,
+		xsecSideCount = 3,
 	): { marginUsdt: number; notionalUsdt: number; quantity: number; riskUsd: number } | null => {
 		if (openPositions.size >= params.maxConcurrentPositions) return null;
-		const existingSector = isPendingFill ? sectorCount(sectorId) - 1 : sectorCount(sectorId);
-		if (existingSector >= params.maxSectorPositions) return null;
+		// 横截面 L3/S3 本身为市场中性多空配对，豁免单板块上限截断（避免 7 只科技股被砍成不平衡单边）
+		if (strategy !== "xsec_momentum") {
+			const existingSector = isPendingFill ? sectorCount(sectorId) - 1 : sectorCount(sectorId);
+			if (existingSector >= params.maxSectorPositions) return null;
+		}
 
 		const stopPct = Math.abs(entryPrice - stopLoss) / entryPrice;
 		if (!(stopPct > 0.002)) return null;
 		const baseCapital = Math.max(50, equity);
 		const effSymMarginPct = hasThreeEngineStrategy
-			? Math.max(settings.maxSymbolMarginPct, 0.25)
+			? Math.max(settings.maxSymbolMarginPct, 0.3)
 			: settings.maxSymbolMarginPct;
 		const effTotalMarginPct = hasThreeEngineStrategy
-			? Math.max(settings.maxTotalMarginPct, 0.85)
+			? Math.max(settings.maxTotalMarginPct, 0.9)
 			: settings.maxTotalMarginPct;
 		const targetRiskUsd = baseCapital * (params.riskPercent / 100) * sizeMultiplier;
 		const maxSymbolNotional =
-			baseCapital * effSymMarginPct * sizeMultiplier * params.maxLeverage;
+			baseCapital * effSymMarginPct * (strategy === "xsec_momentum" ? 1 : sizeMultiplier) * params.maxLeverage;
 		const remainingMargin = Math.max(0, baseCapital * effTotalMarginPct - totalUsedMargin());
 		const maxByRemainingNotional = remainingMargin * params.maxLeverage;
-		const notionalUsdt = Math.min(targetRiskUsd / stopPct, maxSymbolNotional, maxByRemainingNotional);
+		const strategyDesiredNotional =
+			strategy === "xsec_momentum" ||
+			strategy === "ibs_rsi2_daily" ||
+			strategy === "crypto_proxy_zscore"
+				? resolveThreeEngineTargetNotional({
+						strategy,
+						baseCapital,
+						riskPercent: params.riskPercent,
+						stopPct,
+						sizeMultiplier,
+						maxSymbolNotional,
+						sideCount: xsecSideCount,
+					})
+				: Math.min(targetRiskUsd / stopPct, maxSymbolNotional);
+		const notionalUsdt = Math.min(strategyDesiredNotional, maxByRemainingNotional);
 		if (notionalUsdt < 5) return null;
 		const quantity = notionalUsdt / entryPrice;
 		const marginUsdt = notionalUsdt / params.maxLeverage;
@@ -1146,10 +1167,14 @@ export async function runUsEquityBacktest(
 						exitReason,
 					});
 					openPositions.delete(st.symbol);
-					if (exitReason === "stop_loss" && params.postSlCooldownMinutes > 0) {
+					const effectiveSlCooldownMin =
+						pos.strategy === "crypto_proxy_zscore"
+							? Math.max(params.postSlCooldownMinutes, US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES)
+							: params.postSlCooldownMinutes;
+					if (exitReason === "stop_loss" && effectiveSlCooldownMin > 0) {
 						cooldownUntil.set(
 							`${pos.symbol}:${pos.side}`,
-							ts + params.postSlCooldownMinutes * 60_000,
+							ts + effectiveSlCooldownMin * 60_000,
 						);
 					}
 					recordEquityPoint(ts);
@@ -1199,6 +1224,7 @@ export async function runUsEquityBacktest(
 						pend.stopLoss,
 						pend.sizeMultiplier,
 						true,
+						pend.strategy,
 					);
 					if (alloc) {
 						gtxFilled += 1;
@@ -1239,10 +1265,14 @@ export async function runUsEquityBacktest(
 								foldIndex: foldIndexAt(ts),
 								exitReason: "stop_loss",
 							});
-							if (params.postSlCooldownMinutes > 0) {
+							const effectiveInstantSlCd =
+								pend.strategy === "crypto_proxy_zscore"
+									? Math.max(params.postSlCooldownMinutes, US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES)
+									: params.postSlCooldownMinutes;
+							if (effectiveInstantSlCd > 0) {
 								cooldownUntil.set(
 									`${pend.symbol}:${pend.side}`,
-									ts + params.postSlCooldownMinutes * 60_000,
+									ts + effectiveInstantSlCd * 60_000,
 								);
 							}
 							recordEquityPoint(ts);
@@ -1463,9 +1493,11 @@ export async function runUsEquityBacktest(
 
 		for (const { st, sig, gateScale, customSizeMult } of candidates) {
 			if (openPositions.size + pendingOrders.size >= params.maxConcurrentPositions) break;
-			if (sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
+			if (sig.strategy !== "xsec_momentum" && sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
 			const baseSessionMult =
-				sig.strategy === "crypto_proxy_zscore" ? 1 : Math.max(0.5, sessionRisk.sizeMultiplier);
+				sig.strategy === "crypto_proxy_zscore" || sig.strategy === "xsec_momentum"
+					? 1
+					: Math.max(0.5, sessionRisk.sizeMultiplier);
 			const effectiveSizeMult = baseSessionMult * gateScale * (customSizeMult ?? 1);
 
 			if (params.executionStyle === "gtx" && !sig.preferMarketExecution) {
@@ -1510,6 +1542,8 @@ export async function runUsEquityBacktest(
 					sig.entry,
 					sig.stopLoss,
 					effectiveSizeMult,
+					false,
+					sig.strategy,
 				);
 				if (!alloc) continue;
 				openPositions.set(st.symbol, {
@@ -1620,7 +1654,7 @@ export async function runUsEquityBacktest(
 	const strategyLabels: Record<string, string> = {
 		xsec_momentum: "横截面动量 (L3/S3)",
 		ibs_rsi2_daily: "蓝筹恐慌回归 (IBS+RSI2)",
-		crypto_proxy_zscore: "BTC 跨市场残差 (COIN/MSTR)",
+		crypto_proxy_zscore: "BTC 跨市场残差 (COIN)",
 		orb_30m_regular: "开盘突破 (ORB 30m)",
 		trend_pullback: "趋势回踩 (15m)",
 		volatility_breakout: "波动突破 (15m)",

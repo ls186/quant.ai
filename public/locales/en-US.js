@@ -2126,6 +2126,8 @@ window.QuantEnglish = Object.freeze({
     '横截面动量 (L3/S3)': 'Cross-Sectional Momentum (L3/S3)',
     '蓝筹恐慌回归 (IBS+RSI2)': 'Blue-Chip Mean Reversion (IBS+RSI2)',
     'BTC 跨市场残差 (COIN/MSTR)': 'BTC Cross-Market Residual (COIN/MSTR)',
+    'BTC 跨市场残差 (COIN)': 'BTC Cross-Market Residual (COIN)',
+    '14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN残差回归（0.55x降权+6h冷却） · 尾盘GTX · 1%风险（需点击保存配置生效）': '14-stock XSec Momentum L3/S3 + Core-8 IBS+RSI2 + BTC-anchored COIN residual (0.55x cap + 6h SL cooldown) · Close GTX · 1% risk (save to apply)',
     '策略主动退出': 'Strategy Signal Exit',
     '策略退出': 'Signal Exit',
     '美股横截面动量': 'US Equity XSec Momentum',

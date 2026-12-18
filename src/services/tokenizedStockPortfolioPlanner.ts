@@ -57,6 +57,7 @@ import {
 import {
 	type ExternalUsEquitySma200Map,
 	type RthDailyBar,
+	US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES,
 	US_EQUITY_CRYPTO_PROXY_BASES,
 	US_EQUITY_IBS_CORE_BASES,
 	buildCrossSectionalQuantSignal,
@@ -69,6 +70,7 @@ import {
 	evaluateIbsRsi2Exit,
 	isUsEquityClosingWindow,
 	loadExternalUsEquitySma200Map,
+	resolveThreeEngineTargetNotional,
 } from "./usEquityThreeEngines";
 import {
 	type UsEquityPreMarketGateDecision,
@@ -678,6 +680,33 @@ async function readOrbTradedSymbolsToday(
 	return traded;
 }
 
+async function readCrossProxyStopCooldownSet(
+	executionMode: TokenizedStockContractSettings["executionMode"],
+	nowMs: number,
+): Promise<Set<string>> {
+	const cooled = new Set<string>();
+	try {
+		const sinceIso = new Date(nowMs - US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES * 60_000).toISOString();
+		const res = await dbClient.execute({
+			sql: `SELECT symbol, side, source, metadata_json FROM tokenized_stock_contract_trades
+			      WHERE type = 'close' AND timestamp >= ?`,
+			args: [sinceIso],
+		});
+		for (const row of res.rows || []) {
+			const metaRaw = String((row as any).metadata_json || "");
+			if (executionMode !== "dry_run" && metaRaw.includes('"dry_run"')) continue;
+			const src = String((row as any).source || "").toLowerCase();
+			if (!src.includes("stop_loss") && !metaRaw.toLowerCase().includes("stop_loss")) continue;
+			const sym = String((row as any).symbol || "").trim().toUpperCase();
+			const side = String((row as any).side || "").trim().toLowerCase();
+			if (sym && (side === "long" || side === "short")) {
+				cooled.add(`${sym}:${side}`);
+			}
+		}
+	} catch {}
+	return cooled;
+}
+
 async function readXSecLastRebalanceDay(): Promise<string> {
 	try {
 		const res = await dbClient.execute({
@@ -775,6 +804,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 
 	const etDayKey = getUsEquityEasternDayKey(new Date(nowMs));
 	const orbTradedToday = await readOrbTradedSymbolsToday(etDayKey, settings.executionMode, nowMs);
+	const crossProxyCooldownSet = hasCrossProxyStrategy
+		? await readCrossProxyStopCooldownSet(settings.executionMode, nowMs)
+		: new Set<string>();
 	const preMarketGate = await resolveUsEquityPreMarketGate({
 		dayKey: etDayKey,
 		mode: settings.preMarketGateMode,
@@ -1049,16 +1081,22 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					entryZ: 2.4,
 					stopZ: 4.0,
 				});
+				const inCooldown = Boolean(
+					zEval.signal && crossProxyCooldownSet.has(`${item.symbol}:${zEval.signal.side}`),
+				);
+				const effectiveZSignal = inCooldown ? null : zEval.signal;
 				quantEval.diagnostics.push({
 					strategy: "crypto_proxy_zscore",
 					enabled: true,
-					triggered: Boolean(zEval.signal),
-					side: zEval.signal?.side,
-					score: zEval.signal?.score,
-					reason: zEval.reason,
+					triggered: Boolean(effectiveZSignal),
+					side: effectiveZSignal?.side,
+					score: effectiveZSignal?.score,
+					reason: inCooldown
+						? `6小时止损冷静期内（避免单边脱锚连续接刀）`
+						: zEval.reason,
 				});
-				if (zEval.signal && (!quantSignal || zEval.signal.score > quantSignal.score)) {
-					quantSignal = zEval.signal;
+				if (effectiveZSignal && (!quantSignal || effectiveZSignal.score > quantSignal.score)) {
+					quantSignal = effectiveZSignal;
 				}
 			}
 			if (orbTradedToday.has(item.symbol) && settings.enabledStrategies.includes("orb_30m_regular")) {
@@ -1138,7 +1176,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			});
 			const gateRiskMult = preMarketCheck.allowed ? preMarketCheck.riskScale : 0;
 
-			// Deterministic risk-based sizing
+			// Deterministic risk-based sizing (aligned 1:1 with Backtest Lab for 3-engine strategies)
 			const targetRiskUsd =
 				settings.budgetUsdt *
 				(settings.riskPercent / 100) *
@@ -1146,9 +1184,22 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				gateRiskMult;
 			const stopPct = Math.abs(price - stopLoss) / price;
 			const leverage = Math.max(1, Math.min(settings.maxLeverage, 2));
-			const riskBasedNotional = stopPct > 0 ? targetRiskUsd / stopPct : 0;
 			const maxMarginAllowed = Math.min(symbolMarginCap * Math.max(0.1, gateRiskMult || 1), remainingTotalMargin);
 			const maxNotionalByMargin = maxMarginAllowed * leverage;
+			const stratId = quantSignal?.strategy;
+			const riskBasedNotional =
+				stratId === "ibs_rsi2_daily" || stratId === "crypto_proxy_zscore"
+					? resolveThreeEngineTargetNotional({
+							strategy: stratId,
+							baseCapital: settings.budgetUsdt,
+							riskPercent: settings.riskPercent,
+							stopPct,
+							sizeMultiplier: stratId === "crypto_proxy_zscore" ? 1 : Math.max(0.5, sessionRisk.sizeMultiplier),
+							maxSymbolNotional: symbolMarginCap * leverage,
+						})
+					: stopPct > 0
+						? targetRiskUsd / stopPct
+						: 0;
 			const desiredNotional = Math.min(riskBasedNotional, maxNotionalByMargin);
 			const rawQty = desiredNotional > 0 ? desiredNotional / (price * rules.multiplier) : 0;
 			const quantity = floorOrderQuantity(rawQty, rules.step, rules.max);
@@ -1303,7 +1354,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					});
 				}
 			}
-			// 将目标池中尚未持仓的标的注入候选信号（直接复用该候选的流动性/保证金校验）
+			// 将目标池中尚未持仓的标的注入候选信号（按多空对称目标敞口重算定仓并豁免单板块截断）
+			const xsecSideCount = Math.max(1, xsecPlan.longTargets.length);
 			for (const target of targetList) {
 				const cand = candidates.find((c) => c.symbol === target.symbol);
 				if (!cand) continue;
@@ -1322,7 +1374,41 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					cand.takeProfit = target.takeProfit;
 					cand.quantSignal = xsig;
 					cand.score = Number((cand.score + xsig.score * 0.25).toFixed(3));
-					if (cand.budget.reason === "premarket_gate_paused") {
+					const xStopPct = cand.price > 0 ? Math.abs(cand.price - target.stopLoss) / cand.price : 0.05;
+					const relWeight = Math.max(0.6, Math.min(1.5, target.invVolWeight * xsecSideCount));
+					const xLeverage = Math.max(1, Math.min(settings.maxLeverage, 2));
+					const xSymCapNotional = Math.max(symbolMarginCap, settings.budgetUsdt * 0.3) * xLeverage;
+					const xDesired = Math.min(
+						resolveThreeEngineTargetNotional({
+							strategy: "xsec_momentum",
+							baseCapital: settings.budgetUsdt,
+							riskPercent: settings.riskPercent,
+							stopPct: xStopPct,
+							sizeMultiplier: relWeight,
+							maxSymbolNotional: xSymCapNotional,
+							sideCount: xsecSideCount,
+						}),
+						remainingTotalMargin * xLeverage,
+					);
+					const xRules = resolveOrderRules(await client.getContractSpec(cand.contract).catch(() => null));
+					const xQty = floorOrderQuantity(
+						cand.price > 0 ? xDesired / (cand.price * xRules.multiplier) : 0,
+						xRules.step,
+						xRules.max,
+					);
+					const xFinalNotional = xQty * cand.price * xRules.multiplier;
+					const xFinalMargin = xFinalNotional / xLeverage;
+					if (xQty >= xRules.min && xFinalNotional >= 5) {
+						cand.budget.quantity = xQty;
+						cand.budget.notionalUsdt = Number(xFinalNotional.toFixed(4));
+						cand.budget.marginUsdt = Number(xFinalMargin.toFixed(4));
+						cand.budget.riskUsd = Number((xFinalNotional * xStopPct).toFixed(4));
+					}
+					if (
+						cand.budget.reason === "premarket_gate_paused" ||
+						cand.budget.reason === "sector_limit_exceeded" ||
+						(cand.budget.reason === "below_min_notional" && xQty >= xRules.min && xFinalNotional >= 5)
+					) {
 						cand.budget.ok = true;
 						cand.budget.reason = undefined;
 					}

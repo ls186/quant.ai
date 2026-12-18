@@ -8,7 +8,7 @@
     const PRESETS = [
         {
             name: '方案B · 三引擎组合全量（240d · 横截面L3/S3 + IBS + BTC跨市场）',
-            prompt: '回测过去240天14只高流动性美股永续的方案B三引擎组合：横截面波动率调整动量L3/S3（20D动量10交易日调仓）+ 核心蓝筹8股IBS+RSI(2)外部SMA200均值回归 + BTC锚定COIN/MSTR残差Z-Score回归，Post-Only GTX挂单',
+            prompt: '回测过去240天14只高流动性美股永续的方案B三引擎组合：横截面波动率调整动量L3/S3（20D动量10交易日对称调仓）+ 核心蓝筹8股IBS+RSI(2)外部SMA200均值回归 + BTC锚定COIN残差Z-Score回归（0.55x降权+6h止损冷却），Post-Only GTX挂单',
             params: {
                 symbols: ['SPYUSDT', 'QQQUSDT', 'NVDAUSDT', 'TSLAUSDT', 'MSFTUSDT', 'AAPLUSDT', 'GOOGLUSDT', 'METAUSDT', 'AMZNUSDT', 'AMDUSDT', 'PLTRUSDT', 'MSTRUSDT', 'COINUSDT', 'HOODUSDT'],
                 enabledStrategies: ['xsec_momentum', 'ibs_rsi2_daily', 'crypto_proxy_zscore'],
@@ -71,7 +71,7 @@
     const STRAT_LABELS = {
         xsec_momentum: '横截面动量 (L3/S3)',
         ibs_rsi2_daily: '蓝筹恐慌回归 (IBS+RSI2)',
-        crypto_proxy_zscore: 'BTC 跨市场残差 (COIN/MSTR)',
+        crypto_proxy_zscore: 'BTC 跨市场残差 (COIN)',
         orb_30m_regular: '开盘突破 (ORB 30m)',
         midterm_4h_trend: '4H 波段趋势',
         trend_pullback: '趋势回踩 (15m)',
@@ -288,7 +288,7 @@
                         <div class="equity-strategy-checks" style="min-height:38px;align-items:center;">
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-xsec" /> <span>${t('横截面动量 (L3/S3)')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-ibs" /> <span>${t('蓝筹恐慌回归 (IBS+RSI2)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-cross" /> <span>${t('BTC 跨市场残差 (COIN/MSTR)')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-cross" /> <span>${t('BTC 跨市场残差 (COIN)')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-orb" checked /> <span>${t('开盘突破 (ORB 30m)')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-4h" /> <span>${t('4H 波段趋势')}</span></label>
                             <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-pullback" /> <span>${t('趋势回踩 (15m)')}</span></label>
