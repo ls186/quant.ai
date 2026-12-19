@@ -90,19 +90,20 @@ test("evaluate4hKeltnerBreakoutSetup validates fresh breakout, anti-chase cap, a
   const now = Math.floor(Date.parse("2026-12-15T16:00:00Z") / FOUR_H_MS) * FOUR_H_MS + 60_000;
   // Uptrend then steady consolidation above EMA200, then crisp breakout bar on last bar
   const symBars = makeTrendBars(230, FOUR_H_MS, 100, 0.25, now);
-  // Flatten last 10 bars slightly before breakout so prevClose <= prevUpper
-  for (let i = symBars.length - 10; i < symBars.length - 1; i++) {
+  // Flatten last 18 bars with healthy two-way consolidation so prevClose <= prevUpper and RSI14 stays healthy (<75)
+  for (let i = symBars.length - 18; i < symBars.length - 1; i++) {
     const prevC = symBars[i - 1].c;
-    symBars[i] = { t: symBars[i].t, o: prevC, h: prevC + 0.5, l: prevC - 0.5, c: prevC + 0.05, v: 1000 };
+    const delta = i % 2 === 0 ? -0.45 : 0.48;
+    symBars[i] = { t: symBars[i].t, o: prevC, h: Math.max(prevC, prevC + delta) + 0.35, l: Math.min(prevC, prevC + delta) - 0.35, c: prevC + delta, v: 1000 };
   }
   const prevC = symBars[symBars.length - 2].c;
   // Last bar breaks cleanly above EMA20 + 2.2*ATR without exceeding +1.2*ATR extension
   symBars[symBars.length - 1] = {
     t: symBars[symBars.length - 1].t,
     o: prevC,
-    h: prevC + 2.5,
+    h: prevC + 3.2,
     l: prevC - 0.3,
-    c: prevC + 2.3,
+    c: prevC + 3.0,
     v: 2500,
   };
 
@@ -115,6 +116,18 @@ test("evaluate4hKeltnerBreakoutSetup validates fresh breakout, anti-chase cap, a
   assert.equal(ok.side, "long");
   assert.ok(ok.stopLoss && ok.stopLoss < ok.closePrice!);
   assert.equal(ok.trailAtrMult, 2.8);
+
+  // Pure straight-up vertical bars (RSI14 ~ 100 > 75) must be blocked by default RSI14 exhaustion gate
+  const exhaustedBars = makeTrendBars(230, FOUR_H_MS, 100, 0.25, now);
+  for (let i = exhaustedBars.length - 10; i < exhaustedBars.length - 1; i++) {
+    const pc = exhaustedBars[i - 1].c;
+    exhaustedBars[i] = { t: exhaustedBars[i].t, o: pc, h: pc + 0.5, l: pc - 0.5, c: pc + 0.05, v: 1000 };
+  }
+  const exPrev = exhaustedBars[exhaustedBars.length - 2].c;
+  exhaustedBars[exhaustedBars.length - 1] = { t: exhaustedBars[exhaustedBars.length - 1].t, o: exPrev, h: exPrev + 2.5, l: exPrev - 0.3, c: exPrev + 2.3, v: 2500 };
+  const blockedRsi = evaluate4hKeltnerBreakoutSetup("SOL", exhaustedBars, btc4hBull, btc1dBull, { keltnerMult: 2.2, maxExtAtr: 1.2 }, now);
+  assert.equal(blockedRsi.qualified, false);
+  assert.match(blockedRsi.reason, /RSI14/);
 
   // Counter-trend BTC 1D blocks breakout
   const blockedDaily = evaluate4hKeltnerBreakoutSetup("SOL", symBars, btc4hBull, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2 }, now);
@@ -191,9 +204,12 @@ test("evaluate4hKeltnerBreakoutSetup validates fresh breakout, anti-chase cap, a
   assert.match(blocked48h.reason, /防末段追单拦截/);
   assert.ok((blocked48h.metrics.move48hPct ?? 0) > 10);
 
-  // Disabling 48h guard (max48hMovePct=0) allows the same setup through
-  const allowedWhen48hOff = evaluate4hKeltnerBreakoutSetup("DOGE", dogeBars, btc4hBear, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2, max48hMovePct: 0 }, now);
-  assert.equal(allowedWhen48hOff.qualified, true, allowedWhen48hOff.reason);
+  // Disabling 48h guard alone still gets blocked by RSI14 < 25 extreme exhaustion guard; disabling both allows it through
+  const stillBlockedByRsi = evaluate4hKeltnerBreakoutSetup("DOGE", dogeBars, btc4hBear, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2, max48hMovePct: 0 }, now);
+  assert.equal(stillBlockedByRsi.qualified, false);
+  assert.match(stillBlockedByRsi.reason, /RSI14/);
+  const allowedWhenBothOff = evaluate4hKeltnerBreakoutSetup("DOGE", dogeBars, btc4hBear, btc1dBear, { keltnerMult: 2.2, maxExtAtr: 1.2, max48hMovePct: 0, rsiExhaustionThreshold: 0 }, now);
+  assert.equal(allowedWhenBothOff.qualified, true, allowedWhenBothOff.reason);
 });
 
 test("evaluate4hKeltnerTrailPlan tightens monotonically via 1.5R breakeven and Chandelier 2.8x ATR", () => {

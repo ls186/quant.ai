@@ -11,7 +11,7 @@ const strategy = "midterm_4h_dual_trend";
 test("Dual 4H advanced limits and lab defaults agree", () => {
   const cfg = validateQuantLabConfig({ strategy });
   const fields = ADVANCED_SETTINGS.filter(s => s.group === "midterm4h");
-  assert.equal(fields.length, 20);
+  assert.equal(fields.length, 21);
   const postTp1Setting = fields.find(s => s.key === "MIDTERM_4H_POST_TP1_STOP_MODE")!;
   assert.equal(postTp1Setting.defaultValue, "breakeven");
   assert.equal(validateAdvancedValue(postTp1Setting, "half_risk"), "half_risk");
@@ -19,6 +19,7 @@ test("Dual 4H advanced limits and lab defaults agree", () => {
   for (const [suffix, value] of Object.entries({
     TREND_MIN_ADX: cfg.minAdx, TREND_MIN_ER: cfg.minEr, TREND_SL_ATR_MULT: cfg.slAtrMult,
     TREND_TP_R_MULTIPLE: cfg.tpRMultiple, TREND_TTL_HOURS: cfg.ttlHours, KELTNER_MIN_ER: cfg.keltnerMinEr,
+    KELTNER_RSI_EXHAUSTION: cfg.keltnerRsiExhaustion, TREND_MAX_SAME_SIDE: cfg.maxSameSide,
   })) {
     const setting = fields.find(s => s.key === "MIDTERM_4H_" + suffix)!;
     assert.equal(setting.defaultValue, String(value));

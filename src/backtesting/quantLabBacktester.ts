@@ -49,6 +49,7 @@ export interface QuantLabBacktestConfig {
   keltnerTrailAtr?: number;
   keltnerMaxExtAtr?: number;
   keltnerMax48hMovePct?: number;
+  keltnerRsiExhaustion?: number;
   fundingFilterMode?: FundingCrowdingMode;
   applyRealFunding?: boolean;
   // 15m range reversion parameters
@@ -242,7 +243,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       initialEquity: Number(clamp(input.initialEquity, 50, 100000, 300).toFixed(2)),
       riskPercent: Number(clamp(input.riskPercent, 0.2, 2.0, 1.0).toFixed(2)),
       maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 6, isDual ? 4 : 3)),
-      maxSameSide: Math.round(clamp(input.maxSameSide, 1, 6, 3)),
+      maxSameSide: Math.round(clamp(input.maxSameSide, 1, 6, 2)),
       folds: Math.round(clamp(input.folds, 2, 6, defaultFolds)),
       minAdx: Number(clamp(input.minAdx, 12, 40, 22).toFixed(1)),
       minEr: Number(clamp(input.minEr, 0.05, 0.6, 0.25).toFixed(2)),
@@ -260,6 +261,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       keltnerTrailAtr: Number(clamp(input.keltnerTrailAtr, 1.8, 4.5, 2.8).toFixed(2)),
       keltnerMaxExtAtr: Number(clamp(input.keltnerMaxExtAtr, 0.3, 3.0, 0.6).toFixed(2)),
       keltnerMax48hMovePct: Number(clamp(input.keltnerMax48hMovePct, 0, 50, 10).toFixed(1)),
+      keltnerRsiExhaustion: Number(clamp(input.keltnerRsiExhaustion, 0, 40, 25).toFixed(1)),
       fundingFilterMode: normalizeFundingCrowdingMode(input.fundingFilterMode, isDual ? "z_block" : "off"),
       applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : isDual,
       label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
@@ -1119,6 +1121,7 @@ export function runMidTerm4hSimulation(
               keltnerMult: config.keltnerMult ?? 2.2,
               maxExtAtr: config.keltnerMaxExtAtr ?? 0.6,
               max48hMovePct: config.keltnerMax48hMovePct ?? 10,
+              rsiExhaustionThreshold: config.keltnerRsiExhaustion ?? 25,
               slAtrMult: config.slAtrMult ?? 2.5,
               trailAtrMult: config.keltnerTrailAtr ?? 2.8,
               requireDailyMacro: config.requireBtcMacro !== false,
