@@ -8521,6 +8521,11 @@ class TradingMonitor {
     }
 
     async loadPaperTradingStatus(options = {}) {
+        // 旧版 /api/paper-trading/* 已下线，保留静默空实现避免缓存/旧调用触发报错弹窗
+        this.clearPaperStatusRefresh();
+        return { success: true, retired: true };
+    }
+    async _legacyLoadPaperTradingStatusUnused(options = {}) {
         const { silent = false, withTrades = this.isActiveTab('tab-paper'), force = false } = options;
         if (this.paperStatusLoading && !force) return;
         this.paperStatusLoading = true;
