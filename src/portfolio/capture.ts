@@ -69,7 +69,7 @@ export async function readMarket(
 ): Promise<Market> {
 	const contract = symbol + "_USDT";
 	const [hourly, info, rate, oi] = await Promise.all([
-		client.getFuturesCandles(contract, "1h", 80),
+		client.getFuturesCandles(contract, "1h", 240),
 		client.getContractInfo(contract),
 		client.getFundingRate(contract).catch(() => null),
 		client.getOpenInterest(contract).catch(() => null),

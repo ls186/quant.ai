@@ -2240,4 +2240,7 @@ window.QuantEnglish = Object.freeze({
     '批量撤销活动挂单': 'Cancel All Active Orders',
     '将撤销当前账户所有普通入场限价挂单；交易所原生条件止损与止盈保护单不受影响。': 'Cancels all regular limit entry orders on this account; native stop-loss and take-profit orders remain protected.',
     '确认全部撤单': 'Cancel All Orders',
+    '短线过延防追单': 'Short-Term Overextended (Anti-Chase)',
+    '大周期顶底衰竭': 'HTF Exhaustion Guard (4H RSI / 10D Range)',
+    '指数标的排除': 'Index Contract Excluded',
 });

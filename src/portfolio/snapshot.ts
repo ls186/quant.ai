@@ -1,4 +1,5 @@
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
+import { candleOpenTimeMs } from "../utils/candleTiming";
 import { signalLifetime, type SignalBatch, type BridgeEvidence } from "../scanner/portfolioSignals";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { quantCorrelation } from "../quant/correlation";
@@ -8,9 +9,13 @@ import type { OptionsMacroContext } from "../services/optionsMacroService";
 import {
 	type Account,
 	type Exposure,
+	type HigherTimeframeExhaustion,
 	type Policy,
 	type Side,
+	PORTFOLIO_EXCLUDED_INDEX_SYMBOLS,
+	PORTFOLIO_HTF_CAUTION_SCORE_MULT,
 	allocate,
+	classifyHtfExhaustion,
 	digest,
 	portfolioPolicy,
 	summarize,
@@ -78,7 +83,82 @@ export type SnapshotInput = {
 	optionsMacro?: OptionsMacroContext | null;
 };
 const hour = 3600000;
+const fourHours = 4 * hour;
+const HTF_MIN_HOURLY_BARS = 120;
+const HTF_MAX_HOURLY_BARS = 240;
 export const portfolioQuoteMaxAgeMs = 30000;
+
+/**
+ * Aggregate closed 1H candles (120..240 bars = 5..10 days) into UTC-aligned 4H candles
+ * to derive Wilder RSI14 and multi-day range percentile without extra exchange requests.
+ */
+export function computeHigherTimeframeExhaustion(
+	closedHourly: any[],
+): HigherTimeframeExhaustion | undefined {
+	if (!Array.isArray(closedHourly) || closedHourly.length < HTF_MIN_HOURLY_BARS) {
+		return undefined;
+	}
+	const windowBars = closedHourly.slice(-HTF_MAX_HOURLY_BARS);
+	const buckets = new Map<number, { count: number; close: number }>();
+	let lowWindow = Infinity;
+	let highWindow = -Infinity;
+	for (const bar of windowBars) {
+		const openMs = candleOpenTimeMs(bar);
+		const lo = Number(bar.l);
+		const hi = Number(bar.h);
+		const cl = Number(bar.c);
+		if (
+			openMs === undefined ||
+			!Number.isFinite(lo) ||
+			!Number.isFinite(hi) ||
+			!Number.isFinite(cl) ||
+			cl <= 0
+		) {
+			return undefined;
+		}
+		if (lo < lowWindow) lowWindow = lo;
+		if (hi > highWindow) highWindow = hi;
+		const bucket = Math.floor(openMs / fourHours);
+		const prev = buckets.get(bucket);
+		buckets.set(bucket, { count: (prev?.count ?? 0) + 1, close: cl });
+	}
+	const ordered = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+	if (ordered.length > 0 && ordered[0][1].count < 4) {
+		ordered.shift();
+	}
+	const closes = ordered.map(([, b]) => b.close);
+	if (closes.length < 20) return undefined;
+	const period = 14;
+	let avgGain = 0;
+	let avgLoss = 0;
+	for (let i = 1; i <= period; i++) {
+		const diff = closes[i] - closes[i - 1];
+		if (diff > 0) avgGain += diff;
+		else avgLoss -= diff;
+	}
+	avgGain /= period;
+	avgLoss /= period;
+	for (let i = period + 1; i < closes.length; i++) {
+		const diff = closes[i] - closes[i - 1];
+		avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+		avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+	}
+	const rsi4h =
+		avgLoss === 0
+			? 100
+			: Number((100 - 100 / (1 + avgGain / avgLoss)).toFixed(1));
+	const last = Number(windowBars[windowBars.length - 1].c);
+	const rangePos10d =
+		highWindow > lowWindow
+			? Number(
+					Math.max(
+						0,
+						Math.min(1, (last - lowWindow) / (highWindow - lowWindow)),
+					).toFixed(4),
+				)
+			: 0.5;
+	return { rsi4h, rangePos10d, windowHours: windowBars.length };
+}
 
 function metrics(m: Market, now: number) {
 	if (
@@ -101,7 +181,9 @@ function metrics(m: Market, now: number) {
 		m.ask < m.bid
 	)
 		throw Error("invalid_quote");
-	const bars = closedRegimeCandles(m.hourly, hour, now, 73).slice(-73);
+	const allClosed = closedRegimeCandles(m.hourly, hour, now, 73);
+	const bars = allClosed.slice(-73);
+	const htf = computeHigherTimeframeExhaustion(allClosed);
 	const last = Number(bars[72].c);
 	const change = (n: number) => last / Number(bars[72 - n].c) - 1;
 	const ranges = bars
@@ -173,6 +255,7 @@ function metrics(m: Market, now: number) {
 		high: Math.max(...bars.slice(-6).map((b) => Number(b.h))),
 		low12: Math.min(...bars.slice(-12).map((b) => Number(b.l))),
 		high12: Math.max(...bars.slice(-12).map((b) => Number(b.h))),
+		...(htf ? { htf } : {}),
 		...(microstructure ? { microstructure } : {}),
 	};
 }
@@ -282,6 +365,10 @@ export async function buildPortfolioSnapshot(
 			reject("signal_read_only");
 			continue;
 		}
+		if (!signal && PORTFOLIO_EXCLUDED_INDEX_SYMBOLS.has(m.symbol.toUpperCase())) {
+			reject("index_symbol");
+			continue;
+		}
 		if (book.some((p) => p.symbol === m.symbol)) {
 			reject("occupied");
 			continue;
@@ -313,6 +400,12 @@ export async function buildPortfolioSnapshot(
 			reject("overextended");
 			continue;
 		}
+		const htfTier = !signal ? classifyHtfExhaustion(side, f.htf) : "ok";
+		if (htfTier === "blocked") {
+			reject("htf_exhausted");
+			continue;
+		}
+		const gtxOnly = htfTier === "caution_gtx_only";
 		const w = raw.recheck;
 		if (w && (side !== w.side || asOf >= w.until || !(entry >= w.low && entry <= w.high))) {
 			reject("wait_scope");
@@ -367,10 +460,11 @@ export async function buildPortfolioSnapshot(
 		const atrPct = f.atr / Math.max(f.last, 1e-9);
 		const volNormRel = rawRel / Math.max(atrPct, 0.005);
 		const extPenalty = 1 / (1 + Math.max(0, extAtr - 0.5) * 0.5);
+		const htfScoreMult = gtxOnly ? PORTFOLIO_HTF_CAUTION_SCORE_MULT : 1;
 		const score = signal
 			? signal.score / 100
 			: volNormRel > 0
-				? volNormRel * extPenalty
+				? volNormRel * extPenalty * htfScoreMult
 				: volNormRel;
 		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
 			0,
@@ -385,8 +479,13 @@ export async function buildPortfolioSnapshot(
 			m.tick, long ? "down" : "up");
 		const gtx = !raw.recheck && policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
 			(long ? passive < entry && passive > stop : passive > entry && passive < stop);
+		if (gtxOnly && !gtx) {
+			reject("htf_exhausted");
+			continue;
+		}
 		entries.push({
 			...(gtx ? { makerPrice: passive } : {}),
+			...(gtxOnly ? { gtxOnly: true as const } : {}),
 			id,
 			quote: q,
 			...(signal ? {signalId: signal.signalId} : {}),

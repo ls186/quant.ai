@@ -122,6 +122,7 @@
 		strategy:"组合策略风险预算不足", safety:"安全亏损余量不足", available:"可用保证金不足",
 		margin:"超出单笔保证金上限", gross:"总名义敞口预算不足", side:"同方向敞口预算不足",
 		symbol:"单币敞口预算不足", market_unverified:"行情未核验", missing_market:"缺少行情数据",
+		overextended:"短线过延防追单", htf_exhausted:"大周期顶底衰竭", index_symbol:"指数标的排除",
 		signal_read_only:"仅读复核不触发开仓", shortlist:"未进入候选前列", check_failed:"风控校验未通过",
 		book_changed:"下单前账户或盘口已变化", event_blocked:"市场事件窗口禁止下单",
 		price_changed:"下单前行情偏离过大", budget_changed:"下单前风险预算已变化",

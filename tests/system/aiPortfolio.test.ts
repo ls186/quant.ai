@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import {
 	defaults,
 	allocate,
+	classifyHtfExhaustion,
+	PORTFOLIO_EXCLUDED_INDEX_SYMBOLS,
 	PORTFOLIO_FALLBACK_TP_RR,
 	computePortfolioFallbackTakeProfit,
 } from "../../src/portfolio/policy";
 import {
 	buildPortfolioSnapshot,
+	computeHigherTimeframeExhaustion,
 	type SnapshotInput,
 } from "../../src/portfolio/snapshot";
 import {
@@ -431,6 +434,179 @@ assert.equal(missing.holdings[0].manageable, false);
 	assert.equal(computePortfolioFallbackTakeProfit("long", 100, 101), undefined);
 	assert.equal(computePortfolioFallbackTakeProfit("short", 100, 99), undefined);
 	assert.equal(computePortfolioFallbackTakeProfit("long", 0, 10), undefined);
+}
+// Higher-timeframe 4H RSI14 + 10D range exhaustion guard & BTCDOM index exclusion
+{
+	assert(PORTFOLIO_EXCLUDED_INDEX_SYMBOLS.has("BTCDOM"));
+	// Pure tier classification boundary tests
+	assert.equal(classifyHtfExhaustion("short", undefined), "ok");
+	assert.equal(classifyHtfExhaustion("short", { rsi4h: 24.9, rangePos10d: 0.4, windowHours: 240 }), "blocked");
+	assert.equal(classifyHtfExhaustion("short", { rsi4h: 29.9, rangePos10d: 0.098, windowHours: 240 }), "blocked");
+	assert.equal(classifyHtfExhaustion("short", { rsi4h: 33.5, rangePos10d: 0.18, windowHours: 240 }), "caution_gtx_only");
+	assert.equal(classifyHtfExhaustion("short", { rsi4h: 43.8, rangePos10d: 0.201, windowHours: 240 }), "ok");
+	assert.equal(classifyHtfExhaustion("long", { rsi4h: 75.5, rangePos10d: 0.6, windowHours: 240 }), "blocked");
+	assert.equal(classifyHtfExhaustion("long", { rsi4h: 71.2, rangePos10d: 0.88, windowHours: 240 }), "blocked");
+	assert.equal(classifyHtfExhaustion("long", { rsi4h: 68.5, rangePos10d: 0.84, windowHours: 240 }), "caution_gtx_only");
+	assert.equal(classifyHtfExhaustion("long", { rsi4h: 50.8, rangePos10d: 0.403, windowHours: 240 }), "ok");
+	assert.equal(classifyHtfExhaustion("long", { rsi4h: 37.9, rangePos10d: 0.028, windowHours: 240 }), "ok");
+
+	// Helper gracefully returns undefined on legacy 73-bar fixtures
+	assert.equal(computeHigherTimeframeExhaustion(markets[0].hourly), undefined);
+
+	const mk240 = (symbol: string, closes: number[], halfRange = 0.4) => {
+		const last = closes[closes.length - 1];
+		return {
+			symbol,
+			hourly: closes.map((c, i) => ({
+				t: now - (closes.length - i) * 3600000,
+				o: c,
+				h: c + halfRange,
+				l: c - halfRange,
+				c,
+				v: 100,
+			})),
+			observedAt: now,
+			bid: Number((last - 0.01).toFixed(4)),
+			ask: last,
+			buyCapacity: 1000,
+			sellCapacity: 1000,
+			tick: 0.01,
+			step: 0.001,
+			min: 0.001,
+			max: 1000,
+			multiplier: 1,
+			minNotional: 5,
+			funding: null,
+			openInterest: null,
+		};
+	};
+	// Flat BTC & ETH baselines over 240h
+	const flat240 = Array.from({ length: 240 }, (_, i) => 100 + (i - 239) * 0.002);
+	// BLEED: slow 10-day grind down (-0.06/h, only -1.4% 24h & -0.24% 4h so short-term anti-chase passes,
+	// but 4H RSI14 collapses below 25 & sits at bottom of 10d range -> Tier 1 blocked "htf_exhausted").
+	const bleed240 = Array.from({ length: 240 }, (_, i) => 115 - i * 0.06);
+	// TOPGRIND: 2:1 up/down 4H stair-step so Wilder RSI14 converges cleanly near ~67 (in 65..69 caution zone)
+	// and 10d rangePos sits >= 0.80 -> Tier 2 gtxOnly!
+	const topGrind4h: number[] = [100];
+	for (let b = 1; b < 60; b++) {
+		const prev = topGrind4h[b - 1];
+		// Two +0.20 bars followed by one -0.20 bar -> avgGain/avgLoss ~ 2.0 => RSI14 ~ 66.7; last 6 bars end up (+0.8% 24h)
+		const delta = b % 3 === 0 ? -0.2 : 0.2;
+		topGrind4h.push(Number((prev + delta).toFixed(4)));
+	}
+	const topGrind240 = Array.from({ length: 240 }, (_, i) => {
+		const b = Math.floor(i / 4);
+		const prev = b > 0 ? topGrind4h[b - 1] : topGrind4h[0];
+		const cur = topGrind4h[b];
+		const frac = ((i % 4) + 1) / 4;
+		return Number((prev + (cur - prev) * frac).toFixed(4));
+	});
+	// MIDRANGE: rose early then dropped into middle of 10d range, now rising gently (+1.2% 24h) -> healthy Tier 0 ("ok")
+	const mid240 = Array.from({ length: 240 }, (_, i) =>
+		i < 80
+			? 100 + i * 0.15
+			: i < 200
+				? 112 - (i - 80) * 0.12
+				: 97.6 + (i - 200) * 0.06,
+	);
+	// Sanity-check generated series hit intended HTF tiers
+	const bleedHtf = computeHigherTimeframeExhaustion(mk240("BLEED", bleed240).hourly);
+	const topHtf = computeHigherTimeframeExhaustion(mk240("TOPGRIND", topGrind240).hourly);
+	const midHtf = computeHigherTimeframeExhaustion(mk240("MIDRANGE", mid240).hourly);
+	assert(bleedHtf && classifyHtfExhaustion("short", bleedHtf) === "blocked", `unexpected BLEED htf=${JSON.stringify(bleedHtf)}`);
+	assert(topHtf && classifyHtfExhaustion("long", topHtf) === "caution_gtx_only", `unexpected TOPGRIND htf=${JSON.stringify(topHtf)}`);
+	assert(midHtf && classifyHtfExhaustion("long", midHtf) === "ok", `unexpected MIDRANGE htf=${JSON.stringify(midHtf)}`);
+
+	const htfSnap = await buildPortfolioSnapshot({
+		...input,
+		policy: { ...defaults, mode: "execute", resting: true, leverage: 2, marginLimit: 80 },
+		holdings: [],
+		account: { ...input.account, held: 0 },
+		markets: [
+			mk240("BTC", flat240),
+			mk240("ETH", flat240),
+			mk240("BTCDOM", mid240, 0.2),
+			mk240("BLEED", bleed240, 0.5),
+			mk240("TOPGRIND", topGrind240, 0.5),
+			mk240("MIDRANGE", mid240, 0.5),
+		],
+		allowed: ["BTCDOM", "BLEED", "TOPGRIND", "MIDRANGE"],
+	});
+	assert(
+		htfSnap.excluded.some((e) => e.symbol === "BTCDOM" && e.reason === "index_symbol"),
+		`expected BTCDOM excluded as index_symbol, excluded=${JSON.stringify(htfSnap.excluded)}`,
+	);
+	assert(
+		htfSnap.excluded.some((e) => e.symbol === "BLEED" && e.reason === "htf_exhausted"),
+		`expected BLEED excluded as htf_exhausted, excluded=${JSON.stringify(htfSnap.excluded)}`,
+	);
+	const topCand = htfSnap.candidates.find((c) => c.quote.symbol === "TOPGRIND");
+	const midCand = htfSnap.candidates.find((c) => c.quote.symbol === "MIDRANGE");
+	assert(topCand && midCand, `expected TOPGRIND and MIDRANGE candidates, got ${JSON.stringify(htfSnap.candidates.map((c) => c.quote.symbol))}`);
+	assert.equal(topCand.gtxOnly, true, "TOPGRIND caution candidate must set gtxOnly=true");
+	assert.equal(midCand.gtxOnly, undefined, "MIDRANGE healthy candidate must not set gtxOnly");
+	assert(htfSnap.universe.find((u) => u.symbol === "TOPGRIND")?.htf?.rsi4h !== undefined, "universe must expose htf metrics");
+	assert(portfolioPrompt(htfSnap).includes("gtxOnly"), "prompt must highlight gtxOnly constraint");
+
+	// Adjudicate MUST reject IOC on a gtxOnly candidate and accept GTX
+	const makeTopPlan = (execution?: "ioc" | "gtx") => ({
+		version: 1 as const,
+		snapshotId: htfSnap.snapshotId,
+		stance: "normal" as const,
+		evidenceIds: ["account"],
+		reviews: [],
+		choices: htfSnap.candidates.map((c) =>
+			c.id === topCand.id
+				? {
+						candidateId: c.id,
+						action: "select" as const,
+						reasonCode: "relative_strength" as const,
+						...(execution ? { execution } : {}),
+					}
+				: { candidateId: c.id, action: "reject" as const, reasonCode: "risk" as const },
+		),
+		preferred: topCand.id,
+		nextReviewRuleId: "periodic",
+	});
+	assert.throws(() => adjudicate(htfSnap, makeTopPlan("ioc"), now), /entry_method/);
+	assert.throws(() => adjudicate(htfSnap, makeTopPlan(undefined), now), /entry_method/);
+	const acceptedGtx = adjudicate(htfSnap, makeTopPlan("gtx"), now);
+	assert.equal(acceptedGtx.entry?.maker, true);
+
+	// When resting is disabled, a Tier 2 caution candidate cannot use GTX and must be excluded as htf_exhausted
+	const noRestSnap = await buildPortfolioSnapshot({
+		...input,
+		policy: { ...defaults, mode: "execute", resting: false, leverage: 2, marginLimit: 80 },
+		holdings: [],
+		account: { ...input.account, held: 0 },
+		markets: [
+			mk240("BTC", flat240),
+			mk240("ETH", flat240),
+			mk240("TOPGRIND", topGrind240, 0.5),
+		],
+		allowed: ["TOPGRIND"],
+	});
+	assert(
+		noRestSnap.excluded.some((e) => e.symbol === "TOPGRIND" && e.reason === "htf_exhausted"),
+		`expected TOPGRIND excluded as htf_exhausted when resting=false, excluded=${JSON.stringify(noRestSnap.excluded)}`,
+	);
+
+	// Baseline selecting a gtxOnly winner must emit execution="gtx" and pass adjudicate
+	const topOnlySnap = await buildPortfolioSnapshot({
+		...input,
+		policy: { ...defaults, mode: "execute", resting: true, leverage: 2, marginLimit: 80 },
+		holdings: [],
+		account: { ...input.account, held: 0 },
+		markets: [
+			mk240("BTC", flat240),
+			mk240("ETH", flat240),
+			mk240("TOPGRIND", topGrind240, 0.5),
+		],
+		allowed: ["TOPGRIND"],
+	});
+	const basePlan = baseline(topOnlySnap);
+	const baseVerdict = adjudicate(topOnlySnap, basePlan, now);
+	assert.equal(baseVerdict.entry?.maker, true);
 }
 console.log(
 	"PASS AI portfolio snapshot, ordering, coverage, scope, sizing, stale plans and strict protocol",

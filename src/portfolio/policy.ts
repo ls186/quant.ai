@@ -265,3 +265,45 @@ export function computePortfolioFallbackTakeProfit(
 	if (side === "long" ? !(rounded > entry) : !(rounded < entry)) return undefined;
 	return rounded;
 }
+
+/** Index/dominance contracts excluded from Portfolio AI cross-sectional relative-strength entries. */
+export const PORTFOLIO_EXCLUDED_INDEX_SYMBOLS = new Set<string>(["BTCDOM"]);
+
+export type HigherTimeframeExhaustion = {
+	rsi4h: number;
+	rangePos10d: number;
+	windowHours: number;
+};
+
+export type HtfExhaustionTier = "ok" | "caution_gtx_only" | "blocked";
+
+export const PORTFOLIO_HTF_CAUTION_SCORE_MULT = 0.5;
+
+/**
+ * Two-tier higher-timeframe exhaustion guard using 4H Wilder RSI14 + 10-day range percentile:
+ * - blocked: extreme oversold bottom (short: rsi4h <= 25 or (rsi4h <= 30 && rangePos10d <= 0.15))
+ *            or extreme overbought top (long: rsi4h >= 75 or (rsi4h >= 70 && rangePos10d >= 0.85))
+ * - caution_gtx_only: stretched near multi-day top/bottom (short: rsi4h <= 35 && rangePos10d <= 0.20;
+ *            long: rsi4h >= 65 && rangePos10d >= 0.80) -> forbid IOC chase & attenuate score
+ */
+export function classifyHtfExhaustion(
+	side: Side,
+	htf: HigherTimeframeExhaustion | undefined,
+): HtfExhaustionTier {
+	if (
+		!htf ||
+		!Number.isFinite(htf.rsi4h) ||
+		!Number.isFinite(htf.rangePos10d)
+	) {
+		return "ok";
+	}
+	const { rsi4h, rangePos10d } = htf;
+	if (side === "short") {
+		if (rsi4h <= 25 || (rsi4h <= 30 && rangePos10d <= 0.15)) return "blocked";
+		if (rsi4h <= 35 && rangePos10d <= 0.2) return "caution_gtx_only";
+		return "ok";
+	}
+	if (rsi4h >= 75 || (rsi4h >= 70 && rangePos10d >= 0.85)) return "blocked";
+	if (rsi4h >= 65 && rangePos10d >= 0.8) return "caution_gtx_only";
+	return "ok";
+}
