@@ -467,7 +467,7 @@ class TradingMonitor {
             if (features.configReadOnly === true) {
                 this.configLocked = true;
                 document.documentElement.dataset.configLocked = '1';
-                document.querySelectorAll('[data-opmode-set], #scanner-start-btn, #scanner-stop-btn, #scanner-pipeline-toggle-btn, #init-data-btn, #config-template-btn, #config-backup-import-btn, #reset-config-btn, #reset-data-btn').forEach(button => { button.disabled = true; });
+                document.querySelectorAll('[data-opmode-set], #scanner-start-btn, #scanner-stop-btn, #scanner-pipeline-toggle-btn, #init-data-btn, #config-backup-import-btn, #reset-config-btn, #reset-data-btn').forEach(button => { button.disabled = true; });
                 this.isConfigEditable = false;
                 this.setConfigReadOnly(true);
                 const edit = document.getElementById('cfg-edit');
@@ -5077,157 +5077,6 @@ class TradingMonitor {
         if (modal) modal.classList.remove('show');
     }
 
-    async loadConfigTemplates({ silent = false } = {}) {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) {
-            if (!silent) this.showToast('ERROR', '请先登录', 'error');
-            return [];
-        }
-        try {
-            const res = await fetch('/api/config/templates', {
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            if (this.handleAuthFailureResponse(res)) return [];
-            const data = await res.json();
-            if (!data.success) throw new Error(data.message || '读取配置模板失败');
-            this.configTemplates = Array.isArray(data.templates) ? data.templates : [];
-            this.renderConfigTemplateOptions();
-            return this.configTemplates;
-        } catch (e) {
-            if (!silent) this.showToast('CONFIG', e?.message || '读取配置模板失败', 'error');
-            return [];
-        }
-    }
-
-    renderConfigTemplateOptions() {
-        const select = document.getElementById('config-template-select');
-        if (!select) return;
-        select.innerHTML = (this.configTemplates || []).map((tpl) =>
-            `<option value="${this.escapeHtml(tpl.id)}">${this.escapeHtml(tpl.name)}</option>`
-        ).join('');
-        this.updateConfigTemplatePreview();
-    }
-
-    updateConfigTemplatePreview() {
-        const select = document.getElementById('config-template-select');
-        const desc = document.getElementById('config-template-description');
-        const previewEl = document.getElementById('config-template-preview');
-        const selected = (this.configTemplates || []).find((tpl) => tpl.id === select?.value) || this.configTemplates?.[0];
-        if (desc) {
-            desc.textContent = selected
-                ? `${selected.description || ''} 覆盖 ${Number(selected.runtimeCount || 0)} 个运行参数和 ${Number(selected.accountCount || 0)} 个账户参数。`
-                : '暂无可用模板';
-        }
-        if (previewEl) {
-            if (!selected) {
-                previewEl.textContent = '暂无可用模板';
-                return;
-            }
-            const preview = selected.preview || {};
-            const modeLabels = {
-                stopped: '应用后保持停止',
-                trading_loop: '应用后启动主 LLM 轮询',
-                market_scanner: '应用后启动市场扫描器'
-            };
-            const shortCycleLabels = {
-                conservative: '保守',
-                balanced: '平衡',
-                aggressive: '进攻'
-            };
-            const formatPercent = (value) => {
-                const parsed = Number(value);
-                if (!Number.isFinite(parsed)) return value || '--';
-                return `${(parsed * 100).toFixed(parsed < 0.1 ? 1 : 0)}%`;
-            };
-            const directOpenText = preview.directOpenEnabled
-                ? `开启，小仓上限 ${formatPercent(preview.directOpenMaxPositionPercent)} / ${preview.directOpenMaxLeverage || '--'}x`
-                : '关闭';
-            previewEl.textContent = [
-                `运行模式：${modeLabels[preview.serviceMode || selected.serviceMode] || selected.serviceMode || '--'}`,
-                `自动交易总开关：${preview.tradingLoopsEnabled ? '开启' : '关闭'}`,
-                `直开：${directOpenText}`,
-                `持仓/杠杆：最多 ${preview.maxPositions || '--'} 单 / 系统上限 ${preview.maxLeverage || '--'}x`,
-                `短周期：${shortCycleLabels[preview.shortCycleMode] || preview.shortCycleMode || '--'}，主循环间隔 ${preview.tradingIntervalMinutes || '--'} 分钟`,
-                `新闻洞察源：${Number(preview.newsFeedCount || 0)} 个`,
-                `过滤器预设：${preview.filterPresetName || preview.filterPreset || '--'}（参数/权重，保留启用状态）`,
-                '交易所连接：保留当前交易所、测试网和 WS 端点'
-            ].join('\n');
-        }
-    }
-
-    async openConfigTemplateConfirm() {
-        if (!this.isLoggedIn) {
-            this.showToast('ERROR', '请先登录', 'error');
-            return;
-        }
-        await this.loadConfigTemplates();
-        if (!this.configTemplates.length) return;
-        const phrase = document.getElementById('config-template-phrase');
-        if (phrase) phrase.value = '';
-        const modal = document.getElementById('config-template-confirm-modal');
-        if (modal) modal.classList.add('show');
-        setTimeout(() => phrase?.focus(), 0);
-    }
-
-    closeConfigTemplateConfirm() {
-        const modal = document.getElementById('config-template-confirm-modal');
-        if (modal) modal.classList.remove('show');
-    }
-
-    async executeApplyConfigTemplate() {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) {
-            this.showToast('ERROR', '请先登录', 'error');
-            return;
-        }
-        const templateId = document.getElementById('config-template-select')?.value || '';
-        const confirmationPhrase = document.getElementById('config-template-phrase')?.value || '';
-        if (!templateId || confirmationPhrase.trim() !== '应用配置模板') {
-            this.showToast('验证失败', '请选择模板，并输入确认短语：应用配置模板', 'error');
-            return;
-        }
-
-        this.closeConfigTemplateConfirm();
-        this.showOverlay('正在应用配置模板...');
-        try {
-            const res = await fetch('/api/config/templates/apply', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ templateId, confirmationPhrase })
-            });
-            if (this.handleAuthFailureResponse(res)) return;
-            const data = await res.json();
-            if (data.success) {
-                const stoppedCount = Array.isArray(data.stoppedServices) ? data.stoppedServices.length : 0;
-                const startedCount = Array.isArray(data.startedServices) ? data.startedServices.length : 0;
-                const startingCount = Array.isArray(data.startingServices) ? data.startingServices.length : 0;
-                const modeText = data.serviceMode === 'market_scanner'
-                    ? '市场扫描器'
-                    : data.serviceMode === 'trading_loop'
-                        ? '主 LLM 轮询'
-                        : '保持停止';
-                const skippedText = data.skippedReason ? `；${data.skippedReason}` : '';
-                const filterCount = Number(data.filterPresetAppliedCount || 0);
-                this.showToast('模板已应用', `${data.message || '配置模板已应用'}，共更新 ${data.updatedCount || 0} 项；过滤器 ${filterCount} 项；目标模式：${modeText}；停止 ${stoppedCount} 项，启动 ${startedCount} 项，安排启动 ${startingCount} 项${skippedText}`, 'success');
-                await Promise.allSettled([
-                    this.loadRuntimeConfig(),
-                    this.loadDynamicPositionConfig(),
-                    this.loadNewsInsightStatus({ silent: true }),
-                    this.loadOperationMode(),
-                    this.loadScannerPerf(),
-                    window.scannerManager?.loadScannerAdmissionConfig?.(),
-                    window.scannerManager?.updateStatus?.()
-                ]);
-            } else {
-                this.showToast('模板应用失败', data.message || '应用配置模板失败', 'error');
-            }
-        } catch (e) {
-            this.showToast('网络错误', '应用配置模板请求失败', 'error');
-        } finally {
-            this.hideOverlay();
-        }
-    }
-
     async executeResetConfig() {
         const token = sessionStorage.getItem('auth_token');
         if (!token) {
@@ -5295,7 +5144,11 @@ class TradingMonitor {
             const stamp = new Date().toISOString().replace(/[:.]/g, '-');
             this.downloadJsonFile(`quant-config-backup-${stamp}.json`, data.backup);
             const counts = data.backup.counts || {};
-            this.showToast('备份已导出', `已导出 ${Number(counts.runtime || 0)} 个运行时配置、${Number(counts.startup || 0)} 个启动配置和 ${Number(counts.account || 0)} 个账户配置，密钥未包含在备份中`, 'success');
+            const extraParts = [];
+            if (counts.portfolio) extraParts.push('组合 AI');
+            if (counts.quant) extraParts.push('多策略量化');
+            const extraText = extraParts.length ? `及 ${extraParts.join('、')} 配置` : '';
+            this.showToast('备份已导出', `已导出 v${data.backup.version || 3} 备份：${Number(counts.runtime || 0)} 项运行参数、${Number(counts.startup || 0)} 项启动配置、${Number(counts.account || 0)} 项账户风控${extraText}（不含密钥）`, 'success');
         } catch (e) {
             this.showToast('导出失败', e?.message || '导出配置备份失败', 'error');
         } finally {
@@ -5325,18 +5178,37 @@ class TradingMonitor {
         }
     }
 
-    openConfigBackupImportConfirm(backup, fileName = '') {
+    async openConfigBackupImportConfirm(backup, fileName = '') {
         if (!this.isLoggedIn) {
             this.showToast('ERROR', '请先登录', 'error');
             return;
         }
         this.pendingConfigBackup = backup;
-        this.renderConfigBackupImportPreview(backup, fileName);
+        this.renderConfigBackupImportPreview(backup, fileName, null, '正在计算与当前配置的真实差异…');
         const phrase = document.getElementById('config-backup-import-phrase');
         if (phrase) phrase.value = '';
         const modal = document.getElementById('config-backup-import-modal');
         if (modal) modal.classList.add('show');
         setTimeout(() => phrase?.focus(), 0);
+
+        const token = sessionStorage.getItem('auth_token');
+        if (!token) return;
+        try {
+            const res = await fetch('/api/config/backup/preview', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                body: JSON.stringify({ backup }),
+            });
+            if (this.handleAuthFailureResponse(res)) return;
+            const data = await res.json();
+            if (!data.success) {
+                this.renderConfigBackupImportPreview(backup, fileName, null, `校验未通过：${data.message || '备份格式无效'}`);
+                return;
+            }
+            this.renderConfigBackupImportPreview(backup, fileName, data.preview || null, null);
+        } catch (e) {
+            this.renderConfigBackupImportPreview(backup, fileName, null, `差异预览加载失败：${e?.message || '网络错误'}`);
+        }
     }
 
     closeConfigBackupImportConfirm() {
@@ -5344,7 +5216,7 @@ class TradingMonitor {
         if (modal) modal.classList.remove('show');
     }
 
-    renderConfigBackupImportPreview(backup, fileName = '') {
+    renderConfigBackupImportPreview(backup, fileName = '', diffPreview = null, statusNote = null) {
         const preview = document.getElementById('config-backup-import-preview');
         if (!preview) return;
         const runtimeCount = backup?.runtimeConfig && typeof backup.runtimeConfig === 'object'
@@ -5353,17 +5225,47 @@ class TradingMonitor {
         const accountCount = backup?.accountConfig && typeof backup.accountConfig === 'object'
             ? Object.keys(backup.accountConfig).length
             : 0;
-        const secretCount = Array.isArray(backup?.excludedSecretKeys) ? backup.excludedSecretKeys.length : 0;
-        preview.textContent = [
+        const startupCount = backup?.startupConfig && typeof backup.startupConfig === 'object'
+            ? Object.keys(backup.startupConfig).length
+            : 0;
+        const lines = [
             `文件：${fileName || '--'}`,
             `格式：${backup?.format || '--'} v${backup?.version || '--'}`,
             `导出时间：${backup?.exportedAt || '--'}`,
-            `运行时配置：${runtimeCount} 项`,
-            `账户风控配置：${accountCount} 项`,
-            `启动配置：${Object.keys(backup?.startupConfig || {}).length} 项（导入后需重载或重启）`,
-            backup?.scope || "不含密钥和业务数据",
-            `导出时排除密钥：${secretCount} 类`
-        ].join('\n');
+            `包含段：运行参数 ${runtimeCount} 项 | 启动配置 ${startupCount} 项 | 账户风控 ${accountCount} 项${backup?.portfolioConfig ? ' | 组合 AI' : ''}${backup?.quantConfig ? ' | 多策略量化' : ''}`,
+        ];
+        if (statusNote) {
+            lines.push('', statusNote);
+        } else if (diffPreview) {
+            const c = diffPreview.counts || {};
+            lines.push(
+                '',
+                `真实差异汇总：共 ${Number(diffPreview.changedCount || 0)} 项将发生变化` +
+                `（运行 ${Number(c.changedRuntime || 0)}、启动 ${Number(c.changedStartup || 0)}、账户 ${Number(c.changedAccount || 0)}` +
+                `${c.changedPortfolioFields ? `、组合 AI ${c.changedPortfolioFields} 字段` : ''}` +
+                `${c.changedQuantFields ? `、多策略量化 ${c.changedQuantFields} 字段` : ''}）`,
+                `启动项生效方式：可自动热重载 ${Number(diffPreview.autoReloadableStartupCount || 0)} 项，需重启生效 ${Number(diffPreview.restartRequiredStartupCount || 0)} 项`,
+            );
+            if (Array.isArray(diffPreview.downgradedKeys) && diffPreview.downgradedKeys.length) {
+                lines.push(`安全降级项（禁止备份绕过实盘双闸门）：${diffPreview.downgradedKeys.join(', ')}`);
+            }
+            if (Array.isArray(diffPreview.skippedKeys) && diffPreview.skippedKeys.length) {
+                lines.push(`将安全跳过（已退役/未知/密钥）${diffPreview.skippedKeys.length} 项：${diffPreview.skippedKeys.slice(0, 12).join(', ')}${diffPreview.skippedKeys.length > 12 ? '…' : ''}`);
+            }
+            if (Array.isArray(diffPreview.sampleChanges) && diffPreview.sampleChanges.length) {
+                lines.push('', '变更明细预览：');
+                for (const item of diffPreview.sampleChanges.slice(0, 16)) {
+                    const tag = item.section === 'startup' ? (item.reloadable ? '[热重载]' : '[需重启]') : `[${item.section}]`;
+                    lines.push(`  ${tag} ${item.key}: ${item.before} -> ${item.after}`);
+                }
+                if (diffPreview.changedCount > 16) {
+                    lines.push(`  … 其余 ${diffPreview.changedCount - 16} 项变更将在确认后一并写入`);
+                }
+            } else {
+                lines.push('', '当前系统配置与该备份完全一致，无差异项。');
+            }
+        }
+        preview.textContent = lines.join('\n');
     }
 
     async importConfigBackup() {
@@ -5393,10 +5295,13 @@ class TradingMonitor {
                 const skipped = Array.isArray(data.skippedKeys) && data.skippedKeys.length
                     ? `；已跳过 ${data.skippedKeys.length} 项`
                     : '';
+                const reloaded = Number(data.reloadedStartupCount || 0) > 0
+                    ? `；热重载启动项 ${data.reloadedStartupCount} 项`
+                    : '';
                 const stopped = Array.isArray(data.stoppedServices) && data.stoppedServices.length
                     ? `；已停止 ${data.stoppedServices.length} 个服务`
                     : '';
-                this.showToast('导入完成', `${data.message || '配置备份已导入'}，共更新 ${data.updatedCount || 0} 项${skipped}${stopped}`, 'success');
+                this.showToast('导入完成', `${data.message || '配置备份已导入'}，共更新 ${data.updatedCount || 0} 项${reloaded}${skipped}${stopped}`, 'success');
                 this.pendingConfigBackup = null;
                 await Promise.allSettled([
                     this.loadRuntimeConfig(),
@@ -5404,8 +5309,11 @@ class TradingMonitor {
                     this.loadNewsInsightStatus({ silent: true }),
                     this.loadOperationMode(),
                     window.scannerManager?.loadScannerAdmissionConfig?.(),
-                    window.scannerManager?.updateStatus?.()
+                    window.scannerManager?.updateStatus?.(),
+                    window.AdvancedSettings?.load?.(),
+                    window.ConfigQuickCopilot?.refresh?.(),
                 ]);
+                window.dispatchEvent(new CustomEvent('quant:config-updated', { detail: { source: 'backup_import' } }));
             } else {
                 this.showToast('导入失败', data.message || '导入配置备份失败', 'error');
             }
@@ -6237,7 +6145,12 @@ class TradingMonitor {
         document.getElementById('news-insight-refresh')?.addEventListener('click', () => this.runNewsInsightNow());
         document.getElementById('news-calendar-sync')?.addEventListener('click', () => this.syncMacroCalendarNow());
         document.getElementById('init-data-btn')?.addEventListener('click', () => this.openInitializeDataConfirm());
-        document.getElementById('config-template-btn')?.addEventListener('click', () => this.openConfigTemplateConfirm());
+        document.getElementById('config-goto-quick-presets-btn')?.addEventListener('click', () => {
+            const quickTabBtn = document.querySelector('#config-categories .tab-btn[data-tab="tab-quick-setup"]');
+            if (quickTabBtn) quickTabBtn.click();
+            const presets = document.getElementById('qs-presets-grid');
+            if (presets) setTimeout(() => presets.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+        });
         document.getElementById('config-backup-export-btn')?.addEventListener('click', () => this.exportConfigBackup());
         document.getElementById('config-backup-import-btn')?.addEventListener('click', () => this.openConfigBackupFilePicker());
         document.getElementById('config-backup-file')?.addEventListener('change', (event) => this.handleConfigBackupFileSelect(event));
@@ -6268,12 +6181,6 @@ class TradingMonitor {
         const resetConfigConfirm = document.getElementById('reset-config-confirm');
         if (resetConfigCancel) resetConfigCancel.onclick = () => this.closeResetConfigConfirm();
         if (resetConfigConfirm) resetConfigConfirm.onclick = () => this.executeResetConfig();
-        const configTemplateSelect = document.getElementById('config-template-select');
-        const configTemplateCancel = document.getElementById('config-template-cancel');
-        const configTemplateConfirm = document.getElementById('config-template-confirm');
-        if (configTemplateSelect) configTemplateSelect.onchange = () => this.updateConfigTemplatePreview();
-        if (configTemplateCancel) configTemplateCancel.onclick = () => this.closeConfigTemplateConfirm();
-        if (configTemplateConfirm) configTemplateConfirm.onclick = () => this.executeApplyConfigTemplate();
         const configBackupImportCancel = document.getElementById('config-backup-import-cancel');
         const configBackupImportConfirm = document.getElementById('config-backup-import-confirm');
         if (configBackupImportCancel) configBackupImportCancel.onclick = () => this.closeConfigBackupImportConfirm();
@@ -9524,11 +9431,8 @@ class TradingMonitor {
             setChk('cfg-POSITION_CYCLE_REQUIRE_HEDGE_INTENT', cfg.POSITION_CYCLE_REQUIRE_HEDGE_INTENT || { value: 'true' });
             setVal('cfg-POSITION_CYCLE_TRANSITION_SOURCE_REDUCE_PERCENT', cfg.POSITION_CYCLE_TRANSITION_SOURCE_REDUCE_PERCENT);
             // 信号参数
-            setChk('cfg-ENABLE_SIGNAL_TRIGGER', cfg.ENABLE_SIGNAL_TRIGGER);
             setVal('cfg-SIGNAL_CHECK_INTERVAL_SECONDS', cfg.SIGNAL_CHECK_INTERVAL_SECONDS);
             setVal('cfg-SIGNAL_COOLDOWN_SECONDS', cfg.SIGNAL_COOLDOWN_SECONDS);
-            // 中文注释：持仓突破冷却（秒）
-            setVal('cfg-POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS', cfg.POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS);
             setVal('cfg-AI_MAX_OUTPUT_TOKENS', cfg.AI_MAX_OUTPUT_TOKENS);
             setVal('cfg-AI_MAX_STEPS', cfg.AI_MAX_STEPS);
             setVal('cfg-AI_TEMPERATURE', cfg.AI_TEMPERATURE);
@@ -9567,31 +9471,19 @@ class TradingMonitor {
                     ? '已配置（留空保存不覆盖当前 Key）'
                     : '未配置；填写 32 位免费 FRED API Key 以同步 CPI/非农';
             }
-            setVal('cfg-SIGNAL_MIN_CYCLES_COOLDOWN', cfg.SIGNAL_MIN_CYCLES_COOLDOWN);
-            setVal('cfg-PRICE_SPIKE_PERCENT', cfg.PRICE_SPIKE_PERCENT);
-            setVal('cfg-VOLUME_SPIKE_MULTIPLIER', cfg.VOLUME_SPIKE_MULTIPLIER);
-            setChk('cfg-MACD_CROSS_ENABLED', cfg.MACD_CROSS_ENABLED);
-            setVal('cfg-MACD_MIN_ABS', cfg.MACD_MIN_ABS);
-            setVal('cfg-SIGNAL_PRICE_VOLUME_TIMEFRAME', cfg.SIGNAL_PRICE_VOLUME_TIMEFRAME);
-            setVal('cfg-SIGNAL_MACD_TIMEFRAME', cfg.SIGNAL_MACD_TIMEFRAME);
             // 入场门槛
             setChk('cfg-ENABLE_REGIME_GATE', cfg.ENABLE_REGIME_GATE);
             setVal('cfg-REGIME_SCORE_THRESHOLD', cfg.REGIME_SCORE_THRESHOLD);
             setVal('cfg-OPEN_MAX_SPREAD', cfg.OPEN_MAX_SPREAD);
             setChk('cfg-EXECUTION_MARKET_GATE_ENABLED', cfg.EXECUTION_MARKET_GATE_ENABLED);
-            setVal('cfg-EXECUTION_CHOP_ADX_BLOCK_BELOW', cfg.EXECUTION_CHOP_ADX_BLOCK_BELOW);
             setVal('cfg-EXECUTION_BREAKOUT_MIN_REALTIME_VOLUME_RATIO', cfg.EXECUTION_BREAKOUT_MIN_REALTIME_VOLUME_RATIO);
             setVal('cfg-EXECUTION_SHORT_RSI7_FLOOR', cfg.EXECUTION_SHORT_RSI7_FLOOR);
             setVal('cfg-EXECUTION_LONG_RSI7_CEILING', cfg.EXECUTION_LONG_RSI7_CEILING);
             setVal('cfg-EXECUTION_MARKET_GATE_RETRY_MINUTES', cfg.EXECUTION_MARKET_GATE_RETRY_MINUTES);
             setVal('cfg-OPEN_LIQUIDITY_DEPTH_MULTIPLIER', cfg.OPEN_LIQUIDITY_DEPTH_MULTIPLIER);
-            setVal('cfg-SCANNER_DIRECT_OPEN_DEPTH_MULTIPLIER', cfg.SCANNER_DIRECT_OPEN_DEPTH_MULTIPLIER);
-            setChk('cfg-SCANNER_DIRECT_OPEN_USE_ENTRY_WINDOW', cfg.SCANNER_DIRECT_OPEN_USE_ENTRY_WINDOW);
             setChk('cfg-SCANNER_DECISION_SYMBOL_SCOPE_ENABLED', cfg.SCANNER_DECISION_SYMBOL_SCOPE_ENABLED);
-            setChk('cfg-SCANNER_SHORT_CYCLE_LLM_FALLBACK_ENABLED', cfg.SCANNER_SHORT_CYCLE_LLM_FALLBACK_ENABLED);
             setVal('cfg-SCANNER_LOW_LIQUIDITY_MIN_GRADE', cfg.SCANNER_LOW_LIQUIDITY_MIN_GRADE || { value: 'S' });
             setVal('cfg-SCANNER_GATE_EVENT_RETENTION_ROWS', cfg.SCANNER_GATE_EVENT_RETENTION_ROWS || { value: 20000 });
-            setVal('cfg-SCANNER_SIGNAL_ATTRIBUTION_RETENTION_ROWS', cfg.SCANNER_SIGNAL_ATTRIBUTION_RETENTION_ROWS || { value: 10000 });
             setVal('cfg-MARKET_GATE_PROFILE_MODE', cfg.MARKET_GATE_PROFILE_MODE || { value: 'auto' });
             setChk('cfg-TESTNET_GATE_RELAXED', cfg.TESTNET_GATE_RELAXED || { value: 'true' });
             setVal('cfg-TESTNET_DEPTH_MULTIPLIER_CAP', cfg.TESTNET_DEPTH_MULTIPLIER_CAP);
@@ -9662,12 +9554,6 @@ class TradingMonitor {
             setVal('cfg-FUNDING_RATE_WARNING_PERCENT', cfg.FUNDING_RATE_WARNING_PERCENT);
             setVal('cfg-FUNDING_RATE_CRITICAL_PERCENT', cfg.FUNDING_RATE_CRITICAL_PERCENT);
             setChk('cfg-FUNDING_RATE_TRIGGER_AI_REVIEW', cfg.FUNDING_RATE_TRIGGER_AI_REVIEW);
-            // 回测模拟范围
-            setChk('cfg-BACKTEST_SIMULATE_PARTIAL_PROFIT', cfg.BACKTEST_SIMULATE_PARTIAL_PROFIT);
-            setChk('cfg-BACKTEST_SIMULATE_TRAILING_STOP', cfg.BACKTEST_SIMULATE_TRAILING_STOP);
-            setChk('cfg-BACKTEST_SIMULATE_STOP_LOSS', cfg.BACKTEST_SIMULATE_STOP_LOSS);
-            setChk('cfg-BACKTEST_SIMULATE_DYNAMIC_REDUCE', cfg.BACKTEST_SIMULATE_DYNAMIC_REDUCE);
-            setChk('cfg-BACKTEST_SIMULATE_PYRAMID_ADD', cfg.BACKTEST_SIMULATE_PYRAMID_ADD);
             this.updateConfigDependencyGroups();
             this.markRuntimeConfigScopesClean('已加载');
             if (loadStatus) loadStatus.textContent = '';
@@ -10110,7 +9996,6 @@ class TradingMonitor {
             setVal('dp-exit-review-timeout_ms', rev.timeout_ms ?? 20000);
             setVal('dp-exit-review-cooldown_minutes', rev.cooldown_minutes ?? 30);
             setChk('dp-arbiter-enabled', arb.enabled !== false);
-            setChk('dp-arbiter-enforce', !!arb.enforce);
             setVal('dp-arbiter-recent_limit', arb.recent_limit ?? 50);
             setVal('dp-arbiter-retention_rows', arb.retention_rows ?? 5000);
             this.markConfigScopeClean('tab-dynamic-position', '已加载');
@@ -10198,7 +10083,6 @@ class TradingMonitor {
             },
             tradeActionArbiter: {
                 enabled: chk('dp-arbiter-enabled'),
-                enforce: chk('dp-arbiter-enforce'),
                 recent_limit: Number(val('dp-arbiter-recent_limit') || '0') || 50,
                 retention_rows: Number(val('dp-arbiter-retention_rows') || '0') || 5000,
             }
@@ -10250,6 +10134,7 @@ class TradingMonitor {
             el.disabled = !!readonly;
         });
         panel.querySelectorAll('.config-save-action').forEach(btn => {
+            if (btn.getAttribute('data-readonly-exempt') === '1') return;
             btn.disabled = !!readonly;
         });
         const loadBtn = document.getElementById('cfg-load');
@@ -10357,12 +10242,9 @@ class TradingMonitor {
             POSITION_CYCLE_MIN_MARGIN_USDT: numberOrDefault('cfg-POSITION_CYCLE_MIN_MARGIN_USDT', 10),
             POSITION_CYCLE_REQUIRE_HEDGE_INTENT: document.getElementById('cfg-POSITION_CYCLE_REQUIRE_HEDGE_INTENT')?.checked ? 'true' : 'false',
             POSITION_CYCLE_TRANSITION_SOURCE_REDUCE_PERCENT: numberOrDefault('cfg-POSITION_CYCLE_TRANSITION_SOURCE_REDUCE_PERCENT', 50),
-            // 信号参数
-            ENABLE_SIGNAL_TRIGGER: document.getElementById('cfg-ENABLE_SIGNAL_TRIGGER')?.checked ? 'true' : 'false',
+            // 信号与 AI 调用参数
             SIGNAL_CHECK_INTERVAL_SECONDS: Number(val('cfg-SIGNAL_CHECK_INTERVAL_SECONDS') || '0') || 10,
             SIGNAL_COOLDOWN_SECONDS: Number(val('cfg-SIGNAL_COOLDOWN_SECONDS') || '0') || 60,
-            // 中文注释：持仓突破写入/触发冷却秒数
-            POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS: Number(val('cfg-POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS') || '0') || 600,
             AI_MAX_OUTPUT_TOKENS: Number(val('cfg-AI_MAX_OUTPUT_TOKENS') || '0') || 8192,
             AI_MAX_STEPS: Number(val('cfg-AI_MAX_STEPS') || '0') || 20,
             AI_TEMPERATURE: Number(val('cfg-AI_TEMPERATURE') || '0.4'),
@@ -10395,31 +10277,19 @@ class TradingMonitor {
             MACRO_CALENDAR_FOREX_FACTORY_ENABLED: document.getElementById('cfg-MACRO_CALENDAR_FOREX_FACTORY_ENABLED')?.checked ? 'true' : 'false',
             MACRO_CALENDAR_MANUAL_EVENTS: val('cfg-MACRO_CALENDAR_MANUAL_EVENTS') || '',
             ...(secretVal('cfg-FRED_API_KEY') ? { FRED_API_KEY: secretVal('cfg-FRED_API_KEY') } : {}),
-            SIGNAL_MIN_CYCLES_COOLDOWN: Number(val('cfg-SIGNAL_MIN_CYCLES_COOLDOWN') || '0') || 1,
-            PRICE_SPIKE_PERCENT: Number(val('cfg-PRICE_SPIKE_PERCENT') || '0') || 1,
-            VOLUME_SPIKE_MULTIPLIER: Number(val('cfg-VOLUME_SPIKE_MULTIPLIER') || '0') || 2,
-            MACD_CROSS_ENABLED: document.getElementById('cfg-MACD_CROSS_ENABLED')?.checked ? 'true' : 'false',
-            MACD_MIN_ABS: Number(val('cfg-MACD_MIN_ABS') || '0') || 0.3,
-            SIGNAL_PRICE_VOLUME_TIMEFRAME: val('cfg-SIGNAL_PRICE_VOLUME_TIMEFRAME'),
-            SIGNAL_MACD_TIMEFRAME: val('cfg-SIGNAL_MACD_TIMEFRAME'),
             // 入场门槛
             ENABLE_REGIME_GATE: document.getElementById('cfg-ENABLE_REGIME_GATE')?.checked ? 'true' : 'false',
             REGIME_SCORE_THRESHOLD: Number(val('cfg-REGIME_SCORE_THRESHOLD') || '0') || 35,
             OPEN_MAX_SPREAD: Number(val('cfg-OPEN_MAX_SPREAD') || '0') || 3,
             EXECUTION_MARKET_GATE_ENABLED: document.getElementById('cfg-EXECUTION_MARKET_GATE_ENABLED')?.checked ? 'true' : 'false',
-            EXECUTION_CHOP_ADX_BLOCK_BELOW: Number(val('cfg-EXECUTION_CHOP_ADX_BLOCK_BELOW') || '0') || 15,
             EXECUTION_BREAKOUT_MIN_REALTIME_VOLUME_RATIO: Number(val('cfg-EXECUTION_BREAKOUT_MIN_REALTIME_VOLUME_RATIO') || '0') || 1,
             EXECUTION_SHORT_RSI7_FLOOR: Number(val('cfg-EXECUTION_SHORT_RSI7_FLOOR') || '0') || 35,
             EXECUTION_LONG_RSI7_CEILING: Number(val('cfg-EXECUTION_LONG_RSI7_CEILING') || '0') || 65,
             EXECUTION_MARKET_GATE_RETRY_MINUTES: Number(val('cfg-EXECUTION_MARKET_GATE_RETRY_MINUTES') || '0') || 30,
             OPEN_LIQUIDITY_DEPTH_MULTIPLIER: Number(val('cfg-OPEN_LIQUIDITY_DEPTH_MULTIPLIER') || '0') || 5,
-            SCANNER_DIRECT_OPEN_DEPTH_MULTIPLIER: Number(val('cfg-SCANNER_DIRECT_OPEN_DEPTH_MULTIPLIER') || '0') || 2,
-            SCANNER_DIRECT_OPEN_USE_ENTRY_WINDOW: document.getElementById('cfg-SCANNER_DIRECT_OPEN_USE_ENTRY_WINDOW')?.checked ? 'true' : 'false',
             SCANNER_DECISION_SYMBOL_SCOPE_ENABLED: document.getElementById('cfg-SCANNER_DECISION_SYMBOL_SCOPE_ENABLED')?.checked ? 'true' : 'false',
-            SCANNER_SHORT_CYCLE_LLM_FALLBACK_ENABLED: document.getElementById('cfg-SCANNER_SHORT_CYCLE_LLM_FALLBACK_ENABLED')?.checked ? 'true' : 'false',
             SCANNER_LOW_LIQUIDITY_MIN_GRADE: val('cfg-SCANNER_LOW_LIQUIDITY_MIN_GRADE') || 'S',
             SCANNER_GATE_EVENT_RETENTION_ROWS: Number(val('cfg-SCANNER_GATE_EVENT_RETENTION_ROWS') || '0') || 20000,
-            SCANNER_SIGNAL_ATTRIBUTION_RETENTION_ROWS: Number(val('cfg-SCANNER_SIGNAL_ATTRIBUTION_RETENTION_ROWS') || '0') || 10000,
             MARKET_GATE_PROFILE_MODE: val('cfg-MARKET_GATE_PROFILE_MODE') || 'auto',
             TESTNET_GATE_RELAXED: document.getElementById('cfg-TESTNET_GATE_RELAXED')?.checked ? 'true' : 'false',
             TESTNET_DEPTH_MULTIPLIER_CAP: Number(val('cfg-TESTNET_DEPTH_MULTIPLIER_CAP') || '0') || 1,
@@ -10499,12 +10369,6 @@ class TradingMonitor {
             FUNDING_RATE_WARNING_PERCENT: Number(val('cfg-FUNDING_RATE_WARNING_PERCENT') || '0') || -0.5,
             FUNDING_RATE_CRITICAL_PERCENT: Number(val('cfg-FUNDING_RATE_CRITICAL_PERCENT') || '0') || -1.0,
             FUNDING_RATE_TRIGGER_AI_REVIEW: document.getElementById('cfg-FUNDING_RATE_TRIGGER_AI_REVIEW')?.checked ? 'true' : 'false',
-            // 回测模拟范围
-            BACKTEST_SIMULATE_PARTIAL_PROFIT: document.getElementById('cfg-BACKTEST_SIMULATE_PARTIAL_PROFIT')?.checked ? 'true' : 'false',
-            BACKTEST_SIMULATE_TRAILING_STOP: document.getElementById('cfg-BACKTEST_SIMULATE_TRAILING_STOP')?.checked ? 'true' : 'false',
-            BACKTEST_SIMULATE_STOP_LOSS: document.getElementById('cfg-BACKTEST_SIMULATE_STOP_LOSS')?.checked ? 'true' : 'false',
-            BACKTEST_SIMULATE_DYNAMIC_REDUCE: document.getElementById('cfg-BACKTEST_SIMULATE_DYNAMIC_REDUCE')?.checked ? 'true' : 'false',
-            BACKTEST_SIMULATE_PYRAMID_ADD: document.getElementById('cfg-BACKTEST_SIMULATE_PYRAMID_ADD')?.checked ? 'true' : 'false',
         };
         document.querySelectorAll('[data-dashboard-setting]').forEach(el => {
             const key = el.id.replace(/^cfg-/, '');

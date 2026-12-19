@@ -46,7 +46,7 @@ export interface QuickPresetDefinition {
   name: string;
   badge: string;
   description: string;
-  tone: "safe" | "steady" | "balanced" | "shield";
+  tone: "safe" | "steady" | "balanced" | "shield" | "equity";
   updates: Record<string, string>;
 }
 
@@ -90,7 +90,7 @@ export interface ConfigHealthFinding {
 export interface ConfigQuickSnapshot {
   id: string;
   createdAt: string;
-  source: "preset" | "health_fix" | "quick_control" | "copilot" | "rollback";
+  source: "preset" | "health_fix" | "quick_control" | "copilot" | "rollback" | "backup_import";
   summary: string;
   previousValues: Record<string, string>;
   appliedValues: Record<string, string>;
@@ -102,6 +102,16 @@ export interface ConfigCopilotRuntimeContext {
   activePositions?: number;
   capitalDriftPercent?: number | null;
   capitalNeedsAttention?: boolean;
+  engines?: {
+    portfolioMode?: string;
+    quant15mEnabled?: boolean;
+    quant15mExecution?: string;
+    midterm4hEnabled?: boolean;
+    usEquityEnabled?: boolean;
+    usEquityDecisionMode?: string;
+    tradingLoopsEnabled?: boolean;
+    scannerRunning?: boolean;
+  };
   recent7dSummary?: {
     totalTrades: number;
     winRatePct: number | null;
@@ -152,7 +162,7 @@ export interface ConfigCopilotResult {
 }
 
 /** Hard-forbidden keys that Quick Setup / AI Copilot may NEVER touch. */
-const FORBIDDEN_KEY_PATTERN = /(API_KEY|API_SECRET|PASSPHRASE|PASSWORD|TOKEN|WEBHOOK|SECRET|USE_TESTNET|EXCHANGE|BASE_URL|DATABASE|HALT|RESET_DATA)/i;
+const FORBIDDEN_KEY_PATTERN = /(?:^|_)(API_KEY|API_SECRET|PASSPHRASE|PASSWORD|BOT_TOKEN|AUTH_TOKEN|ACCESS_TOKEN|TOKEN_TTL|WEBHOOK|SECRET|USE_TESTNET|EXCHANGE|BASE_URL|DATABASE|HALT|RESET_DATA|LIVE_ENABLED)(?:_|$)/i;
 
 const QUICK_RUNTIME_FIELDS: QuickFieldDefinition[] = [
   {
@@ -249,17 +259,54 @@ const QUICK_RUNTIME_FIELDS: QuickFieldDefinition[] = [
     riskRule: "higher_riskier",
   },
   {
+    key: "TRADING_LOOPS_ENABLED",
+    label: "自动交易循环总开关",
+    help: "控制 AI 循环、扫描桥接等自动调度总开关；关闭后不再主动触发新调度，已开仓位原生止损仍由交易所托管。",
+    tab: "tab-ai-loop",
+    group: "ai_loop",
+    storage: "runtime",
+    effect: "immediate",
+    type: "boolean",
+    defaultValue: "false",
+    optionLabels: { true: "开启调度", false: "暂停调度" },
+    riskRule: "false_safer",
+  },
+  {
     key: "TRADING_STRATEGY",
     label: "AI 决策风格",
-    help: "控制 AI 循环开仓的激进程度：ai-autonomous AI 自主、conservative 保守、balanced 平衡、aggressive 积极。",
+    help: "控制 AI 循环开仓的策略风格与激进程度，支持 11 种完整内置风格。",
     tab: "tab-ai-loop",
     group: "ai_loop",
     storage: "runtime",
     effect: "immediate",
     type: "select",
     defaultValue: "ai-autonomous",
-    options: ["ai-autonomous", "conservative", "balanced", "aggressive"],
-    optionLabels: { "ai-autonomous": "AI 自主", conservative: "保守", balanced: "平衡", aggressive: "积极" },
+    options: [
+      "ai-autonomous",
+      "conservative",
+      "balanced",
+      "aggressive",
+      "aggressive-team",
+      "ultra-short",
+      "swing-trend",
+      "medium-long",
+      "rebate-farming",
+      "scanner-driven",
+      "alpha-beta",
+    ],
+    optionLabels: {
+      "ai-autonomous": "AI 自主",
+      conservative: "稳健保守",
+      balanced: "平衡",
+      aggressive: "积极激进",
+      "aggressive-team": "激进团",
+      "ultra-short": "超短线",
+      "swing-trend": "波段趋势",
+      "medium-long": "中长线",
+      "rebate-farming": "返佣套利",
+      "scanner-driven": "市场扫描",
+      "alpha-beta": "Alpha-Beta",
+    },
     riskRule: "strategy_style",
   },
   {
@@ -276,6 +323,34 @@ const QUICK_RUNTIME_FIELDS: QuickFieldDefinition[] = [
     max: 240,
     integer: true,
     riskRule: "lower_riskier",
+  },
+  {
+    key: "MACRO_CALENDAR_ENABLED",
+    label: "启用宏观事件日历同步",
+    help: "同步 FOMC / CPI / 非农 / PCE 等宏观财经事件窗口，为事件风险拦截提供数据源。",
+    tab: "tab-news-insight",
+    group: "news",
+    storage: "runtime",
+    effect: "immediate",
+    type: "boolean",
+    defaultValue: "true",
+    optionLabels: { true: "开启", false: "关闭" },
+    riskRule: "true_safer",
+  },
+  {
+    key: "EVENT_RISK_MODE",
+    label: "宏观事件风险拦截模式",
+    help: "高影响宏观数据发布前后的开仓护栏：off 关闭、shadow 仅记录提醒、enforce 窗口内拦截新开仓。",
+    tab: "tab-news-insight",
+    group: "news",
+    storage: "runtime",
+    effect: "immediate",
+    type: "select",
+    defaultValue: "shadow",
+    options: ["off", "shadow", "enforce"],
+    optionLabels: { off: "关闭", shadow: "影子提醒", enforce: "窗口拦截新仓" },
+    riskRule: "gate_mode",
+    featured: true,
   },
   {
     key: "SYMBOL_LOSS_COOLDOWN_ENABLED",
@@ -304,6 +379,162 @@ const QUICK_RUNTIME_FIELDS: QuickFieldDefinition[] = [
     max: 10080,
     integer: true,
     riskRule: "lower_riskier",
+  },
+  {
+    key: "PYRAMID_BREAKEVEN_BUFFER_PCT",
+    label: "加仓保本缓冲比例（%）",
+    help: "金字塔加仓后上移保本止损的缓冲百分比，覆盖手续费与滑点。",
+    tab: "tab-dynamic-position",
+    group: "dynamic_position",
+    storage: "runtime",
+    effect: "immediate",
+    type: "number",
+    defaultValue: "0.1",
+    min: 0,
+    max: 5,
+    integer: false,
+    riskRule: "neutral",
+  },
+  {
+    key: "DYNREDUCE_PROFIT_RUNNER_ENABLED",
+    label: "盈利趋势持仓保护",
+    help: "开启后允许盈利趋势仓在减仓评分略高时继续让利润奔跑（不解除硬止损）。",
+    tab: "tab-dynamic-position",
+    group: "dynamic_position",
+    storage: "runtime",
+    effect: "immediate",
+    type: "boolean",
+    defaultValue: "false",
+    optionLabels: { true: "开启", false: "关闭" },
+    riskRule: "neutral",
+  },
+  {
+    key: "DYNREDUCE_PROFIT_THRESHOLD_RELIEF",
+    label: "盈利减仓阈值调整",
+    help: "盈利持仓使用的动态减仓阈值宽容度（0–0.5），0 表示不放宽。",
+    tab: "tab-dynamic-position",
+    group: "dynamic_position",
+    storage: "runtime",
+    effect: "immediate",
+    type: "number",
+    defaultValue: "0.15",
+    min: 0,
+    max: 0.5,
+    integer: false,
+    riskRule: "higher_riskier",
+  },
+  {
+    key: "LOW_EFFICIENCY_EXIT_PROFIT_EXEMPT_ENABLED",
+    label: "盈利仓低效退出豁免",
+    help: "允许处于盈利状态的趋势持仓豁免低效率时间退出，减少过早平仓。",
+    tab: "tab-dynamic-position",
+    group: "dynamic_position",
+    storage: "runtime",
+    effect: "immediate",
+    type: "boolean",
+    defaultValue: "false",
+    optionLabels: { true: "开启", false: "关闭" },
+    riskRule: "neutral",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_ENABLED",
+    label: "启用币安美股永续模块",
+    help: "开启/暂停币安美股永续三引擎独立调度（实盘真单仍受独立双闸门保护）。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "boolean",
+    defaultValue: "false",
+    optionLabels: { true: "开启", false: "关闭" },
+    riskRule: "false_safer",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_DECISION_MODE",
+    label: "美股永续决策模式",
+    help: "quant_only 纯三引擎量化直通（0 AI 成本）、quant_ai 量化信号+AI 裁决、ai_only 仅 AI 组合。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "select",
+    defaultValue: "quant_ai",
+    options: ["quant_only", "quant_ai", "ai_only"],
+    optionLabels: { quant_only: "纯量化直通", quant_ai: "量化 + AI 裁决", ai_only: "仅 AI 组合" },
+    riskRule: "neutral",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE",
+    label: "美股盘前环境闸门",
+    help: "盘前波动与 5 日方向过滤：off 关闭、balanced 低波 0.5x 缩仓、strict 死水日暂停。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "select",
+    defaultValue: "balanced",
+    options: ["off", "balanced", "strict"],
+    optionLabels: { off: "关闭", balanced: "均衡（低波 0.5x）", strict: "严格（死水日暂停）" },
+    riskRule: "gate_mode",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+    label: "美股周末防跳空策略",
+    help: "防范美股休市期间跳空风险：allow 不限制、block_new 周五尾盘禁开新仓、close_before_weekend 周五尾盘自动平仓。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "select",
+    defaultValue: "block_new",
+    options: ["allow", "block_new", "close_before_weekend"],
+    optionLabels: { allow: "不限制", block_new: "周五尾盘禁开新仓", close_before_weekend: "周五尾盘自动平仓" },
+    riskRule: "gate_mode",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_RISK_PERCENT",
+    label: "美股单笔风险预算（%）",
+    help: "美股永续单笔交易止损风险占预算比例（0.1%–2.0%）。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "number",
+    defaultValue: "1",
+    min: 0.1,
+    max: 2,
+    integer: false,
+    riskRule: "higher_riskier",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
+    label: "美股最大并发持仓数",
+    help: "美股永续三引擎共享的最大同时持仓上限（1–10）。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "number",
+    defaultValue: "3",
+    min: 1,
+    max: 10,
+    integer: true,
+    riskRule: "higher_riskier",
+  },
+  {
+    key: "TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
+    label: "美股移动保本触发倍数（R）",
+    help: "美股永续浮盈达到该 R 倍数时自动上移止损至保本位（0=关闭）。",
+    tab: "tab-stock-advanced",
+    group: "stock",
+    storage: "runtime",
+    effect: "immediate",
+    type: "number",
+    defaultValue: "1.5",
+    min: 0,
+    max: 5,
+    integer: false,
+    riskRule: "higher_riskier",
   },
 ];
 
@@ -373,16 +604,21 @@ export const QUICK_COPILOT_FIELDS: QuickFieldDefinition[] = [
 const QUICK_FIELD_MAP = new Map(QUICK_COPILOT_FIELDS.map(f => [f.key, f]));
 const ADVANCED_DEF_MAP = new Map(ADVANCED_SETTINGS.map(s => [s.key, s]));
 
+export function isQuickConfigFieldKey(key: string): boolean {
+  return QUICK_FIELD_MAP.has(key) && !FORBIDDEN_KEY_PATTERN.test(key);
+}
+
 export const QUICK_PRESETS: QuickPresetDefinition[] = [
   {
     id: "defensive_observe",
     name: "紧急防守 · 暂停开仓",
     badge: "最高防守",
     tone: "safe",
-    description: "立即暂停所有新开仓（保留现有持仓与原生硬止损监控），开启 TP1 保本与震荡收紧止盈，AI 循环槽位归零。",
+    description: "立即暂停所有新开仓（保留现有持仓与原生硬止损监控），开启宏观事件拦截、TP1 保本与震荡收紧止盈，AI 槽位归零。",
     updates: {
       OPERATION_SAFETY_MODE: "pause_new_positions",
       AI_LOOP_MAX_POSITIONS: "0",
+      EVENT_RISK_MODE: "enforce",
       POST_TP1_BREAKEVEN_ENABLED: "true",
       RANGE_ADAPTIVE_EXIT_ENABLED: "true",
       SYMBOL_LOSS_COOLDOWN_ENABLED: "true",
@@ -393,7 +629,7 @@ export const QUICK_PRESETS: QuickPresetDefinition[] = [
     name: "稳健双量化 · 15m + 4H 主力",
     badge: "推荐实盘",
     tone: "steady",
-    description: "聚焦经实盘验证的 15m 均值回归 + 4H 中长线趋势引擎，开启 ADX/BTC 龙头护栏、保护 IOC 与 TP1 保本，关闭 AI 抢槽。",
+    description: "聚焦经实盘验证的 15m 均值回归 + 4H 双引擎趋势（含资金费 Z-Score 拦截），开启 ADX/BTC 龙头护栏、宏观事件拦截与 TP1 保本，关闭 AI 抢槽。",
     updates: {
       OPERATION_SAFETY_MODE: "normal",
       MAX_POSITIONS: "3",
@@ -402,6 +638,10 @@ export const QUICK_PRESETS: QuickPresetDefinition[] = [
       ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT: "12",
       ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT: "18",
       AI_LOOP_MAX_POSITIONS: "0",
+      MIDTERM_4H_TREND_ENGINE_ENABLED: "true",
+      MIDTERM_4H_FUNDING_FILTER_MODE: "z_block",
+      MACRO_CALENDAR_ENABLED: "true",
+      EVENT_RISK_MODE: "enforce",
       QUANT_ADX_REGIME_GATE_MODE: "block",
       QUANT_TREND_MIN_ADX: "25",
       QUANT_RANGE_MAX_ADX: "22",
@@ -419,7 +659,7 @@ export const QUICK_PRESETS: QuickPresetDefinition[] = [
     name: "平衡多引擎 · 量化 + AI 协同",
     badge: "均衡协同",
     tone: "balanced",
-    description: "在双量化护栏开启的前提下为 AI 决策保留 1 个独立槽位（上限 3x），并开启超预算自动降杠杆与盈利奔跑减仓宽容。",
+    description: "在双量化护栏开启的前提下为 AI 决策保留 1 个独立槽位（上限 3x），开启超预算自动降杠杆、宏观事件影子提醒与盈利奔跑保护。",
     updates: {
       OPERATION_SAFETY_MODE: "normal",
       MAX_POSITIONS: "4",
@@ -427,6 +667,8 @@ export const QUICK_PRESETS: QuickPresetDefinition[] = [
       AI_LOOP_MAX_POSITIONS: "1",
       AI_LOOP_MAX_LEVERAGE: "3",
       TRADING_STRATEGY: "balanced",
+      MACRO_CALENDAR_ENABLED: "true",
+      EVENT_RISK_MODE: "shadow",
       QUANT_ENTRY_COMPATIBILITY_MODE: "reject",
       QUANT_AUTO_LOWER_LEVERAGE: "true",
       BINANCE_QUANT_BUDGET_IOC_ENABLED: "true",
@@ -442,18 +684,35 @@ export const QUICK_PRESETS: QuickPresetDefinition[] = [
     name: "震荡护盾 · 防假突破回撤",
     badge: "区间防扫",
     tone: "shield",
-    description: "适合锯齿震荡市：拉高趋势 ADX 门槛、收紧震荡止盈缩放至 0.65、开启极值减半头仓与 3 小时同币同向冷却，不动安全运行模式。",
+    description: "适合锯齿震荡市：拉高趋势 ADX 门槛、收紧震荡止盈缩放至 0.65、开启极值减半头仓、宏观事件硬拦截与 3 小时同币同向冷却，不动安全运行模式。",
     updates: {
       QUANT_ADX_REGIME_GATE_MODE: "block",
       QUANT_TREND_MIN_ADX: "28",
       QUANT_RANGE_MAX_ADX: "20",
       QUANT_BTC_LEADER_FILTER_MODE: "block",
       QUANT_HTF_EXTREME_RISK_SCALE_MODE: "scale",
+      EVENT_RISK_MODE: "enforce",
       RANGE_ADAPTIVE_EXIT_ENABLED: "true",
       RANGE_ADAPTIVE_TRIGGER_SCALE: "0.65",
       POST_TP1_BREAKEVEN_ENABLED: "true",
       SYMBOL_LOSS_COOLDOWN_ENABLED: "true",
       SYMBOL_SAME_SIDE_LOSS_COOLDOWN_MINUTES: "180",
+    },
+  },
+  {
+    id: "us_equity_three_engine",
+    name: "美股三引擎 · 跨市场稳健联运",
+    badge: "美股永续",
+    tone: "equity",
+    description: "开启币安美股永续三引擎纯量化直通（0 AI 成本），配置盘前均衡闸门、周五尾盘禁开新仓、单笔 1% 风险、最大 3 并发与 1.5R 移动保本；不改动加密主引擎与实盘双闸门。",
+    updates: {
+      TOKENIZED_STOCK_CONTRACT_ENABLED: "true",
+      TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_only",
+      TOKENIZED_STOCK_CONTRACT_PREMARKET_GATE_MODE: "balanced",
+      TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: "block_new",
+      TOKENIZED_STOCK_CONTRACT_RISK_PERCENT: "1",
+      TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: "3",
+      TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE: "1.5",
     },
   },
 ];
@@ -538,12 +797,37 @@ export function classifyFieldRiskDirection(
     return b > a ? "loosen" : b < a ? "tighten" : "neutral";
   }
   if (rule === "gate_mode") {
-    const rank: Record<string, number> = { off: 0, observe: 0, shadow: 1, scale: 2, block: 3, reject: 3, enforce: 3 };
+    const rank: Record<string, number> = {
+      off: 0,
+      observe: 0,
+      allow: 0,
+      shadow: 1,
+      balanced: 1,
+      scale: 2,
+      block_new: 2,
+      block: 3,
+      reject: 3,
+      enforce: 3,
+      strict: 3,
+      close_before_weekend: 3,
+    };
     const a = rank[currentValue] ?? 1, b = rank[proposedValue] ?? 1;
     return b > a ? "tighten" : b < a ? "loosen" : "neutral";
   }
   if (rule === "strategy_style") {
-    const rank: Record<string, number> = { conservative: 0, balanced: 1, aggressive: 2 };
+    const rank: Record<string, number> = {
+      conservative: 0,
+      balanced: 1,
+      "swing-trend": 1,
+      "medium-long": 1,
+      "ai-autonomous": 1,
+      "scanner-driven": 1,
+      "alpha-beta": 1,
+      "rebate-farming": 1,
+      "ultra-short": 2,
+      aggressive: 2,
+      "aggressive-team": 2,
+    };
     const a = rank[currentValue] ?? 1, b = rank[proposedValue] ?? 1;
     return b > a ? "loosen" : b < a ? "tighten" : "neutral";
   }
@@ -695,6 +979,44 @@ export async function listQuickConfigSnapshots(db: Reader): Promise<ConfigQuickS
   } catch {
     return [];
   }
+}
+
+export async function recordQuickConfigSnapshot(
+  db: Client,
+  params: {
+    source: ConfigQuickSnapshot["source"];
+    summary: string;
+    previousValues: Record<string, string>;
+    appliedValues: Record<string, string>;
+  },
+): Promise<ConfigQuickSnapshot | null> {
+  const changedKeys = Object.keys(params.appliedValues).filter(
+    (key) => params.previousValues[key] !== params.appliedValues[key],
+  );
+  if (changedKeys.length === 0) return null;
+  const previousValues: Record<string, string> = {};
+  const appliedValues: Record<string, string> = {};
+  for (const key of changedKeys) {
+    previousValues[key] = params.previousValues[key] ?? "";
+    appliedValues[key] = params.appliedValues[key] ?? "";
+  }
+  const nowIso = new Date().toISOString();
+  const snapshot: ConfigQuickSnapshot = {
+    id: `qs_${Date.now()}_${randomUUID().slice(0, 8)}`,
+    createdAt: nowIso,
+    source: params.source,
+    summary: String(params.summary || "配置快照").slice(0, 140),
+    previousValues,
+    appliedValues,
+    changedCount: changedKeys.length,
+  };
+  const existing = await listQuickConfigSnapshots(db);
+  const nextSnapshots = [snapshot, ...existing].slice(0, MAX_SNAPSHOTS);
+  await db.execute({
+    sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+    args: [SNAPSHOT_KEY, JSON.stringify(nextSnapshots), nowIso],
+  });
+  return snapshot;
 }
 
 export async function applyQuickConfigPatch(
@@ -915,6 +1237,30 @@ export async function runConfigHealthCheck(
     });
   }
 
+  if (values.TOKENIZED_STOCK_CONTRACT_ENABLED === "true" && values.TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD === "allow") {
+    findings.push({
+      id: "us_equity_weekend_guard_open",
+      severity: "warn",
+      title: "美股永续已开启但周末防跳空策略为不限制",
+      detail: "美股休市期间流动性极薄且周一开盘易发生跳空，建议设为周五尾盘禁开新仓（block_new）。",
+      tab: "tab-stock-advanced",
+      targetKey: "TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+      suggestedUpdates: { TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: "block_new" },
+    });
+  }
+
+  if (values.MACRO_CALENDAR_ENABLED === "true" && values.EVENT_RISK_MODE === "off") {
+    findings.push({
+      id: "macro_event_risk_off",
+      severity: "info",
+      title: "宏观事件日历已开启但事件风险拦截处于关闭状态",
+      detail: "已同步 CPI / FOMC / 非农日历，但 EVENT_RISK_MODE=off 尚未发挥防护作用，可开启 shadow 观察或 enforce 强拦截。",
+      tab: "tab-news-insight",
+      targetKey: "EVENT_RISK_MODE",
+      suggestedUpdates: { EVENT_RISK_MODE: "shadow" },
+    });
+  }
+
   if (context.capitalNeedsAttention && typeof context.capitalDriftPercent === "number") {
     findings.push({
       id: "capital_scaling_drift",
@@ -991,13 +1337,23 @@ export async function runConfigCopilot(
     mode: ConfigCopilotMode;
     prompt?: string;
     context?: ConfigCopilotRuntimeContext;
+    currentDraft?: Record<string, string>;
     timeoutMs?: number;
   },
   transport: ConfigCopilotTransport = defaultCopilotTransport,
 ): Promise<ConfigCopilotResult> {
   const mode: ConfigCopilotMode = ["propose", "diagnose", "locate"].includes(request.mode) ? request.mode : "propose";
   const userPrompt = String(request.prompt || "").trim();
-  if ((mode === "propose" || mode === "locate") && !userPrompt) {
+  const sanitizedDraft: Record<string, string> = {};
+  if (request.currentDraft && typeof request.currentDraft === "object") {
+    for (const [k, v] of Object.entries(request.currentDraft)) {
+      if (QUICK_FIELD_MAP.has(k) && !FORBIDDEN_KEY_PATTERN.test(k)) {
+        sanitizedDraft[k] = String(v ?? "").trim();
+      }
+    }
+  }
+  const hasDraft = Object.keys(sanitizedDraft).length > 0;
+  if ((mode === "propose" || mode === "locate") && !userPrompt && !hasDraft) {
     throw new Error(mode === "locate" ? "请输入想查找的参数关键词或问题描述" : "请输入你想调整的策略或风控目标");
   }
   if (userPrompt.length > 800) {
@@ -1014,27 +1370,35 @@ export async function runConfigCopilot(
     "1. 你只能从提供的【可调配置白名单】中选择参数键，严禁捏造键名，严禁涉及 API 密钥、密码、实盘/测试网切换、熔断解除或清空数据。",
     "2. 所有建议值必须是字符串且严格满足该参数的选项或数值范围；如果开启 QUANT_AUTO_LOWER_LEVERAGE='true'，必须同步设置 QUANT_ENTRY_COMPATIBILITY_MODE='reject'；回撤三档必须严格满足 WARNING < NO_NEW < FORCE_CLOSE。",
     "3. 优先保守、克制，仅修改与用户目标直接相关的少量参数，不要无故改动无关项。",
-    "4. 必须仅输出一个合法 JSON 对象，不要附加任何 Markdown 解释文字。",
+    "4. 若用户传入【当前批量配置草案篮】，请优先复核草案篮内各项是否互相冲突、是否遗漏配套护栏，并给出合并完善后的最终建议。",
+    "5. 必须仅输出一个合法 JSON 对象，不要附加任何 Markdown 解释文字。",
   ].join("\n");
 
   const contextJson = JSON.stringify({
     runtimeContext: request.context || {},
     healthFindings: findings.map(f => ({ severity: f.severity, title: f.title, detail: f.detail, targetKey: f.targetKey })),
+    ...(hasDraft ? { currentDraft: sanitizedDraft } : {}),
   });
+
+  const draftPromptBlock = hasDraft
+    ? `【用户当前批量配置草案篮（待应用，请一并复核并解决潜在冲突）】\n${JSON.stringify(sanitizedDraft, null, 2)}`
+    : "";
 
   let prompt = "";
   if (mode === "propose") {
     prompt = [
-      `【用户目标】\n${userPrompt}`,
+      `【用户目标】\n${userPrompt || "请复核我当前批量配置草案篮中的参数，修正潜在冲突并补齐配套风控护栏"}`,
+      ...(draftPromptBlock ? [draftPromptBlock] : []),
       `【当前运行与体检摘要】\n${contextJson}`,
       `【可调配置白名单（每行格式：key | 中文名 | 分类 | 当前值 | 约束 | 说明）】\n${catalog}`,
       `请返回严格 JSON：`,
       `{"summary":"一句话总结本次建议","rationale":["核心理由1","核心理由2"],"changes":[{"key":"配置键","proposedValue":"字符串值","reason":"为什么调整此项"}]}`,
-      `限制：changes 最多 10 项；若用户需求涉及禁止项或无需改动，changes 返回空数组并在 summary 说明原因。`,
+      `限制：changes 最多 12 项；若用户需求涉及禁止项或无需改动，changes 返回空数组并在 summary 说明原因。`,
     ].join("\n\n");
   } else if (mode === "diagnose") {
     prompt = [
       `【用户补充关注点（可为空）】\n${userPrompt || "全面体检当前配置并结合近期运行表现给出可执行优化建议"}`,
+      ...(draftPromptBlock ? [draftPromptBlock] : []),
       `【当前运行与确定性体检结果】\n${contextJson}`,
       `【可调配置白名单】\n${catalog}`,
       `请返回严格 JSON：`,
@@ -1065,6 +1429,33 @@ export async function runConfigCopilot(
         }, timeoutMs);
       }),
     ]);
+  } catch (transportErr: any) {
+    // 无模型 API Key 时，diagnose 模式提供确定性规则体检降级，避免页面完全不可用
+    if (mode === "diagnose" && /尚未配置当前 AI 模型 API Key/.test(String(transportErr?.message || ""))) {
+      const advice: NonNullable<ConfigCopilotResult["advice"]> = [];
+      for (const f of findings.slice(0, 5)) {
+        const preview = f.suggestedUpdates && Object.keys(f.suggestedUpdates).length > 0
+          ? await buildQuickConfigPreview(db, f.suggestedUpdates, undefined, false)
+          : undefined;
+        advice.push({
+          title: f.title,
+          detail: f.detail,
+          severity: f.severity === "error" || f.severity === "warn" ? "warn" : "info",
+          suggestedUpdates: f.suggestedUpdates,
+          preview: preview && preview.changedCount > 0 ? preview : undefined,
+        });
+      }
+      return {
+        mode,
+        model: "deterministic-fallback",
+        summary: findings.length > 0
+          ? `未检测到主模型 API Key，已自动切换为确定性规则体检，共发现 ${findings.length} 项待关注配置。`
+          : "未检测到主模型 API Key，已执行确定性规则体检：当前核心风控配置未发现冲突或保护缺口。",
+        rationale: ["当前未配置 OpenAI/兼容模型凭据，结果来自内置零模型冲突体检引擎。"],
+        advice,
+      };
+    }
+    throw transportErr;
   } finally {
     if (timer) clearTimeout(timer);
   }

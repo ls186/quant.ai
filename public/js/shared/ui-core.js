@@ -243,7 +243,7 @@
     // Intercept global window.fetch lightly to:
     // 1. Track backend /api/ sync health & 401 session sync
     // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
-    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
     const inFlightAutoWrites = new Set();
     let explicitGuardDepth = 0;
 
@@ -570,7 +570,6 @@
             'cb-reset-confirm-modal': '#cb-reset-cancel',
             'init-data-confirm-modal': '#init-data-cancel',
             'reset-config-confirm-modal': '#reset-config-cancel',
-            'config-template-confirm-modal': '#config-template-cancel',
             'config-backup-import-modal': '#config-backup-import-cancel',
             'reset-data-confirm-modal': '#reset-data-cancel',
             'manual-order-modal': '#manual-order-cancel',

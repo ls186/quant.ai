@@ -8,6 +8,7 @@ import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { ADVANCED_GROUPS } from "../../src/config/advancedSettings";
 import {
   CONFIG_QUICK_APPLY_PHRASE,
+  QUICK_COPILOT_FIELDS,
   QUICK_PRESETS,
   applyQuickConfigPatch,
   buildQuickConfigPreview,
@@ -18,6 +19,14 @@ import {
   runConfigCopilot,
   runConfigHealthCheck,
 } from "../../src/services/configQuickCopilot";
+import {
+  CONFIG_BACKUP_FORMAT,
+  CONFIG_BACKUP_VERSION,
+  buildConfigBackupDiff,
+  buildConfigBackupSnapshot,
+  normalizeConfigBackupPayload,
+} from "../../src/services/configBackupService";
+import { defaults as portfolioDefaults } from "../../src/portfolio/policy";
 
 async function makeDb() {
   const file = join(mkdtempSync(join(tmpdir(), "quick-copilot-")), "test.db").replaceAll("\\", "/");
@@ -26,10 +35,28 @@ async function makeDb() {
   return db;
 }
 
-// 1. Verify category fixes (execution -> tab-quant-tuning, stock -> tab-stock-advanced)
+// 1. Verify category fixes (execution -> tab-quant-tuning, stock -> tab-stock-advanced) & 5 presets
 assert.equal(ADVANCED_GROUPS.execution.tab, "tab-quant-tuning");
 assert.equal(ADVANCED_GROUPS.stock.tab, "tab-stock-advanced");
-assert.equal(QUICK_PRESETS.length, 4);
+assert.equal(QUICK_PRESETS.length, 5);
+assert(QUICK_PRESETS.some((p) => p.id === "us_equity_three_engine"));
+const fieldKeys = new Set(QUICK_COPILOT_FIELDS.map((f) => f.key));
+for (const k of [
+  "TRADING_LOOPS_ENABLED",
+  "EVENT_RISK_MODE",
+  "MACRO_CALENDAR_ENABLED",
+  "DYNREDUCE_PROFIT_RUNNER_ENABLED",
+  "LOW_EFFICIENCY_EXIT_PROFIT_EXEMPT_ENABLED",
+  "TOKENIZED_STOCK_CONTRACT_ENABLED",
+  "TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD",
+]) {
+  assert(fieldKeys.has(k), `expected ${k} in QUICK_COPILOT_FIELDS`);
+}
+for (const preset of QUICK_PRESETS) {
+  for (const key of Object.keys(preset.updates)) {
+    assert(fieldKeys.has(key), `preset ${preset.id} key ${key} must exist in QUICK_COPILOT_FIELDS`);
+  }
+}
 
 // 2. Forbidden keys & cross-field relation guards
 {
@@ -210,4 +237,115 @@ assert.deepEqual(
   { summary: "ok", changes: [] },
 );
 
-console.log("PASS config quick setup & AI copilot: allowlist, risk gating, snapshots/rollback, health check, copilot safety guards");
+// 7. AI Copilot currentDraft review roundtrip & missing-API-key deterministic diagnose fallback
+{
+  const db = await makeDb();
+  try {
+    let capturedPrompt = "";
+    const draftReview = await runConfigCopilot(
+      db,
+      {
+        mode: "propose",
+        currentDraft: {
+          TOKENIZED_STOCK_CONTRACT_ENABLED: "true",
+          TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: "block_new",
+          OPENAI_API_KEY: "should_be_stripped",
+        },
+      },
+      async ({ prompt }) => {
+        capturedPrompt = prompt;
+        return {
+          model: "mock-main-model",
+          text: JSON.stringify({
+            summary: "草案篮校验通过",
+            rationale: ["已保留周末防跳空"],
+            changes: [
+              { key: "TOKENIZED_STOCK_CONTRACT_ENABLED", proposedValue: "true", reason: "开启美股模块" },
+              { key: "TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD", proposedValue: "block_new", reason: "防周末跳空" },
+            ],
+          }),
+        };
+      },
+    );
+    assert(capturedPrompt.includes("TOKENIZED_STOCK_CONTRACT_ENABLED"), "currentDraft must be injected into prompt");
+    assert(!capturedPrompt.includes("should_be_stripped"), "forbidden keys in currentDraft must be stripped");
+    assert(draftReview.preview && draftReview.preview.changedCount >= 1);
+
+    const fallbackDiag = await runConfigCopilot(
+      db,
+      { mode: "diagnose" },
+      async () => {
+        throw new Error("尚未配置当前 AI 模型 API Key，请先在「AI 循环决策」中配置模型凭据。");
+      },
+    );
+    assert.equal(fallbackDiag.model, "deterministic-fallback");
+    assert(Array.isArray(fallbackDiag.advice));
+  } finally {
+    db.close();
+  }
+}
+
+// 8. Config Backup v3 export/import, backward-compat retired startup key skipping, live dual-gate guard & moved key migration
+{
+  const kv = new Map<string, string>([
+    ["runtime:MAX_POSITIONS", "4"],
+    ["runtime:EVENT_RISK_MODE", "enforce"],
+    ["runtime:TOKENIZED_STOCK_CONTRACT_ENABLED", "true"],
+    ["startup:AI_LOOP_MAX_POSITIONS", "1"],
+    ["account_stop_loss_usdt", "100"],
+  ]);
+  const exported = buildConfigBackupSnapshot(kv, {
+    portfolioConfig: { ...portfolioDefaults, mode: "shadow", counterfactualRecall: true },
+    quantConfig: { mode: "multi", execution: "paper" },
+  });
+  assert.equal(exported.version, CONFIG_BACKUP_VERSION);
+  assert.equal(exported.format, CONFIG_BACKUP_FORMAT);
+  assert.equal(exported.runtimeConfig.EVENT_RISK_MODE, "enforce");
+  assert.equal(exported.runtimeConfig.TOKENIZED_STOCK_CONTRACT_ENABLED, "true");
+  assert.equal(exported.portfolioConfig?.counterfactualRecall, true);
+  assert.equal(exported.counts.portfolio, 1);
+  assert.equal(exported.counts.quant, 1);
+
+  // Legacy v1/v2 backups must be rejected cleanly
+  const rejectedLegacy = normalizeConfigBackupPayload({
+    format: CONFIG_BACKUP_FORMAT,
+    version: 2,
+    runtimeConfig: { MAX_POSITIONS: "3" },
+  });
+  assert.equal(rejectedLegacy.ok, false);
+
+  // v3 backup containing secret keys, unknown keys, and US equity live dual-gate attempt
+  const v3Import = {
+    format: CONFIG_BACKUP_FORMAT,
+    version: CONFIG_BACKUP_VERSION,
+    runtimeConfig: {
+      MAX_POSITIONS: "3",
+      EVENT_RISK_MODE: "enforce",
+      OPENAI_API_KEY: "sk-must-skip",
+      UNKNOWN_KEY: "1",
+      TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "true",
+      TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "live",
+    },
+    startupConfig: {
+      AI_LOOP_MAX_POSITIONS: "0",
+      UNKNOWN_STARTUP_KEY: "1",
+    },
+    accountConfig: { ACCOUNT_STOP_LOSS_USDT: "120" },
+  };
+  const normalized = normalizeConfigBackupPayload(v3Import);
+  assert.equal(normalized.ok, true);
+  if (normalized.ok) {
+    assert(normalized.skippedKeys.includes("UNKNOWN_STARTUP_KEY"), "unknown startup key must be skipped");
+    assert(normalized.skippedKeys.includes("OPENAI_API_KEY"), "secret key must be skipped");
+    const runtimeMap = new Map(normalized.runtimeConfig);
+    assert.equal(runtimeMap.get("TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED"), "false", "backup import must never bypass US equity live dual-gate");
+    assert.equal(runtimeMap.get("TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE"), "dry_run", "backup import must downgrade live execution mode");
+    assert.equal(normalized.downgradedKeys.length, 2);
+    const diff = buildConfigBackupDiff(normalized, kv, portfolioDefaults, null);
+    assert(diff.changedCount >= 3);
+    assert.equal(diff.allChanges.length, diff.changedCount);
+    assert(diff.autoReloadableStartupCount >= 1);
+  }
+}
+
+console.log("PASS config quick setup, AI copilot & backup v3: allowlist, 5 presets, draft review, fallback, backup v2/v3 compat");

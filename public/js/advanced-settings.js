@@ -161,9 +161,16 @@
     async function reloadGroup(group) {
         if (!editable || saving || loading) return;
         saving = true; syncDisabled(); status(group, '重载中…');
-        try { render(await request({method: 'POST', body: JSON.stringify({revision, group})}, '/reload')); }
+        try {
+            render(await request({method: 'POST', body: JSON.stringify({revision, group})}, '/reload'));
+            window.dispatchEvent(new CustomEvent('quant:config-updated', { detail: { source: 'advanced-reload', group } }));
+        }
         catch (error) { status(group, `重载失败：${error.message}`, true); }
         finally { saving = false; syncDisabled(); }
     }
+    window.addEventListener('quant:config-updated', (ev) => {
+        if (ev?.detail?.source === 'advanced-reload') return;
+        if (sessionStorage.getItem('auth_token') || localStorage.getItem('auth_token')) void load();
+    });
     window.AdvancedSettings = { load, setEditable(value) { editable = value; syncDisabled(); } };
 })();

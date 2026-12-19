@@ -87,21 +87,7 @@ class ScannerManager {
 					'scanner-llm-min-forward-win', 'scanner-llm-min-rr',
 					'scanner-llm-max-uncertainty', 'scanner-llm-require-forward-pass',
 					'scanner-llm-opportunity-review-enabled', 'scanner-llm-opportunity-score-min',
-					'scanner-pre-llm-open-gate-enabled', 'scanner-pre-llm-gate-leverage',
-					'scanner-pre-llm-gate-amount', 'scanner-reflection-gate-enabled',
-					'scanner-reflection-min-accuracy', 'scanner-reflection-min-samples',
-					'scanner-reflection-action',
 				],
-			},
-			'scanner-direct-open': {
-				label: '直开 / 短周期 / 量化配置',
-				buttonId: 'scanner-direct-open-save',
-				prefixes: ['direct-open-', 'scalp-', 'short-cycle-'],
-			},
-			'scanner-auto': {
-				label: '扫描端AI配置',
-				buttonId: 'scanner-auto-save',
-				prefixes: ['scanner-auto-'],
 			},
 			'scanner-runtime': {
 				label: '扫描器运行参数',
@@ -111,7 +97,7 @@ class ScannerManager {
 					'scanner-process-interval', 'scanner-signal-cooldown',
 					'scanner-alert-limit-enabled', 'scanner-alert-limit-scope',
 					'scanner-alert-limit-window', 'scanner-alert-max-per-scope',
-					'cache-funding-ttl', 'cache-oi-ttl',
+					'scanner-auto-cooldown-ms',
 				],
 			},
 			'scanner-anti-chase': {
@@ -4258,9 +4244,6 @@ class ScannerManager {
 				maxScanSymbols: Math.max(5, Math.min(300, Math.floor(getNum('tiered-max-scan-symbols', 50)))),
 				tieredMinVolume: Math.max(0, Math.floor(getNum('tiered-min-volume', 10000000))),
 				tieredMaxSpreadPct: Math.max(0, getNum('tiered-max-spread', 0.003)),
-				cacheTtlMs: Math.max(10000, Math.floor(getNum('tiered-cache-ttl', 120000))),
-				cacheMaxConcurrency: Math.max(1, Math.min(20, Math.floor(getNum('tiered-cache-concurrency', 3)))),
-				cacheMinFetchIntervalMs: Math.max(0, Math.floor(getNum('tiered-cache-min-interval', 300))),
 				...this.readDiscoveryConfigFields('tiered'),
 			};
 			const res = await fetch('/api/scanner/config', {
@@ -4431,13 +4414,6 @@ class ScannerManager {
 			const llmRequirePass = document.getElementById('scanner-llm-require-forward-pass');
 			const llmOpportunityEnabled = document.getElementById('scanner-llm-opportunity-review-enabled');
 			const llmOpportunityScoreMin = document.getElementById('scanner-llm-opportunity-score-min');
-			const reflectionGateEnabled = document.getElementById('scanner-reflection-gate-enabled');
-			const reflectionMinAccuracy = document.getElementById('scanner-reflection-min-accuracy');
-			const reflectionMinSamples = document.getElementById('scanner-reflection-min-samples');
-			const reflectionAction = document.getElementById('scanner-reflection-action');
-			const preLlmGateEnabled = document.getElementById('scanner-pre-llm-open-gate-enabled');
-			const preLlmGateLeverage = document.getElementById('scanner-pre-llm-gate-leverage');
-			const preLlmGateAmount = document.getElementById('scanner-pre-llm-gate-amount');
 			const res = await fetch('/api/scanner/config', {
 				method: 'PATCH',
 				headers: this.getAuthHeaders(),
@@ -4457,32 +4433,17 @@ class ScannerManager {
 						llmReviewRequireForwardPass: !!llmRequirePass?.checked,
 						llmOpportunityReviewEnabled: !!llmOpportunityEnabled?.checked,
 						llmOpportunityReviewScoreMin: Number.parseFloat(llmOpportunityScoreMin?.value || '92'),
-						reflectionGateEnabled: !!reflectionGateEnabled?.checked,
-						reflectionMinAccuracy: Number.parseFloat(reflectionMinAccuracy?.value || '0.38'),
-						reflectionMinSamples: Number.parseInt(reflectionMinSamples?.value || '8'),
-						reflectionAction: ['degrade', 'block'].includes(reflectionAction?.value) ? reflectionAction.value : 'degrade',
 					},
 				}),
 			});
 			const data = await res.json();
-			const runtimeUpdates = {
-				SCANNER_PRE_LLM_OPEN_GATE_ENABLED: !!preLlmGateEnabled?.checked,
-				SCANNER_PRE_LLM_GATE_LEVERAGE: Number.parseInt(preLlmGateLeverage?.value || '5'),
-				SCANNER_PRE_LLM_GATE_AMOUNT_USDT: Number.parseFloat(preLlmGateAmount?.value || '100'),
-			};
-			const runtimeRes = await fetch('/api/runtime-config', {
-				method: 'PATCH',
-				headers: this.getAuthHeaders(),
-				body: JSON.stringify({ updates: runtimeUpdates }),
-			});
-			const runtimeData = await runtimeRes.json();
-			if (data.success && runtimeData.success) {
+			if (data.success) {
 				this.finishScannerConfigSave(saveState);
 				this.showToast('SCANNER', '信号准入标准已保存并生效', 'success');
 				await this.updateStatus();
 			} else {
-				this.failScannerConfigSave(saveState, data.message || runtimeData.message || '保存失败');
-				this.showToast('ERROR', data.message || runtimeData.message || '保存失败', 'error');
+				this.failScannerConfigSave(saveState, data.message || '保存失败');
+				this.showToast('ERROR', data.message || '保存失败', 'error');
 			}
 		} catch (e) {
 			console.error('保存扫描器准入配置失败:', e);
@@ -4541,8 +4502,7 @@ class ScannerManager {
 				restInterval: Number.parseInt(restInterval?.value || '10000'),
 				processInterval: Number.parseInt(processInterval?.value || '5000'),
 				signalCooldown: Number.parseInt(signalCooldown?.value || '300000'),
-				fundingRateCacheTtlMs: Number.parseInt(document.getElementById('cache-funding-ttl')?.value || '300000'),
-				openInterestCacheTtlMs: Number.parseInt(document.getElementById('cache-oi-ttl')?.value || '300000'),
+				autoCooldownMs: Math.max(60000, Number.parseInt(document.getElementById('scanner-auto-cooldown-ms')?.value || '300000')),
 			};
 			const res = await fetch('/api/scanner/config', {
 				method: 'PATCH',

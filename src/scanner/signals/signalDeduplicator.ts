@@ -58,7 +58,7 @@ export class SignalDeduplicator {
 		this.config = {
 			cooldownMs: 900000, // 默认15分钟冷却
 			cleanupInterval: 60000, // 每分钟清理一次
-			minScoreDelta: 30, // 中文注释：提高至30分变化阈值，进一步减少短期重复触发
+			minScoreDelta: 20, // 与 scanner/config、systemDefaultParams、advancedSettings 保持一致默认 20 分
 			gradeUpgradeBypass: false, // 默认不允许等级提升绕过冷却，避免同币短时连续出现
 			fingerprintByFilters: false, // 默认过滤器组合变化不绕过冷却，降低重复率
 			cooldownByGrade: SCANNER_GRADE_COOLDOWN_MS,

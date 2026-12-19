@@ -51,21 +51,6 @@
                 label: '蓝筹8股 IBS+RSI(2) 均值回归（240d）',
             },
         },
-        {
-            name: '历史对照 · ORB 30m OR沿回测 GTX（115d）',
-            prompt: '回测过去115天 MSTR,COIN,MSFT,TSLA,QQQ,NVDA 的美股常规盘 ORB 30m，作为历史对照组',
-            params: {
-                symbols: ['MSTRUSDT', 'COINUSDT', 'MSFTUSDT', 'TSLAUSDT', 'QQQUSDT', 'NVDAUSDT'],
-                enabledStrategies: ['orb_30m_regular'],
-                days: 115, budgetUsdt: 300, riskPercent: 1.0, maxLeverage: 2,
-                stopAtrMult: 1.8, takeProfitRMultiple: 2.2, breakevenRMultiple: 1.2, maxHoldingHours: 24,
-                maxConcurrentPositions: 3, maxSectorPositions: 2, folds: 4,
-                executionStyle: 'gtx', gtxTtlMinutes: 45, require4hAlignment: false,
-                postSlCooldownMinutes: 0, weekendGuardMode: 'block_new', preMarketGateMode: 'balanced',
-                allowOvernightEntries: false,
-                label: '历史对照 · ORB 30m GTX（115d）',
-            },
-        },
     ];
 
     const STRAT_LABELS = {
@@ -267,7 +252,7 @@
                     <span class="ql-muted">${t('可直接点下方美股精选预设，或输入想法让 AI 自动填表；也可跳过本区直接调整下方参数')}</span>
                 </div>
                 <div class="ql-prompt-box">
-                    <textarea id="eql-prompt" class="cyber-input ql-prompt-input" rows="2" placeholder="${t('例如：回测过去60天 MSTR/NVDA/MSFT/TSLA 的 4H 波段趋势，切换为 GTX 被动挂单并把止盈调到 2.5R')}"></textarea>
+                    <textarea id="eql-prompt" class="cyber-input ql-prompt-input" rows="2" placeholder="${t('例如：回测过去240天 14 股三引擎全量（横截面动量+IBS+COIN残差），采用 GTX 被动挂单并把单笔风险设为 1.0%')}"></textarea>
                     <button type="button" id="eql-parse-btn" class="cyber-btn">${t('AI 生成方案')}</button>
                 </div>
                 <div id="eql-presets" class="ql-presets"></div>
@@ -284,15 +269,11 @@
                         <input id="eql-symbols" class="cyber-input" type="text" value="MSTRUSDT,COINUSDT,MSFTUSDT,TSLAUSDT,QQQUSDT,NVDAUSDT" />
                     </div>
                     <div class="ql-field ql-field-wide">
-                        <label>${t('启用回测策略')}</label>
+                        <label>${t('启用回测策略（美股三引擎）')}</label>
                         <div class="equity-strategy-checks" style="min-height:38px;align-items:center;">
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-xsec" /> <span>${t('横截面动量 (L3/S3)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-ibs" /> <span>${t('蓝筹恐慌回归 (IBS+RSI2)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-cross" /> <span>${t('BTC 跨市场残差 (COIN)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-orb" checked /> <span>${t('开盘突破 (ORB 30m)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-4h" /> <span>${t('4H 波段趋势')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-pullback" /> <span>${t('趋势回踩 (15m)')}</span></label>
-                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-breakout" /> <span>${t('波动突破 (15m)')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-xsec" checked /> <span>${t('横截面动量 (L3/S3)')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-ibs" checked /> <span>${t('蓝筹恐慌回归 (IBS+RSI2)')}</span></label>
+                            <label class="equity-strategy-check-item"><input type="checkbox" id="eql-strat-cross" checked /> <span>${t('BTC 跨市场残差 (COIN)')}</span></label>
                         </div>
                     </div>
                     <div class="ql-field">
@@ -305,7 +286,7 @@
                     </div>
                     <div class="ql-field">
                         <label for="eql-risk">${t('单笔风险（%）')}</label>
-                        <input id="eql-risk" class="cyber-input" type="number" min="0.1" max="3.0" step="0.1" value="2.0" />
+                        <input id="eql-risk" class="cyber-input" type="number" min="0.1" max="2.0" step="0.1" value="1.0" />
                     </div>
                     <div class="ql-field">
                         <label for="eql-exec">${t('执行撮合方式')}</label>
@@ -552,10 +533,6 @@
         if (el('eql-strat-xsec')?.checked) enabledStrategies.push('xsec_momentum');
         if (el('eql-strat-ibs')?.checked) enabledStrategies.push('ibs_rsi2_daily');
         if (el('eql-strat-cross')?.checked) enabledStrategies.push('crypto_proxy_zscore');
-        if (el('eql-strat-orb')?.checked) enabledStrategies.push('orb_30m_regular');
-        if (el('eql-strat-4h')?.checked) enabledStrategies.push('midterm_4h_trend');
-        if (el('eql-strat-pullback')?.checked) enabledStrategies.push('trend_pullback');
-        if (el('eql-strat-breakout')?.checked) enabledStrategies.push('volatility_breakout');
         if (!enabledStrategies.length) enabledStrategies.push('xsec_momentum', 'ibs_rsi2_daily', 'crypto_proxy_zscore');
 
         const rawSyms = String(el('eql-symbols')?.value || '')

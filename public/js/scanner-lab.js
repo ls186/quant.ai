@@ -32,9 +32,6 @@
 		lowLiquidityMinGrade: "低流动性最低等级",
 		forwardMinWinProbability: "前瞻最低胜率",
 		forwardMinRiskReward: "前瞻最低盈亏比",
-		llmReviewMinForwardWinProbability: "复核最低胜率",
-		llmReviewMinRiskReward: "复核最低盈亏比",
-		llmReviewMaxUncertainty: "复核最大不确定性",
 		cooldownMinutes: "统一冷却（分钟）",
 		antiChase: "防追高",
 	};

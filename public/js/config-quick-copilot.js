@@ -8,19 +8,31 @@
   const DEFAULT_PHRASE = '确认应用配置变更';
   const EXAMPLES = {
     propose: [
-      '最近行情震荡剧烈，帮我收紧 15m 过滤门槛、开启 TP1 保本和震荡收紧止盈，不动 4H 策略',
+      '最近行情震荡剧烈，帮我收紧 15m 过滤门槛、开启宏观事件拦截与 TP1 保本，不动 4H 策略',
       '把系统切到偏保守的双量化配置：杠杆降到 3x、最大持仓 3、关闭 AI 抢槽',
-      '允许 AI 协同运行 1 个槽位（上限 3x），并开启超预算自动降杠杆',
+      '开启美股永续三引擎纯量化直通，单笔风险 1%、周五尾盘禁开新仓、1.5R 移动保本',
+      '请复核我当前批量草案篮里的参数，检查冲突并补齐缺失的风控护栏',
     ],
     diagnose: [
-      '全面体检当前配置并结合近 7 天交易拦截情况给出 3 条可执行优化建议',
+      '全面体检当前配置（含 15m/4H/美股三引擎与宏观事件护栏）并结合近 7 天拦截给出可执行建议',
       '重点排查是否存在互相冲突或尚未生效的保护开关',
     ],
     locate: [
       '怎么防止震荡市假突破反复被打止损？',
       '盈利单经常回吐怎么开启保本和收紧止盈？',
-      '怎么控制 AI 循环和 15m 量化抢占持仓名额？',
+      '美股永续的周末防跳空和盘前闸门在哪里调？',
     ],
+  };
+
+  const SOURCE_LABELS = {
+    quick_control: '高频调参',
+    preset: '场景预设',
+    health_fix: '体检修复',
+    copilot: 'AI 草案',
+    locate: 'AI 定位',
+    manual: '白名单自选',
+    backup_import: '备份导入',
+    rollback: '快照回滚',
   };
 
   const els = {
@@ -35,8 +47,18 @@
     featuredGrid: document.getElementById('qs-featured-grid'),
     featuredStatus: document.getElementById('qs-featured-status'),
     featuredResetBtn: document.getElementById('qs-featured-reset-btn'),
+    featuredStageBtn: document.getElementById('qs-featured-stage-btn'),
     featuredPreviewBtn: document.getElementById('qs-featured-preview-btn'),
     presetsGrid: document.getElementById('qs-presets-grid'),
+    draftCard: document.getElementById('qs-draft-card'),
+    draftBadge: document.getElementById('qs-draft-badge'),
+    draftAddSelect: document.getElementById('qs-draft-add-select'),
+    draftAddBtn: document.getElementById('qs-draft-add-btn'),
+    draftList: document.getElementById('qs-draft-list'),
+    draftStatus: document.getElementById('qs-draft-status'),
+    draftClearBtn: document.getElementById('qs-draft-clear-btn'),
+    draftAiReviewBtn: document.getElementById('qs-draft-ai-review-btn'),
+    draftPreviewBtn: document.getElementById('qs-draft-preview-btn'),
     healthBadge: document.getElementById('qs-health-badge'),
     healthList: document.getElementById('qs-health-list'),
     snapshotList: document.getElementById('qs-snapshot-list'),
@@ -66,6 +88,9 @@
   let copilotBusy = false;
   let activeFilter = 'all';
   const featuredControls = new Map();
+  const allFieldsMap = new Map();
+  /** @type {Map<string, { value: string, source: string, reason?: string }>} */
+  const draftMap = new Map();
   let pendingModalState = null;
 
   const getToken = () => {
@@ -269,6 +294,8 @@
     els.enginePills.replaceChildren();
     const eng = data.engines || {};
     const ctx = data.runtimeContext || {};
+    const eventRiskLabel = eng.eventRiskMode === 'enforce' ? '拦截' : eng.eventRiskMode === 'shadow' ? '影子' : '关闭';
+    const portfolioLabel = eng.portfolioMode === 'execute' ? '实盘' : eng.portfolioMode === 'shadow' ? '影子' : '传统';
     const pills = [
       {
         label: '安全模式',
@@ -286,9 +313,19 @@
         tone: eng.midterm4hEnabled ? 'ok' : '',
       },
       {
-        label: 'AI 槽位上限',
-        value: `${eng.aiLoopMaxPositions ?? 0}`,
+        label: '美股三引擎',
+        value: eng.usEquityEnabled ? `开启 (${eng.usEquityDecisionMode || 'quant_ai'})` : '已关闭',
+        tone: eng.usEquityEnabled ? 'ok' : '',
+      },
+      {
+        label: '组合 AI / 槽位',
+        value: `${portfolioLabel} · 上限 ${eng.aiLoopMaxPositions ?? 0}`,
         tone: '',
+      },
+      {
+        label: '宏观拦截',
+        value: eventRiskLabel,
+        tone: eng.eventRiskMode === 'enforce' ? 'ok' : eng.eventRiskMode === 'off' ? 'warn' : '',
       },
       {
         label: '当前活跃持仓',
@@ -319,11 +356,196 @@
   function refreshFeaturedFooter() {
     const dirty = Object.keys(collectFeaturedDirtyUpdates()).length;
     if (els.featuredResetBtn) els.featuredResetBtn.disabled = dirty === 0;
+    if (els.featuredStageBtn) els.featuredStageBtn.disabled = dirty === 0;
     if (els.featuredPreviewBtn) els.featuredPreviewBtn.disabled = dirty === 0;
     if (els.featuredStatus) {
       els.featuredStatus.textContent = dirty > 0
-        ? `已修改 ${dirty} 项高频参数，点击右侧预览差异后确认应用`
+        ? `已修改 ${dirty} 项高频参数，可加入批量草案篮或直接预览应用`
         : '所有高频参数与当前线上生效值一致';
+    }
+  }
+
+  function buildFieldControl(field, initialValue) {
+    let control;
+    if (field.type === 'select' || field.type === 'boolean') {
+      control = make('select', 'cyber-input');
+      const opts = field.type === 'boolean' ? ['true', 'false'] : (field.options || []);
+      for (const optVal of opts) {
+        const opt = make('option', '', field.optionLabels?.[optVal] || (optVal === 'true' ? '开启' : optVal === 'false' ? '关闭' : optVal));
+        opt.value = optVal;
+        control.append(opt);
+      }
+    } else {
+      control = make('input', 'cyber-input');
+      control.type = field.type === 'number' ? 'number' : 'text';
+      if (field.type === 'number') {
+        if (field.min !== undefined) control.min = String(field.min);
+        if (field.max !== undefined) control.max = String(field.max);
+        control.step = field.integer ? '1' : 'any';
+      }
+    }
+    control.dataset.readonlyExempt = '1';
+    control.value = String(initialValue ?? field.defaultValue ?? '');
+    return control;
+  }
+
+  function getDraftUpdatesRecord() {
+    const out = {};
+    for (const [key, entry] of draftMap.entries()) {
+      out[key] = String(entry.value);
+    }
+    return out;
+  }
+
+  function getDraftReasonsRecord() {
+    const out = {};
+    for (const [key, entry] of draftMap.entries()) {
+      if (entry.reason) out[key] = entry.reason;
+    }
+    return out;
+  }
+
+  function stageDraftUpdates(updates, { source = 'manual', reasons = {}, scrollToTray = false } = {}) {
+    let added = 0;
+    for (const [key, rawVal] of Object.entries(updates || {})) {
+      if (!allFieldsMap.has(key)) continue;
+      const val = String(rawVal ?? '');
+      draftMap.set(key, {
+        value: val,
+        source,
+        reason: reasons?.[key] || draftMap.get(key)?.reason || '',
+      });
+      added += 1;
+    }
+    renderDraftTray();
+    if (added > 0) {
+      window.monitor?.showToast?.('草案篮', `已合并 ${added} 项参数到批量配置草案篮（当前共 ${draftMap.size} 项）`, 'info');
+      if (scrollToTray && els.draftCard) {
+        els.draftCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flashElement(els.draftCard);
+      }
+    }
+    return added;
+  }
+
+  function populateDraftAddSelect(data) {
+    if (!els.draftAddSelect) return;
+    const prev = els.draftAddSelect.value;
+    els.draftAddSelect.replaceChildren();
+    const placeholder = make('option', '', '＋ 从白名单挑选任意参数加入批量草案篮…');
+    placeholder.value = '';
+    els.draftAddSelect.append(placeholder);
+    const byTab = new Map();
+    for (const field of data.allFields || data.featuredFields || []) {
+      const tabName = getTabLabel(field.tab);
+      if (!byTab.has(tabName)) byTab.set(tabName, []);
+      byTab.get(tabName).push(field);
+    }
+    for (const [tabName, fields] of byTab.entries()) {
+      const group = document.createElement('optgroup');
+      group.label = tabName;
+      for (const f of fields) {
+        const opt = make('option', '', `${f.label} (${f.key})`);
+        opt.value = f.key;
+        group.append(opt);
+      }
+      els.draftAddSelect.append(group);
+    }
+    if (prev && allFieldsMap.has(prev)) els.draftAddSelect.value = prev;
+  }
+
+  function renderDraftTray() {
+    if (!els.draftList) return;
+    const values = overview?.values || {};
+    const entries = Array.from(draftMap.entries());
+    const effectiveChangedCount = entries.filter(([k, e]) => String(values[k] ?? '') !== String(e.value)).length;
+
+    if (els.draftBadge) {
+      els.draftBadge.textContent = entries.length ? `草案篮：${entries.length} 项（${effectiveChangedCount} 项有变更）` : '草案篮空';
+      els.draftBadge.dataset.tone = effectiveChangedCount > 0 ? 'ok' : entries.length > 0 ? 'warn' : '';
+    }
+    if (els.draftClearBtn) els.draftClearBtn.disabled = entries.length === 0;
+    if (els.draftAiReviewBtn) els.draftAiReviewBtn.disabled = entries.length === 0;
+    if (els.draftPreviewBtn) els.draftPreviewBtn.disabled = effectiveChangedCount === 0;
+    if (els.draftStatus) {
+      els.draftStatus.textContent = entries.length === 0
+        ? '草案篮为空；合并多项改动后支持一键交由 AI 复核或原子应用。'
+        : effectiveChangedCount > 0
+          ? `当前已暂存 ${entries.length} 项（其中 ${effectiveChangedCount} 项与线上值不同），可交由 AI 复核冲突或一次性预览应用。`
+          : `已暂存 ${entries.length} 项，但目标值均与线上生效值一致，请调整目标值后预览应用。`;
+    }
+
+    els.draftList.replaceChildren();
+    if (!entries.length) {
+      els.draftList.append(
+        make('p', 'qs-empty-note', '暂无待应用的批量草案项。可点击上方高频参数「加入草案篮」、场景预设「载入草案篮微调」、或让下方 AI 副驾驶生成草案合并进来。'),
+      );
+      return;
+    }
+
+    for (const [key, entry] of entries) {
+      const field = allFieldsMap.get(key);
+      if (!field) continue;
+      const curVal = String(values[key] ?? field.defaultValue ?? '');
+      const row = make('div', 'qs-draft-row');
+
+      const info = make('div', 'qs-draft-row-info');
+      const head = make('div', 'qs-draft-row-head');
+      head.append(make('span', 'qs-diff-label', field.label));
+      const keySpan = make('span', 'qs-diff-key', field.key);
+      keySpan.setAttribute('translate', 'no');
+      const srcTag = make('span', 'qs-source-tag', SOURCE_LABELS[entry.source] || entry.source);
+      head.append(keySpan, srcTag);
+
+      const meta = make('div', 'qs-draft-row-meta');
+      const curLabel = field.optionLabels?.[curVal] ? `${curVal} (${field.optionLabels[curVal]})` : curVal;
+      meta.append(
+        make('span', '', `当前值：${curLabel}`),
+        make('span', '', `· ${effectLabel(field.effect)}`),
+      );
+      if (entry.reason) meta.append(make('span', '', `· ${entry.reason}`));
+      info.append(head, meta);
+
+      const editorWrap = make('div', 'qs-draft-row-editor');
+      const editor = buildFieldControl(field, entry.value);
+      editor.setAttribute('aria-label', `${field.label} 目标值`);
+      const onEdit = () => {
+        const existing = draftMap.get(key);
+        if (existing) {
+          existing.value = String(editor.value);
+          renderDraftStatusOnly();
+        }
+      };
+      editor.addEventListener('input', onEdit);
+      editor.addEventListener('change', onEdit);
+      editorWrap.append(editor);
+
+      const removeBtn = make('button', 'cyber-btn qs-draft-remove-btn', '移除');
+      removeBtn.type = 'button';
+      removeBtn.dataset.readonlyExempt = '1';
+      removeBtn.addEventListener('click', () => {
+        draftMap.delete(key);
+        renderDraftTray();
+      });
+
+      row.append(info, editorWrap, removeBtn);
+      els.draftList.append(row);
+    }
+  }
+
+  function renderDraftStatusOnly() {
+    const values = overview?.values || {};
+    const entries = Array.from(draftMap.entries());
+    const effectiveChangedCount = entries.filter(([k, e]) => String(values[k] ?? '') !== String(e.value)).length;
+    if (els.draftBadge) {
+      els.draftBadge.textContent = entries.length ? `草案篮：${entries.length} 项（${effectiveChangedCount} 项有变更）` : '草案篮空';
+      els.draftBadge.dataset.tone = effectiveChangedCount > 0 ? 'ok' : entries.length > 0 ? 'warn' : '';
+    }
+    if (els.draftPreviewBtn) els.draftPreviewBtn.disabled = effectiveChangedCount === 0;
+    if (els.draftStatus) {
+      els.draftStatus.textContent = effectiveChangedCount > 0
+        ? `当前已暂存 ${entries.length} 项（其中 ${effectiveChangedCount} 项与线上值不同），可交由 AI 复核冲突或一次性预览应用。`
+        : `已暂存 ${entries.length} 项，但目标值均与线上生效值一致，请调整目标值后预览应用。`;
     }
   }
 
@@ -381,7 +603,15 @@
       const foot = make('div', 'qs-preset-foot');
       const count = Object.keys(preset.updates || {}).length;
       foot.append(make('span', 'text-dim', `涵盖 ${count} 项参数`));
-      const btn = make('button', 'cyber-btn', '预览差异');
+      const btnGroup = make('div', 'qs-preset-actions');
+      const stageBtn = make('button', 'cyber-btn', '载入草案篮微调');
+      stageBtn.type = 'button';
+      stageBtn.dataset.readonlyExempt = '1';
+      stageBtn.addEventListener('click', () => stageDraftUpdates(preset.updates, {
+        source: 'preset',
+        scrollToTray: true,
+      }));
+      const btn = make('button', 'cyber-btn config-save-action', '预览差异');
       btn.type = 'button';
       btn.dataset.readonlyExempt = '1';
       btn.addEventListener('click', () => openPreviewForUpdates(preset.updates, {
@@ -389,7 +619,8 @@
         source: 'preset',
         summary: `应用场景预设：${preset.name}`,
       }));
-      foot.append(btn);
+      btnGroup.append(stageBtn, btn);
+      foot.append(btnGroup);
       card.append(top, foot);
       els.presetsGrid.append(card);
     }
@@ -427,6 +658,13 @@
         actions.append(go);
       }
       if (item.suggestedUpdates && Object.keys(item.suggestedUpdates).length) {
+        const stage = make('button', 'cyber-btn', '加入草案篮');
+        stage.type = 'button';
+        stage.dataset.readonlyExempt = '1';
+        stage.addEventListener('click', () => stageDraftUpdates(item.suggestedUpdates, {
+          source: 'health_fix',
+          scrollToTray: true,
+        }));
         const fix = make('button', 'cyber-btn config-save-action', '一键修复草案');
         fix.type = 'button';
         fix.dataset.readonlyExempt = '1';
@@ -435,7 +673,7 @@
           source: 'health_fix',
           summary: `配置体检修复：${item.title}`,
         }));
-        actions.append(fix);
+        actions.append(stage, fix);
       }
       if (actions.childNodes.length) box.append(actions);
       els.healthList.append(box);
@@ -468,7 +706,8 @@
       const box = make('div', 'qs-snapshot-item');
       const head = make('div', 'qs-item-head');
       head.append(make('span', 'qs-item-title', snap.summary), make('span', 'text-dim', formatTime(snap.createdAt)));
-      box.append(head, make('p', 'qs-item-detail', `共改动 ${snap.changedCount} 项参数 · 来源：${snap.source}`));
+      const srcLabel = SOURCE_LABELS[snap.source] || snap.source;
+      box.append(head, make('p', 'qs-item-detail', `共改动 ${snap.changedCount} 项参数 · 来源：${srcLabel}`));
       const actions = make('div', 'qs-item-actions');
       const btn = make('button', 'cyber-btn', '预览并回滚');
       btn.type = 'button';
@@ -498,9 +737,13 @@
     try {
       const data = await apiFetch('/api/config/quick/overview');
       overview = data;
+      allFieldsMap.clear();
+      for (const f of data.allFields || data.featuredFields || []) allFieldsMap.set(f.key, f);
       renderEnginePills(data);
       renderFeaturedFields(data);
       renderPresets(data);
+      populateDraftAddSelect(data);
+      renderDraftTray();
       renderHealth(data);
       renderSnapshots(data);
       renderCopilotHeader(data);
@@ -677,9 +920,12 @@
           });
         }
         closePreviewModal();
+        for (const item of selected) draftMap.delete(item.key);
         window.monitor?.showToast?.('快捷配置', resp.message || '配置变更已应用', 'success');
         await loadOverview(true);
         document.getElementById('cfg-load')?.click();
+        window.AdvancedSettings?.load?.();
+        window.dispatchEvent(new CustomEvent('quant:config-updated', { detail: { source: 'quick_config' } }));
       } catch (error) {
         if (els.modalError) {
           els.modalError.textContent = error.message;
@@ -752,6 +998,14 @@
       }
       if (pv.changedCount > 0) {
         const actions = make('div', 'qs-item-actions');
+        const stageBtn = make('button', 'cyber-btn', `合并 ${pv.changedCount} 项入草案篮`);
+        stageBtn.type = 'button';
+        stageBtn.dataset.readonlyExempt = '1';
+        stageBtn.addEventListener('click', () => {
+          const updates = Object.fromEntries(pv.changes.map(c => [c.key, c.proposedValue]));
+          const reasons = Object.fromEntries(pv.changes.filter(c => c.reason).map(c => [c.key, c.reason]));
+          stageDraftUpdates(updates, { source: 'copilot', reasons, scrollToTray: true });
+        });
         const btn = make('button', 'cyber-btn config-save-action', `查看 ${pv.changedCount} 项差异并确认应用`);
         btn.type = 'button';
         btn.dataset.readonlyExempt = '1';
@@ -760,7 +1014,7 @@
           source: 'copilot',
           summary: `AI 草案：${res.summary.slice(0, 60)}`,
         }));
-        actions.append(btn);
+        actions.append(stageBtn, btn);
         els.copilotOutput.append(actions);
       } else {
         els.copilotOutput.append(make('p', 'qs-empty-note', '本次分析未产生需要落库的新参数改动。'));
@@ -768,6 +1022,31 @@
     }
 
     if (res.mode === 'diagnose' && Array.isArray(res.advice)) {
+      const allActionable = {};
+      const allReasons = {};
+      for (const item of res.advice) {
+        if (item.preview?.changes?.length) {
+          for (const ch of item.preview.changes) {
+            allActionable[ch.key] = ch.proposedValue;
+            if (ch.reason) allReasons[ch.key] = ch.reason;
+          }
+        }
+      }
+      const totalActionable = Object.keys(allActionable).length;
+      if (totalActionable > 0) {
+        const mergeBar = make('div', 'qs-item-actions');
+        mergeBar.style.marginBottom = '8px';
+        const mergeAllBtn = make('button', 'cyber-btn config-save-action', `将全部 ${totalActionable} 项建议合并入草案篮`);
+        mergeAllBtn.type = 'button';
+        mergeAllBtn.dataset.readonlyExempt = '1';
+        mergeAllBtn.addEventListener('click', () => stageDraftUpdates(allActionable, {
+          source: 'copilot',
+          reasons: allReasons,
+          scrollToTray: true,
+        }));
+        mergeBar.append(mergeAllBtn);
+        els.copilotOutput.append(mergeBar);
+      }
       for (const item of res.advice) {
         const box = make('div', 'qs-advice-item');
         const rowHead = make('div', 'qs-item-head');
@@ -778,6 +1057,14 @@
         box.append(rowHead, make('p', 'qs-item-detail', item.detail));
         if (item.preview && item.preview.changedCount > 0) {
           const actions = make('div', 'qs-item-actions');
+          const stageBtn = make('button', 'cyber-btn', '加入草案篮');
+          stageBtn.type = 'button';
+          stageBtn.dataset.readonlyExempt = '1';
+          stageBtn.addEventListener('click', () => {
+            const updates = Object.fromEntries(item.preview.changes.map(c => [c.key, c.proposedValue]));
+            const reasons = Object.fromEntries(item.preview.changes.filter(c => c.reason).map(c => [c.key, c.reason]));
+            stageDraftUpdates(updates, { source: 'copilot', reasons, scrollToTray: true });
+          });
           const btn = make('button', 'cyber-btn config-save-action', `预览 ${item.preview.changedCount} 项改动`);
           btn.type = 'button';
           btn.dataset.readonlyExempt = '1';
@@ -786,7 +1073,7 @@
             source: 'copilot',
             summary: `AI 体检建议：${item.title}`,
           }));
-          actions.append(btn);
+          actions.append(stageBtn, btn);
           box.append(actions);
         }
         els.copilotOutput.append(box);
@@ -805,11 +1092,23 @@
         const keySpan = make('span', 'qs-diff-key', `${item.key} = ${item.currentValue}`);
         keySpan.setAttribute('translate', 'no');
         left.append(keySpan);
+        const rightBtns = make('div', 'qs-preset-actions');
+        if (allFieldsMap.has(item.key)) {
+          const stageBtn = make('button', 'cyber-btn', '加入草案篮调参');
+          stageBtn.type = 'button';
+          stageBtn.dataset.readonlyExempt = '1';
+          stageBtn.addEventListener('click', () => stageDraftUpdates(
+            { [item.key]: item.currentValue },
+            { source: 'locate', reasons: { [item.key]: item.whyRelevant }, scrollToTray: true },
+          ));
+          rightBtns.append(stageBtn);
+        }
         const goBtn = make('button', 'cyber-btn', '直达该参数');
         goBtn.type = 'button';
         goBtn.dataset.readonlyExempt = '1';
         goBtn.addEventListener('click', () => openAndFocusConfigField(item.tab, item.key));
-        rowHead.append(left, goBtn);
+        rightBtns.append(goBtn);
+        rowHead.append(left, rightBtns);
         box.append(
           rowHead,
           make('p', 'qs-item-detail', `相关性：${item.whyRelevant}`),
@@ -821,33 +1120,50 @@
     }
   }
 
+  async function runCopilotRequest(overrideMode, overridePrompt) {
+    if (copilotBusy) return;
+    const modeToRun = overrideMode || copilotMode;
+    if (overrideMode && overrideMode !== copilotMode) {
+      copilotMode = overrideMode;
+      for (const b of els.copilotModes) b.classList.toggle('active', b.dataset.copilotMode === modeToRun);
+      renderCopilotExamples();
+    }
+    const prompt = overridePrompt !== undefined
+      ? String(overridePrompt).trim()
+      : (els.copilotInput ? els.copilotInput.value.trim() : '');
+    const currentDraft = draftMap.size > 0 ? getDraftUpdatesRecord() : undefined;
+    if ((modeToRun === 'propose' || modeToRun === 'locate') && !prompt && !currentDraft) {
+      if (els.copilotStatus) els.copilotStatus.textContent = '请先输入需求或点击上方示例胶囊。';
+      els.copilotInput?.focus();
+      return;
+    }
+    copilotBusy = true;
+    if (els.copilotRunBtn) els.copilotRunBtn.disabled = true;
+    if (els.draftAiReviewBtn) els.draftAiReviewBtn.disabled = true;
+    if (els.copilotStatus) {
+      els.copilotStatus.textContent = currentDraft
+        ? `正在调用主模型结合当前草案篮（${Object.keys(currentDraft).length} 项）分析并执行安全校验，请稍候…`
+        : '正在调用当前主模型分析配置并执行安全校验，请稍候…';
+    }
+    try {
+      const data = await apiFetch('/api/config/copilot', {
+        method: 'POST',
+        body: JSON.stringify({ mode: modeToRun, prompt, currentDraft }),
+      });
+      renderCopilotResult(data.result);
+      if (els.copilotStatus) els.copilotStatus.textContent = 'AI 分析完成（纯只读草案，可合并入草案篮或确认应用）。';
+    } catch (error) {
+      if (els.copilotStatus) els.copilotStatus.textContent = `AI 分析未完成：${error.message}`;
+      window.monitor?.showToast?.('AI 配置副驾驶', error.message, 'error');
+    } finally {
+      copilotBusy = false;
+      if (els.copilotRunBtn) els.copilotRunBtn.disabled = false;
+      if (els.draftAiReviewBtn) els.draftAiReviewBtn.disabled = draftMap.size === 0;
+    }
+  }
+
   if (els.copilotRunBtn) {
-    els.copilotRunBtn.addEventListener('click', async () => {
-      if (copilotBusy) return;
-      const prompt = els.copilotInput ? els.copilotInput.value.trim() : '';
-      if ((copilotMode === 'propose' || copilotMode === 'locate') && !prompt) {
-        if (els.copilotStatus) els.copilotStatus.textContent = '请先输入需求或点击上方示例胶囊。';
-        els.copilotInput?.focus();
-        return;
-      }
-      copilotBusy = true;
-      els.copilotRunBtn.disabled = true;
-      if (els.copilotStatus) els.copilotStatus.textContent = '正在调用当前主模型分析配置并执行安全校验，请稍候…';
-      try {
-        const data = await apiFetch('/api/config/copilot', {
-          method: 'POST',
-          body: JSON.stringify({ mode: copilotMode, prompt }),
-        });
-        renderCopilotResult(data.result);
-        if (els.copilotStatus) els.copilotStatus.textContent = 'AI 分析完成（纯只读草案，确认后才会写入）。';
-      } catch (error) {
-        if (els.copilotStatus) els.copilotStatus.textContent = `AI 分析未完成：${error.message}`;
-        window.monitor?.showToast?.('AI 配置副驾驶', error.message, 'error');
-      } finally {
-        copilotBusy = false;
-        els.copilotRunBtn.disabled = false;
-      }
-    });
+    els.copilotRunBtn.addEventListener('click', () => runCopilotRequest());
   }
 
   /* ================= 5. 按钮联动与自动初始化 ================= */
@@ -865,6 +1181,13 @@
       refreshFeaturedFooter();
     });
   }
+  if (els.featuredStageBtn) {
+    els.featuredStageBtn.addEventListener('click', () => {
+      const updates = collectFeaturedDirtyUpdates();
+      if (!Object.keys(updates).length) return;
+      stageDraftUpdates(updates, { source: 'quick_control', scrollToTray: true });
+    });
+  }
   if (els.featuredPreviewBtn) {
     els.featuredPreviewBtn.addEventListener('click', () => {
       const updates = collectFeaturedDirtyUpdates();
@@ -876,6 +1199,44 @@
       });
     });
   }
+  if (els.draftAddBtn) {
+    els.draftAddBtn.addEventListener('click', () => {
+      const key = els.draftAddSelect?.value || '';
+      if (!key || !allFieldsMap.has(key)) return;
+      const field = allFieldsMap.get(key);
+      const cur = String(overview?.values?.[key] ?? field.defaultValue ?? '');
+      stageDraftUpdates({ [key]: cur }, { source: 'manual', scrollToTray: false });
+      if (els.draftAddSelect) els.draftAddSelect.value = '';
+    });
+  }
+  if (els.draftClearBtn) {
+    els.draftClearBtn.addEventListener('click', () => {
+      draftMap.clear();
+      renderDraftTray();
+    });
+  }
+  if (els.draftAiReviewBtn) {
+    els.draftAiReviewBtn.addEventListener('click', () => {
+      if (!draftMap.size) return;
+      const reviewPrompt = '请复核我当前批量配置草案篮中的全部参数：检查是否存在跨字段冲突、遗漏的配套风控护栏或过度放宽风险，并给出合并完善后的最终建议。';
+      if (els.copilotInput) els.copilotInput.value = reviewPrompt;
+      els.copilotInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      void runCopilotRequest('propose', reviewPrompt);
+    });
+  }
+  if (els.draftPreviewBtn) {
+    els.draftPreviewBtn.addEventListener('click', () => {
+      const updates = getDraftUpdatesRecord();
+      if (!Object.keys(updates).length) return;
+      const reasons = getDraftReasonsRecord();
+      openPreviewForUpdates(updates, {
+        title: `批量配置草案篮预览（${Object.keys(updates).length} 项）`,
+        source: 'quick_control',
+        summary: `批量草案篮应用 (${Object.keys(updates).slice(0, 4).join(', ')}${Object.keys(updates).length > 4 ? '…' : ''})`,
+        reasons,
+      });
+    });
+  }
 
   document.querySelectorAll('[data-tab="tab-config"], [data-tab="tab-quick-setup"]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -883,7 +1244,8 @@
     });
   });
   window.addEventListener('quant:auth-changed', () => loadOverview(true));
-  window.addEventListener('quant:config-updated', () => {
+  window.addEventListener('quant:config-updated', (ev) => {
+    if (ev?.detail?.source === 'quick_config') return;
     if (getToken()) void loadOverview(true);
   });
   window.ConfigQuickCopilot = {

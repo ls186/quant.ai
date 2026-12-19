@@ -27,19 +27,38 @@
 		if (key) bind(n, key, values);
 		return n;
 	};
+	const fieldBounds = {
+		riskPercent: { min: "0.01", max: "2", step: "0.01" },
+		costBps: { min: "1", max: "200", step: "0.5" },
+		maxSpreadBps: { min: "0.1", max: "100", step: "0.1" },
+		tradeLoss: { min: "0.01", max: "1000000000", step: "any" },
+		accountLoss: { min: "0.01", max: "1000000000", step: "any" },
+		aiLoss: { min: "0.01", max: "1000000000", step: "any" },
+		dailyLoss: { min: "0.01", max: "1000000000", step: "any" },
+		groupLoss: { min: "0.01", max: "1000000000", step: "any" },
+		strategyLoss: { min: "0.01", max: "1000000000", step: "any" },
+		grossLimit: { min: "0.01", max: "1000000000", step: "any" },
+		sideLimit: { min: "0.01", max: "1000000000", step: "any" },
+		symbolLimit: { min: "0.01", max: "1000000000", step: "any" },
+		marginLimit: { min: "0.01", max: "1000000000", step: "any" },
+		leverage: { min: "1", max: "3", step: "1" },
+		ttlSeconds: { min: "15", max: "300", step: "1" },
+	};
 	for (const [key, label] of Object.entries(labels)) {
 		const item = node("label"),
 			title = node("span"),
 			titleText = node("span", label),
 			input = node("input");
+		const bounds = fieldBounds[key] || { min: "0.01", step: "any" };
 		item.className = "cfg-item";
 		title.className = "stat-label";
 		title.append(titleText);
 		input.className = "cyber-input";
 		input.id = "portfolio-" + key;
 		input.type = "number";
-		input.min = "0";
-		input.step = "any";
+		input.min = bounds.min;
+		if (bounds.max) input.max = bounds.max;
+		input.step = bounds.step;
 		input.required = true;
 		fields[key] = input;
 		item.append(title, input);
@@ -717,7 +736,9 @@
 				e.message === "portfolio_pipeline_required" ? "请先开启扫描页的信号过滤管线，再启用仅扫描事件。" :
 				e.message === "portfolio_version_conflict"
 					? "组合设置已变化，请重新读取"
-					: "组合请求失败，请检查参数及登录状态";
+					: (e.message && e.message !== "portfolio_invalid_config" && !/^HTTP\s+\d+/.test(e.message)
+						? `参数校验未通过：${e.message}`
+						: "组合请求失败，请检查参数范围（杠杆 1–3 整数、有效期 15–300 整数、预算须 > 0）及登录状态");
 			if (action === "reload")
 				el("history").replaceChildren(node("p", message));
 			else bind(el(quick?"budget-status":"feedback"), message);
@@ -744,6 +765,7 @@
 		el("audit").scrollIntoView({block:"start"});
 	});
 	window.addEventListener("quant:config-readonly-change",()=>{el("budget-status").replaceChildren();lock();});
+	window.addEventListener("quant:config-updated",()=>{ if (!busy && sessionStorage.getItem("auth_token")) void request("load"); });
 	document.addEventListener("quant:locale", () => {
 		if (lastAdmission !== undefined) renderAdmission(lastAdmission);
 		if(study)renderStudy(study);

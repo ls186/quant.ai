@@ -73,7 +73,19 @@ export async function reloadAdvancedSettings(db: Reader, expected: string, group
   setRuntimeConfigOverrides(updates);
   // Prepared lifecycle updates are synchronous: readers cannot observe half-applied values.
   commit();
-  for (const [key, value] of Object.entries(updates)) active.set(key, value);
+  const nowIso = new Date().toISOString();
+  for (const [key, value] of Object.entries(updates)) {
+    active.set(key, value);
+    // Keep runtime:* in sync for business-panel shared keys (e.g. midterm4h) so panels never drift
+    if (group === "midterm4h") {
+      try {
+        await db.execute({
+          sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+          args: [`runtime:${key}`, value, nowIso],
+        });
+      } catch {}
+    }
+  }
   return readAdvancedSettings(db);
 }
 

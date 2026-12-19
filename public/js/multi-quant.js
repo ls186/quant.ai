@@ -126,14 +126,16 @@
   el('mode-summary').textContent=`${modeName(current.mode)}${current.mode==='multi' ? ` · ${labels[current.execution]}` : ''}${pending?' · 有待保存的模式切换':''}`;
   el('mode-hint').textContent=pending?`待切换到${modeName(selected)}，保存后生效；当前引擎仍在运行。`:'切换只影响新入场，已有持仓继续按原策略管理。';
   for(const mode of ['multi','legacy']) {
+   const panel = el(`${mode}-panel`), fields = el(`${mode}-fields`), stateEl = el(`${mode}-state`);
+   if (!panel || !fields || !stateEl) continue;
    const selectedPanel=selected===mode;
-   el(`${mode}-panel`).open=selectedPanel;
-   el(`${mode}-fields`).disabled=!selectedPanel||(mode==='legacy'&&(window.quantWorkspaceViews?.configLoading===true||window.quantWorkspaceViews?.configReady===false));
-   el(`${mode}-state`).textContent=selectedPanel?(pending?'待切换 · 未保存':'当前模式参数'):'配置保留 · 当前未选择';
+   panel.open=selectedPanel;
+   fields.disabled=!selectedPanel||(mode==='legacy'&&(window.quantWorkspaceViews?.configLoading===true||window.quantWorkspaceViews?.configReady===false));
+   stateEl.textContent=selectedPanel?(pending?'待切换 · 未保存':'当前模式参数'):'配置保留 · 当前未选择';
   }
-  el('save').textContent=selected==='multi'?'保存模式与多策略参数':'保存引擎选择';
-  const isAiSelection = el('selection').value === 'ai';
-  el('ai-settings').hidden = !isAiSelection;
+  el('save').textContent=selected==='multi'?'保存多策略配置':'保存引擎选择';
+  const isAiSelection = el('selection')?.value === 'ai';
+  if (el('ai-settings')) el('ai-settings').hidden = !isAiSelection;
   if (el('ai-overview-section')) el('ai-overview-section').hidden = !isAiSelection;
   if (el('ai-feedback-panel')) el('ai-feedback-panel').hidden = !isAiSelection;
   if (el('legacy-status-panel')) el('legacy-status-panel').hidden = current.mode === 'multi';
@@ -350,29 +352,32 @@
    section.append(make('p','quant-muted','按账户账单记账，支付额计入日亏损；尚未分摊至各策略。'));
    if(f.error)section.append(make('p','quant-muted',f.error));el('paper').append(section);
   }
-  el('ai').replaceChildren();
-  for(const row of data.ai||[]) {
-   const scopeValid=row.applicable===true,enabled=row.selectionEnabled===true;
-   const valid=scopeValid&&enabled&&!!row.active&&!row.error&&!row.lowConfidence&&(row.validUntil||0)>Date.now();
-   const choice=row.latestChoice||row.active;
-   const line=make('article','quant-ai-row'),identity=make('div','quant-ai-identity');
-   identity.append(make('strong','',row.symbol),badge(!enabled?(row.selectionEnabled===false?'当前未启用':'启用状态未知'):!scopeValid?'适用性未通过':row.error?'调用异常':row.lowConfidence?'未采纳':row.pending?'待确认':valid?'有效':'待更新',scopeValid&&enabled&&row.error?'error':valid&&!row.pending?'ok':'wait'));
-   const strategies=make('div','quant-ai-strategies');
-   strategies.append(make('div','quant-ai-meta',row.latestChoice?'本次 AI 判断':row.active?'历史选择':'尚无有效判断'));
-   strategies.append(make('div','',(choice?.strategies||[]).map(s=>labels[s]||s).join(' / ')||(choice?'建议暂停新信号':'等待判断')));
-   strategies.append(make('div','quant-ai-meta',`方向：${{both:'双向',long:'做多',short:'做空'}[choice?.direction]||'—'} · 策略适配置信度 ${Number.isFinite(choice?.confidence)?choice.confidence:'—'} / 门槛 ${row.minConfidence??current?.aiMinConfidence??'—'} · 切换确认 ${row.confirmations||0}/2`));
-   strategies.append(make('div','quant-ai-meta',`入场成熟度（仅诊断）：${{ready:'成熟',waiting:'等待触发',unknown:'无法判断'}[choice?.entryReadiness?.status]||'历史记录未提供'}${choice?.entryReadiness?.reason?` · ${choice.entryReadiness.reason}`:''}；下单仍由实时规则与风控决定。`));
-   const explanation=make('div');
-   explanation.append(make('p','',row.error||choice?.reason||'尚无判断'));
-   const effective=!enabled?(row.selectionEnabled===false?'当前执行未启用此 AI 选择；以下保留历史记录。':'缺少启用状态，不能确认当前采用此 AI 选择。'):valid?`当前采用：${(row.active.strategies||[]).map(s=>labels[s]||s).join(' / ')||'暂停新信号'} · ${{both:'双向',long:'做多',short:'做空'}[row.active.direction]} · ${row.active.ruleProfile==='selective'?'更严格规则':'标准规则'}`:`当前执行：${(row.fallback||current?.aiFallback)==='rules'?'规则回退，仍须满足入场与风控':'暂停新信号'}`;
-   explanation.append(make('div','quant-ai-meta',effective));
-   if(!scopeValid)explanation.append(make('div','quant-ai-meta',row.applicable===false?'环境、行情来源、模型或配置已变化，旧选择不适用。':'缺少适用性核验，不能确认该选择有效。'));
-   if(row.notAdoptedReason)explanation.append(make('div','quant-ai-meta',row.notAdoptedReason));
-   if(row.pending)explanation.append(make('div','quant-ai-meta','本次判断等待连续确认与最小保持时间，不代表已切换'));
-   explanation.append(make('div','quant-ai-meta',`更新 ${stamp(row.attemptedAt)} · ${row.error?'故障重试':'下次评估'} ${stamp(row.nextAttemptAt)}`));
-   line.append(identity,strategies,explanation);el('ai').append(line);
+  const aiRoot=el('ai');
+  if(aiRoot){
+   aiRoot.replaceChildren();
+   for(const row of data.ai||[]) {
+    const scopeValid=row.applicable===true,enabled=row.selectionEnabled===true;
+    const valid=scopeValid&&enabled&&!!row.active&&!row.error&&!row.lowConfidence&&(row.validUntil||0)>Date.now();
+    const choice=row.latestChoice||row.active;
+    const line=make('article','quant-ai-row'),identity=make('div','quant-ai-identity');
+    identity.append(make('strong','',row.symbol),badge(!enabled?(row.selectionEnabled===false?'当前未启用':'启用状态未知'):!scopeValid?'适用性未通过':row.error?'调用异常':row.lowConfidence?'未采纳':row.pending?'待确认':valid?'有效':'待更新',scopeValid&&enabled&&row.error?'error':valid&&!row.pending?'ok':'wait'));
+    const strategies=make('div','quant-ai-strategies');
+    strategies.append(make('div','quant-ai-meta',row.latestChoice?'本次 AI 判断':row.active?'历史选择':'尚无有效判断'));
+    strategies.append(make('div','',(choice?.strategies||[]).map(s=>labels[s]||s).join(' / ')||(choice?'建议暂停新信号':'等待判断')));
+    strategies.append(make('div','quant-ai-meta',`方向：${{both:'双向',long:'做多',short:'做空'}[choice?.direction]||'—'} · 策略适配置信度 ${Number.isFinite(choice?.confidence)?choice.confidence:'—'} / 门槛 ${row.minConfidence??current?.aiMinConfidence??'—'} · 切换确认 ${row.confirmations||0}/2`));
+    strategies.append(make('div','quant-ai-meta',`入场成熟度（仅诊断）：${{ready:'成熟',waiting:'等待触发',unknown:'无法判断'}[choice?.entryReadiness?.status]||'历史记录未提供'}${choice?.entryReadiness?.reason?` · ${choice.entryReadiness.reason}`:''}；下单仍由实时规则与风控决定。`));
+    const explanation=make('div');
+    explanation.append(make('p','',row.error||choice?.reason||'尚无判断'));
+    const effective=!enabled?(row.selectionEnabled===false?'当前执行未启用此 AI 选择；以下保留历史记录。':'缺少启用状态，不能确认当前采用此 AI 选择。'):valid?`当前采用：${(row.active.strategies||[]).map(s=>labels[s]||s).join(' / ')||'暂停新信号'} · ${{both:'双向',long:'做多',short:'做空'}[row.active.direction]} · ${row.active.ruleProfile==='selective'?'更严格规则':'标准规则'}`:`当前执行：${(row.fallback||current?.aiFallback)==='rules'?'规则回退，仍须满足入场与风控':'暂停新信号'}`;
+    explanation.append(make('div','quant-ai-meta',effective));
+    if(!scopeValid)explanation.append(make('div','quant-ai-meta',row.applicable===false?'环境、行情来源、模型或配置已变化，旧选择不适用。':'缺少适用性核验，不能确认该选择有效。'));
+    if(row.notAdoptedReason)explanation.append(make('div','quant-ai-meta',row.notAdoptedReason));
+    if(row.pending)explanation.append(make('div','quant-ai-meta','本次判断等待连续确认与最小保持时间，不代表已切换'));
+    explanation.append(make('div','quant-ai-meta',`更新 ${stamp(row.attemptedAt)} · ${row.error?'故障重试':'下次评估'} ${stamp(row.nextAttemptAt)}`));
+    line.append(identity,strategies,explanation);aiRoot.append(line);
+   }
+   if(!data.ai?.length)aiRoot.append(make('p','quant-empty','尚无 AI 选择记录；手动或规则模式不依赖 AI 判断'));
   }
-  if(!data.ai?.length)el('ai').append(make('p','quant-empty','尚无 AI 选择记录；手动或规则模式不依赖 AI 判断'));
   renderEvents();
  }
  let statusFlight,loadFlight,feedbackFlight,statusEpoch=0,lastStatusAt=0,saveBusy=false,legacySaveBusy=false;
@@ -427,7 +432,7 @@
   }catch(error){el('message').textContent=error.message;el('records-scope').textContent=`加载失败：${error.message}，可在策略配置中重试刷新。`;}
  }
  el('mode').onchange=renderMode;
- el('selection').onchange=()=>{el('ai-settings').hidden=el('selection').value!=='ai';validateStrategySelection();};
+ el('selection').onchange=()=>{if(el('ai-settings'))el('ai-settings').hidden=el('selection').value!=='ai';validateStrategySelection();};
  el('timeframe').onchange=validateStrategySelection;
  for(const key of ['minuteScalpSymbols','minuteScalpUniverse','minuteScalpDynamicSlots','execution'])el(key).addEventListener(key==='minuteScalpSymbols'||key==='minuteScalpDynamicSlots'?'input':'change',validateMinuteUniverse);
  for(const box of document.querySelectorAll('[data-quant-strategy]'))box.addEventListener('change',validateStrategySelection);
@@ -443,7 +448,7 @@
   if(await load()) window.monitor?.showToast?.('量化配置', '配置与统计已刷新。', 'success');
  };
  el('status-refresh').onclick=async()=>{el('status-refresh').disabled=true;try{await Promise.all([status(),window.midTerm4hPanel?.refresh?.(),window.scannerManager?.updateStatus?.()]);}catch(error){el('records-scope').textContent=`刷新失败：${error.message}`;}finally{el('status-refresh').disabled=false;}};
- el('legacy-save').onclick=async()=>{
+ if (el('legacy-save')) el('legacy-save').onclick=async()=>{
   if(legacySaveBusy)return;
   if(window.quantWorkspaceViews?.configLoading){el('legacy-message').textContent='参数仍在加载，请稍后保存。';return;}
   if(window.quantWorkspaceViews?.configReady===false||window.scannerManager?.scannerAdmissionConfigLoaded!==true){el('legacy-message').textContent='参数未完整加载，请重新进入配置页加载后再保存。';return;}

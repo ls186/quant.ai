@@ -273,6 +273,91 @@
 .qs-preset-card[data-tone="steady"] { border-left: 3px solid var(--neon-green); }
 .qs-preset-card[data-tone="balanced"] { border-left: 3px solid var(--neon-cyan); }
 .qs-preset-card[data-tone="shield"] { border-left: 3px solid #9d8cff; }
+.qs-preset-card[data-tone="equity"] { border-left: 3px solid #ff9f43; }
+.qs-preset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Batch Draft Tray */
+.qs-draft-card {
+  border-color: rgba(0, 255, 136, 0.24);
+  background: linear-gradient(180deg, rgba(10, 24, 30, 0.8), rgba(10, 19, 29, 0.74));
+}
+.qs-draft-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.qs-draft-add-select {
+  flex: 1 1 260px;
+  min-width: 200px;
+}
+.qs-draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.qs-draft-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(140px, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(159, 194, 215, 0.16);
+}
+@media (max-width: 720px) {
+  .qs-draft-row {
+    grid-template-columns: 1fr;
+  }
+}
+.qs-draft-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.qs-draft-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.qs-source-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 243, 255, 0.1);
+  border: 1px solid rgba(0, 243, 255, 0.25);
+  color: var(--neon-cyan);
+}
+.qs-draft-row-meta {
+  font-size: 11px;
+  color: #8ca5b5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.qs-draft-row-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.qs-draft-row-editor .cyber-input {
+  width: 100%;
+  min-width: 110px;
+}
+.qs-draft-remove-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+  border-color: rgba(255, 77, 109, 0.35);
+  color: #ff8aa0;
+}
 .qs-preset-head {
   display: flex;
   align-items: center;

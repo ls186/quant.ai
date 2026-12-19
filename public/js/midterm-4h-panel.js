@@ -118,7 +118,7 @@
             const ordCount = (data.activeRestingOrders || []).length;
             const cfg = data.config || {};
             const maxConcurrent = cfg.maxConcurrent ?? 4;
-            const maxSameSide = cfg.maxSameSide ?? 3;
+            const maxSameSide = cfg.maxSameSide ?? 2;
             const riskPct = Number.isFinite(Number(cfg.riskPercent)) ? Number(cfg.riskPercent).toFixed(1) : '1.0';
             const frLabel = cfg.fundingFilterMode === 'off' ? '费率滤网关' : cfg.fundingFilterMode === 'abs_block' ? '费率>0.04%拦截' : cfg.fundingFilterMode === 'z_half' ? '费率Z>1.8减半' : '费率Z>2.0拦截';
             const postTp1Label = cfg.postTp1StopMode === 'keep_initial' ? '原止损' : cfg.postTp1StopMode === 'half_risk' ? '-0.5R' : '保本';
@@ -278,7 +278,7 @@
             symbols: el('cfg-symbols')?.value || '',
             riskPercent: Number(el('cfg-risk')?.value),
             maxConcurrent: Number(el('cfg-max')?.value),
-            maxSameSide: Number(el('cfg-max-same-side')?.value || 3),
+            maxSameSide: Number(el('cfg-max-same-side')?.value || 2),
         };
         if (btn) btn.disabled = true;
         if (msg) msg.textContent = '正在保存 4H 中长线引擎配置…';
@@ -300,5 +300,8 @@
         }
     });
 
+    window.addEventListener('quant:config-updated', () => {
+        if (sessionStorage.getItem('auth_token')) void refresh({ notify: false });
+    });
     window.midTerm4hPanel = { refresh };
 })();

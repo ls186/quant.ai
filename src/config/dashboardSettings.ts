@@ -2,11 +2,7 @@
 export const DASHBOARD_SETTINGS = {
 	AUTH_TOKEN_TTL_HOURS: { default: 24, min: 1 / 60, max: 720 },
 	DECISION_MIN_INTERVAL_SECONDS: { default: 60, min: 1, max: 86400, integer: true },
-	ENABLE_DATA_SIGNAL_RULES: { default: true },
-	ENABLE_PRICE_SPIKE_RULE: { default: true },
-	ENABLE_VOLUME_SPIKE_RULE: { default: true },
 	ALLOW_TEXT_ALERT_FALLBACK: { default: false },
-	ENABLE_AUTO_ALERT_FALLBACK: { default: false },
 	SYMBOL_LOSS_COOLDOWN_ENABLED: { default: true },
 	SYMBOL_SAME_SIDE_LOSS_COOLDOWN_MINUTES: { default: 120, min: 1, max: 10080 },
 	SYMBOL_SAME_SIDE_LOSS_COOLDOWN_LEVEL3_MINUTES: { default: 360, min: 1, max: 10080 },
@@ -17,10 +13,6 @@ export const DASHBOARD_SETTINGS = {
 	SCANNER_SIGNAL_WHIPSAW_COOLDOWN_MINUTES: { default: 120, min: 1, max: 10080 },
 	SCANNER_SIGNAL_WHIPSAW_MIN_SIGNALS: { default: 4, min: 3, max: 30, integer: true },
 	SCANNER_SIGNAL_WHIPSAW_MIN_FLIPS: { default: 3, min: 2, max: 29, integer: true },
-	SCANNER_BRIDGE_WHIPSAW_GUARD_ENABLED: { default: true },
-	SCANNER_BRIDGE_WHIPSAW_WINDOW_MINUTES: { default: 90, min: 15, max: 1440 },
-	SCANNER_BRIDGE_WHIPSAW_MIN_SIGNALS: { default: 4, min: 3, max: 30, integer: true },
-	SCANNER_BRIDGE_WHIPSAW_MIN_FLIPS: { default: 3, min: 2, max: 29, integer: true },
 } satisfies Record<string, { default: number | boolean; min?: number; max?: number; integer?: boolean }>;
 
 export function validateDashboardSettings(updates: Record<string, unknown>): string | undefined {

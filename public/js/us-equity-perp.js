@@ -569,9 +569,7 @@
 			stratPresetBox.innerHTML =
 				`<span class="equity-preset-label">${esc(t("策略方案快填："))}</span>` +
 				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN残差回归（0.55x降权+6h冷却） · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（14股 · 动量+IBS+跨市场）"))}</button>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（14股 · 动量+IBS）"))}</button>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b1" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 均衡闸门 + 45m TTL + 1%单笔风险"))}">${esc(t("B1 均衡回测GTX（45m）"))}</button>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="b2" title="${esc(t("ORB 30m + OR沿回测GTX挂单 + 严格闸门 + 60m TTL + 1%单笔风险"))}">${esc(t("B2 严选高胜率GTX（60m）"))}</button>`;
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（14股 · 动量+IBS）"))}</button>`;
 		}
 	}
 
@@ -1275,53 +1273,6 @@
 		}
 	}
 
-	async function runBacktest() {
-		const btn = el("equity-bt-run");
-		if (btn) {
-			btn.disabled = true;
-			btn.textContent = t("回测计算中...");
-		}
-		try {
-			const enabledStrategies = [];
-			if (el("equity-bt-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
-			if (el("equity-bt-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
-			if (el("equity-bt-strat-4h")?.checked) enabledStrategies.push("midterm_4h_trend");
-			const payload = {
-				symbols: String(el("equity-bt-symbols")?.value || "").trim(),
-				days: Number(el("equity-bt-days")?.value || 14),
-				budgetUsdt: Number(el("equity-bt-budget")?.value || 300),
-				riskPercent: Number(el("equity-bt-risk")?.value || 0.5),
-				weekendGuardMode: el("equity-bt-weekend")?.value || "block_new",
-				enabledStrategies,
-			};
-			const res = await fetch("/api/tokenized-stock-contracts/backtest", {
-				method: "POST",
-				headers: getAuthHeaders({ "Content-Type": "application/json" }),
-				body: JSON.stringify(payload),
-			});
-			const data = await res.json().catch(() => ({}));
-			if (!res.ok || !data.success) {
-				toast("美股回测", data.error || t("回测运行失败"), "error");
-				return;
-			}
-			state.backtestResult = data.result;
-			renderBacktestResult();
-			toast(
-				"美股回测完成",
-				t("评估 {bars} 根 K 线，生成 {n} 笔模拟成交", {
-					bars: data.result?.summary?.barsEvaluated ?? 0,
-					n: data.result?.summary?.totalTrades ?? 0,
-				}),
-				"success",
-			);
-		} finally {
-			if (btn) {
-				btn.disabled = false;
-				btn.textContent = t("运行真实 K 线回测");
-			}
-		}
-	}
-
 	function syncSelectOptionLabels() {
 		const execSel = el("equity-cfg-execution-mode");
 		if (execSel) {
@@ -1849,10 +1800,10 @@
 		setVal("equity-cfg-enabled", cfg.enabled);
 		setVal("equity-cfg-watchlist", cfg.watchlist || "NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT");
 		setVal("equity-cfg-execution-mode", cfg.executionMode || "dry_run");
-		setVal("equity-cfg-budget", cfg.budgetUsdt ?? 300);
+		setVal("equity-cfg-budget", cfg.budgetUsdt ?? 0);
 		setVal("equity-cfg-max-leverage", cfg.maxLeverage ?? 2);
-		setVal("equity-cfg-max-symbol-margin", cfg.maxSymbolMarginPct ?? 0.25);
-		setVal("equity-cfg-max-total-margin", cfg.maxTotalMarginPct ?? 0.6);
+		setVal("equity-cfg-max-symbol-margin", cfg.maxSymbolMarginPct ?? 0.08);
+		setVal("equity-cfg-max-total-margin", cfg.maxTotalMarginPct ?? 0.2);
 		setVal("equity-cfg-risk-percent", cfg.riskPercent ?? 0.5);
 		setVal("equity-cfg-stop-atr-mult", cfg.stopAtrMult ?? 2.0);
 		setVal("equity-cfg-tp-r-mult", cfg.takeProfitRMultiple ?? 2.5);
@@ -1870,16 +1821,12 @@
 		setVal("equity-cfg-resting-max-concurrent", cfg.restingMaxConcurrent ?? 2);
 		setVal("equity-cfg-resting-max-ttl", cfg.restingMaxTtlMinutes ?? 120);
 		setVal("equity-cfg-resting-max-distance", cfg.restingMaxDistancePct ?? 3.0);
-		const enabledStrats = Array.isArray(cfg.enabledStrategies)
+		const enabledStrats = Array.isArray(cfg.enabledStrategies) && cfg.enabledStrategies.length
 			? cfg.enabledStrategies
-			: ["trend_pullback", "volatility_breakout", "midterm_4h_trend"];
+			: ["xsec_momentum", "ibs_rsi2_daily", "crypto_proxy_zscore"];
 		setVal("equity-cfg-strat-xsec", enabledStrats.includes("xsec_momentum"));
 		setVal("equity-cfg-strat-ibs", enabledStrats.includes("ibs_rsi2_daily"));
 		setVal("equity-cfg-strat-cross", enabledStrats.includes("crypto_proxy_zscore"));
-		setVal("equity-cfg-strat-orb", enabledStrats.includes("orb_30m_regular"));
-		setVal("equity-cfg-strat-pullback", enabledStrats.includes("trend_pullback"));
-		setVal("equity-cfg-strat-breakout", enabledStrats.includes("volatility_breakout"));
-		setVal("equity-cfg-strat-4h", enabledStrats.includes("midterm_4h_trend"));
 		setVal("equity-cfg-context-enabled", ctx.enabled);
 		if (cfg.watchlist && el("equity-bt-symbols") && !state.backtestResult) {
 			el("equity-bt-symbols").value = cfg.watchlist;
@@ -2193,19 +2140,15 @@
 		if (el("equity-cfg-strat-xsec")?.checked) enabledStrategies.push("xsec_momentum");
 		if (el("equity-cfg-strat-ibs")?.checked) enabledStrategies.push("ibs_rsi2_daily");
 		if (el("equity-cfg-strat-cross")?.checked) enabledStrategies.push("crypto_proxy_zscore");
-		if (el("equity-cfg-strat-orb")?.checked) enabledStrategies.push("orb_30m_regular");
-		if (el("equity-cfg-strat-pullback")?.checked) enabledStrategies.push("trend_pullback");
-		if (el("equity-cfg-strat-breakout")?.checked) enabledStrategies.push("volatility_breakout");
-		if (el("equity-cfg-strat-4h")?.checked) enabledStrategies.push("midterm_4h_trend");
 
 		const payload = {
 			enabled: Boolean(el("equity-cfg-enabled")?.checked),
 			watchlist: String(el("equity-cfg-watchlist")?.value || "").trim(),
 			executionMode,
-			budgetUsdt: Number(el("equity-cfg-budget")?.value || 300),
+			budgetUsdt: Number(el("equity-cfg-budget")?.value ?? 0),
 			maxLeverage: Number(el("equity-cfg-max-leverage")?.value || 2),
-			maxSymbolMarginPct: Number(el("equity-cfg-max-symbol-margin")?.value || 0.25),
-			maxTotalMarginPct: Number(el("equity-cfg-max-total-margin")?.value || 0.6),
+			maxSymbolMarginPct: Number(el("equity-cfg-max-symbol-margin")?.value || 0.08),
+			maxTotalMarginPct: Number(el("equity-cfg-max-total-margin")?.value || 0.2),
 			riskPercent: Number(el("equity-cfg-risk-percent")?.value || 0.5),
 			stopAtrMult: Number(el("equity-cfg-stop-atr-mult")?.value || 2.0),
 			takeProfitRMultiple: Number(el("equity-cfg-tp-r-mult")?.value || 2.5),
@@ -2303,10 +2246,6 @@
 			setVal("equity-cfg-strat-xsec", true);
 			setVal("equity-cfg-strat-ibs", true);
 			setVal("equity-cfg-strat-cross", isPlanB);
-			setVal("equity-cfg-strat-orb", false);
-			setVal("equity-cfg-strat-pullback", false);
-			setVal("equity-cfg-strat-breakout", false);
-			setVal("equity-cfg-strat-4h", false);
 			setVal("equity-cfg-risk-percent", 1.0);
 			setVal("equity-cfg-stop-atr-mult", 2.5);
 			setVal("equity-cfg-tp-r-mult", 2.5);
@@ -2333,36 +2272,6 @@
 			);
 			return;
 		}
-		const isB2 = presetKey === "b2";
-		setVal("equity-cfg-strat-xsec", false);
-		setVal("equity-cfg-strat-ibs", false);
-		setVal("equity-cfg-strat-cross", false);
-		setVal("equity-cfg-strat-orb", true);
-		setVal("equity-cfg-strat-pullback", false);
-		setVal("equity-cfg-strat-breakout", false);
-		setVal("equity-cfg-strat-4h", false);
-		setVal("equity-cfg-risk-percent", 1.0);
-		setVal("equity-cfg-stop-atr-mult", 1.8);
-		setVal("equity-cfg-tp-r-mult", 2.2);
-		setVal("equity-cfg-breakeven-r", 1.2);
-		setVal("equity-cfg-max-holding-hours", 24);
-		setVal("equity-cfg-max-concurrent", 3);
-		setVal("equity-cfg-max-sector", 2);
-		setVal("equity-cfg-weekend-guard", "block_new");
-		setVal("equity-cfg-allow-overnight", false);
-		setVal("equity-cfg-premarket-gate", isB2 ? "strict" : "balanced");
-		setVal("equity-cfg-resting-enabled", true);
-		setVal("equity-cfg-resting-max-concurrent", 2);
-		setVal("equity-cfg-resting-max-ttl", isB2 ? 60 : 45);
-		setVal("equity-cfg-resting-max-distance", 3.0);
-		syncSelectOptionLabels();
-		toast(
-			"已填入策略方案",
-			isB2
-				? t("已填入 B2 方案（OR沿回测GTX · 严格闸门 · 60m TTL · 1%风险），请点击“保存美股配置”生效")
-				: t("已填入 B1 方案（OR沿回测GTX · 均衡闸门 · 45m TTL · 1%风险），请点击“保存美股配置”生效"),
-			"success",
-		);
 	}
 
 	function bindEvents() {
@@ -2452,8 +2361,10 @@
 		el("equity-jump-backtest")?.addEventListener("click", () => jumpToUsEquityBacktest());
 		el("equity-market-reload")?.addEventListener("click", () => void loadMarketPanels());
 		el("equity-decision-run")?.addEventListener("click", () => void runDecisionNow());
-		el("equity-bt-run")?.addEventListener("click", () => void runBacktest());
 		el("equity-context-run")?.addEventListener("click", () => void runContextNow());
+		window.addEventListener("quant:config-updated", () => {
+			if (!state.configUnlocked) void load({ force: true });
+		});
 		el("equity-limit-prefill")?.addEventListener("click", () => prefillLimitFormFromMarket());
 		el("equity-limit-submit")?.addEventListener("click", () => void placeManualRestingOrder());
 		el("equity-cfg-recommend-btn")?.addEventListener("click", () => void recommendWatchlist());

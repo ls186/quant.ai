@@ -42,7 +42,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   { ...t("calibration", "SCANNER_DIRECTION_EVIDENCE_MODE", "方向证据规则", "shadow", "影子模式只记录差异。V2 按过滤器类型判定；至少七天和100条已结算样本达标后单项切换，回退选旧规则。", ["legacy", "shadow", "v2"]), optionLabels: {legacy:"旧规则",shadow:"影子对照",v2:"启用 V2"} },
   n("calibration", "SCANNER_COUNTER_TREND_PENALTY", "反向背景评分系数", 0.85, 0, 1, "V2 中背景方向相反时的评分乘数，最高等级仍为 A；不改变盘口或账户限制。", false),
   { ...t("calibration", "SCANNER_GRADE_MODE", "聚合等级规则", "shadow", "B 模式同时将桥接门槛设为 A，直开门不变；临时 S 级保护仍生效。须先满足影子证据标准，每次仅切一个规则。", ["legacy", "shadow", "b"]), optionLabels: {legacy:"旧规则",shadow:"影子对照",b:"启用 B 级"} },
-  { ...t("calibration", "SCANNER_B_GRADE_ROUTE", "B 级信号去向", "paper", "仅 B 模式生效。影子账户需已开启；LLM 复核仍受执行风控限制，不直接开仓。", ["paper", "llm", "off"]), optionLabels: {paper:"影子账户",llm:"LLM 复核",off:"关闭"} },
+  { ...t("calibration", "SCANNER_B_GRADE_ROUTE", "B 级信号去向", "off", "仅 B 模式生效。LLM 复核仍受执行风控限制，不直接开仓。", ["off", "llm"]), optionLabels: {off:"关闭",llm:"LLM 复核"} },
   { ...t("quantTuning", "QUANT_REGIME_MODE", "量化震荡与收敛规则", "shadow", "影子模式记录 ATR 对照。切换须有七天、100条已结算样本及配对回测证据；每轮读取，旧规则可直接回退。", ["legacy", "shadow", "atr"]), optionLabels: {legacy:"旧规则",shadow:"影子对照",atr:"启用 ATR"} },
   n("quantTuning", "QUANT_RANGE_SEPARATION_ATR", "震荡均线间距 / ATR", 0.5, 0.001, 100, "小时均线间距除以小时 ATR14，小于此阈值判为震荡；只影响 ATR 判定。", false),
   { ...t("calibration", "SCANNER_COOLDOWN_MODE", "同币同向冷却规则", "shadow", "影子模式保持旧冷却；统一模式使用共享窗口并保留同向持仓检查。须满足配对收益标准后单项切换，旧规则可回退。", ["legacy", "shadow", "unified"]), optionLabels: {legacy:"旧规则",shadow:"影子对照",unified:"统一冷却"} },
@@ -57,8 +57,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("alerts", "ALERT_REWRITE_DELTA_RATIO", "预警改写最小价格变化（比例）", .002, 0, 1, "价格阈值变化达到该比例才值得改写；0.002 表示 0.2%。", false),
   b("alerts", "CLEAR_ALL_ALERTS_ON_START", "启动时清空普通预警", false, "重启时清除普通预警和过期提醒，保留仍有效的原扫描信号入场提醒。"),
   b("alerts", "CLEAR_EXPIRED_ALERTS_ON_START", "启动时清理过期预警", true, "启动时删除已过期预警；清空全部预警开启时，此项不再单独影响结果。"),
-  b("alerts", "ENABLE_DEFAULT_COMPOSITE_ALERTS", "启用默认组合预警", false, "允许系统为默认币种创建组合预警，不代表直接执行交易。"),
-  t("alerts", "DEFAULT_COMPOSITE_SYMBOLS", "默认组合预警币种", "XRP,ETH,BTC", "币种代码用英文逗号分隔，例如 XRP,ETH,BTC；仅启用默认组合预警时使用。"),
   n("alerts", "INDICATOR_COOLDOWN_SECONDS", "指标预警冷却（秒）", "", 0, 86400, "留空继承 SIGNAL_COOLDOWN_SECONDS，未配置时为 180 秒。"),
   n("alerts", "INDICATOR_DEFAULT_EXPIRES_MINUTES", "指标预警默认有效期（分钟）", 120, 1, 10080, "新建指标预警未显式指定过期时间时使用。"),
   t("alerts", "INDICATOR_DEFAULT_LOGIC", "指标组合默认逻辑", "and", "and 要求全部条件满足，or 任意条件满足即可；只影响未指定逻辑的新预警。", ["and", "or"]),
@@ -89,10 +87,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("exitTuning", "RANGE_ADAPTIVE_TRIGGER_SCALE", "震荡态止盈触发缩放系数", 0.7, 0.4, 1, "区间震荡环境下对中/长单分批止盈与移动止盈触发阈值的缩放倍数；0.7 表示收紧为原阈值的 70%，绝不大于 1。", false),
   b("exitTuning", "POST_TP1_BREAKEVEN_ENABLED", "TP1 成交后自动上移含费保本止损", false, "仅在非量化持仓首阶段分批止盈真实成交且仍有余仓后，将剩余仓位止损单向收紧至覆盖手续费的保本位；绝不在 TP1 前提前触发，也绝不放宽原止损。"),
   n("exitTuning", "POST_TP1_BREAKEVEN_BUFFER_PCT", "TP1 后保本止损手续费缓冲（%）", 0.18, 0.05, 2, "TP1 成交后剩余仓位保本止损相对入场价的正向盈利缓冲；0.18 表示 0.18%，覆盖双边吃单手续费与轻微滑点。", false),
-  n("exitTuning", "PYRAMID_BREAKEVEN_BUFFER_PCT", "金字塔加仓保本止损缓冲（%）", 0.1, 0, 5, "开启金字塔加仓自动保本后，保本止损相对均价的盈利缓冲比例；0.1 表示 0.1%。", false),
-  b("exitTuning", "DYNREDUCE_PROFIT_RUNNER_ENABLED", "盈利奔跑减仓阈值宽容", false, "开启后对处于浮盈中的持仓适当放宽动态减仓触发阈值，减少趋势中过早减仓。"),
-  n("exitTuning", "DYNREDUCE_PROFIT_THRESHOLD_RELIEF", "盈利奔跑减仓宽容幅度", 0.15, 0, 0.5, "开启盈利奔跑宽容后，在基础减仓评分阈值上额外增加的宽容幅度；默认 0.15。", false),
-  b("exitTuning", "LOW_EFFICIENCY_EXIT_PROFIT_EXEMPT_ENABLED", "低效持仓退出豁免正浮盈仓位", false, "开启后只要持仓当前处于正浮盈状态，即豁免低效横盘时间退出。"),
   b("execution", "OPEN_POSITION_STATE_CHECK", "开仓前启用交易所/账本状态自检", true, "每次新开仓前核对交易所与本地持仓/挂单状态一致性，防止脏状态重复下单。"),
   b("execution", "OPEN_POSITION_STATE_SYNC", "开仓前发现状态漂移自动同步", false, "开仓前状态自检发现漂移时尝试自动触发一次持仓同步；默认关闭以保守拦截为主。"),
   b("execution", "OPEN_POSITION_STATE_CHECK_BLOCK", "状态自检发现不一致时阻断新开仓", true, "检测到本地与交易所仓位/订单状态不一致时拒绝继续开仓，避免风险敞口失控。"),
@@ -151,16 +145,11 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("execution", "OKX_OPEN_IOC_PROTECTION_PERCENT", "OKX IOC 保护价差（%）", "", .01, 2, "留空继承通用 IOC 保护价差；显式设置后仅对 OKX 生效。", false),
   n("execution", "OPEN_TICKER_ORDERBOOK_MAX_DEVIATION_PERCENT", "Ticker 与盘口最大偏差（%）", 2, .01, 10, "开仓时行情价与盘口偏差超过此值则拒绝；2 表示 2%。", false),
   n("execution", "OPEN_POSITION_STATE_CHECK_RECONCILIATION_LIMIT", "开仓前对账检查数量", "", 1, 100, "留空继承 STARTUP_TRADE_STATE_CHECK_RECONCILIATION_LIMIT，未设置时为 20；限制开仓前检查的对账记录数。"),
-  n("quantTuning", "QUANT_AI_LOW_CONFIDENCE_MAX_REFRESH_MINUTES", "低置信度 AI 最长刷新间隔（分钟）", 120, 1, 480, "低置信度时的刷新上限；实际值至少为当前 AI 基础刷新间隔。"),
   n("execution", "QUANT_UNAVAILABLE_INSTRUMENT_RETRY_MINUTES", "不可交易合约重试间隔（分钟）", 60, 1, 240, "合约不可用后的重试等待，避免反复请求已下架或受限合约。"),
-  n("execution", "SCALP_TAKER_FEE_RATE", "短线吃单手续费率（比例）", "", 0, .01, "留空继承 PAPER_TRADING_FEE_RATE，未设置时为 0.0005；0.0005 表示 0.05%。用于成本估算，不改变交易所实际收费。", false),
   b("scanner", "SCANNER_SIGNAL_PIPELINE_ENABLED", "信号扫描过滤管线开关", false, "默认关闭。开启后运行 12 路市场信号扫描过滤、聚合与信号流推送；关闭时仅保留底层行情供给，不影响 15m 多策略量化与 4H 中长线趋势引擎，显著节省 CPU 与数据库写入。"),
   n("scanner", "TRADING_SYMBOL_UNIVERSE_LIMIT", "交易候选池数量", 50, 1, 500, "交易币种池的数量上限，旧变量 SCANNER_CANDIDATE_POOL_SIZE 只在本项未设置时作为兼容后备。"),
   n("scanner", "SCANNER_EXPLORATION_SLOTS", "候选池探索席位", 5, 0, 166, "给非主要候选币种保留的探索席位；最多使用候选池大小的三分之一。"),
   b("scanner", "SCANNER_EXCLUDE_TOKENIZED_STOCK_CONTRACTS", "扫描排除美股代币合约", true, "从普通加密币种扫描范围排除美股代币合约，由独立美股模块处理。"),
-  b("scanner", "SCANNER_DEDUP_DISABLE_SAME_LEVEL_BYPASS", "禁止同等级信号绕过去重", true, "开启后同等级重复信号也必须满足去重规则，减少重复处理。"),
-  b("scanner", "SCANNER_DEDUP_GRADE_UPGRADE_BYPASS", "允许等级升级绕过去重", false, "同币冷却期内若新信号等级高于上次，允许提前放行；默认关闭以防反复触发。"),
-  n("scanner", "SCANNER_DEDUP_MIN_SCORE_DELTA", "去重提分放行阈值", 20, 0, 100, "同币同向冷却期内，新信号评分较上次高出不少于该分值时允许提前放行；默认 20 分。", false),
   b("scanner", "SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY", "均线排列仅作背景加分", false, "开启后均线排列过滤器仅作为趋势背景评分依据，不单独作为主结构触发信号。"),
   b("scanner", "SCANNER_LLM_RR_READ_ONLY_REVIEW", "低盈亏比信号只读 AI 复核", false, "允许盈亏比不足的扫描信号进入只读 AI 复核并记录提醒，禁止直接开仓；会增加模型调用。"),
   b("scanner", "SCANNER_FETCH_OI_IF_MISSING", "补查缺失持仓量", true, "衍生品数据缺少 OI 时允许额外请求，增加数据完整度和 API 消耗。"),
@@ -169,7 +158,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("scanner", "SCANNER_WS_MAX_SUBSCRIPTIONS", "扫描 WebSocket 订阅上限", 50, 1, 500, "限制扫描器行情订阅数量，超出部分遵循现有轮询策略。"),
   n("scanner", "SCANNER_WS_START_TIMEOUT_MS", "扫描 WebSocket 启动超时（毫秒）", 8000, 1000, 120000, "等待扫描行情连接就绪的最长时间，超时后使用现有降级路径。"),
   n("scanner", "SCANNER_SCALP_15M_REVERSAL_THRESHOLD_PCT", "15 分钟反转阈值（%）", .08, .01, 10, "短线风险检查识别 15 分钟价格反向变动的阈值；0.08 表示 0.08%。", false),
-  n("scanner", "SCANNER_SCALP_15M_STRUCTURE_MIN_PRICE_CHANGE_PCT", "15 分钟结构最小变化（%）", .2, .001, 10, "短线结构方向判断要求的最小价格变化；0.2 表示 0.2%。", false),
   b("review", "SCANNER_LLM_REVIEW_SCHEDULE_ENABLED", "启用定时复盘", false, "定期汇总扫描信号并生成复盘；仍受自动交易总开关约束。"),
   b("review", "SCANNER_LLM_REVIEW_USE_LLM", "复盘调用 AI", true, "定时复盘时是否使用模型分析；启用会消耗模型额度。"),
   n("review", "SCANNER_LLM_REVIEW_INTERVAL_MINUTES", "复盘间隔（分钟）", 1440, 60, 10080, "定时复盘的调度间隔；1440 表示每天。"),
@@ -271,10 +259,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("stock", "TOKENIZED_STOCK_CONTEXT_PROMPT_MAX_CHARS", "背景提示词最大字符数", 2400, 500, 100000, "限制背景材料注入提示词的字符数，影响模型上下文成本。"),
   n("stock", "TOKENIZED_STOCK_CONTEXT_RETENTION_DAYS", "背景分析保留天数", 14, 1, 3650, "超过保留期的历史背景分析可被清理，不影响交易审计记录。"),
   n("stock", "TOKENIZED_STOCK_CONTEXT_TIMEOUT_SECONDS", "背景分析超时（秒）", 120, 15, 1800, "背景分析模型单次调用的等待预算。"),
-  n("stock", "TOKENIZED_STOCK_CONTRACT_LLM_MAX_OUTPUT_TOKENS", "合约决策最大输出 Token", 1600, 500, 8000, "美股代币合约 AI 决策单次最大输出长度。"),
-  n("stock", "TOKENIZED_STOCK_CONTRACT_LLM_MAX_STEPS", "合约决策最大步骤数", 8, 1, 20, "限制一次 AI 决策的工具调用推理步骤。"),
-  n("stock", "TOKENIZED_STOCK_CONTRACT_LLM_TEMPERATURE", "合约决策温度", .1, 0, 1, "合约决策模型输出随机性。", false),
-  n("stock", "TOKENIZED_STOCK_CONTRACT_LLM_TIMEOUT_SECONDS", "合约决策超时（秒）", 180, 30, 600, "美股代币合约决策模型的等待预算。"),
   n("stock", "TOKENIZED_STOCK_CONTRACT_MAX_PRICE_DEVIATION_PCT", "参考股价最大偏差（比例）", .05, .001, 1, "合约价格相对参考股价的最大偏差；0.05 表示 5%，不是 0.05%。", false),
 ];
 
@@ -282,8 +266,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
 export const ADVANCED_RESTART_REASONS: Record<string, string> = {
   CLEAR_ALL_ALERTS_ON_START: "仅进程启动时清理普通预警，有效的扫描入场提醒跨重启保留",
   CLEAR_EXPIRED_ALERTS_ON_START: "仅进程启动时执行清理；线上重载不会删除当前预警",
-  ENABLE_DEFAULT_COMPOSITE_ALERTS: "启动时初始化默认预警，避免重载重复创建或覆盖现有预警",
-  DEFAULT_COMPOSITE_SYMBOLS: "启动时初始化默认预警币种，不追溯修改已有预警",
   BINANCE_WS_CANDLES_ENABLED: "交易所客户端创建时绑定订阅；需重建连接和在途回调",
   OKX_USE_WEBSOCKET: "交易所客户端创建时选择连接方式；需重建连接和在途回调",
   OKX_WS_CANDLES_ENABLED: "交易所客户端创建时绑定订阅；需重建连接和在途回调",
@@ -295,7 +277,6 @@ export function advancedEffectNote(setting: AdvancedSetting): string {
   if (ADVANCED_RESTART_REASONS[setting.key]) return ADVANCED_RESTART_REASONS[setting.key];
   if (["backtest", "simulation", "backtestAi"].includes(setting.group) && setting.key !== "SCANNER_FORWARD_COST_MODEL_JSON") return "后续回测或数据任务使用新值；已开始的回测保持整轮配置一致";
   if (setting.key === "SCANNER_WS_START_TIMEOUT_MS") return "后续建立或重建扫描连接时采用新超时；现有连接不主动断开";
-  if (setting.key === "SCANNER_DEDUP_DISABLE_SAME_LEVEL_BYPASS" || setting.key === "SCANNER_DEDUP_GRADE_UPGRADE_BYPASS" || setting.key === "SCANNER_DEDUP_MIN_SCORE_DELTA") return "更新现有去重器与冷却策略规则，保留已记录信号与冷却历史，不重建扫描器";
   if (setting.group === "retention") return "下一轮数据保留清理或后续诊断日志写入使用新值；正在执行的清理批次完成后切换";
   if (setting.group === "review") return "更新复盘定时器和下轮参数；遵守自动交易总开关，修改间隔不会启动已停止的调度";
   if (setting.group === "quantResearch") return "更新量化规则自动研究流水线定时器与下轮参数；遵守自动交易总开关，绝不自动启用实盘规则";
@@ -338,7 +319,6 @@ export function validateAdvancedValue(setting: AdvancedSetting, input: unknown):
       throw new Error("请输入一至三个不同的币种，用英文逗号分隔");
     return symbols.join(",");
   }
-  if (setting.key === "DEFAULT_COMPOSITE_SYMBOLS" && !/^[A-Z0-9]+(?:,[A-Z0-9]+)*$/.test(value)) throw new Error("默认预警币种须使用大写币种代码及英文逗号");
   return value;
 }
 

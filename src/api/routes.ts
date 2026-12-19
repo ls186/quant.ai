@@ -3,7 +3,7 @@ import { registerBacktestArtifactRoutes } from '../backtesting/backtestArtifactR
 import { compareBacktests } from '../backtesting/backtestComparison';
 import { prepareBacktestExperiment } from '../backtesting/backtestScheduler';
 import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
-import { ADVANCED_SETTINGS, validateAdvancedValue, validateAdvancedRelations } from "../config/advancedSettings";
+import { ADVANCED_SETTINGS, RELOADABLE_ADVANCED_KEYS, validateAdvancedValue, validateAdvancedRelations } from "../config/advancedSettings";
 import { startTokenizedStockContractLoop, stopTokenizedStockContractLoop } from "../scheduler/tokenizedStockContractLoop";
 import { restartTokenizedStockContextScheduler, stopTokenizedStockContextScheduler, getTokenizedStockContextSchedulerStatus } from "../scheduler/tokenizedStockContextScheduler";
 import { readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
@@ -176,14 +176,17 @@ import type { TradingStrategy } from "../strategies";
 import { RISK_PARAMS } from "../config/riskParams";
 import {
 	SYSTEM_DEFAULT_ACCOUNT_CONFIG,
-	SYSTEM_CONFIG_TEMPLATE_MAP,
-	SYSTEM_CONFIG_TEMPLATES,
 	SYSTEM_DEFAULT_RUNTIME_CONFIG_MAP,
 	SYSTEM_DEFAULT_RUNTIME_CONFIG,
 	DEFAULT_TRADING_INTERVAL_MINUTES,
 } from "../config/systemDefaultParams";
-import type { SystemConfigTemplate } from "../config/systemDefaultParams";
-import { SCANNER_FILTER_PRESETS } from "../config/scannerFilterPresets";
+import {
+	CONFIG_BACKUP_ACCOUNT_KEYS,
+	buildConfigBackupDiff,
+	buildConfigBackupSnapshot,
+	normalizeConfigBackupPayload,
+	pickAccountBackupValue,
+} from "../services/configBackupService";
 import {
 	getRuntimeNumber,
 	getRuntimeString,
@@ -1477,72 +1480,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     scheduleAutomatedRuntime(Math.max(0, Number.isFinite(configuredDelay) ? configuredDelay : 500), { includeOptional });
   }
 
-  async function startTemplateServiceMode(serviceMode: SystemConfigTemplate["serviceMode"]) {
-    await setOperationMode(serviceMode === "market_scanner" ? "market_scanner" : "trading_loop");
-    const startedServices: string[] = [];
-    if (serviceMode === "stopped") return { mode: serviceMode, startedServices };
-    if (!(await isTradingLoopsEnabled())) {
-      return {
-        mode: serviceMode, startedServices,
-        skippedReason: "自动交易循环总开关已关闭，模板配置已写入但未自动重启服务",
-      };
-    }
-    deferAutomatedServiceStart(true);
-    const startingServices = serviceMode === "market_scanner"
-      ? ["市场扫描器", "信号监控", "扫描桥接", "已启用的辅助服务"]
-      : ["LLM循环", "信号监控", "已启用的辅助服务"];
-    return { mode: serviceMode, startedServices, startingServices };
-  }
-
-	async function applyTemplateScannerFilterPreset(
-		filterPreset: SystemConfigTemplate["filterPreset"],
-	): Promise<{
-		preset: SystemConfigTemplate["filterPreset"];
-		presetName?: string;
-		appliedCount: number;
-		failedFilters: string[];
-		skipped?: boolean;
-	}> {
-		const preset = SCANNER_FILTER_PRESETS[filterPreset];
-		if (!preset)
-			return {
-				preset: filterPreset,
-				appliedCount: 0,
-				failedFilters: [],
-				skipped: true,
-			};
-		const scanner = getMarketScanner();
-		const registry = scanner.getFilterRegistry();
-		let appliedCount = 0;
-		const failedFilters: string[] = [];
-		for (const [filterId, presetParams] of Object.entries(
-			preset.paramsByFilter,
-		)) {
-			const filter = registry.get(filterId);
-			if (!filter) {
-				failedFilters.push(filterId);
-				continue;
-			}
-			const { weight, ...params } = presetParams;
-			const updates: Partial<FilterConfig> = { params };
-			if (typeof weight === "number") updates.weight = weight;
-			const success = scanner.updateFilterConfig(filterId, updates);
-			if (!success) {
-				failedFilters.push(filterId);
-				continue;
-			}
-			const persistedConfig = scanner.getPersistableFilterConfig(filterId)!;
-			await upsertScannerFilterConfig(persistedConfig);
-			appliedCount += 1;
-		}
-		return {
-			preset: filterPreset,
-			presetName: preset.name,
-			appliedCount,
-			failedFilters,
-		};
-	}
-
 
 	const EXCHANGE_RUNTIME_KEYS = new Set([
 		"EXCHANGE",
@@ -1600,33 +1537,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		"LLM_SUB_AGENT_CONTEXT_MAX_CHARS",
 		"NEWS_INSIGHT_MODEL_NAME",
 	]);
-	const TEMPLATE_PRESERVED_RUNTIME_KEYS = new Set([
-		...EXCHANGE_PRESERVED_RUNTIME_KEYS,
-		...LLM_PRESERVED_RUNTIME_KEYS,
-	]);
-	const CONFIG_BACKUP_FORMAT = "quant.config.backup";
-	const CONFIG_LEGACY_BACKUP_FORMATS = new Set(["nof1.config.backup"]);
-	const CONFIG_BACKUP_VERSION = 2;
     const startupDefinitions = new Map(ADVANCED_SETTINGS.map(setting => [setting.key, setting]));
-	const CONFIG_SECRET_RUNTIME_KEYS = new Set([
-		"OPENAI_API_KEY",
-		FRED_API_KEY_SETTING,
-		"NOTIFICATION_WEBHOOK_URL",
-		"NOTIFICATION_WEBHOOK_SECRET",
-		"NOTIFICATION_TELEGRAM_BOT_TOKEN",
-		"NOTIFICATION_BARK_URL",
-		...EXCHANGE_SECRET_RUNTIME_KEYS,
-	]);
-	const CONFIG_BACKUP_RUNTIME_KEYS = new Set(
-		[...Object.keys(SYSTEM_DEFAULT_RUNTIME_CONFIG_MAP), ...Object.keys(DASHBOARD_SETTINGS)].filter(
-			(key) => !CONFIG_SECRET_RUNTIME_KEYS.has(key),
-		),
-	);
-	const CONFIG_BACKUP_ACCOUNT_KEYS = new Map([
-		["ACCOUNT_STOP_LOSS_USDT", "account_stop_loss_usdt"],
-		["ACCOUNT_TAKE_PROFIT_USDT", "account_take_profit_usdt"],
-		["ACCOUNT_MAX_LOSS_USDT", "account_max_loss_usdt"],
-	]);
 	const NEWS_INSIGHT_RUNTIME_KEYS = [
 		"NEWS_INSIGHT_ENABLED",
 		"NEWS_INSIGHT_FEED_URLS",
@@ -1720,20 +1631,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		return nextRuntimeConfig;
 	}
 
-	async function preserveTemplateRuntimeValues(
-		runtimeConfig: Array<[string, string]>,
-	): Promise<Array<[string, string]>> {
-		return preserveRuntimeValues(runtimeConfig, TEMPLATE_PRESERVED_RUNTIME_KEYS);
-	}
-
 	async function preserveDefaultRuntimeValues(
 		runtimeConfig: Array<[string, string]>,
 	): Promise<Array<[string, string]>> {
 		return preserveRuntimeValues(runtimeConfig, LLM_PRESERVED_RUNTIME_KEYS);
-	}
-
-	function isPlainRecord(value: unknown): value is Record<string, unknown> {
-		return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 	}
 
 	function normalizeBackupTimestampForFile(value: Date): string {
@@ -1750,161 +1651,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		return kv;
 	}
 
-	function pickRuntimeBackupValue(
-		key: string,
-		kv: Map<string, string>,
-	): string {
-		const dbKey = `runtime:${key}`;
-		if (kv.has(dbKey)) return kv.get(dbKey) || "";
-		if (process.env[key] !== undefined) return String(process.env[key]);
-		return SYSTEM_DEFAULT_RUNTIME_CONFIG_MAP[key] ?? String((DASHBOARD_SETTINGS as Record<string, {default: unknown}>)[key]?.default ?? "");
-	}
-
-	function pickAccountBackupValue(
-		envKey: string,
-		dbKey: string,
-		kv: Map<string, string>,
-	): string {
-		if (kv.has(dbKey)) return kv.get(dbKey) || "";
-		if (process.env[envKey] !== undefined) return String(process.env[envKey]);
-		const defaultEntry = SYSTEM_DEFAULT_ACCOUNT_CONFIG.find(([key]) => key === dbKey);
-		return defaultEntry?.[1] ?? "";
-	}
-
-	function buildConfigBackup(kv: Map<string, string>) {
-		const runtimeConfig: Record<string, string> = {};
-		for (const key of Array.from(CONFIG_BACKUP_RUNTIME_KEYS).sort()) {
-            if (startupDefinitions.has(key)) continue;
-			runtimeConfig[key] = pickRuntimeBackupValue(key, kv);
-		}
-		const accountConfig: Record<string, string> = {};
-		for (const [envKey, dbKey] of CONFIG_BACKUP_ACCOUNT_KEYS) {
-			accountConfig[envKey] = pickAccountBackupValue(envKey, dbKey, kv);
-		}
-        const startupConfig = Object.fromEntries(ADVANCED_SETTINGS.map(setting => [setting.key,
-            kv.get(`startup:${setting.key}`) ?? kv.get(`runtime:${setting.key}`) ?? process.env[setting.key] ?? setting.defaultValue]));
+	async function readBackupExtras() {
+		const { configuration: readPortfolioConfiguration } = await import("../portfolio/store");
+		const [portfolioRes, quantConfig] = await Promise.all([
+			readPortfolioConfiguration(dbClient).catch(() => null),
+			loadQuantConfig().catch(() => null),
+		]);
 		return {
-            startupConfig,
-            restartRequired: true,
-			format: CONFIG_BACKUP_FORMAT,
-			version: CONFIG_BACKUP_VERSION,
-			app: "quant.ai",
-			exportedAt: new Date().toISOString(),
-			runtimeConfig,
-			accountConfig,
-			excludedSecretKeys: Array.from(CONFIG_SECRET_RUNTIME_KEYS).sort(),
-            scope: "运行参数、账户风控及启动配置；不包含密钥、业务数据、独立表中的过滤器参数和回测任务计划",
-			counts: {
-				runtime: Object.keys(runtimeConfig).length,
-                startup: Object.keys(startupConfig).length,
-				account: Object.keys(accountConfig).length,
-			},
-		};
-	}
-
-	function normalizeConfigBackupImport(rawBackup: unknown): {
-		ok: true;
-		runtimeConfig: Array<[string, string]>;
-		accountConfig: Array<[string, string]>;
-        startupConfig: Array<[string, string]>;
-		skippedKeys: string[];
-	} | {
-		ok: false;
-		message: string;
-	} {
-		if (!isPlainRecord(rawBackup)) {
-			return { ok: false, message: "配置备份格式无效" };
-		}
-		const backupFormat = String(rawBackup.format || "");
-		if (
-			(backupFormat !== CONFIG_BACKUP_FORMAT && !CONFIG_LEGACY_BACKUP_FORMATS.has(backupFormat)) ||
-			![1, CONFIG_BACKUP_VERSION].includes(Number(rawBackup.version))
-		) {
-			return { ok: false, message: "配置备份版本不兼容" };
-		}
-		if (!isPlainRecord(rawBackup.runtimeConfig) && !isPlainRecord(rawBackup.accountConfig) && !isPlainRecord(rawBackup.startupConfig)) {
-			return { ok: false, message: "配置备份缺少 runtimeConfig 或 accountConfig" };
-		}
-
-		const runtimeConfig: Array<[string, string]> = [];
-		const accountConfig: Array<[string, string]> = [];
-        const startupConfig: Array<[string, string]> = [];
-		const skipped = new Set<string>();
-		const addSkipped = (key: string) => {
-			if (key) skipped.add(key);
-		};
-
-		if (isPlainRecord(rawBackup.runtimeConfig)) {
-			for (const [key, value] of Object.entries(rawBackup.runtimeConfig)) {
-                const definition = startupDefinitions.get(key);
-                if (definition) {
-                    try { startupConfig.push([key, validateAdvancedValue(definition, value)]); }
-                    catch (error) { return { ok: false, message: String(error) }; }
-                    continue;
-                }
-				if (CONFIG_SECRET_RUNTIME_KEYS.has(key) || !CONFIG_BACKUP_RUNTIME_KEYS.has(key)) {
-					addSkipped(key);
-					continue;
-				}
-                if (key === "TRADING_INTERVAL_MINUTES") {
-                    try { tradingIntervalMs(value); }
-                    catch (error) { return { ok: false, message: (error as Error).message }; }
-                }
-                const swingValueError = validateSwingStopConfig({ [key]: value });
-                if (swingValueError) return { ok: false, message: swingValueError };
-				const normalizedValue = EXCHANGE_RUNTIME_KEYS.has(key)
-					? normalizeExchangeRuntimeValue(key, value)
-					: String(value ?? "");
-				runtimeConfig.push([key, normalizedValue]);
-			}
-		}
-
-		if (isPlainRecord(rawBackup.accountConfig)) {
-			for (const [key, value] of Object.entries(rawBackup.accountConfig)) {
-				const dbKey =
-					CONFIG_BACKUP_ACCOUNT_KEYS.get(key) ||
-					(["account_stop_loss_usdt", "account_take_profit_usdt", "account_max_loss_usdt"].includes(key)
-						? key
-						: undefined);
-				if (!dbKey) {
-					addSkipped(key);
-					continue;
-				}
-				accountConfig.push([dbKey, String(value ?? "")]);
-			}
-		}
-
-        if (rawBackup.startupConfig !== undefined) {
-            if (!isPlainRecord(rawBackup.startupConfig)) return { ok: false, message: "startupConfig 必须为配置对象" };
-            try {
-                for (const [key, value] of Object.entries(rawBackup.startupConfig)) {
-                    const definition = startupDefinitions.get(key);
-                    if (!definition) return { ok: false, message: `不支持的启动配置：${key}` };
-                    startupConfig.push([key, validateAdvancedValue(definition, value)]);
-                }
-                // Cross-field constraints are checked against saved values before applying a partial import.
-            } catch (error) { return { ok: false, message: String(error) }; }
-        }
-		if (runtimeConfig.length + accountConfig.length + startupConfig.length === 0) {
-			return { ok: false, message: "配置备份没有可导入的配置项" };
-		}
-        const swingError = validateSwingStopConfig(Object.fromEntries(runtimeConfig));
-        if (swingError) return {ok: false, message: swingError};
-        const dashboardError = validateDashboardSettings(Object.fromEntries(runtimeConfig));
-        if (dashboardError) return {ok: false, message: dashboardError};
-        const newsCalendarError = validateNewsCalendarSettings(Object.fromEntries(runtimeConfig));
-        if (newsCalendarError) return {ok: false, message: newsCalendarError};
-        for (const [key, value] of accountConfig) {
-            const n = Number(value);
-            if (!value.trim() || !Number.isFinite(n) || n < 0 || key === "account_take_profit_usdt" && n <= 0)
-                return {ok: false, message: `账户风控参数无效：${key}`};
-        }
-		return {
-			ok: true,
-			runtimeConfig,
-			accountConfig,
-            startupConfig,
-			skippedKeys: Array.from(skipped).sort(),
+			portfolioConfig: portfolioRes?.policy ?? null,
+			quantConfig: quantConfig ? (quantConfig as unknown as Record<string, unknown>) : null,
 		};
 	}
 
@@ -7807,144 +7562,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 
 	/**
-	 * 配置模板接口 - 用完整非密钥运行时快照覆盖当前配置
-	 */
-	app.get("/api/config/templates", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok)
-				return c.json({ success: false, message: auth.message }, 403);
-			return c.json({
-				success: true,
-				templates: SYSTEM_CONFIG_TEMPLATES.map((template) => {
-					const runtimeConfig = Object.fromEntries(template.runtimeConfig);
-					const newsFeedCount = String(runtimeConfig.NEWS_INSIGHT_FEED_URLS || "")
-						.split(/\r?\n/)
-						.map((feed) => feed.trim())
-						.filter(Boolean).length;
-					return {
-						id: template.id,
-						name: template.name,
-						description: template.description,
-						serviceMode: template.serviceMode,
-						filterPreset: template.filterPreset,
-						runtimeCount: template.runtimeConfig.length,
-						accountCount: template.accountConfig.length,
-						preview: {
-							serviceMode: template.serviceMode,
-							filterPreset: template.filterPreset,
-							filterPresetName:
-								SCANNER_FILTER_PRESETS[template.filterPreset]?.name ||
-								template.filterPreset,
-							tradingLoopsEnabled: runtimeConfig.TRADING_LOOPS_ENABLED === "true",
-							tradingIntervalMinutes: runtimeConfig.TRADING_INTERVAL_MINUTES,
-							maxPositions: runtimeConfig.MAX_POSITIONS,
-							maxLeverage: runtimeConfig.MAX_LEVERAGE,
-							directOpenEnabled:
-								runtimeConfig.SCANNER_DIRECT_OPEN_ENABLED === "true",
-							directOpenMaxLeverage:
-								runtimeConfig.SCANNER_DIRECT_OPEN_MAX_LEVERAGE,
-							directOpenMaxPositionPercent:
-								runtimeConfig.SCANNER_DIRECT_OPEN_MAX_POSITION_PERCENT,
-							shortCycleMode: runtimeConfig.SCANNER_SHORT_CYCLE_FREQUENCY_MODE,
-							newsFeedCount,
-						},
-					};
-				}),
-			});
-		} catch (error: any) {
-			return c.json({ success: false, message: error?.message || "读取配置模板失败" }, 500);
-		}
-	});
-
-	app.post("/api/config/templates/apply", async (c) => {
-		try {
-			const auth = requireDashboardAuth(c);
-			if (!auth.ok) return auth.response;
-
-			const body = await c.req.json();
-			const templateId = String(body?.templateId || "").trim();
-			const confirmationPhrase = String(body?.confirmationPhrase || "").trim();
-			if (confirmationPhrase !== "应用配置模板") {
-				return c.json(
-					{ success: false, message: "确认短语不正确，请输入：应用配置模板" },
-					400,
-				);
-			}
-			const template = SYSTEM_CONFIG_TEMPLATE_MAP[templateId];
-			if (!template) {
-				return c.json({ success: false, message: "配置模板不存在" }, 404);
-			}
-			const stoppedServices = await stopAutomatedTradingLoops(
-				`应用配置模板 ${template.name}`,
-			);
-			const decisionIdle = await waitForDecisionIdle(30_000);
-			if (!decisionIdle) {
-				return c.json(
-					{
-						success: false,
-						message:
-							"当前 AI 决策仍在运行，等待 30 秒后仍未结束，已停止可停止服务但未应用模板",
-						stoppedServices,
-					},
-					409,
-				);
-			}
-
-			const runtimeConfig = await preserveTemplateRuntimeValues(
-				template.runtimeConfig,
-			);
-			const result = await applySystemConfigSnapshot({
-				runtimeConfig,
-				accountConfig: template.accountConfig,
-			}, { restartRuntimeServices: false });
-			const filterPresetResult = await applyTemplateScannerFilterPreset(
-				template.filterPreset,
-			);
-			const serviceResult = await startTemplateServiceMode(template.serviceMode);
-			return c.json({
-				success: true,
-				message: `配置模板已应用：${template.name}；涉及启动配置的项目仍需重载或重启`,
-                restartRequired: result.restartRequired,
-                startupCount: result.startupCount,
-				template: {
-					id: template.id,
-					name: template.name,
-					description: template.description,
-					serviceMode: template.serviceMode,
-					filterPreset: template.filterPreset,
-				},
-				updatedCount: result.updatedCount,
-				serviceMode: template.serviceMode,
-				filterPreset: filterPresetResult.preset,
-				filterPresetName: filterPresetResult.presetName,
-				filterPresetAppliedCount: filterPresetResult.appliedCount,
-				filterPresetFailedFilters: filterPresetResult.failedFilters,
-				stoppedServices,
-				startedServices: serviceResult.startedServices,
-				startingServices: serviceResult.startingServices || [],
-				skippedReason: serviceResult.skippedReason,
-			});
-		} catch (error: any) {
-			logger.error("应用配置模板失败", error);
-			return c.json(
-				{ success: false, message: error?.message || "应用配置模板失败" },
-				500,
-			);
-		}
-	});
-
-	/**
-	 * 中文注释：导出当前非密钥配置备份，供同环境恢复或迁移时使用。
+	 * 中文注释：导出当前非密钥配置备份（v3：覆盖运行参数、美股永续、宏观事件、账户风控、启动配置、组合 AI 与多策略量化）。
 	 */
 	app.get("/api/config/backup/export", async (c) => {
 		try {
 			const auth = requireDashboardAuth(c);
 			if (!auth.ok) return auth.response;
-			const backup = buildConfigBackup(await readSystemConfigMap());
+			const [kv, extras] = await Promise.all([readSystemConfigMap(), readBackupExtras()]);
+			const backup = buildConfigBackupSnapshot(kv, extras);
 			c.header(
 				"Content-Disposition",
 				`attachment; filename="quant-config-backup-${normalizeBackupTimestampForFile(new Date())}.json"`,
@@ -7964,7 +7589,35 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 
 	/**
-	 * 中文注释：导入配置备份前先停止自动循环，避免运行中切换交易参数。
+	 * 中文注释：只读计算导入配置备份与当前配置的真实差异预览。
+	 */
+	app.post("/api/config/backup/preview", async (c) => {
+		try {
+			const auth = requireDashboardAuth(c);
+			if (!auth.ok) return auth.response;
+			const body = await c.req.json();
+			const normalized = normalizeConfigBackupPayload(body?.backup ?? body);
+			if (!normalized.ok) {
+				return c.json({ success: false, message: normalized.message }, 400);
+			}
+			const [kv, extras] = await Promise.all([readSystemConfigMap(), readBackupExtras()]);
+			const { allChanges: _omitAllChanges, ...preview } = buildConfigBackupDiff(
+				normalized,
+				kv,
+				extras.portfolioConfig,
+				extras.quantConfig,
+			);
+			return c.json({ success: true, preview });
+		} catch (error: any) {
+			return c.json(
+				{ success: false, message: error?.message || "计算配置备份差异失败" },
+				500,
+			);
+		}
+	});
+
+	/**
+	 * 中文注释：导入配置备份前先停止自动循环并自动保存回滚快照，导入后自动热重载可在线生效的启动项。
 	 */
 	app.post("/api/config/backup/import", async (c) => {
 		try {
@@ -7979,10 +7632,24 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				);
 			}
 
-			const normalized = normalizeConfigBackupImport(body?.backup ?? body);
+			const normalized = normalizeConfigBackupPayload(body?.backup ?? body);
 			if (!normalized.ok) {
 				return c.json({ success: false, message: normalized.message }, 400);
 			}
+
+			// 预校验 quantConfig 杠杆与可行性，防止落库半导入撕裂
+			if (normalized.quantConfig) {
+				try {
+					const { assertQuantLeverage } = await import("../quant/leverage");
+					assertQuantLeverage(normalized.quantConfig.leverage);
+				} catch (quantErr: any) {
+					return c.json(
+						{ success: false, message: `多策略量化配置预检未通过：${quantErr?.message || String(quantErr)}` },
+						400,
+					);
+				}
+			}
+
 			const stoppedServices = await stopAutomatedTradingLoops("导入配置备份");
 			const decisionIdle = await waitForDecisionIdle(30_000);
 			if (!decisionIdle) {
@@ -7997,19 +7664,119 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				);
 			}
 
-			const result = await applySystemConfigSnapshot({
-				runtimeConfig: normalized.runtimeConfig,
-				accountConfig: normalized.accountConfig,
-                startupConfig: normalized.startupConfig,
-			}, { restartRuntimeServices: false });
+			// 导入前保存快捷回滚快照（遍历全量 allChanges，仅收录白名单可安全回滚项，确保回滚按钮 100% 可执行）
+			const [beforeKv, beforeExtras] = await Promise.all([readSystemConfigMap(), readBackupExtras()]);
+			const diffBefore = buildConfigBackupDiff(
+				normalized,
+				beforeKv,
+				beforeExtras.portfolioConfig,
+				beforeExtras.quantConfig,
+			);
+			let snapshotId: string | null = null;
+			try {
+				const { isQuickConfigFieldKey, recordQuickConfigSnapshot } = await import("../services/configQuickCopilot");
+				const previousValues: Record<string, string> = {};
+				const appliedValues: Record<string, string> = {};
+				for (const item of diffBefore.allChanges) {
+					if ((item.section === "runtime" || item.section === "startup") && isQuickConfigFieldKey(item.key)) {
+						previousValues[item.key] = item.before;
+						appliedValues[item.key] = item.after;
+					}
+				}
+				const snap = await recordQuickConfigSnapshot(dbClient, {
+					source: "backup_import",
+					summary: `导入 v${normalized.version} 配置备份（${Object.keys(appliedValues).length}/${diffBefore.changedCount} 项可快捷回滚）`,
+					previousValues,
+					appliedValues,
+				});
+				snapshotId = snap?.id ?? null;
+			} catch (snapError) {
+				logger.warn("导入配置备份前写入回滚快照失败（忽略并继续导入）", snapError);
+			}
+
+			const result = await applySystemConfigSnapshot(
+				{
+					runtimeConfig: normalized.runtimeConfig,
+					accountConfig: normalized.accountConfig,
+					startupConfig: normalized.startupConfig,
+				},
+				{ restartRuntimeServices: false },
+			);
+
+			// 对支持在线热重载的已变更启动配置分组自动触发热重载（签名：reloadAdvancedSettings(db, expectedRevision, group)）
+			const reloadableGroups = new Map<string, number>();
+			let restartRequiredStartupCount = 0;
+			const startupAfterMap = new Map(normalized.startupConfig);
+			for (const [key, afterVal] of startupAfterMap.entries()) {
+				const def = startupDefinitions.get(key);
+				if (!def) continue;
+				const beforeVal = beforeKv.get(`startup:${key}`) ?? beforeKv.get(`runtime:${key}`) ?? process.env[key] ?? def.defaultValue;
+				if (beforeVal === afterVal) continue;
+				if (RELOADABLE_ADVANCED_KEYS.has(def.key)) {
+					reloadableGroups.set(def.group, (reloadableGroups.get(def.group) || 0) + 1);
+				} else {
+					restartRequiredStartupCount += 1;
+				}
+			}
+			let reloadedStartupCount = 0;
+			const failedReloadGroups: string[] = [];
+			for (const [group, itemCount] of reloadableGroups.entries()) {
+				try {
+					const latest = await readAdvancedSettings(dbClient);
+					await reloadAdvancedSettings(dbClient, latest.revision, group);
+					reloadedStartupCount += itemCount;
+				} catch (reloadErr) {
+					failedReloadGroups.push(group);
+					restartRequiredStartupCount += itemCount;
+					logger.warn(`导入备份后自动热重载启动分组 ${group} 失败`, reloadErr);
+				}
+			}
+
+			let portfolioImported = false;
+			if (normalized.portfolioConfig) {
+				const { saveConfiguration: savePortfolioConfiguration } = await import("../portfolio/store");
+				const env = quantEnvironment();
+				const safePolicy = { ...normalized.portfolioConfig };
+				if (
+					safePolicy.mode === "execute" &&
+					env.network === "live" &&
+					process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION !== "true"
+				) {
+					safePolicy.mode = "shadow";
+				}
+				await savePortfolioConfiguration(dbClient, safePolicy);
+				portfolioImported = true;
+			}
+
+			let quantImported = false;
+			if (normalized.quantConfig) {
+				await saveQuantConfig(normalized.quantConfig);
+				quantImported = true;
+			}
+
+			const restartRequired = restartRequiredStartupCount > 0;
+			const msgSuffix = restartRequired
+				? `另有 ${restartRequiredStartupCount} 项启动配置需重启进程生效`
+				: reloadedStartupCount > 0
+					? `已自动热重载 ${reloadedStartupCount} 项启动配置`
+					: "无需重启进程";
+
 			return c.json({
 				success: true,
-				message: "配置备份已导入，自动交易循环保持停止；启动配置需重载或重启",
-                startupCount: result.startupCount,
-                restartRequired: result.restartRequired,
-				updatedCount: result.updatedCount,
+				message: `配置备份已导入，自动交易循环保持停止（${msgSuffix}）`,
+				snapshotId,
+				startupCount: result.startupCount,
+				reloadedStartupCount,
+				failedReloadGroups,
+				restartRequiredStartupCount,
+				restartRequired,
+				updatedCount:
+					result.updatedCount + (portfolioImported ? 1 : 0) + (quantImported ? 1 : 0),
 				runtimeCount: normalized.runtimeConfig.length,
 				accountCount: normalized.accountConfig.length,
+				portfolioImported,
+				quantImported,
+				downgradedKeys: normalized.downgradedKeys,
 				skippedKeys: normalized.skippedKeys,
 				stoppedServices,
 			});
@@ -10475,8 +10242,23 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const parsed = Number.parseFloat(immediateUpdates[key]);
 			if (Number.isFinite(parsed)) (RISK_PARAMS as any)[key] = parsed;
 		}
+		if ("TRADING_INTERVAL_MINUTES" in immediateUpdates) {
+			const mins = Number.parseInt(immediateUpdates.TRADING_INTERVAL_MINUTES, 10);
+			if (Number.isFinite(mins) && mins >= 1 && mins <= 240) {
+				await updateTradingInterval(mins).catch(() => {});
+			}
+		}
 		if (Object.keys(immediateUpdates).some((k) => k.startsWith("SYMBOL_") || k.startsWith("SCANNER_"))) {
 			await refreshEntryGateConfigFromDB().catch(() => {});
+		}
+		if (Object.keys(immediateUpdates).some((k) => k.startsWith("EVENT_RISK_") || k.startsWith("MACRO_CALENDAR_"))) {
+			invalidateMacroCalendarCache();
+		}
+		if (Object.keys(immediateUpdates).some((k) => k.startsWith("TOKENIZED_STOCK_CONTRACT_"))) {
+			stopTokenizedStockContractLoop();
+			if (await isTradingLoopsEnabled().catch(() => false)) {
+				await startTokenizedStockContractLoop().catch(() => {});
+			}
 		}
 	};
 
@@ -10531,11 +10313,26 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				topBlockedReasons: blockedRows.map((r) => ({ reason: String(r.reason), count: Number(r.cnt) })),
 			};
 		} catch {}
+		const [portfolioCfg, quantCfg, quickValues] = await Promise.all([
+			import("../portfolio/store").then((m) => m.configuration(dbClient)).catch(() => null),
+			loadQuantConfig().catch(() => null),
+			import("../services/configQuickCopilot").then((m) => m.readCurrentQuickFieldValues(dbClient)).catch(() => ({} as Record<string, string>)),
+		]);
 		return {
 			accountHaltReason: halt?.reason ?? null,
 			activePositions,
 			capitalDriftPercent,
 			capitalNeedsAttention,
+			engines: {
+				portfolioMode: portfolioCfg?.policy?.mode || "legacy",
+				quant15mEnabled: quantCfg?.mode === "multi",
+				quant15mExecution: quantCfg?.execution || "paper",
+				midterm4hEnabled: quickValues.MIDTERM_4H_TREND_ENGINE_ENABLED === "true",
+				usEquityEnabled: quickValues.TOKENIZED_STOCK_CONTRACT_ENABLED === "true",
+				usEquityDecisionMode: quickValues.TOKENIZED_STOCK_CONTRACT_DECISION_MODE || "quant_ai",
+				tradingLoopsEnabled: quickValues.TRADING_LOOPS_ENABLED === "true",
+				scannerRunning: Boolean(getMarketScanner().getStats()?.isRunning),
+			},
 			recent7dSummary,
 		};
 	};
@@ -10553,12 +10350,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				runConfigHealthCheck,
 			} = await import("../services/configQuickCopilot");
 			const { readRuntimeLlmConfig } = await import("../agents/llmConfig");
-			const [values, snapshots, runtimeContext, llmCfg, quantCfg] = await Promise.all([
+			const [values, snapshots, runtimeContext, llmCfg] = await Promise.all([
 				readCurrentQuickFieldValues(dbClient),
 				listQuickConfigSnapshots(dbClient),
 				readConfigCopilotRuntimeContext(),
 				readRuntimeLlmConfig().catch(() => ({ apiKey: "", baseUrl: "", modelName: "" })),
-				loadQuantConfig().catch(() => null),
 			]);
 			const findings = await runConfigHealthCheck(dbClient, runtimeContext);
 			return c.json({
@@ -10566,17 +10362,23 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				confirmPhrase: CONFIG_QUICK_APPLY_PHRASE,
 				values,
 				featuredFields: QUICK_COPILOT_FIELDS.filter((f) => f.featured),
+				allFields: QUICK_COPILOT_FIELDS,
 				presets: QUICK_PRESETS,
 				findings,
 				snapshots: snapshots.slice(0, 8),
 				runtimeContext,
 				engines: {
 					safetyMode: values.OPERATION_SAFETY_MODE || "normal",
-					quant15mExecution: quantCfg?.execution || "paper",
-					quant15mEnabled: quantCfg?.mode === "multi",
+					eventRiskMode: values.EVENT_RISK_MODE || "shadow",
+					tradingLoopsEnabled: values.TRADING_LOOPS_ENABLED === "true",
+					portfolioMode: runtimeContext.engines?.portfolioMode || "legacy",
+					quant15mExecution: runtimeContext.engines?.quant15mExecution || "paper",
+					quant15mEnabled: Boolean(runtimeContext.engines?.quant15mEnabled),
 					midterm4hEnabled: values.MIDTERM_4H_TREND_ENGINE_ENABLED === "true",
+					usEquityEnabled: values.TOKENIZED_STOCK_CONTRACT_ENABLED === "true",
+					usEquityDecisionMode: values.TOKENIZED_STOCK_CONTRACT_DECISION_MODE || "quant_ai",
 					aiLoopMaxPositions: Number(values.AI_LOOP_MAX_POSITIONS ?? 0),
-					scannerRunning: Boolean(getMarketScanner().getStats()?.isRunning),
+					scannerRunning: Boolean(runtimeContext.engines?.scannerRunning),
 				},
 				copilot: {
 					modelName: llmCfg.modelName || "未配置",
@@ -10684,8 +10486,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const body = await c.req.json().catch(() => ({}));
 			const mode = body?.mode === "diagnose" || body?.mode === "locate" ? body.mode : "propose";
 			const prompt = typeof body?.prompt === "string" ? body.prompt : "";
+			const currentDraft =
+				body?.currentDraft && typeof body.currentDraft === "object" && !Array.isArray(body.currentDraft)
+					? (body.currentDraft as Record<string, string>)
+					: undefined;
 			const context = await readConfigCopilotRuntimeContext();
-			const result = await runConfigCopilot(dbClient, { mode, prompt, context });
+			const result = await runConfigCopilot(dbClient, { mode, prompt, context, currentDraft });
 			return c.json({ success: true, result });
 		} catch (error: any) {
 			return c.json({ success: false, message: error?.message || "AI 配置副驾驶请求失败" }, 400);
@@ -11022,8 +10828,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const reduce = body?.dynamicReduce || {};
 			const lowEfficiencyExit = body?.lowEfficiencyExit || {};
             if (reduce.profit_threshold_relief !== undefined &&
-                (String(reduce.profit_threshold_relief).trim() === "" || !Number.isFinite(Number(reduce.profit_threshold_relief)) || Number(reduce.profit_threshold_relief) < 0 || Number(reduce.profit_threshold_relief) > 1))
-                return c.json({ success: false, message: "盈利减仓阈值调整须为 0 至 1" }, 400);
+                (String(reduce.profit_threshold_relief).trim() === "" || !Number.isFinite(Number(reduce.profit_threshold_relief)) || Number(reduce.profit_threshold_relief) < 0 || Number(reduce.profit_threshold_relief) > 0.5))
+                return c.json({ success: false, message: "盈利减仓阈值调整须为 0 至 0.5" }, 400);
 
 			const positionExitReview = body?.positionExitReview || {};
 			const tradeActionArbiter = body?.tradeActionArbiter || {};
@@ -12431,10 +12237,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						applyScannerConfigToInstance,
 					} = await import("../scanner/config");
 					await saveScannerConfig(cfgPayload);
-					const advSync: Record<string, string> = {};
-					if (updates.minScoreDelta !== undefined) advSync.SCANNER_DEDUP_MIN_SCORE_DELTA = String(updates.minScoreDelta);
-					if (updates.gradeUpgradeBypass !== undefined) advSync.SCANNER_DEDUP_GRADE_UPGRADE_BYPASS = String(Boolean(updates.gradeUpgradeBypass));
-					if (Object.keys(advSync).length > 0) await syncRuntimeBackedAdvancedSettings(dbClient, advSync);
 					const cfgNow = await loadScannerConfig();
 					applyScannerConfigToInstance(scanner, cfgNow);
 				}
