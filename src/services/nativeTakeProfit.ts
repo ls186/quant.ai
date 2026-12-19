@@ -45,6 +45,7 @@ export async function syncNativeTakeProfitForContract(
     takeProfitPrice: number | null;
     contractInfo?: any;
     persistToSystemConfig?: boolean;
+    prefetchedExisting?: { id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null;
   },
 ): Promise<NativeTakeProfitSyncResult> {
   if (
@@ -94,7 +95,9 @@ export async function syncNativeTakeProfitForContract(
   };
 
   try {
-    const existing = await client.findNativeTakeProfit(contract, side);
+    const existing = params.prefetchedExisting !== undefined
+      ? params.prefetchedExisting
+      : await client.findNativeTakeProfit(contract, side);
     const stored = await readStored();
 
     // 情况 1：清空止盈（takeProfitPrice 为 null 或 <= 0）
@@ -293,15 +296,43 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
           continue;
         }
       } else if (!existing && stored?.id && targetTp !== null && stored.price && Math.abs(targetTp - Number(stored.price)) <= Math.max(1e-6, targetTp * 1e-4)) {
-        // 情况 C：之前已同步交易所原生止盈，且本地目标价未变，但交易所挂单已消失（用户在币安 App 撤掉了止盈）-> 反向清空本地止盈
+        // 情况 C：之前已同步交易所原生止盈，且本地目标价未变，但交易所挂单已消失（用户在币安 App 撤掉了止盈）-> 反向清空本地止盈及 manualProtection.takeProfit
         logger.info(
           { contract: item.contract, side: item.side, removedId: stored.id, prevTp: stored.price },
           "检测到交易所原生止盈单已被外部撤销，已反向清空本地 profit_target",
         );
-        await db.execute({
-          sql: "UPDATE positions SET profit_target = NULL WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
+        const tpRows = await db.execute({
+          sql: "SELECT position_uid, id, intent_note FROM positions WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0",
           args: [item.symbol, item.side],
         });
+        for (const r of tpRows.rows as any[]) {
+          let nextNote: string | null = null;
+          if (r?.intent_note) {
+            try {
+              const parsed = JSON.parse(String(r.intent_note));
+              if (parsed && typeof parsed === "object" && parsed.manualProtection && typeof parsed.manualProtection === "object" && "takeProfit" in parsed.manualProtection) {
+                parsed.manualProtection.takeProfit = null;
+                parsed.manualProtection.updatedAt = new Date().toISOString();
+                nextNote = JSON.stringify(parsed);
+              }
+            } catch {}
+          }
+          if (nextNote !== null) {
+            await db.execute({
+              sql: r.position_uid
+                ? "UPDATE positions SET profit_target = NULL, intent_note = ? WHERE position_uid = ?"
+                : "UPDATE positions SET profit_target = NULL, intent_note = ? WHERE id = ?",
+              args: [nextNote, r.position_uid || r.id],
+            });
+          } else {
+            await db.execute({
+              sql: r.position_uid
+                ? "UPDATE positions SET profit_target = NULL WHERE position_uid = ?"
+                : "UPDATE positions SET profit_target = NULL WHERE id = ?",
+              args: [r.position_uid || r.id],
+            });
+          }
+        }
         await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [cfgKey] }).catch(() => {});
         continue;
       }
@@ -310,6 +341,7 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
         contract: item.contract,
         side: item.side,
         takeProfitPrice: targetTp,
+        prefetchedExisting: existing,
       });
     }
 

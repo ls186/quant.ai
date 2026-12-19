@@ -3,7 +3,6 @@ import { evaluateLiquidityEvidence } from "./utils/liquidityEvidence";
 import { refreshSymbolSideCooldownPolicy, symbolSideCooldownPolicy } from './utils/symbolSideCooldown';
 import { liveSignalCooldown, cooldownCandidate } from './utils/durableSignalCooldown';
 import { getRuntimeString } from '../utils/runtimeConfig';
-import { simulatePaperSignal } from '../services/paperTradingService';
 import { resolveGateShadowOutcomes } from './utils/gateShadowOutcomes';
 import { registerAdvancedReload } from "../utils/advancedSettingsRuntime";
 import { runMultiQuant } from "../quant/runtime";
@@ -62,9 +61,7 @@ import {
 	shouldBypassHighQualityExecutionGate,
 	shouldPassHighQualityDirectionalConsistency,
 } from "./highQualityEmissionPolicy";
-import { processScalpQuantCandidates } from "./scalpQuantLane";
 import { scannerUsesMainnet, scannerMarketSource } from "../services/scannerMarketSource";
-import { buildScalpCandidates } from "./scalpCandidateBuilder";
 import { attachClosedMinuteMetrics } from "./utils/closedCandleMetrics";
 import { getOrderBookStats } from "./filters/orderBookStats";
 import { scannerMarketDataCache } from "../services/scannerMarketDataCache";
@@ -630,31 +627,8 @@ export class MarketScanner {
 				if (candidates.length > 0) {
 					scannerEventBus.emit("scanner:candidates", candidates);
 				}
-				const scalpCandidates = this.config.scalpQuantEnabled && !multiQuantActive
-					? await withScannerTaskTimeout(buildScalpCandidates(marketData, candidates,
-						symbol => scannerMarketDataCache.getCandles(toContract(symbol), "15m", 4),
-						symbol => getOrderBookStats(symbol, 20, 5000)),
-						processTimeoutMs, "独立超短线15m候选") : [];
 				if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 				await refreshSymbolSideCooldownPolicy();
-        processScalpQuantCandidates(scalpCandidates, {
-					enabled: this.config.scalpQuantEnabled && !multiQuantActive,
-					executionMode: this.config.scalpQuantExecutionMode,
-					minScore: this.config.scalpQuantMinScore,
-					cooldownMs: this.config.scalpQuantCooldownMs,
-					maxPerMinute: this.config.scalpQuantMaxPerMinute,
-					topN: this.config.scalpQuantTopN,
-					rankingWindowMs: this.config.scalpQuantRankingWindowMs,
-					aggressiveDirectExplorationEnabled:
-						this.config.scalpQuantAggressiveDirectEnabled,
-					shortBackoffMs: this.config.scalpQuantShortBackoffMs,
-					minEdgeBps: this.config.scalpMinEdgeBps,
-					maxSpreadBps: this.config.scalpMaxSpreadBps,
-					minDepthNotional10Bps: this.config.scalpMinDepth10BpsUsdt,
-					fundingBlackoutMinutes: this.config.scalpFundingBlackoutMinutes,
-					maxPayingFundingRate: this.config.scalpMaxPayingFundingRate,
-					strategyFamilies: this.config.scalpStrategyFamilies,
-				});
 
 				if (candidates.length > 0) {
 					// 生成信号
@@ -729,37 +703,14 @@ export class MarketScanner {
 								if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 								const gradeBRoute = signal.metadata?.gateCalibrationBRoute;
 								if (gradeBRoute !== undefined && gradeBRoute !== "llm") {
-									let accepted = false;
-									let outcome: string | undefined;
-									let paperError: string | undefined;
-									let reserved = false;
-									if (gradeBRoute === "paper") {
-										try {
-											reserved = await this.reserveUnifiedSignal(signal);
-											if (!reserved) outcome = "unified_cooldown_not_reserved";
-											else {
-												const result = await simulatePaperSignal({
-													symbol: signal.symbol, side: signal.direction || "", price: signal.triggerPrice,
-													source: "scanner:grade_b", route: "scanner:grade_b", grade: "B",
-													rankScore: signal.score, metadata: { signalId: signal.id },
-												});
-												accepted = result.openedStrategies.length > 0;
-												outcome = result.reason;
-											}
-										} catch (error) {
-											paperError = String(error);
-											logger.warn(`B级信号影子账户记录失败: ${signal.symbol} ${paperError}`);
-										}
-									}
-									const reasonCode = accepted ? "grade_b_paper_only" : gradeBRoute !== "paper"
-										? "grade_b_disabled" : paperError ? "grade_b_paper_failed" : "grade_b_paper_skipped";
+									const reasonCode = "grade_b_disabled";
 									void recordScannerGateEvent({
 										signalId: signal.id, stage: "market_scanner", gateId: "grade_b_route",
-										action: accepted ? "pass" : "block", reasonCode, symbol: signal.symbol,
+										action: "block", reasonCode, symbol: signal.symbol,
 										side: signal.direction, score: signal.score, effectiveGrade: "B", riskFamilies: [],
-										metadata: { route: gradeBRoute, outcome, paperError, gateShadow: signal.metadata.gateShadow },
+										metadata: { route: gradeBRoute, gateShadow: signal.metadata.gateShadow },
 									});
-									await this.finishSignalBeforeBridge(signal, reasonCode, accepted, reserved);
+									await this.finishSignalBeforeBridge(signal, reasonCode, false, false);
 									continue;
 								}
 	              // 中文注释：中长周期候选只进入主 LLM 复核，不应被短线执行门控提前丢弃。

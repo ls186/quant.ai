@@ -73,27 +73,30 @@ export function clearRuntimeConfigOverrides(keys: string[]): void {
 export async function getRuntimeNumber(key: string, def: number): Promise<number> {
   const now = Date.now();
   const ck = runtimeKey(key);
+  const envRaw = process.env[key];
+  const envFallback = envRaw !== undefined && envRaw.trim() !== "" ? Number.parseFloat(envRaw) : Number.NaN;
+  const effectiveDef = Number.isFinite(envFallback) ? envFallback : def;
   const snapshot=snapshots.getStore();
   if(snapshot) {
     const raw=snapshot.overrides.get(ck)??snapshot.saved.get(ck);
-    const value=Number.parseFloat(raw??String(def));
-    return Number.isFinite(value)?value:def;
+    const value=Number.parseFloat(raw??String(effectiveDef));
+    return Number.isFinite(value)?value:effectiveDef;
   }
   if (overrides.has(ck)) {
     const vNum = Number.parseFloat(String(overrides.get(ck)));
-    return Number.isFinite(vNum) ? vNum : def;
+    return Number.isFinite(vNum) ? vNum : effectiveDef;
   }
   const hit = cache.get(ck);
   if (hit && typeof hit.value === "number" && (now - hit.ts) < TTL_MS) return hit.value;
   try {
     const res = await dbClient.execute({ sql: "SELECT value FROM system_config WHERE key = ?", args: [ck] });
     const vStr = res.rows?.[0]?.value as string | undefined;
-    const vNum = Number.parseFloat(String(vStr ?? def));
-    const val = Number.isFinite(vNum) ? vNum : def;
+    const vNum = Number.parseFloat(String(vStr ?? effectiveDef));
+    const val = Number.isFinite(vNum) ? vNum : effectiveDef;
     cache.set(ck, { value: val, ts: now });
     return val;
   } catch {
-    return def;
+    return effectiveDef;
   }
 }
 

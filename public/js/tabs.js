@@ -416,11 +416,6 @@
                             case 'tab-ai-logs':
                                 void refreshOperationModeBanners();
                                 return window.loadDecisions?.();
-                            case 'tab-paper':
-                                if (window.monitor && typeof window.monitor.loadPaperTradingStatus === 'function') {
-                                    return window.monitor.loadPaperTradingStatus({ withTrades: true });
-                                }
-                                return undefined;
                             case 'tab-analytics':
                                 return window.QuantAnalytics?.activate?.();
                             case 'tab-intelligent-backtest':

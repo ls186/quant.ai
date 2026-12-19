@@ -65,7 +65,8 @@ try {
   const intents = await runStopLossCheck(await client.getPositions());
   assert.equal(closes, 1); assert(intents.some(i => i.reasonCode === "quant_risk_stop"));
   assert.equal(context.source, "stop_loss_monitor"); assert.equal(context.reason, "risk_stop");
-  // Additional protective trailing exits remain active for quant positions and retain provenance.
+  // Frozen multi_quant positions are isolated from generic ROI% trailing stops (single-owner exitPolicy),
+  // while standard general positions retain generic trailing stop exits and provenance.
   const trailing = await import("../../src/scheduler/trailingStopMonitor");
   const { setRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
   const { actionCooldownTimestamps } = await import("../../src/utils/monitoring");
@@ -76,12 +77,28 @@ try {
   actionCooldownTimestamps.clear();
   trailing.startTrailingStopMonitor();
   try {
+    const frozenResult = await trailing.runTrailingStopCheck(true, [{...(await client.getPositions())[0],markPrice:"100.2"}]);
+    assert.equal(closes, 1, "Frozen multi_quant position must be isolated from generic trailingStopMonitor");
+    assert.equal(frozenResult.some(i=>i.reasonCode==='trailing_stop'), false);
+
+    // Temporarily verify a standard non-quant position still triggers generic trailing stop with full provenance
+    await db.execute({
+      sql: "UPDATE positions SET opened_strategy='ai-autonomous', intent_note='manual_swing', peak_pnl_percent=80, peak_pnl_at=? WHERE position_uid='owned'",
+      args: [now - 300000],
+    });
+    actionCooldownTimestamps.clear();
     const result = await trailing.runTrailingStopCheck(true, [{...(await client.getPositions())[0],markPrice:"100.2"}]);
     assert.equal(closes,2); assert(result.some(i=>i.reasonCode==='trailing_stop'));
     assert.equal(context.source,'trailing_stop_monitor'); assert.equal(context.reason,'trailing_stop');
     assert.equal(context.metadata.peakPnlPercent,80);
     assert.equal((await db.execute("SELECT peak_pnl_at FROM positions")).rows[0].peak_pnl_at,now-300000);
-  } finally { trailing.stopTrailingStopMonitor(); }
+  } finally {
+    trailing.stopTrailingStopMonitor();
+    await db.execute({
+      sql: "UPDATE positions SET opened_strategy='multi_quant:trend_pullback:v2', intent_note=? WHERE position_uid='owned'",
+      args: [JSON.stringify({ multiQuant: { strategy: signal.strategy, exitPolicy: policy } })],
+    });
+  }
 
   const { initQuantStorage } = await import("../../src/quant/storage");
   const { quantEnvironment } = await import("../../src/quant/environment");

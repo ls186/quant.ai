@@ -27,20 +27,6 @@ import { createApiRoutes } from "./api/routes";
 import { initTradingSystem } from "./scheduler/tradingLoop";
 import { isTradingLoopsEnabled } from "./system/tradingLoopsSwitch";
 import { scheduleAutomatedRuntime, startAutomatedOptionalRuntime, stopAutomatedRuntime } from "./system/automatedRuntime";
-// 账户记录器改由协调器统一控制
-// import { startAccountRecorder, stopAccountRecorder } from "./scheduler/accountRecorder";
-import {
-	startTrailingStopMonitor,
-	stopTrailingStopMonitor,
-} from "./scheduler/trailingStopMonitor";
-import {
-	startStopLossMonitor,
-	stopStopLossMonitor,
-} from "./scheduler/stopLossMonitor";
-import {
-	startPartialProfitMonitor,
-	stopPartialProfitMonitor,
-} from "./scheduler/partialProfitMonitor";
 import {
 	startRiskCoordinator,
 	stopRiskCoordinator,
@@ -67,14 +53,6 @@ import {
 	startTelegramCommandService,
 	stopTelegramCommandService,
 } from "./services/telegramCommandService";
-import {
-	startPaperTradingTicker,
-	stopPaperTradingTicker,
-} from "./services/paperTradingService";
-import {
-	startTokenizedEquityDataSync,
-	stopTokenizedEquityDataSync,
-} from "./services/tokenizedEquityDataSyncService";
 import readline from "readline";
 
 // 设置时区为中国时间（Asia/Shanghai，UTC+8）
@@ -181,10 +159,8 @@ async function startOptionalServices() {
 		logger.warn(`智能回测定时器启动失败: ${String(error)}`);
 	}
 
-	startPaperTradingTicker();
 	startQuantPaperMonitor();
 	startRuleShadowMonitor();
-	startTokenizedEquityDataSync();
 	await startAutomatedOptionalRuntime();
 
 	try {
@@ -400,8 +376,6 @@ async function gracefulShutdown(signal: string) {
 		}
 		stopTelegramCommandService();
 		stopAutomatedRuntime();
-		stopTokenizedEquityDataSync();
-		stopPaperTradingTicker();
 		stopQuantPaperMonitor();
 		stopRuleShadowMonitor();
 		stopBacktestScheduler();

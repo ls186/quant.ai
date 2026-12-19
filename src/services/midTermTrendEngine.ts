@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
-import { getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
+import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { placeLlmRestingLimitOrder, getActiveLlmRestingOrders } from "./restingLimitOrderService";
 import { quantEnvironment } from "../quant/environment";
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
@@ -13,7 +14,7 @@ import { createLogger } from "../utils/loggerUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import { closePositionTool } from "../tools/trading/tradeExecution";
 import { tradeExitContext } from "../quant/exitContext";
-import { tryAcquireSymbolActionLock, releaseSymbolActionLock, clearMonitoringCache } from "../utils/monitoring";
+import { tryAcquireSymbolActionLock, releaseSymbolActionLock, clearMonitoringCache, markCooldown } from "../utils/monitoring";
 import { buildExchangePositionKey, buildPositionProfileActionKey, normalizePositionRiskProfile } from "../utils/positionProfiles";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { resolveManualTimeoutOverride } from "./manualPositionOpsService";
@@ -1102,8 +1103,8 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
 
     try {
       checked++;
-      // 1. Check max holding timeout (respecting manualTimeoutOverride)
-      if (Number.isFinite(openedAtMs) && openedAtMs > 0 && Number.isFinite(maxHoldingHours) && now - openedAtMs >= maxHoldingHours * 3600_000) {
+      // 1. Check max holding timeout (respecting manualTimeoutOverride & pauseAutoManage)
+      if (!manualTimeout.pauseAutoManage && Number.isFinite(openedAtMs) && openedAtMs > 0 && Number.isFinite(maxHoldingHours) && now - openedAtMs >= maxHoldingHours * 3600_000) {
         const timeoutEventId = `mt4h_ktmo:${envId}:${symbol}:${barClose}`;
         const already = await db.execute({ sql: "SELECT id FROM midterm_trend_events WHERE id=?", args: [timeoutEventId] });
         if (already.rows.length > 0) continue;
@@ -1130,6 +1131,7 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
           );
         } finally {
           releaseSymbolActionLock(lock);
+          markCooldown(actionKey);
         }
         if (res?.success) {
           timedOut++;
@@ -1212,58 +1214,82 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
       const beChanged = plan.breakevenMoved !== Boolean(meta.breakevenMoved);
 
       if (plan.shouldTighten && plan.nextStopLoss !== null) {
-        let alignedStop = plan.nextStopLoss;
+        const trailExecRelease = tryAcquireTradeExecution(symbol, false);
+        if (!trailExecRelease) continue;
         try {
-          const info = await client.getContractInfo(`${symbol}_USDT`);
-          const tick = Number(info?.priceTick ?? info?.tickSize ?? info?.price_tick ?? 0);
-          if (tick > 0) {
-            alignedStop = alignOrderPrice(plan.nextStopLoss, tick, side === "long" ? "down" : "up");
-          }
-        } catch {}
+          let alignedStop = plan.nextStopLoss;
+          try {
+            const info = await client.getContractInfo(`${symbol}_USDT`);
+            const tick = Number(info?.priceTick ?? info?.tickSize ?? info?.price_tick ?? 0);
+            if (tick > 0) {
+              alignedStop = alignOrderPrice(plan.nextStopLoss, tick, side === "long" ? "down" : "up");
+            }
+          } catch {}
 
-        const syncedManualProt =
-          parsedNote?.manualProtection && typeof parsedNote.manualProtection === "object"
-            ? {
-                manualProtection: {
-                  ...parsedNote.manualProtection,
-                  stopLoss: alignedStop,
-                  updatedAt: new Date().toISOString(),
-                },
-              }
-            : {};
-        const updatedNote = JSON.stringify({
-          ...parsedNote,
-          ...syncedManualProt,
-          midTermTrend4h: {
-            ...meta,
-            strategy: MIDTERM_4H_KELTNER_STRATEGY,
-            peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
-            breakevenMoved: plan.breakevenMoved,
-            lastTrailBarClose: barClose,
-            lastTrailAtr14: Number(atr14.toFixed(6)),
-          },
-        });
-        await db.execute({
-          sql: positionUid
-            ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-            : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-          args: [alignedStop, updatedNote, positionUid || row.id],
-        });
-        tightened++;
-        needNativeSync = true;
-        logger.warn(`【4H Keltner 移动止损】${symbol} ${side.toUpperCase()} — ${plan.reason}`);
-        const trailEventId = `mt4h_ktrail:${envId}:${symbol}:${barClose}`;
-        await db.execute({
-          sql: `INSERT OR IGNORE INTO midterm_trend_events(
-            id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-          args: [
-            trailEventId, envId, symbol, barClose, "keltner_trail_tightened", side,
-            livePrice, alignedStop, null, plan.reason,
-            JSON.stringify({ peakPrice: plan.nextPeakPrice, favR: plan.favR, atr14, trailAtrMult, prevStopLoss: currentStopLoss }),
-            new Date().toISOString(),
-          ],
-        });
+          // Re-read latest intent_note inside execution lock so concurrent manual edits are never clobbered
+          let freshParsedNote: Record<string, any> = parsedNote;
+          try {
+            const latestRow = (await db.execute({
+              sql: positionUid
+                ? "SELECT intent_note FROM positions WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0 LIMIT 1"
+                : "SELECT intent_note FROM positions WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0 LIMIT 1",
+              args: [positionUid || row.id],
+            })).rows[0] as any;
+            if (latestRow?.intent_note) {
+              const p = JSON.parse(String(latestRow.intent_note));
+              if (p && typeof p === "object") freshParsedNote = p;
+            }
+          } catch {}
+          if (freshParsedNote?.manualProtection?.pauseAutoManage === true || freshParsedNote?.manualTimeoutOverride?.pauseAutoManage === true) {
+            continue;
+          }
+
+          const syncedManualProt =
+            freshParsedNote?.manualProtection && typeof freshParsedNote.manualProtection === "object"
+              ? {
+                  manualProtection: {
+                    ...freshParsedNote.manualProtection,
+                    stopLoss: alignedStop,
+                    updatedAt: new Date().toISOString(),
+                  },
+                }
+              : {};
+          const updatedNote = JSON.stringify({
+            ...freshParsedNote,
+            ...syncedManualProt,
+            midTermTrend4h: {
+              ...meta,
+              strategy: MIDTERM_4H_KELTNER_STRATEGY,
+              peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
+              breakevenMoved: plan.breakevenMoved,
+              lastTrailBarClose: barClose,
+              lastTrailAtr14: Number(atr14.toFixed(6)),
+            },
+          });
+          await db.execute({
+            sql: positionUid
+              ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+              : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+            args: [alignedStop, updatedNote, positionUid || row.id],
+          });
+          tightened++;
+          needNativeSync = true;
+          logger.warn(`【4H Keltner 移动止损】${symbol} ${side.toUpperCase()} — ${plan.reason}`);
+          const trailEventId = `mt4h_ktrail:${envId}:${symbol}:${barClose}`;
+          await db.execute({
+            sql: `INSERT OR IGNORE INTO midterm_trend_events(
+              id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+            args: [
+              trailEventId, envId, symbol, barClose, "keltner_trail_tightened", side,
+              livePrice, alignedStop, null, plan.reason,
+              JSON.stringify({ peakPrice: plan.nextPeakPrice, favR: plan.favR, atr14, trailAtrMult, prevStopLoss: currentStopLoss }),
+              new Date().toISOString(),
+            ],
+          });
+        } finally {
+          trailExecRelease();
+        }
       } else if (peakChanged || beChanged) {
         // Persist peakPrice watermark even before stop tightens
         const updatedNote = JSON.stringify({
@@ -1332,10 +1358,12 @@ async function executeMidTerm4hKeltnerEntry(
   const { symbol, setup, riskPercent, riskScale, equity, available, fundingStats, barClose } = input;
   const side = setup.side!;
   const stopPct = setup.stopPct!;
-  const leverage = setup.recommendedLeverage!;
+  const globalMaxLeverage = Math.max(1, Math.floor(await getRuntimeNumber("MAX_LEVERAGE", RISK_PARAMS.MAX_LEVERAGE)));
+  const leverage = Math.max(1, Math.min(setup.recommendedLeverage!, globalMaxLeverage));
   const contract = `${symbol}_USDT`;
 
   let admission: Admission | null = null;
+  let execRelease: (() => void) | null = null;
   try {
     const eventRisk = await evaluateCurrentEventRisk("open", { client: db });
     if (eventRisk?.action === "block") {
@@ -1350,15 +1378,32 @@ async function executeMidTerm4hKeltnerEntry(
   }
 
   try {
+    execRelease = tryAcquireTradeExecution(symbol, true);
+    if (!execRelease) {
+      return { success: false, reasonCode: "symbol_busy", message: `${symbol} 当前存在并发交易执行，跳过 Keltner 突破开仓` };
+    }
     admission = await acquireAdmission(db, "4h");
-    const [contractInfo, book, livePositions] = await Promise.all([
+    await admission.check();
+    if (typeof client.getFuturesAccount === "function") {
+      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+    }
+    const [contractInfo, book, livePositions, activeResting] = await Promise.all([
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
       client.getPositions(2, { forceRefresh: true }),
+      getActiveLlmRestingOrders(db).catch(() => []),
     ]);
 
     if (livePositions.some((p: any) => normalizeSymbol(String(p.contract || p.symbol || "")) === symbol && Math.abs(Number(p.size || 0)) > 0)) {
       return { success: false, reasonCode: "position_already_open", message: `${symbol} 交易所已有持仓，跳过 Keltner 突破开仓` };
+    }
+    if (activeResting.some((o) => normalizeSymbol(o.symbol) === symbol)) {
+      return { success: false, reasonCode: "duplicate_symbol_resting_order", message: `${symbol} 已有活动限价挂单，跳过 Keltner 突破开仓以防双倍/对冲成交` };
+    }
+    const maxPositions = Math.max(1, Math.floor(await getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS)));
+    const liveOpenCount = livePositions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
+    if (liveOpenCount >= maxPositions) {
+      return { success: false, reasonCode: "max_positions_reached", message: `交易所活跃持仓数(${liveOpenCount})已达全局上限(${maxPositions})` };
     }
 
     const { bid, ask } = extractBestBidAsk(book);
@@ -1367,7 +1412,7 @@ async function executeMidTerm4hKeltnerEntry(
     }
 
     const refPrice = side === "long" ? ask : bid;
-    const iocProtPct = Math.max(0.05, Math.min(0.5, await getRuntimeNumber("OPEN_IOC_PROTECTION_PERCENT", 0.15))) / 100;
+    const iocProtPct = Math.max(0.05, Math.min(0.5, await getRuntimeNumber("OPEN_IOC_PROTECTION_PERCENT", 0.1))) / 100;
     const tick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.price_tick ?? 0);
     const rawIocPrice = side === "long" ? ask * (1 + iocProtPct) : bid * (1 - iocProtPct);
     const iocPrice = tick > 0
@@ -1402,6 +1447,7 @@ async function executeMidTerm4hKeltnerEntry(
       return { success: false, reasonCode: "below_min_notional", message: `名义价值低于交易所最小要求 ${minNotional} U` };
     }
 
+    await admission.check();
     await client.setLeverage(contract, leverage);
     const clientOrderId = `m4k_${symbol.toLowerCase().slice(0, 6)}_${Date.now().toString(36)}_${randomBytes(2).toString("hex")}`;
     const signedQty = side === "long" ? qty : -qty;
@@ -1412,6 +1458,12 @@ async function executeMidTerm4hKeltnerEntry(
       tif: "ioc",
       clientOrderId,
       expectedLeverage: leverage,
+      beforeSend: async () => {
+        await admission!.check();
+        if (typeof client.getFuturesAccount === "function") {
+          await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+        }
+      },
     });
     const orderId = String(orderRes?.id || "");
     if (!orderId) {
@@ -1604,6 +1656,7 @@ async function executeMidTerm4hKeltnerEntry(
     if (admission) {
       await admission.release().catch(() => {});
     }
+    execRelease?.();
   }
 }
 
@@ -1667,7 +1720,7 @@ export interface MidTerm4hScanSummary {
  * trend-quality ranking (ER + ADX), maxConcurrent & maxSameSide caps. Zero LLM tokens.
  */
 export async function runMidTerm4hTrendScan(
-  deps: { db?: Client; client?: IExchangeClient; now?: number } = {},
+  deps: { db?: Client; client?: IExchangeClient; now?: number; allowNewEntries?: boolean } = {},
 ): Promise<MidTerm4hScanSummary> {
   const now = deps.now ?? Date.now();
   const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
@@ -1677,6 +1730,23 @@ export async function runMidTerm4hTrendScan(
   const reversalRes = await runMidTerm4hReversalExitCheck({ db, client: deps.client, now });
   const keltnerTrailRes = await runMidTerm4hKeltnerTrailAndTimeoutCheck({ db, client: deps.client, now });
   const baseErrors = reversalRes.errors + keltnerTrailRes.errors;
+
+  if (deps.allowNewEntries === false) {
+    return {
+      skipped: true,
+      reason: "trading_loops_disabled",
+      barClose,
+      evaluated: 0,
+      qualified: 0,
+      placed: 0,
+      keltnerOpened: 0,
+      fundingBlocked: 0,
+      errors: baseErrors,
+      reversalExits: reversalRes.exited,
+      keltnerTrailTightened: keltnerTrailRes.tightened,
+      keltnerTimeouts: keltnerTrailRes.timedOut,
+    };
+  }
 
   const enabled = (await getRuntimeString(
     "MIDTERM_4H_TREND_ENGINE_ENABLED",

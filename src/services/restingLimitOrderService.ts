@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {installRestingProjection,restingStillEnabled} from "../portfolio/resting";
 import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
 import { getDecisionExecutionState } from "../utils/decisionExecutionContext";
+import { normalizeBaseSymbol } from "../utils/indicators";
 import { getAiLoopMaxLeverage, getAiLoopMaxPositions, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { dispatchExecutionGuard } from "./decisionDispatch";
@@ -11,7 +12,7 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
-import { getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety } from "./accountSafety";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -132,7 +133,7 @@ export interface PlaceLlmRestingLimitOrderInput {
   positionCycleCandidateId?: string;
   intentNote: string;
   /** Internal engine tag (never exposed to LLM tool schema). */
-  sourceMode?: "llm" | "midterm_4h_trend";
+  sourceMode?: "llm" | "midterm_4h_trend" | "portfolio";
   /** Internal dashboard manual override flags (ignored inside LLM decision execution). */
   bypassFeatureGate?: boolean;
   allowExistingPositionAdd?: boolean;
@@ -161,7 +162,7 @@ export interface PlaceLlmRestingLimitOrderResult {
 }
 
 function normalizeSymbol(raw: string): string {
-  return String(raw || "").trim().toUpperCase().replace(/[_/-]?USDT(-SWAP)?$/i, "");
+  return normalizeBaseSymbol(raw);
 }
 
 function isBenignCancelError(error: unknown): boolean {
@@ -358,8 +359,8 @@ export async function placeLlmRestingLimitOrder(
 
   try {
     const llmMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_CONCURRENT", 2))));
-    const midTermMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 3))));
-    const maxConcurrent = isMidTerm4h ? Math.max(llmMaxConcurrent, midTermMaxConcurrent) : llmMaxConcurrent;
+    const midTermMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 4))));
+    const maxConcurrent = isMidTerm4h ? midTermMaxConcurrent : llmMaxConcurrent;
     const maxPositions = Math.max(1, Math.floor(await getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS)));
     const maxTtlMinutes = (isManualBypass || maker) && Number(input.maxTtlMinutesOverride) > 0
       ? Math.max(10, Math.min(isManualBypass ? 24 * 60 : 240, Math.floor(Number(input.maxTtlMinutesOverride))))
@@ -384,11 +385,14 @@ export async function placeLlmRestingLimitOrder(
         message: `${symbol} 已有活动限价挂单，请先观察或取消后再挂新单。`,
       };
     }
-    if (activeOrders.length >= maxConcurrent) {
+    const bucketOrders = isMidTerm4h
+      ? activeOrders.filter((o) => o.owner === "midterm_4h_trend")
+      : activeOrders.filter((o) => o.owner !== "midterm_4h_trend");
+    if (bucketOrders.length >= maxConcurrent) {
       return {
         success: false,
         reasonCode: "max_concurrent_resting_orders",
-        message: `当前活动挂单已达上限（${activeOrders.length}/${maxConcurrent}），禁止继续挂单。`,
+        message: `当前${isMidTerm4h ? "4H" : "组合/AI"}活动挂单已达上限（${bucketOrders.length}/${maxConcurrent}），禁止继续挂单。`,
       };
     }
 
@@ -400,6 +404,15 @@ export async function placeLlmRestingLimitOrder(
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
     ]);
+    try {
+      await assertAccountRiskIncreaseAllowed(db, async () => account);
+    } catch (riskErr: any) {
+      return {
+        success: false,
+        reasonCode: "account_drawdown_block_new",
+        message: riskErr?.message || "账户回撤已触及禁开新仓线，禁止新建挂单。",
+      };
+    }
 
     const openPosCount = positions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
     if (!isManualExistingAdd && positions.some((p: any) => String(p.contract) === contract && Math.abs(Number(p.size || 0)) > 0)) {
@@ -539,8 +552,8 @@ export async function placeLlmRestingLimitOrder(
         clientOrderId, envId, symbol, contract, input.side, alignedLimit, qty, leverage, actualMargin,
         alignedStop, alignedTp ?? null, invalidationPrice, runawayPrice, input.riskProfile, input.timeHorizon,
         input.positionCycleCandidateId || null, input.intentNote, JSON.stringify(exitRisk),
-        expiresAt, nowIso, nowIso, maker ? "portfolio" : isMidTerm4h ? "midterm_4h_trend" : "llm",
-        maker?.cycle??decision?.decisionId??clientOrderId,maker?"portfolio_gtx:"+maker.epoch:isMidTerm4h?"midterm_4h_trend:v1":"llm_gtx:v1:"+(decision?.decisionEpoch??"initial"),
+        expiresAt, nowIso, nowIso, maker || input.sourceMode === "portfolio" ? "portfolio" : isMidTerm4h ? "midterm_4h_trend" : "llm",
+        maker?.cycle??decision?.decisionId??clientOrderId,maker?"portfolio_gtx:"+maker.epoch:input.sourceMode==="portfolio"?"portfolio_gtx:reprice":isMidTerm4h?"midterm_4h_trend:v1":"llm_gtx:v1:"+(decision?.decisionEpoch??"initial"),
       ],
     });
 
@@ -554,6 +567,7 @@ export async function placeLlmRestingLimitOrder(
           (!isManualBypass && (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true") ||
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
+      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
     };
     try {
       await beforeSend();
@@ -729,7 +743,7 @@ export async function cancelRestingOrderByAdmin(
       found: true,
       status: finalStatus,
       symbol: order.symbol,
-      message: finalStatus === "filled" || finalStatus === "partial_filled"
+      message: finalStatus === "filled" || finalStatus === "partially_filled"
         ? `挂单 ${order.symbol} 撤单前已成交，已自动记账并安装原生止损`
         : `已撤销 ${order.symbol} 活动限价挂单 (${order.order_id || order.id})`,
     };
@@ -818,7 +832,7 @@ export async function modifyRestingOrderByAdmin(
   if (!cancelRes.success) {
     return { success: false, found: true, message: `改价前撤单失败：${cancelRes.message}` };
   }
-  if (cancelRes.status === "filled" || cancelRes.status === "partial_filled") {
+  if (cancelRes.status === "filled" || cancelRes.status === "partially_filled") {
     return { success: false, found: true, message: `原挂单已成交入账，未重复挂新单` };
   }
 
@@ -842,7 +856,7 @@ export async function modifyRestingOrderByAdmin(
       riskProfile: order.risk_profile === "long_term" ? "long_term" : "medium_term",
       timeHorizon: order.time_horizon === "long_term" ? "long_term" : "medium_term",
       intentNote: order.intent_note || "dashboard_manual_reprice",
-      sourceMode: order.owner === "midterm_4h_trend" ? "midterm_4h_trend" : "llm",
+      sourceMode: order.owner === "portfolio" ? "portfolio" : order.owner === "midterm_4h_trend" ? "midterm_4h_trend" : "llm",
       bypassFeatureGate: true,
       maxTtlMinutesOverride: Math.max(24 * 60, ttlMin),
       maxDistancePctOverride: 10,
@@ -1089,6 +1103,19 @@ export async function syncLlmRestingOrders(
     halt,
   );
   const safetyBlocked = Boolean(halt) || safety !== "normal";
+  let drawdownBlocked = false;
+  try {
+    if (typeof client.getFuturesAccount === "function") {
+      const acc = await client.getFuturesAccount();
+      const inspected = await inspectAndApplyAccountSafety(db, acc);
+      drawdownBlocked = Boolean(inspected?.risk?.blockNew);
+    }
+  } catch {}
+  let macroBlocked = false;
+  try {
+    const macroEv = await evaluateCurrentEventRisk("open", { client: db });
+    macroBlocked = macroEv?.action === "block";
+  } catch {}
 
   let settled = 0;
   let cancelled = 0;
@@ -1141,6 +1168,10 @@ export async function syncLlmRestingOrders(
       let cancelReason: string | null = null;
       if (safetyBlocked) {
         cancelReason = `account_safety:${halt?.reason || safety}`;
+      } else if (drawdownBlocked) {
+        cancelReason = "account_drawdown_block_new";
+      } else if (macroBlocked) {
+        cancelReason = "macro_event_risk_block";
       } else if (order.owner === "portfolio" && !await restingStillEnabled(db,order.strategy_version || "")) {
         cancelReason = "portfolio_disabled";
       } else if (now >= Date.parse(order.expires_at)) {

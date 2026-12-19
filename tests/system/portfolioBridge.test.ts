@@ -84,7 +84,7 @@ try {
 	uninstallScannerSignalBridge();
 	assert(!status().installed && !status().portfolio);
 	await installScannerSignalBridge();
-	assert(status().scalpQuantListener && !status().portfolio);
+	assert(status().installed && !status().portfolio);
 	console.log("PASS portfolio scanner ownership, bridge gates, batching and fill attribution");
 } finally {
 	batcher.stop();

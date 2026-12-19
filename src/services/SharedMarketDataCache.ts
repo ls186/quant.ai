@@ -265,21 +265,49 @@ export class SharedMarketDataCache {
     return (exchangeClient||this.clientFactory()).getFuturesMarkPrice(contract);
   }
 
-  async getTicker(contract: string, exchangeClient?: any, options?: { maxAgeMs?: number; includeTimestamp?: boolean }): Promise<{ price: number; bid?: number; ask?: number; observedAt?: number }> {
+  private sourceTag(): string {
+    const exchange = (process.env.EXCHANGE || "gate").toLowerCase();
+    return this.scannerCache && scannerUsesMainnet()
+      ? "binance:mainnet"
+      : `${exchange}:${process.env[`${exchange.toUpperCase()}_USE_TESTNET`] || "false"}`;
+  }
+
+  private tickerKey(contract: string, exchangeClient?: object): string {
     const symbol = contract.replace("_USDT", "-USDT").replace("-USDT", "_USDT");
-    const entry = this.tickerCache.get(symbol);
+    const source = this.sourceTag();
+    if (!exchangeClient) return `${source}|${symbol}`;
+    const clientId = this.clientIds.get(exchangeClient) || ++this.nextClientId;
+    this.clientIds.set(exchangeClient, clientId);
+    return `${source}|${symbol}|c${clientId}`;
+  }
+
+  private trimTickerCache(): void {
+    const cap = Math.max(this.maxEntries, 500);
+    while (this.tickerCache.size > cap) {
+      const oldest = this.tickerCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.tickerCache.delete(oldest);
+    }
+  }
+
+  async getTicker(contract: string, exchangeClient?: any, options?: { maxAgeMs?: number; includeTimestamp?: boolean }): Promise<{ price: number; bid?: number; ask?: number; observedAt?: number }> {
+    const cacheKey = this.tickerKey(contract, exchangeClient);
+    const entry = this.tickerCache.get(cacheKey);
     const now = Date.now();
     const maxAgeMs = Math.min(this.ttlMs, options?.maxAgeMs ?? this.ttlMs);
-    if (entry && now >= entry.ts && now - entry.ts < maxAgeMs) {
+    if (entry && Number.isFinite(entry.price) && entry.price > 0 && now >= entry.ts && now - entry.ts < maxAgeMs) {
       return { price: entry.price, bid: entry.bid, ask: entry.ask, ...(options?.includeTimestamp ? {observedAt: entry.ts} : {}) };
     }
     const client = exchangeClient || this.clientFactory();
     const ticker = await client.getFuturesTicker(contract);
-    const price = Number.parseFloat(String((ticker && (ticker.last || ticker.price)) || "0")) || 0;
+    const price = Number.parseFloat(String((ticker && (ticker.last || ticker.price || ticker.markPrice)) || "0")) || 0;
     const bid = Number.parseFloat(String((ticker && (ticker.bid || ticker.bestBid)) || "")) || undefined;
     const ask = Number.parseFloat(String((ticker && (ticker.ask || ticker.bestAsk)) || "")) || undefined;
-    this.tickerCache.set(symbol, { ...this.tickerCache.get(symbol), ts: now, price, bid, ask,
-      ...tickerChange(ticker?.priceChange24h ?? ticker?.changePercentage, now) });
+    if (Number.isFinite(price) && price > 0) {
+      this.tickerCache.set(cacheKey, { ...this.tickerCache.get(cacheKey), ts: now, price, bid, ask,
+        ...tickerChange(ticker?.priceChange24h ?? ticker?.changePercentage, now) });
+      this.trimTickerCache();
+    }
     // Preserve cache/request age; a slow read must not refresh the observation clock.
     return { price, bid, ask, ...(options?.includeTimestamp ? {observedAt: now} : {}) };
   }
@@ -287,18 +315,21 @@ export class SharedMarketDataCache {
   /** Seed ticker cache from a lightweight batch 24hr quote without issuing per-symbol requests. */
   seedTicker(contract: string, price: number, priceChange24h?: number, ts: number = Date.now()): void {
     if (!Number.isFinite(price) || price <= 0) return;
-    const symbol = contract.replace("_USDT", "-USDT").replace("-USDT", "_USDT");
-    this.tickerCache.set(symbol, {
-      ...this.tickerCache.get(symbol),
+    const key = this.tickerKey(contract);
+    this.tickerCache.set(key, {
+      ...this.tickerCache.get(key),
       ts,
       price,
       ...tickerChange(priceChange24h, ts),
     });
+    this.trimTickerCache();
   }
 
   /** Display-only read: never schedules exchange requests for a dashboard. */
   peekTicker(contract: string): { price: number; observedAt: number; priceChange24h?: number } | undefined {
-    const entry = this.tickerCache.get(contract.replace("-USDT", "_USDT"));
+    const key = this.tickerKey(contract);
+    const fallbackSymbol = contract.replace("-USDT", "_USDT");
+    const entry = this.tickerCache.get(key) ?? this.tickerCache.get(fallbackSymbol);
     const now = Date.now();
     if (!entry || now < entry.ts || now - entry.ts >= this.ttlMs || !Number.isFinite(entry.price) || entry.price <= 0) return undefined;
     const changeFresh = entry.changeObservedAt !== undefined && now >= entry.changeObservedAt && now - entry.changeObservedAt < this.ttlMs;
@@ -357,9 +388,17 @@ export class SharedMarketDataCache {
     }
     const underscoreKey = contract.replace("-USDT", "_USDT");
     const dashKey = contract.replace("_USDT", "-USDT");
-    this.tickerCache.delete(contract);
-    this.tickerCache.delete(underscoreKey);
-    this.tickerCache.delete(dashKey);
+    for (const key of this.tickerCache.keys()) {
+      if (
+        key === contract ||
+        key === underscoreKey ||
+        key === dashKey ||
+        key.includes(`|${underscoreKey}`) ||
+        key.includes(`|${dashKey}`)
+      ) {
+        this.tickerCache.delete(key);
+      }
+    }
   }
 }
 

@@ -40,13 +40,14 @@ const PREPARATION_MAX_AGE_MS = 2000;
 const ACCOUNT_CONFIGURATION_PATH = "/fapi/v1/accountConfig";
 
 function classifyBinanceEndpoint(endpoint: string, method = "GET"): ExchangeEndpointGroup {
-  if (endpoint.includes("/ticker/")) return "ticker";
+  if (endpoint.includes("/ticker/") || endpoint.includes("/premiumIndex")) return "ticker";
   if (endpoint.includes("/exchangeInfo")) return "exchangeInfo";
   if (endpoint.includes("/klines")) return "candles";
   if (endpoint.includes("/depth")) return "orderbook";
   if (endpoint.includes("/fundingRate")) return "funding";
   if (endpoint.includes("/openInterest")) return "openInterest";
   if (endpoint.includes("/account") || endpoint.includes("/position") || endpoint.includes("/balance")) return "account";
+  if (endpoint.includes("/leverage")) return "trading";
   if (endpoint.toLowerCase().includes("order")) {
     return method.toUpperCase() === "GET" ? "pendingOrders" : "trading";
   }
@@ -114,7 +115,7 @@ export class BinanceClient {
     // Pay each existing bucket's full cost before creating any expiring evidence. Waiting
     // for exchangeInfo must not hold the account queue or age an already fetched setting.
     await exchangeRateLimiter.acquire('binance', 'exchangeInfo');
-    const groups: ExchangeEndpointGroup[] = ['account', 'other', 'trading', ...finalReads.map((ep) => classifyBinanceEndpoint(ep, "GET"))];
+    const groups: ExchangeEndpointGroup[] = [...new Set<ExchangeEndpointGroup>(['account', 'other', 'trading', ...finalReads.map((ep) => classifyBinanceEndpoint(ep, "GET"))])];
     await Promise.all(groups.map(group => exchangeRateLimiter.acquire('binance', group)));
     const requestedAt = Date.now(), configurationRequests: number[] = [];
     const scope = {permits: new Set(['/fapi/v1/exchangeInfo', ACCOUNT_CONFIGURATION_PATH, '/fapi/v1/symbolConfig']),

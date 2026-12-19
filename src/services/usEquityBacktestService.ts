@@ -515,7 +515,7 @@ export function validateUsEquityBacktestInput(
 		: ["MSTRUSDT", "COINUSDT", "MSFTUSDT", "TSLAUSDT", "QQQUSDT", "NVDAUSDT"];
 
 	const enabledStrategies = parseEnabledQuantStrategies(
-		input.enabledStrategies || defaults?.enabledStrategies || ["midterm_4h_trend"],
+		input.enabledStrategies || defaults?.enabledStrategies || ["xsec_momentum", "ibs_rsi2_daily", "crypto_proxy_zscore"],
 	);
 	const executionStyle: UsEquityBacktestExecutionStyle =
 		input.executionStyle === "gtx" ? "gtx" : "market";

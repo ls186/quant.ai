@@ -14,6 +14,7 @@ import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
 import { getAllowedSymbols } from "../system/symbolRegistry";
+import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
 import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
 import { createLogger } from "../utils/loggerUtils";
@@ -106,7 +107,14 @@ function hasPositionMutatingIntent(intents: TradeActionIntent[]): boolean {
   return intents.some((intent) => POSITION_MUTATING_ACTION_KINDS.has(intent.actionKind));
 }
 
+let coordinatorActive = false;
+
+export function isRiskCoordinatorRunning(): boolean {
+  return coordinatorActive;
+}
+
 function startMonitorStateMachinesForCoordinator() {
+  coordinatorActive = true;
   const previousMode = process.env.RISK_COORDINATOR_MODE;
   process.env.RISK_COORDINATOR_MODE = "true";
   try {
@@ -164,6 +172,7 @@ function initializeRiskCoordinator(manual = false) {
   // 中文注释：只启动各监控器的状态机与日志，由协调器统一执行单次检查，避免重复定时调度。
   startMonitorStateMachinesForCoordinator();
   if (!manual) startQuantFundingMonitor();
+  let latestSafetyAccount: { data: any; fetchedAt: number } | null = null;
   accountSafetyScheduler = coordinatorScheduler({
     name: "account-safety", intervalMs: 5000,
     task: async () => {
@@ -172,7 +181,9 @@ function initializeRiskCoordinator(manual = false) {
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
         if (!halt?.closeRequired) {
-          const checked = await inspectAndApplyAccountSafety(cli, await createExchangeClient().getFuturesAccount());
+          const accountSnapshot = await createExchangeClient().getFuturesAccount();
+          latestSafetyAccount = { data: accountSnapshot, fetchedAt: Date.now() };
+          const checked = await inspectAndApplyAccountSafety(cli, accountSnapshot);
           latestLiveAccountRisk = checked.risk;
           halt = checked.halt;
         }
@@ -214,7 +225,10 @@ function initializeRiskCoordinator(manual = false) {
         ["position_cycle", () => recoverPositionCycleCandidateLinks(quantDb, undefined, client)],
         ["quant", () => recoverQuantOrders(quantDb, client)],
         ["bridge", () => recoverBridgeOrders(quantDb, client)],
-        ["tokenized_stock", () => recoverTokenizedStockContractOrders({ client })],
+        ["tokenized_stock", async () => {
+          if (!isTokenizedStockModuleEnabled()) return;
+          await recoverTokenizedStockContractOrders({ client });
+        }],
         ["tokenized_stock_protection", async () => {
           if (!isTokenizedStockModuleEnabled()) return;
           const now = Date.now();
@@ -284,12 +298,15 @@ function initializeRiskCoordinator(manual = false) {
     task: async () => {
       await syncLlmRestingOrders();
       try {
-        const { syncTokenizedStockRestingOrders } = await import("../services/tokenizedStockContractTradingService");
-        const eqRes = await syncTokenizedStockRestingOrders();
-        if (eqRes.settled > 0 || eqRes.cancelled > 0) {
-          logger.info(
-            `美股被动限价挂单巡检完成: checked=${eqRes.checked}, settled=${eqRes.settled}, cancelled=${eqRes.cancelled}`,
-          );
+        const { isTokenizedStockModuleEnabled } = await import("../config/tokenizedStockModule");
+        if (isTokenizedStockModuleEnabled()) {
+          const { syncTokenizedStockRestingOrders } = await import("../services/tokenizedStockContractTradingService");
+          const eqRes = await syncTokenizedStockRestingOrders();
+          if (eqRes.settled > 0 || eqRes.cancelled > 0) {
+            logger.info(
+              `美股被动限价挂单巡检完成: checked=${eqRes.checked}, settled=${eqRes.settled}, cancelled=${eqRes.cancelled}`,
+            );
+          }
         }
       } catch (eqErr) {
         logger.warn(`美股被动限价挂单后台巡检失败: ${String(eqErr)}`);
@@ -311,7 +328,8 @@ function initializeRiskCoordinator(manual = false) {
     ...MIDTERM_4H_SCHEDULE,
     task: async () => {
       const started = Date.now();
-      const scan = await runMidTerm4hTrendScan();
+      const loopsOn = await isTradingLoopsEnabled().catch(() => false);
+      const scan = await runMidTerm4hTrendScan({ allowNewEntries: loopsOn });
       if (scan.reason === "bar_already_evaluated" && !scan.errors) return;
       const timing = {
         barClose: scan.barClose, lagMs: started - scan.barClose,
@@ -336,6 +354,7 @@ function initializeRiskCoordinator(manual = false) {
     name: "multi-quant-standalone",
     intervalMs: 15 * 1000,
     task: async () => {
+      if (!(await isTradingLoopsEnabled().catch(() => false))) return;
       const { getMarketScanner } = await import("../scanner/marketScanner");
       if (getMarketScanner().ownsQuantScan()) return;
       const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
@@ -375,7 +394,10 @@ function initializeRiskCoordinator(manual = false) {
       // 账户净值峰值监控（统一）
       try {
         accountCheckCount++;
-        const account = await exchangeClient.getFuturesAccount();
+        const account =
+          latestSafetyAccount && Date.now() - latestSafetyAccount.fetchedAt <= 5500
+            ? latestSafetyAccount.data
+            : await exchangeClient.getFuturesAccount();
         const accountTotal = Number.parseFloat(account.total || "0");
         const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
         const totalBalance = accountTotal + unrealisedPnl;
@@ -525,10 +547,12 @@ function initializeRiskCoordinator(manual = false) {
         // Retain observed intents even when the post-trade refresh aborts dispatch.
         // This describes dispatch progress, not exchange execution success.
         try {
-          await recordTradeActionArbitrationCycle(tradeActionIntents.map(intent => ({
-            ...intent,
-            metadata: { ...intent.metadata, coordinatorDispatch: dispatchCompleted ? "complete" : "incomplete", coordinatorLastStage: dispatchStage },
-          })), { cycleId, shadowOnly: true });
+          if (tradeActionIntents.length > 0 || process.env.TRADE_ACTION_ARBITER_AUDIT_ALL === "true") {
+            await recordTradeActionArbitrationCycle(tradeActionIntents.map(intent => ({
+              ...intent,
+              metadata: { ...intent.metadata, coordinatorDispatch: dispatchCompleted ? "complete" : "incomplete", coordinatorLastStage: dispatchStage },
+            })), { cycleId, shadowOnly: true });
+          }
         } catch (auditError) {
           if (dispatchCompleted) throw auditError;
           logger.warn({ error: auditError, cycleId, dispatchStage }, "中断风控周期的动作审计写入失败，保留原始调度错误");
@@ -616,6 +640,7 @@ export function stopRiskCoordinator() {
   stopStopLossMonitor();
   stopPartialProfitMonitor();
   stopPositionAdjustMonitor();
+  coordinatorActive = false;
   logger.info("风控协调器已停止");
 }
 

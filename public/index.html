@@ -1296,13 +1296,7 @@
 <section class="quant-performance"><h4 class="quant-subtitle">成交与损益</h4><div id="multi-quant-paper" class="quant-results"></div></section> <section class="quant-ai-section" id="multi-quant-ai-overview-section"><div class="quant-section-heading"><h4 class="quant-subtitle">逐币 AI 判断</h4><span class="quant-muted">策略选择不等于入场信号</span></div><div id="multi-quant-ai" class="quant-ai-list"></div></section>
 <details class="quant-config-section"><summary>仓位资金费核验</summary><div id="multi-quant-position-funding"></div></details>
 <details class="quant-config-section" id="multi-quant-ai-feedback-panel"><summary>AI 决策与执行反馈</summary><div id="multi-quant-ai-feedback"><p class="quant-muted">展开后加载决策与执行反馈。</p></div></details>
-<details class="quant-config-section quant-legacy-status" id="multi-quant-legacy-status-panel"><summary>原超短线统计</summary><div class="short-cycle-status-section short-cycle-status-section-wide">
-                                                <div class="short-cycle-section-title">原超短线运行状态</div>
-                                                <div class="short-cycle-status-grid short-cycle-status-grid-two">
-                                                    <div class="short-cycle-status-card" data-short-cycle-status-card="scalp-quant"><div class="stat-label">量化统计</div><div class="stat-value" id="scalp-quant-summary">--</div></div>
-                                                    <div class="short-cycle-status-card" data-short-cycle-status-card="scalp-quant-blockers"><div class="stat-label">阻塞原因</div><div class="stat-value" id="scalp-quant-blockers">--</div></div>
-                                                </div>
-                                            </div></details></section></section><section id="quant-view-config" class="quant-view" role="tabpanel" aria-labelledby="quant-view-config-tab" tabindex="0" hidden><header class="quant-heading"><div><h3>策略配置</h3><p class="quant-muted">选择交易引擎，设置入场方式、策略组合与风险预算。</p></div></header> <div class="quant-mode-bar"><label for="multi-quant-mode">交易引擎<select class="cyber-input" id="multi-quant-mode"><option value="legacy">原超短线</option><option value="multi">多策略量化</option></select></label><div><strong id="multi-quant-active-mode">正在读取生效模式…</strong><p id="multi-quant-mode-hint">切换只影响新入场，已有持仓继续管理。</p></div></div>
+</section></section><section id="quant-view-config" class="quant-view" role="tabpanel" aria-labelledby="quant-view-config-tab" tabindex="0" hidden><header class="quant-heading"><div><h3>策略配置</h3><p class="quant-muted">选择交易引擎，设置入场方式、策略组合与风险预算。</p></div></header> <div class="quant-mode-bar"><label for="multi-quant-mode">交易引擎<select class="cyber-input" id="multi-quant-mode"><option value="legacy">原超短线</option><option value="multi">多策略量化</option></select></label><div><strong id="multi-quant-active-mode">正在读取生效模式…</strong><p id="multi-quant-mode-hint">切换只影响新入场，已有持仓继续管理。</p></div></div>
  <details class="quant-config-section" id="midterm-4h-config-panel" open>
   <summary><span>4H 双引擎趋势参数（Keltner 突破 + EMA20 GTX · 0 AI 成本）</span><span id="midterm-4h-cfg-state" class="quant-badge">读取中</span></summary>
   <div class="quant-fields">
@@ -1494,40 +1488,6 @@
                                     <label class="cfg-item"><span class="stat-label">日亏损上限(USDT)</span>
                                         <input id="scalp-risk-max-daily-loss-usdt" type="number" class="cyber-input" min="5" max="200" step="1" />
                                     </label>
-                                    </div>
-                                    <div class="scalp-optimization-board">
-                                        <div class="scalp-optimization-header">
-                                            <div>
-                                                <div class="scalp-optimization-title">LLM优化提案队列</div>
-                                                <div class="cfg-group-note">手动或自动应用都只会写入 guard 允许的参数，拒绝项会保留在提案记录中。</div>
-                                            </div>
-                                            <div class="scalp-optimization-actions">
-                                                <button id="scalp-quant-optimization-refresh" class="cyber-btn secondary">刷新提案</button>
-                                                <button id="scalp-quant-optimization-generate" class="cyber-btn">生成LLM提案</button>
-                                            </div>
-                                        </div>
-                                        <div class="scalp-optimization-layout">
-                                            <div class="scalp-optimization-main">
-                                                <div class="scalp-optimization-status-strip">
-                                                    <div class="scalp-optimization-metric"><span>自动复核</span><strong id="scalp-optimization-scheduler-state">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>上次复核</span><strong id="scalp-optimization-last-run">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>复核结果</span><strong id="scalp-optimization-last-result">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>当前模式</span><strong id="scalp-auto-mode-current">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>主网权限</span><strong id="scalp-auto-mainnet">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>最近动作</span><strong id="scalp-auto-last-action">--</strong></div>
-                                                    <div class="scalp-optimization-metric"><span>LLM结果</span><strong id="scalp-auto-llm-result">--</strong></div>
-                                                </div>
-                                                <div class="scalp-optimization-list-shell">
-                                                    <div id="scalp-quant-optimization-list" class="scalp-optimization-list"></div>
-                                                </div>
-                                            </div>
-                                            <div class="scalp-optimization-side">
-                                                <div class="scalp-optimization-side-title">应用规则</div>
-                                                <div class="scalp-optimization-side-line">只写入 guard 允许的量化与短线风控参数</div>
-                                                <div class="scalp-optimization-side-line">自动 Direct 默认关闭，主网还需要专用开关显式允许</div>
-                                                <div class="scalp-optimization-side-line">列表按最新提案排序，超出高度时在队列内滚动</div>
-                                            </div>
-                                        </div>
                                     </div>
                                 </div>
                                 <button type="button" id="multi-quant-legacy-save" class="cyber-btn">保存原超短线参数</button><p id="multi-quant-legacy-message" role="status" class="quant-muted"></p></fieldset></details>
@@ -2721,7 +2681,7 @@
                                         </select>
                                     </label>
                                     <label class="cfg-item"><span class="stat-label">间隔(分钟)</span>
-                                        <input id="cfg-TRADING_INTERVAL_MINUTES" type="number" class="cyber-input" min="1" value="5" />
+                                        <input id="cfg-TRADING_INTERVAL_MINUTES" type="number" class="cyber-input" min="1" value="20" />
                                     </label>
                                     <h4 class="config-grid-heading">AI连接</h4>
                                     <label class="cfg-item cfg-item-span"><span class="stat-label">LLM模型名</span>
@@ -3583,9 +3543,6 @@
                                     <label class="cfg-item"><span class="stat-label">软止损确认窗口(秒)</span>
                                         <input id="cfg-STOPLOSS_CONFIRMATION_WINDOW_MS" type="number" class="cyber-input" min="1" step="1" value="60" required />
                                     </label>
-                                    <label class="cfg-item"><span class="stat-label">价位止损确认次数</span>
-                                        <input id="cfg-PRICE_STOP_CONFIRMATION_CHECKS" type="number" class="cyber-input" min="1" value="1" />
-                                    </label>
                                     <label class="cfg-item"><span class="stat-label">止损状态日志间隔</span>
                                         <input id="cfg-STOPLOSS_STATUS_LOG_EVERY" type="number" class="cyber-input" min="1" value="10" />
                                     </label>
@@ -3690,115 +3647,6 @@
                                     </label>
                                     </div>
                                     <div class="text-dim" style="font-size:0.75rem; margin-top:8px;">说明：监控累计资金费率成本，警告线=-0.5表示累计支付0.5%时发出警告（永续合约每8小时结算一次）。</div>
-                                </div>
-                                <div class="cfg-dependent-group legacy-tokenized-equity-config" data-controlled-by="cfg-TOKENIZED_EQUITY_ENABLED" hidden aria-hidden="true">
-                                    <div class="cfg-group-head">
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">启用代币化股票</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_ENABLED" type="checkbox" />
-                                        </label>
-                                        <span class="cfg-group-note">第一版只支持 xStocks 公共数据与影子账户。</span>
-                                    </div>
-                                    <div class="cfg-grid">
-                                        <label class="cfg-item"><span class="stat-label">Provider</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_PROVIDER" type="text" class="cyber-input" value="xstocks" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">模式</span>
-                                            <select id="cfg-TOKENIZED_EQUITY_MODE" class="cyber-input">
-                                                <option value="paper">paper</option>
-                                                <option value="live">live</option>
-                                            </select>
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">Live 开关</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_LIVE_ENABLED" type="checkbox" />
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">衍生品预留</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_DERIVATIVES_ENABLED" type="checkbox" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">单标的敞口</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.1" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">总敞口</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.4" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">储备过期(小时)</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS" type="number" class="cyber-input" min="1" step="1" value="72" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">价格偏离阈值</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.05" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">xStocks API</span>
-                                            <input id="cfg-XSTOCKS_API_BASE_URL" type="url" class="cyber-input" value="https://api.xstocks.fi/api/v2" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">Watchlist</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_WATCHLIST" type="text" class="cyber-input" value="AAPLx,NVDAx,SPYx" />
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">同步数据</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_SYNC_ENABLED" type="checkbox" checked />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">同步间隔(ms)</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_SYNC_INTERVAL_MS" type="number" class="cyber-input" min="5000" step="1000" value="60000" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">参考价 Provider</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REFERENCE_PROVIDER" type="text" class="cyber-input" value="stooq" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">参考价过期(分钟)</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES" type="number" class="cyber-input" min="1" step="1" value="30" />
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">自动影子买入</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_AUTO_PAPER_ENABLED" type="checkbox" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">自动最低等级</span>
-                                            <select id="cfg-TOKENIZED_EQUITY_AUTO_MIN_GRADE" class="cyber-input">
-                                                <option value="S">S</option>
-                                                <option value="A">A</option>
-                                                <option value="B">B</option>
-                                                <option value="C">C</option>
-                                            </select>
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">自动仓位比例</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_AUTO_POSITION_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.03" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">自动单笔上限</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT" type="number" class="cyber-input" min="1" step="1" value="100" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">自动冷却(分钟)</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES" type="number" class="cyber-input" min="1" step="1" value="240" />
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">调仓建议</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REBALANCE_ENABLED" type="checkbox" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">调仓模式</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REBALANCE_MODE" type="text" class="cyber-input" value="suggest_only" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">偏离阈值</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.02" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">最小建议金额</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT" type="number" class="cyber-input" min="0" step="1" value="10" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">单条建议上限</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT" type="number" class="cyber-input" min="0" step="1" value="100" />
-                                        </label>
-                                        <label class="cfg-item" style="grid-column: 1 / -1;"><span class="stat-label">目标权重 JSON</span>
-                                            <textarea id="cfg-TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON" class="cyber-input" rows="3">[{"symbol":"AAPLx","targetPct":0.10},{"symbol":"NVDAx","targetPct":0.10},{"symbol":"SPYx","targetPct":0.20}]</textarea>
-                                        </label>
-                                        <label class="cfg-item cfg-item-inline"><span class="stat-label">退出建议</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED" type="checkbox" checked />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">退出止盈阈值</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.15" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">退出止损阈值</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.08" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">最大持仓小时</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS" type="number" class="cyber-input" min="1" step="1" value="720" />
-                                        </label>
-                                        <label class="cfg-item"><span class="stat-label">退出偏离阈值</span>
-                                            <input id="cfg-TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT" type="number" class="cyber-input" min="0" max="1" step="0.01" value="0.08" />
-                                        </label>
-                                    </div>
-                                    <div class="text-dim" style="font-size:0.75rem; margin-top:8px;">说明：Live 和衍生品开关当前仅作为门禁，打开后仍不会真实下单。</div>
                                 </div>
                                 <div class="config-section-save">
                                     <span class="config-save-status" data-config-status-for="tab-monitoring">已加载</span>
@@ -5014,21 +4862,6 @@
         })();
     </script>
 
-    <!-- 影子账户操作确认弹窗 -->
-    <div class="modal" id="paper-action-confirm-modal">
-        <div class="modal-content paper-action-modal-content">
-            <div class="modal-inner">
-                <h3 id="paper-action-confirm-title">影子账户确认</h3>
-                <div class="paper-action-message" id="paper-action-confirm-message">请确认操作。</div>
-                <div class="paper-action-detail" id="paper-action-confirm-detail"></div>
-                <div class="paper-action-actions">
-                    <button class="cyber-btn paper-action-cancel" id="paper-action-confirm-cancel">取消</button>
-                    <button class="cyber-btn btn-danger" id="paper-action-confirm-ok">确认</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- 重置熔断确认弹窗 -->
     <div class="modal" id="cb-reset-confirm-modal">
         <div class="modal-content" style="max-width: 520px;">
@@ -5266,28 +5099,6 @@
                 <div style="display:flex; justify-content:space-between; gap:10px; margin-top:10px;">
                     <button class="cyber-btn" id="mode-confirm-cancel" style="border-color:#555; color:#888;">取消</button>
                     <button class="cyber-btn" id="mode-confirm-confirm">确认切换</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div class="modal" id="scalp-optimization-apply-confirm-modal">
-        <div class="modal-content" style="max-width: 520px;">
-            <div class="modal-inner">
-                <h3>确认应用短线量化提案</h3>
-                <div class="text-dim" id="scalp-optimization-apply-confirm-text" style="font-size:0.85rem; line-height:1.7; margin-bottom:10px;">
-                    仅应用 guard 允许的量化和短线风控参数，不会由 LLM 提案切换 Direct。
-                </div>
-                <div style="border:1px dashed var(--neon-cyan); padding:10px; margin-bottom:10px;">
-                    <div style="color:var(--neon-yellow); font-size:0.8rem;">风险提示：</div>
-                    <ul style="margin:6px 0 0 16px; font-size:0.8rem; color:#aaa;">
-                        <li>应用后会立即写入运行时配置并刷新扫描器配置</li>
-                        <li>guard 拒绝的放宽风控、切换实盘直开等参数不会被应用</li>
-                    </ul>
-                </div>
-                <div style="display:flex; justify-content:space-between; gap:10px; margin-top:10px;">
-                    <button class="cyber-btn" id="scalp-optimization-apply-confirm-cancel" style="border-color:#555; color:#888;">取消</button>
-                    <button class="cyber-btn" id="scalp-optimization-apply-confirm-ok">确认应用</button>
                 </div>
             </div>
         </div>

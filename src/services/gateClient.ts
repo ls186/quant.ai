@@ -63,7 +63,7 @@ export class GateClient {
   }
 
   async getProtectiveStop(contract: string, orderId: string) {
-    const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", () => this.futuresApi.getPriceTriggeredOrder(this.settle, orderId), "gate");
+    const result = await scheduleExchangeRequest<GateApiResult<any>>("pendingOrders", () => this.futuresApi.getPriceTriggeredOrder(this.settle, orderId), "gate");
     // The installed SDK DTO drops newer fields such as amount and id_string.
     return gateProtectiveStop(result.response?.data ?? result.body, contract, orderId);
   }
@@ -419,7 +419,7 @@ export class GateClient {
   async getOrder(orderId: string, contract?: string) {
     try {
       // Gate.io API 不需要 contract 参数，忽略该参数
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", () => this.futuresApi.getFuturesOrder(
+      const result = await scheduleExchangeRequest<GateApiResult<any>>("pendingOrders", () => this.futuresApi.getFuturesOrder(
         this.settle,
         orderId
       ), "gate");
@@ -451,7 +451,7 @@ export class GateClient {
    */
   async getPendingOrderRisk() {
     return gatePendingOrderRisk(async (conditional,params) => {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("trading", () => conditional
+      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("pendingOrders", () => conditional
         ? this.futuresApi.listPriceTriggeredOrders(this.settle,"open",params)
         : this.futuresApi.listFuturesOrders(this.settle,"open",params), "gate");
       return result.body;
@@ -460,7 +460,7 @@ export class GateClient {
 
   async getOpenOrders(contract?: string) {
     try {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("trading", () => this.futuresApi.listFuturesOrders(this.settle, "open", {
+      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("pendingOrders", () => this.futuresApi.listFuturesOrders(this.settle, "open", {
         contract,
       }), "gate");
       return result.body;

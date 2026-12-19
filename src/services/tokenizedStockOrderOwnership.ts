@@ -1,5 +1,5 @@
 import type { Client } from "@libsql/client";
-import { isUsEquityExchangeSymbol } from "./externalPositionPolicy";
+import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 
 export const TOKENIZED_ORDER_PENDING = "('prepared','submitted','uncertain')";
 
@@ -67,6 +67,8 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
       stopLoss: Number.isFinite(stopLossNum) && stopLossNum > 0 ? stopLossNum : null,
       takeProfit: Number.isFinite(takeProfitNum) && takeProfitNum > 0 ? takeProfitNum : null,
       nativeStopOrderId,
+      source: String(row.source || ""),
+      externalObserveOnly: isExternalObserveOnlyPosition({ source: row.source, metadata }),
     }];
   });
   return {

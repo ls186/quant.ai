@@ -25,13 +25,31 @@ const DEFAULT_TRADING_SYMBOLS = 'BTC,ETH,SOL,XRP,DOGE,BCH';
 const tradingSymbolsStr = process.env.TRADING_SYMBOLS || DEFAULT_TRADING_SYMBOLS;
 const tradingSymbols = tradingSymbolsStr.split(',').map(s => s.trim()).filter(s => s.length > 0);
 
-// 从环境变量读取配置，提供默认值
+// 从环境变量动态读取核心风控上限，确保在线热更新即时生效
 export const RISK_PARAMS = {
-  // 最大持仓数
-  MAX_POSITIONS: Number.parseInt(process.env.MAX_POSITIONS || '5', 10),
+  // 最大持仓数（动态读取，支持运行态热更新）
+  get MAX_POSITIONS(): number {
+    const parsed = Number.parseInt(process.env.MAX_POSITIONS || '5', 10);
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 5;
+  },
+  set MAX_POSITIONS(value: number) {
+    const parsed = Number.parseInt(String(value), 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      process.env.MAX_POSITIONS = String(parsed);
+    }
+  },
   
-  // 最大杠杆倍数
-  MAX_LEVERAGE: Number.parseInt(process.env.MAX_LEVERAGE || '15', 10),
+  // 最大杠杆倍数（动态读取，支持运行态热更新）
+  get MAX_LEVERAGE(): number {
+    const parsed = Number.parseInt(process.env.MAX_LEVERAGE || '15', 10);
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 15;
+  },
+  set MAX_LEVERAGE(value: number) {
+    const parsed = Number.parseInt(String(value), 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      process.env.MAX_LEVERAGE = String(parsed);
+    }
+  },
   
   // 交易币种列表（作为元组以支持 zod.enum）
   TRADING_SYMBOLS: tradingSymbols as [string, ...string[]],
@@ -56,5 +74,5 @@ export const RISK_PARAMS = {
   
   // 警告提醒的回撤阈值（达到此阈值时，提醒谨慎交易）
   ACCOUNT_DRAWDOWN_WARNING_PERCENT: Number.parseInt(process.env.ACCOUNT_DRAWDOWN_WARNING_PERCENT || '10', 10),
-} as const;
+};
 

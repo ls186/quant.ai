@@ -196,7 +196,7 @@ export type QuantSignal = {
   auditLink?: {protocol:1;evaluationId:string;candidateId:string;environment:string;aiDecisionId?:string};
   volatility?: { protocol: 1; period: 14; timeframe: "1m" | "5m" | "15m"; barClose: number; atrPrice: number; atrPriceFraction: number };
 	ruleVersion?: import("./ruleExecution").RuleExecutionRef;
-	selection?: import("./aiAudit").QuantSelectionAttribution;
+	selection?: { source: string; decisionId?: string; confidence?: number; model?: string; protocol?: number };
 	strategy: StrategyId;
 	version: 2;
 	ruleProfile: QuantRuleProfile | "registered";

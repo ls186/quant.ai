@@ -1,6 +1,8 @@
 import type {Client} from '@libsql/client';
 import {assertPositionCycleOwner} from '../scanner/utils/positionCycleOwnership';
 import {validateCycleOpenPlan} from '../scanner/utils/positionCycleOpenPlan';
+import {isPositionAutoManagePaused} from '../quant/executionContext';
+import {isExternalObserveOnlyPosition} from './externalPositionPolicy';
 import {structureExitHistoryBars,validateStructureExitPlan} from '../quant/structureExitPlan';
 import {persistStructureExitObservation} from '../quant/structureExitObservation';
 
@@ -25,6 +27,7 @@ export async function runStructureExitObservations(db:Client,deps:StructureObser
     const uid=String(position.position_uid||'');
     try {
       if(!uid || String(position.opened_strategy||'').startsWith('multi_quant:')) {report.skipped++;continue;}
+      if(isExternalObserveOnlyPosition(position as any) || isPositionAutoManagePaused(position.intent_note)) {report.skipped++;continue;}
       const candidates=(await db.execute({sql:'SELECT * FROM position_cycle_candidates WHERE linked_position_uid=?',args:[uid]})).rows;
       if(!candidates.length) {report.skipped++;continue;}
       if(candidates.length!==1) throw new Error('结构观察候选归属不唯一');

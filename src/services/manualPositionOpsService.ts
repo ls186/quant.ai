@@ -4,7 +4,8 @@ import { createExchangeClient, type IExchangeClient } from "./exchangeClient";
 import { ensureNativeProtection } from "./nativeProtection";
 import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
-import { effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
+import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import {
   cancelRestingOrderByAdmin,
   getActiveLlmRestingOrders,
@@ -104,7 +105,7 @@ export function resolveManualTimeoutOverride(
   const mp = note.manualProtection && typeof note.manualProtection === "object"
     ? note.manualProtection
     : null;
-  const pauseAutoManage = Boolean(to?.pauseAutoManage ?? mp?.pauseAutoManage ?? false);
+  const pauseAutoManage = Boolean(to?.pauseAutoManage === true || mp?.pauseAutoManage === true);
 
   if (to?.disableAutoTimeout === true) {
     return {
@@ -302,15 +303,34 @@ export async function updateCryptoPositionProtection(
     riskProfile: normalizePositionRiskProfile(row.risk_profile || "medium_term"),
     positionUid: params.positionUid,
   });
+  const execRelease = tryAcquireTradeExecution(symbol, false);
+  if (!execRelease) return { success: false, message: `${symbol} 当前有并发风控/交易操作进行中，请稍后重试` };
   const lock = tryAcquireSymbolActionLock(actionKey, "manual-update-protection");
-  if (!lock) return { success: false, message: `${symbol} 当前有并发风控/交易操作进行中，请稍后重试` };
+  if (!lock) {
+    execRelease();
+    return { success: false, message: `${symbol} 当前有并发风控/交易操作进行中，请稍后重试` };
+  }
 
   try {
     const note = parseIntentNoteObject(row.intent_note);
     const nowIso = new Date().toISOString();
-    const pauseAutoManage = params.pauseAutoManage === true;
+    const existingPause = Boolean(
+      note.manualProtection?.pauseAutoManage === true || note.manualTimeoutOverride?.pauseAutoManage === true,
+    );
+    const pauseAutoManage =
+      typeof params.pauseAutoManage === "boolean" ? params.pauseAutoManage : existingPause;
     const nextNote: Record<string, any> = {
       ...note,
+      ...(note.externalManual || String(row.source || "").trim().toLowerCase() === "exchange_manual"
+        ? {
+            externalManual: {
+              ...(note.externalManual && typeof note.externalManual === "object" ? note.externalManual : {}),
+              observeOnly: false,
+              takenOverAt: note.externalManual?.takenOverAt || nowIso,
+              updatedAt: nowIso,
+            },
+          }
+        : {}),
       manualProtection: {
         ...(note.manualProtection || {}),
         stopLoss: alignedStop,
@@ -340,11 +360,23 @@ export async function updateCryptoPositionProtection(
       args: [
         alignedStop,
         alignedTp,
-        params.moveToBreakeven ? 1 : Number(row.breakeven_reanchor_flag || 0),
+        params.moveToBreakeven ? 0 : Number(row.breakeven_reanchor_flag || 0),
         JSON.stringify(nextNote),
         params.positionUid,
       ],
     });
+
+    // 先同步交易所原生止盈条件单 (TAKE_PROFIT_MARKET, closePosition=true)：
+    // 必须在 ensureNativeProtection 之前执行，避免清空止盈时 ensureNativeProtection 内部的反向同步将交易所旧止盈写回 DB 复活。
+    const tpSync = await syncNativeTakeProfitForContract(db, client, {
+      contract,
+      side,
+      takeProfitPrice: alignedTp,
+    });
+    const nativeTpSynced = tpSync.synced;
+    const nativeTpOrderId = tpSync.orderId;
+    const exchangeTpPrice = tpSync.triggerPrice;
+    const nativeTpWarning = tpSync.warning;
 
     let nativeSynced = false;
     let nativeStopOrderId: string | null = null;
@@ -360,7 +392,10 @@ export async function updateCryptoPositionProtection(
         exchangeStopPrice = Number(npState.price);
       }
       const tol = Math.max(tickSize > 0 ? tickSize * 0.55 : 0, alignedStop * 1e-4, 1e-8);
-      if (exchangeStopPrice !== null && Math.abs(exchangeStopPrice - alignedStop) > tol) {
+      if (exchangeStopPrice === null) {
+        nativeSynced = false;
+        nativeWarning = `未能确认交易所已生效原生止损单（目标价 ${alignedStop}），请立即核查`;
+      } else if (Math.abs(exchangeStopPrice - alignedStop) > tol) {
         nativeSynced = false;
         nativeWarning = `交易所实际止损价 (${exchangeStopPrice}) 与目标止损价 (${alignedStop}) 不一致，请立即核查`;
       } else {
@@ -370,17 +405,6 @@ export async function updateCryptoPositionProtection(
       nativeWarning = String(err?.message || err);
       logger.warn(`人工改止损后原生保护同步警告 (${symbol}): ${nativeWarning}`);
     }
-
-    // 同步交易所原生止盈条件单 (TAKE_PROFIT_MARKET, closePosition=true)：设止盈必挂/改单，清空止盈必撤单
-    const tpSync = await syncNativeTakeProfitForContract(db, client, {
-      contract,
-      side,
-      takeProfitPrice: alignedTp,
-    });
-    const nativeTpSynced = tpSync.synced;
-    const nativeTpOrderId = tpSync.orderId;
-    const exchangeTpPrice = tpSync.triggerPrice;
-    const nativeTpWarning = tpSync.warning;
     clearMonitoringCache(contract);
 
     const tpDesc = alignedTp
@@ -410,6 +434,7 @@ export async function updateCryptoPositionProtection(
     return result;
   } finally {
     releaseSymbolActionLock(lock);
+    execRelease();
   }
 }
 
@@ -506,8 +531,13 @@ export async function reduceCryptoPosition(
     riskProfile: normalizePositionRiskProfile(row.risk_profile || "medium_term"),
     positionUid: params.positionUid,
   });
+  const execRelease = tryAcquireTradeExecution(symbol, false);
+  if (!execRelease) return { success: false, message: `${symbol} 当前有并发操作进行中，请稍后重试` };
   const lock = tryAcquireSymbolActionLock(actionKey, "manual-limit-reduce");
-  if (!lock) return { success: false, message: `${symbol} 当前有并发操作进行中，请稍后重试` };
+  if (!lock) {
+    execRelease();
+    return { success: false, message: `${symbol} 当前有并发操作进行中，请稍后重试` };
+  }
   try {
     const signedSize = side === "long" ? -qty : qty;
     const placed: any = await client.placeOrder({
@@ -534,6 +564,7 @@ export async function reduceCryptoPosition(
     return result;
   } finally {
     releaseSymbolActionLock(lock);
+    execRelease();
   }
 }
 
@@ -761,16 +792,29 @@ export async function executeCryptoPositionAdd(
     riskProfile: profile.riskProfile,
     positionUid: params.positionUid,
   });
+  const execRelease = tryAcquireTradeExecution(p.symbol, true);
+  if (!execRelease) return { success: false, message: `${p.symbol} 当前有并发交易执行中，请稍后重试` };
   const lock = tryAcquireSymbolActionLock(actionKey, "manual-market-add");
-  if (!lock) return { success: false, message: `${p.symbol} 当前有并发交易执行中，请稍后重试` };
+  if (!lock) {
+    execRelease();
+    return { success: false, message: `${p.symbol} 当前有并发交易执行中，请稍后重试` };
+  }
 
   try {
+    if (typeof client.getFuturesAccount === "function") {
+      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+    }
     const signedSize = p.side === "long" ? p.addQty : -p.addQty;
     const placed: any = await client.placeOrder({
       contract,
       size: signedSize,
       price: 0,
       expectedLeverage: p.leverage,
+      beforeSend: async () => {
+        if (typeof client.getFuturesAccount === "function") {
+          await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+        }
+      },
     });
     const orderId = String(placed?.id || "");
     if (!orderId) return { success: false, message: "加仓订单未返回订单号" };
@@ -856,6 +900,7 @@ export async function executeCryptoPositionAdd(
     return result;
   } finally {
     releaseSymbolActionLock(lock);
+    execRelease();
   }
 }
 
@@ -920,37 +965,46 @@ export async function updateCryptoPositionTimeout(
   }
 
   const pauseAutoManage = params.pauseAutoManage !== undefined ? Boolean(params.pauseAutoManage) : current.pauseAutoManage;
-  const note = parseIntentNoteObject(row.intent_note);
-  const nowIso = new Date(nowMs).toISOString();
-  note.manualTimeoutOverride = {
-    expiresAtMs: nextExpiresAtMs,
-    disableAutoTimeout,
-    pauseAutoManage,
-    updatedAt: nowIso,
-  };
-  if (note.manualProtection && typeof note.manualProtection === "object") {
-    note.manualProtection.pauseAutoManage = pauseAutoManage;
-  }
-
-  await db.execute({
-    sql: "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
-    args: [JSON.stringify(note), params.positionUid],
-  });
-
   const symbol = normalizeSymbol(String(row.symbol || ""));
-  return {
-    success: true,
-    positionUid: params.positionUid,
-    symbol,
-    disableAutoTimeout,
-    expiresAtMs: nextExpiresAtMs,
-    pauseAutoManage,
-    message: disableAutoTimeout
-      ? `已解除 ${symbol} 自动超时限制（仍保留原生止损保护）`
-      : nextExpiresAtMs
-        ? `已更新 ${symbol} 平仓过期时间至 ${new Date(nextExpiresAtMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`
-        : `已更新 ${symbol} 持仓托管设置`,
-  };
+  const execRelease = tryAcquireTradeExecution(symbol, false);
+  if (!execRelease) {
+    return { success: false, message: `${symbol} 正在执行其他交易操作，请稍后再调整托管设置` };
+  }
+  try {
+    const freshRow = (await loadCryptoPositionRow(db, params.positionUid)) || row;
+    const note = parseIntentNoteObject(freshRow.intent_note);
+    const nowIso = new Date(nowMs).toISOString();
+    note.manualTimeoutOverride = {
+      expiresAtMs: nextExpiresAtMs,
+      disableAutoTimeout,
+      pauseAutoManage,
+      updatedAt: nowIso,
+    };
+    if (note.manualProtection && typeof note.manualProtection === "object") {
+      note.manualProtection.pauseAutoManage = pauseAutoManage;
+    }
+
+    await db.execute({
+      sql: "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
+      args: [JSON.stringify(note), params.positionUid],
+    });
+
+    return {
+      success: true,
+      positionUid: params.positionUid,
+      symbol,
+      disableAutoTimeout,
+      expiresAtMs: nextExpiresAtMs,
+      pauseAutoManage,
+      message: disableAutoTimeout
+        ? `已解除 ${symbol} 自动超时限制（仍保留原生止损保护）`
+        : nextExpiresAtMs
+          ? `已更新 ${symbol} 平仓过期时间至 ${new Date(nextExpiresAtMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`
+          : `已更新 ${symbol} 持仓托管设置`,
+    };
+  } finally {
+    execRelease();
+  }
 }
 
 /**

@@ -265,7 +265,7 @@
   function resolveRecoveryShortcut(check) {
     if (!check || check.status === 'ok' || !window.QuantUI?.AppNav) return null;
     if (check.id === 'us_equity_channel') {
-      return { label: t('前往美股永续'), nav: { tab: 'tab-us-equity' } };
+      return { label: t('前往美股永续'), nav: { tab: 'tab-tokenized-equities' } };
     }
     if (check.id === 'portfolio_ai_channel') {
       return { label: t('前往 AI 决策'), nav: { tab: 'tab-portfolio' } };

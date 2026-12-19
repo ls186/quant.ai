@@ -148,7 +148,7 @@ export async function loadQuantPaperExposure(db: Client, config: QuantConfig, qu
 
 export async function allocateQuantLiveRisk(db:Client,client:any,signal:QuantSignal,config:QuantConfig,entry=signal.entry,leverage=config.leverage,
   readAccount: () => Promise<{total?: unknown; unrealisedPnl?: unknown}> = () => client.getFuturesAccount()) {
-  const {loadScalpLiveDailyLossUsdt}=await import("../scanner/scalpQuantLiveRisk");
+  const {loadScalpLiveDailyLossUsdt}=await import("./scalpLiveRisk");
   const exposures=await loadQuantLiveExposure(db,client,config);
   const correlation=await quantCorrelation(signal,exposures,symbol=>client.getFuturesCandles(`${symbol}_USDT`,"1h",80));
   const sizingConfig=await loadEntrySizingConfig(db);

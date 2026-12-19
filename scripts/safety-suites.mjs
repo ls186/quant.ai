@@ -32,6 +32,7 @@ export const safetySuites = {
     'portfolioCounterfactualCases.test.ts',
     'midTerm4hPostTp1Study.test.ts',
     'phase3Integration.test.ts',
+    'auditGovernanceRegression.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

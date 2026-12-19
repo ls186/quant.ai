@@ -259,24 +259,6 @@
         'mo-contract-amount': '按当前金额、杠杆和行情估算的合约数量；最终以实际成交为准。',
         'mo-force': '手动订单的强制提交选项；不会绕过后端账户、合约和持仓安全检查。',
     });
-    const equity = {
-        ENABLED: '启用代币化股票公共数据与影子账户模块。', PROVIDER: '选择代币化股票数据提供方，当前使用xStocks。',
-        MODE: '选择模块模式；当前实现的影子路径不会因为选择live而自动具备实盘能力。', LIVE_ENABLED: '实盘许可闸门；不等于已实现或启用真实交易。',
-        DERIVATIVES_ENABLED: '衍生品预留开关，当前版本不提供衍生品实盘执行。',
-        MAX_SYMBOL_EXPOSURE_PCT: '单标的敞口占权益比例；0.1表示10%。', MAX_TOTAL_EXPOSURE_PCT: '全部标的敞口占权益比例；0.4表示40%。',
-        PROOF_MAX_AGE_HOURS: '储备证明允许的最大年龄，单位小时；超龄视为证据过期。', MAX_PRICE_DEVIATION_PCT: '报价相对参考价的最大偏离比例；0.05表示5%。',
-        WATCHLIST: '需要同步和跟踪的代币标的，使用逗号分隔。', SYNC_ENABLED: '定时同步公共数据，不直接下单。', SYNC_INTERVAL_MS: '公共数据同步间隔，单位毫秒。',
-        REFERENCE_PROVIDER: '基础股票参考价的数据提供方。', REFERENCE_MAX_AGE_MINUTES: '参考报价最大有效时间，单位分钟；过期会影响可用性判断。',
-        AUTO_PAPER_ENABLED: '允许满足条件时自动记录影子买入，不发送真实订单。', AUTO_MIN_GRADE: '自动影子买入要求的最低评级，S最高。',
-        AUTO_POSITION_PCT: '自动影子买入金额占权益比例；0.1表示10%。', AUTO_MAX_ORDER_USDT: '自动影子买入的单笔金额上限，单位USDT。', AUTO_COOLDOWN_MINUTES: '同标的自动影子买入冷却，单位分钟。',
-        REBALANCE_ENABLED: '生成偏离目标权重的调仓建议，不自动执行实盘交易。', REBALANCE_MODE: '调仓建议处理模式，以模块支持的模式为准。',
-        REBALANCE_DRIFT_PCT: '持仓权重偏离目标的触发阈值；0.05表示5个百分点。', REBALANCE_MIN_TRADE_USDT: '忽略低于该金额的调仓建议，单位USDT。', REBALANCE_MAX_SUGGESTION_USDT: '单条调仓建议金额上限，单位USDT。',
-        TARGET_WEIGHTS_JSON: '目标组合JSON数组，每项包含symbol与targetPct；0.1表示10%目标权重。',
-        EXIT_SUGGESTIONS_ENABLED: '依据收益、期限和价格偏差生成退出建议。', EXIT_TAKE_PROFIT_PCT: '退出建议的止盈比例；0.15表示15%。', EXIT_STOP_LOSS_PCT: '退出建议的亏损幅度；填写正比例，0.08表示8%。',
-        EXIT_MAX_HOLD_HOURS: '触发超时退出建议的持仓小时数。', EXIT_MAX_PRICE_DEVIATION_PCT: '触发退出建议的参考价偏离比例；0.08表示8%。',
-    };
-    for (const [key, value] of Object.entries(equity)) help[`cfg-TOKENIZED_EQUITY_${key}`] = value;
-    help['cfg-XSTOCKS_API_BASE_URL'] = 'xStocks公共数据接口根地址；更改会影响数据获取。';
 
     function install(resolveLegacy) {
         const tooltip = document.createElement('div');

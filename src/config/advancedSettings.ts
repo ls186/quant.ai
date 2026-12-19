@@ -55,7 +55,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("alerts", "ALERT_DEFAULT_EXPIRES_MINUTES", "价格预警默认有效期（分钟）", 60, 1, 10080, "创建价格预警时未指定有效期的默认值，不修改已有预警。"),
   n("alerts", "ALERT_REWRITE_COOLDOWN_MINUTES", "预警改写冷却（分钟）", 10, 0, 1440, "限制相同预警被频繁重写；0 表示不设改写冷却。"),
   n("alerts", "ALERT_REWRITE_DELTA_RATIO", "预警改写最小价格变化（比例）", .002, 0, 1, "价格阈值变化达到该比例才值得改写；0.002 表示 0.2%。", false),
-  b("alerts", "CLEAR_ALL_ALERTS_ON_START", "启动时清空普通预警", true, "重启时清除普通预警和过期提醒，保留仍有效的原扫描信号入场提醒。"),
+  b("alerts", "CLEAR_ALL_ALERTS_ON_START", "启动时清空普通预警", false, "重启时清除普通预警和过期提醒，保留仍有效的原扫描信号入场提醒。"),
   b("alerts", "CLEAR_EXPIRED_ALERTS_ON_START", "启动时清理过期预警", true, "启动时删除已过期预警；清空全部预警开启时，此项不再单独影响结果。"),
   b("alerts", "ENABLE_DEFAULT_COMPOSITE_ALERTS", "启用默认组合预警", false, "允许系统为默认币种创建组合预警，不代表直接执行交易。"),
   t("alerts", "DEFAULT_COMPOSITE_SYMBOLS", "默认组合预警币种", "XRP,ETH,BTC", "币种代码用英文逗号分隔，例如 XRP,ETH,BTC；仅启用默认组合预警时使用。"),
@@ -119,7 +119,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   b("quantTuning", "QUANT_RANGE_MAKER_ENTRY_ENABLED", "震荡反转被动 Maker(GTX) 挂单入场", false, "仅 Binance 正式/测试网 range_reversion 生效：以 Post-Only(GTX) 限价按设定偏离挂单入场，吃 Maker 2bps 费率并避免追价；超时自动撤单不追单。默认关闭，测试网核验后再开启。"),
   n("quantTuning", "QUANT_RANGE_MAKER_OFFSET_BPS", "震荡反转被动 Maker 偏离（基点）", 5, 1, 20, "仅开启被动 Maker(GTX) 入场时生效：做多在参考价下方、做空在参考价上方偏离该基点挂单（1 基点 = 0.01%），60 天 1 分钟微观仿真 5 bps 综合期望最优。", false),
   n("quantTuning", "QUANT_RANGE_MAKER_TTL_SECONDS", "震荡反转被动 Maker 等待超时（秒）", 180, 30, 300, "仅开启被动 Maker(GTX) 入场时生效：挂单等待成交的最长时间，超时自动撤单并按实际部分成交数量记账与挂止损；建议 120–180 秒。"),
-  b("quantTuning", "QUANT_RANGE_PURE_EXIT_ENABLED", "震荡反转使用纯目标/硬止损/限时退出（免提前移动止盈截断）", false, "仅对带有冻结 QuantExitPolicy 的 multi_quant:range_reversion 持仓生效：跳过通用 scalp 早熟移动止盈与分批止盈，让仓位直达 2.6×ATR 目标、1.5×ATR 硬止损或 2h 限时退出（60 天三折回测净盈利提升 +81%）。不影响任何中长线/AI/趋势仓位。"),
+  b("quantTuning", "QUANT_RANGE_PURE_EXIT_ENABLED", "震荡反转使用纯目标/硬止损/限时退出（免提前移动止盈截断）", true, "仅对带有冻结 QuantExitPolicy 的 multi_quant:range_reversion 持仓生效：跳过通用 scalp 早熟移动止盈与分批止盈，让仓位直达 2.6×ATR 目标、1.5×ATR 硬止损或 2h 限时退出（60 天三折回测净盈利提升 +81%）。不影响任何中长线/AI/趋势仓位。"),
   n("quantTuning", "QUANT_POST_SL_COOLDOWN_MINUTES", "量化同币同向止损后冷却（分钟，0=关闭）", 60, 0, 240, "同一币种同一方向发生亏损平仓/止损后，在冷却窗口内禁止立刻同向二次接单，避免单边急跌中连续接飞刀。60 天真实数据消融：净收益 +30.4%、PF 1.31→1.44、胜率 59.1%→60.9%。"),
   b("llmResting", "LLM_RESTING_LIMIT_ORDER_ENABLED", "开放中长线 LLM 被动限价挂单（GTX）", false, "允许 AI 在扫描器中长线（medium_term / long_term）回调场景下直接挂 Post-Only(GTX) 被动限价单，后台每 5 秒追踪成交/自动补挂原生止损，超时、结构失效或价格踏空自动撤单。"),
   b("llmResting", "PORTFOLIO_OPTIONS_MACRO_ENABLED", "组合 AI 注入 BTC/ETH 公开期权宏观波动率背景", false, "免密钥只读拉取 Binance 欧式期权公开接口（3 分钟缓存，4 秒超时容错），将 BTC/ETH 最近到期日的 ATM IV、RR25 偏度、MaxPain、PCR 及 OI 墙作为宏观波动率参考写入组合快照。"),
@@ -196,8 +196,8 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("jobs", "BACKGROUND_JOB_QUEUE_MAX", "后台任务排队上限", 20, 1, 1000, "待执行后台任务数量上限，满队列按已有逻辑拒绝新任务。"),
   n("jobs", "MARKET_CACHE_FETCH_TIMEOUT_MS", "行情缓存补查超时（毫秒）", 12000, 1000, 120000, "行情缓存未命中后等待数据获取的预算。"),
   n("jobs", "MARKET_CACHE_TTL_MS", "行情 K 线缓存寿命（毫秒）", 120000, 1000, 3600000, "共享行情 K 线缓存的有效时长；120000 表示 2 分钟。"),
-  n("jobs", "MARKET_CACHE_MIN_FETCH_INTERVAL_MS", "行情补查最小间隔（毫秒）", 150, 0, 60000, "共享行情缓存发起连续交易所请求的最短间隔，用于平滑限流压力。"),
-  n("jobs", "MARKET_CACHE_MAX_CONCURRENCY", "行情补查最大并发", 10, 1, 100, "共享行情缓存同时访问交易所接口的最大并发请求数。"),
+  n("jobs", "MARKET_CACHE_MIN_FETCH_INTERVAL_MS", "行情补查最小间隔（毫秒）", 300, 0, 60000, "共享行情缓存发起连续交易所请求的最短间隔，用于平滑限流压力。"),
+  n("jobs", "MARKET_CACHE_MAX_CONCURRENCY", "行情补查最大并发", 3, 1, 100, "共享行情缓存同时访问交易所接口的最大并发请求数。"),
   n("jobs", "MARKET_CACHE_MAX_ENTRIES", "行情缓存最大条目", 2048, 1, 100000, "限制行情缓存规模，较大值占用更多内存。"),
   n("jobs", "MARKET_INDICATOR_CACHE_MAX_ENTRIES", "指标缓存最大条目", 2048, 1, 100000, "限制技术指标计算结果缓存规模。"),
   n("jobs", "FUNDING_RATE_CACHE_TTL_MS", "资金费率缓存寿命（毫秒）", 300000, 30000, 86400000, "统一资金费率缓存的有效时长；300000 表示 5 分钟。"),
@@ -297,7 +297,6 @@ export function advancedEffectNote(setting: AdvancedSetting): string {
   if (setting.key === "SCANNER_WS_START_TIMEOUT_MS") return "后续建立或重建扫描连接时采用新超时；现有连接不主动断开";
   if (setting.key === "SCANNER_DEDUP_DISABLE_SAME_LEVEL_BYPASS" || setting.key === "SCANNER_DEDUP_GRADE_UPGRADE_BYPASS" || setting.key === "SCANNER_DEDUP_MIN_SCORE_DELTA") return "更新现有去重器与冷却策略规则，保留已记录信号与冷却历史，不重建扫描器";
   if (setting.group === "retention") return "下一轮数据保留清理或后续诊断日志写入使用新值；正在执行的清理批次完成后切换";
-  if (setting.key === "QUANT_PAPER_INITIAL_EQUITY" || setting.key === "QUANT_SHADOW_INITIAL_EQUITY") return "仅影响新初始化的模拟账户或新建影子对照试验，不追溯修改已有账本";
   if (setting.group === "review") return "更新复盘定时器和下轮参数；遵守自动交易总开关，修改间隔不会启动已停止的调度";
   if (setting.group === "quantResearch") return "更新量化规则自动研究流水线定时器与下轮参数；遵守自动交易总开关，绝不自动启用实盘规则";
   if (setting.group === "circuit") return "下次记录交易结果使用新阈值；保留亏损计数，已触发的暂停不会缩短";

@@ -1,7 +1,51 @@
 import { createLogger } from "../utils/loggerUtils";
-import type { ScalpExitProfile } from "./scalpExitProfiles";
 
 const logger = createLogger({ name: "scalp-quant-live-risk", level: "info" });
+
+export type ScalpExitProfile = {
+	takeProfitPct: number;
+	stopLossPct: number;
+	maxHoldingMs: number;
+	staleMomentumMs?: number;
+};
+
+/** Percentages are margin ROI (price move × leverage), shared across exit checks. */
+export const SCALP_EXIT_PROFILES: Record<string, ScalpExitProfile> = {
+	scalp_lob_fast: {
+		takeProfitPct: 0.004,
+		stopLossPct: 0.003,
+		maxHoldingMs: 15 * 60_000,
+	},
+	scalp_range_narrow: {
+		takeProfitPct: 0.005,
+		stopLossPct: 0.004,
+		maxHoldingMs: 30 * 60_000,
+	},
+	scalp_funding_guarded: {
+		takeProfitPct: 0.006,
+		stopLossPct: 0.005,
+		maxHoldingMs: 30 * 60_000,
+	},
+	scalp_momentum_atr: {
+		takeProfitPct: 0.008,
+		stopLossPct: 0.006,
+		maxHoldingMs: 45 * 60_000,
+		staleMomentumMs: 15 * 60_000,
+	},
+};
+
+export const SCALP_STRATEGY_FAMILY_EXIT_PROFILE: Record<string, string> = {
+	lob_momentum: "scalp_lob_fast",
+	range_reversion: "scalp_range_narrow",
+	funding_aware_filter: "scalp_funding_guarded",
+	momentum_breakout: "scalp_momentum_atr",
+};
+
+export function resolveScalpExitProfileId(input: { exitProfileId?: string; strategyFamily?: string }): string | undefined {
+	const explicit = String(input.exitProfileId || "").trim().toLowerCase();
+	if (SCALP_EXIT_PROFILES[explicit]) return explicit;
+	return SCALP_STRATEGY_FAMILY_EXIT_PROFILE[String(input.strategyFamily || "").trim().toLowerCase()];
+}
 
 export interface ScalpLiveExitPolicy {
 	positionUid: string;
@@ -73,7 +117,6 @@ export function buildScalpFifteenMinuteExitContext(
 	const previous = completed.at(-2);
 	const latest = completed.at(-1);
 	if (!previous || !latest || previous.close <= 0) return undefined;
-	// 缺口不能当成单根 15m 变化，旧缓存也不能作为刚收盘的反转信号。
 	if (latest.openAtMs - previous.openAtMs !== durationMs ||
 		nowMs - (latest.openAtMs + durationMs) >= durationMs) return undefined;
 	return {
@@ -133,7 +176,6 @@ export function buildScalpLiveExitPolicy(input: {
 	stopLossPct: number;
 	takeProfitPct: number;
 	maxHoldingHours: number;
-	/** Paper-validated family exits; the stop may only tighten the global stop. */
 	familyProfile?: ScalpExitProfile;
 }): ScalpLiveExitPolicy {
 	const positionUid = String(input.positionUid || "").trim();
@@ -185,7 +227,6 @@ export async function persistScalpLiveExitPolicy(
 	reasonCode: "scalp_live_risk_applied" | "scalp_live_risk_position_not_found";
 }> {
 	const result = await execute({
-		// Preserve structured metadata and legacy prose while freezing the per-position deadline.
 		sql: `UPDATE positions SET stop_loss = ?, profit_target = ?, intent_note = json_set(
 		  CASE WHEN json_valid(intent_note) THEN
 		    CASE WHEN json_type(intent_note)='object' THEN intent_note ELSE json_object('legacyIntentNote',intent_note) END
@@ -285,13 +326,12 @@ export function getShanghaiDayStartIso(now: Date): string {
 }
 
 const executeDailyLossQuery: ScalpLiveDailyLossExecutor = async (statement) => {
-	// Reuse initialization, never the loss result: every risk check reads fresh fills.
-	const { initQuantStorage, quantDb } = await import("../quant/storage");
+	const { initQuantStorage, quantDb } = await import("./storage");
 	await initQuantStorage(quantDb);
 	const result = await quantDb.execute({
-			sql: statement.sql,
-			args: statement.args as Array<string | number>,
-		});
+		sql: statement.sql,
+		args: statement.args as Array<string | number>,
+	});
 	return { rows: result.rows as Array<Record<string, unknown>> };
 };
 
@@ -304,8 +344,6 @@ export async function loadScalpLiveDailyLossBreakdown(
 ): Promise<ScalpLiveDailyLossBreakdown> {
 	try {
 		const dayStartIso = getShanghaiDayStartIso(now);
-		// Trades keep lifetime net PnL. The daily guard recognizes entry commission on its own fill day,
-		// then removes that allocation from close PnL to avoid counting it again (or moving it across midnight).
 		const result = await execute({
 			sql: `WITH bounds AS (SELECT datetime(?) AS day_start), entry_cost AS (
 			      SELECT environment,contract,position_uid,SUM(json_extract(payload,'$.fee')) AS fee,

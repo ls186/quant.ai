@@ -385,7 +385,10 @@
  function feedback(){
   if(feedbackFlight)return feedbackFlight;
   const root=el('ai-feedback');root.replaceChildren(make('p','quant-muted','正在加载决策与执行反馈…'));
-  feedbackFlight=request('/api/quant/ai-feedback').then(data=>renderAiFeedback(data.feedback)).catch(error=>{
+  feedbackFlight=request('/api/quant/ai-feedback').then(data=>{
+   if(data?.retired){root.replaceChildren(make('p','quant-muted','旧版 AI 策略选型反馈已退役，多策略量化当前采用确定性规则选型。'));return;}
+   renderAiFeedback(data.feedback);
+  }).catch(error=>{
    root.replaceChildren(make('p','quant-muted',`反馈加载失败：${error.message}。重新展开可重试。`));
   }).finally(()=>{feedbackFlight=null;});return feedbackFlight;
  }

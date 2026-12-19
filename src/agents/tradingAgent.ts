@@ -1480,7 +1480,6 @@ ${toolsChunk}
 - 杠杆限制：加仓时必须使用相同或更低杠杆（禁止提高）
 - 最多持仓：${RISK_PARAMS.MAX_POSITIONS}个逻辑仓位
 - 双向交易：做多和做空都能赚钱，不要只盯着做多机会
-- 资产类别隔离：BTC/ETH 等加密永续才可调用 openPosition；AAPLx/NVDAx/SPYx 等 xStocks 代币化股票只能调用 getTokenizedEquity* 与 buy/sellTokenizedEquityPaper，固定 1x、多头现货、影子账户，不允许 short 或真实下单
 
 执行参数：
 - 执行周期：每${intervalMinutes}分钟
@@ -1595,17 +1594,6 @@ export async function createTradingAgent(intervalMinutes: number = 5, marketData
     tradingTools.getLongShortAccountRatioTool,
     tradingTools.getLongShortPositionRatioTool,
     tradingTools.getTakerVolumeTool,
-    tradingTools.getTokenizedEquityInfoTool,
-    tradingTools.getTokenizedEquityQuoteTool,
-    tradingTools.getTokenizedEquityReferenceTool,
-    tradingTools.getTokenizedEquityHealthTool,
-    tradingTools.getTokenizedEquityAutoPolicyTool,
-    tradingTools.getTokenizedEquityRebalancePolicyTool,
-    tradingTools.getTokenizedEquityRebalancePreviewTool,
-    tradingTools.getTokenizedEquityRiskTool,
-    tradingTools.buyTokenizedEquityPaperTool,
-    tradingTools.sellTokenizedEquityPaperTool,
-    tradingTools.getTokenizedEquityPaperStateTool,
     tradingTools.checkOpenEligibilityTool,
     getDecisionExecutionState()?.scannerEntryRecheck ? tradingTools.scannerPrecheckedOpenTool : tradingTools.openPositionTool,
     tradingTools.placeRestingLimitOrderTool,
@@ -1624,7 +1612,6 @@ export async function createTradingAgent(intervalMinutes: number = 5, marketData
   if(observe||scope?.scannerEntryRecheck||scope?.candidate){
     for(const tool of [tradingTools.placeRestingLimitOrderTool,tradingTools.cancelRestingLimitOrderTool,
         ...(observe?[tradingTools.openPositionTool,tradingTools.scannerPrecheckedOpenTool,tradingTools.syncPositionsTool,
-          tradingTools.buyTokenizedEquityPaperTool,tradingTools.sellTokenizedEquityPaperTool,
           tradingTools.createPriceAlertTaskTool,tradingTools.createIndicatorAlertTaskTool]:[])]){
       const i=tools.indexOf(tool);if(i>=0)tools.splice(i,1);
     }

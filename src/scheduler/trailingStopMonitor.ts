@@ -61,6 +61,7 @@ import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
  * - 记录策略：账户净值创新高才入库，避免数据库记录过多
  */
 
+import { calculatePnlPercent } from "../utils/indicators";
 import { createLogger } from "../utils/loggerUtils";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { createClient } from "../database/runtimeClient";
@@ -69,7 +70,8 @@ import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedS
 import { quantEnvironment } from "../quant/environment";
 import { computeVolatility, getCachedCandles, getCooldownMs, getMinHoldMs, inCooldown, markCooldown, getStopLossPriorityBuffer, computeTrendStrength, clearMonitoringCache, tryAcquireSymbolActionLock, releaseSymbolActionLock } from "../utils/monitoring";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
-import { resolvePositionMonitorOwnership } from "../quant/executionContext";
+import { isRiskCoordinatorRunning } from "./riskCoordinator";
+import { isPositionAutoManagePaused, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { getTradingStrategy, getStrategyParams } from "../agents/tradingAgent";
 import { getEffectiveProtectionParams } from "../services/riskConfigService";
@@ -97,12 +99,6 @@ const dbClient = createClient({
   url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
 });
 
-async function deleteSystemKV(key: string) {
-  try {
-    await dbClient.execute({ sql: "DELETE FROM system_config WHERE key = ?", args: [key] });
-  } catch {}
-}
-
 /**
  * 根据峰值盈利和当前盈利判断是否触发移动止盈
  * 使用策略的 trailingStop 配置
@@ -122,7 +118,6 @@ const pendingTrailingStop = new Map<string, number>();
 
 // 账户净值峰值记录（用于精确捕获账户净值峰值）
 let accountPeakBalance: number = 0;
-let lastAccountCheckTime: number = 0;
 let accountCheckCount: number = 0;
 
 let monitorInterval: NodeJS.Timeout | null = null;
@@ -164,28 +159,7 @@ function getTrailingStopConfig() {
       trigger: params.trailingStop.level3.trigger,
       stopAt: params.trailingStop.level3.stopAt,
     },
-    // 为了兼容旧代码，添加 stage4 和 stage5（实际不使用）
-    stage4: {
-      description: `未使用（仅3级规则）`,
-      trigger: 0,
-      stopAt: 0,
-    },
-    stage5: {
-      description: `未使用（仅3级规则）`,
-      trigger: 0,
-      stopAt: 0,
-    },
   };
-}
-
-/**
- * 计算持仓盈利百分比（考虑杠杆）
- */
-function calculatePnlPercent(entryPrice: number, currentPrice: number, side: string, leverage: number): number {
-  const priceChangePercent = entryPrice > 0 
-    ? ((currentPrice - entryPrice) / entryPrice * 100 * (side === 'long' ? 1 : -1))
-    : 0;
-  return priceChangePercent * leverage;
 }
 
 /**
@@ -286,7 +260,7 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
     
     // 1. ===== 账户净值峰值监控（所有策略共享）=====
     // 每 10 秒检查一次账户净值，如果创新高则记录到数据库
-    if (process.env.RISK_COORDINATOR_MODE !== "true") {
+    if (process.env.RISK_COORDINATOR_MODE !== "true" && !isRiskCoordinatorRunning()) {
       try {
         accountCheckCount++;
         
@@ -331,8 +305,6 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
             );
           }
         }
-        
-        lastAccountCheckTime = now;
       } catch (error: any) {
         logger.warn(`账户净值监控失败: ${error.message}`);
       }
@@ -364,12 +336,12 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
     const paramsBase = getStrategyParams(getTradingStrategy());
     const rangeAdaptiveConfig = autoCloseEnabled ? await readRangeAdaptiveExitConfig() : null;
     const pureRangeExitEnabled = autoCloseEnabled
-      ? (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "false")).trim().toLowerCase() === "true"
+      ? (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "true")).trim().toLowerCase() === "true"
       : false;
     
     // 4. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
-      if (!logicalPosition.localRow || isExternalObserveOnlyPosition(logicalPosition.localRow)) {
+      if (!logicalPosition.localRow || isExternalObserveOnlyPosition(logicalPosition.localRow) || isPositionAutoManagePaused(logicalPosition.localRow?.intent_note)) {
         continue;
       }
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
@@ -500,18 +472,19 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
       try {
         minProfitFloor = await getRuntimeNumber("MIN_PROFIT_FLOOR_PERCENT", 3);
       } catch {}
+      const cfgEff = paramsEffForPosition;
+      let trailingStopResult: ReturnType<typeof checkTrailingStop> | null = null;
       try {
-        const cfgEff = paramsEffForPosition;
         const v = await computeVolatility(exchangeClient, contract, cfgEff, "trailingStop");
         volatilityFactor = v.factor;
         atrPercent = v.atrPercent;
         try {
           const trendScoreForPreview = await getTrendScoreOnce();
-          const preview = checkTrailingStop(cfgEff, history.peakPnlPercent, pnlPercent, volatilityFactor, trendScoreForPreview, minProfitFloor);
+          trailingStopResult = checkTrailingStop(cfgEff, history.peakPnlPercent, pnlPercent, volatilityFactor, trendScoreForPreview, minProfitFloor);
           let extra = "";
           const entry = entryPrice;
-          if (preview.stopAt && preview.stopAt > 0) {
-            const delta = (preview.stopAt / Math.max(1, leverage)) / 100;
+          if (trailingStopResult.stopAt && trailingStopResult.stopAt > 0) {
+            const delta = (trailingStopResult.stopAt / Math.max(1, leverage)) / 100;
             const priceTarget = side === "long" ? entry * (1 + delta) : entry * (1 - delta);
             extra = `，开仓价: ${entry.toFixed(2)}，预计止盈价位: ${priceTarget.toFixed(2)}`;
           } else {
@@ -536,12 +509,13 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
         logger.warn(`${symbol} 计算移动止盈波动率因子失败: ${vfErr.message}`);
       }
 
-      // 使用 trailingStop 配置判断是否触发平仓（应用波动率因子）
-      const trendScoreForTrailing = await getTrendScoreOnce();
-      const cfgEff = paramsEffForPosition;
+      // 使用 trailingStop 配置判断是否触发平仓（复用已计算的 trailingStopResult）
       const peakHoldMs = await getRuntimeNumber('TRAILING_PEAK_HOLD_MS', 120000);
       const readyForTrailing = (history.peakHoldSince ?? now) + peakHoldMs <= now;
-      const trailingStopResult = checkTrailingStop(cfgEff, history.peakPnlPercent, pnlPercent, volatilityFactor, trendScoreForTrailing, minProfitFloor);
+      if (!trailingStopResult) {
+        const trendScoreForTrailing = await getTrendScoreOnce();
+        trailingStopResult = checkTrailingStop(cfgEff, history.peakPnlPercent, pnlPercent, volatilityFactor, trendScoreForTrailing, minProfitFloor);
+      }
       
       // 调试日志：每10次检查输出一次
       if (history.checkCount % 10 === 0) {
@@ -650,7 +624,7 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
               confirmationMode: "hysteresis_reset", state: { atrPercent, volatilityFactor, minHoldMs, cooldownMs,
                 confirmationCount: cur, requiredConfirmationCount: needChecks, peakPnlRoiPercent: history.peakPnlPercent,
                 pnlRoiPercent: pnlPercent, trailingStopAtRoiPercent: trailingStopResult.stopAt ?? null,
-                peakHoldMs, peakHoldSince: history.peakHoldSince ?? null, trendScore: trendScoreForTrailing,
+                peakHoldMs, peakHoldSince: history.peakHoldSince ?? null, trendScore,
                 minProfitFloorRoiPercent: minProfitFloor } })
           );
         } finally {
@@ -732,8 +706,6 @@ export function startTrailingStopMonitor() {
       logger.info(`    阶段1: ${config.stage1.description}`);
       logger.info(`    阶段2: ${config.stage2.description}`);
       logger.info(`    阶段3: ${config.stage3.description}`);
-      logger.info(`    阶段4: ${config.stage4.description}`);
-      logger.info(`    阶段5: ${config.stage5.description}`);
     }
   } else {
     logger.info(``);

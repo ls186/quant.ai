@@ -29,8 +29,6 @@ import { normalizeExchangeOpenOrders, type NormalizedOpenOrder, type OpenOrderIn
 import { loadQuantConfig, getQuantSignalStats, quantDb } from "../quant/storage";
 import { QuantConfigRevisionConflict, quantConfigRevision } from "../quant/configRevision";
 import { saveQuantConfig, saveQuantConfigWithRevision, quantStatus } from "../quant/runtime";
-import { quantAiFeedback } from "../quant/aiFeedback";
-import { createQuantAuditReader, readIsolatedQuantAudit } from "../quant/auditReader";
 import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
@@ -96,43 +94,6 @@ import { getTelegramHealth } from "../services/telegramHealth";
 import { getTelegramCommandServiceStatus } from "../services/telegramCommandService";
 import { getDerivativeCacheStats } from "../services/cacheTools";
 import { evaluateScannerDataQuality } from "../services/scannerDataQuality";
-import {
-	closeAllPaperPositions,
-	configurePaperTrading,
-	getPaperTradingState,
-	ensurePaperTradingStorage,
-	getTokenizedEquityPaperState,
-	getTokenizedEquityRisk,
-	resetPaperTrading,
-	restartPaperTradingTicker,
-	simulatePaperSignal,
-	buyTokenizedEquityPaper,
-	sellTokenizedEquityPaper,
-	updatePaperTradingPrices,
-} from "../services/paperTradingService";
-import {
-	normalizeTokenizedEquitySymbol,
-	XStocksClient,
-} from "../services/xstocksClient";
-import {
-	getTokenizedEquityAutoPolicy,
-	getTokenizedEquityHealth,
-	getTokenizedEquityReference,
-	getTokenizedEquitySyncStats,
-	getTokenizedEquityWatchlist,
-	restartTokenizedEquityDataSync,
-	syncTokenizedEquityData,
-} from "../services/tokenizedEquityDataSyncService";
-import {
-	getTokenizedEquityRebalancePolicy,
-	getTokenizedEquityRebalancePreview,
-} from "../services/tokenizedEquityRebalanceService";
-import { getTokenizedEquityAutoStates } from "../services/tokenizedEquityAutoStateService";
-import { getTokenizedEquityExitPreview } from "../services/tokenizedEquityExitSuggestionService";
-import {
-	applyTokenizedEquityPaperSuggestion,
-	getTokenizedEquityPerformance,
-} from "../services/tokenizedEquityClosedLoopService";
 import {
 	TOKENIZED_STOCK_LIVE_EXECUTION_PHRASE,
 	getTokenizedStockContractSettings,
@@ -283,11 +244,6 @@ import {
 	syncMacroCalendarNow,
 } from "../scheduler/newsInsightScheduler";
 import {
-	getScalpQuantOptimizationSchedulerStatus,
-	restartScalpQuantOptimizationScheduler,
-	runScalpQuantOptimizationReviewNow,
-} from "../scheduler/scalpQuantOptimizationScheduler";
-import {
 	getScannerLlmReviewSchedulerStatus,
 	runScannerLlmReviewNow,
 } from "../scheduler/scannerLlmReviewScheduler";
@@ -307,14 +263,6 @@ import {
 	type LlmClientConfig,
 } from "../agents/llmConfig";
 import { getMarketScanner } from "../scanner/marketScanner";
-import { getScalpQuantRuntimeStats } from "../scanner/scalpQuantLane";
-import { buildScalpQuantReviewSnapshot } from "../scanner/scalpQuantReview";
-import {
-	applyScalpQuantOptimizationProposal,
-	createScalpQuantOptimizationProposal,
-	listScalpQuantOptimizationProposals,
-	rejectScalpQuantOptimizationProposal,
-} from "../scanner/scalpQuantOptimization";
 import { buildScannerBridgeHealth } from "../scanner/bridgeHealth";
 import { scannerEventBus } from "../scanner/utils/eventBus";
 import {
@@ -388,7 +336,6 @@ import { getSerialTaskSchedulerStats } from "../utils/serialScheduler";
 import { getProcessHealthSnapshot } from "../utils/processHealth";
 import { createClient } from "../database/runtimeClient";
 import { getQuantShadowStatus } from "../quant/shadowStatus";
-import { buildUnifiedPaperState, getUnifiedPaperTrades, paperViewEngine } from "../services/paperTradingView";
 import { initDatabase } from "../database/init";
 import { normalizeCandles } from "../backtesting/backtestDataService";
 import {
@@ -470,9 +417,6 @@ const dbClient = createClient({
 	url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
 });
 const readDashboardSharpe = createDashboardSharpeReader(dbClient);
-const readDashboardQuantFeedback = createQuantAuditReader(() =>
-	process.env.QUANT_AUDIT_ISOLATED_READ_ENABLED === "true" ? readIsolatedQuantAudit() : quantAiFeedback(),
-);
 
 const DATA_QUALITY_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 let lastDataQualityOk = true;
@@ -1284,12 +1228,6 @@ export interface ApiRoutesOptions {
 	tokenizedStockContractClient?: Partial<IExchangeClient>;
 }
 
-function isLegacyTokenizedEquityApiEnabled(): boolean {
-	return String(process.env.LEGACY_TOKENIZED_EQUITY_API_ENABLED || "false")
-		.trim()
-		.toLowerCase() === "true";
-}
-
 function toFiniteNumber(value: unknown, fallback = 0): number {
 	const num = Number(value);
 	return Number.isFinite(num) ? num : fallback;
@@ -1487,12 +1425,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const stoppedServices: string[] = [];
     const tradingStatus = getTradingLoopRuntimeStatus();
     const newsStatus = getNewsInsightSchedulerStatus();
-    const optimizationStatus = getScalpQuantOptimizationSchedulerStatus();
     if (tradingStatus.tradingLoopScheduled) stoppedServices.push("LLM循环");
     if (tradingStatus.signalMonitorRunning) stoppedServices.push("信号监控");
     if (getMarketScanner().getStats().isRunning) stoppedServices.push("市场扫描器");
     if (newsStatus.scheduled || newsStatus.running) stoppedServices.push("新闻洞察");
-    if (optimizationStatus.scheduled || optimizationStatus.running) stoppedServices.push("短线量化优化");
     const tokenizedContract = getTokenizedStockContractLoopStatus();
     const tokenizedContext = getTokenizedStockContextSchedulerStatus();
     if (tokenizedContract.started || tokenizedContract.running) stoppedServices.push("美股合约决策");
@@ -2198,7 +2134,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				},
 				agentTradingGate: {
 					deploymentMode,
-					paperOrdersEnabled: true,
+					paperOrdersEnabled: false,
 					liveTradingEnabled: agentLiveTradingEnabled,
 					liveEndpointAvailable,
 					liveAllowed: agentLiveAllowed,
@@ -2244,448 +2180,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
 	});
-
-	app.get("/api/paper-trading/status", async (c) => {
-		try {
-			const page = Math.max(1, Number.parseInt(c.req.query("page") || "1", 10));
-			const pageSize = Math.max(1, Math.min(100, Number.parseInt(c.req.query("pageSize") || "10", 10)));
-			const strategy = c.req.query("strategy") || undefined;
-			const symbol = c.req.query("symbol") || undefined;
-			const includeTrades = c.req.query("includeTrades") !== "0";
-			const scanner = await getPaperTradingState({
-				// The unified page below owns trade rows; this read supplies account state only.
-				tradesLimit: 0,
-				strategy,
-				symbol,
-			});
-			const config = {
-				feeRate: await getRuntimeNumber("PAPER_TRADING_FEE_RATE", Number.parseFloat(process.env.PAPER_TRADING_FEE_RATE || "0.0005") || 0.0005),
-				tickIntervalMs: await getRuntimeNumber("PAPER_TRADING_TICK_INTERVAL_MS", Number.parseFloat(process.env.PAPER_TRADING_TICK_INTERVAL_MS || "30000") || 30000),
-			};
-			const quant = await getQuantShadowStatus(dbClient).catch((error: unknown) => ({
-				status: "error", reason: `多策略影子状态读取失败：${String(error)}`,
-			}));
-			const engine = paperViewEngine(c.req.query("engine"));
-			const view = await buildUnifiedPaperState(dbClient, scanner, engine).catch((error: unknown) => ({
-				...scanner, engine, balance:null, equity:null, availableBalance:null, initialBalance:null, valuationMissing:true,
-				viewError:`合并总览不完整：${String(error)}`, scannerInitialBalance:scanner.strategies[0]?.initialBalance,
-				positions:engine === "quant" ? [] : scanner.positions, strategies:engine === "quant" ? [] : scanner.strategies,
-				sourceBreakdownItems:engine === "quant" ? [] : scanner.sourceBreakdownItems,
-				performance:{netPnl:null,closeTrades:0,reconciliation:{available:false}},
-			}));
-			const tradePage = await getUnifiedPaperTrades(dbClient,{engine,page,pageSize,strategy,symbol,includeTrades});
-			const state = {...view,trades:includeTrades ? tradePage.trades : [],tradesTotal:tradePage.total};
-			return c.json({
-				success: true,
-				state,
-				quant,
-				config,
-				pagination: {
-					page: tradePage.page,
-					pageSize: tradePage.pageSize,
-					total: state.tradesTotal || 0,
-					totalPages: Math.max(1, Math.ceil((state.tradesTotal || 0) / tradePage.pageSize)),
-				},
-			});
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/paper-trading/trades", async (c) => {
-		try {
-			const page = Math.max(1, Number.parseInt(c.req.query("page") || "1", 10));
-			const pageSize = Math.max(1, Math.min(100, Number.parseInt(c.req.query("pageSize") || "20", 10)));
-			await ensurePaperTradingStorage();
-			const result = await getUnifiedPaperTrades(dbClient, {
-				engine: c.req.query("engine"),
-				page,
-				pageSize,
-				strategy: c.req.query("strategy") || undefined,
-				symbol: c.req.query("symbol") || undefined,
-			});
-			return c.json({
-				success: true,
-				...result,
-				totalPages: Math.max(1, Math.ceil((result.total || 0) / result.pageSize)),
-			});
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	if (isLegacyTokenizedEquityApiEnabled()) {
-	app.get("/api/tokenized-equities/instruments", async (c) => {
-		try {
-			const refresh = c.req.query("refresh") !== "0";
-			const client = await XStocksClient.create();
-			let instruments = [];
-			try {
-				instruments = refresh
-					? await client.listAssets({ pageSize: 100, pageLimit: 5 })
-					: await client.getCachedInstruments();
-			} catch (error) {
-				instruments = await client.getCachedInstruments();
-				if (instruments.length === 0) throw error;
-			}
-			return c.json({ success: true, instruments });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/quote", async (c) => {
-		try {
-			const symbol = normalizeTokenizedEquitySymbol(c.req.query("symbol") || "");
-			if (!symbol) return c.json({ success: false, message: "缺少 symbol" }, 400);
-			const client = await XStocksClient.create();
-			const [quote, proof] = await Promise.all([
-				client.getQuote(symbol),
-				client.getProofOfReserves(symbol).catch(() => undefined),
-			]);
-			return c.json({ success: true, quote, proof });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/trend", async (c) => {
-		try {
-			const symbol = normalizeTokenizedEquitySymbol(c.req.query("symbol") || "");
-			if (!symbol) return c.json({ success: false, message: "缺少 symbol" }, 400);
-			const requestedLimit = Number.parseInt(c.req.query("limit") || "360", 10);
-			const limit = Math.max(
-				20,
-				Math.min(1000, Number.isFinite(requestedLimit) ? requestedLimit : 360),
-			);
-			const requestedHours = Number.parseFloat(c.req.query("hours") || "168");
-			const hours = Math.max(
-				1,
-				Math.min(24 * 90, Number.isFinite(requestedHours) ? requestedHours : 168),
-			);
-			const cutoff = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
-			const client = await XStocksClient.create();
-			const instruments = await client.getCachedInstruments().catch(() => []);
-			const instrument = instruments.find((item) => item.symbol === symbol);
-			const underlyingSymbol = String(
-				instrument?.underlyingSymbol || symbol.replace(/x$/i, ""),
-			).toUpperCase();
-			const fallbackMultiplier = Number(instrument?.multiplier || 1) || 1;
-
-			const snapshotResult = await dbClient.execute({
-				sql: `SELECT quote, multiplier, reserves_status, reserves_ratio, proof_timestamp, created_at
-				      FROM tokenized_equity_market_snapshots
-				      WHERE symbol = ? AND quote IS NOT NULL AND quote > 0 AND created_at >= ?
-				      ORDER BY created_at ASC, id ASC
-				      LIMIT ?`,
-				args: [symbol, cutoff, limit],
-			});
-			const points = (snapshotResult.rows as UnknownRecord[])
-				.map((row) => {
-					const quote = Number(row.quote || 0);
-					const multiplier = Number(row.multiplier || fallbackMultiplier || 1) || 1;
-					const timestamp = String(row.created_at || "");
-					const time = Math.floor(Date.parse(timestamp) / 1000);
-					if (!Number.isFinite(time) || !(quote > 0)) return null;
-					return {
-						time,
-						timestamp,
-						quote,
-						multiplier,
-						price: quote * multiplier,
-						reservesStatus: row.reserves_status ? String(row.reserves_status) : undefined,
-						reservesRatio:
-							row.reserves_ratio === null || row.reserves_ratio === undefined
-								? undefined
-								: Number(row.reserves_ratio),
-						proofTimestamp: row.proof_timestamp ? String(row.proof_timestamp) : undefined,
-					};
-				})
-				.filter(Boolean);
-
-			let referencePoints: Array<{ time: number; timestamp: string; price: number }> = [];
-			try {
-				const referenceResult = await dbClient.execute({
-					sql: `SELECT price, created_at
-					      FROM tokenized_equity_reference_snapshots
-					      WHERE underlying_symbol = ? AND price > 0 AND created_at >= ?
-					      ORDER BY created_at ASC, id ASC
-					      LIMIT ?`,
-					args: [underlyingSymbol, cutoff, limit],
-				});
-				referencePoints = (referenceResult.rows as UnknownRecord[])
-					.map((row) => {
-						const price = Number(row.price || 0);
-						const timestamp = String(row.created_at || "");
-						const time = Math.floor(Date.parse(timestamp) / 1000);
-						if (!Number.isFinite(time) || !(price > 0)) return null;
-						return { time, timestamp, price };
-					})
-					.filter(Boolean) as Array<{ time: number; timestamp: string; price: number }>;
-			} catch {
-				referencePoints = [];
-			}
-
-			return c.json({
-				success: true,
-				symbol,
-				underlyingSymbol,
-				source: "cached_snapshots",
-				hours,
-				limit,
-				points,
-				referencePoints,
-			});
-		} catch (e: unknown) {
-			return c.json({ success: false, error: e instanceof Error ? e.message : String(e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/risk", async (c) => {
-		try {
-			const symbol = normalizeTokenizedEquitySymbol(c.req.query("symbol") || "");
-			if (!symbol) return c.json({ success: false, message: "缺少 symbol" }, 400);
-			const amountUsdt = Number(c.req.query("amountUsdt") || 0);
-			const referencePrice = Number(c.req.query("referencePrice") || 0);
-			const risk = await getTokenizedEquityRisk({
-				symbol,
-				amountUsdt: Number.isFinite(amountUsdt) ? amountUsdt : 0,
-				referencePrice: Number.isFinite(referencePrice) ? referencePrice : undefined,
-			});
-			return c.json({ success: true, risk });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/reference", async (c) => {
-		try {
-			const symbol = c.req.query("symbol") || c.req.query("underlying") || "";
-			if (!symbol) return c.json({ success: false, message: "缺少 symbol" }, 400);
-			const reference = await getTokenizedEquityReference(symbol);
-			return c.json({ success: true, reference });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/health", async (c) => {
-		try {
-			const symbol = c.req.query("symbol") || undefined;
-			if (c.req.query("refresh") === "1") {
-				await syncTokenizedEquityData({
-					symbols: symbol ? [symbol] : undefined,
-					force: true,
-				}).catch(() => []);
-			}
-			const health = await getTokenizedEquityHealth(symbol);
-			return c.json({
-				success: true,
-				health,
-				sync: getTokenizedEquitySyncStats(),
-			});
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/auto-policy", async (c) => {
-		try {
-			const policy = await getTokenizedEquityAutoPolicy();
-			return c.json({ success: true, policy });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/auto-state", async (c) => {
-		try {
-			const rawSymbols = String(c.req.query("symbols") || "")
-				.split(/[,\s]+/)
-				.filter(Boolean);
-			const states = await getTokenizedEquityAutoStates(
-				rawSymbols.length > 0 ? rawSymbols : undefined,
-			);
-			return c.json({ success: true, states });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/rebalance-policy", async (c) => {
-		try {
-			const policy = await getTokenizedEquityRebalancePolicy();
-			return c.json({ success: true, policy });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/rebalance-preview", async (c) => {
-		try {
-			const plan = await getTokenizedEquityRebalancePreview({
-				refresh: c.req.query("refresh") === "1",
-			});
-			return c.json({ success: true, plan });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/exit-preview", async (c) => {
-		try {
-			const plan = await getTokenizedEquityExitPreview({
-				refresh: c.req.query("refresh") === "1",
-			});
-			return c.json({ success: true, plan });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/performance", async (c) => {
-		try {
-			const performance = await getTokenizedEquityPerformance();
-			return c.json({ success: true, performance });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/watchlist", async (c) => {
-		try {
-			const watchlist = await getTokenizedEquityWatchlist();
-			return c.json({ success: true, watchlist });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.get("/api/tokenized-equities/paper/status", async (c) => {
-		try {
-			const page = Math.max(1, Number.parseInt(c.req.query("page") || "1", 10));
-			const pageSize = Math.max(
-				1,
-				Math.min(100, Number.parseInt(c.req.query("pageSize") || "20", 10)),
-			);
-			const state = await getTokenizedEquityPaperState({
-				tradesLimit: pageSize,
-				tradesOffset: (page - 1) * pageSize,
-				strategy: c.req.query("strategy") || undefined,
-				symbol: c.req.query("symbol") || undefined,
-			});
-			const autoPolicy = await getTokenizedEquityAutoPolicy();
-			return c.json({
-				success: true,
-				state,
-				config: {
-					enabled: await getRuntimeString("TOKENIZED_EQUITY_ENABLED", process.env.TOKENIZED_EQUITY_ENABLED || "false"),
-					provider: await getRuntimeString("TOKENIZED_EQUITY_PROVIDER", process.env.TOKENIZED_EQUITY_PROVIDER || "xstocks"),
-					mode: await getRuntimeString("TOKENIZED_EQUITY_MODE", process.env.TOKENIZED_EQUITY_MODE || "paper"),
-					liveEnabled: await getRuntimeString("TOKENIZED_EQUITY_LIVE_ENABLED", process.env.TOKENIZED_EQUITY_LIVE_ENABLED || "false"),
-					maxSymbolExposurePct: await getRuntimeNumber("TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT", 0.1),
-					maxTotalExposurePct: await getRuntimeNumber("TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT", 0.4),
-					watchlist: autoPolicy.watchlist,
-					autoPaperEnabled: autoPolicy.enabled,
-					autoMinGrade: autoPolicy.minGrade,
-					autoPositionPct: autoPolicy.positionPct,
-					autoMaxOrderUsdt: autoPolicy.maxOrderUsdt,
-					autoCooldownMinutes: autoPolicy.cooldownMinutes,
-					referenceProvider: autoPolicy.referenceProvider,
-					referenceMaxAgeMinutes: autoPolicy.referenceMaxAgeMinutes,
-				},
-			});
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/tokenized-equities/paper/buy", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json().catch(() => ({}));
-			const state = await buyTokenizedEquityPaper({
-				symbol: String(body?.symbol || ""),
-				amountUsdt: Number(body?.amountUsdt || 0),
-				strategy: body?.strategy ? String(body.strategy) : undefined,
-				referencePrice: Number.isFinite(Number(body?.referencePrice))
-					? Number(body.referencePrice)
-					: undefined,
-				reason: body?.reason ? String(body.reason) : "Dashboard 影子买入",
-				idempotencyKey: body?.idempotencyKey ? String(body.idempotencyKey) : undefined,
-				source: "dashboard_tokenized_equity",
-				metadata: { source: "dashboard" },
-			});
-			return c.json({ success: true, state });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/tokenized-equities/paper/sell", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json().catch(() => ({}));
-			const state = await sellTokenizedEquityPaper({
-				symbol: String(body?.symbol || ""),
-				strategy: body?.strategy ? String(body.strategy) : undefined,
-				quantity: Number.isFinite(Number(body?.quantity))
-					? Number(body.quantity)
-					: undefined,
-				amountUsdt: Number.isFinite(Number(body?.amountUsdt))
-					? Number(body.amountUsdt)
-					: undefined,
-				percent: Number.isFinite(Number(body?.percent))
-					? Number(body.percent)
-					: undefined,
-				reason: body?.reason ? String(body.reason) : "Dashboard 影子卖出",
-				source: "dashboard_tokenized_equity",
-				metadata: { source: "dashboard" },
-			});
-			return c.json({ success: true, state });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/tokenized-equities/paper/apply-suggestion", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json().catch(() => ({}));
-			const result = await applyTokenizedEquityPaperSuggestion({
-				source: String(body?.source || "") as "rebalance" | "exit",
-				symbol: String(body?.symbol || ""),
-				action: String(body?.action || "") as "buy" | "sell",
-				amountUsdt: Number.isFinite(Number(body?.amountUsdt))
-					? Number(body.amountUsdt)
-					: undefined,
-				quantity: Number.isFinite(Number(body?.quantity))
-					? Number(body.quantity)
-					: undefined,
-				percent: Number.isFinite(Number(body?.percent))
-					? Number(body.percent)
-					: undefined,
-				strategy: body?.strategy ? String(body.strategy) : undefined,
-				confirmText: body?.confirmText ? String(body.confirmText) : undefined,
-			});
-			return c.json({ success: true, ...result });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-	}
 
 	app.get("/api/tokenized-stock-contracts/catalog", async (c) => {
 		try {
@@ -3612,81 +3106,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
-	app.post("/api/paper-trading/config", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json();
-			const runtimeUpdates: Record<string, string> = {};
-			const feeRate = Number(body?.feeRate);
-			if (Number.isFinite(feeRate) && feeRate >= 0) runtimeUpdates.PAPER_TRADING_FEE_RATE = String(feeRate);
-			const tickIntervalMs = Number(body?.tickIntervalMs);
-			if (Number.isFinite(tickIntervalMs) && tickIntervalMs >= 5000) runtimeUpdates.PAPER_TRADING_TICK_INTERVAL_MS = String(tickIntervalMs);
-			const nowIso = new Date().toISOString();
-			for (const [key, value] of Object.entries(runtimeUpdates)) {
-				await dbClient.execute({
-					sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
-					args: [`runtime:${key}`, value, nowIso],
-				});
-				process.env[key] = value;
-			}
-			if (Object.keys(runtimeUpdates).length > 0) setRuntimeConfigOverrides(runtimeUpdates);
-			const state = await configurePaperTrading({ enabled: body?.enabled });
-			if (runtimeUpdates.PAPER_TRADING_TICK_INTERVAL_MS) restartPaperTradingTicker();
-			return c.json({ success: true, state });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/paper-trading/tick", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json();
-			const prices = body?.prices && typeof body.prices === "object" ? body.prices : {};
-			await updatePaperTradingPrices(prices, "frontend_tick");
-			return c.json({ success: true, state: await getPaperTradingState() });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/paper-trading/close-all", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const state = await closeAllPaperPositions("manual_paper_close_all");
-			return c.json({ success: true, state });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
-	app.post("/api/paper-trading/reset", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok) return c.json({ success: false, message: auth.message }, 403);
-			const body = await c.req.json().catch(() => ({}));
-			const state = await resetPaperTrading(Number(body?.balance || 1000));
-			return c.json({ success: true, state });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
-		}
-	});
-
 	app.post("/api/telegram/chat-id-guide", async (c) => {
 		try {
 			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
@@ -3999,37 +3418,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		"SMALL_SYMBOL_DIRECT_OPEN_MAX_LEVERAGE",
 		"MEDIUM_SYMBOL_DIRECT_OPEN_MAX_POSITION_PERCENT",
 		"MEDIUM_SYMBOL_DIRECT_OPEN_MAX_LEVERAGE",
-		"TOKENIZED_EQUITY_ENABLED",
-		"TOKENIZED_EQUITY_PROVIDER",
-		"TOKENIZED_EQUITY_MODE",
-		"TOKENIZED_EQUITY_LIVE_ENABLED",
-		"TOKENIZED_EQUITY_DERIVATIVES_ENABLED",
-		"TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT",
-		"TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT",
-		"TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS",
-		"TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT",
-		"TOKENIZED_EQUITY_WATCHLIST",
-		"TOKENIZED_EQUITY_SYNC_ENABLED",
-		"TOKENIZED_EQUITY_SYNC_INTERVAL_MS",
-		"TOKENIZED_EQUITY_REFERENCE_PROVIDER",
-		"TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES",
-		"TOKENIZED_EQUITY_AUTO_PAPER_ENABLED",
-		"TOKENIZED_EQUITY_AUTO_MIN_GRADE",
-		"TOKENIZED_EQUITY_AUTO_POSITION_PCT",
-		"TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT",
-		"TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES",
-		"TOKENIZED_EQUITY_REBALANCE_ENABLED",
-		"TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON",
-		"TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT",
-		"TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT",
-		"TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT",
-		"TOKENIZED_EQUITY_REBALANCE_MODE",
-		"TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED",
-		"TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT",
-		"TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT",
-		"TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS",
-		"TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT",
-		"XSTOCKS_API_BASE_URL",
 	]);
 
 	app.get("/api/runtime-config", async (c) => {
@@ -4074,24 +3462,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				});
 			}
 			setRuntimeConfigOverrides(Object.fromEntries(entries));
-			if (
-				entries.some(
-					([key]) =>
-						key.startsWith("TOKENIZED_EQUITY") || key === "XSTOCKS_API_BASE_URL",
-				)
-			) {
-				restartTokenizedEquityDataSync();
-			}
-			const scalpOptimizationUpdates: Record<string, string> = {};
-			for (const [k, v] of entries) {
-				if (!SCALP_OPTIMIZATION_RUNTIME_KEYS.includes(k as any)) continue;
-				scalpOptimizationUpdates[k] = String(v);
-				process.env[k] = String(v);
-			}
-			if (Object.keys(scalpOptimizationUpdates).length > 0) {
-				setRuntimeConfigOverrides(scalpOptimizationUpdates);
-				await restartScalpQuantOptimizationScheduler();
-			}
 			return c.json({ success: true });
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
@@ -4485,21 +3855,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		};
 	}
 
-	function estimateAgentPaperOrderNotional(state: Awaited<ReturnType<typeof getPaperTradingState>>, symbol: string, grade: string): number {
-		if (!state.enabled) return 0;
-		const gradeWeight: Record<string, number> = { S: 3, A: 2, B: 1 };
-		const signalWeight = gradeWeight[String(grade || "A").toUpperCase()] || 0;
-		let notional = 0;
-		for (const strategy of state.strategies || []) {
-			if (signalWeight < (gradeWeight[String(strategy.minGrade || "A")] || 0)) continue;
-			if ((state.positions || []).some((pos) => pos.symbol === symbol && (pos.strategy || "balanced") === strategy.name)) continue;
-			const leverage = Math.max(1, Number(strategy.leverage || 1));
-			const amountUsdt = Math.max(10, Number(strategy.balance || 0) * Number(strategy.positionSizePct || 0));
-			notional += amountUsdt * leverage;
-		}
-		return Math.max(0, notional);
-	}
-
 	async function getAgentDailyNotionalUsage(token: AgentTokenContext): Promise<number> {
 		await ensureAgentAuditTable();
 		const date = new Date().toISOString().slice(0, 10);
@@ -4737,41 +4092,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			],
 		});
 		return Number((result as any).rowsAffected || 0) > 0;
-	}
-
-	async function runBacktestAgentJob(jobId: string, requestPayload: any) {
-		const started = await markAgentJobRunning(jobId);
-		if (!started) return;
-		try {
-			if (!requestPayload?._experimentId) throw new Error('任务缺少实验快照，请创建新实验');
-			const result = await runBacktestNow(
-				{ ...(requestPayload?.config || {}), autoApply: false },
-				{
-					experimentId: requestPayload?._experimentId,
-					attemptId: jobId,
-					onProgress: (progress) => updateAgentJob(jobId, { progress }),
-				},
-			);
-			await updateAgentJob(jobId, {
-				status: "succeeded",
-				result,
-				finishedAt: new Date().toISOString(),
-				progress: {
-					phase: "succeeded",
-					percent: 100,
-					message: "智能回测已完成",
-					selected: result.selected?.proposal?.name,
-					applied: result.applied,
-				},
-			});
-		} catch (error: any) {
-			await updateAgentJob(jobId, {
-				status: "failed",
-				error: String(error?.message || error),
-				finishedAt: new Date().toISOString(),
-				progress: { phase: "failed", percent: 100, message: String(error?.message || error) },
-			});
-		}
 	}
 
 	async function runBacktestAgentJobV2(jobId: string, requestPayload: any) {
@@ -5855,25 +5175,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				await writeAgentAudit({ route: c.req.path, scope: "T", status: 403, message: `instrument_denied:${symbol}`, token, method: c.req.method, idempotencyKey, durationMs: Date.now() - startedAt, requestSummary: { symbol, side } });
 				return c.json({ success: false, message: `Agent token 未授权交易 ${symbol}` }, 403);
 			}
-			const grade = String(body?.grade || "A").toUpperCase();
-			const beforeState = await getPaperTradingState();
-			const estimatedNotional = estimateAgentPaperOrderNotional(beforeState, symbol, grade);
-			if (token.maxOrderNotionalUsdt > 0 && estimatedNotional > token.maxOrderNotionalUsdt) {
-				await writeAgentAudit({ route: c.req.path, scope: "T", status: 403, message: "max_order_notional_exceeded", token, method: c.req.method, idempotencyKey, durationMs: Date.now() - startedAt, requestSummary: { symbol, side, estimatedNotional, limit: token.maxOrderNotionalUsdt } });
-				return c.json({ success: false, message: `超过单笔额度：预计 ${estimatedNotional.toFixed(2)}U / 限额 ${token.maxOrderNotionalUsdt.toFixed(2)}U` }, 403);
-			}
-			const usedToday = await getAgentDailyNotionalUsage(token);
-			if (token.dailyNotionalUsdt > 0 && usedToday + estimatedNotional > token.dailyNotionalUsdt) {
-				await writeAgentAudit({ route: c.req.path, scope: "T", status: 403, message: "daily_notional_exceeded", token, method: c.req.method, idempotencyKey, durationMs: Date.now() - startedAt, requestSummary: { symbol, side, estimatedNotional, usedToday, limit: token.dailyNotionalUsdt } });
-				return c.json({ success: false, message: `超过日额度：已用 ${usedToday.toFixed(2)}U + 预计 ${estimatedNotional.toFixed(2)}U / 限额 ${token.dailyNotionalUsdt.toFixed(2)}U` }, 403);
-			}
-			await simulatePaperSignal({ symbol, side, price, source: "agent_api", route: "agent_api", grade: String(body?.grade || "A") });
-			const state = await getPaperTradingState();
-			await recordAgentOrderUsage(token, symbol, estimatedNotional).catch(() => {});
-			const responseBody = { success: true, paper: true, state };
-			await saveAgentIdempotency({ c, token, scope: "T", key: idem.key, requestHash: idem.requestHash, responseBody, status: 200 });
-			await writeAgentAudit({ route: c.req.path, scope: "T", status: 200, message: `${symbol}:${side}`, token, method: c.req.method, idempotencyKey, durationMs: Date.now() - startedAt, requestSummary: { symbol, side, price, grade, estimatedNotional }, responseSummary: { paper: true } });
-			return c.json(responseBody);
+			return c.json({ success: false, message: "旧版独立纸面模拟盘已退役下线" }, 410);
 		} catch (error: any) {
 			const responseBody = { success: false, message: error.message };
 			await saveAgentIdempotency({ c, token, scope: "T", key: idem.key, requestHash: idem.requestHash, responseBody, status: 500 });
@@ -5930,11 +5232,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			return c.json(idem.replay.body as any, idem.replay.status as any);
 		}
 		try {
-			const state = await closeAllPaperPositions("agent_paper_kill_switch");
-			const responseBody = { success: true, paper: true, state };
-			await saveAgentIdempotency({ c, token, scope: "T", key: idem.key, requestHash: idem.requestHash, responseBody, status: 200 });
-			await writeAgentAudit({ route: c.req.path, scope: "T", status: 200, message: `closed=${state.trades?.[0]?.timestamp || "none"}`, token, method: c.req.method, idempotencyKey, durationMs: Date.now() - startedAt, responseSummary: { paper: true } });
-			return c.json(responseBody);
+			return c.json({ success: false, message: "旧版独立纸面模拟盘已退役下线" }, 410);
 		} catch (error: any) {
 			const responseBody = { success: false, message: error.message };
 			await saveAgentIdempotency({ c, token, scope: "T", key: idem.key, requestHash: idem.requestHash, responseBody, status: 500 });
@@ -8002,9 +7300,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const strategyDb = await getRuntimeString(
 				"TRADING_STRATEGY",
-				process.env.TRADING_STRATEGY || "balanced",
+				process.env.TRADING_STRATEGY || "ai-autonomous",
 			);
-			const strategy = (strategyDb || "balanced") as TradingStrategy;
+			const strategy = (strategyDb || "ai-autonomous") as TradingStrategy;
 			const params = getStrategyParams(strategy);
 			const intervalStr = await getRuntimeString(
 				"TRADING_INTERVAL_MINUTES",
@@ -8985,7 +8283,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TRADING_STRATEGY: pick(
 					"runtime:TRADING_STRATEGY",
 					"TRADING_STRATEGY",
-					"balanced",
+					"ai-autonomous",
 				),
 				AI_MODEL_NAME: pick(
 					"runtime:AI_MODEL_NAME",
@@ -10056,11 +9354,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					"STOPLOSS_CONFIRMATION_CHECKS",
 					2,
 				),
-				PRICE_STOP_CONFIRMATION_CHECKS: pick(
-					"runtime:PRICE_STOP_CONFIRMATION_CHECKS",
-					"PRICE_STOP_CONFIRMATION_CHECKS",
-					1,
-				),
 				STOPLOSS_STATUS_LOG_EVERY: pick(
 					"runtime:STOPLOSS_STATUS_LOG_EVERY",
 					"STOPLOSS_STATUS_LOG_EVERY",
@@ -10158,161 +9451,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					"true",
 				),
 				// 中文注释：回测模拟范围只影响智能回测，不直接触发实盘交易动作
-				TOKENIZED_EQUITY_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_ENABLED",
-					"TOKENIZED_EQUITY_ENABLED",
-					"false",
-				),
-				TOKENIZED_EQUITY_PROVIDER: pick(
-					"runtime:TOKENIZED_EQUITY_PROVIDER",
-					"TOKENIZED_EQUITY_PROVIDER",
-					"xstocks",
-				),
-				TOKENIZED_EQUITY_MODE: pick(
-					"runtime:TOKENIZED_EQUITY_MODE",
-					"TOKENIZED_EQUITY_MODE",
-					"paper",
-				),
-				TOKENIZED_EQUITY_LIVE_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_LIVE_ENABLED",
-					"TOKENIZED_EQUITY_LIVE_ENABLED",
-					"false",
-				),
-				TOKENIZED_EQUITY_DERIVATIVES_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_DERIVATIVES_ENABLED",
-					"TOKENIZED_EQUITY_DERIVATIVES_ENABLED",
-					"false",
-				),
-				TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT",
-					"TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT",
-					0.1,
-				),
-				TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT",
-					"TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT",
-					0.4,
-				),
-				TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS: pick(
-					"runtime:TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS",
-					"TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS",
-					72,
-				),
-				TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT",
-					"TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT",
-					0.05,
-				),
-				TOKENIZED_EQUITY_WATCHLIST: pick(
-					"runtime:TOKENIZED_EQUITY_WATCHLIST",
-					"TOKENIZED_EQUITY_WATCHLIST",
-					"AAPLx,NVDAx,SPYx",
-				),
-				TOKENIZED_EQUITY_SYNC_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_SYNC_ENABLED",
-					"TOKENIZED_EQUITY_SYNC_ENABLED",
-					"true",
-				),
-				TOKENIZED_EQUITY_SYNC_INTERVAL_MS: pick(
-					"runtime:TOKENIZED_EQUITY_SYNC_INTERVAL_MS",
-					"TOKENIZED_EQUITY_SYNC_INTERVAL_MS",
-					60000,
-				),
-				TOKENIZED_EQUITY_REFERENCE_PROVIDER: pick(
-					"runtime:TOKENIZED_EQUITY_REFERENCE_PROVIDER",
-					"TOKENIZED_EQUITY_REFERENCE_PROVIDER",
-					"stooq",
-				),
-				TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES: pick(
-					"runtime:TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES",
-					"TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES",
-					30,
-				),
-				TOKENIZED_EQUITY_AUTO_PAPER_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_AUTO_PAPER_ENABLED",
-					"TOKENIZED_EQUITY_AUTO_PAPER_ENABLED",
-					"false",
-				),
-				TOKENIZED_EQUITY_AUTO_MIN_GRADE: pick(
-					"runtime:TOKENIZED_EQUITY_AUTO_MIN_GRADE",
-					"TOKENIZED_EQUITY_AUTO_MIN_GRADE",
-					"S",
-				),
-				TOKENIZED_EQUITY_AUTO_POSITION_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_AUTO_POSITION_PCT",
-					"TOKENIZED_EQUITY_AUTO_POSITION_PCT",
-					0.03,
-				),
-				TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT: pick(
-					"runtime:TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT",
-					"TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT",
-					100,
-				),
-				TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES: pick(
-					"runtime:TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES",
-					"TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES",
-					240,
-				),
-				TOKENIZED_EQUITY_REBALANCE_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_REBALANCE_ENABLED",
-					"TOKENIZED_EQUITY_REBALANCE_ENABLED",
-					"false",
-				),
-				TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON: pick(
-					"runtime:TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON",
-					"TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON",
-					'[{"symbol":"AAPLx","targetPct":0.10},{"symbol":"NVDAx","targetPct":0.10},{"symbol":"SPYx","targetPct":0.20}]',
-				),
-				TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT",
-					"TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT",
-					0.02,
-				),
-				TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT: pick(
-					"runtime:TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT",
-					"TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT",
-					10,
-				),
-				TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT: pick(
-					"runtime:TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT",
-					"TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT",
-					100,
-				),
-				TOKENIZED_EQUITY_REBALANCE_MODE: pick(
-					"runtime:TOKENIZED_EQUITY_REBALANCE_MODE",
-					"TOKENIZED_EQUITY_REBALANCE_MODE",
-					"suggest_only",
-				),
-				TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED: pick(
-					"runtime:TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED",
-					"TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED",
-					"true",
-				),
-				TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT",
-					"TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT",
-					0.15,
-				),
-				TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT",
-					"TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT",
-					0.08,
-				),
-				TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS: pick(
-					"runtime:TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS",
-					"TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS",
-					720,
-				),
-				TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT: pick(
-					"runtime:TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT",
-					"TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT",
-					0.08,
-				),
-				XSTOCKS_API_BASE_URL: pick(
-					"runtime:XSTOCKS_API_BASE_URL",
-					"XSTOCKS_API_BASE_URL",
-					"https://api.xstocks.fi/api/v2",
-				),
 				BACKTEST_SIMULATE_PARTIAL_PROFIT: pick(
 					"runtime:BACKTEST_SIMULATE_PARTIAL_PROFIT",
 					"BACKTEST_SIMULATE_PARTIAL_PROFIT",
@@ -10387,37 +9525,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				"OKX_API_PASSPHRASE",
 				"BINANCE_API_KEY",
 				"BINANCE_API_SECRET",
-				"TOKENIZED_EQUITY_ENABLED",
-				"TOKENIZED_EQUITY_PROVIDER",
-				"TOKENIZED_EQUITY_MODE",
-				"TOKENIZED_EQUITY_LIVE_ENABLED",
-				"TOKENIZED_EQUITY_DERIVATIVES_ENABLED",
-				"TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT",
-				"TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT",
-				"TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS",
-				"TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT",
-				"TOKENIZED_EQUITY_WATCHLIST",
-				"TOKENIZED_EQUITY_SYNC_ENABLED",
-				"TOKENIZED_EQUITY_SYNC_INTERVAL_MS",
-				"TOKENIZED_EQUITY_REFERENCE_PROVIDER",
-				"TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES",
-				"TOKENIZED_EQUITY_AUTO_PAPER_ENABLED",
-				"TOKENIZED_EQUITY_AUTO_MIN_GRADE",
-				"TOKENIZED_EQUITY_AUTO_POSITION_PCT",
-				"TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT",
-				"TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES",
-				"TOKENIZED_EQUITY_REBALANCE_ENABLED",
-				"TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON",
-				"TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT",
-				"TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT",
-				"TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT",
-				"TOKENIZED_EQUITY_REBALANCE_MODE",
-				"TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED",
-				"TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT",
-				"TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT",
-				"TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS",
-				"TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT",
-				"XSTOCKS_API_BASE_URL",
 				"NOTIFICATION_ENABLED",
 				"NOTIFICATION_MIN_LEVEL",
 				"NOTIFICATION_WEBHOOK_URL",
@@ -10604,7 +9711,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				"AI_RISK_TOOL_MIN_PARTIAL_CLOSE_PERCENT",
 				"TRAILING_CONFIRMATION_CHECKS",
 				"STOPLOSS_CONFIRMATION_CHECKS",
-				"PRICE_STOP_CONFIRMATION_CHECKS",
 				"STOPLOSS_STATUS_LOG_EVERY",
 				"PARTIAL_PROFIT_CONFIRMATION_CHECKS",
 				"TRAILING_PEAK_HOLD_MS",
@@ -10730,16 +9836,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				setRuntimeConfigOverrides(newsInsightUpdates);
 				invalidateMacroCalendarCache();
 				await restartNewsInsightScheduler();
-			}
-			const scalpOptimizationUpdates: Record<string, string> = {};
-			for (const [k, v] of entries) {
-				if (!SCALP_OPTIMIZATION_RUNTIME_KEYS.includes(k as any)) continue;
-				scalpOptimizationUpdates[k] = String(v);
-				process.env[k] = String(v);
-			}
-			if (Object.keys(scalpOptimizationUpdates).length > 0) {
-				setRuntimeConfigOverrides(scalpOptimizationUpdates);
-				await restartScalpQuantOptimizationScheduler();
 			}
 			const loopsEntry = entries.find(([k]) => k === "TRADING_LOOPS_ENABLED");
 			if (loopsEntry) {
@@ -11077,7 +10173,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				"AI_RISK_TOOL_MAX_STOP_LOSS_WIDEN_PERCENT",
 				"AI_RISK_TOOL_MAX_TRAILING_STOP_LOOSEN_PERCENT",
 				"AI_RISK_TOOL_MIN_PARTIAL_CLOSE_PERCENT",
-				"PRICE_STOP_CONFIRMATION_CHECKS",
 				// 中文注释：回测模拟开关进入运行时覆盖，供智能回测读取最新配置
 				"BACKTEST_SIMULATE_PARTIAL_PROFIT",
 				"BACKTEST_SIMULATE_TRAILING_STOP",
@@ -11094,45 +10189,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			}
 			if (Object.keys(gateRuntimeOverrides).length > 0) {
 				setRuntimeConfigOverrides(gateRuntimeOverrides);
-			}
-			const tokenizedEquityRuntimeKeys = [
-				"TOKENIZED_EQUITY_ENABLED",
-				"TOKENIZED_EQUITY_PROVIDER",
-				"TOKENIZED_EQUITY_MODE",
-				"TOKENIZED_EQUITY_LIVE_ENABLED",
-				"TOKENIZED_EQUITY_DERIVATIVES_ENABLED",
-				"TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT",
-				"TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT",
-				"TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS",
-				"TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT",
-				"TOKENIZED_EQUITY_WATCHLIST",
-				"TOKENIZED_EQUITY_SYNC_ENABLED",
-				"TOKENIZED_EQUITY_SYNC_INTERVAL_MS",
-				"TOKENIZED_EQUITY_REFERENCE_PROVIDER",
-				"TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES",
-				"TOKENIZED_EQUITY_AUTO_PAPER_ENABLED",
-				"TOKENIZED_EQUITY_AUTO_MIN_GRADE",
-				"TOKENIZED_EQUITY_AUTO_POSITION_PCT",
-				"TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT",
-				"TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES",
-				"TOKENIZED_EQUITY_REBALANCE_ENABLED",
-				"TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON",
-				"TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT",
-				"TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT",
-				"TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT",
-				"TOKENIZED_EQUITY_REBALANCE_MODE",
-				"TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED",
-				"TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT",
-				"TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT",
-				"TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS",
-				"TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT",
-				"XSTOCKS_API_BASE_URL",
-			];
-			for (const k of tokenizedEquityRuntimeKeys) {
-				if (cfg[k] !== undefined) process.env[k] = String(cfg[k]);
-			}
-			if (tokenizedEquityRuntimeKeys.some((k) => cfg[k] !== undefined)) {
-				restartTokenizedEquityDataSync();
 			}
 			const secretRuntimeKeys = new Set([
 				"OPENAI_API_KEY",
@@ -11155,7 +10211,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				...notificationKeys,
 				...riskRuntimeKeys,
 				...gateKeys,
-				...tokenizedEquityRuntimeKeys,
                 ...SWING_STOP_CONFIG_KEYS,
 			]) {
 				if (cfg[k] === undefined) continue;
@@ -11183,7 +10238,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const newsInsightConfigChanged = NEWS_INSIGHT_RUNTIME_KEYS.some((k) => cfg[k] !== undefined) ||
 				(typeof cfg.FRED_API_KEY === "string" && cfg.FRED_API_KEY.trim() !== "");
 			if (newsInsightConfigChanged) invalidateMacroCalendarCache();
-			const scalpOptimizationConfigChanged = SCALP_OPTIMIZATION_RUNTIME_KEYS.some((k) => cfg[k] !== undefined);
 			if (cfg.TRADING_LOOPS_ENABLED !== undefined) {
 				const enabled = isTradingLoopsEnabledValue(cfg.TRADING_LOOPS_ENABLED);
 				if (enabled) {
@@ -11193,7 +10247,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				}
 			} else {
 				if (newsInsightConfigChanged) await restartNewsInsightScheduler();
-				if (scalpOptimizationConfigChanged) await restartScalpQuantOptimizationScheduler();
 			}
 			// 可选：即使未传入配置，也从数据库刷新一遍，确保与 DB 一致
 			try {
@@ -11233,7 +10286,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		const currentAccount = {
 			stopLossUsdt: numOr("account_stop_loss_usdt", process.env.ACCOUNT_STOP_LOSS_USDT, 50),
 			maxLossUsdt: numOr("account_max_loss_usdt", process.env.ACCOUNT_MAX_LOSS_USDT, 0),
-			takeProfitUsdt: numOr("account_take_profit_usdt", process.env.ACCOUNT_TAKE_PROFIT_USDT, 20000),
+			takeProfitUsdt: numOr("account_take_profit_usdt", process.env.ACCOUNT_TAKE_PROFIT_USDT, 10000),
 		};
 
 		let liveEquityUsdt = 0;
@@ -12134,12 +11187,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				(stats as any).directOpenRanking = await getScannerDirectOpenRankingSnapshot();
 			} catch {}
 			try {
-				(stats as any).scalpQuant = getScalpQuantRuntimeStats();
-			} catch {}
-			try {
-				(stats as any).scalpQuantOptimizationScheduler = getScalpQuantOptimizationSchedulerStatus();
-			} catch {}
-			try {
 				const signalBridge = getScannerSignalBridgeStatus();
 				(stats as any).signalBridge = signalBridge;
 				(stats as any).executionPipeline = buildScannerBridgeHealth({
@@ -12180,109 +11227,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			);
 		}
 	});
-
-	app.get("/api/scanner/scalp-quant/review", async (c) => {
-		try {
-			const limit = Number.parseInt(c.req.query("limit") || "120", 10);
-			const sinceMinutes = Number.parseInt(c.req.query("sinceMinutes") || "240", 10);
-			const review = await buildScalpQuantReviewSnapshot({ limit, sinceMinutes });
-			return c.json({ success: true, review });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.get("/api/scanner/scalp-quant/optimization/proposals", async (c) => {
-		try {
-			const limit = Math.max(
-				1,
-				Math.min(50, Number.parseInt(c.req.query("limit") || "10", 10)),
-			);
-			const rawStatus = String(c.req.query("status") || "").trim();
-			const status = ["proposed", "applied", "rejected"].includes(rawStatus)
-				? (rawStatus as any)
-				: undefined;
-			const proposals = await listScalpQuantOptimizationProposals({
-				limit,
-				status,
-			});
-			return c.json({ success: true, proposals });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.post("/api/scanner/scalp-quant/optimization/proposals", async (c) => {
-		try {
-			const auth = requireDashboardAuth(c);
-			if (!auth.ok) return auth.response;
-			const body = await c.req.json().catch(() => ({}));
-			const proposal = await createScalpQuantOptimizationProposal({
-				limit: Number.parseInt(String(body?.limit || "120"), 10),
-				sinceMinutes: Number.parseInt(String(body?.sinceMinutes || "240"), 10),
-				useLlm: body?.useLlm !== false,
-			});
-			return c.json({ success: true, proposal });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.post("/api/scanner/scalp-quant/optimization/run-now", async (c) => {
-		try {
-			const auth = requireDashboardAuth(c);
-			if (!auth.ok) return auth.response;
-			const result = await runScalpQuantOptimizationReviewNow();
-			return c.json({
-				success: result?.status !== "failed",
-				result,
-				scheduler: getScalpQuantOptimizationSchedulerStatus(),
-			});
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.post(
-		"/api/scanner/scalp-quant/optimization/proposals/:id/apply",
-		async (c) => {
-			try {
-				const auth = requireDashboardAuth(c);
-				if (!auth.ok) return auth.response;
-				const proposal = await applyScalpQuantOptimizationProposal(
-					c.req.param("id"),
-				);
-				invalidateRuntimeConfigCache(
-					Object.keys(proposal.guard?.approvedUpdates || {}),
-				);
-				const scanner = getMarketScanner();
-				const cfgNow = await loadScannerConfig();
-				applyScannerConfigToInstance(scanner, cfgNow);
-				try {
-					scannerEventBus.emit("config:scanner_updated");
-				} catch {}
-				return c.json({ success: true, proposal, config: cfgNow });
-			} catch (error: any) {
-				return c.json({ success: false, message: error.message }, 500);
-			}
-		},
-	);
-
-	app.post(
-		"/api/scanner/scalp-quant/optimization/proposals/:id/reject",
-		async (c) => {
-			try {
-				const auth = requireDashboardAuth(c);
-				if (!auth.ok) return auth.response;
-				const proposal = await rejectScalpQuantOptimizationProposal(
-					c.req.param("id"),
-				);
-				return c.json({ success: true, proposal });
-			} catch (error: any) {
-				return c.json({ success: false, message: error.message }, 500);
-			}
-		},
-	);
 
 	app.post("/api/scanner/review/run", async (c) => {
 		try {
@@ -12762,7 +11706,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     }
   });
   app.get("/api/quant/status", async (c) => {
-    try{return c.json({success:true,...await quantStatus(c.req.query('view')==='overview'?{includeFeedback:false,includeRecent:false}:{readFeedback:readDashboardQuantFeedback})});}catch(error:any){return c.json({success:false,message:error.message},500);}
+    try{return c.json({success:true,...await quantStatus(c.req.query('view')==='overview'?{includeFeedback:false,includeRecent:false}:{})});}catch(error:any){return c.json({success:false,message:error.message},500);}
   });
   app.get("/api/midterm-4h/status", async (c) => {
     try {
@@ -13017,7 +11961,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     }
   });
   app.get("/api/quant/ai-feedback", async (c) => {
-    try{return c.json({success:true,feedback:await readDashboardQuantFeedback()});}catch(error:any){return c.json({success:false,message:error.message},500);}
+    return c.json({success:true,feedback:null,retired:true});
   });
   app.route("/api/quant/research", createQuantResearchRoutes(c => {
     const auth = requireDashboardAuth(c); return auth.ok ? undefined : auth.response;
@@ -13046,7 +11990,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const cfg = await loadScannerConfig();
 			const scanner = getMarketScanner();
 			const stats = scanner.getStats();
-			const bootstrapQuota = await getScalpQuantBootstrapQuotaStatus(cfg.scalpBootstrapMaxOpenedTrades);
+			const bootstrapQuota = await getScalpQuantBootstrapQuotaStatus();
 			return c.json({ success: true, config: cfg, runtime: stats, bootstrapQuota });
 		} catch (error: any) {
 			return c.json({ success: false, message: error.message }, 500);

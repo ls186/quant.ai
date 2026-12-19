@@ -274,6 +274,21 @@ export interface PositionMonitorOwnership {
 	reason?: "midterm_4h_trend_engine" | "pure_quant_range_exit" | "portfolio_strategy";
 }
 
+export function isPositionAutoManagePaused(rawNote: unknown): boolean {
+	if (!rawNote) return false;
+	try {
+		const note = typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote;
+		if (!note || typeof note !== "object") return false;
+		const obj = note as Record<string, any>;
+		return Boolean(
+			obj.manualProtection?.pauseAutoManage === true ||
+			obj.manualTimeoutOverride?.pauseAutoManage === true,
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * 统一持仓退出监控所有权矩阵（单一真源）：
  * partialProfitMonitor / trailingStopMonitor / positionAdjustMonitor / stopLossMonitor 统一查询此矩阵，

@@ -9,7 +9,7 @@ import type { ExecutionFill } from "../../src/services/executionFills";
 Object.assign(process.env, { EXCHANGE: "binance", BINANCE_API_KEY: "offline", BINANCE_USE_TESTNET: "true" });
 const { quantEnvironment } = await import("../../src/quant/environment");
 const { reconcileLocalPositionsWithExchange, repairTradeReconciliationMismatch, ensureTradeReconciliationTable } = await import("../../src/utils/tradeReconciliation");
-const { loadScalpLiveDailyLossUsdt, getShanghaiDayStartIso } = await import("../../src/scanner/scalpQuantLiveRisk");
+const { loadScalpLiveDailyLossUsdt, getShanghaiDayStartIso } = await import("../../src/quant/scalpLiveRisk");
 const { initQuantStorage } = await import("../../src/quant/storage");
 const env = quantEnvironment(), now = Date.now() - 60000;
 const openFill: ExecutionFill = { id: "1", orderId: "entry", contract: "BTC_USDT", positionSide: "long", side: "buy", quantity: 2, price: 100, fee: 0.1, feeCurrency: "USDT", realizedPnl: 0, timestamp: now };

@@ -61,19 +61,20 @@ import { tradeExitContext, capturePositionExitBasis, type PositionExitBasis } fr
 import { composeLogicalMonitorPositions } from "../utils/logicalPositionMonitorUtils";
 import { applyPositionProfileToParams, normalizePositionRiskProfile } from "../utils/positionProfiles";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
-import { resolvePositionMonitorOwnership } from "../quant/executionContext";
+import { isPositionAutoManagePaused, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { createTradeActionIntent, type TradeActionIntent, type TradeActionMonitorOptions } from "../utils/tradeActionArbiter";
 import {
   applyRangeAdaptiveExitParams,
   computeHourlyAdxFromCandles,
   computePostTp1BreakevenStop,
   evaluateMidTerm4hPartialTpPlan,
-  isQuantManagedPosition,
+  isMultiQuantManagedPosition,
   isRangeAdaptiveEligiblePosition,
   readRangeAdaptiveExitConfig,
 } from "../quant/rangeAdaptiveExit";
 import { ensureNativeProtection } from "../services/nativeProtection";
 import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { calculatePnlPercent } from "../utils/indicators";
 import { quantEnvironment } from "../quant/environment";
 
 const logger = createLogger({
@@ -90,22 +91,6 @@ function normalizeSymbolKey(symbol: unknown): string {
     .toUpperCase()
     .replace(/[-_]?USDT(?:[-_]?SWAP)?$/i, "")
     .replace(/[-_]?SWAP$/i, "");
-}
-
-async function deleteSystemKV(key: string) {
-  try {
-    await dbClient.execute({ sql: "DELETE FROM system_config WHERE key = ?", args: [key] });
-  } catch {}
-}
-
-/**
- * 计算持仓盈利百分比（考虑杠杆）
- */
-function calculatePnlPercent(entryPrice: number, currentPrice: number, side: string, leverage: number): number {
-  const priceChangePercent = entryPrice > 0 
-    ? ((currentPrice - entryPrice) / entryPrice * 100 * (side === 'long' ? 1 : -1))
-    : 0;
-  return priceChangePercent * leverage;
 }
 
 /**
@@ -352,7 +337,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
     } catch {}
     const rangeAdaptiveConfig = await readRangeAdaptiveExitConfig();
     const pureRangeExitEnabled =
-      (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "false")).trim().toLowerCase() === "true";
+      (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "true")).trim().toLowerCase() === "true";
     
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
@@ -363,18 +348,42 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
       const historyKey = logicalPosition.historyKey;
       const actionKey = logicalPosition.key;
       const now = Date.now();
-      const baseParamsForPosition = await getEffectiveProtectionParams(applyPositionProfileToParams(paramsBase, normalizePositionRiskProfile(logicalPosition.riskProfile)), symbol);
-      const isQuantPosition = isQuantManagedPosition({
+      const ownership = resolvePositionMonitorOwnership({
+        pureRangeExitEnabled,
         intentNote: logicalPosition.localRow?.intent_note,
         openedStrategy: logicalPosition.localRow?.opened_strategy,
       });
+      const isQuantPosition = isMultiQuantManagedPosition({
+        intentNote: logicalPosition.localRow?.intent_note,
+        openedStrategy: logicalPosition.localRow?.opened_strategy,
+      });
+      if (!ownership.allowGeneralPartialProfit && !ownership.allowMidTerm4hTp1) {
+        if (isQuantPosition) {
+          const quantObsParams = await getEffectiveProtectionParams(applyPositionProfileToParams(paramsBase, normalizePositionRiskProfile(logicalPosition.riskProfile)), symbol);
+          observeRiskConfiguration(dbClient, { monitor: "partial_profit", params: quantObsParams, position: logicalPosition,
+            observedAt: now, currentPrice, intentNote: logicalPosition.localRow?.intent_note }, symbol);
+        }
+        partialMonitorHistory.delete(historyKey);
+        logger.debug(`${symbol} 持仓归属 ${ownership.owner}，跳过提前分批止盈`);
+        continue;
+      }
+      if (!ownership.allowMidTerm4hTp1 && !paramsBase.enableCodeLevelProtection) {
+        if (isQuantPosition) {
+          const quantObsParams = await getEffectiveProtectionParams(applyPositionProfileToParams(paramsBase, normalizePositionRiskProfile(logicalPosition.riskProfile)), symbol);
+          observeRiskConfiguration(dbClient, { monitor: "partial_profit", params: quantObsParams, position: logicalPosition,
+            observedAt: now, currentPrice, intentNote: logicalPosition.localRow?.intent_note }, symbol);
+        }
+        partialMonitorHistory.delete(historyKey);
+        continue;
+      }
+      const baseParamsForPosition = await getEffectiveProtectionParams(applyPositionProfileToParams(paramsBase, normalizePositionRiskProfile(logicalPosition.riskProfile)), symbol);
       const rangeEligible = isRangeAdaptiveEligiblePosition({
         riskProfile: logicalPosition.riskProfile,
         intentNote: logicalPosition.localRow?.intent_note,
         openedStrategy: logicalPosition.localRow?.opened_strategy,
       });
       let hourlyAdx14: number | null = null;
-      if (rangeAdaptiveConfig.enabled && rangeEligible) {
+      if (rangeAdaptiveConfig.enabled && rangeEligible && ownership.allowGeneralPartialProfit) {
         try {
           const candles1h = await getCachedCandles(exchangeClient, `${symbol}_USDT`, "1h", 40);
           hourlyAdx14 = computeHourlyAdxFromCandles(candles1h);
@@ -391,16 +400,6 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
       }
       observeRiskConfiguration(dbClient, { monitor: "partial_profit", params: paramsEffForPosition, position: logicalPosition,
         observedAt: now, currentPrice, intentNote: logicalPosition.localRow?.intent_note }, symbol);
-      const ownership = resolvePositionMonitorOwnership({
-        pureRangeExitEnabled,
-        intentNote: logicalPosition.localRow?.intent_note,
-        openedStrategy: logicalPosition.localRow?.opened_strategy,
-      });
-      if (!ownership.allowGeneralPartialProfit && !ownership.allowMidTerm4hTp1) {
-        partialMonitorHistory.delete(historyKey);
-        logger.debug(`${symbol} 持仓归属 ${ownership.owner}，跳过提前分批止盈`);
-        continue;
-      }
 
       // 4H 中长线趋势引擎专属 TP1 分批止盈（+2.0R 平 50% 落袋 + 按模式处理余仓止损 + 同步 Binance 原生止损），
       // 绝不落入下方通用固定 ROI% 分批逻辑。
@@ -434,6 +433,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           postTp1StopMode,
         });
         if (!plan4h.triggered) continue;
+        if (inCooldown(actionKey, getCooldownMs(paramsEffForPosition), now)) continue;
         const lock4h = tryAcquireSymbolActionLock(actionKey, "midterm-4h-partial-profit");
         if (!lock4h) {
           logger.warn(`${symbol} 正在执行其他平仓操作，跳过本次 4H +2.0R 分批止盈`);
@@ -543,7 +543,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
         continue;
       }
 
-      if (!autoCloseEnabled) {
+      if (!autoCloseEnabled || isPositionAutoManagePaused(logicalPosition.localRow?.intent_note)) {
         continue;
       }
       
@@ -597,14 +597,13 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
       
       // 计算盈利百分比（考虑杠杆）
       const pnlPercent = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
-      
-      // 获取已平仓比例
-      const alreadyClosedPercent = positionUid ? logicalPosition.partialClosePercentage : dbPartialCloseMap.get(symbol) || 0;
-      
+
+      // 复用上方已读取的已平仓比例
+      const alreadyClosedPercent = alreadyClosed;
+
       // 计算波动率因子（根据ATR百分比）
       const contract = `${symbol}_USDT`;
       let volatilityFactor = 1;
-      let atrPercent = 0;
       try {
       const { atrPercent, factor } = await computeVolatility(exchangeClient, contract, paramsEffForPosition, "partialProfit");
         volatilityFactor = factor;

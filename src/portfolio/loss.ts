@@ -17,7 +17,8 @@ export async function dayLoss(
 		).rows.map((r) => r.name),
 	);
 	const fills = schema.has("quant_owned_fills"),
-		funding = schema.has("quant_funding_payments");
+		funding = schema.has("quant_funding_payments"),
+		equityTrades = schema.has("tokenized_stock_contract_trades");
 	const row = (
 		await db.execute({
 			sql: `WITH boundary AS (SELECT ? AS env,? AS start_ms), owned AS (
@@ -32,6 +33,7 @@ export async function dayLoss(
  SELECT CASE WHEN o.type='open' THEN -o.fee ELSE o.pnl+c.unit*o.qty END
  FROM owned o LEFT JOIN costs c ON o.position_uid=c.position_uid,boundary WHERE o.timestamp>=start_ms
  ${funding ? "UNION ALL SELECT amount FROM quant_funding_payments,boundary WHERE timestamp>=start_ms AND environment=env" : ""}
+ ${equityTrades ? "UNION ALL SELECT CAST(json_extract(metadata_json,'$.realizedPnl') AS REAL) FROM tokenized_stock_contract_trades,boundary WHERE type='close' AND COALESCE(json_extract(metadata_json,'$.executionMode'),'')!='dry_run' AND COALESCE(json_extract(metadata_json,'$.executionEnvironment'),env)=env AND json_extract(metadata_json,'$.realizedPnl') IS NOT NULL AND datetime(timestamp)>=datetime(start_ms/1000,'unixepoch')" : ""}
  ) SELECT COALESCE(SUM(CASE WHEN amount<0 THEN -amount ELSE 0 END),0) loss,
  COUNT(*)-COUNT(amount) invalid FROM events`,
 			args: [environment, start],

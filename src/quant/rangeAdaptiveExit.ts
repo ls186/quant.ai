@@ -56,7 +56,7 @@ export async function readRangeAdaptiveExitConfig(): Promise<RangeAdaptiveExitCo
   };
 }
 
-export function isQuantManagedPosition(input: {
+export function isMultiQuantManagedPosition(input: {
   intentNote?: unknown;
   openedStrategy?: unknown;
 }): boolean {
@@ -78,7 +78,7 @@ export function isRangeAdaptiveEligiblePosition(input: {
   openedStrategy?: unknown;
 }): boolean {
   if (
-    isQuantManagedPosition(input) ||
+    isMultiQuantManagedPosition(input) ||
     isMidTerm4hTrendPosition(input.intentNote, input.openedStrategy) ||
     isPortfolioPosition(input.intentNote, input.openedStrategy)
   ) return false;

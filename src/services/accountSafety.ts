@@ -159,7 +159,7 @@ export async function readAccountRiskPolicy(db: Pick<Client, "execute">) {
   };
   const policy = { stopLossEquity:read("account_stop_loss_usdt","ACCOUNT_STOP_LOSS_USDT",50),
       maxLossUsdt:read("account_max_loss_usdt","ACCOUNT_MAX_LOSS_USDT",0),
-      takeProfitEquity:read("account_take_profit_usdt","ACCOUNT_TAKE_PROFIT_USDT",20000),
+      takeProfitEquity:read("account_take_profit_usdt","ACCOUNT_TAKE_PROFIT_USDT",10000),
       drawdownPercent:read("runtime:ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT","ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT",20) };
   const threshold = (key: string, fallback: number) => {
     const value = Number(config.get(`runtime:${key}`) ?? process.env[key] ?? fallback);

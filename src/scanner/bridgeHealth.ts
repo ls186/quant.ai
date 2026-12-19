@@ -30,7 +30,6 @@ export function buildScannerBridgeHealth(input: ScannerBridgeHealthInput) {
 		(!input.signalBridge.installed ||
 			!input.signalBridge.signalListener ||
 			!input.signalBridge.highQualityListener ||
-			(!input.signalBridge.portfolio && !input.signalBridge.scalpQuantListener) ||
 			!input.signalBridge.configListener)
 	) {
 		missingServices.push("scanner_signal_bridge");

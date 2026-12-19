@@ -198,7 +198,21 @@ async function tick(provider:ShadowProvider) {
 let scheduler:SerialTaskScheduler|undefined;
 export function startRuleShadowMonitor() {
   if(scheduler)return;
-  scheduler=createSerialTaskScheduler({name:"quant-rule-shadow",intervalMs:5000,task:()=>refreshRuleShadows(),onError:error=>logger.error("规则影子监控失败",error)});
+  scheduler=createSerialTaskScheduler({
+    name:"quant-rule-shadow",
+    intervalMs:5000,
+    task:async()=>{
+      const active = await db.execute("SELECT COUNT(*) AS cnt FROM quant_rule_shadow_runs WHERE status IN ('running','stopping')").catch(() => ({ rows: [] as any[] }));
+      const count = Number((active.rows[0] as any)?.cnt || 0);
+      if (count === 0) {
+        scheduler?.updateInterval(60_000);
+        return;
+      }
+      scheduler?.updateInterval(5_000);
+      await refreshRuleShadows();
+    },
+    onError:error=>logger.error("规则影子监控失败",error),
+  });
   scheduler.start({runImmediately:true});
 }
 export function stopRuleShadowMonitor(){scheduler?.stop();scheduler=undefined;}

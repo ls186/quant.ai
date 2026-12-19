@@ -38,7 +38,7 @@ export function readDecisionAuditStatus(marketAnalysis: unknown) {
 export function auditedExecutionSummary(actions: {toolName:string;output?:unknown;isError?:boolean}[], opened=false): string {
   const labels: string[] = [];
   for (const action of actions) {
-    if (!["openPosition","closePosition","emergencyStopLoss","cancelOrder","buyTokenizedEquityPaper","sellTokenizedEquityPaper"].includes(action.toolName)) continue;
+    if (!["openPosition","closePosition","emergencyStopLoss","cancelOrder"].includes(action.toolName)) continue;
     const out = record(action.output) ? action.output : {};
     let state = "结果待核对";
     if (out.success === true && !action.isError) state = action.toolName === "cancelOrder" ? "撤单成功" : "工具确认成功";

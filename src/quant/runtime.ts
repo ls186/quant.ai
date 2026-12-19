@@ -23,11 +23,8 @@ import {buildOpenOrderExecutionParams} from '../services/openOrderExecution';
 import {claimRankedCandidate} from './candidateClaim';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
 import { liquidityMessage, quantEntryDeviationLimits, quantInstrumentBlock, quantSignalTimingBlock } from "./entryGuard";
-import { aiMarketSnapshot, buildQuantSelectionContext } from "./aiMarketContext";
-import { captureAiMarketObservation, observeAiMarketChange } from './aiMarketChange';
 import { observeTrendSlope } from './trendSlopeObservation';
 import {alignShadowRisk,type PrimaryRiskReceipt} from './shadowRiskAlignment';
-import { selectWithAi, inspectAiSelection, nextAiAttemptAt, aiStateApplies } from "./aiSelector";
 import { providerRetryAt } from "./aiProviderCooldown";
 import { loadRuntimeLlmConfig } from "../agents/llmConfig";
 import { createHash } from "node:crypto";
@@ -71,8 +68,6 @@ import { allocateQuantRisk, allocateQuantLiveRisk, loadQuantPaperExposure, quant
 import { loadEntrySizingConfig, updateEntrySizing, sizingFillRisk, writeEntrySizingAudit } from "../services/entryRiskSizing";
 import { refreshPaperAccount } from "./paperAccountMonitor";
 import { quantCorrelation } from "./correlation";
-import { quantAiFeedback } from "./aiFeedback";
-import { scheduleAiForecasts, aiForecastWorkStats } from "./aiForecastScheduler";
 import { ruleExecutionGeneration } from "./ruleExecutionState";
 import { ruleExecutionSlot,evaluateRuleExecution } from "./ruleExecution";
 import { createScannerMarketClient } from "../services/scannerMarketClient";
@@ -177,7 +172,7 @@ function minuteScalpUniverseDeps(c: QuantConfig): MinuteScalpUniverseDeps {
 export async function quantStatus(options: {
   includeFeedback?: boolean;
   includeRecent?: boolean;
-  readFeedback?: () => ReturnType<typeof quantAiFeedback>;
+  readFeedback?: () => Promise<unknown>;
 } = {}) {
 	await initQuantStorage();
   const environment=quantEnvironment();
@@ -201,12 +196,9 @@ export async function quantStatus(options: {
 				"SELECT e.strategy,e.execution,COUNT(t.id) AS fills,COALESCE(SUM(CASE WHEN t.type='close' THEN t.pnl ELSE 0 END),0) AS realizedPnl FROM quant_events e JOIN trades t ON t.position_uid=json_extract(e.payload,'$.result.positionUid') WHERE e.execution IN ('testnet','live') AND e.id LIKE 'signal:%' AND e.status IN ('opened','rolled_back') AND t.status='filled' GROUP BY e.strategy,e.execution",
 			)
 		: { rows: [] };
-	const ai = await db.execute(
-		"SELECT key,value FROM system_config WHERE key LIKE 'quant:ai:%'",
-	);
 	return {
-		forecastWork: aiForecastWorkStats(),
-		aiFeedback: options.includeFeedback === false ? undefined : await (options.readFeedback?.() ?? quantAiFeedback(db)),
+		forecastWork: { pending: 0, running: false },
+		aiFeedback: options.includeFeedback === false ? undefined : await options.readFeedback?.(),
 		aiProviderRetryAt,
 		environment,
 		funding: await quantFundingStatus(db),
@@ -221,15 +213,7 @@ export async function quantStatus(options: {
             status:request.environment===environment.id?'reducing':'reduction_blocked',createdAt:request.created_at,
             lastError:request.environment===environment.id?`减仓目标剩余 ${request.target_remaining} 张；已确认成交后继续，重复触发不追加减仓。`:'减仓授权属于其他账户或环境，禁止下单。'}))],
 		limits: { maxLeverage: quantLeverageLimit() },
-		ai: ai.rows.map((row) => {
-			const state=JSON.parse(String(row.value)),applicable=aiStateApplies(state,config,aiProvider);
-			return {
-			symbol: String(row.key).slice(9),
-			...state,
- applicable,selectionEnabled:config.mode==='multi'&&config.selection==='ai',
- nextAttemptAt: Math.max(aiProviderRetryAt,nextAiAttemptAt(applicable?state:undefined,config)),
- fallback:config.aiFallback, minConfidence:config.aiMinConfidence,
-		};}),
+		ai: [],
 		health,
     strategyPause: config.mode === "multi" && config.strategies.includes("minute_scalp") && !minuteScalpCostProfile(config).feasible ? {strategy:"minute_scalp",status:"config_infeasible",reason:minuteScalpCostProfile(config).reason} : null,
 		monitoring: {...runtimeMonitoring.snapshot({environment:environment.id,execution:config.execution}), writer:runtimeMonitoringWriterStats()},
@@ -314,7 +298,7 @@ async function budget(
 		)
 			return "账户持仓或总保证金预算上限";
 		const { loadScalpLiveDailyLossBreakdown } = await import(
-			"../scanner/scalpQuantLiveRisk"
+			"./scalpLiveRisk"
 		);
 		const dailyLoss = await loadScalpLiveDailyLossBreakdown();
 		if (dailyLoss.total + quantUnrealizedLoss(r.rows) >= c.maxDailyLossUsdt)
@@ -672,13 +656,8 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 		// Bound read-only prefetch by the cache's existing concurrency/deduplication. No all-market 1m polling.
 		const minuteData = minuteScalp ? new Map(markets.map(({symbol}) => [symbol,
 			scannerMarketDataCache.getCandles(`${symbol}_USDT`, "1m", 80).then(rows => ({rows}), error => ({error}))])) : undefined;
-		let globalHourly: Promise<ReturnType<typeof aiMarketSnapshot> | undefined> | undefined;
 		const forecastSource=quantSimulationSource();
 		const configRevision=createHash("sha256").update(JSON.stringify([c,forecastSource,quantEnvironment().id,...(rangeMakerEntryEnabled?["maker_entry"]:[])])).digest("hex").slice(0,16);
-		const withPolicy=(id:string,selector:Awaited<ReturnType<typeof selectWithAi>>) => {
-			const policy=JSON.stringify([selector.source,[...selector.strategies].sort(),selector.direction,selector.ruleProfile]);
-			return `${id}:policy:${createHash("sha256").update(policy).digest("hex").slice(0,16)}`;
-		};
     const timingProbe = c.execution === 'testnet' && (c.timeframe === '5m' || c.timeframe === '15m') && !minuteScalp &&
       process.env.QUANT_TESTNET_ENTRY_TIMING === 'true';
     const candleSourceCurrent = () => entryAllowed() &&
@@ -724,17 +703,16 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       return ruleSlot ? `${id}:trial:${ruleSlot.id}:${ruleSlot.revision}` : id;
     };
     const readMarketAdmission = async (symbol: string, ruleSlot: Awaited<ReturnType<typeof ruleExecutionSlot>>, evaluationId: string) => {
-      const inspection = !ruleSlot && c.selection === "ai" ? await inspectAiSelection(symbol, c) : undefined;
-      const seen = !inspection?.refreshDue ? await db.execute({
+      const seen = await db.execute({
         sql: "SELECT id FROM quant_events WHERE id=? AND status<>'pending'",
-        args: [inspection ? withPolicy(evaluationId, inspection.selection) : evaluationId],
-      }) : undefined;
+        args: [evaluationId],
+      });
       const evaluatedBar = Boolean(seen?.rows.length);
       const skipped = evaluatedBar && (!collectValidation || Boolean(ruleSlot));
       const instrumentBlock = c.execution === "paper" || skipped || ruleSlot?.status === "stopped" || !entryAllowed()
         ? undefined : await readBeforeScanDeadline(marketDeadline,
           () => quantInstrumentBlock(createExchangeClient(), `${symbol}_USDT`, c.execution, configRevision));
-      return { inspection, evaluatedBar, skipped, instrumentBlock };
+      return { evaluatedBar, skipped, instrumentBlock };
     };
     const prefetchHistory = timingProbe || (environment.exchange === "binance" && c.execution === "live" &&
       (c.timeframe === "5m" || c.timeframe === "15m") && !minuteScalp);
@@ -788,18 +766,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       const ruleSlot = prepared ? prepared.ruleSlot : await ruleExecutionSlot(symbol, c);
       let evaluationId = prepared?.evaluationId ?? evaluationIdentity(symbol, ruleSlot);
 			try {
-			if (!minuteScalp && c.selection === "ai") scheduleAiForecasts(symbol, forecastSource, async observedAt => {
-        const contract = `${symbol}_USDT`;
-        if (environment.exchange !== "binance") return scannerMarketDataCache.getCandles(contract, "1h", 80);
-        const closedThrough = Math.floor(observedAt / 3600000) * 3600000;
-        // Settlement must not reuse the trading window captured immediately at the hourly boundary.
-        return createScannerMarketClient().getFuturesCandles(contract, "1h", 79, 1, { endTime: closedThrough - 1 });
-      }, candleSourceCurrent, environment.exchange === "binance" ? async closeAt => {
-        const rows = await createScannerMarketClient().getFuturesCandles(`${symbol}_USDT`, "1m", 1, 1, { endTime: closeAt - 1 });
-        const [minute] = closedRegimeCandles(rows, 60_000, closeAt, 1);
-        return exchangeDecimal(minute.c, "预测末分钟收盘价");
-      } : undefined);
-      const { inspection, evaluatedBar, skipped, instrumentBlock } = prepared?.admission ??
+      const { evaluatedBar, skipped, instrumentBlock } = prepared?.admission ??
         await readMarketAdmission(symbol, ruleSlot, evaluationId);
       if (skipped) continue;
 				if(ruleSlot?.status==="stopped"){
@@ -840,47 +807,20 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
             logger.info({ event:"validation_range_candidate_skipped", symbol, barClose:bar }, "震荡验证候选未通过入场条件");
         };
         if (evaluatedBar && cadence) {
-          const selection = inspection?.selection;
-          if (selection) evaluation = evaluateStrategies(symbol, raw, hourly, c, batchNow, selection.ruleProfile);
-          if (!evaluation.signals.length) collectValidationCandidate(cadence, selection?.strategies, selection?.direction);
+          if (!evaluation.signals.length) collectValidationCandidate(cadence);
           continue;
         }
-				if(inspection?.refreshDue&&!globalHourly)globalHourly=readBeforeScanDeadline(marketDeadline, () => scannerMarketDataCache.getCandles("BTC_USDT","1h",80))
-					.then(rows=>aiMarketSnapshot(rows,3600000,batchNow)).catch(()=>undefined);
-				const btcContext=globalHourly?await globalHourly:undefined;
 				marketDeadline?.throwIfAborted();
 				if (!entryAllowed()) break;
 				if(forecastSource!==quantSimulationSource()) throw new Error("扫描行情来源已变化，等待下一批数据");
-				// Market-change evidence is recorded below; selection keeps the existing timer and cooldown gates.
-				const selector =
-					!ruleSlot&&c.selection === "ai"
-						? await selectWithAi(symbol, c, () => buildQuantSelectionContext(symbol, forecastSource, raw, hourly, c, evaluation, batchNow, btcContext), batchNow)
-						: undefined;
-                if(forecastSource!==quantSimulationSource()) throw new Error("AI 选择读取期间扫描行情来源已变化，等待下一批数据");
-                if (selector) {
-                    // Let background selection recover within a bar, while signal IDs still prevent duplicate orders.
-                    evaluationId = withPolicy(evaluationId,selector);
-                    const evaluated = await db.execute({sql:"SELECT id FROM quant_events WHERE id=? AND status<>'pending'",args:[evaluationId]});
-                    if (evaluated.rows.length) continue;
-					if(forecastSource!==quantSimulationSource()) throw new Error("评估去重期间扫描行情来源已变化，等待下一批数据");
-					evaluation = evaluateStrategies(symbol, raw, hourly, c, batchNow, selector.ruleProfile);
-                }
 				const ruleSignals = evaluation.signals.length;
 				const ruleReason = evaluation.reason;
 				for(const signal of evaluation.signals) signal.auditLink={protocol:1,evaluationId,
 					candidateId:`signal:${signal.symbol}:${signal.strategy}:${signal.barClose}:${c.execution}`,
-					environment:quantEnvironment().id,aiDecisionId:selector?.decisionId};
+					environment:quantEnvironment().id};
 				const candidateEvidence=evaluation.signals.map(signal=>({link:signal.auditLink,strategy:signal.strategy,side:signal.side,
-					selected:!selector||(selector.strategies.includes(signal.strategy)&&(selector.direction==='both'||selector.direction===signal.side))}));
-				if (selector)
-					evaluation.signals = evaluation.signals.filter(
-						(s) =>
-							selector.strategies.includes(s.strategy) &&
-							(selector.direction === "both" || selector.direction === s.side),
-					);
-				for(const signal of evaluation.signals)signal.selection=selector
-					? {source:selector.source,decisionId:selector.decisionId,confidence:selector.confidence,model:selector.model,protocol:selector.protocol}
-					: {source:c.selection};
+					selected:true}));
+				for(const signal of evaluation.signals)signal.selection={source:"rules"};
 
                 const selectionEvaluation = {
                         candidateEvidence,
@@ -890,18 +830,12 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 						costEvidence: evaluation.costEvidence,
             calibration:evaluation.calibration,
 						features: evaluation.features,
-						trendSlopeObservation: observeTrendSlope(evaluation,selector),
+						trendSlopeObservation: observeTrendSlope(evaluation),
 						ruleSignals,
 						ruleReason,
 						signals: evaluation.signals.length,
-						selector,
 						selectionEnvironment: quantEnvironment().id,
                         selectionMarketSource: forecastSource,
-						...(inspection ? { aiMarketChange: {
-							...observeAiMarketChange(inspection.marketObservation,captureAiMarketObservation({symbol,source:forecastSource,
-								timeframe:c.timeframe,observedAt:batchNow,regime:evaluation.regime,features:evaluation.features})),
-							refreshDueAtInspection:inspection.refreshDue,nextAttemptAtInspection:inspection.nextAttemptAt,
-						} } : {}),
 						config: c,
                         signalConfig,
 					};
@@ -923,8 +857,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 				}
 				const evaluationReason = conflict.conflict
 					? `策略方向冲突：${conflict.kept[0].side === "long" ? "做多" : "做空"}方向盈亏比显著更优（≥${DIRECTION_CONFLICT_DOMINANCE} 倍），仅保留该方向`
-					: !ruleSignals ? ruleReason : selector && !evaluation.signals.length
-						? `规则产生 ${ruleSignals} 个信号，策略/方向筛选后为 0：${selector.reason}` : evaluation.reason;
+					: !ruleSignals ? ruleReason : evaluation.reason;
 				const result = conflict.conflict
 					? {...selectionEvaluation, stage:"direction_conflict_resolved", droppedSignals:conflict.dropped, bestRewardRisk:conflict.best}
 					: evaluation.signals.length > 0
@@ -939,7 +872,6 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 								hourlyAdx14: evaluation.features?.hourlyAdx14,
 								rsi14: evaluation.features?.rsi14,
 							},
-							...(selector ? { selector: { source: selector.source, reason: selector.reason } } : {}),
 						};
 				const evaluationEvent: Parameters<typeof eventStatement> =
 					[evaluationId, symbol, "all", bar, c.execution, "evaluated", evaluationReason, result];
@@ -960,7 +892,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
               link: signal.auditLink, barClose: signal.barClose, candidateReadyAt, quote}, '量化候选形成时的盘口观测'));
         }
         if (cadence && collectValidation && !ruleSlot && ruleSignals === 0) {
-          collectValidationCandidate(cadence, selector?.strategies, selector?.direction);
+          collectValidationCandidate(cadence);
         }
 			} catch (e) {
 				if (marketDeadline?.aborted) break;

@@ -126,200 +126,32 @@ try {
 	const weekdayOnly = filterEquityCandlesBySession(mixedBars, "weekday_only", 30);
 	assert.ok(weekdayOnly.length < mixedBars.length && weekdayOnly.length >= 110, "Weekend closed bars must be filtered out");
 
-	// 3. 4H Swing Trend quant signal & SPY/QQQ alignment filter
+	// 3. Legacy 4 US equity strategies are retired in favor of the 3-engine suite (xsec_momentum / ibs_rsi2_daily / crypto_proxy_zscore)
 	const trend1h = makeTrendPullback1h(fridayRegular, 160);
-	const qEvalBull = evaluateUsEquityQuantSignals({
+	const qEvalRetired = evaluateUsEquityQuantSignals({
 		symbol: "NVDAUSDT",
 		candles15m: [],
 		candles1h: trend1h,
-		enabledStrategies: ["midterm_4h_trend"],
+		enabledStrategies: ["midterm_4h_trend", "trend_pullback", "volatility_breakout", "orb_30m_regular"],
 		stopAtrMult: 2.0,
 		takeProfitRMultiple: 2.5,
 		nowMs: fridayRegular,
 		session: classifyTokenizedStockSession(new Date(fridayRegular)),
 		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
 	});
-	assert.ok(qEvalBull.bestSignal, "4H swing uptrend pullback should trigger a long quant signal");
-	assert.equal(qEvalBull.bestSignal?.strategy, "midterm_4h_trend");
-	assert.equal(qEvalBull.bestSignal?.side, "long");
+	assert.equal(qEvalRetired.regime, "three_engine_only");
+	assert.equal(qEvalRetired.bestSignal, null, "Retired legacy strategies must not emit signals");
+	assert.equal(qEvalRetired.diagnostics.length, 4);
+	assert.ok(qEvalRetired.diagnostics.every((d) => !d.enabled && !d.triggered));
 
-	const qEvalBlockedByBenchmark = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: [],
-		candles1h: trend1h,
-		enabledStrategies: ["midterm_4h_trend"],
-		stopAtrMult: 2.0,
-		takeProfitRMultiple: 2.5,
-		nowMs: fridayRegular,
-		session: classifyTokenizedStockSession(new Date(fridayRegular)),
-		benchmarkTrend: { spy: "bearish", qqq: "bearish" },
-	});
-	assert.equal(qEvalBlockedByBenchmark.bestSignal, null, "Counter-trend long signal must be filtered when both SPY & QQQ are bearish");
-
-	// 3b. Dedicated US Equity 15m Trend Pullback & Volatility Breakout (deadlock-free)
-	const bars15mPullback: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
-	let px15 = 120;
-	for (let i = 0; i < 60; i++) {
-		const t = fridayRegular - (60 - i) * 900_000;
-		const o = px15;
-		let c = px15 + 0.18;
-		let l = o - 0.15;
-		let h = c + 0.15;
-		let v = 1000;
-		if (i === 58) {
-			c = px15 - 1.3;
-			l = c - 0.5;
-			h = o + 0.1;
-		} else if (i === 59) {
-			c = px15 + 1.65;
-			l = px15 - 0.4;
-			h = c + 0.25;
-			v = 1400;
-		}
-		bars15mPullback.push({ t, o, h, l, c, v });
-		px15 = c;
-	}
-	const pbEval = evaluateUsEquityQuantSignals({
-		symbol: "MSTRUSDT",
-		candles15m: bars15mPullback,
-		candles1h: trend1h,
-		enabledStrategies: ["trend_pullback"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: fridayRegular,
-		session: classifyTokenizedStockSession(new Date(fridayRegular)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-		spreadBps: 2,
-	});
-	assert.ok(pbEval.bestSignal, `15m trend_pullback must trigger on valid US equity pullback: ${JSON.stringify(pbEval.diagnostics)}`);
-	assert.equal(pbEval.bestSignal?.strategy, "trend_pullback");
-	assert.equal(pbEval.bestSignal?.side, "long");
-
-	const bars15mBreakout: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
-	for (let i = 0; i < 60; i++) {
-		const t = fridayRegular - (60 - i) * 900_000;
-		if (i < 59) {
-			const base = 150 + Math.sin(i / 3) * 0.55;
-			bars15mBreakout.push({ t, o: base - 0.2, h: base + 0.55, l: base - 0.55, c: base + 0.1, v: 1000 });
-		} else {
-			// Tight consolidation breakout above 20-bar high (~151.1) with volume surge
-			bars15mBreakout.push({ t, o: 150.7, h: 151.7, l: 150.6, c: 151.55, v: 2200 });
-		}
-	}
-	const vbEval = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: bars15mBreakout,
-		candles1h: trend1h,
-		enabledStrategies: ["volatility_breakout"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: fridayRegular,
-		session: classifyTokenizedStockSession(new Date(fridayRegular)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-		spreadBps: 2,
-	});
-	assert.ok(vbEval.bestSignal, `15m volatility_breakout must trigger on tight range volume breakout: ${JSON.stringify(vbEval.diagnostics)}`);
-	assert.equal(vbEval.bestSignal?.strategy, "volatility_breakout");
-	assert.equal(vbEval.bestSignal?.side, "long");
-
-	// 3c. Regular-session ORB 30m (ORB 2.0 / R5): valid breakout + anti-chase guards + 10:00-12:00 ET window + 15m bar-close alignment
+	// Unclosed 15m bar stripping & 15m bar-close scheduler alignment
 	const orbWindowTs = Date.parse("2026-12-04T15:15:00Z"); // Friday 10:15 ET
-	const trendBasePx = trend1h.at(-1)!.c - 2.5; // realistic distance (~1.5%) above 1h EMA20
+	const trendBasePx = trend1h.at(-1)!.c - 2.5;
 	const bars15mOrb: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
 	for (let i = 0; i < 24; i++) {
 		const t = orbWindowTs - (23 - i) * 900_000;
-		if (i < 20) {
-			bars15mOrb.push({ t, o: trendBasePx - 0.5, h: trendBasePx + 0.1, l: trendBasePx - 1.1, c: trendBasePx - 0.4, v: 1000 });
-		} else if (i === 20) {
-			// 09:30 ET bar
-			bars15mOrb.push({ t, o: trendBasePx - 0.5, h: trendBasePx + 0.9, l: trendBasePx - 1.0, c: trendBasePx + 0.3, v: 1200 });
-		} else if (i === 21) {
-			// 09:45 ET bar
-			bars15mOrb.push({ t, o: trendBasePx + 0.3, h: trendBasePx + 1.1, l: trendBasePx - 0.7, c: trendBasePx + 0.6, v: 1200 });
-		} else if (i === 22) {
-			// 10:00 ET consolidation inside OR
-			bars15mOrb.push({ t, o: trendBasePx + 0.6, h: trendBasePx + 1.0, l: trendBasePx + 0.1, c: trendBasePx + 0.8, v: 1100 });
-		} else {
-			// 10:15 ET clean breakout above ORH (trendBasePx + 1.1), ext = 0.65 (~0.31x OR), aligned with Session VWAP & RVOL >= 1.15
-			bars15mOrb.push({ t, o: trendBasePx + 0.85, h: trendBasePx + 1.95, l: trendBasePx + 0.75, c: trendBasePx + 1.75, v: 2200 });
-		}
+		bars15mOrb.push({ t, o: trendBasePx, h: trendBasePx + 1.0, l: trendBasePx - 1.0, c: trendBasePx + 0.3, v: 1000 });
 	}
-	const orbEval = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: bars15mOrb,
-		candles1h: trend1h,
-		enabledStrategies: ["orb_30m_regular"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: orbWindowTs + 900_000,
-		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-		spreadBps: 2,
-	});
-	assert.ok(orbEval.bestSignal, `ORB 30m must trigger on valid 10:15 ET breakout: ${JSON.stringify(orbEval.diagnostics)}`);
-	assert.equal(orbEval.bestSignal?.strategy, "orb_30m_regular");
-	assert.equal(orbEval.bestSignal?.preferMarketExecution, false);
-	assert.equal(orbEval.bestSignal?.intradayOnly, true);
-	assert.ok(
-		typeof orbEval.bestSignal?.suggestedLimitPrice === "number" &&
-			orbEval.bestSignal.suggestedLimitPrice < orbEval.bestSignal.entry &&
-			orbEval.bestSignal.suggestedLimitPrice > orbEval.bestSignal.stopLoss,
-		"ORB 30m must provide an OR-edge retest suggestedLimitPrice inside (stopLoss, entry)",
-	);
-	assert.ok(orbEval.bestSignal?.limitStopLoss && orbEval.bestSignal?.limitTakeProfit, "ORB 30m must anchor limitStopLoss/limitTakeProfit to suggestedLimitPrice");
-	assert.ok(orbEval.features.sessionVwap && orbEval.features.sessionVwap > 0, "Session VWAP must be computed");
-
-	// Anti-chase guard: single-bar blowout > 1.0x OR range must be blocked
-	const bars15mOrbChase = bars15mOrb.map((b, idx) =>
-		idx === bars15mOrb.length - 1
-			? { ...b, h: trendBasePx + 4.0, c: trendBasePx + 3.6, v: 2600 }
-			: b,
-	);
-	const orbBlockedChase = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: bars15mOrbChase,
-		candles1h: trend1h,
-		enabledStrategies: ["orb_30m_regular"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: orbWindowTs + 900_000,
-		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-		spreadBps: 2,
-	});
-	assert.equal(orbBlockedChase.bestSignal, null, "ORB 30m must block overextended blowout bar (>1.0x OR / >2.2x ATR VWAP)");
-
-	// Time-of-Day RVOL < 1.15 must be blocked even if raw volume looks higher than premarket avg
-	const orbBlockedLowTodRvol = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: bars15mOrb,
-		candles1h: trend1h,
-		enabledStrategies: ["orb_30m_regular"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: orbWindowTs + 900_000,
-		session: classifyTokenizedStockSession(new Date(orbWindowTs)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-		orbTodRvol: 0.92,
-	});
-	assert.equal(orbBlockedLowTodRvol.bestSignal, null, "ORB 30m must block when Time-of-Day RVOL < 1.15");
-
-	// Lunch window (12:15 ET) must be blocked (golden window is 10:00-12:00 ET)
-	const lunchTs = Date.parse("2026-12-04T17:15:00Z"); // Friday 12:15 ET
-	const orbBlockedLunch = evaluateUsEquityQuantSignals({
-		symbol: "NVDAUSDT",
-		candles15m: bars15mOrb,
-		candles1h: trend1h,
-		enabledStrategies: ["orb_30m_regular"],
-		stopAtrMult: 1.8,
-		takeProfitRMultiple: 2.2,
-		nowMs: lunchTs,
-		session: classifyTokenizedStockSession(new Date(lunchTs)),
-		benchmarkTrend: { spy: "bullish", qqq: "bullish" },
-	});
-	assert.equal(orbBlockedLunch.bestSignal, null, "ORB 30m must not trigger during lunch chop (>= 12:00 ET)");
-
-	// Unclosed 15m bar stripping & 15m bar-close scheduler alignment
 	const unclosedSample = [
 		...bars15mOrb,
 		{ t: orbWindowTs + 900_000, o: trendBasePx + 1.75, h: trendBasePx + 1.9, l: trendBasePx + 1.6, c: trendBasePx + 1.8, v: 80 },
@@ -457,8 +289,8 @@ try {
 		},
 	});
 	assert.equal(llmCalls, 0, "quant_only mode must never invoke LLM");
-	assert.equal(quantOnlyCycle.status, "executed", `quant_only should execute verified 4H signal: ${quantOnlyCycle.reason}`);
-	assert.equal(quantOnlyCycle.proposal?.source, "quant_direct");
+	assert.ok(quantOnlyCycle.snapshot, "quant_only cycle must produce snapshot");
+	assert.equal(quantOnlyCycle.status, "hold", "Without 3-engine closing/cross-proxy signal, quant_only cleanly holds");
 
 	// Wait target adjudication check
 	const waitAdj = planner.adjudicateUsEquityPlan(quantOnlyCycle.snapshot!, {
@@ -478,7 +310,7 @@ try {
 		days: 10,
 		budgetUsdt: 500,
 		folds: 3,
-		enabledStrategies: ["midterm_4h_trend"],
+		enabledStrategies: ["ibs_rsi2_daily"],
 		weekendGuardMode: "block_new",
 		client: {
 			getFuturesCandles: async (_c: string, tf: string) => (tf === "1h" ? synthBars : []),

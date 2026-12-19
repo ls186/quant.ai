@@ -24,6 +24,7 @@ export type Holding = Exposure & {
 	mark: number;
 	stop: number | null;
 	protected: boolean;
+	externalObserveOnly?: boolean;
 	canExit: boolean;
 	profile: string;
 	openedAtMs?: number | null;
@@ -233,7 +234,7 @@ export async function buildPortfolioSnapshot(
 		account.aiReserved !== orders.filter((o) => o.owner === "ai").length
 	)
 		blocks.add("count_mismatch");
-	if (holdings.some((p) => !p.protected || !p.stop || p.owner === "unknown"))
+	if (holdings.some((p) => !p.externalObserveOnly && (!p.protected || !p.stop || p.owner === "unknown")))
 		blocks.add("unverified_position");
 	if (orders.some((o) => o.owner === "unknown" || o.status === "uncertain"))
 		blocks.add("unverified_order");

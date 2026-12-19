@@ -150,7 +150,7 @@ function parseStooqCsv(
 function toStooqTicker(underlyingSymbol: string): string {
 	const symbol = normalizeUnderlyingSymbol(underlyingSymbol).toLowerCase();
 	if (symbol.endsWith(".us")) return symbol;
-	return symbol.includes(".") ? `${symbol}.us` : `${symbol}.us`;
+	return symbol.includes(".") ? `${symbol.replace(/\./g, "-")}.us` : `${symbol}.us`;
 }
 
 class StooqReferencePriceProvider implements StockReferencePriceProvider {

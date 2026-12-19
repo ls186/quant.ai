@@ -60,7 +60,13 @@ function classifyOkxEndpoint(endpoint: string, method: string): ExchangeEndpoint
   if (endpoint.includes("/public/funding-rate")) return "funding";
   if (endpoint.includes("/public/open-interest")) return "openInterest";
   if (endpoint.includes("/account/") || endpoint.includes("/positions")) return "account";
-  if (method === "GET" && (endpoint === "/api/v5/trade/orders-pending" || endpoint === "/api/v5/trade/orders-algo-pending"))
+  if (method.toUpperCase() === "GET" && (
+    endpoint === "/api/v5/trade/orders-pending" ||
+    endpoint === "/api/v5/trade/orders-algo-pending" ||
+    endpoint === "/api/v5/trade/order" ||
+    endpoint === "/api/v5/trade/order-algo" ||
+    endpoint === "/api/v5/trade/orders-algo-history"
+  ))
     return "pendingOrders";
   if (endpoint.includes("/trade/")) return "trading";
   return "other";

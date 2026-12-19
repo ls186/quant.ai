@@ -1934,7 +1934,7 @@ export async function preTradeRiskCheck(params: {
     }
     const active = await dbClient.execute("SELECT symbol, unrealized_pnl FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
     if (active.rows.length >= quantContext.config.maxPositions || active.rows.some(row=>normalizeSymbol(String(row.symbol))===normalizeSymbol(params.symbol))) return rejectOpenRisk({...params,warnings:[]},"quant_budget_exceeded","实际持仓已变化，禁止超出预算或合并已有策略仓位");
-    const { loadScalpLiveDailyLossUsdt } = await import("../../scanner/scalpQuantLiveRisk");
+    const { loadScalpLiveDailyLossUsdt } = await import("../../quant/scalpLiveRisk");
     if (await loadScalpLiveDailyLossUsdt() + quantUnrealizedLoss(active.rows) >= quantContext.config.maxDailyLossUsdt) return rejectOpenRisk({...params,warnings:[]},"quant_budget_exceeded","日内已实现亏损与浮亏达到量化限额或统计不可用");
   }
   const symbol = normalizeSymbol(params.symbol);
@@ -2856,33 +2856,6 @@ export const openPositionTool = createTool({
       idleTrialOverrideActive = baseRisk.context.idleTrialOverrideActive;
       const totalBalance = baseRisk.context.totalBalance;
       const availableBalance = baseRisk.context.availableBalance;
-      
-      // 5. 检查账户回撤（从数据库获取初始净值和峰值净值）
-      // 注释：已移除回撤10%禁止开仓的限制
-      // const initialBalanceResult = await dbClient.execute(
-      //   "SELECT total_value FROM account_history ORDER BY timestamp ASC LIMIT 1"
-      // );
-      // const initialBalance = initialBalanceResult.rows[0]
-      //   ? Number.parseFloat(initialBalanceResult.rows[0].total_value as string)
-      //   : totalBalance;
-      // 
-      // const peakBalanceResult = await dbClient.execute(
-      //   "SELECT MAX(total_value) as peak FROM account_history"
-      // );
-      // const peakBalance = peakBalanceResult.rows[0]?.peak 
-      //   ? Number.parseFloat(peakBalanceResult.rows[0].peak as string)
-      //   : totalBalance;
-      // 
-      // const drawdownFromPeak = peakBalance > 0 
-      //   ? ((peakBalance - totalBalance) / peakBalance) * 100 
-      //   : 0;
-      // 
-      // if (drawdownFromPeak >= RISK_PARAMS.ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT) {
-      //   return {
-      //     success: false,
-      //     message: `账户回撤已达 ${drawdownFromPeak.toFixed(2)}% ≥ ${RISK_PARAMS.ACCOUNT_DRAWDOWN_NO_NEW_POSITION_PERCENT}%，触发风控保护，禁止新开仓`,
-      //   };
-      // }
       
       // 7. 检查单笔仓位（按档案限制，账户级总保证金仍由硬风控兜底）
       const maxSinglePosition = totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, leverage, Boolean(quantExecutionContext.getStore()));
@@ -4598,7 +4571,6 @@ export const openPositionTool = createTool({
             contract: `${symbol}_USDT`,
             side,
             takeProfitPrice: alignedManualTp,
-            tickSize: priceTickForManual || undefined,
           });
           if (tpSync?.orderId) manualTpOrderId = String(tpSync.orderId);
           if (tpSync?.warning) {
@@ -5129,7 +5101,7 @@ export const closePositionTool = createTool({
             applyPositionProfileToParams(getStrategyParams(getTradingStrategy()), normalizePositionRiskProfile(targetPosition?.risk_profile)), symbol);
           minHoldingMinutes = getMinHoldMs(params, "partialProfit") / 60000;
         } else {
-          const intervalMinutes = await getRuntimeNumber("TRADING_INTERVAL_MINUTES", Number.parseFloat(process.env.TRADING_INTERVAL_MINUTES || "5"));
+          const intervalMinutes = await getRuntimeNumber("TRADING_INTERVAL_MINUTES", Number.parseFloat(process.env.TRADING_INTERVAL_MINUTES || "20"));
           minHoldingMinutes = intervalMinutes / 2;
         }
         if (!Number.isFinite(holdingMinutes) || !Number.isFinite(minHoldingMinutes) || minHoldingMinutes < 0) {
@@ -5338,51 +5310,7 @@ export const closePositionTool = createTool({
         ],
       });
 
-      // 从数据库获取止损止盈订单ID（如果存在）
-      const posResult = await dbClient.execute({
-        sql: targetPosition
-          ? "SELECT sl_order_id, tp_order_id FROM positions WHERE position_uid = ?"
-          : `SELECT sl_order_id, tp_order_id
-             FROM positions
-             WHERE symbol = ? AND side = ? AND ABS(CAST(quantity AS REAL)) > 0
-             ORDER BY opened_at ASC, id ASC
-             LIMIT 1`,
-        args: targetPosition ? [String(targetPosition.position_uid)] : [symbol, side],
-      });
-      
-      // 取消止损止盈订单（先检查订单状态）
-      if (!ownedSettlement && (!legacySettlement || legacySettlement.remaining === 0) && (targetPosition || posResult.rows.length > 0)) {
-        const dbPosition = (targetPosition || posResult.rows[0]) as any;
-        
-        if (dbPosition.sl_order_id) {
-          try {
-            // 先获取订单状态
-            const orderDetail = await client.getOrder(dbPosition.sl_order_id);
-            // 只取消未完成的订单（open状态）
-            if (orderDetail.status === 'open') {
-              await client.cancelOrder(dbPosition.sl_order_id);
-            }
-          } catch (e: any) {
-            // 订单可能已经不存在或已被取消
-            logger.warn(`无法取消止损订单 ${dbPosition.sl_order_id}: ${e.message}`);
-          }
-        }
-        
-        if (dbPosition.tp_order_id) {
-          try {
-            // 先获取订单状态
-            const orderDetail = await client.getOrder(dbPosition.tp_order_id);
-            // 只取消未完成的订单（open状态）
-            if (orderDetail.status === 'open') {
-              await client.cancelOrder(dbPosition.tp_order_id);
-            }
-          } catch (e: any) {
-            // 订单可能已经不存在或已被取消
-            logger.warn(`无法取消止盈订单 ${dbPosition.tp_order_id}: ${e.message}`);
-          }
-        }
-      }
-      
+      // 原生止损/止盈单清理由下方 ensureNativeProtection / syncNativeTakeProfitForContract 统一负责。
       // 残仓由下一轮风控通过完整下单、成交确认和记账流程重试。
       const remainingLogicalQuantity = Math.max(0, quantity - actualCloseSize);
       const completedSettlement = ownedSettlement ?? legacySettlement;
@@ -5558,6 +5486,21 @@ export const closePositionTool = createTool({
         try { await ensureNativeProtection(dbClient, client); }
         catch (error) { await latchAccountHalt(dbClient, `quant_close_protection:${symbol}:${String(error)}`, true); }
         await updateQuantOrder(dbClient, quantCloseIntentId, "completed", String(order.id));
+      } else if (legacySettlement) {
+        // 组合 AI / 4H / 手动 / 扫描器仓位平仓或减仓后立即同步交易所原生止损与止盈（非致命兜底）
+        try { await ensureNativeProtection(dbClient, client); }
+        catch (syncErr: any) { logger.warn(`${symbol} 平仓后原生止损即时同步延迟（下轮风控补同步）: ${syncErr?.message || syncErr}`); }
+        try {
+          const { syncNativeTakeProfitForContract } = await import("../../services/nativeTakeProfit");
+          const nextTp = syncedPosition.status === "open" ? (Number(targetPosition?.profit_target) > 0 ? Number(targetPosition?.profit_target) : null) : null;
+          await syncNativeTakeProfitForContract(dbClient, client, {
+            contract: `${symbol}_USDT`,
+            side: targetSide as "long" | "short",
+            takeProfitPrice: nextTp,
+          });
+        } catch (tpErr: any) {
+          logger.warn(`${symbol} 平仓后原生止盈即时同步延迟: ${tpErr?.message || tpErr}`);
+        }
       }
       closeAccountingPending = false;
       void notifyTradeClosed(result);

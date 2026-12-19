@@ -51,12 +51,11 @@ async function main() {
 	);
 
 	const runtimeDefaults = await client.execute({
-		sql: "SELECT key, value FROM system_config WHERE key IN (?, ?, ?, ?) ORDER BY key",
+		sql: "SELECT key, value FROM system_config WHERE key IN (?, ?, ?) ORDER BY key",
 		args: [
 			"runtime:SCANNER_DIRECT_OPEN_S_POSITION_PERCENT",
-			"runtime:TOKENIZED_EQUITY_ENABLED",
+			"runtime:TOKENIZED_STOCK_CONTRACT_ENABLED",
 			"runtime:TIME_DECAY_ENABLED",
-			"runtime:XSTOCKS_API_BASE_URL",
 		],
 	});
 	const defaults = new Map(
@@ -70,17 +69,12 @@ async function main() {
 		"初始化后应补齐扫描器直开 S 级默认仓位",
 	);
 	assert(
-		defaults.get("runtime:TOKENIZED_EQUITY_ENABLED") === "false",
-		"初始化后应补齐股票代币默认开关",
+		defaults.get("runtime:TOKENIZED_STOCK_CONTRACT_ENABLED") === "false",
+		"初始化后应补齐美股代币合约默认开关",
 	);
 	assert(
 		defaults.get("runtime:TIME_DECAY_ENABLED") === "true",
 		"初始化后应补齐时间衰减默认开关",
-	);
-	assert(
-		defaults.get("runtime:XSTOCKS_API_BASE_URL") ===
-			"https://api.xstocks.fi/api/v2",
-		"初始化后应补齐 xStocks 默认 API 地址",
 	);
 	client.close();
 

@@ -51,23 +51,11 @@ export function releaseSymbolActionLock(lock: SymbolActionLock): void {
   }
 }
 
-// ── K线与ticker缓存：减少各监控器对交易所 API 的重复调用 ──────────────────
-// 问题背景：riskCoordinator 每10秒串行执行5个监控器，每个监控器对每个持仓都会调用
-//   getFuturesCandles + getFuturesTicker（用于ATR计算），5个持仓×4个监控器 = 20次重复请求。
-// 解决方案：同一(合约+周期+数量)在 TTL 内直接复用，可节省约75%的 API 调用。
-// 注意：该缓存仅用于 ATR/趋势强度计算，不用于止损/止盈价格判断
-//       （止损判断应使用持仓快照中的 markPrice，由 riskCoordinator 统一采集）
-type _CacheEntry<T> = { data: T; ts: number };
-const _candleCache: Map<string, _CacheEntry<any[]>> =
-  (globalThis as any).__nof1_candle_cache || ((globalThis as any).__nof1_candle_cache = new Map());
-const _tickerCache: Map<string, _CacheEntry<any>> =
-  (globalThis as any).__nof1_ticker_cache || ((globalThis as any).__nof1_ticker_cache = new Map());
-const CANDLE_CACHE_TTL_MS = 30_000; // 30秒：1h K线在一个调度窗口内安全复用
-const TICKER_CACHE_TTL_MS =  5_000; // 5秒：ticker仅用于ATR百分比计算，精度足够
+// ── K线与ticker缓存：统一委托给带环境隔离、TTL 与上限控制的 sharedMarketDataCache ──
+// 移除早年无上限、无环境隔离的 globalThis 二次缓存，避免跨环境串数据与内存无限增长。
 
 /**
- * 带缓存的 K线获取：同一合约+周期+数量在 TTL 内直接复用缓存
- * 显著减少监控器循环内的重复 API 请求
+ * 带缓存的 K线获取：统一复用 sharedMarketDataCache
  */
 export async function getCachedCandles(
   exchangeClient: any,
@@ -75,44 +63,31 @@ export async function getCachedCandles(
   period: string,
   limit: number,
 ): Promise<any[]> {
-  const key = `${contract}:${period}:${limit}`;
-  const now = Date.now();
-  const hit = _candleCache.get(key);
-  if (hit && now - hit.ts < CANDLE_CACHE_TTL_MS) return hit.data;
-  let data: any[];
   try {
-    data = await sharedMarketDataCache.getCandles(contract, period, limit, exchangeClient);
+    return await sharedMarketDataCache.getCandles(contract, period, limit, exchangeClient);
   } catch {
-    data = await exchangeClient.getFuturesCandles(contract, period, limit);
+    return await exchangeClient.getFuturesCandles(contract, period, limit);
   }
-  _candleCache.set(key, { data, ts: now });
-  return data;
 }
 
 /**
- * 带缓存的 ticker 获取：仅用于 ATR 百分比计算
+ * 带缓存的 ticker 获取：统一复用 sharedMarketDataCache（仅用于 ATR 百分比计算）
  * 止损/止盈的实时价格判断请使用持仓快照中的 markPrice
  */
 export async function getCachedTicker(
   exchangeClient: any,
   contract: string,
 ): Promise<any> {
-  const now = Date.now();
-  const hit = _tickerCache.get(contract);
-  if (hit && now - hit.ts < TICKER_CACHE_TTL_MS) return hit.data;
-  let data: any;
   try {
     const ticker = await sharedMarketDataCache.getTicker(contract, exchangeClient);
-    data = {
+    return {
       ...ticker,
       last: String(ticker.price),
       markPrice: String(ticker.price),
     };
   } catch {
-    data = await exchangeClient.getFuturesTicker(contract);
+    return await exchangeClient.getFuturesTicker(contract);
   }
-  _tickerCache.set(contract, { data, ts: now });
-  return data;
 }
 
 /**
@@ -120,14 +95,8 @@ export async function getCachedTicker(
  */
 export function clearMonitoringCache(contract?: string): void {
   if (contract) {
-    for (const key of _candleCache.keys()) {
-      if (key.startsWith(`${contract}:`)) _candleCache.delete(key);
-    }
-    _tickerCache.delete(contract);
     sharedMarketDataCache.clear(contract);
   } else {
-    _candleCache.clear();
-    _tickerCache.clear();
     sharedMarketDataCache.clear();
   }
 }

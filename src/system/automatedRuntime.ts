@@ -2,7 +2,6 @@ import { getMarketScanner } from "../scanner/marketScanner";
 import { installScannerSignalBridge, uninstallScannerSignalBridge } from "../scanner/signalBridge";
 import { getTradingLoopRuntimeStatus, startSignalMonitor, startTradingLoop, stopTradingLoop } from "../scheduler/tradingLoop";
 import { startNewsInsightScheduler, stopNewsInsightScheduler } from "../scheduler/newsInsightScheduler";
-import { startScalpQuantOptimizationScheduler, stopScalpQuantOptimizationScheduler } from "../scheduler/scalpQuantOptimizationScheduler";
 import { startScannerLlmReviewScheduler, stopScannerLlmReviewScheduler } from "../scheduler/scannerLlmReviewScheduler";
 import { startQuantResearchPipelineScheduler, stopQuantResearchPipelineScheduler } from "../scheduler/quantResearchPipelineScheduler";
 import { startTokenizedStockContextScheduler, stopTokenizedStockContextScheduler } from "../scheduler/tokenizedStockContextScheduler";
@@ -28,7 +27,6 @@ export async function startAutomatedOptionalRuntime() {
   const services = [
     { name: "新闻洞察", start: startNewsInsightScheduler },
     { name: "美股背景分析", start: startTokenizedStockContextScheduler },
-    { name: "短线量化优化", start: startScalpQuantOptimizationScheduler },
     { name: "扫描器复盘", start: startScannerLlmReviewScheduler },
     { name: "量化规则自动研究流水线", start: startQuantResearchPipelineScheduler },
     { name: "美股合约决策", start: () => startTokenizedStockContractLoop({ runImmediately: true }) },
@@ -103,7 +101,6 @@ export function stopAutomatedRuntime() {
   transition.cancel();
   stopCoreRuntime();
   stopNewsInsightScheduler();
-  stopScalpQuantOptimizationScheduler();
   stopScannerLlmReviewScheduler();
   stopQuantResearchPipelineScheduler();
   stopTokenizedStockContractLoop();

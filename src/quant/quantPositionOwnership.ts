@@ -37,6 +37,7 @@ export function isMultiQuantOwnedPosition(row?: PositionOwnershipLike | null): b
     strategy.startsWith("multi_quant:") ||
     source === "multi_quant" ||
     note.includes("multi_quant") ||
+    note.includes('"multiquant"') ||
     note.includes("quant_strategy")
   );
 }

@@ -204,12 +204,12 @@ function run() {
 		assert.ok(crossNotional <= 75.01, `crossNotional=${crossNotional}`);
 	}
 
-	// 5. Three-engine strategies default OFF and are individually toggleable via config
+	// 5. Three-engine strategies are the default enabled set after retiring legacy 4 strategies, and remain individually toggleable
 	{
 		const fallback = parseEnabledQuantStrategies("");
 		assert.deepEqual(fallback, [...DEFAULT_US_EQUITY_ENABLED_STRATEGIES]);
 		for (const id of US_EQUITY_THREE_ENGINE_STRATEGIES) {
-			assert.equal(fallback.includes(id), false, `${id} should default OFF`);
+			assert.equal(fallback.includes(id), true, `${id} should default ON`);
 		}
 		const custom = parseEnabledQuantStrategies(["xsec_momentum", "ibs_rsi2_daily"]);
 		assert.deepEqual(custom, ["xsec_momentum", "ibs_rsi2_daily"]);

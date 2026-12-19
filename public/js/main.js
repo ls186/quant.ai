@@ -515,7 +515,6 @@ class TradingMonitor {
     async loadDashboardOverview() {
         this._dashboardReadsDeferred = false;
         await Promise.allSettled([
-            this.loadPaperTradingStatus({ withTrades: false }),
             this.loadLogsData(),
             this.loadStats(),
             this.loadStrategyData(),
@@ -847,9 +846,6 @@ class TradingMonitor {
         this.loadOpsSafetyStatus();
         if (this.isActiveTab('tab-portfolio')) {
             this.loadPortfolioTab();
-        }
-        if (this.isActiveTab('tab-paper')) {
-            this.loadPaperTradingStatus({ withTrades: true });
         }
         if (this.isActiveTab('tab-tokenized-equities')) {
             this.loadTokenizedStockContracts();
@@ -6012,7 +6008,6 @@ class TradingMonitor {
             'cfg-STOPLOSS_MEDIUM_PROFIT_MIN_AGE_MS': '仅限制中期盈利保护启用时间，默认 3600 秒（1 小时）；0 表示无时间等待。普通止损、硬止损和账户风控不受影响。',
             'cfg-STOPLOSS_LONG_PROFIT_MIN_AGE_MS': '仅限制长期盈利保护启用时间，默认 14400 秒（4 小时）；0 表示无时间等待。仍需满足峰值收益启用门槛。',
             'cfg-STOPLOSS_CONFIRMATION_CHECKS': '止损触发前需要连续确认的次数。',
-            'cfg-PRICE_STOP_CONFIRMATION_CHECKS': '价位止损触发前需要连续确认的次数；1表示触价立即执行。',
             'cfg-STOPLOSS_STATUS_LOG_EVERY': '每隔多少轮止损监控输出一次状态日志。',
             'cfg-PARTIAL_PROFIT_CONFIRMATION_CHECKS': '分批止盈触发前需要连续确认的次数。',
             'cfg-TRAILING_PEAK_HOLD_MS': '峰值盈利保持窗口，用于减少移动止盈误触发。',
@@ -9636,7 +9631,6 @@ class TradingMonitor {
             setVal('cfg-STOPLOSS_LONG_PROFIT_MIN_BUFFER_PRICE_PERCENT', { value: Number(cfg.STOPLOSS_LONG_PROFIT_MIN_BUFFER_PRICE_PERCENT?.value ?? 2) / 1 });
             setVal('cfg-STOPLOSS_MEDIUM_PROFIT_MIN_AGE_MS', { value: Number(cfg.STOPLOSS_MEDIUM_PROFIT_MIN_AGE_MS?.value ?? 3600000) / 1000 });
             setVal('cfg-STOPLOSS_LONG_PROFIT_MIN_AGE_MS', { value: Number(cfg.STOPLOSS_LONG_PROFIT_MIN_AGE_MS?.value ?? 14400000) / 1000 });
-            setVal('cfg-PRICE_STOP_CONFIRMATION_CHECKS', cfg.PRICE_STOP_CONFIRMATION_CHECKS);
             setVal('cfg-STOPLOSS_STATUS_LOG_EVERY', cfg.STOPLOSS_STATUS_LOG_EVERY);
             setVal('cfg-PARTIAL_PROFIT_CONFIRMATION_CHECKS', cfg.PARTIAL_PROFIT_CONFIRMATION_CHECKS);
             setVal('cfg-TRAILING_PEAK_HOLD_MS', cfg.TRAILING_PEAK_HOLD_MS);
@@ -9663,37 +9657,6 @@ class TradingMonitor {
             setVal('cfg-FUNDING_RATE_WARNING_PERCENT', cfg.FUNDING_RATE_WARNING_PERCENT);
             setVal('cfg-FUNDING_RATE_CRITICAL_PERCENT', cfg.FUNDING_RATE_CRITICAL_PERCENT);
             setChk('cfg-FUNDING_RATE_TRIGGER_AI_REVIEW', cfg.FUNDING_RATE_TRIGGER_AI_REVIEW);
-            setChk('cfg-TOKENIZED_EQUITY_ENABLED', cfg.TOKENIZED_EQUITY_ENABLED);
-            setVal('cfg-TOKENIZED_EQUITY_PROVIDER', cfg.TOKENIZED_EQUITY_PROVIDER || { value: 'xstocks' });
-            setVal('cfg-TOKENIZED_EQUITY_MODE', cfg.TOKENIZED_EQUITY_MODE || { value: 'paper' });
-            setChk('cfg-TOKENIZED_EQUITY_LIVE_ENABLED', cfg.TOKENIZED_EQUITY_LIVE_ENABLED);
-            setChk('cfg-TOKENIZED_EQUITY_DERIVATIVES_ENABLED', cfg.TOKENIZED_EQUITY_DERIVATIVES_ENABLED);
-            setVal('cfg-TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT', cfg.TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT || { value: 0.1 });
-            setVal('cfg-TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT', cfg.TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT || { value: 0.4 });
-            setVal('cfg-TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS', cfg.TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS || { value: 72 });
-            setVal('cfg-TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT', cfg.TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT || { value: 0.05 });
-            setVal('cfg-XSTOCKS_API_BASE_URL', cfg.XSTOCKS_API_BASE_URL || { value: 'https://api.xstocks.fi/api/v2' });
-            setVal('cfg-TOKENIZED_EQUITY_WATCHLIST', cfg.TOKENIZED_EQUITY_WATCHLIST || { value: 'AAPLx,NVDAx,SPYx' });
-            setChk('cfg-TOKENIZED_EQUITY_SYNC_ENABLED', cfg.TOKENIZED_EQUITY_SYNC_ENABLED || { value: 'true' });
-            setVal('cfg-TOKENIZED_EQUITY_SYNC_INTERVAL_MS', cfg.TOKENIZED_EQUITY_SYNC_INTERVAL_MS || { value: 60000 });
-            setVal('cfg-TOKENIZED_EQUITY_REFERENCE_PROVIDER', cfg.TOKENIZED_EQUITY_REFERENCE_PROVIDER || { value: 'stooq' });
-            setVal('cfg-TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES', cfg.TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES || { value: 30 });
-            setChk('cfg-TOKENIZED_EQUITY_AUTO_PAPER_ENABLED', cfg.TOKENIZED_EQUITY_AUTO_PAPER_ENABLED);
-            setVal('cfg-TOKENIZED_EQUITY_AUTO_MIN_GRADE', cfg.TOKENIZED_EQUITY_AUTO_MIN_GRADE || { value: 'S' });
-            setVal('cfg-TOKENIZED_EQUITY_AUTO_POSITION_PCT', cfg.TOKENIZED_EQUITY_AUTO_POSITION_PCT || { value: 0.03 });
-            setVal('cfg-TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT', cfg.TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT || { value: 100 });
-            setVal('cfg-TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES', cfg.TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES || { value: 240 });
-            setChk('cfg-TOKENIZED_EQUITY_REBALANCE_ENABLED', cfg.TOKENIZED_EQUITY_REBALANCE_ENABLED);
-            setVal('cfg-TOKENIZED_EQUITY_REBALANCE_MODE', cfg.TOKENIZED_EQUITY_REBALANCE_MODE || { value: 'suggest_only' });
-            setVal('cfg-TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT', cfg.TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT || { value: 0.02 });
-            setVal('cfg-TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT', cfg.TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT || { value: 10 });
-            setVal('cfg-TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT', cfg.TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT || { value: 100 });
-            setVal('cfg-TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON', cfg.TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON || { value: '[{"symbol":"AAPLx","targetPct":0.10},{"symbol":"NVDAx","targetPct":0.10},{"symbol":"SPYx","targetPct":0.20}]' });
-            setChk('cfg-TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED', cfg.TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED || { value: 'true' });
-            setVal('cfg-TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT', cfg.TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT || { value: 0.15 });
-            setVal('cfg-TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT', cfg.TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT || { value: 0.08 });
-            setVal('cfg-TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS', cfg.TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS || { value: 720 });
-            setVal('cfg-TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT', cfg.TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT || { value: 0.08 });
             // 回测模拟范围
             setChk('cfg-BACKTEST_SIMULATE_PARTIAL_PROFIT', cfg.BACKTEST_SIMULATE_PARTIAL_PROFIT);
             setChk('cfg-BACKTEST_SIMULATE_TRAILING_STOP', cfg.BACKTEST_SIMULATE_TRAILING_STOP);
@@ -10510,7 +10473,6 @@ class TradingMonitor {
             STOPLOSS_LONG_PROFIT_MIN_BUFFER_PRICE_PERCENT: Number(val('cfg-STOPLOSS_LONG_PROFIT_MIN_BUFFER_PRICE_PERCENT')) * 1,
             STOPLOSS_MEDIUM_PROFIT_MIN_AGE_MS: Number(val('cfg-STOPLOSS_MEDIUM_PROFIT_MIN_AGE_MS')) * 1000,
             STOPLOSS_LONG_PROFIT_MIN_AGE_MS: Number(val('cfg-STOPLOSS_LONG_PROFIT_MIN_AGE_MS')) * 1000,
-            PRICE_STOP_CONFIRMATION_CHECKS: Number(val('cfg-PRICE_STOP_CONFIRMATION_CHECKS') || '0') || 1,
             STOPLOSS_STATUS_LOG_EVERY: Number(val('cfg-STOPLOSS_STATUS_LOG_EVERY') || '0') || 10,
             PARTIAL_PROFIT_CONFIRMATION_CHECKS: Number(val('cfg-PARTIAL_PROFIT_CONFIRMATION_CHECKS') || '0') || 3,
             TRAILING_PEAK_HOLD_MS: Number(val('cfg-TRAILING_PEAK_HOLD_MS') || '0') || 120000,
@@ -10532,37 +10494,6 @@ class TradingMonitor {
             FUNDING_RATE_WARNING_PERCENT: Number(val('cfg-FUNDING_RATE_WARNING_PERCENT') || '0') || -0.5,
             FUNDING_RATE_CRITICAL_PERCENT: Number(val('cfg-FUNDING_RATE_CRITICAL_PERCENT') || '0') || -1.0,
             FUNDING_RATE_TRIGGER_AI_REVIEW: document.getElementById('cfg-FUNDING_RATE_TRIGGER_AI_REVIEW')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_PROVIDER: val('cfg-TOKENIZED_EQUITY_PROVIDER') || 'xstocks',
-            TOKENIZED_EQUITY_MODE: val('cfg-TOKENIZED_EQUITY_MODE') || 'paper',
-            TOKENIZED_EQUITY_LIVE_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_LIVE_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_DERIVATIVES_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_DERIVATIVES_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT: Number(val('cfg-TOKENIZED_EQUITY_MAX_SYMBOL_EXPOSURE_PCT') || '0') || 0.1,
-            TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT: Number(val('cfg-TOKENIZED_EQUITY_MAX_TOTAL_EXPOSURE_PCT') || '0') || 0.4,
-            TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS: Number(val('cfg-TOKENIZED_EQUITY_PROOF_MAX_AGE_HOURS') || '0') || 72,
-            TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT: Number(val('cfg-TOKENIZED_EQUITY_MAX_PRICE_DEVIATION_PCT') || '0') || 0.05,
-            XSTOCKS_API_BASE_URL: val('cfg-XSTOCKS_API_BASE_URL') || 'https://api.xstocks.fi/api/v2',
-            TOKENIZED_EQUITY_WATCHLIST: val('cfg-TOKENIZED_EQUITY_WATCHLIST') || 'AAPLx,NVDAx,SPYx',
-            TOKENIZED_EQUITY_SYNC_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_SYNC_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_SYNC_INTERVAL_MS: Number(val('cfg-TOKENIZED_EQUITY_SYNC_INTERVAL_MS') || '0') || 60000,
-            TOKENIZED_EQUITY_REFERENCE_PROVIDER: val('cfg-TOKENIZED_EQUITY_REFERENCE_PROVIDER') || 'stooq',
-            TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES: Number(val('cfg-TOKENIZED_EQUITY_REFERENCE_MAX_AGE_MINUTES') || '0') || 30,
-            TOKENIZED_EQUITY_AUTO_PAPER_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_AUTO_PAPER_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_AUTO_MIN_GRADE: val('cfg-TOKENIZED_EQUITY_AUTO_MIN_GRADE') || 'S',
-            TOKENIZED_EQUITY_AUTO_POSITION_PCT: Number(val('cfg-TOKENIZED_EQUITY_AUTO_POSITION_PCT') || '0') || 0.03,
-            TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT: Number(val('cfg-TOKENIZED_EQUITY_AUTO_MAX_ORDER_USDT') || '0') || 100,
-            TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES: Number(val('cfg-TOKENIZED_EQUITY_AUTO_COOLDOWN_MINUTES') || '0') || 240,
-            TOKENIZED_EQUITY_REBALANCE_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_REBALANCE_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_REBALANCE_MODE: val('cfg-TOKENIZED_EQUITY_REBALANCE_MODE') || 'suggest_only',
-            TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT: Number(val('cfg-TOKENIZED_EQUITY_REBALANCE_DRIFT_PCT') || '0') || 0.02,
-            TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT: Number(val('cfg-TOKENIZED_EQUITY_REBALANCE_MIN_TRADE_USDT') || '0') || 10,
-            TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT: Number(val('cfg-TOKENIZED_EQUITY_REBALANCE_MAX_SUGGESTION_USDT') || '0') || 100,
-            TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON: val('cfg-TOKENIZED_EQUITY_TARGET_WEIGHTS_JSON') || '[{"symbol":"AAPLx","targetPct":0.10},{"symbol":"NVDAx","targetPct":0.10},{"symbol":"SPYx","targetPct":0.20}]',
-            TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED: document.getElementById('cfg-TOKENIZED_EQUITY_EXIT_SUGGESTIONS_ENABLED')?.checked ? 'true' : 'false',
-            TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT: Number(val('cfg-TOKENIZED_EQUITY_EXIT_TAKE_PROFIT_PCT') || '0') || 0.15,
-            TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT: Number(val('cfg-TOKENIZED_EQUITY_EXIT_STOP_LOSS_PCT') || '0') || 0.08,
-            TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS: Number(val('cfg-TOKENIZED_EQUITY_EXIT_MAX_HOLD_HOURS') || '0') || 720,
-            TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT: Number(val('cfg-TOKENIZED_EQUITY_EXIT_MAX_PRICE_DEVIATION_PCT') || '0') || 0.08,
             // 回测模拟范围
             BACKTEST_SIMULATE_PARTIAL_PROFIT: document.getElementById('cfg-BACKTEST_SIMULATE_PARTIAL_PROFIT')?.checked ? 'true' : 'false',
             BACKTEST_SIMULATE_TRAILING_STOP: document.getElementById('cfg-BACKTEST_SIMULATE_TRAILING_STOP')?.checked ? 'true' : 'false',

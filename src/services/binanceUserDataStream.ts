@@ -68,8 +68,8 @@ export function parseBinanceUserDataPayload(raw: unknown): ParsedUserStreamSigna
   if (eventType === "ACCOUNT_UPDATE") {
     const reason = String(msg.a?.m || "ACCOUNT_UPDATE");
     const posUpdates = Array.isArray(msg.a?.P) ? msg.a.P : [];
-    const symbols = Array.from(
-      new Set(
+    const symbols: string[] = Array.from(
+      new Set<string>(
         posUpdates
           .map((p: any) => String(p?.s || "").trim().toUpperCase())
           .filter(Boolean),
@@ -323,7 +323,13 @@ class BinanceUserDataStreamService {
       ws.on("message", (raw: WebSocket.Data) => {
         if (!this.running) return;
         try {
-          const text = typeof raw === "string" ? raw : raw.toString("utf8");
+          const text = typeof raw === "string"
+            ? raw
+            : Buffer.isBuffer(raw)
+              ? raw.toString("utf8")
+              : Array.isArray(raw)
+                ? Buffer.concat(raw).toString("utf8")
+                : Buffer.from(raw).toString("utf8");
           const parsed = JSON.parse(text);
           this.handleParsedMessage(parsed);
         } catch (err) {

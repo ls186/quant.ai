@@ -12,6 +12,7 @@ import {
 	getAiLoopMaxPositions,
 } from "../quant/quantPositionOwnership";
 import { tradeExitContext } from "../quant/exitContext";
+import { isPositionAutoManagePaused } from "../quant/executionContext";
 import { getRuntimeNumber } from "../utils/runtimeConfig";
 import { RISK_PARAMS } from "../config/riskParams";
 import {
@@ -437,6 +438,7 @@ export async function executePortfolio(
 			if (
 				!current ||
 				current.source !== "llm" ||
+				isPositionAutoManagePaused(current.intent_note) ||
 				positionFingerprint(current) !== exit.fingerprint ||
 				!p.manageable ||
 				!s.exitPermission?.allowed ||

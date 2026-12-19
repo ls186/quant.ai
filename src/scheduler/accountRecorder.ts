@@ -20,8 +20,6 @@
  * Account Recorder - Record account assets every 10 minutes
  * 账户资产记录器 - 每10分钟记录一次账户资产（包含未实现盈亏）
  */
-import { createSerialTaskScheduler, type SerialTaskScheduler } from "../utils/serialScheduler";
-import { registerAdvancedReload } from "../utils/advancedSettingsRuntime";
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
@@ -104,24 +102,3 @@ export async function recordAccountAssets(skipLog: boolean = false, accountSnaps
     return null;
   }
 }
-
-/**
- * Start account recorder
- * 启动账户资产记录器
- */
-const recordIntervalMs = () => Math.max(1, Number(process.env.ACCOUNT_RECORD_INTERVAL_MINUTES || "10")) * 60_000;
-let accountTask: SerialTaskScheduler | null = null;
-export function startAccountRecorder() {
-  if (!accountTask) accountTask = createSerialTaskScheduler({
-    name: "account-recorder", intervalMs: recordIntervalMs(),
-    task: async () => { await recordAccountAssets(); },
-    onError: error => logger.error("账户记录失败", error),
-  });
-  if (!accountTask.getStatus().stopped) return;
-  accountTask.updateInterval(recordIntervalMs());
-  accountTask.start({ runImmediately: true });
-}
-export function stopAccountRecorder() { accountTask?.stop(); }
-registerAdvancedReload("account-recorder", updates => () => {
-  if (updates.ACCOUNT_RECORD_INTERVAL_MINUTES !== undefined) accountTask?.updateInterval(recordIntervalMs());
-});

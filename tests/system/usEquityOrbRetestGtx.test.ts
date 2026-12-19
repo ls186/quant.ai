@@ -39,6 +39,7 @@ async function main() {
 	const breakT = dayBaseUtc + 1_800_000;
 	candles15m.push({ t: breakT, o: 121.2, h: 121.3, l: 120.3, c: 120.4, v: 1200 });
 
+	// 1. Verify legacy ORB 30m is cleanly retired in usEquityQuantEngine
 	const evalNow = breakT + 900_000; // 10:15 EST
 	const session = classifyTokenizedStockSession(new Date(evalNow));
 	const orbEval = evaluateUsEquityQuantSignals({
@@ -55,15 +56,24 @@ async function main() {
 		spreadBps: 2,
 		preFiltered: true,
 	});
-	const sig = orbEval.bestSignal;
-	assert.ok(sig, `Expected ORB signal, got diagnostics: ${JSON.stringify(orbEval.diagnostics)}`);
-	assert.equal(sig.strategy, "orb_30m_regular");
-	assert.equal(sig.side, "short");
-	assert.equal(sig.preferMarketExecution, false, "ORB 30m must allow GTX retest instead of forcing market chase");
-	// ORL=121.00, orRange=1.50 -> ORL - 0.05*1.50 = 120.925 -> aligned up to 120.93
-	assert.equal(sig.suggestedLimitPrice, 120.93, `Expected OR-edge retest limit 120.93, got ${sig.suggestedLimitPrice}`);
-	assert.ok(sig.limitStopLoss && sig.limitStopLoss > sig.stopLoss, "limitStopLoss must be anchored to suggestedLimitPrice");
-	assert.ok(sig.limitTakeProfit && sig.limitTakeProfit > sig.takeProfit, "limitTakeProfit must be anchored to suggestedLimitPrice");
+	assert.equal(orbEval.bestSignal, null, "Legacy orb_30m_regular must remain retired");
+	assert.equal(orbEval.diagnostics[0]?.enabled, false);
+
+	// Synthetic OR-edge retest signal fixture to verify planner GTX enforcement & side-conflict guard
+	const sig: any = {
+		strategy: "orb_30m_regular",
+		symbol: "NVDAUSDT",
+		side: "short",
+		entry: 120.4,
+		stopLoss: 122.5,
+		takeProfit: 115.78,
+		score: 78,
+		preferMarketExecution: false,
+		suggestedLimitPrice: 120.93,
+		limitStopLoss: 122.9,
+		limitTakeProfit: 116.6,
+		reason: "synthetic OR-edge retest fixture",
+	};
 
 	// 2. Verify planner enforces OR-edge GTX when restingLimitEnabled=true (even if LLM returns execution="market")
 	const mockSnapshot: any = {

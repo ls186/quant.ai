@@ -24,6 +24,11 @@ export function refreshQuantPaperPositions() {
 	inflight = (async () => {
 		await initQuantStorage();
 		const positions = await db.execute("SELECT p.*,e.payload AS entry_payload FROM quant_paper_positions p LEFT JOIN quant_events e ON e.id=p.id WHERE p.status='open'");
+		if (positions.rows.length === 0) {
+			scheduler?.updateInterval(60_000);
+			return { unrealizedLoss: 0, errors: [] };
+		}
+		scheduler?.updateInterval(5_000);
 		let unrealizedLoss = 0;
 		const errors: string[] = [];
 		const accountSource=quantSimulationSource();

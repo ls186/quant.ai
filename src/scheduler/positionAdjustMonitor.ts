@@ -39,7 +39,7 @@ import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { createTradeActionIntent, type TradeActionIntent, type TradeActionMonitorOptions } from "../utils/tradeActionArbiter";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { hasPyramidSpacing } from "../utils/pyramidSpacing";
-import { isMultiQuantPosition, shouldBypassDynamicPositionAdjust } from "../quant/executionContext";
+import { isMultiQuantPosition, isPositionAutoManagePaused, shouldBypassDynamicPositionAdjust } from "../quant/executionContext";
 export { shouldBypassDynamicPositionAdjust } from "../quant/executionContext";
 import { tradeExitContext, capturePositionExitBasis } from "../quant/exitContext";
 
@@ -266,7 +266,7 @@ async function runRecoveryExitIfNeeded(input: {
 	if (!exitReview.executable) return false;
 	const closePercentage = Math.max(0, Math.min(100, exitReview.finalPercentage || 100));
 
-	const lock = tryAcquireSymbolActionLock(position.symbol, "loss-reduce-recovery-exit");
+	const lock = tryAcquireSymbolActionLock(input.actionKey, "loss-reduce-recovery-exit");
 	if (!lock) return false;
 	try {
 		input.intents?.push(createTradeActionIntent({
@@ -411,7 +411,7 @@ async function runLowEfficiencyExitIfNeeded(input: {
 	if (!exitReview.executable) return false;
 	const closePercentage = Math.max(0, Math.min(100, exitReview.finalPercentage || 100));
 
-	const lock = tryAcquireSymbolActionLock(input.position.symbol, "low-efficiency-exit");
+	const lock = tryAcquireSymbolActionLock(input.actionKey, "low-efficiency-exit");
 	if (!lock) return false;
 	try {
 		input.intents?.push(createTradeActionIntent({
@@ -506,13 +506,13 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 		`);
 		const logicalPositions = composeLogicalMonitorPositions(active, dbRes.rows as any[]);
 		const pureRangeExitEnabled =
-			(await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "false")).trim().toLowerCase() === "true";
+			(await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "true")).trim().toLowerCase() === "true";
 		const trendCache = new Map<string, Promise<TrendSnapshot>>();
 		const quantoCache = new Map<string, Promise<number>>();
 		const actedSymbols = new Set<string>();
 
 		for (const position of logicalPositions) {
-			if (!position.localRow || isExternalObserveOnlyPosition(position.localRow)) continue;
+			if (!position.localRow || isExternalObserveOnlyPosition(position.localRow) || isPositionAutoManagePaused(position.localRow?.intent_note)) continue;
 			const { symbol, side, quantity, entryPrice, currentPrice, leverage } = position;
 			const now = Date.now();
 			const actionKey = position.key;
@@ -534,6 +534,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 			const riskProfile = normalizePositionRiskProfile(position.riskProfile);
 			const timeHorizon = normalizePositionTimeHorizon(position.timeHorizon, riskProfile);
 			const effParams = await getEffectiveRiskParams(applyPositionProfileToParams(getStrategyParams(getTradingStrategy()), riskProfile), symbol);
+			if (effParams.enableCodeLevelProtection === false) continue;
 			const cooldownMs = getCooldownMs(effParams);
 			const lastAddAt=Date.parse(String(position.localRow?.last_add_at||""));
 			if (inCooldown(actionKey, cooldownMs, now) || (Number.isFinite(lastAddAt) && now-lastAddAt<cooldownMs)) continue;
@@ -610,7 +611,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 				} else {
 					const addQty = await calcAddQuantity(exchangeClient, symbol, currentPrice, leverage, effParams, layerIndex, quantity, quantoMultiplier);
 					if (addQty > 0) {
-						const lock = tryAcquireSymbolActionLock(symbol, "pyramid-add");
+						const lock = tryAcquireSymbolActionLock(actionKey, "pyramid-add");
 						if (!lock) continue;
 						try {
 							tradeActionIntents.push(createTradeActionIntent({
@@ -805,7 +806,7 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 				continue;
 			}
 
-			const lock = tryAcquireSymbolActionLock(symbol, "dynamic-reduce");
+			const lock = tryAcquireSymbolActionLock(actionKey, "dynamic-reduce");
 			if (!lock) continue;
 			try {
 				tradeActionIntents.push(createTradeActionIntent({

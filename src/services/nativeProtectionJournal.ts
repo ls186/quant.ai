@@ -65,6 +65,51 @@ export async function closeNativeProtectionJournal(db: Client, environment: stri
     args: [Date.now(), environment, details.contract, details.id] });
 }
 
+/**
+ * Record an exchange-side manually replaced protective stop as verified in the immutable journal
+ * so portfolio capture and risk verification stay aligned with the active exchange stop.
+ */
+export async function recordVerifiedExternalNativeProtection(
+  db: Client,
+  environment: string,
+  details: ProtectiveStopDetails,
+): Promise<void> {
+  if (
+    environment !== quantEnvironment().id ||
+    !details.active ||
+    !details.id ||
+    !details.contract ||
+    (details.side !== "long" && details.side !== "short") ||
+    !(typeof details.triggerPrice === "number" && Number.isFinite(details.triggerPrice) && details.triggerPrice > 0)
+  ) {
+    return;
+  }
+  await initNativeProtectionJournal(db);
+  const existing = await db.execute({
+    sql: `SELECT order_id, price FROM native_protection_intents
+      WHERE environment=? AND contract=? AND side=? AND status='verified'
+      ORDER BY updated_at DESC LIMIT 1`,
+    args: [environment, details.contract, details.side],
+  });
+  const top = existing.rows[0];
+  if (top && String(top.order_id || "") === details.id && Math.abs(Number(top.price) - details.triggerPrice) <= 1e-8) {
+    return;
+  }
+  const now = Date.now();
+  await db.batch([
+    {
+      sql: `UPDATE native_protection_intents SET status='closed', updated_at=?
+        WHERE environment=? AND contract=? AND side=? AND status='verified'`,
+      args: [now, environment, details.contract, details.side],
+    },
+    {
+      sql: `INSERT INTO native_protection_intents(client_id,environment,contract,side,price,created_at,order_id,status,updated_at)
+        VALUES(?,?,?,?,?,?,?,'verified',?)`,
+      args: [newNativeProtectionId(), environment, details.contract, details.side, details.triggerPrice, now, details.id, now],
+    },
+  ], "write");
+}
+
 export function nativeProtectionStateWrite(key: string, state: unknown): InStatement {
   return { sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
     args: [key, JSON.stringify(state), new Date().toISOString()] };

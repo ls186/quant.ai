@@ -1,6 +1,7 @@
-import { calculateSoftStopThreshold, nextAccumulatedConfirmation, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
+import { calculateSoftStopThreshold, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
+import { calculatePnlPercent } from "../utils/indicators";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
-import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hTrendPosition, resolvePositionMonitorOwnership } from "../quant/executionContext";
+import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hKeltnerPosition, isMidTerm4hTrendPosition, isPositionAutoManagePaused, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { readQuantExitPolicy, quantExitAtPrice } from "../quant/exitPolicy";
 import { capturePositionExitBasis, tradeExitContext, VALIDATION_PROFIT_EXIT_REASON, type PositionExitBasis } from "../quant/exitContext";
 import { readValidationProfitExit } from "../quant/validationProfitExit";
@@ -83,7 +84,7 @@ import {
   evaluateScalpFifteenMinuteExitTrigger,
   evaluateScalpLiveExitTrigger,
   scalpHoldingHours,
-} from "../scanner/scalpQuantLiveRisk";
+} from "../quant/scalpLiveRisk";
 
 const logger = createLogger({
   name: "stop-loss-monitor",
@@ -94,57 +95,6 @@ const dbClient = createClient({
   url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
 });
 
-async function deleteSystemKV(key: string) {
-  try {
-    await dbClient.execute({ sql: "DELETE FROM system_config WHERE key = ?", args: [key] });
-  } catch {}
-}
-
-/**
- * 根据杠杆倍数确定止损阈值
- * 直接使用策略的 stopLoss 配置，根据杠杆范围映射到 low/mid/high
- */
-async function getStopLossThreshold(leverage: number, symbol: string, riskProfile?: ReturnType<typeof normalizePositionRiskProfile>): Promise<{ threshold: number; level: string; description: string }> {
-  if (riskProfile) {
-    return getPositionStopLossThreshold(riskProfile, leverage);
-  }
-  const strategy = getTradingStrategy();
-  const params = await getEffectiveProtectionParams(getStrategyParams(strategy), symbol);
-  
-  if (!params.stopLoss) {
-    throw new Error("止损配置不存在");
-  }
-  
-  // 根据杠杆范围自动映射到 low/mid/high
-  // 低杠杆：leverageMin ~ leverageMin + (leverageMax - leverageMin) * 0.33
-  // 中杠杆：低杠杆上限 + 1 ~ leverageMin + (leverageMax - leverageMin) * 0.67
-  // 高杠杆：中杠杆上限 + 1 ~ leverageMax
-  const levMin = params.leverageMin;
-  const levMax = params.leverageMax;
-  const lowThreshold = Math.ceil(levMin + (levMax - levMin) * 0.33);
-  const midThreshold = Math.ceil(levMin + (levMax - levMin) * 0.67);
-  
-  if (leverage > midThreshold) {
-    return {
-      threshold: params.stopLoss.high,
-      level: "高杠杆",
-      description: `${midThreshold + 1}倍以上杠杆，亏损 ${params.stopLoss.high}% 时止损`,
-    };
-  } else if (leverage > lowThreshold) {
-    return {
-      threshold: params.stopLoss.mid,
-      level: "中杠杆",
-      description: `${lowThreshold + 1}-${midThreshold}倍杠杆，亏损 ${params.stopLoss.mid}% 时止损`,
-    };
-  } else {
-    return {
-      threshold: params.stopLoss.low,
-      level: "低杠杆",
-      description: `${levMin}-${lowThreshold}倍杠杆，亏损 ${params.stopLoss.low}% 时止损`,
-    };
-  }
-}
-
 // 持仓监控记录：symbol -> { checkCount, lastCheckTime }
 const positionMonitorHistory = new Map<string, {
   lastCheckTime: number;
@@ -154,19 +104,9 @@ const positionMonitorHistory = new Map<string, {
 // 连续确认计数（避免一次抖动就止损）
 const pendingStopLoss = new Map<string, TimedStopConfirmation>();
 const pendingStopLossTiming = new Map<string, { firstConfirmationAt: number | null; lastConfirmationAt: number; lastRecoveryAt: number | null }>();
-const pendingPriceStopLoss = new Map<string, number>();
 
 let monitorInterval: NodeJS.Timeout | null = null;
 let isRunning = false;
-
-/**
- * 检查当前策略是否启用代码级止损
- */
-function isStopLossEnabled(): boolean {
-  const strategy = getTradingStrategy();
-  const params = getStrategyParams(strategy);
-  return true; // 固定价格和灾难止损始终启用。
-}
 
 /**
  * 获取止损配置（用于日志输出）
@@ -198,16 +138,6 @@ function getStopLossConfig() {
       threshold: params.stopLoss.high,
     },
   };
-}
-
-/**
- * 计算持仓盈亏百分比（考虑杠杆）
- */
-function calculatePnlPercent(entryPrice: number, currentPrice: number, side: string, leverage: number): number {
-  const priceChangePercent = entryPrice > 0 
-    ? ((currentPrice - entryPrice) / entryPrice * 100 * (side === 'long' ? 1 : -1))
-    : 0;
-  return priceChangePercent * leverage;
 }
 
 /**
@@ -326,7 +256,6 @@ async function executeStopLossClose(
 
     // 6. 从内存中清除记录，并清除监控缓存（避免同币种再次开仓时使用旧 ATR 数据）
     positionMonitorHistory.delete(positionUid || `${symbol}:${side}`);
-    pendingPriceStopLoss.delete(positionUid || `${symbol}:${side}`);
     clearMonitoringCache(contract);
 
     return true;
@@ -358,6 +287,8 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     if (activePositions.length === 0) {
       // 清空内存记录
       positionMonitorHistory.clear();
+  pendingStopLoss.clear();
+  pendingStopLossTiming.clear();
       pendingStopLoss.clear();
       pendingStopLossTiming.clear();
       return tradeActionIntents;
@@ -375,7 +306,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     `);
     const logicalPositions = composeLogicalMonitorPositions(activePositions, dbResult.rows as any[]);
     const pureRangeExitEnabled =
-      (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "false")).trim().toLowerCase() === "true";
+      (await getRuntimeString("QUANT_RANGE_PURE_EXIT_ENABLED", process.env.QUANT_RANGE_PURE_EXIT_ENABLED || "true")).trim().toLowerCase() === "true";
     const validationChecks: Array<{ position: (typeof logicalPositions)[number]; expiresAt: number;
       close: typeof executeStopLossClose; hardPnl: number; threshold: number }> = [];
 
@@ -497,7 +428,9 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       }
       const policyMaxHours = Math.min(cycleExitRisk?.maxHoldingHours ?? Infinity, policyHoldingHours);
       const manualTimeout = resolveManualTimeoutOverride(logicalPosition.localRow?.intent_note, policyMaxHours, openedAt);
-      const maxHoldingHours = manualTimeout.disableAutoTimeout ? Infinity : manualTimeout.effectiveMaxHoldingHours;
+      const isPausedAutoManage = isPositionAutoManagePaused(logicalPosition.localRow?.intent_note);
+      const isKeltner4h = isMidTerm4hKeltnerPosition(logicalPosition.localRow?.intent_note, logicalPosition.localRow?.opened_strategy);
+      const maxHoldingHours = (manualTimeout.disableAutoTimeout || isPausedAutoManage || isKeltner4h) ? Infinity : manualTimeout.effectiveMaxHoldingHours;
       if (openedAt > 0 && Number.isFinite(maxHoldingHours) && maxHoldingHours > 0) {
         const holdingHours = (now - openedAt) / 3600000;
         if (holdingHours >= maxHoldingHours) {
@@ -556,9 +489,9 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         }
       }
 
-      // 中文注释：保本线重锚处理（加仓后将止损价调整到入场价附近）
+      // 中文注释：保本线重锚处理（仅加仓后未设人工保护时生效，严格单向收紧，绝不把一键保本/更紧止损拉回亏损区）
       const breakevenFlag = logicalPosition.breakevenReanchorFlag;
-      if (breakevenFlag === 1 && paramsBase.enableCodeLevelProtection) {
+      if (breakevenFlag === 1 && paramsBase.enableCodeLevelProtection && !isPausedAutoManage) {
         // 获取策略配置，判断是否启用加仓后保本线
         const effParams = effectiveParamsForPosition;
         const runtimeBreakevenEnabled = (
@@ -581,34 +514,36 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
             ? dbEntry - buffer  // 做多：止损价略低于入场价
             : dbEntry + buffer; // 做空：止损价略高于入场价
 
-          // 只有当前盈利时才移动止损到保本线（避免亏损状态下锁定亏损）
+          // 严格单向防退化：若存在人工保护或当前止损已比 breakevenStopPrice 更紧，清除标记并跳过，禁止放宽止损
+          const curStop = Number(logicalPosition.stopLoss);
+          const alreadyTighter =
+            Number.isFinite(curStop) && curStop > 0 &&
+            (side === "long" ? curStop >= breakevenStopPrice : curStop <= breakevenStopPrice);
+          let hasManualProt = false;
+          try {
+            const parsed = logicalPosition.localRow?.intent_note ? JSON.parse(String(logicalPosition.localRow.intent_note)) : null;
+            hasManualProt = Boolean(parsed && typeof parsed === "object" && parsed.manualProtection && typeof parsed.manualProtection === "object");
+          } catch {}
+
+          // 只有当前盈利且确实收紧止损时才移动止损到保本线
           const pnlNow = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
-          if (pnlNow > 0) {
+          if (hasManualProt || alreadyTighter) {
             try {
-              let nextNoteStr: string | undefined;
-              try {
-                const parsed = logicalPosition.localRow?.intent_note ? JSON.parse(String(logicalPosition.localRow.intent_note)) : null;
-                if (parsed && typeof parsed === "object" && parsed.manualProtection && typeof parsed.manualProtection === "object") {
-                  parsed.manualProtection.stopLoss = breakevenStopPrice;
-                  parsed.manualProtection.updatedAt = new Date().toISOString();
-                  nextNoteStr = JSON.stringify(parsed);
-                }
-              } catch {}
-              if (nextNoteStr !== undefined) {
-                await dbClient.execute({
-                  sql: positionUid
-                    ? "UPDATE positions SET stop_loss = ?, intent_note = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
-                    : "UPDATE positions SET stop_loss = ?, intent_note = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
-                  args: [breakevenStopPrice, nextNoteStr, positionUid || logicalPosition.localRow?.id || null],
-                });
-              } else {
-                await dbClient.execute({
-                  sql: positionUid
-                    ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
-                    : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
-                  args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
-                });
-              }
+              await dbClient.execute({
+                sql: positionUid
+                  ? "UPDATE positions SET breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                  : "UPDATE positions SET breakeven_reanchor_flag = 0 WHERE id = ?",
+                args: [positionUid || logicalPosition.localRow?.id || null],
+              });
+            } catch {}
+          } else if (pnlNow > 0) {
+            try {
+              await dbClient.execute({
+                sql: positionUid
+                  ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                  : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
+                args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
+              });
               logger.warn(`【保本线重锚】${symbol} 加仓后止损价已调整至保本线: ${breakevenStopPrice.toFixed(4)} (入场价: ${dbEntry.toFixed(4)}, 缓冲: ${bufferPct.toFixed(3)}%)`);
               // 更新本地缓存以便本周期使用新止损价
               logicalPosition.stopLoss = breakevenStopPrice;
@@ -661,8 +596,24 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       let cycleTarget = false;
       let midTerm4hTarget = false;
       let manualTarget = false;
+      // 实盘已挂有交易所原生 TAKE_PROFIT_MARKET 时，本地 10s 监控增加 0.15% 越过缓冲，避免同秒竞态报 -2022
+      let tpBufferMult = 0;
+      if (Number.isFinite(tpPrice) && Number(tpPrice) > 0) {
+        try {
+          const tpCfg = await dbClient.execute({
+            sql: "SELECT value FROM system_config WHERE key = ?",
+            args: [`safety:native_tp:${symbol}_USDT:${side}`],
+          });
+          if (tpCfg.rows[0]?.value) {
+            const parsedTp = JSON.parse(String(tpCfg.rows[0].value));
+            if (parsedTp?.id) tpBufferMult = 0.0015;
+          }
+        } catch {}
+      }
       const hitTpPrice = Number.isFinite(tpPrice) && Number(tpPrice) > 0 &&
-        (side === "long" ? currentPrice >= Number(tpPrice) : currentPrice <= Number(tpPrice));
+        (side === "long"
+          ? currentPrice >= Number(tpPrice) * (1 + tpBufferMult)
+          : currentPrice <= Number(tpPrice) * (1 - tpBufferMult));
       if (positionUid && hitTpPrice && hasManualTakeProfit) {
         manualTarget = true;
       } else if (positionUid && ["medium_term", "long_term"].includes(riskProfile) && hitTpPrice) {
@@ -671,11 +622,15 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         } else {
           try {
             cycleTarget = !!await findPositionCycleOwner(dbClient, logicalPosition.localRow!);
-            // Retain the observed target even if another reduction currently owns the lock or cooldown.
-            if (cycleTarget) await requestPositionExit(dbClient, { ...logicalPosition.localRow! }, {
-              source: "stop_loss_monitor", reason: "take_profit",
-              metadata: { triggerType: "price", triggerPrice: tpPrice, currentPrice, riskProfile },
-            });
+            // Retain the observed target via exit queue only (avoid double-closing synchronously in the same tick).
+            if (cycleTarget) {
+              await requestPositionExit(dbClient, { ...logicalPosition.localRow! }, {
+                source: "stop_loss_monitor", reason: "take_profit",
+                metadata: { triggerType: "price", triggerPrice: tpPrice, currentPrice, riskProfile },
+              });
+              markCooldown(actionKey);
+              continue;
+            }
           } catch (error) {
             await latchAccountHalt(dbClient, `candidate_take_profit_ownership:${symbol}:${String(error)}`);
             logger.error("候选止盈归属核验失败，保留原仓等待核对", error);
@@ -683,8 +638,8 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           }
         }
       }
-      if ((scalpExit.triggered && scalpExit.reasonCode === "scalp_take_profit_price") || cycleTarget || midTerm4hTarget || manualTarget) {
-        const targetLabel = manualTarget ? "人工目标" : midTerm4hTarget ? "4H中长线趋势" : cycleTarget ? "中长周期候选" : "短线";
+      if ((scalpExit.triggered && scalpExit.reasonCode === "scalp_take_profit_price") || midTerm4hTarget || manualTarget) {
+        const targetLabel = manualTarget ? "人工目标" : midTerm4hTarget ? "4H中长线趋势" : "短线";
         const cooldownMs = getCooldownMs(effectiveParamsForPosition);
         if (inCooldown(actionKey, cooldownMs, now)) continue;
         const takeProfitPnlPercent = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
@@ -700,7 +655,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           source: "take_profit_price",
           percentage: 100,
           force: true,
-          reasonCode: midTerm4hTarget ? "midterm_4h_take_profit_price" : cycleTarget ? "position_cycle_take_profit_price" : "scalp_take_profit_price",
+          reasonCode: manualTarget ? "manual_take_profit_price" : midTerm4hTarget ? "midterm_4h_take_profit_price" : "scalp_take_profit_price",
           message: `${targetLabel}价格触发止盈 ${String(tpPrice)}`,
           metadata: {
             currentPrice,
@@ -739,83 +694,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         }
         continue;
       }
-      if (Number.isFinite(stopPrice as number) && (stopPrice as number) > 0) {
-        const hitStop = side === 'long' ? (currentPrice <= (stopPrice as number)) : (currentPrice >= (stopPrice as number));
-        if (hitStop) {
-          logger.warn(`${symbol} 触发价位止损: 当前 ${currentPrice.toFixed(4)} 触及 ${String(stopPrice)}`);
-          const needChecks = Math.max(
-            1,
-            Math.floor(await getRuntimeNumber("PRICE_STOP_CONFIRMATION_CHECKS", 1)),
-          );
-          const prev = pendingPriceStopLoss.get(key) || 0;
-          const cur = nextAccumulatedConfirmation(prev, true);
-          pendingPriceStopLoss.set(key, cur);
-          if (cur < needChecks) {
-            logger.info(`${symbol} 价位止损确认中(${cur}/${needChecks})：当前 ${currentPrice.toFixed(4)}，止损价 ${String(stopPrice)}`);
-            continue;
-          }
-          pendingPriceStopLoss.delete(key);
-          // 互斥与冷却保护
-          const cooldownMs = getCooldownMs(effectiveParamsForPosition);
-          if (inCooldown(actionKey, cooldownMs, now)) {
-            continue;
-          }
-          const priceStopPnlPercent = calculatePnlPercent(entryPrice, currentPrice, side, leverage);
-          const stopPricePnlPercent = calculatePnlPercent(entryPrice, stopPrice as number, side, leverage);
-          tradeActionIntents.push(createTradeActionIntent({
-            cycleId: options.cycleId,
-            symbol,
-            side,
-            positionUid,
-            riskProfile: logicalPosition.riskProfile,
-            timeHorizon: logicalPosition.timeHorizon,
-            actionKind: "force_close",
-            source: "stop_loss_price",
-            percentage: 100,
-            force: true,
-            reasonCode: "stop_loss_price",
-            message: `价格触发固定止损 ${String(stopPrice)}`,
-            metadata: {
-              currentPrice,
-              stopPrice,
-              pnlPercent: priceStopPnlPercent,
-              stopPricePnlPercent,
-            },
-          }));
-          const lock = tryAcquireSymbolActionLock(actionKey, "stop-loss-price");
-          if (!lock) {
-            logger.warn(`${symbol} 正在执行其他平仓操作，跳过本次价位止损`);
-            continue;
-          }
-          try {
-            const sideText = side === "long" ? "做多" : "做空";
-            await closeWithRiskObservation(
-              symbol,
-              side,
-              quantity,
-              currentPrice,
-              leverage,
-              priceStopPnlPercent,
-              stopPricePnlPercent,
-              `价位止损(${String(stopPrice)})`,
-              {
-                triggerType: "price",
-                triggerPrice: stopPrice as number,
-                thresholdDisplayText: `${String(stopPrice)} (约${stopPricePnlPercent.toFixed(2)}%)`,
-                triggerConditionText: `当前价格${currentPrice.toFixed(4)}已触及${sideText}价位止损${String(stopPrice)}，当前盈亏${priceStopPnlPercent.toFixed(2)}%`,
-              },
-              positionUid
-            );
-          } finally {
-            releaseSymbolActionLock(lock);
-            markCooldown(actionKey);
-          }
-          continue; // 本持仓已处理
-        } else {
-          pendingPriceStopLoss.delete(key);
-        }
-      }
-      if (riskProfile === "scalp" && openedAt > 0 && !(String(logicalPosition.localRow?.opened_strategy || "").startsWith("multi_quant:") && isMultiQuantPosition(logicalPosition.localRow?.intent_note))) {
+      if (!isPausedAutoManage && riskProfile === "scalp" && openedAt > 0 && !(String(logicalPosition.localRow?.opened_strategy || "").startsWith("multi_quant:") && isMultiQuantPosition(logicalPosition.localRow?.intent_note))) {
         try {
           const contract = `${symbol}_USDT`;
           const candles15m = sharedMarketDataCache.getCachedCandles(
@@ -907,15 +786,12 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         }
       }
 
-      // 中文注释：价位式止盈（仅减仓，不删除持仓；留给 partialProfitMonitor 做分仓）
-      if (Number.isFinite(tpPrice as number) && (tpPrice as number) > 0) {
-        const hitTp = side === 'long' ? (currentPrice >= (tpPrice as number)) : (currentPrice <= (tpPrice as number));
-        if (hitTp) {
-          logger.info(`${symbol} 触发价位止盈提示: 当前 ${currentPrice.toFixed(4)} 触及 ${String(tpPrice)}（由分仓监控处理）`);
-        }
+      // 固定退出、持仓到期和 scalp 结构退出不受软止损开关/等待时间影响；人工暂停托管仓位跳过软 ROI 止损。
+      if (isPausedAutoManage) {
+        pendingStopLoss.delete(key);
+        pendingStopLossTiming.delete(key);
+        continue;
       }
-
-      // 固定退出、持仓到期和 scalp 结构退出不受软止损开关/等待时间影响。
       const stopOwnership = resolvePositionMonitorOwnership({
         pureRangeExitEnabled,
         intentNote: logicalPosition.localRow?.intent_note,
@@ -1138,7 +1014,6 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     for (const key of positionMonitorHistory.keys()) {
       if (!activeKeys.has(key)) {
         positionMonitorHistory.delete(key);
-        pendingPriceStopLoss.delete(key);
         logger.debug(`清理已平仓的记录: ${key}`);
       }
     }
@@ -1153,15 +1028,9 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
  * 启动止损监控（仅限波段策略）
  */
 export function startStopLossMonitor() {
-  // 检查当前策略是否启用代码级止损
   const strategy = getTradingStrategy();
   const params = getStrategyParams(strategy);
-  
-  if (!isStopLossEnabled()) {
-    logger.info(`当前策略 [${params.name}] 未启用代码级止损监控（enableCodeLevelProtection = false）`);
-    return;
-  }
-  
+
   if (isRunning) {
     logger.warn("止损监控已在运行中");
     return;
@@ -1209,7 +1078,8 @@ export function stopStopLossMonitor() {
   }
   
   positionMonitorHistory.clear();
-  pendingPriceStopLoss.clear();
+  pendingStopLoss.clear();
+  pendingStopLossTiming.clear();
   logger.info("止损监控已停止");
 }
 

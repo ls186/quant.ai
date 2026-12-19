@@ -228,87 +228,6 @@ async function main() {
 		"CREATE TABLE system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)",
 	);
 	await initQuantStorage();
-	const { parseAiChoice, advanceAiState, refreshAiSelection, selectWithAi, nextAiAttemptAt } =
-		await import("../../src/quant/aiSelector");
- assert.throws(()=>parseAiChoice("",cfg), /空正文/);
- assert.throws(()=>parseAiChoice('{"strategies":',cfg), /不完整/);
- assert.equal(nextAiAttemptAt({fingerprint:"x",attemptedAt:1000,error:"empty"},cfg),121000);
- assert.equal(nextAiAttemptAt({fingerprint:"x",attemptedAt:1000,error:"empty",consecutiveFailures:9},cfg),301000);
- assert.equal(nextAiAttemptAt({fingerprint:"x",attemptedAt:1000},cfg),1000+cfg.aiRefreshMinutes*60000);
-	const choice = {
-		strategies: ["trend_pullback" as const],
-		direction: "long" as const,
-		confidence: 0.9,
-		entryReadiness:{status:"unknown" as const,reason:"fixture diagnostic"},reason: "uptrend",
-	};
-	assert.deepEqual(parseAiChoice(JSON.stringify(choice), cfg), choice);
-	for (const [bad, message] of [
-		[null, /JSON 对象/],
-		[[choice], /JSON 对象/],
-		[{ ...choice, leverage: 10 }, /未允许的字段/],
-		[{ ...choice, confidence: "0.9" }, /置信度格式无效/],
-		[{ ...choice, confidence: 1.1 }, /置信度格式无效/],
-		[{ ...choice, confidence: -0.1 }, /置信度格式无效/],
-		[{ ...choice, confidence: undefined }, /置信度格式无效/],
-		[{ ...choice, strategies: ["arbitrary"] }, /不支持的策略/],
-		[{ ...choice, strategies: "trend_pullback" }, /必须为数组/],
-		[{ ...choice, strategies: ["trend_pullback", "trend_pullback"] }, /重复策略/],
-		[{ ...choice, direction: "buy" }, /方向无效/],
-		[{ ...choice, reason: "x".repeat(501) }, /理由无效/],
-		[{ ...choice, ruleProfile: "standard" }, /未允许的字段/],
-	] as const)
-		assert.throws(() => parseAiChoice(JSON.stringify(bad), cfg), message);
-	assert.throws(() => parseAiChoice(JSON.stringify(choice), { ...cfg, strategies: ["range_reversion"] }), /未启用的策略/);
-	assert.throws(() => parseAiChoice(JSON.stringify({ ...choice, ruleProfile: "aggressive" }), { ...cfg, aiRuleSelection: "bounded" }), /规则档位无效/);
-	assert.equal(parseAiChoice(JSON.stringify({ ...choice, confidence: cfg.aiMinConfidence }), cfg).confidence, cfg.aiMinConfidence);
-	assert(advanceAiState(undefined, parseAiChoice(JSON.stringify({ ...choice, confidence: 0.849 }), cfg), { ...cfg, aiMinConfidence: 0.85 }, Date.now(), "test").lowConfidence);
-	assert.deepEqual(parseAiChoice(JSON.stringify({ ...choice, strategies: [] }), cfg).strategies, []);
-	const alternate = {
-		...choice,
-		strategies: ["range_reversion" as const],
-		direction: "both" as const,
-	};
-	let ai = advanceAiState(undefined, choice, cfg, 100000, "fp");
-	ai = advanceAiState(ai, alternate, cfg, 200000, "fp");
-	assert.deepEqual(ai.active, choice);
-	ai = advanceAiState(
-		ai,
-		alternate,
-		cfg,
-		100000 + cfg.aiMinHoldMinutes * 60000,
-		"fp",
-	);
-	assert.deepEqual(ai.active, alternate);
-	await refreshAiSelection("AI_TEST", cfg, { regime: "trend_up" }, async () =>
-		JSON.stringify(choice),
-	);
-	assert.equal((await selectWithAi("AI_TEST", cfg, {})).source, "ai");
-	await refreshAiSelection("AI_TEST", cfg, {}, async () => {
-		throw new Error("simulated timeout");
-	});
-	assert.equal(
-		(await selectWithAi("AI_TEST", { ...cfg, aiFallback: "pause" }, {}))
-			.strategies.length,
-		0,
-	);
-	assert.equal(
-		(await selectWithAi("AI_TEST", cfg, {})).source,
-		"fallback_rules",
-	);
-	const rejected = await refreshAiSelection("AI_TEST", cfg, {}, async () =>
-		JSON.stringify({ ...choice, confidence: 0.62 }),
-	);
-	assert(rejected.lowConfidence);
-	assert.equal(rejected.error, undefined);
-	assert.match(rejected.notAdoptedReason!, /0\.62.*0\.7/);
-	assert.deepEqual(rejected.active, choice, "Rejected refresh retains the last choice for audit only");
-	assert.equal(rejected.confirmations, 0);
-	const fallback = await selectWithAi("AI_TEST", cfg, {});
-	assert.equal(fallback.source, "fallback_rules", "A rejected refresh must not continue using the old AI choice");
-	assert.deepEqual(fallback.strategies, cfg.strategies);
-	assert.equal(fallback.direction, "both");
-	assert.equal(fallback.ruleProfile, "standard");
-	assert.deepEqual((await selectWithAi("AI_TEST", { ...cfg, aiFallback: "pause" }, {})).strategies, []);
 	const { saveQuantConfig, runMultiQuant, quantStatus } = await import(
 		"../../src/quant/runtime"
 	);
@@ -434,38 +353,6 @@ async function main() {
 	assert.equal(positions.rows[0].status, "closed");
 	assert(Number(positions.rows[0].pnl) > 0);
 	assert((await quantStatus()).summary.length > 0);
- const aiCfg = {...cfg, selection:"ai" as const, aiFallback:"pause" as const};
- await saveQuantConfig(aiCfg);
- await refreshAiSelection("BTC",aiCfg,{},async()=>{throw new Error("empty response");});
- await runMultiQuant([{symbol:"BTC_USDT"}]);
- const beforeRecovery = Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_events WHERE id LIKE 'evaluation:BTC:%:policy:%'")).rows[0].n);
- await refreshAiSelection("BTC",aiCfg,{},async()=>JSON.stringify({...choice,strategies:["volatility_breakout"],direction:"both"}));
- await runMultiQuant([{symbol:"BTC_USDT"}]);
- const afterRecovery = Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_events WHERE id LIKE 'evaluation:BTC:%:policy:%'")).rows[0].n);
- assert.equal(afterRecovery,beforeRecovery+1,"AI recovery must reevaluate the same closed bar");
- const beforeReadinessChange=Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_paper_positions")).rows[0].n);
- await refreshAiSelection("BTC",aiCfg,{},async()=>JSON.stringify({...choice,strategies:["volatility_breakout"],direction:"both",entryReadiness:{status:"ready",reason:"diagnostic changed only"}}));
- await runMultiQuant([{symbol:"BTC_USDT"}]);
- assert.equal(Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_events WHERE id LIKE 'evaluation:BTC:%:policy:%'")).rows[0].n),afterRecovery,"Readiness must not change policy identity or trigger same-bar reexecution");
- assert.equal(Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_paper_positions")).rows[0].n),beforeReadinessChange,"Readiness change must not create duplicate orders");
- const originalCandles=scannerMarketDataCache.getCandles;
- const originalBoundedCandles=scannerMarketDataCache.getCandlesThrough;
- let executionReads=0;
- scannerMarketDataCache.getCandles=async(...args)=>{if(args[1]===aiCfg.timeframe)executionReads++;return originalCandles(...args);};
- scannerMarketDataCache.getCandlesThrough=async(...args)=>{
-   if(args[1]===aiCfg.timeframe)executionReads++;
-   return originalBoundedCandles.call(scannerMarketDataCache,...args);
- };
- await runMultiQuant([{symbol:"BTC_USDT"}]);
- assert.equal(executionReads,0,"An unchanged AI policy and closed bar must skip execution-candle loading");
- assert.equal(Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_events WHERE id LIKE 'evaluation:BTC:%:policy:%'")).rows[0].n),afterRecovery);
- await saveQuantConfig({...aiCfg,minEdgeBps:aiCfg.minEdgeBps+1});
- await runMultiQuant([{symbol:"BTC_USDT"}]);
- assert.equal(executionReads,1,"A full configuration change must reevaluate within the same bar");
- assert.equal(Number((await quantDb.execute("SELECT COUNT(*) AS n FROM quant_events WHERE id LIKE 'evaluation:BTC:%:policy:%'")).rows[0].n),afterRecovery+1);
- scannerMarketDataCache.getCandles=originalCandles;
- scannerMarketDataCache.getCandlesThrough=originalBoundedCandles;
- assert.equal((await quantDb.execute("SELECT * FROM quant_paper_positions")).rows.length,1,"AI policy recovery must not duplicate an existing signal/order");
 	await saveQuantConfig({ ...cfg, mode: "legacy" });
 	assert.equal(await runMultiQuant([]), false);
 	process.env.BINANCE_USE_TESTNET = "false";

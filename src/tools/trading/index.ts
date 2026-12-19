@@ -36,21 +36,6 @@ export {
   getDerivativesTool,
 } from "./marketData";
 
-// 代币化股票影子投资工具
-export {
-  getTokenizedEquityInfoTool,
-  getTokenizedEquityQuoteTool,
-  getTokenizedEquityReferenceTool,
-  getTokenizedEquityHealthTool,
-  getTokenizedEquityAutoPolicyTool,
-  getTokenizedEquityRebalancePolicyTool,
-  getTokenizedEquityRebalancePreviewTool,
-  getTokenizedEquityRiskTool,
-  buyTokenizedEquityPaperTool,
-  sellTokenizedEquityPaperTool,
-  getTokenizedEquityPaperStateTool,
-} from "./tokenizedEquity";
-
 // 美股代币合约专用工具
 export {
   getTokenizedStockContractStatusTool,

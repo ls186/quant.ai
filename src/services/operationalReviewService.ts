@@ -44,7 +44,13 @@ import {
 	evaluateUsEquityQuantSignals,
 	filterEquityCandlesBySession,
 	normalizeEquityCandles,
+	type UsEquityQuantSignal,
+	type UsEquityStrategyCheckDiagnostic,
 } from "./usEquityQuantEngine";
+import {
+	buildRthDailyBarsFromCandles,
+	evaluateIbsRsi2DailySignal,
+} from "./usEquityThreeEngines";
 
 function toIsoSafe(val: unknown): string | null {
 	if (val === null || val === undefined || val === "") return null;
@@ -506,7 +512,7 @@ export function createOperationalReviewService(
 			perf7d: { trades: 0, wins: 0, winRatePct: null, netPnlUsdt: 0, feesUsdt: 0, profitFactor: null },
 			openPositions: 0,
 			activeResting: 0,
-			navTab: "tab-scanner",
+			navTab: "tab-scan",
 		};
 
 		// 5. US Equity Perp Channel + Cross-Asset Protection
@@ -699,7 +705,7 @@ export function createOperationalReviewService(
 				perf7d: summarizePerf(eqClosedPerfRows),
 				openPositions: eqOpenCount,
 				activeResting: eqActiveResting,
-				navTab: "tab-us-equity",
+				navTab: "tab-tokenized-equities",
 			};
 		} catch {
 			// Best-effort
@@ -848,7 +854,56 @@ export function createOperationalReviewService(
 			spreadBps: 3,
 		});
 
-		const candidates = quantEval.signals.map((sig) => {
+		// 三引擎单标的只读预演：实时评估 ibs_rsi2_daily；xsec_momentum / crypto_proxy_zscore 明确标注需跨标的/BTC 联合周期
+		const threeEngineSignals: UsEquityQuantSignal[] = [...quantEval.signals];
+		const threeEngineDiagnostics: UsEquityStrategyCheckDiagnostic[] = [];
+		const rthDaily = buildRthDailyBarsFromCandles(bars1h);
+		for (const strat of settings.enabledStrategies) {
+			if (strat === "ibs_rsi2_daily") {
+				const ibsEval = evaluateIbsRsi2DailySignal({
+					symbol: norm.symbol,
+					rthDailyBars: rthDaily,
+					session,
+					tickSize: 0.01,
+				});
+				if (ibsEval.signal) {
+					threeEngineSignals.push(ibsEval.signal);
+					threeEngineDiagnostics.push({
+						strategy: "ibs_rsi2_daily",
+						enabled: true,
+						triggered: true,
+						score: ibsEval.signal.score,
+						reason: ibsEval.signal.reason,
+					});
+				} else {
+					threeEngineDiagnostics.push({
+						strategy: "ibs_rsi2_daily",
+						enabled: true,
+						triggered: false,
+						reason: ibsEval.reason,
+					});
+				}
+			} else if (strat === "xsec_momentum") {
+				threeEngineDiagnostics.push({
+					strategy: "xsec_momentum",
+					enabled: true,
+					triggered: false,
+					reason: "横截面动量 L3/S3 需在美东尾盘聚合全观察池 14 股 RTH 日线统一排名（单标的预演不独立生成腿）",
+				});
+			} else if (strat === "crypto_proxy_zscore") {
+				threeEngineDiagnostics.push({
+					strategy: "crypto_proxy_zscore",
+					enabled: true,
+					triggered: false,
+					reason: "跨市场残差 Z-Score 需联合 BTC 1H 序列计算 120H 滚动 OLS 残差（由组合规划器周期评估）",
+				});
+			} else {
+				const existing = quantEval.diagnostics.find((d) => d.strategy === strat);
+				if (existing) threeEngineDiagnostics.push(existing);
+			}
+		}
+
+		const candidates = threeEngineSignals.map((sig) => {
 			const pmCheck = checkUsEquityPreMarketSymbolEntry({
 				gate: preMarketGate,
 				symbol: norm.symbol,
@@ -881,7 +936,7 @@ export function createOperationalReviewService(
 			request: { symbol: norm.symbol, runModel: false, market: "us_equity" },
 			model: cachedAi?.model ? `premarket:${cachedAi.model}` : "us_equity_rules",
 			selection: `美股时段 ${session.label} · 盘前闸门 ${preMarketGate.mode}(${preMarketGate.effectiveBias} ${preMarketGate.effectiveRiskScale}x) · SPY=${spyTrend}(${spyClose || "--"}) / QQQ=${qqqTrend}(${qqqClose || "--"})`,
-			note: "美股只读预演：未执行任何订单，未消耗额外模型费用（复用当日盘前 AI 缓存与实时量化核）。",
+			note: "美股只读预演：未执行任何订单，未消耗额外模型费用（复用当日盘前 AI 缓存与美股三引擎只读核）。",
 			snapshot: {
 				observedAt: startedAt,
 				source: "binance_tradfi_public",
@@ -896,7 +951,7 @@ export function createOperationalReviewService(
 			},
 			evaluation: {
 				regime: quantEval.regime,
-				diagnostics: quantEval.diagnostics,
+				diagnostics: threeEngineDiagnostics,
 			},
 			candidates,
 			unchecked: [

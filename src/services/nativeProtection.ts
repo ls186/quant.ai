@@ -20,7 +20,7 @@ import { pendingQuantOrders, type QuantOrderContext } from "../quant/orderJourna
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
-import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
+import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
 import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 
@@ -208,8 +208,13 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
     const price = Number(row.entry_price) * (1 + (side === "long" ? 1 : -1) * roi / (100 * Number(row.leverage)));
     const policy = String(row.opened_strategy || "").startsWith("multi_quant:") ? readQuantExitPolicy(row.intent_note) : undefined;
     let tightened = policy ? (side === "long" ? Math.max(price, policy.stopPrice) : Math.min(price, policy.stopPrice)) : price;
-    // 4H 中长线趋势仓位（含 TP1 平半后收紧至保本位）：若本地 stop_loss 比灾难保护位更紧且距标记价留有 >=0.3% 安全缓冲，则同步收紧交易所原生止损。
-    if (isMidTerm4hTrendPosition(row.intent_note, row.opened_strategy)) {
+    if (row.opened_strategy === "portfolio" || row.opened_strategy === "llm_resting_limit") {
+      const stop = Number(row.stop_loss);
+      if (!Number.isFinite(stop) || stop <= 0) throw new Error("缺少已核定的结构止损价");
+      tightened = side === "long" ? Math.max(tightened, stop) : Math.min(tightened, stop);
+    } else {
+      // 4H 中长线趋势及普通加密仓位（含加仓保本重锚、TP1 保本或人工收紧后的本地 stop_loss）：
+      // 若本地 stop_loss 比灾难保护位更紧且距标记价留有 >=0.3% 安全缓冲，则单向收紧交易所原生止损。
       const localStop = Number(row.stop_loss);
       const mark = Number(position.markPrice || position.lastPrice || 0);
       const hasMark = Number.isFinite(mark) && mark > 0;
@@ -217,11 +222,6 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
       if (Number.isFinite(localStop) && localStop > 0 && safeFromMark) {
         tightened = side === "long" ? Math.max(tightened, localStop) : Math.min(tightened, localStop);
       }
-    }
-    if (row.opened_strategy === "portfolio" || row.opened_strategy === "llm_resting_limit") {
-      const stop = Number(row.stop_loss);
-      if (!Number.isFinite(stop) || stop <= 0) throw new Error("缺少已核定的结构止损价");
-      tightened = side === "long" ? Math.max(tightened, stop) : Math.min(tightened, stop);
     }
     return tightened;
   }));
@@ -317,7 +317,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     await saveNativeProtection(db, key, state, state.pending, "identified");
     return details;
   };
-  const cancel = async (contract: string, id: string) => {
+  const cancel = async (contract: string, id: string, expectedSide?: "long" | "short") => {
     const read = async () => {
       const details = await client.getProtectiveStop!(contract, id);
       if (details === null) throw new MissingProtectionReceipt(`原生保护终态尚不可查询，保留追踪: ${contract}:${id}`);
@@ -335,11 +335,20 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         try {
           details = await read();
         } catch (err) {
-          // 币安 Algo Order 撤单后若查不到已撤销记录，再核验当前活动止损列表中该 ID 已消失即可确认撤单完成
-          if (err instanceof MissingProtectionReceipt && client.findProtectiveStop) {
-            const activeStop = await client.findProtectiveStop(contract, details.side).catch(() => undefined);
+          // 币安 Algo Order 撤单后若 /algoOrder 与 /allAlgoOrders 均查不到记录（含 MissingProtectionReceipt 或 404/不存在错误），
+          // 再核验当前活动止损列表中该 ID 已消失即可确认撤单完成并关闭本地账本
+          const lookupSide = details.side === "long" || details.side === "short" ? details.side : expectedSide;
+          const errMsg = String((err as any)?.message || err || "");
+          const isReceiptMissing =
+            err instanceof MissingProtectionReceipt ||
+            (environment.startsWith("binance:") &&
+              (/algoOrder|does not exist|not found|unknown order|-2011|-2013/i.test(errMsg) ||
+                (err as any)?.status === 404));
+          if (isReceiptMissing && client.findProtectiveStop && lookupSide) {
+            const activeStop = await client.findProtectiveStop(contract, lookupSide).catch(() => undefined);
             if (activeStop !== undefined && activeStop?.id !== id) {
-              return;
+              details = { ...details, active: false };
+              break;
             }
           }
           if (attempt === retryDelaysMs.length) throw err;
@@ -491,7 +500,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         await save(intent, "verified");
         verifiedStop = { id: details.id, price: details.triggerPrice!, details };
         // Only retire previous coverage after its replacement has passed the full parameter check.
-        for (const id of retiredIds) await cancel(contract, id);
+        for (const id of retiredIds) await cancel(contract, id, side);
         if (retiredIds.length) { state.retiredIds = []; await save(); }
       };
       const confirmPending = async (details: ProtectiveStopDetails | null) => {
@@ -500,7 +509,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           protectiveStopMatches(details, { contract, side, price: state.pending.price });
         if (!frozenAmendmentSatisfied || !protectiveStopMatches(details, { contract, side, price })) {
           if (state.pending.operation === "amend") throw new Error("原生止损改单尚未满足保护要求，保留原单等待核对");
-          await cancel(contract, state.pending.id);
+          await cancel(contract, state.pending.id, side);
           const intent = state.pending;
           delete state.pending; await save(intent, "closed");
           throw new Error("原生保护返回参数与冻结止损不一致，已撤销不合格候选并保留旧保护");
@@ -540,7 +549,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
             logger.info({ contract, side, oldId: existing.id, oldPrice: existing.triggerPrice, newPrice: price },
               "交易所不支持原生止损改单，先撤回本系统已追踪旧止损后重建目标止损");
             wroteExchange = true;
-            await cancel(contract, existing.id);
+            await cancel(contract, existing.id, side);
             state.id = undefined;
             state.price = undefined;
             await save();
@@ -562,6 +571,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
               state.retiredIds = (state.retiredIds || []).filter((rid: string) => rid !== existing.id);
             }
             await accept(existing);
+            await recordVerifiedExternalNativeProtection(db, environment, existing);
             await reverseSyncExchangeStopToLocal(db, symbol, side, checkedRows, triggerPx, existing.id);
             return true;
           }
@@ -730,7 +740,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         cleanupStateText = JSON.stringify(stop);
       }
       if (stop.pending) await resolvePending(String(row.key), stop);
-      for (const id of new Set<string>([stop.id, stop.pending?.id, ...(stop.retiredIds || [])].filter(Boolean))) await cancel(stop.contract, id);
+      const cleanupSide = stop.side === "long" || stop.side === "short" ? stop.side : undefined;
+      for (const id of new Set<string>([stop.id, stop.pending?.id, ...(stop.retiredIds || [])].filter(Boolean))) await cancel(stop.contract, id, cleanupSide);
       if (stop.pending) {
         const intent = stop.pending;
         delete stop.pending;

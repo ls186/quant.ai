@@ -12,6 +12,7 @@ import {
 	getAiLoopMaxPositions,
 } from "../quant/quantPositionOwnership";
 import { exposure } from "../quant/portfolio";
+import { isPositionAutoManagePaused } from "../quant/executionContext";
 import { readQuantExitPolicy } from "../quant/exitPolicy";
 import {
 	decisionInventoryDifferences,
@@ -293,6 +294,7 @@ export async function readBook(
 				thesis?.exitPermission?.allowed === true &&
 				owner === "ai" &&
 				row.opened_strategy === "portfolio" &&
+				!isPositionAutoManagePaused(row.intent_note) &&
 				!differences.length &&
 				(await exitPermission()).allowed
 			),
@@ -351,6 +353,7 @@ export async function readBook(
 			risk,
 			notional: units * mark,
 			protected: protectedPosition,
+			externalObserveOnly: Boolean(tp.externalObserveOnly),
 			fingerprint: `equity:${tp.positionId}:${tp.quantity}`,
 			profile: "us_equity_perp",
 			canExit: false,

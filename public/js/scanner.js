@@ -269,17 +269,6 @@ class ScannerManager {
 		if (directOpenSave) {
 			directOpenSave.addEventListener('click', () => this.saveDirectOpenConfig());
 		}
-		document.getElementById('scalp-quant-optimization-refresh')?.addEventListener('click', () => this.loadScalpQuantOptimizationProposals({ force: true, interactive: true }));
-		document.getElementById('scalp-quant-optimization-generate')?.addEventListener('click', () => this.generateScalpQuantOptimizationProposal());
-		document.addEventListener('click', (event) => {
-			const applyBtn = event.target?.closest?.('[data-scalp-optimization-apply]');
-			if (applyBtn) {
-				this.applyScalpQuantOptimizationProposal(applyBtn.getAttribute('data-scalp-optimization-apply') || '');
-				return;
-			}
-			const rejectBtn = event.target?.closest?.('[data-scalp-optimization-reject]');
-			if (rejectBtn) this.rejectScalpQuantOptimizationProposal(rejectBtn.getAttribute('data-scalp-optimization-reject') || '');
-		});
 		const autoSave = document.getElementById('scanner-auto-save');
 		if (autoSave) {
 			autoSave.addEventListener('click', () => this.saveScannerAutoConfig());
@@ -847,7 +836,6 @@ class ScannerManager {
 			this.loadTieredScanConfig(),
 			this.loadAntiChaseRuntime(),
 			this.loadDeduplicatorConfig(),
-			this.loadScalpQuantOptimizationProposals({ silent: true }),
 		]);
 		const pending = this._scannerConfigLoadPromise;
 		void pending.then(() => {
@@ -1008,9 +996,6 @@ class ScannerManager {
 			this.updateElement('scanner-forward-blocked', forwardBlocked);
 			await this.updateForwardCalibration(forwardWait, forwardBlocked);
 			this.renderDirectOpenRankingStatus(stats.directOpenRanking);
-			this.renderScalpQuantStatus(stats.scalpQuant);
-			this.renderScalpOptimizationSchedulerStatus(stats.scalpQuantOptimizationScheduler);
-			this.loadScalpQuantOptimizationProposals({ silent: true }).catch((error) => console.warn('刷新短线量化优化提案失败:', error));
 			this.loadPositionCycleCandidates({ silent: true }).catch((error) => console.warn('刷新中长周期候选池失败:', error));
 			this.loadExecutionFunnel({ silent: true }).catch((error) => console.warn('刷新执行漏斗失败:', error));
 

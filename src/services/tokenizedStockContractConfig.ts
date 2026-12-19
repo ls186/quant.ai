@@ -30,10 +30,16 @@ export const US_EQUITY_THREE_ENGINE_STRATEGIES: readonly UsEquityQuantStrategyId
 	"crypto_proxy_zscore",
 ] as const;
 
+export function isUsEquityThreeEngineStrategy(strategy?: string | null): boolean {
+	const raw = String(strategy || "").trim().toLowerCase();
+	if (!raw) return false;
+	return US_EQUITY_THREE_ENGINE_STRATEGIES.some((id) => raw === id || raw.includes(id));
+}
+
 export const DEFAULT_US_EQUITY_ENABLED_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
-	"trend_pullback",
-	"volatility_breakout",
-	"midterm_4h_trend",
+	"xsec_momentum",
+	"ibs_rsi2_daily",
+	"crypto_proxy_zscore",
 ] as const;
 
 export const US_EQUITY_SECTOR_MAP: Record<string, { id: string; label: string }> = {
@@ -356,6 +362,8 @@ function formatWatchlist(value: unknown): string {
 }
 
 function finiteNumber(value: unknown, fallback: number): number {
+	if (value === undefined || value === null || typeof value === "boolean") return fallback;
+	if (typeof value === "string" && value.trim() === "") return fallback;
 	const num = Number(value);
 	return Number.isFinite(num) ? num : fallback;
 }
@@ -424,6 +432,12 @@ export function settingsToTokenizedStockContractConfigPayload(
 	};
 }
 
+function parseEnvFloat(raw: string | undefined, fallback: number): number {
+	if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+	const parsed = Number.parseFloat(String(raw));
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 export async function getTokenizedStockContractSettings(): Promise<TokenizedStockContractSettings> {
 	const enabled = isTokenizedStockModuleEnabled() && parseBoolean(
 		await getRuntimeString(
@@ -457,9 +471,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 			0,
 			await getRuntimeNumber(
 				"TOKENIZED_STOCK_CONTRACT_BUDGET_USDT",
-				Number.parseFloat(
-					process.env.TOKENIZED_STOCK_CONTRACT_BUDGET_USDT || "0",
-				) || 0,
+				parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_BUDGET_USDT, 0),
 			),
 		),
 		maxLeverage: Math.max(
@@ -468,10 +480,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				10,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE",
-					Number.parseFloat(
-						process.env.TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE ||
-							String(DEFAULT_MAX_LEVERAGE),
-					) || DEFAULT_MAX_LEVERAGE,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE, DEFAULT_MAX_LEVERAGE),
 				),
 			),
 		),
@@ -479,20 +488,14 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 			0,
 			await getRuntimeNumber(
 				"TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT",
-				Number.parseFloat(
-					process.env.TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT ||
-						String(DEFAULT_MAX_SYMBOL_MARGIN_PCT),
-				) || DEFAULT_MAX_SYMBOL_MARGIN_PCT,
+				parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_SYMBOL_MARGIN_PCT, DEFAULT_MAX_SYMBOL_MARGIN_PCT),
 			),
 		),
 		maxTotalMarginPct: Math.max(
 			0,
 			await getRuntimeNumber(
 				"TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT",
-				Number.parseFloat(
-					process.env.TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT ||
-						String(DEFAULT_MAX_TOTAL_MARGIN_PCT),
-				) || DEFAULT_MAX_TOTAL_MARGIN_PCT,
+				parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_TOTAL_MARGIN_PCT, DEFAULT_MAX_TOTAL_MARGIN_PCT),
 			),
 		),
 		liveEnabled,
@@ -502,7 +505,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				2.0,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_RISK_PERCENT",
-					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RISK_PERCENT || String(DEFAULT_RISK_PERCENT)) || DEFAULT_RISK_PERCENT,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_RISK_PERCENT, DEFAULT_RISK_PERCENT),
 				),
 			),
 		),
@@ -512,7 +515,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				5.0,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT",
-					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT || String(DEFAULT_STOP_ATR_MULT)) || DEFAULT_STOP_ATR_MULT,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_STOP_ATR_MULT, DEFAULT_STOP_ATR_MULT),
 				),
 			),
 		),
@@ -522,7 +525,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				6.0,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE",
-					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE || String(DEFAULT_TP_R_MULTIPLE)) || DEFAULT_TP_R_MULTIPLE,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_TP_R_MULTIPLE, DEFAULT_TP_R_MULTIPLE),
 				),
 			),
 		),
@@ -533,7 +536,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS",
-						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS || String(DEFAULT_MAX_HOLDING_HOURS)) || DEFAULT_MAX_HOLDING_HOURS,
+						parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_HOLDING_HOURS, DEFAULT_MAX_HOLDING_HOURS),
 					),
 				),
 			),
@@ -545,7 +548,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS",
-						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS || String(DEFAULT_MAX_CONCURRENT_POSITIONS)) || DEFAULT_MAX_CONCURRENT_POSITIONS,
+						parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS, DEFAULT_MAX_CONCURRENT_POSITIONS),
 					),
 				),
 			),
@@ -559,7 +562,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		enabledStrategies: parseEnabledQuantStrategies(
 			await getRuntimeString(
 				"TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES",
-				process.env.TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES || US_EQUITY_QUANT_STRATEGIES.join(","),
+				process.env.TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES || DEFAULT_US_EQUITY_ENABLED_STRATEGIES.join(","),
 			),
 		),
 		weekendGuardMode: parseWeekendGuardMode(
@@ -575,7 +578,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS",
-						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS || String(DEFAULT_MAX_SECTOR_POSITIONS)) || DEFAULT_MAX_SECTOR_POSITIONS,
+						parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS, DEFAULT_MAX_SECTOR_POSITIONS),
 					),
 				),
 			),
@@ -593,7 +596,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				5.0,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE",
-					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE || String(DEFAULT_BREAKEVEN_R_MULTIPLE)) || DEFAULT_BREAKEVEN_R_MULTIPLE,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_BREAKEVEN_R_MULTIPLE, DEFAULT_BREAKEVEN_R_MULTIPLE),
 				),
 			),
 		),
@@ -611,7 +614,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
-						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT || String(DEFAULT_RESTING_MAX_CONCURRENT)) || DEFAULT_RESTING_MAX_CONCURRENT,
+						parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT, DEFAULT_RESTING_MAX_CONCURRENT),
 					),
 				),
 			),
@@ -623,7 +626,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				Math.round(
 					await getRuntimeNumber(
 						"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",
-						Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES || String(DEFAULT_RESTING_MAX_TTL_MINUTES)) || DEFAULT_RESTING_MAX_TTL_MINUTES,
+						parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES, DEFAULT_RESTING_MAX_TTL_MINUTES),
 					),
 				),
 			),
@@ -634,7 +637,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 				5.0,
 				await getRuntimeNumber(
 					"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT",
-					Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT || String(DEFAULT_RESTING_MAX_DISTANCE_PCT)) || DEFAULT_RESTING_MAX_DISTANCE_PCT,
+					parseEnvFloat(process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_DISTANCE_PCT, DEFAULT_RESTING_MAX_DISTANCE_PCT),
 				),
 			),
 		),

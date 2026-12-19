@@ -2,7 +2,7 @@ import './helpers/offlineTrading.mjs';
 import assert from 'node:assert/strict';
 import {quantDb as db, initQuantStorage} from '../../src/quant/storage';
 import {CREATE_TABLES_SQL} from '../../src/database/schema';
-import {loadScalpLiveDailyLossUsdt} from '../../src/scanner/scalpQuantLiveRisk';
+import {loadScalpLiveDailyLossUsdt} from '../../src/quant/scalpLiveRisk';
 
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(db);

@@ -8,7 +8,9 @@ import {assessScannerEntryAlert, prepareScannerEntryRecheck, clearStartupAlertTa
   type ScannerAlertOrigin, type ScannerEntryAlert, type ScannerEntryReminderSnapshot} from '../scanner/utils/scannerEntryAlert';
 import {bridgeOrderContext} from '../scanner/utils/bridgeOrderRecovery';
 import {quantEnvironment} from '../quant/environment';
-import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
+import { filterOutTokenizedStockExchangePositions, readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
+import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
+import { isPositionAutoManagePaused, quantHoldingHours } from "../quant/executionContext";
 import { inspectAndApplyAccountSafety, latchAccountHalt } from "../services/accountSafety";
 import { binanceUsdtRiskEnabled } from "../services/binanceUsdtRisk";
 import { loadRuntimeLlmConfig } from "../agents/llmConfig";
@@ -49,6 +51,7 @@ import { formatSignalMetadataForPrompt } from "../utils/promptOptimizer";
 import { DEFAULT_TRADING_INTERVAL_MINUTES } from "../config/systemDefaultParams";
 import { createTradingStartupCheckGate, tradingIntervalMs } from "../system/tradingStartupGate";
 import { stepCountIs } from "ai";
+import { computeEmaLatest, computeMacdLatest, computeSimpleAtr, computeWilderRsiLatest } from "../utils/indicators";
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
 import { createTradingAgent, generateTradingPrompt, getAccountRiskConfig, getTradingStrategy, getStrategyParams, setStrategyOverride } from "../agents/tradingAgent";
@@ -169,7 +172,6 @@ let iterationCount = 0;
 
 // 账户风险配置
 let accountRiskConfig = getAccountRiskConfig();
-let accountLossBaselineEquity: number | null = null;
 let isDecisionRunning = false;
 const gateTradingStartupCheck = createTradingStartupCheckGate();
 
@@ -196,29 +198,15 @@ let macdTimeframe = ALLOWED_TIMEFRAMES.has(SIGNAL_MACD_TIMEFRAME) ? SIGNAL_MACD_
 let ALLOW_TEXT_ALERT_FALLBACK = (process.env.ALLOW_TEXT_ALERT_FALLBACK || "false") === "true";
 let ENABLE_AUTO_ALERT_FALLBACK = (process.env.ENABLE_AUTO_ALERT_FALLBACK || "false") === "true";
 let DECISION_MIN_INTERVAL_SECONDS = Number.parseInt(process.env.DECISION_MIN_INTERVAL_SECONDS || "60");
-const ALERT_REWRITE_COOLDOWN_MINUTES = () => Number.parseInt(process.env.ALERT_REWRITE_COOLDOWN_MINUTES || "10");
 const ALERT_REWRITE_DELTA_RATIO = () => Number.parseFloat(process.env.ALERT_REWRITE_DELTA_RATIO || "0.002");
 const ALERT_CLEAR_SIBLINGS_ON_TRIGGER = () => (process.env.ALERT_CLEAR_SIBLINGS_ON_TRIGGER || "true") === "true";
 const ALERT_CLEAR_CROSS_TYPES_ON_TRIGGER = () => (process.env.ALERT_CLEAR_CROSS_TYPES_ON_TRIGGER || "true") === "true";
-// 中文注释：新增持仓突破冷却秒数，避免在价格持续处于突破区间时重复写入与触发
 let POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS = Number.parseInt(process.env.POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS || "600");
-const ENABLE_DEFAULT_COMPOSITE_ALERTS = (process.env.ENABLE_DEFAULT_COMPOSITE_ALERTS || "false") === "true";
-const DEFAULT_COMPOSITE_SYMBOLS = (process.env.DEFAULT_COMPOSITE_SYMBOLS || "XRP,ETH,BTC")
-  .split(",")
-  .map(s => s.trim().toUpperCase())
-  .filter(s => s.length > 0);
 
 // 最近一次由信号触发的时间戳（毫秒）
 let lastSignalTriggerAt = 0;
 let lastSignalTriggerIteration = 0;
 let nextDecisionAllowedAt = 0;
-
-// 记录上一时刻的关键数据（用于比较与交叉判断）
-const prevSeriesMap = new Map<string, {
-  prev1mClose?: number;
-  prev1mVolume?: number;
-  prev3mMacd?: number;
-}>();
 
 /**
  * 确保数值是有效的有限数字，否则返回默认值
@@ -817,74 +805,25 @@ function calculateLongerTermContext(candles: any[]) {
  * 计算 ATR (Average True Range)
  */
 function calcATR(highs: number[], lows: number[], closes: number[], period: number) {
-  if (highs.length < period + 1 || lows.length < period + 1 || closes.length < period + 1) {
-    return 0;
-  }
-
-  const trueRanges: number[] = [];
-  for (let i = 1; i < highs.length; i++) {
-    const high = highs[i];
-    const low = lows[i];
-    const prevClose = closes[i - 1];
-    
-    const tr = Math.max(
-      high - low,
-      Math.abs(high - prevClose),
-      Math.abs(low - prevClose)
-    );
-    trueRanges.push(tr);
-  }
-
-  // 计算平均
-  const recentTR = trueRanges.slice(-period);
-  const atr = recentTR.reduce((sum, tr) => sum + tr, 0) / recentTR.length;
-  
-  return Number.isFinite(atr) ? atr : 0;
+  return computeSimpleAtr(highs, lows, closes, period);
 }
 
-// 计算 EMA
+// 计算 EMA（委托统一指标库）
 function calcEMA(prices: number[], period: number) {
   if (prices.length === 0) return 0;
-  const k = 2 / (period + 1);
-  let ema = prices[0];
-  for (let i = 1; i < prices.length; i++) {
-    ema = prices[i] * k + ema * (1 - k);
-  }
-  return Number.isFinite(ema) ? ema : 0;
+  const v = computeEmaLatest(prices, Math.min(period, prices.length));
+  return v ?? prices[prices.length - 1] ?? 0;
 }
 
-// 计算 RSI
+// 计算 Wilder RSI（委托统一指标库）
 function calcRSI(prices: number[], period: number) {
-  if (prices.length < period + 1) return 50; // 数据不足，返回中性值
-  
-  let gains = 0;
-  let losses = 0;
-
-  for (let i = prices.length - period; i < prices.length; i++) {
-    const change = prices[i] - prices[i - 1];
-    if (change > 0) gains += change;
-    else losses -= change;
-  }
-
-  const avgGain = gains / period;
-  const avgLoss = losses / period;
-  
-  if (avgLoss === 0) return avgGain > 0 ? 100 : 50;
-  
-  const rs = avgGain / avgLoss;
-  const rsi = 100 - 100 / (1 + rs);
-  
-  // 确保RSI在0-100范围内
-  return ensureRange(rsi, 0, 100, 50);
+  const rsi = computeWilderRsiLatest(prices, period);
+  return rsi === null ? 50 : ensureRange(rsi, 0, 100, 50);
 }
 
-// 计算 MACD
+// 计算 MACD（委托统一指标库）
 function calcMACD(prices: number[]) {
-  if (prices.length < 26) return 0; // 数据不足
-  const ema12 = calcEMA(prices, 12);
-  const ema26 = calcEMA(prices, 26);
-  const macd = ema12 - ema26;
-  return Number.isFinite(macd) ? macd : 0;
+  return computeMacdLatest(prices, 12, 26);
 }
 
 /**
@@ -1499,64 +1438,7 @@ function parseAlertsFromDecision(decisionText: string): Array<{symbol: string; p
   return [];
 }
 
-/**
- * 计算单币种的自动预警价位（兜底）
- */
-async function computeAutoAlertForSymbol(symbol: string): Promise<{price: number; direction: 'up'|'down'; timeframe: string; expires_minutes: number} | null> {
-  try {
-    const exchangeClient = createExchangeClient();
-    const contract = `${symbol}_USDT`;
-    const candles15m = await sharedMarketDataCache.getCandles(contract, '15m', 50);
-    const highs = candles15m.map((c: any) => (c && typeof c === 'object' && 'h' in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN).filter((n: number) => Number.isFinite(n));
-    const lows  = candles15m.map((c: any) => (c && typeof c === 'object' && 'l' in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN).filter((n: number) => Number.isFinite(n));
-    const closes= candles15m.map((c: any) => (c && typeof c === 'object' && 'c' in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN).filter((n: number) => Number.isFinite(n));
-    if (highs.length < 10 || lows.length < 10 || closes.length < 10) return null;
-    const recentHigh = Math.max(...highs.slice(-20));
-    const recentLow  = Math.min(...lows.slice(-20));
-    // 使用 5m 指标判断趋势方向
-    const candles5m = await sharedMarketDataCache.getCandles(contract, '5m', 60);
-    const ind5m = calculateIndicators(candles5m);
-    const current = ind5m.currentPrice;
-    const trendUp = current >= ind5m.ema20 && ind5m.macd >= 0;
-    return trendUp 
-      ? { price: recentHigh, direction: 'up', timeframe: '15m', expires_minutes: 30 }
-      : { price: recentLow,  direction: 'down', timeframe: '15m', expires_minutes: 30 };
-  } catch (e) {
-    logger.warn(`计算 ${symbol} 预警兜底失败: ${String(e)}`);
-    return null;
-  }
-}
-
-/**
- * 计算持仓突破点位
- */
-async function computePositionBreakout(symbol: string, side: 'long'|'short', entryPrice: number): Promise<{up: number; down: number; timeframe: string; expires_minutes: number} | null> {
-  try {
-    const exchangeClient = createExchangeClient();
-    const contract = `${symbol}_USDT`;
-    const candles15m = await sharedMarketDataCache.getCandles(contract, '15m', 50);
-    const highs = candles15m.map((c: any) => (c && typeof c === 'object' && 'h' in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN).filter((n: number) => Number.isFinite(n));
-    const lows  = candles15m.map((c: any) => (c && typeof c === 'object' && 'l' in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN).filter((n: number) => Number.isFinite(n));
-    const closes= candles15m.map((c: any) => (c && typeof c === 'object' && 'c' in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN).filter((n: number) => Number.isFinite(n));
-    if (highs.length < 10 || lows.length < 10 || closes.length < 10) return null;
-    const recentHigh = Math.max(...highs.slice(-20));
-    const recentLow  = Math.min(...lows.slice(-20));
-    const atr = calcATR(
-      highs,
-      lows,
-      closes,
-      14
-    );
-    if (side === 'long') {
-      return { up: recentHigh, down: Math.max(entryPrice - 0.5 * atr, 0), timeframe: '15m', expires_minutes: 120 };
-    } else {
-      return { down: recentLow, up: entryPrice + 0.5 * atr, timeframe: '15m', expires_minutes: 120 };
-    }
-  } catch (e) {
-    logger.warn(`计算持仓突破失败 ${symbol}: ${String(e)}`);
-    return null;
-  }
-}
+// 旧版 1m/3m 自动兜底预警与 pos_breakout 计算已下线移除
 
 /**
  * 清仓所有持仓
@@ -1583,17 +1465,23 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   if (tokenized.positions.length) {
     const { executeTokenizedStockContractClose } = await import("../services/tokenizedStockContractTradingService");
     for (const position of tokenized.positions) {
+      if (position.externalObserveOnly) continue;
       const result = await executeTokenizedStockContractClose({ positionId: position.positionId, percent: 100, source: "account_protection" }, { client: exchangeClient });
       if (!result.success) logger.warn({ positionId: position.positionId, reason: result.message }, "美股代币合约清仓等待核对");
     }
   }
-  const rows = await dbClient.execute("SELECT position_uid, symbol, side FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
+  const rows = await dbClient.execute("SELECT position_uid, symbol, side, source, intent_note FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
+  const externalObserveKeys = new Set<string>();
   for (const row of rows.rows) {
     if (tokenizedSymbols.has(String(row.symbol))) continue;
+    if (isExternalObserveOnlyPosition(row as any)) {
+      externalObserveKeys.add(`${String(row.symbol)}:${row.side === "short" ? "short" : "long"}`);
+      continue;
+    }
     const result = await closePositionTool.execute!({ symbol: String(row.symbol), side: row.side === "short" ? "short" : "long", positionUid: row.position_uid ? String(row.position_uid) : undefined, percentage: 100, force: true });
     if (!(result as any)?.success) logger.warn(`账户清仓保留重试: ${row.symbol} ${(result as any)?.message || "unknown"}`);
   }
-  // 本地没有记录的交易所仓位也必须逐方向处理。
+  // 本地没有记录的交易所仓位也必须逐方向处理（但跳过外部观测仓与已归属美股仓）。
   const remaining = await exchangeClient.getPositions(2, { forceRefresh: true });
   validateExchangePositions(remaining);
   for (const position of remaining) {
@@ -1602,6 +1490,7 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     const symbol = String(position.contract).replace(/_USDT$/, "");
     if (tokenizedSymbols.has(symbol)) continue;
     const side = String(position.positionSide || position.posSide || "").toLowerCase() === "short" || size < 0 ? "short" : "long";
+    if (externalObserveKeys.has(`${symbol}:${side}`)) continue;
     const local = await dbClient.execute({ sql: "SELECT COUNT(*) AS n FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
     if (Number(local.rows[0]?.n) > 0) continue;
     const result = await closePositionTool.execute!({ symbol, side, percentage: 100, force: true });
@@ -1614,16 +1503,30 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   // An order can trigger while the order snapshots are read; inspect exposure afterwards.
   const finalPositions = await exchangeClient.getPositions(2, { forceRefresh: true });
   validateExchangePositions(finalPositions);
-  const local = await dbClient.execute("SELECT COUNT(*) AS n FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
+  const localRowsFinal = await dbClient.execute("SELECT symbol, side, source, intent_note FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
+  const managedLocalRemaining = localRowsFinal.rows.filter((r: any) => !isExternalObserveOnlyPosition(r)).length;
   const pendingOrders = await pendingQuantOrders(dbClient), pendingProtection = await pendingNativeProtections(dbClient);
   const finalTokenized = await readTokenizedStockExecutionOwnership(dbClient, quantEnvironment().id);
-  const complete = !finalTokenized.pending.length && !finalTokenized.positions.length && !finalTokenized.legacyUnattributed &&
+  const managedTokenizedRemaining = finalTokenized.positions.filter((p) => !p.externalObserveOnly).length;
+  if (finalTokenized.legacyUnattributed) {
+    logger.warn({ legacySymbols: finalTokenized.legacySymbols }, "账户清仓检测到旧版未归属美股仓记录，跳过阻断以避免清仓死循环");
+  }
+  const managedExchangeRemaining = finalPositions.filter((p) => {
+    const size = Number(p.size);
+    if (!Number.isFinite(size) || size === 0) return false;
+    const sym = String(p.contract).replace(/_USDT$/, "");
+    const side = String(p.positionSide || p.posSide || "").toLowerCase() === "short" || size < 0 ? "short" : "long";
+    if (externalObserveKeys.has(`${sym}:${side}`)) return false;
+    if (finalTokenized.positions.some((tp) => tp.externalObserveOnly && tp.symbol === sym && tp.side === side)) return false;
+    return true;
+  }).length;
+  const complete = !finalTokenized.pending.length && managedTokenizedRemaining === 0 &&
     ordersCleared && finalOrders.length === 0 && conditionalOrders.length === 0 &&
-    finalPositions.every(p => Number(p.size) === 0) && Number(local.rows[0]?.n) === 0 && pendingOrders.length === 0 && pendingProtection.length === 0;
+    managedExchangeRemaining === 0 && managedLocalRemaining === 0 && pendingOrders.length === 0 && pendingProtection.length === 0;
   if (complete) logger.warn("账户清仓已由交易所确认，保持熔断");
   else logger.warn("账户清仓尚未完成，风控持续重试", { ordersCleared, regularOrders: finalOrders.length,
-    conditionalOrders: conditionalOrders.length, positions: finalPositions.filter(p => Number(p.size) !== 0).length,
-    localPositions: Number(local.rows[0]?.n), pendingOrders: pendingOrders.length, pendingProtection: pendingProtection.length });
+    conditionalOrders: conditionalOrders.length, positions: managedExchangeRemaining,
+    localPositions: managedLocalRemaining, pendingOrders: pendingOrders.length, pendingProtection: pendingProtection.length });
   return complete;
 }
 
@@ -1896,13 +1799,15 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
       const dbLogicalRows = await dbClient.execute({
         sql: `SELECT position_uid, symbol, side, quantity, entry_price, current_price, leverage,
                      opened_at, partial_close_percentage, peak_pnl_percent, stop_loss,
-                     profit_target, breakeven_reanchor_flag, risk_profile, time_horizon
+                     profit_target, breakeven_reanchor_flag, risk_profile, time_horizon,
+                     intent_note, opened_strategy, source
               FROM positions
               WHERE ABS(CAST(quantity AS REAL)) > 0`,
         args: [],
       });
       const exchangeSnapshot = rawPositionsForRisk.length > 0 ? rawPositionsForRisk : (getReusableRiskPositionSnapshot() ?? await exchangeClient.getPositions());
-      const activeExchangeSnapshot = exchangeSnapshot.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+      const rawActiveExchangeSnapshot = exchangeSnapshot.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) > 0);
+      const activeExchangeSnapshot = await filterOutTokenizedStockExchangePositions(dbClient, quantEnvironment().id, rawActiveExchangeSnapshot);
       const logicalViews = composeLogicalMonitorPositions(activeExchangeSnapshot, dbLogicalRows.rows as any[]);
       if (logicalViews.length > 0) {
         positionsForForcedRisk = logicalViews;
@@ -1912,7 +1817,13 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
     }
 
     for (const pos of positionsForForcedRisk) {
-      if (isQuantManagedPosition(pos.localRow || pos)) {
+      const localRow = pos.localRow || pos;
+      if (
+        !localRow ||
+        isQuantManagedPosition(localRow) ||
+        isExternalObserveOnlyPosition(localRow) ||
+        isPositionAutoManagePaused(localRow?.intent_note)
+      ) {
         continue;
       }
       const symbol = pos.symbol;
@@ -1960,7 +1871,10 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
       const openedTime = pos.openedAtMs ? new Date(pos.openedAtMs) : new Date(pos.opened_at);
       const now = new Date();
       const holdingHours = (now.getTime() - openedTime.getTime()) / (1000 * 60 * 60);
-      const defaultMaxHours = getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS);
+      const defaultMaxHours = quantHoldingHours(
+        pos.intent_note ?? pos.localRow?.intent_note,
+        getPositionMaxHoldingHours(riskProfile, RISK_PARAMS.MAX_HOLDING_HOURS),
+      );
       const manualTimeout = resolveManualTimeoutOverride(pos.intent_note ?? pos.localRow?.intent_note, defaultMaxHours, openedTime.getTime());
       const MAX_HOLDING_HOURS = manualTimeout.disableAutoTimeout ? Infinity : manualTimeout.effectiveMaxHoldingHours;
 
@@ -1969,14 +1883,21 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
         closeReason = `持仓时间已达 ${holdingHours.toFixed(1)} 小时，超过${MAX_HOLDING_HOURS}小时限制`;
       }
       
-      // b) 极端止损保护（防止爆仓，最后的安全网）
-      // 只在极端情况下强制平仓，避免账户爆仓
-      // 常规止损由AI决策，这里只是最后的安全网
+      // b) 极端止损保护（防止爆仓，最后的安全网；尊重人工放宽止损）
       const EXTREME_STOP_LOSS = getPositionExtremeStopLossPercent(riskProfile, RISK_PARAMS.EXTREME_STOP_LOSS_PERCENT);
+      let hasManualWiderStop = false;
+      try {
+        const noteObj = (pos.intent_note ?? pos.localRow?.intent_note) ? JSON.parse(String(pos.intent_note ?? pos.localRow?.intent_note)) : null;
+        const manualStop = Number(noteObj?.manualProtection?.stopLoss);
+        if (Number.isFinite(manualStop) && manualStop > 0 && entryPrice > 0) {
+          const stillAliveByManualStop = side === "long" ? currentPrice > manualStop : currentPrice < manualStop;
+          if (stillAliveByManualStop) hasManualWiderStop = true;
+        }
+      } catch {}
       
       logger.info(`${symbol} 极端止损检查: 当前盈亏=${pnlPercent.toFixed(2)}%, 极端止损线=${EXTREME_STOP_LOSS}%`);
       
-      if (pnlPercent <= EXTREME_STOP_LOSS) {
+      if (!hasManualWiderStop && pnlPercent <= EXTREME_STOP_LOSS) {
         shouldClose = true;
         closeReason = `触发极端止损保护 (${pnlPercent.toFixed(2)}% ≤ ${EXTREME_STOP_LOSS}%，防止爆仓)`;
         logger.error(`${closeReason}`);
@@ -2662,119 +2583,6 @@ async function executeScopedTradingDecision(opts?: TradingDecisionOptions): Prom
                   logger.info(`跳过重复预警(${a.symbol} ${a.direction})：价位变化小于 ${(ALERT_REWRITE_DELTA_RATIO() * 100).toFixed(2)}%，且未过期`);
                 }
               }
-            } else if (ENABLE_AUTO_ALERT_FALLBACK) {
-              const SYMBOLS_RT2 = await getSymbols();
-              for (const symbol of SYMBOLS_RT2) {
-                const auto = await computeAutoAlertForSymbol(symbol);
-                if (auto) {
-                  const key = `alert:${symbol}:${auto.direction}`;
-                  const existingKV = await getSystemKV(key);
-                  let shouldWrite = true;
-                  if (existingKV) {
-                    try {
-                      const existing = JSON.parse(existingKV);
-                      const notExpired = existing.expiresAt ? (Date.now() <= new Date(existing.expiresAt).getTime()) : true;
-                      const priceClose = (Number.isFinite(existing.price) && Number.isFinite(auto.price))
-                        ? (Math.abs(existing.price - auto.price) / Math.max(1, Math.abs(auto.price))) <= ALERT_REWRITE_DELTA_RATIO()
-                        : false;
-                      if (notExpired && priceClose) {
-                        shouldWrite = false;
-                      }
-                    } catch {}
-                  }
-                  if (shouldWrite) {
-                    const expires = new Date(Date.now() + auto.expires_minutes * 60 * 1000).toISOString();
-                    const payload = {
-                      price: auto.price,
-                      direction: auto.direction,
-                      timeframe: auto.timeframe,
-                      expiresAt: expires,
-                      source: 'auto',
-                    };
-                    await setSystemKV(key, JSON.stringify(payload));
-                    logger.warn(`【派生预警-兜底】${symbol} ${auto.direction} @ ${auto.price} (${auto.timeframe}) 有效至 ${formatChinaTime(expires)}`);
-                  } else {
-                    logger.info(`跳过重复兜底预警(${symbol} ${auto.direction})：价位变化小于 ${(ALERT_REWRITE_DELTA_RATIO() * 100).toFixed(2)}%，且未过期`);
-                  }
-                }
-              }
-            } else {
-              logger.info("兜底预警未开启，跳过自动预警");
-            }
-          } else if (ENABLE_AUTO_ALERT_FALLBACK) {
-            const SYMBOLS_RT3 = await getSymbols();
-            for (const symbol of SYMBOLS_RT3) {
-              const auto = await computeAutoAlertForSymbol(symbol);
-              if (auto) {
-                const key = `alert:${symbol}:${auto.direction}`;
-                const existingKV = await getSystemKV(key);
-                let shouldWrite = true;
-                if (existingKV) {
-                  try {
-                    const existing = JSON.parse(existingKV);
-                    const notExpired = existing.expiresAt ? (Date.now() <= new Date(existing.expiresAt).getTime()) : true;
-                    const priceClose = (Number.isFinite(existing.price) && Number.isFinite(auto.price))
-                      ? (Math.abs(existing.price - auto.price) / Math.max(1, Math.abs(auto.price))) <= ALERT_REWRITE_DELTA_RATIO()
-                      : false;
-                    if (notExpired && priceClose) {
-                      shouldWrite = false;
-                    }
-                  } catch {}
-                }
-                if (shouldWrite) {
-                  const expires = new Date(Date.now() + auto.expires_minutes * 60 * 1000).toISOString();
-                  const payload = {
-                    price: auto.price,
-                    direction: auto.direction,
-                    timeframe: auto.timeframe,
-                    expiresAt: expires,
-                    source: 'auto',
-                  };
-                  await setSystemKV(key, JSON.stringify(payload));
-                  logger.warn(`【派生预警-兜底】${symbol} ${auto.direction} @ ${auto.price} (${auto.timeframe}) 有效至 ${formatChinaTime(expires)}`);
-                } else {
-                  logger.info(`跳过重复兜底预警(${symbol} ${auto.direction})：价位变化小于 ${(ALERT_REWRITE_DELTA_RATIO() * 100).toFixed(2)}%，且未过期`);
-                }
-              }
-            }
-          } else {
-            logger.info("兜底预警未开启，跳过自动预警");
-          }
-        }
-
-        // 情况2：存在持仓 → 为每个持仓写入突破点位
-        if (updatedPositions.length > 0) {
-          for (const pos of updatedPositions) {
-            // 中文注释：若上次触发或写入时间在冷却期内，跳过写入持仓突破，避免重复触发
-            try {
-              const cdStr = await getSystemKV(`pos_breakout_cooldown:${pos.symbol}`);
-              if (cdStr) {
-                const cd = JSON.parse(cdStr);
-                const lastAt = Number(cd.lastTriggeredAt || cd.lastWrittenAt || 0);
-                if (lastAt && (Date.now() - lastAt) < POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS * 1000) {
-                  logger.info(`跳过持仓突破设置 ${pos.symbol}：处于${POS_BREAKOUT_REWRITE_COOLDOWN_SECONDS}秒冷却`);
-                  continue;
-                }
-              }
-            } catch {}
-            const breakout = await computePositionBreakout(
-              pos.symbol,
-              ((pos.side ==='short' ? 'short' : 'long') as ('long'|'short')),
-              pos.entry_price
-            );
-            if (breakout) {
-              const expires = new Date(Date.now() + breakout.expires_minutes * 60 * 1000).toISOString();
-              const payload = {
-                up: breakout.up,
-                down: breakout.down,
-                timeframe: breakout.timeframe,
-                expiresAt: expires,
-                source: 'auto',
-              };
-              await setSystemKV(`pos_breakout:${pos.symbol}`, JSON.stringify(payload));
-              // 中文注释：记录写入时间用于后续冷却判断
-              await setSystemKV(`pos_breakout_cooldown:${pos.symbol}`, JSON.stringify({ lastWrittenAt: Date.now() }));
-              logger.warn(`【持仓突破设置】${pos.symbol} up=${payload.up ?? '-'} down=${payload.down ?? '-'} (${payload.timeframe}) 有效至 ${formatChinaTime(expires)}`);
             }
           }
         }
@@ -2977,13 +2785,13 @@ export async function initTradingSystem() {
       const runtimeKeys: Array<[string,string,any]> = [
         ["TRADING_LOOPS_ENABLED","TRADING_LOOPS_ENABLED","false"],
         ["TRADING_INTERVAL_MINUTES","TRADING_INTERVAL_MINUTES",DEFAULT_TRADING_INTERVAL_MINUTES],
-        ["TRADING_STRATEGY","TRADING_STRATEGY","balanced"],
+        ["TRADING_STRATEGY","TRADING_STRATEGY","ai-autonomous"],
         ["TRADING_SYMBOLS","TRADING_SYMBOLS","BTC,ETH,SOL,XRP,DOGE,BCH"],
         ["MAX_POSITIONS","MAX_POSITIONS",5],
         ["MAX_LEVERAGE","MAX_LEVERAGE",15],
         ["MAX_HOLDING_HOURS","MAX_HOLDING_HOURS",36],
         ["EXTREME_STOP_LOSS_PERCENT","EXTREME_STOP_LOSS_PERCENT",-30],
-        ["ENABLE_SIGNAL_TRIGGER","ENABLE_SIGNAL_TRIGGER","true"],
+        ["ENABLE_SIGNAL_TRIGGER","ENABLE_SIGNAL_TRIGGER","false"],
         ["SIGNAL_CHECK_INTERVAL_SECONDS","SIGNAL_CHECK_INTERVAL_SECONDS",10],
         ["SIGNAL_COOLDOWN_SECONDS","SIGNAL_COOLDOWN_SECONDS",60],
         ["SIGNAL_MIN_CYCLES_COOLDOWN","SIGNAL_MIN_CYCLES_COOLDOWN",1],
@@ -3081,15 +2889,6 @@ export async function initTradingSystem() {
 
   // 刷新一次入场门槛参数（从数据库覆盖到环境变量），确保开仓工具读取最新阈值
   try { await refreshEntryGateConfigFromDB(); } catch {}
-
-  // 启动时创建默认的组合指标预警（避免单指标高频触发）
-  if (ENABLE_DEFAULT_COMPOSITE_ALERTS) {
-    try {
-      await createDefaultCompositeIndicatorTasks();
-    } catch (e) {
-      logger.warn(`创建默认组合指标预警失败: ${String(e)}`);
-    }
-  }
 }
 
 /**
@@ -3176,7 +2975,7 @@ export async function getRuntimeConfig(): Promise<Record<string, any>> {
   };
   return {
     TRADING_INTERVAL_MINUTES: Number.parseInt(String(await pickKV('runtime:TRADING_INTERVAL_MINUTES','TRADING_INTERVAL_MINUTES',DEFAULT_TRADING_INTERVAL_MINUTES))),
-    ENABLE_SIGNAL_TRIGGER: String(await pickKV('runtime:ENABLE_SIGNAL_TRIGGER','ENABLE_SIGNAL_TRIGGER','true')) === 'true',
+    ENABLE_SIGNAL_TRIGGER: String(await pickKV('runtime:ENABLE_SIGNAL_TRIGGER','ENABLE_SIGNAL_TRIGGER','false')) === 'true',
     SIGNAL_CHECK_INTERVAL_SECONDS: Number.parseInt(String(await pickKV('runtime:SIGNAL_CHECK_INTERVAL_SECONDS','SIGNAL_CHECK_INTERVAL_SECONDS',10))),
     SIGNAL_COOLDOWN_SECONDS: Number.parseInt(String(await pickKV('runtime:SIGNAL_COOLDOWN_SECONDS','SIGNAL_COOLDOWN_SECONDS',60))),
     SIGNAL_MIN_CYCLES_COOLDOWN: Number.parseInt(String(await pickKV('runtime:SIGNAL_MIN_CYCLES_COOLDOWN','SIGNAL_MIN_CYCLES_COOLDOWN',1))),
@@ -3307,9 +3106,9 @@ export async function startSignalMonitor(opts?: { consumeTasksOnly?: boolean; is
   if (!(await isTradingLoopsEnabled())) return;
   const mode = await getOperationMode();
   const portfolioReviewActive = mode === "trading_loop" && (await portfolioConfiguration(dbClient)).policy.mode !== "legacy";
-  if (!SIGNAL_TRIGGER_ENABLED && !portfolioReviewActive) return;
+  if (!portfolioReviewActive) return;
   if (generation !== tradingLifecycleGeneration || opts?.isCurrent?.() === false) return;
-  MONITOR_CONSUME_ONLY = !!opts?.consumeTasksOnly || mode === "market_scanner";
+  MONITOR_CONSUME_ONLY = !!opts?.consumeTasksOnly;
   if (signalMonitorScheduler) return;
 
   logger.info(`启动信号触发监控：每${SIGNAL_CHECK_INTERVAL_SECONDS}秒检测一次，冷却${SIGNAL_COOLDOWN_SECONDS}秒${MONITOR_CONSUME_ONLY ? "（仅消费预警/指标任务）" : ""}`);
@@ -3344,439 +3143,7 @@ async function checkAndTriggerSignals() {
         return;
       }
     }
-    if (!SIGNAL_TRIGGER_ENABLED) return;
-    // 决策执行期间禁用信号触发
-    if (isDecisionRunning && !(await loadDispatchConfig(dbClient)).enabled) {
-      logger.info("跳过信号触发：交易决策正在执行");
-      return;
-    }
-    // 最小间隔未到，跳过触发
-    if (Date.now() < nextDecisionAllowedAt) {
-      const leftSec = Math.max(0, Math.ceil((nextDecisionAllowedAt - Date.now()) / 1000));
-      logger.info(`跳过信号触发：决策冷却中，剩余${leftSec}秒`);
-      return;
-    }
-    const exchangeClient = createExchangeClient();
-    const now = Date.now();
-    const inCooldown = (now - lastSignalTriggerAt) < SIGNAL_COOLDOWN_SECONDS * 1000;
-    const cycleReady = (iterationCount - lastSignalTriggerIteration) >= SIGNAL_MIN_CYCLES_COOLDOWN;
-
-  const SYMBOLS_RT = await getSymbols();
-  for (const symbol of SYMBOLS_RT) {
-    const contract = `${symbol}_USDT`;
-
-      // 获取可配置时间框架的数据（轻量）
-      const candlesDet = await sharedMarketDataCache.getCandles(contract, priceVolTimeframe, 20);
-      const candlesMacd = await sharedMarketDataCache.getCandles(contract, macdTimeframe, 30);
-
-      // 指标计算
-      const indDet = calculateIndicators(candlesDet);
-      const closesMacd = candlesMacd
-        .map((c: any) => (c && typeof c === 'object' && 'c' in c) ? Number.parseFloat(c.c) : Array.isArray(c) ? Number.parseFloat(c[2]) : NaN)
-        .filter((n: number) => Number.isFinite(n));
-
-      // 3分钟MACD当前与前一值（用于交叉判断）
-      const macdCurrent = closesMacd.length >= 26 ? calcMACD(closesMacd) : 0;
-      const macdPrev = closesMacd.length >= 27 ? calcMACD(closesMacd.slice(0, -1)) : 0;
-
-      // 1分钟价格变化（上一根→最新）
-      const prevCloseDet = indDet.currentPrice && candlesDet.length >= 2
-        ? ((): number => {
-            const lastTwo = candlesDet.slice(-2);
-            const prev = lastTwo[0];
-            if (prev && typeof prev === 'object' && 'c' in prev) return Number.parseFloat(prev.c);
-            if (Array.isArray(prev)) return Number.parseFloat(prev[2]);
-            return indDet.currentPrice; // 兜底
-          })()
-        : indDet.currentPrice;
-
-      const priceChangePercent = prevCloseDet > 0
-        ? Math.abs((indDet.currentPrice - prevCloseDet) / prevCloseDet * 100)
-        : 0;
-
-      // 1分钟成交量突变（最近一根与均值比较）
-      const avgVolDet = indDet.avgVolume;
-      const volSpike = avgVolDet > 0 && indDet.volume > avgVolDet * VOLUME_SPIKE_MULTIPLIER;
-
-      // 上一状态记录
-      const prev = prevSeriesMap.get(symbol) || {};
-
-    // 触发条件集合
-    const triggers: string[] = [];
-    const triggeredKeys: string[] = [];
-    let scannerObservation = false;
-    let scannerRecheck: {key:string; snapshot:string; alert:ScannerEntryAlert} | undefined;
-
-      // 条件1：MACD交叉（由负转正或由正转负）—— 仅在完整监控模式下评估
-      if (!MONITOR_CONSUME_ONLY && ENABLE_DATA_SIGNAL_RULES && MACD_CROSS_ENABLED && closesMacd.length >= 27) {
-        const crossed = (macdPrev <= 0 && macdCurrent > 0) || (macdPrev >= 0 && macdCurrent < 0);
-        const magnitudeOk = Math.abs(macdCurrent) >= MACD_MIN_ABS;
-        if (crossed && magnitudeOk) {
-          triggers.push(`MACD交叉(${macdTimeframe}): ${macdPrev.toFixed(3)} → ${macdCurrent.toFixed(3)}`);
-        }
-      }
-
-      // 条件2：价格异动（1分钟）—— 仅在完整监控模式下评估
-      if (!MONITOR_CONSUME_ONLY && ENABLE_DATA_SIGNAL_RULES && ENABLE_PRICE_SPIKE_RULE && priceChangePercent >= PRICE_SPIKE_PERCENT) {
-        triggers.push(`价格异动(${priceVolTimeframe}): ${priceChangePercent.toFixed(2)}% ≥ ${PRICE_SPIKE_PERCENT}%`);
-      }
-
-      // 条件3：成交量突变（1分钟）—— 仅在完整监控模式下评估
-      if (!MONITOR_CONSUME_ONLY && ENABLE_DATA_SIGNAL_RULES && ENABLE_VOLUME_SPIKE_RULE && volSpike) {
-        triggers.push(`成交量突变(${priceVolTimeframe}): ${indDet.volume.toFixed(2)} ≥ ${VOLUME_SPIKE_MULTIPLIER}×均值(${avgVolDet.toFixed(2)})`);
-      }
-
-    // ====== 派生触发：决策预警与持仓突破 ======
-    try {
-      const priceNow = indDet.currentPrice;
-      for (const direction of ["up","down"] as const) {
-        const key = `alert:${symbol}:${direction}`;
-        const snapshot = await getSystemKV(key);
-        if (!snapshot) continue;
-        const alert = JSON.parse(snapshot);
-        if (alert.scannerEntry !== undefined) {
-          const entry = readScannerEntryAlert(alert.scannerEntry);
-          const status = entry && entry.origin.symbol === symbol && entry.direction === direction
-            ? assessScannerEntryAlert(entry, quantEnvironment().id, priceNow) : "invalid_context";
-          if (status === "ready" && entry && !scannerRecheck) scannerRecheck = {key,snapshot,alert:entry};
-          else if (status !== "waiting" && status !== "ready") {
-            const retired = entry && status !== "invalid_context"
-              ? await retireScannerEntryAlert(dbClient, key, snapshot, entry, status)
-              : await consumeScannerEntryAlert(dbClient, key, snapshot);
-            if (retired) logger.info({event:"scanner_entry_alert_terminal",alertId:entry?.id,symbol,status},"等待入场提醒已终止");
-          }
-          continue;
-        }
-        const expOk = alert.expiresAt ? (Date.now() <= new Date(alert.expiresAt).getTime()) : true;
-        if (expOk) {
-          if (direction === "up" ? priceNow >= alert.price : priceNow <= alert.price) {
-            triggers.push(`派生预警(${alert.timeframe || 'N/A'}): ${symbol} ${direction} 价=${alert.price}`);
-            triggeredKeys.push(key);
-            scannerObservation ||= alert.scannerObservation === true;
-          }
-        } else {
-          await consumeScannerEntryAlert(dbClient,key,snapshot);
-        }
-      }
-
-      // 读取持仓突破
-      const posKV = await getSystemKV(`pos_breakout:${symbol}`);
-      if (posKV) {
-        const br = JSON.parse(posKV);
-        const expOk = br.expiresAt ? (Date.now() <= new Date(br.expiresAt).getTime()) : true;
-        if (expOk) {
-          const priceNow = indDet.currentPrice;
-          const hitUp = (br.up && Number.isFinite(br.up)) ? (priceNow >= br.up) : false;
-          const hitDown = (br.down && Number.isFinite(br.down)) ? (priceNow <= br.down) : false;
-          if (hitUp || hitDown) {
-            triggers.push(`持仓突破(${br.timeframe || 'N/A'}): ${symbol} ${hitUp ? '上破' : '下破'} 价=${hitUp ? br.up : br.down}`);
-            triggeredKeys.push(`pos_breakout:${symbol}`);
-          }
-        } else {
-          await deleteSystemKV(`pos_breakout:${symbol}`);
-        }
-      }
-
-      // 读取指标任务并评估
-      const indicatorKV = await getSystemKV(`indicator_task:${symbol}`);
-      if (indicatorKV) {
-        try {
-          const task = JSON.parse(indicatorKV);
-          const expOk = task.expiresAt ? (Date.now() <= new Date(task.expiresAt).getTime()) : true;
-          if (!expOk) {
-            await deleteSystemKV(`indicator_task:${symbol}`);
-          } else {
-            const tf = (task.timeframe || macdTimeframe);
-            // 使用已获取的数据进行规则评估（MACD/RSI/成交量/ATR简化判断）
-            const priceNow = indDet.currentPrice;
-            const macdCur = macdCurrent;
-            const macdPrevVal = macdPrev;
-            const rsi7 = indDet.rsi7 || 0;
-            const rsi14 = indDet.rsi14 || 0;
-            const vol = indDet.volume || 0;
-            const avgVol = indDet.avgVolume || 0;
-            const hits: boolean[] = [];
-            const hitMsgs: string[] = [];
-            for (const rule of (task.rules || [])) {
-              // MACD交叉规则：兼容旧参数 min_abs，以及新参数 cross='bullish'|'bearish'
-              // 中文注释：如果提供 cross，则仅在指定方向交叉时命中；否则任意方向交叉均可。始终要求当前MACD绝对值不小于 min_abs。
-              if (rule.type === 'macd_cross') {
-                const minAbs = Number.parseFloat(rule.params?.min_abs || '0.3');
-                const hasBullish = (macdPrevVal <= 0 && macdCur > 0);
-                const hasBearish = (macdPrevVal >= 0 && macdCur < 0);
-                const crossPref = String(rule.params?.cross || '').toLowerCase();
-                const crossed = crossPref === 'bullish' ? hasBullish : crossPref === 'bearish' ? hasBearish : (hasBullish || hasBearish);
-                const magnitudeOk = Math.abs(macdCur) >= minAbs;
-                const ok = crossed && magnitudeOk;
-                hits.push(!!ok);
-                if (ok) {
-                  const dir = hasBullish ? '金叉' : hasBearish ? '死叉' : '交叉';
-                  hitMsgs.push(`MACD${dir} prev=${macdPrevVal.toFixed(3)} cur=${macdCur.toFixed(3)} min_abs=${minAbs}`);
-                }
-              // RSI规则：兼容旧参数 overbought/oversold，以及新参数 period/threshold/condition('above'|'below')
-              // 中文注释：若提供 period/threshold/condition，则按指定周期与阈值比较；否则使用超买/超卖边界判定。
-              } else if (rule.type === 'rsi') {
-                const periodRaw = rule.params?.period;
-                const condRaw = rule.params?.condition;
-                const thRaw = rule.params?.threshold;
-                let ok = false;
-                if (periodRaw !== undefined && condRaw !== undefined && thRaw !== undefined) {
-                  const period = Number.parseInt(String(periodRaw)) === 7 ? 7 : 14; // 仅支持7或14
-                  const val = period === 7 ? rsi7 : rsi14;
-                  const threshold = Number.parseFloat(String(thRaw));
-                  const condition = String(condRaw).toLowerCase();
-                  ok = condition === 'above' ? (val >= threshold) : condition === 'below' ? (val <= threshold) : false;
-                  if (ok) hitMsgs.push(`RSI${period}${condition === 'above' ? '高于' : '低于'}阈值 val=${val.toFixed(1)} th=${threshold}`);
-                } else {
-                  const overbought = Number.parseFloat(rule.params?.overbought || '70');
-                  const oversold = Number.parseFloat(rule.params?.oversold || '30');
-                  ok = (rsi14 >= overbought || rsi14 <= oversold || rsi7 >= overbought || rsi7 <= oversold);
-                  if (ok) hitMsgs.push(`RSI越界 rsi7=${rsi7.toFixed(1)} rsi14=${rsi14.toFixed(1)} overbought=${overbought} oversold=${oversold}`);
-                }
-                hits.push(!!ok);
-              } else if (rule.type === 'volume_spike') {
-                const mult = Number.parseFloat(rule.params?.multiplier || '2');
-                const ok = (avgVol > 0 && vol >= avgVol * mult);
-                hits.push(ok);
-                if (ok) hitMsgs.push(`成交量突变 vol=${vol.toFixed(2)} avg=${avgVol.toFixed(2)} mult=${mult}`);
-              } else if (rule.type === 'atr_breakout') {
-                const highs = candlesDet.map((c: any) => (c && 'h' in c) ? Number.parseFloat(c.h) : Array.isArray(c) ? Number.parseFloat(c[3]) : NaN).filter((n: number) => Number.isFinite(n));
-                const lows = candlesDet.map((c: any) => (c && 'l' in c) ? Number.parseFloat(c.l) : Array.isArray(c) ? Number.parseFloat(c[4]) : NaN).filter((n: number) => Number.isFinite(n));
-                const recentHigh = highs.length ? Math.max(...highs.slice(-20)) : 0;
-                const recentLow = lows.length ? Math.min(...lows.slice(-20)) : 0;
-                const upBreak = (recentHigh && priceNow >= recentHigh);
-                const downBreak = (recentLow && priceNow <= recentLow);
-                const ok = upBreak || downBreak;
-                hits.push(!!ok);
-                if (ok) hitMsgs.push(`${upBreak ? '上破' : '下破'} price=${priceNow.toFixed(2)} high=${recentHigh ? recentHigh.toFixed(2) : '-'} low=${recentLow ? recentLow.toFixed(2) : '-'}`);
-              }
-            }
-
-            const logic: 'and' | 'or' = (task.logic === 'or' ? 'or' : 'and');
-            const requireCount: number = Number.parseInt(String(task.require_count || '2'));
-            const hitCount = hits.filter(Boolean).length;
-            const compositeHit = logic === 'and' ? (hits.length > 0 && hitCount === hits.length) : (hitCount > 0);
-            const thresholdOk = hitCount >= Math.max(1, requireCount);
-
-            // 每币种冷却与K线去重
-            const cooldownSec: number = Number.parseInt(task.cooldown_seconds || String(SIGNAL_COOLDOWN_SECONDS));
-            const lastCandleTs = ((): number => {
-              const last = candlesDet.at(-1);
-              if (!last) return 0;
-              if (last && typeof last === 'object' && 't' in last) return Number(last.t) || 0;
-              if (Array.isArray(last)) return Number(last[0]) || 0;
-              return 0;
-            })();
-            let perSymbolCooldownOk = true;
-            let perCandleOk = true;
-            // 中文注释：支持按时间框架计算最小K线冷却（min_candles_cooldown），防止过于频繁地在相邻K线触发
-            const minCandlesCooldown = Number.parseInt(String(task.min_candles_cooldown || '0'));
-            const tfMs = ((): number => {
-              // 解析如 '5m' '15m' '1h' '1d' 为毫秒数
-              const m = String(tf).trim().toLowerCase().match(/^(\d+)([mhd])$/);
-              if (!m) return 0;
-              const n = Number.parseInt(m[1]);
-              const unit = m[2];
-              if (unit === 'm') return n * 60 * 1000;
-              if (unit === 'h') return n * 60 * 60 * 1000;
-              if (unit === 'd') return n * 24 * 60 * 60 * 1000;
-              return 0;
-            })();
-            try {
-              const cdStr = await getSystemKV(`indicator_task_cooldown:${symbol}`);
-              if (cdStr) {
-                const cd = JSON.parse(cdStr);
-                if (cd && cd.lastTriggeredAt) {
-                  perSymbolCooldownOk = (Date.now() - Number(cd.lastTriggeredAt)) >= cooldownSec * 1000;
-                }
-              }
-            } catch {}
-            try {
-              const lcStr = await getSystemKV(`indicator_task_last_candle:${symbol}`);
-              if (lcStr) {
-                const lc = JSON.parse(lcStr);
-                if (lc && lc.lastCandleTs && lc.timeframe) {
-                  const sameTf = lc.timeframe === tf;
-                  const prevTs = Number(lc.lastCandleTs) || 0;
-                  if (sameTf) {
-                    if (minCandlesCooldown > 0 && tfMs > 0 && lastCandleTs > 0 && prevTs > 0) {
-                      const elapsed = Math.floor((lastCandleTs - prevTs) / tfMs);
-                      perCandleOk = elapsed >= minCandlesCooldown;
-                    } else {
-                      perCandleOk = !(prevTs === lastCandleTs);
-                    }
-                  }
-                }
-              }
-            } catch {}
-
-            if (compositeHit && thresholdOk && perSymbolCooldownOk && perCandleOk) {
-              const combinedMsg = hitMsgs.length > 0 ? hitMsgs.join(" & ") : `规则命中数=${hitCount}`;
-              triggers.push(`指标任务(${tf}): ${symbol} 组合命中(${logic}/${requireCount}) -> ${combinedMsg}`);
-              triggeredKeys.push(`indicator_task:${symbol}`);
-              // 标记每币种冷却与最近K线
-              await setSystemKV(`indicator_task_cooldown:${symbol}`, JSON.stringify({ lastTriggeredAt: Date.now() }));
-              if (lastCandleTs) {
-                await setSystemKV(`indicator_task_last_candle:${symbol}`, JSON.stringify({ lastCandleTs, timeframe: tf }));
-              }
-            }
-          }
-        } catch {}
-      }
-    } catch (e) {
-      logger.warn(`读取派生触发失败 ${symbol}: ${String(e)}`);
-    }
-
-    // 如果有触发且不在冷却期，执行一次交易决策
-    if (scannerRecheck && !inCooldown && cycleReady) {
-      const {key,snapshot,alert} = scannerRecheck;
-      const {origin} = alert;
-      const candidateReady = !origin.candidateId || (await dbClient.execute({sql:`SELECT 1 FROM position_cycle_candidates
-        WHERE id=? AND status='promoted_to_llm' AND json_extract(feedback_json,'$.review.scannerAlertId')=?
-          AND json_extract(feedback_json,'$.review.state')='waiting_alert' AND julianday(expires_at)>julianday(?)`,
-        args:[origin.candidateId,alert.id,new Date().toISOString()]})).rows.length > 0;
-      const readyToDispatch = candidateReady && !isDecisionRunning &&
-        await scannerAlertDispatchReady(dbClient,origin.environment,symbol,Date.now());
-      const triggerInfo = readyToDispatch ?
-        await prepareScannerEntryRecheck(exchangeClient,alert,() => quantEnvironment().id) : null;
-      if (triggerInfo) {
-        const outcome = await runDecisionOnce({dispatchSource:"alert",focusSymbols:[symbol],strategyOverride:"scanner-driven",
-          triggerInfo},{key,snapshot});
-        if (outcome.started) {
-          lastSignalTriggerAt = now;
-          lastSignalTriggerIteration = iterationCount;
-        }
-        logger.info({event:"scanner_entry_alert_review",alertId:alert.id,signalId:origin.signal.signalId,
-          side:origin.side,symbol,outcome},"原扫描信号提醒复评");
-      }
-    } else if (triggers.length > 0 && !inCooldown && cycleReady) {
-      lastSignalTriggerAt = now;
-      lastSignalTriggerIteration = iterationCount;
-      logger.warn(`【信号触发】${symbol} → ${triggers.join("; ")}`);
-      // 记录简要触发信息到 agent_decisions（用于审计）
-      try {
-        await dbClient.execute({
-          sql: `INSERT INTO agent_decisions 
-                (timestamp, iteration, market_analysis, decision, actions_taken, account_value, positions_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            getChinaTimeISO(),
-            iterationCount,
-            JSON.stringify({ trigger: "signal", symbol, triggers }),
-            `信号触发(${symbol}): ${triggers.join("; ")}`,
-            JSON.stringify([
-              {
-                step: 0,
-                toolName: "signalTrigger",
-                input: { symbol },
-                output: {
-                  triggered: true,
-                  triggers,
-                  triggeredKeys,
-                  nextAction: "runTradingDecision",
-                },
-                isError: false,
-              },
-            ]),
-            0,
-            0,
-          ],
-        });
-      } catch (e) {
-        logger.warn(`记录信号触发到数据库失败: ${String(e)}`);
-      }
-      try {
-        for (const k of triggeredKeys) {
-          await deleteSystemKV(k);
-          const parts = k.split(":");
-          const symbol = parts[1];
-          if (symbol) {
-            // 中文注释：预警已经触发并被消费，清理扫描模式限流状态，允许LLM在本次复盘后重新布控。
-            await deleteSystemKV(`scanner_alert_limit:${symbol}`);
-            await deleteSystemKV(`scanner_alert_batch_created:${symbol}`);
-          }
-          // 中文注释：若触发类型为持仓突破，记录触发时间，避免后续短时间内重新写入导致重复触发
-          if (k.startsWith('pos_breakout:')) {
-            const parts = k.split(':');
-            const symbol = parts[1];
-            await setSystemKV(`pos_breakout_cooldown:${symbol}`, JSON.stringify({ lastTriggeredAt: Date.now() }));
-          }
-        }
-        // 额外：根据开关清理同一币种的兄弟价格预警（仅针对价格预警键 alert:${symbol}:up|down）
-        if (ALERT_CLEAR_SIBLINGS_ON_TRIGGER()) {
-          for (const k of triggeredKeys) {
-            if (k.startsWith("alert:")) {
-              const parts = k.split(":"); // ["alert", "SYMBOL", "up"/"down"]
-              if (parts.length === 3) {
-                const symbol = parts[1];
-                const dir = parts[2];
-                const siblingDir = dir === "up" ? "down" : "up";
-                const siblingKey = `alert:${symbol}:${siblingDir}`;
-                // 清理兄弟预警，避免后续重复触发同一币种的相反方向预警
-                await deleteSystemKV(siblingKey);
-                logger.info(`已清理兄弟预警: ${siblingKey}`);
-              }
-            }
-          }
-        }
-        // 额外：根据开关清理跨类型预警（价格 ↔ 指标）
-        if (ALERT_CLEAR_CROSS_TYPES_ON_TRIGGER()) {
-          for (const k of triggeredKeys) {
-            // 价格预警命中 → 清理同币种指标任务
-            if (k.startsWith("alert:")) {
-              const parts = k.split(":"); // ["alert", "SYMBOL", "up"/"down"]
-              if (parts.length === 3) {
-                const symbol = parts[1];
-                const indicatorKey = `indicator_task:${symbol}`;
-                const indicatorCooldownKey = `indicator_task_cooldown:${symbol}`;
-                const indicatorLastCandleKey = `indicator_task_last_candle:${symbol}`;
-                await deleteSystemKV(indicatorKey);
-                await deleteSystemKV(indicatorCooldownKey);
-                await deleteSystemKV(indicatorLastCandleKey);
-                logger.info(`已清理跨类型预警: ${indicatorKey}`);
-              }
-            }
-            // 指标任务命中 → 清理同币种价格预警（up/down）
-            if (k.startsWith("indicator_task:")) {
-              const parts = k.split(":"); // ["indicator_task", "SYMBOL"]
-              if (parts.length === 2) {
-                const symbol = parts[1];
-                const upKey = `alert:${symbol}:up`;
-                const downKey = `alert:${symbol}:down`;
-                const indicatorCooldownKey = `indicator_task_cooldown:${symbol}`;
-                const indicatorLastCandleKey = `indicator_task_last_candle:${symbol}`;
-                await deleteSystemKV(upKey);
-                await deleteSystemKV(downKey);
-                await deleteSystemKV(indicatorCooldownKey);
-                await deleteSystemKV(indicatorLastCandleKey);
-                logger.info(`已清理跨类型预警: ${upKey}, ${downKey}`);
-              }
-            }
-          }
-        }
-      } catch {}
-      // 立即发起一次交易决策
-      await runDecisionOnce({
-        dispatchSource: 'alert',
-        focusSymbols: [symbol],
-        triggerInfo: { symbol, details: triggers.join("; "), scannerAlertReadOnly:scannerObservation }
-      });
-    } else if (triggers.length > 0) {
-      const cooldownLeft = Math.max(0, Math.ceil((SIGNAL_COOLDOWN_SECONDS * 1000 - (now - lastSignalTriggerAt)) / 1000));
-      const remainingCycles = Math.max(0, SIGNAL_MIN_CYCLES_COOLDOWN - (iterationCount - lastSignalTriggerIteration));
-      const reasons: string[] = [];
-      if (inCooldown) reasons.push(`冷却中(剩余${cooldownLeft}s)`);
-      if (!cycleReady) reasons.push(`最小周期未到(剩余${remainingCycles})`);
-      logger.info(`【信号触发-跳过】${symbol} → ${triggers.join("; ")} 原因=${reasons.join("; ") || "未知"}`);
-    }
-
-      // 更新上一时刻记录
-      prevSeriesMap.set(symbol, {
-        prev1mClose: indDet.currentPrice,
-        prev1mVolume: indDet.volume,
-        prev3mMacd: macdCurrent,
-      });
-    }
+    // 旧版 1m/3m SIGNAL_TRIGGER / indicator_task / pos_breakout 轮询已下线，仅保留上方组合 AI dueReview 唤醒。
   } catch (error) {
     logger.warn(`信号检测失败: ${String(error)}`);
   }
@@ -3819,46 +3186,6 @@ export function stopTradingLoop() {
     }
   } catch (e) {
     logger.warn(`停止交易循环失败: ${String(e)}`);
-  }
-}
-
-/**
- * 创建默认的组合指标预警任务（XRP/ETH/BTC，或环境变量覆盖）
- */
-async function createDefaultCompositeIndicatorTasks() {
-  const expiresMinutes = Number.parseInt(process.env.INDICATOR_DEFAULT_EXPIRES_MINUTES || "120");
-  const cooldownSeconds = Number.parseInt(process.env.INDICATOR_COOLDOWN_SECONDS || process.env.SIGNAL_COOLDOWN_SECONDS || "180");
-  const minCandleCooldown = Number.parseInt(process.env.INDICATOR_MIN_CANDLES_COOLDOWN || "1");
-  const logic: 'and'|'or' = ((process.env.INDICATOR_DEFAULT_LOGIC || 'and') === 'or') ? 'or' : 'and';
-  const requireCount = Number.parseInt(process.env.INDICATOR_REQUIRE_COUNT || "2");
-
-  const SYMBOLS_RT4 = await getSymbols();
-  for (const symbol of DEFAULT_COMPOSITE_SYMBOLS) {
-    // 仅为支持币种创建
-    if (!SYMBOLS_RT4.includes(symbol)) continue;
-    const key = `indicator_task:${symbol}`;
-    const existing = await getSystemKV(key);
-    if (existing) {
-      // 已存在则跳过，避免覆盖用户/AI设置
-      continue;
-    }
-    const expiresAt = new Date(Date.now() + expiresMinutes * 60 * 1000).toISOString();
-    const payload = {
-      rules: [
-        { type: 'macd_cross', params: { min_abs: MACD_MIN_ABS.toString() } },
-        { type: 'rsi', params: { overbought: '70', oversold: '30' } },
-        { type: 'volume_spike', params: { multiplier: '1.5' } },
-      ],
-      timeframe: macdTimeframe,
-      expiresAt,
-      source: 'auto',
-      logic,
-      require_count: requireCount,
-      cooldown_seconds: cooldownSeconds,
-      min_candles_cooldown: minCandleCooldown,
-    };
-    await setSystemKV(key, JSON.stringify(payload));
-    logger.warn(`【默认组合指标】${symbol} (${macdTimeframe}) 规则数=3 组合=${logic}/${requireCount} 冷却=${cooldownSeconds}s 有效至 ${formatChinaTime(expiresAt)}`);
   }
 }
 
@@ -3922,8 +3249,8 @@ export function applySignalRuntimeOverrides(cfg: any) {
     SIGNAL_MACD_TIMEFRAME = v;
     macdTimeframe = ALLOWED_TIMEFRAMES.has(v) ? v : '3m';
   }
-  if (signalMonitorScheduler) { try { signalMonitorScheduler.stop(); } catch {} signalMonitorScheduler = null; restarted = true; }
+  if (signalMonitorScheduler) { try { signalMonitorScheduler.stop(); } catch {} signalMonitorScheduler = null; }
   void startSignalMonitor().catch(error => logger.warn({ error }, "信号监控配置应用失败"));
-  logger.info(`已应用运行时信号覆盖并${SIGNAL_TRIGGER_ENABLED ? '重启' : '停止'}信号监控${restarted ? '' : ''}`);
+  logger.info(`已应用运行时信号覆盖并${SIGNAL_TRIGGER_ENABLED ? '重启' : '停止'}信号监控`);
 }
 

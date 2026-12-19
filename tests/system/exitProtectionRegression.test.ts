@@ -5,8 +5,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createClient } from '@libsql/client';
-import { buildScalpLiveExitPolicy, persistScalpLiveExitPolicy } from '../../src/scanner/scalpQuantLiveRisk';
-import { SCALP_EXIT_PROFILES } from '../../src/scanner/scalpExitProfiles';
+import { buildScalpLiveExitPolicy, persistScalpLiveExitPolicy, SCALP_EXIT_PROFILES } from '../../src/quant/scalpLiveRisk';
 
 Object.assign(process.env, {
   DATABASE_URL: `file:${join(mkdtempSync(join(tmpdir(), 'exit-protection-')), 'test.db').replaceAll('\\', '/')}`,

@@ -11,7 +11,9 @@ import { calculateCloseSizePlan } from "../utils/closeSizePlan";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { assertRuntimeConfigSnapshot, getRuntimeString, getRuntimeStringUncached, withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
-import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, type AccountSafetyInput } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, type AccountSafetyInput } from "./accountSafety";
+import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
+import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
@@ -23,10 +25,12 @@ import { claimTokenizedOrder, readTokenizedOrder, reconcileTokenizedOrder, submi
   type TokenizedFill, type TokenizedOrder, type TokenizedOrderContext } from "./tokenizedStockOrderExecution";
 import { getLatestTokenizedStockContextSnapshot } from "./tokenizedStockContextService";
 import {
+	type TokenizedStockContractExecutionMode,
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
 	getUsEquitySector,
 	isTokenizedStockLiveExecutionAllowed,
+	isUsEquityThreeEngineStrategy,
 	normalizeTokenizedStockContract,
 } from "./tokenizedStockContractConfig";
 import {
@@ -45,6 +49,7 @@ export type TokenizedStockContractReasonSeverity = "block" | "warn";
 
 export interface TokenizedStockContractMarketInput {
 	price: number;
+	markPrice?: number;
 	bid?: number;
 	ask?: number;
 	depthUsdt?: number;
@@ -149,9 +154,27 @@ export interface TokenizedStockContractOpenInput {
 	atrPct?: number;
 	maxHoldingHours?: number;
 	session?: TokenizedStockSessionInfo;
+	strategy?: string;
 	source?: string;
 	llmDecisionId?: string;
 	idempotencyKey?: string;
+}
+
+export function isTokenizedStockAutoManagePaused(position: Pick<TokenizedStockContractPosition, "metadata"> | null | undefined): boolean {
+	const meta = (position?.metadata && typeof position.metadata === "object" ? position.metadata : {}) as Record<string, any>;
+	return Boolean(
+		meta.manualProtection?.pauseAutoManage === true ||
+		meta.manualTimeoutOverride?.pauseAutoManage === true ||
+		meta.autoManagePaused === true,
+	);
+}
+
+function isThreeEngineTokenizedPosition(position: Pick<TokenizedStockContractPosition, "source" | "metadata">): boolean {
+	const meta = (position.metadata && typeof position.metadata === "object" ? position.metadata : {}) as Record<string, any>;
+	return (
+		isUsEquityThreeEngineStrategy(String(meta.strategy || "")) ||
+		isUsEquityThreeEngineStrategy(String(position.source || ""))
+	);
 }
 
 export interface TokenizedStockContractCloseInput {
@@ -194,6 +217,9 @@ export type ExecutionClient = {
 	getProtectiveStop?: (contract: string, orderId: string) => Promise<ProtectiveStopDetails | null>;
 	findProtectiveStop?: (contract: string, side: "long" | "short") => Promise<ProtectiveStopDetails | null>;
 	cancelProtectiveStop?: (contract: string, orderId: string) => Promise<unknown>;
+	placeNativeTakeProfit?: (contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string) => Promise<string>;
+	findNativeTakeProfit?: (contract: string, side: "long" | "short") => Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null>;
+	cancelNativeTakeProfit?: (contract: string, orderId: string) => Promise<unknown>;
 };
 
 export type TokenizedStockRestingOrderStatus =
@@ -962,6 +988,8 @@ export async function evaluateTokenizedStockContractRisk(input: {
 	confidence: number;
 	market: TokenizedStockContractMarketInput;
 	session?: TokenizedStockSessionInfo;
+	strategy?: string;
+	source?: string;
 	ignoreRestingOrderId?: string;
 }): Promise<TokenizedStockContractRiskResult> {
 	const settings = await getTokenizedStockContractSettings();
@@ -1014,30 +1042,61 @@ export async function evaluateTokenizedStockContractRisk(input: {
 			"block",
 		);
 	}
+	const strategyKey = String(input.strategy || input.source || "").trim().toLowerCase();
+	const isXsecStrategy = strategyKey === "xsec_momentum" || strategyKey.includes("xsec_momentum");
+	const isIbsStrategy = strategyKey === "ibs_rsi2_daily" || strategyKey.includes("ibs_rsi2_daily");
+	const isCryptoProxyStrategy = strategyKey === "crypto_proxy_zscore" || strategyKey.includes("crypto_proxy_zscore");
 	const distinctOpenContracts = new Set([
 		...positions.map((position) => position.contract),
 		...activeResting.map((order) => order.contract),
 	]);
+	const oppositeOpenPos = positions.find(
+		(position) => position.contract === normalized.contract && position.side !== input.side,
+	);
+	if (oppositeOpenPos) {
+		addReason(
+			reasons,
+			"opposite_side_position_open",
+			`${normalized.symbol} 已存在反向持仓（${oppositeOpenPos.side}），禁止双向对冲锁仓`,
+			"block",
+		);
+	}
+	const effectiveMaxConcurrent = isXsecStrategy
+		? Math.max(settings.maxConcurrentPositions, 6)
+		: settings.maxConcurrentPositions;
 	if (
 		!distinctOpenContracts.has(normalized.contract) &&
-		distinctOpenContracts.size >= settings.maxConcurrentPositions
+		distinctOpenContracts.size >= effectiveMaxConcurrent
 	) {
 		addReason(
 			reasons,
 			"max_concurrent_positions",
-			`美股永续同时持仓与活动挂单数已达上限 ${settings.maxConcurrentPositions}`,
+			`美股永续同时持仓与活动挂单数已达上限 ${effectiveMaxConcurrent}`,
 			"block",
 		);
 	}
-	if (!sessionRisk.allowNewEntries) {
-		addReason(reasons, "session_closed", "当前时段不允许新开仓", "block");
+	if (!isCryptoProxyStrategy) {
+		if (!sessionRisk.allowNewEntries) {
+			addReason(reasons, "session_closed", "当前时段不允许新开仓", "block");
+		}
+		if (session.session === "overnight" && !settings.allowOvernightEntries) {
+			addReason(reasons, "overnight_entries_disabled", "配置已关闭美东夜盘新开仓", "block");
+		}
+		if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
+			addReason(reasons, "pre_weekend_guard", "周五尾盘/周末防跳空保护生效，禁止新开仓", "block");
+		}
 	}
-	if (session.session === "overnight" && !settings.allowOvernightEntries) {
-		addReason(reasons, "overnight_entries_disabled", "配置已关闭美东夜盘新开仓", "block");
-	}
-	if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session)) {
-		addReason(reasons, "pre_weekend_guard", "周五尾盘/周末防跳空保护生效，禁止新开仓", "block");
-	}
+	try {
+		const macroEvent = await evaluateCurrentEventRisk("open", { client: dbClient });
+		if (macroEvent?.action === "block") {
+			addReason(
+				reasons,
+				"macro_event_risk_block",
+				`宏观事件风控静默窗口禁止新开仓：${macroEvent.reasons.join("；")}`,
+				"block",
+			);
+		}
+	} catch {}
 	const candidateSector = getUsEquitySector(normalized.symbol);
 	const sameSectorOpenContracts = new Set([
 		...positions
@@ -1048,6 +1107,7 @@ export async function evaluateTokenizedStockContractRisk(input: {
 			.map((order) => order.contract),
 	]);
 	if (
+		!isXsecStrategy &&
 		!sameSectorOpenContracts.has(normalized.contract) &&
 		sameSectorOpenContracts.size >= settings.maxSectorPositions
 	) {
@@ -1121,8 +1181,19 @@ export async function evaluateTokenizedStockContractRisk(input: {
 		budgetUsdt > 0
 			? (totalMarginUsdt + marginUsdt) / budgetUsdt
 			: Number.POSITIVE_INFINITY;
-	const adjustedSymbolLimit = settings.maxSymbolMarginPct * sessionRisk.sizeMultiplier;
-	const adjustedTotalLimit = settings.maxTotalMarginPct;
+	const baseSymbolLimit = settings.maxSymbolMarginPct * sessionRisk.sizeMultiplier;
+	const adjustedSymbolLimit = isXsecStrategy
+		? Math.max(baseSymbolLimit, 0.3)
+		: isIbsStrategy
+			? Math.max(baseSymbolLimit, 0.2)
+			: isCryptoProxyStrategy
+				? Math.max(baseSymbolLimit, 0.15)
+				: baseSymbolLimit;
+	const adjustedTotalLimit = isXsecStrategy
+		? Math.max(settings.maxTotalMarginPct, 0.7)
+		: isIbsStrategy || isCryptoProxyStrategy
+			? Math.max(settings.maxTotalMarginPct, 0.45)
+			: settings.maxTotalMarginPct;
 	if (projectedSymbolMarginPct > adjustedSymbolLimit + 1e-9) {
 		addReason(
 			reasons,
@@ -1589,6 +1660,7 @@ export async function executeTokenizedStockContractOpen(
   let risk = await evaluateTokenizedStockContractRisk(input);
   const real = settings.executionMode !== "dry_run" || !!stored;
   let release: (() => void) | null = null;
+  let admission: Admission | null = null;
   let prepared: TokenizedOrder | undefined;
   let submitting = false;
   try {
@@ -1625,6 +1697,7 @@ export async function executeTokenizedStockContractOpen(
     if (client && environment) {
       await withRuntimeConfigSnapshot(() => assertTokenizedExecutionMode(environment), dbClient);
       await assertTokenizedAccountPermission();
+      admission = await acquireAdmission(dbClient, "equity_perp");
     }
     const info = await client?.getContractInfo?.(normalized.contract);
     const multiplier = client ? readContractQuantityRules(info, "market").multiplier : 1;
@@ -1650,6 +1723,7 @@ export async function executeTokenizedStockContractOpen(
       openedAt: timestamp, updatedAt: timestamp, source: input.source || "tokenized_stock_contract",
       llmDecisionId: input.llmDecisionId, idempotencyKey: input.idempotencyKey,
       metadata: { session: risk.session, riskWarnings: risk.warnings, market: trusted.market,
+        strategy: input.strategy,
         stopLoss: stopLossVal, takeProfit: takeProfitVal, riskUsd: riskUsdVal, maxHoldingHours: maxHoldingHoursVal,
         llmDecisionId: input.llmDecisionId, executionMode: mode, executionEnvironment: environment?.id, quantoMultiplier: multiplier },
     } satisfies TokenizedStockContractPosition;
@@ -1854,7 +1928,10 @@ export async function executeTokenizedStockContractOpen(
       args: [message(error), prepared.client_order_id],
     });
     return { success: false, message: message(error), risk, order: prepared ? { clientOrderId: prepared.client_order_id } : undefined };
-  } finally { release?.(); }
+  } finally {
+    await admission?.release().catch(() => {});
+    release?.();
+  }
 }
 
 export async function executeTokenizedStockContractClose(
@@ -1922,12 +1999,18 @@ export async function executeTokenizedStockContractClose(
       assertQuantEnvironment(mode, environmentId);
     });
     const closeResult = await readRealOrderResult(prepared, "close", identity, client);
-    if (
-      closeResult.position.status === "CLOSED" &&
-      position.nativeStopOrderId &&
-      typeof client.cancelProtectiveStop === "function"
-    ) {
-      await client.cancelProtectiveStop(position.contract, position.nativeStopOrderId).catch(() => null);
+    if (closeResult.position.status === "CLOSED") {
+      if (position.nativeStopOrderId && typeof client.cancelProtectiveStop === "function") {
+        await client.cancelProtectiveStop(position.contract, position.nativeStopOrderId).catch(() => null);
+      }
+      const nativeTpId = typeof position.metadata?.nativeTpOrderId === "string" ? position.metadata.nativeTpOrderId : "";
+      if (nativeTpId) {
+        if (typeof client.cancelNativeTakeProfit === "function") {
+          await client.cancelNativeTakeProfit(position.contract, nativeTpId).catch(() => null);
+        } else if (typeof client.cancelProtectiveStop === "function") {
+          await client.cancelProtectiveStop(position.contract, nativeTpId).catch(() => null);
+        }
+      }
     }
     return { success: true, dryRun: false, message: "美股代币合约减仓成交已入账", order, ...closeResult };
   } catch (error) {
@@ -2018,7 +2101,24 @@ export interface TokenizedStockProtectionAction {
 	detail: string;
 }
 
+let protectionSyncInFlight: Promise<TokenizedStockProtectionAction[]> | null = null;
+
 export async function syncTokenizedStockPositionProtections(options: {
+	client?: ExecutionClient;
+	nowMs?: number;
+} = {}): Promise<TokenizedStockProtectionAction[]> {
+	if (!options.client) {
+		if (protectionSyncInFlight) return protectionSyncInFlight;
+		const run = syncTokenizedStockPositionProtectionsImpl(options).finally(() => {
+			if (protectionSyncInFlight === run) protectionSyncInFlight = null;
+		});
+		protectionSyncInFlight = run;
+		return run;
+	}
+	return syncTokenizedStockPositionProtectionsImpl(options);
+}
+
+async function syncTokenizedStockPositionProtectionsImpl(options: {
 	client?: ExecutionClient;
 	nowMs?: number;
 } = {}): Promise<TokenizedStockProtectionAction[]> {
@@ -2593,8 +2693,18 @@ export async function syncTokenizedStockPositionProtections(options: {
 				continue;
 			}
 
-			// 0. Pre-weekend gap protection close
+			const manualTo = (position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
+				? position.metadata.manualTimeoutOverride
+				: {}) as Record<string, any>;
+			const allowOvernightOverride = manualTo.allowOvernight === true;
+			const pauseAutoManage = isTokenizedStockAutoManagePaused(position);
+			const isThreeEnginePos = isThreeEngineTokenizedPosition(position);
+			const closeBucket = Math.floor(nowMs / 60_000);
+
+			// 0. Pre-weekend gap protection close (respect pauseAutoManage and multi-day/24x7 three-engine contracts)
 			if (
+				!pauseAutoManage &&
+				!isThreeEnginePos &&
 				settings.weekendGuardMode === "close_before_weekend" &&
 				isUsEquityPreWeekendWindow(session)
 			) {
@@ -2604,6 +2714,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 						percent: 100,
 						price: markPrice,
 						source: "equity_pre_weekend_guard",
+						idempotencyKey: `eq-weekend-${position.positionId}-${closeBucket}`,
 					},
 					{ client },
 				);
@@ -2619,22 +2730,18 @@ export async function syncTokenizedStockPositionProtections(options: {
 			}
 
 			// 0b. Intraday EOD protection close for ORB 30m regular-session positions (>= 15:45 ET)
-			const manualTo = (position.metadata?.manualTimeoutOverride && typeof position.metadata.manualTimeoutOverride === "object"
-				? position.metadata.manualTimeoutOverride
-				: {}) as Record<string, any>;
-			const allowOvernightOverride = manualTo.allowOvernight === true;
-			const pauseAutoManage = manualTo.pauseAutoManage === true || (position.metadata?.manualProtection as any)?.pauseAutoManage === true;
 			const isIntradayOrb =
 				String(position.source || position.metadata?.strategy || position.metadata?.source || "").includes(
 					"orb_30m_regular",
 				) || position.metadata?.intradayOnly === true;
-			if (isIntradayOrb && !allowOvernightOverride && isUsEquityIntradayCloseWindow(session)) {
+			if (!pauseAutoManage && isIntradayOrb && !allowOvernightOverride && isUsEquityIntradayCloseWindow(session)) {
 				const res = await executeTokenizedStockContractClose(
 					{
 						positionId: position.positionId,
 						percent: 100,
 						price: markPrice,
 						source: "equity_intraday_eod_guard",
+						idempotencyKey: `eq-eod-${position.positionId}-${closeBucket}`,
 					},
 					{ client },
 				);
@@ -2649,11 +2756,12 @@ export async function syncTokenizedStockPositionProtections(options: {
 				continue;
 			}
 
-			// 1. Breakeven stop re-anchor when unrealized profit >= breakevenRMultiple * R
+			// 1. Breakeven stop re-anchor when unrealized profit >= breakevenRMultiple * R (exempt three-engine strategies)
 			const initialStop = toOptionalPositive(position.metadata?.initialStopLoss ?? position.stopLoss);
 			const alreadyBreakeven = position.metadata?.breakevenMoved === true;
 			if (
 				!pauseAutoManage &&
+				!isThreeEnginePos &&
 				!alreadyBreakeven &&
 				settings.breakevenRMultiple > 0 &&
 				initialStop &&
@@ -2745,6 +2853,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 						percent: 100,
 						price: markPrice,
 						source: "equity_stop_loss",
+						idempotencyKey: `eq-sl-${position.positionId}-${closeBucket}`,
 					},
 					{ client },
 				);
@@ -2759,11 +2868,20 @@ export async function syncTokenizedStockPositionProtections(options: {
 				continue;
 			}
 
-			// 3. Take-profit trigger
+			// 3. Take-profit trigger (exempt paused positions and three-engine positions that exit by daily close / Z-score / rebalance)
+			// 实盘已挂有交易所原生 TAKE_PROFIT_MARKET 时，本地 30s 兜底加 0.15% 越过缓冲，避免与交易所原生单同秒竞态报 -2022
+			const hasActiveNativeTp = Boolean(
+				executionMode !== "dry_run" &&
+				typeof position.metadata?.nativeTpOrderId === "string" &&
+				position.metadata.nativeTpOrderId,
+			);
+			const tpBufferMult = hasActiveNativeTp ? 0.0015 : 0;
 			if (
+				!pauseAutoManage &&
+				!isThreeEnginePos &&
 				position.takeProfit &&
-				((position.side === "long" && markPrice >= position.takeProfit) ||
-					(position.side === "short" && markPrice <= position.takeProfit))
+				((position.side === "long" && markPrice >= position.takeProfit * (1 + tpBufferMult)) ||
+					(position.side === "short" && markPrice <= position.takeProfit * (1 - tpBufferMult)))
 			) {
 				const res = await executeTokenizedStockContractClose(
 					{
@@ -2771,6 +2889,7 @@ export async function syncTokenizedStockPositionProtections(options: {
 						percent: 100,
 						price: markPrice,
 						source: "equity_take_profit",
+						idempotencyKey: `eq-tp-${position.positionId}-${closeBucket}`,
 					},
 					{ client },
 				);
@@ -2797,13 +2916,14 @@ export async function syncTokenizedStockPositionProtections(options: {
 					: position.maxHoldingHours && Number.isFinite(openedMs)
 						? openedMs + position.maxHoldingHours * 3_600_000
 						: null;
-			if (effectiveExpMs !== null && nowMs >= effectiveExpMs) {
+			if (!pauseAutoManage && effectiveExpMs !== null && nowMs >= effectiveExpMs) {
 				const res = await executeTokenizedStockContractClose(
 					{
 						positionId: position.positionId,
 						percent: 100,
 						price: markPrice,
 						source: "equity_max_holding_timeout",
+						idempotencyKey: `eq-timeout-${position.positionId}-${closeBucket}`,
 					},
 					{ client },
 				);
@@ -3310,6 +3430,8 @@ export async function placeTokenizedStockRestingOrder(
 			confidence: input.confidence,
 			market,
 			session: input.session,
+			strategy: input.strategy,
+			source: input.source,
 		});
 		if (!risk.allowed) {
 			return {
@@ -3317,6 +3439,14 @@ export async function placeTokenizedStockRestingOrder(
 				reasonCode: risk.reasons[0]?.reasonCode || "risk_rejected",
 				message: risk.reasons.map((r) => r.message).join("；") || "美股限价挂单未通过风控检查",
 			};
+		}
+		if (!isDryRun) {
+			assertQuantLeverage(leverage);
+			if (typeof client.getFuturesAccount === "function") {
+				await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
+			}
+			const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(quantEnvironment().id).catch(() => new Set<string>());
+			await assertPendingOrdersReduceOnly(client as any, allowedCryptoRestingIds).catch(() => {});
 		}
 
 		const quantity = floorOrderQuantity(
@@ -3639,6 +3769,22 @@ export async function syncTokenizedStockRestingOrders(
 		halt,
 	);
 	const safetyBlocked = Boolean(halt) || safetyMode !== "normal";
+	let drawdownBlocked = false;
+	if (!targets.every((o) => o.executionMode === "dry_run")) {
+		try {
+			const probeClient = options.client || (createExchangeClientForExecutionMode(settings.executionMode === "live" ? "live" : "testnet") as ExecutionClient);
+			if (typeof probeClient.getFuturesAccount === "function") {
+				const acc = await probeClient.getFuturesAccount();
+				const inspected = await inspectAndApplyAccountSafety(dbClient, acc);
+				drawdownBlocked = Boolean(inspected?.risk?.blockNew);
+			}
+		} catch {}
+	}
+	let macroBlocked = false;
+	try {
+		const macroEv = await evaluateCurrentEventRisk("open", { client: dbClient });
+		macroBlocked = macroEv?.action === "block";
+	} catch {}
 	const preWeekendCancel =
 		settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session);
 
@@ -3790,10 +3936,15 @@ export async function syncTokenizedStockRestingOrders(
 			}
 
 			// Still open on exchange: check auto-cancel guards
+			const isCryptoProxyOrder = String(order.strategy || order.source || "").toLowerCase().includes("crypto_proxy_zscore");
 			let cancelReason: string | null = null;
 			if (safetyBlocked) {
 				cancelReason = `account_safety:${halt?.reason || safetyMode}`;
-			} else if (preWeekendCancel) {
+			} else if (drawdownBlocked) {
+				cancelReason = "account_drawdown_block_new";
+			} else if (macroBlocked) {
+				cancelReason = "macro_event_risk_block";
+			} else if (preWeekendCancel && !isCryptoProxyOrder) {
 				cancelReason = "pre_weekend_guard";
 			} else if (nowMs >= Date.parse(order.expiresAt)) {
 				cancelReason = "ttl_expired";
@@ -4209,12 +4360,20 @@ export async function executeTokenizedStockPositionAdd(
 		let fee = Number((filledQty * fillPrice * 0.0005).toFixed(6));
 
 		if (executionMode !== "dry_run") {
+			if (typeof client.getFuturesAccount === "function") {
+				await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
+			}
 			const signedSize = position.side === "long" ? p.addQty : -p.addQty;
 			const placed: any = await client.placeOrder!({
 				contract: position.contract,
 				size: signedSize,
 				price: 0,
 				expectedLeverage: position.leverage,
+				beforeSend: async () => {
+					if (typeof client.getFuturesAccount === "function") {
+						await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
+					}
+				},
 			});
 			orderId = String(placed?.id || "");
 			if (!orderId) return { success: false, message: "美股加仓单未返回订单号" };
@@ -4252,24 +4411,23 @@ export async function executeTokenizedStockPositionAdd(
 			});
 			await tx.execute({
 				sql: `INSERT INTO tokenized_stock_contract_trades (
-					trade_id, position_id, order_id, symbol, contract, side, type, leverage,
-					quantity, price, notional_usdt, margin_usdt, fee_usdt, realized_pnl, source, metadata_json, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, NULL, 'dashboard_manual_add', ?, ?)`,
+					position_id, timestamp, symbol, contract, side, type, quantity, price,
+					margin_usdt, notional_usdt, leverage, source, order_id, idempotency_key, metadata_json
+				) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, 'dashboard_manual_add', ?, ?, ?)`,
 				args: [
-					`tsct_add_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
 					position.positionId,
-					orderId,
+					nowIso,
 					position.symbol,
 					position.contract,
 					position.side,
-					position.leverage,
 					filledQty,
 					fillPrice,
-					filledQty * fillPrice * mult,
 					(filledQty * fillPrice * mult) / position.leverage,
-					fee,
-					encodeJson({ executionMode, source: "dashboard_manual_add" }),
-					nowIso,
+					filledQty * fillPrice * mult,
+					position.leverage,
+					orderId,
+					`tsct_add_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+					encodeJson({ executionMode, source: "dashboard_manual_add", fee }),
 				],
 			});
 			await tx.commit();
@@ -4673,7 +4831,8 @@ export async function previewTokenizedStockManualOpen(
 		});
 		if (!riskResult.allowed && riskResult.reasons.length) {
 			for (const r of riskResult.reasons) {
-				if (!blockers.includes(r)) blockers.push(r);
+				const msg = r.message || r.reasonCode;
+				if (msg && !blockers.includes(msg)) blockers.push(msg);
 			}
 		}
 	}
@@ -4685,7 +4844,7 @@ export async function previewTokenizedStockManualOpen(
 	const estimatedRiskUsdt = stopLoss && refPrice > 0 ? Math.abs(refPrice - stopLoss) * estQty : 0;
 	const estimatedProfitUsdt = takeProfit && refPrice > 0 ? Math.abs(takeProfit - refPrice) * estQty : 0;
 	const rr = estimatedRiskUsdt > 0 && estimatedProfitUsdt > 0 ? estimatedProfitUsdt / estimatedRiskUsdt : 0;
-	const budgetCap = safeNumber(settings.maxTotalMarginUsdt, 0);
+	const budgetCap = (settings.budgetUsdt * settings.maxTotalMarginPct) / 100;
 	const usedMargin = openPositions.reduce((s, p) => s + safeNumber(p.marginUsdt, 0), 0);
 	const remainingBudget = Math.max(0, budgetCap - usedMargin);
 
@@ -4823,7 +4982,7 @@ export async function executeTokenizedStockManualOpen(
 		{ client },
 	);
 
-	if (opened.success && opened.position && (params.pauseAutoManage === true || takeProfit !== null)) {
+	if (opened.success && opened.position && (params.pauseAutoManage === true || takeProfit !== undefined)) {
 		await updateTokenizedStockPositionProtection(
 			{
 				positionId: opened.position.positionId,

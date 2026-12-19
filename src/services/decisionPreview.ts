@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { buildAiSelectionPrompt, parseAiChoice, type AiChoice } from "../quant/aiSelector";
-import { aiMarketSnapshot, buildQuantSelectionContext } from "../quant/aiMarketContext";
 import { evaluateStrategies, validateQuantConfig, type QuantConfig } from "../quant/strategies";
 import { quantEntryPlan, quantRiskMargin } from "../quant/entryPlan";
 import { quantEntryDeviationLimits, quantSignalTimingBlock, liquidityMessage, type EntryDeviationLimits } from "../quant/entryGuard";
@@ -50,39 +48,34 @@ export async function previewDecision(request: PreviewRequest, deps: PreviewDepe
   request = parsePreviewRequest(request);
   const now = deps.now || Date.now, startedAt = now(), id = randomUUID();
   const snapshot = structuredClone(await deps.capture(request.symbol));
-  const config = validateQuantConfig(snapshot.config, {allowInfeasibleSaved:true});
+  const config = validateQuantConfig(snapshot.config, { allowInfeasibleSaved: true });
   if (!Number.isFinite(snapshot.observedAt) || snapshot.observedAt > now() || now() - snapshot.observedAt > 30000)
     throw new Error("预演快照已过期");
-  const baseline = evaluateStrategies(request.symbol, snapshot.raw, snapshot.hourly, config, snapshot.observedAt);
-  let btc: ReturnType<typeof aiMarketSnapshot> | undefined;
-  if (snapshot.btc) { try { btc = aiMarketSnapshot(snapshot.btc, 3600000, snapshot.observedAt); } catch { /* Explicitly absent context. */ } }
-  const context = buildQuantSelectionContext(request.symbol, snapshot.source, snapshot.raw, snapshot.hourly, config, baseline, snapshot.observedAt, btc);
-  const prompt = buildAiSelectionPrompt(config, context, snapshot.observedAt);
-  const frozen = { protocol: 1, scope: "quant_selector", request, snapshot, context, prompt, promptHash: digest(prompt), inputHash: digest(context) };
-  // Persist intent before a potentially billable model call. Never write quant_ai_attempts or trading state.
+  const evaluation = evaluateStrategies(request.symbol, snapshot.raw, snapshot.hourly, config, snapshot.observedAt, "standard");
+  const context = {
+    symbol: request.symbol,
+    source: snapshot.source,
+    observedAt: snapshot.observedAt,
+    regime: evaluation.regime,
+    features: evaluation.features,
+  };
+  const frozen = {
+    protocol: 1,
+    scope: "quant_rules_preview",
+    request,
+    snapshot,
+    context,
+    prompt: null,
+    promptHash: digest(context),
+    inputHash: digest(context),
+  };
   await deps.audit(id, { ...frozen, status: "started", startedAt });
-  let usage: QuantAiUsage | undefined, choice: AiChoice | undefined, model: string | undefined, responseText: string | undefined;
-  let modelError: string | undefined;
-  if (request.runModel) {
-    try {
-      await deps.assertSnapshot(snapshot);
-      const response = await deps.complete(prompt, value => { usage = value; });
-      model = response.model;
-      responseText = response.text;
-      choice = parseAiChoice(response.text, config);
-    } catch {
-      // Provider errors may contain headers, credentials or raw HTTP bodies.
-      modelError = "模型调用或结构化校验失败；未采纳返回结果，请检查模型配置、配额和响应格式";
-    }
-  }
+
   let snapshotChanged = false;
   try { await deps.assertSnapshot(snapshot); } catch { snapshotChanged = true; }
   if (now() - snapshot.observedAt > 30000) snapshotChanged = true;
-  const accepted = !!choice && choice.confidence >= config.aiMinConfidence;
-  const ruleProfile = accepted && config.aiRuleSelection === "bounded" ? choice!.ruleProfile || "standard" : "standard";
-  const evaluation = evaluateStrategies(request.symbol, snapshot.raw, snapshot.hourly, config, snapshot.observedAt, ruleProfile);
-  const signals = evaluation.signals.filter(signal => !request.runModel || (accepted ?
-    choice!.strategies.includes(signal.strategy) && (choice!.direction === "both" || choice!.direction === signal.side) : config.aiFallback === "rules"));
+
+  const signals = evaluation.signals;
   const candidates = [];
   for (const signal of signals) {
     try {
@@ -94,17 +87,18 @@ export async function previewDecision(request: PreviewRequest, deps: PreviewDepe
       const book = quote.book;
       if (!book.allowed || !Number.isFinite(book.spreadBps) || !Number.isFinite(book.depthUsdt) || book.spreadBps! > config.maxSpreadBps || book.depthUsdt! < config.minDepthUsdt)
         throw new Error(liquidityMessage(book, signal.side, { ...config, ...deviationLimits }));
-      const timing = quantSignalTimingBlock(signal, {bid: book.bid, ask: book.ask}, now(), deviationLimits);
+      const timing = quantSignalTimingBlock(signal, { bid: book.bid, ask: book.ask }, now(), deviationLimits);
       if (timing) throw new Error(timing.message);
       assertQuantLeverage(config.leverage, quote.instrument);
       const entry = (signal.side === "long" ? book.ask : book.bid) * (1 + (signal.side === "long" ? 1 : -1) * config.slippageBpsPerSide / 10000);
       const plan = quantEntryPlan(signal, config, entry);
       const margin = quantRiskMargin(signal, config, entry);
       const sizing = sizeQuantSimulation(quote.instrument, entry, margin, config.leverage);
-      candidates.push({ signal, status: "provisional" as const, plan, sizing, leverage: config.leverage, book,
-        message: "单笔成本、止损预算和数量约束预估通过；尚非账户组合批准量" });
+      candidates.push({
+        signal, status: "provisional" as const, plan, sizing, leverage: config.leverage, book,
+        message: "单笔成本、止损预算和数量约束预估通过；尚非账户组合批准量",
+      });
     } catch (error) {
-      // Only local validation errors are exposed; transport errors are replaced by the quote adapter.
       candidates.push({ signal, status: "blocked" as const, message: error instanceof Error ? error.message : "候选检查失败" });
     }
   }
@@ -112,26 +106,30 @@ export async function previewDecision(request: PreviewRequest, deps: PreviewDepe
   if (now() - snapshot.observedAt > 30000) snapshotChanged = true;
   const diagnosticExpiry = Date.parse(snapshot.diagnostics.expiresAt);
   const diagnosticsUnknown = !Number.isFinite(diagnosticExpiry) || diagnosticExpiry <= now() ||
-    !["blocked","close_only","unknown","degraded","waiting_signal"].includes(snapshot.diagnostics.state);
+    !["blocked", "close_only", "unknown", "degraded", "waiting_signal"].includes(snapshot.diagnostics.state);
   if (snapshotChanged) {
     for (const candidate of candidates) {
       candidate.status = "blocked";
       candidate.message = "预演结束前配置、安全状态或快照已变化，先前单笔预估已失效";
     }
   }
-  const result = { id, ...frozen, status: snapshotChanged ? "stale" : modelError ? "model_failed" : "completed",
-    startedAt, completedAt: now(), durationMs: now() - startedAt, model: model || null, usage: usage || null, estimatedCostUsd: null,
-    choice: choice || null, modelError: modelError || null, responseText: responseText || null,
-    selection: !request.runModel ? "rules_preview" : accepted ? "single_call_proposal" : `fallback_${config.aiFallback}`,
-    evaluation: {regime:evaluation.regime,reason:evaluation.reason,diagnostics:evaluation.diagnostics}, candidates,
+  const result = {
+    id, ...frozen,
+    status: snapshotChanged ? "stale" : "completed",
+    startedAt, completedAt: now(), durationMs: now() - startedAt,
+    model: null, usage: null, estimatedCostUsd: null,
+    choice: null, modelError: null, responseText: null,
+    selection: "rules_preview",
+    evaluation: { regime: evaluation.regime, reason: evaluation.reason, diagnostics: evaluation.diagnostics },
+    candidates,
     executionAuthorized: false as const, snapshotChanged,
     outcome: snapshotChanged ? "stale" : snapshot.diagnostics.state === "blocked" || snapshot.diagnostics.state === "close_only" ? "blocked" :
       diagnosticsUnknown || snapshot.diagnostics.state === "unknown" ? "unknown" :
-      request.runModel && (!accepted && config.aiFallback === "pause" || accepted && choice!.strategies.length === 0) ? "blocked" :
       snapshot.diagnostics.state === "degraded" ? "degraded" : signals.length === 0 ? "waiting_signal" :
-      candidates.every(c=>c.status === "blocked") ? "blocked" : "requires_execution_checks",
-    unchecked: ["账户当前持仓、挂单、资金费及完整对账", "组合/相关性/日损失预算与风险百分比定仓", "账户杠杆档位及交易所实际杠杆确认", "原生保护与配置提交前复核", "连续模型选择确认及策略切换等待"],
-    note: "量化策略选择器的只读预演。模型只提出建议，结果不写入正式选择状态；不调用交易工具、不下单、不改变已有持仓或风控。费用未知时不按零计算。" };
+      candidates.every(c => c.status === "blocked") ? "blocked" : "requires_execution_checks",
+    unchecked: ["账户当前持仓、挂单、资金费及完整对账", "组合/相关性/日损失预算与风险百分比定仓", "账户杠杆档位及交易所实际杠杆确认", "原生保护与配置提交前复核"],
+    note: "量化策略规则只读预演（不调用交易工具、不下单、不改变已有持仓或风控）。",
+  };
   await deps.audit(id, result);
   return result;
 }

@@ -151,6 +151,7 @@
       const tabLabel = getTabLabel(pane.id);
       const labels = pane.querySelectorAll('label.cfg-item');
       for (const label of labels) {
+        if (label.closest('[hidden]')) continue;
         const control = label.querySelector('input, select, textarea');
         const titleEl = label.querySelector('.stat-label');
         const name = (titleEl?.textContent || label.textContent || '').trim().replace(/\s+/g, ' ');

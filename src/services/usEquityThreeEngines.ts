@@ -2,6 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { alignOrderPrice } from "../utils/orderUtils";
 import {
+	computeEmaLatest,
+	computeWilderAtr,
+	computeWilderRsiSeries as computeSharedWilderRsiSeries,
+} from "../utils/indicators";
+import {
 	getUsEquitySector,
 	normalizeTokenizedStockContract,
 } from "./tokenizedStockContractConfig";
@@ -290,51 +295,11 @@ export function buildRthDailyBarsFromCandles(
 }
 
 export function computeWilderRsiSeries(closes: number[], period = 2): Array<number | null> {
-	const out: Array<number | null> = new Array(closes.length).fill(null);
-	if (closes.length <= period) return out;
-	let avgGain = 0;
-	let avgLoss = 0;
-	for (let i = 1; i <= period; i++) {
-		const diff = closes[i] - closes[i - 1];
-		if (diff > 0) avgGain += diff;
-		else avgLoss += -diff;
-	}
-	avgGain /= period;
-	avgLoss /= period;
-	out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-	for (let i = period + 1; i < closes.length; i++) {
-		const diff = closes[i] - closes[i - 1];
-		const g = diff > 0 ? diff : 0;
-		const l = diff < 0 ? -diff : 0;
-		avgGain = (avgGain * (period - 1) + g) / period;
-		avgLoss = (avgLoss * (period - 1) + l) / period;
-		out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-	}
-	return out;
+	return computeSharedWilderRsiSeries(closes, period);
 }
 
 export function computeDailyAtr14(bars: RthDailyBar[]): number | null {
-	if (bars.length < 15) return null;
-	const trs: number[] = [bars[0].high - bars[0].low];
-	for (let i = 1; i < bars.length; i++) {
-		const pc = bars[i - 1].close;
-		trs.push(Math.max(bars[i].high - bars[i].low, Math.abs(bars[i].high - pc), Math.abs(bars[i].low - pc)));
-	}
-	let atr = trs.slice(1, 15).reduce((s, v) => s + v, 0) / 14;
-	for (let i = 15; i < trs.length; i++) {
-		atr = (atr * 13 + trs[i]) / 14;
-	}
-	return Number.isFinite(atr) && atr > 0 ? atr : null;
-}
-
-function computeEmaLatest(values: number[], len: number): number | null {
-	if (values.length < len) return null;
-	let ema = values.slice(0, len).reduce((s, v) => s + v, 0) / len;
-	const k = 2 / (len + 1);
-	for (let i = len; i < values.length; i++) {
-		ema = values[i] * k + ema * (1 - k);
-	}
-	return Number.isFinite(ema) ? ema : null;
+	return computeWilderAtr(bars.map((b) => ({ h: b.high, l: b.low, c: b.close })), 14);
 }
 
 export function isUsEquityClosingWindow(session: TokenizedStockSessionInfo): boolean {
@@ -437,14 +402,18 @@ export function evaluateIbsRsi2DailySignal(input: {
 	const suggestedLimitPrice = alignOrderPrice(entry * (1 - 0.0003), tick, "down");
 	const score = Math.min(95, Math.round(76 + (1 - ibs) * 10 + (15 - Math.min(15, rsi2)) * 0.6));
 
+	const edgeBps = entry > 0 ? Math.round((Math.abs(takeProfit - entry) / entry) * 10_000) : 0;
+
 	return {
 		signal: {
+			symbol: ref.symbol,
 			strategy: "ibs_rsi2_daily",
 			side: "long",
 			entry: Number(entry.toFixed(4)),
 			stopLoss,
 			takeProfit,
 			rewardRisk: 1.1,
+			edgeBps,
 			score,
 			regime: "pullback",
 			reason: `蓝筹恐慌均值回归：IBS=${ibs.toFixed(2)}<=0.20 且 RSI(2)=${rsi2.toFixed(1)}<=15，站稳${trendLabel}，尾盘 GTX 接多（破前高或5日退出）`,
@@ -621,13 +590,16 @@ export function computeCrossSectionalMomentumPlan(input: {
 
 export function buildCrossSectionalQuantSignal(target: CrossSectionalTarget, lookbackDays = 20): UsEquityQuantSignal {
 	const sector = getUsEquitySector(target.symbol);
+	const edgeBps = target.price > 0 ? Math.round((Math.abs(target.takeProfit - target.price) / target.price) * 10_000) : 0;
 	return {
+		symbol: target.symbol,
 		strategy: "xsec_momentum",
 		side: target.side,
 		entry: target.price,
 		stopLoss: target.stopLoss,
 		takeProfit: target.takeProfit,
 		rewardRisk: 2.0,
+		edgeBps,
 		score: Math.min(96, Math.round(78 + Math.min(18, Math.abs(target.score) * 2.2))),
 		regime: "trend",
 		reason: `横截面动量 ${target.side === "long" ? "Top" : "Bottom"}#${target.rank}（${lookbackDays}D 风险调整分 ${target.score >= 0 ? "+" : ""}${target.score}，涨幅 ${target.returnPct >= 0 ? "+" : ""}${target.returnPct}%，逆波权重 ${(target.invVolWeight * 100).toFixed(0)}%）`,
@@ -785,14 +757,18 @@ export function evaluateCryptoProxyZScoreSignal(input: {
 	);
 	const score = Math.min(94, Math.round(74 + (absZ - entryZ) * 14));
 
+	const edgeBps = stats.stockPrice > 0 ? Math.round((Math.abs(takeProfit - stats.stockPrice) / stats.stockPrice) * 10_000) : 0;
+
 	return {
 		signal: {
+			symbol: ref.symbol,
 			strategy: "crypto_proxy_zscore",
 			side,
 			entry: Number(stats.stockPrice.toFixed(4)),
 			stopLoss,
 			takeProfit,
 			rewardRisk: 1.1,
+			edgeBps,
 			score,
 			regime: "mean_reversion",
 			reason: `跨市场 BTC 锚定残差回归：${base} 对 BTC(${winHours}h β=${stats.beta}) Z=${stats.zScore >= 0 ? "+" : ""}${stats.zScore}，${side === "short" ? "相对高估做空" : "相对低估做多"}（回归|Z|<=0.3止盈）`,
