@@ -1687,7 +1687,17 @@
         }
         const sym = String(order.symbol || '').toUpperCase();
         const px = fmtPrice(order.price || order.limitPrice);
-        const okConfirm = window.confirm(t('确认撤销 {symbol} 限价挂单（@${price}）？', { symbol: sym, price: px }));
+        const confirmMsg = t('确认撤销 {symbol} 限价挂单（@${price}）？', { symbol: sym, price: px });
+        const okConfirm = window.QuantUI?.Modal?.confirm
+            ? await window.QuantUI.Modal.confirm({
+                title: t('确认撤销挂单'),
+                message: confirmMsg,
+                detail: t('仅撤销该笔活动限价委托，不影响已有持仓及交易所原生止损保护单。'),
+                confirmText: t('确认撤单'),
+                cancelText: t('取消'),
+                tone: 'danger',
+            })
+            : window.confirm(confirmMsg);
         if (!okConfirm) return;
 
         const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
@@ -1722,7 +1732,17 @@
             showToast(t('只读锁定'), t('请先登录后再执行撤单操作'), 'warning');
             return;
         }
-        const okConfirm = window.confirm(t('确认一键撤销全部普通活动挂单？（交易所原生止损保护单将被自动保留）'));
+        const confirmAllMsg = t('确认一键撤销全部普通活动挂单？（交易所原生止损保护单将被自动保留）');
+        const okConfirm = window.QuantUI?.Modal?.confirm
+            ? await window.QuantUI.Modal.confirm({
+                title: t('批量撤销活动挂单'),
+                message: confirmAllMsg,
+                detail: t('将撤销当前账户所有普通入场限价挂单；交易所原生条件止损与止盈保护单不受影响。'),
+                confirmText: t('确认全部撤单'),
+                cancelText: t('取消'),
+                tone: 'danger',
+            })
+            : window.confirm(confirmAllMsg);
         if (!okConfirm) return;
         await runGuarded({
             key: 'pos-ops:cancel-all',

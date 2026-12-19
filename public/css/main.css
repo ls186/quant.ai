@@ -880,15 +880,38 @@ body {
 .decision-history-card {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(380px, 0.32fr);
-  gap: 16px;
-  padding: 14px 16px 14px 18px;
+  grid-template-columns: minmax(0, 1.25fr) minmax(260px, 1fr);
+  align-items: center;
+  gap: 14px 18px;
+  padding: 13px 16px 13px 18px;
   border: 1px solid rgba(0, 243, 255, 0.12);
   background: rgba(3, 9, 18, 0.62);
   cursor: pointer;
   transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+.decision-history-card.is-compact {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 11px 16px 11px 18px;
+}
+.decision-compact-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+  font-size: 0.78rem;
+  color: var(--text-dim);
+}
+.decision-compact-hint {
+  padding: 3px 9px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.decision-compact-arrow {
+  color: var(--neon-cyan);
+  font-weight: 500;
 }
 .decision-history-card::before {
   content: "";
@@ -951,9 +974,9 @@ body {
 }
 .decision-history-metrics {
   display: grid;
-  grid-template-columns: minmax(140px, 1.35fr) minmax(92px, 0.82fr) minmax(58px, 0.52fr);
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: 8px;
-  align-self: stretch;
+  align-self: center;
 }
 .decision-history-metrics div {
   min-width: 0;
@@ -6251,7 +6274,14 @@ body[data-auth-locked] #login-modal { background: var(--bg-deep); }
   #tab-config .config-workspace .tab-panes { padding: 12px; }
 }
 .advanced-settings-section { margin-top: 24px; }
-.advanced-settings-section > .cfg-group-note { text-align: left; margin: 8px 0 16px; }
+#tab-config .tab-pane > .cfg-group-note,
+.advanced-section-body > .cfg-group-note,
+.advanced-settings-section > .cfg-group-note { text-align: left; margin: 8px 0 14px; }
+.scanner-filters-auto {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
 .advanced-settings-section .cfg-item { min-width: 0; }
 .advanced-setting-effect { display: block; color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
 .advanced-save-status { color: var(--text-dim); }

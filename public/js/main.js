@@ -4306,30 +4306,118 @@ class TradingMonitor {
         if (next) next.disabled = this.decisionsPage >= totalPages;
     }
 
+    formatPortfolioDecisionStatus(status) {
+        const key = String(status || '').trim().toLowerCase();
+        const map = {
+            reviewed: '已复核',
+            settled: '已成交',
+            filled: '已成交',
+            partially_filled: '部分成交',
+            cancelled: '已撤单',
+            canceled: '已撤单',
+            rejected: '已拦截',
+            blocked: '已阻断',
+            expired: '已过期',
+            pending: '挂单中',
+            open: '挂单中',
+            resting: '挂单中',
+            waiting: '等待重评',
+            wait: '等待重评',
+            shadow: '影子观察',
+            failed: '执行异常',
+            error: '执行异常',
+            abstained: '保持观望',
+            hold: '保持观望',
+            released: '已释放',
+            uncertain: '待核验',
+            check_required: '待核验',
+        };
+        const t = (k) => (window.QuantI18n?.t ? window.QuantI18n.t(k) : k);
+        return map[key] ? t(map[key]) : (status || '—');
+    }
+
+    formatPortfolioDecisionReason(reason) {
+        if (!reason) return '';
+        const raw = String(reason).trim();
+        const key = raw.toLowerCase();
+        const t = (k) => (window.QuantI18n?.t ? window.QuantI18n.t(k) : k);
+        const exact = {
+            protected: '已设原生止损保护',
+            unprotected: '未检测到保护单',
+            no_action: '本轮无调仓动作',
+            hold: '维持现有持仓',
+            keep: '维持现有持仓',
+            cash: '暂无高把握机会，保留现金',
+            abstained: '保持观望',
+            cancelled: '委托已撤销',
+            canceled: '委托已撤销',
+            expired: '挂单超时过期',
+            rejected: '未通过风控准入',
+            blocked: '触发风控拦截',
+            filled: '委托已成交',
+            settled: '委托已结算',
+            resting: '已提交限价挂单',
+            reviewed: '已完成复核',
+            session_closed: '当前时段休市',
+            pre_weekend_guard: '周五尾盘防跳空',
+            deterministic: '规则引擎',
+        };
+        if (exact[key]) return t(exact[key]);
+        return raw.replace(/\b(session_closed|pre_weekend_guard|protected|unprotected|deterministic|cancelled|canceled|rejected|settled|reviewed|expired)\b/gi, (m) => {
+            const hit = exact[m.toLowerCase()];
+            return hit ? t(hit) : m;
+        });
+    }
+
     renderPortfolioDecision(log, index) {
         const p = log.portfolio, t = key => window.QuantI18n.t(key);
         const esc = v => this.escapeHtml(String(v ?? '—'));
         const choice = p.symbol ? p.symbol + ' ' + (p.side==='long'?t('做多'):p.side==='short'?t('做空'):'')
             : p.choice==='cash'?t('保留现金'):p.choice==='keep'?t('维持持仓'):'—';
-        const ms = n => Number.isFinite(n) ? n+' ms' : '—';
+        const ms = n => Number.isFinite(Number(n)) && Number(n) > 0 ? Math.round(Number(n))+' ms' : '';
         const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
         const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration)>0 ? 'periodic' : 'review');
         const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':source==='recheck'?'等待重评':'只读复核');
         const state = p.mode === 'execute' ? t('组合执行') : t('影子模式');
+        const statusText = this.formatPortfolioDecisionStatus(p.status);
+        const statusKey = String(p.status || '').toLowerCase();
+        const tone = ['settled', 'filled', 'partially_filled'].includes(statusKey)
+            ? 'is-success'
+            : ['failed', 'error'].includes(statusKey)
+                ? 'is-danger'
+                : ['cancelled', 'canceled', 'rejected', 'blocked', 'expired'].includes(statusKey)
+                    ? 'is-warn'
+                    : 'is-neutral';
+        const modelText = String(p.model || '').toLowerCase() === 'deterministic' ? t('规则引擎') : (p.model || '');
+        const reasonText = this.formatPortfolioDecisionReason(p.reason);
+        const timeText = new Date(log.timestamp).toLocaleString(document.documentElement.lang);
+        const metaParts = [timeText, modelText, ms(p.latency), reasonText].filter(Boolean);
+
+        const metricItems = [];
+        if (Number(p.quantity) > 0) metricItems.push(metric('成交量 / 均价', `${p.quantity} / ${p.price}`));
+        if (p.stop !== undefined && p.stop !== null && p.stop !== '' && p.stop !== '—' && Number(p.stop) !== 0) {
+            metricItems.push(metric('止损价', p.stop));
+        }
+        if (Number.isFinite(Number(p.gap)) && Number(p.gap) >= 0) metricItems.push(metric('保护空窗', `${Math.round(Number(p.gap))} ms`));
+        if (Number.isFinite(Number(p.fee))) metricItems.push(metric('开仓手续费 (USDT)', p.fee));
+        if (Number.isFinite(Number(p.localNet))) metricItems.push(metric('本地已实现净额 (USDT)', Number(p.localNet).toFixed(6)));
+
         const detail = index === undefined;
-        return `<article class="decision-history-card is-neutral" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>
+        const compact = !detail && metricItems.length === 0;
+        const rightHtml = metricItems.length > 0
+            ? `<div class="decision-history-metrics">${metricItems.join('')}</div>`
+            : detail
+                ? ''
+                : `<div class="decision-compact-tail"><span class="decision-compact-hint">${esc(t('无成交变动'))}</span><span class="decision-compact-arrow">${esc(t('详情'))} ›</span></div>`;
+
+        return `<article class="decision-history-card ${tone}${compact ? ' is-compact' : ''}" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>
             <div class="decision-history-main">
                 <div class="decision-title-row"><strong class="decision-verdict">${esc(t('组合决策'))} · ${esc(choice)}</strong>
                 <span class="decision-chip">${esc(trigger)}</span>
-                <span class="decision-chip">${esc(state)} · <span translate="no">${esc(p.status)}</span></span></div>
-                <p class="decision-history-excerpt">${esc(new Date(log.timestamp).toLocaleString(document.documentElement.lang))} · ${esc(p.model)} · ${esc(ms(p.latency))}${p.reason ? ' · <span translate="no">'+esc(p.reason)+'</span>' : ''}</p>
+                <span class="decision-chip">${esc(state)} · ${esc(statusText)}</span></div>
+                <p class="decision-history-excerpt">${metaParts.map(part => esc(part)).join(' · ')}</p>
             </div>
-            <div class="decision-history-metrics">
-                ${metric('成交量 / 均价',p.quantity>0?p.quantity+' / '+p.price:'—')}
-                ${metric('止损价',p.stop)}${metric('保护空窗',ms(p.gap))}
-                ${Number.isFinite(p.fee)?metric('开仓手续费 (USDT)',p.fee):''}
-                ${Number.isFinite(p.localNet)?metric('本地已实现净额 (USDT)',p.localNet.toFixed(8)):''}
-            </div>
+            ${rightHtml}
             ${detail ? '<button type="button" class="cyber-btn" data-open-latest-decision>'+esc(t('查看组合详情'))+'</button>' : ''}
         </article>`;
     }

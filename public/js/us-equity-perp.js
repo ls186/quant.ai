@@ -963,6 +963,15 @@
 		listEl.innerHTML = [...posRows, ...restRows].join("");
 	}
 
+	function localizeReasonText(raw) {
+		if (!raw) return "";
+		const text = String(raw).trim();
+		return text.replace(
+			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
+			(code) => budgetReasonLabel(code),
+		);
+	}
+
 	function renderDashboardSummary() {
 		const box = el("dash-equity-summary");
 		if (!box) return;
@@ -1039,7 +1048,11 @@
 		if (latestEl) {
 			const latestCycle = Array.isArray(data.cycles) ? data.cycles[0] : null;
 			if (latestCycle) {
-				latestEl.textContent = `${cycleStatusLabel(latestCycle.status)} · ${latestCycle.reason || ""}`;
+				// 避免与下方「最新决策动态」重复显示长篇阻断理由，此处仅保留一行巡检状态摘要
+				latestEl.textContent = t("最近巡检：{status} · {time}", {
+					status: cycleStatusLabel(latestCycle.status),
+					time: fmtTime(latestCycle.asOf),
+				});
 			} else {
 				latestEl.textContent = settings.enabled ? t("自动调度待命中") : t("美股模块未启用");
 			}
@@ -1091,12 +1104,19 @@
 
 		const metaEl = el("dash-equity-dec-meta");
 		if (metaEl) {
-			metaEl.textContent = `${latest.model || "deterministic"} · ${latency} · ${modeLabel(latest.executionMode)}`;
+			const modelLabel = !latest.model || latest.model === "deterministic" ? t("规则引擎") : latest.model;
+			const parts = [modelLabel, latency !== "--" ? latency : "", modeLabel(latest.executionMode)].filter(Boolean);
+			metaEl.textContent = parts.join(" · ");
 		}
 
 		const rationaleEl = el("dash-equity-dec-rationale");
 		if (rationaleEl) {
-			rationaleEl.textContent = plan.rationale || latest.reason || "--";
+			rationaleEl.textContent = localizeReasonText(plan.rationale || latest.reason || "--");
+		}
+
+		const kvBox = panel.querySelector(".dash-equity-decision-kv");
+		if (kvBox) {
+			kvBox.hidden = !plan.select;
 		}
 
 		const targetEl = el("dash-equity-dec-target");

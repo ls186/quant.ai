@@ -13,7 +13,7 @@
         if (el) { el.textContent = message; el.classList.toggle('error', error); }
     }
     const DEFAULT_OPEN_GROUPS = new Set([
-        'quantTuning', 'midterm4h', 'execution', 'exitTuning', 'arbiter', 'circuit', 'scanner', 'exchange', 'retention'
+        'quantTuning', 'midterm4h', 'execution', 'exitTuning', 'arbiter', 'circuit', 'scanner', 'exchange', 'retention', 'stock'
     ]);
     const aiLimitKey = 'AI_LOOP_MAX_POSITIONS';
     const aiLinks = document.querySelectorAll('[data-ai-slot-link]');
@@ -85,6 +85,18 @@
     function render(data, reset = false, savedGroup = null) {
         revision = data.revision;
         for (const [group, info] of Object.entries(data.groups)) if (!sections.has(group)) makeSection(group, info);
+        // 若某个配置分类下仅有 1 个高级分组，强制默认展开（避免孤立折叠栏）
+        const groupsPerTab = new Map();
+        for (const [group, info] of Object.entries(data.groups)) {
+            if (!groupsPerTab.has(info.tab)) groupsPerTab.set(info.tab, []);
+            groupsPerTab.get(info.tab).push(group);
+        }
+        for (const groupList of groupsPerTab.values()) {
+            if (groupList.length === 1) {
+                const onlySec = sections.get(groupList[0])?.section;
+                if (onlySec) onlySec.open = true;
+            }
+        }
         for (const setting of data.settings) {
             if (!sections.has(setting.group)) continue;
             let field = fields.get(setting.key);

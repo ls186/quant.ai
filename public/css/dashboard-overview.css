@@ -653,6 +653,16 @@
   gap: 18px;
   align-items: stretch;
 }
+#tab-dashboard .overview-ops-grid > .hud-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  box-sizing: border-box;
+}
+#tab-dashboard .decision-section-footer {
+  margin-top: auto;
+  padding-top: 12px;
+}
 
 /* 4-Engine Runtime Matrix */
 #tab-dashboard .overview-engines-grid {
@@ -889,7 +899,10 @@
 
 #tab-dashboard .decision-panes-stack[data-mode="all"] .dash-equity-decision-card {
   padding: 10px 12px;
-  gap: 8px;
+  gap: 7px;
+}
+#tab-dashboard .dash-equity-decision-kv[hidden] {
+  display: none;
 }
 
 #tab-dashboard .decision-panes-stack[data-mode="all"] .dash-equity-decision-rationale {
