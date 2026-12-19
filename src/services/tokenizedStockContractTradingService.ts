@@ -11,7 +11,7 @@ import { calculateCloseSizePlan } from "../utils/closeSizePlan";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { assertRuntimeConfigSnapshot, getRuntimeString, getRuntimeStringUncached, withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
-import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, type AccountSafetyInput } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type AccountSafetyInput, type LiveAccountRisk } from "./accountSafety";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
@@ -3751,7 +3751,7 @@ export async function cancelTokenizedStockRestingOrder(
  *   超时 / 账户熔断 / 周五防跳空 / 跌破失效价 / 踏空偏离 -> 自动撤单并核验终态。
  */
 export async function syncTokenizedStockRestingOrders(
-	options: { client?: ExecutionClient; nowMs?: number; onlyId?: string } = {},
+	options: { client?: ExecutionClient; nowMs?: number; onlyId?: string; liveAccountRisk?: LiveAccountRisk | null } = {},
 ): Promise<TokenizedStockRestingSyncSummary> {
 	await ensureStorage();
 	const active = await getActiveRestingOrdersInternal();
@@ -3763,22 +3763,30 @@ export async function syncTokenizedStockRestingOrders(
 	const nowMs = options.nowMs ?? Date.now();
 	const settings = await getTokenizedStockContractSettings();
 	const session = classifyTokenizedStockSession(new Date(nowMs));
-	const halt = await getAccountHalt(dbClient).catch(() => null);
+	let halt = await getAccountHalt(dbClient).catch(() => null);
 	const safetyMode = effectiveAccountSafetyMode(
 		await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal").catch(() => "normal"),
 		halt,
 	);
-	const safetyBlocked = Boolean(halt) || safetyMode !== "normal";
+	let safetyBlocked = Boolean(halt) || safetyMode !== "normal";
 	let drawdownBlocked = false;
 	if (!targets.every((o) => o.executionMode === "dry_run")) {
-		try {
-			const probeClient = options.client || (createExchangeClientForExecutionMode(settings.executionMode === "live" ? "live" : "testnet") as ExecutionClient);
-			if (typeof probeClient.getFuturesAccount === "function") {
-				const acc = await probeClient.getFuturesAccount();
-				const inspected = await inspectAndApplyAccountSafety(dbClient, acc);
-				drawdownBlocked = Boolean(inspected?.risk?.blockNew);
-			}
-		} catch {}
+		if (isFreshVerifiedLiveAccountRisk(options.liveAccountRisk, nowMs)) {
+			drawdownBlocked = isVerifiedAccountDrawdownBlocked(options.liveAccountRisk);
+		} else {
+			try {
+				const probeClient = options.client || (createExchangeClientForExecutionMode(settings.executionMode === "live" ? "live" : "testnet") as ExecutionClient);
+				if (typeof probeClient.getFuturesAccount === "function") {
+					const acc = await probeClient.getFuturesAccount();
+					const inspected = await inspectAndApplyAccountSafety(dbClient, acc);
+					if (inspected?.halt) {
+						halt = inspected.halt;
+						safetyBlocked = true;
+					}
+					drawdownBlocked = isVerifiedAccountDrawdownBlocked(inspected?.risk);
+				}
+			} catch {}
+		}
 	}
 	let macroBlocked = false;
 	try {

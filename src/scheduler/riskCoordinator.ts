@@ -296,12 +296,12 @@ function initializeRiskCoordinator(manual = false) {
     name: "resting-limit-orders",
     intervalMs: 5 * 1000,
     task: async () => {
-      await syncLlmRestingOrders();
+      await syncLlmRestingOrders({ liveAccountRisk: latestLiveAccountRisk });
       try {
         const { isTokenizedStockModuleEnabled } = await import("../config/tokenizedStockModule");
         if (isTokenizedStockModuleEnabled()) {
           const { syncTokenizedStockRestingOrders } = await import("../services/tokenizedStockContractTradingService");
-          const eqRes = await syncTokenizedStockRestingOrders();
+          const eqRes = await syncTokenizedStockRestingOrders({ liveAccountRisk: latestLiveAccountRisk });
           if (eqRes.settled > 0 || eqRes.cancelled > 0) {
             logger.info(
               `美股被动限价挂单巡检完成: checked=${eqRes.checked}, settled=${eqRes.settled}, cancelled=${eqRes.cancelled}`,

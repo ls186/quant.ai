@@ -12,7 +12,7 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
-import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety } from "./accountSafety";
+import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -1083,7 +1083,7 @@ async function cancelAndFinalizeRestingOrder(
  * - 超时 / 账户熔断 / 跌破失效价 / 踏空偏离 -> 自动撤单并核验终态（不遗漏末毫秒成交）
  */
 export async function syncLlmRestingOrders(
-  deps: { db?: Client; client?: IExchangeClient; now?: number; onlyId?: string } = {},
+  deps: { db?: Client; client?: IExchangeClient; now?: number; onlyId?: string; liveAccountRisk?: LiveAccountRisk | null } = {},
 ): Promise<{ checked: number; settled: number; cancelled: number }> {
   const db = deps.db ?? defaultDb;
   await initRestingLimitOrdersStorage(db);
@@ -1097,20 +1097,28 @@ export async function syncLlmRestingOrders(
 
   const client = deps.client ?? createExchangeClient();
   const now = deps.now ?? Date.now();
-  const halt = await getAccountHalt(db);
+  let halt = await getAccountHalt(db);
   const safety = effectiveAccountSafetyMode(
     await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal"),
     halt,
   );
-  const safetyBlocked = Boolean(halt) || safety !== "normal";
+  let safetyBlocked = Boolean(halt) || safety !== "normal";
   let drawdownBlocked = false;
-  try {
-    if (typeof client.getFuturesAccount === "function") {
-      const acc = await client.getFuturesAccount();
-      const inspected = await inspectAndApplyAccountSafety(db, acc);
-      drawdownBlocked = Boolean(inspected?.risk?.blockNew);
-    }
-  } catch {}
+  if (isFreshVerifiedLiveAccountRisk(deps.liveAccountRisk, now)) {
+    drawdownBlocked = isVerifiedAccountDrawdownBlocked(deps.liveAccountRisk);
+  } else {
+    try {
+      if (typeof client.getFuturesAccount === "function") {
+        const acc = await client.getFuturesAccount();
+        const inspected = await inspectAndApplyAccountSafety(db, acc);
+        if (inspected?.halt) {
+          halt = inspected.halt;
+          safetyBlocked = true;
+        }
+        drawdownBlocked = isVerifiedAccountDrawdownBlocked(inspected?.risk);
+      }
+    } catch {}
+  }
   let macroBlocked = false;
   try {
     const macroEv = await evaluateCurrentEventRisk("open", { client: db });

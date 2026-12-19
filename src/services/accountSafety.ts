@@ -215,6 +215,25 @@ export async function inspectAndApplyAccountSafety(db: Client, account: AccountS
 
 export type LiveAccountRisk = Awaited<ReturnType<typeof inspectAndApplyAccountSafety>>["risk"];
 
+/** Only verified drawdown breaches should cancel already-admitted resting orders as drawdown blocks. */
+export function isVerifiedAccountDrawdownBlocked(
+  risk: LiveAccountRisk | null | undefined,
+): boolean {
+  return risk?.status === "verified" && risk.blockNew === true;
+}
+
+export function isFreshVerifiedLiveAccountRisk(
+  risk: LiveAccountRisk | null | undefined,
+  nowMs: number,
+  maxAgeMs = 15_000,
+): risk is Extract<LiveAccountRisk, { status: "verified" }> {
+  if (!risk || risk.status !== "verified") return false;
+  const observedAtMs = Date.parse(risk.observedAt);
+  if (!Number.isFinite(observedAtMs)) return false;
+  const ageMs = nowMs - observedAtMs;
+  return ageMs >= -5_000 && ageMs <= maxAgeMs;
+}
+
 /** Read current account evidence at the adapter's risk-increasing send boundary. */
 export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: () => Promise<AccountSafetyInput>): Promise<void> {
   const assertAdmissionOpen = async () => {
