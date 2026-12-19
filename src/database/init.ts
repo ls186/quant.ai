@@ -121,6 +121,8 @@ async function performDatabaseInitialization() {
     await addLegacyColumnIfMissing("trades", "position_uid", "position_uid TEXT");
     await addLegacyColumnIfMissing("trades", "time_horizon", "time_horizon TEXT DEFAULT 'medium_term'");
     await addLegacyColumnIfMissing("trades", "risk_profile", "risk_profile TEXT DEFAULT 'medium_term'");
+    await addLegacyColumnIfMissing("trades", "order_source", "order_source TEXT");
+    await addLegacyColumnIfMissing("trades", "opened_strategy", "opened_strategy TEXT");
     await addLegacyColumnIfMissing("positions", "position_uid", "position_uid TEXT");
     await addLegacyColumnIfMissing("positions", "exchange_position_key", "exchange_position_key TEXT");
     await addLegacyColumnIfMissing("positions", "time_horizon", "time_horizon TEXT DEFAULT 'medium_term'");
@@ -426,6 +428,21 @@ async function performDatabaseInitialization() {
       },
     });
     await ensureNewsInsightTables(client);
+    await runMigration(client, {
+      id: "20261219_trades_order_source_columns",
+      description: "交易明细表新增 order_source 与 opened_strategy 来源归属字段",
+      checksum: "trades:order_source,opened_strategy:v1",
+      up: async (migrationClient) => {
+        const info = await migrationClient.execute({ sql: "PRAGMA table_info(trades)", args: [] });
+        const names = new Set<string>(info.rows.map((r: any) => String(r.name)));
+        if (!names.has("order_source")) {
+          await migrationClient.execute({ sql: "ALTER TABLE trades ADD COLUMN order_source TEXT", args: [] });
+        }
+        if (!names.has("opened_strategy")) {
+          await migrationClient.execute({ sql: "ALTER TABLE trades ADD COLUMN opened_strategy TEXT", args: [] });
+        }
+      },
+    });
     await ensureSystemDefaultConfig(client);
 
     // 检查是否需要重新初始化

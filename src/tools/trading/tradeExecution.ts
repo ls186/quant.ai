@@ -39,6 +39,7 @@ import { assertQuantLeverage, assertQuantLeverageConfirmation, quantLeverageLimi
 import { validateExecutionMicrostructure } from "../../utils/executionMicrostructure";
 import { checkScannerExecutionMarket } from "../../services/scannerExecutionGuard";
 import { ensureNativeProtection, ensureOpeningNativeProtection } from "../../services/nativeProtection";
+import { stampTradeAttribution } from "../../services/tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "../../services/nativeTakeProfit";
 import { ProtectiveStopTriggerCrossedError } from "../../services/protectiveStopConflict";
 import { settleOwnedConfirmedOrder } from "../../quant/fillReconciliation";
@@ -4274,6 +4275,13 @@ export const openPositionTool = createTool({
           dbStatus,
         ],
       });
+      await stampTradeAttribution(dbClient, {
+        orderId: order.id?.toString() || "",
+        positionUid,
+        type: "open",
+        orderSource: source || "llm",
+        openedStrategy: strategyForProfile || (source === "scanner" ? "scanner" : "llm"),
+      });
 
       // 中文注释：写入初始止损/止盈到持仓记录（订单不挂出，监控器依据价位触发）
       let slOrderId: string | undefined;
@@ -5289,26 +5297,36 @@ export const closePositionTool = createTool({
       // 中文注释：统一映射交易所订单状态，兼容 Gate/OKX/Binance 字段差异。
       const dbStatus = toTradeDbStatus(finalInternalOrderStatus, true);
       
-      if (!ownedSettlement && !legacySettlement) await dbClient.execute({
-        sql: `INSERT INTO trades (order_id, symbol, position_uid, time_horizon, risk_profile, side, type, price, quantity, leverage, pnl, fee, timestamp, status)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          order.id?.toString() || "",
-          symbol,
-          targetPosition?.position_uid || positionUid || null,
-          targetPosition?.time_horizon || "medium_term",
-          targetPosition?.risk_profile || "medium_term",
-          side,             // 原持仓方向（便于统计某个币种的多空盈亏）
-          "close",
-          actualExitPrice,   // 使用实际成交价格
-          actualCloseSize,   // 使用实际成交数量
-          leverage,
-          pnl,              // 净盈亏（已扣除手续费）
-          totalFee,         // 总手续费（开仓+平仓）
-          getChinaTimeISO(),
-          dbStatus,
-        ],
-      });
+      if (!ownedSettlement && !legacySettlement) {
+        await dbClient.execute({
+          sql: `INSERT INTO trades (order_id, symbol, position_uid, time_horizon, risk_profile, side, type, price, quantity, leverage, pnl, fee, timestamp, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            order.id?.toString() || "",
+            symbol,
+            targetPosition?.position_uid || positionUid || null,
+            targetPosition?.time_horizon || "medium_term",
+            targetPosition?.risk_profile || "medium_term",
+            side,             // 原持仓方向（便于统计某个币种的多空盈亏）
+            "close",
+            actualExitPrice,   // 使用实际成交价格
+            actualCloseSize,   // 使用实际成交数量
+            leverage,
+            pnl,              // 净盈亏（已扣除手续费）
+            totalFee,         // 总手续费（开仓+平仓）
+            getChinaTimeISO(),
+            dbStatus,
+          ],
+        });
+        const activeExitCtx = tradeExitContext.getStore();
+        await stampTradeAttribution(dbClient, {
+          orderId: order.id?.toString() || "",
+          positionUid: targetPosition?.position_uid || positionUid || null,
+          type: "close",
+          orderSource: activeExitCtx?.source || targetPosition?.source || null,
+          openedStrategy: targetPosition?.opened_strategy ? String(targetPosition.opened_strategy) : null,
+        });
+      }
 
       // 原生止损/止盈单清理由下方 ensureNativeProtection / syncNativeTakeProfitForContract 统一负责。
       // 残仓由下一轮风控通过完整下单、成交确认和记账流程重试。

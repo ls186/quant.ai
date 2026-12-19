@@ -2262,10 +2262,24 @@ class TradingMonitor {
         this.tradeMarkerTooltip.style.top = `${top}px`;
     }
 
+    formatTradeSourceBadge(trade) {
+        const rawCat = String(trade?.sourceCategory || 'unknown').trim().toLowerCase();
+        const cat = ['manual', 'ai', 'quant', 'external', 'unknown'].includes(rawCat) ? rawCat : 'unknown';
+        const rawLabel = String(trade?.sourceLabel || '未标记').trim() || '未标记';
+        const rawDetail = String(trade?.sourceDetail || rawLabel).trim() || rawLabel;
+        const t = window.QuantI18n?.t ? (s) => window.QuantI18n.t(s) : (s) => s;
+        const label = t(rawLabel);
+        const detail = t(rawDetail);
+        return `<span class="trade-source-badge is-${cat}" title="${this.escapeHtml(detail)}">${this.escapeHtml(label)}</span>`;
+    }
+
     renderTradeTooltipCard(trade) {
         const pnl = trade.pnl === null || trade.pnl === undefined ? NaN : Number(trade.pnl);
         const pnlText = Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}` : '-';
         const pnlColor = Number.isFinite(pnl) ? (pnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)') : 'var(--text-main)';
+        const sourceRow = trade.sourceLabel
+            ? `<div class="trade-marker-tooltip-row"><span>来源</span><strong>${this.formatTradeSourceBadge(trade)}</strong></div>`
+            : '';
         return `
             <div class="trade-marker-tooltip-card">
                 <div class="trade-marker-tooltip-card-title">
@@ -2273,6 +2287,7 @@ class TradingMonitor {
                     <span style="color:${pnlColor}">${pnlText}</span>
                 </div>
                 <div class="trade-marker-tooltip-row"><span>时间</span><strong>${new Date(trade.timestamp).toLocaleString(document.documentElement.lang)}</strong></div>
+                ${sourceRow}
                 <div class="trade-marker-tooltip-row"><span>方向</span><strong>${this.escapeHtml(String(trade.side || '').toUpperCase())}</strong></div>
                 <div class="trade-marker-tooltip-row"><span>价格</span><strong>${this.formatChartPrice(trade.price)}</strong></div>
                 <div class="trade-marker-tooltip-row"><span>数量</span><strong>${Number(trade.quantity || 0)}</strong></div>
@@ -3446,7 +3461,7 @@ class TradingMonitor {
                     this.renderTradeOverlay();
                 }
             }
-            if(!trades.length) { tbody.innerHTML = '<tr class="portfolio-empty-row"><td colspan="8">暂无交易记录</td></tr>'; return; }
+            if(!trades.length) { tbody.innerHTML = '<tr class="portfolio-empty-row"><td colspan="9">暂无交易记录</td></tr>'; return; }
             tbody.innerHTML = trades.map(t => {
                 const type = String(t.type || '').toLowerCase();
                 const side = String(t.side || '').toLowerCase();
@@ -3459,10 +3474,12 @@ class TradingMonitor {
                 const eqBadge = t.assetClass === 'us_equity'
                     ? ' <span class="position-profile-mini equity" style="margin-left:4px;">美股</span>'
                     : '';
+                const sourceBadge = this.formatTradeSourceBadge(t);
                 return `
                     <tr data-trade-id="${this.escapeHtml(t.id)}" data-trade-symbol="${this.escapeHtml(t.symbol)}">
                         <td class="mono" data-label="时间" data-priority="primary" style="font-size:0.75rem;">${new Date(t.timestamp).toLocaleString(document.documentElement.lang, {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}<button type="button" class="cyber-btn trade-detail-toggle" aria-label="成交明细" aria-expanded="${String(t.id) === this._expandedTradeId}"></button></td>
-                        <td data-label="合约" style="color:#fff;">${this.escapeHtml(t.symbol || '-')}${eqBadge}</td>
+                        <td class="trade-symbol-cell" data-label="合约" style="color:#fff;"><span class="trade-symbol-inline">${this.escapeHtml(t.symbol || '-')}${eqBadge}</span></td>
+                        <td class="trade-source-cell" data-label="来源">${sourceBadge}</td>
                         <td data-label="类型" style="font-size:0.75rem; color:${type==='open'?'var(--neon-blue)':'var(--neon-yellow)'}">${this.escapeHtml(type.toUpperCase() || '-')}</td>
                         <td data-label="方向"><span style="color:${side==='long'?'var(--neon-red)':'var(--neon-green)'}">${this.escapeHtml(side.toUpperCase() || '-')}</span></td>
                         <td class="mono" data-label="价格">${this.formatChartPrice(price)}</td>
@@ -3509,7 +3526,7 @@ class TradingMonitor {
             if (this.tradeChart.activeTradeId) this.highlightTradeRow(this.tradeChart.activeTradeId);
         } catch (e) {
             if (request !== this._ledgerRequest) return;
-            document.getElementById('trades-body').innerHTML = '<tr class="portfolio-empty-row"><td colspan="8">交易记录读取失败</td></tr>';
+            document.getElementById('trades-body').innerHTML = '<tr class="portfolio-empty-row"><td colspan="9">交易记录读取失败</td></tr>';
             if (!this._tradeChartDefaultResolved && page === 1 && !this.tradesFilters.symbol) {
                 this.setTradeChartSymbolValue('BTC');
                 this.tradeChart.symbol = 'BTC';

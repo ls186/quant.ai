@@ -17,6 +17,7 @@ import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
 import { ensureNativeProtection } from "./nativeProtection";
+import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { getChinaTimeISO } from "../utils/timeUtils";
@@ -1020,6 +1021,13 @@ async function settleRestingOrderFill(
     await tx.execute({
       sql: "UPDATE llm_resting_orders SET status=?, filled_quantity=?, avg_fill_price=?, updated_at=? WHERE id=?",
       args: [finalStatus, filledSize, fillPrice, nowIso, order.id],
+    });
+    await stampTradeAttribution(tx, {
+      orderId,
+      positionUid,
+      type: "open",
+      orderSource: posSource,
+      openedStrategy: posStrategy,
     });
     await tx.commit();
   } catch (error) {

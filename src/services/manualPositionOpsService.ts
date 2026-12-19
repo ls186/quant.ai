@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type IExchangeClient } from "./exchangeClient";
 import { ensureNativeProtection } from "./nativeProtection";
+import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
@@ -872,6 +873,14 @@ export async function executeCryptoPositionAdd(
     } finally {
       tx.close();
     }
+    await stampTradeAttribution(db, {
+      orderId,
+      positionUid: params.positionUid,
+      type: "open",
+      orderSource: "manual_add",
+      openedStrategy: row.opened_strategy ? String(row.opened_strategy) : "manual",
+      overwrite: true,
+    });
 
     // 关键安全闭环：加仓后立刻同步刷新交易所原生止损以覆盖合并后完整持仓数量！
     let nativeSynced = false;

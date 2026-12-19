@@ -166,7 +166,9 @@ CREATE TABLE IF NOT EXISTS trades (
   strategy_spec_id INTEGER,
   strategy_spec_hash TEXT,
   strategy_spec_application_id INTEGER,
-  strategy_spec_applied_at TEXT
+  strategy_spec_applied_at TEXT,
+  order_source TEXT,
+  opened_strategy TEXT
 );
 
 CREATE TABLE IF NOT EXISTS position_cycle_candidates (

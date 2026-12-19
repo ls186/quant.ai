@@ -289,6 +289,11 @@ import {
 } from "../scanner/signalBridge";
 import { getLifecycleSqlGroupExpression } from "../utils/tradeLifecycle";
 import { computeTradingAnalytics } from "../services/tradingAnalyticsService";
+import {
+	resolveCryptoTradeAttributions,
+	resolveEquityTradeAttribution,
+	stampTradeAttribution,
+} from "../services/tradeSourceAttribution";
 import { getOperationMode, setOperationMode } from "../system/operationMode";
 import { getActiveOperationMode, scheduleAutomatedRuntime, stopAutomatedRuntime } from "../system/automatedRuntime";
 import { tradingIntervalMs } from "../system/tradingStartupGate";
@@ -5861,7 +5866,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					status: row.status,
 					timeHorizon: row.time_horizon || null,
 					riskProfile: row.risk_profile || null,
+					orderSource: row.order_source || null,
+					openedStrategy: row.opened_strategy || null,
 					assetClass: "crypto",
+					_rawCryptoRow: row,
 				}));
 			}
 
@@ -5887,7 +5895,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					const eqWhereSql = `WHERE ${eqWhere.join(" AND ")}`;
 					const [eqRes, eqCountRes] = await Promise.all([
 						dbClient.execute({
-							sql: `SELECT t.*, p.entry_price AS position_entry_price, p.metadata_json AS position_metadata_json
+							sql: `SELECT t.*, p.entry_price AS position_entry_price, p.source AS position_source, p.metadata_json AS position_metadata_json
 							      FROM tokenized_stock_contract_trades t
 							      LEFT JOIN tokenized_stock_contract_positions p ON p.position_id = t.position_id
 							      ${eqWhereSql}
@@ -5939,6 +5947,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 								}
 							}
 						}
+						const eqAttr = resolveEquityTradeAttribution({
+							type: row.type,
+							source: row.source,
+							positionSource: row.position_source,
+							positionId: row.position_id,
+							meta,
+							posMeta,
+						});
 						return {
 							id: `eq_${row.id}`,
 							orderId: row.order_id || null,
@@ -5957,6 +5973,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 							timeHorizon: "us_equity",
 							riskProfile: "us_equity",
 							source: row.source || "us_equity",
+							sourceCategory: eqAttr.category,
+							sourceKey: eqAttr.key,
+							sourceLabel: eqAttr.label,
+							sourceDetail: eqAttr.detail,
 							assetClass: "us_equity",
 						};
 					});
@@ -5967,7 +5987,26 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const merged = [...cryptoTrades, ...equityTrades].sort(
 				(a, b) => Date.parse(String(b.timestamp || "")) - Date.parse(String(a.timestamp || "")),
 			);
-			const trades = merged.slice(offset, offset + pageSize);
+			const pageSlice = merged.slice(offset, offset + pageSize);
+			const cryptoSliceRaw = pageSlice
+				.filter((item) => item.assetClass === "crypto" && item._rawCryptoRow)
+				.map((item) => item._rawCryptoRow);
+			const cryptoAttrMap = cryptoSliceRaw.length
+				? await resolveCryptoTradeAttributions(dbClient, cryptoSliceRaw)
+				: new Map();
+			const trades = pageSlice.map((item) => {
+				if (item.assetClass !== "crypto") return item;
+				const { _rawCryptoRow, ...rest } = item;
+				const rowKey = String(_rawCryptoRow?.id ?? `${rest.orderId}:${rest.type}:${rest.timestamp}`);
+				const attr = cryptoAttrMap.get(rowKey);
+				return {
+					...rest,
+					sourceCategory: attr?.category || "unknown",
+					sourceKey: attr?.key || "unknown",
+					sourceLabel: attr?.label || "未标记",
+					sourceDetail: attr?.detail || "历史成交记录（无来源归属）",
+				};
+			});
 
 			return c.json({ trades, page, pageSize, total });
 		} catch (error: any) {
@@ -6914,6 +6953,27 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					},
 					400,
 				);
+			}
+			// 标记人工开仓来源，便于交易明细、风控与复盘精准区分人工 vs AI/量化
+			await stampTradeAttribution(dbClient, {
+				orderId: result.orderId ? String(result.orderId) : null,
+				positionUid: result.positionUid ? String(result.positionUid) : null,
+				type: "open",
+				orderSource: "manual",
+				openedStrategy: "manual",
+				overwrite: true,
+			});
+			if (result.positionUid && !result.merged) {
+				try {
+					await dbClient.execute({
+						sql: `UPDATE positions
+						      SET source = 'manual', opened_strategy = 'manual'
+						      WHERE position_uid = ?
+						        AND COALESCE(opened_strategy, '') NOT LIKE 'multi_quant:%'
+						        AND COALESCE(opened_strategy, '') != 'portfolio'`,
+						args: [String(result.positionUid)],
+					});
+				} catch {}
 			}
 			// 若 openPositionTool 已一步到位写入并同步手动保护单则直接复用，不再重复撤挂；仅在未应用（如合并仓位回退）时兜底同步
 			let protectionSync: any = result.manualProtectionApplied
@@ -7896,6 +7956,20 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			catch (error) { return c.json({success:false,message:String((error as Error).message)},400); }
 			const side = body.side === undefined ? undefined : String(body.side).toLowerCase();
 			if (side !== undefined && side !== "long" && side !== "short") return c.json({success:false,message:"持仓方向无效"},400);
+			let preCloseOpenedStrategy: string | null = null;
+			if (positionUid || normSymbol) {
+				try {
+					const preRes = await dbClient.execute({
+						sql: positionUid
+							? "SELECT opened_strategy FROM positions WHERE position_uid=? LIMIT 1"
+							: "SELECT opened_strategy FROM positions WHERE symbol=? AND ABS(CAST(quantity AS REAL))>0" + (side ? " AND LOWER(side)=?" : "") + " LIMIT 2",
+						args: positionUid ? [String(positionUid)] : side ? [String(normSymbol), side] : [String(normSymbol)],
+					});
+					if (preRes.rows.length === 1 && preRes.rows[0]?.opened_strategy) {
+						preCloseOpenedStrategy = String(preRes.rows[0].opened_strategy);
+					}
+				} catch {}
+			}
 			const result: any = await closePositionTool.execute!({
 				symbol: normSymbol,
 				positionUid,
@@ -7911,6 +7985,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         matches.length === 0 ? await pendingExitProgress(dbClient,result?.quantOrderIntentId,{positionUid:targetUid,symbol:normSymbol,side}) : undefined;
 			const response = closeResponse(result, progress);
 			if (!result?.success) return c.json(response.body, response.status);
+			await stampTradeAttribution(dbClient, {
+				orderId: result?.orderId ? String(result.orderId) : null,
+				positionUid: targetUid ? String(targetUid) : null,
+				type: "close",
+				orderSource: "manual_close",
+				openedStrategy: preCloseOpenedStrategy,
+				overwrite: true,
+			});
 
 			// 记录一次 Agent 决策（手动平仓）；交易记录、持仓同步和对账由统一平仓工具完成。
 			try {

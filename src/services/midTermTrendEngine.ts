@@ -19,6 +19,7 @@ import { buildExchangePositionKey, buildPositionProfileActionKey, normalizePosit
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { resolveManualTimeoutOverride } from "./manualPositionOpsService";
 import { ensureNativeProtection } from "./nativeProtection";
+import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
@@ -1580,6 +1581,13 @@ async function executeMidTerm4hKeltnerEntry(
       await tx.rollback().catch(() => {});
       throw txErr;
     }
+    await stampTradeAttribution(db, {
+      orderId,
+      positionUid,
+      type: "open",
+      orderSource: "midterm_4h_trend",
+      openedStrategy: MIDTERM_4H_KELTNER_STRATEGY,
+    });
 
     // Immediately sync Binance native STOP_MARKET protection
     try {

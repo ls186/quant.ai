@@ -10,6 +10,7 @@ import {
 	createPositionUid,
 } from "../utils/positionProfiles";
 import { ensureNativeProtection } from "../services/nativeProtection";
+import { stampTradeAttribution } from "../services/tradeSourceAttribution";
 import { protectiveStopMatches } from "../services/protectiveStopDetails";
 import { latchAccountHalt } from "../services/accountSafety";
 import { executionAvailable, finishReservation } from "./reservation";
@@ -369,6 +370,13 @@ async function reconcile(
 				args: [fee, existing[0].id, uid, orderId],
 			});
 		}
+		await stampTradeAttribution(tx, {
+			orderId,
+			positionUid: uid,
+			type: "open",
+			orderSource: "llm",
+			openedStrategy: "portfolio",
+		});
 		const thesis = {
 			id: v.entry.candidate.id,
 			exitPermission: s.exitPermission,
