@@ -521,6 +521,167 @@ if (emergency) {
 			`expected 3R fallback profit_target near ${expectedFallbackTp}, got ${driftedPos.profit_target}`,
 		);
 	}
+	// Verify AI Portfolio v2 execution fixes:
+	// (a) Portfolio GTX uses 90-minute TTL and does not fail resting_budget_changed when margin > equity*0.15;
+	// (b) currentEntry survives <= 5% micro-drift in equity/budget while still rejecting a large budget collapse.
+	{
+		await db.execute("DELETE FROM positions");
+		await db.execute("DELETE FROM trades");
+		await db.execute("DELETE FROM account_risk_reservations");
+		await db.execute("DELETE FROM ai_position_theses");
+		const origRestingEnv = process.env.LLM_RESTING_LIMIT_ORDER_ENABLED;
+		const origLoopsEnv = process.env.TRADING_LOOPS_ENABLED;
+		process.env.LLM_RESTING_LIMIT_ORDER_ENABLED = "true";
+		process.env.TRADING_LOOPS_ENABLED = "true";
+		try {
+			await (await import("../../src/system/operationMode")).setOperationMode("trading_loop");
+			const gtxCfg = await saveConfiguration(db, {
+				...defaults,
+				mode: "execute",
+				resting: true,
+				leverage: 2,
+				riskPercent: 0.8,
+				tradeLoss: 2.5,
+				aiLoss: 5,
+				dailyLoss: 10,
+				accountLoss: 15,
+				marginLimit: 80,
+				grossLimit: 250,
+				sideLimit: 250,
+				symbolLimit: 200,
+			});
+			let liveEquity = 290;
+			let liveAvailable = 250;
+			let restingSubmitted = 0;
+			const gtxRisk = (): any => ({
+				status: "verified",
+				basis: "exchange_equity",
+				currentEquity: liveEquity,
+				remainingLossCapacity: null,
+				blockNew: false,
+				warn: false,
+				observedAt: new Date().toISOString(),
+			});
+			const gtxClient = Object.assign(Object.create(Object.getPrototypeOf(client)), client, {
+				getFuturesAccount: async () => ({
+					total: liveEquity,
+					available: liveAvailable,
+					unrealisedPnl: 0,
+				}),
+				getPositions: async () => [],
+				getOrderBook: async () => ({
+					bids: [{ p: 99.99, s: 160000 }],
+					asks: [{ p: 100, s: 100000 }],
+				}),
+				getOpenOrders: async () => [],
+				getPendingOrderRisk: async () => [],
+				placeOrder: async (p: any) => {
+					await p.beforeSend?.();
+					restingSubmitted++;
+					return {
+						...p,
+						id: "gtx-901",
+						status: "open",
+						orderType: "limit",
+						positionSide: "long",
+						filled: 0,
+						left: p.size,
+					};
+				},
+				getOrder: async () => ({
+					id: "gtx-901",
+					status: "open",
+					filled: 0,
+					left: 1,
+				}),
+			});
+			const sGtx = await capturePortfolio({
+				db,
+				client: gtxClient,
+				...gtxCfg,
+				cycle: "gtx-v2-1",
+				allowed: ["BTC", "ETH", "SOL"],
+				risk: gtxRisk,
+				eventRisk: async () => ({ blocked: false, reasons: [] }),
+			});
+			const gtxPlan = baseline(sGtx);
+			const gtxChoice = gtxPlan.choices.find((c) => c.action === "select")!;
+			const gtxCand = sGtx.candidates.find((c) => c.id === gtxChoice.candidateId)!;
+			assert(gtxCand.makerPrice, "expected makerPrice on GTX candidate");
+			assert(
+				gtxCand.budget.ok && gtxCand.budget.margin > 290 * 0.15,
+				`expected approved margin (${gtxCand.budget.ok ? gtxCand.budget.margin : 0}) > 290*0.15 (43.5)`,
+			);
+			gtxChoice.execution = "gtx";
+			job.options.epoch = sGtx.epoch;
+			job.options.cycle = sGtx.cycle;
+			// (a1) Simulate ~2% live equity tick down during LLM latency -> must still succeed (micro-drift <= 5%).
+			const beforePlaceMs = Date.now();
+			const gtxRes = await dispatchContext.run(
+				{ job, leaseOwner: "fixture", valid: true, positions: [] },
+				() =>
+					evaluatePortfolio(db, sGtx, {
+						now: Date.now,
+						assertCurrent: async () => {},
+						complete: async () => {
+							liveEquity = 285; // ~1.7% micro-drift
+							return { text: JSON.stringify(gtxPlan), model: "fixture", usage: {} };
+						},
+						execute: (snapshot, v) =>
+							executePortfolio(db, gtxClient, snapshot, v, async () => {}, gtxRisk),
+					}),
+			);
+			assert.equal(gtxRes.reasonCode, "portfolio_resting", JSON.stringify(gtxRes));
+			assert.equal(restingSubmitted, 1);
+			const restingRow = (
+				await db.execute("SELECT expires_at, margin_usdt FROM llm_resting_orders WHERE status='open' ORDER BY created_at DESC LIMIT 1")
+			).rows[0];
+			assert(restingRow, "expected open portfolio resting order row");
+			const ttlMin = (Date.parse(String(restingRow.expires_at)) - beforePlaceMs) / 60000;
+			assert(
+				ttlMin >= 85 && ttlMin <= 95,
+				`expected portfolio GTX TTL ~90m, got ${ttlMin.toFixed(1)}m`,
+			);
+
+			// (a2) Large equity collapse (-35%) must still strictly reject with budget_changed.
+			await db.execute("DELETE FROM llm_resting_orders");
+			await db.execute("DELETE FROM account_risk_reservations");
+			liveEquity = 290;
+			const sCollapse = await capturePortfolio({
+				db,
+				client: gtxClient,
+				...gtxCfg,
+				cycle: "gtx-v2-2",
+				allowed: ["BTC", "ETH", "SOL"],
+				risk: gtxRisk,
+				eventRisk: async () => ({ blocked: false, reasons: [] }),
+			});
+			const collapsePlan = baseline(sCollapse);
+			collapsePlan.choices.find((c) => c.action === "select")!.execution = "gtx";
+			job.options.cycle = sCollapse.cycle;
+			const collapseRes = await dispatchContext.run(
+				{ job, leaseOwner: "fixture", valid: true, positions: [] },
+				() =>
+					evaluatePortfolio(db, sCollapse, {
+						now: Date.now,
+						assertCurrent: async () => {},
+						complete: async () => {
+							liveEquity = 180; // -38% real drop -> must reject!
+							return { text: JSON.stringify(collapsePlan), model: "fixture", usage: {} };
+						},
+						execute: (snapshot, v) =>
+							executePortfolio(db, gtxClient, snapshot, v, async () => {}, gtxRisk),
+					}),
+			);
+			assert.equal(collapseRes.reasonCode, "budget_changed", JSON.stringify(collapseRes));
+			assert.equal(restingSubmitted, 1, "no order should be submitted on large budget collapse");
+		} finally {
+			if (origRestingEnv === undefined) delete process.env.LLM_RESTING_LIMIT_ORDER_ENABLED;
+			else process.env.LLM_RESTING_LIMIT_ORDER_ENABLED = origRestingEnv;
+			if (origLoopsEnv === undefined) delete process.env.TRADING_LOOPS_ENABLED;
+			else process.env.TRADING_LOOPS_ENABLED = origLoopsEnv;
+		}
+	}
 	db.close();
 	console.log("PASS portfolio adapter");
 	execFileSync(

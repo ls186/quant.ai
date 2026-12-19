@@ -98,6 +98,17 @@ export async function exitPermission() {
 			params.allowAiOverrideProtection === true,
 	};
 }
+function parseDbTimestampMs(raw: unknown): number | null {
+	if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+	if (typeof raw !== "string") return null;
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+	const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)
+		? trimmed.replace(" ", "T") + "Z"
+		: trimmed;
+	const ms = Date.parse(iso);
+	return Number.isFinite(ms) ? ms : null;
+}
 export async function readBook(
 	db: Client,
 	client: IExchangeClient,
@@ -236,6 +247,29 @@ export async function readBook(
 					policy.maxSpreadBps,
 				).risk
 			: units * mark;
+		const openedAtMs = parseDbTimestampMs(row.opened_at);
+		const actionReduceAtMs = tables.has("ai_portfolio_actions")
+			? parseDbTimestampMs(
+					(
+						await db.execute({
+							sql: "SELECT MAX(updated) AS ts FROM ai_portfolio_actions WHERE target=? AND action='reduce' AND status='settled'",
+							args: ["position:" + uid],
+						})
+					).rows[0]?.ts,
+				)
+			: null;
+		const tradeReduceAtMs = parseDbTimestampMs(
+			(
+				await db.execute({
+					sql: "SELECT MAX(timestamp) AS ts FROM trades WHERE position_uid=? AND type='close' AND status='filled'",
+					args: [uid],
+				})
+			).rows[0]?.ts,
+		);
+		const lastReduceAtMs =
+			actionReduceAtMs !== null && tradeReduceAtMs !== null
+				? Math.max(actionReduceAtMs, tradeReduceAtMs)
+				: (actionReduceAtMs ?? tradeReduceAtMs);
 		holdings.push({
 			uid,
 			symbol,
@@ -251,6 +285,8 @@ export async function readBook(
 			protected: protectedPosition,
 			fingerprint: positionFingerprint(row),
 			profile: String(row.risk_profile),
+			...(openedAtMs !== null ? { openedAtMs } : {}),
+			...(lastReduceAtMs !== null ? { lastReduceAtMs } : {}),
 			thesis,
 			canExit: !!(
 				proof &&

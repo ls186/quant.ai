@@ -129,6 +129,7 @@ async function currentEntry(
 			? Math.max(q.entry, orderPrice)
 			: Math.min(q.entry, orderPrice);
 	const liveBook = [...holdings, ...nonSelfOrders];
+	const liveSpreadBps = ((ask - bid) * 20000) / (ask + bid);
 	const updated = allocate(
 		s.policy,
 		{
@@ -154,7 +155,7 @@ async function currentEntry(
 			...q,
 			entry: effectiveEntry,
 			capacity,
-			spreadBps: ((ask - bid) * 20000) / (ask + bid),
+			spreadBps: liveSpreadBps,
 		},
 		liveBook
 			.filter((p) =>
@@ -165,12 +166,24 @@ async function currentEntry(
 			.reduce((n, p) => n + p.risk, 0),
 		v.plan.stance,
 	);
-	if (
-		!updated.ok ||
-		orderQty > updated.quantity ||
-		updated.leverage !== sizing.leverage
-	)
+	if (!updated.ok || updated.leverage !== sizing.leverage)
 		throw Error("budget_changed");
+	if (orderQty > updated.quantity) {
+		// Allow bounded <= 5% micro-drift from tick/spread/equity noise during 8-15s LLM latency,
+		// provided available margin and risk/exposure ceilings (+5% tolerance) remain satisfied.
+		const orderNotional = orderQty * q.multiplier * effectiveEntry;
+		const liveCostBps = s.policy.costBps + liveSpreadBps;
+		const orderRisk =
+			orderNotional *
+			(Math.abs(effectiveEntry - q.stop) / effectiveEntry + liveCostBps / 10000);
+		const microDriftOk =
+			orderQty <= updated.quantity * 1.05 &&
+			orderNotional <= updated.margins.available * updated.leverage * 0.98 &&
+			orderNotional <= updated.margins.gross * updated.leverage * 1.05 &&
+			orderNotional <= updated.margins.side * updated.leverage * 1.05 &&
+			orderRisk <= updated.approved * 1.05;
+		if (!microDriftOk) throw Error("budget_changed");
+	}
 }
 export async function executePortfolio(
 	db: Client,
@@ -294,7 +307,7 @@ export async function executePortfolio(
 							symbol:q.symbol, side:q.side, limitPrice:q.entry, stopLoss:q.stop,
 							...(fallbackTakeProfit ? { takeProfit: fallbackTakeProfit } : {}),
 							amountUsdt:sizing.margin, leverage:sizing.leverage, timeHorizon:"medium_term",
-							riskProfile:"medium_term", ttlMinutes:15,
+							riskProfile:"medium_term", ttlMinutes:90, maxTtlMinutesOverride:90,
 							intentNote:JSON.stringify({portfolio:id,exitPermission:s.exitPermission}),
 						},{db,client})
 						: openPositionTool.execute!(

@@ -273,6 +273,152 @@ assert.equal(missing.holdings[0].manageable, false);
 	assert(restingPrompt.includes("严禁同一轮 select 超过 1 个候选"), "prompt must forbid multi-select when multiple candidates pass budget");
 	assert(restingPrompt.includes("严禁同时 select 两个及以上候选"), "prompt must forbid multi-select in GTX guidance");
 	assert(restingPrompt.includes("若 0 个 select，preferred 只能填 cash 或 keep，严禁填任何 candidateId"), "prompt must state preferred invariant for zero-select plans");
+	assert(restingPrompt.includes("90 分钟被动限价单"), "prompt must reflect 90-minute portfolio GTX TTL");
+}
+// AI Portfolio v2: structural stop floor, anti-chase overextension filter, pullback-aware scoring, and anti-churn weakening discipline.
+{
+	const mkHourly = (closes: number[], halfRange: number) =>
+		closes.map((c, i) => ({
+			t: now - (closes.length - i) * 3600000,
+			o: c,
+			h: c + halfRange,
+			l: c - halfRange,
+			c,
+			v: 100,
+		}));
+	const mkMarket = (symbol: string, closes: number[], halfRange: number) => {
+		const last = closes[closes.length - 1];
+		return {
+			symbol,
+			hourly: mkHourly(closes, halfRange),
+			observedAt: now,
+			bid: Number((last - 0.01).toFixed(4)),
+			ask: last,
+			buyCapacity: 1000,
+			sellCapacity: 1000,
+			tick: 0.01,
+			step: 0.001,
+			min: 0.001,
+			max: 1000,
+			multiplier: 1,
+			minNotional: 5,
+			funding: null,
+			openInterest: null,
+		};
+	};
+	// BTC flat, ETH steady (+1% 24h), TIGHT has 0.4% 6-bar range & 0.8% ATR -> stop must be floored >= 1.5%.
+	const btcCloses = Array.from({ length: 73 }, (_, i) => 100 + (i - 72) * 0.005);
+	const ethCloses = Array.from({ length: 73 }, (_, i) => 100 + (i - 72) * 0.04);
+	// TIGHT: rises gently then sits flat last 12 bars so raw 12-bar low is only ~0.4% below entry, ATR ~ 0.8%.
+	const tightCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 48 ? 97 : i < 61 ? 97 + ((i - 48) / 13) * 3 : 100 + (i - 61) * 0.02,
+	);
+	// PUMP: vertical +10% 24h chase -> must be rejected as "overextended".
+	const pumpCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 48 ? 100 : 100 + ((i - 48) / 24) * 10,
+	);
+	// PULLBACK vs STRETCH: both ~+2.4% 24h and same ATR, both eligible,
+	// but PULLBACK sits near 1H EMA20 while STRETCH surged late in the last 6 bars.
+	const pullbackCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 48 ? 100 : i < 62 ? 100 + ((i - 48) / 14) * 2.8 : 102.8 - ((i - 62) / 10) * 0.5,
+	);
+	pullbackCloses[72] = 102.4;
+	pullbackCloses[71] = 102.35;
+	pullbackCloses[70] = 102.3;
+	pullbackCloses[69] = 102.25;
+	pullbackCloses[68] = 102.2;
+	const stretchCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 66 ? 100 : 100 + ((i - 66) / 6) * 2.4,
+	);
+	const v2Snap = await buildPortfolioSnapshot({
+		...input,
+		holdings: [],
+		account: { ...input.account, held: 0 },
+		markets: [
+			mkMarket("BTC", btcCloses, 0.4),
+			mkMarket("ETH", ethCloses, 0.4),
+			mkMarket("TIGHT", tightCloses, 0.4),
+			mkMarket("PUMP", pumpCloses, 0.5),
+			mkMarket("PULLBACK", pullbackCloses, 0.5),
+			mkMarket("STRETCH", stretchCloses, 0.5),
+		],
+		allowed: ["TIGHT", "PUMP", "PULLBACK", "STRETCH"],
+	});
+	assert(
+		v2Snap.excluded.some((e) => e.symbol === "PUMP" && e.reason === "overextended"),
+		`expected PUMP rejected as overextended, excluded=${JSON.stringify(v2Snap.excluded)}`,
+	);
+	const tightCand = v2Snap.candidates.find((c) => c.quote.symbol === "TIGHT");
+	assert(tightCand, "expected TIGHT candidate");
+	const tightStopPct = (tightCand.quote.entry - tightCand.quote.stop) / tightCand.quote.entry;
+	assert(
+		tightStopPct >= 0.0149,
+		`expected structural stop floor >= 1.5%, got ${(tightStopPct * 100).toFixed(3)}%`,
+	);
+	const pbCand = v2Snap.candidates.find((c) => c.quote.symbol === "PULLBACK");
+	const stCand = v2Snap.candidates.find((c) => c.quote.symbol === "STRETCH");
+	assert(pbCand && stCand, "expected PULLBACK and STRETCH candidates");
+	assert(
+		pbCand.score > stCand.score,
+		`expected PULLBACK (${pbCand.score.toFixed(3)}) to outrank STRETCH (${stCand.score.toFixed(3)})`,
+	);
+
+	// Anti-churn weakening discipline:
+	// Build a market with -2.5% 4h drop (material) and another with -0.1% 4h dip (noise).
+	const dropCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 68 ? 100 : 100 - ((i - 68) / 4) * 2.5,
+	);
+	const noiseCloses = Array.from({ length: 73 }, (_, i) =>
+		i < 68 ? 100 : 100 - ((i - 68) / 4) * 0.1,
+	);
+	const baseHolding = {
+		...input.holdings[0],
+		owner: "ai",
+		canExit: true,
+		side: "long" as const,
+		stop: 90,
+		notional: 50,
+		thesis: { id: "t1", invalidAt: 92, expires: now + 48 * 3600000, reason: "trend" },
+	};
+	const churnSnap = await buildPortfolioSnapshot({
+		...input,
+		markets: [
+			mkMarket("BTC", btcCloses, 0.4),
+			mkMarket("ETH", ethCloses, 0.4),
+			mkMarket("DROP", dropCloses, 0.5),
+			mkMarket("NOISE", noiseCloses, 0.5),
+		],
+		allowed: ["BTC", "ETH"],
+		holdings: [
+			{ ...baseHolding, uid: "h-noise", symbol: "NOISE", openedAtMs: now - 10 * 3600000 },
+			{ ...baseHolding, uid: "h-young", symbol: "DROP", openedAtMs: now - 2 * 3600000 },
+			{
+				...baseHolding,
+				uid: "h-cooldown",
+				symbol: "DROP",
+				openedAtMs: now - 10 * 3600000,
+				lastReduceAtMs: now - 1 * 3600000,
+			},
+			{ ...baseHolding, uid: "h-dust", symbol: "DROP", openedAtMs: now - 10 * 3600000, notional: 16 },
+			{ ...baseHolding, uid: "h-valid-weak", symbol: "DROP", openedAtMs: now - 10 * 3600000, notional: 50 },
+			{
+				...baseHolding,
+				uid: "h-invalidated",
+				symbol: "DROP",
+				openedAtMs: now - 600000,
+				notional: 12,
+				thesis: { id: "t2", invalidAt: 98, expires: now + 48 * 3600000, reason: "broken" },
+			},
+		],
+		account: { ...input.account, held: 6, aiHeld: 6, maxPositions: 8, aiSlots: 6 },
+	});
+	const evidenceOf = (uid: string) => churnSnap.holdings.find((h) => h.uid === uid)?.exitEvidence;
+	assert.equal(evidenceOf("h-noise"), "intact", "tiny 4h dip must not mark weakening");
+	assert.equal(evidenceOf("h-young"), "intact", "position held < 4h must not mark weakening");
+	assert.equal(evidenceOf("h-cooldown"), "intact", "position reduced < 4h ago must stay in cooldown");
+	assert.equal(evidenceOf("h-dust"), "intact", "dust notional must not mark weakening");
+	assert.equal(evidenceOf("h-valid-weak"), "weakening", "mature non-dust position with material adverse 4h move must mark weakening");
+	assert.equal(evidenceOf("h-invalidated"), "invalidated", "invalidated thesis must ALWAYS allow full close regardless of age/size");
 }
 // Deterministic 3.0R fallback take-profit helper must compute valid targets for long/short and guard edge cases.
 {

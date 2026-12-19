@@ -26,6 +26,8 @@ export type Holding = Exposure & {
 	protected: boolean;
 	canExit: boolean;
 	profile: string;
+	openedAtMs?: number | null;
+	lastReduceAtMs?: number | null;
 	thesis?: { id: string; invalidAt: number; expires: number; reason: string };
 };
 export type Reservation = Exposure & {
@@ -109,6 +111,11 @@ function metrics(m: Market, now: number) {
 				Math.min(Number(b.l), Number(bars[i].c)),
 		);
 	const atr = ranges.slice(-14).reduce((s, v) => s + v, 0) / 14;
+	let ema20 = Number(bars[0].c);
+	const k20 = 2 / 21;
+	for (let i = 1; i < bars.length; i++) {
+		ema20 = Number(bars[i].c) * k20 + ema20 * (1 - k20);
+	}
 	const volatilityRank = ranges.filter((n) => n <= ranges[71]).length / 72;
 	const spreadBps = ((m.ask - m.bid) * 20000) / (m.ask + m.bid);
 	const vp = computeDynamicVolumeProfile(bars, {
@@ -156,12 +163,15 @@ function metrics(m: Market, now: number) {
 		return24h: change(24),
 		volatilityRank,
 		atr,
+		ema20,
 		last,
 		spreadBps,
 		funding: m.funding,
 		openInterest: m.openInterest,
 		low: Math.min(...bars.slice(-6).map((b) => Number(b.l))),
 		high: Math.max(...bars.slice(-6).map((b) => Number(b.h))),
+		low12: Math.min(...bars.slice(-12).map((b) => Number(b.l))),
+		high12: Math.max(...bars.slice(-12).map((b) => Number(b.h))),
 		...(microstructure ? { microstructure } : {}),
 	};
 }
@@ -286,18 +296,42 @@ export async function buildPortfolioSnapshot(
 		const side: Side = signal?.side ?? (f.return24h > 0 ? "long" : "short");
 		const long = side === "long";
 		const entry = long ? m.ask : m.bid;
+		const dirSign = long ? 1 : -1;
+		const extFromEma = (f.last - f.ema20) * dirSign;
+		const extAtr = extFromEma / Math.max(f.atr, 1e-9);
+		const extPct = extFromEma / Math.max(f.last, 1e-9);
+		// Anti-chase guard for periodic entries: block late vertical chases (>8% 24h, >4.5% 4h,
+		// or >2.5x ATR AND >2.5% stretched beyond 1H EMA20) while allowing normal trend pullbacks.
+		if (
+			!signal &&
+			!raw.recheck &&
+			(dirSign * f.return24h > 0.08 ||
+				dirSign * f.return4h > 0.045 ||
+				(extAtr > 2.5 && extPct > 0.025))
+		) {
+			reject("overextended");
+			continue;
+		}
 		const w = raw.recheck;
 		if (w && (side !== w.side || asOf >= w.until || !(entry >= w.low && entry <= w.high))) {
 			reject("wait_scope");
 			continue;
 		}
+		const structuralRaw = long ? f.low12 : f.high12;
+		// Enforce a structural stop floor of max(1.8x ATR, min(3.5x ATR, 1.5%)) so crypto entries
+		// never mount paper-thin 0.5%-1.1% stops that get wicked out by routine 1H noise,
+		// while still scaling cleanly on low-volatility regimes.
+		const minStopDist = Math.max(1.8 * f.atr, Math.min(3.5 * f.atr, entry * 0.015));
+		const flooredRaw = long
+			? Math.min(structuralRaw, entry - minStopDist)
+			: Math.max(structuralRaw, entry + minStopDist);
 		const stop = alignOrderPrice(
-			long ? f.low : f.high,
+			flooredRaw,
 			m.tick,
 			long ? "up" : "down",
 		);
 		const distance = (entry - stop) * (long ? 1 : -1);
-		if (!(distance > 0 && distance <= 4 * f.atr)) {
+		if (!(distance > 0 && distance <= 4.5 * f.atr)) {
 			reject("structure");
 			continue;
 		}
@@ -328,7 +362,15 @@ export async function buildPortfolioSnapshot(
 			correlation.usedRisk,
 			"normal",
 		);
-		const score = signal ? signal.score / 100 : (long ? 1 : -1) * (f.return24h - (btc?.return24h ?? 0));
+		const rawRel = dirSign * (f.return24h - (btc?.return24h ?? 0));
+		const atrPct = f.atr / Math.max(f.last, 1e-9);
+		const volNormRel = rawRel / Math.max(atrPct, 0.005);
+		const extPenalty = 1 / (1 + Math.max(0, extAtr - 0.5) * 0.5);
+		const score = signal
+			? signal.score / 100
+			: volNormRel > 0
+				? volNormRel * extPenalty
+				: volNormRel;
 		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
 			0,
 			24,
@@ -430,9 +472,25 @@ export async function buildPortfolioSnapshot(
 		const sign = p.side === "long" ? 1 : -1;
 		const broken =
 			!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
-		const weakening =
-			!!f &&
-			(sign * f.return4h < 0 || (!!p.thesis && p.thesis.expires <= asOf));
+		const heldMs =
+			typeof p.openedAtMs === "number" && Number.isFinite(p.openedAtMs)
+				? Math.max(0, asOf - p.openedAtMs)
+				: Infinity;
+		const sinceLastReduceMs =
+			typeof p.lastReduceAtMs === "number" && Number.isFinite(p.lastReduceAtMs)
+				? Math.max(0, asOf - p.lastReduceAtMs)
+				: Infinity;
+		const thesisExpired = !!p.thesis && p.thesis.expires <= asOf;
+		const atrPct = f ? f.atr / Math.max(f.last, 1e-9) : 0;
+		// Require a material adverse 4H move (>= max(0.5%, 0.5x 1H ATR%)) after >= 4h holding
+		// (or thesis expiry), plus a 4h reduce cooldown and non-dust slice guard (>= $6 slice & >= $10 remaining).
+		const adverse4h = !!f && sign * f.return4h < -Math.max(0.005, 0.5 * atrPct);
+		const rawWeakening = !!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h));
+		const reduceEligible =
+			sinceLastReduceMs >= 4 * hour &&
+			p.notional * 0.25 >= 6 &&
+			p.notional * 0.75 >= 10;
+		const weakening = rawWeakening && reduceEligible;
 		return {
 			...p,
 			manageable: p.owner === "ai" && p.canExit && p.protected,

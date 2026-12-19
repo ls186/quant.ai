@@ -361,8 +361,8 @@ export async function placeLlmRestingLimitOrder(
     const midTermMaxConcurrent = Math.max(1, Math.min(5, Math.floor(await getRuntimeNumber("MIDTERM_4H_TREND_MAX_CONCURRENT", 3))));
     const maxConcurrent = isMidTerm4h ? Math.max(llmMaxConcurrent, midTermMaxConcurrent) : llmMaxConcurrent;
     const maxPositions = Math.max(1, Math.floor(await getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS)));
-    const maxTtlMinutes = isManualBypass && Number(input.maxTtlMinutesOverride) > 0
-      ? Math.max(10, Math.min(24 * 60, Math.floor(Number(input.maxTtlMinutesOverride))))
+    const maxTtlMinutes = (isManualBypass || maker) && Number(input.maxTtlMinutesOverride) > 0
+      ? Math.max(10, Math.min(isManualBypass ? 24 * 60 : 240, Math.floor(Number(input.maxTtlMinutesOverride))))
       : isMidTerm4h
       ? 720
       : Math.max(10, Math.min(240, Math.floor(await getRuntimeNumber("LLM_RESTING_LIMIT_MAX_TTL_MINUTES", 60))));
@@ -461,7 +461,7 @@ export async function placeLlmRestingLimitOrder(
     if (!(equity > 0) || !(available > 0)) {
       return { success: false, reasonCode: "account_unavailable", message: "账户权益或可用余额不足。" };
     }
-    const maxMarginCap = Math.min(available * 0.9, equity * 0.15);
+    const maxMarginCap = maker ? available * 0.95 : Math.min(available * 0.9, equity * 0.15);
     const marginBudget = Math.min(Number(input.amountUsdt), maxMarginCap);
     if (!(marginBudget > 0)) {
       return { success: false, reasonCode: "invalid_margin", message: "保证金预算无效。" };
@@ -469,8 +469,17 @@ export async function placeLlmRestingLimitOrder(
 
     const rules = readContractQuantityRules(contractInfo, "limit");
     const minNotional = contractNumber(contractInfo?.minNotional ?? 5);
-    const qty = floorOrderQuantity(Math.min(approval?.quantity ?? Infinity,
-      (marginBudget * leverage) / (rules.multiplier * alignedLimit)), rules.step, rules.max);
+    const rawQtyFromMargin = (marginBudget * leverage) / (rules.multiplier * alignedLimit);
+    const coversApprovedQty =
+      Boolean(approval) &&
+      marginBudget * leverage + 1e-6 >= approval!.quantity * rules.multiplier * alignedLimit;
+    const qty = floorOrderQuantity(
+      coversApprovedQty
+        ? approval!.quantity
+        : Math.min(approval?.quantity ?? Infinity, rawQtyFromMargin),
+      rules.step,
+      rules.max,
+    );
     if (approval && (qty !== approval.quantity || alignedLimit !== approval.price || alignedStop !== approval.stop))
       throw new OrderNotSubmittedError("resting_budget_changed");
     if (!Number.isFinite(qty) || qty < rules.min) {
@@ -489,10 +498,11 @@ export async function placeLlmRestingLimitOrder(
       };
     }
 
-    // Strict 1.5% equity stop-loss risk cap (including ~12 bps modeled fee/slippage).
+    // Strict stop-loss risk cap (1.5% equity for generic LLM GTX; 2.5% hard backstop for portfolio maker
+    // whose exact policy.tradeLoss / policy.riskPercent ceilings are already enforced by portfolioApproval).
     const stopDistanceRatio = Math.abs(alignedLimit - alignedStop) / alignedLimit;
     const estimatedLossUsdt = notional * (stopDistanceRatio + 0.0012);
-    const maxRiskUsdt = equity * 0.015;
+    const maxRiskUsdt = equity * (maker ? 0.025 : 0.015);
     if (estimatedLossUsdt > maxRiskUsdt + 1e-6) {
       return {
         success: false,
