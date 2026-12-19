@@ -9,7 +9,7 @@ import { dispatchExecutionGuard } from "./decisionDispatch";
 import type { Client } from "@libsql/client";
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
-import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
+import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
 import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
@@ -278,11 +278,11 @@ export async function placeLlmRestingLimitOrder(
     };
   }
 
-  if (getExchangeType() !== "binance") {
+  if (!getExchangeCapabilities(getExchangeType()).supportsPostOnly) {
     return {
       success: false,
       reasonCode: "exchange_unsupported",
-      message: "当前中长线 Post-Only(GTX) 异步挂单仅支持 Binance USDT-M 永续合约。",
+      message: `当前交易所 (${getExchangeType()}) 不支持 Post-Only 被动限价挂单。`,
     };
   }
 

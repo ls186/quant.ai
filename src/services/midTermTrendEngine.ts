@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
-import { createExchangeClient, getExchangeType, type IExchangeClient } from "./exchangeClient";
+import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { placeLlmRestingLimitOrder, getActiveLlmRestingOrders } from "./restingLimitOrderService";
@@ -891,7 +891,7 @@ export async function runMidTerm4hReversalExitCheck(
     "MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED",
     process.env.MIDTERM_4H_TREND_REVERSAL_EXIT_ENABLED || "true",
   )).trim().toLowerCase() === "true";
-  if (!reversalEnabled || getExchangeType() !== "binance") {
+  if (!reversalEnabled || !getExchangeCapabilities(getExchangeType()).supportsPostOnly) {
     return { checked: 0, exited: 0, errors: 0, btcBars4h: deps.btcBars4h };
   }
 
@@ -1052,7 +1052,7 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
   const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
   const db = deps.db ?? defaultDb;
 
-  if (getExchangeType() !== "binance") {
+  if (!getExchangeCapabilities(getExchangeType()).supportsPostOnly) {
     return { checked: 0, tightened: 0, timedOut: 0, errors: 0 };
   }
 
@@ -1769,7 +1769,7 @@ export async function runMidTerm4hTrendScan(
     };
   }
 
-  if (getExchangeType() !== "binance") {
+  if (!getExchangeCapabilities(getExchangeType()).supportsPostOnly) {
     return {
       skipped: true,
       reason: "exchange_unsupported",

@@ -61,12 +61,41 @@ export function fromOkxContract(okxContract: string): UnifiedContract {
   return `${symbol}_USDT`;
 }
 
+export function toBinanceContract(unifiedContract: UnifiedContract): string {
+  const upper = String(unifiedContract || "").trim().toUpperCase();
+  if (upper.endsWith("_USDT")) return `${upper.slice(0, -5)}USDT`;
+  if (upper.endsWith("-USDT-SWAP")) return `${upper.slice(0, -10)}USDT`;
+  return upper.replace(/[_-]/g, "");
+}
+
+export function fromBinanceContract(binanceContract: string): UnifiedContract {
+  const upper = String(binanceContract || "").trim().toUpperCase();
+  if (upper.endsWith("_USDT")) return upper;
+  if (upper.endsWith("USDT")) return `${upper.slice(0, -4)}_USDT`;
+  return `${upper}_USDT`;
+}
+
+export function isOkxUsdtSwapInstId(instId: unknown): instId is string {
+  return typeof instId === "string" && /^[A-Z0-9]+-USDT-SWAP$/i.test(instId.trim());
+}
+
+export function isBinanceUsdtSymbol(symbol: unknown): symbol is string {
+  return typeof symbol === "string" && /^[A-Z0-9]+USDT$/i.test(symbol.trim());
+}
+
+export function isGateUsdtContract(contract: unknown): contract is string {
+  return typeof contract === "string" && /^[A-Z0-9]+_USDT$/i.test(contract.trim());
+}
+
 /**
  * 根据当前交易所将统一格式转换为对应格式
  */
-export function toExchangeContract(unifiedContract: UnifiedContract, exchange: "gate" | "okx"): string {
+export function toExchangeContract(unifiedContract: UnifiedContract, exchange: "gate" | "okx" | "binance"): string {
   if (exchange === "okx") {
     return toOkxContract(unifiedContract);
+  }
+  if (exchange === "binance") {
+    return toBinanceContract(unifiedContract);
   }
   return toGateContract(unifiedContract);
 }
@@ -74,9 +103,12 @@ export function toExchangeContract(unifiedContract: UnifiedContract, exchange: "
 /**
  * 根据当前交易所将交易所格式转换为统一格式
  */
-export function fromExchangeContract(exchangeContract: string, exchange: "gate" | "okx"): UnifiedContract {
+export function fromExchangeContract(exchangeContract: string, exchange: "gate" | "okx" | "binance"): UnifiedContract {
   if (exchange === "okx") {
     return fromOkxContract(exchangeContract);
+  }
+  if (exchange === "binance") {
+    return fromBinanceContract(exchangeContract);
   }
   return fromGateContract(exchangeContract);
 }

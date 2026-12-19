@@ -223,10 +223,11 @@ export class OkxWebSocketStream {
     const { event, arg, code, msg } = message;
 
     if (event === "subscribe") {
-      if (code === "0") {
+      // OKX 订阅成功响应通常不携带 code（或 code === "0"）
+      if (code === undefined || code === null || code === "" || code === "0") {
         logger.debug(`订阅成功: ${arg?.channel} - ${arg?.instId}`);
       } else {
-        logger.error(`订阅失败: ${msg}`, arg);
+        logger.error(`订阅失败: ${msg} (code: ${code})`, arg);
       }
     } else if (event === "error") {
       logger.error(`WebSocket 错误: ${msg}`, message);

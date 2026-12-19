@@ -35,6 +35,8 @@ export const SYSTEM_DEFAULT_RUNTIME_CONFIG: Array<[string, string]> = [
 	["BINANCE_USE_WEBSOCKET", "true"],
 	["BINANCE_WS_URL", ""],
 	["OKX_WS_URL", ""],
+	["GATE_USE_WEBSOCKET", "true"],
+	["GATE_WS_URL", ""],
 	["BACKGROUND_JOB_MAX_CONCURRENCY", "1"],
 	["BACKGROUND_JOB_QUEUE_MAX", "20"],
 	["BACKGROUND_JOB_RUNNER_MODE", "in_process"],

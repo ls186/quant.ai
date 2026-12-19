@@ -21,7 +21,8 @@ import { getPositionMaxHoldingHours, normalizePositionRiskProfile } from "../uti
 import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
 import { nativeTakeProfitPrefix } from "../services/nativeTakeProfit";
 import { streamSSE } from "hono/streaming";
-import { exchangeSyncBus, getBinanceUserDataStreamStatus } from "../services/binanceUserDataStream";
+import { exchangeSyncBus } from "../services/binanceUserDataStream";
+import { getExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
 import { buildIdentity, processStartedAt } from "../utils/buildIdentity";
 import { positionExitProgress, pendingExitProgress, parseClosePercentage, closeResponse } from "./positionCloseStatus";
@@ -819,12 +820,18 @@ function triggerTrackedTickersBackgroundRefresh(symbols: string[]): void {
 					const ts = Date.now();
 					let matched = 0;
 					for (const item of all) {
-						const rawSym = String(item?.symbol || "").toUpperCase();
-						if (!rawSym.endsWith("USDT")) continue;
-						const base = rawSym.slice(0, -4);
-						if (!wanted.has(base)) continue;
-						const price = Number(item?.lastPrice ?? item?.close ?? item?.prevClosePrice);
-						const chg = Number(item?.priceChangePercent);
+						const rawSym = String(item?.symbol || item?.contract || item?.instId || "").toUpperCase();
+						let base = "";
+						if (rawSym.endsWith("-USDT-SWAP")) base = rawSym.slice(0, -10);
+						else if (rawSym.endsWith("_USDT")) base = rawSym.slice(0, -5);
+						else if (rawSym.endsWith("USDT")) base = rawSym.slice(0, -4);
+						if (!base || !wanted.has(base)) continue;
+						const price = Number(item?.lastPrice ?? item?.last ?? item?.close ?? item?.prevClosePrice);
+						const open24h = Number(item?.open24h);
+						const rawChg = item?.priceChangePercent ?? item?.change_percentage;
+						const chg = rawChg !== undefined && rawChg !== ""
+							? Number(rawChg)
+							: (Number.isFinite(open24h) && open24h > 0 && Number.isFinite(price) ? ((price - open24h) / open24h) * 100 : NaN);
 						if (Number.isFinite(price) && price > 0) {
 							sharedMarketDataCache.seedTicker(`${base}_USDT`, price, Number.isFinite(chg) ? chg : undefined, ts);
 							matched++;
@@ -6688,7 +6695,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const expiry = setTimeout(finish, 5 * 60_000);
 			try {
 				await stream.writeSSE({
-					data: JSON.stringify({ type: "connected", stream: getBinanceUserDataStreamStatus(), timestamp: new Date().toISOString() }),
+					data: JSON.stringify({ type: "connected", stream: getExchangeUserDataStreamStatus(), timestamp: new Date().toISOString() }),
 					retry: 5000,
 				});
 				await done;
@@ -6701,7 +6708,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	});
 
 	app.get("/api/exchange-sync/status", (c) => {
-		return c.json({ success: true, stream: getBinanceUserDataStreamStatus() });
+		return c.json({ success: true, stream: getExchangeUserDataStreamStatus() });
 	});
 
 	app.get("/api/market/candles", async (c) => {

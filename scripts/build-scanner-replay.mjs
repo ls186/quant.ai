@@ -39,9 +39,14 @@ const result = await build({
 		},
 	],
 });
-const helpers = ["scannerMarketSource", "marketPriceSource", "okxEndpointConfig", "binanceEndpointConfig"].map(
-	(x) => "src/services/" + x + ".ts",
-);
+const helpers = [
+	"scannerMarketSource",
+	"marketPriceSource",
+	"okxEndpointConfig",
+	"binanceEndpointConfig",
+	"gateEndpointConfig",
+	"exchangeCapabilities",
+].map((x) => "src/services/" + x + ".ts");
 helpers.push("src/quant/environment.ts");
 for (const name of Object.keys(result.metafile.inputs)) {
 	if (!helpers.includes(name) && !/^src\/(scanner|backtesting\/scannerLab|utils)\//.test(name))

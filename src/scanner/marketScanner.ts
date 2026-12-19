@@ -20,6 +20,8 @@ import { OkxRestPoller } from "./dataAcquisition/okxRestPoller";
 import { OkxWebSocketStream } from "./dataAcquisition/okxWebSocketStream";
 import { BinanceRestPoller } from "./dataAcquisition/binanceRestPoller";
 import { BinanceWebSocketStream } from "./dataAcquisition/binanceWebSocketStream";
+import { GateRestPoller } from "./dataAcquisition/gateRestPoller";
+import { GateWebSocketStream } from "./dataAcquisition/gateWebSocketStream";
 import { MarketDataAggregator } from "./dataAcquisition/marketDataAggregator";
 import {
 	CandidatePoolManager,
@@ -225,8 +227,8 @@ export class MarketScanner {
 	private scannerStageDurationMs = {quant:0,minuteMetrics:0,filters:0};
 
 	// 组件
-	private restPoller?: OkxRestPoller | BinanceRestPoller;
-	private wsStream?: OkxWebSocketStream | BinanceWebSocketStream;
+	private restPoller?: OkxRestPoller | BinanceRestPoller | GateRestPoller;
+	private wsStream?: OkxWebSocketStream | BinanceWebSocketStream | GateWebSocketStream;
 	private dataAggregator!: MarketDataAggregator;
 	private candidatePoolManager?: CandidatePoolManager; // 候选池管理器
 	private filterRegistry!: FilterRegistry;
@@ -428,6 +430,20 @@ export class MarketScanner {
 				this.wsStream = new BinanceWebSocketStream({
 					enabled: true,
 				});
+			}
+		} else if (this.config.exchange === "gate") {
+			if (this.config.restEnabled) {
+				this.restPoller = new GateRestPoller({
+					pollInterval: this.config.restInterval,
+					layeredScan: {
+						enabled: this.config.tieredScanEnabled,
+						coarseIntervalMs: this.config.coarseScanInterval,
+						fineIntervalMs: this.config.fineScanInterval,
+					},
+				});
+			}
+			if (this.config.wsEnabled) {
+				this.wsStream = new GateWebSocketStream();
 			}
 		}
 

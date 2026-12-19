@@ -47,7 +47,7 @@ export async function reconcilePositionFunding(db: Client, client: FundingClient
 async function reconcileOnePosition(db: Client, client: FundingClient, positionUid: string) {
   await initQuantStorage(db);
   const environment = quantEnvironment();
-  const binance = environment.exchange === "binance";
+  const binance = environment.exchange === "binance" || environment.exchange === "gate";
   const supported = binance ? client.getFundingRateHistory && client.getFundingPayments : environment.exchange === "okx" && client.getPositionStatements;
   if (!supported) throw new Error("当前交易所尚无可核对的仓位资金费归属来源");
   assertQuantEnvironment(environment.network, environment.id);

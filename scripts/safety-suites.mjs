@@ -33,6 +33,8 @@ export const safetySuites = {
     'midTerm4hPostTp1Study.test.ts',
     'phase3Integration.test.ts',
     'auditGovernanceRegression.test.ts',
+    'okxAdapterParity.test.ts',
+    'gateAdapterParity.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

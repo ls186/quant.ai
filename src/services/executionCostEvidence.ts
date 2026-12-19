@@ -146,7 +146,7 @@ export function installExecutionCostObserver(client: ObservedClient,
       exchangeTimestampRaw: exchange === 'gate' ? result?.update ?? null : result?.exchangeTimestamp ?? null, source: `${exchange}.orderbook`,
       timestampBasis: (exchange === 'gate' ? gateBookTimestamp(result?.update) : result?.exchangeTimestamp) ? 'exchange_and_local' : 'local_only'});
     emit({kind:'orderbook',contract:args[0],quote:books.get(args[0]), depthLimit:20,
-      quantityUnit:exchange==='okx'?'contracts':'adapter_native',
+      quantityUnit:exchange==='okx'||exchange==='gate'?'contracts':'adapter_native',
       bids:bookLevels(result?.bids),asks:bookLevels(result?.asks)});
     return result;
   };

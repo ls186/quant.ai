@@ -4,7 +4,7 @@ import * as https from "node:https";
 
 type EnvLike = Record<string, string | undefined>;
 
-type MinimalFetchResponse = Pick<Response, "ok" | "status" | "statusText" | "headers" | "json" | "text">;
+type MinimalFetchResponse = Pick<Response, "ok" | "status" | "statusText" | "headers" | "json" | "text" | "url">;
 
 function errorText(error: unknown): string {
 	const anyError = error as any;
@@ -89,6 +89,7 @@ async function fetchWithOkxDnsFallback(url: string, init: RequestInit | undefine
 					ok: Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 300),
 					status: res.statusCode || 0,
 					statusText: res.statusMessage || "",
+					url,
 					headers: responseHeaders,
 					text: async () => responseText,
 					json: async () => JSON.parse(responseText),
@@ -111,12 +112,13 @@ async function fetchWithOkxDnsFallback(url: string, init: RequestInit | undefine
 }
 
 export async function okxFetch(url: string, init?: RequestInit, env: EnvLike = process.env): Promise<Response> {
+	const safeInit: RequestInit = { ...init, redirect: "error" };
 	try {
-		return await fetch(url, init);
+		return await fetch(url, safeInit);
 	} catch (error) {
 		if (!shouldUseOkxDnsFallback(url, error, env)) {
 			throw error;
 		}
-		return fetchWithOkxDnsFallback(url, init, env);
+		return fetchWithOkxDnsFallback(url, safeInit, env);
 	}
 }

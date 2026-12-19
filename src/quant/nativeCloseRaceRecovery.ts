@@ -19,7 +19,7 @@ const near = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) 
  * Caller owns the shared symbol lock. Settlement is idempotent after a crash.
  */
 export async function recoverNativeCloseRace(db: Client, client: IExchangeClient, intent: QuantOrderIntent, error: unknown): Promise<boolean> {
-  if (!(error instanceof OrderLookupNotFoundError) || !["okx", "binance"].includes(error.exchange) ||
+  if (!(error instanceof OrderLookupNotFoundError) || !["okx", "binance", "gate"].includes(error.exchange) ||
       error.clientOrderId !== intent.client_order_id || intent.action !== "close" || intent.order_id ||
       !["submitted", "uncertain"].includes(intent.status)) return false;
   const environment = assertQuantEnvironment(intent.execution, intent.environment);

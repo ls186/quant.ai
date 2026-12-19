@@ -1,4 +1,5 @@
-import {getExchangeType} from "./exchangeClient";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
+import { getExchangeType } from "./exchangeClient";
 import {getRuntimeNumber, getRuntimeString} from "../utils/runtimeConfig";
 import {alignOrderPrice, protectedIocPrice} from "../utils/orderUtils";
 import {quantExecutionContext} from "../quant/executionContext";
@@ -44,6 +45,7 @@ export async function buildOpenOrderExecutionParams(params: {
   scannerEntryRecheck?: boolean;
 }) {
   const exchangeType = getExchangeType();
+  const caps = getExchangeCapabilities(exchangeType);
   const quant = quantExecutionContext.getStore();
   const candidate = params.quantBook ?? quant;
   const binanceValidation = usesBinanceValidationIoc(exchangeType, candidate?.signal, candidate?.config);
@@ -51,8 +53,8 @@ export async function buildOpenOrderExecutionParams(params: {
     throw new QuantEntryBlockedError("quant_entry_quote_stale", "Binance 验证单缺少可核验的执行盘口", {});
   const binanceProtectionRequired = binanceValidation || quant?.signal.strategy === "minute_scalp" || params.scannerEntryRecheck;
   const { quantBook, executionReferencePrice } = params;
-  // Stage 2.1: Opt-in Post-Only (GTX) passive Maker entry for Binance range_reversion (1m backtest verified).
-  if (exchangeType === "binance" && !binanceProtectionRequired && quantBook &&
+  // Opt-in Post-Only (GTX/post_only/poc) passive Maker entry for any exchange supporting Post-Only.
+  if (caps.supportsPostOnly && !binanceProtectionRequired && quantBook &&
       quantBook.signal.strategy === "range_reversion" && quantBook.config.execution !== "paper") {
     const makerFlag = (await getRuntimeString("QUANT_RANGE_MAKER_ENTRY_ENABLED", process.env.QUANT_RANGE_MAKER_ENTRY_ENABLED || "false")).trim().toLowerCase();
     if (makerFlag === "true") {
@@ -107,13 +109,17 @@ export async function buildOpenOrderExecutionParams(params: {
       return {price,tif:"ioc",executionType:"protected_ioc" as const,
         protectionPercent:price === protectedPrice ? protectionPercent : 0};
   }
-  if (exchangeType !== "okx") {
+  if (exchangeType !== "okx" && exchangeType !== "gate") {
     return { price: 0, tif: undefined as string | undefined, executionType: "market" as const };
   }
 
-  const defaultProtectionPercent = Number.parseFloat(process.env.OKX_OPEN_IOC_PROTECTION_PERCENT || process.env.OPEN_IOC_PROTECTION_PERCENT || "0.1") || 0.1;
+  const envSpecificDefault = exchangeType === "okx"
+    ? process.env.OKX_OPEN_IOC_PROTECTION_PERCENT
+    : process.env.GATE_OPEN_IOC_PROTECTION_PERCENT;
+  const defaultProtectionPercent = Number.parseFloat(envSpecificDefault || process.env.OPEN_IOC_PROTECTION_PERCENT || "0.1") || 0.1;
   const genericProtectionPercent = await getRuntimeNumber("OPEN_IOC_PROTECTION_PERCENT", defaultProtectionPercent);
-  const protectionPercent = await getRuntimeNumber("OKX_OPEN_IOC_PROTECTION_PERCENT", genericProtectionPercent);
+  const specificKey = exchangeType === "okx" ? "OKX_OPEN_IOC_PROTECTION_PERCENT" : "GATE_OPEN_IOC_PROTECTION_PERCENT";
+  const protectionPercent = await getRuntimeNumber(specificKey, genericProtectionPercent);
   const boundedProtectionPercent = Math.max(0.01, Math.min(2, Number.isFinite(protectionPercent) ? protectionPercent : defaultProtectionPercent));
   const referencePrice = Number(params.executionReferencePrice);
   const priceTick = Number(params.contractInfo?.priceTick ?? params.contractInfo?.tickSize ?? params.contractInfo?.price_tick);

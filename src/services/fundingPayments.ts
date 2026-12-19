@@ -67,10 +67,11 @@ export async function okxFundingPayments(range: ExecutionFillRange, request: (p:
   const records = collector(range), cursors = new Set<string>();
   let after = "";
   for (let page = 0; page < 256; page++) {
-    const rows = await request({ instType: "SWAP", type: "8", begin: String(range.startTime - 1), end: String(range.endTime + 1),
+    const rows = await request({ instType: "SWAP", ccy: "USDT", type: "8", begin: String(range.startTime - 1), end: String(range.endTime + 1),
       limit: "100", ...(after ? { after } : {}) });
     if (!Array.isArray(rows)) throw new Error("资金费列表格式无效");
     for (const r of rows) {
+      if (typeof r.instId === "string" && r.instId && !r.instId.endsWith("-USDT-SWAP")) continue;
       if (String(r.type) !== "8" || !["173", "174"].includes(String(r.subType)) || r.instType !== "SWAP" ||
           typeof r.instId !== "string" || !r.instId.endsWith("-USDT-SWAP")) throw new Error("资金费账单类型或合约不匹配");
       // Funding is pnl, not trading fee or isolated-margin transfers (balChg/posBalChg).

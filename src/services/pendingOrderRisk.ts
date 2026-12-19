@@ -63,7 +63,9 @@ export async function okxPendingOrderRisk(request: (path: string, params: Record
         if(seen.has(id))throw new Error("OKX 挂单分页未前进或出现重复编号");
         seen.add(id);
         if(!["buy","sell"].includes(r.side)||!["net","long","short"].includes(r.posSide))throw new Error("OKX 挂单方向不可核验");
-        result.push(order(id,r.instId,kind,hedgeClose(r.side,r.posSide)||(r.posSide==="net"&&yes(r.reduceOnly))));
+        result.push(order(id,r.instId,kind,
+          hedgeClose(r.side,r.posSide) ||
+          (r.posSide==="net"&&(yes(r.reduceOnly)||(kind!=="regular"&&Number(r.closeFraction)===1)))));
       }
       if(rows.length<100){complete=true;break;}
       after=exchangeIdentifier(kind==="regular"?rows.at(-1).ordId:rows.at(-1).algoId);

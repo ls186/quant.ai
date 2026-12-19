@@ -285,6 +285,9 @@ export class OkxRestPoller {
       const tradableSet = new Set(tradable);
       const snapshots: MarketSnapshot[] = json.data
       .filter((item: any) => {
+        if (this.config.instType === "SWAP" && !String(item?.instId || "").toUpperCase().endsWith("-USDT-SWAP")) {
+          return false;
+        }
         const symbol = this.normalizeSymbol(item.instId);
         const base = symbol.replace(/_USDT$/i, "").toUpperCase();
         return (tradableSet.size === 0 || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);

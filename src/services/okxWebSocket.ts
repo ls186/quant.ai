@@ -45,6 +45,7 @@ export class OkxWebSocketClient {
   private ws: WebSocket | null = null;
   private readonly wsUrl: string;
   private subscriptions: Map<string, Set<SubscriptionCallback>> = new Map();
+  private activeChannels: Set<string> = new Set();
   private isConnected: boolean = false;
   // 中文注释：连接中的标记，避免并发多次连接
   private isConnecting: boolean = false;
@@ -52,6 +53,8 @@ export class OkxWebSocketClient {
   private pendingConnectPromise: Promise<void> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
+  private pongTimer: NodeJS.Timeout | null = null;
+  private readonly pongTimeoutMs: number = 10000;
   // 中文注释：基础退避时延（毫秒），用于指数退避计算
   private readonly backoffBaseMs: number = 2000;
   // 中文注释：最大退避时延（毫秒）
@@ -74,12 +77,14 @@ export class OkxWebSocketClient {
 
   // 缓存最新的行情数据
   private tickerCache: Map<string, any> = new Map();
+  private markPriceCache: Map<string, { markPx: string; ts: string; updateTime: number }> = new Map();
   private candleCache: Map<string, CandleCache> = new Map();
 
   constructor() {
-    // OKX 公共频道 WebSocket 地址
-    this.wsUrl = "wss://ws.okx.com:8443/ws/v5/public";
-    logger.info("OKX WebSocket 客户端初始化");
+    const customUrl = String(process.env.OKX_WS_URL || "").trim();
+    const isTestnet = process.env.OKX_USE_TESTNET === "true";
+    this.wsUrl = customUrl || (isTestnet ? "wss://wspap.okx.com:8443/ws/v5/public" : "wss://ws.okx.com:8443/ws/v5/public");
+    logger.info(`OKX WebSocket 客户端初始化: ${this.wsUrl}`);
   }
 
   /**
@@ -172,15 +177,19 @@ export class OkxWebSocketClient {
           }
         });
 
-        // 连接超时处理
-        setTimeout(() => {
+        // 连接超时处理：同时终止僵尸 socket 避免句柄泄漏
+        const connectTimeout = setTimeout(() => {
           if (!this.isConnected) {
             this.isConnecting = false;
             this.pendingConnectPromise = null;
             this.consecutiveFailures += 1;
+            try { this.ws?.terminate(); } catch {}
+            this.ws = null;
             reject(new Error("WebSocket 连接超时"));
           }
         }, 10000);
+        this.ws.once("open", () => clearTimeout(connectTimeout));
+        this.ws.once("error", () => clearTimeout(connectTimeout));
       } catch (error) {
         logger.error("WebSocket 连接失败:", error);
         this.isConnecting = false;
@@ -222,6 +231,10 @@ export class OkxWebSocketClient {
     try {
       // 处理 pong 响应（pong 是纯字符串，不是 JSON）
       if (message === "pong") {
+        if (this.pongTimer) {
+          clearTimeout(this.pongTimer);
+          this.pongTimer = null;
+        }
         return;
       }
 
@@ -247,6 +260,13 @@ export class OkxWebSocketClient {
         if (channel === "tickers" && instId) {
           this.consecutiveDataTimeouts = 0;
           this.handleTickerUpdate(instId, data.data[0]);
+        } else if (channel === "mark-price" && instId && data.data[0]) {
+          this.consecutiveDataTimeouts = 0;
+          this.markPriceCache.set(instId, {
+            markPx: String(data.data[0].markPx || ""),
+            ts: String(data.data[0].ts || ""),
+            updateTime: Date.now(),
+          });
         } else if (channel && channel.startsWith("candle") && instId) {
           this.consecutiveDataTimeouts = 0;
           this.handleCandleUpdate(instId, channel, data.data);
@@ -334,12 +354,13 @@ export class OkxWebSocketClient {
     };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const key = this.getSubscriptionKey(channel, instId);
+      this.activeChannels.add(key);
       this.ws.send(JSON.stringify(subscribeMsg));
       logger.debug(`发送订阅请求: ${channel} ${instId || ""}`);
 
       // 保存回调
       if (callback) {
-        const key = this.getSubscriptionKey(channel, instId);
         if (!this.subscriptions.has(key)) {
           this.subscriptions.set(key, new Set());
         }
@@ -347,6 +368,32 @@ export class OkxWebSocketClient {
       }
     } else {
       throw new Error("WebSocket 未连接");
+    }
+  }
+
+  async subscribeBatch(items: Array<{ channel: string; instId?: string }>): Promise<void> {
+    if (!items.length) return;
+    if (!this.isConnected) {
+      await this.connect();
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("WebSocket 未连接");
+    }
+    const args: Array<{ channel: string; instId?: string }> = [];
+    for (const item of items) {
+      const key = this.getSubscriptionKey(item.channel, item.instId);
+      if (this.activeChannels.has(key)) continue;
+      this.activeChannels.add(key);
+      args.push(item.instId ? { channel: item.channel, instId: item.instId } : { channel: item.channel });
+    }
+    const BATCH_SIZE = 20;
+    for (let i = 0; i < args.length; i += BATCH_SIZE) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
+      const chunk = args.slice(i, i + BATCH_SIZE);
+      this.ws.send(JSON.stringify({ op: "subscribe", args: chunk }));
+      if (i + BATCH_SIZE < args.length) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
     }
   }
 
@@ -368,9 +415,10 @@ export class OkxWebSocketClient {
       this.ws.send(JSON.stringify(unsubscribeMsg));
       logger.info(`取消订阅: ${channel} ${instId || ""}`);
 
-      // 移除回调
+      // 移除回调与持久订阅记录
       const key = this.getSubscriptionKey(channel, instId);
       this.subscriptions.delete(key);
+      this.activeChannels.delete(key);
     }
   }
 
@@ -424,6 +472,14 @@ export class OkxWebSocketClient {
       return ticker;
     }
     
+    return null;
+  }
+
+  getCachedMarkPrice(instId: string): { markPx: string; ts: string; updateTime: number } | null {
+    const entry = this.markPriceCache.get(instId);
+    if (entry && Date.now() - entry.updateTime < 3000) {
+      return entry;
+    }
     return null;
   }
 
@@ -515,47 +571,57 @@ export class OkxWebSocketClient {
   }
 
   /**
-   * 重新订阅所有频道
+   * 重新订阅所有频道（包含缓存型订阅与带回调订阅，分批发送避免限流）
    */
   private resubscribeAll(): void {
-    this.subscriptions.forEach((callbacks, key) => {
+    const allKeys = new Set<string>([...this.activeChannels, ...this.subscriptions.keys()]);
+    if (allKeys.size === 0 || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const args: Array<{ channel: string; instId?: string }> = [];
+    for (const key of allKeys) {
       const [channel, instId] = this.parseSubscriptionKey(key);
-      const arg: any = { channel };
-      if (instId) {
-        arg.instId = instId;
-      }
-
-      const subscribeMsg = {
-        op: "subscribe",
-        args: [arg],
-      };
-
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify(subscribeMsg));
-        logger.debug(`重新订阅: ${channel} ${instId || ""}`);
-      }
-    });
+      args.push(instId ? { channel, instId } : { channel });
+    }
+    const BATCH_SIZE = 20;
+    for (let i = 0; i < args.length; i += BATCH_SIZE) {
+      const chunk = args.slice(i, i + BATCH_SIZE);
+      const delay = Math.floor(i / BATCH_SIZE) * 350;
+      setTimeout(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ op: "subscribe", args: chunk }));
+          logger.debug(`重新订阅批次 (${chunk.length} 个频道)`);
+        }
+      }, delay);
+    }
   }
 
   /**
-   * 启动 ping
+   * 启动 ping 与 pong 超时探活
    */
   private startPing(): void {
     this.stopPing();
     this.pingTimer = setInterval(() => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send("ping");
+        if (this.pongTimer) clearTimeout(this.pongTimer);
+        this.pongTimer = setTimeout(() => {
+          logger.warn("OKX 公共 WS pong 超时，主动终止连接触发重连");
+          try { this.ws?.terminate(); } catch {}
+        }, this.pongTimeoutMs);
       }
     }, this.pingInterval);
   }
 
   /**
-   * 停止 ping
+   * 停止 ping 与 pong 定时器
    */
   private stopPing(): void {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
     }
   }
 

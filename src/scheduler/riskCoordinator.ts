@@ -9,7 +9,8 @@ import {readContractQuantityRules} from '../utils/orderUtils';
 import { quantDb } from "../quant/storage";
 import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fundingMonitor";
 import { runNativeProtectionCheck } from "../services/nativeProtection";
-import { startBinanceUserDataStream, stopBinanceUserDataStream, getBinanceUserDataStreamStatus } from "../services/binanceUserDataStream";
+import { startExchangeUserDataStream, stopExchangeUserDataStream, getExchangeUserDataStreamStatus as getUnifiedExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
+import { TradingInstrumentUnavailableError } from "../services/orderSubmissionError";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
@@ -573,8 +574,14 @@ function initializeRiskCoordinator(manual = false) {
               const r = observedFundingRate(fundingRate?.r ?? fundingRate?.funding_rate ?? fundingRate?.rate);
               if (Number.isFinite(r)) setFundingRateCache(sym, r);
             } catch (e: any) {
-              // OKX 51001 错误表示合约不存在；黑名单模式下自动排除，避免下一轮继续请求。
-              if (filterMode === "blacklist" && e?.message?.includes("51001")) {
+              // OKX 51001 / Gate CONTRACT_NOT_FOUND 表示合约不存在；黑名单模式下自动排除，避免下一轮继续请求。
+              const msg = String(e?.message || "");
+              if (filterMode === "blacklist" && (
+                e instanceof TradingInstrumentUnavailableError ||
+                msg.includes("51001") ||
+                msg.includes("CONTRACT_NOT_FOUND") ||
+                msg.includes("CONTRACT_NO_COUNTER")
+              )) {
                 try {
                   await addToBlacklist(sym);
                   logger.info(`交易所不支持 ${sym}_USDT，已自动加入黑名单`);
@@ -600,7 +607,7 @@ function initializeRiskCoordinator(manual = false) {
   });
   scheduler.start({ runImmediately: true });
   if (!manualScheduling) {
-    startBinanceUserDataStream({
+    startExchangeUserDataStream({
       onPositionsRefreshed: (freshPositions) => {
         if (Array.isArray(freshPositions)) {
           latestPositions = freshPositions;
@@ -615,7 +622,7 @@ export function stopRiskCoordinator() {
   running = false;
   manualTasks.clear();
   manualScheduling = false;
-  stopBinanceUserDataStream();
+  stopExchangeUserDataStream();
   stopQuantFundingMonitor();
   if (scheduler) { scheduler.stop(); scheduler = null; }
   accountSafetyScheduler?.stop();
@@ -672,7 +679,7 @@ export function getFundingRateMonitorStatus() {
 }
 
 export function getExchangeUserDataStreamStatus() {
-  return getBinanceUserDataStreamStatus();
+  return getUnifiedExchangeUserDataStreamStatus();
 }
 
 registerAdvancedReload("risk-observation-interval", updates => () => {

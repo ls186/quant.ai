@@ -15,7 +15,7 @@ export function confirmedOkxPriceRejection(httpStatus:number,method:string,path:
     !body||typeof body.clOrdId!=='string'||!/^[a-zA-Z0-9]{1,32}$/.test(body.clOrdId)||row.clOrdId!==body.clOrdId||
     typeof body.instId!=='string'||!body.instId.endsWith('-USDT-SWAP')||body.reduceOnly!==undefined||
     !((body.side==='buy'&&body.posSide==='long')||(body.side==='sell'&&body.posSide==='short'))||
-    !['limit','ioc','fok'].includes(String(body.ordType))||!Number.isFinite(Number(body.sz))||Number(body.sz)<=0||
+    !['limit','ioc','fok','post_only'].includes(String(body.ordType))||!Number.isFinite(Number(body.sz))||Number(body.sz)<=0||
     !Number.isFinite(Number(body.px))||Number(body.px)<=0)return undefined;
   return new ConfirmedOrderRejectedError({version:1,exchange:'okx',request:structuredClone(body),response:structuredClone(data),observedAt:Date.now()});
 }

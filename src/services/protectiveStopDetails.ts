@@ -52,9 +52,19 @@ export function okxProtectiveStop(rows: any, contract: string, id: string): Prot
   const r = rows[0]; identity(r.algoId, r.instId, contract.replace("_", "-") + "-SWAP", id);
   const isActive = r.state === "pause" || active(r.state, "live", ["canceled", "effective", "order_failed", "partially_effective"]);
   const side = r.posSide === "long" && r.side === "sell" ? "long" : r.posSide === "short" && r.side === "buy" ? "short" : "unknown";
-  return { id, contract, active: isActive, side, triggerPrice: number(r.slTriggerPx), markPrice: r.slTriggerPxType === "mark",
+  const createdAt = number(r.cTime);
+  const actualQty = number(r.actualSz), triggeredAt = number(r.triggerTime ?? r.uTime);
+  const actualOrderIdRaw = Array.isArray(r.ordIdList) && r.ordIdList.length > 0 ? r.ordIdList[0] : r.ordId;
+  const execution = r.state === "effective" &&
+    actualOrderIdRaw && String(actualOrderIdRaw) !== "0" && typeof r.algoClOrdId === "string" && r.algoClOrdId &&
+    actualQty !== null && actualQty > 0 && triggeredAt !== null && Number.isSafeInteger(triggeredAt) && triggeredAt > 0
+    ? { orderId: exchangeIdentifier(actualOrderIdRaw), clientOrderId: r.algoClOrdId, quantity: actualQty, triggeredAt } : undefined;
+  return { id, contract, active: isActive, side, triggerPrice: number(r.slTriggerPx),
+    ...(createdAt !== null && Number.isSafeInteger(createdAt) && createdAt > 0 ? { createdAt } : {}),
+    markPrice: r.slTriggerPxType === "mark",
     stopMarket: r.state === "live" && r.ordType === "conditional" && number(r.slOrdPx) === -1,
-    closeAll: number(r.closeFraction) === 1, reduceOnly: side !== "unknown", expiresAt: null };
+    closeAll: number(r.closeFraction) === 1, reduceOnly: side !== "unknown", expiresAt: null,
+    ...(execution ? { execution } : {}) };
 }
 
 export function gateProtectiveStop(r: any, contract: string, id: string): ProtectiveStopDetails | null {
@@ -66,7 +76,9 @@ export function gateProtectiveStop(r: any, contract: string, id: string): Protec
   const all = number(initial.amount ?? initial.size) === 0 &&
     (auto ? auto === (side === "long" ? "close_long" : side === "short" ? "close_short" : "") : yes(initial.close ?? initial.isClose ?? initial.is_close));
   const created = number(r.createTime ?? r.create_time), expiration = number(trigger.expiration);
-  return { id, contract, active: isActive, side, triggerPrice: number(trigger.price), markPrice: number(trigger.priceType ?? trigger.price_type) === 1,
+  return { id, contract, active: isActive, side, triggerPrice: number(trigger.price),
+    ...(created !== null && created > 0 ? { createdAt: Math.round(created * 1000) } : {}),
+    markPrice: number(trigger.priceType ?? trigger.price_type) === 1,
     stopMarket: r.status === "open" && number(trigger.strategyType ?? trigger.strategy_type) === 0 && number(trigger.rule) === (side === "long" ? 2 : side === "short" ? 1 : -1) &&
       number(initial.price) === 0 && initial.tif === "ioc",
     closeAll: all, reduceOnly: all || yes(initial.reduceOnly ?? initial.reduce_only ?? initial.isReduceOnly ?? initial.is_reduce_only),

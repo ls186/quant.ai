@@ -1,4 +1,5 @@
 import type { StrategyParams, TradingStrategy } from "../strategies/types";
+import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 
 export type PositionRiskProfile = "long_term" | "medium_term" | "short_term" | "scalp";
 export type PositionTimeHorizon = PositionRiskProfile;
@@ -355,14 +356,14 @@ export function normalizeExchangeName(value?: unknown): string {
 export function isLogicalPositionProfileEnabled(exchange?: string): boolean {
   const configured = String(process.env.MULTI_POSITION_PROFILES_ENABLED || "").trim().toLowerCase();
   if (configured) return !["0", "false", "off", "no"].includes(configured);
-  return normalizeExchangeName(exchange) === "binance" || normalizeExchangeName(exchange) === "okx";
+  return getExchangeCapabilities(normalizeExchangeName(exchange)).supportsHedgeCrossMode;
 }
 
 export function assertExchangeSupportsLogicalProfiles(exchange?: string): void {
   const normalized = normalizeExchangeName(exchange);
   if (!isLogicalPositionProfileEnabled(normalized)) return;
-  if (normalized !== "binance" && normalized !== "okx") {
-    throw new Error(`多周期逻辑仓位第一阶段仅支持 Binance/OKX，当前交易所 ${normalized} 仍保持单向净仓模式`);
+  if (!getExchangeCapabilities(normalized).supportsHedgeCrossMode) {
+    throw new Error(`当前交易所 ${normalized} 不支持双向全仓多周期逻辑仓位模式`);
   }
 }
 

@@ -37,7 +37,7 @@ const logger = createLogger({
 async function syncFromExchange() {
   try {
     const exchangeType = getExchangeType();
-    const exchangeName = exchangeType === "okx" ? "OKX" : "Gate.io";
+    const exchangeName = exchangeType === "binance" ? "Binance" : exchangeType === "okx" ? "OKX" : "Gate.io";
     
     logger.info(`🔄 从 ${exchangeName} 同步账户信息...`);
     

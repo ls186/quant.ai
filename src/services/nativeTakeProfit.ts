@@ -1,9 +1,9 @@
-import { randomBytes } from "node:crypto";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
 import { quantEnvironment } from "../quant/environment";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { createLogger } from "../utils/loggerUtils";
+import { buildCrossExchangeClientOrderId } from "./exchangeCapabilities";
 import { isExternalObserveOnlyPosition } from "./externalPositionPolicy";
 
 export const nativeTakeProfitPrefix = "safety:native_tp:";
@@ -18,13 +18,32 @@ export interface NativeTakeProfitSyncResult {
 }
 
 function newNativeTpClientId(contract: string): string {
-  const sym = contract.replace(/[^A-Z0-9]/gi, "").slice(0, 10);
-  return `tp_${sym}_${randomBytes(5).toString("hex")}`;
+  return buildCrossExchangeClientOrderId("tp", contract, 5);
 }
 
 function isBenignCancelTpError(error: unknown): boolean {
   const msg = String((error as any)?.message || error || "").toLowerCase();
-  return msg.includes("-2011") || msg.includes("unknown order") || msg.includes("does not exist") || msg.includes("not found");
+  return (
+    msg.includes("-2011") ||
+    msg.includes("51400") ||
+    msg.includes("51603") ||
+    msg.includes("order_not_found") ||
+    msg.includes("auto_order_not_found") ||
+    msg.includes("unknown order") ||
+    msg.includes("does not exist") ||
+    msg.includes("not found")
+  );
+}
+
+function isDuplicateNativeTpError(error: unknown): boolean {
+  const msg = String((error as any)?.message || error || "").toLowerCase();
+  return (
+    msg.includes("-4130") ||
+    msg.includes("51279") ||
+    msg.includes("51280") ||
+    msg.includes("already exists") ||
+    msg.includes("duplicate")
+  );
 }
 
 /**
@@ -141,8 +160,8 @@ export async function syncNativeTakeProfitForContract(
       newId = await client.placeNativeTakeProfit(contract, side, alignedTp, newNativeTpClientId(contract));
     } catch (err) {
       const errMsg = String((err as any)?.message || err);
-      // 币安 -4130：同向已存在 closePosition TAKE_PROFIT_MARKET 时，查出撤掉再重试一次
-      if (errMsg.includes("-4130")) {
+      // 同向已存在全平止盈条件单（如 Binance -4130 / OKX / Gate 冲突）时，查出撤掉再重试一次
+      if (isDuplicateNativeTpError(err)) {
         const stale = await client.findNativeTakeProfit(contract, side).catch(() => null);
         if (stale?.id) {
           await client.cancelNativeTakeProfit(contract, stale.id);

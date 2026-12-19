@@ -1,86 +1,193 @@
-import { observedFundingRate } from "./fundingRateHistory";
-import { installExecutionCostObserver } from "./executionCostEvidence";
-import { parseMarkPrice } from "./markPriceObservation";
-import { OrderNotSubmittedError, checkOrderBeforeSend } from "./orderSubmissionError";
-import { contractNumber, floorOrderQuantity, alignContractPrice, formatOrderDecimal } from "../utils/orderUtils";
-import { loadSettledFundingRates } from "./fundingRateHistory";
 /**
  * quant.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 sixi
- * 
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
- * 
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU Affero General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
- * GATE.IO API 客户端封装
+ * Gate.io USDT 永续合约原生 fetch 客户端（HMAC-SHA512 签名 + int64 保真解析）
+ * 彻底移除 gate-api SDK 的 ObjectSerializer 字段裁剪与 BigInt 序列化风险，
+ * 对齐 Binance 黄金基准的全部交易安全、保护单闭环与精确对账契约。
  */
-// @ts-ignore - gate-api 的类型定义可能不完整
-import * as GateApi from "gate-api";
+import { AsyncLocalStorage } from "node:async_hooks";
+import * as crypto from "node:crypto";
 import { createLogger } from "../utils/loggerUtils";
 import { RISK_PARAMS } from "../config/riskParams";
-import { scheduleExchangeRequest } from "./exchangeRateLimiter";
+import { contractNumber, floorOrderQuantity, alignContractPrice, formatOrderDecimal } from "../utils/orderUtils";
+import { exchangeIdentifier } from "../utils/exchangeIdentifier";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
+import { exchangeRateLimiter, noteExchangeRateLimit, scheduleExchangeRequest, type ExchangeEndpointGroup } from "./exchangeRateLimiter";
+import { gatePrivateRestBaseUrl, gatePublicRestBaseUrl } from "./gateEndpointConfig";
+import { parseGateSignedJson, encodeGateClientOrderId, decodeGateClientOrderId } from "./gateSignedJson";
+import { observedFundingRate, loadSettledFundingRates } from "./fundingRateHistory";
+import { installExecutionCostObserver } from "./executionCostEvidence";
+import { recordExecutionClock } from "./executionClockEvidence";
+import { parseMarkPrice } from "./markPriceObservation";
+import { OrderNotSubmittedError, TradingInstrumentUnavailableError, checkOrderBeforeSend } from "./orderSubmissionError";
+import { OrderLookupNotFoundError } from "./orderLookupNotFound";
+import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
+import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import { gateExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { gateFundingPayments } from "./fundingPayments";
 import { gatePendingOrderRisk } from "./pendingOrderRisk";
-import { gateProtectiveStop } from "./protectiveStopDetails";
-import { exchangeIdentifier } from "../utils/exchangeIdentifier";
+import { gateProtectiveStop, type ProtectiveStopDetails } from "./protectiveStopDetails";
 
 const logger = createLogger({
   name: "gate-client",
   level: "info",
 });
 
-type GateApiResult<T = any> = { body: T; response?: { data: any } };
+const GATE_API_PREFIX = "/api/v4";
+const GATE_PREPARATION_MAX_AGE_MS = 2000;
+const GATE_CONTRACT_INFO_TTL_MS = 60_000;
+const GATE_CONTRACT_INFO_STALE_TTL_MS = 600_000;
+const GATE_PRICE_ORDER_EXPIRATION_SEC = 2592000; // 30 days (Gate V4 max)
+
+function classifyGateEndpoint(path: string, method: string): ExchangeEndpointGroup {
+  const m = method.toUpperCase();
+  if (path.includes("/tickers")) return "ticker";
+  if (path.includes("/contracts") || path.includes("/risk_limit_tiers")) return "exchangeInfo";
+  if (path.includes("/candlesticks")) return "candles";
+  if (path.includes("/order_book")) return "orderbook";
+  if (path.includes("/funding_rate")) return "funding";
+  if (path.includes("/contract_stats")) return "openInterest";
+  if (path.includes("/accounts") || path.includes("/positions") || path.includes("/account_book") || path.includes("/position_close") || path.includes("/fee")) return "account";
+  if (m === "GET" && (path.includes("/orders") || path.includes("/price_orders") || path.includes("/my_trades"))) return "pendingOrders";
+  if (path.includes("/orders") || path.includes("/price_orders") || path.includes("/dual_mode") || path.includes("/leverage")) return "trading";
+  return "other";
+}
+
+function isGatePublicPath(path: string, method: string): boolean {
+  if (method.toUpperCase() !== "GET") return false;
+  return (
+    path.includes("/contracts") ||
+    path.includes("/tickers") ||
+    path.includes("/candlesticks") ||
+    path.includes("/order_book") ||
+    path.includes("/funding_rate") ||
+    path.includes("/contract_stats") ||
+    path.includes("/risk_limit_tiers") ||
+    path.includes("/spot/time")
+  );
+}
+
+function normalizeGateInterval(interval: string): string {
+  const raw = String(interval || "5m").trim().toLowerCase();
+  const allowed = new Set(["10s", "1m", "5m", "15m", "30m", "1h", "4h", "8h", "1d", "7d", "30d"]);
+  if (allowed.has(raw)) return raw;
+  if (raw === "1w") return "7d";
+  return raw;
+}
+
+function normalizeGateStatsInterval(period: string): string {
+  const raw = String(period || "5m").trim().toLowerCase();
+  const map: Record<string, string> = {
+    "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d",
+  };
+  return map[raw] || "5m";
+}
+
+function isGateNetworkError(error: any): boolean {
+  const causeCode = String(error?.cause?.code || "");
+  return (
+    error?.name === "TypeError" ||
+    error?.name === "AbortError" ||
+    error?.name === "TimeoutError" ||
+    (typeof error?.message === "string" && (error.message.includes("fetch failed") || error.message.includes("socket disconnected"))) ||
+    ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"].includes(causeCode)
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeGateContractMetadata(raw: any, contractName?: string) {
+  const name = String(raw?.name || contractName || "");
+  const enableDecimal = raw?.enable_decimal === true || raw?.enableDecimal === true;
+  const rawMin = raw?.order_size_min ?? raw?.orderSizeMin;
+  const orderSizeMin = contractNumber(rawMin);
+  const orderSizeMax = contractNumber(raw?.order_size_max ?? raw?.orderSizeMax);
+  const quantoMultiplier = contractNumber(raw?.quanto_multiplier ?? raw?.quantoMultiplier);
+  const priceTick = parseFloat(String(raw?.order_price_round ?? raw?.orderPriceRound ?? raw?.priceTick ?? "0")) || 0;
+  const lotSize = enableDecimal ? orderSizeMin : 1;
+  return {
+    ...raw,
+    name,
+    status: raw?.in_delisting ? "delisting" : "live",
+    enableDecimal,
+    enable_decimal: enableDecimal,
+    orderSizeMin,
+    orderSizeMax,
+    marketOrderSizeMin: orderSizeMin,
+    marketOrderSizeMax: orderSizeMax,
+    marketLotSize: lotSize,
+    minNotional: 0,
+    lotSize,
+    quantoMultiplier,
+    priceTick,
+    priceTickZeroAllowed: false,
+    maxLeverage: Number(raw?.leverage_max ?? raw?.leverageMax ?? 100),
+  };
+}
 
 export class GateClient {
-  async placeProtectiveStop(contract: string, side: "long" | "short", triggerPrice: number): Promise<string> {
-    const account = await this.getFuturesAccount();
-    const dual = account.inDualMode ?? account.in_dual_mode;
-    if (typeof dual !== "boolean") throw new Error("无法确认 Gate 持仓模式，拒绝构建保护单");
-    const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", () => this.futuresApi.createPriceTriggeredOrder(this.settle, {
-      initial: { contract, size: 0, price: "0", tif: "ioc", reduceOnly: true,
-        ...(dual ? { autoSize: side === "long" ? "close_long" : "close_short" } : { close: true }) },
-      trigger: { strategyType: 0, priceType: 1, price: formatOrderDecimal(triggerPrice), rule: side === "long" ? 2 : 1, expiration: 2592000 },
-      orderType: side === "long" ? "close-long-position" : "close-short-position",
-    }), "gate");
-    const raw = result.response?.data ?? result.body;
-    return exchangeIdentifier(raw.idString ?? raw.id_string ?? raw.id);
-  }
-
-  async isProtectiveStopOpen(contract: string, orderId: string): Promise<boolean> {
-    return (await this.getProtectiveStop(contract, orderId))?.active === true;
-  }
-
-  async getProtectiveStop(contract: string, orderId: string) {
-    const result = await scheduleExchangeRequest<GateApiResult<any>>("pendingOrders", () => this.futuresApi.getPriceTriggeredOrder(this.settle, orderId), "gate");
-    // The installed SDK DTO drops newer fields such as amount and id_string.
-    return gateProtectiveStop(result.response?.data ?? result.body, contract, orderId);
-  }
-
-  async cancelProtectiveStop(contract: string, orderId: string): Promise<void> {
-    await scheduleExchangeRequest("trading", () => this.futuresApi.cancelPriceTriggeredOrder(this.settle, orderId), "gate");
-  }
-  private readonly client: any;
-  private readonly futuresApi: any;
-  private readonly spotApi: any;
+  readonly capabilities = getExchangeCapabilities("gate");
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
   private readonly isTestnet: boolean;
-  private readonly settle = "usdt"; // 使用 USDT 结算
+  private readonly settle = "usdt";
+  /**
+   * Optional test-override hook bag so existing offline safety tests that stub
+   * `client.futuresApi.listPositions / createFuturesOrder / createPriceTriggeredOrder`
+   * remain 100% compatible while production traffic uses native fetch exclusively.
+   */
+  public futuresApi: Record<string, (...args: any[]) => Promise<any>> = {};
+
+  private modeSetupTail: Promise<unknown> = Promise.resolve();
+  private preparationGeneration = 0;
+  private readonly preparedSubmission = new AsyncLocalStorage<{
+    key: string;
+    contract: string;
+    metadata: any;
+    configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
+    requestedAt: number;
+    generation: number;
+    consumed: boolean;
+  }>();
+
+  private timeOffsetMs: number | null = null;
+  private timeOffsetUpdatedAt = 0;
   private feeCache: Map<string, { maker: number; taker: number; ts: number }> = new Map();
+  private contractInfoCache: Map<string, { data: any; ts: number }> = new Map();
   private positionsCache?: { data: any[]; ts: number };
   private positionsInFlight: Promise<any[]> | null = null;
   private positionsRevision = 0;
   private readonly positionsCacheTtlMs = 1500;
+
+  constructor(
+    apiKey: string,
+    apiSecret: string,
+    useTestnet = process.env.GATE_USE_TESTNET === "true",
+  ) {
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.isTestnet = useTestnet;
+    installExecutionCostObserver(this, { exchange: "gate", testnet: useTestnet, apiKey });
+    logger.info(useTestnet ? "使用 GATE 测试网 (原生 fetch)" : "使用 GATE 正式网 (原生 fetch)");
+  }
 
   private invalidatePositionsCache(): void {
     this.positionsRevision++;
@@ -88,198 +195,925 @@ export class GateClient {
     this.positionsInFlight = null;
   }
 
-  constructor(
-    apiKey: string,
-    apiSecret: string,
-    useTestnet = process.env.GATE_USE_TESTNET === "true",
-  ) {
-    // @ts-ignore
-    this.client = new GateApi.ApiClient();
-    // Gate's legacy response format can truncate fractional positions and fills.
-    this.client.defaultHeaders = { ...this.client.defaultHeaders, "X-Gate-Size-Decimal": "1" };
-    
-    // 根据环境变量决定使用测试网还是正式网
-    const isTestnet = useTestnet;
-    this.isTestnet=useTestnet;
-    installExecutionCostObserver(this, {exchange: "gate", testnet: useTestnet, apiKey});
-    if (isTestnet) {
-      this.client.basePath = "https://api-testnet.gateapi.io/api/v4";
-      logger.info("使用 GATE 测试网");
-    } else {
-      // 正式网地址（默认）
-      this.client.basePath = "https://api.gateio.ws/api/v4";
-      logger.info("使用 GATE 正式网");
+  private sign(method: string, fullPath: string, queryString: string, bodyStr: string, timestampSec: string): string {
+    const hashedPayload = crypto.createHash("sha512").update(bodyStr).digest("hex");
+    const signStr = `${method.toUpperCase()}\n${fullPath}\n${queryString}\n${hashedPayload}\n${timestampSec}`;
+    return crypto.createHmac("sha512", this.apiSecret).update(signStr).digest("hex");
+  }
+
+  private async ensureTimeOffset(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && this.timeOffsetMs !== null && now - this.timeOffsetUpdatedAt < 60_000) return;
+    try {
+      const requestedAt = Date.now();
+      const base = gatePrivateRestBaseUrl(this.isTestnet);
+      const response = await fetch(`${base}${GATE_API_PREFIX}/spot/time`, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) return;
+      const data = await response.json() as { server_time?: number };
+      const receivedAt = Date.now();
+      const serverTime = Number(data?.server_time);
+      if (Number.isFinite(serverTime) && serverTime > 0) {
+        this.timeOffsetMs = serverTime - receivedAt;
+        this.timeOffsetUpdatedAt = receivedAt;
+        recordExecutionClock(this, {
+          exchange: "gate",
+          host: base,
+          testnet: this.isTestnet,
+          requestedAt,
+          receivedAt,
+          serverTime,
+        });
+      }
+    } catch {
+      if (this.timeOffsetMs === null) this.timeOffsetMs = 0;
     }
-    
-    this.client.setApiKeySecret(apiKey, apiSecret);
-
-    // @ts-ignore
-    this.futuresApi = new GateApi.FuturesApi(this.client);
-    // @ts-ignore
-    this.spotApi = new GateApi.SpotApi(this.client);
-
-    logger.info("GATE API 客户端初始化完成");
   }
 
-  /**
-   * 获取合约ticker价格（带重试机制）
-   */
-  async getFuturesMarkPrice(contract: string) {
-    const began=Date.now();
-    const result=await scheduleExchangeRequest<GateApiResult<any[]>>("ticker",()=>this.futuresApi.listFuturesTickers(this.settle,{contract}),"gate");
-    const rows=result.response?.data??result.body;
-    if(!Array.isArray(rows)||rows.length!==1)throw new Error("Gate 标记价响应数量无效");
-    return parseMarkPrice("gate",this.isTestnet?"testnet":"live",contract,rows[0],began);
-  }
-
-  async getFuturesTicker(contract: string, retries: number = 2) {
-    let lastError: any;
-    
-    for (let i = 0; i <= retries; i++) {
-      try {
-        const result = await scheduleExchangeRequest<GateApiResult<any[]>>("ticker", () => this.futuresApi.listFuturesTickers(this.settle, {
-          contract,
-        }), "gate");
-        return result.body[0];
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取 ${contract} 价格失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1))); // 递增延迟
+  public async request(
+    method: string,
+    path: string,
+    query?: Record<string, string | number | boolean | undefined>,
+    body?: Record<string, unknown>,
+    options?: {
+      beforeSend?: () => void | Promise<void>;
+      contract?: string;
+      lookupId?: string;
+      protectiveStopContext?: boolean;
+      allowNotFoundNull?: boolean;
+    },
+  ): Promise<any> {
+    const methodUpper = method.toUpperCase();
+    const isPublic = isGatePublicPath(path, methodUpper);
+    const fullPath = `${GATE_API_PREFIX}${path.startsWith("/") ? path : `/${path}`}`;
+    const searchParams = new URLSearchParams();
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (v !== undefined && v !== null && v !== "") {
+          searchParams.append(k, String(v));
         }
       }
     }
-    
-    logger.error(`获取 ${contract} 价格失败（${retries}次重试）:`, lastError);
+    const queryString = searchParams.toString();
+    const bodyStr = body !== undefined ? JSON.stringify(body) : "";
+    const baseUrl = isPublic ? gatePublicRestBaseUrl(this.isTestnet) : gatePrivateRestBaseUrl(this.isTestnet);
+    const url = `${baseUrl}${fullPath}${queryString ? `?${queryString}` : ""}`;
+    const group = classifyGateEndpoint(path, methodUpper);
+    // Write operations MUST NEVER auto-retry; reads retry bounded transient errors.
+    const maxRetries = methodUpper === "GET" ? 2 : 0;
+
+    let lastError: any;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      try {
+        if (!isPublic) {
+          await this.ensureTimeOffset();
+        }
+        await exchangeRateLimiter.acquire("gate", group);
+        await checkOrderBeforeSend(options?.beforeSend);
+
+        const headers: Record<string, string> = {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Gate-Size-Decimal": "1",
+        };
+        if (!isPublic) {
+          const tsSec = String(Math.floor((Date.now() + (this.timeOffsetMs ?? 0)) / 1000));
+          headers.KEY = this.apiKey;
+          headers.Timestamp = tsSec;
+          headers.SIGN = this.sign(methodUpper, fullPath, queryString, bodyStr, tsSec);
+        }
+
+        const response = await fetch(url, {
+          method: methodUpper,
+          headers,
+          body: methodUpper !== "GET" && methodUpper !== "HEAD" && bodyStr ? bodyStr : undefined,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const rawText = await response.text();
+        clearTimeout(timeout);
+
+        let parsed: any = null;
+        if (rawText.trim().length > 0) {
+          try {
+            parsed = parseGateSignedJson(rawText);
+          } catch (parseErr) {
+            if (methodUpper === "GET" && response.status >= 500 && attempt < maxRetries) {
+              await sleep(400 * (attempt + 1));
+              continue;
+            }
+            if (methodUpper === "GET" && response.status >= 500) {
+              throw new ExchangeReadUnavailableError(`Gate GET ${path}: HTTP ${response.status} non-JSON response`);
+            }
+            throw parseErr;
+          }
+        }
+
+        if (response.ok) {
+          return parsed;
+        }
+
+        const label = String(parsed?.label || "").toUpperCase();
+        const detail = String(parsed?.detail || parsed?.message || response.statusText || "Unknown Gate error");
+
+        if (response.status === 429 || label === "TOO_MANY_REQUESTS") {
+          noteExchangeRateLimit(group, `HTTP ${response.status} ${label}`, "gate");
+          if (methodUpper === "GET" && attempt < maxRetries) {
+            await sleep(600 * Math.pow(2, attempt));
+            continue;
+          }
+          if (methodUpper === "GET") {
+            throw new ExchangeReadUnavailableError(`Gate GET ${path}: rate limited (${label || response.status})`);
+          }
+        }
+
+        if (response.status >= 500) {
+          if (methodUpper === "GET" && attempt < maxRetries) {
+            await sleep(500 * Math.pow(2, attempt));
+            continue;
+          }
+          if (methodUpper === "GET") {
+            throw new ExchangeReadUnavailableError(`Gate GET ${path}: HTTP ${response.status} ${detail}`);
+          }
+        }
+
+        if (label === "ORDER_NOT_FOUND" || label === "AUTO_ORDER_NOT_FOUND" || (response.status === 404 && (path.includes("/orders/") || path.includes("/price_orders/")))) {
+          if (options?.allowNotFoundNull) return null;
+          throw new OrderLookupNotFoundError("gate", options?.contract || "", options?.lookupId || "", new Error(`Gate ${label || 404}: ${detail}`));
+        }
+
+        if (label === "CONTRACT_NOT_FOUND" || label === "CONTRACT_NO_COUNTER") {
+          throw new TradingInstrumentUnavailableError(`Gate 合约不可交易 (${label}): ${detail}`);
+        }
+
+        if (options?.protectiveStopContext) {
+          if (label === "POSITION_NOT_FOUND" || label === "POSITION_EMPTY" || /position.*not.*found|no position/i.test(detail)) {
+            throw new ProtectiveStopPositionMissingError(`Gate ${label || "POSITION_NOT_FOUND"}`);
+          }
+          if (label === "AUTO_INVALID_PARAM" && /trigger|immediately|mark price/i.test(detail)) {
+            throw new ProtectiveStopTriggerCrossedError(`Gate ${label}`);
+          }
+          if (/duplicate|already exists/i.test(detail)) {
+            throw new ProtectiveStopAlreadyExistsError(`Gate ${label}: ${detail}`);
+          }
+        }
+
+        if (
+          methodUpper === "POST" &&
+          path.endsWith("/orders") &&
+          ["ORDER_POC_IMMEDIATE", "ORDER_FOK", "INSUFFICIENT_AVAILABLE", "PRICE_OVER_LIMIT", "RISK_LIMIT_EXCEEDED", "INVALID_PARAM_VALUE"].includes(label)
+        ) {
+          throw new OrderNotSubmittedError(`Gate 委托被明确拒绝 (${label}): ${detail}`);
+        }
+
+        throw new Error(`Gate API Error (${response.status} ${label || "ERROR"}): ${detail}`);
+      } catch (error: any) {
+        clearTimeout(timeout);
+        lastError = error;
+        if (
+          error instanceof OrderNotSubmittedError ||
+          error instanceof OrderLookupNotFoundError ||
+          error instanceof TradingInstrumentUnavailableError ||
+          error instanceof ProtectiveStopPositionMissingError ||
+          error instanceof ProtectiveStopTriggerCrossedError ||
+          error instanceof ProtectiveStopAlreadyExistsError
+        ) {
+          throw error;
+        }
+        if (methodUpper === "GET" && isGateNetworkError(error)) {
+          if (attempt < maxRetries) {
+            await sleep(400 * Math.pow(2, attempt));
+            continue;
+          }
+          throw new ExchangeReadUnavailableError(`Gate GET ${path}: ${error?.message || "network unavailable"}`);
+        }
+        throw error;
+      }
+    }
     throw lastError;
   }
 
+  // ===================== 账户配置、杠杆与准备快照 =====================
+
+  async assertTradingInstrumentAvailable(contract: string): Promise<void> {
+    try {
+      const info = await this.getContractInfo(contract, true);
+      if (info.in_delisting === true || info.inDelisting === true || info.trade_disabled === true) {
+        throw new TradingInstrumentUnavailableError(`Gate 合约 ${contract} 已下架或暂停交易`);
+      }
+    } catch (error) {
+      if (error instanceof TradingInstrumentUnavailableError || error instanceof OrderNotSubmittedError) throw error;
+      throw new OrderNotSubmittedError(error);
+    }
+  }
+
+  async getLeverageBrackets(contract: string): Promise<Array<{ initialLeverage: number; notionalFloor: number; notionalCap: number }>> {
+    const rows = await this.request("GET", `/futures/${this.settle}/risk_limit_tiers`, { contract });
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error(`Gate 风险限额档位为空: ${contract}`);
+    }
+    let prevCap = 0;
+    return rows.map((row: any) => {
+      const maxLev = Math.floor(Number(row.leverage_max ?? row.leverageMax));
+      const cap = Number(row.risk_limit ?? row.riskLimit);
+      if (!Number.isInteger(maxLev) || maxLev < 1 || !Number.isFinite(cap) || cap <= 0) {
+        throw new Error(`Gate 风险限额档位数据无效: ${contract}`);
+      }
+      const floor = prevCap;
+      prevCap = Math.max(prevCap, cap);
+      return { initialLeverage: maxLev, notionalFloor: floor, notionalCap: cap };
+    });
+  }
+
+  async getTradingConfiguration(contract: string): Promise<{ hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number }> {
+    const account = await this.getFuturesAccount();
+    const dual = Boolean(account.inDualMode ?? account.in_dual_mode);
+    let posData: any = null;
+    try {
+      posData = dual
+        ? await this.request("GET", `/futures/${this.settle}/dual_comp/positions/${encodeURIComponent(contract)}`)
+        : await this.request("GET", `/futures/${this.settle}/positions/${encodeURIComponent(contract)}`);
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (msg.includes("POSITION_NOT_FOUND")) {
+        // Gate 新账户未初始化该合约仓位记录时返回 400 POSITION_NOT_FOUND（等价于杠杆未显式设置，需先 setLeverage 初始化）
+        const info = await this.getContractInfo(contract).catch(() => null);
+        const defaultRiskLimit = Number(info?.risk_limit_base ?? info?.riskLimitBase ?? Number.MAX_SAFE_INTEGER);
+        return {
+          hedgeMode: dual,
+          marginType: "CROSSED",
+          leverage: 0,
+          maxNotionalValue: Number.isFinite(defaultRiskLimit) && defaultRiskLimit > 0 ? defaultRiskLimit : Number.MAX_SAFE_INTEGER,
+        };
+      }
+      throw err;
+    }
+    const rows = Array.isArray(posData) ? posData : posData ? [posData] : [];
+    if (rows.length === 0) {
+      throw new Error(`Gate 未返回合约 ${contract} 的仓位配置`);
+    }
+    const primary = rows[0];
+    const rawLev = Number(primary.leverage ?? 0);
+    const crossLimit = Number(primary.cross_leverage_limit ?? primary.crossLeverageLimit ?? 0);
+    const isCross = rawLev === 0;
+    const effectiveLeverage = isCross ? crossLimit : rawLev;
+    if (!Number.isFinite(effectiveLeverage) || effectiveLeverage < 0) {
+      throw new Error(`Gate 合约 ${contract} 杠杆读取无效: leverage=${primary.leverage}, cross_leverage_limit=${primary.cross_leverage_limit}`);
+    }
+    const maxNotionalValue = Number(primary.risk_limit ?? primary.riskLimit ?? Number.MAX_SAFE_INTEGER);
+    return {
+      hedgeMode: dual,
+      marginType: isCross ? "CROSSED" : "ISOLATED",
+      leverage: Math.round(effectiveLeverage),
+      maxNotionalValue: Number.isFinite(maxNotionalValue) && maxNotionalValue > 0 ? maxNotionalValue : Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  private async ensureDualMode(): Promise<void> {
+    const run = async () => {
+      this.preparationGeneration++;
+      const acc = await this.getFuturesAccount();
+      if (acc.inDualMode === true || acc.in_dual_mode === true) return;
+      logger.info("切换 Gate 合约账户为双向持仓模式 (dual_mode=true)");
+      try {
+        await this.request("POST", `/futures/${this.settle}/dual_mode`, { dual_mode: true });
+      } catch (err: any) {
+        const verify = await this.getFuturesAccount().catch(() => null);
+        if (verify && (verify.inDualMode === true || verify.in_dual_mode === true)) return;
+        throw new OrderNotSubmittedError(`Gate 切换双向持仓失败: ${err?.message || err}`);
+      }
+      const verified = await this.getFuturesAccount();
+      if (!(verified.inDualMode === true || verified.in_dual_mode === true)) {
+        throw new OrderNotSubmittedError("Gate 双向持仓写后核验失败");
+      }
+    };
+    const next = (this.modeSetupTail ?? Promise.resolve()).then(run, run);
+    this.modeSetupTail = next.catch(() => {});
+    await next;
+  }
+
+  private preparationKey(params: { contract: string; size: number; price?: number; tif?: string; reduceOnly?: boolean; expectedLeverage?: number }): string {
+    return JSON.stringify([
+      params.contract,
+      params.size,
+      params.price ?? null,
+      String(params.tif || "").trim().toLowerCase(),
+      Boolean(params.reduceOnly),
+      params.expectedLeverage ?? null,
+    ]);
+  }
+
+  private assertPreparationFresh(prepared: { requestedAt: number; generation: number }): void {
+    const age = Date.now() - prepared.requestedAt;
+    if (prepared.generation !== this.preparationGeneration || age < 0 || age >= GATE_PREPARATION_MAX_AGE_MS) {
+      throw new OrderNotSubmittedError(`Gate 下单准备快照已过期或配置已变更 (age=${age}ms)`);
+    }
+  }
+
+  async withOrderPreparation<T>(
+    params: { contract: string; size: number; price?: number; tif?: string; reduceOnly?: boolean; expectedLeverage?: number },
+    submit: () => Promise<T>,
+    _finalReads?: "quant" | "cadence",
+  ): Promise<T> {
+    if (this.preparedSubmission.getStore()) {
+      throw new OrderNotSubmittedError("Gate 不允许嵌套调用 withOrderPreparation");
+    }
+    const tif = String(params.tif || "").trim().toLowerCase();
+    if (params.reduceOnly || !["ioc", "gtx", "post_only", "poc"].includes(tif) || !(Number(params.price) > 0) || !Number.isInteger(params.expectedLeverage)) {
+      throw new OrderNotSubmittedError("Gate withOrderPreparation 仅支持带限价和明确杠杆的新开仓 IOC/Post-Only 委托");
+    }
+    await Promise.all([
+      exchangeRateLimiter.acquire("gate", "exchangeInfo"),
+      exchangeRateLimiter.acquire("gate", "account"),
+      exchangeRateLimiter.acquire("gate", "trading"),
+    ]);
+    const generation = this.preparationGeneration;
+    const requestedAt = Date.now();
+    let configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
+    let metadata: any;
+    try {
+      const [cfg, info] = await Promise.all([
+        this.getTradingConfiguration(params.contract),
+        this.getContractInfo(params.contract, true),
+        this.assertTradingInstrumentAvailable(params.contract),
+      ]);
+      configuration = cfg;
+      metadata = info;
+    } catch (error) {
+      throw error instanceof OrderNotSubmittedError ? error : new OrderNotSubmittedError(error);
+    }
+    if (!configuration.hedgeMode || configuration.marginType !== "CROSSED" || configuration.leverage !== params.expectedLeverage) {
+      throw new OrderNotSubmittedError(
+        `Gate 账户交易配置与预期不符: hedgeMode=${configuration.hedgeMode}, marginType=${configuration.marginType}, leverage=${configuration.leverage}, expected=${params.expectedLeverage}`,
+      );
+    }
+    const prepared = {
+      key: this.preparationKey(params),
+      contract: params.contract,
+      metadata,
+      configuration,
+      requestedAt,
+      generation,
+      consumed: false,
+    };
+    this.assertPreparationFresh(prepared);
+    return this.preparedSubmission.run(prepared, submit);
+  }
+
   /**
-   * 获取合约K线数据（带重试机制）
+   * 设置全仓杠杆：严格遵守 Gate V4 协议（leverage=0 + cross_leverage_limit=N），
+   * 双仓模式调用 dual_comp 端点，写后强制读回核验，绝不静默吞错。
    */
+  async setLeverage(contract: string, leverage: number): Promise<any> {
+    if (!Number.isInteger(leverage) || leverage < 1 || leverage > 125) {
+      throw new Error(`Gate 杠杆参数无效: ${leverage}`);
+    }
+    this.preparationGeneration++;
+    await this.ensureDualMode();
+    const current = await this.getTradingConfiguration(contract).catch(() => null);
+    if (current && current.hedgeMode && current.marginType === "CROSSED" && current.leverage === leverage) {
+      return { leverage: String(current.leverage), maxNotionalValue: current.maxNotionalValue };
+    }
+    logger.info(`设置 Gate ${contract} 双仓全仓杠杆为 ${leverage}x`);
+    await this.request(
+      "POST",
+      `/futures/${this.settle}/dual_comp/positions/${encodeURIComponent(contract)}/leverage`,
+      { leverage: "0", cross_leverage_limit: String(leverage) },
+    );
+    const verified = await this.getTradingConfiguration(contract);
+    if (!verified.hedgeMode || verified.marginType !== "CROSSED" || verified.leverage !== leverage) {
+      throw new Error(
+        `Gate 设置杠杆写后核验不符 (${contract}): hedgeMode=${verified.hedgeMode}, marginType=${verified.marginType}, leverage=${verified.leverage}, expected=${leverage}`,
+      );
+    }
+    return {
+      leverage: String(verified.leverage),
+      maxNotionalValue: verified.maxNotionalValue,
+    };
+  }
+
+  // ===================== 原生止损 & 原生止盈完整闭环 =====================
+
+  async placeProtectiveStop(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
+    const account = await this.getFuturesAccount();
+    const dual = account.inDualMode ?? account.in_dual_mode;
+    if (typeof dual !== "boolean") throw new Error("无法确认 Gate 持仓模式，拒绝构建保护单");
+
+    const info = await this.getContractInfo(contract).catch(() => null);
+    const alignedPrice = info?.priceTick > 0
+      ? alignContractPrice(triggerPrice, info, side === "long" ? "down" : "up")
+      : triggerPrice;
+    const wiredText = clientOrderId ? encodeGateClientOrderId(clientOrderId) : undefined;
+
+    if (typeof this.futuresApi?.createPriceTriggeredOrder === "function") {
+      const result = await scheduleExchangeRequest<any>("trading", () => this.futuresApi.createPriceTriggeredOrder(this.settle, {
+        initial: {
+          contract, size: 0, price: "0", tif: "ioc", reduceOnly: true,
+          ...(wiredText ? { text: wiredText } : {}),
+          ...(dual ? { autoSize: side === "long" ? "close_long" : "close_short" } : { close: true }),
+        },
+        trigger: { strategyType: 0, priceType: 1, price: formatOrderDecimal(alignedPrice), rule: side === "long" ? 2 : 1, expiration: GATE_PRICE_ORDER_EXPIRATION_SEC },
+        orderType: side === "long" ? "close-long-position" : "close-short-position",
+      }), "gate");
+      const raw = result?.response?.data ?? result?.body ?? result;
+      return exchangeIdentifier(raw.idString ?? raw.id_string ?? raw.id);
+    }
+
+    const raw = await this.request(
+      "POST",
+      `/futures/${this.settle}/price_orders`,
+      undefined,
+      {
+        initial: {
+          contract,
+          size: 0,
+          price: "0",
+          tif: "ioc",
+          reduce_only: true,
+          ...(wiredText ? { text: wiredText } : {}),
+          ...(dual ? { auto_size: side === "long" ? "close_long" : "close_short" } : { close: true }),
+        },
+        trigger: {
+          strategy_type: 0,
+          price_type: 1,
+          price: formatOrderDecimal(alignedPrice),
+          rule: side === "long" ? 2 : 1,
+          expiration: GATE_PRICE_ORDER_EXPIRATION_SEC,
+        },
+        order_type: side === "long" ? "close-long-position" : "close-short-position",
+      },
+      { contract, protectiveStopContext: true },
+    );
+    return exchangeIdentifier(raw?.id_string ?? raw?.idString ?? raw?.id);
+  }
+
+  async findProtectiveStop(contract: string, side: "long" | "short"): Promise<ProtectiveStopDetails | null> {
+    const expectedKind = side === "long" ? "close-long-position" : "close-short-position";
+    const expectedRule = side === "long" ? 2 : 1;
+    const matches: ProtectiveStopDetails[] = [];
+    for (let offset = 0; offset < 2000; offset += 100) {
+      const rows = await this.request("GET", `/futures/${this.settle}/price_orders`, {
+        status: "open",
+        contract,
+        limit: 100,
+        offset,
+      });
+      if (!Array.isArray(rows)) throw new Error("Gate 保护单列表格式无效");
+      for (const row of rows) {
+        const orderType = row.order_type ?? row.orderType;
+        const rule = Number(row.trigger?.rule);
+        if (orderType !== expectedKind || rule !== expectedRule) continue;
+        const id = exchangeIdentifier(row.id_string ?? row.idString ?? row.id);
+        const details = gateProtectiveStop(row, contract, id);
+        if (details && details.active && details.side === side && details.closeAll) {
+          matches.push(details);
+        }
+      }
+      if (rows.length < 100) break;
+    }
+    if (matches.length > 1) throw new Error("Gate 同方向全仓保护单不唯一");
+    return matches[0] ?? null;
+  }
+
+  async getProtectiveStopByClientId(contract: string, clientOrderId: string): Promise<ProtectiveStopDetails | null> {
+    const expectedWired = encodeGateClientOrderId(clientOrderId);
+    const matches: ProtectiveStopDetails[] = [];
+    for (const status of ["open", "finished"] as const) {
+      for (let offset = 0; offset < 500; offset += 100) {
+        const rows = await this.request("GET", `/futures/${this.settle}/price_orders`, {
+          status,
+          contract,
+          limit: 100,
+          offset,
+        });
+        if (!Array.isArray(rows)) throw new Error("Gate 保护单按客户端标识查询格式无效");
+        for (const row of rows) {
+          const text = String(row?.initial?.text || "");
+          if (text === expectedWired || decodeGateClientOrderId(text) === clientOrderId) {
+            const id = exchangeIdentifier(row.id_string ?? row.idString ?? row.id);
+            const details = gateProtectiveStop(row, contract, id);
+            if (details) matches.push(details);
+          }
+        }
+        if (rows.length < 100) break;
+      }
+      if (matches.length > 0) break;
+    }
+    if (matches.length > 1) throw new Error("Gate 保护单客户端标识结果不唯一");
+    return matches[0] ?? null;
+  }
+
+  async isProtectiveStopOpen(contract: string, orderId: string): Promise<boolean> {
+    return (await this.getProtectiveStop(contract, orderId))?.active === true;
+  }
+
+  async getProtectiveStop(contract: string, orderId: string): Promise<ProtectiveStopDetails | null> {
+    const raw = await this.request(
+      "GET",
+      `/futures/${this.settle}/price_orders/${encodeURIComponent(orderId)}`,
+      undefined,
+      undefined,
+      { contract, lookupId: orderId, allowNotFoundNull: true },
+    );
+    if (!raw) return null;
+    return gateProtectiveStop(raw, contract, orderId);
+  }
+
+  async cancelProtectiveStop(contract: string, orderId: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/futures/${this.settle}/price_orders/${encodeURIComponent(orderId)}`,
+      undefined,
+      undefined,
+      { contract, lookupId: orderId },
+    );
+  }
+
+  async getOpenConditionalOrders(contract?: string): Promise<any[]> {
+    const out: any[] = [];
+    const seen = new Set<string>();
+    for (let offset = 0; offset < 5000; offset += 100) {
+      const rows = await this.request("GET", `/futures/${this.settle}/price_orders`, {
+        status: "open",
+        ...(contract ? { contract } : {}),
+        limit: 100,
+        offset,
+      });
+      if (!Array.isArray(rows)) throw new Error("Gate 条件单列表格式异常");
+      for (const row of rows) {
+        const id = exchangeIdentifier(row.id_string ?? row.idString ?? row.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push(row);
+      }
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  async placeNativeTakeProfit(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
+    const account = await this.getFuturesAccount();
+    const dual = account.inDualMode ?? account.in_dual_mode;
+    if (typeof dual !== "boolean") throw new Error("无法确认 Gate 持仓模式，拒绝构建止盈单");
+    const info = await this.getContractInfo(contract).catch(() => null);
+    const alignedPrice = info?.priceTick > 0
+      ? alignContractPrice(triggerPrice, info, side === "long" ? "down" : "up")
+      : triggerPrice;
+    const wiredText = clientOrderId ? encodeGateClientOrderId(clientOrderId) : undefined;
+    // Take-profit triggers upward (rule=1 >=) for long, downward (rule=2 <=) for short.
+    const raw = await this.request(
+      "POST",
+      `/futures/${this.settle}/price_orders`,
+      undefined,
+      {
+        initial: {
+          contract,
+          size: 0,
+          price: "0",
+          tif: "ioc",
+          reduce_only: true,
+          ...(wiredText ? { text: wiredText } : {}),
+          ...(dual ? { auto_size: side === "long" ? "close_long" : "close_short" } : { close: true }),
+        },
+        trigger: {
+          strategy_type: 0,
+          price_type: 1,
+          price: formatOrderDecimal(alignedPrice),
+          rule: side === "long" ? 1 : 2,
+          expiration: GATE_PRICE_ORDER_EXPIRATION_SEC,
+        },
+        order_type: side === "long" ? "close-long-position" : "close-short-position",
+      },
+      { contract },
+    );
+    return exchangeIdentifier(raw?.id_string ?? raw?.idString ?? raw?.id);
+  }
+
+  async findNativeTakeProfit(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null> {
+    const expectedKind = side === "long" ? "close-long-position" : "close-short-position";
+    const expectedRule = side === "long" ? 1 : 2;
+    const rows = await this.request("GET", `/futures/${this.settle}/price_orders`, {
+      status: "open",
+      contract,
+      limit: 100,
+    });
+    if (!Array.isArray(rows)) throw new Error("Gate 原生止盈列表格式无效");
+    const found = rows.find((row: any) => {
+      const kind = row.order_type ?? row.orderType;
+      const rule = Number(row.trigger?.rule);
+      const size = Number(row.initial?.size ?? row.initial?.amount ?? -1);
+      return kind === expectedKind && rule === expectedRule && size === 0;
+    });
+    if (!found) return null;
+    const tpPrice = Number(found.trigger?.price);
+    if (!Number.isFinite(tpPrice) || tpPrice <= 0) return null;
+    return {
+      id: exchangeIdentifier(found.id_string ?? found.idString ?? found.id),
+      contract,
+      side,
+      triggerPrice: tpPrice,
+      active: found.status === "open",
+    };
+  }
+
+  async cancelNativeTakeProfit(contract: string, orderId: string): Promise<void> {
+    await this.cancelProtectiveStop(contract, orderId);
+  }
+
+  // ===================== 行情与合约元数据 =====================
+
+  async getFuturesMarkPrice(contract: string) {
+    const began = Date.now();
+    const rows = await this.request("GET", `/futures/${this.settle}/tickers`, { contract });
+    if (!Array.isArray(rows) || rows.length !== 1) throw new Error("Gate 标记价响应数量无效");
+    return parseMarkPrice("gate", this.isTestnet ? "testnet" : "live", contract, rows[0], began);
+  }
+
+  async getFuturesTicker(contract: string, _retries: number = 2) {
+    const rows = await this.request("GET", `/futures/${this.settle}/tickers`, { contract });
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error(`Gate Ticker 返回为空: ${contract}`);
+    const t = rows[0];
+    return {
+      ...t,
+      contract: t.contract || contract,
+      last: String(t.last ?? "0"),
+      markPrice: String(t.mark_price ?? "0"),
+      indexPrice: String(t.index_price ?? "0"),
+      high24h: String(t.high_24h ?? "0"),
+      low24h: String(t.low_24h ?? "0"),
+      volume24h: String(t.volume_24h_quote ?? t.volume_24h ?? "0"),
+      quoteVolume24h: String(t.volume_24h_quote ?? "0"),
+      changePercentage: String(t.change_percentage ?? "0"),
+      fundingRate: String(t.funding_rate ?? "0"),
+    };
+  }
+
   async getFuturesCandles(
     contract: string,
     interval: string = "5m",
     limit: number = 100,
-    retries: number = 2,
-    range?: { startTime?: number; endTime?: number }
-  ) {
-    let lastError: any;
-    
-    for (let i = 0; i <= retries; i++) {
-      try {
-        const params: Record<string, any> = {
-          interval: interval as any,
-          limit,
-        };
-        if (Number.isFinite(range?.startTime)) params.from = Math.floor(Number(range?.startTime) / 1000);
-        if (Number.isFinite(range?.endTime)) params.to = Math.floor(Number(range?.endTime) / 1000);
-        const result = await scheduleExchangeRequest<GateApiResult<any[]>>("candles", () => this.futuresApi.listFuturesCandlesticks(
-          this.settle,
-          contract,
-          params
-        ), "gate");
-        return result.body;
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取 ${contract} K线数据失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1))); // 递增延迟
-        }
-      }
+    _retries: number = 2,
+    range?: { startTime?: number; endTime?: number },
+  ): Promise<any[]> {
+    const gateInterval = normalizeGateInterval(interval);
+    const query: Record<string, string | number | undefined> = {
+      contract,
+      interval: gateInterval,
+    };
+    if (range?.startTime !== undefined) {
+      query.from = Math.floor(range.startTime / 1000);
+      if (range.endTime !== undefined) query.to = Math.floor(range.endTime / 1000);
+    } else {
+      query.limit = Math.min(2000, Math.max(1, limit));
+      if (range?.endTime !== undefined) query.to = Math.floor(range.endTime / 1000);
     }
-    
-    logger.error(`获取 ${contract} K线数据失败（${retries}次重试）:`, lastError);
-    throw lastError;
+    const rows = await this.request("GET", `/futures/${this.settle}/candlesticks`, query);
+    if (!Array.isArray(rows)) throw new Error("Gate K线响应格式无效");
+    return rows.map((c: any) => ({
+      t: Number(c.t),
+      o: String(c.o),
+      h: String(c.h),
+      l: String(c.l),
+      c: String(c.c),
+      v: String(c.v ?? "0"),
+      sum: String(c.sum ?? "0"),
+    }));
   }
 
-  /**
-   * 获取账户余额（带重试机制）
-   */
-  async getFuturesAccount(retries: number = 2) {
-    let lastError: any;
-    
-    for (let i = 0; i <= retries; i++) {
-      try {
-        const result = await scheduleExchangeRequest<GateApiResult<any>>("account", () => this.futuresApi.listFuturesAccounts(this.settle), "gate");
-        return result.body;
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取账户余额失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1))); // 递增延迟
-        }
-      }
-    }
-    
-    logger.error(`获取账户余额失败（${retries}次重试）:`, lastError);
-    throw lastError;
+  async getOrderBook(contract: string, limit: number = 10) {
+    const data = await this.request("GET", `/futures/${this.settle}/order_book`, {
+      contract,
+      limit: Math.min(100, Math.max(1, limit)),
+      with_id: true,
+    });
+    const ts = Number(data?.current ?? data?.update ?? 0);
+    return {
+      exchangeTimestamp: Number.isFinite(ts) && ts > 0 ? Math.round(ts * 1000) : null,
+      asks: Array.isArray(data?.asks) ? data.asks.map((a: any) => ({ p: String(a.p), s: String(a.s) })) : [],
+      bids: Array.isArray(data?.bids) ? data.bids.map((b: any) => ({ p: String(b.p), s: String(b.s) })) : [],
+    };
   }
 
-  /**
-   * 获取当前持仓（带重试机制，只返回允许的币种）
-   * 注意：需要指定 position mode 参数
-   */
-  async getPositions(retries: number = 2, options?: { forceRefresh?: boolean }) {
+  async getFundingRate(contract: string) {
+    const rows = await this.request("GET", `/futures/${this.settle}/funding_rate`, { contract, limit: 1 });
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error(`Gate 资金费率返回为空: ${contract}`);
+    const row = rows[0];
+    const rate = observedFundingRate(row.r);
+    if (!Number.isFinite(rate)) throw new Error("Gate 资金费率无效");
+    return { r: String(row.r), t: Number(row.t) };
+  }
+
+  async getFundingRateHistory(contract: string, range?: { startTime?: number; endTime?: number; limit?: number }) {
+    return loadSettledFundingRates("gate", contract, range, (params) =>
+      this.request("GET", `/futures/${this.settle}/funding_rate`, { contract, ...params }),
+    );
+  }
+
+  async getContractInfo(contract: string, bypassCache = false): Promise<any> {
+    const prepared = this.preparedSubmission?.getStore();
+    if (!bypassCache && prepared && prepared.contract === contract) {
+      return structuredClone(prepared.metadata);
+    }
     const now = Date.now();
-    if (!options?.forceRefresh && this.positionsCache && now - this.positionsCache.ts < this.positionsCacheTtlMs) {
+    const cached = this.contractInfoCache?.get(contract);
+    if (!bypassCache && cached && now - cached.ts < GATE_CONTRACT_INFO_TTL_MS) {
+      return structuredClone(cached.data);
+    }
+    try {
+      const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
+      if (!raw || !raw.name) throw new Error(`Contract not found: ${contract}`);
+      const normalized = normalizeGateContractMetadata(raw, contract);
+      this.contractInfoCache?.set(contract, { data: normalized, ts: Date.now() });
+      return structuredClone(normalized);
+    } catch (error) {
+      if (!bypassCache && cached && error instanceof ExchangeReadUnavailableError && Date.now() - cached.ts < GATE_CONTRACT_INFO_STALE_TTL_MS) {
+        logger.warn(`Gate 合约信息短暂不可用，降级使用缓存 (${contract})`);
+        return structuredClone(cached.data);
+      }
+      throw error;
+    }
+  }
+
+  async getAllContracts(): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/contracts`);
+    if (!Array.isArray(rows)) throw new Error("Gate 合约列表返回格式异常");
+    return rows
+      .filter((c: any) => !c.in_delisting && String(c.name || "").endsWith("_USDT"))
+      .map((c: any) => normalizeGateContractMetadata(c));
+  }
+
+  async getWhitelistRankingTickers(_book: boolean = false): Promise<Record<string, unknown>[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/tickers`);
+    if (!Array.isArray(rows)) throw new Error("Gate 全市场行情返回格式异常");
+    return rows.map((t: any) => ({
+      ...t,
+      symbol: String(t.contract || "").replace("_USDT", "USDT"),
+      lastPrice: String(t.last ?? "0"),
+      priceChangePercent: String(t.change_percentage ?? "0"),
+      quoteVolume: String(t.volume_24h_quote ?? "0"),
+      bidPrice: String(t.highest_bid ?? "0"),
+      askPrice: String(t.lowest_ask ?? "0"),
+    }));
+  }
+
+  // ===================== 账户、持仓与订单 =====================
+
+  async getFuturesAccount(_retries: number = 2): Promise<any> {
+    const raw = await this.request("GET", `/futures/${this.settle}/accounts`);
+    if (!raw || typeof raw !== "object") throw new Error("Gate 账户响应格式异常");
+    const total = String(raw.total ?? "0");
+    const available = String(raw.available ?? "0");
+    const positionMargin = String(raw.position_margin ?? raw.positionMargin ?? "0");
+    const orderMargin = String(raw.order_margin ?? raw.orderMargin ?? "0");
+    const unrealisedPnl = String(raw.unrealised_pnl ?? raw.unrealisedPnl ?? "0");
+    const inDualMode = Boolean(raw.in_dual_mode ?? raw.inDualMode);
+    const walletBalanceUsdt = Number.parseFloat(total);
+    return {
+      ...raw,
+      currency: String(raw.currency || "USDT"),
+      total,
+      available,
+      positionMargin,
+      orderMargin,
+      unrealisedPnl,
+      inDualMode,
+      in_dual_mode: inDualMode,
+      dashboardBalance: {
+        walletBalanceUsdt: Number.isFinite(walletBalanceUsdt) ? walletBalanceUsdt : 0,
+        equityCurrency: "USDT" as const,
+      },
+    };
+  }
+
+  async getPositions(_retries: number = 2, options?: { forceRefresh?: boolean }): Promise<any[]> {
+    const now = Date.now();
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh && this.positionsCache && now - this.positionsCache.ts < this.positionsCacheTtlMs) {
       return this.positionsCache.data;
     }
-    if (!options?.forceRefresh && this.positionsInFlight) {
+    if (!forceRefresh && this.positionsInFlight) {
       return this.positionsInFlight;
     }
+    const revision = this.positionsRevision;
+    this.positionsCache = undefined;
 
-    const readRevision = ++this.positionsRevision;
     const task = (async () => {
-    let lastError: any;
-    
-    for (let i = 0; i <= retries; i++) {
-      try {
-        // Gate.io API 调用 listPositions
-        // 注意：不传第二个参数表示查询所有模式的持仓
-        const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account", () => this.futuresApi.listPositions(this.settle), "gate");
-        const allPositions = result.body;
-        
-        // 中文注释：持仓查询必须返回交易所所有非零仓位，不能受交易白名单影响。
-        if (!Array.isArray(allPositions) || allPositions.some((p: any) =>
-          !p?.contract || !Number.isFinite(contractNumber(p.size)))) {
-          throw new Error("Gate 仓位数量无效，不能当作空仓");
-        }
-        const filteredPositions = allPositions.filter((p: any) => contractNumber(p.size) !== 0);
-        
-        return filteredPositions;
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取持仓失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1))); // 递增延迟
-        }
+      let rows: any[];
+      let isStubbed = false;
+      if (typeof this.futuresApi?.listPositions === "function") {
+        isStubbed = true;
+        const result = await scheduleExchangeRequest<any>("account", () => this.futuresApi.listPositions(this.settle), "gate");
+        rows = result?.response?.data ?? result?.body ?? result;
+      } else {
+        rows = await this.request("GET", `/futures/${this.settle}/positions`, { holding: true });
       }
-    }
-    
-    logger.error(`获取持仓失败（${retries}次重试）:`, lastError);
-    throw lastError;
+      if (!Array.isArray(rows)) throw new Error("Gate 持仓响应格式异常，无法确认账户仓位");
+
+      const activePositions = rows
+        .filter((p: any) => {
+          const sz = Number(p?.size ?? 0);
+          return Number.isFinite(sz) && sz !== 0;
+        })
+        .map((p: any) => {
+          if (isStubbed && p.mode === undefined && p.cross_leverage_limit === undefined && p.entry_price === undefined) {
+            return p;
+          }
+          const sizeNum = Number(p.size);
+          const rawLev = Number(p.leverage ?? 0);
+          const crossLimit = Number(p.cross_leverage_limit ?? p.crossLeverageLimit ?? 0);
+          const effectiveLev = rawLev === 0 && crossLimit > 0 ? crossLimit : (rawLev > 0 ? rawLev : 1);
+          const mode = String(p.mode || "");
+          const positionSide =
+            mode === "dual_long"
+              ? "LONG"
+              : mode === "dual_short"
+                ? "SHORT"
+                : sizeNum > 0
+                  ? "LONG"
+                  : "SHORT";
+          const entryPrice = String(p.entry_price ?? p.entryPrice ?? "0");
+          const markPrice = String(p.mark_price ?? p.markPrice ?? "0");
+          const liqPrice = String(p.liq_price ?? p.liqPrice ?? "0");
+          const unrealisedPnl = String(p.unrealised_pnl ?? p.unrealisedPnl ?? "0");
+          const margin = String(p.margin ?? "0");
+          return {
+            ...p,
+            contract: String(p.contract || ""),
+            size: String(p.size),
+            positionSide,
+            leverage: String(Math.round(effectiveLev)),
+            entryPrice,
+            markPrice,
+            liqPrice,
+            liq_price: liqPrice,
+            unrealisedPnl,
+            margin,
+          };
+        });
+
+      if (revision === this.positionsRevision) {
+        this.positionsCache = { data: activePositions, ts: Date.now() };
+      }
+      return activePositions;
     })();
 
     this.positionsInFlight = task;
     try {
-      const positions = await task;
-      if (readRevision === this.positionsRevision) {
-        this.positionsCache = { data: positions, ts: Date.now() };
-      }
-      return positions;
+      return await task;
     } finally {
-      if (this.positionsInFlight === task) {
-        this.positionsInFlight = null;
-      }
+      if (this.positionsInFlight === task) this.positionsInFlight = null;
     }
   }
 
-  /**
-   * 下单 - 开仓或平仓
-   */
+  private normalizeOrder(raw: any): any {
+    const id = exchangeIdentifier(raw?.id_string ?? raw?.idString ?? raw?.id);
+    const size = Number(raw?.size ?? 0);
+    const left = Number(raw?.left ?? 0);
+    const filled = Math.max(0, Math.abs(size) - Math.abs(left));
+    let status = String(raw?.status || "open");
+    const finishAs = String(raw?.finish_as ?? raw?.finishAs ?? "");
+    if (status === "finished") {
+      status = finishAs === "filled" ? "finished" : finishAs === "cancelled" || finishAs === "poc" || finishAs === "ioc" || finishAs === "fok" ? (filled > 0 && Math.abs(left) === 0 ? "finished" : "cancelled") : "finished";
+    }
+    const autoSize = raw?.auto_size ?? raw?.autoSize;
+    const isReduceOnly = Boolean(raw?.is_reduce_only ?? raw?.isReduceOnly ?? raw?.reduce_only ?? raw?.reduceOnly ?? raw?.is_close ?? raw?.isClose);
+    const positionSide =
+      autoSize === "close_long"
+        ? "LONG"
+        : autoSize === "close_short"
+          ? "SHORT"
+          : isReduceOnly
+            ? (size > 0 ? "SHORT" : "LONG")
+            : (size > 0 ? "LONG" : "SHORT");
+    const tifRaw = String(raw?.tif || "gtc").toLowerCase();
+    return {
+      ...raw,
+      id,
+      clientOrderId: decodeGateClientOrderId(raw?.text),
+      contract: String(raw?.contract || ""),
+      positionSide,
+      size: String(raw?.size ?? "0"),
+      left: String(raw?.left ?? "0"),
+      filled: String(filled),
+      price: String(raw?.price ?? "0"),
+      fill_price: String(raw?.fill_price ?? raw?.fillPrice ?? "0"),
+      status,
+      tif: tifRaw === "poc" ? "GTX" : tifRaw.toUpperCase(),
+      is_reduce_only: isReduceOnly,
+      reduceOnly: isReduceOnly,
+      create_time: Number(raw?.create_time ?? raw?.createTime ?? 0),
+      finish_time: raw?.finish_time !== undefined ? Number(raw.finish_time) : (raw?.finishTime !== undefined ? Number(raw.finishTime) : undefined),
+    };
+  }
+
   async placeOrder(params: {
     beforeSend?: () => void | Promise<void>;
+    expectedLeverage?: number;
     contract: string;
     size: number;
     price?: number;
@@ -289,494 +1123,452 @@ export class GateClient {
     stopLoss?: number;
     takeProfit?: number;
     clientOrderId?: string;
-  }) {
-    // 验证 size 参数
-    if (params.size === 0 || !Number.isFinite(params.size)) {
-      throw new OrderNotSubmittedError(`Invalid order size: ${params.size}. Size must be a non-zero finite number.`);
+  }): Promise<any> {
+    const isCloseAllByAutoSize = params.size === 0 && Boolean(params.reduceOnly) && (params.autoSize === "close_long" || params.autoSize === "close_short");
+    if (!isCloseAllByAutoSize && (params.size === 0 || !Number.isFinite(params.size))) {
+      throw new OrderNotSubmittedError(`Invalid Gate order size: ${params.size}`);
     }
-    
-    // 验证并调整数量（在 try 外部定义，以便在 catch 中使用）
-    let adjustedSize = params.size;
-    
+    if (params.price !== undefined && (!Number.isFinite(params.price) || params.price < 0)) {
+      throw new OrderNotSubmittedError(`Invalid Gate order price: ${params.price}`);
+    }
+
+    const prepared = this.preparedSubmission?.getStore();
+    let contractInfo: any;
+    let effectiveBeforeSend = params.beforeSend;
     try {
-      // 获取合约信息以验证数量
-      const contractInfo = await this.getContractInfo(params.contract);
-      if(params.price!==undefined&&(!Number.isFinite(params.price)||params.price<0))throw new OrderNotSubmittedError("Invalid order price");
-      
-      const minimum = contractNumber(contractInfo.orderSizeMin ?? contractInfo.order_size_min);
-      const maximum = contractNumber(params.price && params.price > 0
-        ? (contractInfo.orderSizeMax ?? contractInfo.order_size_max) : contractInfo.marketOrderSizeMax);
-      const lotSize = contractNumber(contractInfo.lotSize);
-      if (![minimum, maximum, lotSize].every(n => Number.isFinite(n) && n > 0) || maximum < minimum) {
-        throw new OrderNotSubmittedError("合约数量范围或步长无效");
-      }
-      const quantity = floorOrderQuantity(Math.abs(params.size), lotSize, maximum);
-      if (quantity < minimum || quantity <= 0) {
-        throw new OrderNotSubmittedError("下单数量低于最小值；不能自动增量突破批准预算");
-      }
-      adjustedSize = params.size > 0 ? quantity : -quantity;
-
-      let formattedPrice = "0";
-      if (params.price && params.price > 0) {
-        // Preserve the approved limit: never raise a buy or lower a sell price.
-        let price: number;
-        try { price = alignContractPrice(params.price, contractInfo, params.size > 0 ? "down" : "up"); }
-        catch (error) { throw new OrderNotSubmittedError(error); }
-        const mark = contractNumber(contractInfo.markPrice ?? contractInfo.mark_price);
-        const deviation = contractNumber(contractInfo.orderPriceDeviate ?? contractInfo.order_price_deviate);
-        if (!Number.isFinite(mark) || mark <= 0 || !Number.isFinite(deviation) || deviation <= 0) {
-          throw new OrderNotSubmittedError("限价缺少有效标记价格或价格偏离限制");
+      if (prepared) {
+        if (prepared.consumed || prepared.key !== this.preparationKey(params)) {
+          throw new OrderNotSubmittedError("Gate 下单参数与 withOrderPreparation 准备快照不匹配或已被消费");
         }
-        // Preserve the existing 1.5% guard, using a stricter exchange limit if supplied.
-        // Reject out-of-band limits instead of silently changing the approved price.
-        const allowed = Math.min(0.015, deviation);
-        if (Math.abs(price - mark) / mark > allowed) {
-          throw new OrderNotSubmittedError("限价超出标记价格偏离范围；禁止自动改价");
-        }
-        formattedPrice = formatOrderDecimal(price);
-      }
-
-      // 使用 FuturesOrder 类型的结构
-      // 注意：gate-api SDK 使用驼峰命名，会自动转换为下划线命名
-      const order: any = {
-        contract: params.contract,
-        size: formatOrderDecimal(adjustedSize),
-        price: formattedPrice, // 市价单传 "0"
-      };
-      if (params.clientOrderId) order.text = `t-${params.clientOrderId}`;
-      
-      // 根据订单类型设置 tif
-      if (formattedPrice !== "0") {
-        // 限价单：设置 tif 为 GTC（Good Till Cancel）
-        order.tif = params.tif || "gtc";
+        this.assertPreparationFresh(prepared);
+        prepared.consumed = true;
+        contractInfo = structuredClone(prepared.metadata);
+        effectiveBeforeSend = async () => {
+          this.assertPreparationFresh(prepared);
+          await params.beforeSend?.();
+          this.assertPreparationFresh(prepared);
+        };
       } else {
-        // 市价单：必须设置 IOC（Immediate or Cancel）或 FOK（Fill or Kill）
-        // Gate.io API 要求市价单必须指定 IOC 或 FOK
-        order.tif = "ioc"; // 立即成交或取消
-      }
-
-      // The SDK serializes reduceOnly to the documented reduce_only request field.
-      if (params.reduceOnly === true) {
-        order.reduceOnly = true;
-      }
-
-      // 驼峰命名：autoSize -> auto_size
-      if (params.autoSize !== undefined) {
-        order.autoSize = params.autoSize;
-      }
-
-      // 止盈止损参数（如果有提供）
-      if (params.stopLoss !== undefined && params.stopLoss > 0) {
-        order.stopLoss = params.stopLoss.toString();
-        logger.info(`设置止损价格: ${params.stopLoss}`);
-      }
-      
-      if (params.takeProfit !== undefined && params.takeProfit > 0) {
-        order.takeProfit = params.takeProfit.toString();
-        logger.info(`设置止盈价格: ${params.takeProfit}`);
-      }
-
-      logger.info(`下单: ${JSON.stringify(order)}`);
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", async () => {
-        await checkOrderBeforeSend(params.beforeSend);
-        this.invalidatePositionsCache();
-        try {
-          return await this.futuresApi.createFuturesOrder(this.settle, order);
-        } finally {
-          this.invalidatePositionsCache();
+        if (!params.reduceOnly && !this.futuresApi?.createFuturesOrder) {
+          await this.assertTradingInstrumentAvailable(params.contract);
+          await this.ensureDualMode();
+          if (params.expectedLeverage !== undefined) {
+            const cfg = await this.getTradingConfiguration(params.contract);
+            if (!cfg.hedgeMode || cfg.marginType !== "CROSSED" || cfg.leverage !== params.expectedLeverage) {
+              throw new OrderNotSubmittedError(
+                `Gate 下单前交易配置校验失败: hedgeMode=${cfg.hedgeMode}, marginType=${cfg.marginType}, leverage=${cfg.leverage}, expected=${params.expectedLeverage}`,
+              );
+            }
+          }
         }
-      }, "gate");
-      return result.body;
-    } catch (error: any) {
-      // 获取详细的 API 错误信息
-      const errorDetails = {
-        message: error.message,
-        status: error.response?.status,
-        statusText: error.response?.statusText,
-        apiError: error.response?.body || error.response?.data,
-      };
-      logger.error("下单失败:", errorDetails);
-      if (error instanceof OrderNotSubmittedError) throw error;
-      
-      // 平仓失败必须保留只减仓语义，由调用方刷新持仓后重试。
-      // 特殊处理资金不足的情况（原始错误提示）
-      if (errorDetails.apiError?.label === "INSUFFICIENT_AVAILABLE") {
-        const msg = errorDetails.apiError.message || "可用保证金不足";
-        throw new Error(`资金不足，无法开仓 ${params.contract}: ${msg}`);
+        contractInfo = await this.getContractInfo(params.contract);
       }
-      
-      // 抛出更详细的错误信息
-      const detailedMessage = errorDetails.apiError?.message || errorDetails.apiError?.label || error.message;
-      throw new Error(`下单失败: ${detailedMessage} (${params.contract}, size: ${adjustedSize})`);
+    } catch (preErr) {
+      throw preErr instanceof OrderNotSubmittedError ? preErr : new OrderNotSubmittedError(preErr);
     }
-  }
 
-  /**
-   * 获取订单详情
-   * @param orderId 订单ID
-   * @param contract 合约名称（可选，Gate.io 不需要此参数）
-   */
-  async getOrder(orderId: string, contract?: string) {
+    const isMarketOrder = !params.price || params.price <= 0;
+    let normalizedSize = 0;
+    if (!isCloseAllByAutoSize) {
+      const lotSize = contractNumber(contractInfo.lotSize);
+      const minSize = contractNumber(contractInfo.orderSizeMin);
+      const maxSize = contractNumber(isMarketOrder ? (contractInfo.marketOrderSizeMax ?? contractInfo.orderSizeMax) : contractInfo.orderSizeMax);
+      if (!Number.isFinite(lotSize) || lotSize <= 0 || !Number.isFinite(minSize) || minSize <= 0 || !Number.isFinite(maxSize) || maxSize < minSize) {
+        throw new OrderNotSubmittedError("Gate 合约数量步长、最小数量或订单类型上限无效");
+      }
+      const absSize = floorOrderQuantity(Math.abs(params.size), lotSize, maxSize);
+      if (!Number.isFinite(absSize) || absSize <= 0) {
+        throw new OrderNotSubmittedError(`Gate 下单数量低于最小步长: raw=${params.size}, lotSize=${lotSize}`);
+      }
+      if (!params.reduceOnly && absSize < minSize) {
+        throw new OrderNotSubmittedError("Gate 下单数量低于最小值；不能自动增量突破批准预算");
+      }
+      normalizedSize = params.size > 0 ? absSize : -absSize;
+    }
+
+    const rawTif = String(params.tif || "").trim().toLowerCase();
+    let gateTif: "gtc" | "ioc" | "poc" | "fok";
+    if (isMarketOrder) {
+      gateTif = rawTif === "fok" ? "fok" : "ioc";
+    } else if (rawTif === "gtx" || rawTif === "post_only" || rawTif === "poc") {
+      gateTif = "poc";
+    } else if (rawTif === "ioc" || rawTif === "fok") {
+      gateTif = rawTif;
+    } else {
+      gateTif = "gtc";
+    }
+
+    let wiredPrice = "0";
+    if (!isMarketOrder && params.price) {
+      try {
+        const alignDir = normalizedSize > 0 ? "down" : "up";
+        wiredPrice = formatOrderDecimal(
+          contractInfo.priceTick > 0 ? alignContractPrice(params.price, contractInfo, alignDir) : params.price,
+        );
+      } catch (err) {
+        throw new OrderNotSubmittedError(err);
+      }
+    }
+
+    let wiredText: string | undefined;
+    if (params.clientOrderId) {
+      try {
+        wiredText = encodeGateClientOrderId(params.clientOrderId);
+      } catch (err) {
+        throw new OrderNotSubmittedError(err);
+      }
+    }
+
+    if (typeof this.futuresApi?.createFuturesOrder === "function") {
+      await checkOrderBeforeSend(effectiveBeforeSend);
+      this.invalidatePositionsCache();
+      try {
+        const stubOrder: Record<string, any> = {
+          contract: params.contract,
+          size: formatOrderDecimal(normalizedSize),
+          price: wiredPrice,
+          tif: gateTif,
+          ...(params.reduceOnly ? { reduceOnly: true } : {}),
+          ...(params.autoSize ? { autoSize: params.autoSize } : {}),
+          ...(wiredText ? { text: wiredText } : {}),
+        };
+        const res = await scheduleExchangeRequest<any>("trading", () => this.futuresApi.createFuturesOrder(this.settle, stubOrder), "gate");
+        const raw = res?.response?.data ?? res?.body ?? res;
+        return this.normalizeOrder(raw);
+      } finally {
+        this.invalidatePositionsCache();
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      contract: params.contract,
+      size: isCloseAllByAutoSize ? 0 : (Number.isInteger(normalizedSize) ? normalizedSize : formatOrderDecimal(normalizedSize)),
+      price: wiredPrice,
+      tif: gateTif,
+      ...(params.reduceOnly ? { reduce_only: true } : {}),
+      ...(params.autoSize ? { auto_size: params.autoSize } : {}),
+      ...(wiredText ? { text: wiredText } : {}),
+    };
+
+    logger.info("Gate 下单请求:", { contract: params.contract, body });
+    this.invalidatePositionsCache();
     try {
-      // Gate.io API 不需要 contract 参数，忽略该参数
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("pendingOrders", () => this.futuresApi.getFuturesOrder(
-        this.settle,
-        orderId
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取订单 ${orderId} 详情失败:`, error as any);
-      throw error;
+      const raw = await this.request("POST", `/futures/${this.settle}/orders`, undefined, body, {
+        beforeSend: effectiveBeforeSend,
+        contract: params.contract,
+      });
+      return this.normalizeOrder(raw);
+    } finally {
+      this.invalidatePositionsCache();
     }
   }
 
-  /**
-   * 取消订单
-   */
-  async cancelOrder(orderId: string) {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", () => this.futuresApi.cancelFuturesOrder(
-        this.settle,
-        orderId
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`取消订单 ${orderId} 失败:`, error as any);
-      throw error;
-    }
+  async getOrder(orderId: string, contract?: string): Promise<any> {
+    const raw = await this.request(
+      "GET",
+      `/futures/${this.settle}/orders/${encodeURIComponent(orderId)}`,
+      undefined,
+      undefined,
+      { contract: contract || "", lookupId: orderId },
+    );
+    return this.normalizeOrder(raw);
   }
 
-  /**
-   * 获取未成交订单
-   */
+  async getOrderByClientId(clientOrderId: string, contract: string): Promise<any> {
+    const wired = encodeGateClientOrderId(clientOrderId);
+    const raw = await this.request(
+      "GET",
+      `/futures/${this.settle}/orders/${encodeURIComponent(wired)}`,
+      undefined,
+      undefined,
+      { contract, lookupId: clientOrderId },
+    );
+    const normalized = this.normalizeOrder(raw);
+    if (normalized.contract && normalized.contract !== contract) {
+      throw new Error(`Gate 客户端订单标识合约不匹配: expected=${contract}, actual=${normalized.contract}`);
+    }
+    return normalized;
+  }
+
+  async cancelOrder(orderId: string, contract?: string): Promise<any> {
+    const raw = await this.request(
+      "DELETE",
+      `/futures/${this.settle}/orders/${encodeURIComponent(orderId)}`,
+      undefined,
+      undefined,
+      { contract: contract || "", lookupId: orderId },
+    );
+    return {
+      id: exchangeIdentifier(raw?.id_string ?? raw?.idString ?? raw?.id ?? orderId),
+      status: "cancelled",
+    };
+  }
+
+  async getOpenOrders(contract?: string): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/orders`, {
+      status: "open",
+      ...(contract ? { contract } : {}),
+      limit: 100,
+    });
+    if (!Array.isArray(rows)) throw new Error("Gate 挂单列表返回格式异常");
+    return rows.map((row: any) => this.normalizeOrder(row));
+  }
+
   async getPendingOrderRisk() {
-    return gatePendingOrderRisk(async (conditional,params) => {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("pendingOrders", () => conditional
-        ? this.futuresApi.listPriceTriggeredOrders(this.settle,"open",params)
-        : this.futuresApi.listFuturesOrders(this.settle,"open",params), "gate");
-      return result.body;
-    });
-  }
-
-  async getOpenOrders(contract?: string) {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("pendingOrders", () => this.futuresApi.listFuturesOrders(this.settle, "open", {
-        contract,
-      }), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error("获取未成交订单失败:", error as any);
-      throw error;
-    }
-  }
-
-  /**
-   * 设置仓位杠杆
-   */
-  async setLeverage(contract: string, leverage: number) {
-    try {
-      logger.info(`设置 ${contract} 杠杆为 ${leverage}x`);
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("trading", () => this.futuresApi.updatePositionLeverage(
-        this.settle,
-        contract,
-        leverage.toString()
-      ), "gate");
-      return result.body;
-    } catch (error: any) {
-      // 如果已有持仓，某些交易所不允许修改杠杆，这是正常的
-      // 记录警告但不抛出错误，让交易继续
-      logger.warn(`设置 ${contract} 杠杆失败（可能已有持仓）:`, error.message);
-      return null;
-    }
-  }
-
-  /**
-   * 获取资金费率
-   */
-  async getFundingRate(contract: string) {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("funding", () => this.futuresApi.listFuturesFundingRateHistory(
-        this.settle,
-        contract,
-        { limit: 1 }
-      ), "gate");
-      const rec: any = result.body[0] || {};
-      const rate = rec.r ?? rec.funding_rate ?? rec.rate;
-      if (!Number.isFinite(observedFundingRate(rate))) throw new Error("Missing funding rate");
-      return {
-        r: rate,
-        t: rec.t ?? rec.time ?? rec.timestamp,
-      };
-    } catch (error) {
-      logger.error(`获取 ${contract} 资金费率失败:`, error as any);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取合约信息（包含持仓量等）
-   */
-  async getFundingRateHistory(contract: string, range?: { startTime?: number; endTime?: number; limit?: number }) {
-    return loadSettledFundingRates("gate", contract, range, async params => {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("funding",
-        () => this.futuresApi.listFuturesFundingRateHistory(this.settle, contract, params), "gate");
-      return result.body;
-    });
-  }
-
-  async getContractInfo(contract: string) {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("exchangeInfo", () => this.futuresApi.getFuturesContract(
-        this.settle,
-        contract
-      ), "gate");
-      // The installed SDK omits newer metadata. Read raw fields before DTO fallbacks.
-      const raw = result.response?.data;
-      const field = (snake: string, camel: string) => raw && Object.hasOwn(raw, snake)
-        ? raw[snake] : result.body[camel] ?? result.body[snake];
-      const minimum = contractNumber(field("order_size_min", "orderSizeMin"));
-      const maximum = contractNumber(field("order_size_max", "orderSizeMax"));
-      const market = contractNumber(field("market_order_size_max", "marketOrderSizeMax"));
-      const decimal = field("enable_decimal", "enableDecimal");
-      // Gate publishes the decimal lot precision via its minimum contract size.
-      // A missing capability flag must not silently fall back to integer sizing.
-      const lotSize = typeof decimal === "boolean" && Number.isFinite(minimum) && minimum > 0 &&
-        (decimal || Number.isInteger(minimum)) ? (decimal ? minimum : 1) : NaN;
-      return { ...result.body, orderSizeMin: minimum, orderSizeMax: maximum, lotSize, enableDecimal: decimal,
-        orderPriceRound: field("order_price_round", "orderPriceRound"),
-        markPrice: field("mark_price", "markPrice"), orderPriceDeviate: field("order_price_deviate", "orderPriceDeviate"),
-        marketOrderSizeMax: Number.isFinite(market) && market >= 0 ? (market === 0 ? maximum : Math.min(maximum, market)) : NaN };
-
-    } catch (error) {
-      logger.error(`获取 ${contract} 合约信息失败:`, error as any);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取白名单排行所需的全市场行情
-   */
-  async getWhitelistRankingTickers() {
-    const result = await scheduleExchangeRequest<GateApiResult<any[]>>("ticker",
-      () => this.futuresApi.listFuturesTickers(this.settle, {}), "gate");
-    return result.response?.data ?? result.body;
-  }
-
-  async getAllContracts() {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("exchangeInfo", () => this.futuresApi.listFuturesContracts(this.settle), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error("获取合约列表失败:", error as any);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取订单簿
-   */
-  async getOrderBook(contract: string, limit: number = 10) {
-    try {
-      const result = await scheduleExchangeRequest<GateApiResult<any>>("orderbook", () => this.futuresApi.listFuturesOrderBook(
-        this.settle,
-        contract,
-        { limit }
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取 ${contract} 订单簿失败:`, error as any);
-      throw error;
-    }
-  }
-
-  async getOpenInterest(contract: string): Promise<{ openInterest: number; timestamp?: number }> {
-    // Gate.io 公共API未直接提供单合约当前OI接口，这里返回占位
-    // 后续可通过导入外部数据源或交易所其他端点补齐
-    return { openInterest: 0, timestamp: Date.now() };
-  }
-
-  /**
-   * 获取历史成交记录（我的成交）
-   * 用于分析最近的交易历史和盈亏情况
-   * @param contract 合约名称（可选，不传则获取所有合约）
-   * @param limit 返回数量，默认10条
-   */
-  async getMyTrades(contract?: string, limit: number = 10) {
-    try {
-      const options: any = { limit };
-      if (contract) {
-        options.contract = contract;
+    return gatePendingOrderRisk(async (conditional, params) => {
+      if (conditional) {
+        return this.request("GET", `/futures/${this.settle}/price_orders`, {
+          status: "open",
+          limit: params.limit,
+          offset: params.offset,
+        });
       }
-      
-      // Gate.io API: 使用 getMyFuturesTrades 方法
-      // 注意：SDK 方法名可能是 getMyFuturesTrades 而不是 listMyTrades
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account", () => this.futuresApi.getMyFuturesTrades(
-        this.settle,
-        options
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取我的历史成交记录失败:`, error as any);
-      throw error;
-    }
+      return this.request("GET", `/futures/${this.settle}/orders`, {
+        status: "open",
+        limit: params.limit,
+        offset: params.offset,
+      });
+    });
   }
 
-  async getOrderByClientId(clientOrderId: string, contract: string) {
-    const order = await this.getOrder(`t-${clientOrderId}`, contract);
-    if (order?.text !== `t-${clientOrderId}` || order?.contract !== contract || !order?.id)
-      throw new Error("客户端订单标识查询结果不匹配");
-    return order;
+  // ===================== 成交、资金费、仓位历史与衍生品统计 =====================
+
+  async getMyTrades(contract?: string, limit: number = 10): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/my_trades`, {
+      ...(contract ? { contract } : {}),
+      limit: Math.min(100, Math.max(1, limit)),
+    });
+    if (!Array.isArray(rows)) return [];
+    return rows.map((t: any) => ({
+      ...t,
+      id: exchangeIdentifier(t.id ?? t.trade_id),
+      order_id: exchangeIdentifier(t.order_id),
+      contract: String(t.contract || contract || ""),
+      size: String(t.size ?? "0"),
+      price: String(t.price ?? "0"),
+      fee: String(t.fee ?? "0"),
+      time: Number(t.create_time ?? 0),
+    }));
   }
 
   async getExecutionFills(contract: string, range: ExecutionFillRange) {
-    if (this.settle !== "usdt") throw new Error("量化成交结算仅支持 USDT 线性合约");
-    return gateExecutionFills(contract, range, async params => {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account",
-        () => this.futuresApi.getMyTradesWithTimeRange(this.settle, params), "gate");
-      return result.body;
-    });
+    return gateExecutionFills(contract, range, (params) =>
+      this.request("GET", `/futures/${this.settle}/my_trades_timerange`, {
+        contract: params.contract,
+        from: params.from,
+        to: params.to,
+        limit: params.limit,
+        offset: params.offset,
+      }),
+    );
   }
 
   async getFundingPayments(range: ExecutionFillRange) {
-    if (this.settle !== "usdt") throw new Error("量化资金费核验仅支持 USDT 线性合约");
-    return gateFundingPayments(range, async params => {
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account",
-        () => this.futuresApi.listFuturesAccountBook(this.settle, params), "gate");
-      return result.body;
+    return gateFundingPayments(range, (params) =>
+      this.request("GET", `/futures/${this.settle}/account_book`, {
+        from: params.from,
+        to: params.to,
+        type: params.type,
+        limit: params.limit,
+        offset: params.offset,
+      }),
+    );
+  }
+
+  /**
+   * 使用 Gate V4 正确的用户平仓历史接口 GET /futures/usdt/position_close
+   * （彻底修复历史版本误调 listLiquidatedOrders 市场强平记录的 Bug）
+   */
+  async getPositionHistory(contract?: string, limit: number = 100, offset: number = 0): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/position_close`, {
+      ...(contract ? { contract } : {}),
+      limit: Math.min(1000, Math.max(1, limit)),
+      offset: Math.max(0, offset),
     });
+    if (!Array.isArray(rows)) return [];
+    return rows.map((p: any) => ({
+      ...p,
+      contract: String(p.contract || contract || ""),
+      side: p.side,
+      size: String(p.side === "short" ? -Math.abs(Number(p.max_size ?? 0)) : Math.abs(Number(p.max_size ?? 0))),
+      price: String(p.short_price ?? p.long_price ?? "0"),
+      pnl: String(p.pnl ?? "0"),
+      fee: String(p.pnl_fee ?? "0"),
+      fundingPnl: String(p.pnl_fund ?? "0"),
+      close_time: Number(p.time ?? 0),
+    }));
   }
 
-  /**
-   * 获取历史仓位记录（已平仓的仓位结算记录）
-   * @param contract 合约名称（可选，不传则获取所有合约）
-   * @param limit 返回数量，默认100条
-   * @param offset 偏移量，默认0，用于分页
-   */
-  async getPositionHistory(contract?: string, limit: number = 100, offset: number = 0) {
-    try {
-      const options: any = { limit, offset };
-      if (contract) {
-        options.contract = contract;
-      }
-      
-      // Gate.io API: 使用 listFuturesLiquidatedOrders 方法获取已清算仓位
-      // 注意：这个方法返回的是已清算（平仓）的仓位历史
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account", () => this.futuresApi.listFuturesLiquidatedOrders(
-        this.settle,
-        options
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取历史仓位记录失败:`, error as any);
-      throw error;
-    }
+  async getSettlementHistory(contract?: string, limit: number = 100, offset: number = 0): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/account_book`, {
+      ...(contract ? { contract } : {}),
+      limit: Math.min(1000, Math.max(1, limit)),
+      offset: Math.max(0, offset),
+    });
+    return Array.isArray(rows) ? rows : [];
   }
 
-  /**
-   * 获取历史结算记录（更详细的历史仓位信息）
-   * @param contract 合约名称（可选，不传则获取所有合约）
-   * @param limit 返回数量，默认100条
-   * @param offset 偏移量，默认0，用于分页
-   */
-  async getSettlementHistory(contract?: string, limit: number = 100, offset: number = 0) {
-    try {
-      const options: any = { limit, offset };
-      if (contract) {
-        options.contract = contract;
-      }
-      
-      // Gate.io API: 使用 listFuturesSettlementHistory 方法获取结算历史
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account", () => this.futuresApi.listFuturesSettlementHistory(
-        this.settle,
-        options
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取历史结算记录失败:`, error as any);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取已完成的订单历史
-   * @param contract 合约名称（可选）
-   * @param limit 返回数量，默认10条
-   */
-  async getOrderHistory(contract?: string, limit: number = 10) {
-    try {
-      const options: any = { limit };
-      if (contract) {
-        options.contract = contract;
-      }
-      
-      const result = await scheduleExchangeRequest<GateApiResult<any[]>>("account", () => this.futuresApi.listFuturesOrders(
-        this.settle,
-        "finished",
-        options
-      ), "gate");
-      return result.body;
-    } catch (error) {
-      logger.error(`获取订单历史失败:`, error as any);
-      throw error;
-    }
+  async getOrderHistory(contract?: string, limit: number = 10): Promise<any[]> {
+    const rows = await this.request("GET", `/futures/${this.settle}/orders`, {
+      status: "finished",
+      ...(contract ? { contract } : {}),
+      limit: Math.min(100, Math.max(1, limit)),
+    });
+    if (!Array.isArray(rows)) return [];
+    return rows.map((o: any) => this.normalizeOrder(o));
   }
 
   async getFeeRates(contract: string): Promise<{ maker: number; taker: number }> {
     const now = Date.now();
     const cached = this.feeCache.get(contract);
-    const TTL = 60_000; // 60秒缓存
-    if (cached && now - cached.ts < TTL) {
+    if (cached && now - cached.ts < 60_000) {
       return { maker: cached.maker, taker: cached.taker };
+    }
+    try {
+      const raw = await this.request("GET", `/futures/${this.settle}/fee`, { contract });
+      const entry = raw?.[contract] ?? raw;
+      const maker = Number(entry?.maker_fee ?? entry?.makerFee);
+      const taker = Number(entry?.taker_fee ?? entry?.takerFee);
+      if (Number.isFinite(maker) && Number.isFinite(taker)) {
+        this.feeCache.set(contract, { maker, taker, ts: now });
+        return { maker, taker };
+      }
+    } catch (err) {
+      logger.warn(`Gate 查询费率失败 (${contract})，使用默认费率回退: ${String(err)}`);
     }
     const fallback = { maker: 0.0002, taker: 0.0005 };
     this.feeCache.set(contract, { ...fallback, ts: now });
     return fallback;
   }
 
-  /**
-   * Rubik 多空比（按账户）- Gate 不支持，返回空数组
-   */
-  async getLongShortAccountRatio(ccy: string, period: string = "5m", begin?: number, end?: number, limit?: number): Promise<any[]> {
-    return [];
+  async getOpenInterest(contract: string): Promise<{ openInterest: number; timestamp?: number }> {
+    try {
+      const [stats, info] = await Promise.all([
+        this.request("GET", `/futures/${this.settle}/contract_stats`, { contract, limit: 1 }),
+        this.getContractInfo(contract).catch(() => null),
+      ]);
+      const latest = Array.isArray(stats) ? stats[stats.length - 1] : null;
+      if (latest) {
+        const oiContracts = Number(latest.open_interest ?? 0);
+        const mult = Number(info?.quantoMultiplier || 1);
+        const openInterest = Number.isFinite(oiContracts) && oiContracts > 0 ? oiContracts * mult : 0;
+        return { openInterest, timestamp: Number(latest.time || 0) * 1000 || Date.now() };
+      }
+    } catch (err) {
+      logger.warn(`Gate 获取 ${contract} OI 失败: ${String(err)}`);
+    }
+    return { openInterest: 0, timestamp: Date.now() };
   }
 
-  /**
-   * Rubik 多空比（按持仓）- Gate 不支持，返回空数组
-   */
-  async getLongShortPositionRatio(ccy: string, period: string = "5m", begin?: number, end?: number, limit?: number): Promise<any[]> {
-    return [];
+  private async readContractStats(ccy: string, period = "5m", begin?: number, limit = 24): Promise<any[]> {
+    const contract = ccy.endsWith("_USDT") ? ccy : `${ccy.toUpperCase()}_USDT`;
+    const rows = await this.request("GET", `/futures/${this.settle}/contract_stats`, {
+      contract,
+      interval: normalizeGateStatsInterval(period),
+      ...(begin ? { from: Math.floor(begin / 1000) } : {}),
+      limit: Math.min(100, Math.max(1, limit)),
+    });
+    return Array.isArray(rows) ? rows : [];
   }
 
-  /**
-   * Rubik 主动买卖量 - Gate 不支持，返回空数组
-   */
-  async getTakerVolume(ccy: string, instType: string = "SWAP", period: string = "5m", begin?: number, end?: number): Promise<any[]> {
-    return [];
+  async getLongShortAccountRatio(ccy: string, period: string = "5m", begin?: number, _end?: number, limit?: number): Promise<any[]> {
+    try {
+      const rows = await this.readContractStats(ccy, period, begin, limit ?? 24);
+      return rows
+        .map((r: any) => {
+          const ratio = Number(r.lsr_account ?? 0);
+          if (!Number.isFinite(ratio) || ratio <= 0) return null;
+          return {
+            ts: Number(r.time) * 1000,
+            longRatio: ratio / (1 + ratio),
+            shortRatio: 1 / (1 + ratio),
+            ratio,
+          };
+        })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async getLongShortPositionRatio(ccy: string, period: string = "5m", begin?: number, _end?: number, limit?: number): Promise<any[]> {
+    try {
+      const rows = await this.readContractStats(ccy, period, begin, limit ?? 24);
+      return rows
+        .map((r: any) => {
+          const ratio = Number(r.top_lsr_size ?? r.top_lsr_account ?? r.lsr_account ?? 0);
+          if (!Number.isFinite(ratio) || ratio <= 0) return null;
+          return {
+            ts: Number(r.time) * 1000,
+            longRatio: ratio / (1 + ratio),
+            shortRatio: 1 / (1 + ratio),
+            ratio,
+          };
+        })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async getTakerVolume(ccy: string, _instType?: string, period: string = "5m", begin?: number, _end?: number): Promise<any[]> {
+    try {
+      const rows = await this.readContractStats(ccy, period, begin, 24);
+      return rows
+        .map((r: any) => {
+          const ratio = Number(r.lsr_taker ?? 0);
+          if (!Number.isFinite(ratio) || ratio <= 0) return null;
+          return {
+            ts: Number(r.time) * 1000,
+            buyVol: ratio,
+            sellVol: 1,
+            buySellRatio: ratio,
+          };
+        })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  // ===================== 便捷开平仓辅助方法 =====================
+
+  async openLong(contract: string, size: number, leverage: number = RISK_PARAMS.MAX_LEVERAGE, price?: number) {
+    await this.setLeverage(contract, leverage);
+    return this.placeOrder({ contract, size: Math.abs(size), price, expectedLeverage: leverage });
+  }
+
+  async openShort(contract: string, size: number, leverage: number = RISK_PARAMS.MAX_LEVERAGE, price?: number) {
+    await this.setLeverage(contract, leverage);
+    return this.placeOrder({ contract, size: -Math.abs(size), price, expectedLeverage: leverage });
+  }
+
+  async closeLong(contract: string, size?: number) {
+    const positions = await this.getPositions(2, { forceRefresh: true });
+    const pos = positions.find((p: any) => p.contract === contract && Number(p.size) > 0);
+    if (!pos) throw new Error(`No long position found for ${contract}`);
+    const closeSize = size ? -Math.abs(size) : -Math.abs(Number(pos.size));
+    return this.placeOrder({ contract, size: closeSize, reduceOnly: true });
+  }
+
+  async closeShort(contract: string, size?: number) {
+    const positions = await this.getPositions(2, { forceRefresh: true });
+    const pos = positions.find((p: any) => p.contract === contract && Number(p.size) < 0);
+    if (!pos) throw new Error(`No short position found for ${contract}`);
+    const closeSize = size ? Math.abs(size) : Math.abs(Number(pos.size));
+    return this.placeOrder({ contract, size: closeSize, reduceOnly: true });
   }
 }
 
-/**
- * 全局 GATE 客户端实例（单例模式）
- */
 let gateClientInstance: GateClient | null = null;
 
-/**
- * 创建全局 GATE 客户端实例（单例模式）
- */
 export function createGateClient(): GateClient {
-  // 如果已存在实例，直接返回
-  if (gateClientInstance) {
-    return gateClientInstance;
-  }
-
+  if (gateClientInstance) return gateClientInstance;
   const apiKey = process.env.GATE_API_KEY;
   const apiSecret = process.env.GATE_API_SECRET;
-
   if (!apiKey || !apiSecret) {
     throw new Error("GATE_API_KEY 和 GATE_API_SECRET 必须在环境变量中设置");
   }
-
-  // 创建并缓存实例
   gateClientInstance = new GateClient(apiKey, apiSecret);
   return gateClientInstance;
 }

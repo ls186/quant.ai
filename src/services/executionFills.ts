@@ -116,7 +116,28 @@ export async function okxExecutionFills(contract: string, instId: string, range:
         quantity: number(r.fillSz, "fillSz"), price: number(r.fillPx, "fillPx"), fee: -number(r.fee, "fee"),
         feeCurrency: String(r.feeCcy || ""), realizedPnl: number(r.fillPnl, "fillPnl"), timestamp: number(r.fillTime, "fillTime") }), r.execType, "okx.execType"));
     }
-    if (rows.length < 100) return unique(fills, range);
+    if (rows.length < 100) {
+      const result = unique(fills, range);
+      const expected = range.expectedOrder;
+      if (!expected) return result;
+      const seenQty = result.filter(f => f.orderId === expected.id).reduce((sum, f) => sum + f.quantity, 0);
+      if (seenQty + 1e-8 >= expected.quantity) return result;
+      const orderRows = await request({ instType: "SWAP", instId, ordId: expected.id, limit: "100" });
+      if (!Array.isArray(orderRows)) throw new Error("OKX 指定订单逐笔成交格式无效");
+      const extra: ExecutionFill[] = [];
+      for (const r of orderRows) {
+        if (r.instId !== instId || id(r.ordId) !== expected.id) throw new Error("OKX 指定订单逐笔成交标识不匹配");
+        extra.push(liquidity(validate({ id: id(r.billId), orderId: id(r.ordId), contract, positionSide: r.posSide, side: r.side,
+          quantity: number(r.fillSz, "fillSz"), price: number(r.fillPx, "fillPx"), fee: -number(r.fee, "fee"),
+          feeCurrency: String(r.feeCcy || ""), realizedPnl: number(r.fillPnl, "fillPnl"), timestamp: number(r.fillTime, "fillTime") }), r.execType, "okx.execType"));
+      }
+      const orderFills = unique(extra, { startTime: range.startTime, endTime: range.endTime });
+      if (orderFills.length !== extra.length) throw new Error("OKX 指定订单逐笔成交落在查询时间窗之外");
+      const merged = unique([...result, ...orderFills], range);
+      const mergedQty = merged.filter(f => f.orderId === expected.id).reduce((sum, f) => sum + f.quantity, 0);
+      if (mergedQty + 1e-8 < expected.quantity) throw new Error("OKX 指定订单的逐笔成交数量未达到已确认数量");
+      return merged;
+    }
     after = id(rows.at(-1).billId);
     if (cursors.has(after)) throw new Error("成交分页游标未前进");
     cursors.add(after);
@@ -136,13 +157,13 @@ export async function gateExecutionFills(contract: string, range: ExecutionFillR
       const size = number(r.size, "size"), close = number(r.closeSize ?? r.close_size, "close_size");
       if (number(r.pointFee ?? r.point_fee, "point_fee") !== 0) throw new Error("点卡手续费尚需账单折算，不能按零费用结算");
       if (close !== 0 && close !== size) throw new Error("混合开平仓成交不能自动归属逻辑仓位");
-      fills.push(liquidity(validate({ id: id(r.tradeId ?? r.trade_id), orderId: id(r.orderId ?? r.order_id), contract,
+      fills.push(liquidity(validate({ id: id(r.tradeId ?? r.trade_id ?? r.id), orderId: id(r.orderId ?? r.order_id), contract,
         positionSide: close === 0 ? (size > 0 ? "long" : "short") : (size > 0 ? "short" : "long"), side: size > 0 ? "buy" : "sell",
         quantity: Math.abs(size), price: number(r.price, "price"), fee: number(r.fee, "fee"), feeCurrency: "USDT",
         timestamp: Math.round(number(r.createTime ?? r.create_time, "create_time") * 1000) }), r.role, "gate.role"));
     }
     if (rows.length < 100) return unique(fills, range);
-    const fingerprint = rows.map(r => id(r.tradeId ?? r.trade_id)).join(",");
+    const fingerprint = rows.map(r => id(r.tradeId ?? r.trade_id ?? r.id)).join(",");
     if (pages.has(fingerprint)) throw new Error("成交分页未前进");
     pages.add(fingerprint);
   }

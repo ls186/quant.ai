@@ -30,12 +30,15 @@ import { loadSettledFundingRates } from "./fundingRateHistory";
 /**
  * OKX API 客户端封装
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "crypto";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
+import { recordExecutionClock } from "./executionClockEvidence";
 import { recordOkxRead } from "./readProvenance";
 import { okxExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { okxFundingPayments } from "./fundingPayments";
 import { readOkxPositionHistory } from "./okxPositionHistory";
-import { okxPendingOrderRisk } from "./pendingOrderRisk";
+import { okxPendingOrderRisk, OKX_PENDING_ALGO_TYPES } from "./pendingOrderRisk";
 import { okxProtectiveStop } from "./protectiveStopDetails";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { createLogger } from "../utils/loggerUtils";
@@ -44,7 +47,7 @@ import { incMetric } from "../utils/metrics";
 import { RISK_PARAMS } from "../config/riskParams";
 import { getOkxWebSocketClient } from "./okxWebSocket";
 import { exchangeRateLimiter, noteExchangeRateLimit, type ExchangeEndpointGroup } from "./exchangeRateLimiter";
-import { getOkxRestBaseUrl, getOkxRestFallbackBaseUrls } from "./okxEndpointConfig";
+import { getOkxPrivateRestBaseUrl, getOkxRestBaseUrl, getOkxRestFallbackBaseUrls } from "./okxEndpointConfig";
 import { okxFetch } from "./okxHttpFetch";
 
 const logger = createLogger({
@@ -53,21 +56,15 @@ const logger = createLogger({
 });
 
 function classifyOkxEndpoint(endpoint: string, method: string): ExchangeEndpointGroup {
-  if (endpoint.includes("/market/tickers")) return "ticker";
-  if (endpoint.includes("/public/instruments")) return "exchangeInfo";
+  const upperMethod = method.toUpperCase();
+  if (endpoint.includes("/market/ticker") || endpoint.includes("/public/mark-price") || endpoint.includes("/market/index-tickers")) return "ticker";
+  if (endpoint.includes("/public/instruments") || endpoint.includes("/public/position-tiers")) return "exchangeInfo";
   if (endpoint.includes("/market/candles") || endpoint.includes("/market/history-candles")) return "candles";
   if (endpoint.includes("/market/books")) return "orderbook";
   if (endpoint.includes("/public/funding-rate")) return "funding";
   if (endpoint.includes("/public/open-interest")) return "openInterest";
   if (endpoint.includes("/account/") || endpoint.includes("/positions")) return "account";
-  if (method.toUpperCase() === "GET" && (
-    endpoint === "/api/v5/trade/orders-pending" ||
-    endpoint === "/api/v5/trade/orders-algo-pending" ||
-    endpoint === "/api/v5/trade/order" ||
-    endpoint === "/api/v5/trade/order-algo" ||
-    endpoint === "/api/v5/trade/orders-algo-history"
-  ))
-    return "pendingOrders";
+  if (upperMethod === "GET" && endpoint.includes("/trade/")) return "pendingOrders";
   if (endpoint.includes("/trade/")) return "trading";
   return "other";
 }
@@ -82,7 +79,53 @@ function isUsdtSwapInstId(instId: unknown): boolean {
   return String(instId || "").toUpperCase().endsWith("-USDT-SWAP");
 }
 
-const OKX_TRANSIENT_ERROR_CODES = new Set(["50001", "50004", "50026"]);
+function isValidOkxClientOrderId(id: string): boolean {
+  return /^[a-zA-Z0-9]{1,32}$/.test(id);
+}
+
+function normalizeOkxBar(interval: string): string {
+  const raw = String(interval || "5m").trim();
+  const map: Record<string, string> = {
+    "1m": "1m", "3m": "3m", "5m": "5m", "15m": "15m", "30m": "30m",
+    "1h": "1H", "1H": "1H", "2h": "2H", "2H": "2H", "4h": "4H", "4H": "4H",
+    "6h": "6H", "6H": "6H", "12h": "12H", "12H": "12H",
+    "1d": "1D", "1D": "1D", "1w": "1W", "1W": "1W", "1M": "1M",
+  };
+  return map[raw] || raw;
+}
+
+function parseOkxRubikRatioRows(data: unknown): Array<{ ts: number; longRatio: number; shortRatio: number; ratio: number }> {
+  if (!Array.isArray(data)) return [];
+  const parsed: Array<{ ts: number; longRatio: number; shortRatio: number; ratio: number }> = [];
+  for (const row of data) {
+    if (Array.isArray(row) && row.length >= 2) {
+      const ts = Number.parseInt(String(row[0]), 10);
+      const lsRatio = Number.parseFloat(String(row[1]));
+      if (!Number.isFinite(ts) || !Number.isFinite(lsRatio) || lsRatio < 0) continue;
+      // OKX Rubik returns [ts, long/short ratio]; derive normalized longRatio & shortRatio summing to 1.
+      const longShare = lsRatio / (1 + lsRatio);
+      const shortShare = 1 / (1 + lsRatio);
+      parsed.push({ ts, longRatio: longShare, shortRatio: shortShare, ratio: lsRatio });
+      continue;
+    }
+    if (row && typeof row === "object") {
+      const rec = row as Record<string, any>;
+      const ts = Number.parseInt(String(rec.ts || rec.timestamp || Date.now()), 10);
+      const longR = Number.parseFloat(String(rec.longRatio || rec.long || rec.buyRatio || "0"));
+      const shortR = Number.parseFloat(String(rec.shortRatio || rec.short || rec.sellRatio || "0"));
+      const ratio = Number.isFinite(longR) && Number.isFinite(shortR) && (longR + shortR) > 0
+        ? longR / (longR + shortR)
+        : Number.parseFloat(String(rec.ratio || "0"));
+      parsed.push({ ts, longRatio: Number.isFinite(longR) ? longR : 0, shortRatio: Number.isFinite(shortR) ? shortR : 0, ratio: Number.isFinite(ratio) ? ratio : 0 });
+    }
+  }
+  return parsed.sort((a, b) => a.ts - b.ts);
+}
+
+const OKX_TRANSIENT_ERROR_CODES = new Set(["50001", "50004", "50013", "50014", "50026"]);
+const OKX_PREPARATION_MAX_AGE_MS = 2000;
+const OKX_CONTRACT_INFO_TTL_MS = 60_000;
+const OKX_CONTRACT_INFO_STALE_TTL_MS = 600_000;
 
 class OkxOrderDetailsBusyError extends ExchangeReadUnavailableError {
   constructor() { super("OKX GET /api/v5/trade/order: Systems are busy (code: 50013)"); }
@@ -131,7 +174,26 @@ function sleep(ms: number): Promise<void> {
 }
 
 export class OkxClient {
+  readonly capabilities = getExchangeCapabilities("okx");
+  private modeSetupTail: Promise<unknown> = Promise.resolve();
+  private preparationGeneration = 0;
+  private readonly preparedSubmission = new AsyncLocalStorage<{
+    key: string;
+    contract: string;
+    metadata: any;
+    configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
+    requestedAt: number;
+    generation: number;
+    consumed: boolean;
+  }>();
+  private timeOffset: number | null = null;
+  private timeOffsetUpdatedAt = 0;
+  private contractInfoCache: Map<string, { data: any; ts: number }> = new Map();
+
   async placeProtectiveStop(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
+    if (clientOrderId !== undefined && !isValidOkxClientOrderId(clientOrderId)) {
+      throw new OrderNotSubmittedError(`OKX 保护单客户端标识不合规: ${clientOrderId}`);
+    }
     const rows = await this.request("POST", "/api/v5/trade/order-algo", undefined, {
       instId: this.toOkxContract(contract), tdMode: "cross", side: side === "long" ? "sell" : "buy",
       posSide: side, ordType: "conditional", closeFraction: "1",
@@ -151,7 +213,8 @@ export class OkxClient {
       if (!Array.isArray(rows)) throw new Error("OKX 保护单列表格式无效");
       for (const row of rows) {
         if (row.instId !== instId) throw new Error("OKX 保护单列表合约不一致");
-        if (row.posSide === side && row.closeFraction === "1") {
+        const hasStopTrigger = row.slTriggerPx !== undefined && row.slTriggerPx !== "" && Number(row.slTriggerPx) > 0;
+        if (row.posSide === side && row.closeFraction === "1" && hasStopTrigger) {
           const id = exchangeIdentifier(row.algoId);
           if (ids.has(id)) throw new Error("OKX 保护单分页重复");
           ids.add(id);
@@ -169,12 +232,15 @@ export class OkxClient {
     return details.active ? details : null;
   }
 
-  /** Tighten the existing order in place; a rejected amendment must not cancel coverage. */
+  /** Amend the existing protective stop in place without cancelling coverage on failure. */
   async amendProtectiveStop(contract: string, orderId: string, side: "long" | "short", price: number, requestId: string) {
+    if (!isValidOkxClientOrderId(requestId)) {
+      throw new Error(`OKX 原生止损改单请求标识不合规: ${requestId}`);
+    }
     const current = await this.getProtectiveStop(contract, orderId);
     if (!current?.active || current.side !== side || !current.closeAll || !current.reduceOnly || !current.markPrice || !current.stopMarket ||
-        !Number.isFinite(price) || price <= 0 || !current.triggerPrice || (side === "long" ? price < current.triggerPrice : price > current.triggerPrice))
-      throw new Error("OKX 原单不满足保留保护并收紧止损的条件");
+        !Number.isFinite(price) || price <= 0 || !current.triggerPrice)
+      throw new Error("OKX 原单不满足保留保护并修改止损的条件");
     const rows = await this.request("POST", "/api/v5/trade/amend-algos", undefined, {
       instId: this.toOkxContract(contract), algoId: orderId, reqId: requestId, cxlOnFail: false,
       newSlTriggerPx: formatOrderDecimal(price), newSlTriggerPxType: "mark", newSlOrdPx: "-1",
@@ -193,16 +259,15 @@ export class OkxClient {
     if (details) return details;
     // A missing detail receipt (including 51603) does not prove cancellation.
     // Query history by exact algoId; never infer a terminal state from an empty list.
-    // https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-get-algo-order-history
     const scope = { ordType: "conditional", instId: this.toOkxContract(contract) };
     const history = await this.request("GET", "/api/v5/trade/orders-algo-history", { ...scope, algoId: orderId });
     const exact = okxProtectiveStop(history, contract, orderId);
     if (exact) return exact;
     // The exact index can temporarily lag after a trigger. Read one page per terminal state.
     for (const state of ["effective", "canceled", "order_failed"]) {
-      const rows = await this.request("GET", "/api/v5/trade/orders-algo-history", { ...scope, state, limit: "20" });
-      if (!Array.isArray(rows)) throw new Error("OKX 保护单历史列表格式异常");
-      const matches = rows.filter(row => row?.algoId === orderId);
+      const stateRows = await this.request("GET", "/api/v5/trade/orders-algo-history", { ...scope, state, limit: "100" });
+      if (!Array.isArray(stateRows)) throw new Error("OKX 保护单历史列表格式异常");
+      const matches = stateRows.filter(row => row?.algoId === orderId);
       if (matches.some(row => row.state !== state)) throw new Error("OKX 保护单历史状态不一致");
       const terminal = okxProtectiveStop(matches, contract, orderId);
       if (terminal) return terminal;
@@ -213,6 +278,93 @@ export class OkxClient {
   async cancelProtectiveStop(contract: string, orderId: string): Promise<void> {
     const rows = await this.request("POST", "/api/v5/trade/cancel-algos", undefined, [{ instId: this.toOkxContract(contract), algoId: orderId }]);
     if (rows[0]?.sCode && rows[0].sCode !== "0") throw new Error(`OKX 撤销保护单失败: ${rows[0].sMsg}`);
+  }
+
+  /**
+   * OKX 同方向只允许存在 1 张 closeFraction="1" 的 conditional 止盈止损单（否则报 51088）。
+   * 为确保原生止盈与原生止损完全解耦（撤改止盈绝不干扰止损），OKX 原生止盈采用
+   * ordType="trigger" + reduceOnly=true + mark 触发价 + 市价(orderPx="-1")。
+   */
+  async placeNativeTakeProfit(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
+    if (clientOrderId !== undefined && !isValidOkxClientOrderId(clientOrderId)) {
+      throw new OrderNotSubmittedError(`OKX 止盈单客户端标识不合规: ${clientOrderId}`);
+    }
+    const positions = await this.getPositions(1, { forceRefresh: true });
+    const matchedPos = positions.find(
+      (p: any) =>
+        p.contract === contract &&
+        ((side === "long" && Number(p.size) > 0) || (side === "short" && Number(p.size) < 0)),
+    );
+    const posSize = matchedPos ? Math.abs(Number(matchedPos.size)) : 0;
+    if (!Number.isFinite(posSize) || posSize <= 0) {
+      throw new ProtectiveStopPositionMissingError("OKX 止盈挂单时同向持仓不存在");
+    }
+    const rows = await this.request("POST", "/api/v5/trade/order-algo", undefined, {
+      instId: this.toOkxContract(contract),
+      tdMode: "cross",
+      side: side === "long" ? "sell" : "buy",
+      posSide: side,
+      ordType: "trigger",
+      sz: formatOrderDecimal(posSize),
+      triggerPx: formatOrderDecimal(triggerPrice),
+      triggerPxType: "mark",
+      orderPx: "-1",
+      reduceOnly: true,
+      ...(clientOrderId ? { algoClOrdId: clientOrderId } : {}),
+    });
+    if (!rows[0]?.algoId || (rows[0].sCode && rows[0].sCode !== "0")) {
+      throw new Error(`OKX 原生止盈单失败: ${rows[0]?.sMsg || "missing algoId"} (sCode: ${rows[0]?.sCode || ""})`);
+    }
+    return exchangeIdentifier(rows[0].algoId);
+  }
+
+  async findNativeTakeProfit(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null> {
+    const instId = this.toOkxContract(contract);
+    const expectedSide = side === "long" ? "sell" : "buy";
+    const matches: any[] = [];
+    let after: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const rows = await this.request("GET", "/api/v5/trade/orders-algo-pending", {
+        instType: "SWAP",
+        instId,
+        ordType: "trigger",
+        limit: "100",
+        ...(after ? { after } : {}),
+      });
+      if (!Array.isArray(rows)) throw new Error("OKX 原生止盈列表格式无效");
+      for (const row of rows) {
+        if (row.instId !== instId) continue;
+        const tpPrice = Number(row.triggerPx);
+        const isReduce = row.reduceOnly === "true" || row.reduceOnly === true;
+        if (
+          row.posSide === side &&
+          row.side === expectedSide &&
+          isReduce &&
+          row.triggerPxType === "mark" &&
+          Number.isFinite(tpPrice) &&
+          tpPrice > 0
+        ) {
+          matches.push(row);
+        }
+      }
+      if (rows.length < 100) break;
+      const next = exchangeIdentifier(rows.at(-1)?.algoId);
+      if (next === after) break;
+      after = next;
+    }
+    if (!matches.length) return null;
+    const preferred = matches.find((r) => String(r.algoClOrdId || "").startsWith("tp")) || matches[0];
+    return {
+      id: exchangeIdentifier(preferred.algoId),
+      contract,
+      side,
+      triggerPrice: Number(preferred.triggerPx),
+      active: preferred.state === "live" || preferred.state === "pause",
+    };
+  }
+
+  async cancelNativeTakeProfit(contract: string, orderId: string): Promise<void> {
+    await this.cancelProtectiveStop(contract, orderId);
   }
   private readonly apiKey: string;
   private readonly apiSecret: string;
@@ -338,7 +490,7 @@ export class OkxClient {
       headers["x-simulated-trading"] = "1";
     }
     
-    let url = this.baseUrl + requestPath;
+    let url = (isPublicEndpoint ? this.baseUrl : getOkxPrivateRestBaseUrl()) + requestPath;
     // 中文注释：备用域名列表（用于 ENOTFOUND/DNS 问题时回退）
     const fallbackHosts = getOkxRestFallbackBaseUrls();
     
@@ -350,10 +502,13 @@ export class OkxClient {
     for (let i = 0; i <= maxRetries; i++) {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
+        if (!isPublicEndpoint) {
+          await this.ensureTimeOffset();
+        }
         await exchangeRateLimiter.acquire("okx", endpointGroup);
         await checkOrderBeforeSend(beforeSend);
         if (!isPublicEndpoint) {
-          const timestamp = new Date().toISOString();
+          const timestamp = new Date(Date.now() + (this.timeOffset ?? 0)).toISOString();
           headers["OK-ACCESS-TIMESTAMP"] = timestamp;
           headers["OK-ACCESS-SIGN"] = this.sign(timestamp, method, requestPath, bodyStr);
         }
@@ -386,7 +541,7 @@ export class OkxClient {
         const responseCode = String(data?.code ?? "");
         if (methodUpper === "GET") recordOkxRead({url,path:endpoint,publicEndpoint:isPublicEndpoint,testnet:this.isTestnet,
           startedAt:readStartedAt,receivedAt:Date.now(),status:response.status,code:responseCode,instrument:params?.instId});
-        if (this.isTestnet && methodUpper === "GET" && endpoint === "/api/v5/trade/order" && responseCode === "50013")
+        if (methodUpper === "GET" && endpoint === "/api/v5/trade/order" && responseCode === "50013")
           throw new OkxOrderDetailsBusyError();
         // 针对 429/50011 的限流处理：遵循 Retry-After 或指数退避后重试
         const isRateLimited = response.status === 429 || responseCode === "50011";
@@ -414,12 +569,18 @@ export class OkxClient {
             (endpoint === "/api/v5/trade/orders-algo-history" && params?.algoId && params?.instId &&
               params?.ordType === "conditional" && !params?.state && Array.isArray(data.data) && data.data.length === 0))) return [];
         if (response.status === 200 && responseCode === "51603" && methodUpper === "GET"
-          && endpoint === "/api/v5/trade/order" && params?.instId && params?.clOrdId && !params?.ordId)
-          throw new OrderLookupNotFoundError("okx", this.toGateContract(params.instId), params.clOrdId);
+          && endpoint === "/api/v5/trade/order" && params?.instId && (params?.clOrdId || params?.ordId))
+          throw new OrderLookupNotFoundError("okx", this.toGateContract(params.instId), String(params.clOrdId || params.ordId));
         // 其他业务错误：抛出
         if (responseCode !== "0") {
           const rejected=confirmedOkxPriceRejection(response.status,methodUpper,endpoint,body,data);
           if(rejected)throw rejected;
+          // OKX Post-Only 订单触发立即成交而被交易所拒单，明确未挂出也未成交
+          if (response.status === 200 && responseCode === "1" && methodUpper === "POST" && endpoint === "/api/v5/trade/order" &&
+              body?.ordType === "post_only" && Array.isArray(data.data) && data.data.length === 1 && !data.data[0]?.ordId &&
+              ["51008", "51121", "51094"].includes(String(data.data[0]?.sCode || ""))) {
+            throw new OrderNotSubmittedError(`OKX Post-Only 挂单立即吃单被拒 (sCode: ${data.data[0].sCode}): ${data.data[0].sMsg || ""}`);
+          }
           if (protectiveAmendSide && response.status === 200 && responseCode === "1" &&
               methodUpper === "POST" && endpoint === "/api/v5/trade/amend-algos" && body?.cxlOnFail === false &&
               Array.isArray(data.data) && data.data.length === 1) {
@@ -468,11 +629,14 @@ export class OkxClient {
       } catch (error: any) {
         clearTimeout(timeout);
         lastError = error;
+        const causeCode = String(error?.cause?.code || "");
         const isNetworkError =
           error?.name === "TypeError" ||
+          error?.name === "TimeoutError" ||
           (typeof error?.message === "string" && error.message.includes("fetch failed")) ||
           error?.name === "AbortError" ||
-          (typeof error?.message === "string" && error.message.includes("socket disconnected"));
+          (typeof error?.message === "string" && error.message.includes("socket disconnected")) ||
+          ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"].includes(causeCode);
         // 中文注释：DNS/ENOTFOUND回退到备用域名
         const causeText = `${error?.cause?.code || ""} ${error?.cause?.message || ""}`;
         const errorText = `${error?.message || ""} ${causeText}`;
@@ -509,6 +673,175 @@ export class OkxClient {
     }
     logger.error(`OKX API 请求失败（${maxRetries}次重试）: ${method} ${endpoint}`, lastError);
     throw lastError;
+  }
+
+  private async ensureTimeOffset(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && this.timeOffset !== null && now - this.timeOffsetUpdatedAt < 60_000) return;
+    try {
+      const requestedAt = Date.now();
+      const privateBase = getOkxPrivateRestBaseUrl();
+      const response = await okxFetch(`${privateBase}/api/v5/public/time`, {
+        method: "GET",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) return;
+      const payload = await response.json() as { code?: string; data?: Array<{ ts?: string }> };
+      const receivedAt = Date.now();
+      const serverTime = Number(payload?.data?.[0]?.ts);
+      if (payload?.code === "0" && Number.isFinite(serverTime) && serverTime > 0) {
+        this.timeOffset = serverTime - receivedAt;
+        this.timeOffsetUpdatedAt = receivedAt;
+        recordExecutionClock(this, {
+          exchange: "okx",
+          host: privateBase,
+          testnet: this.isTestnet,
+          requestedAt,
+          receivedAt,
+          serverTime,
+        });
+      }
+    } catch {
+      if (this.timeOffset === null) this.timeOffset = 0;
+    }
+  }
+
+  async getLeverageBrackets(contract: string): Promise<Array<{ initialLeverage: number; notionalFloor: number; notionalCap: number }>> {
+    const instId = this.toOkxContract(contract);
+    const instFamily = instId.replace(/-SWAP$/i, "");
+    const rows = await this.request("GET", "/api/v5/public/position-tiers", {
+      instType: "SWAP",
+      tdMode: "cross",
+      instFamily,
+      instId,
+    });
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error(`OKX 仓位档位列表为空: ${contract}`);
+    }
+    const info = await this.getContractInfo(contract).catch(() => null);
+    const ctVal = Number(info?.quantoMultiplier || 0);
+    const ticker = ctVal > 0 ? await this.request("GET", "/api/v5/public/mark-price", { instType: "SWAP", instId }).catch(() => null) : null;
+    const markPx = Number(Array.isArray(ticker) ? ticker[0]?.markPx : 0);
+    const unitUsd = ctVal > 0 && markPx > 0 ? ctVal * markPx : 1;
+    return rows.map((row: any) => {
+      const maxLever = Math.floor(Number(row.maxLever));
+      const minSz = Number(row.minSz || 0);
+      const maxSz = Number(row.maxSz || 0);
+      if (!Number.isInteger(maxLever) || maxLever < 1 || !Number.isFinite(minSz) || !Number.isFinite(maxSz) || maxSz <= minSz) {
+        throw new Error(`OKX 仓位档位数据无效: ${contract}`);
+      }
+      return {
+        initialLeverage: maxLever,
+        notionalFloor: minSz * unitUsd,
+        notionalCap: maxSz * unitUsd,
+      };
+    });
+  }
+
+  async getTradingConfiguration(contract: string): Promise<{ hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number }> {
+    const instId = this.toOkxContract(contract);
+    const [configRows, leverRows] = await Promise.all([
+      this.request("GET", "/api/v5/account/config"),
+      this.request("GET", "/api/v5/account/leverage-info", { instId, mgnMode: "cross" }),
+    ]);
+    if (!Array.isArray(configRows) || configRows.length < 1 || typeof configRows[0]?.posMode !== "string") {
+      throw new Error("OKX 账户配置响应无效");
+    }
+    if (!Array.isArray(leverRows) || leverRows.length < 1) {
+      throw new Error(`OKX 杠杆配置响应无效: ${contract}`);
+    }
+    const matched = leverRows.find((r: any) => r?.instId === instId && r?.mgnMode === "cross") || leverRows[0];
+    if (matched?.instId !== instId) {
+      throw new Error(`OKX 杠杆配置合约不匹配: expected=${instId}, actual=${matched?.instId}`);
+    }
+    const leverage = Number(matched.lever);
+    if (!Number.isInteger(leverage) || leverage < 1 || leverage > 150) {
+      throw new Error(`OKX 当前杠杆无效: ${matched.lever}`);
+    }
+    let maxNotionalValue = Number.MAX_SAFE_INTEGER;
+    try {
+      const brackets = await this.getLeverageBrackets(contract);
+      const eligible = brackets.filter((b) => b.initialLeverage >= leverage);
+      if (eligible.length > 0) {
+        maxNotionalValue = Math.max(...eligible.map((b) => b.notionalCap));
+      }
+    } catch {
+      // Position tiers are best-effort for maxNotionalValue; leverage & hedge mode remain strict.
+    }
+    return {
+      hedgeMode: configRows[0].posMode === "long_short_mode",
+      marginType: matched.mgnMode === "isolated" ? "ISOLATED" : "CROSSED",
+      leverage,
+      maxNotionalValue,
+    };
+  }
+
+  private preparationKey(params: { contract: string; size: number; price?: number; tif?: string; reduceOnly?: boolean; expectedLeverage?: number }): string {
+    return JSON.stringify([
+      params.contract,
+      params.size,
+      params.price ?? null,
+      String(params.tif || "").trim().toLowerCase(),
+      Boolean(params.reduceOnly),
+      params.expectedLeverage ?? null,
+    ]);
+  }
+
+  private assertPreparationFresh(prepared: { requestedAt: number; generation: number }): void {
+    const age = Date.now() - prepared.requestedAt;
+    if (prepared.generation !== this.preparationGeneration || age < 0 || age >= OKX_PREPARATION_MAX_AGE_MS) {
+      throw new OrderNotSubmittedError(`OKX 下单准备快照已过期或配置已变更 (age=${age}ms)`);
+    }
+  }
+
+  async withOrderPreparation<T>(
+    params: { contract: string; size: number; price?: number; tif?: string; reduceOnly?: boolean; expectedLeverage?: number },
+    submit: () => Promise<T>,
+    _finalReads?: "quant" | "cadence",
+  ): Promise<T> {
+    if (this.preparedSubmission.getStore()) {
+      throw new OrderNotSubmittedError("OKX 不允许嵌套调用 withOrderPreparation");
+    }
+    const tif = String(params.tif || "").trim().toLowerCase();
+    if (params.reduceOnly || !["ioc", "gtx", "post_only", "poc"].includes(tif) || !(Number(params.price) > 0) || !Number.isInteger(params.expectedLeverage)) {
+      throw new OrderNotSubmittedError("OKX withOrderPreparation 仅支持带限价和明确杠杆的新开仓 IOC/Post-Only 委托");
+    }
+    await Promise.all([
+      exchangeRateLimiter.acquire("okx", "exchangeInfo"),
+      exchangeRateLimiter.acquire("okx", "account"),
+      exchangeRateLimiter.acquire("okx", "trading"),
+    ]);
+    const generation = this.preparationGeneration;
+    const requestedAt = Date.now();
+    let configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
+    let metadata: any;
+    try {
+      const [cfg, info] = await Promise.all([
+        this.getTradingConfiguration(params.contract),
+        this.getContractInfo(params.contract, true),
+        this.assertTradingInstrumentAvailable(params.contract),
+      ]);
+      configuration = cfg;
+      metadata = info;
+    } catch (error) {
+      throw error instanceof OrderNotSubmittedError ? error : new OrderNotSubmittedError(error);
+    }
+    if (!configuration.hedgeMode || configuration.marginType !== "CROSSED" || configuration.leverage !== params.expectedLeverage) {
+      throw new OrderNotSubmittedError(
+        `OKX 账户交易配置与预期不符: hedgeMode=${configuration.hedgeMode}, marginType=${configuration.marginType}, leverage=${configuration.leverage}, expected=${params.expectedLeverage}`,
+      );
+    }
+    const prepared = {
+      key: this.preparationKey(params),
+      contract: params.contract,
+      metadata,
+      configuration,
+      requestedAt,
+      generation,
+      consumed: false,
+    };
+    this.assertPreparationFresh(prepared);
+    return this.preparedSubmission.run(prepared, submit);
   }
 
   /**
@@ -661,16 +994,24 @@ export class OkxClient {
         }
         
         if (ticker) {
-          // 转换为 Gate 格式的返回值
+          const cachedMark = typeof (wsClient as any).getCachedMarkPrice === "function"
+            ? (wsClient as any).getCachedMarkPrice(instId)
+            : null;
+          const open24h = parseFloat(ticker.open24h);
+          const lastVal = parseFloat(ticker.last);
+          const changePct = Number.isFinite(open24h) && open24h > 0 && Number.isFinite(lastVal)
+            ? (((lastVal - open24h) / open24h) * 100).toFixed(2)
+            : "0";
           return {
             contract,
             last: ticker.last,
-            markPrice: ticker.idxPx, // OKX 使用 idxPx 作为指数价格
-            indexPrice: ticker.idxPx,
+            markPrice: cachedMark?.markPx || ticker.markPx || "0",
+            indexPrice: ticker.idxPx || "0",
             high24h: ticker.high24h,
             low24h: ticker.low24h,
             volume24h: ticker.vol24h,
-            changePercentage: ((parseFloat(ticker.last) - parseFloat(ticker.open24h)) / parseFloat(ticker.open24h) * 100).toFixed(2),
+            quoteVolume24h: ticker.volCcy24h && Number.isFinite(lastVal) ? String(parseFloat(ticker.volCcy24h) * lastVal) : undefined,
+            changePercentage: changePct,
           };
         }
       } catch (error) {
@@ -685,107 +1026,84 @@ export class OkxClient {
       }
     }
     
-    // 降级到 REST API
-    let lastError: any;
-    for (let i = 0; i <= retries; i++) {
-      try {
-        const data = await this.request("GET", "/api/v5/market/ticker", {
-          instId,
-        });
-        
-        if (!data || data.length === 0) {
-          throw new Error("No ticker data returned");
-        }
-        
-        const ticker = data[0];
-        
-        // 转换为 Gate 格式的返回值
-        return {
-          contract,
-          last: ticker.last,
-          markPrice: ticker.idxPx, // OKX 使用 idxPx 作为指数价格
-          indexPrice: ticker.idxPx,
-          high24h: ticker.high24h,
-          low24h: ticker.low24h,
-          volume24h: ticker.vol24h,
-          changePercentage: ((parseFloat(ticker.last) - parseFloat(ticker.open24h)) / parseFloat(ticker.open24h) * 100).toFixed(2),
-        };
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取 ${contract} 价格失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1)));
-        }
-      }
+    // 降级到 REST API（重试统一由 request 管理，避免嵌套重试放大）
+    const [data, markRows] = await Promise.all([
+      this.request("GET", "/api/v5/market/ticker", { instId }),
+      this.request("GET", "/api/v5/public/mark-price", { instType: "SWAP", instId }).catch(() => null),
+    ]);
+    if (!data || data.length === 0) {
+      throw new Error("No ticker data returned");
     }
-    
-    logger.error(`获取 ${contract} 价格失败（${retries}次重试）:`, lastError);
-    throw lastError;
+    const ticker = data[0];
+    const markPx = Array.isArray(markRows) && markRows[0]?.markPx ? String(markRows[0].markPx) : "0";
+    const open24h = parseFloat(ticker.open24h);
+    const lastVal = parseFloat(ticker.last);
+    const changePct = Number.isFinite(open24h) && open24h > 0 && Number.isFinite(lastVal)
+      ? (((lastVal - open24h) / open24h) * 100).toFixed(2)
+      : "0";
+    return {
+      contract,
+      last: ticker.last,
+      markPrice: markPx,
+      indexPrice: "0",
+      high24h: ticker.high24h,
+      low24h: ticker.low24h,
+      volume24h: ticker.vol24h,
+      quoteVolume24h: ticker.volCcy24h && Number.isFinite(lastVal) ? String(parseFloat(ticker.volCcy24h) * lastVal) : undefined,
+      changePercentage: changePct,
+    };
   }
 
   /**
-   * 获取合约K线数据（带重试机制）
-   * K线数据使用 REST API 获取，因为需要获取历史数据
+   * 获取合约K线数据
    */
   async getFuturesCandles(
     contract: string,
     interval: string = "5m",
     limit: number = 100,
-    retries: number = 2,
+    _retries: number = 2,
     range?: { startTime?: number; endTime?: number }
   ): Promise<any[]> {
     const instId = this.toOkxContract(contract);
     await this.assertContractExists(contract, instId);
     
-    // 转换时间周期格式: Gate (5m) -> OKX (5m)
     // OKX 支持: 1m, 3m, 5m, 15m, 30m, 1H, 2H, 4H, 6H, 12H, 1D, 1W, 1M
-    let bar = interval;
-    if (interval === "1h") bar = "1H";
-    else if (interval === "4h") bar = "4H";
-    else if (interval === "1d") bar = "1D";
+    const bar = normalizeOkxBar(interval);
 
     if (range?.startTime || range?.endTime || limit > 300) {
       const desiredLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 100)));
       const startTime = Number.isFinite(range?.startTime) ? Math.floor(Number(range?.startTime)) : 0;
       let cursorEnd = Number.isFinite(range?.endTime) ? Math.floor(Number(range?.endTime)) : Date.now();
       const out: any[] = [];
-      let lastRangeError: any;
-      for (let page = 0; page < Math.ceil(desiredLimit / 300) + 2 && out.length < desiredLimit && cursorEnd > startTime; page++) {
-        for (let i = 0; i <= retries; i++) {
-          try {
-            const data = await this.request("GET", "/api/v5/market/history-candles", {
-              instId,
-              bar,
-              limit: Math.min(300, desiredLimit - out.length),
-              after: String(cursorEnd),
-            });
-            const mapped = (data || []).map((candle: string[]) => ({
-              t: parseInt(candle[0]) / 1000,
-              o: candle[1],
-              h: candle[2],
-              l: candle[3],
-              c: candle[4],
-              v: candle[5],
-              sum: candle[7],
-              confirm: candle[8],
-            }));
-            const filtered = mapped.filter((c: any) => {
-              const ts = Number(c.t) * 1000;
-              return ts >= startTime && ts <= cursorEnd;
-            });
-            out.push(...filtered);
-            const oldestMs = Math.min(...mapped.map((c: any) => Number(c.t) * 1000).filter((n: number) => Number.isFinite(n)));
-            cursorEnd = Number.isFinite(oldestMs) && oldestMs < cursorEnd ? oldestMs - 1 : startTime;
-            break;
-          } catch (error) {
-            lastRangeError = error;
-            if (i < retries) {
-              logger.warn(`OKX历史K线分页获取 ${contract} ${bar} 失败，重试 ${i + 1}/${retries}...`);
-              await new Promise(resolve => setTimeout(resolve, 300 * (i + 1)));
-            }
-          }
-        }
-        if (lastRangeError && out.length === 0) throw lastRangeError;
+      // OKX /market/history-candles 单页硬上限为 100 条
+      const maxPages = Math.min(256, Math.ceil(desiredLimit / 100) + 4);
+      for (let page = 0; page < maxPages && out.length < desiredLimit && cursorEnd > startTime; page++) {
+        const data = await this.request("GET", "/api/v5/market/history-candles", {
+          instId,
+          bar,
+          limit: Math.min(100, desiredLimit - out.length),
+          after: String(cursorEnd),
+        });
+        if (!Array.isArray(data) || data.length === 0) break;
+        const mapped = data.map((candle: string[]) => ({
+          t: parseInt(candle[0]) / 1000,
+          o: candle[1],
+          h: candle[2],
+          l: candle[3],
+          c: candle[4],
+          v: candle[5],
+          sum: candle[7],
+          confirm: candle[8],
+        }));
+        const filtered = mapped.filter((c: any) => {
+          const ts = Number(c.t) * 1000;
+          return ts >= startTime && ts <= cursorEnd;
+        });
+        out.push(...filtered);
+        const oldestMs = Math.min(...mapped.map((c: any) => Number(c.t) * 1000).filter((n: number) => Number.isFinite(n)));
+        if (!Number.isFinite(oldestMs) || oldestMs >= cursorEnd) break;
+        cursorEnd = oldestMs - 1;
+        if (data.length < 100 && !range?.startTime) break;
       }
       const byTs = new Map<number, any>();
       for (const candle of out) byTs.set(Number(candle.t), candle);
@@ -797,63 +1115,52 @@ export class OkxClient {
       try {
         const wsClient = getOkxWebSocketClient();
         let wsCandles = wsClient.getCachedCandles(instId, bar);
-        if (!wsCandles || wsCandles.length === 0) {
+        if (!wsCandles || wsCandles.length < limit) {
           await wsClient.subscribe(`candle${bar}`, instId);
           wsCandles = await wsClient.waitForCandles(instId, bar, 3000);
         }
-        if (wsCandles && wsCandles.length > 0) {
-          const mapped = wsCandles.map((candle: string[]) => ({
-            t: parseInt(candle[0]) / 1000,
-            o: candle[1],
-            h: candle[2],
-            l: candle[3],
-            c: candle[4],
-            v: candle[5],
-            sum: candle[7],
-            confirm: candle[8],
-          }));
-          mapped.sort((a: any, b: any) => a.t - b.t);
-          return mapped.slice(-Math.min(limit, 300));
+        if (wsCandles && wsCandles.length >= limit) {
+          const mapped = wsCandles
+            .map((candle: string[]) => ({
+              t: parseInt(candle[0]) / 1000,
+              o: candle[1],
+              h: candle[2],
+              l: candle[3],
+              c: candle[4],
+              v: candle[5],
+              sum: candle[7],
+              confirm: candle[8],
+            }))
+            .sort((a: any, b: any) => a.t - b.t)
+            .slice(-Math.min(limit, 300));
+          // 校验除最后一根外全部严格递增且无重复
+          let contiguous = mapped.length >= Math.min(limit, 300);
+          for (let idx = 1; contiguous && idx < mapped.length; idx++) {
+            if (!(mapped[idx].t > mapped[idx - 1].t)) contiguous = false;
+          }
+          if (contiguous) return mapped;
         }
       } catch (wsError) {
         logger.warn(`WebSocket 获取 ${contract} ${bar} K线失败，降级到 REST API:`, wsError as any);
       }
     }
     
-    // K线数据直接使用 REST API，避免 WebSocket 复杂性
-    // WebSocket 主要用于实时 ticker 推送
-    let lastError: any;
-    for (let i = 0; i <= retries; i++) {
-      try {
-        const data = await this.request("GET", "/api/v5/market/candles", {
-          instId,
-          bar,
-          limit: Math.min(limit, 300), // OKX 最大 300
-        });
-        
-        // OKX K线格式: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
-        // 转换为 Gate 格式: {t, o, h, l, c, v, sum}
-        return data.map((candle: string[]) => ({
-          t: parseInt(candle[0]) / 1000, // OKX 返回毫秒时间戳
-          o: candle[1],
-          h: candle[2],
-          l: candle[3],
-          c: candle[4],
-          v: candle[5],
-          sum: candle[7], // volCcyQuote
-          confirm: candle[8],
-        })).reverse(); // OKX 返回倒序，需要反转
-      } catch (error) {
-        lastError = error;
-        if (i < retries) {
-          logger.warn(`获取 ${contract} K线数据失败，重试 ${i + 1}/${retries}...`);
-          await new Promise(resolve => setTimeout(resolve, 300 * (i + 1)));
-        }
-      }
-    }
-    
-    logger.error(`获取 ${contract} K线数据失败（${retries}次重试）:`, lastError);
-    throw lastError;
+    const data = await this.request("GET", "/api/v5/market/candles", {
+      instId,
+      bar,
+      limit: Math.min(limit, 300), // OKX 最大 300
+    });
+    if (!Array.isArray(data)) throw new Error("OKX K线响应格式无效");
+    return data.map((candle: string[]) => ({
+      t: parseInt(candle[0]) / 1000,
+      o: candle[1],
+      h: candle[2],
+      l: candle[3],
+      c: candle[4],
+      v: candle[5],
+      sum: candle[7],
+      confirm: candle[8],
+    })).reverse();
   }
 
   /**
@@ -868,21 +1175,41 @@ export class OkxClient {
     }
     
     const account = data[0];
-    const usdtDetail = account.details?.find((d: any) => d.ccy === "USDT");
+    const details = Array.isArray(account.details) ? account.details : [];
+    const usdtDetail = details.find((d: any) => d.ccy === "USDT");
 
     if (!usdtDetail) {
       throw new Error("USDT account not found");
     }
 
-    // 统一语义：total 不含未实现盈亏（与 Gate 对齐）
-    const uplSum = account.details.reduce((sum: number, d: any) => sum + parseFloat(d.upl || "0"), 0);
+    // 仅取 USDT 自身的未实现盈亏，绝不把 BTC/ETH 等不同单位币种的 upl 直接相加
+    const usdtUpl = Number.parseFloat(usdtDetail.upl || "0") || 0;
+    const usdtEq = Number.parseFloat(usdtDetail.eq || "0");
+    const cashBal = usdtDetail.cashBal !== undefined && usdtDetail.cashBal !== ""
+      ? usdtDetail.cashBal
+      : (Number.isFinite(usdtEq) ? (usdtEq - usdtUpl).toString() : "0");
+    const orderMarginNum = Number.parseFloat(usdtDetail.ordFrozen || "0") || 0;
+    const imrNum = Number.parseFloat(usdtDetail.imr || "");
+    const frozenNum = Number.parseFloat(usdtDetail.frozenBal || "0") || 0;
+    // positionMargin 优先取 imr，避免与 orderMargin(ordFrozen) 重叠统计
+    const positionMarginNum = Number.isFinite(imrNum) && imrNum >= 0
+      ? imrNum
+      : Math.max(0, frozenNum - orderMarginNum);
+    const availableStr = usdtDetail.availBal !== undefined && usdtDetail.availBal !== ""
+      ? usdtDetail.availBal
+      : (usdtDetail.availEq || account.availEq || "0");
+    const walletBalanceUsdt = Number.parseFloat(String(cashBal));
     return {
       currency: "USDT",
-      total: usdtDetail.cashBal ?? (usdtDetail.eq ? (parseFloat(usdtDetail.eq) - uplSum).toString() : "0"),
-      available: usdtDetail.availBal, // 可用保证金
-      positionMargin: usdtDetail.frozenBal, // 持仓占用保证金
-      orderMargin: usdtDetail.ordFrozen || "0", // 挂单占用保证金
-      unrealisedPnl: uplSum.toString(),
+      total: String(cashBal),
+      available: String(availableStr),
+      positionMargin: positionMarginNum.toString(),
+      orderMargin: orderMarginNum.toString(),
+      unrealisedPnl: usdtUpl.toString(),
+      dashboardBalance: {
+        walletBalanceUsdt: Number.isFinite(walletBalanceUsdt) ? walletBalanceUsdt : 0,
+        equityCurrency: "USDT" as const,
+      },
     };
   }
 
@@ -939,16 +1266,19 @@ export class OkxClient {
       }
       const filteredPositions = data
         .filter((p: any) => {
-          // 中文注释：持仓查询必须返回交易所所有非零仓位，不能受交易白名单影响。
-          return parseFloat(p.pos || "0") !== 0;
+          // 仅保留 USDT 永续合约非零仓位，防止币本位/USDC 合约混入破坏风控与止损
+          return isUsdtSwapInstId(p.instId) && parseFloat(p.pos || "0") !== 0;
         })
         .map((p: any) => {
           const gateContract = this.toGateContract(p.instId);
-          let size = parseFloat(p.pos || "0");
-          if (p.posSide === "short") size = -size;
+          const rawPos = parseFloat(p.pos || "0");
+          const size = p.posSide === "short" ? -Math.abs(rawPos) : p.posSide === "long" ? Math.abs(rawPos) : rawPos;
           const notionalUsd = parseFloat(p.notionalUsd || "0");
           const leverage = parseFloat(p.lever || "1");
-          const marginValue = notionalUsd / leverage;
+          const explicitMargin = parseFloat(p.imr || p.margin || "");
+          const marginValue = Number.isFinite(explicitMargin) && explicitMargin > 0
+            ? explicitMargin
+            : (leverage > 0 ? notionalUsd / leverage : 0);
           const result = {
             contract: gateContract,
             size: size.toString(),
@@ -979,40 +1309,40 @@ export class OkxClient {
   }
 
   /**
-   * 设置持仓模式（单向/双向）
+   * 串行校验并确保账户处于双向持仓（long_short_mode），绝不遇错永久缓存成功
    */
   async setPositionMode(posMode: "long_short_mode" | "net_mode" = "long_short_mode"): Promise<void> {
-    // 如果已经设置过，跳过
-    if (this.positionModeSet) {
-      return;
-    }
-    
-    try {
-      logger.info(`设置持仓模式为: ${posMode}`);
-      
-      const data = await this.request("POST", "/api/v5/account/set-position-mode", undefined, {
-        posMode,
-      });
-      
-      logger.info("持仓模式设置成功");
-      this.positionModeSet = true;
-    } catch (error: any) {
-      // 如果已经设置过，可能会报错，这是正常的
-      if (error.message.includes("Position mode is already") || 
-          error.message.includes("59120") || // OKX 错误码：持仓模式已存在
-          error.message.includes("59121")) { // OKX 错误码：有持仓时不能修改
-        logger.info("持仓模式已经设置，跳过");
+    const run = async () => {
+      this.preparationGeneration++;
+      const configRows = await this.request("GET", "/api/v5/account/config");
+      const currentMode = Array.isArray(configRows) ? configRows[0]?.posMode : undefined;
+      if (currentMode === posMode) {
         this.positionModeSet = true;
-      } else if (error.message.includes("59000") || error.message.includes("Setting failed")) {
-        // 59000：需要先取消挂单、关闭持仓、停止交易机器人
-        // 为避免后续重复尝试而产生噪声，直接标记为已设置，后续不再尝试修改
-        logger.warn("持仓模式修改被拒绝（可能存在挂单或持仓），后续不再尝试");
-        this.positionModeSet = true;
-      } else {
-        logger.warn(`设置持仓模式失败:`, error.message);
-        // 不抛出异常，允许继续下单尝试
+        return;
       }
-    }
+      logger.info(`切换 OKX 持仓模式: ${currentMode || "unknown"} -> ${posMode}`);
+      try {
+        await this.request("POST", "/api/v5/account/set-position-mode", undefined, { posMode });
+      } catch (error: any) {
+        // 写后重新读回核验，防止并发竞态或“已是目标模式”误报
+        const verifyRows = await this.request("GET", "/api/v5/account/config").catch(() => null);
+        if (Array.isArray(verifyRows) && verifyRows[0]?.posMode === posMode) {
+          this.positionModeSet = true;
+          return;
+        }
+        this.positionModeSet = false;
+        throw new OrderNotSubmittedError(`OKX 持仓模式未确认为 ${posMode}（当前: ${currentMode || "unknown"}）: ${error?.message || error}`);
+      }
+      const afterRows = await this.request("GET", "/api/v5/account/config");
+      if (!Array.isArray(afterRows) || afterRows[0]?.posMode !== posMode) {
+        this.positionModeSet = false;
+        throw new OrderNotSubmittedError(`OKX 持仓模式写后核验失败，预期 ${posMode}，实际 ${afterRows?.[0]?.posMode || "unknown"}`);
+      }
+      this.positionModeSet = true;
+    };
+    const next = (this.modeSetupTail ?? Promise.resolve()).then(run, run);
+    this.modeSetupTail = next.catch(() => {});
+    await next;
   }
 
   /**
@@ -1020,6 +1350,7 @@ export class OkxClient {
    */
   async placeOrder(params: {
     beforeSend?: () => void | Promise<void>;
+    expectedLeverage?: number;
     contract: string;
     size: number;
     price?: number;
@@ -1032,17 +1363,49 @@ export class OkxClient {
   }): Promise<any> {
     const instId = this.toOkxContract(params.contract);
     
-    // 验证 size 参数
+    // 验证 size 与 clientOrderId 参数
     if (params.size === 0 || !Number.isFinite(params.size)) {
       throw new OrderNotSubmittedError(`Invalid order size: ${params.size}. Size must be a non-zero finite number.`);
     }
+    if (params.clientOrderId !== undefined && !isValidOkxClientOrderId(params.clientOrderId)) {
+      throw new OrderNotSubmittedError(`OKX clientOrderId 不合规（仅允许 1-32 位字母数字）: ${params.clientOrderId}`);
+    }
     
     try {
-      // 首次下单前确保持仓模式已设置（双向持仓）
-      // 这个调用会被缓存，不会重复设置
-      if (!params.reduceOnly) await this.assertTradingInstrumentAvailable(params.contract);
-      if (!params.reduceOnly) await this.setPositionMode("long_short_mode");
-      const contractInfo = await this.getContractInfo(params.contract);
+      const prepared = this.preparedSubmission?.getStore();
+      let contractInfo: any;
+      let effectiveBeforeSend = params.beforeSend;
+      if (prepared) {
+        if (prepared.consumed || prepared.key !== this.preparationKey(params)) {
+          throw new OrderNotSubmittedError("OKX 下单参数与 withOrderPreparation 准备快照不匹配或已被消费");
+        }
+        this.assertPreparationFresh(prepared);
+        prepared.consumed = true;
+        contractInfo = structuredClone(prepared.metadata);
+        effectiveBeforeSend = async () => {
+          this.assertPreparationFresh(prepared);
+          await params.beforeSend?.();
+          this.assertPreparationFresh(prepared);
+        };
+      } else {
+        try {
+          if (!params.reduceOnly) {
+            await this.assertTradingInstrumentAvailable(params.contract);
+            await this.setPositionMode("long_short_mode");
+            if (params.expectedLeverage !== undefined) {
+              const cfg = await this.getTradingConfiguration(params.contract);
+              if (!cfg.hedgeMode || cfg.marginType !== "CROSSED" || cfg.leverage !== params.expectedLeverage) {
+                throw new OrderNotSubmittedError(
+                  `OKX 下单前交易配置校验失败: hedgeMode=${cfg.hedgeMode}, marginType=${cfg.marginType}, leverage=${cfg.leverage}, expected=${params.expectedLeverage}`,
+                );
+              }
+            }
+          }
+          contractInfo = await this.getContractInfo(params.contract);
+        } catch (preError) {
+          throw preError instanceof OrderNotSubmittedError ? preError : new OrderNotSubmittedError(preError);
+        }
+      }
       if(params.price!==undefined&&(!Number.isFinite(params.price)||params.price<0))throw new OrderNotSubmittedError("Invalid order price");
       const market=!(params.price&&params.price>0);
       const lotSize = contractNumber(contractInfo.lotSize);
@@ -1053,6 +1416,9 @@ export class OkxClient {
 
       if (!params.reduceOnly && Number.isFinite(minSize) && minSize > 0 && normalizedAbsSize < minSize) {
         throw new OrderNotSubmittedError("下单数量低于最小值；不能自动增量突破批准预算");
+      }
+      if (params.reduceOnly && normalizedAbsSize > 0 && Number.isFinite(minSize) && minSize > 0 && normalizedAbsSize < minSize) {
+        throw new OrderNotSubmittedError(`OKX 减仓数量 ${normalizedAbsSize} 低于合约最小下单量 ${minSize}`);
       }
       if (!Number.isFinite(normalizedAbsSize) || normalizedAbsSize <= 0) {
         if (params.reduceOnly && Math.abs(params.size) > 0) {
@@ -1093,7 +1459,7 @@ export class OkxClient {
             posSide,
             clOrdId,
           });
-          const data = await this.submitPositionOrder("/api/v5/trade/close-position", closePositionRequest, params.beforeSend);
+          const data = await this.submitPositionOrder("/api/v5/trade/close-position", closePositionRequest, effectiveBeforeSend);
           if (!Array.isArray(data) || data.length !== 1 || data[0]?.instId !== instId ||
               data[0]?.posSide !== posSide || data[0]?.clOrdId !== clOrdId) {
             throw new Error("尾量全平回执不匹配，需按客户端标识核对");
@@ -1106,7 +1472,7 @@ export class OkxClient {
           }
           return closedOrder;
         }
-        throw new Error(`Invalid OKX order size after lot normalization: raw=${params.size}, lotSize=${lotSize}`);
+        throw new OrderNotSubmittedError(`Invalid OKX order size after lot normalization: raw=${params.size}, lotSize=${lotSize}`);
       }
       const normalizedSize = params.size > 0 ? normalizedAbsSize : -normalizedAbsSize;
       // 确定订单方向和持仓方向
@@ -1115,13 +1481,19 @@ export class OkxClient {
         ? (normalizedSize > 0 ? "short" : "long") // 平仓时方向相反
         : (normalizedSize > 0 ? "long" : "short"); // 开仓时方向一致
       
-      // OKX 将 IOC/FOK 表示为订单类型；只有带价格时才使用限价族订单。
+      // OKX 将 Post-Only / IOC / FOK 表示为 ordType；只有带价格时才使用限价族订单。
       const tif = String(params.tif || "").trim().toLowerCase();
       let ordType = "market";
       let px = "";
       
       if (params.price && params.price > 0) {
-        ordType = tif === "ioc" || tif === "fok" ? tif : "limit";
+        if (tif === "gtx" || tif === "post_only" || tif === "poc") {
+          ordType = "post_only";
+        } else if (tif === "ioc" || tif === "fok") {
+          ordType = tif;
+        } else {
+          ordType = "limit";
+        }
         try { px = formatOrderDecimal(alignContractPrice(params.price, contractInfo, side === "buy" ? "down" : "up")); }
         catch (error) { throw new OrderNotSubmittedError(error); }
       }
@@ -1163,7 +1535,7 @@ export class OkxClient {
         orderParams: order,
       });
       
-      const data = await this.submitPositionOrder("/api/v5/trade/order", order, params.beforeSend);
+      const data = await this.submitPositionOrder("/api/v5/trade/order", order, effectiveBeforeSend);
       
       if (!data || data.length === 0) {
         throw new Error("No order response");
@@ -1266,15 +1638,19 @@ export class OkxClient {
       return rows[0];
     } catch (error) {
       if (!(error instanceof OkxOrderDetailsBusyError)) throw error;
-      const history = await this.request("GET", "/api/v5/trade/orders-history", { instType: "SWAP", instId, limit: "100" });
-      const rows = Array.isArray(history) ? history.filter(matches) : [];
-      const [order] = rows;
-      if (rows.length !== 1 || !["filled", "canceled"].includes(order.state)) throw error;
-      const normalized = this.normalizeOrder(order);
-      if (Number(normalized.filled) > 0 && !(Number.isFinite(Number(order.avgPx)) && Number(order.avgPx) > 0))
-        throw error;
-      logger.info({ contract: instId, state: order.state }, "OKX 订单详情繁忙，已从订单历史核验同一订单终态");
-      return order;
+      for (const historyPath of ["/api/v5/trade/orders-history", "/api/v5/trade/orders-history-archive"]) {
+        const history = await this.request("GET", historyPath, { instType: "SWAP", instId, limit: "100" }).catch(() => null);
+        const rows = Array.isArray(history) ? history.filter(matches) : [];
+        if (rows.length !== 1) continue;
+        const [order] = rows;
+        if (!["filled", "canceled", "mmp_canceled"].includes(order.state)) continue;
+        const normalized = this.normalizeOrder(order);
+        if (Number(normalized.filled) > 0 && !(Number.isFinite(Number(order.avgPx)) && Number(order.avgPx) > 0))
+          continue;
+        logger.info({ contract: instId, state: order.state, historyPath }, "OKX 订单详情繁忙，已从订单历史核验同一订单终态");
+        return order;
+      }
+      throw error;
     }
   }
 
@@ -1289,9 +1665,11 @@ export class OkxClient {
       // 转换原始 OKX 订单格式为统一格式
       const gateContract = this.toGateContract(order.instId);
 
-      let status = "open";
-      if (order.state === "filled") status = "finished";
-      else if (order.state === "canceled") status = "cancelled";
+      let status: string;
+      if (order.state === "live" || order.state === "partially_filled") status = "open";
+      else if (order.state === "filled") status = "finished";
+      else if (order.state === "canceled" || order.state === "mmp_canceled") status = "cancelled";
+      else throw new Error(`OKX 未知订单状态: ${order.state}`);
       
       // 计算已成交数量
       const leftSize = totalSize - filledSize;
@@ -1313,6 +1691,7 @@ export class OkxClient {
         algoId: order.algoId,
         orderType: order.ordType,
         positionSide: order.posSide,
+        reduceOnly: order.reduceOnly === "true" || order.reduceOnly === true,
         contract: gateContract,
         size: size.toString(),
         left: left.toString(),
@@ -1330,9 +1709,8 @@ export class OkxClient {
    */
   async cancelOrder(orderId: string, contract?: string): Promise<any> {
     try {
-      // 需要先获取订单信息以获取 instId
-      const orderInfo = await this.getOrder(orderId, contract);
-      const instId = this.toOkxContract(orderInfo.contract);
+      const targetContract = contract || (await this.getOrder(orderId)).contract;
+      const instId = this.toOkxContract(targetContract);
       
       const data = await this.request("POST", "/api/v5/trade/cancel-order", undefined, {
         instId,
@@ -1346,7 +1724,7 @@ export class OkxClient {
       const result = data[0];
       
       if (result.sCode !== "0") {
-        throw new Error(`Cancel failed: ${result.sMsg}`);
+        throw new Error(`Cancel failed: ${result.sMsg} (sCode: ${result.sCode})`);
       }
       
       return {
@@ -1360,19 +1738,32 @@ export class OkxClient {
   }
 
   /**
-   * 获取未成交订单
+   * 获取所有活跃条件单（完整分页，供账户熔断解除与风控核验）
    */
-  /** Recovery only needs to know whether any outstanding algo exists; one row is sufficient. */
   async getOpenConditionalOrders(contract?: string): Promise<any[]> {
     const pending: any[] = [];
-    // https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-get-algo-order-list
-    for (const ordType of ["conditional", "oco", "trigger", "move_order_stop", "chase", "twap", "iceberg", "smart_iceberg"]) {
-      const rows = await this.request("GET", "/api/v5/trade/orders-algo-pending", {
-        instType: "SWAP", ordType, limit: "1",
-        ...(contract ? { instId: this.toOkxContract(contract) } : {}),
-      });
-      if (!Array.isArray(rows)) throw new Error("OKX 条件单核验返回格式异常");
-      pending.push(...rows);
+    const instId = contract ? this.toOkxContract(contract) : undefined;
+    for (const ordType of OKX_PENDING_ALGO_TYPES) {
+      let after = "";
+      const seen = new Set<string>();
+      for (let page = 0; page < 50; page++) {
+        const rows = await this.request("GET", "/api/v5/trade/orders-algo-pending", {
+          instType: "SWAP",
+          ordType,
+          limit: "100",
+          ...(instId ? { instId } : {}),
+          ...(after ? { after } : {}),
+        });
+        if (!Array.isArray(rows)) throw new Error("OKX 条件单核验返回格式异常");
+        for (const row of rows) {
+          const id = exchangeIdentifier(row.algoId);
+          if (seen.has(id)) throw new Error("OKX 条件单分页重复");
+          seen.add(id);
+          pending.push(row);
+        }
+        if (rows.length < 100) break;
+        after = exchangeIdentifier(rows.at(-1)?.algoId);
+      }
     }
     return pending;
   }
@@ -1383,9 +1774,24 @@ export class OkxClient {
 
   async getProtectiveStopByClientId(contract: string, clientOrderId: string) {
     const rows = await this.request("GET", "/api/v5/trade/order-algo", { algoClOrdId: clientOrderId });
-    if (!Array.isArray(rows) || rows.length !== 1 || rows[0].algoClOrdId !== clientOrderId)
-      throw new Error("OKX 保护单客户端标识不一致或结果不唯一");
-    return okxProtectiveStop(rows, contract, exchangeIdentifier(rows[0].algoId));
+    if (!Array.isArray(rows)) throw new Error("OKX 保护单客户端标识查询返回格式异常");
+    if (rows.length > 1) throw new Error("OKX 保护单客户端标识不一致或结果不唯一");
+    if (rows.length === 1) {
+      if (rows[0].algoClOrdId !== clientOrderId) throw new Error("OKX 保护单客户端标识不一致或结果不唯一");
+      return okxProtectiveStop(rows, contract, exchangeIdentifier(rows[0].algoId));
+    }
+    // 活动列表未找到（含 51603 返回 []）时，回查历史终态，防止触发/已撤保护单卡死恢复链路
+    const scope = { ordType: "conditional", instId: this.toOkxContract(contract) };
+    for (const state of ["effective", "canceled", "order_failed"]) {
+      const historyRows = await this.request("GET", "/api/v5/trade/orders-algo-history", { ...scope, state, limit: "100" });
+      if (!Array.isArray(historyRows)) throw new Error("OKX 保护单历史列表格式异常");
+      const matches = historyRows.filter((r: any) => r?.algoClOrdId === clientOrderId);
+      if (matches.length > 1) throw new Error("OKX 保护单客户端标识历史结果不唯一");
+      if (matches.length === 1) {
+        return okxProtectiveStop(matches, contract, exchangeIdentifier(matches[0].algoId));
+      }
+    }
+    return null;
   }
 
   async getOpenOrders(contract?: string): Promise<any[]> {
@@ -1409,20 +1815,25 @@ export class OkxClient {
           size = -size;
         }
         
-        let left = parseFloat(order.sz || "0") - parseFloat(order.accFillSz || "0");
+        const filled = parseFloat(order.accFillSz || "0");
+        let left = parseFloat(order.sz || "0") - filled;
         if (order.side === "sell") {
           left = -left;
         }
         
         return {
           id: order.ordId,
+          clientOrderId: order.clOrdId || "",
           contract: gateContract,
+          positionSide: order.posSide,
           size: size.toString(),
           left: left.toString(),
+          filled: filled.toString(),
           price: order.px || "0",
           status: "open",
           is_reduce_only: order.reduceOnly === "true" || order.reduceOnly === true,
           order_type: order.ordType,
+          tif: order.ordType === "post_only" ? "GTX" : String(order.ordType || "limit").toUpperCase(),
           create_time: parseInt(order.cTime) / 1000,
         };
       });
@@ -1433,39 +1844,42 @@ export class OkxClient {
   }
 
   /**
-   * 设置仓位杠杆
+   * 设置仓位杠杆：先确保双向全仓，写入后强制读回核验，绝不静默吞错
    */
   async setLeverage(contract: string, leverage: number): Promise<any> {
-    try {
-      const instId = this.toOkxContract(contract);
-      
-      logger.info(`设置 ${contract} 杠杆为 ${leverage}x`);
-      
-      const data = await this.request("POST", "/api/v5/account/set-leverage", undefined, {
-        instId,
-        lever: leverage.toString(),
-        mgnMode: "cross", // 全仓模式
-      });
-      
-      if (!data || data.length === 0) {
-        throw new Error("Set leverage failed: empty response");
-      }
-      
-      const result = data[0];
-      
-      if (result.sCode !== undefined && result.sCode !== "0") {
-        // 中文注释：记录详细错误码与信息，便于复盘与告警
-        throw new Error(`Set leverage failed: ${result.sMsg} (sCode: ${result.sCode})`);
-      }
-      
-      return {
-        leverage: result.lever,
-      };
-    } catch (error: any) {
-      // 中文注释：不抛出异常，允许继续下单；记录失败原因
-      logger.warn(`设置 ${contract} 杠杆失败（可能已有持仓或参数受限）: ${error?.message || error}`);
-      return null;
+    if (!Number.isInteger(leverage) || leverage < 1 || leverage > 150) {
+      throw new Error(`OKX 杠杆参数无效: ${leverage}`);
     }
+    this.preparationGeneration++;
+    await this.setPositionMode("long_short_mode");
+    const current = await this.getTradingConfiguration(contract).catch(() => null);
+    if (current && current.hedgeMode && current.marginType === "CROSSED" && current.leverage === leverage) {
+      return { leverage: String(current.leverage), maxNotionalValue: current.maxNotionalValue };
+    }
+    const instId = this.toOkxContract(contract);
+    logger.info(`设置 OKX ${contract} 全仓杠杆为 ${leverage}x`);
+    const data = await this.request("POST", "/api/v5/account/set-leverage", undefined, {
+      instId,
+      lever: leverage.toString(),
+      mgnMode: "cross",
+    });
+    if (!Array.isArray(data) || data.length === 0) {
+      throw new Error(`OKX 设置杠杆失败 (${contract}): empty response`);
+    }
+    const result = data[0];
+    if (result.sCode !== undefined && result.sCode !== "0") {
+      throw new Error(`OKX 设置杠杆失败 (${contract}): ${result.sMsg} (sCode: ${result.sCode})`);
+    }
+    const verified = await this.getTradingConfiguration(contract);
+    if (!verified.hedgeMode || verified.marginType !== "CROSSED" || verified.leverage !== leverage) {
+      throw new Error(
+        `OKX 设置杠杆写后核验不符 (${contract}): hedgeMode=${verified.hedgeMode}, marginType=${verified.marginType}, leverage=${verified.leverage}, expected=${leverage}`,
+      );
+    }
+    return {
+      leverage: String(verified.leverage),
+      maxNotionalValue: verified.maxNotionalValue,
+    };
   }
 
   /**
@@ -1504,10 +1918,18 @@ export class OkxClient {
       params => this.request("GET", "/api/v5/public/funding-rate-history", params));
   }
 
-  async getContractInfo(contract: string): Promise<any> {
+  async getContractInfo(contract: string, bypassCache = false): Promise<any> {
+    const prepared = this.preparedSubmission?.getStore();
+    if (!bypassCache && prepared && prepared.contract === contract) {
+      return structuredClone(prepared.metadata);
+    }
+    const instId = this.toOkxContract(contract);
+    const now = Date.now();
+    const cached = this.contractInfoCache?.get(instId);
+    if (!bypassCache && cached && now - cached.ts < OKX_CONTRACT_INFO_TTL_MS) {
+      return structuredClone(cached.data);
+    }
     try {
-      const instId = this.toOkxContract(contract);
-      
       const data = await this.request("GET", "/api/v5/public/instruments", {
         instType: "SWAP",
         instId,
@@ -1518,20 +1940,32 @@ export class OkxClient {
       }
       
       const info = data[0];
-      
-      // 转换为 Gate 格式
-      return {
+      const lotSize = contractNumber(info.lotSz);
+      const minSz = contractNumber(info.minSz);
+      const normalized = {
         name: contract,
-        contractType: info.ctType, multiplierCurrency: info.ctValCcy, settlementCurrency: info.settleCcy,
+        contractType: info.ctType,
+        multiplierCurrency: info.ctValCcy,
+        settlementCurrency: info.settleCcy,
         maxLeverage: Number(info.lever),
-        orderSizeMin: contractNumber(info.minSz),
+        orderSizeMin: minSz,
         orderSizeMax: contractNumber(info.maxLmtSz),
+        marketOrderSizeMin: minSz,
         marketOrderSizeMax: contractNumber(info.maxMktSz),
-        quantoMultiplier: contractNumber(info.ctVal), // 合约乘数（使用驼峰命名与 Gate 保持一致）
-        lotSize: contractNumber(info.lotSz), // 下单数量精度
-        priceTick: parseFloat(info.tickSz || "0"), // 价格最小变动单位
+        marketLotSize: lotSize,
+        minNotional: 0,
+        quantoMultiplier: contractNumber(info.ctVal),
+        lotSize,
+        priceTick: parseFloat(info.tickSz || "0"),
+        priceTickZeroAllowed: false,
       };
+      this.contractInfoCache?.set(instId, { data: normalized, ts: Date.now() });
+      return structuredClone(normalized);
     } catch (error: any) {
+      if (!bypassCache && cached && error instanceof ExchangeReadUnavailableError && Date.now() - cached.ts < OKX_CONTRACT_INFO_STALE_TTL_MS) {
+        logger.warn(`OKX 合约信息短暂不可用，降级使用缓存 (${contract})`);
+        return structuredClone(cached.data);
+      }
       logger.error(`获取 ${contract} 合约信息失败:`, error);
       throw error;
     }
@@ -1549,36 +1983,29 @@ export class OkxClient {
       const data = await this.request("GET", "/api/v5/public/instruments", {
         instType: "SWAP",
       });
-      const instruments = (data || []).filter((inst: any) => isUsdtSwapInstId(inst?.instId));
-      const source = instruments.length > 0
-        ? instruments
-        : await this.request("GET", "/api/v5/market/tickers", { instType: "SWAP" });
+      const instruments = (Array.isArray(data) ? data : []).filter((inst: any) => isUsdtSwapInstId(inst?.instId));
+      if (instruments.length === 0) {
+        throw new Error("OKX public/instruments 未返回有效的 USDT 永续合约列表");
+      }
       this.contractListCache = {
         ts: Date.now(),
-        contracts: new Set(
-          (source || [])
-            .map((inst: any) => String(inst?.instId || "").toUpperCase())
-            .filter((instId: string) => isUsdtSwapInstId(instId)),
-        ),
+        contracts: new Set(instruments.map((inst: any) => String(inst.instId).toUpperCase())),
       };
-      if (instruments.length === 0 && Array.isArray(source) && source.length > 0) {
-        logger.warn(`OKX public/instruments 未返回 USDT 永续，已使用 market/tickers 兜底生成 universe: count=${source.length}`);
-      }
-      
-      return (source || [])
-        .filter((inst: any) => isUsdtSwapInstId(inst.instId) && String(inst.state || "live").toLowerCase() === "live")
+      return instruments
+        .filter((inst: any) => String(inst.state || "").toLowerCase() === "live")
         .map((inst: any) => {
           const gateContract = this.toGateContract(inst.instId);
           return {
             name: gateContract,
-              instId: inst.instId,
+            instId: inst.instId,
             status: inst.state,
             listedAt: inst.listTime,
             instType: inst.instType,
-            orderSizeMin: parseFloat(inst.minSz || "1"),
-            orderSizeMax: parseFloat(inst.maxLmtSz || "1000000"),
-            lotSize: parseFloat(inst.lotSz || "1"),
-            quantoMultiplier: parseFloat(inst.ctVal || "0.01"),
+            orderSizeMin: contractNumber(inst.minSz),
+            orderSizeMax: contractNumber(inst.maxLmtSz),
+            marketOrderSizeMax: contractNumber(inst.maxMktSz),
+            lotSize: contractNumber(inst.lotSz),
+            quantoMultiplier: contractNumber(inst.ctVal),
             priceTick: parseFloat(inst.tickSz || "0"),
           };
         });
@@ -1666,9 +2093,11 @@ export class OkxClient {
 
   async getExecutionFills(contract: string, range: ExecutionFillRange) {
     const tradeIds = new Map<string, string>();
+    const useRecentEndpoint = Date.now() - range.startTime <= 2.5 * 86400000;
+    const fillEndpoint = useRecentEndpoint ? "/api/v5/trade/fills" : "/api/v5/trade/fills-history";
     const fills = await okxExecutionFills(contract, this.toOkxContract(contract), range,
       async params => {
-        const rows = await this.request("GET", "/api/v5/trade/fills-history", params);
+        const rows = await this.request("GET", fillEndpoint, params);
         if (Array.isArray(rows)) for (const row of rows) {
           if (typeof row.billId === "string" && typeof row.tradeId === "string") {
             if (tradeIds.has(row.billId) && tradeIds.get(row.billId) !== row.tradeId)
@@ -1694,7 +2123,11 @@ export class OkxClient {
   }
 
   async getFundingPayments(range: ExecutionFillRange) {
-    return okxFundingPayments(range, params => this.request("GET", "/api/v5/account/bills-archive", params));
+    // 近 6 天内使用实时 bills 消除 bills-archive 归档延迟，跨 7 天自动切 bills-archive
+    const endpoint = Date.now() - range.startTime <= 6 * 86400000
+      ? "/api/v5/account/bills"
+      : "/api/v5/account/bills-archive";
+    return okxFundingPayments(range, params => this.request("GET", endpoint, params));
   }
 
   /** Full-range exchange observations; not yet assigned to a local strategy/position. */
@@ -1822,14 +2255,16 @@ export class OkxClient {
   }
 
   /**
-   * 获取未平仓合约（Open Interest）
+   * 获取未平仓合约（Open Interest，统一返回基础币数量口径 oiCcy）
    */
   async getOpenInterest(contract: string): Promise<{ openInterest: number; timestamp?: number }> {
     try {
       const instId = this.toOkxContract(contract);
-      const data = await this.request("GET", "/api/v5/public/open-interest", { instId });
+      const data = await this.request("GET", "/api/v5/public/open-interest", { instType: "SWAP", instId });
       const row = Array.isArray(data) ? data[0] : data;
-      const oi = parseFloat(row?.oi || row?.openInterest || "0");
+      const oiCcy = parseFloat(row?.oiCcy || "");
+      const oiRaw = parseFloat(row?.oi || row?.openInterest || "0");
+      const oi = Number.isFinite(oiCcy) && oiCcy > 0 ? oiCcy : oiRaw;
       const ts = parseInt(row?.ts || String(Date.now()), 10);
       return { openInterest: Number.isFinite(oi) ? oi : 0, timestamp: ts };
     } catch (error: any) {
@@ -1840,11 +2275,6 @@ export class OkxClient {
 
   /**
    * 获取 Rubik 多空比（按账户）
-   * @param ccy 币种，例如 "BTC"
-   * @param period 时间粒度，默认 5m，支持 [5m/1H/1D]
-   * @param begin 开始时间（毫秒时间戳，可选）
-   * @param end 结束时间（毫秒时间戳，可选）
-   * @param limit 返回条数上限（可选）
    */
   async getLongShortAccountRatio(ccy: string, period: string = "5m", begin?: number, end?: number, limit?: number): Promise<any[]> {
     try {
@@ -1853,17 +2283,7 @@ export class OkxClient {
       if (end) params.end = end;
       if (limit) params.limit = limit;
       const data = await this.request("GET", "/api/v5/rubik/stat/contracts/long-short-account-ratio", params);
-      // 规范化输出：[{ ts, longRatio, shortRatio, ratio }]
-      const normalized = (data || []).map((row: any) => {
-        const ts = parseInt(row.ts || row.timestamp || String(Date.now()), 10);
-        const longR = Number.parseFloat(row.longRatio || row.long || row.buyRatio || "0");
-        const shortR = Number.parseFloat(row.shortRatio || row.short || row.sellRatio || "0");
-        const ratio = Number.isFinite(longR) && Number.isFinite(shortR) && (longR + shortR) > 0
-          ? longR / (longR + shortR)
-          : Number.parseFloat(row.ratio || "0");
-        return { ts, longRatio: longR || 0, shortRatio: shortR || 0, ratio: Number.isFinite(ratio) ? ratio : 0 };
-      });
-      // 中文注释：为降低token与日志负担，仅返回最近 N 条样本（默认24，可通过环境变量 RUBIK_RATIO_LIMIT 配置；工具limit优先生效）
+      const normalized = parseOkxRubikRatioRows(data);
       const maxPoints = Number.isFinite(limit as number) ? (limit as number) : Number.parseInt(process.env.RUBIK_RATIO_LIMIT || "24");
       const safeN = Number.isFinite(maxPoints) && maxPoints > 0 ? maxPoints : 24;
       return normalized.slice(-safeN);
@@ -1874,58 +2294,22 @@ export class OkxClient {
   }
 
   /**
-   * 获取 Rubik 多空比（按持仓/大户）
-   * @param ccy 币种，例如 "BTC"
-   * @param period 时间粒度，默认 5m，支持 [5m/1H/1D]
-   * @param begin 开始时间（毫秒时间戳，可选）
-   * @param end 结束时间（毫秒时间戳，可选）
-   * @param limit 返回条数上限（可选）
+   * 获取 Rubik 多空比（大户持仓/账户多空比）
    */
   async getLongShortPositionRatio(ccy: string, period: string = "5m", begin?: number, end?: number, limit?: number): Promise<any[]> {
-    const params: Record<string, any> = { ccy, period };
-    if (begin) params.begin = begin;
-    if (end) params.end = end;
-    if (limit) params.limit = limit;
+    const instId = this.toOkxContract(`${ccy.replace(/_USDT$/i, "")}_USDT`);
+    const topTraderParams: Record<string, any> = { instId, period };
+    if (begin) topTraderParams.begin = begin;
+    if (end) topTraderParams.end = end;
+    if (limit) topTraderParams.limit = limit;
+    const maxPoints = Number.isFinite(limit as number) ? (limit as number) : Number.parseInt(process.env.RUBIK_RATIO_LIMIT || "24");
+    const safeN = Number.isFinite(maxPoints) && maxPoints > 0 ? maxPoints : 24;
     try {
-      // 优先尝试“按持仓”端点
-      const data = await this.request("GET", "/api/v5/rubik/stat/contracts/long-short-position-ratio", params);
-      const normalized = (data || []).map((row: any) => {
-        const ts = parseInt(row.ts || row.timestamp || String(Date.now()), 10);
-        const longR = Number.parseFloat(row.longRatio || row.long || row.buyRatio || "0");
-        const shortR = Number.parseFloat(row.shortRatio || row.short || row.sellRatio || "0");
-        const ratio = Number.isFinite(longR) && Number.isFinite(shortR) && (longR + shortR) > 0
-          ? longR / (longR + shortR)
-          : Number.parseFloat(row.ratio || "0");
-        return { ts, longRatio: longR || 0, shortRatio: shortR || 0, ratio: Number.isFinite(ratio) ? ratio : 0 };
-      });
-      const maxPoints = Number.isFinite(limit as number) ? (limit as number) : Number.parseInt(process.env.RUBIK_RATIO_LIMIT || "24");
-      const safeN = Number.isFinite(maxPoints) && maxPoints > 0 ? maxPoints : 24;
-      return normalized.slice(-safeN);
+      const data = await this.request("GET", "/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader", topTraderParams);
+      return parseOkxRubikRatioRows(data).slice(-safeN);
     } catch (error: any) {
-      // 兜底：某些环境下“持仓多空比”端点不可用，尝试“账户多空比”端点作为替代数据
-      const msg = String(error?.message || "");
-      if (msg.includes("Not Found") || msg.includes("404")) {
-        try {
-          const data2 = await this.request("GET", "/api/v5/rubik/stat/contracts/long-short-account-ratio", params);
-          const normalized2 = (data2 || []).map((row: any) => {
-            const ts = parseInt(row.ts || row.timestamp || String(Date.now()), 10);
-            const longR = Number.parseFloat(row.longRatio || row.long || row.buyRatio || "0");
-            const shortR = Number.parseFloat(row.shortRatio || row.short || row.sellRatio || "0");
-            const ratio = Number.isFinite(longR) && Number.isFinite(shortR) && (longR + shortR) > 0
-              ? longR / (longR + shortR)
-              : Number.parseFloat(row.ratio || "0");
-            return { ts, longRatio: longR || 0, shortRatio: shortR || 0, ratio: Number.isFinite(ratio) ? ratio : 0 };
-          });
-          const maxPoints = Number.isFinite(limit as number) ? (limit as number) : Number.parseInt(process.env.RUBIK_RATIO_LIMIT || "24");
-          const safeN = Number.isFinite(maxPoints) && maxPoints > 0 ? maxPoints : 24;
-          return normalized2.slice(-safeN);
-        } catch (e2: any) {
-          logger.warn(`获取 Rubik 持仓多空比失败且账户多空比回退失败: ${ccy} ${period} - ${e2?.message || e2}`);
-          return [];
-        }
-      }
-      logger.warn(`获取 Rubik 持仓多空比失败: ${ccy} ${period} - ${error?.message || error}`);
-      return [];
+      logger.warn(`获取 Rubik 精英持仓多空比失败，回退账户多空比: ${ccy} ${period} - ${error?.message || error}`);
+      return this.getLongShortAccountRatio(ccy, period, begin, end, limit);
     }
   }
 

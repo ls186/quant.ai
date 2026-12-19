@@ -20,7 +20,7 @@ function numeric(value: unknown, field: string): number {
 /** Bounded queries return the whole interval or throw; limit is a page size, not a total cap. */
 export async function loadSettledFundingRates(exchange: Exchange, symbol: string, range: FundingRateHistoryRange | undefined,
   request: (params: Parameters) => Promise<unknown>): Promise<SettledFundingRate[]> {
-  const now = Date.now(), cap = exchange === "okx" ? 400 : 1000, unit = exchange === "gate" ? 1000 : 1;
+  const now = Date.now(), cap = exchange === "okx" ? 100 : 1000, unit = exchange === "gate" ? 1000 : 1;
   const start = range?.startTime, end = range?.endTime ?? now;
   if ((start !== undefined && (!Number.isSafeInteger(start) || start <= 0 || start > end)) ||
       !Number.isSafeInteger(end) || end <= 0 || end >= Number.MAX_SAFE_INTEGER || (range?.limit !== undefined && (!Number.isInteger(range.limit) || range.limit < 1)))

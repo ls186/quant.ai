@@ -4,6 +4,7 @@ import {recordExecutionClock} from './executionClockEvidence';
 import { captureReadProvenance, recordBinancePublicRead, replayReadProvenance } from "./readProvenance";
 import { parseMarkPrice } from "./markPriceObservation";
 import { floorOrderQuantity, contractNumber, readContractQuantityRules, meetsMinimumNotional, alignContractPrice, formatOrderDecimal } from "../utils/orderUtils";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
 import { binanceContractInfo } from "./binanceContractInfo";
 import { loadSettledFundingRates } from "./fundingRateHistory";
 import { createRequire } from "node:module";
@@ -72,6 +73,7 @@ export function normalizeBinanceOrderQuantity(params: {quantity:number;stepSize:
 }
 
 export class BinanceClient {
+  readonly capabilities = getExchangeCapabilities("binance");
   private exchange: any;
   private readonly isTestnet: boolean;
   private readonly apiKey: string;

@@ -1,3 +1,4 @@
+import { gatePublicWsUrl } from "./gateEndpointConfig";
 import WebSocket from "ws";
 import { createLogger } from "../utils/loggerUtils";
 
@@ -68,9 +69,7 @@ export function candleWire(
 			},
 		};
 	return {
-		url: demo
-			? "wss://ws-testnet.gate.com/v4/ws/futures/usdt"
-			: "wss://fx-ws.gateio.ws/v4/ws/usdt",
+		url: gatePublicWsUrl(demo),
 		message: {
 			time: Math.floor(Date.now() / 1000),
 			channel: "futures.candlesticks",

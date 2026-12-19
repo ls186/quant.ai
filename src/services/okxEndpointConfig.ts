@@ -34,6 +34,26 @@ export function normalizeOkxBaseUrl(value: string | undefined, fallback = DEFAUL
 	}
 }
 
+const ALLOWED_OKX_PRIVATE_HOSTS = new Set(["www.okx.com", "okx.com", "aws.okx.com", "my.okx.com", "app.okx.com"]);
+
+export function getOkxPrivateRestBaseUrl(env: EnvLike = process.env): string {
+	const raw = String(env.OKX_BASE_URL || "").trim();
+	if (!raw) return DEFAULT_OKX_REST_BASE_URL;
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		throw new Error(`Invalid OKX private REST base URL: ${raw}`);
+	}
+	if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+		throw new Error(`Unsafe OKX private REST base URL: ${raw}`);
+	}
+	if (!ALLOWED_OKX_PRIVATE_HOSTS.has(parsed.hostname.toLowerCase())) {
+		throw new Error(`Untrusted OKX private REST host: ${parsed.hostname}`);
+	}
+	return parsed.origin;
+}
+
 export function getOkxRestBaseUrl(env: EnvLike = process.env): string {
 	return normalizeOkxBaseUrl(env.OKX_BASE_URL, DEFAULT_OKX_REST_BASE_URL);
 }

@@ -1,3 +1,5 @@
+import { decodeGateClientOrderId } from "../services/gateSignedJson";
+
 export interface NormalizedOpenOrder {
   id: string;
   clientOrderId: string;
@@ -103,7 +105,9 @@ export function normalizeExchangeOpenOrders(
     const notional = effectivePrice > 0 ? Number((quantity * effectivePrice).toFixed(4)) : 0;
 
     const orderType = String(o.order_type ?? o.type ?? "limit").trim().toLowerCase() || "limit";
-    const clientOrderId = String(o.clientOrderId ?? o.text ?? "").trim();
+    const clientOrderId = o.clientOrderId !== undefined && o.clientOrderId !== null && String(o.clientOrderId).trim() !== ""
+      ? String(o.clientOrderId).trim()
+      : decodeGateClientOrderId(o.text) || String(o.text ?? "").trim();
     const matchedIntent = (clientOrderId ? intentByClientId.get(clientOrderId) : undefined) ?? intentByOrderId.get(id);
     const tif = String(o.tif ?? o.timeInForce ?? matchedIntent?.tif ?? "").trim().toUpperCase();
     const status: "open" | "partially_filled" = filledQuantity > 1e-10 ? "partially_filled" : "open";

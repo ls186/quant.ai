@@ -74,6 +74,9 @@ function getExchangeSide(
 	position: PositionRow,
 	rawSize: number,
 ): "long" | "short" {
+	const mode = String((position as any)?.mode || "").toLowerCase();
+	if (mode === "dual_short") return "short";
+	if (mode === "dual_long") return "long";
 	const rawSide = String(
 		position?.positionSide || position?.posSide || position?.side || "",
 	).toLowerCase();

@@ -341,9 +341,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           const errMsg = String((err as any)?.message || err || "");
           const isReceiptMissing =
             err instanceof MissingProtectionReceipt ||
-            (environment.startsWith("binance:") &&
-              (/algoOrder|does not exist|not found|unknown order|-2011|-2013/i.test(errMsg) ||
-                (err as any)?.status === 404));
+            /algoOrder|does not exist|not found|unknown order|-2011|-2013|51400|51603|AUTO_ORDER_NOT_FOUND|ORDER_NOT_FOUND/i.test(errMsg) ||
+            (err as any)?.status === 404;
           if (isReceiptMissing && client.findProtectiveStop && lookupSide) {
             const activeStop = await client.findProtectiveStop(contract, lookupSide).catch(() => undefined);
             if (activeStop !== undefined && activeStop?.id !== id) {

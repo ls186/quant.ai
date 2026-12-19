@@ -28,6 +28,7 @@ import { createLogger } from "../utils/loggerUtils";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import type { FundingPayment } from "./fundingPayments";
 import type { ProtectiveStopDetails } from "./protectiveStopDetails";
+import { getExchangeCapabilities, type ExchangeCapabilities, type SupportedExchange } from "./exchangeCapabilities";
 
 const logger = createLogger({
   name: "exchange-client",
@@ -60,6 +61,8 @@ export interface FundingRateHistoryPoint {
  * 定义所有交易所必须实现的方法
  */
 export interface IExchangeClient {
+  /** Declarative exchange capability descriptor for capability-driven dispatch. */
+  readonly capabilities?: ExchangeCapabilities;
   /** Optional Binance TradFi US Equity USDT perpetual catalog (separate from crypto PERPETUAL). */
   getTradFiEquityContracts?(): Promise<any[]>;
   /** Read-only check of the account's execution universe, distinct from public market data. */
@@ -317,5 +320,6 @@ export function resetExchangeClient(): void {
 /**
  * 导出具体的客户端类型（用于需要访问特定交易所功能的场景）
  */
-export type { GateClient, OkxClient, BinanceClient };
+export type { GateClient, OkxClient, BinanceClient, ExchangeCapabilities, SupportedExchange };
+export { getExchangeCapabilities };
 

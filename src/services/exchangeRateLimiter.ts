@@ -55,10 +55,10 @@ const DEFAULT_CONFIG: Record<
 		funding: { capacity: 4, refillPerSecond: 1 },
 		openInterest: { capacity: 4, refillPerSecond: 1 },
 		account: { capacity: 3, refillPerSecond: 1 },
-		// OKX order-list reads have their own limits. Keep a shared, conservative budget for both lists.
-		pendingOrders: { capacity: 8, refillPerSecond: 4 },
-		trading: { capacity: 2, refillPerSecond: 0.7 },
-		other: { capacity: 6, refillPerSecond: 2 },
+		// OKX order-list & trading endpoints support 60 req/2s officially; keep safe headroom without choking order recovery.
+		pendingOrders: { capacity: 12, refillPerSecond: 6 },
+		trading: { capacity: 6, refillPerSecond: 3 },
+		other: { capacity: 8, refillPerSecond: 3 },
 	},
 	gate: {
 		ticker: { capacity: 20, refillPerSecond: 8 },
@@ -67,8 +67,9 @@ const DEFAULT_CONFIG: Record<
 		orderbook: { capacity: 12, refillPerSecond: 4 },
 		funding: { capacity: 8, refillPerSecond: 2 },
 		openInterest: { capacity: 6, refillPerSecond: 2 },
-		account: { capacity: 5, refillPerSecond: 1 },
-		trading: { capacity: 3, refillPerSecond: 1 },
+		account: { capacity: 8, refillPerSecond: 3 },
+		pendingOrders: { capacity: 10, refillPerSecond: 4 },
+		trading: { capacity: 6, refillPerSecond: 3 },
 		other: { capacity: 10, refillPerSecond: 3 },
 	},
 };

@@ -46,7 +46,7 @@ export async function settleOwnedPositionChange(input: {
       AND json_extract(context_json,'$.position.position_uid')=? AND json_type(context_json,'$.positionAddition')='object' LIMIT 1`,
       args:[quantEnvironment().id,String(locals[0].symbol),String(locals[0].position_uid)]})).rows.length>0;
   }
-  if (!input.bridgeRecovery && !input.expectedOrder && (locals.length > 1 || addedSolePosition) && exchangeSize === 0 && ['okx','binance'].includes(quantEnvironment().exchange)) {
+  if (!input.bridgeRecovery && !input.expectedOrder && (locals.length > 1 || addedSolePosition) && exchangeSize === 0 && ['okx','binance','gate'].includes(quantEnvironment().exchange)) {
     try {
       const result = await settleFullPoolExternalClose(db,client,locals);
       return {handled:true,settled:true,reason:"已核验同侧合并仓全平，原始成交唯一保存并按退出前数量分配",transitionFeedbackCount:result.transitionFeedbackCount};
