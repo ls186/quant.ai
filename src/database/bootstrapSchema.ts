@@ -1,4 +1,5 @@
 import {prepareRetentionIndexes} from './dataRetention';
+import { SCANNER_EXECUTION_SCHEMA } from "./scannerExecutionSchema";
 import { SCANNER_DECISION_SCHEMA } from "./scannerDecisionSchema";
 import { GATE_SHADOW_SCHEMA } from '../scanner/utils/gateShadowSchema';
 import type { Client } from '@libsql/client';
@@ -34,6 +35,7 @@ export async function bootstrapSchema(client: Pick<Client, 'transaction'>): Prom
     }
     await transaction.executeMultiple(GATE_SHADOW_SCHEMA);
     await transaction.executeMultiple(SCANNER_DECISION_SCHEMA);
+    await transaction.execute(SCANNER_EXECUTION_SCHEMA);
     const hasRestingTable = (await transaction.execute(
       "SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1"
     )).rows.length > 0;

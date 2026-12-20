@@ -1,3 +1,4 @@
+import { syncScannerExecutions } from '../database/scannerExecutionSchema';
 import type { Client } from '@libsql/client';
 import { cleanupRetainedData, compactRejectedQuantResearchSnapshots, readRetentionConfig, reclaimIncrementalVacuumPages } from '../database/dataRetention';
 import { createLogger } from '../utils/loggerUtils';
@@ -26,6 +27,12 @@ export function createDataRetentionScheduler(
     const signal = controller.signal;
     running = (async () => {
       try {
+        try {
+          const inserted = await syncScannerExecutions(db);
+          if (inserted) logger.info(`已核验并补录 ${inserted} 条扫描器开仓摘要`);
+        } catch {
+          logger.warn('扫描器开仓摘要同步失败，保留原始账本，等待下轮重试');
+        }
         const config = readRetentionConfig(options.env);
         if (!config.enabled) return;
         const result = await cleanupRetainedData(db, config, { dry: false, signal });

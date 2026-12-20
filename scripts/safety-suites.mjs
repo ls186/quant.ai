@@ -59,5 +59,6 @@ export const safetySuites = {
     'binanceUsEquityPerp.test.ts',
     'usEquityQuantAndBacktest.test.ts',
     'eventLoopAndGateSnapshot.test.ts',
+    'scannerExecutionHistory.test.ts',
   ],
 };

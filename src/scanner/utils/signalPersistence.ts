@@ -1,3 +1,4 @@
+import { SCANNER_EXECUTION_SCHEMA } from "../../database/scannerExecutionSchema";
 import { ensureScannerDecisionTable } from "../../database/scannerDecisionSchema";
 /**
  * quant.ai - 信号持久化工具
@@ -68,9 +69,7 @@ async function ensureSignalReflectionTable(): Promise<void> {
 
 function ensureScannerExecutionTable(): Promise<void> {
   if (scannerExecutionTableReady) return scannerExecutionTableReady;
-  scannerExecutionTableReady = dbClient.execute(
-    "CREATE TABLE IF NOT EXISTS scanner_executions (id TEXT PRIMARY KEY, symbol TEXT, order_id TEXT, side TEXT, leverage INTEGER, amount_usdt REAL, entry_price REAL, stop_loss TEXT, take_profit_stages TEXT, trailing_stops TEXT, alerts_created INTEGER, created_at TEXT)",
-  ).then(() => undefined).catch((error) => {
+  scannerExecutionTableReady = dbClient.execute(SCANNER_EXECUTION_SCHEMA).then(() => undefined).catch((error) => {
     scannerExecutionTableReady = null;
     throw error;
   });
