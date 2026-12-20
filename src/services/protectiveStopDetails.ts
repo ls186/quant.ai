@@ -14,6 +14,8 @@ export interface ProtectiveStopDetails {
   reduceOnly: boolean;
   /** null means no expiry; zero means the expiry could not be verified. */
   expiresAt: number | null;
+  /** Binance TradFi can report a trigger before its child receipt becomes visible. */
+  unresolvedTrigger?: boolean;
   execution?: { orderId: string; clientOrderId: string; quantity: number; triggeredAt: number };
 }
 const yes = (v: unknown) => v === true || v === "true";
@@ -39,6 +41,7 @@ export function binanceProtectiveStop(r: any, contract: string, id: string): Pro
     quantity !== null && quantity > 0 && triggeredAt !== null && Number.isSafeInteger(triggeredAt) && triggeredAt > 0
     ? { orderId: exchangeIdentifier(r.actualOrderId), clientOrderId: r.clientAlgoId, quantity, triggeredAt } : undefined;
   return { id, contract, active: isActive, side, triggerPrice: number(r.triggerPrice), markPrice: r.workingType === "MARK_PRICE",
+    ...(!execution && (r.algoStatus === "TRIGGERED" || r.algoStatus === "FINISHED") ? {unresolvedTrigger: true} : {}),
     ...(Number.isSafeInteger(Number(r.createTime)) && Number(r.createTime)>0 ? {createdAt:Number(r.createTime)} : {}),
     stopMarket: r.algoType === "CONDITIONAL" && r.orderType === "STOP_MARKET" && no(r.priceProtect),
     closeAll: yes(r.closePosition), reduceOnly: yes(r.closePosition) && side !== "unknown",

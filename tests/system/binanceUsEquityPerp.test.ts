@@ -507,11 +507,29 @@ try {
 		}),
 		getExecutionFills: async () => [{
 			id:"stop-fill", orderId:child, contract:guarded.contract, positionSide:"long" as const,
-			side:"sell" as const, quantity:filled, price:184.5,fee:.02,feeCurrency:"USDT",timestamp:fixedNow+1001,
+			side:"sell" as const, quantity:filled, price:184.5,fee:.02,feeCurrency:"USDT",timestamp:Date.parse(guarded.openedAt)+1001,
 		}],
 	});
 	const qty = guarded.quantity;
+	const full = stopClient(qty, qty);
+	const receipt = await full.getProtectiveStop();
+	const { execution: _exec, ...withoutChild } = receipt;
+	const { binanceProtectiveStop } = await import("../../src/services/protectiveStopDetails");
+	for (const algoStatus of ["TRIGGERED","FINISHED"]) {
+		const partialReceipt = binanceProtectiveStop({algoStatus, algoId:"123", symbol:"NVDAUSDT"}, "NVDA_USDT","123");
+		assert.equal(partialReceipt?.unresolvedTrigger,true);
+	}
 	for (const [client, halt] of [
+		[{...full, getProtectiveStop:async()=>null},false],
+		[{...full, getProtectiveStop:async()=>{throw Error("timeout");}},false],
+		[{...full, getProtectiveStop:async()=>({...withoutChild,unresolvedTrigger:true})},false],
+		[{...full, getProtectiveStop:async()=>({...withoutChild,active:true})},false],
+		[{...full, getProtectiveStop:async()=>withoutChild,getExecutionFills:async()=>[]},false],
+		[{...full, getExecutionFills:async()=>(await full.getExecutionFills()).map(f=>({...f,positionSide:"short" as const}))},false],
+		[{...full, getExecutionFills:async()=>{
+			const [half] = await stopClient(qty,qty/2).getExecutionFills();
+			return [half,half];
+		}},false],
 		[stopClient(qty, qty, "unrelated"), false],
 		[stopClient(qty, qty / 2), false],
 		[stopClient(qty * 54 / 38, qty), true],

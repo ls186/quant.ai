@@ -2382,14 +2382,15 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						let exitPrice = position.stopLoss || markPrice || position.entryPrice;
 						let closeSource = "exchange_external_close";
 						let stopOrderId = position.nativeStopOrderId || undefined;
-						if (position.nativeStopOrderId && typeof client.getProtectiveStop === "function") {
-							const stopDetail = await client
-								.getProtectiveStop(position.contract, position.nativeStopOrderId)
-								.catch(() => null);
-							if (stopDetail?.execution) {
-								if (stopDetail.side !== position.side || stopDetail.contract !== position.contract ||
-									stopDetail.id !== position.nativeStopOrderId ||
-									!(stopDetail.execution.quantity > 0) ||
+						if (position.nativeStopOrderId) {
+							const stopDetail = await client.getProtectiveStop?.(position.contract, position.nativeStopOrderId);
+							if (!stopDetail || stopDetail.unresolvedTrigger || stopDetail.active)
+								throw new Error("等待原生保护单终态，暂不结算");
+							if (stopDetail.side !== position.side || stopDetail.contract !== position.contract ||
+								stopDetail.id !== position.nativeStopOrderId)
+								await rejectStopMismatch(position.contract);
+							if (stopDetail.execution) {
+								if (!stopDetail.execution.orderId || !(stopDetail.execution.quantity > 0) ||
 									Math.abs(stopDetail.execution.quantity - position.quantity) > 1e-8 * position.quantity)
 									await rejectStopMismatch(position.contract);
 								closeSource = "native_stop_triggered";
@@ -2408,11 +2409,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								});
 								for (const row of priorCloses.rows) {
 									if (row.order_id) recordedOrderIds.add(String(row.order_id));
-									let meta: Record<string, any> = {};
-									try {
-										if (row.metadata_json) meta = JSON.parse(String(row.metadata_json)) || {};
-									} catch {}
-									const prevFills = Array.isArray(meta.fills) ? meta.fills : [];
+									const meta = row.metadata_json ? JSON.parse(String(row.metadata_json)) : {};
+									const prevFills = Array.isArray(meta?.fills) ? meta.fills : [];
 									for (const pf of prevFills) {
 										if (pf && typeof pf === "object") {
 											if ((pf as any).id) recordedFillIds.add(String((pf as any).id));
@@ -2420,7 +2418,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 										}
 									}
 								}
-							} catch {}
+							} catch { throw new Error("美股历史平仓成交无法核验，暂不结算"); }
 							const openedMs = Date.parse(position.openedAt) || nowMs - 3_600_000;
 							const fills = await client
 								.getExecutionFills(position.contract, {
@@ -2430,7 +2428,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								.catch(() => []);
 							const closingSide = position.side === "long" ? "sell" : "buy";
 							const recentCloseFills = selectUnrecordedTokenizedCloseFills({
-								fills: Array.isArray(fills) ? fills : [],
+								fills: Array.isArray(fills) ? fills.filter(f => f.contract === position.contract &&
+									f.positionSide === position.side && f.timestamp >= openedMs) : [],
 								closingSide,
 								stopOrderId,
 								recordedFillIds,
@@ -2442,10 +2441,12 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								const weighted = recentCloseFills.reduce((s, f) => s + f.price * f.quantity, 0);
 								if (!Number.isFinite(totalQty) || totalQty > position.quantity * (1 + 1e-8))
 									await rejectStopMismatch(position.contract);
-								if (closeSource === "native_stop_triggered" &&
-									(recentCloseFills.some(f => String(f.orderId) !== stopOrderId) ||
-									Math.abs(totalQty - position.quantity) > 1e-8 * position.quantity))
+								if (new Set(recentCloseFills.map(f => f.id)).size !== recentCloseFills.length)
+									throw new Error("美股平仓成交编号重复，暂不结算");
+								if (closeSource === "native_stop_triggered" && recentCloseFills.some(f => String(f.orderId) !== stopOrderId))
 									throw new Error("等待原生止损子订单完整成交，暂不结算");
+								if (position.nativeStopOrderId && Math.abs(totalQty - position.quantity) > 1e-8 * position.quantity)
+									throw new Error("等待受保护持仓的完整平仓成交，暂不结算");
 								if (totalQty > 0) {
 									exitPrice = weighted / totalQty;
 									if (Math.abs(totalQty - position.quantity) <= 1e-8 * position.quantity)
@@ -2453,8 +2454,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								}
 							}
 						}
-						if (closeSource === "native_stop_triggered" && !closeFills.length)
-							throw new Error("等待原生止损子订单逐笔成交，暂不结算");
+						if (position.nativeStopOrderId && !closeFills.length)
+							throw new Error("等待受保护持仓的完整平仓成交，暂不结算");
 						const reconPnl = computeTokenizedClosePnl({
 							side: position.side,
 							entryPrice: position.entryPrice,
