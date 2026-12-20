@@ -110,7 +110,7 @@
 
     const p95 = tel.elP95Ms;
     const maxMs = tel.elMaxMs;
-    const elTone = (p95 >= 250 || maxMs >= 3000) ? 'blocked' : (p95 >= 100 || maxMs >= 1000) ? 'warning' : 'ok';
+    const elTone = d.checks.find(c => c.id === 'event_loop_health')?.status ?? ((p95 >= 250 || maxMs >= 3000) ? 'blocked' : (p95 >= 100 || maxMs >= 1000) ? 'warning' : 'ok');
     const protTone = unprotectedCount > 0 ? 'blocked' : 'ok';
     const incTone = errIncCount > 0 ? 'warning' : 'ok';
 
@@ -122,10 +122,11 @@
         sub: `${t('运行')} ${fmtUptime(tel.uptimeSeconds)} · ${t('内存')} ${tel.rssMb != null ? `${Math.round(tel.rssMb)} MB` : '--'}`,
       },
       {
-        label: t('事件循环延迟 (p95 / 峰值)'),
-        value: p95 != null ? `${Number(p95).toFixed(1)} / ${Math.round(Number(maxMs || 0))} ms` : '--',
+        label: tel.elWindowSeconds ? t('近 {seconds} 秒事件循环延迟 (p95 / 峰值)', {seconds: tel.elWindowSeconds}) : t('事件循环延迟 (p95 / 峰值)'),
+        value: elTone !== 'unknown' && p95 != null ? `${Number(p95).toFixed(1)} / ${Math.round(Number(maxMs || 0))} ms` : '--',
         tone: elTone,
-        sub: `${t('REST 错误率')} ${tel.restErrorRatePct != null ? `${tel.restErrorRatePct}%` : '--'} (${tel.restFailures ?? 0}/${(tel.restOk ?? 0) + (tel.restFailures ?? 0)})`,
+        sub: (tel.elLifetimePeakAt ? `${t('启动后峰值')} ${Math.round(tel.elLifetimeMaxMs)} ms · ${fmtShortTime(tel.elLifetimePeakAt)} · ` : '') +
+          `${t('REST 错误率')} ${tel.restErrorRatePct != null ? `${tel.restErrorRatePct}%` : '--'} (${tel.restFailures ?? 0}/${(tel.restOk ?? 0) + (tel.restFailures ?? 0)})`,
       },
       {
         label: t('跨资产原生止损覆盖'),
@@ -306,7 +307,9 @@
       if (root.classList.contains('active') && !document.hidden && token()) void refresh();
     }, Math.max(1, expiry - Date.now()));
 
-    el('diagnostics-state').textContent = sLabels[d.state] || sLabels.unknown;
+    const blockers = d.checks.filter(c => c.status === 'blocked');
+    const loopOnly = d.state === 'blocked' && blockers.length === 1 && blockers[0].id === 'event_loop_health';
+    el('diagnostics-state').textContent = loopOnly ? t('近期事件循环延迟过高') : sLabels[d.state] || sLabels.unknown;
     el('diagnostics-state').dataset.state = d.state;
     el('diagnostics-message').textContent = t(d.note || '');
     el('diagnostics-time').textContent = `${t('观察时间')} ${fmtShortTime(d.observedAt)} · ${t('有效至')} ${new Date(expiry).toLocaleTimeString(document.documentElement.lang || 'zh-CN', { hour12: false })}`;
@@ -331,7 +334,14 @@
       }
       const th = make('th', t(check.label));
       th.scope = 'row';
-      row.append(th, status, make('td', check.message), recoveryCell);
+      const tel = d.telemetry;
+      const message = check.id === 'event_loop_health' && check.status !== 'unknown' && tel?.elWindowSeconds
+        ? t('近 {seconds} 秒 p95 {p95} ms · 峰值 {peak} ms · 内存 {rss} MB', {
+          seconds: tel.elWindowSeconds, p95: Number(tel.elP95Ms).toFixed(1),
+          peak: Math.round(tel.elMaxMs), rss: Math.round(tel.rssMb),
+        })
+        : check.id === 'event_loop_health' ? t(check.message) : check.message;
+      row.append(th, status, make('td', message), recoveryCell);
       return row;
     }));
   }

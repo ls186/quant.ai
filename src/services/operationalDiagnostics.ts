@@ -6,6 +6,9 @@ export type DiagnosticCheck = {
 export type OperationalTelemetry = {
   elP95Ms: number | null;
   elMaxMs: number | null;
+  elWindowSeconds: number | null;
+  elLifetimeMaxMs: number | null;
+  elLifetimePeakAt: string | null;
   elMeanMs: number | null;
   rssMb: number | null;
   heapUsedMb: number | null;
@@ -118,7 +121,7 @@ export type SafetyObservation = {
     process?: {
       uptimeSeconds?: number;
       memory?: { rssMb?: number; heapUsedMb?: number; heapTotalMb?: number };
-      eventLoopDelay?: { meanMs?: number; p50Ms?: number; p95Ms?: number; p99Ms?: number; maxMs?: number };
+      eventLoopDelay?: { windowSeconds?: number; samples?: number; lifetimeMaxMs?: number; lifetimePeakAt?: string | null; meanMs?: number; p50Ms?: number; p95Ms?: number; p99Ms?: number; maxMs?: number };
     };
     schedulers?: Record<string,{stopped?: boolean; lastFinishedAt?: string | null; lastError?: string | null; intervalMs?: number}>;
     telegram?: { configured?: boolean; enabled?: boolean; healthy?: boolean; lastError?: string | null };
@@ -217,13 +220,13 @@ export function buildOperationalDiagnostics(input: {
       const maxMs = Number(proc.eventLoopDelay.maxMs ?? 0);
       const rss = Number(proc.memory?.rssMb ?? 0);
       const elStatus: DiagnosticCheck["status"] =
-        p95 >= 250 || maxMs >= 3000 ? "blocked" : p95 >= 100 || maxMs >= 1000 ? "warning" : "ok";
+        proc.eventLoopDelay.samples === 0 ? "unknown" : p95 >= 250 || maxMs >= 3000 ? "blocked" : p95 >= 100 || maxMs >= 1000 ? "warning" : "ok";
       add(
         "event_loop_health",
         "进程与事件循环",
         elStatus,
-        `事件循环 p95 ${p95.toFixed(1)} ms · 峰值 ${maxMs.toFixed(0)} ms · 内存 ${rss.toFixed(0)} MB`,
-        elStatus === "ok"
+        elStatus === "unknown" ? "等待事件循环采样" : `事件循环 p95 ${p95.toFixed(1)} ms · 峰值 ${maxMs.toFixed(0)} ms · 内存 ${rss.toFixed(0)} MB`,
+        elStatus === "unknown" ? "稍后刷新诊断" : elStatus === "ok"
           ? "保持关注长耗时回测或同步任务，避免阻塞风控心跳"
           : "检测到主线程高延迟，排查是否运行同步重计算任务并核对保护心跳",
       );
@@ -324,6 +327,9 @@ export function buildOperationalDiagnostics(input: {
   const telemetry: OperationalTelemetry = {
     elP95Ms: s?.runtimeLoad?.process?.eventLoopDelay?.p95Ms ?? null,
     elMaxMs: s?.runtimeLoad?.process?.eventLoopDelay?.maxMs ?? null,
+    elWindowSeconds: s?.runtimeLoad?.process?.eventLoopDelay?.windowSeconds ?? null,
+    elLifetimeMaxMs: s?.runtimeLoad?.process?.eventLoopDelay?.lifetimeMaxMs ?? null,
+    elLifetimePeakAt: s?.runtimeLoad?.process?.eventLoopDelay?.lifetimePeakAt ?? null,
     elMeanMs: s?.runtimeLoad?.process?.eventLoopDelay?.meanMs ?? null,
     rssMb: s?.runtimeLoad?.process?.memory?.rssMb ?? null,
     heapUsedMb: s?.runtimeLoad?.process?.memory?.heapUsedMb ?? null,

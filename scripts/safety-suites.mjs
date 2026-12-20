@@ -58,5 +58,6 @@ export const safetySuites = {
     'tokenizedStockContractRealExecution.test.ts',
     'binanceUsEquityPerp.test.ts',
     'usEquityQuantAndBacktest.test.ts',
+    'eventLoopAndGateSnapshot.test.ts',
   ],
 };

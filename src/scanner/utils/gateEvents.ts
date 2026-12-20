@@ -507,18 +507,37 @@ export async function getRecentScannerGateEvents(
 export async function readScannerGateSnapshot(input: ScannerGateStatsQuery, reader: Pick<Client, 'execute'>) {
 	const where = buildGateWhere(input);
 	const rows: DbRow[] = [];
-	let beforeId: InValue | undefined;
-	// Local LibSQL materializes rows synchronously. Keyset batches keep each native
-	// read bounded while the caller's transaction preserves one consistent snapshot.
+	// LIMIT on matching rows alone can still scan the entire history on the last page.
+	// The retention expression index supports mixed UTC offsets and the rowid tie-break.
+	const indexed = !!input.since && !!input.until && (await reader.execute(
+		"SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='scanner_gate_events' AND name='idx_retention_scanner_gate_events'",
+	)).rows.length > 0;
+	let before: DbRow | undefined;
 	for (;;) {
 		await new Promise<void>(resolve => setImmediate(resolve));
-		const cursor = beforeId === undefined ? '' : `${where.clause ? ' AND' : ' WHERE'} id < ?`;
-		const batch = (await reader.execute({sql: `SELECT *, ${reportedGateAction()} AS reported_action FROM scanner_gate_events ${where.clause}${cursor} ORDER BY id DESC LIMIT 256`,
-			args: beforeId === undefined ? where.args : [...where.args,beforeId]})).rows as DbRow[];
+		const args = [...where.args];
+		let cursor = '';
+		if (before) {
+			cursor = where.clause ? ' AND ' : ' WHERE ';
+			if (indexed) {
+				cursor += 'julianday(created_at) <= julianday(?) AND (julianday(created_at), id) < (julianday(?), ?)';
+				args.push(before.created_at as InValue, before.created_at as InValue, before.id as InValue);
+			} else {
+				cursor += 'id < ?';
+				args.push(before.id as InValue);
+			}
+		}
+		const order = indexed ? 'julianday(created_at) DESC, id DESC' : 'id DESC';
+		const batch = (await reader.execute({
+			sql: `SELECT *, ${reportedGateAction()} AS reported_action FROM scanner_gate_events ${where.clause}${cursor} ORDER BY ${order} LIMIT 256`,
+			args,
+		})).rows as DbRow[];
 		rows.push(...batch);
 		if (batch.length < 256) break;
-		beforeId = batch[batch.length-1].id as InValue;
+		before = batch[batch.length - 1];
 	}
+	// Consumers and stable ties in stats depend on newest insertion first.
+	if (indexed) rows.sort((a, b) => Number(b.id) - Number(a.id));
 	const events: ScannerGateEvent[] = [];
 	for (let i = 0; i < rows.length; i++) {
 		if (i % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
