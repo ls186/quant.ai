@@ -840,7 +840,11 @@ export class BinanceClient {
       for (const position of risks) {
         if (!position || typeof position.symbol !== "string" || !position.symbol.trim())
           throw new Error("Binance 持仓合约无效，不能当作空仓");
-        exchangeDecimal(position.positionAmt, "Binance 持仓数量");
+        const signed = exchangeDecimal(position.positionAmt, "Binance 持仓数量");
+        // A demo close-all child once sold more than the LONG position. Never
+        // reinterpret the anomalous negative LONG as a valid SHORT (or vice versa).
+        if ((position.positionSide === "LONG" && signed < 0) || (position.positionSide === "SHORT" && signed > 0))
+          throw new Error("Binance 双向持仓方向与数量符号不一致，停止自动对账并核对原生保护成交");
       }
       // 中文注释：持仓查询必须返回交易所所有非零仓位，不能受交易白名单影响；
       // 白名单只限制新开仓候选，风控/对账必须能看到已存在仓位。

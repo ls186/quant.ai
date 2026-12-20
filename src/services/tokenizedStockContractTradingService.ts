@@ -11,7 +11,7 @@ import { calculateCloseSizePlan } from "../utils/closeSizePlan";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { assertRuntimeConfigSnapshot, getRuntimeString, getRuntimeStringUncached, withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
-import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type AccountSafetyInput, type LiveAccountRisk } from "./accountSafety";
+import { latchAccountHalt, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type AccountSafetyInput, type LiveAccountRisk } from "./accountSafety";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
@@ -2118,6 +2118,16 @@ export async function syncTokenizedStockPositionProtections(options: {
 	return syncTokenizedStockPositionProtectionsImpl(options);
 }
 
+async function rejectStopMismatch(contract: string): Promise<never> {
+	await latchAccountHalt(dbClient, `equity_native_stop_quantity_conflict:${contract}`);
+	throw new Error("美股保护单成交与持仓不符，已暂停开仓，请核对交易所持仓和逐笔成交");
+}
+
+function inconsistentHedgeSide(row: any) {
+	const side = String(row.positionSide || row.posSide || "").toLowerCase();
+	return (side === "long" && Number(row.size) < 0) || (side === "short" && Number(row.size) > 0);
+}
+
 async function syncTokenizedStockPositionProtectionsImpl(options: {
 	client?: ExecutionClient;
 	nowMs?: number;
@@ -2159,6 +2169,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						const ref = normalizeTokenizedStockContract(String(exRow.contract ?? exRow.symbol ?? exRow.instId ?? ""));
 						if (!ref.contract) continue;
 						if (!(await isUsEquityExchangeSymbol(ref.contract))) continue;
+						if (inconsistentHedgeSide(exRow)) await rejectStopMismatch(ref.contract);
 						const rawSide = String(exRow.positionSide || exRow.posSide || "").toLowerCase();
 						const exSide: TokenizedStockContractSide =
 							rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(exRow.size) < 0 ? "short" : "long";
@@ -2355,6 +2366,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					exSnapshot = Array.isArray(rawSnap) ? rawSnap : null;
 					exchangePositionsCache.set(executionMode, exSnapshot);
 				}
+				if (!exSnapshot) throw new Error("美股持仓快照不可核验，暂停本轮自动对账与补挂");
 				if (exSnapshot) {
 					const matchingEx = exSnapshot.filter((row: any) => {
 						const sz = Math.abs(Number(row?.size || 0));
@@ -2364,6 +2376,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						const exSide = rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(row.size) < 0 ? "short" : "long";
 						return cNorm === position.contract && exSide === position.side;
 					});
+					if (matchingEx.some(inconsistentHedgeSide) || matchingEx.length > 1)
+						await rejectStopMismatch(position.contract);
 					if (matchingEx.length === 0) {
 						let exitPrice = position.stopLoss || markPrice || position.entryPrice;
 						let closeSource = "exchange_external_close";
@@ -2373,10 +2387,13 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								.getProtectiveStop(position.contract, position.nativeStopOrderId)
 								.catch(() => null);
 							if (stopDetail?.execution) {
+								if (stopDetail.side !== position.side || stopDetail.contract !== position.contract ||
+									stopDetail.id !== position.nativeStopOrderId ||
+									!(stopDetail.execution.quantity > 0) ||
+									Math.abs(stopDetail.execution.quantity - position.quantity) > 1e-8 * position.quantity)
+									await rejectStopMismatch(position.contract);
 								closeSource = "native_stop_triggered";
 								stopOrderId = stopDetail.execution.orderId || stopOrderId;
-							} else if (stopDetail && stopDetail.active === false) {
-								closeSource = "native_stop_triggered";
 							}
 						}
 						let closeFills: Array<Record<string, any>> = [];
@@ -2423,14 +2440,21 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								closeFills = recentCloseFills as Array<Record<string, any>>;
 								const totalQty = addOrderQuantities(recentCloseFills.map((f) => f.quantity));
 								const weighted = recentCloseFills.reduce((s, f) => s + f.price * f.quantity, 0);
+								if (!Number.isFinite(totalQty) || totalQty > position.quantity * (1 + 1e-8))
+									await rejectStopMismatch(position.contract);
+								if (closeSource === "native_stop_triggered" &&
+									(recentCloseFills.some(f => String(f.orderId) !== stopOrderId) ||
+									Math.abs(totalQty - position.quantity) > 1e-8 * position.quantity))
+									throw new Error("等待原生止损子订单完整成交，暂不结算");
 								if (totalQty > 0) {
 									exitPrice = weighted / totalQty;
-									if (Math.abs(totalQty - position.quantity) <= 1e-6 * Math.max(totalQty, position.quantity)) {
+									if (Math.abs(totalQty - position.quantity) <= 1e-8 * position.quantity)
 										recordedQuantity = totalQty;
-									}
 								}
 							}
 						}
+						if (closeSource === "native_stop_triggered" && !closeFills.length)
+							throw new Error("等待原生止损子订单逐笔成交，暂不结算");
 						const reconPnl = computeTokenizedClosePnl({
 							side: position.side,
 							entryPrice: position.entryPrice,
