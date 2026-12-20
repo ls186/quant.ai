@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261220-health1">
+<html lang="zh-CN" data-asset-version="20261220-clean1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261220-pos1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261220-clean1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261219-ui3">
@@ -757,8 +757,6 @@
                                 <div class="portfolio-secondary-tools">
                                     <button id="portfolio-manual-open-btn" type="button" class="cyber-btn portfolio-manage-btn" data-i18n>+ 手动开仓</button>
                                     <button id="portfolio-open-monitor" type="button" class="cyber-btn" aria-expanded="false" aria-controls="portfolio-monitor" data-i18n>组合监控</button>
-                                    <button id="portfolio-open-spread" type="button" class="cyber-btn" data-i18n>价差扫描</button>
-                                    <button id="portfolio-open-report" type="button" class="cyber-btn" data-i18n>交易报告</button>
                                     <button id="portfolio-open-analytics" type="button" class="cyber-btn" data-i18n>完整统计</button>
                                 </div>
                             </div>
@@ -4294,95 +4292,6 @@
         </div>
     </div>
 
-    <div class="modal" id="spread-modal">
-        <div class="modal-content tool-modal-content">
-            <div class="modal-inner tool-modal-inner">
-                <div class="panel-header" style="margin-top:0;">
-                    <div class="panel-title">多交易所价差 / 资金费率扫描</div>
-                    <div class="tool-modal-actions">
-                        <button class="cyber-btn" id="spread-refresh">刷新</button>
-                        <button class="cyber-btn" id="spread-modal-close" style="border-color:#555; color:#888;">关闭</button>
-                    </div>
-                </div>
-                <div class="tool-modal-body">
-                    <div class="control-grid" style="margin-bottom:10px;">
-                        <input id="spread-symbols" type="text" class="cyber-input" value="BTC,ETH,SOL,BNB,XRP,DOGE" placeholder="BTC,ETH,SOL" />
-                        <input id="spread-price-threshold" type="number" class="cyber-input" value="0.2" step="0.01" min="0" title="价差提醒阈值(%)" />
-                        <input id="spread-funding-threshold" type="number" class="cyber-input" value="0.05" step="0.01" min="0" title="资金费率差提醒阈值(%)" />
-                        <button class="cyber-btn control-btn" id="spread-notify">扫描并提醒</button>
-                    </div>
-                    <div style="overflow-x:auto;">
-                        <table class="cyber-table">
-                            <thead><tr><th>币种</th><th>Binance</th><th>OKX</th><th>Gate</th><th>价差%</th><th>资金费率差%</th></tr></thead>
-                            <tbody id="spread-body"><tr><td colspan="6" style="text-align:center;">等待刷新</td></tr></tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div class="modal" id="report-modal">
-        <div class="modal-content tool-modal-content report-modal-content">
-            <div class="modal-inner tool-modal-inner">
-                <div class="panel-header" style="margin-top:0;">
-                    <div class="panel-title">交易日报 / 周报</div>
-                    <div class="tool-modal-actions">
-                        <button class="cyber-btn" id="report-refresh">生成报告</button>
-                        <button class="cyber-btn" id="report-modal-close" style="border-color:#555; color:#888;">关闭</button>
-                    </div>
-                </div>
-                <div class="tool-modal-body">
-                    <div class="scan-controls" style="margin-bottom:10px;">
-                        <select id="report-period" class="cyber-input">
-                            <option value="day">日报</option>
-                            <option value="week">周报</option>
-                        </select>
-                        <input id="report-date" type="date" class="cyber-input" />
-                    </div>
-                    <div class="scanner-stats-grid" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:10px;">
-                        <div class="stat-row"><span class="stat-label">交易次数</span><span class="stat-val" id="report-total-trades">--</span></div>
-                        <div class="stat-row"><span class="stat-label">胜率</span><span class="stat-val" id="report-win-rate">--</span></div>
-                        <div class="stat-row"><span class="stat-label">总盈亏</span><span class="stat-val" id="report-total-pnl">--</span></div>
-                        <div class="stat-row"><span class="stat-label">平均盈亏</span><span class="stat-val" id="report-avg-pnl">--</span></div>
-                        <div class="stat-row"><span class="stat-label">盈亏比</span><span class="stat-val" id="report-profit-factor">--</span></div>
-                        <div class="stat-row"><span class="stat-label">最大回撤</span><span class="stat-val" id="report-max-drawdown">--</span></div>
-                    </div>
-                    <div class="panel-header" style="margin-top:10px;"><div class="panel-title">币种表现</div></div>
-                    <div style="overflow-x:auto; margin-bottom:10px;">
-                        <table class="cyber-table">
-                            <thead><tr><th>币种</th><th>次数</th><th>胜率</th><th>盈亏</th><th>手续费</th></tr></thead>
-                            <tbody id="report-symbol-body"><tr><td colspan="5" style="text-align:center;">等待生成</td></tr></tbody>
-                        </table>
-                    </div>
-                    <div class="panel-header" style="margin-top:10px;"><div class="panel-title">Scanner过滤器贡献</div></div>
-                    <div style="overflow-x:auto; margin-bottom:10px;">
-                        <table class="cyber-table">
-                            <thead><tr><th>过滤器</th><th>信号次数</th></tr></thead>
-                            <tbody id="report-filter-body"><tr><td colspan="2" style="text-align:center;">等待生成</td></tr></tbody>
-                        </table>
-                    </div>
-                    <div class="panel-header" style="margin-top:10px;"><div class="panel-title">策略表现</div></div>
-                    <div class="text-dim" data-i18n>仅统计可核对的完整平仓，按开仓决策归因。影子复核不计入，暂无完整样本时显示 —。</div>
-                    <div style="overflow-x:auto; margin-bottom:10px;">
-                        <table class="cyber-table">
-                            <thead><tr><th>策略</th><th data-i18n>决策数 / 已平仓</th><th>胜率</th><th data-i18n>已平仓净盈亏</th><th data-i18n>每仓均值</th><th>追涨风险</th><th>工具错误</th><th>模型</th></tr></thead>
-                            <tbody id="report-strategy-body"><tr><td colspan="8" style="text-align:center;">等待生成</td></tr></tbody>
-                        </table>
-                    </div>
-                    <div class="panel-header" style="margin-top:10px;"><div class="panel-title">模型表现</div></div>
-
-                    <div style="overflow-x:auto;">
-                        <table class="cyber-table">
-                            <thead><tr><th>模型</th><th data-i18n>决策数 / 已平仓</th><th>胜率</th><th data-i18n>已平仓净盈亏</th><th data-i18n>每仓均值</th><th>后续N线</th><th>Token</th><th>追涨风险</th><th>工具错误</th><th>策略</th></tr></thead>
-                            <tbody id="report-model-body"><tr><td colspan="10" style="text-align:center;">等待生成</td></tr></tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <dialog class="modal" id="login-modal" aria-labelledby="login-title">
         <div class="toast-container" id="login-toast-container" role="status" aria-atomic="false"></div>
         <div class="modal-content">
@@ -5276,7 +5185,7 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261219-gov2"></script>
+    <script src="/js/shared/ui-core.js?v=20261220-clean1"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261219-drawer-live1"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
@@ -5290,7 +5199,7 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261219-ui3"></script>
     <script src="/js/config-help.js?v=20261219-gov1"></script>
-    <script src="/js/main.js?v=20261220-pos1"></script>
+    <script src="/js/main.js?v=20261220-clean1"></script>
     <script src="/js/us-equity-perp.js?v=20261219-ui3"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>

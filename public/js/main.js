@@ -6269,8 +6269,6 @@ class TradingMonitor {
         document.addEventListener('keydown', (e) => {
             if (e.key !== 'Escape') return;
             this.closeDecisionModal();
-            this.closeSpreadModal();
-            this.closeReportModal();
             this.closeConfigBackupImportConfirm();
         });
 
@@ -6467,17 +6465,10 @@ class TradingMonitor {
         });
         // 配置子 Tab 切换已由 tabs.js 统一接管，此处不再重复绑定避免双触发
 
-        document.getElementById('report-refresh')?.addEventListener('click', () => this.loadTradingReport());
-        document.getElementById('spread-refresh')?.addEventListener('click', () => this.loadMarketSpreads());
-        document.getElementById('spread-notify')?.addEventListener('click', () => this.loadMarketSpreads(true));
-        document.getElementById('portfolio-open-spread')?.addEventListener('click', () => this.openSpreadModal());
-        document.getElementById('portfolio-open-report')?.addEventListener('click', () => this.openReportModal());
         document.getElementById('portfolio-open-analytics')?.addEventListener('click', () => {
             if (window.QuantUI?.AppNav?.go) window.QuantUI.AppNav.go({ tab: 'tab-analytics' });
             else document.getElementById('analytics-tab')?.click();
         });
-        document.getElementById('spread-modal-close')?.addEventListener('click', () => this.closeSpreadModal());
-        document.getElementById('report-modal-close')?.addEventListener('click', () => this.closeReportModal());
         document.getElementById('scanner-perf-open')?.addEventListener('click', () => this.openScannerPerfModal());
         document.getElementById('scanner-perf-close')?.addEventListener('click', () => this.closeScannerPerfModal());
         document.getElementById('scanner-review-run')?.addEventListener('click', () => this.runScannerLlmReview());
@@ -6563,8 +6554,6 @@ class TradingMonitor {
         document.getElementById('notification-test-btn')?.addEventListener('click', () => this.testNotification());
         document.getElementById('llm-config-test-btn')?.addEventListener('click', () => this.testLLMConfig());
         document.getElementById('telegram-chat-id-guide-btn')?.addEventListener('click', () => this.loadTelegramChatIdGuide());
-        const reportDate = document.getElementById('report-date');
-        if (reportDate && !reportDate.value) reportDate.value = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 
         this.bindOperationModeControls();
         document.getElementById('ops-mode-normal')?.addEventListener('click', () => this.setOpsSafetyMode('normal'));
@@ -6605,29 +6594,6 @@ class TradingMonitor {
             });
             await this.loadPaperTradingStatus();
         } catch (e) {}
-    }
-
-    openSpreadModal() {
-        const modal = document.getElementById('spread-modal');
-        if (modal) modal.classList.add('show');
-        this.loadMarketSpreads();
-    }
-
-    closeSpreadModal() {
-        const modal = document.getElementById('spread-modal');
-        if (modal) modal.classList.remove('show');
-    }
-
-    openReportModal() {
-        if (!this.isLoggedIn) { this.showToast('ERROR', '请先登录', 'error'); return; }
-        const modal = document.getElementById('report-modal');
-        if (modal) modal.classList.add('show');
-        this.loadTradingReport();
-    }
-
-    closeReportModal() {
-        const modal = document.getElementById('report-modal');
-        if (modal) modal.classList.remove('show');
     }
 
     openScannerPerfModal() {
@@ -8825,77 +8791,6 @@ class TradingMonitor {
         finally { this.setPaperButtonLoading('paper-reset', false); }
     }
 
-    async loadMarketSpreads(notify = false) {
-        const symbols = document.getElementById('spread-symbols')?.value || 'BTC,ETH,SOL,BNB,XRP,DOGE';
-        const priceThreshold = document.getElementById('spread-price-threshold')?.value || '0.2';
-        const fundingThreshold = document.getElementById('spread-funding-threshold')?.value || '0.05';
-        const tbody = document.getElementById('spread-body');
-        if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;">加载中...</td></tr>';
-        try {
-            const res = await fetch(`/api/market/spreads?symbols=${encodeURIComponent(symbols)}&priceThresholdPct=${encodeURIComponent(priceThreshold)}&fundingThresholdPct=${encodeURIComponent(fundingThreshold)}&notify=${notify ? '1' : '0'}`);
-            const data = await res.json();
-            if (!data.success) { if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;">${this.escapeHtml(data.message || '加载失败')}</td></tr>`; return; }
-            const rows = data.rows || [];
-            if (tbody) tbody.innerHTML = rows.length ? rows.map((row) => {
-                const price = (v) => Number(v || 0) > 0 ? Number(v).toFixed(4) : '-';
-                const pct = (v) => Number.isFinite(Number(v)) ? Number(v).toFixed(4) : '-';
-                const priceSpread = Number(row.priceSpreadPct || 0);
-                const fundingSpread = Math.abs(Number(row.fundingSpreadPct || 0));
-                const priceHit = priceSpread >= Number(priceThreshold || 0);
-                const fundingHit = fundingSpread >= Number(fundingThreshold || 0);
-                const badge = priceHit || fundingHit ? '<span class="tag" style="background:var(--neon-yellow); color:#000; margin-left:6px;">异常</span>' : '';
-                return `<tr>
-                    <td class="text-cyan">${this.escapeHtml(row.symbol)}${badge}</td>
-                    <td>${price(row.prices?.binance)}</td>
-                    <td>${price(row.prices?.okx)}</td>
-                    <td>${price(row.prices?.gate)}</td>
-                    <td style="color:${priceHit ? 'var(--neon-yellow)' : ''}">${pct(row.priceSpreadPct)}</td>
-                    <td style="color:${fundingHit ? 'var(--neon-yellow)' : ''}">${pct(row.fundingSpreadPct)}</td>
-                </tr>`;
-            }).join('') : '<tr><td colspan="6" style="text-align:center;">暂无数据</td></tr>';
-            if (notify) this.showToast('SPREAD', `扫描完成，异常 ${data.anomalies?.length || 0} 个`, 'success');
-        } catch (e) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;">加载失败</td></tr>';
-        }
-    }
-
-    async loadTradingReport() {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) return;
-        const period = document.getElementById('report-period')?.value || 'day';
-        const dateEl = document.getElementById('report-date');
-        const date = dateEl?.value || new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
-        if (dateEl && !dateEl.value) dateEl.value = date;
-        try {
-            const res = await fetch(`/api/reports/trading?period=${encodeURIComponent(period)}&date=${encodeURIComponent(date)}`, {
-                headers: { 'Authorization': `Bearer ${token}` }
-            });
-            if (this.handleAuthFailureResponse(res)) return;
-            const data = await res.json();
-            if (!data.success) { this.showToast('ERROR', data.message || '报告生成失败', 'error'); return; }
-            const s = data.summary || {};
-            this.setTxt('report-total-trades', String(s.totalTrades || 0));
-            this.setTxt('report-win-rate', `${Number(s.winRate || 0).toFixed(1)}%`);
-            this.setTxt('report-total-pnl', `${Number(s.totalPnl || 0) >= 0 ? '+' : ''}${Number(s.totalPnl || 0).toFixed(2)} USDT`);
-            this.setTxt('report-avg-pnl', `${Number(s.avgPnl || 0) >= 0 ? '+' : ''}${Number(s.avgPnl || 0).toFixed(2)} USDT`);
-            this.setTxt('report-profit-factor', Number(s.profitFactor || 0).toFixed(2));
-            this.setTxt('report-max-drawdown', `${Number(s.maxDrawdown || 0).toFixed(2)}%`);
-            const symbolBody = document.getElementById('report-symbol-body');
-            const symbols = data.symbolStats || [];
-            if (symbolBody) symbolBody.innerHTML = symbols.length ? symbols.map(item => `
-                <tr><td>${this.escapeHtml(item.symbol)}</td><td>${item.trades}</td><td>${Number(item.winRate || 0).toFixed(1)}%</td><td>${Number(item.pnl || 0).toFixed(2)}</td><td>${Number(item.fee || 0).toFixed(2)}</td></tr>
-            `).join('') : '<tr><td colspan="5" style="text-align:center;">本周期暂无平仓交易</td></tr>';
-            const filterBody = document.getElementById('report-filter-body');
-            const filters = data.filterStats || [];
-            if (filterBody) filterBody.innerHTML = filters.length ? filters.map(item => `
-                <tr><td>${this.escapeHtml(item.filter)}</td><td>${item.count}</td></tr>
-            `).join('') : '<tr><td colspan="2" style="text-align:center;">本周期暂无Scanner信号</td></tr>';
-            await this.loadDecisionPerformanceReport();
-        } catch (e) {
-            this.showToast('NETWORK ERROR', '报告生成失败', 'error');
-        }
-    }
-
     // 中文注释：加载过滤器性能统计（需登录），填充表格
     async loadScannerPerf() {
         const token = sessionStorage.getItem('auth_token');
@@ -10813,46 +10708,6 @@ class TradingMonitor {
                 button.textContent = originalText || '保存并生效';
             }
         }
-    }
-
-    async loadDecisionPerformanceReport() {
-        const token = sessionStorage.getItem('auth_token');
-        if (!token) return;
-        const tables = [
-            ['strategies', 'report-strategy-body', 8, '暂无策略表现数据', '策略表现加载失败'],
-            ['models', 'report-model-body', 10, '暂无模型表现数据', '模型表现加载失败']
-        ];
-        const render = (data) => {
-            for (const [group, id, cols, empty, error] of tables) {
-                const body = document.getElementById(id);
-                if (!body) continue;
-                const models = group === 'models';
-                const rows = data?.[group] || [];
-                body.innerHTML = rows.length ? rows.map(item => {
-                    const pnl = item.samples ? Number(item.netPnl).toFixed(4) : '—';
-                    const avg = item.samples ? Number(item.avgNetPnl).toFixed(4) : '—';
-                    const win = item.samples ? (100 * item.winRate).toFixed(1) + '%' : '—';
-                    const forward = item.forwardSamples ? Number(item.avgForwardReturnPct).toFixed(2) + '% (' + item.forwardSamples + ')' : '—';
-                    return `<tr>
-                        <td translate="no">${this.escapeHtml(models ? item.model : item.strategy)}</td>
-                        <td>${Number(item.decisions)} / ${Number(item.samples)}</td>
-                        <td>${win}</td><td>${pnl}</td><td>${avg}</td>
-                        ${models ? `<td>${forward}</td><td>${Number(item.totalTokens || 0).toLocaleString()}</td>` : ''}
-                        <td>${Number(item.chaseRiskCount)} / ${(100 * item.chaseRiskRate).toFixed(1)}%</td>
-                        <td>${Number(item.actionErrors)}</td>
-                        <td translate="no">${this.escapeHtml((models ? item.strategies : item.models).join(', '))}</td>
-                    </tr>`;
-                }).join('') : `<tr><td colspan="${cols}" style="text-align:center;">${data ? empty : error}</td></tr>`;
-                window.QuantI18n.apply(body);
-            }
-        };
-        try {
-            const res = await fetch('/api/reports/model-performance', { headers: { 'Authorization': `Bearer ${token}` } });
-            if (this.handleAuthFailureResponse(res)) return;
-            const data = await res.json();
-            if (token !== sessionStorage.getItem('auth_token')) return;
-            render(data.success && data.basis === 'closed_position_net_pnl' ? data : null);
-        } catch { render(null); }
     }
 
     async loadTelegramChatIdGuide() {

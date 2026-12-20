@@ -198,17 +198,11 @@ try {
     assert.equal(await text('#overview-title'), '交易总览');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), 'mock-session');
     await page.evaluate(()=>window.monitor.loadLogsData());
-    await page.evaluate(()=>window.monitor.loadDecisionPerformanceReport());
-    assert.equal((await text('#report-model-body td:nth-child(4)')).trim(),'-0.0345');
-    assert.equal((await text('#report-strategy-body td:nth-child(4)')).trim(),'—');
     assert.match(await text('#decision-content'),/组合决策/);
     assert.match(await text('#decision-content'),/0.00687704/);
     assert.doesNotMatch(await text('#decision-meta-simple'),/#0/);
     await account.selectOption('en-US');
     assert.match(await text('#decision-content'),/Portfolio decision/);
-    assert.match(await text('#report-model-body'),/7 \/ 2/);
-    assert.match(await text('#report-model-body'),/-0.0345/);
-    assert.match(await text('#report-model-body'),/portfolio/);
     await page.click('#account-menu-button');
     await page.evaluate(() => window.monitor.loadPositionsData());
     assert.equal(await text('#positions-body [data-close-position]'), 'Close');

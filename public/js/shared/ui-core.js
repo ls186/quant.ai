@@ -557,14 +557,10 @@
     const Modal = (() => {
         const BACKDROP_CLOSABLE_IDS = new Set([
             'decision-modal',
-            'spread-modal',
-            'report-modal',
             'scanner-perf-modal'
         ]);
         const CANCEL_BUTTON_MAP = {
             'decision-modal': '#decision-modal-close',
-            'spread-modal': '#spread-modal-close',
-            'report-modal': '#report-modal-close',
             'scanner-perf-modal': '#scanner-perf-close',
             'paper-action-confirm-modal': '#paper-action-confirm-cancel',
             'cb-reset-confirm-modal': '#cb-reset-cancel',

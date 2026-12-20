@@ -172,8 +172,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("exchange", "OKX_CONTRACT_LIST_TTL_MS", "OKX 合约列表缓存（毫秒）", 600000, 1000, 86400000, "OKX 可交易合约列表的缓存寿命，600000 表示 10 分钟。"),
   n("exchange", "RUBIK_RATIO_LIMIT", "Rubik 比率数据默认条数", 24, 1, 100, "工具调用没有指定 limit 时使用，多空比等数据接口仍受交易所上限约束。"),
   n("exchange", "RUBIK_TAKER_LIMIT", "Rubik 主动成交默认条数", 24, 1, 100, "工具调用没有指定 limit 时使用的主动买卖成交数据条数。"),
-  n("exchange", "SPREAD_ALERT_FUNDING_THRESHOLD_PCT", "价差预警资金费率阈值（%）", .05, 0, 100, "价差预警未传入自定义阈值时使用，0.05 表示 0.05%。", false),
-  n("exchange", "SPREAD_ALERT_PRICE_THRESHOLD_PCT", "价差预警价格阈值（%）", .2, 0, 100, "价差预警未传入自定义阈值时使用，0.2 表示 0.2%。", false),
   n("api", "API_FRONTEND_EXCHANGE_TIMEOUT_MS", "看板交易所查询超时（毫秒）", 3500, 1000, 120000, "看板查询交易所的等待预算，不修改交易执行的超时。"),
   n("api", "API_FRONTEND_ROUTE_TIMEOUT_MS", "看板路由超时（毫秒）", 5000, 1500, 120000, "看板路由响应预算，超时按已有降级响应处理。"),
   n("api", "API_PRICE_CACHE_TTL_MS", "价格新鲜缓存（毫秒）", 5000, 1000, 3600000, "看板价格数据在此期限内直接复用，不影响开仓报价新鲜度检查。"),
