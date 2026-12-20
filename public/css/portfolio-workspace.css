@@ -313,10 +313,90 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding-bottom: 12px;
   margin-bottom: 12px;
   border-bottom: 1px solid var(--pf-line);
+}
+
+#tab-portfolio .portfolio-positions-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+#tab-portfolio .position-order-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin: 0;
+  cursor: pointer;
+}
+
+#tab-portfolio .position-order-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--pf-line);
+  border-radius: 3px;
+  background: rgba(159, 194, 215, 0.05);
+  color: var(--pf-muted);
+  font-family: var(--font-cn-sans), sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+}
+
+#tab-portfolio .position-order-control:hover .position-order-trigger,
+#tab-portfolio .position-order-control:focus-within .position-order-trigger {
+  border-color: var(--neon-cyan);
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.09);
+  box-shadow: 0 0 8px rgba(0, 243, 255, 0.16);
+}
+
+#tab-portfolio .position-order-control.is-sorted .position-order-trigger {
+  border-color: rgba(0, 243, 255, 0.45);
+  color: var(--neon-cyan);
+  background: rgba(0, 243, 255, 0.1);
+  padding: 0 7px;
+}
+
+#tab-portfolio .position-order-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
+#tab-portfolio .position-order-badge:empty {
+  display: none;
+}
+
+#tab-portfolio .position-order-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  appearance: none;
+  background: var(--bg-panel-solid);
+  color: var(--text-main);
+}
+
+#tab-portfolio .position-order-select option {
+  background: var(--bg-panel-solid);
+  color: var(--text-main);
 }
 
 #tab-portfolio .portfolio-positions-hint {
@@ -1048,7 +1128,7 @@
 #tab-portfolio .trade-marker-tooltip { overflow: auto; max-height: 70%; }
 #tab-portfolio .portfolio-reconciliation-section { scroll-margin-top: calc(var(--topbar-height) + var(--main-tabs-height) + 12px); }
 #tab-portfolio .position-switch { display: none; }
-#position-selection { font: 12px var(--font-mono); color: var(--text-dim); }
+#position-selection { font: 12px var(--font-mono); color: var(--text-dim); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
 #tab-portfolio .portfolio-positions-table .is-selected { background: rgba(0,243,255,.07); }
 #tab-portfolio .portfolio-trades-section { scroll-margin-top: calc(var(--topbar-height) + var(--main-tabs-height) + 12px); }
 @media (min-width: 769px) {
@@ -1083,12 +1163,12 @@
   #tab-portfolio .trade-chart-meta { line-height: 18px; }
   #tab-portfolio .portfolio-trades-table .show-detail .hide-mobile { display: flex; }
 }
-#tab-portfolio .no-positions #position-order { display: none; }
-#tab-portfolio #position-order { min-height: 38px; font-size: 12px; }
+#tab-portfolio .no-positions .position-order-control { display: none; }
 #tab-portfolio .portfolio-positions-table tr[data-pos-key] { cursor: pointer; }
 #tab-portfolio .trade-detail-toggle { display: none; }
 @media (max-width: 768px) {
-  #tab-portfolio #position-order { min-height: 44px; }
+  #tab-portfolio .portfolio-positions-section:has(#position-switch[aria-expanded="false"]) .position-order-control { display: none; }
+  #tab-portfolio .position-order-trigger { min-width: 34px; height: 34px; }
   #tab-portfolio .trade-detail-toggle::before { content: '▾'; }
   #tab-portfolio .trade-detail-toggle[aria-expanded="true"]::before { content: '▴'; }
   #tab-portfolio .trade-detail-toggle { display: inline-flex; min-width: 44px; margin-left: 6px; }
@@ -1096,7 +1176,6 @@
 }
 #tab-portfolio .trade-other-period { display: inline-flex; align-items: center; position: relative; margin: 0; }
 #tab-portfolio .trade-other-period > span { display: none; }
-#tab-portfolio #position-order { width: auto; margin-bottom: 6px; }
 #tab-portfolio .portfolio-positions-status:empty { display: none; }
 @media (min-width: 769px) {
   #tab-portfolio .trade-other-period > span { display: inline-flex; align-items: center; padding: 0 9px; min-height: 38px; font-size: 12px; border: 1px solid var(--pf-line); }

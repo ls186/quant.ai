@@ -6,6 +6,7 @@ class TradingMonitor {
                 this.equityChart, this.tradeChartInstance, this.tokenizedStockContracts?.chartInstance];
             for (const chart of charts) chart?.applyOptions({ localization: { locale } });
             if (this.tradeCandleSeries) this.updateChartPosition();
+            if (typeof this.syncPositionOrderControl === 'function') this.syncPositionOrderControl();
             if (typeof this.renderTradeChartSymbolOptions === 'function') this.renderTradeChartSymbolOptions({ force: true });
             if (this.latestDecisionLog) this.renderLatestLog(this.latestDecisionLog);
             document.querySelectorAll('.decision-history-card[data-index]').forEach(card => {
@@ -3291,6 +3292,30 @@ class TradingMonitor {
         }
     }
 
+    syncPositionOrderControl() {
+        const select = document.getElementById('position-order');
+        const control = document.getElementById('position-order-control');
+        const badge = document.getElementById('position-order-badge');
+        if (!select || !control) return;
+        const val = String(select.value || '');
+        const t = window.QuantI18n?.t ? (s, p) => window.QuantI18n.t(s, p) : (s) => s;
+        const shortMap = {
+            symbol: t('合约'),
+            pnl: t('盈亏'),
+            roe: t('收益'),
+        };
+        const fullMap = {
+            '': t('默认排序'),
+            symbol: t('合约排序'),
+            pnl: t('盈亏优先'),
+            roe: t('收益率优先'),
+        };
+        control.classList.toggle('is-sorted', Boolean(val));
+        if (badge) badge.textContent = shortMap[val] || '';
+        const fullLabel = fullMap[val] || t('默认排序');
+        control.title = t('持仓排序：{label}', { label: fullLabel });
+    }
+
     async loadPositionsData() {
         const tbody = document.getElementById('positions-body');
         if (!tbody) return;
@@ -6189,7 +6214,11 @@ class TradingMonitor {
             event.currentTarget.setAttribute('aria-expanded', String(!panel.hidden));
             if (!panel.hidden) panel.focus();
         });
-        document.getElementById('position-order')?.addEventListener('change', () => this.loadPositionsData());
+        document.getElementById('position-order')?.addEventListener('change', () => {
+            this.syncPositionOrderControl();
+            this.loadPositionsData();
+        });
+        this.syncPositionOrderControl();
         document.getElementById('position-switch')?.addEventListener('click', event => {
             const expanded = event.currentTarget.getAttribute('aria-expanded') === 'true';
             event.currentTarget.setAttribute('aria-expanded', String(!expanded));

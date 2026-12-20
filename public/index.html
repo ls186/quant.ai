@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261219-src1">
+<html lang="zh-CN" data-asset-version="20261220-pos1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261219-src1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261220-pos1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261219-ui3">
@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261217-mo1">
-    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261219-src1">
+    <link rel="stylesheet" href="/css/portfolio-workspace.css?v=20261220-pos1">
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261215-equity12">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
@@ -646,15 +646,26 @@
                         <div class="portfolio-main-grid">
                             <section class="hud-panel portfolio-positions-section">
                                 <div class="panel-header">
-                                    <div class="panel-title" data-i18n>当前持仓</div>
+                                    <div class="portfolio-positions-title-group">
+                                        <div class="panel-title" data-i18n>当前持仓</div>
+                                        <span class="position-order-control" id="position-order-control" title="持仓排序：默认排序">
+                                            <span class="position-order-trigger" aria-hidden="true">
+                                                <svg class="position-order-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="M5 3v10M2.8 5.5 5 3l2.2 2.5"/>
+                                                    <path d="M11 13V3M8.8 10.5 11 13l2.2-2.5"/>
+                                                </svg>
+                                                <span class="position-order-badge" id="position-order-badge"></span>
+                                            </span>
+                                            <select id="position-order" class="position-order-select" aria-label="持仓排序" data-i18n-attrs>
+                                                <option value="" data-i18n>默认排序</option><option value="symbol" data-i18n>合约排序</option><option value="pnl" data-i18n>盈亏优先</option><option value="roe" data-i18n>收益率优先</option>
+                                            </select>
+                                        </span>
+                                    </div>
                                     <span id="position-selection"></span>
                                     <button type="button" class="cyber-btn position-switch" id="position-switch" aria-expanded="false" aria-controls="position-list" data-i18n>切换持仓</button>
                                 </div>
                                 <p id="portfolio-positions-status" class="portfolio-positions-status text-yellow" role="status"></p>
                                 <div id="position-list" class="portfolio-table-scroll portfolio-positions-scroll">
-                                    <select id="position-order" class="cyber-input" aria-label="持仓排序" data-i18n-attrs>
-                                        <option value="" data-i18n>默认排序</option><option value="symbol" data-i18n>合约排序</option><option value="pnl" data-i18n>盈亏优先</option><option value="roe" data-i18n>收益率优先</option>
-                                    </select>
                                     <table class="cyber-table portfolio-responsive-table portfolio-positions-table">
                                         <thead>
                                             <tr>
@@ -4404,7 +4415,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261219-src1"></script>
+    <script src="/locales/en-US.js?v=20261220-pos1"></script>
     <script src="/locales/modules-en-US.js?v=20261218-micro-p3"></script>
     <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5279,7 +5290,7 @@
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
     <script src="/js/advanced-settings.js?v=20261219-ui3"></script>
     <script src="/js/config-help.js?v=20261219-gov1"></script>
-    <script src="/js/main.js?v=20261219-src1"></script>
+    <script src="/js/main.js?v=20261220-pos1"></script>
     <script src="/js/us-equity-perp.js?v=20261219-ui3"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>

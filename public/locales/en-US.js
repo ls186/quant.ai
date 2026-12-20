@@ -2287,4 +2287,6 @@ window.QuantEnglish = Object.freeze({
     '美股人工 Post-Only (GTX) 挂单': 'US Equity Manual Post-Only (GTX)',
     '美股交易所外部手动单': 'US Equity External Exchange Manual Order',
     '历史成交记录（无来源归属）': 'Legacy Trade Record (No Source Metadata)',
+    '持仓排序：默认排序': 'Sort positions: Default order',
+    '持仓排序：{label}': 'Sort positions: {label}',
 });
