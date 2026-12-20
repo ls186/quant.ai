@@ -483,12 +483,55 @@ try {
 	await ensureNativeProtection(db, execClient);
 	assert.equal(await getAccountHalt(db), null, "Crypto ensureNativeProtection must ignore US equity position and never halt");
 
-	// Simulate exchange native STOP_MARKET triggered and flattened exchangeQty to 0
+	// Replay the demo anomaly. A signed residual must never change sides or become
+	// an ordinary partial reduction. Do not create another close or protective order.
+	const { BinanceClient } = await import("../../src/services/binanceClient");
+	for (const [side, amt] of [["LONG","-0.016"],["SHORT","0.016"]]) {
+		const adapter = Object.assign(Object.create(BinanceClient.prototype), {
+			positionsGeneration: 0, positionsReadSequence: 0,
+			readPositionRisk: async () => [{symbol:"ETHUSDT",positionSide:side,positionAmt:amt}],
+		});
+		await assert.rejects(adapter.getPositions(0,{forceRefresh:true}),/方向与数量符号/);
+	}
+	const guarded = openForStopTest.position!;
+	const orderCount = orders.size;
+	const stopCount = stops.size;
+	const stopClient = (actual: number, filled: number, child = "child") => ({
+		...execClient,
+		getPositions: async () => [],
+		getProtectiveStop: async () => ({
+			id: guarded.nativeStopOrderId!, contract:guarded.contract, active:false,
+			side:guarded.side, triggerPrice:guarded.stopLoss!, markPrice:true, stopMarket:true,
+			closeAll:true, reduceOnly:true, expiresAt:null,
+			execution:{orderId:"child",clientOrderId:"sl",quantity:actual,triggeredAt:fixedNow+1000},
+		}),
+		getExecutionFills: async () => [{
+			id:"stop-fill", orderId:child, contract:guarded.contract, positionSide:"long" as const,
+			side:"sell" as const, quantity:filled, price:184.5,fee:.02,feeCurrency:"USDT",timestamp:fixedNow+1001,
+		}],
+	});
+	const qty = guarded.quantity;
+	for (const [client, halt] of [
+		[stopClient(qty, qty, "unrelated"), false],
+		[stopClient(qty, qty / 2), false],
+		[stopClient(qty * 54 / 38, qty), true],
+		[stopClient(qty, qty * 54 / 38), true],
+		[{...execClient,getPositions:async()=>[{contract:guarded.contract,positionSide:"LONG",size:-.016}]},true],
+	] as const) {
+		const actions = await tradingService.syncTokenizedStockPositionProtections({client,nowMs:fixedNow+120000});
+		assert.ok(actions.some(a=>a.action==="error"));
+		assert.equal(Boolean(await getAccountHalt(db)),halt);
+		const unchanged = await tradingService.getTokenizedStockContractState({tradesLimit:5});
+		assert.equal(unchanged.positions.find(p=>p.positionId===guarded.positionId)?.quantity,qty);
+		assert.equal(orders.size,orderCount);
+		assert.equal(stops.size,stopCount);
+		if (halt) await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'"); // isolated fixture only
+	}
 	exchangeQty = 0;
-	const stopEntry = stops.get(openForStopTest.position!.nativeStopOrderId!);
+	const stopEntry = stops.get(guarded.nativeStopOrderId!);
 	if (stopEntry) stopEntry.status = "triggered";
 	const reconActions = await tradingService.syncTokenizedStockPositionProtections({
-		client: execClient,
+		client: stopClient(qty, qty),
 		nowMs: fixedNow + 120_000,
 	});
 	assert.equal(
