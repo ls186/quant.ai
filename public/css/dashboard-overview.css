@@ -121,11 +121,15 @@
 
 #tab-dashboard .overview-safety-label {
   color: var(--overview-muted);
+  line-height: 1.3;
 }
 
 #tab-dashboard .overview-safety-pill strong {
+  margin: 0;
+  font-family: inherit;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
 }
 
 #tab-dashboard .overview-diag-btn {
@@ -759,8 +763,10 @@
 }
 
 #tab-dashboard .system-health-mini .ops-value {
+  margin: 0;
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 1.3;
   overflow-wrap: anywhere;
 }
 
