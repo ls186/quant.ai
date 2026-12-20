@@ -9,6 +9,8 @@ export const safetySuites = {
     'configQuickCopilot.test.ts',
     'auditRetentionAnd4hSizing.test.ts',
     'scannerDiscoveryRanking.test.ts',
+    'discoveryProfiles.test.ts',
+    'discovery4hBoundary.test.ts',
     'scannerDiscoveryPool.test.ts',
     'tradableUniverseIsolation.test.ts',
     'dashboardReadSecurity.test.ts',

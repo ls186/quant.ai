@@ -8,6 +8,8 @@ export interface RankedCandidate {
 
 const STABLECOIN_BASES = new Set(["USDC", "FDUSD", "TUSD", "USDE", "DAI", "USDP", "BUSD", "PYUSD", "EUR"]);
 
+export const isDiscoveryStable = (base: string) => STABLECOIN_BASES.has(base);
+
 export function discoveryInteger(value: string | undefined, fallback: number, max: number): number {
   const parsed = value?.trim() ? Number(value) : NaN;
   return Number.isFinite(parsed) && parsed >= 0 ? Math.min(max, Math.floor(parsed)) : fallback;
@@ -58,7 +60,7 @@ export function selectDiscoveryCandidates<T extends RankedCandidate>(
     if (!Number.isFinite(c.metrics.volume24h) || c.metrics.volume24h <= 0 || !Number.isFinite(c.metrics.priceChange24h)) {
       return false;
     }
-    if (excludeStable && STABLECOIN_BASES.has(base(c))) return false;
+    if (excludeStable && isDiscoveryStable(base(c))) return false;
     return true;
   });
 

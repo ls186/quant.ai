@@ -108,9 +108,16 @@ test("late 4H candles remain pending, recover once and deduplicate within the ba
     assert.equal(retry.evaluated,1);
     assert.equal(retry.errors,0);
     assert.equal((await runMidTerm4hTrendScan({client,db,now:close+615000})).reason,"bar_already_evaluated");
+    assert.equal(calls.filter(s => s === "BTC_USDT").length,4);
     assert.equal(calls.filter(s => s === "ETH_USDT").length,1);
     assert.equal(calls.filter(s => s === "SOL_USDT").length,2);
     assert.equal((await db.execute("SELECT * FROM midterm_trend_events WHERE status='evaluated'")).rows.length,2);
+    // A managed position outside both the configured pool and directory still gets exit checks.
+    await db.execute("INSERT INTO positions(symbol, side, quantity, entry_price, opened_strategy) VALUES('ADA','long',1,100,'midterm_4h_ema20_gtx')");
+    const paused = await runMidTerm4hTrendScan({client,db,now:close+620000,allowNewEntries:false});
+    assert.equal(paused.placed,0);
+    assert.equal(paused.errors,0);
+    assert.equal(calls.filter(s => s === "ADA_USDT").length,1);
   } finally {
     clearRuntimeConfigOverrides(Object.keys(settings));
     for (const [key,value] of Object.entries(previousEnv)) {

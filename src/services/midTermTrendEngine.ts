@@ -1,3 +1,4 @@
+import { pinConfigured4h } from "../marketDiscovery/fourHourView";
 import { randomBytes } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
@@ -1861,7 +1862,7 @@ export async function runMidTerm4hTrendScan(
     args: [envId, barClose],
   });
   const doneSet = new Set(existing.rows.map((r: any) => String(r.symbol)));
-  const pendingSymbols = symbols.filter((s) => !doneSet.has(s));
+  const pendingSymbols = await pinConfigured4h(db, envId, barClose, symbols, doneSet);
   if (!pendingSymbols.length) {
     return {
       skipped: true,
