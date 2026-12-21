@@ -1,3 +1,4 @@
+import {isPolicyKey} from "../system/policyKeys";
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { generateText } from "ai";
@@ -1048,6 +1049,7 @@ export async function applyQuickConfigPatch(
   const statements: Array<{ sql: string; args: any[] }> = [];
 
   for (const item of preview.changes) {
+    if(isPolicyKey(item.key)) throw Error("请通过标的准入预览修改名单");
     previousValues[item.key] = item.currentValue;
     appliedValues[item.key] = item.proposedValue;
     if (item.storage === "runtime") {

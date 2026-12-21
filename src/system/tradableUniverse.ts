@@ -1,3 +1,4 @@
+import {needsDirectoryRecheck,directoryRechecked} from "./instrumentAvailability";
 import {
 	createExchangeClientForExecutionMode,
 } from "../services/exchangeClient";
@@ -26,6 +27,7 @@ let cache: {
 	identity: string;
 	expiresAt: number;
 	entries: TradableUniverseEntry[];
+	contracts: Set<string>;
 } | null = null;
 let inflight: { identity: string; promise: Promise<TradableUniverseEntry[]> } | null = null;
 
@@ -44,7 +46,7 @@ export async function getTradableUniverse(
 	const emptyTtlMs = duration(process.env.TRADABLE_UNIVERSE_EMPTY_TTL_MS, 60000, 10000);
 
 	if (
-		!params.forceRefresh &&
+		!params.forceRefresh && !needsDirectoryRecheck(identity,now) &&
 		cache &&
 		cache.identity === identity &&
 		now >= cache.ts && now < cache.expiresAt && now - cache.ts < (cache.entries.length ? ttlMs : emptyTtlMs)
@@ -67,7 +69,8 @@ export async function getTradableUniverse(
 				.filter((item): item is TradableUniverseEntry => !!item);
 			if (quantEnvironment().id !== identity || inflight !== request) return [];
 			const ts=Date.now();
-			cache = { ts, expiresAt:ts+(entries.length?ttlMs:emptyTtlMs), identity, entries };
+			if(entries.length) directoryRechecked(identity,now);
+			cache = { ts, expiresAt:ts+(entries.length?ttlMs:emptyTtlMs), identity, entries, contracts: new Set(entries.map(entry => entry.contract)) };
 			if (entries.length === 0) {
 				logger.warn(
 					`可交易合约 universe 为空: exchange=${exchange}, rawCount=${Array.isArray(contracts) ? contracts.length : 0}`,
@@ -108,19 +111,36 @@ export async function isSymbolInTradableUniverse(
 	return symbols.includes(normalized);
 }
 
+// Gate demo sometimes omits contract_type on equity and energy futures.
+// Keep the venue-specific exceptions here, upstream of ranking AND entry checks.
+const gateNonCrypto = new Set(["CL","XTI","CRWD","RKLB","SAMSUNG","SKHYNIX","SPCX","TENCENT","TSLAX"]);
+export function cryptoContractKind(item:RawContract,exchange:TradableUniverseEntry["exchange"],base:string){
+	if(exchange==="gate" && gateNonCrypto.has(base))return false;
+	const tags=[item.contract_type,item.assetClass,item.underlyingType,item.instCategory,item.underlying_type];
+	return !tags.some(tag=>/(?:stock|equity|equities|commodity|commodities|forex|tradfi|^rwa$)/i.test(String(tag??"")));
+}
 export function shouldIncludeInScannerUniverse(symbolOrContract: string): boolean {
-	const excludeTokenizedStocks = String(
-		process.env.SCANNER_EXCLUDE_TOKENIZED_STOCK_CONTRACTS || "true",
-	)
-		.trim()
-		.toLowerCase() !== "false";
-	if (!excludeTokenizedStocks) return true;
 	return !isTokenizedStockContractSymbol(symbolOrContract);
 }
 
+export function getCryptoDirectoryStatus(): "available" | "empty" | "unavailable" {
+	const now = Date.now();
+	if (!cache || cache.identity !== quantEnvironment().id || now < cache.ts || now >= cache.expiresAt)
+		return "unavailable";
+	const ttl = cache.entries.length
+		? Math.max(60_000, Number(process.env.TRADABLE_UNIVERSE_TTL_MS) || DEFAULT_TTL_MS)
+		: Math.max(10_000, Number(process.env.TRADABLE_UNIVERSE_EMPTY_TTL_MS) || 60_000);
+	if (now - cache.ts >= ttl) return "unavailable";
+	return cache.entries.length ? "available" : "empty";
+}
+
+export function isCachedBinanceCryptoContract(contract: string): boolean {
+	return cache?.entries[0]?.exchange === "binance" && getCryptoDirectoryStatus() === "available" &&
+		cache.contracts.has(contract);
+}
+
 export function getCachedTradableBaseSymbols(): string[] {
-	const now=Date.now();
-	return cache?.identity===quantEnvironment().id && now>=cache.ts && now<cache.expiresAt && now-cache.ts < Math.max(10000, Number(process.env[cache.entries.length ? "TRADABLE_UNIVERSE_TTL_MS" : "TRADABLE_UNIVERSE_EMPTY_TTL_MS"]) || (cache.entries.length ? DEFAULT_TTL_MS : 60000))
+	return cache && getCryptoDirectoryStatus() === "available"
 		? cache.entries.map((entry) => entry.symbol).sort() : [];
 }
 
@@ -148,6 +168,7 @@ function normalizeContract(
 	const contract = toInternalContract(rawContract);
 	if (!contract || !contract.endsWith("_USDT")) return null;
 
+	if (!cryptoContractKind(item,exchange,normalizeBaseSymbol(contract))) return null;
 	if (!isUsdtPerpetual(item, rawContract, exchange)) return null;
 	if (!isActiveContract(item, exchange)) return null;
 
@@ -219,15 +240,14 @@ function isUsdtPerpetual(
 		);
 	}
 	if (exchange === "binance") {
-		const quoteAsset = String(item?.quoteAsset || "USDT").toUpperCase();
-		const marginAsset = String(item?.marginAsset || "USDT").toUpperCase();
-		const contractType = String(
-			item?.contractType || "PERPETUAL",
-		).toUpperCase();
+		const nativeId = rawContract.replace(/_USDT$/, "USDT");
 		return (
-			quoteAsset === "USDT" &&
-			marginAsset === "USDT" &&
-			contractType === "PERPETUAL"
+			/^[A-Z0-9]+USDT$/.test(nativeId) &&
+			(item.symbol === undefined || item.symbol === nativeId) &&
+			(item.network === undefined || item.network === quantEnvironment().network) &&
+			item.quoteAsset === "USDT" && item.marginAsset === "USDT" &&
+			item.contractType === "PERPETUAL" && item.status === "TRADING" &&
+			String(item.underlyingType).toUpperCase() !== "EQUITY"
 		);
 	}
 	return rawContract.endsWith("_USDT") || rawContract.endsWith("USDT");
@@ -269,4 +289,16 @@ function normalizeStatus(item: RawContract): string {
 function parsePositiveNumber(value: unknown): number | undefined {
 	const n = Number.parseFloat(String(value ?? ""));
 	return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+export function cachedDirectory(){
+ const status=getCryptoDirectoryStatus();
+ return {status,identity:quantEnvironment().id,verifiedAt:status==="unavailable"?null:cache!.ts,
+  symbols:getCachedTradableBaseSymbols(),listing:[...getCachedListingTimes()]};
+}
+export async function readTradableDirectory(params:{forceRefresh?:boolean}={}){
+ const identity=quantEnvironment().id;
+ await getTradableUniverse(params);
+ if(identity!==quantEnvironment().id)return {identity,status:"unavailable" as const,verifiedAt:null,symbols:[],listing:[]};
+ return cachedDirectory();
 }

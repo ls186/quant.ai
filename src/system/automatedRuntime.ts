@@ -1,3 +1,5 @@
+import { sharedDiscovery } from "../marketDiscovery/compatibility";
+import { quantScans } from "../scheduler/quantScanCoordinator";
 import { getMarketScanner } from "../scanner/marketScanner";
 import { installScannerSignalBridge, uninstallScannerSignalBridge } from "../scanner/signalBridge";
 import { getTradingLoopRuntimeStatus, startSignalMonitor, startTradingLoop, stopTradingLoop } from "../scheduler/tradingLoop";
@@ -17,6 +19,7 @@ let optionalGeneration = 0;
 let suspended = false;
 
 function stopCoreRuntime() {
+  if(sharedDiscovery()) quantScans.activate(null);
   stopTradingLoop();
   getMarketScanner().stop();
   uninstallScannerSignalBridge();
@@ -43,6 +46,7 @@ export async function startAutomatedOptionalRuntime() {
 
 const transition = createAutomatedRuntimeTransition<{ firstDecisionDelayMs?: number; includeOptional?: boolean }>(
   async (options, isCurrent) => {
+    if(sharedDiscovery()) quantScans.activate(null);
     const enabled = await isTradingLoopsEnabled();
     if (!isCurrent()) return;
     if (!enabled) {
@@ -52,9 +56,20 @@ const transition = createAutomatedRuntimeTransition<{ firstDecisionDelayMs?: num
     const mode = await getOperationMode();
     if (!isCurrent()) return;
 
+    if(sharedDiscovery()){
+      if(mode==="market_scanner") stopTradingLoop();
+      else if(getMarketScanner().isPrimaryScanner()){
+        getMarketScanner().stop();
+        uninstallScannerSignalBridge();
+      }
+      if(!await quantScans.drain() || !isCurrent()) return;
+      const stillEnabled=await isTradingLoopsEnabled();
+      if(!isCurrent()) return;
+      if(!stillEnabled) return stopCoreRuntime();
+    }
     if (mode === "market_scanner") {
-      stopTradingLoop();
-      await getMarketScanner().start();
+      if(!sharedDiscovery()) stopTradingLoop();
+      await getMarketScanner().start(false,false,isCurrent);
       if (!isCurrent()) return;
       try {
         await startSignalMonitor({ consumeTasksOnly: true, isCurrent });
@@ -75,6 +90,11 @@ const transition = createAutomatedRuntimeTransition<{ firstDecisionDelayMs?: num
       });
     }
     if (!isCurrent()) return;
+    if(sharedDiscovery()){
+      const effective=getActiveOperationMode();
+      if(effective===mode) quantScans.activate(mode==="market_scanner"?"scanner":"standalone");
+      else logger.warn({mode,effective},"Quant scan ownership suspended");
+    }
     startUnifiedDecisionScheduler();
     if (options.includeOptional) await startAutomatedOptionalRuntime();
   },
@@ -86,6 +106,7 @@ export function scheduleAutomatedRuntime(
 ) {
   const includeOptional = options.includeOptional || suspended;
   suspended = false;
+  if(sharedDiscovery()) quantScans.activate(null);
   transition.schedule({ ...options, includeOptional }, delayMs);
 }
 
@@ -109,7 +130,7 @@ export function stopAutomatedRuntime() {
 }
 
 export function getActiveOperationMode(): "market_scanner" | "trading_loop" | "idle" | "conflict" {
-  const scannerRunning = getMarketScanner().ownsQuantScan();
+  const scannerRunning = getMarketScanner().isPrimaryScanner();
   const periodicDecisionScheduled = getTradingLoopRuntimeStatus().tradingLoopScheduled;
   if (scannerRunning && periodicDecisionScheduled) return "conflict";
   if (scannerRunning) return "market_scanner";

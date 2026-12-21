@@ -1,3 +1,4 @@
+import {isPolicyKey} from "../system/policyKeys";
 import {
 	ADVANCED_SETTINGS,
 	RELOADABLE_ADVANCED_KEYS,
@@ -18,6 +19,7 @@ import {
 import { tradingIntervalMs } from "../system/tradingStartupGate";
 import { portfolioPolicy, type Policy } from "../portfolio/policy";
 import { validateQuantConfig } from "../quant/strategies";
+import { canReloadAdvancedKey } from "./advancedSettingsService";
 import { TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS } from "./tokenizedStockContractConfig";
 
 export const CONFIG_BACKUP_FORMAT = "quant.config.backup";
@@ -62,7 +64,7 @@ export const CONFIG_BACKUP_RUNTIME_KEYS = new Set(
 		...Object.keys(DASHBOARD_SETTINGS),
 		...NEWS_CALENDAR_SETTING_KEYS,
 		...TOKENIZED_STOCK_CONTRACT_RUNTIME_KEYS,
-	].filter((key) => !CONFIG_BACKUP_SECRET_RUNTIME_KEYS.has(key)),
+	].filter((key) => !CONFIG_BACKUP_SECRET_RUNTIME_KEYS.has(key) && !isPolicyKey(key)),
 );
 
 export const CONFIG_BACKUP_ACCOUNT_KEYS = new Map<string, string>([
@@ -389,7 +391,7 @@ export function buildConfigBackupDiff(
 		if (!def) continue;
 		const before = pickStartupBackupValue(def, currentKv);
 		if (before !== after) {
-			const reloadable = RELOADABLE_ADVANCED_KEYS.has(def.key);
+			const reloadable = canReloadAdvancedKey(def.key, before, after);
 			if (reloadable) autoReloadableStartupCount += 1;
 			else restartRequiredStartupCount += 1;
 			changes.push({ section: "startup", key, before, after, reloadable });

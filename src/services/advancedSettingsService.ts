@@ -1,3 +1,4 @@
+import {assertNoPolicyKeys} from "../system/policyKeys";
 import type { Client } from "@libsql/client";
 import { createHash } from "node:crypto";
 import { ADVANCED_GROUPS, ADVANCED_SETTINGS, RELOADABLE_ADVANCED_KEYS, advancedEffectNote, validateAdvancedRelations, validateAdvancedValue } from "../config/advancedSettings";
@@ -43,11 +44,20 @@ export async function initializeAdvancedSettings(db: Client) {
   for (const s of ADVANCED_SETTINGS) active.set(s.key, process.env[s.key] ?? s.defaultValue);
 }
 
+export function canReloadAdvancedKey(key: string, beforeValue: string, afterValue: string) {
+  if (key === "MARKET_DISCOVERY_MODE" && [beforeValue, afterValue].includes("shared")) return false;
+  return RELOADABLE_ADVANCED_KEYS.has(key);
+}
+
+function canReload(key:string,value:string){
+  return canReloadAdvancedKey(key, baseline(key), value);
+}
+
 export async function readAdvancedSettings(db: Reader) {
   const saved = await savedValues(db);
   return {
     groups: ADVANCED_GROUPS, revision: revision(saved),
-    settings: ADVANCED_SETTINGS.map(s => ({ ...s, effect: RELOADABLE_ADVANCED_KEYS.has(s.key) ? "reload" : "restart", effectNote: advancedEffectNote(s),
+    settings: ADVANCED_SETTINGS.map(s => ({ ...s, effect: canReload(s.key,saved[s.key]??baseline(s.key)) ? "reload" : "restart", effectNote: advancedEffectNote(s),
       value: saved[s.key] ?? baseline(s.key), activeValue: baseline(s.key),
       pendingRestart: saved[s.key] !== undefined && saved[s.key] !== baseline(s.key),
       source: saved[s.key] !== undefined ? "database" : process.env[s.key] !== undefined ? "environment" : "default",
@@ -60,7 +70,7 @@ export async function reloadAdvancedSettings(db: Reader, expected: string, group
   const saved = await savedValues(db);
   if (expected !== revision(saved)) throw new AdvancedSettingsConflict("配置已变化，请刷新显示后重载");
   if (!ADVANCED_GROUPS[group]) throw new Error("未知配置组");
-  const updates = Object.fromEntries(Object.entries(saved).filter(([key, value]) => RELOADABLE_ADVANCED_KEYS.has(key) && definitions.get(key)!.group === group && value !== baseline(key)));
+  const updates = Object.fromEntries(Object.entries(saved).filter(([key, value]) => canReload(key,value) && definitions.get(key)!.group === group && value !== baseline(key)));
   for (const [key, value] of Object.entries(updates)) validateAdvancedValue(definitions.get(key)!, value);
   // Validate against what is actually active, not unrelated staged restart-only values.
   validateAdvancedRelations(merged(updates));
@@ -117,11 +127,13 @@ export async function saveAdvancedSettings(db: Client, body: unknown) {
 
 /** Synchronize shared settings edited from business panels across startup:*, runtime:*, env and memory overrides. */
 export async function syncRuntimeBackedAdvancedSettings(db: Client, updates: Record<string, string>) {
+  assertNoPolicyKeys(updates);
   const entries = Object.entries(updates);
   if (!entries.length) return;
   const nowIso = new Date().toISOString();
   const validated: Record<string, string> = {};
   for (const [key, rawValue] of entries) {
+    if(key==="MARKET_DISCOVERY_MODE" && !canReload(key,String(rawValue))) throw Error("discovery_restart_required");
     const setting = definitions.get(key);
     validated[key] = setting ? validateAdvancedValue(setting, rawValue) : String(rawValue);
   }
@@ -152,6 +164,9 @@ export async function syncRuntimeBackedAdvancedSettings(db: Client, updates: Rec
 }
 
 export async function publishPersistedOverrides(validated: Record<string,string>) {
+  assertNoPolicyKeys(validated);
+  if("MARKET_DISCOVERY_MODE" in validated && !canReload("MARKET_DISCOVERY_MODE",validated.MARKET_DISCOVERY_MODE))
+    throw Error("discovery_restart_required");
   const { setRuntimeConfigOverrides, invalidateRuntimeConfigCache } = await import("../utils/runtimeConfig");
   for (const [key, value] of Object.entries(validated)) {
     if (value === "") delete process.env[key];

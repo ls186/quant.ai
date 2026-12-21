@@ -49,7 +49,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("calibration", "SCANNER_SYMBOL_SIDE_COOLDOWN_MS", "统一冷却时长（毫秒）", 600000, 1000, 86400000, "同币同向冷却窗口；600000 为十分钟。评分明显上涨或等级升级可提前放行，其他风控不变。"),
   n("calibration", "SCANNER_UNIFIED_HQ_MAX_PER_MINUTE", "统一模式每分钟高质量信号上限", 3, 1, 10, "仅统一冷却模式生效，影子模式仍遵守原限流；丢弃信号记录门控事件。"),
 
-  { group: "simulation", key: "SCANNER_FORWARD_COST_MODEL_JSON", label: "前向研究成本假设（JSON）", type: "json", defaultValue: "", help: '只用于新采集的前向研究样本，不改变实际交易收费或追溯旧样本。留空表示成本未知。必填字段示例：{"assumption":"手工假设", "notionalUsdt":100, "feeBpsPerSide":5, "slippageBpsPerSide":1, "spreadBps":2, "fundingCostBps":null, "modelCostUsdt":null}。费率单位为基点（1=0.01%），未知资金费及模型费用必须用 null，不能冒充 0。' },
+  { group: "simulation", key: "SCANNER_FORWARD_COST_MODEL_JSON", label: "前向研究成本假设（JSON）", type: "json", defaultValue: "", help: '正式前瞻只在采集新样本时保存成本。规则对照按当前假设回算，不改历史记录或账户费率。留空表示成本未知。必填字段示例：{"assumption":"手工假设", "notionalUsdt":100, "feeBpsPerSide":5, "slippageBpsPerSide":1, "spreadBps":2, "fundingCostBps":null, "modelCostUsdt":null}。费率单位为基点（1=0.01%），未知资金费及模型费用必须用 null，不能冒充 0。' },
   b("alerts", "ALERT_CLEAR_CROSS_TYPES_ON_TRIGGER", "触发后清理其他类型预警", true, "某预警触发后清理同币种其他类型预警，减少重复决策。"),
   b("alerts", "ALERT_CLEAR_SIBLINGS_ON_TRIGGER", "触发后清理同类预警", true, "某预警触发后清理同币种同类的其他预警。"),
   n("alerts", "ALERT_DEFAULT_EXPIRES_MINUTES", "价格预警默认有效期（分钟）", 60, 1, 10080, "创建价格预警时未指定有效期的默认值，不修改已有预警。"),
@@ -146,10 +146,13 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("execution", "OPEN_TICKER_ORDERBOOK_MAX_DEVIATION_PERCENT", "Ticker 与盘口最大偏差（%）", 2, .01, 10, "开仓时行情价与盘口偏差超过此值则拒绝；2 表示 2%。", false),
   n("execution", "OPEN_POSITION_STATE_CHECK_RECONCILIATION_LIMIT", "开仓前对账检查数量", "", 1, 100, "留空继承 STARTUP_TRADE_STATE_CHECK_RECONCILIATION_LIMIT，未设置时为 20；限制开仓前检查的对账记录数。"),
   n("execution", "QUANT_UNAVAILABLE_INSTRUMENT_RETRY_MINUTES", "不可交易合约重试间隔（分钟）", 60, 1, 240, "合约不可用后的重试等待，避免反复请求已下架或受限合约。"),
+  { ...t("scanner", "MARKET_DISCOVERY_MODE", "市场发现模式", "legacy", "影子对照只复用现有行情，不触发交易。进入或退出共享采集需重启服务。", ["legacy","shadow","shared"]), optionLabels:{shared:"共享采集",legacy:"原路径",shadow:"影子对照"} },
+  {...t("scanner","MARKET_DISCOVERY_QUALITY","动态候选质量","compat-v1","质量优先仅在共享采集、开放发现和分层扫描同时启用时生效。缺少有效盘口时可能增加公共行情请求。",["compat-v1","quality-v1"]),optionLabels:{"compat-v1":"兼容排序","quality-v1":"质量优先"}},
+  b("scanner","MARKET_DISCOVERY_CAPTURE","记录发现快照",false,"仅供离线回放。开启后会增加本地压缩和磁盘写入。"),
+  n("scanner","MARKET_DISCOVERY_ARCHIVE_MB","发现归档上限（MiB）",64,1,1024,"达到上限后轮换最早的数据段。"),
   b("scanner", "SCANNER_SIGNAL_PIPELINE_ENABLED", "信号扫描过滤管线开关", false, "默认关闭。开启后运行 12 路市场信号扫描过滤、聚合与信号流推送；关闭时仅保留底层行情供给，不影响 15m 多策略量化与 4H 中长线趋势引擎，显著节省 CPU 与数据库写入。"),
   n("scanner", "TRADING_SYMBOL_UNIVERSE_LIMIT", "交易候选池数量", 50, 1, 500, "交易币种池的数量上限，旧变量 SCANNER_CANDIDATE_POOL_SIZE 只在本项未设置时作为兼容后备。"),
   n("scanner", "SCANNER_EXPLORATION_SLOTS", "候选池探索席位", 5, 0, 166, "给非主要候选币种保留的探索席位；最多使用候选池大小的三分之一。"),
-  b("scanner", "SCANNER_EXCLUDE_TOKENIZED_STOCK_CONTRACTS", "扫描排除美股代币合约", true, "从普通加密币种扫描范围排除美股代币合约，由独立美股模块处理。"),
   b("scanner", "SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY", "均线排列仅作背景加分", false, "开启后均线排列过滤器仅作为趋势背景评分依据，不单独作为主结构触发信号。"),
   b("scanner", "SCANNER_LLM_RR_READ_ONLY_REVIEW", "低盈亏比信号只读 AI 复核", false, "允许盈亏比不足的扫描信号进入只读 AI 复核并记录提醒，禁止直接开仓；会增加模型调用。"),
   b("scanner", "SCANNER_FETCH_OI_IF_MISSING", "补查缺失持仓量", true, "衍生品数据缺少 OI 时允许额外请求，增加数据完整度和 API 消耗。"),
@@ -265,12 +268,14 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
 
 /** Remaining restart-only consumers require startup actions or rebuilding live WS/scanner state. */
 export const ADVANCED_RESTART_REASONS: Record<string, string> = {
+  MARKET_DISCOVERY_QUALITY:"质量规则随采集服务启动时加载",
+  MARKET_DISCOVERY_CAPTURE:"快照记录随采集服务启动时加载",
+  MARKET_DISCOVERY_ARCHIVE_MB:"归档容量在启动时确定",
   CLEAR_ALL_ALERTS_ON_START: "仅进程启动时清理普通预警，有效的扫描入场提醒跨重启保留",
   CLEAR_EXPIRED_ALERTS_ON_START: "仅进程启动时执行清理；线上重载不会删除当前预警",
   BINANCE_WS_CANDLES_ENABLED: "交易所客户端创建时绑定订阅；需重建连接和在途回调",
   OKX_USE_WEBSOCKET: "交易所客户端创建时选择连接方式；需重建连接和在途回调",
   OKX_WS_CANDLES_ENABLED: "交易所客户端创建时绑定订阅；需重建连接和在途回调",
-  SCANNER_EXCLUDE_TOKENIZED_STOCK_CONTRACTS: "影响已有候选池、行情订阅和资产隔离，需完整重建扫描范围",
   SCANNER_WS_MAX_SUBSCRIPTIONS: "需重新分配现有行情订阅和轮询范围",
 };
 export const RELOADABLE_ADVANCED_KEYS = new Set(ADVANCED_SETTINGS.filter(s => !ADVANCED_RESTART_REASONS[s.key]).map(s => s.key));
