@@ -1,3 +1,4 @@
+import {dayLoss} from "../../src/portfolio/loss";
 import "./helpers/safetyPreload.mjs";
 import assert from "node:assert/strict";
 import {createClient} from "@libsql/client";
@@ -37,7 +38,7 @@ await recordPendingExecution(db,"stop_loss","LUNA2","uid",{quantOrderIntentId:id
 const recover=()=>recoverNativeCloseRace(db,client,intent,missing);
 await db.execute("UPDATE trades SET quantity=2488 WHERE order_id='2'");
 await assert.rejects(recover,/历史成交/);
-await db.execute("UPDATE trades SET quantity=2489 WHERE order_id='2'");
+await db.execute("UPDATE trades SET quantity=2489,pnl=-3.3276834815 WHERE order_id='2'");
 assert.equal(await recover(),true);
 await syncBusinessReceipts(db,client);
 assert.equal((await db.execute("SELECT * FROM positions")).rows.length,0);
@@ -45,5 +46,12 @@ assert.equal((await db.execute("SELECT * FROM trades")).rows.length,3);
 assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status,"unfilled");
 assert.match(String((await db.execute("SELECT decision FROM agent_decisions")).rows[0].decision),/原生止损已成交/);
 assert.equal((await db.execute("SELECT * FROM system_config WHERE key='safety:account_halt'")).rows.length,1);
+// A legacy entry has no quant opening fills. Its native close must count exactly once.
+const dayStart=Math.floor((t+28800000)/86400000)*86400000-28800000;
+const loss=await dayLoss(db,env,dayStart+5000);
+const pnl=Number((await db.execute("SELECT pnl FROM trades WHERE order_id='3'")).rows[0].pnl);
+assert.ok(Math.abs(loss+pnl-3.3276834815)<1e-8);
+await db.execute("UPDATE trades SET pnl=pnl+1 WHERE order_id='3'");
+await assert.rejects(dayLoss(db,env,dayStart+5000),/daily_loss_unknown/);
 console.log("PASS nativeStopPartial");
 }finally{db.close();}

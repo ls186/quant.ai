@@ -295,7 +295,7 @@
 		const q = c.candidates?.find(x => x.id === selected?.candidateId)?.quote;
 		const exit = plan?.reviews?.find(x=>x.action!=="hold");
 		const change = plan?.orderReviews?.find(x=>x.action!=="keep");
-		const issue = ["rejected","failed","uncertain","check_required","expired","released"].includes(c.status);
+		const issue = c.blocks?.includes("daily_loss_unknown") || ["rejected","failed","uncertain","check_required","expired","released"].includes(c.status);
 		const filled = c.actions?.some(a=>a.status==="settled" || a.status==="partially_filled") || ["settled","partially_filled"].includes(c.status);
 		const group = issue ? "issue" : c.status==="resting" ? "pending" : filled ? "filled" : "review";
 		const nativeLabels=(c.actions||[]).flatMap(a=>{
@@ -319,6 +319,7 @@
 	function detail(c,box) {
 		const wrap=node("div"); wrap.className="ph-body";
 		const a=c.account || {}, t=c.totals || {}, plan=c.plan, policy=c.policy;
+        const dailyUnknown=c.blocks?.includes("daily_loss_unknown");
 		const badge=(cls,val,title)=>{
 			const b=part("span","ph-badge "+(cls||""),val);
 			if(title) b.title=title;
@@ -426,7 +427,7 @@
 
 				const footBits=[];
 				if(budget?.ok) footBits.push(text("风险预算")+" "+usd(budget.risk)+" USDT");
-				else if(budget?.reason) footBits.push(label(budget.reason));
+				else if(budget?.reason) footBits.push(dailyUnknown && budget.reason==="daily" ? text("日内亏损待核验，暂停开仓") : label(budget.reason));
 				if(budget?.ok && choice?.reasonCode==="budget") footBits.push(text("初始预算已通过"));
 				if(policy && Number.isFinite(x.groupUsed)){
 					footBits.push(text(labels.groupLoss)+" "+usd(policy.groupLoss-x.groupUsed)+" / "+usd(policy.groupLoss)+" USDT");
@@ -550,7 +551,7 @@
 					[labels.accountLoss,policy.accountLoss,t.risk],
 					[labels.aiLoss,policy.aiLoss,t.aiRisk],
 					[labels.strategyLoss,policy.strategyLoss,t.strategyRisk],
-					[labels.dailyLoss,policy.dailyLoss,(a.dailyLoss||0)+(t.risk||0)],
+					[labels.dailyLoss,policy.dailyLoss,dailyUnknown?null:(a.dailyLoss||0)+(t.aiRisk||0)],
 				];
 				const budSec=node("section"); budSec.className="ph-card";
 				budSec.append(part("h4","",text("本轮风险预算 · 上限 / 已用 / 剩余（USDT）")));
@@ -560,7 +561,7 @@
 				tbl.append(hdr);
 				for(const [k,cap,used] of riskRows){
 					const r=node("div"); r.className="ph-budget-row";
-					r.append(part("span","",text(k)),part("strong","",usd(used)),part("span","",usd(cap)),part("strong","is-cyan",usd(cap-used)));
+					r.append(part("span","",text(k)),part("strong","",used===null?"—":usd(used)),part("span","",usd(cap)),part("strong",used===null?"is-warn":"is-cyan",used===null?text("待核验"):usd(cap-used)));
 					tbl.append(r);
 				}
 				const targetRow=node("div"); targetRow.className="ph-budget-foot";
@@ -620,7 +621,7 @@
 			time.append(part("small","",label(c.source)+" · "+text(modeLabels[c.mode]||c.mode)));
 			const title=part("strong","ph-title",head);
 			title.append(part("small","",note));
-			header.append(time,title,part("span","ph-state",label(group==="filled" && c.status==="reviewed" ? "filled" : c.status)));
+			header.append(time,title,part("span","ph-state",label(c.blocks?.includes("daily_loss_unknown")?"check_required":group==="filled" && c.status==="reviewed" ? "filled" : c.status)));
 			box.append(header);
 			const expand=()=>{if(box.open && !box.querySelector(".ph-body")) detail(c,box);};
 			box.addEventListener("toggle",expand);

@@ -25,7 +25,11 @@ try {
               holdings:[],blocks:[],plan:{preferred:'cash',stance:'normal'},candidates:[],
               actions:[{target:'position:u',action:'reduce',status:'settled',receipt:{source:'native_stop',intentState:'unfilled',
                 state:'filled',quantity:7465,orderId:'334561218',price:0.02642}}]};
-            return route.fulfill({json:{success:true,policy:{mode:'execute'},cycles:[cycle]}});
+            const blocked={...cycle,id:'d'.repeat(64),source:'scanner',reason:'portfolio_entry_blocked',blocks:['daily_loss_unknown'],
+                plan:null,actions:[],policy:{dailyLoss:299.6,accountLoss:299.6,aiLoss:180,strategyLoss:112.4,riskPercent:1,tradeLoss:10,groupLoss:112.4},
+                totals:{risk:0,aiRisk:0,strategyRisk:0,gross:0,net:0},account:{...cycle.account,dailyLoss:299.6},
+                candidates:[{id:'btc',quote:{symbol:'BTC',side:'short'},budget:{ok:false,reason:'daily'},groupUsed:0}]};
+            return route.fulfill({json:{success:true,policy:{mode:'execute'},cycles:[cycle,blocked]}});
         }
         if(url.pathname==='/api/features')return route.fulfill({json:{tokenizedStockModule:true}});
         if(url.pathname.endsWith('/reduce')){
@@ -118,6 +122,19 @@ try {
         await page.waitForTimeout(500);
         assert.match(await detail.innerText(),lang==='zh-CN'?/本地请求未成交/:/Local request unfilled/);
         await detail.screenshot({path:'reports/s7-'+lang+'.png'});
+        const blocked=page.locator('#portfolio-history > details').nth(1);
+        await blocked.evaluate(el=>el.open=true);
+        await blocked.locator('.ph-more-details').evaluate(el=>el.open=true);
+        await blocked.evaluate(el=>el.scrollIntoView({block:'center'}));
+        await page.waitForTimeout(500);
+        const body=await blocked.innerText();
+        assert.match(body,lang==='zh-CN'?/日内亏损待核验，暂停开仓/:/Daily loss unverified/);
+        assert.doesNotMatch(body,/日内损失预算不足/);
+        assert.equal(await blocked.getAttribute('data-group'),'issue');
+        const lossArea=lang==='zh-CN'?blocked:blocked.locator('.ph-more-details');
+        await lossArea.evaluate(el=>el.scrollIntoView({block:'center'}));
+        await page.waitForTimeout(500);
+        await lossArea.screenshot({path:'reports/day-loss-'+lang+'.png'});
         await page.evaluate(()=>document.getElementById('tokenized-equities-tab').click());
     }
     assert.deepEqual(errors,[]);
