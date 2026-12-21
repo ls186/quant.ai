@@ -1086,7 +1086,20 @@ export class BinanceClient {
           !["number", "string"].includes(typeof res?.maxNotionalValue) ||
           !Number.isFinite(Number(res?.maxNotionalValue)) || Number(res.maxNotionalValue) <= 0)
         throw new Error("Binance 未确认杠杆或未返回有效名义金额上限");
-      const actual = await this.getTradingConfiguration(contract);
+      const delays = this.isTestnet ? [0, 250, 500, 1000] : [0];
+      let actual: Awaited<ReturnType<BinanceClient["getTradingConfiguration"]>> | undefined;
+      let lastReadError: unknown;
+      for (const delay of delays) {
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        try {
+          actual = await this.getTradingConfiguration(contract);
+          if (actual.hedgeMode && actual.marginType === "CROSSED" && actual.leverage === leverage) break;
+        } catch (err) {
+          lastReadError = err;
+          if (!this.isTestnet || !String((err as any)?.message || err).includes("leverage=0")) throw err;
+        }
+      }
+      if (!actual) throw lastReadError ?? new Error("Binance 杠杆设置后未能核验实际合约配置");
       if (!actual.hedgeMode || actual.marginType !== "CROSSED" || actual.leverage !== leverage)
         throw new Error("Binance 杠杆设置响应与实际合约配置不一致，禁止下单");
       return { leverage: String(actual.leverage), maxNotionalValue: Math.min(actual.maxNotionalValue, Number(res.maxNotionalValue)) };

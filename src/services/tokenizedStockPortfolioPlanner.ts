@@ -1170,6 +1170,55 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				});
 			}
 
+			// Reconcile closed-bar quantSignal against live market price and orderbook:
+			// 1. Invalidate stale signals whose stopLoss has already been breached by live price.
+			// 2. Refresh or clear stale suggestedLimitPrice that is no longer passive on the live book
+			//    so the LLM is never nudged into submitting an invalid Post-Only limit price.
+			if (quantSignal) {
+				const stopBreached =
+					(quantSignal.side === "long" && price <= quantSignal.stopLoss) ||
+					(quantSignal.side === "short" && price >= quantSignal.stopLoss);
+				if (stopBreached) {
+					quantEval.diagnostics.push({
+						strategy: quantSignal.strategy,
+						enabled: true,
+						triggered: false,
+						side: quantSignal.side,
+						reason: `现价 ${price.toFixed(4)} 已穿破信号止损位 ${quantSignal.stopLoss.toFixed(4)}，跳过过期信号`,
+					});
+					quantSignal = null;
+				} else if (typeof quantSignal.suggestedLimitPrice === "number" && quantSignal.suggestedLimitPrice > 0) {
+					const limitStop = quantSignal.limitStopLoss ?? quantSignal.stopLoss;
+					const maxRestDist =
+						quantSignal.strategy === "midterm_4h_trend"
+							? Math.max(settings.restingMaxDistancePct || 3.0, 4.5)
+							: settings.restingMaxDistancePct || 3.0;
+					const isPassiveOnLiveBook = (lim: number) =>
+						lim > 0 &&
+						(quantSignal!.side === "long"
+							? lim < ask && lim > limitStop && bid > 0 && ((bid - lim) / bid) * 100 <= maxRestDist
+							: lim > bid && lim < limitStop && ask > 0 && ((lim - ask) / ask) * 100 <= maxRestDist);
+					if (!isPassiveOnLiveBook(quantSignal.suggestedLimitPrice)) {
+						const isThreeEngine =
+							quantSignal.strategy === "xsec_momentum" ||
+							quantSignal.strategy === "ibs_rsi2_daily" ||
+							quantSignal.strategy === "crypto_proxy_zscore";
+						const refreshedLimit = isThreeEngine
+							? quantSignal.side === "long"
+								? alignOrderPrice(Math.min(bid, ask - tick), tick, "down")
+								: alignOrderPrice(Math.max(ask, bid + tick), tick, "up")
+							: undefined;
+						quantSignal = {
+							...quantSignal,
+							suggestedLimitPrice:
+								refreshedLimit !== undefined && isPassiveOnLiveBook(refreshedLimit)
+									? refreshedLimit
+									: undefined,
+						};
+					}
+				}
+			}
+
 			// Deterministic direction & stops (prefer verified quantSignal when present;
 			// never allow stale context overallBias to flip a verified quantSignal to the opposite side)
 			let side: TokenizedStockContractSide = quantSignal?.side ?? "long";
@@ -1760,7 +1809,7 @@ export function baselineUsEquityPlan(snapshot: UsEquityPortfolioSnapshot): UsEqu
 	};
 }
 
-function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): string {
+export function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): string {
 	const compact = {
 		asOf: snapshot.asOfIso,
 		executionMode: snapshot.executionMode,
@@ -1827,14 +1876,35 @@ function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot): stri
 			takeProfit: c.takeProfit,
 			score: c.score,
 			quantSignal: c.quantSignal
-				? {
-						strategy: c.quantSignal.strategy,
-						suggestedLimitPrice: c.quantSignal.suggestedLimitPrice ?? null,
-						score: c.quantSignal.score,
-						rewardRisk: c.quantSignal.rewardRisk,
-						edgeBps: c.quantSignal.edgeBps,
-						reason: c.quantSignal.reason,
-					}
+				? (() => {
+						const limitStop = c.quantSignal.limitStopLoss ?? c.stopLoss;
+						const maxDist =
+							c.quantSignal.strategy === "midterm_4h_trend"
+								? Math.max(snapshot.account.restingMaxDistancePct || 3.0, 4.5)
+								: snapshot.account.restingMaxDistancePct || 3.0;
+						const rawSuggested = Number(c.quantSignal.suggestedLimitPrice || 0);
+						const passiveSuggested =
+							rawSuggested > 0 &&
+							(c.side === "long"
+								? rawSuggested < c.ask &&
+									rawSuggested > limitStop &&
+									c.bid > 0 &&
+									((c.bid - rawSuggested) / c.bid) * 100 <= maxDist
+								: rawSuggested > c.bid &&
+									rawSuggested < limitStop &&
+									c.ask > 0 &&
+									((rawSuggested - c.ask) / c.ask) * 100 <= maxDist)
+								? rawSuggested
+								: null;
+						return {
+							strategy: c.quantSignal.strategy,
+							suggestedLimitPrice: passiveSuggested,
+							score: c.quantSignal.score,
+							rewardRisk: c.quantSignal.rewardRisk,
+							edgeBps: c.quantSignal.edgeBps,
+							reason: c.quantSignal.reason,
+						};
+					})()
 				: null,
 			correlatedMembers: c.correlatedMembers,
 			recheckTriggered: c.recheckTriggered || false,

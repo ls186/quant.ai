@@ -658,6 +658,98 @@ try {
 	assert.equal(limitAdj.plan.select?.execution, "limit");
 	assert.equal(limitAdj.plan.select?.limitPrice, 193.5);
 
+	// 7. Regression: buildUsEquityPortfolioPrompt must strip stale non-passive suggestedLimitPrice
+	//    while preserving valid passive suggestedLimitPrice on the live orderbook.
+	const staleShortSnapshot: any = {
+		...cycle.snapshot!,
+		candidates: [
+			{
+				...cycle.snapshot!.candidates[0],
+				symbol: "COINUSDT",
+				side: "short",
+				price: 96.47,
+				bid: 96.41,
+				ask: 96.52,
+				stopLoss: 96.85,
+				takeProfit: 90.0,
+				quantSignal: {
+					strategy: "crypto_proxy_zscore",
+					side: "short",
+					suggestedLimitPrice: 94.37, // stale closed-bar price <= bid -> must be stripped
+					score: 0.78,
+					rewardRisk: 2.1,
+					edgeBps: 45,
+					reason: "zscore mean reversion",
+				},
+			},
+			{
+				...cycle.snapshot!.candidates[0],
+				symbol: "MSTRUSDT",
+				side: "short",
+				price: 100.0,
+				bid: 99.95,
+				ask: 100.05,
+				stopLoss: 103.5,
+				takeProfit: 93.0,
+				quantSignal: {
+					strategy: "crypto_proxy_zscore",
+					side: "short",
+					suggestedLimitPrice: 100.1, // valid passive above ask and below stopLoss -> kept
+					score: 0.75,
+					rewardRisk: 2.0,
+					edgeBps: 40,
+					reason: "zscore mean reversion",
+				},
+			},
+		],
+	};
+	const promptText = planner.buildUsEquityPortfolioPrompt(staleShortSnapshot);
+	assert.ok(promptText.includes('"symbol":"COINUSDT"') && promptText.includes('"suggestedLimitPrice":null'),
+		"Prompt must null out stale non-passive suggestedLimitPrice (COINUSDT 94.37 <= bid 96.41)");
+	assert.ok(promptText.includes('"symbol":"MSTRUSDT"') && promptText.includes('"suggestedLimitPrice":100.1'),
+		"Prompt must preserve valid live-passive suggestedLimitPrice (MSTRUSDT 100.1)");
+
+	// 8. Regression: BinanceClient testnet setLeverage retries transient leverage=0 readback lag
+	//    and still fails strictly if symbolConfig never converges.
+	const { BinanceClient: BinanceClientClass } = await import("../../src/services/binanceClient");
+	let readAttempts = 0;
+	const testnetLeverageMock: any = Object.assign(Object.create(BinanceClientClass.prototype), {
+		isTestnet: true,
+		preparationGeneration: 0,
+		toBinanceSymbol: (c: string) => c.replace("_", ""),
+		ensureModes: async () => ({ hedgeMode: true, marginType: "CROSSED", leverage: 0, maxNotionalValue: 100000 }),
+		signedFetch: async () => ({ symbol: "COINUSDT", leverage: "2", maxNotionalValue: "100000" }),
+		getTradingConfiguration: async () => {
+			readAttempts++;
+			if (readAttempts === 1) {
+				throw new Error("Binance 合约交易配置不可核验，禁止下单 (COINUSDT, leverage=0)");
+			}
+			return { hedgeMode: true, marginType: "CROSSED", leverage: 2, maxNotionalValue: 100000 };
+		},
+	});
+	const retriedLev = await testnetLeverageMock.setLeverage("COIN_USDT", 2);
+	assert.equal(retriedLev.leverage, "2", "Testnet setLeverage should succeed after transient leverage=0 read-back lag");
+	assert.equal(readAttempts, 2, "Testnet setLeverage should retry read-back once until leverage converges");
+
+	let stuckAttempts = 0;
+	const stuckTestnetMock: any = Object.assign(Object.create(BinanceClientClass.prototype), {
+		isTestnet: true,
+		preparationGeneration: 0,
+		toBinanceSymbol: (c: string) => c.replace("_", ""),
+		ensureModes: async () => ({ hedgeMode: true, marginType: "CROSSED", leverage: 0, maxNotionalValue: 100000 }),
+		signedFetch: async () => ({ symbol: "COINUSDT", leverage: "2", maxNotionalValue: "100000" }),
+		getTradingConfiguration: async () => {
+			stuckAttempts++;
+			throw new Error("Binance 合约交易配置不可核验，禁止下单 (COINUSDT, leverage=0)");
+		},
+	});
+	await assert.rejects(
+		() => stuckTestnetMock.setLeverage("COIN_USDT", 2),
+		/leverage=0/,
+		"Testnet setLeverage must still fail strictly if leverage=0 persists across all retries",
+	);
+	assert.equal(stuckAttempts, 4, "Testnet setLeverage should exhaust bounded 4-attempt read-back retry");
+
 	console.log("Binance US Equity Perpetual full unit & integration test suite PASSED");
 } finally {
 	clearRuntimeConfigOverrides([
