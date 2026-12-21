@@ -567,7 +567,12 @@ export class BinanceClient {
       if (config.marginType !== "CROSSED") {
         try { await this.signedFetch("/fapi/v1/marginType", { symbol: this.toBinanceSymbol(contract), marginType: "CROSSED" }, "POST"); }
         catch (error) { logger.warn(`Binance ${contract} 保证金模式设置未确认，将查询实际状态: ${String(error)}`); }
-        config = await this.readTradingConfiguration(contract, allowUnsetLeverage);
+        const marginDelays = this.isTestnet ? [0, 300, 600, 1200] : [0];
+        for (const delay of marginDelays) {
+          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          config = await this.readTradingConfiguration(contract, allowUnsetLeverage);
+          if (config.marginType === "CROSSED") break;
+        }
       }
       if (!config.hedgeMode || config.marginType !== "CROSSED") throw new Error("Binance 未确认该合约双向全仓模式，禁止新增风险");
       return config;
@@ -1086,14 +1091,27 @@ export class BinanceClient {
           !["number", "string"].includes(typeof res?.maxNotionalValue) ||
           !Number.isFinite(Number(res?.maxNotionalValue)) || Number(res.maxNotionalValue) <= 0)
         throw new Error("Binance 未确认杠杆或未返回有效名义金额上限");
-      const delays = this.isTestnet ? [0, 250, 500, 1000] : [0];
+      // Binance testnet /fapi/v1/symbolConfig read-replicas can lag several seconds
+      // behind POST /fapi/v1/leverage (both uninitialized leverage=0 and stale default 20x -> 2x).
+      // Early-exits on the first converged read; mainnet stays single strict read-back.
+      const customDelays = (this as { testnetLeverageReadbackDelays?: number[] }).testnetLeverageReadbackDelays;
+      const delays = this.isTestnet
+        ? (Array.isArray(customDelays) && customDelays.length > 0 ? customDelays : [0, 300, 600, 1000, 1500, 2000, 2500])
+        : [0];
       let actual: Awaited<ReturnType<BinanceClient["getTradingConfiguration"]>> | undefined;
       let lastReadError: unknown;
+      let attempts = 0;
       for (const delay of delays) {
         if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        attempts++;
         try {
           actual = await this.getTradingConfiguration(contract);
-          if (actual.hedgeMode && actual.marginType === "CROSSED" && actual.leverage === leverage) break;
+          if (actual.hedgeMode && actual.marginType === "CROSSED" && actual.leverage === leverage) {
+            if (attempts > 1) {
+              logger.info(`测试网 ${symbol} 杠杆回读在第 ${attempts} 次收敛 (leverage=${actual.leverage})`);
+            }
+            break;
+          }
         } catch (err) {
           lastReadError = err;
           if (!this.isTestnet || !String((err as any)?.message || err).includes("leverage=0")) throw err;
@@ -1101,7 +1119,9 @@ export class BinanceClient {
       }
       if (!actual) throw lastReadError ?? new Error("Binance 杠杆设置后未能核验实际合约配置");
       if (!actual.hedgeMode || actual.marginType !== "CROSSED" || actual.leverage !== leverage)
-        throw new Error("Binance 杠杆设置响应与实际合约配置不一致，禁止下单");
+        throw new Error(
+          `Binance 杠杆设置响应与实际合约配置不一致，禁止下单 (${symbol}: expected=${leverage}, actual=${actual.leverage}, marginType=${actual.marginType}, hedgeMode=${actual.hedgeMode})`,
+        );
       return { leverage: String(actual.leverage), maxNotionalValue: Math.min(actual.maxNotionalValue, Number(res.maxNotionalValue)) };
     };
     if (this.isTestnet) {

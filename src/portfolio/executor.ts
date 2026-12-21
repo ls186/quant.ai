@@ -33,6 +33,9 @@ import {
 	reserveEntry,
 } from "./reservation";
 import { resolvePortfolioOrder } from "./recovery";
+import { createLogger } from "../utils/loggerUtils";
+
+const logger = createLogger({ name: "portfolio-executor", level: "info" });
 import type { PortfolioSnapshot } from "./snapshot";
 import type { LiveAccountRisk } from "../services/accountSafety";
 
@@ -355,8 +358,12 @@ export async function executePortfolio(
 					})),
 				};
 			}
-		} catch {
+		} catch (execErr) {
 			/* Below, only never-dispatched requests can be released. */
+			logger.warn(
+				{ reservationId: id, symbol: q.symbol, side: q.side, maker: Boolean(maker), denial, err: String((execErr as any)?.message || execErr) },
+				"组合开仓/挂单执行未完成，将按未发单或挂起态收敛",
+			);
 		}
 		if (maker) {
 			// Reconcile immediately for fills racing the initial acknowledgement.

@@ -715,6 +715,7 @@ try {
 	let readAttempts = 0;
 	const testnetLeverageMock: any = Object.assign(Object.create(BinanceClientClass.prototype), {
 		isTestnet: true,
+		testnetLeverageReadbackDelays: [0, 5, 5, 5, 5, 5, 5],
 		preparationGeneration: 0,
 		toBinanceSymbol: (c: string) => c.replace("_", ""),
 		ensureModes: async () => ({ hedgeMode: true, marginType: "CROSSED", leverage: 0, maxNotionalValue: 100000 }),
@@ -731,9 +732,33 @@ try {
 	assert.equal(retriedLev.leverage, "2", "Testnet setLeverage should succeed after transient leverage=0 read-back lag");
 	assert.equal(readAttempts, 2, "Testnet setLeverage should retry read-back once until leverage converges");
 
+	// Stale non-zero default leverage lag (e.g. AGTUSDT 20x -> 2x on Binance testnet symbolConfig replica)
+	let staleLagAttempts = 0;
+	const staleLagMock: any = Object.assign(Object.create(BinanceClientClass.prototype), {
+		isTestnet: true,
+		testnetLeverageReadbackDelays: [0, 5, 5, 5, 5, 5, 5],
+		preparationGeneration: 0,
+		toBinanceSymbol: (c: string) => c.replace("_", ""),
+		ensureModes: async () => ({ hedgeMode: true, marginType: "CROSSED", leverage: 20, maxNotionalValue: 2500000 }),
+		signedFetch: async () => ({ symbol: "AGTUSDT", leverage: "2", maxNotionalValue: "2500000" }),
+		getTradingConfiguration: async () => {
+			staleLagAttempts++;
+			return {
+				hedgeMode: true,
+				marginType: "CROSSED",
+				leverage: staleLagAttempts < 5 ? 20 : 2,
+				maxNotionalValue: 2500000,
+			};
+		},
+	});
+	const agtRetried = await staleLagMock.setLeverage("AGT_USDT", 2);
+	assert.equal(agtRetried.leverage, "2", "Testnet setLeverage must converge when symbolConfig lags with stale 20x for >4 reads");
+	assert.equal(staleLagAttempts, 5);
+
 	let stuckAttempts = 0;
 	const stuckTestnetMock: any = Object.assign(Object.create(BinanceClientClass.prototype), {
 		isTestnet: true,
+		testnetLeverageReadbackDelays: [0, 5, 5, 5, 5, 5, 5],
 		preparationGeneration: 0,
 		toBinanceSymbol: (c: string) => c.replace("_", ""),
 		ensureModes: async () => ({ hedgeMode: true, marginType: "CROSSED", leverage: 0, maxNotionalValue: 100000 }),
@@ -748,7 +773,7 @@ try {
 		/leverage=0/,
 		"Testnet setLeverage must still fail strictly if leverage=0 persists across all retries",
 	);
-	assert.equal(stuckAttempts, 4, "Testnet setLeverage should exhaust bounded 4-attempt read-back retry");
+	assert.equal(stuckAttempts, 7, "Testnet setLeverage should exhaust bounded 7-attempt read-back retry");
 
 	console.log("Binance US Equity Perpetual full unit & integration test suite PASSED");
 } finally {
