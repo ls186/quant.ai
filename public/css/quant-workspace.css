@@ -219,3 +219,22 @@
  #midterm-4h-refresh { min-height: 44px; }
  .midterm-4h-reason { min-width: 200px; }
 }
+
+.quant-workspace .quant-pool {margin:12px 0 18px;padding:14px 16px;background:#0b1d2b;border:1px solid #284356;border-radius:9px;overflow-wrap:anywhere}
+.quant-pool summary {color:#60e0d5;cursor:pointer;font-size:14px;line-height:1.7}
+.quant-pool>div {display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.quant-pick {border-radius:5px;padding:6px 9px;background:#132e40;color:#c7dbe6;font-size:13px}
+.quant-workspace .quant-pool [hidden],.quant-pool[hidden] {display:none!important}
+.quant-workspace .quant-pool .quant-muted {margin:8px 0 2px}
+#midterm-4h-freshness {overflow-wrap:anywhere;line-height:1.7}
+
+.trend-options > summary {cursor:pointer;color:#60e0d5;padding:14px 0;font-size:14px}
+#multi-quant-strategy-validation:empty {display:none}
+#midterm-4h-config-panel .cfg-item {min-width:0}
+@media(max-width:650px) {
+ #midterm-4h-metrics .quant-metric {min-width:0;overflow-wrap:anywhere}
+ #midterm-4h-metrics .quant-metric>strong {font-size:16px;line-height:1.5}
+ #midterm-4h-config-panel .cyber-input {font-size:14px;max-width:100%}
+}
+
+@media(max-width:650px){#midterm-4h-metrics .quant-metric:first-child>strong{display:block;max-width:8em;word-break:keep-all;text-wrap:balance}}

@@ -69,52 +69,16 @@
  function validateStrategySelection() {
   const boxes=[...document.querySelectorAll('[data-quant-strategy]')];
   const selected=boxes.filter(box=>box.checked).map(box=>box.dataset.quantStrategy);
-  const minute=selected.includes('minute_scalp'), timeframe=el('timeframe').value;
-  let error='';
-  if(el('mode').value==='multi') {
-   if(!selected.length)error='请至少选择一项策略。';
-   else if(minute&&(selected.length!==1||timeframe!=='1m'))error='分钟剥头皮需单独运行：取消其他策略，仅勾选“分钟剥头皮”，并将信号周期设为“1分钟收盘”。';
-   else if(timeframe==='1m'&&!minute)error='1分钟周期仅支持分钟剥头皮；原有策略请选择5分钟或15分钟周期。';
-   else if(minute&&el('selection').value==='ai')error='分钟剥头皮请选择“手动策略组合”或“规则自适应”，不支持 AI 自适应。';
+  const error=el('mode').value==='multi'&&!selected.length?'请至少选择一项策略。':'';
+   const hint=el('strategy-validation');
+   if(hint){
+    hint.textContent=error||(current?.timeframe&&current.timeframe!=='15m'?'原周期已退役，暂停开仓。选择策略并保存后才会使用 15 分钟周期。':'');
+    hint.dataset.type=error?'error':'';
+   }
+   for(const input of boxes)input.setAttribute('aria-invalid',String(!!error));
+   return error;
   }
-  const hint=el('strategy-validation');
-  if(hint){hint.textContent=error||'分钟剥头皮仅支持单选、1分钟周期及手动/规则选择；原有策略可组合使用5分钟或15分钟周期。';hint.dataset.type=error?'error':'';}
-  for(const input of [el('timeframe'),el('selection'),...boxes])input.setAttribute('aria-invalid',String(!!error));
-  const minuteSelected = selected.includes('minute_scalp');
-  const minuteSec = el('minute-universe-section');
-  if (minuteSec) minuteSec.hidden = !minuteSelected;
-  return error;
- }
- const minuteUniverseNote='仅在启用分钟剥头皮时生效。动态补充只从扫描器本轮已允许的市场中挑选，每15分钟重选，固定币种始终保留；合计不超过4个，正式盘只能使用固定币种。';
- const parseSymbols=text=>text.split(',').map(s=>s.trim().toUpperCase().replace(/_USDT$/,'')).filter(Boolean);
- function validateMinuteUniverse() {
-  const symbols=parseSymbols(el('minuteScalpSymbols').value),dynamic=el('minuteScalpUniverse').value==='dynamic',slots=Number(el('minuteScalpDynamicSlots').value);
-  el('minuteScalpDynamicSlots').disabled=!dynamic;
-  let error='';
-  if(!symbols.length||symbols.length>4||new Set(symbols).size!==symbols.length||symbols.some(s=>!/^[A-Z0-9]{2,20}$/.test(s)))error='固定币种须为1～4个不重复的币种代码，用英文逗号分隔，例如 BTC,ETH。';
-  else if(dynamic&&el('execution').value==='live')error='正式盘只能使用固定币种；动态补充请先在影子验证或测试网观察。';
-  else if(dynamic&&symbols.length+slots>4)error=`固定币种 ${symbols.length} 个加动态补充 ${slots} 个超过上限 4 个，请减少其中一项。`;
-  const hint=el('minute-universe-validation');hint.textContent=error||minuteUniverseNote;hint.dataset.type=error?'error':'';
-  for(const input of [el('minuteScalpSymbols'),el('minuteScalpUniverse'),el('minuteScalpDynamicSlots')])input.setAttribute('aria-invalid',String(!!error));
-  return error;
- }
- function renderMinuteUniverse(p) {
-  const u=p.universe;
-  if(!u){el('health').append(make('p','quant-muted','分钟剥头皮币种范围：尚未扫描。'));return;}
-  if(u.missingAnchors?.length)el('health').append(make('p','quant-muted',`注意：固定币种 ${u.missingAnchors.join(' / ')} 不在扫描器本轮允许的市场中，本轮未扫描。请检查币种白/黑名单、候选池或扫描数量上限。`));
-  const floor=u.costFeasible===false?u.costReason:Number.isFinite(u.minAtrPctForCost)?`按当前成本与盈亏比，1m ATR 须 ≥ ${Number(u.minAtrPctForCost).toFixed(3)}% 才可能入场。`:'';
-  if(u.costFeasible===false){el('health').append(make('p','quant-muted',floor));return;}
-  if(u.mode!=='dynamic'){el('health').append(make('p','quant-muted',`币种范围：仅固定币种。${floor}`));return;}
-  const picks=(u.dynamic||[]).map(d=>`${d.symbol}（达标 ${(d.eligibleShare*100).toFixed(0)}%，价差 ${Number(d.spreadBps).toFixed(2)} bps）`).join('、');
-  el('health').append(make('p','quant-muted',`动态补充：${picks||(u.refreshedAt?'本轮无合格币种':'首次筛选进行中，暂只扫固定币种')} · ${u.refreshing?'正在重选':u.refreshedAt?`筛选于 ${stamp(u.refreshedAt)}`:'尚未完成筛选'}。${floor}`));
-  if(u.error)el('health').append(make('p','quant-muted',`动态筛选失败：${u.error}；暂只扫固定币种。`));
-  if(u.rejected?.length){
-   const detail=make('details','quant-universe-rejected');detail.append(make('summary','',`未入选 ${u.rejected.length} 个币种及原因`));
-   for(const r of u.rejected)detail.append(make('p','quant-muted',`${r.symbol}：${r.reason}`));
-   el('health').append(detail);
-  }
- }
- function renderLimits(data) {
+  function renderLimits(data) {
   if(data.limits?.maxLeverage){el('leverage').max=String(data.limits.maxLeverage);el('leverage-hint').textContent=`账户允许最高 ${data.limits.maxLeverage}x；合约限制可能更低。单笔止损预算约束仓位；杠杆越高，保证金亏损保护对应的价格幅度越小。`;}
   if(data.environment)el('environment').textContent=`当前连接：${data.environment.exchange.toUpperCase()} · ${labels[data.environment.network]}。实际执行方式必须与连接一致；选择正式盘不会自动更换连接或账户。`;
  }
@@ -310,6 +274,19 @@
   const errors=(data.ai||[]).filter(row=>row.error).length;
   const opened=(data.summary||[]).filter(row=>row.status==='opened').reduce((sum,row)=>sum+Number(row.count),0);
   el('health').replaceChildren();
+   const panel=el('pool'),pool=data.health.universe;
+   if(panel){
+    panel.hidden=!pool;
+    if(!panel.hidden){
+     const title=panel.querySelector('summary'),list=panel.querySelector('div');
+     const reasons={trend_pullback:'趋势',range_reversion:'震荡',volatility_breakout:'波动',liquidity:'流动性',specified:'指定品种'};
+     title.textContent=['15m',pool.fixed?'指定品种':'自动选币',pool.eligible+' 个允许',pool.symbols.length+' 个入选',new Date(pool.generatedAt).toLocaleTimeString()].join(' · ');
+     list.replaceChildren();
+     for(const item of pool.members)list.append(make('span','quant-pick',item.symbol+' · '+(reasons[item.reason]||'—')));
+     if(!pool.symbols.length)list.append(make('span','quant-muted','暂无入选品种'));
+     if(pool.expiresAt<=Date.now())list.append(make('span','quant-muted','本轮名单已过期，等待更新'));
+    }
+   }
   for(const [label,value,note] of [
    ['最近扫描',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleTimeString(document.documentElement.lang,{hour12:false}):'尚未运行',data.health.lastScanAt?new Date(data.health.lastScanAt).toLocaleDateString(document.documentElement.lang):'等待扫描器'],
    ['扫描币种',String(data.health.markets),'本轮覆盖'],
@@ -318,12 +295,8 @@
    const metric=make('div','quant-metric');metric.append(make('span','',label),make('strong','',value),make('small','',note));el('health').append(metric);
   }
   if(data.health.lastError)el('health').append(make('p','quant-muted',data.health.lastError));
-  if(current?.strategies?.includes('minute_scalp') && data.health.minuteScalp) {
-   const p=data.health.minuteScalp;
-   el('health').append(make('p','quant-muted',`分钟剥头皮：${p.symbols.join(' / ') || '暂无可用币种'}；最近排队 ${p.lastQueueMs} ms，整轮 ${p.lastScanMs} ms，扫描超时 ${p.budgetExceeded} 次。信号窗口 30 秒，盘口有效期 2 秒；耗时超标时拒绝入场。`));
-   renderMinuteUniverse(p);
-  }
-  if(el('pending')) {
+  if(data.strategyPause?.status==='retired')el('health').append(make('p','quant-muted',data.strategyPause.reason));
+   if(el('pending')) {
    const pending=data.pendingOrders||[];el('pending').hidden=!pending.length;el('pending-list').replaceChildren();
    const stages={prepared:'提交前待核对',submitted:'等待订单回执',acknowledged:'等待成交核对',uncertain:'订单状态核对中',accounting:'成交记账恢复中',exiting:'等待继续平仓',exit_blocked:'环境不匹配'};
    for(const order of pending) {
@@ -426,17 +399,14 @@
   try{const data=await request('/api/quant/config');current=data.config;currentRevision=readRevision(data.revision);
    renderLimits(data);
    for(const [key,value] of Object.entries(current))if(key!=='strategies'&&el(key))el(key).value=String(value);
-   for(const box of document.querySelectorAll('[data-quant-strategy]'))box.checked=current.strategies.includes(box.dataset.quantStrategy);
-   el('minuteScalpSymbols').value=(current.minuteScalpSymbols||[]).join(',');
-   renderMode();validateMinuteUniverse();const result=await state;if(result.error)throw result.error;el('message').textContent='';return true;
+   for(const box of document.querySelectorAll('[data-quant-strategy]'))box.checked=current.timeframe==='15m'&&current.strategies.includes(box.dataset.quantStrategy);
+   renderMode();const result=await state;if(result.error)throw result.error;el('message').textContent='';return true;
   }catch(error){el('message').textContent=error.message;el('records-scope').textContent=`加载失败：${error.message}，可在策略配置中重试刷新。`;}
  }
  el('mode').onchange=renderMode;
  el('selection').onchange=()=>{if(el('ai-settings'))el('ai-settings').hidden=el('selection').value!=='ai';validateStrategySelection();};
- el('timeframe').onchange=validateStrategySelection;
- for(const key of ['minuteScalpSymbols','minuteScalpUniverse','minuteScalpDynamicSlots','execution'])el(key).addEventListener(key==='minuteScalpSymbols'||key==='minuteScalpDynamicSlots'?'input':'change',validateMinuteUniverse);
  for(const box of document.querySelectorAll('[data-quant-strategy]'))box.addEventListener('change',validateStrategySelection);
- for(const input of [el('timeframe'),el('selection'),...document.querySelectorAll('[data-quant-strategy]')]) {
+ for(const input of [el('selection'),...document.querySelectorAll('[data-quant-strategy]')]) {
   const descriptions=new Set((input.getAttribute('aria-describedby')||'').split(/\s+/).filter(Boolean));
   descriptions.add('multi-quant-strategy-validation');input.setAttribute('aria-describedby',[...descriptions].join(' '));
  }
@@ -465,15 +435,17 @@
   if(selectionError){el('message').textContent=`未保存：${selectionError} 输入已保留，请调整后再保存。`;return;}
   const token=sessionStorage.getItem('auth_token');if(!token){el('message').textContent='请先登录。';return;}
   if(!currentRevision){el('message').textContent='配置版本待核对，输入已保留。请刷新配置后再保存。';return;}
-  const value={...current,mode:el('mode').value};
+  const value={...current,mode:el('mode').value,timeframe:'15m'};
+   delete value.minuteScalpSymbols;
+   delete value.minuteScalpUniverse;
+   delete value.minuteScalpDynamicSlots;
+   if(current.timeframe!=='15m' && value.mode==='legacy')value.strategies=['range_reversion'];
   if(value.mode==='multi'){
-   const universeError=validateMinuteUniverse();
-   if(universeError){el('message').textContent=`未保存：${universeError} 输入已保留，请调整后再保存。`;el('minuteScalpSymbols').focus?.();return;}
    for(const key of Object.keys(current)){
     if(key==='strategies'||key==='mode')continue;
     const input=el(key);if(!input)continue;if(!input.checkValidity()){input.reportValidity();return;}
     if(typeof current[key]==='boolean')value[key]=input.value==='true';
-    else value[key]=Array.isArray(current[key])?parseSymbols(input.value):typeof current[key]==='number'?Number(input.value):input.value;
+    else value[key]=typeof current[key]==='number'?Number(input.value):input.value;
    }
    value.strategies=[...document.querySelectorAll('[data-quant-strategy]:checked')].map(box=>box.dataset.quantStrategy);
   }

@@ -1365,7 +1365,7 @@
 
     async function submitReduce() {
         const p = state.position;
-        if (!p || state.busy) return;
+        if (!p || state.busy || p.reducePending) return;
         const customQty = Number($('pos-ops-reduce-qty')?.value || 0);
         const rawPct = customQty > 0
             ? Math.min(100, Math.max(1, Number(((customQty / Math.max(p.quantity, 1e-12)) * 100).toFixed(2))))
@@ -1411,7 +1411,16 @@
                         }),
                     });
                 }
-                const respMsg = res.data?.message || res.data?.result?.message || res.data?.error;
+                const receipt=res.data?.state || res.data?.result?.state;
+                if(receipt==='reconciling'){
+                    p.reducePending=true;
+                    const note=window.tradeReceiptLabel(receipt);
+                    setStatus(note);
+                    showToast(t('减仓 / 平仓'),note,'warning');
+                    await refreshAllViews();
+                    return;
+                }
+                const respMsg = window.tradeReceiptLabel(receipt) || res.data?.message || res.data?.result?.message || res.data?.error;
                 if (!res.ok || !res.data?.success) {
                     const errText = formatApiError(respMsg, '减仓执行失败');
                     setStatus(errText, 'error');
@@ -1428,6 +1437,7 @@
                 state.busy = false;
             }
         });
+        if(p.reducePending && state.position===p) $('pos-ops-submit-reduce').disabled=true;
     }
 
     // ---- Tab 3: 加仓与实时推演 ----
@@ -1488,7 +1498,7 @@
         const pr = data.preview;
         const warns = [];
         if (!data.allowed && data.blockedReason) {
-            warns.push(`<div class="pos-ops-warn-box is-danger">${esc(t('风控已拦截'))}: ${esc(data.blockedReason)}</div>`);
+            warns.push(`<div class="pos-ops-warn-box is-danger">${esc(t('风控已拦截'))}: ${esc(t(data.blockedReason))}</div>`);
         }
         if (Array.isArray(data.warnings) && data.warnings.length) {
             warns.push(`<div class="pos-ops-warn-box">${data.warnings.map((w) => esc(w)).join('<br>')}</div>`);
@@ -1508,7 +1518,7 @@
 
     async function submitAdd(opts = {}) {
         const p = state.position;
-        if (!p || state.busy) return;
+        if (!p || p.addPending || state.busy) return;
         const marginUsdt = Number($('pos-ops-add-margin')?.value || 0);
         const limitPrice = Number($('pos-ops-add-limit-input')?.value || 0);
         const ttlMinutes = Number($('pos-ops-add-ttl')?.value || 120);
@@ -1550,12 +1560,25 @@
                     highRiskChallenge = data;
                     return;
                 }
-                if (!ok || !data?.success) {
-                    setStatus(formatApiError(data?.message || data?.error, '加仓执行失败'), 'error');
+                if (data?.state === 'reconciling') {
+                    p.addPending = true;
+                    const note=t('加仓待核验，请勿重复提交');
+                    setStatus(note);
+                    showToast(t('仓位加仓'),note,'warning');
+                    await refreshAllViews();
                     return;
                 }
-                setStatus(data.message || t('加仓执行成功'), 'ok');
-                showToast(t('仓位加仓'), data.message || t('加仓执行成功'), 'success');
+                if (!ok || !data?.success) {
+                    setStatus(data?.state === 'unfilled' ? t('订单已终结，零成交') : formatApiError(data?.message ? t(data.message) : data?.error, '加仓执行失败'), 'error');
+                    return;
+                }
+                const added = !p.isEquity && ['filled','partially_filled'].includes(data.state);
+                const message = added ? [
+                    t(data.state==='filled'?'已成交':'部分成交'), data.addedQty, '@', data.fillPrice,
+                    data.nativeSynced===false ? t('持仓保护待核验') : ''
+                ].join(' ').trim() : data.message || t('加仓执行成功');
+                setStatus(message, data.nativeSynced===false ? '' : 'ok');
+                showToast(t('仓位加仓'),message,data.nativeSynced===false ? 'warning':'success');
                 if (data.mergedQty) p.quantity = Number(data.mergedQty);
                 if (data.mergedEntry) p.entryPrice = Number(data.mergedEntry);
                 if (p.quantity > 0 && p.entryPrice > 0 && p.leverage > 0) {
@@ -1569,6 +1592,7 @@
                 state.busy = false;
             }
         });
+        if (p.addPending && state.position===p) $('pos-ops-submit-add').disabled=true;
         if (highRiskChallenge) {
             const confirmed = await openHighRiskModal({
                 title: t('高危操作：加仓风险确认'),
@@ -1688,16 +1712,18 @@
         const sym = String(order.symbol || '').toUpperCase();
         const px = fmtPrice(order.price || order.limitPrice);
         const confirmMsg = t('确认撤销 {symbol} 限价挂单（@${price}）？', { symbol: sym, price: px });
-        const okConfirm = window.QuantUI?.Modal?.confirm
-            ? await window.QuantUI.Modal.confirm({
+        if (!window.QuantUI?.Modal?.confirm) {
+            showToast(t('撤单'), t('确认窗口不可用，未发送撤单请求。请刷新后重试。'), 'error');
+            return;
+        }
+        const okConfirm = await window.QuantUI.Modal.confirm({
                 title: t('确认撤销挂单'),
                 message: confirmMsg,
                 detail: t('仅撤销该笔活动限价委托，不影响已有持仓及交易所原生止损保护单。'),
                 confirmText: t('确认撤单'),
                 cancelText: t('取消'),
                 tone: 'danger',
-            })
-            : window.confirm(confirmMsg);
+        });
         if (!okConfirm) return;
 
         const isEq = order.source === 'us_equity_resting' || order.isEquity === true;
@@ -1717,7 +1743,13 @@
                 method: 'POST',
                 body: JSON.stringify(bodyPayload),
             });
-            const msg = data?.message || data?.result?.message || data?.error;
+            const receipt=data?.state || data?.result?.state;
+            if(['reconciling','partially_filled','filled'].includes(receipt)){
+                showToast(t('撤单结果'),window.tradeReceiptLabel(receipt),'warning');
+                await refreshAllViews();
+                return;
+            }
+            const msg = window.tradeReceiptLabel(receipt) || data?.message || data?.result?.message || data?.error;
             if (!ok || !data?.success) {
                 showToast(t('撤单失败'), formatApiError(msg, '撤单请求失败'), 'error');
                 return;
@@ -1733,16 +1765,18 @@
             return;
         }
         const confirmAllMsg = t('确认一键撤销全部普通活动挂单？（交易所原生止损保护单将被自动保留）');
-        const okConfirm = window.QuantUI?.Modal?.confirm
-            ? await window.QuantUI.Modal.confirm({
+        if (!window.QuantUI?.Modal?.confirm) {
+            showToast(t('撤单'), t('确认窗口不可用，未发送撤单请求。请刷新后重试。'), 'error');
+            return;
+        }
+        const okConfirm = await window.QuantUI.Modal.confirm({
                 title: t('批量撤销活动挂单'),
                 message: confirmAllMsg,
                 detail: t('将撤销当前账户所有普通入场限价挂单；交易所原生条件止损与止盈保护单不受影响。'),
                 confirmText: t('确认全部撤单'),
                 cancelText: t('取消'),
                 tone: 'danger',
-            })
-            : window.confirm(confirmAllMsg);
+        });
         if (!okConfirm) return;
         await runGuarded({
             key: 'pos-ops:cancel-all',
@@ -1754,6 +1788,12 @@
                 method: 'POST',
                 body: '{}',
             });
+            if(Array.isArray(data?.pending)){
+                const summary=[['已撤单',data.cancelledCount],['已成交',data.filled.length],['部分成交',data.partial.length],['待核验',data.pending.length],['失败',data.errors.length],['跳过保护单',data.skippedProtectedCount]];
+                showToast(t('撤单结果'),summary.map(([label,n])=>t(label)+' '+n).join(' · '),data.success?'success':'warning');
+                await refreshAllViews();
+                return;
+            }
             const msg = data?.message || data?.error;
             if (!ok || !data?.success) {
                 showToast(t('批量撤单失败'), formatApiError(msg, '批量撤单失败'), 'error');
@@ -1831,6 +1871,13 @@
                 }),
             });
             const msg = data?.message || data?.result?.message || data?.error;
+            const receipt=data?.state || data?.result?.state;
+            if(['filled','partially_filled','reconciling'].includes(receipt)){
+                closeModifyRestingOrder();
+                showToast(t('修改挂单'),window.tradeReceiptLabel(receipt),'warning');
+                await refreshAllViews();
+                return;
+            }
             if (!ok || !data?.success) {
                 if (errEl) {
                     errEl.hidden = false;

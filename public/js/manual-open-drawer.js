@@ -841,6 +841,19 @@
                     });
                 }
 
+                if(res.data?.state==='filled' && !res.data.success){
+                    showToast(t('手动开仓'),t(res.data.message || '已成交，保护待核验'),'warning');
+                    close();
+                    await refreshAllViews();
+                    return;
+                }
+                if (res.data?.state==='reconciling' || res.data?.result?.state==='reconciling') {
+                    const note=window.tradeReceiptLabel('reconciling');
+                    showToast(t('手动开仓'),note,'warning');
+                    close();
+                    await refreshAllViews();
+                    return;
+                }
                 if (!res.ok || !res.data?.success) {
                     const errText = window.PositionOpsDrawer?.formatApiError
                         ? window.PositionOpsDrawer.formatApiError(res.data?.message || res.data?.error || res.data?.reasonCode, '手动开仓失败')
@@ -851,7 +864,8 @@
                 }
 
                 const okMsg = res.data?.message || (state.executionType === 'limit' ? t('限价开仓挂单已提交') : t('手动开仓成功并已同步保护单'));
-                showToast(t('手动开仓'), okMsg, 'success');
+                const warning=res.data?.protection?.nativeSynced===false || res.data?.protection?.nativeWarning;
+                showToast(t('手动开仓'),warning?t('已成交，保护待核验'):window.tradeReceiptLabel(res.data.state || res.data.result?.state) || okMsg,warning?'warning':'success');
                 close();
                 await refreshAllViews();
             } finally {

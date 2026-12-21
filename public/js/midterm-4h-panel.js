@@ -12,11 +12,19 @@
 
     const STATUS_MAP = {
         placed: { label: '已挂 GTX 单', tone: 'ok' },
+        filled:{label:'已成交',tone:'ok'},partially_filled:{label:'部分成交',tone:'wait'},cancelled:{label:'已撤单',tone:'wait'},
+        reversal_exit_unfilled:{label:'未成交',tone:'wait'},
+        receipt_pending: { label: '待核验', tone: 'wait' },
+        'blocked:ioc_unfilled': { label: '零成交', tone: 'wait' },
+        'blocked:not_submitted': { label: '未提交', tone: 'wait' },
         keltner_filled: { label: 'Keltner 已入场', tone: 'ok' },
         keltner_trail_tightened: { label: '移动止损收紧', tone: 'ok' },
         keltner_timeout_exit: { label: '14天限时离场', tone: 'wait' },
         evaluated: { label: '观察中', tone: '' },
-        pending: { label: '待扫描', tone: '' },
+        pending: { label: '等待收盘', tone: '' },
+         excluded: {label:'已排除',tone:'wait'},
+         not_selected:{label:'未入选',tone:''},
+         disabled:{label:'已暂停',tone:''},
         skipped_open_position: { label: '已有持仓', tone: 'wait' },
         skipped_capacity: { label: '并发已满', tone: 'wait' },
         skipped_same_side: { label: '同向上限', tone: 'wait' },
@@ -82,6 +90,8 @@
     }
 
     let inFlight = null;
+    let editing = false, environment;
+    el('config-panel')?.addEventListener('input', () => { editing = true; });
 
     function render(data) {
         const stateBadge = el('state-badge');
@@ -94,17 +104,25 @@
             cfgState.textContent = data.enabled ? '运行中' : '已停用';
             cfgState.dataset.tone = data.enabled ? 'ok' : '';
         }
+        if (environment !== data.environment) editing = false;
+        environment = data.environment;
+        if (!editing) {
         if (el('cfg-enabled')) el('cfg-enabled').value = data.enabled ? 'true' : 'false';
         if (el('cfg-keltner')) el('cfg-keltner').value = data.config?.keltnerEnabled === false ? 'false' : 'true';
         if (el('cfg-ema20')) el('cfg-ema20').value = data.config?.ema20Enabled === false ? 'false' : 'true';
         if (el('cfg-funding-filter') && data.config?.fundingFilterMode) el('cfg-funding-filter').value = data.config.fundingFilterMode;
         if (el('cfg-post-tp1-stop') && data.config?.postTp1StopMode) el('cfg-post-tp1-stop').value = data.config.postTp1StopMode;
         if (el('cfg-reversal-exit')) el('cfg-reversal-exit').value = data.config?.reversalExitEnabled === false ? 'false' : 'true';
-        if (el('cfg-symbols') && Array.isArray(data.config?.symbols)) el('cfg-symbols').value = data.config.symbols.join(',');
+        if (el('cfg-mode')) {
+             el('cfg-mode').value=data.config?.poolMode || 'fixed';
+             updatePoolMode();
+         }
+         if (el('cfg-symbols') && Array.isArray(data.config?.symbols)) el('cfg-symbols').value = data.config.symbols.join(',');
         if (el('cfg-risk') && data.config?.riskPercent !== undefined) el('cfg-risk').value = String(data.config.riskPercent);
         if (el('cfg-max') && data.config?.maxConcurrent !== undefined) el('cfg-max').value = String(data.config.maxConcurrent);
         if (el('cfg-max-same-side') && data.config?.maxSameSide !== undefined) el('cfg-max-same-side').value = String(data.config.maxSameSide);
 
+        }
         const metricsBox = el('metrics');
         if (metricsBox) {
             metricsBox.replaceChildren();
@@ -193,13 +211,13 @@
 
                     const tdSym = make('td', 'midterm-4h-sym mono', item.symbol);
                     const tdStatus = make('td');
-                    tdStatus.append(badge(meta.label, meta.tone));
+                    tdStatus.append(badge(window.QuantI18n?.t(meta.label) || meta.label, meta.tone));
 
                     const sideLabel = item.side === 'long' ? '做多' : item.side === 'short' ? '做空' : '--';
                     const tdSide = make('td', item.side === 'long' ? 'midterm-4h-long' : item.side === 'short' ? 'midterm-4h-short' : 'quant-muted', sideLabel);
 
-                    const adxStr = Number.isFinite(Number(m.adx14)) ? Number(m.adx14).toFixed(1) : '--';
-                    const erStr = Number.isFinite(Number(m.er20)) ? Number(m.er20).toFixed(2) : '--';
+                    const adxStr = Number.isFinite(m.adx14) ? Number(m.adx14).toFixed(1) : '--';
+                    const erStr = Number.isFinite(m.er20) ? Number(m.er20).toFixed(2) : '--';
                     const tdTrend = make('td', 'mono', `${adxStr} / ${erStr}`);
 
                     const tdDist = make('td', 'mono', m.distancePct !== null && m.distancePct !== undefined ? fmtPct(m.distancePct, 2) : '--');
@@ -211,7 +229,16 @@
                             : '--';
                     const tdAnchor = make('td', 'mono', anchorText);
 
-                    const tdReason = make('td', 'midterm-4h-reason', item.reason || '--');
+                    const receiptText = {
+                        receipt_pending:'成交待核验，请勿重复提交',
+                        'blocked:ioc_unfilled':'订单已终结，零成交',
+                        'blocked:not_submitted':'未提交'
+                    }[item.status];
+                    const trans = key => window.QuantI18n?.t(key) || key;
+                    const reason = item.status === 'keltner_filled' && item.reason?.startsWith('4H IOC 已成交 ')
+                        ? '4H IOC ' + trans('已成交') + ' ' + item.reason.slice('4H IOC 已成交 '.length)
+                        : receiptText ? trans(receiptText) : window.tradeReceiptLabel(item.status) || trans(item.reason || "");
+                    const tdReason = make('td', 'midterm-4h-reason', reason || '--');
 
                     tr.append(tdSym, tdStatus, tdSide, tdTrend, tdDist, tdAnchor, tdReason);
                     tbody.append(tr);
@@ -221,8 +248,12 @@
 
         const note = el('freshness');
         if (note) {
-            const cnt = (data.symbolsStatus || []).length;
-            note.textContent = `已加载 ${cnt} 个 4H 监控币种（${data.environment || 'binance'}）· 更新于 ${fmtTime(Date.now())}`;
+            const auto=data.config?.poolMode==='auto';
+             const list=data.config?.selectedSymbols||[];
+             note.textContent = !data.enabled ? '已暂停' : [
+                 auto?'自动选币':'指定品种', list.length ? '本轮 '+list.length+' 个 · '+list.join(' · ') : '暂无入选品种',
+                 '下次收盘 '+fmtTime(data.nextBarClose)
+             ].join('  /  ');
         }
     }
 
@@ -260,7 +291,13 @@
         void refresh({ notify: true });
     });
 
-    el('cfg-save')?.addEventListener('click', async () => {
+    function updatePoolMode() {
+         const fixed=el('cfg-mode').value==='fixed';
+         el('fixed').hidden=!fixed;
+         el('pool-help').textContent=fixed?'仅从全局允许的品种中选择，BTC 只用于判断大盘方向。':'每次 4H 收盘最多选 15 个。切换后下轮重选，BTC 仅判断大盘。';
+     }
+     el('cfg-mode')?.addEventListener('change',updatePoolMode);
+     el('cfg-save')?.addEventListener('click', async () => {
         const btn = el('cfg-save');
         const msg = el('cfg-message');
         const token = sessionStorage.getItem('auth_token');
@@ -275,6 +312,7 @@
             fundingFilterMode: el('cfg-funding-filter')?.value || 'z_block',
             postTp1StopMode: el('cfg-post-tp1-stop')?.value || 'breakeven',
             reversalExitEnabled: el('cfg-reversal-exit')?.value === 'true',
+            poolMode: el('cfg-mode')?.value || 'fixed',
             symbols: el('cfg-symbols')?.value || '',
             riskPercent: Number(el('cfg-risk')?.value),
             maxConcurrent: Number(el('cfg-max')?.value),
@@ -290,6 +328,7 @@
             });
             const data = await resp.json().catch(() => ({}));
             if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            editing = false;
             render(data);
             if (msg) msg.textContent = data.message || '4H 引擎配置已保存。';
             window.monitor?.showToast?.('4H 趋势引擎', '配置已保存并生效', 'success');

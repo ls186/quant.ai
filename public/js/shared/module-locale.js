@@ -45,6 +45,11 @@
         const key = normalize(text);
         const direct = exact.get(key);
         if (direct !== undefined) return text.replace(text.trim(), () => direct);
+        // Config search results retain the original setting key in both languages.
+        const setting = /^(.+) (\([A-Z][A-Z0-9]*_[A-Z0-9_]+\))$/.exec(key);
+        if (setting && exact.has(setting[1])) {
+            return text.replace(text.trim(), () => exact.get(setting[1]) + ' ' + setting[2]);
+        }
         if (key.endsWith(' ↗')) return translate(key.slice(0, -2), depth + 1) + ' ↗';
         if (key.length > 1500) return text;
 

@@ -5582,9 +5582,15 @@ class TradingMonitor {
                 return;
             }
             const result = await res.json();
+            if(result.state==='reconciling' || result.result?.state==='reconciling'){
+                this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
+                this.showToast(t('退出进度'),window.tradeReceiptLabel('reconciling'),'warning');
+                await this.loadPositionsData();
+                return;
+            }
             if(result.success) {
                 const closed = isUsEquity
-                    ? (result.result?.position?.status === 'CLOSED' || result.success === true)
+                    ? (result.result?.position?.status === 'CLOSED')
                     : (result.state === 'closed' && result.data?.positionStatus === 'closed');
                 this._closingSymbols.delete(this.posKey(symbol, side, positionUid));
                 const okMsg = isUsEquity ? (result.result?.message || '美股永续持仓已平仓') : (result.message || '请查看剩余仓位');
@@ -5908,7 +5914,6 @@ class TradingMonitor {
             'cfg-OKX_API_PASSPHRASE': 'OKX Passphrase，读取时不会回显，留空保存不会清除旧值。',
             'cfg-BINANCE_API_KEY': 'Binance API Key，读取时不会回显，留空保存不会清除旧值。',
             'cfg-BINANCE_API_SECRET': 'Binance API Secret，读取时不会回显，留空保存不会清除旧值。',
-            'cfg-TRADING_SYMBOLS': '允许交易的币种列表，使用逗号分隔，例如 BTC,ETH,SOL。',
             'cfg-ACCOUNT_STOP_LOSS_USDT': '账户净值下限，不是亏损金额。账户净值低于该USDT数值时会清仓并停止交易循环。',
 			'cfg-ACCOUNT_MAX_LOSS_USDT': '相对首个有效账户历史权益允许的最大累计亏损，0 表示关闭。触发后复用账户级清仓与停止路径。',
             'cfg-TRADING_LOOPS_ENABLED': '总开关。关闭后停止AI循环、信号监控和市场扫描循环，风控监控仍保留。',
@@ -7595,7 +7600,6 @@ class TradingMonitor {
         if (underlyingMapField) underlyingMapField.value = underlyingMap;
         const config = {
             enabled: !!document.getElementById('tokenized-contract-config-enabled')?.checked,
-            watchlist: document.getElementById('tokenized-contract-config-watchlist')?.value || '',
             executionMode: document.getElementById('tokenized-contract-config-execution-mode')?.value || 'dry_run',
             budgetUsdt: Number(document.getElementById('tokenized-contract-config-budget')?.value || 0),
             maxLeverage: Number(document.getElementById('tokenized-contract-config-max-leverage')?.value || 1),
@@ -9441,7 +9445,6 @@ class TradingMonitor {
             this.setSecretPlaceholder('cfg-NOTIFICATION_WEBHOOK_SECRET', cfg.NOTIFICATION_WEBHOOK_SECRET, '可选，留空则不覆盖');
             this.setSecretPlaceholder('cfg-NOTIFICATION_TELEGRAM_BOT_TOKEN', cfg.NOTIFICATION_TELEGRAM_BOT_TOKEN, '留空则不覆盖当前Token');
             this.setSecretPlaceholder('cfg-NOTIFICATION_BARK_URL', cfg.NOTIFICATION_BARK_URL, '留空则不覆盖当前URL');
-            setVal('cfg-TRADING_SYMBOLS', cfg.TRADING_SYMBOLS);
             setVal('cfg-ACCOUNT_STOP_LOSS_USDT', cfg.ACCOUNT_STOP_LOSS_USDT);
 			setVal('cfg-ACCOUNT_MAX_LOSS_USDT', cfg.ACCOUNT_MAX_LOSS_USDT);
             setVal('cfg-ACCOUNT_TAKE_PROFIT_USDT', cfg.ACCOUNT_TAKE_PROFIT_USDT);
@@ -10253,7 +10256,6 @@ class TradingMonitor {
             TELEGRAM_COMMANDS_ENABLED: document.getElementById('cfg-TELEGRAM_COMMANDS_ENABLED')?.checked ? 'true' : 'false',
             TELEGRAM_COMMANDS_POLL_INTERVAL_MS: Number(val('cfg-TELEGRAM_COMMANDS_POLL_INTERVAL_MS') || '0') || 3000,
             ...(secretVal('cfg-NOTIFICATION_BARK_URL') ? { NOTIFICATION_BARK_URL: secretVal('cfg-NOTIFICATION_BARK_URL') } : {}),
-            ...(document.getElementById('cfg-TRADING_SYMBOLS') ? { TRADING_SYMBOLS: val('cfg-TRADING_SYMBOLS') } : {}),
             ACCOUNT_STOP_LOSS_USDT: numberOrDefault('cfg-ACCOUNT_STOP_LOSS_USDT', 50),
 			ACCOUNT_MAX_LOSS_USDT: numberOrDefault('cfg-ACCOUNT_MAX_LOSS_USDT', 0),
             ACCOUNT_TAKE_PROFIT_USDT: numberOrDefault('cfg-ACCOUNT_TAKE_PROFIT_USDT', 10000),
@@ -10469,7 +10471,7 @@ class TradingMonitor {
             const target = event.target;
             if (!this.isConfigEditable || !target?.matches?.('input, select, textarea') || target.closest('.advanced-settings-section')) return;
             if (scopeId === 'tab-account-risk' && !target.id.startsWith('cfg-')) {
-                if (target.matches('#symbol-filter-mode, #symbol-whitelist, #symbol-blacklist')) {
+                if (target.matches('#global-symbol-filter-panel input, #global-symbol-filter-panel select, #global-symbol-filter-panel textarea')) {
                     this.syncSymbolFilterStatus();
                 }
                 return;

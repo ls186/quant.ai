@@ -131,6 +131,30 @@
             field.saved = setting.value; field.setting = setting;
             const action = setting.effect === 'reload' ? '线上重载' : '重启服务';
             field.effect.textContent = setting.pendingRestart ? `待${action} · 当前加载：${setting.activeValue || '自动 / 继承'}` : `保存后需${action}`;
+            if(setting.key==='MARKET_DISCOVERY_QUALITY'){
+                const note=element('small','advanced-setting-effect','质量优先需要共享采集、开放发现和分层扫描。');
+                if (!field.note){field.control.parentElement.append(note);field.note=note;}
+            }
+            if (setting.key === 'MARKET_DISCOVERY_MODE') {
+                const modeLabelsEn = { legacy: 'Legacy', shadow: 'Shadow', shared: 'Shared feeds' };
+                const showEffect = () => {
+                    const current = field.setting.activeValue || 'legacy';
+                    const en = document.documentElement.lang.startsWith('en');
+                    const restart = [current, field.control.value].includes('shared');
+                    const label = en
+                        ? (modeLabelsEn[current] || current)
+                        : (field.setting.optionLabels?.[current] || current);
+                    const hint = restart ? (en ? 'Restart required' : '需重启服务') : (en ? 'Reload required' : '需线上重载');
+                    field.effect.textContent = (en ? 'Active · ' : '当前生效 · ') + label +
+                        (current === field.control.value ? '' : '　' + hint);
+                };
+                field.control.onchange = showEffect;
+                if (!field.localeBound) {
+                    window.addEventListener('quant:locale', showEffect);
+                    field.localeBound = true;
+                }
+                showEffect();
+            }
             if (setting.effect === 'reload') sections.get(setting.group).reload.hidden = false;
         }
         updateAiLimit();

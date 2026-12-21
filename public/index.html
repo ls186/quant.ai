@@ -1,17 +1,17 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261220-align1">
+<html lang="zh-CN" data-asset-version="20261221-receipts2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261220-clean1">
+        <link rel="preload" as="script" href="/js/main.js?v=20261221-receipts2">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261219-ui3">
+        <link rel="stylesheet" href="/css/main.css?v=20261221-forward2">
         <link rel="stylesheet" href="/css/tabs.css?v=20261215-nav-order">
-        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261214-ui2">
+        <link rel="stylesheet" href="/css/quant-workspace.css?v=20261221-v31">
 
         <script defer src="/vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
         <script defer src="/vendor/marked/marked.min.js"></script>
@@ -20,7 +20,7 @@
         <!-- 中文注释：兼容旧版浏览器的快捷图标声明（可选） -->
         <link rel="shortcut icon" type="image/png" href="/images/logo.png">
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
-    <link rel="stylesheet" href="/css/trading-audit.css?v=20261213-symbol-filter-unify">
+    <link rel="stylesheet" href="/css/trading-audit.css?v=20261221-v31">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
     <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261220-align1">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261215-ops2">
@@ -30,13 +30,16 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261215-equity12">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
-    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261215-equity10">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261221-equity11">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261219-ui3">
     <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/manual-open-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261218-micro-p4">
     <link rel="stylesheet" href="/css/trading-calendar.css?v=20261218-analytics1">
     <link rel="stylesheet" href="/css/analytics-panel.css?v=20261218-analytics1">
+    <link rel="stylesheet" href="/css/workspace-responsive.css?v=20261221-ui4">
+    <link rel="stylesheet" href="/css/scanner-diagnostics.css?v=20261221-diag4">
+    <link rel="stylesheet" href="/css/scanner-discovery.css?v=20261221-ui2">
 </head>
 <body data-auth-locked>
 
@@ -967,6 +970,33 @@
                             <button type="button" id="scanner-pipeline-toggle-btn" class="cyber-btn" disabled>切换管线开关</button>
                         </div>
 
+                        <details id="discovery-audit" hidden>
+                            <summary></summary>
+                            <div class="discovery-audit-body"></div>
+                        </details>
+                        <details id="discovery-inspector">
+                            <summary><span>候选去向与自选观察</span></summary>
+                            <div class="di-controls">
+                              <label for="di-route"><span>数据视图</span>
+                              <select class="cyber-input" id="di-route" aria-label="数据视图">
+                                <option value="pool">加密 · 粗筛池</option>
+                                <option value="watch">加密 · 自选观察</option>
+                                <option value="scanner">加密 · 扫描量化</option>
+                                <option value="standalone">加密 · 独立量化</option>
+                                <option value="portfolio">加密 · 组合事件</option>
+                                <option value="equity">美股永续 · 推荐</option>
+                              </select>
+                              </label>
+                              <label for="di-batch"><span>选择批次</span>
+                                <select class="cyber-input" id="di-batch" aria-label="选择批次"><option value="">最近批次</option></select>
+                              </label>
+                              <label for="di-symbol"><span>标的</span>
+                                <input id="di-symbol" class="cyber-input" type="search" placeholder="输入标的，如 ETH" maxlength="50" aria-label="标的" autocomplete="off" spellcheck="false" />
+                              </label>
+                              <button id="di-run" class="cyber-btn" type="button">查询</button>
+                            </div>
+                            <div id="di-result" translate="no" aria-live="polite"></div>
+                        </details>
                         <div class="scanner-stats-grid scanner-overview-stats" role="group" aria-label="常规扫描统计">
                             <div class="stat-row"><span class="stat-label">运行时长</span><span class="stat-val" id="scanner-runtime">--</span></div>
                             <div class="stat-row"><span class="stat-label">跟踪交易对</span><span class="stat-val" id="scanner-symbols">--</span></div>
@@ -1007,251 +1037,148 @@
                             <div class="text-dim" style="text-align: center; padding: 20px;">暂无信号</div>
                         </div>
                         </section>
-                        <section class="scanner-diagnostics" aria-labelledby="scanner-diagnostics-title">
-                            <header class="panel-header workspace-heading scanner-section-heading"><h2 id="scanner-diagnostics-title" class="panel-title">扫描诊断</h2></header>
-                            <div class="scanner-diagnostics-grid">
-                        <div class="forward-calibration-panel collapsed" id="position-cycle-candidate-panel">
-                            <button class="forward-calibration-toggle" id="position-cycle-candidate-toggle" type="button">
-                                <span class="forward-calibration-title">中长周期候选池</span>
-                                <span class="mono text-dim" id="position-cycle-candidate-summary">等待加载</span>
-                                <span class="forward-calibration-caret" id="position-cycle-candidate-caret">展开</span>
-                            </button>
-                            <div class="forward-calibration-content" id="position-cycle-candidate-content">
-                                <div class="scanner-stats-grid" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:10px;">
-                                    <div class="stat-row"><span class="stat-label">候选总数</span><span class="stat-val" id="position-cycle-candidate-total">0</span></div>
-                                    <div class="stat-row"><span class="stat-label">待复核</span><span class="stat-val" id="position-cycle-candidate-pending">0</span></div>
-                                    <div class="stat-row"><span class="stat-label">已开仓</span><span class="stat-val" id="position-cycle-candidate-opened">0</span></div>
-                                    <div class="stat-row"><span class="stat-label">最近更新</span><span class="stat-val" id="position-cycle-candidate-last">--</span></div>
+                        <details class="scanner-diagnostics" id="scan-diagnostics">
+                          <summary><span class="panel-title" id="scanner-diagnostics-title">扫描诊断</span><span>执行追踪与信号效果</span></summary>
+                          <nav class="audit-workspace-links" aria-label="风险配置与记录"></nav>
+                          <details class="sd-view" id="scanner-execution-funnel-panel">
+                            <summary id="scanner-execution-funnel-toggle"><span>执行追踪</span><small>查看拦截原因、委托和开仓记录</small></summary>
+                            <div class="sd-body">
+                              <div class="sd-controls"><label><span>交易对</span><input id="scanner-funnel-symbol-filter" class="cyber-input" type="text" placeholder="币种"></label>
+                        <label><span>事件路由</span><select id="scanner-funnel-route-filter" class="cyber-input">
+                        <option value="">全部路由</option>
+                        <option value="block">阻止</option>
+                        <option value="pass">透传</option>
+                        <option value="degrade">降级</option>
+                        <option value="wait">等待</option>
+                        <option value="blocked">已拦截</option>
+                        <option value="direct_open">直接开仓</option>
+                        <option value="auto_ai">扫描端 AI</option>
+                        <option value="llm">主 LLM</option>
+                        <option value="paper">影子账户</option>
+                        <option value="order">订单</option>
+                        <option value="position">持仓</option>
+                        </select></label>
+                        <label><span>原因码</span><input id="scanner-funnel-reason-filter" class="cyber-input" type="text" placeholder="原因码"></label>
+                        <label><span>统计窗口</span><select id="scanner-funnel-hours" class="cyber-input">
+                        <option value="6">6 小时</option>
+                        <option value="24" selected>24 小时</option>
+                        <option value="72">72 小时</option>
+                        <option value="168">7 天</option>
+                        </select></label>
+                        <button class="cyber-btn" id="scanner-execution-funnel-refresh" type="button">刷新追踪</button></div>
+                              <p class="sd-note" id="scanner-execution-funnel-summary" role="status"></p>
+                              <div id="sd-results" hidden>
+                                <div id="sd-metrics" class="sd-metrics"></div>
+                                <p id="sd-warning" role="status"></p>
+                                <div class="sd-columns">
+                                  <div><h3>常见原因</h3><div id="sd-reasons"></div></div>
+                                  <div><h3>事件路由</h3><div id="sd-routes"></div></div>
                                 </div>
-                                <div style="overflow-x:auto; max-height:220px; margin-bottom:10px;">
-                                    <table class="cyber-table">
-                                        <thead><tr><th>时间</th><th>交易对</th><th>方向</th><th>目标周期</th><th>等级</th><th>状态</th><th>主周期</th><th>来源/原因</th><th>复核/退出反馈</th></tr></thead>
-                                        <tbody id="position-cycle-candidates-list"><tr><td colspan="9" style="text-align:center;">等待加载</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
+                                <p class="sd-note">事件可重复记录。路由和原因只筛选事件。订单数不代表成交数。</p>
+        <div class="sd-live"><span>本次运行</span><span>前瞻等待</span><b id="scanner-forward-wait">—</b><span>前瞻阻止</span><b id="scanner-forward-blocked">—</b></div>
+                                <details><summary>事件和拦截明细</summary>
+                                  <div class="scanner-stats-grid scanner-funnel-stage-grid" id="scanner-execution-funnel-stages">
+                        <div class="stat-row"><span class="stat-label">漏斗状态</span><span class="stat-val">等待加载</span></div>
                         </div>
-                        <div class="forward-calibration-panel collapsed" id="forward-calibration-panel">
-                            <button class="forward-calibration-toggle" id="forward-calibration-toggle" type="button">
-                                <span class="forward-calibration-title">前瞻校准</span>
-                                <span class="mono text-dim" id="forward-calibration-summary">等待 0 / 阻止 0 / 命中 --</span>
-                                <span class="forward-calibration-caret" id="forward-calibration-caret">展开</span>
-                            </button>
-                            <div class="forward-calibration-content" id="forward-calibration-content">
-                                <div class="scanner-stats-grid forward-stats-grid">
-                                    <div class="stat-row"><span class="stat-label">前瞻等待</span><span class="stat-val" id="scanner-forward-wait">0</span></div>
-                                    <div class="stat-row"><span class="stat-label">前瞻阻止</span><span class="stat-val" id="scanner-forward-blocked">0</span></div>
-                                    <div class="stat-row"><span class="stat-label">前瞻命中率</span><span class="stat-val" id="scanner-forward-hit-rate">--</span></div>
-                                    <div class="stat-row"><span class="stat-label">前瞻均值收益</span><span class="stat-val" id="scanner-forward-avg-return">--</span></div>
-                                    <div class="stat-row"><span class="stat-label">前瞻MFE/MAE</span><span class="stat-val" id="scanner-forward-path">--</span></div>
-                                    <div class="stat-row"><span class="stat-label">前瞻参数建议</span><span class="stat-val" id="scanner-forward-advice">--</span></div>
-                                </div>
-                                <div class="forward-validation-toolbar">
-                                    <input type="text" class="cyber-input" id="forward-validation-symbol-filter" placeholder="筛选交易对（例如 BTC）">
-                                    <select id="forward-validation-regime-filter" class="cyber-input">
-                                        <option value="">全部行情状态</option>
-                                        <option value="range">震荡区间</option>
-                                        <option value="trend_up">上涨趋势</option>
-                                        <option value="trend_down">下跌趋势</option>
-                                        <option value="breakout">突破行情</option>
-                                        <option value="fake_breakout_risk">假突破风险</option>
-                                        <option value="high_volatility">高波动</option>
-                                        <option value="low_liquidity">低流动性</option>
-                                        <option value="unclear">不明确</option>
-                                    </select>
-                                    <select id="forward-validation-confidence-filter" class="cyber-input">
-                                        <option value="">全部置信度</option>
-                                        <option value="high">high</option>
-                                        <option value="medium">medium</option>
-                                        <option value="low">low</option>
-                                    </select>
-                                    <select id="forward-validation-page-size" class="cyber-input">
-                                        <option value="8">每页8条</option>
-                                        <option value="15">每页15条</option>
-                                        <option value="30">每页30条</option>
-                                        <option value="50">每页50条</option>
-                                    </select>
-                                    <label class="forward-validation-merge">
-                                        <input id="forward-validation-merge-symbol" type="checkbox" checked>
-                                        <span>合并交易对</span>
-                                    </label>
-                                    <button class="cyber-btn" id="forward-validation-reset" type="button">重置</button>
-                                </div>
-                                <div style="overflow-x:auto; margin-top: 8px;">
-                                    <table class="cyber-table" style="width:100%; font-size:0.78rem;">
-                                        <thead>
-                                            <tr>
-                                                <th>交易对</th>
-                                                <th>行情状态</th>
-                                                <th>样本</th>
-                                                <th>命中率</th>
-                                                <th>均值收益</th>
-                                                <th>MFE/MAE</th>
-                                                <th>置信度</th>
-                                                <th>建议</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody id="scanner-symbol-regime-validation">
-                                            <tr><td colspan="8" class="text-dim" style="text-align:center;">暂无校验数据</td></tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                                <div class="forward-validation-pagination">
-                                    <button class="cyber-btn" id="forward-validation-prev" type="button">上一页</button>
-                                    <span class="mono text-dim" id="forward-validation-page-info">第 1 / 1 页，共 0 条</span>
-                                    <button class="cyber-btn" id="forward-validation-next" type="button">下一页</button>
-                                </div>
-                                <section id="scanner-strict-forward-report" aria-label="严格前瞻报告">
-                                    <div class="forward-subsection-header"><h3 class="forward-subsection-title">严格前瞻报告</h3></div>
-                                    <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:10px;">
-                                        <label>观察窗口 <select data-forward-window class="cyber-select"><option value="6">最近 6 小时</option><option value="24" selected>最近 24 小时</option><option value="57">最近 57 小时</option><option value="168">最近 7 天</option></select></label>
-                                        <button type="button" class="cyber-btn" data-forward-load>加载报告</button>
-                                        <label>分组 <select data-forward-group class="cyber-select"><option value="decision">通过／等待／拒绝</option><option value="grade">等级</option><option value="direction">方向</option><option value="regime">行情状态</option><option value="symbol">币种</option><option value="source">行情来源</option><option value="horizon">期限（分钟）</option><option value="filters">过滤器组合</option><option value="configuration">配置版本</option><option value="costModel">成本假设</option></select></label>
-                                    </div>
-                                    <p data-forward-status role="status" aria-live="polite">点击加载查看新协议样本。旧协议记录单独计数。</p>
-                                    <div data-forward-result hidden></div>
-                                    <p class="text-dim">有效窗口按币种和行情来源选取，缺失结果仍占位；它们不等于独立样本。方向收益未扣费用，不代表实盘盈亏。</p>
-                                </section>
-                                <div class="forward-subsection-header">
-                                    <div class="forward-subsection-title">前瞻样本明细</div>
-                                    <span class="mono text-dim" id="scanner-outcome-summary">等待加载</span>
-                                </div>
-                                <div style="overflow-x:auto; max-height:220px; margin-bottom:10px;">
-                                    <table class="cyber-table">
-                                        <thead><tr><th>时间</th><th>交易对</th><th>决策</th><th>收益%</th><th>MFE%</th><th>MAE%</th><th>结果</th></tr></thead>
-                                        <tbody id="scanner-outcome-body"><tr><td colspan="7" style="text-align:center;">等待加载</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
+                                  <div class="forward-subsection-header">
+                        <div class="forward-subsection-title">Gate 拦截统计</div>
+                        <span class="mono text-dim">同漏斗筛选窗口</span>
                         </div>
-
-                        <div class="forward-calibration-panel collapsed" id="scanner-execution-funnel-panel">
-                            <button class="forward-calibration-toggle" id="scanner-execution-funnel-toggle" type="button">
-                                <span class="forward-calibration-title">执行漏斗</span>
-                                <span class="mono text-dim" id="scanner-execution-funnel-summary">等待加载</span>
-                                <span class="forward-calibration-caret" id="scanner-execution-funnel-caret">展开</span>
-                            </button>
-                            <div class="forward-calibration-content">
-                                <div class="scanner-funnel-controls">
-                                    <input id="scanner-funnel-symbol-filter" class="cyber-input" type="text" placeholder="币种">
-                                    <select id="scanner-funnel-route-filter" class="cyber-input">
-                                        <option value="">全部路由</option>
-                                        <option value="blocked">已拦截</option>
-                                        <option value="direct_open">直接开仓</option>
-                                        <option value="auto_ai">扫描端 AI</option>
-                                        <option value="llm">主 LLM</option>
-                                        <option value="paper">影子账户</option>
-                                        <option value="order">订单</option>
-                                        <option value="position">持仓</option>
-                                    </select>
-                                    <input id="scanner-funnel-reason-filter" class="cyber-input" type="text" placeholder="原因码">
-                                    <select id="scanner-funnel-hours" class="cyber-input">
-                                        <option value="6">最近6小时</option>
-                                        <option value="24" selected>最近24小时</option>
-                                        <option value="72">最近72小时</option>
-                                        <option value="168">最近7天</option>
-                                    </select>
-                                    <button class="cyber-btn" id="scanner-execution-funnel-refresh" type="button">刷新漏斗</button>
-                                </div>
+                        <div class="scanner-gate-summary-compact">
+                        <div class="scanner-gate-summary-group">
+                        <div class="scanner-gate-summary-title">阶段 / 动作</div>
+                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-stage-actions">
+                        <div class="stat-row"><span class="stat-label">stage/action</span><span class="stat-val">等待加载</span></div>
+                        </div>
+                        </div>
+                        <div class="scanner-gate-summary-group">
+                        <div class="scanner-gate-summary-title">风险族</div>
+                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-risk-families">
+                        <div class="stat-row"><span class="stat-label">riskFamily</span><span class="stat-val">等待加载</span></div>
+                        </div>
+                        </div>
+                        <div class="scanner-gate-summary-group">
+                        <div class="scanner-gate-summary-title">等级流转</div>
+                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-grade-flow">
+                        <div class="stat-row"><span class="stat-label">等级流转</span><span class="stat-val">等待加载</span></div>
+                        </div>
+                        </div>
+                        </div>
+                        <div class="scanner-gate-table-wrap">
+                        <table class="cyber-table scanner-gate-table">
+                        <thead><tr><th>时间</th><th>阶段</th><th>Gate</th><th>动作</th><th>交易对</th><th>方向</th><th>等级</th><th>原因</th><th>风险族</th></tr></thead>
+                        <tbody id="scanner-gate-events-body"><tr><td colspan="9" style="text-align:center;">等待加载</td></tr></tbody>
+                        </table>
+                        </div>
+                        <div class="forward-subsection-header">
+                        <div class="forward-subsection-title">最近执行事件</div>
+                        <span class="mono text-dim" id="scanner-execution-funnel-linkmode">signal_id_or_symbol_time_window</span>
+                        </div>
+                        <div style="overflow-x:auto; max-height:240px; margin-bottom:10px;">
+                        <table class="cyber-table">
+                        <thead><tr><th>时间</th><th>阶段</th><th>交易对</th><th>等级</th><th>方向</th><th>路由</th><th>原因</th><th>分数</th></tr></thead>
+                        <tbody id="scanner-execution-funnel-body"><tr><td colspan="8" style="text-align:center;">等待加载</td></tr></tbody>
+                        </table>
+                        </div>
+                                </details>
+                                <details><summary>信号与开仓关联</summary>
+                                  <div class="text-dim" id="scanner-signal-cohort-summary">信号队列统计等待加载</div>
+                        <div class="text-dim" id="quant-signal-cohort-summary">量化队列统计等待加载</div>
+                                </details>
+                                <details><summary>独立开仓账本</summary>
+                                  <p id="sd-ledger"></p>
+                                  <details class="forward-subsection">
+                        <summary>已平仓收益与回撤</summary>
+                        <p class="text-dim">按账户和开仓来源统计。资金费后金额须通过逐仓核验。回撤来自已平仓序列。事件路由和原因筛选不会改变本表。</p>
+                        <div id="scanner-lifecycle-before-funding" tabindex="0" role="region" aria-label="资金费前后收益与回撤">等待加载</div>
+                        </details>
+                                </details>
                                 <details class="forward-subsection" id="scanner-funnel-coverage">
-                                    <summary>数据覆盖与保留范围</summary>
-                                    <p class="text-dim">以下为各来源当前保留的全部记录，不随币种或事件筛选变化。最早记录时间不能证明此前发生过删除；成功读取也不能证明历史没有缺口。</p>
-                                    <div class="table-responsive" id="scanner-funnel-coverage-table">等待加载</div>
-                                </details>
-                                <div class="text-dim" id="scanner-signal-cohort-summary">信号队列统计等待加载</div>
-                                <div class="text-dim" id="quant-signal-cohort-summary">量化队列统计等待加载</div>
-                                <details class="forward-subsection">
-                                    <summary>已平仓收益与回撤</summary>
-                                    <p class="text-dim">按账户和开仓来源统计。资金费后金额须通过逐仓核验。回撤来自已平仓序列。事件路由和原因筛选不会改变本表。</p>
-                                    <div id="scanner-lifecycle-before-funding" tabindex="0" role="region" aria-label="资金费前后收益与回撤">等待加载</div>
-                                </details>
-                                <div class="scanner-stats-grid scanner-funnel-stage-grid" id="scanner-execution-funnel-stages">
-                                    <div class="stat-row"><span class="stat-label">漏斗状态</span><span class="stat-val">等待加载</span></div>
-                                </div>
-                                <div class="scanner-stats-grid scanner-funnel-mini-grid" id="scanner-execution-funnel-routes">
-                                    <div class="stat-row"><span class="stat-label">路由分布</span><span class="stat-val">等待加载</span></div>
-                                </div>
-                                <div class="forward-subsection-header">
-                                    <div class="forward-subsection-title">Gate 拦截统计</div>
-                                    <span class="mono text-dim">同漏斗筛选窗口</span>
-                                </div>
-                                <div class="scanner-gate-summary-compact">
-                                    <div class="scanner-gate-summary-group">
-                                        <div class="scanner-gate-summary-title">阶段 / 动作</div>
-                                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-stage-actions">
-                                            <div class="stat-row"><span class="stat-label">stage/action</span><span class="stat-val">等待加载</span></div>
-                                        </div>
-                                    </div>
-                                    <div class="scanner-gate-summary-group">
-                                        <div class="scanner-gate-summary-title">风险族</div>
-                                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-risk-families">
-                                            <div class="stat-row"><span class="stat-label">riskFamily</span><span class="stat-val">等待加载</span></div>
-                                        </div>
-                                    </div>
-                                    <div class="scanner-gate-summary-group">
-                                        <div class="scanner-gate-summary-title">等级流转</div>
-                                        <div class="scanner-gate-list scanner-gate-grid" id="scanner-gate-grade-flow">
-                                            <div class="stat-row"><span class="stat-label">等级流转</span><span class="stat-val">等待加载</span></div>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="scanner-gate-table-wrap">
-                                    <table class="cyber-table scanner-gate-table">
-                                        <thead><tr><th>时间</th><th>阶段</th><th>Gate</th><th>动作</th><th>交易对</th><th>方向</th><th>等级</th><th>原因</th><th>风险族</th></tr></thead>
-                                        <tbody id="scanner-gate-events-body"><tr><td colspan="9" style="text-align:center;">等待加载</td></tr></tbody>
-                                    </table>
-                                </div>
-                                <div class="forward-subsection-header">
-                                    <div class="forward-subsection-title">最近执行事件</div>
-                                    <span class="mono text-dim" id="scanner-execution-funnel-linkmode">signal_id_or_symbol_time_window</span>
-                                </div>
-                                <div style="overflow-x:auto; max-height:240px; margin-bottom:10px;">
-                                    <table class="cyber-table">
-                                        <thead><tr><th>时间</th><th>阶段</th><th>交易对</th><th>等级</th><th>方向</th><th>路由</th><th>原因</th><th>分数</th></tr></thead>
-                                        <tbody id="scanner-execution-funnel-body"><tr><td colspan="8" style="text-align:center;">等待加载</td></tr></tbody>
-                                    </table>
-                                </div>
-                            </div>
+                        <summary>数据覆盖与保留范围</summary>
+                        <p class="text-dim">以下为各来源当前保留的全部记录，不随币种或事件筛选变化。最早记录时间不能证明此前发生过删除；成功读取也不能证明历史没有缺口。</p>
+                        <div class="table-responsive" id="scanner-funnel-coverage-table">等待加载</div>
+                        </details>
+                              </div>
+                              <details id="sd-engines"><summary>4H 与组合 AI</summary>
+                                <p class="sd-note">最近 24 小时，独立于上方筛选。4H 最多读取 80 条事件，组合 AI 最多读取最近 30 轮。</p>
+                                <p role="status"></p><div class="sd-metrics"></div>
+                              </details>
+                              <details id="sd-candidates"><summary>历史中长周期候选</summary>
+                                <p class="sd-note">最近 12 条历史候选，仅供核对旧记录和持仓反馈。</p>
+                                <p role="status"></p><div hidden>
+                                <p id="position-cycle-candidate-summary"></p>
+                                <div class="scanner-stats-grid" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:10px;">
+                        <div class="stat-row"><span class="stat-label">候选总数</span><span class="stat-val" id="position-cycle-candidate-total">0</span></div>
+                        <div class="stat-row"><span class="stat-label">待复核</span><span class="stat-val" id="position-cycle-candidate-pending">0</span></div>
+                        <div class="stat-row"><span class="stat-label">已开仓</span><span class="stat-val" id="position-cycle-candidate-opened">0</span></div>
+                        <div class="stat-row"><span class="stat-label">最近更新</span><span class="stat-val" id="position-cycle-candidate-last">--</span></div>
                         </div>
-
-                        <div class="forward-calibration-panel collapsed" id="scanner-attribution-panel">
-                            <button class="forward-calibration-toggle" id="scanner-attribution-toggle" type="button">
-                                <span class="forward-calibration-title">信号归因</span>
-                                <span class="mono text-dim" id="scanner-attribution-summary">等待加载</span>
-                                <span class="forward-calibration-caret" id="scanner-attribution-caret">展开</span>
-                            </button>
-                            <div class="forward-calibration-content">
-                                <div class="scanner-attribution-controls">
-                                    <input id="scanner-attribution-symbol-filter" class="cyber-input" type="text" placeholder="币种">
-                                    <select id="scanner-attribution-route-filter" class="cyber-input">
-                                        <option value="">全部路由</option>
-                                        <option value="blocked">已拦截</option>
-                                        <option value="direct_open">直接开仓</option>
-                                        <option value="reflection_gate">Reflection 后验准入</option>
-                                        <option value="llm">转交 LLM</option>
-                                        <option value="auto_ai">扫描端 AI</option>
-                                        <option value="ignored">已忽略</option>
-                                    </select>
-                                    <button class="cyber-btn" id="scanner-attribution-refresh" type="button">刷新归因</button>
-                                </div>
-                                <div class="scanner-stats-grid" id="scanner-attribution-stats" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:10px;">
-                                    <div class="stat-row"><span class="stat-label">归因状态</span><span class="stat-val">等待加载</span></div>
-                                </div>
-                                <div style="overflow-x:auto; max-height:220px; margin-bottom:10px;">
-                                    <table class="cyber-table">
-                                        <thead><tr><th>时间</th><th>交易对</th><th>等级</th><th>路由</th><th>原因</th></tr></thead>
-                                        <tbody id="scanner-attribution-body"><tr><td colspan="5" style="text-align:center;">等待加载</td></tr></tbody>
-                                    </table>
-                                </div>
-                                <div class="forward-validation-pagination">
-                                    <button class="cyber-btn" id="scanner-attribution-prev" type="button">上一页</button>
-                                    <span class="mono text-dim" id="scanner-attribution-page-info">第 1 / 1 页，共 0 条</span>
-                                    <button class="cyber-btn" id="scanner-attribution-next" type="button">下一页</button>
-                                </div>
-                            </div>
+                        <div style="overflow-x:auto; max-height:220px; margin-bottom:10px;">
+                        <table class="cyber-table">
+                        <thead><tr><th>时间</th><th>交易对</th><th>方向</th><th>目标周期</th><th>等级</th><th>状态</th><th>主周期</th><th>来源/原因</th><th>复核/退出反馈</th></tr></thead>
+                        <tbody id="position-cycle-candidates-list"><tr><td colspan="9" style="text-align:center;">等待加载</td></tr></tbody>
+                        </table>
                         </div>
+                                </div>
+                              </details>
                             </div>
+                          </details>
+                          <details class="sd-view" id="sd-performance">
+                            <summary><span>信号效果</span><small>查看有效样本、方向命中率和模拟收益</small></summary>
+                            <div class="sd-body">
+                              <section id="scanner-strict-forward-report" aria-label="严格前瞻报告">
+                                <div class="sd-controls sd-report-controls">
+                                <label>观察窗口 <select data-forward-window class="cyber-select"><option value="6">最近 6 小时</option><option value="24" selected>最近 24 小时</option><option value="57">最近 57 小时</option><option value="168">最近 7 天</option></select></label>
+                                <label>分组 <select data-forward-group class="cyber-select"><option value="decision">通过／等待／拒绝</option><option value="grade">等级</option><option value="direction">方向</option><option value="regime">行情状态</option><option value="symbol">币种</option><option value="source">行情来源</option><option value="horizon">期限（分钟）</option><option value="filters">过滤器组合</option><option value="configuration">配置版本</option><option value="costModel">成本假设</option></select></label>
+                                <button type="button" class="cyber-btn" data-forward-load>刷新报告</button>
+                                </div>
+                        <p data-forward-status role="status" aria-live="polite"></p>
+                        <div data-forward-result hidden></div>
+                        <p class="text-dim">有效窗口按币种和行情来源选取，缺失结果仍占位；它们不等于独立样本。方向收益未扣费用，不代表实盘盈亏。</p>
                         </section>
+                            </div>
+                          </details>
+                        </details>
                     </section>
                 </div>
 
@@ -1264,7 +1191,7 @@
 <section id="quant-view-holdings" class="quant-view" role="tabpanel" aria-labelledby="quant-view-holdings-tab" tabindex="0" hidden><div id="quant-holdings-root"></div></section>
 <section id="quant-view-overview" class="quant-view" role="tabpanel" aria-labelledby="quant-view-overview-tab" tabindex="0"><section id="multi-quant-records" aria-labelledby="quant-records-title"><header class="quant-heading"><div><h3 id="quant-records-title">运行概览</h3></div><button type="button" id="multi-quant-status-refresh" class="cyber-btn">刷新运行状态</button></header>
 <p id="multi-quant-records-scope" class="quant-muted">评估次数与成交次数分别统计。</p>
-<p id="multi-quant-status-freshness" class="quant-muted" role="status">运行状态尚未读取。</p><div id="multi-quant-health" class="quant-metrics" role="status"></div>
+<p id="multi-quant-status-freshness" class="quant-muted" role="status">运行状态尚未读取。</p><details id="multi-quant-pool" class="quant-pool" hidden><summary></summary><div></div></details><div id="multi-quant-health" class="quant-metrics" role="status"></div>
 <section id="multi-quant-pending" class="quant-ai-section" hidden aria-labelledby="quant-pending-title"><h4 id="quant-pending-title" class="quant-subtitle">待核对订单与退出请求</h4><p class="quant-muted">待核对订单会暂停新增仓位；全平请求按剩余仓位逐笔推进。账户强制平仓保护仍生效，未知订单先核对，禁止重发。</p><div id="multi-quant-pending-list" class="quant-ai-list" aria-live="polite"></div></section>
 <section id="midterm-4h-panel" class="midterm-4h-section" aria-labelledby="midterm-4h-title">
     <header class="quant-heading midterm-4h-heading">
@@ -1307,21 +1234,35 @@
 <details class="quant-config-section"><summary>仓位资金费核验</summary><div id="multi-quant-position-funding"></div></details>
 </section></section><section id="quant-view-config" class="quant-view" role="tabpanel" aria-labelledby="quant-view-config-tab" tabindex="0" hidden><header class="quant-heading"><div><h3>策略配置</h3><p class="quant-muted">设置多策略量化的入场方式、策略组合与风险预算。</p></div></header> <div class="quant-mode-bar"><label for="multi-quant-mode">交易引擎<select class="cyber-input" id="multi-quant-mode"><option value="multi">多策略量化</option></select></label><div><strong id="multi-quant-active-mode">正在读取生效模式…</strong><p id="multi-quant-mode-hint">切换只影响新入场，已有持仓继续管理。</p></div></div>
  <details class="quant-config-section" id="midterm-4h-config-panel" open>
-  <summary><span>4H 双引擎趋势参数（Keltner 突破 + EMA20 GTX · 0 AI 成本）</span><span id="midterm-4h-cfg-state" class="quant-badge">读取中</span></summary>
+  <summary><span>4H 趋势设置</span><span id="midterm-4h-cfg-state" class="quant-badge">读取中</span></summary>
   <div class="quant-fields">
-    <p class="quant-muted">共享并发池与同币互斥下协同运行 4H Keltner(2.2) 突破 Chandelier 2.8×ATR 移动止盈（顺 BTC 4H+日线双宏观）与 4H EMA20 被动 GTX 挂单（+2R 平半保本 / 4R 止盈 / 共振反转），并接入 30D 资金费率 Z-Score 拥挤度拦截（3 年牛熊实证 CAGR 34.4% / MaxDD 9.4% / Calmar 3.65 / 6 折全正）。</p>
+    <div class="quant-pool">
+       <label class="cfg-item"><span class="stat-label">4H 交易品种</span>
+         <select class="cyber-input" id="midterm-4h-cfg-mode">
+           <option value="auto">自动选币</option><option value="fixed">只监控指定品种</option>
+         </select>
+       </label>
+       <p class="quant-muted" id="midterm-4h-pool-help">每次 4H 收盘最多选 15 个。切换后下轮重选，BTC 仅判断大盘。</p>
+       <label class="cfg-item" id="midterm-4h-fixed" hidden><span class="stat-label">指定品种（逗号分隔）</span>
+         <input class="cyber-input" id="midterm-4h-cfg-symbols" type="text" maxlength="320" autocomplete="off" spellcheck="false" />
+       </label>
+     </div>
     <div class="cfg-grid">
       <label class="cfg-item"><span class="stat-label">4H 双引擎总开关</span><select class="cyber-input" id="midterm-4h-cfg-enabled"><option value="true">开启运行</option><option value="false">关闭停用</option></select></label>
-      <label class="cfg-item"><span class="stat-label">Keltner 突破追踪子引擎</span><select class="cyber-input" id="midterm-4h-cfg-keltner"><option value="true">开启（Chandelier 2.8ATR）</option><option value="false">关闭</option></select></label>
-      <label class="cfg-item"><span class="stat-label">EMA20 被动回踩子引擎</span><select class="cyber-input" id="midterm-4h-cfg-ema20"><option value="true">开启（GTX 挂单）</option><option value="false">关闭</option></select></label>
-      <label class="cfg-item"><span class="stat-label">资金费率拥挤度滤网</span><select class="cyber-input" id="midterm-4h-cfg-funding-filter"><option value="z_block">30D Z-Score 硬拦截（Z>2.0 / |FR|>0.04%）</option><option value="abs_block">绝对费率硬拦截（|FR|>0.04%）</option><option value="z_half">Z-Score 软缩仓（Z>1.8 减半）</option><option value="off">关闭滤网</option></select></label>
-      <label class="cfg-item"><span class="stat-label"><span data-i18n>TP1 平半后余仓止损</span></span><select class="cyber-input" id="midterm-4h-cfg-post-tp1-stop"><option value="breakeven" data-i18n>含费保本（默认）</option><option value="half_risk" data-i18n>收紧至 -0.5R</option><option value="keep_initial" data-i18n>保留原结构止损</option></select></label>
-      <label class="cfg-item"><span class="stat-label">4H 共振反转中途离场</span><select class="cyber-input" id="midterm-4h-cfg-reversal-exit"><option value="true">开启（BTC+本币双确认）</option><option value="false">关闭（仅 TP/SL/168h）</option></select></label>
-      <label class="cfg-item"><span class="stat-label">监控币种池（逗号分隔，BTC 仅作宏观滤网）</span><input class="cyber-input" id="midterm-4h-cfg-symbols" type="text" maxlength="120" value="ETH,SOL,BNB,XRP,DOGE,ADA,ZEC" autocomplete="off" spellcheck="false" /></label>
       <label class="cfg-item"><span class="stat-label">单笔止损风险占比（%，0.2–1.5）</span><input class="cyber-input" id="midterm-4h-cfg-risk" type="number" min="0.2" max="1.5" step="0.1" value="1.0" /></label>
       <label class="cfg-item"><span class="stat-label">最大并发持仓/挂单数（1–5）</span><input class="cyber-input" id="midterm-4h-cfg-max" type="number" min="1" max="5" step="1" value="4" /></label>
       <label class="cfg-item"><span class="stat-label">单向最大并发数（1–5）</span><input class="cyber-input" id="midterm-4h-cfg-max-same-side" type="number" min="1" max="5" step="1" value="2" /></label>
     </div>
+    <details class="trend-options">
+      <summary>高级设置 · 策略与退出条件</summary>
+    <div class="cfg-grid">
+      <label class="cfg-item"><span class="stat-label">Keltner 突破追踪子引擎</span><select class="cyber-input" id="midterm-4h-cfg-keltner"><option value="true">开启（Chandelier 2.8ATR）</option><option value="false">关闭</option></select></label>
+      <label class="cfg-item"><span class="stat-label">EMA20 被动回踩子引擎</span><select class="cyber-input" id="midterm-4h-cfg-ema20"><option value="true">开启（GTX 挂单）</option><option value="false">关闭</option></select></label>
+      <label class="cfg-item"><span class="stat-label">资金费率拥挤度滤网</span><select class="cyber-input" id="midterm-4h-cfg-funding-filter"><option value="z_block">拦截 Z>2 或绝对费率>0.04%</option><option value="abs_block">绝对费率硬拦截（|FR|>0.04%）</option><option value="z_half">Z-Score 软缩仓（Z>1.8 减半）</option><option value="off">关闭滤网</option></select></label>
+      <label class="cfg-item"><span class="stat-label"><span data-i18n>TP1 平半后余仓止损</span></span><select class="cyber-input" id="midterm-4h-cfg-post-tp1-stop"><option value="breakeven" data-i18n>含费保本（默认）</option><option value="half_risk" data-i18n>收紧至 -0.5R</option><option value="keep_initial" data-i18n>保留原结构止损</option></select></label>
+      <label class="cfg-item"><span class="stat-label">4H 共振反转中途离场</span><select class="cyber-input" id="midterm-4h-cfg-reversal-exit"><option value="true">开启（BTC+本币双确认）</option><option value="false">关闭（仅 TP/SL/168h）</option></select></label>
+    </div>
+    </details>
     <div class="quant-actions" style="padding:8px 0 4px;">
       <button type="button" id="midterm-4h-cfg-save" class="cyber-btn">保存 4H 引擎配置</button>
       <span id="midterm-4h-cfg-message" class="quant-muted" role="status" aria-live="polite"></span>
@@ -1330,12 +1271,9 @@
  </details>
  <details class="quant-config-section" id="multi-quant-multi-panel"><summary><span>多策略量化参数（15m 短线引擎）</span><span id="multi-quant-multi-state" class="quant-badge">读取中</span></summary><fieldset id="multi-quant-multi-fields" class="quant-fields" disabled><h4 class="quant-subtitle">执行与信号</h4><p id="multi-quant-environment" class="quant-muted"></p><div class="cfg-grid"><label class="cfg-item"><span class="stat-label">多策略执行方式</span><select class="cyber-input" id="multi-quant-execution"><option value="paper">影子验证（不下单）</option><option value="testnet">模拟盘 / 测试网执行</option><option value="live">正式盘执行</option></select></label>
 <label class="cfg-item"><span class="stat-label">策略选择方式</span><select class="cyber-input" id="multi-quant-selection"><option value="manual">手动策略组合</option><option value="rules">规则自适应（1h 环境）</option></select></label>
-<label class="cfg-item"><span class="stat-label">信号周期</span><select class="cyber-input" id="multi-quant-timeframe"><option value="1m">1分钟收盘</option><option value="5m">5分钟收盘</option><option value="15m">15分钟收盘</option></select><span id="multi-quant-strategy-validation" class="quant-muted" role="status" aria-live="polite">分钟剥头皮仅支持单选、1分钟周期及手动/规则选择；原有策略可组合使用5分钟或15分钟周期。</span></label>
+<p id="multi-quant-strategy-validation" class="quant-muted" role="status" aria-live="polite"></p>
 <label class="cfg-item"><span class="stat-label">允许方向</span><select class="cyber-input" id="multi-quant-direction"><option value="both">双向</option><option value="long">仅做多</option><option value="short">仅做空</option></select></label>
-</div><fieldset class="quant-strategies"><legend>启用策略（至少一项）</legend><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="trend_pullback" />趋势回踩：最长4小时</label><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="range_reversion" />区间均值回归：最长2小时（被动 GTX + Pure Exit）</label><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="volatility_breakout" />放量突破：最长2小时</label><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="minute_scalp" />分钟剥头皮：1m独立运行，最长10分钟</label></fieldset><div id="multi-quant-minute-universe-section"><h4 class="quant-subtitle">分钟剥头皮币种</h4><div class="cfg-grid"><label class="cfg-item"><span class="stat-label">固定币种（逗号分隔）</span><input class="cyber-input" id="multi-quant-minuteScalpSymbols" type="text" maxlength="90" required pattern="\s*[A-Za-z0-9]{2,20}(_[Uu][Ss][Dd][Tt])?\s*(,\s*[A-Za-z0-9]{2,20}(_[Uu][Ss][Dd][Tt])?\s*){0,3}" autocomplete="off" spellcheck="false" aria-describedby="multi-quant-minute-universe-validation" /></label>
-<label class="cfg-item"><span class="stat-label">币种范围</span><select class="cyber-input" id="multi-quant-minuteScalpUniverse" aria-describedby="multi-quant-minute-universe-validation"><option value="fixed">仅固定币种</option><option value="dynamic">固定 + 动态补充（影子/测试网）</option></select></label>
-<label class="cfg-item"><span class="stat-label">动态补充数量</span><input class="cyber-input" id="multi-quant-minuteScalpDynamicSlots" type="number" min="1" max="3" step="1" aria-describedby="multi-quant-minute-universe-validation" /></label>
-</div><p id="multi-quant-minute-universe-validation" class="cfg-group-note" role="status" aria-live="polite">仅在启用分钟剥头皮时生效。动态补充只从扫描器本轮已允许的市场中挑选，每15分钟重选，固定币种始终保留；合计不超过4个，正式盘只能使用固定币种。</p></div><h4 class="quant-subtitle">仓位与预算</h4><div class="cfg-grid"><label class="cfg-item"><span class="stat-label">单笔保证金（USDT）</span><input class="cyber-input" id="multi-quant-marginUsdt" type="number" min="5" max="1000" step="1" /></label>
+</div><fieldset class="quant-strategies"><legend>启用策略（至少一项）</legend><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="trend_pullback" />趋势回踩：最长4小时</label><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="range_reversion" />区间均值回归：最长2小时（被动 GTX + Pure Exit）</label><label class="quant-strategy-choice"><input type="checkbox" data-quant-strategy="volatility_breakout" />放量突破：最长2小时</label></fieldset><h4 class="quant-subtitle">仓位与预算</h4><div class="cfg-grid"><label class="cfg-item"><span class="stat-label">单笔保证金（USDT）</span><input class="cyber-input" id="multi-quant-marginUsdt" type="number" min="5" max="1000" step="1" /></label>
 <label class="cfg-item"><span class="stat-label">杠杆上限</span><input class="cyber-input" id="multi-quant-leverage" type="number" min="1" max="125" step="1" /><span id="multi-quant-leverage-hint" class="quant-muted">以账户与合约允许的上限为准</span></label>
 <label class="cfg-item"><span class="stat-label">全账户最大同时持仓</span><input class="cyber-input" id="multi-quant-maxPositions" type="number" min="1" max="5" step="1" /></label>
 <label class="cfg-item"><span class="stat-label">总保证金预算（USDT）</span><input class="cyber-input" id="multi-quant-maxTotalMarginUsdt" type="number" min="5" max="5000" step="1" /></label>
@@ -1353,8 +1291,8 @@
 <label class="cfg-item"><span class="stat-label">单边预估滑点（bps）</span><input class="cyber-input" id="multi-quant-slippageBpsPerSide" type="number" min="1" max="100" step="0.1" /></label>
 </div>
 <p class="cfg-group-note">手动组合仍需满足各策略的市场环境与入场条件；规则自适应额外限制逆1h趋势突破。策略止损采用1.5倍ATR（区间回归支持最高 1.5% 止损上限、被动 Maker GTX 12bps 成本口径、Pure Exit 纯目标/硬止损/2h退出与同币同向止损后 60m 冷却），同时执行更紧的保证金亏损保护。高波动（ATR 较近 100 根平均真实波幅扩张 ≥1.8 倍或 ATR ≥1.5%）时新仓止损预算减半，ATR ≥3% 暂停新仓。</p>
-<details class="quant-config-section" id="multi-quant-cadence-panel"><summary>小仓验证单设置（高级调试）</summary><div class="cfg-grid" style="margin-top:10px;"><label class="cfg-item"><span class="stat-label">测试网小仓验证单</span><select class="cyber-input" id="multi-quant-testnetCadenceEnabled" aria-describedby="multi-quant-cadence-note"><option value="true">开启</option><option value="false">关闭</option></select><small id="multi-quant-cadence-note" class="quant-muted">适用 OKX、Binance、Gate 的多策略 5m / 15m 执行。</small></label>
-<label class="cfg-item"><span class="stat-label">正式盘小仓验证单</span><select class="cyber-input" id="multi-quant-liveCadenceEnabled" aria-describedby="multi-quant-live-cadence-note"><option value="false">关闭</option><option value="true">开启</option></select><small id="multi-quant-live-cadence-note" class="quant-muted">多策略 5m / 15m 选择正式盘执行并连接正式盘时，开启会提交实际委托。</small></label>
+<details class="quant-config-section" id="multi-quant-cadence-panel"><summary>小仓验证单设置（高级调试）</summary><div class="cfg-grid" style="margin-top:10px;"><label class="cfg-item"><span class="stat-label">测试网小仓验证单</span><select class="cyber-input" id="multi-quant-testnetCadenceEnabled" aria-describedby="multi-quant-cadence-note"><option value="true">开启</option><option value="false">关闭</option></select><small id="multi-quant-cadence-note" class="quant-muted">适用 OKX、Binance、Gate 的多策略 15m 执行。</small></label>
+<label class="cfg-item"><span class="stat-label">正式盘小仓验证单</span><select class="cyber-input" id="multi-quant-liveCadenceEnabled" aria-describedby="multi-quant-live-cadence-note"><option value="false">关闭</option><option value="true">开启</option></select><small id="multi-quant-live-cadence-note" class="quant-muted">多策略 15m 选择正式盘执行并连接正式盘时，开启会提交实际委托。</small></label>
 <label class="cfg-item"><span class="stat-label">验证单保证金上限（USDT）</span><input class="cyber-input" id="multi-quant-validationMaxMarginUsdt" type="number" min="0.01" max="1000" step="any" required aria-describedby="multi-quant-validation-margin-note" /><small id="multi-quant-validation-margin-note" class="quant-muted">同时受单笔预算、组合风控和账户可用资金约束。额度低于交易所最小下单量时会拦截。</small></label>
 <label class="cfg-item"><span class="stat-label">验证单杠杆上限</span><input class="cyber-input" id="multi-quant-validationMaxLeverage" type="number" min="1" max="125" step="1" required aria-describedby="multi-quant-validation-leverage-note" /><small id="multi-quant-validation-leverage-note" class="quant-muted">实际杠杆同时受策略、账户和合约上限约束。</small></label>
 <label class="cfg-item"><span class="stat-label">验证单开仓时间范围</span><select class="cyber-input" id="multi-quant-testnetCadenceMinutes" aria-describedby="multi-quant-cadence-window-note"><option value="15">15 分钟</option><option value="30" selected>30 分钟</option><option value="60">1 小时</option></select><small id="multi-quant-cadence-window-note" class="quant-muted">按最近一次量化开仓成交计算，提前 5 分钟尝试补单。</small></label></div></details>
@@ -1735,6 +1673,7 @@
 
                         <!-- SUB-TAB 4: CONFIG & RISK -->
                         <div data-equity-tab-panel="config" hidden>
+                            <section class="equity-card" id="equity-observation" translate="no"></section>
                             <div class="equity-card">
                                 <div class="equity-card-head">
                                     <div>
@@ -1823,19 +1762,11 @@
 
                                     <div class="equity-config-field equity-config-wide">
                                         <div class="equity-watchlist-head">
-                                            <span class="equity-config-label" data-i18n>监控列表 (Watchlist，逗号分隔)</span>
-                                            <div class="equity-watchlist-recommend-bar">
-                                                <select id="equity-cfg-recommend-profile" class="cyber-input equity-recommend-select" data-keep-enabled="true" aria-label="推荐筛选条件" data-i18n-attrs>
-                                                    <option value="balanced">均衡精选 (成交额+点差+分散)</option>
-                                                    <option value="high_liquidity">高流动性优先 (24h成交额)</option>
-                                                    <option value="momentum">趋势动量优先 (活跃波幅)</option>
-                                                    <option value="low_vol_etf">稳健指数与蓝筹</option>
-                                                </select>
-                                                <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cfg-recommend-btn" data-keep-enabled="true" data-i18n>一键智能推荐</button>
-                                            </div>
+                                            <span class="equity-config-label" data-i18n>当前美股交易白名单 (Watchlist)</span>
                                         </div>
-                                        <input id="equity-cfg-watchlist" type="text" class="cyber-input" placeholder="NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT" />
-                                        <div class="equity-recommend-preview" id="equity-cfg-recommend-preview" hidden></div>
+                                        <output id="equity-cfg-watchlist" translate="no"></output>
+                                        <button type="button" class="cyber-btn" id="equity-policy-open" data-i18n>编辑美股标的准入</button>
+                                        <span class="text-dim" data-i18n>推荐仅供观察。保存策略配置不会更改白名单。切换执行环境后请重新核对准入范围。</span>
                                     </div>
 
                                     <label class="equity-config-field">
@@ -2510,14 +2441,20 @@
                                     </label>
                                 </div>
                                 <details id="global-symbol-filter-panel" class="trading-audit">
-                                    <summary class="cfg-mini-title">全局交易币种名单（白名单 / 黑名单）<span id="global-symbol-filter-summary" class="audit-badge global-symbol-summary-badge">加载中…</span></summary>
-                                    <p class="cfg-group-note">统一管理 15m 量化、市场扫描器与 AI 循环的允许交易币种（4H 中长线引擎使用独立的 4H 币种列表）。黑名单模式下若市场扫描器停机，15m 独立量化会自动兜底为「白名单排除黑名单」且上限 30 币，避免全市场扫盘限流。</p>
+                                    <summary class="cfg-mini-title">交易品种设置<span id="global-symbol-filter-summary" class="audit-badge global-symbol-summary-badge">加载中…</span></summary>
                                     <div id="tab-symbol-filter" class="embedded-config-section">
+                                        <p class="policy-note">加密和美股可同时使用。下方只切换要编辑的名单，不会启停策略。</p>
+                                        <div class="audit-actions">
+                                            <button type="button" class="cyber-btn" data-policy-asset="crypto_perp" data-readonly-exempt="1">加密永续</button>
+                                            <button type="button" class="cyber-btn" data-policy-asset="paper" data-readonly-exempt="1">加密模拟盘</button>
+                                            <button type="button" class="cyber-btn" data-policy-asset="tokenized_equity_derivative" data-readonly-exempt="1">美股永续</button>
+                                            <button type="button" class="cyber-btn" id="policy-reload" data-readonly-exempt="1">重新读取</button>
+                                        </div>
                                         <div id="scanner-symbol-filter-container" style="margin-bottom: 16px;">
                                             <div class="text-dim" style="text-align: center; padding: 16px;">加载中...</div>
                                         </div>
                                         <div class="audit-actions">
-                                            <button id="scanner-symbol-filter-save" type="button" class="cyber-btn config-save-action">保存全局币种名单并生效</button>
+                                            <button id="scanner-symbol-filter-save" type="button" class="cyber-btn config-save-action">检查并保存</button>
                                         </div>
                                     </div>
                                 </details>
@@ -3510,7 +3447,7 @@
                                                 <label class="cfg-item cfg-item-inline"><span class="stat-label">启用分层扫描</span>
                                                 <input id="tiered-scan-enabled" type="checkbox" checked />
                                                 </label>
-                                                <span class="cfg-group-note">关闭时，粗筛、精扫、榜单发现和候选池参数不会驱动分层扫描。</span>
+                                                <span class="cfg-group-note">关闭分层扫描后，质量模式暂停动态候选。重新启用后须等待新一轮核验。</span>
                                             </div>
                                             <div class="cfg-grid cfg-grid-auto">
                                             <label class="cfg-item cfg-item-inline"><span class="stat-label">开放发现模式</span>
@@ -3536,7 +3473,7 @@
                                             </label>
                                             </div>
                                             <div id="tiered-discovery-fields" class="cfg-grid cfg-grid-auto"></div>
-                                            <p class="text-dim">榜单仅在全局名单为「黑名单模式」且启用分层扫描时生效。按流动性优先加权轮转（50% 成交额 / 20% 涨幅 / 20% 跌幅 / 10% 高流动性新币），自动剔除稳定币；白名单核心锚点在横盘震荡日免受最小涨跌幅淘汰，并启用 5% 边界滞回防订阅抖动。数量填 0 可关闭对应榜单。K 线与费率缓存参数已统一收纳至「系统与存储」。</p>
+                                            <p class="text-dim">榜单仅在全局名单为「黑名单模式」且启用分层扫描时生效。按流动性优先加权轮转（50% 成交额 / 20% 涨幅 / 20% 跌幅 / 10% 高流动性新币），自动剔除稳定币；独立核心观察标的在横盘震荡日免受最小涨跌幅淘汰，并启用 5% 边界滞回防订阅抖动。数量填 0 可关闭对应榜单。K 线与费率缓存参数已统一收纳至「系统与存储」。</p>
                                         </div>
                                         <div class="config-section-save" style="margin-bottom: 16px;">
                                             <span class="config-save-status" data-scanner-config-status-for="scanner-tiered">已加载</span>
@@ -4324,9 +4261,9 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261220-health1"></script>
-    <script src="/locales/modules-en-US.js?v=20261218-micro-p3"></script>
-    <script src="/js/shared/module-locale.js?v=20261213-audit"></script>
+    <script src="/locales/en-US.js?v=20261221-receipts2"></script>
+    <script src="/locales/modules-en-US.js?v=20261221-forward3"></script>
+    <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
         // Keep sign-in usable even if the localization script fails to load.
@@ -4535,7 +4472,7 @@
                 <!-- 中文注释：风险提示区（校验返回的警告/阻断原因） -->
                 <div id="manual-order-warnings" class="mono text-dim" style="font-size:0.8rem; min-height: 40px;"></div>
 
-                <div style="display:flex; justify-content:space-between; margin-top:15px;">
+                <div class="modal-option-actions" style="display:flex; justify-content:space-between; margin-top:15px;">
                     <label class="cfg-item cfg-item-inline"><span class="stat-label">强制提交</span><input id="mo-force" type="checkbox"></label>
                     <div style="display:flex; gap:10px;">
                         <button class="cyber-btn" id="mo-cancel" style="border-color:#555; color:#888;">取消</button>
@@ -4638,7 +4575,7 @@
                 <div class="text-dim" id="preset-preview-meta" style="font-size:0.8rem; margin-bottom:10px;"></div>
                 <!-- 中文注释：参数概览采用列表形式，展示每个过滤器将被设置的关键参数（中文标签） -->
                 <div id="preset-preview-content" class="custom-scroll" style="max-height: 420px; overflow-y: auto; border:1px dashed var(--border-color); padding:10px;"></div>
-                <div style="display:flex; justify-content:space-between; gap:10px; margin-top:15px;">
+                <div class="modal-option-actions" style="display:flex; justify-content:space-between; gap:10px; margin-top:15px;">
                     <label class="cfg-item cfg-item-inline"><span class="stat-label">仅应用已启用过滤器</span><input id="preset-apply-enabled-only" type="checkbox" checked></label>
                     <div style="display:flex; gap:10px;">
                         <button class="cyber-btn" id="preset-preview-cancel" style="border-color:#555; color:#888;">取消</button>
@@ -5185,7 +5122,7 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261220-clean1"></script>
+    <script src="/js/shared/ui-core.js?v=20261221-receipts2"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261219-drawer-live1"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
@@ -5194,21 +5131,21 @@
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
-    <script src="/js/decision-dispatch.js?v=20261214-portfolio-audit2"></script>
-    <script src="/js/portfolio.js?v=20261219-htf1"></script>
+    <script src="/js/decision-dispatch.js?v=20261221-receipts2"></script>
+    <script src="/js/portfolio.js?v=20261221-receipts2"></script>
     <script src="/js/portfolio-monitor.js?v=20261216-pm2"></script>
-    <script src="/js/advanced-settings.js?v=20261219-ui3"></script>
-    <script src="/js/config-help.js?v=20261219-gov1"></script>
-    <script src="/js/main.js?v=20261220-clean1"></script>
-    <script src="/js/us-equity-perp.js?v=20261219-ui3"></script>
+    <script src="/js/advanced-settings.js?v=20261221-ui4"></script>
+    <script src="/js/config-help.js?v=20261221-forward2"></script>
+    <script src="/js/main.js?v=20261221-receipts2"></script>
+    <script src="/js/us-equity-perp.js?v=20261221-receipts2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
-    <script src="/js/forward-outcome-report.js?v=20261213-modules"></script>
+    <script src="/js/forward-outcome-report.js?v=20261221-forward2"></script>
     <script src="/js/ai-efficiency-report.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
-    <script src="/js/multi-quant.js?v=20261219-gov2"></script>
-    <script src="/js/midterm-4h-panel.js?v=20261219-gov2"></script>
+    <script src="/js/multi-quant.js?v=20261221-v31"></script>
+    <script src="/js/midterm-4h-panel.js?v=20261221-receipts2"></script>
     <script src="/js/quant-lab-backtest.js?v=20261219-eq3fix1"></script>
     <script src="/js/us-equity-backtest.js?v=20261219-gov2"></script>
     <script src="/js/analytics-panel.js?v=20261218-analytics2"></script>
@@ -5216,7 +5153,7 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261219-gov2"></script>
     <script src="/js/dashboard-overview.js?v=20261219-posops-fix1"></script>
-    <script src="/js/position-ops-drawer.js?v=20261219-ui3"></script>
-    <script src="/js/manual-open-drawer.js?v=20261219-drawer-live1"></script>
+    <script src="/js/position-ops-drawer.js?v=20261221-receipts2"></script>
+    <script src="/js/manual-open-drawer.js?v=20261221-receipts2"></script>
 </body>
 </html>

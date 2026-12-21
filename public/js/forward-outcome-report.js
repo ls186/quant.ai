@@ -2,6 +2,7 @@
   'use strict';
   const root = document.getElementById('scanner-strict-forward-report');
   if (!root) return;
+  const panel = root.closest('details');
   const status = root.querySelector('[data-forward-status]');
   const result = root.querySelector('[data-forward-result]');
   const button = root.querySelector('[data-forward-load]');
@@ -13,19 +14,104 @@
   const percent = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)}%` : '未知';
   const date = value => Number.isFinite(value) ? new Date(value).toLocaleString(document.documentElement.lang, { hour12: false }) : '未知';
   const labels = { pass: '通过', wait: '等待', block: '拒绝', long: '多', short: '空' };
+  function researchPanel(research, metric) {
+    const en = document.documentElement.lang.startsWith('en');
+    const t = (zh, english) => en ? english : zh;
+    if (!research) return '<p class="sd-note">'+t('研究数据暂不可用','Research data unavailable')+'</p>';
+    const { events, samples: s } = research;
+    const names = {
+      opposing_direction_evidence:t('多空方向冲突','Conflicting directions'),
+      below_aggregator_min_grade:t('评分未达标','Below grade threshold'),
+      insufficient_direction_evidence:t('方向证据不足','Insufficient direction'),
+      aggregator_insufficient_signal_layer:t('信号层级不足','Insufficient signal layers'),
+      signal_deduplicated:t('重复信号','Duplicate signal'),
+      forward_block:t('前瞻评估拦截','Forward evaluation blocked'),
+    };
+    const total = research.terminal.reduce((sum,r)=>sum+r.n,0);
+    const blocked = research.terminal.filter(r=>r.reason_code!=='signal_emitted');
+    const unreachable = events.reduce((sum,r)=>sum+r.unreachable,0);
+    const emitted = total-blocked.reduce((sum,r)=>sum+r.n,0);
+    const reasons = new Map();
+    for (const row of blocked) {
+      const label = names[row.reason_code] || t('其他原因','Other reasons');
+      reasons.set(label,(reasons.get(label)||0)+row.n);
+    }
+    const grade = events.find(r=>r.reason_code==='below_aggregator_min_grade');
+    const limit = grade && grade.low===grade.high && grade.minimum===grade.maximum && grade.high<grade.minimum
+      ? t(`未达标组最高可得 ${grade.high} 分，门槛为 ${grade.minimum} 分。`,`Below-grade group ceiling ${grade.high}, required score ${grade.minimum}.`)
+      : unreachable ? t('评分上限已计入市值系数。上限低于门槛的候选也可能先因方向冲突被拦截。','The ceiling includes the market cap adjustment. A candidate below the ceiling requirement may be rejected earlier for conflicting directions.') : '';
+    const titles = { emitted:t('已发信号','Sent signals'), B:t('拦截 · B 级','Rejected · B'), C:t('拦截 · C 级','Rejected · C'),
+      unscaled:t('去市值折扣后分数达标','Meets score without cap discount'), v2:t('按 V2 确定方向','Direction resolved by V2') };
+    const a = research.scenario;
+    const pct = x => Number.isFinite(x) ? percent(x) : '—';
+    const assumptions = a ? t(
+      `每笔 ${a.notionalUsdt} USDT，单边手续费 / 滑点 ${a.feeBpsPerSide} / ${a.slippageBpsPerSide} bp，价差 ${a.spreadBps} bp，资金费 ${a.fundingCostBps ?? '—'} bp，模型费 ${a.modelCostUsdt ?? '—'} USDT。`,
+      `${a.notionalUsdt} USDT per trade, fee / slippage per side ${a.feeBpsPerSide} / ${a.slippageBpsPerSide} bp, spread ${a.spreadBps} bp, funding ${a.fundingCostBps ?? '—'} bp, model ${a.modelCostUsdt ?? '—'} USDT.`)
+      : t('无有效成本假设，暂不计算净收益。','Net returns need valid cost assumptions.');
+    const cell = (label,value) => `<span><small>${label}</small><b>${value}</b></span>`;
+    return `<section class="sd-research" translate="no">
+      <h3>${t('候选筛选结果','Candidate screening')}</h3>
+      <div class="sd-metrics">
+        ${metric(t('聚合记录','Decisions'),total)}
+        ${metric(t('发出信号','Signals sent'),emitted)}
+        ${metric(t('评分上限低于门槛','Ceiling below threshold'),unreachable)}
+        ${metric(t('拦截后采样','Rejected samples'),s.total)}
+      </div>
+      <div class="sd-columns"><div>
+        <h3>${t('未发出原因','Why signals were held')}</h3>
+        ${Array.from(reasons,([name,n])=>`<div class="sd-reason"><span>${escape(name)}</span><b>${n}</b><progress max="${total}" value="${n}" aria-label="${escape(name)}"></progress></div>`).join('') || '—'}
+        ${limit ? `<p class="sd-limit">${escape(limit)}</p>` : ''}
+      </div><div>
+        <h3>${t('拦截后表现 · 30 分钟','After rejection · 30 min')}</h3>
+        <div><span>${t('已结算 / 等待 / 不可用','Settled / Pending / Unavailable')}</span><b>${s.settled} / ${s.pending} / ${s.total-s.pending-s.settled}</b></div>
+        <div><span>${t('方向不明确（含双向模拟）','Unclear direction (incl. paired trials)')}</span><b>${s.ambiguous}</b></div>
+        <div><span>${t('方向明确且已结算','Settled with clear direction')}</span><b>${s.measured}</b></div>
+        <div><span>${t('明确方向平均收益（费前）','Mean gross directional return')}</span><b>${s.measured ? percent(s.meanReturn) : '—'}</b></div>
+        <p class="sd-note">${t('按冷却间隔抽样，方向冲突或不明的样本单独计数。研究结果不触发交易，也不计入下方命中率。','Cooldown sampling separates conflicting or unclear directions. Research never triggers trades or affects the hit rate below.')}</p>
+      </div></div>
+      ${research.comparison?.length ? `<div class="sd-trials">
+        <h3>${t('规则对照 · 30 分钟','Rule comparison · 30 min')}</h3>
+        <p class="sd-note">${t('每组按行情源和品种排除重叠窗口。各组可能包含相同样本，不能相加。V2 只看当时选定的方向。','Each group excludes overlapping windows per source and symbol. Groups can overlap. V2 uses only the direction chosen at observation time.')}</p>
+        ${research.comparison.map(r=>`<div class="sd-trial"><strong>${escape(titles[r.key] || r.key)}</strong>
+          ${cell(t('结算 / 窗口','Settled / windows'),r.settled+' / '+r.windows)}
+          ${cell(t('排除重叠','Overlaps excluded'),r.excluded)}
+          ${cell(t('方向命中率','Hit rate'),r.settled ? rate(r.hitRate) : '—')}
+          ${cell(t('平均费前','Mean gross'),pct(r.gross))}
+          ${cell(t('模拟净收益（样本）','Mean net (n)'),r.netSamples ? pct(r.net)+' ('+r.netSamples+')' : '—')}</div>`).join('')}
+        <p class="sd-note">${t('按当前假设回算，仅供研究。','Retrospective simulation only. ')}${escape(assumptions)}</p>
+      </div>` : ''}
+    </section>`;
+  }
   function render() {
     if (!report) return;
+    const en = document.documentElement.lang.startsWith('en');
     const raw = report.raw, effective = report.effective;
     const rows = report.groups[group.value] || [];
     const reasons = Object.entries(raw.reasons || {}).map(([key, count]) => `<li>${escape(key)}：${number(count)}</li>`).join('');
-    const costReasons = Object.entries(raw.costReasons || {}).map(([key, count]) => `<li>${escape(key)}：${number(count)}</li>`).join('');
+    const missing = {cost_model_unconfigured:en?'No model at capture':'采集时未配置成本',cost_model_invalid:en?'Invalid cost model':'成本配置无效'};
+    const costReasons = Object.entries(raw.costReasons || {}).map(([key, count]) => `<li translate="no">${escape(missing[key] || key)} · ${number(count)}</li>`).join('');
     const costModels = (report.costModels || []).map(model => {
       const a = model.assumptions;
       return `<li>${escape(a.assumption)}（${escape(model.identity.slice(0, 12))}）：名义金额 ${number(a.notionalUsdt, 2)} USDT；单边手续费 ${number(a.feeBpsPerSide, 2)} bps；单边滑点 ${number(a.slippageBpsPerSide, 2)} bps；价差 ${number(a.spreadBps, 2)} bps；资金费成本 ${number(a.fundingCostBps, 2)} bps；模型成本 ${number(a.modelCostUsdt, 4)} USDT。</li>`;
     }).join('');
+    const metric = (label, value) => `<div><span>${label}</span><strong>${escape(value)}</strong></div>`;
+    const expanded = result.querySelector('.sd-method')?.open;
+    const grouped = result.querySelector('.sd-groups')?.open;
     result.innerHTML = `
+      ${researchPanel(report.research, metric)}
+      <h3 translate="no">${document.documentElement.lang.startsWith('en') ? 'Formal forward evaluation' : '正式前瞻评估'}</h3>
+      <div class="sd-metrics">
+        ${metric('有效窗口数', number(effective.observations))}
+        ${metric('已结算窗口', number(effective.resolved))}
+        ${metric('方向命中率', effective.resolved ? rate(effective.directionHitRate) : '—')}
+        ${metric('模拟净收益', effective.simulatedNetSamples ? percent(effective.simulatedNetReturnPct) : '—')}
+      </div>
+      ${effective.fullBarSamples ? `<p class="sd-note" translate="no">${en ? 'Mean favorable / adverse excursion · complete minutes only, excluding any partial first minute' : '平均最大有利 / 不利波动 · 仅完整分钟，不含首分钟残段'} (${effective.fullBarSamples}) · ${percent(effective.fullBarMfePct)} / ${percent(effective.fullBarMaePct)}</p>` : ''}
+      ${!effective.resolved ? '<p class="sd-empty">暂无已结算的有效样本。</p>' : ''}
+      <p class="sd-note">${Number.isFinite(effective.actualTradeNetReturnPct) ? '实盘净收益' : '无法核验实盘收益'}${Number.isFinite(effective.actualTradeNetReturnPct) ? ' ' + percent(effective.actualTradeNetReturnPct) : ''}</p>
       <p>候选窗口：${escape(date(report.window.from))} — ${escape(date(report.window.to))}（不含结束时刻）<br>结果读取截止：${escape(date(report.window.asOf))}</p>
-      <p>新协议观察 ${number(raw.observations)} 条 · 有效窗口 ${number(effective.observations)} 个 · 排除重叠 ${number(report.overlapExcluded)} 条 · 旧协议 ${number(report.legacyRows)} 条</p>
+      <details class="sd-method" ${expanded ? "open" : ""}><summary>样本覆盖与成本口径</summary>
+      <p>前瞻观察 ${number(raw.observations)} 条 · 有效窗口 ${number(effective.observations)} 个 · 排除重叠 ${number(report.overlapExcluded)} 条</p>
       <p>原始观察：已结算 ${number(raw.resolved)} · 未到期 ${number(raw.notDue)} · 待结算 ${number(raw.pending)} · 未核验 ${number(raw.unverified)} · 非法证据 ${number(raw.invalid)}</p>
       <p>有效窗口到期 ${number(effective.due)} 个 · 已结算 ${number(effective.resolved)} 个 · 到期缺失率 ${rate(effective.dueMissingRate)} · 方向命中率 ${rate(effective.directionHitRate)}</p>
       <p>有效窗口平均方向收益（扣费前）：${percent(effective.meanDirectionReturnPct)} · Brier（越低越好）：${number(effective.brier, 4)} · 50% 基线：${number(effective.brierConstantHalf, 4)} · 有评分样本 ${number(effective.scoredPredictions)}</p>
@@ -33,19 +119,28 @@
       <p>模拟净收益成本齐备样本 ${number(effective.simulatedNetSamples)} 条；成本不完整 ${number(effective.simulatedCostMissingSamples)} 条。固定名义金额情景不验证成交、盘口容量或数量精度，不能当作实盘收益。</p>
       <p>已登记尝试 ${number(report.capture?.registeredAttempts)} 次：首次保存 ${number(report.capture?.insertedAttempts)} · 重复 ${number(report.capture?.duplicateAttempts)} · 失败 ${number(report.capture?.failedAttempts)} · 未完成 ${number(report.capture?.unfinishedAttempts)}。登记单元 ${number(report.capture?.registeredUnits)} 个，仍保留 ${number(report.capture?.retainedUnits)} 个。未登记尝试：未知。</p>
       <p class="text-dim">登记启用：${escape(date(report.capture?.recordingStartedAt))}${report.capture?.windowPredatesLedger ? '；本窗口含启用前历史，不能据此核算整个窗口的采集完整率。' : ''}</p>
-      ${raw.observations === 0 ? '<p>该窗口没有新协议观察记录。</p>' : ''}
+      ${raw.observations === 0 ? '<p>该窗口没有前瞻观察记录。</p>' : ''}
+      </details>
+      <details class="sd-groups" ${grouped ? 'open' : ''}><summary>分组统计</summary>
       <div style="overflow-x:auto; max-width:100%;" tabindex="0" aria-label="分组统计表，可横向滚动"><table class="cyber-table"><thead><tr><th>分组</th><th>原始数</th><th>有效窗口</th><th>到期</th><th>结算</th><th>缺失率</th><th>方向命中率</th><th>扣费前收益%</th><th>模拟净收益%（样本）</th><th>MFE%（可用数）</th><th>MAE%（可用数）</th></tr></thead><tbody>${rows.map(row => {
         const m = row.effective;
         return `<tr><td>${escape(Object.hasOwn(labels, row.key) ? labels[row.key] : row.key)}</td><td>${number(row.raw.observations)}</td><td>${number(m.observations)}</td><td>${number(m.due)}</td><td>${number(m.resolved)}</td><td>${rate(m.dueMissingRate)}</td><td>${rate(m.directionHitRate)}</td><td>${number(m.meanDirectionReturnPct, 3)}</td><td>${number(m.simulatedNetReturnPct, 3)}（${number(m.simulatedNetSamples)}）</td><td>${number(m.meanMfePct, 3)}（${number(m.mfeAvailable)}）</td><td>${number(m.meanMaePct, 3)}（${number(m.maeAvailable)}）</td></tr>`;
-      }).join('')}</tbody></table></div>
+      }).join('')}</tbody></table></div></details>
       ${reasons ? `<details><summary>缺失与核验原因</summary><ul>${reasons}</ul></details>` : ''}
       ${costModels || costReasons ? `<details><summary>成本假设与缺失</summary><ul>${costModels}${costReasons}</ul></details>` : ''}
+      <details><summary>核验范围与限制</summary>
       <p class="text-dim">库中最早记录：${escape(date(report.coverage?.earliestStoredAt))}；最新记录：${escape(date(report.coverage?.latestStoredAt))}。完整读取不证明历史未清理。登记单元保留率不覆盖登记失败或进程中断；重复尝试可能对应窗口外的首次观察。成本和实单归属不足时显示未知，不自动调整阈值。</p>
-      <p class="text-dim">有效窗口从报告前置区间开始选取；改变窗口可能改变选择。此报告读取当前结果，不重建过去时点状态。</p>`;
+      <p class="text-dim">有效窗口从报告前置区间开始选取；改变窗口可能改变选择。此报告读取当前结果，不重建过去时点状态。</p></details>`;
     result.hidden = false;
   }
-  group.addEventListener('change', render);
-  button.addEventListener('click', async () => {
+  group.addEventListener('change', () => {
+    render();
+    const groups = result.querySelector('.sd-groups');
+    if (groups) groups.open = true;
+  });
+  document.addEventListener('quant:locale', render);
+  const reload = async () => {
+    if (root.closest('details:not([open])')) return;
     const current = ++requestId;
     controller?.abort(); controller = new AbortController();
     report = null; result.innerHTML = ''; result.hidden = true;
@@ -66,11 +161,23 @@
         throw new Error(friendly);
       }
       if (!data.report?.completeStoredWindow || !data.report.raw || !data.report.effective || !data.report.groups || !data.report.window) throw new Error('报告数据不完整，请重试。');
-      report = data.report; render(); status.textContent = '报告已加载；统计仅覆盖已保存的新协议观察。';
+      report = data.report; render(); status.textContent = '';
     } catch (error) {
       if (current !== requestId) return;
       report = null; result.innerHTML = ''; result.hidden = true;
       status.textContent = error.name === 'AbortError' ? '请求已取消。' : error.message;
     } finally { if (current === requestId) root.removeAttribute('aria-busy'); }
+  };
+  button.addEventListener('click', reload);
+  root.querySelector('[data-forward-window]').addEventListener('change', reload);
+  panel?.addEventListener('toggle', () => {
+    if (panel.open) return reload();
+    requestId++;
+    controller?.abort();
+    report = null;
+    result.replaceChildren();
+    result.hidden = true;
+    status.textContent = '';
+    root.removeAttribute('aria-busy');
   });
 })();

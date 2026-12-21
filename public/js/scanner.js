@@ -8,30 +8,8 @@ class ScannerManager {
 		this.filtersUpdateInterval = null;
 		this.authToken = null;
 		this.signalFilters = { symbol: '', minGrade: 'B', showCandidates: true };
-		this.attributionFilters = { symbol: '', route: '' };
-		this.attributionPage = 1;
-		this.attributionPageSize = 100;
 		this.autoScroll = true;
 		this.collapseDuplicates = true; // 优化：默认开启折叠重复信号
-		this.positionCycleCandidateCollapsed = true;
-		this.forwardCalibrationCollapsed = true;
-		this.executionFunnelCollapsed = true;
-		this.attributionCollapsed = true;
-		this.executionFunnelFilters = {
-			symbol: '',
-			route: '',
-			reasonCode: '',
-			hours: 24,
-		};
-		this.forwardValidationBuckets = [];
-		this.forwardValidationFilters = {
-			symbol: '',
-			regime: '',
-			confidence: '',
-			pageSize: 8,
-			mergeSymbol: true,
-		};
-		this.forwardValidationPage = 1;
 		this.filterNameMap = {};
 		this.defaultFilterNameMap = {
 			macd_cross: 'MACD交叉检测',
@@ -60,17 +38,8 @@ class ScannerManager {
 		this._agentAdminLoaded = false;
 		this._liveActive = false;
 		this._statusLoading = false;
-		this._forwardCalibrationLoading = false;
-		this._forwardCalibrationLastLoad = 0;
-		this._symbolRegimeValidationLoading = false;
-		this._symbolRegimeValidationLastLoad = 0;
-		this._forwardCalibrationHitRateText = '--';
 		this._lastStatusLoadAt = 0;
 		this._lastFiltersLoadAt = 0;
-		this._lastPositionCandidatesLoadAt = 0;
-		this._lastExecutionFunnelLoadAt = 0;
-		this._positionCandidatesLoading = false;
-		this._executionFunnelLoading = false;
 		this._scalpOptimizationLoading = false;
 		this._lastScalpOptimizationLoadAt = 0;
 		this.scannerConfigSaveScopes = new Map();
@@ -145,6 +114,7 @@ class ScannerManager {
 		}
 		this.updateScalpBootstrapControls();
 		this.bindModeControls();
+		this.bindDiscoveryInspector();
 
 		// 初始化阶段只绑定事件；信号流和重数据由当前可见页签按需启动。
 		this.bindRuntimeParamHandlers();
@@ -156,9 +126,14 @@ class ScannerManager {
 		}
 
 		// 绑定市场扫描器内跳转至全局币种名单按钮
+		document.querySelectorAll('[data-policy-asset]').forEach(button => {
+			button.addEventListener('click', () => this.loadSymbolFilter(button.dataset.policyAsset));
+		});
+		document.getElementById('policy-reload')?.addEventListener('click', () => this.loadSymbolFilter());
 		const openGlobalSymbolsBtn = document.getElementById('scanner-open-global-symbols-btn');
 		if (openGlobalSymbolsBtn) {
 			openGlobalSymbolsBtn.addEventListener('click', () => {
+				void this.loadSymbolFilter('crypto_perp');
 				if (window.TradingAuditUI?.openConfigPanel) {
 					window.TradingAuditUI.openConfigPanel('tab-account-risk', 'global-symbol-filter-panel');
 					return;
@@ -238,19 +213,6 @@ class ScannerManager {
 		}
 
 		// 绑定直接开仓配置保存按钮
-		document.addEventListener('click', (event) => {
-			const btn = event.target?.closest?.('[data-action="apply-regime-recommendation"]');
-			if (!btn) return;
-			const regime = btn.getAttribute('data-regime');
-			const encoded = btn.getAttribute('data-recommendation') || '';
-			try {
-				const recommendation = JSON.parse(decodeURIComponent(encoded));
-				this.applyForwardRegimeRecommendation(regime, recommendation);
-			} catch (e) {
-				this.showToast('ERROR', '应用行情状态建议失败', 'error');
-			}
-		});
-
 		const directOpenSave = document.getElementById('scanner-direct-open-save');
 		if (directOpenSave) {
 			directOpenSave.addEventListener('click', () => this.saveDirectOpenConfig());
@@ -271,12 +233,6 @@ class ScannerManager {
 		const cleanExec = document.getElementById('sig-clean-execute');
 		if (cleanPrev) cleanPrev.addEventListener('click', () => this.cleanupSignals(true));
 		if (cleanExec) cleanExec.addEventListener('click', () => this.cleanupSignals(false));
-		document.getElementById('scanner-execution-funnel-refresh')?.addEventListener('click', () => this.loadExecutionFunnel({ force: true }));
-		document.getElementById('scanner-attribution-refresh')?.addEventListener('click', () => this.loadSignalAttribution());
-		const funnelSymbol = document.getElementById('scanner-funnel-symbol-filter');
-		const funnelRoute = document.getElementById('scanner-funnel-route-filter');
-		const funnelReason = document.getElementById('scanner-funnel-reason-filter');
-		const funnelHours = document.getElementById('scanner-funnel-hours');
 		const deb = (fn, ms = 280) => {
 			if (window.QuantUI?.debounce) return window.QuantUI.debounce(fn, ms);
 			let t = null;
@@ -285,53 +241,6 @@ class ScannerManager {
 				t = setTimeout(() => { t = null; fn(...a); }, ms);
 			};
 		};
-		if (funnelSymbol)
-			funnelSymbol.addEventListener('input', deb(() => {
-				this.executionFunnelFilters.symbol = funnelSymbol.value.trim().toUpperCase();
-				this.loadExecutionFunnel();
-			}, 300));
-		if (funnelRoute)
-			funnelRoute.addEventListener('change', () => {
-				this.executionFunnelFilters.route = funnelRoute.value;
-				this.loadExecutionFunnel();
-			});
-		if (funnelReason)
-			funnelReason.addEventListener('input', deb(() => {
-				this.executionFunnelFilters.reasonCode = funnelReason.value.trim();
-				this.loadExecutionFunnel();
-			}, 300));
-		if (funnelHours)
-			funnelHours.addEventListener('change', () => {
-				this.executionFunnelFilters.hours = Number.parseInt(funnelHours.value || '24', 10) || 24;
-				this.loadExecutionFunnel({ force: true });
-			});
-		const attributionSymbol = document.getElementById('scanner-attribution-symbol-filter');
-		const attributionRoute = document.getElementById('scanner-attribution-route-filter');
-		const attributionPrev = document.getElementById('scanner-attribution-prev');
-		const attributionNext = document.getElementById('scanner-attribution-next');
-		if (attributionSymbol)
-			attributionSymbol.addEventListener('input', deb(() => {
-				this.attributionFilters.symbol = attributionSymbol.value.trim().toUpperCase();
-				this.attributionPage = 1;
-				this.loadSignalAttribution();
-			}, 300));
-		if (attributionRoute)
-			attributionRoute.addEventListener('change', () => {
-				this.attributionFilters.route = attributionRoute.value;
-				this.attributionPage = 1;
-				this.loadSignalAttribution();
-			});
-		if (attributionPrev)
-			attributionPrev.addEventListener('click', () => {
-				if (this.attributionPage <= 1) return;
-				this.attributionPage -= 1;
-				this.loadSignalAttribution();
-			});
-		if (attributionNext)
-			attributionNext.addEventListener('click', () => {
-				this.attributionPage += 1;
-				this.loadSignalAttribution();
-			});
 
 		// 绑定信号筛选控件
 		const sym = document.getElementById('scan-symbol');
@@ -341,16 +250,6 @@ class ScannerManager {
 		const collapseDup = document.getElementById('scan-collapse-duplicates');
 		const clearBtn = document.getElementById('scan-clear');
 		document.getElementById('scanner-history-retry')?.addEventListener('click', () => this.loadSignals());
-		const positionCycleToggle = document.getElementById('position-cycle-candidate-toggle');
-		const forwardToggle = document.getElementById('forward-calibration-toggle');
-		const forwardSymbolFilter = document.getElementById('forward-validation-symbol-filter');
-		const forwardRegimeFilter = document.getElementById('forward-validation-regime-filter');
-		const forwardConfidenceFilter = document.getElementById('forward-validation-confidence-filter');
-		const forwardPageSize = document.getElementById('forward-validation-page-size');
-		const forwardReset = document.getElementById('forward-validation-reset');
-		const forwardPrev = document.getElementById('forward-validation-prev');
-		const forwardNext = document.getElementById('forward-validation-next');
-		const forwardMergeSymbol = document.getElementById('forward-validation-merge-symbol');
 		if (sym)
 			sym.addEventListener('input', deb(() => {
 				this.signalFilters.symbol = sym.value.trim().toUpperCase();
@@ -423,72 +322,7 @@ class ScannerManager {
 				const container = document.getElementById('scanner-signals-container');
 				if (container) container.innerHTML = '<div class="mono text-dim" style="text-align: center; padding: 20px;">暂无信号</div>';
 			});
-		if (positionCycleToggle) positionCycleToggle.addEventListener('click', () => this.togglePositionCycleCandidatePanel());
-		if (forwardToggle) forwardToggle.addEventListener('click', () => this.toggleForwardCalibrationPanel());
-		document.getElementById('scanner-execution-funnel-toggle')?.addEventListener('click', () => this.toggleExecutionFunnelPanel());
-		document.getElementById('scanner-attribution-toggle')?.addEventListener('click', () => this.toggleAttributionPanel());
-		this.applyPositionCycleCandidateCollapsedState();
-		this.applyForwardCalibrationCollapsedState();
-		this.applyExecutionFunnelCollapsedState();
-		this.applyAttributionCollapsedState();
-		if (forwardSymbolFilter)
-			forwardSymbolFilter.addEventListener('input', () => {
-				this.forwardValidationFilters.symbol = forwardSymbolFilter.value.trim().toUpperCase();
-				this.forwardValidationPage = 1;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardRegimeFilter)
-			forwardRegimeFilter.addEventListener('change', () => {
-				this.forwardValidationFilters.regime = forwardRegimeFilter.value;
-				this.forwardValidationPage = 1;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardConfidenceFilter)
-			forwardConfidenceFilter.addEventListener('change', () => {
-				this.forwardValidationFilters.confidence = forwardConfidenceFilter.value;
-				this.forwardValidationPage = 1;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardPageSize)
-			forwardPageSize.addEventListener('change', () => {
-				this.forwardValidationFilters.pageSize = Number.parseInt(forwardPageSize.value || '8', 10) || 8;
-				this.forwardValidationPage = 1;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardMergeSymbol)
-			forwardMergeSymbol.addEventListener('change', () => {
-				this.forwardValidationFilters.mergeSymbol = forwardMergeSymbol.checked;
-				this.forwardValidationPage = 1;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardReset)
-			forwardReset.addEventListener('click', () => {
-				this.forwardValidationFilters = {
-					symbol: '',
-					regime: '',
-					confidence: '',
-					pageSize: 8,
-					mergeSymbol: true,
-				};
-				this.forwardValidationPage = 1;
-				if (forwardSymbolFilter) forwardSymbolFilter.value = '';
-				if (forwardRegimeFilter) forwardRegimeFilter.value = '';
-				if (forwardConfidenceFilter) forwardConfidenceFilter.value = '';
-				if (forwardPageSize) forwardPageSize.value = '8';
-				if (forwardMergeSymbol) forwardMergeSymbol.checked = true;
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardPrev)
-			forwardPrev.addEventListener('click', () => {
-				this.forwardValidationPage = Math.max(1, this.forwardValidationPage - 1);
-				this.renderSymbolRegimeValidation();
-			});
-		if (forwardNext)
-			forwardNext.addEventListener('click', () => {
-				this.forwardValidationPage += 1;
-				this.renderSymbolRegimeValidation();
-			});
-
+		this.bindScanDiagnostics();
 		// 中文注释：绑定“过滤器批量预设”快捷选择栏事件
 		try {
 			const presetSelect = document.getElementById('filter-preset-select');
@@ -515,25 +349,6 @@ class ScannerManager {
 		}
 	}
 
-	/**
-	 * 设置认证令牌
-	 */
-	async loadSignalOverviewLegacyDisabled() {
-		const statusTask = this.updateStatus();
-		const quickRelease = new Promise((resolve) => setTimeout(resolve, 700));
-		Promise.allSettled([
-			statusTask,
-			this.loadFilters(),
-			this.loadSignals(),
-			this.loadExecutionFunnel(),
-			this.loadSignalAttribution(),
-			this.loadSignalOutcomes(),
-			this.loadPositionCycleCandidates(),
-		]).catch((error) => console.warn('扫描页辅助数据加载失败:', error));
-		this.setLiveActive(true);
-		await Promise.race([statusTask.catch(() => undefined), quickRelease]);
-	}
-
 	async loadSignalOverview() {
 		const statusTask = this.updateStatus();
 		const quickRelease = new Promise((resolve) => setTimeout(resolve, 700));
@@ -547,137 +362,8 @@ class ScannerManager {
 		};
 		void this.loadSignals();
 		stagger(400, () => this.loadFilters({ silent: true }));
-		stagger(650, () => this.loadPositionCycleCandidates({ silent: true }));
-		stagger(900, () => this.loadSignalAttribution());
-		stagger(1150, () => !this.forwardCalibrationCollapsed && this.loadSignalOutcomes());
-		stagger(1400, () => this.loadExecutionFunnel({ silent: true }));
 		this.setLiveActive(true);
 		await Promise.race([statusTask.catch(() => undefined), quickRelease]);
-	}
-
-	async loadSignalOutcomes() {
-		try {
-			const res = await fetch('/api/scanner/forward-evaluations?pageSize=50');
-			const data = await res.json();
-			if (!data.success) return;
-			const rows = data.evaluations || [];
-			const tbody = document.getElementById('scanner-outcome-body');
-			if (!tbody) return;
-			const deduped = new Map();
-			rows
-				.filter((item) => item.outcome)
-				.forEach((item) => {
-					const key = item.id || JSON.stringify([item.symbol, item.timestamp, item.decision, item.candidate?.marketData?.priceSource]);
-					const existing = deduped.get(key);
-					if (!existing || Number(item.timestamp || 0) > Number(existing.timestamp || 0)) deduped.set(key, item);
-				});
-			const withOutcome = Array.from(deduped.values()).sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
-			const summary = document.getElementById('scanner-outcome-summary');
-			if (summary) summary.textContent = `最近 ${withOutcome.length} 条，已结算 ${withOutcome.filter(item => item.outcome?.status === 'resolved').length} 条`;
-			tbody.innerHTML = withOutcome.length
-				? withOutcome
-						.slice(0, 30)
-						.map((item) => {
-							const outcome = item.outcome || {};
-							const success = outcome.success === true;
-							const status = outcome.status || '-';
-							const formatMetric = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value).toFixed(3) : '—';
-							const reason = outcome.evidence?.reason || '';
-							return `
-          <tr>
-            <td>${this.escapeHtml(this.formatTime(item.timestamp))}</td>
-            <td>${this.escapeHtml(item.symbol || '-')}</td>
-            <td>${this.escapeHtml(item.decision || '-')}</td>
-            <td>${formatMetric(outcome.returnPct)}</td>
-            <td>${formatMetric(outcome.mfePct)}</td>
-            <td>${formatMetric(outcome.maePct)}</td>
-            <td title="${this.escapeHtml(reason)}">${success ? '方向命中' : this.escapeHtml(status)}${reason ? `：${this.escapeHtml(reason)}` : ''}</td>
-          </tr>
-        `;
-						})
-						.join('')
-				: '<tr><td colspan="7" style="text-align:center;">暂无前瞻样本明细</td></tr>';
-		} catch (e) {
-			console.error('加载前瞻样本明细失败:', e);
-		}
-	}
-
-	async loadSignalAttribution() {
-		try {
-			const query = new URLSearchParams();
-			const limit = Number(this.attributionPageSize || 100);
-			const page = Math.max(1, Number(this.attributionPage || 1));
-			query.set('limit', String(limit));
-			query.set('offset', String((page - 1) * limit));
-			if (this.attributionFilters.symbol) query.set('symbol', this.attributionFilters.symbol);
-			if (this.attributionFilters.route) query.set('route', this.attributionFilters.route);
-			const res = await fetch(`/api/scanner/signal-attribution?${query.toString()}`);
-			const data = await res.json();
-			if (!data.success) return;
-			const attribution = data.attribution || {};
-			const stats = attribution.stats || {};
-			const recent = attribution.recent || [];
-			const total = Number(attribution.total || recent.length || 0);
-			const totalPages = Math.max(1, Math.ceil(total / limit));
-			if (this.attributionPage > totalPages) {
-				this.attributionPage = totalPages;
-				return this.loadSignalAttribution();
-			}
-			const symbolFilter = (this.attributionFilters.symbol || '').replace(/[_-]?USDT$/, '');
-			const routeFilter = this.attributionFilters.route || '';
-			const filteredRecent = recent.filter((item) => {
-				const symbol = String(item.symbol || '')
-					.toUpperCase()
-					.replace(/[_-]?USDT$/, '');
-				if (symbolFilter && symbol !== symbolFilter) return false;
-				if (routeFilter && item.route !== routeFilter) return false;
-				return true;
-			});
-			const statsEl = document.getElementById('scanner-attribution-stats');
-			if (statsEl) {
-				const entries = Object.entries(stats)
-					.sort((a, b) => Number(b[1]) - Number(a[1]))
-					.slice(0, 8);
-				const labels = attribution.statsLabels || {};
-				statsEl.innerHTML = entries.length
-					? entries
-							.map(
-								([key, count]) => `
-          <div class="stat-row"><span class="stat-label" title="${this.escapeHtml(key)}">${this.escapeHtml(labels[key] || key)}</span><span class="stat-val">${count}</span></div>
-        `,
-							)
-							.join('')
-					: '<div class="stat-row"><span class="stat-label">归因状态</span><span class="stat-val">暂无数据</span></div>';
-			}
-			const summary = document.getElementById('scanner-attribution-summary');
-			if (summary) summary.textContent = `第 ${this.attributionPage}/${totalPages} 页 / 当前 ${filteredRecent.length} 条 / 总计 ${total} 条`;
-			const pageInfo = document.getElementById('scanner-attribution-page-info');
-			if (pageInfo) pageInfo.textContent = `第 ${this.attributionPage} / ${totalPages} 页，共 ${total} 条`;
-			const prev = document.getElementById('scanner-attribution-prev');
-			const next = document.getElementById('scanner-attribution-next');
-			if (prev) prev.disabled = this.attributionPage <= 1;
-			if (next) next.disabled = this.attributionPage >= totalPages;
-			const tbody = document.getElementById('scanner-attribution-body');
-			if (tbody) {
-				tbody.innerHTML = filteredRecent.length
-					? filteredRecent
-							.map(
-								(item) => `
-          <tr>
-            <td>${this.escapeHtml(this.formatTime(item.timestamp))}</td>
-            <td>${this.escapeHtml(item.symbol || '-')}</td>
-            <td>${this.escapeHtml(item.grade || '-')}</td>
-            <td title="${this.escapeHtml(item.route || '-')}">${this.escapeHtml(item.routeLabel || item.route || '-')}</td>
-            <td title="${this.escapeHtml([item.reasonCode, item.reason].filter(Boolean).join('：'))}">${this.escapeHtml(item.reasonLabel || item.reasonCode || item.reason || '-')}</td>
-          </tr>
-        `,
-							)
-							.join('')
-					: '<tr><td colspan="5" style="text-align:center;">暂无归因记录</td></tr>';
-			}
-		} catch (e) {
-			console.error('加载信号归因失败:', e);
-		}
 	}
 
 	setLiveActive(active) {
@@ -688,6 +374,8 @@ class ScannerManager {
 			this.startLiveUpdates();
 			return;
 		}
+		const diagnostics = document.getElementById('scan-diagnostics');
+		if (diagnostics) diagnostics.open = false;
 		this.stopLiveUpdates();
 	}
 
@@ -945,6 +633,278 @@ class ScannerManager {
 	/**
 	 * 更新扫描器状态
 	 */
+	bindDiscoveryInspector() {
+ const $=id=>document.getElementById(id);
+ const host=$("discovery-inspector");
+ if(!host||host.dataset.bound)return;
+ host.dataset.bound="true";
+ const route=$("di-route"),batch=$("di-batch"),input=$("di-symbol"),body=$("di-result");
+ const t=(zh,en)=>document.documentElement.lang.startsWith("en")?en:zh;
+ const node=(tag,parent,text,cls)=>{
+   const el=document.createElement(tag);
+   if(cls)el.className=cls;
+   el.textContent=text??"";
+   parent.append(el);return el;
+ };
+ const display=value=>Number.isFinite(value)?value.toLocaleString(document.documentElement.lang,{maximumFractionDigits:8}):"—";
+ const labels={scanner:"扫描器",filter:"过滤",filtered:"被过滤",passed:"通过",signal:"信号",liquidity_blocked:"流动性受限",volume:"成交额",trend:"趋势",paper:"模拟",evaluated:"已评估",pool:"粗筛",ticker:"行情",request:"请求",limiter_wait:"限流等待",limited:"触发限流",not_observed:"本批未观察",observed:"仅观察",policy_eligible:"通过名单",read_only:"只读",selected:"已入选",explicit_deny:"明确禁止",outside_allowlist:"名单外",outside_scope:"范围外",ranking:"排名截断",limit:"容量截断",outside_pool:"候选池外",stale_price:"价格过期",stale_quote:"盘口过期",spread_exceeded:"价差超限",missing_quote:"缺少盘口",insufficient_turnover:"成交额不足",temporarily_unavailable:"暂不可用",manage_only:"仅管理",instrument_unverified:"未核验",unverified_batch:"批次未核验",catalog_unavailable:"目录不可用",catalog_empty:"空目录",strategy:"策略读取",completed:"已评估",dispatched:"已传入",deadline:"预算耗尽",recommended:"已推荐",quote_budget:"补齐预算耗尽",basic_gate:"基础门槛未过",failed:"评估失败",missing_turnover:"缺少成交额",invalid_quote:"无效盘口"};
+ Object.assign(labels,{
+   testnet:"测试网",live:"实盘",dry_run:"模拟",gainers:"涨幅榜",losers:"跌幅榜",new:"新上市",
+   default:"通用",other:"其他",exchangeInfo:"合约信息",account:"账户",funding:"资金费",candles:"K 线",book:"盘口",misses:"未命中",hits:"命中",joined:"合并请求",quality:"质量检查",standalone:"独立量化",portfolio:"AI 组合",quant:"量化",requests:"请求",market:"行情",position:"持仓",depth:"深度",order:"委托",watch:"自选",new_listings:"新上市",range_reversion:"区间均值回归",trend_pullback:"趋势回踩",volatility_breakout:"放量突破"
+ });
+ const englishLabels={testnet:"Testnet",live:"Live",selected:"Selected",policy_eligible:"On list",volume:"Turnover",gainers:"Top gainers",losers:"Top losers",explicit_deny:"Blocked",manage_only:"Manage only",outside_allowlist:"Outside allowlist",limiter_wait:"Rate limit wait",exchangeInfo:"Contract details"};
+ const label=k=>typeof k==="string"&&k?t(Object.hasOwn(labels,k)?labels[k]:k,Object.hasOwn(englishLabels,k)?englishLabels[k]:k.replaceAll("_"," ")):"—";
+ let serial=0, redraw;
+ document.addEventListener("quant:locale",()=>{
+   redraw?.();
+   for(const el of document.querySelectorAll("#tab-scan .signal-card-time[data-at]")){
+     el.textContent=this.signalCardTime(Number(el.dataset.at));
+   }
+   if(this.discoverySnapshot)this.renderDiscoveryAudit(...this.discoverySnapshot);
+ });
+ async function load(offset=0,paging=false){
+ const request=++serial;
+ const name=route.value,symbol=input.value.trim().toUpperCase(),chosen=batch.value;
+ const q=new URLSearchParams({assetClass:name==="equity"?"tokenized_equity_derivative":"crypto_perp",consumer:name,limit:"12",offset:String(offset),costs:"1"});
+ if(chosen)q.set("batchId",chosen);
+ if(symbol)q.set("instrumentId",symbol);
+ if(name==="watch")q.set("action","observe");
+ redraw=()=>{body.textContent=t("正在读取…","Loading…")};
+ redraw();
+ try{
+ const res=await fetch("/api/market-discovery/"+(symbol?"explain":"candidates")+"?"+q,{headers:window.scannerManager.getAuthHeaders(),cache:"no-store"});
+ const d=await res.json();
+ if(serial!==request)return;
+ if(!res.ok||!d.success){batch.value="";throw Error(d.error||"unavailable")}
+ redraw=()=>{
+ const expanded=body.querySelector(".di-cost")?.open;
+ body.replaceChildren();
+ batch.replaceChildren(new Option(t("最近批次","Latest batch"),""));
+ for(const b of d.batches)batch.add(new Option(new Date(b.at).toLocaleTimeString(document.documentElement.lang,{hour12:false})+" · "+b.count,b.id));
+ batch.disabled=!d.batches.length;
+ batch.value=chosen;
+ const summary=node("div",body,"","di-summary");
+ const [exchange,network]=String(d.scope||"").split(":");
+ const venue=node("strong",summary,exchange.toUpperCase());
+ venue.title=d.scope+" · "+t("准入版本 ","Policy revision ")+d.revision;
+ node("span",summary,label(network),"di-network").dataset.network=network;
+ node("span",summary,d.at?new Date(d.at).toLocaleString(document.documentElement.lang) :t("暂无批次","No batch"),"di-time");
+ const counts=node("div",summary,"","di-counts");
+ const stat=(caption,value)=>{const item=node("span",counts,caption);node("b",item,display(value))};
+ stat(symbol?t("查询结果","Matches"):t("共","Total"),d.total);
+ if(d.coverage?.selected!=null)stat(t("本批入选","Batch picks"),d.coverage.selected);
+ if(d.coverage?.completed!=null && !["pool","watch"].includes(name))stat(t("本批已评估","Evaluated"),d.coverage.completed);
+ const info=name==="watch"
+   ? t("自选只显示最近的粗筛行情，不增加交易权限。","Watchlists use recent quotes and do not grant trading permissions.")
+   : t("批次结果记录当时的筛选情况。当前准入只检查合约目录和名单。","Batch results reflect the original scan. Current access checks the contract directory and lists only.");
+ node("p",body,info,"di-note");
+ const list=node("div",body,"","di-list");
+ list.setAttribute("role","table");
+ list.setAttribute("aria-label",route.selectedOptions[0].text);
+ const names=[t("标的","Symbol"),t("价格","Price"),t("行情距今","Quote age"),t("价差","Spread"),t("来源","Source"),t("批次结果","Batch result"),t("当前准入","Access")];
+ const head=node("div",list,"","di-row di-heading");
+ head.setAttribute("role","row");
+ names.forEach(n=>node("span",head,n).setAttribute("role","columnheader"));
+ const status=(cell,key)=>{
+   const tag=node("span",cell,label(key),"di-tag");
+   tag.dataset.tone=["selected","passed","policy_eligible","recommended","completed"].includes(key)?"good":
+     ["explicit_deny","failed","catalog_unavailable","invalid_quote","instrument_unverified","temporarily_unavailable","deadline"].includes(key)?"warn":"muted";
+ };
+ for(const r of d.rows){
+   const line=node("div",list,"","di-row");
+   line.setAttribute("role","row");
+   const cells=names.map((name,i)=>{
+     const cell=node("div",line,"","di-cell");
+     cell.dataset.label=name;
+     cell.setAttribute("role",i===0?"rowheader":"cell");
+     return cell;
+   });
+   node("span",cells[0],r.rank?"#"+r.rank:"—","di-rank");
+   node("strong",cells[0],r.symbol);
+   cells[1].textContent=display(r.price);
+   cells[2].textContent=r.ageMs==null?"—":display(Math.round(r.ageMs/1000))+t(" 秒","s");
+   cells[3].textContent=r.spreadBps==null?"—":r.spreadBps.toFixed(2)+" bps";
+   cells[4].textContent=(r.sources||[]).map(label).join(" · ")||"—";
+   status(cells[5],r.reason);
+   status(cells[6],r.access);
+   const detail=[...(r.events||[]).map(e=>[e.strategy,e.execution,e.status].map(label).join(" / ")),...(r.orders||[]).map(o=>t("委托 ","Order ")+label(o))];
+   if(detail.length)node("small",line,detail.join(" · ")).setAttribute("role","cell");
+ }
+ if(!d.rows.length){
+   list.remove();
+   node("p",body,t("暂无记录。请核对观察名单、采集模式和订阅状态。","No records. Check watchlist, discovery mode and feed subscriptions."),"di-empty");
+ }
+ if(offset>0||offset+12<d.total){
+   const pages=node("div",body,"","di-pages");
+   node("span",pages,(offset+1)+"–"+(offset+d.rows.length)+" / "+d.total);
+   const pinned=d.id;
+   for(const [text,next] of [[t("上一页","Previous"),offset-12],[t("下一页","Next"),offset+12]]){
+     const btn=node("button",pages,text,"cyber-btn");
+     btn.type="button";btn.disabled=next<0||next>=d.total;
+     btn.onclick=()=>{if(pinned&&!batch.disabled)batch.value=pinned;load(next,true)};
+   }
+ }
+ const costs=node("details",body,"","di-cost");
+ costs.open=!!expanded;
+ const entries=Object.entries(d.costs||{});
+ node("summary",costs,t("请求次数与耗时","Requests and latency"));
+ if(entries.length){
+   const grid=node("div",costs,"","di-cost-grid");
+   const titles=[t("调用模块","Consumer"),t("数据源","Source"),t("请求类型","Type"),t("事件","Event"),t("累计次数","Count"),t("本批次数","This batch"),t("P95 耗时","P95 latency")];
+   const header=node("div",grid,"","di-metric di-heading");
+   titles.forEach(n=>node("span",header,n));
+   for(const [key,val] of entries){
+     const [owner,source,kind,event]=key.split("|");
+     const row=node("div",grid,"","di-metric");
+     [label(owner),(source||"—").toUpperCase(),label(kind),label(event),display(val.count),display(d.batchCosts?.[key]),display(val.p95Ms)+" ms"].forEach((v,i)=>{
+       node("span",row,v).dataset.label=titles[i];
+     });
+   }
+ }else node("p",costs,t("尚无统计","No measurements yet"),"di-empty");
+ };
+ redraw();
+ if(paging) {
+   const summary=body.querySelector(".di-summary");
+   summary.tabIndex=-1;
+   summary.focus({preventScroll:true});
+   summary.scrollIntoView({block:"start"});
+ }
+ }catch(e){if(serial===request){redraw=()=>{body.textContent=t("读取失败，请重新查询","Reload required")+" · "+e.message};redraw()}}
+ }
+ host.addEventListener("toggle",()=>{if(host.open)load()});
+ route.onchange=()=>{batch.value="";input.value="";load()};
+ batch.onchange=()=>load();
+ $("di-run").onclick=()=>load();
+ input.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();load()}};
+}
+
+	signalCardTime(at) {
+		return new Date(at).toLocaleString(document.documentElement.lang, {
+			month: '2-digit',
+			day: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+		});
+	}
+
+	renderDiscoveryAudit(data, diagnostics) {
+		this.discoverySnapshot=[data,diagnostics];
+		const host = document.getElementById('discovery-audit');
+		if (!host) return;
+		host.hidden = !data || data.mode === 'legacy';
+		const body = host.querySelector('.discovery-audit-body');
+		body.replaceChildren();
+		if (host.hidden) return;
+		const en = document.documentElement.lang.startsWith('en');
+		const tr = (zh, english) => en ? english : zh;
+		const rows = data.batches || [];
+		const total = key => rows.reduce((n, row) => n + row[key], 0);
+		const summary = host.querySelector('summary');
+		if (data.mode === 'shared') {
+			const names = {
+				scanner: tr('扫描器事件', 'Scanner events'),
+				standalone: tr('独立调度', 'Standalone scheduler'),
+				quant: tr('多策略量化', 'Multi-strategy quant'),
+				scannerSignal: tr('扫描信号', 'Scanner signals'),
+				portfolio: tr('组合事件', 'Portfolio events'),
+			};
+			const reason = {
+				handover_timeout: tr('交接超时，量化暂停。请核对在途订单。', 'Handover timed out. Quant paused. Check pending orders.'),
+				waiting_for_clearance: tr('量化暂停，等待总开关或订单核对。', 'Quant paused pending trading enablement or order reconciliation.'),
+			};
+			const consumers = data.consumers.map(key => names[key] || key);
+			host.dataset.alert = String(!!data.blocked);
+			const parts = (target, values) => {
+				target.replaceChildren();
+				for (const text of values.filter(Boolean)) {
+					const node = document.createElement('span');
+					node.textContent = text;
+					target.append(node);
+				}
+			};
+			parts(summary, [tr('市场发现 · 共享采集','Market discovery · Shared'),
+				consumers.length ? tr('采集中','Collecting') : tr('无采集订阅','No feed subscribers'),
+				tr('量化来源','Quant source')+' · '+(names[data.owner] || tr('未分配','Unassigned')),
+				data.blocked ? tr('已暂停','Paused') : data.busy ? tr('评估中','Evaluating') : '']);
+			const row = text => {
+				const div = document.createElement('div');
+				if (Array.isArray(text)) parts(div,text);
+				else div.textContent = text;
+				body.append(div);
+			};
+			if (data.blocked) row(reason[data.blocked] || data.blocked);
+			row(tr('行情订阅','Feed subscribers')+' · '+(consumers.join(' / ') || tr('无','None')));
+			row([data.source === 'binance_mainnet' ? tr('币安主网行情','Binance mainnet quotes') : tr('执行环境行情','Execution network quotes'),
+				data.network === 'testnet' ? tr('测试网执行','Testnet execution') : tr('主网执行','Mainnet execution'),
+				data.profile==='compat-v1'?tr('兼容模式','Compatibility'):data.profile==='quality-v1'?tr('质量筛选','Quality filter'):data.profile, tr('调度代次','Generation')+' '+data.generation]);
+			const {quality:q, archive:a}=diagnostics||{};
+			if(data.profile==='quality-v1'){
+				if(data.tiered===false){
+                    host.dataset.alert='true';
+                    row(tr('分层扫描已关闭，动态候选暂停。启用分层扫描后重新核验。','Tiered scanning is off. Dynamic candidates are paused until a verified scan.'));
+                }else if(!q)row(tr('等待动态候选质量样本','Waiting for dynamic candidates'));
+				else{
+					const status={available:tr('已核验','Verified'),empty:tr('有效空目录','Empty'),unavailable:tr('不可用','Unavailable')};
+					if(q.directory!=='available')host.dataset.alert='true';
+					row([tr('最近粗筛','Last scan')+' '+new Date(q.at).toLocaleTimeString(),tr('合约目录','Directory')+' · '+status[q.directory],
+						tr('质量合格 / 观察','Quality / observed')+' '+q.eligible+' / '+q.observed,
+						tr('入选','Selected')+' '+q.actual.length]);
+					row([tr('盘口补齐 / 请求','Books filled / requested')+' '+q.budget.filled+' / '+q.budget.requested,
+						tr('预算跳过','Budget skips')+' '+q.budget.skipped.length,
+						tr('对比兼容版','vs compat')+' +'+q.added.length+' −'+q.removed.length]);
+				}
+			}
+			if(a){
+				if(a.dropped)host.dataset.alert='true';
+				row([tr('发现归档','Discovery archive')+' · '+(a.enabled?tr('已开启','On'):tr('已关闭','Off')),
+					a.enabled&&tr('已写入','Written')+' '+a.written,a.dropped?tr('记录缺口','Dropped')+' '+a.dropped:'']);
+			}
+			return;
+		}
+		const unavailable = data.mode !== 'shadow';
+		host.dataset.alert = String(unavailable || !!(total('mismatches') || total('errors')));
+		summary.textContent = unavailable ? tr('市场发现状态不可用','Discovery status unavailable') :
+			[tr('市场发现 · 影子对照','Market discovery · Shadow'),
+			total('samples') ? tr(`已对照 ${total('samples')} 批`,`${total('samples')} compared`) : tr('暂无样本','No samples'),
+			tr(`差异 ${total('mismatches')} · 失败 ${total('errors')}`,`${total('mismatches')} mismatches · ${total('errors')} errors`)].join('　');
+		if (unavailable) return;
+		const line = (parent, text, tag = 'div') => {
+			const node = document.createElement(tag);
+			node.textContent = text;
+			parent.append(node);
+			return node;
+		};
+		line(body, [data.source, tr('准入版本','Policy revision')+' '+data.revision,
+			tr('复用现有行情，影子结果不参与交易','Uses existing quotes. Shadow results do not trade.')].join(' · '));
+		const names = {pool:tr('粗筛池','Pool'),scanner:tr('扫描器','Scanner'),
+			standalone:tr('独立调度','Standalone'),portfolio:tr('组合事件','Portfolio')};
+		for (const row of rows) {
+			const v = row.latest;
+			if (!v) continue;
+			const counts = [names[row.route], new Date(v.at).toLocaleTimeString(), '#' + v.batchId];
+			if (v.status === 'error') counts.push(tr('准备失败','Preparation failed'));
+			else counts.push(tr('正式列表','Formal list')+' '+v.formal.length);
+			if (v.called) counts.push(tr('量化入参','Quant inputs')+' '+v.formal.length,
+				tr('完成评估','Evaluated')+' '+v.evaluated.length);
+			if (v.deadline || v.failed) counts.push(v.failed ? tr('调用失败','Call failed') : tr('读取超时','Read timeout'));
+			const section = line(body, counts.join(' · '));
+			if (v.diff.length) line(section, tr('差异','Differences')+' · '+v.diff.join(', '),'small');
+			if (v.items.length) line(section, tr('影子列表','Shadow list')+' · '+v.items.map(i =>
+				i.symbol+(i.sources?.length ? ' ('+i.sources.join('/')+')' : '')).join(', '),'small');
+			if (v.diff.length) line(section, tr('正式列表','Formal list')+' · '+v.formal.join(', '),'small');
+			const reasons = {outside_scope:tr('范围外','Outside scope'),outside_pool:tr('池外','Outside pool'),
+				limit:tr('截断','Limit'),ranking:tr('排名','Ranking'),basic_gate:tr('基础过滤','Basic filter')};
+			for (const [key,label] of Object.entries(reasons)) {
+				const excluded = Object.keys(v.excluded).filter(symbol=>v.excluded[symbol]===key);
+				if (excluded.length) line(section, label+' '+excluded.length+' · '+excluded.slice(0,8).join(', ')+(excluded.length>8?' …':''),'small');
+			}
+		}
+		const c = data.candles;
+		if (c) line(body, tr('进程累计 K 线缓存','Process candle cache')+' · '+
+			tr(`命中 ${c.hits} · 合并 ${c.joined} · 加载 ${c.fetches}`,`${c.hits} hits · ${c.joined} joined · ${c.fetches} loads`));
+	}
+
 	async updateStatus() {
 		if (this._statusLoading) return;
 		this._statusLoading = true;
@@ -957,6 +917,7 @@ class ScannerManager {
 			}
 
 			const stats = data.status;
+			this.renderDiscoveryAudit(stats.discovery,stats.discoveryDiagnostics);
 			const portfolioSource = stats.portfolioSource === true;
 			const title = document.getElementById('scanner-title');
 			if (title) window.QuantI18n.bind(title, portfolioSource ? '组合行情扫描' : '独立扫描交易');
@@ -976,14 +937,11 @@ class ScannerManager {
             this.updateElement('scanner-s-signals', stats.signals?.signalsByGrade?.S || 0);
             this.updateElement('scanner-a-signals', stats.signals?.signalsByGrade?.A || 0);
 			this.updateElement('scanner-enabled-filters', stats.filterRegistry?.enabled || 0);
-			const forwardWait = stats.signalAggregator?.aggregator?.forwardWaitTotal || 0;
-			const forwardBlocked = stats.signalAggregator?.aggregator?.forwardBlockedTotal || 0;
+			const forwardWait = stats.signalAggregator?.aggregator?.forwardWaitTotal ?? '—';
+			const forwardBlocked = stats.signalAggregator?.aggregator?.forwardBlockedTotal ?? '—';
 			this.updateElement('scanner-forward-wait', forwardWait);
 			this.updateElement('scanner-forward-blocked', forwardBlocked);
-			await this.updateForwardCalibration(forwardWait, forwardBlocked);
 			this.renderDirectOpenRankingStatus(stats.directOpenRanking);
-			this.loadPositionCycleCandidates({ silent: true }).catch((error) => console.warn('刷新中长周期候选池失败:', error));
-			this.loadExecutionFunnel({ silent: true }).catch((error) => console.warn('刷新执行漏斗失败:', error));
 
 			// 更新按钮状态
 			const startBtn = document.getElementById('scanner-start-btn');
@@ -1529,28 +1487,6 @@ class ScannerManager {
 		this.setShortCycleStatusTone('short-cycle-loss-pressure', remainingMs > 0 ? 'danger' : 'good');
 	}
 
-	async loadPositionCycleCandidates(options = {}) {
-		const now = Date.now();
-		const force = options.force === true;
-		if (!force && this._positionCandidatesLoading) return;
-		if (!force && this._lastPositionCandidatesLoadAt && now - this._lastPositionCandidatesLoadAt < 15000) return;
-		this._positionCandidatesLoading = true;
-		try {
-			const response = await fetch('/api/scanner/position-cycle-candidates?limit=12');
-			const data = await response.json();
-			if (!data.success) {
-				if (!options.silent) this.showToast('SCANNER', data.message || '中长周期候选池加载失败', 'error');
-				return;
-			}
-			this._lastPositionCandidatesLoadAt = Date.now();
-			this.renderPositionCycleCandidates(data);
-		} catch (error) {
-			if (!options.silent) console.error('加载中长周期候选池失败:', error);
-		} finally {
-			this._positionCandidatesLoading = false;
-		}
-	}
-
 	renderPositionCycleCandidates(data = {}) {
 		const stats = data.stats || {};
 		const candidates = Array.isArray(data.candidates) ? data.candidates : [];
@@ -1619,97 +1555,141 @@ class ScannerManager {
 			.join('');
 	}
 
-	applyPositionCycleCandidateCollapsedState() {
-		const panel = document.getElementById('position-cycle-candidate-panel');
-		const caret = document.getElementById('position-cycle-candidate-caret');
-		if (panel) panel.classList.toggle('collapsed', this.positionCycleCandidateCollapsed);
-		if (caret) caret.textContent = this.positionCycleCandidateCollapsed ? '展开' : '收起';
-	}
-
-	togglePositionCycleCandidatePanel() {
-		this.positionCycleCandidateCollapsed = !this.positionCycleCandidateCollapsed;
-		this.applyPositionCycleCandidateCollapsedState();
-	}
-
-	applyForwardCalibrationCollapsedState() {
-		const panel = document.getElementById('forward-calibration-panel');
-		const caret = document.getElementById('forward-calibration-caret');
-		if (panel) panel.classList.toggle('collapsed', this.forwardCalibrationCollapsed);
-		if (caret) caret.textContent = this.forwardCalibrationCollapsed ? '展开' : '收起';
-	}
-
-	toggleForwardCalibrationPanel() {
-		this.forwardCalibrationCollapsed = !this.forwardCalibrationCollapsed;
-		if (!this.forwardCalibrationCollapsed) void this.loadSignalOutcomes();
-		this.applyForwardCalibrationCollapsedState();
-	}
-
-	applyExecutionFunnelCollapsedState() {
-		const panel = document.getElementById('scanner-execution-funnel-panel');
-		const caret = document.getElementById('scanner-execution-funnel-caret');
-		if (panel) panel.classList.toggle('collapsed', this.executionFunnelCollapsed);
-		if (caret) caret.textContent = this.executionFunnelCollapsed ? '展开' : '收起';
-	}
-
-	toggleExecutionFunnelPanel() {
-		this.executionFunnelCollapsed = !this.executionFunnelCollapsed;
-		this.applyExecutionFunnelCollapsedState();
-		if (!this.executionFunnelCollapsed) this.loadExecutionFunnel({ force: true });
-	}
-
-	applyAttributionCollapsedState() {
-		const panel = document.getElementById('scanner-attribution-panel');
-		const caret = document.getElementById('scanner-attribution-caret');
-		if (panel) panel.classList.toggle('collapsed', this.attributionCollapsed);
-		if (caret) caret.textContent = this.attributionCollapsed ? '展开' : '收起';
-	}
-
-	toggleAttributionPanel() {
-		this.attributionCollapsed = !this.attributionCollapsed;
-		this.applyAttributionCollapsedState();
-	}
-
-	updateForwardCalibrationSummary(wait, blocked, hitRateText) {
-		const summary = document.getElementById('forward-calibration-summary');
-		if (summary) summary.textContent = `等待 ${wait} / 阻止 ${blocked} / 命中 ${hitRateText || '--'}`;
-	}
-
-	async loadExecutionFunnel(options = {}) {
-		const now = Date.now();
-		const force = options.force === true;
-		if (this.executionFunnelCollapsed && !force) {
-			if (!this._lastExecutionFunnelLoadAt) {
-				const summary = document.getElementById('scanner-execution-funnel-summary');
-				if (summary) summary.textContent = '展开后加载所选时间窗口的完整执行漏斗；统计不会截断。';
-			}
-			return;
-		}
-		if (!force && this._executionFunnelLoading) return;
-		if (!force && this._lastExecutionFunnelLoadAt && now - this._lastExecutionFunnelLoadAt < 30000) return;
-		this._executionFunnelLoading = true;
-		try {
-			const filters = this.executionFunnelFilters || {};
-			const query = new URLSearchParams();
-			query.set('hours', String(filters.hours || 24));
-			query.set('limit', '160');
-			if (filters.symbol) query.set('symbol', filters.symbol);
-			if (filters.route) query.set('route', filters.route);
-			if (filters.reasonCode) query.set('reasonCode', filters.reasonCode);
-			const res = await fetch(`/api/scanner/execution-funnel?${query.toString()}`);
+	bindScanDiagnostics() {
+		const byId = id => document.getElementById(id);
+		const root = byId('scan-diagnostics');
+		if (!root || root.dataset.bound) return;
+		root.dataset.bound = 'true';
+		const trace = byId('scanner-execution-funnel-panel');
+		const performance = byId('sd-performance');
+		const read = async (url, signal) => {
+			const res = await fetch(url, { signal, headers: this.getAuthHeaders(), cache: 'no-store' });
 			const data = await res.json();
-			if (!data.success) {
-				this.renderLifecycleCosts(null);
-				if (!options.silent) this.showToast('SCANNER', data.message || '执行漏斗加载失败', 'error');
-				return;
+			if (!res.ok || !data.success) throw Error('diagnostics_unavailable');
+			return data;
+		};
+		// Independent requests: closing any ancestor invalidates the section snapshot.
+		const bind = (panel, result, status, load) => {
+			let controller;
+			let snapshot;
+			document.addEventListener('quant:locale', () => {
+				if (snapshot && !panel.closest('details:not([open])')) snapshot();
+			});
+			const refresh = async ({ defer = false } = {}) => {
+				snapshot = null;
+				controller?.abort();
+				result.hidden = true;
+				status.textContent = '';
+				if (defer || panel.closest('details:not([open])')) return;
+				const current = new AbortController();
+				controller = current;
+				status.textContent = '正在读取…';
+				try {
+					const render = await load(current.signal);
+					if (current.signal.aborted || panel.closest('details:not([open])')) return;
+					render();
+					snapshot = render;
+					result.hidden = false;
+					status.textContent = '';
+				} catch {
+					if (!current.signal.aborted) {
+						current.abort();
+						status.textContent = '读取失败，请重新展开或刷新。';
+					}
+				}
+			};
+			panel.addEventListener('toggle', refresh);
+			return refresh;
+		};
+		for (const parent of [root, trace, performance]) {
+			parent.addEventListener('toggle', () => {
+				if (!parent.open) parent.querySelectorAll('details[open]').forEach(child => child.open = false);
+			});
+		}
+		const refresh = bind(trace, byId('sd-results'), byId('scanner-execution-funnel-summary'), async signal => {
+			const query = new URLSearchParams({ hours: byId('scanner-funnel-hours').value, limit: '160' });
+			for (const [key, name] of [['symbol','symbol'], ['route','route'], ['reasonCode','reason']]) {
+				const value = byId('scanner-funnel-' + name + '-filter').value.trim();
+				if (value) query.set(key, key === 'symbol' ? value.toUpperCase() : value);
 			}
-			this._lastExecutionFunnelLoadAt = Date.now();
-			this.renderExecutionFunnel(data.funnel || {});
-		} catch (e) {
-				this.renderLifecycleCosts(null);
-			console.error('加载执行漏斗失败:', e);
-			if (!options.silent) this.showToast('NETWORK ERROR', '执行漏斗加载失败: ' + e.message, 'error');
-		} finally {
-			this._executionFunnelLoading = false;
+			const { funnel } = await read('/api/scanner/execution-funnel?' + query, signal);
+			if (!funnel?.totals) throw Error('missing_funnel');
+			return () => this.renderExecutionFunnel(funnel);
+		});
+		const controls = trace.querySelector('.sd-controls');
+		let timer;
+		const run = () => { clearTimeout(timer); refresh(); };
+		controls.querySelector('button').addEventListener('click', run);
+		controls.querySelectorAll('select').forEach(el => el.addEventListener('change', run));
+		for (const input of controls.querySelectorAll('input')) {
+			input.addEventListener('input', () => {
+				clearTimeout(timer);
+				refresh({ defer: true });
+				timer = setTimeout(run, 350);
+			});
+			input.addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
+		}
+		trace.addEventListener('toggle', () => clearTimeout(timer));
+		const nested = (id, load) => {
+			const panel = byId(id);
+			bind(panel, panel.querySelector(':scope > div'), panel.querySelector('[role=status]'), load);
+		};
+		nested('sd-candidates', async signal => {
+			const data = await read('/api/scanner/position-cycle-candidates?limit=12', signal);
+			return () => this.renderPositionCycleCandidates(data);
+		});
+		nested('sd-engines', async signal => {
+			const { diagnostics } = await read('/api/ops/diagnostics', signal);
+			const stats = id => diagnostics?.channels?.find(ch => ch.id === id)?.funnel24h;
+			const trend = stats('midterm_4h'), ai = stats('portfolio_ai');
+			return () => this.renderScanMetrics(byId('sd-engines').querySelector('.sd-metrics'), [
+				['4H 事件', trend?.evaluated], ['4H 挂单或成交事件', trend?.executed],
+				['组合 AI 决策轮次', ai?.evaluated], ['已执行或已结算轮次', ai?.executed],
+			]);
+		});
+	}
+
+	renderScanMetrics(target, metrics) {
+		target.replaceChildren();
+		for (const [name, value] of metrics) {
+			const cell = document.createElement('div');
+			const label = document.createElement('span');
+			label.textContent = name;
+			const number = document.createElement('strong');
+			number.textContent = Number.isFinite(value) ? value.toLocaleString(document.documentElement.lang) : '—';
+			cell.append(label, number);
+			target.append(cell);
+		}
+	}
+
+	scanEventLabel(code, label) {
+		const names = {
+			aggregation_reject: '信号聚合未通过',
+			structure_found: '检测到价格结构',
+			opposing_direction_evidence: '多空方向证据冲突',
+			insufficient_direction_evidence: '方向证据不足',
+			no_primary_structure_summary: '未发现主要结构',
+			aggregator_insufficient_signal_layer: '信号层级不足',
+			degrade: '降级',
+		};
+		if (Object.hasOwn(names, code)) return names[code];
+		return label && !label.startsWith('未归类') ? label : code || label || '—';
+	}
+
+	renderScanBreakdown(id, rows, field) {
+		const host = document.getElementById(id);
+		host.replaceChildren();
+		const ranked = [...(rows || [])].sort((a,b) => b.count - a.count).slice(0, 5);
+		if (!ranked.length) host.textContent = '暂无记录';
+		for (const row of ranked) {
+			const line = document.createElement('div');
+			const label = document.createElement('span');
+			label.textContent = this.scanEventLabel(row[field], row.label);
+			if (row[field]) label.title = row[field];
+			const count = document.createElement('b');
+			count.textContent = row.count ?? '—';
+			line.append(label, count);
+			host.append(line);
 		}
 	}
 
@@ -1865,7 +1845,7 @@ class ScannerManager {
 		if (cohortSummary) {
 			const cohort = funnel.scannerSignalCohort;
 			cohortSummary.textContent = cohort
-				? `扫描信号队列：${cohort.signalCount} 个信号，${cohort.signalsWithRecordedEntry} 个通过中期候选关联到开仓，${cohort.candidateOnly} 个仅关联候选，${cohort.noLinkedCandidate} 个未关联候选，${cohort.ambiguous} 个关联有歧义。结果观察至 ${new Date(cohort.window.outcomesUntil).toLocaleString()}。未关联不等于拒绝；此队列不覆盖量化或无候选直开链路。下方事件比例不是队列转化率。`
+				? `扫描信号队列：${cohort.signalCount} 个信号，${cohort.signalsWithRecordedEntry} 个通过中期候选关联到开仓，${cohort.candidateOnly} 个仅关联候选，${cohort.noLinkedCandidate} 个未关联候选，${cohort.ambiguous} 个关联有歧义。结果观察至 ${this.formatTime(cohort.window.outcomesUntil)}。未关联不等于拒绝；此队列不覆盖量化或无候选直开链路。下方事件比例不是队列转化率。`
 				: '信号队列不可用；下方为活动事件统计，不能解释为信号转化率。';
 		}
 		const coverageTable = document.getElementById('scanner-funnel-coverage-table');
@@ -1876,19 +1856,17 @@ class ScannerManager {
 		}
 		const totals = funnel.totals || {};
 		const unique = funnel.uniqueTotals || {};
-		const summary = document.getElementById('scanner-execution-funnel-summary');
-		if (summary) {
-			const events = Number(totals.events || 0);
-			const signals = Number(unique.signals || 0);
-			const positionCycleCandidates = Number(unique.positionCycleCandidates || 0);
-			const orders = Number(unique.orders || 0);
-			const coverage = funnel.coverage;
-			const missing = [...(coverage?.missingSources || []), ...(coverage?.failedSources || [])];
-			const status = coverage?.complete === false ? `数据不完整（${missing.join('、')}），以下为已读取部分：` : '';
-			const history = funnel.historicalEntries;
-			const historyText = history ? ` / 独立账本统计：期内新开仓 ${history.openedLifecycleCount}（扫描 ${history.byOwner.scanner}、量化 ${history.byOwner.quant}、未知 ${history.byOwner.unknown}；仅聚合账本 ${history.aggregateOnlyLifecycleCount}）/ 期末仍持有 ${history.openAtWindowEnd}（不按事件路由和原因筛选）` : ' / 历史开仓数据不可用';
-			summary.textContent = `${status}事件 ${events} / 唯一信号 ${signals} / 真实中长期候选 ${positionCycleCandidates} / 唯一订单 ${orders}${historyText}`;
-		}
+		this.renderScanMetrics(document.getElementById('sd-metrics'), [
+			['事件总数', totals.events], ['去重订单', unique.orders],
+			['扫描信号数', funnel.scannerSignalCohort?.signalCount],
+			['15m 量化信号数', funnel.quantSignalCohort?.signalCount],
+		]);
+		const warning = document.getElementById('sd-warning');
+		warning.textContent = funnel.coverage?.complete === true ? '' : '数据覆盖不完整，请查看来源明细。';
+		const history = funnel.historicalEntries;
+		document.getElementById('sd-ledger').textContent = history
+			? `独立账本统计：期内新开仓 ${history.openedLifecycleCount}（扫描 ${history.byOwner.scanner}、量化 ${history.byOwner.quant}、未知 ${history.byOwner.unknown}；仅聚合账本 ${history.aggregateOnlyLifecycleCount}）/ 期末仍持有 ${history.openAtWindowEnd}（不按事件路由和原因筛选）`
+			: '历史开仓数据不可用';
 		const stagesEl = document.getElementById('scanner-execution-funnel-stages');
 		const stages = Array.isArray(funnel.stages) ? funnel.stages : [];
 		if (stagesEl) {
@@ -1912,32 +1890,8 @@ class ScannerManager {
 						.join('')
 				: '<div class="stat-row"><span class="stat-label">漏斗状态</span><span class="stat-val">暂无数据</span></div>';
 		}
-		const routesEl = document.getElementById('scanner-execution-funnel-routes');
-		const routes = Array.isArray(funnel.routes) ? funnel.routes : [];
-		const reasons = Array.isArray(funnel.reasonCodes) ? funnel.reasonCodes : [];
-		if (routesEl) {
-			const routeRows = routes.slice(0, 4).map((item) => ({
-				label: item.label || item.route || '-',
-				count: item.count,
-			}));
-			const reasonRows = reasons.slice(0, 4).map((item) => ({
-				label: item.label || item.reasonCode || '-',
-				count: item.count,
-			}));
-			const rows = [...routeRows, ...reasonRows];
-			routesEl.innerHTML = rows.length
-				? rows
-						.map(
-							(item) => `
-          <div class="stat-row">
-            <span class="stat-label" title="${this.escapeHtml(item.label)}">${this.escapeHtml(item.label)}</span>
-            <span class="stat-val">${Number(item.count || 0)}</span>
-          </div>
-        `,
-						)
-						.join('')
-				: '<div class="stat-row"><span class="stat-label">路由分布</span><span class="stat-val">暂无数据</span></div>';
-		}
+		this.renderScanBreakdown('sd-reasons', funnel.reasonCodes, 'reasonCode');
+		this.renderScanBreakdown('sd-routes', funnel.routes, 'route');
 		const gateEvents = funnel.gateEvents || {};
 		const gateStageActions = Array.isArray(gateEvents.byStageAction) ? gateEvents.byStageAction : [];
 		this.renderGateStatGrid(
@@ -1973,7 +1927,7 @@ class ScannerManager {
 				? recentGateEvents
 						.slice(0, 60)
 						.map((item) => {
-							const reason = item.reasonLabel || item.reasonCode || '-';
+							const reason = this.scanEventLabel(item.reasonCode, item.reasonLabel);
 							const families = Array.isArray(item.riskFamilies) && item.riskFamilies.length
 								? (Array.isArray(item.riskFamilyLabels) && item.riskFamilyLabels.length ? item.riskFamilyLabels : item.riskFamilies.map((family) => this.formatGateRiskFamily(family))).join(', ')
 								: '-';
@@ -2016,8 +1970,8 @@ class ScannerManager {
             <td>${this.escapeHtml(item.symbol || '-')}</td>
             <td>${this.escapeHtml(item.grade || '-')}</td>
             <td>${this.escapeHtml(this.formatExecutionDirection(item.direction))}</td>
-            <td title="${this.escapeHtml(item.route || '-')}">${this.escapeHtml(item.routeLabel || item.route || '-')}</td>
-            <td title="${this.escapeHtml(reasonTitle)}">${this.escapeHtml(item.reasonLabel || item.reasonCode || '-')}</td>
+            <td title="${this.escapeHtml(item.route || '-')}">${this.escapeHtml(this.scanEventLabel(item.route, item.routeLabel))}</td>
+            <td title="${this.escapeHtml(reasonTitle)}">${this.escapeHtml(this.scanEventLabel(item.reasonCode, item.reasonLabel))}</td>
             <td class="mono">${this.escapeHtml(score)}</td>
           </tr>
         `;
@@ -2097,192 +2051,6 @@ class ScannerManager {
 			result[regime][key] = value;
 		});
 		return result;
-	}
-
-	applyForwardRegimeRecommendation(regime, recommendation) {
-		if (!regime || !recommendation) return;
-		const mapping = {
-			minWinProbability: recommendation.suggestedMinWinProbability,
-			minRiskReward: recommendation.suggestedMinRiskReward,
-			maxUncertainty: recommendation.suggestedMaxUncertainty,
-		};
-		let applied = 0;
-		for (const [key, value] of Object.entries(mapping)) {
-			if (value === undefined || value === null || !Number.isFinite(Number(value))) continue;
-			const input = document.querySelector(`[data-forward-regime="${CSS.escape(regime)}"][data-threshold-key="${key}"]`);
-			if (input) {
-				input.value = String(Number(value));
-				applied++;
-			}
-		}
-		if (applied > 0) {
-			const thresholds = this.collectForwardRegimeThresholds();
-			const regimeEl = document.getElementById('forward-regime-thresholds');
-			if (regimeEl) regimeEl.value = JSON.stringify(thresholds, null, 2);
-			this.showToast('SCANNER', `已填入${this.formatForwardRegime(regime)}建议，保存聚合器配置后生效`, 'success');
-		} else {
-			this.showToast('SCANNER', '该分组暂无可应用的阈值建议', 'info');
-		}
-	}
-
-	async updateForwardCalibration(forwardWait = 0, forwardBlocked = 0) {
-		const now = Date.now();
-		this.updateForwardCalibrationSummary(forwardWait, forwardBlocked, this._forwardCalibrationHitRateText || '--');
-		if (this._forwardCalibrationLoading) return;
-		if (now - this._forwardCalibrationLastLoad < 30000) return;
-		this._forwardCalibrationLoading = true;
-		this._forwardCalibrationLastLoad = now;
-		try {
-			const response = await fetch('/api/scanner/forward-calibration?pageSize=500');
-			const data = await response.json();
-			if (!data.success) return;
-			this._forwardCalibrationLastLoad = Date.now();
-			const summary = data.summary || {};
-			const total = Number(summary.total || 0);
-			const hitRateText = (summary.protocolScope === 'legacy_unverified' ? '旧协议：' : '') + this.formatLegacyForwardMetric(summary,'successRate','success',1,100);
-			this._forwardCalibrationHitRateText = hitRateText;
-			this.updateElement('scanner-forward-hit-rate', hitRateText);
-			this.updateForwardCalibrationSummary(forwardWait, forwardBlocked, hitRateText);
-			this.updateElement('scanner-forward-avg-return',this.formatLegacyForwardMetric(summary,'avgReturnPct','returnPct'));
-			this.updateElement('scanner-forward-path',`${this.formatLegacyForwardMetric(summary,'avgMfePct','mfePct')} / ${this.formatLegacyForwardMetric(summary,'avgMaePct','maePct')}`);
-			const rec = summary.recommendation || {};
-			const parts = [];
-			if (rec.suggestedMinWinProbability !== undefined) parts.push(`胜率≥${(Number(rec.suggestedMinWinProbability) * 100).toFixed(1)}%`);
-			if (rec.suggestedMinRiskReward !== undefined) parts.push(`RR≥${Number(rec.suggestedMinRiskReward).toFixed(2)}`);
-			if (rec.suggestedMaxUncertainty !== undefined) parts.push(`不确定≤${Number(rec.suggestedMaxUncertainty).toFixed(2)}`);
-			const prefix = rec.confidence ? `${rec.confidence}: ` : '';
-			this.updateElement('scanner-forward-advice', total > 0 ? `${prefix}${parts.length ? parts.join(' / ') : rec.notes?.[0] || '保持'}` : '--');
-			await this.updateSymbolRegimeValidation();
-		} catch {
-		} finally {
-			this._forwardCalibrationLoading = false;
-		}
-	}
-
-	async updateSymbolRegimeValidation() {
-		const now = Date.now();
-		if (this._symbolRegimeValidationLoading) return;
-		if (now - this._symbolRegimeValidationLastLoad < 60000) return;
-		this._symbolRegimeValidationLoading = true;
-		this._symbolRegimeValidationLastLoad = now;
-		try {
-			const response = await fetch('/api/scanner/forward-symbol-regime-validation?pageSize=1000');
-			const data = await response.json();
-			if (!data.success) return;
-			this._symbolRegimeValidationLastLoad = Date.now();
-			this.forwardValidationBuckets = Array.isArray(data.validation?.buckets) ? data.validation.buckets : [];
-			this.renderSymbolRegimeValidation();
-		} catch {
-		} finally {
-			this._symbolRegimeValidationLoading = false;
-		}
-	}
-
-	getFilteredSymbolRegimeBuckets() {
-		const filters = this.forwardValidationFilters || {};
-		const symbol = String(filters.symbol || '')
-			.trim()
-			.toUpperCase();
-		const regime = String(filters.regime || '').trim();
-		const confidence = String(filters.confidence || '').trim();
-		const filtered = (this.forwardValidationBuckets || []).filter((bucket) => {
-			const bucketSymbol = String(bucket.symbol || '').toUpperCase();
-			if (symbol && !bucketSymbol.includes(symbol)) return false;
-			if (regime && String(bucket.regime || '') !== regime) return false;
-			if (confidence && String(bucket.confidence || '') !== confidence) return false;
-			return true;
-		});
-		return filters.mergeSymbol === false ? filtered : this.mergeSymbolRegimeBuckets(filtered);
-	}
-
-	getForwardBucketRank(bucket) {
-		const confidenceRank = { high: 3, medium: 2, low: 1 };
-		const confidence = confidenceRank[String(bucket.confidence || 'low')] || 0;
-		const hasAdvice =
-			bucket.recommendation &&
-			(bucket.recommendation.suggestedMinWinProbability !== undefined || bucket.recommendation.suggestedMinRiskReward !== undefined || bucket.recommendation.suggestedMaxUncertainty !== undefined)
-				? 1
-				: 0;
-		return [confidence, hasAdvice, Number(bucket.total || 0), Number(bucket.avgReturnPct || 0), Number(bucket.successRate || 0)];
-	}
-
-	isForwardBucketBetter(next, current) {
-		const a = this.getForwardBucketRank(next);
-		const b = this.getForwardBucketRank(current);
-		for (let i = 0; i < a.length; i++) {
-			if (a[i] !== b[i]) return a[i] > b[i];
-		}
-		return false;
-	}
-
-	mergeSymbolRegimeBuckets(buckets) {
-		const bySymbol = new Map();
-		const counts = new Map();
-		for (const bucket of buckets) {
-			const symbol = String(bucket.symbol || '-');
-			counts.set(symbol, (counts.get(symbol) || 0) + 1);
-			const current = bySymbol.get(symbol);
-			if (!current || this.isForwardBucketBetter(bucket, current)) {
-				bySymbol.set(symbol, { ...bucket });
-			}
-		}
-		for (const [symbol, count] of counts.entries()) {
-			const current = bySymbol.get(symbol);
-			if (current) current._mergedRegimeCount = count;
-		}
-		return Array.from(bySymbol.values());
-	}
-
-	renderSymbolRegimeValidation() {
-		const body = document.getElementById('scanner-symbol-regime-validation');
-		if (!body) return;
-
-		const buckets = this.getFilteredSymbolRegimeBuckets();
-		const pageSize = Math.max(1, Number(this.forwardValidationFilters?.pageSize || 8));
-		const pageCount = Math.max(1, Math.ceil(buckets.length / pageSize));
-		this.forwardValidationPage = Math.min(Math.max(1, this.forwardValidationPage || 1), pageCount);
-		const start = (this.forwardValidationPage - 1) * pageSize;
-		const pageItems = buckets.slice(start, start + pageSize);
-
-		const pageInfo = document.getElementById('forward-validation-page-info');
-		const prevBtn = document.getElementById('forward-validation-prev');
-		const nextBtn = document.getElementById('forward-validation-next');
-		if (pageInfo) pageInfo.textContent = `第 ${this.forwardValidationPage} / ${pageCount} 页，共 ${buckets.length} 条`;
-		if (prevBtn) prevBtn.disabled = this.forwardValidationPage <= 1;
-		if (nextBtn) nextBtn.disabled = this.forwardValidationPage >= pageCount;
-
-		if (pageItems.length === 0) {
-			body.innerHTML = '<tr><td colspan="8" class="text-dim" style="text-align:center;">暂无匹配的校验数据</td></tr>';
-			return;
-		}
-
-		body.innerHTML = pageItems
-			.map((b) => {
-				const hit = this.formatLegacyForwardMetric(b,'successRate','success',1,100);
-				const ret = this.formatLegacyForwardMetric(b,'avgReturnPct','returnPct');
-				const path = `${this.formatLegacyForwardMetric(b,'avgMfePct','mfePct')} / ${this.formatLegacyForwardMetric(b,'avgMaePct','maePct')}`;
-				const rec = b.recommendation || {};
-				const advice = [];
-				if (rec.suggestedMinWinProbability !== undefined) advice.push(`胜率≥${(Number(rec.suggestedMinWinProbability) * 100).toFixed(1)}%`);
-				if (rec.suggestedMinRiskReward !== undefined) advice.push(`RR≥${Number(rec.suggestedMinRiskReward).toFixed(2)}`);
-				if (rec.suggestedMaxUncertainty !== undefined) advice.push(`不确定≤${Number(rec.suggestedMaxUncertainty).toFixed(2)}`);
-				const adviceText = advice.length ? advice.join(' / ') : Array.isArray(rec.notes) && rec.notes[0] ? rec.notes[0] : '保持';
-				const canApply = advice.length > 0 && b.confidence !== 'low';
-				const applyBtn = canApply
-					? `<button class="cyber-btn" data-action="apply-regime-recommendation" data-regime="${b.regime}" data-recommendation="${encodeURIComponent(JSON.stringify(rec))}" style="padding:3px 8px; margin-left:6px;">填入该状态</button>`
-					: '';
-				return `<tr>
-        <td class="mono">${b.symbol || '-'}</td>
-        <td>${this.formatForwardRegime(b.regime)}${b._mergedRegimeCount > 1 ? `<span class="text-dim"> +${b._mergedRegimeCount - 1}</span>` : ''}</td>
-        <td class="mono">${Number(b.total || 0)}</td>
-        <td class="mono">${hit}</td>
-        <td class="mono">${ret}</td>
-        <td class="mono">${path}</td>
-        <td>${b.confidence || 'low'}</td>
-        <td>${adviceText}${applyBtn}</td>
-      </tr>`;
-			})
-			.join('');
 	}
 
 	/**
@@ -4652,23 +4420,11 @@ class ScannerManager {
 	/**
 	 * 中文注释：统一构造信号卡片HTML（用于历史渲染与SSE追加），保证样式一致
 	 */
-	formatLegacyForwardMetric(summary,key,coverageKey,digits=2,scale=1) {
-		const value=summary[key],count=summary.coverage?.[coverageKey];
-		const text=typeof value==='number'&&Number.isFinite(value)?`${(value*scale).toFixed(digits)}%`:'未知';
-		return `${text}（有效 ${Number.isInteger(count)?count:'未知'} / ${Number(summary.total)||0}）`;
-	}
-
 	buildSignalHTML(signal, isCandidate) {
 		const gradeColor = signal.grade === 'S' ? 'var(--neon-purple)' : signal.grade === 'A' ? 'var(--neon-green)' : signal.grade === 'B' ? 'var(--neon-cyan)' : 'var(--text-dim)';
 		const tagText = isCandidate ? `候选/${signal.grade || 'C'}` : `${signal.grade}级`;
 		const hasTimestamp = signal.timestamp != null && signal.timestamp !== '' && Number.isFinite(Number(signal.timestamp));
-		const timestamp = hasTimestamp ? new Date(Number(signal.timestamp)).toLocaleString(document.documentElement.lang, {
-			month: '2-digit',
-			day: '2-digit',
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit',
-		}) : '未知';
+		const timestamp = hasTimestamp ? this.signalCardTime(Number(signal.timestamp)) : '未知';
 		const metric = (value, digits, scale = 1) => value == null || value === '' || !Number.isFinite(Number(value)) ? '未知' : (Number(value) * scale).toFixed(digits);
 		const symbol = this.escapeHtml(signal.symbol || '未知');
 		const sideHint = String(signal.direction || this.inferSideFromMetadata(signal.metadata) || '').toLowerCase();
@@ -4683,7 +4439,7 @@ class ScannerManager {
 				const meta = this.getFilterDetail(signal, fid);
 				const sc = meta && meta.score !== undefined ? Number(meta.score).toFixed(1) : '';
 				const reason = meta && meta.reason ? String(meta.reason) : '';
-				return `<div class=\"filter-line\">${name}${sc ? `(${sc})` : ''}${reason ? `：${reason}` : ''}</div>`;
+				return `<div class=\"filter-line\"><span>${this.escapeHtml(name)}</span>${sc ? ` (${sc})` : ''}${reason ? ` · <span>${this.escapeHtml(reason)}</span>` : ''}</div>`;
 			})
 			.join('');
 		const forward = signal.metadata?._forwardEvaluation;
@@ -4721,9 +4477,9 @@ class ScannerManager {
           <div class="signal-card-title">
             <span style="font-weight:bold; color:var(--neon-cyan); font-size:1rem;">${safeSymbol}</span>
             <span class="tag" style="background:${gradeColor}; color:#000;">${this.escapeHtml(tagText)}</span>
-            <span class="score-pill"><span class="label">评分</span><span class="val">${scoreVal}</span></span>
+            <span class="score-pill"><span class="label">${isCandidate ? '初筛评分' : '信号评分'}</span><span class="val">${scoreVal}</span></span>
           </div>
-          <div class="signal-card-time mono text-dim">${this.escapeHtml(timestamp)}</div>
+          <div class="signal-card-time mono text-dim"${hasTimestamp ? ` data-at="${Number(signal.timestamp)}"` : ''}>${this.escapeHtml(timestamp)}</div>
         </div>
         <div class="signal-card-body">
           <div class="signal-filters-block">
@@ -5278,7 +5034,12 @@ class ScannerManager {
 				body: JSON.stringify({ symbol, side, leverage, amountUsdt, force, riskProfile, timeHorizon }),
 			});
 			const data = await res.json();
-			if (data.success) {
+			if(data.state==='reconciling'){
+                this.showToast('ORDER',window.tradeReceiptLabel(data.state),'warning');
+                document.getElementById('manual-order-modal')?.classList.remove('show');
+                return false;
+            }
+            if (data.success) {
 				this.showToast('ORDER', data.message || '开仓成功', 'success');
 				document.getElementById('manual-order-modal')?.classList.remove('show');
 				return true; // 中文注释：成功返回 true
@@ -5850,7 +5611,7 @@ class ScannerManager {
 		const timestamp = Number(value);
 		const date = Number.isFinite(timestamp) ? new Date(timestamp) : new Date(value);
 		if (Number.isNaN(date.getTime())) return String(value);
-		return date.toLocaleString();
+		return date.toLocaleString(document.documentElement.lang);
 	}
 
 	escapeHtml(value) {
@@ -5884,24 +5645,66 @@ class ScannerManager {
 	/**
 	 * 加载符号过滤配置
 	 */
-	async loadSymbolFilter() {
+	async policyRequest(path, payload) {
+		const res = await fetch('/api/market-discovery/policy' + path, {
+			headers: this.getAuthHeaders(),
+			cache: 'no-store',
+			...(payload ? { method: 'POST', body: JSON.stringify(payload) } : {}),
+		});
+		const data = await res.json();
+		if (!res.ok || !data.success) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+		return data;
+	}
+
+	async loadSymbolFilter(assetClass, afterSave = false) {
+		const panel = document.getElementById('global-symbol-filter-panel');
+		if (!panel || (this._savingSymbolFilter && !afterSave)) return false;
+		assetClass ||= panel.dataset.asset || 'crypto_perp';
+		if (!afterSave && this.hasSymbolFilterChanges() && !await this.confirmDiscardPolicy()) {
+			panel.dataset.asset = this._symbolFilterConfig.policy.scope.endsWith(':paper') ? 'paper' : this._symbolFilterConfig.policy.assetClass;
+			panel.pendingObservations = [];
+			panel.pendingTarget = null;
+			return false;
+		}
+		const request = this._policyRequest = Symbol();
+		panel.inert = true;
 		try {
-			const res = await fetch('/api/scanner/symbol-filter', { headers: this.getAuthHeaders() });
-			const data = await res.json();
-
-			if (!res.ok || !data.success) {
-				console.error('获取符号过滤配置失败:', data.error || data.message || `HTTP ${res.status}`);
-				return false;
+			const crypto = assetClass !== 'tokenized_equity_derivative';
+			const [data, scanner] = await Promise.all([
+				this.policyRequest(assetClass === 'paper' ? '?assetClass=crypto_perp&mode=paper' : '?assetClass=' + encodeURIComponent(assetClass)),
+				crypto ? fetch('/api/scanner/symbol-filter', { headers: this.getAuthHeaders() })
+					.then(res => res.json()).catch(() => null) : null,
+			]);
+			if (request !== this._policyRequest) return false;
+			const p = data.policy;
+			if (p.assetClass !== (assetClass === 'paper' ? 'crypto_perp' : assetClass)) throw new Error('asset_mismatch');
+			panel.dataset.asset = assetClass;
+			this._symbolFilterConfig = {
+				...scanner?.config, ...data, mode: p.rangeMode, whitelist: p.allowedSymbols, blacklist: p.deniedSymbols,
+			};
+			this.renderSymbolFilter(this._symbolFilterConfig);
+			if (!crypto && panel.pendingObservations?.length) {
+				const target = panel.pendingTarget;
+				if (target && (target.scope !== p.scope || target.revision !== p.revision || target.expiresAt <= Date.now())) {
+					throw new Error('Observation expired or policy changed');
+				}
+				const fields = {observe:'symbol-observed', allow:'symbol-whitelist', deny:'symbol-blacklist'};
+				this.appendDraft(fields[target?.action] || 'symbol-observed', panel.pendingObservations);
 			}
-
-			if (this._savingSymbolFilter || this.hasSymbolFilterChanges()) return false;
-			// 中文注释：缓存配置，便于本地筛选与展开/收起重渲染
-			this._symbolFilterConfig = data.config;
-			this.renderSymbolFilter(data.config);
+			panel.pendingObservations = [];
+			panel.pendingTarget = null;
+			window.monitor?.syncSymbolFilterStatus?.();
 			return true;
 		} catch (error) {
-			console.error('加载符号过滤配置失败:', error);
+			if (request === this._policyRequest) {
+				panel.dataset.asset = this._symbolFilterConfig?.policy.scope.endsWith(':paper') ? 'paper' : this._symbolFilterConfig?.policy.assetClass || assetClass;
+				panel.pendingObservations = [];
+			panel.pendingTarget = null;
+				this.showToast('CONFIG', error.message, 'error');
+			}
 			return false;
+		} finally {
+			if (request === this._policyRequest) panel.inert = false;
 		}
 	}
 
@@ -5975,19 +5778,19 @@ class ScannerManager {
 		const safeWhitelist = Array.isArray(whitelist) ? whitelist : [];
 		const safeBlacklist = Array.isArray(blacklist) ? blacklist : [];
 
-		// 同步更新账户风控页与扫描器页的全局名单摘要
-		const summaryText = mode === 'blacklist'
-			? `黑名单模式 · 排除 ${safeBlacklist.length} 币 · 核心锚点 ${safeWhitelist.length} 币`
-			: `白名单模式 · ${safeWhitelist.length} 个币种`;
-		const globalBadge = document.getElementById('global-symbol-filter-summary');
-		if (globalBadge) globalBadge.textContent = summaryText;
+		const p = config.policy;
+		const crypto = p.assetClass === 'crypto_perp';
+		const t = key => window.QuantI18n?.t(key) || key;
+		const catalogLabel = t(config.catalogState === 'available' ? '目录可用' : '目录不可用');
+		const summaryText = t(!crypto ? '美股永续' : p.scope.endsWith(':paper') ? '加密模拟盘' : '加密永续') + ' · ' + t(p.entryMode === 'manage_only' ? '暂停开仓' : mode === 'blacklist' ? '允许所有已核验品种' : '只交易指定品种') + ' · ' + t('当前有效') + ' ' + config.effective.length;
+		document.getElementById('global-symbol-filter-summary').textContent = summaryText;
 		const scannerRef = document.getElementById('scanner-symbol-filter-ref-text');
-		if (scannerRef) {
-			const preview = safeWhitelist.slice(0, 8).join(', ') + (safeWhitelist.length > 8 ? ` 等 ${safeWhitelist.length} 币` : '');
-			scannerRef.textContent = mode === 'blacklist'
-				? `${summaryText}（扫描器启用时按加权榜单自动发现，停机时 15m 量化仅扫锚点集）`
-				: `${summaryText}${preview ? `（${preview}）` : ''}`;
-		}
+		if (crypto && scannerRef) scannerRef.textContent = summaryText;
+		const equityList = document.getElementById('equity-cfg-watchlist');
+		if (!crypto && equityList) equityList.value = p.allowedSymbols.join(', ') || '—';
+		document.querySelectorAll('[data-policy-asset]').forEach(button => {
+			button.setAttribute('aria-pressed', String(button.dataset.policyAsset === (p.scope.endsWith(':paper') ? 'paper' : p.assetClass)));
+		});
 
 		// 中文注释：根据筛选关键词与显示模式裁剪列表
 		const query = String(this.discoveredFilterQuery || '')
@@ -6005,17 +5808,26 @@ class ScannerManager {
 		const filteredCount = filtered.length;
 		const shownCount = shown.length;
 
+		const choice = p.entryMode === 'manage_only' ? 'pause' : mode;
+		const options = [
+			['pause', '暂停开仓', '只管理已有仓位，不开新仓、不加仓。'],
+			['whitelist', '只交易指定品种', '只允许白名单中的品种开仓，黑名单优先。'],
+			...(crypto ? [['blacklist', '允许所有已核验品种', '新合约通过核验后自动加入，黑名单除外。']] : []),
+		];
+		const field = (id, label, values) => `<label class="policy-field">${t(label)}
+			<textarea id="symbol-${id}" class="cyber-input" rows="3" translate="no" placeholder="${crypto ? 'BTC, ETH' : 'NVDA, AAPL'}">${this.escapeHtml(values.join(', '))}</textarea></label>`;
 		const html = `
-      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap:15px;">
-        <div class="cfg-item">
-          <span class="stat-label">全局过滤模式</span>
-          <select id="symbol-filter-mode" class="cyber-input">
-            <option value="whitelist" ${mode === 'whitelist' ? 'selected' : ''}>白名单模式（只交易白名单配置的币种）</option>
-            <option value="blacklist" ${mode === 'blacklist' ? 'selected' : ''}>黑名单模式（自动发现排除黑名单，停机时回落核心白名单）</option>
-          </select>
-        </div>
-      </div>
-
+		<div class="policy-heading"><span translate="no">${this.escapeHtml(this.policyContext(p))}</span>
+		${window.monitor?.configLocked ? t('只读模式') : '<button id="policy-edit" type="button" class="cyber-btn" data-readonly-exempt="1">编辑</button>'}</div>
+		${config.catalogState !== 'available' ? `<p class="policy-alert">${t('暂时无法核验合约，请稍后重新读取。')}</p>` : ''}
+		${!p.revision && p.entryMode === 'normal' ? `<small class="policy-note">${t('已沿用原设置，无需重复保存。')}</small>` : ''}
+		<fieldset class="policy-options"><legend>允许哪些品种开仓？</legend>
+		${options.map(([id,label,hint]) => `<label><input type="radio" name="policy-choice" value="${id}" ${choice === id ? 'checked' : ''}>
+		<span><b>${t(label)}</b><small>${t(hint)}</small></span></label>`).join('')}
+		</fieldset>
+		<details id="policy-allowed"><summary>交易白名单</summary>
+		${field('whitelist', '允许开仓的品种（用逗号或换行分隔）', safeWhitelist)}
+		<details ${crypto ? '' : 'hidden'}><summary>从交易所排行榜添加</summary>
       <div style="margin-top:20px" class="cfg-grid">
         <label class="cfg-item"><span class="stat-label">交易所排行条件</span>
           <select id="whitelist-ranking-metric" class="cyber-input">
@@ -6032,26 +5844,18 @@ class ScannerManager {
       </div>
       <p class="cfg-group-note">价差按买一、卖一相对中间价计算。OKX 成交额按基础币成交量 × 最新价估算。追加后点击下方保存即可同步至 15m 量化、扫描器与 AI 循环。</p>
       <div id="whitelist-ranking-status" role="status" aria-live="polite"></div>
-      <div style="display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:20px; margin-top:20px;">
-        <div>
-          <div class="stat-label" style="margin-bottom:5px;">白名单 / 核心锚点（每行一个币种）</div>
-          <textarea id="symbol-whitelist" class="cyber-input" rows="8" style="font-family:monospace; font-size:0.85rem;">${this.escapeHtml(safeWhitelist.join('\n'))}</textarea>
-          <div class="text-dim" style="font-size:0.75rem; margin-top:5px;">
-            白名单模式：仅允许这些币种交易<br>
-            黑名单模式：作为核心锚点（横盘日免受涨跌幅淘汰；扫描器停机时 15m 独立量化以此列表排除黑名单兜底，上限 30 币）
-          </div>
-        </div>
-
-        <div>
-          <div class="stat-label" style="margin-bottom:5px;">黑名单（每行一个币种）</div>
-          <textarea id="symbol-blacklist" class="cyber-input" rows="8" style="font-family:monospace; font-size:0.85rem;">${this.escapeHtml(safeBlacklist.join('\n'))}</textarea>
-          <div class="text-dim" style="font-size:0.75rem; margin-top:5px;">
-            黑名单模式：永久禁止这些币种交易并立即移出候选池<br>
-            白名单模式：不生效
-          </div>
-        </div>
-      </div>
-
+      </details></details>
+      <details id="policy-denied"><summary>禁止开仓的品种（黑名单） </summary>
+      ${field('blacklist', '禁止开仓，优先于白名单（用逗号或换行分隔）', safeBlacklist)}
+      </details>
+      <details id="policy-watch"><summary>观察名单（不影响开仓权限）</summary>
+      ${field('observed', '自选观察（不授权）', p.observedSymbols)}
+      ${crypto ? field('anchors', '核心观察标的（仅排序）', p.anchorSymbols) : ''}
+      </details>
+      <details class="policy-info"><summary>查看当前生效名单和配置来源</summary>
+      <p translate="no">${this.escapeHtml(config.effective.join(', ') || '—')}</p>
+      <p translate="no">${this.escapeHtml(p.scope)} · v${p.revision} · ${this.escapeHtml(catalogLabel)}</p>
+      ${(config.sources || []).map(row => `<p translate="no">${this.escapeHtml(row.key)} · DB=${this.escapeHtml(JSON.stringify(row.stored))} · ENV=${this.escapeHtml(JSON.stringify(row.environment))} · ${this.escapeHtml(row.source)}</p>`).join('')}
       ${
 				mode === 'blacklist' && discoveredCount > 0
 					? `
@@ -6059,7 +5863,7 @@ class ScannerManager {
           <div style="display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-bottom:8px;">
             <div id="discovered-count-text" class="stat-label">已发现币种（显示${shownCount}/${filteredCount}，总${discoveredCount}）</div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <input id="discovered-filter-input" class="cyber-input" placeholder="筛选币种（如：BTC）" style="width:180px; font-family:monospace; font-size:0.85rem; margin-bottom:0;" value="${query}" data-readonly-exempt="1" />
+              <input id="discovered-filter-input" class="cyber-input" placeholder="筛选币种（如：BTC）" style="width:180px; font-family:monospace; font-size:0.85rem; margin-bottom:0;" value="${this.escapeHtml(query)}" data-readonly-exempt="1" />
               <button id="discovered-toggle-btn" type="button" class="cyber-btn" style="padding:10px 12px; line-height:1;">${this.discoveredShowAll ? '收起列表' : '显示全部'}</button>
           </div>
           </div>
@@ -6069,13 +5873,34 @@ class ScannerManager {
 					: ''
 			}
 
-      <div style="margin-top:15px; display:grid; grid-template-columns: 1fr auto; gap:10px; align-items:center;">
-        <input id="whitelist-add-input" class="cyber-input" placeholder="输入币种（如：AUCTION）" style="font-family:monospace; font-size:0.85rem; margin-bottom:0;" />
-        <button id="whitelist-add-btn" type="button" class="cyber-btn" style="padding:10px 16px; line-height:1;">加入白名单</button>
-      </div>
+      </details>
+      ${crypto && config.temporary?.length ? `<section id="policy-temporary" translate="no" style="margin:12px 0;padding:12px 14px;border:1px solid var(--border-color);border-left:3px solid #d9a343;border-radius:8px;overflow-wrap:anywhere">
+        <strong>${t('临时不可用')} · ${config.temporary.length}</strong>
+        <p class="cfg-group-note">${t('暂停新增风险，保留持仓管理。到期后重新核验合约，不改动禁止开仓名单。')}</p>
+        <div style="max-height:320px;overflow:auto">${config.temporary.map(row=>`<div style="display:flex;flex-wrap:wrap;gap:4px 12px;padding:6px 0;line-height:1.6">
+          <b>${this.escapeHtml(row.symbol)}</b><span>${t(row.source==='funding'?'资金费率预取':'行情探测')} · ${this.escapeHtml(row.reason)}</span>
+          <span>${t('发现时间')} ${new Date(row.detectedAt).toLocaleTimeString()}</span>
+          <span>${t('最早复核')} ${new Date(row.retryAt).toLocaleTimeString()}</span>
+        </div>`).join('')}</div>
+      </section>` : ''}
     `;
 
 		container.innerHTML = html;
+		container.querySelector('#policy-edit')?.addEventListener('click', () => {
+			if (!window.monitor?.isConfigEditable) document.getElementById('cfg-edit')?.click();
+		});
+		const updateChoice = () => {
+			const selected = container.querySelector('input[name="policy-choice"]:checked')?.value || choice;
+			const allowed = container.querySelector('#policy-allowed');
+			const denied = container.querySelector('#policy-denied');
+			allowed.open = selected === 'whitelist';
+			const changes = this.symbolFilterChanges();
+			allowed.hidden = !allowed.open && !changes.allowedSymbols;
+			denied.hidden = selected === 'pause' && !changes.deniedSymbols;
+			denied.open = selected === 'blacklist' || this.parseSymbols(container.querySelector('#symbol-blacklist').value).length > 0;
+		};
+		container.querySelectorAll('[name="policy-choice"]').forEach(input => input.addEventListener('change', updateChoice));
+		updateChoice();
 		const importButton = container.querySelector('#whitelist-ranking-import');
 		importButton.addEventListener('click', () => this.importWhitelistRanking(importButton));
 
@@ -6097,12 +5922,6 @@ class ScannerManager {
 		this.updateDiscoveredViewDOM();
 		if (document.getElementById('tab-config')?.dataset?.configReadonly === '1') {
 			window.monitor?.setConfigReadOnly?.(true);
-		}
-
-		// 绑定加入白名单操作
-		const addBtn = document.getElementById('whitelist-add-btn');
-		if (addBtn) {
-			addBtn.addEventListener('click', () => this.addToWhitelistOperation());
 		}
 
 		// 绑定已发现币种的快捷操作
@@ -6231,10 +6050,11 @@ class ScannerManager {
 			const data = await response.json();
 			if (!response.ok || !data.success || !Array.isArray(data.symbols)) throw new Error(data.message || '行情读取失败');
 			if (!button.isConnected) return;
-			const existing = new Set(draft.value.split('\n').map(s => s.trim().toUpperCase().replace(/[-_]?USDT$/, '')).filter(Boolean));
+			const existingList = this.parseSymbols(draft.value).map(s => s.replace(/[-_]?USDT$/, ''));
+			const existing = new Set(existingList);
 			const additions = data.symbols.filter(symbol => !existing.has(symbol));
 			if (additions.length) {
-				draft.value = [draft.value.trimEnd(), ...additions].filter(Boolean).join('\n');
+				draft.value = [...existingList, ...additions].join(', ');
 				draft.dispatchEvent(new Event('input', { bubbles: true }));
 			}
 			status.textContent = `${data.exchange}（${data.network === 'testnet' ? '测试网' : '正式网'}）· ${label}：取到 ${data.symbols.length} 个，新增 ${additions.length} 个。${additions.length ? '待保存。' : '白名单无变化。'}`;
@@ -6245,153 +6065,208 @@ class ScannerManager {
 		}
 	}
 
+	parseSymbols(value) {
+		return [...new Set(value.toUpperCase().split(/[,，\s]+/).filter(Boolean))];
+	}
+
 	symbolFilterChanges() {
-		const config = this._symbolFilterConfig;
-		const mode = document.getElementById('symbol-filter-mode');
-		const white = document.getElementById('symbol-whitelist');
-		const black = document.getElementById('symbol-blacklist');
-		if (!config || !mode || !white || !black) return {};
-		const parse = (value) => [...new Set(value.split(/[,\n]/)
-			.map((s) => s.trim().toUpperCase().replace(/[-_]?USDT$/, '')).filter(Boolean))];
-		const draft = { mode: mode.value, whitelist: parse(white.value), blacklist: parse(black.value) };
+		const policy = this._symbolFilterConfig?.policy;
+		if (!policy) return {};
+		const list = id => this.parseSymbols(document.getElementById(id).value);
+		const choice = document.querySelector('#scanner-symbol-filter-container input[name="policy-choice"]:checked')?.value;
+		if (!choice) return {};
+		const draft = {
+			entryMode: choice === 'pause' ? 'manage_only' : 'normal',
+			rangeMode: choice === 'pause' ? policy.rangeMode : choice,
+			allowedSymbols: list('symbol-whitelist'),
+			deniedSymbols: list('symbol-blacklist'),
+			observedSymbols: list('symbol-observed'),
+			anchorSymbols: policy.assetClass === 'crypto_perp' ? list('symbol-anchors') : policy.anchorSymbols,
+		};
 		return Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
-			JSON.stringify(value) !== JSON.stringify(config[key])));
+			JSON.stringify(value) !== JSON.stringify(policy[key])));
 	}
 
 	hasSymbolFilterChanges() {
 		return Object.keys(this.symbolFilterChanges()).length > 0;
 	}
 
+	policyContext(p) {
+		const t = key => window.QuantI18n?.t(key) || key;
+		const [exchange, env] = p.scope.split(':');
+		return [exchange.toUpperCase(), env === 'testnet' ? t('测试网') : env === 'mainnet' ? t('主网') : env,
+			t(p.assetClass !== 'crypto_perp' ? (p.scope.endsWith(':dry_run') ? '美股永续（演练）' : p.scope.endsWith(':live') ? '美股永续（实盘）' : '美股永续（测试网）') : p.scope.endsWith(':paper') ? '加密模拟盘' : '加密永续')].join(' · ');
+	}
+
+	confirmPolicyAction(titleText, detail, actionText, discard = false) {
+		const form = document.getElementById('tab-symbol-filter');
+		const panel = document.getElementById('global-symbol-filter-panel');
+		if (!form || !panel || panel.querySelector('.policy-confirm')) return Promise.resolve(false);
+		const section = document.createElement('section');
+		section.className = 'policy-confirm';
+		section.setAttribute('aria-labelledby', 'policy-title');
+		section.translate = false;
+		const title = document.createElement('h3');
+		title.id = 'policy-title';
+		title.textContent = titleText;
+		const cancel = document.createElement('button');
+		const apply = document.createElement('button');
+		cancel.type = apply.type = 'button';
+		cancel.className = apply.className = 'cyber-btn';
+		cancel.textContent = window.QuantI18n?.t('返回修改') || '返回修改';
+		apply.textContent = actionText;
+		const footer = document.createElement('footer');
+		footer.append(cancel, apply);
+		section.append(title, detail, footer);
+		const wasInert = form.inert;
+		form.inert = true;
+		panel.open = true;
+		if (discard) form.before(section);
+		else form.after(section);
+		const save = document.getElementById('scanner-symbol-filter-save');
+		if (!discard) save.hidden = true;
+		return new Promise(resolve => {
+			const closeIfCollapsed = () => { if (!panel.open) finish(false); };
+			const closeIfLocked = () => { if (!window.monitor?.isConfigEditable) finish(false); };
+			const finish = confirmed => {
+				panel.removeEventListener('toggle', closeIfCollapsed);
+				window.removeEventListener('quant:config-readonly-change', closeIfLocked);
+				section.remove();
+				form.inert = wasInert;
+				save.hidden = false;
+				if (!confirmed && panel.open) {
+					const field = form.querySelector('[name="policy-choice"]:checked');
+					field?.scrollIntoView({ block: 'center' });
+					queueMicrotask(() => field?.focus({ preventScroll: true }));
+				}
+				resolve(confirmed);
+			};
+			panel.addEventListener('toggle', closeIfCollapsed);
+			window.addEventListener('quant:config-readonly-change', closeIfLocked);
+			cancel.onclick = () => finish(false);
+			apply.onclick = () => finish(true);
+			section.onkeydown = event => { if (event.key === 'Escape') finish(false); };
+			section.scrollIntoView({ block: 'center' });
+			cancel.focus({ preventScroll: true });
+		});
+	}
+
+	confirmDiscardPolicy() {
+		const t = key => window.QuantI18n?.t(key) || key;
+		const detail = document.createElement('div');
+		detail.textContent = t('继续后，未保存的名单和开仓设置将丢失。');
+		return this.confirmPolicyAction(t('放弃本次修改？'), detail, t('放弃修改并继续'), true);
+	}
+
+	confirmPolicyPreview(preview) {
+		const t = key => window.QuantI18n?.t(key) || key;
+		const p = preview.policy;
+		const before = this._symbolFilterConfig.policy;
+		const detail = document.createElement('div');
+		const line = (text, cls = '') => {
+			const row = document.createElement('p');
+			row.className = cls;
+			row.textContent = text;
+			detail.append(row);
+		};
+		line(this.policyContext(p));
+		if (!before.revision) line(t('首次保存，请核对以下设置。'));
+		line(t(p.entryMode === 'manage_only' ? '暂停开仓' : p.rangeMode === 'blacklist' ? '允许所有已核验品种' : '只交易指定品种'), 'policy-mode');
+		if (p.entryMode === 'manage_only') line(t('只管理已有仓位，不开新仓、不加仓。'));
+		else if (p.rangeMode === 'blacklist') line(t('新合约通过核验后自动加入，黑名单除外。'));
+		if (preview.requiresConfirmation) line(t('本次修改会扩大交易范围。'), 'policy-alert');
+		if (preview.catalogState !== 'available') line(t('暂时无法核验合约，请稍后重新读取。'), 'policy-alert');
+		const list = (label, items, warning = false) => {
+			if (items?.length) line(t(label) + ' (' + items.length + ')  ' + items.join(', '), warning ? 'policy-alert' : '');
+		};
+		list('受影响持仓', preview.affectedPositions, true);
+		list('待处理增仓单', preview.affectedOrders, true);
+		list('名单重叠（禁止优先）', preview.conflicts, true);
+		list('未核验', preview.unverified, true);
+		list('临时不可用', preview.temporary?.map(row => row.symbol), true);
+		list('新增可开', preview.added);
+		list('失去可开', preview.removed);
+		for (const [key, label] of [['allowedSymbols','交易白名单'], ['deniedSymbols','禁止开仓名单（黑名单）'],
+			['observedSymbols','自选观察（不授权）'], ['anchorSymbols','核心观察标的（仅排序）']]) {
+			if (key === 'allowedSymbols' && p.rangeMode === 'whitelist' && p.entryMode === 'normal' &&
+				preview.added.length && JSON.stringify(preview.added) === JSON.stringify(p[key])) continue;
+			if ((!before.revision && p[key].length) || JSON.stringify(p[key]) !== JSON.stringify(before[key])) {
+				if (p[key].length) list(label, p[key]);
+				else line(t(label) + ' · ' + t('已清空'));
+			}
+		}
+		line(t('名单变更不直接平仓，策略仍可能再平衡。'));
+		return this.confirmPolicyAction(t('确认交易设置'), detail,
+			t(preview.requiresConfirmation ? '确认扩大交易范围并应用' : '确认应用'));
+	}
+
 	async saveSymbolFilter() {
 		const monitor = window.monitor;
 		if (!monitor?.isConfigEditable || monitor.configLocked || this._savingSymbolFilter) return false;
-		const payload = this.symbolFilterChanges();
-		if (!Object.keys(payload).length) {
+		const policy = this._symbolFilterConfig?.policy;
+		if (!policy) return false;
+		const draft = { ...policy, ...this.symbolFilterChanges() };
+		if (draft.entryMode === 'normal' && draft.rangeMode === 'whitelist' && !draft.allowedSymbols.length) {
+			this.showToast('CONFIG', '请填写至少一个品种，或选择暂停开仓。', 'warning');
+			document.getElementById('symbol-whitelist')?.focus();
+			return false;
+		}
+		if (policy.revision && !this.hasSymbolFilterChanges()) {
 			this.showToast('CONFIG', '币种名单没有待保存的修改', 'info');
 			return false;
 		}
-		// 空白名单会回退到环境配置或默认币种，不能当作禁止所有交易。
-		if (payload.whitelist?.length === 0 && (payload.mode || this._symbolFilterConfig.mode) === 'whitelist') {
-			this.showToast('CONFIG', '白名单模式下至少保留一个币种，清空会触发默认名单', 'error');
-			return false;
-		}
-		const panel = document.getElementById('global-symbol-filter-panel');
+		const panel = document.getElementById('tab-symbol-filter');
 		this._savingSymbolFilter = true;
 		panel.inert = true;
-		monitor.setConfigSaveStatus('tab-account-risk', 'saving', '保存中...');
 		try {
-			if (!await this.ensureAuthenticated() || !monitor.isConfigEditable || monitor.configLocked) return false;
-			const url = '/api/scanner/symbol-filter';
-			const headers = this.getAuthHeaders();
-			const res = await fetch(url, { method: 'PATCH', headers, body: JSON.stringify(payload) });
-			const data = await res.json().catch(() => null);
-			if (!res.ok || !data?.success) {
-				this.showToast('CONFIG', data?.message || data?.error || '保存失败', 'error');
-				return false;
-			}
-
-			// 以实际生效值为准，未确认前保留草稿，不刷新其他配置表单。
-			const check = await fetch(url, { headers, cache: 'no-store' });
-			const result = await check.json().catch(() => null);
-			const config = result?.config;
-			if (!check.ok || !result?.success || !['whitelist', 'blacklist'].includes(config?.mode) ||
-				!Array.isArray(config.whitelist) || !Array.isArray(config.blacklist) ||
-				Object.entries(payload).some(([key, value]) => JSON.stringify(config[key]) !== JSON.stringify(value))) {
-				throw new Error('symbol-filter readback');
-			}
-			this._symbolFilterConfig = config;
-			this.renderSymbolFilter(config);
-			this.showToast('配置', '全局交易币种名单已保存并同步生效', 'success');
+			if (!await this.ensureAuthenticated()) return false;
+			const preview = await this.policyRequest('/preview', draft);
+			if (preview.policy.scope !== policy.scope || preview.policy.assetClass !== policy.assetClass ||
+				preview.policy.revision !== policy.revision || !preview.previewId) throw new Error('请重新读取并核对生效范围');
+			if (!await this.confirmPolicyPreview(preview) || !monitor.isConfigEditable || monitor.configLocked) return false;
+			await this.policyRequest('/apply', {
+				previewId: preview.previewId,
+				expectedRevision: policy.revision,
+				confirmExpansion: preview.requiresConfirmation,
+			});
+			if (!await this.loadSymbolFilter(policy.scope.endsWith(':paper') ? 'paper' : policy.assetClass, true)) throw new Error('请重新读取并核对生效范围');
+			const active = this._symbolFilterConfig.policy;
+			if (active.scope !== policy.scope || active.revision !== policy.revision + 1 ||
+				['allowedSymbols','deniedSymbols','anchorSymbols','observedSymbols','entryMode','rangeMode'].some(
+					key => JSON.stringify(active[key]) !== JSON.stringify(preview.policy[key])))
+				throw new Error('请重新读取并核对生效范围');
+			this.showToast('CONFIG', '标的准入已保存', 'success');
 			return true;
-		} catch {
-			this.showToast('CONFIG', '无法确认币种名单已生效，已保留草稿，请核对后重试', 'error');
+		} catch (error) {
+			this.showToast('CONFIG', error.message + ' · 请重新读取并预览', 'error');
 			return false;
 		} finally {
 			this._savingSymbolFilter = false;
 			panel.inert = false;
-			monitor.syncSymbolFilterStatus?.('已保存并生效');
+			monitor.syncSymbolFilterStatus?.();
 		}
 	}
 
-	async addToWhitelistOperation(symbolFromChip) {
-		if (!window.monitor?.isConfigEditable || this._savingSymbolFilter) return;
-		if (this.hasSymbolFilterChanges()) {
-			this.showToast('CONFIG', '请先保存币种名单草稿，再快捷添加币种', 'error');
-			return;
+	appendDraft(id, symbols) {
+		const field = document.getElementById(id);
+		const section = field.closest('details');
+		if (section) {
+			section.hidden = false;
+			section.open = true;
 		}
-		const input = document.getElementById('whitelist-add-input');
-		const rawInput = input
-			? String(input.value || '')
-					.trim()
-					.toUpperCase()
-			: '';
-		const raw = String(symbolFromChip || rawInput)
-			.trim()
-			.toUpperCase();
-		if (!raw) {
-			this.showToast('ERROR', '请输入币种', 'error');
-			return;
-		}
-		const ok = await this.ensureAuthenticated();
-		if (!ok) return;
-		try {
-			const res = await fetch('/api/scanner/whitelist', {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					Authorization: `Bearer ${this.authToken}`,
-				},
-				body: JSON.stringify({ symbol: raw }),
-			});
-			const data = await res.json();
-			if (data.success) {
-				this.showToast('SCANNER', `已加入白名单：${data.symbol}`, 'success');
-				if (input) input.value = '';
-				this.loadSymbolFilter();
-			} else {
-				this.showToast('ERROR', data.message || '加入白名单失败', 'error');
-			}
-		} catch (e) {
-			console.error('加入白名单失败:', e);
-			this.showToast('NETWORK ERROR', '加入白名单失败: ' + e.message, 'error');
-		}
+		field.value = this.parseSymbols([field.value, ...symbols].join(',')).join('\n');
+		field.dispatchEvent(new Event('input', { bubbles: true }));
+		window.monitor?.syncSymbolFilterStatus?.();
 	}
 
-	async addToBlacklistOperation(symbol) {
-		if (!window.monitor?.isConfigEditable || this._savingSymbolFilter) return;
-		if (this.hasSymbolFilterChanges()) {
-			this.showToast('CONFIG', '请先保存币种名单草稿，再快捷添加币种', 'error');
-			return;
-		}
-		const raw = String(symbol || '')
-			.trim()
-			.toUpperCase();
-		if (!raw) {
-			this.showToast('ERROR', '缺少币种', 'error');
-			return;
-		}
-		const ok = await this.ensureAuthenticated();
-		if (!ok) return;
-		try {
-			const res = await fetch('/api/scanner/blacklist', {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					Authorization: `Bearer ${this.authToken}`,
-				},
-				body: JSON.stringify({ symbol: raw }),
-			});
-			const data = await res.json();
-			if (data.success) {
-				this.showToast('SCANNER', `已加入黑名单：${data.symbol}`, 'success');
-				this.loadSymbolFilter();
-			} else {
-				this.showToast('ERROR', data.message || '加入黑名单失败', 'error');
-			}
-		} catch (e) {
-			console.error('加入黑名单失败:', e);
-			this.showToast('NETWORK ERROR', '加入黑名单失败: ' + e.message, 'error');
-		}
+	addToWhitelistOperation(symbol) {
+		if (!window.monitor?.isConfigEditable || window.monitor.configLocked || this._savingSymbolFilter) return;
+		if (symbol) this.appendDraft('symbol-whitelist', [symbol]);
+	}
+
+	addToBlacklistOperation(symbol) {
+		if (!window.monitor?.isConfigEditable || window.monitor.configLocked || this._savingSymbolFilter) return;
+		this.appendDraft('symbol-blacklist', [symbol]);
 	}
 }
 

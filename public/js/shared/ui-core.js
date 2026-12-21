@@ -289,6 +289,11 @@
         return '正在提交保存，请勿重复操作...';
     }
 
+    window.tradeReceiptLabel = function(state) {
+        const key = {reconciling:'成交待核验，请勿重复提交',open:'挂单中',filled:'已成交',partially_filled:'部分成交',
+            cancelled:'已撤单',unfilled:'未成交',failed:'执行失败',rejected:'已拒绝',accepted:'已受理',submitting:'提交中',prepared:'准备提交'}[state];
+        return key ? window.QuantI18n?.t(key) || key : '';
+    };
     if (typeof window.fetch === 'function' && !window.fetch.__quantUiWrapped) {
         const nativeFetch = window.fetch.bind(window);
         const wrappedFetch = function quantFetchProxy(input, init) {
@@ -297,12 +302,21 @@
             const method = String((init && init.method) || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
             const isMutation = isApi && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE');
 
+            let tradeRequest=false;
             let autoGuardKey = '';
             let autoOverlayShown = false;
             let slowTimer = null;
 
             if (isMutation) {
                 const pathname = url.split('?')[0];
+                if (method==='POST' && /^\/api\/(?:open-position(?:\/limit)?|close-position|positions\/[^/]+\/(?:reduce|add)|tokenized-stock-contracts\/(?:open|resting-orders|positions\/[^/]+\/(?:close|add)))$/.test(pathname)) {
+                    tradeRequest=true;
+                    const headers = new Headers(init?.headers || input?.headers);
+                    let key;
+                    try { key=JSON.parse(init?.body)?.idempotencyKey; } catch {}
+                    if (!headers.has('Idempotency-Key')) headers.set('Idempotency-Key',key || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'));
+                    init={...init,headers};
+                }
                 const headersObj = init?.headers;
                 const noOverlayHeader = headersObj instanceof Headers
                     ? headersObj.get('X-Quant-No-Overlay')
@@ -380,6 +394,7 @@
             }, (err) => {
                 releaseAutoGuard();
                 if (err?.name !== 'AbortError') SyncHealth.recordError(err?.message || '网络异常');
+                if(tradeRequest)return new Response(JSON.stringify({success:false,state:'reconciling'}),{status:202,headers:{'Content-Type':'application/json'}});
                 throw err;
             });
         };

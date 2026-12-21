@@ -150,7 +150,7 @@
 
 	function cycleStatusLabel(status) {
 		const map = {
-			executed: "已执行",
+			executed: "已执行", partial:"部分执行", reconciling:"待核验", resting:"挂单中",
 			wait: "等待回调",
 			hold: "观望",
 			blocked: "已阻断",
@@ -282,6 +282,7 @@
 
 	function setTab(target) {
 		state.activeTab = target || "dashboard";
+		if(state.activeTab==="config" && !dirty) void requestObservation("load");
 		root.querySelectorAll("[data-equity-tab-target]").forEach((btn) => {
 			const active = btn.dataset.equityTabTarget === state.activeTab;
 			btn.classList.toggle("is-active", active);
@@ -551,7 +552,7 @@
 				container.innerHTML = "";
 				return;
 			}
-			const label = mode === "config" ? t("预设分组填入：") : t("快捷切换：");
+			const label = mode === "config" ? t("加入自选观察草稿") : t("快捷切换：");
 			container.innerHTML =
 				`<span class="equity-preset-label">${esc(label)}</span>` +
 				presets
@@ -568,8 +569,8 @@
 		if (stratPresetBox) {
 			stratPresetBox.innerHTML =
 				`<span class="equity-preset-label">${esc(t("策略方案快填："))}</span>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN残差回归（0.55x降权+6h冷却） · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（14股 · 动量+IBS+跨市场）"))}</button>` +
-				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("14股横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（14股 · 动量+IBS）"))}</button>`;
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="three_engine_b" title="${esc(t("横截面动量L3/S3 + 蓝筹8股IBS+RSI2 + BTC锚定COIN残差回归（0.55x降权+6h冷却） · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案B 三引擎全量（动量+IBS+跨市场）"))}</button>` +
+				`<button type="button" class="equity-preset-chip" data-equity-strategy-preset="dual_engine_a" title="${esc(t("横截面动量L3/S3 + 蓝筹8股IBS+RSI2 · 纯美股无加密关联 · 尾盘GTX · 1%风险（需点击保存配置生效）"))}">${esc(t("方案A 双引擎稳健（动量+IBS）"))}</button>`;
 		}
 	}
 
@@ -1147,7 +1148,8 @@
 					cancel_limit: "撤销挂单",
 					protection: "保护同步",
 				};
-				receiptEl.textContent = `${t(typeMap[firstAct.type] || firstAct.type)} · ${firstAct.success ? t("成功") : t("失败")}`;
+				receiptEl.textContent = latest.actions.length>1 ? cycleStatusLabel(latest.status) + " · " + latest.actions.length :
+                    t(typeMap[firstAct.type] || firstAct.type)+" · "+(window.tradeReceiptLabel(firstAct.state) || t(firstAct.success?"成功":"失败"));
 			}
 		}
 		window.QuantI18n?.apply?.(panel);
@@ -1347,18 +1349,7 @@
 				if (map[opt.value]) opt.textContent = map[opt.value];
 			});
 		}
-		const recSel = el("equity-cfg-recommend-profile");
-		if (recSel) {
-			const map = {
-				balanced: t("均衡精选 (成交额+点差+分散)"),
-				high_liquidity: t("高流动性优先 (24h成交额)"),
-				momentum: t("趋势动量优先 (活跃波幅)"),
-				low_vol_etf: t("稳健指数与蓝筹"),
-			};
-			Array.from(recSel.options).forEach((opt) => {
-				if (map[opt.value]) opt.textContent = map[opt.value];
-			});
-		}
+
 	}
 
 	async function loadCyclesPage(page) {
@@ -1451,9 +1442,9 @@
 							${actions
 								.map(
 									(a) => `<div class="equity-candidate-row">
-										<strong translate="no">${esc(a.symbol)} · ${esc(a.type)}</strong>
-										<span class="equity-badge ${a.success ? "equity-badge-ok" : "equity-badge-bad"}">${esc(a.success ? t("成功") : t("失败"))}</span>
-										<span translate="no">${esc(a.message)}</span>
+										<strong translate="no">${esc(a.symbol)} · ${esc(t(({open:"市价开仓",close:"平仓",cancel_limit:"撤销挂单",place_limit:"GTX挂单",protection:"保护同步"})[a.type] || a.type))}</strong>
+										<span class="equity-badge ${a.state==="reconciling"?"":a.success?"equity-badge-ok":"equity-badge-bad"}">${esc(a.state==="reconciling"?t("待核验"):window.tradeReceiptLabel(a.state) || t(a.success?"成功":"失败"))}</span>
+										<span translate="no">${esc(a.state==="reconciling" ? t("请勿重复提交") : a.state && a.orderId ? "#"+a.orderId : t(a.message || ""))}</span>
 									</div>`,
 								)
 								.join("")}
@@ -1818,7 +1809,7 @@
 			else node.value = v ?? "";
 		};
 		setVal("equity-cfg-enabled", cfg.enabled);
-		setVal("equity-cfg-watchlist", cfg.watchlist || "NVDAUSDT,TSLAUSDT,SPYUSDT,QQQUSDT");
+		setVal("equity-cfg-watchlist", cfg.watchlist ?? "");
 		setVal("equity-cfg-execution-mode", cfg.executionMode || "dry_run");
 		setVal("equity-cfg-budget", cfg.budgetUsdt ?? 0);
 		setVal("equity-cfg-max-leverage", cfg.maxLeverage ?? 2);
@@ -1958,74 +1949,219 @@
 		} catch {}
 	}
 
-	function renderWatchlistRecommendation() {
-		const box = el("equity-cfg-recommend-preview");
-		if (!box) return;
-		const rec = state.recommendedWatchlist;
-		if (!rec || !Array.isArray(rec.items) || !rec.items.length) {
-			box.hidden = true;
-			box.innerHTML = "";
+	const tr = (zh,en) => document.documentElement.lang.startsWith("en") ? en : zh;
+	let observation, observationPreview, expiryTimer, observationBusy=false, dirty=false;
+	const obs = id => el("eo-"+id);
+	const postObservation = async (url,payload) => {
+		const response=await fetch(url,{cache:"no-store",headers:getAuthHeaders({"Content-Type":"application/json"}),
+			...(payload?{method:"POST",body:JSON.stringify(payload)}:{})});
+		const data=await response.json();
+		if(!response.ok || !data.success) throw Error(data.error||data.message||"HTTP "+response.status);
+		return data;
+	};
+	function observationForm(){
+		const host=el("equity-observation");
+		if(!host)return;
+		const previous=Array.from(host.querySelectorAll("input,select"));
+		const select=(id,label,options)=>`<label>${label}<select id="eo-${id}" class="cyber-input">${Object.entries(options).map(([v,l])=>`<option value="${v}">${l}</option>`).join("")}</select></label>`;
+		const number=(id,label,min,max,step=1)=>`<label>${label}<input id="eo-${id}" class="cyber-input" type="number" required min="${min}" ${max?'max="'+max+'"':''} step="${step}"></label>`;
+		host.innerHTML=`<div class="eo-head"><h2 class="equity-card-title">${tr("美股永续 · 观察与推荐","US equity perpetuals · Observation")}</h2><span id="eo-scope"></span></div>
+			<p class="equity-card-sub">${tr("全目录仅供观察。推荐不会修改交易白名单、调用 AI 或下单。","Catalog observation never changes trading access, calls AI or places orders.")}</p>
+			<form id="eo-form"><div class="eo-grid">
+			${select("equityDiscoveryMode",tr("发现方式","Discovery"),{off:tr("关闭自动观察","Automatic observation off"),observe:tr("只读观察","Observe only"),authorized:tr("授权范围供数","Authorized strategy data")})}
+			${select("equityObserveScope",tr("观察范围","Coverage"),{selected:tr("白名单与自选","Allowlist and watchlist"),catalog:tr("已核验全目录","Verified catalog")})}
+			${select("profile",tr("推荐模板","Profile"),{balanced:tr("均衡精选","Balanced"),high_liquidity:tr("高流动性","High liquidity"),momentum:tr("趋势动量","Momentum"),low_vol_etf:tr("宽基与蓝筹","Indexes and blue chips")})}
+			${select("refresh",tr("刷新方式","Refresh"),{manual:tr("手动","Manual"),cycle:tr("跟随美股评估周期","After equity evaluations")})}
+			${number("minVolume24hUsdt",tr("最低 24h 成交额 · USDT","Min 24h turnover · USDT"),0,null,"any")}
+			${number("maxSpreadBps",tr("最大价差 · bps","Max spread · bps"),2,50,"any")}
+			${number("limit",tr("最多推荐","Max results"),3,10)}
+			${number("maxPerSector",tr("每行业上限","Max per sector"),1,10)}
+			</div><div class="eo-actions"><label><input type="checkbox" id="eo-excludeLeveragedInverse"> ${tr("排除杠杆及反向产品","Exclude leveraged and inverse products")}</label>
+			<button type="button" class="cyber-btn" id="eo-reset">${tr("读取已保存设置","Reload settings")}</button>
+			<button type="button" class="cyber-btn" id="eo-save">${tr("预览偏好变更","Preview preferences")}</button>
+			<button class="cyber-btn" id="eo-probe">${tr("刷新推荐","Refresh results")}</button></div></form>
+			<div id="eo-message" role="status"></div><div id="eo-supply"></div><div id="eo-results"></div>`;
+		obs("form").onsubmit=e=>{e.preventDefault();void requestObservation("probe");};
+		obs("reset").onclick=()=>void requestObservation("load");
+		obs("save").onclick=()=>void requestObservation(observationPreview?"apply":"preview");
+		obs("form").oninput=()=>{
+			dirty=true;
+			resetPreview();
+			state.recommendedWatchlist=null;
+			renderWatchlistRecommendation();
+			obs("message").textContent=tr("当前为未保存偏好。刷新只试算，不保存。","Unsaved preferences. Refresh runs a preview only.");
+		};
+		let profile=obs("profile").value;
+		const defaultVolume=name=>name==="high_liquidity"?30000000:10000000;
+		obs("profile").onfocus=()=>{profile=obs("profile").value;};
+		obs("profile").onchange=()=>{
+			const volume=obs("minVolume24hUsdt");
+			if(volume.valueAsNumber===defaultVolume(profile))volume.value=defaultVolume(obs("profile").value);
+			profile=obs("profile").value;
+		};
+		obs("equityDiscoveryMode").onchange=()=>syncRefresh();
+		obs("results").onclick=event=>{
+			const button=event.target.closest("[data-eo-action]");
+			const r=state.recommendedWatchlist;
+			if(!r||!button)return;
+			if(Date.now()>=r.expiresAt)return renderWatchlistRecommendation();
+			const row=r.items.find(item=>item.baseSymbol===button.dataset.base);
+			if(!row)return;
+			openEquityPolicy([row.baseSymbol],{scope:r.scope,revision:r.revision,expiresAt:r.expiresAt,action:button.dataset.eoAction});
+		};
+		if(previous.length && observation){
+			for(const field of previous){
+				const target=el(field.id);
+				if(field.type==="checkbox")target.checked=field.checked;
+				else target.value=field.value;
+			}
+			obs("scope").textContent=observation.scope+" · v"+observation.revision;
+			resetPreview();
+			syncRefresh();
+			if(dirty)obs("message").textContent=tr("偏好尚未保存","Unsaved preferences");
+		}
+		obs("form").inert=!!observationBusy;
+	}
+	function renderSupply(){
+		const target=obs("supply"),limits=observation?.limits,report=observation?.strategy;
+		if(!target||!limits)return;
+		const active=observation.equityDiscoveryMode==="authorized";
+		const preview=obs("equityDiscoveryMode").value==="authorized"&&!active;
+		const status={ranked:tr("已完成排名","Ranked"),incomplete:tr("样本不全，暂停再平衡","Incomplete sample · Rebalance paused"),
+			disabled:tr("策略未启用","Disabled"),outside_window:tr("非再平衡时段","Outside window"),
+			insufficient:tr("有效样本不足","Insufficient sample"),not_due:tr("未到再平衡日","Not due")};
+		const proxy={aligned:tr("已对齐","Aligned"),misaligned:tr("时间未对齐，跳过信号","Not aligned · Signal skipped"),pending:tr("缺少数据","Unavailable"),unused:tr("本轮未使用","Unused")};
+		const lines=[tr("常规上限","Standard limits")+" · "+tr("并发","Concurrent")+" "+limits.concurrent+" / "+tr("每行业","Per sector")+" "+limits.sector];
+		if(limits.xsecEnabled)lines.push(tr("横截面动量","Cross-sectional momentum")+" · "+tr("并发","Concurrent")+" "+limits.xsecConcurrent+" / "+tr("豁免行业上限","Sector limit waived"));
+		if(limits.proxyEnabled)lines.push(tr("加密代理 · BTC 仅作只读基准，COIN 适用时段例外","Crypto proxy · BTC read-only, session exception for COIN"));
+		const title=preview?tr("待保存 · 授权范围供数","Unsaved · Authorized strategy data"):active?tr("已配置 · 授权范围供数","Configured · Authorized strategy data"):tr("策略供数 · 原独立链路","Strategy data · Original source");
+		target.innerHTML=`<div class="eo-head"><strong>${title}</strong>${report?'<span>'+tr("最近评估","Last evaluation")+' · '+new Date(report.at).toLocaleString()+'</span>':''}</div>
+			<div class="eo-meta">${tr("供数仅限交易白名单内的有效标的。推荐数量不限制策略样本，原交易开关与实盘许可继续生效。","Only eligible allowlisted instruments feed strategies. Recommendation limits do not cap the sample. Existing trading gates apply.")}</div>
+			<div class="eo-limits">${lines.map(line=>'<span>'+esc(line)+'</span>').join("")}</div>`;
+		if(!report||preview){
+			if(active&&!preview)target.insertAdjacentHTML("beforeend",'<div class="eo-meta">'+tr("等待授权后的首次评估","Waiting for the first authorized evaluation")+'</div>');
 			return;
 		}
-		box.hidden = false;
-		const chips = rec.items
-			.map(
-				(item) =>
-					`<span class="equity-recommend-chip" translate="no"><strong>${esc(item.symbol)}</strong> <span class="text-dim">${esc(item.sector)}</span> <span>${esc(item.reason)}</span></span>`,
-			)
-			.join("");
-		const applyBtn = state.configUnlocked
-			? ""
-			: ` <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cfg-recommend-apply">${esc(t("解锁并填入列表"))}</button>`;
-		box.innerHTML = `<div><span translate="no">${esc(rec.criteriaSummary)}</span>${applyBtn}</div><div class="equity-recommend-chips">${chips}</div>`;
+		const warning=report.xsec==="incomplete"||report.proxy==="misaligned"||report.directory!=="available";
+		const details=[tr("评估 / 准入","Evaluated / eligible")+" "+report.evaluated.length+" / "+report.eligible.length,
+			tr("横截面","Ranking")+" · "+(status[report.xsec]||report.xsec),tr("代理基准","Proxy")+" · "+(proxy[report.proxy]||report.proxy)];
+		if(report.reads)details.push(tr("同轮复用","Reused reads")+" "+report.reads.reused);
+		if(report.directory!=="available")details.push(tr("目录为空或不可用","Empty or unavailable directory"));
+		if(report.window?.close===null)details.push(tr("交易日历未核验","Unknown calendar"));
+		if(report.missing.length)details.push(tr("缺失","Missing")+" · "+report.missing.join(", "));
+		target.insertAdjacentHTML("beforeend",'<div class="eo-limits" data-warning="'+warning+'">'+details.map(line=>'<span>'+esc(line)+'</span>').join("")+'</div>');
 	}
-
-	async function recommendWatchlist() {
-		const btn = el("equity-cfg-recommend-btn");
-		const profile = el("equity-cfg-recommend-profile")?.value || "balanced";
-		if (btn) {
-			btn.disabled = true;
-			btn.textContent = t("筛选推荐中...");
+	function syncRefresh(){
+		renderSupply();
+		obs("probe").disabled=!observation?.active;
+		obs("refresh").disabled=obs("equityDiscoveryMode").value==="off";
+		if(obs("refresh").disabled)obs("refresh").value="manual";
+	}
+	function resetPreview(){
+		observationPreview=null;
+		obs("save").textContent=tr("预览偏好变更","Preview preferences");
+	}
+	function populateObservation(data){
+		observation=data;
+		dirty=false;
+		resetPreview();
+		obs("scope").textContent=data.scope+" · v"+data.revision;
+		for(const [key,value] of Object.entries({...data.recommendation,equityDiscoveryMode:data.equityDiscoveryMode,equityObserveScope:data.equityObserveScope})){
+			if(key==="excludeLeveragedInverse")obs(key).checked=value;
+			else obs(key).value=value;
 		}
-		try {
-			const res = await fetch("/api/tokenized-stock-contracts/watchlist/recommend", {
-				method: "POST",
-				headers: getAuthHeaders({ "Content-Type": "application/json" }),
-				body: JSON.stringify({ profile, limit: 6 }),
-			});
-			const data = await res.json().catch(() => ({}));
-			if (!res.ok || !data.success || !data.result) {
-				toast("一键推荐失败", data.error || t("请稍后重试"), "error");
-				return;
+		syncRefresh();
+		state.recommendedWatchlist=data.result;
+		obs("message").textContent=data.active?tr("1 bps = 0.01%。仅在原美股评估运行时跟随刷新。","1 bps = 0.01%. Cycle refresh requires an existing equity evaluation."):tr("当前环境未启用币安美股模块","Binance equity module unavailable");
+		renderWatchlistRecommendation();
+	}
+	async function requestObservation(action){
+		if(observationBusy)return;
+		const form=obs("form");
+		if(!form)return;
+		if(action!=="load" && (!observation || !form.reportValidity()))return;
+		observationBusy=true;
+		form.inert=true;
+		obs("message").textContent=tr("正在读取…","Loading…");
+		const endpoint="/api/market-discovery/";
+		try{
+			if(action==="load")return populateObservation(await postObservation(endpoint+"equity"));
+			const {scope,revision,assetClass}=observation;
+			const equityObserveScope=obs("equityObserveScope").value;
+			const equityDiscoveryMode=obs("equityDiscoveryMode").value;
+			const recommendation={profile:obs("profile").value,refresh:obs("refresh").value,
+				excludeLeveragedInverse:obs("excludeLeveragedInverse").checked};
+			for(const key of ["limit","maxSpreadBps","minVolume24hUsdt","maxPerSector"])recommendation[key]=obs(key).valueAsNumber;
+			if(recommendation.maxPerSector>recommendation.limit)throw Error(tr("每行业上限不能超过推荐数量","Sector limit exceeds result limit"));
+			if(action==="probe"){
+				const data=await postObservation("/api/tokenized-stock-contracts/watchlist/recommend",{scope,revision,equityObserveScope,...recommendation});
+				state.recommendedWatchlist=data.result;
+				obs("message").textContent=dirty?tr("试算结果 · 偏好尚未保存","Preview · Unsaved preferences"):"";
+				renderWatchlistRecommendation();
+			}else if(action==="preview"){
+				const result=await postObservation(endpoint+"policy/preview",{scope,revision,assetClass,equityDiscoveryMode,equityObserveScope,recommendation});
+				if(result.requiresConfirmation||result.added.length||result.removed.length)throw Error("Unexpected access change");
+				const changes=[];
+				for(const [key,value] of Object.entries({equityDiscoveryMode,equityObserveScope,...recommendation})){
+					const before=observation[key]??observation.recommendation[key];
+					if(before===value)continue;
+					const field=obs(key);
+					const name=field.parentElement.childNodes;
+					const label=(field.type==="checkbox"?name[1]:name[0]).textContent.trim();
+					const display=v=>typeof v==="boolean"?(v?tr("是","Yes"):tr("否","No")):
+						Array.from(field.options||[]).find(o=>o.value===v)?.textContent??v;
+					changes.push(label+" "+display(before)+" → "+display(value));
+				}
+				if(!changes.length){
+					obs("message").textContent=tr("偏好未变化","No changes");
+					return;
+				}
+				observationPreview=result.previewId;
+				obs("save").textContent=tr("确认保存偏好","Confirm preferences");
+				obs("message").textContent=tr("仅更新供数和推荐设置，不变更交易范围。","Update data and recommendation settings without changing trading access.")+" · v"+revision+" → v"+(revision+1)+" · "+changes.join(" · ");
+			}else{
+				await postObservation(endpoint+"policy/apply",{previewId:observationPreview,expectedRevision:revision});
+				const data=await postObservation(endpoint+"equity");
+				if(data.scope!==scope||data.revision!==revision+1)throw Error("policy_changed");
+				populateObservation(data);
+				obs("message").textContent=tr("偏好已保存，交易范围未变","Preferences saved. Trading access unchanged.");
 			}
-			state.recommendedWatchlist = data.result;
+		}catch(error){
+			resetPreview();
+			state.recommendedWatchlist=null;
 			renderWatchlistRecommendation();
-			if (state.configUnlocked && el("equity-cfg-watchlist")) {
-				el("equity-cfg-watchlist").value = data.result.watchlist;
-				toast(
-					"已填入推荐监控列表",
-					t("已按实时成交额与点差填入 {count} 个美股合约，点击保存配置生效。", {
-						count: data.result.symbols?.length || 0,
-					}),
-					"success",
-				);
-			} else {
-				toast(
-					"智能推荐完成",
-					t("已生成 {count} 个推荐美股合约，点击“解锁并填入列表”即可应用。", {
-						count: data.result.symbols?.length || 0,
-					}),
-					"info",
-				);
-			}
-		} finally {
-			if (btn) {
-				btn.disabled = false;
-				btn.textContent = t("一键智能推荐");
-			}
-		}
+			obs("message").textContent=tr("请重新读取设置 · ","Reload settings · ")+error.message;
+		}finally{obs("form").inert=false;observationBusy=false;}
 	}
-
+	function renderWatchlistRecommendation(){
+		const box=obs("results");
+		if(!box)return;
+		clearTimeout(expiryTimer);
+		const r=state.recommendedWatchlist;
+		if(!r){box.textContent="";return;}
+		if(r.expiresAt<=Date.now()){box.textContent=tr("推荐已过期，请刷新。","Results expired. Refresh to continue.");return;}
+		expiryTimer=setTimeout(renderWatchlistRecommendation,r.expiresAt-Date.now()+10);
+		const names={
+			missing_quote:"缺盘口",stale_quote:"报价过期或时间未知",invalid_quote:"异常盘口",spread_exceeded:"价差超限",
+			missing_turnover:"成交额缺失",insufficient_turnover:"成交额不足",explicit_deny:"禁止开仓",unclassified:"产品待核验",
+			leveraged_inverse:"杠杆或反向",sector_limit:"行业已满",limit:"数量已满",probe_limit:"未探测",
+			missing_price:"缺价格",outside_profile:"模板范围外",outside_allowlist:"未授权",manage_only:"仅管理",listed:"名单内"
+		};
+		const label=k=>tr(names[k]||k,k.replaceAll("_"," "));
+		const c=r.coverage;
+		const coverage=[[tr("推荐","Picks"),r.items.length],[tr("已核验盘口","Verified books"),c.verified],
+			[tr("探测 / 上限","Probes / cap"),c.probed+" / "+c.probeLimit],[tr("观察 / 目录","Observed / catalog"),c.observed+" / "+c.catalog]];
+		const tags=Object.entries(r.excluded).map(([k,n])=>esc(label(k))+" "+n).join(" · ");
+		const button=(action,text,base)=>`<button type="button" class="cyber-btn" data-eo-action="${action}" data-base="${esc(base)}">${text}</button>`;
+		const empty=r.directoryStatus==="unavailable"?tr("目录不可用","Catalog unavailable"):r.directoryStatus==="empty"?tr("目录为空","Empty catalog"):
+			!c.observed?tr("观察范围为空，请添加自选或选择全目录。","Choose catalog or add watched symbols."):tr("已探测范围内暂无合格结果","No qualifying results in the checked sample");
+		box.innerHTML=`<div class="eo-stats">${coverage.map(([k,v])=>`<div>${k}<strong>${v}</strong></div>`).join("")}</div>
+		<div class="eo-meta">Binance · ${esc(r.source)} · ${esc(r.executionMode)} · ${esc(r.criteriaSummary)} · ${new Date(r.generatedAt).toLocaleTimeString()} – ${new Date(r.expiresAt).toLocaleTimeString()}</div>
+		${!r.items.length?`<p>${empty}</p>`:""}
+		${r.items.map(i=>`<div class="eo-pick"><strong>${esc(i.symbol)}</strong><span>${esc(tr(i.sector,i.sectorId))} · ${esc(label(i.access))}</span><span>${fmtNum(i.quoteVolume24h/1e6,2)}M USDT · ${fmtNum(i.spreadBps)} bps</span>
+		<div>${button("observe",tr("加入观察","Watch"),i.baseSymbol)}${i.access==="listed"?"":button("allow",tr("白名单草稿","Allowlist draft"),i.baseSymbol)}${button("deny",tr("禁止草稿","Deny draft"),i.baseSymbol)}</div></div>`).join("")}
+		${tags?`<details><summary>${tr("排除明细","Exclusions")} · ${tags}</summary>${r.rows.filter(i=>i.excluded).map(i=>`<div class="eo-meta">${esc(i.symbol)} · ${esc(label(i.access))} · ${esc(label(i.excluded))} · ${i.quoteVolume24h===null?"—":fmtNum(i.quoteVolume24h,0)} USDT · ${i.spreadBps===null?"—":fmtNum(i.spreadBps)} bps</div>`).join("")}</details>`:""}`;
+	}
 	function jumpToUsEquityTab(symbol) {
 		if (symbol) state.selectedSymbol = symbol;
 		const navBtn = document.querySelector('[data-tab="tab-tokenized-equities"]');
@@ -2072,7 +2208,9 @@
 			if (!res.ok || !data.success) {
 				toast("美股组合决策", data.error || data.result?.message || t("运行失败"), "error");
 			} else {
-				toast("美股组合决策", data.result?.message || t("本轮美股永续组合决策已完成"), "success");
+				const status=data.result?.cycle?.status || data.result?.status;
+                const warn=["partial","reconciling","failed"].includes(status);
+                toast("美股组合决策",warn?cycleStatusLabel(status):data.result?.message || t("本轮美股永续组合决策已完成"), warn?"warning":"success");
 			}
 			await load({ force: true });
 		} finally {
@@ -2163,7 +2301,6 @@
 
 		const payload = {
 			enabled: Boolean(el("equity-cfg-enabled")?.checked),
-			watchlist: String(el("equity-cfg-watchlist")?.value || "").trim(),
 			executionMode,
 			budgetUsdt: Number(el("equity-cfg-budget")?.value ?? 0),
 			maxLeverage: Number(el("equity-cfg-max-leverage")?.value || 2),
@@ -2231,11 +2368,7 @@
 				toast("配置已锁定", t("请先点击“解锁编辑”后再应用预设分组"), "warning");
 				return;
 			}
-			const wlInput = el("equity-cfg-watchlist");
-			if (wlInput) {
-				wlInput.value = symbols.join(",");
-				toast("已填入预设", t("已将「{name}」({count} 个当前在线合约) 填入监控列表", { name: t(group.label), count: symbols.length }), "success");
-			}
+			openEquityPolicy(symbols);
 			return;
 		}
 		state.selectedSymbol = symbols[0];
@@ -2259,10 +2392,6 @@
 		};
 		if (presetKey === "three_engine_b" || presetKey === "dual_engine_a") {
 			const isPlanB = presetKey === "three_engine_b";
-			setVal(
-				"equity-cfg-watchlist",
-				"SPYUSDT,QQQUSDT,NVDAUSDT,TSLAUSDT,MSFTUSDT,AAPLUSDT,GOOGLUSDT,METAUSDT,AMZNUSDT,AMDUSDT,PLTRUSDT,MSTRUSDT,COINUSDT,HOODUSDT",
-			);
 			setVal("equity-cfg-strat-xsec", true);
 			setVal("equity-cfg-strat-ibs", true);
 			setVal("equity-cfg-strat-cross", isPlanB);
@@ -2286,15 +2415,26 @@
 			toast(
 				"已填入策略方案",
 				isPlanB
-					? t("已填入方案B三引擎全量参数（横截面动量+蓝筹IBS+BTC残差回归 · 14股），请核对后点击“保存配置”生效")
-					: t("已填入方案A纯美股双引擎参数（横截面动量+蓝筹IBS · 14股），请核对后点击“保存配置”生效"),
+					? t("已填入方案B三引擎参数（横截面动量+蓝筹IBS+BTC残差回归），请核对后点击“保存配置”生效")
+					: t("已填入方案A纯美股双引擎参数（横截面动量+蓝筹IBS），请核对后点击“保存配置”生效"),
 				"success",
 			);
 			return;
 		}
 	}
 
+	function openEquityPolicy(observed = [],target=null) {
+		const panel = el("global-symbol-filter-panel");
+		if (!panel) return;
+		panel.dataset.asset = "tokenized_equity_derivative";
+		panel.pendingTarget=target;
+		panel.pendingObservations = observed;
+		window.TradingAuditUI.openConfigPanel("tab-account-risk", panel.id);
+		window.scannerManager?.loadSymbolFilter(panel.dataset.asset);
+	}
+
 	function bindEvents() {
+		el("equity-policy-open")?.addEventListener("click", () => openEquityPolicy());
 		root.addEventListener("click", (event) => {
 			const tabBtn = event.target.closest("[data-equity-tab-target]");
 			if (tabBtn) {
@@ -2351,17 +2491,6 @@
 				}
 				return;
 			}
-			const applyRecBtn = event.target.closest("#equity-cfg-recommend-apply");
-			if (applyRecBtn && state.recommendedWatchlist?.watchlist) {
-				state.configUnlocked = true;
-				applyConfigLockState();
-				if (el("equity-cfg-watchlist")) {
-					el("equity-cfg-watchlist").value = state.recommendedWatchlist.watchlist;
-				}
-				renderWatchlistRecommendation();
-				toast("已填入推荐监控列表", t("已解锁并填入推荐列表，点击保存配置生效。"), "success");
-				return;
-			}
 		});
 
 		el("dash-open-us-equity")?.addEventListener("click", () => jumpToUsEquityTab());
@@ -2387,7 +2516,7 @@
 		});
 		el("equity-limit-prefill")?.addEventListener("click", () => prefillLimitFormFromMarket());
 		el("equity-limit-submit")?.addEventListener("click", () => void placeManualRestingOrder());
-		el("equity-cfg-recommend-btn")?.addEventListener("click", () => void recommendWatchlist());
+
 		el("equity-config-save")?.addEventListener("click", () => void saveConfig());
 		el("equity-config-lock-toggle")?.addEventListener("click", () => {
 			state.configUnlocked = !state.configUnlocked;
@@ -2431,6 +2560,7 @@
 			renderLedger();
 			renderContext();
 			renderBacktestResult();
+			observationForm();
 			renderWatchlistRecommendation();
 			populateConfigForm();
 			window.QuantI18n?.apply?.(root);
@@ -2439,6 +2569,7 @@
 		});
 	}
 
+	observationForm();
 	bindEvents();
 	applyConfigLockState();
 	// Hydrate main dashboard US Equity summary panel on initial page load & keep fresh every 30s

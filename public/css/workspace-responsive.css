@@ -1,0 +1,97 @@
+/* Keep actions reachable when translated labels need more space. */
+#tab-ai-logs .audit-workspace-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+#tab-ai-logs .workspace-heading .audit-workspace-head-actions .cyber-btn {
+  min-width: 0;
+  min-height: 44px;
+  height: auto;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.35;
+  padding-block: 8px;
+  justify-content: center;
+}
+@media (max-width: 960px) {
+  #tab-ai-logs .workspace-heading:has(.workspace-jump),
+  #tab-ai-logs #ai-dispatch-audit .workspace-heading {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  #tab-ai-logs .workspace-heading .audit-workspace-head-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(135px,100%),1fr));
+    width: 100%;
+  }
+  #tab-ai-logs .workspace-heading .audit-workspace-head-actions .cyber-btn {
+    width: 100%;
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 768px) {
+  html:lang(en) #tab-config .cfg-actions .config-maintenance-trigger {
+    white-space: normal;
+    height: auto;
+    line-height: 1.2;
+    text-align: center;
+    padding-block: 5px;
+  }
+  html:lang(en) #tab-config .cfg-actions .config-maintenance-menu { flex: 1.4 1 0; }
+  html:lang(en) #tab-scan .scan-filter-fields {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+}
+@container trade-tools (max-width: 440px) {
+  #tab-portfolio .trade-tools-row .trade-tools-chart-group { flex-wrap: wrap; }
+  #tab-portfolio .trade-tools-row .trade-symbol-picker {
+    flex: 1 0 100%;
+    grid-template-columns: minmax(0,1fr) minmax(0,1.5fr);
+  }
+  #tab-portfolio .trade-tools-chart-group .trade-other-period { flex: 1; }
+}
+@media (max-width: 600px) {
+  html:lang(en) #discovery-inspector .di-controls {
+    grid-template-columns: minmax(0,1fr) auto;
+  }
+  html:lang(en) #discovery-inspector .di-controls label:has(select) { grid-column: 1/-1; }
+  html:lang(en) #discovery-inspector #di-run { padding-inline: 18px; }
+}
+
+/* Long confirmation labels must remain visible, including at increased font sizes. */
+.modal :is(.reset-config-actions, .qs-preview-actions, .pos-ops-modal-actions) { flex-wrap: wrap; }
+.modal :is(.reset-config-actions, .qs-preview-actions, .pos-ops-modal-actions) .cyber-btn,
+.modal[id$="-confirm-modal"] .cyber-btn {
+  min-height: 44px;
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+@media (max-width: 540px) {
+  .modal .reset-config-actions { flex-direction: column; align-items: stretch; }
+  .modal .reset-config-actions .cyber-btn { width: 100%; }
+  .modal .reset-config-modal-inner { max-height: calc(100dvh - 48px); overflow-y: auto; }
+}
+
+.modal .modal-option-actions,
+.modal .modal-option-actions > div {
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.modal .modal-option-actions .cyber-btn {
+  min-height: 44px;
+  height: auto;
+  white-space: normal;
+  line-height: 1.35;
+}
+@media (max-width: 600px) {
+  .modal .modal-option-actions > div { width: 100%; }
+  .modal .modal-option-actions .cyber-btn { flex: 1 1 80px; padding-inline: 6px; }
+}

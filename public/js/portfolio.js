@@ -457,7 +457,7 @@
 			sideCol.append(sec);
 		};
 
-		addEntityCard("持仓与保护",holdings.map(p=>{
+		addEntityCard("决策时持仓与保护",holdings.map(p=>{
 			const rev=p.manageable ? plan?.reviews?.find(r=>r.positionUid===p.uid)?.action : null;
 			return {
 				title:p.symbol,
@@ -465,9 +465,9 @@
 					{cls:p.side==="long"?"is-ok":"is-danger",text:label(p.side)},
 					{cls:"is-muted",text:label(p.owner)},
 					{cls:p.manageable?"is-cyan":"is-muted",text:p.manageable?label(rev||"hold"):text("只读")},
-					{cls:p.protected?"is-ok":"is-warn",text:p.protected?text("止损已核验")+" "+num(p.stop,4):text("持仓保护待核验")},
+					{cls:p.protected?"is-ok":"is-warn",text:p.protected?text("止损已核验")+" "+num(p.stop,10):text("持仓保护待核验")},
 				],
-				meta:[text("数量")+" "+num(p.quantity,4),text("入场价")+" "+num(p.entry,4),text("标记价")+" "+num(p.mark,4)].join(" · ")
+				meta:[text("数量")+" "+num(p.quantity,4),text("入场价")+" "+num(p.entry,10),text("标记价")+" "+num(p.mark,10)].join(" · ")
 			};
 		}));
 
@@ -490,7 +490,7 @@
 			let r={};
 			try { r=(typeof act.receipt==="string"?JSON.parse(act.receipt):act.receipt)||{}; } catch {}
 			const tags=[
-				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed","uncertain"].includes(act.status)?"is-danger":"is-cyan",text:label(act.status),raw:act.status},
+				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed"].includes(act.status)?"is-danger":["uncertain","check_required"].includes(act.status)?"is-warn":"is-cyan",text:label(act.status==="settled" && ["reduce","close"].includes(act.action) ? "filled" : act.status),raw:act.status},
 			];
 			if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
 			if(r.reasonCode) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
@@ -498,8 +498,8 @@
 				r.limit && text("挂单价")+" "+num(r.limit,4),
 				r.requested && text("委托量")+" "+num(r.requested,4),
 				r.quantity!=null && text("成交量")+" "+num(r.quantity,4),
-				r.price && text("成交价")+" "+num(r.price,4),
-				r.stopPrice && text("止损价")+" "+num(r.stopPrice,4),
+				r.price && text("成交价")+" "+num(r.price,10),
+				r.stopPrice && text("止损价")+" "+num(r.stopPrice,10),
 				r.fee!=null && text("手续费")+" "+usd(r.fee)+" USDT",
 				r.expires && at(Date.parse(r.expires)),
 				r.orderId && "#"+r.orderId,
@@ -607,7 +607,7 @@
 			time.append(part("small","",label(c.source)+" · "+text(modeLabels[c.mode]||c.mode)));
 			const title=part("strong","ph-title",head);
 			title.append(part("small","",note));
-			header.append(time,title,part("span","ph-state",label(c.status)));
+			header.append(time,title,part("span","ph-state",label(group==="filled" && c.status==="reviewed" ? "filled" : c.status)));
 			box.append(header);
 			const expand=()=>{if(box.open && !box.querySelector(".ph-body")) detail(c,box);};
 			box.addEventListener("toggle",expand);
