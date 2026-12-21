@@ -12,7 +12,7 @@ import {
 	trendView,
 	pinConfigured4h,
 } from "../../src/marketDiscovery/fourHourView";
-import { resolveMinuteScalpUniverse } from "../../src/quant/minuteScalpUniverse";
+import { validateQuantConfig, retiredQuantPeriod } from "../../src/quant/strategies";
 test("restart, revocation, completion, late view and version isolation", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "t8-"));
 	const url = pathToFileURL(join(dir, "test.db")).href;
@@ -100,24 +100,13 @@ test("restart, revocation, completion, late view and version isolation", async (
 	);
 	assert.deepEqual(await pin4h(db, key, available, new Set(), view), []);
 });
-test("live minute strategy never probes extra symbols", () => {
-	const fail = async () => {
-		throw Error("unexpected probe");
-	};
-	const result = resolveMinuteScalpUniverse(
-		[{ symbol: "ETH_USDT" }, { symbol: "SOL_USDT" }],
-		{
-			execution: "live",
-			minuteScalpSymbols: ["ETH"],
-			minuteScalpUniverse: "dynamic",
-			feeBpsPerSide: 2,
-			slippageBpsPerSide: 1,
-			minEdgeBps: 1,
-			maxSpreadBps: 1,
-		} as Parameters<typeof resolveMinuteScalpUniverse>[1],
-		{ candles: fail, health: fail, book: fail },
-	);
-	assert.equal(result.state.costFeasible, true);
-	assert.deepEqual(result.symbols, ["ETH"]);
-	assert.equal(result.state.refreshing, false);
+test("retired live periods cannot generate new entries, saved settings remain readable", () => {
+	for (const timeframe of ["1m","5m"]) {
+		const old={mode:"multi",execution:"live",timeframe,strategies:[timeframe==="1m"?"minute_scalp":"range_reversion"]};
+		assert.throws(()=>validateQuantConfig(old),/退役/);
+		const stored=validateQuantConfig(old,{allowInfeasibleSaved:true});
+		assert.equal(retiredQuantPeriod(stored),true);
+		assert.equal(stored.timeframe,timeframe);
+		assert.equal(stored.mode,"multi");
+	}
 });

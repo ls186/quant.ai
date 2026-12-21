@@ -9,10 +9,10 @@ const original = BinanceClient.prototype.getAllContracts;
 let calls = 0;
 BinanceClient.prototype.getAllContracts = async () => {
   calls++;
-  return ["AAA", "BBB", "CCC", "DDD"].map(symbol => ({ name: `${symbol}_USDT`, status: "TRADING", listedAt: Date.now() - 86400000 }));
+  return ["AAA", "BBB", "CCC", "DDD"].map(symbol => ({ name: `${symbol}_USDT`, status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT", marginAsset: "USDT", listedAt: Date.now() - 86400000 }));
 };
 const { CandidatePoolManager } = await import("../../src/scanner/dataAcquisition/candidatePoolManager");
-const { setBlacklist, setWhitelist, setSymbolFilterMode } = await import("../../src/system/symbolRegistry");
+const { setBlacklist, setWhitelist, setSymbolFilterMode } = await import("./helpers/legacyPolicyFixture");
 const { getCachedListingTimes } = await import("../../src/system/tradableUniverse");
 const manager = new CandidatePoolManager({ maxPoolSize: 2, minPoolSize: 2, autoAdjustPoolSize: false, minVolume24h: 1, minAbsPriceChange: 0 });
 const snapshot = (symbol: string) => ({ symbol: `${symbol}_USDT`, price: 100, volume24h: 20000000, priceChange24h: 5, high24h: 105, low24h: 95, timestamp: Date.now() });
@@ -31,6 +31,9 @@ try {
   assert.deepEqual(manager.filterByPool([snapshot("AAA")] as any), []);
   await setSymbolFilterMode("whitelist");
   await setWhitelist(["AAA"]);
+  const conflict = await manager.coarseScan([snapshot("AAA"), snapshot("BBB")]);
+  assert.deepEqual(conflict.candidates, [], "Explicit deny also applies to the whitelist");
+  await setBlacklist([]);
   const whitelisted = await manager.coarseScan([snapshot("AAA"), snapshot("BBB")]);
   assert.deepEqual(whitelisted.candidates.map(c => c.symbol), ["AAA_USDT"]);
 

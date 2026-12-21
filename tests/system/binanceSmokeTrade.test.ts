@@ -18,6 +18,7 @@ async function main(){
   const xrpRecoveryEntry=process.argv.includes("--xrp-recovery-entry");
   const xrpEarlyProtection=process.argv.includes("--xrp-early-protection");
   assert(!xrpEarlyProtection||xrpRecoveryEntry,"Early protection requires the bounded XRP recovery fixture");
+  if(process.argv.includes("--minute-scalp"))throw Error("1m strategy retired");
   const options=smokeOptions(process.env,process.argv.includes("--execute"),process.argv.includes("--native-trigger"),xrpProtectionVisibility||process.argv.includes("--lost-entry-response"),profileIndex<0?undefined:process.argv[profileIndex+1],process.argv.includes("--minute-scalp"),process.argv.includes("--latency-baseline"),process.argv.includes("--validation-profit"),xrpProtectionVisibility,process.argv.includes("--budget-ioc"));
   assert(!xrpRecoveryEntry||(xrpProtectionVisibility&&options.execute),"Recovery entry is limited to the XRP testnet fault scenario");
   const xrpRestHost=process.env.BINANCE_SMOKE_XRP_REST_HOST;

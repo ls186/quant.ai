@@ -1,0 +1,93 @@
+import "./helpers/offlineTrading.mjs";
+import "./helpers/verifiedBinance";
+import assert from "node:assert/strict";
+import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { quantDb as db } from "../../src/quant/storage";
+import { prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
+import { quantEnvironment } from "../../src/quant/environment";
+import { assertEntryAuthorized, revocationReason } from "../../src/services/instrumentEntryGuard";
+import { initRestingLimitOrdersStorage, modifyRestingOrderByAdmin, syncLlmRestingOrders } from "../../src/services/restingLimitOrderService";
+
+Object.assign(process.env, {
+  EXCHANGE: "binance", BINANCE_USE_TESTNET: "true", TRADING_SYMBOLS: "BTC,ETH",
+  SYMBOL_BLACKLIST: "", TOKENIZED_STOCK_CONTRACT_WATCHLIST: "NVDAUSDT",
+  TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
+});
+await db.executeMultiple(CREATE_TABLES_SQL);
+await initRestingLimitOrdersStorage(db);
+await assertEntryAuthorized("BTC");
+await assertEntryAuthorized("NVDAUSDT", "dry_run");
+await assert.rejects(assertEntryAuthorized("BTC", "dry_run"), /outside_allowlist/);
+assert.equal(revocationReason("catalog_unavailable"), null);
+assert.equal(revocationReason("instrument_unverified"), null);
+assert.equal(revocationReason("manage_only"), "manage_only");
+
+const open = await prepareQuantOrder(db, {
+  execution: "testnet", symbol: "BTC", action: "open", request: { contract: "BTC_USDT", size: 1 },
+  context: { signal: { expiresAt: Date.now() + 60000 }, config: {}, intentNote: "fixture" } as any,
+});
+await assert.rejects(submitQuantOrder(db, { placeOrder: async request => {
+  await db.execute("INSERT INTO system_config(key,value,updated_at) VALUES('runtime:SYMBOL_BLACKLIST','BTC',datetime('now'))");
+  await request.beforeSend!();
+  throw Error("revoked order reached transport");
+} }, open), /explicit_deny/);
+assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status, "aborted");
+const close = await prepareQuantOrder(db, {
+  execution: "testnet", symbol: "BTC", action: "close", request: { contract: "BTC_USDT", size: -1, reduceOnly: true },
+  context: { position: { position_uid: "fixture" } },
+});
+await submitQuantOrder(db, { placeOrder: async request => {
+  await request.beforeSend!();
+  return { id: "close" };
+} }, close);
+
+await db.execute({
+  sql: `INSERT INTO llm_resting_orders (id,environment,symbol,contract,side,order_id,limit_price,quantity,
+    leverage,margin_usdt,stop_loss,invalidation_price,runaway_price,risk_profile,time_horizon,
+    owner,status,expires_at,created_at,updated_at)
+    VALUES ('entry',?,'BTC','BTC_USDT','long','123',100,1,2,50,90,95,110,'medium_term','medium_term',
+    'llm','open','2099-01-01',datetime('now'),datetime('now'))`,
+  args: [quantEnvironment().id],
+});
+const receipt = { id: "123", clientOrderId: "external", contract: "BTC_USDT", size: 1, filled: 0, status: "open", reduceOnly: false };
+let cancels = 0;
+const client = {
+  getOrder: async () => receipt,
+  cancelOrder: async () => { cancels++; if (cancels === 2) receipt.status = "cancelled"; },
+} as any;
+assert.equal((await modifyRestingOrderByAdmin({ orderId: "entry", extendMinutes: 10 }, { db, client })).message, "explicit_deny");
+await syncLlmRestingOrders({ db, client });
+receipt.clientOrderId = "entry";
+receipt.reduceOnly = true;
+await syncLlmRestingOrders({ db, client });
+assert.equal(cancels, 0);
+receipt.reduceOnly = false;
+await syncLlmRestingOrders({ db, client });
+assert.equal((await db.execute("SELECT status FROM llm_resting_orders")).rows[0].status, "open");
+await syncLlmRestingOrders({ db, client });
+assert.equal(cancels, 2);
+const row = (await db.execute("SELECT status,cancel_reason FROM llm_resting_orders")).rows[0];
+assert.equal(row.status, "cancelled");
+assert.equal(row.cancel_reason, "explicit_deny");
+
+// A simulated order crosses its limit on the same tick as revocation.
+const { listTokenizedStockRestingOrders, syncTokenizedStockRestingOrders } =
+  await import("../../src/services/tokenizedStockContractTradingService");
+await listTokenizedStockRestingOrders();
+await db.execute({
+  sql: `INSERT INTO tokenized_stock_resting_orders (id,environment,execution_mode,symbol,contract,side,
+    order_id,limit_price,quantity,leverage,margin_usdt,notional_usdt,stop_loss,invalidation_price,
+    runaway_price,ttl_minutes,source,status,expires_at,created_at,updated_at)
+    VALUES ('equity',?,'dry_run','NVDAUSDT','NVDA_USDT','long','dry-equity',100,1,2,50,100,90,95,
+    110,30,'manual','open','2099-01-01',datetime('now'),datetime('now'))`,
+  args: [quantEnvironment().id],
+});
+await db.execute("INSERT INTO system_config(key,value,updated_at) VALUES('runtime:TOKENIZED_STOCK_CONTRACT_WATCHLIST','SPYUSDT',datetime('now'))");
+const stockSync = await syncTokenizedStockRestingOrders({
+  client: { getFuturesTicker: async () => ({ last: 99 }) } as any,
+  nowMs: Date.parse("2026-12-15T16:00:00Z"),
+});
+assert.equal(stockSync.cancelled, 1, JSON.stringify(stockSync));
+assert.equal(stockSync.settled, 0);
+assert.equal((await db.execute("SELECT cancel_reason FROM tokenized_stock_resting_orders")).rows[0].cancel_reason, "outside_allowlist");
+console.log("PASS policy revocation at dispatch and resting order recovery");

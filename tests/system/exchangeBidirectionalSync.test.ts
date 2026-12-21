@@ -13,6 +13,7 @@ import { isExternalObserveOnlyPosition } from "../../src/services/externalPositi
 import { parseBinanceUserDataPayload } from "../../src/services/binanceUserDataStream";
 import { quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
+import { claimRestingFill, distinctFills, duplicateOpenOrder } from "../../src/services/fillOwnership";
 
 async function main() {
   const folder = mkdtempSync(join(tmpdir(), "exchange-bidir-sync-"));
@@ -60,6 +61,17 @@ async function main() {
     cancelNativeTakeProfit: async () => {},
   };
 
+  const fill = {id:"1",orderId:"test",quantity:1,price:2};
+  assert.equal(distinctFills([fill,fill,{...fill,id:"2"}]).length,2);
+  assert.throws(()=>distinctFills([fill,{...fill,quantity:2}]));
+  await db.execute("CREATE TABLE IF NOT EXISTS llm_resting_orders(environment TEXT,symbol TEXT,status TEXT)");
+  await db.execute({sql:"INSERT INTO llm_resting_orders(environment,symbol,status) VALUES(?,'SOL','open')",args:[quantEnvironment().id]});
+  for (const state of ["open","preparing","uncertain"]) {
+    await db.execute({sql:"UPDATE llm_resting_orders SET status=?",args:[state]});
+    await reconcileLogicalPositionsWithExchange({dbClient: db,exchangeClient: cryptoClient});
+    assert.equal((await db.execute("SELECT * FROM positions WHERE symbol='SOL'")).rows.length,0);
+  }
+  await db.execute("DROP TABLE llm_resting_orders");
   const recon1 = await reconcileLogicalPositionsWithExchange({ dbClient: db, exchangeClient: cryptoClient });
   assert.equal(recon1.length, 1, "Only crypto SOL should be reconciled into crypto positions (NVDA must stay isolated)");
   assert.equal(recon1[0].symbol, "SOL");
@@ -72,6 +84,25 @@ async function main() {
   const solOpenTrades = (await db.execute("SELECT * FROM trades WHERE symbol='SOL' AND type='open'")).rows;
   assert.equal(solOpenTrades.length, 1, "External open fill must be backfilled into trades");
   assert.equal(String((solOpenTrades[0] as any).order_id), "ord-sol-ext-1");
+  const tx = await db.transaction("write");
+  try {
+    const claim = (qty:number)=>claimRestingFill(tx,solRow.exchange_position_key,"SOL","short","ord-sol-ext-1","owned",qty,60);
+    await assert.rejects(claim(1),/ambiguous_resting_fill_owner/);
+    await claim(2);
+    assert.equal((await tx.execute("SELECT * FROM positions WHERE symbol='SOL'")).rows.length,0);
+    assert.equal((await tx.execute("SELECT * FROM trades WHERE symbol='SOL'")).rows.length,0);
+  } finally { await tx.rollback(); tx.close(); }
+  await db.execute(`INSERT INTO positions(position_uid,symbol,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,side,entry_order_id,opened_at,profit_target,source)
+    VALUES ('owned','SOL',2,60,60,0,0,2,'short','ord-sol-ext-1','now',54,'llm')`);
+  await db.execute(`INSERT INTO trades(position_uid,symbol,order_id,side,type,quantity,price,leverage,timestamp,status)
+    VALUES ('owned','SOL','ord-sol-ext-1','short','open',2,60,2,'now','filled')`);
+  assert.equal(await duplicateOpenOrder(db),"SOL");
+  let canceled = false;
+  await syncAllCryptoNativeTakeProfits(db,{...cryptoClient,findNativeTakeProfit:async()=>({id:"tp",active:true,triggerPrice:54}),cancelNativeTakeProfit:async()=>{canceled=true;}});
+  assert.equal(canceled,false);
+  await db.execute("DELETE FROM trades WHERE position_uid='owned'");
+  await db.execute("DELETE FROM positions WHERE position_uid='owned'");
+  assert.equal(await duplicateOpenOrder(db),undefined);
 
   // NVDA 不得串入加密表
   const nvdaInCrypto = (await db.execute("SELECT * FROM positions WHERE symbol='NVDA'")).rows;

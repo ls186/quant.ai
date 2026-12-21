@@ -1,3 +1,4 @@
+import "./helpers/offlineTrading.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
@@ -67,7 +68,7 @@ test("4H maintenance stays aligned after a slow run without replaying missed tic
   } finally { scheduler.stop(); }
 });
 
-test("late 4H candles remain pending, recover once and deduplicate within the bar", async () => {
+test("late 4H candles remain pending, recover once and deduplicate within the bar", async t => {
   const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
   const db = createClient({url:"file::memory:?cache=shared"});
   const previousEnv = { EXCHANGE: process.env.EXCHANGE, BINANCE_API_KEY: process.env.BINANCE_API_KEY,
@@ -95,8 +96,12 @@ test("late 4H candles remain pending, recover once and deduplicate within the ba
   try {
     process.env.EXCHANGE = "binance";
     process.env.BINANCE_USE_TESTNET = "true";
-    delete process.env.BINANCE_API_KEY;
-    delete process.env.BINANCE_API_SECRET;
+    process.env.BINANCE_API_KEY = process.env.BINANCE_API_SECRET = "offline-fixture";
+    const { quantDb } = await import("../../src/quant/storage");
+    await quantDb.execute("CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)");
+    const { BinanceClient } = await import("../../src/services/binanceClient");
+    t.mock.method(BinanceClient.prototype, "getAllContracts", async () =>
+      ["ETH", "SOL"].map(base => ({ name: base + "_USDT", status: "TRADING", contractType: "PERPETUAL", quoteAsset: "USDT", marginAsset: "USDT" })));
     setRuntimeConfigOverrides(settings);
     await db.execute("CREATE TABLE system_config(key TEXT PRIMARY KEY, value TEXT)");
     await db.execute("CREATE TABLE positions(id,position_uid,symbol,side,quantity,entry_price,current_price,stop_loss,leverage,risk_profile,opened_at,intent_note,opened_strategy)");

@@ -197,7 +197,9 @@ async function main() {
 	// 4. Verify B1 (45m) & B2 (60m) backtest apply syncs RESTING_MAX_TTL_MINUTES
 	const db = createClient({ url: `file:${dbFile}` });
 	try {
-		await saveUsEquityBacktestRun(
+		const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
+        await db.executeMultiple(CREATE_TABLES_SQL);
+        await saveUsEquityBacktestRun(
 			{
 				id: "eqbt_b2_ttl_test",
 				generatedAt: new Date().toISOString(),

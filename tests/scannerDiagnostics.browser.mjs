@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const origin = 'http://quant.test';
+const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {} : { channel: 'chrome' });
+const errors = [];
+try {
+    const page = await browser.newPage({ locale: 'zh-CN', serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    page.on('pageerror', error => errors.push(error.message));
+    await page.routeWebSocket('**/*', socket => socket.close());
+    await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin !== origin) return route.abort();
+        if (!url.pathname.startsWith('/api/')) {
+            const path = fileURLToPath(new URL('../public' + (url.pathname === '/' ? '/index.html' : url.pathname), import.meta.url));
+            return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
+        }
+        if (url.pathname === '/api/login')
+            return route.fulfill({json:{success:true,token:"mock-session"}});
+        assert.equal(request.method(),"GET");
+        if (url.pathname === '/api/auth/google/status') return route.fulfill({ json: { enabled: true, bound: false } });
+        return route.fulfill({ json: { success: true, positions: [], data: [] } });
+    });
+
+
+    const password = page.locator("#password-input");
+    const requests = [];
+    await page.addInitScript(() => {
+        const original = window.fetch;
+        window.fetch = function(url, options) {
+            if (String(url).includes('execution-funnel')) {
+                options.signal.addEventListener('abort', () => { window.traceAborted = true; });
+            }
+            return original.apply(this, arguments);
+        };
+    });
+    await page.route('**/api/scanner/**', async route => {
+        const url = new URL(route.request().url());
+        const name = url.pathname.split('/').pop();
+        if (['execution-funnel', 'signal-attribution', 'position-cycle-candidates', 'forward-outcome-report',
+             'forward-calibration', 'forward-symbol-regime-validation'].includes(name)) requests.push(name);
+        if (name === 'execution-funnel') {
+            const hours = url.searchParams.get('hours');
+            if (hours === '24') await new Promise(resolve => setTimeout(resolve, 750));
+            return route.fulfill({json:{success:true, funnel:{
+                totals:{events:Number(hours)}, uniqueTotals:{orders:1}, coverage:{complete:false},
+                reasonCodes:[{reasonCode:'aggregation_reject',label:'未归类原因',count:5}],
+                routes:[{route:'degrade',label:'未归类路由',count:2}]
+            }}});
+        }
+        if (name === 'forward-outcome-report') {
+            const hours = (Date.parse(url.searchParams.get('to')) - Date.parse(url.searchParams.get('from'))) / 3600000;
+            if (hours === 168) return route.fulfill({status:413,json:{success:false}});
+            if (hours === 6) return route.fulfill({json:{success:true,report:{
+                completeStoredWindow:true,window:{},raw:{observations:5},groups:{},
+                effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12}
+            }}});
+            return route.fulfill({json:{success:true, report:{
+            completeStoredWindow:true,window:{},raw:{observations:0},effective:{observations:0,resolved:0},groups:{}
+        }}});
+        }
+        return route.fallback();
+    });
+    await page.goto(origin);
+    await password.fill("valid");
+    await page.click("#btn-confirm");
+    await page.locator("#dashboard-workspace").waitFor();
+    await page.locator('[data-tab="tab-scan"]').first().click();
+
+    const toggle = id => page.locator('#'+id+' > summary').first().evaluate(el=>el.click());
+    await page.waitForFunction(()=>document.getElementById('scan-diagnostics').dataset.bound);
+    await toggle('scan-diagnostics');
+    await page.waitForTimeout(1800);
+    assert.deepEqual(requests, []);
+    const started = page.waitForRequest('**/api/scanner/execution-funnel?**');
+    await toggle('scanner-execution-funnel-panel');
+    await started;
+    await page.selectOption('#scanner-funnel-hours', '6');
+    await page.waitForFunction(()=>window.traceAborted);
+    await page.locator('#sd-results').waitFor();
+    await page.waitForTimeout(850);
+    assert.equal(await page.locator('#sd-metrics strong').first().innerText(), '6');
+    assert.match(await page.locator('#sd-reasons').innerText(), /信号聚合未通过/);
+    assert.match(await page.locator('#sd-warning').innerText(), /不完整/);
+    assert.equal(await page.locator('#sd-legacy, [id^=forward-validation-]').count(), 0);
+    await toggle('sd-performance');
+    await page.locator('.sd-empty').waitFor();
+    await page.locator('#account-menu [data-language-picker]').evaluate(el=>{
+        el.value='en-US';el.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    await page.waitForFunction(()=>document.querySelector('#sd-reasons').innerText.includes('Signal aggregation rejected'));
+    assert.equal(await page.locator('.sd-empty').innerText(),'No settled samples available.');
+    for(const width of [1440,390,320]){
+        await page.setViewportSize({width,height:900});
+        assert(await page.locator('#scan-diagnostics').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    await page.selectOption('[data-forward-window]', '6');
+    await page.waitForFunction(()=>document.querySelector('#sd-performance .sd-metrics')?.textContent.includes('75.0%'));
+    assert.equal(await page.locator('#sd-performance .sd-metrics strong').last().innerText(),'1.120%');
+    await page.selectOption('[data-forward-window]', '168');
+    await page.waitForFunction(()=>!document.querySelector('#scanner-strict-forward-report').hasAttribute('aria-busy'));
+    assert.equal(await page.locator('[data-forward-result]').isVisible(),false);
+    assert.equal(await page.locator('#sd-performance .sd-metrics').count(),0);
+    await toggle('scan-diagnostics');
+    await page.waitForFunction(()=>!document.querySelector('#scan-diagnostics details[open]'));
+    assert.deepEqual(requests,['execution-funnel','execution-funnel',...Array(3).fill('forward-outcome-report')]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS diagnostics: lazy reads, cancellation, empty state, bilingual layout');
+} finally { await browser.close(); }

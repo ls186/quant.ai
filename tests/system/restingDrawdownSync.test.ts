@@ -76,7 +76,6 @@ const db = createClient({ url: process.env.DATABASE_URL! });
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initRestingLimitOrdersStorage(db);
 
-const envId = quantEnvironment().id;
 async function insertOpenRestingOrder(id: string) {
 	const createdAt = new Date(now - 60_000).toISOString();
 	const expiresAt = new Date(now + 30 * 60_000).toISOString();
@@ -91,7 +90,7 @@ async function insertOpenRestingOrder(id: string) {
 		) VALUES (?, ?, 'DOGE', 'DOGE_USDT', 'long', ?, 0.04917, 279, 2, 6.86, 0.04609, 0.05841,
 			0.045, 0.055, 'medium_term', 'medium_term', NULL, NULL, NULL, 'llm',
 			'open', 0, NULL, NULL, ?, ?, ?)`,
-		args: [id, envId, `ex-${id}`, expiresAt, createdAt, createdAt],
+		args: [id, quantEnvironment().id, `ex-${id}`, expiresAt, createdAt, createdAt],
 	});
 }
 
@@ -164,7 +163,8 @@ try {
 		getFuturesAccount: async () => {
 			throw new Error("should reuse fresh verified liveAccountRisk");
 		},
-		getOrder: async () => ({
+		getOrder: async (id:string,contract:string) => ({
+            id,contract,clientOrderId:"order-race-1",
 			status: blockedCancelCalls > 0 ? "CANCELED" : "NEW",
 			executedQty: "0",
 			avgPrice: "0",

@@ -141,6 +141,7 @@ function createMockExchangeClient(overrides: Record<string, any> = {}): any {
     ]),
     placeProtectiveStop: async () => ({ id: `stop-${++stopOrderSeq}`, status: "NEW" }),
     cancelProtectiveStop: async () => ({ success: true }),
+    getOrder:async(id:string,contract:string)=>({id,contract,status:"cancelled",filled:0}),
     cancelOrder: async (orderId: string) => ({ id: orderId, status: "CANCELED" }),
     ...overrides,
   };

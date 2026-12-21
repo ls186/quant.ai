@@ -140,6 +140,11 @@ try {
     assert.equal(await text('#login-title'), 'Sign in to your dashboard');
     assert.equal(await page.locator('html').getAttribute('lang'), 'en-US');
     assert.equal(await page.locator('.main-tabs').getAttribute('aria-label'), 'Main navigation');
+    assert.deepEqual(await page.evaluate(() => [
+        QuantI18n.message('4H EMA20 最低效率比 (MIDTERM_4H_TREND_MIN_ER)'),
+        QuantI18n.message('安全运行模式 (OPERATION_SAFETY_MODE)'),
+        QuantI18n.message('未知（0）'),
+    ]), ['4H EMA20 minimum ER (MIDTERM_4H_TREND_MIN_ER)', 'Safety mode (OPERATION_SAFETY_MODE)', 'Unknown (0)']);
     assert.equal(await page.locator('#google-login-btn img').count(), 1);
     assert.equal(await page.evaluate(() => QuantI18n.t('未知消息')), '未知消息');
     assert.deepEqual(await page.evaluate(() => {

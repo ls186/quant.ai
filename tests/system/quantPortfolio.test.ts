@@ -26,6 +26,14 @@ async function main(){
   assert.deepEqual(rankQuantCandidates(signals,c).map(r=>r.signal.symbol),["CCC","ZZZ","AAA"]);
   assert.deepEqual(rankQuantCandidates(signals.slice().reverse(),c),rankQuantCandidates(signals,c),"List ordering cannot choose winners");
   const {quantDb:db,initQuantStorage}=await import("../../src/quant/storage");
+  await db.execute("CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)");
+  const synthetic = ["AAA","ZZZ","CCC","THIN"];
+  process.env.TRADING_SYMBOLS = synthetic.join(",");
+  const { BinanceClient } = await import("../../src/services/binanceClient");
+  BinanceClient.prototype.getAllContracts = async () => synthetic.map(base => ({
+    symbol: base + "USDT", name: base + "_USDT", status: "TRADING", contractType: "PERPETUAL",
+    quoteAsset: "USDT", marginAsset: "USDT", network: "testnet",
+  }));
   const {CREATE_TABLES_SQL}=await import("../../src/database/schema");await db.executeMultiple(CREATE_TABLES_SQL);await initQuantStorage();
   await db.execute("INSERT INTO positions(symbol,side,quantity,entry_price,current_price,leverage,entry_order_id,opened_at,stop_loss,liquidation_price,unrealized_pnl) VALUES('ETH','long',2,100,101,10,'fixture',datetime('now'),99,50,0)");
   const client={getContractInfo:async()=>({quantoMultiplier:0.1}),getFuturesTicker:async()=>({markPrice:101})};

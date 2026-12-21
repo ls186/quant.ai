@@ -43,12 +43,28 @@ try {
       ELSE '2026-12-19T00:00:00Z' END, CAST(x AS TEXT), 'BTCUSDT', 'ignored',
       'below_bridge_min_grade', 'pass', 'pipeline', '[]' FROM seq;`);
   const window = {since: '2026-12-19T00:00:00Z', until: '2026-12-20T00:00:00Z'};
+  await db.executeMultiple(`
+    ALTER TABLE scanner_gate_events ADD COLUMN original_grade;
+    ALTER TABLE scanner_gate_events ADD COLUMN effective_grade;
+    ALTER TABLE scanner_gate_events ADD COLUMN side;
+    ALTER TABLE scanner_gate_events ADD COLUMN score;
+    ALTER TABLE scanner_gate_events ADD COLUMN metadata_json;
+  `);
   const reference = await readScannerGateSnapshot(window, db);
   assert.equal(reference.events.length, 533);
   await db.execute('CREATE INDEX idx_retention_scanner_gate_events ON scanner_gate_events(julianday(created_at))');
   const indexed = await readScannerGateSnapshot(window, db);
   assert.deepEqual(indexed.events, reference.events);
   assert.deepEqual({...indexed.stats(undefined, 20), generatedAt: ''}, {...reference.stats(undefined, 20), generatedAt: ''});
+  await db.execute(`UPDATE scanner_gate_events SET stage='aggregator', metadata_json='{"payload":123}'`);
+  const compact = await readScannerGateSnapshot(window,db,true);
+  const first = compact.stats(undefined,1).recent[0];
+  assert.deepEqual(first.metadata,{});
+  await compact.hydrate([first.metadata]);
+  assert.deepEqual(first.metadata,{payload:123});
+  assert.deepEqual(compact.events[1].metadata,{});
+  await compact.hydrate(compact.events.map(e=>e.metadata));
+  assert.deepEqual(compact.events,(await readScannerGateSnapshot(window, db)).events);
   assert.equal((await readScannerGateSnapshot({...window, symbol: 'ETH'}, db)).events.length, 0);
 } finally { db.close(); }
 console.log('PASS rolling event loop alerts and indexed scanner snapshot parity');

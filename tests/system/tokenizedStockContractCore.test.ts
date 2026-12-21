@@ -1,3 +1,5 @@
+import "./helpers/offlineTrading.mjs";
+import check from "node:assert/strict";
 import { tmpdir } from "node:os";
 process.env.TOKENIZED_STOCK_MODULE_ENABLED = "true";
 function assert(condition: boolean, message: string) {
@@ -6,6 +8,10 @@ function assert(condition: boolean, message: string) {
 
 async function main() {
 	process.env.DATABASE_URL = `file:${tmpdir().replace(/\\/g, "/")}/nof1-tokenized-stock-contract-${Date.now()}-${Math.random().toString(16).slice(2)}.db`;
+	const { createClient } = await import("../../src/database/runtimeClient");
+	const db = createClient({ url: process.env.DATABASE_URL });
+	await db.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER)");
+	db.close();
 	process.env.TOKENIZED_STOCK_CONTRACT_ENABLED = "true";
 	process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST = "SPAXUSDT,NVDX_USDT";
 	process.env.TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE = "2";
@@ -18,6 +24,7 @@ async function main() {
 
 	const {
 		getTokenizedStockContractSettings,
+		registerDynamicTokenizedStockBaseSymbols,
 		isTokenizedStockContractBaseSymbol,
 		isTokenizedStockContractSymbol,
 		normalizeTokenizedStockContract,
@@ -54,6 +61,40 @@ async function main() {
 	assert(!isTokenizedStockContractSymbol("BTCUSDT"), "BTCUSDT 不应识别为美股代币合约");
 	assert(!isTokenizedStockContractBaseSymbol("ETH"), "ETH base 不应识别为美股代币合约");
 
+	const originalNow = Date.now;
+	const originalBase = process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS;
+	const initialTime = originalNow();
+	try {
+		Date.now = () => initialTime;
+		process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS = "EXAMPLEA-USDT-SWAP";
+		check(isTokenizedStockContractSymbol("EXAMPLEA_USDT"));
+		process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS = "EXAMPLEB";
+		check(!isTokenizedStockContractBaseSymbol("EXAMPLEA"));
+		check(isTokenizedStockContractBaseSymbol("EXAMPLEB"));
+		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST = "OTHERX_USDT";
+		check(isTokenizedStockContractBaseSymbol("SPAX"));
+		check(isTokenizedStockContractBaseSymbol("OTHERX"));
+		registerDynamicTokenizedStockBaseSymbols(["DYNA"]);
+		check(isTokenizedStockContractBaseSymbol("DYNA"));
+		process.env.EXCHANGE = "gate";
+		check(!isTokenizedStockContractBaseSymbol("DYNA"));
+		process.env.EXCHANGE = "okx";
+		registerDynamicTokenizedStockBaseSymbols(["DYNB"]);
+		check(!isTokenizedStockContractBaseSymbol("DYNA"));
+		check(isTokenizedStockContractBaseSymbol("DYNB"));
+		Date.now = () => initialTime + 60000;
+		check(!isTokenizedStockContractBaseSymbol("DYNB"));
+		check(isTokenizedStockContractBaseSymbol("OTHERX"));
+	} finally {
+		Date.now = originalNow;
+		process.env.EXCHANGE = "okx";
+		registerDynamicTokenizedStockBaseSymbols([]);
+		if (originalBase == null) delete process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS;
+		else process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS = originalBase;
+		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST = "SPAXUSDT,NVDX_USDT";
+	}
+	check(isTokenizedStockContractBaseSymbol("SPAX"));
+	check(!isTokenizedStockContractBaseSymbol("OTHERX"));
 	const settings = await getTokenizedStockContractSettings();
 	assert(settings.enabled, "应读取启用开关");
 	assert(settings.watchlist.length === 2, "应读取 watchlist");
@@ -114,7 +155,7 @@ async function main() {
 		watchlist: settings.watchlist,
 		exchange: "binance",
 		contracts: [
-			{ name: "SPAX_USDT", status: "TRADING", orderSizeMin: 0.001, lotSize: 0.001 },
+			{ name: "SPAX_USDT", symbol: "SPAXUSDT", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY", quoteAsset: "USDT", marginAsset: "USDT", status: "TRADING", orderSizeMin: 0.001, lotSize: 0.001 },
 			{ name: "BTC_USDT", status: "TRADING", orderSizeMin: 0.001, lotSize: 0.001 },
 			{ name: "NVDX_USDT", status: "BREAK", orderSizeMin: 0.001, lotSize: 0.001 },
 		],
@@ -138,8 +179,8 @@ async function main() {
 		}),
 	});
 	assert(
-		recoveredUniverse.tradable.some((item) => item.contract === "SPAX_USDT"),
-		"合约列表漏掉但单合约信息可查时，应恢复为可交易 universe",
+		recoveredUniverse.tradable.length === 0,
+		"详情缺少产品类型及状态时禁止恢复交易",
 	);
 
 	console.log("美股代币合约核心配置与时段测试通过");

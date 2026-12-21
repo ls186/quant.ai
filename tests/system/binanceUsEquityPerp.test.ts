@@ -1,4 +1,5 @@
 import "./helpers/offlineTrading.mjs";
+import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 
@@ -82,6 +83,7 @@ try {
 				status: "TRADING",
 				contractType: "TRADIFI_PERPETUAL",
 				underlyingType: "EQUITY",
+				network: "testnet", quoteAsset: "USDT", marginAsset: "USDT",
 				orderSizeMin: 0.01,
 				lotSize: 0.01,
 				minNotional: 5,
@@ -93,6 +95,7 @@ try {
 				status: "TRADING",
 				contractType: "TRADIFI_PERPETUAL",
 				underlyingType: "EQUITY",
+				network: "testnet", quoteAsset: "USDT", marginAsset: "USDT",
 				orderSizeMin: 0.01,
 				lotSize: 0.01,
 				minNotional: 5,
@@ -339,9 +342,9 @@ try {
 	});
 	const plannerClient: any = {
 		getTradFiEquityContracts: async () => [
-			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
-			{ name: "SPY_USDT", symbol: "SPYUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
-			{ name: "QQQ_USDT", symbol: "QQQUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", network: "testnet", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY", quoteAsset: "USDT", marginAsset: "USDT", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "SPY_USDT", symbol: "SPYUSDT", status: "TRADING", network: "testnet", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY", quoteAsset: "USDT", marginAsset: "USDT", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "QQQ_USDT", symbol: "QQQUSDT", status: "TRADING", network: "testnet", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY", quoteAsset: "USDT", marginAsset: "USDT", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
 		],
 		getAllContracts: async () => [],
 		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),

@@ -1,0 +1,63 @@
+import "./helpers/offlineTrading.mjs";
+import assert from "node:assert/strict";
+import { Hono } from "hono";
+import { createClient } from "@libsql/client";
+import { linkManualReceipt,manualReceipts } from "../../src/api/manualReceipts";
+import { equityStatus, recordPendingExecution, syncBusinessReceipts } from "../../src/services/receiptSync";
+import { cancelAllUnifiedManualOrders, verifyManualOrder } from "../../src/services/manualPositionOpsService";
+import { quantEnvironment } from "../../src/quant/environment";
+
+const env=quantEnvironment().id;
+const db=createClient({url:process.env.DATABASE_URL!});
+try {
+  const app=new Hono();
+  let sent=0;
+  app.use("*",manualReceipts(db));
+  app.post("/api/positions/test/reduce",async c=>{
+    sent++;
+    await linkManualReceipt("q1");
+    await new Promise(resolve=>setTimeout(resolve,10));
+    return c.json({success:false,state:"reconciling",intentId:"q1"},202);
+  });
+  const send=(n=1)=>app.request("/api/positions/test/reduce",{method:"POST",headers:{"Idempotency-Key":"test","Content-Type":"application/json"},body:JSON.stringify({n})});
+  assert.deepEqual(await Promise.all([send(),send()].map(async r=>(await r).status)),[202,202]);
+  assert.equal((await send(2)).status,409);
+  assert.equal(sent,1);
+  const order=(id:string)=>({id,contract:"BTC_USDT",size:10,status:"cancelled",filled:id==="partial"?4:id==="filled"?10:0});
+  const client:any={
+    getOpenOrders:async()=>["partial","filled","cancelled","missing","stop"].map(id=>({...order(id),order_type:id==="stop"?"stop_market":"limit"})),
+    getOrder:async(id:string)=>{if(id==="missing")throw Error("-2013");return order(id);},
+    cancelOrder:async(id:string)=>{assert.notEqual(id,"stop");if(id==="filled")throw Error("raced");}
+  };
+  const bulk=await cancelAllUnifiedManualOrders({db,client});
+  assert.equal(bulk.success,false);
+  assert.deepEqual([bulk.cancelledCount,bulk.filled.length,bulk.partial.length,bulk.pending.length,bulk.skippedProtectedCount],[1,1,1,1,1]);
+  assert.equal((await cancelAllUnifiedManualOrders({db,client:{...client,getOpenOrders:async()=>{throw Error("timeout");}}})).state,"reconciling");
+  assert.equal((await verifyManualOrder(client,"ETH_USDT","filled")).state,"reconciling");
+  assert.equal((await verifyManualOrder({...client,getOrder:async()=>({id:"ack",contract:"BTC_USDT"})},"BTC_USDT","ack")).state,"reconciling");
+  await db.executeMultiple(`
+    CREATE TABLE quant_order_intents(client_order_id TEXT, environment TEXT, status TEXT, order_id TEXT, request_json TEXT);
+    CREATE TABLE agent_decisions(id INTEGER PRIMARY KEY,timestamp TEXT,iteration INTEGER,market_analysis TEXT,decision TEXT,actions_taken TEXT,account_value REAL,positions_count INTEGER);
+    CREATE TABLE midterm_trend_events(id TEXT,environment TEXT,status TEXT,reason TEXT,details_json TEXT);
+    CREATE TABLE tokenized_stock_contract_orders(client_order_id TEXT,environment TEXT,status TEXT,order_id TEXT,observed_quantity REAL,request_json TEXT);
+    CREATE TABLE tokenized_stock_contract_cycles(id TEXT,environment TEXT,status TEXT,actions_json TEXT,updated_at TEXT);
+    CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
+    INSERT INTO quant_order_intents VALUES('q1','${env}','completed','order1','{"size":1}');
+    INSERT INTO midterm_trend_events VALUES('exit','${env}','receipt_pending','','{"intentId":"q1"}');
+    INSERT INTO tokenized_stock_contract_orders VALUES('s1','${env}','completed','eq1',1,'{"size":1}');
+    INSERT INTO tokenized_stock_contract_cycles VALUES('c1','${env}','reconciling','[{"type":"open","state":"reconciling","intentId":"s1","success":false},{"type":"close","success":false,"state":"rejected"}]',null);
+    INSERT INTO system_config(key,value) VALUES('audit:decision-dispatch:1','{"environment":"${env}","status":"completed","executions":[{"status":"reconciling","result":{"quantOrderIntentId":"q1"}}]}');`);
+  await recordPendingExecution(db,"partial_profit","BTC","p1",{quantOrderIntentId:"q1"});
+  await syncBusinessReceipts(db,client,"foreign");
+  assert.equal((await send()).status,202);
+  for(let i=0;i<2;i++)await syncBusinessReceipts(db,client);
+  assert.equal((await send()).status,200);
+  assert.equal(sent,1);
+  const row=async(table:string)=>(await db.execute("SELECT * FROM "+table)).rows[0];
+  assert.equal((await row("midterm_trend_events")).status,"reversal_exit");
+  assert.equal(JSON.parse(String((await row("agent_decisions")).actions_taken))[0].status,"filled");
+  assert.equal((await row("tokenized_stock_contract_cycles")).status,"partial");
+  assert.equal(JSON.parse(String((await row("system_config")).value)).executions[0].status,"filled");
+  assert.equal(equityStatus([{type:"open",success:true},{type:"close",success:false,state:"reconciling"}]),"reconciling");
+  console.log("PASS business receipts");
+}finally{db.close();}

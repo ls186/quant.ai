@@ -1,4 +1,5 @@
 import "./helpers/offlineTrading.mjs";
+import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 
@@ -267,7 +268,7 @@ try {
 	const closedTrend1h = makeTrendPullback1h(fridayRegular - 3_600_000, 160);
 	const quantOnlyClient: any = {
 		getTradFiEquityContracts: async () => [
-			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
+			{ name: "NVDA_USDT", symbol: "NVDAUSDT", status: "TRADING", network: "testnet", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY", quoteAsset: "USDT", marginAsset: "USDT", orderSizeMin: 0.01, lotSize: 0.01, minNotional: 5, tickSize: 0.01 },
 		],
 		getAllContracts: async () => [],
 		getFuturesAccount: async () => ({ total: "1000", available: "1000" }),
@@ -291,6 +292,26 @@ try {
 	assert.equal(llmCalls, 0, "quant_only mode must never invoke LLM");
 	assert.ok(quantOnlyCycle.snapshot, "quant_only cycle must produce snapshot");
 	assert.equal(quantOnlyCycle.status, "hold", "Without 3-engine closing/cross-proxy signal, quant_only cleanly holds");
+
+	// Entry restrictions apply before any candidate depth read or ranking.
+	const { readPolicy } = await import("../../src/system/instrumentPolicy");
+	const legacy = await readPolicy("tokenized_equity_derivative", "dry_run");
+	const policyKey = "instrument-policy:v1:tokenized_equity_derivative:" + legacy.scope;
+	for (const reason of ["explicit_deny", "manage_only"]) {
+		const policy = { ...legacy, revision: 1, entryMode: reason === "manage_only" ? "manage_only" : "normal",
+			deniedSymbols: reason === "explicit_deny" ? ["NVDA"] : [] };
+		await db.execute({ sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+			args: [policyKey, JSON.stringify(policy), fridayRegular] });
+		let bookReads = 0;
+		const snapshot = await planner.captureUsEquityPortfolioSnapshot({
+			client: { ...quantOnlyClient, getOrderBook: async () => { bookReads++; return quantOnlyClient.getOrderBook(); } },
+			nowMs: fridayRegular,
+		});
+		assert.equal(bookReads, 0);
+		assert.deepEqual(snapshot.candidates, []);
+		assert.ok(snapshot.excluded.some(row => row.symbol === "NVDAUSDT" && row.reason === reason));
+	}
+	await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [policyKey] });
 
 	// Wait target adjudication check
 	const waitAdj = planner.adjudicateUsEquityPlan(quantOnlyCycle.snapshot!, {

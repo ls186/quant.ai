@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import { SnapshotStore } from "../../src/marketDiscovery/snapshotStore";
+import { prepareQuantView } from "../../src/marketDiscovery/selection";
+const store = new SnapshotStore("scope:2");
+const rows = [{symbol:"AAA_USDT",bid:3,ask:4,timestamp:12},{symbol:"BBB_USDT",bid:1,ask:1,timestamp:20}];
+const items = prepareQuantView({rows,allowed:["AAA"],limit:2},null);
+assert.deepEqual(items,[rows[0]]);
+assert.deepEqual(prepareQuantView({rows,allowed:["AAA"],limit:2},[]),[]);
+const v = {scope:"scope:2",batchId:2,route:"scanner" as const,items,budgetMs:500,status:"ready" as const};
+assert(store.publish(v));
+rows[0].bid=22;
+assert.equal(store.latest?.items[0].bid,3);
+assert(Object.isFrozen(store.latest?.items[0]));
+assert(!store.publish({...v,batchId:1,items:rows}));
+assert(!store.publish({...v,batchId:3,scope:"scope:1",items:rows}));
+assert(store.publish({...v,batchId:3}));
+assert.equal(store.latest?.items[0].timestamp,12);
+assert.equal(store.latest?.items.length,1);

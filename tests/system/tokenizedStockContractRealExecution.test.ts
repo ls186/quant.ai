@@ -1,4 +1,5 @@
 import "./helpers/offlineTrading.mjs";
+import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 
@@ -100,9 +101,21 @@ try {
   assert.ok(orders.get("1")?.request.clientOrderId);
 
   const positionId = recovered.position!.positionId;
+  failResponse=true;
+  hideOrder=true;
+  const add=await service.executeTokenizedStockPositionAdd({positionId,marginUsdt:10,confirmHighRisk:true,idempotencyKey:"manual-add"},{client});
+  assert.equal((add as any).state,"reconciling",add.message);
+  const size=async()=>Number((await db.execute("SELECT quantity FROM tokenized_stock_contract_positions WHERE status='OPEN'")).rows[0].quantity);
+  assert.equal(await size(),1);
+  failResponse=false;
+  hideOrder=false;
+  assert.equal((await restarted.recoverTokenizedStockContractOrders({client}))[0]?.status,"completed");
+  assert.equal(await size(),1.2);
+  assert.deepEqual(await restarted.recoverTokenizedStockContractOrders({client}),[]);
+  assert.equal(submissions,2);
   process.env.BINANCE_USE_TESTNET = "false";
   assert.equal((await close(positionId, "close-wrong-network")).success, false);
-  assert.equal(submissions, 1);
+  assert.equal(submissions, 2);
   process.env.BINANCE_USE_TESTNET = "true";
   await latchAccountHalt(db, "fixture_close_only", true);
   await db.execute(`CREATE TRIGGER no_close_trade BEFORE INSERT ON tokenized_stock_contract_trades WHEN NEW.type='close'
@@ -112,8 +125,8 @@ try {
   assert.equal(overlappingClose.success, false);
   const position = (await db.execute({ sql: "SELECT status,quantity FROM tokenized_stock_contract_positions WHERE position_id=?", args: [positionId] })).rows[0];
   assert.equal(position.status, "OPEN", "failed trade insert must roll back position mutation");
-  assert.equal(Number(position.quantity), 1);
-  assert.equal(submissions, 2, "only one real close reached the exchange");
+  assert.equal(Number(position.quantity), 1.2);
+  assert.equal(submissions, 3, "only one real close reached the exchange");
   await db.execute("DROP TRIGGER no_close_trade");
   wrongClientOrderId = true;
   assert.equal((await close(positionId, "first-close")).success, false, "order identity conflict blocks settlement");
@@ -122,7 +135,7 @@ try {
   assert.equal(closed.success, true, closed.message);
   assert.equal(closed.position?.status, "CLOSED");
   assert.equal(closed.trade?.price, 99);
-  assert.equal(submissions, 2, "successful recovery must not place a fresh order");
+  assert.equal(submissions, 3, "successful recovery must not place a fresh order");
   console.log("Tokenized contract live-order safeguards passed with a mocked exchange");
 } finally {
   Date.now = actualNow;

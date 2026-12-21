@@ -105,7 +105,7 @@ function buildSyntheticBars(): {
 
 const { barsBySymbol, windowStartMs, windowEndMs } = buildSyntheticBars();
 
-function runMode(mode: PostTp1StopMode) {
+function runMode(mode: PostTp1StopMode, select?: (at:number)=>ReadonlySet<string>) {
 	const cfg = validateQuantLabConfig({
 		strategy: "midterm_4h_ema20_gtx",
 		symbols: ["ETH"],
@@ -124,10 +124,21 @@ function runMode(mode: PostTp1StopMode) {
 		cachedSymbols: 2,
 		fetchedSymbols: 0,
 		startedAt: Date.now(),
-	});
+	},new Map(),select);
 }
 
+import {compareTrendUniverses} from "../../src/backtesting/trendUniverseReplay";
+const history=new Map<number,{observedAt:number;allowed:string[]}>();
+for(let t=windowStartMs;t<=windowEndMs;t+=14400000)history.set(t,{observedAt:t-1,allowed:["ETH"]});
+const comparison=compareTrendUniverses(validateQuantLabConfig({strategy:"midterm_4h_ema20_gtx",symbols:["ETH"],days:60,folds:2,minAdx:15,minEr:.1}),barsBySymbol,windowStartMs,windowEndMs,history,["ETH"]);
+assert.equal(comparison.missing,0);
+assert.equal(comparison.approximated,history.size);
+assert.equal(comparison.views.get(windowStartMs)?.has("ETH"),true);
+assert.equal(comparison.fixed.summary.trades,comparison.dynamic.summary.trades);
 const beRes = runMode("breakeven");
+const replay = runMode("breakeven",()=>new Set(["ETH"]));
+assert.deepEqual(replay.trades,beRes.trades);
+assert.equal(runMode("breakeven",()=>new Set()).summary.trades,0);
 const halfRes = runMode("half_risk");
 const keepRes = runMode("keep_initial");
 

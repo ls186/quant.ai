@@ -41,6 +41,10 @@ const risk = (): any => ({
 });
 let order: any,
 	submitted = 0;
+const { BinanceClient } = await import("../../src/services/binanceClient");
+BinanceClient.prototype.getAllContracts = async () => ["BTC","ETH","SOL"].map(base => ({
+	name: base+"_USDT", status:"TRADING",contractType:"PERPETUAL",quoteAsset:"USDT",marginAsset:"USDT"
+}));
 const client = Object.assign(createExchangeClient(), {
 	...mockNativeStops(),
 	getPendingOrderRisk: async () => [],

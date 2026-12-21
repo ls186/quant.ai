@@ -18,6 +18,7 @@ async function main() {
 	process.env.EXCHANGE = "binance";
 	process.env.BINANCE_USE_TESTNET = "true";
 	process.env.SCANNER_MARKET_DATA_SOURCE = "binance_mainnet";
+	await import("./helpers/verifiedBinance");
 	// Isolate selector state tests from the shared missing-credential cooldown.
 	process.env.OPENAI_API_KEY = "offline-selector-fixture";
 	process.env.OPENAI_BASE_URL = "https://selector.invalid/v1";
