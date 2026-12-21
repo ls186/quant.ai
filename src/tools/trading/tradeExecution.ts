@@ -5266,6 +5266,15 @@ export const closePositionTool = createTool({
             exitContext: tradeExitContext.getStore()?.metadata?.stage === "midterm_4h_tp1_2r" ? tradeExitContext.getStore() : undefined } });
       }
       closeOrderUncertain = true;
+      // The native stop can settle between the initial exposure read and the local stop.
+      if(legacyClose && targetPosition && quantEnvironment().exchange==="binance" &&
+          tradeExitContext.getStore()?.source==="stop_loss_monitor" && Math.abs(closeRequest.size)===quantity){
+        const fresh=await client.getPositions(2,{forceRefresh:true}).catch(()=>null);
+        if(Array.isArray(fresh) && fresh.every(p=>p.contract!==contract || Number(p.size)===0)){
+          await updateQuantOrder(dbClient,quantCloseIntentId,"uncertain",undefined,"flat_before_local_stop");
+          throw Error("交易所已空仓，未重复发送本地止损，等待原生回执核验");
+        }
+      }
       let order;
       try {
         order = await withExecutionCostContext({ lifecycle: "close", emergency: force === true || emergencyQuantClose },

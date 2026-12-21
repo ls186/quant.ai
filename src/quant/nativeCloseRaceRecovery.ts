@@ -1,3 +1,4 @@
+import {getChinaTimeISO} from "../utils/timeUtils";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { OrderLookupNotFoundError } from "../services/orderLookupNotFound";
@@ -26,8 +27,12 @@ export async function recoverNativeCloseRace(db: Client, client: IExchangeClient
   if (environment.exchange !== error.exchange) return false;
   const context: QuantOrderContext = JSON.parse(intent.context_json), request = JSON.parse(intent.request_json);
   const position = context.position, contract = `${intent.symbol}_USDT`;
+  const legacy = !!context.legacyClose && environment.exchange==="binance" &&
+    !String(position?.opened_strategy).startsWith("multi_quant:") && !context.multiTargetExit &&
+    context.legacyClose.side===position?.side && near(context.legacyClose.quantity,Number(position?.quantity)) &&
+    near(context.legacyClose.entryPrice,Number(position?.entry_price));
   if (!position || context.positionPool || context.emergencyPool || context.positionAddition || context.positionCycleCandidateId ||
-      context.externalObservedOrder || !String(position.opened_strategy).startsWith("multi_quant:") ||
+      context.externalObservedOrder || (!legacy && !String(position.opened_strategy).startsWith("multi_quant:")) ||
       request.contract !== contract || error.contract !== contract || request.reduceOnly !== true ||
       (request.price !== undefined && request.price !== 0) || !Number.isFinite(request.size) || request.size === 0 ||
       position.symbol !== intent.symbol || position.exchange !== environment.exchange || !["long", "short"].includes(String(position.side)) ||
@@ -51,7 +56,7 @@ export async function recoverNativeCloseRace(db: Client, client: IExchangeClient
       p.entry_order_id !== position.entry_order_id || !near(Number(p.quantity), Number(position.quantity))))
     throw new Error("原生全平竞态仓位归属或数量不唯一");
   const opens = (await db.execute({sql:"SELECT * FROM trades WHERE position_uid=? AND type='open' AND status='filled'",args:[String(position.position_uid)]})).rows;
-  if (opens.length !== 1 || opens[0].order_id !== position.entry_order_id || !near(Number(opens[0].quantity), Number(position.quantity)))
+  if (opens.length !== 1 || opens[0].order_id !== position.entry_order_id || (!legacy && !near(Number(opens[0].quantity), Number(position.quantity))))
     throw new Error("原生全平竞态不支持加仓或部分平仓的生命周期");
   const startTime = Date.parse(String(position.opened_at))-60000, endTime = Date.now();
   const fills = await client.getExecutionFills(contract, {startTime,endTime});
@@ -65,8 +70,11 @@ export async function recoverNativeCloseRace(db: Client, client: IExchangeClient
   const ledger = provePositionFillLedger({fills:lifetime,contract,side:position.side as "long"|"short",
     entryOrderId:String(position.entry_order_id),openings:[{orderId:String(position.entry_order_id),quantity:Number(opens[0].quantity)}],
     startTime,endTime,multiplier:Number(info.quantoMultiplier ?? info.quanto_multiplier)});
-  if (ledger.quantity!==0 || ledger.closeOrders.size!==1) throw new Error("原生全平竞态缺少唯一完整全平成交");
-  const [closeId, closed] = [...ledger.closeOrders][0];
+  if (ledger.quantity!==0 || !ledger.closeOrders.size || (!legacy && ledger.closeOrders.size!==1)) throw new Error("原生全平竞态缺少唯一完整全平成交");
+  const [closeId, closed] = [...ledger.closeOrders].at(-1)!;
+  if(legacy && (!locals.length || !near(ledger.entryPrice,Number(position.entry_price)) ||
+      !near(Number(context.legacyClose!.multiplier),Number(info.quantoMultiplier ?? info.quanto_multiplier))))
+    throw Error("原生止损仓位成本或乘数不一致");
   if (!near(closed.quantity, Number(position.quantity)) || closed.fills.some(f=>f.timestamp>(binance ? incidentAt : createdAt)))
     throw new Error("原生全平成交时间不符合本次平仓竞态");
   const order = await client.getOrder(closeId,contract);
@@ -107,9 +115,11 @@ export async function recoverNativeCloseRace(db: Client, client: IExchangeClient
   }
   if (!stillMissing) throw new Error("未知平仓回报已可查询，请走正常订单恢复");
   assertQuantEnvironment(intent.execution,intent.environment);
+  if(!legacy){
   const settlement = await settleOwnedPositionChange({dbClient:db,exchangeClient:client,locals:[position],exchangeSize:0,
     expectedOrder:{id:closeId,type:"close",quantity:closed.quantity},closedQuantReplay:locals.length===0});
   if (!settlement.settled) throw new Error(settlement.reason);
+  }
   // A crash after settlement is retried against the immutable fill ledger; never recreate exposure.
   await flat();
   assertQuantEnvironment(intent.execution,intent.environment);
@@ -123,6 +133,32 @@ export async function recoverNativeCloseRace(db: Client, client: IExchangeClient
     if (!current || current.order_id || current.environment!==intent.environment || current.request_json!==intent.request_json ||
         current.context_json!==intent.context_json || current.status!==intent.status)
       throw new Error("原生全平竞态核对期间委托记录发生变化");
+    if(legacy){
+      const uid=String(position.position_uid);
+      const booked=(await tx.execute({sql:"SELECT * FROM trades WHERE position_uid=? AND status='filled' ORDER BY id",args:[uid]})).rows;
+      const prior=[...ledger.closeOrders].slice(0,-1);
+      if(booked.length!==prior.length+1 || booked[0].order_id!==position.entry_order_id ||
+        booked[0].type!=="open" || !near(Number(booked[0].quantity),ledger.openedQuantity) ||
+        !near(Number(booked[0].price),ledger.entryPrice) ||
+        booked.some(t=>t.symbol!==intent.symbol || t.side!==position.side) ||
+        prior.some(([id,o],i)=>booked[i+1].type!=="close" || booked[i+1].order_id!==id ||
+          !near(Number(booked[i+1].quantity),o.quantity) || !near(Number(booked[i+1].price),o.price) ||
+          o.fills.some(f=>f.timestamp>=Math.min(...closed.fills.map(c=>c.timestamp)))) ||
+        (await tx.execute({sql:"SELECT 1 FROM trades WHERE symbol=? AND order_id=?",args:[intent.symbol,closeId]})).rows.length)
+        throw Error("原生止损前的历史成交不唯一或与账本不符");
+      const deleted=await tx.execute({sql:`DELETE FROM positions WHERE position_uid=? AND symbol=? AND side=? AND quantity=? AND entry_order_id=?
+        AND entry_price=? AND (SELECT COUNT(*) FROM positions WHERE symbol=? AND quantity<>0)=1`,
+        args:[uid,intent.symbol,String(position.side),closed.quantity,String(position.entry_order_id),Number(position.entry_price),intent.symbol]});
+      if(deleted.rowsAffected!==1)throw Error("原生止损入账前持仓已变化");
+      for(const f of closed.fills){
+        await tx.execute({sql:"INSERT INTO quant_exchange_fills(environment,contract,fill_id,position_uid,order_id,payload,timestamp,risk_profile,type,pnl) VALUES(?,?,?,?,?,?,?,?,'close',?)",
+          args:[environment.id,contract,f.id,uid,closeId,JSON.stringify(f),f.timestamp,String(position.risk_profile),ledger.accounted.get(f.id)!.pnl]});
+      }
+      await tx.execute({sql:`INSERT INTO trades(order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,pnl,fee,timestamp,status,order_source,opened_strategy)
+        VALUES(?,?,?,?,?,?,'close',?,?,?,?,?,?,'filled','native_stop',?)`,
+        args:[closeId,intent.symbol,uid,String(position.time_horizon),String(position.risk_profile),String(position.side),closed.price,closed.quantity,
+          Number(position.leverage),closed.pnl,closed.fee,getChinaTimeISO(closed.timestamp),String(position.opened_strategy)]});
+    }
     await tx.execute({sql:"INSERT INTO quant_events(id,symbol,strategy,bar_close,execution,status,reason,payload,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
       args:[`recovery:native-close:${intent.client_order_id}`,intent.symbol,String(position.opened_strategy),createdAt,intent.execution,"reconciled",
         "原生止损已先行全平，完整成交与空仓挂单核对后关闭未成交的普通平仓追踪；不认定原始请求被拒",JSON.stringify(proof),proof.checkedAt]});

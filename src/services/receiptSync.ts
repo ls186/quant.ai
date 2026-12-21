@@ -45,6 +45,12 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
       }
       state=filled>0 && requested>filled+1e-10?"partially_filled":"filled";
     }
+    if(state==="unfilled" && table==="quant_order_intents" && tables.has("quant_events")){
+      const event=(await rows("SELECT payload FROM quant_events WHERE id=? AND symbol=? AND status='reconciled'","recovery:native-close:"+id,row.symbol))[0];
+      const proof=parse(event?.payload);
+      if(proof?.environment===env && proof.clientOrderId===id && proof.nativeOrderId)
+        return {state:"filled",success:true,message:"原生止损已成交",orderId:proof.nativeOrderId,quantity:proof.quantity,source:"native_stop",intentState:"unfilled"};
+    }
     if(state==="aborted")state="failed";
     if(state==="expired")state="cancelled";
     if(!messages[state] || state==="reconciling")return;
