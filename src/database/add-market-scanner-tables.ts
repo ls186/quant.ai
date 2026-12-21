@@ -150,7 +150,6 @@ CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_created_at ON scanner_forwar
 CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_decision ON scanner_forward_evaluations(decision);
 CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_outcome ON scanner_forward_evaluations(outcome_status, timestamp);
 CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_checked ON scanner_forward_evaluations(outcome_status, outcome_checked_at DESC);
-CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_legacy_summary ON scanner_forward_evaluations(outcome_status, forward_protocol, outcome_checked_at DESC, symbol, decision, regime, win_probability, outcome_success, outcome_return_pct, outcome_mfe_pct, outcome_mae_pct);
 CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_dedupe ON scanner_forward_evaluations(forward_dedupe_key, timestamp DESC);
 `;
 

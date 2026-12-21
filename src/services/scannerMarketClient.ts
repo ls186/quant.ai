@@ -1,7 +1,7 @@
 import { parseMarkPrice } from "./markPriceObservation";
 import { createExchangeClient } from "./exchangeClient";
 import { scannerUsesMainnet } from "./scannerMarketSource";
-import { scheduleExchangeRequest } from "./exchangeRateLimiter";
+import { binancePublicGroup,publicWeight,noteExchangeRateLimit,scheduleExchangeRequest } from "./exchangeRateLimiter";
 import { loadSettledFundingRates } from "./fundingRateHistory";
 import type { FundingRateHistoryRange } from "./exchangeClient";
 import { binanceContractInfo } from "./binanceContractInfo";
@@ -9,14 +9,15 @@ import { binanceContractInfo } from "./binanceContractInfo";
 // Only public GET methods are exposed. No credentials or order methods on this object.
 export async function readBinanceMainnet(path: string, params: Record<string, string | number>): Promise<any> {
   const query = new URLSearchParams(Object.entries(params).map(([k,v]) => [k, String(v)]));
-  const group=path==='/fapi/v1/exchangeInfo'?'exchangeInfo':path==='/fapi/v1/depth'?'orderbook':'other';
+  const group=binancePublicGroup(path);
   return scheduleExchangeRequest(group, async () => {
     const response = await fetch(`https://fapi.binance.com${path}?${query}`, { signal: AbortSignal.timeout(10000) });
+    if([429,418].includes(response.status))noteExchangeRateLimit(group,"HTTP "+response.status,"binance",response.headers);
     if (!response.ok) throw new Error(`Binance mainnet public HTTP ${response.status}`);
     const data = await response.json();
     if (data && typeof data.code === "number" && data.code < 0) throw new Error(`Binance public error ${data.code}`);
     return data;
-  }, "binance");
+  }, "binance",publicWeight(path,params));
 }
 const symbol = (contract: string) => contract.replace(/_USDT$/, "USDT");
 export const binanceMainnetMarketClient = Object.freeze({

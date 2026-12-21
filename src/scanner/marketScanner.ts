@@ -1,3 +1,12 @@
+import {trackResult} from "../marketDiscovery/journal";
+import {freezeRows} from "../marketDiscovery/snapshotStore";
+import {withConsumer} from "../marketDiscovery/cost";
+import {qualityEnabled,profile,issue} from "../marketDiscovery/quality";
+import { quantScans } from "../scheduler/quantScanCoordinator";
+import { sharedDiscovery } from "../marketDiscovery/compatibility";
+import { createFeeds, sharedFeeds } from "../marketDiscovery/runtime";
+import { beginDiscovery, quote, type DiscoveryTrace } from "../marketDiscovery/metrics";
+import { prepareQuantView } from "../marketDiscovery/selection";
 import { rollingCapture } from "../backtesting/scannerLab/archive";
 import { evaluateLiquidityEvidence } from "./utils/liquidityEvidence";
 import { refreshSymbolSideCooldownPolicy, symbolSideCooldownPolicy } from './utils/symbolSideCooldown';
@@ -214,7 +223,12 @@ export class MarketScanner {
 	private controlledA = false;
 
 	/** In portfolio mode the independent quant scheduler retains ownership. */
+	private releaseFeeds?:()=>void;
+	private sharedProcess?:ScannerEvents["scanner:process"];
+	private pendingVersion?:string;
+	isPrimaryScanner() { return this.isRunning && !this.portfolioSource; }
 	ownsQuantScan() {
+		if (sharedDiscovery()) return quantScans.status().owner==="scanner";
 		return this.isRunning && !this.portfolioSource;
 	}
 	private scannerProcessRunning = false;
@@ -361,6 +375,7 @@ export class MarketScanner {
 	}
 
 	private syncCandidatePoolManager(): void {
+		if (sharedDiscovery()) return;
 		if (!this.config.tieredScanEnabled) {
 			if (this.candidatePoolManager) {
 				this.candidatePoolManager.updateConfig({ enabled: false });
@@ -398,59 +413,12 @@ export class MarketScanner {
 		logger.info(`注册了 ${defaultFilters.length} 个默认过滤器`);
 
 		// 2. 数据获取层
-		if (this.config.exchange === "okx") {
-			if (this.config.restEnabled) {
-				// 根据是否启用分层扫描配置 REST Poller
-				this.restPoller = new OkxRestPoller({
-					interval: this.config.restInterval,
-					enabled: true,
-					tieredScanEnabled: this.config.tieredScanEnabled,
-					coarseInterval: this.config.coarseScanInterval,
-					fineInterval: this.config.fineScanInterval,
-				});
-			}
-
-			if (this.config.wsEnabled) {
-				this.wsStream = new OkxWebSocketStream({
-					enabled: true,
-				});
-			}
-		} else if (this.config.exchange === "binance") {
-			if (scannerUsesMainnet()) { this.config.restEnabled = true; this.config.wsEnabled = false; }
-			if (this.config.restEnabled) {
-				this.restPoller = new BinanceRestPoller({
-					interval: this.config.restInterval,
-					enabled: true,
-					tieredScanEnabled: this.config.tieredScanEnabled,
-					coarseInterval: this.config.coarseScanInterval,
-					fineInterval: this.config.fineScanInterval,
-				});
-			}
-			if (this.config.wsEnabled) {
-				this.wsStream = new BinanceWebSocketStream({
-					enabled: true,
-				});
-			}
-		} else if (this.config.exchange === "gate") {
-			if (this.config.restEnabled) {
-				this.restPoller = new GateRestPoller({
-					pollInterval: this.config.restInterval,
-					layeredScan: {
-						enabled: this.config.tieredScanEnabled,
-						coarseIntervalMs: this.config.coarseScanInterval,
-						fineIntervalMs: this.config.fineScanInterval,
-					},
-				});
-			}
-			if (this.config.wsEnabled) {
-				this.wsStream = new GateWebSocketStream();
-			}
+		if (!sharedDiscovery()) {
+			const feeds=createFeeds(this.config);
+			this.restPoller=feeds.rest;
+			this.wsStream=feeds.ws;
+			this.dataAggregator = new MarketDataAggregator({processInterval:this.config.processInterval});
 		}
-
-		// 3. 数据聚合器
-		this.dataAggregator = new MarketDataAggregator({
-			processInterval: this.config.processInterval,
-		});
 
 		// 4. 过滤管道
 		this.filterPipeline = new FilterPipeline(this.filterRegistry);
@@ -523,29 +491,32 @@ export class MarketScanner {
 		);
 	}
 
-	private setupEventListeners(): void {
-		this.listen(
-			"market:coarse_snapshots",
-			async (snapshots: MarketSnapshot[]) => {
-				if (this.config.tieredScanEnabled) {
-					await this.handleCoarseScan(snapshots);
-				}
-			},
-		);
-		this.listen("market:fine_snapshots", (snapshots: MarketSnapshot[]) => {
-			if (this.config.tieredScanEnabled) this.handleFineScan(snapshots);
-		});
+	private setupEventListeners(runQuant = runMultiQuant): void {
+		if (!sharedDiscovery()) {
+			this.listen(
+				"market:coarse_snapshots",
+				async (snapshots: MarketSnapshot[]) => {
+					if (this.config.tieredScanEnabled) {
+						await this.handleCoarseScan(snapshots);
+					}
+				},
+			);
+			this.listen("market:fine_snapshots", (snapshots: MarketSnapshot[]) => {
+				if (this.config.tieredScanEnabled) this.handleFineScan(snapshots);
+			});
 
-		// 监听过滤引擎触发事件
-		this.listen("scanner:process", async (marketData) => {
+		}
+		const processBatch:ScannerEvents["scanner:process"] = async (marketData) => {
 			if (!this.isRunning) {
 				this.pendingScannerProcess = null;
 				return;
 			}
 
+			if (sharedDiscovery() && !sharedFeeds.current()) return;
 			if (this.scannerProcessRunning || Date.now() < this.nextScannerStartAt) {
+				this.pendingVersion = sharedDiscovery() ? riskConfigRevision() : undefined;
 				this.pendingScannerProcess = Array.isArray(marketData)
-					? marketData
+					? (sharedDiscovery()?structuredClone(marketData):marketData)
 					: [];
 				this.scannerProcessMergedCount++;
 				if (!this.pendingScannerSince) this.pendingScannerSince = Date.now();
@@ -558,6 +529,8 @@ export class MarketScanner {
 			this.scannerProcessRunning = true;
 			const startedAt = Date.now();
 			const quantGeneration = this.lifecycleGeneration;
+			const ticket=sharedDiscovery() && !this.portfolioSource ? quantScans.capture("scanner") : undefined;
+			const batchId=ticket ? quantScans.nextBatch() : 0;
 			const processTimeoutMs = resolveScannerTaskTimeoutMs();
 			let replay: ReturnType<typeof beginScannerReplayCapture>;
 			let persistedConfigHash: string | null = null;
@@ -574,23 +547,35 @@ export class MarketScanner {
 				};
 			};
 			try {
+				if (sharedDiscovery() && !this.portfolioSource && !ticket) return;
+				if (sharedDiscovery()) marketData=structuredClone(marketData);
+				const trace = await beginDiscovery(this.portfolioSource ? "portfolio" : "scanner", processTimeoutMs);
 				marketData = await this.prepareMarketDataForScan(
 					marketData,
-					processTimeoutMs,
+					processTimeoutMs, trace,
 				);
 
 				if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 				// 多策略只替代超短线通道，异常也不能中断原有中长周期扫描。
 				// 等待量化任务结束再继续，避免其他扫描阶段失败后释放锁却遗留量化任务。
 				const quantStarted = Date.now();
-				const multiQuantActive = this.portfolioSource || await runMultiQuant(marketData, {
+				const accepted=()=>trace?.dispatch(this.portfolioSource ? "portfolio" : "scanner", processTimeoutMs, marketData);
+                if(!ticket)accepted();
+				const options = {
 					isCurrent: () => this.isRunning && this.lifecycleGeneration === quantGeneration,
 					marketReadBudgetMs: processTimeoutMs,
-				}).catch(error => {
+					selectUniverse:true, onAccepted:accepted,onDiscovery: trace?.evaluation,
+				};
+				const dispatch = () => (ticket
+					? quantScans.trigger("scanner",batchId,ticket,marketData,processTimeoutMs,options)
+					: withConsumer("quant:legacy",()=>runQuant(marketData,options)));
+				const multiQuantActive = this.portfolioSource || await (trace?trace.run(dispatch):dispatch()).catch(error => {
+					trace?.failed();
 					logger.error("多策略扫描失败，保留常规扫描并暂停旧短线通道", error);
 					return true;
 				});
 				this.scannerStageDurationMs.quant = Date.now() - quantStarted;
+				if(ticket && !quantScans.current(ticket)) return;
 				if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 				const signalPipelineEnabled = (await getRuntimeString(
 					"SCANNER_SIGNAL_PIPELINE_ENABLED",
@@ -619,7 +604,8 @@ export class MarketScanner {
                     if (archive) replay = beginScannerReplayCapture(archive.path, marketData, readReplayConfiguration, undefined, archive.save);
 				}
 				const filterDeadline = new AbortController();
-				const filterBatch = () => this.filterPipeline.process(marketData, filterDeadline.signal);
+				const filterWork = () => withConsumer("signal",()=>this.filterPipeline.process(marketData, filterDeadline.signal));
+                const filterBatch=()=>trace?trace.run(filterWork):filterWork();
 				const candidates = await withScannerTaskTimeout(
 					replay ? replay.run('filters', filterBatch) : filterBatch(),
 					processTimeoutMs,
@@ -630,6 +616,10 @@ export class MarketScanner {
 					},
 				);
 				this.scannerStageDurationMs.filters = Date.now() - filterStarted;
+                trace?.run(()=>{
+                    const passed=new Set(candidates.map(c=>c.symbol));
+                    for(const row of marketData)trackResult(row.symbol,{id:"scanner_filter",strategy:"scanner",execution:"filter",status:passed.has(row.symbol)?"passed":"filtered"});
+                });
 				if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;
 				if (replay) {
 					replayOutcome.candidates = candidates.map(candidate => candidate.symbol);
@@ -650,7 +640,8 @@ export class MarketScanner {
 					// 生成信号
 					const ensureForward = this.portfolioSource && this.controlledA &&
 						await getRuntimeString("SCANNER_LLM_TRIGGER_MIN_GRADE", process.env.SCANNER_LLM_TRIGGER_MIN_GRADE || "A") === "S";
-					const aggregate = () => this.signalAggregator.generateSignals(candidates, ensureForward);
+					const aggregateWork=()=>withConsumer("signal",()=>this.signalAggregator.generateSignals(candidates,ensureForward));
+                    const aggregate=()=>trace?trace.run(aggregateWork):aggregateWork();
 					const signals = await withScannerTaskTimeout(
 						replay ? replay.run('aggregation', aggregate) : aggregate(),
 						processTimeoutMs,
@@ -698,7 +689,11 @@ export class MarketScanner {
 							return false;
 						});
 
-						if (filteredSignals.length > 0) {
+						trace?.run(()=>{
+                            const accepted=new Set(filteredSignals.map(s=>s.id));
+                            for(const s of signals)trackResult(s.symbol,{id:s.id,strategy:"scanner",execution:s.grade,status:accepted.has(s.id)?"signal":"liquidity_blocked"});
+                        });
+                        if (filteredSignals.length > 0) {
 							const gradeBCandidates = filteredSignals.filter(signal => signal.grade === "B" && signal.metadata?.gateCalibrationGradeMode === "b");
 							if (gradeBCandidates.length) {
 								const route = await getRuntimeString("SCANNER_B_GRADE_ROUTE", process.env.SCANNER_B_GRADE_ROUTE || "paper");
@@ -855,7 +850,9 @@ export class MarketScanner {
 				this.nextScannerStartAt = Math.max(startedAt + interval, Date.now() + Math.min(1000,interval));
 				this.schedulePendingScan();
 			}
-		});
+		};
+		if (sharedDiscovery()) this.sharedProcess=processBatch;
+		else this.listen("scanner:process",processBatch);
 
 		// 监听高质量信号（用于触发LLM决策）
 		this.listen("scanner:high_quality_signal", (signal) => {
@@ -876,6 +873,7 @@ export class MarketScanner {
 		});
 
 		// 配置更新事件触发WS订阅刷新（包括符号黑白名单变更）
+		if (sharedDiscovery()) return;
 		this.listen("scanner:candidate_pool_updated", () => {
 			if (this.config.wsEnabled) {
 				this.refreshWsSubscriptions().catch((e) => {
@@ -908,6 +906,7 @@ export class MarketScanner {
 			if (!this.isRunning || generation !== this.lifecycleGeneration) return;
 			const pending = this.pendingScannerProcess;
 			this.pendingScannerProcess = null;
+			if (this.pendingVersion && this.pendingVersion!==riskConfigRevision()) return;
 			if (pending) scannerEventBus.emit("scanner:process", pending);
 		}, Math.max(0,this.nextScannerStartAt-Date.now()));
 	}
@@ -923,16 +922,17 @@ export class MarketScanner {
 
 	private async prepareMarketDataForScan(
 		marketData: any,
-		processTimeoutMs: number,
+		processTimeoutMs: number, trace?: DiscoveryTrace,
 	): Promise<any[]> {
 		const list = Array.isArray(marketData) ? marketData : [];
 		try {
 			return await withScannerTaskTimeout(
-				this.prepareMarketDataForScanUnsafe(list),
+				this.prepareMarketDataForScanUnsafe(list, trace),
 				Math.min(processTimeoutMs, 5000),
 				"扫描币种过滤",
 			);
 		} catch (error) {
+			trace?.error();
 			logger.warn(
 				"扫描币种过滤超时或失败，本轮不生成候选",
 				error as any,
@@ -941,7 +941,7 @@ export class MarketScanner {
 		}
 	}
 
-	private async prepareMarketDataForScanUnsafe(list: any[]): Promise<any[]> {
+	private async prepareMarketDataForScanUnsafe(list: any[], trace?: DiscoveryTrace): Promise<any[]> {
 		// 中文注释：根据符号过滤配置（白/黑名单）只处理允许的币种。
 		const { getSymbolFilterMode, registerDiscoveredSymbol, getAllowedSymbols } =
 			await import("../system/symbolRegistry");
@@ -951,6 +951,8 @@ export class MarketScanner {
 			return raw.replace("_USDT", "").replace("-USDT", "");
 		};
 		let preparedMarketData = list;
+		let eligible: string[] = [];
+		let pool: string[] | null = null;
 		if (mode === "blacklist") {
 			// 中文注释：黑名单模式下先注册所有观测币种，再按允许集合过滤。
 			for (const md of list) {
@@ -959,6 +961,7 @@ export class MarketScanner {
 				} catch {}
 			}
 			const allowed = await getAllowedSymbols();
+			eligible = allowed;
 			preparedMarketData = list.filter((md: any) => allowed.includes(norm(md)));
 			if (this.config.blacklistDiscoveryOnly && this.candidatePoolManager) {
 				const candidateSet = new Set(
@@ -967,6 +970,7 @@ export class MarketScanner {
 						.map((symbol) => norm({ symbol })),
 				);
 				if (this.candidatePoolManager.isEnabled()) {
+					if (trace || sharedDiscovery()) pool = this.candidatePoolManager.getCandidateSymbols();
 					preparedMarketData = preparedMarketData.filter((md: any) =>
 						candidateSet.has(norm(md)),
 					);
@@ -974,15 +978,43 @@ export class MarketScanner {
 			}
 		} else {
 			const allowed = await getAllowedSymbols();
+			eligible = allowed;
 			preparedMarketData = list.filter((md: any) => allowed.includes(norm(md)));
 		}
 
-		const spread = (md: any) => {
+
+		if(mode==="blacklist" && qualityEnabled()){
+			const now=Date.now();
+			preparedMarketData=preparedMarketData.filter(md=>!issue(md,now)&&
+				this.candidatePoolManager?.verifiedForBatch(md.symbol,md.snapshotId));
+		}
+		if(sharedDiscovery()){
+            const limit=Number(this.config.maxScanSymbols||0);
+            const input=preparedMarketData.map(row=>row.symbol?row:{...row,symbol:row.contract});
+            const qualified=new Set(preparedMarketData);
+            const ranked=prepareQuantView({rows:input,allowed:eligible,limit},pool);
+            const sealed=freezeRows(ranked);
+            if(trace){
+              const picked=new Set(sealed.map(norm));
+              const available=new Set(eligible);
+              const inPool=pool&&new Set(pool.map(s=>norm({symbol:s})));
+              const excluded:Record<string,string>={};
+              for(const row of list){
+                const symbol=norm(row);
+                if(picked.has(symbol))continue;
+                excluded[row.symbol]=!available.has(symbol)?"outside_scope":inPool&&!inPool.has(symbol)?"outside_pool":
+                  mode==="blacklist"&&qualityEnabled()&&!qualified.has(row)?issue(row,Date.now())||"unverified_batch":"limit";
+              }
+              trace.compare(sealed.map(quote),()=>[],excluded,list);
+            }
+            return [...sealed];
+        }
+        const spread = (md: any) => {
 			try {
 				const bid = Number(md?.bid || 0);
 				const ask = Number(md?.ask || 0);
 				const mid = Number(md?.price || (bid && ask ? (bid + ask) / 2 : 0));
-				if (bid > 0 && ask > 0 && mid > 0) return (ask - bid) / mid;
+				if (bid > 0 && ask >= bid && mid > 0) return (ask - bid) / mid;
 			} catch {}
 			return 1;
 		};
@@ -1008,6 +1040,21 @@ export class MarketScanner {
 			preparedMarketData.length > limit
 		) {
 			preparedMarketData = preparedMarketData.slice(0, limit);
+		}
+		if (trace) {
+			try {
+				const rows = list.map(quote);
+				const selected = new Set(preparedMarketData.map(norm));
+				const candidates = pool && new Set(pool.map(symbol => norm({symbol})));
+				const excluded: Record<string,string> = {};
+				for (const row of rows) {
+					const base = norm(row);
+					if (!selected.has(base)) excluded[row.symbol] = !eligible.includes(base) ? "outside_scope" :
+						candidates && !candidates.has(base) ? "outside_pool" : "limit";
+				}
+				trace.compare(preparedMarketData.map(quote), () =>
+					prepareQuantView({rows,allowed:eligible,limit},pool), excluded,list);
+			} catch { trace.error(); }
 		}
 		return preparedMarketData;
 	}
@@ -1349,7 +1396,7 @@ export class MarketScanner {
 			// 只保留候选池中的币种
 			const filteredSnapshots = snapshots.filter((s) =>
 				candidateSymbols.has(s.symbol),
-			);
+			).map(row=>this.candidatePoolManager!.fineSnapshot(row));
 
 			logger.info(
 				`[精细扫描] 处理 ${filteredSnapshots.length}/${snapshots.length} 个候选币种`,
@@ -1367,14 +1414,14 @@ export class MarketScanner {
 	/**
 	 * 启动扫描器
 	 */
-	async start(portfolioSource = false, controlledA = false): Promise<void> {
+	async start(portfolioSource = false, controlledA = false, current:()=>boolean = ()=>true): Promise<void> {
 		const startGeneration = this.lifecycleGeneration;
 		await this.configReadyPromise;
     if (symbolSideCooldownPolicy.mode === "unified") {
       await liveSignalCooldown.reconcilePending(Date.now()).catch(error=>logger.warn("统一冷却启动对账失败，占位保留:",error));
     }
 		if (
-			this.disposed ||
+			!current() || this.disposed ||
 			startGeneration !== this.lifecycleGeneration
 		) {
 			return;
@@ -1385,13 +1432,14 @@ export class MarketScanner {
 			return;
 		}
 		if (
-			this.disposed ||
+			!current() || this.disposed ||
 			startGeneration !== this.lifecycleGeneration
 		) {
 			return;
 		}
 
 		if (this.isRunning) {
+			if(sharedDiscovery() && this.portfolioSource!==portfolioSource) throw Error("discovery_bridge_conflict");
 			if (portfolioSource) {
 				this.portfolioSource = true;
 				this.controlledA = controlledA;
@@ -1400,7 +1448,32 @@ export class MarketScanner {
 			return;
 		}
 
-		this.signalDeduplicator.start();
+		if (sharedDiscovery()) {
+			sharedFeeds.configure(this.config);
+			let releaseSignal: (() => void) | undefined;
+			let releaseQuant: (() => void) | undefined;
+			const listener=this.sharedProcess!;
+			try {
+				releaseSignal=sharedFeeds.acquire(portfolioSource?"portfolio":"scannerSignal");
+				releaseQuant=portfolioSource?undefined:sharedFeeds.acquire("quant");
+				scannerEventBus.on("scanner:process",listener);
+				this.releaseFeeds=()=>{
+					scannerEventBus.off("scanner:process",listener);
+					releaseSignal?.();
+					releaseQuant?.();
+				};
+				this.candidatePoolManager=sharedFeeds.pool;
+				this.signalDeduplicator.start();
+			} catch (error) {
+				scannerEventBus.off("scanner:process",listener);
+				releaseQuant?.();
+				releaseSignal?.();
+				this.releaseFeeds=undefined;
+				throw error;
+			}
+		} else {
+			this.signalDeduplicator.start();
+		}
 		this.portfolioSource = portfolioSource;
 		this.controlledA = portfolioSource && controlledA;
 		this.isRunning = true;
@@ -1415,6 +1488,10 @@ export class MarketScanner {
 		}
 
 		// 启动候选池管理器（分层模式）
+		if(sharedDiscovery()){
+			scannerEventBus.emit("scanner:started");
+			return;
+		}
 		if (this.candidatePoolManager) {
 			this.candidatePoolManager.start();
 		}
@@ -1494,7 +1571,12 @@ export class MarketScanner {
 	/**
 	 * 停止扫描器
 	 */
+	releasePortfolioSource(): void {
+		if(this.portfolioSource) this.stop();
+	}
+
 	stop(): void {
+		if (sharedDiscovery() && this.isPrimaryScanner()) quantScans.activate(null);
 		this.clearPendingScan();
 		this.nextScannerStartAt = 0;
 		this.lifecycleGeneration += 1;
@@ -1510,6 +1592,14 @@ export class MarketScanner {
 		logger.info("停止 Market Scanner...");
 
 		// 停止候选池管理器
+		if(this.releaseFeeds){
+			this.releaseFeeds();
+			this.releaseFeeds=undefined;
+			this.candidatePoolManager=undefined;
+			this.signalDeduplicator.stop();
+			scannerEventBus.emit("scanner:stopped");
+			return;
+		}
 		if (this.candidatePoolManager) {
 			this.candidatePoolManager.stop();
 		}
@@ -1542,7 +1632,7 @@ export class MarketScanner {
 		this.stop();
 		resetCandidatePoolManager();
 		this.candidatePoolManager = undefined;
-		this.dataAggregator.dispose();
+		this.dataAggregator?.dispose();
 		this.signalDeduplicator.stop();
 		this.pendingScannerProcess = null;
 		for (const disposeListener of this.eventListenerDisposers.splice(0)) {
@@ -1589,6 +1679,7 @@ export class MarketScanner {
 
 		const baseStats = {
 			exchange: this.config.exchange,
+			sharedDiscovery: sharedDiscovery() ? {...quantScans.status(),consumers:sharedFeeds.consumers(),profile:profile(),tiered:this.config.tieredScanEnabled} : undefined,
 			marketDataSource: scannerMarketSource(),
 			executionEnvironment: process.env[`${this.config.exchange.toUpperCase()}_USE_TESTNET`] === "true" ? "testnet" : "mainnet",
 			isRunning: this.isRunning,
@@ -1605,7 +1696,8 @@ export class MarketScanner {
 				pendingAgeMs: this.pendingScannerSince ? Date.now()-this.pendingScannerSince : 0,
 				stageDurationMs: {...this.scannerStageDurationMs},
 			},
-			dataAggregator: this.dataAggregator.getStats(),
+			dataAggregator: (sharedDiscovery()?sharedFeeds.aggregator:this.dataAggregator)?.getStats()
+				?? {totalSymbols:0,restUpdated:0,wsUpdated:0,lastMarketUpdateTime:0,lastProcessTime:0},
 			filterPipeline: this.filterPipeline.getStats(),
 			signalAggregator: this.signalAggregator.getStats(),
 			filterRegistry: {
@@ -1721,6 +1813,10 @@ export class MarketScanner {
 	 * 获取数据聚合器实例（供工具层读取市场数据，如资金费率）
 	 */
 	getDataAggregator(): MarketDataAggregator {
+		if(sharedDiscovery()){
+			if(!sharedFeeds.aggregator) throw Error("discovery_inactive");
+			return sharedFeeds.aggregator;
+		}
 		return this.dataAggregator;
 	}
 
@@ -1745,7 +1841,16 @@ export class MarketScanner {
 
 		Object.assign(this.config, newConfig);
 
-		if (needsAcquisitionRebuild) {
+		if(sharedDiscovery()){
+			if(this.isRunning && (needsAcquisitionRebuild || needsTieredSync ||
+				newConfig.processInterval!==undefined || newConfig.restInterval!==undefined)){
+				quantScans.invalidate();
+				this.lifecycleGeneration++;
+				this.clearPendingScan();
+				sharedFeeds.configure(this.config);
+				this.candidatePoolManager=sharedFeeds.pool;
+			}
+		} else if (needsAcquisitionRebuild) {
 			this.rebuildDataAcquisitionComponents();
 		} else if (
 			this.restPoller &&
@@ -1763,7 +1868,7 @@ export class MarketScanner {
 			});
 		}
 
-		if (newConfig.processInterval !== undefined) {
+		if (!sharedDiscovery() && newConfig.processInterval !== undefined) {
 			if (needsAggregatorRestart) this.dataAggregator.stop();
 			this.dataAggregator.updateConfig({
 				processInterval: this.config.processInterval,

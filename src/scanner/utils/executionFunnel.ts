@@ -2,6 +2,7 @@
  * quant.ai - Scanner 执行漏斗只读聚合。
  * 这里不新增交易写入点，只把已有信号、前瞻、归因、AI、影子账户和执行摘要拼成观察视图。
  */
+import { FORWARD_CAPTURE_PATTERN } from "./forwardCaptureLedger";
 import { createClient } from "../../database/runtimeClient";
 import type { InValue, Transaction, Client } from "@libsql/core/api";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -552,8 +553,9 @@ async function appendForwardEvaluations(
 ): Promise<number> {
 	if (!(await tableExists("scanner_forward_evaluations"))) return 0;
 	const args = timeWindowArgs(since);
+	args.unshift(FORWARD_CAPTURE_PATTERN);
 	const sql = `SELECT * FROM scanner_forward_evaluations
-		WHERE ${textWindowWhere("COALESCE(NULLIF(created_at, ''), datetime(timestamp / 1000.0, 'unixepoch'))")}${symbolWhere(args, symbol)}
+		WHERE forward_dedupe_key GLOB ? AND ${textWindowWhere("COALESCE(NULLIF(created_at, ''), datetime(timestamp / 1000.0, 'unixepoch'))")}${symbolWhere(args, symbol)}
 		ORDER BY timestamp DESC LIMIT ?`;
 	args.push(sourceLimit);
 	const result = await dbClient.execute({ sql, args });
@@ -1200,7 +1202,7 @@ async function aggregateScannerExecutionFunnel(
 	let gateSnapshot: Awaited<ReturnType<typeof readScannerGateSnapshot>> | undefined;
 	await collectSource("scanner_gate_events", async () => {
 		await tableExists('scanner_gate_events');
-		gateSnapshot = await readScannerGateSnapshot({since:since.toISOString(),until:until.toISOString(),symbol:input.symbol}, dbClient);
+		gateSnapshot = await readScannerGateSnapshot({since:since.toISOString(),until:until.toISOString(),symbol:input.symbol}, dbClient, true);
 		return appendGateEvents(
 			events,
 			since,
@@ -1347,6 +1349,11 @@ async function aggregateScannerExecutionFunnel(
 			? scannerReasonCodeLabel(event.reasonCode)
 			: undefined,
 	}));
+
+	await gateSnapshot?.hydrate([
+		...gateStats.recent.map(event => event.metadata),
+		...recentEvents.map(event => event.detail?.metadata),
+	]);
 
 	return {
 		generatedAt: new Date().toISOString(),

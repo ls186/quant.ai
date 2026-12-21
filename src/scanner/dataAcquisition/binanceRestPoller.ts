@@ -1,3 +1,5 @@
+import { marketBatch, invalidateMarketBatch } from "../../marketDiscovery/marketBatch";
+import { fresh, spreadBps, timing,qualityEnabled } from "../../marketDiscovery/quality";
 import { quoteTurnover } from "../utils/liquidityEvidence";
 /**
  * Binance REST 全市场轮询器（USDT-M 永续）
@@ -35,6 +37,7 @@ export class BinanceRestPoller {
   private coarseScheduler?: SerialTaskScheduler;
   private fineScheduler?: SerialTaskScheduler;
   private fineStartTimerId?: NodeJS.Timeout;
+  private pollGeneration=0;
   private isRunning: boolean = false;
   private readonly baseUrl: string;
   // 分层扫描状态
@@ -95,6 +98,8 @@ export class BinanceRestPoller {
   }
 
   stop(): void {
+    invalidateMarketBatch(this.batchKey());
+    this.pollGeneration++;
     if (!this.isRunning) return;
     this.isRunning = false;
     this.pollScheduler?.stop();
@@ -109,13 +114,16 @@ export class BinanceRestPoller {
   }
 
   private async poll(): Promise<void> {
+    const generation=this.pollGeneration;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
       if (snapshots.length > 0) {
         logger.info(`获取到 ${snapshots.length} 个交易对数据`);
         scannerEventBus.emit("market:snapshots", snapshots);
       }
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
       incMetric("rest_poller:binance:poll_failed");
       logger.error("轮询失败:", error);
       scannerEventBus.emit("scanner:error", error as Error);
@@ -123,15 +131,19 @@ export class BinanceRestPoller {
   }
 
   private async coarsePoll(): Promise<void> {
+    const generation=this.pollGeneration;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
       this.lastCoarseScanTime = Date.now();
-      if (snapshots.length > 0) {
-        this.cachedFullSnapshot = snapshots;
+      this.cachedFullSnapshot = snapshots;
+      if (snapshots.length > 0 || qualityEnabled()) {
         logger.info(`[粗筛] 获取到 ${snapshots.length} 个交易对数据`);
         scannerEventBus.emit("market:coarse_snapshots", snapshots);
       }
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
+      this.cachedFullSnapshot=[];
       incMetric("rest_poller:binance:coarse_failed");
       logger.error("[粗筛] 轮询失败:", error);
       scannerEventBus.emit("scanner:error", error as Error);
@@ -141,6 +153,9 @@ export class BinanceRestPoller {
   private async finePoll(): Promise<void> {
     try {
       this.lastFineScanTime = Date.now();
+      // During a limiter wait the next poll can outlive its scheduled interval.
+      const age=Date.now()-this.lastCoarseScanTime;
+      if(age<0||age>this.config.coarseInterval+12000)this.cachedFullSnapshot=[];
       if (this.cachedFullSnapshot.length > 0) {
         logger.debug(`[精细] 使用缓存的 ${this.cachedFullSnapshot.length} 个交易对数据`);
         scannerEventBus.emit("market:fine_snapshots", this.cachedFullSnapshot);
@@ -157,9 +172,21 @@ export class BinanceRestPoller {
    * 获取全市场快照
    * Binance API: GET /fapi/v1/ticker/24hr (返回数组)
    */
-  private async fetchMarketSnapshots(): Promise<MarketSnapshot[]> {
-    const url = `${this.baseUrl}/fapi/v1/ticker/24hr`;
-    try {
+  private batchKey() { return JSON.stringify(["binance", this.baseUrl, qualityEnabled()]); }
+
+  public async sharedBatch(ttl = 30000) {
+    const key = this.batchKey();
+    return marketBatch(key, () => this.readPublicTickers(), ttl);
+  }
+
+  private async fetchMarketSnapshots() {
+    if (!this.isRunning) return this.readPublicTickers();
+    const batch = await this.sharedBatch(1500);
+    return batch.rows.map(row=>({...row}));
+  }
+
+  private async tickerResponse(kind: "24hr" | "bookTicker") {
+      const url = `${this.baseUrl}/fapi/v1/ticker/${kind}`;
       const response = await scheduleExchangeRequest("ticker", async () => {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 12000);
@@ -168,22 +195,29 @@ export class BinanceRestPoller {
         } finally {
           clearTimeout(timeout);
         }
-      }, "binance");
+      }, "binance",kind === "24hr" ? 40 : 5);
       if (!response.ok) {
         const error = new Error(`HTTP ${response.status}: ${response.statusText}`);
-        if (response.status === 429 || response.status === 418) noteExchangeRateLimit("ticker", error, "binance");
+        if (response.status === 429 || response.status === 418) noteExchangeRateLimit("ticker", error, "binance",response.headers);
         throw error;
       }
-      incMetric("rest_poller:binance:fetch_ok");
+      return response;
+  }
+
+  private async readPublicTickers(): Promise<MarketSnapshot[]> {
+    const url = `${this.baseUrl}/fapi/v1/ticker/24hr`;
+    try {
+      const response = await this.tickerResponse("24hr");
       const data = await response.json();
       const list: any[] = Array.isArray(data) ? data : (data?.symbols || []);
+      const receivedAt = Date.now();
       const tradable = await getTradableBaseSymbols().catch(() => []);
       const tradableSet = new Set(tradable);
       const snapshots: MarketSnapshot[] = list
         .filter((it: any) => {
           if (typeof it?.symbol !== "string" || !it.symbol.endsWith("USDT")) return false;
           const base = String(it.symbol).replace(/USDT$/i, "").toUpperCase();
-          return (tradableSet.size === 0 || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);
+          return tradableSet.has(base) && shouldIncludeInScannerUniverse(base);
         })
         .map((it: any) => {
           const symbol = this.normalizeSymbol(it.symbol);
@@ -199,14 +233,30 @@ export class BinanceRestPoller {
             priceSource: publicPriceSource(response.url || url),
             volume24h: vol,
             quoteVolume24h: quoteTurnover(it.quoteVolume, "quote"),
-            quoteVolume24hAt: Date.now(),
+            ...timing(it.closeTime,receivedAt),
             quoteVolume24hSource: "binance:quoteVolume",
             priceChange24h,
             high24h,
             low24h,
-            timestamp: Date.now(),
+            bid: Number(it.bidPrice)||undefined, ask: Number(it.askPrice)||undefined,
           } as MarketSnapshot;
         });
+      // USD-M 24hr tickers omit bid/ask. Join the same network's bulk book by
+      // exact contract, keeping the book timestamp independent of the trade.
+      if (snapshots.some(row => row.bid == null || row.ask == null)) {
+        const books = await (await this.tickerResponse("bookTicker")).json();
+        if (!Array.isArray(books)) throw new Error("Invalid Binance bookTicker batch");
+        const received = Date.now();
+        const bySymbol = new Map(books.map(book => [book.symbol, book]));
+        for (const row of snapshots) {
+          if (row.bid != null && row.ask != null) continue;
+          const book = bySymbol.get(row.symbol.replace(/_USDT$/, "USDT"));
+          const bid = Number(book?.bidPrice), ask = Number(book?.askPrice), at = Number(book?.time);
+          if (!fresh(at, received, 30000) || spreadBps(bid, ask) === null) continue;
+          Object.assign(row, { bid, ask, quoteAt: at, quoteReceivedAt: received });
+        }
+      }
+      incMetric("rest_poller:binance:fetch_ok");
       return snapshots;
     } catch (error) {
       incMetric("rest_poller:binance:fetch_failed");

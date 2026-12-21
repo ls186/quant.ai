@@ -10,10 +10,6 @@ import path from "node:path";
 import { resolveBacktestCsvPath, assertBacktestCsvIdentity } from "./backtestPaths";
 import { createHash } from "node:crypto";
 import { createClient } from "../database/runtimeClient";
-import {
-	type ForwardCalibrationSummary,
-	getForwardCalibrationSummary,
-} from "../scanner/utils/forwardEvaluationPersistence";
 import { createLogger } from "../utils/loggerUtils";
 import {
 	type BacktestProposal,
@@ -91,7 +87,6 @@ export interface BacktestSchedulerState {
 	config: BacktestSchedulerConfig;
 	lastResult?: IntelligentBacktestResult;
 	livePerformance?: TradePerformanceSummary;
-	forwardCalibration?: ForwardCalibrationSummary;
 	signalReflection?: Awaited<ReturnType<typeof getSignalReflectionSummary>>;
 	latestStrategySpecApplication?: any;
 	latestStrategySpecLifecycle?: any;
@@ -430,7 +425,6 @@ async function runBacktestNowWithSnapshot(
 			multiTimeframes: Object.keys(multiTimeframeCandles),
 		});
 		const livePerformance = await getRecentTradePerformance(config.liveTradeLookback);
-		const forwardCalibration = await getForwardCalibrationSummary(500);
 		await emitBacktestRunProgress(options, {
 			phase: "live_context",
 			percent: 18,
@@ -468,7 +462,6 @@ async function runBacktestNowWithSnapshot(
 			oosValidation: config.oosValidation,
 			apply: config.autoApply,
 			livePerformance,
-			forwardCalibration,
 			signalReflection,
 			protectionRuntimeOverrides,
 			onProgress: options.onProgress,
@@ -1121,7 +1114,6 @@ export async function getBacktestState(): Promise<BacktestSchedulerState> {
 		config,
 		lastResult: backtestSummary(effectiveLastResult ?? null) ?? undefined,
 		livePerformance: effectiveLastResult?.livePerformance || await getRecentTradePerformance(config.liveTradeLookback),
-		forwardCalibration: effectiveLastResult?.forwardCalibration || await getForwardCalibrationSummary(500),
 		signalReflection: effectiveLastResult?.signalReflection || await getSignalReflectionSummary(500),
 		latestStrategySpecApplication,
 		latestStrategySpecLifecycle,

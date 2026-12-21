@@ -80,7 +80,7 @@ export async function evaluateForwardExperiment(inputRows: ForwardReportRow[], i
     const reasons = [...new Set([...baseline.reasons, ...challenger.reasons])];
     if (missingPrediction) reasons.push('missing_prediction');
     if (mismatchedCost) reasons.push('cost_identity_mismatch');
-    if (unknownScope || shared.legacyRows || shared.raw.invalid || shared.raw.unverified) reasons.push('unverified_input_evidence');
+    if (unknownScope || shared.raw.invalid || shared.raw.unverified) reasons.push('unverified_input_evidence');
     return { window, purged, outsideScope, unknownScope, missingPrediction, mismatchedCost,
       sharedIds: shared.effectiveIds, sharedMetrics: shared.raw, overlapExcluded: shared.overlapExcluded,
       baseline, challenger, reasons };

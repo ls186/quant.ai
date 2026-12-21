@@ -1,3 +1,4 @@
+import { recordCost, quoteExpiresAt } from "../marketDiscovery/cost";
 import { createLogger } from "../utils/loggerUtils";
 
 type ExchangeName = "gate" | "okx" | "binance";
@@ -31,7 +32,8 @@ const logger = createLogger({ name: "exchange-rate-limiter", level: "info" });
 // 中文注释：配置按官方限额打折，保留安全余量，避免全市场扫描和风控补数据互相抢额度。
 const DEFAULT_CONFIG: Record<
 	ExchangeName,
-	Record<Exclude<ExchangeEndpointGroup, "pendingOrders">, BucketConfig> & Partial<Record<"pendingOrders", BucketConfig>>
+	Record<Exclude<ExchangeEndpointGroup, "pendingOrders">, BucketConfig> &
+		Partial<Record<"pendingOrders", BucketConfig>>
 > = {
 	binance: {
 		// Binance USD-M official limits: 2400 weight/min (40/s) + 300 orders/10s (30/s).
@@ -40,7 +42,8 @@ const DEFAULT_CONFIG: Record<
 		exchangeInfo: { capacity: 10, refillPerSecond: 1 },
 		candles: { capacity: 16, refillPerSecond: 6 },
 		orderbook: { capacity: 16, refillPerSecond: 6 },
-		funding: { capacity: 10, refillPerSecond: 3 },
+		// fundingRate and fundingInfo share 500 reads per IP per 5 minutes.
+		funding: { capacity: 10, refillPerSecond: 1.3 },
 		openInterest: { capacity: 10, refillPerSecond: 3 },
 		account: { capacity: 12, refillPerSecond: 5 },
 		pendingOrders: { capacity: 12, refillPerSecond: 6 },
@@ -74,7 +77,101 @@ const DEFAULT_CONFIG: Record<
 	},
 };
 
-class ExchangeRateLimiter {
+export function binancePublicGroup(path: string): ExchangeEndpointGroup {
+	if (path.endsWith("/fundingRate") || path.endsWith("/fundingInfo"))
+		return "funding";
+	if (path.endsWith("/exchangeInfo")) return "exchangeInfo";
+	if (path.endsWith("/klines")) return "candles";
+	if (path.endsWith("/depth")) return "orderbook";
+	if (path.endsWith("/openInterest")) return "openInterest";
+	if (path.includes("/ticker/") || path.endsWith("/premiumIndex"))
+		return "ticker";
+	return "other";
+}
+export function publicWeight(
+	path: string,
+	params: Record<string, string | number> = {},
+) {
+	const n = Number(params.limit ?? 500);
+	if (path.endsWith("/klines"))
+		return n < 100 ? 1 : n < 500 ? 2 : n <= 1000 ? 5 : 10;
+	if (path.endsWith("/depth"))
+		return n <= 50 ? 2 : n <= 100 ? 5 : n <= 500 ? 10 : 20;
+	if (path.endsWith("/ticker/24hr")) return params.symbol ? 1 : 40;
+	if (path.endsWith("/ticker/bookTicker")) return params.symbol ? 2 : 5;
+	if (path.endsWith("/premiumIndex")) return params.symbol ? 1 : 10;
+	return 1;
+}
+export function retryAt(
+	headers: Pick<Headers, "get"> | undefined,
+	now: number,
+) {
+	const ra = headers?.get("retry-after")?.trim();
+	const retry = ra
+		? /^\d+(?:\.\d+)?$/.test(ra)
+			? now + Number(ra) * 1000
+			: Date.parse(ra)
+		: 0;
+	const reset = Number(headers?.get("x-gate-ratelimit-reset-timestamp"));
+	return Math.max(
+		Number.isFinite(retry) ? retry : 0,
+		Number.isFinite(reset) ? reset * (reset > 1e12 ? 1 : 1000) : 0,
+	);
+}
+export class WeightWindow {
+	private spent = 0;
+	private ledger: { at: number; weight: number }[] = [];
+	private waitingWeight = 0;
+	private waitingUntil = 0;
+	constructor(private readonly max = 1200) {}
+	reserve(now: number, weight: number) {
+		if (!Number.isSafeInteger(weight) || weight <= 0 || weight > this.max)
+			throw new RangeError("invalid_weight");
+		while (this.ledger.length && this.ledger[0].at <= now - 60000)
+			this.spent -= this.ledger.shift()!.weight;
+		if (now >= this.waitingUntil) {
+			this.waitingWeight = 0;
+			this.waitingUntil = 0;
+		}
+		// Prevent small-weight requests from starving a waiting high-weight request.
+		if (
+			this.waitingWeight > weight &&
+			this.spent + weight + this.waitingWeight > this.max
+		) {
+			return this.ledger.length
+				? Math.max(1, this.ledger[0].at + 60000 - now)
+				: 1;
+		}
+		if (this.spent + weight > this.max) {
+			let freed = 0;
+			let readyAt = this.ledger[0].at + 60000;
+			const needed = this.spent + weight - this.max;
+			for (const entry of this.ledger) {
+				freed += entry.weight;
+				readyAt = entry.at + 60000;
+				if (freed >= needed) break;
+			}
+			const wait = Math.max(1, readyAt - now);
+			if (weight >= this.waitingWeight) {
+				this.waitingWeight = weight;
+				this.waitingUntil = now + Math.min(wait + 5000, 65000);
+			}
+			return wait;
+		}
+		if (weight >= this.waitingWeight) {
+			this.waitingWeight = 0;
+			this.waitingUntil = 0;
+		}
+		this.spent += weight;
+		this.ledger.push({ at: now, weight });
+		return 0;
+	}
+}
+const market = (group: ExchangeEndpointGroup) =>
+	!["trading", "account", "pendingOrders"].includes(group);
+export class ExchangeRateLimiter {
+	private readonly publicUntil = new Map<ExchangeName, number>();
+	private readonly budget = new WeightWindow();
 	private readonly buckets = new Map<string, BucketState>();
 	private readonly queueTail = new Map<string, Promise<void>>();
 
@@ -82,23 +179,36 @@ class ExchangeRateLimiter {
 		exchange: ExchangeName,
 		group: ExchangeEndpointGroup,
 		fn: () => Promise<T>,
+		weight = 1,
 	): Promise<T> {
-		await this.acquire(exchange, group);
+		await this.acquire(exchange, group, weight);
+		const began = Date.now();
+
 		try {
 			const result = await fn();
 			return result;
 		} catch (error) {
-			if (isRateLimitError(error)) {
+			if (isRateLimitError(error) && !this.isCoolingDown(exchange, group)) {
 				this.noteRateLimit(exchange, group, error);
 			}
 			throw error;
+		} finally {
+			recordCost(exchange, group, "request", Date.now() - began);
 		}
 	}
 
 	async acquire(
 		exchange: ExchangeName,
 		group: ExchangeEndpointGroup,
+		weight = 1,
 	): Promise<void> {
+		const started = Date.now();
+		const initialDeadline = quoteExpiresAt();
+		if (
+			initialDeadline !== undefined &&
+			(started >= initialDeadline || this.isCoolingDown(exchange, group))
+		)
+			throw Error("quote_budget_expired");
 		const key = this.key(exchange, group);
 		const previous = this.queueTail.get(key) || Promise.resolve();
 		let release!: () => void;
@@ -107,9 +217,29 @@ class ExchangeRateLimiter {
 		});
 		const tail = previous.then(() => current);
 		this.queueTail.set(key, tail);
-		await previous;
 		try {
-			await this.takeToken(exchange, group);
+			if (initialDeadline !== undefined) {
+				const remaining = initialDeadline - Date.now();
+				if (remaining <= 0) throw Error("quote_budget_expired");
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						previous,
+						new Promise<never>((_, reject) => {
+							timer = setTimeout(
+								() => reject(Error("quote_budget_expired")),
+								remaining,
+							);
+						}),
+					]);
+				} finally {
+					if (timer) clearTimeout(timer);
+				}
+			} else {
+				await previous;
+			}
+			await this.takeToken(exchange, group, weight);
+			recordCost(exchange, group, "limiter_wait", Date.now() - started);
 		} finally {
 			release();
 			if (this.queueTail.get(key) === tail) {
@@ -120,19 +250,35 @@ class ExchangeRateLimiter {
 
 	isCoolingDown(exchange: ExchangeName, group: ExchangeEndpointGroup): boolean {
 		const state = this.buckets.get(this.key(exchange, group));
-		return !!state && Date.now() < state.coolingDownUntil;
+		return (
+			Date.now() <
+			Math.max(
+				state?.coolingDownUntil ?? 0,
+				market(group) ? (this.publicUntil.get(exchange) ?? 0) : 0,
+			)
+		);
 	}
 
 	noteRateLimit(
 		exchange: ExchangeName,
 		group: ExchangeEndpointGroup,
 		error?: unknown,
+		headers?: Headers,
 	): void {
 		const key = this.key(exchange, group);
 		const state = this.getState(exchange, group);
 		const now = Date.now();
 		const recent = now - state.lastRateLimitAt < 30_000;
-		const cooldownMs = recent ? 60_000 : 15_000;
+		const cooldownMs = Math.max(
+			retryAt(headers, now) - now,
+			/HTTP 418/.test(formatError(error)) ? 120000 : recent ? 60000 : 15000,
+		);
+		recordCost(exchange, group, "limited");
+		if (market(group) || exchange === "binance")
+			this.publicUntil.set(
+				exchange,
+				Math.max(this.publicUntil.get(exchange) ?? 0, now + cooldownMs),
+			);
 		state.coolingDownUntil = Math.max(state.coolingDownUntil, now + cooldownMs);
 		state.lastRateLimitAt = now;
 		logger.warn(
@@ -144,13 +290,24 @@ class ExchangeRateLimiter {
 	private async takeToken(
 		exchange: ExchangeName,
 		group: ExchangeEndpointGroup,
+		weight: number,
 	): Promise<void> {
 		const cfg = this.getConfig(exchange, group);
 		while (true) {
 			const now = Date.now();
 			const state = this.getState(exchange, group, now);
-			if (now < state.coolingDownUntil) {
-				await sleep(Math.min(5000, state.coolingDownUntil - now));
+			const deadline = quoteExpiresAt();
+			if (
+				deadline !== undefined &&
+				(now >= deadline || this.isCoolingDown(exchange, group))
+			)
+				throw Error("quote_budget_expired");
+			const until = Math.max(
+				state.coolingDownUntil,
+				market(group) ? (this.publicUntil.get(exchange) ?? 0) : 0,
+			);
+			if (now < until) {
+				await sleep(Math.min(5000, until - now));
 				continue;
 			}
 
@@ -162,6 +319,15 @@ class ExchangeRateLimiter {
 			state.updatedAt = now;
 
 			if (state.tokens >= 1) {
+				if (exchange === "binance" && market(group)) {
+					const wait = this.budget.reserve(now, weight);
+					if (wait) {
+						if (deadline !== undefined && now + wait >= deadline)
+							throw Error("quote_budget_expired");
+						await sleep(Math.min(5000, wait));
+						continue;
+					}
+				}
 				state.tokens -= 1;
 				this.buckets.set(this.key(exchange, group), state);
 				return;
@@ -172,6 +338,8 @@ class ExchangeRateLimiter {
 				50,
 				Math.ceil(((1 - state.tokens) / cfg.refillPerSecond) * 1000),
 			);
+			if (deadline !== undefined && now + waitMs >= deadline)
+				throw Error("quote_budget_expired");
 			await sleep(waitMs);
 		}
 	}
@@ -237,8 +405,9 @@ export async function scheduleExchangeRequest<T>(
 	group: ExchangeEndpointGroup,
 	fn: () => Promise<T>,
 	exchange: ExchangeName = getCurrentExchangeForLimiter(),
+	weight = 1,
 ): Promise<T> {
-	return exchangeRateLimiter.schedule(exchange, group, fn);
+	return exchangeRateLimiter.schedule(exchange, group, fn, weight);
 }
 
 export function isExchangeEndpointCoolingDown(
@@ -252,6 +421,7 @@ export function noteExchangeRateLimit(
 	group: ExchangeEndpointGroup,
 	error?: unknown,
 	exchange: ExchangeName = getCurrentExchangeForLimiter(),
+	headers?: Headers,
 ): void {
-	exchangeRateLimiter.noteRateLimit(exchange, group, error);
+	exchangeRateLimiter.noteRateLimit(exchange, group, error, headers);
 }

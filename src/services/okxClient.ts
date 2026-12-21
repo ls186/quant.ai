@@ -1,3 +1,4 @@
+import {timedRequest} from "../marketDiscovery/cost";
 import { observedFundingRate } from "./fundingRateHistory";
 import { installExecutionCostObserver } from "./executionCostEvidence";
 import { parseMarkPrice } from "./markPriceObservation";
@@ -515,12 +516,13 @@ export class OkxClient {
         const controller = new AbortController();
         timeout = setTimeout(() => controller.abort(), 10000);
         const readStartedAt = Date.now();
-        const response = await okxFetch(url, {
+        const response = await timedRequest("okx",endpointGroup,()=>okxFetch(url, {
           method,
           headers,
           body: bodyStr || undefined,
           signal: controller.signal,
-        });
+        }));
+        if(response.status===429)noteExchangeRateLimit(endpointGroup,"HTTP 429","okx",response.headers);
         let data: Record<string, unknown>;
         try {
           // Headers do not complete a request: keep the deadline through body consumption.
@@ -545,8 +547,8 @@ export class OkxClient {
           throw new OkxOrderDetailsBusyError();
         // 针对 429/50011 的限流处理：遵循 Retry-After 或指数退避后重试
         const isRateLimited = response.status === 429 || responseCode === "50011";
+        if(response.status!==429&&isRateLimited)noteExchangeRateLimit(endpointGroup,"code 50011","okx",response.headers);
         if (isRateLimited && i < maxRetries) {
-          noteExchangeRateLimit(endpointGroup, `HTTP ${response.status}/code ${responseCode}`, "okx");
           const delayMs = getRetryDelayMs(response.headers, i, 600);
           logger.warn(`命中限流(HTTP ${response.status}/code ${responseCode}), 延迟 ${delayMs}ms 后重试 ${i + 1}/${maxRetries}: ${method} ${endpoint}`);
           incMetric(`okx_retries:${endpoint}:${responseCode || response.status}`);
@@ -1983,6 +1985,7 @@ export class OkxClient {
       const data = await this.request("GET", "/api/v5/public/instruments", {
         instType: "SWAP",
       });
+      if (Array.isArray(data) && data.length===0) {this.contractListCache=null;return [];}
       const instruments = (Array.isArray(data) ? data : []).filter((inst: any) => isUsdtSwapInstId(inst?.instId));
       if (instruments.length === 0) {
         throw new Error("OKX public/instruments 未返回有效的 USDT 永续合约列表");

@@ -140,6 +140,9 @@ export async function previewQuantLabApply(
         kind: "lower",
       },
       {
+        key: "MIDTERM_4H_POOL_MODE",label:"4H 选币模式",nextValue:"fixed",fallback:"inherit",kind:"lower",
+      },
+      {
         key: "MIDTERM_4H_TREND_SYMBOLS",
         label: "4H 监控币种池",
         nextValue: cfg.symbols.join(","),

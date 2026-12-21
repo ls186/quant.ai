@@ -1289,7 +1289,7 @@ export class SignalAggregator {
       }
       // 中文注释：记录防追涨检测日志
       if (reasons.length > 0) {
-        logger.warn(`防追涨检测: ${candidate.symbol}, 触发${reasons.length}项: ${reasons.join(', ')}, 等级${finalGrade}→${outGrade}${blocked ? ' [已阻止]' : ''}`);
+        logger.debug(`防追涨检测: ${candidate.symbol}, 触发${reasons.length}项: ${reasons.join(', ')}, 等级${finalGrade}→${outGrade}${blocked ? ' [已阻止]' : ''}`);
       }
     } catch (e) {
       logger.error(`防追涨规则执行异常: ${e}`);
@@ -1317,7 +1317,7 @@ export class SignalAggregator {
     const marketCapFactor = this.scorer.getMarketCapFactor(candidate.symbol);
     if (marketCapFactor < 1) {
       score *= marketCapFactor;
-      if (log) logger.warn(`市值因子惩罚: ${candidate.symbol} 因子=${marketCapFactor.toFixed(2)}, 分层评分调整后=${score.toFixed(1)}`);
+      if (log) logger.debug(`市值因子惩罚: ${candidate.symbol} 因子=${marketCapFactor.toFixed(2)}, 分层评分调整后=${score.toFixed(1)}`);
     }
     return { score, layeredScoreInfo };
   }

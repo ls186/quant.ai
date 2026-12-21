@@ -29,7 +29,6 @@ import { SignalScorer } from '../scanner/signals/signalScorer';
 import { SCANNER_GRADE_COOLDOWN_MS, canBypassScannerSignalCooldown, scannerSignalCooldownMs } from '../scanner/signals/signalDeduplicator';
 import type { FilterConfig, FilterResult, IFilter, MarketData, SignalCandidate } from '../scanner/types';
 import { scannerFilterConfigStatement } from '../scanner/utils/filterPersistence';
-import type { ForwardCalibrationSummary } from '../scanner/utils/forwardEvaluationPersistence';
 import type { SignalReflectionSummary } from '../scanner/utils/signalPersistence';
 import { getStrategyParams } from '../strategies';
 import type { StrategyParams, TradingStrategy } from '../strategies/types';
@@ -90,7 +89,6 @@ export interface BacktestInput {
 	proposalStyles?: Array<'conservative' | 'balanced' | 'aggressive'>;
 	generateAiProposals?: boolean;
 	livePerformance?: TradePerformanceSummary;
-	forwardCalibration?: ForwardCalibrationSummary;
 	signalReflection?: SignalReflectionSummary;
 	protectionRuntimeOverrides?: Partial<ProtectionBacktestUpdate>;
 	onProgress?: (update: BacktestProgressUpdate) => void | Promise<void>;
@@ -491,7 +489,6 @@ export interface IntelligentBacktestResult {
 	qualityGate: BacktestQualityGate;
 	diagnostics: BacktestDiagnostics;
 	livePerformance?: TradePerformanceSummary;
-	forwardCalibration?: ForwardCalibrationSummary;
 	signalReflection?: SignalReflectionSummary;
 	oosValidation?: BacktestOosValidation;
 	experiment?: BacktestExperimentSummary;
@@ -1232,72 +1229,6 @@ function buildProtectionRuntime(seed: GridSeed, timeframeMinutes: number, overri
 		BACKTEST_SIMULATE_PYRAMID_ADD: trend || aggressive,
 		...overrides,
 	};
-}
-
-function hasUsableForwardCalibration(summary?: ForwardCalibrationSummary): summary is ForwardCalibrationSummary & {successRate:number;avgReturnPct:number} {
-  // This API currently contains only legacy_unverified observations, including persisted pre-scope reports.
-  // Strict outcome reports require a separate validated experiment protocol before calibration may consume them.
-  return false;
-}
-
-function blendThreshold(current: number, suggested: number | undefined, min: number, max: number): number {
-	if (!Number.isFinite(Number(suggested))) return current;
-	const blended = current * 0.65 + Number(suggested) * 0.35;
-	return clamp(blended, min, max);
-}
-
-function applyForwardCalibrationToProposal(proposal: BacktestProposal, summary?: ForwardCalibrationSummary): BacktestProposal {
-	if (!hasUsableForwardCalibration(summary)) return proposal;
-	const recommendation = summary.recommendation || {};
-	return {
-		...proposal,
-		reason: `${proposal.reason} 已结合前瞻评估真实结算样本(${summary.total}条)校准运行阈值。`,
-		runtime: {
-			...proposal.runtime,
-			forwardMinWinProbability: blendThreshold(proposal.runtime.forwardMinWinProbability, recommendation.suggestedMinWinProbability, 0.5, 0.74),
-			forwardMinRiskReward: blendThreshold(proposal.runtime.forwardMinRiskReward, recommendation.suggestedMinRiskReward, 1.02, 1.8),
-			forwardMaxUncertainty: blendThreshold(proposal.runtime.forwardMaxUncertainty, recommendation.suggestedMaxUncertainty, 0.42, 0.82),
-			forwardRegimeThresholds: calibrateForwardRegimeThresholds(proposal.runtime.forwardRegimeThresholds, recommendation),
-		},
-	};
-}
-
-function buildForwardCalibrationVariants(proposals: BacktestProposal[], summary?: ForwardCalibrationSummary): BacktestProposal[] {
-	if (!hasUsableForwardCalibration(summary)) return proposals;
-	const variants: BacktestProposal[] = [];
-	for (const proposal of proposals) {
-		variants.push({
-			...proposal,
-			name: `${proposal.name}-forward-calibration-off`,
-			reason: `${proposal.reason} 未使用前瞻校准建议，保留原始前瞻阈值作为对照候选。`,
-		});
-		variants.push(
-			applyForwardCalibrationToProposal(
-				{
-					...proposal,
-					name: `${proposal.name}-forward-calibrated`,
-				},
-				summary,
-			),
-		);
-	}
-	return variants;
-}
-
-function calibrateForwardRegimeThresholds(
-	thresholds: Record<string, ForwardEvaluationThresholds>,
-	recommendation: ForwardCalibrationSummary['recommendation'],
-): Record<string, ForwardEvaluationThresholds> {
-	const next: Record<string, ForwardEvaluationThresholds> = {};
-	for (const [regime, value] of Object.entries(thresholds || {})) {
-		next[regime] = {
-			...value,
-			minWinProbability: blendThreshold(Number(value.minWinProbability), recommendation.suggestedMinWinProbability, 0.48, 0.78),
-			minRiskReward: blendThreshold(Number(value.minRiskReward), recommendation.suggestedMinRiskReward, 1, 1.9),
-			maxUncertainty: blendThreshold(Number(value.maxUncertainty), recommendation.suggestedMaxUncertainty, 0.35, 0.85),
-		};
-	}
-	return next;
 }
 
 function relaxForwardThresholds(thresholds: Record<string, ForwardEvaluationThresholds>, level: number): Record<string, ForwardEvaluationThresholds> {
@@ -3020,11 +2951,10 @@ function quantile(sortedAsc: number[], q: number): number {
 	return (sortedAsc[lower] || 0) * (1 - weight) + (sortedAsc[upper] || 0) * weight;
 }
 
-function summarizeForLlm(results: BacktestResult[], livePerformance?: TradePerformanceSummary, forwardCalibration?: ForwardCalibrationSummary): string {
+function summarizeForLlm(results: BacktestResult[], livePerformance?: TradePerformanceSummary): string {
 	return JSON.stringify(
 		{
 			livePerformance,
-			forwardCalibration: hasUsableForwardCalibration(forwardCalibration) ? forwardCalibration : undefined,
 			candidates: results.map((r, index) => ({
 				index,
 				name: r.proposal.name,
@@ -3136,8 +3066,8 @@ function sortBacktestResults(results: BacktestResult[], input: BacktestInput): B
 		const qualityDiff = qualityRank(b, input) - qualityRank(a, input);
 		if (qualityDiff !== 0) return qualityDiff;
 		return (
-			scoreWithLiveGuard(b, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol) -
-			scoreWithLiveGuard(a, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol)
+			scoreWithLiveGuard(b, input.livePerformance, input.signalReflection, input.symbol) -
+			scoreWithLiveGuard(a, input.livePerformance, input.signalReflection, input.symbol)
 		);
 	});
 }
@@ -3162,8 +3092,8 @@ function sortOosValidatedCandidates(results: BacktestResult[], input: BacktestIn
 		const oosScoreDiff = (b.oosValidation?.oosScore ?? 0) - (a.oosValidation?.oosScore ?? 0);
 		if (oosScoreDiff !== 0) return oosScoreDiff;
 		return (
-			scoreWithLiveGuard(b, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol) -
-			scoreWithLiveGuard(a, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol)
+			scoreWithLiveGuard(b, input.livePerformance, input.signalReflection, input.symbol) -
+			scoreWithLiveGuard(a, input.livePerformance, input.signalReflection, input.symbol)
 		);
 	});
 }
@@ -3189,8 +3119,8 @@ function sortWalkForwardValidatedCandidates(results: BacktestResult[], input: Ba
 		const oosDiff = oosQualityRank(b, input) - oosQualityRank(a, input);
 		if (oosDiff !== 0) return oosDiff;
 		return (
-			scoreWithLiveGuard(b, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol) -
-			scoreWithLiveGuard(a, input.livePerformance, input.forwardCalibration, input.signalReflection, input.symbol)
+			scoreWithLiveGuard(b, input.livePerformance, input.signalReflection, input.symbol) -
+			scoreWithLiveGuard(a, input.livePerformance, input.signalReflection, input.symbol)
 		);
 	});
 }
@@ -3342,9 +3272,7 @@ function buildBacktestPerformanceDiagnostics(input: {
 
 async function searchTrainingCandidates(input: BacktestInput): Promise<TrainingSearchResult> {
 	const all = buildGrid(input.timeframeMinutes, input.proposalStyles, input.protectionRuntimeOverrides, input.maxGridSeeds, input.horizonBars);
-	const proposals = buildForwardCalibrationVariants(
-		Array.from(new Map(all.map(proposal => [proposal.name, proposal])).values()), input.forwardCalibration,
-	);
+	const proposals = Array.from(new Map(all.map(proposal => [proposal.name, proposal])).values());
 	if (!proposals.length) throw new Error('没有可运行的回测方案风格，请至少选择一种风格');
 	const evaluated: BacktestResult[] = [];
 	let evaluationCount = 0;
@@ -3532,7 +3460,6 @@ async function runIntelligentBacktestWithSnapshot(input: BacktestInput): Promise
 		qualityGate,
 		diagnostics,
 		livePerformance: input.livePerformance,
-		forwardCalibration: input.forwardCalibration,
 		signalReflection: input.signalReflection,
 		oosValidation,
 		experiment,
@@ -3698,14 +3625,6 @@ function analyzeCandidateWarnings(candidates: BacktestResult[], input: BacktestI
 	}
 	if (best?.profitFactor === 99 && best.losses === 0) {
 		warnings.push('PF 99 是无亏损交易时的显示占位值，并非可靠的利润因子估计');
-	}
-	if (input.forwardCalibration && input.forwardCalibration.total < 30) {
-		warnings.push(`前瞻校准样本不足：${input.forwardCalibration.total} 条，仅记录不参与强调整`);
-	}
-	if (hasUsableForwardCalibration(input.forwardCalibration)) {
-		for (const note of input.forwardCalibration.recommendation.notes.slice(0, 3)) {
-			warnings.push(`前瞻校准：${note}`);
-		}
 	}
 	return warnings;
 }
@@ -4075,7 +3994,6 @@ function getSymbolReflectionStats(signalReflection: SignalReflectionSummary, sym
 function scoreWithLiveGuard(
 	result: BacktestResult,
 	livePerformance?: TradePerformanceSummary,
-	forwardCalibration?: ForwardCalibrationSummary,
 	signalReflection?: SignalReflectionSummary,
 	symbol?: string,
 ): number {
@@ -4109,17 +4027,6 @@ function scoreWithLiveGuard(
 		if (symbolStats && symbolStats.evaluated >= 10 && symbolStats.accuracy < 0.45) score *= 0.94;
 	}
 
-	if (hasUsableForwardCalibration(forwardCalibration)) {
-		const weakForward = forwardCalibration.successRate < 0.48 || forwardCalibration.avgReturnPct < 0;
-		if (weakForward) {
-			if (result.proposal.runtime.minSignalGrade === 'S') score *= 1.08;
-			if (result.proposal.style === 'aggressive') score *= 0.94;
-			if (result.metrics.maxDrawdownPct <= 2) score *= 1.04;
-		} else if (forwardCalibration.successRate >= 0.58 && forwardCalibration.avgReturnPct > 0) {
-			if (result.proposal.runtime.minSignalGrade === 'A') score *= 1.03;
-		}
-	}
-
 	return score;
 }
 
@@ -4139,8 +4046,6 @@ export const __intelligentBacktestTestHooks = {
 	calculateBacktestScore,
 	buildOosCandidateValidation,
 	scoreWithLiveGuard,
-	hasUsableForwardCalibration,
-	buildForwardCalibrationVariants,
 	summarizeForLlm,
 	buildMarketData,
 	buildTimeframeContext,

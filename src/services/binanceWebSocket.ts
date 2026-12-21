@@ -69,8 +69,13 @@ export class BinanceWebSocketClient {
       try {
         logger.info("连接 Binance WebSocket...");
         this.ws = new WebSocket(this.wsUrl);
+        const socket=this.ws;
 
         this.ws.on("open", () => {
+          if(this.ws!==socket) {
+            try { socket.terminate?.(); } catch {}
+            return reject(new Error("WebSocket superseded"));
+          }
           logger.info("Binance WebSocket 连接成功");
           this.isConnected = true;
           this.isConnecting = false;
@@ -83,10 +88,12 @@ export class BinanceWebSocketClient {
         });
 
         this.ws.on("message", (data: WebSocket.Data) => {
+          if(this.ws!==socket) return reject(new Error("WebSocket superseded"));
           this.handleMessage(data.toString());
         });
 
         this.ws.on("error", (error: any) => {
+          if(this.ws!==socket) return reject(new Error("WebSocket superseded"));
           logger.error("Binance WebSocket 错误:", error);
           this.consecutiveFailures += 1;
           if (this.consecutiveFailures >= this.disableAfterFailures && this.shouldReconnect) {
@@ -110,6 +117,7 @@ export class BinanceWebSocketClient {
         });
 
         this.ws.on("close", (code: number, reason: Buffer) => {
+          if(this.ws!==socket) return reject(new Error("WebSocket superseded"));
           const reasonText = (reason && reason.length > 0) ? reason.toString() : "";
           logger.warn(`Binance WebSocket 连接关闭: code=${code}${reasonText ? ` reason=${reasonText}` : ""}`);
           this.isConnected = false;
@@ -134,7 +142,10 @@ export class BinanceWebSocketClient {
         });
 
         setTimeout(() => {
+          if(this.ws!==socket) return;
           if (!this.isConnected) {
+            this.ws = null;
+            try { socket.terminate?.(); } catch {}
             this.isConnecting = false;
             this.pendingConnectPromise = null;
             this.consecutiveFailures += 1;
@@ -313,7 +324,7 @@ export class BinanceWebSocketClient {
    */
   async subscribeBatch(
     items: Array<{ channel: string; symbol: string; callback?: SubscriptionCallback }>,
-    options: { batchSize?: number; batchDelayMs?: number } = {},
+    options: { batchSize?: number; batchDelayMs?: number; current?:()=>boolean } = {},
   ): Promise<void> {
     if (!items.length) return;
     if (!this.isConnected) {
@@ -326,6 +337,7 @@ export class BinanceWebSocketClient {
     const batchSize = Math.max(1, Math.min(20, options.batchSize ?? 20));
     const batchDelayMs = Math.max(250, options.batchDelayMs ?? 350);
     for (let i = 0; i < items.length; i += batchSize) {
+      if(options.current && !options.current()) return;
       const slice = items.slice(i, i + batchSize);
       const streams: string[] = [];
       for (const item of slice) {
@@ -370,6 +382,32 @@ export class BinanceWebSocketClient {
       }
     } else {
       throw new Error("WebSocket 未连接");
+    }
+  }
+
+  releaseTickerCallbacks(callbacks:ReadonlyMap<string,SubscriptionCallback>,closeWhenIdle=false) {
+    const streams:string[]=[];
+    for(const [symbol,callback] of callbacks){
+      const key=this.key("ticker",symbol);
+      this.removeSubscriber(key,callback);
+      if(!this.subscriptions.has(key)) streams.push(this.channelToStream("ticker",symbol));
+      if(!this.subscriptions.has(this.key("markPrice",symbol)) && !this.markPriceCache.has(symbol)) {
+        streams.push(this.channelToStream("markPrice",symbol));
+      }
+    }
+    if(closeWhenIdle && !this.subscriptions.size && !this.markPriceCache.size) return this.disconnect();
+    if(streams.length && this.ws?.readyState===WebSocket.OPEN){
+      const batchSize = 20;
+      const sendBatch = (index: number) => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        const batch = streams.slice(index, index + batchSize);
+        if (!batch.length) return;
+        this.ws.send(JSON.stringify({method:"UNSUBSCRIBE",params:batch,id:this.nextReqId++}));
+        if (index + batchSize < streams.length) {
+          setTimeout(() => sendBatch(index + batchSize), 350);
+        }
+      };
+      sendBatch(0);
     }
   }
 

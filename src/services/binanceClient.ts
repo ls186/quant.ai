@@ -1,3 +1,4 @@
+import {timedRequest} from "../marketDiscovery/cost";
 import { observedFundingRate } from "./fundingRateHistory";
 import { installExecutionCostObserver } from "./executionCostEvidence";
 import {recordExecutionClock} from './executionClockEvidence';
@@ -29,7 +30,7 @@ import { tradingErrorMessage } from "../utils/tradingErrorMessage";
 import { RISK_PARAMS } from "../config/riskParams";
 import { getBinanceWebSocketClient } from "./binanceWebSocket";
 import { candleDurationMs } from "../utils/candleTiming";
-import { exchangeRateLimiter, noteExchangeRateLimit, type ExchangeEndpointGroup } from "./exchangeRateLimiter";
+import { binancePublicGroup,publicWeight,exchangeRateLimiter, noteExchangeRateLimit, type ExchangeEndpointGroup } from "./exchangeRateLimiter";
 
 const logger = createLogger({ name: "binance-client", level: "info" });
 type ExchangeInfoRead = Awaited<ReturnType<typeof captureReadProvenance<any>>>;
@@ -41,7 +42,8 @@ const PREPARATION_MAX_AGE_MS = 2000;
 const ACCOUNT_CONFIGURATION_PATH = "/fapi/v1/accountConfig";
 
 function classifyBinanceEndpoint(endpoint: string, method = "GET"): ExchangeEndpointGroup {
-  if (endpoint.includes("/ticker/") || endpoint.includes("/premiumIndex")) return "ticker";
+  const group=binancePublicGroup(endpoint);
+  if(group!=="other")return group;
   if (endpoint.includes("/exchangeInfo")) return "exchangeInfo";
   if (endpoint.includes("/klines")) return "candles";
   if (endpoint.includes("/depth")) return "orderbook";
@@ -261,23 +263,24 @@ export class BinanceClient {
     for (let i = 0; i <= maxRetries; i++) {
       try {
         if (!this.consumePreparationRead(endpoint))
-          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint));
+          await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint),publicWeight(endpoint,params));
         const evidenceRequestedAt=Date.now();
-        const {res, text} = await this.fetchText(url, { headers: { "User-Agent": "nof1.ai/1.0", Connection: "keep-alive" } });
+        const {res, text} = await timedRequest("binance",classifyBinanceEndpoint(endpoint),()=>this.fetchText(url, { headers: { "User-Agent": "nof1.ai/1.0", Connection: "keep-alive" } }));
         recordBinancePublicRead({host:new URL(url).origin,path:endpoint,testnet:this.isTestnet,startedAt:evidenceRequestedAt,
           receivedAt:Date.now(),status:res.status,instrument:params.symbol});
         const isRateLimited = res.status === 429;
+        if(isRateLimited||res.status===418)noteExchangeRateLimit(classifyBinanceEndpoint(endpoint), "HTTP "+res.status,"binance",res.headers);
         const contentType = (res.headers.get("Content-Type") || "").toLowerCase();
         const tryParseErrorJson = () => {
           try { return JSON.parse(text); } catch { return null; }
         };
         if (!res.ok) {
           if (this.preparationReads?.getStore()) {
-            if (isRateLimited) noteExchangeRateLimit(classifyBinanceEndpoint(endpoint), `HTTP ${res.status}`, 'binance');
+
             throw new OrderNotSubmittedError(`Binance 提交准备 GET ${endpoint} failed: HTTP ${res.status}`);
           }
           if (isRateLimited && i < maxRetries) {
-            noteExchangeRateLimit(classifyBinanceEndpoint(endpoint), `HTTP ${res.status}`, "binance");
+
             const retryAfterHeader = res.headers.get("Retry-After");
             let delayMs = 600 * Math.pow(2, i) + Math.floor(Math.random() * 300);
             if (retryAfterHeader) {
@@ -361,9 +364,12 @@ export class BinanceClient {
         if (value !== undefined && value !== null) query.set(key, String(value));
       }
       query.set("signature", createHmac("sha256", this.apiSecret).update(query.toString()).digest("hex"));
-      return this.fetchText(this.getHost() + endpoint + "?" + query.toString(), {
+      const group=classifyBinanceEndpoint(endpoint,method);
+      const response=await timedRequest("binance",group,()=>this.fetchText(this.getHost() + endpoint + "?" + query.toString(), {
         method, headers: { "X-MBX-APIKEY": this.apiKey, "User-Agent": "nof1.ai/1.0", Connection: "keep-alive" },
-      });
+      }));
+      if([429,418].includes(response.res.status))noteExchangeRateLimit(group,"HTTP "+response.res.status,"binance",response.res.headers);
+      return response;
     };
     try {
       if(prepared?.rateReserved)prepared.rateReserved=false;
@@ -373,11 +379,9 @@ export class BinanceClient {
       const contentType = (res.headers.get("Content-Type") || "").toLowerCase();
       if (!res.ok) {
         if (method === 'GET' && this.preparationReads?.getStore()) {
-          if (isRateLimited) noteExchangeRateLimit(classifyBinanceEndpoint(endpoint, method), `HTTP ${res.status}`, 'binance');
           throw new OrderNotSubmittedError(`Binance 提交准备 GET ${endpoint} failed: HTTP ${res.status}`);
         }
         if (isRateLimited && method === "GET") {
-          noteExchangeRateLimit(classifyBinanceEndpoint(endpoint, method), `HTTP ${res.status}`, "binance");
           const retryAfterHeader = res.headers.get("Retry-After");
           let delayMs = 800 + Math.floor(Math.random() * 400);
           if (retryAfterHeader) {
@@ -1204,16 +1208,16 @@ export class BinanceClient {
     return brackets as Array<{ initialLeverage: number; notionalFloor: number; notionalCap: number }>;
   }
 
-  private async readExchangeInfo(): Promise<any> {
+  private async readExchangeInfo(allowStale = true): Promise<any> {
     // Submission preparation requires its own freshly measured network read.
     if (this.preparationReads.getStore())
       return this.publicFetch("/fapi/v1/exchangeInfo", {}, 2);
-    const { value, provenance } = await this.readSharedExchangeInfo();
+    const { value, provenance } = await this.readSharedExchangeInfo(allowStale);
     replayReadProvenance(provenance.receipts, provenance.dropped);
     return value;
   }
 
-  private async readSharedExchangeInfo(): Promise<ExchangeInfoRead> {
+  private async readSharedExchangeInfo(allowStale: boolean): Promise<ExchangeInfoRead> {
     const now = Date.now();
     const cached = exchangeInfoCache.get(this.isTestnet);
     if (cached && cached.expiresAt > now) return cached.read;
@@ -1233,7 +1237,7 @@ export class BinanceClient {
       }
       return read;
     } catch (error) {
-      if (error instanceof ExchangeReadUnavailableError && cached && cached.staleUntil > Date.now()) {
+      if (allowStale && error instanceof ExchangeReadUnavailableError && cached && cached.staleUntil > Date.now()) {
         logger.warn({ err: error.message }, "Binance exchangeInfo 刷新暂不可用，短期回退使用近期已核验合约规格缓存");
         return cached.read;
       }
@@ -1361,14 +1365,17 @@ export class BinanceClient {
   }
 
   async getAllContracts(): Promise<any[]> {
-    const info = await this.readExchangeInfo();
+    const info = await this.readExchangeInfo(false);
+    if (!Array.isArray(info?.symbols)) throw new Error("Binance 合约目录格式无效");
     return (info.symbols || [])
-      .filter((s: any) => s.quoteAsset === "USDT" && s.marginAsset === "USDT" && s.contractType === "PERPETUAL" && s.status === "TRADING")
+      .filter((s: any) => s.quoteAsset === "USDT" && s.marginAsset === "USDT" && s.contractType === "PERPETUAL" && String(s.underlyingType).toUpperCase() !== "EQUITY" && s.status === "TRADING")
       .map((s: any) => {
         const gateContract = this.toGateContract(s.symbol);
         const lotFilter = (s.filters || []).find((f: any) => f.filterType === "LOT_SIZE") || {};
         return {
           name: gateContract,
+          symbol: s.symbol,
+          network: this.isTestnet ? "testnet" : "live",
           status: s.status,
           listedAt: s.onboardDate,
           contractType: s.contractType,
@@ -1386,7 +1393,8 @@ export class BinanceClient {
    * Kept strictly separate from crypto PERPETUAL getAllContracts() so crypto scanner/quant/portfolio stay isolated.
    */
   async getTradFiEquityContracts(): Promise<any[]> {
-    const info = await this.readExchangeInfo();
+    const info = await this.readExchangeInfo(false);
+    if (!Array.isArray(info?.symbols)) throw new Error("Binance 合约目录格式无效");
     return (info.symbols || [])
       .filter(
         (s: any) =>
@@ -1404,6 +1412,7 @@ export class BinanceClient {
         return {
           name: gateContract,
           symbol: s.symbol,
+          network: this.isTestnet ? "testnet" : "live",
           status: s.status,
           listedAt: s.onboardDate,
           contractType: s.contractType,

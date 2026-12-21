@@ -504,7 +504,20 @@ export async function getRecentScannerGateEvents(
  * Keep raw SQL grouping semantics (including null/empty groups) and never truncate
  * the aggregation population to the presentation limit. No cross-request cache.
  */
-export async function readScannerGateSnapshot(input: ScannerGateStatsQuery, reader: Pick<Client, 'execute'>) {
+export async function readScannerGateSnapshot(input: ScannerGateStatsQuery, reader: Pick<Client, 'execute'>, compact = false) {
+	// Large diagnostic payloads only need to cross the driver boundary for visible rows.
+	const deferred = new Map<unknown,number>();
+	// Decode a single plain object per row instead of allocating a driver accessor per column.
+	const pageSize = compact ? 512 : 256;
+	const projection = compact ? `json_object(
+		'id',id,'created_at',created_at,'signal_id',signal_id,'symbol',symbol,'gate_id',gate_id,
+		'reason_code',reason_code,'reported_action',${reportedGateAction()},'stage',stage,
+		'risk_families',risk_families,'original_grade',original_grade,'effective_grade',effective_grade,
+		'side',side,'score',score,'metadata_json',
+		CASE WHEN stage IN ('aggregator','pipeline') AND reason_code NOT LIKE '%no_structural_timeframe%'
+		  AND substr(metadata_json,1,1)='{' AND instr(metadata_json,'compatibilityAttribution')=0
+		  THEN NULL ELSE metadata_json END,'has_payload',metadata_json IS NOT NULL) AS compact_row`
+		: `*, ${reportedGateAction()} AS reported_action`;
 	const where = buildGateWhere(input);
 	const rows: DbRow[] = [];
 	// LIMIT on matching rows alone can still scan the entire history on the last page.
@@ -528,12 +541,13 @@ export async function readScannerGateSnapshot(input: ScannerGateStatsQuery, read
 			}
 		}
 		const order = indexed ? 'julianday(created_at) DESC, id DESC' : 'id DESC';
-		const batch = (await reader.execute({
-			sql: `SELECT *, ${reportedGateAction()} AS reported_action FROM scanner_gate_events ${where.clause}${cursor} ORDER BY ${order} LIMIT 256`,
+		const page = (await reader.execute({
+			sql: `SELECT ${projection} FROM scanner_gate_events ${where.clause}${cursor} ORDER BY ${order} LIMIT ${pageSize}`,
 			args,
 		})).rows as DbRow[];
+		const batch = compact ? page.map(row => JSON.parse(String(row.compact_row)) as DbRow) : page;
 		rows.push(...batch);
-		if (batch.length < 256) break;
+		if (batch.length < pageSize) break;
 		before = batch[batch.length - 1];
 	}
 	// Consumers and stable ties in stats depend on newest insertion first.
@@ -541,9 +555,29 @@ export async function readScannerGateSnapshot(input: ScannerGateStatsQuery, read
 	const events: ScannerGateEvent[] = [];
 	for (let i = 0; i < rows.length; i++) {
 		if (i % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
-		events.push(eventFromRow(rows[i]));
+		const row = rows[i], event = eventFromRow(row);
+		if (compact && row.has_payload && row.metadata_json == null) {
+			event.metadata = {};
+			deferred.set(event.metadata,Number(row.id));
+		}
+		events.push(event);
 	}
-	return {events, stats: (reasonCode: string | undefined, limit: number): ScannerGateStats => {
+	async function hydrate(visible: unknown[]) {
+		const pending = new Map<number,object>();
+		for (const payload of visible) {
+			const id = deferred.get(payload);
+			if (id !== undefined) pending.set(id,payload as object);
+		}
+		const ids = [...pending.keys()];
+		for (let start=0; start<ids.length; start+=64) {
+			const args = ids.slice(start,start+64);
+			const result = await reader.execute({
+				sql:`SELECT id,metadata_json FROM scanner_gate_events WHERE id IN (${args.map(()=>'?').join(',')})`, args,
+			});
+			for (const row of result.rows) Object.assign(pending.get(Number(row.id))!,parseJsonObject(row.metadata_json));
+		}
+	}
+	return {events, hydrate, stats: (reasonCode: string | undefined, limit: number): ScannerGateStats => {
 		const reason = String(reasonCode || '').trim();
 		const selected = reason ? rows.filter(row => row.reason_code === reason) : rows;
 		const group = (columns: string[], coalesce = false) => {

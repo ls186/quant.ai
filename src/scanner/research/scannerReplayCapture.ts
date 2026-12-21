@@ -306,7 +306,7 @@ export function beginScannerReplayCapture(filename: string | undefined, market: 
         const persistedConfigHashAfter = await readFinalPersistence?.();
         const payload = {
           protocol: 'scanner_aggregation_observation_v1',
-          startedAt, sealedAt, build: buildIdentity, observation, configuration, configurationHash,
+          startedAt, sealedAt, build: buildIdentity, discoverySnapshotIds:[...new Set(market.map(row=>row.snapshotId).filter(Boolean))], observation, configuration, configurationHash,
           configurationStable, persistedConfigHashAfter, outcome, signalDispatch, candleReads: state.reads, bookReads: state.books, omittedReads: state.omittedReads,
           gateObservations: state.gates, omittedGateObservations: state.omittedGates,
           policyReads: state.policy, omittedPolicyReads: state.omittedPolicyReads, phaseTimeouts: state.phaseTimeouts,

@@ -25,7 +25,7 @@ export function evaluateLiquidityEvidence(md: any, metadata: any = {}, now = Dat
   // The filter's actual cache observation time is required; never relabel a cached quote as fresh.
   const hasBook = book && fresh(book.observedAt, 60_000) && valid(book.bidTop) && valid(book.askTop)
     && book.bidTop > 0 && book.askTop >= book.bidTop;
-  const hasTicker = fresh(md?.timestamp, 60_000) && valid(md?.bid) && valid(md?.ask)
+  const hasTicker = fresh(md?.quoteAt??md?.timestamp, 60_000) && valid(md?.bid) && valid(md?.ask)
     && md.bid > 0 && md.ask >= md.bid;
   const bid = hasBook ? book.bidTop : hasTicker ? md.bid : null;
   const ask = hasBook ? book.askTop : hasTicker ? md.ask : null;

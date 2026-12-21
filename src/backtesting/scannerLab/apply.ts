@@ -1,3 +1,4 @@
+import {assertNoPolicyKeys} from "../../system/policyKeys";
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -125,6 +126,7 @@ export async function applyScannerRun(db: Client, input: unknown) {
 	writing = true;
 	try {
 		const plan = await prepare(db, { id, trial });
+		assertNoPolicyKeys(plan.overrides);
 		if (plan.stale || !plan.changes.length || plan.hash !== ticket.hash) throw Error("stale");
 		const scanner = getMarketScanner();
 		const tx = await db.transaction("write");

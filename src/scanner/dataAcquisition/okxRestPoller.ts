@@ -1,3 +1,5 @@
+import { marketBatch, invalidateMarketBatch } from "../../marketDiscovery/marketBatch";
+import { timing,qualityEnabled } from "../../marketDiscovery/quality";
 import { quoteTurnover } from "../utils/liquidityEvidence";
 /**
  * quant.ai - OKX REST 全市场轮询器
@@ -44,6 +46,7 @@ export class OkxRestPoller {
   private coarseScheduler?: SerialTaskScheduler;
   private fineScheduler?: SerialTaskScheduler;
   private fineStartTimerId?: NodeJS.Timeout;
+  private pollGeneration=0;
   private isRunning: boolean = false;
   private readonly baseUrl: string = getOkxRestBaseUrl();
   private readonly fallbackBaseUrls: string[] = getOkxRestFallbackBaseUrls();
@@ -135,6 +138,8 @@ export class OkxRestPoller {
    * 停止轮询
    */
   stop(): void {
+    invalidateMarketBatch(this.batchKey());
+    this.pollGeneration++;
     if (!this.isRunning) {
       return;
     }
@@ -160,8 +165,10 @@ export class OkxRestPoller {
    * 执行一次轮询（传统模式）
    */
   private async poll(): Promise<void> {
+    const generation=this.pollGeneration;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
 
       if (snapshots.length > 0) {
         logger.info(`获取到 ${snapshots.length} 个交易对数据`);
@@ -170,6 +177,7 @@ export class OkxRestPoller {
         scannerEventBus.emit("market:snapshots", snapshots);
       }
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
       incMetric("rest_poller:okx:poll_failed");
       logger.error("轮询失败:", error);
       scannerEventBus.emit("scanner:error", error as Error);
@@ -181,20 +189,22 @@ export class OkxRestPoller {
    * 获取全市场数据，发射给候选池管理器进行粗筛
    */
   private async coarsePoll(): Promise<void> {
+    const generation=this.pollGeneration;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
       this.lastCoarseScanTime = Date.now();
 
-      if (snapshots.length > 0) {
-        // 缓存全市场快照，供精细扫描使用
-        this.cachedFullSnapshot = snapshots;
-
+      this.cachedFullSnapshot = snapshots;
+      if (snapshots.length > 0 || qualityEnabled()) {
         logger.info(`[粗筛] 获取到 ${snapshots.length} 个交易对数据`);
 
         // 发射粗筛事件，供候选池管理器处理
         scannerEventBus.emit("market:coarse_snapshots", snapshots);
       }
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
+      this.cachedFullSnapshot=[];
       incMetric("rest_poller:okx:coarse_failed");
       logger.error("[粗筛] 轮询失败:", error);
       scannerEventBus.emit("scanner:error", error as Error);
@@ -211,6 +221,9 @@ export class OkxRestPoller {
 
       // 使用缓存的快照（避免重复API调用）
       // 候选池过滤由 MarketScanner 在接收事件后处理
+      // During a limiter wait the next poll can outlive its scheduled interval.
+      const age=Date.now()-this.lastCoarseScanTime;
+      if(age<0||age>this.config.coarseInterval+12000)this.cachedFullSnapshot=[];
       if (this.cachedFullSnapshot.length > 0) {
         logger.debug(`[精细] 使用缓存的 ${this.cachedFullSnapshot.length} 个交易对数据`);
 
@@ -261,14 +274,27 @@ export class OkxRestPoller {
     throw lastError;
   }
 
-  private async fetchMarketSnapshots(): Promise<MarketSnapshot[]> {
+  private batchKey() { return JSON.stringify(["okx", this.baseUrl, qualityEnabled(), this.config.instType]); }
+
+  public async sharedBatch(ttl = 30000) {
+    const key = this.batchKey();
+    return marketBatch(key, () => this.readPublicTickers(), ttl);
+  }
+
+  private async fetchMarketSnapshots() {
+    if (!this.isRunning) return this.readPublicTickers();
+    const batch = await this.sharedBatch(1500);
+    return batch.rows.map(row=>({...row}));
+  }
+
+  private async readPublicTickers(): Promise<MarketSnapshot[]> {
     const endpoint = `/api/v5/market/tickers?instType=${this.config.instType}`;
 
     try {
       const { response, priceSource } = await this.fetchOkx(endpoint);
 
       if (!response.ok) {
-        if (response.status === 429) noteExchangeRateLimit("ticker", new Error(`HTTP ${response.status}`), "okx");
+        if (response.status === 429) noteExchangeRateLimit("ticker", new Error(`HTTP ${response.status}`), "okx",response.headers);
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
       }
       incMetric("rest_poller:okx:fetch_ok");
@@ -276,11 +302,12 @@ export class OkxRestPoller {
       const json = await response.json();
 
       if (json.code !== "0") {
-        if (String(json.code) === "50011") noteExchangeRateLimit("ticker", new Error(`OKX ${json.code}`), "okx");
+        if (String(json.code) === "50011") noteExchangeRateLimit("ticker", new Error(`OKX ${json.code}`), "okx",response.headers);
         throw new Error(`OKX API 错误: ${json.msg}`);
       }
 
       // 解析数据
+      const receivedAt = Date.now();
       const tradable = await getTradableBaseSymbols().catch(() => []);
       const tradableSet = new Set(tradable);
       const snapshots: MarketSnapshot[] = json.data
@@ -290,7 +317,7 @@ export class OkxRestPoller {
         }
         const symbol = this.normalizeSymbol(item.instId);
         const base = symbol.replace(/_USDT$/i, "").toUpperCase();
-        return (tradableSet.size === 0 || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);
+        return ((!qualityEnabled()&&tradableSet.size === 0) || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);
       })
       .map((item: any) => {
         // OKX 使用 instId，例如 "BTC-USDT-SWAP"
@@ -315,12 +342,12 @@ export class OkxRestPoller {
           priceSource: this.config.instType === 'SWAP' && item.instId.endsWith('-USDT-SWAP') ? priceSource : undefined,
           volume24h: volCcy24h,
           quoteVolume24h: this.config.instType === "SWAP" && item.instId.endsWith("-USDT-SWAP") ? quoteTurnover(item.volCcy24h, "base", last) : undefined,
-          quoteVolume24hAt: Date.now(),
+          ...timing(item.ts,receivedAt),
           quoteVolume24hSource: "okx:swap:base_volume_times_last_estimate",
           priceChange24h,
           high24h,
           low24h,
-          timestamp: Date.now(),
+
           bid: parseFloat(item.bidPx) || undefined,
           ask: parseFloat(item.askPx) || undefined,
         };

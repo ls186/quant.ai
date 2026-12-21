@@ -2,6 +2,7 @@
  * LLM 后验复盘参数建议队列。
  * 中文注释：该模块只处理“建议”和“人工应用”，不会让 LLM 直接交易或自动改参数。
  */
+import { FORWARD_CAPTURE_PATTERN } from "./forwardCaptureLedger";
 import { randomUUID } from "node:crypto";
 import { createClient } from "../../database/runtimeClient";
 import type { InValue } from "@libsql/core/api";
@@ -1149,12 +1150,12 @@ export async function buildScannerLlmReviewSnapshot(
 					SUM(CASE WHEN decision = 'pass' THEN 1 ELSE 0 END) AS pass,
 					SUM(CASE WHEN decision = 'wait' THEN 1 ELSE 0 END) AS wait,
 					SUM(CASE WHEN decision = 'block' THEN 1 ELSE 0 END) AS block,
-					SUM(CASE WHEN outcome_status = 'checked' THEN 1 ELSE 0 END) AS checked,
+					SUM(CASE WHEN outcome_status = 'resolved' THEN 1 ELSE 0 END) AS checked,
 					SUM(CASE WHEN outcome_success = 1 THEN 1 ELSE 0 END) AS success,
 					AVG(CASE WHEN outcome_return_pct IS NOT NULL THEN outcome_return_pct ELSE NULL END) AS avgReturnPct
 				FROM scanner_forward_evaluations
-				WHERE timestamp BETWEEN ? AND ?`,
-			args: [sinceMs, untilMs],
+				WHERE forward_dedupe_key GLOB ? AND timestamp BETWEEN ? AND ?`,
+			args: [FORWARD_CAPTURE_PATTERN, sinceMs, untilMs],
 		});
 		const row = result.rows[0] as DbRow | undefined;
 		forward = {

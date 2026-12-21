@@ -48,10 +48,11 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
         (gate_event_id,signal_id,symbol,side,score,grade,gate_id,reason_code,shadow_rules_json,reference_price,reference_at,horizon_ms,protocol_json,outcome_status,outcome_evidence,created_at)
         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
         (SELECT 1 FROM scanner_gate_shadow_outcomes WHERE symbol=? AND gate_id=? AND side=?
-          AND (reference_at>=? OR (?=1 AND signal_id=?)))`,
+          AND (?=0 OR grade IS ?) AND (reference_at>=? OR (?=1 AND signal_id=?)))`,
         args:[eventId,event.signalId??null,event.symbol,side,event.score??null,event.effectiveGrade??null,event.gateId,event.reasonCode,
           JSON.stringify(capture.rules??{}),Number.isFinite(capture.price)?capture.price:null,at,horizonMinutes*60000,protocol?JSON.stringify(protocol):null,
-          protocol?'pending':'unavailable',failure||null,new Date().toISOString(),event.symbol,event.gateId,side,at-cooldown,retest?1:0,event.signalId??null]});
+          protocol?'pending':'unavailable',failure||null,new Date().toISOString(),event.symbol,event.gateId,side,
+          event.reasonCode==='below_aggregator_min_grade' && !retest ? 1 : 0,event.effectiveGrade??null,at-cooldown,retest?1:0,event.signalId??null]});
     }
     if (client === db && Date.now()-lastPrune>600000) {
       lastPrune=Date.now();

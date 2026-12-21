@@ -69,6 +69,12 @@ export function modelForwardCosts(protocol: ForwardOutcomeProtocol, outcomePrice
     if (capture.model.version !== 1 || model.hash !== capture.model.hash) return unavailable('cost_model_hash_mismatch');
     if (model.capturedAt > protocol.targetAt) return unavailable('cost_model_captured_after_target');
   } catch { return unavailable('cost_model_invalid'); }
+  return simulateForwardCosts(protocol, outcomePrice, model);
+}
+
+/** Scenario analysis only. Formal reports must use modelForwardCosts with frozen assumptions. */
+export function simulateForwardCosts(protocol: Pick<ForwardOutcomeProtocol,'entryPrice'|'direction'>, outcomePrice:number, model:FrozenForwardCostModel) {
+  const unavailable = (reason: string) => ({ status:'unavailable' as const, reason, netReturnPct:null });
   if (!Number.isFinite(outcomePrice) || outcomePrice <= 0 || !Number.isFinite(protocol.entryPrice) || protocol.entryPrice <= 0
     || !['long', 'short'].includes(protocol.direction)) return unavailable('invalid_cost_price');
   const sign = protocol.direction === 'long' ? 1 : -1;

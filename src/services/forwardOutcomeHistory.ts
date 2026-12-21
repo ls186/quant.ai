@@ -1,4 +1,4 @@
-import { scheduleExchangeRequest } from './exchangeRateLimiter';
+import { noteExchangeRateLimit,scheduleExchangeRequest } from './exchangeRateLimiter';
 import { okxFetch } from './okxHttpFetch';
 import { freezeForwardOutcome, type ForwardOutcomeProtocol, type ForwardOutcomeCandle } from '../scanner/utils/forwardOutcomeProtocol';
 import { loadSettledFundingRates } from './fundingRateHistory';
@@ -40,10 +40,12 @@ export async function loadForwardRetestFunding(protocol: ForwardOutcomeProtocol,
     const query = new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]));
     const options = { signal: AbortSignal.timeout(10000), redirect: 'error' as const };
     const url = `${origin}${path}?${query}`;
-    const response = await scheduleExchangeRequest('other', () => exchange === 'okx' ? okxFetch(url, options) : fetch(url, options), exchange);
+    const response = await scheduleExchangeRequest('funding', () => exchange === 'okx' ? okxFetch(url, options) : fetch(url, options), exchange);
+    if([418,429].includes(response.status))noteExchangeRateLimit("funding","HTTP "+response.status,exchange,response.headers);
     if (!response.ok) throw new Error(`funding_history_http_${response.status}`);
     const payload = await response.json();
     if (exchange === 'binance') return payload;
+    if(String(payload?.code)==="50011")noteExchangeRateLimit("funding","50011","okx",response.headers);
     if (payload?.code !== '0') throw new Error('invalid_funding_history_response');
     return payload.data;
   });
@@ -61,7 +63,8 @@ async function loadHistory(protocol: ForwardOutcomeProtocol, interval: '1m' | '1
     const query = new URLSearchParams({ symbol: `${base}USDT`, interval, limit: '1500',
       startTime: String(start), endTime: String(end - 1) });
     const response = await scheduleExchangeRequest('candles', () => fetch(`${origin}/fapi/v1/klines?${query}`,
-      { signal: AbortSignal.timeout(10000), redirect: 'error' }), 'binance');
+      { signal: AbortSignal.timeout(10000), redirect: 'error' }), 'binance',10);
+    if([418,429].includes(response.status))noteExchangeRateLimit("candles","HTTP "+response.status,exchange,response.headers);
     if (!response.ok) throw new Error(`history_http_${response.status}`);
     const rows = await response.json();
     if (!Array.isArray(rows)) throw new Error('invalid_history_response');
@@ -77,8 +80,10 @@ async function loadHistory(protocol: ForwardOutcomeProtocol, interval: '1m' | '1
       const query = new URLSearchParams({ instId: `${base}-USDT-SWAP`, bar: interval === '1h' ? '1H' : interval, limit: '300', after: String(cursor) });
       const response = await scheduleExchangeRequest('candles', () => okxFetch(`https://www.okx.com/api/v5/market/history-candles?${query}`,
         { signal: AbortSignal.timeout(10000), redirect: 'error' }), 'okx');
-      if (!response.ok) throw new Error(`history_http_${response.status}`);
+      if([418,429].includes(response.status))noteExchangeRateLimit("candles","HTTP "+response.status,exchange,response.headers);
+    if (!response.ok) throw new Error(`history_http_${response.status}`);
       const json = await response.json();
+      if(String(json?.code)==="50011")noteExchangeRateLimit("candles","50011","okx",response.headers);
       if (json?.code !== '0' || !Array.isArray(json.data)) throw new Error('invalid_history_response');
       if (!json.data.length) break;
       let oldest = cursor;

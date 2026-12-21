@@ -70,7 +70,9 @@ export class OkxWebSocketStream {
         logger.info("连接 OKX WebSocket...");
         this.ws = new WebSocket(this.wsUrl);
 
+        const socket=this.ws;
         this.ws.on("open", () => {
+          if(this.ws!==socket) return;
           logger.info("OKX WebSocket 连接成功");
           this.isConnected = true;
           this.consecutiveFailures = 0; // 中文注释：连接成功重置失败计数
@@ -83,7 +85,7 @@ export class OkxWebSocketStream {
         });
 
         this.ws.on("message", (data: WebSocket.Data) => {
-          this.handleMessage(data.toString());
+          if(this.ws===socket) this.handleMessage(data.toString());
         });
 
         this.ws.on("error", (error) => {
@@ -118,6 +120,11 @@ export class OkxWebSocketStream {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+
+    if (this.cooldownTimer) {
+      clearTimeout(this.cooldownTimer);
+      this.cooldownTimer = null;
     }
 
     this.stopPing();
@@ -339,6 +346,7 @@ export class OkxWebSocketStream {
       this.config.enabled = false;
       this.cooldownTimer = setTimeout(() => {
         this.cooldownTimer = null;
+        if (!this.config.autoReconnect) return;
         this.config.enabled = true;
         this.consecutiveFailures = 0;
         this.scheduleReconnect();

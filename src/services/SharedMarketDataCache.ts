@@ -1,3 +1,5 @@
+import {recordCost} from "../marketDiscovery/cost";
+import {MAX_EXCHANGE_CLOCK_SKEW_MS} from "../marketDiscovery/quality";
 import { scannerUsesMainnet } from "./scannerMarketSource";
 import { candleDurationMs, candleOpenTimeMs } from "../utils/candleTiming";
 import { createExchangeClient } from "./exchangeClient";
@@ -86,35 +88,25 @@ export class SharedMarketDataCache {
     this.configuredMinFetchIntervalMs = opts?.minFetchIntervalMs;
     this.configuredFetchTimeout = opts?.candleFetchTimeoutMs;
 
-    scannerEventBus.on("market:snapshots", (snapshots) => {
-      if (!opts?.scannerCache && scannerUsesMainnet()) return;
-      const now = Date.now();
-      for (const snapshot of snapshots) {
-        const symbol = String(snapshot.symbol || "");
-        if (!symbol) continue;
-        this.tickerCache.set(symbol, {
-          ts: now,
-          ...tickerChange(snapshot.priceChange24h, snapshot.timestamp || now),
-          price: Number.parseFloat(String(snapshot.price || "0")) || 0,
-          bid: snapshot.bid,
-          ask: snapshot.ask,
-        });
+    const observe=(row:{symbol:string;priceSource?:{exchange:string;environment:string};price:number;timestamp:number;bid?:number;ask?:number;priceChange24h?:number})=>{
+      if(!this.scannerCache && scannerUsesMainnet())return;
+      if(row.priceSource){
+        const {exchange,environment}=row.priceSource;
+        const expected=scannerUsesMainnet()?"binance:mainnet":exchange+":"+String(environment==="testnet");
+        if(this.sourceTag()!==expected||(scannerUsesMainnet()&&(exchange!=="binance"||environment!=="live")))return;
       }
-    });
-
-    scannerEventBus.on("market:tick", (tick) => {
-      if (!opts?.scannerCache && scannerUsesMainnet()) return;
-      const symbol = String((tick as any)?.symbol || "");
-      if (!symbol) return;
-      this.tickerCache.set(symbol, {
-        ...this.tickerCache.get(symbol),
-        ts: Number.parseInt(String((tick as any)?.timestamp || Date.now())) || Date.now(),
-        price: Number.parseFloat(String((tick as any)?.price || "0")) || 0,
-        bid: (tick as any)?.bid,
-        ask: (tick as any)?.ask,
-      });
-    });
+      const key=this.tickerKey(row.symbol);
+      const previous=this.tickerCache.get(key);
+      if(!row.symbol||!Number.isFinite(row.price)||row.price<=0||!Number.isFinite(row.timestamp)||
+        row.timestamp<=0||row.timestamp>Date.now()+MAX_EXCHANGE_CLOCK_SKEW_MS||(previous && previous.ts>=row.timestamp))return;
+      this.tickerCache.set(key,{...previous,ts:row.timestamp,price:row.price,bid:row.bid,ask:row.ask,
+        ...tickerChange(row.priceChange24h,row.timestamp)});
+      this.trimTickerCache();
+    };
+    scannerEventBus.on("market:snapshots",rows=>rows.forEach(observe));
+    scannerEventBus.on("market:tick",observe);
   }
+  private tickerReads = new Map<string,{start:number;read:Promise<TickerCacheEntry>}>();
 
   private key(contract: string, timeframe: string, exchangeClient?: object, closedThrough?: number): string {
     const exchange=(process.env.EXCHANGE || "gate").toLowerCase();
@@ -179,10 +171,10 @@ export class SharedMarketDataCache {
     if(!Number.isInteger(limit) || limit < 1) throw new Error("Invalid candle limit");
     const key = this.key(contract, timeframe, exchangeClient, closedThrough);
     const available = this.cachedWindow(key,limit);
-    if(available) { this.candleMetrics.hits++; return available; }
+    if(available) { this.candleMetrics.hits++; recordCost(this.sourceTag(),"candles","hits"); return available; }
     const cached = this.candleCache.get(key);
     if (cached?.inflight) {
-      this.candleMetrics.joined++;
+      this.candleMetrics.joined++; recordCost(this.sourceTag(),"candles","joined");
       if(!cached.fetchStarted) cached.inflightLimit=Math.max(limit,cached.inflightLimit);
       const rows=await cached.inflight;
       if(cached.requestedLimit === limit) return rows;
@@ -194,7 +186,8 @@ export class SharedMarketDataCache {
 
     // Publish the in-flight promise before waiting for concurrency/rate limits.
     // Failed refreshes must not give old candles a new timestamp or TTL.
-    this.candleMetrics.misses++;
+    this.candleMetrics.misses++; recordCost(this.sourceTag(),"candles","misses");
+    const source=this.sourceTag();
     const entry: CandleCacheEntry = cached || { ts: 0, candles: [], expiresAt: 0, requestedLimit:0, inflightLimit:limit, fetchStarted:false, ordered:false };
     entry.inflightLimit=limit; entry.fetchStarted=false;
     const inflight = Promise.resolve().then(async () => {
@@ -207,11 +200,12 @@ export class SharedMarketDataCache {
         if (isExchangeEndpointCoolingDown("candles")) {
           throw new Error("K线接口限流冷却中，拒绝使用过期K线");
         }
+        if(source!==this.sourceTag())throw Error("market_source_changed");
         const client = exchangeClient || this.clientFactory();
         const requestedAt = Date.now();
         const fetchLimit=entry.inflightLimit;
         entry.fetchStarted=true;
-        this.candleMetrics.fetches++;
+        this.candleMetrics.fetches++; recordCost(this.sourceTag(),"candles","fetches");
         const candles = await withTimeout<any[]>(
           Promise.resolve(closedThrough === undefined ? client.getFuturesCandles(contract, timeframe, fetchLimit)
             : client.getFuturesCandles(contract, timeframe, fetchLimit, 1, { endTime: closedThrough - 1 })),
@@ -219,6 +213,7 @@ export class SharedMarketDataCache {
           `K线拉取 ${contract} ${timeframe}`
         );
         const fetchedAt = Date.now();
+        recordCost(source,"candles","latency",fetchedAt-requestedAt);
         const duration = candleDurationMs(timeframe);
         // A response requested before the close cannot certify that candle's final close.
         const safeCandles = duration ? candles.filter(candle => {
@@ -273,7 +268,7 @@ export class SharedMarketDataCache {
   }
 
   private tickerKey(contract: string, exchangeClient?: object): string {
-    const symbol = contract.replace("_USDT", "-USDT").replace("-USDT", "_USDT");
+    const symbol = contract.toUpperCase().replace(/[-_]?USDT$/, "_USDT");
     const source = this.sourceTag();
     if (!exchangeClient) return `${source}|${symbol}`;
     const clientId = this.clientIds.get(exchangeClient) || ++this.nextClientId;
@@ -296,28 +291,45 @@ export class SharedMarketDataCache {
     const now = Date.now();
     const maxAgeMs = Math.min(this.ttlMs, options?.maxAgeMs ?? this.ttlMs);
     if (entry && Number.isFinite(entry.price) && entry.price > 0 && now >= entry.ts && now - entry.ts < maxAgeMs) {
+      recordCost(this.sourceTag(),"ticker","hit");
       return { price: entry.price, bid: entry.bid, ask: entry.ask, ...(options?.includeTimestamp ? {observedAt: entry.ts} : {}) };
     }
+    const source=this.sourceTag();
+    const prior=this.tickerReads.get(cacheKey);
+    const join=prior && now>=prior.start && now-prior.start<maxAgeMs;
+    recordCost(source,"ticker",join?"joined":maxAgeMs<=0?"forced":"miss");
+    const pending=join?prior:{start:now,read:this.fetchTicker(contract,cacheKey,exchangeClient,now)};
+    if(maxAgeMs>0)this.tickerReads.set(cacheKey,pending);
+    try{
+      const row=await pending.read;
+      return {price:row.price,bid:row.bid,ask:row.ask,...(options?.includeTimestamp?{observedAt:row.ts}:{})};
+    }finally{
+      if(this.tickerReads.get(cacheKey)===pending)this.tickerReads.delete(cacheKey);
+      recordCost(source,"ticker","latency",Date.now()-now);
+    }
+  }
+  private async fetchTicker(contract:string,cacheKey:string,exchangeClient:any,now:number):Promise<TickerCacheEntry>{
     const client = exchangeClient || this.clientFactory();
     const ticker = await client.getFuturesTicker(contract);
     const price = Number.parseFloat(String((ticker && (ticker.last || ticker.price || ticker.markPrice)) || "0")) || 0;
     const bid = Number.parseFloat(String((ticker && (ticker.bid || ticker.bestBid)) || "")) || undefined;
     const ask = Number.parseFloat(String((ticker && (ticker.ask || ticker.bestAsk)) || "")) || undefined;
-    if (Number.isFinite(price) && price > 0) {
+    if (Number.isFinite(price) && price > 0 && (this.tickerCache.get(cacheKey)?.ts??0)<=now) {
       this.tickerCache.set(cacheKey, { ...this.tickerCache.get(cacheKey), ts: now, price, bid, ask,
         ...tickerChange(ticker?.priceChange24h ?? ticker?.changePercentage, now) });
       this.trimTickerCache();
     }
     // Preserve cache/request age; a slow read must not refresh the observation clock.
-    return { price, bid, ask, ...(options?.includeTimestamp ? {observedAt: now} : {}) };
+    return {price,bid,ask,ts:now};
   }
 
   /** Seed ticker cache from a lightweight batch 24hr quote without issuing per-symbol requests. */
   seedTicker(contract: string, price: number, priceChange24h?: number, ts: number = Date.now()): void {
     if (!Number.isFinite(price) || price <= 0) return;
     const key = this.tickerKey(contract);
+    if(!Number.isFinite(ts)||ts<=0||ts>Date.now()||(this.tickerCache.get(key)?.ts??0)>ts)return;
     this.tickerCache.set(key, {
-      ...this.tickerCache.get(key),
+      bid:undefined,ask:undefined,
       ts,
       price,
       ...tickerChange(priceChange24h, ts),
@@ -328,8 +340,7 @@ export class SharedMarketDataCache {
   /** Display-only read: never schedules exchange requests for a dashboard. */
   peekTicker(contract: string): { price: number; observedAt: number; priceChange24h?: number } | undefined {
     const key = this.tickerKey(contract);
-    const fallbackSymbol = contract.replace("-USDT", "_USDT");
-    const entry = this.tickerCache.get(key) ?? this.tickerCache.get(fallbackSymbol);
+    const entry = this.tickerCache.get(key);
     const now = Date.now();
     if (!entry || now < entry.ts || now - entry.ts >= this.ttlMs || !Number.isFinite(entry.price) || entry.price <= 0) return undefined;
     const changeFresh = entry.changeObservedAt !== undefined && now >= entry.changeObservedAt && now - entry.changeObservedAt < this.ttlMs;

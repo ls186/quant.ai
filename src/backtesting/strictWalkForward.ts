@@ -67,7 +67,7 @@ export function pastOnlyInput(input: BacktestInput, candles: OhlcvCandle[]): Bac
   }
   return {
     ...input, candles, multiTimeframeCandles: auxiliary, evaluationStartTime: undefined,
-    livePerformance: undefined, forwardCalibration: undefined, signalReflection: undefined,
+    livePerformance: undefined, signalReflection: undefined,
     useLlm: false, generateAiProposals: false, apply: false,
   };
 }

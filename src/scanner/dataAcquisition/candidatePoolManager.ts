@@ -1,3 +1,14 @@
+import {getSymbolTier} from "../utils/symbolTier";
+import {observeWatchlist} from "../../marketDiscovery/watch";
+import {freezeRows} from "../../marketDiscovery/snapshotStore";
+import {randomUUID} from "node:crypto";
+import {captureEnabled,discoveryArchive} from "../../marketDiscovery/archive";
+import {profile,qualityEnabled,issue,fillQuotes,publishQuality,spreadBps} from "../../marketDiscovery/quality";
+import {scannerMarketSource} from "../../services/scannerMarketSource";
+import {cachedDirectory} from "../../system/tradableUniverse";
+import {readPolicy,policyBlock} from "../../system/instrumentPolicy";
+import { beginDiscovery } from "../../marketDiscovery/metrics";
+import { selectPool, type PoolInput } from "../../marketDiscovery/selection";
 /**
  * quant.ai - 候选池管理器
  * 实现分层扫描架构：粗筛层筛选出活跃币种进入候选池，精细扫描层只处理候选池
@@ -11,7 +22,7 @@
 import { createLogger } from "../../utils/loggerUtils";
 import { MarketSnapshot, MarketData } from "../types";
 import { scannerEventBus } from "../utils/eventBus";
-import { getAllowedSymbols, getSymbolFilterMode, getWhitelist } from "../../system/symbolRegistry";
+import { getAllowedSymbols, getSymbolFilterMode, getCoreSymbols } from "../../system/symbolRegistry";
 import { resolveScannerCandidateGate, type ScannerCandidateGate } from "../../config/marketGateProfile";
 import { getCachedListingTimes } from "../../system/tradableUniverse";
 import { selectDiscoveryCandidates, type DiscoverySource } from "./discoveryRanking";
@@ -23,6 +34,7 @@ const logger = createLogger({ name: "candidate-pool-manager", level: "info" });
  * 候选池条目
  */
 export interface CandidateEntry {
+  sourceTime?: number;
   symbol: string;
   discoverySources?: DiscoverySource[];
   score: number;              // 粗筛评分 (0-100)
@@ -76,6 +88,7 @@ export class CandidatePoolManager {
   private candidatePool: Map<string, CandidateEntry> = new Map();
   private coarseScanTimer?: NodeJS.Timeout;
   private lastCoarseScanTime: number = 0;
+  private lifecycle=0;
   private isRunning: boolean = false;
   private coarseScanInFlight?: Promise<CoarseScanResult>;
 
@@ -143,6 +156,9 @@ export class CandidatePoolManager {
   stop(): void {
     if (!this.isRunning) return;
 
+    this.lifecycle++;
+    if(process.env.MARKET_DISCOVERY_MODE==="shared")this.candidatePool.clear();
+    this.published.clear();
     this.isRunning = false;
 
     if (this.coarseScanTimer) {
@@ -165,21 +181,45 @@ export class CandidatePoolManager {
     this.coarseScanInFlight = this.runCoarseScan(snapshots);
     try {
       return await this.coarseScanInFlight;
+    } catch(error){
+      if(process.env.MARKET_DISCOVERY_MODE==="shared"){this.published.clear();this.candidatePool.clear();}
+      throw error;
     } finally {
       this.coarseScanInFlight = undefined;
     }
   }
 
+  private published=new Map<string,MarketSnapshot>();
+  verifiedForBatch(symbol:string,snapshotId?:string){
+    return !!snapshotId && this.published.get(symbol)?.snapshotId===snapshotId;
+  }
+  fineSnapshot(row:MarketSnapshot){
+    const published=this.published.get(row.symbol);
+    return published?.timestamp===row.timestamp?{...published}:row;
+  }
+
   private async runCoarseScan(snapshots: MarketSnapshot[]): Promise<CoarseScanResult> {
+    const lifecycle=this.lifecycle;
     const startTime = Date.now();
     this.lastCoarseScanTime = startTime;
 
     // 0. 获取过滤模式和允许交易的 universe
-    const filterMode = await getSymbolFilterMode();
+    const trace = await beginDiscovery("pool", 0);
+    const observations: PoolInput["rows"][number][] = [];
+    const capture=captureEnabled();
+    const shared=process.env.MARKET_DISCOVERY_MODE==="shared";
+    const policy=await readPolicy("crypto_perp");
+    const filterMode = policy.rangeMode;
+    const strict=qualityEnabled()&&filterMode==="blacklist";
+    const configAtStart=this.config;
+    const snapshotId=randomUUID();
+    const source=scannerMarketSource();
+    const reasons:Record<string,string>={};
+    const baseline:PoolInput["rows"][number][]=[];
     const allowedSymbols = await getAllowedSymbols();
     const allowedSet = new Set(allowedSymbols.map(s => s.toUpperCase()));
     const anchorSet = filterMode === "blacklist"
-      ? new Set((await getWhitelist()).map(s => s.toUpperCase()).filter(s => allowedSet.has(s)))
+      ? new Set((await getCoreSymbols()).map(s => s.toUpperCase()).filter(s => allowedSet.has(s)))
       : new Set<string>();
 
     // 辅助函数：从 symbol 中提取基础币种
@@ -195,23 +235,61 @@ export class CandidatePoolManager {
     // 1. 计算每个币种的粗筛评分
     const scored: Array<{ snapshot: MarketSnapshot; score: number; metrics: CandidateEntry["metrics"] }> = [];
     let skippedByFilter = 0;
+    const directory=cachedDirectory();
+    const original=new Map(filteredSnapshots.map(s=>[s.symbol,s]));
+    const gates=new Map<string,ScannerCandidateGate>();
+    // Config and thresholds depend only on tier within this scan.
+    const tiers=new Map<string,ScannerCandidateGate>();
+    const gateFor=async(symbol:string)=>{
+      const tier=getSymbolTier(symbol);
+      const cached=tiers.get(tier);
+      if(cached)return {...cached,symbol};
+      const gate=await resolveScannerCandidateGate({symbol,fallbackMinVolume24h:configAtStart.minVolume24h,fallbackMaxSpreadPct:configAtStart.maxSpreadPct});
+      tiers.set(tier,gate);
+      return gate;
+    };
+    let budget={skipped:[] as string[],requested:0,filled:0};
+    if(strict){
+      const allowed=new Set(directory.symbols);
+      filteredSnapshots=filteredSnapshots.filter(r=>allowed.has(extractBase(r.symbol))).map(r=>({...r}));
+      const eligible:MarketSnapshot[]=[];
+      for(const row of filteredSnapshots){
+        const symbol=extractBase(row.symbol);
+        const gate=await gateFor(symbol);
+        gates.set(row.symbol,gate);
+        if(row.quoteVolume24h!>=gate.minVolume24h&&(anchorSet.has(symbol)||Math.abs(row.priceChange24h)>=this.config.minAbsPriceChange))eligible.push(row);
+      }
+      const {createScannerMarketClient}=await import("../../services/scannerMarketClient");
+      let client:ReturnType<typeof createScannerMarketClient>|undefined;
+      budget=await fillQuotes(eligible,symbol=>(client??=createScannerMarketClient()).getOrderBook(symbol.replace(/-USDT$/,"_USDT"),5),source);
+      for(const symbol of budget.skipped)reasons[symbol]="quote_budget";
+    }
+    const checkedAt=Date.now();
 
+    let processed=0;
     for (const snapshot of filteredSnapshots) {
-      const metrics = this.calculateMetrics(snapshot);
+      if((trace||shared)&&++processed%180===0)await new Promise<void>(resolve=>setImmediate(resolve));
+      const metrics = this.calculateMetrics(strict?{...snapshot,volume24h:snapshot.quoteVolume24h??0}:snapshot);
       const score = this.calculateCoarseScore(snapshot, metrics);
       const baseSymbol = extractBase(snapshot.symbol);
-      const gate = await resolveScannerCandidateGate({
-        symbol: baseSymbol,
-        fallbackMinVolume24h: this.config.minVolume24h,
-        fallbackMaxSpreadPct: this.config.maxSpreadPct,
-      });
+      const gate = gates.get(snapshot.symbol)??await gateFor(baseSymbol);
 
       // [2025-12-12 修复] 白名单模式下，白名单币种跳过基础过滤，直接进入候选池
+      if(strict){
+        const raw=original.get(snapshot.symbol)!;
+        const old=this.calculateMetrics(raw);
+        baseline.push({snapshot:raw,metrics:old,score:this.calculateCoarseScore(raw,old),gate});
+        const reason=issue(snapshot,checkedAt);
+        if(reason){reasons[snapshot.symbol]??=reason;continue;}
+      }
+      if (trace||capture||shared) observations.push({snapshot:{...snapshot},score,metrics,gate});
       const isWhitelisted = filterMode === "whitelist" && allowedSet.has(baseSymbol);
       // 黑名单模式下，未被拉黑的核心白名单锚点币免受最小涨跌幅(0.5%)在横盘日误杀，仍需通过价格/成交量/价差硬门槛
       const isCoreAnchor = filterMode === "blacklist" && anchorSet.has(baseSymbol);
 
       if (!isWhitelisted && !this.passesBasicFilter(snapshot, metrics, gate, isCoreAnchor)) {
+        reasons[snapshot.symbol]=metrics.volume24h<gate.minVolume24h?"insufficient_turnover":
+          metrics.spreadPct>gate.maxSpreadPct?"spread_exceeded":"basic_gate";
         skippedByFilter++;
         continue;
       }
@@ -232,60 +310,128 @@ export class CandidatePoolManager {
     }
 
     // 2. 按评分排序
-    scored.sort((a, b) => b.score - a.score);
-
-    // 3. 动态确定池大小
-    const poolSize = this.determinePoolSize(scored);
-
-    // 4. 选取候选（黑名单模式传入当前在池币种作 5% 边缘防抖，防止排名边界频繁增删导致 WS 限流）
-    const stickySymbols = filterMode === "blacklist"
-      ? new Set(Array.from(this.candidatePool.keys()).map(s => extractBase(s)))
-      : undefined;
-    const selectedCandidates: Array<(typeof scored)[number] & { discoverySources?: DiscoverySource[] }> = filterMode === "blacklist"
-      ? selectDiscoveryCandidates(scored, getCachedListingTimes(), {
-        limit: poolSize,
-        topN: 20,
-        volumeTopN: this.config.discoveryVolumeTopN,
-        gainersTopN: this.config.discoveryGainersTopN,
-        losersTopN: this.config.discoveryLosersTopN,
-        newTopN: this.config.discoveryNewTopN,
-        newDays: this.config.discoveryNewDays,
-        now: Date.now(),
-        stickySymbols,
-      })
-      : this.selectCandidatesWithExploration(scored, poolSize);
-
-    // 5. 更新候选池
-    const now = Date.now();
-    const newCandidateSymbols = new Set<string>();
-
-    for (const item of selectedCandidates) {
-      const entry: CandidateEntry = {
-        symbol: item.snapshot.symbol,
-        score: item.score,
-        addedAt: this.candidatePool.get(item.snapshot.symbol)?.addedAt || now,
-        lastUpdatedAt: now,
-        metrics: item.metrics,
-        discoverySources: item.discoverySources,
-      };
-      this.candidatePool.set(item.snapshot.symbol, entry);
-      newCandidateSymbols.add(item.snapshot.symbol);
+    if(lifecycle!==this.lifecycle) return {timestamp:startTime,totalScanned:snapshots.length,candidatesSelected:0,candidates:[]};
+    if(strict){
+      const current=cachedDirectory();
+      const latest=await readPolicy("crypto_perp");
+      if(this.config!==configAtStart||current.status!=="available"||directory.identity!==current.identity||directory.verifiedAt!==current.verifiedAt||
+          JSON.stringify(policy)!==JSON.stringify(latest)||source!==scannerMarketSource()){
+        for(const row of scored)reasons[row.snapshot.symbol]="eligibility_changed";
+        scored.length=0;observations.length=0;
+      }
+      for(let i=scored.length-1;i>=0;i--){
+        const reason=issue(scored[i].snapshot,Date.now());
+        if(reason){
+          const symbol=scored[i].snapshot.symbol;
+          reasons[symbol]=reason;
+          scored.splice(i,1);
+          const index=observations.findIndex(r=>r.snapshot.symbol===symbol);
+          if(index>=0)observations.splice(index,1);
+        }
+      }
+      if(lifecycle!==this.lifecycle)return {timestamp:startTime,totalScanned:snapshots.length,candidatesSelected:0,candidates:[]};
     }
-
-    // 6. 清理过期候选
-    this.cleanupExpiredCandidates(now, newCandidateSymbols);
-    // Blacklist mode is a bounded discovery set. Old entries must not bypass a
-    // newly added exclusion, failed eligibility gate, or the configured capacity.
-    if (filterMode === "blacklist") {
-      for (const symbol of this.candidatePool.keys()) {
-        if (!newCandidateSymbols.has(symbol)) this.candidatePool.delete(symbol);
+    if(shared && !strict){
+      const latest=await readPolicy("crypto_perp");
+      if(this.config!==configAtStart||lifecycle!==this.lifecycle||JSON.stringify(latest)!==JSON.stringify(policy)||source!==scannerMarketSource()){
+        this.candidatePool.clear();
+        this.published.clear();
+        trace?.error();
+        return {timestamp:startTime,totalScanned:snapshots.length,candidatesSelected:0,candidates:[]};
       }
     }
+    const rankingTime = Date.now();
+    const listing = filterMode === "blacklist" ? getCachedListingTimes() : new Map<string,number>();
+    const previous = trace||capture||shared ? [...this.candidatePool.values()] : [];
+    let now=rankingTime;
+    const input:PoolInput={rows:observations,previous,mode:filterMode,allowed:allowedSet,anchors:anchorSet,
+      listing,config:this.config,slots:parseInt(process.env.SCANNER_EXPLORATION_SLOTS||"5")||0,nowMs:rankingTime,updatedAt:now};
+    let selectedSnapshots:MarketSnapshot[];
+    if(shared){
+      const entries=freezeRows(selectPool(input));
+      this.candidatePool=new Map(entries.map(p=>[p.symbol,p]));
+      selectedSnapshots=observations.filter(r=>this.candidatePool.has(r.snapshot.symbol)&&this.candidatePool.get(r.snapshot.symbol)?.lastUpdatedAt===now).map(r=>r.snapshot);
+    }else{
+      scored.sort((a, b) => b.score - a.score);
 
+      // 3. 动态确定池大小
+      const poolSize = this.determinePoolSize(scored);
+
+      // 4. 选取候选（黑名单模式传入当前在池币种作 5% 边缘防抖，防止排名边界频繁增删导致 WS 限流）
+      const stickySymbols = filterMode === "blacklist"
+        ? new Set(Array.from(this.candidatePool.keys()).map(s => extractBase(s)))
+        : undefined;
+      const selectedCandidates: Array<(typeof scored)[number] & { discoverySources?: DiscoverySource[] }> = filterMode === "blacklist"
+        ? selectDiscoveryCandidates(scored, listing, {
+          limit: poolSize,
+          topN: 20,
+          volumeTopN: this.config.discoveryVolumeTopN,
+          gainersTopN: this.config.discoveryGainersTopN,
+          losersTopN: this.config.discoveryLosersTopN,
+          newTopN: this.config.discoveryNewTopN,
+          newDays: this.config.discoveryNewDays,
+          now: rankingTime,
+          stickySymbols,
+        })
+        : this.selectCandidatesWithExploration(scored, poolSize);
+
+      // 5. 更新候选池
+      now = Date.now();
+      const newCandidateSymbols = new Set<string>();
+
+      for (const item of selectedCandidates) {
+        const entry: CandidateEntry = {
+          symbol: item.snapshot.symbol,
+          sourceTime: item.snapshot.timestamp,
+          score: item.score,
+          addedAt: this.candidatePool.get(item.snapshot.symbol)?.addedAt || now,
+          lastUpdatedAt: now,
+          metrics: item.metrics,
+          discoverySources: item.discoverySources,
+        };
+        this.candidatePool.set(item.snapshot.symbol, entry);
+        newCandidateSymbols.add(item.snapshot.symbol);
+      }
+
+      // 6. 清理过期候选
+      this.cleanupExpiredCandidates(now, newCandidateSymbols);
+      // Blacklist mode is a bounded discovery set. Old entries must not bypass a
+      // newly added exclusion, failed eligibility gate, or the configured capacity.
+      if (filterMode === "blacklist") {
+        for (const symbol of this.candidatePool.keys()) {
+          if (!newCandidateSymbols.has(symbol)) this.candidatePool.delete(symbol);
+        }
+      }
+
+      selectedSnapshots=selectedCandidates.map(item=>item.snapshot);
+      input.updatedAt=now;
+    }
+    observeWatchlist(policy,snapshots,snapshotId);
     // 7. 更新统计
+    this.published.clear();
+    for(const snapshot of selectedSnapshots)this.published.set(snapshot.symbol,Object.freeze({...snapshot,snapshotId,spreadBps:spreadBps(snapshot.bid,snapshot.ask)}));
+    if(trace||capture||shared){
+      const selected=[...this.candidatePool.values()];
+      for(const {symbol} of snapshots)if(!this.candidatePool.has(symbol))
+        reasons[symbol]??=policyBlock(policy,extractBase(symbol))??(directory.status!=="available"?"catalog_"+directory.status:
+          !allowedSet.has(extractBase(symbol))?"outside_scope":"ranking");
+      const project=(p:CandidateEntry)=>({symbol:p.symbol,timestamp:p.sourceTime,sources:p.discoverySources});
+      trace?.compare(selected.map(project),()=>selectPool(input).map(project),reasons,snapshots, snapshotId);
+      if(strict){
+        const compat=selectPool({...input,rows:baseline}).map(i=>i.symbol);
+        const actual=selected.map(i=>i.symbol);
+        const corrected=observations.filter(({snapshot})=>original.get(snapshot.symbol)?.volume24h!==snapshot.quoteVolume24h).map(r=>r.snapshot.symbol);
+        const supplemented=observations.filter(({snapshot})=>snapshot.quoteReceivedAt!==undefined).map(r=>r.snapshot.symbol);
+        publishQuality({profile:profile(),source,snapshotId,at:now,directory:directory.status,budget,corrected,supplemented,
+          observed:snapshots.length,eligible:scored.length,compat,actual,reasons,
+          removed:compat.filter(s=>!actual.includes(s)),added:actual.filter(s=>!compat.includes(s))},policy,source);
+      }
+      if(capture)discoveryArchive.enqueue({snapshotId,source,profile:profile(),publishedAt:now,
+        revision:policy!.scope+"|"+policy!.revision,directory,raw:snapshots,input,selected,excluded:reasons});
+    }
     const duration = Date.now() - startTime;
     this.stats.totalCoarseScans++;
-    this.stats.totalCandidatesProcessed += selectedCandidates.length;
+    this.stats.totalCandidatesProcessed += selectedSnapshots.length;
     this.stats.avgPoolSize = (this.stats.avgPoolSize * (this.stats.totalCoarseScans - 1) + this.candidatePool.size) / this.stats.totalCoarseScans;
     this.stats.lastScanDuration = duration;
 
@@ -556,7 +702,11 @@ export class CandidatePoolManager {
    * 更新配置
    */
   updateConfig(newConfig: Partial<CandidatePoolConfig>): void {
-    Object.assign(this.config, newConfig);
+    const next={...this.config,...newConfig};
+    if(JSON.stringify(next)!==JSON.stringify(this.config)){
+      this.config=next;
+      if(qualityEnabled())this.published.clear();
+    }
     this.config.minPoolSize = Math.min(
       this.config.minPoolSize,
       this.config.maxPoolSize,

@@ -786,6 +786,7 @@ export function runMidTerm4hSimulation(
   windowEndMs: number,
   meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
   fundingBySymbol: Map<string, FundingRatePoint[]> = new Map(),
+  entryUniverse?: (barClose:number)=>ReadonlySet<string>,
 ): QuantLabBacktestResult {
   const isDual = config.strategy === "midterm_4h_dual_trend";
   const applyFunding = Boolean(config.applyRealFunding);
@@ -1095,7 +1096,9 @@ export function runMidTerm4hSimulation(
       interface Cand { score: number; exec: () => void; }
       const cands: Cand[] = [];
 
+      const eligible = entryUniverse?.(t);
       for (const sym of config.symbols) {
+        if (eligible && !eligible.has(sym)) continue;
         if (openPositions.has(sym) || pendingOrders.has(sym)) continue;
         if (!isDual && openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
 

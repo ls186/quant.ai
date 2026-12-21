@@ -8,7 +8,16 @@ import type { ForwardPriceSource } from '../utils/forwardOutcomeProtocol';
 /**
  * 市场数据快照
  */
-export interface MarketData {
+interface DiscoveryTiming {
+  receivedAt?: number;
+  assembledAt?: number;
+  timeBasis?: "receipt"|"exchange";
+  quoteAt?: number;
+  quoteReceivedAt?: number;
+  spreadBps?: number|null;
+  snapshotId?: string;
+}
+export interface MarketData extends DiscoveryTiming {
   /** Closed-bar contract in shadow only; never implicitly substitutes legacy admission inputs. */
   indicatorShadow?: import("../utils/indicatorContract").IndicatorSnapshot;
   /** Optional past-only research normalization; absent means fixed thresholds. */
@@ -197,7 +206,7 @@ export interface FilterStats {
 /**
  * Tick数据（WebSocket实时数据）
  */
-export interface TickData {
+export interface TickData extends DiscoveryTiming {
   quoteVolume24h?: number;
   quoteVolume24hSource?: string;
   quoteVolume24hAt?: number;
@@ -213,7 +222,7 @@ export interface TickData {
 /**
  * 市场快照（REST API数据）
  */
-export interface MarketSnapshot {
+export interface MarketSnapshot extends DiscoveryTiming {
   priceSource?: ForwardPriceSource;
   symbol: string;
   price: number;

@@ -1,3 +1,4 @@
+import {isPolicyKey} from "../system/policyKeys";
 /**
  * quant.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 sixi
@@ -75,6 +76,7 @@ export async function ensureSystemDefaultConfig(client: Pick<Client, "batch">): 
   const nowIso = new Date().toISOString();
   const statements: InStatement[] = [];
   for (const [key, fallback] of SYSTEM_DEFAULT_RUNTIME_CONFIG) {
+    if(isPolicyKey(key)) continue;
     statements.push({
       sql: "INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)",
       args: [`runtime:${key}`, resolveRuntimeDefaultSeedValue(key, fallback), nowIso],

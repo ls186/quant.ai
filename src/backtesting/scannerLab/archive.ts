@@ -115,3 +115,6 @@ export async function loadFrames(id: string, from: number, end: number, symbols:
 	}
 	return { frames: frames.reverse(), skipped };
 }
+
+// Independent of signal frames: legacy final candidates cannot reconstruct discovery.
+export {readDiscoveryArchive,replayDiscovery} from "../../marketDiscovery/archive";

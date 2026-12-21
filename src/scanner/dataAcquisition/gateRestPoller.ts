@@ -1,9 +1,11 @@
+import { marketBatch, invalidateMarketBatch } from "../../marketDiscovery/marketBatch";
+import { timing,qualityEnabled } from "../../marketDiscovery/quality";
 import { createLogger } from "../../utils/loggerUtils";
 import { incMetric } from "../../utils/metrics";
 import { scannerEventBus } from "../utils/eventBus";
 import type { MarketSnapshot } from "../types";
 import { getTradableBaseSymbols, shouldIncludeInScannerUniverse } from "../../system/tradableUniverse";
-import { scheduleExchangeRequest, noteExchangeRateLimit } from "../../services/exchangeRateLimiter";
+import { scheduleExchangeRequest, noteExchangeRateLimit,isExchangeEndpointCoolingDown } from "../../services/exchangeRateLimiter";
 import { publicPriceSource } from "../../services/marketPriceSource";
 import { gatePublicRestBaseUrl } from "../../services/gateEndpointConfig";
 
@@ -28,6 +30,9 @@ export class GateRestPoller {
   private layeredEnabled: boolean;
   private coarseIntervalMs: number;
   private fineIntervalMs: number;
+  private pollGeneration=0;
+  private pendingGeneration?:number;
+  private lastCoarseScanTime=0;
   private isRunning = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private coarseTimer: NodeJS.Timeout | null = null;
@@ -63,6 +68,9 @@ export class GateRestPoller {
   }
 
   stop(): void {
+    invalidateMarketBatch(this.batchKey());
+    this.pollGeneration++;
+    this.cachedFullSnapshot=[];
     this.isRunning = false;
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
     if (this.coarseTimer) { clearInterval(this.coarseTimer); this.coarseTimer = null; }
@@ -83,17 +91,29 @@ export class GateRestPoller {
 
   private async pollCoarse(): Promise<void> {
     if (!this.isRunning) return;
+    const generation=this.pollGeneration;
+    if(this.pendingGeneration===generation)return;
+    this.pendingGeneration=generation;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
+      this.lastCoarseScanTime=Date.now();
       this.cachedFullSnapshot = snapshots;
       scannerEventBus.emit("market:coarse_snapshots", snapshots);
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
+      this.cachedFullSnapshot=[];
       logger.error("Gate 粗筛轮询失败:", error);
+    } finally {
+      if(this.pendingGeneration===generation)this.pendingGeneration=undefined;
     }
   }
 
   private async pollFine(): Promise<void> {
     if (!this.isRunning) return;
+    // During a limiter wait the next poll can outlive its scheduled interval.
+    const age=Date.now()-this.lastCoarseScanTime;
+    if(age<0||age>this.coarseIntervalMs+12000)this.cachedFullSnapshot=[];
     if (this.cachedFullSnapshot.length > 0) {
       scannerEventBus.emit("market:fine_snapshots", this.cachedFullSnapshot);
     }
@@ -101,46 +121,77 @@ export class GateRestPoller {
 
   private async pollLegacy(): Promise<void> {
     if (!this.isRunning) return;
+    const generation=this.pollGeneration;
+    if(this.pendingGeneration===generation)return;
+    this.pendingGeneration=generation;
     try {
       const snapshots = await this.fetchMarketSnapshots();
+      if (generation!==this.pollGeneration) return;
       scannerEventBus.emit("market:snapshots", snapshots);
     } catch (error) {
+      if(generation!==this.pollGeneration)return;
       logger.error("Gate 市场轮询失败:", error);
+    } finally {
+      if(this.pendingGeneration===generation)this.pendingGeneration=undefined;
     }
   }
 
-  private async fetchMarketSnapshots(): Promise<MarketSnapshot[]> {
+  private batchKey() { return JSON.stringify(["gate", this.baseUrl, qualityEnabled()]); }
+
+  public async sharedBatch(ttl = 30000) {
+    const key = this.batchKey();
+    return marketBatch(key, () => this.readPublicTickers(), ttl);
+  }
+
+  private async fetchMarketSnapshots() {
+    if (!this.isRunning) return this.readPublicTickers();
+    const batch = await this.sharedBatch(1500);
+    return batch.rows.map(row=>({...row}));
+  }
+
+  private async readPublicTickers(): Promise<MarketSnapshot[]> {
     const url = `${this.baseUrl}/api/v4/futures/usdt/tickers`;
     const priceSource = publicPriceSource(url);
     try {
-      const response = await scheduleExchangeRequest(
-        "ticker",
-        () => fetch(url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(12_000) }),
-        "gate",
-      );
+      const generation=this.pollGeneration;
+      const deadline=AbortSignal.timeout(12_000);
+      const request=()=>scheduleExchangeRequest("ticker",()=>{
+        if(generation!==this.pollGeneration||deadline.aborted)throw Error("expired_gate_poll");
+        return fetch(url, {method:"GET",redirect:"error",signal:deadline});
+      },"gate");
+      const response=await request().catch(async(error:unknown)=>{
+        const cause=(error as {cause?:{code?:string;message?:string}})?.cause;
+        // Only retry a known pre-handshake disconnect. Never replay HTTP errors.
+        if(cause?.code!=="ECONNRESET"||!cause.message?.includes("before secure TLS connection was established")||
+          generation!==this.pollGeneration||deadline.aborted||isExchangeEndpointCoolingDown("ticker","gate"))throw error;
+        await new Promise<void>(resolve=>setTimeout(resolve,350));
+        if(generation!==this.pollGeneration||deadline.aborted||isExchangeEndpointCoolingDown("ticker","gate"))throw error;
+        incMetric("rest_poller:gate:tls_retry");
+        return request();
+      });
       if (!response.ok) {
-        if (response.status === 429) noteExchangeRateLimit("ticker", new Error(`HTTP ${response.status}`), "gate");
+        if (response.status === 429) noteExchangeRateLimit("ticker", new Error(`HTTP ${response.status}`), "gate",response.headers);
         throw new Error(`Gate HTTP ${response.status}: ${response.statusText}`);
       }
       const rows = (await response.json()) as any[];
       if (!Array.isArray(rows)) throw new Error("Gate tickers 响应不是数组");
       incMetric("rest_poller:gate:fetch_ok");
 
+      const receivedAt = Date.now();
       const tradable = await getTradableBaseSymbols().catch(() => []);
       const tradableSet = new Set(tradable);
-      const now = Date.now();
 
       return rows
         .filter((item) => {
           const contract = String(item?.contract || "").toUpperCase();
           if (!contract.endsWith("_USDT")) return false;
           const base = contract.replace(/_USDT$/i, "");
-          return (tradableSet.size === 0 || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);
+          return ((!qualityEnabled()&&tradableSet.size === 0) || tradableSet.has(base)) && shouldIncludeInScannerUniverse(base);
         })
         .map((item) => {
           const symbol = String(item.contract).toUpperCase();
           const last = parseFloat(item.last);
-          const quoteVol = parseFloat(item.volume_24h_quote || "0");
+          const quoteVol = parseFloat(item.volume_24h_quote);
           const high24h = parseFloat(item.high_24h || "0");
           const low24h = parseFloat(item.low_24h || "0");
           const changePct = parseFloat(item.change_percentage || "0");
@@ -150,12 +201,12 @@ export class GateRestPoller {
             priceSource,
             volume24h: Number.isFinite(quoteVol) ? quoteVol : 0,
             quoteVolume24h: Number.isFinite(quoteVol) ? quoteVol : undefined,
-            quoteVolume24hAt: now,
+            ...timing(undefined,receivedAt),
             quoteVolume24hSource: "gate:volume_24h_quote",
             priceChange24h: Number.isFinite(changePct) ? changePct : 0,
             high24h: Number.isFinite(high24h) ? high24h : 0,
             low24h: Number.isFinite(low24h) ? low24h : 0,
-            timestamp: now,
+
             bid: parseFloat(item.highest_bid) || undefined,
             ask: parseFloat(item.lowest_ask) || undefined,
           };

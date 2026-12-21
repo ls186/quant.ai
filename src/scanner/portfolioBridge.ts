@@ -24,7 +24,7 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
         active.stop();
         active = undefined;
         if (getScannerSignalBridgeStatus().portfolio) uninstallScannerSignalBridge();
-        scanner.stop();
+        scanner.releasePortfolioSource();
     }
     async function sync() {
         const {policy,epoch} = await configuration(db);
@@ -37,7 +37,7 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
         if (active?.epoch === epoch && active.environment === environment && scanner.getStats().portfolioSource &&
             getScannerSignalBridgeStatus().portfolio) return;
         stop();
-        if (scanner.ownsQuantScan()) return;
+        if (scanner.isPrimaryScanner()) return;
         const valid = () => current() && active === owner;
         const batcher = createPortfolioBatcher(async batch => {
             const cfg = await loadDispatchConfig(db);
@@ -56,7 +56,7 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
             await installScannerSignalBridge(valid, Object.assign(batcher.submit, {controlledA: policy.controlledA === true}));
             if (!valid()) return;
             if (!getScannerSignalBridgeStatus().portfolio) throw Error("portfolio_bridge_conflict");
-            await scanner.start(true, policy.controlledA === true);
+            await scanner.start(true, policy.controlledA === true,valid);
         } catch (error) {
             if (valid()) stop();
             throw error;

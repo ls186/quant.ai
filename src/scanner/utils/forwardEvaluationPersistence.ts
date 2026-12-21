@@ -7,9 +7,10 @@ import { ensureStrategySpecAttribution } from "../../utils/strategySpecAttributi
 import type { ForwardEvaluation } from "../signals/forwardEvaluator";
 import type { SignalCandidate } from "../types";
 import { buildForwardOutcomeReportAsync, type ForwardReportRow } from './forwardOutcomeReport';
-import { ensureForwardCaptureLedger, readForwardCaptureCoverage, forwardCaptureScope } from './forwardCaptureLedger';
+import { FORWARD_CAPTURE_PATTERN, FORWARD_CAPTURE_VERSION, ensureForwardCaptureLedger, readForwardCaptureCoverage, forwardCaptureScope } from './forwardCaptureLedger';
 import { captureForwardCostModel, forwardCostIdentity } from './forwardCostModel';
 import { scheduleForwardBookCapture } from './forwardBookCapture';
+import { readForwardResearch } from "./forwardResearch";
 
 /**
  * 前瞻评估持久化
@@ -87,54 +88,6 @@ export interface ForwardEvaluationOutcome {
 	checkedAt?: number;
 }
 
-export interface ForwardCalibrationBucket {
-	key: string;
-	total: number;
-	success: number;
-	coverage: {success:number;returnPct:number;mfePct:number;maePct:number;predictedWinProbability:number};
-	successRate: number | null;
-	avgReturnPct: number | null;
-	avgMfePct: number | null;
-	avgMaePct: number | null;
-	avgPredictedWinProbability: number | null;
-}
-
-export interface ForwardCalibrationSummary {
-	protocolScope: 'legacy_unverified';
-	total: number;
-	success: number;
-	coverage: {success:number;returnPct:number;mfePct:number;maePct:number;predictedWinProbability:number};
-	successRate: number | null;
-	avgReturnPct: number | null;
-	avgMfePct: number | null;
-	avgMaePct: number | null;
-	byDecision: ForwardCalibrationBucket[];
-	byRegime: ForwardCalibrationBucket[];
-	recommendation: ForwardCalibrationRecommendation;
-}
-
-export interface ForwardSymbolRegimeBucket extends ForwardCalibrationBucket {
-	symbol: string;
-	regime: string;
-	confidence: "low" | "medium" | "high";
-	recommendation: ForwardCalibrationRecommendation;
-}
-
-export interface ForwardSymbolRegimeValidation {
-	protocolScope: 'legacy_unverified';
-	total: number;
-	buckets: ForwardSymbolRegimeBucket[];
-}
-
-export interface ForwardCalibrationRecommendation {
-	sampleSize: number;
-	confidence: "low" | "medium" | "high";
-	suggestedMinWinProbability?: number;
-	suggestedMinRiskReward?: number;
-	suggestedMaxUncertainty?: number;
-	notes: string[];
-}
-
 export interface ResolveForwardOutcomesResult {
 	checked: number;
 	resolved: number;
@@ -193,34 +146,6 @@ function outcomeFromRow(
 	};
 }
 
-async function addColumnIfMissing(
-	existing: Set<string>,
-	name: string,
-	definition: string,
-): Promise<void> {
-	const expectedType = definition.split(' ')[0];
-	const expectedDefault = definition.includes(' DEFAULT ') ? definition.split(' DEFAULT ')[1] : null;
-	const definitionMatches = async () => {
-		const refreshed = await dbClient.execute('PRAGMA table_info(scanner_forward_evaluations)');
-		const column = refreshed.rows.find(row => row.name === name);
-		return column && column.type === expectedType && column.dflt_value === expectedDefault && Number(column.notnull) === 0 && Number(column.pk) === 0;
-	};
-	if (existing.has(name)) {
-		// The new evidence contract must also survive process restart. Legacy outcome columns retain their old defaults.
-		if ((name === 'forward_protocol' || name === 'outcome_evidence') && !await definitionMatches())
-			throw new Error(`forward_schema_incompatible:${name}`);
-		return;
-	}
-	try {
-		await dbClient.execute(`ALTER TABLE scanner_forward_evaluations ADD COLUMN ${name} ${definition}`);
-	} catch (error) {
-		// Another process may have migrated after our table_info snapshot. Do not hide unrelated failures.
-		if (!String((error as Error)?.message || error).toLowerCase().includes(`duplicate column name: ${name}`)) throw error;
-		if (!await definitionMatches()) throw error;
-	}
-	existing.add(name);
-}
-
 async function ensureTable(): Promise<void> {
 	if (ensured) return;
 	if (ensureTablePromise) return ensureTablePromise;
@@ -247,29 +172,21 @@ async function ensureTable(): Promise<void> {
       outcome_mae_pct REAL,
       outcome_success INTEGER,
       outcome_checked_at INTEGER,
-      forward_dedupe_key TEXT
+      forward_dedupe_key TEXT,
+      forward_protocol TEXT,
+      outcome_evidence TEXT
     )
-  `);
-		const columns = await dbClient.execute(
-			"PRAGMA table_info(scanner_forward_evaluations)",
-		);
-		const existing = new Set(
-			columns.rows.map((row) => String((row as { name?: unknown }).name)),
-		);
-		await addColumnIfMissing(
-			existing,
-			"outcome_status",
-			"TEXT DEFAULT 'pending'",
-		);
-		await addColumnIfMissing(existing, "outcome_price", "REAL");
-		await addColumnIfMissing(existing, "outcome_return_pct", "REAL");
-		await addColumnIfMissing(existing, "outcome_mfe_pct", "REAL");
-		await addColumnIfMissing(existing, "outcome_mae_pct", "REAL");
-		await addColumnIfMissing(existing, "outcome_success", "INTEGER");
-		await addColumnIfMissing(existing, "outcome_checked_at", "INTEGER");
-		await addColumnIfMissing(existing, "forward_dedupe_key", "TEXT");
-		await addColumnIfMissing(existing, "forward_protocol", "TEXT");
-		await addColumnIfMissing(existing, "outcome_evidence", "TEXT");
+`);
+		let columns = (await dbClient.execute("PRAGMA table_info(scanner_forward_evaluations)")).rows;
+		for (const name of ["forward_protocol","outcome_evidence","forward_dedupe_key"]) {
+			if (!columns.some(row => row.name === name)) {
+				await dbClient.execute(`ALTER TABLE scanner_forward_evaluations ADD COLUMN ${name} TEXT`);
+				columns = (await dbClient.execute("PRAGMA table_info(scanner_forward_evaluations)")).rows;
+			}
+			const column = columns.find(row => row.name === name);
+			if (!column || column.type !== "TEXT" || column.dflt_value !== null || Number(column.notnull) || Number(column.pk))
+				throw new Error(`forward_schema_incompatible:${name}`);
+		}
 		await ensureStrategySpecAttribution(dbClient, [
 			"scanner_forward_evaluations",
 		]);
@@ -290,9 +207,6 @@ async function ensureTable(): Promise<void> {
 		);
 		await dbClient.execute(
 			"CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_checked ON scanner_forward_evaluations(outcome_status, outcome_checked_at DESC)",
-		);
-		await dbClient.execute(
-			"CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_legacy_summary ON scanner_forward_evaluations(outcome_status, forward_protocol, outcome_checked_at DESC, symbol, decision, regime, win_probability, outcome_success, outcome_return_pct, outcome_mfe_pct, outcome_mae_pct)",
 		);
 		await dbClient.execute(
 			"CREATE INDEX IF NOT EXISTS idx_scanner_forward_eval_dedupe ON scanner_forward_evaluations(forward_dedupe_key, timestamp DESC)",
@@ -324,7 +238,7 @@ function buildForwardDedupeKey(event: {
 		Number(event.candidate.timestamp || Date.now()) / 60_000,
 	);
 	return [
-		"capture5",
+		FORWARD_CAPTURE_VERSION,
 		String(event.candidate.symbol || "unknown").toUpperCase(),
 		direction,
 		filters.replace(/[^a-z0-9_+.-]/gi, "_"),
@@ -416,8 +330,8 @@ export async function getRecentForwardEvaluations(
 	await ensureTable();
 	const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
 	const result = await dbClient.execute({
-		sql: "SELECT * FROM scanner_forward_evaluations ORDER BY timestamp DESC LIMIT ?",
-		args: [safeLimit],
+		sql: "SELECT * FROM scanner_forward_evaluations WHERE forward_dedupe_key GLOB ? ORDER BY timestamp DESC LIMIT ?",
+		args: [FORWARD_CAPTURE_PATTERN, safeLimit],
 	});
 	return result.rows.map((rawRow) => {
 		const row = rawRow as ForwardEvaluationRow;
@@ -429,12 +343,6 @@ export async function getRecentForwardEvaluations(
 		const evaluation = parseRecordJson(
 			row.evaluation,
 		) as unknown as ForwardEvaluation;
-		// Legacy JSON can be incomplete; recover only values explicitly stored in the row.
-		for (const [key, value] of Object.entries({decision: row.decision, regime: row.regime,
-			winProbability: row.win_probability, riskReward: row.risk_reward, uncertainty: row.uncertainty})) {
-			const fields = evaluation as unknown as Record<string, unknown>;
-			if (fields[key] == null && value != null) fields[key] = value;
-		}
 		const score = asNumber(row.score);
 		const grade = String(row.grade || "C");
 		const outcome = outcomeFromRow(row);
@@ -475,42 +383,37 @@ export async function resolveForwardEvaluationOutcomes(
   const now = Date.now();
   const result = await dbClient.execute({
     sql: `SELECT * FROM scanner_forward_evaluations
-      WHERE (outcome_status IS NULL OR outcome_status = 'pending')
+      WHERE forward_dedupe_key GLOB ? AND outcome_status = 'pending' AND forward_protocol IS NOT NULL
         AND (outcome_checked_at IS NULL OR outcome_checked_at <= ?)
       ORDER BY COALESCE(outcome_checked_at, 0), timestamp ASC LIMIT 1000`,
-    args: [now - 60_000],
+    args: [FORWARD_CAPTURE_PATTERN, now - 60_000],
   });
   const stats: ResolveForwardOutcomesResult = { checked: 0, resolved: 0, skipped: 0, errors: 0 };
   for (const rawRow of result.rows) {
     if (stats.checked >= safeLimit) break;
     const row = rawRow as ForwardEvaluationRow;
-    const protocol = row.forward_protocol ? parseRecordJson(row.forward_protocol) as unknown as ForwardOutcomeProtocol : undefined;
-    const preflight = protocol ? settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles: [], now }) : undefined;
-    if (preflight?.status === 'pending' && (
+    const protocol = parseRecordJson(row.forward_protocol) as unknown as ForwardOutcomeProtocol;
+    const preflight = settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles: [], now });
+    if (preflight.status === 'pending' && (
       preflight.reason === 'not_due' ||
-      (protocol?.source.exchange === 'binance' && now - protocol.targetAt < BINANCE_FORWARD_CLOSE_GRACE_MS)
+      (protocol.source.exchange === 'binance' && now - protocol.targetAt < BINANCE_FORWARD_CLOSE_GRACE_MS)
     )) continue;
     stats.checked++;
     let evidence: Record<string, unknown>;
     let status = 'pending';
     let price: number | null = null, ret: number | null = null, mfe: number | null = null, mae: number | null = null, success: number | null = null;
     try {
-      if (!protocol) {
-        status = 'unverified';
-        evidence = { status, reason: 'legacy_protocol_unverified' };
+      // Validate the frozen envelope before issuing any network request.
+      if (preflight.status === 'invalid') {
+        status = 'invalid'; evidence = { ...preflight };
       } else {
-        // Validate the frozen envelope before issuing any network request.
-        if (preflight?.status === 'invalid') {
-          status = 'invalid'; evidence = { ...preflight };
-        } else {
-          const candles = await loadForwardOutcomeHistory(protocol);
-          const outcome = settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles, now: Date.now() });
-          evidence = { protocolVersion: 1, ...outcome, source: protocol.source, symbol: protocol.symbol, candles };
-          status = outcome.status;
-          if (outcome.status === 'resolved') {
-            price = outcome.outcomePrice; ret = outcome.directionReturnPct;
-            mfe = outcome.mfePct; mae = outcome.maePct; success = ret > 0 ? 1 : 0;
-          }
+        const candles = await loadForwardOutcomeHistory(protocol);
+        const outcome = settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles, now: Date.now() });
+        evidence = { protocolVersion: 1, ...outcome, source: protocol.source, symbol: protocol.symbol, candles };
+        status = outcome.status;
+        if (outcome.status === 'resolved') {
+          price = outcome.outcomePrice; ret = outcome.directionReturnPct;
+          mfe = outcome.mfePct; mae = outcome.maePct; success = ret > 0 ? 1 : 0;
         }
       }
     } catch (error) {
@@ -521,7 +424,7 @@ export async function resolveForwardEvaluationOutcomes(
     const updated = await dbClient.execute({
       sql: `UPDATE scanner_forward_evaluations SET outcome_status=?, outcome_price=?, outcome_return_pct=?,
         outcome_mfe_pct=?, outcome_mae_pct=?, outcome_success=?, outcome_checked_at=?, outcome_evidence=?
-        WHERE id=? AND (outcome_status IS NULL OR outcome_status='pending')
+        WHERE id=? AND outcome_status='pending'
         AND outcome_checked_at IS ?`,
       args: [status, price, ret, mfe, mae, success, now, JSON.stringify(evidence), String(row.id || ''),
         row.outcome_checked_at === null || row.outcome_checked_at === undefined ? null : Number(row.outcome_checked_at)],
@@ -530,73 +433,6 @@ export async function resolveForwardEvaluationOutcomes(
     else stats.skipped++;
   }
   return stats;
-}
-
-function legacyNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function legacyMetrics(rows: ForwardEvaluationRow[]) {
-  const average = (key: keyof ForwardEvaluationRow) => {
-    const values = rows.map(row => legacyNumber(row[key])).filter((v): v is number => v !== null);
-    return {count:values.length,value:values.length ? values.reduce((a,b)=>a+b,0)/values.length : null};
-  };
-  const results=rows.filter(row=>row.outcome_success===0||row.outcome_success===1);
-  const success=results.filter(row=>row.outcome_success===1).length;
-  const returns=average('outcome_return_pct'),mfe=average('outcome_mfe_pct'),mae=average('outcome_mae_pct'),predicted=average('win_probability');
-  return {total:rows.length,success,successRate:results.length?success/results.length:null,
-    avgReturnPct:returns.value,avgMfePct:mfe.value,avgMaePct:mae.value,avgPredictedWinProbability:predicted.value,
-    coverage:{success:results.length,returnPct:returns.count,mfePct:mfe.count,maePct:mae.count,predictedWinProbability:predicted.count}};
-}
-
-function buildBucket(
-	rows: ForwardEvaluationRow[],
-	keyGetter: (row: ForwardEvaluationRow) => string,
-): ForwardCalibrationBucket[] {
-	const buckets = new Map<string, ForwardEvaluationRow[]>();
-	for (const row of rows) {
-		const key = keyGetter(row) || "unknown";
-		const list = buckets.get(key) || [];
-		list.push(row);
-		buckets.set(key, list);
-	}
-	return Array.from(buckets.entries())
-		.map(([key, items]) => ({key,...legacyMetrics(items)}))
-		.sort((a, b) => b.total - a.total);
-}
-
-function buildRecommendation(rows: ForwardEvaluationRow[]): ForwardCalibrationRecommendation {
-  return {sampleSize:rows.length,confidence:'low',notes:[
-    '旧协议缺少可复核的冻结输入与结算证据，仅作历史描述，不生成阈值调整建议；字段齐全或样本增加不能替代协议验证。',
-  ]};
-}
-
-export async function getForwardCalibrationSummary(
-	limit = 500,
-): Promise<ForwardCalibrationSummary> {
-	await ensureTable();
-	const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 500));
-	// +rowid preserves the prior checked-index tie order. The identity expression
-	// lets SQLite choose the covering index and sort ties without reading JSON overflow pages.
-	const result = await dbClient.execute({
-		sql: `SELECT symbol, decision, regime, win_probability,
-          outcome_success, outcome_return_pct, outcome_mfe_pct, outcome_mae_pct
-          FROM scanner_forward_evaluations
-          WHERE outcome_status = 'resolved' AND forward_protocol IS NULL
-          ORDER BY outcome_checked_at DESC, +rowid ASC
-          LIMIT ?`,
-		args: [safeLimit],
-	});
-	const rows = result.rows as ForwardEvaluationRow[];
-	const metrics=legacyMetrics(rows);
-	const recommendation=buildRecommendation(rows);
-	return {
-		...metrics,
-		byDecision: buildBucket(rows, (row) => String(row.decision || "unknown")),
-		protocolScope: 'legacy_unverified',
-		byRegime: buildBucket(rows, (row) => String(row.regime || "unknown")),
-		recommendation,
-	};
 }
 
 /** Complete bounded read snapshot; over-budget queries fail explicitly rather than silently truncate. */
@@ -621,69 +457,23 @@ async function readStrictForwardOutcomeReport(input: { from: string; to: string 
   const tx = await dbClient.transaction('read');
   let rows: ForwardReportRow[];
   let capture: Awaited<ReturnType<typeof readForwardCaptureCoverage>>;
+  let research: Awaited<ReturnType<typeof readForwardResearch>> = null;
   let coverage: { earliestStoredAt: number | null; latestStoredAt: number | null; rowsRead: number; evidenceBytes: number };
   try {
-    const args = [from - 1441 * 60000, to];
+    const args = [FORWARD_CAPTURE_PATTERN, from - 1441 * 60000, to];
     const budget = (await tx.execute({ sql: `SELECT COUNT(*) AS count,
       COALESCE(SUM(length(CAST(COALESCE(candidate,'') || COALESCE(evaluation,'') || COALESCE(forward_protocol,'') || COALESCE(outcome_evidence,'') AS BLOB))),0) AS bytes
-      FROM scanner_forward_evaluations WHERE timestamp >= ? AND timestamp < ?`, args })).rows[0];
+      FROM scanner_forward_evaluations WHERE forward_dedupe_key GLOB ? AND timestamp >= ? AND timestamp < ?`, args })).rows[0];
     const count = Number(budget.count), bytes = Number(budget.bytes);
     if (count > 5000 || bytes > 16 * 1024 * 1024) throw new Error('forward_report_window_too_large');
-    const boundaries = (await tx.execute('SELECT MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM scanner_forward_evaluations')).rows[0];
+    const boundaries = (await tx.execute({sql:'SELECT MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM scanner_forward_evaluations WHERE forward_dedupe_key GLOB ?',args:[FORWARD_CAPTURE_PATTERN]})).rows[0];
     coverage = { earliestStoredAt: boundaries.earliest === null ? null : Number(boundaries.earliest),
       latestStoredAt: boundaries.latest === null ? null : Number(boundaries.latest), rowsRead: count, evidenceBytes: bytes };
-    rows = (await tx.execute({ sql: 'SELECT * FROM scanner_forward_evaluations WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp, id', args })).rows as ForwardReportRow[];
+    rows = (await tx.execute({ sql: 'SELECT * FROM scanner_forward_evaluations WHERE forward_dedupe_key GLOB ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp, id', args })).rows as ForwardReportRow[];
     if (rows.length !== count) throw new Error('forward_report_snapshot_mismatch');
     capture = await readForwardCaptureCoverage(tx, from, to, asOf);
+    research = await readForwardResearch(tx, from, to).catch(() => null);
   } finally { tx.close(); }
-  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }), completeStoredWindow: true, coverage, capture,
+  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }), completeStoredWindow: true, coverage, capture, research,
     captureRetentionRate: capture.registeredUnitRetentionRate };
-}
-
-export async function getForwardSymbolRegimeValidation(
-	limit = 1000,
-): Promise<ForwardSymbolRegimeValidation> {
-	await ensureTable();
-	const safeLimit = Math.max(1, Math.min(5000, Number(limit) || 1000));
-	// Match the calibration query's stable tie order and covering-index plan.
-	const result = await dbClient.execute({
-		sql: `SELECT symbol, decision, regime, win_probability,
-          outcome_success, outcome_return_pct, outcome_mfe_pct, outcome_mae_pct
-          FROM scanner_forward_evaluations
-          WHERE outcome_status = 'resolved' AND forward_protocol IS NULL
-          ORDER BY outcome_checked_at DESC, +rowid ASC
-          LIMIT ?`,
-		args: [safeLimit],
-	});
-	const rows = result.rows as ForwardEvaluationRow[];
-	const groups = new Map<string, ForwardEvaluationRow[]>();
-	for (const row of rows) {
-		const symbol = String(row.symbol || "unknown");
-		const regime = String(row.regime || "unknown");
-		const key = `${symbol}|${regime}`;
-		const list = groups.get(key) || [];
-		list.push(row);
-		groups.set(key, list);
-	}
-	const buckets: ForwardSymbolRegimeBucket[] = Array.from(groups.entries()).map(
-		([key, items]) => {
-			const [symbol, regime] = key.split("|");
-			const bucket = buildBucket(items, () => key)[0];
-			const recommendation=buildRecommendation(items);
-			const confidence=recommendation.confidence;
-			return {
-				...bucket,
-				symbol: symbol || "unknown",
-				regime: regime || "unknown",
-				confidence,
-				recommendation,
-			};
-		},
-	);
-	buckets.sort((a, b) => b.total - a.total);
-	return {
-		total: rows.length,
-		protocolScope: 'legacy_unverified',
-		buckets,
-	};
 }

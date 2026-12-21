@@ -6,7 +6,7 @@ import { computeRSISeries,computeMACDLast } from "../scanner/utils/liveIndicator
 import { scannerMarketDataCache } from "./scannerMarketDataCache";
 import { MarketData } from "../scanner/types";
 import { getSymbolFilterMode, getAllowedSymbols } from "../system/symbolRegistry";
-import { peekCandidatePoolManager } from "../scanner/dataAcquisition/candidatePoolManager";
+import { discoveryReader } from "../marketDiscovery/compatibility";
 import { IndicatorMemo, indicatorMemoKey } from "../scanner/utils/indicatorMemo";
 import { computeIndicatorSnapshot, type IndicatorSnapshot } from "../scanner/utils/indicatorContract";
 import { bindIndicatorSource, configuredIndicatorSource } from "../scanner/utils/indicatorComparison";
@@ -54,7 +54,7 @@ export async function attachIndicators(
   } catch {}
   const allowedSet = new Set(allowed.map((symbol) => normalizeBaseSymbol(symbol)));
   const candidateSet = mode === "blacklist"
-    ? new Set((peekCandidatePoolManager()?.getCandidateSymbols() || []).map((symbol) => normalizeBaseSymbol(symbol)))
+    ? new Set((discoveryReader.read("indicators")?.symbols || []).map((symbol) => normalizeBaseSymbol(symbol)))
     : null;
 
   for (const d of items) {

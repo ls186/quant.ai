@@ -1,3 +1,4 @@
+import {timedRequest} from "../marketDiscovery/cost";
 /**
  * quant.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 sixi
@@ -288,13 +289,14 @@ export class GateClient {
           headers.SIGN = this.sign(methodUpper, fullPath, queryString, bodyStr, tsSec);
         }
 
-        const response = await fetch(url, {
+        const response = await timedRequest("gate",group,()=>fetch(url, {
           method: methodUpper,
           headers,
           body: methodUpper !== "GET" && methodUpper !== "HEAD" && bodyStr ? bodyStr : undefined,
           redirect: "error",
           signal: controller.signal,
-        });
+        }));
+        if(response.status===429)noteExchangeRateLimit(group,"HTTP 429","gate",response.headers);
         const rawText = await response.text();
         clearTimeout(timeout);
 
@@ -322,7 +324,7 @@ export class GateClient {
         const detail = String(parsed?.detail || parsed?.message || response.statusText || "Unknown Gate error");
 
         if (response.status === 429 || label === "TOO_MANY_REQUESTS") {
-          noteExchangeRateLimit(group, `HTTP ${response.status} ${label}`, "gate");
+          if(response.status!==429)noteExchangeRateLimit(group, `HTTP ${response.status} ${label}`, "gate",response.headers);
           if (methodUpper === "GET" && attempt < maxRetries) {
             await sleep(600 * Math.pow(2, attempt));
             continue;

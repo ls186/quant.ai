@@ -1,3 +1,4 @@
+import {MAX_EXCHANGE_CLOCK_SKEW_MS,spreadBps,qualityEnabled} from "../../marketDiscovery/quality";
 import { observedFundingRate } from "../../services/fundingRateHistory";
 import { scannerUsesMainnet } from "../../services/scannerMarketSource";
 /**
@@ -22,7 +23,7 @@ import {
 	getAllowedSymbols,
 	registerDiscoveredSymbol,
 } from "../../system/symbolRegistry";
-import { peekCandidatePoolManager } from "./candidatePoolManager";
+import { discoveryReader } from "../../marketDiscovery/compatibility";
 
 const logger = createLogger({ name: "market-data-aggregator", level: "info" });
 
@@ -34,12 +35,12 @@ function normalizeBaseSymbol(symbol: unknown): string {
 }
 
 function getCandidateBaseSet(): Set<string> | null {
-	const manager = peekCandidatePoolManager();
-	if (!manager || !manager.getStats().isRunning || !manager.isEnabled()) {
+	const manager = discoveryReader.read("aggregator");
+	if (!manager?.running) {
 		return null;
 	}
 	return new Set(
-		manager.getCandidateSymbols().map((symbol) => normalizeBaseSymbol(symbol)),
+		manager.symbols.map((symbol) => normalizeBaseSymbol(symbol)),
 	);
 }
 
@@ -218,7 +219,16 @@ export class MarketDataAggregator {
 			if (this.pendingSnapshots.has(symbol)) {
 				this.skippedOrMergedProcessCount++;
 			}
-			this.pendingSnapshots.set(symbol, snapshot);
+			const prevPending = this.pendingSnapshots.get(symbol);
+			const shouldReplacePending =
+				!prevPending ||
+				prevPending.timestamp < snapshot.timestamp ||
+				(prevPending.timestamp === snapshot.timestamp &&
+					(Boolean(snapshot.snapshotId) ||
+						(snapshot.bid !== undefined &&
+							snapshot.ask !== undefined &&
+							(prevPending.bid === undefined || prevPending.ask === undefined))));
+			if (shouldReplacePending) this.pendingSnapshots.set(symbol, snapshot);
 		}
 
 		if (this.snapshotDrainRunning) {
@@ -266,6 +276,19 @@ export class MarketDataAggregator {
 		for (const snapshot of snapshots) {
 			if (!this.isActive(generation)) return;
 			const existing = this.marketState.get(snapshot.symbol);
+			if(!Number.isFinite(snapshot.timestamp)||snapshot.timestamp<=0||snapshot.timestamp>now+MAX_EXCHANGE_CLOCK_SKEW_MS)continue;
+			if(existing && existing.lastRestUpdate>=snapshot.timestamp){
+				if(existing.lastRestUpdate===snapshot.timestamp && snapshot.snapshotId){
+					existing.snapshotId=snapshot.snapshotId;
+					const hasBook=snapshot.bid!==undefined && snapshot.ask!==undefined && snapshot.quoteReceivedAt;
+					const missingBook=existing.bid===undefined || existing.ask===undefined;
+					if(hasBook && (missingBook || (snapshot.quoteAt??0)>(existing.quoteAt??0))){
+						Object.assign(existing,{quoteAt:snapshot.quoteAt,quoteReceivedAt:snapshot.quoteReceivedAt,
+							bid:snapshot.bid,ask:snapshot.ask,spreadBps:spreadBps(snapshot.bid,snapshot.ask)});
+					}
+				}
+				continue;
+			}
 
 			// 中文注释：统一填充资金费率（优先快照→缓存→直连）
 			let fundingRate = snapshot.funding_rate;
@@ -301,13 +324,16 @@ export class MarketDataAggregator {
 				symbol: snapshot.symbol,
 				price: snapshot.price,
 				priceSource: snapshot.priceSource ? { ...snapshot.priceSource } : undefined,
-				timestamp: now,
+				timestamp: snapshot.timestamp, assembledAt:now,receivedAt:snapshot.receivedAt??snapshot.timestamp,
+				timeBasis:snapshot.timeBasis,snapshotId:snapshot.snapshotId,
+				quoteAt:snapshot.quoteAt??snapshot.timestamp,quoteReceivedAt:snapshot.quoteReceivedAt,
+				spreadBps:spreadBps(snapshot.bid,snapshot.ask),
 				assetClass: snapshot.assetClass || "crypto_perp",
 				instrumentId: snapshot.instrumentId,
 				venue: snapshot.venue,
 				underlyingSymbol: snapshot.underlyingSymbol,
 				tradingMode: snapshot.tradingMode,
-				lastRestUpdate: Number.isFinite(snapshot.timestamp) && snapshot.timestamp <= now ? snapshot.timestamp : 0,
+				lastRestUpdate: Number.isFinite(snapshot.timestamp) && snapshot.timestamp <= now + MAX_EXCHANGE_CLOCK_SKEW_MS ? snapshot.timestamp : 0,
 				lastWsUpdate: existing?.lastWsUpdate || 0,
 
 				// 从快照更新
@@ -337,12 +363,32 @@ export class MarketDataAggregator {
 				volumeAvg24h: existing?.volumeAvg24h,
 			};
 
-			this.marketState.set(snapshot.symbol, entry);
+			const latest=this.marketState.get(snapshot.symbol);
+			if(latest && latest.lastWsUpdate>=snapshot.timestamp){
+				Object.assign(entry,{
+					price:latest.price,priceSource:latest.priceSource,timestamp:latest.timestamp,
+					lastWsUpdate:latest.lastWsUpdate,receivedAt:latest.receivedAt,timeBasis:latest.timeBasis,
+					priceChange1m:latest.priceChange1m,priceChange5m:latest.priceChange5m,
+					priceChange15m:latest.priceChange15m,priceChange1h:latest.priceChange1h,
+					volume1m:latest.volume1m,volume5m:latest.volume5m,
+					volume15m:latest.volume15m,volume1h:latest.volume1h,
+					volumeAvg5m:latest.volumeAvg5m,volumeAvg1h:latest.volumeAvg1h,volumeAvg24h:latest.volumeAvg24h,
+					high20:latest.high20,low20:latest.low20,
+				});
+				if(!qualityEnabled() || ((latest.quoteAt??0)>=(entry.quoteAt??0)&&(latest.bid!==undefined||latest.ask!==undefined)))
+					Object.assign(entry,{bid:latest.bid,ask:latest.ask,quoteAt:latest.quoteAt,
+						quoteReceivedAt:latest.quoteReceivedAt,spreadBps:latest.spreadBps});
+				if((latest.quoteVolume24hAt??0)>(entry.quoteVolume24hAt??0))Object.assign(entry,{
+					quoteVolume24h:latest.quoteVolume24h,quoteVolume24hAt:latest.quoteVolume24hAt,quoteVolume24hSource:latest.quoteVolume24hSource});
+				this.marketState.set(snapshot.symbol,entry);
+			} else {
+				this.marketState.set(snapshot.symbol, entry);
 
-			// 中文注释：更新时间序列滑窗，并计算短周期指标与均值
-			const s = this.getSeries(snapshot.symbol);
-			s.updateFromSnapshot(snapshot.price, snapshot.volume24h, now);
-			this.applyComputedWindows(entry, s);
+				// 中文注释：更新时间序列滑窗，并计算短周期指标与均值
+				const s = this.getSeries(snapshot.symbol);
+				s.updateFromSnapshot(snapshot.price, snapshot.volume24h, snapshot.timestamp);
+				this.applyComputedWindows(entry, s);
+			}
 
 			// 中文注释：异步更新20周期高低点（15m周期下取最近20根收盘的极值，简化版本）
 			try {
@@ -372,11 +418,16 @@ export class MarketDataAggregator {
 	private handleTick(tick: TickData): void {
 		if (this.disposed) return;
 		const existing = this.marketState.get(tick.symbol);
+		const receivedAt=Date.now();
+		if(!Number.isFinite(tick.timestamp)||tick.timestamp<=0||tick.timestamp>receivedAt+MAX_EXCHANGE_CLOCK_SKEW_MS||tick.timestamp<=(existing?.timestamp??0))return;
+		const keepBook=qualityEnabled() && existing && tick.bid===undefined && tick.ask===undefined;
+		const times={receivedAt,assembledAt:receivedAt,timeBasis:tick.timeBasis??"exchange" as const,
+			...(keepBook?{}:{quoteAt:tick.timestamp,quoteReceivedAt:receivedAt,spreadBps:spreadBps(tick.bid,tick.ask)})};
 
 		if (!existing) {
 			// 如果没有基础数据，只更新基本信息
 			const entry: MarketDataEntry = {
-				symbol: tick.symbol,
+				symbol: tick.symbol,...times,
 				price: tick.price,
 				priceSource: tick.priceSource ? { ...tick.priceSource } : undefined,
 				timestamp: tick.timestamp,
@@ -395,17 +446,17 @@ export class MarketDataAggregator {
 		}
 
 		// 更新实时价格
+		Object.assign(existing,times);
 		existing.price = tick.price;
 		existing.priceSource = tick.priceSource ? { ...tick.priceSource } : undefined;
 		existing.timestamp = tick.timestamp;
 		existing.lastWsUpdate = tick.timestamp;
-		if (tick.quoteVolume24h !== undefined) {
+		if (tick.quoteVolume24h !== undefined && (tick.quoteVolume24hAt??0)>=(existing.quoteVolume24hAt??0)) {
 			existing.quoteVolume24h = tick.quoteVolume24h;
 			existing.quoteVolume24hAt = tick.quoteVolume24hAt;
 			existing.quoteVolume24hSource = tick.quoteVolume24hSource;
 		}
-		existing.bid = tick.bid;
-		existing.ask = tick.ask;
+		if(!keepBook){existing.bid = tick.bid;existing.ask = tick.ask;}
 		// 中文注释：推送到时间序列并计算短周期窗口指标
 		const s = this.getSeries(tick.symbol);
 		s.updateFromTick(tick.price, tick.volume, tick.timestamp);

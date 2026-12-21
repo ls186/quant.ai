@@ -1,3 +1,4 @@
+import { FORWARD_CAPTURE_PATTERN } from './forwardCaptureLedger';
 import type { Client } from '@libsql/client';
 
 // Fixed identifiers only. Never interpolate request parameters into identifiers.
@@ -40,11 +41,12 @@ export async function readFunnelSourceWatermarks(reader: Pick<Client, 'execute'>
     if (tables.has(source)) {
       try {
         const time = `CASE WHEN typeof("${timestampField}") IN ('integer','real') THEN julianday("${timestampField}" / 1000.0, 'unixepoch') ELSE julianday("${timestampField}") END`;
-        const row = (await reader.execute(`SELECT COUNT(*) AS retained,
+        const forward = source === 'scanner_forward_evaluations';
+        const row = (await reader.execute({sql:`SELECT COUNT(*) AS retained,
           COALESCE(SUM(CASE WHEN at IS NULL THEN 1 ELSE 0 END),0) AS invalid,
           strftime('%Y-%m-%dT%H:%M:%fZ',MIN(at)) AS first_at,
           strftime('%Y-%m-%dT%H:%M:%fZ',MAX(at)) AS last_at
-          FROM (SELECT ${time} AS at FROM "${source}")`)).rows[0];
+          FROM (SELECT ${time} AS at FROM "${source}"${forward ? ' WHERE forward_dedupe_key GLOB ?' : ''})`,args:forward ? [FORWARD_CAPTURE_PATTERN] : []})).rows[0];
         item.status = 'read';
         item.retainedRows = Number(row.retained);
         item.invalidTimestampRows = Number(row.invalid);

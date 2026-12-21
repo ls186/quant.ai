@@ -10,6 +10,7 @@ const logger = createLogger({
 });
 
 export class GateWebSocketStream {
+  private generation=0;
   private readonly wsClient = getGateWebSocketClient();
   private readonly subscribedContracts = new Set<string>();
   private readonly callbacks = new Map<string, (data: any) => void>();
@@ -19,6 +20,7 @@ export class GateWebSocketStream {
   }
 
   disconnect(): void {
+    this.generation++;
     for (const [contract, cb] of this.callbacks.entries()) {
       this.wsClient.unsubscribeTicker(contract, cb);
     }
@@ -27,6 +29,7 @@ export class GateWebSocketStream {
   }
 
   async subscribe(symbols: string[]): Promise<void> {
+    const generation=this.generation;
     const contracts = symbols
       .map((s) => {
         const upper = String(s || "").trim().toUpperCase();
@@ -38,7 +41,8 @@ export class GateWebSocketStream {
     try {
       await this.wsClient.connect();
       for (const contract of contracts) {
-        const cb = (item: any) => this.handleTicker(item, contract);
+        if(generation!==this.generation) return;
+        const cb = (item:any)=>{if(generation===this.generation) this.handleTicker(item,contract);};
         this.callbacks.set(contract, cb);
         this.subscribedContracts.add(contract);
         await this.wsClient.subscribeTicker(contract, cb);
@@ -64,7 +68,7 @@ export class GateWebSocketStream {
   private handleTicker(item: any, contract: string): void {
     const price = parseFloat(item?.last || "0");
     if (!Number.isFinite(price) || price <= 0) return;
-    const quoteVol = parseFloat(item?.volume_24h_quote || "0");
+    const quoteVol = parseFloat(item?.volume_24h_quote);
     const ts = Date.now();
     const tick: TickData = {
       symbol: contract,
@@ -74,7 +78,7 @@ export class GateWebSocketStream {
       quoteVolume24h: Number.isFinite(quoteVol) ? quoteVol : undefined,
       quoteVolume24hAt: ts,
       quoteVolume24hSource: "gate:ws:volume_24h_quote",
-      timestamp: ts,
+      timestamp: ts,timeBasis:"receipt",
       bid: parseFloat(item?.highest_bid) || undefined,
       ask: parseFloat(item?.lowest_ask) || undefined,
     };

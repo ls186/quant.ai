@@ -9,6 +9,7 @@ type Observation = {
   status: 'resolved' | 'not_due' | 'pending' | 'unverified' | 'invalid'; reason: string;
   dimensions: Record<string, string>; ret: number | null; mfe: number | null; mae: number | null;
   predicted: number | null; delayMs: number | null;
+  fullMfe?: number; fullMae?: number;
   costs: ReturnType<typeof modelForwardCosts> | null;
 };
 function record(value: unknown): Record<string, any> {
@@ -48,6 +49,9 @@ function summarize(observations: Observation[]) {
     meanDirectionReturnPct: mean(resolved.map(o => o.ret)),
     mfeAvailable: resolved.filter(o => o.mfe !== null).length, meanMfePct: mean(resolved.map(o => o.mfe)),
     maeAvailable: resolved.filter(o => o.mae !== null).length, meanMaePct: mean(resolved.map(o => o.mae)),
+    fullBarSamples: resolved.filter(o => o.fullMfe !== undefined).length,
+    fullBarMfePct: mean(resolved.map(o => o.fullMfe ?? null)),
+    fullBarMaePct: mean(resolved.map(o => o.fullMae ?? null)),
     scoredPredictions: scores.length,
     // Target is explicitly positive direction-price return, not profitable execution.
     brier: mean(scores.map(o => (o.predicted! - (o.ret! > 0 ? 1 : 0)) ** 2)),
@@ -69,7 +73,6 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
   }
   const observations: Observation[] = [];
   const costModels = new Map<string, Record<string, unknown>>();
-  let legacyRows = 0;
   const ids = new Set<string>();
   let processed = 0;
   for (const row of rows) {
@@ -81,10 +84,6 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     if (!id || ids.has(id)) throw new Error('duplicate_or_missing_forward_identity');
     ids.add(id);
     const inWindow = at >= window.from;
-    if (!row.forward_protocol && !/^capture[45]\|/.test(String(row.forward_dedupe_key || ''))) {
-      if (inWindow) legacyRows++;
-      continue;
-    }
     const candidate = record(row.candidate), evaluation = record(row.evaluation), evidence = record(row.outcome_evidence);
     const probability = Number(evaluation.winProbability);
     const config = { horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
@@ -132,6 +131,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     }
     item.status = 'resolved'; item.reason = ''; item.ret = replay.directionReturnPct;
     item.mfe = replay.mfePct; item.mae = replay.maePct; item.delayMs = replay.delayMs;
+    item.fullMfe = replay.fullBarsMfePct;
+    item.fullMae = replay.fullBarsMaePct;
     item.costs = modelForwardCosts(protocol, replay.outcomePrice, evaluation.simulatedCostModel);
     if (inWindow && (item.costs.status === 'modeled' || item.costs.status === 'partial')) {
       const { capturedAt: _at, hash: _hash, ...assumptions } = evaluation.simulatedCostModel.model;
@@ -169,7 +170,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
   return {
     protocolVersion: 1, window, scope: 'persisted_candidates_reaching_forward_layer',
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
-    selectionUsesOutcomes: false, legacyRows, raw: summarize(selected), effective: summarize(effective),
+    selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
     overlapExcluded: selected.filter(o => o.protocol && !o.effective).length, groups,
     costModels: [...costModels].sort(([a], [b]) => a.localeCompare(b)).map(([identity, assumptions]) => ({ identity, assumptions })),
     effectiveIds: effective.map(o => o.id),
