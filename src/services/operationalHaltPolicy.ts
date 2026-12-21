@@ -55,11 +55,11 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
     Date.parse(String(row.updated_at))>=Date.parse(halt.triggeredAt));
   if (!completed.length) {
     const nativeCloseClientId = target.clientOrderId ?? operationalHaltTarget(halt.recoveryReasons?.[0] ?? "")?.clientOrderId;
-    if (environment.exchange === "binance" && nativeCloseClientId &&
+    if (nativeCloseClientId &&
         (halt.reason === `unknown_close_order:${target.symbol}:${nativeCloseClientId}` || halt.reason.startsWith(`quant_order_recovery:${target.symbol}:`))) {
       const order = orders.find(row => row.client_order_id === nativeCloseClientId);
       if (order?.status === "unfilled" && order.order_id === null && order.action === "close" && order.execution === environment.network)
-        return binanceNativeCloseProof(db, halt, target.symbol, nativeCloseClientId, environment.id, String(order.updated_at));
+        return nativeCloseProof(db, halt, target.symbol, nativeCloseClientId, environment.id, String(order.updated_at));
     }
     throw new Error("尚无熔断后完成的订单恢复记录");
   }
@@ -112,11 +112,11 @@ async function legacyCloseRecoveryProof(db: Pick<Client, "execute">, halt: Accou
   return JSON.stringify({ order, observations, trades });
 }
 
-async function binanceNativeCloseProof(db: Pick<Client,"execute">, halt: AccountHalt, symbol: string, clientOrderId: string, environment: string, updatedAt: string) {
+async function nativeCloseProof(db: Pick<Client,"execute">, halt: AccountHalt, symbol: string, clientOrderId: string, environment: string, updatedAt: string) {
   const {rows:[event]} = await db.execute({sql:"SELECT payload,created_at FROM quant_events WHERE id=? AND symbol=? AND status='reconciled'",
     args:[`recovery:native-close:${clientOrderId}`,symbol]});
   const proof = event && JSON.parse(String(event.payload));
-  if (!proof || proof.protocol !== 1 || proof.kind !== "binance_native_close_race" || proof.environment !== environment ||
+  if (!proof || proof.protocol !== 1 || proof.kind !== `${environment.split(":")[0]}_native_close_race` || proof.environment !== environment ||
       proof.clientOrderId !== clientOrderId || proof.haltTriggeredAt !== halt.triggeredAt || proof.checkedAt !== updatedAt ||
       event.created_at !== updatedAt || !(Date.parse(updatedAt) >= Date.parse(halt.triggeredAt)) || proof.missingLookups !== 2 ||
       proof.openOrders !== 0 || proof.conditionalOrders !== 0 || proof.exchangePositionSize !== 0 ||
@@ -124,19 +124,24 @@ async function binanceNativeCloseProof(db: Pick<Client,"execute">, halt: Account
       typeof proof.nativeAlgoId !== "string" || !proof.nativeAlgoId || typeof proof.nativeClientOrderId !== "string" ||
       !proof.nativeClientOrderId || proof.nativeClientOrderId === clientOrderId || !Array.isArray(proof.fillIds) || !proof.fillIds.length ||
       !Number.isFinite(proof.quantity) || proof.quantity <= 0)
-    throw new Error("币安原生止损竞态缺少与本次熔断对应的结算凭据");
+    throw new Error("原生退出竞态缺少与本次熔断对应的结算凭据");
   const contract = `${symbol}_USDT`;
   const {rows:stops} = await db.execute({sql:`SELECT client_id,order_id,side FROM native_protection_intents
     WHERE environment=? AND contract=? AND client_id=? AND order_id=?`,args:[environment,contract,proof.nativeClientOrderId,proof.nativeAlgoId]});
   const tp=proof.nativeSource==="native_take_profit";
   const side=tp?proof.side:stops[0]?.side;
-  if(tp){
-    const p=proof.protection;
-    if(stops.length || !p?.takeProfitMarket || !p.markPrice || !p.reduceOnly || !p.closeAll || p.active!==false ||
-      p.contract!==contract || p.id!==proof.nativeAlgoId || p.side!==side || p.execution?.orderId!==proof.nativeOrderId ||
-      p.execution.clientOrderId!==proof.nativeClientOrderId || p.execution.quantity!==proof.quantity)
-      throw Error("原生止盈委托凭据不完整");
-  } else if(stops.length!==1) throw Error("原生止损委托凭据不唯一");
+  if(tp || !environment.startsWith("binance:")){
+    const stop=proof.protection;
+    const gate=environment.startsWith("gate:");
+    const child=gate?stop?.gateChild:stop?.execution;
+    const sizedTp=tp && environment.startsWith("okx:") && child?.quantity===proof.quantity;
+    if(!(tp?stop?.takeProfitMarket:stop?.stopMarket) || !stop.markPrice || (!stop.closeAll && !sizedTp) ||
+       !stop.reduceOnly || stop.active!==false || stop.id!==proof.nativeAlgoId || stop.contract!==contract ||
+       stop.side!==side || child?.orderId!==proof.nativeOrderId || child.clientOrderId!==proof.nativeClientOrderId ||
+       (!gate && Math.abs(child.quantity-proof.quantity)>proof.quantity*1e-9))
+      throw Error("原生保护子订单凭据不完整");
+  }
+  if(stops.length!==(tp?0:1)) throw Error("原生保护委托凭据不唯一");
   const {rows:fills} = await db.execute({sql:`SELECT fill_id,payload,position_uid FROM quant_exchange_fills
     WHERE environment=? AND contract=? AND order_id=? AND type='close' ORDER BY fill_id`,args:[environment,contract,proof.nativeOrderId]});
   const {rows:trades} = await db.execute({sql:`SELECT * FROM trades
@@ -157,7 +162,7 @@ async function binanceNativeCloseProof(db: Pick<Client,"execute">, halt: Account
       !near(trades.reduce((n,t)=>n+Number(t.quantity),0)) ||
       JSON.stringify(fills.map(fill=>fill.fill_id)) !== JSON.stringify([...proof.fillIds].sort()) ||
       !quantities.every(value => Number.isFinite(value) && value > 0) || !near(quantities.reduce((sum, value) => sum + value, 0)))
-    throw new Error("币安原生止损竞态与已入账成交不一致，保留熔断");
+    throw new Error("原生退出竞态与已入账成交不一致，保留熔断");
   return JSON.stringify({event,stops,fills,trades,allocations});
 }
 

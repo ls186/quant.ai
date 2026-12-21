@@ -1,3 +1,4 @@
+import {decodeGateClientOrderId} from "./gateSignedJson";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 
 export interface ProtectiveStopDetails {
@@ -17,6 +18,7 @@ export interface ProtectiveStopDetails {
   expiresAt: number | null;
   /** Binance TradFi can report a trigger before its child receipt becomes visible. */
   unresolvedTrigger?: boolean;
+  gateChild?: {orderId:string;clientOrderId:string};
   execution?: { orderId: string; clientOrderId: string; quantity: number; triggeredAt: number };
 }
 const yes = (v: unknown) => v === true || v === "true";
@@ -61,13 +63,20 @@ export function okxProtectiveStop(rows: any, contract: string, id: string): Prot
   const actualQty = number(r.actualSz), triggeredAt = number(r.triggerTime ?? r.uTime);
   const actualOrderIdRaw = Array.isArray(r.ordIdList) && r.ordIdList.length > 0 ? r.ordIdList[0] : r.ordId;
   const execution = r.state === "effective" &&
+    (!Array.isArray(r.ordIdList) || r.ordIdList.length<=1) &&
+    (!r.ordId || String(r.ordId)==="0" || String(r.ordId)===String(actualOrderIdRaw)) &&
     actualOrderIdRaw && String(actualOrderIdRaw) !== "0" && typeof r.algoClOrdId === "string" && r.algoClOrdId &&
     actualQty !== null && actualQty > 0 && triggeredAt !== null && Number.isSafeInteger(triggeredAt) && triggeredAt > 0
     ? { orderId: exchangeIdentifier(actualOrderIdRaw), clientOrderId: r.algoClOrdId, quantity: actualQty, triggeredAt } : undefined;
-  return { id, contract, active: isActive, side, triggerPrice: number(r.slTriggerPx),
+  // OKX TP uses a fixed-size reduce-only trigger. It can prove an exit only
+  // after execution, never provide live full-position stop coverage.
+  const tp=!!execution && r.ordType==="trigger" && yes(r.reduceOnly) && number(r.orderPx)===-1 &&
+    number(r.sz)===actualQty && r.triggerPxType==="mark" && Number(r.triggerPx)>0;
+  return { id, contract, active: isActive, side, triggerPrice: number(tp?r.triggerPx:r.slTriggerPx),
+    ...(tp?{takeProfitMarket:true}:{}),
     ...(createdAt !== null && Number.isSafeInteger(createdAt) && createdAt > 0 ? { createdAt } : {}),
-    markPrice: r.slTriggerPxType === "mark",
-    stopMarket: r.state === "live" && r.ordType === "conditional" && number(r.slOrdPx) === -1,
+    markPrice: tp || r.slTriggerPxType === "mark",
+    stopMarket: (r.state === "live" || !!execution) && r.ordType === "conditional" && number(r.slOrdPx) === -1,
     closeAll: number(r.closeFraction) === 1, reduceOnly: side !== "unknown", expiresAt: null,
     ...(execution ? { execution } : {}) };
 }
@@ -81,10 +90,18 @@ export function gateProtectiveStop(r: any, contract: string, id: string): Protec
   const all = number(initial.amount ?? initial.size) === 0 &&
     (auto ? auto === (side === "long" ? "close_long" : side === "short" ? "close_short" : "") : yes(initial.close ?? initial.isClose ?? initial.is_close));
   const created = number(r.createTime ?? r.create_time), expiration = number(trigger.expiration);
+  const childId=r.trade_id ?? r.tradeId;
+  const clientOrderId=decodeGateClientOrderId(initial.text);
+  const gateChild=r.status==="finished" && (r.finish_as ?? r.finishAs)==="succeeded" &&
+    childId && String(childId)!=="0" && clientOrderId ? {orderId:exchangeIdentifier(childId),clientOrderId} : undefined;
   return { id, contract, active: isActive, side, triggerPrice: number(trigger.price),
+    ...(gateChild?{gateChild}:{}),
+    ...(gateChild && number(trigger.strategyType ?? trigger.strategy_type)===0 &&
+      number(trigger.rule)===(side==="long"?1:side==="short"?2:-1) && number(initial.price)===0 &&
+      initial.tif==="ioc"?{takeProfitMarket:true}:{}),
     ...(created !== null && created > 0 ? { createdAt: Math.round(created * 1000) } : {}),
     markPrice: number(trigger.priceType ?? trigger.price_type) === 1,
-    stopMarket: r.status === "open" && number(trigger.strategyType ?? trigger.strategy_type) === 0 && number(trigger.rule) === (side === "long" ? 2 : side === "short" ? 1 : -1) &&
+    stopMarket: (r.status === "open" || !!gateChild) && number(trigger.strategyType ?? trigger.strategy_type) === 0 && number(trigger.rule) === (side === "long" ? 2 : side === "short" ? 1 : -1) &&
       number(initial.price) === 0 && initial.tif === "ioc",
     closeAll: all, reduceOnly: all || yes(initial.reduceOnly ?? initial.reduce_only ?? initial.isReduceOnly ?? initial.is_reduce_only),
     expiresAt: created !== null && created > 0 && expiration !== null && expiration > 0 ? (created + expiration) * 1000 : 0 };

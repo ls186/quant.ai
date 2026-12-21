@@ -80,7 +80,7 @@ export interface IExchangeClient {
   findProtectiveStop?(contract: string, side: "long" | "short"): Promise<ProtectiveStopDetails | null>;
   amendProtectiveStop?(contract: string, orderId: string, side: "long" | "short", price: number, requestId: string): Promise<void>;
   isProtectiveStopOpen?(contract: string, orderId: string): Promise<boolean>;
-  getProtectiveStop?(contract: string, orderId: string): Promise<ProtectiveStopDetails | null>;
+  getProtectiveStop?(contract: string, orderId: string, kind?: "conditional"|"trigger"): Promise<ProtectiveStopDetails | null>;
   cancelProtectiveStop?(contract: string, orderId: string): Promise<void>;
   placeNativeTakeProfit?(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string>;
   findNativeTakeProfit?(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null>;

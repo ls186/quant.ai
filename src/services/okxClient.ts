@@ -254,13 +254,13 @@ export class OkxClient {
     return (await this.getProtectiveStop(contract, orderId))?.active === true;
   }
 
-  async getProtectiveStop(contract: string, orderId: string) {
+  async getProtectiveStop(contract: string, orderId: string, kind: "conditional"|"trigger"="conditional") {
     const rows = await this.request("GET", "/api/v5/trade/order-algo", { algoId: orderId });
     const details = okxProtectiveStop(rows, contract, orderId);
     if (details) return details;
     // A missing detail receipt (including 51603) does not prove cancellation.
     // Query history by exact algoId; never infer a terminal state from an empty list.
-    const scope = { ordType: "conditional", instId: this.toOkxContract(contract) };
+    const scope = { ordType: kind, instId: this.toOkxContract(contract) };
     const history = await this.request("GET", "/api/v5/trade/orders-algo-history", { ...scope, algoId: orderId });
     const exact = okxProtectiveStop(history, contract, orderId);
     if (exact) return exact;

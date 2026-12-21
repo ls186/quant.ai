@@ -56,7 +56,7 @@ export function classifyExit(reason: unknown, source?: unknown): ExitCategory {
     partial_take_profit: "partial_profit", take_profit: "take_profit", quant_take_profit: "take_profit", validation_net_profit: "take_profit",
     max_holding: "max_holding", quant_max_holding: "max_holding",
     post_fill_slippage_rollback: "rollback", native_stop: "native_protection",
-    native_stop_triggered: "native_protection", exchange_close: "external_close",
+    native_stop_triggered: "native_protection", native_take_profit: "take_profit", exchange_close: "external_close",
     account_stop_loss: "account_exit", account_take_profit: "account_exit", account_drawdown: "account_exit",
     account_halt: "account_exit", manual_close: "manual", scalp_15m_reversal: "structure_exit",
     dynamic_reduce: "dynamic_reduce",

@@ -13,6 +13,9 @@
     const STATUS_MAP = {
         placed: { label: '已挂 GTX 单', tone: 'ok' },
         filled:{label:'已成交',tone:'ok'},partially_filled:{label:'部分成交',tone:'wait'},cancelled:{label:'已撤单',tone:'wait'},
+        native_stop:{label:'原生止损已成交',tone:'ok'},
+        native_take_profit:{label:'原生止盈已成交',tone:'ok'},
+        reversal_exit_partially_filled:{label:'反转离场部分成交',tone:'wait'},
         reversal_exit_unfilled:{label:'未成交',tone:'wait'},
         receipt_pending: { label: '待核验', tone: 'wait' },
         'blocked:ioc_unfilled': { label: '零成交', tone: 'wait' },
@@ -193,6 +196,20 @@
             }
         }
 
+        const exits=el('exits'), list=el('exit-list');
+        if(exits && list){
+            const recent=(data.recentActions || []).filter(a=>['native_stop','native_take_profit','reversal_exit','reversal_exit_failed','reversal_exit_unfilled','reversal_exit_partially_filled'].includes(a.status)).slice(0,4);
+            list.replaceChildren();
+            exits.hidden=!recent.length;
+            for(const a of recent){
+                const row=make('div','midterm-4h-active-item');
+                const meta=statusMeta(a.status);
+                row.append(make('strong','mono',a.symbol),badge(window.QuantI18n.t(meta.label),meta.tone),
+                    make('span','mono',fmtTime(a.createdAt || a.barClose)));
+                if(a.status.startsWith('native_'))row.append(make('span','quant-muted',window.QuantI18n.t('本地请求未成交')));
+                list.append(row);
+            }
+        }
         const tbody = el('tbody');
         if (tbody) {
             tbody.replaceChildren();
@@ -230,6 +247,8 @@
                     const tdAnchor = make('td', 'mono', anchorText);
 
                     const receiptText = {
+                        native_stop:'本地请求未成交',
+                        native_take_profit:'本地请求未成交',
                         receipt_pending:'成交待核验，请勿重复提交',
                         'blocked:ioc_unfilled':'订单已终结，零成交',
                         'blocked:not_submitted':'未提交'

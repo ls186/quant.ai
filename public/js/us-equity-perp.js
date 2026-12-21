@@ -1149,7 +1149,7 @@
 					protection: "保护同步",
 				};
 				receiptEl.textContent = latest.actions.length>1 ? cycleStatusLabel(latest.status) + " · " + latest.actions.length :
-                    t(typeMap[firstAct.type] || firstAct.type)+" · "+(window.tradeReceiptLabel(firstAct.state) || t(firstAct.success?"成功":"失败"));
+                    t(typeMap[firstAct.type] || firstAct.type)+" · "+(window.tradeReceiptLabel(firstAct.state,firstAct.source) || t(firstAct.success?"成功":"失败"));
 			}
 		}
 		window.QuantI18n?.apply?.(panel);
@@ -1443,7 +1443,7 @@
 								.map(
 									(a) => `<div class="equity-candidate-row">
 										<strong translate="no">${esc(a.symbol)} · ${esc(t(({open:"市价开仓",close:"平仓",cancel_limit:"撤销挂单",place_limit:"GTX挂单",protection:"保护同步"})[a.type] || a.type))}</strong>
-										<span class="equity-badge ${a.state==="reconciling"?"":a.success?"equity-badge-ok":"equity-badge-bad"}">${esc(a.state==="reconciling"?t("待核验"):window.tradeReceiptLabel(a.state) || t(a.success?"成功":"失败"))}</span>
+										<span class="equity-badge ${a.state==="reconciling"?"":a.success?"equity-badge-ok":"equity-badge-bad"}">${esc(a.state==="reconciling"?t("待核验"):window.tradeReceiptLabel(a.state,a.source) || t(a.success?"成功":"失败"))}</span>
 										<span translate="no">${esc(a.state==="reconciling" ? t("请勿重复提交") : a.state && a.orderId ? "#"+a.orderId : t(a.message || ""))}</span>
 									</div>`,
 								)

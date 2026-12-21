@@ -19,6 +19,14 @@ try {
             const path = fileURLToPath(new URL('../public' + (url.pathname === '/' ? '/index.html' : url.pathname), import.meta.url));
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
+        if(url.pathname==='/api/decision-dispatch/portfolio'){
+            const cycle={id:'c'.repeat(64),asOf:Date.now(),mode:'execute',status:'reviewed',source:'review',
+              account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
+              holdings:[],blocks:[],plan:{preferred:'cash',stance:'normal'},candidates:[],
+              actions:[{target:'position:u',action:'reduce',status:'settled',receipt:{source:'native_stop',intentState:'unfilled',
+                state:'filled',quantity:7465,orderId:'334561218',price:0.02642}}]};
+            return route.fulfill({json:{success:true,policy:{mode:'execute'},cycles:[cycle]}});
+        }
         if(url.pathname==='/api/features')return route.fulfill({json:{tokenizedStockModule:true}});
         if(url.pathname.endsWith('/reduce')){
             assert.ok(request.headers()['idempotency-key']);
@@ -27,7 +35,8 @@ try {
         if (url.pathname === '/api/login')
             return route.fulfill({json:{success:true,token:"mock-session"}});
         if (url.pathname==='/api/midterm-4h/status') return route.fulfill({json:{success:true,enabled:true,config:{poolMode:'fixed'},
-            symbolsStatus:['receipt_pending','blocked:ioc_unfilled','keltner_filled'].map((status,i)=>({symbol:['ETH','SOL','ADA'][i],side:'long',status,reason:i===2?'4H IOC 已成交 10 @ 0.41':'',metrics:{}}))}});
+            recentActions:[{symbol:'ETH',status:'native_stop',createdAt:new Date().toISOString()},{symbol:'SOL',status:'native_take_profit',createdAt:new Date().toISOString()}],
+            symbolsStatus:['receipt_pending','blocked:ioc_unfilled','keltner_filled','native_stop','native_take_profit'].map((status,i)=>({symbol:['ETH','SOL','ADA','DOGE','XRP'][i],side:'long',status,reason:i===2?'4H IOC 已成交 10 @ 0.41':'',metrics:{}}))}});
         if(url.pathname.endsWith('/add/preview'))return route.fulfill({json:{success:true,allowed:true,preview:{addQty:1,mergedQty:3,mergedEntry:100,estimatedLiqPrice:55,mergedMargin:150,estimatedRiskUsdt:15}}});
         if(url.pathname.endsWith('/add'))return route.fulfill({status:202,json:{success:false,state:'reconciling'}});
         if(request.method()!=="GET")return route.abort();
@@ -53,6 +62,13 @@ try {
         await page.waitForTimeout(700);
         assert.match(await table.innerText(),lang==='zh-CN'?/零成交/:/No fills/);
         assert.match(await table.innerText(),lang==='zh-CN'?/待核验/:/Checking the order/);
+        assert.match(await table.innerText(),lang==='zh-CN'?/原生止损已成交/:/Exchange stop-loss filled/);
+        assert.match(await table.innerText(),lang==='zh-CN'?/原生止盈已成交/:/Exchange take-profit filled/);
+        const exits=page.locator('#midterm-4h-exits');
+        await exits.evaluate(e=>e.scrollIntoView({block:'center'}));
+        await page.waitForTimeout(400);
+        assert.match(await exits.innerText(),lang==='zh-CN'?/本地请求未成交/:/Local request unfilled/);
+        await exits.screenshot({path:'reports/s7-4h-'+lang+'.png'});
         await table.screenshot({path:'reports/r2-'+lang+'.png'});
         await page.evaluate(()=>window.PositionOpsDrawer.openPosition({positionUid:'test-01',symbol:'BTC',side:'long',quantity:2,leverage:2,entryPrice:100,currentPrice:100,stopLoss:95},'add'));
         await page.waitForTimeout(750);
@@ -83,6 +99,7 @@ try {
         await page.evaluate(()=>{
             window.UsEquityPerp.getState().cycles=[{status:'reconciling',session:'regular',executionMode:'testnet',asOf:new Date().toISOString(),
                 actions:[{type:'open',symbol:'NVDA',success:true,state:'filled',orderId:'76349296'},
+                    {type:'close',symbol:'TSLA',success:true,state:'filled',source:'native_take_profit',orderId:'76349297'},
                     {type:'close',symbol:'QQQ',success:false,state:'reconciling',message:'成交待核验'},
                     {type:'place_limit',symbol:'AAPL',success:true,state:'open',orderId:'76349298'}]}];
             document.dispatchEvent(new Event('quant:locale'));
@@ -92,7 +109,16 @@ try {
         await page.waitForTimeout(500);
         console.log(await card.innerText());
         assert.match(await card.innerText(),lang==='zh-CN'?/待核验/:/Reconciling/);
+        assert.match(await card.innerText(),lang==='zh-CN'?/原生止盈已成交/:/Exchange take-profit filled/);
         await card.screenshot({path:'reports/r7-'+lang+'.png'});
+        await page.evaluate(()=>document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]').click());
+        const detail=page.locator('#portfolio-history > details').first();
+        await detail.waitFor();
+        await detail.evaluate(el=>{el.open=true;el.scrollIntoView({block:'center'});});
+        await page.waitForTimeout(500);
+        assert.match(await detail.innerText(),lang==='zh-CN'?/本地请求未成交/:/Local request unfilled/);
+        await detail.screenshot({path:'reports/s7-'+lang+'.png'});
+        await page.evaluate(()=>document.getElementById('tokenized-equities-tab').click());
     }
     assert.deepEqual(errors,[]);
 }finally{await browser.close();}

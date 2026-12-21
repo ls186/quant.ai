@@ -1,3 +1,4 @@
+import {nativeExitReceipt} from "./nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
 import { quantEnvironment } from "../quant/environment";
@@ -45,14 +46,19 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
       }
       state=filled>0 && requested>filled+1e-10?"partially_filled":"filled";
     }
-    if(state==="unfilled" && ((table==="quant_order_intents" && tables.has("quant_events")) || table==="tokenized_stock_contract_orders")){
-      const event=table==="tokenized_stock_contract_orders"?{payload:row.fill_evidence_json}:(await rows("SELECT payload FROM quant_events WHERE id=? AND symbol=? AND status='reconciled'","recovery:native-close:"+id,row.symbol))[0];
-      const proof=parse(event?.payload);
-      if(proof?.environment===env && proof.clientOrderId===id && proof.nativeOrderId)
-        {
-          const tp=(proof.nativeSource ?? proof.source)==="native_take_profit";
-          return {state:"filled",success:true,message:tp?"原生止盈已成交":"原生止损已成交",orderId:proof.nativeOrderId,quantity:proof.quantity,source:tp?"native_take_profit":"native_stop",intentState:"unfilled"};
-        }
+    if(state==="unfilled" && !row.order_id && row.action==="close"){
+      if(table==="quant_order_intents" && tables.has("quant_events")){
+        const native=await nativeExitReceipt(db,env,id,String(row.symbol),parse(row.context_json)?.position?.position_uid);
+        return native;
+      }
+      if(table==="tokenized_stock_contract_orders" && row.fill_evidence_json){
+        const proof=parse(row.fill_evidence_json);
+        if(proof?.environment!==env || proof.clientOrderId!==id || !proof.nativeOrderId ||
+            !["native_stop_triggered","native_take_profit"].includes(proof.source))return;
+        const tp=proof.source==="native_take_profit";
+        return {state:"filled",success:true,message:tp?"原生止盈已成交":"原生止损已成交",orderId:proof.nativeOrderId,
+          quantity:proof.quantity,source:tp?"native_take_profit":"native_stop",intentState:"unfilled"};
+      }
     }
     if(state==="aborted")state="failed";
     if(state==="expired")state="cancelled";
@@ -68,7 +74,8 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
           const gtx=d?.orderResult?.clientOrderId;
           const result=await lookup(gtx || d?.intentId,gtx?"llm_resting_orders":"quant_order_intents");
           if(!result)continue;
-          const status=gtx?(result.state==="open"?"placed":result.state):result.success?"reversal_exit":"reversal_exit_"+result.state;
+          const status=gtx?(result.state==="open"?"placed":result.state):
+            result.source || (result.state==="filled"?"reversal_exit":"reversal_exit_"+result.state);
           await rows("UPDATE midterm_trend_events SET status=?,reason=?,details_json=? WHERE id=? AND environment=? AND status='receipt_pending'",
             status,result.message,JSON.stringify({...d,receipt:result}),row.id,env);
         } catch {}
@@ -164,6 +171,9 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
             result=await lookup(id) || await lookup(id,"llm_resting_orders") || await lookup(id,"tokenized_stock_contract_orders") || await lookup(id,"tokenized_stock_resting_orders");
           }
           if(!result || result.state==="reconciling")continue;
+          for(const target of [inner,data,data.data]){
+            if(target?.reasonCode==="receipt_pending")delete target.reasonCode;
+          }
           Object.assign(inner,result);Object.assign(data,result);
           if(data.data?.state==="reconciling")Object.assign(data.data,result);
           await rows("UPDATE dashboard_trade_receipts SET response=?,http=? WHERE id=? AND response=?",JSON.stringify(data),result.success?200:409,row.id,row.response);

@@ -107,7 +107,7 @@ import { writeRejectionAudit } from "../../utils/auditUtils";
 import { alignOrderPrice, confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
 import { getReentryCooldownMinutes } from "../../utils/reentryCooldown";
 import { getExchangePositionSide } from "../../utils/logicalPositionMonitorUtils";
-import { clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
+import { validateExchangePositions, clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
 import { beginPositionActionIntent, reconcileLocalPositionsWithExchange, recordTradeReconciliation, updatePositionActionIntent } from "../../utils/tradeReconciliation";
 import { getMinHoldMs, releaseSymbolActionLock, tryAcquireSymbolActionLock } from "../../utils/monitoring";
 import { getEffectiveProtectionParams } from "../../services/riskConfigService";
@@ -5266,13 +5266,16 @@ export const closePositionTool = createTool({
             exitContext: tradeExitContext.getStore()?.metadata?.stage === "midterm_4h_tp1_2r" ? tradeExitContext.getStore() : undefined } });
       }
       closeOrderUncertain = true;
-      // The native stop can settle between the initial exposure read and the local stop.
-      if(legacyClose && targetPosition && quantEnvironment().exchange==="binance" &&
-          tradeExitContext.getStore()?.source==="stop_loss_monitor" && Math.abs(closeRequest.size)===quantity){
-        const fresh=await client.getPositions(2,{forceRefresh:true}).catch(()=>null);
-        if(Array.isArray(fresh) && fresh.every(p=>p.contract!==contract || Number(p.size)===0)){
+      // A protective order may win during journal preparation. Only a fresh, valid
+      // flat snapshot can suppress an exit. A read failure must not disable reduce-only.
+      if(targetPosition && !emergencyQuantClose){
+        const fresh=await client.getPositions(2,{forceRefresh:true}).then(rows=>{
+          validateExchangePositions(rows);
+          return rows;
+        }).catch(()=>null);
+        if(fresh && fresh.every(p=>Number(p.size)===0 || (p.contract && p.contract!==contract))){
           await updateQuantOrder(dbClient,quantCloseIntentId,"uncertain",undefined,"flat_before_local_stop");
-          throw Error("交易所已空仓，未重复发送本地止损，等待原生回执核验");
+          throw Error("交易所已空仓，未重复发送平仓委托，等待原生回执核验");
         }
       }
       let order;

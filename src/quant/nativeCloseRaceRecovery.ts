@@ -45,7 +45,6 @@ export async function recoverNativeCloseRace(
     contract = `${intent.symbol}_USDT`;
   const legacy =
     !!context.legacyClose &&
-    environment.exchange === "binance" &&
     !String(position?.opened_strategy).startsWith("multi_quant:") &&
     !context.multiTargetExit &&
     context.legacyClose.side === position?.side &&
@@ -57,8 +56,8 @@ export async function recoverNativeCloseRace(
   if (
     !position ||
     context.positionAddition ||
-    (environment.exchange !== "binance" && !near(Math.abs(request.size), Number(position.quantity))) ||
-    ((pool || context.positionCycleCandidateId) && (environment.exchange !== "binance" || legacy)) ||
+    ((pool || context.positionCycleCandidateId) && legacy) ||
+    (pool && environment.exchange === "gate") ||
     context.externalObservedOrder ||
     (!legacy &&
       !pool &&
@@ -85,11 +84,10 @@ export async function recoverNativeCloseRace(
   const halt = await getAccountHalt(db);
   if (!halt) throw new Error("原生全平竞态恢复要求账户保持熔断");
   // Binance may trigger after the local intent is written but before the exchange rejects the close.
-  const binance = environment.exchange === "binance";
+
   const emergency = context.emergency === true && halt.closeRequired && Date.parse(halt.triggeredAt) <= createdAt;
   const incidentAt = emergency ? createdAt : Date.parse(halt.triggeredAt);
   if (
-    binance &&
     !emergency &&
     (halt.reason !== `unknown_close_order:${intent.symbol}:${intent.client_order_id}` ||
       !Number.isSafeInteger(incidentAt) ||
@@ -105,8 +103,8 @@ export async function recoverNativeCloseRace(
   });
   if (observations.rows.length) throw new Error("未知平仓已有订单回报凭据，不能按原生全平竞态恢复");
   const verify = async (closeId: string, closed: { fills: ExecutionFill[]; quantity: number; timestamp: string }) => {
-    if (closed.fills.some((f) => f.timestamp > incidentAt && binance)) throw Error("原生成交晚于竞态边界");
-    const { order, algoId, takeProfit, stop } = await proveNativeExit(
+    if (closed.fills.some((f) => f.timestamp > incidentAt)) throw Error("原生成交晚于竞态边界");
+    const { nativeClientId, algoId, takeProfit, stop } = await proveNativeExit(
       client,
       environment.exchange,
       contract,
@@ -115,42 +113,38 @@ export async function recoverNativeCloseRace(
       closeId,
       closed,
       async (order) => {
-        let algoId = order.algoId;
-        if (binance) {
-          await initNativeProtectionJournal(db);
-          const { rows } = await db.execute({
-            sql: `SELECT order_id FROM native_protection_intents
-      WHERE client_id=? AND environment=? AND contract=? AND side=? AND created_at<=?`,
-            args: [
-              order.clientOrderId,
-              intent.environment,
-              contract,
-              String(position.side),
-              Math.min(...closed.fills.map((f) => f.timestamp)),
-            ],
-          });
-          algoId = rows[0]?.order_id;
-          if (!algoId) {
-            const row = (
-              await db.execute({
-                sql: "SELECT value FROM system_config WHERE key=?",
-                args: [`safety:native_tp:${contract}:${position.side}`],
-              })
-            ).rows[0];
-            const tp = context.nativeTpAtClose ?? JSON.parse(String(row?.value ?? "null"));
-            if (
-              tp?.environment === environment.id &&
-              tp.contract === contract &&
-              tp.side === position.side &&
-              typeof tp.id === "string" &&
-              tp.id &&
-              Date.parse(tp.updatedAt) <= Math.min(...closed.fills.map((f) => f.timestamp))
-            )
-              return { algoId: tp.id, takeProfit: true };
-          }
+        const okx = environment.exchange === "okx";
+        if (okx && !order.algoId) throw Error("OKX 实际成交缺少策略委托编号");
+        const firstFill = Math.min(...closed.fills.map((f) => f.timestamp));
+        await initNativeProtectionJournal(db);
+        const { rows } = await db.execute({
+          sql: `SELECT order_id,client_id,status FROM native_protection_intents
+            WHERE environment=? AND contract=? AND side=? AND created_at<=? AND ${okx ? "order_id" : "client_id"}=?`,
+          args: [environment.id, contract, String(position.side), firstFill, okx ? order.algoId : order.clientOrderId],
+        });
+        if (rows.length) {
+          if (rows.length !== 1 || !rows[0].order_id || !["verified", "closed"].includes(String(rows[0].status)))
+            throw Error("缺少唯一同账户原生保护凭据");
+          return { algoId: String(rows[0].order_id), parentClientId: String(rows[0].client_id), takeProfit: false };
         }
-        if (typeof algoId !== "string" || !algoId) throw new Error("缺少同账户原生止损委托编号");
-        return { algoId, takeProfit: false };
+        const row = (
+          await db.execute({
+            sql: "SELECT value FROM system_config WHERE key=?",
+            args: [`safety:native_tp:${contract}:${position.side}`],
+          })
+        ).rows[0];
+        const tp = context.nativeTpAtClose ?? JSON.parse(String(row?.value ?? "null"));
+        if (
+          tp?.environment !== environment.id ||
+          tp.contract !== contract ||
+          tp.side !== position.side ||
+          typeof tp.id !== "string" ||
+          !tp.id ||
+          !(Date.parse(tp.updatedAt) <= firstFill) ||
+          (okx && order.algoId !== tp.id)
+        )
+          throw Error("缺少同账户原生退出凭据");
+        return { algoId: tp.id, takeProfit: true };
       },
     );
     assertQuantEnvironment(intent.execution, intent.environment);
@@ -161,14 +155,14 @@ export async function recoverNativeCloseRace(
       side: position.side,
       pool: !!pool,
       protection: stop,
-      kind: binance ? "binance_native_close_race" : "native_close_preceded_missing_close",
+      kind: `${environment.exchange}_native_close_race`,
       clientOrderId: intent.client_order_id,
       environment: intent.environment,
-      ...(binance ? { haltTriggeredAt: halt.triggeredAt } : {}),
+      haltTriggeredAt: halt.triggeredAt,
       positionUid: position.position_uid,
       nativeOrderId: closeId,
       nativeAlgoId: algoId,
-      nativeClientOrderId: order.clientOrderId,
+      nativeClientOrderId: nativeClientId,
       quantity: closed.quantity,
       fillIds: closed.fills.map((f) => f.id),
       closedAt: closed.timestamp,
@@ -276,7 +270,7 @@ export async function recoverNativeCloseRace(
         args: [proof.checkedAt, intent.client_order_id],
       });
     };
-    return Object.assign(finalize, { source });
+    return { finalize, source };
   };
   const locals = (
     await db.execute({
@@ -371,7 +365,7 @@ export async function recoverNativeCloseRace(
     multiplier: Number(info.quantoMultiplier ?? info.quanto_multiplier),
   });
   if (ledger.quantity !== 0 || !ledger.closeOrders.size) throw new Error("原生全平竞态缺少唯一完整全平成交");
-  if (!binance && (opens.length !== 1 || ledger.closeOrders.size !== 1)) return false;
+
   const [closeId, closed] = [...ledger.closeOrders].at(-1)!;
   if (
     legacy &&
@@ -380,10 +374,7 @@ export async function recoverNativeCloseRace(
       !near(Number(context.legacyClose!.multiplier), Number(info.quantoMultiplier ?? info.quanto_multiplier)))
   )
     throw Error("原生退出仓位成本或乘数不一致");
-  if (
-    !near(closed.quantity, Number(position.quantity)) ||
-    closed.fills.some((f) => f.timestamp > (binance ? incidentAt : createdAt))
-  )
+  if (!near(closed.quantity, Number(position.quantity)) || closed.fills.some((f) => f.timestamp > incidentAt))
     throw new Error("原生全平成交时间不符合本次平仓竞态");
   const booked = (
     await db.execute({
@@ -423,7 +414,7 @@ export async function recoverNativeCloseRace(
       exchangeSize: 0,
       expectedOrder: { id: closeId, type: "close", quantity: closed.quantity },
       closedQuantReplay: locals.length === 0,
-      nativeRace: { candidateId: context.positionCycleCandidateId, finish },
+      nativeRace: { candidateId: context.positionCycleCandidateId, source: finish.source, finish: finish.finalize },
     });
     if (!result.settled) throw Error(result.reason);
     return true;
@@ -493,7 +484,7 @@ export async function recoverNativeCloseRace(
         String(position.opened_strategy),
       ],
     });
-    await finish(tx);
+    await finish.finalize(tx);
     await tx.commit();
   } finally {
     tx.close();

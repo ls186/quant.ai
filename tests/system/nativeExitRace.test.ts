@@ -1,3 +1,6 @@
+import { gateProtectiveStop, okxProtectiveStop } from "../../src/services/protectiveStopDetails";
+import { syncBusinessReceipts, recordPendingExecution } from "../../src/services/receiptSync";
+import { reconcileExitReceipt } from "../../src/portfolio/recovery";
 import { freezePositionPoolClose } from "../../src/quant/positionPoolProof";
 import { captureEmergencyPool } from "../../src/quant/emergencyPool";
 import "./helpers/safetyPreload.mjs";
@@ -16,16 +19,35 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-const env = quantEnvironment(),
-  t = Date.now() - 600000,
+const t = Date.now() - 600000,
   id = "q" + "1".repeat(24);
 const iso = (offset: number) => new Date(t + offset).toISOString();
-for (const kind of ["legacy", "quant", "candidate", "pool", "multi", "emergency", "equity", "equityTP"]) {
+for (const kind of [
+  "legacy",
+  "quant",
+  "candidate",
+  "pool",
+  "multi",
+  "emergency",
+  "equity",
+  "equityTP",
+  "gate",
+  "okx",
+  "gateTP",
+  "okxTP",
+]) {
+  const exchange = kind.startsWith("gate") ? "gate" : kind.startsWith("okx") ? "okx" : "binance";
+  Object.assign(process.env, {
+    EXCHANGE: exchange,
+    [exchange.toUpperCase() + "_USE_TESTNET"]: "true",
+    TRADING_ACCOUNT_ID: "offline",
+  });
+  const env = quantEnvironment();
   const equity = kind.startsWith("equity"),
     pool = kind === "multi" || kind === "pool" || kind === "emergency",
-    tp = kind === "legacy" || kind === "equityTP";
+    tp = kind === "legacy" || kind.endsWith("TP");
   const contract = equity ? "TSLA_USDT" : "BTC_USDT";
-  const missing = new OrderLookupNotFoundError("binance", contract, id);
+  const missing = new OrderLookupNotFoundError(exchange, contract, id);
   const db = createClient({
     url: "file:" + join(mkdtempSync(join(tmpdir(), "native-race-")), "test.db").replaceAll("\\", "/"),
   });
@@ -157,7 +179,7 @@ for (const kind of ["legacy", "quant", "candidate", "pool", "multi", "emergency"
       for (const uid of pool ? ["u", "v"] : ["u"])
         await db.execute({
           sql: `INSERT INTO positions(position_uid,exchange,symbol,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,side,entry_order_id,opened_at,opened_strategy,intent_note,risk_profile,time_horizon)
-   VALUES(?,'binance','BTC',?,100,99,0,0,2,'long',?,?,?,?,?,?)`,
+   VALUES(?,'${exchange}','BTC',?,100,99,0,0,2,'long',?,?,?,?,?,?)`,
           args: [
             uid,
             uid === "v" ? 4 : pool ? 8 : 12,
@@ -201,7 +223,8 @@ for (const kind of ["legacy", "quant", "candidate", "pool", "multi", "emergency"
         });
       const rows = (await db.execute("SELECT * FROM positions ORDER BY position_uid")).rows;
       const context: any = { position: rows[0] };
-      if (kind === "legacy") context.legacyClose = { side: "long", quantity: 12, entryPrice: 100, multiplier: 1 };
+      if (kind === "legacy" || exchange !== "binance")
+        context.legacyClose = { side: "long", quantity: 12, entryPrice: 100, multiplier: 1 };
       if (kind === "candidate") context.positionCycleCandidateId = "candidate";
       if (pool) {
         await db.execute("UPDATE trades SET pnl=-2.012,fee=.012 WHERE order_id='3'");
@@ -236,24 +259,130 @@ for (const kind of ["legacy", "quant", "candidate", "pool", "multi", "emergency"
       const run = () => recoverNativeCloseRace(db, client, intent, missing);
       assert.equal(await recoverNativeCloseRace(db, client, { ...intent, order_id: "known" }, missing), false);
       assert.equal(await recoverNativeCloseRace(db, client, intent, new Error("timeout")), false);
-      if (tp) {
+      if (tp && exchange === "binance") {
         stop.takeProfitMarket = false;
         await assert.rejects(run, /交叉核验/);
         stop.takeProfitMarket = true;
+      }
+      if (exchange !== "binance") {
+        let child = "other";
+        const original = client.getOrder;
+        client.getOrder = async () =>
+          exchange === "okx"
+            ? { ...(await original()), algoId: "algo", clientOrderId: "" }
+            : {
+                ...(await original()),
+                positionSide: "LONG",
+                auto_size: "close_long",
+                size: "0",
+                filled: "0",
+                left: "0",
+                price: "0",
+                tif: "IOC",
+                status: "finished",
+                finish_as: "filled",
+              };
+        client.getProtectiveStop = async () =>
+          exchange === "okx"
+            ? okxProtectiveStop(
+                [
+                  {
+                    algoId: "algo",
+                    instId: "BTC-USDT-SWAP",
+                    state: "effective",
+                    posSide: "long",
+                    side: "sell",
+                    ordType: tp ? "trigger" : "conditional",
+                    triggerPx: "110",
+                    triggerPxType: "mark",
+                    sz: "12",
+                    orderPx: "-1",
+                    reduceOnly: true,
+                    slOrdPx: "-1",
+                    slTriggerPxType: "mark",
+                    closeFraction: tp ? "" : "1",
+                    actualSz: "12",
+                    triggerTime: t + 3000,
+                    algoClOrdId: "native",
+                    ordIdList: [child],
+                  },
+                ],
+                contract,
+                "algo",
+              )
+            : gateProtectiveStop(
+                {
+                  id: "algo",
+                  status: "finished",
+                  finish_as: "succeeded",
+                  trade_id: child,
+                  order_type: "close-long-position",
+                  trigger: { price_type: 1, strategy_type: 0, rule: tp ? 1 : 2 },
+                  initial: { contract, size: 0, auto_size: "close_long", price: "0", tif: "ioc", text: "t-native" },
+                },
+                contract,
+                "algo",
+              );
+        await assert.rejects(run, /交叉核验/);
+        child = "4";
       }
       client.getOrderByClientId = async () => ({});
       await assert.rejects(run, /已可查询/);
       client.getOrderByClientId = async () => {
         throw missing;
       };
+      client.getOpenConditionalOrders = async () => [{ id: "live" }];
+      await assert.rejects(run, /挂单/);
+      client.getOpenConditionalOrders = async () => [];
+      client.getPositions = async () => [{ contract, size: 12 }];
+      await assert.rejects(run, /空仓|归零/);
+      client.getPositions = async () => [];
       assert.equal(await run(), true);
       assert.equal((await db.execute("SELECT * FROM positions")).rows.length, 0);
+      if (kind === "quant") {
+        const audit = (await db.execute("SELECT payload FROM quant_events WHERE id='exit:live:u:4'")).rows[0];
+        assert.equal(JSON.parse(String(audit.payload)).exitContext.reason, "native_stop");
+      }
       if (kind === "candidate")
         assert.equal(
           (await db.execute("SELECT status FROM position_cycle_candidates")).rows[0].status,
           "closed_feedback",
         );
       await operationalRecoveryProof(db, halt as any);
+      if (kind === "legacy" || kind === "pool" || exchange !== "binance") {
+        await db.executeMultiple(`
+          CREATE TABLE IF NOT EXISTS ai_portfolio_actions(cycle_id,target,action,intent_id,status,receipt,updated);
+          CREATE TABLE IF NOT EXISTS ai_portfolio_cycles(id,environment,status,updated);
+          INSERT INTO ai_portfolio_cycles VALUES('c','${env.id}','check_required',0);
+          INSERT INTO ai_portfolio_actions VALUES('c','position:u','reduce','${id}','check_required','{"quantity":0,"reasonCode":"receipt_pending"}',0);
+          CREATE TABLE IF NOT EXISTS midterm_trend_events(id,environment,status,reason,details_json);
+          INSERT INTO midterm_trend_events VALUES('r','${env.id}','receipt_pending','','{"intentId":"${id}"}');
+          CREATE TABLE dashboard_trade_receipts(id,http,response);
+          INSERT INTO dashboard_trade_receipts VALUES('d',202,'{"receiptEnvironment":"${env.id}","state":"reconciling","intentId":"${id}"}');
+        `);
+        await recordPendingExecution(db, "trailing_stop", "BTC", "u", { quantOrderIntentId: id });
+        const action = (await db.execute("SELECT * FROM ai_portfolio_actions")).rows[0];
+        await reconcileExitReceipt(db, env.id, action, async () => true);
+        await syncBusinessReceipts(db, client);
+        await syncBusinessReceipts(db, client);
+        const source = tp ? "native_take_profit" : "native_stop";
+        const recovered = (await db.execute("SELECT * FROM ai_portfolio_actions")).rows[0];
+        assert.equal(recovered.status, "settled");
+        const manual = (await db.execute("SELECT * FROM dashboard_trade_receipts")).rows[0];
+        assert.equal(manual.http, 200);
+        for (const raw of [
+          manual.response,
+          recovered.receipt,
+          (await db.execute("SELECT market_analysis FROM agent_decisions")).rows[0].market_analysis,
+        ]) {
+          const receipt = JSON.parse(String(raw));
+          assert.equal(receipt.source, source);
+          assert.equal(receipt.quantity, pool ? 8 : 12);
+          assert.equal(receipt.orderId, "4");
+          assert.equal(receipt.intentState, "unfilled");
+        }
+        assert.equal((await db.execute("SELECT status FROM midterm_trend_events")).rows[0].status, source);
+      }
       if (pool) {
         await assert.rejects(db.execute("UPDATE quant_pool_fill_allocations SET quantity=0"), /immutable/);
         await db.execute("UPDATE trades SET quantity=0 WHERE order_id='4'");

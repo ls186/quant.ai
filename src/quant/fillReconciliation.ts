@@ -35,7 +35,7 @@ export async function settleOwnedPositionChange(input: {
   expectedOrder?: { id: string; type: "open" | "close"; quantity: number };
   /** A recovered entry can already have a fully settled exit; verify it without recreating the position. */
   closedQuantReplay?: boolean;
-  nativeRace?: {candidateId?:string; finish:(tx:Pick<Client,"execute">)=>Promise<void>};
+  nativeRace?: {candidateId?:string; source:string; finish:(tx:Pick<Client,"execute">)=>Promise<void>};
   /** Exact immutable bridge checkpoint authorizes recovery of a sole non-quant logical position. */
   bridgeRecovery?: BridgeSettlementIdentity;
 }): Promise<{ handled: boolean; settled: boolean; reason: string; transitionFeedbackCount?: number }> {
@@ -226,7 +226,8 @@ export async function settleOwnedPositionChange(input: {
             closedQuantity: qty, remaining: Math.max(0, quantityBefore - qty), pnl, timestamp });
         }
         const audit = quantCloseStatement({ position, orderId, price, quantity: qty, remaining, pnl, fee, fillIds: group.map(f => f.id), occurredAt: timestamp,
-          exitContext: context || { source: "exchange", reason: "exchange_close" } });
+          exitContext: input.nativeRace && input.expectedOrder?.id===orderId
+            ? {source:"exchange",reason:input.nativeRace.source} : context || { source: "exchange", reason: "exchange_close" } });
         if (quantPosition && !audit) throw new Error("量化平仓缺少审计归属");
         if (audit && closedReplay) {
           if (typeof audit === "string" || !Array.isArray(audit.args)) throw new Error("量化退出事件格式无效");

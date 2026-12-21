@@ -1,3 +1,4 @@
+import {nativeExitReceipt} from "../services/nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { quantEnvironment } from "../quant/environment";
@@ -574,6 +575,7 @@ export async function reconcileExitReceipt(
 	const intentId = row.intent_id ? String(row.intent_id) : (typeof receipt.intentId === "string" && receipt.intentId ? receipt.intentId : "");
 	let orderId = String(receipt.orderId || "");
 	let symbol = "";
+  let native: Awaited<ReturnType<typeof nativeExitReceipt>>;
 	if (intentId) {
 		const intent = (await db.execute({
 			sql: `SELECT status,order_id,symbol FROM quant_order_intents
@@ -582,7 +584,11 @@ export async function reconcileExitReceipt(
 			args:[intentId,env,uid],
 		})).rows[0];
 		if (!intent || (orderId && orderId !== String(intent.order_id))) return;
-		if (intent.status === "unfilled" || intent.status === "aborted") {
+		if(intent.status==="unfilled" && !intent.order_id){
+      native=await nativeExitReceipt(db,env,intentId,String(intent.symbol),uid);
+      if(!native)return;
+    }
+    if (!native && (intent.status === "unfilled" || intent.status === "aborted")) {
 			if (Number(receipt.quantity)>0) return;
 			const now = Date.now();
 			await db.batch([{
@@ -597,8 +603,8 @@ export async function reconcileExitReceipt(
 			}], "write");
 			return;
 		}
-		if (intent.status !== "completed") return;
-		orderId = String(intent.order_id || "");
+		if (!native && intent.status !== "completed") return;
+    orderId = String(native?.orderId || intent.order_id || "");
 		symbol = String(intent.symbol);
 	} else if (!(Number(receipt.quantity)>0)) return;
 	if (!orderId) return;
@@ -609,11 +615,11 @@ export async function reconcileExitReceipt(
 	const trade = trades[0];
 	if (trades.length !== 1 || (symbol && symbol !== trade.symbol)) return;
 	const quantity = Number(trade.quantity);
-	if (!Number.isFinite(quantity) || quantity <= 0 || (receipt.quantity != null &&
+	if (!Number.isFinite(quantity) || quantity <= 0 || (receipt.quantity != null && !(native && receipt.quantity===0) &&
 		(!Number.isFinite(Number(receipt.quantity)) || Math.abs(Number(receipt.quantity)-quantity)>quantity*1e-8))) return;
 	if (!await protectedBook(uid)) return;
 	const now = Date.now();
-	const evidence = JSON.stringify({...receipt,orderId,quantity,price:trade.price,fee:trade.fee,pnl:trade.pnl});
+	const evidence = JSON.stringify({...receipt,...native,reasonCode:native?undefined:receipt.reasonCode,orderId,quantity,price:trade.price,fee:trade.fee,pnl:trade.pnl});
 	await db.batch([{
 		sql: `UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=?
 		      WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ? AND receipt IS ?`,

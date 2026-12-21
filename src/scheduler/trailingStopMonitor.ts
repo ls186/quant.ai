@@ -1,3 +1,4 @@
+import {recordPendingExecution} from "../services/receiptSync";
 import { checkTrailingStop, nextTrailingConfirmation } from "../quant/exitRuleMath";
 export { checkTrailingStop } from "../quant/exitRuleMath";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
@@ -196,6 +197,10 @@ async function executeTrailingStopClose(
       force: true,
     }));
     if (!res?.success) {
+      if(res?.state==="reconciling" && res.quantOrderIntentId){
+        await recordPendingExecution(dbClient,"trailing_stop",symbol,positionUid,res,stage);
+        return false;
+      }
       logger.warn(`${symbol} 移动止盈平仓未成功: ${res?.message || res?.error || "未知错误"}`);
       return false;
     }

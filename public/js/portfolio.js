@@ -298,7 +298,16 @@
 		const issue = ["rejected","failed","uncertain","check_required","expired","released"].includes(c.status);
 		const filled = c.actions?.some(a=>a.status==="settled" || a.status==="partially_filled") || ["settled","partially_filled"].includes(c.status);
 		const group = issue ? "issue" : c.status==="resting" ? "pending" : filled ? "filled" : "review";
-		const head = q ? [q.symbol,label(q.side),selected.execution==="gtx"?"GTX":"IOC"].join(" · ")
+		const nativeLabels=(c.actions||[]).flatMap(a=>{
+            try{
+                const r=typeof a.receipt==="string"?JSON.parse(a.receipt):a.receipt;
+                if(a.status!=="settled" || r?.intentState!=="unfilled")return [];
+                const label=window.tradeReceiptLabel(r.state,r.source);
+                const symbol=c.holdings?.find(p=>"position:"+p.uid===a.target)?.symbol;
+                return label?[[symbol,label].filter(Boolean).join(" ")]:[];
+            }catch{return [];}
+        });
+        const head = nativeLabels.length ? nativeLabels.join(" · ") : q ? [q.symbol,label(q.side),selected.execution==="gtx"?"GTX":"IOC"].join(" · ")
 			: exit ? [c.holdings?.find(p=>p.uid===exit.positionUid)?.symbol,label(exit.action)].join(" ")
 			: change ? label(change.action) : !plan ? label(c.reason || c.status)
 			: plan.preferred==="cash" ? text("保留现金") : text("维持组合");
@@ -492,7 +501,11 @@
 			const tags=[
 				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed"].includes(act.status)?"is-danger":["uncertain","check_required"].includes(act.status)?"is-warn":"is-cyan",text:label(act.status==="settled" && ["reduce","close"].includes(act.action) ? "filled" : act.status),raw:act.status},
 			];
-			if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
+			if(act.status==="settled" && r.intentState==="unfilled" && ["native_stop","native_take_profit"].includes(r.source)){
+                tags[0].text=window.tradeReceiptLabel("filled",r.source);
+                tags.push({cls:"is-muted",text:text("本地请求未成交")});
+            }
+            if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
 			if(r.reasonCode) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
 			const meta=[
 				r.limit && text("挂单价")+" "+num(r.limit,4),

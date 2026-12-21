@@ -144,7 +144,7 @@
           let label = states[e.status] || '工具记录';
           if (e.toolName) label = e.toolName + ' · ' + (e.isError || e.output?.success === false ? '工具返回失败' : e.output === undefined ? '尚无返回结果' : '已记录返回结果');
           if (e.status === 'returned' && typeof e.result?.success === 'boolean') label = e.result.success ? '工具返回成功' : '工具返回失败';
-          const receipt=window.tradeReceiptLabel(e.output?.state || e.result?.state || e.status);
+          const receipt=window.tradeReceiptLabel(e.result?.recovered ? e.result.state : e.output?.state || e.result?.state || e.status,e.result?.source);
           if(receipt)label=receipt;
           const detailText = receipt ? e.positionUid : e.reason || e.message || e.result?.message;
           const entryLine = node('p', label);

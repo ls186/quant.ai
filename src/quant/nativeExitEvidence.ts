@@ -18,7 +18,7 @@ export async function proveNativeExit(
   closed: { quantity: number; fills: ExecutionFill[] },
   resolve: (
     order: Awaited<ReturnType<IExchangeClient["getOrder"]>>,
-  ) => Promise<{ algoId: string; takeProfit: boolean }>,
+  ) => Promise<{ algoId: string; takeProfit: boolean; parentClientId?: string }>,
 ) {
   const binance = exchange === "binance";
   if (
@@ -38,48 +38,89 @@ export async function proveNativeExit(
   )
     throw Error("原生退出成交数量或方向不一致");
   const order = await client.getOrder(closeId, contract);
+  const gate = exchange === "gate";
+  const gateZero = gate && Number(order.size) === 0;
+  if (
+    gate &&
+    (order.status !== "finished" ||
+      (order.finish_as ?? order.finishAs) !== "filled" ||
+      order.reduceOnly !== true ||
+      Number(order.price) !== 0 ||
+      String(order.tif).toLowerCase() !== "ioc" ||
+      Number(order.left) !== 0 ||
+      (gateZero && (order.autoSize ?? order.auto_size) !== "close_" + side))
+  )
+    throw Error("Gate 全平子订单缺少终态或方向证据");
+  // Gate close-all uses a zero requested size. The signed size comes only from
+  // the full-lifetime ledger; verify its parent trade_id below before settlement.
+  const size = side === "long" ? -closed.quantity : closed.quantity;
+  if (
+    gateZero &&
+    [order.filled, order.filledSize, order.executedQty].some(
+      (q) => q != null && Number(q) !== 0 && !near(Math.abs(Number(q)), closed.quantity),
+    )
+  )
+    throw Error("Gate 全平成交数量冲突");
   const observed = inspectRecoveryOrder(
-    order,
-    { contract, size: side === "long" ? -closed.quantity : closed.quantity, reduceOnly: true, price: 0 },
+    gateZero ? { ...order, size, filled: closed.quantity } : order,
+    { contract, size, reduceOnly: true, price: 0 },
     closeId,
   );
   if (
     (binance && (order.closePosition !== true || order.reduceOnly !== true)) ||
     !observed.isTerminal ||
     !near(observed.filledSize, closed.quantity) ||
-    order.positionSide !== side ||
-    typeof order.clientOrderId !== "string" ||
-    !order.clientOrderId ||
+    String(order.positionSide).toLowerCase() !== side ||
     order.clientOrderId === missingId ||
-    order.orderType !== "market"
+    (exchange !== "okx" && (typeof order.clientOrderId !== "string" || !order.clientOrderId)) ||
+    (!gate && order.orderType !== "market")
   )
-    throw new Error("实际全平订单未证实属于独立的原生保护单");
-  const { algoId, takeProfit } = await resolve(order);
+    throw Error("实际全平订单未证实属于独立的原生保护单");
+  const { algoId, takeProfit, parentClientId } = await resolve(order);
+
   if (!algoId) throw Error("缺少原生保护委托编号");
-  const stop = await client.getProtectiveStop?.(contract, algoId);
+  const stop = await client.getProtectiveStop?.(
+    contract,
+    algoId,
+    exchange === "okx" && takeProfit ? "trigger" : "conditional",
+  );
+  const nativeClientId = parentClientId ?? (exchange === "okx" ? stop?.execution?.clientOrderId : order.clientOrderId);
+  if (!nativeClientId || nativeClientId === missingId) throw Error("缺少独立的原生保护标识");
   if (
     !stop ||
     stop.id !== algoId ||
     stop.contract !== contract ||
     stop.side !== side ||
     stop.active !== false ||
-    !stop.closeAll
+    (!stop.closeAll && !(exchange === "okx" && takeProfit && stop.takeProfitMarket))
   )
     throw new Error("实际全平订单的原生保护终态未核验");
   if (
-    binance &&
-    (stop.unresolvedTrigger ||
-      !stop.markPrice ||
-      !(takeProfit ? stop.takeProfitMarket : stop.stopMarket) ||
-      !stop.reduceOnly ||
-      stop.execution?.orderId !== closeId ||
-      stop.execution.clientOrderId !== order.clientOrderId ||
-      !near(stop.execution.quantity, closed.quantity) ||
-      !Number.isSafeInteger(stop.execution.triggeredAt) ||
-      stop.execution.triggeredAt <= 0 ||
-      closed.fills.some((f) => f.timestamp < stop.execution!.triggeredAt))
+    stop.unresolvedTrigger ||
+    !stop.markPrice ||
+    !(takeProfit ? stop.takeProfitMarket : stop.stopMarket) ||
+    !stop.reduceOnly
   )
-    throw new Error("币安原生保护单与实际成交单无法交叉核验");
+    throw Error("原生保护类型无法交叉核验");
+  if (gate) {
+    if (
+      !stop.gateChild ||
+      stop.gateChild.orderId !== closeId ||
+      stop.gateChild.clientOrderId !== nativeClientId ||
+      order.clientOrderId !== nativeClientId ||
+      (order.auto_order_id && String(order.auto_order_id) !== algoId)
+    )
+      throw Error("Gate 触发单与实际成交无法交叉核验");
+  } else if (
+    (exchange === "okx" && order.algoId !== algoId) ||
+    stop.execution?.orderId !== closeId ||
+    stop.execution.clientOrderId !== nativeClientId ||
+    !near(stop.execution.quantity, closed.quantity) ||
+    !Number.isSafeInteger(stop.execution.triggeredAt) ||
+    stop.execution.triggeredAt <= 0 ||
+    closed.fills.some((f) => f.timestamp < stop.execution!.triggeredAt)
+  )
+    throw Error("原生保护单与实际成交单无法交叉核验");
   const flat = async () => {
     if (!client.getOpenConditionalOrders) throw new Error("原生全平竞态缺少条件单核验能力");
     const orders = await client.getOpenOrders(contract),
@@ -113,5 +154,5 @@ export async function proveNativeExit(
   }
   if (!stillMissing) throw new Error("未知平仓回报已可查询，请走正常订单恢复");
   await flat();
-  return { order, algoId, takeProfit, stop };
+  return { order, algoId, takeProfit, stop, nativeClientId };
 }

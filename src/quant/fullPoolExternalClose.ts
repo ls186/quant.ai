@@ -201,7 +201,7 @@ export async function settleFullPoolExternalClose(
 	client: FullPoolClient,
 	locals: Row[],
 	afterSettlement?: (tx: Pick<Client,"execute">) => Promise<void>,
-  race?: {missingId:string; verify:(plan:PositionPoolSnapshot, exits:ExecutionFill[])=>Promise<(tx:Pick<Client,"execute">)=>Promise<void>>},
+  race?: {missingId:string; verify:(plan:PositionPoolSnapshot, exits:ExecutionFill[])=>Promise<{source:string;finalize:(tx:Pick<Client,"execute">)=>Promise<void>}>},
 ) {
 	locals = [...locals].sort((a, b) =>
 		String(a.position_uid).localeCompare(String(b.position_uid)),
@@ -423,7 +423,7 @@ export async function settleFullPoolExternalClose(
 				costBasis,
 				exitContext: {
 					source: "external_reconciliation",
-					reason: "full_pool_external_close",
+					reason: finishRace?.source ?? "full_pool_external_close",
 				},
 			});
 			if (
@@ -531,7 +531,7 @@ export async function settleFullPoolExternalClose(
 		);
 		}
 		assertQuantEnvironment(plan.environment.network, plan.environment.id);
-		if(finishRace) await finishRace(tx);
+		if(finishRace) await finishRace.finalize(tx);
 		if (afterSettlement) await afterSettlement(tx);
 		await tx.commit();
 	} finally {

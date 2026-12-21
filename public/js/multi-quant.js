@@ -3,7 +3,7 @@
  const labels = {trend_pullback:'趋势回踩',range_reversion:'均值回归',minute_scalp:'分钟剥头皮',volatility_breakout:'放量突破',all:'周期评估',ai_selector:'AI 选策略',portfolio:'组合风控',paper:'影子验证',testnet:'测试网',live:'正式盘',pending:'待确认',opened:'已开仓',evaluated:'已评估',blocked:'已拦截',error:'异常',closed:'已平仓',reduced:'已减仓',rolled_back:'成交后回滚',config_infeasible:'配置不可行',risk_config_observed:'风控参数快照'};
  const statusLabel = status => labels[status] || '其他状态';
  const symbolLabel = symbol => symbol === '*' ? '全部币种' : symbol;
- const exitLabels={stop_loss:'策略止损',risk_stop:'风险保护止损',take_profit:'策略止盈',max_holding:'持仓到期',protective_stop:'附加止损保护',trailing_stop:'移动止盈保护',partial_profit:'分批止盈',dynamic_reduce:'动态减仓',loss_reduce_recovery_exit:'减仓后回本退出',low_efficiency_exit:'低效持仓退出',post_fill_slippage_rollback:'成交后风险回滚',requested_close:'主动平仓',exchange_close:'交易所成交退出',scalp_15m_reversal:'15分钟反转退出'};
+ const exitLabels={native_stop:'原生止损已成交',native_take_profit:'原生止盈已成交',stop_loss:'策略止损',risk_stop:'风险保护止损',take_profit:'策略止盈',max_holding:'持仓到期',protective_stop:'附加止损保护',trailing_stop:'移动止盈保护',partial_profit:'分批止盈',dynamic_reduce:'动态减仓',loss_reduce_recovery_exit:'减仓后回本退出',low_efficiency_exit:'低效持仓退出',post_fill_slippage_rollback:'成交后风险回滚',requested_close:'主动平仓',exchange_close:'交易所成交退出',scalp_15m_reversal:'15分钟反转退出'};
  const executionReasons = {
   quant_entry_estimate_rejected:'入场价格估算未达标',
   quant_entry_quote_stale:'入场报价已过期或无效',

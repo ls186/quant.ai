@@ -1420,7 +1420,7 @@
                     await refreshAllViews();
                     return;
                 }
-                const respMsg = window.tradeReceiptLabel(receipt) || res.data?.message || res.data?.result?.message || res.data?.error;
+                const respMsg = window.tradeReceiptLabel(receipt,res.data?.source || res.data?.result?.source) || res.data?.message || res.data?.result?.message || res.data?.error;
                 if (!res.ok || !res.data?.success) {
                     const errText = formatApiError(respMsg, '减仓执行失败');
                     setStatus(errText, 'error');

@@ -182,7 +182,7 @@ export async function prepareQuantOrder(db: Client, input: {
   const context={...input.context,...(input.action==="open"?{discovery:discoveryLink(input.symbol)}:{})};
   // The live TP cache may be cleared as soon as the child executes.
   delete context.nativeTpAtClose;
-  if(input.action==="close" && env.exchange==="binance" && context.position?.side){
+  if(input.action==="close" && context.position?.side){
     const contract=input.request.contract,side=String(context.position.side);
     const row=(await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[`safety:native_tp:${contract}:${side}`]})).rows[0];
     if(row){
