@@ -37,7 +37,7 @@ interface RawOrderBookLevel {
 
 const obCache: Map<
 	string,
-	{ ts: number; bids: OrderBookLevel[]; asks: OrderBookLevel[]; inflight?: Promise<{ bids: OrderBookLevel[]; asks: OrderBookLevel[] }> }
+	{ ts: number; jitterFactor: number; bids: OrderBookLevel[]; asks: OrderBookLevel[]; inflight?: Promise<{ bids: OrderBookLevel[]; asks: OrderBookLevel[] }> }
 > = new Map();
 
 export async function getOrderBookStats(
@@ -60,7 +60,10 @@ async function loadOrderBookStats(symbol: string, depth: number, cacheTtlMs: num
 	let asks: OrderBookLevel[] = [];
 
 	const cached = obCache.get(cacheKey);
-	if (cached && now - cached.ts < cacheTtlMs) {
+	// Early-refresh jitter in [0.8, 1.0] * cacheTtlMs prevents 30-symbol thundering-herd
+	// refreshes without ever serving data older than cacheTtlMs.
+	const effectiveTtlMs = cacheTtlMs > 0 ? cacheTtlMs * (cached?.jitterFactor ?? 1) : 0;
+	if (cached && now - cached.ts < effectiveTtlMs) {
 		bids = cached.bids.slice(0, depth);
 		asks = cached.asks.slice(0, depth);
 	} else if (cached?.inflight) {
@@ -87,10 +90,10 @@ async function loadOrderBookStats(symbol: string, depth: number, cacheTtlMs: num
 					(a: OrderBookLevel) =>
 						Number.isFinite(a.price) && Number.isFinite(a.size),
 				);
-			obCache.set(cacheKey, { ts: Date.now(), bids: nextBids, asks: nextAsks });
+			obCache.set(cacheKey, { ts: Date.now(), jitterFactor: 0.8 + Math.random() * 0.2, bids: nextBids, asks: nextAsks });
 			return { bids: nextBids, asks: nextAsks };
 		})();
-		obCache.set(cacheKey, { ts: cached?.ts ?? 0, bids: cached?.bids || [], asks: cached?.asks || [], inflight });
+		obCache.set(cacheKey, { ts: cached?.ts ?? 0, jitterFactor: cached?.jitterFactor ?? 1, bids: cached?.bids || [], asks: cached?.asks || [], inflight });
 		try {
 			const fresh = await inflight;
 			bids = fresh.bids.slice(0, depth);

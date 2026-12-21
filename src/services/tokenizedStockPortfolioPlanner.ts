@@ -983,9 +983,13 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		["ibs_rsi2_daily", "crypto_proxy_zscore"].includes(inferHoldingStrategy(pos)),
 	).map(pos => pos.contract));
 	const hourlySeriesByBase = new Map<string, unknown[]>();
-	for (const h of holdings) {
-		const hCandles = await historyClient.getFuturesCandles(h.contract, "1h", managementHistory.has(h.contract) ? 650 : 80).catch(() => []);
-		hourlySeriesByBase.set(h.contract.replace(/_USDT$/, ""), hCandles);
+	if (holdings.length > 0) {
+		await Promise.all(
+			holdings.map(async (h) => {
+				const hCandles = await historyClient.getFuturesCandles(h.contract, "1h", managementHistory.has(h.contract) ? 650 : 80).catch(() => []);
+				hourlySeriesByBase.set(h.contract.replace(/_USDT$/, ""), hCandles);
+			}),
+		);
 	}
 
 	const candidates: UsEquityCandidateMetric[] = [];
@@ -995,19 +999,44 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const tickBySymbol: Record<string, number> = {};
 	const metadata=new Map<string,Awaited<ReturnType<IExchangeClient["getContractInfo"]>>>();
 
+	// Bounded 4-way concurrent prefetch across entry contracts to prevent linear latency
+	// growth when the US equity universe scales, while keeping evaluation order deterministic.
+	const EQUITY_FETCH_CONCURRENCY = 4;
+	const prefetchedMarket = new Map<
+		string,
+		{
+			data?: [any, any, any, any, any, any];
+			error?: unknown;
+		}
+	>();
+	for (let i = 0; i < entryContracts.length; i += EQUITY_FETCH_CONCURRENCY) {
+		const chunk = entryContracts.slice(i, i + EQUITY_FETCH_CONCURRENCY);
+		await Promise.all(
+			chunk.map(async (item) => {
+				try {
+					const candle1hLimit = needLong1hHistory ? 650 : 180;
+					const holdingHistory = managementHistory.has(item.contract) ? hourlySeriesByBase.get(item.baseSymbol) : undefined;
+					const data = await Promise.all([
+						tickerFor(item.contract),
+						withConsumer("equityStrategy", () => client.getOrderBook(item.contract, 10)),
+						holdingHistory?.length ? holdingHistory : supply ? supply.bars(item.contract, "1h", candle1hLimit) : client.getFuturesCandles(item.contract, "1h", candle1hLimit),
+						supply ? (needIntraday ? supply.bars(item.contract, "15m", 600).catch(() => []) : []) : client.getFuturesCandles(item.contract, "15m", 600).catch(() => []),
+						client.getContractInfo(item.contract).catch(() => null),
+						supply && closing && (hasXSecStrategy || (hasIbsStrategy && US_EQUITY_IBS_CORE_BASES.has(item.baseSymbol))) ? supply.daily(item.contract).catch(() => []) : [],
+					]);
+					prefetchedMarket.set(item.symbol, { data });
+				} catch (error) {
+					prefetchedMarket.set(item.symbol, { error });
+				}
+			}),
+		);
+	}
+
 	for (const item of entryContracts) {
 		try {
-			const candle1hLimit = needLong1hHistory ? 650 : 180;
-			const holdingHistory = managementHistory.has(item.contract) ? hourlySeriesByBase.get(item.baseSymbol) : undefined;
-			const [ticker, orderBook, rawCandles1h, rawCandles15m, info, daily] = await Promise.all([
-				tickerFor(item.contract),
-				withConsumer("equityStrategy",()=>client.getOrderBook(item.contract, 10)),
-				holdingHistory?.length ? holdingHistory : supply?supply.bars(item.contract,"1h",candle1hLimit):client.getFuturesCandles(item.contract,"1h",candle1hLimit),
-				supply?(needIntraday?supply.bars(item.contract,"15m",600).catch(()=>[]):[]):client.getFuturesCandles(item.contract,"15m",600).catch(()=>[]),
-				client.getContractInfo(item.contract).catch(()=>null),
-				supply&&closing&&(hasXSecStrategy||(hasIbsStrategy&&US_EQUITY_IBS_CORE_BASES.has(item.baseSymbol)))?supply.daily(item.contract).catch(()=>[]):[],
-
-			]);
+			const prefetched = prefetchedMarket.get(item.symbol);
+			if (prefetched?.error) throw prefetched.error;
+			const [ticker, orderBook, rawCandles1h, rawCandles15m, info, daily] = prefetched!.data!;
 			hourlySeriesByBase.set(item.baseSymbol, Array.isArray(rawCandles1h) ? rawCandles1h : []);
 			if(info)metadata.set(item.contract,info);
 			const rules = readContractQuantityRules(info || item.raw, "market");

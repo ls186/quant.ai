@@ -2087,12 +2087,32 @@ export async function runMidTerm4hTrendScan(
   let fundingBlocked = 0;
   let errors = 0;
 
-  // Stage 1: Evaluate all pending symbols (strict same-symbol mutex: Keltner priority over EMA20 GTX)
+  // Stage 1a: Bounded 4-way concurrent prefetch of 4H candles across pending symbols
+  // (keeps evaluation order, DB writes, and Stage 2 execution strictly deterministic & serial).
+  const STAGE1_CONCURRENCY = 4;
+  const prefetchedBars4h = new Map<string, { bars4h?: any[]; error?: unknown }>();
+  for (let i = 0; i < pendingSymbols.length; i += STAGE1_CONCURRENCY) {
+    const chunk = pendingSymbols.slice(i, i + STAGE1_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (symbol) => {
+        try {
+          const bars4h = symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 240);
+          prefetchedBars4h.set(symbol, { bars4h });
+        } catch (error) {
+          prefetchedBars4h.set(symbol, { error });
+        }
+      }),
+    );
+  }
+
+  // Stage 1b: Evaluate all pending symbols (strict same-symbol mutex: Keltner priority over EMA20 GTX)
   for (const symbol of pendingSymbols) {
     const eventId = `mt4h:${envId}:${symbol}:${barClose}`;
     const nowIso = new Date().toISOString();
     try {
-      const bars4h = symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 240);
+      const prefetched = prefetchedBars4h.get(symbol);
+      if (prefetched?.error) throw prefetched.error;
+      const bars4h = prefetched?.bars4h ?? (symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 240));
       // Leave this symbol pending for the next serial tick on incomplete data.
       closedRegimeCandles(bars4h, FOUR_HOURS_MS, now, 205);
       evaluated++;

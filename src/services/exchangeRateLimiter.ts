@@ -40,8 +40,8 @@ const DEFAULT_CONFIG: Record<
 		// Keep ample safety headroom while eliminating unnecessary 1.25s/2s artificial client waits.
 		ticker: { capacity: 25, refillPerSecond: 3 },
 		exchangeInfo: { capacity: 10, refillPerSecond: 1 },
-		candles: { capacity: 16, refillPerSecond: 6 },
-		orderbook: { capacity: 16, refillPerSecond: 6 },
+		candles: { capacity: 24, refillPerSecond: 12 },
+		orderbook: { capacity: 24, refillPerSecond: 10 },
 		// fundingRate and fundingInfo share 500 reads per IP per 5 minutes.
 		funding: { capacity: 10, refillPerSecond: 1.3 },
 		openInterest: { capacity: 10, refillPerSecond: 3 },
