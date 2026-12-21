@@ -207,7 +207,7 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       try { order = await queryWithSubmissionReceipt(db, intent, () => intent.order_id ? client.getOrder(intent.order_id, request.contract) : client.getOrderByClientId(intent.client_order_id, request.contract)); }
       catch (error) {
         if (!await recoverNativeCloseRace(db,client,intent,error)) throw error;
-        results.push({id:intent.client_order_id,status:"unfilled",reason:"已核验原生止损先行全平并完成记账"});continue;
+        results.push({id:intent.client_order_id,status:"unfilled",reason:"已核验原生保护单先行全平并完成记账"});continue;
       }
       let parsed;
       if (context.externalObservedOrder?.receipt) {

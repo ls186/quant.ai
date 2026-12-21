@@ -48,7 +48,7 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
   const orders=(await db.execute({sql:`SELECT client_order_id,order_id,action,status,environment,execution,updated_at,context_json,request_json FROM quant_order_intents
     WHERE environment=? AND symbol=? ORDER BY client_order_id`,args:[environment.id,target.symbol]})).rows;
   const exact = target.clientOrderId && orders.find(row => row.client_order_id === target.clientOrderId);
-  if (exact && JSON.parse(String(exact.context_json)).legacyClose)
+  if (exact && !(exact.status==='unfilled' && exact.order_id===null) && JSON.parse(String(exact.context_json)).legacyClose)
     return legacyCloseRecoveryProof(db, halt, {symbol: target.symbol, clientOrderId: String(exact.client_order_id)}, exact);
   const completed=orders.filter(row=>row.status==="completed" && row.execution===environment.network &&
     (!target.clientOrderId || row.client_order_id===target.clientOrderId) &&
@@ -128,17 +128,37 @@ async function binanceNativeCloseProof(db: Pick<Client,"execute">, halt: Account
   const contract = `${symbol}_USDT`;
   const {rows:stops} = await db.execute({sql:`SELECT client_id,order_id,side FROM native_protection_intents
     WHERE environment=? AND contract=? AND client_id=? AND order_id=?`,args:[environment,contract,proof.nativeClientOrderId,proof.nativeAlgoId]});
-  const {rows:fills} = await db.execute({sql:`SELECT fill_id,payload FROM quant_exchange_fills
-    WHERE environment=? AND contract=? AND position_uid=? AND order_id=? AND type='close' ORDER BY fill_id`,args:[environment,contract,proof.positionUid,proof.nativeOrderId]});
+  const tp=proof.nativeSource==="native_take_profit";
+  const side=tp?proof.side:stops[0]?.side;
+  if(tp){
+    const p=proof.protection;
+    if(stops.length || !p?.takeProfitMarket || !p.markPrice || !p.reduceOnly || !p.closeAll || p.active!==false ||
+      p.contract!==contract || p.id!==proof.nativeAlgoId || p.side!==side || p.execution?.orderId!==proof.nativeOrderId ||
+      p.execution.clientOrderId!==proof.nativeClientOrderId || p.execution.quantity!==proof.quantity)
+      throw Error("原生止盈委托凭据不完整");
+  } else if(stops.length!==1) throw Error("原生止损委托凭据不唯一");
+  const {rows:fills} = await db.execute({sql:`SELECT fill_id,payload,position_uid FROM quant_exchange_fills
+    WHERE environment=? AND contract=? AND order_id=? AND type='close' ORDER BY fill_id`,args:[environment,contract,proof.nativeOrderId]});
   const {rows:trades} = await db.execute({sql:`SELECT * FROM trades
-    WHERE symbol=? AND position_uid=? AND order_id=? AND type='close' AND status='filled'`,args:[symbol,proof.positionUid,proof.nativeOrderId]});
+    WHERE symbol=? AND order_id=? AND type='close' AND status='filled' ORDER BY position_uid`,args:[symbol,proof.nativeOrderId]});
   const near = (quantity: number) => Math.abs(quantity - proof.quantity) <= proof.quantity * 1e-8;
+  const allocations=proof.pool?(await db.execute({sql:`SELECT a.fill_id,a.position_uid,a.quantity FROM quant_pool_fill_allocations a
+    JOIN quant_exchange_fills f USING(environment,contract,fill_id) WHERE f.environment=? AND f.contract=? AND f.order_id=?
+    ORDER BY a.fill_id,a.position_uid`,args:[environment,contract,proof.nativeOrderId]})).rows:[];
+  if(proof.pool){
+    if(fills.some(f=>!String(f.position_uid).startsWith("pool:") ||
+        Math.abs(allocations.filter(a=>a.fill_id===f.fill_id).reduce((n,a)=>n+Number(a.quantity),0)-JSON.parse(String(f.payload)).quantity)>1e-8) ||
+       allocations.some(a=>!(Number(a.quantity)>0) || !trades.some(t=>t.position_uid===a.position_uid)) ||
+       trades.some(t=>Math.abs(allocations.filter(a=>a.position_uid===t.position_uid).reduce((n,a)=>n+Number(a.quantity),0)-Number(t.quantity))>1e-8))
+      throw Error("原生退出分配与成交不一致");
+  }else if(trades.length!==1 || fills.some(f=>f.position_uid!==proof.positionUid)) throw Error("原生退出持仓归属不一致");
   const quantities = fills.map(fill => JSON.parse(String(fill.payload)).quantity);
-  if (stops.length !== 1 || trades.length !== 1 || trades[0].side !== stops[0].side || !near(Number(trades[0].quantity)) ||
+  if (!trades.some(t=>t.position_uid===proof.positionUid) || trades.some(t=>t.side!==side || !(Number(t.quantity)>0)) ||
+      !near(trades.reduce((n,t)=>n+Number(t.quantity),0)) ||
       JSON.stringify(fills.map(fill=>fill.fill_id)) !== JSON.stringify([...proof.fillIds].sort()) ||
       !quantities.every(value => Number.isFinite(value) && value > 0) || !near(quantities.reduce((sum, value) => sum + value, 0)))
     throw new Error("币安原生止损竞态与已入账成交不一致，保留熔断");
-  return JSON.stringify({event,stops,fills,trades});
+  return JSON.stringify({event,stops,fills,trades,allocations});
 }
 
 async function openingRecoveryProof(db: Pick<Client,"execute">, halt: AccountHalt,

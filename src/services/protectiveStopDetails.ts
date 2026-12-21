@@ -10,6 +10,7 @@ export interface ProtectiveStopDetails {
   createdAt?: number;
   markPrice: boolean;
   stopMarket: boolean;
+  takeProfitMarket?: boolean;
   closeAll: boolean;
   reduceOnly: boolean;
   /** null means no expiry; zero means the expiry could not be verified. */
@@ -43,6 +44,7 @@ export function binanceProtectiveStop(r: any, contract: string, id: string): Pro
   return { id, contract, active: isActive, side, triggerPrice: number(r.triggerPrice), markPrice: r.workingType === "MARK_PRICE",
     ...(!execution && (r.algoStatus === "TRIGGERED" || r.algoStatus === "FINISHED") ? {unresolvedTrigger: true} : {}),
     ...(Number.isSafeInteger(Number(r.createTime)) && Number(r.createTime)>0 ? {createdAt:Number(r.createTime)} : {}),
+    ...(r.algoType === "CONDITIONAL" && r.orderType === "TAKE_PROFIT_MARKET" && no(r.priceProtect) ? {takeProfitMarket:true} : {}),
     stopMarket: r.algoType === "CONDITIONAL" && r.orderType === "STOP_MARKET" && no(r.priceProtect),
     closeAll: yes(r.closePosition), reduceOnly: yes(r.closePosition) && side !== "unknown",
     expiresAt: expiry === 0 ? null : expiry ?? 0, ...(execution ? {execution} : {}) };

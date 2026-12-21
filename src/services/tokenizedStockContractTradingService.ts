@@ -191,6 +191,8 @@ export interface TokenizedStockContractCloseInput {
 }
 
 export type ExecutionClient = {
+  getOpenOrders?: (contract?:string)=>Promise<unknown[]>;
+  getOpenConditionalOrders?: (contract?:string)=>Promise<unknown[]>;
 	setLeverage?: (contract: string, leverage: number) => Promise<unknown>;
 	placeOrder?: (params: {
 		contract: string;

@@ -58,6 +58,7 @@ export type QuantOrderContext = {
   position?: Record<string, unknown>;
   emergency?: boolean;
   emergencyPool?: EmergencyPoolCapture;
+  nativeTpAtClose?: {id:string;environment:string;contract:string;side:string;updatedAt:string};
   /** Only the original, filled open may authorize its immediate reduce-only rollback. */
   parentOrderIntentId?: string;
   exitRisk?: QuantExitRisk;
@@ -179,6 +180,19 @@ export async function prepareQuantOrder(db: Client, input: {
   const id = `q${randomBytes(12).toString("hex")}`, now = new Date().toISOString();
   const requestJson=JSON.stringify({...input.request,clientOrderId:id});
   const context={...input.context,...(input.action==="open"?{discovery:discoveryLink(input.symbol)}:{})};
+  // The live TP cache may be cleared as soon as the child executes.
+  delete context.nativeTpAtClose;
+  if(input.action==="close" && env.exchange==="binance" && context.position?.side){
+    const contract=input.request.contract,side=String(context.position.side);
+    const row=(await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[`safety:native_tp:${contract}:${side}`]})).rows[0];
+    if(row){
+      try{
+        const tp=JSON.parse(String(row.value));
+        if(tp?.environment===env.id && tp.contract===contract && tp.side===side && typeof tp.id==="string" && tp.id && Date.parse(tp.updatedAt)<=Date.now())
+          context.nativeTpAtClose={id:tp.id,environment:env.id,contract,side,updatedAt:tp.updatedAt};
+      }catch{ /* Invalid TP cache cannot authorize recovery or block risk reduction. */ }
+    }
+  }
   if(context.poolExitCheckpoint) throw new Error("pool_exit_checkpoint_must_be_created_before_submission");
   if(context.positionPool||context.multiTargetExit) context.poolExitCheckpoint=makePoolExitCheckpoint({
     client_order_id:id,environment:env.id,execution:input.execution,symbol:input.symbol,action:input.action,request_json:requestJson,

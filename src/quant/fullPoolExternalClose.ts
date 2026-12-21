@@ -36,6 +36,7 @@ async function proveFullPoolExit(
 	db: Client,
 	client: FullPoolClient,
 	locals: Row[],
+	missingId?: string,
 ) {
 	const environment = quantEnvironment();
 	assertQuantEnvironment(environment.network, environment.id);
@@ -56,7 +57,7 @@ async function proveFullPoolExit(
 		)
 	)
 		throw new Error("全平合并仓成员账户或方向不一致");
-	if ((await pendingQuantOrders(db, symbol)).length)
+	if ((await pendingQuantOrders(db, symbol)).some(p=>p.client_order_id!==missingId))
 		throw new Error("同币种仍有待核对委托");
 	const history = await positionPoolHistory(
 		db,
@@ -95,7 +96,8 @@ async function proveFullPoolExit(
 				t.order_id === fill.orderId &&
 				t.type === (fill.side === openingSide ? "open" : "close"),
 		);
-		if (matches.length > 1)
+		// Historical split exits must pass the allocation checkpoint in provePoolSnapshotEvidence below.
+    if (matches.length > 1 && (!missingId || fill.side === openingSide))
 			throw new Error("历史订单已有多个分配归属，须使用其独立分配凭据核对");
 		if (matches.length) known.push(fill);
 		else exits.push(fill);
@@ -199,13 +201,15 @@ export async function settleFullPoolExternalClose(
 	client: FullPoolClient,
 	locals: Row[],
 	afterSettlement?: (tx: Pick<Client,"execute">) => Promise<void>,
+  race?: {missingId:string; verify:(plan:PositionPoolSnapshot, exits:ExecutionFill[])=>Promise<(tx:Pick<Client,"execute">)=>Promise<void>>},
 ) {
 	locals = [...locals].sort((a, b) =>
 		String(a.position_uid).localeCompare(String(b.position_uid)),
 	);
 	await initQuantStorage(db);
 	const { plan, exits, known, receipts, orderIds, trades } =
-		await proveFullPoolExit(db, client, locals);
+		await proveFullPoolExit(db, client, locals, race?.missingId);
+  const finishRace=await race?.verify(plan,exits);
 	const contract = `${plan.symbol}_USDT`;
 	const id = `q${createHash("sha256")
 			.update(
@@ -254,8 +258,8 @@ export async function settleFullPoolExternalClose(
 		if (
 			(
 				await tx.execute({
-					sql: `SELECT 1 FROM quant_order_intents WHERE symbol=? AND (order_id IN (${orderIds.map(()=>"?").join(",")}) OR status NOT IN ('completed','unfilled','aborted'))`,
-					args: [plan.symbol, ...orderIds],
+					sql: `SELECT 1 FROM quant_order_intents WHERE symbol=? AND (order_id IN (${orderIds.map(()=>"?").join(",")}) OR (client_order_id<>? AND status NOT IN ('completed','unfilled','aborted')))`,
+					args: [plan.symbol, ...orderIds, race?.missingId ?? ""],
 				})
 			).rows.length
 		)
@@ -527,6 +531,7 @@ export async function settleFullPoolExternalClose(
 		);
 		}
 		assertQuantEnvironment(plan.environment.network, plan.environment.id);
+		if(finishRace) await finishRace(tx);
 		if (afterSettlement) await afterSettlement(tx);
 		await tx.commit();
 	} finally {

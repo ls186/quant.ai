@@ -1,3 +1,7 @@
+import {OrderLookupNotFoundError} from "./orderLookupNotFound";
+import type {IExchangeClient} from "./exchangeClient";
+import {proveNativeExit} from "../quant/nativeExitEvidence";
+import {provePositionFillLedger} from "../quant/positionFillLedger";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { randomBytes } from "node:crypto";
 import type { Client, Transaction } from "@libsql/client";
@@ -128,8 +132,20 @@ export async function reconcileTokenizedOrder(db: Client, client: ExecutionClien
   if (network !== "live" && network !== "testnet") throw new Error("委托账户环境无效");
   assertQuantEnvironment(network, current.environment);
   try {
-    const order = current.order_id ? await client.getOrder?.(current.order_id, current.contract)
+    let order;
+    try {
+      order = current.order_id ? await client.getOrder?.(current.order_id, current.contract)
       : await client.getOrderByClientId?.(current.client_order_id, current.contract);
+    } catch(error) {
+      if(error instanceof OrderLookupNotFoundError && error.exchange==="binance" &&
+          error.contract===current.contract && error.clientOrderId===current.client_order_id &&
+          current.environment.startsWith("binance:") && current.action==="close" && !current.order_id &&
+          !current.observed_quantity && !current.observed_terminal && Date.now()-current.created_at>=120000) {
+        await settleNativeEquityExit(db,client,current,context,request,settle,network);
+        return "unfilled";
+      }
+      throw error;
+    }
     if (!order || typeof order !== "object") throw new Error("交易所委托回报缺失");
     const details = order as Record<string, unknown>;
     if ((details.clientOrderId ?? String(details.text ?? "").replace(/^t-/, "")) !== current.client_order_id)
@@ -197,4 +213,73 @@ export async function reconcileTokenizedOrder(db: Client, client: ExecutionClien
     });
     throw error;
   }
+}
+
+// The local order stays unfilled. Its native sibling owns the trade and the immutable child evidence.
+async function settleNativeEquityExit(db:Client,client:ExecutionClient,current:TokenizedOrder,
+  context:TokenizedOrderContext,request:TokenizedOrderRequest,settle:Settle,network:"live"|"testnet") {
+  const p=context.position, contract=current.contract;
+  if(p.metadata?.executionEnvironment!==current.environment || p.metadata.executionMode!==network ||
+     p.contract!==contract || request.contract!==contract || request.reduceOnly!==true || context.manualAddition ||
+     (request.price!==undefined && request.price!==0) || !Number.isFinite(request.size) ||
+     Math.sign(request.size)!==(p.side==="long"?-1:1) || Math.abs(request.size)>p.quantity ||
+     !client.getExecutionFills || !client.getProtectiveStop || !client.getOpenOrders || !client.getOpenConditionalOrders)
+    throw Error("美股原生退出缺少委托归属或核验能力");
+  const history={sql:"SELECT * FROM tokenized_stock_contract_trades WHERE position_id=? ORDER BY id",args:[p.positionId]};
+  const trades=(await db.execute(history)).rows;
+  const openings=trades.filter(t=>t.type==="open").map(t=>({orderId:String(t.order_id),quantity:Number(t.quantity)}));
+  const startTime=Date.parse(p.openedAt)-60000,endTime=Date.now();
+  if(!openings.length || !Number.isSafeInteger(startTime) || startTime>current.created_at)
+    throw Error("美股原生退出缺少入场凭据");
+  const fills=await client.getExecutionFills(contract,{startTime,endTime});
+  if(fills.some(f=>!Number.isSafeInteger(f.timestamp))) throw Error("美股成交时间无效");
+  const first=Math.min(...fills.filter(f=>f.orderId===openings[0].orderId).map(f=>f.timestamp));
+  const lifetime=fills.filter(f=>f.timestamp>=first);
+  if(lifetime.some(f=>f.positionSide!==p.side)) throw Error("美股成交方向不唯一");
+  const ledger=provePositionFillLedger({fills:lifetime,contract,side:p.side,entryOrderId:openings[0].orderId,
+    openings,startTime,endTime,multiplier:context.multiplier});
+  const last=[...ledger.closeOrders].at(-1);
+  if(!last || ledger.quantity!==0 || !near(ledger.entryPrice,p.entryPrice) || !near(last[1].quantity,p.quantity))
+    throw Error("美股原生退出成本或数量不一致");
+  const [orderId,closed]=last;
+  const boundary=Math.min(...closed.fills.map(f=>f.timestamp));
+  if(closed.fills.some(f=>f.timestamp>current.created_at+60000) ||
+    new Set(trades.map(t=>t.order_id)).size!==trades.length || trades.length!==openings.length+ledger.closeOrders.size-1 ||
+    trades.some(t=>{
+      const group=t.type==="open"?ledger.entries.get(String(t.order_id)):t.type==="close"?ledger.closeOrders.get(String(t.order_id)):undefined;
+      return !group || t.side!==p.side || t.contract!==contract || !near(group.quantity,Number(t.quantity)) ||
+        !near(group.price,Number(t.price)) || group.fills.some(f=>f.timestamp>=boundary);
+    })) throw Error("美股原生退出历史成交不一致");
+  const {algoId,takeProfit,stop}=await proveNativeExit(client as IExchangeClient,"binance",contract,p.side,
+    current.client_order_id,orderId,closed,async()=>{
+      const ids=[p.nativeStopOrderId,p.metadata?.nativeTpOrderId];
+      const matches=[];
+      for(const [i,id] of ids.entries()){
+        if(typeof id!=="string" || !id) continue;
+        const detail=await client.getProtectiveStop!(contract,id);
+        if(detail?.execution?.orderId===orderId) matches.push({algoId:id,takeProfit:i===1});
+      }
+      if(matches.length!==1) throw Error("美股原生退出归属不唯一");
+      return matches[0];
+    });
+  const source=takeProfit?"native_take_profit":"native_stop_triggered";
+  const tx=await db.transaction("write");
+  try{
+    assertQuantEnvironment(network,current.environment);
+    const record=await readTokenizedOrder(tx,current.client_order_id,"client_order_id");
+    const positions=(await tx.execute({sql:"SELECT * FROM tokenized_stock_contract_positions WHERE contract=? AND status='OPEN'",args:[contract]})).rows;
+    if(!record || JSON.stringify(record)!==JSON.stringify(current) || positions.length!==1 ||
+      positions[0].position_id!==p.positionId || Number(positions[0].entry_price)!==p.entryPrice ||
+      (takeProfit ? JSON.parse(String(positions[0].metadata_json)).nativeTpOrderId : positions[0].native_stop_order_id)!==algoId ||
+      JSON.stringify((await tx.execute(history)).rows)!==JSON.stringify(trades) ||
+      (await tx.execute({sql:"SELECT 1 FROM tokenized_stock_contract_trades WHERE contract=? AND order_id=? UNION ALL SELECT 1 FROM tokenized_stock_contract_orders WHERE contract=? AND order_id=?",args:[contract,orderId,contract,orderId]})).rows.length)
+      throw Error("美股原生退出核验期间归属发生变化");
+    await settle(tx,{...record,idempotency_key:null},{...context,source,percent:100,llmDecisionId:undefined},
+      {orderId,quantity:p.quantity,price:closed.price,fills:closed.fills});
+    const proof={nativeOrderId:orderId,algoId,source,stop,quantity:p.quantity,missingLookups:2,fills:closed.fills,
+      environment:current.environment,clientOrderId:current.client_order_id,checkedAt:Date.now()};
+    await tx.execute({sql:"UPDATE tokenized_stock_contract_orders SET status='unfilled',fill_evidence_json=?,last_error=NULL WHERE client_order_id=?",
+      args:[JSON.stringify(proof),current.client_order_id]});
+    await tx.commit();
+  } finally {tx.close();}
 }

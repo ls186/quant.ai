@@ -35,6 +35,7 @@ export async function settleOwnedPositionChange(input: {
   expectedOrder?: { id: string; type: "open" | "close"; quantity: number };
   /** A recovered entry can already have a fully settled exit; verify it without recreating the position. */
   closedQuantReplay?: boolean;
+  nativeRace?: {candidateId?:string; finish:(tx:Pick<Client,"execute">)=>Promise<void>};
   /** Exact immutable bridge checkpoint authorizes recovery of a sole non-quant logical position. */
   bridgeRecovery?: BridgeSettlementIdentity;
 }): Promise<{ handled: boolean; settled: boolean; reason: string; transitionFeedbackCount?: number }> {
@@ -95,6 +96,8 @@ export async function settleOwnedPositionChange(input: {
       (!!quantPosition && input.closedQuantReplay === true && exchangeSize === 0);
     if (candidate && cycleCandidates.length !== 1)
       throw new Error("中长周期候选与仓位归属不唯一或状态不一致");
+    if(input.nativeRace && (candidate ? String(candidate.id) : undefined)!==input.nativeRace.candidateId)
+      throw Error("候选仓归属变化");
     if (candidate) assertPositionCycleOwner(candidate, position, closedReplay);
     const cycleEnvironment = candidate ? JSON.parse(String(candidate.execution_environment || "null")) : bridgeEnvironment;
     const note = quantPosition ? JSON.parse(String(position.intent_note)).multiQuant
@@ -114,7 +117,7 @@ export async function settleOwnedPositionChange(input: {
     const trades = await db.execute({ sql: "SELECT * FROM trades WHERE position_uid=? AND status='filled' ORDER BY id", args: [position.position_uid] });
     const opens = trades.rows.filter(r => r.type === "open"), closes = trades.rows.filter(r => r.type === "close");
     // Quant remains fixed-budget. Candidate additions must each have their own known opening record.
-    if (!opens.length || (quantPosition && opens.length !== 1) || !opens.some(row => String(row.order_id) === String(position.entry_order_id)) ||
+    if (!opens.length || (quantPosition && !input.nativeRace && opens.length !== 1) || !opens.some(row => String(row.order_id) === String(position.entry_order_id)) ||
         opens.some(row => row.symbol !== symbol || row.side !== position.side || row.risk_profile !== position.risk_profile || row.time_horizon !== position.time_horizon ||
           !same(Number(row.leverage),Number(position.leverage)))) throw new Error("开仓账本与仓位归属不一致");
     const entryFills = fills.filter(f => f.orderId === String(position.entry_order_id));
@@ -268,6 +271,7 @@ export async function settleOwnedPositionChange(input: {
         await tx.execute({sql:"UPDATE position_action_intents SET status='committed',order_id=?,updated_at=? WHERE intent_id=?",
           args:[input.bridgeRecovery.orderId,new Date().toISOString(),input.bridgeRecovery.actionIntentId]});
       }
+      if(input.nativeRace) await input.nativeRace.finish(tx);
       await tx.commit();
     } finally { tx.close(); }
     if (exchangeSize === 0) {
