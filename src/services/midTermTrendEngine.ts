@@ -27,6 +27,11 @@ import { buildExchangePositionKey, buildPositionProfileActionKey, normalizePosit
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { resolveManualTimeoutOverride } from "./manualPositionOpsService";
 import { ensureNativeProtection } from "./nativeProtection";
+import {
+  assertCryptoCrossEngineRiskBudget,
+  ensureCryptoNativeProtectionOrEmergencyClose,
+  submitManagedCryptoOrder,
+} from "./cryptoOrderGateway";
 import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
@@ -1458,6 +1463,25 @@ async function executeMidTerm4hKeltnerEntry(
       return { success: false, reasonCode: "below_min_notional", message: `名义价值低于交易所最小要求 ${minNotional} U` };
     }
 
+    const crossBudget = await assertCryptoCrossEngineRiskBudget({
+      db,
+      client,
+      symbol,
+      side,
+      requiredMarginUsdt: (qty * rules.multiplier * iocPrice) / leverage,
+      notionalUsdt: qty * rules.multiplier * iocPrice,
+      channel: "midterm_4h",
+      accountSnapshot: { total: equity, available },
+      positionsSnapshot: livePositions,
+    });
+    if (!crossBudget.allowed) {
+      return {
+        success: false,
+        reasonCode: crossBudget.reasonCode || "cross_engine_budget_exceeded",
+        message: crossBudget.message || "跨引擎账户总风险预算不足，拦截 4H Keltner 开仓",
+      };
+    }
+
     await admission.check();
     await assertEntryAuthorized(symbol);
     await client.setLeverage(contract, leverage);
@@ -1466,23 +1490,34 @@ async function executeMidTerm4hKeltnerEntry(
       setup, effectiveRiskPct, equity, available, fundingStats, barClose, leverage, tick,
       stopDist, multiplier:rules.multiplier, liveCount:livePositions.length, expiresAt:Date.now()+30000,
     };
-    intentId = await prepareQuantOrder(db,{symbol,action:"open",execution:env.network,environmentId:env.id,
-      request:{contract,size:side==="long"?qty:-qty,price:iocPrice,tif:"ioc",expectedLeverage:leverage},
-      context:{keltner:snapshot}});
-    const order = await submitQuantOrder(db,client,intentId,undefined,async()=>{
-      await admission!.check();
-      await assertAccountRiskIncreaseAllowed(db,()=>client.getFuturesAccount());
-      await assertEntryAuthorized(symbol);
+    const managed = await submitManagedCryptoOrder({
+      db,
+      client,
+      symbol,
+      action: "open",
+      execution: env.network,
+      environmentId: env.id,
+      request: { contract, size: side === "long" ? qty : -qty, price: iocPrice, tif: "ioc", expectedLeverage: leverage },
+      context: { keltner: snapshot },
+      onPrepared: (id) => { intentId = id; },
+      beforeTransport: async () => {
+        await admission!.check();
+        await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+        await assertEntryAuthorized(symbol);
+      },
     });
-    const parsed = await confirmQuantOrder(db,client,intentId);
-    const orderId = String(order.id);
-    if (parsed.filledSize === 0) {
-      await updateQuantOrder(db,intentId,"unfilled",orderId);
-      return {success:false,orderId,reasonCode:"ioc_unfilled",message:"4H IOC 已确认终结，零成交"};
+    if (managed.unfilled) {
+      return { success: false, orderId: managed.orderId, reasonCode: "ioc_unfilled", message: "4H IOC 已确认终结，零成交" };
     }
-    await updateQuantOrder(db,intentId,"accounting",orderId);
-    const intent = (await pendingQuantOrders(db,symbol)).find(row=>row.client_order_id===intentId)!;
-    return await settleKeltnerEntry(db,client,intent,orderId,parsed.filledSize);
+    const intent = (await pendingQuantOrders(db, symbol)).find(row => row.client_order_id === managed.intentId)!;
+    const releaseExecOnce = () => {
+      if (execRelease) {
+        const fn = execRelease;
+        execRelease = null;
+        fn();
+      }
+    };
+    return await settleKeltnerEntry(db, client, intent, managed.orderId, managed.filledSize, releaseExecOnce);
   } catch (err: any) {
     if (intentId && (await pendingQuantOrders(db,symbol)).some(row=>row.client_order_id===intentId)) {
       await latchAccountHalt(db,`unknown_open_order:${symbol}:${intentId}`);
@@ -1522,7 +1557,7 @@ export async function writeKeltnerOutcome(db:Pick<Client,"execute">,intent:Quant
       JSON.stringify({metrics:setup.metrics,orderResult:{success:!!quantity,orderId,quantity,fillPrice:price,stopLoss:stop,intentId:intent.client_order_id}}),intent.created_at]});
 }
 
-export async function settleKeltnerEntry(db:Client, client:IExchangeClient, intent:QuantOrderIntent, orderId:string, filledQty:number) {
+export async function settleKeltnerEntry(db:Client, client:IExchangeClient, intent:QuantOrderIntent, orderId:string, filledQty:number, onBeforeEmergencyClose?: () => void) {
     assertQuantEnvironment(intent.execution,intent.environment);
     const {setup,effectiveRiskPct,equity,available,fundingStats,barClose,leverage,tick,stopDist,multiplier,liveCount}:KeltnerSnapshot =
       JSON.parse(intent.context_json).keltner;
@@ -1636,12 +1671,28 @@ export async function settleKeltnerEntry(db:Client, client:IExchangeClient, inte
     }
     finally { tx.close(); }
 
-    // Immediately sync Binance native STOP_MARKET protection
-    try {
-      await ensureNativeProtection(db, client);
-    } catch (nativeErr: any) {
-      await latchAccountHalt(db,`keltner_protection:${symbol}:${orderId}`,true);
-      logger.error({ symbol, orderId, err: String(nativeErr) }, "4H Keltner 开仓后即时同步原生止损失败（下轮风控将立即重试）");
+    clearMonitoringCache(contract);
+    await updateQuantOrder(db,intent.client_order_id,"completed",orderId);
+
+    // Immediately sync Binance native STOP_MARKET protection; emergency-flatten if protection fails on a fresh fill
+    const prot = await ensureCryptoNativeProtectionOrEmergencyClose({
+      db,
+      client,
+      symbol,
+      side,
+      positionUid,
+      quantity: filledQty,
+      haltReason: `keltner_protection:${symbol}:${orderId}`,
+      allowEmergencyClose: !replay && Boolean(onBeforeEmergencyClose),
+      onBeforeEmergencyClose,
+    });
+    if (!prot.protected && prot.emergencyClosed) {
+      return {
+        success: false,
+        orderId,
+        reasonCode: "native_stop_failed_emergency_closed",
+        message: `4H Keltner 开仓后原生止损安装失败，已自动紧急平仓消除裸仓风险: ${prot.error}`,
+      };
     }
 
     // Record unified sizing & decision audit
@@ -1691,8 +1742,6 @@ export async function settleKeltnerEntry(db:Client, client:IExchangeClient, inte
       logger.warn({ symbol, err: String(auditErr) }, "4H Keltner 审计记录写入跳过");
     }
 
-    clearMonitoringCache(contract);
-    await updateQuantOrder(db,intent.client_order_id,"completed",orderId);
     return {
       success: true,
       orderId,

@@ -41,6 +41,10 @@ import { assertQuantLeverage, assertQuantLeverageConfirmation, quantLeverageLimi
 import { validateExecutionMicrostructure } from "../../utils/executionMicrostructure";
 import { checkScannerExecutionMarket } from "../../services/scannerExecutionGuard";
 import { ensureNativeProtection, ensureOpeningNativeProtection } from "../../services/nativeProtection";
+import {
+  assertCryptoCrossEngineRiskBudget,
+  ensureCryptoNativeProtectionOrEmergencyClose,
+} from "../../services/cryptoOrderGateway";
 import { stampTradeAttribution } from "../../services/tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "../../services/nativeTakeProfit";
 import { ProtectiveStopTriggerCrossedError } from "../../services/protectiveStopConflict";
@@ -165,7 +169,8 @@ const dbClient = createClient({
   url: process.env.DATABASE_URL || "file:./.voltagent/trading.db",
 });
 
-function resolveOpenActionArbiterSource(source: "llm" | "scanner" | undefined, intentNote?: string): string {
+function resolveOpenActionArbiterSource(source: "llm" | "scanner" | "manual" | undefined, intentNote?: string): string {
+  if (source === "manual") return "manual_open";
   if (source === "scanner" && String(intentNote || "").includes("扫描端AI")) return "scanner_ai_open";
   if (source === "scanner") return "scanner_direct_open";
   return "llm_open";
@@ -174,7 +179,7 @@ function resolveOpenActionArbiterSource(source: "llm" | "scanner" | undefined, i
 async function recordOpenActionArbitration(params: {
   symbol: string;
   side: "long" | "short";
-  source?: "llm" | "scanner";
+  source?: "llm" | "scanner" | "manual";
   positionUid: string;
   riskProfile: PositionRiskProfile;
   timeHorizon: PositionTimeHorizon;
@@ -1588,7 +1593,7 @@ export async function portfolioMarketGate(symbol: string, side: "long" | "short"
 
 async function checkExecutionMarketGate(params: {
   portfolioPreview?: boolean;
-  source?: "llm" | "scanner";
+  source?: "llm" | "scanner" | "manual";
   symbol: string;
   side: "long" | "short";
   riskProfile: PositionRiskProfile;
@@ -1890,7 +1895,7 @@ export async function loadAllowedIsolatedRestingOrderIds(
  * Regime、入场窗口、滑点等更重的执行期检查。
  */
 export async function preTradeRiskCheck(params: {
-  source?: "llm" | "scanner";
+  source?: "llm" | "scanner" | "manual";
   symbol: string;
   side: "long" | "short";
   leverage: number;
@@ -2509,7 +2514,7 @@ export const openPositionTool = createTool({
     amountUsdt: z.number().describe("开仓金额（USDT）"),
     // 中文注释：[2025-12-11新增] 信号触发价格，用于检测入场滑点保护
     signalTriggerPrice: z.number().optional().describe("信号触发时的价格（可选，用于入场滑点保护检测）"),
-    source: z.enum(["llm", "scanner"]).optional().describe("决策来源：scanner 表示扫描链路已完成信号/前瞻门槛，执行层仅保留硬风控"),
+    source: z.enum(["llm", "scanner", "manual"]).optional().describe("决策来源：scanner 表示扫描链路已完成信号/前瞻门槛，manual 表示人工开仓"),
     timeHorizon: z.enum(["long_term", "medium_term", "short_term", "scalp"]).describe("持仓周期档案：long_term/medium_term/short_term/scalp，必须显式传入"),
     riskProfile: z.enum(["long_term", "medium_term", "short_term", "scalp"]).describe("风险档案：long_term/medium_term/short_term/scalp，必须显式传入"),
     positionCycleCandidateId: z.string().min(1).optional().describe("中长周期候选ID；scanner 触发的 medium_term/long_term 候选开仓时必须传入，用于开仓和平仓反馈闭环"),
@@ -2617,6 +2622,7 @@ export const openPositionTool = createTool({
     let openOrderUncertain = false;
     let dispatchedClientOrderId:string|undefined;
     let quantOrderIntentId: string | undefined;
+    let manualOpenIntentId: string | undefined;
     const releaseExecution = tryAcquireTradeExecution(symbol, true);
     if (!releaseExecution) return { success: false, reasonCode: "execution_busy", message: "账户增仓或该币种交易正在执行" };
     const openActionLock = tryAcquireSymbolActionLock(symbol, `open-position:${side}:${randomUUID()}`, 5 * 60 * 1000);
@@ -2638,6 +2644,14 @@ export const openPositionTool = createTool({
         message: `${symbol} 正在执行其他开平仓或对账动作，请稍后重试`,
       };
     }
+    let openLocksReleased = false;
+    const releaseOpenLocks = () => {
+      if (!openLocksReleased) {
+        openLocksReleased = true;
+        releaseSymbolActionLock(openActionLock);
+        releaseExecution();
+      }
+    };
     // 中文注释：空仓超时试错模式标记（当超过最大空仓时间时，允许在保守档位下尝试）
     // 中文注释：两类试探模式标记
     // 1) 空仓超时试错模式（超过最大空仓时间时触发）
@@ -2649,7 +2663,7 @@ export const openPositionTool = createTool({
       ()=> (currentQuantContext.entryEstimate??currentQuantContext.entryPreparationEstimate)?.reference):undefined;
     
     try {
-      admission=await acquireAdmission(dbClient,currentQuantContext?"quant":"ai",approval?.id);
+      admission=await acquireAdmission(dbClient,currentQuantContext?"quant":source==="manual"?"manual":"ai",approval?.id);
       const requiredCandidate = getDecisionExecutionState()?.candidate;
       if (
         requiredCandidate &&
@@ -3622,6 +3636,28 @@ export const openPositionTool = createTool({
             Number(available)<actualMargin)
             throw new OrderNotSubmittedError("提交前量化账户可用资金或持仓/挂单保证金预算不足或不可核验");
         }
+        // Cross-engine global crypto margin & directional notional arbitration across all entry channels.
+        const freshForCross = await readAccount();
+        const crossChannel = quantBudget
+          ? "multi_quant"
+          : approval
+            ? "portfolio"
+            : source === "manual" || dashboardDispatch()
+              ? "manual_open"
+              : "legacy_agent";
+        const crossBudget = await assertCryptoCrossEngineRiskBudget({
+          db: dbClient,
+          client,
+          symbol,
+          side,
+          requiredMarginUsdt: actualMargin,
+          notionalUsdt: Math.abs(size) * quantoMultiplier * sizingPrice,
+          channel: crossChannel,
+          accountSnapshot: freshForCross,
+        });
+        if (!crossBudget.allowed) {
+          throw new OrderNotSubmittedError(crossBudget.message || "跨引擎账户总风险预算超限");
+        }
         if (!riskSizing || !sizingConfig) return;
         if (JSON.stringify(await loadEntrySizingConfig()) !== JSON.stringify(sizingConfig))
           throw new OrderNotSubmittedError("风险定仓配置已变化，请重新生成开仓计划");
@@ -3852,12 +3888,59 @@ export const openPositionTool = createTool({
           await checkpointBridgeOrder(dbClient, {signalId:bridgeOrigin.signalId,symbol,side,
             actionIntentId:openPositionActionIntentId,request:orderRequest,execution:bridgeExecution});
         }
+        // Durable quant_order_intents journal for manual market opens so crash recovery can
+        // deterministically reconcile fills by clientOrderId instead of leaving manual opens stranded.
+        if (
+          !quantOrderIntentId &&
+          !approval &&
+          !validatedPositionCycleCandidateId &&
+          !bridgeOrigin?.signalId &&
+          (source === "manual" || dashboardDispatch())
+        ) {
+          const manualEnv = quantEnvironment();
+          const manualTick = Number(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.order_price_round ?? 0);
+          const plannedManualSl = Number.isFinite(manualStopLoss) && Number(manualStopLoss) > 0
+            ? (manualTick > 0 ? alignOrderPrice(Number(manualStopLoss), manualTick, side === "long" ? "down" : "up") : Number(manualStopLoss))
+            : null;
+          const plannedManualTp = Number.isFinite(manualTakeProfit) && Number(manualTakeProfit) > 0
+            ? (manualTick > 0 ? alignOrderPrice(Number(manualTakeProfit), manualTick, side === "long" ? "up" : "down") : Number(manualTakeProfit))
+            : null;
+          manualOpenIntentId = await prepareQuantOrder(dbClient, {
+            symbol,
+            action: "open",
+            execution: manualEnv.network,
+            environmentId: manualEnv.id,
+            request: { ...orderRequest, expectedLeverage: adjustedLeverage },
+            context: {
+              actionIntentId: openPositionActionIntentId,
+              leverage: adjustedLeverage,
+              intentNote: typeof intentNote === "string" ? intentNote : "手工开仓",
+              manualOpen: {
+                version: 1,
+                symbol,
+                side,
+                leverage: adjustedLeverage,
+                riskProfile: positionProfile.riskProfile,
+                timeHorizon: positionProfile.timeHorizon,
+                requestedMargin: requestedMarginBudget,
+                maxMargin: Math.min(adjustedAmountUsdt, requestedMarginBudget),
+                multiplier: quantoMultiplier,
+                stopLoss: plannedManualSl,
+                takeProfit: plannedManualTp,
+                pauseAutoManage: pauseAutoManage === true,
+                intentNote: typeof intentNote === "string" ? intentNote : "手工开仓",
+                expiresAt: Date.now() + 120_000,
+              },
+            },
+          });
+        }
+        const durableOrderIntentId = quantOrderIntentId || manualOpenIntentId;
         if (sizingAudit) {sizingAudit.status="submitting";await writeEntrySizingAudit(dbClient,sizingAudit);}
         entryTiming?.begin('submission');
-        if(!quantOrderIntentId && dashboardDispatch())await linkManualReceipt(openPositionActionIntentId,{contract,clientOrderId:orderRequest.clientOrderId!});
+        if(!durableOrderIntentId && dashboardDispatch())await linkManualReceipt(openPositionActionIntentId,{contract,clientOrderId:orderRequest.clientOrderId!});
         openOrderUncertain = true;
-        dispatchedClientOrderId=quantOrderIntentId??orderRequest.clientOrderId;
-        return quantOrderIntentId ? await submitQuantOrder(dbClient, client, quantOrderIntentId, assertQuantEntryAllowed, async () => {
+        dispatchedClientOrderId=durableOrderIntentId??orderRequest.clientOrderId;
+        return durableOrderIntentId ? await submitQuantOrder(dbClient, client, durableOrderIntentId, assertQuantEntryAllowed, async () => {
           await recheckOpenBeforeSend();
           assertQuantEntryAllowed();
         }) : await withExecutionCostContext({lifecycle:'open'}, () => client.placeOrder(orderRequest));
@@ -3875,8 +3958,9 @@ export const openPositionTool = createTool({
       await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "pending", orderId: String(order.id) });
       // Binance portfolio IOC requests RESULT. Use a bound terminal fill immediately;
       // a bare ACK or incomplete receipt goes straight to the read-only confirmation loop.
+      const activeDurableIntentId = quantOrderIntentId || manualOpenIntentId;
       const portfolioIoc = approval && exchange === "binance" && executionAvailable() &&
-        orderRequest.tif === "ioc" && !quantOrderIntentId ? approval : undefined;
+        orderRequest.tif === "ioc" && !activeDurableIntentId ? approval : undefined;
       const receipt = portfolioIoc ? (order as { submissionReceipt?: any }).submissionReceipt : undefined;
       const immediate = receipt && receipt.id === order.id && receipt.clientOrderId === portfolioIoc?.id &&
         receipt.contract === contract && receipt.positionSide === side && receipt.orderType === "limit" &&
@@ -3887,8 +3971,8 @@ export const openPositionTool = createTool({
       if (!portfolioIoc)
         await new Promise(resolve => setTimeout(resolve, openOrderExecution.executionType === "passive_maker" ? 500 : 2000));
       
-      const confirmedOpen = quantOrderIntentId
-        ? await confirmQuantOrder(dbClient, client, quantOrderIntentId, currentPrice,
+      const confirmedOpen = activeDurableIntentId
+        ? await confirmQuantOrder(dbClient, client, activeDurableIntentId, currentPrice,
             openOrderExecution.executionType === "passive_maker" ? { waitTtlMs: openOrderExecution.ttlMs } : undefined)
         : immediate?.isTerminal ? immediate : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
       openOrderUncertain = false;
@@ -3898,7 +3982,7 @@ export const openPositionTool = createTool({
       const actualFillSize = confirmedOpen.filledSize;
       const actualFillPrice = confirmedOpen.fillPrice;
       if (actualFillSize <= 0) {
-        if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "unfilled", String(order.id));
+        if (activeDurableIntentId) await updateQuantOrder(dbClient, activeDurableIntentId, "unfilled", String(order.id));
         return { success: false, state:"unfilled", message: `开仓失败：订单未成交（订单ID: ${order.id}）` };
       }
       // Cover the actual fill before fees, indicators, local accounting and notifications.
@@ -3913,7 +3997,7 @@ export const openPositionTool = createTool({
           logger.error("组合成交提前保护未确认，继续记账并核对持仓", error);
         }
       }
-      if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "accounting", String(order.id));
+      if (activeDurableIntentId) await updateQuantOrder(dbClient, activeDurableIntentId, "accounting", String(order.id));
       if (actualFillSize > 0 && !openPositionActionIntentFilled) {
         await updatePositionActionIntent({
           dbClient,
@@ -4286,7 +4370,7 @@ export const openPositionTool = createTool({
         positionUid,
         type: "open",
         orderSource: source || "llm",
-        openedStrategy: strategyForProfile || (source === "scanner" ? "scanner" : "llm"),
+        openedStrategy: source === "manual" ? "manual" : (strategyForProfile || (source === "scanner" ? "scanner" : "llm")),
       });
 
       // 中文注释：写入初始止损/止盈到持仓记录（订单不挂出，监控器依据价位触发）
@@ -4571,13 +4655,39 @@ export const openPositionTool = createTool({
         openedStrategy: strategyForProfile || null,
         positionCycleCandidateId: linkedPositionCycleCandidateId,
       });
+      if (quantOrderIntentId) {
+        const position = (await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [positionUid] })).rows[0];
+        if (!position) throw new Error("开仓记账缺少量化仓位凭据");
+        await settleOwnedConfirmedOrder({ dbClient, exchangeClient: client, position,
+          order: { id: String(order.id), type: "open", quantity: actualFillSize } });
+        await updateQuantOrder(dbClient, quantOrderIntentId, "completed", String(order.id));
+      } else if (manualOpenIntentId) {
+        await updateQuantOrder(dbClient, manualOpenIntentId, "completed", String(order.id));
+      }
       let manualNativeWarning: string | undefined;
       let manualTpOrderId: string | null = null;
-      try { await ensureNativeProtection(dbClient, client); }
-      catch (error) {
-        manualNativeWarning = String((error as any)?.message || error);
-        await latchAccountHalt(dbClient, `native_stop_failed:${symbol}`, true);
-        logger.error("原生止损安装失败，账户进入清仓保护", error);
+      const protRes = await ensureCryptoNativeProtectionOrEmergencyClose({
+        db: dbClient,
+        client,
+        symbol,
+        side,
+        positionUid,
+        quantity: finalQuantity,
+        haltReason: `native_stop_failed:${symbol}`,
+        allowEmergencyClose: !approval && !mergedLogicalPosition.merged,
+        onBeforeEmergencyClose: releaseOpenLocks,
+      });
+      if (!protRes.protected) {
+        manualNativeWarning = protRes.error;
+        if (protRes.emergencyClosed) {
+          return {
+            success: false,
+            reasonCode: "native_stop_failed_emergency_closed",
+            orderId: result.orderId,
+            positionUid,
+            message: `开仓后原生止损安装失败，已自动紧急平仓消除裸仓风险：${protRes.error}`,
+          };
+        }
       }
       if (hasManualProtectionOverride && alignedManualTp !== undefined) {
         try {
@@ -4606,13 +4716,6 @@ export const openPositionTool = createTool({
           ...(manualNativeWarning ? { nativeWarning: manualNativeWarning } : {}),
         });
       }
-      if (quantOrderIntentId) {
-        const position = (await dbClient.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [positionUid] })).rows[0];
-        if (!position) throw new Error("开仓记账缺少量化仓位凭据");
-        await settleOwnedConfirmedOrder({ dbClient, exchangeClient: client, position,
-          order: { id: String(order.id), type: "open", quantity: actualFillSize } });
-        await updateQuantOrder(dbClient, quantOrderIntentId, "completed", String(order.id));
-      }
       void notifyTradeOpened(result);
       if(sizingAudit) {sizingAudit.status="filled";sizingAudit.positionUid=positionUid;}
       return result;
@@ -4625,14 +4728,15 @@ export const openPositionTool = createTool({
           openOrderUncertain=false;
         }catch(auditError){logger.error('明确拒单审计失败，继续按未知委托保护',auditError);}
       }
-      if (quantOrderIntentId) {
-        const state = await dbClient.execute({ sql: "SELECT status FROM quant_order_intents WHERE client_order_id=?", args: [quantOrderIntentId] }).catch(() => null);
+      const catchDurableIntentId = quantOrderIntentId || manualOpenIntentId;
+      if (catchDurableIntentId) {
+        const state = await dbClient.execute({ sql: "SELECT status FROM quant_order_intents WHERE client_order_id=?", args: [catchDurableIntentId] }).catch(() => null);
         if (state?.rows[0]?.status === "aborted") openOrderUncertain = false;
         else if (state && !["completed", "unfilled"].includes(String(state.rows[0]?.status))) openOrderUncertain = true;
       }
       if (openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted)) {
         await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "uncertain" }).catch(e => logger.error("记录未知开仓意图失败", e));
-        const haltReason = quantOrderIntentId ? `unknown_open_order:${symbol}:${quantOrderIntentId}` : `unknown_open_order:${symbol}`;
+        const haltReason = catchDurableIntentId ? `unknown_open_order:${symbol}:${catchDurableIntentId}` : `unknown_open_order:${symbol}`;
         await latchAccountHalt(dbClient, haltReason).catch(e => logger.error("持久化未知订单熔断失败", e));
       }
       const liquidityBlock = quantLiquidityBlockResult(error, openOrderUncertain || openPositionActionIntentFilled);
@@ -4661,7 +4765,7 @@ export const openPositionTool = createTool({
         reasonCode: openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted) ? "open_execution_uncertain" : "open_execution_error",
         error: error.message,
         quantOrderIntentId,
-        intentId: quantOrderIntentId || openPositionActionIntentId,
+        intentId: catchDurableIntentId || openPositionActionIntentId,
         ...(openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted)
           ? {state:"reconciling",message:"开仓成交待核验，请勿重复提交"} : {message:`开仓失败: ${error.message}`}),
       };
@@ -4684,8 +4788,7 @@ export const openPositionTool = createTool({
         });
       }
       await admission?.release().catch(e=>logger.error("释放开仓预留失败",e));
-      releaseSymbolActionLock(openActionLock);
-      releaseExecution();
+      releaseOpenLocks();
       if (
         validatedPositionCycleCandidateId &&
         positionCycleCandidateClaimToken &&

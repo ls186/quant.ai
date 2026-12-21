@@ -55,6 +55,7 @@ export const safetySuites = {
     'auditGovernanceRegression.test.ts',
     'okxAdapterParity.test.ts',
     'gateAdapterParity.test.ts',
+    'cryptoOrderGatewayAndEntryChannels.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

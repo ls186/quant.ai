@@ -15,7 +15,6 @@ import {
 import {
 	evaluateTokenizedStockContractRisk,
 	executeTokenizedStockContractClose,
-	executeTokenizedStockContractOpen,
 	getTokenizedStockContractState,
 	resolveTokenizedStockContractTrustedMarket,
 	type TokenizedStockContractMarketInput,
@@ -174,22 +173,16 @@ export const closeTokenizedStockContractTool = createTool({
 export const openTokenizedStockContractTool = createTool({
 	name: "openTokenizedStockContract",
 	description:
-		"开仓美股代币合约，必须先通过模块专用风控；dry_run/testnet/live 由 TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE 控制，不复用加密合约主交易循环。",
+		"【已停用】旧版美股独立开仓工具；自动开仓请统一走 tokenizedStockPortfolioPlanner，手动开仓请走美股工作台 API。",
 	parameters: marketInputSchema.extend({
 		llmDecisionId: z.string().optional().describe("LLM 决策 ID，用于审计追踪"),
 		idempotencyKey: z.string().optional().describe("信号/决策去重键，防止重复开仓"),
 		reason: z.string().optional().describe("LLM 交易理由摘要"),
 	}),
-	execute: async (input) =>
-		executeTokenizedStockContractOpen({
-			symbol: input.symbol,
-			side: input.side,
-			leverage: input.leverage,
-			marginUsdt: input.marginUsdt,
-			confidence: input.confidence,
-			market: toMarket(input),
-			source: "agent_tokenized_stock_contract_tool",
-			llmDecisionId: input.llmDecisionId,
-			idempotencyKey: input.idempotencyKey,
-		}),
+	execute: async () => ({
+		success: false,
+		reasonCode: "legacy_equity_tool_retired",
+		message:
+			"旧版美股独立开仓工具已停用，请通过 tokenizedStockPortfolioPlanner 规划器或美股人工交易 API 执行开仓",
+	}),
 });

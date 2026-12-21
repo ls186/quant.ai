@@ -184,12 +184,17 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         if(intent.action!=="open") throw new Error("加仓恢复动作与日志不一致");
         validatePositionAddition(context,request,intent.environment,intent.symbol);
       }
-      if (!cycleOwner && !context.positionPool && !context.emergencyPool && !context.positionAddition && !context.multiTargetExit && !context.keltner && !context.legacyClose) {
+      if (context.manualOpen) {
+        if (intent.action !== "open") throw new Error("手动开仓恢复动作与日志不一致");
+        const { validateManualOpenSnapshot } = await import("../services/cryptoOrderGateway");
+        validateManualOpenSnapshot(context, request, intent.symbol);
+      }
+      if (!cycleOwner && !context.positionPool && !context.emergencyPool && !context.positionAddition && !context.multiTargetExit && !context.keltner && !context.legacyClose && !context.manualOpen) {
         const binding = await db.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'");
         if (JSON.parse(String(binding.rows[0]?.value)).id !== intent.environment) throw new Error("订单恢复账户与账本绑定不一致");
       }
       environmentValid = true;
-      if (intent.action === "open" && (context.signal || context.keltner) && !context.positionAddition)
+      if (intent.action === "open" && (context.signal || context.keltner || context.manualOpen) && !context.positionAddition)
         openingHaltReason = `unknown_open_order:${intent.symbol}:${intent.client_order_id}`;
       const batch = await recoverEmergencyPoolBatch(db,client,intent,(tx,context,orderId)=>finishActionIntent(tx,context,'committed',orderId));
       if (batch) {
@@ -260,6 +265,13 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         const {settleKeltnerEntry}=await import("../services/midTermTrendEngine");
         await settleKeltnerEntry(db,client,intent,orderId,parsed.filledSize);
         results.push({id:intent.client_order_id,status:"completed"});continue;
+      }
+      if (context.manualOpen) {
+        const { settleRecoveredManualOpen } = await import("../services/cryptoOrderGateway");
+        await settleRecoveredManualOpen(db, client, intent, orderId, parsed.filledSize);
+        await finishActionIntent(db, context, "committed", orderId);
+        results.push({ id: intent.client_order_id, status: "completed" });
+        continue;
       }
       if(context.multiTargetExit) {
         await settleMultiTargetPoolExit(db,client,intent,orderId,parsed.filledSize);

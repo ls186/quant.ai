@@ -33,7 +33,6 @@ const tokenizedStockContractAgentTools = [
 	tradingTools.getTokenizedStockContractMarketTool,
 	tradingTools.getTokenizedStockContractStatusTool,
 	tradingTools.checkTokenizedStockContractRiskTool,
-	tradingTools.openTokenizedStockContractTool,
 	tradingTools.closeTokenizedStockContractTool,
 ];
 

@@ -37,11 +37,13 @@ import {assertQuantQuoteFresh} from './entryEstimate';
 import {assertQuantSignalConfigRevision,type QuantSignalConfig} from './signalConfig';
 import type {QuantOrderBudget} from './orderBudget';
 import { assertLegacyCloseEnvironment, validateLegacyClose, type LegacyClosePlan } from './legacyCloseSettlement';
+import { validateManualOpenSnapshot, type ManualOpenOrderSnapshot } from '../services/cryptoOrderGateway';
 
 export type QuantOrderRequest = Parameters<IExchangeClient["placeOrder"]>[0];
 export type QuantOrderContext = {
   legacyClose?: LegacyClosePlan;
   keltner?: import("../services/midTermTrendEngine").KeltnerSnapshot;
+  manualOpen?: ManualOpenOrderSnapshot;
   entryTiming?:EntryTimingSnapshot;
   riskSizing?: EntrySizing;
   sizingAuditId?: string;
@@ -121,6 +123,10 @@ export async function prepareQuantOrder(db: Client, input: {
   } else if (input.context.positionAddition) {
     if(input.action!=="open") throw new Error("加仓日志动作必须为开仓");
     validatePositionAddition(input.context,input.request,env.id,input.symbol);
+  } else if (input.context.manualOpen) {
+    if (input.action !== "open" || input.context.signal || input.context.legacyClose)
+      throw new Error("手动开仓日志动作与上下文冲突");
+    validateManualOpenSnapshot(input.context, input.request, input.symbol);
   } else if (input.action === "open" && (!input.context.signal || !input.context.config || !input.context.intentNote)) throw new Error("量化开仓缺少恢复上下文");
   if (input.context.legacyClose) {
     if (input.action !== "close" || input.context.positionPool || input.context.emergencyPool || input.context.positionCycleCandidateId)

@@ -7,6 +7,10 @@ import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type IExchangeClient } from "./exchangeClient";
 import { ensureNativeProtection } from "./nativeProtection";
+import {
+  assertCryptoCrossEngineRiskBudget,
+  submitManagedCryptoOrder,
+} from "./cryptoOrderGateway";
 import { createHash } from "node:crypto";
 import { prepareQuantOrder, submitQuantOrder, updateQuantOrder, pendingQuantOrders } from "../quant/orderJournal";
 import { confirmQuantOrder } from "../quant/orderConfirmation";
@@ -848,20 +852,47 @@ export async function executeCryptoPositionAdd(
     const maxMargin = Math.min(p.requestedMargin,riskCheck.adjusted.amountUsdt,riskCheck.context.availableBalance);
     if (!(maxMargin>0) || p.exactMargin>maxMargin+1e-8 || p.leverage>riskCheck.adjusted.leverage)
       return {success:false,message:"加仓超过风控允许的保证金或杠杆"};
-    intentId = await prepareQuantOrder(db,{symbol:p.symbol,action:"open",execution:pool.environment.network,environmentId:pool.environment.id,
-      request:{contract,size:p.side==="long"?p.addQty:-p.addQty,price:0,expectedLeverage:p.leverage},
-      context:{position:row,positionAddition:{version:1,pool,expiresAt:Date.now()+60000,maxMargin,
-        persistLayer:true,reason:"dashboard_manual_add",manualRequestKey}}});
-    const order = await submitQuantOrder(db,client,intentId,undefined,verify);
-    const orderId = String(order.id);
-    const parsed = await confirmQuantOrder(db,client,intentId);
-    if (parsed.filledSize === 0) {
-      await updateQuantOrder(db,intentId,"unfilled",orderId);
+    const crossBudget = await assertCryptoCrossEngineRiskBudget({
+      db,
+      client,
+      symbol: p.symbol,
+      side: p.side,
+      requiredMarginUsdt: p.exactMargin,
+      notionalUsdt: p.exactMargin * p.leverage,
+      channel: "manual_add",
+    });
+    if (!crossBudget.allowed) {
+      return { success: false, reasonCode: crossBudget.reasonCode, message: crossBudget.message || "跨引擎账户总风险预算不足，拦截加仓" };
+    }
+    const managed = await submitManagedCryptoOrder({
+      db,
+      client,
+      symbol: p.symbol,
+      action: "open",
+      execution: pool.environment.network,
+      environmentId: pool.environment.id,
+      request: { contract, size: p.side === "long" ? p.addQty : -p.addQty, price: 0, expectedLeverage: p.leverage },
+      context: {
+        position: row,
+        positionAddition: {
+          version: 1,
+          pool,
+          expiresAt: Date.now() + 60000,
+          maxMargin,
+          persistLayer: true,
+          reason: "dashboard_manual_add",
+          manualRequestKey,
+        },
+      },
+      onPrepared: (id) => { intentId = id; },
+      beforeTransport: verify,
+    });
+    const orderId = managed.orderId;
+    if (managed.unfilled) {
       return {success:false,state:"unfilled",orderId,message:"加仓订单已终结，零成交"};
     }
-    await updateQuantOrder(db,intentId,"accounting",orderId);
-    const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===intentId)!;
-    const fill=await settlePositionAddition(db,client,intent,orderId,parsed.filledSize);
+    const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===managed.intentId)!;
+    const fill=await settlePositionAddition(db,client,intent,orderId,managed.filledSize);
     const nativeSynced=await finalizePositionAddition(db,client,intent,fill);
     clearMonitoringCache(contract);
     const partial=fill.quantity+1e-10<p.addQty;

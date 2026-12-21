@@ -2459,6 +2459,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				strategy: body.strategy ? String(body.strategy) : undefined,
 				source: "dashboard_manual_gtx",
 				intentNote: body.intentNote ? String(body.intentNote) : "美股工作台手动 Post-Only(GTX) 挂单",
+				pauseAutoManage: body.pauseAutoManage === true,
 			});
 			return c.json({ success: result.success, result }, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
@@ -6777,6 +6778,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				side,
 				leverage,
 				amountUsdt,
+				source: "manual",
 				riskProfile,
 				timeHorizon,
 				intentNote: force ? "手工强制提交开仓" : "手工开仓",

@@ -19,6 +19,10 @@ import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
 import { ensureNativeProtection } from "./nativeProtection";
+import {
+  assertCryptoCrossEngineRiskBudget,
+  ensureCryptoNativeProtectionOrEmergencyClose,
+} from "./cryptoOrderGateway";
 import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
@@ -543,8 +547,27 @@ export async function placeLlmRestingLimitOrder(
     const exitRisk = freezeCycleExitRisk(input.riskProfile);
     const clientOrderId = approval?.id ?? `r${randomBytes(12).toString("hex")}`;
     const envId = quantEnvironment().id;
-    if (maker) await installRestingProjection(db);
     const actualMargin = Number((notional / leverage).toFixed(4));
+
+    const crossBudget = await assertCryptoCrossEngineRiskBudget({
+      db,
+      client,
+      symbol,
+      side: input.side,
+      requiredMarginUsdt: actualMargin,
+      notionalUsdt: notional,
+      channel: maker || input.sourceMode === "portfolio" ? "portfolio" : isMidTerm4h ? "midterm_4h" : "resting_gtx",
+      accountSnapshot: { total: equity, available: Number(account?.available ?? NaN) },
+    });
+    if (!crossBudget.allowed) {
+      return {
+        success: false,
+        reasonCode: crossBudget.reasonCode || "cross_engine_budget_exceeded",
+        message: crossBudget.message || "跨引擎账户总风险预算不足，拦截本次挂单",
+      };
+    }
+
+    if (maker) await installRestingProjection(db);
 
     await db.execute({
       sql: `INSERT INTO llm_resting_orders(
@@ -712,6 +735,13 @@ export async function cancelLlmRestingLimitOrder(
   for (const order of targets) {
     const release = tryAcquireTradeExecution(order.symbol, false);
     if (!release) continue;
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        release();
+      }
+    };
     try {
       if(await staleDecision(db)||await dispatchExecutionGuard(db)||!await isTradingLoopsEnabled())break;
       await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "llm_cancelled");
@@ -906,6 +936,7 @@ async function settleRestingOrderFill(
   filledSize: number,
   fallbackPrice: number,
   terminal = true,
+  onBeforeEmergencyClose?: () => void,
 ): Promise<void> {
   if (!(filledSize > 0 && filledSize <= order.quantity + 1e-9 && fallbackPrice > 0))
     throw new Error("invalid_resting_fill");
@@ -1076,8 +1107,26 @@ async function settleRestingOrderFill(
     `中长线被动挂单(GTX)已成交入账: ${order.symbol} ${order.side.toUpperCase()} ${filledSize} @ ${fillPrice} (fee=${totalFee.toFixed(5)}, uid=${positionUid})`,
   );
 
-  // Immediately install native STOP_MARKET protection for the newly filled position.
-  await ensureNativeProtection(db, client);
+  // Immediately install native STOP_MARKET protection for the newly filled position;
+  // if protection fails after retry, latch halt and immediately flatten the newly filled naked position.
+  const prot = await ensureCryptoNativeProtectionOrEmergencyClose({
+    db,
+    client,
+    symbol: order.symbol,
+    side: order.side,
+    positionUid,
+    quantity: filledSize,
+    haltReason: `resting_fill_protection_failed:${order.symbol}:${orderId}`,
+    allowEmergencyClose: !isMergeAddToExisting && terminal && Boolean(onBeforeEmergencyClose),
+    onBeforeEmergencyClose,
+  });
+  if (!prot.protected) {
+    throw new Error(
+      prot.emergencyClosed
+        ? `被动挂单成交后原生止损安装失败，已自动紧急平仓: ${prot.error}`
+        : `被动挂单成交后原生止损安装失败，账户已进入强制清仓保护: ${prot.error}`,
+    );
+  }
   // 若该挂单带目标止盈价（非合并加仓覆盖原止盈），同步挂出交易所原生止盈条件单
   if (!isMergeAddToExisting && Number(order.take_profit) > 0) {
     await syncNativeTakeProfitForContract(db, client, {
@@ -1178,6 +1227,13 @@ export async function syncLlmRestingOrders(
     if (deps.onlyId && deps.onlyId !== order.id) continue;
     const release = tryAcquireTradeExecution(order.symbol, false);
     if (!release) continue;
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        release();
+      }
+    };
     try {
       const raw = order.order_id ? await client.getOrder(order.order_id, order.contract)
         : await client.getOrderByClientId(order.id, order.contract);
@@ -1207,7 +1263,7 @@ export async function syncLlmRestingOrders(
 
       if (parsed.isTerminal) {
         if (parsed.filledSize > 0) {
-          await settleRestingOrderFill(db, client, order, parsed.filledSize, parsed.fillPrice);
+          await settleRestingOrderFill(db, client, order, parsed.filledSize, parsed.fillPrice, true, releaseOnce);
           settled++;
         } else {
           await db.execute({
@@ -1256,7 +1312,7 @@ export async function syncLlmRestingOrders(
     } catch (error) {
       logger.warn(`巡检中长线被动挂单异常 (${order.symbol} ${order.order_id}): ${String((error as any)?.message || error)}`);
     } finally {
-      release();
+      releaseOnce();
     }
   }
 

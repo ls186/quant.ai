@@ -292,6 +292,7 @@ export interface TokenizedStockRestingOrderInput {
 	intentNote?: string;
 	allowExistingPositionAdd?: boolean;
 	bypassRestingEnabledGate?: boolean;
+	pauseAutoManage?: boolean;
 }
 
 export interface TokenizedStockRestingOrderResult {
@@ -3647,6 +3648,18 @@ export async function placeTokenizedStockRestingOrder(
 			askAtPlace: ask,
 			distancePct: Number(distancePct.toFixed(3)),
 			confidence: input.confidence,
+			...(input.pauseAutoManage === true
+				? {
+						autoManagePaused: true,
+						manualProtection: {
+							stopLoss: alignedStop,
+							takeProfit: alignedTp ?? null,
+							pauseAutoManage: true,
+							source: input.source || "dashboard_manual_gtx",
+							updatedAt: nowIso,
+						},
+					}
+				: {}),
 		};
 
 		const baseRecord: TokenizedStockRestingOrder = {
@@ -5098,6 +5111,7 @@ export async function executeTokenizedStockManualOpen(
 				source: "dashboard_manual_gtx",
 				intentNote: "手动限价开仓 (GTX)",
 				bypassRestingEnabledGate: true,
+				pauseAutoManage: params.pauseAutoManage === true,
 			},
 			deps,
 		);
