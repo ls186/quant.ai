@@ -1,3 +1,4 @@
+import { nativeExitReceipt } from "../../src/services/nativeExitReceipt";
 import { gateProtectiveStop, okxProtectiveStop } from "../../src/services/protectiveStopDetails";
 import { syncBusinessReceipts, recordPendingExecution } from "../../src/services/receiptSync";
 import { reconcileExitReceipt } from "../../src/portfolio/recovery";
@@ -382,6 +383,11 @@ for (const kind of [
           assert.equal(receipt.intentState, "unfilled");
         }
         assert.equal((await db.execute("SELECT status FROM midterm_trend_events")).rows[0].status, source);
+        if (pool) {
+          const peer = await nativeExitReceipt(db, env.id, id, "BTC", "v");
+          assert.equal(peer?.quantity, 4);
+          assert.equal(peer?.source, source);
+        }
       }
       if (pool) {
         await assert.rejects(db.execute("UPDATE quant_pool_fill_allocations SET quantity=0"), /immutable/);

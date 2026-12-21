@@ -37,4 +37,11 @@ try {
   await db.execute("UPDATE quant_order_intents SET status='unfilled'");
   await run();
   assert.equal((await read()).status,"rejected");
+  await db.execute("CREATE TABLE quant_events(id,symbol,status,payload)");
+  await db.execute("UPDATE ai_portfolio_cycles SET status='check_required'");
+  await db.execute("UPDATE ai_portfolio_actions SET status='check_required',receipt='{}'");
+  await db.execute("UPDATE quant_order_intents SET status='unfilled',order_id=NULL");
+  await run();
+  assert.equal((await read()).status,"rejected");
+  assert.equal((await db.execute("SELECT status FROM ai_portfolio_cycles")).rows[0].status,"failed");
 } finally { db.close(); }

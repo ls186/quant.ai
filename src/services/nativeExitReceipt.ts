@@ -22,7 +22,7 @@ export async function nativeExitReceipt(
     proof.environment !== env ||
     proof.clientOrderId !== id ||
     !uid ||
-    proof.positionUid !== uid ||
+    (!proof.pool && proof.positionUid !== uid) ||
     !proof.nativeOrderId ||
     !(proof.quantity > 0) ||
     (proof.nativeSource && !["native_stop", "native_take_profit"].includes(proof.nativeSource))

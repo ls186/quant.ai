@@ -1,4 +1,5 @@
 import { validateMultiTargetExit } from "./multiTargetPoolExit";
+import { MAX_EXCHANGE_CLOCK_SKEW_MS } from "../marketDiscovery/quality";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -87,6 +88,7 @@ export async function recoverNativeCloseRace(
 
   const emergency = context.emergency === true && halt.closeRequired && Date.parse(halt.triggeredAt) <= createdAt;
   const incidentAt = emergency ? createdAt : Date.parse(halt.triggeredAt);
+  const fillBoundary = emergency ? createdAt + 60000 : incidentAt + MAX_EXCHANGE_CLOCK_SKEW_MS;
   if (
     !emergency &&
     (halt.reason !== `unknown_close_order:${intent.symbol}:${intent.client_order_id}` ||
@@ -103,7 +105,7 @@ export async function recoverNativeCloseRace(
   });
   if (observations.rows.length) throw new Error("未知平仓已有订单回报凭据，不能按原生全平竞态恢复");
   const verify = async (closeId: string, closed: { fills: ExecutionFill[]; quantity: number; timestamp: string }) => {
-    if (closed.fills.some((f) => f.timestamp > incidentAt)) throw Error("原生成交晚于竞态边界");
+    if (closed.fills.some((f) => f.timestamp > fillBoundary)) throw Error("原生成交晚于竞态边界");
     const { nativeClientId, algoId, takeProfit, stop } = await proveNativeExit(
       client,
       environment.exchange,
@@ -374,7 +376,7 @@ export async function recoverNativeCloseRace(
       !near(Number(context.legacyClose!.multiplier), Number(info.quantoMultiplier ?? info.quanto_multiplier)))
   )
     throw Error("原生退出仓位成本或乘数不一致");
-  if (!near(closed.quantity, Number(position.quantity)) || closed.fills.some((f) => f.timestamp > incidentAt))
+  if (!near(closed.quantity, Number(position.quantity)) || closed.fills.some((f) => f.timestamp > fillBoundary))
     throw new Error("原生全平成交时间不符合本次平仓竞态");
   const booked = (
     await db.execute({
@@ -486,6 +488,9 @@ export async function recoverNativeCloseRace(
     });
     await finish.finalize(tx);
     await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
   } finally {
     tx.close();
   }

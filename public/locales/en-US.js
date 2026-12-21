@@ -328,8 +328,6 @@ window.QuantEnglish = Object.freeze({
     "原生止损已成交 @": "Exchange stop-loss filled @",
     "原生止盈已成交 @": "Exchange take-profit filled @",
     "最近 4H 退出回执": "Recent 4H exit receipts",
-    "共振反转离场": "Reversal exit",
-    "反转离场失败": "Reversal exit failed",
     "日内亏损待核验，暂停开仓": "Daily loss unverified. New entries paused.",
     "本地请求未成交": "Local request unfilled",
     "反转离场部分成交": "Reversal partially filled",

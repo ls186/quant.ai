@@ -134,7 +134,7 @@ async function nativeCloseProof(db: Pick<Client,"execute">, halt: AccountHalt, s
     const stop=proof.protection;
     const gate=environment.startsWith("gate:");
     const child=gate?stop?.gateChild:stop?.execution;
-    const sizedTp=tp && environment.startsWith("okx:") && child?.quantity===proof.quantity;
+    const sizedTp=tp && environment.startsWith("okx:") && child?.quantity!=null && Math.abs(child.quantity-proof.quantity)<=proof.quantity*1e-9;
     if(!(tp?stop?.takeProfitMarket:stop?.stopMarket) || !stop.markPrice || (!stop.closeAll && !sizedTp) ||
        !stop.reduceOnly || stop.active!==false || stop.id!==proof.nativeAlgoId || stop.contract!==contract ||
        stop.side!==side || child?.orderId!==proof.nativeOrderId || child.clientOrderId!==proof.nativeClientOrderId ||

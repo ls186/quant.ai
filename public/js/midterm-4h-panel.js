@@ -204,9 +204,9 @@
             for(const a of recent){
                 const row=make('div','midterm-4h-active-item');
                 const meta=statusMeta(a.status);
-                row.append(make('strong','mono',a.symbol),badge(window.QuantI18n.t(meta.label),meta.tone),
+                row.append(make('strong','mono',a.symbol),badge(window.QuantI18n?.t(meta.label) || meta.label,meta.tone),
                     make('span','mono',fmtTime(a.createdAt || a.barClose)));
-                if(a.status.startsWith('native_'))row.append(make('span','quant-muted',window.QuantI18n.t('本地请求未成交')));
+                if(a.status.startsWith('native_'))row.append(make('span','quant-muted',window.QuantI18n?.t('本地请求未成交') || '本地请求未成交'));
                 list.append(row);
             }
         }

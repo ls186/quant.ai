@@ -233,7 +233,9 @@ async function settleNativeEquityExit(db:Client,client:ExecutionClient,current:T
     throw Error("美股原生退出缺少入场凭据");
   const fills=await client.getExecutionFills(contract,{startTime,endTime});
   if(fills.some(f=>!Number.isSafeInteger(f.timestamp))) throw Error("美股成交时间无效");
-  const first=Math.min(...fills.filter(f=>f.orderId===openings[0].orderId).map(f=>f.timestamp));
+  const openFills=fills.filter(f=>f.orderId===openings[0].orderId);
+  if(!openFills.length) throw Error("美股原生退出缺少开仓成交");
+  const first=Math.min(...openFills.map(f=>f.timestamp));
   const lifetime=fills.filter(f=>f.timestamp>=first);
   if(lifetime.some(f=>f.positionSide!==p.side)) throw Error("美股成交方向不唯一");
   const ledger=provePositionFillLedger({fills:lifetime,contract,side:p.side,entryOrderId:openings[0].orderId,
@@ -270,7 +272,7 @@ async function settleNativeEquityExit(db:Client,client:ExecutionClient,current:T
     const positions=(await tx.execute({sql:"SELECT * FROM tokenized_stock_contract_positions WHERE contract=? AND status='OPEN'",args:[contract]})).rows;
     if(!record || JSON.stringify(record)!==JSON.stringify(current) || positions.length!==1 ||
       positions[0].position_id!==p.positionId || Number(positions[0].entry_price)!==p.entryPrice ||
-      (takeProfit ? JSON.parse(String(positions[0].metadata_json)).nativeTpOrderId : positions[0].native_stop_order_id)!==algoId ||
+      (takeProfit ? JSON.parse(String(positions[0].metadata_json || "null"))?.nativeTpOrderId : positions[0].native_stop_order_id)!==algoId ||
       JSON.stringify((await tx.execute(history)).rows)!==JSON.stringify(trades) ||
       (await tx.execute({sql:"SELECT 1 FROM tokenized_stock_contract_trades WHERE contract=? AND order_id=? UNION ALL SELECT 1 FROM tokenized_stock_contract_orders WHERE contract=? AND order_id=?",args:[contract,orderId,contract,orderId]})).rows.length)
       throw Error("美股原生退出核验期间归属发生变化");
@@ -281,5 +283,8 @@ async function settleNativeEquityExit(db:Client,client:ExecutionClient,current:T
     await tx.execute({sql:"UPDATE tokenized_stock_contract_orders SET status='unfilled',fill_evidence_json=?,last_error=NULL WHERE client_order_id=?",
       args:[JSON.stringify(proof),current.client_order_id]});
     await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
   } finally {tx.close();}
 }

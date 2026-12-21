@@ -5273,7 +5273,8 @@ export const closePositionTool = createTool({
           validateExchangePositions(rows);
           return rows;
         }).catch(()=>null);
-        if(fresh && fresh.every(p=>Number(p.size)===0 || (p.contract && p.contract!==contract))){
+        const normalizedContract = contract.toUpperCase().replace(/[_-]/g, "");
+        if(fresh && fresh.every(p=>Number(p.size)===0 || (p.contract && String(p.contract).toUpperCase().replace(/[_-]/g, "")!==normalizedContract))){
           await updateQuantOrder(dbClient,quantCloseIntentId,"uncertain",undefined,"flat_before_local_stop");
           throw Error("交易所已空仓，未重复发送平仓委托，等待原生回执核验");
         }

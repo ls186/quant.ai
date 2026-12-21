@@ -586,7 +586,6 @@ export async function reconcileExitReceipt(
 		if (!intent || (orderId && orderId !== String(intent.order_id))) return;
 		if(intent.status==="unfilled" && !intent.order_id){
       native=await nativeExitReceipt(db,env,intentId,String(intent.symbol),uid);
-      if(!native)return;
     }
     if (!native && (intent.status === "unfilled" || intent.status === "aborted")) {
 			if (Number(receipt.quantity)>0) return;

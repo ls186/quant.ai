@@ -49,15 +49,16 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
     if(state==="unfilled" && !row.order_id && row.action==="close"){
       if(table==="quant_order_intents" && tables.has("quant_events")){
         const native=await nativeExitReceipt(db,env,id,String(row.symbol),parse(row.context_json)?.position?.position_uid);
-        return native;
+        if(native) return native;
       }
       if(table==="tokenized_stock_contract_orders" && row.fill_evidence_json){
         const proof=parse(row.fill_evidence_json);
-        if(proof?.environment!==env || proof.clientOrderId!==id || !proof.nativeOrderId ||
-            !["native_stop_triggered","native_take_profit"].includes(proof.source))return;
-        const tp=proof.source==="native_take_profit";
-        return {state:"filled",success:true,message:tp?"原生止盈已成交":"原生止损已成交",orderId:proof.nativeOrderId,
-          quantity:proof.quantity,source:tp?"native_take_profit":"native_stop",intentState:"unfilled"};
+        if(proof?.environment===env && proof.clientOrderId===id && proof.nativeOrderId &&
+            ["native_stop_triggered","native_take_profit"].includes(proof.source)){
+          const tp=proof.source==="native_take_profit";
+          return {state:"filled",success:true,message:tp?"原生止盈已成交":"原生止损已成交",orderId:proof.nativeOrderId,
+            quantity:proof.quantity,source:tp?"native_take_profit":"native_stop",intentState:"unfilled"};
+        }
       }
     }
     if(state==="aborted")state="failed";
