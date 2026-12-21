@@ -1,3 +1,5 @@
+// Archived readiness probe. No live or testnet submissions after V3.1.
+if (process.argv.length) throw Error("1m strategy retired");
 /** Testnet read-only critical-path probe: deliberately blocks immediately before every order POST.
  * Uses a separate evidence-only journal, never the trading ledger, and cannot execute a trade. */
 import assert from 'node:assert/strict';

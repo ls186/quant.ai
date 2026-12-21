@@ -4,7 +4,9 @@
 
 签名请求和默认公开 REST 使用 Binance 官方测试网地址 `https://demo-fapi.binance.com`。历史域名仍接受为测试网公开行情覆写或备用地址。环境变量中的公开行情地址不参与签名路由。测试网落库仍保留 `binance:testnet` 来源，线上正式网保持 `https://fapi.binance.com`。[Binance 官方 REST 文档](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info)
 
-## 分钟剥头皮执行延迟验收
+## 历史记录（1m 已退役）
+
+以下内容仅用于解释历史记录。新版本已禁止 1m 开仓，旧版执行命令不再适用。
 
 `--minute-scalp` 使用新版 `minute_scalp` 的 1m 配置、30 秒信号期限、2 秒报价期限及 10 分钟持仓计划，注入符合成本空间的测试信号，复用实际开仓、成交核对、原生保护、平仓及清理流程。它不证明自然突破信号、完整扫描调度或盈利能力；正常验收主动退出，不等待 10 分钟到期。
 

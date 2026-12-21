@@ -25,6 +25,7 @@ export async function report(
 	dir: string,
 	plan?: Plan,
 	evidence: Record<string, Evidence> = {},
+	liveCapture?: (samples: Parameters<typeof compareDiscovery>[0]) => void,
 ) {
 	if (!existsSync(dir))
 		return {
@@ -40,7 +41,11 @@ export async function report(
 		"../src/marketDiscovery/archive"
 	);
 	const { issue } = await import("../src/marketDiscovery/quality");
-	const { frames, gaps } = await readDiscoveryArchive(dir);
+	const { frames, gaps } = await readDiscoveryArchive(
+		dir,
+		Date.now(),
+		!!liveCapture,
+	);
 	const empty = {
 		decision: "research_only",
 		frames: frames.length,
@@ -162,6 +167,7 @@ export async function report(
 		];
 	});
 	if (gaps || rejected.length) for (const b of batches) b.incomplete = true;
+	liveCapture?.(batches);
 	return {
 		...compareDiscovery(batches, plan),
 		frames: frames.length,
