@@ -87,6 +87,7 @@ export function parseClosePercentage(body: Record<string, unknown>): number {
 export function closeResponse(result: any, progress?: PositionExitProgress) {
   if (result?.success && result.positionStatus === "closed") return { status: 200 as const,
     body: { success: true, accepted: true, state: "closed", message: "持仓已全部关闭", data: result } };
+  if(result?.state==="reconciling")return {status:202 as const,body:{success:false,accepted:true,state:"reconciling",message:"成交待核验，请勿重复提交",data:{...result,exitProgress:progress}}};
   if (progress?.state !== "blocked" && (progress || result?.fullExitPending === true)) return { status: 202 as const,
     body: { success: true, accepted: true, state: progress?.state || "queued", message: progress?.message || "全平请求已受理，等待执行",
       data: { ...result, exitProgress: progress } } };

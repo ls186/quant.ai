@@ -1,3 +1,7 @@
+import {linkManualReceipt} from "../api/manualReceipts";
+import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
+import {discoveryLink,trackOrder} from "../marketDiscovery/journal";
+import { assertEntryAuthorized } from "../services/instrumentEntryGuard";
 import {withExecutionCostContext, executionCostEmergency} from '../services/executionCostEvidence';
 import { saveSubmissionReceipt } from './submissionReceipt';
 import {makePoolExitCheckpoint,assertPoolExitCheckpoint,type PoolExitCheckpoint} from "./poolExitCheckpoint";
@@ -18,6 +22,7 @@ import { assertQuantEnvironment } from "./environment";
 import { initQuantStorage } from "./storage";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { OrderNotSubmittedError } from "../services/orderSubmissionError";
+import { duplicateOpenOrder } from "../services/fillOwnership";
 import {ConfirmedOrderRejectedError,saveConfirmedOrderRejection} from '../services/confirmedOrderRejection';
 import type { QuantExitRisk } from "./exitPolicy";
 import { matchesExitQuantity, VALIDATION_PROFIT_EXIT_REASON, type TradeExitContext } from "./exitContext";
@@ -36,6 +41,7 @@ import { assertLegacyCloseEnvironment, validateLegacyClose, type LegacyClosePlan
 export type QuantOrderRequest = Parameters<IExchangeClient["placeOrder"]>[0];
 export type QuantOrderContext = {
   legacyClose?: LegacyClosePlan;
+  keltner?: import("../services/midTermTrendEngine").KeltnerSnapshot;
   entryTiming?:EntryTimingSnapshot;
   riskSizing?: EntrySizing;
   sizingAuditId?: string;
@@ -104,7 +110,14 @@ export async function prepareQuantOrder(db: Client, input: {
     : assertQuantEnvironment(input.execution, input.environmentId);
   if (!input.symbol || input.request.contract !== `${input.symbol}_USDT` || !Number.isFinite(input.request.size) || input.request.size === 0 ||
       (input.action === "close") !== (input.request.reduceOnly === true)) throw new Error("量化订单请求与动作不一致");
-  if (input.context.positionAddition) {
+  if (input.context.keltner) {
+    const k=input.context.keltner;
+    if (input.action!=="open" || input.context.positionAddition || input.context.signal || input.context.legacyClose ||
+        input.request.tif!=="ioc" || !["long","short"].includes(k.setup.side || "") ||
+        Math.sign(input.request.size)!==(k.setup.side==="long"?1:-1) || !(Number(input.request.price)>0) ||
+        ![k.leverage,k.stopDist,k.multiplier,k.barClose,k.expiresAt].every(v=>Number.isFinite(v)&&v>0))
+      throw new Error("4H IOC 委托参数无效");
+  } else if (input.context.positionAddition) {
     if(input.action!=="open") throw new Error("加仓日志动作必须为开仓");
     validatePositionAddition(input.context,input.request,env.id,input.symbol);
   } else if (input.action === "open" && (!input.context.signal || !input.context.config || !input.context.intentNote)) throw new Error("量化开仓缺少恢复上下文");
@@ -116,6 +129,11 @@ export async function prepareQuantOrder(db: Client, input: {
     throw new Error("量化平仓缺少仓位快照");
   }
   const exit = input.context.exitContext;
+  if (exit?.metadata?.stage==="midterm_4h_tp1_2r" && exit.metadata.breakevenStopPrice!=null &&
+      (input.action!=="close" || !exit.positionBasis || exit.positionBasis.positionUid!==input.context.position?.position_uid ||
+       exit.positionBasis.side!==input.context.position?.side || !(Number(exit.metadata.breakevenStopPrice)>0) ||
+       !Number.isFinite(exit.metadata.breakevenStopPrice) || !Number.isFinite(exit.metadata.totalClosedPercent)))
+    throw new OrderNotSubmittedError("4H TP1 缺少可核验的保本计划");
   if (input.action === "close" && exit?.reason === VALIDATION_PROFIT_EXIT_REASON) {
     if (!(Number.isFinite(exit.validationLimitPrice) && exit.validationLimitPrice! > 0) ||
         input.request.price !== exit.validationLimitPrice || input.request.tif !== "fok")
@@ -140,6 +158,8 @@ export async function prepareQuantOrder(db: Client, input: {
       throw new Error("合并仓位平仓请求与冻结范围不一致");
   }
   await initQuantStorage(db);
+  if (input.action !== "close" && await duplicateOpenOrder(db))
+    throw new OrderNotSubmittedError("开仓成交重复，暂停新增风险，等待对账");
   const pending = await pendingQuantOrders(db, input.action === "close" ? input.symbol : undefined);
   if (pending.length) {
     const halt = await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'");
@@ -158,13 +178,18 @@ export async function prepareQuantOrder(db: Client, input: {
   // 25 alphanumeric characters fit Binance, OKX and Gate's t- suffix limit; never reused.
   const id = `q${randomBytes(12).toString("hex")}`, now = new Date().toISOString();
   const requestJson=JSON.stringify({...input.request,clientOrderId:id});
-  const context={...input.context};
+  const context={...input.context,...(input.action==="open"?{discovery:discoveryLink(input.symbol)}:{})};
   if(context.poolExitCheckpoint) throw new Error("pool_exit_checkpoint_must_be_created_before_submission");
   if(context.positionPool||context.multiTargetExit) context.poolExitCheckpoint=makePoolExitCheckpoint({
     client_order_id:id,environment:env.id,execution:input.execution,symbol:input.symbol,action:input.action,request_json:requestJson,
   },context);
-  await db.execute({ sql: "INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,status,request_json,context_json,created_at,updated_at) VALUES(?,?,?,?,?,'prepared',?,?,?,?)",
-    args: [id, env.id, input.execution, input.symbol, input.action, requestJson, JSON.stringify(context), now, now] });
+  const manualKey = context.positionAddition?.manualRequestKey;
+  const inserted = await db.execute({ sql: `INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,status,request_json,context_json,created_at,updated_at)
+    SELECT ?,?,?,?,?,'prepared',?,?,?,? ${manualKey ? `WHERE NOT EXISTS (SELECT 1 FROM quant_order_intents WHERE environment=? AND action='open'
+      AND json_extract(context_json,'$.positionAddition.manualRequestKey')=?)` : ""}`,
+    args: [id, env.id, input.execution, input.symbol, input.action, requestJson, JSON.stringify(context), now, now,...(manualKey?[env.id,manualKey]:[])] });
+  if (inserted.rowsAffected!==1) throw new OrderNotSubmittedError("加仓请求已受理，请核对原订单");
+  if(input.action==="open")trackOrder(input.symbol,id);
   return id;
 }
 
@@ -217,7 +242,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         !(Number.isFinite(exit.submitBefore) && Date.now() < exit.submitBefore!))
       throw new OrderNotSubmittedError("验证单净利盘口已过期，等待重新核验");
   };
-  try { await checkSubmission(); }
+  try { await linkManualReceipt(id); await checkSubmission(); }
   catch (error) {
     // This caller has not claimed submission. Another process may have advanced
     // the intent after our read; never relabel its dispatched order as unsent.
@@ -236,7 +261,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       await checkSubmission();
       if(row.action==='open'&&context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
       if(row.action==='open'&&context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
-      const expiresAt=context.positionAddition?.expiresAt ?? context.signal?.expiresAt;
+      const expiresAt=context.positionAddition?.expiresAt ?? context.keltner?.expiresAt ?? context.signal?.expiresAt;
       if (row.action === "open" && (!Number.isFinite(expiresAt) || Date.now() >= expiresAt!))
         throw new Error("量化信号已过期，禁止发送开仓请求");
       if(row.action === "open" && (context.signalConfig || context.entryEstimate || context.entryCompatibility?.mode === "reject")) {
@@ -253,6 +278,8 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       }
       await beforeTransport?.();
       if (row.action === "open") {
+        if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
+        await assertEntryAuthorized(row.symbol);
         assertEnvironment(row.execution, row.environment);
         if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);

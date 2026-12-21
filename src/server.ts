@@ -194,6 +194,7 @@ async function main() {
 	// 2. 初始化交易系统配置（读取环境变量并同步到数据库）
 	await initTradingSystem();
 	await initializeScannerConnectionSettings();
+	await (await import("./system/instrumentPolicy")).bindLegacyPolicyScopes();
 	// Resolve persisted execution state before exposing manual or automated entry paths.
 	const startupClient = createExchangeClient();
 	if ((await pendingPositionCycleExecutions(quantDb)).length || (await pendingQuantOrders(quantDb)).length) {

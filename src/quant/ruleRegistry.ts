@@ -131,6 +131,7 @@ export async function registerRuleVersion(researchId: string) {
 }
 export async function startRuleShadow(versionId: string) {
   const version=await loadRuleVersion(versionId);
+  validateQuantConfig(version.config);
   const id=randomUUID(),now=Date.now();
   const tx=await db.transaction("write");
   try {

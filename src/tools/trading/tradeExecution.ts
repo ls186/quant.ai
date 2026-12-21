@@ -1,3 +1,5 @@
+import {dashboardDispatch,linkManualReceipt} from "../../api/manualReceipts";
+import { assertEntryAuthorized } from "../../services/instrumentEntryGuard";
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
 import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
@@ -3682,6 +3684,7 @@ export const openPositionTool = createTool({
         await admission!.check();
         if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
         if(approval)await approval.beforeSend(openPositionActionIntentId,size,openOrderExecution.price,adjustedLeverage);
+        if (!quantOrderIntentId) await assertEntryAuthorized(symbol);
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };
@@ -3690,7 +3693,7 @@ export const openPositionTool = createTool({
         size,
         price: openOrderExecution.price,
         tif: openOrderExecution.tif,
-        ...(validatedPositionCycleCandidateId || bridgeOrderContext.getStore()?.signalId ? { clientOrderId: `c${randomUUID().replaceAll("-", "").slice(0, 24)}` } : {}),
+        ...(dashboardDispatch() || validatedPositionCycleCandidateId || bridgeOrderContext.getStore()?.signalId ? { clientOrderId: `c${randomUUID().replaceAll("-", "").slice(0, 24)}` } : {}),
         ...(quantExecutionContext.getStore() || validatedPositionCycleCandidateId ? { expectedLeverage: adjustedLeverage } : {}),
         ...(approval?{clientOrderId:approval.id,expectedLeverage:approval.leverage}:{}),
         beforeSend: recheckOpenBeforeSend,
@@ -3788,6 +3791,7 @@ export const openPositionTool = createTool({
           quantSubmission.entryEstimate=quantSubmission.entryPreparationEstimate;
           delete quantSubmission.entryPreparationEstimate;
           assertQuantEntryAllowed();
+          await assertEntryAuthorized(symbol);
           entryTiming?.begin('journal_prepare');
           quantOrderIntentId = await prepareQuantOrder(dbClient, { symbol, action: "open", execution: quantSubmission.config.execution,
             environmentId: quantSubmission.environmentId, request: orderRequest,
@@ -3842,6 +3846,7 @@ export const openPositionTool = createTool({
             }
           }
         }
+        if (!quantOrderIntentId) await assertEntryAuthorized(symbol);
         if (!validatedPositionCycleCandidateId && bridgeOrigin?.signalId) {
           if (bridgeOrigin.symbol !== symbol) throw new OrderNotSubmittedError("桥接信号与实际发单币种不一致");
           await checkpointBridgeOrder(dbClient, {signalId:bridgeOrigin.signalId,symbol,side,
@@ -3849,6 +3854,7 @@ export const openPositionTool = createTool({
         }
         if (sizingAudit) {sizingAudit.status="submitting";await writeEntrySizingAudit(dbClient,sizingAudit);}
         entryTiming?.begin('submission');
+        if(!quantOrderIntentId && dashboardDispatch())await linkManualReceipt(openPositionActionIntentId,{contract,clientOrderId:orderRequest.clientOrderId!});
         openOrderUncertain = true;
         dispatchedClientOrderId=quantOrderIntentId??orderRequest.clientOrderId;
         return quantOrderIntentId ? await submitQuantOrder(dbClient, client, quantOrderIntentId, assertQuantEntryAllowed, async () => {
@@ -3893,7 +3899,7 @@ export const openPositionTool = createTool({
       const actualFillPrice = confirmedOpen.fillPrice;
       if (actualFillSize <= 0) {
         if (quantOrderIntentId) await updateQuantOrder(dbClient, quantOrderIntentId, "unfilled", String(order.id));
-        return { success: false, message: `开仓失败：订单未成交（订单ID: ${order.id}）` };
+        return { success: false, state:"unfilled", message: `开仓失败：订单未成交（订单ID: ${order.id}）` };
       }
       // Cover the actual fill before fees, indicators, local accounting and notifications.
       // The normal post-accounting maintenance and portfolio reconciliation still verify it.
@@ -4638,12 +4644,13 @@ export const openPositionTool = createTool({
           metadata: { message: liquidityBlock.message, source, evidence: liquidityBlock.evidence } });
         return { ...liquidityBlock, quantOrderIntentId,entryEstimate:quantExecutionContext.getStore()?.entryEstimate ?? quantExecutionContext.getStore()?.entryPreparationEstimate };
       }
-      void notifySystemError("开仓失败", error.message, { symbol, side, leverage, amountUsdt });
+      const pendingReceipt=openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted);
+      void notifySystemError(pendingReceipt?"开仓成交待核验":"开仓失败", error.message, { symbol, side, leverage, amountUsdt });
       void recordScannerGateEvent({
         stage: "open_position",
         gateId: "open_position_terminal",
         action: "block",
-        reasonCode: "open_position_failed",
+        reasonCode:pendingReceipt?"receipt_pending":"open_position_failed",
         riskFamilies: ["execution_error"],
         symbol,
         side,
@@ -4654,7 +4661,9 @@ export const openPositionTool = createTool({
         reasonCode: openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted) ? "open_execution_uncertain" : "open_execution_error",
         error: error.message,
         quantOrderIntentId,
-        message: `开仓失败: ${error.message}`,
+        intentId: quantOrderIntentId || openPositionActionIntentId,
+        ...(openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted)
+          ? {state:"reconciling",message:"开仓成交待核验，请勿重复提交"} : {message:`开仓失败: ${error.message}`}),
       };
     } finally {
       if (entryTiming && currentQuantContext) {
@@ -5208,7 +5217,19 @@ export const closePositionTool = createTool({
         ...(validationProfit ? { price: validationContext.validationLimitPrice, tif: "fok" } : { price: 0 }),
         reduceOnly: true,
       };
+      // Bind before transport so recovery can follow the durable order even after a process crash.
+      let exitLinked = false;
       const recheckDispatchClose=async()=>{
+        const cycle = tradeExitContext.getStore()?.metadata?.cycle;
+        if (!exitLinked && portfolioExitCheck.getStore() && typeof cycle === "string") {
+          const linked = await closeDbClient!.execute({
+            sql: `UPDATE ai_portfolio_actions SET intent_id=? WHERE cycle_id=? AND target=?
+              AND action IN ('reduce','close') AND status='submitting' AND intent_id IS NULL`,
+            args: [quantCloseIntentId!,cycle,"position:"+targetPosition?.position_uid],
+          });
+          if (linked.rowsAffected !== 1) throw new OrderNotSubmittedError("portfolio_exit_link_failed");
+          exitLinked = true;
+        }
         if(await staleDecision(closeDbClient!))throw new OrderNotSubmittedError("decision_changed");
         await portfolioExitCheck.getStore()?.();
         if(!dispatchContext.getStore())return;
@@ -5241,7 +5262,8 @@ export const closePositionTool = createTool({
           partialClosedPercent: partialClosePercentBefore };
         quantCloseIntentId = await prepareQuantOrder(dbClient, { symbol, action: "close", execution: env.network,
           environmentId: env.id, request: closeRequest,
-          context: { position: targetPosition && { ...targetPosition }, legacyClose, emergency: emergencyQuantClose } });
+          context: { position: targetPosition && { ...targetPosition }, legacyClose, emergency: emergencyQuantClose,
+            exitContext: tradeExitContext.getStore()?.metadata?.stage === "midterm_4h_tp1_2r" ? tradeExitContext.getStore() : undefined } });
       }
       closeOrderUncertain = true;
       let order;
@@ -5525,6 +5547,10 @@ export const closePositionTool = createTool({
       return result;
     } catch (error: any) {
       if (closeOrderUncertain || closeAccountingPending) await latchAccountHalt(dbClient, `${closeAccountingPending ? "close_accounting_failed" : "unknown_close_order"}:${closeExecutionSymbol || positionUid}${quantCloseIntentId ? `:${quantCloseIntentId}` : ""}`).catch(e => logger.error("持久化未知订单熔断失败", e));
+      if(closeOrderUncertain || closeAccountingPending) {
+        logger.warn({intentId:quantCloseIntentId},"平仓成交待核验");
+        return {success:false,state:"reconciling",reasonCode:"receipt_pending",message:"平仓成交待核验，请勿重复提交",quantOrderIntentId:quantCloseIntentId};
+      }
       logger.error(`平仓失败: ${error.message}`, error);
       void notifySystemError("平仓失败", error.message, { symbol: requestedSymbol, positionUid, closePercentage, force });
       return {
@@ -5634,6 +5660,7 @@ export async function addPositionTool(params: {
     const owner=await findPositionCycleOwner(dbClient,row);
     const pool=await freezePositionPoolSnapshot(dbClient,client,await poolPositions(dbClient,symbol,side));
     const maxMargin=Math.min(amountUsdt,risk.adjusted.amountUsdt,risk.context.availableBalance);
+    await assertEntryAuthorized(symbol);
     additionIntentId=await prepareQuantOrder(dbClient,{symbol,action:"open",execution:pool.environment.network,environmentId:pool.environment.id,
       request:{contract,size:side==="long"?quantity:-quantity,price:0},
       context:{position:row,positionCycleCandidateId:owner?String(owner.candidate.id):undefined,
@@ -5666,7 +5693,9 @@ export async function addPositionTool(params: {
       try {await ensureNativeProtection(dbClient,createExchangeClient());}
       catch(protectionError) {await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);}
     }
-    return { success: false, message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
+    return pending && pending.status!=="prepared"
+      ? {success:false,state:"reconciling",reasonCode:"receipt_pending",message:"加仓成交待核验",orderIntentId:additionIntentId}
+      : { success: false, message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
   } finally { release(); await admission?.release(); }
 }
 

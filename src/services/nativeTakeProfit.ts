@@ -282,6 +282,12 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
         continue;
       }
 
+      // A closePosition order covers the entire net position. Never change it
+      // from a mixed snapshot until ownership has been reconciled.
+      if (item.rows.some(r => isExternalObserveOnlyPosition(r))) {
+        logger.warn({ contract: item.contract, side: item.side }, "仅观测仓与策略仓并存，保留交易所现有止盈");
+        continue;
+      }
       const validTps = item.tps.filter((v): v is number => v !== null && v > 0);
       const targetTp =
         validTps.length === item.tps.length && validTps.length > 0

@@ -1,3 +1,11 @@
+import {queryDiscovery,QueryError} from "../marketDiscovery/diagnostics";
+import {assertNoPolicyKeys,isPolicyKey} from "../system/policyKeys";
+import {discoveryCosts} from "../marketDiscovery/cost";
+import {captureEnabled,discoveryArchive} from "../marketDiscovery/archive";
+import {currentQuality,qualityEnabled} from "../marketDiscovery/quality";
+import { equitySummary, observeEquities } from "../marketDiscovery/equityAdapter";
+import { discoveryStatus } from "../marketDiscovery/metrics";
+import { policyStatus, previewPolicy, applyPolicy, readPolicy, PolicyConflict, type PolicyAsset } from "../system/instrumentPolicy";
 import { getBacktestRunById } from '../backtesting/backtestScheduler';
 import { registerBacktestArtifactRoutes } from '../backtesting/backtestArtifactRoutes';
 import { compareBacktests } from '../backtesting/backtestComparison';
@@ -6,7 +14,7 @@ import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { ADVANCED_SETTINGS, RELOADABLE_ADVANCED_KEYS, validateAdvancedValue, validateAdvancedRelations } from "../config/advancedSettings";
 import { startTokenizedStockContractLoop, stopTokenizedStockContractLoop } from "../scheduler/tokenizedStockContractLoop";
 import { restartTokenizedStockContextScheduler, stopTokenizedStockContextScheduler, getTokenizedStockContextSchedulerStatus } from "../scheduler/tokenizedStockContextScheduler";
-import { readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
+import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
@@ -33,6 +41,7 @@ import { saveQuantConfig, saveQuantConfigWithRevision, quantStatus } from "../qu
 import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
+import { manualReceipts, manualTradePath } from "./manualReceipts";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
@@ -105,7 +114,6 @@ import {
 } from "../services/tokenizedStockContractConfig";
 import {
 	getBinanceUsEquityCatalog,
-	recommendBinanceUsEquityWatchlist,
 } from "../services/tokenizedStockContractUniverse";
 import {
 	getUsEquityPerformanceSummary,
@@ -275,7 +283,7 @@ import {
 	type ScannerRuntimeConfig,
 } from "../scanner/config";
 import { DISCOVERY_FIELDS, validateDiscoveryConfig } from "../scanner/discoveryConfig";
-import { peekCandidatePoolManager } from "../scanner/dataAcquisition/candidatePoolManager";
+import { discoveryReader } from "../marketDiscovery/compatibility";
 import { trackedTickerSymbols, trackedTickerRoles } from "../services/trackedTickerSymbols";
 import { scannerMarketDataCache } from "../services/scannerMarketDataCache";
 import { scannerUsesMainnet } from "../services/scannerMarketSource";
@@ -307,8 +315,6 @@ import {
 import type { FilterConfig } from "../scanner/types";
 import { upsertScannerFilterConfig } from "../scanner/utils/filterPersistence";
 import {
-	getForwardCalibrationSummary,
-	getForwardSymbolRegimeValidation,
 	getRecentForwardEvaluations,
 } from "../scanner/utils/forwardEvaluationPersistence";
 import { getScannerExecutionFunnel } from "../scanner/utils/executionFunnel";
@@ -1326,6 +1332,7 @@ async function ensureSystemConfigTable(): Promise<void> {
 }
 
 async function saveRuntimeConfigValues(values: Record<string, string>): Promise<void> {
+	assertNoPolicyKeys(values);
 	await ensureSystemConfigTable();
 	const nowIso = new Date().toISOString();
 	for (const [key, value] of Object.entries(values)) {
@@ -1396,7 +1403,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		await next();
 	});
 
-	app.get("/api/features", (c) => {
+	const receiptGuard = manualReceipts(dbClient);
+    app.use("/api/*", async (c,next) => {
+        if (c.req.method !== "POST" || !manualTradePath.test(c.req.path)) return next();
+        const auth=requireDashboardAuth(c);
+        if(!auth.ok) return auth.response;
+        return receiptGuard(c,next);
+    });
+
+    app.get("/api/features", (c) => {
 		c.header("Cache-Control", "no-store");
 		return c.json({ tokenizedStockModule: isTokenizedStockModuleEnabled() });
 	});
@@ -1964,22 +1979,39 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
-	app.post("/api/tokenized-stock-contracts/watchlist/recommend", async (c) => {
-		const auth = requireDashboardAuth(c);
-		if (!auth.ok) return auth.response;
-		try {
-			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-			const client = tokenizedStockContractClient || (await createTokenizedStockContractMarketClient().catch(() => undefined));
-			const result = await recommendBinanceUsEquityWatchlist({
-				profile: body.profile as any,
-				limit: body.limit !== undefined ? Number(body.limit) : undefined,
-				minVolume24hUsdt: body.minVolume24hUsdt !== undefined ? Number(body.minVolume24hUsdt) : undefined,
-				maxSpreadBps: body.maxSpreadBps !== undefined ? Number(body.maxSpreadBps) : undefined,
-				client,
-			});
-			return c.json({ success: true, result });
-		} catch (e: any) {
-			return c.json({ success: false, error: String(e?.message || e) }, 500);
+    for(const operation of ["candidates","explain"] as const){
+      app.get("/api/market-discovery/"+operation, async c=>{
+        const auth=requireDashboardAuth(c);
+        if(!auth.ok)return auth.response;
+        c.header("Cache-Control","no-store");
+        try{return c.json({success:true,...await queryDiscovery(c.req.query(),operation==="explain")})}
+        catch(error){
+          if(error instanceof QueryError)return c.json({success:false,error:error.message},["batch_expired","policy_changed"].includes(error.message)?409:400);
+          return c.json({success:false,error:"observation_unavailable"},503);
+        }
+      });
+    }
+
+	app.get("/api/market-discovery/equity", async c=>{
+		const auth=requireDashboardAuth(c);
+		if(!auth.ok) return auth.response;
+		c.header("Cache-Control","no-store");
+		try{return c.json({success:true,...await equitySummary()});}
+		catch{return c.json({success:false,error:"observation_unavailable"},503);}
+	});
+
+	app.post("/api/tokenized-stock-contracts/watchlist/recommend", async c=>{
+		const auth=requireDashboardAuth(c);
+		if(!auth.ok) return auth.response;
+		try{
+			const body=await c.req.json();
+			if(!body || typeof body!=="object" || Array.isArray(body) || Object.hasOwn(body,"client"))
+				return c.json({success:false,error:"invalid_request"},400);
+			const result=await observeEquities({...body,client:tokenizedStockContractClient});
+			return c.json({success:true,result});
+		}catch(error){
+			const message=error instanceof Error?error.message:"observation_unavailable";
+			return c.json({success:false,error:message},["policy_changed","observation_busy"].includes(message)?409:400);
 		}
 	});
 
@@ -2370,7 +2402,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2388,7 +2420,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				source: "dashboard_manual",
 				idempotencyKey: c.req.header("Idempotency-Key") || (body?.idempotencyKey ? String(body.idempotencyKey) : undefined),
 			});
-			return c.json({ success: result.success, message: result.message, result }, result.success ? 200 : 400);
+			return c.json({ success: result.success, state:result.state, message: result.message, result }, result.state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
@@ -2428,7 +2460,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				source: "dashboard_manual_gtx",
 				intentNote: body.intentNote ? String(body.intentNote) : "美股工作台手动 Post-Only(GTX) 挂单",
 			});
-			return c.json({ success: result.success, result }, result.success ? 200 : 400);
+			return c.json({ success: result.success, result }, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
@@ -2444,7 +2476,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				reason: body?.reason ? String(body.reason) : "dashboard_manual_cancel",
 			});
 			openOrdersCache = null;
-			return c.json({ success: result.success, message: result.message, result }, result.success ? 200 : 400);
+			return c.json({ success: result.success, state:result.state,message: result.message, result }, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);
 		}
@@ -2464,7 +2496,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
 			});
 			openOrdersCache = null;
-			return c.json({ success: result.success, result, message: result.message }, result.success ? 200 : 400);
+			return c.json({ success: result.success, result, message: result.message }, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2483,7 +2515,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				pauseAutoManage: body.pauseAutoManage === true,
 				confirmHighRisk: body.confirmHighRisk === true,
 			});
-			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+			return c.json(result, (result as any).state==="reconciling"?202:result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2501,7 +2533,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				executionType: body.executionType === "limit" ? "limit" : "market",
 				limitPrice: body.limitPrice !== undefined ? Number(body.limitPrice) : undefined,
 			});
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, (result as any).state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2513,6 +2545,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 			const result: any = await executeTokenizedStockPositionAdd({
+                idempotencyKey:c.req.header("Idempotency-Key") || undefined,
 				positionId: c.req.param("positionId"),
 				marginUsdt: body.marginUsdt !== undefined ? Number(body.marginUsdt) : undefined,
 				addPercent: body.addPercent !== undefined ? Number(body.addPercent) : undefined,
@@ -2522,7 +2555,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				confirmHighRisk: body.confirmHighRisk === true,
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+			return c.json(result, (result as any).state==="reconciling"?202:result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2721,6 +2754,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 			const prevSettings = await getTokenizedStockContractSettings();
 			const config = normalizeTokenizedStockContractConfigPayload(body);
+			if (body.watchlist !== undefined && config.watchlist !== prevSettings.watchlist.map(w=>w.symbol).join(","))
+				return c.json({success:false,message:"请通过标的准入预览修改美股交易白名单"},409);
 			const requestingLive = config.executionMode === "live" || config.liveEnabled;
 			const wasAlreadyLive = prevSettings.executionMode === "live" && prevSettings.liveEnabled;
 			if (requestingLive && !wasAlreadyLive) {
@@ -2746,7 +2781,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			}
 			const updates: Record<string, string> = {
 				TOKENIZED_STOCK_CONTRACT_ENABLED: config.enabled ? "true" : "false",
-				TOKENIZED_STOCK_CONTRACT_WATCHLIST: config.watchlist,
 				TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: config.executionMode,
 				TOKENIZED_STOCK_CONTRACT_BUDGET_USDT: String(config.budgetUsdt),
 				TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE: String(config.maxLeverage),
@@ -5575,7 +5609,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, (result as any).state==="reconciling" ? 202 : result.success ? 200 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -5615,7 +5649,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				idempotencyKey: c.req.header("Idempotency-Key") || (body.idempotencyKey ? String(body.idempotencyKey) : undefined),
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
+			return c.json(result, result.state === "reconciling" ? 202 : result.success ? 200 : result.requiresHighRiskConfirm ? 409 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -5657,7 +5691,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const result = await cancelAllUnifiedManualOrders();
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, (result as any).state==="reconciling" ? 202 : result.success ? 200 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -5675,7 +5709,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				reason: body.reason ? String(body.reason) : "dashboard_manual_cancel",
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : result.forbidden ? 403 : 400);
+			return c.json(result, result.state==="reconciling"?202:result.success ? 200 : result.forbidden ? 403 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -5695,7 +5729,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				ttlMinutes: body.ttlMinutes !== undefined ? Number(body.ttlMinutes) : undefined,
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, result.state==="reconciling"?202:result.success ? 200 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -6462,8 +6496,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			if (c.req.query("tracked") === "true") {
 				const mode = await getSymbolFilterMode();
-				const pool = peekCandidatePoolManager();
-				const watched = mode === "whitelist" ? await getWhitelist() : (pool?.isEnabled() && pool.getStats().isRunning ? pool.getCandidateSymbols() : []);
+				const pool = discoveryReader.read("dashboard");
+				const watched = mode === "whitelist" ? await getWhitelist() : (pool?.running ? [...pool.symbols] : []);
 				const positions = getLatestPositionsSnapshot() || [];
 				const symbols = trackedTickerSymbols(positions, watched);
 				const roles = trackedTickerRoles(positions, watched, mode);
@@ -6754,11 +6788,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				return c.json(
 					{
 						success: false, message: result?.message || "开仓失败",
+                        state: result?.state, intentId: result?.intentId,
 						reasonCode: result?.reasonCode, action: result?.action,
 						phase: result?.phase, candleBasis: result?.candleBasis,
 						retryAfterMs: result?.retryAfterMs, eligibleAt: result?.eligibleAt,
-					},
-					400,
+                    },
+                    result?.state==="reconciling" ? 202 : 400,
 				);
 			}
 			// 标记人工开仓来源，便于交易明细、风控与复盘精准区分人工 vs AI/量化
@@ -6862,7 +6897,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				} catch {}
 			})();
 			return c.json({
-				success: true,
+				success: true, state:"filled",
 				message: protectionSync?.nativeWarning
 					? `${result?.message || "已开仓"}（原生保护同步提示：${protectionSync.nativeWarning}）`
 					: (result?.message || "已开仓并同步原生保护单"),
@@ -6916,7 +6951,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				maxDistancePctOverride: 15,
 			});
 			openOrdersCache = null;
-			return c.json(result, result.success ? 200 : 400);
+			return c.json(result, (result as any).state==="reconciling" ? 202 : result.success ? 200 : 400);
 		} catch (error: any) {
 			return c.json({ success: false, message: String(error?.message || error) }, 500);
 		}
@@ -7293,7 +7328,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         for (const [key, value] of startup) validateAdvancedValue(startupDefinitions.get(key)!, value);
         const staged = await readAdvancedSettings(dbClient);
         validateAdvancedRelations({ ...Object.fromEntries(staged.settings.map(s => [s.key, s.value])), ...Object.fromEntries(startup) });
-        params.runtimeConfig = params.runtimeConfig.filter(([key]) => !startupDefinitions.has(key));
+        params.runtimeConfig = params.runtimeConfig.filter(([key]) => !startupDefinitions.has(key) && !isPolicyKey(key));
 		const runtimeObject = Object.fromEntries(params.runtimeConfig);
 		const accountObject = Object.fromEntries(params.accountConfig);
         const currentConfig = await readSystemConfigMap();
@@ -7586,7 +7621,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				if (!def) continue;
 				const beforeVal = beforeKv.get(`startup:${key}`) ?? beforeKv.get(`runtime:${key}`) ?? process.env[key] ?? def.defaultValue;
 				if (beforeVal === afterVal) continue;
-				if (RELOADABLE_ADVANCED_KEYS.has(def.key)) {
+				if (canReloadAdvancedKey(def.key, beforeVal, afterVal)) {
 					reloadableGroups.set(def.group, (reloadableGroups.get(def.group) || 0) + 1);
 				} else {
 					restartRequiredStartupCount += 1;
@@ -8031,11 +8066,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					configured: kv.has("runtime:NOTIFICATION_BARK_URL") || Boolean(process.env.NOTIFICATION_BARK_URL),
 					secret: true,
 				},
-				TRADING_SYMBOLS: pick(
-					"runtime:TRADING_SYMBOLS",
-					"TRADING_SYMBOLS",
-					"BTC,ETH,SOL,XRP,DOGE,BCH",
-				),
+				TRADING_SYMBOLS: {value:(await readPolicy("crypto_perp")).allowedSymbols.join(","),source:"policy"},
 				ACCOUNT_STOP_LOSS_USDT: pick(
 					"account_stop_loss_usdt",
 					"ACCOUNT_STOP_LOSS_USDT",
@@ -9163,6 +9194,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			const body = await c.req.json();
 			const updates = body?.updates || body || {};
+			if (Object.hasOwn(updates,"TRADING_SYMBOLS")) {
+				if (String(updates.TRADING_SYMBOLS) !== (await readPolicy("crypto_perp")).allowedSymbols.join(","))
+					return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
+				delete updates.TRADING_SYMBOLS;
+			}
+			if (Object.keys(updates).some(isPolicyKey)) return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
 			const nowIso = new Date().toISOString();
 
 			// 允许的键集合（runtime 前缀）
@@ -9531,6 +9568,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			const body = await c.req.json();
 			const cfg = body?.config || body || {};
+			if (Object.hasOwn(cfg,"TRADING_SYMBOLS")) {
+				if (String(cfg.TRADING_SYMBOLS) !== (await readPolicy("crypto_perp")).allowedSymbols.join(","))
+					return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
+				delete cfg.TRADING_SYMBOLS;
+			}
+			if (Object.keys(cfg).some(isPolicyKey)) return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
       if (cfg.TRADING_INTERVAL_MINUTES !== undefined) {
         try { tradingIntervalMs(cfg.TRADING_INTERVAL_MINUTES); }
         catch (error) { return c.json({ success: false, message: (error as Error).message }, 400); }
@@ -10873,6 +10916,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			scannerStatusInflight = (async () => {
 			const scanner = getMarketScanner();
 			const stats = scanner.getStats();
+			const discovery = stats.sharedDiscovery
+				? {mode:"shared", ...stats.sharedDiscovery, source:stats.marketDataSource, network:stats.executionEnvironment}
+				: await discoveryStatus();
+			const quality=qualityEnabled()&&stats.sharedDiscovery?.tiered?await readPolicy("crypto_perp")
+                .then(policy=>currentQuality(policy,stats.marketDataSource)).catch(()=>undefined):undefined;
+            (stats as any).discoveryDiagnostics={quality,costs:discoveryCosts(),archive:{enabled:captureEnabled(),...discoveryArchive.stats}};
+			(stats as any).discovery = discovery.mode === "shadow"
+				? {...discovery,candles:sharedMarketDataCache.getStats().candles} : discovery;
 			(stats as any).quantSignals = await getQuantSignalStats(stats.signals?.startTime || 0);
 			const [mode, tradingLoopsEnabled, signalPipelineFlag] = await Promise.all([
 				getOperationMode().catch(() => ""),
@@ -11199,8 +11250,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	 */
 	app.get("/api/scanner/candidate-pool", async (c) => {
 		try {
-			const scanner = getMarketScanner();
-			const poolManager = scanner.getCandidatePoolManager();
+			const poolManager = discoveryReader.read("dashboard");
 
 			if (!poolManager) {
 				return c.json({
@@ -11210,13 +11260,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				});
 			}
 
-			const stats = poolManager.getStats();
-			const candidates = poolManager.getCandidatePool();
+			const stats = poolManager.stats;
+			const candidates = poolManager.candidates();
 
 			return c.json({
 				success: true,
 				tieredScanEnabled: true,
 				stats,
+				discovery:{running:poolManager.running,consumer:poolManager.consumer},
 				candidates: candidates.slice(0, 100), // 限制返回数量
 			});
 		} catch (error: any) {
@@ -11286,7 +11337,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				scannerEventBus.getEventCounts().entries(),
 			).map(([event, count]) => ({ event, count }));
 			const scannerStats = getMarketScanner().getStats();
-			return c.json({ success: true, stats: snapshot, events: eventCounts, scanner: scannerStats });
+			return c.json({ success: true, stats: snapshot, events: eventCounts, scanner: scannerStats, discovery:{costs:discoveryCosts(),archive:discoveryArchive.stats} });
 		} catch (error: any) {
 			return c.json({ success: false, message: error.message }, 500);
 		}
@@ -11426,7 +11477,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const enabled = body?.enabled === true || String(body?.enabled).trim().toLowerCase() === "true";
       const rawSyms = Array.isArray(body?.symbols) ? body.symbols.join(",") : String(body?.symbols || "");
       const cleanSyms = [...new Set(rawSyms.split(/[,;\s]+/).map((s: string) => s.trim().toUpperCase().replace(/_?USDT$/i, "")).filter((s: string) => /^[A-Z0-9]{2,16}$/.test(s)))];
-      if (!cleanSyms.length || cleanSyms.length > 15) {
+      const poolMode = body?.poolMode ?? "fixed";
+       if(poolMode!=="auto" && poolMode!=="fixed")return c.json({success:false,message:"无效选币模式"},400);
+       if (poolMode==="fixed" && (!cleanSyms.length || cleanSyms.length > 15 || cleanSyms.includes("BTC"))) {
         return c.json({ success: false, message: "4H 监控币种须为 1~15 个有效币种代码" }, 400);
       }
       const riskPercent = Number(body?.riskPercent);
@@ -11439,7 +11492,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       }
       const patchSettings: Record<string, string> = {
         MIDTERM_4H_TREND_ENGINE_ENABLED: enabled ? "true" : "false",
-        MIDTERM_4H_TREND_SYMBOLS: cleanSyms.join(","),
+        MIDTERM_4H_POOL_MODE:poolMode,
+        ...(poolMode==="fixed"?{MIDTERM_4H_TREND_SYMBOLS:cleanSyms.join(",")}:{}),
         MIDTERM_4H_TREND_RISK_PERCENT: String(Number(riskPercent.toFixed(2))),
         MIDTERM_4H_TREND_MAX_CONCURRENT: String(maxConcurrent),
       };
@@ -12583,34 +12637,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
-	/**
-	 * 获取前瞻评估校准汇总，用于观察预测胜率和真实走势是否匹配。
-	 */
-	app.get("/api/scanner/forward-calibration", async (c) => {
-		try {
-			const pageSize = Number.parseInt(c.req.query("pageSize") || "500");
-			const summary = await getForwardCalibrationSummary(pageSize);
-			return c.json({ success: true, summary });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
 	app.route('/api/scanner/forward-outcome-report', createForwardOutcomeReportRoutes());
 	app.route('/api/ai/efficiency', createAiEfficiencyRoutes(options.decisionReadDb ?? dbClient, c => {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
 	}));
-
-	app.get("/api/scanner/forward-symbol-regime-validation", async (c) => {
-		try {
-			const pageSize = Number.parseInt(c.req.query("pageSize") || "1000");
-			const validation = await getForwardSymbolRegimeValidation(pageSize);
-			return c.json({ success: true, validation });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
 
 	app.get("/api/backtest/intelligent", async (c) => {
 		try {
@@ -13151,6 +13182,32 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
+	app.get("/api/market-discovery/policy", async c => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		c.header("Cache-Control","no-store");
+		try {
+			return c.json({success:true,...await policyStatus(c.req.query("assetClass") as PolicyAsset, c.req.query("mode")==="paper")});
+		} catch (err) { return c.json({success:false,message:String(err)},400); }
+	});
+	for (const action of ["preview","apply"] as const) {
+		app.post("/api/market-discovery/policy/"+action, async c => {
+			const auth = requireDashboardAuth(c);
+			if (!auth.ok) return auth.response;
+			try {
+				const body = await c.req.json();
+				if (action === "preview") return c.json({success:true,...await previewPolicy(body)});
+				const policy = await applyPolicy(body);
+				scannerStatusCache = null;
+				scannerEventBus.emit("config:scanner_updated");
+				logger.info({scope:policy.scope,asset:policy.assetClass,revision:policy.revision},"标的准入版本已更新");
+				return c.json({success:true,policy});
+			} catch (err) {
+				return c.json({success:false,message:err instanceof Error ? err.message : String(err)},err instanceof PolicyConflict ? 409 : 400);
+			}
+		});
+	}
+
 	app.get("/api/scanner/symbol-filter/ranking", async (c) => {
 		const bearer = c.req.header("Authorization") || "";
 		const auth = verifyToken(bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined, process.env.CLOSE_POSITION_PASSWORD || "");
@@ -13228,39 +13285,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				return c.json({ success: false, message: error.message }, 400);
 			}
 
-			const now = new Date().toISOString();
-			const updates: Array<{ key: string; value: string }> = [];
-
-			if (mode && (mode === "whitelist" || mode === "blacklist")) {
-				updates.push({ key: "runtime:SYMBOL_FILTER_MODE", value: mode });
-			}
-
-			if (Array.isArray(whitelist)) {
-				const wl = whitelist
-					.map((s) => String(s).trim().toUpperCase())
-					.filter(Boolean)
-					.join(",");
-				updates.push({ key: "runtime:TRADING_SYMBOLS", value: wl });
-			}
-
-			if (Array.isArray(blacklist)) {
-				const bl = blacklist
-					.map((s) => String(s).trim().toUpperCase())
-					.filter(Boolean)
-					.join(",");
-				updates.push({ key: "runtime:SYMBOL_BLACKLIST", value: bl });
-			}
-
-			// 批量更新数据库
-			for (const { key, value } of updates) {
-				await dbClient.execute({
-					sql: `INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES (?, ?, ?)`,
-					args: [key, value, now],
-				});
-			}
-
-			// 刷新缓存
-			await refreshAllowedSymbols();
+			if (mode !== undefined || whitelist !== undefined || blacklist !== undefined)
+				return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
 			if (scannerConfig && typeof scannerConfig === "object") {
 				await saveScannerConfig(scannerConfig);
 				const scanner = getMarketScanner();
@@ -13291,67 +13317,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
-	app.post("/api/scanner/whitelist", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok)
-				return c.json({ success: false, message: auth.message }, 403);
+	for (const legacy of ["whitelist","blacklist"]) {
+		app.post("/api/scanner/"+legacy, async c => {
+			const auth = requireDashboardAuth(c);
+			if (!auth.ok) return auth.response;
+			return c.json({success:false,message:"请通过标的准入预览修改名单"},409);
+		});
+	}
 
-			const body = await c.req.json();
-			const raw = String(body?.symbol || "")
-				.trim()
-				.toUpperCase();
-			if (!raw) return c.json({ success: false, message: "缺少symbol" }, 400);
-			const base = raw.replace("_USDT", "").replace("-USDT", "");
-
-			try {
-				const exchangeClient = (
-					await import("../services/exchangeClient")
-				).createExchangeClient();
-				const contract = `${base}_USDT`;
-				await exchangeClient.getFuturesTicker(contract);
-			} catch {
-				return c.json({ success: false, message: "交易所不存在该合约" }, 400);
-			}
-
-			const { addToWhitelist } = await import("../system/symbolRegistry");
-			await addToWhitelist(base);
-			return c.json({ success: true, symbol: base });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	app.post("/api/scanner/blacklist", async (c) => {
-		try {
-			const secret = process.env.CLOSE_POSITION_PASSWORD || "";
-			const bearer = c.req.header("Authorization") || "";
-			const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : undefined;
-			const auth = verifyToken(token, secret);
-			if (!auth.ok)
-				return c.json({ success: false, message: auth.message }, 403);
-
-			const body = await c.req.json();
-			const raw = String(body?.symbol || "")
-				.trim()
-				.toUpperCase();
-			if (!raw) return c.json({ success: false, message: "缺少symbol" }, 400);
-			const base = raw.replace("_USDT", "").replace("-USDT", "");
-
-			const { addToBlacklist } = await import("../system/symbolRegistry");
-			await addToBlacklist(base);
-			return c.json({ success: true, symbol: base });
-		} catch (error: any) {
-			return c.json({ success: false, message: error.message }, 500);
-		}
-	});
-
-	/**
-	 * 系统运行模式查询与切换
-	 */
 	app.get("/api/system/mode", async (c) => {
 		try {
 			const { getAiLoopMaxPositions, getAiLoopMaxLeverage } = await import("../quant/quantPositionOwnership");

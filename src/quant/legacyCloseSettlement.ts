@@ -1,3 +1,4 @@
+import { settleTp1Stop } from "./tp1Settlement";
 import type { Client, InValue } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { calculateRoundTripFee, getTakerFeeRate } from "../utils/feeUtils";
@@ -124,6 +125,7 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
         String(context.position?.risk_profile || "medium_term"), plan.side, order.price, order.quantity, plan.leverage, pnl, fee,
         getChinaTimeISO(), toTradeDbStatus(order.status, true)],
     });
+    await settleTp1Stop(tx, context.exitContext, uid || undefined, remaining);
     await tx.execute({ sql: "UPDATE quant_order_intents SET status='completed',updated_at=?,last_error=NULL WHERE client_order_id=?",
       args: [new Date().toISOString(), intent.client_order_id] });
     await tx.commit();

@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../quant/environment";
 import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 
@@ -223,13 +224,15 @@ const DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES = [
 	"QQQX",
 	"APPLX",
 ];
-const dynamicEquityBaseSymbols = new Set<string>();
+// Replace the previous revision in full so delistings do not survive a refresh.
+let dynamicEquityBaseSymbols: { identity: string; ts: number; bases: Set<string> } | undefined;
 
 export function registerDynamicTokenizedStockBaseSymbols(bases: Iterable<string>): void {
-	for (const raw of bases) {
-		const base = normalizeTokenizedStockContract(raw).baseSymbol;
-		if (base) dynamicEquityBaseSymbols.add(base);
-	}
+	dynamicEquityBaseSymbols = {
+		identity: quantEnvironment().id,
+		ts: Date.now(),
+		bases: new Set(Array.from(bases, raw => normalizeTokenizedStockContract(raw).baseSymbol).filter(Boolean)),
+	};
 }
 
 function parseBoolean(value: unknown, fallback = false): boolean {
@@ -326,25 +329,34 @@ export function parseTokenizedStockContractWatchlist(
 	return out;
 }
 
-function getTokenizedStockContractBaseSet(): Set<string> {
-	const raw = [
-		process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS || "",
-		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST || "",
-		DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES.join(","),
-	].join(",");
-	const set = new Set(
-		raw
+// Cache only the static union. Exchange metadata must still expire independently.
+let staticBases: { symbols: string; watchlist: string; bases: ReadonlySet<string> } | undefined;
+
+function configuredStockBases(): ReadonlySet<string> {
+	const symbols = process.env.TOKENIZED_STOCK_CONTRACT_BASE_SYMBOLS || "";
+	const watchlist = process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST || "";
+	if (staticBases?.symbols === symbols && staticBases.watchlist === watchlist) {
+		return staticBases.bases;
+	}
+	const bases = new Set(
+		[symbols, watchlist, ...DEFAULT_TOKENIZED_STOCK_CONTRACT_BASES]
+			.join(",")
 			.split(/[,\s]+/)
 			.map((item) => normalizeTokenizedStockContract(item).baseSymbol)
 			.filter(Boolean),
 	);
-	for (const base of dynamicEquityBaseSymbols) set.add(base);
-	return set;
+	staticBases = { symbols, watchlist, bases };
+	return bases;
 }
 
 export function isTokenizedStockContractBaseSymbol(input: string): boolean {
 	const base = normalizeTokenizedStockContract(input).baseSymbol;
-	return !!base && getTokenizedStockContractBaseSet().has(base);
+	if (!base) return false;
+	if (configuredStockBases().has(base)) return true;
+	const current = dynamicEquityBaseSymbols;
+	if (!current?.bases.has(base) || current.identity !== quantEnvironment().id) return false;
+	const age = Date.now() - current.ts;
+	return age >= 0 && age < 60_000;
 }
 
 export function isTokenizedStockContractSymbol(input: string): boolean {
@@ -446,7 +458,7 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		),
 		false,
 	);
-	const watchlistRaw = await getRuntimeString(
+	let watchlistRaw = await getRuntimeString(
 		"TOKENIZED_STOCK_CONTRACT_WATCHLIST",
 		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST || "",
 	);
@@ -456,6 +468,9 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 			process.env.TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE || "dry_run",
 		),
 	);
+	const {readPolicy} = await import("../system/instrumentPolicy");
+	const policy = await readPolicy("tokenized_equity_derivative", executionMode);
+	if (policy.revision || policy.entryMode === "manage_only") watchlistRaw = policy.allowedSymbols.join(",");
 	const liveEnabled = parseBoolean(
 		await getRuntimeString(
 			"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",

@@ -541,68 +541,89 @@ export async function reconcilePendingPortfolioExits(
 		(await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map((r) => String(r.name)),
 	);
 	if (!tables.has("ai_portfolio_actions") || !tables.has("ai_portfolio_cycles")) return;
-	const pendingExits = (
-		await db.execute({
-			sql: `SELECT a.cycle_id, a.target, a.receipt
-			      FROM ai_portfolio_actions a
-			      JOIN ai_portfolio_cycles c ON c.id = a.cycle_id
-			      WHERE c.environment = ? AND a.target LIKE 'position:%' AND a.status = 'check_required'`,
-			args: [env],
-		})
-	).rows;
+	const pendingExits = (await db.execute({
+		sql: `SELECT a.cycle_id,a.target,a.receipt,a.intent_id,a.status
+		      FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON c.id=a.cycle_id
+		      WHERE c.environment=? AND a.target LIKE 'position:%' AND a.action IN ('close','reduce')
+		      AND c.status='check_required' AND a.status IN ('submitting','check_required')`,
+		args:[env],
+	})).rows;
 	if (!pendingExits.length) return;
 	const { readBook } = await import("./capture");
 	const { defaults } = await import("./policy");
 	for (const row of pendingExits) {
-		const target = String(row.target);
-		const uid = target.slice("position:".length);
-		const cycleId = String(row.cycle_id);
-		let receipt: { orderId?: string; quantity?: number } | null = null;
-		try {
-			receipt = row.receipt ? JSON.parse(String(row.receipt)) : null;
-		} catch {
-			receipt = null;
-		}
-		const orderId = String(receipt?.orderId || "");
-		const closedQty = Number(receipt?.quantity);
-		if (!uid || !orderId || !(closedQty > 0)) continue;
-		const trades = (
-			await db.execute({
-				sql: "SELECT quantity FROM trades WHERE position_uid = ? AND order_id = ? AND type = 'close' AND status = 'filled'",
-				args: [uid, orderId],
-			})
-		).rows;
-		if (
-			trades.length !== 1 ||
-			Math.abs(Number(trades[0].quantity) - closedQty) > closedQty * 1e-8
-		) {
-			continue;
-		}
-		try {
+		await reconcileExitReceipt(db, env, row, async uid => {
 			await ensureNativeProtection(db, client);
 			const book = await readBook(db, client, env, defaults, Date.now());
-			if (book.blocks.includes("inventory_mismatch")) continue;
-			const remaining = book.holdings.find((h) => h.uid === uid);
-			if (remaining && !remaining.protected) continue;
-		} catch {
-			continue;
-		}
-		const settledAt = Date.now();
-		await db.execute({
-			sql: "UPDATE ai_portfolio_actions SET status = 'settled', updated = ? WHERE cycle_id = ? AND target = ? AND status = 'check_required'",
-			args: [settledAt, cycleId, target],
-		});
-		const unresolved = (
-			await db.execute({
-				sql: "SELECT 1 FROM ai_portfolio_actions WHERE cycle_id = ? AND status IN ('submitting', 'check_required') LIMIT 1",
-				args: [cycleId],
-			})
-		).rows.length;
-		if (!unresolved) {
-			await db.execute({
-				sql: "UPDATE ai_portfolio_cycles SET status = 'reviewed', updated = ? WHERE id = ? AND status = 'check_required'",
-				args: [settledAt, cycleId],
-			});
-		}
+			const remaining = book.holdings.find(h => h.uid === uid);
+			return !book.blocks.includes("inventory_mismatch") && (!remaining || remaining.protected);
+		}).catch(() => { /* Retain the unresolved action on a transient exchange read failure. */ });
 	}
+}
+
+// Recovery only reads a specific journal intent and its own trade. Never infer ownership
+// from a change in position size or a nearby trade, and never submit another order.
+export async function reconcileExitReceipt(
+	db: Client, env: string, row: Record<string,unknown>, protectedBook: (uid:string)=>Promise<boolean>,
+) {
+	const target = String(row.target);
+	const uid = target.slice("position:".length);
+	const cycle = String(row.cycle_id);
+	if (!uid || !target.startsWith("position:")) return;
+	const receipt = JSON.parse(String(row.receipt || "{}"));
+	const intentId = row.intent_id ? String(row.intent_id) : (typeof receipt.intentId === "string" && receipt.intentId ? receipt.intentId : "");
+	let orderId = String(receipt.orderId || "");
+	let symbol = "";
+	if (intentId) {
+		const intent = (await db.execute({
+			sql: `SELECT status,order_id,symbol FROM quant_order_intents
+			      WHERE client_order_id=? AND environment=? AND action='close'
+			      AND json_extract(context_json,'$.position.position_uid')=?`,
+			args:[intentId,env,uid],
+		})).rows[0];
+		if (!intent || (orderId && orderId !== String(intent.order_id))) return;
+		if (intent.status === "unfilled" || intent.status === "aborted") {
+			if (Number(receipt.quantity)>0) return;
+			const now = Date.now();
+			await db.batch([{
+				sql: "UPDATE ai_portfolio_actions SET status='rejected',updated=? WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ?",
+				args:[now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id)],
+			},{
+				sql: `UPDATE ai_portfolio_cycles SET status='failed',updated=?
+				      WHERE id=? AND environment=? AND status='check_required' AND changes()=1
+				      AND NOT EXISTS (SELECT 1 FROM ai_portfolio_actions WHERE cycle_id=?
+				          AND status IN ('submitting','check_required','uncertain'))`,
+				args:[now,cycle,env,cycle],
+			}], "write");
+			return;
+		}
+		if (intent.status !== "completed") return;
+		orderId = String(intent.order_id || "");
+		symbol = String(intent.symbol);
+	} else if (!(Number(receipt.quantity)>0)) return;
+	if (!orderId) return;
+	const trades = (await db.execute({
+		sql: "SELECT symbol,quantity,price,fee,pnl FROM trades WHERE position_uid=? AND order_id=? AND type='close' AND status='filled'",
+		args:[uid,orderId],
+	})).rows;
+	const trade = trades[0];
+	if (trades.length !== 1 || (symbol && symbol !== trade.symbol)) return;
+	const quantity = Number(trade.quantity);
+	if (!Number.isFinite(quantity) || quantity <= 0 || (receipt.quantity != null &&
+		(!Number.isFinite(Number(receipt.quantity)) || Math.abs(Number(receipt.quantity)-quantity)>quantity*1e-8))) return;
+	if (!await protectedBook(uid)) return;
+	const now = Date.now();
+	const evidence = JSON.stringify({...receipt,orderId,quantity,price:trade.price,fee:trade.fee,pnl:trade.pnl});
+	await db.batch([{
+		sql: `UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=?
+		      WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ? AND receipt IS ?`,
+		args:[evidence,now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id),
+			row.receipt == null ? null : String(row.receipt)],
+	},{
+		sql: `UPDATE ai_portfolio_cycles SET status='reviewed',updated=?
+		      WHERE id=? AND environment=? AND status='check_required' AND changes()=1
+		      AND NOT EXISTS (SELECT 1 FROM ai_portfolio_actions WHERE cycle_id=?
+		          AND status IN ('submitting','check_required','rejected','uncertain','failed'))`,
+		args:[now,cycle,env,cycle],
+	}], "write");
 }

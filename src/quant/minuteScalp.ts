@@ -51,15 +51,6 @@ export async function waitMinuteScalpData<T>(pending: Promise<T>, startedAt: num
   } finally { clearTimeout(timer); }
 }
 
-/** A bounded universe prevents all-market REST work from consuming the entry window. */
-export function minuteScalpSymbols(value: string | readonly unknown[] = process.env.QUANT_MINUTE_SCALP_SYMBOLS ?? "BTC,ETH"): string[] {
-  const raw = typeof value === "string" ? value.split(",") : [...value];
-  const symbols = raw.map(s => typeof s === "string" ? s.trim().toUpperCase().replace(/_USDT$/, "") : "");
-  if (!symbols.length || new Set(symbols).size !== symbols.length || symbols.length > MINUTE_SCALP.maxSymbols || symbols.some(s => !/^[A-Z0-9]{2,20}$/.test(s)))
-    throw new Error("分钟剥头皮固定币种须为 1–4 个不重复币种，例如 BTC,ETH");
-  return symbols;
-}
-
 export function assertMinuteScalpTiming(signal: Pick<QuantSignal, "strategy" | "barClose" | "expiresAt">,
   now = Date.now(), quoteRequestedAt?: number) {
   if (signal.strategy !== "minute_scalp") return;

@@ -1,11 +1,12 @@
+import { universe, type Pool } from "../marketDiscovery/universeService";
+import {discoveryLink,trackResult} from "../marketDiscovery/journal";
 import { readBeforeScanDeadline } from "../scanner/utils/readDeadline";
 import {captureNewsShadowEvidence, recordRuntimeNewsShadowAssessment} from "../services/newsInsightService";
 import { captureQuantShadowControl, assertQuantShadowControl, type QuantShadowControl } from "./shadowControl";
 import { sendNotification } from '../services/notificationService';
 import { quantTimeframeMs } from "./timeframe";
 import { hasRecentQuantOpen, validationConfig, validationDue, validationSignal } from "./testnetCadence";
-import { minuteScalpCostProfile, MINUTE_SCALP, assertMinuteScalpTiming, assertMinuteScalpBook, waitMinuteScalpData } from "./minuteScalp";
-import { resolveMinuteScalpUniverse, type MinuteScalpUniverseDeps, type MinuteScalpUniverseState } from "./minuteScalpUniverse";
+import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
 import { capturePaperFundingCoverage, assertPaperFundingCoverage } from "./paperFundingGuard";
 import { assertExpectedQuantConfigRevision, assertQuantConfigPrecondition, type QuantConfigPrecondition } from './configRevision';
 import { probeExecutionQuote } from '../services/executionQuoteProbe';
@@ -77,7 +78,6 @@ import { exchangeDecimal } from "../utils/exchangeDecimal";
 import { readQuantClosedCandleWindow } from "./closedCandleWindow";
 import { applyQuantRegimeGuards, readQuantRegimeGuardConfig, summarizeBtcLeader } from "./regimeQuality";
 const logger = createLogger({ name: "multi-quant", level: "info" });
-let infeasibleConfigKey = "";
 let lastRoutinePruneAt = 0;
 const ROUTINE_PRUNE_INTERVAL_MS = 6 * 3600_000;
 const ROUTINE_RETENTION_DAYS = 7;
@@ -146,29 +146,7 @@ export function saveQuantConfigWithRevision(value: unknown, precondition?: Quant
 		return writeQuantConfigWithRevision(c, precondition);
 	});
 }
-const health = { lastScanAt: 0, lastError: "", markets: 0,
-  minuteScalp: { scans: 0, lastQueueMs: 0, lastScanMs: 0, scanBudgetMs: MINUTE_SCALP.scanBudgetMs,
-    signalAgeMs: MINUTE_SCALP.signalAgeMs, quoteAgeMs: MINUTE_SCALP.quoteAgeMs, symbols: [] as string[], budgetExceeded: 0,
-    universe: undefined as MinuteScalpUniverseState | undefined } };
-function minuteScalpUniverseDeps(c: QuantConfig): MinuteScalpUniverseDeps {
-  return {
-    candles: symbol => scannerMarketDataCache.getCandles(`${symbol}_USDT`, "1m", 80),
-    health: symbol => loadQuantStrategyHealth(db, "minute_scalp", symbol),
-    book: async symbol => {
-      const client = createScannerMarketClient(), contract = `${symbol}_USDT`;
-      const instrument = await client.getContractInfo(contract);
-      const reads = new Map<number, ReturnType<typeof client.getOrderBook>>();
-      const read = (depth: number) => { if (!reads.has(depth)) reads.set(depth, client.getOrderBook(contract, depth)); return reads.get(depth)!; };
-      const top = await read(20), mid = (Number(top.bids?.[0]?.p) + Number(top.asks?.[0]?.p)) / 2;
-      const limits = { maxDeviationBps: 20, maxSpreadBps: c.maxSpreadBps, minDepthUsdt: c.minDepthUsdt };
-      const multiplier = Number(instrument.quantoMultiplier ?? instrument.quanto_multiplier);
-      const sides = await Promise.all((["long", "short"] as const).map(side => readEntryLiquidity(read, mid, side, limits, multiplier)));
-      const spreadBps = Number(sides[0].spreadBps), depthUsdt = Math.min(...sides.map(s => Number(s.depthUsdt)));
-      if (!Number.isFinite(spreadBps) || !Number.isFinite(depthUsdt)) throw new Error("盘口数据无效");
-      return { spreadBps, depthUsdt };
-    },
-  };
-}
+const health = { lastScanAt: 0, lastError: "", markets: 0, symbols: [] as string[], universe: undefined as Pool | undefined };
 export async function quantStatus(options: {
   includeFeedback?: boolean;
   includeRecent?: boolean;
@@ -214,8 +192,10 @@ export async function quantStatus(options: {
             lastError:request.environment===environment.id?`减仓目标剩余 ${request.target_remaining} 张；已确认成交后继续，重复触发不追加减仓。`:'减仓授权属于其他账户或环境，禁止下单。'}))],
 		limits: { maxLeverage: quantLeverageLimit() },
 		ai: [],
-		health,
-    strategyPause: config.mode === "multi" && config.strategies.includes("minute_scalp") && !minuteScalpCostProfile(config).feasible ? {strategy:"minute_scalp",status:"config_infeasible",reason:minuteScalpCostProfile(config).reason} : null,
+		health: config.mode==="multi" && health.universe?.scope===environment.id+":"+(config.execution==="paper"?"paper":environment.network)
+			? {...health,universe:{...health.universe,scope:undefined}}
+			: {...health,universe:undefined,...(health.universe?{symbols:[],markets:0,lastScanAt:0}:{})},
+    strategyPause: config.mode === "multi" && retiredQuantPeriod(config) ? {status:"retired",reason:retiredQuantReason} : null,
 		monitoring: {...runtimeMonitoring.snapshot({environment:environment.id,execution:config.execution}), writer:runtimeMonitoringWriterStats()},
 		summary: summary.rows,
 		recent: recent.rows,
@@ -233,6 +213,8 @@ function eventStatement(
 	reason: string,
 	payload: unknown,
 ) {
+    const discovery=discoveryLink(symbol);
+    if(discovery&&payload&&typeof payload==="object"&&!Array.isArray(payload))payload={...payload,discovery};
 	return {
 		sql: "INSERT INTO quant_events(id,symbol,strategy,bar_close,execution,status,reason,payload,created_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,reason=excluded.reason,payload=excluded.payload WHERE NOT (COALESCE(json_extract(quant_events.payload,'$.result.recovered'),0)=1 AND excluded.status IN ('pending','error','blocked'))",
 		args: [
@@ -252,6 +234,7 @@ async function event(...args: Parameters<typeof eventStatement>) {
   await db.execute(eventStatement(...args));
   try {
     const [id,symbol,strategy,bar,execution,status,reason,payload] = args;
+    trackResult(symbol,{id,strategy,execution,status});
     runtimeMonitoring.recordAll({id,symbol,strategy,bar,execution,status,reason,payload,environment:quantEnvironment().id});
   } catch { /* Diagnostics cannot change the persisted decision. */ }
 }
@@ -333,7 +316,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     });
   };
   const assertEntry = () => { if (!entryAllowed()) throw new Error("量化扫描已停止或重启，本批次禁止继续开仓");
-    assertMinuteScalpTiming(s);
+    if (retiredQuantPeriod(c) || s.strategy === "minute_scalp") throw new Error(retiredQuantReason);
     assertQuantSignalConfigRevision(signalConfig);
     if(leverageSelectionRevision && leverageSelectionRevision!==riskConfigRevision())throw new Error("降杠杆后配置已变化，禁止继续开仓"); };
 	assertEntry();
@@ -398,7 +381,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 		return;
 	}
 	const marketSource = quantSimulationSource(), quoteStartedAt = Date.now();
-  const quoteMaxAgeMs = s.strategy === "minute_scalp" ? MINUTE_SCALP.quoteAgeMs : 15000;
+  const quoteMaxAgeMs = 15000;
 	const marketClient = createScannerMarketClient(), contract = `${s.symbol}_USDT`;
 	const instrument = await marketClient.getContractInfo(contract);
 	const book = await readEntryLiquidity(depth=>marketClient.getOrderBook(contract,depth),s.entry,s.side,{
@@ -460,6 +443,13 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 		const plan = quantEntryPlan(s, c, entry);
 		const exitPolicy = createQuantExitPolicy(s, c, entry);
 		const accountAdmission=await capturePaperAccountAdmission(db,marketSource,{symbol:s.symbol,side:s.side,entry,quantity,margin,feeBps:c.feeBpsPerSide});
+		const { entryBlock } = await import("../system/instrumentPolicy");
+		const blocked = await entryBlock(s.symbol, "crypto_perp", "paper");
+		if (blocked) {
+			await event(id, s.symbol, s.strategy, s.barClose, c.execution, "blocked", blocked,
+				{ signal: s, config: c, result: { success: false, reasonCode: blocked } });
+			return;
+		}
 		const paperTx=await db.transaction("write");
     try {
       await assertQuantSignalConfig(signalConfig,paperTx);
@@ -517,6 +507,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
         await writeEntrySizingAudit(paperTx,{id,symbol:s.symbol,route:"quant",execution:"paper",status:"filled",sizing:finalAllocation.sizing});
       }
       await paperTx.commit();
+      trackResult(s.symbol,{id,strategy:s.strategy,execution:c.execution,status:"opened"});
       reportNewsFill(marketSource);
     }catch(error){await paperTx.rollback();throw error;}finally{paperTx.close();}
 	} else {
@@ -568,16 +559,24 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 		return result;
 	}
 }
-export function runMultiQuant(markets: { symbol: string }[], options: { isCurrent?: () => boolean; marketReadBudgetMs?: number } = {}) {
-  const queuedAt = Date.now();
+export function runMultiQuant(markets: { symbol: string }[], options: { selectUniverse?: boolean; onSelected?: (markets:{symbol:string}[], pool?:Pool)=>void; isCurrent?: () => boolean; marketReadBudgetMs?: number; onAccepted?:()=>void; onDiscovery?: (symbol:string, stage:"completed"|"deadline"|"strategy")=>void } = {}) {
 	const generation=ruleExecutionGeneration();
-	const entryAllowed = ()=>generation===ruleExecutionGeneration()&&(options.isCurrent?.()??true);
+	let validUntil = Infinity;
+	const entryAllowed = ()=>Date.now()<validUntil && generation===ruleExecutionGeneration()&&(options.isCurrent?.()??true);
 	return serial(async () => {
 		if (!entryAllowed()) return true;
 		await initQuantStorage();
 		void pruneRoutineQuantEventsIfDue();
 		const {config:c,evidence:signalConfig} = await captureQuantSignalConfig(db);
 		if (c.mode !== "multi") return false;
+		// Keep ownership so the legacy entry channel cannot take over.
+		if (retiredQuantPeriod(c)) {
+			health.lastError = retiredQuantReason;
+			health.universe = undefined;
+			health.symbols = [];
+			health.markets = 0;
+			return true;
+		}
     let shadow: QuantShadowContext | undefined;
     if (c.execution !== "paper") {
       try {
@@ -591,19 +590,6 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 		if (c.execution === "paper" || shadow) {
 			await refreshQuantPaperPositions();
 		}
-		const minuteScalp = c.strategies.includes("minute_scalp");
-    const cost = minuteScalp ? minuteScalpCostProfile(c) : undefined;
-    if (cost && !cost.feasible) {
-      health.lastError = `${cost.reason}；分钟剥头皮已暂停新入场，请修改费用配置或暂停该策略`;
-      const key=createHash('sha256').update(JSON.stringify(c)).digest('hex');
-      if(infeasibleConfigKey!==key) {
-        await event(`config_infeasible:${key}`, '*', 'minute_scalp', 0, c.execution, 'config_infeasible', health.lastError, {config:c,cost});
-        infeasibleConfigKey=key;
-        void sendNotification({type:'quant.config_infeasible',level:'error',title:'分钟剥头皮配置不可行',message:health.lastError,dedupKey:key}).catch(error=>logger.warn(String(error)));
-      }
-      return true;
-    }
-    infeasibleConfigKey='';
     setQuantRegimeOverrides({
       mode: await getRuntimeString('QUANT_REGIME_MODE', process.env.QUANT_REGIME_MODE || 'shadow'),
       separationAtr: await getRuntimeNumber('QUANT_RANGE_SEPARATION_ATR', Number(process.env.QUANT_RANGE_SEPARATION_ATR) || 0.5),
@@ -635,30 +621,39 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       ),
       rangeMakerEntryEnabled,
     });
-		if (minuteScalp) {
-			const universe = resolveMinuteScalpUniverse(markets, c, minuteScalpUniverseDeps(c));
-			markets = universe.symbols.map(symbol => ({symbol}));
-			health.minuteScalp.universe = universe.state;
-			health.minuteScalp.lastQueueMs = Date.now() - queuedAt;
-			health.minuteScalp.symbols = markets.map(m => m.symbol);
-			health.minuteScalp.scans++;
-		}
 		assertQuantLeverage(c.leverage);
 		const environment = await bindQuantEnvironment(db, c.execution);
+		health.universe = undefined;
+		const marketDeadline = options.marketReadBudgetMs ? AbortSignal.timeout(options.marketReadBudgetMs) : undefined;
+		if (options.selectUniverse) {
+			health.markets = 0;
+			health.symbols = [];
+			try {
+				const pool = await universe("15m", c);
+				validUntil = pool.expiresAt;
+				if (!entryAllowed()) return true;
+				health.universe = pool;
+				markets = pool.symbols.map(symbol=>({symbol}));
+				options.onSelected?.(markets,pool);
+			} catch (error) {
+				health.lastError = "选币数据暂不可用，暂停本轮新开仓";
+				logger.warn({error:String(error)}, "quant_universe_unavailable");
+				return true;
+			}
+		}
 		health.lastScanAt = Date.now();
 		health.markets = markets.length;
+		health.symbols = markets.map(row=>row.symbol.replace(/_USDT$/i,""));
+		if (options.onDiscovery) for (const row of markets) options.onDiscovery(row.symbol,"strategy");
 		health.lastError = "";
 		const batchNow=Date.now(),candidates:QuantSignal[]=[],visited=new Set<string>();
-		const marketDeadline = options.marketReadBudgetMs ? AbortSignal.timeout(options.marketReadBudgetMs) : undefined;
+
     const cadence = validationConfig(c, environment.exchange, environment.network);
     const validationCandidates: QuantSignal[] = [];
     const collectValidation = cadence && await validationDue(db, environment.id, batchNow, cadence.testnetCadenceMinutes);
-		// Bound read-only prefetch by the cache's existing concurrency/deduplication. No all-market 1m polling.
-		const minuteData = minuteScalp ? new Map(markets.map(({symbol}) => [symbol,
-			scannerMarketDataCache.getCandles(`${symbol}_USDT`, "1m", 80).then(rows => ({rows}), error => ({error}))])) : undefined;
 		const forecastSource=quantSimulationSource();
 		const configRevision=createHash("sha256").update(JSON.stringify([c,forecastSource,quantEnvironment().id,...(rangeMakerEntryEnabled?["maker_entry"]:[])])).digest("hex").slice(0,16);
-    const timingProbe = c.execution === 'testnet' && (c.timeframe === '5m' || c.timeframe === '15m') && !minuteScalp &&
+    const timingProbe = c.execution === 'testnet' && c.timeframe === '15m' &&
       process.env.QUANT_TESTNET_ENTRY_TIMING === 'true';
     const candleSourceCurrent = () => entryAllowed() &&
       environment.id === quantEnvironment().id && forecastSource === quantSimulationSource();
@@ -677,7 +672,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
     const loadCandles = async (symbol: string, timeframe: QuantConfig["timeframe"] | "1h", limit: number, minimum: number, readAhead: boolean) => {
       const contract = `${symbol}_USDT`;
       const readRolling = () => scannerMarketDataCache.getCandles(contract, timeframe, limit);
-      if (environment.exchange !== "binance" || minuteScalp) return readBeforeScanDeadline(marketDeadline, readRolling);
+      if (environment.exchange !== "binance" ) return readBeforeScanDeadline(marketDeadline, readRolling);
       const duration = timeframe === "1h" ? 3600000 : quantTimeframeMs(timeframe);
       const requestedAt = Date.now();
       try {
@@ -714,8 +709,10 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
           () => quantInstrumentBlock(createExchangeClient(), `${symbol}_USDT`, c.execution, configRevision));
       return { evaluatedBar, skipped, instrumentBlock };
     };
-    const prefetchHistory = timingProbe || (environment.exchange === "binance" && c.execution === "live" &&
-      (c.timeframe === "5m" || c.timeframe === "15m") && !minuteScalp);
+    // Overlap public history reads for the unified pool. Keep evaluation and entry serial.
+    const sharedLookahead = options.selectUniverse && environment.exchange !== "binance" && c.timeframe === "15m";
+    const prefetchHistory = sharedLookahead || timingProbe || (environment.exchange === "binance" && c.execution === "live" &&
+      c.timeframe === "15m");
     const lookaheadCurrent = () => entryAllowed() && !marketDeadline?.aborted &&
       environment.id === quantEnvironment().id && forecastSource === quantSimulationSource();
     const prepareNextHistory = async (symbol: string) => {
@@ -730,7 +727,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       void read?.catch(() => undefined);
       return { ruleSlot, admission, evaluationId, read };
     };
-    const PREFETCH_LOOKAHEAD = 5;
+    const PREFETCH_LOOKAHEAD = sharedLookahead ? 2 : 5;
     const pendingEvaluations: Parameters<typeof eventStatement>[] = [];
     const featuresBySymbol = new Map<string, Record<string, number>>();
     let btcHourlyRaw: any[] | undefined;
@@ -751,10 +748,6 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       // Local LibSQL promises may settle synchronously; give protection timers a turn between symbols.
       await yieldToEventLoop();
 			if (!entryAllowed() || marketDeadline?.aborted) break;
-			if (minuteScalp && (Date.now() < batchNow || Date.now() - batchNow >= MINUTE_SCALP.scanBudgetMs)) {
-				health.minuteScalp.budgetExceeded++;
-				break;
-			}
 			const symbol = market.symbol.replace(/_USDT$/i, "");
 			if(visited.has(symbol))continue;
 			visited.add(symbol);
@@ -781,16 +774,10 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 					await event(exclusionId,symbol,"all",bar,c.execution,"blocked",instrumentBlock.message,{...instrumentBlock,config:c,stage:"instrument_eligibility"});
 				continue;
 			}
-				const prefetched = minuteData ? await readBeforeScanDeadline(marketDeadline, () => waitMinuteScalpData(minuteData.get(symbol)!, batchNow)) : undefined;
-				if (prefetched && "error" in prefetched) throw prefetched.error;
-        const marketHistory: ReturnType<typeof loadHistory> = prefetched && "rows" in prefetched
-          ? Promise.resolve([prefetched.rows, []]) : prepared?.read ?? loadHistory(symbol);
+        const marketHistory = prepared?.read ?? loadHistory(symbol);
         const [raw, hourly] = await marketHistory;
         if (symbol === "BTC" && Array.isArray(hourly) && hourly.length >= 50) btcHourlyRaw = hourly;
 				if (!entryAllowed()) break;
-				if (minuteScalp && Date.now() - batchNow >= MINUTE_SCALP.scanBudgetMs) {
-					throw new QuantEntryBlockedError("quant_minute_scalp_scan_slow", "分钟行情扫描超过 15 秒预算", {elapsedMs: Date.now() - batchNow});
-				}
 				if(forecastSource!==quantSimulationSource()) throw new Error("扫描行情来源已变化，等待下一批数据");
 				let evaluation = ruleSlot?await evaluateRuleExecution(ruleSlot,c,raw,hourly,batchNow):evaluateStrategies(
 					symbol,
@@ -880,6 +867,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
 					pendingEvaluations.push(evaluationEvent);
 				} else {
 					await event(...evaluationEvent);
+					options.onDiscovery?.(symbol,"completed");
 				}
 				featuresBySymbol.set(symbol, evaluation.features);
 				candidates.push(...conflict.kept);
@@ -896,23 +884,16 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
         }
 			} catch (e) {
 				if (marketDeadline?.aborted) break;
-				if (minuteScalp) try {
-					runtimeMonitoring.recordAll({id:`${evaluationId}:input_failure`,symbol,strategy:'all',bar,
-						execution:c.execution,environment:quantEnvironment().id,
-						status:e instanceof QuantEntryBlockedError?'blocked':'error',reason:e instanceof QuantEntryBlockedError?e.message:'行情读取或评估失败，详见应用日志',
-						payload:{config:c,stage:'evaluation_input',reasonCode:e instanceof QuantEntryBlockedError?e.reasonCode:null}});
-				} catch { /* Observation must not alter retryability or the original failure. */ }
-				if (minuteScalp && e instanceof QuantEntryBlockedError && e.reasonCode === "quant_minute_scalp_scan_slow") health.minuteScalp.budgetExceeded++;
 				health.lastError = String(e);
 				logger.warn(
 					{ symbol, error: String(e), ...(e instanceof QuantEntryBlockedError ? { reasonCode: e.reasonCode, evidence: e.evidence } : {}) },
 					"多策略数据或评估失败",
 				); /* Missing data remains retryable; never mark the bar evaluated. */
-				if (minuteScalp && e instanceof QuantEntryBlockedError && e.reasonCode === "quant_minute_scalp_scan_slow") break;
 			}
 		}
 
     if (marketDeadline?.aborted) {
+      options.onDiscovery?.("", "deadline");
       health.lastError = "量化行情读取达到截止时间，本批候选暂停入场";
       logger.warn({ event: "quant_market_read_deadline", stage: "history", assessedSymbols: visited.size, markets: markets.length,
         pendingEvaluations: pendingEvaluations.length }, health.lastError);
@@ -920,7 +901,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
     }
     const evaluationError = health.lastError;
     let admittedCandidates = candidates;
-    if (candidates.length > 0 && !minuteScalp) {
+    if (candidates.length > 0) {
       const guardCfg = readQuantRegimeGuardConfig();
       if (guardCfg.adxGateMode !== "off" || guardCfg.btcLeaderMode !== "off" || guardCfg.htfExtremeMode !== "off") {
         if (!btcHourlyRaw && guardCfg.btcLeaderMode !== "off" && candidates.some(s => s.symbol.replace(/_USDT$/i, "").toUpperCase() !== "BTC")) {
@@ -956,7 +937,11 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
     const primaryFills=new Map<string,PrimaryRiskReceipt>();
     try {
       const assessed = await executeQuantCandidates(admittedCandidates,c,batchNow,forecastSource,entryAllowed,signalConfig,undefined,primaryFills,false,marketDeadline);
-      if (assessed && entryAllowed()) for (const evaluationEvent of pendingEvaluations) await event(...evaluationEvent);
+      if (assessed && entryAllowed()) for (const evaluationEvent of pendingEvaluations) {
+        await event(...evaluationEvent);
+        options.onDiscovery?.(evaluationEvent[1],"completed");
+      }
+      if (marketDeadline?.aborted) options.onDiscovery?.("", "deadline");
       if (cadence && collectValidation && entryAllowed() && environment.id === quantEnvironment().id &&
           forecastSource === quantSimulationSource() && await validationDue(db, environment.id, Date.now(), cadence.testnetCadenceMinutes)) {
         await executeQuantCandidates(validationCandidates,cadence,batchNow,forecastSource,entryAllowed,signalConfig,
@@ -982,7 +967,6 @@ export function runMultiQuant(markets: { symbol: string }[], options: { isCurren
       }
     }
 		if (c.execution === "paper" && entryAllowed()) await recordShadowScan({at:Date.now(),source:forecastSource,config:c,candidates:candidates.length,error:health.lastError || null});
-		if (minuteScalp) health.minuteScalp.lastScanMs = Date.now() - batchNow;
 		return true;
 	});
 }
@@ -993,7 +977,6 @@ type QuantShadowContext = { control: QuantShadowControl; originExecution: "testn
 async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig, batchNow: number,
   forecastSource: string, entryAllowed: () => boolean, signalConfig: QuantSignalConfig, shadow?: QuantShadowContext, primaryFills?:Map<string,PrimaryRiskReceipt>, validation = false, marketDeadline?: AbortSignal) {
   const readNewsEvidence = captureNewsShadowEvidence();
-  const minuteScalp = c.strategies.includes("minute_scalp");
   if (shadow) {
     if (c.execution !== "paper") throw new Error("伴随影子验证只允许模拟执行");
     await assertQuantShadowControl(db, shadow.control);
@@ -1009,7 +992,6 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
       const signal=item.signal,started=Date.now();
       const source=c.execution==='paper'?quantSimulationSource():quantEnvironment().id;
       try {
-        assertMinuteScalpTiming(signal);
         if(!entryAllowed())throw new Error('扫描已取消');
         await assertQuantSignalConfig(signalConfig,db);
         const client=c.execution==='paper'?createScannerMarketClient():createExchangeClient();
@@ -1022,19 +1004,16 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
           }
           info=metadataReader.read(contract);
         }else info=await readBeforeScanDeadline(marketDeadline, () => client.getContractInfo(contract));
-        const quoteRequestedAt=Date.now();
         const book=await readEntryLiquidity(depth=>readBeforeScanDeadline(marketDeadline, () => client.getOrderBook(contract,depth)),signal.entry,signal.side,
           {...quantEntryDeviationLimits(signal,c.execution,source),maxSpreadBps:c.maxSpreadBps,minDepthUsdt:c.minDepthUsdt},
           Number(info.quantoMultiplier??info.quanto_multiplier));
         const receivedAt=Date.now();
-        assertMinuteScalpTiming(signal, receivedAt, quoteRequestedAt);
-        assertMinuteScalpBook(signal, book.imbalance);
         await assertQuantSignalConfig(signalConfig,db);
         if(!entryAllowed()||source!==(c.execution==='paper'?quantSimulationSource():quantEnvironment().id))throw new Error('扫描或行情环境已变化');
         const execution=c.execution!=='paper'&&book.allowed?await readBeforeScanDeadline(marketDeadline, () => buildOpenOrderExecutionParams({contractInfo:info,
           executionReferencePrice:signal.side==='long'?Number(book.ask):Number(book.bid),side:signal.side,
           quantBook:{signal,config:c}})):undefined;
-        const priceAssessment=assessCandidateExecution(signal,c,{...book,execution,bid:Number(book.bid),ask:Number(book.ask),receivedAt,requestedAt:minuteScalp?quoteRequestedAt:Math.min(started,metadataReader?.requestedAt??started),source,
+        const priceAssessment=assessCandidateExecution(signal,c,{...book,execution,bid:Number(book.bid),ask:Number(book.ask),receivedAt,requestedAt:Math.min(started,metadataReader?.requestedAt??started),source,
           allowed:book.allowed,reasonCode:book.reasonCode});
         assessments.push(assessCandidateQuantity(signal,c,priceAssessment,info,execution?.executionType==='protected_ioc'||execution?.executionType==='passive_maker'?'limit':'market'));
       } catch(error) {
@@ -1069,7 +1048,7 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
         await event(id,s.symbol,s.strategy,s.barClose,c.execution,'blocked','扫描行情来源已变化，等待下一批数据',{signal:s,portfolio:{ranking}});
         continue;
       }
-      if((candidateMode==='enforce'||minuteScalp)&&!item.executionAssessment.allowed) {
+      if((candidateMode==='enforce' )&&!item.executionAssessment.allowed) {
         await event(id,s.symbol,s.strategy,s.barClose,c.execution,'blocked',item.executionAssessment.reasonCode,
           {signal:s,signalConfig,portfolio:{ranking},result:{success:false,reasonCode:item.executionAssessment.reasonCode,evidence:item.executionAssessment}});
         continue;

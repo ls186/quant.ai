@@ -85,7 +85,7 @@ async function evaluateGap(job:DispatchJob,positions:any[]):Promise<DispatchOutc
     const result=await tradeExitContext.run({source:'unified_position_review',reason:review.reason,metadata:{dispatchId:job.id},
       positionBasis:{positionUid:String(p.position_uid),side:p.side,quantity:Number(p.quantity),entryPrice:Number(p.entry_price),leverage:Number(p.leverage),partialClosePercentage:Number(p.partial_close_percentage||0)}},
       ()=>closePositionTool.execute!({positionUid:review.positionUid,percentage:review.percentage,force:false} as any,{} as any));
-    await recordDispatchExecution(db,{positionUid:review.positionUid,status:'returned',result});
+    await recordDispatchExecution(db,{positionUid:review.positionUid,action:review.action,status:(result as any)?.state || ((result as any)?.success?'filled':'rejected'),result});
   }
   return {started:true,completed:true,reasonCode:'reviewed',message:'持仓补漏评估完成；建议与执行结果分别记录',reviews};
 }

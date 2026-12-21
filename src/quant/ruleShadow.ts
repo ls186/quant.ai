@@ -108,7 +108,7 @@ async function tick(provider:ShadowProvider) {
         }
       }
       const protocol=state.protocol===5?5:state.protocol===4?4:state.protocol===3?3:2;
-      let stopping=run.status==="stopping"||input.observedAt-Number(run.started_at)>=RULE_SHADOW_POLICY.maximumDays*86400000;
+      let stopping=version.timeframe!=="15m"||run.status==="stopping"||input.observedAt-Number(run.started_at)>=RULE_SHADOW_POLICY.maximumDays*86400000;
       if(protocol===5&&provider===observe) {
         let fundingTimer:ReturnType<typeof setTimeout>|undefined;
         try {

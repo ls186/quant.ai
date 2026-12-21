@@ -1,11 +1,22 @@
+import {linkManualReceipt} from "../api/manualReceipts";
+import { OrderNotSubmittedError } from "./orderSubmissionError";
+import { parseFilledOrder } from "../utils/orderUtils";
+import { isMultiQuantPosition } from "../quant/executionContext";
+import { assertEntryAuthorized } from "./instrumentEntryGuard";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type IExchangeClient } from "./exchangeClient";
 import { ensureNativeProtection } from "./nativeProtection";
-import { stampTradeAttribution } from "./tradeSourceAttribution";
+import { createHash } from "node:crypto";
+import { prepareQuantOrder, submitQuantOrder, updateQuantOrder, pendingQuantOrders } from "../quant/orderJournal";
+import { confirmQuantOrder } from "../quant/orderConfirmation";
+import { freezePositionPoolSnapshot, poolPositions } from "../quant/positionPoolProof";
+import { settlePositionAddition, finalizePositionAddition } from "../quant/positionAddition";
+import { acquireAdmission } from "../portfolio/admission";
+import { initQuantStorage } from "../quant/storage";
 import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
-import { assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
+import { latchAccountHalt, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import {
   cancelRestingOrderByAdmin,
@@ -32,7 +43,6 @@ import {
   alignOrderPrice,
   floorOrderQuantity,
   meetsMinimumNotional,
-  parseFilledOrder,
   readContractQuantityRules,
 } from "../utils/orderUtils";
 import { RISK_PARAMS } from "../config/riskParams";
@@ -148,8 +158,9 @@ export function resolveManualTimeoutOverride(
  */
 export function isProtectiveExchangeOrder(order: any): boolean {
   if (!order || typeof order !== "object") return false;
-  const type = String(order.type || order.orderType || order.origType || "").toUpperCase();
+  const type = String(order.type || order.order_type || order.orderType || order.origType || "").toUpperCase();
   if (
+    type.includes("TAKE_PROFIT") ||
     type.includes("STOP_MARKET") ||
     type.includes("STOP_LOSS") ||
     type === "STOP" ||
@@ -453,7 +464,8 @@ export async function reduceCryptoPosition(
   },
   deps: { db?: Client; client?: IExchangeClient } = {},
 ) {
-  const cached = readIdempotency<any>(params.idempotencyKey);
+  const reduceKey=params.idempotencyKey && JSON.stringify(["reduce",quantEnvironment().id,params.positionUid,params.idempotencyKey]);
+  const cached = readIdempotency<any>(reduceKey);
   if (cached) return cached;
 
   const db = deps.db ?? defaultDb;
@@ -485,6 +497,8 @@ export async function reduceCryptoPosition(
     );
     const out = {
       success: Boolean(res?.success),
+      state:res?.state || (res?.success ? "filled" : res?.reasonCode==="close_unfilled"?"unfilled":"rejected"),
+      intentId:res?.quantOrderIntentId,
       executionType: "market",
       symbol,
       side,
@@ -492,7 +506,7 @@ export async function reduceCryptoPosition(
       data: res,
       message: res?.message || (res?.success ? `已提交 ${symbol} ${pct}% 减仓请求` : "减仓失败"),
     };
-    if (out.success) writeIdempotency(params.idempotencyKey, out);
+    if (out.success || out.state==="reconciling") writeIdempotency(reduceKey, out);
     return out;
   }
 
@@ -541,27 +555,18 @@ export async function reduceCryptoPosition(
   }
   try {
     const signedSize = side === "long" ? -qty : qty;
-    const placed: any = await client.placeOrder({
-      contract,
-      size: signedSize,
-      price: alignedLimit,
-      tif: "gtx",
-      reduceOnly: true,
-    });
-    const orderId = String(placed?.id || "");
-    const result = {
-      success: Boolean(orderId),
-      executionType: "limit",
-      orderId,
-      symbol,
-      side,
-      quantity: qty,
-      limitPrice: alignedLimit,
-      message: orderId
-        ? `已挂出 ${symbol} 只减仓 Post-Only(GTX) 限价平仓单：${qty} @ $${alignedLimit} (订单号 ${orderId})`
-        : "限价平仓单提交未返回订单号",
-    };
-    if (result.success) writeIdempotency(params.idempotencyKey, result);
+    const clientOrderId="r"+createHash("sha256").update(reduceKey || crypto.randomUUID()).digest("hex").slice(0,24);
+    let receipt;
+    try {
+      await linkManualReceipt(clientOrderId,{contract,clientOrderId,executionType:"limit"});
+      const placed=await client.placeOrder({contract,size:signedSize,price:alignedLimit,tif:"gtx",reduceOnly:true,clientOrderId});
+      receipt=await verifyManualOrder(client,contract,String(placed?.id || ""),clientOrderId);
+    } catch(error){
+      if(error instanceof OrderNotSubmittedError) return {success:false,state:"rejected",message:error.message};
+      receipt=await verifyManualOrder(client,contract,"",clientOrderId);
+    }
+    const result={...receipt,executionType:"limit",clientOrderId,contract,symbol,side,quantity:qty,limitPrice:alignedLimit};
+    writeIdempotency(reduceKey,result);
     return result;
   } finally {
     releaseSymbolActionLock(lock);
@@ -650,7 +655,11 @@ export async function previewCryptoPositionAdd(
   const safetyMode = effectiveAccountSafetyMode(configuredSafety, halt);
   const warnings: string[] = [];
   let blockedReason: string | null = null;
-  if (halt) blockedReason = "账户处于熔断保护状态，禁止加仓";
+  if (isMultiQuantPosition(row.intent_note) || String(row.opened_strategy||"").startsWith("multi_quant:"))
+    blockedReason = execType === "market"
+      ? "15m 量化仓位采用固定预算，不支持手动市价加仓"
+      : "15m 量化仓位采用固定预算，不支持手动限价加仓";
+  else if (halt) blockedReason = "账户处于熔断保护状态，禁止加仓";
   else if (safetyMode !== "normal") blockedReason = `当前安全模式 (${safetyMode}) 禁止开新仓与加仓`;
   else if (availableBalance > 0 && addMargin > availableBalance * 0.95) blockedReason = `可用余额不足（需 $${addMargin.toFixed(2)}，可用 $${availableBalance.toFixed(2)}）`;
 
@@ -680,6 +689,8 @@ export async function previewCryptoPositionAdd(
       mergedEntry: Number(mergedEntry.toFixed(6)),
       currentMargin: Number(curMargin.toFixed(2)),
       addMargin: Number(addMargin.toFixed(2)),
+      requestedMargin: requestedQty * refPrice * multiplier / leverage,
+      exactMargin: addMargin,
       mergedMargin: Number((curMargin + addMargin).toFixed(2)),
       stopLoss: curStop,
       estimatedRiskUsdt: Number(estRiskUsdt.toFixed(2)),
@@ -707,11 +718,30 @@ export async function executeCryptoPositionAdd(
   },
   deps: { db?: Client; client?: IExchangeClient } = {},
 ) {
-  const cached = readIdempotency<any>(params.idempotencyKey);
-  if (cached) return cached;
-
   const db = deps.db ?? defaultDb;
   const client = deps.client ?? createExchangeClient();
+  const key = params.idempotencyKey?.trim();
+  const manualRequestKey = key && createHash("sha256").update(JSON.stringify([quantEnvironment().id, params.positionUid, key])).digest("hex");
+  const pending = (intentId:string) => ({success:false,accepted:true,state:"reconciling",intentId,
+    message:"加仓待核验，请勿重复提交"});
+  if (params.executionType === "limit") {
+    const cached = readIdempotency<any>(key);
+    if (cached) return cached;
+  } else if (manualRequestKey) {
+    await initQuantStorage(db);
+    const prior = (await db.execute({sql:`SELECT client_order_id,status,order_id,symbol FROM quant_order_intents
+      WHERE environment=? AND action='open' AND json_extract(context_json,'$.positionAddition.manualRequestKey')=? LIMIT 1`,
+      args:[quantEnvironment().id,manualRequestKey]})).rows[0];
+    if (prior) {
+      if (prior.status==="unfilled" || prior.status==="aborted") return {success:false,state:prior.status,message:"原加仓请求未成交"};
+      if (prior.status==="completed") {
+        const trade=(await db.execute({sql:"SELECT quantity,price FROM trades WHERE order_id=? AND symbol=? AND position_uid=? AND type='open' AND status='filled'",
+          args:[prior.order_id,prior.symbol,params.positionUid]})).rows[0];
+        if (trade) return {success:true,state:"filled",orderId:prior.order_id,addedQty:trade.quantity,fillPrice:trade.price,message:"原加仓请求已成交"};
+      }
+      return pending(String(prior.client_order_id));
+    }
+  }
   const prev = await previewCryptoPositionAdd(params, { db, client });
   if (!prev.success || !prev.preview) return prev;
   if (!prev.allowed) return { success: false, message: prev.blockedReason || "当前风控状态禁止加仓" };
@@ -732,14 +762,14 @@ export async function executeCryptoPositionAdd(
   const contract = `${p.symbol}_USDT`;
   const profile = resolvePositionProfile({ riskProfile: row.risk_profile, timeHorizon: row.time_horizon });
 
-  // 走完整前置风控校验（账户熔断/回撤/杠杆/每日亏损/保证金上限），人工针对既有目标仓位加仓允许合并量化托管仓
+  // Keep the user budget separate from the rounded display amount.
   const riskCheck = await preTradeRiskCheck({
     symbol: p.symbol,
     side: p.side,
     leverage: p.leverage,
-    amountUsdt: p.addMargin,
+    amountUsdt: p.executionType==="market" ? p.requestedMargin : p.addMargin,
     client,
-    checkAllowedSymbol: false,
+    checkAllowedSymbol: true,
     riskProfile: profile.riskProfile,
     timeHorizon: profile.timeHorizon,
     intentNote: "dashboard_manual_add",
@@ -776,7 +806,7 @@ export async function executeCryptoPositionAdd(
       { db, client },
     );
     const out = {
-      success: placed.success,
+      state:placed.state, clientOrderId:placed.clientOrderId, success: placed.success,
       executionType: "limit",
       orderId: placed.orderId || placed.clientOrderId,
       preview: p,
@@ -801,113 +831,52 @@ export async function executeCryptoPositionAdd(
     return { success: false, message: `${p.symbol} 当前有并发交易执行中，请稍后重试` };
   }
 
+  let intentId: string | undefined;
+  let admission: Awaited<ReturnType<typeof acquireAdmission>> | undefined;
   try {
-    if (typeof client.getFuturesAccount === "function") {
+    admission = await acquireAdmission(db,"manual");
+    const verify = async () => {
+      await admission!.check();
       await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
-    }
-    const signedSize = p.side === "long" ? p.addQty : -p.addQty;
-    const placed: any = await client.placeOrder({
-      contract,
-      size: signedSize,
-      price: 0,
-      expectedLeverage: p.leverage,
-      beforeSend: async () => {
-        if (typeof client.getFuturesAccount === "function") {
-          await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
-        }
-      },
-    });
-    const orderId = String(placed?.id || "");
-    if (!orderId) return { success: false, message: "加仓订单未返回订单号" };
-
-    let parsed = parseFilledOrder(placed, p.markPrice);
-    if (parsed.filledSize <= 0 && typeof client.getOrder === "function") {
-      await new Promise((r) => setTimeout(r, 400));
-      const latest = await client.getOrder(orderId, contract).catch(() => null);
-      if (latest) parsed = parseFilledOrder(latest, p.markPrice);
-    }
-    const filledQty = parsed.filledSize > 0 ? parsed.filledSize : p.addQty;
-    const fillPrice = parsed.fillPrice > 0 ? parsed.fillPrice : p.markPrice;
-    const totalFee = Number((filledQty * fillPrice * 0.0005).toFixed(6));
-
-    const newQty = addOrderQuantities([p.currentQty, filledQty]);
-    const newEntry = newQty > 0 ? (p.currentQty * p.currentEntry + filledQty * fillPrice) / newQty : p.currentEntry;
-    const nextLayer = Number(row.pyramid_layer_index || 0) + 1;
-    const nowIso = getChinaTimeISO();
-    const note = parseIntentNoteObject(row.intent_note);
-    note.manualAdds = [
-      ...(Array.isArray(note.manualAdds) ? note.manualAdds.slice(-9) : []),
-      { orderId, qty: filledQty, price: fillPrice, at: nowIso },
-    ];
-
-    const tx = await db.transaction("write");
-    try {
-      await tx.execute({
-        sql: `UPDATE positions
-              SET quantity = ?, entry_price = ?, last_add_price = ?, pyramid_layer_index = ?, intent_note = ?
-              WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0`,
-        args: [newQty, Number(newEntry.toFixed(6)), fillPrice, nextLayer, JSON.stringify(note), params.positionUid],
-      });
-      await tx.execute({
-        sql: `INSERT INTO trades(
-          order_id, symbol, position_uid, time_horizon, risk_profile, side, type, price, quantity, leverage, fee, timestamp, status
-        ) VALUES(?,?,?,?,?,?,'open',?,?,?,?,?,'filled')`,
-        args: [
-          orderId,
-          p.symbol,
-          params.positionUid,
-          profile.timeHorizon,
-          profile.riskProfile,
-          p.side,
-          fillPrice,
-          filledQty,
-          p.leverage,
-          totalFee,
-          nowIso,
-        ],
-      });
-      await tx.commit();
-    } catch (err) {
-      await tx.rollback();
-      throw err;
-    } finally {
-      tx.close();
-    }
-    await stampTradeAttribution(db, {
-      orderId,
-      positionUid: params.positionUid,
-      type: "open",
-      orderSource: "manual_add",
-      openedStrategy: row.opened_strategy ? String(row.opened_strategy) : "manual",
-      overwrite: true,
-    });
-
-    // 关键安全闭环：加仓后立刻同步刷新交易所原生止损以覆盖合并后完整持仓数量！
-    let nativeSynced = false;
-    try {
-      await ensureNativeProtection(db, client);
-      nativeSynced = true;
-    } catch (err: any) {
-      logger.error(`人工加仓后原生止损重挂警告 (${p.symbol}): ${String(err?.message || err)}`);
-    }
-    clearMonitoringCache(contract);
-
-    const result = {
-      success: true,
-      executionType: "market",
-      orderId,
-      symbol: p.symbol,
-      side: p.side,
-      addedQty: filledQty,
-      fillPrice,
-      mergedQty: newQty,
-      mergedEntry: Number(newEntry.toFixed(6)),
-      nativeSynced,
-      message: `已加仓 ${p.symbol} ${filledQty} @ $${fillPrice.toFixed(4)}，合并数量 ${newQty}、新均价 $${newEntry.toFixed(4)}${nativeSynced ? "（原生止损已同步覆盖）" : "（请检查原生止损）"}`,
+      await assertEntryAuthorized(p.symbol);
     };
-    writeIdempotency(params.idempotencyKey, result);
-    return result;
+    await verify();
+    const pool = await freezePositionPoolSnapshot(db,client,await poolPositions(db,p.symbol,p.side));
+    const member=pool.members.find(m=>m.positionUid===params.positionUid);
+    if (!member || member.quantity!==p.currentQty || member.leverage!==p.leverage)
+      return {success:false,message:"仓位已变化，请重新预览"};
+    const maxMargin = Math.min(p.requestedMargin,riskCheck.adjusted.amountUsdt,riskCheck.context.availableBalance);
+    if (!(maxMargin>0) || p.exactMargin>maxMargin+1e-8 || p.leverage>riskCheck.adjusted.leverage)
+      return {success:false,message:"加仓超过风控允许的保证金或杠杆"};
+    intentId = await prepareQuantOrder(db,{symbol:p.symbol,action:"open",execution:pool.environment.network,environmentId:pool.environment.id,
+      request:{contract,size:p.side==="long"?p.addQty:-p.addQty,price:0,expectedLeverage:p.leverage},
+      context:{position:row,positionAddition:{version:1,pool,expiresAt:Date.now()+60000,maxMargin,
+        persistLayer:true,reason:"dashboard_manual_add",manualRequestKey}}});
+    const order = await submitQuantOrder(db,client,intentId,undefined,verify);
+    const orderId = String(order.id);
+    const parsed = await confirmQuantOrder(db,client,intentId);
+    if (parsed.filledSize === 0) {
+      await updateQuantOrder(db,intentId,"unfilled",orderId);
+      return {success:false,state:"unfilled",orderId,message:"加仓订单已终结，零成交"};
+    }
+    await updateQuantOrder(db,intentId,"accounting",orderId);
+    const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===intentId)!;
+    const fill=await settlePositionAddition(db,client,intent,orderId,parsed.filledSize);
+    const nativeSynced=await finalizePositionAddition(db,client,intent,fill);
+    clearMonitoringCache(contract);
+    const partial=fill.quantity+1e-10<p.addQty;
+    return {success:true,executionType:"market",state:partial?"partially_filled":"filled",orderId,
+      symbol:p.symbol,side:p.side,addedQty:fill.quantity,fillPrice:fill.price,fee:fill.fee,
+      mergedQty:fill.followingFullExit?undefined:fill.nextQuantity,mergedEntry:fill.nextEntry,nativeSynced,
+      message:`${partial?"部分成交":"已加仓"} ${p.symbol} ${fill.quantity} @ ${fill.price}${nativeSynced?"":"（请检查原生止损）"}`};
+  } catch (error) {
+    if (!intentId) throw error;
+    const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===intentId);
+    if (!intent) throw error;
+    await latchAccountHalt(db,`unknown_add_order:${p.symbol}:${intentId}`);
+    return pending(intentId);
   } finally {
+    await admission?.release().catch(()=>{});
     releaseSymbolActionLock(lock);
     execRelease();
   }
@@ -1067,6 +1036,38 @@ export async function verifyCryptoPositionProtection(
 /**
  * 6. 统一撤销单个活动挂单（4H-GTX / LLM-GTX / 交易所普通限价单；严禁撤销原生止损保护单！）
  */
+export async function verifyManualOrder(client:IExchangeClient,contract:string,orderId:string,clientOrderId?:string,cancelling=false) {
+  const pending={success:false,state:"reconciling",orderId,message:"委托状态待核验，请勿重复提交"};
+  try {
+    const raw=orderId ? await client.getOrder(orderId,contract) : await client.getOrderByClientId(clientOrderId!,contract);
+    if(!raw?.id || (orderId && String(raw.id)!==orderId) || raw.contract!==contract ||
+       (clientOrderId && raw.clientOrderId!==clientOrderId)) return pending;
+    orderId=String(raw.id);
+    const p=parseFilledOrder(raw);
+    const status=p.status.toLowerCase();
+    const quantity=Math.abs(Number(raw.size ?? raw.origQty ?? raw.amount));
+    if(!p.isTerminal && (cancelling || !["open","new","live","partially_filled","partial"].includes(status))) return pending;
+    if(p.filledSize>0){
+      const full=quantity>0 && p.filledSize>=quantity;
+      if (full || p.isTerminal) {
+        return {success:true,state:full?"filled":"partially_filled",orderId,filledQuantity:p.filledSize,message:full?"已成交":"部分成交"};
+      }
+      return {success:true,state:"open",orderId,filledQuantity:p.filledSize,message:"挂单中"};
+    }
+    if(!p.isTerminal) return {success:true,state:"open",orderId,message:"挂单中"};
+    const zero=raw.filled ?? raw.filledSize ?? raw.executedQty ?? raw.accFillSz;
+    if(!(zero!=null && String(zero).trim() && Number(zero)===0) && !(quantity>0 && Math.abs(Number(raw.left ?? raw.remaining))===quantity)) return pending;
+    if(["filled","success"].includes(status)) return pending;
+    if(["failed","rejected","error"].includes(status))return {success:false,state:"rejected",orderId,message:"已拒绝"};
+    return {success:cancelling,state:cancelling?"cancelled":"unfilled",orderId,message:cancelling?"已撤单":"未成交"};
+  } catch {return pending;}
+}
+
+async function cancelVerified(client:IExchangeClient,id:string,contract:string){
+  try {await client.cancelOrder(id,contract);} catch { /* a fill can race cancellation */ }
+  return verifyManualOrder(client,contract,id,undefined,true);
+}
+
 export async function cancelUnifiedManualOrder(
   params: { orderId: string; symbol?: string; contract?: string; reason?: string },
   deps: { db?: Client; client?: IExchangeClient } = {},
@@ -1081,7 +1082,8 @@ export async function cancelUnifiedManualOrder(
   if (localRes.found) return localRes;
 
   // B. 检查交易所活动挂单，严禁撤销原生止损保护单
-  const openOrders: any[] = typeof client.getOpenOrders === "function" ? (await client.getOpenOrders().catch(() => [])) || [] : [];
+  const openOrders = await client.getOpenOrders().catch(()=>null);
+  if(!Array.isArray(openOrders)) return {success:false,state:"reconciling",message:"活动委托待核验"};
   const matched = openOrders.find((o: any) => String(o?.id ?? o?.orderId ?? "") === orderId || String(o?.clientOrderId ?? "") === orderId);
   if (matched && isProtectiveExchangeOrder(matched)) {
     return {
@@ -1095,16 +1097,8 @@ export async function cancelUnifiedManualOrder(
     params.contract ??
     (params.symbol ? `${normalizeSymbol(params.symbol)}_USDT` : ""),
   );
-  if (!contract) {
-    return { success: false, message: "未找到对应活动挂单或缺少合约代码" };
-  }
-  await client.cancelOrder(String(matched?.id ?? matched?.orderId ?? orderId), contract);
-  return {
-    success: true,
-    orderId,
-    contract,
-    message: `已撤销交易所普通挂单 ${contract} (${orderId})`,
-  };
+  if(!matched || !contract) return {success:false,state:"reconciling",message:"未找到活动委托，请核对成交记录"};
+  return cancelVerified(client,String(matched.id ?? matched.orderId),contract);
 }
 
 /**
@@ -1119,48 +1113,39 @@ export async function cancelAllUnifiedManualOrders(
   const skippedProtected: string[] = [];
   const errors: string[] = [];
 
-  const localOrders = await getActiveLlmRestingOrders(db).catch(() => []);
-  const handledExchangeIds = new Set<string>();
-  for (const o of localOrders) {
-    try {
-      const r = await cancelRestingOrderByAdmin({ orderId: o.id, reason: "dashboard_manual_cancel_all" }, { db, client });
-      if (r.success) {
-        cancelled.push(`${o.symbol}:${o.order_id || o.id}`);
-        if (o.order_id) handledExchangeIds.add(String(o.order_id));
-      } else {
-        errors.push(`${o.symbol}: ${r.message}`);
-      }
-    } catch (e: any) {
-      errors.push(`${o.symbol}: ${String(e?.message || e)}`);
-    }
-  }
-
-  const openOrders: any[] = typeof client.getOpenOrders === "function" ? (await client.getOpenOrders().catch(() => [])) || [] : [];
-  for (const o of openOrders) {
-    const oid = String(o?.id ?? o?.orderId ?? "");
-    if (!oid || handledExchangeIds.has(oid)) continue;
-    if (isProtectiveExchangeOrder(o)) {
-      skippedProtected.push(oid);
-      continue;
-    }
-    const contract = String(o?.contract ?? o?.symbol ?? "");
-    if (!contract) continue;
-    try {
-      await client.cancelOrder(oid, contract);
-      cancelled.push(`${contract}:${oid}`);
-    } catch (e: any) {
-      errors.push(`${contract}:${oid} ${String(e?.message || e)}`);
-    }
-  }
-
-  return {
-    success: errors.length === 0 || cancelled.length > 0,
-    cancelledCount: cancelled.length,
-    cancelled,
-    skippedProtectedCount: skippedProtected.length,
-    errors,
-    message: `已撤销 ${cancelled.length} 笔普通挂单（已自动跳过 ${skippedProtected.length} 笔原生保护单）`,
+  const filled:string[]=[],partial:string[]=[],pending:string[]=[];
+  const handled=new Set<string>();
+  const record=(id:string,state?:string)=>{
+    if(state==="cancelled" || state==="expired") cancelled.push(id);
+    else if(state==="filled") filled.push(id);
+    else if(state==="partially_filled") partial.push(id);
+    else if(state==="reconciling") pending.push(id);
+    else errors.push(id);
   };
+  // Freeze the open set before the first cancellation. Never fall back to raw cancellation for a managed order.
+  const local=await getActiveLlmRestingOrders(db).catch(()=>null);
+  const open=await client.getOpenOrders().catch(()=>null);
+  if(!local || !Array.isArray(open)) pending.push("order_list");
+  else {
+    for(const o of local){
+      const id=o.symbol+":"+(o.order_id || o.id);
+      handled.add(o.id);
+      if(o.order_id) handled.add(o.contract+":"+o.order_id);
+      const r=await cancelRestingOrderByAdmin({orderId:o.id,reason:"dashboard_manual_cancel_all"},{db,client}).catch(()=>null);
+      record(id,r ? r.state : "reconciling");
+    }
+    for(const o of open){
+      const oid=String(o.id ?? o.orderId ?? ""),contract=String(o.contract ?? o.symbol ?? ""),id=contract+":"+oid;
+      if(handled.has(id) || handled.has(o.clientOrderId)) continue;
+      if(isProtectiveExchangeOrder(o)){skippedProtected.push(oid);continue;}
+      if(!oid || !contract){pending.push(id);continue;}
+      handled.add(id);
+      record(id,(await cancelVerified(client,oid,contract)).state);
+    }
+  }
+  return {success:!pending.length && !errors.length,state:pending.length?"reconciling":errors.length?"failed":"completed",
+    cancelledCount:cancelled.length,cancelled,filled,partial,pending,skippedProtectedCount:skippedProtected.length,errors,
+    message:`已撤单 ${cancelled.length} · 已成交 ${filled.length} · 部分成交 ${partial.length} · 待核验 ${pending.length} · 失败 ${errors.length}`};
 }
 
 export { modifyRestingOrderByAdmin };

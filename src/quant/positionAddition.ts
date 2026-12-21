@@ -1,3 +1,4 @@
+import { stampTradeAttribution } from "../services/tradeSourceAttribution";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
@@ -28,7 +29,9 @@ import {
 
 const logger = createLogger({ name: "position-addition", level: "info" });
 
+
 export interface PositionAdditionPlan {
+	manualRequestKey?: string;
 	version: 1;
 	pool: PositionPoolSnapshot;
 	expiresAt: number;
@@ -267,6 +270,10 @@ export async function settlePositionAddition(
 					String(position.position_uid),
 				],
 			});
+			if (plan.reason === "dashboard_manual_add") {
+				await stampTradeAttribution(tx, {orderId,positionUid:String(position.position_uid),type:"open",
+					orderSource:"manual_add",openedStrategy:String(position.opened_strategy || "manual"),overwrite:true});
+			}
 			const action = {
 				action: "add",
 				positionUid: position.position_uid,
@@ -348,7 +355,7 @@ export async function settlePositionAddition(
 		price: entry.price,
 		fee: entry.fee,
 		forceClose,
-		nextLayer,
+		nextLayer, nextEntry, nextQuantity,
 		followingFullExit,
 	};
 }
@@ -397,8 +404,10 @@ export async function finalizePositionAddition(
 			logger.warn(`加仓已结算，后续外部退出继续核对: ${String(error)}`);
 		}
 	}
+	let nativeSynced = false;
 	try {
 		await ensureNativeProtection(db, client);
+		nativeSynced = true;
 	} catch (error) {
 		await latchAccountHalt(
 			db,
@@ -413,4 +422,5 @@ export async function finalizePositionAddition(
 			"completed",
 			result.orderId,
 		);
+	return nativeSynced;
 }

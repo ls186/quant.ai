@@ -734,6 +734,7 @@ export async function previewUsEquityBacktestApply(
 	if (s.maxDrawdownPct > 25) warnings.push(`最大回撤偏高（-${s.maxDrawdownPct.toFixed(1)}% > 25%）`);
 
 	const protectedNotes = [
+		"回测标的不会写入交易白名单，请在标的准入中单独预览授权。",
 		"仅同步美股永续策略与仓位风控参数，绝不会修改实盘开关（executionMode）或总资金预算（budgetUsdt）。",
 		"不会强行平仓或篡改已在持仓的美股仓位及其币安原生止损单。",
 	];
@@ -746,13 +747,6 @@ export async function previewUsEquityBacktestApply(
 		kind: "number" | "csv" | "string";
 		note?: string;
 	}> = [
-		{
-			key: "TOKENIZED_STOCK_CONTRACT_WATCHLIST",
-			label: "美股监控列表 (Watchlist)",
-			nextValue: p.symbols.join(","),
-			fallback: settings.watchlist.map((w) => w.symbol).join(","),
-			kind: "csv",
-		},
 		{
 			key: "TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES",
 			label: "启用量化策略",

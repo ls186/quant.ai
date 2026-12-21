@@ -293,7 +293,7 @@ async function buildStatusText(): Promise<string> {
 		"【系统状态】",
 		`运行模式：${mode === "market_scanner" ? "Scanner" : "Trading Loop"}`,
 		`安全模式：${safetyModeLabel(safetyMode)}`,
-		`Scanner：${scanner.isRunning ? "运行中" : "未运行"}`,
+		`Scanner：${scanner.portfolioSource ? "组合事件源" : scanner.isRunning ? "运行中" : "未运行"}`,
 		`交易循环：${tradingLoop.tradingLoopScheduled ? "已调度" : "未调度"}`,
 		`信号监控：${tradingLoop.signalMonitorRunning ? "运行中" : "未运行"}`,
 		`持仓数：${positions.length}`,
@@ -445,10 +445,11 @@ function buildScannerStatusText(): string {
 	const lastProcessTime = Number(stats.dataAggregator?.lastProcessTime || 0);
 	const lastProcessAgeMs =
 		lastProcessTime > 0 ? Date.now() - lastProcessTime : null;
-	const candidatePool = stats.candidatePool || stats.candidatePoolManager || {};
+	const candidatePool = stats.tieredScan?.candidatePool || stats.candidatePool || stats.candidatePoolManager || {};
 	const aggregator = stats.dataAggregator || {};
 	return [
 		"【Scanner 状态】",
+		...(stats.sharedDiscovery ? [`共享采集：量化来源 ${stats.sharedDiscovery.owner || "idle"} · ${stats.sharedDiscovery.blocked || stats.sharedDiscovery.profile}`] : []),
 		`运行状态：${stats.isRunning ? "运行中" : "未运行"}`,
 		`候选池：${candidatePool.poolSize ?? candidatePool.size ?? stats.candidatePoolSize ?? "-"}`,
 		`扫描币种：${stats.symbolsCount ?? stats.symbolCount ?? stats.config?.maxScanSymbols ?? "-"}`,

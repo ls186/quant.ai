@@ -1,3 +1,4 @@
+import { settleTp1Stop } from "./tp1Settlement";
 import type { Client, Transaction } from "@libsql/client";
 import {assertPoolExitCheckpoint} from "./poolExitCheckpoint";
 import type { QuantOrderIntent, QuantOrderContext } from "./orderJournal";
@@ -144,6 +145,7 @@ export async function settlePositionPoolClose(db: Client, client: PoolClient, in
       else await tx.execute({ sql: "UPDATE positions SET quantity=?,unrealized_pnl=unrealized_pnl*?/quantity,partial_close_percentage=? WHERE position_uid=?",
         args: [proof.remaining, proof.remaining, (proof.target.entryQuantity-proof.remaining)/proof.target.entryQuantity*100, plan.targetPositionUid] });
     }
+    if (!replay) await settleTp1Stop(tx, context.exitContext, plan.targetPositionUid, proof.remaining);
     transitionFeedbackCount = await settlePositionCycleTransitionFeedback(tx, plan.targetPositionUid);
     if(context.poolExitCheckpoint) {
       // Accounting and its exact pre-send ownership checkpoint commit together. A crash before

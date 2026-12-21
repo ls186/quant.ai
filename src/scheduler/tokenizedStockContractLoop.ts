@@ -1,3 +1,6 @@
+import { equityUniverse } from "../marketDiscovery/universeService";
+import { readPolicy } from "../system/instrumentPolicy";
+import { getTokenizedStockContractState,listTokenizedStockRestingOrders } from "../services/tokenizedStockContractTradingService";
 import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
 import { createClient } from "../database/runtimeClient";
 import {
@@ -37,8 +40,8 @@ export interface TokenizedStockContractLoopDecision {
 }
 
 export interface TokenizedStockContractLoopResult {
-	status: "success" | "skipped" | "failed";
-	reasonCode: TokenizedStockContractLoopDecision["reasonCode"] | "llm_failed" | "scheduler_stopped";
+	status: "success" | "skipped" | "failed" | "reconciling" | "partial";
+	reasonCode: TokenizedStockContractLoopDecision["reasonCode"] | "execution_failed" | "receipt_pending" | "partial" | "llm_failed" | "scheduler_stopped";
 	message: string;
 	createdAt: string;
 	responseText?: string;
@@ -201,6 +204,8 @@ export function resolveTokenizedStockContractLoopDecision(input: {
 	settings: Pick<TokenizedStockContractSettings, "enabled" | "watchlist">;
 	session: TokenizedStockSessionInfo;
 	universeTradableCount: number;
+	hasManagedPositions?: boolean;
+	hasActiveOrders?:boolean;
 	running: boolean;
 	globalTradingLoopsEnabled?: boolean;
 }): TokenizedStockContractLoopDecision {
@@ -225,14 +230,14 @@ export function resolveTokenizedStockContractLoopDecision(input: {
 			reason: "上一轮美股代币合约 LLM 决策仍在运行",
 		};
 	}
-	if (!input.settings.watchlist.length) {
+	if (!input.hasManagedPositions && !input.hasActiveOrders && !input.settings.watchlist.length) {
 		return {
 			shouldRun: false,
 			reasonCode: "empty_watchlist",
 			reason: "美股代币合约 watchlist 为空",
 		};
 	}
-	if (input.universeTradableCount <= 0) {
+	if (!input.hasManagedPositions && !input.hasActiveOrders && input.universeTradableCount <= 0) {
 		return {
 			shouldRun: false,
 			reasonCode: "no_tradable_contracts",
@@ -290,13 +295,13 @@ export async function runTokenizedStockContractDecisionOnce(
 	const firstDecision = resolveTokenizedStockContractLoopDecision({
 		settings,
 		session,
-		universeTradableCount: settings.watchlist.length,
+		universeTradableCount: 0,
 		running,
 		globalTradingLoopsEnabled: isManualTrigger ? true : globalTradingLoopsEnabled,
 	});
 	if (
 		!firstDecision.shouldRun &&
-		firstDecision.reasonCode !== "no_tradable_contracts"
+		firstDecision.reasonCode !== "no_tradable_contracts" && firstDecision.reasonCode !== "empty_watchlist"
 	) {
 		lastResult = makeResult(
 			"skipped",
@@ -310,10 +315,18 @@ export async function runTokenizedStockContractDecisionOnce(
 	lastRunAt = new Date().toISOString();
 	try {
 		const universe = await getTokenizedStockContractUniverse();
+		const policy = await readPolicy("tokenized_equity_derivative", settings.executionMode).catch(()=>null);
+		const eligible = equityUniverse(policy,universe.tradable,()=>true).entries;
+		const hasManagedPositions = !eligible.length &&
+			(await getTokenizedStockContractState({refreshMarket:false,tradesLimit:1})).positions.length > 0;
+		const hasActiveOrders=!eligible.length&&!hasManagedPositions&&
+			(await listTokenizedStockRestingOrders({activeOnly:true})).length>0;
+		if (generation !== lifecycleGeneration) return makeResult("skipped", "scheduler_stopped", "调度已停止或重新配置");
 		const decision = resolveTokenizedStockContractLoopDecision({
 			settings,
 			session,
-			universeTradableCount: universe.tradable.length,
+			universeTradableCount: eligible.length,
+			hasManagedPositions,hasActiveOrders,
 			running: false,
 			globalTradingLoopsEnabled: isManualTrigger ? true : globalTradingLoopsEnabled,
 		});
@@ -322,11 +335,14 @@ export async function runTokenizedStockContractDecisionOnce(
 			return lastResult;
 		}
 
-		const cycle = await runUsEquityPortfolioCycle({ reason });
+		const cycle = await runUsEquityPortfolioCycle({ reason, supply:policy?.equityDiscoveryMode==="authorized"?{universe,scope:policy.scope,revision:policy.revision}:undefined });
+		if(!isManualTrigger && cycle.status!=="failed")
+			void import("../marketDiscovery/equityAdapter").then(m=>m.observeAfterCycle())
+				.catch(error=>logger.warn({error},"Equity observation skipped"));
 		const summaryText = cycle.proposal?.plan?.rationale || cycle.reason || "美股永续组合决策完成";
 		lastResult = makeResult(
-			cycle.status === "failed" ? "failed" : "success",
-			cycle.status === "failed" ? "llm_failed" : "ready",
+			cycle.status === "failed" || cycle.status==="partial" || cycle.status==="reconciling" ? cycle.status : "success",
+			cycle.status === "failed" ? "execution_failed" : cycle.status==="reconciling"?"receipt_pending":cycle.status==="partial"?"partial":"ready",
 			summaryText,
 			{
 				responseText: summaryText,

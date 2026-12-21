@@ -1,4 +1,5 @@
 import type { Client } from "@libsql/client";
+import { duplicateOpenOrder } from "./fillOwnership";
 import { getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
@@ -239,6 +240,8 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
   const assertAdmissionOpen = async () => {
     const mode = await getRuntimeStringUncached("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal", db);
     if (mode !== "normal") throw new OrderNotSubmittedError("当前账户模式不允许增加风险");
+    const conflict = await duplicateOpenOrder(db);
+    if (conflict) throw new OrderNotSubmittedError(`${conflict} 开仓成交重复，暂停新增风险，等待对账`);
     const halt = await getAccountHalt(db);
     if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
   };

@@ -1,3 +1,5 @@
+import {recordPendingExecution} from "../services/receiptSync";
+import { syncTightenedStopToManualProtectionNote } from "../quant/tp1Settlement";
 import { checkPartialProfit, nextSameBasisConfirmation, FIRST_PARTIAL_MIN_PROFIT_USDT } from "../quant/exitRuleMath";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
 /**
@@ -112,7 +114,8 @@ async function executePartialClose(
   alreadyClosedPercent: number,
   positionUid?: string,
   positionBasis?: PositionExitBasis,
-  riskObservation?: RiskDecisionObservation
+  riskObservation?: RiskDecisionObservation,
+  breakevenStopPrice?: number | null
 ): Promise<boolean> {
   const contract = `${symbol}_USDT`;
   let executionSucceeded = false;
@@ -144,7 +147,7 @@ async function executePartialClose(
     logger.warn(`  累计平仓目标: ${totalClosedPercent}%`);
 
     const res: any = await tradeExitContext.run({ source: "partial_profit_monitor", reason: "partial_profit", positionBasis, riskObservation,
-      metadata: { stage, totalClosedPercent, alreadyClosedPercent, percentageBasis: "remaining_position", closePercent } }, () => closePositionTool.execute!({
+      metadata: { stage, breakevenStopPrice, totalClosedPercent, alreadyClosedPercent, percentageBasis: "remaining_position", closePercent } }, () => closePositionTool.execute!({
       symbol,
       side: side === "short" ? "short" : "long",
       positionUid,
@@ -152,6 +155,10 @@ async function executePartialClose(
       force: false,
     }));
     if (!res?.success) {
+      if(res?.state==="reconciling" && res.quantOrderIntentId){
+        await recordPendingExecution(dbClient,"partial_profit",symbol,positionUid,res,stage);
+        return false;
+      }
       logger.warn(`${symbol} 分批止盈平仓未成功: ${res?.message || res?.error || "未知错误"}`);
       await recordFailure({ reasonCode: res?.reasonCode, message: res?.message, error: res?.error,
         holdingMinutes: res?.holdingMinutes, minHoldingMinutes: res?.minHoldingMinutes });
@@ -258,32 +265,7 @@ function getPartialProfitConfig() {
  * so `nativeProtection.ts` will immediately sync the tightened native stop instead of pinning
  * the stale manual stop price.
  */
-export function syncTightenedStopToManualProtectionNote(
-  rawNote: unknown,
-  side: "long" | "short",
-  nextStopPrice: number,
-): string | null {
-  if (!rawNote || !Number.isFinite(nextStopPrice) || nextStopPrice <= 0) return null;
-  try {
-    const parsed = typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const mp = (parsed as any).manualProtection;
-    if (!mp || typeof mp !== "object") return null;
-    const prevManualStop = Number(mp.stopLoss);
-    if (!Number.isFinite(prevManualStop) || prevManualStop <= 0) return null;
-    const tighter = side === "long" ? nextStopPrice > prevManualStop : nextStopPrice < prevManualStop;
-    if (!tighter) return null;
-    return JSON.stringify({
-      ...(parsed as Record<string, unknown>),
-      manualProtection: {
-        ...mp,
-        stopLoss: nextStopPrice,
-      },
-    });
-  } catch {
-    return null;
-  }
-}
+export { syncTightenedStopToManualProtectionNote };
 
 /**
  * 检查所有持仓的分批止盈条件
@@ -472,9 +454,9 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
             breakevenStopPrice: plan4h.breakevenStopPrice,
           },
         }));
-        let success4h = false;
+
         try {
-          success4h = await executePartialClose(
+          await executePartialClose(
             symbol,
             side,
             quantity,
@@ -501,44 +483,11 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
                 remainingClosePercent: plan4h.closePercent,
               },
             }),
+            plan4h.breakevenStopPrice,
           );
         } finally {
           releaseSymbolActionLock(lock4h);
           markCooldown(actionKey);
-        }
-        if (success4h && plan4h.breakevenStopPrice !== null) {
-          try {
-            const targetId = positionUid || logicalPosition.localRow?.id || null;
-            if (targetId !== null) {
-              const updatedIntentNote = syncTightenedStopToManualProtectionNote(
-                logicalPosition.localRow?.intent_note,
-                side,
-                plan4h.breakevenStopPrice,
-              );
-              await dbClient.execute({
-                sql: updatedIntentNote !== null
-                  ? (positionUid
-                      ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                      : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
-                  : (positionUid
-                      ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                      : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
-                args: updatedIntentNote !== null
-                  ? [plan4h.breakevenStopPrice, updatedIntentNote, targetId]
-                  : [plan4h.breakevenStopPrice, targetId],
-              });
-              logger.warn(
-                `【4H趋势TP1保本】${symbol} ${side} 余仓止损已单向收紧至 ${plan4h.breakevenStopPrice.toFixed(6)} (原止损=${logicalPosition.stopLoss ?? "无"})，正在同步交易所原生止损`,
-              );
-              try {
-                await ensureNativeProtection(dbClient, exchangeClient);
-              } catch (nativeErr: any) {
-                logger.warn(`${symbol} 4H 保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
-              }
-            }
-          } catch (beErr: any) {
-            logger.warn(`${symbol} 4H TP1 后保本止损写入失败（不影响已成交平半）: ${beErr?.message || beErr}`);
-          }
         }
         continue;
       }

@@ -1,3 +1,4 @@
+import {recordPendingExecution} from "../services/receiptSync";
 import { calculateSoftStopThreshold, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
 import { calculatePnlPercent } from "../utils/indicators";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
@@ -203,6 +204,10 @@ async function executeStopLossClose(
         remainingSize: res?.remainingSize, realizedPnl: res?.pnl }, "验证单净利退出执行结果");
     }
     if (!res?.success) {
+      if(res?.state==="reconciling") {
+        await recordPendingExecution(dbClient,exitReason,symbol,positionUid,res);
+        return false;
+      }
       logger.warn(`${symbol} ${exitLabel}平仓未成功: ${res?.message || res?.error || "未知错误"}`);
       return false;
     }

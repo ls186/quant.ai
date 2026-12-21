@@ -1,3 +1,4 @@
+import {markUnavailable} from "../system/instrumentAvailability";
 import { observedFundingRate } from "../services/fundingRateHistory";
 import { decisionOwnerLabel, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { configuration as portfolioConfiguration } from "../portfolio/store";
@@ -62,7 +63,7 @@ import { getChinaTimeISO, formatChinaTime } from "../utils/timeUtils";
 import { aggregateTradeHistoryByLifecycle } from "../utils/tradeLifecycle";
 import { RISK_PARAMS } from "../config/riskParams";
 import { evaluateAccountLossGuard } from "./accountLossGuard";
-import { getAllowedSymbols, getSymbolFilterMode, getWhitelist } from "../system/symbolRegistry";
+import { getAllowedSymbols } from "../system/symbolRegistry";
 import { getLatestAccountSnapshot, getLatestPositionsSnapshot, getLatestFundingRate } from "../scheduler/riskCoordinator";
 import { scannerEventBus } from "../scanner/utils/eventBus";
 import { getOperationMode } from "../system/operationMode";
@@ -77,7 +78,7 @@ import {
   setDecisionPositionCycleCandidateContext,
 } from "../tools/trading/tradeExecution";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
-import { peekCandidatePoolManager } from "../scanner/dataAcquisition/candidatePoolManager";
+import { universe } from "../marketDiscovery/universeService";
 import { captureNewsShadowEvidence, loadDecisionNewsContext, recordRuntimeNewsShadowAssessment, NEWS_SHADOW_POLICY_VERSION } from "../services/newsInsightService";
 import { NEWS_CALENDAR_DEFAULTS } from "../config/newsCalendarSettings";
 import { createSerialTaskScheduler, type SerialTaskScheduler } from "../utils/serialScheduler";
@@ -122,9 +123,6 @@ function getReusableRiskPositionSnapshot(): any[] | null {
 export {getSymbols as getPortfolioSymbols};
 async function getSymbols(): Promise<string[]> {
   const allowed = await getAllowedSymbols();
-  const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
-  if (mode !== "blacklist") return allowed;
-
   const allowedSet = new Set(allowed.map((symbol) => normalizeBaseSymbol(symbol)));
   const limit = Math.max(
     1,
@@ -149,21 +147,13 @@ async function getSymbols(): Promise<string[]> {
   }
   const protectedActiveCount = selected.length;
 
-  for (const symbol of peekCandidatePoolManager()?.getCandidateSymbols() || []) {
+  const view = await universe("ai").catch(()=>null);
+  for (const symbol of view?.symbols || []) {
     if (selected.length >= Math.max(limit, protectedActiveCount)) break;
     appendAllowedSymbol(selected, seen, allowedSet, symbol);
   }
 
-  if (selected.length < limit) {
-    const seedSymbols = await getWhitelist().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
-    for (const symbol of seedSymbols) {
-      if (selected.length >= limit) break;
-      appendAllowedSymbol(selected, seen, allowedSet, symbol);
-    }
-  }
-
-  if (selected.length > 0) return selected;
-  return allowed.slice(0, limit);
+  return selected;
 }
 
 // 交易开始时间
@@ -457,6 +447,7 @@ function ensureRange(value: number, min: number, max: number, defaultValue?: num
  * 优化：增加数据验证和错误处理，返回时序数据用于提示词
  */
 async function collectMarketData(symbols?: string[]) {
+  const marketScope=quantEnvironment().id;
   const exchangeClient = createExchangeClient();
   const marketData: Record<string, any> = {};
 
@@ -497,16 +488,7 @@ async function collectMarketData(symbols?: string[]) {
       try {
         await sharedMarketDataCache.getCandles(contract, "1m", 5);
       } catch (err: any) {
-        const msg = String(err?.message || "");
-        if (msg.includes("51001") || msg.includes("Instrument ID")) {
-          logger.warn(`交易所不存在该合约，跳过采集：${contract}`);
-          try {
-            const { getSymbolFilterMode, addToBlacklist } = await import("../system/symbolRegistry");
-            const mode = await getSymbolFilterMode();
-            if (mode === "blacklist") {
-              await addToBlacklist(symbol);
-            }
-          } catch {}
+        if (markUnavailable(marketScope,symbol,"candles",err)) {
           probeOk = false;
         } else {
           throw err;

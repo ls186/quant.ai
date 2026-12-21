@@ -9,9 +9,22 @@ import { buildExchangePositionKey, normalizeExchangeName } from "./positionProfi
 import { settleOwnedPositionChange } from "../quant/fillReconciliation";
 import { recoverQuantOrders } from "../quant/orderRecovery";
 import { pendingQuantOrders } from "../quant/orderJournal";
+import { distinctFills } from "../services/fillOwnership";
 import { recoverPositionCycleCandidateLinks } from "../scanner/utils/positionCycleRecovery";
 import { ensurePositionCycleCandidateTable } from "../scanner/utils/positionCycleCandidateSchema";
 import { buildExternalManualIntentNote, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
+
+// Read before taking a local position snapshot. A pending order may already have
+// filled on the exchange while its owner is still waiting for the status poll.
+async function restingOwners(db: Client) {
+  const present = await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'");
+  if (!present.rows.length) return new Set<string>();
+  const result = await db.execute({
+    sql: "SELECT DISTINCT symbol FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','uncertain','open')",
+    args: [quantEnvironment().id],
+  });
+  return new Set(result.rows.map(r => normalizeSymbol(String(r.symbol))));
+}
 
 export interface TradeReconciliationInput {
   dbClient: Client;
@@ -352,7 +365,7 @@ async function backfillExternalCryptoFills(params: {
     if (!matched.length) return 0;
 
     const byOrder = new Map<string, any[]>();
-    for (const f of matched) {
+    for (const f of distinctFills<any>(matched)) {
       const oid = String(f.orderId || f.id || "");
       if (!oid) continue;
       const arr = byOrder.get(oid) || [];
@@ -364,8 +377,8 @@ async function backfillExternalCryptoFills(params: {
     let inserted = 0;
     for (const [oid, orderFills] of byOrder.entries()) {
       const dup = await dbClient.execute({
-        sql: "SELECT 1 FROM trades WHERE order_id = ? AND type = ? LIMIT 1",
-        args: [oid, tradeType],
+        sql: "SELECT 1 FROM trades WHERE symbol=? AND order_id = ? AND type = ? LIMIT 1",
+        args: [symbol, oid, tradeType],
       });
       if (dup.rows.length > 0) continue;
       let qty = 0;
@@ -773,6 +786,8 @@ export async function repairTradeReconciliationMismatch(params: {
       return { reconciliationId: reconciliation.id, symbol, action: "noop", repaired: false,
         exchangePositionStatus: reconciliation.exchangePositionStatus, exchangePositionSize: reconciliation.exchangePositionSize,
         reason: "美股代币合约由独立账本对账" };
+    if ((await restingOwners(dbClient)).has(symbol)) return { reconciliationId: reconciliation.id, symbol, action: "noop", repaired: false,
+      exchangePositionStatus: reconciliation.exchangePositionStatus, exchangePositionSize: reconciliation.exchangePositionSize, reason: "限价挂单等待成交核对" };
     if ((await pendingQuantOrders(dbClient, symbol)).length) return { reconciliationId: reconciliation.id, symbol, action: "noop", repaired: false,
       exchangePositionStatus: reconciliation.exchangePositionStatus, exchangePositionSize: reconciliation.exchangePositionSize, reason: "量化订单等待专用恢复，保留原仓位凭据" };
     await ensureLogicalPositionColumns(dbClient, normalizeExchangeName(process.env.EXCHANGE));
@@ -954,10 +969,12 @@ export async function reconcileLogicalPositionsWithExchange(params: {
   const exchangePositions = params.exchangePositions ?? await exchangeClient.getPositions(2, { forceRefresh: true });
   validateExchangePositions(exchangePositions);
   const activeExchangePositions = (exchangePositions || []).filter((position: any) => Math.abs(toFiniteNumber(position?.size)) > 0);
+  const resting = await restingOwners(dbClient);
   const dbPositionsResult = await dbClient.execute("SELECT * FROM positions");
   const skipSymbols = new Set(Array.from(params.skipSymbols || [], (symbol) => normalizeSymbol(String(symbol))));
   const activeIntentSymbols = await loadActivePositionActionIntentSymbols(dbClient);
   for (const symbol of activeIntentSymbols) skipSymbols.add(symbol);
+  for (const symbol of resting) skipSymbols.add(symbol);
   for (const order of await pendingQuantOrders(dbClient)) skipSymbols.add(normalizeSymbol(order.symbol));
   const tokenized = await readTokenizedStockExecutionOwnership(dbClient, quantEnvironment().id);
   for (const owned of [...tokenized.pending, ...tokenized.positions]) skipSymbols.add(normalizeSymbol(owned.symbol));

@@ -1,3 +1,4 @@
+import {linkManualReceipt} from "../api/manualReceipts";
 import { randomBytes } from "node:crypto";
 import type { Client, Transaction } from "@libsql/client";
 import type { QuantEnvironment } from "../quant/environment";
@@ -20,6 +21,7 @@ export type TokenizedOrderRequest = {
 };
 type OrderStatus = "prepared" | "submitted" | "uncertain" | "completed" | "unfilled" | "aborted";
 export type TokenizedOrderContext = {
+  manualAddition?:boolean;
   identity: string;
   position: TokenizedStockContractPosition;
   source: string;
@@ -70,6 +72,7 @@ export async function submitTokenizedOrder(db: Client, client: ExecutionClient, 
   const request: TokenizedOrderRequest = JSON.parse(order.request_json);
   let checked = false;
   try {
+    await linkManualReceipt(order.client_order_id);
     if (!client.placeOrder) throw new OrderNotSubmittedError("交易所客户端不支持下单");
     const result = await client.placeOrder({ ...request, clientOrderId: order.client_order_id, beforeSend: async () => {
       const expected: OrderStatus = checked ? 'submitted' : 'prepared';

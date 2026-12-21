@@ -6,6 +6,8 @@ export type SerialTaskSchedulerStatus = {
 	runCount: number;
 	skippedRuns: number;
 	overrunCount: number;
+    scheduleDelayP95Ms:number|null;
+    scheduleSamples:number;
 	errorCount: number;
 	lastStartedAt: string | null;
 	lastFinishedAt: string | null;
@@ -42,6 +44,7 @@ export class SerialTaskScheduler {
 	private runCount = 0;
 	private skippedRuns = 0;
 	private overrunCount = 0;
+    private delays:number[]=[];
 	private errorCount = 0;
 	private lastStartedAt: string | null = null;
 	private lastFinishedAt: string | null = null;
@@ -103,6 +106,8 @@ export class SerialTaskScheduler {
 			runCount: this.runCount,
 			skippedRuns: this.skippedRuns,
 			overrunCount: this.overrunCount,
+            scheduleSamples:this.delays.length,
+            scheduleDelayP95Ms:[...this.delays].sort((a,b)=>a-b)[Math.ceil(.95*this.delays.length)-1]??null,
 			errorCount: this.errorCount,
 			lastStartedAt: this.lastStartedAt,
 			lastFinishedAt: this.lastFinishedAt,
@@ -122,10 +127,13 @@ export class SerialTaskScheduler {
 		if (this.stopped) return;
 		this.stopTimer();
 		const delay = Math.max(1, Math.floor(delayMs));
-		this.nextRunAt = new Date(Date.now() + delay).toISOString();
+		const due=Date.now()+delay;
+        this.nextRunAt = new Date(due).toISOString();
 		this.timer = setTimeout(() => {
 			this.timer = null;
-			void this.runOnce(false);
+			this.delays.push(Math.max(0,Date.now()-due));
+            if(this.delays.length>256)this.delays.shift();
+            void this.runOnce(false);
 		}, delay);
 	}
 

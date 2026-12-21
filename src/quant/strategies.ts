@@ -2,7 +2,7 @@ import { describeQuantEntryCost, type QuantCostDiagnostics } from "./costDiagnos
 import { quantCostConfig } from "./costModel";
 import { quantRejectionReason } from "./rejectionReason";
 import { QuantEntryBlockedError } from "./entryGuard";
-import { evaluateMinuteScalp, MINUTE_SCALP, minuteScalpSymbols, minuteScalpCostProfile } from "./minuteScalp";
+import { evaluateMinuteScalp } from "./minuteScalp";
 import { quantTimeframeMs } from "./timeframe";
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
 import { QUANT_RULE_PROFILES, validateResearchRules, type QuantEntryRules, type QuantRuleProfile } from "./rules";
@@ -51,11 +51,6 @@ export type QuantConfig = {
 	minDepthUsdt: number;
 	feeBpsPerSide: number;
 	slippageBpsPerSide: number;
-	/** Always-scanned minute-scalp symbols; dynamic picks never replace them. */
-	minuteScalpSymbols: string[];
-	minuteScalpUniverse: "fixed" | "dynamic";
-	/** Extra symbols picked from the scanner universe; anchors plus slots stay within MINUTE_SCALP.maxSymbols. */
-	minuteScalpDynamicSlots: number;
 };
 export const DEFAULT_QUANT_CONFIG: QuantConfig = {
 	mode: "legacy",
@@ -90,25 +85,23 @@ export const DEFAULT_QUANT_CONFIG: QuantConfig = {
 	minDepthUsdt: 100000,
 	feeBpsPerSide: 5,
 	slippageBpsPerSide: 2,
-	minuteScalpSymbols: ["BTC", "ETH"],
-	minuteScalpUniverse: "fixed",
-	minuteScalpDynamicSlots: 2,
 };
-/** Saved configs predating the field keep honoring QUANT_MINUTE_SCALP_SYMBOLS. */
-function legacyMinuteScalpSymbols(required: boolean) {
-	try { return minuteScalpSymbols(); }
-	catch (error) { if (required) throw error; return [...DEFAULT_QUANT_CONFIG.minuteScalpSymbols]; }
-}
+export const retiredQuantReason = "1m 和 5m 已退役，暂停新开仓。已有仓位继续管理。";
+export function retiredQuantPeriod(config: {timeframe?: string; strategies?: readonly string[]}) {
+	return (config.timeframe !== undefined && config.timeframe !== "15m") || !!config.strategies?.includes("minute_scalp");
+ }
 export function validateQuantConfig(input: unknown, options: { allowInfeasibleSaved?: boolean } = {}): QuantConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input))
 		throw new Error("配置必须为对象");
 	const { okxTestnetCadenceEnabled, ...value } = input as Record<string, unknown>;
   if (!Object.hasOwn(value, "testnetCadenceEnabled") && Object.hasOwn(input, "okxTestnetCadenceEnabled"))
     value.testnetCadenceEnabled = okxTestnetCadenceEnabled;
+	for (const key of ["minuteScalpSymbols","minuteScalpUniverse","minuteScalpDynamicSlots"]) delete value[key];
 	for (const key of Object.keys(value))
 		if (!Object.hasOwn(DEFAULT_QUANT_CONFIG, key))
 			throw new Error(`未知配置：${key}`);
 	const c = { ...DEFAULT_QUANT_CONFIG, ...value } as QuantConfig;
+	if (!options.allowInfeasibleSaved && c.timeframe !== "15m") throw new Error(retiredQuantReason);
 	if (typeof c.testnetCadenceEnabled !== "boolean") throw new Error("无效的测试网验证单开关");
 	if (typeof c.liveCadenceEnabled !== "boolean") throw new Error("无效的正式盘验证单开关");
   if (![15, 30, 60].includes(c.testnetCadenceMinutes)) throw new Error("验证单时间范围必须为 15、30 或 60 分钟");
@@ -122,7 +115,6 @@ export function validateQuantConfig(input: unknown, options: { allowInfeasibleSa
 		aiRuleSelection: ["off", "bounded"],
 		timeframe: ["1m", "5m", "15m"],
 		direction: ["both", "long", "short"],
-		minuteScalpUniverse: ["fixed", "dynamic"],
 	}))
 		if (typeof c[key as keyof QuantConfig] !== "string" || !choices.includes(String(c[key as keyof QuantConfig])))
 			throw new Error(`无效选项：${key}`);
@@ -135,7 +127,7 @@ export function validateQuantConfig(input: unknown, options: { allowInfeasibleSa
 		throw new Error("请选择不重复的有效策略");
 	c.strategies = [...c.strategies];
 	if (c.timeframe === "1m" ? c.strategies.length !== 1 || c.strategies[0] !== "minute_scalp" : c.strategies.includes("minute_scalp"))
-		throw new Error("分钟剥头皮须单独选择 1m 周期；原有策略保留 5m/15m 周期");
+		throw new Error("该策略已退役，请选择 15m 策略");
 	if (c.strategies.includes("minute_scalp") && c.selection === "ai")
 		throw new Error("分钟剥头皮首版仅支持规则或手动选择，AI 不参与实时入场");
 	for (const [key, min, max] of [
@@ -160,7 +152,6 @@ export function validateQuantConfig(input: unknown, options: { allowInfeasibleSa
 		["minDepthUsdt", 1000, 1e8],
 		["feeBpsPerSide", 5, 100],
 		["slippageBpsPerSide", 1, 100],
-		["minuteScalpDynamicSlots", 1, MINUTE_SCALP.maxSymbols - 1],
 	] as const) {
 		const n = c[key];
 		if (typeof n !== "number" || !Number.isFinite(n) || n < min || n > max)
@@ -169,23 +160,10 @@ export function validateQuantConfig(input: unknown, options: { allowInfeasibleSa
 	if (
 		!Number.isInteger(c.leverage) ||
 		!Number.isInteger(c.validationMaxLeverage) ||
-		!Number.isInteger(c.maxPositions) || !Number.isInteger(c.minuteScalpDynamicSlots) ||
+		!Number.isInteger(c.maxPositions) ||
 		c.maxTotalMarginUsdt < c.marginUsdt || c.maxTradeLossUsdt > c.maxDailyLossUsdt
 	)
 		throw new Error("仓位预算或整数参数无效");
-	c.minuteScalpSymbols = Object.hasOwn(value, "minuteScalpSymbols")
-		? minuteScalpSymbols(Array.isArray(c.minuteScalpSymbols) ? c.minuteScalpSymbols : [])
-		: legacyMinuteScalpSymbols(c.mode === "multi" && c.strategies.includes("minute_scalp"));
-	if (c.minuteScalpUniverse === "dynamic") {
-		if (c.execution === "live")
-			throw new Error("分钟剥头皮动态币种仅限影子验证或测试网；正式盘请使用固定币种");
-		if (c.minuteScalpSymbols.length + c.minuteScalpDynamicSlots > MINUTE_SCALP.maxSymbols)
-			throw new Error(`分钟剥头皮固定币种与动态名额合计不能超过 ${MINUTE_SCALP.maxSymbols} 个`);
-	}
-	if (!options.allowInfeasibleSaved && c.mode === 'multi' && c.strategies.includes('minute_scalp')) {
-    const cost = minuteScalpCostProfile(c);
-    if (!cost.feasible) throw new Error(`${cost.reason}；请降低 feeBpsPerSide（仅使用真实 maker 费率）、降低 slippageBpsPerSide，或暂停该策略（mode=legacy）；不自动降低门槛`);
-  }
 	return c;
 }
 export type QuantSignal = {
@@ -272,6 +250,7 @@ export function evaluateStrategies(
 	now: number,
 	ruleProfile: QuantRuleProfile = "standard",
 ): QuantEvaluation {
+	if (retiredQuantPeriod(config)) throw new Error(retiredQuantReason);
 	const rules = QUANT_RULE_PROFILES[ruleProfile];
 	if (!rules) throw new Error("未知量化规则档位");
 	return evaluateRulePair(symbol,raw,trendRaw,config,now,ruleProfile,rules);

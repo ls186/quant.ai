@@ -17,6 +17,7 @@ export const ruleExecutionConfigHash=(c:QuantConfig)=>ruleHash([...fields.map(k=
   ...tighteningFields.filter(([k,neutral])=>(c[k]??neutral)!==neutral).map(([k])=>[k,c[k]])]);
 export const initRuleExecution=initRuleRegistry;
 function compatible(c:QuantConfig,v:QuantRuleVersion){
+  if(c.timeframe!=="15m"||v.timeframe!=="15m")throw Error("quant_period_retired");
   assertQuantEnvironment("testnet");
   if(c.mode!=="multi"||c.execution!=="testnet"||c.selection!=="rules"||scannerUsesMainnet())
     throw new Error("版本执行验证要求多策略、测试网、规则自适应及执行交易所行情；请先保存对应配置");

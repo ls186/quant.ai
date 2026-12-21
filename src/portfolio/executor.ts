@@ -520,16 +520,19 @@ export async function executePortfolio(
 		}
 		const actionStatus = verified
 			? "settled"
-			: response.success || response.orderId || Number(response.closedSize) > 0
+			: response.success || response.orderId || response.state === "reconciling" || response.reasonCode === "receipt_pending" || Number(response.closedSize) > 0
 				? "check_required"
 				: "rejected";
 		await db.execute({
-			sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=?",
+			sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
 			args: [
 				actionStatus,
 				JSON.stringify({
 					orderId: response.orderId,
 					quantity: response.closedSize,
+					price: response.exitPrice,
+					fee: response.fee,
+					intentId: response.quantOrderIntentId,
 					pnl: response.pnl,
 					reasonCode: response.reasonCode,
 				}),

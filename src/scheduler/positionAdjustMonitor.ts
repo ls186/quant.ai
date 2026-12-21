@@ -1,3 +1,4 @@
+import {recordPendingExecution} from "../services/receiptSync";
 import { confirmDynamicLoss } from "../quant/dynamicLossConfirmation";
 import { shouldTriggerDynamicReduce, planDynamicReducePercentage, dynamicReduceProfitGate, recoveryExitEconomics } from "../quant/dynamicReduceMath";
 export { shouldTriggerDynamicReduce } from "../quant/dynamicReduceMath";
@@ -299,7 +300,7 @@ async function runRecoveryExitIfNeeded(input: {
 			percentage: closePercentage,
 			force: false,
 		}));
-		if (!res?.success) return false;
+		if (!res?.success) { if(res?.state==="reconciling") await recordPendingExecution(dbClient,"adjust_exit",position.symbol,position.positionUid,res); return false; }
 		await markPositionExitReviewExecuted(exitReview.decision.reviewId);
 
 		// Journal-owned fills settle the recovery phase atomically, including response-loss replay.
@@ -445,7 +446,7 @@ async function runLowEfficiencyExitIfNeeded(input: {
 			percentage: closePercentage,
 			force: false,
 		}));
-		if (!res?.success) return false;
+		if (!res?.success) { if(res?.state==="reconciling") await recordPendingExecution(dbClient,"adjust_exit",input.position.symbol,input.position.positionUid,res); return false; }
 		await markPositionExitReviewExecuted(exitReview.decision.reviewId);
 
 		await insertDecisionAudit({
@@ -649,7 +650,8 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 								markCooldown(actionKey);
 								actedSymbols.add(symbol);
 							} else {
-								logger.info(`${symbol} ${riskProfile} 加仓触发但未执行：${res?.message || "未知原因"}`);
+								if(res?.state==="reconciling") await recordPendingExecution(dbClient,"add",symbol,position.positionUid,res);
+ else logger.info(`${symbol} ${riskProfile} 加仓触发但未执行：${res?.message || "未知原因"}`);
 							}
 						} finally {
 							releaseSymbolActionLock(lock);
@@ -888,7 +890,8 @@ export async function runPositionAdjustCheck(positionsSnapshot?: any[], options:
 					markCooldown(actionKey);
 					actedSymbols.add(symbol);
 				} else {
-					logger.info(`${symbol} ${riskProfile} 主动减仓触发但未执行：${res?.message || "未知原因"}`);
+					if(res?.state==="reconciling") await recordPendingExecution(dbClient,"reduce",symbol,position.positionUid,res);
+ else logger.info(`${symbol} ${riskProfile} 主动减仓触发但未执行：${res?.message || "未知原因"}`);
 				}
 			} finally {
 				releaseSymbolActionLock(lock);

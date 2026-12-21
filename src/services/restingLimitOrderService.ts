@@ -1,3 +1,5 @@
+import {linkManualReceipt} from "../api/manualReceipts";
+import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
 import { randomBytes } from "node:crypto";
 import {installRestingProjection,restingStillEnabled} from "../portfolio/resting";
 import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
@@ -20,6 +22,7 @@ import { ensureNativeProtection } from "./nativeProtection";
 import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { claimRestingFill, distinctFills } from "./fillOwnership";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import { buildExchangePositionKey } from "../utils/positionProfiles";
@@ -145,6 +148,7 @@ export interface PlaceLlmRestingLimitOrderInput {
 export interface PlaceLlmRestingLimitOrderResult {
   success: boolean;
   status?: "resting";
+  state?: "open" | "reconciling" | "unfilled";
   reasonCode?: string;
   message: string;
   orderId?: string;
@@ -569,12 +573,14 @@ export async function placeLlmRestingLimitOrder(
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
       await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+      await assertEntryAuthorized(symbol);
     };
     try {
       await beforeSend();
       await client.setLeverage(contract, leverage);
       await beforeSend();
       const signedSize = input.side === "long" ? qty : -qty;
+      await linkManualReceipt(clientOrderId);
       attempted = true;
       const placed = await client.placeOrder({
         beforeSend: async () => {
@@ -606,16 +612,18 @@ export async function placeLlmRestingLimitOrder(
           message: `被动挂单 ${symbol} @ ${alignedLimit} 未能挂上盘口（状态: ${placedStatus || "rejected"}），未成交。`,
         };
       }
+      const needsCheck = !["new","open","live"].includes(placedStatus) || Number(placed.submissionReceipt?.filled)>0;
       await db.execute({
-        sql: "UPDATE llm_resting_orders SET order_id=?, status='open', updated_at=? WHERE id=?",
-        args: [orderId, new Date().toISOString(), clientOrderId],
+        sql: "UPDATE llm_resting_orders SET order_id=?, status=?, updated_at=? WHERE id=?",
+        args: [orderId,needsCheck?'uncertain':'open', new Date().toISOString(), clientOrderId],
       });
+      if(needsCheck) return {success:false,state:"reconciling",reasonCode:"receipt_pending",clientOrderId,orderId,message:"挂单状态待核验，请勿重复提交"};
       logger.info(
         `中长线被动挂单(GTX)已挂出: ${symbol} ${input.side.toUpperCase()} ${qty} @ ${alignedLimit} (${leverage}x, SL=${alignedStop}, TTL=${ttlMinutes}m, orderId=${orderId})`,
       );
       return {
         success: true,
-        status: "resting",
+        state: "open", status: "resting",
         orderId,
         clientOrderId,
         symbol,
@@ -640,11 +648,14 @@ export async function placeLlmRestingLimitOrder(
       });
       if (isPostOnlyCross) {
         return {
+          state:"unfilled",
           success: false,
           reasonCode: "post_only_would_cross",
           message: `挂单价 ${alignedLimit} 将立即吃单被交易所 Post-Only(-5022) 拒单，未成交；本轮保持观望不追单。`,
         };
       }
+      if(attempted && !(error instanceof OrderNotSubmittedError))
+        return {success:false,state:"reconciling",reasonCode:"receipt_pending",clientOrderId,message:"挂单状态待核验，请勿重复提交"};
       throw error;
     }
   } finally {
@@ -718,7 +729,7 @@ export async function cancelLlmRestingLimitOrder(
 export async function cancelRestingOrderByAdmin(
   params: { orderId: string; reason?: string },
   deps: { db?: Client; client?: IExchangeClient } = {},
-): Promise<{ success: boolean; found: boolean; status?: string; symbol?: string; message: string }> {
+): Promise<{ success: boolean; found: boolean; state?: string; status?: string; symbol?: string; message: string }> {
   const db = deps.db ?? defaultDb;
   await initRestingLimitOrdersStorage(db);
   const envId = quantEnvironment().id;
@@ -726,7 +737,7 @@ export async function cancelRestingOrderByAdmin(
   if (!targetKey) return { success: false, found: false, message: "缺少挂单 ID" };
 
   const res = await db.execute({
-    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing') AND (id=? OR order_id=?)",
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing','uncertain') AND (id=? OR order_id=?)",
     args: [envId, targetKey, targetKey],
   });
   const order = res.rows[0] as unknown as RestingLimitOrderRecord | undefined;
@@ -736,13 +747,20 @@ export async function cancelRestingOrderByAdmin(
   if (!release) return { success: false, found: true, symbol: order.symbol, message: `${order.symbol} 当前有并发交易操作执行中，请稍后重试` };
   try {
     const client = deps.client ?? createExchangeClient();
-    await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "dashboard_manual_cancel");
+    try {
+      if(!order.order_id || order.status!=="open") throw Error("missing_receipt");
+      await cancelAndFinalizeRestingOrder(db, client, order, params.reason || "dashboard_manual_cancel");
+    } catch {
+      return {success:false,found:true,state:"reconciling",message:"撤单结果待核验，请勿重复提交"};
+    }
     const after = await db.execute({ sql: "SELECT status FROM llm_resting_orders WHERE id=?", args: [order.id] });
-    const finalStatus = String(after.rows[0]?.status || "cancelled");
+    const finalStatus = String(after.rows[0]?.status || "");
+    if(!["cancelled","expired","filled","partially_filled"].includes(finalStatus))
+      return {success:false,found:true,state:"reconciling",message:"撤单结果待核验"};
     return {
       success: true,
       found: true,
-      status: finalStatus,
+      state:finalStatus, status: finalStatus,
       symbol: order.symbol,
       message: finalStatus === "filled" || finalStatus === "partially_filled"
         ? `挂单 ${order.symbol} 撤单前已成交，已自动记账并安装原生止损`
@@ -766,7 +784,7 @@ export async function modifyRestingOrderByAdmin(
     ttlMinutes?: number;
   },
   deps: { db?: Client; client?: IExchangeClient } = {},
-): Promise<{ success: boolean; found: boolean; orderId?: string; expiresAt?: string; limitPrice?: number; stopLoss?: number; message: string }> {
+): Promise<{ success: boolean; found: boolean; state?:string;orderId?: string; expiresAt?: string; limitPrice?: number; stopLoss?: number; message: string }> {
   const db = deps.db ?? defaultDb;
   await initRestingLimitOrdersStorage(db);
   const envId = quantEnvironment().id;
@@ -781,6 +799,8 @@ export async function modifyRestingOrderByAdmin(
   if (!order) return { success: false, found: false, message: "未找到可修改的活动挂单" };
 
   const nowMs = Date.now();
+  const blocked = await entryRestriction(order.symbol);
+  if (blocked) return { success: false, found: true, message: blocked };
   const curExpiresMs = Date.parse(order.expires_at) || nowMs;
   const nextExpiresMs =
     Number.isFinite(Number(params.ttlMinutes)) && Number(params.ttlMinutes) > 0
@@ -831,10 +851,10 @@ export async function modifyRestingOrderByAdmin(
   const client = deps.client ?? createExchangeClient();
   const cancelRes = await cancelRestingOrderByAdmin({ orderId: order.id, reason: "dashboard_manual_reprice" }, { db, client });
   if (!cancelRes.success) {
-    return { success: false, found: true, message: `改价前撤单失败：${cancelRes.message}` };
+    return { success: false, found: true, state:cancelRes.state,message:cancelRes.state==="reconciling"?"撤单结果待核验":`改价前撤单失败：${cancelRes.message}` };
   }
   if (cancelRes.status === "filled" || cancelRes.status === "partially_filled") {
-    return { success: false, found: true, message: `原挂单已成交入账，未重复挂新单` };
+    return { success: false, found: true, state:cancelRes.status,message: `原挂单已成交入账，未重复挂新单` };
   }
 
   const nextLimit = Number(params.limitPrice);
@@ -865,6 +885,7 @@ export async function modifyRestingOrderByAdmin(
     { db, client },
   );
   if (!placed.success) {
+    if(placed.state==="reconciling")return {success:false,found:true,state:placed.state,message:placed.message};
     return { success: false, found: true, message: `旧挂单已撤销，但新价位挂单失败：${placed.message}` };
   }
   return {
@@ -898,7 +919,7 @@ async function settleRestingOrderFill(
         endTime: Date.now() + 5_000,
         expectedOrder: { id: orderId, quantity: filledSize },
       });
-      const matched = (fills || []).filter((f: any) => String(f.orderId) === orderId);
+      const matched = distinctFills((fills || []).filter(f => String(f.orderId) === orderId));
       if (matched.length) {
         const qtySum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)), 0);
         const notionalSum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)) * Number(f.price || 0), 0);
@@ -924,12 +945,25 @@ async function settleRestingOrderFill(
   let isMergeAddToExisting = false;
   if (addTargetUid) {
     const targetOpen = await db.execute({
-      sql: "SELECT position_uid FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL)) > 0 LIMIT 1",
+      sql: "SELECT position_uid, intent_note, opened_strategy FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL)) > 0 LIMIT 1",
       args: [addTargetUid],
     });
-    if (targetOpen.rows.length > 0) {
-      positionUid = addTargetUid;
-      isMergeAddToExisting = true;
+    const row = targetOpen.rows[0];
+    if (row) {
+      const targetStrategy = String(row.opened_strategy || "");
+      let isMultiQuantTarget = targetStrategy.startsWith("multi_quant:");
+      if (!isMultiQuantTarget && row.intent_note) {
+        try {
+          const parsedNote = JSON.parse(String(row.intent_note));
+          if (parsedNote && typeof parsedNote === "object" && (parsedNote.kind === "multi_quant" || String(parsedNote.source || "").startsWith("multi_quant"))) {
+            isMultiQuantTarget = true;
+          }
+        } catch {}
+      }
+      if (!isMultiQuantTarget) {
+        positionUid = addTargetUid;
+        isMergeAddToExisting = true;
+      }
     }
   }
   const exchangePosKey = buildExchangePositionKey({
@@ -946,6 +980,7 @@ async function settleRestingOrderFill(
   try {
     const current = (await tx.execute({sql:"SELECT status FROM llm_resting_orders WHERE id=?", args:[order.id]})).rows[0];
     if (current?.status !== "open") { await tx.commit(); return; }
+    await claimRestingFill(tx,exchangePosKey,order.symbol,order.side,orderId,positionUid,filledSize,fillPrice);
     const previous = (await tx.execute({
       sql:"SELECT quantity,price FROM trades WHERE position_uid=? AND order_id=? AND type='open'",
       args:[positionUid, orderId],
@@ -1060,6 +1095,7 @@ async function cancelAndFinalizeRestingOrder(
   reason: string,
 ): Promise<void> {
   const orderId = String(order.order_id || "");
+  if (!orderId) throw Error("resting_cancel_missing_receipt");
   if (orderId) {
     try {
       await client.cancelOrder(orderId, order.contract);
@@ -1067,6 +1103,8 @@ async function cancelAndFinalizeRestingOrder(
       if (!isBenignCancelError(err)) throw err;
     }
     const latest = await client.getOrder(orderId, order.contract);
+    if(String(latest?.id)!==orderId || (latest.contract && latest.contract!==order.contract)) throw Error("resting_cancel_mismatch");
+    if (revocationReason(reason)) verifyEntryReceipt(latest, orderId, order.id, order.contract);
     if (order.owner === "portfolio" && (String(latest.id) !== orderId ||
         latest.contract !== order.contract || latest.clientOrderId !== order.id))
       throw new Error("resting_cancel_receipt_mismatch");
@@ -1143,8 +1181,8 @@ export async function syncLlmRestingOrders(
     try {
       const raw = order.order_id ? await client.getOrder(order.order_id, order.contract)
         : await client.getOrderByClientId(order.id, order.contract);
-      if (!order.order_id) {
-        if (!raw?.id || raw.clientOrderId !== order.id || raw.contract !== order.contract)
+      if (!order.order_id || order.status==="uncertain" || order.status==="preparing") {
+        if ((order.order_id && String(raw?.id)!==order.order_id) || !raw?.id || raw.clientOrderId !== order.id || raw.contract !== order.contract)
           throw new Error("resting_receipt_mismatch");
         order.order_id = String(raw.id);
         await db.execute({sql:"UPDATE llm_resting_orders SET order_id=?,status='open',updated_at=? WHERE id=? AND status IN ('preparing','uncertain','open')",
@@ -1181,8 +1219,10 @@ export async function syncLlmRestingOrders(
         continue;
       }
 
-      let cancelReason: string | null = null;
-      if (safetyBlocked) {
+      let cancelReason: string | null = revocationReason(await entryRestriction(order.symbol));
+      if (cancelReason) {
+        verifyEntryReceipt(raw, order.order_id, order.id, order.contract);
+      } else if (safetyBlocked) {
         cancelReason = `account_safety:${halt?.reason || safety}`;
       } else if (drawdownBlocked) {
         cancelReason = "account_drawdown_block_new";

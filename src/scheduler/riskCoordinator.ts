@@ -1,3 +1,6 @@
+import { quantScans } from "./quantScanCoordinator";
+import { sharedDiscovery } from "../marketDiscovery/compatibility";
+import { beginDiscovery } from "../marketDiscovery/metrics";
 import { observedFundingRate } from "../services/fundingRateHistory";
 import { registerAdvancedReload } from "../utils/advancedSettingsRuntime";
 import { PROTECTION_CHECK_INTERVAL_MS } from "../quant/protectionEvidence";
@@ -10,11 +13,11 @@ import { quantDb } from "../quant/storage";
 import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fundingMonitor";
 import { runNativeProtectionCheck } from "../services/nativeProtection";
 import { startExchangeUserDataStream, stopExchangeUserDataStream, getExchangeUserDataStreamStatus as getUnifiedExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
-import { TradingInstrumentUnavailableError } from "../services/orderSubmissionError";
+import {quantEnvironment} from "../quant/environment";
+import {markUnavailable,temporaryRestrictions} from "../system/instrumentAvailability";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
-import { getAllowedSymbols } from "../system/symbolRegistry";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
 import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
@@ -32,7 +35,7 @@ import { RISK_PARAMS } from "../config/riskParams";
 import { getFundingRateFromCache, setFundingRateCache, CACHE_TTLS } from "../services/cacheTools";
 import { createClient } from "../database/runtimeClient";
 import { deferTradeReconciliationRepair, getInconsistentTradeReconciliations, reconcileLocalPositionsWithExchange, repairTradeReconciliationMismatch } from "../utils/tradeReconciliation";
-import { peekCandidatePoolManager } from "../scanner/dataAcquisition/candidatePoolManager";
+import { discoveryReader } from "../marketDiscovery/compatibility";
 import { createSerialTaskScheduler, type SerialTaskScheduler } from "../utils/serialScheduler";
 import { recordTradeActionArbitrationCycle, type TradeActionIntent } from "../utils/tradeActionArbiter";
 import { evaluateAccountLossGuard, type AccountLossGuardResult } from "./accountLossGuard";
@@ -84,15 +87,18 @@ async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (i
   await Promise.all(runners);
 }
 
-async function buildFundingPrefetchSymbols(positions: unknown[]): Promise<string[]> {
-  const { getWhitelist } = await import("../system/symbolRegistry");
+export async function buildFundingPrefetchSymbols(positions: unknown[]): Promise<string[]> {
+  const { getCoreSymbols } = await import("../system/symbolRegistry");
   const active = positions.map(extractPositionSymbol).filter(Boolean);
-  const whitelist = await getWhitelist().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
-  const candidateSymbols = (peekCandidatePoolManager()?.getCandidateSymbols() || [])
+  const whitelist = await getCoreSymbols().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
+  const candidateSymbols = (discoveryReader.read("funding")?.symbols || [])
     .map((symbol) => normalizeBaseSymbol(symbol))
     .filter(Boolean);
   const limit = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_SYMBOL_LIMIT || "40") || 40);
-  return Array.from(new Set([...active, ...candidateSymbols, ...whitelist])).slice(0, limit);
+  // Always retain the funding check for positions already held.
+  const unavailable = new Set(temporaryRestrictions().map(row => row.symbol));
+  const additional = [...candidateSymbols, ...whitelist].filter(s => !unavailable.has(s));
+  return Array.from(new Set([...active, ...additional])).slice(0, limit);
 }
 
 const POSITION_MUTATING_ACTION_KINDS = new Set<TradeActionIntent["actionKind"]>([
@@ -230,6 +236,7 @@ function initializeRiskCoordinator(manual = false) {
           if (!isTokenizedStockModuleEnabled()) return;
           await recoverTokenizedStockContractOrders({ client });
         }],
+        ["business_receipts",async()=>{const {syncBusinessReceipts}=await import("../services/receiptSync");await syncBusinessReceipts(quantDb,client);}],
         ["tokenized_stock_protection", async () => {
           if (!isTokenizedStockModuleEnabled()) return;
           const now = Date.now();
@@ -350,37 +357,23 @@ function initializeRiskCoordinator(manual = false) {
   // 中文注释：独立 15m/多策略量化兜底调度器。
   // 当运行模式切换为 AI 交易循环（marketScanner 停机）时，仍保持多策略量化与 4H 中长线引擎 24x7 并行运行；
   // 若 marketScanner 处于运行态，则交由其现有主循环驱动，不重复执行。
-  // 安全护栏：若全局处于黑名单模式且扫描器停机，绝不直接扫描全交易所 500+ 合约，仅扫描「核心白名单 - 黑名单」（上限 30）。
+  // 扫描器和独立调度均在获得执行权后读取相同的策略候选池。
   multiQuantStandaloneScheduler = coordinatorScheduler({
     name: "multi-quant-standalone",
     intervalMs: 15 * 1000,
     task: async () => {
+      const ticket=sharedDiscovery()?quantScans.capture("standalone"):undefined;
       if (!(await isTradingLoopsEnabled().catch(() => false))) return;
       const { getMarketScanner } = await import("../scanner/marketScanner");
-      if (getMarketScanner().ownsQuantScan()) return;
-      const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
-      const mode = await getSymbolFilterMode().catch(() => "whitelist" as const);
-      let symbols: string[];
-      if (mode === "blacklist") {
-        const [wl, bl, allowed] = await Promise.all([
-          getWhitelist().catch(() => RISK_PARAMS.TRADING_SYMBOLS),
-          getBlacklist().catch(() => [] as string[]),
-          getAllowedSymbols().catch(() => [] as string[]),
-        ]);
-        const blSet = new Set(bl.map((s) => s.toUpperCase()));
-        const allowedSet = new Set(allowed.map((s) => s.toUpperCase()));
-        const core = (wl.length ? wl : RISK_PARAMS.TRADING_SYMBOLS)
-          .map((s) => s.toUpperCase())
-          .filter((s) => !blSet.has(s) && (allowedSet.size === 0 || allowedSet.has(s)));
-        symbols = core.slice(0, 30);
-      } else {
-        symbols = await getAllowedSymbols().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
+      if(sharedDiscovery()){
+        if(!ticket || getMarketScanner().isPrimaryScanner()) return;
+        const batchId=quantScans.nextBatch();
+        await runStandaloneBatch((markets,options)=>quantScans.trigger("standalone",batchId,ticket,
+          markets,options?.marketReadBudgetMs??25000,options),()=>running && !getMarketScanner().isPrimaryScanner());
+        return;
       }
-      const markets = (symbols.length ? symbols : RISK_PARAMS.TRADING_SYMBOLS).map((symbol) => ({ symbol }));
-      await runMultiQuant(markets, {
-        isCurrent: () => running && !getMarketScanner().ownsQuantScan(),
-        marketReadBudgetMs: 25_000,
-      });
+      if (getMarketScanner().ownsQuantScan()) return;
+      await runStandaloneBatch(runMultiQuant, () => running && !getMarketScanner().ownsQuantScan());
     },
     onError: (error) => logger.warn(`独立多策略量化扫描失败: ${String(error)}`),
   });
@@ -390,6 +383,7 @@ function initializeRiskCoordinator(manual = false) {
   // 统一调度：每10秒采集一次持仓快照并分发
   const exec = async () => {
     try {
+      const fundingScope=quantEnvironment().id;
       const exchangeClient = createExchangeClient();
       let cyclePositions: any[] | null = null;
       // 账户净值峰值监控（统一）
@@ -561,9 +555,7 @@ function initializeRiskCoordinator(manual = false) {
       }
       try {
         // 中文注释：运行时动态获取允许的符号列表（支持黑白名单模式）
-        const { getSymbolFilterMode, addToBlacklist } = await import("../system/symbolRegistry");
         const symbols: string[] = await buildFundingPrefetchSymbols(positions);
-        const filterMode = await getSymbolFilterMode().catch(() => "whitelist" as const);
         const concurrency = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_FETCH_CONCURRENCY || "3") || 3);
         await runWithConcurrency(symbols, concurrency, async (sym) => {
           const cached = getFundingRateFromCache(sym);
@@ -574,19 +566,7 @@ function initializeRiskCoordinator(manual = false) {
               const r = observedFundingRate(fundingRate?.r ?? fundingRate?.funding_rate ?? fundingRate?.rate);
               if (Number.isFinite(r)) setFundingRateCache(sym, r);
             } catch (e: any) {
-              // OKX 51001 / Gate CONTRACT_NOT_FOUND 表示合约不存在；黑名单模式下自动排除，避免下一轮继续请求。
-              const msg = String(e?.message || "");
-              if (filterMode === "blacklist" && (
-                e instanceof TradingInstrumentUnavailableError ||
-                msg.includes("51001") ||
-                msg.includes("CONTRACT_NOT_FOUND") ||
-                msg.includes("CONTRACT_NO_COUNTER")
-              )) {
-                try {
-                  await addToBlacklist(sym);
-                  logger.info(`交易所不支持 ${sym}_USDT，已自动加入黑名单`);
-                } catch {}
-              }
+              markUnavailable(fundingScope,sym,"funding",e);
               // 其他资金费率错误静默处理，避免风控循环日志过载。
             }
           }
@@ -620,6 +600,7 @@ function initializeRiskCoordinator(manual = false) {
 export function stopRiskCoordinator() {
   if (!running) return;
   running = false;
+  if(sharedDiscovery() && quantScans.status().owner==="standalone") quantScans.invalidate();
   manualTasks.clear();
   manualScheduling = false;
   stopExchangeUserDataStream();
@@ -687,3 +668,20 @@ registerAdvancedReload("risk-observation-interval", updates => () => {
     structureObservationScheduler?.updateInterval(Math.max(10, Number(updates.STRUCTURE_EXIT_OBSERVATION_INTERVAL_SECONDS)) * 1000);
   }
 });
+
+
+/** The scheduler retains the loop and ownership checks. No default execution callback. */
+export async function runStandaloneBatch(invoke: typeof runMultiQuant, isCurrent:()=>boolean) {
+  const trace = await beginDiscovery("standalone", 25_000);
+  const dispatch=()=>invoke([], {
+    selectUniverse:true,
+    onSelected:(markets,pool)=>{
+      trace?.compare(markets,()=>pool?.members.map(({symbol})=>({symbol})) ?? [], {}, markets, pool?.snapshotId);
+      trace?.dispatch("standalone",25_000,markets);
+    },
+    onDiscovery:trace?.evaluation,
+    isCurrent,
+    marketReadBudgetMs:25_000,
+  });
+  await (trace?trace.run(dispatch):dispatch()).catch(error=>{ trace?.failed(); throw error; });
+}

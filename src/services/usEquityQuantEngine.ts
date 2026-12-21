@@ -136,9 +136,9 @@ export function dropUnclosedEquityCandles(
 	barDurationMs: number,
 	nowMs: number,
 ): NormalizedEquityCandle[] {
-	if (!candles.length || !(barDurationMs > 0) || !(nowMs > 0)) return candles;
+	if (!candles.length || !(barDurationMs > 0) || !(nowMs > 0)) return [];
 	const closed = candles.filter((b) => b.t + barDurationMs <= nowMs);
-	return closed.length >= 20 ? closed : candles;
+	return closed;
 }
 
 /**

@@ -1,3 +1,9 @@
+import {verifiedEquity} from "./tokenizedStockContractUniverse";
+import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
+import {withConsumer} from "../marketDiscovery/cost";
+import {MAX_EXCHANGE_CLOCK_SKEW_MS} from "../marketDiscovery/quality";
+import { equityUniverse } from "../marketDiscovery/universeService";
+import { readPolicy } from "../system/instrumentPolicy";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createClient } from "../database/runtimeClient";
@@ -216,6 +222,7 @@ export interface UsEquityRestingOrderReview {
 }
 
 export interface UsEquityPortfolioSnapshot {
+	discovery?:SupplyReport;
 	cycleId: string;
 	asOf: number;
 	asOfIso: string;
@@ -296,7 +303,9 @@ export interface UsEquityAdjudicatedPlan {
 	rejectedReasons: string[];
 }
 
+import { equityStatus } from "./receiptSync";
 export interface UsEquityCycleActionReceipt {
+ state?:string; intentId?:string;
 	type: "open" | "close" | "place_limit" | "cancel_limit" | "protection";
 	symbol: string;
 	positionId?: string;
@@ -312,7 +321,7 @@ export interface UsEquityPortfolioCycleRecord {
 	environment: string;
 	executionMode: string;
 	session: string;
-	status: "executed" | "wait" | "hold" | "blocked" | "failed";
+	status: "executed" | "partial" | "reconciling" | "resting" | "wait" | "hold" | "blocked" | "failed";
 	model: string;
 	usage: Record<string, unknown> | null;
 	snapshot: UsEquityPortfolioSnapshot | null;
@@ -462,7 +471,7 @@ function parseBookLevels(raw: unknown): Array<{ price: number; size: number }> {
 }
 
 async function loadBenchmarkWithBars(
-	client: IExchangeClient,
+	client: Pick<IExchangeClient,"getFuturesCandles">,
 	symbol: string,
 	contract: string,
 	nowMs: number = Date.now(),
@@ -765,6 +774,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	nowMs?: number;
 } = {}): Promise<UsEquityPortfolioSnapshot> {
 	const nowMs = options.nowMs ?? Date.now();
+	const startedAt=Date.now();
 	const asOfIso = new Date(nowMs).toISOString();
 	const cycleId = `eqc_${nowMs.toString(36)}_${randomUUID().slice(0, 8)}`;
 	const settings = options.settings || (await getTokenizedStockContractSettings());
@@ -779,30 +789,58 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		options.universe || (await getTokenizedStockContractUniverse({ client }));
 	const state = await getTokenizedStockContractState({ tradesLimit: 20, refreshMarket: false });
 	const activeRestingRaw = await listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []);
+	const excluded: Array<{ symbol: string; reason: string }> = universe.blocked.map((b) => ({
+		symbol: b.symbol,
+		reason: b.reasonCode,
+	}));
+	// Entry scope is independent of the positions and orders we must still review.
+	const policy = await readPolicy("tokenized_equity_derivative", settings.executionMode).catch(() => null);
+	const authorized=policy?.equityDiscoveryMode==="authorized";
+	const env=quantEnvironment();
+	const window=tradingWindow(nowMs);
+	const closing=authorized?window.closing:isUsEquityClosingWindow(session);
+	const network=settings.executionMode==="dry_run"?env.network:settings.executionMode;
+	const directoryOk=universe.exchange==="binance"&&env.exchange==="binance"&&network===env.network&&universe.directoryStatus==="available";
+	const selection=equityUniverse(policy,universe.tradable,item=>!authorized||(
+		directoryOk&&settings.enabled&&verifiedEquity(item.raw)&&item.raw.network===network&&
+		item.symbol===item.raw.symbol&&item.contract===item.baseSymbol+"_USDT"&&item.symbol===item.baseSymbol+"USDT"&&
+		settings.watchlist.some(w=>w.contract===item.contract)));
+	const {entries:entryContracts,expected}=selection;
+	excluded.push(...selection.excluded);
+	const entrySymbols = entryContracts.map(item => item.symbol);
 	const contexts = await getLatestTokenizedStockContextBySymbols(
-		settings.watchlist.map((w) => w.symbol),
+		entrySymbols,
 	).catch(() => ({} as Record<string, TokenizedStockContextSnapshot>));
 
 	const hasIbsStrategy = settings.enabledStrategies.includes("ibs_rsi2_daily");
 	const hasXSecStrategy = settings.enabledStrategies.includes("xsec_momentum");
 	const hasCrossProxyStrategy = settings.enabledStrategies.includes("crypto_proxy_zscore");
+	const manageProxy = state.positions.some(pos => inferHoldingStrategy(pos) === "crypto_proxy_zscore");
 	const needLong1hHistory = hasIbsStrategy || hasXSecStrategy || hasCrossProxyStrategy;
 
+	const supply=authorized?createEquitySupply(client,nowMs,entryContracts.map(i=>i.contract),needLong1hHistory,closing&&hasXSecStrategy):undefined;
+	const historyClient:Pick<IExchangeClient,"getFuturesCandles">=supply?{
+		getFuturesCandles:(contract,tf="1h",limit=180)=>supply.bars(contract,tf,limit,"equityContext")
+	}:client;
+	const tickerFor=(contract:string)=>supply?supply.ticker(contract):client.getFuturesTicker(contract);
+	const needIntraday=settings.enabledStrategies.some(s=>!["ibs_rsi2_daily","crypto_proxy_zscore","xsec_momentum"].includes(s));
+	const needProxy=manageProxy||(hasCrossProxyStrategy&&(!authorized||entryContracts.some(r=>US_EQUITY_CRYPTO_PROXY_BASES.has(r.baseSymbol))));
+	let proxyState=needProxy?"pending":"unused";
 	const [spyLoaded, qqqLoaded, accountInfo, externalSma200Map, btcCandlesRaw, xsecLastRebalanceDay] = await Promise.all([
-		loadBenchmarkWithBars(client, "SPYUSDT", "SPY_USDT", nowMs),
-		loadBenchmarkWithBars(client, "QQQUSDT", "QQQ_USDT", nowMs),
+		loadBenchmarkWithBars(historyClient, "SPYUSDT", "SPY_USDT", nowMs),
+		loadBenchmarkWithBars(historyClient, "QQQUSDT", "QQQ_USDT", nowMs),
 		client.getFuturesAccount().catch(() => null),
-		hasIbsStrategy
-			? loadExternalUsEquitySma200Map(settings.watchlist.map((w) => w.symbol), { nowMs })
+		hasIbsStrategy&&(!authorized||closing)&&entrySymbols.length>0
+			? loadExternalUsEquitySma200Map(entrySymbols, { nowMs })
 			: Promise.resolve({} as ExternalUsEquitySma200Map),
-		hasCrossProxyStrategy
-			? client.getFuturesCandles("BTC_USDT", "1h", 240).catch(() => [])
+		needProxy
+			? historyClient.getFuturesCandles("BTC_USDT", "1h", 240).catch(() => [])
 			: Promise.resolve([]),
 		hasXSecStrategy ? readXSecLastRebalanceDay() : Promise.resolve(""),
 	]);
 	const spy = spyLoaded.metric;
 	const qqq = qqqLoaded.metric;
-	const btcClosed1h = hasCrossProxyStrategy
+	const btcClosed1h = hasCrossProxyStrategy || manageProxy
 		? dropUnclosedEquityCandles(normalizeEquityCandles(btcCandlesRaw), 3_600_000, nowMs)
 		: [];
 
@@ -814,15 +852,16 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const preMarketGate = await resolveUsEquityPreMarketGate({
 		dayKey: etDayKey,
 		mode: settings.preMarketGateMode,
-		aiEnabled: settings.preMarketAiAdvisorEnabled,
+		aiEnabled: settings.preMarketAiAdvisorEnabled && entryContracts.length>0,
 		spyBars1h: spyLoaded.bars1h,
 		qqqBars1h: qqqLoaded.bars1h,
-		watchlistSymbols: settings.watchlist.map((w) => w.symbol),
+		watchlistSymbols: entrySymbols,
 		contexts,
 	});
 
 	const availableCashUsdt = optNum(accountInfo?.available);
 	const blocks: string[] = [];
+	if(!entryContracts.length)blocks.push("no_eligible_contracts");
 	if (!settings.enabled) blocks.push("module_disabled");
 	if (!sessionRisk.allowNewEntries && !hasCrossProxyStrategy) blocks.push(`session_${session.session}`);
 	if (session.session === "overnight" && !settings.allowOvernightEntries && !hasCrossProxyStrategy) {
@@ -840,7 +879,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const recentCycles = await listTokenizedStockCycles(5).catch(() => []);
 	let activeWaitTarget: UsEquityWaitTarget | null = null;
 	const latestWait = recentCycles[0]?.proposal?.plan?.waitTarget;
-	if (latestWait) {
+	if (latestWait && entrySymbols.includes(latestWait.symbol)) {
 		const expMs = latestWait.expiresAt ? Date.parse(latestWait.expiresAt) : Date.parse(recentCycles[0].asOf) + 4 * 3_600_000;
 		if (Number.isFinite(expMs) && expMs > nowMs) {
 			activeWaitTarget = latestWait;
@@ -851,7 +890,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	let usedMarginUsdt = 0;
 	for (const pos of state.positions) {
 		usedMarginUsdt += pos.marginUsdt;
-		const ticker = await client.getFuturesTicker(pos.contract).catch(() => null);
+		const ticker = await tickerFor(pos.contract).catch(() => null);
 		const liveMark = num(ticker?.markPrice ?? ticker?.last ?? ticker?.price, pos.markPrice || pos.entryPrice);
 		const indexPrice = optNum(ticker?.indexPrice ?? ticker?.index_price);
 		const mult = Math.max(0, num(pos.metadata?.quantoMultiplier, 1)) || 1;
@@ -891,7 +930,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const restingOrders: UsEquityRestingOrderReview[] = [];
 	for (const ro of activeRestingRaw) {
 		usedMarginUsdt += ro.marginUsdt;
-		const ticker = await client.getFuturesTicker(ro.contract).catch(() => null);
+		const ticker = await tickerFor(ro.contract).catch(() => null);
 		const currentPrice = optNum(ticker?.last ?? ticker?.markPrice ?? ticker?.price);
 		const distancePct =
 			currentPrice && currentPrice > 0
@@ -940,34 +979,45 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		0.005,
 		Number.parseFloat(process.env.TOKENIZED_STOCK_CONTRACT_MAX_PRICE_DEVIATION_PCT || "0.05") || 0.05,
 	);
+	const managementHistory = new Set(state.positions.filter(pos =>
+		["ibs_rsi2_daily", "crypto_proxy_zscore"].includes(inferHoldingStrategy(pos)),
+	).map(pos => pos.contract));
 	const hourlySeriesByBase = new Map<string, unknown[]>();
 	for (const h of holdings) {
-		const hCandles = await client.getFuturesCandles(h.contract, "1h", 80).catch(() => []);
+		const hCandles = await historyClient.getFuturesCandles(h.contract, "1h", managementHistory.has(h.contract) ? 650 : 80).catch(() => []);
 		hourlySeriesByBase.set(h.contract.replace(/_USDT$/, ""), hCandles);
 	}
 
 	const candidates: UsEquityCandidateMetric[] = [];
 	const strategyExits: UsEquityPlanExit[] = [];
-	const excluded: Array<{ symbol: string; reason: string }> = universe.blocked.map((b) => ({
-		symbol: b.symbol,
-		reason: b.reasonCode,
-	}));
 	const rthDailyBySymbol: Record<string, RthDailyBar[]> = {};
 	const closed1hBySymbol = new Map<string, NormalizedEquityCandle[]>();
 	const tickBySymbol: Record<string, number> = {};
+	const metadata=new Map<string,Awaited<ReturnType<IExchangeClient["getContractInfo"]>>>();
 
-	for (const item of universe.tradable) {
+	for (const item of entryContracts) {
 		try {
 			const candle1hLimit = needLong1hHistory ? 650 : 180;
-			const [ticker, orderBook, rawCandles1h, rawCandles15m, info] = await Promise.all([
-				client.getFuturesTicker(item.contract),
-				client.getOrderBook(item.contract, 10),
-				client.getFuturesCandles(item.contract, "1h", candle1hLimit),
-				client.getFuturesCandles(item.contract, "15m", 600).catch(() => []),
-				client.getContractInfo(item.contract).catch(() => null),
+			const holdingHistory = managementHistory.has(item.contract) ? hourlySeriesByBase.get(item.baseSymbol) : undefined;
+			const [ticker, orderBook, rawCandles1h, rawCandles15m, info, daily] = await Promise.all([
+				tickerFor(item.contract),
+				withConsumer("equityStrategy",()=>client.getOrderBook(item.contract, 10)),
+				holdingHistory?.length ? holdingHistory : supply?supply.bars(item.contract,"1h",candle1hLimit):client.getFuturesCandles(item.contract,"1h",candle1hLimit),
+				supply?(needIntraday?supply.bars(item.contract,"15m",600).catch(()=>[]):[]):client.getFuturesCandles(item.contract,"15m",600).catch(()=>[]),
+				client.getContractInfo(item.contract).catch(()=>null),
+				supply&&closing&&(hasXSecStrategy||(hasIbsStrategy&&US_EQUITY_IBS_CORE_BASES.has(item.baseSymbol)))?supply.daily(item.contract).catch(()=>[]):[],
+
 			]);
 			hourlySeriesByBase.set(item.baseSymbol, Array.isArray(rawCandles1h) ? rawCandles1h : []);
+			if(info)metadata.set(item.contract,info);
 			const rules = readContractQuantityRules(info || item.raw, "market");
+			if(supply){
+				const quoteAt=Number(orderBook?.exchangeTimestamp);
+				const received=options.nowMs===undefined?Date.now():nowMs+(Date.now()-startedAt);
+				if(!Number.isSafeInteger(quoteAt)||quoteAt>received+MAX_EXCHANGE_CLOCK_SKEW_MS||received-quoteAt>=30000){
+					excluded.push({symbol:item.symbol,reason:"stale_quote"});continue;
+				}
+			}
 			const tick = num(info?.priceTick ?? info?.tickSize ?? (item.raw as any)?.tickSize, 0.01);
 			tickBySymbol[item.symbol] = tick;
 			const minNotional = num(info?.minNotional ?? (item.raw as any)?.minNotional, 5);
@@ -991,6 +1041,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const quoteVolume24h = optNum(ticker?.quoteVolume24h ?? ticker?.quoteVolume);
 			const changePercent24h = optNum(ticker?.changePercent24h ?? ticker?.priceChangePercent);
 
+			if(supply&&(!rawCandles1h.length||rawCandles1h.at(-1)?.t!==Math.floor(nowMs/3600000)*3600000-3600000)){
+				excluded.push({symbol:item.symbol,reason:"stale_hourly"});continue;
+			}
 			const bars = normalizeCandleRows(rawCandles1h);
 			const closes = bars.map((b) => b.c);
 			const ema20 = computeEma(closes, 20);
@@ -1019,7 +1072,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				nowMs,
 			);
 			closed1hBySymbol.set(item.symbol, closed1h);
-			const rthDaily =
+			const rthDaily = supply?daily:
 				hasIbsStrategy || hasXSecStrategy
 					? buildRthDailyBarsFromCandles(closed1h, 4)
 					: [];
@@ -1060,6 +1113,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				const ibsEval = evaluateIbsRsi2DailySignal({
 					symbol: item.symbol,
 					rthDailyBars: rthDaily,
+					bypassClosingWindow:authorized&&closing,
 					session,
 					tickSize: tick,
 					externalSma200Map,
@@ -1078,7 +1132,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				}
 			}
 			if (hasCrossProxyStrategy && US_EQUITY_CRYPTO_PROXY_BASES.has(item.baseSymbol)) {
-				const zEval = evaluateCryptoProxyZScoreSignal({
+				const aligned=alignedProxy(closed1h,btcClosed1h,nowMs);
+				proxyState=aligned?"aligned":"misaligned";
+				const zEval = authorized&&!aligned?{signal:null,reason:"proxy_time_mismatch"}:evaluateCryptoProxyZScoreSignal({
 					symbol: item.symbol,
 					stockCandles1h: closed1h,
 					btcCandles1h: btcClosed1h,
@@ -1215,7 +1271,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 
 			const isCrossProxySig = quantSignal?.strategy === "crypto_proxy_zscore";
 			let budgetReason: string | undefined;
-			if (!sessionRisk.allowNewEntries && !isCrossProxySig) budgetReason = "session_closed";
+			if(authorized&&window.blocked&&!isCrossProxySig)budgetReason="calendar_closed_or_unknown";
+			else if (!sessionRisk.allowNewEntries && !isCrossProxySig) budgetReason = "session_closed";
 			else if (session.session === "overnight" && !settings.allowOvernightEntries && !isCrossProxySig) budgetReason = "overnight_entries_disabled";
 			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session) && !isCrossProxySig) budgetReason = "pre_weekend_guard";
 			else if (!preMarketCheck.allowed && !isCrossProxySig && quantSignal?.strategy !== "ibs_rsi2_daily") budgetReason = preMarketCheck.reasonCode || "premarket_gate_paused";
@@ -1332,11 +1389,15 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const sampleDaily = Object.values(rthDailyBySymbol)[0] || [];
 	const xsecDaysSinceLast = countTradingDaysSince(sampleDaily, xsecLastRebalanceDay);
 	const skipFridayXSecRebalance = settings.weekendGuardMode !== "allow" && session.dayOfWeek === 5;
-	const xsecInWindow = hasXSecStrategy && isUsEquityClosingWindow(session) && !skipFridayXSecRebalance;
+	const evaluated=candidates.map(c=>c.symbol);
+	const complete=fullSample(expected,rthDailyBySymbol,evaluated);
+	const xsecInWindow = hasXSecStrategy && closing && !skipFridayXSecRebalance;
 	const xsecRebalanceDue =
 		xsecInWindow && (xsecDaysSinceLast >= 10 || xsecLastRebalanceDay === etDayKey || xsecOpenPositions.length === 0);
 
-	if (xsecRebalanceDue) {
+	let xsec=!hasXSecStrategy?"disabled":!xsecInWindow?"outside_window":authorized&&!complete?"incomplete":!xsecRebalanceDue?"not_due":"insufficient";
+	const rebalanceExits=new Set<string>();
+	if (xsecRebalanceDue && (!authorized||complete)) {
 		const topK = Math.min(3, Math.max(1, Math.floor(settings.maxConcurrentPositions / 2)));
 		const xsecPlan = computeCrossSectionalMomentumPlan({
 			rthDailyBySymbol,
@@ -1345,13 +1406,18 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			topK,
 			stopAtrMult: Math.max(3.0, settings.stopAtrMult),
 		});
-		if (xsecPlan) {
+		if (xsecPlan && (!authorized||xsecPlan.rankings.length===expected.length)) {
+			xsec="ranked";
 			const targetList = [...xsecPlan.longTargets, ...xsecPlan.shortTargets];
+			const ranked = new Set(xsecPlan.rankings.map(row => row.symbol));
 			const targetKeySet = new Set(targetList.map((t) => `${t.symbol}:${t.side}`));
 			// 先将不再属于新 Top-K/Bottom-K 的旧 xsec 持仓列入退出清单（不触碰手动/外部仓/暂停托管仓）
 			for (const pos of xsecOpenPositions) {
 				if (isTokenizedStockAutoManagePaused(pos) || isExternalObserveOnlyPosition(pos)) continue;
+				// Missing permission or history is not evidence of a rank change.
+				if (!ranked.has(pos.symbol)) continue;
 				if (!targetKeySet.has(`${pos.symbol}:${pos.side}`)) {
+					rebalanceExits.add(pos.positionId);
 					strategyExits.push({
 						positionId: pos.positionId,
 						action: "close",
@@ -1400,7 +1466,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 						}),
 						xRemainingTotalMargin * xLeverage,
 					);
-					const xContractInfo = await client.getContractInfo?.(cand.contract).catch(() => null);
+					const xContractInfo = supply?metadata.get(cand.contract):await client.getContractInfo?.(cand.contract).catch(() => null);
 					const xRules = readContractQuantityRules(xContractInfo, "market");
 					const xMinNotional = Math.max(5, Number(xContractInfo?.minNotional || 5));
 					const xQty = floorOrderQuantity(
@@ -1464,8 +1530,15 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		const openedMs = Date.parse(pos.openedAt);
 		const holdingHours = Number.isFinite(openedMs) ? Math.max(0, (nowMs - openedMs) / 3_600_000) : 0;
 
-		if (strat === "ibs_rsi2_daily" && isUsEquityClosingWindow(session)) {
-			const bars = rthDailyBySymbol[pos.symbol] || [];
+		if (!managementHistory.has(pos.contract)) continue;
+		// Never add management-only series to the cross-sectional ranking sample.
+		const history = closed1hBySymbol.get(pos.symbol) ?? dropUnclosedEquityCandles(
+			normalizeEquityCandles(hourlySeriesByBase.get(pos.contract.replace(/_USDT$/, "")) ?? []),
+			3_600_000,
+			nowMs,
+		);
+		if (strat === "ibs_rsi2_daily" && closing) {
+			const bars = rthDailyBySymbol[pos.symbol] ?? (supply?await supply.daily(pos.contract).catch(()=>[]):buildRthDailyBarsFromCandles(history, 4));
 			const ibsExit = evaluateIbsRsi2Exit({
 				rthDailyBars: bars,
 				entryDayKey: getUsEquityEasternDayKey(new Date(Number.isFinite(openedMs) ? openedMs : nowMs)),
@@ -1480,8 +1553,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				});
 			}
 		} else if (strat === "crypto_proxy_zscore") {
-			const s1h = closed1hBySymbol.get(pos.symbol) || [];
-			const stats = s1h.length >= 169 && btcClosed1h.length >= 169
+			const s1h = history;
+			if(authorized)proxyState=alignedProxy(s1h,btcClosed1h,nowMs)?"aligned":"misaligned";
+			const stats = (!authorized||proxyState==="aligned")&&s1h.length >= 169 && btcClosed1h.length >= 169
 				? computeCausalBtcResidualZScore(s1h, btcClosed1h, 168)
 				: null;
 			const zExit = evaluateCryptoProxyZScoreExit({
@@ -1507,7 +1581,16 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			b.score - a.score,
 	);
 
+	const discovery:SupplyReport|undefined=policy&&policy.equityDiscoveryMode!=="off"?{
+		mode:policy.equityDiscoveryMode??"off",scope:policy.scope,revision:policy.revision,at:nowMs,
+		directory:universe.directoryStatus??"unavailable",eligible:entrySymbols,evaluated,
+		missing:expected.filter(s=>!evaluated.includes(s)||(xsec==="incomplete"&&!(rthDailyBySymbol[s]?.length>=22))),
+		xsec,window,proxy:proxyState,reads:supply?.stats,rebalanceExits:[...rebalanceExits],
+		pausedRebalanceIds:authorized&&(!directoryOk||xsec==="incomplete"||xsec==="insufficient")?xsecOpenPositions.map(p=>p.positionId):[]
+	}:undefined;
+	if(discovery)publishSupply(discovery);
 	return {
+		discovery,
 		cycleId,
 		asOf: nowMs,
 		asOfIso,
@@ -1914,6 +1997,10 @@ export function adjudicateUsEquityPlan(
 			rejectedReasons.push(`unknown_exit_position:${ex.positionId}`);
 			continue;
 		}
+		if(snapshot.discovery?.pausedRebalanceIds?.includes(ex.positionId)){
+			rejectedReasons.push("incomplete_rebalance:"+ex.positionId);
+			continue;
+		}
 		if (targetHolding.externalObserveOnly || targetHolding.autoManagePaused) {
 			rejectedReasons.push(`protected_or_paused_exit_blocked:${ex.positionId}`);
 			continue;
@@ -2110,6 +2197,7 @@ export function adjudicateUsEquityPlan(
 }
 
 export async function runUsEquityPortfolioCycle(options: {
+	supply?:{universe:TokenizedStockUniverseResult;scope:string;revision:number};
 	reason?: string;
 	client?: IExchangeClient;
 	llmCompleter?: (
@@ -2131,7 +2219,7 @@ export async function runUsEquityPortfolioCycle(options: {
 		actions.push({
 			type: ra.action === "filled" || ra.action === "partially_filled" ? "open" : "cancel_limit",
 			symbol: ra.symbol,
-			orderId: ra.id,
+			orderId: ra.id,intentId:ra.id,state:ra.action==="error"?"reconciling":ra.action==="expired"?"cancelled":ra.action,
 			success: ra.action !== "error",
 			message: ra.detail,
 		});
@@ -2151,10 +2239,14 @@ export async function runUsEquityPortfolioCycle(options: {
 		});
 	}
 
+	const bound=options.supply;
+	const currentPolicy=bound?await readPolicy("tokenized_equity_derivative",settings.executionMode).catch(()=>null):null;
+	const directoryAge=bound?Date.now()-Date.parse(bound.universe.generatedAt):Infinity;
 	const snapshot = await captureUsEquityPortfolioSnapshot({
+		universe:bound&&directoryAge>=0&&directoryAge<30000&&currentPolicy?.scope===bound.scope&&currentPolicy.revision===bound.revision?bound.universe:undefined,
 		client: options.client,
 		settings,
-		nowMs,
+		nowMs:options.nowMs,
 	});
 	const baseline = baselineUsEquityPlan(snapshot);
 
@@ -2241,6 +2333,15 @@ export async function runUsEquityPortfolioCycle(options: {
 		}
 	}
 
+	const validSupply=async()=>{
+		const report=snapshot.discovery;
+		if(report?.mode!=="authorized")return true;
+		const p=await readPolicy("tokenized_equity_derivative").catch(()=>null);
+		const latest=await getTokenizedStockContractSettings().catch(()=>null);
+		if(options.nowMs===undefined&&report.window.closing&&!tradingWindow(Date.now()).closing)return false;
+		if(!latest?.enabled||latest.executionMode!==settings.executionMode||JSON.stringify(latest.enabledStrategies)!==JSON.stringify(settings.enabledStrategies))return false;
+		return p?.scope===report.scope&&p.revision===report.revision&&p.equityDiscoveryMode==="authorized";
+	};
 	// Execute resting order cancellations first
 	for (const rev of proposal.plan.orderReviews || []) {
 		if (rev.action !== "cancel") continue;
@@ -2254,7 +2355,7 @@ export async function runUsEquityPortfolioCycle(options: {
 			type: "cancel_limit",
 			symbol: resting.symbol,
 			side: resting.side,
-			orderId: resting.orderId || resting.id,
+			orderId: resting.orderId || resting.id, intentId:resting.id, state:res.state || (res.settledCount?"filled":res.cancelledCount?"cancelled":"unfilled"),
 			success: res.success,
 			message: res.message,
 		});
@@ -2262,6 +2363,9 @@ export async function runUsEquityPortfolioCycle(options: {
 
 	// Execute exits first (hard guard: never close external observe-only or paused positions)
 	for (const ex of proposal.plan.exits) {
+		if(snapshot.discovery?.rebalanceExits.includes(ex.positionId)&&!await validSupply()){
+			proposal.rejectedReasons.push("policy_changed:rebalance");continue;
+		}
 		const holding = snapshot.holdings.find((h) => h.positionId === ex.positionId);
 		if (!holding || holding.externalObserveOnly || holding.autoManagePaused) continue;
 		const res = await executeTokenizedStockContractClose(
@@ -2283,11 +2387,16 @@ export async function runUsEquityPortfolioCycle(options: {
 			success: res.success,
 			dryRun: res.dryRun,
 			message: res.message,
-			orderId: res.trade?.orderId,
+			orderId: res.trade?.orderId, state:res.state, intentId:res.intentId,
 		});
 	}
 
 	// Execute select if approved (market or Post-Only GTX limit)
+	if(proposal.plan.select&&!await validSupply()){
+		proposal.rejectedReasons.push("policy_changed:select");
+		delete proposal.plan.select;
+		proposal.plan.mode=proposal.plan.exits.length?"manage":"hold";
+	}
 	if (proposal.plan.select) {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
@@ -2336,7 +2445,7 @@ export async function runUsEquityPortfolioCycle(options: {
 					success: res.success,
 					dryRun: res.dryRun,
 					message: res.message,
-					orderId: res.order?.orderId || res.order?.id,
+					orderId: res.order?.orderId || res.order?.id, state:res.state || (res.success?"open":"rejected"), intentId:res.intentId || res.order?.id,
 				});
 			} else {
 				const res = await executeTokenizedStockContractOpen(
@@ -2375,7 +2484,7 @@ export async function runUsEquityPortfolioCycle(options: {
 					success: res.success,
 					dryRun: res.dryRun,
 					message: res.message,
-					orderId: (res.order as any)?.id ? String((res.order as any).id) : undefined,
+					state:res.state, intentId:res.intentId, orderId: (res.order as any)?.id ? String((res.order as any).id) : undefined,
 				});
 			}
 			// 若本次为横截面动量再平衡，继续建仓本轮其余多空目标腿，避免单轮只开 1 条腿破坏 L3/S3 市场中性
@@ -2390,6 +2499,7 @@ export async function runUsEquityPortfolioCycle(options: {
 					(a) => (a.type === "open" || a.type === "place_limit") && a.success,
 				);
 				for (const extra of extraXsecCandidates) {
+					if(!await validSupply())break;
 					const extraRes = await executeTokenizedStockContractOpen(
 						{
 							symbol: extra.symbol,
@@ -2427,30 +2537,19 @@ export async function runUsEquityPortfolioCycle(options: {
 						success: extraRes.success,
 						dryRun: extraRes.dryRun,
 						message: extraRes.message,
-						orderId: (extraRes.order as any)?.id ? String((extraRes.order as any).id) : undefined,
+						state:extraRes.state, intentId:extraRes.intentId, orderId: (extraRes.order as any)?.id ? String((extraRes.order as any).id) : undefined,
 					});
 				}
-				if (anyXsecSuccess) {
+				if (anyXsecSuccess && await validSupply()) {
 					await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
 				}
 			}
 		}
 	}
 
-	const executedTradeCount = actions.filter((a) => a.type !== "protection" && a.success).length;
-	const failedTradeCount = actions.filter((a) => a.type !== "protection" && !a.success).length;
-	const status: UsEquityPortfolioCycleRecord["status"] =
-		executedTradeCount > 0
-			? "executed"
-			: failedTradeCount > 0
-				? "failed"
-				: snapshot.blocks.length > 0
-					? "blocked"
-					: proposal.plan.mode === "wait"
-						? "wait"
-						: "hold";
+	const status=equityStatus(actions) || (snapshot.blocks.length ? "blocked" : proposal.plan.mode==="wait"?"wait":"hold");
 
-	const record: UsEquityPortfolioCycleRecord = {
+    const record: UsEquityPortfolioCycleRecord = {
 		id: snapshot.cycleId,
 		environment: snapshot.environment,
 		executionMode: snapshot.executionMode,
@@ -2506,7 +2605,7 @@ export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerforman
 		})),
 		listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []),
 	]);
-	const counts = { executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
+	const counts = { partial:0,reconciling:0,resting:0,executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
 	for (const c of cycles) {
 		if (c.status in counts) counts[c.status as keyof typeof counts] += 1;
 	}

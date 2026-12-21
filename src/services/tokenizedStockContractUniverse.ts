@@ -1,7 +1,7 @@
+import { quantEnvironment } from "../quant/environment";
 import { getTradableUniverse } from "../system/tradableUniverse";
 import {
 	type IExchangeClient,
-	createExchangeClient,
 	createExchangeClientForExecutionMode,
 	getExchangeType,
 } from "./exchangeClient";
@@ -9,7 +9,6 @@ import {
 	type TokenizedStockContractExecutionMode,
 	type TokenizedStockContractRef,
 	getTokenizedStockContractSettings,
-	getUsEquitySector,
 	normalizeTokenizedStockContract,
 	registerDynamicTokenizedStockBaseSymbols,
 } from "./tokenizedStockContractConfig";
@@ -70,7 +69,10 @@ export interface BinanceUsEquityCatalogItem {
 	inWatchlist?: boolean;
 }
 
+type DirectoryStatus = "available" | "empty" | "unavailable";
+
 export interface BinanceUsEquityCatalogResult {
+	directoryStatus: DirectoryStatus;
 	exchange: "gate" | "okx" | "binance";
 	executionMode: TokenizedStockContractExecutionMode;
 	items: BinanceUsEquityCatalogItem[];
@@ -120,6 +122,7 @@ export interface TokenizedStockBlockedContract extends TokenizedStockContractRef
 }
 
 export interface TokenizedStockUniverseResult {
+	directoryStatus?: DirectoryStatus;
 	exchange: "gate" | "okx" | "binance";
 	tradable: TokenizedStockTradableContract[];
 	blocked: TokenizedStockBlockedContract[];
@@ -194,7 +197,7 @@ export function filterTokenizedStockContracts(input: {
 			continue;
 		}
 		const status = normalizeStatus(raw);
-		if (!isTradingStatus(status)) {
+		if (input.exchange === "binance" ? !verifiedEquity(raw) : !isTradingStatus(status)) {
 			blocked.push({
 				...item,
 				reasonCode: "exchange_not_trading",
@@ -228,7 +231,7 @@ export async function resolveTokenizedStockContractUniverse(input: {
 	getContractInfo?: ContractInfoLoader;
 }): Promise<TokenizedStockUniverseResult> {
 	const first = filterTokenizedStockContracts(input);
-	if (!input.getContractInfo) return first;
+	if (input.exchange === "binance" || !input.getContractInfo) return first;
 
 	const missing = first.blocked.filter(
 		(item) => item.reasonCode === "not_listed_on_exchange",
@@ -258,30 +261,43 @@ export async function resolveTokenizedStockContractUniverse(input: {
 }
 
 function toOptionalFinite(value: unknown): number | null {
+	if (typeof value!=="number" && (typeof value!=="string" || !value.trim())) return null;
 	const num = Number(value);
 	return Number.isFinite(num) ? num : null;
 }
 
-function registerDiscoveredEquityContracts(
-	contracts: TokenizedStockUniverseContract[],
-): void {
-	const bases = contracts
-		.map((raw) => normalizeTokenizedStockContract(getRawContractName(raw)).baseSymbol)
-		.filter(Boolean);
-	if (bases.length > 0) {
-		registerDynamicTokenizedStockBaseSymbols(bases);
-	}
+export function verifiedEquity(row: TokenizedStockUniverseContract): boolean {
+	if (!row || typeof row.symbol !== "string" || !/^[A-Z0-9]+USDT$/.test(row.symbol)) return false;
+	const contract = normalizeTokenizedStockContract(row.symbol).contract;
+	return (!row.name || row.name === contract) && (!row.contract || row.contract === contract) &&
+		row.contractType === "TRADIFI_PERPETUAL" && row.underlyingType === "EQUITY" &&
+		row.quoteAsset === "USDT" && row.marginAsset === "USDT" && row.status === "TRADING" &&
+		!row.inDelisting && !row.in_delisting;
+}
+
+function networkFor(mode: TokenizedStockContractExecutionMode) {
+	return mode === "dry_run" ? quantEnvironment().network : mode;
 }
 
 async function loadExchangeEquityContracts(
 	client: Partial<IExchangeClient>,
 	exchange: "gate" | "okx" | "binance",
-): Promise<TokenizedStockUniverseContract[]> {
-	if (exchange === "binance" && typeof client.getTradFiEquityContracts === "function") {
-		const tradFi = await client.getTradFiEquityContracts().catch(() => []);
-		if (Array.isArray(tradFi) && tradFi.length > 0) {
-			registerDiscoveredEquityContracts(tradFi as TokenizedStockUniverseContract[]);
-			return tradFi as TokenizedStockUniverseContract[];
+	mode: TokenizedStockContractExecutionMode,
+): Promise<{ status: DirectoryStatus; contracts: TokenizedStockUniverseContract[] }> {
+	if (exchange === "binance") {
+		const environment = quantEnvironment();
+		const network = networkFor(mode);
+		const unavailable = { status: "unavailable" as const, contracts: [] };
+		try {
+			const rows = await client.getTradFiEquityContracts?.();
+			if (!Array.isArray(rows) || quantEnvironment().id !== environment.id) return unavailable;
+			const contracts = rows.filter(row => verifiedEquity(row) && row.network === network);
+			if (environment.exchange === exchange && network === environment.network) {
+				registerDynamicTokenizedStockBaseSymbols(contracts.map(row => row.symbol));
+			}
+			return { status: contracts.length ? "available" : rows.length ? "unavailable" : "empty", contracts };
+		} catch {
+			return unavailable;
 		}
 	}
 	const tradableUniverseEntries = await getTradableUniverse().catch(() => []);
@@ -291,10 +307,24 @@ async function loadExchangeEquityContracts(
 			: ((await client.getAllContracts?.().catch(() => [])) as
 					| TokenizedStockUniverseContract[]
 					| undefined);
-	return resolveTokenizedStockContractRawContracts({
+	const contracts = resolveTokenizedStockContractRawContracts({
 		tradableUniverseEntries,
 		exchangeContracts: Array.isArray(exchangeContracts) ? exchangeContracts : [],
 	});
+	return { contracts, status: contracts.length ? "available" : "empty" };
+}
+
+export async function getVerifiedBinanceEquityDirectory(
+	executionMode: TokenizedStockContractExecutionMode,
+): Promise<{ status: DirectoryStatus; symbols: string[] }> {
+	if (getExchangeType() !== "binance") return { status: "unavailable", symbols: [] };
+	try {
+		const client = createExchangeClientForExecutionMode(networkFor(executionMode));
+		const { status, contracts } = await loadExchangeEquityContracts(client, "binance", executionMode);
+		return { status, symbols: [...new Set(contracts.map(row => String(row.symbol)))].sort() };
+	} catch {
+		return { status: "unavailable", symbols: [] };
+	}
 }
 
 export async function getTokenizedStockContractUniverse(options?: {
@@ -305,11 +335,9 @@ export async function getTokenizedStockContractUniverse(options?: {
 	const exchange = options?.exchange || getExchangeType();
 	const client =
 		options?.client ||
-		(settings.executionMode === "dry_run"
-			? createExchangeClient()
-			: createExchangeClientForExecutionMode(settings.executionMode));
-	const contracts = await loadExchangeEquityContracts(client, exchange);
-	return resolveTokenizedStockContractUniverse({
+		createExchangeClientForExecutionMode(networkFor(settings.executionMode));
+	const { contracts, status } = await loadExchangeEquityContracts(client, exchange, settings.executionMode);
+	const result = await resolveTokenizedStockContractUniverse({
 		watchlist: settings.watchlist,
 		contracts: Array.isArray(contracts) ? contracts : [],
 		exchange,
@@ -317,6 +345,7 @@ export async function getTokenizedStockContractUniverse(options?: {
 			? (contract) => client.getContractInfo!(contract)
 			: undefined,
 	});
+	return { ...result, directoryStatus: status };
 }
 
 export async function getBinanceUsEquityCatalog(options?: {
@@ -329,7 +358,7 @@ export async function getBinanceUsEquityCatalog(options?: {
 	const settings = await getTokenizedStockContractSettings();
 	const exchange = options?.exchange || getExchangeType();
 	const executionMode = options?.executionMode || settings.executionMode;
-	const cacheKey = `${exchange}:${executionMode}`;
+	const cacheKey = `${exchange}:${executionMode}:${quantEnvironment().id}`;
 	const watchlistSet = new Set(
 		(options?.watchlistSymbols || settings.watchlist.map((item) => item.symbol)).map(
 			(s) => normalizeTokenizedStockContract(s).symbol,
@@ -349,26 +378,24 @@ export async function getBinanceUsEquityCatalog(options?: {
 
 	const client =
 		options?.client ||
-		(executionMode === "dry_run"
-			? createExchangeClient()
-			: createExchangeClientForExecutionMode(executionMode));
-	const rawContracts = await loadExchangeEquityContracts(client, exchange);
+		createExchangeClientForExecutionMode(networkFor(executionMode));
+	const { contracts: rawContracts, status: directoryStatus } = exchange === "binance"
+		? await loadExchangeEquityContracts(client, exchange, executionMode)
+		: { contracts: [], status: "unavailable" as const };
 
 	const tickerMap = new Map<
 		string,
 		{ lastPrice: number | null; changePercent24h: number | null; quoteVolume24h: number | null }
 	>();
-	if (typeof client.getWhitelistRankingTickers === "function") {
+	if (rawContracts.length && typeof client.getWhitelistRankingTickers === "function") {
 		const tickers = await client.getWhitelistRankingTickers(false).catch(() => []);
 		for (const row of Array.isArray(tickers) ? tickers : []) {
-			const symbol = String(row?.symbol || row?.contract || "").trim().toUpperCase();
-			if (!symbol) continue;
-			const norm = normalizeTokenizedStockContract(symbol);
-			if (!norm.symbol) continue;
-			tickerMap.set(norm.symbol, {
+			const symbol = String(row?.symbol ?? "");
+			if (!/^[A-Z0-9]+USDT$/.test(symbol)) continue;
+			tickerMap.set(symbol, {
 				lastPrice: toOptionalFinite(row.lastPrice ?? row.last ?? row.c),
 				changePercent24h: toOptionalFinite(row.priceChangePercent ?? row.change_percentage),
-				quoteVolume24h: toOptionalFinite(row.quoteVolume ?? row.volume_24h_quote),
+				quoteVolume24h: toOptionalFinite(row.quoteVolume),
 			});
 		}
 	}
@@ -378,7 +405,7 @@ export async function getBinanceUsEquityCatalog(options?: {
 	for (const raw of rawContracts) {
 		const norm = normalizeTokenizedStockContract(getRawContractName(raw));
 		if (!norm.symbol || seen.has(norm.symbol)) continue;
-		const status = normalizeStatus(raw) || "TRADING";
+		const status = normalizeStatus(raw);
 		if (!isTradingStatus(status)) continue;
 		seen.add(norm.symbol);
 		const ticker = tickerMap.get(norm.symbol);
@@ -387,8 +414,8 @@ export async function getBinanceUsEquityCatalog(options?: {
 			contract: norm.contract,
 			baseSymbol: norm.baseSymbol,
 			status,
-			contractType: String(raw.contractType || "TRADIFI_PERPETUAL"),
-			underlyingType: String(raw.underlyingType || "EQUITY"),
+			contractType: String(raw.contractType || ""),
+			underlyingType: String(raw.underlyingType || ""),
 			lastPrice: ticker?.lastPrice ?? null,
 			changePercent24h: ticker?.changePercent24h ?? null,
 			quoteVolume24h: ticker?.quoteVolume24h ?? null,
@@ -413,13 +440,15 @@ export async function getBinanceUsEquityCatalog(options?: {
 	}));
 
 	const result: BinanceUsEquityCatalogResult = {
+		directoryStatus,
 		exchange,
 		executionMode,
 		items,
 		presets,
 		generatedAt: new Date().toISOString(),
 	};
-	if (!options?.client) {
+	if (!options?.client && directoryStatus === "unavailable") catalogCache.delete(cacheKey);
+	if (!options?.client && directoryStatus !== "unavailable") {
 		catalogCache.set(cacheKey, {
 			expiresAt: now + CATALOG_CACHE_TTL_MS,
 			data: result,
@@ -455,217 +484,16 @@ export interface UsEquityWatchlistRecommendationResult {
 	generatedAt: string;
 }
 
-const LEVERAGED_OR_INVERSE_ETFS = new Set([
-	"SOXL",
-	"SOXS",
-	"TQQQ",
-	"SQQQ",
-	"SPXL",
-	"SPXS",
-	"UVXY",
-	"SVXY",
-	"NVDL",
-	"NVDS",
-	"TSLL",
-	"TSLS",
-	"CONL",
-	"MSTU",
-	"MSTX",
-]);
-
-const BLUE_CHIP_AND_ETF_BASES = new Set([
-	"SPY",
-	"QQQ",
-	"NVDA",
-	"MSFT",
-	"AAPL",
-	"AMZN",
-	"GOOGL",
-	"META",
-	"TSLA",
-	"AMD",
-	"AVGO",
-	"NFLX",
-	"COIN",
-	"MSTR",
-	"PLTR",
-]);
-
 export async function recommendBinanceUsEquityWatchlist(options: {
 	profile?: UsEquityWatchlistRecommendProfile;
 	limit?: number;
 	minVolume24hUsdt?: number;
 	maxSpreadBps?: number;
+	maxPerSector?: number;
+	excludeLeveragedInverse?: boolean;
+	equityObserveScope?: "selected"|"catalog";
 	client?: Partial<IExchangeClient>;
 } = {}): Promise<UsEquityWatchlistRecommendationResult> {
-	const rawProfile = String(options.profile || "balanced").toLowerCase();
-	const profile: UsEquityWatchlistRecommendProfile =
-		rawProfile === "high_liquidity" ||
-		rawProfile === "momentum" ||
-		rawProfile === "low_vol_etf"
-			? rawProfile
-			: "balanced";
-	const limit = Math.max(3, Math.min(10, Math.round(options.limit ?? 6)));
-	const minVol = Math.max(
-		0,
-		options.minVolume24hUsdt ?? (profile === "high_liquidity" ? 30_000_000 : 10_000_000),
-	);
-	const maxSpreadBps = Math.max(2, Math.min(50, options.maxSpreadBps ?? 15));
-
-	const settings = await getTokenizedStockContractSettings();
-	const client =
-		options.client ||
-		(settings.executionMode === "dry_run"
-			? createExchangeClient()
-			: createExchangeClientForExecutionMode(settings.executionMode));
-	const catalog = await getBinanceUsEquityCatalog({ client, forceRefresh: true });
-
-	// Filter initial liquid pool
-	let pool = catalog.items.filter((item) => {
-		const vol = item.quoteVolume24h ?? 0;
-		const px = item.lastPrice ?? 0;
-		if (!(px > 0)) return false;
-		if (profile !== "low_vol_etf" && vol < minVol) return false;
-		if (profile === "balanced" && LEVERAGED_OR_INVERSE_ETFS.has(item.baseSymbol)) return false;
-		if (profile === "low_vol_etf" && !BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol)) return false;
-		return true;
-	});
-	// Fallback when testnet / quiet hours have lower 24h volume
-	if (pool.length < limit) {
-		pool = catalog.items
-			.filter((item) => {
-				if (profile === "balanced" && LEVERAGED_OR_INVERSE_ETFS.has(item.baseSymbol)) return false;
-				return (item.lastPrice ?? 0) > 0 || BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol);
-			})
-			.slice(0, 24);
-	}
-
-	// Measure live bid-ask spread for top 18 candidates (in parallel batches of 6)
-	const probePool = pool.slice(0, 18);
-	const spreadMap = new Map<string, number | null>();
-	if (typeof client.getOrderBook === "function") {
-		for (let i = 0; i < probePool.length; i += 6) {
-			await Promise.all(
-				probePool.slice(i, i + 6).map(async (item) => {
-					try {
-						const ob: any = await client.getOrderBook!(item.contract, 5);
-						const bid = Number(ob?.bids?.[0]?.p ?? ob?.bids?.[0]?.[0] ?? 0);
-						const ask = Number(ob?.asks?.[0]?.p ?? ob?.asks?.[0]?.[0] ?? 0);
-						if (bid > 0 && ask >= bid) {
-							spreadMap.set(item.symbol, Number((((ask - bid) / ((ask + bid) / 2)) * 10000).toFixed(2)));
-						} else {
-							spreadMap.set(item.symbol, null);
-						}
-					} catch {
-						spreadMap.set(item.symbol, null);
-					}
-				}),
-			);
-		}
-	}
-
-	const scored = probePool
-		.map((item) => {
-			const sector = getUsEquitySector(item.symbol);
-			const vol = Math.max(0, item.quoteVolume24h ?? 0);
-			const volM = vol / 1e6;
-			const absChg = Math.abs(item.changePercent24h ?? 0);
-			const spread = spreadMap.get(item.symbol) ?? null;
-			const isCore = BLUE_CHIP_AND_ETF_BASES.has(item.baseSymbol);
-
-			let score = 0;
-			const volScore = Math.min(45, Math.log10(Math.max(1, volM)) * 16);
-			const spreadScore = spread !== null ? Math.max(0, 25 - spread * 1.4) : 10;
-			const sweetSpotMove = absChg >= 0.8 && absChg <= 8 ? 18 : absChg > 8 ? 8 : 10;
-
-			if (profile === "high_liquidity") {
-				score = volScore * 1.5 + spreadScore * 1.2 + (isCore ? 6 : 0);
-			} else if (profile === "momentum") {
-				score = volScore * 0.9 + spreadScore * 0.8 + Math.min(35, absChg * 4.5) + (isCore ? 4 : 0);
-			} else if (profile === "low_vol_etf") {
-				const calmBonus = absChg <= 3.5 ? 24 : Math.max(0, 20 - absChg * 2);
-				score = volScore + spreadScore * 1.3 + calmBonus + (sector.id === "broad_etf" ? 12 : 6);
-			} else {
-				// balanced
-				score = volScore + spreadScore + sweetSpotMove + (isCore ? 12 : 0);
-			}
-			if (spread !== null && spread > maxSpreadBps) {
-				score -= 30;
-			}
-
-			const reasonParts: string[] = [];
-			if (volM >= 1) reasonParts.push(`24h $${volM >= 100 ? volM.toFixed(0) : volM.toFixed(1)}M`);
-			if (spread !== null) reasonParts.push(`点差 ${spread.toFixed(1)}bps`);
-			if (item.changePercent24h !== null) {
-				reasonParts.push(`24h ${item.changePercent24h >= 0 ? "+" : ""}${item.changePercent24h.toFixed(2)}%`);
-			}
-			return {
-				symbol: item.symbol,
-				baseSymbol: item.baseSymbol,
-				sectorId: sector.id,
-				sector: sector.label,
-				lastPrice: item.lastPrice,
-				quoteVolume24h: item.quoteVolume24h,
-				changePercent24h: item.changePercent24h,
-				spreadBps: spread,
-				score: Number(score.toFixed(2)),
-				reason: reasonParts.join(" · ") || sector.label,
-			};
-		})
-		.sort((a, b) => b.score - a.score);
-
-	// Sector diversification: at most 2 symbols per sector for balanced/low_vol_etf
-	const maxPerSector = profile === "high_liquidity" ? 3 : 2;
-	const sectorCounts = new Map<string, number>();
-	const picked: UsEquityWatchlistRecommendationItem[] = [];
-	for (const row of scored) {
-		if (picked.length >= limit) break;
-		const cnt = sectorCounts.get(row.sectorId) || 0;
-		if (cnt >= maxPerSector && scored.length > limit) continue;
-		sectorCounts.set(row.sectorId, cnt + 1);
-		picked.push({
-			symbol: row.symbol,
-			baseSymbol: row.baseSymbol,
-			sector: row.sector,
-			lastPrice: row.lastPrice,
-			quoteVolume24h: row.quoteVolume24h,
-			changePercent24h: row.changePercent24h,
-			spreadBps: row.spreadBps,
-			score: row.score,
-			reason: row.reason,
-		});
-	}
-	if (picked.length < limit) {
-		for (const row of scored) {
-			if (picked.length >= limit) break;
-			if (picked.some((p) => p.symbol === row.symbol)) continue;
-			picked.push({
-				symbol: row.symbol,
-				baseSymbol: row.baseSymbol,
-				sector: row.sector,
-				lastPrice: row.lastPrice,
-				quoteVolume24h: row.quoteVolume24h,
-				changePercent24h: row.changePercent24h,
-				spreadBps: row.spreadBps,
-				score: row.score,
-				reason: row.reason,
-			});
-		}
-	}
-
-	const summaryMap: Record<UsEquityWatchlistRecommendProfile, string> = {
-		balanced: `均衡精选：剔除杠杆反向ETF，按24h成交额(≥$${(minVol / 1e6).toFixed(0)}M)、实时点差(≤${maxSpreadBps}bps)与跨板块分散自动筛选 Top ${picked.length}`,
-		high_liquidity: `流动性优先：按币安实时 24h 成交额与最窄盘口点差筛选 Top ${picked.length} 最活跃美股合约`,
-		momentum: `趋势动量优先：在高流动性池内筛选 24h 波幅活跃且点差达标的 Top ${picked.length} 趋势标的`,
-		low_vol_etf: `稳健指数与蓝筹：聚焦 SPY/QQQ 宽基与高流动科技龙头，优先低点差与低波动 Top ${picked.length}`,
-	};
-
-	return {
-		profile,
-		watchlist: picked.map((p) => p.symbol).join(","),
-		symbols: picked.map((p) => p.symbol),
-		items: picked,
-		criteriaSummary: summaryMap[profile],
-		generatedAt: new Date().toISOString(),
-	};
+	const {observeEquities}=await import("../marketDiscovery/equityAdapter");
+	return observeEquities(options);
 }

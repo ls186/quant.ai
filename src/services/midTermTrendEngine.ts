@@ -1,5 +1,12 @@
+import { assertEntryAuthorized } from "./instrumentEntryGuard";
+import {trendMode, pinnedTrend, rankedTrend, stageTrend} from "../marketDiscovery/trendUniverse";
 import { pinConfigured4h } from "../marketDiscovery/fourHourView";
-import { randomBytes } from "node:crypto";
+import { prepareQuantOrder, submitQuantOrder, pendingQuantOrders, updateQuantOrder, type QuantOrderIntent } from "../quant/orderJournal";
+import { confirmQuantOrder } from "../quant/orderConfirmation";
+import { poolExchangeState, poolNear } from "../quant/positionPoolProof";
+import { proveOpeningFills } from "../quant/openFillProof";
+import { latchAccountHalt } from "./accountSafety";
+import { assertQuantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
@@ -23,7 +30,7 @@ import { ensureNativeProtection } from "./nativeProtection";
 import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
-import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
+import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, readContractQuantityRules } from "../utils/orderUtils";
 import {
   evaluateFundingCrowding,
   getSymbolFundingCrowding,
@@ -1021,9 +1028,9 @@ export async function runMidTerm4hReversalExitCheck(
             id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
           args: [
-            revEventId, envId, symbol, barClose, "reversal_exit_failed", side,
-            null, null, null, `${evalRes.reason}（执行失败: ${failMsg}）`,
-            JSON.stringify({ metrics: evalRes.metrics, error: failMsg }), nowIso,
+            revEventId, envId, symbol, barClose, res?.state==="reconciling"?"receipt_pending":"reversal_exit_failed", side,
+            null, null, null, res?.state==="reconciling"?"反转退出待核验":`${evalRes.reason}（执行失败: ${failMsg}）`,
+            JSON.stringify({ metrics: evalRes.metrics, intentId:res?.quantOrderIntentId, error: failMsg }), nowIso,
           ],
         });
       }
@@ -1329,6 +1336,7 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
 
 interface KeltnerEntryExecResult {
   success: boolean;
+  intentId?: string;
   reasonCode?: string;
   message: string;
   orderId?: string;
@@ -1359,6 +1367,7 @@ async function executeMidTerm4hKeltnerEntry(
   const { db, client } = deps;
   const { symbol, setup, riskPercent, riskScale, equity, available, fundingStats, barClose } = input;
   const side = setup.side!;
+  let intentId: string | undefined;
   const stopPct = setup.stopPct!;
   const globalMaxLeverage = Math.max(1, Math.floor(await getRuntimeNumber("MAX_LEVERAGE", RISK_PARAMS.MAX_LEVERAGE)));
   const leverage = Math.max(1, Math.min(setup.recommendedLeverage!, globalMaxLeverage));
@@ -1450,86 +1459,94 @@ async function executeMidTerm4hKeltnerEntry(
     }
 
     await admission.check();
+    await assertEntryAuthorized(symbol);
     await client.setLeverage(contract, leverage);
-    const clientOrderId = `m4k_${symbol.toLowerCase().slice(0, 6)}_${Date.now().toString(36)}_${randomBytes(2).toString("hex")}`;
-    const signedQty = side === "long" ? qty : -qty;
-    const orderRes = await client.placeOrder({
-      contract,
-      size: signedQty,
-      price: iocPrice,
-      tif: "ioc",
-      clientOrderId,
-      expectedLeverage: leverage,
-      beforeSend: async () => {
-        await admission!.check();
-        if (typeof client.getFuturesAccount === "function") {
-          await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
-        }
-      },
+    const env = quantEnvironment();
+    const snapshot: KeltnerSnapshot = {
+      setup, effectiveRiskPct, equity, available, fundingStats, barClose, leverage, tick,
+      stopDist, multiplier:rules.multiplier, liveCount:livePositions.length, expiresAt:Date.now()+30000,
+    };
+    intentId = await prepareQuantOrder(db,{symbol,action:"open",execution:env.network,environmentId:env.id,
+      request:{contract,size:side==="long"?qty:-qty,price:iocPrice,tif:"ioc",expectedLeverage:leverage},
+      context:{keltner:snapshot}});
+    const order = await submitQuantOrder(db,client,intentId,undefined,async()=>{
+      await admission!.check();
+      await assertAccountRiskIncreaseAllowed(db,()=>client.getFuturesAccount());
+      await assertEntryAuthorized(symbol);
     });
-    const orderId = String(orderRes?.id || "");
-    if (!orderId) {
-      return { success: false, reasonCode: "missing_order_id", message: "IOC 突破单未返回有效订单号" };
+    const parsed = await confirmQuantOrder(db,client,intentId);
+    const orderId = String(order.id);
+    if (parsed.filledSize === 0) {
+      await updateQuantOrder(db,intentId,"unfilled",orderId);
+      return {success:false,orderId,reasonCode:"ioc_unfilled",message:"4H IOC 已确认终结，零成交"};
     }
-
-    // Resolve actual executed quantity & fill price from RESULT receipt or getOrder
-    let filledQty = 0;
-    let fillPrice = 0;
-    let totalFee = 0;
-    const receipt = orderRes?.submissionReceipt;
-    if (receipt && Number(receipt.filled) > 0 && Number(receipt.fill_price) > 0) {
-      filledQty = Math.abs(Number(receipt.filled));
-      fillPrice = Number(receipt.fill_price);
-    } else {
-      try {
-        const fetchedOrder = await client.getOrder(orderId, contract);
-        const parsed = parseFilledOrder(fetchedOrder);
-        filledQty = Math.abs(Number(parsed.filledSize ?? fetchedOrder?.filled_size ?? fetchedOrder?.executedQty ?? 0));
-        fillPrice = Number(parsed.fillPrice ?? fetchedOrder?.fill_price ?? fetchedOrder?.avgPrice ?? 0);
-      } catch (err) {
-        logger.warn({ symbol, orderId, err: String(err) }, "4H Keltner IOC 订单回查失败");
-      }
+    await updateQuantOrder(db,intentId,"accounting",orderId);
+    const intent = (await pendingQuantOrders(db,symbol)).find(row=>row.client_order_id===intentId)!;
+    return await settleKeltnerEntry(db,client,intent,orderId,parsed.filledSize);
+  } catch (err: any) {
+    if (intentId && (await pendingQuantOrders(db,symbol)).some(row=>row.client_order_id===intentId)) {
+      await latchAccountHalt(db,`unknown_open_order:${symbol}:${intentId}`);
+      return {success:false,intentId,reasonCode:"receipt_pending",message:"4H IOC 成交待核验，禁止重复提交"};
     }
-
-    if (!(filledQty > 0)) {
-      return {
-        success: false,
-        reasonCode: "ioc_unfilled",
-        orderId,
-        message: `IOC 保护限价 ${iocPrice} 未成交（盘口滑点超限，已自动撤单防追价）`,
-      };
+    return {
+      success: false,
+      reasonCode: "keltner_exec_error",
+      message: err?.message || String(err),
+    };
+  } finally {
+    if (admission) {
+      await admission.release().catch(() => {});
     }
+    execRelease?.();
+  }
+}
 
-    try {
-      if (typeof client.getExecutionFills === "function") {
-        const fills = await client.getExecutionFills(contract, {
-          startTime: Date.now() - 120_000,
-          endTime: Date.now() + 5_000,
-          expectedOrder: { id: orderId, quantity: filledQty },
-        });
-        const matched = (fills || []).filter((f: any) => String(f.orderId) === orderId);
-        if (matched.length) {
-          const qtySum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)), 0);
-          const notSum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)) * Number(f.price || 0), 0);
-          if (qtySum > 0 && notSum > 0) fillPrice = notSum / qtySum;
-          totalFee = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.fee || 0)), 0);
-        }
-      }
-    } catch {
-      // Non-fatal fill enrichment fallback
-    }
+export interface KeltnerSnapshot {
+  setup: MidTerm4hKeltnerSetupResult;
+  effectiveRiskPct:number; equity:number; available:number; fundingStats:FundingCrowdingStats|null;
+  barClose:number; leverage:number; tick:number; stopDist:number; multiplier:number; liveCount:number; expiresAt:number;
+}
 
-    if (!(fillPrice > 0)) fillPrice = refPrice;
+export async function writeKeltnerOutcome(db:Pick<Client,"execute">,intent:QuantOrderIntent,status:string,
+  orderId?:string,price?:number,stop?:number,quantity?:number) {
+  const {setup,barClose}:KeltnerSnapshot = JSON.parse(intent.context_json).keltner;
+  const id = `mt4h:${intent.environment}:${intent.symbol}:${barClose}`;
+  const reason = quantity ? `4H IOC 已成交 ${quantity} @ ${price}` :
+    status==="blocked:ioc_unfilled" ? "4H IOC 已确认终结，零成交" : "4H IOC 未提交";
+  await db.execute({sql:`INSERT INTO midterm_trend_events
+    (id,environment,symbol,bar_close,status,side,limit_price,stop_loss,take_profit,reason,details_json,created_at)
+    VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,reason=excluded.reason,
+    limit_price=excluded.limit_price,stop_loss=excluded.stop_loss,details_json=excluded.details_json
+    WHERE midterm_trend_events.status='receipt_pending'`,
+    args:[id,intent.environment,intent.symbol,barClose,status,setup.side!,price??null,stop??null,reason,
+      JSON.stringify({metrics:setup.metrics,orderResult:{success:!!quantity,orderId,quantity,fillPrice:price,stopLoss:stop,intentId:intent.client_order_id}}),intent.created_at]});
+}
+
+export async function settleKeltnerEntry(db:Client, client:IExchangeClient, intent:QuantOrderIntent, orderId:string, filledQty:number) {
+    assertQuantEnvironment(intent.execution,intent.environment);
+    const {setup,effectiveRiskPct,equity,available,fundingStats,barClose,leverage,tick,stopDist,multiplier,liveCount}:KeltnerSnapshot =
+      JSON.parse(intent.context_json).keltner;
+    const symbol=intent.symbol, side=setup.side!, contract=symbol+"_USDT", maxNotional=equity*0.30;
+    const request=JSON.parse(intent.request_json);
+    if (intent.action!=="open" || (intent.order_id && intent.order_id!==orderId) || request.contract!==contract ||
+        request.tif!=="ioc" || request.reduceOnly || request.clientOrderId!==intent.client_order_id ||
+        Math.sign(request.size)!==(side==="long"?1:-1) || !(filledQty>0 && filledQty<=Math.abs(request.size)+1e-10))
+      throw Error("4H IOC order mismatch");
+    const startTime=Date.parse(intent.created_at)-120000, endTime=Date.now()+5000;
+    const fills=await client.getExecutionFills(contract,{startTime,endTime,expectedOrder:{id:orderId,quantity:filledQty}});
+    const entry=proveOpeningFills(fills,{orderId,contract,side,startTime,endTime,filledSize:filledQty});
+    const fillPrice=entry.price,totalFee=entry.fee;
+    if (side==="long" ? fillPrice>request.price+1e-9 : fillPrice<request.price-1e-9) throw Error("4H IOC price mismatch");
     const finalStopRaw = side === "long" ? fillPrice - stopDist : fillPrice + stopDist;
     const finalStop = tick > 0
       ? alignOrderPrice(finalStopRaw, tick, side === "long" ? "down" : "up")
       : finalStopRaw;
-    const actualMargin = Number(((filledQty * rules.multiplier * fillPrice) / leverage).toFixed(2));
-    const actualRiskUsd = Number((filledQty * rules.multiplier * Math.abs(fillPrice - finalStop)).toFixed(4));
-    const exchange = getExchangeType();
+    const actualMargin = Number(((filledQty * multiplier * fillPrice) / leverage).toFixed(2));
+    const actualRiskUsd = Number((filledQty * multiplier * Math.abs(fillPrice - finalStop)).toFixed(4));
+    const exchange = assertQuantEnvironment(intent.execution,intent.environment).exchange;
     const positionUid = `${symbol}-${side}-medium_term-${orderId}`;
     const exchangePosKey = buildExchangePositionKey({ exchange, symbol, side });
-    const openedAt = getChinaTimeISO();
+    const openedAt = getChinaTimeISO(entry.openedAt);
 
     const intentNote = JSON.stringify({
       midTermTrend4h: {
@@ -1553,52 +1570,82 @@ async function executeMidTerm4hKeltnerEntry(
       summary: setup.reason,
     });
 
+    if (!(finalStop>0 && (side==="long"?finalStop<fillPrice:finalStop>fillPrice))) throw Error("4H invalid stop");
+    const exposure = poolExchangeState(await client.getPositions(2,{forceRefresh:true}),symbol,side);
     const tx = await db.transaction("write");
+    let replay = false;
     try {
-      await tx.execute({
-        sql: `INSERT INTO positions(
+      const current = (await tx.execute({sql:"SELECT * FROM quant_order_intents WHERE client_order_id=?",args:[intent.client_order_id]})).rows[0];
+      if (current?.status!=="accounting" || current.order_id!==orderId || current.environment!==intent.environment ||
+          current.context_json!==intent.context_json || current.request_json!==intent.request_json) throw Error("4H intent changed");
+      const saved = (await tx.execute({sql:"SELECT * FROM trades WHERE symbol=? AND order_id=?",args:[symbol,orderId]})).rows;
+      replay = saved.length>0;
+      if (replay) {
+        const t = saved[0];
+        if (saved.length!==1 || t.position_uid!==positionUid || t.type!=="open" || t.side!==side ||
+            t.status!=="filled" || Number(t.quantity)!==filledQty || Number(t.price)!==fillPrice)
+          throw Error("4H fill ownership conflict");
+      } else {
+        const priceTol = Math.max(1e-10, Math.abs(fillPrice) * 1e-8, tick > 0 ? tick * 0.51 : 0);
+        if (!poolNear(exposure.quantity,filledQty) || Math.abs(exposure.price - fillPrice) > priceTol || Math.abs(exposure.leverage - leverage) > 1e-6)
+          throw Error("4H exchange position not yet verified");
+        const active = await tx.execute({sql:"SELECT 1 FROM positions WHERE symbol=? AND ABS(quantity)>0",args:[symbol]});
+        if (active.rows.length) throw Error("4H position ownership conflict");
+        await tx.execute({
+          sql: `INSERT INTO positions(
           position_uid, exchange, exchange_position_key, symbol, quantity, entry_price, current_price,
           liquidation_price, unrealized_pnl, leverage, side, profit_target, stop_loss, entry_order_id,
           opened_at, risk_usd, time_horizon, risk_profile, source, opened_strategy, intent_note
-        ) VALUES(?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        args: [
-          positionUid, exchange, exchangePosKey, symbol, filledQty, fillPrice, fillPrice,
-          leverage, side, null, finalStop, orderId,
-          openedAt, actualRiskUsd, "medium_term", "medium_term",
-          "midterm_4h_trend", MIDTERM_4H_KELTNER_STRATEGY, intentNote,
-        ],
-      });
-      await tx.execute({
-        sql: `INSERT INTO trades(
+          ) VALUES(?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          args: [
+            positionUid, exchange, exchangePosKey, symbol, filledQty, fillPrice, fillPrice,
+            leverage, side, null, finalStop, orderId,
+            openedAt, actualRiskUsd, "medium_term", "medium_term",
+            "midterm_4h_trend", MIDTERM_4H_KELTNER_STRATEGY, intentNote,
+          ],
+        });
+        await tx.execute({
+          sql: `INSERT INTO trades(
           order_id, symbol, position_uid, time_horizon, risk_profile, side, type, price, quantity, leverage, fee, timestamp, status
-        ) VALUES(?,?,?,?,?,?,'open',?,?,?,?,?,'filled')`,
-        args: [
-          orderId, symbol, positionUid, "medium_term", "medium_term",
-          side, fillPrice, filledQty, leverage, totalFee, openedAt,
-        ],
-      });
+          ) VALUES(?,?,?,?,?,?,'open',?,?,?,?,?,'filled')`,
+          args: [
+            orderId, symbol, positionUid, "medium_term", "medium_term",
+            side, fillPrice, filledQty, leverage, totalFee, openedAt,
+          ],
+        });
+      }
+      for (const fill of entry.fills) {
+        const prior=(await tx.execute({sql:"SELECT * FROM quant_exchange_fills WHERE environment=? AND contract=? AND fill_id=?",
+          args:[intent.environment,contract,fill.id]})).rows[0];
+        if (replay) {
+          if (!prior || prior.position_uid!==positionUid || prior.order_id!==orderId || prior.payload!==JSON.stringify(fill))
+            throw Error("4H replay evidence mismatch");
+        } else {
+          if (prior) throw Error("4H fill already attributed");
+          await tx.execute({sql:`INSERT INTO quant_exchange_fills(environment,contract,fill_id,position_uid,order_id,payload,timestamp,risk_profile,type,pnl)
+            VALUES(?,?,?,?,?,?,?,'medium_term','open',NULL)`,
+            args:[intent.environment,contract,fill.id,positionUid,orderId,JSON.stringify(fill),fill.timestamp]});
+        }
+      }
+      await stampTradeAttribution(tx,{orderId,positionUid,type:"open",orderSource:"midterm_4h_trend",openedStrategy:MIDTERM_4H_KELTNER_STRATEGY});
+      await writeKeltnerOutcome(tx,intent,"keltner_filled",orderId,fillPrice,finalStop,filledQty);
       await tx.commit();
     } catch (txErr) {
       await tx.rollback().catch(() => {});
       throw txErr;
     }
-    await stampTradeAttribution(db, {
-      orderId,
-      positionUid,
-      type: "open",
-      orderSource: "midterm_4h_trend",
-      openedStrategy: MIDTERM_4H_KELTNER_STRATEGY,
-    });
+    finally { tx.close(); }
 
     // Immediately sync Binance native STOP_MARKET protection
     try {
       await ensureNativeProtection(db, client);
     } catch (nativeErr: any) {
+      await latchAccountHalt(db,`keltner_protection:${symbol}:${orderId}`,true);
       logger.error({ symbol, orderId, err: String(nativeErr) }, "4H Keltner 开仓后即时同步原生止损失败（下轮风控将立即重试）");
     }
 
     // Record unified sizing & decision audit
-    try {
+    if (!replay) try {
       const envId = quantEnvironment().id;
       const sizing = calculateEntrySizing({
         equity,
@@ -1637,7 +1684,7 @@ async function executeMidTerm4hKeltnerEntry(
           `【4H Keltner 突破开仓】${symbol} ${side === "long" ? "做多" : "做空"} ${leverage}x @ ${fillPrice.toFixed(4)}\n初始止损: ${finalStop.toFixed(4)} · Chandelier ${setup.trailAtrMult ?? 2.8}×ATR 移动止盈\n理由: ${setup.reason}`,
           JSON.stringify([{ action: "open_position", strategy: MIDTERM_4H_KELTNER_STRATEGY, symbol, side, price: fillPrice, stopLoss: finalStop, orderId }]),
           equity,
-          livePositions.length + 1,
+          liveCount + 1,
         ],
       });
     } catch (auditErr) {
@@ -1645,6 +1692,7 @@ async function executeMidTerm4hKeltnerEntry(
     }
 
     clearMonitoringCache(contract);
+    await updateQuantOrder(db,intent.client_order_id,"completed",orderId);
     return {
       success: true,
       orderId,
@@ -1655,18 +1703,6 @@ async function executeMidTerm4hKeltnerEntry(
       leverage,
       message: `4H Keltner 突破 IOC 已成交 @ ${fillPrice.toFixed(4)} (${leverage}x, SL=${finalStop.toFixed(4)}, Chandelier ${setup.trailAtrMult ?? 2.8}×ATR)`,
     };
-  } catch (err: any) {
-    return {
-      success: false,
-      reasonCode: "keltner_exec_error",
-      message: err?.message || String(err),
-    };
-  } finally {
-    if (admission) {
-      await admission.release().catch(() => {});
-    }
-    execRelease?.();
-  }
 }
 
 export async function initMidTermTrendStorage(db: Client = defaultDb): Promise<void> {
@@ -1846,16 +1882,20 @@ export async function runMidTerm4hTrendScan(
     process.env.MIDTERM_4H_TREND_SYMBOLS || DEFAULT_MIDTERM_4H_SYMBOLS,
   );
   const configuredSymbols = parseConfiguredSymbols(symbolsRaw);
-  const { getSymbolFilterMode, getWhitelist, getBlacklist } = await import("../system/symbolRegistry");
-  const filterMode = await getSymbolFilterMode().catch(() => "whitelist" as const);
-  const whitelistSet = filterMode === "whitelist" ? new Set((await getWhitelist().catch(() => [])).map((s) => s.toUpperCase())) : null;
-  const blacklistSet = new Set((await getBlacklist().catch(() => [])).map((s) => s.toUpperCase()));
-  const symbols = configuredSymbols.filter((s) => {
-    if (blacklistSet.has(s)) return false;
-    if (whitelistSet && whitelistSet.size > 0 && !whitelistSet.has(s)) return false;
-    return true;
-  });
+  const { getAllowedSymbols } = await import("../system/symbolRegistry");
+  const allowed = new Set(await getAllowedSymbols());
   const envId = quantEnvironment().id;
+   const mode = await trendMode();
+   const pinned = await pinnedTrend(db,envId,barClose);
+   if (mode === "auto") {
+     await stageTrend(db,deps.client ?? createExchangeClient(),envId,now)
+       .catch(error=>logger.warn({error:String(error)},"4H 候选预选失败，保留当前周期快照"));
+   }
+   const initial = pinned ?? (mode === "auto"
+     ? (await rankedTrend(db,envId,barClose,allowed)).map(r=>r.symbol)
+     : configuredSymbols);
+   const symbols = initial.filter(s=>allowed.has(s) && s!=="BTC" && (mode==="auto" || configuredSymbols.includes(s)));
+   if (quantEnvironment().id !== envId) throw Error("4h_environment_changed");
 
   const existing = await db.execute({
     sql: "SELECT symbol FROM midterm_trend_events WHERE environment=? AND bar_close=? AND id LIKE 'mt4h:%'",
@@ -2162,14 +2202,14 @@ export async function runMidTerm4hTrendScan(
           openPositions.push({ contract: `${symbol}_USDT`, symbol, size: res.quantity || 1 });
           logger.info(`[4H Keltner 突破] 已成交: ${symbol} ${side.toUpperCase()} @ ${res.fillPrice} (${res.leverage}x, SL=${res.stopLoss}, orderId=${res.orderId})`);
         } else {
-          logger.info(`[4H Keltner 突破] ${symbol} 未成交/拦截: ${res.reasonCode} - ${res.message}`);
+          logger.info(`[4H Keltner 突破] ${symbol} 执行回执: ${res.reasonCode} - ${res.message}`);
         }
         await db.execute({
           sql: `INSERT OR IGNORE INTO midterm_trend_events(
             id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
           args: [
-            eventId, envId, symbol, barClose, res.success ? "keltner_filled" : `blocked:${res.reasonCode || "rejected"}`,
+            eventId, envId, symbol, barClose, res.success ? "keltner_filled" : res.reasonCode==="receipt_pending" ? "receipt_pending" : `blocked:${res.reasonCode || "rejected"}`,
             side, res.fillPrice ?? refPx, res.stopLoss ?? refSl, null,
             res.message, JSON.stringify({ metrics: metricsPayload, orderResult: res }), nowIso,
           ],
@@ -2281,7 +2321,7 @@ export async function runMidTerm4hTrendScan(
           id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
         args: [
-          eventId, envId, symbol, barClose, res.success ? "placed" : `blocked:${res.reasonCode || "rejected"}`,
+          eventId, envId, symbol, barClose, res.success ? "placed" : res.state==="reconciling"?"receipt_pending":`blocked:${res.reasonCode || "rejected"}`,
           setup.side!, res.limitPrice ?? setup.limitPrice!, res.stopLoss ?? setup.stopLoss!, setup.takeProfit!,
           res.message, JSON.stringify({ metrics: metricsPayload, orderResult: res }), nowIso,
         ],
@@ -2340,6 +2380,8 @@ export interface MidTerm4hStatusSnapshot {
   environment: string;
   exchange: string;
   config: {
+    poolMode:"auto"|"fixed";
+    selectedSymbols:string[];
     symbols: string[];
     riskPercent: number;
     maxConcurrent: number;
@@ -2528,15 +2570,15 @@ export async function getMidTerm4hTrendStatus(
   });
   if (Number(latestRes.rows[0]?.max_bar) > 0) {
     latestBarClose = Number(latestRes.rows[0].max_bar);
-  } else {
-    const anyRes = await db.execute("SELECT environment, bar_close FROM midterm_trend_events ORDER BY bar_close DESC LIMIT 1");
-    if (anyRes.rows[0] && Number(anyRes.rows[0].bar_close) > 0) {
-      latestBarClose = Number(anyRes.rows[0].bar_close);
-      queryEnv = String(anyRes.rows[0].environment || envId);
-    }
   }
+   const poolMode = await trendMode();
+   const {getAllowedSymbols}=await import("../system/symbolRegistry");
+   const permitted = new Set(await getAllowedSymbols().catch(()=>[] as string[]));
+   const pinned = await pinnedTrend(db,envId,nextBarClose-FOUR_HOURS_MS);
+   const watched = poolMode==="fixed"?symbols:pinned??[];
+   const selectedSymbols = watched.filter(s=>s!=="BTC" && permitted.has(s) && (!pinned || pinned.includes(s)));
 
-  const bySymbol = new Map<string, MidTerm4hSymbolStatus>();
+   const bySymbol = new Map<string, MidTerm4hSymbolStatus>();
   let btcEma20: number | null = null;
   let btcEma50: number | null = null;
   let btc1dEma20: number | null = null;
@@ -2577,25 +2619,22 @@ export async function getMidTerm4hTrendStatus(
     }
   }
 
-  const symbolsStatus: MidTerm4hSymbolStatus[] = symbols.map((sym) => {
-    const found = bySymbol.get(sym);
+  const symbolsStatus: MidTerm4hSymbolStatus[] = watched.map((sym) => {
+     const blocked = !permitted.has(sym) || sym==="BTC";
+     const found = !blocked && enabled && selectedSymbols.includes(sym) && latestBarClose===nextBarClose-FOUR_HOURS_MS && bySymbol.get(sym);
     if (found) return found;
     return {
       symbol: sym,
-      status: "pending",
+      status: !enabled?"disabled":blocked?"excluded":!selectedSymbols.includes(sym)?"not_selected":"pending",
       side: null,
       limitPrice: null,
       stopLoss: null,
       takeProfit: null,
-      reason: enabled ? "等待下一根 4H 收盘扫描" : "引擎已停用",
+      reason: !enabled?"引擎已停用":blocked?"未通过全局范围或合约检查":!selectedSymbols.includes(sym)?"本轮未入选":"等待下一根 4H 收盘扫描",
       createdAt: null,
       metrics: parseDetailsMetrics(null),
     };
   });
-  for (const [sym, item] of bySymbol.entries()) {
-    if (!symbols.includes(sym)) symbolsStatus.push(item);
-  }
-
   const btcMacro: MidTerm4hStatusSnapshot["btcMacro"] = {
     ema20: btcEma20,
     ema50: btcEma50,
@@ -2719,6 +2758,7 @@ export async function getMidTerm4hTrendStatus(
     environment: envId,
     exchange,
     config: {
+      poolMode, selectedSymbols,
       symbols,
       riskPercent,
       maxConcurrent,

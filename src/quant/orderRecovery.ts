@@ -39,6 +39,11 @@ async function finishActionIntent(db: Client, context: QuantOrderContext, status
 }
 
 async function auditRecoveredOpen(db: Client, intent: QuantOrderIntent, context: QuantOrderContext, status: "opened" | "blocked", result: Record<string, unknown>) {
+  if (context.keltner) {
+    const {writeKeltnerOutcome}=await import("../services/midTermTrendEngine");
+    await writeKeltnerOutcome(db,intent,result.orderId?"blocked:ioc_unfilled":"blocked:not_submitted",result.orderId as string|undefined);
+    return;
+  }
   if (!context.signal || !context.config) return;
   let note: any; try { note = JSON.parse(context.intentNote || "{}").multiQuant; } catch {}
   const signal = context.signal;
@@ -179,12 +184,12 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         if(intent.action!=="open") throw new Error("加仓恢复动作与日志不一致");
         validatePositionAddition(context,request,intent.environment,intent.symbol);
       }
-      if (!cycleOwner && !context.positionPool && !context.emergencyPool && !context.positionAddition && !context.multiTargetExit && !context.legacyClose) {
+      if (!cycleOwner && !context.positionPool && !context.emergencyPool && !context.positionAddition && !context.multiTargetExit && !context.keltner && !context.legacyClose) {
         const binding = await db.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'");
         if (JSON.parse(String(binding.rows[0]?.value)).id !== intent.environment) throw new Error("订单恢复账户与账本绑定不一致");
       }
       environmentValid = true;
-      if (intent.action === "open" && context.signal && !context.positionAddition)
+      if (intent.action === "open" && (context.signal || context.keltner) && !context.positionAddition)
         openingHaltReason = `unknown_open_order:${intent.symbol}:${intent.client_order_id}`;
       const batch = await recoverEmergencyPoolBatch(db,client,intent,(tx,context,orderId)=>finishActionIntent(tx,context,'committed',orderId));
       if (batch) {
@@ -250,6 +255,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         catch (error) { await latchAccountHalt(db, `legacy_close_protection:${intent.symbol}:${String(error)}`, true); }
         results.push({ id: intent.client_order_id, status: "completed" });
         continue;
+      }
+      if (context.keltner) {
+        const {settleKeltnerEntry}=await import("../services/midTermTrendEngine");
+        await settleKeltnerEntry(db,client,intent,orderId,parsed.filledSize);
+        results.push({id:intent.client_order_id,status:"completed"});continue;
       }
       if(context.multiTargetExit) {
         await settleMultiTargetPoolExit(db,client,intent,orderId,parsed.filledSize);
