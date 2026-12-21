@@ -711,7 +711,7 @@ export function runMultiQuant(markets: { symbol: string }[], options: { selectUn
     };
     // Overlap public history reads for the unified pool. Keep evaluation and entry serial.
     const sharedLookahead = options.selectUniverse && environment.exchange !== "binance" && c.timeframe === "15m";
-    const prefetchHistory = sharedLookahead || timingProbe || (environment.exchange === "binance" && c.execution === "live" &&
+    const prefetchHistory = sharedLookahead || timingProbe || (environment.exchange === "binance" && c.execution !== "paper" &&
       c.timeframe === "15m");
     const lookaheadCurrent = () => entryAllowed() && !marketDeadline?.aborted &&
       environment.id === quantEnvironment().id && forecastSource === quantSimulationSource();
