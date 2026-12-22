@@ -1317,11 +1317,27 @@ export class BinanceClient {
     return (await this.getProtectiveStop(contract, orderId))?.active === true;
   }
 
+  // A triggering conditional is neither cancellable protection nor proof of a fill.
+  // Poll only the same algo ID. Never replay the order or accept a different contract.
+  private async readTriggerTransition(row: any, contract: string, orderId: string) {
+    const clientId = row.clientAlgoId;
+    for (const delay of [200, 400, 800, 1200]) {
+      if (row.algoStatus !== "TRIGGERING" && row.algoStatus !== "TRIGGERED") break;
+      if (row.symbol !== this.toBinanceSymbol(contract) || exchangeIdentifier(row.algoId) !== orderId)
+        throw new Error("Binance 触发中的保护单归属不一致");
+      await new Promise(resolve => setTimeout(resolve, delay));
+      row = await this.signedFetch("/fapi/v1/algoOrder", { algoId: orderId }, "GET");
+      if ((clientId && row.clientAlgoId !== clientId) || !["TRIGGERING","TRIGGERED","FINISHED"].includes(row.algoStatus))
+        throw new Error("Binance 保护单触发状态异常");
+    }
+    return binanceProtectiveStop(row, contract, orderId);
+  }
+
   async getProtectiveStop(contract: string, orderId: string) {
     for (let attempt = 0; ; attempt++) {
       try {
         const result = await this.signedFetch("/fapi/v1/algoOrder", { algoId: orderId }, "GET");
-        return binanceProtectiveStop(result, contract, orderId);
+        return await this.readTriggerTransition(result, contract, orderId);
       } catch (error) {
         const missing = binanceLookupMissing(error, "/fapi/v1/algoOrder");
         if (!missing && !(error instanceof ExchangeReadUnavailableError)) throw error;
@@ -1481,7 +1497,7 @@ export class BinanceClient {
     try {
       const result = await this.signedFetch("/fapi/v1/algoOrder", { clientAlgoId: clientOrderId }, "GET");
       if (result.clientAlgoId !== clientOrderId) throw new Error("Binance 保护单客户端标识不一致");
-      return binanceProtectiveStop(result, contract, exchangeIdentifier(result.algoId));
+      return await this.readTriggerTransition(result, contract, exchangeIdentifier(result.algoId));
     } catch (error) {
       if (!binanceLookupMissing(error, "/fapi/v1/algoOrder") && !(error instanceof ExchangeReadUnavailableError)) throw error;
       return this.readProtectiveStopHistory(contract, "clientAlgoId", clientOrderId, error);

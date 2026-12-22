@@ -426,6 +426,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     let checkedRows: Array<Record<string, any>> = [];
     let verifiedStop: { id: string; price: number; details: ProtectiveStopDetails } | undefined;
     let wroteExchange = false;
+    let flatAfterTrigger = false;
     const readWithTransientRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
       try {
         return await fn();
@@ -532,6 +533,24 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         }
       }
       const current = state.id ? await readWithTransientRetry(() => client.getProtectiveStop!(contract, state.id)) : null;
+      if (!opening && !wroteExchange && environment.startsWith("binance:") &&
+          current && !current.active && (current.execution || current.unresolvedTrigger)) {
+        if (current.id !== state.id || current.contract !== contract || current.side !== side ||
+            !current.stopMarket || !current.closeAll || !current.reduceOnly || !current.markPrice)
+          throw new Error("触发止损与跟踪仓位不一致");
+        // A stop may execute after the initial position snapshot. Keep the pointer
+        // for exit accounting. Never replace the stop from that obsolete snapshot.
+        for (let pass = 0; pass < 2; pass++) {
+          const fresh = await client.getPositions(2, { forceRefresh: true });
+          validateExchangePositions(fresh);
+          if (fresh.some(row => Number(row.size) !== 0 && (typeof row.contract !== "string" ||
+              !/^[A-Z0-9]+_USDT$/.test(row.contract) || row.contract === contract)))
+            throw new Error("止损触发后未确认空仓，需核对保护与成交");
+        }
+        flatAfterTrigger = true;
+        logger.info({ contract, side, orderId: state.id }, "原生止损触发后两次确认空仓，保留成交核对记录");
+        return;
+      }
       if (matchesTarget(current)) { await accept(current!); return; }
       const adoptOrAmend = async (existing: ProtectiveStopDetails | null) => {
         if (!existing) return false;
@@ -704,6 +723,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     })();
     try {
       await task;
+      if (flatAfterTrigger) continue;
       if (opening && !verifiedStop) throw new Error("验证单尚未取得原生止损生效证据");
       await recordQuantProtection(db, checkedRows, { contract, side, startedAt, stop: verifiedStop });
     } catch (error) {
