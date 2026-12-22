@@ -156,7 +156,10 @@ export async function recordPlan(
 					: "orderId" in a ? "order:" + a.orderId : "candidate:" + a.candidateId;
 			const bound =
 				"positionUid" in a
-					? v.exits.find((x) => x.uid === a.positionUid)
+					? (v.exits.find((x) => x.uid === a.positionUid) ??
+						v.stopTightens.find((x) => x.uid === a.positionUid) ??
+						v.adds.find((x) => x.uid === a.positionUid) ??
+						null)
 					: a.action === "select"
 						? v.entry?.sizing
 						: null;

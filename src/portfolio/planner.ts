@@ -6,10 +6,12 @@ import { allocate, digest } from "./policy";
 const id = z.string().min(1).max(192);
 const review = z.strictObject({
 	positionUid: id,
-	action: z.enum(["hold", "reduce", "close"]),
+	action: z.enum(["hold", "reduce", "close", "tighten_stop", "add"]),
 	thesis: z.enum(["intact", "weakening", "invalidated", "unknown"]),
 	evidenceIds: z.array(id).length(1),
 	reduction: z.enum(["quarter", "half"]).optional(),
+	stopTier: z.enum(["breakeven", "lock_0_5r", "lock_1r", "structure"]).optional(),
+	addScale: z.enum(["quarter", "half"]).optional(),
 });
 const choice = z.strictObject({
 	candidateId: id,
@@ -122,8 +124,8 @@ export function portfolioPrompt(
 		] : []),
 		...(s.policy.waitRecheck && /^\d+$/.test(s.cycle) ? ["仅当价格向有利方向回调后值得重新判断时，nextReviewRuleId 才选择一个 wait 的 ruleId，否则填 periodic。复评将读取新行情并重新核验预算。"] : []),
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。universe 中的 htf（4H RSI14 rsi4h 与近 10 日区间分位 rangePos10d，0=低点/1=高点）、microstructure（动态成交量分布 vp 的价值区位置/迁移/冻结区接纳或拒绝事件，以及主动成交 flow 的失衡度/CVD背离）以及可选 optionsMacro（BTC/ETH 期权 ATM IV、RR25 偏度、MaxPain、PCR 与 OI 墙）均为客观背景参考证据，缺失不等于零，不得按期权墙单凭推断方向，禁止与收益率或扫描信号重复计票。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
-		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。hold 总可选，weakening 或 invalidated 可 reduce（仅此时附 reduction 为 quarter 或 half），仅 invalidated 可 close。",
-		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause、减仓或平仓时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
+		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。你可以自主管理在持组合仓位（均受快照 profitControls 硬护栏约束）：(1) hold 总可选；(2) reduce（必填 reduction 为 quarter=25% 或 half=50%）：当 thesis 为 weakening/invalidated，或 profitControls.canProfitReduce=true（浮盈≥1R 分批止盈）时可选；(3) close：当 thesis=invalidated，或 profitControls.canProfitClose=true（浮盈≥1.8R 出现见顶/背离/趋势衰竭时提前全平，不必死等 3R）时可选；(4) tighten_stop（必填 stopTier）：仅当 profitControls.stopTargets 非空且 stopTier 为其中列出的 tier（如 breakeven/lock_0_5r/lock_1r/structure）时可选，用于收紧止损或推保本；(5) add（必填 addScale 为 quarter 或 half）：仅当 stance=normal、profitControls.addOption 存在且 addScale 在 addOption.scales 中时可选，用于顺势浮盈金字塔加仓（系统将同步把原生止损抬高至 addOption.newStop 控制净风险），整轮最多 1 笔 add 且不可与 reduce/close 同轮触发。非对应动作禁止携带 reduction/stopTier/addScale。",
+		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause 或任意非 hold 持仓动作（reduce/close/tighten_stop/add）时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		s.policy.resting
 			? "select 默认 execution=ioc（保护限价立即成交，适合动量清晰且点差紧凑时）；但若候选带有 gtxOnly=true（大周期接近 10 日顶/底预警区，禁止市价追单），select 时必须显式填写 execution=gtx，严禁使用 ioc。当唯一最强的候选预算通过、趋势/相对强弱或信号优势明确、且你仅担心现价追高/追空而希望等待小幅回调时，只要该候选提供了 makerPrice，应优先对该唯一最强候选选择 action=select 并填 execution=gtx（系统以 makerPrice 挂出 90 分钟被动限价单，到期自动撤单），不要仅因想等回调而反复输出 wait 空等；但其他次优候选即使同样提供了 makerPrice 且预算通过，也必须填 wait 或 reject（例如 reasonCode=risk 或 no_slot），严禁同时 select 两个及以上候选。只有在方向结构尚未确认或点差/证据本身不足时才用 wait（wait 不发单）。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
 			: "本轮禁止挂单，不填 execution 和 orderReviews。",
@@ -204,11 +206,14 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 					const obj: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
 					if (obj.orderReviews === null) delete obj.orderReviews;
 					if (Array.isArray(obj.reviews)) {
-						obj.reviews = obj.reviews.map((r: any) =>
-							r && typeof r === "object" && !Array.isArray(r) && (r.reduction === null || r.reduction === "")
-								? (({ reduction: _omitted, ...rest }) => rest)(r)
-								: r,
-						);
+						obj.reviews = obj.reviews.map((r: any) => {
+							if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+							const copy: Record<string, unknown> = { ...r };
+							for (const k of ["reduction", "stopTier", "addScale"] as const) {
+								if (copy[k] === null || copy[k] === "") delete copy[k];
+							}
+							return copy;
+						});
 					}
 					if (Array.isArray(obj.choices)) {
 						obj.choices = obj.choices.map(normalizeChoice);
@@ -249,27 +254,115 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		throw Error("order_scope");
 	const changes = orderReviews.filter(o => o.action !== "keep");
 	if (changes.length > 1 || (changes.length && s.reviewSignals)) throw Error("order_scope");
-	const exits = [];
+	const exits: Array<{
+		uid: string;
+		fingerprint: string;
+		percentage: number;
+		reason: string;
+	}> = [];
+	const stopTightens: Array<{
+		uid: string;
+		symbol: string;
+		side: "long" | "short";
+		fingerprint: string;
+		tier: "breakeven" | "lock_0_5r" | "lock_1r" | "structure";
+		targetStop: number;
+	}> = [];
+	const adds: Array<{
+		uid: string;
+		symbol: string;
+		side: "long" | "short";
+		fingerprint: string;
+		scale: "quarter" | "half";
+		quantity: number;
+		margin: number;
+		risk: number;
+		entry: number;
+		newStop: number;
+		leverage: number;
+		layer: number;
+		groupUsed: number;
+	}> = [];
 	for (const r of plan.reviews) {
 		const p = expected.find((p) => p.uid === r.positionUid)!;
+		const pc = p.profitControls;
 		if (
 			r.evidenceIds[0] !== p.evidenceId ||
 			r.thesis !== p.exitEvidence ||
 			(r.action === "reduce") !== !!r.reduction ||
-			(r.action === "close" && r.thesis !== "invalidated") ||
-			(r.action === "reduce" &&
-				r.thesis !== "invalidated" &&
-				r.thesis !== "weakening")
+			(r.action === "tighten_stop") !== !!r.stopTier ||
+			(r.action === "add") !== !!r.addScale
 		)
 			throw Error("exit_evidence");
-		if (r.action !== "hold")
+		if (r.action === "close") {
+			if (r.thesis !== "invalidated" && pc?.canProfitClose !== true)
+				throw Error("exit_evidence");
 			exits.push({
 				uid: p.uid,
 				fingerprint: p.fingerprint,
-				percentage:
-					r.action === "close" ? 100 : r.reduction === "half" ? 50 : 25,
+				percentage: 100,
+				reason:
+					r.thesis === "invalidated"
+						? "portfolio_invalidated"
+						: "portfolio_profit_close",
 			});
+		} else if (r.action === "reduce") {
+			if (
+				r.thesis !== "invalidated" &&
+				r.thesis !== "weakening" &&
+				pc?.canProfitReduce !== true
+			)
+				throw Error("exit_evidence");
+			exits.push({
+				uid: p.uid,
+				fingerprint: p.fingerprint,
+				percentage: r.reduction === "half" ? 50 : 25,
+				reason:
+					r.thesis === "invalidated" || r.thesis === "weakening"
+						? "portfolio_" + r.thesis
+						: "portfolio_profit_take",
+			});
+		} else if (r.action === "tighten_stop") {
+			const matched = pc?.stopTargets?.find((t) => t.tier === r.stopTier);
+			if (!matched) throw Error("exit_evidence");
+			stopTightens.push({
+				uid: p.uid,
+				symbol: p.symbol,
+				side: p.side,
+				fingerprint: p.fingerprint,
+				tier: matched.tier,
+				targetStop: matched.price,
+			});
+		} else if (r.action === "add") {
+			const opt = pc?.addOption;
+			const slice = opt?.scales?.[r.addScale!];
+			if (
+				plan.stance !== "normal" ||
+				s.blocks.length > 0 ||
+				Boolean(s.reviewSignals) ||
+				!opt ||
+				!slice
+			)
+				throw Error("exit_evidence");
+			adds.push({
+				uid: p.uid,
+				symbol: p.symbol,
+				side: p.side,
+				fingerprint: p.fingerprint,
+				scale: r.addScale!,
+				quantity: slice.quantity,
+				margin: slice.margin,
+				risk: slice.risk,
+				entry: opt.entry,
+				newStop: opt.newStop,
+				leverage: opt.leverage,
+				layer: opt.layer,
+				groupUsed: opt.groupUsed,
+			});
+		}
 	}
+	if (adds.length > 1 || (adds.length > 0 && exits.length > 0))
+		throw Error("exit_evidence");
 	for (const c of plan.choices) {
 		const candidate = s.candidates.find((q) => q.id === c.candidateId)!;
 		if (c.execution && c.action !== "select") throw Error("entry_method");
@@ -292,11 +385,20 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 	const decision = {
 		plan,
 		exits,
+		stopTightens,
+		adds,
 		waits: plan.choices.filter((c) => c.action === "wait"),
 		planHash: digest(plan),
 	};
 	if (!selected.length) return { ...decision, entry: null };
-	if (managed.length || exits.length || s.blocks.length) throw Error("entry_blocked");
+	if (
+		managed.length ||
+		exits.length ||
+		stopTightens.length ||
+		adds.length ||
+		s.blocks.length
+	)
+		throw Error("entry_blocked");
 	const c = s.candidates.find((c) => c.id === selected[0].candidateId)!;
 	if (s.signalBatch || s.reviewSignals) {
 		const evidence = (s.signalBatch?.signals ?? s.reviewSignals)?.find(e => e.signalId === c.signalId);

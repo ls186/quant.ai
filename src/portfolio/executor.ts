@@ -5,7 +5,7 @@ import {
 	positionFingerprint,
 	type DispatchOutcome,
 } from "../services/decisionDispatch";
-import { getAccountHalt, latchAccountHalt } from "../services/accountSafety";
+import { getAccountHalt, latchAccountHalt, assertAccountRiskIncreaseAllowed } from "../services/accountSafety";
 import { evaluateCurrentEventRisk } from "../services/eventRiskOverlay";
 import {
 	getAiLoopMaxLeverage,
@@ -20,10 +20,16 @@ import {
 	requireDecisionExecutionState,
 } from "../utils/decisionExecutionContext";
 import { OrderNotSubmittedError } from "../services/orderSubmissionError";
-import { portfolioApproval, portfolioExitCheck } from "./admission";
+import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { assertCryptoCrossEngineRiskBudget, submitManagedCryptoOrder } from "../services/cryptoOrderGateway";
+import { freezePositionPoolSnapshot, poolPositions } from "../quant/positionPoolProof";
+import { pendingQuantOrders } from "../quant/orderJournal";
+import { settlePositionAddition, finalizePositionAddition } from "../quant/positionAddition";
+import { readContractQuantityRules } from "../utils/orderUtils";
+import { acquireAdmission, portfolioApproval, portfolioExitCheck } from "./admission";
 import { readBook, exitPermission } from "./capture";
 import { dayLoss } from "./loss";
-import { allocate, computePortfolioFallbackTakeProfit } from "./policy";
+import { allocate, allocateAddition, computePortfolioFallbackTakeProfit } from "./policy";
 import { adjudicate, type Verdict } from "./planner";
 import {
 	assertRevision,
@@ -418,7 +424,11 @@ export async function executePortfolio(
 	await assertBookUnchanged(
 		db,
 		s,
-		v.exits.map((exit) => s.holdings.find((h) => h.uid === exit.uid)!.symbol),
+		[
+			...v.exits.map((exit) => s.holdings.find((h) => h.uid === exit.uid)!.symbol),
+			...v.stopTightens.map((st) => st.symbol),
+			...v.adds.map((ad) => ad.symbol),
+		],
 	);
 	for (const review of v.plan.orderReviews ?? []) {
 		if (review.action === "keep") continue;
@@ -464,7 +474,7 @@ export async function executePortfolio(
 			tradeExitContext.run(
 				{
 					source: "unified_position_review",
-					reason: "portfolio_" + p.exitEvidence,
+					reason: exit.reason,
 					metadata: { cycle: s.snapshotId },
 					positionBasis: {
 						positionUid: p.uid,
@@ -551,6 +561,452 @@ export async function executePortfolio(
 		if (!verified) {
 			complete = false;
 			break;
+		}
+	}
+	if (complete) {
+		for (const tighten of v.stopTightens) {
+			const p = s.holdings.find((h) => h.uid === tighten.uid)!;
+			const target = "position:" + p.uid;
+			const attempt = await db.execute({
+				sql: "UPDATE ai_portfolio_actions SET status='submitting',updated=? WHERE cycle_id=? AND target=? AND status='validated'",
+				args: [Date.now(), s.snapshotId, target],
+			});
+			if (!attempt.rowsAffected) throw Error("exit_consumed");
+			const releaseExec = tryAcquireTradeExecution(p.symbol, false);
+			if (!releaseExec) {
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status='rejected',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						JSON.stringify({ reasonCode: "execution_busy", tier: tighten.tier, targetStop: tighten.targetStop }),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+				continue;
+			}
+			let oldStop = Number(p.stop ?? 0);
+			let wroteDb = false;
+			try {
+				await check(false);
+				const current = (
+					await db.execute({
+						sql: "SELECT * FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0",
+						args: [p.uid],
+					})
+				).rows[0];
+				if (
+					!current ||
+					current.source !== "llm" ||
+					isPositionAutoManagePaused(current.intent_note) ||
+					positionFingerprint(current) !== tighten.fingerprint ||
+					!p.manageable
+				) {
+					throw new OrderNotSubmittedError("portfolio_exit_changed");
+				}
+				oldStop = Number(current.stop_loss ?? 0);
+				const long = p.side === "long";
+				const strictlyTighter =
+					!(oldStop > 0) ||
+					(long ? tighten.targetStop > oldStop + 1e-8 : tighten.targetStop < oldStop - 1e-8);
+				const contract = `${p.symbol}_USDT`;
+				const book = await client.getOrderBook(contract, 5);
+				const bid = Number(book?.bids?.[0]?.p ?? 0);
+				const ask = Number(book?.asks?.[0]?.p ?? 0);
+				const liveMark = bid > 0 && ask >= bid ? (bid + ask) / 2 : p.mark;
+				const safelyBuffered = long
+					? tighten.targetStop <= liveMark * 0.9985
+					: tighten.targetStop >= liveMark * 1.0015;
+				if (!strictlyTighter || !safelyBuffered) {
+					await db.execute({
+						sql: "UPDATE ai_portfolio_actions SET status='rejected',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+						args: [
+							JSON.stringify({
+								reasonCode: !strictlyTighter ? "stop_not_tighter" : "price_changed",
+								tier: tighten.tier,
+								oldStop,
+								targetStop: tighten.targetStop,
+								liveMark,
+							}),
+							Date.now(),
+							s.snapshotId,
+							target,
+						],
+					});
+					continue;
+				}
+				await db.execute({
+					sql: "UPDATE positions SET stop_loss=? WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0",
+					args: [tighten.targetStop, p.uid],
+				});
+				wroteDb = true;
+				const { ensureNativeProtection } = await import("../services/nativeProtection");
+				await ensureNativeProtection(db, client);
+				const refreshed = await readBook(db, client, s.environment, s.policy, Date.now());
+				const updated = refreshed.holdings.find((row) => row.uid === p.uid);
+				const stopVerified = Boolean(
+					updated &&
+						updated.protected &&
+						updated.stop !== null &&
+						Math.abs(updated.stop - tighten.targetStop) <= Math.max(tighten.targetStop * 1e-4, 1e-8),
+				);
+				if (!stopVerified) {
+					await latchAccountHalt(db, "portfolio_stop:" + p.uid);
+					await db.execute({
+						sql: "UPDATE ai_portfolio_actions SET status='check_required',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+						args: [
+							JSON.stringify({
+								tier: tighten.tier,
+								oldStop,
+								newStop: tighten.targetStop,
+								reasonCode: "stop_unverified",
+							}),
+							Date.now(),
+							s.snapshotId,
+							target,
+						],
+					});
+					complete = false;
+					break;
+				}
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						JSON.stringify({
+							tier: tighten.tier,
+							oldStop,
+							newStop: tighten.targetStop,
+							stopPrice: tighten.targetStop,
+						}),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+			} catch (err) {
+				if (wroteDb) {
+					await latchAccountHalt(db, "portfolio_stop:" + p.uid).catch(() => {});
+				}
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						wroteDb ? "check_required" : "rejected",
+						JSON.stringify({
+							tier: tighten.tier,
+							oldStop,
+							targetStop: tighten.targetStop,
+							reasonCode: err instanceof Error ? err.message : String(err),
+						}),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+				if (wroteDb) {
+					complete = false;
+					break;
+				}
+			} finally {
+				releaseExec();
+			}
+		}
+	}
+	if (complete) {
+		for (const add of v.adds) {
+			const p = s.holdings.find((h) => h.uid === add.uid)!;
+			const target = "position:" + p.uid;
+			const attempt = await db.execute({
+				sql: "UPDATE ai_portfolio_actions SET status='submitting',updated=? WHERE cycle_id=? AND target=? AND status='validated'",
+				args: [Date.now(), s.snapshotId, target],
+			});
+			if (!attempt.rowsAffected) throw Error("exit_consumed");
+			const releaseExec = tryAcquireTradeExecution(p.symbol, true);
+			if (!releaseExec) {
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status='rejected',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						JSON.stringify({ reasonCode: "execution_busy", scale: add.scale }),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+				continue;
+			}
+			let admission: Awaited<ReturnType<typeof acquireAdmission>> | undefined;
+			let intentId: string | undefined;
+			try {
+				await check(false);
+				const liveRisk = risk();
+				if (
+					!liveRisk ||
+					liveRisk.status !== "verified" ||
+					liveRisk.blockNew ||
+					liveRisk.basis !== s.account.basis ||
+					Date.parse(liveRisk.observedAt) > Date.now() ||
+					!(Date.now() - Date.parse(liveRisk.observedAt) < 30000) ||
+					(await getAccountHalt(db))
+				) {
+					throw new OrderNotSubmittedError("stale_account");
+				}
+				const event = await evaluateCurrentEventRisk("open", { client: db });
+				if (event?.action === "block") throw new OrderNotSubmittedError("event_blocked");
+				admission = await acquireAdmission(db, "portfolio_add");
+				const current = (
+					await db.execute({
+						sql: "SELECT * FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0",
+						args: [p.uid],
+					})
+				).rows[0];
+				if (
+					!current ||
+					current.source !== "llm" ||
+					isPositionAutoManagePaused(current.intent_note) ||
+					positionFingerprint(current) !== add.fingerprint ||
+					!p.manageable
+				) {
+					throw new OrderNotSubmittedError("portfolio_exit_changed");
+				}
+				const contract = `${p.symbol}_USDT`;
+				const [liveBookState, balance, ob, info, maxPositions, aiSlots, aiLeverage] =
+					await Promise.all([
+						readBook(db, client, s.environment, s.policy, Date.now()),
+						client.getFuturesAccount(),
+						client.getOrderBook(contract, 5),
+						client.getContractInfo(contract),
+						getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),
+						getAiLoopMaxPositions(),
+						getAiLoopMaxLeverage(),
+					]);
+				if (liveBookState.blocks.length) throw new OrderNotSubmittedError("book_changed");
+				const bid = Number(ob?.bids?.[0]?.p ?? 0);
+				const ask = Number(ob?.asks?.[0]?.p ?? 0);
+				if (!(bid > 0 && ask >= bid)) throw new OrderNotSubmittedError("price_changed");
+				const long = p.side === "long";
+				const liveEntry = long ? ask : bid;
+				const liveSpreadBps = ((ask - bid) * 20000) / (ask + bid);
+				const stopSafe = long
+					? add.newStop <= bid * 0.997 && add.newStop < liveEntry
+					: add.newStop >= ask * 1.003 && add.newStop > liveEntry;
+				if (!stopSafe || liveSpreadBps > s.policy.maxSpreadBps) {
+					throw new OrderNotSubmittedError("price_changed");
+				}
+				const rules = readContractQuantityRules(info, "market");
+				const liveCapacity =
+					Number((long ? ob.asks?.[0]?.s : ob.bids?.[0]?.s) ?? 0) *
+					liveEntry *
+					rules.multiplier;
+				const liveHolding = liveBookState.holdings.find((h) => h.uid === p.uid);
+				if (!liveHolding || !liveHolding.protected) {
+					throw new OrderNotSubmittedError("book_changed");
+				}
+				const liveBook = [...liveBookState.holdings, ...liveBookState.orders];
+				const liveOpt = allocateAddition(
+					s.policy,
+					{
+						...s.account,
+						dailyLoss: Math.max(
+							s.account.dailyLoss,
+							await dayLoss(db, s.environment, Date.now()),
+						),
+						equity: Math.min(s.account.equity, liveRisk.currentEquity!),
+						available: Number(balance.available),
+						maxPositions,
+						aiSlots,
+						aiLeverage,
+						held: liveBookState.holdings.length,
+						reserved: liveBookState.orders.length,
+						aiHeld: liveBookState.holdings.filter(
+							(h) => h.owner === "ai" || h.owner === "scanner",
+						).length,
+						aiReserved: liveBookState.orders.filter((o) => o.owner === "ai").length,
+						warn: liveRisk.warn || s.account.warn,
+						remainingLoss: liveRisk.remainingLossCapacity,
+					},
+					liveBook,
+					{
+						symbol: p.symbol,
+						side: p.side,
+						quantity: liveHolding.quantity,
+						notional: liveHolding.notional,
+						leverage: add.leverage,
+						addCount: Math.max(0, Math.floor(Number(current.pyramid_layer_index ?? 0))),
+					},
+					{
+						symbol: p.symbol,
+						side: p.side,
+						entry: liveEntry,
+						stop: add.newStop,
+						capacity: liveCapacity,
+						step: rules.step,
+						min: rules.min,
+						max: rules.max,
+						multiplier: rules.multiplier,
+						minNotional: Math.max(0, Number(info?.minNotional ?? info?.min_notional ?? 5)) || 5,
+						spreadBps: liveSpreadBps,
+					},
+					add.groupUsed,
+					2,
+				);
+				const liveSlice = liveOpt?.scales?.[add.scale];
+				if (!liveOpt || !liveSlice || liveSlice.quantity <= 0) {
+					throw new OrderNotSubmittedError("budget_changed");
+				}
+				const finalQty = Math.min(add.quantity, liveSlice.quantity);
+				const finalMargin = (finalQty * rules.multiplier * liveEntry) / add.leverage;
+				const crossBudget = await assertCryptoCrossEngineRiskBudget({
+					db,
+					client,
+					symbol: p.symbol,
+					side: p.side,
+					requiredMarginUsdt: finalMargin,
+					notionalUsdt: finalMargin * add.leverage,
+					channel: "portfolio",
+				});
+				if (!crossBudget.allowed) {
+					throw new OrderNotSubmittedError(crossBudget.reasonCode || "budget_changed");
+				}
+				const pool = await freezePositionPoolSnapshot(
+					db,
+					client,
+					await poolPositions(db, p.symbol, p.side),
+				);
+				const maxMargin = Math.max(add.margin, finalMargin) * 1.05;
+				const managed = await submitManagedCryptoOrder({
+					db,
+					client,
+					symbol: p.symbol,
+					action: "open",
+					execution: pool.environment.network,
+					environmentId: pool.environment.id,
+					request: {
+						contract,
+						size: long ? finalQty : -finalQty,
+						price: 0,
+						expectedLeverage: add.leverage,
+					},
+					context: {
+						position: current,
+						positionAddition: {
+							version: 1,
+							pool,
+							expiresAt: Date.now() + 60_000,
+							maxMargin,
+							persistLayer: true,
+							reason: "portfolio_add",
+							tightenStopLoss: add.newStop,
+						},
+					},
+					onPrepared: (id) => {
+						intentId = id;
+					},
+					beforeTransport: async () => {
+						await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+						await admission!.check();
+						await check(false);
+					},
+				});
+				if (managed.unfilled) {
+					await db.execute({
+						sql: "UPDATE ai_portfolio_actions SET status='rejected',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+						args: [
+							JSON.stringify({
+								orderId: managed.orderId,
+								intentId: managed.intentId,
+								reasonCode: "unfilled",
+								scale: add.scale,
+							}),
+							Date.now(),
+							s.snapshotId,
+							target,
+						],
+					});
+					continue;
+				}
+				const intent = (await pendingQuantOrders(db, p.symbol)).find(
+					(row) => row.client_order_id === managed.intentId,
+				)!;
+				const fill = await settlePositionAddition(
+					db,
+					client,
+					intent,
+					managed.orderId,
+					managed.filledSize,
+				);
+				const nativeSynced = await finalizePositionAddition(db, client, intent, fill);
+				const afterBook = await readBook(db, client, s.environment, s.policy, Date.now());
+				const afterPos = afterBook.holdings.find((row) => row.uid === p.uid);
+				const addVerified = Boolean(
+					nativeSynced &&
+						afterPos &&
+						afterPos.protected &&
+						!afterBook.blocks.includes("inventory_mismatch"),
+				);
+				if (!addVerified) {
+					await latchAccountHalt(db, `portfolio_add:${p.symbol}:${managed.intentId}`);
+				}
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						addVerified ? "settled" : "check_required",
+						JSON.stringify({
+							orderId: managed.orderId,
+							intentId: managed.intentId,
+							scale: add.scale,
+							quantity: fill.quantity,
+							price: fill.price,
+							fee: fill.fee,
+							layer: fill.nextLayer,
+							stopPrice: add.newStop,
+						}),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+				if (!addVerified) {
+					complete = false;
+					break;
+				}
+			} catch (err) {
+				const pending = intentId
+					? (await pendingQuantOrders(db, p.symbol)).find(
+							(item) => item.client_order_id === intentId,
+						)
+					: undefined;
+				const needsRecon = Boolean(pending && pending.status !== "prepared");
+				if (needsRecon) {
+					await latchAccountHalt(db, `unknown_add_order:${p.symbol}:${intentId}`).catch(
+						() => {},
+					);
+				}
+				await db.execute({
+					sql: "UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+					args: [
+						needsRecon ? "check_required" : "rejected",
+						JSON.stringify({
+							intentId,
+							scale: add.scale,
+							reasonCode:
+								needsRecon
+									? "receipt_pending"
+									: err instanceof Error
+										? err.message
+										: String(err),
+						}),
+						Date.now(),
+						s.snapshotId,
+						target,
+					],
+				});
+				if (needsRecon) {
+					complete = false;
+					break;
+				}
+			} finally {
+				await admission?.release().catch(() => {});
+				releaseExec();
+			}
 		}
 	}
 	await db.execute({

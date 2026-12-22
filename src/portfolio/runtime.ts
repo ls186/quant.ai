@@ -35,6 +35,7 @@ const REPAIRABLE_ADJUDICATION_ERRORS = new Set([
 	"candidate_scope",
 	"order_scope",
 	"exit_evidence",
+	"entry_blocked",
 	"invalid_wait",
 	"invalid_review_rule",
 	"entry_method",
@@ -58,7 +59,9 @@ function buildRepairPrompt(
 		order_scope:
 			"orderReviews 必须恰好覆盖所有 owner=ai 且 status=resting 的挂单，且至多修改 1 笔。",
 		exit_evidence:
-			"每条 review 的 thesis 必须复制持仓的 exitEvidence，evidenceIds=[evidenceId]；仅 invalidated 允许 close，仅 weakening/invalidated 允许 reduce 并附带 reduction。",
+			"每条 review 的 thesis 必须复制持仓的 exitEvidence，evidenceIds=[evidenceId]；reduce 需满足 weakening/invalidated 或 profitControls.canProfitReduce=true 且附带 reduction；close 需满足 invalidated 或 profitControls.canProfitClose=true；tighten_stop 需附带 profitControls.stopTargets 中列出的 stopTier；add 仅限 stance=normal 且 profitControls.addOption.scales 中包含所选 addScale（整轮最多 1 笔且不可与 reduce/close 同时执行）。",
+		entry_blocked:
+			"当前存在阻断条件、活动组合挂单或非 hold 持仓动作（reduce/close/tighten_stop/add），本轮禁止对任何候选输出 action=select，请将 choices 改为 wait/reject 并将 preferred 设为 keep 或 cash。",
 		invalid_wait:
 			"仅 action=wait 时必须复制候选的 ruleId 并填写 waitFor；select 和 reject 禁止携带 ruleId 或 waitFor。",
 		invalid_review_rule:

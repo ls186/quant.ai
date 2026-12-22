@@ -10,16 +10,32 @@ import {
 	type Account,
 	type Exposure,
 	type HigherTimeframeExhaustion,
+	type HoldingAddOption,
 	type Policy,
 	type Side,
 	PORTFOLIO_EXCLUDED_INDEX_SYMBOLS,
 	PORTFOLIO_HTF_CAUTION_SCORE_MULT,
 	allocate,
+	allocateAddition,
 	classifyHtfExhaustion,
 	digest,
 	portfolioPolicy,
 	summarize,
 } from "./policy";
+
+export type StopTightenTier = "breakeven" | "lock_0_5r" | "lock_1r" | "structure";
+export type StopTightenTarget = {
+	tier: StopTightenTier;
+	price: number;
+};
+export type HoldingProfitControls = {
+	unrealizedR: number;
+	heldHours?: number;
+	canProfitReduce: boolean;
+	canProfitClose: boolean;
+	stopTargets: StopTightenTarget[];
+	addOption?: HoldingAddOption;
+};
 
 export type Holding = Exposure & {
 	uid: string;
@@ -28,12 +44,17 @@ export type Holding = Exposure & {
 	entry: number;
 	mark: number;
 	stop: number | null;
+	takeProfit?: number | null;
+	leverage?: number;
+	addCount?: number;
 	protected: boolean;
 	externalObserveOnly?: boolean;
 	canExit: boolean;
 	profile: string;
 	openedAtMs?: number | null;
 	lastReduceAtMs?: number | null;
+	lastAddAtMs?: number | null;
+	lastStopTightenAtMs?: number | null;
 	thesis?: { id: string; invalidAt: number; expires: number; reason: string };
 };
 export type Reservation = Exposure & {
@@ -567,43 +588,218 @@ export async function buildPortfolioSnapshot(
 			}
 		candidates.push(...chosen);
 	}
-	const reviews = holdings.map((p) => {
-		const f = facts.get(p.symbol);
-		const sign = p.side === "long" ? 1 : -1;
-		const broken =
-			!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
-		const heldMs =
-			typeof p.openedAtMs === "number" && Number.isFinite(p.openedAtMs)
-				? Math.max(0, asOf - p.openedAtMs)
-				: Infinity;
-		const sinceLastReduceMs =
-			typeof p.lastReduceAtMs === "number" && Number.isFinite(p.lastReduceAtMs)
-				? Math.max(0, asOf - p.lastReduceAtMs)
-				: Infinity;
-		const thesisExpired = !!p.thesis && p.thesis.expires <= asOf;
-		const atrPct = f ? f.atr / Math.max(f.last, 1e-9) : 0;
-		// Require a material adverse 4H move (>= max(0.5%, 0.5x 1H ATR%)) after >= 4h holding
-		// (or thesis expiry), plus a 4h reduce cooldown and non-dust slice guard (>= $6 slice & >= $10 remaining).
-		const adverse4h = !!f && sign * f.return4h < -Math.max(0.005, 0.5 * atrPct);
-		const rawWeakening = !!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h));
-		const reduceEligible =
-			sinceLastReduceMs >= 4 * hour &&
-			p.notional * 0.25 >= 6 &&
-			p.notional * 0.75 >= 10;
-		const weakening = rawWeakening && reduceEligible;
-		return {
-			...p,
-			manageable: p.owner === "ai" && p.canExit && p.protected,
-			evidenceId: "position-" + p.uid,
-			exitEvidence: broken
-				? "invalidated"
-				: weakening
-					? "weakening"
-					: f
-						? "intact"
-						: "unknown",
-		};
-	});
+	const marketBySymbol = new Map(markets.map((m) => [m.symbol, m]));
+	const hasAiRestingOrder = orders.some(
+		(o) => o.owner === "ai" && o.status === "resting",
+	);
+	const reviews = await Promise.all(
+		holdings.map(async (p) => {
+			const f = facts.get(p.symbol);
+			const m = marketBySymbol.get(p.symbol);
+			const sign = p.side === "long" ? 1 : -1;
+			const long = p.side === "long";
+			const broken =
+				!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
+			const heldMs =
+				typeof p.openedAtMs === "number" && Number.isFinite(p.openedAtMs)
+					? Math.max(0, asOf - p.openedAtMs)
+					: Infinity;
+			const sinceLastReduceMs =
+				typeof p.lastReduceAtMs === "number" && Number.isFinite(p.lastReduceAtMs)
+					? Math.max(0, asOf - p.lastReduceAtMs)
+					: Infinity;
+			const sinceLastAddMs =
+				typeof p.lastAddAtMs === "number" && Number.isFinite(p.lastAddAtMs)
+					? Math.max(0, asOf - p.lastAddAtMs)
+					: Infinity;
+			const sinceLastStopTightenMs =
+				typeof p.lastStopTightenAtMs === "number" &&
+				Number.isFinite(p.lastStopTightenAtMs)
+					? Math.max(0, asOf - p.lastStopTightenAtMs)
+					: Infinity;
+			const thesisExpired = !!p.thesis && p.thesis.expires <= asOf;
+			const atrPct = f ? f.atr / Math.max(f.last, 1e-9) : 0;
+			// Require a material adverse 4H move (>= max(0.5%, 0.5x 1H ATR%)) after >= 4h holding
+			// (or thesis expiry), plus a 4h reduce cooldown and non-dust slice guard (>= $6 slice & >= $10 remaining).
+			const adverse4h = !!f && sign * f.return4h < -Math.max(0.005, 0.5 * atrPct);
+			const rawWeakening = !!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h));
+			const reduceEligible =
+				sinceLastReduceMs >= 4 * hour &&
+				p.notional * 0.25 >= 6 &&
+				p.notional * 0.75 >= 10;
+			const weakening = rawWeakening && reduceEligible;
+			const manageable = p.owner === "ai" && p.canExit && p.protected;
+
+			// Compute bounded-autonomy profit management & pyramiding options for manageable AI positions.
+			let profitControls: HoldingProfitControls | undefined;
+			if (manageable && f) {
+				const thesisRisk =
+					p.thesis && Number.isFinite(p.thesis.invalidAt)
+						? sign * (p.entry - p.thesis.invalidAt)
+						: 0;
+				const stopRisk =
+					typeof p.stop === "number" && Number.isFinite(p.stop)
+						? sign * (p.entry - p.stop)
+						: 0;
+				const initialRiskDist = thesisRisk > 0 ? thesisRisk : stopRisk;
+				if (initialRiskDist > 0) {
+					const unrealizedR = Number(
+						((sign * (p.mark - p.entry)) / initialRiskDist).toFixed(2),
+					);
+					const canProfitReduce =
+						unrealizedR >= 1.0 &&
+						sinceLastReduceMs >= 2 * hour &&
+						p.notional * 0.25 >= 6 &&
+						p.notional * 0.75 >= 10;
+					const canProfitClose = unrealizedR >= 1.8;
+
+					const stopTargets: StopTightenTarget[] = [];
+					if (
+						m &&
+						typeof p.stop === "number" &&
+						Number.isFinite(p.stop) &&
+						p.stop > 0 &&
+						sinceLastStopTightenMs >= 30 * 60_000
+					) {
+						const minImprove = Math.max(
+							m.tick * 2,
+							initialRiskDist * 0.2,
+							p.mark * 0.0015,
+						);
+						const rawCandidates: Array<{ tier: StopTightenTier; raw: number; ok: boolean }> = [
+							{
+								tier: "breakeven",
+								raw: p.entry + sign * p.entry * 0.0012,
+								ok: unrealizedR >= 0.8,
+							},
+							{
+								tier: "lock_0_5r",
+								raw: p.entry + sign * initialRiskDist * 0.5,
+								ok: unrealizedR >= 1.2,
+							},
+							{
+								tier: "lock_1r",
+								raw: p.entry + sign * initialRiskDist * 1.0,
+								ok: unrealizedR >= 1.8,
+							},
+							{
+								tier: "structure",
+								raw: long ? f.low : f.high,
+								ok: unrealizedR >= 1.0,
+							},
+						];
+						const seenPrices = new Set<number>();
+						for (const item of rawCandidates) {
+							if (!item.ok || !Number.isFinite(item.raw) || !(item.raw > 0)) continue;
+							const aligned = alignOrderPrice(item.raw, m.tick, long ? "down" : "up");
+							const strictlyTighter = long
+								? aligned > p.stop + minImprove
+								: aligned < p.stop - minImprove;
+							const safelyBuffered = long
+								? aligned <= p.mark * 0.998
+								: aligned >= p.mark * 1.002;
+							if (strictlyTighter && safelyBuffered && !seenPrices.has(aligned)) {
+								seenPrices.add(aligned);
+								stopTargets.push({ tier: item.tier, price: aligned });
+							}
+						}
+					}
+
+					let addOption: HoldingAddOption | undefined;
+					const addCount = Math.max(0, Math.floor(Number(p.addCount ?? 0)));
+					if (
+						m &&
+						!blocks.size &&
+						!hasAiRestingOrder &&
+						unrealizedR >= 1.0 &&
+						heldMs >= hour &&
+						sinceLastAddMs >= 2 * hour &&
+						addCount < 2 &&
+						typeof p.leverage === "number" &&
+						p.leverage > 0
+					) {
+						const beStopRaw = p.entry + sign * p.entry * 0.0012;
+						const curStop = typeof p.stop === "number" && p.stop > 0 ? p.stop : beStopRaw;
+						const bestStopRaw = long
+							? Math.max(curStop, beStopRaw)
+							: Math.min(curStop, beStopRaw);
+						const alignedAddStop = alignOrderPrice(
+							bestStopRaw,
+							m.tick,
+							long ? "down" : "up",
+						);
+						const addEntry = long ? m.ask : m.bid;
+						const stopSafe = long
+							? alignedAddStop <= p.mark * 0.997 && alignedAddStop < addEntry
+							: alignedAddStop >= p.mark * 1.003 && alignedAddStop > addEntry;
+						if (stopSafe) {
+							const addQuote = {
+								symbol: p.symbol,
+								side: p.side,
+								entry: addEntry,
+								stop: alignedAddStop,
+								capacity: long ? m.buyCapacity : m.sellCapacity,
+								step: m.step,
+								min: m.min,
+								max: m.max,
+								multiplier: m.multiplier,
+								minNotional: m.minNotional,
+								spreadBps: f.spreadBps,
+							};
+							const correlation = await quantCorrelation(
+								addQuote,
+								book,
+								async (sym) => series.get(sym) ?? [],
+								asOf,
+							);
+							const opt = allocateAddition(
+								policy,
+								account,
+								book,
+								{
+									symbol: p.symbol,
+									side: p.side,
+									quantity: p.quantity,
+									notional: p.notional,
+									leverage: p.leverage,
+									addCount,
+								},
+								addQuote,
+								correlation.usedRisk,
+								2,
+							);
+							if (opt) addOption = opt;
+						}
+					}
+
+					profitControls = {
+						unrealizedR,
+						...(Number.isFinite(heldMs)
+							? { heldHours: Number((heldMs / hour).toFixed(2)) }
+							: {}),
+						canProfitReduce,
+						canProfitClose,
+						stopTargets,
+						...(addOption ? { addOption } : {}),
+					};
+				}
+			}
+
+			return {
+				...p,
+				manageable,
+				evidenceId: "position-" + p.uid,
+				exitEvidence: broken
+					? "invalidated"
+					: weakening
+						? "weakening"
+						: f
+							? "intact"
+							: "unknown",
+				...(profitControls ? { profitControls } : {}),
+			};
+		}),
+	);
 	const base = {
 		version: 1 as const,
 		...(raw.recheck ? {recheck: structuredClone(raw.recheck)} : {}),

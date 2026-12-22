@@ -271,6 +271,27 @@ export async function readBook(
 			actionReduceAtMs !== null && tradeReduceAtMs !== null
 				? Math.max(actionReduceAtMs, tradeReduceAtMs)
 				: (actionReduceAtMs ?? tradeReduceAtMs);
+		const lastAddAtMs = parseDbTimestampMs(
+			(
+				await db.execute({
+					sql: "SELECT MAX(timestamp) AS ts FROM trades WHERE position_uid=? AND type='open' AND status='filled' AND order_id<>?",
+					args: [uid, String(row.entry_order_id || "")],
+				})
+			).rows[0]?.ts,
+		);
+		const lastStopTightenAtMs = tables.has("ai_portfolio_actions")
+			? parseDbTimestampMs(
+					(
+						await db.execute({
+							sql: "SELECT MAX(updated) AS ts FROM ai_portfolio_actions WHERE target=? AND action='tighten_stop' AND status='settled'",
+							args: ["position:" + uid],
+						})
+					).rows[0]?.ts,
+				)
+			: null;
+		const rowLeverage = optional(row.leverage);
+		const rowTakeProfit = optional(row.profit_target);
+		const addCount = Math.max(0, Math.floor(Number(row.pyramid_layer_index || 0)));
 		holdings.push({
 			uid,
 			symbol,
@@ -281,6 +302,9 @@ export async function readBook(
 			entry,
 			mark,
 			stop,
+			...(rowTakeProfit ? { takeProfit: rowTakeProfit } : {}),
+			...(rowLeverage ? { leverage: rowLeverage } : {}),
+			addCount,
 			risk,
 			notional: units * mark,
 			protected: protectedPosition,
@@ -288,6 +312,8 @@ export async function readBook(
 			profile: String(row.risk_profile),
 			...(openedAtMs !== null ? { openedAtMs } : {}),
 			...(lastReduceAtMs !== null ? { lastReduceAtMs } : {}),
+			...(lastAddAtMs !== null ? { lastAddAtMs } : {}),
+			...(lastStopTightenAtMs !== null ? { lastStopTightenAtMs } : {}),
 			thesis,
 			canExit: !!(
 				proof &&

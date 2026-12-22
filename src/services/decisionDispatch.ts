@@ -9,7 +9,7 @@ export const DISPATCH_DEFAULTS={enabled:false,gapMinutes:60,minIntervalMinutes:1
 export type DispatchConfig=typeof DISPATCH_DEFAULTS;
 export type DispatchSource='scanner'|'alert'|'periodic'|'gap';
 export type DispatchOutcome={started:boolean;completed:boolean;reasonCode:string;message:string;iteration?:number;openedPosition?:boolean;openedSignalId?:string;reviews?:PositionReview[];executionSummary?:unknown};
-export type PositionReview={positionUid:string;action:'hold'|'reduce'|'close';percentage?:number;reason:string};
+export type PositionReview={positionUid:string;action:'hold'|'reduce'|'close'|'tighten_stop'|'add';percentage?:number;reason:string};
 export type DispatchJob={id:string;symbol:string;candidateId?:string;options:any;sources:DispatchSource[];events:string[];
   status:'pending'|'running'|'completed'|'failed'|'expired'|'interrupted'|'skipped';createdAt:number;expiresAt:number;updatedAt:number;
   result?:DispatchOutcome;reviews?:any[];executions?:any[];environment:string;

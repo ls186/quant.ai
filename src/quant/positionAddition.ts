@@ -38,6 +38,8 @@ export interface PositionAdditionPlan {
 	maxMargin: number;
 	persistLayer: boolean;
 	reason: string;
+	/** Optional monotonic stop-loss tightening applied atomically when the addition settles. */
+	tightenStopLoss?: number;
 }
 
 /** An addition retains the original logical identity; it cannot masquerade as a new quant entry. */
@@ -88,6 +90,20 @@ export function validatePositionAddition(
 		context.externalObservedOrder
 	)
 		throw new Error("加仓委托与原始逻辑仓、账户或数量方向不一致");
+	if (plan.tightenStopLoss !== undefined) {
+		const curStop = Number(position.stop_loss ?? 0);
+		if (
+			!Number.isFinite(plan.tightenStopLoss) ||
+			!(plan.tightenStopLoss > 0) ||
+			(Number.isFinite(curStop) &&
+				curStop > 0 &&
+				(plan.pool.side === "long"
+					? plan.tightenStopLoss < curStop - 1e-8
+					: plan.tightenStopLoss > curStop + 1e-8))
+		) {
+			throw new Error("加仓附带止损不能比原止损更宽松");
+		}
+	}
 	return { plan, position, member };
 }
 
@@ -258,8 +274,21 @@ export async function settlePositionAddition(
 					entry.openedAt,
 				],
 			});
+			const curStopNum = Number(position.stop_loss ?? 0);
+			const nextStopLoss: number | null =
+				plan.tightenStopLoss !== undefined &&
+				Number.isFinite(plan.tightenStopLoss) &&
+				plan.tightenStopLoss > 0 &&
+				(!(curStopNum > 0) ||
+					(plan.pool.side === "long"
+						? plan.tightenStopLoss >= curStopNum - 1e-8
+						: plan.tightenStopLoss <= curStopNum + 1e-8))
+					? plan.tightenStopLoss
+					: Number.isFinite(curStopNum) && curStopNum > 0
+						? curStopNum
+						: null;
 			await tx.execute({
-				sql: "UPDATE positions SET quantity=?,entry_price=?,current_price=?,last_add_price=?,breakeven_reanchor_flag=1,pyramid_layer_index=?,partial_close_percentage=? WHERE position_uid=?",
+				sql: "UPDATE positions SET quantity=?,entry_price=?,current_price=?,last_add_price=?,breakeven_reanchor_flag=1,pyramid_layer_index=?,partial_close_percentage=?,stop_loss=? WHERE position_uid=?",
 				args: [
 					nextQuantity,
 					nextEntry,
@@ -267,12 +296,16 @@ export async function settlePositionAddition(
 					entry.price,
 					nextLayer,
 					closedPercent,
+					nextStopLoss,
 					String(position.position_uid),
 				],
 			});
 			if (plan.reason === "dashboard_manual_add") {
 				await stampTradeAttribution(tx, {orderId,positionUid:String(position.position_uid),type:"open",
 					orderSource:"manual_add",openedStrategy:String(position.opened_strategy || "manual"),overwrite:true});
+			} else if (plan.reason === "portfolio_add") {
+				await stampTradeAttribution(tx, {orderId,positionUid:String(position.position_uid),type:"open",
+					orderSource:"portfolio_ai",openedStrategy:"portfolio",overwrite:true});
 			}
 			const action = {
 				action: "add",

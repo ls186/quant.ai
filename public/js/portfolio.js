@@ -135,6 +135,10 @@
 		dispatch_required:"需要通过统一调度执行", periodic_disabled:"周期评估已关闭",
 		invalid_portfolio_event:"扫描事件已过期或无效",
 		keep:"保留", cancel:"撤单", reprice:"撤单后重新评估", hold:"持有", reduce:"减仓", close:"平仓",
+		tighten_stop:"收紧止损", add:"浮盈加仓",
+		breakeven:"保本位", lock_0_5r:"锁+0.5R", lock_1r:"锁+1R",
+		portfolio_profit_take:"浮盈分批止盈", portfolio_profit_close:"高浮盈主动全平",
+		stop_not_tighter:"止损未收紧", stop_unverified:"止损未核验", execution_busy:"执行锁正忙",
 		select:"选中", wait:"等待复评", reject:"跳过", relative_strength:"相对强度", spread:"价差",
 		liquidity:"流动性", budget:"预算限制", no_slot:"无可用名额", same_risk_group:"相关风险集中",
 		trend_conflict:"趋势冲突", insufficient_evidence:"证据不足", risk:"风险限制", structure:"价格结构", cost:"成本",
@@ -468,13 +472,26 @@
 		};
 
 		addEntityCard("决策时持仓与保护",holdings.map(p=>{
-			const rev=p.manageable ? plan?.reviews?.find(r=>r.positionUid===p.uid)?.action : null;
+			const revObj=p.manageable ? plan?.reviews?.find(r=>r.positionUid===p.uid) : null;
+			const rev=revObj?.action || null;
+			const revDetail = rev === "tighten_stop" && revObj?.stopTier
+				? `${label(rev)}·${label(revObj.stopTier)}`
+				: rev === "add" && revObj?.addScale
+					? `${label(rev)}·${revObj.addScale === "half" ? "50%" : "25%"}`
+					: rev === "reduce" && revObj?.reduction
+						? `${label(rev)}·${revObj.reduction === "half" ? "50%" : "25%"}`
+						: label(rev || "hold");
+			const rVal = p.profitControls?.unrealizedR;
+			const rTag = typeof rVal === "number" && Number.isFinite(rVal)
+				? [{cls: rVal >= 1 ? "is-ok" : rVal <= -0.5 ? "is-danger" : "is-muted", text: `${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R`}]
+				: [];
 			return {
 				title:p.symbol,
 				tags:[
 					{cls:p.side==="long"?"is-ok":"is-danger",text:label(p.side)},
 					{cls:"is-muted",text:label(p.owner)},
-					{cls:p.manageable?"is-cyan":"is-muted",text:p.manageable?label(rev||"hold"):text("只读")},
+					...rTag,
+					{cls:p.manageable?"is-cyan":"is-muted",text:p.manageable?revDetail:text("只读")},
 					{cls:p.protected?"is-ok":"is-warn",text:p.protected?text("止损已核验")+" "+num(p.stop,10):text("持仓保护待核验")},
 				],
 				meta:[text("数量")+" "+num(p.quantity,4),text("入场价")+" "+num(p.entry,10),text("标记价")+" "+num(p.mark,10)].join(" · ")

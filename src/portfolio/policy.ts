@@ -234,6 +234,147 @@ export function allocate(
 	};
 }
 
+export type AddScaleSlice = {
+	quantity: number;
+	notional: number;
+	margin: number;
+	risk: number;
+};
+
+export type HoldingAddOption = {
+	entry: number;
+	newStop: number;
+	leverage: number;
+	layer: number;
+	maxLayers: number;
+	groupUsed: number;
+	scales: {
+		quarter?: AddScaleSlice;
+		half?: AddScaleSlice;
+	};
+};
+
+/**
+ * Deterministic bounded-autonomy sizing for pyramiding onto an existing profitable Portfolio AI holding.
+ * Caps each add layer at <= 50% of current position size, <= 0.5x single-trade risk budget,
+ * and enforces account/AI/daily/group/strategy/symbol/margin ceilings without consuming a new slot.
+ */
+export function allocateAddition(
+	policy: Policy,
+	a: Account,
+	book: Exposure[],
+	holding: {
+		symbol: string;
+		side: Side;
+		quantity: number;
+		notional: number;
+		leverage: number;
+		addCount: number;
+	},
+	q: Quote,
+	groupUsed: number,
+	maxLayers = 2,
+): HoldingAddOption | null {
+	if (a.blocked || a.warn || holding.addCount >= maxLayers) return null;
+	if (q.spreadBps > policy.maxSpreadBps) return null;
+	const leverage = Math.round(holding.leverage);
+	if (
+		!Number.isInteger(leverage) ||
+		leverage < 1 ||
+		leverage > Math.min(policy.leverage, a.aiLeverage)
+	) {
+		return null;
+	}
+	const addRiskDist =
+		holding.side === "long" ? q.entry - q.stop : q.stop - q.entry;
+	if (!(addRiskDist > 0) || !(holding.quantity > 0) || !(q.entry > 0)) {
+		return null;
+	}
+	const totals = summarize(book);
+	const rooms: Record<string, number> = {
+		trade: policy.tradeLoss * 0.5,
+		account: policy.accountLoss - totals.risk,
+		ai: policy.aiLoss - totals.aiRisk,
+		daily: policy.dailyLoss - a.dailyLoss - totals.aiRisk,
+		group: policy.groupLoss - groupUsed,
+		strategy: policy.strategyLoss - totals.strategyRisk,
+		...(a.remainingLoss === null
+			? {}
+			: { safety: a.remainingLoss - totals.risk }),
+	};
+	const margins: Record<string, number> = {
+		available: a.available,
+		margin: policy.marginLimit - holding.notional / leverage,
+		gross: (policy.grossLimit - totals.gross) / leverage,
+		side: (policy.sideLimit - totals[holding.side]) / leverage,
+		symbol: (policy.symbolLimit - holding.notional) / leverage,
+		liquidity: q.capacity / leverage,
+	};
+	for (const value of [...Object.values(rooms), ...Object.values(margins)]) {
+		if (!Number.isFinite(value) || !(value > 0)) return null;
+	}
+	const caps = (limits: Record<string, number>) =>
+		Object.entries(limits).map(([reason, value]) => ({ reason, value }));
+	const costBps = policy.costBps + q.spreadBps;
+	const sizing = calculateEntrySizing({
+		equity: a.equity,
+		riskPercent: policy.riskPercent * 0.5,
+		entryPrice: q.entry,
+		stopPrice: q.stop,
+		side: holding.side,
+		costBps,
+		leverage,
+		riskCaps: caps(rooms),
+		marginCaps: caps(margins),
+	});
+	const budgetMaxQty = sizing.notional / (q.entry * q.multiplier);
+	const makeSlice = (targetQty: number): AddScaleSlice | undefined => {
+		const qty = floorOrderQuantity(
+			Math.min(targetQty, budgetMaxQty),
+			q.step,
+			q.max,
+		);
+		if (
+			!(qty >= q.min) ||
+			!meetsMinimumNotional(qty * q.multiplier, q.entry, q.minNotional)
+		) {
+			return undefined;
+		}
+		const notional = Number((qty * q.multiplier * q.entry).toFixed(4));
+		const risk = Number(
+			(notional * (addRiskDist / q.entry + costBps / 10000)).toFixed(4),
+		);
+		if (
+			!Number.isFinite(risk) ||
+			risk > sizing.approvedRiskUsdt + 1e-6 ||
+			notional > sizing.notional + 1e-6
+		) {
+			return undefined;
+		}
+		return {
+			quantity: qty,
+			notional,
+			margin: Number((notional / leverage).toFixed(4)),
+			risk,
+		};
+	};
+	const quarter = makeSlice(holding.quantity * 0.25);
+	const half = makeSlice(holding.quantity * 0.5);
+	if (!quarter && !half) return null;
+	return {
+		entry: q.entry,
+		newStop: q.stop,
+		leverage,
+		layer: holding.addCount + 1,
+		maxLayers,
+		groupUsed: Number(groupUsed.toFixed(4)),
+		scales: {
+			...(quarter ? { quarter } : {}),
+			...(half && (!quarter || half.quantity > quarter.quantity) ? { half } : {}),
+		},
+	};
+}
+
 // Wide fallback take-profit multiple (in R = |entry - stop|) mounted as exchange-native TAKE_PROFIT
 // for Portfolio AI positions so extreme spikes or restarts lock profits while trailing/AI reviews lead normal exits.
 export const PORTFOLIO_FALLBACK_TP_RR = 3;

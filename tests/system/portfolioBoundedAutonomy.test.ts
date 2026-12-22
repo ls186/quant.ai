@@ -1,0 +1,573 @@
+import "./helpers/offlineTrading.mjs";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createClient } from "@libsql/client";
+import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { initQuantStorage } from "../../src/quant/storage";
+import { initPortfolio, claimCycle, recordPlan } from "../../src/portfolio/store";
+import { buildPortfolioSnapshot, type Holding, type Market } from "../../src/portfolio/snapshot";
+import { adjudicate, baseline } from "../../src/portfolio/planner";
+import { executePortfolio } from "../../src/portfolio/executor";
+import { ensureNativeProtection } from "../../src/services/nativeProtection";
+import { dispatchContext, positionFingerprint } from "../../src/services/decisionDispatch";
+import { quantEnvironment } from "../../src/quant/environment";
+import { mockNativeStops } from "./helpers/protectiveStops";
+
+Object.assign(process.env, {
+  EXCHANGE: "binance",
+  BINANCE_API_KEY: "offline-autonomy-test",
+  BINANCE_USE_TESTNET: "true",
+  TRADING_STRATEGY: "ai-autonomous",
+});
+
+const hour = 3600_000;
+const now = Date.now();
+
+function makeHourly(basePrice: number, driftPerBar: number, count = 80) {
+  const start = Math.floor(now / hour) * hour - count * hour;
+  return Array.from({ length: count }, (_, i) => {
+    const o = basePrice * (1 + driftPerBar * i);
+    const c = basePrice * (1 + driftPerBar * (i + 1));
+    const hi = Math.max(o, c) * 1.004;
+    const lo = Math.min(o, c) * 0.996;
+    return { t: Math.floor((start + i * hour) / 1000), o, h: hi, l: lo, c, v: 5000 };
+  });
+}
+
+function makeMarket(symbol: string, last: number, drift = 0.001): Market {
+  const hourly = makeHourly(last / (1 + drift * 80), drift, 80);
+  return {
+    symbol,
+    hourly,
+    observedAt: now - 1000,
+    bid: last * 0.9999,
+    ask: last * 1.0001,
+    buyCapacity: 100_000,
+    sellCapacity: 100_000,
+    tick: 0.01,
+    step: 0.1,
+    min: 0.1,
+    max: 10_000,
+    multiplier: 1,
+    minNotional: 5,
+    funding: 0.0001,
+    openInterest: 1_000_000,
+  };
+}
+
+const basePolicy = {
+  mode: "execute" as const,
+  resting: true,
+  riskPercent: 1,
+  costBps: 24,
+  maxSpreadBps: 10,
+  tradeLoss: 80,
+  accountLoss: 300,
+  aiLoss: 150,
+  dailyLoss: 300,
+  groupLoss: 120,
+  strategyLoss: 150,
+  grossLimit: 20_000,
+  sideLimit: 12_500,
+  symbolLimit: 5_000,
+  marginLimit: 1_250,
+  leverage: 2,
+  ttlSeconds: 90,
+};
+
+function makeAccount(held: number) {
+  return {
+    basis: "binance_testnet",
+    asOf: now - 1000,
+    equity: 5000,
+    wallet: 5000,
+    available: 4000,
+    dailyLoss: 0,
+    remainingLoss: 500,
+    blocked: false,
+    warn: false,
+    maxPositions: 5,
+    aiSlots: 3,
+    aiLeverage: 2,
+    held,
+    reserved: 0,
+    aiHeld: held,
+    aiReserved: 0,
+  };
+}
+
+// 1. Snapshot profitControls & Adjudication guardrails (profitable vs losing vs high-profit)
+{
+  // SOL long: entry 100, stop 95 (1R = 5), mark 108 (+1.6R)
+  const solHolding: Holding = {
+    uid: "SOL-long-1",
+    symbol: "SOL",
+    owner: "ai",
+    side: "long",
+    strategy: "portfolio",
+    quantity: 4,
+    entry: 100,
+    mark: 108,
+    stop: 95,
+    leverage: 2,
+    addCount: 0,
+    risk: 22,
+    notional: 432,
+    protected: true,
+    fingerprint: "fp-sol",
+    profile: "medium_term",
+    canExit: true,
+    openedAtMs: now - 3 * hour,
+    thesis: { id: "t-sol", invalidAt: 95, expires: now + 24 * hour, reason: "trend" },
+  };
+  // ETH long: entry 2000, stop 1950 (1R = 50), mark 1980 (-0.4R, losing!)
+  const ethHolding: Holding = {
+    uid: "ETH-long-1",
+    symbol: "ETH",
+    owner: "ai",
+    side: "long",
+    strategy: "portfolio",
+    quantity: 0.2,
+    entry: 2000,
+    mark: 1980,
+    stop: 1950,
+    leverage: 2,
+    addCount: 0,
+    risk: 11,
+    notional: 396,
+    protected: true,
+    fingerprint: "fp-eth",
+    profile: "medium_term",
+    canExit: true,
+    openedAtMs: now - 3 * hour,
+    thesis: { id: "t-eth", invalidAt: 1950, expires: now + 24 * hour, reason: "trend" },
+  };
+  // BTC long: entry 60000, stop 58000 (1R = 2000), mark 64200 (+2.1R, high profit!)
+  const btcHolding: Holding = {
+    uid: "BTC-long-1",
+    symbol: "BTC",
+    owner: "ai",
+    side: "long",
+    strategy: "portfolio",
+    quantity: 0.01,
+    entry: 60000,
+    mark: 64200,
+    stop: 58000,
+    leverage: 2,
+    addCount: 2, // already hit maxLayers=2 -> addOption MUST be omitted!
+    risk: 22,
+    notional: 642,
+    protected: true,
+    fingerprint: "fp-btc",
+    profile: "medium_term",
+    canExit: true,
+    openedAtMs: now - 6 * hour,
+    thesis: { id: "t-btc", invalidAt: 58000, expires: now + 24 * hour, reason: "trend" },
+  };
+
+  const snap = await buildPortfolioSnapshot({
+    environment: quantEnvironment().id,
+    epoch: "ep-1",
+    cycle: "100",
+    asOf: now,
+    policy: basePolicy,
+    account: makeAccount(3),
+    allowed: ["BTC", "ETH", "SOL"],
+    holdings: [solHolding, ethHolding, btcHolding],
+    orders: [],
+    markets: [
+      makeMarket("BTC", 64200, 0.0015),
+      makeMarket("ETH", 1980, -0.0002),
+      makeMarket("SOL", 108, 0.0015),
+    ],
+    blocks: [],
+    events: [],
+    exitPermission: { strategy: "ai-autonomous", allowed: true },
+  });
+
+  const sol = snap.holdings.find((h) => h.symbol === "SOL")!;
+  const eth = snap.holdings.find((h) => h.symbol === "ETH")!;
+  const btc = snap.holdings.find((h) => h.symbol === "BTC")!;
+
+  assert.equal(sol.profitControls?.unrealizedR, 1.6);
+  assert.equal(sol.profitControls?.canProfitReduce, true);
+  assert.equal(sol.profitControls?.canProfitClose, false);
+  assert(sol.profitControls?.stopTargets.some((t) => t.tier === "breakeven"));
+  assert(sol.profitControls?.stopTargets.some((t) => t.tier === "lock_0_5r"));
+  assert(sol.profitControls?.addOption?.scales.quarter);
+  assert(sol.profitControls?.addOption?.scales.half);
+  assert(sol.profitControls!.addOption!.newStop > 100, "add newStop must be >= breakeven");
+
+  // Losing position: NO profit reduce, NO profit close, NO stop targets, NO averaging down!
+  assert.equal(eth.profitControls?.unrealizedR, -0.4);
+  assert.equal(eth.profitControls?.canProfitReduce, false);
+  assert.equal(eth.profitControls?.canProfitClose, false);
+  assert.equal(eth.profitControls?.stopTargets.length, 0);
+  assert.equal(eth.profitControls?.addOption, undefined);
+
+  // High profit +2.1R with addCount=2: canProfitClose=true, lock_1r available, addOption blocked by maxLayers!
+  assert.equal(btc.profitControls?.unrealizedR, 2.1);
+  assert.equal(btc.profitControls?.canProfitClose, true);
+  assert(btc.profitControls?.stopTargets.some((t) => t.tier === "lock_1r"));
+  assert.equal(btc.profitControls?.addOption, undefined);
+
+  const mkPlan = (overrides: Record<string, any>, stance: "normal" | "defensive" = "normal") => ({
+    version: 1 as const,
+    snapshotId: snap.snapshotId,
+    stance,
+    evidenceIds: ["account"],
+    reviews: snap.holdings.map((h) => ({
+      positionUid: h.uid,
+      action: "hold" as const,
+      thesis: h.exitEvidence as any,
+      evidenceIds: [h.evidenceId],
+      ...(overrides[h.symbol] || {}),
+    })),
+    choices: [],
+    preferred: "keep",
+    nextReviewRuleId: "periodic",
+  });
+
+  // Allowed: profit reduce on SOL + tighten_stop on BTC
+  const vProfit = adjudicate(snap, mkPlan({
+    SOL: { action: "reduce", reduction: "half" },
+    BTC: { action: "tighten_stop", stopTier: "lock_1r" },
+  }), now);
+  assert.equal(vProfit.exits.length, 1);
+  assert.equal(vProfit.exits[0].reason, "portfolio_profit_take");
+  assert.equal(vProfit.exits[0].percentage, 50);
+  assert.equal(vProfit.stopTightens.length, 1);
+  assert.equal(vProfit.stopTightens[0].tier, "lock_1r");
+
+  // Allowed: high-profit full close on BTC (+2.1R)
+  const vClose = adjudicate(snap, mkPlan({ BTC: { action: "close" } }), now);
+  assert.equal(vClose.exits[0].percentage, 100);
+  assert.equal(vClose.exits[0].reason, "portfolio_profit_close");
+
+  // Allowed: pyramid add on SOL in normal stance
+  const vAdd = adjudicate(snap, mkPlan({ SOL: { action: "add", addScale: "half" } }, "normal"), now);
+  assert.equal(vAdd.adds.length, 1);
+  assert.equal(vAdd.adds[0].symbol, "SOL");
+  assert(vAdd.adds[0].newStop > 100);
+
+  // Blocked: pyramid add in defensive stance
+  assert.throws(() => adjudicate(snap, mkPlan({ SOL: { action: "add", addScale: "half" } }, "defensive"), now), /exit_evidence/);
+  // Blocked: averaging down on losing ETH
+  assert.throws(() => adjudicate(snap, mkPlan({ ETH: { action: "add", addScale: "quarter" } }), now), /exit_evidence/);
+  // Blocked: profit reduce on losing ETH
+  assert.throws(() => adjudicate(snap, mkPlan({ ETH: { action: "reduce", reduction: "quarter" } }), now), /exit_evidence/);
+  // Blocked: add + reduce in same cycle
+  assert.throws(() => adjudicate(snap, mkPlan({
+    SOL: { action: "add", addScale: "quarter" },
+    BTC: { action: "reduce", reduction: "quarter" },
+  }), now), /exit_evidence/);
+  // Blocked: tighten_stop with unavailable tier
+  assert.throws(() => adjudicate(snap, mkPlan({ SOL: { action: "tighten_stop", stopTier: "lock_1r" } }), now), /exit_evidence/);
+
+  console.log("PASS bounded-autonomy snapshot profitControls & adjudicate guardrails");
+}
+
+// 2. End-to-end execution: tighten_stop AND pyramid add (atomically tightening native stop)
+{
+  const file = join(mkdtempSync(join(tmpdir(), "portfolio-autonomy-")), "test.db").replaceAll("\\", "/");
+  const db = createClient({ url: `file:${file}` });
+  await db.executeMultiple(CREATE_TABLES_SQL);
+  await initQuantStorage(db);
+  await initPortfolio(db);
+  const env = quantEnvironment();
+  await db.execute({
+    sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('runtime:AI_PORTFOLIO', ?, ?)",
+    args: [JSON.stringify({ epoch: "ep-exec", policy: basePolicy, environment: env.id }), new Date().toISOString()],
+  });
+  await db.execute({
+    sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('runtime:TRADING_STRATEGY', 'ai-autonomous', ?)",
+    args: [new Date().toISOString()],
+  });
+  const uid = "SOL-long-medium_term-1001";
+  const openedIso = new Date(now - 3 * hour).toISOString();
+
+  await db.execute({
+    sql: `INSERT INTO positions (position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,stop_loss,profit_target,entry_order_id,opened_at,risk_profile,time_horizon,source,opened_strategy,intent_note)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    args: [uid, "binance", "SOL", "long", 4, 100, 108, 50, 32, 2, 95, 115, "ord-entry-1", openedIso, "medium_term", "medium_term", "llm", "portfolio", JSON.stringify({ portfolio: "pf1", exitPermission: { strategy: "ai-autonomous", allowed: true } })],
+  });
+  await db.execute({
+    sql: `INSERT INTO trades (order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,fee,timestamp,status)
+          VALUES ('ord-entry-1','SOL',?,'medium_term','medium_term','long','open',100,4,2,0.2,?,'filled')`,
+    args: [uid, openedIso],
+  });
+  await db.execute({
+    sql: `INSERT INTO quant_exchange_fills (environment,contract,fill_id,position_uid,order_id,payload,timestamp,risk_profile,type,pnl)
+          VALUES (?,?,?,?,?,?,?,?,?,NULL)`,
+    args: [
+      env.id,
+      "SOL_USDT",
+      "fill-entry-1",
+      uid,
+      "ord-entry-1",
+      JSON.stringify({ id: "fill-entry-1", orderId: "ord-entry-1", contract: "SOL_USDT", side: "buy", price: 100, quantity: 4, fee: 0.2, realizedPnl: 0, timestamp: now - 3 * hour }),
+      now - 3 * hour,
+      "medium_term",
+      "open",
+    ],
+  });
+  await db.execute({
+    sql: `INSERT INTO ai_position_theses (environment,uid,revision,cycle_id,thesis,created) VALUES (?,?,1,'c0',?,?)`,
+    args: [env.id, uid, JSON.stringify({ id: "t-sol", invalidAt: 95, expires: now + 24 * hour, reason: "trend", exitPermission: { strategy: "ai-autonomous", allowed: true } }), now - 3 * hour],
+  });
+
+  let remoteQty = 4;
+  let remoteEntry = 100;
+  let lastOrderId = 500;
+  const fills: any[] = [{
+    id: "fill-entry-1",
+    orderId: "ord-entry-1",
+    contract: "SOL_USDT",
+    side: "buy",
+    positionSide: "long",
+    price: 100,
+    quantity: 4,
+    fee: 0.2,
+    feeCurrency: "USDT",
+    realizedPnl: 0,
+    timestamp: now - 3 * hour,
+  }];
+  const stops = mockNativeStops("stop-1");
+  const client: any = {
+    ...stops,
+    getPositions: async () => [
+      { contract: "SOL_USDT", size: String(remoteQty), positionSide: "LONG", entryPrice: String(remoteEntry), markPrice: "108", leverage: "2" },
+    ],
+    getFuturesAccount: async () => ({ total: 5000, available: 4000, unrealisedPnl: 32 }),
+    getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.1, orderSizeMin: 0.1, orderSizeMax: 10000, marketOrderSizeMax: 10000, minNotional: 5, priceTick: 0.01 }),
+    getOrderBook: async () => ({ bids: [{ p: "107.99", s: "500" }], asks: [{ p: "108.01", s: "500" }], exchangeTimestamp: Date.now() }),
+    getFuturesTicker: async () => ({ last: "108", markPrice: "108" }),
+    getPendingOrderRisk: async () => [],
+    placeOrder: async (req: any) => {
+      const id = String(++lastOrderId);
+      const qty = Math.abs(Number(req.size));
+      const fillPrice = 108.01;
+      remoteEntry = (remoteQty * remoteEntry + qty * fillPrice) / (remoteQty + qty);
+      remoteQty += qty;
+      fills.push({
+        id: `fill-${id}`,
+        orderId: id,
+        contract: req.contract,
+        side: "buy",
+        positionSide: "long",
+        price: fillPrice,
+        quantity: qty,
+        fee: Number((qty * fillPrice * 0.0005).toFixed(4)),
+        feeCurrency: "USDT",
+        realizedPnl: 0,
+        timestamp: Date.now(),
+      });
+      return { id, status: "closed", filled: qty, fill_price: String(fillPrice) };
+    },
+    getOrder: async (id: string, contract: string) => {
+      const f = fills.find((x) => x.orderId === id);
+      return { id, contract, size: f?.quantity ?? 0, filled: f?.quantity ?? 0, status: "closed", fill_price: String(f?.price ?? 108.01) };
+    },
+    getExecutionFills: async (_contract: string, range: any) =>
+      fills.filter((f) => !range?.orderId || f.orderId === range.orderId),
+  };
+
+  await ensureNativeProtection(db, client);
+
+  const liveRisk = () => ({
+    status: "verified" as const,
+    basis: "binance_testnet",
+    observedAt: new Date().toISOString(),
+    currentEquity: 5000,
+    warn: false,
+    blockNew: false,
+    remainingLossCapacity: 500,
+  });
+
+  // 2a. Execute tighten_stop (breakeven)
+  {
+    const row = (await db.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
+    const snap = await buildPortfolioSnapshot({
+      environment: env.id,
+      epoch: "ep-exec",
+      cycle: "201",
+      asOf: now,
+      policy: basePolicy,
+      account: makeAccount(1),
+      allowed: ["BTC", "ETH", "SOL"],
+      holdings: [{
+        uid,
+        symbol: "SOL",
+        owner: "ai",
+        side: "long",
+        strategy: "portfolio",
+        quantity: 4,
+        entry: 100,
+        mark: 108,
+        stop: 95,
+        leverage: 2,
+        addCount: 0,
+        risk: 22,
+        notional: 432,
+        protected: true,
+        fingerprint: positionFingerprint(row),
+        profile: "medium_term",
+        canExit: true,
+        openedAtMs: now - 3 * hour,
+        thesis: { id: "t-sol", invalidAt: 95, expires: now + 24 * hour, reason: "trend" },
+      }],
+      orders: [],
+      markets: [
+        makeMarket("BTC", 64000, 0.001),
+        makeMarket("ETH", 2000, 0.001),
+        makeMarket("SOL", 108, 0.0015),
+      ],
+      blocks: [],
+      events: [],
+      exitPermission: { strategy: "ai-autonomous", allowed: true },
+    });
+    const plan = {
+      version: 1 as const,
+      snapshotId: snap.snapshotId,
+      stance: "normal" as const,
+      evidenceIds: ["account"],
+      reviews: [{
+        positionUid: uid,
+        action: "tighten_stop" as const,
+        thesis: "intact" as const,
+        evidenceIds: [`position-${uid}`],
+        stopTier: "breakeven" as const,
+      }],
+      choices: snap.candidates.map((c) => ({
+        candidateId: c.id,
+        action: "reject" as const,
+        reasonCode: "risk" as const,
+      })),
+      preferred: "keep",
+      nextReviewRuleId: "periodic",
+    };
+    const verdict = adjudicate(snap, plan, now);
+    await claimCycle(db, snap, baseline(snap));
+    await recordPlan(db, snap, verdict, "test-model", {}, now);
+    const out = await dispatchContext.run(
+      {
+        valid: true,
+        leaseOwner: "test",
+        positions: [row],
+        job: {
+          sources: ["periodic"],
+          symbol: "ALL",
+          environment: env.id,
+          options: { dispatchKind: "portfolio", epoch: "ep-exec", cycle: "201" },
+        } as any,
+      } as any,
+      () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
+    );
+    assert.equal(out.completed, true);
+    const updatedRow = (await db.execute({ sql: "SELECT stop_loss FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
+    assert.equal(Number(updatedRow.stop_loss), 100.12);
+    const act = (await db.execute({ sql: "SELECT status, receipt FROM ai_portfolio_actions WHERE cycle_id=? AND target=?", args: [snap.snapshotId, `position:${uid}`] })).rows[0];
+    assert.equal(act.status, "settled");
+    assert.equal(JSON.parse(String(act.receipt)).newStop, 100.12);
+    console.log("PASS executePortfolio tighten_stop atomically updates DB and native exchange stop");
+  }
+
+  // 2b. Execute pyramid add (half scale) -> updates qty, weighted entry, layer=1, stop_loss tightened!
+  {
+    // Lower stop back to 96 first to verify add atomically tightens stop_loss to >= breakeven (100.12)
+    await db.execute({ sql: "UPDATE positions SET stop_loss=96 WHERE position_uid=?", args: [uid] });
+    await ensureNativeProtection(db, client);
+    const row = (await db.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
+    const snap = await buildPortfolioSnapshot({
+      environment: env.id,
+      epoch: "ep-exec",
+      cycle: "202",
+      asOf: now,
+      policy: basePolicy,
+      account: makeAccount(1),
+      allowed: ["BTC", "ETH", "SOL"],
+      holdings: [{
+        uid,
+        symbol: "SOL",
+        owner: "ai",
+        side: "long",
+        strategy: "portfolio",
+        quantity: 4,
+        entry: 100,
+        mark: 108,
+        stop: 96,
+        leverage: 2,
+        addCount: 0,
+        risk: 18,
+        notional: 432,
+        protected: true,
+        fingerprint: positionFingerprint(row),
+        profile: "medium_term",
+        canExit: true,
+        openedAtMs: now - 3 * hour,
+        thesis: { id: "t-sol", invalidAt: 95, expires: now + 24 * hour, reason: "trend" },
+      }],
+      orders: [],
+      markets: [
+        makeMarket("BTC", 64000, 0.001),
+        makeMarket("ETH", 2000, 0.001),
+        makeMarket("SOL", 108, 0.0015),
+      ],
+      blocks: [],
+      events: [],
+      exitPermission: { strategy: "ai-autonomous", allowed: true },
+    });
+    const plan = {
+      version: 1 as const,
+      snapshotId: snap.snapshotId,
+      stance: "normal" as const,
+      evidenceIds: ["account"],
+      reviews: [{
+        positionUid: uid,
+        action: "add" as const,
+        thesis: "intact" as const,
+        evidenceIds: [`position-${uid}`],
+        addScale: "half" as const,
+      }],
+      choices: snap.candidates.map((c) => ({
+        candidateId: c.id,
+        action: "reject" as const,
+        reasonCode: "risk" as const,
+      })),
+      preferred: "keep",
+      nextReviewRuleId: "periodic",
+    };
+    const verdict = adjudicate(snap, plan, now);
+    await claimCycle(db, snap, baseline(snap));
+    await recordPlan(db, snap, verdict, "test-model", {}, now);
+    const out = await dispatchContext.run(
+      {
+        valid: true,
+        leaseOwner: "test",
+        positions: [row],
+        job: {
+          sources: ["periodic"],
+          symbol: "ALL",
+          environment: env.id,
+          options: { dispatchKind: "portfolio", epoch: "ep-exec", cycle: "202" },
+        } as any,
+      } as any,
+      () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
+    );
+    assert.equal(out.completed, true);
+    const act = (await db.execute({ sql: "SELECT status, receipt FROM ai_portfolio_actions WHERE cycle_id=? AND target=?", args: [snap.snapshotId, `position:${uid}`] })).rows[0];
+    assert.equal(act.status, "settled", `add action failed: ${JSON.stringify(act)}`);
+    const afterPos = (await db.execute({ sql: "SELECT quantity, entry_price, stop_loss, pyramid_layer_index FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
+    assert.equal(Number(afterPos.quantity), 6); // 4 + 2 (half of 4)
+    assert(Number(afterPos.entry_price) > 102 && Number(afterPos.entry_price) < 103);
+    assert.equal(Number(afterPos.stop_loss), 100.12);
+    assert.equal(Number(afterPos.pyramid_layer_index), 1);
+    assert.equal(JSON.parse(String(act.receipt)).quantity, 2);
+    assert.equal(JSON.parse(String(act.receipt)).stopPrice, 100.12);
+    console.log("PASS executePortfolio pyramid add settles quantity, weighted entry, layer, and tightened native stop");
+  }
+
+  db.close();
+}
