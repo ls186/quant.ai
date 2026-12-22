@@ -164,6 +164,7 @@ window.QuantModuleEnglish = Object.freeze({
     "前瞻假突破风险": "Forward evaluation · False breakout risk",
     "前瞻未确认单纯突破": "Forward evaluation · Breakout alone unconfirmed",
     "MACD无显著变化": "No significant MACD change",
+    "追价距离过大或无法核验，仅观察": "Excessive or unverified price extension · Observation only",
     "收盘指标未核验，仅观察": "Closed indicators unverified · Observation only",
     "前瞻低流动性": "Forward evaluation · Low liquidity",
     "前瞻追价风险": "Forward evaluation · Price chasing risk",

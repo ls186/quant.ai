@@ -422,13 +422,20 @@ try {
 		else process.env.AI_MODEL_NAME = originalModel;
 	}
 	const { dueReview, resolveRecheck, waitWindow } = await import("../../src/portfolio/review");
-	const {controlledAReview} = await import("../../src/scanner/reviewGate");
+	const {controlledAReview,g1ReviewAllowed} = await import("../../src/scanner/reviewGate");
 	const cfg = {llmTriggerMinGrade:"S", bridgeMinGrade:"A", positionCycleLlmMinScore:101,
 		llmReviewMinForwardWinProbability:0.58, llmReviewMinRiskReward:1.15, llmReviewMaxUncertainty:0.62} as any;
 	const forward = {decision:"pass",winProbability:0.61,riskReward:1.3,uncertainty:0.5};
 	const admit=(score:number,patch:object={})=>controlledAReview("A","A",cfg,{score,forwardEvaluation:{...forward,...patch}} as any);
 	assert(admit(86));
 	assert(admit(89.99));
+	assert(!admit(88,{scannerEntry:{baseline:93}}));
+	const g1 = (baseline:number,controlled:boolean) => g1ReviewAllowed("A","A",cfg,{
+		score:88,forwardEvaluation:forward,metadata:{scannerEntry:{version:"family-atr-v1",baseline}}
+	} as any,controlled);
+	assert(!g1(93,true));
+	assert(!g1(88,false));
+	assert(g1(88,true));
 	assert(!admit(90));
 	assert(!admit(NaN));
 	assert(!admit(85.99));

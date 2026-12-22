@@ -192,6 +192,7 @@ const REASON_LABELS: Record<string, string> = {
 	forward_daily_direction_against: "前瞻日线方向反向",
 	forward_fake_breakout_risk: "前瞻假突破风险",
 	forward_unconfirmed_breakout: "前瞻未确认单纯突破",
+	forward_atr_extension: "追价距离过大或无法核验，仅观察",
 	forward_indicator_unverified: "收盘指标未核验，仅观察",
 	forward_low_liquidity: "前瞻低流动性",
 	forward_price_extension: "前瞻追价风险",

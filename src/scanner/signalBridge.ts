@@ -1,3 +1,4 @@
+import { applyForwardGradePolicy, g1ReviewAllowed } from "./reviewGate";
 import { loadScannerConfig, type Grade, type ScannerRuntimeConfig } from "./config";
 import { scannerEvidence, skipped, type PortfolioSink, type SignalBatch } from "./portfolioSignals";
 import type { Signal } from "./types";
@@ -98,9 +99,10 @@ function portfolioEquitySignal(signal: Signal): boolean {
 
 function toBridgeSignal(signal: Signal): BridgeSignal {
 	const md = (signal.metadata || {}) as Record<string, unknown>;
+	const captured = md._forwardEvaluation ?? md.forwardEvaluation;
 	const forwardEvaluation =
-		md.forwardEvaluation && typeof md.forwardEvaluation === "object"
-			? (md.forwardEvaluation as Record<string, unknown>)
+		captured && typeof captured === "object"
+			? (captured as Record<string, unknown>)
 			: undefined;
 	return {
 		signalId: signal.id,
@@ -358,13 +360,20 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 		return;
 	}
 
+	const effectiveGrade = signal.metadata?.scannerEntry?.version === "family-atr-v1"
+		? applyForwardGradePolicy(grade, bridgeSignal).effectiveGrade : grade;
+	if (!g1ReviewAllowed(grade, effectiveGrade, cfg, bridgeSignal, portfolio.controlledA === true)) {
+		await emitTerminal({ signal, symbol, grade, score: bridgeSignal.score, route:"blocked",
+			reasonCode:"below_llm_min_grade", reason:scannerReasonCodeLabel("below_llm_min_grade"), side, accepted:false });
+		return;
+	}
 	const forward = await forwardToDecision(
 		symbol,
 		high ? "scanner:high_quality_signal" : "scanner:signal",
 		bridgeSignal,
 		{
 			side,
-			portfolio: { submit: portfolio, original: signal, effectiveGrade: grade },
+			portfolio: { submit: portfolio, original: signal, effectiveGrade },
 		},
 	);
 	await emitTerminal({

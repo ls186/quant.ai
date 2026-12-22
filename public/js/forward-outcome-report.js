@@ -83,7 +83,7 @@
     </section>`;
   }
   function qualityPanel(report,en) {
-    const m=report.effective, g=report.gradeComparison, scenario=report.retrospective;
+    const m=report.effective, g=report.entryComparison || report.gradeComparison, scenario=report.retrospective;
     if(!m.observations || !g)return '';
     const t=(zh,english)=>en?english:zh;
     const pct=v=>Number.isFinite(v)?percent(v):'—';
@@ -95,6 +95,7 @@
       <p>${t('含首分钟的平均最大有利 / 不利波动','Mean favorable / adverse excursion including opening trades')} · ${m.mfeAvailable} / ${m.resolved} · ${pct(m.meanMfePct)} / ${pct(m.meanMaePct)}</p>
       <p>${t('采集时成本覆盖率','Cost coverage at capture')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
       ${scenario?.samples ? `<p class="sd-note">${t('按当前成本回算','Current-cost scenario')} · ${escape(scenario.assumption)} · ${pct(scenario.meanNetPct)} (n=${scenario.samples}) · ${t('仅供研究，不计入正式净收益','Research only, excluded from formal net returns')}</p>` : ''}
+      ${report.entryComparison ? `<p>${t('下方仅比较 G1 评级','G1 grades only below')} · ${t('有效窗口','Windows')} ${escape(g.observations)} · ${t('追价限制仅观察','Extension blocks')} ${escape(g.blocked)}</p>` : ''}
       ${g.grades.map(a=>`<div class="sd-trial"><strong>${escape(a.grade)} · n=${a.n}</strong>
         ${cell(t('方向命中率','Hit rate'),ratio(a.hit))}
         ${cell(t('平均费前','Mean gross'),pct(a.gross))}

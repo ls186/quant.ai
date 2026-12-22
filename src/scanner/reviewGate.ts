@@ -178,6 +178,17 @@ export function isGradeBReviewRoute(originalGrade: string, metadata: BridgeSigna
 	);
 }
 
+// A G1 cap is binding even where the portfolio bridge accepts a lower minimum.
+export function g1ReviewAllowed(original: string, effective: string, cfg: ScannerRuntimeConfig,
+  signal: BridgeSignal, controlled: boolean) {
+  const entry = asRecord(signal.metadata?.scannerEntry) ?? asRecord(signal.forwardEvaluation?.scannerEntry);
+  if (!entry || entry.version !== "family-atr-v1") return true;
+  if (entry.blocked || (entry.capS && original === "S") || getForwardExecutionPolicy(signal).isBlock ||
+      !gradeMeets(effective, cfg.bridgeMinGrade)) return false;
+  if (gradeMeets(effective, cfg.llmTriggerMinGrade)) return true;
+  return controlled && Number(entry.baseline) < 90 && controlledAReview(original, effective, cfg, signal);
+}
+
 export function controlledAScore(grade: string, score: number) {
 	// Independent of position-cycle admission. Scores >= 90 are native S signals, even if downgraded upstream.
 	return grade === "A" && Number.isFinite(score) && score >= 86 && score < 90;
@@ -186,7 +197,7 @@ export function controlledAScore(grade: string, score: number) {
 // Additional portfolio route only. Never upgrade a downgraded, blocked or incomplete signal.
 export function controlledAReview(original: string, effective: string, cfg: ScannerRuntimeConfig, signal: BridgeSignal) {
 	const f = signal.forwardEvaluation;
-	if (!controlledAScore(original, signal.score) || effective !== "A" || cfg.llmTriggerMinGrade !== "S" ||
+	if (Number(asRecord(f?.scannerEntry)?.baseline) >= 90 || !controlledAScore(original, signal.score) || effective !== "A" || cfg.llmTriggerMinGrade !== "S" ||
 		!gradeMeets(effective, cfg.bridgeMinGrade) ||
 		!f || f.decision !== "pass" || getForwardExecutionPolicy(signal).executionPolicy !== "normal") return false;
 	const { winProbability: win, riskReward: rr, uncertainty } = f;

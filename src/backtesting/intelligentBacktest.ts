@@ -26,6 +26,7 @@ import { type Grade, type ScannerRuntimeConfig, scannerConfigStatements } from '
 import { createDefaultFilters } from '../scanner/filters';
 import { computeIndicatorSnapshot } from "../scanner/utils/indicatorContract";
 import { type ForwardEvaluationThresholds, ForwardEvaluator, type MarketRegime } from '../scanner/signals/forwardEvaluator';
+import { scannerEntry, applyEntryCap } from '../scanner/utils/scannerEntry';
 import { SignalScorer } from '../scanner/signals/signalScorer';
 import { SCANNER_GRADE_COOLDOWN_MS, canBypassScannerSignalCooldown, scannerSignalCooldownMs } from '../scanner/signals/signalDeduplicator';
 import type { FilterConfig, FilterResult, IFilter, MarketData, SignalCandidate } from '../scanner/types';
@@ -310,7 +311,7 @@ export interface BacktestSignalFunnel {
 	pullback?: { counts: Record<string, number>; events: TrendPullbackConfirmation['events']; traces: TrendPullbackConfirmation['traces'] };
 	directionRejected?: number;
 	filters?: Record<string, { evaluated: number; matched: number; scoreSum: number; failures: Record<string, number> }>;
-	scoring?: { count: number; rawSum: number; marketCapAdjustedSum: number; resonanceBonusSum: number; protectionBlocked: number; adjustedSum: number; finalSum: number; degraded: number; grades: Record<string, number>; contributions: Record<string, number> };
+	scoring?: { count: number; rawSum: number; marketCapAdjustedSum: number; resonanceBonusSum: number; entryAdjustmentSum?: number; protectionBlocked: number; adjustedSum: number; finalSum: number; degraded: number; grades: Record<string, number>; contributions: Record<string, number> };
 	evaluatedBars: number;
 	insufficientFilters: number;
 	protectionBlocked: number;
@@ -2636,6 +2637,7 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 				filterResults: matched,
 			};
 			let score = scorer.calculateFinalScore(candidate);
+			const entry = scannerContext ? scannerEntry(candidate, score, scorer.getMarketCapFactor(candidate.symbol)) : undefined;
 			const scoring = signalFunnel.scoring!;
 			// Only signals reaching scoring (>= 2 matches); totals preserve exact arithmetic.
 			scoring.count++;
@@ -2644,17 +2646,21 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 			const capAdjusted = rawScore * scorer.getMarketCapFactor(candidate.symbol);
 			scoring.marketCapAdjustedSum += capAdjusted;
 			scoring.resonanceBonusSum += score - capAdjusted;
+			if (entry) {
+				scoring.entryAdjustmentSum = (scoring.entryAdjustmentSum ?? 0) + entry.score - score;
+				score = entry.score;
+			}
 			scoring.adjustedSum += score;
 			const totalWeight = matched.reduce((sum, r) => sum + (r.filterWeight ?? 1), 0);
 			for (const r of matched) scoring.contributions[r.filterId!] = (scoring.contributions[r.filterId!] || 0) + r.score * (r.filterWeight ?? 1) / totalWeight;
 			const protectionDecision = evaluateProtectionGate(data, proposal.protectionRuntime, input.researchLegacyAntiChase);
-			if (protectionDecision === 'block') {
+			if (entry?.blocked || protectionDecision === 'block') {
 				signalFunnel.protectionBlocked++;
 				scoring.protectionBlocked++;
 				continue;
 			}
 			if (protectionDecision === 'degrade') { score *= 0.86; scoring.degraded++; }
-			let grade = scorer.gradeSignal(score);
+			let grade = applyEntryCap(scorer.gradeSignal(score), entry);
 			if (!input.researchLegacyAntiChase) {
 				const p = proposal.protectionRuntime;
 				const chase = evaluateAntiChase(candidate, grade, evidence.direction, { mode: p?.ANTI_CHASE_MODE ?? 'degrade',

@@ -63,6 +63,27 @@ try{
   const aggregator=new SignalAggregator(new SignalScorer(),deduplicator,{enableForwardEvaluation:false,enableSVeto:false});
   const results=["breakout","ma_alignment","depth_quality"].map(filterId=>({filterId,matched:true,score:99,filterWeight:1,reason:"fixture",metadata:{direction:"long",isHighBreakout:true}}));
   assert.equal((await aggregator.generateSignals([{...candidate,marketData:cold,filterResults:results}])).length,0);
-  assert.equal((await aggregator.generateSignals([{...candidate,filterResults:results}])).length,1);
+  const {scannerEntry,applyEntryCap}=await import("../../src/scanner/utils/scannerEntry");
+  const single = (await aggregator.generateSignals([{...candidate,filterResults:results}]))[0];
+  assert.equal(single.grade,"A");
+  const pair = [...results,{...results[0],filterId:"momentum_surge"}];
+  for(const sign of [1,-1]){
+    const testEntry=(n:number,filters=pair)=>scannerEntry({...candidate,
+      marketData:{...ready,price:ready.ema20!+sign*n*ready.atr!},
+      filterResults:filters.map(f=>({...f,metadata:{direction:sign===1?"long":"short"}}))},99,1);
+    assert.equal(applyEntryCap("S",testEntry(1.9)),"S");
+    assert.equal(applyEntryCap("S",testEntry(2)),"A");
+    assert.equal(testEntry(2.99).blocked,false);
+    assert.equal(testEntry(3).blocked,true);
+    assert.equal(testEntry(-4).blocked,false);
+    assert.equal(testEntry(1,[...results,{...results[0],filterId:"bollinger_squeeze_breakout"}]).independentFamilies,1);
+    assert.equal(testEntry(1,[{...results[0],score:75},...results.slice(1)]).score,75);
+  }
+  const extended={...candidate,marketData:{...ready,price:ready.ema20!+3*ready.atr!},filterResults:pair};
+  const freshDedup=new SignalDeduplicator();
+  freshDedup.stop();
+  const fresh=new SignalAggregator(new SignalScorer(),freshDedup,{enableForwardEvaluation:false,enableSVeto:false});
+  assert.equal((await fresh.generateSignals([extended])).length,0);
+  assert.equal((await fresh.generateSignals([{...extended,marketData:ready}]))[0]?.grade,"S");
   console.log("PASS closed snapshot, cold start, rotation, boundary, source isolation and replay");
 } finally {Date.now=original;cache.getCandles=oldRead;db.close();}

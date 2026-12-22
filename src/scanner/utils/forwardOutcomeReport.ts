@@ -11,6 +11,7 @@ type Observation = {
   predicted: number | null; delayMs: number | null;
   scenarioNet?: number | null;
   indicatorStatus:string;
+  entryBlocked:boolean;
   fullMfe?: number; fullMae?: number;
   costs: ReturnType<typeof modelForwardCosts> | null;
 };
@@ -80,7 +81,7 @@ function compareGrades(rows:Observation[]){
   const strata=new Map<string,{A:number[];S:number[]}>();
   for(const item of settled){
     const d=item.dimensions;
-    const key=JSON.stringify([d.source,d.symbol,d.direction,d.horizon,d.regime]);
+    const key=JSON.stringify([d.scoringVersion,d.source,d.symbol,d.direction,d.horizon,d.regime]);
     const bucket=strata.get(key) ?? {A:[],S:[]};
     bucket[d.grade==="A"?"A":"S"].push(item.ret!);
     strata.set(key,bucket);
@@ -121,15 +122,17 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     const inWindow = at >= window.from;
     const candidate = record(row.candidate), evaluation = record(row.evaluation), evidence = record(row.outcome_evidence);
     const probability = Number(evaluation.winProbability);
-    const config = { horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
+    const scoringVersion = evaluation.scannerEntry?.version === "family-atr-v1" ? "G1" : "previous";
+    const config = { scoringVersion, horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
       executionPolicy: evaluation.executionPolicy ?? null, originalDecision: evaluation.originalDecision ?? null,
       costModel: forwardCostIdentity(evaluation.simulatedCostModel) };
     const filters = Array.isArray(candidate.filterResults) ? [...new Set(candidate.filterResults.map((f: any) => String(f?.filterId || 'unknown')))].sort().join('+') : 'unknown';
     const item: Observation = {
+      entryBlocked:evaluation.scannerEntry?.blocked === true,
       indicatorStatus:evaluation.atrInput?.status==="validated" && evaluation.atrInput.atr>0 ? "validated" :
         String(evaluation.atrInput?.reason||"unknown"),
       id, at, effective: false, status: 'unverified', reason: 'missing_protocol',
-      dimensions: { decision: String(row.decision || 'unknown'), grade: String(row.grade || 'unknown'),
+      dimensions: { scoringVersion, decision: String(row.decision || 'unknown'), grade: String(row.grade || 'unknown'),
         regime: String(evaluation.regime || 'unknown'), direction: String(evaluation.direction || 'unknown'),
         symbol: String(row.symbol || 'unknown'), source: 'unknown', horizon: String(evaluation.horizonMinutes ?? 'unknown'),
         filters, costModel: config.costModel, configuration: createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex') },
@@ -189,7 +192,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
   }
   const selected = observations.filter(o => o.at >= window.from);
   const effective = selected.filter(o => o.effective);
-  const dimensions = ['decision', 'grade', 'direction', 'regime', 'symbol', 'source', 'horizon', 'filters', 'configuration', 'costModel'];
+  const g1 = effective.filter(o => o.dimensions.scoringVersion === 'G1');
+  const dimensions = ['scoringVersion','decision', 'grade', 'direction', 'regime', 'symbol', 'source', 'horizon', 'filters', 'configuration', 'costModel'];
   const groups: Record<string, Array<{ key: string; raw: ReturnType<typeof summarize>; effective: ReturnType<typeof summarize> }>> = {};
   for (const dimension of dimensions) {
     yield;
@@ -210,6 +214,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
     selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
     gradeComparison: compareGrades(effective),
+    entryComparison: g1.length ? {...compareGrades(g1), observations:g1.length,
+      blocked:g1.filter(o=>o.entryBlocked).length} : null,
     retrospective: scenario ? { assumption:scenario.assumption, samples:effective.filter(o=>Number.isFinite(o.scenarioNet)).length,
       meanNetPct:mean(effective.map(o=>o.scenarioNet??null)) } : null,
     overlapExcluded: selected.filter(o => o.protocol && !o.effective).length, groups,

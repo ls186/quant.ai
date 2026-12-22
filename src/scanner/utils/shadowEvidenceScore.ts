@@ -10,7 +10,7 @@ const familyById: Record<string, string> = {
 };
 const qualityIds = new Set(["spread_quality", "depth_quality", "orderbook_imbalance"]);
 
-/** Shadow evidence only. Liquidity, costs and actual grade gates are never relaxed. */
+/** Shared family extraction. G1 uses the evidence mean as a ceiling before risk gates. */
 export function shadowEvidenceScore(results: FilterResult[]) {
   const direction = directionalEvidenceV2(results.filter(result => !qualityIds.has(result.filterId ?? "")));
   const families: Record<string, { score: number; filters: string[] }> = {};

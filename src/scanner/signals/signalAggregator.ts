@@ -6,6 +6,7 @@ import { AggregationEvidence } from '../utils/aggregationEvidence';
 import { controlledAScore } from "../reviewGate";
 import { forwardAtrCandidate, projectIndicatorCandidate } from '../utils/indicatorComparison';
 import { closedMacdEvent } from '../utils/closedMacdEvent';
+import { scannerEntry, applyEntryCap } from "../utils/scannerEntry";
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
 import { marketRiskLabels } from '../utils/marketRiskLabels';
 import { independentTriggers } from '../utils/independentTriggers';
@@ -329,7 +330,7 @@ export class SignalAggregator {
       const gateShadow = {price:originalCandidate.marketData.price, observedAt:originalCandidate.timestamp,
         candidateEvidence: originalCandidate.evidence,
         indicatorShadow: originalCandidate.marketData.indicatorShadow,
-        scoreReachability: scoreReachability(originalCandidate.symbol, this.config.enableLayeredScoring, this.config.minGrade),
+        scoreReachability: scoreReachability(originalCandidate.symbol, this.config.enableLayeredScoring, this.config.minGrade, originalCandidate.marketData.assetClass !== "tokenized_equity_spot"),
         source:originalCandidate.marketData.priceSource, rules:shadowRules};
       if (!evidence.eligible) {
         trace.finish("reject", evidence.conflict ? "opposing_direction_evidence" : "insufficient_direction_evidence");
@@ -381,6 +382,13 @@ export class SignalAggregator {
       // 计算评分（根据配置选择普通评分或分层评分）
       trace.enter("scoring");
       let { score, layeredScoreInfo } = this.baseScore(candidate, true);
+      const entry = candidate.marketData.assetClass !== "tokenized_equity_spot" &&
+        projectIndicatorCandidate(candidate, Date.now()).status === "ready"
+        ? scannerEntry(candidate, score, this.scorer.getMarketCapFactor(candidate.symbol)) : undefined;
+      if (entry) {
+        shadowRules.scannerEntry = entry;
+        score = entry.score;
+      }
       trace.finish("pass");
       trace.enter("coverage");
 
@@ -541,7 +549,7 @@ export class SignalAggregator {
       }
 
       if(directionMode==='v2' && v2.counterTrend) score*=penalty;
-      const computedGrade = this.scorer.gradeSignal(score);
+      const computedGrade = applyEntryCap(this.scorer.gradeSignal(score), entry);
       const gradeBeforeVeto = directionMode==='v2' && v2.counterTrend && computedGrade==='S' ? 'A' : computedGrade;
       trace.finish("pass");
 
@@ -629,7 +637,7 @@ export class SignalAggregator {
           side: this.getDirectionalVote(candidate),
           score,
           metadata: { gateShadow, v2:v2Summary, minGrade: effectiveMinGrade, configuredMinGrade: this.config.minGrade, gradeMode,
-            scoreReachability: scoreReachability(candidate.symbol, this.config.enableLayeredScoring, effectiveMinGrade), filters: filterIds },
+            scoreReachability: scoreReachability(candidate.symbol, this.config.enableLayeredScoring, effectiveMinGrade, !!entry), filters: filterIds },
         });
         continue;
       }
@@ -638,22 +646,26 @@ export class SignalAggregator {
       trace.enter("forward");
       const aggregatedDirection = this.getAggregatedDirection(candidate, { score, grade: finalGradeAC });
       let forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
-        controlledA && controlledAScore(finalGradeAC, score) && candidate.marketData.assetClass !== "tokenized_equity_spot");
+        controlledA && !(entry && entry.baseline >= 90) && controlledAScore(finalGradeAC, score) && candidate.marketData.assetClass !== "tokenized_equity_spot");
       // Retain the observation and the original decision, even when entry is unsafe.
+      if (forwardEvaluation && entry) forwardEvaluation.scannerEntry = entry;
       const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
       const projection = projectIndicatorCandidate(candidate, Date.now());
-      if (requiresSnapshot && projection.status !== "ready") {
+      const unverified = requiresSnapshot && (!entry || projection.status !== "ready");
+      if (unverified || entry?.blocked) {
+        const reasonCode = unverified ? "forward_indicator_unverified" : "forward_atr_extension";
+        const reason = unverified ? "收盘指标未核验，仅观察" : "追价距离过大或无法核验，仅观察";
         if (!forwardEvaluation) {
-          void recordScannerGateEvent({signalId:observationSignalId,stage:"forward",gateId:"indicator_snapshot",
-            action:"block",reasonCode:"forward_indicator_unverified",symbol:candidate.symbol,score,
-            metadata:{reason:projection.reason}});
-          trace.finish("reject","forward_indicator_unverified");
+          void recordScannerGateEvent({ signalId:observationSignalId, stage:"forward",
+            gateId:unverified ? "indicator_snapshot" : "atr_extension", action:"block", reasonCode,
+            symbol:candidate.symbol, score, metadata:{entry, reason:projection.status === "ready" ? reasonCode : projection.reason} });
+          trace.finish("reject",reasonCode);
           continue;
         }
         forwardEvaluation = {...forwardEvaluation, originalDecision:forwardEvaluation.originalDecision ?? forwardEvaluation.decision,
-          decision:"block",executionPolicy:"block",
-          reasonCodes:["forward_indicator_unverified",...(forwardEvaluation.reasonCodes??[]).filter(c=>c!=="forward_pass")],
-          reasons:["收盘指标未核验，仅观察",...forwardEvaluation.reasons]};
+          decision:"block", executionPolicy:"block",
+          reasonCodes:[reasonCode,...(forwardEvaluation.reasonCodes??[]).filter(c=>c!=="forward_pass")],
+          reasons:[reason,...forwardEvaluation.reasons]};
       }
       if (forwardEvaluation) {
         const event = { candidate, evaluation: forwardEvaluation, score, grade: finalGradeAC };
@@ -688,7 +700,7 @@ export class SignalAggregator {
           stage: "forward",
           gateId: "forward_evaluation",
           action: forwardPolicy === "block" ? "block" : forwardEvaluation.decision === "wait" ? "wait" : "degrade",
-          reasonCode: reasonCodes.includes("forward_indicator_unverified") ? "forward_indicator_unverified" : bindingReasonCodes[0] || policyReason,
+          reasonCode: reasonCodes.includes("forward_indicator_unverified") ? "forward_indicator_unverified" : reasonCodes.includes("forward_atr_extension") ? "forward_atr_extension" : bindingReasonCodes[0] || policyReason,
           riskFamilies: forwardEvaluation.riskFamilies || ["forward_quality"],
           originalGrade: finalGradeAC,
           effectiveGrade: forwardPolicy === "degrade" ? (finalGradeAC === "S" ? "A" : finalGradeAC === "A" ? "B" : finalGradeAC) : finalGradeAC,
@@ -756,6 +768,7 @@ export class SignalAggregator {
           ...signal.metadata,
           trigger_price: triggerPrice,
           direction: aggregatedDirection || undefined,
+          scannerEntry: entry,
           _antiChase: antiChase.reasons.length ? { reasons: antiChase.reasons } : undefined,
         }, aggregatedDirection);
       } catch {}

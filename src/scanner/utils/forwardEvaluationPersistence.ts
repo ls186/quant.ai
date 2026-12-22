@@ -251,7 +251,7 @@ function buildForwardDedupeKey(event: {
       event.candidate.marketData.priceSource?.exchange ?? null,
       event.candidate.marketData.priceSource?.environment ?? null,
       event.candidate.marketData.priceSource?.market ?? null,
-      forwardCostIdentity(event.evaluation.simulatedCostModel)])).digest('hex'),
+      forwardCostIdentity(event.evaluation.simulatedCostModel),event.evaluation.scannerEntry?.version ?? null])).digest('hex'),
 	].join("|");
 }
 
