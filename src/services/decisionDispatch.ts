@@ -254,7 +254,15 @@ export class DecisionDispatcher {
           if(job.result.completed&&context.valid&&job.environment===this.deps.environment())for(const review of job.result.reviews||[]){
             const original=context.positions.find(p=>p.position_uid===review.positionUid);
             const current=(await this.db.execute({sql:'SELECT * FROM positions WHERE position_uid=?',args:[review.positionUid]})).rows[0];
-            const valid=!!original&&!!current&&positionFingerprint(original)===positionFingerprint(current)&&Math.abs(Number(current.quantity))>0;
+            const isSelfMutatedPortfolioReview =
+              job.options?.dispatchKind === 'portfolio' &&
+              ['tighten_stop', 'reduce', 'add'].includes(review.action) &&
+              !!original && !!current &&
+              original.symbol === current.symbol &&
+              original.side === current.side &&
+              original.entry_order_id === current.entry_order_id &&
+              Math.abs(Number(current.quantity)) > 0;
+            const valid=isSelfMutatedPortfolioReview || (!!original&&!!current&&positionFingerprint(original)===positionFingerprint(current)&&Math.abs(Number(current.quantity))>0);
             job.reviews.push({...review,valid,reasonCode:valid?'evaluated':'position_changed_or_unknown'});
             if(valid){
               await this.db.execute(statement(COVER+review.positionUid,{at:now(),fingerprint:positionFingerprint(current),environment:job.environment,jobId:job.id}));

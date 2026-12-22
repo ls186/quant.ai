@@ -77,7 +77,7 @@
     el('jobs').replaceChildren(node('h4', '触发、评估与执行记录', 'audit-sub-heading'));
     const statusMap = { pending: '排队', running: '评估中', completed: '完成', failed: '失败／结论不完整', expired: '排队过期', interrupted: '中断待核对', skipped: '已跳过／取消' };
     const sourceMap = { scanner: '扫描桥接', alert: '预警', periodic: '周期决策', gap: '定期补漏' };
-    const actionMap = { hold: '继续持有', reduce: '建议减仓', close: '建议全平' };
+    const actionMap = { hold: '继续持有', reduce: '减仓', close: '平仓', tighten_stop: '收紧止损', add: '浮盈加仓' };
 
     const statusFilter = el('filter-status')?.value || 'all';
     const symbolQuery = (el('filter-symbol')?.value || '').trim().toUpperCase();

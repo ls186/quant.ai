@@ -94,6 +94,17 @@ async function main(){
   assert.equal((await app.request('http://localhost/',{method:'PUT',headers:{Authorization:'Bearer test','Content-Type':'application/json'},body:JSON.stringify({gapMinutes:0})})).status,400);
   const result=await (await app.request('http://localhost/',{headers:{Authorization:'Bearer test'}})).json() as any;
   assert(result.success);assert(result.jobs.length);assert.equal(result.positions[0].positionUid,'p1');
+  // Portfolio self-mutating review actions (tighten_stop / reduce / add) must refresh coverage with the new fingerprint
+  const pfJob=await enqueueDispatch(db,{source:'periodic',symbol:'ALL',environment,options:{dispatchKind:'portfolio',epoch:'ep1',cycle:'c1'}},now+100000);
+  now+=101000;
+  const pfRunner=new DecisionDispatcher(db,{environment:()=>environment,enabled:async()=>true,now:()=>now,run:async()=>{
+    await db.execute("UPDATE positions SET stop_loss=98 WHERE position_uid='p1'");
+    return {started:true,completed:true,reasonCode:'portfolio_review',message:'ok',reviews:[{positionUid:'p1',action:'tighten_stop',reason:'intact'}]};
+  }});
+  await pfRunner.drain();
+  const covAfterTighten=(await dispatchCoverage(db,config,environment)).find(c=>c.positionUid==='p1');
+  assert.equal(covAfterTighten?.valid,true,'Portfolio tighten_stop must update coverage fingerprint');
+  assert.equal((await readDispatchJob(db,pfJob.job.id))?.reviews?.[0]?.reasonCode,'evaluated');
   peer.close();db.close();console.log('PASS unified dispatch merging, dedup, cross-worker lease, candidate isolation, cooldown fairness, gap coverage, stale positions, crash recovery and authenticated API');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
