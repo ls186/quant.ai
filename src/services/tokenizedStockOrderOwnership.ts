@@ -56,6 +56,7 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
     const entryPriceNum = Number(row.entry_price);
     const leverageNum = Number(row.leverage);
     const nativeStopOrderId = String(row.native_stop_order_id ?? metadata.nativeStopOrderId ?? "").trim() || undefined;
+    const nativeTpOrderId = String(metadata.nativeTpOrderId ?? "").trim() || undefined;
     return [{
       positionId: String(row.position_id),
       contract,
@@ -67,6 +68,7 @@ export async function readTokenizedStockExecutionOwnership(db: Pick<Client, "exe
       stopLoss: Number.isFinite(stopLossNum) && stopLossNum > 0 ? stopLossNum : null,
       takeProfit: Number.isFinite(takeProfitNum) && takeProfitNum > 0 ? takeProfitNum : null,
       nativeStopOrderId,
+      nativeTpOrderId,
       source: String(row.source || ""),
       externalObserveOnly: isExternalObserveOnlyPosition({ source: row.source, metadata }),
     }];

@@ -206,9 +206,12 @@ export async function confirmTerminalOrder(
   orderId: string,
   contract: string,
   fallbackPrice = 0,
+  options?: { maxAttempts?: number; retryDelayMs?: number },
 ): Promise<ParsedFilledOrder> {
+  const maxAttempts = Math.max(1, Math.floor(options?.maxAttempts ?? 3));
+  const retryDelayMs = Math.max(0, Math.floor(options?.retryDelayMs ?? 300));
   let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const parsed = parseFilledOrder(await client.getOrder(orderId, contract), fallbackPrice);
       if (parsed.isTerminal) return parsed;
@@ -216,7 +219,9 @@ export async function confirmTerminalOrder(
     } catch (error) {
       lastError = error;
     }
-    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300));
+    if (attempt + 1 < maxAttempts && retryDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+    }
   }
   throw new Error(`无法确认订单 ${orderId} 成交状态: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }

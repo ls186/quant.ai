@@ -136,11 +136,43 @@ export async function readProtectedHaltRecoveryPreview(db: Reader): Promise<Prot
       nativeStop: hasConfirmedStop ? { id: state.id, price: stopPrice } : null,
     });
   }
+  const tokenized = await readTokenizedStockExecutionOwnership(db, environment.id);
+  const equityGroups = new Map<string, typeof tokenized.positions>();
+  for (const pos of tokenized.positions) {
+    const key = `${pos.contract}:${pos.side}`;
+    equityGroups.set(key, [...(equityGroups.get(key) || []), pos]);
+  }
+  for (const group of equityGroups.values()) {
+    const first = group[0];
+    const quantity = group.reduce((sum, p) => sum + p.quantity, 0);
+    const valid = group.every((p) => typeof p.entryPrice === "number" && p.entryPrice > 0 && typeof p.leverage === "number" && p.leverage > 0 && closeEnough(p.leverage, first.leverage!));
+    const entryPrice = valid && quantity > 0 ? group.reduce((sum, p) => sum + p.quantity * p.entryPrice!, 0) / quantity : 0;
+    const stopIds = [...new Set(group.map((p) => p.nativeStopOrderId).filter((id): id is string => Boolean(id)))];
+    const stopPrices = group.map((p) => p.stopLoss).filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+    const requiredStopPrice = stopPrices.length === group.length
+      ? (first.side === "long" ? Math.max(...stopPrices) : Math.min(...stopPrices))
+      : null;
+    const hasConfirmedStop = valid && stopIds.length === 1 && requiredStopPrice !== null;
+    positions.push({
+      symbol: first.symbol,
+      contract: first.contract,
+      side: first.side,
+      quantity,
+      entryPrice,
+      leverage: valid ? first.leverage! : 0,
+      stopLoss: requiredStopPrice,
+      nativeStop: hasConfirmedStop ? { id: stopIds[0], price: requiredStopPrice } : null,
+    });
+  }
   return {
     environmentId: environment.id,
-    logicalPositions: posRows.length,
+    logicalPositions: posRows.length + tokenized.positions.length,
     positions,
-    allLocallyProtected: positions.length > 0 && positions.every(item => item.nativeStop !== null),
+    allLocallyProtected:
+      positions.length > 0 &&
+      !tokenized.legacyUnattributed &&
+      tokenized.pending.length === 0 &&
+      positions.every(item => item.nativeStop !== null),
   };
 }
 
@@ -192,6 +224,85 @@ async function assertNoPending(db: Reader) {
   if (tables.has("position_action_intents") &&
       (await db.execute("SELECT 1 FROM position_action_intents WHERE status NOT IN ('committed','failed') LIMIT 1")).rows.length)
     throw new Error("仍有未完成持仓执行意图，不能带仓自动恢复");
+  if (tables.has("tokenized_stock_resting_orders") &&
+      (await db.execute({ sql: "SELECT 1 FROM tokenized_stock_resting_orders WHERE environment=? AND status IN ('preparing','uncertain') LIMIT 1", args: [env] })).rows.length)
+    throw new Error("仍有待核对美股限价挂单，不能带仓自动恢复");
+}
+
+type RemotePosition = ReturnType<typeof remoteSnapshot>[number];
+
+/**
+ * Strictly verify all open US equity perp positions owned by tokenized_stock_contract_positions:
+ * - No pending/unattributed equity orders may exist.
+ * - Every open equity position must match the live exchange position (size, entryPrice, leverage)
+ *   and possess a live native stop order ID that will be verified via client.getProtectiveStop.
+ * - Verified equity positions are removed from the crypto-table comparison while their native SL/TP
+ *   orders are registered into expected/expectedTp for strict exchange order verification.
+ */
+async function reconcileProtectedEquityPositions(
+  db: Reader,
+  environmentId: string,
+  allRemote: RemotePosition[],
+  expected: Map<string, RequiredStop>,
+  expectedTp: Set<string>,
+  suffix: string,
+) {
+  const tokenized = await readTokenizedStockExecutionOwnership(db, environmentId);
+  if (tokenized.pending.length || tokenized.legacyUnattributed) {
+    throw new Error(`美股代币合约仍有待核对委托或未归属仓位，${suffix}`);
+  }
+  if (!tokenized.positions.length) {
+    return { tokenized, cryptoRemote: allRemote, equityCount: 0 };
+  }
+  const remoteByKey = new Map(allRemote.map((p) => [p.key, p]));
+  const equityGroups = new Map<string, typeof tokenized.positions>();
+  for (const pos of tokenized.positions) {
+    const key = `${pos.contract}:${pos.side}`;
+    equityGroups.set(key, [...(equityGroups.get(key) || []), pos]);
+  }
+  const matchedEquityKeys = new Set<string>();
+  for (const [key, group] of equityGroups.entries()) {
+    const remotePos = remoteByKey.get(key);
+    if (!remotePos) {
+      throw new Error(`美股代币合约本地与交易所持仓不一致 (${key})，${suffix}`);
+    }
+    const quantity = group.reduce((sum, p) => sum + p.quantity, 0);
+    if (group.some((p) => !p.entryPrice || !p.leverage)) {
+      throw new Error(`美股代币合约持仓入场价或杠杆无效 (${key})，${suffix}`);
+    }
+    const entryPrice = group.reduce((sum, p) => sum + p.quantity * p.entryPrice!, 0) / quantity;
+    if (
+      !closeEnough(quantity, remotePos.size) ||
+      !closeEnough(entryPrice, remotePos.entryPrice, 1e-6) ||
+      group.some((p) => !closeEnough(p.leverage!, remotePos.leverage))
+    ) {
+      throw new Error(`美股代币合约持仓数量、入场价或杠杆与交易所不一致 (${key})，${suffix}`);
+    }
+    const stopIds = [...new Set(group.map((p) => p.nativeStopOrderId).filter((id): id is string => Boolean(id)))];
+    const stopPrices = group.map((p) => p.stopLoss).filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+    if (stopIds.length !== 1 || stopPrices.length !== group.length) {
+      throw new Error(`美股代币合约持仓缺少已确认的原生止损保护 (${key})，${suffix}`);
+    }
+    const requiredStopPrice = remotePos.side === "long" ? Math.max(...stopPrices) : Math.min(...stopPrices);
+    const stopKey = `${remotePos.contract}:${stopIds[0]}`;
+    if (expected.has(stopKey)) {
+      throw new Error(`多个持仓共用了同一原生止损编号 (${stopKey})，${suffix}`);
+    }
+    expected.set(stopKey, {
+      contract: remotePos.contract,
+      side: remotePos.side,
+      price: requiredStopPrice,
+      id: stopIds[0],
+    });
+    for (const p of group) {
+      if (p.nativeTpOrderId) {
+        expectedTp.add(`${remotePos.contract}:${p.nativeTpOrderId}`);
+      }
+    }
+    matchedEquityKeys.add(key);
+  }
+  const cryptoRemote = allRemote.filter((p) => !matchedEquityKeys.has(p.key));
+  return { tokenized, cryptoRemote, equityCount: matchedEquityKeys.size };
 }
 async function localSnapshot(db: Reader) {
   const positions = (await db.execute(`SELECT position_uid,exchange,symbol,side,quantity,entry_order_id,entry_price,leverage,
@@ -240,8 +351,18 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   await assertNoPending(db);
   const accountingBefore = operational ? await operationalRecoveryProof(db,halt) : undefined;
   const before = await localSnapshot(db);
-  const positions = remoteSnapshot(await client.getPositions(2, { forceRefresh: true }));
-  if (!positions.length && !operational) throw new Error("持仓已变化，等待下一轮空仓恢复核验");
+  const allRemotePositions = remoteSnapshot(await client.getPositions(2, { forceRefresh: true }));
+  if (!allRemotePositions.length && !operational) throw new Error("持仓已变化，等待下一轮空仓恢复核验");
+  const expected = new Map<string, RequiredStop>();
+  const expectedTp = new Set<string>();
+  const { tokenized: tokenizedBefore, cryptoRemote: positions, equityCount } = await reconcileProtectedEquityPositions(
+    db,
+    environment.id,
+    allRemotePositions,
+    expected,
+    expectedTp,
+    "不能自动恢复",
+  );
   const locals = new Map<string, Array<Record<string, any>>>();
   for (const row of before.positions) {
     if (!row.position_uid || row.exchange !== environment.exchange || !["long", "short"].includes(String(row.side)) || !/^[A-Z0-9]+$/.test(String(row.symbol)))
@@ -251,8 +372,6 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
     locals.set(key, [...(locals.get(key) || []), row]);
   }
   if (locals.size !== positions.length) throw new Error("本地与交易所持仓不一致，不能自动恢复");
-  const expected = new Map<string, RequiredStop>();
-  const expectedTp = new Set<string>();
   for (const position of positions) {
     const rows = locals.get(position.key);
     if (!rows?.length) throw new Error("交易所存在未入账持仓，不能自动恢复");
@@ -313,7 +432,7 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   await readOrders();
   if (JSON.stringify(await checkAccountSafety(db, await client.getFuturesAccount())) !== JSON.stringify(halt))
     throw new Error("账户风险已变化，保留熔断");
-  if (JSON.stringify(remoteSnapshot(await client.getPositions(2, { forceRefresh: true }))) !== JSON.stringify(positions))
+  if (JSON.stringify(remoteSnapshot(await client.getPositions(2, { forceRefresh: true }))) !== JSON.stringify(allRemotePositions))
     throw new Error("核验期间交易所持仓发生变化，保留熔断");
   if (Date.now() - started > 60_000) throw new Error("账户熔断恢复核验超过 60 秒，保留熔断");
   const tx = await db.transaction("write");
@@ -323,6 +442,8 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
       throw new Error("技术性熔断自动恢复已关闭，保留熔断");
     if (operational && await operationalRecoveryProof(tx,halt) !== accountingBefore)
       throw new Error("恢复核验期间成交账本发生变化，保留熔断");
+    if (JSON.stringify(await readTokenizedStockExecutionOwnership(tx, environment.id)) !== JSON.stringify(tokenizedBefore))
+      throw new Error("核验期间美股代币合约状态发生变化，保留熔断");
     if (JSON.stringify(await localSnapshot(tx)) !== JSON.stringify(before) || environmentSnapshot() !== environmentBefore ||
         captureTradeExecutionState().revision !== execution.revision ||
         verified.some(item => !protectiveStopMatches(item.stop, item.expected)))
@@ -335,8 +456,8 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
     if (result.rowsAffected !== 1) throw new Error("核验期间熔断或故障版本发生变化，未解除");
     await tx.execute({ sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
       args: ["safety:last_account_halt_reset", JSON.stringify({ previousHalt: halt, reconciledAt: new Date().toISOString(),
-        mode: operational ? "automatic_reconciled" : "automatic_transient_read", recoveryBasis: positions.length ? "protected_positions" : "flat_account", environment: environment.id,
-        positions: positions.length, logicalPositions: before.positions.length, regularOrders: 0, conditionalOrders: expected.size,
+        mode: operational ? "automatic_reconciled" : "automatic_transient_read", recoveryBasis: allRemotePositions.length ? "protected_positions" : "flat_account", environment: environment.id,
+        positions: allRemotePositions.length, logicalPositions: before.positions.length + equityCount, regularOrders: 0, conditionalOrders: expected.size,
         protection: [...expected.values()] }), new Date().toISOString()] });
     await tx.commit();
   } catch (error) { await tx.rollback(); throw error; }
@@ -367,15 +488,21 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   const execution = captureTradeExecutionState();
   if (execution.busySymbols.size) throw new Error("当前有交易正在执行，请稍后重试");
   await assertNoPending(db);
-  const tokenizedBefore = await readTokenizedStockExecutionOwnership(db, environment.id);
-  if (tokenizedBefore.pending.length || tokenizedBefore.positions.length || tokenizedBefore.legacyUnattributed) {
-    throw new Error("美股代币合约仍待恢复或对账，不能带仓解除账户熔断");
-  }
   const before = await localSnapshot(db);
-  const positions = remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })));
-  if (!positions.length) {
+  const allRemotePositions = remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })));
+  if (!allRemotePositions.length) {
     throw new Error("当前已无交易所持仓，请取消勾选带仓选项后按常规空仓核验解除");
   }
+  const expected = new Map<string, RequiredStop>();
+  const expectedTp = new Set<string>();
+  const { tokenized: tokenizedBefore, cryptoRemote: positions, equityCount } = await reconcileProtectedEquityPositions(
+    db,
+    environment.id,
+    allRemotePositions,
+    expected,
+    expectedTp,
+    "不能带仓解除熔断",
+  );
   const locals = new Map<string, Array<Record<string, any>>>();
   for (const row of before.positions) {
     if (!row.position_uid || row.exchange !== environment.exchange || !["long", "short"].includes(String(row.side)) || !/^[A-Z0-9]+$/.test(String(row.symbol))) {
@@ -386,8 +513,6 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
     locals.set(key, [...(locals.get(key) || []), row]);
   }
   if (locals.size !== positions.length) throw new Error("本地与交易所持仓不一致，不能带仓解除熔断");
-  const expected = new Map<string, RequiredStop>();
-  const expectedTp = new Set<string>();
   for (const position of positions) {
     const rows = locals.get(position.key);
     if (!rows?.length) throw new Error("交易所存在未入账持仓，不能带仓解除熔断");
@@ -450,7 +575,7 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   if (JSON.stringify(await checkAccountSafety(db, account)) !== JSON.stringify(originalHalt)) {
     throw new Error("账户风险已变化，保留熔断");
   }
-  if (JSON.stringify(remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })))) !== JSON.stringify(positions)) {
+  if (JSON.stringify(remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })))) !== JSON.stringify(allRemotePositions)) {
     throw new Error("核验期间交易所持仓发生变化，保留熔断");
   }
   if (Date.now() - started > 60_000) throw new Error("账户熔断恢复核验超过 60 秒，保留熔断");
@@ -458,7 +583,7 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   try {
     await assertNoPending(tx);
     const tokenizedAfter = await readTokenizedStockExecutionOwnership(tx, environment.id);
-    if (tokenizedAfter.pending.length || tokenizedAfter.positions.length || tokenizedAfter.legacyUnattributed) {
+    if (JSON.stringify(tokenizedAfter) !== JSON.stringify(tokenizedBefore)) {
       throw new Error("美股代币合约状态在核验期间发生变化，不能带仓解除账户熔断");
     }
     if (JSON.stringify(await localSnapshot(tx)) !== JSON.stringify(before) || environmentSnapshot() !== environmentBefore ||
@@ -484,8 +609,8 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
           mode: "manual_protected_position_reconciled",
           recoveryBasis: "protected_positions",
           environment: environment.id,
-          positions: positions.length,
-          logicalPositions: before.positions.length,
+          positions: allRemotePositions.length,
+          logicalPositions: before.positions.length + equityCount,
           regularOrders: 0,
           conditionalOrders: expected.size,
           protection,
@@ -495,8 +620,8 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
     });
     await tx.commit();
     return {
-      positions: positions.length,
-      logicalPositions: before.positions.length,
+      positions: allRemotePositions.length,
+      logicalPositions: before.positions.length + equityCount,
       conditionalOrders: expected.size,
       protection,
     };

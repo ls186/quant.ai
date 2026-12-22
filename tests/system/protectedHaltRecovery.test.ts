@@ -353,3 +353,187 @@ console.log("PASS sync_position transient read retry & automatic recovery regres
   }
 }
 console.log("PASS protected halt recovery with verified native SL + tracked native TP");
+
+// Operational & manual protected halt recovery with verified US equity perp positions
+// (tokenized_stock_contract_positions) protected by native SL + optional native TP.
+{
+  const prevEnv = {
+    EXCHANGE: process.env.EXCHANGE,
+    BINANCE_API_KEY: process.env.BINANCE_API_KEY,
+    BINANCE_USE_TESTNET: process.env.BINANCE_USE_TESTNET,
+  };
+  Object.assign(process.env, { EXCHANGE: "binance", BINANCE_API_KEY: "offline-equity-test", BINANCE_USE_TESTNET: "true" });
+  const envId = quantEnvironment().id;
+  const { createHash } = await import("node:crypto");
+  const { initQuantStorage } = await import("../../src/quant/storage");
+
+  async function equityFixture() {
+    const file = join(mkdtempSync(join(tmpdir(), "protected-halt-equity-")), "test.db").replaceAll("\\", "/");
+    const db = createClient({ url: `file:${file}` });
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    await initQuantStorage(db);
+    await db.execute(`CREATE TABLE IF NOT EXISTS tokenized_stock_contract_positions (
+      position_id TEXT PRIMARY KEY,
+      symbol TEXT NOT NULL,
+      contract TEXT NOT NULL,
+      side TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      entry_price REAL NOT NULL,
+      leverage REAL NOT NULL,
+      stop_loss REAL,
+      take_profit REAL,
+      status TEXT NOT NULL,
+      source TEXT,
+      native_stop_order_id TEXT,
+      metadata_json TEXT
+    )`);
+    await db.execute({
+      sql: `INSERT INTO tokenized_stock_contract_positions
+        (position_id, symbol, contract, side, quantity, entry_price, leverage, stop_loss, take_profit, status, source, native_stop_order_id, metadata_json)
+        VALUES ('tsc_coin_1', 'COIN', 'COIN_USDT', 'short', 0.13, 97.29, 2, 100.88, 93.26, 'OPEN', 'resting_limit', '1000000338599774', ?)`,
+      args: [JSON.stringify({
+        executionMode: "live",
+        executionEnvironment: envId,
+        nativeStopOrderId: "1000000338599774",
+        nativeTpOrderId: "1000000338599786",
+        stopLoss: 100.88,
+        takeProfit: 93.26,
+      })],
+    });
+    const triggeredAt = new Date(Date.now() - 120_000).toISOString();
+    const reconciledAt = new Date(Date.now() - 115_000).toISOString();
+    const clientOrderId = "q349fe2fa7c68f838bb3d67c2";
+    await db.execute({
+      sql: `INSERT INTO quant_order_intents
+        (client_order_id, environment, execution, symbol, action, order_id, status, request_json, context_json, created_at, updated_at)
+        VALUES (?, ?, 'testnet', 'GPS', 'open', '247020463', 'unfilled', ?, '{}', ?, ?)`,
+      args: [
+        clientOrderId,
+        envId,
+        JSON.stringify({ contract: "GPS_USDT", size: 100, tif: "gtx", clientOrderId }),
+        triggeredAt,
+        reconciledAt,
+      ],
+    });
+    const obsPayload = {
+      protocol: 1,
+      clientOrderId,
+      orderId: "247020463",
+      environment: envId,
+      contract: "GPS_USDT",
+      size: 100,
+      filledSize: 0,
+      isTerminal: true,
+    };
+    const obsHash = createHash("sha256").update(JSON.stringify(obsPayload)).digest("hex");
+    await db.execute({
+      sql: "INSERT INTO quant_order_observations (id, client_order_id, payload, observed_at) VALUES (?, ?, ?, ?)",
+      args: [obsHash, clientOrderId, JSON.stringify(obsPayload), Date.parse(reconciledAt)],
+    });
+    const halt = {
+      reason: `unknown_open_order:GPS:${clientOrderId}`,
+      closeRequired: false,
+      triggeredAt,
+      recoveryVersion: 1,
+    };
+    await db.execute({
+      sql: "INSERT INTO system_config(key, value, updated_at) VALUES(?, ?, ?)",
+      args: ["safety:account_halt", JSON.stringify(halt), triggeredAt],
+    });
+    await db.execute({
+      sql: "INSERT INTO system_config(key, value, updated_at) VALUES('runtime:AUTO_RECOVER_RECONCILED_HALT', 'true', ?)",
+      args: [triggeredAt],
+    });
+    const remote = [{ contract: "COIN_USDT", size: "-0.13", positionSide: "BOTH", entryPrice: "97.29", leverage: "2" }];
+    const client: any = {
+      getPositions: async () => structuredClone(remote),
+      getFuturesAccount: async () => ({ total: 4973.28, unrealisedPnl: 0 }),
+      getContractInfo: async () => ({ priceTick: 0.01 }),
+      getPendingOrderRisk: async () => [
+        { id: "1000000338599774", contract: "COINUSDT", kind: "conditional", reduceOnly: true },
+        { id: "1000000338599786", contract: "COINUSDT", kind: "conditional", reduceOnly: true },
+      ],
+      getProtectiveStop: async (contract: string, id: string) => {
+        if (contract === "COIN_USDT" && id === "1000000338599774") {
+          return {
+            id: "1000000338599774",
+            contract: "COIN_USDT",
+            side: "short",
+            triggerPrice: 100.88,
+            active: true,
+            stopMarket: true,
+            markPrice: true,
+            closeAll: true,
+            reduceOnly: true,
+            expiresAt: null,
+          };
+        }
+        return null;
+      },
+    };
+    return { db, client, halt, now: Date.now() };
+  }
+
+  try {
+    // 1. Automatic reconciled halt recovery succeeds with verified US equity position + SL + TP
+    {
+      const { db, client, now } = await equityFixture();
+      try {
+        const preview = await readProtectedHaltRecoveryPreview(db);
+        assert.equal(preview.positions.length, 1);
+        assert.equal(preview.positions[0].contract, "COIN_USDT");
+        assert.equal(preview.positions[0].nativeStop?.id, "1000000338599774");
+        assert.equal(preview.allLocallyProtected, true);
+
+        assert.equal(await recover(db, client, now), true);
+        assert.equal(await getAccountHalt(db), null);
+        const audit = JSON.parse(String((await db.execute("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'")).rows[0].value));
+        assert.equal(audit.mode, "automatic_reconciled");
+        assert.equal(audit.recoveryBasis, "protected_positions");
+        assert.equal(audit.positions, 1);
+        assert.equal(audit.logicalPositions, 1);
+        assert.equal(audit.protection[0].contract, "COIN_USDT");
+        assert.equal(audit.protection[0].id, "1000000338599774");
+      } finally { db.close(); }
+    }
+
+    // 2. Manual protected recovery also succeeds with verified US equity position
+    {
+      const { db, client, halt } = await equityFixture();
+      try {
+        const res = await clearProtectedAccountHaltAfterManualReconciliation(db, client, halt);
+        assert.equal(res.positions, 1);
+        assert.equal(res.logicalPositions, 1);
+        assert.equal(res.protection[0].contract, "COIN_USDT");
+        assert.equal(await getAccountHalt(db), null);
+      } finally { db.close(); }
+    }
+
+    // 3. Refusal when US equity position is missing native stop or has an untracked conditional order
+    {
+      const { db, client, now } = await equityFixture();
+      try {
+        client.getPendingOrderRisk = async () => [
+          { id: "1000000338599774", contract: "COINUSDT", kind: "conditional", reduceOnly: true },
+          { id: "1000000338599786", contract: "COINUSDT", kind: "conditional", reduceOnly: true },
+          { id: "9999999999999999", contract: "COINUSDT", kind: "conditional", reduceOnly: true },
+        ];
+        await assert.rejects(() => recover(db, client, now), /存在额外挂单/);
+        assert(await getAccountHalt(db));
+      } finally { db.close(); }
+    }
+    {
+      const { db, client, now } = await equityFixture();
+      try {
+        await db.execute("UPDATE tokenized_stock_contract_positions SET native_stop_order_id=NULL, metadata_json=json_remove(metadata_json,'$.nativeStopOrderId')");
+        await assert.rejects(() => recover(db, client, now), /缺少已确认的原生止损保护/);
+        assert(await getAccountHalt(db));
+      } finally { db.close(); }
+    }
+    console.log("PASS protected halt recovery with verified US equity perp position (auto + manual + safety guards)");
+  } finally {
+    if (prevEnv.EXCHANGE === undefined) delete process.env.EXCHANGE; else process.env.EXCHANGE = prevEnv.EXCHANGE;
+    if (prevEnv.BINANCE_API_KEY === undefined) delete process.env.BINANCE_API_KEY; else process.env.BINANCE_API_KEY = prevEnv.BINANCE_API_KEY;
+    if (prevEnv.BINANCE_USE_TESTNET === undefined) delete process.env.BINANCE_USE_TESTNET; else process.env.BINANCE_USE_TESTNET = prevEnv.BINANCE_USE_TESTNET;
+  }
+}

@@ -34,5 +34,59 @@ async function main() {
     db.close();
   }
   console.log("PASS ordinary confirmation retains partial fills, rejects invalid/receding receipts, persists before accounting and never resubmits");
+
+  // GTX Maker TTL expiry: tolerate bounded testnet read-after-cancel convergence lag (>3 polls)
+  // without falsely latching unknown_open_order.
+  {
+    const db = createClient({ url: ":memory:" });
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    const { initQuantStorage } = await import("../../src/quant/storage");
+    const { quantEnvironment } = await import("../../src/quant/environment");
+    await initQuantStorage(db);
+    const id = "q349fe2fa7c68f838bb3d67c2";
+    const nowIso = new Date().toISOString();
+    await db.execute({
+      sql: `INSERT INTO quant_order_intents
+        (client_order_id, environment, execution, symbol, action, order_id, status, request_json, context_json, created_at, updated_at)
+        VALUES (?, ?, 'testnet', 'GPS', 'open', '247020463', 'acknowledged', ?, '{}', ?, ?)`,
+      args: [
+        id,
+        quantEnvironment().id,
+        JSON.stringify({ contract: "GPS_USDT", size: 100, tif: "gtx", price: "0.01", clientOrderId: id }),
+        nowIso,
+        nowIso,
+      ],
+    });
+    let cancelCalls = 0;
+    let postCancelReads = 0;
+    const client = {
+      cancelOrder: async (orderId: string, contract?: string) => {
+        assert.equal(orderId, "247020463");
+        assert.equal(contract, "GPS_USDT");
+        cancelCalls++;
+      },
+      getOrder: async (orderId: string, contract?: string) => {
+        if (cancelCalls > 0) postCancelReads++;
+        // Simulate Binance testnet read-after-cancel lag: first 4 polls after cancel still return "open"
+        const status = cancelCalls > 0 && postCancelReads >= 5 ? "cancelled" : "open";
+        return {
+          id: orderId,
+          contract,
+          size: 100,
+          filled: 0,
+          status,
+          fill_price: "0",
+        };
+      },
+    };
+    const result = await confirmQuantOrder(db, client, id, 0.01, { waitTtlMs: 30, pollIntervalMs: 20 });
+    assert.equal(cancelCalls, 1);
+    assert.equal(postCancelReads, 5);
+    assert.equal(result.isTerminal, true);
+    assert.equal(result.filledSize, 0);
+    assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status, "acknowledged");
+    db.close();
+  }
+  console.log("PASS GTX Maker TTL cancel tolerates bounded read-after-cancel lag without false unknown_open_order");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

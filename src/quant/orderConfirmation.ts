@@ -51,6 +51,15 @@ export async function confirmQuantOrder(
         }
         if (pollMs >= 250) await new Promise(resolve => setTimeout(resolve, 250));
       }
+      // After GTX TTL cancel, allow bounded read-after-cancel convergence (~3.5s) on testnet replicas
+      // so a normal unfilled Maker cancel does not falsely latch unknown_open_order.
+      return await confirmTerminalOrder(
+        { getOrder: readObservedOrder },
+        intent.order_id,
+        request.contract,
+        fallbackPrice,
+        { maxAttempts: 8, retryDelayMs: pollMs >= 250 ? 500 : 20 },
+      );
     }
     return await confirmTerminalOrder({ getOrder: readObservedOrder }, intent.order_id, request.contract, fallbackPrice);
   } catch (error) {
