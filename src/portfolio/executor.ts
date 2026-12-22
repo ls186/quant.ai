@@ -445,6 +445,7 @@ export async function executePortfolio(
 		});
 	}
 	let complete = true;
+	let needsCheck = false;
 	for (const exit of v.exits) {
 		const p = s.holdings.find((h) => h.uid === exit.uid)!;
 		const recheck = async () => {
@@ -563,6 +564,7 @@ export async function executePortfolio(
 		});
 		if (!verified) {
 			complete = false;
+			if (actionStatus === "check_required") needsCheck = true;
 			break;
 		}
 	}
@@ -1018,6 +1020,7 @@ export async function executePortfolio(
 				});
 				if (!addVerified) {
 					complete = false;
+					needsCheck = true;
 					break;
 				}
 			} catch (err) {
@@ -1056,6 +1059,7 @@ export async function executePortfolio(
 				});
 				if (needsRecon) {
 					complete = false;
+					needsCheck = true;
 					break;
 				}
 			} finally {
@@ -1066,7 +1070,7 @@ export async function executePortfolio(
 	}
 	await db.execute({
 		sql: "UPDATE ai_portfolio_cycles SET status=?,updated=? WHERE id=?",
-		args: [complete ? "reviewed" : "check_required", Date.now(), s.snapshotId],
+		args: [complete ? "reviewed" : needsCheck ? "check_required" : "failed", Date.now(), s.snapshotId],
 	});
 	return {
 		...result(complete, "portfolio_review"),

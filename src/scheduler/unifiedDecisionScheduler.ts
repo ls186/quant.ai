@@ -104,7 +104,8 @@ export async function dispatchDecision(options:any,source:DispatchSource,legacy:
     if(!alert||alert.origin.environment!==environment||alert.expiresAt<=Date.now())return claimLost;
     if(!config.enabled)return await consumeScannerEntryAlert(db,reminder.key,reminder.snapshot)?legacy():claimLost;
   }
-  const symbol=options?.triggerInfo?.symbol||options?.focusSymbols?.[0]||'ALL';
+  const focusSymbols=Array.isArray(options?.focusSymbols)?options.focusSymbols.filter((s:unknown):s is string=>typeof s==='string'&&s.length>0):[];
+  const symbol=options?.triggerInfo?.symbol||(focusSymbols.length===1?focusSymbols[0]:'ALL');
   const queued=await enqueueDispatch(db,{source,symbol,options:options||{},environment,reminder}).catch(error=>{
     if(error instanceof ScannerEntryReminderChanged)return null;
     if(error instanceof PortfolioEventSuppressed)return 'suppressed' as const;

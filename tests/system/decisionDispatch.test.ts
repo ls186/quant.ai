@@ -105,6 +105,23 @@ async function main(){
   const covAfterTighten=(await dispatchCoverage(db,config,environment)).find(c=>c.positionUid==='p1');
   assert.equal(covAfterTighten?.valid,true,'Portfolio tighten_stop must update coverage fingerprint');
   assert.equal((await readDispatchJob(db,pfJob.job.id))?.reviews?.[0]?.reasonCode,'evaluated');
+  // Portfolio alert review with a single or multi-symbol focus must load all active positions so non-first symbols (e.g. UB alongside BTC/BSB) pass dispatchPositionGuard and refresh coverage.
+  await db.execute({sql:"INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,leverage,entry_order_id,opened_at,stop_loss,risk_profile,liquidation_price,unrealized_pnl) VALUES('ub-1','UB','short',12871,0.07648,0.07205,2,'ub-entry',?,0.07639,'medium_term',0.11,57)",args:[new Date(now-7200000).toISOString()]});
+  const ubRow=(await db.execute("SELECT * FROM positions WHERE position_uid='ub-1'")).rows[0];
+  const pfAlertJob=await enqueueDispatch(db,{source:'alert',symbol:'BTC',environment,options:{dispatchKind:'portfolio',review:'alert',focusSymbols:['BTC','UB'],epoch:'ep1',cycle:'alert-1-BTC-UB'}},now+200000);
+  now+=201000;
+  let alertPositionsCount=0;
+  const pfAlertRunner=new DecisionDispatcher(db,{environment:()=>environment,enabled:async()=>true,now:()=>now,run:async(_job,positions)=>{
+    alertPositionsCount=positions.length;
+    assert.equal(dispatchPositionGuard(ubRow),undefined,'Portfolio alert review must include non-first symbol in dispatchContext.positions');
+    await db.execute("UPDATE positions SET quantity=9653 WHERE position_uid='ub-1'");
+    return {started:true,completed:true,reasonCode:'portfolio_review',message:'ok',reviews:[{positionUid:'ub-1',action:'reduce',percentage:25,reason:'portfolio_profit_take'}]};
+  }});
+  await pfAlertRunner.drain();
+  assert.equal(alertPositionsCount,2,'Portfolio alert review must load full active position book');
+  const ubCov=(await dispatchCoverage(db,config,environment)).find(c=>c.positionUid==='ub-1');
+  assert.equal(ubCov?.valid,true,'Portfolio alert reduce on non-first symbol must refresh coverage fingerprint');
+  assert.equal((await readDispatchJob(db,pfAlertJob.job.id))?.reviews?.[0]?.reasonCode,'evaluated');
   peer.close();db.close();console.log('PASS unified dispatch merging, dedup, cross-worker lease, candidate isolation, cooldown fairness, gap coverage, stale positions, crash recovery and authenticated API');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

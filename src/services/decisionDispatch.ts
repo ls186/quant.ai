@@ -238,8 +238,9 @@ export class DecisionDispatcher {
             return;
           }
         }
+        const loadAllPositions=job.symbol==='ALL'||job.options?.dispatchKind==='portfolio';
         context.positions=onlyGap?await duePositions(this.db,config,job.environment,now(),job.symbol):
-          (await this.db.execute({sql:'SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0 AND (?=\'ALL\' OR symbol=?)',args:[job.symbol,job.symbol]})).rows;
+          (await this.db.execute({sql:'SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0 AND (?=1 OR symbol=?)',args:[loadAllPositions?1:0,job.symbol]})).rows;
         if(onlyGap&&!context.positions.length){job.status='skipped';job.result={started:false,completed:false,reasonCode:'already_reviewed',message:'已有有效评估或仓位已结束，跳过补漏'};}
         else{
           executionEntered=true;
