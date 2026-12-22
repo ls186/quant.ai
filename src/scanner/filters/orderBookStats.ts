@@ -1,3 +1,4 @@
+import { rememberLevels } from "../utils/gradeShadow";
 import { scannerUsesMainnet } from "../../services/scannerMarketSource";
 import { createScannerMarketClient } from "../../services/scannerMarketClient";
 import { isExchangeEndpointCoolingDown } from "../../services/exchangeRateLimiter";
@@ -127,10 +128,11 @@ async function loadOrderBookStats(symbol: string, depth: number, cacheTtlMs: num
 
 	// Explicit zero means unknown notional depth: retain executable quotes for exits.
 	let quantoMultiplier = observedMultiplier ?? 1;
+	let verified = true;
 	if (observedMultiplier === undefined) {
 		try {
 			quantoMultiplier = scannerUsesMainnet() ? 1 : await getQuantoMultiplier(contract);
-		} catch {}
+		} catch { verified = false; }
 	}
 
 	const bidNotional = bids.reduce(
@@ -153,7 +155,7 @@ async function loadOrderBookStats(symbol: string, depth: number, cacheTtlMs: num
 	const imbalance =
 		total > 0 ? (depthNotional > 0 ? bidNotional : bidSize) / total : 0.5;
 
-	return {
+	const stats = {
 		contract,
 		observedAt,
 		depth,
@@ -173,6 +175,8 @@ async function loadOrderBookStats(symbol: string, depth: number, cacheTtlMs: num
 		quantoMultiplier,
 		imbalance,
 	};
+	if (verified) rememberLevels(stats,bids,asks,quantoMultiplier);
+	return stats;
 }
 
 function calculateDepthWithinBps(

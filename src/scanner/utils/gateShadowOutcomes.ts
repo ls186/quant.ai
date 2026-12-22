@@ -1,3 +1,4 @@
+import { recordGradeStudy } from "./gradeStudy";
 import { recordConflict } from "./conflictStudy";
 import type { Client } from '@libsql/client';
 import type { ScannerGateEvent } from '../types/decision';
@@ -46,6 +47,7 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
       await recordConflict(client,event,eventId,configuredCooldown);
       return;
     }
+    if (event.reasonCode==="below_aggregator_min_grade" && await recordGradeStudy(client,event,eventId,configuredCooldown)) return;
     if (event.reasonCode==="structure_unconfirmed") return;
     const sides = event.side ? [event.side] : ['long','short'] as const;
     for (const side of sides) {

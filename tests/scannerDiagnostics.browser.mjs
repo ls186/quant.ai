@@ -60,6 +60,10 @@ try {
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
+                gradeStudy:{observations:12,pending:5,unavailable:0,groups:[
+                  {quality:'liquid',total:8,formalMean:68.2,shadowMean:91.2,above:6,withinAtr:3,resolved:6,netSamples:6,meanNetPct:0.245},
+                  {quality:'thin',total:3,formalMean:61,shadowMean:82,above:2,withinAtr:1,resolved:1,netSamples:1,meanNetPct:-0.32},
+                  {quality:'unknown',total:1,formalMean:53,shadowMean:74,above:0,withinAtr:0,resolved:0,netSamples:0,meanNetPct:null}]},
                 strategyPerformance:{observations:12,unverified:1,uncovered:3,averageGrossAtr:1.18,averageCostAtr:0.37,averageNetAtr:0.81,
                   groups:[{family:'trend',grade:'A',regime:'trend_up',source:'binance:testnet:linear_perpetual',horizon:'30',
                     observations:12,resolved:9,netSamples:8,netHitRate:0.625,meanNetPct:-0.012,passSamples:4,passMeanNetPct:0.123}]},
@@ -128,6 +132,15 @@ try {
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);
         await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
+        await page.setViewportSize({width,height:1550});
+        const grade=page.locator('.sd-grade-shadow');
+        assert.match(await grade.innerText(),/68.2 \/ 91.2/);
+        assert.match(await grade.innerText(),lang==='en-US'?/Thin liquidity/:/流动性偏低/);
+        assert(await grade.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await grade.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(300);
+        await grade.screenshot({path:'reports/g3-grade-'+lang+'.png'});
+        await page.setViewportSize({width,height:1150});
         const cost=page.locator('.sd-cost');
         assert.match(await cost.innerText(),/0.123%/);
         assert.match(await cost.innerText(),lang==='en-US'?/Uptrend/:/上涨/);

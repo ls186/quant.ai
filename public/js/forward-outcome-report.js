@@ -108,6 +108,25 @@
         · ${t('描述性统计，不自动调整评级','Descriptive only. Grades stay unchanged.')}</p>
     </section>`;
   }
+  function gradePanel(study,en) {
+    const t = (zh,english) => en ? english : zh;
+    const cell = (name,value) => `<span><small>${name}</small>${escape(value)}</span>`;
+    const labels = {liquid:t('流动性达标','Liquid'),thin:t('流动性偏低','Thin liquidity'),unknown:t('待核验','Unverified')};
+    const title = t('评分拦截后走势 · 30 分钟','After a grade rejection · 30 min');
+    return `<section class="sd-trials sd-grade-shadow" translate="no">
+      <h3>${title}</h3>
+      ${!study?.observations ? `<p class="sd-note">${study ? t('暂无结构已确认的独立观察','No independent observations with a confirmed setup') : t('评分观察暂不可用','Grade study unavailable')}</p>` :
+      `<p>${t('独立观察','Observed')} ${number(study.observations)} · ${t('待结算','Pending')} ${number(study.pending)} · ${t('证据异常','Invalid')} ${number(study.unavailable)}</p>
+      ${study.groups.filter(g=>g.total).map(g=>`<div class="sd-trial"><strong>${escape(labels[g.quality])} · ${number(g.total)}</strong>
+        ${cell(t('正式 / 影子均分','Live / shadow mean'),number(g.formalMean,1)+' / '+number(g.shadowMean,1))}
+        ${cell(t('影子评级达标','Grade met'),number(g.above))}
+        ${cell(t('同时通过防追价','Also within ATR limit'),number(g.withinAtr))}
+        ${cell(t('已结算 / 有成本','Settled / priced'),g.resolved+' / '+g.netSamples)}
+        ${cell(t('全组平均模拟净收益','Group mean simulated net'),g.netSamples ? percent(g.meanNetPct) : '—')}</div>`).join('')}
+      <p class="sd-note">${t('影子分只计算独立方向证据，不使用市值系数。流动性按 24 小时成交额、双边深度、价差及 100 USDT 模拟滑点评估。收益包含组内所有成本可核验的样本。仅观察，不触发交易。','Shadow scores use independent directional evidence without a market cap multiplier. Liquidity uses 24h turnover, two-sided depth, spread and estimated slippage for 100 USDT. Returns cover all priced samples in each group. Observation only.')}</p>`}
+    </section>`;
+  }
+
   function costPanel(study,en) {
     const t = (zh,english) => en ? english : zh;
     const title = t('入场空间与策略净收益','Entry room and simulated returns');
@@ -182,6 +201,7 @@
       </div>
       ${effective.fullBarSamples ? `<p class="sd-note" translate="no">${en ? 'Mean favorable / adverse excursion · complete minutes only, excluding any partial first minute' : '平均最大有利 / 不利波动 · 仅完整分钟，不含首分钟残段'} (${effective.fullBarSamples}) · ${percent(effective.fullBarMfePct)} / ${percent(effective.fullBarMaePct)}</p>` : ''}
       ${qualityPanel(report,en)}
+      ${gradePanel(report.gradeStudy,en)}
       ${costPanel(report.strategyPerformance,en)}
       ${conflictPanel(report.conflicts,en)}
       ${!effective.resolved ? '<p class="sd-empty">暂无已结算的有效样本。</p>' : ''}

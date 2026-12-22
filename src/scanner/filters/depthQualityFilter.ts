@@ -1,3 +1,4 @@
+import { associateBook } from "../utils/gradeShadow";
 import type {
 	FilterConfig,
 	FilterResult,
@@ -27,6 +28,7 @@ export class DepthQualityFilter implements IFilter {
 		const p = this.config.params;
 		try {
 			const stats = await getOrderBookStats(data.symbol, p.depth, p.cacheTtlMs);
+			associateBook(data,stats);
 			const nearDepthNotional =
 				p.maxDistanceBps <= 5
 					? stats.depthNotional5Bps

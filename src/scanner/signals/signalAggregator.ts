@@ -7,6 +7,7 @@ import { controlledAScore } from "../reviewGate";
 import { forwardAtrCandidate, projectIndicatorCandidate } from '../utils/indicatorComparison';
 import { closedMacdEvent } from '../utils/closedMacdEvent';
 import { applyEntryCost, entryCostCapture } from "../utils/entryCost";
+import { gradeShadow } from "../utils/gradeShadow";
 import { structureEntry } from "../utils/structureEntry";
 import { scannerEntry, applyEntryCap } from "../utils/scannerEntry";
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
@@ -400,6 +401,9 @@ export class SignalAggregator {
         ? scannerEntry(candidate, score, this.scorer.getMarketCapFactor(candidate.symbol)) : undefined;
       if (entry) {
         shadowRules.scannerEntry = entry;
+        try {
+          shadowRules.gradeShadow = gradeShadow(originalCandidate.marketData,originalCandidate.timestamp,entry);
+        } catch { /* A research diagnostic must never change a live decision. */ }
         score = entry.score;
       }
       trace.finish("pass");

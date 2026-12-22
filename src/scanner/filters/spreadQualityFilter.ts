@@ -1,3 +1,4 @@
+import { associateBook } from "../utils/gradeShadow";
 import type {
 	FilterConfig,
 	FilterResult,
@@ -26,6 +27,7 @@ export class SpreadQualityFilter implements IFilter {
 		const p = this.config.params;
 		try {
 			const stats = await getOrderBookStats(data.symbol, p.depth, p.cacheTtlMs);
+			associateBook(data,stats);
 			const matched = stats.spreadPct <= p.maxSpreadPercent;
 			const spreadRatio = Math.min(1, stats.spreadPct / p.maxSpreadPercent);
 			const excellentBonus =

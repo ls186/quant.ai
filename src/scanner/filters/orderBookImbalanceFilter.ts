@@ -1,3 +1,4 @@
+import { associateBook } from "../utils/gradeShadow";
 import type {
 	FilterConfig,
 	FilterResult,
@@ -31,6 +32,7 @@ export class OrderBookImbalanceFilter implements IFilter {
 
 		try {
 			stats = await getOrderBookStats(data.symbol, p.depth, p.cacheTtlMs);
+			associateBook(data,stats);
 		} catch (e: unknown) {
 			return {
 				matched: false,
