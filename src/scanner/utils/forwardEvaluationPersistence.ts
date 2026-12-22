@@ -10,6 +10,7 @@ import { buildForwardOutcomeReportAsync, type ForwardReportRow } from './forward
 import { FORWARD_CAPTURE_PATTERN, FORWARD_CAPTURE_VERSION, ensureForwardCaptureLedger, readForwardCaptureCoverage, forwardCaptureScope } from './forwardCaptureLedger';
 import { captureForwardCostModel, forwardCostIdentity } from './forwardCostModel';
 import { scheduleForwardBookCapture } from './forwardBookCapture';
+import { gradeFunnel } from "./gradeFunnel";
 import { gradeStudyReport } from "./gradeStudy";
 import { conflictReport } from "./conflictStudy";
 import { readForwardResearch } from "./forwardResearch";
@@ -466,6 +467,7 @@ async function readStrictForwardOutcomeReport(input: { from: string; to: string 
   const tx = await dbClient.transaction('read');
   let rows: ForwardReportRow[];
   let capture: Awaited<ReturnType<typeof readForwardCaptureCoverage>>;
+  let funnel: Awaited<ReturnType<typeof gradeFunnel>> = null;
   let gradeStudy: Awaited<ReturnType<typeof gradeStudyReport>> = null;
   let conflicts: Awaited<ReturnType<typeof conflictReport>> = null;
   let research: Awaited<ReturnType<typeof readForwardResearch>> = null;
@@ -483,11 +485,12 @@ async function readStrictForwardOutcomeReport(input: { from: string; to: string 
     rows = (await tx.execute({ sql: 'SELECT * FROM scanner_forward_evaluations WHERE forward_dedupe_key GLOB ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp, id', args })).rows as ForwardReportRow[];
     if (rows.length !== count) throw new Error('forward_report_snapshot_mismatch');
     capture = await readForwardCaptureCoverage(tx, from, to, asOf);
+    funnel = await gradeFunnel(tx,from,to).catch(()=>null);
     gradeStudy = await gradeStudyReport(tx,from,to,asOf).catch(()=>null);
     conflicts = await conflictReport(tx,from,to,asOf).catch(()=>null);
     research = await readForwardResearch(tx, from, to).catch(() => null);
   } finally { tx.close(); }
   const current = captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, asOf);
-  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }, current.status==="configured"?current.model:undefined), completeStoredWindow: true, coverage, capture, research, conflicts, gradeStudy,
+  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }, current.status==="configured"?current.model:undefined), completeStoredWindow: true, coverage, capture, research, conflicts, gradeStudy, funnel,
     captureRetentionRate: capture.registeredUnitRetentionRate };
 }

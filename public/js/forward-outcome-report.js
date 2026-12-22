@@ -108,6 +108,49 @@
         · ${t('描述性统计，不自动调整评级','Descriptive only. Grades stay unchanged.')}</p>
     </section>`;
   }
+  function comparisonPanel(f,c,en) {
+    const t=(zh,english)=>en?english:zh;
+    const cell=(label,v)=>`<span><small>${label}</small>${escape(v)}</span>`;
+    const stages={direction:t('方向与结构','Direction and setup'),dependencies:t('依赖条件','Dependencies'),
+      scoring:t('评分计算','Scoring'),coverage:t('信号层覆盖','Coverage'),temporal:t('时序','Timing'),
+      conflicts:t('冲突','Conflict'),s_veto:t('S 级限制','S veto'),anti_chase:t('防追价','Extension'),
+      grade:t('最低评级','Minimum grade'),forward:t('前瞻与成本','Forward and cost'),
+      cooldown:t('冷却与去重','Cooldown'),emit:t('信号发布','Emission'),unverified:t('未核验','Unverified')};
+    const names={formal:t('正式评级','Current grades'),shadow:t('影子评级','Shadow grades'),
+      added:t('仅影子达标','Shadow only'),removed:t('仅正式达标','Current only'),
+      both:t('两者均达标','Both qualify'),neither:t('均未达标','Neither qualifies')};
+    const qualities={liquid:t('流动性达标','Liquid'),thin:t('流动性偏低','Thin liquidity'),unknown:t('待核验','Unverified')};
+    const row=(a,g)=>`<div class="sd-trial"><strong>${escape(names[a.arm])}${g.quality==='all'?'':' · '+escape(qualities[g.quality])}</strong>
+      ${cell(t('样本','Samples'),number(g.total))}
+      ${cell(t('净收益样本','Priced outcomes'),number(g.netSamples))}
+      ${cell(t('净收益为正','Net positive'),number(g.positive))}
+      ${cell(t('正收益率','Positive share'),g.netSamples?rate(g.hitRate):'—')}
+      ${cell(t('平均模拟净收益','Mean simulated net'),g.netSamples?percent(g.meanNetPct):'—')}</div>`;
+    return `<section class="sd-trials sd-grade-compare" translate="no">
+      <h3>${t('扫描漏斗 · 30 分钟去重','Scanner funnel · 30 min windows')}</h3>
+      ${!f?`<p>${t('漏斗暂不可用，请缩短时段','Funnel unavailable. Try a shorter window.')}</p>`:
+      `<div class="sd-trial"><strong>${t('独立候选','Independent candidates')} · ${number(f.observations)}</strong>
+        ${cell(t('原始记录','Raw rows'),f.raw)}
+        ${cell(t('重复记录','Duplicate rows'),f.duplicates)}
+        ${cell(t('窗口内重复','Within window'),f.repeats)}
+        ${cell(t('信息不全','Missing data'),f.invalid)}
+        ${cell(t('首条即发布','First seen and emitted'),f.emitted)}</div>
+      <p class="sd-note">${t('同来源、同标的只跟踪窗口内首条候选。含后续触发时，实际发布信号','First candidate per source and symbol. Signals emitted including later triggers')} · ${number(f.signals)}</p>
+      <details><summary>${t('各阶段损耗','Losses by stage')}</summary>
+        ${f.steps.filter(s=>s.lost).map(s=>`<div class="sd-trial"><strong>${escape(stages[s.stage])}</strong>
+        ${cell(t('阶段前','Before'),s.entered)}${cell(t('流失','Lost'),s.lost)}
+        ${cell(t('剩余','Left'),s.remaining)}${cell(t('阶段损耗','Loss share'),rate(s.lost/s.entered))}
+        ${cell(t('累计保留','Retained'),rate(s.remaining/f.observations))}</div>`).join('')||t('暂无损耗','No losses')}</details>`}
+      <h3>${t('正式与影子评级对照','Current vs shadow grades')}</h3>
+      ${!c?.compared?`<p class="sd-note">${!c?t('对照数据暂不可用','Comparison unavailable'):t('等待首个同期样本，旧版仅拦截样本不参与对照','Waiting for paired observations. Earlier rejection-only samples are excluded.')}</p>`:
+      `<p>${t('同期样本','Paired')} ${c.compared} · ${t('待结算','Pending')} ${c.pending} · ${t('异常','Invalid')} ${c.invalid} · ${t('旧样本已排除','Legacy excluded')} ${c.legacy}</p>
+       ${c.arms.slice(0,4).map(a=>row(a,a.groups[0])).join('')}
+       <details><summary>${t('按流动性查看','By liquidity')}</summary>
+       ${c.arms.flatMap(a=>a.groups.slice(1).filter(g=>g.total).map(g=>row(a,g))).join('')}</details>
+       <p class="sd-note">${t('两组使用相同候选、最低评级及 ATR 限制，可能重叠。按冻结成本模拟 30 分钟收益，未模拟后续风控或成交。','Both groups use the same candidates, grade threshold and ATR limit and may overlap. Returns use frozen costs over 30 minutes, before later checks or fills.')}</p>`}
+    </section>`;
+  }
+
   function gradePanel(study,en) {
     const t = (zh,english) => en ? english : zh;
     const cell = (name,value) => `<span><small>${name}</small>${escape(value)}</span>`;
@@ -201,6 +244,7 @@
       </div>
       ${effective.fullBarSamples ? `<p class="sd-note" translate="no">${en ? 'Mean favorable / adverse excursion · complete minutes only, excluding any partial first minute' : '平均最大有利 / 不利波动 · 仅完整分钟，不含首分钟残段'} (${effective.fullBarSamples}) · ${percent(effective.fullBarMfePct)} / ${percent(effective.fullBarMaePct)}</p>` : ''}
       ${qualityPanel(report,en)}
+      ${comparisonPanel(report.funnel,report.gradeStudy?.comparison,en)}
       ${gradePanel(report.gradeStudy,en)}
       ${costPanel(report.strategyPerformance,en)}
       ${conflictPanel(report.conflicts,en)}

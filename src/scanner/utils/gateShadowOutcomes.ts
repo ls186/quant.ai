@@ -21,7 +21,8 @@ const ensure = () => ready ??= db.executeMultiple(GATE_SHADOW_SCHEMA).catch(e =>
 /** Called only after the parent event has been committed. Sampling is atomic and survives restart. */
 export async function recordGateShadow(event: ScannerGateEvent, eventId: number, client: Pick<Client,'execute'|'executeMultiple'> = db) {
   try {
-    const capture = event.metadata?.gateShadow as any;
+    const passed = event.gateId==="aggregation_terminal" ? event.metadata?.gradePass as any : undefined;
+    const capture = passed ?? event.metadata?.gateShadow as any;
     if (!capture) return;
     const exchange = (process.env.EXCHANGE || 'gate').toUpperCase();
     const testnet = process.env[`${exchange}_USE_TESTNET`] === 'true';
@@ -45,6 +46,11 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
     if (event.reasonCode==="opposing_direction_evidence" && capture.rules?.structureEntry?.conflict &&
         capture.rules.structureEntry.indicatorsReady) {
       await recordConflict(client,event,eventId,configuredCooldown);
+      return;
+    }
+    if (passed) {
+      await recordGradeStudy(client,{...event,score:passed.score,effectiveGrade:passed.grade,
+        metadata:{gateShadow:passed,minGrade:passed.minGrade}},eventId,configuredCooldown,true);
       return;
     }
     if (event.reasonCode==="below_aggregator_min_grade" && await recordGradeStudy(client,event,eventId,configuredCooldown)) return;

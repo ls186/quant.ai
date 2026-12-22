@@ -303,6 +303,7 @@ export class SignalAggregator {
       const originalCandidate = maAlignmentBackgroundOnly && observedCandidate.marketData.assetClass !== "tokenized_equity_spot"
         ? { ...observedCandidate, filterResults: withMaAlignmentAsBackground(observedCandidate.filterResults) }
         : observedCandidate;
+      let gradePass: Record<string, unknown> | undefined;
       const trace = new AggregationEvidence();
       const observationSignalId = this.generateSignalId(originalCandidate);
       const indicatorComparison: Record<string, unknown> = {
@@ -660,6 +661,12 @@ export class SignalAggregator {
       }
       trace.finish("pass");
 
+      // Preserve the decision before downstream gates, including waits and deduplicated signals.
+      if (shadowRules.gradeShadow) {
+        gradePass = { score, grade:finalGradeAC, minGrade:effectiveMinGrade, price:gateShadow.price,
+          observedAt:gateShadow.observedAt, source:gateShadow.source,
+          rules:{structureEntry:shadowRules.structureEntry, gradeShadow:shadowRules.gradeShadow} };
+      }
       trace.enter("forward");
       const aggregatedDirection = this.getAggregatedDirection(candidate, { score, grade: finalGradeAC });
       let forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
@@ -873,7 +880,7 @@ export class SignalAggregator {
           signalId: observationSignalId, stage: "aggregator", gateId: "aggregation_terminal",
           action: aggregationEvidence.outcome === "emitted" ? "pass" : "block",
           reasonCode: `aggregation_${aggregationEvidence.outcome}`, symbol: originalCandidate.symbol,
-          metadata: { candidateEvidence: originalCandidate.evidence ?? null, aggregationEvidence, indicatorComparison },
+          metadata: { candidateEvidence: originalCandidate.evidence ?? null, aggregationEvidence, indicatorComparison, ...(gradePass ? {gradePass} : {}) },
         }).catch(error => logger.warn(`聚合终态审计失败: ${String(error)}`));
       }
     }

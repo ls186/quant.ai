@@ -60,7 +60,11 @@ try {
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
-                gradeStudy:{observations:12,pending:5,unavailable:0,groups:[
+                funnel:{raw:85,duplicates:3,repeats:50,invalid:2,observations:30,emitted:4,signals:6,steps:[
+                  {stage:"direction",entered:30,lost:11,remaining:19},{stage:"grade",entered:19,lost:15,remaining:4}]},
+                gradeStudy:{observations:12,comparison:{compared:15,pending:3,invalid:0,legacy:9,
+                  arms:[["formal",4,2,0.22],["shadow",6,4,0.31],["added",3,2,0.32],["removed",1,0,-0.02]].map(([arm,n,k,p])=>({arm,
+                    groups:["all","liquid"].map(quality=>({quality,total:n,netSamples:n,positive:k,hitRate:k/n,meanNetPct:p}))}))},pending:5,unavailable:0,groups:[
                   {quality:'liquid',total:8,formalMean:68.2,shadowMean:91.2,above:6,withinAtr:3,resolved:6,netSamples:6,meanNetPct:0.245},
                   {quality:'thin',total:3,formalMean:61,shadowMean:82,above:2,withinAtr:1,resolved:1,netSamples:1,meanNetPct:-0.32},
                   {quality:'unknown',total:1,formalMean:53,shadowMean:74,above:0,withinAtr:0,resolved:0,netSamples:0,meanNetPct:null}]},
@@ -132,6 +136,17 @@ try {
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);
         await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
+        await page.setViewportSize({width,height:1550});
+        const comparison=page.locator('.sd-grade-compare');
+        await comparison.locator("summary").first().click();
+        await comparison.locator("summary").last().click();
+        assert.match(await comparison.innerText(),lang==="en-US"?/Minimum grade/:/最低评级/);
+        assert.match(await comparison.innerText(),/0.320%/);
+        assert(await comparison.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.setViewportSize({width,height:width<500?4100:1750});
+        await comparison.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(350);
+        await comparison.screenshot({path:'reports/g35-'+lang+'.png'});
         await page.setViewportSize({width,height:1550});
         const grade=page.locator('.sd-grade-shadow');
         assert.match(await grade.innerText(),/68.2 \/ 91.2/);
