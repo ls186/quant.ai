@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
+import { nativeProtectionView } from "./nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { createLogger } from "../utils/loggerUtils";
@@ -90,7 +91,7 @@ export async function syncNativeTakeProfitForContract(
     if (!persist) return null;
     try {
       const r = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
-      return r.rows[0]?.value ? JSON.parse(String(r.rows[0].value)) : null;
+      return nativeProtectionView(key, r.rows[0]?.value, envId);
     } catch {
       return null;
     }
@@ -246,12 +247,15 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
     for (const item of byKey.values()) {
       const cfgKey = `${nativeTakeProfitPrefix}${item.contract}:${item.side}`;
       const storedRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [cfgKey] }).catch(() => ({ rows: [] }));
-      let stored: { id?: string; price?: number } | null = null;
+      const stored = nativeProtectionView(cfgKey, storedRow.rows[0]?.value, envId);
+      // A failed read is not confirmation that the user cancelled the TP.
+      let existing;
       try {
-        stored = storedRow.rows[0]?.value ? JSON.parse(String(storedRow.rows[0].value)) : null;
-      } catch {}
-
-      const existing = await client.findNativeTakeProfit(item.contract, item.side).catch(() => null);
+        existing = await client.findNativeTakeProfit(item.contract, item.side);
+      } catch {
+        logger.warn({ contract: item.contract, side: item.side }, "交易所止盈查询失败，保留当前记录等待重试");
+        continue;
+      }
       const isObserveOnly = item.rows.length > 0 && item.rows.every((r) => isExternalObserveOnlyPosition(r));
 
       // 情况 A：外部手动仅观测仓 -> 仅以交易所实际止盈单为准反向同步本地展示，绝不下单或撤单
@@ -379,20 +383,13 @@ export async function syncAllCryptoNativeTakeProfits(db: Client, client: IExchan
       const fullKey = String(row.key || "");
       const suffix = fullKey.slice(nativeTakeProfitPrefix.length);
       if (byKey.has(suffix)) continue;
-      try {
-        const parsed = JSON.parse(String(row.value || "{}"));
-        if (parsed.contract && (parsed.side === "long" || parsed.side === "short")) {
-          await syncNativeTakeProfitForContract(db, client, {
-            contract: String(parsed.contract),
-            side: parsed.side,
-            takeProfitPrice: null,
-          });
-        } else {
-          await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [fullKey] });
-        }
-      } catch {
-        await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [fullKey] }).catch(() => {});
-      }
+      const parsed = nativeProtectionView(fullKey, row.value, envId);
+      if (!parsed || !(parsed.side === "long" || parsed.side === "short")) continue;
+      await syncNativeTakeProfitForContract(db, client, {
+        contract: parsed.contract,
+        side: parsed.side,
+        takeProfitPrice: null,
+      });
     }
   } catch (err) {
     logger.warn({ err: String(err) }, "周期同步加密原生止盈巡检跳过");

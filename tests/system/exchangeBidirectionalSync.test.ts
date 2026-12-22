@@ -174,6 +174,8 @@ async function main() {
   assert.equal(Number(ethUpdated.profit_target), 3550, "Local profit_target must reverse-sync to user's exchange TP 3550");
 
   // 用户在币安 App 撤掉止盈单 -> 下一轮同步反向清空本地 profit_target
+  await syncAllCryptoNativeTakeProfits(db, {...ethClient, findNativeTakeProfit:async()=>{throw Error("timeout");}});
+  assert.equal(Number((await db.execute("SELECT profit_target FROM positions WHERE position_uid='uid-eth-1'")).rows[0].profit_target),3550);
   ethExTp = null;
   await syncAllCryptoNativeTakeProfits(db, ethClient);
   const ethTpCleared = (await db.execute("SELECT profit_target FROM positions WHERE position_uid='uid-eth-1'")).rows[0] as any;
@@ -261,6 +263,14 @@ async function main() {
   assert.equal(Number(nvdaPos.stopLoss), 123.5);
   assert.equal(Number(nvdaPos.takeProfit), 114.0);
   assert.equal(nvdaPos.source, "exchange_manual");
+  const timeout = async () => { throw Error("timeout"); };
+  await syncTokenizedStockPositionProtections({
+    client: {...eqClient, findProtectiveStop:timeout, findNativeTakeProfit:timeout}, nowMs: now+6000,
+  });
+  const retained = (await getTokenizedStockContractState({refreshMarket:false})).positions.find(p=>p.symbol==="NVDAUSDT");
+  assert.equal(retained?.nativeStopOrderId,"eq-sl-501");
+  assert.equal(retained?.metadata?.nativeTpOrderId,"eq-tp-601");
+  assert.equal(retained?.takeProfit,114);
   assert.equal(nvdaPlacedSl, 0);
 
   // =========================================================================

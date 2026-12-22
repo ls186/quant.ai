@@ -1,4 +1,8 @@
 import "./helpers/offlineTrading.mjs";
+import { binancePendingOrderRisk } from "../../src/services/pendingOrderRisk";
+import { BinanceClient } from "../../src/services/binanceClient";
+import { GateClient } from "../../src/services/gateClient";
+import { OkxClient } from "../../src/services/okxClient";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { quantEnvironment } from "../../src/quant/environment";
@@ -18,8 +22,8 @@ try {
     CREATE TABLE system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
     INSERT INTO system_config VALUES('quant:execution_environment','${JSON.stringify(env)}',NULL);
     CREATE TABLE positions(symbol,side,quantity,entry_price,sl_order_id,tp_order_id);
-    CREATE TABLE tokenized_stock_contract_positions(symbol,side,quantity,entry_price,native_stop_order_id,metadata_json,status);
-    INSERT INTO tokenized_stock_contract_positions VALUES('COINUSDT','short',0.13,97.29,'stop','{"nativeTpOrderId":"tp"}','OPEN');
+    CREATE TABLE tokenized_stock_contract_positions(symbol,side,quantity,entry_price,native_stop_order_id,metadata_json,status,stop_loss,take_profit);
+    INSERT INTO tokenized_stock_contract_positions VALUES('COINUSDT','short',0.13,97.29,'stop','{"nativeTpOrderId":"tp"}','OPEN',100.88,93.26);
     CREATE TABLE trades(symbol,order_id,quantity,price,type,side,status,timestamp);
     CREATE TABLE tokenized_stock_contract_trades(symbol,order_id,quantity,price,type,side,timestamp);
     INSERT INTO tokenized_stock_contract_trades VALUES('COINUSDT','42',0.13,97.29,'open','short','${iso}');
@@ -33,9 +37,29 @@ try {
     CREATE TABLE tokenized_stock_contract_cycles(actions_json,status,environment,updated_at);
     INSERT INTO tokenized_stock_contract_cycles VALUES('[{"symbol":"COINUSDT","state":"filled","orderId":"42"}]','executed','${env.id}','${iso}');
   `);
+  const algo = (symbol:string, algoId:string, triggerPrice:number, tp=false) => ({
+    symbol, algoId, triggerPrice, closePosition:true, side:"BUY", positionSide:"SHORT", algoStatus:"NEW",
+    orderType:tp?"TAKE_PROFIT_MARKET":"STOP_MARKET",
+  });
+  for (const [prototype, sample] of [
+    [BinanceClient.prototype,algo("UBUSDT","101",0.06547,true)],
+    [GateClient.prototype,{id:"102",status:"open",order_type:"close-short-position",initial:{contract:"UB_USDT",size:0},trigger:{rule:2,price:"0.06547"}}],
+    [OkxClient.prototype,{algoId:"103",instId:"UB-USDT-SWAP",posSide:"short",side:"buy",reduceOnly:true,triggerPxType:"mark",triggerPx:"0.06547",state:"live"}],
+  ] as const) {
+    const adapter = Object.create(prototype);
+    const lookup = (rows:unknown[]) => {
+      adapter.request = adapter.signedFetch = async () => rows;
+      return adapter.findNativeTakeProfit("UB_USDT","short");
+    };
+    assert.equal(await lookup([]),null);
+    assert.equal((await lookup([sample])).triggerPrice,0.06547);
+    await assert.rejects(lookup([sample,sample]));
+    await assert.rejects(lookup([{...sample,triggerPrice:0,triggerPx:0,trigger:{rule:2,price:"0"}}]));
+  }
+  const orders=[algo("COINUSDT","stop",100.88),algo("COINUSDT","tp",93.26,true)];
   const client:any={
     getPositions:async()=>[{contract:"COIN_USDT",size:-0.13,entryPrice:97.29}],
-    getPendingOrderRisk:async()=>["stop","tp"].map(id=>({id,contract:"COINUSDT",reduceOnly:true,kind:"conditional"})),
+    getPendingOrderRisk:async()=>binancePendingOrderRisk(async path=>path.includes("Algo")?orders:[]),
     getOrder:async()=>({id:"43",filled:"0",status:"cancelled"}),
     getExecutionFills:async(c:string)=>c==="COIN_USDT"?[0.07,0.06].map(quantity=>({quantity,price:97.29,side:"sell",orderId:"42"})):[]
   };
@@ -43,6 +67,39 @@ try {
   assert.equal(report?.status,"matched",JSON.stringify(report));
   assert.deepEqual(report?.counts,{positions:1,orders:1,fills:2,protections:2,zeroFill:1,receipts:1});
   assert.equal((await readAuditHealth(db,null)).execution.stale,false);
+  // Same ledger for AI, quant and manual. Legacy IDs can be empty or stale after replacement.
+  const coin=client.getPositions;
+  client.getPositions=async()=>[...await coin(),{contract:"UB_USDT",size:-12871,entryPrice:0.07648}];
+  await db.execute("INSERT INTO positions VALUES('UB','short',12871,0.07648,NULL,'old')");
+  const pointer=async (kind:string,id:string,price:number,extra={})=>db.execute({
+    sql:"INSERT OR REPLACE INTO system_config VALUES(?,?,NULL)",
+    args:[`safety:native_${kind}:UB_USDT:short`,JSON.stringify({environment:env.id,contract:"UB_USDT",side:"short",id,price,...extra})]
+  });
+  await pointer("tp","ubtp",0.06547);
+  await pointer("stop","ubsl",0.08015,{retiredIds:["old"]});
+  const sl=algo("UBUSDT","ubsl",0.08015);
+  orders.push(sl,algo("UBUSDT","ubtp",0.06547,true));
+  const fixed=await auditDemoExecution(db,client,now);
+  assert.equal(fixed?.status,"matched",JSON.stringify(fixed));
+  assert.equal(fixed?.counts.protections,4);
+  orders.push(algo("UBUSDT","old",0.081));
+  assert.deepEqual((await auditDemoExecution(db,client,now))?.issues,["untracked_protection:UB_USDT:old"]);
+  orders.pop();
+  for(const change of [{positionSide:"LONG",side:"SELL"},{orderType:"TAKE_PROFIT_MARKET"},
+    {triggerPrice:0.09},{algoStatus:"CANCELED"},{closePosition:false},{symbol:"OTHERUSDT"}]){
+    orders[2]={...sl,...change};
+    assert((await auditDemoExecution(db,client,now))?.issues.includes("protection:UB_USDT:sl"));
+  }
+  orders[2]=sl;
+  for(const extra of [{environment:"foreign"},{side:"long"},{contract:"OTHER_USDT"},{cleanupPending:true},{retiredIds:["ubsl"]}]){
+    await pointer("stop","ubsl",0.08015,extra);
+    assert.deepEqual((await auditDemoExecution(db,client,now))?.issues,["protection:UB_USDT:sl"]);
+  }
+  await pointer("stop","ubsl",0.08015);
+  orders.pop();
+  assert.deepEqual((await auditDemoExecution(db,client,now))?.issues,["protection:UB_USDT:tp"]);
+  client.getPositions=coin;
+  await db.execute("DELETE FROM positions");
   await db.executeMultiple(`UPDATE tokenized_stock_contract_trades SET quantity=0.26;
     UPDATE tokenized_stock_contract_cycles SET actions_json=replace(actions_json,'filled','rejected');`);
   client.getPendingOrderRisk=async()=>[];

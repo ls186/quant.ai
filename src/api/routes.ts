@@ -44,6 +44,7 @@ import { createQuantEventRoutes } from "./quantEventRoutes";
 import { manualReceipts, manualTradePath } from "./manualReceipts";
 import { indicatorHealth } from "../services/indicatorService";
 import { readAuditHealth } from "../services/demoExecutionAudit";
+import { nativeProtectionView } from "../services/nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
@@ -5344,7 +5345,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					position_uid: String(eq.position_id),
 					stopLoss: Number(eq.stop_loss) > 0 ? Number(eq.stop_loss) : item.stopLoss,
 					profitTarget: Number(eq.take_profit) > 0 ? Number(eq.take_profit) : item.profitTarget,
-					nativeStopOrderId: eq.native_stop_order_id ? String(eq.native_stop_order_id) : null,
+					nativeStopOrderId: String(eq.native_stop_order_id || eqMeta.nativeStopOrderId || "").trim() || null,
 					exchangeStopPrice: Number(eqMeta.exchangeStopPrice ?? eq.stop_loss) > 0 ? Number(eqMeta.exchangeStopPrice ?? eq.stop_loss) : null,
 					nativeTpOrderId: eqMeta.nativeTpOrderId ? String(eqMeta.nativeTpOrderId) : null,
 					exchangeTpPrice: Number(eqMeta.exchangeTpPrice) > 0 ? Number(eqMeta.exchangeTpPrice) : null,
@@ -5373,7 +5374,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				for (const r of npRows.rows as any[]) {
 					const k = String(r.key || "");
 					try {
-						const parsed = JSON.parse(String(r.value || "{}"));
+						const parsed = nativeProtectionView(k, r.value, quantEnvironment().id);
+						if (!parsed) continue;
 						const rec = {
 							id: parsed?.id ? String(parsed.id) : null,
 							price: Number(parsed?.price) > 0 ? Number(parsed.price) : null,

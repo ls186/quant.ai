@@ -1367,7 +1367,7 @@ export class BinanceClient {
   async findNativeTakeProfit(contract: string, side: "long" | "short"): Promise<{ id: string; contract: string; side: "long" | "short"; triggerPrice: number; active: boolean } | null> {
     const symbol = this.toBinanceSymbol(contract);
     const rows = await this.signedFetch("/fapi/v1/openAlgoOrders", { symbol });
-    if (!Array.isArray(rows)) throw new Error("Binance 原生止盈列表格式异常");
+    if (!Array.isArray(rows) || rows.some(row => row?.symbol !== symbol)) throw new Error("Binance 原生止盈列表合约或格式异常");
     const matches = rows.filter(
       (row: any) =>
         row?.symbol === symbol &&
@@ -1377,9 +1377,11 @@ export class BinanceClient {
         row?.algoStatus === "NEW",
     );
     if (!matches.length) return null;
+    if (matches.length !== 1) throw new Error("Binance 同方向全平止盈单不唯一");
     const target = matches[0];
     const tp = Number(target.triggerPrice);
-    if (!Number.isFinite(tp) || tp <= 0) return null;
+    if (!Number.isFinite(tp) || tp <= 0 || target.side !== (side === "short" ? "BUY" : "SELL"))
+      throw new Error("Binance 原生止盈触发价或方向异常");
     return {
       id: exchangeIdentifier(target.algoId),
       contract,

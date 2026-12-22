@@ -4,6 +4,7 @@ import { readRuntimeLlmConfig } from "../agents/llmConfig";
 import { configuration as loadPortfolioConfiguration } from "../portfolio/store";
 import { generateQuantSelection } from "../quant/aiCompletion";
 import { inspectProviderRetryAt } from "../quant/aiProviderCooldown";
+import { nativeProtectionView } from "./nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
 import { pendingQuantOrders } from "../quant/orderJournal";
 import { quantSimulationSource } from "../quant/simulationExecution";
@@ -214,7 +215,7 @@ export function createOperationalReviewService(
 				).rows;
 				for (const r of stopRows) {
 					try {
-						const parsed = JSON.parse(String(r.value || "{}"));
+						const parsed = nativeProtectionView(String(r.key), r.value, quantEnvironment().id);
 						if (parsed?.contract && parsed?.side && parsed?.id) {
 							cryptoStopMap.set(`${String(parsed.contract).toUpperCase()}:${String(parsed.side).toLowerCase()}`, {
 								id: String(parsed.id),
@@ -529,7 +530,7 @@ export function createOperationalReviewService(
 			if (tables.has("tokenized_stock_contract_positions")) {
 				const eqPosRows = (
 					await db.execute(
-						"SELECT position_id, symbol, side, status, quantity, entry_price, mark_price, unrealized_pnl, stop_loss, take_profit, native_stop_order_id, source, opened_at FROM tokenized_stock_contract_positions WHERE UPPER(status) = 'OPEN'",
+						"SELECT position_id, symbol, side, status, quantity, entry_price, mark_price, unrealized_pnl, stop_loss, take_profit, COALESCE(NULLIF(native_stop_order_id,''),json_extract(metadata_json,'$.nativeStopOrderId')) AS native_stop_order_id, source, opened_at FROM tokenized_stock_contract_positions WHERE UPPER(status) = 'OPEN'",
 					)
 				).rows;
 				for (const p of eqPosRows) {

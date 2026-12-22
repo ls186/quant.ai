@@ -1,3 +1,4 @@
+import { nativeProtectionView } from "./nativeProtectionView";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
 import { quantEnvironment } from "../quant/environment";
@@ -58,22 +59,45 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
     stage="positions";
     const positions=await client.getPositions(2,{forceRefresh:true});
     const pending=await client.getPendingOrderRisk();
-    const local=await rows(`SELECT symbol,side,quantity,entry_price,sl_order_id sl,tp_order_id tp FROM positions WHERE quantity<>0
-      UNION ALL SELECT symbol,side,quantity,entry_price,native_stop_order_id,json_extract(metadata_json,'$.nativeTpOrderId')
+    const pointers = new Map((await rows(`SELECT key,value FROM system_config
+      WHERE key GLOB 'safety:native_stop:*' OR key GLOB 'safety:native_tp:*'`))
+      .map(row => [String(row.key), nativeProtectionView(String(row.key), row.value, env.id)]));
+    const local=await rows(`SELECT symbol,side,quantity,entry_price,0 equity,NULL sl,NULL tp,NULL stop_loss,NULL take_profit FROM positions WHERE quantity<>0
+      UNION ALL SELECT symbol,side,quantity,entry_price,1,
+        COALESCE(NULLIF(native_stop_order_id,''),json_extract(metadata_json,'$.nativeStopOrderId')),
+        json_extract(metadata_json,'$.nativeTpOrderId'),stop_loss,take_profit
       FROM tokenized_stock_contract_positions WHERE status='OPEN'`);
     const symbols=new Set<string>();
     const book=new Map<string,Group>();
     const remote=new Map<string,Group>();
+    const verified = new Set<string>();
     for(const p of local){
       const c=contract(p.symbol);
       symbols.add(c);
       accumulate(book,c+":"+p.side,Math.abs(Number(p.quantity)),Number(p.entry_price),String(p.side));
       for(const field of ["sl","tp"]){
-        if(!p[field] && field==="tp")continue;
-        if(!p[field] || !pending.some(o=>o.id===String(p[field]) && contract(o.contract)===c && o.reduceOnly))
-          issues.push("protection:"+c+":"+field);
-        else counts.protections++;
+        const key = "safety:native_" + (field === "sl" ? "stop" : "tp") + ":" + c + ":" + p.side;
+        const pointer = pointers.get(key);
+        const id = p.equity ? p[field] : pointer?.id;
+        const price = p.equity ? Number(field === "sl" ? p.stop_loss : p.take_profit) : pointer?.price;
+        // TP is optional, but a corrupt or foreign pointer must not disappear from the audit.
+        if (field === "tp" && !id && (p.equity || !pointers.has(key))) continue;
+        if (!id || !price || !pending.some(o => {
+          const a = o.algo;
+          return o.kind === "conditional" && o.id === String(id) && contract(o.contract) === c && o.reduceOnly &&
+            a?.closePosition && a.status === "NEW" && a.side === (p.side === "short" ? "buy" : "sell") &&
+            (a.positionSide === p.side || a.positionSide === "both") &&
+            a.type === (field === "sl" ? "STOP_MARKET" : "TAKE_PROFIT_MARKET") && equal(a.price, price);
+        })) issues.push("protection:"+c+":"+field);
+        else verified.add(String(id));
       }
+    }
+    counts.protections = verified.size;
+    for (const o of pending) {
+      if (o.kind === "conditional" && o.algo?.closePosition && !verified.has(o.id) &&
+          ["STOP_MARKET","TAKE_PROFIT_MARKET"].includes(o.algo.type) &&
+          !issues.includes("protection:"+contract(o.contract)+":"+(o.algo.type === "STOP_MARKET" ? "sl" : "tp")))
+        issues.push("untracked_protection:"+contract(o.contract)+":"+o.id);
     }
     for(const p of positions){
       if(Number(p.size)===0)continue;

@@ -804,16 +804,19 @@ export class GateClient {
       contract,
       limit: 100,
     });
-    if (!Array.isArray(rows)) throw new Error("Gate 原生止盈列表格式无效");
-    const found = rows.find((row: any) => {
+    if (!Array.isArray(rows) || rows.length >= 100 || rows.some(row => row?.initial?.contract !== contract))
+      throw new Error("Gate 原生止盈列表不完整或合约不符");
+    const matches = rows.filter((row: any) => {
       const kind = row.order_type ?? row.orderType;
       const rule = Number(row.trigger?.rule);
       const size = Number(row.initial?.size ?? row.initial?.amount ?? -1);
       return kind === expectedKind && rule === expectedRule && size === 0;
     });
-    if (!found) return null;
+    if (!matches.length) return null;
+    const found = matches[0];
     const tpPrice = Number(found.trigger?.price);
-    if (!Number.isFinite(tpPrice) || tpPrice <= 0) return null;
+    if (matches.length !== 1 || found.status !== "open" || !Number.isFinite(tpPrice) || tpPrice <= 0)
+      throw new Error("Gate 原生止盈单不唯一或参数异常");
     return {
       id: exchangeIdentifier(found.id_string ?? found.idString ?? found.id),
       contract,

@@ -10,6 +10,7 @@ import { VALIDATION_QUOTE_MAX_AGE_MS } from "../quant/testnetCadence";
 import { latchAccountHalt } from "../services/accountSafety";
 import { ensureNativeProtection } from "../services/nativeProtection";
 import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { nativeProtectionView } from "../services/nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
 import { requestPositionExit } from "../quant/exitRequests";
@@ -610,7 +611,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
             args: [`safety:native_tp:${symbol}_USDT:${side}`],
           });
           if (tpCfg.rows[0]?.value) {
-            const parsedTp = JSON.parse(String(tpCfg.rows[0].value));
+            const parsedTp = nativeProtectionView(`safety:native_tp:${symbol}_USDT:${side}`, tpCfg.rows[0].value, quantEnvironment().id);
             if (parsedTp?.id) tpBufferMult = 0.0015;
           }
         } catch {}

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 
-export type PendingOrderRisk = { id: string; contract: string; kind: string; reduceOnly: boolean };
+export type PendingOrderRisk = { id: string; contract: string; kind: string; reduceOnly: boolean;
+  algo?: { side: string; positionSide: string; type: string; price: number; closePosition: boolean; status: string };
+};
 export type PendingOrderEvidence = { checkedAt: number; count: number; fingerprint: string };
 const yes = (v: unknown) => v === true || v === "true";
 const hedgeClose = (side: unknown, positionSide: unknown) =>
@@ -38,9 +40,14 @@ export async function binancePendingOrderRisk(request: (path: string) => Promise
     for (const r of array(await request(path))) {
       const side = String(r.side || "").toLowerCase(), pos = String(r.positionSide || "").toLowerCase();
       if (!["buy","sell"].includes(side) || !["both","long","short"].includes(pos)) throw new Error("Binance 挂单方向不可核验");
-      result.push(order(kind === "regular" ? r.orderId : r.algoId, r.symbol, kind,
+      const record = order(kind === "regular" ? r.orderId : r.algoId, r.symbol, kind,
         binanceOrderReducesExposure(side, pos, r.reduceOnly) ||
-        (kind === "conditional" && yes(r.closePosition) && (pos === "both" || hedgeClose(side,pos)))));
+        (kind === "conditional" && yes(r.closePosition) && (pos === "both" || hedgeClose(side,pos))));
+      if (kind === "conditional") record.algo = {
+        side, positionSide: pos, type: String(r.orderType), price: Number(r.triggerPrice),
+        closePosition: yes(r.closePosition), status: String(r.algoStatus),
+      };
+      result.push(record);
     }
   }
   return unique(result);

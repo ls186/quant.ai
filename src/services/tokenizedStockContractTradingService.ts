@@ -2726,7 +2726,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					let protectionMetaDirty = false;
 					const nextProtMeta: Record<string, any> = { ...(position.metadata || {}) };
 					if (typeof client.findProtectiveStop === "function") {
-						const exStop = await client.findProtectiveStop(position.contract, position.side).catch(() => null);
+						// null confirms absence. A failed read must preserve the last known protection.
+						const exStop = await client.findProtectiveStop(position.contract, position.side).catch(() => undefined);
 						if (exStop?.active && Number(exStop.triggerPrice) > 0) {
 							const exSlPx = Number(exStop.triggerPrice);
 							const validSide = position.side === "long" ? exSlPx < markPrice : exSlPx > markPrice;
@@ -2746,7 +2747,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 									detail: `检测到交易所原生止损变更，已反向同步止损价 ${exSlPx} (#${exStop.id})`,
 								});
 							}
-						} else if (isObserveOnly && (position.stopLoss || position.nativeStopOrderId)) {
+						} else if (exStop === null && isObserveOnly && (position.stopLoss || position.nativeStopOrderId)) {
 							position.stopLoss = undefined;
 							position.nativeStopOrderId = null;
 							delete nextProtMeta.stopLoss;
@@ -2756,7 +2757,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						}
 					}
 					if (typeof client.findNativeTakeProfit === "function") {
-						const exTp = await client.findNativeTakeProfit(position.contract, position.side).catch(() => null);
+						const exTp = await client.findNativeTakeProfit(position.contract, position.side).catch(() => undefined);
 						if (exTp?.active && Number(exTp.triggerPrice) > 0) {
 							const exTpPx = Number(exTp.triggerPrice);
 							const idChanged = Boolean(exTp.id && exTp.id !== nextProtMeta.nativeTpOrderId);
@@ -2774,7 +2775,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 									detail: `检测到交易所原生止盈变更，已反向同步止盈价 ${exTpPx} (#${exTp.id})`,
 								});
 							}
-						} else if ((isObserveOnly || nextProtMeta.nativeTpOrderId) && (position.takeProfit || nextProtMeta.nativeTpOrderId)) {
+						} else if (exTp === null && (isObserveOnly || nextProtMeta.nativeTpOrderId) && (position.takeProfit || nextProtMeta.nativeTpOrderId)) {
 							// 若之前已同步交易所原生止盈但交易所已撤单，反向清空避免图面残留旧线
 							position.takeProfit = undefined;
 							delete nextProtMeta.takeProfit;

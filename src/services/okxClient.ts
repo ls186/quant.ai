@@ -334,27 +334,28 @@ export class OkxClient {
       });
       if (!Array.isArray(rows)) throw new Error("OKX 原生止盈列表格式无效");
       for (const row of rows) {
-        if (row.instId !== instId) continue;
+        if (row.instId !== instId) throw new Error("OKX 原生止盈合约不符");
         const tpPrice = Number(row.triggerPx);
         const isReduce = row.reduceOnly === "true" || row.reduceOnly === true;
         if (
           row.posSide === side &&
           row.side === expectedSide &&
           isReduce &&
-          row.triggerPxType === "mark" &&
-          Number.isFinite(tpPrice) &&
-          tpPrice > 0
+          row.triggerPxType === "mark"
         ) {
+          if (!Number.isFinite(tpPrice) || tpPrice <= 0 || row.state !== "live")
+            throw new Error("OKX 原生止盈触发价或状态异常");
           matches.push(row);
         }
       }
       if (rows.length < 100) break;
       const next = exchangeIdentifier(rows.at(-1)?.algoId);
-      if (next === after) break;
+      if (next === after || page === 19) throw new Error("OKX 原生止盈列表分页不完整");
       after = next;
     }
     if (!matches.length) return null;
-    const preferred = matches.find((r) => String(r.algoClOrdId || "").startsWith("tp")) || matches[0];
+    if (matches.length !== 1) throw new Error("OKX 同方向止盈单不唯一");
+    const preferred = matches[0];
     return {
       id: exchangeIdentifier(preferred.algoId),
       contract,

@@ -30,6 +30,7 @@ import {
 } from "./restingLimitOrderService";
 import { closePositionTool, preTradeRiskCheck } from "../tools/trading/tradeExecution";
 import { tradeExitContext } from "../quant/exitContext";
+import { nativeProtectionView } from "./nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
 import {
   tryAcquireSymbolActionLock,
@@ -402,9 +403,9 @@ export async function updateCryptoPositionProtection(
       await ensureNativeProtection(db, client);
       const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
       const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
-      const npState = npRow.rows[0]?.value ? JSON.parse(String(npRow.rows[0].value)) : null;
+      const npState = nativeProtectionView(npKey, npRow.rows[0]?.value, quantEnvironment().id);
       if (npState?.id) nativeStopOrderId = String(npState.id);
-      if (Number.isFinite(Number(npState?.price)) && Number(npState.price) > 0) {
+      if (npState) {
         exchangeStopPrice = Number(npState.price);
       }
       const tol = Math.max(tickSize > 0 ? tickSize * 0.55 : 0, alignedStop * 1e-4, 1e-8);
@@ -1043,9 +1044,9 @@ export async function verifyCryptoPositionProtection(
 
   const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
   const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
-  const npState = npRow.rows[0]?.value ? JSON.parse(String(npRow.rows[0].value)) : null;
-  const nativeStopOrderId = npState?.id ? String(npState.id) : (after?.sl_order_id ? String(after.sl_order_id) : null);
-  const exchangeStopPrice = Number(npState?.price) > 0 ? Number(npState.price) : null;
+  const npState = nativeProtectionView(npKey, npRow.rows[0]?.value, quantEnvironment().id);
+  const nativeStopOrderId = npState?.id ? String(npState.id) : null;
+  const exchangeStopPrice = npState?.price ?? null;
 
   return {
     success: true,
