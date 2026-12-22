@@ -114,5 +114,41 @@ async function main() {
     assert.equal(res.fillPrice, 0.0813);
   }
   console.log("PASS confirmTerminalOrder tolerates transient Binance testnet -2013 read-after-write lag");
+
+  // Market reduce/close on Binance testnet: confirmQuantOrder with bounded convergence options tolerates transient -2013 lag
+  {
+    const db = createClient({ url: ":memory:" });
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    const id = await prepareQuantOrder(db, {
+      execution: "testnet",
+      symbol: "UB",
+      action: "close",
+      request: { contract: "UB_USDT", size: 1810, price: 0, reduceOnly: true },
+      context: { position: { position_uid: "UB-short-fixture" } },
+    });
+    await submitQuantOrder(db, { placeOrder: async () => ({ id: "514176530" }) }, id);
+    let attempts = 0;
+    const result = await confirmQuantOrder(
+      db,
+      {
+        getOrder: async (orderId: string, contract?: string) => {
+          attempts++;
+          if (attempts < 6) {
+            throw new Error("Binance GET /fapi/v1/order failed: 400 (code -2013) Order does not exist.");
+          }
+          return { id: orderId, contract, size: 1810, filled: 1810, status: "closed", fill_price: "0.07216" };
+        },
+      },
+      id,
+      0,
+      { maxAttempts: 10, retryDelayMs: 10 },
+    );
+    assert.equal(attempts, 6);
+    assert.equal(result.isTerminal, true);
+    assert.equal(result.filledSize, 1810);
+    assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status, "acknowledged");
+    db.close();
+  }
+  console.log("PASS confirmQuantOrder close tolerates bounded Binance testnet -2013 convergence lag without false unknown_close_order");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

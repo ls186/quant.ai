@@ -393,7 +393,7 @@ export async function submitManagedCryptoOrder(params: {
     params.client,
     intentId,
     params.fallbackPrice,
-    params.waitTtlMs ? { waitTtlMs: params.waitTtlMs } : undefined,
+    params.waitTtlMs ? { waitTtlMs: params.waitTtlMs } : { maxAttempts: 8, retryDelayMs: 500 },
   );
   if (parsed.filledSize <= 0) {
     await updateQuantOrder(params.db, intentId, "unfilled", orderId);

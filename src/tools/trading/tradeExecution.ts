@@ -3973,7 +3973,9 @@ export const openPositionTool = createTool({
       
       const confirmedOpen = activeDurableIntentId
         ? await confirmQuantOrder(dbClient, client, activeDurableIntentId, currentPrice,
-            openOrderExecution.executionType === "passive_maker" ? { waitTtlMs: openOrderExecution.ttlMs } : undefined)
+            openOrderExecution.executionType === "passive_maker"
+              ? { waitTtlMs: openOrderExecution.ttlMs }
+              : { maxAttempts: 8, retryDelayMs: 500 })
         : immediate?.isTerminal
           ? immediate
           : await confirmTerminalOrder(
@@ -5411,7 +5413,13 @@ export const closePositionTool = createTool({
       await new Promise(resolve => setTimeout(resolve, 500));
       
       if (!order.id) throw new Error("平仓订单未返回 ID，成交状态待核对");
-      const confirmedClose = await confirmQuantOrder(dbClient, client, quantCloseIntentId, legacyClose ? 0 : currentPrice);
+      const confirmedClose = await confirmQuantOrder(
+        dbClient,
+        client,
+        quantCloseIntentId,
+        legacyClose ? 0 : currentPrice,
+        { maxAttempts: 10, retryDelayMs: 600 },
+      );
       closeOrderUncertain = false;
       if (confirmedClose.filledSize <= 0) {
         if (quantCloseIntentId) await updateQuantOrder(dbClient, quantCloseIntentId, "unfilled", String(order.id));
@@ -5805,7 +5813,7 @@ export async function addPositionTool(params: {
       assertQuantEntryAllowed();
     });
     await new Promise(resolve => setTimeout(resolve, 500));
-    const parsed = await confirmQuantOrder(dbClient,client,additionIntentId,price);
+    const parsed = await confirmQuantOrder(dbClient, client, additionIntentId, price, { maxAttempts: 8, retryDelayMs: 500 });
     if (parsed.filledSize <= 0) {
       await updateQuantOrder(dbClient,additionIntentId,"unfilled",String(order.id));
       return { success: false, message: "加仓零成交",orderId:String(order.id),orderIntentId:additionIntentId };

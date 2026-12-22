@@ -16,7 +16,7 @@ export async function confirmQuantOrder(
   client: Pick<IExchangeClient, "getOrder"> & Partial<Pick<IExchangeClient, "cancelOrder">>,
   intentId: string,
   fallbackPrice = 0,
-  options?: { waitTtlMs?: number; pollIntervalMs?: number },
+  options?: { waitTtlMs?: number; pollIntervalMs?: number; maxAttempts?: number; retryDelayMs?: number },
 ) {
   const intent = (await db.execute({ sql: "SELECT * FROM quant_order_intents WHERE client_order_id=?", args: [intentId] })).rows[0] as unknown as QuantOrderIntent;
   if (!intent?.order_id || !["acknowledged", "uncertain", "accounting"].includes(intent.status))
@@ -76,7 +76,17 @@ export async function confirmQuantOrder(
         throw error;
       }
     }
-    return await confirmTerminalOrder({ getOrder: readObservedOrder }, intent.order_id, request.contract, fallbackPrice);
+    const terminalOptions =
+      options?.maxAttempts !== undefined || options?.retryDelayMs !== undefined
+        ? { maxAttempts: options.maxAttempts, retryDelayMs: options.retryDelayMs }
+        : undefined;
+    return await confirmTerminalOrder(
+      { getOrder: readObservedOrder },
+      intent.order_id,
+      request.contract,
+      fallbackPrice,
+      terminalOptions,
+    );
   } catch (error) {
     await updateQuantOrder(db, intentId, "uncertain", intent.order_id, error instanceof Error ? error.message : String(error));
     throw error;
