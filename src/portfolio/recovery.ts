@@ -626,7 +626,16 @@ export async function reconcileExitReceipt(
 	if (!Number.isFinite(quantity) || quantity <= 0 || (receipt.quantity != null && !(native && receipt.quantity===0) &&
 		(!Number.isFinite(Number(receipt.quantity)) || Math.abs(Number(receipt.quantity)-quantity)>quantity*1e-8))) return;
 	if (!await protectedBook(uid)) return;
-	const evidence = JSON.stringify({...receipt,...native,reasonCode:native?undefined:receipt.reasonCode,orderId,quantity,price:trade.price,fee:trade.fee,pnl:trade.pnl});
+	const evidence = JSON.stringify({
+		...receipt,
+		...native,
+		reasonCode: native || receipt.reasonCode === "receipt_pending" ? undefined : receipt.reasonCode,
+		orderId,
+		quantity,
+		price: trade.price,
+		fee: trade.fee,
+		pnl: trade.pnl,
+	});
 	await settleVerifiedAction(db,env,row,evidence);
 }
 

@@ -531,7 +531,7 @@
                 tags.push({cls:"is-muted",text:text("本地请求未成交")});
             }
             if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
-			if(r.reasonCode) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
+			if(r.reasonCode && !(act.status==="settled" && r.reasonCode==="receipt_pending")) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
 			const meta=[
 				r.limit && text("挂单价")+" "+num(r.limit,4),
 				r.requested && text("委托量")+" "+num(r.requested,4),
