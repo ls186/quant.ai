@@ -23,8 +23,11 @@
         equityPosCount: 0,
         equityRestingCount: 0,
         midtermRestingOrders: [],
+        exchangeOpenOrders: [],
+        openOrdersLoaded: false,
         pollingTimer: null,
         inFlight: false,
+        openOrdersInFlight: false,
     };
 
     function getAuthHeaders() {
@@ -85,10 +88,139 @@
         state.cryptoPosCount = Number.isFinite(raw) && raw >= 0 ? raw : 0;
     }
 
-    function updatePositionTabCounts() {
+    function collectMergedOrders() {
+        const merged = [];
+        const seen = new Set();
+        const markSeen = (...ids) => {
+            for (const raw of ids) {
+                const v = String(raw || '').trim();
+                if (v) seen.add(v);
+            }
+        };
+        const hasSeen = (...ids) => ids.some((raw) => {
+            const v = String(raw || '').trim();
+            return v && seen.has(v);
+        });
+        const isProtectedOrder = (o) => window.PositionOpsDrawer?.isProtectiveOrder
+            ? window.PositionOpsDrawer.isProtectiveOrder(o)
+            : Boolean(o?.closePosition) || /STOP|TAKE_PROFIT_MARKET/i.test(String(o?.orderType || ''));
+
+        for (const o of state.exchangeOpenOrders) {
+            if (!o) continue;
+            const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
+            if (!sym) continue;
+            markSeen(o.id, o.restingOrderId, o.clientOrderId);
+            const priceNum = Number(o.price) > 0 ? Number(o.price) : Number(o.stopPrice);
+            const source = String(o.source || 'exchange');
+            const strategy = String(o.strategy || '');
+            const owner = String(o.owner || '').toLowerCase();
+            let srcLabel = o.tif ? String(o.tif).toUpperCase() : String(o.orderType || 'LIMIT').toUpperCase();
+            let jumpTab = 'tab-portfolio';
+            let cancelSource = 'exchange';
+            let cancelId = String(o.id || '');
+            if (source === 'us_equity_resting') {
+                srcLabel = '美股-GTX';
+                jumpTab = 'tab-tokenized-equities';
+                cancelId = String(o.restingOrderId || o.id || '');
+                cancelSource = o.restingOrderId ? 'us_equity_resting' : 'exchange';
+            } else if (source === 'llm_resting') {
+                if (strategy === 'midterm_4h_ema20_gtx') {
+                    srcLabel = '4H-GTX';
+                    jumpTab = 'tab-quant';
+                } else if (strategy === 'portfolio_gtx' || owner === 'portfolio') {
+                    srcLabel = '组合-GTX';
+                    jumpTab = 'tab-portfolio';
+                } else if (strategy === 'manual_gtx' || owner === 'manual') {
+                    srcLabel = '手动-GTX';
+                    jumpTab = 'tab-portfolio';
+                } else {
+                    srcLabel = '中长线-GTX';
+                    jumpTab = 'tab-portfolio';
+                }
+                cancelId = String(o.restingOrderId || o.id || '');
+                cancelSource = 'llm_resting';
+            } else if (source === 'quant_maker') {
+                srcLabel = '15m-GTX';
+                jumpTab = 'tab-quant';
+            } else if (source === 'quant') {
+                srcLabel = '量化';
+                jumpTab = 'tab-quant';
+            }
+            merged.push({
+                symbol: sym,
+                contract: String(o.contract || ''),
+                side: String(o.side || '').toLowerCase() === 'short' ? 'short' : 'long',
+                srcLabel,
+                jumpTab,
+                leverage: Number(o.leverage || 0),
+                limitPrice: priceNum,
+                notional: Number(o.notional || 0),
+                stopLoss: Number(o.stopLoss || 0) > 0 ? Number(o.stopLoss) : null,
+                expiresAt: o.expiresAt || null,
+                cancelId,
+                cancelSource,
+                isProtected: isProtectedOrder(o),
+            });
+        }
+
+        for (const o of state.midtermRestingOrders) {
+            if (!o) continue;
+            if (hasSeen(o.id, o.orderId)) continue;
+            markSeen(o.id, o.orderId);
+            const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
+            if (!sym) continue;
+            merged.push({
+                symbol: sym,
+                contract: `${sym}_USDT`,
+                side: String(o.side || '').toLowerCase() === 'short' ? 'short' : 'long',
+                srcLabel: '4H-GTX',
+                jumpTab: 'tab-quant',
+                leverage: Number(o.leverage || 1),
+                limitPrice: Number(o.limitPrice || 0),
+                notional: 0,
+                stopLoss: Number(o.stopLoss || 0) > 0 ? Number(o.stopLoss) : null,
+                expiresAt: o.expiresAt || null,
+                cancelId: String(o.id || o.orderId || ''),
+                cancelSource: 'llm_resting',
+                isProtected: false,
+            });
+        }
+
+        const eqOrders = (window.UsEquityPerp?.getState?.()?.status?.restingOrders || [])
+            .filter((o) => ['open', 'preparing', 'uncertain'].includes(String(o.status || '')));
+        for (const o of eqOrders) {
+            if (hasSeen(o.id, o.orderId, o.exchangeOrderId)) continue;
+            markSeen(o.id, o.orderId, o.exchangeOrderId);
+            const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
+            if (!sym) continue;
+            const isExt = o.source === 'exchange_external_order';
+            merged.push({
+                symbol: sym,
+                contract: String(o.contract || `${sym}_USDT`),
+                side: String(o.side || '').toLowerCase() === 'short' ? 'short' : 'long',
+                srcLabel: '美股-GTX',
+                jumpTab: 'tab-tokenized-equities',
+                leverage: Number(o.leverage || 1),
+                limitPrice: Number(o.limitPrice || 0),
+                notional: 0,
+                stopLoss: Number(o.stopLoss || 0) > 0 ? Number(o.stopLoss) : null,
+                expiresAt: o.expiresAt || null,
+                cancelId: String(isExt ? (o.exchangeOrderId || o.id || o.orderId || '') : (o.id || o.orderId || '')),
+                cancelSource: isExt ? 'exchange' : 'us_equity_resting',
+                isProtected: false,
+            });
+        }
+
+        return merged;
+    }
+
+    function updatePositionTabCounts(precomputedOrders) {
         parseCryptoPosCount();
         parseEquityCounts();
-        const totalOrders = state.midtermRestingOrders.length + state.equityRestingCount;
+        const mergedOrders = Array.isArray(precomputedOrders) ? precomputedOrders : collectMergedOrders();
+        const totalOrders = state.openOrdersLoaded
+            ? mergedOrders.length
+            : Math.max(mergedOrders.length, state.equityRestingCount);
         const totalAll = state.cryptoPosCount + state.equityPosCount;
         const setBadge = (id, val) => {
             const el = $(id);
@@ -107,7 +239,7 @@
         }
     }
 
-    function applyPositionTabView() {
+    function applyPositionTabView(precomputedOrders) {
         const active = state.posTab;
         document.querySelectorAll('#dash-pos-tabs [data-pos-tab]').forEach((btn) => {
             const isAct = btn.getAttribute('data-pos-tab') === active;
@@ -130,7 +262,8 @@
             }
         }
         if (ordersSec) {
-            const hasOrders = state.midtermRestingOrders.length > 0 || state.equityRestingCount > 0;
+            const mergedOrders = Array.isArray(precomputedOrders) ? precomputedOrders : collectMergedOrders();
+            const hasOrders = mergedOrders.length > 0 || (!state.openOrdersLoaded && state.equityRestingCount > 0);
             ordersSec.hidden = active === 'orders' ? false : active === 'all' ? !hasOrders : true;
         }
     }
@@ -138,63 +271,35 @@
     function renderRestingOrders() {
         const list = $('dash-resting-orders-list');
         if (!list) return;
+        const mergedOrders = collectMergedOrders();
+        const isLoggedIn = Boolean(sessionStorage.getItem('auth_token'));
         const rows = [];
 
-        for (const o of state.midtermRestingOrders) {
-            const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '');
-            const side = String(o.side || '').toLowerCase();
-            const sideTag = side === 'long' ? 'LONG' : 'SHORT';
-            const sideCls = side === 'long' ? 'long' : 'short';
+        for (const o of mergedOrders) {
+            const sideTag = o.side === 'long' ? 'LONG' : 'SHORT';
+            const sideCls = o.side === 'long' ? 'long' : 'short';
             const rem = fmtRemainMinutes(o.expiresAt);
-            const lev = Number(o.leverage || 1);
-            const orderId = String(o.id || o.orderId || '');
+            const metaText = o.leverage > 0
+                ? `${o.leverage}x · @$${fmtPrice(o.limitPrice)}`
+                : o.notional > 0
+                    ? `$${o.notional.toFixed(0)} · @$${fmtPrice(o.limitPrice)}`
+                    : `@$${fmtPrice(o.limitPrice)}`;
+            const canCancel = isLoggedIn && !o.isProtected && Boolean(o.cancelId);
             rows.push(`
-                <div class="dash-resting-row" data-jump-tab="tab-quant" role="button" tabindex="0">
+                <div class="dash-resting-row" data-jump-tab="${esc(o.jumpTab)}" role="button" tabindex="0">
                     <div class="dash-resting-main">
-                        <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
+                        <span class="dash-resting-sym" translate="no">${esc(o.symbol)}</span>
                         <span class="tag ${sideCls}">${esc(sideTag)}</span>
-                        <span class="dash-resting-src" data-i18n>4H-GTX</span>
-                        <span class="dash-resting-meta" translate="no">${esc(lev)}x · @$${esc(fmtPrice(o.limitPrice))}</span>
+                        <span class="dash-resting-src" data-i18n>${esc(o.srcLabel)}</span>
+                        <span class="dash-resting-meta" translate="no">${esc(metaText)}</span>
                     </div>
                     <div class="dash-resting-right" translate="no">
                         ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
                         ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
-                        ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="llm_resting" data-i18n>撤单</button>` : ''}
+                        ${canCancel ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(o.cancelId)}" data-dash-cancel-order-sym="${esc(o.symbol)}" data-dash-cancel-order-contract="${esc(o.contract)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="${esc(o.cancelSource)}" data-i18n>撤单</button>` : ''}
                     </div>
                 </div>
             `);
-        }
-
-        // Mirror US equity active GTX resting orders with lightweight cancel action
-        const eqOrders = (window.UsEquityPerp?.getState?.()?.status?.restingOrders || [])
-            .filter((o) => ['open', 'preparing', 'uncertain'].includes(String(o.status || '')));
-        if (eqOrders.length && (state.posTab === 'orders' || state.posTab === 'all')) {
-            for (const o of eqOrders) {
-                const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '');
-                const side = String(o.side || '').toLowerCase();
-                const sideTag = side === 'long' ? 'LONG' : 'SHORT';
-                const sideCls = side === 'long' ? 'long' : 'short';
-                const rem = fmtRemainMinutes(o.expiresAt);
-                const lev = Number(o.leverage || 1);
-                const isExt = o.source === 'exchange_external_order';
-                const orderId = String(isExt ? (o.exchangeOrderId || o.id || o.orderId || '') : (o.id || o.orderId || ''));
-                const cancelSource = isExt ? 'exchange' : 'us_equity_resting';
-                rows.push(`
-                    <div class="dash-resting-row" data-jump-tab="tab-tokenized-equities" role="button" tabindex="0">
-                        <div class="dash-resting-main">
-                            <span class="dash-resting-sym" translate="no">${esc(sym)}</span>
-                            <span class="tag ${sideCls}">${esc(sideTag)}</span>
-                            <span class="dash-resting-src" data-i18n>美股-GTX</span>
-                            <span class="dash-resting-meta" translate="no">${esc(lev)}x · @$${esc(fmtPrice(o.limitPrice))}</span>
-                        </div>
-                        <div class="dash-resting-right" translate="no">
-                            ${o.stopLoss ? `<span class="dash-resting-sl">SL $${esc(fmtPrice(o.stopLoss))}</span>` : ''}
-                            ${rem ? `<span class="dash-resting-ttl">${esc(rem)}</span>` : ''}
-                            ${orderId ? `<button type="button" class="cyber-btn btn-danger dash-resting-cancel-btn" data-dash-cancel-order-id="${esc(orderId)}" data-dash-cancel-order-sym="${esc(o.symbol || sym)}" data-dash-cancel-order-price="${esc(fmtPrice(o.limitPrice))}" data-dash-cancel-order-source="${cancelSource}" data-i18n>撤单</button>` : ''}
-                        </div>
-                    </div>
-                `);
-            }
         }
 
         if (!rows.length) {
@@ -203,8 +308,8 @@
             list.innerHTML = rows.join('');
         }
         window.QuantI18n?.apply?.(list);
-        updatePositionTabCounts();
-        applyPositionTabView();
+        updatePositionTabCounts(mergedOrders);
+        applyPositionTabView(mergedOrders);
     }
 
     // 3. L3 Engine Matrix Sync (4H Dual, US Equity, 15m Quant)
@@ -314,10 +419,34 @@
         }
     }
 
+    async function refreshOpenOrders() {
+        if (state.openOrdersInFlight) return;
+        state.openOrdersInFlight = true;
+        try {
+            const res = await fetch('/api/open-orders', { headers: getAuthHeaders() })
+                .then((r) => (r.ok ? r.json() : null))
+                .catch(() => null);
+            if (res && Array.isArray(res.openOrders)) {
+                state.exchangeOpenOrders = res.openOrders;
+                state.openOrdersLoaded = true;
+                renderRestingOrders();
+            }
+        } finally {
+            state.openOrdersInFlight = false;
+        }
+    }
+
     async function refreshOverviewEngines() {
-        if (state.inFlight) return;
+        const openOrdersPromise = refreshOpenOrders();
+        if (state.inFlight) {
+            await openOrdersPromise;
+            return;
+        }
         const token = sessionStorage.getItem('auth_token');
-        if (!token) return;
+        if (!token) {
+            await openOrdersPromise;
+            return;
+        }
         state.inFlight = true;
         const headers = getAuthHeaders();
         try {
@@ -339,6 +468,7 @@
                 state.quant15mConfirmedAt = Date.now();
             }
             render15mEngineCard(res15mCfg, res15mStatus);
+            await openOrdersPromise;
         } finally {
             state.inFlight = false;
         }
@@ -408,6 +538,7 @@
                 window.PositionOpsDrawer.cancelOrder({
                     id: cancelBtn.dataset.dashCancelOrderId,
                     symbol: cancelBtn.dataset.dashCancelOrderSym,
+                    contract: cancelBtn.dataset.dashCancelOrderContract || undefined,
                     limitPrice: cancelBtn.dataset.dashCancelOrderPrice,
                     source: cancelBtn.dataset.dashCancelOrderSource || 'llm_resting',
                 });
@@ -445,8 +576,7 @@
     });
     observe($('dash-equity-summary'), { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true }, () => {
         syncEquityEngineCard();
-        updatePositionTabCounts();
-        applyPositionTabView();
+        renderRestingOrders();
     });
     observe($('dash-equity-decision-panel'), { attributes: true, attributeFilter: ['hidden'] }, syncDecisionTabs);
     observe($('dash-equity-dec-status'), { attributes: true, childList: true }, syncDecisionTabs);
@@ -478,6 +608,12 @@
 
     window.DashboardOverview = {
         refresh: refreshOverviewEngines,
+        syncOpenOrders(orders) {
+            if (!Array.isArray(orders)) return;
+            state.exchangeOpenOrders = orders;
+            state.openOrdersLoaded = true;
+            renderRestingOrders();
+        },
         setPosTab(tab) {
             state.posTab = tab;
             renderRestingOrders();

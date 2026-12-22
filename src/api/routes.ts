@@ -5509,18 +5509,34 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					} catch {}
 					try {
 						const restingRows = await dbClient.execute(`
-							SELECT id, order_id, risk_profile, stop_loss, expires_at
+							SELECT id, order_id, risk_profile, stop_loss, leverage, owner, strategy_version, intent_note, expires_at
 							FROM llm_resting_orders
 							WHERE status IN ('preparing', 'open')
 							ORDER BY created_at DESC
 							LIMIT 20
 						`);
 						for (const row of restingRows.rows as any[]) {
+							const intentNote = String(row.intent_note || "");
+							const owner = row.owner ? String(row.owner).trim().toLowerCase() : "";
+							const strategyVersion = String(row.strategy_version || "");
+							const derivedStrategy =
+								intentNote.includes("midterm_4h_ema20_gtx")
+									? "midterm_4h_ema20_gtx"
+									: owner === "portfolio" || strategyVersion.startsWith("portfolio_gtx")
+										? "portfolio_gtx"
+										: owner === "manual" || strategyVersion.startsWith("manual")
+											? "manual_gtx"
+											: undefined;
+							const leverage = Number(row.leverage);
 							intents.push({
 								clientOrderId: row.id ? String(row.id) : undefined,
 								orderId: row.order_id ? String(row.order_id) : undefined,
+								restingOrderId: row.id ? String(row.id) : undefined,
 								tif: "GTX",
 								source: "llm_resting",
+								strategy: derivedStrategy,
+								owner: owner || undefined,
+								leverage: Number.isFinite(leverage) && leverage > 0 ? leverage : undefined,
 								riskProfile: row.risk_profile ? String(row.risk_profile) : undefined,
 								stopLoss: Number(row.stop_loss) > 0 ? Number(row.stop_loss) : undefined,
 								expiresAt: row.expires_at ? String(row.expires_at) : undefined,
@@ -5529,19 +5545,22 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					} catch {}
 					try {
 						const eqRestingRows = await dbClient.execute(`
-							SELECT id, order_id, strategy, stop_loss, expires_at
+							SELECT id, order_id, strategy, leverage, stop_loss, expires_at
 							FROM tokenized_stock_resting_orders
 							WHERE execution_mode <> 'dry_run' AND status IN ('preparing', 'open')
 							ORDER BY created_at DESC
 							LIMIT 20
 						`);
 						for (const row of eqRestingRows.rows as any[]) {
+							const leverage = Number(row.leverage);
 							intents.push({
 								clientOrderId: row.id ? String(row.id) : undefined,
 								orderId: row.order_id ? String(row.order_id) : undefined,
+								restingOrderId: row.id ? String(row.id) : undefined,
 								tif: "GTX",
 								source: "us_equity_resting",
 								strategy: row.strategy ? String(row.strategy) : "us_equity_gtx",
+								leverage: Number.isFinite(leverage) && leverage > 0 ? leverage : undefined,
 								stopLoss: Number(row.stop_loss) > 0 ? Number(row.stop_loss) : undefined,
 								expiresAt: row.expires_at ? String(row.expires_at) : undefined,
 							});

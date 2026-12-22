@@ -20,6 +20,9 @@ export interface NormalizedOpenOrder {
   createdAt: string;
   source: "quant_maker" | "quant" | "llm_resting" | "us_equity_resting" | "exchange";
   strategy?: string;
+  owner?: string;
+  leverage?: number;
+  restingOrderId?: string;
   expiresAt?: string;
   stopLoss?: number;
   riskProfile?: string;
@@ -28,7 +31,10 @@ export interface NormalizedOpenOrder {
 export interface OpenOrderIntentMeta {
   clientOrderId?: string;
   orderId?: string;
+  restingOrderId?: string;
   strategy?: string;
+  owner?: string;
+  leverage?: number;
   tif?: string;
   source?: "quant_maker" | "quant" | "llm_resting" | "us_equity_resting";
   expiresAt?: string;
@@ -144,6 +150,9 @@ export function normalizeExchangeOpenOrders(
       createdAt: toIsoTimestamp(o.create_time ?? o.timestamp ?? o.time),
       source,
       ...(matchedIntent?.strategy ? { strategy: matchedIntent.strategy } : {}),
+      ...(matchedIntent?.owner ? { owner: matchedIntent.owner } : {}),
+      ...(matchedIntent?.leverage ? { leverage: matchedIntent.leverage } : {}),
+      ...(matchedIntent?.restingOrderId ? { restingOrderId: matchedIntent.restingOrderId } : {}),
       ...(matchedIntent?.expiresAt ? { expiresAt: matchedIntent.expiresAt } : {}),
       ...(matchedIntent?.stopLoss ? { stopLoss: matchedIntent.stopLoss } : {}),
       ...(matchedIntent?.riskProfile ? { riskProfile: matchedIntent.riskProfile } : {}),
