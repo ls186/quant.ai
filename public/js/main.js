@@ -519,7 +519,8 @@ class TradingMonitor {
             this.loadLogsData(),
             this.loadStats(),
             this.loadStrategyData(),
-            this.loadDashboardPositionsSummary()
+            this.loadDashboardPositionsSummary(),
+            window.DashboardOverview?.refresh?.()
         ]);
     }
 
