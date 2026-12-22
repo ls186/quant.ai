@@ -42,6 +42,8 @@ async function main(input: any) {
 	let now = from;
 	Date.now = () => now;
 	replay.runtime = config.runtime;
+	process.env.SCANNER_ENTRY_COST_GUARD = String(config.guard === true);
+	process.env.SCANNER_FORWARD_COST_MODEL_JSON = config.entryCosts ? JSON.stringify(config.entryCosts) : "";
 	process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY = String(config.background);
 	const registry = new FilterRegistry(),
 		excluded: string[] = [];

@@ -39,7 +39,7 @@ export function freezeForwardCostModel(input: ForwardCostAssumptions, capturedAt
   return { ...fields, version: 1, capturedAt, hash: hash([1, fields, capturedAt]) };
 }
 
-/** Research-only configuration. No defaults are borrowed from the execution account. */
+/** Frozen scenario assumptions, also used when the scanner entry guard is enabled. No defaults are borrowed from the execution account. */
 export function captureForwardCostModel(raw: string | undefined, capturedAt: number): ForwardCostCapture {
   if (!raw?.trim()) return { status: 'unconfigured' };
   try {

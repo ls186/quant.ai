@@ -34,7 +34,7 @@ for row in db.execute("""
     item["candidate"]["marketData"] = {k: market.get(k) for k in (
         "priceSource", "price", "symbol", "indicatorShadow")}
     item["evaluation"] = {k: v for k, v in json.loads(item["evaluation"]).items() if k in (
-        "structureEntry", "regime", "horizonMinutes", "direction", "atrInput", "scannerEntry", "executionPolicy",
+        "entryCost", "atrReturnMultiple", "expectedReturnPct", "structureEntry", "regime", "horizonMinutes", "direction", "atrInput", "scannerEntry", "executionPolicy",
         "simulatedCostModel", "thresholds", "originalDecision", "winProbability")}
     rows.append(item)
 

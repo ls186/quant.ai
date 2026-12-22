@@ -108,6 +108,35 @@
         · ${t('描述性统计，不自动调整评级','Descriptive only. Grades stay unchanged.')}</p>
     </section>`;
   }
+  function costPanel(study,en) {
+    const t = (zh,english) => en ? english : zh;
+    const title = t('入场空间与策略净收益','Entry room and simulated returns');
+    const cell = (name,value) => `<span><small>${name}</small>${escape(value)}</span>`;
+    const names = {trend:t('趋势延续','Trend continuation'),breakout:t('突破','Breakout'),reversal:t('反转','Reversal')};
+    const regimes = {trend_up:t('上涨','Uptrend'),trend_down:t('下跌','Downtrend'),range:t('震荡','Range'),
+      high_volatility:t('高波动','High volatility'),low_liquidity:t('流动性低','Low liquidity'),
+      breakout:t('突破','Breakout'),fake_breakout_risk:t('假突破风险','False breakout risk')};
+    const atr = v => Number.isFinite(v) ? number(v,2)+' ATR' : '—';
+    const pct = v => Number.isFinite(v) ? percent(v) : '—';
+    return `<section class="sd-trials sd-cost" translate="no">
+      <h3>${title}</h3>
+      ${!study?.observations ? `<p class="sd-note">${t('本时段暂无启用成本检查的新样本','No new observations with cost checks in this window')}</p>` :
+      `<div class="sd-trial"><strong>${t('独立观察','Observations')} · ${number(study.observations)}</strong>
+        ${cell(t('平均预期空间','Mean room'),atr(study.averageGrossAtr))}
+        ${cell(t('平均成本','Mean cost'),atr(study.averageCostAtr))}
+        ${cell(t('平均净空间','Mean net room'),atr(study.averageNetAtr))}
+        ${cell(t('未覆盖成本','Below cost'),number(study.uncovered))}
+        ${cell(t('无法核验','Unverified'),number(study.unverified))}</div>
+      ${study.groups.map(g=>`<div class="sd-trial"><strong>${escape(names[g.family])} · ${escape(g.grade)} · ${regimes[g.regime] || t('不明','Unclear')}<br><small>${escape(g.source.split(':').slice(0,2).join(' · '))} · ${escape(g.horizon)} min</small></strong>
+        ${cell(t('已结算 / 观察','Settled / observed'),g.resolved+' / '+g.observations)}
+        ${cell(t('净收益样本','Net samples'),number(g.netSamples))}
+        ${cell(t('净收益为正','Net positive'),g.netSamples ? rate(g.netHitRate) : '—')}
+        ${cell(t('平均净收益','Mean net'),pct(g.meanNetPct))}
+        ${cell(t('通过组均值（样本）','Passed mean (n)'),pct(g.passMeanNetPct)+' ('+g.passSamples+')')}</div>`).join('')}
+      <p class="sd-note">${t('净收益按观察时冻结的成本模拟，包含等待和拦截样本。通过组仅统计前瞻放行的样本，均非实际成交。','Simulated returns use frozen costs and include waits and blocks. The passed subset includes only forward approvals. Neither measures actual fills.')}</p>`}
+    </section>`;
+  }
+
   function conflictPanel(study,en) {
     const t = (zh,english) => en ? english : zh;
     const title = t('RSI 拦截后走势 · 30 分钟','After an RSI veto · 30 min');
@@ -153,6 +182,7 @@
       </div>
       ${effective.fullBarSamples ? `<p class="sd-note" translate="no">${en ? 'Mean favorable / adverse excursion · complete minutes only, excluding any partial first minute' : '平均最大有利 / 不利波动 · 仅完整分钟，不含首分钟残段'} (${effective.fullBarSamples}) · ${percent(effective.fullBarMfePct)} / ${percent(effective.fullBarMaePct)}</p>` : ''}
       ${qualityPanel(report,en)}
+      ${costPanel(report.strategyPerformance,en)}
       ${conflictPanel(report.conflicts,en)}
       ${!effective.resolved ? '<p class="sd-empty">暂无已结算的有效样本。</p>' : ''}
       <p class="sd-note">${Number.isFinite(effective.actualTradeNetReturnPct) ? '实盘净收益' : '无法核验实盘收益'}${Number.isFinite(effective.actualTradeNetReturnPct) ? ' ' + percent(effective.actualTradeNetReturnPct) : ''}</p>

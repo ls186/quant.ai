@@ -252,7 +252,8 @@ function buildForwardDedupeKey(event: {
       event.candidate.marketData.priceSource?.exchange ?? null,
       event.candidate.marketData.priceSource?.environment ?? null,
       event.candidate.marketData.priceSource?.market ?? null,
-      forwardCostIdentity(event.evaluation.simulatedCostModel),event.evaluation.scannerEntry?.version ?? null,event.evaluation.structureEntry?.version ?? null])).digest('hex'),
+      forwardCostIdentity(event.evaluation.simulatedCostModel),event.evaluation.scannerEntry?.version ?? null,event.evaluation.structureEntry?.version ?? null,
+      ...(event.evaluation.entryCost ? [event.evaluation.entryCost.version, event.evaluation.entryCost.status] : [])])).digest('hex'),
 	].join("|");
 }
 
@@ -265,7 +266,7 @@ export async function saveForwardEvaluation(event: {
 	let attemptId: string | undefined;
 	try {
 		event = structuredClone(event);
-		event.evaluation.simulatedCostModel = captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, Date.now());
+		event.evaluation.simulatedCostModel ??= captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, Date.now());
 		await ensureTable();
 		const dedupeKey = buildForwardDedupeKey(event);
 		const id = `fe_${Buffer.from(dedupeKey).toString("base64url")}`;

@@ -1,6 +1,7 @@
 import { catalog, evidenceFor, patchFor, propose, researchEnabled, researchInput } from "./research";
 import { researchBudget } from "../backtestResearchAssistant";
 import { scannerLabDefaults } from "../../config/advancedSettings";
+import { captureForwardCostModel } from "../../scanner/utils/forwardCostModel";
 import { randomUUID, createHash } from "node:crypto";
 import { readFile, writeFile, rename, unlink, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -99,7 +100,10 @@ export async function settings() {
 		"forwardRegimeThresholds",
 	] as const)
 		Object.assign(aggregator, { [key]: cfg[key] });
-	const config = { ...base, aggregator, bridge, runtime };
+	const guard = process.env.SCANNER_ENTRY_COST_GUARD === "true";
+	const costs = guard ? captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, 1) : undefined;
+	const config = { ...base, aggregator, bridge, runtime, guard,
+		entryCosts: costs?.status === "configured" ? costs.model : undefined };
 	const revision = createHash("sha256").update(JSON.stringify(config)).digest("hex");
 	const defs = createDefaultFilters();
 	const filters = base.filters.map((f) => {

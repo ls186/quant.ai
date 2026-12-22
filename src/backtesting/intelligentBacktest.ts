@@ -26,6 +26,7 @@ import { type Grade, type ScannerRuntimeConfig, scannerConfigStatements } from '
 import { createDefaultFilters } from '../scanner/filters';
 import { computeIndicatorSnapshot } from "../scanner/utils/indicatorContract";
 import { type ForwardEvaluationThresholds, ForwardEvaluator, type MarketRegime } from '../scanner/signals/forwardEvaluator';
+import { entryCost, entryCostCapture } from "../scanner/utils/entryCost";
 import { structureEntry } from "../scanner/utils/structureEntry";
 import { scannerEntry, applyEntryCap } from '../scanner/utils/scannerEntry';
 import { SignalScorer } from '../scanner/signals/signalScorer';
@@ -318,6 +319,7 @@ export interface BacktestSignalFunnel {
 	protectionBlocked: number;
 	gradeRejected: number;
 	forwardRejected: number;
+  costRejected?: number;
 	generatedSignals: number;
 }
 
@@ -2529,6 +2531,8 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 		if (!primaryContext) continue;
 		const timeframeContexts = [primaryContext, ...auxiliaryContexts].sort((a, b) => a.timeframeMinutes - b.timeframeMinutes);
     const scannerContext = !proposal.researchFamily && timeframeContexts.find(ctx=>ctx.timeframeMinutes===15);
+    const guard = scannerContext && process.env.SCANNER_ENTRY_COST_GUARD === "true";
+    const costModel = process.env.SCANNER_FORWARD_COST_MODEL_JSON;
     let lastBoundary=-1, snapshot:ReturnType<typeof scannerWindowAt> | undefined;
 		for (let i = warmup; i < candles.length - input.horizonBars; i++) {
 			if (input.evaluationStartTime !== undefined && candles[i].timestamp < input.evaluationStartTime) continue;
@@ -2697,7 +2701,14 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 					signalFunnel.forwardRejected++;
 					continue;
 				}
-				if (forwardEvaluation.decision === 'wait') {
+				if (guard && entryCost(data.price, snapshot?.values?.atr, forwardEvaluation,
+          entryCostCapture(data, costModel, data.timestamp)).status !== "covered") {
+          forwardBlocked++;
+          signalFunnel.forwardRejected++;
+          signalFunnel.costRejected = (signalFunnel.costRejected ?? 0) + 1;
+          continue;
+        }
+        if (forwardEvaluation.decision === 'wait') {
 					forwardWaited++;
 					if (proposal.runtime.forwardWaitAsBlock) {
 						signalFunnel.forwardRejected++;

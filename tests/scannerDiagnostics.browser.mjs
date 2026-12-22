@@ -60,6 +60,9 @@ try {
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
+                strategyPerformance:{observations:12,unverified:1,uncovered:3,averageGrossAtr:1.18,averageCostAtr:0.37,averageNetAtr:0.81,
+                  groups:[{family:'trend',grade:'A',regime:'trend_up',source:'binance:testnet:linear_perpetual',horizon:'30',
+                    observations:12,resolved:9,netSamples:8,netHitRate:0.625,meanNetPct:-0.012,passSamples:4,passMeanNetPct:0.123}]},
                 conflicts:{observations:9,unconfirmed:2,pending:1,unavailable:0,groups:[
                   {family:"trend",total:4,resolved:3,positive:2,netSamples:3,netPositive:1,meanNetPct:-0.12},
                   {family:"breakout",total:3,resolved:3,positive:3,netSamples:2,netPositive:2,meanNetPct:0.21},
@@ -125,6 +128,13 @@ try {
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);
         await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
+        const cost=page.locator('.sd-cost');
+        assert.match(await cost.innerText(),/0.123%/);
+        assert.match(await cost.innerText(),lang==='en-US'?/Uptrend/:/上涨/);
+        assert(await cost.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await cost.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(300);
+        await cost.screenshot({path:'reports/g2-cost-'+lang+'.png'});
         const conflicts=page.locator('.sd-conflicts');
         assert.match(await conflicts.innerText(),/33.3%/);
         assert.match(await conflicts.innerText(),lang==='en-US'?/Trend continuation/:/趋势延续/);

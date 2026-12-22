@@ -27,6 +27,8 @@ export interface ForwardEvaluationThresholds {
 }
 
 export interface ForwardEvaluation {
+  atrReturnMultiple?: number;
+  entryCost?: ReturnType<typeof import("../utils/entryCost").entryCost>;
   structureEntry?: ReturnType<typeof import("../utils/structureEntry").structureEntry>["rule"];
   scannerEntry?: import("../utils/scannerEntry").ScannerEntry;
   atrInput?: ReturnType<typeof import('../utils/indicatorComparison').forwardAtrCandidate>['evidence'];
@@ -309,6 +311,7 @@ export class ForwardEvaluator {
 			direction: inferredDirection,
 			regime,
 			winProbability: this.round(winProbability),
+			atrReturnMultiple,
 			expectedReturnPct: this.round(expectedReturnPct),
 			expectedDrawdownPct: this.round(expectedDrawdownPct),
 			riskReward: this.round(riskReward),

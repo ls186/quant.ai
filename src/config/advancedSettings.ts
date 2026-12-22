@@ -49,7 +49,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("calibration", "SCANNER_SYMBOL_SIDE_COOLDOWN_MS", "统一冷却时长（毫秒）", 600000, 1000, 86400000, "同币同向冷却窗口；600000 为十分钟。评分明显上涨或等级升级可提前放行，其他风控不变。"),
   n("calibration", "SCANNER_UNIFIED_HQ_MAX_PER_MINUTE", "统一模式每分钟高质量信号上限", 3, 1, 10, "仅统一冷却模式生效，影子模式仍遵守原限流；丢弃信号记录门控事件。"),
 
-  { group: "simulation", key: "SCANNER_FORWARD_COST_MODEL_JSON", label: "前向研究成本假设（JSON）", type: "json", defaultValue: "", help: '正式前瞻只在采集新样本时保存成本。规则对照按当前假设回算，不改历史记录或账户费率。留空表示成本未知。必填字段示例：{"assumption":"手工假设", "notionalUsdt":100, "feeBpsPerSide":5, "slippageBpsPerSide":1, "spreadBps":2, "fundingCostBps":null, "modelCostUsdt":null}。费率单位为基点（1=0.01%），未知资金费及模型费用必须用 null，不能冒充 0。' },
+  { group: "simulation", key: "SCANNER_FORWARD_COST_MODEL_JSON", label: "前向研究成本假设（JSON）", type: "json", defaultValue: "", help: '启用扫描入场成本检查时，预期空间不足或成本不完整将仅观察。正式前瞻只在采集新样本时保存成本。规则对照按当前假设回算，不改历史记录或账户费率。留空表示成本未知。必填字段示例：{"assumption":"手工假设", "notionalUsdt":100, "feeBpsPerSide":5, "slippageBpsPerSide":1, "spreadBps":2, "fundingCostBps":null, "modelCostUsdt":null}。费率单位为基点（1=0.01%），未知资金费及模型费用必须用 null，不能冒充 0。' },
   b("alerts", "ALERT_CLEAR_CROSS_TYPES_ON_TRIGGER", "触发后清理其他类型预警", true, "某预警触发后清理同币种其他类型预警，减少重复决策。"),
   b("alerts", "ALERT_CLEAR_SIBLINGS_ON_TRIGGER", "触发后清理同类预警", true, "某预警触发后清理同币种同类的其他预警。"),
   n("alerts", "ALERT_DEFAULT_EXPIRES_MINUTES", "价格预警默认有效期（分钟）", 60, 1, 10080, "创建价格预警时未指定有效期的默认值，不修改已有预警。"),

@@ -1,3 +1,4 @@
+import { entryCost } from "./entryCost";
 import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { settleForwardOutcome, type ForwardOutcomeProtocol } from './forwardOutcomeProtocol';
@@ -11,6 +12,8 @@ type Observation = {
   predicted: number | null; delayMs: number | null;
   scenarioNet?: number | null;
   indicatorStatus:string;
+  guard?: ReturnType<typeof entryCost>;
+  admitted?: boolean;
   entryBlocked:boolean;
   fullMfe?: number; fullMae?: number;
   costs: ReturnType<typeof modelForwardCosts> | null;
@@ -27,6 +30,31 @@ const mean = (values: (number | null)[]) => {
 };
 const canonical = (value: any): any => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)])) : value;
+
+function strategyPerformance(rows: Observation[]) {
+  const checked = rows.filter(o => o.guard);
+  const buckets = new Map<string, Observation[]>();
+  for (const item of checked) {
+    const { structure, grade, regime, source, horizon } = item.dimensions;
+    const key = JSON.stringify([structure, grade, regime, source, horizon]);
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(item);
+    buckets.set(key, bucket);
+  }
+  const groups = Array.from(buckets.values(), items => {
+    const { structure: family, grade, regime, source, horizon } = items[0].dimensions;
+    const stats = summarize(items);
+    const pass = summarize(items.filter(o => o.admitted));
+    return { family, grade, regime, source, horizon, observations: items.length, resolved: stats.resolved,
+      netSamples: stats.simulatedNetSamples, netHitRate: stats.simulatedNetHitRate, meanNetPct: stats.simulatedNetReturnPct,
+      passSamples: pass.simulatedNetSamples, passMeanNetPct: pass.simulatedNetReturnPct };
+  });
+  const priced = checked.flatMap(o => o.guard && o.guard.status !== "unverified" ? [o.guard] : []);
+  return { observations: checked.length, unverified: checked.length - priced.length,
+    uncovered: priced.filter(g => g.status === "uncovered").length,
+    averageGrossAtr: mean(priced.map(g => g.grossAtr)), averageCostAtr: mean(priced.map(g => g.costAtr)),
+    averageNetAtr: mean(priced.map(g => g.netAtr)), groups: groups.sort((a,b) => b.netSamples - a.netSamples) };
+}
 
 function summarize(observations: Observation[]) {
   const resolved = observations.filter(o => o.status === 'resolved');
@@ -123,7 +151,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     const candidate = record(row.candidate), evaluation = record(row.evaluation), evidence = record(row.outcome_evidence);
     const probability = Number(evaluation.winProbability);
     const scoringVersion = evaluation.structureEntry?.version==="structure-v1" ? "G2" : evaluation.scannerEntry?.version === "family-atr-v1" ? "G1" : "previous";
-    const config = { scoringVersion, horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
+    const config = { guard: evaluation.entryCost?.version, scoringVersion, horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
       executionPolicy: evaluation.executionPolicy ?? null, originalDecision: evaluation.originalDecision ?? null,
       costModel: forwardCostIdentity(evaluation.simulatedCostModel) };
     const filters = Array.isArray(candidate.filterResults) ? [...new Set(candidate.filterResults.map((f: any) => String(f?.filterId || 'unknown')))].sort().join('+') : 'unknown';
@@ -151,6 +179,18 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     }
     item.protocol = protocol;
     item.dimensions.source = `${protocol.source.exchange}:${protocol.source.environment}:${protocol.source.market}`;
+    if (scoringVersion === "G2" && evaluation.entryCost?.version === "atr-cost-v1") {
+      const atr = evaluation.atrInput?.status === "validated" ? evaluation.atrInput.atr : undefined;
+      const check = entryCost(protocol.entryPrice, atr, { direction: protocol.direction,
+        expectedReturnPct: evaluation.expectedReturnPct, atrReturnMultiple: evaluation.atrReturnMultiple }, evaluation.simulatedCostModel);
+      const family = evaluation.structureEntry.family;
+      if (JSON.stringify(canonical(check)) === JSON.stringify(canonical(evaluation.entryCost))
+        && ["trend", "reversal", "breakout"].includes(family)) {
+        item.guard = check;
+        item.dimensions.structure = family;
+        item.admitted = check.status === "covered" && row.decision === "pass" && evaluation.executionPolicy === "normal";
+      }
+    }
     if (protocol.targetAt > window.asOf) { item.status = 'not_due'; item.reason = 'not_due'; continue; }
     item.status = 'pending'; item.reason = String(evidence.reason || 'not_resolved');
     if (row.outcome_status !== 'resolved') {
@@ -214,6 +254,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     protocolVersion: 1, window, scope: 'persisted_candidates_reaching_forward_layer',
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
     selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
+    strategyPerformance: strategyPerformance(effective),
     gradeComparison: compareGrades(effective),
     entryComparison: graded.length ? {...compareGrades(graded), version:cohort, observations:graded.length,
       blocked:graded.filter(o=>o.entryBlocked).length} : null,

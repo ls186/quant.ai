@@ -6,6 +6,7 @@ import { AggregationEvidence } from '../utils/aggregationEvidence';
 import { controlledAScore } from "../reviewGate";
 import { forwardAtrCandidate, projectIndicatorCandidate } from '../utils/indicatorComparison';
 import { closedMacdEvent } from '../utils/closedMacdEvent';
+import { applyEntryCost, entryCostCapture } from "../utils/entryCost";
 import { structureEntry } from "../utils/structureEntry";
 import { scannerEntry, applyEntryCap } from "../utils/scannerEntry";
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
@@ -683,6 +684,10 @@ export class SignalAggregator {
           reasons:[reason,...forwardEvaluation.reasons]};
       }
       if (forwardEvaluation) {
+        if (entry && requiresSnapshot && process.env.SCANNER_ENTRY_COST_GUARD === "true") {
+          applyEntryCost(forwardEvaluation, candidate.marketData,
+            entryCostCapture(candidate.marketData, process.env.SCANNER_FORWARD_COST_MODEL_JSON, Date.now()));
+        }
         const event = { candidate, evaluation: forwardEvaluation, score, grade: finalGradeAC };
         const captured = await saveForwardEvaluation(event);
         incMetric(`signals:forward_capture_${captured.status}`, 1);
@@ -715,7 +720,7 @@ export class SignalAggregator {
           stage: "forward",
           gateId: "forward_evaluation",
           action: forwardPolicy === "block" ? "block" : forwardEvaluation.decision === "wait" ? "wait" : "degrade",
-          reasonCode: reasonCodes.includes("forward_indicator_unverified") ? "forward_indicator_unverified" : reasonCodes.includes("forward_atr_extension") ? "forward_atr_extension" : bindingReasonCodes[0] || policyReason,
+          reasonCode: reasonCodes.includes("forward_indicator_unverified") ? "forward_indicator_unverified" : reasonCodes.includes("forward_atr_extension") ? "forward_atr_extension" : reasonCodes.find(c => c.startsWith("forward_cost_")) || bindingReasonCodes[0] || policyReason,
           riskFamilies: forwardEvaluation.riskFamilies || ["forward_quality"],
           originalGrade: finalGradeAC,
           effectiveGrade: forwardPolicy === "degrade" ? (finalGradeAC === "S" ? "A" : finalGradeAC === "A" ? "B" : finalGradeAC) : finalGradeAC,

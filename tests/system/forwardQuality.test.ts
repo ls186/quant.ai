@@ -49,4 +49,38 @@ assert.equal(g2.entryComparison?.version,"G2");
 assert.equal(g2.entryComparison?.observations,1);
 rows[0].outcome_evidence.opening.high=111;
 assert.equal((await buildForwardOutcomeReportAsync(rows,window)).raw.invalid,1);
-console.log("PASS opening evidence, cost isolation and matched grade comparison");
+
+
+import { applyEntryCost, entryCost, entryCostCapture } from "../../src/scanner/utils/entryCost";
+const frozen={status:"configured" as const, model};
+const wide=entryCostCapture({price:100,bid:99,ask:101},JSON.stringify(model),start);
+assert(wide.status==="configured" && wide.model.spreadBps===200);
+for(const direction of ["long","short"] as const){
+  const forecast={expectedReturnPct:3,atrReturnMultiple:1,direction};
+  const check=entryCost(100,1,forecast,frozen);
+  assert(check.status==="covered" && check.grossAtr===1);
+  const scaled=entryCost(1,0.01,forecast,frozen);
+  assert(scaled.status==="covered" && Math.abs(check.netAtr-scaled.netAtr)<1e-10);
+  assert.equal(entryCost(100,1,forecast,wide).status,"uncovered");
+  assert.equal(entryCost(100,0.01,forecast,frozen).status,"uncovered");
+  assert.equal(entryCost(100,1,forecast,undefined).status,"unverified");
+  assert.equal(entryCost(100,1,forecast,{...frozen,model:freezeForwardCostModel({...model,fundingCostBps:null},start)}).status,"unverified");
+  const blocked:any={...forecast,decision:"pass",executionPolicy:"normal",atrInput:{status:"validated",atr:0.01},reasons:[],reasonCodes:["forward_pass"]};
+  applyEntryCost(blocked,{price:100},frozen);
+  assert.deepEqual([blocked.decision,blocked.executionPolicy,blocked.originalDecision,...blocked.reasonCodes],["block","block","pass","forward_cost_uncovered"]);
+}
+const guarded=[sample(0,"A",101),sample(1,"S",99),sample(2,"S",99,"short")].map((row,i)=>{
+  const evaluation:any={...row.evaluation,structureEntry:{version:"structure-v1",family:i===2?"trend":"breakout"},
+    expectedReturnPct:1,atrReturnMultiple:1,atrInput:{status:"validated",atr:i===1?0.01:1},
+    decision:"pass",executionPolicy:"normal",regime:i===2?"trend_down":"range",reasons:[]};
+  applyEntryCost(evaluation,{price:100},frozen);
+  return {...row,evaluation,decision:evaluation.decision};
+});
+const perf=(await buildForwardOutcomeReportAsync([...guarded,sample(3,"S",101)],window)).strategyPerformance;
+assert.deepEqual([perf.observations,perf.uncovered,perf.groups.length],[3,1,3]);
+assert.equal(perf.groups.find(g=>g.grade==="A")?.passSamples,1);
+const rejected=perf.groups.find(g=>g.grade==="S" && g.family==="breakout");
+assert(rejected && rejected.meanNetPct! < -1 && rejected.passSamples===0 && rejected.passMeanNetPct===null);
+assert.equal(perf.groups.find(g=>g.family==="trend")?.netHitRate,1);
+guarded[0].evaluation.entryCost.netAtr=99;
+assert.equal((await buildForwardOutcomeReportAsync(guarded,window)).strategyPerformance.observations,2);
