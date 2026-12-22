@@ -35,7 +35,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
       SELECT s.*, CASE WHEN g.reason_code IN ('opposing_direction_evidence','insufficient_direction_evidence')
         OR coalesce(g.side,'') NOT IN ('long','short') THEN 0 ELSE 1 END AS directional
       FROM scanner_gate_shadow_outcomes s JOIN scanner_gate_events g ON g.id=s.gate_event_id
-      WHERE g.stage='aggregator' AND g.action='block' AND g.reason_code<>'aggregation_reject'
+      WHERE coalesce(s.gate_id,'')<>'g2_rsi_conflict_v1' AND g.stage='aggregator' AND g.action='block' AND g.reason_code<>'aggregation_reject'
       AND s.reference_at>=? AND s.reference_at<? AND s.horizon_ms=1800000
     ) SELECT count(*) AS total, count(CASE WHEN outcome_status='resolved' THEN 1 END) AS settled,
       count(CASE WHEN outcome_status='pending' THEN 1 END) AS pending,
@@ -67,7 +67,7 @@ async function compareWindows(tx: Pick<Transaction,"execute">, from:number, to:n
       CASE WHEN json_valid(g.metadata_json) THEN coalesce(json_extract(g.metadata_json,'$.scoreReachability'),
         json_extract(g.metadata_json,'$.gateShadow.scoreReachability')) END AS reach
       FROM scanner_gate_shadow_outcomes s JOIN scanner_gate_events g ON g.id=s.gate_event_id
-      WHERE g.stage='aggregator' AND s.horizon_ms=1800000 AND s.reference_at>=? AND s.reference_at<?
+      WHERE coalesce(s.gate_id,'')<>'g2_rsi_conflict_v1' AND g.stage='aggregator' AND s.horizon_ms=1800000 AND s.reference_at>=? AND s.reference_at<?
       AND json_valid(s.protocol_json) AND g.reason_code IN ('signal_emitted','below_aggregator_min_grade',
         'opposing_direction_evidence','insufficient_direction_evidence')
       ORDER BY s.reference_at,s.id`,

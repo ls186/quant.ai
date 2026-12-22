@@ -60,7 +60,11 @@ try {
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
-                entryComparison:{observations:4,blocked:1,sharedStrata:1,matchedHitGap:-0.5,matchedGrossGapPct:-0.4,grades:[
+                conflicts:{observations:9,unconfirmed:2,pending:1,unavailable:0,groups:[
+                  {family:"trend",total:4,resolved:3,positive:2,netSamples:3,netPositive:1,meanNetPct:-0.12},
+                  {family:"breakout",total:3,resolved:3,positive:3,netSamples:2,netPositive:2,meanNetPct:0.21},
+                  {family:"reversal",total:0,resolved:0,positive:0,netSamples:0,netPositive:0,meanNetPct:null}]},
+                entryComparison:{version:"G2",observations:4,blocked:1,sharedStrata:1,matchedHitGap:-0.5,matchedGrossGapPct:-0.4,grades:[
                   {grade:"A",n:2,hit:1,gross:1.5,net:1.25,netSamples:2,matched:2,topSymbol:"BTC_USDT",topCount:2},
                   {grade:"S",n:2,hit:0.5,gross:1.1,net:0.86,netSamples:1,matched:2,topSymbol:"BTC_USDT",topCount:2}
                 ]}
@@ -121,6 +125,11 @@ try {
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);
         await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
+        const conflicts=page.locator('.sd-conflicts');
+        assert.match(await conflicts.innerText(),/33.3%/);
+        assert.match(await conflicts.innerText(),lang==='en-US'?/Trend continuation/:/趋势延续/);
+        assert(await conflicts.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await conflicts.screenshot({path:'reports/g2-conflicts-'+lang+'.png'});
     }
     await page.selectOption('[data-forward-window]', '168');
     await page.waitForFunction(()=>!document.querySelector('#scanner-strict-forward-report').hasAttribute('aria-busy'));

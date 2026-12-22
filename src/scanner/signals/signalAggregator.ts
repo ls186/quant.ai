@@ -6,6 +6,7 @@ import { AggregationEvidence } from '../utils/aggregationEvidence';
 import { controlledAScore } from "../reviewGate";
 import { forwardAtrCandidate, projectIndicatorCandidate } from '../utils/indicatorComparison';
 import { closedMacdEvent } from '../utils/closedMacdEvent';
+import { structureEntry } from "../utils/structureEntry";
 import { scannerEntry, applyEntryCap } from "../utils/scannerEntry";
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
 import { marketRiskLabels } from '../utils/marketRiskLabels';
@@ -332,6 +333,10 @@ export class SignalAggregator {
         indicatorShadow: originalCandidate.marketData.indicatorShadow,
         scoreReachability: scoreReachability(originalCandidate.symbol, this.config.enableLayeredScoring, this.config.minGrade, originalCandidate.marketData.assetClass !== "tokenized_equity_spot"),
         source:originalCandidate.marketData.priceSource, rules:shadowRules};
+      const structure = originalCandidate.marketData.assetClass === "tokenized_equity_spot" ? undefined :
+        structureEntry({...originalCandidate,filterResults:evidence.conflict ? originalCandidate.filterResults : evidence.usable});
+      if (structure) shadowRules.structureEntry = {...structure.rule,
+        indicatorsReady:projectIndicatorCandidate(originalCandidate,originalCandidate.timestamp).status==="ready"};
       if (!evidence.eligible) {
         trace.finish("reject", evidence.conflict ? "opposing_direction_evidence" : "insufficient_direction_evidence");
         if (directionMode === 'shadow' && v2.eligible && shadowRules.directionV2)
@@ -344,8 +349,15 @@ export class SignalAggregator {
           metadata: { gateShadow, v2:v2Summary, long: legacyEvidence.long.map(r => r.filterId), short: legacyEvidence.short.map(r => r.filterId), neutral: legacyEvidence.neutral.map(r => r.filterId) } });
         continue;
       }
+      if (structure && (!structure.rule.eligible || structure.rule.conflict)) {
+        trace.finish("reject", "structure_unconfirmed");
+        void recordScannerGateEvent({stage:"aggregator", gateId:"structure_entry", action:"block",
+          reasonCode:"structure_unconfirmed", riskFamilies:["signal_quality"], symbol:originalCandidate.symbol,
+          signalId:observationSignalId,side:structure.rule.side,metadata:{gateShadow}});
+        continue;
+      }
       trace.finish("pass");
-      const candidate = { ...originalCandidate, filterResults: evidence.usable };
+      const candidate = { ...originalCandidate, filterResults: structure?.evidence.usable ?? evidence.usable };
       const filterIds = candidate.filterResults.map((r) => r.filterId!);
 
       // 冲突检测
@@ -648,7 +660,10 @@ export class SignalAggregator {
       let forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
         controlledA && !(entry && entry.baseline >= 90) && controlledAScore(finalGradeAC, score) && candidate.marketData.assetClass !== "tokenized_equity_spot");
       // Retain the observation and the original decision, even when entry is unsafe.
-      if (forwardEvaluation && entry) forwardEvaluation.scannerEntry = entry;
+      if (forwardEvaluation && entry) {
+        forwardEvaluation.scannerEntry = entry;
+        forwardEvaluation.structureEntry = structure?.rule;
+      }
       const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
       const projection = projectIndicatorCandidate(candidate, Date.now());
       const unverified = requiresSnapshot && (!entry || projection.status !== "ready");
@@ -769,6 +784,7 @@ export class SignalAggregator {
           trigger_price: triggerPrice,
           direction: aggregatedDirection || undefined,
           scannerEntry: entry,
+          structureEntry: structure?.rule,
           _antiChase: antiChase.reasons.length ? { reasons: antiChase.reasons } : undefined,
         }, aggregatedDirection);
       } catch {}

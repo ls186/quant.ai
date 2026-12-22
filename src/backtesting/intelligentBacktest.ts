@@ -26,6 +26,7 @@ import { type Grade, type ScannerRuntimeConfig, scannerConfigStatements } from '
 import { createDefaultFilters } from '../scanner/filters';
 import { computeIndicatorSnapshot } from "../scanner/utils/indicatorContract";
 import { type ForwardEvaluationThresholds, ForwardEvaluator, type MarketRegime } from '../scanner/signals/forwardEvaluator';
+import { structureEntry } from "../scanner/utils/structureEntry";
 import { scannerEntry, applyEntryCap } from '../scanner/utils/scannerEntry';
 import { SignalScorer } from '../scanner/signals/signalScorer';
 import { SCANNER_GRADE_COOLDOWN_MS, canBypassScannerSignalCooldown, scannerSignalCooldownMs } from '../scanner/signals/signalDeduplicator';
@@ -2636,6 +2637,11 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 				marketData: data,
 				filterResults: matched,
 			};
+			if (scannerContext) {
+				const structure = structureEntry(candidate);
+				if (!structure.rule.eligible) { signalFunnel.directionRejected!++; continue; }
+				matched = candidate.filterResults = structure.evidence.usable;
+			}
 			let score = scorer.calculateFinalScore(candidate);
 			const entry = scannerContext ? scannerEntry(candidate, score, scorer.getMarketCapFactor(candidate.symbol)) : undefined;
 			const scoring = signalFunnel.scoring!;

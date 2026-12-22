@@ -64,6 +64,11 @@ try{
   const results=["breakout","ma_alignment","depth_quality"].map(filterId=>({filterId,matched:true,score:99,filterWeight:1,reason:"fixture",metadata:{direction:"long",isHighBreakout:true}}));
   assert.equal((await aggregator.generateSignals([{...candidate,marketData:cold,filterResults:results}])).length,0);
   const {scannerEntry,applyEntryCap}=await import("../../src/scanner/utils/scannerEntry");
+  const rsiRisk = {...results[0],filterId:"rsi_extreme",metadata:{direction:"short"}};
+  const opposed = {...candidate,filterResults:[...results,rsiRisk]};
+  assert.equal((await aggregator.generateSignals([opposed])).length,0);
+  const onlyRsi = {...candidate,filterResults:[rsiRisk, {...results[2],metadata:{}}]};
+  assert.equal((await aggregator.generateSignals([onlyRsi])).length,0);
   const single = (await aggregator.generateSignals([{...candidate,filterResults:results}]))[0];
   assert.equal(single.grade,"A");
   const pair = [...results,{...results[0],filterId:"momentum_surge"}];

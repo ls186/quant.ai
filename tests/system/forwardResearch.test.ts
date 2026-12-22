@@ -21,6 +21,7 @@ try {
     INSERT INTO scanner_gate_shadow_outcomes VALUES
       (1,${from},1800000,'resolved',1.3),(2,${from+60000},1800000,'resolved',-10),
       (2,${from+60000},1800000,'pending',NULL),(1,${to},1800000,'resolved',10);
+    ALTER TABLE scanner_gate_shadow_outcomes ADD COLUMN gate_id TEXT;
     ALTER TABLE scanner_gate_shadow_outcomes ADD COLUMN id;
     ALTER TABLE scanner_gate_shadow_outcomes ADD COLUMN symbol DEFAULT 'ETH';
     ALTER TABLE scanner_gate_shadow_outcomes ADD COLUMN side DEFAULT 'long';

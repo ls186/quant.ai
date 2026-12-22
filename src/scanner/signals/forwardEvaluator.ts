@@ -27,6 +27,7 @@ export interface ForwardEvaluationThresholds {
 }
 
 export interface ForwardEvaluation {
+  structureEntry?: ReturnType<typeof import("../utils/structureEntry").structureEntry>["rule"];
   scannerEntry?: import("../utils/scannerEntry").ScannerEntry;
   atrInput?: ReturnType<typeof import('../utils/indicatorComparison').forwardAtrCandidate>['evidence'];
   probabilityEvidence?: { kind: "heuristic"; version: "legacy-forward-v1" | "atr-snr-forward-v2"; calibratedProbability: null };

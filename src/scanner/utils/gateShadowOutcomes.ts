@@ -1,3 +1,4 @@
+import { recordConflict } from "./conflictStudy";
 import type { Client } from '@libsql/client';
 import type { ScannerGateEvent } from '../types/decision';
 import { createClient } from '../../database/runtimeClient';
@@ -33,6 +34,19 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
     const cooldown = retest ? Math.max(configuredCooldown, horizonMinutes * 60000) : configuredCooldown;
     const at = Number(capture.observedAt);
     if (!Number.isSafeInteger(at) || at <= 0) throw new Error('invalid_reference_time');
+    if (client === db && Date.now()-lastPrune>600000) {
+      lastPrune=Date.now();
+      const rows=Math.max(1000,Math.min(200000,await getRuntimeNumber('SCANNER_GATE_SHADOW_RETENTION_ROWS',Number(process.env.SCANNER_GATE_SHADOW_RETENTION_ROWS)||50000)));
+      // Never discard unresolved evidence just to meet the retention target.
+      await db.execute({sql:`DELETE FROM scanner_gate_shadow_outcomes WHERE outcome_status!='pending' AND id NOT IN
+        (SELECT id FROM scanner_gate_shadow_outcomes ORDER BY id DESC LIMIT ?)`,args:[Math.floor(rows)]});
+    }
+    if (event.reasonCode==="opposing_direction_evidence" && capture.rules?.structureEntry?.conflict &&
+        capture.rules.structureEntry.indicatorsReady) {
+      await recordConflict(client,event,eventId,configuredCooldown);
+      return;
+    }
+    if (event.reasonCode==="structure_unconfirmed") return;
     const sides = event.side ? [event.side] : ['long','short'] as const;
     for (const side of sides) {
       let protocol: ForwardOutcomeProtocol | undefined, failure = '';
@@ -53,13 +67,6 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
           JSON.stringify(capture.rules??{}),Number.isFinite(capture.price)?capture.price:null,at,horizonMinutes*60000,protocol?JSON.stringify(protocol):null,
           protocol?'pending':'unavailable',failure||null,new Date().toISOString(),event.symbol,event.gateId,side,
           event.reasonCode==='below_aggregator_min_grade' && !retest ? 1 : 0,event.effectiveGrade??null,at-cooldown,retest?1:0,event.signalId??null]});
-    }
-    if (client === db && Date.now()-lastPrune>600000) {
-      lastPrune=Date.now();
-      const rows=Math.max(1000,Math.min(200000,await getRuntimeNumber('SCANNER_GATE_SHADOW_RETENTION_ROWS',Number(process.env.SCANNER_GATE_SHADOW_RETENTION_ROWS)||50000)));
-      // Never discard unresolved evidence just to meet the retention target.
-      await db.execute({sql:`DELETE FROM scanner_gate_shadow_outcomes WHERE outcome_status!='pending' AND id NOT IN
-        (SELECT id FROM scanner_gate_shadow_outcomes ORDER BY id DESC LIMIT ?)`,args:[Math.floor(rows)]});
     }
   } catch(error) { logger.warn(`影子记录失败: ${String(error)}`); }
 }

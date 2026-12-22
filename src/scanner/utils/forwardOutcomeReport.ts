@@ -122,7 +122,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     const inWindow = at >= window.from;
     const candidate = record(row.candidate), evaluation = record(row.evaluation), evidence = record(row.outcome_evidence);
     const probability = Number(evaluation.winProbability);
-    const scoringVersion = evaluation.scannerEntry?.version === "family-atr-v1" ? "G1" : "previous";
+    const scoringVersion = evaluation.structureEntry?.version==="structure-v1" ? "G2" : evaluation.scannerEntry?.version === "family-atr-v1" ? "G1" : "previous";
     const config = { scoringVersion, horizonMinutes: evaluation.horizonMinutes, thresholds: evaluation.thresholds,
       executionPolicy: evaluation.executionPolicy ?? null, originalDecision: evaluation.originalDecision ?? null,
       costModel: forwardCostIdentity(evaluation.simulatedCostModel) };
@@ -192,7 +192,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
   }
   const selected = observations.filter(o => o.at >= window.from);
   const effective = selected.filter(o => o.effective);
-  const g1 = effective.filter(o => o.dimensions.scoringVersion === 'G1');
+  const cohort = effective.some(o=>o.dimensions.scoringVersion==="G2") ? "G2" : "G1";
+  const graded = effective.filter(o => o.dimensions.scoringVersion === cohort);
   const dimensions = ['scoringVersion','decision', 'grade', 'direction', 'regime', 'symbol', 'source', 'horizon', 'filters', 'configuration', 'costModel'];
   const groups: Record<string, Array<{ key: string; raw: ReturnType<typeof summarize>; effective: ReturnType<typeof summarize> }>> = {};
   for (const dimension of dimensions) {
@@ -214,8 +215,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
     selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
     gradeComparison: compareGrades(effective),
-    entryComparison: g1.length ? {...compareGrades(g1), observations:g1.length,
-      blocked:g1.filter(o=>o.entryBlocked).length} : null,
+    entryComparison: graded.length ? {...compareGrades(graded), version:cohort, observations:graded.length,
+      blocked:graded.filter(o=>o.entryBlocked).length} : null,
     retrospective: scenario ? { assumption:scenario.assumption, samples:effective.filter(o=>Number.isFinite(o.scenarioNet)).length,
       meanNetPct:mean(effective.map(o=>o.scenarioNet??null)) } : null,
     overlapExcluded: selected.filter(o => o.protocol && !o.effective).length, groups,

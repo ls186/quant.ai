@@ -20,6 +20,7 @@
     if (!research) return '<p class="sd-note">'+t('研究数据暂不可用','Research data unavailable')+'</p>';
     const { events, samples: s } = research;
     const names = {
+      structure_unconfirmed:t('入场结构缺少确认','Entry setup lacks confirmation'),
       opposing_direction_evidence:t('多空方向冲突','Conflicting directions'),
       below_aggregator_min_grade:t('评分未达标','Below grade threshold'),
       insufficient_direction_evidence:t('方向证据不足','Insufficient direction'),
@@ -95,7 +96,7 @@
       <p>${t('含首分钟的平均最大有利 / 不利波动','Mean favorable / adverse excursion including opening trades')} · ${m.mfeAvailable} / ${m.resolved} · ${pct(m.meanMfePct)} / ${pct(m.meanMaePct)}</p>
       <p>${t('采集时成本覆盖率','Cost coverage at capture')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
       ${scenario?.samples ? `<p class="sd-note">${t('按当前成本回算','Current-cost scenario')} · ${escape(scenario.assumption)} · ${pct(scenario.meanNetPct)} (n=${scenario.samples}) · ${t('仅供研究，不计入正式净收益','Research only, excluded from formal net returns')}</p>` : ''}
-      ${report.entryComparison ? `<p>${t('下方仅比较 G1 评级','G1 grades only below')} · ${t('有效窗口','Windows')} ${escape(g.observations)} · ${t('追价限制仅观察','Extension blocks')} ${escape(g.blocked)}</p>` : ''}
+      ${report.entryComparison ? `<p>${g.version==='G2'?t('下方仅比较 G2 评级','G2 grades only below'):t('下方仅比较 G1 评级','G1 grades only below')} · ${t('有效窗口','Windows')} ${escape(g.observations)} · ${t('追价限制仅观察','Extension blocks')} ${escape(g.blocked)}</p>` : ''}
       ${g.grades.map(a=>`<div class="sd-trial"><strong>${escape(a.grade)} · n=${a.n}</strong>
         ${cell(t('方向命中率','Hit rate'),ratio(a.hit))}
         ${cell(t('平均费前','Mean gross'),pct(a.gross))}
@@ -105,6 +106,25 @@
       <p class="sd-note">${t('按行情来源、标的、方向、周期和市场状态匹配，各组等权。','Equal weights across matching source, symbol, direction, horizon and regime.')}
         ${g.sharedStrata ? t('共同组数','Shared groups')+' '+g.sharedStrata+' · S − A · '+t('命中率差','Hit gap')+' '+(100*g.matchedHitGap).toFixed(1)+t(' 个百分点 · ',' pp · ')+t('费前收益差','Gross gap')+' '+g.matchedGrossGapPct.toFixed(3)+t(' 个百分点',' pp') : t('暂无可比组','No shared groups yet')}
         · ${t('描述性统计，不自动调整评级','Descriptive only. Grades stay unchanged.')}</p>
+    </section>`;
+  }
+  function conflictPanel(study,en) {
+    const t = (zh,english) => en ? english : zh;
+    const title = t('RSI 拦截后走势 · 30 分钟','After an RSI veto · 30 min');
+    const cell = (name,value) => `<span><small>${name}</small>${escape(value)}</span>`;
+    const names = {trend:t('趋势延续','Trend continuation'),breakout:t('突破','Breakout'),reversal:t('反转','Reversal')};
+    const ratio = (n,d) => d ? rate(n/d)+' ('+n+'/'+d+')' : '—';
+    return `<section class="sd-trials sd-conflicts" translate="no">
+      <h3>${title}</h3>
+      ${!study || !study.observations ? `<p class="sd-note">${study ? t('本时段暂无独立观察','No independent observations in this window') : t('观察数据暂不可用','Observation data unavailable')}</p>` :
+      `<p>${t('独立观察','Observed')} ${number(study.observations)} · ${t('缺少结构确认','Unconfirmed')} ${number(study.unconfirmed)} · ${t('待结算','Pending')} ${number(study.pending)} · ${t('无法核验','Unverified')} ${number(study.unavailable)}</p>
+      ${study.groups.map(g=>`<div class="sd-trial"><strong>${escape(names[g.family])}</strong>
+        ${cell(t('结构确认','Confirmed'),number(g.total))}
+        ${cell(t('已结算','Settled'),number(g.resolved))}
+        ${cell(t('方向正确','Direction hit'),ratio(g.positive,g.resolved))}
+        ${cell(t('扣费后为正','Net positive'),ratio(g.netPositive,g.netSamples))}
+        ${cell(t('平均模拟净收益','Mean simulated net'),Number.isFinite(g.meanNetPct)?percent(g.meanNetPct):'—')}</div>`).join('')}
+      <p class="sd-note">${t('只跟踪与 RSI 冲突的结构方向。扣费后为正的比例用于估计可能错过的机会，仅统计成本可核验的样本，不代表实际成交。','Tracks the setup direction opposed by RSI. Net positive estimates missed opportunities using samples with verified costs. These are simulations, not fills.')}</p>`}
     </section>`;
   }
   function render() {
@@ -133,6 +153,7 @@
       </div>
       ${effective.fullBarSamples ? `<p class="sd-note" translate="no">${en ? 'Mean favorable / adverse excursion · complete minutes only, excluding any partial first minute' : '平均最大有利 / 不利波动 · 仅完整分钟，不含首分钟残段'} (${effective.fullBarSamples}) · ${percent(effective.fullBarMfePct)} / ${percent(effective.fullBarMaePct)}</p>` : ''}
       ${qualityPanel(report,en)}
+      ${conflictPanel(report.conflicts,en)}
       ${!effective.resolved ? '<p class="sd-empty">暂无已结算的有效样本。</p>' : ''}
       <p class="sd-note">${Number.isFinite(effective.actualTradeNetReturnPct) ? '实盘净收益' : '无法核验实盘收益'}${Number.isFinite(effective.actualTradeNetReturnPct) ? ' ' + percent(effective.actualTradeNetReturnPct) : ''}</p>
       <p>候选窗口：${escape(date(report.window.from))} — ${escape(date(report.window.to))}（不含结束时刻）<br>结果读取截止：${escape(date(report.window.asOf))}</p>
