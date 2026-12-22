@@ -30,6 +30,28 @@ export interface ForwardOutcomeCandle {
   low: number;
   close: number;
 }
+// Compact proof for the interval [observedAt, fullBarsStartAt). Never use
+// the whole first candle, which also contains prices preceding the signal.
+export interface OpeningTrades {
+  inputHash:string; firstId:number; lastId:number; count:number;
+  firstAt:number; lastAt:number; high:number; low:number; digest:string;
+}
+export function openingTrades(protocol:ForwardOutcomeProtocol, rows:unknown):OpeningTrades | undefined {
+  if (protocol.source.exchange!=="binance" || !Array.isArray(rows) || !rows.length || rows.length>=1000) return;
+  let high=0,low=Infinity,previousTime=protocol.observedAt;
+  const points:number[][]=[];
+  for(const r of rows){
+    const price=Number(r?.p);
+    if(!Number.isSafeInteger(r?.a) || r.a<0 || (points.length && r.a!==rows[0].a+points.length)
+      || !Number.isSafeInteger(r.T) || r.T<previousTime || r.T>=protocol.fullBarsStartAt
+      || !Number.isFinite(price) || price<=0)return;
+    high=Math.max(high,price); low=Math.min(low,price); previousTime=r.T;
+    points.push([r.a,r.T,price]);
+  }
+  return {inputHash:protocol.inputHash,firstId:rows[0].a,lastId:rows[rows.length-1].a,count:rows.length,
+    firstAt:rows[0].T,lastAt:previousTime,high,low,digest:hash(points)};
+}
+
 export type ForwardOutcomeResult =
   | { status: 'invalid'; reason: string }
   | { status: 'pending'; reason: 'not_due' | 'source_mismatch' | 'missing_candles'; missingOpenTimes?: number[] }
@@ -81,7 +103,7 @@ export function freezeForwardOutcome(input: ForwardOutcomeInput): ForwardOutcome
 /** No ticker fallback, interpolation, mutable runtime source selection, or order execution. */
 export function settleForwardOutcome(
   protocol: ForwardOutcomeProtocol,
-  evidence: { source: ForwardPriceSource; symbol: string; candles: ForwardOutcomeCandle[]; now: number },
+  evidence: { source: ForwardPriceSource; symbol: string; candles: ForwardOutcomeCandle[]; now: number; opening?: OpeningTrades },
 ): ForwardOutcomeResult {
   let expected: ForwardOutcomeProtocol;
   try {
@@ -137,15 +159,27 @@ export function settleForwardOutcome(
   if (![fullBarsMfePct, fullBarsMaePct, directionReturnPct].every(Number.isFinite)) {
     return { status: 'invalid', reason: 'nonfinite_result' };
   }
-  const firstPartialMinuteMissing = protocol.observedAt !== protocol.fullBarsStartAt;
+  const opening=evidence.opening;
+  if(opening && (protocol.source.exchange!=="binance" || opening.inputHash!==protocol.inputHash ||
+    ![opening.firstAt,opening.lastAt,opening.count,opening.firstId,opening.lastId].every(Number.isSafeInteger) ||
+    opening.firstAt<protocol.observedAt || opening.lastAt>=protocol.fullBarsStartAt || opening.lastAt<opening.firstAt ||
+    opening.firstId<0 || opening.count!==opening.lastId-opening.firstId+1 || opening.count<1 || opening.count>=1000 ||
+    !Number.isFinite(opening.high) || !Number.isFinite(opening.low) || opening.low<=0 || opening.high<opening.low ||
+    !/^[a-f0-9]{64}$/.test(opening.digest)))return {status:"invalid",reason:"invalid_opening_trades"};
+  const firstPartialMinuteMissing = protocol.observedAt !== protocol.fullBarsStartAt && !opening;
+  const pathHigh=Math.max(high,opening?.high ?? high), pathLow=Math.min(low,opening?.low ?? low);
+  const mfe=100*(short ? protocol.entryPrice-pathLow : pathHigh-protocol.entryPrice)/protocol.entryPrice;
+  const mae=100*(short ? protocol.entryPrice-pathHigh : pathLow-protocol.entryPrice)/protocol.entryPrice;
+  if(!Number.isFinite(mfe) || !Number.isFinite(mae))return {status:"invalid",reason:"nonfinite_result"};
   return {
     status: 'resolved', targetAt: protocol.targetAt, resolvedAt: evidence.now, delayMs: evidence.now - protocol.targetAt,
     outcomePrice, directionReturnPct,
-    mfePct: firstPartialMinuteMissing ? null : fullBarsMfePct,
-    maePct: firstPartialMinuteMissing ? null : fullBarsMaePct,
+    mfePct: firstPartialMinuteMissing ? null : mfe,
+    maePct: firstPartialMinuteMissing ? null : mae,
     fullBarsMfePct, fullBarsMaePct, fullBarsStartAt: protocol.fullBarsStartAt, firstPartialMinuteMissing,
     candleCount: ordered.length,
-    candleHash: hash(ordered.map(c => [c.openAt, c.open, c.high, c.low, c.close])),
+    candleHash: hash([...ordered.map(c => [c.openAt, c.open, c.high, c.low, c.close]),
+      ...(opening ? [[opening.digest,opening.firstId,opening.lastId,opening.count,opening.firstAt,opening.lastAt,opening.high,opening.low]] : [])]),
     inputHash: protocol.inputHash, returnKind: 'direction_price_return_before_costs',
   };
 }

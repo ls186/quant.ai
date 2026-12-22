@@ -57,7 +57,13 @@ try {
             if (hours === 168) return route.fulfill({status:413,json:{success:false}});
             if (hours === 6) return route.fulfill({json:{success:true,report:{
                 completeStoredWindow:true,window:{},raw:{observations:5},groups:{},
-                effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12}
+                effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
+                  mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
+                retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
+                gradeComparison:{sharedStrata:1,matchedHitGap:-0.5,matchedGrossGapPct:-0.4,grades:[
+                  {grade:"A",n:2,hit:1,gross:1.5,net:1.25,netSamples:2,matched:2,topSymbol:"BTC_USDT",topCount:2},
+                  {grade:"S",n:2,hit:0.5,gross:1.1,net:0.86,netSamples:1,matched:2,topSymbol:"BTC_USDT",topCount:2}
+                ]}
             }}});
             return route.fulfill({json:{success:true, report:{
             completeStoredWindow:true,window:{},raw:{observations:0},effective:{observations:0,resolved:0},groups:{}
@@ -101,6 +107,19 @@ try {
     await page.selectOption('[data-forward-window]', '6');
     await page.waitForFunction(()=>document.querySelector('#sd-performance .sd-metrics')?.textContent.includes('75.0%'));
     assert.equal(await page.locator('#sd-performance .sd-metrics strong').last().innerText(),'1.120%');
+    for (const [lang,width] of [['en-US',390],['zh-CN',1440]]) {
+        await page.setViewportSize({width,height:1150});
+        await page.locator('#account-menu [data-language-picker]').evaluate((el,value)=>{
+            el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}));
+        },lang);
+        const panel=page.locator('.sd-quality');
+        await page.waitForFunction(label=>document.querySelector('.sd-quality')?.innerText.includes(label),lang==='en-US'?'Cost coverage':'成本覆盖率');
+        assert.match(await panel.innerText(),/75.0%/);
+        assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(350);
+        await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
+    }
     await page.selectOption('[data-forward-window]', '168');
     await page.waitForFunction(()=>!document.querySelector('#scanner-strict-forward-report').hasAttribute('aria-busy'));
     assert.equal(await page.locator('[data-forward-result]').isVisible(),false);

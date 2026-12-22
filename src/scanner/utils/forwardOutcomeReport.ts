@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { settleForwardOutcome, type ForwardOutcomeProtocol } from './forwardOutcomeProtocol';
-import { modelForwardCosts, forwardCostIdentity } from './forwardCostModel';
+import { simulateForwardCosts, type FrozenForwardCostModel, modelForwardCosts, forwardCostIdentity } from './forwardCostModel';
 
 export type ForwardReportRow = Record<string, unknown>;
 type Observation = {
@@ -9,6 +9,7 @@ type Observation = {
   status: 'resolved' | 'not_due' | 'pending' | 'unverified' | 'invalid'; reason: string;
   dimensions: Record<string, string>; ret: number | null; mfe: number | null; mae: number | null;
   predicted: number | null; delayMs: number | null;
+  scenarioNet?: number | null;
   fullMfe?: number; fullMae?: number;
   costs: ReturnType<typeof modelForwardCosts> | null;
 };
@@ -59,6 +60,8 @@ function summarize(observations: Observation[]) {
     meanSettlementDelayMs: mean(resolved.map(o => o.delayMs)), reasons,
     simulatedNetReturnPct: mean(modeled.map(o => o.costs!.netReturnPct)),
     simulatedNetSamples: modeled.length,
+    costCoverage: resolved.length ? modeled.length/resolved.length : null,
+    openingMissing: resolved.filter(o=>o.mfe===null).length,
     simulatedCostPartialSamples: resolved.filter(o => o.costs?.status === 'partial').length,
     simulatedCostMissingSamples: resolved.length - modeled.length,
     simulatedNetHitRate: modeled.length ? modeled.filter(o => o.costs!.netReturnPct! > 0).length / modeled.length : null,
@@ -66,8 +69,36 @@ function summarize(observations: Observation[]) {
   };
 }
 
+// Diagnostic only. Equal weight per shared stratum limits symbol-mix effects.
+// No reranking, resampling, threshold tuning or execution changes.
+function compareGrades(rows:Observation[]){
+  const settled=rows.filter(o=>o.status==="resolved" && ["A","S"].includes(o.dimensions.grade));
+  const strata=new Map<string,{A:number[];S:number[]}>();
+  for(const item of settled){
+    const d=item.dimensions;
+    const key=JSON.stringify([d.source,d.symbol,d.direction,d.horizon,d.regime]);
+    const bucket=strata.get(key) ?? {A:[],S:[]};
+    bucket[d.grade==="A"?"A":"S"].push(item.ret!);
+    strata.set(key,bucket);
+  }
+  const common=[...strata.values()].filter(s=>s.A.length && s.S.length);
+  const grades=["A","S"].map(grade=>{
+    const items=settled.filter(o=>o.dimensions.grade===grade);
+    const counts=new Map<string,number>();
+    for(const o of items)counts.set(o.dimensions.symbol,(counts.get(o.dimensions.symbol)??0)+1);
+    const top=[...counts].sort(([a,n],[b,m])=>m-n || a.localeCompare(b))[0];
+    const stats=summarize(items);
+    return {grade,n:items.length,hit:stats.directionHitRate,gross:stats.meanDirectionReturnPct,
+      net:stats.simulatedNetReturnPct,netSamples:stats.simulatedNetSamples,topSymbol:top?.[0]??null,topCount:top?.[1]??0,
+      matched:common.reduce((n,s)=>n+(grade==="A"?s.A:s.S).length,0)};
+  });
+  const hit=(values:number[])=>values.filter(v=>v>0).length/values.length;
+  return { grades, sharedStrata:common.length, matchedHitGap:mean(common.map(s=>hit(s.S)-hit(s.A))),
+    matchedGrossGapPct:mean(common.map(s=>mean(s.S)!-mean(s.A)!)) };
+}
+
 /** Caller supplies the complete window plus 24h+1m lookback for left-boundary overlap. */
-function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }) {
+function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }, scenario?:FrozenForwardCostModel) {
   if (![window.from, window.to, window.asOf].every(Number.isSafeInteger) || window.from >= window.to || window.asOf < window.to) {
     throw new Error('invalid_forward_report_window');
   }
@@ -120,7 +151,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     if (!Number.isSafeInteger(evidence.resolvedAt) || evidence.resolvedAt > window.asOf) {
       item.reason = 'outcome_after_cutoff_or_missing_time'; continue;
     }
-    const replay = settleForwardOutcome(protocol, { source: evidence.source, symbol: evidence.symbol, candles: evidence.candles, now: evidence.resolvedAt });
+    const replay = settleForwardOutcome(protocol, { source: evidence.source, symbol: evidence.symbol, candles: evidence.candles, opening:evidence.opening, now: evidence.resolvedAt });
     if (replay.status !== 'resolved' || replay.candleHash !== evidence.candleHash || replay.inputHash !== evidence.inputHash
       || replay.directionReturnPct !== evidence.directionReturnPct || replay.outcomePrice !== evidence.outcomePrice
       || replay.mfePct !== evidence.mfePct || replay.maePct !== evidence.maePct
@@ -133,6 +164,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     item.mfe = replay.mfePct; item.mae = replay.maePct; item.delayMs = replay.delayMs;
     item.fullMfe = replay.fullBarsMfePct;
     item.fullMae = replay.fullBarsMaePct;
+    if(scenario && inWindow)item.scenarioNet=simulateForwardCosts(protocol,replay.outcomePrice,scenario).netReturnPct;
     item.costs = modelForwardCosts(protocol, replay.outcomePrice, evaluation.simulatedCostModel);
     if (inWindow && (item.costs.status === 'modeled' || item.costs.status === 'partial')) {
       const { capturedAt: _at, hash: _hash, ...assumptions } = evaluation.simulatedCostModel.model;
@@ -171,6 +203,9 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     protocolVersion: 1, window, scope: 'persisted_candidates_reaching_forward_layer',
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
     selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
+    gradeComparison: compareGrades(effective),
+    retrospective: scenario ? { assumption:scenario.assumption, samples:effective.filter(o=>Number.isFinite(o.scenarioNet)).length,
+      meanNetPct:mean(effective.map(o=>o.scenarioNet??null)) } : null,
     overlapExcluded: selected.filter(o => o.protocol && !o.effective).length, groups,
     costModels: [...costModels].sort(([a], [b]) => a.localeCompare(b)).map(([identity, assumptions]) => ({ identity, assumptions })),
     effectiveIds: effective.map(o => o.id),
@@ -195,8 +230,8 @@ export function buildForwardOutcomeReport(rows: ForwardReportRow[], window: { fr
 }
 
 /** Yield only while processing an already closed read snapshot, never while holding a database transaction. */
-export async function buildForwardOutcomeReportAsync(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }) {
-  const iterator = iterateForwardOutcomeReport(rows, window);
+export async function buildForwardOutcomeReportAsync(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }, scenario?:FrozenForwardCostModel) {
+  const iterator = iterateForwardOutcomeReport(rows, window, scenario);
   await yieldToEventLoop();
   for (;;) {
     const step = iterator.next();

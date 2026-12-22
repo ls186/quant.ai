@@ -1,6 +1,6 @@
 import { createClient } from "../../database/runtimeClient";
 import {createHash, randomUUID} from 'node:crypto';
-import { loadForwardOutcomeHistory } from '../../services/forwardOutcomeHistory';
+import { loadOpeningTrades, loadForwardOutcomeHistory } from '../../services/forwardOutcomeHistory';
 import { freezeForwardOutcome, settleForwardOutcome, type ForwardOutcomeProtocol } from './forwardOutcomeProtocol';
 import { createLogger } from "../../utils/loggerUtils";
 import { ensureStrategySpecAttribution } from "../../utils/strategySpecAttribution";
@@ -408,8 +408,14 @@ export async function resolveForwardEvaluationOutcomes(
         status = 'invalid'; evidence = { ...preflight };
       } else {
         const candles = await loadForwardOutcomeHistory(protocol);
-        const outcome = settleForwardOutcome(protocol, { source: protocol.source, symbol: protocol.symbol, candles, now: Date.now() });
-        evidence = { protocolVersion: 1, ...outcome, source: protocol.source, symbol: protocol.symbol, candles };
+        const snapshot = { source: protocol.source, symbol: protocol.symbol, candles, now: Date.now() };
+        let outcome = settleForwardOutcome(protocol, snapshot);
+        let opening;
+        if(outcome.status==="resolved" && outcome.firstPartialMinuteMissing){
+          opening=await loadOpeningTrades(protocol).catch(()=>undefined);
+          if(opening)outcome=settleForwardOutcome(protocol,{...snapshot,opening,now:Date.now()});
+        }
+        evidence = { protocolVersion: 1, ...outcome, opening, source: protocol.source, symbol: protocol.symbol, candles };
         status = outcome.status;
         if (outcome.status === 'resolved') {
           price = outcome.outcomePrice; ret = outcome.directionReturnPct;
@@ -474,6 +480,7 @@ async function readStrictForwardOutcomeReport(input: { from: string; to: string 
     capture = await readForwardCaptureCoverage(tx, from, to, asOf);
     research = await readForwardResearch(tx, from, to).catch(() => null);
   } finally { tx.close(); }
-  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }), completeStoredWindow: true, coverage, capture, research,
+  const current = captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, asOf);
+  return { ...await buildForwardOutcomeReportAsync(rows, { from, to, asOf }, current.status==="configured"?current.model:undefined), completeStoredWindow: true, coverage, capture, research,
     captureRetentionRate: capture.registeredUnitRetentionRate };
 }

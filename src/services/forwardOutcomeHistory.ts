@@ -1,6 +1,6 @@
 import { noteExchangeRateLimit,scheduleExchangeRequest } from './exchangeRateLimiter';
 import { okxFetch } from './okxHttpFetch';
-import { freezeForwardOutcome, type ForwardOutcomeProtocol, type ForwardOutcomeCandle } from '../scanner/utils/forwardOutcomeProtocol';
+import { openingTrades, freezeForwardOutcome, type ForwardOutcomeProtocol, type ForwardOutcomeCandle } from '../scanner/utils/forwardOutcomeProtocol';
 import { loadSettledFundingRates } from './fundingRateHistory';
 import { binancePrivateRestBaseUrl } from './binanceEndpointConfig';
 
@@ -9,6 +9,22 @@ export async function loadForwardOutcomeHistory(protocol: ForwardOutcomeProtocol
   const verified = freezeForwardOutcome(protocol);
   if (verified.inputHash !== protocol.inputHash || verified.targetAt !== protocol.targetAt) throw new Error('invalid_protocol');
   return loadHistory(protocol, '1m', 60000, protocol.fullBarsStartAt, protocol.targetAt);
+}
+
+/** One bounded public read per mature observation. Saturated pages are incomplete. */
+export async function loadOpeningTrades(protocol:ForwardOutcomeProtocol) {
+  const frozen=freezeForwardOutcome(protocol);
+  if(frozen.inputHash!==protocol.inputHash || frozen.source.exchange!=="binance" ||
+    frozen.observedAt===frozen.fullBarsStartAt || frozen.fullBarsStartAt!==protocol.fullBarsStartAt)return;
+  const symbol=frozen.symbol.replace(/[-_]?USDT$/i,"").toUpperCase()+"USDT";
+  if(!/^[A-Z0-9]+USDT$/.test(symbol))return;
+  const origin=binancePrivateRestBaseUrl(frozen.source.environment==="testnet");
+  const query=new URLSearchParams({symbol,startTime:String(frozen.observedAt),endTime:String(frozen.fullBarsStartAt-1),limit:"1000"});
+  const response=await scheduleExchangeRequest("candles",()=>fetch(origin+"/fapi/v1/aggTrades?"+query,
+    {signal:AbortSignal.timeout(4000),redirect:"error"}),"binance",20);
+  if([418,429].includes(response.status))noteExchangeRateLimit("candles","HTTP "+response.status,"binance",response.headers);
+  if(!response.ok)return;
+  return openingTrades(frozen,await response.json());
 }
 
 /** Geometry uses only bars closed before the frozen signal, including on delayed settlement. */
