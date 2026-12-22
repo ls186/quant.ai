@@ -18,7 +18,7 @@ interface DiscoveryTiming {
   snapshotId?: string;
 }
 export interface MarketData extends DiscoveryTiming {
-  /** Closed-bar contract in shadow only; never implicitly substitutes legacy admission inputs. */
+  /** Immutable closed-bar evidence used by scanner filters and forward admission. */
   indicatorShadow?: import("../utils/indicatorContract").IndicatorSnapshot;
   /** Optional past-only research normalization; absent means fixed thresholds. */
   signalVolatilityScale?: number;
@@ -67,6 +67,9 @@ export interface MarketData extends DiscoveryTiming {
   low20?: number;              // 20周期最低价
 
   // 技术指标（可选）
+  previousMacd?: number;
+  ema20?: number;
+  rsi7?: number;
   atr?: number;                // ATR波动率
   rsi?: number;                // RSI指标
   macd?: number;               // MACD

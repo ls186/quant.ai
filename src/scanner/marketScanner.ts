@@ -75,6 +75,7 @@ import {
 import { scannerUsesMainnet, scannerMarketSource } from "../services/scannerMarketSource";
 import { attachClosedMinuteMetrics } from "./utils/closedCandleMetrics";
 import { getOrderBookStats } from "./filters/orderBookStats";
+import { prepareScannerIndicators } from "../services/indicatorService";
 import { scannerMarketDataCache } from "../services/scannerMarketDataCache";
 import { beginScannerReplayCapture, readScannerReplayPersistence, rememberScannerSignalDispatch, scannerReplayCaptureRequested } from "./research/scannerReplayCapture";
 import { riskConfigRevision } from "../quant/riskConfigRevision";
@@ -595,6 +596,7 @@ export class MarketScanner {
 
 				// 执行过滤
 				const filterStarted = Date.now();
+				marketData = prepareScannerIndicators(marketData, filterStarted);
 				if (marketData.length && scannerReplayCaptureRequested(process.env.SCANNER_REPLAY_CAPTURE_FILE)) {
 					persistedConfigHash = await readScannerReplayPersistence();
 					if (!this.isRunning || this.lifecycleGeneration !== quantGeneration) return;

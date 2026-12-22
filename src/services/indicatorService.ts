@@ -1,160 +1,120 @@
-import { computeRSISeries,computeMACDLast } from "../scanner/utils/liveIndicators";
-/**
- * 指标服务（RSI/MACD/ATR/ADX）
- * 中文注释：统一从 SharedMarketDataCache 获取K线并计算技术指标，结果填充到 MarketData 结构，供过滤器直接使用
- */
 import { scannerMarketDataCache } from "./scannerMarketDataCache";
 import { MarketData } from "../scanner/types";
 import { getSymbolFilterMode, getAllowedSymbols } from "../system/symbolRegistry";
 import { discoveryReader } from "../marketDiscovery/compatibility";
 import { IndicatorMemo, indicatorMemoKey } from "../scanner/utils/indicatorMemo";
 import { computeIndicatorSnapshot, type IndicatorSnapshot } from "../scanner/utils/indicatorContract";
-import { bindIndicatorSource, configuredIndicatorSource } from "../scanner/utils/indicatorComparison";
+import { bindIndicatorSource, configuredIndicatorSource, projectIndicatorCandidate } from "../scanner/utils/indicatorComparison";
 import { candleDurationMs } from "../utils/candleTiming";
 import { incMetric } from "../utils/metrics";
 
-interface CacheEntry<T> { ts: number; value: T }
-const rsiCache: Map<string, CacheEntry<number>> = new Map();
-const macdCache: Map<string, CacheEntry<number>> = new Map();
-const contractCache = new IndicatorMemo<IndicatorSnapshot>();
 
-function toContract(symbol: string): string {
-  const upper = String(symbol || "").toUpperCase();
-  let contract = upper;
-  if (contract.includes("-USDT")) contract = contract.replace("-USDT", "_USDT");
-  if (!contract.includes("_USDT")) contract = `${contract}_USDT`;
-  return contract;
+const snapshots = new IndicatorMemo<IndicatorSnapshot>();
+const failures = new IndicatorMemo<IndicatorSnapshot>();
+const durationMs = 900_000;
+const scope = (symbol:string, timeframe:string, limit:number, now:number) => {
+  const duration=candleDurationMs(timeframe) ?? durationMs;
+  const through=Math.floor(now/duration)*duration;
+  const route=configuredIndicatorSource();
+  const key=indicatorMemoKey(symbol,timeframe,{limit,through,route,schema:"closed-indicators-v1"});
+  return {key,route,through,duration};
+};
+const base = (symbol:string) => symbol.toUpperCase().trim().replace(/[-_]?USDT$/,"");
+const contract = (symbol:string) => base(symbol)+"_USDT";
+const health = { checked:0, ready:0, reasons:{} as Record<string,number>, lastScanAt:0,
+  lastBatch:{checked:0,ready:0,reasons:{} as Record<string,number>} };
+
+export function indicatorHealth(){
+  const rate=(x:{ready:number;checked:number})=>x.checked?x.ready/x.checked:null;
+  // Consumers admit the complete tuple atomically. Expose usable rates, not raw presence.
+  const coverage=(batch:typeof health.lastBatch)=>Object.fromEntries(
+    ["atr","rsi","macd","ema20"].map(field=>[field,rate(batch)]));
+  return {...health, coverage:rate(health),usableCoverage:coverage(health),
+    lastBatch:{...health.lastBatch,coverage:rate(health.lastBatch),usableCoverage:coverage(health.lastBatch)},
+    timeframe:"15m", fields:["atr","rsi","macd","ema20"], policy:"observe_only_when_unverified"};
 }
 
-function normalizeBaseSymbol(symbol: unknown): string {
-  return String(symbol || "").toUpperCase().replace(/[-_]?USDT$/i, "").trim();
+/** Scan-local copies only. No network, no dependence on writes to the previous ticker object. */
+export function prepareScannerIndicators(items:MarketData[], now=Date.now()):MarketData[] {
+  const batch={checked:0,ready:0,reasons:{} as Record<string,number>};
+  const result=items.map(item=>{
+    if(item.assetClass==="tokenized_equity_spot")return item;
+    const {key,route}=scope(contract(item.symbol),"15m",120,now);
+    const raw=snapshots.get(key,now) ?? failures.get(key,now);
+    const market:MarketData={...item,indicatorShadow:raw ? bindIndicatorSource({...raw,symbol:item.symbol},item,route) :
+      {schema:"closed-indicators-v1",sourceKey:key,timeframe:"15m",observedAt:now,status:"missing",reason:"awaiting_closed_snapshot"}};
+    const projected=projectIndicatorCandidate({symbol:item.symbol,timestamp:now,marketData:market,filterResults:[]},now);
+    batch.checked++; health.checked++;
+    if(projected.status==="ready"){
+      batch.ready++; health.ready++;
+      return projected.candidate.marketData;
+    }
+    const reason=raw?.status==="valid"?projected.reason:market.indicatorShadow!.reason || projected.reason;
+    for(const counts of [batch.reasons,health.reasons])counts[reason]=(counts[reason]??0)+1;
+    if(raw?.status==="valid")market.indicatorShadow={...market.indicatorShadow!,status:"invalid",reason};
+    const clean:MarketData & Record<string,unknown>={...market};
+    for(const name of ["atr","ema20","ema_20","macd","previousMacd","rsi","rsi14","rsi7","rsi_7","rsi_14"])delete clean[name];
+    return clean;
+  });
+  health.lastBatch=batch;
+  health.lastScanAt=now;
+  return result;
 }
 
-
-
-/**
- * 附加指标到 MarketData 数组（原地修改）
- */
-export async function attachIndicators(
-  items: MarketData[],
-  opts?: { timeframe?: string; ttlMs?: number; fetchLimit?: number; maxFetchesPerRun?: number }
-): Promise<void> {
-  const timeframe = opts?.timeframe ?? "15m";
-  const ttlMs = Math.max(10_000, opts?.ttlMs ?? 120_000);
-  const fetchLimit = Math.max(60, Math.min(500, opts?.fetchLimit ?? 150));
-  const maxFetches = Math.max(1, opts?.maxFetchesPerRun ?? 20);
-  const now = Date.now();
-
-  let fetchBudget = maxFetches;
-  let mode: "whitelist" | "blacklist" = "whitelist";
-  let allowed: string[] = [];
-  try {
-    mode = await getSymbolFilterMode();
-    allowed = await getAllowedSymbols();
-  } catch {}
-  const allowedSet = new Set(allowed.map((symbol) => normalizeBaseSymbol(symbol)));
-  const candidateSet = mode === "blacklist"
-    ? new Set((discoveryReader.read("indicators")?.symbols || []).map((symbol) => normalizeBaseSymbol(symbol)))
-    : null;
-
-  for (const d of items) {
-    d.indicatorShadow = { schema: "closed-indicators-v1", timeframe, sourceKey: "unknown",
-      observedAt: now, status: "missing", reason: "outside_indicator_universe" };
-    try {
-      const symbol = toContract(d.symbol);
-      const inputKey = () => indicatorMemoKey(symbol, timeframe, { fetchLimit, schema: "closed-indicators-v1" });
-      const key = inputKey();
-      const route = configuredIndicatorSource();
-      d.indicatorShadow.sourceKey = key;
-      const base = normalizeBaseSymbol(d.symbol);
-      // 中文注释：若不在允许列表，跳过指标计算（减少远端请求与CPU）
-      if (!allowedSet.has(base)) {
-        continue;
-      }
-      // 中文注释：黑名单模式下指标K线只服务候选池，避免全市场快照消耗K线预算。
-      if (mode === "blacklist" && !(candidateSet?.has(base))) {
-        continue;
-      }
-      const k = key;
-      const contract = contractCache.get(key, now);
-      const rc = rsiCache.get(k);
-      const mc = macdCache.get(k);
-
-      const rsiFresh = !!rc && (now - rc.ts < ttlMs);
-      const macdFresh = !!mc && (now - mc.ts < ttlMs);
-
-      // 若两者缓存均新鲜，直接回填并跳过K线获取
-      if (rsiFresh && macdFresh && contract) {
-        d.rsi = rc!.value;
-        d.macd = mc!.value;
-        d.indicatorShadow = bindIndicatorSource({ ...contract, observedAt: now }, d, route);
-        continue;
-      }
-
-      // 预算耗尽则跳过剩余symbol，本轮不再触发远端访问
-      if (fetchBudget <= 0) {
-        d.indicatorShadow = { ...d.indicatorShadow, status: "budget_exhausted", reason: "fetch_budget_exhausted" };
-        // 尽量使用已有缓存（若存在其一）
-        if (rsiFresh) d.rsi = rc!.value;
-        if (macdFresh) d.macd = mc!.value;
-        continue;
-      }
-
-      // 获取K线并计算（仅当预算允许）
-      fetchBudget -= 1; // Failed requests consume the same budget as successful ones.
-      const candles = await scannerMarketDataCache.getCandles(symbol, timeframe, fetchLimit);
-      if (inputKey() !== key) {
-        d.indicatorShadow = { ...d.indicatorShadow, status: "invalid", reason: "source_changed_during_fetch" };
-        continue;
-      }
-      let snapshot = computeIndicatorSnapshot(candles, timeframe, now, key);
-      const duration = candleDurationMs(timeframe);
-      if (route?.exchange === "binance" && duration && fetchBudget > 0 &&
-          (snapshot.status === "missing" || snapshot.status === "insufficient_history" || snapshot.status === "stale")) {
-        // Retry the same closed boundary. The legacy indicators still use the rolling feed.
-        fetchBudget -= 1;
+// Rotate cold starts so a slow or failing instrument cannot monopolize the budget.
+let cursor=0;
+export async function attachIndicators(items:MarketData[],
+  opts?:{timeframe?:string;ttlMs?:number;fetchLimit?:number;maxFetchesPerRun?:number}):Promise<void>{
+  const timeframe=opts?.timeframe??"15m", limit=Math.max(60,Math.min(500,opts?.fetchLimit??120));
+  let budget=Math.max(1,opts?.maxFetchesPerRun??20);
+  let mode:"whitelist"|"blacklist"="whitelist", allowed:string[]=[];
+  try {mode=await getSymbolFilterMode();allowed=await getAllowedSymbols();} catch {}
+  const allowedSet=new Set(allowed.map(base));
+  const pool=mode==="blacklist"?new Set((discoveryReader.read("indicators")?.symbols??[]).map(base)):null;
+  const eligible=items.filter(d=>{
+    const name=base(d.symbol);
+    if(allowedSet.has(name) && (!pool || pool.has(name)))return true;
+    d.indicatorShadow={schema:"closed-indicators-v1",timeframe,sourceKey:"unknown",observedAt:Date.now(),status:"missing",reason:"outside_indicator_universe"};
+    return false;
+  });
+  if(!eligible.length)return;
+  const start=cursor%eligible.length;
+  for(let i=0;i<eligible.length;i++){
+    const index=(start+i)%eligible.length;
+    const d=eligible[index], symbol=contract(d.symbol), now=Date.now();
+    const {key,route,through,duration}=scope(symbol,timeframe,limit,now);
+    const cached=snapshots.get(key,now) ?? failures.get(key,now);
+    if(cached){d.indicatorShadow=bindIndicatorSource({...cached,symbol:d.symbol},d,route);continue;}
+    const missing:IndicatorSnapshot={schema:"closed-indicators-v1",timeframe,sourceKey:key,observedAt:now,status:"missing"};
+    if(budget<=0){
+      d.indicatorShadow={...missing,status:"budget_exhausted",reason:"fetch_budget_exhausted"};
+      failures.set(key,timeframe,now,1000,d.indicatorShadow);
+      continue;
+    }
+    cursor=index+1;
+    try{
+      budget--;
+      const candles=await scannerMarketDataCache.getCandles(symbol,timeframe,limit);
+      let snapshot=computeIndicatorSnapshot(candles,timeframe,now,key);
+      if(route?.exchange==="binance" && budget>0 && ["missing","insufficient_history","stale"].includes(snapshot.status)){
+        budget--;
         incMetric("signals:indicator_closed_window_retry");
-        const through = Math.floor(now / duration) * duration;
-        const bounded = await scannerMarketDataCache.getCandlesThrough(symbol, timeframe, fetchLimit, through)
-          .catch(() => undefined);
-        if (inputKey() !== key) {
-          d.indicatorShadow = { ...d.indicatorShadow, status: "invalid", reason: "source_changed_during_fetch" };
-          continue;
-        }
-        const recovered = bounded && computeIndicatorSnapshot(bounded, timeframe, now, key);
-        if (recovered?.status === "valid") incMetric("signals:indicator_closed_window_recovered");
-        snapshot = {
-          ...(recovered?.status === "valid" ? recovered : snapshot),
-          candleRead: { through, rollingCount: candles.length, boundedCount: bounded?.length,
-            recovered: recovered?.status === "valid" },
-        };
+        const bounded=await scannerMarketDataCache.getCandlesThrough(symbol,timeframe,limit,through).catch(()=>undefined);
+        const recovered=bounded && computeIndicatorSnapshot(bounded,timeframe,now,key);
+        if(recovered?.status==="valid")incMetric("signals:indicator_closed_window_recovered");
+        snapshot={...(recovered??snapshot),candleRead:{through,rollingCount:candles.length,boundedCount:bounded?.length,recovered:recovered?.status==="valid"}};
       }
-      d.indicatorShadow = bindIndicatorSource(snapshot, d, route);
-      contractCache.set(key, timeframe, now, ttlMs, d.indicatorShadow);
-      const closes: number[] = (candles || []).map((c: any) => {
-        if (c && typeof c === "object" && "c" in c) return Number.parseFloat(String(c.c));
-        if (Array.isArray(c)) return Number.parseFloat(String(c[2]));
-        return NaN;
-      }).filter((n: number) => Number.isFinite(n));
-
-      let rsiLast: number | undefined = rc?.value;
-      if (!rsiFresh) {
-        const rsiSeries = computeRSISeries(closes, 14);
-        rsiLast = rsiSeries.at(-1) ?? 50;
-        rsiCache.set(k, { ts: now, value: rsiLast! });
+      if(scope(symbol,timeframe,limit,Date.now()).key!==key){
+        d.indicatorShadow={...missing,status:"invalid",reason:"source_or_boundary_changed"};
+        continue;
       }
-
-      let macdLast: number | undefined = mc?.value;
-      if (!macdFresh) {
-        macdLast = computeMACDLast(closes);
-        macdCache.set(k, { ts: now, value: macdLast! });
-      }
-
-      d.rsi = rsiLast;
-      d.macd = macdLast;
-    } catch {
-      d.indicatorShadow = { ...d.indicatorShadow, status: "fetch_error", reason: "indicator_fetch_failed" };
-      // 数据不足或网络错误时跳过，不中断整体流程
+      d.indicatorShadow=bindIndicatorSource({...snapshot,symbol:d.symbol},d,route);
+      if(snapshot.status==="valid"){
+        snapshots.set(key,timeframe,now,opts?.ttlMs??duration,snapshot);
+      }else failures.set(key,timeframe,now,10000,snapshot);
+    }catch{
+      d.indicatorShadow={...missing,status:"fetch_error",reason:"indicator_fetch_failed"};
+      failures.set(key,timeframe,now,10000,d.indicatorShadow);
     }
   }
 }

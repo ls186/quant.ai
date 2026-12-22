@@ -24,6 +24,7 @@ import path from 'node:path';
 import { createClient } from "../database/runtimeClient";
 import { type Grade, type ScannerRuntimeConfig, scannerConfigStatements } from '../scanner/config';
 import { createDefaultFilters } from '../scanner/filters';
+import { computeIndicatorSnapshot } from "../scanner/utils/indicatorContract";
 import { type ForwardEvaluationThresholds, ForwardEvaluator, type MarketRegime } from '../scanner/signals/forwardEvaluator';
 import { SignalScorer } from '../scanner/signals/signalScorer';
 import { SCANNER_GRADE_COOLDOWN_MS, canBypassScannerSignalCooldown, scannerSignalCooldownMs } from '../scanner/signals/signalDeduplicator';
@@ -301,6 +302,7 @@ export interface BacktestMetrics {
 
 export interface BacktestSignalFunnel {
 	familyRejected?: number;
+	indicatorRejected?: number;
 	familyMissing?: Record<string, number>;
 	familyCombinations?: Record<string, number>;
 	antiChase?: { evaluated: number; blocked: number; downgraded: number; reasons: Record<string, number> };
@@ -806,6 +808,16 @@ function avgVolumeFromContext(context: BacktestTimeframeContext, timestamp: numb
 
 function recordSource(sources: Record<string, string>, feature: string, context: BacktestTimeframeContext): void {
 	sources[feature] = context.key;
+}
+
+/** Historical scanner inputs end at the last completed quarter-hour, never at the next candle. */
+export function scannerWindowAt(candles:OhlcvCandle[], decisionTime:number, symbol:string) {
+  const through=Math.floor(decisionTime/900000)*900000;
+  const last=findCandleIndexAtOrBefore(candles,through-900000);
+  const window=candles.slice(Math.max(0,last-59),last+1).map(c=>({
+    t:c.timestamp,o:c.open,h:c.high,l:c.low,c:c.close,v:c.volume
+  }));
+  return computeIndicatorSnapshot(window,"15m",decisionTime,"historical:"+symbol);
 }
 
 function buildMarketData(symbol: string, candles: OhlcvCandle[], index: number, timeframeMinutes: number, rsiValues: number[], timeframeContexts: BacktestTimeframeContext[] = []): BacktestMarketData {
@@ -2514,12 +2526,28 @@ async function evaluateProposal(input: BacktestInput, proposal: BacktestProposal
 		const primaryContext = buildTimeframeContext(`${input.timeframeMinutes}m`, input.timeframeMinutes, candles);
 		if (!primaryContext) continue;
 		const timeframeContexts = [primaryContext, ...auxiliaryContexts].sort((a, b) => a.timeframeMinutes - b.timeframeMinutes);
+    const scannerContext = !proposal.researchFamily && timeframeContexts.find(ctx=>ctx.timeframeMinutes===15);
+    let lastBoundary=-1, snapshot:ReturnType<typeof scannerWindowAt> | undefined;
 		for (let i = warmup; i < candles.length - input.horizonBars; i++) {
 			if (input.evaluationStartTime !== undefined && candles[i].timestamp < input.evaluationStartTime) continue;
 			if ((i - warmup) % 128 === 0) await yieldToEventLoop();
 			signalFunnel.evaluatedBars++;
 			const data = buildMarketData(input.symbol, candles, i, input.timeframeMinutes, rsiValues, timeframeContexts);
-			Object.assign(data, { ema20: fastEma[i], rsi14: rsiValues[i] });
+			if(scannerContext){
+        const boundary=Math.floor(data.timestamp/900000);
+        if(lastBoundary!==boundary){
+          snapshot=scannerWindowAt(scannerContext.candles,data.timestamp,input.symbol);
+          lastBoundary=boundary;
+        }
+        if(snapshot?.status!=="valid" || !snapshot.values || !(snapshot.values.atr>0)){
+          signalFunnel.indicatorRejected=(signalFunnel.indicatorRejected??0)+1;
+          continue;
+        }
+        Object.assign(data,snapshot.values,{rsi14:snapshot.values.rsi,indicatorShadow:{...snapshot,symbol:input.symbol}});
+      } else {
+        // Independent strategy families and native non-15m studies retain their own time base.
+        Object.assign(data, { ema20: fastEma[i], rsi14: rsiValues[i] });
+      }
 			if (input.thresholdNormalization) {
 				const normalization = input.thresholdNormalization;
 				if (!Number.isFinite(normalization.referenceAtrPct) || normalization.referenceAtrPct <= 0

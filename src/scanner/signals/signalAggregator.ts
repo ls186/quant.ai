@@ -637,8 +637,24 @@ export class SignalAggregator {
 
       trace.enter("forward");
       const aggregatedDirection = this.getAggregatedDirection(candidate, { score, grade: finalGradeAC });
-      const forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
+      let forwardEvaluation = await this.applyForwardEvaluation(candidate, score, aggregatedDirection, indicatorComparison,
         controlledA && controlledAScore(finalGradeAC, score) && candidate.marketData.assetClass !== "tokenized_equity_spot");
+      // Retain the observation and the original decision, even when entry is unsafe.
+      const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
+      const projection = projectIndicatorCandidate(candidate, Date.now());
+      if (requiresSnapshot && projection.status !== "ready") {
+        if (!forwardEvaluation) {
+          void recordScannerGateEvent({signalId:observationSignalId,stage:"forward",gateId:"indicator_snapshot",
+            action:"block",reasonCode:"forward_indicator_unverified",symbol:candidate.symbol,score,
+            metadata:{reason:projection.reason}});
+          trace.finish("reject","forward_indicator_unverified");
+          continue;
+        }
+        forwardEvaluation = {...forwardEvaluation, originalDecision:forwardEvaluation.originalDecision ?? forwardEvaluation.decision,
+          decision:"block",executionPolicy:"block",
+          reasonCodes:["forward_indicator_unverified",...(forwardEvaluation.reasonCodes??[]).filter(c=>c!=="forward_pass")],
+          reasons:["收盘指标未核验，仅观察",...forwardEvaluation.reasons]};
+      }
       if (forwardEvaluation) {
         const event = { candidate, evaluation: forwardEvaluation, score, grade: finalGradeAC };
         const captured = await saveForwardEvaluation(event);
@@ -672,7 +688,7 @@ export class SignalAggregator {
           stage: "forward",
           gateId: "forward_evaluation",
           action: forwardPolicy === "block" ? "block" : forwardEvaluation.decision === "wait" ? "wait" : "degrade",
-          reasonCode: bindingReasonCodes[0] || policyReason,
+          reasonCode: reasonCodes.includes("forward_indicator_unverified") ? "forward_indicator_unverified" : bindingReasonCodes[0] || policyReason,
           riskFamilies: forwardEvaluation.riskFamilies || ["forward_quality"],
           originalGrade: finalGradeAC,
           effectiveGrade: forwardPolicy === "degrade" ? (finalGradeAC === "S" ? "A" : finalGradeAC === "A" ? "B" : finalGradeAC) : finalGradeAC,
@@ -704,6 +720,13 @@ export class SignalAggregator {
       }
       trace.finish(forwardEvaluation ? "pass" : "not_evaluated", forwardEvaluation ? forwardEvaluation.executionPolicy : "forward_disabled");
 
+      // Persistence and policy reads can cross a 15-minute boundary.
+      if (requiresSnapshot && projectIndicatorCandidate(candidate, Date.now()).status!=="ready") {
+        void recordScannerGateEvent({signalId:observationSignalId,stage:"forward",gateId:"indicator_snapshot",
+          action:"block",reasonCode:"forward_indicator_unverified",symbol:candidate.symbol,score,
+          metadata:{reason:"expired_before_emit"}});
+        continue;
+      }
       // 构建信号
       trace.enter("cooldown");
       const triggerPrice = Number(candidate.marketData?.price || 0) || 0;
@@ -756,6 +779,10 @@ export class SignalAggregator {
       signal.metadata.gateCalibrationGradeMode=gradeMode;
       signal.metadata.unifiedCooldownAdmission=cooldownMode==='unified' && (shadowRules.unifiedCooldown as any)?.eligible===true;
       // Keep the legacy decision as an explicit comparison, without evaluating its mutating clock twice.
+      if(requiresSnapshot && projectIndicatorCandidate(candidate, Date.now()).status!=="ready"){
+        trace.finish("reject","forward_indicator_unverified");
+        continue;
+      }
       const legacyEmit=cooldownMode==='unified' ? undefined : this.deduplicator.shouldEmit(signal);
       if(shadowRules.unifiedCooldown) (shadowRules.unifiedCooldown as Record<string,unknown>).legacyEligible=legacyEmit;
       if (cooldownMode==='unified' ? signal.metadata.unifiedCooldownAdmission : legacyEmit) {

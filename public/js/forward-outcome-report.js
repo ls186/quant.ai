@@ -84,13 +84,14 @@
   }
   function qualityPanel(report,en) {
     const m=report.effective, g=report.gradeComparison, scenario=report.retrospective;
-    if(!m.resolved || !g)return '';
+    if(!m.observations || !g)return '';
     const t=(zh,english)=>en?english:zh;
     const pct=v=>Number.isFinite(v)?percent(v):'—';
     const ratio=v=>Number.isFinite(v)?rate(v):'—';
     const cell=(title,value)=>`<span><small>${title}</small>${escape(value)}</span>`;
     return `<section class="sd-trials sd-quality" translate="no">
       <h3>${t('有效窗口 · 样本质量','Sample quality · Non-overlapping windows')}</h3>
+      ${Number.isFinite(report.raw.indicatorVerified) && report.raw.observations ? `<p>${t('前瞻采集时 ATR 核验率','Verified ATR at capture')} · ${ratio(report.raw.indicatorVerified/report.raw.observations)} (${report.raw.indicatorVerified} / ${report.raw.observations}) · ${t('全部候选，含未到期','All candidates including pending')}</p>` : ''}
       <p>${t('含首分钟的平均最大有利 / 不利波动','Mean favorable / adverse excursion including opening trades')} · ${m.mfeAvailable} / ${m.resolved} · ${pct(m.meanMfePct)} / ${pct(m.meanMaePct)}</p>
       <p>${t('采集时成本覆盖率','Cost coverage at capture')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
       ${scenario?.samples ? `<p class="sd-note">${t('按当前成本回算','Current-cost scenario')} · ${escape(scenario.assumption)} · ${pct(scenario.meanNetPct)} (n=${scenario.samples}) · ${t('仅供研究，不计入正式净收益','Research only, excluded from formal net returns')}</p>` : ''}

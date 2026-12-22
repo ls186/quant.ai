@@ -6,6 +6,7 @@ import { IFilter, FilterConfig, FilterResult, MarketData, ParamSchema } from "..
 
 export class MacdCrossFilter implements IFilter {
   // 存储每个symbol的上一次MACD数据，用于检测交叉
+  private lastClosedEvent = new Map<string,number>();
   private previousMacd: Map<string, number> = new Map();
 
   config: FilterConfig = {
@@ -42,10 +43,20 @@ export class MacdCrossFilter implements IFilter {
     }
 
     const currentMacd = data.macd;
-    const previousMacd = this.previousMacd.get(symbol);
+    const boundary=data.indicatorShadow?.closedAt;
+    const stream=JSON.stringify([symbol,data.priceSource,data.indicatorShadow?.timeframe]);
+    if(data.previousMacd!==undefined && boundary!==undefined){
+      // Each closed DIF pair is an event, not a fresh cross on every ticker update.
+      if((this.lastClosedEvent.get(stream)??0)>=boundary){
+        return {matched:false,score:0,reason:"MACD无显著变化",filterId:this.config.id,
+          filterWeight:this.config.weight,occurredAt:data.timestamp,metadata:{closedAt:boundary,duplicate:true}};
+      }
+      this.lastClosedEvent.set(stream,boundary);
+    }
+    const previousMacd = data.previousMacd ?? this.previousMacd.get(symbol);
 
     // 更新历史数据
-    this.previousMacd.set(symbol, currentMacd);
+    if (data.previousMacd === undefined) this.previousMacd.set(symbol, currentMacd);
 
     // 第一次数据，无法判断交叉
     if (previousMacd === undefined) {
@@ -271,5 +282,6 @@ export class MacdCrossFilter implements IFilter {
    */
   reset(): void {
     this.previousMacd.clear();
+    this.lastClosedEvent.clear();
   }
 }

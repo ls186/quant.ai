@@ -42,6 +42,7 @@ import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
 import { manualReceipts, manualTradePath } from "./manualReceipts";
+import { indicatorHealth } from "../services/indicatorService";
 import { readAuditHealth } from "../services/demoExecutionAudit";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
@@ -1882,6 +1883,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				},
 				scanner: scannerStats,
 				scannerBridge: scannerBridgeHealth,
+				scannerIndicators: indicatorHealth(),
 				dataQuality: {
 					cache: cacheStats,
 					derivativeCache: derivativeCacheStats,

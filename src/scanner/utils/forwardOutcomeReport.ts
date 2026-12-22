@@ -10,6 +10,7 @@ type Observation = {
   dimensions: Record<string, string>; ret: number | null; mfe: number | null; mae: number | null;
   predicted: number | null; delayMs: number | null;
   scenarioNet?: number | null;
+  indicatorStatus:string;
   fullMfe?: number; fullMae?: number;
   costs: ReturnType<typeof modelForwardCosts> | null;
 };
@@ -39,6 +40,9 @@ function summarize(observations: Observation[]) {
   const reasons: Record<string, number> = {};
   for (const item of observations) if (item.reason) reasons[item.reason] = (reasons[item.reason] || 0) + 1;
   return {
+    indicatorVerified: observations.filter(o=>o.indicatorStatus==="validated").length,
+    indicatorReasons: Object.fromEntries([...new Set(observations.map(o=>o.indicatorStatus))].filter(k=>k!=="validated")
+      .map(k=>[k,observations.filter(o=>o.indicatorStatus===k).length])),
     observations: observations.length, resolved: resolved.length, due: due.length,
     notDue: observations.filter(o => o.status === 'not_due').length,
     pending: observations.filter(o => o.status === 'pending').length,
@@ -122,6 +126,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
       costModel: forwardCostIdentity(evaluation.simulatedCostModel) };
     const filters = Array.isArray(candidate.filterResults) ? [...new Set(candidate.filterResults.map((f: any) => String(f?.filterId || 'unknown')))].sort().join('+') : 'unknown';
     const item: Observation = {
+      indicatorStatus:evaluation.atrInput?.status==="validated" && evaluation.atrInput.atr>0 ? "validated" :
+        String(evaluation.atrInput?.reason||"unknown"),
       id, at, effective: false, status: 'unverified', reason: 'missing_protocol',
       dimensions: { decision: String(row.decision || 'unknown'), grade: String(row.grade || 'unknown'),
         regime: String(evaluation.regime || 'unknown'), direction: String(evaluation.direction || 'unknown'),

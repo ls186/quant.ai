@@ -4,6 +4,7 @@ import type { CandleWindowEvidence } from "./candidateEvidence";
 
 export interface IndicatorSnapshot {
   schema: "closed-indicators-v1";
+  symbol?: string;
   timeframe: string;
   sourceKey: string;
   observedAt: number;
@@ -48,8 +49,8 @@ function rsi(closes: number[], period: number): number {
   return gain === 0 && loss === 0 ? 50 : loss === 0 ? 100 : 100 - 100 / (1 + gain / loss);
 }
 
-/** Shadow contract: Wilder RSI, first-close seeded EMA/DIF, last 14 TR arithmetic ATR.
- * Requires 60 contiguous closed bars. Does not change legacy admission fields.
+/** Closed scanner contract: Wilder RSI, first-close seeded EMA/DIF, last 14 TR arithmetic ATR.
+ * Use exactly 60 contiguous closed bars so rolling, bounded and replay reads seed identically.
  */
 export function computeIndicatorSnapshot(raw: any[], timeframe: string, now: number, sourceKey: string): IndicatorSnapshot {
   const base: IndicatorSnapshot = { schema: "closed-indicators-v1", timeframe, observedAt: now, sourceKey, status: "invalid" };
@@ -74,7 +75,7 @@ export function computeIndicatorSnapshot(raw: any[], timeframe: string, now: num
     }
     const lastClose = candleOpenTimeMs(closed.at(-1))! + duration;
     if (lastClose !== Math.floor(now / duration) * duration) return { ...base, status: "stale", reason: "stale_closed_bar" };
-    const bars = closedRegimeCandles(raw, duration, now, 60);
+    const bars = closedRegimeCandles(closed.slice(-60), duration, now, 60);
     const closes = bars.map(row => Number(row.c));
     let ema12 = closes[0], ema26 = closes[0], ema20 = closes[0], previousMacd = 0;
     for (let i = 1; i < closes.length; i++) {

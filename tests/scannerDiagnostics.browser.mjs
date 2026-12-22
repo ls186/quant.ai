@@ -56,7 +56,7 @@ try {
             const hours = (Date.parse(url.searchParams.get('to')) - Date.parse(url.searchParams.get('from'))) / 3600000;
             if (hours === 168) return route.fulfill({status:413,json:{success:false}});
             if (hours === 6) return route.fulfill({json:{success:true,report:{
-                completeStoredWindow:true,window:{},raw:{observations:5},groups:{},
+                completeStoredWindow:true,window:{},raw:{observations:5,indicatorVerified:4},groups:{},
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
@@ -115,6 +115,7 @@ try {
         const panel=page.locator('.sd-quality');
         await page.waitForFunction(label=>document.querySelector('.sd-quality')?.innerText.includes(label),lang==='en-US'?'Cost coverage':'成本覆盖率');
         assert.match(await panel.innerText(),/75.0%/);
+        assert.match(await panel.innerText(),/80.0%/);
         assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);

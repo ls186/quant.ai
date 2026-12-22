@@ -1,5 +1,5 @@
 import { closedMinuteMetrics } from "../../scanner/utils/closedCandleMetrics";
-import { computeRSISeries, computeMACDLast } from "../../scanner/utils/liveIndicators";
+import { bindIndicatorSource } from "../../scanner/utils/indicatorComparison";
 import { computeIndicatorSnapshot } from "../../scanner/utils/indicatorContract";
 const minute = 60000;
 export type Bar = { t: number; o: number; h: number; l: number; c: number; v: number; q: number };
@@ -142,7 +142,9 @@ export function marketAt(symbol: string, bars: Bar[], i: number, warm: Bar[] = [
 		day = bars.slice(i - 1440, i),
 		at = last.t + minute;
 	const candles = historyWindow(bars, at, "15m", 120, warm);
-	const closes = candles.map((b) => b.c),
+	const priceSource={exchange:"binance",environment:"live",market:"linear_perpetual"} as const;
+  const snapshot=computeIndicatorSnapshot(candles,"15m",at,"replay:"+symbol);
+  const closes = candles.map((b) => b.c),
 		prior = closes.slice(-21, -1);
 	return {
 		symbol,
@@ -161,9 +163,9 @@ export function marketAt(symbol: string, bars: Bar[], i: number, warm: Bar[] = [
 		volume24h: sum(day, "v"),
 		quoteVolume24h: sum(day, "q"),
 		quoteVolume24hAt: at,
-		rsi: computeRSISeries(closes).at(-1),
-		macd: computeMACDLast(closes),
-		indicatorShadow: computeIndicatorSnapshot(candles, "15m", at, "replay:" + symbol),
+		priceSource,
+    ...snapshot.values,
+    indicatorShadow: bindIndicatorSource({...snapshot,symbol},{symbol,price,priceSource,timestamp:at},priceSource),
 	};
 }
 
