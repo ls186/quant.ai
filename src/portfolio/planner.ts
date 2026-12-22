@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CounterfactualReferenceItem } from "./counterfactualCases";
+import type { RecentPerformanceFeedback } from "./adaptation";
 import type { PortfolioSnapshot } from "./snapshot";
 import { allocate, digest } from "./policy";
 
@@ -91,7 +92,7 @@ export function comparison(s:PortfolioSnapshot, prior:WaitObservation[] = []) {
 	const positions=[...s.holdings,...s.orders];
 	return s.candidates.map(c=>{
 		const q=c.quote;
-		const defensive=c.budget.ok ? allocate(s.policy,s.account,positions,q,c.groupUsed,"defensive") : c.budget;
+		const defensive=c.budget.ok ? allocate(s.policy,s.account,positions,q,c.groupUsed,"defensive",s.adaptation?.knobs.riskScale ?? 1) : c.budget;
 		const last=prior.find(p=>p.symbol===q.symbol && p.side===q.side && p.at<s.asOf &&
 			s.asOf-p.at<=6*3600000 && p.entry>0);
 		return {candidateId:c.id,rulePick:c.id===winner,
@@ -106,6 +107,7 @@ export function portfolioPrompt(
 	s: PortfolioSnapshot,
 	prior: WaitObservation[] = [],
 	counterfactualCases: CounterfactualReferenceItem[] = [],
+	recentPerformance?: RecentPerformanceFeedback | null,
 ) {
 	const { environment, epoch, policyHash, cycle, excluded, ...facts } = s;
 	const compared=s.blocks.length ? [] : comparison(s,prior);
@@ -170,6 +172,24 @@ export function portfolioPrompt(
 								context: item.context,
 							})),
 						),
+				]
+			: []),
+		...(s.adaptation && s.adaptation.knobs.executionBias !== "balanced"
+			? [
+					`当前已验证策略版本 v${s.adaptation.version} 执行偏好（经样本外影子验证）：${
+						s.adaptation.knobs.executionBias === "prefer_gtx"
+							? "近期 GTX 被动回调挂单净优于 IOC，候选存在合理 makerPrice 且非急迫突破时优先选择 execution=gtx。"
+							: "近期 IOC 立即保护成交净优于 GTX 踏空成本，信号与动量明确且未标记 gtxOnly 时优先选择 execution=ioc。"
+					}`,
+				]
+			: []),
+		...(recentPerformance && (recentPerformance.totalEvidence > 0 || recentPerformance.realClosedTrades.count > 0)
+			? [
+					`近期组合实盘与反事实表现摘要（近 ${recentPerformance.windowDays} 天客观统计，${
+						recentPerformance.sampleSufficient
+							? "样本已达参考门槛，可用于校准姿态、多空偏好及中途管仓积极度"
+							: `当前样本量偏少（${recentPerformance.totalEvidence}/${recentPerformance.minRequiredSamples}），严禁因少量样本过度保守或激进`
+					}）：` + JSON.stringify(recentPerformance),
 				]
 			: []),
 		"快照：" + JSON.stringify(facts),
@@ -420,6 +440,7 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		quote,
 		c.groupUsed,
 		plan.stance,
+		s.adaptation?.knobs.riskScale ?? 1,
 	);
 	if (!sizing.ok) throw Error("entry_" + sizing.reason);
 	return { ...decision, entry: { candidate: { ...c, quote }, sizing, maker } };

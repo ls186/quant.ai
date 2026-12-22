@@ -7,6 +7,11 @@ import { computeTradeflowFeatures } from "../quant/tradeflowFeatures";
 import { computeDynamicVolumeProfile } from "../quant/volumeProfile";
 import type { OptionsMacroContext } from "../services/optionsMacroService";
 import {
+	DEFAULT_ADAPTATION_KNOBS,
+	sanitizeKnobs,
+	type AdaptationKnobs,
+} from "./adaptation";
+import {
 	type Account,
 	type Exposure,
 	type HigherTimeframeExhaustion,
@@ -103,6 +108,7 @@ export type SnapshotInput = {
 	events: string[];
 	exitPermission?: { strategy: string; allowed: boolean };
 	optionsMacro?: OptionsMacroContext | null;
+	adaptation?: { version: number; knobs: AdaptationKnobs };
 };
 const hour = 3600000;
 const fourHours = 4 * hour;
@@ -309,6 +315,12 @@ export async function buildPortfolioSnapshot(
 		events,
 	} = structuredClone(raw);
 	const policy = portfolioPolicy.parse(raw.policy);
+	const knobs = raw.adaptation?.knobs
+		? sanitizeKnobs(raw.adaptation.knobs)
+		: DEFAULT_ADAPTATION_KNOBS;
+	const adaptation = raw.adaptation
+		? { version: Math.max(1, Math.floor(raw.adaptation.version || 1)), knobs }
+		: undefined;
 	if (!environment || !epoch || !cycle || !Number.isSafeInteger(asOf))
 		throw Error("snapshot_identity");
 	const blocks = new Set(raw.blocks);
@@ -410,13 +422,13 @@ export async function buildPortfolioSnapshot(
 		const extFromEma = (f.last - f.ema20) * dirSign;
 		const extAtr = extFromEma / Math.max(f.atr, 1e-9);
 		const extPct = extFromEma / Math.max(f.last, 1e-9);
-		// Anti-chase guard for periodic entries: block late vertical chases (>8% 24h, >4.5% 4h,
+		// Anti-chase guard for periodic entries: block late vertical chases (>8% 24h, >antiChase4hPct 4h,
 		// or >2.5x ATR AND >2.5% stretched beyond 1H EMA20) while allowing normal trend pullbacks.
 		if (
 			!signal &&
 			!raw.recheck &&
 			(dirSign * f.return24h > 0.08 ||
-				dirSign * f.return4h > 0.045 ||
+				dirSign * f.return4h > knobs.antiChase4hPct ||
 				(extAtr > 2.5 && extPct > 0.025))
 		) {
 			reject("overextended");
@@ -477,6 +489,7 @@ export async function buildPortfolioSnapshot(
 			q,
 			correlation.usedRisk,
 			"normal",
+			knobs.riskScale,
 		);
 		const rawRel = dirSign * (f.return24h - (btc?.return24h ?? 0));
 		const atrPct = f.atr / Math.max(f.last, 1e-9);
@@ -638,11 +651,11 @@ export async function buildPortfolioSnapshot(
 				if (initialRiskDist > 0) {
 					const unrealizedR = sign * (p.mark - p.entry) / initialRiskDist;
 					const canProfitReduce =
-						unrealizedR >= 1.0 &&
+						unrealizedR >= knobs.profitReduceMinR &&
 						sinceLastReduceMs >= 2 * hour &&
 						p.notional * 0.25 >= 6 &&
 						p.notional * 0.75 >= 10;
-					const canProfitClose = unrealizedR >= 1.8;
+					const canProfitClose = unrealizedR >= knobs.profitCloseMinR;
 
 					const stopTargets: StopTightenTarget[] = [];
 					if (
@@ -661,22 +674,22 @@ export async function buildPortfolioSnapshot(
 							{
 								tier: "breakeven",
 								raw: p.entry + sign * p.entry * 0.0012,
-								ok: unrealizedR >= 0.8,
+								ok: unrealizedR >= knobs.breakevenMinR,
 							},
 							{
 								tier: "lock_0_5r",
 								raw: p.entry + sign * initialRiskDist * 0.5,
-								ok: unrealizedR >= 1.2,
+								ok: unrealizedR >= Math.max(1.2, knobs.breakevenMinR + 0.4),
 							},
 							{
 								tier: "lock_1r",
 								raw: p.entry + sign * initialRiskDist * 1.0,
-								ok: unrealizedR >= 1.8,
+								ok: unrealizedR >= knobs.profitCloseMinR,
 							},
 							{
 								tier: "structure",
 								raw: long ? f.low : f.high,
-								ok: unrealizedR >= 1.0,
+								ok: unrealizedR >= knobs.profitReduceMinR,
 							},
 						];
 						const seenPrices = new Set<number>();
@@ -700,9 +713,10 @@ export async function buildPortfolioSnapshot(
 					const addCount = Math.max(0, Math.floor(Number(p.addCount ?? 0)));
 					if (
 						m &&
+						knobs.pyramidAddEnabled &&
 						!blocks.size &&
 						!hasAiRestingOrder &&
-						unrealizedR >= 1.0 &&
+						unrealizedR >= knobs.pyramidAddMinR &&
 						heldMs >= hour &&
 						sinceLastAddMs >= 2 * hour &&
 						addCount < 2 &&
@@ -758,6 +772,7 @@ export async function buildPortfolioSnapshot(
 								addQuote,
 								correlation.usedRisk,
 								2,
+								knobs.riskScale,
 							);
 							if (opt) addOption = opt;
 						}
@@ -805,6 +820,7 @@ export async function buildPortfolioSnapshot(
 			raw.signalBatch ? raw.signalBatch.closedAt + signalLifetime : Infinity, raw.recheck?.until ?? Infinity),
 		policy,
 		policyHash: digest(policy),
+		...(adaptation ? { adaptation } : {}),
 		account,
 		totals,
 		holdings: reviews,

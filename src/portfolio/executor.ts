@@ -176,6 +176,7 @@ async function currentEntry(
 			)
 			.reduce((n, p) => n + p.risk, 0),
 		v.plan.stance,
+		s.adaptation?.knobs.riskScale ?? 1,
 	);
 	if (!updated.ok || updated.leverage !== sizing.leverage)
 		throw Error("budget_changed");
@@ -254,6 +255,7 @@ export async function executePortfolio(
 			q.side,
 			q.entry,
 			q.stop,
+			s.adaptation?.knobs.fallbackTpR,
 		);
 		const id = await reserveEntry(db, s, v);
 		let sent = false,
@@ -869,6 +871,7 @@ export async function executePortfolio(
 					},
 					add.groupUsed,
 					2,
+					s.adaptation?.knobs.riskScale ?? 1,
 				);
 				const liveSlice = liveOpt?.scales?.[add.scale];
 				if (!liveOpt || !liveSlice || liveSlice.quantity <= 0) {

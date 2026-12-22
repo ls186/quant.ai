@@ -21,6 +21,7 @@ import {
 } from "../utils/logicalPositionMonitorUtils";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { readOptionsMacroContext } from "../services/optionsMacroService";
+import { readAdaptationState } from "./adaptation";
 import { readContractQuantityRules } from "../utils/orderUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import {
@@ -678,6 +679,9 @@ export async function capturePortfolio(input: {
 	const optionsMacro = optionsMacroEnabled
 		? await readOptionsMacroContext({ now: now() }).catch(() => null)
 		: null;
+	const adaptationState = await readAdaptationState(db, environment, asOf).catch(
+		() => null,
+	);
 	if (event.blocked) blocks.push("event_risk");
 	if (input.reviewOnly) blocks.push("review_only");
 	if (halt || mode !== "normal") blocks.push("account_halt");
@@ -689,6 +693,14 @@ export async function capturePortfolio(input: {
 			cycle,
 			makerEnabled,
 			...(optionsMacro ? { optionsMacro } : {}),
+			...(adaptationState
+				? {
+						adaptation: {
+							version: adaptationState.championVersion,
+							knobs: adaptationState.championKnobs,
+						},
+					}
+				: {}),
 			signalBatch: input.signalBatch,
 			reviewSignals: input.reviewSignals,
 			recheck: input.recheck,

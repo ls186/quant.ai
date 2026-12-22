@@ -15,6 +15,7 @@ import { capturePortfolio } from "./capture";
 import type { PortfolioSnapshot } from "./snapshot";
 import { baseline, portfolioPrompt, adjudicate, type Verdict, type WaitObservation } from "./planner";
 import { retrieveCounterfactualCases } from "./counterfactualCases";
+import { buildRecentPerformanceFeedback } from "./adaptation";
 import { configuration, claimCycle, recordPlan } from "./store";
 import { createLogger } from "../utils/loggerUtils";
 
@@ -161,8 +162,18 @@ export async function evaluatePortfolio(
 						?.candidateId,
 				}).catch(() => [])
 			: [];
+		const recentPerformance = await buildRecentPerformanceFeedback(
+			db,
+			s.environment,
+			s.asOf,
+		).catch(() => null);
 		if(deps.now()>=s.expiresAt)throw Error("stale_plan");
-		const basePrompt = portfolioPrompt(s, prior, counterfactualCases);
+		const basePrompt = portfolioPrompt(
+			s,
+			prior,
+			counterfactualCases,
+			recentPerformance,
+		);
 		const parseAndValidate = (rawResult: ModelResult) => {
 			if (rawResult.finishReason !== undefined && rawResult.finishReason !== "stop") {
 				reason =

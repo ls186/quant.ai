@@ -42,6 +42,26 @@ CREATE INDEX IF NOT EXISTS portfolio_cf_lookup
   ON ai_portfolio_counterfactual_cases(environment, archived, settled_at DESC);
 CREATE INDEX IF NOT EXISTS portfolio_cf_symbol
   ON ai_portfolio_counterfactual_cases(environment, symbol, side, settled_at DESC);
+CREATE TABLE IF NOT EXISTS ai_portfolio_review_counterfactuals (
+  id TEXT PRIMARY KEY,
+  environment TEXT NOT NULL,
+  cycle_id TEXT NOT NULL,
+  position_uid TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  unrealized_r REAL NOT NULL,
+  action_r REAL NOT NULL,
+  counterfactual_r REAL NOT NULL,
+  delta_r REAL NOT NULL,
+  as_of INTEGER NOT NULL,
+  settled_at INTEGER NOT NULL,
+  horizon_bars INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS portfolio_rcf_lookup
+  ON ai_portfolio_review_counterfactuals(environment, settled_at DESC);
 `;
 
 export interface CounterfactualCandle {
@@ -662,7 +682,7 @@ export async function settlePendingCounterfactualCases(
 	const rows = (
 		await db.execute({
 			sql: `SELECT * FROM ai_portfolio_cycles
-        WHERE environment = ? AND status IN ('shadow', 'reviewed')
+        WHERE environment = ? AND status IN ('shadow', 'reviewed', 'settled', 'partially_filled')
           AND proposal IS NOT NULL AND as_of <= ?
           AND NOT EXISTS (
             SELECT 1 FROM ai_portfolio_counterfactual_cases cf
@@ -824,4 +844,295 @@ export async function summarizeCounterfactualCases(
 			archived: Number(row.archived) === 1,
 		})),
 	};
+}
+
+export interface ReviewCounterfactualRecord {
+	id: string;
+	environment: string;
+	cycleId: string;
+	positionUid: string;
+	symbol: string;
+	side: "long" | "short";
+	action: "tighten_stop" | "reduce" | "close" | "add";
+	detail: string | null;
+	unrealizedR: number;
+	actionR: number;
+	counterfactualR: number;
+	deltaR: number;
+	asOf: number;
+	settledAt: number;
+	horizonBars: number;
+}
+
+/**
+ * Compute deterministic net-R delta for a settled mid-trade position management action
+ * (`tighten_stop` / `reduce` / `close` / `add`) against a counterfactual "do nothing (hold)" baseline
+ * using closed post-decision 1H candles.
+ */
+export function evaluateReviewCounterfactual(params: {
+	environment: string;
+	cycleId: string;
+	asOf: number;
+	holding: PortfolioSnapshot["holdings"][number];
+	review: Proposal["reviews"][number];
+	receipt: Record<string, unknown>;
+	costBps: number;
+	futureCandles: CounterfactualCandle[];
+}): ReviewCounterfactualRecord | null {
+	const {
+		environment,
+		cycleId,
+		asOf,
+		holding,
+		review,
+		receipt,
+		costBps,
+		futureCandles,
+	} = params;
+	if (
+		futureCandles.length === 0 ||
+		!["tighten_stop", "reduce", "close", "add"].includes(review.action)
+	) {
+		return null;
+	}
+	const sign = holding.side === "long" ? 1 : -1;
+	const thesisRisk =
+		holding.thesis && Number.isFinite(holding.thesis.invalidAt)
+			? sign * (holding.entry - holding.thesis.invalidAt)
+			: 0;
+	const stopRisk =
+		typeof holding.stop === "number" && Number.isFinite(holding.stop)
+			? sign * (holding.entry - holding.stop)
+			: 0;
+	const initialRiskDist = thesisRisk > 0 ? thesisRisk : stopRisk;
+	if (!(initialRiskDist > 0) || !(holding.entry > 0) || !(holding.mark > 0)) {
+		return null;
+	}
+	const unrealizedR =
+		typeof holding.profitControls?.unrealizedR === "number"
+			? holding.profitControls.unrealizedR
+			: round((sign * (holding.mark - holding.entry)) / initialRiskDist, 2);
+	const oldStop =
+		Number(receipt.oldStop) > 0
+			? Number(receipt.oldStop)
+			: Number(holding.stop ?? holding.thesis?.invalidAt ?? 0);
+	if (!(oldStop > 0)) return null;
+	const tp =
+		typeof holding.takeProfit === "number" && holding.takeProfit > 0
+			? holding.takeProfit
+			: holding.side === "long"
+				? holding.entry + initialRiskDist * 3
+				: Math.max(holding.entry - initialRiskDist * 3, holding.entry * 0.1);
+
+	const simHoldFromMark = (stopPrice: number, entryAnchor = holding.entry) => {
+		const isLong = holding.side === "long";
+		let exitPrice = futureCandles[futureCandles.length - 1].close;
+		for (const bar of futureCandles) {
+			const hitStop = isLong ? bar.low <= stopPrice : bar.high >= stopPrice;
+			const hitTp = isLong ? bar.high >= tp : bar.low <= tp;
+			if (hitStop && hitTp) {
+				exitPrice = stopPrice;
+				break;
+			}
+			if (hitStop) {
+				exitPrice = stopPrice;
+				break;
+			}
+			if (hitTp) {
+				exitPrice = tp;
+				break;
+			}
+		}
+		return round(
+			(sign * (exitPrice - entryAnchor)) / initialRiskDist -
+				((costBps / 10000) * entryAnchor) / initialRiskDist,
+			4,
+		);
+	};
+
+	const counterfactualR = simHoldFromMark(oldStop, holding.entry);
+	let actionR = counterfactualR;
+	let detail: string | null = null;
+	const singleSideCostR = ((costBps / 20000) * holding.mark) / initialRiskDist;
+
+	if (review.action === "tighten_stop") {
+		const newStop = Number(receipt.newStop ?? receipt.stopPrice ?? 0);
+		if (!(newStop > 0)) return null;
+		actionR = simHoldFromMark(newStop, holding.entry);
+		detail = String(review.stopTier ?? receipt.tier ?? "tighten");
+	} else if (review.action === "close") {
+		actionR = round(unrealizedR - singleSideCostR, 4);
+		detail = "full_close";
+	} else if (review.action === "reduce") {
+		const pct = review.reduction === "half" ? 0.5 : 0.25;
+		const closedPartR = unrealizedR - singleSideCostR;
+		actionR = round(pct * closedPartR + (1 - pct) * counterfactualR, 4);
+		detail = String(review.reduction ?? "quarter");
+	} else if (review.action === "add") {
+		const addScale = review.addScale === "half" ? 0.5 : 0.25;
+		const newStop = Number(receipt.stopPrice ?? receipt.newStop ?? oldStop);
+		const addFillPrice = Number(receipt.price ?? holding.mark);
+		const origUnderNewStop = simHoldFromMark(newStop, holding.entry);
+		const addedUnderNewStop = simHoldFromMark(newStop, addFillPrice);
+		actionR = round(origUnderNewStop + addScale * addedUnderNewStop, 4);
+		detail = String(review.addScale ?? "quarter");
+	}
+
+	const deltaR = round(actionR - counterfactualR, 4);
+	const settledAt = futureCandles[futureCandles.length - 1].timestampMs;
+	return {
+		id: `${cycleId}:${holding.uid}:${review.action}`,
+		environment,
+		cycleId,
+		positionUid: holding.uid,
+		symbol: holding.symbol,
+		side: holding.side,
+		action: review.action as ReviewCounterfactualRecord["action"],
+		detail,
+		unrealizedR,
+		actionR,
+		counterfactualR,
+		deltaR,
+		asOf,
+		settledAt,
+		horizonBars: futureCandles.length,
+	};
+}
+
+export async function saveReviewCounterfactual(
+	db: Pick<Client, "execute">,
+	record: ReviewCounterfactualRecord,
+	now = Date.now(),
+): Promise<boolean> {
+	const result = await db.execute({
+		sql: `INSERT OR IGNORE INTO ai_portfolio_review_counterfactuals (
+      id, environment, cycle_id, position_uid, symbol, side, action, detail,
+      unrealized_r, action_r, counterfactual_r, delta_r, as_of, settled_at, horizon_bars, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		args: [
+			record.id,
+			record.environment,
+			record.cycleId,
+			record.positionUid,
+			record.symbol,
+			record.side,
+			record.action,
+			record.detail,
+			record.unrealizedR,
+			record.actionR,
+			record.counterfactualR,
+			record.deltaR,
+			record.asOf,
+			record.settledAt,
+			record.horizonBars,
+			now,
+		],
+	});
+	return result.rowsAffected === 1;
+}
+
+/**
+ * Batch-settle matured mid-trade review actions (`tighten_stop`, `reduce`, `close`, `add`)
+ * into `ai_portfolio_review_counterfactuals`. Idempotent via `INSERT OR IGNORE`.
+ */
+export async function settlePendingReviewCounterfactuals(
+	db: Client,
+	options: {
+		environment: string;
+		now: number;
+		horizonMs?: number;
+		maxCycles?: number;
+		loadFutureCandles: (
+			symbol: string,
+			afterMs: number,
+			untilMs: number,
+		) => Promise<CounterfactualCandle[]>;
+	},
+): Promise<{ cyclesProcessed: number; casesSaved: number }> {
+	const horizonMs = options.horizonMs ?? 24 * 3600_000;
+	const maxCycles = Math.max(1, options.maxCycles ?? 20);
+	const cutoffAsOf = options.now - horizonMs;
+
+	const rows = (
+		await db.execute({
+			sql: `SELECT c.* FROM ai_portfolio_cycles c
+        WHERE c.environment = ? AND c.status IN ('reviewed', 'settled')
+          AND c.proposal IS NOT NULL AND c.as_of <= ?
+          AND EXISTS (
+            SELECT 1 FROM ai_portfolio_actions a
+            WHERE a.cycle_id = c.id
+              AND a.action IN ('tighten_stop', 'reduce', 'close', 'add')
+              AND a.status = 'settled'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM ai_portfolio_review_counterfactuals r
+            WHERE r.cycle_id = c.id
+          )
+        ORDER BY c.as_of ASC LIMIT ?`,
+			args: [options.environment, cutoffAsOf, maxCycles],
+		})
+	).rows;
+
+	if (rows.length === 0) return { cyclesProcessed: 0, casesSaved: 0 };
+
+	const { readSnapshots } = await import("../database/portfolioArchive");
+	const snapshots = await readSnapshots(db, rows);
+	let cyclesProcessed = 0;
+	let casesSaved = 0;
+
+	for (let i = 0; i < rows.length; i++) {
+		const row = rows[i];
+		const snapshot = snapshots[i];
+		if (!snapshot) continue;
+		let proposal: Proposal;
+		try {
+			proposal = JSON.parse(String(row.proposal)) as Proposal;
+		} catch {
+			continue;
+		}
+		const settledActs = (
+			await db.execute({
+				sql: `SELECT target, action, receipt FROM ai_portfolio_actions
+          WHERE cycle_id = ? AND action IN ('tighten_stop', 'reduce', 'close', 'add') AND status = 'settled'`,
+				args: [String(row.id)],
+			})
+		).rows;
+		if (!settledActs.length) continue;
+		cyclesProcessed++;
+
+		for (const act of settledActs) {
+			const uid = String(act.target || "").replace(/^position:/, "");
+			const holding = snapshot.holdings.find((h) => h.uid === uid);
+			const review = proposal.reviews.find((r) => r.positionUid === uid);
+			if (!holding || !review) continue;
+			let receipt: Record<string, unknown> = {};
+			try {
+				receipt = JSON.parse(String(act.receipt || "{}")) || {};
+			} catch {}
+			const future = await options.loadFutureCandles(
+				holding.symbol,
+				snapshot.asOf,
+				snapshot.asOf + horizonMs,
+			);
+			const closedFuture = future.filter(
+				(bar) =>
+					bar.timestampMs > snapshot.asOf && bar.timestampMs <= options.now,
+			);
+			if (!closedFuture.length) continue;
+			const rec = evaluateReviewCounterfactual({
+				environment: options.environment,
+				cycleId: String(row.id),
+				asOf: snapshot.asOf,
+				holding,
+				review,
+				receipt,
+				costBps: snapshot.policy.costBps,
+				futureCandles: closedFuture,
+			});
+			if (rec && (await saveReviewCounterfactual(db, rec, options.now))) {
+				casesSaved++;
+			}
+		}
+	}
+	return { cyclesProcessed, casesSaved };
 }

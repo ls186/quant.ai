@@ -1,5 +1,6 @@
 import {archiveSchema,readSnapshots} from "../database/portfolioArchive";
 import { COUNTERFACTUAL_CASES_SCHEMA } from "./counterfactualCases";
+import { ADAPTATION_SCHEMA } from "./adaptation";
 import type { Client } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { quantEnvironment } from "../quant/environment";
@@ -90,6 +91,7 @@ export function initPortfolio(db: Client) {
     created INTEGER NOT NULL,updated INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS active_reservations ON account_risk_reservations(environment,status);
    ${COUNTERFACTUAL_CASES_SCHEMA}
+   ${ADAPTATION_SCHEMA}
    ${archiveSchema}
   `)
 			.catch((e) => {

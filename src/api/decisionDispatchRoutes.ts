@@ -38,6 +38,37 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       return c.json({success:true,...await summarizeCounterfactualCases(reader,quantEnvironment().id,Number.isFinite(limit)?limit:20)});
     } catch {return c.json({success:false,code:'counterfactual_cases_unavailable'},503);}
   });
+  app.get('/portfolio/adaptation',async c=>{
+    c.header('Cache-Control','no-store');
+    try {
+      const {initPortfolio}=await import('../portfolio/store');
+      const {summarizePortfolioAdaptation}=await import('../portfolio/adaptation');
+      await initPortfolio(reader);
+      return c.json({success:true,...await summarizePortfolioAdaptation(reader,quantEnvironment().id)});
+    } catch {return c.json({success:false,code:'portfolio_adaptation_unavailable'},503);}
+  });
+  app.put('/portfolio/adaptation/config',async c=>{
+    try {
+      const body=await c.req.json();
+      if(typeof body?.autoPromote!=='boolean') return c.json({success:false,code:'invalid_adaptation_config'},400);
+      const {initPortfolio}=await import('../portfolio/store');
+      const {setAdaptationAutoPromote,summarizePortfolioAdaptation}=await import('../portfolio/adaptation');
+      await initPortfolio(db);
+      const envId=quantEnvironment().id;
+      await setAdaptationAutoPromote(db,envId,body.autoPromote);
+      return c.json({success:true,...await summarizePortfolioAdaptation(db,envId)});
+    } catch {return c.json({success:false,code:'portfolio_adaptation_update_failed'},500);}
+  });
+  app.post('/portfolio/adaptation/rollback',async c=>{
+    try {
+      const {initPortfolio}=await import('../portfolio/store');
+      const {manualRollbackAdaptation,summarizePortfolioAdaptation}=await import('../portfolio/adaptation');
+      await initPortfolio(db);
+      const envId=quantEnvironment().id;
+      const res=await manualRollbackAdaptation(db,envId);
+      return c.json({success:res.success,message:res.message,...await summarizePortfolioAdaptation(db,envId)},res.success?200:400);
+    } catch {return c.json({success:false,code:'portfolio_adaptation_rollback_failed'},500);}
+  });
   app.get('/portfolio',async c=>{
     try{
       c.header('Cache-Control','no-store');

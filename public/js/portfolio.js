@@ -739,6 +739,63 @@
 							});
 						}).catch(() => {});
 					}
+					if (el("adapt-title")) {
+						const renderAdaptation = (ad) => {
+							if (!ad?.success || !ad.state) return;
+							const st = ad.state;
+							const perf = ad.recentPerformance || {};
+							const k = st.championKnobs || {};
+							const biasMap = { balanced: "均衡", prefer_gtx: "偏GTX挂单", prefer_ioc: "偏IOC成交" };
+							el("adapt-title").textContent = `策略自我迭代 v${st.championVersion} · ${st.autoPromote ? "影子验证+自动切换" : "仅影子观测"}`;
+							el("adapt-knobs").textContent =
+								`风险系数 ${Number(k.riskScale ?? 1).toFixed(2)} · 执行 ${biasMap[k.executionBias] || k.executionBias} · 保本 ${k.breakevenMinR}R / 减仓 ${k.profitReduceMinR}R / 全平 ${k.profitCloseMinR}R / 加仓 ${k.pyramidAddEnabled ? k.pyramidAddMinR + "R" : "停用"} · 兜底TP ${k.fallbackTpR}R`;
+							if (st.challenger) {
+								const ch = st.challenger;
+								const diff = Number(ch.challengerShadowR || 0) - Number(ch.championShadowR || 0);
+								el("adapt-shadow").textContent =
+									`影子对照中（${ch.shadowEvaluations}/${ch.minShadowSamples} 样本外）：Challenger ${Number(ch.challengerShadowR || 0).toFixed(2)}R vs Champion ${Number(ch.championShadowR || 0).toFixed(2)}R（净差 ${diff >= 0 ? "+" : ""}${diff.toFixed(2)}R）· ${ch.rationale}`;
+							} else {
+								const lastEvt = Array.isArray(ad.events) && ad.events[0] ? ` · 最近事件：${ad.events[0].reason}` : "";
+								el("adapt-shadow").textContent =
+									`近14天样本 ${perf.totalEvidence ?? 0}/${perf.minRequiredSamples ?? 20}${perf.sampleSufficient ? "（已达迭代门槛，等待新提案）" : "（样本积累中，暂不变更参数）"}${lastEvt}`;
+							}
+							const toggleBtn = el("adapt-toggle");
+							if (toggleBtn) {
+								toggleBtn.textContent = st.autoPromote ? "自动切换：开" : "自动切换：关";
+								toggleBtn.onclick = async () => {
+									toggleBtn.disabled = true;
+									try {
+										const r = await fetch("/api/decision-dispatch/portfolio/adaptation/config", {
+											method: "PUT",
+											headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+											body: JSON.stringify({ autoPromote: !st.autoPromote }),
+										});
+										const d = await r.json();
+										if (r.ok && d.success) renderAdaptation(d);
+									} finally { toggleBtn.disabled = false; }
+								};
+							}
+							const rbBtn = el("adapt-rollback");
+							if (rbBtn) {
+								rbBtn.hidden = !st.previousChampionKnobs && st.championVersion <= 1;
+								rbBtn.onclick = async () => {
+									if (!await window.QuantUI?.Modal?.confirm?.({ message: text("确认将组合策略旋钮回滚到上一稳定版本？"), tone: "warning" })) return;
+									rbBtn.disabled = true;
+									try {
+										const r = await fetch("/api/decision-dispatch/portfolio/adaptation/rollback", {
+											method: "POST",
+											headers: { Authorization: "Bearer " + token },
+										});
+										const d = await r.json();
+										if (r.ok && d.success) renderAdaptation(d);
+									} finally { rbBtn.disabled = false; }
+								};
+							}
+						};
+						fetch("/api/decision-dispatch/portfolio/adaptation", {
+							headers: { Authorization: "Bearer " + token },
+						}).then((r) => r.ok ? r.json() : null).then(renderAdaptation).catch(() => {});
+					}
 					el("resting").value = String(data.policy.resting === true);
 					executionAvailable = data.executionAvailable ?? executionAvailable;
 					executionNetwork = data.executionNetwork || executionNetwork;

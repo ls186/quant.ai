@@ -124,6 +124,7 @@ export function allocate(
 	q: Quote,
 	groupUsed: number,
 	stance: Stance,
+	riskScale = 1,
 ) {
 	const totals = summarize(book);
 	const deny = (reason: string) => ({ ok: false as const, reason });
@@ -162,7 +163,9 @@ export function allocate(
 	if (q.spreadBps > policy.maxSpreadBps) return deny("spread");
 	const leverage = Math.min(policy.leverage, a.aiLeverage);
 	if (leverage < 1) return deny("leverage");
-	const scale = a.warn || stance === "defensive" ? 0.5 : 1;
+	const boundedRiskScale =
+		Number.isFinite(riskScale) ? Math.max(0.5, Math.min(1, riskScale)) : 1;
+	const scale = (a.warn || stance === "defensive" ? 0.5 : 1) * boundedRiskScale;
 	const rooms = {
 		trade: policy.tradeLoss * scale,
 		account: policy.accountLoss - totals.risk,
@@ -274,6 +277,7 @@ export function allocateAddition(
 	q: Quote,
 	groupUsed: number,
 	maxLayers = 2,
+	riskScale = 1,
 ): HoldingAddOption | null {
 	if (a.blocked || a.warn || holding.addCount >= maxLayers) return null;
 	if (q.spreadBps > policy.maxSpreadBps) return null;
@@ -291,8 +295,10 @@ export function allocateAddition(
 		return null;
 	}
 	const totals = summarize(book);
+	const boundedRiskScale =
+		Number.isFinite(riskScale) ? Math.max(0.5, Math.min(1, riskScale)) : 1;
 	const rooms: Record<string, number> = {
-		trade: policy.tradeLoss * 0.5,
+		trade: policy.tradeLoss * 0.5 * boundedRiskScale,
 		account: policy.accountLoss - totals.risk,
 		ai: policy.aiLoss - totals.aiRisk,
 		daily: policy.dailyLoss - a.dailyLoss - totals.aiRisk,
@@ -318,7 +324,7 @@ export function allocateAddition(
 	const costBps = policy.costBps + q.spreadBps;
 	const sizing = calculateEntrySizing({
 		equity: a.equity,
-		riskPercent: policy.riskPercent * 0.5,
+		riskPercent: policy.riskPercent * 0.5 * boundedRiskScale,
 		entryPrice: q.entry,
 		stopPrice: q.stop,
 		side: holding.side,

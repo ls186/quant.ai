@@ -7,7 +7,9 @@ import type { Client } from "@libsql/client";
 import {
 	type CounterfactualCandle,
 	settlePendingCounterfactualCases,
+	settlePendingReviewCounterfactuals,
 } from "../portfolio/counterfactualCases";
+import { runPortfolioAdaptationCycle } from "../portfolio/adaptation";
 import { initPortfolio } from "../portfolio/store";
 import { quantEnvironment } from "../quant/environment";
 import { createExchangeClient } from "../services/exchangeClient";
@@ -84,17 +86,39 @@ export function createCounterfactualSettlementScheduler(
 			try {
 				await initPortfolio(db);
 				const env = quantEnvironment().id;
+				const now = nowFn();
 				const summary = await settlePendingCounterfactualCases(db, {
 					environment: env,
-					now: nowFn(),
+					now,
 					horizonMs,
 					maxCycles,
 					loadFutureCandles: loader,
 				});
-				if (summary.casesSaved > 0) {
+				const reviewSummary = await settlePendingReviewCounterfactuals(db, {
+					environment: env,
+					now,
+					horizonMs,
+					maxCycles,
+					loadFutureCandles: loader,
+				});
+				if (summary.casesSaved > 0 || reviewSummary.casesSaved > 0) {
 					logger.info("组合反事实决策档案结算完成", {
 						environment: env,
-						...summary,
+						entry: summary,
+						review: reviewSummary,
+					});
+				}
+				const adaptation = await runPortfolioAdaptationCycle(db, {
+					environment: env,
+					now,
+				});
+				if (adaptation.action !== "noop") {
+					logger.info("组合策略自我迭代引擎状态更新", {
+						environment: env,
+						action: adaptation.action,
+						championVersion: adaptation.state.championVersion,
+						autoPromote: adaptation.state.autoPromote,
+						detail: adaptation.detail,
 					});
 				}
 			} catch (error) {
