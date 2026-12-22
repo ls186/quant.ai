@@ -3974,7 +3974,15 @@ export const openPositionTool = createTool({
       const confirmedOpen = activeDurableIntentId
         ? await confirmQuantOrder(dbClient, client, activeDurableIntentId, currentPrice,
             openOrderExecution.executionType === "passive_maker" ? { waitTtlMs: openOrderExecution.ttlMs } : undefined)
-        : immediate?.isTerminal ? immediate : await confirmTerminalOrder(client, String(order.id), contract, currentPrice);
+        : immediate?.isTerminal
+          ? immediate
+          : await confirmTerminalOrder(
+              client,
+              String(order.id),
+              contract,
+              currentPrice,
+              portfolioIoc ? { maxAttempts: 8, retryDelayMs: 500 } : undefined,
+            );
       openOrderUncertain = false;
       entryTiming?.begin('fill_accounting');
       const finalOrderStatus = confirmedOpen.status;
@@ -4736,8 +4744,16 @@ export const openPositionTool = createTool({
       }
       if (openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted)) {
         await updatePositionActionIntent({ dbClient, intentId: openPositionActionIntentId, status: "uncertain" }).catch(e => logger.error("记录未知开仓意图失败", e));
-        const haltReason = catchDurableIntentId ? `unknown_open_order:${symbol}:${catchDurableIntentId}` : `unknown_open_order:${symbol}`;
-        await latchAccountHalt(dbClient, haltReason).catch(e => logger.error("持久化未知订单熔断失败", e));
+        const activePortfolio = portfolioApproval.getStore();
+        if (activePortfolio && !catchDurableIntentId) {
+          // Portfolio orders are durably tracked in account_risk_reservations and reconciled
+          // immediately by executePortfolio -> resolvePortfolioOrder (which latches recoverable
+          // portfolio_uncertain:<id> if unresolved). Never latch legacy non-recoverable unknown_open_order:<SYM>.
+          logger.warn({ symbol, reservationId: activePortfolio.id }, "组合开仓回执暂未确认，交由组合预留对账立即核验收敛");
+        } else {
+          const haltReason = catchDurableIntentId ? `unknown_open_order:${symbol}:${catchDurableIntentId}` : `unknown_open_order:${symbol}`;
+          await latchAccountHalt(dbClient, haltReason).catch(e => logger.error("持久化未知订单熔断失败", e));
+        }
       }
       const liquidityBlock = quantLiquidityBlockResult(error, openOrderUncertain || openPositionActionIntentFilled);
       if (liquidityBlock) {

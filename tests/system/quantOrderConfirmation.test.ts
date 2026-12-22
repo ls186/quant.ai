@@ -88,5 +88,31 @@ async function main() {
     db.close();
   }
   console.log("PASS GTX Maker TTL cancel tolerates bounded read-after-cancel lag without false unknown_open_order");
+
+  // Portfolio IOC on Binance testnet: tolerate transient -2013 Order does not exist read-after-write lag
+  {
+    const { confirmTerminalOrder } = await import("../../src/utils/orderUtils");
+    let attempts = 0;
+    const res = await confirmTerminalOrder(
+      {
+        getOrder: async (orderId: string, contract?: string) => {
+          attempts++;
+          if (attempts < 5) {
+            throw new Error("Binance GET /fapi/v1/order failed: 400 (code -2013) Order does not exist.");
+          }
+          return { id: orderId, contract, size: 13371, filled: 13371, status: "closed", fill_price: "0.0813" };
+        },
+      },
+      "195507171",
+      "ACU_USDT",
+      0.0813,
+      { maxAttempts: 8, retryDelayMs: 10 },
+    );
+    assert.equal(attempts, 5);
+    assert.equal(res.isTerminal, true);
+    assert.equal(res.filledSize, 13371);
+    assert.equal(res.fillPrice, 0.0813);
+  }
+  console.log("PASS confirmTerminalOrder tolerates transient Binance testnet -2013 read-after-write lag");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
