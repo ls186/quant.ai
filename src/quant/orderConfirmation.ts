@@ -1,3 +1,4 @@
+import { createLogger } from "../utils/loggerUtils";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { confirmTerminalOrder, parseFilledOrder } from "../utils/orderUtils";
@@ -6,6 +7,8 @@ import { assertLegacyCloseEnvironment } from "./legacyCloseSettlement";
 import { updateQuantOrder, type QuantOrderIntent, type QuantOrderRequest } from "./orderJournal";
 import { inspectRecoveryOrder, recordQuantOrderObservation } from "./orderObservation";
 import { queryWithSubmissionReceipt } from './submissionReceipt';
+
+const logger = createLogger({name:"quant-order-confirmation",level:"info"});
 
 /** Caller owns the symbol lock. Normal confirmation and restart recovery share durable fill evidence. */
 export async function confirmQuantOrder(
@@ -43,9 +46,12 @@ export async function confirmQuantOrder(
         if (remaining <= 0) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, remaining)));
       }
+      const started = Date.now();
+      let cancelAck = false;
       if (client.cancelOrder) {
         try {
           await client.cancelOrder(intent.order_id, request.contract);
+          cancelAck = true;
         } catch {
           // Benign if the order filled or expired right before cancel arrived; terminal read below proves final state.
         }
@@ -53,13 +59,22 @@ export async function confirmQuantOrder(
       }
       // After GTX TTL cancel, allow bounded read-after-cancel convergence (~3.5s) on testnet replicas
       // so a normal unfilled Maker cancel does not falsely latch unknown_open_order.
-      return await confirmTerminalOrder(
-        { getOrder: readObservedOrder },
-        intent.order_id,
-        request.contract,
-        fallbackPrice,
-        { maxAttempts: 8, retryDelayMs: pollMs >= 250 ? 500 : 20 },
-      );
+      let reads = 0;
+      const evidence = () => ({contract:request.contract, orderId:intent.order_id, cancelAck, reads, durationMs:Date.now()-started});
+      try {
+        const result = await confirmTerminalOrder(
+          { getOrder: async (id,contract) => { reads++; return readObservedOrder(id,contract); } },
+          intent.order_id,
+          request.contract,
+          fallbackPrice,
+          { maxAttempts: 8, retryDelayMs: pollMs >= 250 ? 500 : 20 },
+        );
+        logger.info({...evidence(),status:result.status,filled:result.filledSize},"GTX 到期委托终态已确认");
+        return result;
+      } catch (error) {
+        logger.warn(evidence(),"GTX 到期委托终态仍待核验");
+        throw error;
+      }
     }
     return await confirmTerminalOrder({ getOrder: readObservedOrder }, intent.order_id, request.contract, fallbackPrice);
   } catch (error) {

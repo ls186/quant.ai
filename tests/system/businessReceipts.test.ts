@@ -59,5 +59,18 @@ try {
   assert.equal((await row("tokenized_stock_contract_cycles")).status,"partial");
   assert.equal(JSON.parse(String((await row("system_config")).value)).executions[0].status,"filled");
   assert.equal(equityStatus([{type:"open",success:true},{type:"close",success:false,state:"reconciling"}]),"reconciling");
+  for(const state of ["expired","cancelled","unfilled","rejected","failed"]){
+    assert.equal(equityStatus([{type:"place_limit",success:false,state}]),state);
+  }
+  assert.equal(equityStatus([{type:"place_limit",success:true,state:"partially_filled"}]),"partial");
+  await db.executeMultiple(`
+    CREATE TABLE tokenized_stock_resting_orders(id TEXT,environment TEXT,order_id TEXT,status TEXT,filled_quantity REAL,cancel_reason TEXT,updated_at TEXT,expires_at TEXT);
+    INSERT INTO tokenized_stock_resting_orders VALUES('pltr','${env}','123','expired',0,'exchange_cancelled','2026-12-22T06:20:17Z','2026-12-22T06:20:12Z');
+    INSERT INTO tokenized_stock_contract_cycles VALUES('old','${env}','failed','[{"type":"place_limit","intentId":"pltr","orderId":"123","state":"cancelled","success":false}]',null);
+    INSERT INTO tokenized_stock_contract_cycles VALUES('other','${env}','failed','[{"type":"place_limit","intentId":"pltr","orderId":"124","state":"cancelled","success":false}]',null);
+    INSERT INTO tokenized_stock_contract_cycles VALUES('new','${env}','resting','[{"type":"place_limit","intentId":"pltr","orderId":"123","state":"open","success":true}]',null);`);
+  for(let i=0;i<2;i++)await syncBusinessReceipts(db,client);
+  const statuses=(await db.execute("SELECT status FROM tokenized_stock_contract_cycles WHERE id!='c1' ORDER BY id")).rows;
+  assert.deepEqual(statuses.map(r=>r.status),["expired","expired","failed"]);
   console.log("PASS business receipts");
 }finally{db.close();}

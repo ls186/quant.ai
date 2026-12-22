@@ -293,7 +293,7 @@
         if(state==='filled' && (source==='native_stop' || source==='native_take_profit')) state=source;
 
         const key = {native_stop:'原生止损已成交',native_take_profit:'原生止盈已成交',reconciling:'成交待核验，请勿重复提交',open:'挂单中',filled:'已成交',partially_filled:'部分成交',
-            cancelled:'已撤单',unfilled:'未成交',failed:'执行失败',rejected:'已拒绝',accepted:'已受理',submitting:'提交中',prepared:'准备提交'}[state];
+            expired:'挂单到期 · 未成交',cancelled:'已撤单',unfilled:'未成交',failed:'执行失败',rejected:'已拒绝',accepted:'已受理',submitting:'提交中',prepared:'准备提交'}[state];
         return key ? window.QuantI18n?.t(key) || key : '';
     };
     if (typeof window.fetch === 'function' && !window.fetch.__quantUiWrapped) {

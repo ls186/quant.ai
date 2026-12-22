@@ -19,6 +19,7 @@ import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
+import { auditDemoExecution, haltTiming } from "../services/demoExecutionAudit";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
 import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
 import { createLogger } from "../utils/loggerUtils";
@@ -46,6 +47,7 @@ let scheduler: SerialTaskScheduler | null = null;
 let accountSafetyScheduler: SerialTaskScheduler | null = null;
 let nativeProtectionScheduler: SerialTaskScheduler | null = null;
 let positionExitScheduler: SerialTaskScheduler | null = null;
+let executionAuditScheduler: SerialTaskScheduler | null = null;
 let orderRecoveryScheduler: SerialTaskScheduler | null = null;
 let structureObservationScheduler: SerialTaskScheduler | null = null;
 let restingLimitScheduler: SerialTaskScheduler | null = null;
@@ -203,6 +205,7 @@ function initializeRiskCoordinator(manual = false) {
     onError: error => logger.error("独立账户风控检查失败，下一轮重试", error),
   });
   accountSafetyScheduler.start({ runImmediately: true });
+  let nextHaltWarning=0;
   nativeProtectionScheduler = coordinatorScheduler({
     name: "native-protection", intervalMs: PROTECTION_CHECK_INTERVAL_MS,
     task: async () => {
@@ -212,11 +215,34 @@ function initializeRiskCoordinator(manual = false) {
         try { await recoverTransientReadHalt(cli, createExchangeClient()); }
         catch (error) { logger.warn({error}, "自动恢复核验未通过，保留熔断等待下一轮巡检"); }
       }
-      finally { cli.close(); }
+      finally {
+        try {
+          const halt=await getAccountHalt(cli);
+          const timing=haltTiming(halt);
+          if(!halt)nextHaltWarning=0;
+          if(timing?.overdue && Date.now()>=nextHaltWarning){
+            nextHaltWarning=Date.now()+300_000;
+            logger.warn({reason:halt?.reason,durationMs:timing.durationMs},"账户熔断持续超时或时间无效，请核对订单和持仓保护");
+          }
+        } finally { cli.close(); }
+      }
     },
     onError: error => logger.error(error, "原生止损维护失败"),
   });
   nativeProtectionScheduler.start({ runImmediately: true });
+  if (!manual && quantEnvironment().id.startsWith("binance:testnet:")) {
+    executionAuditScheduler = coordinatorScheduler({
+      name: "demo-execution-audit", intervalMs: 300_000,
+      task: async () => {
+        const report = await auditDemoExecution(quantDb,createExchangeClient());
+        if(!report)return;
+        if(report.status!=="matched" || report.diskWarning) logger.warn(report,"测试网对账或磁盘容量需关注");
+        else logger.info(report,"测试网交易对账完成");
+      },
+      onError: error => logger.error(error,"测试网交易对账异常"),
+    });
+    executionAuditScheduler.start({runImmediately:true});
+  }
   // Order recovery must progress even when account/market snapshot collection fails.
   let lastEquityProtectionSyncMs = 0;
   orderRecoveryScheduler = coordinatorScheduler({
@@ -612,6 +638,8 @@ export function stopRiskCoordinator() {
   nativeProtectionScheduler = null;
   positionExitScheduler?.stop();
   positionExitScheduler = null;
+  executionAuditScheduler?.stop();
+  executionAuditScheduler = null;
   orderRecoveryScheduler?.stop();
   orderRecoveryScheduler = null;
   structureObservationStop?.abort();

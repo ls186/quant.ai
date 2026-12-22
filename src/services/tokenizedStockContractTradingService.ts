@@ -311,7 +311,7 @@ export interface TokenizedStockRestingSyncSummary {
 	actions: Array<{
 		id: string;
 		symbol: string;
-		action: "filled" | "partially_filled" | "cancelled" | "expired" | "error";
+		action: "filled" | "partially_filled" | "cancelled" | "expired" | "rejected" | "error";
 		detail: string;
 	}>;
 }
@@ -3787,6 +3787,7 @@ export async function placeTokenizedStockRestingOrder(
 				});
 				return {
 					success: false,
+					state: placedStatus==="rejected"?"rejected":placedStatus==="expired"?"expired":"cancelled", intentId:clientOrderId,
 					reasonCode: "post_only_rejected",
 					message: `美股被动限价单 ${normalized.symbol} @ ${alignedLimit} 未能挂上盘口 (${placedStatus})，未成交。`,
 				};
@@ -3845,6 +3846,7 @@ export async function placeTokenizedStockRestingOrder(
 			}
 			return {
 				success: false,
+				state: isDefiniteExchangeReject?"rejected":"failed",
 				reasonCode: "resting_submit_failed",
 				message: `美股限价挂单提交失败: ${rawMsg}`,
 			};
@@ -4094,7 +4096,7 @@ export async function syncTokenizedStockRestingOrders(
 					actions.push({
 						id: order.id,
 						symbol: order.symbol,
-						action: "expired",
+						action: parsed.status==="rejected"?"rejected":parsed.status==="expired" || nowMs>=Date.parse(order.expiresAt)?"expired":"cancelled",
 						detail: `交易所挂单终态关闭 (${parsed.status || "terminal"})`,
 					});
 				}

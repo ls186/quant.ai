@@ -42,6 +42,7 @@ import { globalRiskFormMetadata } from "../config/globalRiskForm";
 import { validateGlobalRiskUpdate, validateSwingStopConfig, SWING_STOP_CONFIG_KEYS } from "../config/globalRiskValidation";
 import { createQuantEventRoutes } from "./quantEventRoutes";
 import { manualReceipts, manualTradePath } from "./manualReceipts";
+import { readAuditHealth } from "../services/demoExecutionAudit";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
@@ -1863,6 +1864,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				safetyMode,
 				effectiveSafetyMode: effectiveAccountSafetyMode(safetyMode, persistentAccountHalt),
 				accountHalt: persistentAccountHalt,
+				auditHealth: await readAuditHealth(dbClient,persistentAccountHalt).catch(()=>null),
 				nativeProtectionFailure: await getNativeProtectionFailure(dbClient, persistentAccountHalt),
 				protectedRecoveryPreview,
 				protectedRecoveryPhrase: PROTECTED_HALT_RECOVERY_PHRASE,

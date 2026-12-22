@@ -345,6 +345,7 @@ window.QuantEnglish = Object.freeze({
     "周期评估": "Cycle evaluation",
     "持仓复核": "Position verification",
     "挂单中": "Resting",
+    "挂单到期 · 未成交": "Expired · No fill",
     "已撤单": "Canceled",
     "部分成交": "Partially filled",
     "已成交": "Filled",

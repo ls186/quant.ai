@@ -105,7 +105,9 @@ try {
                 actions:[{type:'open',symbol:'NVDA',success:true,state:'filled',orderId:'76349296'},
                     {type:'close',symbol:'TSLA',success:true,state:'filled',source:'native_take_profit',orderId:'76349297'},
                     {type:'close',symbol:'QQQ',success:false,state:'reconciling',message:'成交待核验'},
-                    {type:'place_limit',symbol:'AAPL',success:true,state:'open',orderId:'76349298'}]}];
+                    {type:'place_limit',symbol:'AAPL',success:true,state:'open',orderId:'76349298'}]},
+                {status:'expired',session:'regular',executionMode:'testnet',asOf:new Date().toISOString(),
+                 actions:[{type:'place_limit',symbol:'PLTR',success:false,state:'expired',orderId:'130876322'}]}];
             document.dispatchEvent(new Event('quant:locale'));
         });
         const card=page.locator('#equity-cycles-list');
@@ -114,7 +116,17 @@ try {
         console.log(await card.innerText());
         assert.match(await card.innerText(),lang==='zh-CN'?/待核验/:/Reconciling/);
         assert.match(await card.innerText(),lang==='zh-CN'?/原生止盈已成交/:/Exchange take-profit filled/);
+        assert.match(await card.innerText(),lang==='zh-CN'?/挂单到期 · 未成交/:/Expired · No fill/);
         await card.screenshot({path:'reports/r7-'+lang+'.png'});
+        await card.evaluate(e=>{
+            const items=e.querySelectorAll('details.equity-cycle-item');
+            items[0].open=false;
+            items[1].open=true;
+            e.scrollTop=e.scrollHeight;
+        });
+        assert.match(await card.innerText(),/PLTR/);
+        await page.waitForTimeout(350);
+        await card.screenshot({path:'reports/demo-expiry-'+lang+'.png'});
         await page.evaluate(()=>document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]').click());
         const detail=page.locator('#portfolio-history > details').first();
         await detail.waitFor();

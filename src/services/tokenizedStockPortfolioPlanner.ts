@@ -321,7 +321,7 @@ export interface UsEquityPortfolioCycleRecord {
 	environment: string;
 	executionMode: string;
 	session: string;
-	status: "executed" | "partial" | "reconciling" | "resting" | "wait" | "hold" | "blocked" | "failed";
+	status: "executed" | "partial" | "reconciling" | "resting" | "expired" | "cancelled" | "unfilled" | "rejected" | "wait" | "hold" | "blocked" | "failed";
 	model: string;
 	usage: Record<string, unknown> | null;
 	snapshot: UsEquityPortfolioSnapshot | null;
@@ -2318,8 +2318,8 @@ export async function runUsEquityPortfolioCycle(options: {
 		actions.push({
 			type: ra.action === "filled" || ra.action === "partially_filled" ? "open" : "cancel_limit",
 			symbol: ra.symbol,
-			orderId: ra.id,intentId:ra.id,state:ra.action==="error"?"reconciling":ra.action==="expired"?"cancelled":ra.action,
-			success: ra.action !== "error",
+			orderId: ra.id,intentId:ra.id,state:ra.action==="error"?"reconciling":ra.action,
+			success: ra.action !== "error" && ra.action !== "rejected",
 			message: ra.detail,
 		});
 	}
@@ -2704,7 +2704,7 @@ export async function getUsEquityPerformanceSummary(): Promise<UsEquityPerforman
 		})),
 		listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => []),
 	]);
-	const counts = { partial:0,reconciling:0,resting:0,executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
+	const counts = { expired:0,cancelled:0,unfilled:0,rejected:0,partial:0,reconciling:0,resting:0,executed: 0, wait: 0, hold: 0, blocked: 0, failed: 0 };
 	for (const c of cycles) {
 		if (c.status in counts) counts[c.status as keyof typeof counts] += 1;
 	}
