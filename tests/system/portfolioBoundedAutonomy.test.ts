@@ -1,4 +1,7 @@
 import "./helpers/offlineTrading.mjs";
+import "./helpers/verifiedBinance";
+import {quantDb} from "../../src/quant/storage";
+import {assertWinningAdd} from "../../src/portfolio/autonomy";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +25,12 @@ Object.assign(process.env, {
   TRADING_STRATEGY: "ai-autonomous",
 });
 
+await quantDb.executeMultiple(CREATE_TABLES_SQL);
+process.env.TRADING_SYMBOLS="SOL";
+const short={entry:100,side:"short",stop:105} as const;
+assertWinningAdd(short,94.99,95);
+assert.throws(()=>assertWinningAdd(short,94.99,95.001),/add_profit_below_1r/);
+assert.throws(()=>assertWinningAdd(short,0,94),/price_changed/);
 const hour = 3600_000;
 const now = Date.now();
 
@@ -187,6 +196,16 @@ function makeAccount(held: number) {
     exitPermission: { strategy: "ai-autonomous", allowed: true },
   });
 
+  for (const [mark,reduce,close] of [[104.999,false,false],[105,true,false],[108.999,true,false],[109,true,true]] as const) {
+    const edge=await buildPortfolioSnapshot({environment:quantEnvironment().id,epoch:"ep-1",cycle:"edge",asOf:now,
+      policy:basePolicy,account:makeAccount(1),allowed:["BTC","ETH","SOL"],holdings:[{...solHolding,mark}],
+      orders:[],markets:[makeMarket("BTC",64200),makeMarket("ETH",1980),makeMarket("SOL",mark)],
+      blocks:[],events:[],exitPermission:{strategy:"ai-autonomous",allowed:true}});
+    const controls=edge.holdings[0].profitControls!;
+    assert.equal(controls.canProfitReduce,reduce);
+    assert.equal(controls.canProfitClose,close);
+    if (!reduce) assert(!controls.addOption);
+  }
   const sol = snap.holdings.find((h) => h.symbol === "SOL")!;
   const eth = snap.holdings.find((h) => h.symbol === "ETH")!;
   const btc = snap.holdings.find((h) => h.symbol === "BTC")!;
@@ -270,7 +289,8 @@ function makeAccount(held: number) {
 }
 
 // 2. End-to-end execution: tighten_stop AND pyramid add (atomically tightening native stop)
-{
+for (const scenario of ["normal","stop-race","pause-race","closed","pullback","late-pullback","read-failure"]) {
+  const now=Date.now();
   const file = join(mkdtempSync(join(tmpdir(), "portfolio-autonomy-")), "test.db").replaceAll("\\", "/");
   const db = createClient({ url: `file:${file}` });
   await db.executeMultiple(CREATE_TABLES_SQL);
@@ -335,6 +355,7 @@ function makeAccount(held: number) {
     timestamp: now - 3 * hour,
   }];
   const stops = mockNativeStops("stop-1");
+  let injected=false, adding=false, addQuotes=0, failRead=scenario==="read-failure";
   const client: any = {
     ...stops,
     getPositions: async () => [
@@ -342,10 +363,27 @@ function makeAccount(held: number) {
     ],
     getFuturesAccount: async () => ({ total: 5000, available: 4000, unrealisedPnl: 32 }),
     getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.1, orderSizeMin: 0.1, orderSizeMax: 10000, marketOrderSizeMax: 10000, minNotional: 5, priceTick: 0.01 }),
-    getOrderBook: async () => ({ bids: [{ p: "107.99", s: "500" }], asks: [{ p: "108.01", s: "500" }], exchangeTimestamp: Date.now() }),
+    getOrderBook: async () => {
+      if(!injected && ["stop-race","pause-race","closed"].includes(scenario)){
+        injected=true;
+        const other=createClient({url:"file:"+file});
+        try {
+          const change=scenario==="stop-race"?"stop_loss=103":scenario==="closed"?"quantity=0":"intent_note=json_object('manualProtection',json_object('pauseAutoManage',json('true')))";
+          await other.execute({sql:"UPDATE positions SET "+change+" WHERE position_uid=?",args:[uid]});
+        } finally {other.close();}
+      }
+      if(adding) addQuotes++;
+      const drop=adding && (scenario==="pullback" || scenario==="late-pullback" && addQuotes>=2);
+      return { bids:[{p:drop?"104.999":"107.99",s:"500"}],asks:[{p:drop?"105.01":"108.01",s:"500"}],exchangeTimestamp:Date.now() };
+    },
     getFuturesTicker: async () => ({ last: "108", markPrice: "108" }),
-    getPendingOrderRisk: async () => [],
+    getPendingOrderRisk: async () => {
+      if(failRead && remoteQty>4 && (await db.execute("SELECT 1 FROM quant_order_intents WHERE status='completed'")).rows.length)
+        throw Error("post_fill_timeout");
+      return [];
+    },
     placeOrder: async (req: any) => {
+      await req.beforeSend?.();
       const id = String(++lastOrderId);
       const qty = Math.abs(Number(req.size));
       const fillPrice = 108.01;
@@ -466,6 +504,13 @@ function makeAccount(held: number) {
       () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
     );
     assert.equal(out.completed, true);
+    if (injected) {
+      const current=(await db.execute("SELECT stop_loss,quantity FROM positions")).rows[0];
+      assert.equal(Number(current.stop_loss),scenario==="stop-race"?103:95);
+      assert.equal((await db.execute("SELECT status FROM ai_portfolio_actions WHERE action='tighten_stop'")).rows[0].status,"rejected");
+      db.close();
+      continue;
+    }
     const updatedRow = (await db.execute({ sql: "SELECT stop_loss FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
     assert.equal(Number(updatedRow.stop_loss), 100.12);
     const act = (await db.execute({ sql: "SELECT status, receipt FROM ai_portfolio_actions WHERE cycle_id=? AND target=?", args: [snap.snapshotId, `position:${uid}`] })).rows[0];
@@ -476,6 +521,7 @@ function makeAccount(held: number) {
 
   // 2b. Execute pyramid add (half scale) -> updates qty, weighted entry, layer=1, stop_loss tightened!
   {
+    adding=true;
     // Lower stop back to 96 first to verify add atomically tightens stop_loss to >= breakeven (100.12)
     await db.execute({ sql: "UPDATE positions SET stop_loss=96 WHERE position_uid=?", args: [uid] });
     await ensureNativeProtection(db, client);
@@ -556,7 +602,31 @@ function makeAccount(held: number) {
       } as any,
       () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
     );
-    assert.equal(out.completed, true);
+    const checkAction=async()=> (await db.execute("SELECT status,receipt,intent_id FROM ai_portfolio_actions WHERE action='add'")).rows[0];
+    if(scenario.endsWith("pullback")){
+      assert.equal((await checkAction()).status,"rejected");
+      assert.equal(JSON.parse(String((await checkAction()).receipt)).reasonCode,"add_profit_below_1r");
+      assert.equal(lastOrderId,500);
+      db.close();
+      continue;
+    }
+    if(failRead){
+      assert.equal(out.completed,false);
+      const row=await checkAction();
+      assert.equal(row.status,"check_required");
+      const receipt=JSON.parse(String(row.receipt));
+      assert.equal(receipt.state,"filled");
+      assert.equal(receipt.quantity,2);
+      assert.equal(receipt.orderId,"501");
+      assert.equal(receipt.intentId,row.intent_id);
+      const {reconcilePendingPortfolioExits}=await import("../../src/portfolio/recovery");
+      await reconcilePendingPortfolioExits(db,client,env.id);
+      assert.equal((await checkAction()).status,"check_required");
+      failRead=false;
+      await reconcilePendingPortfolioExits(db,client,env.id);
+      await reconcilePendingPortfolioExits(db,client,env.id);
+      assert.equal(lastOrderId,501);
+    }else assert.equal(out.completed,true);
     const act = (await db.execute({ sql: "SELECT status, receipt FROM ai_portfolio_actions WHERE cycle_id=? AND target=?", args: [snap.snapshotId, `position:${uid}`] })).rows[0];
     assert.equal(act.status, "settled", `add action failed: ${JSON.stringify(act)}`);
     const afterPos = (await db.execute({ sql: "SELECT quantity, entry_price, stop_loss, pyramid_layer_index FROM positions WHERE position_uid=?", args: [uid] })).rows[0];

@@ -30,6 +30,7 @@ import { acquireAdmission, portfolioApproval, portfolioExitCheck } from "./admis
 import { readBook, exitPermission } from "./capture";
 import { dayLoss } from "./loss";
 import { allocate, allocateAddition, computePortfolioFallbackTakeProfit } from "./policy";
+import { additionEvidence, assertWinningAdd } from "./autonomy";
 import { adjudicate, type Verdict } from "./planner";
 import {
 	assertRevision,
@@ -613,7 +614,8 @@ export async function executePortfolio(
 				const book = await client.getOrderBook(contract, 5);
 				const bid = Number(book?.bids?.[0]?.p ?? 0);
 				const ask = Number(book?.asks?.[0]?.p ?? 0);
-				const liveMark = bid > 0 && ask >= bid ? (bid + ask) / 2 : p.mark;
+				if (!(bid > 0 && ask >= bid && Number.isFinite(ask))) throw new OrderNotSubmittedError("price_changed");
+				const liveMark = long ? bid : ask;
 				const safelyBuffered = long
 					? tighten.targetStop <= liveMark * 0.9985
 					: tighten.targetStop >= liveMark * 1.0015;
@@ -635,11 +637,28 @@ export async function executePortfolio(
 					});
 					continue;
 				}
-				await db.execute({
-					sql: "UPDATE positions SET stop_loss=? WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0",
-					args: [tighten.targetStop, p.uid],
-				});
-				wroteDb = true;
+				await check(false);
+				// No network I/O inside the writer transaction. Recheck the full fingerprint
+				// after the quote read, including quantity, management flags and protection.
+				const tx = await db.transaction("write");
+				try {
+					const fresh = (await tx.execute({
+						sql: "SELECT * FROM positions WHERE position_uid=? AND source='llm' AND ABS(quantity)>0",
+						args: [p.uid],
+					})).rows[0];
+					if (!fresh || positionFingerprint(fresh) !== tighten.fingerprint ||
+						isPositionAutoManagePaused(fresh.intent_note))
+						throw new OrderNotSubmittedError("portfolio_position_changed");
+					const changed = await tx.execute({
+						sql: "UPDATE positions SET stop_loss=? WHERE position_uid=? AND stop_loss IS ? AND ABS(quantity)>0",
+						args: [tighten.targetStop, p.uid, current.stop_loss],
+					});
+					if (changed.rowsAffected !== 1) throw new OrderNotSubmittedError("portfolio_position_changed");
+					wroteDb = true;
+					await tx.commit();
+				} finally {
+					tx.close();
+				}
 				const { ensureNativeProtection } = await import("../services/nativeProtection");
 				await ensureNativeProtection(db, client);
 				const refreshed = await readBook(db, client, s.environment, s.policy, Date.now());
@@ -735,6 +754,8 @@ export async function executePortfolio(
 			}
 			let admission: Awaited<ReturnType<typeof acquireAdmission>> | undefined;
 			let intentId: string | undefined;
+			let confirmed: Awaited<ReturnType<typeof settlePositionAddition>> | undefined;
+			let linkedIntent = false;
 			try {
 				await check(false);
 				const liveRisk = risk();
@@ -783,6 +804,7 @@ export async function executePortfolio(
 				const ask = Number(ob?.asks?.[0]?.p ?? 0);
 				if (!(bid > 0 && ask >= bid)) throw new OrderNotSubmittedError("price_changed");
 				const long = p.side === "long";
+				assertWinningAdd(p, bid, ask);
 				const liveEntry = long ? ask : bid;
 				const liveSpreadBps = ((ask - bid) * 20000) / (ask + bid);
 				const stopSafe = long
@@ -897,11 +919,34 @@ export async function executePortfolio(
 							tightenStopLoss: add.newStop,
 						},
 					},
-					onPrepared: (id) => {
-						intentId = id;
+					onPrepared: (id) => { intentId = id; },
+					// The journal aborts prepared orders if this link cannot be persisted.
+					beforeSubmit: async () => {
+						if (linkedIntent) return;
+						const linked = await db.execute({
+							sql: "UPDATE ai_portfolio_actions SET intent_id=? WHERE cycle_id=? AND target=? AND action='add' AND status='submitting' AND intent_id IS NULL",
+							args: [intentId!, s.snapshotId, target],
+						});
+						if (linked.rowsAffected !== 1) throw new OrderNotSubmittedError("portfolio_position_changed");
+						linkedIntent = true;
 					},
 					beforeTransport: async () => {
 						await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+						await admission!.check();
+						await check(false);
+						const latest = await client.getOrderBook(contract, 5);
+						const exitBid = Number(latest?.bids?.[0]?.p);
+						const exitAsk = Number(latest?.asks?.[0]?.p);
+						assertWinningAdd(p, exitBid, exitAsk);
+						const fresh = (await db.execute({
+							sql: "SELECT * FROM positions WHERE position_uid=? AND source='llm' AND ABS(quantity)>0",
+							args: [p.uid],
+						})).rows[0];
+						if (!fresh || positionFingerprint(fresh) !== add.fingerprint || isPositionAutoManagePaused(fresh.intent_note))
+							throw new OrderNotSubmittedError("portfolio_position_changed");
+						if ((exitAsk-exitBid)*20000/(exitAsk+exitBid) > s.policy.maxSpreadBps ||
+							(long ? add.newStop > exitBid*0.997 : add.newStop < exitAsk*1.003))
+							throw new OrderNotSubmittedError("price_changed");
 						await admission!.check();
 						await check(false);
 					},
@@ -933,13 +978,15 @@ export async function executePortfolio(
 					managed.orderId,
 					managed.filledSize,
 				);
+				confirmed = fill;
 				const nativeSynced = await finalizePositionAddition(db, client, intent, fill);
 				const afterBook = await readBook(db, client, s.environment, s.policy, Date.now());
 				const afterPos = afterBook.holdings.find((row) => row.uid === p.uid);
 				const addVerified = Boolean(
 					nativeSynced &&
 						afterPos &&
-						afterPos.protected &&
+						afterPos.protected && afterPos.symbol === p.symbol && afterPos.side === p.side &&
+						afterPos.stop && (long ? afterPos.stop >= add.newStop : afterPos.stop <= add.newStop) &&
 						!afterBook.blocks.includes("inventory_mismatch"),
 				);
 				if (!addVerified) {
@@ -953,11 +1000,13 @@ export async function executePortfolio(
 							orderId: managed.orderId,
 							intentId: managed.intentId,
 							scale: add.scale,
+							state: "filled",
+							reasonCode: addVerified ? undefined : "protection_pending",
 							quantity: fill.quantity,
 							price: fill.price,
 							fee: fill.fee,
 							layer: fill.nextLayer,
-							stopPrice: add.newStop,
+							stopPrice: addVerified ? afterPos?.stop : undefined,
 						}),
 						Date.now(),
 						s.snapshotId,
@@ -969,12 +1018,14 @@ export async function executePortfolio(
 					break;
 				}
 			} catch (err) {
-				const pending = intentId
-					? (await pendingQuantOrders(db, p.symbol)).find(
-							(item) => item.client_order_id === intentId,
-						)
+				const evidence = intentId
+					? await additionEvidence(db, s.environment, p.uid, intentId).catch(() => undefined)
 					: undefined;
-				const needsRecon = Boolean(pending && pending.status !== "prepared");
+				const filled = confirmed ? {
+					state: "filled", orderId: confirmed.orderId, quantity: confirmed.quantity,
+					price: confirmed.price, fee: confirmed.fee, layer: confirmed.nextLayer,
+				} : evidence?.fill;
+				const needsRecon = !!filled || (!!intentId && !["prepared","unfilled","aborted"].includes(evidence?.status ?? ""));
 				if (needsRecon) {
 					await latchAccountHalt(db, `unknown_add_order:${p.symbol}:${intentId}`).catch(
 						() => {},
@@ -987,7 +1038,8 @@ export async function executePortfolio(
 						JSON.stringify({
 							intentId,
 							scale: add.scale,
-							reasonCode:
+							...filled,
+							reasonCode: filled ? "protection_pending" :
 								needsRecon
 									? "receipt_pending"
 									: err instanceof Error

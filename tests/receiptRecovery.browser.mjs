@@ -29,7 +29,12 @@ try {
                 plan:null,actions:[],policy:{dailyLoss:299.6,accountLoss:299.6,aiLoss:180,strategyLoss:112.4,riskPercent:1,tradeLoss:10,groupLoss:112.4},
                 totals:{risk:0,aiRisk:0,strategyRisk:0,gross:0,net:0},account:{...cycle.account,dailyLoss:299.6},
                 candidates:[{id:'btc',quote:{symbol:'BTC',side:'short'},budget:{ok:false,reason:'daily'},groupUsed:0}]};
-            return route.fulfill({json:{success:true,policy:{mode:'execute'},cycles:[cycle,blocked]}});
+            const added={...cycle,id:'e'.repeat(64),status:'check_required',
+                holdings:[{uid:'p',symbol:'SOL',side:'long',entry:100,mark:108,quantity:4,owner:'ai',manageable:true,protected:true,stop:95}],
+                plan:{...cycle.plan,reviews:[{positionUid:'p',action:'add'}]},
+                actions:[{target:'position:p',action:'add',status:'check_required',receipt:{
+                    orderId:'501',state:'filled',quantity:2,price:108.01,reasonCode:'protection_pending'}}]};
+            return route.fulfill({json:{success:true,policy:{mode:'execute'},cycles:[cycle,blocked,added]}});
         }
         if(url.pathname==='/api/features')return route.fulfill({json:{tokenizedStockModule:true}});
         if(url.pathname.endsWith('/reduce')){
@@ -147,6 +152,15 @@ try {
         await lossArea.evaluate(el=>el.scrollIntoView({block:'center'}));
         await page.waitForTimeout(500);
         await lossArea.screenshot({path:'reports/day-loss-'+lang+'.png'});
+        if(lang==='en-US') await page.setViewportSize({width:390,height:1450});
+        const added=page.locator('#portfolio-history > details').nth(2);
+        await added.evaluate(el=>{el.open=true;el.scrollIntoView({block:'center',behavior:'instant'});});
+        await page.waitForTimeout(400);
+        const receipt=await added.innerText();
+        assert.match(receipt,lang==='zh-CN'?/持仓保护待核验/:/Protection pending verification/i);
+        assert.match(receipt,lang==='zh-CN'?/已成交/:/filled/i);
+        assert.doesNotMatch(receipt,/已拒绝|rejected/i);
+        await added.screenshot({path:'reports/ai-add-'+lang+'.png'});
         await page.evaluate(()=>document.getElementById('tokenized-equities-tab').click());
     }
     assert.deepEqual(errors,[]);

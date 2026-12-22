@@ -23,6 +23,7 @@ import {
 	summarize,
 } from "./policy";
 
+import { initialRiskDistance } from "./autonomy";
 export type StopTightenTier = "breakeven" | "lock_0_5r" | "lock_1r" | "structure";
 export type StopTightenTarget = {
 	tier: StopTightenTier;
@@ -633,19 +634,9 @@ export async function buildPortfolioSnapshot(
 			// Compute bounded-autonomy profit management & pyramiding options for manageable AI positions.
 			let profitControls: HoldingProfitControls | undefined;
 			if (manageable && f) {
-				const thesisRisk =
-					p.thesis && Number.isFinite(p.thesis.invalidAt)
-						? sign * (p.entry - p.thesis.invalidAt)
-						: 0;
-				const stopRisk =
-					typeof p.stop === "number" && Number.isFinite(p.stop)
-						? sign * (p.entry - p.stop)
-						: 0;
-				const initialRiskDist = thesisRisk > 0 ? thesisRisk : stopRisk;
+				const initialRiskDist = initialRiskDistance(p);
 				if (initialRiskDist > 0) {
-					const unrealizedR = Number(
-						((sign * (p.mark - p.entry)) / initialRiskDist).toFixed(2),
-					);
+					const unrealizedR = sign * (p.mark - p.entry) / initialRiskDist;
 					const canProfitReduce =
 						unrealizedR >= 1.0 &&
 						sinceLastReduceMs >= 2 * hour &&

@@ -1,3 +1,4 @@
+import { additionEvidence } from "./autonomy";
 import {nativeExitReceipt} from "../services/nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -543,9 +544,9 @@ export async function reconcilePendingPortfolioExits(
 	);
 	if (!tables.has("ai_portfolio_actions") || !tables.has("ai_portfolio_cycles")) return;
 	const pendingExits = (await db.execute({
-		sql: `SELECT a.cycle_id,a.target,a.receipt,a.intent_id,a.status
+		sql: `SELECT a.cycle_id,a.target,a.receipt,a.intent_id,a.status,a.action
 		      FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON c.id=a.cycle_id
-		      WHERE c.environment=? AND a.target LIKE 'position:%' AND a.action IN ('close','reduce')
+		      WHERE c.environment=? AND a.target LIKE 'position:%' AND a.action IN ('close','reduce','add')
 		      AND c.status='check_required' AND a.status IN ('submitting','check_required')`,
 		args:[env],
 	})).rows;
@@ -553,6 +554,14 @@ export async function reconcilePendingPortfolioExits(
 	const { readBook } = await import("./capture");
 	const { defaults } = await import("./policy");
 	for (const row of pendingExits) {
+		if (row.action === "add") {
+			await reconcileAdditionReceipt(db, env, row, async uid => {
+				const book = await readBook(db, client, env, defaults, Date.now());
+				if (book.blocks.includes("inventory_mismatch")) return;
+				return book.holdings.find(h => h.uid === uid && h.protected);
+			}).catch(() => { /* Leave the action pending until the journal and protection agree. */ });
+			continue;
+		}
 		await reconcileExitReceipt(db, env, row, async uid => {
 			await ensureNativeProtection(db, client);
 			const book = await readBook(db, client, env, defaults, Date.now());
@@ -617,8 +626,32 @@ export async function reconcileExitReceipt(
 	if (!Number.isFinite(quantity) || quantity <= 0 || (receipt.quantity != null && !(native && receipt.quantity===0) &&
 		(!Number.isFinite(Number(receipt.quantity)) || Math.abs(Number(receipt.quantity)-quantity)>quantity*1e-8))) return;
 	if (!await protectedBook(uid)) return;
-	const now = Date.now();
 	const evidence = JSON.stringify({...receipt,...native,reasonCode:native?undefined:receipt.reasonCode,orderId,quantity,price:trade.price,fee:trade.fee,pnl:trade.pnl});
+	await settleVerifiedAction(db,env,row,evidence);
+}
+
+async function reconcileAdditionReceipt(
+	db:Client, env:string, row:Record<string,unknown>,
+	protectedHolding:(uid:string)=>Promise<Pick<import("./snapshot").Holding,"symbol"|"side"|"stop">|undefined>,
+) {
+	const uid=String(row.target).slice("position:".length);
+	const receipt=JSON.parse(String(row.receipt || "{}"));
+	const intentId=String(row.intent_id || receipt.intentId || "");
+	if (!uid || !intentId || (receipt.intentId && receipt.intentId!==intentId)) return;
+	const result=await additionEvidence(db,env,uid,intentId);
+	if (result?.status!=="completed" || !result.fill || !(result.stop>0) ||
+		(receipt.orderId && String(receipt.orderId)!==result.fill.orderId) ||
+		(receipt.quantity!=null && Number(receipt.quantity)!==result.fill.quantity)) return;
+	const holding=await protectedHolding(uid);
+	if (!holding || holding.symbol!==result.symbol || holding.side!==result.side || !holding.stop ||
+		(holding.side==="long" ? holding.stop<result.stop : holding.stop>result.stop)) return;
+	await settleVerifiedAction(db,env,row,JSON.stringify({...receipt,...result.fill,intentId,
+		stopPrice:holding.stop,reasonCode:undefined}));
+}
+
+async function settleVerifiedAction(db:Client,env:string,row:Record<string,unknown>,evidence:string) {
+	const cycle=String(row.cycle_id),target=String(row.target);
+	const now=Date.now();
 	await db.batch([{
 		sql: `UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=?
 		      WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ? AND receipt IS ?`,

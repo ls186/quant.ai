@@ -136,6 +136,8 @@
 		invalid_portfolio_event:"扫描事件已过期或无效",
 		keep:"保留", cancel:"撤单", reprice:"撤单后重新评估", hold:"持有", reduce:"减仓", close:"平仓",
 		tighten_stop:"收紧止损", add:"浮盈加仓",
+		protection_pending:"持仓保护待核验", add_profit_below_1r:"浮盈不足 1R，已取消加仓",
+		portfolio_position_changed:"持仓已变化，请重新评估",
 		breakeven:"保本位", lock_0_5r:"锁+0.5R", lock_1r:"锁+1R",
 		portfolio_profit_take:"浮盈分批止盈", portfolio_profit_close:"高浮盈主动全平",
 		stop_not_tighter:"止损未收紧", stop_unverified:"止损未核验", execution_busy:"执行锁正忙",
@@ -519,6 +521,11 @@
 			const tags=[
 				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed"].includes(act.status)?"is-danger":["uncertain","check_required"].includes(act.status)?"is-warn":"is-cyan",text:label(act.status==="settled" && ["reduce","close"].includes(act.action) ? "filled" : act.status),raw:act.status},
 			];
+			if(act.action==="add" && r.state==="filled" && Number(r.quantity)>0 && r.orderId && ["settled","check_required"].includes(act.status)){
+				tags[0]={cls:"is-ok",text:label("filled"),raw:"filled"};
+				if(act.status==="check_required" && r.reasonCode!=="protection_pending")
+					tags.push({cls:"is-warn",text:label("check_required")});
+			}
 			if(act.status==="settled" && r.intentState==="unfilled" && ["native_stop","native_take_profit"].includes(r.source)){
                 tags[0].text=window.tradeReceiptLabel("filled",r.source);
                 tags.push({cls:"is-muted",text:text("本地请求未成交")});
