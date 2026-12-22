@@ -2482,7 +2482,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					if (matchingEx.length === 0) {
 						let exitPrice = position.stopLoss || markPrice || position.entryPrice;
 						let closeSource = "exchange_external_close";
-						let stopOrderId = position.nativeStopOrderId || undefined;
+						let stopOrderId: string | undefined;
 						if (position.nativeStopOrderId) {
 							const stopDetail = await client.getProtectiveStop?.(position.contract, position.nativeStopOrderId);
 							if (!stopDetail || stopDetail.unresolvedTrigger || stopDetail.active)
@@ -2495,7 +2495,23 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 									Math.abs(stopDetail.execution.quantity - position.quantity) > 1e-8 * position.quantity)
 									await rejectStopMismatch(position.contract);
 								closeSource = "native_stop_triggered";
-								stopOrderId = stopDetail.execution.orderId || stopOrderId;
+								stopOrderId = stopDetail.execution.orderId;
+							}
+						}
+						const nativeTpOrderId = typeof position.metadata?.nativeTpOrderId === "string"
+							? position.metadata.nativeTpOrderId.trim()
+							: "";
+						if (!stopOrderId && nativeTpOrderId && typeof client.getProtectiveStop === "function") {
+							const tpDetail = await client.getProtectiveStop(position.contract, nativeTpOrderId);
+							if (tpDetail && (tpDetail.unresolvedTrigger || tpDetail.active))
+								throw new Error("等待原生止盈单终态，暂不结算");
+							if (tpDetail?.execution) {
+								if (tpDetail.side !== position.side || tpDetail.contract !== position.contract ||
+									tpDetail.id !== nativeTpOrderId || !tpDetail.execution.orderId || !(tpDetail.execution.quantity > 0) ||
+									Math.abs(tpDetail.execution.quantity - position.quantity) > 1e-8 * position.quantity)
+									await rejectStopMismatch(position.contract);
+								closeSource = "native_take_profit";
+								stopOrderId = tpDetail.execution.orderId;
 							}
 						}
 						let closeFills: Array<Record<string, any>> = [];
@@ -2544,8 +2560,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 									await rejectStopMismatch(position.contract);
 								if (new Set(recentCloseFills.map(f => f.id)).size !== recentCloseFills.length)
 									throw new Error("美股平仓成交编号重复，暂不结算");
-								if (closeSource === "native_stop_triggered" && recentCloseFills.some(f => String(f.orderId) !== stopOrderId))
-									throw new Error("等待原生止损子订单完整成交，暂不结算");
+								if ((closeSource === "native_stop_triggered" || closeSource === "native_take_profit") && recentCloseFills.some(f => String(f.orderId) !== stopOrderId))
+									throw new Error("等待原生保护子订单完整成交，暂不结算");
 								if (position.nativeStopOrderId && Math.abs(totalQty - position.quantity) > 1e-8 * position.quantity)
 									throw new Error("等待受保护持仓的完整平仓成交，暂不结算");
 								if (totalQty > 0) {
@@ -2557,14 +2573,10 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						}
 						if (position.nativeStopOrderId && !closeFills.length)
 							throw new Error("等待受保护持仓的完整平仓成交，暂不结算");
-						const reconPnl = computeTokenizedClosePnl({
-							side: position.side,
-							entryPrice: position.entryPrice,
-							exitPrice,
-							quantity: recordedQuantity,
-							multiplier: quantoMultiplier,
-							fills: closeFills,
-						});
+						const fillOrderIds = [...new Set(closeFills.map((f) => String(f.orderId || "").trim()).filter(Boolean))];
+						if (!stopOrderId && fillOrderIds.length === 1) {
+							stopOrderId = fillOrderIds[0];
+						}
 						const ts = new Date(nowMs).toISOString();
 						const tx = await dbClient.transaction("write");
 						try {
@@ -2575,32 +2587,56 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 								args: [exitPrice, ts, position.positionId, position.quantity],
 							});
 							if (changed.rowsAffected === 1) {
-								await insertTokenizedTrade(tx, {
-									positionId: position.positionId,
-									timestamp: ts,
-									symbol: position.symbol,
-									contract: position.contract,
-									side: position.side,
-									type: "close",
-									quantity: recordedQuantity,
-									price: exitPrice,
-									marginUsdt: position.marginUsdt,
-									notionalUsdt: recordedQuantity * exitPrice * quantoMultiplier,
-									leverage: position.leverage,
-									source: closeSource,
-									orderId: stopOrderId,
-									idempotencyKey: `eq-reconcile-${position.positionId}`,
-									metadata: {
-										executionMode,
-										executionEnvironment: position.metadata?.executionEnvironment,
-										reconciledFromExchange: true,
-										entryPrice: reconPnl.entryPrice,
-										grossPnl: reconPnl.grossPnl,
-										fee: reconPnl.fee,
-										realizedPnl: reconPnl.realizedPnl,
-										...(closeFills.length ? { fills: closeFills } : {}),
-									},
-								});
+								const groupedByOrder = !stopOrderId && fillOrderIds.length > 1
+									? fillOrderIds.map((oid) => {
+										const groupFills = closeFills.filter((f) => String(f.orderId || "").trim() === oid);
+										const groupQty = addOrderQuantities(groupFills.map((f) => Number(f.quantity)));
+										const groupPrice = groupQty > 0
+											? groupFills.reduce((s, f) => s + Number(f.price) * Number(f.quantity), 0) / groupQty
+											: exitPrice;
+										return { orderId: oid, quantity: groupQty, price: groupPrice, fills: groupFills };
+									})
+									: [{ orderId: stopOrderId, quantity: recordedQuantity, price: exitPrice, fills: closeFills }];
+								for (let idx = 0; idx < groupedByOrder.length; idx++) {
+									const chunk = groupedByOrder[idx];
+									const reconPnl = computeTokenizedClosePnl({
+										side: position.side,
+										entryPrice: position.entryPrice,
+										exitPrice: chunk.price,
+										quantity: chunk.quantity,
+										multiplier: quantoMultiplier,
+										fills: chunk.fills,
+									});
+									const share = recordedQuantity > 0 ? chunk.quantity / recordedQuantity : 1;
+									await insertTokenizedTrade(tx, {
+										positionId: position.positionId,
+										timestamp: ts,
+										symbol: position.symbol,
+										contract: position.contract,
+										side: position.side,
+										type: "close",
+										quantity: chunk.quantity,
+										price: chunk.price,
+										marginUsdt: position.marginUsdt * share,
+										notionalUsdt: chunk.quantity * chunk.price * quantoMultiplier,
+										leverage: position.leverage,
+										source: closeSource,
+										orderId: chunk.orderId,
+										idempotencyKey: idx === 0
+											? `eq-reconcile-${position.positionId}`
+											: `eq-reconcile-${position.positionId}-${chunk.orderId}`,
+										metadata: {
+											executionMode,
+											executionEnvironment: position.metadata?.executionEnvironment,
+											reconciledFromExchange: true,
+											entryPrice: reconPnl.entryPrice,
+											grossPnl: reconPnl.grossPnl,
+											fee: reconPnl.fee,
+											realizedPnl: reconPnl.realizedPnl,
+											...(chunk.fills.length ? { fills: chunk.fills } : {}),
+										},
+									});
+								}
 							}
 							await tx.commit();
 						} finally {

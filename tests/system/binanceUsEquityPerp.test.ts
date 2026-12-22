@@ -567,6 +567,64 @@ try {
 		reconTrade && typeof reconTrade.metadata?.realizedPnl === "number" && Number(reconTrade.metadata?.realizedPnl) < 0,
 		`Reconciled stop close trade must persist negative realizedPnl: ${JSON.stringify(reconTrade?.metadata)}`,
 	);
+	assert.equal(reconTrade?.source, "native_stop_triggered");
+	assert.equal(reconTrade?.orderId, "child", "Reconciled stop close trade must record execution orderId, not algo stop id");
+
+	// 7b. Native take-profit close reconciliation: when SL expired without execution and TP triggered,
+	// trade must record source='native_take_profit' and the actual TP execution orderId (never the expired SL algo id).
+	const openForTpTest = await tradingService.executeTokenizedStockContractOpen(
+		{
+			symbol: "NVDAUSDT",
+			side: "long",
+			leverage: 2,
+			marginUsdt: 60,
+			confidence: 0.88,
+			stopLoss: 184.5,
+			takeProfit: 205,
+			market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
+			session: classifyTokenizedStockSession(new Date(fixedNow)),
+			idempotencyKey: "nvda-open-tp-reconcile-1",
+		},
+		{ client: execClient },
+	);
+	assert.equal(openForTpTest.success, true, openForTpTest.message);
+	const tpGuarded = openForTpTest.position!;
+	const fakeTpAlgoId = "algo-tp-100099";
+	await db.execute({
+		sql: "UPDATE tokenized_stock_contract_positions SET metadata_json = json_set(COALESCE(metadata_json,'{}'), '$.nativeTpOrderId', ?) WHERE position_id = ?",
+		args: [fakeTpAlgoId, tpGuarded.positionId],
+	});
+	exchangeQty = 0;
+	const tpReconActions = await tradingService.syncTokenizedStockPositionProtections({
+		client: {
+			...execClient,
+			getPositions: async () => [],
+			getProtectiveStop: async (_contract: string, id: string) =>
+				id === tpGuarded.nativeStopOrderId
+					? {
+						id, contract: tpGuarded.contract, active: false,
+						side: tpGuarded.side, triggerPrice: tpGuarded.stopLoss!, markPrice: true, stopMarket: true,
+						closeAll: true, reduceOnly: true, expiresAt: null,
+					}
+					: {
+						id, contract: tpGuarded.contract, active: false,
+						side: tpGuarded.side, triggerPrice: 205, markPrice: true, stopMarket: false,
+						closeAll: true, reduceOnly: true, expiresAt: null,
+						execution: { orderId: "exec-tp-143270068", clientOrderId: "tp", quantity: tpGuarded.quantity, triggeredAt: fixedNow + 2000 },
+					},
+			getExecutionFills: async () => [{
+				id: "tp-fill-1", orderId: "exec-tp-143270068", contract: tpGuarded.contract, positionSide: "long" as const,
+				side: "sell" as const, quantity: tpGuarded.quantity, price: 205, fee: 0.02, feeCurrency: "USDT", timestamp: Date.parse(tpGuarded.openedAt) + 2001,
+			}],
+		},
+		nowMs: fixedNow + 180_000,
+	});
+	assert.equal(tpReconActions.some((a) => a.action === "external_stop_reconciled"), true);
+	const afterTpState = await tradingService.getTokenizedStockContractState({ tradesLimit: 10 });
+	const tpTrade = afterTpState.trades.find((t) => t.idempotencyKey === `eq-reconcile-${tpGuarded.positionId}`);
+	assert.equal(tpTrade?.source, "native_take_profit", "Triggered native TP must record source='native_take_profit'");
+	assert.equal(tpTrade?.orderId, "exec-tp-143270068", "Triggered native TP must record real execution orderId, never expired SL algo id");
+	assert.ok(typeof tpTrade?.metadata?.realizedPnl === "number" && Number(tpTrade.metadata.realizedPnl) > 0);
 
 	// 8. US Equity Post-Only (GTX) resting limit order lifecycle (dry_run fill + expiry + AI limit/orderReviews adjudication)
 	setRuntimeConfigOverrides({
