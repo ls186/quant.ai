@@ -1,5 +1,6 @@
 import { captureQuantEntryCompatibility } from "./entryAdmission";
 import { assertMinuteScalpTiming } from "./minuteScalp";
+import { assertRangeMakerQuote, assertRangeMakerSignal, guardedRangeMaker } from "./rangeMakerGuard";
 import type {QuantEntryEstimate} from './entryEstimate';
 import {assertQuantSignalConfigRevision,type QuantSignalConfig} from './signalConfig';
 import {assertQuantEstimateOrder,assertQuantEstimateInputs,assertQuantQuoteFresh,refreshQuantEntryEstimate} from './entryEstimate';
@@ -40,6 +41,7 @@ export const quantExecutionContext = new AsyncLocalStorage<{
 export function assertQuantEntryAllowed() {
 	const context=quantExecutionContext.getStore();
   if(context) assertMinuteScalpTiming(context.signal, Date.now(), context.entryEstimate?.reference.receivedAt);
+  if(context) assertRangeMakerSignal(context.signal, context.config);
   if(context?.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
   if(context?.entryPreparationEstimate) assertQuantEstimateInputs(context.entryPreparationEstimate,context.signal,context.config,riskConfigRevision());
   if(context?.entryEstimate) assertQuantEstimateInputs(context.entryEstimate,context.signal,context.config,riskConfigRevision());
@@ -117,6 +119,12 @@ export async function validateQuantExecution(
     if (order.type !== "limit" || order.tif !== "gtx" || !Number.isFinite(order.price) || order.price! <= 0)
       throw new QuantEntryBlockedError("quant_entry_plan_changed", "Binance 被动 Maker 单需要已核验的 GTX 限价", {});
     quantEntryPlan(signal, config, order.price!, "budget_estimate");
+    assertRangeMakerQuote(signal, config, {
+      reference: result.executable!, requestedAt: quoteRequestedAt,
+      exchangeTimestamp: result.quoteTiming.exchangeTimestamp, limit: order.price!,
+      priceTick: Number(info.priceTick ?? info.tickSize ?? info.price_tick),
+      offsetBps: Number(context.entryPreparationEstimate?.order.makerOffsetBps),
+    });
   } else if (order && signal.entryCostMode === "maker") {
     throw new QuantEntryBlockedError(
       "quant_maker_entry_unavailable",
@@ -134,7 +142,8 @@ export async function validateQuantExecution(
 	assertQuantEnvironment(config.execution, context.environmentId);
   if(context.entryPreparationEstimate) {
     const refreshed=refreshQuantEntryEstimate(context.entryPreparationEstimate,signal,config,result.executable!,quoteRequestedAt,
-      Number(info.priceTick??info.tickSize??info.price_tick),riskConfigRevision());
+      Number(info.priceTick??info.tickSize??info.price_tick),riskConfigRevision(),
+      guardedRangeMaker(signal,config)?result.quoteTiming.exchangeTimestamp:null);
     if(order) assertQuantEstimateOrder(refreshed,order,Number(info.priceTick??info.tickSize??info.price_tick));
     context.entryPreparationEstimate=refreshed;
   }

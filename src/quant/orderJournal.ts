@@ -34,6 +34,7 @@ import {recordStructureReviewSettlement} from './structureReviewSettlement';
 import type {QuantEntryEstimate} from './entryEstimate';
 import type {EntryTimingSnapshot} from './entryTiming';
 import {assertQuantQuoteFresh} from './entryEstimate';
+import {assertFrozenRangeMaker} from './rangeMakerGuard';
 import {assertQuantSignalConfigRevision,type QuantSignalConfig} from './signalConfig';
 import type {QuantOrderBudget} from './orderBudget';
 import { assertLegacyCloseEnvironment, validateLegacyClose, type LegacyClosePlan } from './legacyCloseSettlement';
@@ -277,6 +278,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
   try { await checkSubmission(); }
   catch (error) { await updateQuantOrder(db, id, "aborted", undefined, String(error)); throw error; }
   try {
+    const request: QuantOrderRequest = JSON.parse(row.request_json);
     const beforeSend = async () => {
       await checkSubmission();
       if(row.action==='open'&&context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
@@ -303,6 +305,8 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         assertEnvironment(row.execution, row.environment);
         if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
+        if (context.signal && context.config && !context.positionAddition)
+          assertFrozenRangeMaker(context.signal, context.config, context.entryEstimate, request);
         if (Date.now() >= expiresAt!) throw new Error("量化信号已过期，禁止发送开仓请求");
       }
     };
@@ -314,7 +318,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         parentIntentId:context.parentOrderIntentId},
       guardQuote: {strategy:context.signal?.strategy ?? (typeof context.position?.strategy==='string'?context.position.strategy:undefined),referenceAt:context.entryEstimate?.reference.receivedAt,
         maxAgeMs:context.entryEstimate?.reference.maxAgeMs,estimateHash:context.entryEstimate?.hash}},
-      () => client.placeOrder({...JSON.parse(row.request_json), beforeSend}));
+      () => client.placeOrder({...request, beforeSend}));
     if (!result?.id) throw new Error("交易所未返回订单 ID，需按客户端标识核对");
     if (result.submissionReceipt !== undefined)
       await saveSubmissionReceipt(db, {...row, order_id: exchangeIdentifier(result.id)}, result.submissionReceipt);

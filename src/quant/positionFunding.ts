@@ -1,3 +1,4 @@
+import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { tradingErrorMessage } from "../utils/tradingErrorMessage";
@@ -10,6 +11,7 @@ import { initQuantStorage } from "./storage";
 import { createLogger } from "../utils/loggerUtils";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import { inspectPositionFundingEvidence } from "./positionFundingEvidence";
+import { EQUITY_FUNDING_PREFIX, readEquityFundingFills } from "./equityPositionFunding";
 
 const logger = createLogger({ name: "position-funding", level: "info" });
 
@@ -26,10 +28,19 @@ type MatchResult = ReturnType<typeof matchBinancePositionFunding | typeof matchO
 type ExchangeEvidence = { protocol: 1; statement: OkxPositionStatement; accountFills: ExecutionFill[] } |
   { protocol: 2; window: Omit<BinancePositionFundingWindow, "observedAt">; accountFills: ExecutionFill[] };
 const inFlight = new WeakMap<Client, Map<string, Promise<MatchResult>>>();
-const localFills = (db: Pick<Client, "execute">, environment: string, uid: string) => db.execute({
-  sql: "SELECT * FROM quant_exchange_fills WHERE environment=? AND position_uid=? ORDER BY contract,fill_id",
-  args: [environment, uid],
-});
+async function localFills(db: Pick<Client, "execute">, environment: string, uid: string) {
+  if (uid.startsWith(EQUITY_FUNDING_PREFIX)) return readEquityFundingFills(db, environment, uid);
+  return (await db.execute({
+    sql: "SELECT * FROM quant_exchange_fills WHERE environment=? AND position_uid=? ORDER BY contract,fill_id",
+    args: [environment, uid],
+  })).rows;
+}
+
+// readEquityFundingFills already requires an explicit CLOSED position with zero quantity.
+async function activePositions(db: Pick<Client, "execute">, uid: string) {
+  if (uid.startsWith(EQUITY_FUNDING_PREFIX)) return [];
+  return (await db.execute({ sql: "SELECT quantity FROM positions WHERE position_uid=?", args: [uid] })).rows;
+}
 
 /** Reconcile a complete, exclusively owned position without rewriting trade PnL. */
 export async function reconcilePositionFunding(db: Client, client: FundingClient, positionUid: string) {
@@ -58,7 +69,7 @@ async function reconcileOnePosition(db: Client, client: FundingClient, positionU
   };
   await assertBinding();
   try {
-    const rows = (await localFills(db, environment.id, positionUid)).rows;
+    const rows = await localFills(db, environment.id, positionUid);
     if (!rows.length || new Set(rows.map(row => row.contract)).size !== 1) throw new Error("仓位缺少唯一合约的逐笔成交");
     const from = Math.min(...rows.map(row => Number(row.timestamp))), through = Math.max(...rows.map(row => Number(row.timestamp)));
     const contract = String(rows[0].contract);
@@ -84,9 +95,9 @@ async function reconcileOnePosition(db: Client, client: FundingClient, positionU
     const tx = await db.transaction("write");
     try {
       await assertBinding(tx);
-      const current = (await localFills(tx, environment.id, positionUid)).rows;
+      const current = await localFills(tx, environment.id, positionUid);
       if (fundingHash(current) !== fundingHash(rows)) throw new Error("资金费查询期间本地成交发生变化");
-      const positions = (await tx.execute({ sql: "SELECT quantity FROM positions WHERE position_uid=?", args: [positionUid] })).rows;
+      const positions = await activePositions(tx, positionUid);
       if (positions.some(p => exchangeDecimal(p.quantity, "本地仓位数量") !== 0))
         throw new Error("本地仓位尚未完全退出，不能确认最终资金费");
       const observedAt = Date.now();
@@ -112,6 +123,31 @@ async function reconcileOnePosition(db: Client, client: FundingClient, positionU
   }
 }
 
+async function nextEquityDue(db: Client, environment: string, now: number) {
+  const tables = await db.execute(`SELECT name FROM sqlite_master WHERE type='table'
+    AND name IN ('tokenized_stock_contract_trades','tokenized_stock_contract_positions')`);
+  if (tables.rows.length !== 2) return [];
+  const start = new Date(now - 79 * 86400000).toISOString();
+  const end = new Date(now - BINANCE_POSITION_FUNDING_DELAY_MS).toISOString();
+  return (await db.execute({sql: `SELECT ? || t.position_id AS position_uid
+    FROM tokenized_stock_contract_trades t
+    JOIN tokenized_stock_contract_positions p ON p.position_id=t.position_id AND p.status='CLOSED' AND p.quantity=0
+    LEFT JOIN quant_position_funding_checks c ON c.environment=? AND c.position_uid=? || t.position_id
+    WHERE t.type='close' AND t.timestamp BETWEEN ? AND ? AND t.position_id<>''
+      AND c.proof_id IS NULL AND COALESCE(c.checked_at,0)<=?
+      AND CASE WHEN json_valid(p.metadata_json) THEN json_extract(p.metadata_json,'$.executionEnvironment') END=?
+      AND NOT EXISTS (SELECT 1 FROM tokenized_stock_contract_trades x WHERE x.position_id=t.position_id
+        AND (x.timestamp NOT BETWEEN ? AND ? OR NOT CASE WHEN json_valid(x.metadata_json)
+          THEN COALESCE(json_extract(x.metadata_json,'$.executionEnvironment')=?
+            AND json_extract(x.metadata_json,'$.executionMode')=?
+            AND json_array_length(x.metadata_json,'$.fills')>0,0) ELSE 0 END))
+      AND NOT (COALESCE(c.last_error,'') IN (?,?) AND t.timestamp<=strftime('%Y-%m-%dT%H:%M:%fZ',c.checked_at/1000.0,'unixepoch'))
+    ORDER BY COALESCE(c.checked_at,0),t.timestamp DESC LIMIT 1`,
+    args: [EQUITY_FUNDING_PREFIX,environment,EQUITY_FUNDING_PREFIX,start,end,now-15*60_000,
+      environment,start,end,environment,environment.split(":")[1],...BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS],
+  })).rows;
+}
+
 /** Bounded background work; order/protection scheduling never waits for this reconciliation. */
 export async function syncPositionFunding(db: Client, client: FundingClient) {
   const { id: environment, exchange } = quantEnvironment();
@@ -119,7 +155,7 @@ export async function syncPositionFunding(db: Client, client: FundingClient) {
   if (binance ? !client.getFundingPayments || !client.getFundingRateHistory : exchange !== "okx" || !client.getPositionStatements) return;
   await initQuantStorage(db);
   const now = Date.now();
-  const due = (await db.execute({ sql: `SELECT f.position_uid FROM quant_exchange_fills f
+  let due = (await db.execute({ sql: `SELECT f.position_uid FROM quant_exchange_fills f
     LEFT JOIN quant_position_funding_checks c ON c.environment=f.environment AND c.position_uid=f.position_uid
     WHERE f.environment=? AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.position_uid=f.position_uid AND CAST(p.quantity AS REAL)<>0)
     GROUP BY f.position_uid HAVING SUM(CASE WHEN f.type='close' THEN 1 ELSE 0 END)>0
@@ -135,6 +171,8 @@ export async function syncPositionFunding(db: Client, client: FundingClient) {
         BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[1],
         1,
       ] : [3])] })).rows;
+  // Share Binance's single reconciliation slot. Existing crypto work always takes precedence.
+  if (!due.length && getExchangeCapabilities(exchange).supportsTradFiEquityPerp) due = await nextEquityDue(db, environment, now);
   for (const row of due) {
     try { await reconcilePositionFunding(db, client, String(row.position_uid)); }
     catch (error) { logger.warn(`仓位资金费核验未完成 (${String(row.position_uid)}): ${tradingErrorMessage(error)}`); }
@@ -149,8 +187,8 @@ export async function positionFundingStatus(db: Client, environment: string) {
     WHERE c.environment=? ORDER BY c.checked_at DESC,c.position_uid LIMIT 30`, args: [environment] })).rows;
   const positions = [];
   for (const row of rows) {
-    const current = (await localFills(db, environment, String(row.position_uid))).rows;
-    const active = (await db.execute({ sql: "SELECT quantity FROM positions WHERE position_uid=?", args: [row.position_uid] })).rows;
+    const current = await localFills(db, environment, String(row.position_uid));
+    const active = await activePositions(db, String(row.position_uid));
     const evidence = inspectPositionFundingEvidence({ environment, positionUid: String(row.position_uid), observedAt: Date.now(),
       checkpoint: row, proof: row.id ? { id: row.id, payload: row.payload, observed_at: row.observed_at,
         environment: row.proof_environment, position_uid: row.proof_uid } : undefined, fills: current, positions: active });

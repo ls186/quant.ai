@@ -1445,7 +1445,7 @@
 									(a) => `<div class="equity-candidate-row">
 										<strong translate="no">${esc(a.symbol)} · ${esc(t(({open:"市价开仓",close:"平仓",cancel_limit:"撤销挂单",place_limit:"GTX挂单",protection:"保护同步"})[a.type] || a.type))}</strong>
 										<span class="equity-badge ${["expired","cancelled","unfilled","reconciling"].includes(a.state)?"":a.success?"equity-badge-ok":"equity-badge-bad"}">${esc(a.state==="reconciling"?t("待核验"):window.tradeReceiptLabel(a.state,a.source) || t(a.success?"成功":"失败"))}</span>
-										<span translate="no">${esc(a.state==="reconciling" ? t("请勿重复提交") : a.state && a.orderId ? "#"+a.orderId : t(a.message || ""))}</span>
+										<span translate="no">${esc(a.state==="reconciling" ? t("请勿重复提交") : a.state && a.orderId ? "#"+a.orderId : (window.QuantUI?.executionLabel?.(a.entryBlock) || t(a.message || "")))}</span>
 									</div>`,
 								)
 								.join("")}

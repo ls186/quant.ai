@@ -27,7 +27,10 @@ const eligible = `
   AND NOT EXISTS (SELECT 1 FROM account_risk_reservations r WHERE r.cycle_id=c.id)
   AND NOT EXISTS (SELECT 1 FROM ai_position_theses h WHERE h.cycle_id=c.id)
   AND NOT EXISTS (SELECT 1 FROM ai_portfolio_actions a WHERE a.cycle_id=c.id
-    AND (a.intent_id IS NOT NULL OR a.receipt IS NOT NULL OR a.status NOT IN ('shadow','validated')))
+    AND (a.intent_id IS NOT NULL OR a.receipt IS NOT NULL OR
+      (a.status NOT IN ('shadow','validated') AND
+       NOT (a.action='select' AND a.status IN ('rejected','expired') AND c.status IN ('rejected','expired')) AND
+       NOT (a.status='reviewed' AND a.action IN ('hold','keep','wait','reject')))))
 `;
 
 function decode(row:Row, id:string, environment:string, checksum:string) {
@@ -130,6 +133,8 @@ export async function archiveSnapshots(db:ArchiveDb,options:{
                     WHERE c.id=? AND c.environment=? AND c.snapshot=? AND ${eligible}`,
                     args:[text,row.id,row.environment,row.snapshot,cutoff,cutoff,now]});
                 if (changed.rowsAffected!==1 || signal?.aborted) throw Error("portfolio_archive_changed");
+                if (tables.has("ai_portfolio_execution_steps"))
+                    await tx.execute({sql:"DELETE FROM ai_portfolio_execution_steps WHERE cycle_id=?",args:[row.id]});
                 await tx.commit();
                 result.archived++;
                 result.savedBytes+=saved;

@@ -8,6 +8,38 @@ const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {}
 const errors = [];
 const logins = [];
 const writes = [];
+let diagnosticReads = 0;
+function diagnosticsFixture() {
+    const now = Date.now(), at = new Date(now).toISOString();
+    const pending = {trades:1, wins:0, verifiedTrades:0, pendingTrades:1, winRatePct:null, profitFactor:null,
+        grossPnlUsdt:-1.25, recordedFeesUsdt:0.125, feesUsdt:0.125, netBeforeFundingUsdt:-1.375,
+        fundingUsdt:null, netPnlUsdt:null, issues:{funding_unverified:1}};
+    const empty = {trades:0, wins:0, verifiedTrades:0, pendingTrades:0, winRatePct:null, profitFactor:null,
+        feesUsdt:null, netPnlUsdt:null, issues:{}};
+    const channel = {enabled:true, lastActivityAt:at, openPositions:0, activeResting:0};
+    return {success:true, diagnostics:{
+        state:'degraded', executionAuthorized:false, observedAt:at, expiresAt:new Date(now+30000).toISOString(),
+        telemetry:{elP95Ms:12.8,elMaxMs:78,elMeanMs:4.1,rssMb:128,heapUsedMb:82,uptimeSeconds:3720,
+            restOk:200,restFailures:0,restErrorRatePct:0,commit:'abcde12',builtAt:at,startedAt:new Date(now-3720000).toISOString()},
+        positionsProtection:[],recentIncidents:[],
+        checks:[{id:'account_snapshot',label:'账户快照',status:'ok',message:'OK',recovery:''}],
+        channels:[
+            {...channel,id:'midterm_4h',label:'4H 中长线直通引擎',mode:'4H',status:'ok',statusText:'在线 · 在持 1 笔',
+                navTab:'tab-quant',openPositions:1,perf7d:pending,
+                funnel24h:{evaluated:12,signals:4,placed:3,filled:2,executed:2,blocked:1,topBlockReason:null},
+                strategies:[
+                    {id:'midterm_4h_ema20',label:'EMA20 GTX',perf7d:pending,openPositions:0,activeResting:0,placed:3,filled:1},
+                    {id:'midterm_4h_keltner',label:'Keltner',perf7d:empty,openPositions:1,activeResting:0,placed:0,filled:1},
+                ]},
+            {...channel,id:'portfolio_ai',label:'组合 AI 执行',mode:'execute',status:'warning',statusText:'最近 1 轮受阻',
+                navTab:'tab-portfolio',perf7d:empty,
+                funnel24h:{evaluated:13,signals:1,filled:0,executed:0,rejected:1,blocked:1,pending:0,topBlockReason:null,
+                    timings:{model:{count:13,p50Ms:780,p95Ms:915,maxMs:1225}}},
+                recentSelections:[{at,status:'expired',reason:'portfolio_signal_expired',stage:'pre_submit',
+                    elapsedMs:2745,signalAgeMs:62000}]},
+        ],
+    }};
+}
 let budgetRequest;
 let liveFixture=false;
 const livePhrase="确认启用组合正式盘实盘执行";
@@ -30,6 +62,12 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (url.pathname === '/api/ops/diagnostics') {
+            assert.equal(request.method(),'GET');
+            assert.equal(request.headers().authorization,'Bearer mock-session');
+            diagnosticReads++;
+            return route.fulfill({json:diagnosticsFixture()});
+        }
         if (url.pathname === '/api/reports/model-performance') {
             const stats={decisions:7,samples:2,winRate:0.5,netPnl:-0.0345,avgNetPnl:-0.01725,chaseRiskCount:0,chaseRiskRate:0,actionErrors:0};
             return route.fulfill({json:{success:true,basis:'closed_position_net_pnl',
@@ -290,6 +328,48 @@ try {
         }
         if (tab === 'scan') await page.waitForFunction(() => window.scannerManager?._initialized);
         if (tab === 'intelligent-backtest') await page.locator('#ql-prompt').waitFor({ state: 'attached' });
+        if (tab === 'diagnostics') {
+            const channels = page.locator('#diagnostics-channels-body');
+            await channels.locator('tr').nth(1).waitFor();
+            const reads = diagnosticReads;
+            for (const width of [1440, 360]) {
+                await page.setViewportSize({width,height:900});
+                for (const locale of ['zh-CN','en-US']) {
+                    await page.click('#account-menu-button');
+                    await account.selectOption(locale);
+                    await page.click('#account-menu-button');
+                    assert.equal(await channels.locator('details').count(),2);
+                    if (width === 1440 && locale === 'zh-CN') {
+                        for (const summary of await channels.locator('details summary').all()) await summary.click();
+                    }
+                    assert.equal(await channels.locator('details[open]').count(),2);
+                    const english = locale === 'en-US';
+                    const body = await channels.innerText();
+                    assert.deepEqual(await channels.locator('.diag-pending').allTextContents(),
+                        Array(2).fill(english ? 'Pending verification' : '净额待核验'));
+                    assert.doesNotMatch(body, /\+0(?:\.0+)?\s*(?:U\b|USDT\b)/);
+                    assert.match(body, /-1\.375 U/);
+                    assert.match(body, /\+0\.125 U/);
+                    assert.ok(body.includes(english ? 'Net before funding' : '资金费前净额'), body);
+                    assert.ok(body.includes(english ? 'Funding unverified' : '缺资金费凭证'),body);
+                    assert.ok(body.includes(english ? 'Model response' : '模型响应'),body);
+                    assert.match(body, /780 \/ 915 ms \(n=13\)/);
+                    assert.deepEqual(await channels.locator('.diag-strategy th > span:first-child').allTextContents(),
+                        ['EMA20 GTX','Keltner']);
+                    assert.doesNotMatch(body,/portfolio_signal_expired|pre_submit/);
+                    assert.ok(body.includes(english ? 'Scanner signal expired' : '扫描信号已过期'),body);
+                    assert.ok(body.includes(english ? 'Pre-submit check' : '提交前复核'),body);
+                    assert.ok(body.includes('62000 ms'),body);
+                    if (english) assert.doesNotMatch(body,/\p{Script=Han}/u);
+                    assert.equal(await page.locator('.main-tab-btn.active').getAttribute('data-tab'),'tab-diagnostics');
+                    const overflow = await channels.locator('tr,td,th,button').evaluateAll(elements =>
+                        elements.filter(el => el.scrollWidth > el.clientWidth+1).map(el => el.innerText));
+                    assert.deepEqual(overflow,[],`Diagnostic content clipped at ${width}px (${locale})`);
+                }
+            }
+            assert.equal(diagnosticReads,reads,'A locale change must render the cached diagnostics without a new request');
+            await page.setViewportSize({width:1440,height:980});
+        }
     }
     await page.evaluate(()=>document.querySelector('#portfolio-panel').open=true);
     await page.waitForFunction(()=>document.querySelector('#portfolio-mode').value==='shadow');
@@ -428,6 +508,27 @@ try {
     assert.equal(await text('#language-test button'), 'Save and apply');
     await page.locator('#language-test button').evaluate(el => el.click());
     assert.equal(await page.locator('#language-test').getAttribute('data-clicked'), 'yes');
+
+    // Backtest-only controls survive translation without submitting anything.
+    const simulations = [];
+    await page.route('**/api/tokenized-stock-contracts/backtest', route => {
+        simulations.push(route.request().postDataJSON());
+        return route.fulfill({json:{success:false,message:'offline backtest fixture'}});
+    });
+    await page.evaluate(() => window.usEquityBacktestLab.activate());
+    await page.evaluate(()=>{document.getElementById('eql-fee').value='0';document.getElementById('eql-slip').value='3.5';});
+    await account.selectOption('zh-CN');
+    assert.match(await text('label[for=eql-fee]'), /手续费/);
+    await account.selectOption('en-US');
+    assert.match(await text('label[for=eql-fee]'), /fee/i);
+    assert.equal(simulations.length,0);
+    const simulation = page.waitForResponse(r=>r.url().endsWith('/backtest'));
+    await page.locator('#eql-run-btn').evaluate(el=>el.click());
+    await simulation;
+    assert.equal(simulations.length,1);
+    assert.equal(simulations[0].includeAiDiagnosis, false);
+    assert.equal(simulations[0].feeBpsPerSide,0);
+    assert.equal(simulations[0].slippageBpsPerSide,3.5);
 
     // Mock only. Read-only views must never send an apply request, even on a synthetic click.
     let applications = 0;

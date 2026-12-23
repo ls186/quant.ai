@@ -208,6 +208,7 @@ export interface UsEquityBacktestResult {
 		avgHoldingHours: number;
 		expectancyR: number;
 		barsEvaluated: number;
+		gtxIndeterminate?: number;
 		gtxPlaced: number;
 		gtxFilled: number;
 		gtxFillRatePct: number;
@@ -373,7 +374,7 @@ async function fetchPaginatedCandles(
 
 	let cached: NormalizedEquityCandle[] = [];
 	if (useDiskCache) {
-		cached = readCachedCandles(contract, interval);
+		cached = readCachedCandles(contract, interval).filter(b => b.t + barMs <= nowMs);
 		for (const b of cached) byTime.set(b.t, b);
 	}
 
@@ -400,7 +401,7 @@ async function fetchPaginatedCandles(
 			const normalized = normalizeEquityCandles(raw);
 			if (!normalized.length) break;
 			fetchedAny = true;
-			for (const b of normalized) byTime.set(b.t, b);
+			for (const b of normalized) if (b.t + barMs <= nowMs) byTime.set(b.t, b);
 			const earliest = normalized[0].t;
 			if (!(earliest < prevEarliest)) break;
 			prevEarliest = earliest;
@@ -423,7 +424,7 @@ async function fetchPaginatedCandles(
 			const normalized = normalizeEquityCandles(raw);
 			if (!normalized.length) break;
 			fetchedAny = true;
-			for (const b of normalized) byTime.set(b.t, b);
+			for (const b of normalized) if (b.t + barMs <= nowMs) byTime.set(b.t, b);
 			const earliest = normalized[0].t;
 			if (!(earliest < prevEarliest)) break;
 			prevEarliest = earliest;
@@ -590,6 +591,7 @@ interface SimPosition {
 }
 
 interface SimPendingOrder {
+	allocation: Pick<SimPosition, "marginUsdt" | "notionalUsdt" | "quantity" | "riskUsd">;
 	symbol: string;
 	sectorId: string;
 	sectorLabel: string;
@@ -604,7 +606,35 @@ interface SimPendingOrder {
 	sizeMultiplier: number;
 }
 
+// The order is submitted at the signal close. A partial candle cannot prove
+// when its high/low occurred. Use smaller completed bars or their opening print.
+export function matchEquityMaker(
+	order: Pick<SimPendingOrder, "side" | "limitPrice" | "createdAt" | "expiresAt">,
+	bar: Pick<NormalizedEquityCandle, "o" | "l" | "h" | "t">,
+	stepMs: number,
+	quarters: ReadonlyMap<number, Pick<NormalizedEquityCandle, "o" | "l" | "h">>,
+) {
+	const crosses = (price: number) => order.side === "long" ? price <= order.limitPrice : price >= order.limitPrice;
+	if (bar.t < order.createdAt || bar.t >= order.expiresAt) return "expired";
+	if (crosses(bar.o)) return bar.t === order.createdAt ? "crossed" : "filled";
+	const touched = (b: Pick<NormalizedEquityCandle, "l" | "h">) => crosses(order.side === "long" ? b.l : b.h);
+	if (bar.t + stepMs <= order.expiresAt) return touched(bar) ? "filled" : "waiting";
+	if (!touched(bar)) return "expired";
+	const quarter = 900_000;
+	for (let t = bar.t; t < order.expiresAt; t += quarter) {
+		const b = quarters.get(t);
+		if (!b) return "unknown";
+		if (t > bar.t && crosses(b.o)) return "filled";
+		if (t + quarter > order.expiresAt) return touched(b) ? "unknown" : "expired";
+		if (touched(b)) return "filled";
+	}
+	return "expired";
+}
+
 interface SymbolSeriesState {
+	dailyBarMs: number;
+	quarters: Map<number, NormalizedEquityCandle>;
+	lastStep?: number;
 	symbol: string;
 	baseSymbol: string;
 	sectorId: string;
@@ -673,7 +703,8 @@ export async function runUsEquityBacktest(
 	const hasCrossProxyStrategy = params.enabledStrategies.includes("crypto_proxy_zscore");
 	const hasThreeEngineStrategy = hasIbsStrategy || hasXSecStrategy || hasCrossProxyStrategy;
 	const target1h = Math.max(hasXSecStrategy || hasCrossProxyStrategy ? 720 : 300, params.days * 24 + 480);
-	const target15m = has15mStrategy ? Math.max(400, params.days * 96 + 140) : 0;
+	const needSubBars = params.executionStyle === "gtx" && params.gtxTtlMinutes % 60 !== 0;
+	const target15m = has15mStrategy || needSubBars ? Math.max(400, params.days * 96 + 140) : 0;
 	const warnings: string[] = [];
 
 	const [spyFetched, qqqFetched, btcFetched, externalSma200Map] = await Promise.all([
@@ -724,7 +755,7 @@ export async function runUsEquityBacktest(
 				const sector = getUsEquitySector(sym);
 				const [res1h, res15m] = await Promise.all([
 					fetchPaginatedCandles(client, norm.contract, "1h", target1h, useDiskCache),
-					has15mStrategy
+					has15mStrategy || needSubBars
 						? fetchPaginatedCandles(client, norm.contract, "15m", target15m, useDiskCache)
 						: Promise.resolve({ bars: [] as NormalizedEquityCandle[], fromCache: true }),
 				]);
@@ -736,7 +767,7 @@ export async function runUsEquityBacktest(
 	for (const item of fetchedBySymbol) {
 		if (!item) continue;
 		const { sym, norm, sector, res1h, res15m } = item;
-		if (res1h.fromCache && (!has15mStrategy || res15m.fromCache)) cachedSymbols += 1;
+		if (res1h.fromCache && (!target15m || res15m.fromCache)) cachedSymbols += 1;
 		else fetchedSymbols += 1;
 
 		if (res1h.bars.length < 70) {
@@ -749,7 +780,7 @@ export async function runUsEquityBacktest(
 			: [];
 		const rthDaily =
 			hasIbsStrategy || hasXSecStrategy
-				? buildRthDailyBarsFromCandles(res15m.bars.length >= 200 ? res15m.bars : res1h.bars, res15m.bars.length >= 200 ? 12 : 4)
+				? buildRthDailyBarsFromCandles(has15mStrategy && res15m.bars.length >= 200 ? res15m.bars : res1h.bars, has15mStrategy && res15m.bars.length >= 200 ? 12 : 4)
 				: [];
 		seriesStates.push({
 			symbol: sym,
@@ -758,6 +789,8 @@ export async function runUsEquityBacktest(
 			sectorLabel: sector.label,
 			bars1h: res1h.bars,
 			bars15m: res15m.bars,
+			quarters: new Map(res15m.bars.map(b => [b.t, b])),
+			dailyBarMs: has15mStrategy && res15m.bars.length >= 200 ? 900_000 : 3_600_000,
 			weekday1h,
 			weekday15m,
 			rthDaily,
@@ -791,8 +824,9 @@ export async function runUsEquityBacktest(
 	const timeSet = new Set<number>();
 	let latestBarTime = 0;
 	for (const st of seriesStates) {
-		const stepBars = use15mStep && st.bars15m.length >= 80 ? st.bars15m : st.bars1h;
+		const stepBars = use15mStep ? st.bars15m : st.bars1h;
 		for (const b of stepBars) {
+			st.lastStep = b.t;
 			st.stepMap.set(b.t, b);
 			timeSet.add(b.t);
 			if (b.t > latestBarTime) latestBarTime = b.t;
@@ -811,7 +845,7 @@ export async function runUsEquityBacktest(
 	}
 	const timeline = allTimes.slice(startIndex);
 	const actualStartMs = timeline[0] ?? windowStartMs;
-	const actualEndMs = timeline[timeline.length - 1] ?? latestBarTime;
+	const actualEndMs = (timeline[timeline.length - 1] ?? latestBarTime) + stepMs;
 	const totalSpanMs = Math.max(1, actualEndMs - actualStartMs);
 
 	const foldIndexAt = (ts: number): number => {
@@ -820,6 +854,8 @@ export async function runUsEquityBacktest(
 	};
 
 	const openPositions = new Map<string, SimPosition>();
+	// Reserve the budget at signal close without reading another symbol's future PnL.
+	const awaitingOpen = new Set<string>();
 	const pendingOrders = new Map<string, SimPendingOrder>();
 	const cooldownUntil = new Map<string, number>();
 	const trades: UsEquityBacktestTrade[] = [];
@@ -829,6 +865,7 @@ export async function runUsEquityBacktest(
 	let maxDrawdownUsdt = 0;
 	let maxDrawdownPct = 0;
 	let barsEvaluated = 0;
+	let gtxIndeterminate = 0;
 	let gtxPlaced = 0;
 	let gtxFilled = 0;
 	let preMarketBlockedCount = 0;
@@ -861,6 +898,7 @@ export async function runUsEquityBacktest(
 	const totalUsedMargin = () => {
 		let sum = 0;
 		for (const p of openPositions.values()) sum += p.marginUsdt;
+		for (const order of pendingOrders.values()) sum += order.allocation.marginUsdt;
 		return sum;
 	};
 
@@ -992,7 +1030,7 @@ export async function runUsEquityBacktest(
 		let xsecActivePlan: ReturnType<typeof computeCrossSectionalMomentumPlan> = null;
 		if (xsecDueRebalance) {
 			for (const st of seriesStates) {
-				while (st.ptrDaily < st.rthDaily.length && st.rthDaily[st.ptrDaily].lastTs <= barCloseMs) {
+				while (st.ptrDaily < st.rthDaily.length && st.rthDaily[st.ptrDaily].lastTs + st.dailyBarMs <= barCloseMs) {
 					st.ptrDaily += 1;
 				}
 			}
@@ -1018,6 +1056,18 @@ export async function runUsEquityBacktest(
 		// 1. Manage open positions on this timestamp
 		for (const st of seriesStates) {
 			const bar = st.stepMap.get(ts);
+			if (awaitingOpen.delete(st.symbol)) {
+				const entry = openPositions.get(st.symbol)!;
+				const dir = entry.side === "long" ? 1 : -1;
+				if (!bar || ts !== entry.entryTime || !(bar.o > 0) ||
+					dir * (bar.o - entry.currentStop) <= 0 || dir * (entry.takeProfit - bar.o) <= 0) {
+					openPositions.delete(st.symbol);
+				} else {
+					entry.entryPrice = bar.o;
+					entry.quantity = entry.notionalUsdt / bar.o;
+					entry.riskUsd = Math.abs(bar.o - entry.currentStop) * entry.quantity;
+				}
+			}
 			if (!bar) continue;
 			barsEvaluated += 1;
 
@@ -1078,7 +1128,7 @@ export async function runUsEquityBacktest(
 			while (st.ptrRaw1h < st.bars1h.length && st.bars1h[st.ptrRaw1h].t + 3_600_000 <= barCloseMs) {
 				st.ptrRaw1h += 1;
 			}
-			while (st.ptrDaily < st.rthDaily.length && st.rthDaily[st.ptrDaily].lastTs <= barCloseMs) {
+			while (st.ptrDaily < st.rthDaily.length && st.rthDaily[st.ptrDaily].lastTs + st.dailyBarMs <= barCloseMs) {
 				st.ptrDaily += 1;
 			}
 
@@ -1089,7 +1139,7 @@ export async function runUsEquityBacktest(
 					pos.side === "long" ? bar.l <= pos.currentStop : bar.h >= pos.currentStop;
 				const tpHit =
 					pos.side === "long" ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
-				const holdingHours = (ts - pos.entryTime) / 3_600_000;
+				const holdingHours = (barCloseMs - pos.entryTime) / 3_600_000;
 				const isSwingThreeEngine =
 					pos.strategy === "xsec_momentum" ||
 					pos.strategy === "ibs_rsi2_daily" ||
@@ -1133,7 +1183,7 @@ export async function runUsEquityBacktest(
 				let exitPrice: number | null = null;
 				let exitReason: UsEquityBacktestTrade["exitReason"] | null = null;
 				if (stopHit) {
-					exitPrice = pos.currentStop;
+					exitPrice = dir > 0 ? Math.min(bar.o, pos.currentStop) : Math.max(bar.o, pos.currentStop);
 					exitReason = pos.breakevenMoved ? "breakeven_stop" : "stop_loss";
 				} else if (threeEngineSignalExit) {
 					exitPrice = bar.c;
@@ -1150,19 +1200,15 @@ export async function runUsEquityBacktest(
 				} else if (holdingHours >= strategyMaxHoldHours) {
 					exitPrice = bar.c;
 					exitReason = "max_holding";
-				} else if (isLastStep) {
+				} else if (ts === st.lastStep) {
 					exitPrice = bar.c;
 					exitReason = "end_of_test";
 				}
 
 				if (exitPrice !== null && exitReason) {
 					const grossPnl = (exitPrice - pos.entryPrice) * pos.quantity * dir;
-					const totalCostBps =
-						pos.entryFeeBps +
-						pos.entrySlipBps +
-						params.feeBpsPerSide +
-						params.slippageBpsPerSide;
-					const feeUsdt = pos.notionalUsdt * (totalCostBps / 10_000);
+					const feeUsdt = (pos.notionalUsdt * (pos.entryFeeBps + pos.entrySlipBps) +
+						exitPrice * pos.quantity * (params.feeBpsPerSide + params.slippageBpsPerSide)) / 10_000;
 					const netPnl = grossPnl - feeUsdt;
 					const rMult = pos.riskUsd > 0 ? netPnl / pos.riskUsd : 0;
 					equity += netPnl;
@@ -1173,7 +1219,7 @@ export async function runUsEquityBacktest(
 						side: pos.side,
 						executionStyle: pos.executionStyle,
 						entryTime: new Date(pos.entryTime).toISOString(),
-						exitTime: new Date(ts).toISOString(),
+						exitTime: new Date(barCloseMs).toISOString(),
 						entryPrice: Number(pos.entryPrice.toFixed(4)),
 						exitPrice: Number(exitPrice.toFixed(4)),
 						stopLoss: Number(pos.initialStop.toFixed(4)),
@@ -1196,10 +1242,10 @@ export async function runUsEquityBacktest(
 					if (exitReason === "stop_loss" && effectiveSlCooldownMin > 0) {
 						cooldownUntil.set(
 							`${pos.symbol}:${pos.side}`,
-							ts + effectiveSlCooldownMin * 60_000,
+							barCloseMs + effectiveSlCooldownMin * 60_000,
 						);
 					}
-					recordEquityPoint(ts);
+					recordEquityPoint(barCloseMs);
 					continue;
 				}
 
@@ -1226,101 +1272,88 @@ export async function runUsEquityBacktest(
 					(pend.strategy !== "crypto_proxy_zscore" &&
 						params.weekendGuardMode !== "allow" &&
 						preWeekend) ||
-					isLastStep;
+					ts === st.lastStep;
 				const invalidated =
 					pend.side === "long"
 						? bar.l <= pend.invalidationPrice
 						: bar.h >= pend.invalidationPrice;
-				const touched =
-					pend.side === "long"
-						? bar.l <= pend.limitPrice
-						: bar.h >= pend.limitPrice;
-
-				if (expired || (!touched && invalidated)) {
+				const match = expired ? "expired" : matchEquityMaker(pend, bar, stepMs, st.quarters);
+				if (match === "unknown") gtxIndeterminate++;
+				if (match !== "filled" && (match !== "waiting" || invalidated || barCloseMs >= pend.expiresAt)) {
 					pendingOrders.delete(st.symbol);
-				} else if (touched) {
+				} else if (match === "filled") {
 					pendingOrders.delete(st.symbol);
-					const alloc = canAllocatePosition(
-						pend.sectorId,
-						pend.limitPrice,
-						pend.stopLoss,
-						pend.sizeMultiplier,
-						true,
-						pend.strategy,
-					);
-					if (alloc) {
-						gtxFilled += 1;
-						if (pend.strategy === "orb_30m_regular") st.orbTradedDay = true;
-						// Conservative intrabar check: if same bar also pierces stopLoss after fill, close immediately at SL
-						const instantStop =
-							pend.side === "long"
-								? bar.l <= pend.stopLoss
-								: bar.h >= pend.stopLoss;
-						const entryFeeBps = Math.min(params.feeBpsPerSide, MAKER_FEE_BPS);
-						if (instantStop) {
-							const dir = pend.side === "long" ? 1 : -1;
-							const grossPnl = (pend.stopLoss - pend.limitPrice) * alloc.quantity * dir;
-							const totalCostBps =
-								entryFeeBps + params.feeBpsPerSide + params.slippageBpsPerSide;
-							const feeUsdt = alloc.notionalUsdt * (totalCostBps / 10_000);
-							const netPnl = grossPnl - feeUsdt;
-							equity += netPnl;
-							trades.push({
-								symbol: pend.symbol,
-								sector: pend.sectorLabel,
-								strategy: pend.strategy,
-								side: pend.side,
-								executionStyle: "gtx",
-								entryTime: new Date(ts).toISOString(),
-								exitTime: new Date(ts).toISOString(),
-								entryPrice: Number(pend.limitPrice.toFixed(4)),
-								exitPrice: Number(pend.stopLoss.toFixed(4)),
-								stopLoss: Number(pend.stopLoss.toFixed(4)),
-								takeProfit: Number(pend.takeProfit.toFixed(4)),
-								marginUsdt: Number(alloc.marginUsdt.toFixed(2)),
-								notionalUsdt: Number(alloc.notionalUsdt.toFixed(2)),
-								grossPnlUsdt: Number(grossPnl.toFixed(3)),
-								feeUsdt: Number(feeUsdt.toFixed(3)),
-								netPnlUsdt: Number(netPnl.toFixed(3)),
-								rMultiple: Number((alloc.riskUsd > 0 ? netPnl / alloc.riskUsd : -1).toFixed(2)),
-								holdingHours: Number((stepMs / 3_600_000).toFixed(1)),
-								foldIndex: foldIndexAt(ts),
-								exitReason: "stop_loss",
-							});
-							const effectiveInstantSlCd =
-								pend.strategy === "crypto_proxy_zscore"
-									? Math.max(params.postSlCooldownMinutes, US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES)
-									: params.postSlCooldownMinutes;
-							if (effectiveInstantSlCd > 0) {
-								cooldownUntil.set(
-									`${pend.symbol}:${pend.side}`,
-									ts + effectiveInstantSlCd * 60_000,
-								);
-							}
-							recordEquityPoint(ts);
-						} else {
-							openPositions.set(pend.symbol, {
-								symbol: pend.symbol,
-								sectorId: pend.sectorId,
-								sectorLabel: pend.sectorLabel,
-								strategy: pend.strategy,
-								side: pend.side,
-								executionStyle: "gtx",
-								entryTime: ts,
-								entryDayKey: etDayKey || getUsEquityEasternDayKey(new Date(ts)),
-								entryPrice: pend.limitPrice,
-								initialStop: pend.stopLoss,
-								currentStop: pend.stopLoss,
-								takeProfit: pend.takeProfit,
-								breakevenMoved: false,
-								marginUsdt: alloc.marginUsdt,
-								notionalUsdt: alloc.notionalUsdt,
-								quantity: alloc.quantity,
-								riskUsd: alloc.riskUsd,
-								entryFeeBps,
-								entrySlipBps: 0,
-							});
+					const alloc = pend.allocation;
+					gtxFilled += 1;
+					if (pend.strategy === "orb_30m_regular") st.orbTradedDay = true;
+					// Conservative intrabar check: if same bar also pierces stopLoss after fill, close immediately at SL
+					const instantStop =
+						pend.side === "long"
+							? bar.l <= pend.stopLoss
+							: bar.h >= pend.stopLoss;
+					const entryFeeBps = Math.min(params.feeBpsPerSide, MAKER_FEE_BPS);
+					if (instantStop) {
+						const dir = pend.side === "long" ? 1 : -1;
+						const grossPnl = (pend.stopLoss - pend.limitPrice) * alloc.quantity * dir;
+						const feeUsdt = (alloc.notionalUsdt * entryFeeBps +
+							pend.stopLoss * alloc.quantity * (params.feeBpsPerSide + params.slippageBpsPerSide)) / 10_000;
+						const netPnl = grossPnl - feeUsdt;
+						equity += netPnl;
+						trades.push({
+							symbol: pend.symbol,
+							sector: pend.sectorLabel,
+							strategy: pend.strategy,
+							side: pend.side,
+							executionStyle: "gtx",
+							entryTime: new Date(ts).toISOString(),
+							exitTime: new Date(barCloseMs).toISOString(),
+							entryPrice: Number(pend.limitPrice.toFixed(4)),
+							exitPrice: Number(pend.stopLoss.toFixed(4)),
+							stopLoss: Number(pend.stopLoss.toFixed(4)),
+							takeProfit: Number(pend.takeProfit.toFixed(4)),
+							marginUsdt: Number(alloc.marginUsdt.toFixed(2)),
+							notionalUsdt: Number(alloc.notionalUsdt.toFixed(2)),
+							grossPnlUsdt: Number(grossPnl.toFixed(3)),
+							feeUsdt: Number(feeUsdt.toFixed(3)),
+							netPnlUsdt: Number(netPnl.toFixed(3)),
+							rMultiple: Number((alloc.riskUsd > 0 ? netPnl / alloc.riskUsd : -1).toFixed(2)),
+							holdingHours: Number((stepMs / 3_600_000).toFixed(1)),
+							foldIndex: foldIndexAt(ts),
+							exitReason: "stop_loss",
+						});
+						const effectiveInstantSlCd =
+							pend.strategy === "crypto_proxy_zscore"
+								? Math.max(params.postSlCooldownMinutes, US_EQUITY_CROSS_PROXY_MIN_COOLDOWN_MINUTES)
+								: params.postSlCooldownMinutes;
+						if (effectiveInstantSlCd > 0) {
+							cooldownUntil.set(
+								`${pend.symbol}:${pend.side}`,
+								barCloseMs + effectiveInstantSlCd * 60_000,
+							);
 						}
+						recordEquityPoint(barCloseMs);
+					} else {
+						openPositions.set(pend.symbol, {
+							symbol: pend.symbol,
+							sectorId: pend.sectorId,
+							sectorLabel: pend.sectorLabel,
+							strategy: pend.strategy,
+							side: pend.side,
+							executionStyle: "gtx",
+							entryTime: ts,
+							entryDayKey: etDayKey || getUsEquityEasternDayKey(new Date(ts)),
+							entryPrice: pend.limitPrice,
+							initialStop: pend.stopLoss,
+							currentStop: pend.stopLoss,
+							takeProfit: pend.takeProfit,
+							breakevenMoved: false,
+							marginUsdt: alloc.marginUsdt,
+							notionalUsdt: alloc.notionalUsdt,
+							quantity: alloc.quantity,
+							riskUsd: alloc.riskUsd,
+							entryFeeBps,
+							entrySlipBps: 0,
+						});
 					}
 				}
 			}
@@ -1539,11 +1572,10 @@ export async function runUsEquityBacktest(
 					(sig.side === "long"
 						? limitPrice + stopDist * params.takeProfitRMultiple
 						: limitPrice - stopDist * params.takeProfitRMultiple);
-				// Signal is emitted at current bar close (barCloseMs = ts + stepMs).
-				// Ensure at least one full subsequent step bar can evaluate the resting GTX order
-				// even when gtxTtlMinutes < stepMs (e.g., 45m TTL on a 1h backtest step).
-				const effectiveTtlMs = Math.max(params.gtxTtlMinutes * 60_000, stepMs);
+				const allocation = canAllocatePosition(st.sectorId, limitPrice, limitStop, effectiveSizeMult, false, sig.strategy);
+				if (!allocation) continue;
 				pendingOrders.set(st.symbol, {
+					allocation,
 					symbol: st.symbol,
 					sectorId: st.sectorId,
 					sectorLabel: st.sectorLabel,
@@ -1554,7 +1586,7 @@ export async function runUsEquityBacktest(
 					takeProfit: Number(tpPrice.toFixed(4)),
 					invalidationPrice: limitStop,
 					createdAt: barCloseMs,
-					expiresAt: barCloseMs + effectiveTtlMs,
+					expiresAt: barCloseMs + params.gtxTtlMinutes * 60_000,
 					sizeMultiplier: effectiveSizeMult,
 				});
 				gtxPlaced += 1;
@@ -1568,6 +1600,7 @@ export async function runUsEquityBacktest(
 					sig.strategy,
 				);
 				if (!alloc) continue;
+				awaitingOpen.add(st.symbol);
 				openPositions.set(st.symbol, {
 					symbol: st.symbol,
 					sectorId: st.sectorId,
@@ -1575,8 +1608,8 @@ export async function runUsEquityBacktest(
 					strategy: sig.strategy,
 					side: sig.side,
 					executionStyle: "market",
-					entryTime: ts,
-					entryDayKey: etDayKey || getUsEquityEasternDayKey(new Date(ts)),
+					entryTime: barCloseMs,
+					entryDayKey: getUsEquityEasternDayKey(new Date(barCloseMs)),
 					entryPrice: sig.entry,
 					initialStop: sig.stopLoss,
 					currentStop: sig.stopLoss,
@@ -1737,6 +1770,7 @@ export async function runUsEquityBacktest(
 			avgHoldingHours: Number(avgHoldingHours.toFixed(1)),
 			expectancyR: Number(expectancyR.toFixed(2)),
 			barsEvaluated,
+			gtxIndeterminate,
 			gtxPlaced,
 			gtxFilled,
 			gtxFillRatePct: gtxPlaced > 0 ? Number(((gtxFilled / gtxPlaced) * 100).toFixed(1)) : 0,

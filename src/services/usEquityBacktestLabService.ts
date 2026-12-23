@@ -4,6 +4,7 @@ import { createClient } from "../database/runtimeClient";
 import { getRuntimeString, getRuntimeStringUncached, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
 import { syncRuntimeBackedAdvancedSettings } from "./advancedSettingsService";
 import {
+	US_EQUITY_THREE_ENGINE_STRATEGIES,
 	type UsEquityQuantStrategyId,
 	getTokenizedStockContractSettings,
 	normalizeTokenizedStockContract,
@@ -317,6 +318,12 @@ async function callOpenAiJson(
 	}
 }
 
+function assertActiveExperiment(input: UsEquityBacktestInput) {
+	if (input.enabledStrategies !== undefined && (!Array.isArray(input.enabledStrategies) ||
+		input.enabledStrategies.some(id => !US_EQUITY_THREE_ENGINE_STRATEGIES.includes(id))))
+		throw Error("回测实验仅支持当前三引擎");
+}
+
 function fallbackParsePrompt(
 	prompt: string,
 	base: UsEquityBacktestParams,
@@ -326,12 +333,11 @@ function fallbackParsePrompt(
 	const notes: string[] = [];
 
 	const pickedStrategies: UsEquityQuantStrategyId[] = [];
-	if (/orb|开盘突破|开盘区间|日内突破/i.test(text)) pickedStrategies.push("orb_30m_regular");
-	if (/回踩|pullback/i.test(text) && /15m|15分钟|短线/i.test(text)) pickedStrategies.push("trend_pullback");
-	if (/波动突破|volatility_breakout/i.test(text)) pickedStrategies.push("volatility_breakout");
-	if (/4h|4小时|波段/i.test(text)) pickedStrategies.push("midterm_4h_trend");
-	if (/三策略|全策略|全部策略/i.test(text)) {
-		patch.enabledStrategies = ["orb_30m_regular", "midterm_4h_trend", "trend_pullback", "volatility_breakout"];
+	if (/xsec_momentum|横截面|横截动量/i.test(text)) pickedStrategies.push("xsec_momentum");
+	if (/ibs_rsi2_daily|IBS|RSI2/i.test(text)) pickedStrategies.push("ibs_rsi2_daily");
+	if (/crypto_proxy_zscore|加密代理|残差回归/i.test(text)) pickedStrategies.push("crypto_proxy_zscore");
+	if (/三策略|三引擎|全策略|全部策略/i.test(text)) {
+		patch.enabledStrategies = [...US_EQUITY_THREE_ENGINE_STRATEGIES];
 		notes.push("启用全部美股策略");
 	} else if (pickedStrategies.length) {
 		patch.enabledStrategies = pickedStrategies;
@@ -461,6 +467,7 @@ export async function parsePromptToUsEquityBacktestParams(
 			json.patch && typeof json.patch === "object" && !Array.isArray(json.patch)
 				? (json.patch as UsEquityBacktestInput)
 				: (json as UsEquityBacktestInput);
+		assertActiveExperiment(patchObj);
 		const resolved = validateUsEquityBacktestInput(
 			{ ...base, ...patchObj, label: String((patchObj as any).label || trimmed.slice(0, 48)) },
 			base,
@@ -502,29 +509,6 @@ function buildFallbackDiagnosis(result: UsEquityBacktestResult): UsEquityBacktes
 		weaknesses.push(`拖累最明显标的：${worstSym.label}（${worstSym.trades} 笔，净亏 ${worstSym.netPnlUsdt.toFixed(2)} U）`);
 	}
 
-	if (p.executionStyle === "gtx" && p.enabledStrategies.includes("volatility_breakout")) {
-		weaknesses.push("波动突破 (15m) 使用 GTX 被动挂单存在严重逆向选择（真突破不回头成交不了，成交的多为假突破），建议改用 ORB 30m 市价策略。");
-	}
-	if (p.days < 90 && p.enabledStrategies.includes("midterm_4h_trend")) {
-		weaknesses.push(`当前窗口仅 ${p.days}d，建议拉长至 90–120d 跨横盘+趋势全周期验证，避免单边市幸存者偏差。`);
-	}
-
-	// Build targeted experiments
-	if (!p.enabledStrategies.includes("orb_30m_regular")) {
-		const patch: Partial<UsEquityBacktestParams> = {
-			enabledStrategies: ["orb_30m_regular"],
-			days: Math.max(90, p.days),
-			executionStyle: "market",
-			folds: 4,
-			label: "A/B：美股常规盘 ORB 30m（长周期稳健对照）",
-		};
-		experiments.push({
-			title: "切换为美股常规盘 ORB 30m 开盘突破",
-			hypothesis: "仅在 10:00–13:00 ET 机构流动性窗口顺势突破，15:45 ET 自动日内平仓规避隔夜跳空与横盘拉锯",
-			patch,
-			resolvedParams: validateUsEquityBacktestInput({ ...p, ...patch }, p),
-		});
-	}
 	if (p.executionStyle === "market") {
 		const patch: Partial<UsEquityBacktestParams> = { executionStyle: "gtx", label: "A/B：切换 Post-Only GTX 被动挂单" };
 		experiments.push({
@@ -534,30 +518,14 @@ function buildFallbackDiagnosis(result: UsEquityBacktestResult): UsEquityBacktes
 			resolvedParams: validateUsEquityBacktestInput({ ...p, ...patch }, p),
 		});
 	}
-	if (
-		(p.enabledStrategies.includes("trend_pullback") || p.enabledStrategies.includes("volatility_breakout")) &&
-		!p.require4hAlignment
-	) {
-		const patch: Partial<UsEquityBacktestParams> = {
-			require4hAlignment: true,
-			postSlCooldownMinutes: Math.max(60, p.postSlCooldownMinutes),
-			label: "A/B：开启 15m 顺 4H 共振 + 60m 冷却",
-		};
-		experiments.push({
-			title: "开启 15m 顺 4H 共振 + 止损冷却",
-			hypothesis: "过滤逆 4H 大趋势的 15m 噪音信号，减少手续费磨损与连续止损",
-			patch,
-			resolvedParams: validateUsEquityBacktestInput({ ...p, ...patch }, p),
-		});
-	}
 	if (p.enabledStrategies.length > 1) {
 		const patch: Partial<UsEquityBacktestParams> = {
-			enabledStrategies: ["midterm_4h_trend"],
-			label: "A/B：仅保留 4H 波段趋势基准",
+			enabledStrategies: [p.enabledStrategies[0]],
+			label: "A/B：单引擎对照",
 		};
 		experiments.push({
-			title: "纯 4H 波段趋势单策略对照",
-			hypothesis: "排除 15m 仓位抢占，验证纯 4H 波段的夏普与回撤上限",
+			title: "单引擎对照",
+			hypothesis: "固定成本和窗口，比较首个引擎独立运行时的收益与回撤",
 			patch,
 			resolvedParams: validateUsEquityBacktestInput({ ...p, ...patch }, p),
 		});
@@ -647,6 +615,7 @@ export async function diagnoseUsEquityBacktestResult(
 			.slice(0, 3)
 			.map((item: any) => {
 				const patch = item?.patch && typeof item.patch === "object" ? item.patch : {};
+				assertActiveExperiment(patch);
 				return {
 					title: String(item?.title || "对照实验"),
 					hypothesis: String(item?.hypothesis || "验证参数调整对稳健性的影响"),

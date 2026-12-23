@@ -13,6 +13,29 @@
     const modes = { execute:'组合执行', shadow:'影子模式', legacy:'传统模式' };
     const triggerNames = { hybrid:'混合驱动', event:'仅扫描事件', periodic:'仅周期' };
     const labels = {
+        pre_submit:'提交前复核',
+        preflight:'执行预检',
+        validation:'方案校验',
+        reservation:'风险预留',
+        submission:'委托提交',
+        reconciliation:'回执核验',
+        quote:'盘口报价',
+        leverage:'杠杆复核',
+        recheck:'下单复核',
+        submitting:'提交中',
+        failed:'失败',
+        filled:'已成交',
+        equity_signal_expired:'美股开仓信号已过期',
+        equity_clock_invalid:'美股信号时间无效',
+        equity_session_changed:'美股交易时段已切换',
+        equity_bar_changed:'已跨越美股入场周期',
+        equity_quote_stale:'美股盘口报价已过期',
+        equity_price_changed:'美股开仓价格偏移过大',
+        equity_source_bar_stale:'美股信号来源已过期',
+        equity_orb_window_closed:'开盘突破时段已结束',
+        midterm_4h_signal_expired:'4H 入场信号已过期',
+        midterm_4h_quote_stale:'4H 盘口报价已过期',
+        other:'其他执行原因',
         resting:'挂单中',cancelled:'已撤单',partially_filled:'部分成交',portfolio_cancel:'组合决定撤单',
         portfolio_unbound_evidence:'快照或证据编号不匹配，计划未通过校验',portfolio_reprice:'已撤单，等待重新报价',
         portfolio_disabled:'组合挂单已停用',ttl_expired:'挂单到期',
@@ -61,6 +84,7 @@
         receipt_pending:'回执待核验', entry_denied:'开仓被拒绝', portfolio_review:'已评估',
         paused:'保护暂停', running:'运行中', done:'已结束', stale:'心跳超时',
     };
+    window.QuantUI.executionLabel = key => Object.hasOwn(labels, key) ? t(labels[key]) : null;
     const label = key => Object.hasOwn(labels,key) ? t(labels[key]) : key || '—';
     const direction = row => row.symbol ? row.symbol + ' ' + (row.side==='long' ? t('做多') : row.side==='short' ? t('做空') : '')
         : row.choice==='cash' ? t('保留现金') : row.choice==='keep' ? t('维持持仓') : '—';

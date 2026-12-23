@@ -354,6 +354,14 @@
                         <input id="eql-overnight" type="checkbox" />
                         <label for="eql-overnight">${t('允许夜盘新开仓')}</label>
                     </div>
+                    <div class="ql-field">
+                        <label for="eql-fee">${t('单边主动成交手续费（bp）')}</label>
+                        <input id="eql-fee" class="cyber-input" type="number" min="0" max="30" step="0.1" value="4" />
+                    </div>
+                    <div class="ql-field">
+                        <label for="eql-slip">${t('单边滑点（bp）')}</label>
+                        <input id="eql-slip" class="cyber-input" type="number" min="0" max="30" step="0.1" value="2" />
+                    </div>
                 </div>
 
                 <div class="ql-actions">
@@ -559,6 +567,8 @@
             postSlCooldownMinutes: Number(el('eql-cooldown')?.value || 0),
             gtxTtlMinutes: Number(el('eql-gtxTtl')?.value || 90),
             require4hAlignment: Boolean(el('eql-align4h')?.checked),
+            feeBpsPerSide: Number(el('eql-fee')?.value || 4),
+            slippageBpsPerSide: Number(el('eql-slip')?.value || 2),
             allowOvernightEntries: Boolean(el('eql-overnight')?.checked),
             label: String(el('eql-label')?.value || '').trim(),
         };
@@ -591,6 +601,8 @@
             'eql-holdHours': p.maxHoldingHours,
             'eql-cooldown': p.postSlCooldownMinutes,
             'eql-gtxTtl': p.gtxTtlMinutes,
+            'eql-fee': p.feeBpsPerSide ?? 4,
+            'eql-slip': p.slippageBpsPerSide ?? 2,
             'eql-label': p.label || '',
         };
         for (const [id, val] of Object.entries(map)) {
@@ -1041,7 +1053,7 @@
             r.params.executionStyle === 'gtx' ? 'GTX 成交率 / 费滑' : '总费率与滑点',
             r.params.executionStyle === 'gtx' ? `${s.gtxFillRatePct}%` : `${s.totalFeesUsdt} U`,
             r.params.executionStyle === 'gtx'
-                ? `${s.gtxFilled}/${s.gtxPlaced} ${t('成交')} · ${t('费滑')} ${s.totalFeesUsdt} U`
+                ? `${s.gtxFilled}/${s.gtxPlaced} ${t('成交')} ${s.gtxIndeterminate ? t('无法判定') + ' ' + s.gtxIndeterminate : ''} · ${t('费滑')} ${s.totalFeesUsdt} U`
                 : `${t('评估')} ${s.barsEvaluated} ${t('根 K 线')} · ${t('均持仓')} ${s.avgHoldingHours}h`,
         );
 

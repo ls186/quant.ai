@@ -45,6 +45,7 @@ import { createLogger } from "../utils/loggerUtils";
 const logger = createLogger({ name: "portfolio-executor", level: "info" });
 import type { PortfolioSnapshot } from "./snapshot";
 import type { LiveAccountRisk } from "../services/accountSafety";
+import { assertEntryFresh, entryStep, executionReason, finalQuoteWindowMs } from "./executionDiagnostics";
 
 async function currentEntry(
 	db: Client,
@@ -107,18 +108,29 @@ async function currentEntry(
 		)
 	)
 		throw Error("book_changed");
-	const [balance, book, maxPositions, aiSlots, aiLeverage, event] =
+	const [balance, quote, maxPositions, aiSlots, aiLeverage, event] =
 		await Promise.all([
 			client.getFuturesAccount(),
-			client.getOrderBook(q.symbol + "_USDT", 5),
+			client.getOrderBook(q.symbol + "_USDT", 5)
+				.then(book => ({ book, received: Date.now() }))
+				.catch(() => { throw Error("portfolio_quote_unavailable"); }),
 			getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),
 			getAiLoopMaxPositions(),
 			getAiLoopMaxLeverage(),
 			evaluateCurrentEventRisk("open", { client: db }),
 		]);
 	if (event?.action === "block") throw Error("event_blocked");
-	const bid = Number(book.bids[0].p),
-		ask = Number(book.asks[0].p);
+	const { book, received } = quote;
+	const bid = Number(book?.bids?.[0]?.p),
+		ask = Number(book?.asks?.[0]?.p);
+	if (!(Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask >= bid))
+		throw Error("portfolio_quote_unavailable");
+	const observed = Number(book.exchangeTimestamp ?? received);
+	const assertQuoteFresh = () => {
+		if (!Number.isSafeInteger(observed) || Math.abs(Date.now() - observed) > finalQuoteWindowMs ||
+			Date.now() - received > finalQuoteWindowMs) throw Error("portfolio_quote_stale");
+	};
+	assertQuoteFresh();
 	const mark = q.side === "long" ? ask : bid;
 	const capacity =
 		Number((q.side === "long" ? book.asks : book.bids)[0].s) *
@@ -178,7 +190,8 @@ async function currentEntry(
 		v.plan.stance,
 		s.adaptation?.knobs.riskScale ?? 1,
 	);
-	if (!updated.ok || updated.leverage !== sizing.leverage)
+	if (updated.ok && updated.leverage !== sizing.leverage) throw Error("portfolio_leverage_changed");
+	if (!updated.ok)
 		throw Error("budget_changed");
 	if (orderQty > updated.quantity) {
 		// Allow bounded <= 5% micro-drift from tick/spread/equity noise during 8-15s LLM latency,
@@ -196,6 +209,7 @@ async function currentEntry(
 			orderRisk <= updated.approved * 1.05;
 		if (!microDriftOk) throw Error("budget_changed");
 	}
+	return assertQuoteFresh;
 }
 export async function executePortfolio(
 	db: Client,
@@ -238,6 +252,10 @@ export async function executePortfolio(
 			throw Error("lease_required");
 	};
 	const v = adjudicate(s, verdict.plan, Date.now());
+	if (v.entry) {
+		await entryStep(db,s,"preflight",Date.now());
+		assertEntryFresh(s,Date.now(),finalQuoteWindowMs);
+	}
 	await check(Boolean(v.entry));
 	const { openPositionTool, closePositionTool } = await import(
 		"../tools/trading/tradeExecution"
@@ -260,6 +278,16 @@ export async function executePortfolio(
 		const id = await reserveEntry(db, s, v);
 		let sent = false,
 			denial = "entry_denied";
+		const before = async (stage: "quote" | "leverage") => {
+			try {
+				await entryStep(db,s,stage,Date.now());
+				await check(true);
+				assertEntryFresh(s,Date.now());
+			} catch (error) {
+				denial = executionReason(error, "portfolio_execution_failed");
+				throw new OrderNotSubmittedError(denial);
+			}
+		};
 		try {
 			await withDecisionExecutionContext(async () => {
 				requireDecisionExecutionState().allowedSymbols = new Set([q.symbol]);
@@ -275,43 +303,37 @@ export async function executePortfolio(
 						range: [candidate.range[0], candidate.range[1]],
 						quantity: sizing.quantity,
 						leverage: sizing.leverage,
-						beforeLeverage: () => check(true),
+						beforeQuote: () => before("quote"),
+						beforeLeverage: () => before("leverage"),
 						beforeSend: async (intent, size, price, leverage) => {
 							try {
+								await entryStep(db,s,"recheck",Date.now());
+								assertEntryFresh(s,Date.now());
+								if (leverage !== sizing.leverage) throw Error("portfolio_leverage_changed");
 								if (
 									sent ||
 									!(Math.abs(size) > 0 && Math.abs(size) <= sizing.quantity) ||
-									leverage !== sizing.leverage ||
 									(q.side === "long" ? size < 0 : size > 0) ||
 									price < candidate.range[0] ||
 									price > candidate.range[1]
 								)
 									throw Error("request_changed");
-								await currentEntry(
-									db,
-									client,
-									s,
-									v,
-									id,
-									intent,
-									risk(),
-									price,
-									Math.abs(size),
-								);
+								const assertQuoteFresh = await currentEntry(db, client, s, v, id, intent, risk(), price, Math.abs(size));
 								await check(true);
 								if (maker) {
 									if (intent !== id || price !== q.entry ||
 										!await (await import("../system/symbolRegistry")).isSymbolAllowed(q.symbol))
 										throw Error("request_changed");
 									await check(true);
+									assertEntryFresh(s,Date.now());
+									assertQuoteFresh();
 									return;
 								}
-								await markSending(db, s, id, { intent, size, price, leverage });
+								await markSending(db, s, id, { intent, size, price, leverage }, assertQuoteFresh);
 								sent = true;
 							} catch (e) {
-								if (e instanceof Error && /^(budget_changed|request_changed|stale_account|book_changed|event_blocked|price_changed|strategy_changed|lease_required)$/.test(e.message))
-									denial = e.message;
-								throw new OrderNotSubmittedError(e);
+								denial = executionReason(e, "portfolio_execution_failed");
+								throw new OrderNotSubmittedError(denial);
 							}
 						},
 					},
@@ -337,12 +359,8 @@ export async function executePortfolio(
 							{} as any,
 						),
 				);
-				if (
-					!sent && denial === "entry_denied" &&
-					typeof response?.reasonCode === "string" &&
-					/^[a-z_]{1,64}$/.test(response.reasonCode)
-				)
-					denial = response.reasonCode;
+				if (!sent && denial === "entry_denied")
+					denial = executionReason(response?.reasonCode, denial);
 			});
 			if (sent && (await resolvePortfolioOrder(db, client, id))) {
 				const { status, reason } = (
@@ -438,7 +456,14 @@ export async function executePortfolio(
 		const order = s.orders.find(o => o.id === review.orderId && o.owner === "ai" && o.status === "resting");
 		if (!order) throw Error("order_scope");
 		const {cancelPortfolioOrder} = await import("../services/restingLimitOrderService");
-		const status = await cancelPortfolioOrder(db,client,order.id,order.symbol,review.action,()=>check(true));
+		const status = await cancelPortfolioOrder(db,client,order.id,order.symbol,review.action,async () => {
+			await check(true);
+			const claim = await db.execute({
+				sql: "UPDATE ai_portfolio_actions SET status='submitting',updated=? WHERE cycle_id=? AND target=? AND status='validated'",
+				args: [Date.now(),s.snapshotId,"order:"+order.id],
+			});
+			if (claim.rowsAffected !== 1) throw Error("order_scope");
+		});
 		await db.execute({
 			sql:"UPDATE ai_portfolio_actions SET status=?,updated=? WHERE cycle_id=? AND target=?",
 			args:[status,Date.now(),s.snapshotId,"order:"+order.id],
@@ -555,7 +580,7 @@ export async function executePortfolio(
 					fee: response.fee,
 					intentId: response.quantOrderIntentId,
 					pnl: response.pnl,
-					reasonCode: response.reasonCode,
+					reasonCode: verified ? undefined : response.reasonCode,
 				}),
 				Date.now(),
 				s.snapshotId,

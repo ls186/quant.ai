@@ -67,9 +67,9 @@
   }
 
   function fmtSignedUsdt(v) {
+    if (v == null || !Number.isFinite(Number(v))) return '—';
     const n = Number(v);
-    if (!Number.isFinite(n)) return '--';
-    return `${n >= 0 ? '+' : ''}${n.toFixed(2)} U`;
+    return `${n >= 0 ? '+' : ''}${n.toFixed(8).replace(/(\.\d{2,}?)0+$/, '$1')} U`;
   }
 
   function setStaleBadge(visible) {
@@ -153,13 +153,104 @@
     }));
   }
 
+  const raw = value => {
+    const node = make('span', value, 'diag-mono');
+    node.setAttribute('translate', 'no');
+    return node;
+  };
+  const line = (parent, label, value) => {
+    const item = make('span', t(label) + ' ', 'diag-subline');
+    item.append(raw(value));
+    parent.append(item);
+  };
+
+  function renderPerformance(parent, p) {
+    if (!p || p.unavailable) return parent.append(make('span', t('数据不可用')));
+    if (!p.trades) return parent.append(make('span', t('近 7d 无闭环成交'), 'diag-subline'));
+    if (p.netPnlUsdt == null) {
+      parent.append(make('span', t('净额待核验'), 'diag-pending'));
+    } else {
+      parent.append(make('span', t('账本净额') + ' ' + fmtSignedUsdt(p.netPnlUsdt), p.netPnlUsdt >= 0 ? 'diag-pos' : 'diag-neg'));
+    }
+    line(parent, '已核验仓位', `${p.verifiedTrades ?? '—'} / ${p.trades}`);
+    if (p.netPnlUsdt == null && p.verifiedNetSubtotalUsdt != null)
+      line(parent, '已核验净额小计', fmtSignedUsdt(p.verifiedNetSubtotalUsdt) + ' (n=' + p.verifiedTrades + ')');
+    if (p.netBeforeFundingUsdt != null) line(parent, '资金费前净额', fmtSignedUsdt(p.netBeforeFundingUsdt));
+    else if (p.beforeFundingSubtotalUsdt != null)
+      line(parent, '资金费前小计', fmtSignedUsdt(p.beforeFundingSubtotalUsdt) + ' (n=' + p.beforeFundingTrades + ')');
+    if (p.grossPnlUsdt != null) line(parent, '毛盈亏', fmtSignedUsdt(p.grossPnlUsdt));
+    if ((p.recordedFeesUsdt ?? p.feesUsdt) != null) line(parent, '已记录手续费', fmtSignedUsdt(p.recordedFeesUsdt ?? p.feesUsdt));
+    if (Number.isFinite(p.oldestUnverifiedFundingMs))
+      line(parent, '资金费待核验最长时间', Math.floor(p.oldestUnverifiedFundingMs / 60000) + ' min');
+    if (p.fundingUsdt != null) line(parent, '逐仓资金费', fmtSignedUsdt(p.fundingUsdt));
+    for (const [code, label] of Object.entries({funding_unverified: '缺资金费凭证', fees_unverified: '缺手续费凭证', external_close_unverified: '缺外平成交凭证'})) {
+      if (p.issues?.[code]) line(parent, label, p.issues[code]);
+    }
+    if (p.winRatePct != null) line(parent, '胜率', `${p.winRatePct}% · PF ${p.profitFactor ?? '—'}`);
+  }
+
+  const executionLabel = code => code
+    ? window.QuantUI?.executionLabel?.(String(code).replace(/^blocked:/, '')) || t('其他执行原因')
+    : '';
+  function renderFunnel(parent, ch) {
+    const f = ch.funnel24h || {};
+    if (ch.strategy) {
+      if (ch.filled == null) return parent.append(make('span', t('数据不可用')));
+      if (ch.id === 'midterm_4h_ema20') line(parent, '挂单数', ch.placed);
+      line(parent, '开仓成交', ch.filled);
+      return;
+    }
+    if (['legacy_midterm', 'unattributed'].includes(ch.id)) return parent.append(raw('—'));
+    if (f.unavailable) return parent.append(make('span', t('数据不可用')));
+    const counts = [[t('评估'), f.evaluated], [t('拦截'), f.blocked]];
+    if (ch.id === 'us_equity') counts.push([t('已执行周期'), f.executed]);
+    if (ch.id === 'crypto_quant') counts.push([t('开仓成交'), f.executed]);
+    parent.append(make('span', counts.map(([k,v]) => k + ' ' + v).join(' · '), 'diag-mono'));
+    if (f.signals != null) line(parent, ch.id === 'scanner_bridge' ? '扫描通过' : ch.id === 'crypto_quant' ? '信号数' : '选中', f.signals);
+    for (const [key, label] of Object.entries({placed:'挂单数', filled:'开仓成交', rejected:'未成交终止', errors:'执行错误', pending:'执行未决', expired:'时效拦截'})) {
+      if (f[key] != null) line(parent, label, f[key]);
+    }
+    if (f.topBlockReason) line(parent, '主因', executionLabel(f.topBlockReason));
+    if (!f.evaluated && ch.lastActivityAt) line(parent, '最近活跃', fmtShortTime(ch.lastActivityAt));
+    const latencyLabels = {intake:'扫描收盘至快照', model:'模型响应', cycle:'快照至周期结束', signal:'信号至末次记录', submission:'收盘至提交',
+      confirmation:'提交至确认结束', result:'收盘至返回', entry:'快照至开仓复核', recheck:'信号至提交复核'};
+    const samples = Object.entries(f.timings || {}).filter(([key,s]) => latencyLabels[key] && s?.count);
+    if (samples.length) {
+      const panel = make('details');
+      panel.append(make('summary', t('延迟分位') + ' · P50 / P95'));
+      for (const [key,s] of samples) line(panel, latencyLabels[key], `${s.p50Ms} / ${s.p95Ms} ms (n=${s.count})`);
+      parent.append(panel);
+    }
+    if (ch.recentSelections?.length) {
+      const panel = make('details');
+      panel.append(make('summary', t('选中后的执行记录')));
+      for (const item of ch.recentSelections) {
+        const entry = make('div', '', 'diag-selection');
+        entry.append(raw([fmtShortTime(item.at), executionLabel(item.status), executionLabel(item.reason)].filter(Boolean).join(' · ')));
+        if (item.stages?.length) {
+          for (const step of item.stages) {
+            const phase = raw(executionLabel(step.stage) + ' · ' + executionLabel(step.status) + ' · +' + step.elapsedMs + ' ms');
+            phase.classList.add('diag-subline');
+            entry.append(phase);
+          }
+        } else if (item.stage) line(entry, '末次阶段', executionLabel(item.stage));
+        if (item.elapsedMs != null) line(entry, '快照耗时', item.elapsedMs + ' ms');
+        if (item.signalAgeMs != null) line(entry, '信号年龄', item.signalAgeMs + ' ms');
+        panel.append(entry);
+      }
+      parent.append(panel);
+    }
+  }
   function renderChannels(d) {
     const body = el('diagnostics-channels-body');
     if (!body) return;
-    const channels = Array.isArray(d.channels) ? d.channels : [];
+    const opened = new Set(Array.from(body.querySelectorAll('details[open]'), n => n.dataset.panel));
+    const channels = (Array.isArray(d.channels) ? d.channels : []).flatMap(ch => [
+      ch, ...(ch.strategies || []).map(s => ({...s, strategy: true, mode: '4H', status: ch.status})),
+    ]);
     const cLabels = checkLabels();
     body.replaceChildren(...channels.map(ch => {
-      const row = make('tr', '');
+      const row = make('tr', '', ch.strategy ? 'diag-strategy' : '');
       const nameTh = make('th', '');
       nameTh.scope = 'row';
       nameTh.append(
@@ -168,32 +259,24 @@
       );
 
       const stTd = make('td', '');
-      stTd.append(
+      if (ch.strategy) stTd.append(make('span', t('策略明细'), 'diag-subline'));
+      else stTd.append(
         make('span', cLabels[ch.status] || ch.status, `diagnostic-badge diagnostic-${ch.status}`),
         make('span', t(ch.statusText || ''), 'diag-subline'),
       );
-
-      const f = ch.funnel24h || {};
       const funnelTd = make('td', '');
-      const funnelMain = f.evaluated > 0
-        ? `${t('评估')} ${f.evaluated} · ${t('执行')} ${f.executed} · ${t('拦截')} ${f.blocked}`
-        : (ch.lastActivityAt ? `${t('最近活跃')} ${fmtShortTime(ch.lastActivityAt)}` : t('近 24h 无评估记录'));
-      funnelTd.append(make('span', funnelMain, 'diag-mono'));
-      if (f.topBlockReason) {
-        funnelTd.append(make('span', `${t('主因')}: ${f.topBlockReason}`, 'diag-subline'));
-      }
-
-      const p = ch.perf7d || {};
+      renderFunnel(funnelTd, ch);
+      funnelTd.querySelectorAll('details').forEach(panel => {
+        panel.dataset.panel = ch.id + (panel.querySelector('.diag-selection') ? '-selections' : '-latency');
+        panel.open = opened.has(panel.dataset.panel);
+      });
       const perfTd = make('td', '');
-      if (p.trades > 0) {
-        const pnlSpan = make('span', fmtSignedUsdt(p.netPnlUsdt), `diag-mono ${p.netPnlUsdt >= 0 ? 'diag-pos' : 'diag-neg'}`);
-        const detail = `${p.trades}${t('笔')} · ${t('胜率')} ${p.winRatePct ?? '--'}% · PF ${p.profitFactor ?? '--'}`;
-        perfTd.append(pnlSpan, make('span', detail, 'diag-subline diag-mono'));
-      } else {
-        perfTd.append(make('span', t('近 7d 无闭环成交'), 'diag-subline'));
+      if (ch.id === 'scanner_bridge') perfTd.append(raw('—'));
+      else {
+        if (ch.id === 'crypto_quant' && ch.mode?.includes('paper')) perfTd.append(make('span', t('交易账本'), 'diag-subline'));
+        renderPerformance(perfTd, ch.perf7d);
       }
-
-      const posTd = make('td', `${ch.openPositions ?? 0} / ${ch.activeResting ?? 0}`, 'diag-mono');
+      const posTd = make('td', `${ch.openPositions ?? '—'} / ${ch.activeResting ?? '—'}`, 'diag-mono');
 
       const actTd = make('td', '');
       if (ch.navTab && window.QuantUI?.AppNav) {

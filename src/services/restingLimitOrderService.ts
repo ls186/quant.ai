@@ -1,3 +1,4 @@
+import { assertFreshMidTermEntry } from "./midTermEntryGuard";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
 import { randomBytes } from "node:crypto";
@@ -141,6 +142,7 @@ export interface PlaceLlmRestingLimitOrderInput {
   positionCycleCandidateId?: string;
   intentNote: string;
   /** Internal engine tag (never exposed to LLM tool schema). */
+  signalBarClose?: number;
   sourceMode?: "llm" | "midterm_4h_trend" | "portfolio";
   /** Internal dashboard manual override flags (ignored inside LLM decision execution). */
   bypassFeatureGate?: boolean;
@@ -150,6 +152,7 @@ export interface PlaceLlmRestingLimitOrderInput {
 }
 
 export interface PlaceLlmRestingLimitOrderResult {
+  entryTiming?: { checkedAt: number };
   success: boolean;
   status?: "resting";
   state?: "open" | "reconciling" | "unfilled";
@@ -407,6 +410,8 @@ export async function placeLlmRestingLimitOrder(
 
     const client = deps.client ?? createExchangeClient();
     const contract = `${symbol}_USDT`;
+    await approval?.beforeQuote?.();
+    const quoteRequestedAt = Date.now();
     const [positions, account, contractInfo, book] = await Promise.all([
       client.getPositions(2, { forceRefresh: true }),
       client.getFuturesAccount(),
@@ -586,6 +591,7 @@ export async function placeLlmRestingLimitOrder(
     });
 
     let attempted = false;
+    let entryTiming: { checkedAt: number } | undefined;
     const beforeSend = async () => {
       await admission!.check();
       if (approval) await approval.beforeLeverage();
@@ -597,6 +603,10 @@ export async function placeLlmRestingLimitOrder(
         throw new OrderNotSubmittedError("resting_authorization_changed");
       await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
       await assertEntryAuthorized(symbol);
+      if (isMidTerm4h && input.signalBarClose !== undefined)
+        entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
+          exchangeTimestamp: book.exchangeTimestamp,
+          quoteMaxAgeMs: Number(await getRuntimeString("QUANT_ENTRY_QUOTE_MAX_AGE_MS", "30000")) });
     };
     try {
       await beforeSend();
@@ -647,6 +657,7 @@ export async function placeLlmRestingLimitOrder(
       return {
         success: true,
         state: "open", status: "resting",
+        ...(entryTiming ? { entryTiming } : {}),
         orderId,
         clientOrderId,
         symbol,
@@ -669,6 +680,8 @@ export async function placeLlmRestingLimitOrder(
         args: [isPostOnlyCross ? "cancelled" : attempted && !(error instanceof OrderNotSubmittedError) ? "uncertain" : "failed",
           String(error?.message || error).slice(0, 300), new Date().toISOString(), clientOrderId],
       });
+      if (isMidTerm4h && error instanceof OrderNotSubmittedError && /^midterm_4h_(signal_expired|quote_stale)$/.test(error.message))
+        return { success: false, reasonCode: error.message, message: error.message };
       if (isPostOnlyCross) {
         return {
           state:"unfilled",

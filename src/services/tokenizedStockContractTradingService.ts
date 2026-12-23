@@ -1,3 +1,4 @@
+import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
 import {US_EQUITY_CRYPTO_PROXY_BASES,US_EQUITY_IBS_CORE_BASES} from "./usEquityThreeEngines";
 import {limits as equityLimits} from "../marketDiscovery/equitySupply";
@@ -52,6 +53,7 @@ export type TokenizedStockContractStatus = "OPEN" | "CLOSED";
 export type TokenizedStockContractReasonSeverity = "block" | "warn";
 
 export interface TokenizedStockContractMarketInput {
+	exchangeTimestamp?: number | null;
 	price: number;
 	markPrice?: number;
 	bid?: number;
@@ -425,6 +427,7 @@ async function resolveTrustedExecutionMarket(
 	const price = safeNumber(ticker.last ?? ticker.price ?? ticker.markPrice, 0);
 	const referencePrice = safeNumber(ticker.indexPrice ?? ticker.index_price, 0);
 	return {
+		exchangeTimestamp: Number(book.exchangeTimestamp) || null,
 		price,
 		bid,
 		ask,
@@ -1004,7 +1007,7 @@ export async function evaluateTokenizedStockContractRisk(input: {
 }): Promise<TokenizedStockContractRiskResult> {
 	const settings = await getTokenizedStockContractSettings();
 	const normalized = normalizeTokenizedStockContract(input.symbol);
-	const session = input.session || classifyTokenizedStockSession();
+	const session = input.session || classifyTokenizedStockSession(new Date(Date.now()));
 	const sessionRisk = getSessionRiskProfile(session);
 	const [positions, activeRestingRaw] = await Promise.all([
 		getOpenPositions(),
@@ -1728,7 +1731,7 @@ async function readRealOrderResult(order: TokenizedOrder, action: TokenizedOrder
 
 export async function executeTokenizedStockContractOpen(
   input: TokenizedStockContractOpenInput,
-  options: { client?: ExecutionClient } = {},
+  options: { client?: ExecutionClient; entryWindow?: EquityEntryWindow } = {},
 ): Promise<TokenizedStockContractOpenResult> {
   await ensureStorage();
   const settings = await getTokenizedStockContractSettings();
@@ -1783,6 +1786,12 @@ export async function executeTokenizedStockContractOpen(
     const markStartedAt = Date.now();
     const trusted = client ? { ...input, session: classifyTokenizedStockSession(new Date(markStartedAt)),
       market: await resolveTrustedExecutionMarket(client, normalized.contract, multiplier) } : input;
+    const checkWindow = (started: number, market: TokenizedStockContractMarketInput) => {
+      if (!options.entryWindow) return;
+      const reason = checkEquityEntry(options.entryWindow, mode === "dry_run", started, market.exchangeTimestamp);
+      if (reason) throw new OrderNotSubmittedError(reason);
+    };
+    checkWindow(markStartedAt, trusted.market);
     risk = await evaluateTokenizedStockContractRisk(trusted);
     await recordRiskEvent({ risk, side: input.side, metadata: {
       source: input.source, llmDecisionId: input.llmDecisionId, idempotencyKey: input.idempotencyKey,
@@ -1822,6 +1831,13 @@ export async function executeTokenizedStockContractOpen(
     const signalPrice = safeNumber(input.market?.price, 0) || risk.market.price;
     const stopLossValInitial = toOptionalPositive(input.stopLoss);
     const takeProfitValInitial = toOptionalPositive(input.takeProfit);
+    if (options.entryWindow && !evaluateUsEquityIocRetry({
+      side: input.side, signalPrice, stopLoss: stopLossValInitial,
+      latestReferencePrice: safeNumber(input.side === "long" ? trusted.market.ask : trusted.market.bid, 0),
+    }).allowed) {
+      options.entryWindow.onChecked?.(Date.now() - options.entryWindow.asOf, "equity_price_changed");
+      throw new OrderNotSubmittedError("equity_price_changed");
+    }
     const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
     await assertTokenizedAccountSafety(client, input.marginUsdt);
     if (!hasPosition) {
@@ -1867,6 +1883,7 @@ export async function executeTokenizedStockContractOpen(
         await assertTokenizedAccountSafety(client, input.marginUsdt);
       }
 
+      checkWindow(attemptMarkStartedAt, attemptTrusted.market);
       const iocPlan = computeUsEquityProtectedIocPlan({
         side: input.side,
         market: attemptTrusted.market,
@@ -1932,6 +1949,7 @@ export async function executeTokenizedStockContractOpen(
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
         await assertEntryAuthorized(normalized.symbol, mode);
+        checkWindow(attemptMarkStartedAt, attemptTrusted.market);
         if (Date.now() - attemptMarkStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
       });
 
@@ -3480,7 +3498,7 @@ async function cancelAndFinalizeTokenizedRestingOrder(
 
 export async function placeTokenizedStockRestingOrder(
 	input: TokenizedStockRestingOrderInput,
-	options: { client?: ExecutionClient; nowMs?: number } = {},
+	options: { client?: ExecutionClient; nowMs?: number; entryWindow?: EquityEntryWindow } = {},
 ): Promise<TokenizedStockRestingOrderResult> {
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
@@ -3567,11 +3585,19 @@ export async function placeTokenizedStockRestingOrder(
 		const tick = safeNumber(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.price_tick ?? 0.01, 0.01);
 		const minNotional = contractNumber(contractInfo?.minNotional ?? 5);
 
+		const quoteStartedAt = Date.now();
 		const market =
 			isDryRun && input.market && input.market.price > 0 && input.market.bid && input.market.ask
 				? input.market
 				: await resolveTrustedExecutionMarket(client, normalized.contract, rules.multiplier);
 
+		const checkWindow = () => {
+			if (!options.entryWindow) return;
+			const reason = checkEquityEntry(options.entryWindow, isDryRun, quoteStartedAt, market.exchangeTimestamp);
+			if (reason) throw new OrderNotSubmittedError(reason);
+		};
+		const denied = options.entryWindow && checkEquityEntry(options.entryWindow, isDryRun, quoteStartedAt, market.exchangeTimestamp);
+		if (denied) return { success: false, reasonCode: denied, message: denied };
 		const bid = safeNumber(market.bid, 0);
 		const ask = safeNumber(market.ask, 0);
 		if (!(bid > 0) || !(ask > 0) || ask < bid) {
@@ -3788,6 +3814,7 @@ export async function placeTokenizedStockRestingOrder(
 			await assertTokenizedExecutionMode(envObj);
 			await assertTokenizedAccountSafety(client, actualMarginUsdt);
 			await assertEntryAuthorized(normalized.symbol, execMode);
+			checkWindow();
 		};
 		try {
 			await beforeSend();
@@ -3875,6 +3902,8 @@ export async function placeTokenizedStockRestingOrder(
 					message: `挂单价 ${alignedLimit} 将立即吃单被币安 Post-Only(-5022) 拒绝，未成交；保持观望不追单。`,
 				};
 			}
+			if (error instanceof OrderNotSubmittedError && /^equity_[a-z_]+$/.test(rawMsg))
+				return { success: false, reasonCode: rawMsg, message: rawMsg };
 			if (/code -4411|TradFi-Perps agreement/i.test(rawMsg)) {
 				return {
 					success: false,

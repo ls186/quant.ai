@@ -4,6 +4,7 @@ import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/b
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
 import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
 import { executionAvailable } from "../../portfolio/reservation";
+import { portfolioQuoteBlock } from "../../portfolio/executionDiagnostics";
 import {assessScannerEntryAlert, readScannerAlertExecutionPrice, scannerEntryOrderBlock, scannerAlertIocLimit} from '../../scanner/utils/scannerEntryAlert';
 import {createEntryTiming} from "../../quant/entryTiming";
 import {buildOpenOrderExecutionParams} from "../../services/openOrderExecution";
@@ -3362,6 +3363,7 @@ export const openPositionTool = createTool({
       traceSizing("周期、原始预算及共享杠杆上限",adjustedAmountUsdt,adjustedLeverage);
 
       // 获取当前价格和合约信息
+      await approval?.beforeQuote?.();
       entryTiming?.begin('initial_quote');
       const ticker = await client.getFuturesTicker(contract);
       let referenceReceivedAt=Date.now();
@@ -3407,9 +3409,9 @@ export const openPositionTool = createTool({
       if(approval){
         const minApprovedPrice = approval.range ? approval.range[0] : (side==="short" ? approval.price : 0);
         const maxApprovedPrice = approval.range ? approval.range[1] : (side==="long" ? approval.price : Infinity);
-        if(exchange!=="binance"||openOrderExecution.executionType!=="protected_ioc"||executionReferenceSource!=="orderbook"||
-          adjustedLeverage!==approval.leverage||executionReferencePrice<minApprovedPrice||executionReferencePrice>maxApprovedPrice)
-          return {success:false,reasonCode:"portfolio_quote",message:"组合报价或杠杆已变化"};
+        const block = portfolioQuoteBlock(approval, {exchange,side,executionType:openOrderExecution.executionType,
+          source:executionReferenceSource,price:executionReferencePrice,leverage:adjustedLeverage});
+        if (block) return { success:false, ...block };
         const tick = Number(contractInfo.priceTick ?? contractInfo.tickSize ?? contractInfo.price_tick);
         const driftedAdversely = side==="long"
           ? executionReferencePrice > approval.price
