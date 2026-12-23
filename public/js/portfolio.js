@@ -181,6 +181,8 @@
 		margin:"超出单笔保证金上限", gross:"总名义敞口预算不足", side:"同方向敞口预算不足",
 		symbol:"单币敞口预算不足", market_unverified:"行情未核验", missing_market:"缺少行情数据",
 		overextended:"短线过延防追单", htf_exhausted:"大周期顶底衰竭", index_symbol:"指数标的排除",
+		adverse_funding:"资金费率严重不利", funding:"资金费率复核",
+		portfolio_funding_bleed:"资金费率失血退出",
 		signal_read_only:"仅读复核不触发开仓", shortlist:"未进入候选前列", check_failed:"风控校验未通过",
 		book_changed:"下单前账户或盘口已变化", event_blocked:"市场事件窗口禁止下单",
 		price_changed:"下单前行情偏离过大", budget_changed:"下单前风险预算已变化",
@@ -571,16 +573,34 @@
 			const rTag = typeof rVal === "number" && Number.isFinite(rVal)
 				? [{cls: rVal >= 1 ? "is-ok" : rVal <= -0.5 ? "is-danger" : "is-muted", text: `${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}R`}]
 				: [];
+			const fc = p.fundingCost;
+			const fundingTag = fc && (fc.level !== "normal" || Math.abs(Number(fc.accumulatedPercent || 0)) >= 0.3)
+				? [{
+					cls: fc.level === "critical" ? "is-danger" : fc.level === "warning" ? "is-warn" : "is-muted",
+					text: window.QuantI18n.t("费率 {acc}% · {n}次", {
+						acc: num(fc.accumulatedPercent, 2),
+						n: num(fc.settlementCount, 0),
+					}),
+				}]
+				: [];
 			return {
 				title:p.symbol,
 				tags:[
 					{cls:p.side==="long"?"is-ok":"is-danger",text:label(p.side)},
 					{cls:"is-muted",text:label(p.owner)},
 					...rTag,
+					...fundingTag,
 					{cls:p.manageable?"is-cyan":"is-muted",text:p.manageable?revDetail:text("只读")},
 					{cls:p.protected?"is-ok":"is-warn",text:p.protected?text("止损已核验")+" "+num(p.stop,10):text("持仓保护待核验")},
 				],
-				meta:[text("数量")+" "+num(p.quantity,4),text("入场价")+" "+num(p.entry,10),text("标记价")+" "+num(p.mark,10)].join(" · ")
+				meta:[
+					text("数量")+" "+num(p.quantity,4),
+					text("入场价")+" "+num(p.entry,10),
+					text("标记价")+" "+num(p.mark,10),
+					...(fc && typeof fc.adverseCurrentRate === "number"
+						? [text("当前费率")+" "+(fc.adverseCurrentRate >= 0 ? "+" : "")+(fc.adverseCurrentRate * 100).toFixed(4)+"%"]
+						: []),
+				].join(" · ")
 			};
 		}));
 

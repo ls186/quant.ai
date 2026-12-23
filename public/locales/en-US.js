@@ -2539,6 +2539,12 @@ window.QuantEnglish = Object.freeze({
     '决策记录分页': 'Decision records pagination',
     '筛选调用效率': 'Audit call efficiency records',
     '筛选调度与补漏记录': 'Audit scheduling and leakage records',
+    '资金费率提醒': 'Funding Rate Alert',
+    '资金费率严重不利': 'Severe Adverse Funding Rate',
+    '资金费率复核': 'Funding Rate Review',
+    '资金费率失血退出': 'Funding Bleed Exit',
+    '费率 {acc}% · {n}次': 'Funding {acc}% · {n}x',
+    '当前费率': 'Current Funding',
     '组合复盘与放行漏斗': 'Portfolio funnel & review',
     '暂无匹配的 AI 决策记录': 'No matching AI decision record',
 });

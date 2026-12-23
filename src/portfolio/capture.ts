@@ -24,10 +24,12 @@ import { readOptionsMacroContext } from "../services/optionsMacroService";
 import { readAdaptationState } from "./adaptation";
 import { readContractQuantityRules } from "../utils/orderUtils";
 import { RISK_PARAMS } from "../config/riskParams";
+import { getAccumulatedFundingByPosition } from "../scheduler/fundingRateMonitor";
 import {
 	buildPortfolioSnapshot,
 	portfolioQuoteMaxAgeMs,
 	type Holding,
+	type HoldingFundingCost,
 	type Market,
 	type Reservation,
 } from "./snapshot";
@@ -119,6 +121,7 @@ export async function readBook(
 	now: number,
 	selfIntent = "",
 	preparingId = "",
+	marketFundingBySymbol?: Map<string, number | null>,
 ) {
 	const blocks: string[] = [];
 	const ledger = (
@@ -293,6 +296,39 @@ export async function readBook(
 		const rowLeverage = optional(row.leverage);
 		const rowTakeProfit = optional(row.profit_target);
 		const addCount = Math.max(0, Math.floor(Number(row.pyramid_layer_index || 0)));
+		const accFunding = getAccumulatedFundingByPosition(uid, symbol, side);
+		const rawCurrentRate = marketFundingBySymbol?.get(symbol) ?? null;
+		const adverseCurrentRate =
+			typeof rawCurrentRate === "number" && Number.isFinite(rawCurrentRate)
+				? (side === "long" ? rawCurrentRate : -rawCurrentRate)
+				: null;
+		const accumulatedPercent = accFunding ? Number(accFunding.accumulatedPercent.toFixed(4)) : 0;
+		const settlementCount = accFunding ? accFunding.settlementCount : 0;
+		const holdingHours =
+			accFunding && Number.isFinite(accFunding.openedAt)
+				? Number((Math.max(0, now - accFunding.openedAt) / 3600_000).toFixed(1))
+				: openedAtMs !== null
+					? Number((Math.max(0, now - openedAtMs) / 3600_000).toFixed(1))
+					: 0;
+		const fundingLevel: HoldingFundingCost["level"] =
+			accumulatedPercent >= 1.0 ||
+			(accumulatedPercent >= 0.6 && adverseCurrentRate !== null && adverseCurrentRate >= 0.001)
+				? "critical"
+				: accumulatedPercent >= 0.5 ||
+					  (adverseCurrentRate !== null && adverseCurrentRate >= 0.0008)
+					? "warning"
+					: "normal";
+		const fundingCost: HoldingFundingCost | undefined =
+			accFunding || (adverseCurrentRate !== null && Math.abs(adverseCurrentRate) >= 0.0003)
+				? {
+						adverseCurrentRate:
+							adverseCurrentRate !== null ? Number(adverseCurrentRate.toFixed(6)) : null,
+						accumulatedPercent,
+						settlementCount,
+						holdingHours,
+						level: fundingLevel,
+					}
+				: undefined;
 		holdings.push({
 			uid,
 			symbol,
@@ -315,6 +351,7 @@ export async function readBook(
 			...(lastReduceAtMs !== null ? { lastReduceAtMs } : {}),
 			...(lastAddAtMs !== null ? { lastAddAtMs } : {}),
 			...(lastStopTightenAtMs !== null ? { lastStopTightenAtMs } : {}),
+			...(fundingCost ? { fundingCost } : {}),
 			thesis,
 			canExit: !!(
 				proof &&
@@ -608,12 +645,18 @@ export async function capturePortfolio(input: {
 			}
 		}),
 	);
+	const marketFundingBySymbol = new Map<string, number | null>(
+		markets.map((m) => [m.symbol, m.funding]),
+	);
 	const { holdings, orders, blocks } = await readBook(
 		db,
 		client,
 		environment,
 		policy,
 		now(),
+		"",
+		"",
+		marketFundingBySymbol,
 	);
 	// Read the final book before filling gaps so out-of-universe resting orders
 	// contribute real hourly returns without expanding the entry universe.

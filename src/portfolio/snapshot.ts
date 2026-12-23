@@ -34,11 +34,25 @@ export type StopTightenTarget = {
 	tier: StopTightenTier;
 	price: number;
 };
+export type HoldingFundingCost = {
+	/** 当前单期不利资金费率（正数=当前持仓方向支付，负数=收取），小数制如 0.002 表示 0.2% */
+	adverseCurrentRate: number | null;
+	/** 持仓期间累计估算资金费率支出（%，正数=净支出，负数=净收入） */
+	accumulatedPercent: number;
+	/** 持仓期间累计结算次数 */
+	settlementCount: number;
+	/** 已持续持仓小时数 */
+	holdingHours: number;
+	/** 费率风险等级 */
+	level: "normal" | "warning" | "critical";
+};
+
 export type HoldingProfitControls = {
 	unrealizedR: number;
 	heldHours?: number;
 	canProfitReduce: boolean;
 	canProfitClose: boolean;
+	canFundingClose?: boolean;
 	stopTargets: StopTightenTarget[];
 	addOption?: HoldingAddOption;
 };
@@ -61,6 +75,7 @@ export type Holding = Exposure & {
 	lastReduceAtMs?: number | null;
 	lastAddAtMs?: number | null;
 	lastStopTightenAtMs?: number | null;
+	fundingCost?: HoldingFundingCost;
 	thesis?: { id: string; invalidAt: number; expires: number; reason: string };
 };
 export type Reservation = Exposure & {
@@ -114,6 +129,11 @@ const hour = 3600000;
 const fourHours = 4 * hour;
 const HTF_MIN_HOURLY_BARS = 120;
 const HTF_MAX_HOURLY_BARS = 240;
+/** 单期不利资金费率 >= 0.15% (15 bps) 硬拦截开仓，避免刚建仓即被高额费率抽血 */
+const PORTFOLIO_EXTREME_ADVERSE_FUNDING_RATE = 0.0015;
+/** 单期不利资金费率 >= 0.05% (5 bps) 施加评分折扣并向模型显式提示费率拖累 */
+const PORTFOLIO_WARN_ADVERSE_FUNDING_RATE = 0.0005;
+const PORTFOLIO_WARN_FUNDING_SCORE_MULT = 0.85;
 export const portfolioQuoteMaxAgeMs = 30000;
 
 /**
@@ -491,15 +511,30 @@ export async function buildPortfolioSnapshot(
 			"normal",
 			knobs.riskScale,
 		);
+		const adverseFundingRate = f.funding !== null ? dirSign * f.funding : null;
+		if (
+			adverseFundingRate !== null &&
+			adverseFundingRate >= PORTFOLIO_EXTREME_ADVERSE_FUNDING_RATE
+		) {
+			reject("adverse_funding");
+			continue;
+		}
+		const adverseFundingBps =
+			adverseFundingRate !== null &&
+			adverseFundingRate >= PORTFOLIO_WARN_ADVERSE_FUNDING_RATE
+				? Number((adverseFundingRate * 10000).toFixed(2))
+				: undefined;
+		const fundingScoreMult =
+			adverseFundingBps !== undefined ? PORTFOLIO_WARN_FUNDING_SCORE_MULT : 1;
 		const rawRel = dirSign * (f.return24h - (btc?.return24h ?? 0));
 		const atrPct = f.atr / Math.max(f.last, 1e-9);
 		const volNormRel = rawRel / Math.max(atrPct, 0.005);
 		const extPenalty = 1 / (1 + Math.max(0, extAtr - 0.5) * 0.5);
 		const htfScoreMult = gtxOnly ? PORTFOLIO_HTF_CAUTION_SCORE_MULT : 1;
 		const score = signal
-			? signal.score / 100
+			? (signal.score / 100) * fundingScoreMult
 			: volNormRel > 0
-				? volNormRel * extPenalty * htfScoreMult
+				? volNormRel * extPenalty * htfScoreMult * fundingScoreMult
 				: volNormRel;
 		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
 			0,
@@ -521,6 +556,7 @@ export async function buildPortfolioSnapshot(
 		entries.push({
 			...(gtx ? { makerPrice: passive } : {}),
 			...(gtxOnly ? { gtxOnly: true as const } : {}),
+			...(adverseFundingBps !== undefined ? { adverseFundingBps } : {}),
 			id,
 			quote: q,
 			...(signal ? {signalId: signal.signalId} : {}),
@@ -633,10 +669,32 @@ export async function buildPortfolioSnapshot(
 					: Infinity;
 			const thesisExpired = !!p.thesis && p.thesis.expires <= asOf;
 			const atrPct = f ? f.atr / Math.max(f.last, 1e-9) : 0;
+			const initialRiskDist = initialRiskDistance(p);
+			const unrealizedR =
+				initialRiskDist > 0 ? (sign * (p.mark - p.entry)) / initialRiskDist : 0;
+			const adverseCurrentRate =
+				p.fundingCost?.adverseCurrentRate ??
+				(f?.funding != null ? sign * f.funding : null);
+			const accumulatedFundingPct = p.fundingCost?.accumulatedPercent ?? 0;
+			const stillPayingFunding =
+				adverseCurrentRate !== null &&
+				adverseCurrentRate >= PORTFOLIO_WARN_ADVERSE_FUNDING_RATE;
+			const extremeAdverseFunding =
+				adverseCurrentRate !== null &&
+				adverseCurrentRate >= PORTFOLIO_EXTREME_ADVERSE_FUNDING_RATE;
+			// 资金费率持续失血且浮盈未达高止盈线时，开放受控减仓/平仓权限，避免被高额反向费率反复吞噬
+			const fundingWeakening =
+				unrealizedR < knobs.profitCloseMinR &&
+				((accumulatedFundingPct >= 1.0 && (stillPayingFunding || unrealizedR <= 0.5)) ||
+					(accumulatedFundingPct >= 0.6 && extremeAdverseFunding && unrealizedR <= 0.8));
+			const canFundingClose =
+				(accumulatedFundingPct >= 1.0 && extremeAdverseFunding && unrealizedR <= 0.5) ||
+				(accumulatedFundingPct >= 2.0 && stillPayingFunding && unrealizedR <= 1.0);
 			// Require a material adverse 4H move (>= max(0.5%, 0.5x 1H ATR%)) after >= 4h holding
-			// (or thesis expiry), plus a 4h reduce cooldown and non-dust slice guard (>= $6 slice & >= $10 remaining).
+			// (or thesis expiry / severe funding bleed), plus a 4h reduce cooldown and non-dust slice guard.
 			const adverse4h = !!f && sign * f.return4h < -Math.max(0.005, 0.5 * atrPct);
-			const rawWeakening = !!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h));
+			const rawWeakening =
+				!!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h) || fundingWeakening);
 			const reduceEligible =
 				sinceLastReduceMs >= 4 * hour &&
 				p.notional * 0.25 >= 6 &&
@@ -647,9 +705,7 @@ export async function buildPortfolioSnapshot(
 			// Compute bounded-autonomy profit management & pyramiding options for manageable AI positions.
 			let profitControls: HoldingProfitControls | undefined;
 			if (manageable && f) {
-				const initialRiskDist = initialRiskDistance(p);
 				if (initialRiskDist > 0) {
-					const unrealizedR = sign * (p.mark - p.entry) / initialRiskDist;
 					const canProfitReduce =
 						unrealizedR >= knobs.profitReduceMinR &&
 						sinceLastReduceMs >= 2 * hour &&
@@ -785,6 +841,7 @@ export async function buildPortfolioSnapshot(
 							: {}),
 						canProfitReduce,
 						canProfitClose,
+						...(canFundingClose ? { canFundingClose: true } : {}),
 						stopTargets,
 						...(addOption ? { addOption } : {}),
 					};

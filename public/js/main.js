@@ -4075,9 +4075,16 @@ class TradingMonitor {
             const output = this.asPlainObject(this.unwrapActionOutput(action?.output));
             return name === 'checkopeneligibility' && output.allowed === false;
         });
+        const isFundingAlert =
+            String(log?.signalContext?.trigger || '').toLowerCase() === 'funding_rate_alert' ||
+            /资金费率复盘提醒|funding_rate_alert|funding_rate_critical/.test(lowerText) ||
+            actionNames.some((name) => /funding_rate_critical|ai_review_requested/.test(name));
         let verdict = '观望';
         let tone = 'neutral';
-        if (hasError) {
+        if (isFundingAlert) {
+            verdict = '资金费率提醒';
+            tone = 'warn';
+        } else if (hasError) {
             verdict = '工具异常';
             tone = 'danger';
         } else if (hasOpenAction) {

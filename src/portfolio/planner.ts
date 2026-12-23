@@ -126,8 +126,8 @@ export function portfolioPrompt(
 		] : []),
 		...(s.policy.waitRecheck && /^\d+$/.test(s.cycle) ? ["仅当价格向有利方向回调后值得重新判断时，nextReviewRuleId 才选择一个 wait 的 ruleId，否则填 periodic。复评将读取新行情并重新核验预算。"] : []),
 		"综合比较基准、市场广度、相对收益、波动、持仓风险与留现金。universe 中的 htf（4H RSI14 rsi4h 与近 10 日区间分位 rangePos10d，0=低点/1=高点）、microstructure（动态成交量分布 vp 的价值区位置/迁移/冻结区接纳或拒绝事件，以及主动成交 flow 的失衡度/CVD背离）以及可选 optionsMacro（BTC/ETH 期权 ATM IV、RR25 偏度、MaxPain、PCR 与 OI 墙）均为客观背景参考证据，缺失不等于零，不得按期权墙单凭推断方向，禁止与收益率或扫描信号重复计票。stance 为 normal、defensive 或 pause；顶层 evidenceIds 只能从下方“可引用证据”数组中原样挑选 1-12 项（禁止填入 candidateId、ruleId 或自造字符串）。",
-		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。你可以自主管理在持组合仓位（均受快照 profitControls 硬护栏约束）：(1) hold 总可选；(2) reduce（必填 reduction 为 quarter=25% 或 half=50%）：当 thesis 为 weakening/invalidated，或 profitControls.canProfitReduce=true（浮盈≥1R 分批止盈）时可选；(3) close：当 thesis=invalidated，或 profitControls.canProfitClose=true（浮盈≥1.8R 出现见顶/背离/趋势衰竭时提前全平，不必死等 3R）时可选；(4) tighten_stop（必填 stopTier）：仅当 profitControls.stopTargets 非空且 stopTier 为其中列出的 tier（如 breakeven/lock_0_5r/lock_1r/structure）时可选，用于收紧止损或推保本；(5) add（必填 addScale 为 quarter 或 half）：仅当 stance=normal、profitControls.addOption 存在且 addScale 在 addOption.scales 中时可选，用于顺势浮盈金字塔加仓（系统将同步把原生止损抬高至 addOption.newStop 控制净风险），整轮最多 1 笔 add 且不可与 reduce/close 同轮触发。非对应动作禁止携带 reduction/stopTier/addScale。",
-		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause 或任意非 hold 持仓动作（reduce/close/tighten_stop/add）时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
+		"reviews 恰好覆盖每个 manageable=true 的仓位，逐条复制 positionUid=uid、thesis=exitEvidence、evidenceIds=[evidenceId]。你可以自主管理在持组合仓位（均受快照 profitControls 硬护栏约束）：(1) hold 总可选；(2) reduce（必填 reduction 为 quarter=25% 或 half=50%）：当 thesis 为 weakening/invalidated（含高额累计资金费率失血触发的 weakening），或 profitControls.canProfitReduce=true（浮盈≥1R 分批止盈）时可选；(3) close：当 thesis=invalidated、profitControls.canProfitClose=true（浮盈≥1.8R 出现见顶/背离/趋势衰竭时提前全平，不必死等 3R）、或 profitControls.canFundingClose=true（累计资金费率严重失血且仍在高额支付、浮盈不足以覆盖费率拖累时主动止血全平）时可选；(4) tighten_stop（必填 stopTier）：仅当 profitControls.stopTargets 非空且 stopTier 为其中列出的 tier（如 breakeven/lock_0_5r/lock_1r/structure）时可选，用于收紧止损或推保本；(5) add（必填 addScale 为 quarter 或 half）：仅当 stance=normal、profitControls.addOption 存在且 addScale 在 addOption.scales 中时可选，用于顺势浮盈金字塔加仓（系统将同步把原生止损抬高至 addOption.newStop 控制净风险），整轮最多 1 笔 add 且不可与 reduce/close 同轮触发。若持仓包含 fundingCost（累计费率支出 accumulatedPercent、当前不利费率 adverseCurrentRate 与 level=warning/critical），必须权衡继续持仓的趋势预期与持续费率失血成本。非对应动作禁止携带 reduction/stopTier/addScale。",
+		"choices 恰好覆盖全部候选，candidateId=id。每个 select、wait 或 reject，reasonCode 仅限 schema 枚举值。仅 wait 复制 ruleId。若候选附带 adverseFundingBps（开仓方向单期需支付偏高资金费率），须评估预期趋势空间是否足以覆盖持仓费率成本，不足时可用 reasonCode=cost 跳过或等待。整轮最多 select 一个预算 ok 的候选，绝对禁止出现 2 个及以上 select。存在 blocks、pause 或任意非 hold 持仓动作（reduce/close/tighten_stop/add）时禁止 select。preferred 必须与 choices 严格一致：仅当恰有 1 个 select 时填该所选 candidateId；若 0 个 select（全为 wait/reject）则只能填 keep 或 cash，严禁填任何 candidateId。cash 不触发平仓。nextReviewRuleId 是 periodic 或一个已等待的 ruleId。",
 		s.policy.resting
 			? "select 默认 execution=ioc（保护限价立即成交，适合动量清晰且点差紧凑时）；但若候选带有 gtxOnly=true（大周期接近 10 日顶/底预警区，禁止市价追单），select 时必须显式填写 execution=gtx，严禁使用 ioc。当唯一最强的候选预算通过、趋势/相对强弱或信号优势明确、且你仅担心现价追高/追空而希望等待小幅回调时，只要该候选提供了 makerPrice，应优先对该唯一最强候选选择 action=select 并填 execution=gtx（系统以 makerPrice 挂出 90 分钟被动限价单，到期自动撤单），不要仅因想等回调而反复输出 wait 空等；但其他次优候选即使同样提供了 makerPrice 且预算通过，也必须填 wait 或 reject（例如 reasonCode=risk 或 no_slot），严禁同时 select 两个及以上候选。只有在方向结构尚未确认或点差/证据本身不足时才用 wait（wait 不发单）。仅对 orders 中 owner=ai 且 status=resting 的每笔订单复制 id 到 orderReviews.orderId，选择 keep、cancel 或 reprice（撤单后下一轮按新证据重定价，不立即重挂）。有 owner=ai 且 status=resting 的组合挂单时不可 select。"
 			: "本轮禁止挂单，不填 execution 和 orderReviews。",
@@ -145,6 +145,9 @@ export function portfolioPrompt(
 								side: c.quote.side,
 								ruleId: c.ruleId,
 								...(c.gtxOnly ? { gtxOnly: true } : {}),
+								...(typeof c.adverseFundingBps === "number"
+									? { adverseFundingBps: c.adverseFundingBps }
+									: {}),
 							})),
 						),
 				]
@@ -315,7 +318,11 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 		)
 			throw Error("exit_evidence");
 		if (r.action === "close") {
-			if (r.thesis !== "invalidated" && pc?.canProfitClose !== true)
+			if (
+				r.thesis !== "invalidated" &&
+				pc?.canProfitClose !== true &&
+				pc?.canFundingClose !== true
+			)
 				throw Error("exit_evidence");
 			exits.push({
 				uid: p.uid,
@@ -324,7 +331,9 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 				reason:
 					r.thesis === "invalidated"
 						? "portfolio_invalidated"
-						: "portfolio_profit_close",
+						: pc?.canFundingClose === true && pc?.canProfitClose !== true
+							? "portfolio_funding_bleed"
+							: "portfolio_profit_close",
 			});
 		} else if (r.action === "reduce") {
 			if (
@@ -338,9 +347,13 @@ export function adjudicate(s: PortfolioSnapshot, raw: unknown, now: number) {
 				fingerprint: p.fingerprint,
 				percentage: r.reduction === "half" ? 50 : 25,
 				reason:
-					r.thesis === "invalidated" || r.thesis === "weakening"
-						? "portfolio_" + r.thesis
-						: "portfolio_profit_take",
+					r.thesis === "invalidated"
+						? "portfolio_invalidated"
+						: r.thesis === "weakening"
+							? p.fundingCost?.level === "critical" && pc?.canProfitReduce !== true
+								? "portfolio_funding_bleed"
+								: "portfolio_weakening"
+							: "portfolio_profit_take",
 			});
 		} else if (r.action === "tighten_stop") {
 			const matched = pc?.stopTargets?.find((t) => t.tier === r.stopTier);

@@ -48,10 +48,10 @@ const dbClient = createClient({
 
 /**
  * 持仓资金费率累计记录
- * key: symbol
+ * key: position_uid
  * value: 累计信息
  */
-interface FundingAccumulator {
+export interface FundingAccumulator {
   symbol: string;
   side: "long" | "short";
   /** 开仓时间戳 */
@@ -66,6 +66,60 @@ interface FundingAccumulator {
   warningTriggered: boolean;
   /** 是否已触发严重警告 */
   criticalTriggered: boolean;
+  /** 上次触发严重警告时的结算次数 */
+  lastCriticalSettlementCount?: number;
+}
+
+const DEFAULT_FUNDING_ALERT_COOLDOWN_MS = 4 * 3600_000;
+const MIN_NEW_SETTLEMENT_ALERT_GAP_MS = 2 * 3600_000;
+
+/**
+ * 持久化检查同一持仓是否近期已发出过资金费率严重告警，防止进程重启或快照抖动导致刷屏。
+ */
+export async function hasRecentFundingAlert(
+  symbol: string,
+  side: "long" | "short",
+  settlementCount: number,
+  cooldownMs = DEFAULT_FUNDING_ALERT_COOLDOWN_MS,
+  now = Date.now(),
+  reader: Pick<typeof dbClient, "execute"> = dbClient,
+): Promise<boolean> {
+  try {
+    const normalized = normalizeFundingSymbol(symbol);
+    const res = await reader.execute({
+      sql: `SELECT timestamp, market_analysis
+            FROM agent_decisions
+            WHERE iteration = -1
+              AND market_analysis LIKE '%"trigger":"funding_rate_alert"%'
+              AND market_analysis LIKE ?
+            ORDER BY id DESC
+            LIMIT 5`,
+      args: [`%"symbol":"${normalized}"%`],
+    });
+    for (const row of res.rows) {
+      let meta: any = null;
+      try {
+        meta = JSON.parse(String(row.market_analysis || "{}"));
+      } catch {
+        continue;
+      }
+      if (normalizeFundingSymbol(meta?.symbol) !== normalized) continue;
+      if (meta?.side && meta.side !== side) continue;
+      const ts = Date.parse(String(row.timestamp || ""));
+      if (!Number.isFinite(ts)) continue;
+      const ageMs = now - ts;
+      if (ageMs < 0) continue;
+      const prevSettlements = Number(meta?.settlementCount);
+      const hasNewSettlement =
+        Number.isFinite(prevSettlements) && settlementCount > prevSettlements;
+      if (ageMs < MIN_NEW_SETTLEMENT_ALERT_GAP_MS) return true;
+      if (!hasNewSettlement && ageMs < cooldownMs) return true;
+      return false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 const fundingAccumulators = new Map<string, FundingAccumulator>();
@@ -132,6 +186,7 @@ export function calculateAccumulatedFunding(
     settlementCount: rates.size,
     warningTriggered: samePosition ? previous.warningTriggered : false,
     criticalTriggered: samePosition ? previous.criticalTriggered : false,
+    lastCriticalSettlementCount: samePosition ? previous.lastCriticalSettlementCount : undefined,
   };
   fundingAccumulators.set(positionUid, acc);
   return acc;
@@ -154,14 +209,21 @@ export async function runFundingRateCheck(positionsSnapshot?: any[]): Promise<vo
       FROM positions
       WHERE ABS(CAST(quantity AS REAL)) > 0
     `);
-    const activeSymbols = new Set((positionsSnapshot || []).filter(p => Math.abs(Number(p.size)) > 0).map(p => normalizeFundingSymbol(p.contract || p.symbol)));
+    const hasLiveSnapshot = Array.isArray(positionsSnapshot) && positionsSnapshot.length > 0;
+    const activeSymbols = hasLiveSnapshot
+      ? new Set(positionsSnapshot.filter(p => Math.abs(Number(p.size)) > 0).map(p => normalizeFundingSymbol(p.contract || p.symbol)))
+      : null;
     const activeKeys = new Set<string>();
     const client = createExchangeClient();
     const historyCache = new Map<string, FundingRateHistoryPoint[]>();
     const refreshTtlMs = Math.max(60_000, await getRuntimeNumber("FUNDING_RATE_CACHE_TTL_MS", 300_000));
+    const alertCooldownMs = Math.max(
+      MIN_NEW_SETTLEMENT_ALERT_GAP_MS,
+      await getRuntimeNumber("FUNDING_RATE_ALERT_COOLDOWN_MS", DEFAULT_FUNDING_ALERT_COOLDOWN_MS),
+    );
     for (const row of dbResult.rows) {
       const symbol = normalizeFundingSymbol(row.symbol);
-      if (!activeSymbols.has(symbol)) continue;
+      if (activeSymbols && !activeSymbols.has(symbol)) continue;
       const side = row.side === "short" ? "short" : "long";
       const openedAt = new Date(String(row.opened_at)).getTime();
       if (!Number.isFinite(openedAt)) continue;
@@ -194,9 +256,21 @@ export async function runFundingRateCheck(positionsSnapshot?: any[]): Promise<vo
         );
       }
 
-      // 检查严重警告阈值
-      if (!acc.criticalTriggered && acc.accumulatedPercent >= -config.criticalThresholdPercent) {
+      // 检查严重警告阈值（首次达线或新增结算后继续恶化，受持久化冷却保护防止重启刷屏）
+      const newSettlementAfterCritical =
+        acc.criticalTriggered &&
+        typeof acc.lastCriticalSettlementCount === "number" &&
+        acc.settlementCount > acc.lastCriticalSettlementCount;
+      if (
+        acc.accumulatedPercent >= -config.criticalThresholdPercent &&
+        (!acc.criticalTriggered || newSettlementAfterCritical)
+      ) {
+        const recentlyAlerted = await hasRecentFundingAlert(symbol, side, acc.settlementCount, alertCooldownMs);
         acc.criticalTriggered = true;
+        acc.lastCriticalSettlementCount = acc.settlementCount;
+        if (recentlyAlerted) {
+          continue;
+        }
         logger.error(
           `🚨 ${symbol} 资金费率严重警告: 估算支付 ${acc.accumulatedPercent.toFixed(4)}% (${acc.settlementCount}次结算)`
         );
@@ -232,8 +306,11 @@ export async function runFundingRateCheck(positionsSnapshot?: any[]): Promise<vo
       }
     }
 
-    for (const key of fundingAccumulators.keys()) {
-      if (!activeKeys.has(key)) fundingAccumulators.delete(key);
+    // 仅在数据库确实无该持仓时清理内存累计器，避免瞬时快照抖动清空触发态
+    if (dbResult.rows.length > 0 || !hasLiveSnapshot) {
+      for (const key of fundingAccumulators.keys()) {
+        if (!activeKeys.has(key)) fundingAccumulators.delete(key);
+      }
     }
   } catch (error: any) {
     logger.warn(`资金费率监控检查失败: ${error.message}`);
@@ -269,6 +346,7 @@ async function triggerAiReview(
         JSON.stringify({
           trigger: "funding_rate_alert",
           symbol,
+          side: acc.side,
           accumulatedPercent: acc.accumulatedPercent,
           settlementCount: acc.settlementCount,
           currentFundingRate,
@@ -291,6 +369,27 @@ async function triggerAiReview(
  */
 export function getAccumulatedFunding(symbol: string): FundingAccumulator | null {
   return fundingAccumulators.get(symbol) || [...fundingAccumulators.values()].find(acc => acc.symbol === symbol) || null;
+}
+
+/**
+ * 优先按 positionUid、其次按 symbol+side 精确查询持仓累计资金费率
+ */
+export function getAccumulatedFundingByPosition(
+  positionUid: string,
+  symbol: string,
+  side: "long" | "short",
+): FundingAccumulator | null {
+  if (positionUid && fundingAccumulators.has(positionUid)) {
+    const exact = fundingAccumulators.get(positionUid)!;
+    if (exact.side === side) return exact;
+  }
+  const normalized = normalizeFundingSymbol(symbol);
+  for (const acc of fundingAccumulators.values()) {
+    if (normalizeFundingSymbol(acc.symbol) === normalized && acc.side === side) {
+      return acc;
+    }
+  }
+  return null;
 }
 
 /**
