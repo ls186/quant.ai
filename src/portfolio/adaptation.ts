@@ -52,7 +52,7 @@ export const adaptationKnobsSchema = z.strictObject({
 	breakevenMinR: z.number().min(0.6).max(1.2),
 	profitReduceMinR: z.number().min(0.8).max(1.5),
 	profitCloseMinR: z.number().min(1.5).max(2.4),
-	pyramidAddMinR: z.number().min(0.8).max(1.6),
+	pyramidAddMinR: z.number().min(0.8).max(1.6).transform(value => Math.max(1, value)),
 	pyramidAddEnabled: z.boolean(),
 	antiChase4hPct: z.number().min(0.035).max(0.055),
 	fallbackTpR: z.number().min(2.5).max(3.5),

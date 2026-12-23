@@ -17,12 +17,12 @@ export function initialRiskDistance(p: RiskBasis) {
 }
 
 // Use the price available to exit the original holding, never the add price.
-export function assertWinningAdd(p: RiskBasis, bid: number, ask: number) {
-  const risk = initialRiskDistance(p);
+export function assertWinningAdd(p: RiskBasis, bid: number, ask: number, minR = 1) {
+  const risk = initialRiskDistance(p) * Math.max(1, minR);
   if (!(bid > 0 && ask >= bid && Number.isFinite(ask) && p.entry > 0 && Number.isFinite(p.entry)))
     throw new OrderNotSubmittedError("price_changed");
   if (!(risk > 0) || (p.side === "long" ? bid < p.entry + risk : ask > p.entry - risk))
-    throw new OrderNotSubmittedError("add_profit_below_1r");
+    throw new OrderNotSubmittedError(minR > 1 ? "add_profit_below_threshold" : "add_profit_below_1r");
 }
 
 // The pending-order view drops completed orders. Bind evidence to the exact

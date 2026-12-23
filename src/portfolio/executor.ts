@@ -690,6 +690,7 @@ export async function executePortfolio(
 						],
 					});
 					complete = false;
+					needsCheck = true;
 					break;
 				}
 				await db.execute({
@@ -727,6 +728,7 @@ export async function executePortfolio(
 				});
 				if (wroteDb) {
 					complete = false;
+					needsCheck = true;
 					break;
 				}
 			} finally {
@@ -808,7 +810,7 @@ export async function executePortfolio(
 				const ask = Number(ob?.asks?.[0]?.p ?? 0);
 				if (!(bid > 0 && ask >= bid)) throw new OrderNotSubmittedError("price_changed");
 				const long = p.side === "long";
-				assertWinningAdd(p, bid, ask);
+				assertWinningAdd(p, bid, ask, s.adaptation?.knobs.pyramidAddMinR);
 				const liveEntry = long ? ask : bid;
 				const liveSpreadBps = ((ask - bid) * 20000) / (ask + bid);
 				const stopSafe = long
@@ -942,7 +944,7 @@ export async function executePortfolio(
 						const latest = await client.getOrderBook(contract, 5);
 						const exitBid = Number(latest?.bids?.[0]?.p);
 						const exitAsk = Number(latest?.asks?.[0]?.p);
-						assertWinningAdd(p, exitBid, exitAsk);
+						assertWinningAdd(p, exitBid, exitAsk, s.adaptation?.knobs.pyramidAddMinR);
 						const fresh = (await db.execute({
 							sql: "SELECT * FROM positions WHERE position_uid=? AND source='llm' AND ABS(quantity)>0",
 							args: [p.uid],

@@ -595,7 +595,7 @@ try {
 		args: [fakeTpAlgoId, tpGuarded.positionId],
 	});
 	exchangeQty = 0;
-	const tpReconActions = await tradingService.syncTokenizedStockPositionProtections({
+	const syncTp = (visible: boolean) => tradingService.syncTokenizedStockPositionProtections({
 		client: {
 			...execClient,
 			getPositions: async () => [],
@@ -606,7 +606,7 @@ try {
 						side: tpGuarded.side, triggerPrice: tpGuarded.stopLoss!, markPrice: true, stopMarket: true,
 						closeAll: true, reduceOnly: true, expiresAt: null,
 					}
-					: {
+					: !visible ? null : {
 						id, contract: tpGuarded.contract, active: false,
 						side: tpGuarded.side, triggerPrice: 205, markPrice: true, stopMarket: false,
 						closeAll: true, reduceOnly: true, expiresAt: null,
@@ -619,6 +619,9 @@ try {
 		},
 		nowMs: fixedNow + 180_000,
 	});
+	const pendingTp = await syncTp(false);
+	assert.equal(pendingTp.some(a => a.action === "external_stop_reconciled"), false, "Missing TP details must not be booked as a manual close");
+	const tpReconActions = await syncTp(true);
 	assert.equal(tpReconActions.some((a) => a.action === "external_stop_reconciled"), true);
 	const afterTpState = await tradingService.getTokenizedStockContractState({ tradesLimit: 10 });
 	const tpTrade = afterTpState.trades.find((t) => t.idempotencyKey === `eq-reconcile-${tpGuarded.positionId}`);

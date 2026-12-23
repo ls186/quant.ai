@@ -29,6 +29,8 @@ await quantDb.executeMultiple(CREATE_TABLES_SQL);
 process.env.TRADING_SYMBOLS="SOL";
 const short={entry:100,side:"short",stop:105} as const;
 assertWinningAdd(short,94.99,95);
+assert.throws(()=>assertWinningAdd(short,94.99,95,1.4),/add_profit_below_threshold/);
+assertWinningAdd(short,92.99,93,1.4);
 assert.throws(()=>assertWinningAdd(short,94.99,95.001),/add_profit_below_1r/);
 assert.throws(()=>assertWinningAdd(short,0,94),/price_changed/);
 const hour = 3600_000;
@@ -289,7 +291,7 @@ function makeAccount(held: number) {
 }
 
 // 2. End-to-end execution: tighten_stop AND pyramid add (atomically tightening native stop)
-for (const scenario of ["normal","stop-race","pause-race","closed","pullback","late-pullback","read-failure"]) {
+for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed","pullback","late-pullback","read-failure"]) {
   const now=Date.now();
   const file = join(mkdtempSync(join(tmpdir(), "portfolio-autonomy-")), "test.db").replaceAll("\\", "/");
   const db = createClient({ url: `file:${file}` });
@@ -424,6 +426,7 @@ for (const scenario of ["normal","stop-race","pause-race","closed","pullback","l
     remainingLossCapacity: 500,
   });
 
+  if (scenario==="stop-timeout") client.getProtectiveStop=async()=>{throw Error("stop timeout");};
   // 2a. Execute tighten_stop (breakeven)
   {
     const row = (await db.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
@@ -503,6 +506,14 @@ for (const scenario of ["normal","stop-race","pause-race","closed","pullback","l
       } as any,
       () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
     );
+    if (scenario==="stop-timeout") {
+      assert.equal(out.completed,false);
+      const check=await db.execute("SELECT a.status AS actionStatus,c.status AS cycleStatus FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON a.cycle_id=c.id WHERE a.action='tighten_stop'");
+      assert.equal(check.rows[0].actionStatus,"check_required");
+      assert.equal(check.rows[0].cycleStatus,"check_required");
+      db.close();
+      continue;
+    }
     assert.equal(out.completed, true);
     if (injected) {
       const current=(await db.execute("SELECT stop_loss,quantity FROM positions")).rows[0];
