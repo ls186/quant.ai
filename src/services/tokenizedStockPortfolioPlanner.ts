@@ -305,6 +305,8 @@ export interface UsEquityAdjudicatedPlan {
 
 import { equityStatus } from "./receiptSync";
 export interface UsEquityCycleActionReceipt {
+	entryCheckMs?: number;
+	entryBlock?: string;
  state?:string; intentId?:string;
 	type: "open" | "close" | "place_limit" | "cancel_limit" | "protection";
 	symbol: string;
@@ -2306,6 +2308,7 @@ export async function runUsEquityPortfolioCycle(options: {
 	nowMs?: number;
 } = {}): Promise<UsEquityPortfolioCycleRecord> {
 	const nowMs = options.nowMs ?? Date.now();
+	const simulationStartedAt = Date.now();
 	const actions: UsEquityCycleActionReceipt[] = [];
 	const settings = await getTokenizedStockContractSettings();
 
@@ -2499,6 +2502,15 @@ export async function runUsEquityPortfolioCycle(options: {
 	if (proposal.plan.select) {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
+			const timing: Pick<UsEquityCycleActionReceipt, "entryCheckMs" | "entryBlock"> = {};
+			const entryWindow = {
+				asOf: snapshot.asOf,
+				simulationStartedAt: options.nowMs === undefined ? undefined : simulationStartedAt,
+				onChecked(ms: number, reason: string | null) {
+					timing.entryCheckMs = ms;
+					if (reason) timing.entryBlock = reason;
+				},
+			};
 			const orderSource =
 				proposal.source === "quant_direct"
 					? `us_equity_quant:${proposal.plan.select.strategy || "rule"}`
@@ -2535,9 +2547,10 @@ export async function runUsEquityPortfolioCycle(options: {
 						llmDecisionId: snapshot.cycleId,
 						intentNote: proposal.plan.select.thesis,
 					},
-					options.client ? { client: options.client as ExecutionClient, nowMs } : { nowMs },
+					{ client: options.client as ExecutionClient | undefined, nowMs, entryWindow },
 				);
 				actions.push({
+					...timing,
 					type: "place_limit",
 					symbol: candidate.symbol,
 					side: candidate.side,
@@ -2573,9 +2586,10 @@ export async function runUsEquityPortfolioCycle(options: {
 						llmDecisionId: snapshot.cycleId,
 						idempotencyKey: `eq-open-${snapshot.cycleId}-${candidate.symbol}`,
 					},
-					options.client ? { client: options.client as ExecutionClient } : {},
+					{ client: options.client as ExecutionClient | undefined, entryWindow },
 				);
 				actions.push({
+					...timing,
 					type: "open",
 					symbol: candidate.symbol,
 					positionId: res.position?.positionId,
@@ -2599,6 +2613,8 @@ export async function runUsEquityPortfolioCycle(options: {
 				);
 				for (const extra of extraXsecCandidates) {
 					if(!await validSupply())break;
+					delete timing.entryBlock;
+					delete timing.entryCheckMs;
 					const extraRes = await executeTokenizedStockContractOpen(
 						{
 							symbol: extra.symbol,
@@ -2625,10 +2641,11 @@ export async function runUsEquityPortfolioCycle(options: {
 							llmDecisionId: snapshot.cycleId,
 							idempotencyKey: `eq-open-${snapshot.cycleId}-${extra.symbol}`,
 						},
-						options.client ? { client: options.client as ExecutionClient } : {},
+						{ client: options.client as ExecutionClient | undefined, entryWindow },
 					);
 					if (extraRes.success) anyXsecSuccess = true;
 					actions.push({
+						...timing,
 						type: "open",
 						symbol: extra.symbol,
 						positionId: extraRes.position?.positionId,
@@ -2646,6 +2663,7 @@ export async function runUsEquityPortfolioCycle(options: {
 		}
 	}
 
+	const entryBlock = actions.find(a => a.entryBlock)?.entryBlock;
 	const status=equityStatus(actions) || (snapshot.blocks.length ? "blocked" : proposal.plan.mode==="wait"?"wait":"hold");
 
     const record: UsEquityPortfolioCycleRecord = {
@@ -2660,7 +2678,7 @@ export async function runUsEquityPortfolioCycle(options: {
 		baseline,
 		proposal,
 		actions,
-		reason: proposal.plan.rationale,
+		reason: entryBlock || proposal.plan.rationale,
 		asOf: snapshot.asOfIso,
 		updatedAt: new Date().toISOString(),
 	};

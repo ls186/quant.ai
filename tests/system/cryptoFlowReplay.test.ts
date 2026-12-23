@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict';
+import { assessFlow, flowDecision, passiveTarget, recoveryScore, volatilityOffset } from '../../scripts/research/cryptoFlowReplay';
+
+const at = Date.UTC(2025, 5, 1);
+const move = (up: boolean, buyerShare: number) => Array.from({length: 15}, (_, i) => {
+  const close = up ? 100 + i : 100 - i;
+  return [at - (15-i)*60000, close+(up?-1:1),close+1,close-1,close,10,buyerShare*10,4];
+});
+const falling = assessFlow(move(false, 0.4), at);
+const rising = assessFlow(move(true, 0.6), at);
+assert.ok(recoveryScore(rising, 'long') > recoveryScore(falling, 'long'));
+assert.equal(recoveryScore(rising, 'long'), -recoveryScore(rising, 'short'));
+assert.ok(recoveryScore(assessFlow(move(true, 0.3), at),'long') > recoveryScore(rising,'long'));
+assert.equal(volatilityOffset(20,0.28),6);
+assert.equal(volatilityOffset(0,0.28),2);
+assert.equal(volatilityOffset(100,0.28),10);
+assert.throws(() => volatilityOffset(20,NaN));
+assert.equal(flowDecision(falling, 'long', true).side,'short');
+assert.equal(flowDecision(falling, 'long', true).offset,2);
+assert.equal(flowDecision(falling, 'long', false).side,'long');
+assert.equal(flowDecision(falling, 'long', false).offset,8);
+assert.equal(flowDecision(rising, 'short', true).side,'long');
+assert.equal(flowDecision(rising, 'long', true).side,'long');
+assert.equal(flowDecision(assessFlow(move(true, 0.599),at),'short',true).offset,4);
+const weak = move(true, 0.8);weak[0][2]=200;
+assert.equal(flowDecision(assessFlow(weak,at),'short',true).side,'short');
+const bad = move(false, 0.8);bad[14][6]=11;
+assert.throws(()=>assessFlow(bad,at));
+assert.throws(()=>assessFlow(move(true,0.7),at-60000));
+assert.throws(()=>assessFlow(move(true,0.7).slice(1),at));
+const zero=move(true,0).map(v=>[...v.slice(0,5),0,0,0]);
+assert.equal(flowDecision(assessFlow(zero,at),'short',true).offset,4);
+const test = {side:'long' as const, target:102.004,tick:0.01,qty:3,entryAt:at,
+  entryStep:1000 as const, at:at+2000,arrival:101,high:102.02,low:101,volume:3,expiry:at+7200000};
+assert.deepEqual(passiveTarget(test),{action:'maker',price:102.01});
+assert.equal(passiveTarget({...test,at:at+1000}).action,'original');
+assert.equal(passiveTarget({...test,arrival:102.01}).action,'original');
+assert.equal(passiveTarget({...test,at:test.expiry-180000}).action,'original');
+assert.equal(passiveTarget({...test,high:102.01}).action,'fallback');
+assert.equal(passiveTarget({...test,volume:2.9}).action,'fallback');
+assert.equal(passiveTarget({...test,strict:true}).action,'fallback');
+assert.deepEqual(passiveTarget({...test,side:'short',target:98.009,low:97.99}),{action:'maker',price:98});
+console.log('PASS flow direction, offsets, time boundaries, target lifecycle');

@@ -1,3 +1,10 @@
+import { portfolioSteps } from "../portfolio/executionDiagnostics";
+import { getRuntimeStringUncached } from "../utils/runtimeConfig";
+import { classifyPosition, classifyRestingOrder, type CryptoChannel } from "./tradeAttribution";
+import {
+	diagnosticCode, readChannelPerformance, readEquityWindow, readPortfolioWindow, readQuantWindow,
+	readTrendWindow, selectionStatus, summarizeClosed, timingSummary, unavailableFunnel,
+} from "./operationalMetrics";
 import { createHash, randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { readRuntimeLlmConfig } from "../agents/llmConfig";
@@ -66,47 +73,6 @@ function toIsoSafe(val: unknown): string | null {
 	return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
-function summarizePerf(rows: Array<{ pnl: number; fee: number }>): OperationalChannelSummary["perf7d"] {
-	let wins = 0;
-	let net = 0;
-	let fees = 0;
-	let gw = 0;
-	let gl = 0;
-	for (const r of rows) {
-		const pnl = Number(r.pnl || 0);
-		const fee = Number(r.fee || 0);
-		net += pnl;
-		fees += fee;
-		if (pnl > 0) {
-			wins += 1;
-			gw += pnl;
-		} else {
-			gl += Math.abs(pnl);
-		}
-	}
-	const trades = rows.length;
-	return {
-		trades,
-		wins,
-		winRatePct: trades > 0 ? Number(((wins / trades) * 100).toFixed(1)) : null,
-		netPnlUsdt: Number(net.toFixed(2)),
-		feesUsdt: Number(fees.toFixed(3)),
-		profitFactor: gl > 0 ? Number((gw / gl).toFixed(2)) : gw > 0 ? 99 : null,
-	};
-}
-
-function pickTopReason(counts: Map<string, number>): string | null {
-	let best: string | null = null;
-	let max = 0;
-	for (const [reason, count] of counts.entries()) {
-		if (count > max) {
-			max = count;
-			best = reason;
-		}
-	}
-	return best;
-}
-
 export function createOperationalReviewService(
 	db: Client,
 	readSafety: () => Promise<SafetyObservation>,
@@ -144,9 +110,9 @@ export function createOperationalReviewService(
 		}
 
 		const cut24hMs = nowMs - 86_400_000;
-		const cut24hIso = new Date(cut24hMs).toISOString();
+		const endIso = new Date(nowMs).toISOString();
 		const cut48hIso = new Date(nowMs - 48 * 3_600_000).toISOString();
-		const cut7dIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+		const environment = quantEnvironment().id;
 
 		const incidents: OperationalIncidentItem[] = [];
 		const positionsProtection: OperationalPositionProtection[] = [];
@@ -177,34 +143,9 @@ export function createOperationalReviewService(
 			});
 		}
 
-		// Load 7d closed crypto trades grouped by channel
-		const scalpTrades7d: Array<{ pnl: number; fee: number }> = [];
-		const midtermTrades7d: Array<{ pnl: number; fee: number }> = [];
-		const portfolioTrades7d: Array<{ pnl: number; fee: number }> = [];
-		if (tables.has("trades")) {
-			try {
-				const trRows = (
-					await db.execute({
-						sql: "SELECT time_horizon, risk_profile, pnl, fee, position_uid FROM trades WHERE type='close' AND timestamp >= ?",
-						args: [cut7dIso],
-					})
-				).rows;
-				for (const r of trRows) {
-					const item = { pnl: Number(r.pnl || 0), fee: Number(r.fee || 0) };
-					const prof = String(r.risk_profile || r.time_horizon || "").toLowerCase();
-					const uid = String(r.position_uid || "").toLowerCase();
-					if (prof === "medium_term" || uid.includes("medium_term")) {
-						midtermTrades7d.push(item);
-					} else if (prof === "portfolio" || uid.includes("portfolio")) {
-						portfolioTrades7d.push(item);
-					} else {
-						scalpTrades7d.push(item);
-					}
-				}
-			} catch {
-				// Best-effort telemetry read
-			}
-		}
+		const equitySettings = await getTokenizedStockContractSettings().catch(() => null);
+		const perf = await readChannelPerformance(db, nowMs, environment, equitySettings?.executionMode)
+			.catch(() => () => summarizeClosed([], true));
 
 		// Load native stop records from system_config for crypto positions
 		const cryptoStopMap = new Map<string, { id: string; price: number | null }>();
@@ -231,14 +172,23 @@ export function createOperationalReviewService(
 			}
 		}
 
-		let openMidtermCount = 0;
-		let openQuantCount = 0;
-		let openPortfolioCount = 0;
+		const open: Partial<Record<CryptoChannel, number>> = {};
+		const resting: Partial<Record<CryptoChannel, number>> = {};
+		if (tables.has("llm_resting_orders")) {
+			const rows = await db.execute({
+				sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing','uncertain')",
+				args: [environment],
+			}).catch(() => null);
+			for (const r of rows?.rows || []) {
+				const channel = classifyRestingOrder(r);
+				resting[channel] = (resting[channel] || 0) + 1;
+			}
+		}
 		if (tables.has("positions")) {
 			try {
 				const posRows = (
 					await db.execute(
-						"SELECT symbol, side, quantity, entry_price, current_price, unrealized_pnl, stop_loss, profit_target, source, opened_at FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0",
+						"SELECT symbol, side, quantity, entry_price, current_price, unrealized_pnl, stop_loss, profit_target, source, opened_at, opened_strategy, intent_note, time_horizon, risk_profile FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0",
 					)
 				).rows;
 				for (const p of posRows) {
@@ -249,9 +199,8 @@ export function createOperationalReviewService(
 					const openedIso = toIsoSafe(p.opened_at);
 					const holdH = openedIso ? Number(((nowMs - Date.parse(openedIso)) / 3_600_000).toFixed(1)) : null;
 					const src = String(p.source || "crypto");
-					if (src.includes("midterm")) openMidtermCount += 1;
-					else if (src.includes("portfolio")) openPortfolioCount += 1;
-					else openQuantCount += 1;
+					const channel = classifyPosition(p);
+					open[channel] = (open[channel] || 0) + 1;
 
 					positionsProtection.push({
 						assetClass: "crypto",
@@ -280,24 +229,23 @@ export function createOperationalReviewService(
 		let portfolioSummary: OperationalChannelSummary | null = null;
 		if (tables.has("ai_portfolio_cycles")) {
 			try {
-				const pfCfg = await loadPortfolioConfiguration(db).catch(() => null);
+				const pfCfg = await loadPortfolioConfiguration(db);
 				const pfMode = pfCfg?.policy?.mode || "legacy";
 				const pfEnabled = pfMode !== "legacy";
-				const cycRows = (
-					await db.execute(
-						"SELECT id, mode, as_of, status, reason, updated FROM ai_portfolio_cycles ORDER BY updated DESC LIMIT 30",
-					)
-				).rows;
-				const recentCycles = cycRows.slice(0, 8).map((r) => ({
+				const cycRows = (await db.execute({
+					sql: "SELECT id, status, reason, updated FROM ai_portfolio_cycles WHERE environment=? AND updated<? ORDER BY updated DESC LIMIT 8",
+					args: [environment, nowMs],
+				})).rows;
+				const recentCycles = cycRows.map((r) => ({
 					id: String(r.id || ""),
 					status: String(r.status || "unknown"),
-					reason: r.reason ? String(r.reason) : null,
-					updatedAt: toIsoSafe(r.updated ?? r.as_of) || new Date(nowMs).toISOString(),
+					reason: diagnosticCode(r.reason),
+					updatedAt: toIsoSafe(r.updated) || endIso,
 				}));
 
 				let consecutiveFailures = 0;
 				for (const c of recentCycles) {
-					if (c.status === "rejected" || c.status === "check_required" || c.status === "failed") {
+					if (["rejected","check_required","failed","uncertain","expired"].includes(c.status)) {
 						consecutiveFailures += 1;
 					} else {
 						break;
@@ -307,60 +255,61 @@ export function createOperationalReviewService(
 
 				let pendingActions = 0;
 				if (tables.has("ai_portfolio_actions")) {
-					const aRows = (
-						await db.execute(
-							"SELECT COUNT(*) AS cnt FROM ai_portfolio_actions WHERE status IN ('submitting','check_required')",
-						)
-					).rows;
+					const aRows = (await db.execute({
+						sql: `SELECT COUNT(*) AS cnt FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON a.cycle_id=c.id
+							WHERE c.environment=? AND a.status IN ('submitting','sending','reserved','check_required','uncertain')`,
+						args: [environment],
+					})).rows;
 					pendingActions = Number(aRows[0]?.cnt || 0);
 				}
 				let pendingReservations = 0;
 				if (tables.has("account_risk_reservations")) {
-					const rRows = (
-						await db.execute(
-							"SELECT COUNT(*) AS cnt FROM account_risk_reservations WHERE status NOT IN ('released','settled')",
-						)
-					).rows;
+					const rRows = (await db.execute({
+						sql: "SELECT COUNT(*) AS cnt FROM account_risk_reservations WHERE environment=? AND status NOT IN ('released','settled')",
+						args: [environment],
+					})).rows;
 					pendingReservations = Number(rRows[0]?.cnt || 0);
 				}
 
-				const cyc24 = cycRows.filter((r) => Number(r.updated ?? r.as_of ?? 0) >= cut24hMs);
-				const blockCounts = new Map<string, number>();
-				let executed24 = 0;
-				let blocked24 = 0;
-				for (const r of cyc24) {
-					const st = String(r.status || "");
-					if (st === "settled" || st === "executed") executed24 += 1;
-					else if (st === "rejected" || st === "check_required" || st === "failed") {
-						blocked24 += 1;
-						const reason = String(r.reason || st);
-						blockCounts.set(reason, (blockCounts.get(reason) || 0) + 1);
-					}
+				const { funnel, selected } = await readPortfolioWindow(db, nowMs, environment, tables.has("ai_portfolio_actions"));
+				const steps = await portfolioSteps(db, selected.map(s => String(s.cycle_id)));
+				const byTarget = new Map<string, typeof steps>();
+				for (const step of steps) {
+					const key = JSON.stringify([step.cycleId, step.target]);
+					const history = byTarget.get(key) || [];
+					history.push(step);
+					byTarget.set(key, history);
 				}
-				for (const r of cycRows.slice(0, 8)) {
-					const st = String(r.status || "");
-					const tsMs = Number(r.updated ?? r.as_of ?? 0);
-					if (
-						(st === "rejected" || st === "check_required" || st === "failed") &&
-						tsMs >= nowMs - 48 * 3_600_000
-					) {
-						incidents.push({
-							id: `pf:${String(r.id).slice(0, 12)}`,
-							at: toIsoSafe(tsMs) || new Date(nowMs).toISOString(),
-							module: "portfolio_ai",
-							severity: st === "check_required" ? "error" : "warning",
-							title: `组合 AI 周期 ${st}`,
-							detail: String(r.reason || "portfolio_execution_unavailable"),
-						});
-					}
+				const traces = selected.map(r => byTarget.get(JSON.stringify([r.cycle_id, r.target])) ?? []);
+				const recentSelections = selected.slice(0, 8).map((r,i) => {
+					const step = traces[i].at(-1);
+					return {
+						at: toIsoSafe(step?.observedAt ?? r.updated) || endIso, status: selectionStatus(r),
+						reason: diagnosticCode(step?.reason ?? r.reason), stage: diagnosticCode(step?.stage),
+						elapsedMs: step?.elapsedMs ?? null, signalAgeMs: step?.signalAgeMs ?? null,
+						stages: traces[i].map(s => ({stage: diagnosticCode(s.stage) ?? "unknown",
+							status: diagnosticCode(s.status) ?? "unknown", elapsedMs:s.elapsedMs})),
+					};
+				});
+				if (funnel.timings) {
+					funnel.timings.recheck = timingSummary(traces.map(t => t.find(s => s.stage === "recheck")?.signalAgeMs ?? NaN));
 				}
-
-				let activePortfolioResting = 0;
-				if (tables.has("llm_resting_orders")) {
-					const lr = (
-						await db.execute("SELECT COUNT(*) AS cnt FROM llm_resting_orders WHERE status = 'open' AND owner = 'portfolio'")
-					).rows;
-					activePortfolioResting = Number(lr[0]?.cnt || 0);
+				const failures = await db.execute({
+					sql: `SELECT id,status,updated,reason FROM ai_portfolio_cycles WHERE environment=? AND updated>=? AND updated<?
+						AND status IN ('rejected','failed','check_required','uncertain','expired','released') ORDER BY updated DESC LIMIT 20`,
+					args: [environment, nowMs - 48 * 3_600_000, nowMs],
+				});
+				for (const r of failures.rows) {
+					const st = String(r.status);
+					const tsMs = Number(r.updated);
+					incidents.push({
+						id: `pf:${String(r.id).slice(0, 12)}`,
+						at: toIsoSafe(tsMs) || new Date(nowMs).toISOString(),
+						module: "portfolio_ai",
+						severity: st === "check_required" || st === "uncertain" ? "error" : "warning",
+						title: `组合 AI 周期 ${st}`,
+						detail: diagnosticCode(r.reason) ?? st,
+					});
 				}
 
 				portfolioChannel = {
@@ -389,20 +338,15 @@ export function createOperationalReviewService(
 					statusText: !pfEnabled
 						? "未启用"
 						: chStatus === "blocked"
-							? `连续 ${consecutiveFailures} 轮异常`
+							? pendingActions || pendingReservations ? "执行待核验" : `连续 ${consecutiveFailures} 轮异常`
 							: chStatus === "warning"
 								? "最近 1 轮受阻"
 								: `正常 (${recentCycles[0]?.status || "idle"})`,
 					lastActivityAt: recentCycles[0]?.updatedAt || null,
-					funnel24h: {
-						evaluated: cyc24.length,
-						executed: executed24,
-						blocked: blocked24,
-						topBlockReason: pickTopReason(blockCounts),
-					},
-					perf7d: summarizePerf(portfolioTrades7d),
-					openPositions: openPortfolioCount,
-					activeResting: activePortfolioResting,
+					funnel24h: funnel, recentSelections,
+					perf7d: perf("portfolio_ai"),
+					openPositions: open.portfolio_ai || 0,
+					activeResting: resting.portfolio_ai || 0,
 					navTab: "tab-portfolio",
 				};
 			} catch {
@@ -415,6 +359,7 @@ export function createOperationalReviewService(
 		try {
 			const qCfg = await loadQuantConfig(db);
 			const qEnabled = qCfg.mode === "multi";
+			const quant = await readQuantWindow(db, nowMs, qCfg.execution).catch(() => ({ funnel: unavailableFunnel(), last: null }));
 			quantSummary = {
 				id: "crypto_quant",
 				label: "多策略量化 (15m)",
@@ -422,16 +367,11 @@ export function createOperationalReviewService(
 				mode: `${qCfg.mode}/${qCfg.execution}`,
 				status: !qEnabled ? "disabled" : "ok",
 				statusText: !qEnabled ? "未启用 (legacy)" : `${qCfg.execution} · ${qCfg.timeframe}`,
-				lastActivityAt: null,
-				funnel24h: {
-					evaluated: 0,
-					executed: 0,
-					blocked: 0,
-					topBlockReason: null,
-				},
-				perf7d: summarizePerf(scalpTrades7d),
-				openPositions: openQuantCount,
-				activeResting: 0,
+				lastActivityAt: quant.last,
+				funnel24h: quant.funnel,
+				perf7d: perf("crypto_quant"),
+				openPositions: open.crypto_quant || 0,
+				activeResting: resting.crypto_quant || 0,
 				navTab: "tab-quant",
 			};
 		} catch {
@@ -442,55 +382,26 @@ export function createOperationalReviewService(
 		let midtermSummary: OperationalChannelSummary | null = null;
 		if (tables.has("midterm_trend_events")) {
 			try {
-				let mtEnabled = false;
-				if (tables.has("system_config")) {
-					const r = (
-						await db.execute(
-							"SELECT value FROM system_config WHERE key = 'runtime:MIDTERM_TREND_4H_ENABLED' LIMIT 1",
-						)
-					).rows[0];
-					mtEnabled = String(r?.value || "").toLowerCase() === "true";
-				}
-				const mtRows = (
-					await db.execute(
-						"SELECT symbol, status, reason, created_at FROM midterm_trend_events WHERE created_at >= ? ORDER BY created_at DESC LIMIT 80",
-						[cut24hIso],
-					)
-				).rows;
-				const mtBlocks = new Map<string, number>();
-				let placed = 0;
-				for (const r of mtRows) {
-					const st = String(r.status || "");
-					if (st === "placed" || st === "filled") placed += 1;
-					else if (r.reason) {
-						const key = String(r.reason).slice(0, 36);
-						mtBlocks.set(key, (mtBlocks.get(key) || 0) + 1);
-					}
-				}
-				let activeMtResting = 0;
-				if (tables.has("llm_resting_orders")) {
-					const lr = (
-						await db.execute("SELECT COUNT(*) AS cnt FROM llm_resting_orders WHERE status = 'open' AND owner = 'midterm_4h_trend'")
-					).rows;
-					activeMtResting = Number(lr[0]?.cnt || 0);
-				}
+				const flag = async (key: string, def: string) => (await getRuntimeStringUncached(key, def, db)).trim().toLowerCase() === "true";
+				const mtEnabled = await flag("MIDTERM_4H_TREND_ENGINE_ENABLED", "false");
+				const modes = [await flag("MIDTERM_4H_EMA20_ENABLED","true") && "EMA20", await flag("MIDTERM_4H_KELTNER_ENABLED","true") && "Keltner"].filter(Boolean);
+				const mt = await readTrendWindow(db, nowMs, environment, tables.has("llm_resting_orders"))
+					.catch(() => ({ funnel: unavailableFunnel(), last: null, placed: null, keltner: null, ema: null }));
+				const strategies = (["midterm_4h_ema20","midterm_4h_keltner"] as const).map((id, i) => ({
+					id, label: i ? "Keltner" : "EMA20 GTX", perf7d: perf(id), openPositions: open[id] || 0,
+					activeResting: resting[id] || 0, placed: i ? 0 : mt.placed, filled: i ? mt.keltner : mt.ema,
+				}));
+				const openMidtermCount = strategies.reduce((n,s) => n+s.openPositions, 0);
+				const activeMtResting = strategies.reduce((n,s) => n+s.activeResting, 0);
+				const running = mtEnabled && modes.length > 0;
+				const enabled = running || openMidtermCount + activeMtResting > 0;
 				midtermSummary = {
-					id: "midterm_4h",
-					label: "4H 中长线直通引擎",
-					enabled: mtEnabled || openMidtermCount > 0,
-					mode: "4H EMA20 GTX",
-					status: !mtEnabled && openMidtermCount === 0 ? "disabled" : "ok",
-					statusText: mtEnabled ? `在线 · 在持 ${openMidtermCount} 笔` : openMidtermCount > 0 ? `仅持仓管理 (${openMidtermCount})` : "已关闭",
-					lastActivityAt: mtRows[0]?.created_at ? toIsoSafe(mtRows[0].created_at) : null,
-					funnel24h: {
-						evaluated: mtRows.length,
-						executed: placed,
-						blocked: Math.max(0, mtRows.length - placed),
-						topBlockReason: pickTopReason(mtBlocks),
-					},
-					perf7d: summarizePerf(midtermTrades7d),
-					openPositions: openMidtermCount,
-					activeResting: activeMtResting,
+					id: "midterm_4h", label: "4H 中长线直通引擎", enabled, mode: ["4H",...modes].join(" · "),
+					status: enabled ? "ok" : "disabled",
+					statusText: running ? `在线 · 在持 ${openMidtermCount} 笔` : enabled ? `仅持仓管理 (${openMidtermCount})` : "已关闭",
+					lastActivityAt: mt.last, funnel24h: mt.funnel, strategies,
+					perf7d: perf("midterm_4h_ema20","midterm_4h_keltner"),
+					openPositions: openMidtermCount, activeResting: activeMtResting,
 					navTab: "tab-quant",
 				};
 			} catch {
@@ -501,6 +412,10 @@ export function createOperationalReviewService(
 		// 4. Scanner Bridge Channel
 		const scannerExpected = Boolean(safety?.scannerBridge?.expected || safety?.scanner?.isRunning);
 		const scannerHealthy = safety?.scannerBridge ? safety.scannerBridge.healthy !== false : Boolean(safety?.scanner?.isRunning);
+		const scan = tables.has("scanner_forward_evaluations") ? (await db.execute({
+			sql: `SELECT count(*) n,max(timestamp) last,sum(decision='pass') passed,sum(decision='block') blocked
+				FROM scanner_forward_evaluations WHERE timestamp>=? AND timestamp<?`, args:[cut24hMs, nowMs],
+		}).catch(() => null))?.rows[0] : null;
 		const scannerSummary: OperationalChannelSummary = {
 			id: "scanner_bridge",
 			label: "信号扫描器桥接",
@@ -508,9 +423,9 @@ export function createOperationalReviewService(
 			mode: safety?.mode || "unknown",
 			status: !scannerExpected ? "idle" : scannerHealthy ? "ok" : "blocked",
 			statusText: !scannerExpected ? "未启用/待机" : scannerHealthy ? "桥接在线" : "桥接缺失",
-			lastActivityAt: null,
-			funnel24h: { evaluated: 0, executed: 0, blocked: 0, topBlockReason: null },
-			perf7d: { trades: 0, wins: 0, winRatePct: null, netPnlUsdt: 0, feesUsdt: 0, profitFactor: null },
+			lastActivityAt: toIsoSafe(scan?.last),
+			funnel24h: scan ? { evaluated: Number(scan.n), signals: Number(scan.passed), executed: 0, blocked: Number(scan.blocked), topBlockReason: null } : unavailableFunnel(),
+			perf7d: summarizeClosed([]),
 			openPositions: 0,
 			activeResting: 0,
 			navTab: "tab-scan",
@@ -520,7 +435,9 @@ export function createOperationalReviewService(
 		let usEquityChannel: UsEquityChannelObservation | undefined;
 		let usEquitySummary: OperationalChannelSummary | null = null;
 		try {
-			const eqSettings = await getTokenizedStockContractSettings();
+			const eqSettings = equitySettings;
+			if (!eqSettings) throw new Error("equity_settings_unavailable");
+			const eqScope = [environment, eqSettings.executionMode];
 			const session = classifyTokenizedStockSession(new Date(nowMs));
 			const etDayKey = getUsEquityEasternDayKey(new Date(nowMs));
 			const cachedPmAi = await getCachedUsEquityPreMarketAiOverlay(etDayKey).catch(() => null);
@@ -530,7 +447,11 @@ export function createOperationalReviewService(
 			if (tables.has("tokenized_stock_contract_positions")) {
 				const eqPosRows = (
 					await db.execute(
-						"SELECT position_id, symbol, side, status, quantity, entry_price, mark_price, unrealized_pnl, stop_loss, take_profit, COALESCE(NULLIF(native_stop_order_id,''),json_extract(metadata_json,'$.nativeStopOrderId')) AS native_stop_order_id, source, opened_at FROM tokenized_stock_contract_positions WHERE UPPER(status) = 'OPEN'",
+						{sql: `SELECT position_id,symbol,side,status,quantity,entry_price,mark_price,unrealized_pnl,stop_loss,take_profit,COALESCE(NULLIF(native_stop_order_id,''),CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.nativeStopOrderId') END) AS native_stop_order_id,source,opened_at
+							FROM tokenized_stock_contract_positions WHERE UPPER(status)='OPEN' AND
+							CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,'$.executionEnvironment'),?)=?
+							AND coalesce(json_extract(metadata_json,'$.executionMode'),?)=? ELSE 1 END`,
+							args: [environment,environment,eqSettings.executionMode,eqSettings.executionMode]},
 					)
 				).rows;
 				for (const p of eqPosRows) {
@@ -563,33 +484,31 @@ export function createOperationalReviewService(
 			let eqActiveResting = 0;
 			let eqFailedResting24h = 0;
 			if (tables.has("tokenized_stock_resting_orders")) {
-				const roRows = (
-					await db.execute(
-						"SELECT id, symbol, side, status, cancel_reason, updated_at FROM tokenized_stock_resting_orders ORDER BY updated_at DESC LIMIT 20",
-					)
-				).rows;
+				const roRows = (await db.execute({
+					sql: `SELECT id,symbol,side,status,cancel_reason,updated_at FROM tokenized_stock_resting_orders
+						WHERE environment=? AND execution_mode=? AND (status IN ('open','preparing','uncertain')
+						OR (julianday(updated_at)>=julianday(?) AND julianday(updated_at)<julianday(?)))`,
+					args: [...eqScope,cut48hIso,endIso],
+				})).rows;
 				for (const r of roRows) {
 					const st = String(r.status || "").toLowerCase();
 					const upd = String(r.updated_at || "");
-					if (st === "open" || st === "pending") eqActiveResting += 1;
-					if (st === "failed" && upd >= cut24hIso) eqFailedResting24h += 1;
-					if ((st === "failed" || st === "cancelled") && upd >= cut48hIso && r.cancel_reason) {
+					if (["open","preparing","uncertain"].includes(st)) eqActiveResting += 1;
+					if (st === "failed" && Date.parse(upd) >= cut24hMs) eqFailedResting24h += 1;
+					if ((st === "failed" || st === "cancelled") && Date.parse(upd) >= Date.parse(cut48hIso) && r.cancel_reason) {
 						incidents.push({
 							id: `eqro:${String(r.id).slice(0, 12)}`,
 							at: toIsoSafe(upd) || new Date(nowMs).toISOString(),
 							module: "us_equity",
 							severity: st === "failed" ? "error" : "warning",
 							title: `美股挂单 ${st} · ${String(r.symbol || "")}`,
-							detail: String(r.cancel_reason).slice(0, 160),
+							detail: diagnosticCode(r.cancel_reason) ?? st,
 						});
 					}
 				}
 			}
 
-			let eqCycEval24 = 0;
-			let eqCycExec24 = 0;
-			let eqCycBlk24 = 0;
-			const eqBlockCounts = new Map<string, number>();
+			const eqWindow = await readEquityWindow(db, nowMs, environment, eqSettings.executionMode).catch(unavailableFunnel);
 			let latestEqStatus: string | null = null;
 			let latestEqAt: string | null = null;
 			let latestEqReason: string | null = null;
@@ -597,15 +516,15 @@ export function createOperationalReviewService(
 			let latestPmScale: number | null = cachedPmAi ? cachedPmAi.riskScale : null;
 			let latestPmBlocked: string[] = cachedPmAi?.blockedSymbols || [];
 			if (tables.has("tokenized_stock_contract_cycles")) {
-				const eqCycRows = (
-					await db.execute(
-						"SELECT id, status, reason, as_of, snapshot_json FROM tokenized_stock_contract_cycles ORDER BY as_of DESC LIMIT 20",
-					)
-				).rows;
+				const eqCycRows = (await db.execute({
+					sql: `SELECT status,reason,as_of,snapshot_json FROM tokenized_stock_contract_cycles
+						WHERE environment=? AND execution_mode=? AND julianday(as_of)<julianday(?) ORDER BY as_of DESC LIMIT 1`,
+					args: [...eqScope,endIso],
+				})).rows;
 				if (eqCycRows[0]) {
 					latestEqStatus = String(eqCycRows[0].status || "");
 					latestEqAt = toIsoSafe(eqCycRows[0].as_of);
-					latestEqReason = eqCycRows[0].reason ? String(eqCycRows[0].reason) : null;
+					latestEqReason = diagnosticCode(eqCycRows[0].reason);
 					try {
 						const snap = JSON.parse(String(eqCycRows[0].snapshot_json || "{}"));
 						if (snap?.preMarketGate) {
@@ -617,47 +536,7 @@ export function createOperationalReviewService(
 						// Ignore
 					}
 				}
-				for (const r of eqCycRows) {
-					if (String(r.as_of || "") < cut24hIso) continue;
-					eqCycEval24 += 1;
-					const st = String(r.status || "");
-					if (st === "executed") eqCycExec24 += 1;
-					else if (st === "blocked" || st === "failed") {
-						eqCycBlk24 += 1;
-						const reason = String(r.reason || st).slice(0, 40);
-						eqBlockCounts.set(reason, (eqBlockCounts.get(reason) || 0) + 1);
-					}
-				}
 			}
-
-			// Compute 7d US equity closed trade stats (match close against open price by position_id)
-			const eqClosedPerfRows: Array<{ pnl: number; fee: number }> = [];
-			if (tables.has("tokenized_stock_contract_trades")) {
-				const eqTrRows = (
-					await db.execute(
-						"SELECT position_id, side, type, quantity, price, timestamp FROM tokenized_stock_contract_trades WHERE timestamp >= ? ORDER BY id ASC",
-						[cut7dIso],
-					)
-				).rows;
-				const openByPos = new Map<string, { price: number; side: string }>();
-				for (const r of eqTrRows) {
-					const pid = String(r.position_id || "");
-					const typ = String(r.type || "").toLowerCase();
-					if (typ === "open") {
-						openByPos.set(pid, { price: Number(r.price || 0), side: String(r.side || "long").toLowerCase() });
-					} else if (typ === "close") {
-						const op = openByPos.get(pid);
-						if (op && op.price > 0) {
-							const qty = Math.abs(Number(r.quantity || 0));
-							const closePx = Number(r.price || 0);
-							const dir = op.side === "short" ? -1 : 1;
-							const gross = (closePx - op.price) * qty * dir;
-							eqClosedPerfRows.push({ pnl: gross, fee: 0 });
-						}
-					}
-				}
-			}
-
 			usEquityChannel = {
 				enabled: eqSettings.enabled,
 				executionMode: eqSettings.executionMode,
@@ -697,13 +576,8 @@ export function createOperationalReviewService(
 						? `${eqUnprotected} 笔无原生止损`
 						: `${session.label} · 盘前 ${eqSettings.preMarketGateMode}${latestPmScale !== null ? ` (${latestPmScale}x)` : ""}`,
 				lastActivityAt: latestEqAt,
-				funnel24h: {
-					evaluated: eqCycEval24,
-					executed: eqCycExec24,
-					blocked: eqCycBlk24,
-					topBlockReason: pickTopReason(eqBlockCounts),
-				},
-				perf7d: summarizePerf(eqClosedPerfRows),
+				funnel24h: eqWindow,
+				perf7d: perf("us_equity"),
 				openPositions: eqOpenCount,
 				activeResting: eqActiveResting,
 				navTab: "tab-tokenized-equities",
@@ -712,12 +586,33 @@ export function createOperationalReviewService(
 			// Best-effort
 		}
 
-		const channels: OperationalChannelSummary[] = [];
-		if (portfolioSummary) channels.push(portfolioSummary);
-		if (quantSummary) channels.push(quantSummary);
-		if (midtermSummary) channels.push(midtermSummary);
+		const missing = (id: string, label: string, navTab: string): OperationalChannelSummary => ({
+			id, label, navTab, enabled: false, mode: "—", status: "warning", statusText: "数据不可用",
+			lastActivityAt: null, funnel24h: unavailableFunnel(), perf7d: summarizeClosed([],true),
+			openPositions: null, activeResting: null,
+		});
+		const channels: OperationalChannelSummary[] = [
+			portfolioSummary ?? missing("portfolio_ai", "组合 AI 执行", "tab-portfolio"),
+			quantSummary ?? missing("crypto_quant", "多策略量化 (15m)", "tab-quant"),
+			midtermSummary ?? missing("midterm_4h", "4H 中长线直通引擎", "tab-quant"),
+		];
+		for (const id of ["legacy_midterm","unattributed"] as const) {
+			const perf7d = perf(id);
+			if (!perf7d.trades && !open[id] && !resting[id]) continue;
+			channels.push({
+				id, label: id === "legacy_midterm" ? "历史中长线" : "归属待核验", enabled: false, mode: "—",
+				status: "idle", statusText: "仅统计持仓与平仓", lastActivityAt: null, funnel24h: unavailableFunnel(),
+				perf7d, openPositions: open[id] || 0, activeResting: resting[id] || 0, navTab: "tab-quant",
+			});
+		}
 		channels.push(scannerSummary);
-		if (usEquitySummary) channels.push(usEquitySummary);
+		channels.push(usEquitySummary ?? missing("us_equity", "币安美股永续", "tab-us-equity"));
+		for (const channel of channels) {
+			if (channel.status === "ok" && (channel.funnel24h.unavailable || channel.perf7d.unavailable)) {
+				channel.status = "warning";
+				channel.statusText = "数据不可用";
+			}
+		}
 
 		incidents.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 

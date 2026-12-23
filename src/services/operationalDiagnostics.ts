@@ -21,6 +21,44 @@ export type OperationalTelemetry = {
   startedAt: string | null;
 };
 
+export type OperationalPerformance = {
+  trades: number;
+  wins: number;
+  winRatePct: number | null;
+  netPnlUsdt: number | null;
+  feesUsdt: number | null;
+  profitFactor: number | null;
+  grossPnlUsdt?: number | null;
+  netBeforeFundingUsdt?: number | null;
+  fundingUsdt?: number | null;
+  recordedFeesUsdt?: number | null;
+  verifiedTrades?: number;
+  verifiedNetSubtotalUsdt?: number | null;
+  beforeFundingTrades?: number;
+  beforeFundingSubtotalUsdt?: number | null;
+  pendingTrades?: number;
+  oldestUnverifiedFundingMs?: number | null;
+  issues?: Record<string, number>;
+  unavailable?: boolean;
+};
+
+export type TimingSummary = { count: number; p50Ms: number; p95Ms: number; maxMs: number };
+export type OperationalFunnel = {
+  evaluated: number;
+  executed: number;
+  blocked: number;
+  topBlockReason: string | null;
+  signals?: number;
+  placed?: number;
+  filled?: number;
+  pending?: number;
+  rejected?: number;
+  expired?: number;
+  errors?: number;
+  unavailable?: boolean;
+  timings?: Partial<Record<"model" | "cycle" | "signal" | "submission" | "confirmation" | "result" | "entry" | "recheck" | "intake", TimingSummary>>;
+};
+
 export type OperationalChannelSummary = {
   id: string;
   label: string;
@@ -29,22 +67,14 @@ export type OperationalChannelSummary = {
   status: "ok" | "warning" | "blocked" | "idle" | "disabled";
   statusText: string;
   lastActivityAt: string | null;
-  funnel24h: {
-    evaluated: number;
-    executed: number;
-    blocked: number;
-    topBlockReason: string | null;
-  };
-  perf7d: {
-    trades: number;
-    wins: number;
-    winRatePct: number | null;
-    netPnlUsdt: number;
-    feesUsdt: number;
-    profitFactor: number | null;
-  };
-  openPositions: number;
-  activeResting: number;
+  funnel24h: OperationalFunnel;
+  perf7d: OperationalPerformance;
+  strategies?: Array<{id: string; label: string; perf7d: OperationalPerformance; openPositions: number; activeResting: number; placed: number | null; filled: number | null}>;
+  recentSelections?: Array<{at: string; status: string; reason: string | null; stage: string | null; elapsedMs: number | null; signalAgeMs: number | null;
+    stages?: Array<{stage: string; status: string; elapsedMs: number}>;
+  }>;
+  openPositions: number | null;
+  activeResting: number | null;
   navTab: string;
   navSubTab?: string;
 };

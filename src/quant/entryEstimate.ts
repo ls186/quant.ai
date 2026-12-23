@@ -27,7 +27,7 @@ export function captureQuantEntryEstimate(input:{signal:QuantSignal;config:Quant
   const snapshot={version:1 as const,mode:'observe' as const,symbol:signal.symbol,side:signal.side,
     signalIdentity:structuredClone(signal),admissionConfig:structuredClone(config),configurationRevision:input.configurationRevision,runtimeConfigDigest:input.runtimeConfigDigest,
     signal:{entry:signal.entry,stopPct:signal.stopPct,targetPct:signal.targetPct,barClose:signal.barClose,expiresAt:signal.expiresAt},
-    reference:{price:reference,source:input.referenceSource,receivedAt:input.receivedAt,maxAgeMs:quoteMaxAgeMs,exchangeTimestamp:null},
+    reference:{price:reference,source:input.referenceSource,receivedAt:input.receivedAt,maxAgeMs:quoteMaxAgeMs,exchangeTimestamp:null as number|null},
     order:{...execution,priceTick:Number.isFinite(input.priceTick)&&input.priceTick>0?input.priceTick:null,
       // Market orders have no exchange-enforced worst fill price. A budget estimate is not a bound.
       adverseFillBound:isBoundLimit?execution.price:null},
@@ -44,12 +44,12 @@ export type QuantEntryEstimate=ReturnType<typeof captureQuantEntryEstimate>;
 
 /** Refresh evidence from a newly checked book, without repricing the order or changing its sizing. */
 export function refreshQuantEntryEstimate(estimate:QuantEntryEstimate, signal:QuantSignal, config:QuantConfig,
-  reference:number, receivedAt:number, priceTick:number, revision?:string) {
+  reference:number, receivedAt:number, priceTick:number, revision?:string, exchangeTimestamp:number|null=null) {
   assertQuantEstimateInputs(estimate,signal,config,revision);
   const plan=quantEntryPlan(signal,config,reference,'executable_quote');
   quantEntryPlan(signal,config,estimate.sizing.riskPrice,'budget_estimate');
   const {hash:previousHash,...snapshot}=estimate;
-  const refreshed={...snapshot,reference:{...snapshot.reference,price:reference,source:'orderbook' as const,receivedAt},
+  const refreshed={...snapshot,reference:{...snapshot.reference,price:reference,source:'orderbook' as const,receivedAt,exchangeTimestamp},
     comparison:{...snapshot.comparison,reference:{allowed:true as const,entry:reference,...plan}}};
   const result={...refreshed,hash:createHash('sha256').update(JSON.stringify(refreshed)).digest('hex')};
   const isBoundLimit=estimate.order.executionType==='protected_ioc'||estimate.order.executionType==='passive_maker';

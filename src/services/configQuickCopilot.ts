@@ -116,7 +116,9 @@ export interface ConfigCopilotRuntimeContext {
   recent7dSummary?: {
     totalTrades: number;
     winRatePct: number | null;
-    netPnlUsdt: number;
+    verifiedTrades?: number;
+    netPnlUsdt: number | null;
+    netBeforeFundingUsdt?: number | null;
     topBlockedReasons: Array<{ reason: string; count: number }>;
   };
 }

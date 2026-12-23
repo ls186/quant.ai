@@ -4,7 +4,7 @@ import type { IExchangeClient } from "../services/exchangeClient";
 import { confirmTerminalOrder, parseFilledOrder } from "../utils/orderUtils";
 import { assertQuantEnvironment } from "./environment";
 import { assertLegacyCloseEnvironment } from "./legacyCloseSettlement";
-import { updateQuantOrder, type QuantOrderIntent, type QuantOrderRequest } from "./orderJournal";
+import { updateQuantOrder, type QuantOrderContext, type QuantOrderIntent, type QuantOrderRequest } from "./orderJournal";
 import { inspectRecoveryOrder, recordQuantOrderObservation } from "./orderObservation";
 import { ExchangeReadUnavailableError } from "../services/exchangeReadFailure";
 import { queryWithSubmissionReceipt } from './submissionReceipt';
@@ -25,15 +25,20 @@ export async function confirmQuantOrder(
   const request = JSON.parse(intent.request_json) as QuantOrderRequest;
   const startedAt = Date.now();
   let reads = 0, lookupLag = false;
-  const assertEnvironment = JSON.parse(intent.context_json).legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
+  const context = JSON.parse(intent.context_json) as QuantOrderContext;
+  let verifiedResting = false;
+  const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
   const readObservedOrder = async (orderId: string, contract?: string) => {
     reads++;
     assertEnvironment(intent.execution, intent.environment);
     const order = await queryWithSubmissionReceipt(db, intent, () => client.getOrder(orderId, contract));
+    // A conflicting observation revokes cancellation authority. A failed read alone does not.
+    verifiedResting = false;
     if (intent.environment.startsWith("binance:") && order?.clientOrderId && order.clientOrderId !== intentId)
       throw new Error("委托回报客户端标识不一致");
     const observation = inspectRecoveryOrder(order, request, intent.order_id);
     await recordQuantOrderObservation(db, intent, observation);
+    verifiedResting = !observation.isTerminal;
     return order;
   };
   // Only terminal polling may make one alternate read. Never infer a fill
@@ -81,13 +86,23 @@ export async function confirmQuantOrder(
     const waitTtlMs = options?.waitTtlMs ?? 0;
     if (request.tif?.toLowerCase() === "gtx" && Number.isFinite(waitTtlMs) && waitTtlMs > 0) {
       const pollMs = Math.max(20, Math.min(10_000, Math.floor(options?.pollIntervalMs ?? 3000)));
-      const deadline = Date.now() + waitTtlMs;
+      const boundedEntry = intent.action === "open" && context.config?.timeframe === "15m" &&
+        context.signal?.strategy === "range_reversion" && !context.signal.validation;
+      const now = Date.now();
+      const preparedAt = Date.parse(intent.created_at);
+      const expiry = context.signal?.expiresAt;
+      // Confirmation may start well after dispatch. Never grant a new resting
+      // window on delayed ACK, and never extend a signal into the next bar.
+      const deadline = !boundedEntry ? now + waitTtlMs :
+        Number.isFinite(preparedAt) && Number.isFinite(expiry)
+          ? Math.min(now + waitTtlMs, preparedAt + waitTtlMs, expiry!) : now;
       while (true) {
+        if (boundedEntry && verifiedResting && Date.now() >= deadline) break;
         try {
           const parsed = parseFilledOrder(await readObservedOrder(intent.order_id, request.contract), fallbackPrice);
           if (parsed.isTerminal) return parsed;
         } catch (pollErr) {
-          if (Date.now() >= deadline) throw pollErr;
+          if (Date.now() >= deadline && !(boundedEntry && verifiedResting)) throw pollErr;
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
@@ -96,6 +111,10 @@ export async function confirmQuantOrder(
       const started = Date.now();
       let cancelAck = false;
       if (client.cancelOrder) {
+        if (boundedEntry) {
+          if (!verifiedResting) throw new Error("量化挂单未核实，保留委托待核对");
+          assertEnvironment(intent.execution, intent.environment);
+        }
         try {
           await client.cancelOrder(intent.order_id, request.contract);
           cancelAck = true;

@@ -8,6 +8,7 @@ import { digest } from "./policy";
 import { positionFingerprint } from "../services/decisionDispatch";
 import { isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { quantEnvironment } from "../quant/environment";
+import { assertEntryFresh } from "./executionDiagnostics";
 
 export const PORTFOLIO_TESTNET_CONFIRM_PHRASE = "确认启用组合测试网执行";
 export const PORTFOLIO_LIVE_CONFIRM_PHRASE = "确认启用组合正式盘实盘执行";
@@ -183,6 +184,7 @@ export async function markSending(
 	s: PortfolioSnapshot,
 	id: string,
 	request: { intent: string; size: number; price: number; leverage: number },
+	assertQuoteFresh?: () => void,
 ) {
 	const tx = await db.transaction("write");
 	try {
@@ -204,14 +206,17 @@ export async function markSending(
 			args: [now, id, s.snapshotId, Math.abs(request.size)],
 		});
 		if (!row.rowsAffected) throw Error("reservation_unavailable");
-		await tx.execute({
-			sql: "UPDATE ai_portfolio_actions SET status='sending',receipt=?,updated=? WHERE intent_id=?",
-			args: [JSON.stringify(request), now, id],
+		const action = await tx.execute({
+			sql: "UPDATE ai_portfolio_actions SET status='sending',receipt=?,updated=? WHERE intent_id=? AND cycle_id=? AND action='select' AND status='reserved'",
+			args: [JSON.stringify(request), now, id, s.snapshotId],
 		});
-		await tx.execute({
-			sql: "UPDATE ai_portfolio_cycles SET status='sending',updated=? WHERE id=?",
+		const cycle = await tx.execute({
+			sql: "UPDATE ai_portfolio_cycles SET status='sending',updated=? WHERE id=? AND status='reserved'",
 			args: [now, s.snapshotId],
 		});
+		if (action.rowsAffected !== 1 || cycle.rowsAffected !== 1) throw Error("reservation_unavailable");
+		assertEntryFresh(s, Date.now());
+		assertQuoteFresh?.();
 		await tx.commit();
 	} catch (e) {
 		await tx.rollback();

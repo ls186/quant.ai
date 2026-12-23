@@ -7,6 +7,7 @@ import { sendNotification } from '../services/notificationService';
 import { quantTimeframeMs } from "./timeframe";
 import { hasRecentQuantOpen, validationConfig, validationDue, validationSignal } from "./testnetCadence";
 import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
+import { assertRangeMakerSignal } from "./rangeMakerGuard";
 import { capturePaperFundingCoverage, assertPaperFundingCoverage } from "./paperFundingGuard";
 import { assertExpectedQuantConfigRevision, assertQuantConfigPrecondition, type QuantConfigPrecondition } from './configRevision';
 import { probeExecutionQuote } from '../services/executionQuoteProbe';
@@ -317,6 +318,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
   };
   const assertEntry = () => { if (!entryAllowed()) throw new Error("量化扫描已停止或重启，本批次禁止继续开仓");
     if (retiredQuantPeriod(c) || s.strategy === "minute_scalp") throw new Error(retiredQuantReason);
+    assertRangeMakerSignal(s, c);
     assertQuantSignalConfigRevision(signalConfig);
     if(leverageSelectionRevision && leverageSelectionRevision!==riskConfigRevision())throw new Error("降杠杆后配置已变化，禁止继续开仓"); };
 	assertEntry();

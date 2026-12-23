@@ -1,10 +1,11 @@
+import { midTermEntryBudget } from "./midTermEntryBudget";
+import { assertFreshMidTermEntry, readMidTermOpeningFills } from "./midTermEntryGuard";
 import { assertEntryAuthorized } from "./instrumentEntryGuard";
 import {trendMode, pinnedTrend, rankedTrend, stageTrend} from "../marketDiscovery/trendUniverse";
 import { pinConfigured4h } from "../marketDiscovery/fourHourView";
 import { prepareQuantOrder, submitQuantOrder, pendingQuantOrders, updateQuantOrder, type QuantOrderIntent } from "../quant/orderJournal";
 import { confirmQuantOrder } from "../quant/orderConfirmation";
 import { poolExchangeState, poolNear } from "../quant/positionPoolProof";
-import { proveOpeningFills } from "../quant/openFillProof";
 import { latchAccountHalt } from "./accountSafety";
 import { assertQuantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
@@ -1340,6 +1341,7 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
 }
 
 interface KeltnerEntryExecResult {
+  entryTiming?: { checkedAt: number };
   success: boolean;
   intentId?: string;
   reasonCode?: string;
@@ -1366,6 +1368,7 @@ async function executeMidTerm4hKeltnerEntry(
     available: number;
     fundingStats: FundingCrowdingStats | null;
     barClose: number;
+    sameSideCount: number;
   },
   deps: { db: Client; client: IExchangeClient },
 ): Promise<KeltnerEntryExecResult> {
@@ -1403,6 +1406,7 @@ async function executeMidTerm4hKeltnerEntry(
     if (typeof client.getFuturesAccount === "function") {
       await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
     }
+    const quoteRequestedAt = Date.now();
     const [contractInfo, book, livePositions, activeResting] = await Promise.all([
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
@@ -1444,11 +1448,11 @@ async function executeMidTerm4hKeltnerEntry(
       return { success: false, reasonCode: "invalid_stop_price", message: `Keltner 止损价 ${alignedStop} 与现价 ${refPrice} 方向无效` };
     }
 
-    const effectiveRiskPct = riskPercent * Math.max(0.2, Math.min(1, riskScale));
-    const riskBudgetUsdt = equity * (effectiveRiskPct / 100);
-    const maxNotional = equity * 0.30;
-    const targetNotional = Math.min(maxNotional, riskBudgetUsdt / (stopPct + 0.0014));
-    const marginBudget = Math.min(available * 0.85, equity * 0.15, targetNotional / leverage);
+    const { effectiveRiskPct, marginBudget } = midTermEntryBudget({
+      engine: "keltner", equity, available, riskPercent, riskScale, leverage, stopPct,
+      sameSideCount: input.sameSideCount,
+      sameSideDecayEnabled: process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED === "true",
+    });
     if (!(marginBudget > 0)) {
       return { success: false, reasonCode: "insufficient_margin", message: `可用保证金不足 (${available.toFixed(2)} U)` };
     }
@@ -1490,6 +1494,9 @@ async function executeMidTerm4hKeltnerEntry(
       setup, effectiveRiskPct, equity, available, fundingStats, barClose, leverage, tick,
       stopDist, multiplier:rules.multiplier, liveCount:livePositions.length, expiresAt:Date.now()+30000,
     };
+    const timing = { barClose, quoteRequestedAt, exchangeTimestamp: book.exchangeTimestamp,
+      quoteMaxAgeMs: Number(await getRuntimeString("QUANT_ENTRY_QUOTE_MAX_AGE_MS", "30000")) };
+    let entryTiming = assertFreshMidTermEntry(timing);
     const managed = await submitManagedCryptoOrder({
       db,
       client,
@@ -1504,6 +1511,7 @@ async function executeMidTerm4hKeltnerEntry(
         await admission!.check();
         await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
         await assertEntryAuthorized(symbol);
+        entryTiming = assertFreshMidTermEntry(timing);
       },
     });
     if (managed.unfilled) {
@@ -1517,7 +1525,7 @@ async function executeMidTerm4hKeltnerEntry(
         fn();
       }
     };
-    return await settleKeltnerEntry(db, client, intent, managed.orderId, managed.filledSize, releaseExecOnce);
+    return { ...await settleKeltnerEntry(db, client, intent, managed.orderId, managed.filledSize, releaseExecOnce), entryTiming };
   } catch (err: any) {
     if (intentId && (await pendingQuantOrders(db,symbol)).some(row=>row.client_order_id===intentId)) {
       await latchAccountHalt(db,`unknown_open_order:${symbol}:${intentId}`);
@@ -1525,7 +1533,7 @@ async function executeMidTerm4hKeltnerEntry(
     }
     return {
       success: false,
-      reasonCode: "keltner_exec_error",
+      reasonCode: /^midterm_4h_(signal_expired|quote_stale)$/.test(err?.message) ? err.message : "keltner_exec_error",
       message: err?.message || String(err),
     };
   } finally {
@@ -1567,9 +1575,9 @@ export async function settleKeltnerEntry(db:Client, client:IExchangeClient, inte
         request.tif!=="ioc" || request.reduceOnly || request.clientOrderId!==intent.client_order_id ||
         Math.sign(request.size)!==(side==="long"?1:-1) || !(filledQty>0 && filledQty<=Math.abs(request.size)+1e-10))
       throw Error("4H IOC order mismatch");
-    const startTime=Date.parse(intent.created_at)-120000, endTime=Date.now()+5000;
-    const fills=await client.getExecutionFills(contract,{startTime,endTime,expectedOrder:{id:orderId,quantity:filledQty}});
-    const entry=proveOpeningFills(fills,{orderId,contract,side,startTime,endTime,filledSize:filledQty});
+    const entry = await readMidTermOpeningFills(client, {
+      orderId, contract, side, startTime: Date.parse(intent.created_at) - 120000, filledSize: filledQty,
+    });
     const fillPrice=entry.price,totalFee=entry.fee;
     if (side==="long" ? fillPrice>request.price+1e-9 : fillPrice<request.price-1e-9) throw Error("4H IOC price mismatch");
     const finalStopRaw = side === "long" ? fillPrice - stopDist : fillPrice + stopDist;
@@ -2259,7 +2267,7 @@ export async function runMidTerm4hTrendScan(
 
       if (engine === "keltner" && cand.keltnerSetup) {
         const res = await executeMidTerm4hKeltnerEntry(
-          { symbol, setup: cand.keltnerSetup, riskPercent, riskScale, equity, available, fundingStats, barClose },
+          { symbol, setup: cand.keltnerSetup, sameSideCount: sideCounts[side], riskPercent, riskScale, equity, available, fundingStats, barClose },
           { db, client },
         );
         if (res.success) {
@@ -2280,7 +2288,7 @@ export async function runMidTerm4hTrendScan(
           args: [
             eventId, envId, symbol, barClose, res.success ? "keltner_filled" : res.reasonCode==="receipt_pending" ? "receipt_pending" : `blocked:${res.reasonCode || "rejected"}`,
             side, res.fillPrice ?? refPx, res.stopLoss ?? refSl, null,
-            res.message, JSON.stringify({ metrics: metricsPayload, orderResult: res }), nowIso,
+            res.message, JSON.stringify({ metrics: { ...metricsPayload, signalAt: barClose }, orderResult: res }), nowIso,
           ],
         });
         continue;
@@ -2288,12 +2296,12 @@ export async function runMidTerm4hTrendScan(
 
       // Engine B: EMA20 GTX Pullback resting limit order
       const setup = cand.ema20Setup!;
-      const effectiveRiskPct = riskPercent * Math.max(0.2, Math.min(1, riskScale));
-      const riskBudgetUsdt = equity * (effectiveRiskPct / 100);
-      const maxNotional = equity * 0.30;
-      const targetNotional = Math.min(maxNotional, riskBudgetUsdt / (setup.stopPct! + 0.0012));
       const leverage = setup.recommendedLeverage!;
-      const amountUsdt = Number(Math.min(available * 0.85, equity * 0.15, targetNotional / leverage).toFixed(2));
+      const { effectiveRiskPct, maxNotional, amountUsdt } = midTermEntryBudget({
+        engine: "ema20_gtx", equity, available, riskPercent, riskScale, leverage, stopPct: setup.stopPct!,
+        sameSideCount: sideCounts[side],
+        sameSideDecayEnabled: process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED === "true",
+      });
 
       const intentNote = JSON.stringify({
         midTermTrend4h: {
@@ -2326,6 +2334,7 @@ export async function runMidTerm4hTrendScan(
           invalidationPrice: setup.stopLoss!,
           intentNote,
           sourceMode: "midterm_4h_trend",
+          signalBarClose: barClose,
         },
         { db, client },
       );
@@ -2392,7 +2401,7 @@ export async function runMidTerm4hTrendScan(
         args: [
           eventId, envId, symbol, barClose, res.success ? "placed" : res.state==="reconciling"?"receipt_pending":`blocked:${res.reasonCode || "rejected"}`,
           setup.side!, res.limitPrice ?? setup.limitPrice!, res.stopLoss ?? setup.stopLoss!, setup.takeProfit!,
-          res.message, JSON.stringify({ metrics: metricsPayload, orderResult: res }), nowIso,
+          res.message, JSON.stringify({ metrics: { ...metricsPayload, signalAt: barClose }, orderResult: res }), nowIso,
         ],
       });
     } catch (err) {

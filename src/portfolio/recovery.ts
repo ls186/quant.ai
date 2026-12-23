@@ -19,6 +19,7 @@ import { executionAvailable, finishReservation } from "./reservation";
 import { adjudicate } from "./planner";
 import { computePortfolioFallbackTakeProfit } from "./policy";
 import type { PortfolioSnapshot } from "./snapshot";
+import { initPortfolio } from "./store";
 
 const pending = ["sending", "uncertain"];
 export async function resolvePortfolioOrder(
@@ -163,8 +164,9 @@ async function reconcile(
 	const row = (
 		await db.execute({
 			sql: `SELECT r.*,c.snapshot,c.proposal,a.receipt FROM account_risk_reservations r
- JOIN ai_portfolio_cycles c ON c.id=r.cycle_id JOIN ai_portfolio_actions a ON a.intent_id=r.id
- WHERE r.id=? AND r.environment=? AND r.owner='ai'`,
+ JOIN ai_portfolio_cycles c ON c.id=r.cycle_id AND c.environment=r.environment
+ JOIN ai_portfolio_actions a ON a.intent_id=r.id AND a.cycle_id=c.id AND a.action='select'
+ WHERE r.id=? AND r.environment=? AND r.owner='ai' AND a.status=r.status AND c.status=r.status`,
 			args: [id, env.id],
 		})
 	).rows[0];
@@ -482,12 +484,29 @@ export async function recoverPortfolio(db: Client, client: IExchangeClient) {
 		)
 	).rows.length;
 	if (!exists) return;
+	await initPortfolio(db);
 	const env = quantEnvironment().id;
 	const now = Date.now();
-	await db.execute({
+	await db.batch([{
 		sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'expired' END,reason='interrupted',updated=? WHERE environment=? AND status IN ('planning','validated','reviewing') AND expires<?",
 		args: [now, env, now - 120000],
-	});
+	},{
+		// A select without a reservation never acquired permission to send.
+		// Preserve its original cycle failure time and reason on legacy ledgers.
+		sql: `UPDATE ai_portfolio_actions AS a SET
+			status=CASE WHEN a.status='submitting' THEN 'check_required'
+				WHEN c.status='expired' THEN 'expired' ELSE 'rejected' END, updated=c.updated
+			FROM ai_portfolio_cycles c
+			WHERE c.id=a.cycle_id AND c.environment=? AND c.mode='execute'
+				AND c.status IN ('rejected','expired','check_required') AND a.intent_id IS NULL
+				AND a.receipt IS NULL AND a.action IN ('select','cancel','reprice','reduce','close')
+				AND ((a.status='validated' AND (a.action='select' OR c.status='expired'))
+					OR (a.status='submitting' AND c.status='check_required'))
+				AND NOT EXISTS (SELECT 1 FROM account_risk_reservations r WHERE r.cycle_id=c.id)`,
+		args: [env],
+	}], "write");
+	const hasResting = (await db.execute("PRAGMA table_info(llm_resting_orders)")).rows
+		.some(row => row.name === "decision_id");
 	const rows = (
 		await db.execute({
 			sql: `SELECT r.id,r.status,c.expires FROM account_risk_reservations r JOIN ai_portfolio_cycles c ON c.id=r.cycle_id
@@ -499,6 +518,12 @@ export async function recoverPortfolio(db: Client, client: IExchangeClient) {
 	for (const row of rows) {
 		const id = String(row.id);
 		if (row.status === "reserved") {
+			// GTX can crash between the adapter call and its first acknowledgement.
+			// Its journal (and syncLlmRestingOrders) owns recovery, even after expiry.
+			if (hasResting && (await db.execute({
+				sql: "SELECT 1 FROM llm_resting_orders WHERE id=? AND environment=? AND owner='portfolio'",
+				args: [id,env],
+			})).rows.length) continue;
 			if (Number(row.expires) <= Date.now())
 				await finishReservation(
 					db,
@@ -526,6 +551,23 @@ export async function recoverPortfolio(db: Client, client: IExchangeClient) {
 			continue;
 		await latchAccountHalt(db, "portfolio_uncertain:" + id);
 	}
+	if (hasResting) await db.batch([{
+		sql: `UPDATE ai_portfolio_actions AS a SET status=r.status, updated=?
+			FROM llm_resting_orders r JOIN ai_portfolio_cycles c ON c.environment=r.environment
+			WHERE c.id=a.cycle_id AND c.environment=? AND c.status='check_required'
+				AND a.status='check_required' AND a.action IN ('cancel','reprice')
+				AND a.target='order:'||r.id AND r.owner='portfolio'
+				AND r.status IN ('filled','partially_filled','cancelled','expired','failed')`,
+		args:[Date.now(),env],
+	},{
+		sql: `UPDATE ai_portfolio_cycles AS c SET status='reviewed',updated=?
+			WHERE environment=? AND status='check_required'
+			AND EXISTS(SELECT 1 FROM ai_portfolio_actions a WHERE a.cycle_id=c.id
+				AND a.action IN ('cancel','reprice') AND a.status IN ('filled','partially_filled','cancelled','expired','failed'))
+			AND NOT EXISTS(SELECT 1 FROM ai_portfolio_actions a WHERE a.cycle_id=c.id
+				AND a.status IN ('check_required','submitting','uncertain','sending','reserved'))`,
+		args:[Date.now(),env],
+	}], "write");
 	await reconcilePendingPortfolioExits(db, client, env);
 }
 

@@ -2219,6 +2219,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				folds: body.folds !== undefined ? Number(body.folds) : undefined,
 				executionStyle: body.executionStyle as any,
 				gtxTtlMinutes: body.gtxTtlMinutes !== undefined ? Number(body.gtxTtlMinutes) : undefined,
+				feeBpsPerSide: body.feeBpsPerSide !== undefined ? Number(body.feeBpsPerSide) : undefined,
+				slippageBpsPerSide: body.slippageBpsPerSide !== undefined ? Number(body.slippageBpsPerSide) : undefined,
 				require4hAlignment:
 					body.require4hAlignment !== undefined ? Boolean(body.require4hAlignment) : undefined,
 				postSlCooldownMinutes:
@@ -10248,34 +10250,27 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			capitalDriftPercent = plan.driftPercent;
 			capitalNeedsAttention = plan.needsAttention;
 		} catch {}
-		let recent7dSummary: {
-			totalTrades: number;
-			winRatePct: number | null;
-			netPnlUsdt: number;
-			topBlockedReasons: Array<{ reason: string; count: number }>;
-		} = { totalTrades: 0, winRatePct: null, netPnlUsdt: 0, topBlockedReasons: [] };
+		let recent7dSummary: import("../services/configQuickCopilot").ConfigCopilotRuntimeContext["recent7dSummary"];
 		try {
-			const cutoffIso = new Date(Date.now() - 7 * 86400_000).toISOString();
-			const tradeRow = (await dbClient.execute({
-				sql: `SELECT COUNT(*) AS total,
-				      SUM(CASE WHEN CAST(pnl AS REAL) > 0 THEN 1 ELSE 0 END) AS wins,
-				      COALESCE(SUM(CAST(pnl AS REAL)), 0) AS net_pnl
-				      FROM trades WHERE type = 'close' AND status = 'filled' AND timestamp >= ?`,
-				args: [cutoffIso],
-			})).rows[0];
-			const totalTrades = Number(tradeRow?.total ?? 0);
-			const wins = Number(tradeRow?.wins ?? 0);
-			const netPnlUsdt = Number(Number(tradeRow?.net_pnl ?? 0).toFixed(4));
+			const { loadClosedTradeLedger } = await import("../services/closedTradeLedger");
+			const { summarizeClosed } = await import("../services/operationalMetrics");
+			const now = Date.now();
+			const cutoffIso = new Date(now - 7 * 86400_000).toISOString();
+			const { crypto } = await loadClosedTradeLedger(dbClient, now, { environment: quantEnvironment().id });
+			const perf = summarizeClosed(crypto);
 			const blockedRows = (await dbClient.execute({
 				sql: `SELECT substr(COALESCE(reason, 'unknown'), 1, 60) AS reason, COUNT(*) AS cnt
-				      FROM quant_events WHERE status = 'blocked' AND created_at >= ?
+				      FROM quant_events WHERE status = 'blocked' AND id LIKE 'signal:%' AND id NOT LIKE '%:validation'
+				      AND execution=? AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
 				      GROUP BY substr(COALESCE(reason, 'unknown'), 1, 60) ORDER BY cnt DESC LIMIT 5`,
-				args: [cutoffIso],
+				args: [(await loadQuantConfig(dbClient)).execution, cutoffIso, new Date(now).toISOString()],
 			})).rows;
 			recent7dSummary = {
-				totalTrades,
-				winRatePct: totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(1)) : null,
-				netPnlUsdt,
+				totalTrades: perf.trades,
+				verifiedTrades: perf.verifiedTrades,
+				winRatePct: perf.winRatePct,
+				netPnlUsdt: perf.netPnlUsdt,
+				netBeforeFundingUsdt: perf.netBeforeFundingUsdt,
 				topBlockedReasons: blockedRows.map((r) => ({ reason: String(r.reason), count: Number(r.cnt) })),
 			};
 		} catch {}

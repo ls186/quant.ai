@@ -63,7 +63,7 @@ const client = Object.assign(createExchangeClient(), {
 					(symbol.startsWith("SOL") ? 0.16 : 0.01) +
 				(i >= 72 && i % 2 === 0 ? -0.22 : 0);
 			return {
-				t: Math.floor(now / ms) * ms - (80 - i) * ms,
+				t: Math.floor(Date.now() / ms) * ms - (80 - i) * ms,
 				o: c - 0.05,
 				h: c + 0.1,
 				l: c - 0.1,

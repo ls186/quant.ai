@@ -17,6 +17,7 @@ import { baseline, portfolioPrompt, adjudicate, type Verdict, type WaitObservati
 import { retrieveCounterfactualCases } from "./counterfactualCases";
 import { buildRecentPerformanceFeedback } from "./adaptation";
 import { configuration, claimCycle, recordPlan } from "./store";
+import { assertEntryFresh, executionReason, expiryReason, finalQuoteWindowMs } from "./executionDiagnostics";
 import { createLogger } from "../utils/loggerUtils";
 
 const logger = createLogger({ name: "ai-portfolio", level: "info" });
@@ -79,6 +80,11 @@ function buildRepairPrompt(
 		`${detail} 请直接重新输出唯一一个完整、合法的严格 JSON 对象，不要附加任何解释或 Markdown。`
 	);
 }
+// Never shorten the time available to review existing exposure.
+function entryOnly(s: PortfolioSnapshot) {
+	return s.policy.mode === "execute" && s.candidates.length > 0 &&
+		!s.holdings.length && !s.orders.some(o => o.status === "resting");
+}
 // Read only the most recent eligible decision in this environment, epoch and mode.
 // Never relay old model prose, prior signal permissions or executable identifiers.
 export async function recentWaits(db:Client,s:PortfolioSnapshot):Promise<WaitObservation[]> {
@@ -126,6 +132,7 @@ export async function evaluatePortfolio(
 		reason = "portfolio_expired";
 	let result: ModelResult | undefined;
 	try {
+		if (entryOnly(s)) assertEntryFresh(s, deps.now(), finalQuoteWindowMs);
 		await deps.assertCurrent();
 		adjudicate(s, rules, deps.now());
 		const hasManageableHolding = s.holdings.some((h) => h.manageable);
@@ -203,6 +210,7 @@ export async function evaluatePortfolio(
 			}
 		};
 
+		if (entryOnly(s)) assertEntryFresh(s, deps.now(), finalQuoteWindowMs);
 		reason = "portfolio_provider_failed";
 		started = true;
 		result = await deps.complete(basePrompt);
@@ -242,6 +250,11 @@ export async function evaluatePortfolio(
 			reason = "portfolio_changed";
 			await deps.assertCurrent();
 			reason = "portfolio_provider_failed";
+			if (entryOnly(s)) {
+				reason = "portfolio_expired";
+				assertEntryFresh(s, deps.now(), finalQuoteWindowMs);
+				reason = "portfolio_provider_failed";
+			}
 			const repairedResult = await deps.complete(
 				buildRepairPrompt(basePrompt, repairCode, s),
 			);
@@ -324,25 +337,32 @@ export async function evaluatePortfolio(
 			};
 		reason = "portfolio_execution_unavailable";
 		if (!deps.execute) throw Error(reason);
+		reason = "portfolio_execution_failed";
+		if (verdict.entry) assertEntryFresh(s, deps.now(), finalQuoteWindowMs);
 		return await deps.execute(s, verdict);
 	} catch (err) {
-		if (reason === "portfolio_execution_unavailable") {
-			logger.warn("组合执行阶段异常", {
-				cycleId: s.snapshotId,
-				reason,
-				error: err instanceof Error ? err.message : String(err),
-			});
-		}
-		await db.execute({
-			sql: "UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' THEN 'check_required' ELSE 'rejected' END,reason=?,model=?,usage=?,updated=? WHERE id=? AND status IN ('planning','validated','reviewing')",
-			args: [
-				reason,
-				result?.model ?? null,
-				JSON.stringify(result?.usage ?? null),
-				deps.now(),
-				s.snapshotId,
-			],
-		});
+		const now = deps.now();
+		if (reason === "portfolio_execution_failed" || reason === "portfolio_expired")
+			reason = executionReason(err, reason);
+		if (reason === "portfolio_provider_failed" && err instanceof Error &&
+			["TimeoutError","AbortError"].includes(err.name)) reason = "portfolio_model_timeout";
+		if (reason !== "portfolio_execution_failed") reason = expiryReason(s, now) ?? reason;
+		// Never touch a sending/reserved action here. Only its bound receipt or the
+		// recovery worker can release the reservation after the dispatch boundary.
+		await db.batch([{
+			sql: `UPDATE ai_portfolio_cycles SET status=CASE WHEN status='reviewing' AND EXISTS (
+				SELECT 1 FROM ai_portfolio_actions a WHERE a.cycle_id=ai_portfolio_cycles.id
+					AND a.status IN ('submitting','check_required','settled')) THEN 'check_required'
+				ELSE 'rejected' END,reason=?,model=?,usage=?,updated=?
+				WHERE id=? AND status IN ('planning','validated','reviewing')`,
+			args: [reason,result?.model ?? null,JSON.stringify(result?.usage ?? null),now,s.snapshotId],
+		},{
+			sql: `UPDATE ai_portfolio_actions SET status=CASE WHEN status='submitting' THEN 'check_required'
+				ELSE 'rejected' END,updated=? WHERE cycle_id=? AND status IN ('validated','submitting')
+				AND intent_id IS NULL AND receipt IS NULL AND EXISTS (
+					SELECT 1 FROM ai_portfolio_cycles WHERE id=? AND status IN ('rejected','check_required'))`,
+			args: [now,s.snapshotId,s.snapshotId],
+		}], "write");
 		return {
 			started,
 			completed: false,
@@ -468,12 +488,13 @@ export async function runPortfolio(
 		},
 		complete: async (prompt) => {
 			const startedAt = Date.now();
-			const response = await completePortfolio(prompt, s.expiresAt);
+			const deadline = s.expiresAt - (entryOnly(s) ? finalQuoteWindowMs : 0);
+			const response = await completePortfolio(prompt, deadline);
 			await recordDispatchModelCall(db, {
 				model: response.model, startedAt, durationMs: response.usage.latencyMs,
 				finishReason: response.finishReason, usage: response.usage,
 				textChars: response.text.length, maxOutputTokens: response.usage.maxOutputTokens,
-				timeoutMs: Math.min(60000, s.expiresAt - startedAt),
+				timeoutMs: Math.min(60000, deadline - startedAt),
 			});
 			return response;
 		},

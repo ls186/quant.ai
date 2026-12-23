@@ -7,6 +7,7 @@ import { quantEnvironment } from "../quant/environment";
 import { defaults, portfolioPolicy, type Policy } from "./policy";
 import type { PortfolioSnapshot } from "./snapshot";
 import type { Verdict } from "./planner";
+import { entryStep, executionDiagnosticsSchema } from "./executionDiagnostics";
 
 export const portfolioKey = "runtime:AI_PORTFOLIO";
 export async function configuration(db: Pick<Client, "execute">) {
@@ -92,6 +93,7 @@ export function initPortfolio(db: Client) {
    CREATE INDEX IF NOT EXISTS active_reservations ON account_risk_reservations(environment,status);
    ${COUNTERFACTUAL_CASES_SCHEMA}
    ${ADAPTATION_SCHEMA}
+   ${executionDiagnosticsSchema}
    ${archiveSchema}
   `)
 			.catch((e) => {
@@ -172,11 +174,13 @@ export async function recordPlan(
 					target,
 					a.action,
 					JSON.stringify({ proposal: a, bound }),
-					status,
+					status === "validated" && ["hold","keep","wait","reject"].includes(a.action)
+						? "reviewed" : status,
 					now,
 				],
 			});
 		}
+		if (v.entry && status === "validated") await entryStep(tx, s, "validation", now);
 		await tx.commit();
 	} catch (e) {
 		await tx.rollback();

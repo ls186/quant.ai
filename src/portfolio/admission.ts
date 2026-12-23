@@ -36,6 +36,7 @@ export type Approval = {
 	range?: [number, number];
 	quantity: number;
 	leverage: number;
+	beforeQuote?: () => Promise<void>;
 	beforeLeverage: () => Promise<void>;
 	beforeSend: (
 		intent: string,
