@@ -45,4 +45,43 @@ try {
   await run();
   assert.equal((await read()).status,"rejected");
   assert.equal((await db.execute("SELECT status FROM ai_portfolio_cycles")).rows[0].status,"failed");
+
+  // P0-2 regression: submitQuantOrder must honor manualOpen.expiresAt and throw OrderNotSubmittedError (aborted, never uncertain) when expired.
+  const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
+  const { prepareQuantOrder, submitQuantOrder } = await import("../../src/quant/orderJournal");
+  const { OrderNotSubmittedError } = await import("../../src/services/orderSubmissionError");
+  Object.assign(process.env, { EXCHANGE: "binance", BINANCE_USE_TESTNET: "true", BINANCE_API_KEY: "fixture" });
+  const jdb = createClient({ url: ":memory:" });
+  try {
+    await jdb.executeMultiple(CREATE_TABLES_SQL);
+    const expiredId = await prepareQuantOrder(jdb, {
+      execution: "testnet",
+      symbol: "BTC",
+      action: "open",
+      request: { contract: "BTC_USDT", size: 1, price: 100, tif: "ioc" },
+      context: {
+        manualOpen: {
+          version: 1,
+          symbol: "BTC",
+          side: "long",
+          leverage: 2,
+          multiplier: 1,
+          requestedMargin: 50,
+          maxMargin: 100,
+          expiresAt: Date.now() - 1000,
+        } as any,
+      },
+    });
+    await assert.rejects(
+      () => submitQuantOrder(jdb, { placeOrder: async (req: any) => { await req.beforeSend?.(); return { id: "never" }; } }, expiredId),
+      (err: unknown) => err instanceof OrderNotSubmittedError,
+    );
+    assert.equal(
+      (await jdb.execute({ sql: "SELECT status FROM quant_order_intents WHERE client_order_id=?", args: [expiredId] })).rows[0].status,
+      "aborted",
+      "Expired manualOpen must abort before submit instead of marking uncertain",
+    );
+  } finally {
+    jdb.close();
+  }
 } finally { db.close(); }

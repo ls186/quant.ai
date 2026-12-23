@@ -2565,7 +2565,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 							const closingSide = position.side === "long" ? "sell" : "buy";
 							const recentCloseFills = selectUnrecordedTokenizedCloseFills({
 								fills: Array.isArray(fills) ? fills.filter(f => f.contract === position.contract &&
-									f.positionSide === position.side && f.timestamp >= openedMs) : [],
+									f.positionSide === position.side && f.timestamp >= Math.max(0, openedMs - 60_000)) : [],
 								closingSide,
 								stopOrderId,
 								recordedFillIds,
@@ -4377,8 +4377,10 @@ export async function updateTokenizedStockPositionProtection(
 				persistToSystemConfig: false,
 			});
 			nativeTpSynced = tpSync.synced;
-			nativeTpOrderId = tpSync.orderId;
-			exchangeTpPrice = tpSync.triggerPrice;
+			if (tpSync.synced) {
+				nativeTpOrderId = tpSync.orderId;
+				exchangeTpPrice = tpSync.triggerPrice;
+			}
 			nativeTpWarning = tpSync.warning;
 		}
 		nextMeta.nativeTpOrderId = nativeTpOrderId;
@@ -4851,11 +4853,15 @@ export async function verifyTokenizedStockPositionProtection(
 		contractInfo: info,
 		persistToSystemConfig: false,
 	});
+	const prevNativeTpOrderId = position.metadata?.nativeTpOrderId ? String(position.metadata?.nativeTpOrderId) : null;
+	const prevExchangeTpPrice = Number(position.metadata?.exchangeTpPrice) > 0 ? Number(position.metadata?.exchangeTpPrice) : null;
+	const nextNativeTpOrderId = tpSync.synced ? tpSync.orderId : prevNativeTpOrderId;
+	const nextExchangeTpPrice = tpSync.synced ? tpSync.triggerPrice : prevExchangeTpPrice;
 	const nextMeta = {
 		...(position.metadata || {}),
 		exchangeStopPrice: position.stopLoss ?? null,
-		nativeTpOrderId: tpSync.orderId,
-		exchangeTpPrice: tpSync.triggerPrice,
+		nativeTpOrderId: nextNativeTpOrderId,
+		exchangeTpPrice: nextExchangeTpPrice,
 	};
 	await dbClient.execute({
 		sql: "UPDATE tokenized_stock_contract_positions SET native_stop_order_id=?, metadata_json=?, updated_at=? WHERE position_id=?",
@@ -4870,10 +4876,10 @@ export async function verifyTokenizedStockPositionProtection(
 		nativeStopOrderId: orderId,
 		exchangeStopPrice: position.stopLoss ?? null,
 		nativeTpSynced: tpSync.synced,
-		nativeTpOrderId: tpSync.orderId,
-		exchangeTpPrice: tpSync.triggerPrice,
+		nativeTpOrderId: nextNativeTpOrderId,
+		exchangeTpPrice: nextExchangeTpPrice,
 		checkedAt: new Date().toISOString(),
-		message: `已完成美股 ${position.symbol} 币安原生止损 (${orderId || "--"}) 与原生止盈 (${tpSync.orderId || "未设"}) 核验`,
+		message: `已完成美股 ${position.symbol} 币安原生止损 (${orderId || "--"}) 与原生止盈 (${nextNativeTpOrderId || "未设"}) 核验`,
 	};
 }
 

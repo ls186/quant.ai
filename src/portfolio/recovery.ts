@@ -588,7 +588,7 @@ export async function reconcilePendingPortfolioExits(
 	const pendingExits = (await db.execute({
 		sql: `SELECT a.cycle_id,a.target,a.receipt,a.intent_id,a.status,a.action
 		      FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON c.id=a.cycle_id
-		      WHERE c.environment=? AND a.target LIKE 'position:%' AND a.action IN ('close','reduce','add')
+		      WHERE c.environment=? AND a.target LIKE 'position:%' AND a.action IN ('close','reduce','add','tighten_stop')
 		      AND c.status='check_required' AND a.status IN ('submitting','check_required')`,
 		args:[env],
 	})).rows;
@@ -596,6 +596,15 @@ export async function reconcilePendingPortfolioExits(
 	const { readBook } = await import("./capture");
 	const { defaults } = await import("./policy");
 	for (const row of pendingExits) {
+		if (row.action === "tighten_stop") {
+			await reconcileTightenStopReceipt(db, env, row, async uid => {
+				await ensureNativeProtection(db, client);
+				const book = await readBook(db, client, env, defaults, Date.now());
+				if (book.blocks.includes("inventory_mismatch")) return;
+				return book.holdings.find(h => h.uid === uid && h.protected);
+			}).catch(() => { /* Retain pending until native stop matches. */ });
+			continue;
+		}
 		if (row.action === "add") {
 			await reconcileAdditionReceipt(db, env, row, async uid => {
 				const book = await readBook(db, client, env, defaults, Date.now());
@@ -679,6 +688,27 @@ export async function reconcileExitReceipt(
 		pnl: trade.pnl,
 	});
 	await settleVerifiedAction(db,env,row,evidence);
+}
+
+async function reconcileTightenStopReceipt(
+	db:Client, env:string, row:Record<string,unknown>,
+	protectedHolding:(uid:string)=>Promise<Pick<import("./snapshot").Holding,"symbol"|"side"|"stop">|undefined>,
+) {
+	const uid=String(row.target).slice("position:".length);
+	const receipt=JSON.parse(String(row.receipt || "{}"));
+	const targetStop=Number(receipt.newStop ?? receipt.targetStop);
+	if (!uid || !(targetStop>0)) return;
+	const holding=await protectedHolding(uid);
+	if (!holding || !(holding.stop && holding.stop>0)) return;
+	const satisfied=holding.side==="long"
+		? holding.stop >= targetStop - 1e-8
+		: holding.stop <= targetStop + 1e-8;
+	if (!satisfied) return;
+	await settleVerifiedAction(db,env,row,JSON.stringify({
+		...receipt,
+		stopPrice:holding.stop,
+		reasonCode:undefined,
+	}));
 }
 
 async function reconcileAdditionReceipt(

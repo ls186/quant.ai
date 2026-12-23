@@ -2,6 +2,7 @@ import { classifyTokenizedStockSession, isUsEquityOrbEntryWindow } from "./token
 // One budget from snapshot through all entry attempts, including reviews, exits and adapter queues.
 export const EQUITY_ENTRY_TTL_MS = 60_000;
 export const EQUITY_QUOTE_TTL_MS = 15_000;
+export const EQUITY_MAX_CLOCK_SKEW_MS = 2_000;
 const BAR_MS = 900_000;
 
 export type EquityEntryWindow = {
@@ -20,7 +21,12 @@ export function equityEntryBlock(window: EquityEntryWindow, now: number): string
 	const session = classifyTokenizedStockSession(new Date(now));
 	if (classifyTokenizedStockSession(new Date(asOf)).session !== session.session) return "equity_session_changed";
 	if (strategy === "orb_30m_regular" && !isUsEquityOrbEntryWindow(session)) return "equity_orb_window_closed";
-	const sourcePeriod = strategy === "midterm_4h_trend" ? 3_600_000 : BAR_MS;
+	const sourcePeriod =
+		strategy === "xsec_momentum" || strategy === "ibs_rsi2_daily"
+			? 86_400_000
+			: strategy === "midterm_4h_trend" || strategy === "crypto_proxy_zscore"
+				? 3_600_000
+				: BAR_MS;
 	if (barClose !== undefined && (!Number.isFinite(barClose) || barClose > asOf || now - barClose >= sourcePeriod))
 		return "equity_source_bar_stale";
 	if (Math.floor(now / BAR_MS) !== Math.floor(asOf / BAR_MS)) return "equity_bar_changed";
@@ -43,7 +49,7 @@ export function checkEquityEntry(
 		(requireBook || exchangeTimestamp !== undefined) &&
 		(exchangeTimestamp == null ||
 			!Number.isSafeInteger(exchangeTimestamp) ||
-			wall < exchangeTimestamp ||
+			exchangeTimestamp - wall > EQUITY_MAX_CLOCK_SKEW_MS ||
 			wall - exchangeTimestamp >= EQUITY_QUOTE_TTL_MS);
 	const staleQuote =
 		staleBook ||

@@ -125,7 +125,7 @@
         label: tel.elWindowSeconds ? t('近 {seconds} 秒事件循环延迟 (p95 / 峰值)', {seconds: tel.elWindowSeconds}) : t('事件循环延迟 (p95 / 峰值)'),
         value: elTone !== 'unknown' && p95 != null ? `${Number(p95).toFixed(1)} / ${Math.round(Number(maxMs || 0))} ms` : '--',
         tone: elTone,
-        sub: (tel.elLifetimePeakAt ? `${t('启动后峰值')} ${Math.round(tel.elLifetimeMaxMs)} ms · ${fmtShortTime(tel.elLifetimePeakAt)} · ` : '') +
+        sub: (tel.elLifetimePeakAt && Number.isFinite(Number(tel.elLifetimeMaxMs)) ? `${t('启动后峰值')} ${Math.round(Number(tel.elLifetimeMaxMs))} ms · ${fmtShortTime(tel.elLifetimePeakAt)} · ` : '') +
           `${t('REST 错误率')} ${tel.restErrorRatePct != null ? `${tel.restErrorRatePct}%` : '--'} (${tel.restFailures ?? 0}/${(tel.restOk ?? 0) + (tel.restFailures ?? 0)})`,
       },
       {

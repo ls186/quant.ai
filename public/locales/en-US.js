@@ -2447,4 +2447,13 @@ window.QuantEnglish = Object.freeze({
     '历史成交记录（无来源归属）': 'Legacy Trade Record (No Source Metadata)',
     '持仓排序：默认排序': 'Sort positions: Default order',
     '持仓排序：{label}': 'Sort positions: {label}',
+    '保本位': 'Breakeven',
+    '锁+0.5R': 'Lock +0.5R',
+    '锁+1R': 'Lock +1R',
+    '浮盈分批止盈': 'Profit partial take',
+    '高浮盈主动全平': 'High-profit full close',
+    '评估期间仓位已变化': 'Position changed during review',
+    '评估期间仓位已变化，已跳过执行': 'Position changed during review; skipped',
+    '组合请求失败，请检查参数范围（杠杆 1–3 整数、有效期 15–300 整数、预算须 > 0）及登录状态': 'Portfolio request failed. Check parameter bounds (leverage 1-3 integer, TTL 15-300 integer, budget > 0) and login state.',
+    '盘前闸门': 'Pre-market Gate',
 });

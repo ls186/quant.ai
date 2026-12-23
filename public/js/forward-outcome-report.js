@@ -9,10 +9,11 @@
   const group = root.querySelector('[data-forward-group]');
   let report = null, requestId = 0, controller;
   const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
-  const number = (value, digits = 0) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '未知';
-  const rate = value => typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '未知';
-  const percent = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)}%` : '未知';
-  const date = value => Number.isFinite(value) ? new Date(value).toLocaleString(document.documentElement.lang, { hour12: false }) : '未知';
+  const unknownText = () => document.documentElement.lang.startsWith('en') ? 'Unknown' : '未知';
+  const number = (value, digits = 0) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : unknownText();
+  const rate = value => typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : unknownText();
+  const percent = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)}%` : unknownText();
+  const date = value => Number.isFinite(value) ? new Date(value).toLocaleString(document.documentElement.lang, { hour12: false }) : unknownText();
   const labels = { pass: '通过', wait: '等待', block: '拒绝', long: '多', short: '空' };
   const versionLabel=(key,en)=>String(key).replace(/^previous(?= · |$)/,en?'Legacy':'旧版');
   function researchPanel(research, metric) {
@@ -117,7 +118,7 @@
         ${cell(t('同组样本','Matched'),a.matched)}
         ${cell(t('最多样本','Top symbol'),a.topSymbol ? a.topSymbol+' × '+a.topCount : '—')}</div>`).join('')}
       <p class="sd-note">${t('按行情来源、标的、方向、周期和市场状态匹配，各组等权。','Equal weights across matching source, symbol, direction, horizon and regime.')}
-        ${g.sharedStrata ? t('共同组数','Shared groups')+' '+g.sharedStrata+' · S − A · '+t('命中率差','Hit gap')+' '+(100*g.matchedHitGap).toFixed(1)+t(' 个百分点 · ',' pp · ')+t('费前收益差','Gross gap')+' '+g.matchedGrossGapPct.toFixed(3)+t(' 个百分点',' pp') : t('暂无可比组','No shared groups yet')}
+        ${g.sharedStrata && Number.isFinite(g.matchedHitGap) && Number.isFinite(g.matchedGrossGapPct) ? t('共同组数','Shared groups')+' '+g.sharedStrata+' · S − A · '+t('命中率差','Hit gap')+' '+(100*g.matchedHitGap).toFixed(1)+t(' 个百分点 · ',' pp · ')+t('费前收益差','Gross gap')+' '+g.matchedGrossGapPct.toFixed(3)+t(' 个百分点',' pp') : t('暂无可比组','No shared groups yet')}
         · ${t('描述性统计，不自动调整评级','Descriptive only. Grades stay unchanged.')}</p>
     </section>`;
   }
@@ -150,7 +151,7 @@
         ${cell(t('首条即发布','First seen and emitted'),f.emitted)}</div>
       <p class="sd-note">${t('同来源、同标的只跟踪窗口内首条候选。含后续触发时，实际发布信号','First candidate per source and symbol. Signals emitted including later triggers')} · ${number(f.signals)}</p>
       <details><summary>${t('各阶段损耗','Losses by stage')}</summary>
-        ${f.steps.filter(s=>s.lost).map(s=>`<div class="sd-trial"><strong>${escape(stages[s.stage])}</strong>
+        ${f.steps.filter(s=>s.lost).map(s=>`<div class="sd-trial"><strong>${escape(stages[s.stage] || s.stage)}</strong>
         ${cell(t('阶段前','Before'),s.entered)}${cell(t('流失','Lost'),s.lost)}
         ${cell(t('剩余','Left'),s.remaining)}${cell(t('阶段损耗','Loss share'),rate(s.lost/s.entered))}
         ${cell(t('累计保留','Retained'),rate(s.remaining/f.observations))}</div>`).join('')||t('暂无损耗','No losses')}</details>`}
@@ -202,7 +203,7 @@
         ${cell(t('平均净空间','Mean net room'),atr(study.averageNetAtr))}
         ${cell(t('未覆盖成本','Below cost'),number(study.uncovered))}
         ${cell(t('无法核验','Unverified'),number(study.unverified))}</div>
-      ${study.groups.map(g=>`<div class="sd-trial"><strong>${escape(names[g.family])} · ${escape(g.grade)} · ${regimes[g.regime] || t('不明','Unclear')}<br><small>${escape(g.source.split(':').slice(0,2).join(' · '))} · ${escape(g.horizon)} min</small></strong>
+      ${study.groups.map(g=>`<div class="sd-trial"><strong>${escape(names[g.family] || g.family)} · ${escape(g.grade)} · ${regimes[g.regime] || t('不明','Unclear')}<br><small>${escape(String(g.source || '').split(':').slice(0,2).join(' · '))} · ${escape(g.horizon)} min</small></strong>
         ${cell(t('已结算 / 观察','Settled / observed'),g.resolved+' / '+g.observations)}
         ${cell(t('净收益样本','Net samples'),number(g.netSamples))}
         ${cell(t('净收益为正','Net positive'),g.netSamples ? rate(g.netHitRate) : '—')}

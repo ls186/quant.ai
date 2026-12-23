@@ -228,6 +228,9 @@ export async function readAdaptationState(
 	if (row.challenger_json) {
 		try {
 			challenger = JSON.parse(String(row.challenger_json)) as ShadowChallenger;
+			if (challenger && typeof challenger === "object" && challenger.proposedKnobs) {
+				challenger.proposedKnobs = sanitizeKnobs(challenger.proposedKnobs);
+			}
 		} catch {
 			challenger = null;
 		}
@@ -760,24 +763,32 @@ export async function runPortfolioAdaptationCycle(
 	const minProposalSamples = options.minProposalSamples ?? MIN_PROPOSAL_SAMPLES;
 	const minProposalSpanMs = options.minProposalSpanMs ?? MIN_PROPOSAL_SPAN_MS;
 	const minShadowSamples = options.minShadowSamples ?? DEFAULT_MIN_SHADOW_SAMPLES;
+	await db.executeMultiple(ADAPTATION_SCHEMA);
 	const state = await readAdaptationState(db, options.environment, now);
+	const hasTables = new Set(
+		(await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ai_portfolio_counterfactual_cases','ai_portfolio_review_counterfactuals')")).rows.map((r) => String(r.name)),
+	);
 
 	// Step 1: Post-promotion Auto-Rollback Guard
 	if (state.championVersion > 1 && state.previousChampionKnobs) {
-		const postEntries = (
-			await db.execute({
-				sql: `SELECT delta_r, action_r FROM ai_portfolio_counterfactual_cases
+		const postEntries = hasTables.has("ai_portfolio_counterfactual_cases")
+			? (
+				await db.execute({
+					sql: `SELECT delta_r, action_r FROM ai_portfolio_counterfactual_cases
           WHERE environment = ? AND settled_at > ? AND action = 'select'`,
-				args: [options.environment, state.championActivatedAt],
-			})
-		).rows;
-		const postReviews = (
-			await db.execute({
-				sql: `SELECT delta_r FROM ai_portfolio_review_counterfactuals
+					args: [options.environment, state.championActivatedAt],
+				})
+			).rows
+			: [];
+		const postReviews = hasTables.has("ai_portfolio_review_counterfactuals")
+			? (
+				await db.execute({
+					sql: `SELECT delta_r FROM ai_portfolio_review_counterfactuals
           WHERE environment = ? AND settled_at > ?`,
-				args: [options.environment, state.championActivatedAt],
-			})
-		).rows;
+					args: [options.environment, state.championActivatedAt],
+				})
+			).rows
+			: [];
 		const deltas = [
 			...postEntries.map((r) => Number(r.delta_r)),
 			...postReviews.map((r) => Number(r.delta_r)),
@@ -821,24 +832,28 @@ export async function runPortfolioAdaptationCycle(
 	if (state.challenger) {
 		const ch = state.challenger;
 		const seen = new Set(ch.evaluatedCaseIds || []);
-		const newEntries = (
-			await db.execute({
-				sql: `SELECT id, action, execution, action_r, counterfactual_r, execution_delta_r, mfe_r, features, settled_at
+		const newEntries = hasTables.has("ai_portfolio_counterfactual_cases")
+			? (
+				await db.execute({
+					sql: `SELECT id, action, execution, action_r, counterfactual_r, execution_delta_r, mfe_r, features, settled_at
           FROM ai_portfolio_counterfactual_cases
           WHERE environment = ? AND settled_at > ?
-          ORDER BY settled_at ASC LIMIT 100`,
-				args: [options.environment, ch.createdAt],
-			})
-		).rows;
-		const newReviews = (
-			await db.execute({
-				sql: `SELECT id, action, unrealized_r, action_r, counterfactual_r, settled_at
+          ORDER BY settled_at ASC LIMIT 200`,
+					args: [options.environment, ch.createdAt],
+				})
+			).rows
+			: [];
+		const newReviews = hasTables.has("ai_portfolio_review_counterfactuals")
+			? (
+				await db.execute({
+					sql: `SELECT id, action, unrealized_r, action_r, counterfactual_r, settled_at
           FROM ai_portfolio_review_counterfactuals
           WHERE environment = ? AND settled_at > ?
-          ORDER BY settled_at ASC LIMIT 100`,
-				args: [options.environment, ch.createdAt],
-			})
-		).rows;
+          ORDER BY settled_at ASC LIMIT 200`,
+					args: [options.environment, ch.createdAt],
+				})
+			).rows
+			: [];
 
 		type UnifiedShadowItem =
 			| { kind: "entry"; id: string; settledAt: number; row: any }
@@ -920,7 +935,19 @@ export async function runPortfolioAdaptationCycle(
 		const earlyFail = ch.shadowEvaluations >= Math.max(4, Math.floor(ch.minShadowSamples / 2)) && edgeDiff <= -0.8;
 
 		if (ch.shadowEvaluations >= ch.minShadowSamples) {
-			if (state.autoPromote && edgeDiff >= PROMOTION_MIN_EDGE_R && ddOk) {
+			if (edgeDiff >= PROMOTION_MIN_EDGE_R && ddOk) {
+				if (!state.autoPromote) {
+					// Shadow-only observation mode: retain winning challenger for operator review instead of rejecting it.
+					if (progressed) {
+						state.updatedAt = now;
+						await saveAdaptationState(db, state);
+					}
+					return {
+						action: "shadow_progress",
+						state,
+						detail: `影子对照已达晋升门槛（${ch.shadowEvaluations}笔：净胜 +${edgeDiff.toFixed(2)}R），当前为仅观察模式，保留候选待开启自动切换`,
+					};
+				}
 				const fromVersion = state.championVersion;
 				const nextVersion = fromVersion + 1;
 				const before = state.championKnobs;
@@ -1093,6 +1120,7 @@ export async function manualRollbackAdaptation(
 	environment: string,
 	now = Date.now(),
 ): Promise<{ success: boolean; message: string; state: PortfolioAdaptationState }> {
+	await db.executeMultiple(ADAPTATION_SCHEMA);
 	const state = await readAdaptationState(db, environment, now);
 	if (!state.previousChampionKnobs && JSON.stringify(state.championKnobs) === JSON.stringify(DEFAULT_ADAPTATION_KNOBS)) {
 		return { success: false, message: "当前已是默认基准策略，无需回滚", state };
@@ -1131,6 +1159,7 @@ export async function setAdaptationAutoPromote(
 	autoPromote: boolean,
 	now = Date.now(),
 ): Promise<PortfolioAdaptationState> {
+	await db.executeMultiple(ADAPTATION_SCHEMA);
 	const state = await readAdaptationState(db, environment, now);
 	state.autoPromote = autoPromote;
 	state.updatedAt = now;

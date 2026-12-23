@@ -138,7 +138,20 @@ export async function freezePositionPoolClose(db: Client, client: PoolClient, ta
   if (!rows.some(row => row.position_uid === uid)) throw new Error("合并仓位目标已变化");
   await initQuantStorage(db);
   const previous = await positionPoolHistory(db, symbol, [uid]);
-  if (rows.length === 1 && !previous.length) return undefined;
+  let hasMultiEntry = false;
+  if (rows.length === 1 && !previous.length) {
+    const added = (await db.execute({
+      sql: `SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND action='open' AND status='completed'
+        AND json_extract(context_json,'$.position.position_uid')=? AND json_type(context_json,'$.positionAddition')='object' LIMIT 1`,
+      args: [quantEnvironment().id, symbol, uid],
+    })).rows.length > 0;
+    const openCount = added ? 2 : Number((await db.execute({
+      sql: "SELECT COUNT(*) AS n FROM trades WHERE position_uid=? AND symbol=? AND side=? AND type='open' AND status='filled'",
+      args: [uid, symbol, side],
+    })).rows[0]?.n ?? 0);
+    hasMultiEntry = added || openCount > 1;
+  }
+  if (rows.length === 1 && !previous.length && !hasMultiEntry) return undefined;
   return { ...await freezePositionPoolSnapshot(db, client, rows), targetPositionUid: uid };
 }
 

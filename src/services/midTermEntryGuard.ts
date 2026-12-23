@@ -3,6 +3,7 @@ import type { IExchangeClient } from "./exchangeClient";
 import { proveOpeningFills } from "../quant/openFillProof";
 
 const fourHours = 4 * 60 * 60 * 1000;
+export const MIDTERM_MAX_CLOCK_SKEW_MS = 2_000;
 
 export interface MidTermEntryTiming {
 	barClose: number;
@@ -44,7 +45,7 @@ export function assertFreshMidTermEntry(
 		quoteRequestedAt > now ||
 		!Number.isSafeInteger(timestamp) ||
 		timestamp <= 0 ||
-		timestamp > now ||
+		timestamp - now > MIDTERM_MAX_CLOCK_SKEW_MS ||
 		now - Math.min(quoteRequestedAt, timestamp) >= quoteMaxAgeMs
 	)
 		throw new OrderNotSubmittedError("midterm_4h_quote_stale");

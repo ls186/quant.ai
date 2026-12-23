@@ -40,6 +40,7 @@ export function readRetentionConfig(env: Record<string, string | undefined> = pr
 // SQL identifiers/expressions are fixed in code. No caller-supplied table names.
 const policies = [
   { table: 'scanner_gate_events', clock: 'julianday(created_at)', group: 'gate', guard: "stage IN ('pipeline','aggregator','forward')" },
+  { table: 'scanner_report_gates', clock: 'julianday(created_at)', group: 'gate', guard: '1' },
   { table: 'trading_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
   { table: 'regime_signals', clock: 'julianday(timestamp)', group: 'process', guard: '1' },
   { table: 'market_signals', clock: 'timestamp', group: 'process', guard: 'processed = 1' },
@@ -100,10 +101,12 @@ export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:
   if (marketReferences.some(([table])=>tables.has(table) && !indexes.has('idx_retention_ref_'+table))) return;
   const guard=gateReferences(tables);
   // Leave old records if the schema or time cannot be verified.
-  const selected = `SELECT id FROM scanner_gate_events WHERE (created_at,id)<(
-      SELECT created_at,id FROM scanner_gate_events ORDER BY created_at DESC,id DESC LIMIT 1 OFFSET ?)
+  // Use julianday(created_at) so mixed +08:00 and Z timestamps sort chronologically.
+  const selected = `SELECT id FROM scanner_gate_events WHERE (julianday(created_at),id)<(
+      SELECT julianday(created_at),id FROM scanner_gate_events WHERE julianday(created_at)>0
+      ORDER BY julianday(created_at) DESC,id DESC LIMIT 1 OFFSET ?)
       AND julianday(created_at)>0 AND ${policies[0].guard} AND ${guard}
-      ORDER BY created_at,id LIMIT ?`;
+      ORDER BY julianday(created_at),id LIMIT ?`;
   const args = [cap-1,config.batchSize];
   // The report accepts seven days plus a 30-minute deduplication lookback.
   // Preserve only the fields used by its aggregates, never a replayable signal.
@@ -116,7 +119,7 @@ export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:
     "CREATE INDEX IF NOT EXISTS idx_report_gates_time ON scanner_report_gates(julianday(created_at))",
     {sql:`DELETE FROM scanner_report_gates WHERE id IN (SELECT id FROM scanner_report_gates
       WHERE julianday(created_at)<julianday(?) ORDER BY julianday(created_at) LIMIT ?)`,args:[cutoff,config.batchSize*2]},
-    {sql:`INSERT INTO scanner_report_gates(id,created_at,gate_id,action,reason_code,symbol,signal_id,metadata_json)
+    {sql:`INSERT OR REPLACE INTO scanner_report_gates(id,created_at,gate_id,action,reason_code,symbol,signal_id,metadata_json)
       SELECT id,created_at,gate_id,action,reason_code,symbol,signal_id,
         CASE WHEN json_valid(metadata_json) THEN json_object(
           'candidateEvidence',json_object('candidateId',json_extract(metadata_json,'$.candidateEvidence.candidateId'),

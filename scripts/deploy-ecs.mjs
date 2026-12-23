@@ -84,7 +84,7 @@ export function collectManifest(root) {
     }
   }
   for (const name of ['dist', 'public', 'public-compressed']) if (existsSync(join(root, name))) walk(name);
-  if (!files['dist/index.js'] || !files['public/index.html']) throw new Error('Build dist/index.js and public/index.html first');
+  if (!files['dist/index.js'] || !files['dist/forward-report.cjs'] || !files['public/index.html']) throw new Error('Build dist/index.js, dist/forward-report.cjs and public/index.html first');
   const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   for (const key of ['dependencies', 'devDependencies', 'optionalDependencies']) {

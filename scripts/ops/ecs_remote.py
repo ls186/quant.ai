@@ -160,8 +160,8 @@ def restore_files(root, backup):
 
 def apply_release(root, manifest, stage, restart, healthy):
     root = safe_root(root)
-    if not all(name in manifest for name in ("dist/index.js", "public/index.html")):
-        raise ValueError("release requires dist/index.js and public/index.html")
+    if not all(name in manifest for name in ("dist/index.js", "dist/forward-report.cjs", "public/index.html")):
+        raise ValueError("release requires dist/index.js, dist/forward-report.cjs and public/index.html")
     plan = release_plan(root, manifest)
     if not plan["changed"] and not plan["deleted"]:
         return {"status": "unchanged"}

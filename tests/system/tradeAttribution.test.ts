@@ -265,13 +265,16 @@ test("revalidate at dispatch after leverage and adapter delays, with separate qu
 		() => assertFreshMidTermEntry(quote, barClose - 1),
 		/signal_expired/,
 	);
+	assert.doesNotThrow(() =>
+		assertFreshMidTermEntry({ ...quote, exchangeTimestamp: barClose + 450 }, barClose + 300),
+	);
 	for (const exchangeTimestamp of [
 		null,
 		undefined,
 		Number.NaN,
 		0,
 		barClose - 30000,
-		barClose + 301,
+		barClose + 2301,
 	])
 		assert.throws(
 			() =>

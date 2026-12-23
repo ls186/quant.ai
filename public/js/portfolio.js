@@ -123,8 +123,8 @@
 			if (!r.ok || !data.success || !data.state?.championKnobs) throw Error();
 			adaptation=data;
 			renderAdaptation();
-			el("adapt-toggle").onclick=()=>loadAdaptation(token,"config");
-			el("adapt-rollback").onclick=()=>loadAdaptation(token,"rollback");
+			el("adapt-toggle").onclick=()=>loadAdaptation(localStorage.getItem("auth_token") || token,"config");
+			el("adapt-rollback").onclick=()=>loadAdaptation(localStorage.getItem("auth_token") || token,"rollback");
 		} catch {
 			adaptation=null;
 			bind(el("adapt-title"),action?"策略设置更新失败，请重新读取。":"策略设置暂不可用，请重新读取。");
@@ -195,6 +195,7 @@
 		tighten_stop:"收紧止损", add:"浮盈加仓",
 		add_profit_below_threshold:"浮盈低于策略门槛，已取消加仓", protection_pending:"持仓保护待核验", add_profit_below_1r:"浮盈不足 1R，已取消加仓",
 		portfolio_position_changed:"持仓已变化，请重新评估",
+		review_position_changed:"评估期间仓位已变化，已跳过执行",
 		breakeven:"保本位", lock_0_5r:"锁+0.5R", lock_1r:"锁+1R",
 		portfolio_profit_take:"浮盈分批止盈", portfolio_profit_close:"高浮盈主动全平",
 		stop_not_tighter:"止损未收紧", stop_unverified:"止损未核验", execution_busy:"执行锁正忙",

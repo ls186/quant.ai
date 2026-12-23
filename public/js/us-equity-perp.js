@@ -487,9 +487,9 @@
 							state.status.preMarketGate = body.preMarketGate;
 							renderHeaderAndKpis();
 						}
-						toast(t("盘前环境与 AI 事件闸门已更新"), "success");
+						toast(t("盘前闸门"), t("盘前环境与 AI 事件闸门已更新"), "success");
 					} catch (err) {
-						toast(`${t("刷新盘前评估失败")}: ${err.message}`, "error");
+						toast(t("盘前闸门"), `${t("刷新盘前评估失败")}: ${err.message}`, "error");
 						pmRefreshBtn.disabled = false;
 						pmRefreshBtn.textContent = t("刷新盘前评估");
 					}

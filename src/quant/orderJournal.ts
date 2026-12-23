@@ -283,9 +283,9 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       await checkSubmission();
       if(row.action==='open'&&context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
       if(row.action==='open'&&context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
-      const expiresAt=context.positionAddition?.expiresAt ?? context.keltner?.expiresAt ?? context.signal?.expiresAt;
+      const expiresAt=context.positionAddition?.expiresAt ?? context.keltner?.expiresAt ?? context.signal?.expiresAt ?? context.manualOpen?.expiresAt;
       if (row.action === "open" && (!Number.isFinite(expiresAt) || Date.now() >= expiresAt!))
-        throw new Error("量化信号已过期，禁止发送开仓请求");
+        throw new OrderNotSubmittedError("量化信号已过期，禁止发送开仓请求");
       if(row.action === "open" && (context.signalConfig || context.entryEstimate || context.entryCompatibility?.mode === "reject")) {
         const digests=new Set<string>();
         if(context.signalConfig) digests.add(context.signalConfig.runtimeConfigDigest);
@@ -307,7 +307,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
         if (context.signal && context.config && !context.positionAddition)
           assertFrozenRangeMaker(context.signal, context.config, context.entryEstimate, request);
-        if (Date.now() >= expiresAt!) throw new Error("量化信号已过期，禁止发送开仓请求");
+        if (Date.now() >= expiresAt!) throw new OrderNotSubmittedError("量化信号已过期，禁止发送开仓请求");
       }
     };
     const result = await withExecutionCostContext({lifecycle: context.positionAddition ? 'add' :

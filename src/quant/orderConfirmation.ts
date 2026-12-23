@@ -70,7 +70,7 @@ export async function confirmQuantOrder(
       assertEnvironment(intent.execution,intent.environment);
       const observed = inspectRecoveryOrder(found, request, intent.order_id);
       const expectedSide = (request.size > 0) !== !!request.reduceOnly ? "long" : "short";
-      if (found.clientOrderId !== intentId || found.positionSide !== expectedSide)
+      if (found.clientOrderId !== intentId || (found.positionSide !== expectedSide && found.positionSide !== "net"))
         throw Error("客户端委托标识或持仓方向不一致");
       await recordQuantOrderObservation(db,intent,observed);
       if (!["finished","expired","cancelled","rejected"].includes(found.status) ||
@@ -102,7 +102,9 @@ export async function confirmQuantOrder(
           const parsed = parseFilledOrder(await readObservedOrder(intent.order_id, request.contract), fallbackPrice);
           if (parsed.isTerminal) return parsed;
         } catch (pollErr) {
-          if (Date.now() >= deadline && !(boundedEntry && verifiedResting)) throw pollErr;
+          const transient = pollErr instanceof ExchangeReadUnavailableError ||
+            (pollErr instanceof Error && /^Binance GET \/fapi\/v1\/order failed: 400 \(code -2013\)/.test(pollErr.message));
+          if (Date.now() >= deadline && !(verifiedResting && (boundedEntry || transient))) throw pollErr;
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;

@@ -19,23 +19,33 @@ function query(input:Range, url:string, model:string, signal?:AbortSignal) {
   return new Promise<unknown>((done, fail) => {
     signal?.throwIfAborted();
     const child = fork(resolve('dist/forward-report.cjs'), [], {
-      execArgv:['--max-old-space-size=192'],
+      execArgv:['--max-old-space-size=128'],
       env:{DATABASE_URL:url, SCANNER_FORWARD_COST_MODEL_JSON:model, SystemRoot:process.env.SystemRoot},
       stdio:['ignore','ignore','ignore','ipc'], serialization:'advanced',
     });
     signal?.addEventListener('abort', () => child.kill('SIGKILL'), {once:true});
     let result:{report?:unknown;error?:string} | undefined;
     let timedOut = false;
+    let settled = false;
+    const finish = (err?: Error, value?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) fail(err); else done(value);
+    };
     const timer = setTimeout(() => { timedOut=true; child.kill('SIGKILL'); }, 15000);
     child.once('message', data => { if (data && typeof data==='object') result=data as {report?:unknown;error?:string}; });
-    child.once('error', error => { clearTimeout(timer); fail(error); });
-    child.once('exit', code => {
-      clearTimeout(timer);
-      if (timedOut) return fail(Error('forward_report_timeout'));
-      if (code!==0 || !result?.report) return fail(Error(result?.error || 'forward_report_failed'));
-      done(result.report);
+    child.once('error', error => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      if (child.exitCode !== null || child.signalCode !== null || !child.pid) finish(error);
+      else child.once('exit', () => finish(error));
     });
-    child.send(input, err => { if (err) child.kill(); });
+    child.once('exit', code => {
+      if (timedOut) return finish(Error('forward_report_timeout'));
+      if (code!==0 || !result?.report) return finish(Error(result?.error || 'forward_report_failed'));
+      finish(undefined, result.report);
+    });
+    child.send(input, err => { if (err) child.kill('SIGKILL'); });
   });
 }
 
@@ -47,10 +57,13 @@ let cache: (Job & {until:number}) | undefined;
 let rolling: Job | undefined;
 
 async function run(input:Range, background?:AbortController):Promise<unknown> {
+  const now=Date.now();
+  if (cache && cache.until<=now) cache=undefined;
+  if (rolling && now-rolling.to>=maxAge) rolling=undefined;
   const {from,to}=reportWindow(input);
   const {url,model,scope}=settings();
   const key=JSON.stringify([scope,from,to]);
-  if (cache?.key===key && cache.until>Date.now()) return cache.promise;
+  if (cache?.key===key && cache.until>now) return cache.promise;
   if (active) {
     if (active.background?.signal.aborted) {
       await active.promise.catch(()=>undefined);
@@ -66,8 +79,15 @@ async function run(input:Range, background?:AbortController):Promise<unknown> {
     await active.promise.catch(()=>undefined);
     return run(input);
   }
-  const promise=background ? query(input,url,model,background.signal)
-    : ensureForwardReportSchema().then(()=>query(input,url,model));
+  const promise = (async () => {
+    if (!background) {
+      const budget = await reportMemoryBudget();
+      if (budget && !hasReportHeadroom(getProcessHealthSnapshot().memory.rssMb, budget))
+        throw Error('forward_report_busy');
+    }
+    await ensureForwardReportSchema();
+    return query(input, url, model, background?.signal);
+  })();
   const job=active={key,scope,to,isDay:to-from===day,promise,background};
   try {
     const result=await promise;

@@ -6,7 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {safetySuites} from './safety-suites.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suite=process.argv[2] || 'all';
-if(suite!=='all'&&!Object.hasOwn(safetySuites,suite))throw Error('Usage: node scripts/run-safety-suite.mjs [fast|core|strategy|all]');
+if(suite!=='all'&&!Object.hasOwn(safetySuites,suite))throw Error('Usage: node scripts/run-safety-suite.mjs [fast|core|migration|all]');
 const files=suite==='all'?Object.values(safetySuites).flat():safetySuites[suite];
 const isolated=mkdtempSync(join(tmpdir(),'quant-safety-suite-'));
 const output=join(root,'reports','core-safety',`${new Date().toISOString().replace(/[:.]/g,'-')}-${suite}`);

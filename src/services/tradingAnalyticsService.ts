@@ -649,7 +649,7 @@ export async function computeTradingAnalytics(
 					lastMeta = meta;
 					lastPosMeta = posMeta;
 
-					const feeFromFills = Array.isArray(meta.fills)
+					const feeFromFills = Array.isArray(meta.fills) && meta.fills.length > 0
 						? meta.fills.reduce((s: number, f: any) => s + Number(f?.fee || 0), 0)
 						: Number(meta.fee || 0);
 					const safeFee = Number.isFinite(feeFromFills) ? feeFromFills : 0;

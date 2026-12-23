@@ -82,6 +82,7 @@
         price_ran_away:'偏离挂单价格', structure_invalidated:'入场结构失效',
         entry_window_wait:'等待入场窗口', execution_market_timing:'等待入场时机',
         receipt_pending:'回执待核验', entry_denied:'开仓被拒绝', portfolio_review:'已评估',
+        review_position_changed:'评估期间仓位已变化',
         paused:'保护暂停', running:'运行中', done:'已结束', stale:'心跳超时',
     };
     window.QuantUI.executionLabel = key => Object.hasOwn(labels, key) ? t(labels[key]) : null;
@@ -144,7 +145,7 @@
                     if (r.source) {
                         const source = document.createElement('div');
                         source.className='pm-source';
-                        source.textContent = r.source==='scanner' ? t('扫描触发')+' · '+r.triggers.join(' / ')
+                        source.textContent = r.source==='scanner' ? t('扫描触发')+' · '+(Array.isArray(r.triggers)?r.triggers:[]).join(' / ')
                             : t(r.source==='periodic'?'周期触发':r.source==='recheck'?'等待重评':'持仓复核');
                         td.append(source);
                     }

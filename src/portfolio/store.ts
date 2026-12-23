@@ -233,6 +233,14 @@ export async function history(
 		grouped.set(id,list);
 	}
 	const snapshots=await readSnapshots(db,rows);
+	const safeJson = (value: unknown) => {
+		if (value == null || value === "") return null;
+		try {
+			return JSON.parse(String(value));
+		} catch {
+			return null;
+		}
+	};
 	return rows.map((row,index) => {
 		const s = snapshots[index];
 		const actions = grouped.get(String(row.id)) ?? [];
@@ -247,9 +255,9 @@ export async function history(
 			mode: row.mode,
 			model: row.model,
 			reason: row.reason,
-			usage: JSON.parse(String(row.usage)),
-			plan: JSON.parse(String(row.proposal)),
-			baseline: JSON.parse(String(row.baseline)),
+			usage: safeJson(row.usage),
+			plan: safeJson(row.proposal),
+			baseline: safeJson(row.baseline),
 			account: s.account,
 			totals: s.totals,
 			blocks: s.events?.includes("review_only") && s.events.length===2 && s.blocks.includes("event_risk")

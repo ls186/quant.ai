@@ -1306,22 +1306,46 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
           trailExecRelease();
         }
       } else if (peakChanged || beChanged) {
-        // Persist peakPrice watermark even before stop tightens
-        const updatedNote = JSON.stringify({
-          ...parsedNote,
-          midTermTrend4h: {
-            ...meta,
-            strategy: MIDTERM_4H_KELTNER_STRATEGY,
-            peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
-            breakevenMoved: plan.breakevenMoved,
-          },
-        });
-        await db.execute({
-          sql: positionUid
-            ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-            : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-          args: [updatedNote, positionUid || row.id],
-        });
+        // Persist peakPrice watermark under execution lock with fresh intent_note re-read so concurrent manual edits are never overwritten.
+        const wmRelease = tryAcquireTradeExecution(symbol, false);
+        if (wmRelease) {
+          try {
+            const freshRow = (await db.execute({
+              sql: positionUid
+                ? "SELECT intent_note FROM positions WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                : "SELECT intent_note FROM positions WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+              args: [positionUid || row.id],
+            })).rows[0] as any;
+            if (freshRow) {
+              let freshNote: Record<string, any> = {};
+              try {
+                const parsed = JSON.parse(String(freshRow.intent_note || "{}"));
+                if (parsed && typeof parsed === "object") freshNote = parsed;
+              } catch {
+                freshNote = parsedNote;
+              }
+              const freshMeta = (freshNote.midTermTrend4h && typeof freshNote.midTermTrend4h === "object")
+                ? freshNote.midTermTrend4h : meta;
+              const updatedNote = JSON.stringify({
+                ...freshNote,
+                midTermTrend4h: {
+                  ...freshMeta,
+                  strategy: MIDTERM_4H_KELTNER_STRATEGY,
+                  peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
+                  breakevenMoved: plan.breakevenMoved,
+                },
+              });
+              await db.execute({
+                sql: positionUid
+                  ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                  : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+                args: [updatedNote, positionUid || row.id],
+              });
+            }
+          } finally {
+            wmRelease();
+          }
+        }
       }
     } catch (err) {
       errors++;
@@ -2055,6 +2079,7 @@ export async function runMidTerm4hTrendScan(
   }
 
   let activeResting = await getActiveLlmRestingOrders(db);
+  const midTermActiveResting = activeResting.filter((o: any) => String(o.owner || "") === "midterm_4h_trend");
   const openPosSymbols = new Set(openPositions.map((p: any) => normalizeSymbol(String(p.contract || p.symbol || ""))));
   const midTermPosRows = (
     await db.execute(
@@ -2063,13 +2088,13 @@ export async function runMidTerm4hTrendScan(
          AND ABS(CAST(quantity AS REAL)) > 0`,
     )
   ).rows as any[];
-  let currentMidTermCount = midTermPosRows.length + activeResting.length;
+  let currentMidTermCount = midTermPosRows.length + midTermActiveResting.length;
   const sideCounts: Record<"long" | "short", number> = { long: 0, short: 0 };
   for (const r of midTermPosRows) {
     const s = String(r.side || "").toLowerCase();
     if (s === "long" || s === "short") sideCounts[s]++;
   }
-  for (const o of activeResting) {
+  for (const o of midTermActiveResting) {
     const s = String(o.side || "").toLowerCase();
     if (s === "long" || s === "short") sideCounts[s]++;
   }

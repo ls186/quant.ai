@@ -41,9 +41,15 @@ def repair(db, environment, uid, cycles, apply=False):
             if not row:
                 raise ValueError("Ineligible cycle "+cid)
             start, end, _, receipt, decision = row
-            proposal = json.loads(decision)["proposal"]
-            if (json.loads(receipt) != {"reasonCode":"review_position_changed"} or
-                    proposal["positionUid"] != uid or proposal["action"] != "reduce"):
+            try:
+                parsed_decision = json.loads(decision) if decision else None
+                parsed_receipt = json.loads(receipt) if receipt else None
+                proposal = parsed_decision.get("proposal") if isinstance(parsed_decision, dict) else None
+            except (TypeError, ValueError):
+                raise ValueError("Malformed decision or receipt")
+            if (parsed_receipt != {"reasonCode":"review_position_changed"} or
+                    not isinstance(proposal, dict) or
+                    proposal.get("positionUid") != uid or proposal.get("action") != "reduce"):
                 raise ValueError("Unexpected decision or receipt")
             for table, column in [("trades","timestamp"), ("quant_order_intents","created_at"),
                                   ("position_action_intents","created_at")]:
@@ -78,7 +84,7 @@ if __name__ == "__main__":
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     mode = "rw" if args.apply else "ro"
-    connection = sqlite3.connect(args.db.resolve().as_uri()+"?mode="+mode, uri=True, timeout=3)
+    connection = sqlite3.connect(args.db.resolve().as_uri()+"?mode="+mode, uri=True, timeout=3, isolation_level=None)
     try:
         print(json.dumps(dict(applied=args.apply, cycles=repair(
             connection, args.environment, args.uid, args.cycles, args.apply))))

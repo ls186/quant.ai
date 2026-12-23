@@ -64,8 +64,7 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
       AND json_extract(a.receipt,'$.uid')=? AND json_extract(a.receipt,'$.orderId')=?`,
     args: [env.id, uid, uid, String(context.position.entry_order_id)]
   })).rows[0] : undefined;
-  const entry = portfolioEntry ?? (uid && context.position?.opened_strategy === "midterm_4h_ema20_gtx"
-    ? await singleEntryCost(db, context.position, order.quantity) : undefined);
+  const entry = portfolioEntry ?? (uid && context.position ? await singleEntryCost(db, context.position, order.quantity) : undefined);
   let fee: number;
   if (entry) {
     if (portfolioEntry && portfolioEntry.status === "partially_filled") {
@@ -83,9 +82,9 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
       startTime: Date.parse(intent.created_at) - 60_000, endTime: Date.now() + 5000,
       expectedOrder: {id:order.id, quantity:order.quantity},
     })).filter(f => f.orderId === order.id);
-    if (!Number.isFinite(entry.quantity) || !Number.isFinite(entry.fee) || !(Number(entry.quantity) >= order.quantity) ||
+    if (!Number.isFinite(entry.quantity) || !Number.isFinite(entry.fee) || !(Number(entry.quantity) + 1e-9 >= order.quantity) ||
         !fills.length || new Set(fills.map(f=>f.id)).size !== fills.length ||
-        fills.some(f => !f.id || f.contract !== request.contract || f.positionSide !== plan.side ||
+        fills.some(f => !f.id || f.contract !== request.contract || (f.positionSide !== plan.side && f.positionSide !== "net") ||
           f.side !== (plan.side === "long" ? "sell" : "buy") || !Number.isFinite(f.fee) ||
           f.feeCurrency !== "USDT" || !Number.isFinite(f.quantity) || f.quantity <= 0) ||
         Math.abs(fills.reduce((sum,f)=>sum+f.quantity,0)-order.quantity) > 1e-9)

@@ -376,6 +376,14 @@ async function backfillExternalCryptoFills(params: {
     }
 
     const dir = side === "long" ? 1 : -1;
+    let multiplier = 1;
+    if (tradeType === "close" && typeof exchangeClient?.getContractInfo === "function") {
+      try {
+        const info = await exchangeClient.getContractInfo(contract);
+        const m = Number(info?.quantoMultiplier ?? info?.quanto_multiplier ?? 1);
+        if (Number.isFinite(m) && m > 0) multiplier = m;
+      } catch { /* fallback to 1 when contract info unavailable */ }
+    }
     let inserted = 0;
     for (const [oid, orderFills] of byOrder.entries()) {
       const dup = await dbClient.execute({
@@ -408,7 +416,7 @@ async function backfillExternalCryptoFills(params: {
         if (entry) fee += entry.fee * qty / entry.quantity;
       }
       const netPnl = tradeType === "close"
-        ? Number(((hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir) - fee).toFixed(6))
+        ? Number(((hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * multiplier * dir) - fee).toFixed(6))
         : null;
       const tsIso = getChinaTimeISO(maxTs > 0 ? maxTs : Date.now());
       await dbClient.execute({
@@ -1243,6 +1251,14 @@ export async function reconcileLogicalPositionsWithExchange(params: {
               ? locals.reduce((s, r) => s + Math.abs(Number(r.quantity || 0)) * Number(r.entry_price || 0), 0) / totalLocalQty
               : Number(first?.entry_price || 0);
             const dir = sideNorm === "long" ? 1 : -1;
+            let multiplier = 1;
+            if (typeof exchangeClient?.getContractInfo === "function") {
+              try {
+                const info = await exchangeClient.getContractInfo(contract);
+                const m = Number(info?.quantoMultiplier ?? info?.quanto_multiplier ?? 1);
+                if (Number.isFinite(m) && m > 0) multiplier = m;
+              } catch { /* fallback to 1 when contract info unavailable */ }
+            }
             const leverage = Math.max(1, Number(first?.leverage || 1));
             const riskProfile = String(first?.risk_profile || "medium_term");
             const timeHorizon = String(first?.time_horizon || riskProfile);
@@ -1278,7 +1294,7 @@ export async function reconcileLogicalPositionsWithExchange(params: {
                 const entry = await singleEntryCost(dbClient,first,qty);
                 if (entry) fee += entry.fee * qty / entry.quantity;
               }
-              const grossPnl = hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir;
+              const grossPnl = hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * multiplier * dir;
               const netPnl = Number((grossPnl - fee).toFixed(6));
               const tsIso = getChinaTimeISO(maxTs > 0 ? maxTs : Date.now());
               await dbClient.execute({

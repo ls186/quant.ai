@@ -183,6 +183,19 @@ try {
 		"equity_quote_stale",
 	);
 	assert.equal(checkEquityEntry({ asOf: now }, false, now, now - 14999), null);
+	assert.equal(checkEquityEntry({ asOf: now }, false, now, now + 150), null);
+	assert.equal(
+		checkEquityEntry({ asOf: now }, false, now, now + 2001),
+		"equity_quote_stale",
+	);
+	assert.equal(
+		equityEntryBlock({ asOf: now, strategy: "crypto_proxy_zscore", barClose: now - 3_500_000 }, now),
+		null,
+	);
+	assert.equal(
+		equityEntryBlock({ asOf: now, strategy: "xsec_momentum", barClose: now - 40_000_000 }, now),
+		null,
+	);
 	assert.equal(
 		checkEquityEntry(undefined, false, now - 15000),
 		"equity_quote_stale",

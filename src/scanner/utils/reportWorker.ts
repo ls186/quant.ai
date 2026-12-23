@@ -10,6 +10,7 @@ process.once('message', async (input: {from:string;to:string}) => {
   const db = createClient({url: process.env.DATABASE_URL!});
   let response: {report:unknown} | {error:string};
   try {
+    await db.execute('PRAGMA busy_timeout=2000');
     const report = await readReportSnapshot(db, input);
     response = Buffer.byteLength(JSON.stringify(report)) > 4 * 1024 * 1024
       ? {error:'forward_report_window_too_large'} : {report};

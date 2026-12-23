@@ -132,7 +132,7 @@ function equityAmounts(
 		const meta = metaByRow.get(r) ?? {};
 		const external =
 			meta.reconciledFromExchange === true ||
-			["native_stop_triggered", "exchange_external_close"].includes(
+			["native_stop_triggered", "native_take_profit", "exchange_external_close"].includes(
 				text(r.source),
 			);
 		const evidence = orderEvidence(
