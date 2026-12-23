@@ -1,3 +1,4 @@
+import { reportGates } from "./reportGates";
 import type { Client } from "@libsql/client";
 import { AGGREGATION_STAGES } from "./aggregationEvidence";
 
@@ -40,20 +41,21 @@ export function summarizeTerminals(rows:Terminal[],from:number,to:number) {
 }
 
 export async function gradeFunnel(db:Pick<Client,"execute">,from:number,to:number) {
+  const gates=await reportGates(db,true);
   const {rows}=await db.execute({sql:`WITH terminal AS (
     SELECT id,symbol,signal_id,created_at,CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS m
-    FROM scanner_gate_events WHERE stage='aggregator' AND gate_id='aggregation_terminal'
+    FROM ${gates} WHERE stage='aggregator' AND gate_id='aggregation_terminal'
       AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?))
-    SELECT symbol,signal_id,created_at,json_extract(m,'$.candidateEvidence.candidateId') AS identity_key,
-      json_extract(m,'$.candidateEvidence.source') AS source,
-      json_extract(m,'$.aggregationEvidence') AS evidence
+    SELECT symbol,signal_id,created_at,json_extract(m,'$.candidateEvidence.candidateId',
+      '$.candidateEvidence.source','$.aggregationEvidence') AS payload
     FROM terminal ORDER BY id LIMIT 20001`,args:[new Date(from-windowMs).toISOString(),new Date(to).toISOString()]});
   if(rows.length>20000) return null;
   const items:Terminal[]=[];
   for(const r of rows){
-    let stage="unverified",source="";
+    let stage="unverified",source="",identity="";
     try{
-      const s=JSON.parse(String(r.source)), e=JSON.parse(String(r.evidence));
+      const [key,s,e]=JSON.parse(String(r.payload));
+      identity=String(key||r.signal_id||"");
       if(s.exchange && s.market && s.environment) source=JSON.stringify([s.exchange,s.environment,s.market]);
       if(e.protocol===1 && e.scope==="aggregator_only"){
         const rejected=AGGREGATION_STAGES.find(k=>e.stages[k]?.status==="reject");
@@ -61,7 +63,7 @@ export async function gradeFunnel(db:Pick<Client,"execute">,from:number,to:numbe
         if(e.outcome==="emitted" && !rejected && e.stages.emit?.status==="pass") stage="emitted";
       }
     }catch { /* Unverified terminal records never count as emissions. */ }
-    items.push({at:Date.parse(String(r.created_at)),identity:String(r.identity_key||r.signal_id||""),
+    items.push({at:Date.parse(String(r.created_at)),identity,
       symbol:String(r.symbol||""),source,stage});
   }
   return summarizeTerminals(items,from,to);

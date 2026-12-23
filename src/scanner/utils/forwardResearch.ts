@@ -1,3 +1,4 @@
+import { reportGates } from "./reportGates";
 import { captureForwardCostModel, simulateForwardCosts } from "./forwardCostModel";
 import type { Transaction } from "@libsql/client";
 
@@ -6,11 +7,12 @@ import type { Transaction } from "@libsql/client";
 export async function readForwardResearch(tx: Pick<Transaction,"execute">, from: number, to: number) {
   const tables = await tx.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('scanner_gate_events','scanner_gate_shadow_outcomes')");
   if (tables.rows.length !== 2) return null;
+  const gates = await reportGates(tx);
   const events = await tx.execute({
-    sql: `WITH observations AS (
+    sql: `WITH observations AS MATERIALIZED (
       SELECT reason_code, CASE WHEN json_valid(metadata_json) THEN
         coalesce(json_extract(metadata_json,'$.scoreReachability'),json_extract(metadata_json,'$.gateShadow.scoreReachability')) END AS score_info
-      FROM scanner_gate_events WHERE stage='aggregator' AND action IN ('block','pass','dedup')
+      FROM ${gates} WHERE stage='aggregator' AND action IN ('block','pass','dedup')
       AND reason_code NOT LIKE 'aggregation_%' AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
     )
     SELECT reason_code, count(*) AS n,
@@ -25,7 +27,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
       WHEN json_valid(metadata_json) THEN coalesce((SELECT json_extract(value,'$.reason')
         FROM json_each(metadata_json,'$.aggregationEvidence.stages')
         WHERE json_extract(value,'$.status')='reject' LIMIT 1),'other') ELSE 'other' END AS reason_code,
-      count(*) AS n FROM scanner_gate_events WHERE stage='aggregator' AND gate_id='aggregation_terminal'
+      count(*) AS n FROM ${gates} WHERE stage='aggregator' AND gate_id='aggregation_terminal'
       AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
       GROUP BY 1 ORDER BY n DESC`,
     args:[new Date(from).toISOString(),new Date(to).toISOString()],

@@ -1,3 +1,5 @@
+import { trimGateDiagnostics } from "../../src/database/dataRetention";
+import { gradeFunnel } from "../../src/scanner/utils/gradeFunnel";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { readForwardResearch } from "../../src/scanner/utils/forwardResearch";
@@ -57,4 +59,32 @@ try {
     if (original === undefined) delete process.env.SCANNER_FORWARD_COST_MODEL_JSON;
     else process.env.SCANNER_FORWARD_COST_MODEL_JSON = original;
   }
+  const start = Date.now()-3600000;
+  await db.executeMultiple(`
+    DELETE FROM scanner_gate_shadow_outcomes;
+    DELETE FROM scanner_gate_events;
+    ALTER TABLE scanner_gate_events ADD COLUMN symbol DEFAULT 'ETH';
+    ALTER TABLE scanner_gate_events ADD COLUMN signal_id;
+    INSERT INTO scanner_gate_events(id,stage,gate_id,action,reason_code,metadata_json,created_at) VALUES
+      (6,'aggregator','aggregation_terminal','block','aggregation_reject',
+        '{"candidateEvidence":{"candidateId":"x","source":{"exchange":"test","environment":"demo","market":"crypto"}},"aggregationEvidence":{"protocol":1,"scope":"aggregator_only","outcome":"reject","stages":{"grade":{"status":"reject","reason":"low"}}},"extra":"discard"}','${new Date(start).toISOString()}'),
+      (7,'aggregator','grade','block','below_grade','{"gateShadow":{"scoreReachability":{"reachable":false,"ceiling":79}}}','${new Date(start+1000).toISOString()}'),
+      (8,'aggregator','aggregation_terminal','pass','aggregation_emitted',NULL,'${new Date(start+2000).toISOString()}');
+  `);
+  const snapshot = async () => [await gradeFunnel(db,start,start+3000),await readForwardResearch(db,start,start+3000)];
+  const before = await snapshot();
+  await trimGateDiagnostics(db,1);
+  assert.equal((await db.execute("SELECT count(*) n FROM scanner_report_gates")).rows[0].n,2);
+  assert.equal((await db.execute("SELECT count(*) n FROM scanner_gate_events WHERE id IN (6,7)")).rows[0].n,0);
+  assert.deepEqual(await snapshot(),before);
+  await db.executeMultiple(`
+    CREATE TRIGGER fail_archive BEFORE INSERT ON scanner_report_gates BEGIN SELECT RAISE(ABORT,'archive failed'); END;
+    INSERT INTO scanner_gate_events(id,stage,gate_id,action,reason_code,created_at)
+      VALUES(9,'pipeline','test','pass','ok','${new Date(start+5000).toISOString()}');
+  `);
+  await assert.rejects(trimGateDiagnostics(db,1),/archive failed/);
+  assert.equal((await db.execute("SELECT count(*) n FROM scanner_gate_events WHERE id=8")).rows[0].n,1);
+  await db.execute("DROP TRIGGER fail_archive");
+  await trimGateDiagnostics(db,1);
+  assert.deepEqual(await snapshot(),before);
 } finally { db.close(); }

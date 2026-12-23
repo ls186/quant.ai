@@ -93,18 +93,43 @@ function gateReferences(tables:Set<string>) {
   return guards.join(' AND ');
 }
 
-export async function trimGateDiagnostics(db:Pick<Client,'execute'>,cap:number,config=readRetentionConfig()) {
+export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:number,config=readRetentionConfig()) {
   if (!config.enabled || !(config.tableDays?.scanner_gate_events ?? config.gateDays) || !Number.isSafeInteger(cap) || cap<1) return;
   const tables=new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>String(r.name)));
   const indexes=await retentionIndexes(db);
   if (marketReferences.some(([table])=>tables.has(table) && !indexes.has('idx_retention_ref_'+table))) return;
   const guard=gateReferences(tables);
   // Leave old records if the schema or time cannot be verified.
-  await db.execute({sql:`DELETE FROM scanner_gate_events WHERE id IN (
-    SELECT id FROM scanner_gate_events WHERE (created_at,id)<(
+  const selected = `SELECT id FROM scanner_gate_events WHERE (created_at,id)<(
       SELECT created_at,id FROM scanner_gate_events ORDER BY created_at DESC,id DESC LIMIT 1 OFFSET ?)
       AND julianday(created_at)>0 AND ${policies[0].guard} AND ${guard}
-      ORDER BY created_at,id LIMIT ?)`,args:[cap-1,config.batchSize]});
+      ORDER BY created_at,id LIMIT ?`;
+  const args = [cap-1,config.batchSize];
+  // The report accepts seven days plus a 30-minute deduplication lookback.
+  // Preserve only the fields used by its aggregates, never a replayable signal.
+  const days = Math.min(8, config.tableDays?.scanner_gate_events ?? config.gateDays!);
+  const cutoff = new Date(Date.now()-days*DAY_MS).toISOString();
+  await db.batch([
+    `CREATE TABLE IF NOT EXISTS scanner_report_gates(
+      id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, gate_id TEXT NOT NULL, action TEXT NOT NULL,
+      reason_code TEXT NOT NULL, symbol TEXT, signal_id TEXT, metadata_json TEXT)`,
+    "CREATE INDEX IF NOT EXISTS idx_report_gates_time ON scanner_report_gates(julianday(created_at))",
+    {sql:`DELETE FROM scanner_report_gates WHERE id IN (SELECT id FROM scanner_report_gates
+      WHERE julianday(created_at)<julianday(?) ORDER BY julianday(created_at) LIMIT ?)`,args:[cutoff,config.batchSize*2]},
+    {sql:`INSERT INTO scanner_report_gates(id,created_at,gate_id,action,reason_code,symbol,signal_id,metadata_json)
+      SELECT id,created_at,gate_id,action,reason_code,symbol,signal_id,
+        CASE WHEN json_valid(metadata_json) THEN json_object(
+          'candidateEvidence',json_object('candidateId',json_extract(metadata_json,'$.candidateEvidence.candidateId'),
+            'source',json_extract(metadata_json,'$.candidateEvidence.source')),
+          'aggregationEvidence',json_extract(metadata_json,'$.aggregationEvidence'),
+          'scoreReachability',coalesce(json_extract(metadata_json,'$.scoreReachability'),
+            json_extract(metadata_json,'$.gateShadow.scoreReachability'))) END
+      FROM scanner_gate_events WHERE id IN (${selected}) AND stage='aggregator'
+        AND julianday(created_at)>=julianday(?) AND (gate_id='aggregation_terminal'
+          OR (action IN ('block','pass','dedup') AND reason_code NOT LIKE 'aggregation_%'))`,
+      args:[...args,cutoff]},
+    {sql:`DELETE FROM scanner_gate_events WHERE id IN (${selected})`,args},
+  ],'write');
 }
 
 // Memory-only scan progress; a restart safely starts over. Never add maintenance state to a trading ledger.
