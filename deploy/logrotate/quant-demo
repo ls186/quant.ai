@@ -1,0 +1,13 @@
+/opt/quant-binance-demo/logs/rejections.log {
+    daily
+    maxsize 8M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+    su quantdemo quantdemo
+    create 0600 quantdemo quantdemo
+}

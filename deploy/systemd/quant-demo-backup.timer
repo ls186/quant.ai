@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Binance demo database snapshot
+
+[Timer]
+OnCalendar=*-*-* 04:37:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

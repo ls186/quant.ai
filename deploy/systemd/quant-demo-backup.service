@@ -1,0 +1,17 @@
+[Unit]
+Description=Verify Binance demo SQLite snapshot before rotating backups
+After=quant-binance-demo.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/quant-demo-backup.py --apply
+UMask=0077
+Nice=15
+CPUQuota=20%
+IOSchedulingClass=idle
+TimeoutStartSec=15min
+NoNewPrivileges=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/root/quant-backups
