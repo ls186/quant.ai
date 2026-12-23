@@ -41,6 +41,14 @@ export function summarizeTerminals(rows:Terminal[],from:number,to:number) {
 }
 
 export async function gradeFunnel(db:Pick<Client,"execute">,from:number,to:number) {
+  const windowArgs = [new Date(from-windowMs).toISOString(),new Date(to).toISOString()];
+  // Precheck the 20,000-row cap without reading metadata_json overflow pages or sorting 20k+ JSON payloads.
+  const countGates=await reportGates(db,"count");
+  const cap=await db.execute({sql:`SELECT COUNT(*) AS n FROM (
+    SELECT 1 FROM ${countGates} WHERE stage='aggregator' AND gate_id='aggregation_terminal'
+      AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
+    LIMIT 20001)`,args:windowArgs});
+  if(Number(cap.rows[0]?.n ?? 0)>20000) return null;
   const gates=await reportGates(db,true);
   const {rows}=await db.execute({sql:`WITH terminal AS (
     SELECT id,symbol,signal_id,created_at,CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS m
@@ -48,7 +56,7 @@ export async function gradeFunnel(db:Pick<Client,"execute">,from:number,to:numbe
       AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?))
     SELECT symbol,signal_id,created_at,json_extract(m,'$.candidateEvidence.candidateId',
       '$.candidateEvidence.source','$.aggregationEvidence') AS payload
-    FROM terminal ORDER BY id LIMIT 20001`,args:[new Date(from-windowMs).toISOString(),new Date(to).toISOString()]});
+    FROM terminal ORDER BY id LIMIT 20001`,args:windowArgs});
   if(rows.length>20000) return null;
   const items:Terminal[]=[];
   for(const r of rows){

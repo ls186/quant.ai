@@ -9,8 +9,8 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
   if (tables.rows.length !== 2) return null;
   const gates = await reportGates(tx);
   const events = await tx.execute({
-    sql: `WITH observations AS MATERIALIZED (
-      SELECT reason_code, CASE WHEN json_valid(metadata_json) THEN
+    sql: `WITH observations AS (
+      SELECT reason_code, CASE WHEN instr(metadata_json,'scoreReachability')>0 AND json_valid(metadata_json) THEN
         coalesce(json_extract(metadata_json,'$.scoreReachability'),json_extract(metadata_json,'$.gateShadow.scoreReachability')) END AS score_info
       FROM ${gates} WHERE stage='aggregator' AND action IN ('block','pass','dedup')
       AND reason_code NOT LIKE 'aggregation_%' AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
@@ -24,7 +24,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
   });
   const terminal = await tx.execute({
     sql: `SELECT CASE WHEN reason_code='aggregation_emitted' THEN 'signal_emitted'
-      WHEN json_valid(metadata_json) THEN coalesce((SELECT json_extract(value,'$.reason')
+      WHEN instr(metadata_json,'aggregationEvidence')>0 AND json_valid(metadata_json) THEN coalesce((SELECT json_extract(value,'$.reason')
         FROM json_each(metadata_json,'$.aggregationEvidence.stages')
         WHERE json_extract(value,'$.status')='reject' LIMIT 1),'other') ELSE 'other' END AS reason_code,
       count(*) AS n FROM ${gates} WHERE stage='aggregator' AND gate_id='aggregation_terminal'
@@ -36,7 +36,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
     sql: `WITH research AS (
       SELECT s.*, CASE WHEN g.reason_code IN ('opposing_direction_evidence','insufficient_direction_evidence')
         OR coalesce(g.side,'') NOT IN ('long','short') THEN 0 ELSE 1 END AS directional
-      FROM scanner_gate_shadow_outcomes s JOIN scanner_gate_events g ON g.id=s.gate_event_id
+      FROM scanner_gate_shadow_outcomes s CROSS JOIN scanner_gate_events g ON g.id=s.gate_event_id
       WHERE coalesce(s.gate_id,'')<>'g2_rsi_conflict_v1' AND g.stage='aggregator' AND g.action='block' AND g.reason_code<>'aggregation_reject'
       AND s.reference_at>=? AND s.reference_at<? AND s.horizon_ms=1800000
     ) SELECT count(*) AS total, count(CASE WHEN outcome_status='resolved' THEN 1 END) AS settled,
@@ -68,7 +68,7 @@ async function compareWindows(tx: Pick<Transaction,"execute">, from:number, to:n
       CASE WHEN json_valid(s.shadow_rules_json) THEN json_extract(s.shadow_rules_json,'$.directionV2') END AS v2,
       CASE WHEN json_valid(g.metadata_json) THEN coalesce(json_extract(g.metadata_json,'$.scoreReachability'),
         json_extract(g.metadata_json,'$.gateShadow.scoreReachability')) END AS reach
-      FROM scanner_gate_shadow_outcomes s JOIN scanner_gate_events g ON g.id=s.gate_event_id
+      FROM scanner_gate_shadow_outcomes s CROSS JOIN scanner_gate_events g ON g.id=s.gate_event_id
       WHERE coalesce(s.gate_id,'')<>'g2_rsi_conflict_v1' AND g.stage='aggregator' AND s.horizon_ms=1800000 AND s.reference_at>=? AND s.reference_at<?
       AND json_valid(s.protocol_json) AND g.reason_code IN ('signal_emitted','below_aggregator_min_grade',
         'opposing_direction_evidence','insufficient_direction_evidence')

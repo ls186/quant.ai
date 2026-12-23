@@ -127,10 +127,11 @@ export async function warmLatestDay(health=getProcessHealthSnapshot(),now=Date.n
   try {
     await run(latestRange(now),controller);
     return true;
-  } catch {
+  } catch (err) {
     if (!controller.signal.aborted) {
       retryAt=now+300000;
-      console.warn('[forward-report] Precomputation failed, retry in five minutes');
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(`[forward-report] Precomputation failed (${reason}), retry in five minutes`);
     }
     return false;
   }
