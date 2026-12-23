@@ -2,6 +2,28 @@
 
 适用范围：当前宝塔服务器上的 quant.ai。部署工具是本地 Node.js CLI + OpenSSH + 服务器 Python 标准库，不依赖本机 Bash、rsync 或宝塔 API 密钥，也不迁移现有进程管理方式。
 
+## 币安测试网服务的 CPU 调度
+
+仅适用于单核主机上的 `quant-binance-demo.service`。此实例由 systemd 托管，监听 `127.0.0.1:3110`。仓库中的 [CPU 配置](../deploy/systemd/quant-binance-demo.service.d/80-cpu.conf) 只作用于该单元。宝塔应用和其他交易实例保留各自的配置。
+
+- 服务内的所有进程共享每 20 毫秒 17 毫秒的 CPU 时间。85% 是上限，主机繁忙时实际可用时间可能更少。
+- 交易主进程使用 nice 0，报告工作进程启动后自行降至 nice 10。保留现有的 560 MiB 内存上限和报告预计算负载检查。
+- 部署前核对服务身份、测试网环境及待确认订单。确认没有提交中的订单后，在仓库根目录执行以下命令。若目标文件已存在，先比较内容并保存旧版。
+
+```bash
+unit=quant-binance-demo.service
+file=deploy/systemd/$unit.d/80-cpu.conf
+install -D -m 0644 "$file" "/etc/systemd/system/$unit.d/80-cpu.conf"
+systemctl daemon-reload
+systemctl restart "$unit"
+systemctl show "$unit" -p MainPID -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p MemoryMax -p Nice
+curl -fsS http://127.0.0.1:3110/api/healthz
+```
+
+当前服务器使用 cgroup v1。在 `/sys/fs/cgroup/cpu/system.slice/quant-binance-demo.service/` 核对 `cpu.cfs_quota_us` 为 17000，`cpu.cfs_period_us` 为 20000。用 `ps -o pid,ni,comm` 检查进程实际优先级。检查前瞻报告时，分别测量相同时间窗口的冷查询和预计算命中。冷查询期间记录首页响应、主进程事件循环延迟和 `cpu.stat` 的计数增量。周期长度改变后，限流次数不能直接横向比较。
+
+若服务异常，恢复此文件的旧版。首次安装时可将该文件移出单元配置目录。重新加载 systemd 并重启该单元，核对原配额、扫描和执行对账状态。保留其他配置文件。
+
 ## 2026-12-06 安全变更
 
 - SSH 使用公钥，服务器防火墙当前仅显式放行 Web 的 `80/tcp`、`443/tcp`。SSH 继续通过原服务规则访问。旧应用直连端口 `3000`、`3100` 和宝塔端口 `8888` 已移除公网放行。
