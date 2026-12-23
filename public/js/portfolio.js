@@ -70,6 +70,7 @@
 		executionNetwork = "testnet",
 		executionPhrase = "确认启用组合测试网执行",
 		lastCycles = null;
+	const cycleCache = new Map();
 	const modeLabels = { execute: "组合执行", shadow: "影子模式", legacy: "传统模式" };
 	const statusLabels = {
 		planning: "评估中", validated: "已校验", reserved: "已预留", sending: "发单中",
@@ -452,7 +453,7 @@
 			const candSec=node("section"); candSec.className="ph-card ph-candidates-card";
 			candSec.append(part("h4","",text("候选比较与等待条件")));
 			const list=node("div"); list.className="ph-cand-list";
-			for(const x of candidates){
+			const buildCandItem=(x)=>{
 				const choice=plan?.choices?.find(r=>r.candidateId===x.id);
 				const rule=c.baseline?.choices?.some(r=>r.candidateId===x.id && r.action==="select");
 				const budget=x.budget;
@@ -501,7 +502,32 @@
 				if(footBits.length){
 					item.append(part("div","ph-cand-foot",footBits.join(" · ")));
 				}
-				list.append(item);
+				return { item, choice, rule };
+			};
+			const priorityItems=[];
+			const skippedItems=[];
+			for(const x of candidates){
+				const built=buildCandItem(x);
+				const act=built.choice?.action;
+				if(act==="select" || act==="wait" || built.rule) priorityItems.push(built);
+				else skippedItems.push(built);
+			}
+			// 选中/等待/规则首选置顶；若存在优先项或拒绝项超过 2 个，将已跳过项折叠以减少刷屏
+			const shouldFoldSkipped = skippedItems.length > 0 && (priorityItems.length > 0 || skippedItems.length > 2);
+			for(const pItem of priorityItems) list.append(pItem.item);
+			if(shouldFoldSkipped){
+				const fold=node("details"); fold.className="ph-rejected-collapse";
+				const sum=node("summary");
+				const symbolsPreview=skippedItems.slice(0,4).map(s=>s.item.querySelector("strong")?.textContent).filter(Boolean).join(" / ");
+				const moreSuffix=skippedItems.length>4?" …":"";
+				sum.textContent=window.QuantI18n.t("已跳过候选（{n} 个）",{n:skippedItems.length})+(symbolsPreview?" · "+symbolsPreview+moreSuffix:"");
+				fold.append(sum);
+				const foldList=node("div"); foldList.className="ph-cand-list ph-cand-list-folded";
+				for(const sItem of skippedItems) foldList.append(sItem.item);
+				fold.append(foldList);
+				list.append(fold);
+			}else{
+				for(const sItem of skippedItems) list.append(sItem.item);
 			}
 			candSec.append(list);
 			mainGrid.append(candSec);
@@ -681,12 +707,36 @@
 		}
 
 		const raw=node("details"); raw.className="ph-raw";
-		raw.append(node("summary","原始审计数据"));
-		raw.addEventListener("toggle",()=>{if(raw.open && !raw.querySelector("pre")) raw.append(part("pre","",JSON.stringify(c,null,2)));});
+		const rawSum=node("summary","原始审计数据");
+		raw.append(rawSum);
+		raw.addEventListener("toggle",()=>{
+			if(raw.open && !raw.querySelector("pre")){
+				const toolbar=node("div"); toolbar.className="ph-raw-toolbar";
+				const copyBtn=node("button","复制 JSON");
+				copyBtn.type="button";
+				copyBtn.className="cyber-btn btn-muted ph-raw-copy";
+				const jsonText=JSON.stringify(c,null,2);
+				copyBtn.addEventListener("click",async()=>{
+					try{
+						await navigator.clipboard.writeText(jsonText);
+						window.monitor?.showToast?.(text("审计数据"),text("已复制原始 JSON"),"success");
+					}catch{
+						window.monitor?.showToast?.(text("审计数据"),text("复制失败，请手动选中复制"),"warning");
+					}
+				});
+				toolbar.append(copyBtn);
+				raw.append(toolbar,part("pre","",jsonText));
+			}
+		});
 		box.append(wrap,raw);
 	}
 	function render(cycles,focus) {
 		lastCycles = cycles;
+		if (Array.isArray(cycles)) {
+			for (const c of cycles) {
+				if (c?.id) cycleCache.set(c.id, c);
+			}
+		}
 		const area=el("history"), filter=el("filter");
 		const open=new Set(Array.from(area.querySelectorAll(":scope > details[open]"),el=>el.dataset.id));
 		if(focus) {open.add(focus); filter.value="all";}
@@ -711,6 +761,7 @@
 			area.append(box);
 		}
 		if(!area.childElementCount) area.append(node("p",cycles.length?"没有符合筛选条件的记录":"暂无组合决策记录"));
+		document.dispatchEvent(new CustomEvent("quant:portfolio-cycles-updated", { detail: { cycles: lastCycles || [], admission: lastAdmission } }));
 	}
 	el("filter").addEventListener("change",()=>render(lastCycles||[]));
 	async function request(action, cycleId) {
@@ -854,11 +905,66 @@
 	document
 		.querySelectorAll('.main-tab-btn[data-tab="tab-ai-logs"]')
 		.forEach((b) => b.addEventListener("click", () => request("reload")));
+	async function fetchCycleById(cycleId) {
+		if (!cycleId) return null;
+		if (cycleCache.has(cycleId)) return cycleCache.get(cycleId);
+		const token =
+			window.TradingAuditUI?.getAuthToken?.() ||
+			sessionStorage.getItem("auth_token") ||
+			localStorage.getItem("auth_token");
+		if (!token) return null;
+		try {
+			const res = await fetch("/api/decision-dispatch/portfolio?cycleId=" + encodeURIComponent(cycleId), {
+				headers: { Authorization: "Bearer " + token },
+			});
+			const data = await res.json();
+			if (!res.ok || !data.success || !Array.isArray(data.cycles)) return null;
+			for (const c of data.cycles) {
+				if (c?.id) cycleCache.set(c.id, c);
+			}
+			return cycleCache.get(cycleId) || data.cycles.find(c => c.id === cycleId) || null;
+		} catch {
+			return null;
+		}
+	}
+
+	window.PortfolioAuditBridge = {
+		getCycles: () => lastCycles || [],
+		getCycleById: (id) => (id ? cycleCache.get(id) || null : null),
+		fetchCycleById,
+		describeCycle: (c) => {
+			const d = describe(c);
+			const stateKey = c.blocks?.includes("daily_loss_unknown")
+				? "check_required"
+				: d.group === "filled" && c.status === "reviewed"
+					? "filled"
+					: c.status;
+			return {
+				...d,
+				statusText: label(stateKey),
+				sourceText: label(c.source),
+				modeText: text(modeLabels[c.mode] || c.mode),
+				timeText: at(c.asOf),
+			};
+		},
+		renderCycleDetail: (c, container) => {
+			if (!container || !c) return;
+			container.replaceChildren();
+			detail(c, container);
+		},
+		reload: (cycleId) => request("reload", cycleId),
+	};
+
 	document.addEventListener("quant:portfolio-detail", async event => {
-		if (busy || !/^[a-f0-9]{64}$/.test(event.detail)) return;
-		const pending = request("reload",event.detail);
+		if (!/^[a-f0-9]{64}$/.test(event.detail)) return;
 		if (!document.getElementById("tab-ai-logs").classList.contains("active"))
 			document.getElementById("ai-logs-tab").click();
+		if (window.AiDecisionWorkbench?.openPortfolioCycle) {
+			await window.AiDecisionWorkbench.openPortfolioCycle(event.detail);
+			return;
+		}
+		if (busy) return;
+		const pending = request("reload",event.detail);
 		await pending;
 		el("audit").scrollIntoView({block:"start"});
 	});

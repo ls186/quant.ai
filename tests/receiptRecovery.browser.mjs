@@ -133,6 +133,8 @@ try {
         await page.waitForTimeout(350);
         await card.screenshot({path:'reports/demo-expiry-'+lang+'.png'});
         await page.evaluate(()=>document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]').click());
+        await page.click('#ai-tab-review');
+        await page.evaluate(()=>{const f=document.getElementById('portfolio-archive-fold'); if(f) f.open=true;});
         const detail=page.locator('#portfolio-history > details').first();
         await detail.waitFor();
         await detail.evaluate(el=>{el.open=true;el.scrollIntoView({block:'center'});});

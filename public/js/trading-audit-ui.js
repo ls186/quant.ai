@@ -28,6 +28,7 @@ window.TradingAuditUI=(()=>{
       }
       if(target === 'decision-dispatch-panel'){
         document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]')?.click();
+        window.AiDecisionWorkbench?.activateView?.('dispatch');
         const sec=document.getElementById('ai-dispatch-audit');
         sec?.scrollIntoView({block:'start'});
         return;
@@ -36,6 +37,15 @@ window.TradingAuditUI=(()=>{
       return;
     }
     if(target?.mainTab) document.querySelector(`.main-tab-btn[data-tab="${target.mainTab}"]`)?.click();
+    if(target?.mainTab === 'tab-ai-logs' && target?.sectionId && window.AiDecisionWorkbench?.activateView){
+      const sectionMap = {
+        'ai-decision-history': 'stream',
+        'portfolio-audit': 'review',
+        'ai-efficiency-report': 'efficiency',
+        'ai-dispatch-audit': 'dispatch',
+      };
+      if(sectionMap[target.sectionId]) window.AiDecisionWorkbench.activateView(sectionMap[target.sectionId]);
+    }
     if(target?.subButtonId) document.getElementById(target.subButtonId)?.click();
     if(target?.configTab) document.querySelector(`#config-categories .tab-btn[data-tab="${target.configTab}"]`)?.click();
     if(target?.sectionId){

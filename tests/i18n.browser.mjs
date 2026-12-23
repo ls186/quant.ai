@@ -310,8 +310,9 @@ try {
             await page.setViewportSize({width:1440,height:980});
             assert.equal(await text('#pm-net'),'+0.00874866');
             await page.click('#pm-rows .pm-cycle');
-            await page.waitForSelector('#tab-ai-logs.active #portfolio-history > details[open]');
-            assert.match(await text('#portfolio-history'), /Keep cash|Cash|cash|保留现金/);
+            await page.waitForSelector('#tab-ai-logs.active #ai-detail-body .ph-body');
+            assert.match(await text('#ai-detail-title'), /Keep cash|Cash|cash|保留现金/);
+            assert.match(await text('#ai-detail-body'), /Risk stance|风险姿态/);
             await page.click('#pm-ai-monitor');
             await page.waitForSelector('#tab-portfolio.active #pm-rows tr:nth-child(2)');
             await page.click('#pm-filter');
@@ -404,10 +405,13 @@ try {
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.locator('#portfolio-panel input').count(),15);
     await page.evaluate(()=>document.querySelector('#ai-logs-tab').click());
+    await page.click('#ai-tab-review');
     await page.click('#portfolio-assess');
     await page.waitForSelector('#portfolio-study details');
     assert.match(await text('#portfolio-study'),/Median/);
     assert(await page.locator('#portfolio-study').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await page.click('#ai-tab-stream');
+    assert(await page.locator('#tab-ai-logs').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
     await page.click('#portfolio-budget');
     await page.waitForSelector('#portfolio-budget-area');
     assert(await page.locator('#portfolio-budget-area').evaluate(e=>e.scrollWidth<=e.clientWidth+1));

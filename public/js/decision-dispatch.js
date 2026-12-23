@@ -89,6 +89,15 @@
     });
 
     if (el('audit-count')) el('audit-count').textContent = `共 ${filtered.length} 条`;
+    const dispatchBadge = document.getElementById('ai-tab-dispatch-badge');
+    if (dispatchBadge) {
+      const pendingPos = (data.positions || []).filter(p => !p.valid).length;
+      const failedJobs = allJobs.filter(j => ['failed', 'interrupted', 'expired'].includes(j.status)).length;
+      const alertCount = pendingPos + failedJobs;
+      dispatchBadge.textContent = String(alertCount > 0 ? alertCount : allJobs.length);
+      dispatchBadge.hidden = allJobs.length === 0 && pendingPos === 0;
+      dispatchBadge.dataset.tone = alertCount > 0 ? 'warn' : 'muted';
+    }
 
     const moreRow = el('load-more-row');
     const moreBtn = el('load-more');

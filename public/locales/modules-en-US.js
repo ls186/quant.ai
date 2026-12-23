@@ -6638,5 +6638,9 @@ window.QuantModuleEnglish = Object.freeze({
     "持仓与挂单": "Positions & orders",
     "引擎运行态与风险护栏": "Engines & risk guardrails",
     "最新决策动态": "Latest decisions",
-    "应急操作与熔断恢复": "Emergency controls & halt recovery"
+    "应急操作与熔断恢复": "Emergency controls & halt recovery",
+    "搜索标的、原因或工具 (如 BTC)": "Search symbol, reason or tool (e.g. BTC)",
+    "读取监控中": "Loading monitor",
+    "最近 50 轮组合原始归档": "Last 50 portfolio cycles archive",
+    "组合复盘与放行漏斗": "Portfolio funnel & review"
 });

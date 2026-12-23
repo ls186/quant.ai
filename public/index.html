@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261223-ledger6">
+<html lang="zh-CN" data-asset-version="20261223-aiwb1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261222-openorders2">
+        <link rel="preload" as="script" href="/js/main.js?v=20261223-aiwb1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261221-forward2">
@@ -40,6 +40,7 @@
     <link rel="stylesheet" href="/css/workspace-responsive.css?v=20261221-ui4">
     <link rel="stylesheet" href="/css/scanner-diagnostics.css?v=20261221-diag4">
     <link rel="stylesheet" href="/css/scanner-discovery.css?v=20261221-ui2">
+    <link rel="stylesheet" href="/css/ai-decision-workbench.css?v=20261223-aiwb1">
 </head>
 <body data-auth-locked>
 
@@ -1860,137 +1861,244 @@
                 </div>
 
 
-                <!-- TAB: AI LOGS -->
+                <!-- TAB: AI LOGS (Redesigned Master-Detail Workbench) -->
                 <div id="tab-ai-logs" class="main-tab-pane">
-                    <section id="ai-decision-history" class="hud-panel ai-logs-panel" aria-labelledby="ai-logs-title" tabindex="-1">
-                        <header class="panel-header workspace-heading ai-logs-header">
-                            <div>
-                                <h1 id="ai-logs-title" class="panel-title">AI 决策记录</h1>
-                                <p class="workspace-subtitle">追踪判断、工具动作和账户上下文</p>
+                    <!-- L1: Compact Workbench Header + KPI Strip -->
+                    <section class="hud-panel ai-wb-header" data-opmode-banner="ai" aria-labelledby="ai-logs-title">
+                        <div class="ai-wb-topbar">
+                            <div class="ai-wb-title-block">
+                                <h1 id="ai-logs-title" class="panel-title" data-i18n>AI 决策</h1>
+                                <span class="ql-badge" data-opmode-badge>读取中…</span>
+                                <span id="portfolio-drive" class="ai-wb-drive-pill"></span>
+                                <button type="button" class="cyber-btn ai-wb-help-btn" id="ai-wb-help-toggle" aria-expanded="false" aria-controls="ai-wb-help-note" title="查看模式与协作说明" aria-label="查看模式与协作说明" data-i18n-attrs>?</button>
                             </div>
-                            <div class="audit-workspace-head-actions">
-                                <a class="cyber-btn workspace-jump" href="#ai-efficiency-report">调用效率</a>
-                                <a class="cyber-btn workspace-jump" href="#ai-dispatch-audit">调度与补漏</a>
-                            </div>
-                        </header>
-                        <div class="scanner-pipeline-banner" data-opmode-banner="ai" role="region" aria-label="AI 循环与信号扫描互斥切换">
-                            <div class="scanner-pipeline-copy">
-                                <div class="scanner-pipeline-title">
-                                    <span>主运行模式（与信号扫描互斥）</span>
-                                    <span class="ql-badge" data-opmode-badge>读取中…</span>
+                            <div class="ai-wb-actions">
+                                <div class="opmode-switch-group ai-wb-mode-switch" role="group" aria-label="切换主运行模式" data-i18n-attrs>
+                                    <button type="button" class="cyber-btn opmode-btn" data-opmode-set="market_scanner" disabled data-i18n>信号扫描模式</button>
+                                    <button type="button" class="cyber-btn opmode-btn" data-opmode-set="trading_loop" disabled data-i18n>AI 交易循环</button>
                                 </div>
-                                <span class="scanner-pipeline-note" data-opmode-note data-i18n>扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。</span>
-                            </div>
-                            <div class="opmode-switch-group" role="group" aria-label="切换主运行模式">
-                                <button type="button" class="cyber-btn opmode-btn" data-opmode-set="market_scanner" disabled>信号扫描模式</button>
-                                <button type="button" class="cyber-btn opmode-btn" data-opmode-set="trading_loop" disabled>AI 交易循环</button>
-                            </div>
-                        </div>
-                        <div class="scanner-pipeline-banner" id="pm-ai">
-                            <div class="scanner-pipeline-copy">
-                                <div class="scanner-pipeline-title" data-i18n>AI 循环决策方式</div>
-                                <span class="scanner-pipeline-note" id="pm-ai-summary"></span>
-                                <span class="scanner-pipeline-note" data-i18n>可搜索组合与原有决策记录，点击组合记录查看该轮计划和执行回执。</span>
-                            </div>
-                            <div class="opmode-switch-group">
-                                <button type="button" class="cyber-btn" id="pm-ai-plans" data-i18n>查看组合计划</button>
-                                <button type="button" class="cyber-btn" id="pm-ai-monitor" data-i18n>组合监控</button>
+                                <div class="ai-wb-quick-links">
+                                    <button type="button" class="cyber-btn btn-muted" id="pm-ai-monitor" data-i18n>组合监控</button>
+                                    <button type="button" class="cyber-btn btn-muted" id="portfolio-budget" data-i18n>调整预算</button>
+                                    <button type="button" class="cyber-btn btn-muted" id="decision-dispatch-open-config-btn" data-i18n>调度设置 ↗</button>
+                                </div>
                             </div>
                         </div>
-                        <div class="workspace-toolbar ai-logs-search" role="search" aria-label="筛选 AI 决策记录">
-                            <label class="workspace-field" for="decisions-search">关键词
-                                <input id="decisions-search" class="cyber-input" type="search" placeholder="例如 BTC" title="搜索标的、原因或工具">
-                            </label>
-                            <button id="decisions-search-btn" class="cyber-btn">搜索</button>
-                            <button id="decisions-clear" class="cyber-btn btn-muted">清空</button>
+                        <div id="ai-wb-help-note" class="ai-wb-help-note" hidden>
+                            <span class="scanner-pipeline-note" data-opmode-note data-i18n>扫描交易与 AI 循环共用一个主模式。组合 AI 可按周期、扫描事件或混合触发。15m 和 4H 量化各自启用，共享账户风控。组合 AI 只能查看量化仓位。</span>
                         </div>
-                        <div class="decision-history-toolbar">
-                            <div class="decision-history-meta">
-                                <span>共 <strong id="decisions-total">0</strong> 条</span>
-                                <span>每页 <strong id="decisions-page-size">10</strong> 条</span>
-                                <span>刷新 <time id="decisions-last-refresh">--</time></span>
+
+                        <div class="ai-wb-kpi-strip" aria-label="AI 决策核心概览" data-i18n-attrs>
+                            <button type="button" class="ai-wb-kpi" id="ai-kpi-cycles-btn" data-ai-kpi-filter="filled">
+                                <span class="ai-wb-kpi-label" data-i18n>近 50 轮 / 确认成交</span>
+                                <strong class="ai-wb-kpi-val" id="ai-kpi-cycles">—</strong>
+                                <span class="ai-wb-kpi-sub" id="ai-kpi-cycles-sub" data-i18n>点击筛选已成交记录</span>
+                            </button>
+                            <button type="button" class="ai-wb-kpi" id="ai-kpi-attention-btn" data-ai-kpi-filter="issue">
+                                <span class="ai-wb-kpi-label" data-i18n>挂单中 / 需关注</span>
+                                <strong class="ai-wb-kpi-val" id="ai-kpi-attention">—</strong>
+                                <span class="ai-wb-kpi-sub" id="ai-kpi-attention-sub" data-i18n>点击筛选待核验与异常</span>
+                            </button>
+                            <div class="ai-wb-kpi is-static">
+                                <span class="ai-wb-kpi-label" data-i18n>AI 持仓 / 预留名额</span>
+                                <strong class="ai-wb-kpi-val" id="ai-kpi-slots">—</strong>
+                                <span class="ai-wb-kpi-sub" id="ai-kpi-slots-sub" data-i18n>实时组合仓位占用</span>
                             </div>
-                            <div class="pagination-controls ai-logs-pagination" aria-label="决策记录分页" role="group">
-                                <button id="decisions-prev" class="cyber-btn" aria-label="上一页">&lt;</button>
-                                <span id="decisions-page-info" class="decision-page-info">1 / 1</span>
-                                <button id="decisions-next" class="cyber-btn" aria-label="下一页">&gt;</button>
+                            <div class="ai-wb-kpi is-latest">
+                                <div class="ai-wb-kpi-head-row">
+                                    <span class="ai-wb-kpi-label" data-i18n>最新一轮状态</span>
+                                    <button type="button" class="ai-wb-link-btn" id="pm-ai-plans" data-i18n>查看最新 ›</button>
+                                </div>
+                                <div class="ai-wb-latest-summary" id="pm-ai-summary">读取监控中</div>
                             </div>
                         </div>
-                        <div id="decisions-list" class="decision-history-list">
-                            <!-- Logs populated here -->
+
+                        <!-- L2: Sub-View Navigation -->
+                        <nav class="ai-wb-tabs" role="tablist" aria-label="AI 决策子视图" data-i18n-attrs>
+                            <button type="button" class="ai-wb-tab" id="ai-tab-stream" role="tab" aria-selected="true" aria-controls="ai-view-stream" data-ai-view="stream">
+                                <span data-i18n>决策流</span>
+                                <span class="ai-wb-tab-badge" id="ai-tab-stream-badge" hidden>0</span>
+                            </button>
+                            <button type="button" class="ai-wb-tab" id="ai-tab-review" role="tab" aria-selected="false" aria-controls="ai-view-review" data-ai-view="review">
+                                <span data-i18n>组合复盘与漏斗</span>
+                            </button>
+                            <button type="button" class="ai-wb-tab" id="ai-tab-efficiency" role="tab" aria-selected="false" aria-controls="ai-view-efficiency" data-ai-view="efficiency">
+                                <span data-i18n>调用效率</span>
+                            </button>
+                            <button type="button" class="ai-wb-tab" id="ai-tab-dispatch" role="tab" aria-selected="false" aria-controls="ai-view-dispatch" data-ai-view="dispatch">
+                                <span data-i18n>调度与补漏</span>
+                                <span class="ai-wb-tab-badge" id="ai-tab-dispatch-badge" hidden>0</span>
+                            </button>
+                        </nav>
+                    </section>
+
+                    <!-- VIEW 1: Unified Decision Stream (Master-Detail Split View) -->
+                    <section id="ai-view-stream" class="ai-wb-view active" role="tabpanel" aria-labelledby="ai-tab-stream">
+                        <div class="ai-stream-workspace" id="ai-decision-history" tabindex="-1">
+                            <!-- Left Column: Filterable Compact Decision List -->
+                            <div class="hud-panel ai-stream-master">
+                                <div class="ai-stream-controls">
+                                    <div class="ai-stream-search-row" role="search" aria-label="筛选 AI 决策记录" data-i18n-attrs>
+                                        <div class="ai-stream-kind-seg" role="group" aria-label="决策类型" data-i18n-attrs>
+                                            <button type="button" class="ai-seg-btn is-active" data-ai-kind="all" aria-pressed="true" data-i18n>全部</button>
+                                            <button type="button" class="ai-seg-btn" data-ai-kind="portfolio" aria-pressed="false" data-i18n>组合</button>
+                                            <button type="button" class="ai-seg-btn" data-ai-kind="legacy" aria-pressed="false" data-i18n>传统</button>
+                                        </div>
+                                        <div class="ai-stream-search-box">
+                                            <input id="decisions-search" class="cyber-input" type="search" placeholder="搜索标的、原因或工具 (如 BTC)" aria-label="搜索决策关键词">
+                                            <button type="button" id="decisions-search-btn" class="cyber-btn" data-i18n>搜索</button>
+                                            <button type="button" id="decisions-clear" class="cyber-btn btn-muted" data-i18n>清空</button>
+                                            <button type="button" id="ai-stream-refresh" class="cyber-btn btn-muted" title="刷新决策流" aria-label="刷新决策流" data-i18n-attrs>↻</button>
+                                        </div>
+                                    </div>
+                                    <div class="ai-stream-chips" id="ai-stream-chips" role="group" aria-label="按状态或来源筛选" data-i18n-attrs>
+                                        <button type="button" class="ai-chip is-active" data-ai-chip="all" aria-pressed="true"><span data-i18n>全部</span></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="filled" aria-pressed="false"><span data-i18n>已成交</span><em class="ai-chip-n" data-chip-count="filled"></em></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="pending" aria-pressed="false"><span data-i18n>挂单中</span><em class="ai-chip-n" data-chip-count="pending"></em></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="issue" aria-pressed="false"><span data-i18n>需关注</span><em class="ai-chip-n" data-chip-count="issue"></em></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="scanner" aria-pressed="false"><span data-i18n>扫描触发</span></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="periodic" aria-pressed="false"><span data-i18n>周期评估</span></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="review" aria-pressed="false"><span data-i18n>持仓复核</span></button>
+                                        <button type="button" class="ai-chip" data-ai-chip="recheck" aria-pressed="false"><span data-i18n>等待重评</span></button>
+                                    </div>
+                                    <div class="decision-history-toolbar ai-stream-meta-bar">
+                                        <div class="decision-history-meta">
+                                            <span><span data-i18n>共</span> <strong id="decisions-total">0</strong> <span data-i18n>条</span></span>
+                                            <span class="ai-meta-scope" id="ai-stream-scope-label" hidden></span>
+                                            <span hidden><strong id="decisions-page-size">20</strong></span>
+                                            <span><span data-i18n>刷新</span> <time id="decisions-last-refresh">--</time></span>
+                                        </div>
+                                        <div class="pagination-controls ai-logs-pagination" id="ai-stream-pagination" aria-label="决策记录分页" role="group" data-i18n-attrs>
+                                            <button type="button" id="decisions-prev" class="cyber-btn" aria-label="上一页" data-i18n-attrs>&lt;</button>
+                                            <span id="decisions-page-info" class="decision-page-info">1 / 1</span>
+                                            <button type="button" id="decisions-next" class="cyber-btn" aria-label="下一页" data-i18n-attrs>&gt;</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="decisions-list" class="decision-history-list ai-stream-list" role="listbox" aria-label="决策记录列表" data-i18n-attrs>
+                                    <!-- Decision items populated here -->
+                                </div>
+                            </div>
+
+                            <!-- Mobile Backdrop for Slide-over Detail Drawer (<1180px) -->
+                            <div id="ai-detail-backdrop" class="ai-detail-backdrop" hidden></div>
+
+                            <!-- Right Column (Desktop) / Slide-over Drawer (<1180px): Unified Detail Reader -->
+                            <aside id="ai-detail-pane" class="hud-panel ai-stream-detail" aria-label="决策详情阅读器" data-i18n-attrs>
+                                <header class="ai-detail-header">
+                                    <div class="ai-detail-head-left">
+                                        <button type="button" class="cyber-btn btn-muted ai-detail-back" id="ai-detail-back" data-i18n>← 列表</button>
+                                        <div class="ai-detail-titles">
+                                            <h2 class="ai-detail-title" id="ai-detail-title" data-i18n>选择左侧记录查看详情</h2>
+                                            <div class="ai-detail-subtitle" id="ai-detail-subtitle"></div>
+                                        </div>
+                                    </div>
+                                    <div class="ai-detail-nav">
+                                        <span class="ai-detail-pos mono" id="ai-detail-pos"></span>
+                                        <button type="button" class="cyber-btn btn-muted" id="ai-detail-prev" disabled title="上一条 (↑)" aria-label="上一条决策" data-i18n-attrs>‹ <span data-i18n>上一条</span></button>
+                                        <button type="button" class="cyber-btn btn-muted" id="ai-detail-next" disabled title="下一条 (↓)" aria-label="下一条决策" data-i18n-attrs><span data-i18n>下一条</span> ›</button>
+                                        <button type="button" class="cyber-btn btn-muted ai-detail-close" id="ai-detail-close" aria-label="关闭详情" data-i18n-attrs>✕</button>
+                                    </div>
+                                </header>
+                                <div id="ai-detail-body" class="ai-detail-body custom-scroll">
+                                    <div class="ai-detail-empty" data-i18n>点击左侧任意决策记录，在此原地查看候选比较、持仓保护、执行回执与风控预算，无需跳转页面。</div>
+                                </div>
+                            </aside>
                         </div>
                     </section>
-                    <section id="ai-efficiency-report" class="hud-panel" aria-label="AI 调用效率" tabindex="-1">
-                        <header class="panel-header workspace-heading ai-efficiency-header"><div>
-                            <h2 class="panel-title">AI 调用效率</h2>
-                            <p>按需查询量化选择器与主交易 Agent 的用量、结论完整性和调用节奏。</p>
-                        </div><a class="cyber-btn workspace-jump" href="#ai-decision-history">决策记录</a></header>
-                        <div class="workspace-toolbar ai-efficiency-controls ai-efficiency-filters" role="group" aria-label="筛选调用效率">
-                            <label class="workspace-field">时间窗口 <select class="cyber-input" data-ai-window><option value="6">近 6 小时</option><option value="24" selected>近 24 小时</option><option value="57">近 57 小时</option><option value="168">近 7 天</option></select></label>
-                            <label class="workspace-field">调用链路 <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="portfolio" data-i18n>组合决策</option><option value="main_trading_agent">主交易 Agent</option></select></label>
-                            <button type="button" class="cyber-btn" data-ai-load>加载效率报告</button>
-                        </div>
-                        <p role="status" aria-live="polite" data-ai-status data-state="idle">选择时间窗口后加载报告。</p>
-                        <div data-ai-result hidden></div>
+
+                    <!-- VIEW 2: Portfolio Funnel & Abstention Review -->
+                    <section id="ai-view-review" class="ai-wb-view" role="tabpanel" aria-labelledby="ai-tab-review" hidden>
+                        <section id="portfolio-audit" class="hud-panel" tabindex="-1">
+                            <header class="panel-header workspace-heading">
+                                <div>
+                                    <h2 class="panel-title" data-i18n>组合复盘与放行漏斗</h2>
+                                    <p class="workspace-subtitle" data-i18n>查看近 24 小时扫描到成交各环节放行转化，并对未入选或等待候选做 1 小时反事实复盘。</p>
+                                </div>
+                                <div class="audit-workspace-head-actions">
+                                    <button id="portfolio-assess" class="cyber-btn" type="button" data-i18n>复盘等待与拒绝</button>
+                                    <button type="button" class="cyber-btn btn-muted" id="portfolio-reload" data-i18n>刷新组合数据</button>
+                                </div>
+                            </header>
+                            <div class="ph-admission" id="portfolio-admission"></div>
+                            <div class="ph-admission" id="portfolio-study" aria-live="polite"></div>
+                            <details class="ai-archive-fold" id="portfolio-archive-fold">
+                                <summary>
+                                    <span data-i18n>最近 50 轮组合原始归档</span>
+                                    <span id="portfolio-counts" class="ai-archive-counts"></span>
+                                </summary>
+                                <div class="ph-tools">
+                                    <span class="text-dim" data-i18n>提示：日常排查请优先使用「决策流」左右分栏，此处保留最近 50 轮手风琴归档对照。</span>
+                                    <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
+                                        <option value="all" data-i18n>全部记录</option>
+                                        <option value="issue" data-i18n>需关注</option>
+                                        <option value="filled" data-i18n>已成交</option>
+                                        <option value="pending" data-i18n>挂单中</option>
+                                        <option value="scanner" data-i18n>扫描触发</option>
+                                        <option value="periodic" data-i18n>周期评估</option>
+                                        <option value="recheck" data-i18n>等待重评</option>
+                                        <option value="review" data-i18n>持仓复核</option>
+                                    </select>
+                                </div>
+                                <div id="portfolio-history" aria-live="polite"></div>
+                            </details>
+                        </section>
                     </section>
-                    <section id="portfolio-audit" class="hud-panel" tabindex="-1">
-                        <div class="audit-workspace-head ql-header">
-                            <div class="ql-title-wrap"><h2 class="ql-title" data-i18n>组合计划与执行记录</h2><span id="portfolio-drive"></span></div>
-                            <button type="button" class="cyber-btn" id="portfolio-reload" data-i18n>刷新组合记录</button></div>
-                        <div class="ph-actions">
-                            <button id="portfolio-budget" class="cyber-btn" type="button" data-i18n>快捷调整预算</button>
-                            <button id="portfolio-assess" class="cyber-btn" type="button" data-i18n>复盘等待与拒绝</button>
-                        </div>
-                        <div class="ph-admission" id="portfolio-study" aria-live="polite"></div>
-                        <div class="ph-admission" id="portfolio-admission"></div>
-                        <div class="ph-tools">
-                            <span id="portfolio-counts"></span>
-                            <select id="portfolio-filter" class="cyber-input" aria-label="筛选组合记录" data-i18n-attrs="aria-label">
-                                <option value="all" data-i18n>全部记录</option>
-                                <option value="issue" data-i18n>需关注</option>
-                                <option value="filled" data-i18n>已成交</option>
-                                <option value="pending" data-i18n>挂单中</option>
-                                <option value="scanner" data-i18n>扫描触发</option>
-                                <option value="periodic" data-i18n>周期评估</option>
-                                <option value="recheck" data-i18n>等待重评</option>
-                                <option value="review" data-i18n>持仓复核</option>
-                            </select>
-                        </div>
-                        <div id="portfolio-history" aria-live="polite"></div>
+
+                    <!-- VIEW 3: AI Call Efficiency -->
+                    <section id="ai-view-efficiency" class="ai-wb-view" role="tabpanel" aria-labelledby="ai-tab-efficiency" hidden>
+                        <section id="ai-efficiency-report" class="hud-panel" aria-label="AI 调用效率" tabindex="-1">
+                            <header class="panel-header workspace-heading ai-efficiency-header">
+                                <div>
+                                    <h2 class="panel-title" data-i18n>AI 调用效率</h2>
+                                    <p data-i18n>按需查询量化选择器、组合决策与主交易 Agent 的用量、结论完整性和调用节奏。</p>
+                                </div>
+                            </header>
+                            <div class="workspace-toolbar ai-efficiency-controls ai-efficiency-filters" role="group" aria-label="筛选调用效率" data-i18n-attrs>
+                                <label class="workspace-field"><span data-i18n>时间窗口</span> <select class="cyber-input" data-ai-window><option value="6">近 6 小时</option><option value="24" selected>近 24 小时</option><option value="57">近 57 小时</option><option value="168">近 7 天</option></select></label>
+                                <label class="workspace-field"><span data-i18n>调用链路</span> <select class="cyber-input" data-ai-chain><option value="all">全部链路</option><option value="quant_selector">量化选择器</option><option value="portfolio" data-i18n>组合决策</option><option value="main_trading_agent">主交易 Agent</option></select></label>
+                                <button type="button" class="cyber-btn" data-ai-load data-i18n>加载效率报告</button>
+                            </div>
+                            <p role="status" aria-live="polite" data-ai-status data-state="idle" data-i18n>选择时间窗口后加载报告。</p>
+                            <div data-ai-result hidden></div>
+                        </section>
                     </section>
-                    <section id="ai-dispatch-audit" class="hud-panel" aria-label="统一 LLM 调度与持仓补漏审计" tabindex="-1">
-                        <header class="panel-header workspace-heading ai-efficiency-header">
-                            <div>
-                                <h2 class="panel-title">统一 LLM 调度与持仓补漏审计 <span id="decision-dispatch-audit-count" class="text-dim" style="font-size:12px;font-weight:400;"></span></h2>
-                                <p>追踪扫描桥接、预警、周期决策与持仓补漏排队、模型消耗及建议核验（滚动保留最近 200 条）。</p>
+
+                    <!-- VIEW 4: Unified LLM Dispatch & Gap Audit -->
+                    <section id="ai-view-dispatch" class="ai-wb-view" role="tabpanel" aria-labelledby="ai-tab-dispatch" hidden>
+                        <section id="ai-dispatch-audit" class="hud-panel" aria-label="统一 LLM 调度与持仓补漏审计" tabindex="-1">
+                            <header class="panel-header workspace-heading ai-efficiency-header">
+                                <div>
+                                    <h2 class="panel-title"><span data-i18n>统一 LLM 调度与持仓补漏审计</span> <span id="decision-dispatch-audit-count" class="text-dim" style="font-size:12px;font-weight:400;"></span></h2>
+                                    <p data-i18n>追踪扫描桥接、预警、周期决策与持仓补漏排队、模型消耗及建议核验（滚动保留最近 200 条）。</p>
+                                </div>
+                                <div class="audit-workspace-head-actions">
+                                    <button type="button" id="decision-dispatch-audit-refresh" class="cyber-btn" data-i18n>刷新调度记录</button>
+                                </div>
+                            </header>
+                            <div class="audit-filter-bar" role="search" aria-label="筛选调度与补漏记录" data-i18n-attrs>
+                                <label class="audit-filter-field"><span data-i18n>状态</span>
+                                    <select id="decision-dispatch-filter-status" class="cyber-input">
+                                        <option value="all">全部状态</option>
+                                        <option value="completed">完成</option>
+                                        <option value="failed">失败／不完整</option>
+                                        <option value="skipped">已跳过／取消</option>
+                                        <option value="pending">排队</option>
+                                        <option value="running">评估中</option>
+                                    </select>
+                                </label>
+                                <label class="audit-filter-field"><span data-i18n>币种关键词</span>
+                                    <input id="decision-dispatch-filter-symbol" class="cyber-input" type="search" placeholder="例如 BTC / ENA" />
+                                </label>
                             </div>
-                            <div class="audit-workspace-head-actions">
-                                <button type="button" id="decision-dispatch-audit-refresh" class="cyber-btn">刷新调度记录</button>
-                                <button type="button" id="decision-dispatch-open-config-btn" class="cyber-btn">调度参数设置 ↗</button>
+                            <p id="decision-dispatch-audit-status" class="cfg-group-note" role="status" aria-live="polite" data-i18n>点击「刷新调度记录」查看当前持仓评估覆盖与历史调度明细。</p>
+                            <div id="decision-dispatch-positions"></div>
+                            <div id="decision-dispatch-jobs"></div>
+                            <div id="decision-dispatch-load-more-row" class="audit-load-more-row" hidden>
+                                <span id="decision-dispatch-load-more-meta" class="audit-meta"></span>
+                                <button type="button" id="decision-dispatch-load-more" class="cyber-btn" data-i18n>加载更多</button>
                             </div>
-                        </header>
-                        <div class="audit-filter-bar" role="search" aria-label="筛选调度与补漏记录">
-                            <label class="audit-filter-field">状态
-                                <select id="decision-dispatch-filter-status" class="cyber-input">
-                                    <option value="all">全部状态</option>
-                                    <option value="completed">完成</option>
-                                    <option value="failed">失败／不完整</option>
-                                    <option value="skipped">已跳过／取消</option>
-                                    <option value="pending">排队</option>
-                                    <option value="running">评估中</option>
-                                </select>
-                            </label>
-                            <label class="audit-filter-field">币种关键词
-                                <input id="decision-dispatch-filter-symbol" class="cyber-input" type="search" placeholder="例如 BTC / ENA" />
-                            </label>
-                        </div>
-                        <p id="decision-dispatch-audit-status" class="cfg-group-note" role="status" aria-live="polite">点击「刷新调度记录」查看当前持仓评估覆盖与历史调度明细。</p>
-                        <div id="decision-dispatch-positions"></div>
-                        <div id="decision-dispatch-jobs"></div>
-                        <div id="decision-dispatch-load-more-row" class="audit-load-more-row" hidden>
-                            <span id="decision-dispatch-load-more-meta" class="audit-meta"></span>
-                            <button type="button" id="decision-dispatch-load-more" class="cyber-btn">加载更多</button>
-                        </div>
+                        </section>
                     </section>
                 </div>
 
@@ -4279,8 +4387,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261223-ledger6"></script>
-    <script src="/locales/modules-en-US.js?v=20261223-ledger6"></script>
+    <script src="/locales/en-US.js?v=20261223-aiwb1"></script>
+    <script src="/locales/modules-en-US.js?v=20261223-aiwb1"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5147,14 +5255,14 @@
     <script src="/js/operational-review.js?v=20261223-ledger6"></script>
     <script src="/js/tabs.js?v=20261219-gov1"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
-    <script src="/js/trading-audit-ui.js?v=20261213-audit-workspace-split"></script>
+    <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
-    <script src="/js/decision-dispatch.js?v=20261222-autonomy1"></script>
-    <script src="/js/portfolio.js?v=20261223-adapt2"></script>
-    <script src="/js/portfolio-monitor.js?v=20261223-ledger6"></script>
+    <script src="/js/decision-dispatch.js?v=20261223-aiwb1"></script>
+    <script src="/js/portfolio.js?v=20261223-aiwb1"></script>
+    <script src="/js/portfolio-monitor.js?v=20261223-aiwb1"></script>
     <script src="/js/advanced-settings.js?v=20261221-ui4"></script>
     <script src="/js/config-help.js?v=20261221-forward2"></script>
-    <script src="/js/main.js?v=20261222-openorders2"></script>
+    <script src="/js/main.js?v=20261223-aiwb1"></script>
     <script src="/js/us-equity-perp.js?v=20261223-ledger6"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
@@ -5171,6 +5279,7 @@
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261219-gov2"></script>
     <script src="/js/dashboard-overview.js?v=20261222-openorders1"></script>
+    <script src="/js/ai-decision-workbench.js?v=20261223-aiwb1"></script>
     <script src="/js/position-ops-drawer.js?v=20261221-native1"></script>
     <script src="/js/manual-open-drawer.js?v=20261221-receipts2"></script>
 </body>

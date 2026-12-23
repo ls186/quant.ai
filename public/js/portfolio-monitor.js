@@ -166,6 +166,7 @@
             tr.append(td); fragment.append(tr);
         }
         table.replaceChildren(fragment);
+        document.dispatchEvent(new CustomEvent('quant:portfolio-monitor-updated', { detail: { data, failed, updated } }));
     }
     async function refresh() {
         if (!visible() || pending) return;
@@ -234,7 +235,11 @@
     observer.observe(aiPage,{attributes:true,attributeFilter:['class']});
     const showPlans = () => {
         if (!aiPage.classList.contains('active')) byId('ai-logs-tab').click();
-        else byId('portfolio-reload').click();
+        else byId('portfolio-reload')?.click();
+        if (window.AiDecisionWorkbench?.openLatestStream) {
+            window.AiDecisionWorkbench.openLatestStream();
+            return;
+        }
         requestAnimationFrame(()=>byId('portfolio-audit').scrollIntoView({block:'start'}));
     };
     get('plans').addEventListener('click',showPlans);

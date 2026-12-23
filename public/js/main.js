@@ -147,7 +147,7 @@ class TradingMonitor {
         this._portfolioLoad = null;
         this._isPageVisible = document.visibilityState !== 'hidden';
         this.decisionsPage = 1;
-        this.decisionsPageSize = 10;
+        this.decisionsPageSize = 20;
         this.decisionFilters = { q: '' };
         this._closingSymbols = new Set();
         this._recentlyClosedSymbols = new Set();
@@ -4330,8 +4330,19 @@ class TradingMonitor {
             const pageSize = Number(data.pageSize || this.decisionsPageSize || 10);
             const totalPages = Math.max(1, Math.ceil(total / pageSize));
             this.decisionsPage = Math.min(Number(data.page || this.decisionsPage), totalPages);
-            this.decisionsCache = data.logs; // 中文注释：缓存用于弹窗显示完整内容
+            this.decisionsCache = data.logs; // 中文注释：缓存用于弹窗或右栏详情显示完整内容
             this.updateDecisionHistoryMeta(total, totalPages, pageSize);
+            if (window.AiDecisionWorkbench?.onLogsLoaded) {
+                window.AiDecisionWorkbench.onLogsLoaded({
+                    logs: data.logs,
+                    total,
+                    page: this.decisionsPage,
+                    pageSize,
+                    totalPages,
+                    q,
+                });
+                return;
+            }
             if (data.logs.length === 0) {
                 container.innerHTML = '<div class="decision-empty-state">暂无匹配的 AI 决策记录</div>';
                 return;
