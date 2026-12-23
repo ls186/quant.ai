@@ -9,6 +9,7 @@ import { buildExchangePositionKey, normalizeExchangeName } from "./positionProfi
 import { settleOwnedPositionChange } from "../quant/fillReconciliation";
 import { recoverQuantOrders } from "../quant/orderRecovery";
 import { pendingQuantOrders } from "../quant/orderJournal";
+import { singleEntryCost } from '../quant/singleEntryCost';
 import { distinctFills } from "../services/fillOwnership";
 import { recoverPositionCycleCandidateLinks } from "../scanner/utils/positionCycleRecovery";
 import { ensurePositionCycleCandidateTable } from "../scanner/utils/positionCycleCandidateSchema";
@@ -341,6 +342,7 @@ async function backfillExternalCryptoFills(params: {
   symbol: string;
   side: "long" | "short";
   tradeType: "open" | "close";
+  soleOwner?: Record<string,unknown>;
   positionUid: string | null;
   leverage: number;
   weightedEntry: number;
@@ -392,7 +394,7 @@ async function backfillExternalCryptoFills(params: {
         const fp = Number(f.price || 0);
         qty += fq;
         notional += fq * fp;
-        fee += Math.abs(Number(f.fee || 0));
+        fee += Number(f.fee || 0);
         if (typeof f.realizedPnl === "number" && Number.isFinite(f.realizedPnl)) {
           realizedSum += f.realizedPnl;
           hasRealized = true;
@@ -401,6 +403,10 @@ async function backfillExternalCryptoFills(params: {
       }
       if (!(qty > 0)) continue;
       const avgPrice = notional / qty;
+      if (tradeType === "close" && params.soleOwner) {
+        const entry = await singleEntryCost(dbClient,params.soleOwner,qty);
+        if (entry) fee += entry.fee * qty / entry.quantity;
+      }
       const netPnl = tradeType === "close"
         ? Number(((hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir) - fee).toFixed(6))
         : null;
@@ -1163,6 +1169,7 @@ export async function reconcileLogicalPositionsWithExchange(params: {
           symbol,
           side: exchangeState.side,
           tradeType: deltaType,
+          soleOwner: locals.length === 1 ? firstLocal : undefined,
           positionUid: firstLocal?.position_uid ? String(firstLocal.position_uid) : null,
           leverage: exchangeState.leverage,
           weightedEntry,
@@ -1224,7 +1231,7 @@ export async function reconcileLogicalPositionsWithExchange(params: {
           );
           if (exitFills.length > 0) {
             const byOrder = new Map<string, any[]>();
-            for (const f of exitFills) {
+            for (const f of distinctFills<any>(exitFills)) {
               const oid = String(f.orderId || f.id || "");
               if (!oid) continue;
               const arr = byOrder.get(oid) || [];
@@ -1243,8 +1250,8 @@ export async function reconcileLogicalPositionsWithExchange(params: {
 
             for (const [oid, orderFills] of byOrder.entries()) {
               const dup = await dbClient.execute({
-                sql: "SELECT 1 FROM trades WHERE order_id = ? AND type = 'close' LIMIT 1",
-                args: [oid],
+                sql: "SELECT 1 FROM trades WHERE symbol=? AND order_id = ? AND type = 'close' LIMIT 1",
+                args: [symbol, oid],
               });
               if (dup.rows.length > 0) continue;
               let qty = 0;
@@ -1258,7 +1265,7 @@ export async function reconcileLogicalPositionsWithExchange(params: {
                 const fp = Number(f.price || 0);
                 qty += fq;
                 notional += fq * fp;
-                fee += Math.abs(Number(f.fee || 0));
+                fee += Number(f.fee || 0);
                 if (typeof f.realizedPnl === "number" && Number.isFinite(f.realizedPnl)) {
                   realizedSum += f.realizedPnl;
                   hasRealized = true;
@@ -1267,6 +1274,10 @@ export async function reconcileLogicalPositionsWithExchange(params: {
               }
               if (!(qty > 0)) continue;
               const avgPrice = notional / qty;
+              if (locals.length === 1) {
+                const entry = await singleEntryCost(dbClient,first,qty);
+                if (entry) fee += entry.fee * qty / entry.quantity;
+              }
               const grossPnl = hasRealized ? realizedSum : (avgPrice - weightedEntry) * qty * dir;
               const netPnl = Number((grossPnl - fee).toFixed(6));
               const tsIso = getChinaTimeISO(maxTs > 0 ? maxTs : Date.now());

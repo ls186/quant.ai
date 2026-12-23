@@ -588,7 +588,7 @@ export async function computeTradingAnalytics(
 				quantity: roundNum(Number(row.total_qty || 0) || 0, 6),
 				leverage: Math.max(1, Number(row.leverage || 1) || 1),
 				pnl: roundNum(Number(row.pnl || 0) || 0, 4),
-				fee: roundNum(Math.abs(Number(row.fee || 0) || 0), 4),
+				fee: roundNum(Number(row.fee || 0) || 0, 4),
 				closeLegs: Math.max(1, Number(row.close_legs || 1) || 1),
 				holdingHours,
 			});
@@ -650,8 +650,8 @@ export async function computeTradingAnalytics(
 					lastPosMeta = posMeta;
 
 					const feeFromFills = Array.isArray(meta.fills)
-						? meta.fills.reduce((s: number, f: any) => s + Math.abs(Number(f?.fee || 0)), 0)
-						: Math.abs(Number(meta.fee || 0));
+						? meta.fills.reduce((s: number, f: any) => s + Number(f?.fee || 0), 0)
+						: Number(meta.fee || 0);
 					const safeFee = Number.isFinite(feeFromFills) ? feeFromFills : 0;
 					const closePrice = Number.parseFloat(String(row.price || "0")) || 0;
 					const qty = Number.parseFloat(String(row.quantity || "0")) || 0;

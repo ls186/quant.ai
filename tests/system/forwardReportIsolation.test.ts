@@ -39,6 +39,12 @@ try {
   assert.equal(await warmLatestDay({...health,uptimeSeconds:50}),false);
   assert.equal(await warmLatestDay({...health,memory:{...health.memory,rssMb:375}}),false);
   assert.equal(await warmLatestDay({...health,eventLoopDelay:{...health.eventLoopDelay,maxMs:1400}}),false);
+  const {hasReportHeadroom}=await import('../../src/scanner/utils/reportMemory');
+  const mb=1024*1024, budget={limit:560*mb,used:390*mb,free:400*mb};
+  assert.equal(hasReportHeadroom(392,budget),true);
+  assert.equal(hasReportHeadroom(417,budget),false);
+  assert.equal(hasReportHeadroom(250,{...budget,used:445*mb}),false);
+  assert.equal(hasReportHeadroom(250,{...budget,free:128*mb}),false);
   const interrupted=warmLatestDay(health);
   await loadIsolatedReport(range);
   assert.equal(await interrupted,false);

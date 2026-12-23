@@ -269,6 +269,8 @@ async function main() {
 			multiplier: 1,
 			fills: onlyStopFills,
 		});
+		assert.equal(computeTokenizedClosePnl({side:"long",entryPrice:100,exitPrice:101,quantity:1,
+			multiplier:1,fills:[{fee:-0.01}]}).realizedPnl,1.01);
 		assert.equal(stopPnl.fee, 0.001053);
 		assert.equal(stopPnl.grossPnl, -0.025988);
 		assert.equal(stopPnl.realizedPnl, -0.027041);

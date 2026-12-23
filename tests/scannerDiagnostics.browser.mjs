@@ -57,7 +57,12 @@ try {
             const hours = (Date.parse(url.searchParams.get('to')) - Date.parse(url.searchParams.get('from'))) / 3600000;
             if (hours === 168) return route.fulfill({status:413,json:{success:false}});
             if (hours === 6) return route.fulfill({json:{success:true,report:{
-                completeStoredWindow:true,window:{},raw:{observations:5,indicatorVerified:4},groups:{},
+                completeStoredWindow:true,window:{},raw:{observations:5,indicatorVerified:4},groups:{
+                  scoringVersion:[{key:'G2',raw:{observations:4,indicatorVerified:4},effective:{observations:4}},
+                    {key:'previous',raw:{observations:1,indicatorVerified:0,indicatorReasons:{missing_indicators:1}},effective:{observations:0}}],
+                  grade:[{key:'G2 · A',raw:{observations:4},effective:{observations:4,due:4,resolved:4,dueMissingRate:0,directionHitRate:0.75,meanDirectionReturnPct:1.32,simulatedNetReturnPct:1.12,simulatedNetSamples:3,meanMfePct:2,mfeAvailable:2,meanMaePct:-0.6,maeAvailable:2}},
+                    {key:'previous · S',raw:{observations:1},effective:{observations:0,due:0,resolved:0,simulatedNetSamples:0,mfeAvailable:0,maeAvailable:0}}]
+                },
                 effective:{observations:4,resolved:4,directionHitRate:0.75,simulatedNetSamples:3,simulatedNetReturnPct:1.12,
                   mfeAvailable:2,meanMfePct:2,meanMaePct:-0.6,costCoverage:0.75,fullBarSamples:4,fullBarMfePct:1.7,fullBarMaePct:-0.5},
                 retrospective:{assumption:"100 USDT",samples:4,meanNetPct:0.91},
@@ -152,10 +157,13 @@ try {
         },lang);
         const panel=page.locator('.sd-quality');
         await page.waitForFunction(label=>document.querySelector('.sd-quality')?.innerText.includes(label),lang==='en-US'?'Cost coverage':'成本覆盖率');
+        assert.equal(await panel.locator('[data-scoring-version]').count(),2);
+        assert.match(await panel.innerText(),lang==='en-US'?/Legacy/:/旧版/);
         assert.match(await panel.innerText(),/75.0%/);
         assert.match(await panel.innerText(),/80.0%/);
         assert.match(await panel.innerText(),lang==="en-US"?/Extension blocks 1/:/追价限制仅观察 1/);
         assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.setViewportSize({width,height:width<500?1950:1150});
         await panel.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
         await page.waitForTimeout(350);
         await panel.screenshot({path:'reports/forward-quality-'+lang+'.png'});
@@ -191,6 +199,15 @@ try {
         assert.match(await conflicts.innerText(),lang==='en-US'?/Trend continuation/:/趋势延续/);
         assert(await conflicts.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
         await conflicts.screenshot({path:'reports/g2-conflicts-'+lang+'.png'});
+        await page.selectOption('[data-forward-group]', 'grade');
+        const table=page.locator('.sd-groups');
+        assert.match(await table.innerText(),/G2 · A/);
+        assert.match(await table.innerText(),lang==='en-US'?/Legacy · S/:/旧版 · S/);
+        await table.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(250);
+        await table.screenshot({path:'reports/forward-grades-'+lang+'.png'});
+        await page.selectOption('[data-forward-group]', 'scoringVersion');
+        assert.match(await page.locator('.sd-groups').innerText(),/G2/);
     }
     await page.selectOption('[data-forward-window]', '168');
     await page.waitForFunction(()=>!document.querySelector('#scanner-strict-forward-report').hasAttribute('aria-busy'));

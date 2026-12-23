@@ -888,6 +888,8 @@ window.QuantModuleEnglish = Object.freeze({
     "通过／等待／拒绝": "Through / Waiting / Rejected",
     "行情来源": "Market data source",
     "期限（分钟）": "Duration (minutes)",
+    "评分版本": "Scoring version",
+    "版本与等级": "Version and grade",
     "过滤器组合": "Filter Combinations",
     "配置版本": "Configuration Version",
     "成本假设": "Cost Assumption",

@@ -2,13 +2,15 @@ import type { Transaction, Client } from "@libsql/client";
 import { isExternalObserveOnlyPosition } from "./externalPositionPolicy";
 
 /** Exchange fill IDs are scoped to a contract on the current account. */
-export function distinctFills<T extends {id?: string; orderId?: string; quantity: number; price: number}>(fills: T[]) {
+export function distinctFills<T extends {id?: string; orderId?: string; quantity: number; price: number; fee?: number; feeCurrency?: string; side?: string; positionSide?: string; contract?: string}>(fills: T[]) {
   const seen = new Map<string, T>();
   return fills.filter(fill => {
     if (!fill.id) return true;
     const prior = seen.get(fill.id);
     if (!prior) { seen.set(fill.id, fill); return true; }
-    if (prior.orderId !== fill.orderId || prior.quantity !== fill.quantity || prior.price !== fill.price)
+    if (prior.orderId !== fill.orderId || prior.quantity !== fill.quantity || prior.price !== fill.price ||
+        prior.fee !== fill.fee || prior.feeCurrency !== fill.feeCurrency || prior.side !== fill.side ||
+        prior.positionSide !== fill.positionSide || prior.contract !== fill.contract)
       throw new Error("conflicting_execution_fill");
     return false;
   });

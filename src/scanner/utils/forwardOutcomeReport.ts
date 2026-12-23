@@ -1,3 +1,4 @@
+import { projectIndicatorCandidate } from './indicatorComparison';
 import { entryCost } from "./entryCost";
 import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
@@ -130,6 +131,18 @@ function compareGrades(rows:Observation[]){
     matchedGrossGapPct:mean(common.map(s=>mean(s.S)!-mean(s.A)!)) };
 }
 
+// Replay only evidence frozen at capture. Never substitute today's market data.
+function indicatorStatus(candidate:any, input:any, at:number, symbol:unknown) {
+  if (input?.status!=="validated") return String(input?.reason || "missing_indicators");
+  if (candidate?.symbol!==symbol || candidate.timestamp!==at || !candidate.marketData ||
+      input.source!=="closed-indicators-v1" || input.timeframe!=="15m" || input.unit!=="price")
+    return "indicator_evidence_mismatch";
+  const projection=projectIndicatorCandidate(candidate,at);
+  if (projection.status!=="ready") return projection.reason;
+  return input.atr===projection.candidate.marketData.atr &&
+    input.closedAt===candidate.marketData.indicatorShadow.closedAt ? "validated" : "indicator_evidence_mismatch";
+}
+
 /** Caller supplies the complete window plus 24h+1m lookback for left-boundary overlap. */
 function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: number; to: number; asOf: number }, scenario?:FrozenForwardCostModel) {
   if (![window.from, window.to, window.asOf].every(Number.isSafeInteger) || window.from >= window.to || window.asOf < window.to) {
@@ -157,8 +170,7 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     const filters = Array.isArray(candidate.filterResults) ? [...new Set(candidate.filterResults.map((f: any) => String(f?.filterId || 'unknown')))].sort().join('+') : 'unknown';
     const item: Observation = {
       entryBlocked:evaluation.scannerEntry?.blocked === true,
-      indicatorStatus:evaluation.atrInput?.status==="validated" && evaluation.atrInput.atr>0 ? "validated" :
-        String(evaluation.atrInput?.reason||"unknown"),
+      indicatorStatus:indicatorStatus(candidate,evaluation.atrInput,at,row.symbol),
       id, at, effective: false, status: 'unverified', reason: 'missing_protocol',
       dimensions: { scoringVersion, decision: String(row.decision || 'unknown'), grade: String(row.grade || 'unknown'),
         regime: String(evaluation.regime || 'unknown'), direction: String(evaluation.direction || 'unknown'),
@@ -232,14 +244,14 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
   }
   const selected = observations.filter(o => o.at >= window.from);
   const effective = selected.filter(o => o.effective);
-  const cohort = effective.some(o=>o.dimensions.scoringVersion==="G2") ? "G2" : "G1";
+  const cohort = ["G2","G1","previous"].find(v=>selected.some(o=>o.dimensions.scoringVersion===v)) ?? "previous";
   const graded = effective.filter(o => o.dimensions.scoringVersion === cohort);
   const dimensions = ['scoringVersion','decision', 'grade', 'direction', 'regime', 'symbol', 'source', 'horizon', 'filters', 'configuration', 'costModel'];
   const groups: Record<string, Array<{ key: string; raw: ReturnType<typeof summarize>; effective: ReturnType<typeof summarize> }>> = {};
   for (const dimension of dimensions) {
     yield;
     const buckets = new Map<string, Observation[]>();
-    for (const item of selected) { const key = item.dimensions[dimension]; const bucket = buckets.get(key) || []; bucket.push(item); buckets.set(key, bucket); }
+    for (const item of selected) { const key = dimension==="grade" ? item.dimensions.scoringVersion+" · "+item.dimensions.grade : item.dimensions[dimension]; const bucket = buckets.get(key) || []; bucket.push(item); buckets.set(key, bucket); }
     if (dimension === 'decision') for (const key of ['pass', 'wait', 'block']) if (!buckets.has(key)) buckets.set(key, []);
     const output = [];
     let summarized = 0;
@@ -255,8 +267,8 @@ function* iterateForwardOutcomeReport(rows: ForwardReportRow[], window: { from: 
     selectionRule: 'first_chronological_nonoverlapping_per_symbol_source_with_1441_minute_lookback',
     selectionUsesOutcomes: false, raw: summarize(selected), effective: summarize(effective),
     strategyPerformance: strategyPerformance(effective),
-    gradeComparison: compareGrades(effective),
-    entryComparison: graded.length ? {...compareGrades(graded), version:cohort, observations:graded.length,
+    gradeComparison: {...compareGrades(graded),version:cohort},
+    entryComparison: cohort!=='previous' ? {...compareGrades(graded), version:cohort, observations:graded.length,
       blocked:graded.filter(o=>o.entryBlocked).length} : null,
     retrospective: scenario ? { assumption:scenario.assumption, samples:effective.filter(o=>Number.isFinite(o.scenarioNet)).length,
       meanNetPct:mean(effective.map(o=>o.scenarioNet??null)) } : null,

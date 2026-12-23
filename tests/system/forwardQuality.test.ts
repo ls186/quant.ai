@@ -47,6 +47,18 @@ const next = mixed.map((row,i)=>i===1 ? {...row,evaluation:{...row.evaluation,st
 const g2 = await buildForwardOutcomeReportAsync(next,window);
 assert.equal(g2.entryComparison?.version,"G2");
 assert.equal(g2.entryComparison?.observations,1);
+assert.deepEqual(g2.groups.grade.map(r=>r.key).sort(),["G1 · S","G2 · S","previous · A"]);
+assert.equal(g2.gradeComparison.grades[0].n,0);
+const verified=sample(0,"A",101);
+const closedAt=start-start%900000;
+const snapshot={schema:"closed-indicators-v1",timeframe:"15m",observedAt:start,closedAt,status:"valid",
+  symbol:verified.symbol,values:{rsi:50,rsi7:50,atr:1,ema20:101,macd:0,previousMacd:0},
+  provenance:{status:"configured_route_match",route:source}};
+Object.assign(verified.candidate.marketData,{symbol:verified.symbol,indicatorShadow:snapshot});
+Object.assign(verified.evaluation,{atrInput:{source:"closed-indicators-v1",timeframe:"15m",unit:"price",status:"validated",atr:1,closedAt}});
+assert.equal((await buildForwardOutcomeReportAsync([verified],window)).raw.indicatorVerified,1);
+snapshot.values.atr=2;
+assert.equal((await buildForwardOutcomeReportAsync([verified],window)).raw.indicatorReasons.indicator_evidence_mismatch,1);
 rows[0].outcome_evidence.opening.high=111;
 assert.equal((await buildForwardOutcomeReportAsync(rows,window)).raw.invalid,1);
 

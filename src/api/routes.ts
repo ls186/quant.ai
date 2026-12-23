@@ -5979,7 +5979,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 							}
 						} catch {}
 						const feeFromFills = Array.isArray(meta.fills)
-							? meta.fills.reduce((s: number, f: any) => s + Math.abs(Number(f?.fee || 0)), 0)
+							? meta.fills.reduce((s: number, f: any) => s + Number(f?.fee || 0), 0)
 							: Number(meta.fee || 0);
 						const safeFee = Number.isFinite(feeFromFills) ? feeFromFills : 0;
 						const closePrice = Number.parseFloat(row.price || "0");

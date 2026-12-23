@@ -42,7 +42,7 @@ export async function decisionSource(db: Pick<Client, "execute">, includePortfol
 	const selected = performance ? `(${oldPage} UNION ALL
 		SELECT 'portfolio:'||c.id,strftime('%Y-%m-%dT%H:%M:%fZ',c.as_of/1000.0,'unixepoch'),'[]',c.model,'portfolio',c.usage,
 			(SELECT a.receipt FROM ai_portfolio_actions a WHERE a.cycle_id=c.id AND a.action='select'
-				AND a.status='settled' AND c.status='settled' LIMIT 1),
+				AND a.status IN ('settled','partially_filled') AND c.status=a.status LIMIT 1),
 			(SELECT count(*) FROM ai_portfolio_actions a WHERE a.cycle_id=c.id AND a.status IN ('failed','error'))
 		FROM ai_portfolio_cycles c WHERE c.environment=? AND c.id IN (SELECT id FROM picked WHERE kind=1))`
 		: project(oldPage," AND c.id IN (SELECT id FROM picked WHERE kind=1)");

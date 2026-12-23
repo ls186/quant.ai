@@ -942,7 +942,7 @@ async function settleRestingOrderFill(
     throw new Error("invalid_resting_fill");
   const orderId = String(order.order_id || "");
   let fillPrice = fallbackPrice > 0 ? fallbackPrice : order.limit_price;
-  let totalFee = 0;
+  let totalFee: number | null = null;
   try {
     if (typeof client.getExecutionFills === "function") {
       const fills = await client.getExecutionFills(order.contract, {
@@ -955,8 +955,13 @@ async function settleRestingOrderFill(
         const qtySum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)), 0);
         const notionalSum = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.quantity || 0)) * Number(f.price || 0), 0);
         if (Math.abs(qtySum - filledSize) > 1e-9) throw new Error("incomplete_fill_history");
+        if (!Number.isFinite(notionalSum) || !Number.isFinite(qtySum) ||
+            matched.some(f => !f.id || f.contract !== order.contract || f.feeCurrency !== "USDT" ||
+            !Number.isFinite(f.fee) || !(f.quantity > 0) || !(f.price > 0) ||
+            f.side !== (order.side === "long" ? "buy" : "sell") ||
+            (f.positionSide !== "net" && f.positionSide !== order.side))) throw Error("invalid_resting_fill_evidence");
         if (qtySum > 0 && notionalSum > 0) fillPrice = notionalSum / qtySum;
-        totalFee = matched.reduce((s: number, f: any) => s + Math.abs(Number(f.fee || 0)), 0);
+        totalFee = matched.reduce((sum, f) => sum + f.fee, 0);
       }
     }
   } catch (err) {
@@ -1055,8 +1060,8 @@ async function settleRestingOrderFill(
       });
     }
     if (previous) {
-      await tx.execute({sql:"UPDATE trades SET quantity=?,price=?,fee=MAX(COALESCE(fee,0),?) WHERE position_uid=? AND order_id=? AND type='open'",
-        args:[filledSize,fillPrice,totalFee,positionUid,orderId]});
+      await tx.execute({sql:"UPDATE trades SET quantity=?,price=?,fee=CASE WHEN ? IS NULL AND quantity=? THEN fee ELSE ? END WHERE position_uid=? AND order_id=? AND type='open'",
+        args:[filledSize,fillPrice,totalFee,filledSize,totalFee,positionUid,orderId]});
     } else {
       await tx.execute({
         sql: `INSERT INTO trades(
@@ -1104,7 +1109,7 @@ async function settleRestingOrderFill(
   }
 
   logger.info(
-    `中长线被动挂单(GTX)已成交入账: ${order.symbol} ${order.side.toUpperCase()} ${filledSize} @ ${fillPrice} (fee=${totalFee.toFixed(5)}, uid=${positionUid})`,
+    `中长线被动挂单(GTX)已成交入账: ${order.symbol} ${order.side.toUpperCase()} ${filledSize} @ ${fillPrice} (fee=${totalFee?.toFixed(5) ?? "unknown"}, uid=${positionUid})`,
   );
 
   // Immediately install native STOP_MARKET protection for the newly filled position;

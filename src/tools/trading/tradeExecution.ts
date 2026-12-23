@@ -5446,7 +5446,7 @@ export const closePositionTool = createTool({
         calculateRoundTripFee({ entryPrice, exitPrice: actualExitPrice, quantity: actualCloseSize, quantoMultiplier, takerRate });
       const actualPriceChange = side === "long" ? actualExitPrice - entryPrice : entryPrice - actualExitPrice;
       const pnl = ownedSettlement?.pnl ?? legacySettlement?.pnl ?? (actualPriceChange * actualCloseSize * quantoMultiplier - totalFee);
-      logger.info(`平仓成交: ${actualCloseSize}张 @ ${actualExitPrice}，净盈亏 ${pnl.toFixed(4)} USDT，${ownedSettlement ? "实际" : "估算"}双边手续费 ${totalFee.toFixed(4)} USDT`);
+      logger.info(`平仓成交: ${actualCloseSize}张 @ ${actualExitPrice}，净盈亏 ${pnl.toFixed(4)} USDT，${ownedSettlement || legacySettlement?.actualFees ? "实际" : "估算"}双边手续费 ${totalFee.toFixed(4)} USDT`);
       if (currentPrice > 0 && Math.abs(actualExitPrice - currentPrice) / currentPrice > 0.03) {
         logger.warn(`平仓成交价偏离超过3%: ${currentPrice} → ${actualExitPrice}`);
       }

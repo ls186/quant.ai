@@ -1,3 +1,4 @@
+import { hasReportHeadroom, reportMemoryBudget, type MemoryBudget } from './reportMemory';
 import { getProcessHealthSnapshot } from '../../utils/processHealth';
 import { fork } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -97,8 +98,8 @@ export async function loadLatestDay() {
 
 let scheduled=false;
 let retryAt=0;
-export async function warmLatestDay(health=getProcessHealthSnapshot(),now=Date.now()) {
-  if (active || now<retryAt || health.uptimeSeconds<75 || health.memory.rssMb>=360 ||
+export async function warmLatestDay(health=getProcessHealthSnapshot(),now=Date.now(),budget?:MemoryBudget) {
+  if (active || now<retryAt || health.uptimeSeconds<75 || !hasReportHeadroom(health.memory.rssMb,budget) ||
       !health.eventLoopDelay.samples || health.eventLoopDelay.p95Ms>=100 ||
       health.eventLoopDelay.maxMs>=1000) return false;
   if (rolling?.scope===settings().scope && rolling.to<=now && now-rolling.to<120000) return false;
@@ -118,5 +119,9 @@ export async function warmLatestDay(health=getProcessHealthSnapshot(),now=Date.n
 export function startReportPrecompute() {
   if (scheduled || process.env.SCANNER_FORWARD_PRECOMPUTE!=='true') return;
   scheduled=true;
-  setInterval(()=>{ void warmLatestDay(); },15000).unref();
+  setInterval(async ()=>{
+    if (active || Date.now()<retryAt) return;
+    const budget=await reportMemoryBudget();
+    await warmLatestDay(getProcessHealthSnapshot(),Date.now(),budget);
+  },15000).unref();
 }

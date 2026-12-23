@@ -1365,7 +1365,7 @@ export function computeTokenizedClosePnl(input: {
 }): { entryPrice: number; grossPnl: number; fee: number; realizedPnl: number } {
   const dir = input.side === "long" ? 1 : -1;
   const fills = Array.isArray(input.fills) ? input.fills : [];
-  const fee = fills.reduce((sum, f) => sum + Math.abs(Number(f?.fee || 0)), 0);
+  const fee = fills.reduce((sum, f) => sum + Number(f?.fee || 0), 0);
   const fillsWithRealized = fills.filter(
     (f) => f?.realizedPnl != null && Number.isFinite(Number(f.realizedPnl)) && Number(f.realizedPnl) !== 0,
   );
@@ -2374,7 +2374,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 									if (!(qty > 0)) continue;
 									const weighted = orderFills.reduce((s, f) => s + Number(f.price || 0) * Number(f.quantity || 0), 0);
 									const avgPx = weighted / qty;
-									const fee = orderFills.reduce((s, f) => s + Math.abs(Number(f.fee || 0)), 0);
+									const fee = orderFills.reduce((s, f) => s + Number(f.fee || 0), 0);
 									const maxTs = Math.max(...orderFills.map((f) => Number(f.timestamp || 0)), nowMs);
 									await insertTokenizedTrade(tx, {
 										positionId,
@@ -2704,7 +2704,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 											fills: orderFills,
 										})
 									: null;
-								const fee = orderFills.reduce((s, f) => s + Math.abs(Number(f.fee || 0)), 0);
+								const fee = orderFills.reduce((s, f) => s + Number(f.fee || 0), 0);
 								await insertTokenizedTrade(dbClient, {
 									positionId: position.positionId,
 									timestamp: new Date(maxTs).toISOString(),
@@ -3157,7 +3157,7 @@ async function settleTokenizedStockRestingFill(
 					fillPrice = notionalSum / qtySum;
 					fills = matched;
 				}
-				totalFee = matched.reduce((s, f) => s + Math.abs(safeNumber(f.fee, 0)), 0);
+				totalFee = matched.reduce((s, f) => s + safeNumber(f.fee, 0), 0);
 			}
 		} catch {}
 	}

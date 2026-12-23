@@ -14,6 +14,7 @@
   const percent = value => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)}%` : '未知';
   const date = value => Number.isFinite(value) ? new Date(value).toLocaleString(document.documentElement.lang, { hour12: false }) : '未知';
   const labels = { pass: '通过', wait: '等待', block: '拒绝', long: '多', short: '空' };
+  const versionLabel=(key,en)=>String(key).replace(/^previous(?= · |$)/,en?'Legacy':'旧版');
   function researchPanel(research, metric) {
     const en = document.documentElement.lang.startsWith('en');
     const t = (zh, english) => en ? english : zh;
@@ -93,10 +94,22 @@
     return `<section class="sd-trials sd-quality" translate="no">
       <h3>${t('有效窗口 · 样本质量','Sample quality · Non-overlapping windows')}</h3>
       ${Number.isFinite(report.raw.indicatorVerified) && report.raw.observations ? `<p>${t('前瞻采集时 ATR 核验率','Verified ATR at capture')} · ${ratio(report.raw.indicatorVerified/report.raw.observations)} (${report.raw.indicatorVerified} / ${report.raw.observations}) · ${t('全部候选，含未到期','All candidates including pending')}</p>` : ''}
+      ${(report.groups.scoringVersion||[]).map(({key,raw,effective})=>{
+        const reasons=raw.indicatorReasons||{};
+        const missing=reasons.missing_indicators||0, waiting=reasons.awaiting_closed_snapshot||0;
+        const other=Math.max(0,raw.observations-raw.indicatorVerified-missing-waiting);
+        return `<div class="sd-trial" data-scoring-version><strong>${escape(versionLabel(key,en))}</strong>
+          ${cell(t('已核验 ATR','Verified ATR'),raw.indicatorVerified+' / '+raw.observations)}
+          ${cell(t('有效窗口','Effective windows'),effective.observations)}
+          ${cell(t('缺少指标','Missing indicators'),missing)}
+          ${cell(t('等待收盘快照','Awaiting snapshot'),waiting)}
+          ${cell(t('其他未核验','Other unverified'),other)}</div>`;
+      }).join('')}
       <p>${t('含首分钟的平均最大有利 / 不利波动','Mean favorable / adverse excursion including opening trades')} · ${m.mfeAvailable} / ${m.resolved} · ${pct(m.meanMfePct)} / ${pct(m.meanMaePct)}</p>
       <p>${t('采集时成本覆盖率','Cost coverage at capture')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
       ${scenario?.samples ? `<p class="sd-note">${t('按当前成本回算','Current-cost scenario')} · ${escape(scenario.assumption)} · ${pct(scenario.meanNetPct)} (n=${scenario.samples}) · ${t('仅供研究，不计入正式净收益','Research only, excluded from formal net returns')}</p>` : ''}
       ${report.entryComparison ? `<p>${g.version==='G2'?t('下方仅比较 G2 评级','G2 grades only below'):t('下方仅比较 G1 评级','G1 grades only below')} · ${t('有效窗口','Windows')} ${escape(g.observations)} · ${t('追价限制仅观察','Extension blocks')} ${escape(g.blocked)}</p>` : ''}
+      ${g.version==='previous' ? `<p>${t('下方仅比较旧版评级','Legacy grades only below')}</p>` : ''}
       ${g.grades.map(a=>`<div class="sd-trial"><strong>${escape(a.grade)} · n=${a.n}</strong>
         ${cell(t('方向命中率','Hit rate'),ratio(a.hit))}
         ${cell(t('平均费前','Mean gross'),pct(a.gross))}
@@ -266,7 +279,7 @@
       <details class="sd-groups" ${grouped ? 'open' : ''}><summary>分组统计</summary>
       <div style="overflow-x:auto; max-width:100%;" tabindex="0" aria-label="分组统计表，可横向滚动"><table class="cyber-table"><thead><tr><th>分组</th><th>原始数</th><th>有效窗口</th><th>到期</th><th>结算</th><th>缺失率</th><th>方向命中率</th><th>扣费前收益%</th><th>模拟净收益%（样本）</th><th>MFE%（可用数）</th><th>MAE%（可用数）</th></tr></thead><tbody>${rows.map(row => {
         const m = row.effective;
-        return `<tr><td>${escape(Object.hasOwn(labels, row.key) ? labels[row.key] : row.key)}</td><td>${number(row.raw.observations)}</td><td>${number(m.observations)}</td><td>${number(m.due)}</td><td>${number(m.resolved)}</td><td>${rate(m.dueMissingRate)}</td><td>${rate(m.directionHitRate)}</td><td>${number(m.meanDirectionReturnPct, 3)}</td><td>${number(m.simulatedNetReturnPct, 3)}（${number(m.simulatedNetSamples)}）</td><td>${number(m.meanMfePct, 3)}（${number(m.mfeAvailable)}）</td><td>${number(m.meanMaePct, 3)}（${number(m.maeAvailable)}）</td></tr>`;
+        return `<tr><td>${escape(Object.hasOwn(labels, row.key) ? labels[row.key] : ['grade','scoringVersion'].includes(group.value) ? versionLabel(row.key,en) : row.key)}</td><td>${number(row.raw.observations)}</td><td>${number(m.observations)}</td><td>${number(m.due)}</td><td>${number(m.resolved)}</td><td>${rate(m.dueMissingRate)}</td><td>${rate(m.directionHitRate)}</td><td>${number(m.meanDirectionReturnPct, 3)}</td><td>${number(m.simulatedNetReturnPct, 3)}（${number(m.simulatedNetSamples)}）</td><td>${number(m.meanMfePct, 3)}（${number(m.mfeAvailable)}）</td><td>${number(m.meanMaePct, 3)}（${number(m.maeAvailable)}）</td></tr>`;
       }).join('')}</tbody></table></div></details>
       ${reasons ? `<details><summary>缺失与核验原因</summary><ul>${reasons}</ul></details>` : ''}
       ${costModels || costReasons ? `<details><summary>成本假设与缺失</summary><ul>${costModels}${costReasons}</ul></details>` : ''}
