@@ -119,14 +119,20 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
     }
     compare(book,remote,"position");
     stage="ledger";
+    const receiptSince=new Date(now-86400000-3600000).toISOString();
     const ledger=new Map<string,Group>();
-    const trades=await rows(`SELECT symbol,order_id,quantity,price,type,side FROM trades WHERE status='filled' AND julianday(timestamp)>=julianday(?)
-      UNION ALL SELECT symbol,order_id,quantity,price,type,side FROM tokenized_stock_contract_trades WHERE julianday(timestamp)>=julianday(?)`,since,since);
+    const receiptLedger=new Map<string,Group>();
+    const trades=await rows(`SELECT symbol,order_id,quantity,price,type,side,timestamp FROM trades WHERE status='filled' AND julianday(timestamp)>=julianday(?)
+      UNION ALL SELECT symbol,order_id,quantity,price,type,side,timestamp FROM tokenized_stock_contract_trades WHERE julianday(timestamp)>=julianday(?)`,receiptSince,receiptSince);
     for(const t of trades){
       const c=contract(t.symbol);
-      symbols.add(c);
-      accumulate(ledger,c+":"+t.order_id,Number(t.quantity),Number(t.price),
-        (t.type==="open")===(t.side==="long")?"buy":"sell");
+      const side=(t.type==="open")===(t.side==="long")?"buy":"sell";
+      accumulate(receiptLedger,c+":"+t.order_id,Number(t.quantity),Number(t.price),side);
+      const ts=Date.parse(String(t.timestamp||""));
+      if(!Number.isFinite(ts) || ts>=now-86400000){
+        symbols.add(c);
+        accumulate(ledger,c+":"+t.order_id,Number(t.quantity),Number(t.price),side);
+      }
     }
     const intents=await rows(`SELECT symbol,order_id,status FROM quant_order_intents WHERE environment=? AND julianday(updated_at)>=julianday(?)
       UNION ALL SELECT symbol,order_id,status FROM tokenized_stock_resting_orders WHERE environment=? AND julianday(updated_at)>=julianday(?)
@@ -154,7 +160,7 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
       const c=contract(i.symbol),id=c+":"+i.order_id;
       symbols.add(c);
       if(["expired","cancelled","unfilled"].includes(String(i.status)))zero.add(id);
-      if(["filled","completed"].includes(String(i.status)) && !ledger.has(id))issues.push("missing_trade:"+id);
+      if(["filled","completed"].includes(String(i.status)) && !receiptLedger.has(id))issues.push("missing_trade:"+id);
     }
     stage="receipts";
     const receipts=await rows(`SELECT a.status,a.receipt FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON a.cycle_id=c.id WHERE c.environment=? AND a.updated>=? AND a.receipt IS NOT NULL`,env.id,String(now-86400000));
@@ -162,7 +168,7 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
       const receipt=JSON.parse(String(r.receipt));
       if(!receipt?.orderId)continue;
       counts.receipts++;
-      const matches=[...ledger].filter(([k])=>k.endsWith(":"+receipt.orderId));
+      const matches=[...receiptLedger].filter(([k])=>k.endsWith(":"+receipt.orderId));
       if(r.status==="settled" ? matches.length!==1 || !equal(matches[0][1].qty,Number(receipt.quantity)) :
         matches.length && ["failed","rejected","cancelled","unfilled"].includes(String(r.status)))
         issues.push("portfolio_receipt:"+receipt.orderId);
@@ -172,8 +178,8 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
         if(!a.orderId || a.dryRun || a.type==="protection")continue;
         const id=contract(a.symbol)+":"+a.orderId;
         counts.receipts++;
-        if((["filled","partially_filled"].includes(a.state) && !ledger.has(id)) ||
-          (["expired","cancelled","unfilled","rejected","failed"].includes(a.state) && ledger.has(id)) ||
+        if((["filled","partially_filled"].includes(a.state) && !receiptLedger.has(id)) ||
+          (["expired","cancelled","unfilled","rejected","failed"].includes(a.state) && receiptLedger.has(id)) ||
           (cycle.status==="failed" && a.type==="place_limit" && ["cancelled","expired"].includes(a.state)))
           issues.push("equity_receipt:"+id);
       }
@@ -198,7 +204,7 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
       try {
         const o=await client.getOrder(oid,c);
         if(o.id!==oid || !["cancelled","expired","rejected"].includes(o.status) || o.filled==null ||
-          Number(o.filled)!==0 || ledger.has(id) || fills.has(id))issues.push("zero_fill:"+id);
+          Number(o.filled)!==0 || receiptLedger.has(id) || fills.has(id))issues.push("zero_fill:"+id);
         counts.zeroFill++;
       } catch {unavailable.push("order:"+id);}
     }

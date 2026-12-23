@@ -102,6 +102,21 @@ try {
   await db.execute("DELETE FROM trades WHERE order_id='125557900'");
   client.getExecutionFills = prevFills;
 
+  // 24h window-edge skew: trade filled 5s before the 24h cutoff while its portfolio action settled 5s after
+  // must reconcile against the receipt lookback buffer without polluting the 24h exchange-fill ledger.
+  const edgeTradeIso = new Date(now - 86400000 - 5000).toISOString();
+  const edgeActionUpdated = now - 86400000 + 5000;
+  await db.execute(`INSERT INTO trades VALUES('ACU','195507171',13371,0.0813,'open','long','filled','${edgeTradeIso}')`);
+  await db.execute({ sql: "INSERT INTO ai_portfolio_cycles VALUES('cyc-edge',?)", args: [env.id] });
+  await db.execute({
+    sql: "INSERT INTO ai_portfolio_actions VALUES('cyc-edge','settled',?,?)",
+    args: [JSON.stringify({ orderId: "195507171", quantity: 13371 }), edgeActionUpdated],
+  });
+  assert.equal((await auditDemoExecution(db, client, now))?.status, "matched");
+  await db.execute("DELETE FROM ai_portfolio_actions WHERE cycle_id='cyc-edge'");
+  await db.execute("DELETE FROM ai_portfolio_cycles WHERE id='cyc-edge'");
+  await db.execute("DELETE FROM trades WHERE order_id='195507171'");
+
   const fixed=await auditDemoExecution(db,client,now);
   assert.equal(fixed?.status,"matched",JSON.stringify(fixed));
   assert.equal(fixed?.counts.protections,4);
