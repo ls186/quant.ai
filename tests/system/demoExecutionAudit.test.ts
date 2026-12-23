@@ -79,6 +79,29 @@ try {
   await pointer("stop","ubsl",0.08015,{retiredIds:["old"]});
   const sl=algo("UBUSDT","ubsl",0.08015);
   orders.push(sl,algo("UBUSDT","ubtp",0.06547,true));
+  // Multi-fill orders where Binance avgPrice rounds to 7 decimals (e.g. 0.0639283 vs exact VWAP 0.06392829268...)
+  // must reconcile cleanly, while real tick-level deviations must still flag a trade mismatch.
+  const bsbAdapter = Object.create(BinanceClient.prototype);
+  const bsbReceipt = bsbAdapter.normalizeOrderReceipt({
+    symbol: "BSBUSDT", orderId: 125557900, clientOrderId: "qf7de3cf1aaf8766968182ad0",
+    side: "SELL", status: "FILLED", origQty: "287", executedQty: "287",
+    avgPrice: "0.0639283", cumQuote: "18.3474200", price: "0", type: "MARKET",
+    positionSide: "BOTH", reduceOnly: true, time: now,
+  });
+  assert.equal(Number(bsbReceipt.fill_price), 18.34742 / 287);
+  await db.execute(`INSERT INTO trades VALUES('BSB','125557900',287,0.0639283,'close','long','filled','${iso}')`);
+  const prevFills = client.getExecutionFills;
+  client.getExecutionFills = async (c: string) => c === "BSB_USDT" ? [
+    { quantity: 87, price: 0.06394, side: "sell", orderId: "125557900" },
+    { quantity: 88, price: 0.06394, side: "sell", orderId: "125557900" },
+    { quantity: 112, price: 0.06391, side: "sell", orderId: "125557900" },
+  ] : prevFills(c);
+  assert.equal((await auditDemoExecution(db, client, now))?.status, "matched");
+  await db.execute("UPDATE trades SET price=0.06394 WHERE order_id='125557900'");
+  assert.deepEqual((await auditDemoExecution(db, client, now))?.issues, ["trade:BSB_USDT:125557900"]);
+  await db.execute("DELETE FROM trades WHERE order_id='125557900'");
+  client.getExecutionFills = prevFills;
+
   const fixed=await auditDemoExecution(db,client,now);
   assert.equal(fixed?.status,"matched",JSON.stringify(fixed));
   assert.equal(fixed?.counts.protections,4);

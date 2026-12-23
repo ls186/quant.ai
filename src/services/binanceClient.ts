@@ -1017,9 +1017,13 @@ export class BinanceClient {
     let left = totalSize - filled;
     if ((info.side || "").toLowerCase() === "sell") left = -left;
     let average = String(info.avgPrice || "0");
-    if (filled > 0 && Number(average) === 0 && info.cumQuote !== undefined) {
+    if (filled > 0 && info.cumQuote !== undefined) {
       const quote = exchangeDecimal(info.cumQuote, "Binance 订单累计成交额");
-      if (quote > 0 && Number.isFinite(quote / filled)) average = String(quote / filled);
+      const vwap = quote / filled;
+      const reported = Number(average);
+      if (quote > 0 && Number.isFinite(vwap) && (reported === 0 || (Number.isFinite(reported) && Math.abs(vwap - reported) <= Math.max(1e-6, Math.abs(reported) * 1e-4)))) {
+        average = String(vwap);
+      }
     }
     return { id: exchangeIdentifier(info.orderId), clientOrderId: info.clientOrderId, contract: gateContract, size: String(size), left: String(left), filled: String(filled), price: String(info.price || "0"), fill_price: average, status: statusMap[info.status], create_time: Math.floor((info.time || info.updateTime || Date.now()) / 1000),
       positionSide: info.positionSide?.toLowerCase(), orderType: info.type?.toLowerCase(),

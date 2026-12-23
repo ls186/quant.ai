@@ -30,6 +30,9 @@ export async function readAuditHealth(db: Client, halt: AccountHalt | null) {
 type Reader = Pick<IExchangeClient,"getPositions"|"getPendingOrderRisk"|"getExecutionFills"|"getOrder">;
 const contract = (s: unknown) => String(s).toUpperCase().replace(/_?USDT$/, "") + "_USDT";
 const equal = (a: number, b: number) => Math.abs(a-b) <= Math.max(1e-10,Math.abs(b)*1e-7);
+// Exchange order avgPrice / position entryPrice can be rounded (e.g. 7 decimals on Binance)
+// while userTrades weighted avg retains full precision.
+const avgPriceEqual = (a: number, b: number) => Math.abs(a-b) <= Math.max(1e-7,Math.abs(b)*1e-6);
 type Group = { qty:number; cost:number; side:string };
 function accumulate(groups:Map<string,Group>, key:string, qty:number, price:number, side:string) {
   const g = groups.get(key) || {qty:0,cost:0,side};
@@ -110,7 +113,7 @@ export async function auditDemoExecution(db:Client, client:Reader, now=Date.now(
     function compare(a:Map<string,Group>,b:Map<string,Group>,label:string){
       for(const id of new Set([...a.keys(),...b.keys()])){
         const x=a.get(id),y=b.get(id);
-        if(!x || !y || !equal(x.qty,y.qty) || !equal(x.cost/x.qty,y.cost/y.qty) || x.side!==y.side)
+        if(!x || !y || !equal(x.qty,y.qty) || !avgPriceEqual(x.cost/x.qty,y.cost/y.qty) || x.side!==y.side)
           issues.push(label+":"+id);
       }
     }
