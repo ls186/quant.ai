@@ -15,7 +15,7 @@ function settings() {
   return {url,model,scope:JSON.stringify([url,model])};
 }
 
-function query(input:Range, url:string, model:string, signal?:AbortSignal) {
+function query(input:Range, url:string, model:string, signal?:AbortSignal, timeoutMs=15000) {
   return new Promise<unknown>((done, fail) => {
     signal?.throwIfAborted();
     const child = fork(resolve('dist/forward-report.cjs'), [], {
@@ -33,7 +33,7 @@ function query(input:Range, url:string, model:string, signal?:AbortSignal) {
       clearTimeout(timer);
       if (err) fail(err); else done(value);
     };
-    const timer = setTimeout(() => { timedOut=true; child.kill('SIGKILL'); }, 15000);
+    const timer = setTimeout(() => { timedOut=true; child.kill('SIGKILL'); }, timeoutMs);
     child.once('message', data => { if (data && typeof data==='object') result=data as {report?:unknown;error?:string}; });
     child.once('error', error => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -86,7 +86,7 @@ async function run(input:Range, background?:AbortController):Promise<unknown> {
         throw Error('forward_report_busy');
     }
     await ensureForwardReportSchema();
-    return query(input, url, model, background?.signal);
+    return query(input, url, model, background?.signal, background ? 30000 : 15000);
   })();
   const job=active={key,scope,to,isDay:to-from===day,promise,background};
   try {

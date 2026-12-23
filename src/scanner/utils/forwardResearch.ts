@@ -8,30 +8,41 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
   const tables = await tx.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('scanner_gate_events','scanner_gate_shadow_outcomes')");
   if (tables.rows.length !== 2) return null;
   const gates = await reportGates(tx);
-  const events = await tx.execute({
-    sql: `WITH observations AS (
-      SELECT reason_code, CASE WHEN instr(metadata_json,'scoreReachability')>0 AND json_valid(metadata_json) THEN
-        coalesce(json_extract(metadata_json,'$.scoreReachability'),json_extract(metadata_json,'$.gateShadow.scoreReachability')) END AS score_info
-      FROM ${gates} WHERE stage='aggregator' AND action IN ('block','pass','dedup')
-      AND reason_code NOT LIKE 'aggregation_%' AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
+  const combined = await tx.execute({
+    sql: `WITH scanned AS (
+      SELECT
+        CASE WHEN gate_id='aggregation_terminal' THEN 'terminal' ELSE 'event' END AS kind,
+        CASE
+          WHEN gate_id='aggregation_terminal' THEN
+            CASE WHEN reason_code='aggregation_emitted' THEN 'signal_emitted'
+              WHEN instr(metadata_json,'aggregationEvidence')>0 AND json_valid(metadata_json) THEN coalesce((SELECT json_extract(value,'$.reason')
+                FROM json_each(metadata_json,'$.aggregationEvidence.stages')
+                WHERE json_extract(value,'$.status')='reject' LIMIT 1),'other') ELSE 'other' END
+          ELSE reason_code
+        END AS reason_code,
+        CASE WHEN coalesce(gate_id,'')<>'aggregation_terminal' AND instr(metadata_json,'scoreReachability')>0 AND json_valid(metadata_json) THEN
+          coalesce(json_extract(metadata_json,'$.scoreReachability'),json_extract(metadata_json,'$.gateShadow.scoreReachability'))
+        END AS score_info
+      FROM ${gates}
+      WHERE stage='aggregator'
+        AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
+        AND (gate_id='aggregation_terminal' OR (action IN ('block','pass','dedup') AND reason_code NOT LIKE 'aggregation_%'))
     )
-    SELECT reason_code, count(*) AS n,
-      sum(CASE WHEN json_extract(score_info,'$.reachable')=0 THEN 1 ELSE 0 END) AS unreachable,
-      min(json_extract(score_info,'$.ceiling')) AS low, max(json_extract(score_info,'$.ceiling')) AS high,
-      min(json_extract(score_info,'$.threshold')) AS minimum, max(json_extract(score_info,'$.threshold')) AS maximum
-    FROM observations GROUP BY reason_code ORDER BY n DESC`,
-    args: [new Date(from).toISOString(),new Date(to).toISOString()],
+    SELECT kind, reason_code, count(*) AS n,
+      sum(CASE WHEN kind='event' AND json_extract(score_info,'$.reachable')=0 THEN 1 ELSE 0 END) AS unreachable,
+      min(CASE WHEN kind='event' THEN json_extract(score_info,'$.ceiling') END) AS low,
+      max(CASE WHEN kind='event' THEN json_extract(score_info,'$.ceiling') END) AS high,
+      min(CASE WHEN kind='event' THEN json_extract(score_info,'$.threshold') END) AS minimum,
+      max(CASE WHEN kind='event' THEN json_extract(score_info,'$.threshold') END) AS maximum
+    FROM scanned GROUP BY kind, reason_code ORDER BY n DESC`,
+    args: [new Date(from).toISOString(), new Date(to).toISOString()],
   });
-  const terminal = await tx.execute({
-    sql: `SELECT CASE WHEN reason_code='aggregation_emitted' THEN 'signal_emitted'
-      WHEN instr(metadata_json,'aggregationEvidence')>0 AND json_valid(metadata_json) THEN coalesce((SELECT json_extract(value,'$.reason')
-        FROM json_each(metadata_json,'$.aggregationEvidence.stages')
-        WHERE json_extract(value,'$.status')='reject' LIMIT 1),'other') ELSE 'other' END AS reason_code,
-      count(*) AS n FROM ${gates} WHERE stage='aggregator' AND gate_id='aggregation_terminal'
-      AND julianday(created_at)>=julianday(?) AND julianday(created_at)<julianday(?)
-      GROUP BY 1 ORDER BY n DESC`,
-    args:[new Date(from).toISOString(),new Date(to).toISOString()],
-  });
+  const eventsRows = combined.rows
+    .filter((r) => r.kind === 'event')
+    .map(({ kind: _kind, ...rest }) => rest);
+  const terminalRows = combined.rows
+    .filter((r) => r.kind === 'terminal')
+    .map((r) => ({ reason_code: r.reason_code, n: r.n }));
   const samples = await tx.execute({
     sql: `WITH research AS (
       SELECT s.*, CASE WHEN g.reason_code IN ('opposing_direction_evidence','insufficient_direction_evidence')
@@ -48,7 +59,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
     args:[from,to],
   });
   const comparison = await compareWindows(tx, from, to);
-  return { events: events.rows, terminal: terminal.rows, samples: samples.rows[0], ...comparison };
+  return { events: eventsRows, terminal: terminalRows, samples: samples.rows[0], ...comparison };
 }
 
 // Each arm selects its first observation before looking at its outcome.
