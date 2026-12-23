@@ -64,6 +64,13 @@ try {
             return route.fulfill({json:{success:true,now:Date.now(),counts:{eligible:1,defensive:1,selected:0,invalid:0,blocked:0,review:2},
                 rows:[{asOf:Date.now(),source:'periodic',symbol:'BTC',side:'long',reason:'risk',action:'wait',state:'scored',baseline:true,bps:-21}]}});
         }
+        if (url.pathname === '/api/config/advanced') return route.fulfill({json:{success:true,groups:{},settings:[],revision:'fixture'}});
+        if (url.pathname === '/api/decision-dispatch/portfolio/adaptation') {
+            assert.equal(request.method(),'GET');
+            return route.fulfill({json:{success:true,state:{championVersion:2,autoPromote:true,previousChampionKnobs:{},
+                championKnobs:{executionBias:'balanced',riskScale:1,fallbackTpR:3,breakevenMinR:0.8,profitReduceMinR:1,profitCloseMinR:1.8,pyramidAddEnabled:true,pyramidAddMinR:1.4}},
+                events:[{reason:'fixture'}],recentPerformance:{totalEvidence:12,minRequiredSamples:20}}});
+        }
         if (url.pathname === '/api/decision-dispatch/portfolio') {
             if(request.method()==='PUT'){
                 budgetRequest=request.postDataJSON();
@@ -298,6 +305,22 @@ try {
     assert.equal(await page.locator('#portfolio-trigger option').count(),3);
     assert.equal(await page.locator('#portfolio-mode option[value="execute"]').isDisabled(),true);
     assert.equal(await text('#portfolio-feedback'),'Portfolio settings loaded');
+    await page.evaluate(()=>window.TradingAuditUI.openConfigPanel("tab-ai-loop","portfolio-panel"));
+    const adapt=page.locator('#portfolio-adaptation-box');
+    await adapt.waitFor();
+    await page.locator('#toast-container .toast').first().waitFor({state:'hidden',timeout:8000});
+    for(const locale of ['zh-CN','en-US']){
+        await page.setViewportSize({width:locale==='en-US'?390:1440,height:980});
+        await account.evaluate((el,value)=>{el.value=value;el.dispatchEvent(new Event('change'));},locale);
+        await page.waitForFunction(()=>document.querySelector('#portfolio-adapt-knobs').textContent.includes('1.4R'));
+        assert.match(await adapt.innerText(),locale==='en-US'?/Strategy settings v2/:/策略调整 v2/);
+        assert(await page.locator('#portfolio-adapt-toggle').isDisabled());
+        assert(await page.locator('#portfolio-adapt-rollback').isDisabled());
+        await adapt.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+        await page.waitForTimeout(350);
+        assert(await adapt.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+        await adapt.screenshot({path:'reports/adaptation-'+locale+'.png'});
+    }
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.locator('#portfolio-panel input').count(),15);
     await page.evaluate(()=>document.querySelector('#ai-logs-tab').click());
@@ -310,6 +333,8 @@ try {
     assert(await page.locator('#portfolio-budget-area').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
     assert(await page.locator('#portfolio-save-budget').isDisabled());
     await page.click('#cfg-edit');
+    assert(await page.locator('#portfolio-adapt-toggle').isEnabled());
+    assert(await page.locator('#portfolio-adapt-rollback').isEnabled());
     await page.fill('#portfolio-groupLoss','3.25');
     await page.fill('#portfolio-leverage','1');
     assert.match(await text('#portfolio-changes'),/3 → 3.25/);

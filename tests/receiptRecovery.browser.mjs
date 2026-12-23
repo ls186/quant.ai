@@ -86,7 +86,7 @@ try {
         await page.waitForFunction(()=>document.querySelector('#pos-ops-status').textContent.match(/待核验|Checking the addition/));
         await page.waitForTimeout(400);
         assert.equal(await page.locator('#pos-ops-submit-add').isDisabled(),true);
-        
+
         await page.locator('#pos-ops-drawer').screenshot({path:'reports/r1-'+lang+'.png'});
         await page.evaluate(()=>window.PositionOpsDrawer.close());
         await page.evaluate(()=>window.PositionOpsDrawer.openPosition({positionUid:'test-01',symbol:'BTC',side:'long',quantity:2,leverage:2,entryPrice:100,currentPrice:100,stopLoss:95},'reduce'));
@@ -96,7 +96,7 @@ try {
         await page.waitForFunction(()=>document.querySelector('#pos-ops-status').textContent.match(/待核验|Checking the order/));
         await page.waitForTimeout(400);
         assert.equal(await page.locator('#pos-ops-submit-reduce').isDisabled(),true);
-        
+
         await page.locator('#pos-ops-drawer').screenshot({path:'reports/r4-'+lang+'.png'});
         await page.evaluate(()=>window.PositionOpsDrawer.close());
     }

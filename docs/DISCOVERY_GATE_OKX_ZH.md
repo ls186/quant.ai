@@ -63,4 +63,3 @@ OKX 69 个归档帧共 37191 条行情，全部按基础币成交量乘最新价
 - 两家独立全量重放后，模拟归档轮换，同版本结果保持一致。模拟源码版本变化后，Gate 与 OKX 分别识别出 9、12 个不能从已移除数据段重建的批次，未复用旧结果冒充验证成功。
 - 固定快照目录为 reports/discovery-gate-okx-0721。解压到项目根目录后，执行 `node --import tsx scripts/discovery-evidence.ts reports/discovery-gate-okx-0721 --gate-okx`。使用同版源码和依赖。bundle-check.json 保存本轮核验结果。
 - 两家自动审计已运行，每小时更新 reports/public-observation/audit-gate-okx.json。前向结果保存在 reports/public-observation/gate/series-1797789182545/audit.json。原三家报告保留作历史记录，勿与本轮合并。当前无须另启采集任务。
-

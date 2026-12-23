@@ -78,7 +78,64 @@
 	};
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
+	let adaptBusy = false, adaptation = null;
+	function renderAdaptation() {
+		if (!adaptation) return;
+		const {state:st, recentPerformance:perf={}} = adaptation;
+		const k = st.championKnobs, ch = st.challenger;
+		const t = window.QuantI18n.t;
+		const bias = {balanced:"均衡执行",prefer_gtx:"优先 GTX 挂单",prefer_ioc:"优先 IOC 成交"};
+		bind(el("adapt-title"),tr=>tr("策略调整 v{v}",{v:st.championVersion})+" · "+tr(st.autoPromote?"自动切换已开启":"仅观察"));
+		el("adapt-knobs").textContent = t("风险系数 {scale} · {bias} · 兜底止盈 {tp}R",{
+			scale:num(k.riskScale,2),bias:t(bias[k.executionBias] || "均衡执行"),tp:k.fallbackTpR
+		})+" · "+t("保本 {be}R · 减仓 {reduce}R · 全平 {close}R · 加仓 {add}",{
+			be:k.breakevenMinR,reduce:k.profitReduceMinR,close:k.profitCloseMinR,add:k.pyramidAddEnabled?k.pyramidAddMinR+"R":t("不加仓")
+		});
+		el("adapt-shadow").textContent = ch
+			? t("影子验证 {n}/{min} · 候选策略 {next}R · 当前策略 {current}R · 差值 {delta}R",{
+				n:ch.shadowEvaluations,min:ch.minShadowSamples,next:num(ch.challengerShadowR,2),current:num(ch.championShadowR,2),
+				delta:num(ch.challengerShadowR-ch.championShadowR,2)})
+			: t(perf.sampleSufficient?"近 14 天样本 {n}/{min} · 等待新方案":"近 14 天样本 {n}/{min} · 样本不足，保持当前参数",
+				{n:perf.totalEvidence??0,min:perf.minRequiredSamples??20});
+		const reason=ch?.rationale || adaptation.events?.[0]?.reason;
+		el("adapt-audit").hidden=!reason;
+		el("adapt-reason").textContent=reason || "";
+		el("adapt-toggle").hidden=false;
+		el("adapt-toggle").textContent=t(st.autoPromote?"关闭自动切换":"开启自动切换");
+		el("adapt-rollback").hidden=!st.previousChampionKnobs;
+	}
+	async function loadAdaptation(token, action) {
+		if (adaptBusy || (action && (readonly() || !adaptation || busy || !epoch))) return;
+		adaptBusy=true;
+		lock();
+		try {
+			const toggle=action==="config";
+			if (action && (!toggle || !adaptation.state.autoPromote)) {
+				const message=text(toggle?"影子验证通过后，允许系统自动切换策略参数？":"确认恢复上一版策略参数？");
+				if (!await window.QuantUI?.Modal?.confirm?.({message,tone:"warning"}) || readonly() || busy || !epoch) return;
+			}
+			const r=await fetch("/api/decision-dispatch/portfolio/adaptation"+(action?"/"+action:""),{
+				method:toggle?"PUT":action?"POST":"GET",
+				headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+				body:toggle?JSON.stringify({autoPromote:!adaptation.state.autoPromote}):undefined
+			});
+			const data=await r.json();
+			if (!r.ok || !data.success || !data.state?.championKnobs) throw Error();
+			adaptation=data;
+			renderAdaptation();
+			el("adapt-toggle").onclick=()=>loadAdaptation(token,"config");
+			el("adapt-rollback").onclick=()=>loadAdaptation(token,"rollback");
+		} catch {
+			adaptation=null;
+			bind(el("adapt-title"),action?"策略设置更新失败，请重新读取。":"策略设置暂不可用，请重新读取。");
+			el("adapt-knobs").replaceChildren();
+			el("adapt-shadow").replaceChildren();
+			el("adapt-audit").hidden=el("adapt-toggle").hidden=el("adapt-rollback").hidden=true;
+		} finally { adaptBusy=false; lock(); }
+	}
 	function lock() {
+		for (const button of [el("adapt-toggle"),el("adapt-rollback")])
+			button.disabled=busy || adaptBusy || !adaptation || !epoch || readonly();
 		for (const item of [...Object.values(fields), el("mode"), el("save-budget"), el("save"), el("resting"), el("controlledA"), el("waitRecheck"), el("counterfactualRecall")].filter(Boolean))
 			item.disabled = busy || !epoch || readonly();
 		if(readonly())bind(el("budget-status"),"请先点击配置页的编辑按钮。");
@@ -136,7 +193,7 @@
 		invalid_portfolio_event:"扫描事件已过期或无效",
 		keep:"保留", cancel:"撤单", reprice:"撤单后重新评估", hold:"持有", reduce:"减仓", close:"平仓",
 		tighten_stop:"收紧止损", add:"浮盈加仓",
-		protection_pending:"持仓保护待核验", add_profit_below_1r:"浮盈不足 1R，已取消加仓",
+		add_profit_below_threshold:"浮盈低于策略门槛，已取消加仓", protection_pending:"持仓保护待核验", add_profit_below_1r:"浮盈不足 1R，已取消加仓",
 		portfolio_position_changed:"持仓已变化，请重新评估",
 		breakeven:"保本位", lock_0_5r:"锁+0.5R", lock_1r:"锁+1R",
 		portfolio_profit_take:"浮盈分批止盈", portfolio_profit_close:"高浮盈主动全平",
@@ -739,63 +796,7 @@
 							});
 						}).catch(() => {});
 					}
-					if (el("adapt-title")) {
-						const renderAdaptation = (ad) => {
-							if (!ad?.success || !ad.state) return;
-							const st = ad.state;
-							const perf = ad.recentPerformance || {};
-							const k = st.championKnobs || {};
-							const biasMap = { balanced: "均衡", prefer_gtx: "偏GTX挂单", prefer_ioc: "偏IOC成交" };
-							el("adapt-title").textContent = `策略自我迭代 v${st.championVersion} · ${st.autoPromote ? "影子验证+自动切换" : "仅影子观测"}`;
-							el("adapt-knobs").textContent =
-								`风险系数 ${Number(k.riskScale ?? 1).toFixed(2)} · 执行 ${biasMap[k.executionBias] || k.executionBias} · 保本 ${k.breakevenMinR}R / 减仓 ${k.profitReduceMinR}R / 全平 ${k.profitCloseMinR}R / 加仓 ${k.pyramidAddEnabled ? k.pyramidAddMinR + "R" : "停用"} · 兜底TP ${k.fallbackTpR}R`;
-							if (st.challenger) {
-								const ch = st.challenger;
-								const diff = Number(ch.challengerShadowR || 0) - Number(ch.championShadowR || 0);
-								el("adapt-shadow").textContent =
-									`影子对照中（${ch.shadowEvaluations}/${ch.minShadowSamples} 样本外）：Challenger ${Number(ch.challengerShadowR || 0).toFixed(2)}R vs Champion ${Number(ch.championShadowR || 0).toFixed(2)}R（净差 ${diff >= 0 ? "+" : ""}${diff.toFixed(2)}R）· ${ch.rationale}`;
-							} else {
-								const lastEvt = Array.isArray(ad.events) && ad.events[0] ? ` · 最近事件：${ad.events[0].reason}` : "";
-								el("adapt-shadow").textContent =
-									`近14天样本 ${perf.totalEvidence ?? 0}/${perf.minRequiredSamples ?? 20}${perf.sampleSufficient ? "（已达迭代门槛，等待新提案）" : "（样本积累中，暂不变更参数）"}${lastEvt}`;
-							}
-							const toggleBtn = el("adapt-toggle");
-							if (toggleBtn) {
-								toggleBtn.textContent = st.autoPromote ? "自动切换：开" : "自动切换：关";
-								toggleBtn.onclick = async () => {
-									toggleBtn.disabled = true;
-									try {
-										const r = await fetch("/api/decision-dispatch/portfolio/adaptation/config", {
-											method: "PUT",
-											headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-											body: JSON.stringify({ autoPromote: !st.autoPromote }),
-										});
-										const d = await r.json();
-										if (r.ok && d.success) renderAdaptation(d);
-									} finally { toggleBtn.disabled = false; }
-								};
-							}
-							const rbBtn = el("adapt-rollback");
-							if (rbBtn) {
-								rbBtn.hidden = !st.previousChampionKnobs && st.championVersion <= 1;
-								rbBtn.onclick = async () => {
-									if (!await window.QuantUI?.Modal?.confirm?.({ message: text("确认将组合策略旋钮回滚到上一稳定版本？"), tone: "warning" })) return;
-									rbBtn.disabled = true;
-									try {
-										const r = await fetch("/api/decision-dispatch/portfolio/adaptation/rollback", {
-											method: "POST",
-											headers: { Authorization: "Bearer " + token },
-										});
-										const d = await r.json();
-										if (r.ok && d.success) renderAdaptation(d);
-									} finally { rbBtn.disabled = false; }
-								};
-							}
-						};
-						fetch("/api/decision-dispatch/portfolio/adaptation", {
-							headers: { Authorization: "Bearer " + token },
-						}).then((r) => r.ok ? r.json() : null).then(renderAdaptation).catch(() => {});
-					}
+					if (!adaptBusy) void loadAdaptation(token);
 					el("resting").value = String(data.policy.resting === true);
 					executionAvailable = data.executionAvailable ?? executionAvailable;
 					executionNetwork = data.executionNetwork || executionNetwork;
@@ -863,6 +864,7 @@
 	window.addEventListener("quant:config-readonly-change",()=>{el("budget-status").replaceChildren();lock();});
 	window.addEventListener("quant:config-updated",()=>{ if (!busy && sessionStorage.getItem("auth_token")) void request("load"); });
 	document.addEventListener("quant:locale", () => {
+		renderAdaptation();
 		if (lastAdmission !== undefined) renderAdmission(lastAdmission);
 		if(study)renderStudy(study);
 		previewBudget();
