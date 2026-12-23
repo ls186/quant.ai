@@ -1,0 +1,35 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createClient } from "@libsql/client";
+const dir=mkdtempSync(join(tmpdir(),"report-isolated-"));
+const url="file:"+join(dir,"test.db").replaceAll("\\","/");
+process.env.DATABASE_URL=url;
+const {loadIsolatedReport}=await import("../../src/scanner/utils/reportRunner");
+const {getStrictForwardOutcomeReport}=await import("../../src/scanner/utils/forwardEvaluationPersistence");
+const now=Date.now();
+const range={from:new Date(now-60000).toISOString(),to:new Date(now).toISOString()};
+const other={...range,from:new Date(now-65000).toISOString()};
+await assert.rejects(loadIsolatedReport({...range,to:"oops"}),/invalid_forward_report_window/);
+const initial=await getStrictForwardOutcomeReport(range);
+const db=createClient({url});
+let ticks=0;
+const timer=setInterval(()=>ticks++,5);
+try {
+  const first=loadIsolatedReport(range);
+  const same=loadIsolatedReport(range);
+  await assert.rejects(loadIsolatedReport(other),/forward_report_busy/);
+  const result=await first as typeof initial;
+  assert.equal(await same,result);
+  assert(ticks>0);
+  assert.deepEqual(result.raw,initial.raw);
+  assert.deepEqual(result.coverage,initial.coverage);
+  assert.equal(await loadIsolatedReport(range),result);
+  await db.execute({sql:"INSERT INTO scanner_forward_evaluations(id,symbol,timestamp,score,grade,decision,candidate,evaluation,created_at,forward_dedupe_key,outcome_status) VALUES('x','XYZ',?,85,'A','wait','{}','{}',?,'capture5|x','unverified')",args:[now-100,new Date(now).toISOString()]});
+  const fresh=await loadIsolatedReport(other) as typeof initial;
+  assert.equal(fresh.coverage.rowsRead,1);
+  assert.equal(fresh.raw.unverified,1);
+  assert.deepEqual(fresh.raw,(await getStrictForwardOutcomeReport(other)).raw);
+  console.log("PASS isolated forward reporting, cache, concurrency and snapshot parity");
+} finally {clearInterval(timer);db.close();}

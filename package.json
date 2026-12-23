@@ -26,9 +26,10 @@
   },
   "homepage": "https://github.com/ls186/quant.ai#readme",
   "scripts": {
+    "predev": "node scripts/build-forward-report.mjs",
     "dev": "tsx watch --clear-screen=false --exclude .voltagent --exclude data --exclude data_cache --exclude data_log --exclude dist --exclude logs --env-file=.env ./src/dev.ts",
     "devRun": "npm run trading:start",
-    "build": "tsdown && node scripts/build-scanner-replay.mjs && npm run public:compress",
+    "build": "tsdown && node scripts/build-scanner-replay.mjs && node scripts/build-forward-report.mjs && npm run public:compress",
     "public:compress": "node scripts/compress-public-assets.mjs",
     "deploy:bt": "node scripts/deploy-bt.mjs",
     "start": "node dist/index.js",

@@ -6,6 +6,35 @@ import { confirmQuantOrder } from "../../src/quant/orderConfirmation";
 
 Object.assign(process.env, { EXCHANGE: "binance", BINANCE_API_KEY: "offline", BINANCE_USE_TESTNET: "true" });
 async function main() {
+  for (const mode of ["filled","missing","wrong-side","wrong-client","wrong-id","open","no-price","bad-primary","zero"]) {
+    const db=createClient({url:":memory:"});
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    const id=await prepareQuantOrder(db,{execution:"testnet",symbol:"UB",action:"close",
+      request:{contract:"UB_USDT",size:2,price:0,reduceOnly:true},context:{position:{position_uid:"fixture"}}});
+    let sends=0, primary=0, secondary=0;
+    await submitQuantOrder(db,{placeOrder:async()=>{sends++;return {id:"123"};}},id);
+    const task=confirmQuantOrder(db,{
+      getOrder:async()=>{
+        primary++;
+        if(mode==="bad-primary")throw Error("invalid order identity");
+        throw Error("Binance GET /fapi/v1/order failed: 400 (code -2013) Order does not exist.");
+      },
+      getOrderByClientId:async(key,contract)=>{
+        secondary++;
+        assert.equal(key,id);
+        if(mode==="missing")throw Error("still missing");
+        return {id:mode==="wrong-id"?"124":"123",contract,clientOrderId:mode==="wrong-client"?"other":id,
+          size:2,filled:mode==="zero"?0:2,positionSide:mode==="wrong-side"?"long":"short",
+          status:mode==="open"?"open":mode==="zero"?"expired":"finished",fill_price:mode==="no-price"?"0":"2.5"};
+      },
+    },id,99,{maxAttempts:2,retryDelayMs:0});
+    const verified=mode==="filled"||mode==="zero";
+    if(verified)assert.equal((await task).filledSize,mode==="zero"?0:2);
+    else await assert.rejects(task);
+    assert.deepEqual([sends,primary,secondary],[1,2,mode==="bad-primary"?0:1]);
+    assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status,verified?"acknowledged":"uncertain");
+    db.close();
+  }
   for (const scenario of ["partial-zero", "partial-timeout", "partial-final", "write-failed", "wrong-id", "wrong-contract", "wrong-size", "bad-filled", "zero"] as const) {
     const db = createClient({ url: ":memory:" }); await db.executeMultiple(CREATE_TABLES_SQL);
     const id = await prepareQuantOrder(db, { execution: "testnet", symbol: "BTC", action: "close", request: { contract: "BTC_USDT", size: -2, reduceOnly: true }, context: { position: { position_uid: "fixture" } } });

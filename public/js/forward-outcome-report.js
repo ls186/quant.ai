@@ -287,7 +287,7 @@
     report = null; result.innerHTML = ''; result.hidden = true;
     root.setAttribute('aria-busy', 'true'); status.textContent = '正在读取并核验报告…';
     const hours = Number(root.querySelector('[data-forward-window]').value);
-    const end = Date.now();
+    const end = Math.floor(Date.now() / 30000) * 30000;
     const params = new URLSearchParams({ from: new Date(end - hours * 3600000).toISOString(), to: new Date(end).toISOString() });
     try {
       const token = sessionStorage.getItem('auth_token');
