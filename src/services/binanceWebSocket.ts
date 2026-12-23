@@ -41,6 +41,14 @@ export class BinanceWebSocketClient {
 
   // 订阅管理与缓存
   private subscriptions: Map<string, Set<SubscriptionCallback>> = new Map();
+  private activeStreams: Set<string> = new Set();
+  private pendingSubStreams: Set<string> = new Set();
+  private pendingSubFlushTimer: NodeJS.Timeout | null = null;
+  private pendingSubWaiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  private outboundQueue: Promise<void> = Promise.resolve();
+  private lastOutboundFrameTs: number = 0;
+  private readonly minFrameIntervalMs: number = 300;
+  private readonly coalesceWindowMs: number = 40;
   private tickerCache: Map<string, any> = new Map();
   private markPriceCache: Map<string, any> = new Map();
   private candleCache: Map<string, CandleCache> = new Map();
@@ -124,6 +132,7 @@ export class BinanceWebSocketClient {
           this.isConnecting = false;
           this.pendingConnectPromise = null;
           this.stopPing();
+          this.resetOutboundState("WebSocket 已断开");
           // 中文注释：如果是 1008（策略违规/请求过多），提高退避指数并提示限流
           if (code === 1008) {
             this.consecutiveFailures = Math.max(this.consecutiveFailures, 3); // 中文注释：提高退避指数，拉长重连等待
@@ -171,6 +180,7 @@ export class BinanceWebSocketClient {
     this.isConnected = false;
     this.isConnecting = false;
     this.pendingConnectPromise = null;
+    this.resetOutboundState("WebSocket 已断开");
     logger.info("Binance WebSocket 已断开");
   }
 
@@ -319,8 +329,90 @@ export class BinanceWebSocketClient {
     return [parts[0], parts[1]];
   }
 
+  private resetOutboundState(reason: string): void {
+    this.activeStreams.clear();
+    if (this.pendingSubFlushTimer) {
+      clearTimeout(this.pendingSubFlushTimer);
+      this.pendingSubFlushTimer = null;
+    }
+    this.pendingSubStreams.clear();
+    const waiters = this.pendingSubWaiters.splice(0, this.pendingSubWaiters.length);
+    for (const waiter of waiters) {
+      waiter.reject(new Error(reason));
+    }
+  }
+
+  private sendControlFrame(
+    method: "SUBSCRIBE" | "UNSUBSCRIBE",
+    streams: string[],
+    options: { minIntervalMs?: number; current?: () => boolean } = {},
+  ): Promise<void> {
+    const requested = Array.from(new Set(streams.filter(Boolean)));
+    if (!requested.length) return Promise.resolve();
+    const intervalMs = Math.max(this.minFrameIntervalMs, options.minIntervalMs ?? this.minFrameIntervalMs);
+    const task = this.outboundQueue.then(async () => {
+      if (options.current && !options.current()) return;
+      const toSend = method === "SUBSCRIBE"
+        ? requested.filter((s) => !this.activeStreams.has(s))
+        : requested;
+      if (!toSend.length) return;
+      const elapsed = Date.now() - this.lastOutboundFrameTs;
+      if (this.lastOutboundFrameTs > 0 && elapsed < intervalMs) {
+        await new Promise((r) => setTimeout(r, intervalMs - elapsed));
+      }
+      if (options.current && !options.current()) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        throw new Error("WebSocket 未连接");
+      }
+      const msg = { method, params: toSend, id: this.nextReqId++ };
+      this.ws.send(JSON.stringify(msg));
+      this.lastOutboundFrameTs = Date.now();
+      if (method === "SUBSCRIBE") {
+        toSend.forEach((s) => this.activeStreams.add(s));
+      } else {
+        toSend.forEach((s) => this.activeStreams.delete(s));
+      }
+      logger.debug(`${method}(${toSend.length}流): ${toSend.slice(0, 3).join(",")}${toSend.length > 3 ? "..." : ""}`);
+    });
+    this.outboundQueue = task.catch(() => {});
+    return task;
+  }
+
+  private enqueueSingleSubscribe(stream: string): Promise<void> {
+    if (this.activeStreams.has(stream)) return Promise.resolve();
+    this.pendingSubStreams.add(stream);
+    return new Promise((resolve, reject) => {
+      this.pendingSubWaiters.push({ resolve, reject });
+      if (!this.pendingSubFlushTimer) {
+        this.pendingSubFlushTimer = setTimeout(() => {
+          this.pendingSubFlushTimer = null;
+          void this.flushPendingSubscribes();
+        }, this.coalesceWindowMs);
+      }
+    });
+  }
+
+  private async flushPendingSubscribes(): Promise<void> {
+    const streams = Array.from(this.pendingSubStreams);
+    this.pendingSubStreams.clear();
+    const waiters = this.pendingSubWaiters.splice(0, this.pendingSubWaiters.length);
+    if (!streams.length) {
+      waiters.forEach((w) => w.resolve());
+      return;
+    }
+    try {
+      for (let i = 0; i < streams.length; i += 20) {
+        await this.sendControlFrame("SUBSCRIBE", streams.slice(i, i + 20));
+      }
+      waiters.forEach((w) => w.resolve());
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      waiters.forEach((w) => w.reject(err));
+    }
+  }
+
   /**
-   * 批量合并订阅（Binance 官方限制 5 帧/秒；单条 SUBSCRIBE 帧携带最多 20 个 stream，彻底规避 code=1008）
+   * 批量合并订阅（Binance 官方限制 5 帧/秒；单条 SUBSCRIBE 帧携带最多 20 个 stream，全局串行节流彻底规避 code=1008）
    */
   async subscribeBatch(
     items: Array<{ channel: string; symbol: string; callback?: SubscriptionCallback }>,
@@ -335,7 +427,7 @@ export class BinanceWebSocketClient {
       await this.connect();
     }
     const batchSize = Math.max(1, Math.min(20, options.batchSize ?? 20));
-    const batchDelayMs = Math.max(250, options.batchDelayMs ?? 350);
+    const batchDelayMs = Math.max(this.minFrameIntervalMs, options.batchDelayMs ?? 350);
     for (let i = 0; i < items.length; i += batchSize) {
       if(options.current && !options.current()) return;
       const slice = items.slice(i, i + batchSize);
@@ -348,20 +440,14 @@ export class BinanceWebSocketClient {
           this.subscriptions.get(key)!.add(item.callback);
         }
       }
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        const msg = { method: "SUBSCRIBE", params: streams, id: this.nextReqId++ };
-        this.ws.send(JSON.stringify(msg));
-        logger.debug(`批量合并订阅(${streams.length}流): ${streams.slice(0, 3).join(",")}...`);
-      } else {
-        throw new Error("WebSocket 未连接");
-      }
-      if (i + batchSize < items.length) {
-        await new Promise(r => setTimeout(r, batchDelayMs));
-      }
+      await this.sendControlFrame("SUBSCRIBE", streams, {
+        minIntervalMs: batchDelayMs,
+        current: options.current,
+      });
     }
   }
 
-  // 中文注释：订阅任意频道（ticker/markPrice/kline_*）
+  // 中文注释：订阅任意频道（ticker/markPrice/kline_*），并发调用自动合并微批并走全局限频队列
   async subscribe(channel: string, symbol: string, callback?: SubscriptionCallback): Promise<void> {
     if (!this.isConnected) {
       if (this.wsDisabledUntil && Date.now() < this.wsDisabledUntil) {
@@ -370,18 +456,20 @@ export class BinanceWebSocketClient {
       }
       await this.connect();
     }
-    const stream = this.channelToStream(channel, symbol);
-    const msg = { method: "SUBSCRIBE", params: [stream], id: this.nextReqId++ };
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-      logger.debug(`订阅: ${stream}`);
-      if (callback) {
-        const key = this.key(channel, symbol);
-        if (!this.subscriptions.has(key)) this.subscriptions.set(key, new Set());
-        this.subscriptions.get(key)!.add(callback);
-      }
-    } else {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("WebSocket 未连接");
+    }
+    const stream = this.channelToStream(channel, symbol);
+    const key = this.key(channel, symbol);
+    if (callback) {
+      if (!this.subscriptions.has(key)) this.subscriptions.set(key, new Set());
+      this.subscriptions.get(key)!.add(callback);
+    }
+    try {
+      await this.enqueueSingleSubscribe(stream);
+    } catch (error) {
+      if (callback) this.removeSubscriber(key, callback);
+      throw error;
     }
   }
 
@@ -390,9 +478,15 @@ export class BinanceWebSocketClient {
     for(const [symbol,callback] of callbacks){
       const key=this.key("ticker",symbol);
       this.removeSubscriber(key,callback);
-      if(!this.subscriptions.has(key)) streams.push(this.channelToStream("ticker",symbol));
+      if(!this.subscriptions.has(key)) {
+        const stream = this.channelToStream("ticker",symbol);
+        this.pendingSubStreams.delete(stream);
+        streams.push(stream);
+      }
       if(!this.subscriptions.has(this.key("markPrice",symbol)) && !this.markPriceCache.has(symbol)) {
-        streams.push(this.channelToStream("markPrice",symbol));
+        const stream = this.channelToStream("markPrice",symbol);
+        this.pendingSubStreams.delete(stream);
+        streams.push(stream);
       }
     }
     if(closeWhenIdle && !this.subscriptions.size && !this.markPriceCache.size) return this.disconnect();
@@ -403,6 +497,8 @@ export class BinanceWebSocketClient {
         const batch = streams.slice(index, index + batchSize);
         if (!batch.length) return;
         this.ws.send(JSON.stringify({method:"UNSUBSCRIBE",params:batch,id:this.nextReqId++}));
+        this.lastOutboundFrameTs = Date.now();
+        batch.forEach((s) => this.activeStreams.delete(s));
         if (index + batchSize < streams.length) {
           setTimeout(() => sendBatch(index + batchSize), 350);
         }
@@ -413,12 +509,12 @@ export class BinanceWebSocketClient {
 
   async unsubscribe(channel: string, symbol: string): Promise<void> {
     const stream = this.channelToStream(channel, symbol);
-    const msg = { method: "UNSUBSCRIBE", params: [stream], id: this.nextReqId++ };
+    this.pendingSubStreams.delete(stream);
+    const key = this.key(channel, symbol);
+    this.subscriptions.delete(key);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
+      await this.sendControlFrame("UNSUBSCRIBE", [stream]);
       logger.info(`取消订阅: ${stream}`);
-      const key = this.key(channel, symbol);
-      this.subscriptions.delete(key);
     }
   }
 
@@ -503,28 +599,21 @@ export class BinanceWebSocketClient {
   }
 
   private async resubscribeAll(): Promise<void> {
-    // 中文注释：重连后重新订阅所有频道时进行节流，避免瞬时过多 SUBSCRIBE 触发服务器限流（如 code=1008）
+    // 中文注释：重连后重新订阅所有频道时经全局串行队列节流，避免瞬时过多 SUBSCRIBE 触发 code=1008
     const tasks: Array<string> = [];
     this.subscriptions.forEach((_, key) => {
       const [channel, symbol] = this.parseKey(key);
       if (!symbol) return;
       tasks.push(this.channelToStream(channel, symbol));
     });
-    const batchSize = 20; // 中文注释：每批最多 20 个流合并为 1 条 SUBSCRIBE 帧（远低于 Binance 5 帧/秒硬限）
-    const batchDelayMs = 350;
+    const batchSize = 20;
     for (let i = 0; i < tasks.length; i += batchSize) {
       const batch = tasks.slice(i, i + batchSize);
-      const msg = { method: "SUBSCRIBE", params: batch, id: this.nextReqId++ };
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        try {
-          this.ws.send(JSON.stringify(msg));
-          logger.debug(`重新订阅(批量合并 ${batch.length} 流)`);
-        } catch (e) {
-          logger.warn(`重新订阅发送失败`, e as any);
-        }
-      }
-      if (i + batchSize < tasks.length) {
-        await new Promise(r => setTimeout(r, batchDelayMs));
+      try {
+        await this.sendControlFrame("SUBSCRIBE", batch, { minIntervalMs: 350 });
+      } catch (e) {
+        logger.warn(`重新订阅发送失败`, e as any);
+        break;
       }
     }
   }
