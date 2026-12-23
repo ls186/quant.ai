@@ -6,7 +6,7 @@ import { createClient } from "@libsql/client";
 const dir=mkdtempSync(join(tmpdir(),"report-isolated-"));
 const url="file:"+join(dir,"test.db").replaceAll("\\","/");
 process.env.DATABASE_URL=url;
-const {loadIsolatedReport}=await import("../../src/scanner/utils/reportRunner");
+const {loadIsolatedReport,loadLatestDay,warmLatestDay}=await import("../../src/scanner/utils/reportRunner");
 const {getStrictForwardOutcomeReport}=await import("../../src/scanner/utils/forwardEvaluationPersistence");
 const now=Date.now();
 const range={from:new Date(now-60000).toISOString(),to:new Date(now).toISOString()};
@@ -31,5 +31,49 @@ try {
   assert.equal(fresh.coverage.rowsRead,1);
   assert.equal(fresh.raw.unverified,1);
   assert.deepEqual(fresh.raw,(await getStrictForwardOutcomeReport(other)).raw);
+  const {getProcessHealthSnapshot}=await import('../../src/utils/processHealth');
+  const health=getProcessHealthSnapshot();
+  health.uptimeSeconds=100;
+  Object.assign(health.memory,{rssMb:250});
+  Object.assign(health.eventLoopDelay,{samples:200,p95Ms:30,maxMs:120});
+  assert.equal(await warmLatestDay({...health,uptimeSeconds:50}),false);
+  assert.equal(await warmLatestDay({...health,memory:{...health.memory,rssMb:375}}),false);
+  assert.equal(await warmLatestDay({...health,eventLoopDelay:{...health.eventLoopDelay,maxMs:1400}}),false);
+  const interrupted=warmLatestDay(health);
+  await loadIsolatedReport(range);
+  assert.equal(await interrupted,false);
+  const warm=warmLatestDay(health);
+  const joined=loadLatestDay();
+  assert.equal(await warm,true);
+  const preset=await joined as typeof initial;
+  assert.equal(preset.window.to-preset.window.from,86400000);
+  assert.equal(await warmLatestDay(health),false);
+  assert.equal(await loadLatestDay(),preset);
+  await loadIsolatedReport(other);
+  assert.equal(await loadLatestDay(),preset);
+  const {createForwardOutcomeReportRoutes}=await import('../../src/api/forwardOutcomeReportRoutes');
+  const app=createForwardOutcomeReportRoutes();
+  assert.equal((await app.request('/?preset=24h&from=oops')).status,400);
+  assert.equal((await app.request('/?preset=6h')).status,400);
+  const response=await app.request('/?preset=24h');
+  assert.deepEqual((await response.json() as any).report.window,preset.window);
+  const clock=Date.now;
+  const model=process.env.SCANNER_FORWARD_COST_MODEL_JSON;
+  process.env.SCANNER_FORWARD_COST_MODEL_JSON='{}';
+  try {
+    const earlier=clock()-180000;
+    Date.now=()=>earlier;
+    const older=await loadLatestDay() as typeof initial;
+    assert.notEqual(older,preset);
+    Date.now=()=>older.window.to+179999;
+    assert.equal(await loadLatestDay(),older);
+    Date.now=clock;
+    const renewed=await loadLatestDay() as typeof initial;
+    assert(renewed.window.to>=older.window.to+180000);
+  } finally {
+    Date.now=clock;
+    if (model===undefined) delete process.env.SCANNER_FORWARD_COST_MODEL_JSON;
+    else process.env.SCANNER_FORWARD_COST_MODEL_JSON=model;
+  }
   console.log("PASS isolated forward reporting, cache, concurrency and snapshot parity");
 } finally {clearInterval(timer);db.close();}

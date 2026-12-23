@@ -234,6 +234,7 @@
     const expanded = result.querySelector('.sd-method')?.open;
     const grouped = result.querySelector('.sd-groups')?.open;
     result.innerHTML = `
+      ${Number.isFinite(report.window.to) ? `<p class="sd-note" data-forward-cutoff translate="no">${en ? 'Window ends at' : '窗口截至'} ${escape(date(report.window.to))} · ${en ? 'Refresh for the latest data' : '点击刷新报告获取最新数据'}</p>` : ''}
       ${researchPanel(report.research, metric)}
       <h3 translate="no">${document.documentElement.lang.startsWith('en') ? 'Formal forward evaluation' : '正式前瞻评估'}</h3>
       <div class="sd-metrics">
@@ -280,7 +281,7 @@
     if (groups) groups.open = true;
   });
   document.addEventListener('quant:locale', render);
-  const reload = async () => {
+  const reload = async (manual = false) => {
     if (root.closest('details:not([open])')) return;
     const current = ++requestId;
     controller?.abort(); controller = new AbortController();
@@ -288,7 +289,8 @@
     root.setAttribute('aria-busy', 'true'); status.textContent = '正在读取并核验报告…';
     const hours = Number(root.querySelector('[data-forward-window]').value);
     const end = Math.floor(Date.now() / 30000) * 30000;
-    const params = new URLSearchParams({ from: new Date(end - hours * 3600000).toISOString(), to: new Date(end).toISOString() });
+    const params = hours === 24 && !manual ? new URLSearchParams({ preset: '24h' })
+      : new URLSearchParams({ from: new Date(end - hours * 3600000).toISOString(), to: new Date(end).toISOString() });
     try {
       const token = sessionStorage.getItem('auth_token');
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
@@ -309,8 +311,8 @@
       status.textContent = error.name === 'AbortError' ? '请求已取消。' : error.message;
     } finally { if (current === requestId) root.removeAttribute('aria-busy'); }
   };
-  button.addEventListener('click', reload);
-  root.querySelector('[data-forward-window]').addEventListener('change', reload);
+  button.addEventListener('click', () => reload(true));
+  root.querySelector('[data-forward-window]').addEventListener('change', () => reload());
   panel?.addEventListener('toggle', () => {
     if (panel.open) return reload();
     requestId++;

@@ -1,5 +1,9 @@
+import { setPriority } from 'node:os';
 import { createClient } from '@libsql/client';
 import { readReportSnapshot } from './reportSnapshot';
+
+// Lower this worker's scheduling priority without changing trading threads.
+try { setPriority(0, 10); } catch { /* Optional on restricted hosts. */ }
 
 process.once('disconnect', () => process.exit(1));
 process.once('message', async (input: {from:string;to:string}) => {

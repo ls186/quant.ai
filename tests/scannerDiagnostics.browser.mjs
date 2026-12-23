@@ -53,6 +53,7 @@ try {
             }}});
         }
         if (name === 'forward-outcome-report') {
+            if (requests.filter(r=>r===name).length===1) assert.equal(url.searchParams.get('preset'),'24h');
             const hours = (Date.parse(url.searchParams.get('to')) - Date.parse(url.searchParams.get('from'))) / 3600000;
             if (hours === 168) return route.fulfill({status:413,json:{success:false}});
             if (hours === 6) return route.fulfill({json:{success:true,report:{
@@ -81,7 +82,7 @@ try {
                 ]}
             }}});
             return route.fulfill({json:{success:true, report:{
-            completeStoredWindow:true,window:{},raw:{observations:0},effective:{observations:0,resolved:0},groups:{}
+            completeStoredWindow:true,window:{from:Date.now()-86460000,to:Date.now()-60000,asOf:Date.now()-58000},raw:{observations:0},effective:{observations:0,resolved:0},groups:{}
         }}});
         }
         return route.fallback();
@@ -119,6 +120,28 @@ try {
         await page.setViewportSize({width,height:900});
         assert(await page.locator('#scan-diagnostics').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     }
+    for (const [lang,width] of [['zh-CN',1440],['en-US',390]]) {
+        await page.setViewportSize({width,height:900});
+        await page.locator('#account-menu [data-language-picker]').evaluate((el,value)=>{
+            el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}));
+        },lang);
+        const cutoff=page.locator('[data-forward-cutoff]');
+        await page.waitForFunction(text=>document.querySelector('[data-forward-cutoff]')?.innerText.includes(text),
+          lang==='en-US'?'Window ends at':'窗口截至');
+        assert(await cutoff.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        const section=page.locator('#scanner-strict-forward-report');
+        await section.evaluate(el=>window.scrollBy({top:el.getBoundingClientRect().top-190,behavior:'instant'}));
+        await page.waitForTimeout(500);
+        const box=await section.boundingBox();
+        assert(box.y>=150);
+        await page.screenshot({clip:{x:box.x-6,y:box.y,width:box.width+12,height:lang==='en-US'?539:310},
+          path:'reports/forward-precompute-'+lang+'.png'});
+    }
+    const manual = page.waitForRequest(r=>r.url().includes('forward-outcome-report?from='));
+    await page.click('[data-forward-load]');
+    const url = new URL((await manual).url());
+    assert.equal(Date.parse(url.searchParams.get('to'))-Date.parse(url.searchParams.get('from')),86400000);
+    await page.locator('[data-forward-cutoff]').waitFor();
     await page.selectOption('[data-forward-window]', '6');
     await page.waitForFunction(()=>document.querySelector('#sd-performance .sd-metrics')?.textContent.includes('75.0%'));
     assert.equal(await page.locator('#sd-performance .sd-metrics strong').last().innerText(),'1.120%');
@@ -175,7 +198,7 @@ try {
     assert.equal(await page.locator('#sd-performance .sd-metrics').count(),0);
     await toggle('scan-diagnostics');
     await page.waitForFunction(()=>!document.querySelector('#scan-diagnostics details[open]'));
-    assert.deepEqual(requests,['execution-funnel','execution-funnel',...Array(3).fill('forward-outcome-report')]);
+    assert.deepEqual(requests,['execution-funnel','execution-funnel',...Array(4).fill('forward-outcome-report')]);
     assert.deepEqual(errors,[]);
     console.log('PASS diagnostics: lazy reads, cancellation, empty state, bilingual layout');
 } finally { await browser.close(); }
