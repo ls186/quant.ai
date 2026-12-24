@@ -1430,7 +1430,10 @@ function parseAlertsFromDecision(decisionText: string): Array<{symbol: string; p
 export async function closeAllPositions(reason: string): Promise<boolean> {
   const exchangeClient = createExchangeClient();
   await latchAccountHalt(dbClient, reason, true);
-  if (reason === nativeReductionReason) {
+  // Older versions persisted a fill-specific failure as an account sweep.
+  // A restart must not turn that stale reason into authority over other legs.
+  if (reason === nativeReductionReason ||
+      (reason.startsWith("resting_fill_protection_failed:") && quantEnvironment().exchange === "binance")) {
     const reduced = await retryNativeReductions(dbClient, exchangeClient, owner =>
       closePositionTool.execute!({ ...owner, percentage: 100, force: true }));
     if (!reduced || (await pendingNativeProtections(dbClient)).length || !exchangeClient.getOpenConditionalOrders) return false;
