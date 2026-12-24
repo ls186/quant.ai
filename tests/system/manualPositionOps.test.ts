@@ -222,7 +222,8 @@ async function runTests() {
       { positionUid: "pos-sol-1", stopLoss: 118, takeProfit: 88, confirmHighRisk: true },
       { db, client },
     );
-    assert.equal(widenOk.success, true, (widenOk as any).message);
+    assert.equal(widenOk.success, false, "Local-only update cannot report exchange success");
+    assert.equal((widenOk as any).localSaved, true);
     assert.equal((widenOk as any).stopLoss, 118);
     assert.equal((widenOk as any).takeProfit, 88);
     assert.equal((widenOk as any).pauseAutoManage, false);
@@ -232,7 +233,8 @@ async function runTests() {
       { positionUid: "pos-sol-1", moveToBreakeven: true },
       { db, client },
     );
-    assert.equal(beOk.success, true, (beOk as any).message);
+    assert.equal(beOk.success, false);
+    assert.equal((beOk as any).nativeSynced, false);
     assert.ok(Number((beOk as any).stopLoss) < 105 && Number((beOk as any).stopLoss) > 100);
     console.log("  ✅ 3. 加密仓位止盈止损校验、放宽止损高危拦截、保本与后台托管保留正常");
   }
@@ -313,7 +315,7 @@ async function runTests() {
     console.log("  ✅ 6. 统一撤单拦截原生止损单并放行普通限价单");
   }
 
-  // 7. 4H 空单高危确认放宽止损（0.04551 -> 0.04667）：必须真实撤销旧原生止损并以新价位重建
+  // 7. 4H 空单高危确认放宽止损，交易所无原子改单能力时保留更紧旧单。
   {
     const db = await createInMemoryPositionsDb();
     await db.execute(`
@@ -416,13 +418,14 @@ async function runTests() {
       { positionUid: "pos-doge-widen", stopLoss: 0.04667, confirmHighRisk: true },
       { db, client: fullClient },
     );
-    assert.equal(widenRes.success, true, (widenRes as any).message);
-    assert.equal((widenRes as any).nativeSynced, true, (widenRes as any).nativeWarning || (widenRes as any).message);
-    assert.deepEqual(cancelledIds, ["algo-old-04551"], "必须先撤销旧的 0.04551 原生止损单");
-    assert.equal(placedPrices.length, 1, "必须重建 1 张新原生止损单");
-    assert.ok(Math.abs(placedPrices[0] - 0.04667) <= 0.00001, `新原生止损价应为 0.04667，实际 ${placedPrices[0]}`);
-    assert.ok(Math.abs(Number((widenRes as any).exchangeStopPrice) - 0.04667) <= 0.00001);
-    console.log("  ✅ 7. 人工高危确认放宽止损已真实撤销旧原生止损并按新价重建");
+    assert.equal(widenRes.success, false);
+    assert.equal((widenRes as any).nativeSynced, false);
+    assert.equal((widenRes as any).localSaved, true);
+    assert.equal((widenRes as any).nativeStopOrderId, "algo-old-04551");
+    assert.equal((widenRes as any).exchangeStopPrice, 0.04551);
+    assert.deepEqual(cancelledIds, []);
+    assert.deepEqual(placedPrices, []);
+    console.log("  ✅ 7. 人工放宽止损未生效，已保留并回报旧原生止损");
   }
 
   // 8. 交易所原生止损触发清仓后，全量对账必须自动补录 trades 平仓明细与净盈亏（且幂等防重）
@@ -545,15 +548,19 @@ async function runTests() {
     let tpSeq = 0;
     const cancelledTpIds: string[] = [];
     const placedTpPrices: number[] = [];
+    const syncOrder: string[] = [];
 
     const tpClient = createMockExchangeClient({
       getFuturesTicker: async () => ({ markPrice: 56.0, last: 56.0 }),
       getPositions: async () => ([
         { contract: "SOL_USDT", size: -0.5, entryPrice: 58.27, markPrice: 56.0, leverage: 1, positionSide: "SHORT" },
       ]),
-      getProtectiveStop: async () => slStop,
+      getProtectiveStop: async () => { syncOrder.push("stop"); return slStop; },
       findProtectiveStop: async () => slStop,
-      findNativeTakeProfit: async () => (activeTp && activeTp.active ? activeTp : null),
+      findNativeTakeProfit: async () => {
+        syncOrder.push("tp");
+        return activeTp && activeTp.active ? activeTp : null;
+      },
       placeNativeTakeProfit: async (contract: string, side: "long" | "short", price: number) => {
         const id = `tp-sol-${++tpSeq}`;
         placedTpPrices.push(price);
@@ -572,6 +579,8 @@ async function runTests() {
       { db, client: tpClient },
     );
     assert.equal(r1.success, true);
+    assert.equal(syncOrder[0], "stop", "Manual stop verification must precede the first TP query");
+    assert(syncOrder.includes("tp"));
     assert.equal((r1 as any).nativeTpSynced, true);
     assert.equal((r1 as any).nativeTpOrderId, "tp-sol-1");
     assert.equal((r1 as any).exchangeTpPrice, 50.0);

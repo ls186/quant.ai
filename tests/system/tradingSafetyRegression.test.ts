@@ -349,6 +349,14 @@ async function main() {
   };
   await ensureNativeProtection(db, client);
   process.env.EXTREME_STOP_LOSS_PERCENT = "-20";
+  await assert.rejects(ensureNativeProtection(db, client), /保留旧止损/);
+  assert.equal(openStops.size, 1);
+  assert.equal(cancelFailed, false);
+  // Resume legacy cleanup after a replacement was already verified before restart.
+  openStops.add("legacy-new");
+  prices.set("legacy-new", 96);
+  await db.execute(`UPDATE system_config SET value=json_set(value,'$.retiredIds',json_array(json_extract(value,'$.id')),
+    '$.id','legacy-new','$.price',96) WHERE key='safety:native_stop:BTC_USDT:long'`);
   await assert.rejects(ensureNativeProtection(db, client), /cancel timeout/);
   assert.equal(openStops.size, 2, "撤旧失败仍保留新保护并跟踪旧单");
   await ensureNativeProtection(db, client);

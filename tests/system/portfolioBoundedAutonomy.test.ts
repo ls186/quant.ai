@@ -373,6 +373,9 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
   let injected=false, adding=false, addQuotes=0, failRead=scenario==="read-failure";
   const client: any = {
     ...stops,
+    // The successful tightening scenario requires exchange-side atomic amendment.
+    amendProtectiveStop: async (contract: string, _id: string, side: "long" | "short", price: number) =>
+      stops.placeProtectiveStop(contract, side, price),
     getPositions: async () => [
       {
         contract: "SOL_USDT", size: String(remoteQty), positionSide: "LONG", entryPrice: String(remoteEntry), markPrice: "108", leverage: "2",

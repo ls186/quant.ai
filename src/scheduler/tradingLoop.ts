@@ -24,6 +24,7 @@ import {dispatchContext,recordDispatchExecution,reviewPrompt,parsePositionReview
 import { providerRetryAt, recordProviderFailure } from "../quant/aiProviderCooldown";
 import { pendingQuantOrders } from "../quant/orderJournal";
 import { pendingNativeProtections } from "../services/nativeProtectionJournal";
+import { nativeReductionReason, retryNativeReductions } from "../services/nativeProtectionReduction";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { compactAuditOutput } from "../utils/compactAuditOutput";
@@ -1429,6 +1430,11 @@ function parseAlertsFromDecision(decisionText: string): Array<{symbol: string; p
 export async function closeAllPositions(reason: string): Promise<boolean> {
   const exchangeClient = createExchangeClient();
   await latchAccountHalt(dbClient, reason, true);
+  if (reason === nativeReductionReason) {
+    const reduced = await retryNativeReductions(dbClient, exchangeClient, owner =>
+      closePositionTool.execute!({ ...owner, percentage: 100, force: true }));
+    return reduced && !(await pendingNativeProtections(dbClient)).length;
+  }
   let ordersCleared = true;
   try {
     const orders = await exchangeClient.getOpenOrders();

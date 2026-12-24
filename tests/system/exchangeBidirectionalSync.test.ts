@@ -347,8 +347,13 @@ async function main() {
     },
   };
   await ensureNativeProtection(db, xrpClient);
+  assert.equal(oldCancelled, false, "Non-atomic widening must retain the tighter live stop");
+  assert.equal(xrpNewStop, null);
+  xrpClient.getPositions = async () => [];
+  await db.execute("DELETE FROM positions WHERE symbol='XRP'");
+  await ensureNativeProtection(db, xrpClient);
   assert.equal(oldReadsAfterCancel, 2, "Cancel verification must retry transient active=true and succeed");
-  assert.equal(xrpNewStop?.id, "algo-new-xrp-08269");
+  assert.equal(xrpNewStop, null);
   assert.equal(await getAccountHalt(db), null, "Transient algo cancel lag must NOT trigger account halt");
 
   db.close();

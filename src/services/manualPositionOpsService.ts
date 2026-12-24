@@ -32,6 +32,7 @@ import {
 import { closePositionTool, preTradeRiskCheck } from "../tools/trading/tradeExecution";
 import { tradeExitContext } from "../quant/exitContext";
 import { nativeProtectionView } from "./nativeProtectionView";
+import { protectiveStopMatches } from "./protectiveStopDetails";
 import { quantEnvironment } from "../quant/environment";
 import {
   tryAcquireSymbolActionLock,
@@ -215,7 +216,7 @@ async function resolveMarketAndTick(
 }
 
 /**
- * 1. 修改加密仓位止盈/止损线（含一键保本、放宽止损高危拦截、保持默认后台自动管理、先挂新单再撤旧单零空窗）
+ * 1. 修改加密仓位止盈/止损线，分别报告本地保存与交易所止损核验结果。
  */
 export async function updateCryptoPositionProtection(
   params: {
@@ -373,7 +374,7 @@ export async function updateCryptoPositionProtection(
       if (isWideningStop) nextNote.midTermTrend4h.manualWidenedAt = nowIso;
     }
 
-    await db.execute({
+    const updated = await db.execute({
       sql: "UPDATE positions SET stop_loss = ?, profit_target = ?, breakeven_reanchor_flag = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
       args: [
         alignedStop,
@@ -384,35 +385,31 @@ export async function updateCryptoPositionProtection(
       ],
     });
 
-    // 先同步交易所原生止盈条件单 (TAKE_PROFIT_MARKET, closePosition=true)：
-    // 必须在 ensureNativeProtection 之前执行，避免清空止盈时 ensureNativeProtection 内部的反向同步将交易所旧止盈写回 DB 复活。
-    const tpSync = await syncNativeTakeProfitForContract(db, client, {
-      contract,
-      side,
-      takeProfitPrice: alignedTp,
-    });
-    const nativeTpSynced = tpSync.synced;
-    const nativeTpOrderId = tpSync.orderId;
-    const exchangeTpPrice = tpSync.triggerPrice;
-    const nativeTpWarning = tpSync.warning;
-
+    if (updated.rowsAffected !== 1) return { success: false, nativeSynced: false, message: "仓位已变化，保护线未更新" };
+    // Prioritize the stop. Skip automatic TP reverse sync so a cleared TP cannot be resurrected.
     let nativeSynced = false;
     let nativeStopOrderId: string | null = null;
     let exchangeStopPrice: number | null = null;
     let nativeWarning: string | undefined;
     try {
-      await ensureNativeProtection(db, client);
+      await ensureNativeProtection(db, client, { stopOnly: true });
+    } catch (err: any) {
+      nativeWarning = String(err?.message || err);
+      logger.warn(`人工改止损后原生保护同步警告 (${symbol}): ${nativeWarning}`);
+    }
+    try {
       const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
       const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
       const npState = nativeProtectionView(npKey, npRow.rows[0]?.value, quantEnvironment().id);
-      if (npState?.id) nativeStopOrderId = String(npState.id);
-      if (npState) {
-        exchangeStopPrice = Number(npState.price);
+      const actual = npState && await client.getProtectiveStop?.(contract, npState.id);
+      if (actual && actual.id === npState?.id && protectiveStopMatches(actual, { contract, side, price: Number(actual.triggerPrice) })) {
+        nativeStopOrderId = actual.id;
+        exchangeStopPrice = actual.triggerPrice;
       }
-      const tol = Math.max(tickSize > 0 ? tickSize * 0.55 : 0, alignedStop * 1e-4, 1e-8);
+      const tol = Math.max(tickSize * 0.49, alignedStop * Number.EPSILON * 4);
       if (exchangeStopPrice === null) {
         nativeSynced = false;
-        nativeWarning = `未能确认交易所已生效原生止损单（目标价 ${alignedStop}），请立即核查`;
+        nativeWarning ??= `未能确认交易所已生效原生止损单（目标价 ${alignedStop}），请立即核查`;
       } else if (Math.abs(exchangeStopPrice - alignedStop) > tol) {
         nativeSynced = false;
         nativeWarning = `交易所实际止损价 (${exchangeStopPrice}) 与目标止损价 (${alignedStop}) 不一致，请立即核查`;
@@ -423,13 +420,23 @@ export async function updateCryptoPositionProtection(
       nativeWarning = String(err?.message || err);
       logger.warn(`人工改止损后原生保护同步警告 (${symbol}): ${nativeWarning}`);
     }
+    const tpSync = await syncNativeTakeProfitForContract(db, client, {
+      contract,
+      side,
+      takeProfitPrice: alignedTp,
+    });
+    const nativeTpSynced = tpSync.synced;
+    const nativeTpOrderId = tpSync.orderId;
+    const exchangeTpPrice = tpSync.triggerPrice;
+    const nativeTpWarning = tpSync.warning;
     clearMonitoringCache(contract);
 
     const tpDesc = alignedTp
       ? ` · 止盈 ${alignedTp}${nativeTpSynced && nativeTpOrderId ? ` (交易所#${nativeTpOrderId})` : nativeTpWarning ? ` (交易所止盈警告: ${nativeTpWarning})` : ""}`
       : ` · 已清空止盈${nativeTpSynced ? " (已同步撤交易所止盈单)" : ""}`;
     const result = {
-      success: true,
+      success: nativeSynced,
+      localSaved: true,
       positionUid: params.positionUid,
       symbol,
       side,

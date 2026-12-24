@@ -5,13 +5,131 @@ import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
-import { pendingNativeProtections } from "../../src/services/nativeProtectionJournal";
-import { clearAccountHaltAfterReconciliation, latchAccountHalt } from "../../src/services/accountSafety";
+import { pendingNativeProtections, prepareNativeProtection } from "../../src/services/nativeProtectionJournal";
+import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
+import { nativeReductionReason, retryNativeReductions } from "../../src/services/nativeProtectionReduction";
+import { initQuantStorage } from "../../src/quant/storage";
+import { quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
+
+async function settledRecovery(url: string) {
+  let db = createClient({ url });
+  await db.executeMultiple(CREATE_TABLES_SQL);
+  await initQuantStorage(db);
+  await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
+    liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
+    VALUES('managed','binance','ETH','long',0.04,3000,3005,0,0,2,'101','2026-01-01','medium_term','llm_resting_limit',2900)`);
+  const contract = "ETH_USDT", environment = quantEnvironment().id;
+  const key = "safety:native_stop:ETH_USDT:long";
+  let qty = 0.04, posts = 0, cancels = 0, closes = 0, visible = false;
+  let submittedId = "";
+  const stop = stopDetails(contract, "801", "long", 2900);
+  const client: any = {
+    getPositions: async () => [{ contract: "BTC_USDT", positionSide: "LONG", size: 2 },
+      ...(qty ? [{ contract, size: qty, positionSide: "LONG", markPrice: 3005, entryPrice: 3000, leverage: 2 }] : [])],
+    getContractInfo: async () => ({ priceTick: 0.01 }),
+    getOpenOrders: async () => [], getOpenConditionalOrders: async () => [],
+    getProtectiveStop: async () => visible ? stop : null,
+    getProtectiveStopByClientId: async (_c: string, id: string) => visible && id === submittedId ? stop : null,
+    findProtectiveStop: async () => visible && stop.active ? stop : null,
+    cancelProtectiveStop: async () => { cancels++; },
+    placeProtectiveStop: async (_c: string, _side: string, price: number, id: string) => {
+      posts++;
+      if (posts === 1) {
+        assert.equal(price, 2900);
+        submittedId = id;
+        throw new Error("connection lost in flight");
+      }
+      throw new Error("Binance POST /fapi/v1/algoOrder failed: 400 (code -1111) Precision");
+    },
+  };
+  // Do not let the simulated external leg participate in protection installation.
+  const allPositions = client.getPositions;
+  client.getPositions = async () => (await allPositions()).slice(1);
+  // The exchange accepts the in-flight POST 1536ms after fill while the application is down.
+  const filledAt = Date.now();
+  await assert.rejects(ensureNativeProtection(db, client), /connection lost in flight/);
+  assert.equal((await pendingNativeProtections(db))[0].clientOrderId, submittedId);
+  db.close();
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, filledAt + 1536 - Date.now())));
+  visible = true;
+  db = createClient({ url });
+  await ensureNativeProtection(db, client);
+  assert.equal((await pendingNativeProtections(db)).length, 0);
+  await db.execute("UPDATE positions SET stop_loss=2910");
+  await assert.rejects(ensureNativeProtection(db, client), /保留旧止损/);
+  // Exercise the former 1161ms replacement gap independently of the initial placement delay.
+  assert.deepEqual([posts, cancels], [1, 0]);
+  db.close();
+  await new Promise(resolve => setTimeout(resolve, 1161));
+  db = createClient({ url });
+  await assert.rejects(ensureNativeProtection(db, client), /保留旧止损/);
+  assert.equal((await getAccountHalt(db))?.closeRequired, false);
+  assert.equal(JSON.parse(String((await db.execute({ sql:"SELECT value FROM system_config WHERE key=?",args:[key] })).rows[0].value)).price, 2900);
+  assert.deepEqual([posts, cancels], [1, 0]);
+  stop.active = false;
+  await assert.rejects(ensureNativeProtection(db, client), /-1111/);
+  assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key GLOB 'safety:native_rejection:*'")).rows.length, 1);
+  assert.equal((await pendingNativeProtections(db)).length, 0);
+  assert.equal((await getAccountHalt(db))?.reason, nativeReductionReason);
+  db.close(); db = createClient({ url });
+  await assert.rejects(ensureNativeProtection(db, client), /明确拒绝/);
+  assert.deepEqual([posts, cancels], [2, 0]);
+  client.getPositions = allPositions;
+  const reduce = () => retryNativeReductions(db, client, async owner => {
+    assert.deepEqual(owner, { positionUid: "managed", symbol: "ETH", side: "long" });
+    if (++closes === 1) throw Error("close failed before send");
+    qty = 0;
+    await db.execute("DELETE FROM positions");
+  });
+  qty = 0.05;
+  assert.equal(await reduce(), false);
+  qty = 0.04;
+  await db.execute("UPDATE positions SET source='exchange_manual'");
+  assert.equal(await reduce(), false);
+  assert.equal(closes, 0);
+  await db.execute("UPDATE positions SET source='llm'");
+  await assert.rejects(reduce(), /close failed/);
+  db.close(); db = createClient({ url });
+  assert(await reduce());
+  assert(await reduce());
+  assert.equal(closes, 2);
+  client.getPositions = async () => [];
+  await ensureNativeProtection(db, client);
+  // Simulate death immediately after the durable write, before POST.
+  visible = false;
+  await prepareNativeProtection(db, key, { contract, side:"long", environment,
+    pending: { clientOrderId: "before", price: 2910, createdAt: Date.now() } });
+  db.close(); db = createClient({ url });
+  await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
+  const now = new Date().toISOString();
+  await db.execute({ sql: `INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,
+    order_id,status,request_json,context_json,created_at,updated_at)
+    VALUES('close',?,'testnet','ETH','close','201','completed',?,?,?,?)`,
+    args:[environment, JSON.stringify({contract, reduceOnly:true, size:-0.04}),
+      JSON.stringify({position:{position_uid:"managed"}}), now, now] });
+  await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
+  await db.execute({sql: `INSERT INTO trades(order_id,symbol,side,position_uid,type,status,quantity,price,leverage,timestamp)
+    VALUES('201','ETH','long','managed','close','filled',0.04,3005,2,?)`,args:[now]});
+  await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
+  await new Promise(resolve => setTimeout(resolve, 1050));
+  for (const method of ["getOpenOrders", "getOpenConditionalOrders"]) {
+    client[method] = async () => [{ contract }];
+    await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
+    client[method] = async () => [];
+  }
+  await ensureNativeProtection(db, client);
+  assert.equal((await pendingNativeProtections(db)).length, 0);
+  assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:native_flat_audit:before'")).rows.length, 1);
+  assert.equal((await getAccountHalt(db))?.closeRequired, true);
+  assert.equal(posts, 2);
+  db.close();
+}
 
 async function main() {
   Object.assign(process.env, { EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_API_SECRET:"fixture",BINANCE_USE_TESTNET:"true",BINANCE_USE_WEBSOCKET:"false" });
   const folder=mkdtempSync(join(tmpdir(),"native-recovery-")),source=join(folder,"source.db"),file=join(folder,"test.db");
+  await settledRecovery(`file:${join(folder,"settled.db").replaceAll("\\","/")}`);
   const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();copyFileSync(source,file);
   let db=createClient({url:`file:${file.replaceAll("\\","/")}`});
   let sequence=0, quantity=1, loseResponse=true, visible=true, wrongContract=false, loseCancelResponse=false, hideAfterCancel=false, cancellations=0;

@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 import { quantEnvironment } from "../quant/environment";
+import { pendingQuantOrders } from "../quant/orderJournal";
+import { validateExchangePositions } from "../utils/positionStateUtils";
+import type { IExchangeClient } from "./exchangeClient";
 import type { ProtectiveStopDetails } from "./protectiveStopDetails";
 
 export const nativeProtectionPrefix = "safety:native_stop:";
@@ -136,6 +139,10 @@ export async function saveNativeProtection(db: Client, key: string, state: any, 
       throw new Error("原生保护提交日志缺失或归属不一致，保留待核对状态");
     statements.push({ sql: "UPDATE native_protection_intents SET order_id=COALESCE(?,order_id),status=?,updated_at=? WHERE client_id=? AND environment=?",
       args: [intent.id || null, status, Date.now(), intent.clientOrderId, quantEnvironment().id] });
+    if (status === "closed" && state.rejected?.clientOrderId === intent.clientOrderId)
+      statements.push(nativeProtectionStateWrite("safety:native_rejection:" + intent.clientOrderId, {
+        ...state.rejected, environment: row.environment, contract: row.contract, side: row.side, rejectedAt: Date.now(),
+      }));
   }
   await db.batch(statements, "write");
 }
@@ -183,4 +190,69 @@ export async function pendingNativeProtections(db: Pick<Client, "execute">, opti
     }
   }
   return pending;
+}
+
+/** Retire only an unidentified submission. Absence is never evidence of a rejected POST.
+ * Require two separated clean reconciliations, including a durable reduction receipt. */
+export async function retireFlatSubmission(db: Client, client: IExchangeClient, environment: string,
+    key: string, raw: string): Promise<boolean> {
+  const state = JSON.parse(raw);
+  const { contract, side, pending } = state;
+  if (!environment.startsWith("binance:") || state.environment !== environment || !state.cleanupPending ||
+      key !== nativeProtectionPrefix + contract + ":" + side || !/^[A-Z0-9]+_USDT$/.test(contract) ||
+      !["long","short"].includes(side) || state.id || state.retiredIds?.length || pending?.id ||
+      pending?.operation || !pending?.clientOrderId || !client.getOpenConditionalOrders) return false;
+  const symbol = contract.slice(0, -5);
+  const orders = await client.getOpenOrders(contract);
+  const conditional = await client.getOpenConditionalOrders(contract);
+  if (!Array.isArray(orders) || orders.length || !Array.isArray(conditional) || conditional.length) return false;
+  const fresh = await client.getPositions(2, { forceRefresh: true });
+  validateExchangePositions(fresh);
+  if (fresh.some(p => Number(p.size) !== 0 && (typeof p.contract !== "string" ||
+      !/^[A-Z0-9]+_USDT$/.test(p.contract) || p.contract === contract))) return false;
+  const tx = await db.transaction("write");
+  try {
+    const tables = new Set((await tx.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => r.name));
+    if (!tables.has("quant_order_intents") || (await pendingQuantOrders(tx, symbol)).length) return false;
+    if (tables.has("llm_resting_orders") && (await tx.execute({
+      sql: "SELECT 1 FROM llm_resting_orders WHERE symbol=? AND status IN ('open','preparing','uncertain')",
+      args: [symbol],
+    })).rows.length) return false;
+    const evidence = await tx.execute({
+      sql: `SELECT q.order_id,t.position_uid,t.quantity FROM quant_order_intents q JOIN native_protection_intents n ON q.environment=n.environment
+        JOIN trades t ON t.order_id=q.order_id AND t.symbol=q.symbol AND t.side=n.side
+          AND t.position_uid=json_extract(q.context_json,'$.position.position_uid')
+          AND t.type='close' AND t.status='filled' AND t.quantity>0
+        JOIN system_config s ON s.key=? AND s.value=?
+        WHERE n.client_id=? AND n.environment=? AND n.contract=? AND n.side=? AND n.price=?
+          AND n.status='submitted' AND n.order_id IS NULL AND q.symbol=? AND q.action='close'
+          AND q.status='completed' AND q.order_id IS NOT NULL
+          AND q.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ',n.created_at/1000.0,'unixepoch')
+          AND json_extract(q.request_json,'$.contract')=n.contract AND json_type(q.request_json,'$.reduceOnly')='true'
+          AND json_type(q.request_json,'$.size') IN ('integer','real')
+          AND json_extract(q.request_json,'$.size') * ? >= t.quantity - 1e-8
+          AND NOT EXISTS (SELECT 1 FROM positions WHERE symbol=q.symbol AND ABS(CAST(quantity AS REAL))>0)
+        ORDER BY q.created_at DESC LIMIT 1`,
+      args: [key, raw, pending.clientOrderId, environment, contract, side, pending.price, symbol, side === "long" ? -1 : 1],
+    });
+    const closeId = evidence.rows[0]?.order_id;
+    if (!closeId || quantEnvironment().id !== environment) return false;
+    const now = Date.now();
+    if (state.flatCheck?.closeId !== closeId) {
+      await tx.execute(nativeProtectionStateWrite(key, { ...state, flatCheck: { closeId, at: now } }));
+      await tx.commit();
+      return false;
+    }
+    if (!Number.isSafeInteger(state.flatCheck.at) || now - state.flatCheck.at < 1000) return false;
+    await tx.execute(nativeProtectionStateWrite("safety:native_flat_audit:" + pending.clientOrderId, {
+      environment, contract, side, pending, closeId, firstChecked: state.flatCheck.at, checkedAt: now,
+      positionUid: evidence.rows[0].position_uid, closedQuantity: evidence.rows[0].quantity,
+      reason: "unidentified_after_reduction", localQuantity: 0, exchangeQuantity: 0, orders: 0, conditional: 0,
+    }));
+    await tx.execute({ sql: "UPDATE native_protection_intents SET status='closed',updated_at=? WHERE client_id=?",
+      args: [now, pending.clientOrderId] });
+    await tx.execute({ sql: "DELETE FROM system_config WHERE key=? AND value=?", args: [key, raw] });
+    await tx.commit();
+    return true;
+  } finally { tx.close(); }
 }

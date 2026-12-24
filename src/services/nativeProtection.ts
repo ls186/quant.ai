@@ -21,7 +21,8 @@ import { pendingQuantOrders, type QuantOrderContext } from "../quant/orderJourna
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
-import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection } from "./nativeProtectionJournal";
+import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection, retireFlatSubmission } from "./nativeProtectionJournal";
+import { requestNativeReduction } from "./nativeProtectionReduction";
 import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
 
@@ -30,6 +31,10 @@ const logger = createLogger({ name: "native-protection", level: "info" });
 let maintenanceTail: Promise<void> = Promise.resolve();
 
 class MissingProtectionReceipt extends Error {}
+
+function missingBinanceStop(error: unknown) {
+  return error instanceof Error && error.message.startsWith("Binance GET /fapi/v1/algoOrder failed: 400 (code -2013)");
+}
 
 function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknown, side?: "long" | "short"): number | null {
   if (!rawIntentNote) return null;
@@ -244,8 +249,8 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
 }
 
 /** 每个交易所聚合方向使用全平灾难保护，逻辑仓的更紧退出由本地监控管理。 */
-export function ensureNativeProtection(db: Client, client: IExchangeClient): Promise<void> {
-  return runNativeProtectionCheck(db,client);
+export function ensureNativeProtection(db: Client, client: IExchangeClient, options?: { stopOnly?: boolean }): Promise<void> {
+  return runNativeProtectionCheck(db,client,undefined,options);
 }
 
 type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number; portfolioId?: string };
@@ -255,12 +260,13 @@ export function ensureOpeningNativeProtection(db: Client, client: IExchangeClien
   return runNativeProtectionCheck(db, client, opening);
 }
 
-export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>IExchangeClient),opening?:OpeningProtection):Promise<void>{
+export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>IExchangeClient),opening?:OpeningProtection,
+    options?: { stopOnly?: boolean }):Promise<void>{
   const task = maintenanceTail.then(async () => {
     let resolved:IExchangeClient;
     try{resolved=typeof client==="function"?client():client;}
     catch(error){throw new NativeProtectionError("client_initialization",undefined,error);}
-    await syncNativeProtection(db,resolved,opening);
+    await syncNativeProtection(db,resolved,opening,options?.stopOnly);
   }).catch(async error => {
     if (opening && error instanceof ProtectiveStopTriggerCrossedError) throw error;
     const failure=error instanceof NativeProtectionError?error:new NativeProtectionError("maintenance",undefined,error);
@@ -271,7 +277,7 @@ export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>I
   return task;
 }
 
-async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection): Promise<void> {
+async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection, stopOnly = false): Promise<void> {
   if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.cancelProtectiveStop) throw new Error("交易所未实现原生止损完整参数核验");
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
@@ -301,6 +307,9 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     assertEnvironment(state);
     if (state.pending.id) {
       const details = await client.getProtectiveStop!(state.contract, state.pending.id);
+      if (details && (details.id !== state.pending.id || details.contract !== state.contract ||
+          details.side !== state.side || typeof details.active !== "boolean"))
+        throw new Error("原生保护回执归属或状态不一致");
       if (state.pending.operation === "amend") {
         if (!details) throw new Error("原生止损改单结果待核对，保留原单标识");
         return details;
@@ -311,8 +320,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     if (!state.pending.clientOrderId || !client.getProtectiveStopByClientId)
       throw new Error("原生保护提交结果未知，当前交易所不能按客户端标识恢复；保留追踪，禁止重复提交");
     const details = await client.getProtectiveStopByClientId(state.contract, state.pending.clientOrderId);
-    if (!details) throw new Error("原生保护提交结果未知，保留追踪等待查询，禁止重复提交");
-    if (details.contract !== state.contract || !details.id) throw new Error("恢复保护单合约或编号不一致");
+    if (details === null) throw new MissingProtectionReceipt("原生保护提交结果未知，保留追踪等待查询，禁止重复提交");
+    if (!details || details.contract !== state.contract || !details.id || details.side !== state.side ||
+        typeof details.active !== "boolean" || (state.pending.id && details.id !== state.pending.id))
+      throw new Error("恢复保护单合约或编号不一致");
     assertEnvironment(state);
     state.pending.id = details.id;
     await saveNativeProtection(db, key, state, state.pending, "identified");
@@ -429,6 +440,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     let verifiedStop: { id: string; price: number; details: ProtectiveStopDetails } | undefined;
     let wroteExchange = false;
     let flatAfterTrigger = false;
+    let coverageAtRisk = false;
     const readWithTransientRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
       try {
         return await fn();
@@ -506,7 +518,9 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         if (retiredIds.length) { state.retiredIds = []; await save(); }
       };
       const confirmPending = async (details: ProtectiveStopDetails | null) => {
-        if (!details) throw new Error(`原生止损未确认生效: ${contract}:${state.pending.id}`);
+        if (!details) throw new MissingProtectionReceipt(`原生止损未确认生效: ${contract}:${state.pending.id}`);
+        if (details.id !== state.pending.id || details.contract !== contract || details.side !== side)
+          throw new Error("原生止损回执归属不一致");
         const frozenAmendmentSatisfied = state.pending.operation !== "amend" ||
           protectiveStopMatches(details, { contract, side, price: state.pending.price });
         if (!frozenAmendmentSatisfied || !protectiveStopMatches(details, { contract, side, price })) {
@@ -520,14 +534,16 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       };
       if (state.pending) {
         // A failed lookup keeps the ID durable and cannot create another order on the next cycle.
+        coverageAtRisk = !state.id && !state.pending.operation;
         const pending = await resolvePending(key, state);
-        if (pending?.active && state.pending.operation === "amend" &&
+        if (pending?.active && (state.pending.operation === "amend" || environment.startsWith("binance:")) &&
             protectiveStopMatches(pending,{contract,side,price:state.pending.price}) &&
             !protectiveStopMatches(pending,{contract,side,price})) {
-          // The prior amendment is confirmed. Retain coverage while advancing to the new risk target.
+          // A delayed receipt can prove the frozen price even after the local target changed.
           const intent=state.pending;
           state.id=pending.id; state.price=pending.triggerPrice;
           delete state.pending; await save(intent,"verified");
+          coverageAtRisk = false;
         } else {
           if (!pending || pending.active) { await confirmPending(pending); return; }
           const intent = state.pending;
@@ -535,6 +551,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         }
       }
       const current = state.id ? await readWithTransientRetry(() => client.getProtectiveStop!(contract, state.id)) : null;
+      if (current && (current.id !== state.id || current.contract !== contract || current.side !== side ||
+          typeof current.active !== "boolean")) throw new Error("原生止损回执归属或状态不一致");
       if (!opening && !wroteExchange && environment.startsWith("binance:") &&
           current && !current.active && (current.execution || current.unresolvedTrigger)) {
         if (current.id !== state.id || current.contract !== contract || current.side !== side ||
@@ -562,18 +580,14 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         if (!matchesStopShape)
           throw new Error("已有全仓条件单不符合止损保护要求，保留原单并暂停新增风险");
         if (!client.amendProtectiveStop) {
-          // On exchanges without atomic algo-stop amendment (Binance), safely cancel-and-replace ONLY our own
-          // previously verified tracked stop (state.id === existing.id); if user manually replaced/placed a valid
-          // protective stop directly on exchange (existing.id !== state.id), reverse-sync it to local instead of halting.
+          // Never withdraw the last full stop to attempt a non-atomic price change.
           if (state.id && existing.id === state.id) {
-            logger.info({ contract, side, oldId: existing.id, oldPrice: existing.triggerPrice, newPrice: price },
-              "交易所不支持原生止损改单，先撤回本系统已追踪旧止损后重建目标止损");
-            wroteExchange = true;
-            await cancel(contract, existing.id, side);
-            state.id = undefined;
-            state.price = undefined;
-            await save();
-            return false;
+            if (!opening && protectiveStopMatches(existing, { contract, side, price })) {
+              logger.warn({ contract, side, actual: existing.triggerPrice, target: price }, "保留更紧的原生止损，未执行非原子改价");
+              await accept(existing);
+              return true;
+            }
+            throw new Error(`交易所不支持原子改价，保留旧止损 ${existing.triggerPrice}，目标 ${price} 尚未生效`);
           }
           const markRef = Number(position.markPrice ?? position.currentPrice ?? position.entryPrice ?? 0);
           const triggerPx = Number(existing.triggerPrice || 0);
@@ -613,16 +627,37 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         await confirmPending(await client.getProtectiveStop!(contract, existing.id));
         return true;
       };
+      if (environment.startsWith("binance:") && current?.active) {
+        await adoptOrAmend(current);
+        return;
+      }
       if (client.findProtectiveStop && await adoptOrAmend(await client.findProtectiveStop(contract, side))) return;
+      if (environment.startsWith("binance:") && state.id && !current)
+        throw new MissingProtectionReceipt("原生止损尚不可见，禁止重复提交");
+      if (state.rejected) {
+        coverageAtRisk = true;
+        throw new Error("原生止损已明确拒绝，等待降险核对");
+      }
       assertEnvironment(state);
       state.environment = environment;
       state.pending = { clientOrderId: newNativeProtectionId(), price, createdAt: Date.now() };
       await prepareNativeProtection(db, key, state);
+      // Allow the existing client-ID recovery pass to resolve a lost response before escalating.
+      coverageAtRisk = false;
       assertEnvironment(state);
       let id: string;
       wroteExchange = true;
       try { id = await client.placeProtectiveStop!(contract, side, price, state.pending.clientOrderId); }
       catch (error) {
+        if (environment.startsWith("binance:") && error instanceof Error &&
+            error.message.startsWith("Binance POST /fapi/v1/algoOrder failed: 400 (code -1111)")) {
+          const rejected = state.pending;
+          coverageAtRisk = true;
+          state.rejected = { clientOrderId: rejected.clientOrderId, code: -1111, price };
+          delete state.pending;
+          await save(rejected, "closed");
+          throw error;
+        }
         if (!(error instanceof ProtectiveStopAlreadyExistsError) && !(error instanceof ProtectiveStopTriggerCrossedError) &&
             !(error instanceof ProtectiveStopPositionMissingError)) {
           // An interrupted POST can already be live. Never repeat it or adopt a different ID.
@@ -736,6 +771,11 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         : error;
       const failure=new NativeProtectionError("sync_position",contract,classifiedCause);
       await failed(`${contract}:${side}`, failure);
+      if (!opening && environment.startsWith("binance:") && !verifiedStop &&
+          (coverageAtRisk || error instanceof MissingProtectionReceipt || missingBinanceStop(error))) {
+        try { await requestNativeReduction(db, client, environment, contract, side); }
+        catch (cause) { await failed("reduction", new NativeProtectionError("reduction", contract, cause)); }
+      }
       try { await recordQuantProtection(db, checkedRows, { contract, side, startedAt, error: failure.message }); }
       catch (auditError) { await failed(`${contract}:${side}:audit`, new NativeProtectionError("protection_audit",contract,auditError)); }
     }
@@ -761,7 +801,14 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         await saveNativeProtection(db, String(row.key), stop);
         cleanupStateText = JSON.stringify(stop);
       }
-      if (stop.pending) await resolvePending(String(row.key), stop);
+      if (stop.pending) {
+        try { await resolvePending(String(row.key), stop); }
+        catch (error) {
+          if ((missingBinanceStop(error) || error instanceof MissingProtectionReceipt) &&
+              await retireFlatSubmission(db, client, environment, String(row.key), cleanupStateText)) continue;
+          throw error;
+        }
+      }
       const cleanupSide = stop.side === "long" || stop.side === "short" ? stop.side : undefined;
       for (const id of new Set<string>([stop.id, stop.pending?.id, ...(stop.retiredIds || [])].filter(Boolean))) await cancel(stop.contract, id, cleanupSide);
       if (stop.pending) {
@@ -848,7 +895,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     throw new AggregateError(failures.map(item => item.error),
       `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
   }
-  if (!opening) {
+  if (!opening && !stopOnly) {
     // 止损核验通过后非阻断同步所有加密在持仓位的交易所原生止盈条件单，失败仅告警绝不触发熔断
     await syncAllCryptoNativeTakeProfits(db, client).catch(() => {});
   }
