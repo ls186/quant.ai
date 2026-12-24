@@ -30,7 +30,24 @@ async function managedRemainder(db: Client, client: IExchangeClient, leg: Leg) {
       !row.opened_strategy || isExternalObserveOnlyPosition({ source: row.source,
         opened_strategy: row.opened_strategy, intent_note: row.intent_note }) ||
       !(Math.abs(Number(row.quantity) - Math.abs(Number(matching[0].size))) < 1e-8)) return;
-  return { symbol, side, positionUid: String(row.position_uid), entryId: String(row.entry_order_id) };
+  return { symbol, side, positionUid: String(row.position_uid), entryId: String(row.entry_order_id),
+    quantity: Math.abs(Number(matching[0].size)) };
+}
+
+/** The synchronous GTX fallback may act only on the same loss and ownership
+ * already recorded by protection maintenance, never on a general sync error. */
+export async function canCloseNativeRemainder(db:Client, client:IExchangeClient,
+    fill:{symbol:string;side:Leg["side"];positionUid?:string;quantity?:number}) {
+  if (!fill.positionUid || !(Number(fill.quantity)>0)) return false;
+  const key = prefix + fill.positionUid;
+  const row = (await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[key]})).rows[0];
+  if (!row || (await pendingQuantOrders(db,fill.symbol)).length) return false;
+  const target = JSON.parse(String(row.value));
+  if (target.positionUid !== fill.positionUid || target.contract !== fill.symbol + "_USDT" ||
+      target.side !== fill.side) return false;
+  const owner = await managedRemainder(db,client,target);
+  return owner?.positionUid === fill.positionUid && owner.entryId === target.entryId &&
+    Math.abs(owner.quantity - Number(fill.quantity)) < 1e-8 && target.environment === quantEnvironment().id;
 }
 
 // Bind the retry to one lifecycle. An account-wide sweep would also close unowned exchange legs.

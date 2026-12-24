@@ -313,12 +313,17 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   }
 
   const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
-  await latchAccountHalt(input.db, input.haltReason, true).catch((haltErr) => {
+  const scopedFill = input.haltReason.startsWith("resting_fill_protection_failed:") &&
+    quantEnvironment().exchange === "binance";
+  // Native maintenance escalates confirmed coverage loss on the affected leg.
+  // An unrelated failure or ambiguous ownership must not start an account sweep.
+  await latchAccountHalt(input.db, input.haltReason, !scopedFill).catch((haltErr) => {
     logger.error({ symbol: input.symbol, haltReason: input.haltReason, err: String(haltErr) }, "原生止损失败后持久化熔断异常");
   });
 
-  if (!input.allowEmergencyClose || !input.positionUid) {
-    logger.error({ symbol: input.symbol, positionUid: input.positionUid, err: errMsg }, "原生止损安装失败，账户已进入清仓保护");
+  if (!input.allowEmergencyClose || !input.positionUid || (scopedFill &&
+      !await (await import("./nativeProtectionReduction")).canCloseNativeRemainder(input.db,input.client,input))) {
+    logger.error({ symbol: input.symbol, positionUid: input.positionUid, err: errMsg }, "原生止损未核实，保留熔断及降险待办");
     return { protected: false, retried: maxRetries > 0, emergencyClosed: false, error: errMsg };
   }
 

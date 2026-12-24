@@ -255,11 +255,25 @@ async function restingGuard(url:string) {
   assert.equal((await getAccountHalt(db))?.closeRequired,false);
   assert.equal(stops.has("SOL_USDT"),false);
   assert.equal(stops.get("BTC_USDT")?.active,true);
+  const positions = client.getPositions;
+  client.getPositions = async () => (await positions()).map((p:any) =>
+    p.contract==="ETH_USDT" ? {...p,size:0.07} : p);
+  assert.equal((await guard()).protected,false);
+  assert.equal((await getAccountHalt(db))?.closeRequired,false);
+  assert.equal(closes,0);
   eth.closeAll = false;
+  assert.equal((await guard()).protected,false);
+  assert.equal((await getAccountHalt(db))?.closeRequired,false);
+  assert.equal(closes,0);
+  client.getPositions = positions;
   assert.equal((await guard()).protected,false);
   assert.equal(closes,1);
   assert.equal((await getAccountHalt(db))?.closeRequired,true);
   assert.equal((await getAccountHalt(db))?.reason,nativeReductionReason);
+  client.getPositions = async () => (await positions()).map((p:any) =>
+    p.contract==="ETH_USDT" ? {...p,size:0.07} : p);
+  assert.equal((await guard()).protected,false);
+  assert.equal(closes,1,"a stale reduction record cannot authorize closing mixed exposure");
   db.close();
 }
 
