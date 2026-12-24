@@ -1,3 +1,4 @@
+import { recheckOwnedClose } from "../../services/automaticCloseGuard";
 import { readReductionPositions } from "../../services/reductionPositions";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError, isCryptoRiskReadCode } from "../../services/cryptoRiskReads";
 import {dashboardDispatch,linkManualReceipt} from "../../api/manualReceipts";
@@ -5359,6 +5360,7 @@ export const closePositionTool = createTool({
         }
         if(await staleDecision(closeDbClient!))throw new OrderNotSubmittedError("decision_changed");
         await portfolioExitCheck.getStore()?.();
+        await recheckOwnedClose(positionUid,size);
         if(!dispatchContext.getStore())return;
         const block=await dispatchExecutionGuard(closeDbClient!);
         if(block)throw new OrderNotSubmittedError(block);

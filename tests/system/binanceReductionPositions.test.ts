@@ -103,7 +103,7 @@ const client = createExchangeClient();
 assert.ok(client instanceof BinanceClient);
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(db);
-await db.execute("INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon,stop_loss) VALUES('sol-live','SOL','long',2,100,101,50,2,2,'entry',datetime('now','-2 hours'),'medium_term','medium_term',95)");
+await db.execute("INSERT INTO positions(position_uid,exchange,opened_strategy,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon,stop_loss) VALUES('sol-live','binance','llm_resting_limit','SOL','long',2,100,101,50,2,2,'entry',datetime('now','-2 hours'),'medium_term','medium_term',95)");
 let qty = 2;
 let rows = () => [{ ...sol, positionAmt: String(qty) }, other];
 const orders: any[] = [], stops: any[] = [];
@@ -174,6 +174,33 @@ assert.ok(partial.success, JSON.stringify(partial));
 assert.equal(qty, 1);
 assert.equal(Number((await db.execute("SELECT quantity FROM positions WHERE position_uid='sol-live'")).rows[0].quantity), 1);
 const { closeAllPositions } = await import("../../src/scheduler/tradingLoop");
+// A second hedge leg is not part of the long remainder. A same-side surplus,
+// a reused lifecycle, or a changed side at dispatch must never authorize it.
+const { runOwnedClose, recheckOwnedClose } = await import("../../src/services/automaticCloseGuard");
+const owner = { symbol:"SOL", positionUid:"sol-live", side:"long" as const };
+const short = {...sol,positionSide:"SHORT",positionAmt:"-3"};
+rows = () => [...mixed(),short];
+assert.equal(await runOwnedClose(db,client,owner,async () => {
+  await recheckOwnedClose(owner.positionUid,-1);
+  await assert.rejects(recheckOwnedClose(owner.positionUid,1));
+  await assert.rejects(recheckOwnedClose(owner.positionUid,-2));
+  await db.execute("UPDATE positions SET entry_order_id='replacement' WHERE position_uid='sol-live'");
+  await assert.rejects(recheckOwnedClose(owner.positionUid,-1));
+  await db.execute("UPDATE positions SET entry_order_id='entry' WHERE position_uid='sol-live'");
+  await db.execute("UPDATE positions SET opened_at='2001-01-01 00:00:00' WHERE position_uid='sol-live'");
+  await assert.rejects(recheckOwnedClose(owner.positionUid,-1));
+  rows = () => [{...sol,positionAmt:"2"},short,other];
+  await assert.rejects(recheckOwnedClose(owner.positionUid,-1));
+  return true;
+}),true);
+assert.equal(await runOwnedClose(db,client,owner,async () => assert.fail("mixed exposure")),undefined);
+rows = () => [short,other];
+assert.equal(await runOwnedClose(db,client,owner,async () => assert.fail("opposite leg")),undefined);
+rows = mixed;
+await db.execute("UPDATE positions SET source='exchange_manual' WHERE position_uid='sol-live'");
+assert.equal(await closeAllPositions("mixed_exposure_fixture"), false);
+assert.equal(orders.length,1);
+await db.execute("UPDATE positions SET source='llm' WHERE position_uid='sol-live'");
 assert.equal(await closeAllPositions("mixed_exposure_fixture"), false, "BTCUSDC still prevents all-flat confirmation");
 assert.equal(qty, 0);
 assert.deepEqual(orders.map(p => [p.symbol, p.side, p.positionSide, p.quantity]), [
@@ -187,9 +214,31 @@ assert.equal(cancellations, 0, "an incomplete snapshot must not retire a stop");
 await checkEntry();
 await assert.rejects(client.getPositions(), UnsupportedBinanceExposure);
 
-// Also exercise the emergency sweep for a verified exchange leg without a local owner.
+// A newly observed exchange leg is not owned by the old halt, even if it
+// reuses the same contract. Keep explicit operator close coverage separately.
 qty = 2;
-assert.equal(await closeAllPositions("mixed_exposure_fixture"), false);
+for (let attempt=0; attempt<2; attempt++) {
+  assert.equal(await closeAllPositions("mixed_exposure_fixture"), false);
+  assert.equal(qty, 2);
+  assert.equal(orders.length, 2);
+}
+const review = (await db.execute("SELECT value FROM system_config WHERE key GLOB 'safety:last_unassigned_close:*'")).rows;
+assert.equal(review.length,1);
+assert.deepEqual(JSON.parse(String(review[0].value)).unassigned,[{contract:"SOL_USDT",side:"long",size:2}]);
+process.env.CLOSE_POSITION_PASSWORD="offline-close-fixture";
+const {createApiRoutes}=await import("../../src/api/routes");
+const app=createApiRoutes();
+const headers:Record<string,string>={"Content-Type":"application/json"};
+const request=()=>app.request("/api/close-position",{method:"POST",headers,
+  body:JSON.stringify({symbol:"SOL",side:"long",percentage:100})});
+assert.equal((await request()).status,403);
+assert.equal(qty,2);
+assert.equal(orders.length,2);
+const login=await app.request("/api/login",{method:"POST",headers,body:JSON.stringify({password:process.env.CLOSE_POSITION_PASSWORD})});
+assert.equal(login.status,200);
+headers.Authorization="Bearer "+String((await login.json() as any).token);
+const explicit=await request();
+assert.equal(explicit.status,200,await explicit.text());
 assert.equal(qty, 0);
 assert.equal(orders.length, 3);
 assert.deepEqual([orders[2].symbol, orders[2].side, orders[2].positionSide, orders[2].quantity], ["SOLUSDT", "SELL", "LONG", 2]);

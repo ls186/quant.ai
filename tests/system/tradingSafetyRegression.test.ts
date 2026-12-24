@@ -261,7 +261,7 @@ async function main() {
   assert.equal(getPositionStopLossThreshold("medium_term", 5, effective.stopLoss).threshold, -1);
   assert.equal(effective.monitoringConfig?.minHoldMs?.stopLoss, 0);
 
-  await db.execute({ sql: "INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon) VALUES('p2','BTC','long',5,100,100,50,0,5,'entry',?,'medium_term','medium_term')", args: [new Date().toISOString()] });
+  await db.execute({ sql: "INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon,exchange,opened_strategy) VALUES('p2','BTC','long',5,100,100,50,0,5,'entry',?,'medium_term','medium_term','binance','llm_resting_limit')", args: [new Date().toISOString()] });
   exchangeQty = 5; fill = 2;
   const { closeAllPositions } = await import("../../src/scheduler/tradingLoop");
   assert.equal(await closeAllPositions("test_account_exit"), false, "账户清仓必须等待残仓清零");

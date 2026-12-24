@@ -1,3 +1,4 @@
+import { runOwnedClose } from "../services/automaticCloseGuard";
 import { readReductionPositions } from "../services/reductionPositions";
 import {markUnavailable} from "../system/instrumentAvailability";
 import { observedFundingRate } from "../services/fundingRateHistory";
@@ -13,7 +14,7 @@ import {quantEnvironment} from '../quant/environment';
 import { filterOutTokenizedStockExchangePositions, readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { isPositionAutoManagePaused, quantHoldingHours } from "../quant/executionContext";
-import { inspectAndApplyAccountSafety, isAccountRiskReason, isNativeLegHalt, latchAccountHalt } from "../services/accountSafety";
+import { inspectAndApplyAccountSafety, isNativeLegHalt, latchAccountHalt } from "../services/accountSafety";
 import { binanceUsdtRiskEnabled } from "../services/binanceUsdtRisk";
 import { loadRuntimeLlmConfig } from "../agents/llmConfig";
 import { extractLlmUsage, extractCompletedStepUsage, normalizeLlmUsage } from "../utils/llmUsage";
@@ -1430,13 +1431,13 @@ function parseAlertsFromDecision(decisionText: string): Array<{symbol: string; p
 export async function closeAllPositions(reason: string): Promise<boolean> {
   const exchangeClient = createExchangeClient();
   const halt = await latchAccountHalt(dbClient, reason, true);
-  const managedOnly = quantEnvironment().exchange === "binance" &&
-    (halt.closeScope === "account" || isAccountRiskReason(halt.reason));
+  const closeOwned = (owner: {symbol:string; side:"long" | "short"; positionUid:string}) =>
+    runOwnedClose(dbClient,exchangeClient,owner,() =>
+      closePositionTool.execute!({ ...owner, percentage:100, force:true }));
   // Older versions persisted a fill-specific failure as an account sweep.
   // A restart must not turn that stale reason into authority over other legs.
   if (isNativeLegHalt(halt)) {
-    const reduced = await retryNativeReductions(dbClient, exchangeClient, owner =>
-      closePositionTool.execute!({ ...owner, percentage: 100, force: true }));
+    const reduced = await retryNativeReductions(dbClient, exchangeClient, closeOwned);
     if (!reduced || (await pendingNativeProtections(dbClient)).length || !exchangeClient.getOpenConditionalOrders) return false;
     // The scoped queue can be empty while a late stop has become visible again.
     // Do not sweep unrelated orders, but never certify an empty account from the queue alone.
@@ -1458,15 +1459,13 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
         if (typeof order?.contract !== "string" || !/^[A-Z0-9]+_USDT$/.test(order.contract)) throw new Error("账户清仓撤单缺少有效合约");
         // The recovery loop owns market reductions until the exchange reports a terminal order.
         if (order.is_reduce_only === true && order.order_type === "market") continue;
-        if (managedOnly) {
-          const id = exchangeIdentifier(order.id);
-          const owned = await dbClient.execute({sql:`SELECT 1 FROM llm_resting_orders WHERE environment=? AND contract=?
-            AND order_id=? AND status IN ('open','uncertain')
-            UNION ALL SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='open'`,
-            args:[quantEnvironment().id,order.contract,id,quantEnvironment().id,order.contract.slice(0,-5),id]});
-          if (!owned.rows.length) { ordersCleared = false; continue; }
-        }
-        await exchangeClient.cancelOrder(exchangeIdentifier(order.id), order.contract);
+        const id = exchangeIdentifier(order.id);
+        const owned = await dbClient.execute({sql:`SELECT 1 FROM llm_resting_orders WHERE environment=? AND contract=?
+          AND order_id=? AND status IN ('open','uncertain')
+          UNION ALL SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='open'`,
+          args:[quantEnvironment().id,order.contract,id,quantEnvironment().id,order.contract.slice(0,-5),id]});
+        if (!owned.rows.length) { ordersCleared = false; continue; }
+        await exchangeClient.cancelOrder(id, order.contract);
       }
       catch (error) { ordersCleared = false; logger.error("账户清仓撤单失败", error); }
     }
@@ -1482,46 +1481,18 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     }
   }
   const rows = await dbClient.execute("SELECT position_uid, symbol, side, source, opened_strategy, intent_note FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
-  const externalObserveKeys = new Set<string>();
   for (const row of rows.rows) {
     if (tokenizedSymbols.has(String(row.symbol))) continue;
     if (isExternalObserveOnlyPosition(row as any)) {
-      externalObserveKeys.add(`${String(row.symbol)}:${row.side === "short" ? "short" : "long"}`);
       continue;
     }
-    if (managedOnly) {
-      const symbol = String(row.symbol);
-      if (!row.position_uid || (await pendingQuantOrders(dbClient,symbol)).length) continue;
-      const { positions } = await readReductionPositions(exchangeClient);
-      validateExchangePositions(positions);
-      const legs = positions.filter(p => p.contract === symbol+"_USDT" && Number(p.size)!==0 &&
-        String(p.positionSide ?? p.posSide).toLowerCase() === row.side);
-      const local = await dbClient.execute({sql:`SELECT * FROM positions WHERE symbol=? AND side=?
-        AND ABS(CAST(quantity AS REAL))>0`,args:[symbol,row.side]});
-      if (legs.length!==1 || !local.rows.some(r=>r.position_uid===row.position_uid) ||
-          local.rows.some(r=>!r.position_uid || !r.entry_order_id || !r.opened_strategy || r.exchange!=="binance" ||
-            isExternalObserveOnlyPosition({source:r.source,opened_strategy:r.opened_strategy,intent_note:r.intent_note})) ||
-          !(Math.abs(local.rows.reduce((n,r)=>n+Math.abs(Number(r.quantity)),0) -
-            Number(legs[0].size)*(row.side==="long"?1:-1)) < 1e-8)) continue;
-    }
-    const result = await closePositionTool.execute!({ symbol: String(row.symbol), side: row.side === "short" ? "short" : "long", positionUid: row.position_uid ? String(row.position_uid) : undefined, percentage: 100, force: true });
-    if (!(result as any)?.success) logger.warn(`账户清仓保留重试: ${row.symbol} ${(result as any)?.message || "unknown"}`);
+    if (!row.position_uid || (row.side !== "long" && row.side !== "short") ||
+        (await pendingQuantOrders(dbClient,String(row.symbol))).length) continue;
+    const result = await closeOwned({symbol:String(row.symbol),side:row.side,positionUid:String(row.position_uid)});
+    if (!(result as any)?.success) logger.warn(`账户清仓保留重试: ${row.symbol} ${(result as any)?.message || "归属或余量未核实"}`);
   }
-  // 本地没有记录的交易所仓位也必须逐方向处理（但跳过外部观测仓与已归属美股仓）。
-  const { positions: remaining } = await readReductionPositions(exchangeClient);
-  validateExchangePositions(remaining);
-  for (const position of managedOnly ? [] : remaining) {
-    const size = Number(position.size);
-    if (!Number.isFinite(size) || size === 0) continue;
-    const symbol = String(position.contract).replace(/_USDT$/, "");
-    if (tokenizedSymbols.has(symbol)) continue;
-    const side = String(position.positionSide || position.posSide || "").toLowerCase() === "short" || size < 0 ? "short" : "long";
-    if (externalObserveKeys.has(`${symbol}:${side}`)) continue;
-    const local = await dbClient.execute({ sql: "SELECT COUNT(*) AS n FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
-    if (Number(local.rows[0]?.n) > 0) continue;
-    const result = await closePositionTool.execute!({ symbol, side, percentage: 100, force: true });
-    if (!(result as any)?.success) logger.warn(`交易所残仓保留重试: ${symbol} ${side}`);
-  }
+  // Remote-only positions still prevent an all-flat receipt. Never submit a
+  // symbol-only fallback, even for an unfamiliar or legacy halt reason.
   const finalOrders = await exchangeClient.getOpenOrders();
   if (!exchangeClient.getOpenConditionalOrders) throw new Error("交易所未支持条件单核验，不能确认账户清仓完成");
   const conditionalOrders = await exchangeClient.getOpenConditionalOrders();
@@ -1537,15 +1508,23 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   if (finalTokenized.legacyUnattributed) {
     logger.warn({ legacySymbols: finalTokenized.legacySymbols }, "账户清仓检测到旧版未归属美股仓记录，跳过阻断以避免清仓死循环");
   }
-  const managedExchangeRemaining = finalPositions.filter((p) => {
-    const size = Number(p.size);
-    if (!Number.isFinite(size) || size === 0) return false;
-    const sym = String(p.contract).replace(/_USDT$/, "");
-    const side = String(p.positionSide || p.posSide || "").toLowerCase() === "short" || size < 0 ? "short" : "long";
-    if (externalObserveKeys.has(`${sym}:${side}`)) return false;
-    if (finalTokenized.positions.some((tp) => tp.externalObserveOnly && tp.symbol === sym && tp.side === side)) return false;
-    return true;
-  }).length;
+  const remaining = finalPositions.filter(p => Number(p.size)!==0);
+  const managedExchangeRemaining = remaining.length;
+  const unassigned = remaining.filter(p => {
+    const symbol = String(p.contract).replace(/_USDT$/, "");
+    const side = Number(p.size)<0 ? "short" : "long";
+    return !finalTokenized.positions.some(t=>t.symbol===symbol && t.side===side) &&
+      !localRowsFinal.rows.some(r=>r.symbol===symbol && r.side===side);
+  }).map(p=>({contract:p.contract,size:Number(p.size),side:Number(p.size)<0?"short":"long"}));
+  if (unassigned.length) {
+    const key = "safety:last_unassigned_close:" + quantEnvironment().id;
+    const evidence = { reason:halt.reason, triggeredAt:halt.triggeredAt, unassigned,
+      pending:pendingOrders.map(o=>({symbol:o.symbol,action:o.action,status:o.status})) };
+    const written = await dbClient.execute({sql:`INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+      WHERE system_config.value<>excluded.value`,args:[key,JSON.stringify(evidence),new Date().toISOString()]});
+    if (written.rowsAffected) logger.warn(evidence,"清仓发现未归属余仓，等待订单恢复或人工核对，禁止按合约代平");
+  }
   const complete = allSupported && !finalTokenized.pending.length && managedTokenizedRemaining === 0 &&
     ordersCleared && finalOrders.length === 0 && conditionalOrders.length === 0 &&
     managedExchangeRemaining === 0 && managedLocalRemaining === 0 && pendingOrders.length === 0 && pendingProtection.length === 0;

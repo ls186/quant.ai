@@ -51,6 +51,13 @@ Object.assign(client, {
   getOrder: async (id: string) => ({ id, contract: "SOL_USDT", status: "filled", size: "-2", left: "0", filled: 2, fill_price: 101 }),
 });
 const cycle = () => replay.cycle(["account-safety"]);
+async function seedManagedLeg() {
+  const uid = "managed-sol-" + orderId;
+  await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,
+    current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,source,opened_strategy)
+    VALUES(?,'okx','SOL','long',2,100,101,55,2,2,?,datetime('now','-1 hour'),'ai','llm_resting_limit')`,
+    args:[uid,uid]});
+}
 replay.start();
 try {
   snapshot = { total: "1000", available: "900", unrealisedPnl: "0", okxUsdtEquityUpperBound: 10 };
@@ -145,6 +152,7 @@ try {
     assert.equal(getLatestLiveAccountRisk()?.currentEquity, 1000);
     assert.equal(orders.length, 0);
     batch = [low];
+    await seedManagedLeg();
     assert.equal((await parse()).okxUsdtEquityUpperBound, 10);
     await cycle();
     await cycle();
@@ -159,6 +167,9 @@ try {
   for (const invalid of [[full, full], [duplicateBtc]]) {
     batch = invalid;
     await latchAccountHalt(db, "preexisting", true);
+    await cycle();
+    assert.equal(orders.length, 0, "an old halt cannot authorize a remote-only position");
+    await seedManagedLeg();
     await cycle();
     await cycle();
     assert.equal((await getAccountHalt(db))?.reason, "preexisting");
@@ -202,6 +213,7 @@ try {
       assert.equal(getLatestAccountSnapshot(), null);
       assert.equal(orders.length, 0);
     }
+    await seedManagedLeg();
     snapshot = { ...partial, okxUsdtEquityUpperBound: 10 };
     await cycle();
     const halt = await getAccountHalt(db);
@@ -230,6 +242,10 @@ try {
   await cycle();
   await cycle();
   assert.equal((await getAccountHalt(db))?.reason, "existing_halt");
+  assert.equal(orders.length, 0);
+  await seedManagedLeg();
+  await cycle();
+  await cycle();
   assert.deepEqual(orders.map(o => [o.contract, o.reduceOnly, Number(o.size)]), [["SOL_USDT", true, -2]]);
   console.log("PASS existing halt continues liquidation");
 } finally {

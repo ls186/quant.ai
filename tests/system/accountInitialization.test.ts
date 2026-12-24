@@ -47,6 +47,13 @@ Object.assign(client, {
   getOrder: async (id: string) => ({ id, contract: "SOL_USDT", status: "filled", size: "-2", left: "0", filled: 2, fill_price: 101 }),
 });
 const cycle = () => replay.cycle(["account-safety"]);
+async function seedManagedLeg() {
+  const uid = "managed-sol-" + orderId;
+  await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,
+    current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,source,opened_strategy)
+    VALUES(?,'okx','SOL','long',2,100,101,55,2,2,?,datetime('now','-1 hour'),'ai','llm_resting_limit')`,
+    args:[uid,uid]});
+}
 const history = async () => (await db.execute("SELECT * FROM account_history ORDER BY id")).rows;
 replay.start();
 try {
@@ -64,6 +71,7 @@ try {
   assert.equal(orders.length, 0);
 
   const checkClose = async (reason: string) => {
+    await seedManagedLeg();
     await cycle();
     await cycle();
     assert.equal((await getAccountHalt(db))?.reason, reason);

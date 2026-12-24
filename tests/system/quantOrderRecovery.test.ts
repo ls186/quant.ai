@@ -57,6 +57,11 @@ if (!process.argv.includes("--entry-state")) {
   assert.equal((await pendingQuantOrders(f.db))[0].status, "uncertain");
   await assert.rejects(submitQuantOrder(f.db, f.client, f.id), /禁止重发/);
   await latchAccountHalt(f.db, "unknown_open_order:BTC");
+  assert.equal((await f.db.execute("SELECT 1 FROM positions")).rows.length,0);
+  const { ensureNativeProtection } = await import("../../src/services/nativeProtection");
+  await ensureNativeProtection(f.db, f.client);
+  assert.equal(f.counters().protection,1,"unbooked fill still receives its frozen protection");
+  assert.equal(f.counters().submits,1,"do not place another order against an unresolved fill");
   f.db.close(); f.db = createClient({ url: f.url });
   const result = await recoverQuantOrders(f.db, f.client);
   assert.equal(result[0].status, "completed", JSON.stringify(result));
