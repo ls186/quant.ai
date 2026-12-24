@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 import { quantEnvironment } from "../quant/environment";
-import { pendingQuantOrders } from "../quant/orderJournal";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import type { IExchangeClient } from "./exchangeClient";
 import type { ProtectiveStopDetails } from "./protectiveStopDetails";
@@ -250,6 +249,9 @@ export async function recordFlatSubmission(db: Client, client: IExchangeClient, 
   const tx = await db.transaction("write");
   try {
     const tables = new Set((await tx.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => r.name));
+    // orderJournal also loads position addition and native stop maintenance.
+    // Keep journal initialization independent of that execution graph.
+    const { pendingQuantOrders } = await import("../quant/orderJournal");
     if (!tables.has("quant_order_intents") || (await pendingQuantOrders(tx, symbol)).length) return false;
     if (tables.has("llm_resting_orders") && (await tx.execute({
       sql: "SELECT 1 FROM llm_resting_orders WHERE symbol=? AND status IN ('open','preparing','uncertain')",
