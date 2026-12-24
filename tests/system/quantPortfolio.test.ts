@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DEFAULT_QUANT_CONFIG, validateQuantConfig, type QuantSignal } from "../../src/quant/strategies";
 import { allocateQuantRisk, loadQuantLiveExposure, quantPaperDailyLoss, rankQuantCandidates } from "../../src/quant/portfolio";
 
+const wallClock = Date.now;
 async function main(){
   process.env.DATABASE_URL=`file:${join(mkdtempSync(join(tmpdir(),"quant-portfolio-")),"test.db").replaceAll("\\","/")}`;
   process.env.EXCHANGE="binance";process.env.BINANCE_USE_TESTNET="true";process.env.SCANNER_MARKET_DATA_SOURCE="binance_mainnet";
@@ -59,6 +60,11 @@ async function main(){
   assert.equal(nativeFallbackExp.length, 1);
   assert(nativeFallbackExp[0].risk > 1.0 && nativeFallbackExp[0].risk < 1.15, `expected wider native stop risk ~1.03, got ${nativeFallbackExp[0].risk}`);
   await db.execute("DELETE FROM positions");
+  // Keep the entire ranking/recheck sequence in one closed 15m bar. A real
+  // clock crossing the next bar during a book read expires a valid fixture.
+  // Funding replay requires each observation to be later than entry.
+  let clock = Date.parse("2026-06-15T08:00:01.000Z");
+  Date.now = () => clock++;
   const midnight=Math.floor((Date.now()+28800000)/86400000)*86400000-28800000;
   for(const [id,opened,closed,pnl] of [["old",midnight-1000,midnight+1000,-0.4],["new",midnight+2000,null,null]] as const)
     await db.execute({sql:"INSERT INTO quant_paper_positions(id,symbol,strategy,side,entry,stop,target,quantity,margin,opened_at,expires_at,fee_bps,slippage_bps,status,closed_at,pnl) VALUES(?,'BTC','volatility_breakout','long',100,99,102,2,20,?,?,5,2,?,?,?)",
@@ -145,4 +151,4 @@ async function main(){
   assert.equal(expanded.book.sampling.requestedDepth,100);assert(expanded.book.executionDepthUsdt>=expanded.config.minDepthUsdt);
   db.close();console.log("PASS portfolio allocation, contract exposure, daily cash budget, common ranking, cancelled batch and depth evidence");
 }
-main().then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});
+main().finally(()=>{Date.now = wallClock;}).then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});

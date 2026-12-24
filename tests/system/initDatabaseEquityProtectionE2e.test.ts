@@ -61,7 +61,7 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 
 	const { createClient } = await import("@libsql/client");
 	const { initDatabase } = await import("../../src/database/init");
-	const { createExchangeClient } = await import("../../src/services/exchangeClient");
+	const { createExchangeClient, resetExchangeClient } = await import("../../src/services/exchangeClient");
 	const { createApiRoutes } = await import("../../src/api/routes");
 	const { __riskCoordinatorReplay: replay, getLatestLiveAccountRisk } =
 		await import("../../src/scheduler/riskCoordinator");
@@ -69,6 +69,7 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 
 	const db = createClient({ url: targetDbUrl });
 	try {
+		resetExchangeClient();
 		await initDatabase({ exitOnError: false });
 
 		const historyCount = async () => Number((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n);
@@ -77,6 +78,8 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 		assert.equal(Number(stopLossRow.rows[0]?.value), 50, `${scenario}: stop loss must be 50`);
 		assert.equal(Number(drawdownRow.rows[0]?.value), 20, `${scenario}: drawdown threshold must be 20%`);
 
+		assert.equal(Number((await db.execute("SELECT COUNT(*) AS n FROM positions")).rows[0].n), 0);
+		assert.equal(await getAccountHalt(db), null);
 		let currentEquity = 600;
 		let qty = 2;
 		let orderId = 800;
@@ -305,6 +308,14 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 		} finally {
 			replay.stop();
 		}
+		if (scenario.startsWith("invalid-")) {
+			// Restore the empty account before the next initDatabase call. A
+			// leftover seed, halt or position must fail, never be silently cleared.
+			const removed = await db.execute({
+				sql: "DELETE FROM positions WHERE position_uid = ?", args: [`e2e-sol-long-${scenario}`],
+			});
+			assert.equal(removed.rowsAffected, 1);
+		}
 		console.log(`PASS initDatabase E2E [${scenario}]`);
 	} finally {
 		db.close();
@@ -319,21 +330,37 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 async function main() {
 	const arg = process.argv.find((item) => item.startsWith("--scenario="));
 	if (arg) {
-		const scenario = arg.slice("--scenario=".length) as ScenarioName;
-		await runScenario(scenario);
+		const names = arg.slice("--scenario=".length).split(",");
+		for (const name of names) {
+			const item = SCENARIOS.find(s => s.name === name);
+			assert.ok(item, "Unknown scenario");
+			if (item.initialBalance === undefined) delete process.env.INITIAL_BALANCE;
+			else process.env.INITIAL_BALANCE = item.initialBalance;
+			await runScenario(item.name);
+		}
 		return;
 	}
 
 	const selfPath = fileURLToPath(import.meta.url);
 	const tsxImport = import.meta.resolve("tsx");
-	for (const item of SCENARIOS) {
+	// Loading the full API graph dominates Windows startup. Share it only for
+	// invalid inputs, which never record equity or execute orders. Keep every
+	// history-changing case and the unset environment in its own process.
+	const invalid = SCENARIOS.filter(item => item.name.startsWith("invalid-"));
+	const groups = [
+		...SCENARIOS.filter(item => !item.name.startsWith("invalid-")).map(item => [item]),
+		invalid.slice(0, 5), invalid.slice(5),
+	];
+	for (const group of groups) {
+		const item = group[0];
+		const names = group.map(s => s.name).join(",");
 		const tempDir = mkdtempSync(join(tmpdir(), `quant-r8-init-e2e-${item.name}-`));
 		const dbUrl = `file:${join(tempDir, "test.db").replaceAll("\\", "/")}`;
 		try {
 			const childEnv = buildIsolatedChildEnv(tempDir, dbUrl, item.initialBalance);
 			const result = spawnSync(
 				process.execPath,
-				["--import", tsxImport, selfPath, `--scenario=${item.name}`],
+				["--import", tsxImport, selfPath, `--scenario=${names}`],
 				{
 					cwd: process.cwd(),
 					env: childEnv,
@@ -344,12 +371,11 @@ async function main() {
 			);
 			if (result.status !== 0) {
 				const details = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
-				throw new Error(`Scenario [${item.name}] failed (exit=${result.status}, signal=${result.signal}):\n${details}`);
+				throw new Error(`Scenario [${names}] failed (exit=${result.status}, signal=${result.signal}):\n${details}`);
 			}
-			const passLine = result.stdout
-				.split(/\r?\n/)
-				.find((line) => line.startsWith("PASS initDatabase E2E"));
-			console.log(passLine || `PASS initDatabase E2E [${item.name}]`);
+			const passed = result.stdout.split(/\r?\n/).filter(line => line.startsWith("PASS initDatabase E2E"));
+			assert.deepEqual(passed, group.map(s => `PASS initDatabase E2E [${s.name}]`));
+			for (const line of passed) console.log(line);
 		} finally {
 			try {
 				rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
