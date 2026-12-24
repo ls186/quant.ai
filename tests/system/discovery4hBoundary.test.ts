@@ -1,26 +1,49 @@
 import "./helpers/offlineTrading.mjs";
 import test from "node:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	pin4h,
 	trendView,
 	pinConfigured4h,
 } from "../../src/marketDiscovery/fourHourView";
 import { validateQuantConfig, retiredQuantPeriod } from "../../src/quant/strategies";
-test("restart, revocation, completion, late view and version isolation", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "t8-"));
-	const url = pathToFileURL(join(dir, "test.db")).href;
-	let db = createClient({ url });
-	t.after(async () => {
-		db.close();
-		await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+
+// libSQL detaches a native SQLite connection per transaction. Committing
+// ends the transaction but Windows may retain its file handle until GC.
+// Let the owning process finish before the parent removes the database.
+const child = process.argv[2] === "--check-persistence";
+if (child) {
+	const url = pathToFileURL(join(process.cwd(), "test.db")).href;
+	let db: ReturnType<typeof createClient> | undefined;
+	try {
+		await checkPersistence(() => (db = createClient({ url })));
+	} finally {
+		db?.close();
+	}
+	console.log("4h persistence verified");
+} else {
+	test("restart, revocation, completion, late view and version isolation", async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "t8-"));
+		t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
+		const { stdout } = await promisify(execFile)(process.execPath, [
+			"--import", import.meta.resolve("./helpers/safetyPreload.mjs"),
+			"--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url),
+			"--check-persistence",
+		], { cwd: dir, windowsHide: true });
+		assert.match(stdout, /^4h persistence verified$/m);
 	});
+}
+
+async function checkPersistence(open: () => ReturnType<typeof createClient>) {
+	let db = open();
 	const key = { environment: "paper", barClose: 14400000, version: "v1" };
 	const view = {
 		id: "snap",
@@ -75,7 +98,7 @@ test("restart, revocation, completion, late view and version isolation", async (
 		"ETH",
 	]);
 	db.close();
-	db = createClient({ url });
+	db = open();
 	assert.deepEqual(
 		await pin4h(db, key, ["BTC", "SOL", "ADA"], new Set(), {
 			...view,
@@ -99,8 +122,9 @@ test("restart, revocation, completion, late view and version isolation", async (
 		"UPDATE midterm_4h_views SET symbols='corrupt' WHERE scope='research'",
 	);
 	assert.deepEqual(await pin4h(db, key, available, new Set(), view), []);
-});
-test("retired live periods cannot generate new entries, saved settings remain readable", () => {
+}
+
+if (!child) test("retired live periods cannot generate new entries, saved settings remain readable", () => {
 	for (const timeframe of ["1m","5m"]) {
 		const old={mode:"multi",execution:"live",timeframe,strategies:[timeframe==="1m"?"minute_scalp":"range_reversion"]};
 		assert.throws(()=>validateQuantConfig(old),/退役/);
