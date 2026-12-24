@@ -87,6 +87,7 @@ export const safetySuites = {
     'quantFillReconciliation.test.ts',
     'quantFundingIntegrity.test.ts',
     'nativeProtectionRecovery.test.ts',
+    'accountEquityEvidence.test.ts',
     'nativeProtectionIsolation.test.ts',
     'nativeStopPartial.test.ts',
     'nativeExitRace.test.ts',

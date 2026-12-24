@@ -216,7 +216,7 @@ console.log(`PASS protected halt recovery: long/short and split positions, prese
 // Manual protected recovery refusal guards
 const manualRefusals = [
   "close_required", "expected_mismatch", "flat_exchange", "missing_stop", "extra_order",
-  "unmatched_local", "bad_equity", "retryable_read", "pending_exit",
+  "unmatched_local", "bad_equity", "unknown_equity", "retryable_read", "pending_exit",
 ];
 for (const scenario of manualRefusals) {
   const { db, client, remote } = await fixture();
@@ -232,6 +232,7 @@ for (const scenario of manualRefusals) {
       client.getPendingOrderRisk = async () => [...(await oldOrders()), { id: "99", contract: "XRP-USDT-SWAP", kind: "regular", reduceOnly: false }];
     }
     if (scenario === "unmatched_local") await db.execute("UPDATE positions SET quantity=4.1");
+    if (scenario === "unknown_equity") client.getFuturesAccount = async () => ({ total: null, unrealisedPnl: 0 });
     if (scenario === "bad_equity") client.getFuturesAccount = async () => ({ total: 1, unrealisedPnl: 0 });
     if (scenario === "retryable_read") client.getProtectiveStop = async () => { throw new ExchangeReadUnavailableError("503 fixture"); };
     if (scenario === "pending_exit") {

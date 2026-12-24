@@ -293,7 +293,7 @@ async function main() {
   client.getPositions = async () => exchangePositions().map(position => ({ ...position, contract: "ETH_USDT" }));
   const unrelated: any = await closePositionTool.execute!({ positionUid: "unrelated-close", percentage: 100, force: true });
   assert.equal(unrelated.success, true, "BTC 待记账期间 ETH 仍允许独立减仓");
-  assert.match((await checkAccountSafety(db, { total: 1000 }))?.reason || "", /^close_accounting_failed:BTC:/);
+  assert.match((await checkAccountSafety(db, { total: 1000, unrealisedPnl: 0 }))?.reason || "", /^close_accounting_failed:BTC:/);
   exchangeQty = btcRemaining;
   client.getPositions = btcPositions;
   const settledLegacy = await recoverQuantOrders(db, client);

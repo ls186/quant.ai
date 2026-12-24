@@ -224,9 +224,7 @@ export async function inspectAndApplyAccountSafety(db: Client, account: AccountS
       stopLossEquity: policy.stopLossEquity, maxLossUsdt: policy.maxLossUsdt,
     } };
   }
-  const equity = okx
-    ? exchangeDecimal(account.total, "OKX 账户余额") + exchangeDecimal(account.unrealisedPnl ?? 0, "OKX 未实现盈亏")
-    : Number(account.total) + Number(account.unrealisedPnl ?? 0);
+  const equity = exchangeDecimal(account.total, "账户余额") + exchangeDecimal(account.unrealisedPnl, "未实现盈亏");
   if (!Number.isFinite(equity)) throw new Error("账户权益无效，禁止增加风险");
   const { policy, warningThreshold, noNewThreshold } = await readAccountRiskPolicy(db);
   const basis = binanceUsdtRiskEnabled() ? "native_usdt" as const : "exchange_equity" as const;
@@ -310,6 +308,7 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
 
 export async function checkAccountSafety(db: Client, account: AccountSafetyInput): Promise<AccountHalt | null> {
   const { risk,halt } = await inspectAndApplyAccountSafety(db,account);
-  if (!halt && risk.status === "unavailable") throw new Error("USDT 风控证据未通过核验，禁止增加风险");
+  // Recovery compares the returned halt with its original value. Unknown equity cannot certify a pause as safe to clear.
+  if (!halt?.closeRequired && risk.status === "unavailable") throw new Error("USDT 风控证据未通过核验，禁止增加风险");
   return halt;
 }
