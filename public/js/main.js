@@ -2716,86 +2716,152 @@ class TradingMonitor {
     }
 
     // --- CORE DATA ---
+    parseFiniteNumber(value) {
+        if (value === null || value === undefined) return null;
+        if (typeof value === 'string' && value.trim() === '') return null;
+        const num = Number(value);
+        return Number.isFinite(num) ? num : null;
+    }
+
     async loadAccountData() {
         try {
             const data = await this.fetchJsonOnce('account', '/api/account', { timeoutMs: 8000, cacheMs: 1200 });
-            if (data.error) throw new Error('账户快照无效');
-            const totalVal = data.totalBalance + data.unrealisedPnl;
-            const initial = data.initialBalance || 10000; // Fallback
-            const pnl = totalVal - initial;
-            const pct = (pnl / initial) * 100;
+            if (!data || data.error) throw new Error('账户快照无效');
+            const toFinite = (value) => this.parseFiniteNumber(value);
             const summary = data.assetSummary || {};
-            const balance = data.dashboardBalance;
-            const equityCurrency = balance ? balance.equityCurrency : 'USDT';
+            const balance = data.dashboardBalance || null;
+            const totalBalance = toFinite(data.totalBalance);
+            const isUplMissing = data.uplMissing === true
+                || data.unrealisedPnl === undefined
+                || data.unrealisedPnl === null
+                || (typeof data.unrealisedPnl === 'string' && data.unrealisedPnl.trim() === '');
+            const unrealisedPnl = isUplMissing ? null : toFinite(data.unrealisedPnl);
+            const availableBalance = toFinite(data.availableBalance ?? balance?.availableBalanceUsdt);
+            const walletBalanceUsdt = toFinite(balance?.walletBalanceUsdt ?? data.walletBalanceUsdt);
+            const positionMargin = toFinite(summary.positionMargin ?? data.positionMargin);
+            const summaryEquity = toFinite(summary.equity);
+            const computedEquity = summaryEquity !== null
+                ? summaryEquity
+                : (totalBalance !== null
+                    ? (unrealisedPnl !== null ? totalBalance + unrealisedPnl : (isUplMissing ? totalBalance : null))
+                    : null);
+            const isExplicitlyUnknown = data.equityStatus === 'unknown' || data.equityVerified === false;
+            const equityCurrency = isExplicitlyUnknown
+                ? null
+                : (balance ? (balance.equityCurrency || null) : (computedEquity !== null ? 'USDT' : null));
+            const equityVerified = !isExplicitlyUnknown && computedEquity !== null && Boolean(equityCurrency);
+            const equity = equityVerified ? computedEquity : null;
+
             const walletMetric = document.getElementById('account-wallet-metric');
-            if (walletMetric) walletMetric.hidden = !balance;
+            if (walletMetric) walletMetric.hidden = !balance && walletBalanceUsdt === null;
             const walletValue = document.getElementById('account-wallet-usdt');
             if (walletValue) {
-                const usdt = balance?.walletBalanceUsdt;
-                walletValue.textContent = Number.isFinite(usdt) ? usdt.toFixed(2) : '--';
-                walletValue.title = Number.isFinite(usdt) ? `${usdt} USDT` : '';
+                walletValue.textContent = walletBalanceUsdt !== null ? walletBalanceUsdt.toFixed(2) : '--';
+                walletValue.title = walletBalanceUsdt !== null ? `${walletBalanceUsdt} USDT` : '';
             }
             QuantI18n.bind(document.getElementById('account-equity-label'), equityCurrency === 'USD' ? '折算权益' : '账户权益');
-            this.setTxt('account-equity-unit', equityCurrency || '--');
-            this.setTxt('account-value', equityCurrency ? `$${totalVal.toFixed(2)}` : '--');
-            this.setTxt('available-balance', `$${data.availableBalance.toFixed(2)}`);
+            this.setTxt('account-equity-unit', equityVerified && equityCurrency ? equityCurrency : '--');
+            this.setTxt('account-value', equityVerified && equity !== null ? `$${equity.toFixed(2)}` : '--');
+            this.setTxt('available-balance', availableBalance !== null ? `$${availableBalance.toFixed(2)}` : '--');
             const upnlEl = document.getElementById('unrealised-pnl');
             if (upnlEl) {
-                upnlEl.textContent = (data.unrealisedPnl >= 0 ? '+' : '') + `$${data.unrealisedPnl.toFixed(2)}`;
-                upnlEl.style.color = data.unrealisedPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
-                upnlEl.style.textShadow = data.unrealisedPnl >= 0 ? 'var(--text-glow)' : 'none';
+                if (unrealisedPnl !== null) {
+                    upnlEl.textContent = (unrealisedPnl >= 0 ? '+' : '') + `$${unrealisedPnl.toFixed(2)}`;
+                    upnlEl.style.color = unrealisedPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+                    upnlEl.style.textShadow = unrealisedPnl >= 0 ? 'var(--text-glow)' : 'none';
+                } else {
+                    upnlEl.textContent = '--';
+                    upnlEl.style.color = '';
+                    upnlEl.style.textShadow = 'none';
+                }
             }
+            const initial = toFinite(data.initialBalance);
+            const returnPercent = toFinite(data.returnPercent);
+            const hasExplicitNullReturn = data.returnPercent === null || data.initialBalanceSource === 'none';
+            let pct = null;
+            if (equityVerified && equity !== null && !hasExplicitNullReturn) {
+                if (returnPercent !== null) {
+                    pct = returnPercent;
+                } else if (data.returnPercent === undefined && initial !== null && initial > 0) {
+                    pct = ((equity - initial) / initial) * 100;
+                }
+            }
+            if (pct !== null && Math.abs(pct) < 1e-12) pct = 0;
             const changeEl = document.getElementById('value-change');
-            if(changeEl) changeEl.innerHTML = `<span style="color:${pnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)'}">${pnl>=0?'+':''}${pct.toFixed(2)}%</span>`;
-            const positionMargin = Number(summary.positionMargin ?? data.positionMargin ?? 0);
-            const equity = Number(summary.equity ?? totalVal);
-            const marginUsage = Number(summary.marginUsagePercent ?? (equity > 0 ? (positionMargin / equity) * 100 : 0));
-            const allocationBase = Math.max(0, Number(data.availableBalance || 0) + positionMargin);
-            const marginRatio = allocationBase > 0 ? (positionMargin / allocationBase) * 100 : 0;
-            const cashRatio = Math.max(0, 100 - marginRatio);
-            this.setTxt('asset-margin-used', `$${positionMargin.toFixed(2)}`);
-            this.setTxt('asset-margin-usage', `资金使用率 ${marginUsage.toFixed(1)}%`);
-            this.setTxt('asset-cash-ratio', `${cashRatio.toFixed(0)}%`);
-            this.setTxt('asset-margin-ratio', `${marginRatio.toFixed(0)}%`);
+            if (changeEl) {
+                if (pct !== null && Number.isFinite(pct)) {
+                    changeEl.innerHTML = `<span style="color:${pct >= 0 ? 'var(--neon-green)' : 'var(--neon-red)'}">${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%</span>`;
+                } else {
+                    changeEl.textContent = '--';
+                }
+            }
+            const rawMarginUsage = toFinite(summary.marginUsagePercent);
+            const displayMarginUsed = equityVerified ? positionMargin : null;
+            const marginUsage = equityVerified && equity !== null
+                ? (rawMarginUsage !== null
+                    ? rawMarginUsage
+                    : (positionMargin !== null ? (equity > 0 ? (positionMargin / equity) * 100 : 0) : null))
+                : null;
+            const allocationKnown = equityVerified && availableBalance !== null && positionMargin !== null;
+            const allocationBase = allocationKnown ? Math.max(0, availableBalance + positionMargin) : null;
+            const marginRatio = allocationKnown ? (allocationBase > 0 ? (positionMargin / allocationBase) * 100 : 0) : null;
+            const cashRatio = allocationKnown ? (allocationBase > 0 ? Math.max(0, 100 - marginRatio) : 0) : null;
+            this.setTxt('asset-margin-used', displayMarginUsed !== null ? `$${displayMarginUsed.toFixed(2)}` : '--');
+            this.setTxt('asset-margin-usage', marginUsage !== null ? `资金使用率 ${marginUsage.toFixed(1)}%` : '--');
+            this.setTxt('asset-cash-ratio', cashRatio !== null ? `${cashRatio.toFixed(0)}%` : '--');
+            this.setTxt('asset-margin-ratio', marginRatio !== null ? `${marginRatio.toFixed(0)}%` : '--');
             const cashFill = document.getElementById('asset-cash-fill');
             const marginFill = document.getElementById('asset-margin-fill');
-            if (cashFill) cashFill.style.width = `${Math.max(0, Math.min(100, cashRatio))}%`;
-            if (marginFill) marginFill.style.width = `${Math.max(0, Math.min(100, marginRatio))}%`;
-            this.setAssetChange('asset-change-24h', equityCurrency ? summary.dayChange : null);
-            this.setAssetChange('asset-change-7d', summary.weekChange);
+            if (cashFill) cashFill.style.width = cashRatio !== null ? `${Math.max(0, Math.min(100, cashRatio))}%` : '0%';
+            if (marginFill) marginFill.style.width = marginRatio !== null ? `${Math.max(0, Math.min(100, marginRatio))}%` : '0%';
+            this.setAssetChange('asset-change-24h', equityVerified ? summary.dayChange : null);
+            this.setAssetChange('asset-change-7d', equityVerified ? summary.weekChange : null);
+            const isHistoryFallback = data.source === 'history' || (Boolean(data.stale) && data.source !== 'unavailable');
             const changeCaption = document.getElementById('asset-change-24h-caption');
             if (changeCaption) {
                 const change = summary.dayChange;
                 const reasons = { insufficient_history: '历史不足 24 小时', reference_gap: '24 小时前记录缺失', invalid_reference: '历史基准无效', invalid_account: '账户数据无效' };
-                const caption = change?.available
+                const caption = equityVerified && change?.available
                     ? (equityCurrency === 'USD' ? 'USD 折算权益差' : '滚动权益差 · 非平仓盈亏')
-                    : (reasons[change?.reason] || '暂无可用对比数据');
-                QuantI18n.bind(changeCaption, t => t(caption) + (data.stale ? t(' · 历史快照') : ''));
+                    : (reasons[change?.reason] || (!equityVerified ? '账户数据无效' : '暂无可用对比数据'));
+                QuantI18n.bind(changeCaption, t => t(caption) + (isHistoryFallback ? t(' · 历史快照') : ''));
             }
-            const drawdownPercent = summary.nativeDrawdown ? summary.nativeDrawdown.percent : Number(summary.drawdownPercent || 0);
+            const rawDrawdown = summary.nativeDrawdown ? summary.nativeDrawdown.percent : summary.drawdownPercent;
+            const drawdownPercent = equityVerified ? toFinite(rawDrawdown) : null;
             const drawdownEl = document.getElementById('asset-drawdown');
             if (drawdownEl) {
-                drawdownEl.textContent = Number.isFinite(drawdownPercent) ? `${drawdownPercent.toFixed(2)}%` : '--';
-                drawdownEl.style.color = drawdownPercent >= 10 ? 'var(--neon-red)' : drawdownPercent >= 5 ? 'var(--neon-yellow)' : 'var(--text-main)';
+                drawdownEl.textContent = drawdownPercent !== null ? `${drawdownPercent.toFixed(2)}%` : '--';
+                drawdownEl.style.color = drawdownPercent === null
+                    ? 'var(--text-main)'
+                    : drawdownPercent >= 10 ? 'var(--neon-red)' : drawdownPercent >= 5 ? 'var(--neon-yellow)' : 'var(--text-main)';
             }
             QuantI18n.bind(document.getElementById('asset-drawdown-caption'), summary.nativeDrawdown ? '相对 USDT 风控峰值' : '相对历史峰值');
             const riskMeter = document.getElementById('asset-risk-meter');
             if (riskMeter) {
-                const riskPos = Number(summary.riskPositionPercent || 0);
-                riskMeter.style.setProperty('--risk-pos', `${Math.max(0, Math.min(100, riskPos)).toFixed(1)}%`);
+                const riskPos = equityVerified ? toFinite(summary.riskPositionPercent) : null;
+                riskMeter.style.setProperty('--risk-pos', riskPos !== null ? `${Math.max(0, Math.min(100, riskPos)).toFixed(1)}%` : '0%');
             }
-            const stopLoss = Number(summary.accountStopLossUsdt || 0);
-            const takeProfit = Number(summary.accountTakeProfitUsdt || 0);
-            const distanceToStop = Number(summary.distanceToStopLoss || 0);
-            this.setTxt('asset-risk-stop', `止损 ${stopLoss > 0 ? stopLoss.toFixed(0) : '--'}`);
-            this.setTxt('asset-risk-current', `当前 ${Number.isFinite(equity) ? equity.toFixed(0) : '--'}`);
-            this.setTxt('asset-risk-take', `止盈 ${takeProfit > 0 ? takeProfit.toFixed(0) : '--'}`);
+            const stopLoss = toFinite(summary.accountStopLossUsdt);
+            const takeProfit = toFinite(summary.accountTakeProfitUsdt);
+            const distanceToStop = equityVerified ? toFinite(summary.distanceToStopLoss) : null;
+            this.setTxt('asset-risk-stop', `止损 ${stopLoss !== null && stopLoss > 0 ? stopLoss.toFixed(0) : '--'}`);
+            this.setTxt('asset-risk-current', `当前 ${equityVerified && equity !== null ? equity.toFixed(0) : '--'}`);
+            this.setTxt('asset-risk-take', `止盈 ${takeProfit !== null && takeProfit > 0 ? takeProfit.toFixed(0) : '--'}`);
             const riskDistanceEl = document.getElementById('asset-risk-distance');
             if (riskDistanceEl) {
-                riskDistanceEl.textContent = Number.isFinite(distanceToStop) ? `距止损 ${distanceToStop.toFixed(2)}` : '--';
-                riskDistanceEl.style.color = distanceToStop <= 0 ? 'var(--neon-red)' : distanceToStop <= Math.max(100, equity * 0.05) ? 'var(--neon-yellow)' : 'var(--neon-green)';
+                riskDistanceEl.textContent = distanceToStop !== null ? `距止损 ${distanceToStop.toFixed(2)}` : '--';
+                riskDistanceEl.style.color = distanceToStop === null
+                    ? ''
+                    : distanceToStop <= 0
+                        ? 'var(--neon-red)'
+                        : distanceToStop <= Math.max(100, (equity ?? 0) * 0.05)
+                            ? 'var(--neon-yellow)'
+                            : 'var(--neon-green)';
             }
-            QuantI18n.bind(document.getElementById('dashboard-account-status'), data.stale ? '正在展示历史账户快照，实时数据待核验。' : '');
+            const statusText = isHistoryFallback
+                ? '正在展示历史账户快照，实时数据待核验。'
+                : (!equityVerified ? '账户数据无效' : '');
+            QuantI18n.bind(document.getElementById('dashboard-account-status'), statusText);
         } catch {
             QuantI18n.bind(document.getElementById('dashboard-account-status'), '账户数据读取失败；已有数据可能过期。');
         }
@@ -5701,7 +5767,9 @@ class TradingMonitor {
         el.style.color = usdt >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
         const formatTime = value => new Date(value).toLocaleString(document.documentElement.lang, { timeZone: 'Asia/Shanghai', hour12: false });
         if (change.referenceAt && change.observedAt) {
-            el.title = `权益差：账户权益减去历史权益，含浮盈亏、手续费、资金费和资金转入转出。随滚动窗口变化，不等于平仓收益。\n基准：${formatTime(change.referenceAt)}（北京时间） / ${Number(change.referenceEquity).toFixed(2)} USDT\n账户快照：${formatTime(change.observedAt)}（北京时间）`;
+            const refEq = this.parseFiniteNumber(change.referenceEquity);
+            const refText = refEq !== null ? `${refEq.toFixed(2)} USDT` : '--';
+            el.title = `权益差：账户权益减去历史权益，含浮盈亏、手续费、资金费和资金转入转出。随滚动窗口变化，不等于平仓收益。\n基准：${formatTime(change.referenceAt)}（北京时间） / ${refText}\n账户快照：${formatTime(change.observedAt)}（北京时间）`;
         }
     }
     // 中文注释：运维面板状态值统一设置文案、悬浮完整值与健康态颜色。

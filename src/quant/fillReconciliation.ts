@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import type { Client } from "@libsql/client";
 import type { ExecutionFill, ExecutionFillRange } from "../services/executionFills";
 import { latchAccountHalt } from "../services/accountSafety";
@@ -157,7 +158,9 @@ export async function settleOwnedPositionChange(input: {
         {db,environment:environment.id,symbol});
     if (closes.some(t => !byOrder.has(String(t.order_id))) || new Set(closes.map(t => String(t.order_id))).size !== closes.length)
       throw new Error("本地平仓记录存在无凭据订单或重复记录");
-    const fresh = await client.getPositions(2, { forceRefresh: true });
+    const fresh = input.expectedOrder?.type === "close"
+      ? await readExitContractPositions(client, contract)
+      : await client.getPositions(2, { forceRefresh: true });
     validateExchangePositions(fresh);
     const freshSize = fresh.filter(p => symbolOf(p) === symbol &&
       (String(p.positionSide || p.posSide || "").toLowerCase() === "short" || Number(p.size) < 0 ? "short" : "long") === side)
@@ -302,7 +305,9 @@ export async function settleOwnedConfirmedOrder(input: {
     if (context?.positionPool || context?.emergencyPool)
       return settlePositionPoolClose(input.dbClient, input.exchangeClient, intents[0] as unknown as QuantOrderIntent, input.order.id, input.order.quantity);
   }
-  const fresh = await input.exchangeClient.getPositions(2, { forceRefresh: true });
+  const fresh = input.order.type === "close"
+    ? await readExitContractPositions(input.exchangeClient, `${input.position.symbol}_USDT`)
+    : await input.exchangeClient.getPositions(2, { forceRefresh: true });
   validateExchangePositions(fresh);
   const remaining = fresh.filter(p => symbolOf(p) === input.position.symbol &&
     (String(p.positionSide || p.posSide || "").toLowerCase() === "short" || Number(p.size) < 0 ? "short" : "long") === input.position.side)

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased] — 1.2
+
+- [升级与回滚](docs/UPGRADE_1_2_ZH.md)涉及账户历史表迁移。空账本取消默认本金，旧库保留历史和风控状态，未核实权益与缺失浮盈不再按零展示。
+- Binance、OKX、Gate 的持仓快照、合约规格与[预算](docs/v1.2-position-budget.md)校验覆盖新增风险入口，保留可信减仓与紧急平仓恢复路径。
+- WebSocket 订阅与取消订阅校验回执，合并并限速控制帧。补齐扫描器保留索引及交易安全回归。
+- Google 登录通过固定公钥来源验证 RS256 签名。示例环境默认使用 Binance 测试网，已有配置需自行核对。
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

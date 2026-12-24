@@ -116,7 +116,7 @@ export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:
     `CREATE TABLE IF NOT EXISTS scanner_report_gates(
       id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, gate_id TEXT NOT NULL, action TEXT NOT NULL,
       reason_code TEXT NOT NULL, symbol TEXT, signal_id TEXT, metadata_json TEXT)`,
-    "CREATE INDEX IF NOT EXISTS idx_report_gates_time ON scanner_report_gates(julianday(created_at))",
+    "CREATE INDEX IF NOT EXISTS idx_retention_scanner_report_gates ON scanner_report_gates(julianday(created_at))",
     {sql:`DELETE FROM scanner_report_gates WHERE id IN (SELECT id FROM scanner_report_gates
       WHERE julianday(created_at)<julianday(?) ORDER BY julianday(created_at) LIMIT ?)`,args:[cutoff,config.batchSize*2]},
     {sql:`INSERT OR REPLACE INTO scanner_report_gates(id,created_at,gate_id,action,reason_code,symbol,signal_id,metadata_json)
@@ -206,7 +206,7 @@ export async function cleanupRetainedData(
     if (!tables.has(policy.table)) continue;
     const days = validated.tableDays?.[policy.table] ?? (policy.group === 'gate' ? validated.gateDays! : policy.group === 'process' ? validated.processDays : validated.evaluationDays);
     if (days === 0) continue;
-    if (policy.group === 'gate' && !(await gateSchemaSupported(db))) continue;
+    if (policy.table === 'scanner_gate_events' && !(await gateSchemaSupported(db))) continue;
     const entry: RetentionResult['tables'][number] = { table: policy.table, deletedCount: 0 };
     result.tables.push(entry);
     try {
@@ -215,7 +215,7 @@ export async function cleanupRetainedData(
       };
       requireIndex(`idx_retention_${policy.table}`);
       const guards: string[] = [policy.guard];
-      if (policy.group === 'gate') {
+      if (policy.table === 'scanner_gate_events') {
         for (const [table] of marketReferences) if (tables.has(table)) requireIndex('idx_retention_ref_'+table);
         guards.push(gateReferences(tables));
       }

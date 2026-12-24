@@ -1,3 +1,4 @@
+import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { midTermEntryBudget } from "./midTermEntryBudget";
 import { assertFreshMidTermEntry, readMidTermOpeningFills } from "./midTermEntryGuard";
 import { assertEntryAuthorized } from "./instrumentEntryGuard";
@@ -1382,7 +1383,7 @@ interface KeltnerEntryExecResult {
  * Execute a protected IOC breakout entry for the 4H Keltner Breakout engine on Binance USDT-M,
  * record position + trade atomically, and immediately attach a native exchange STOP_MARKET.
  */
-async function executeMidTerm4hKeltnerEntry(
+export async function executeMidTerm4hKeltnerEntry(
   input: {
     symbol: string;
     setup: MidTerm4hKeltnerSetupResult;
@@ -1427,15 +1428,14 @@ async function executeMidTerm4hKeltnerEntry(
     }
     admission = await acquireAdmission(db, "4h");
     await admission.check();
-    if (typeof client.getFuturesAccount === "function") {
-      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
-    }
+    const { account } = await readCryptoRiskAccount(() => client.getFuturesAccount());
+    await assertAccountRiskIncreaseAllowed(db, async () => account);
     const quoteRequestedAt = Date.now();
     const [contractInfo, book, livePositions, activeResting] = await Promise.all([
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
-      client.getPositions(2, { forceRefresh: true }),
-      getActiveLlmRestingOrders(db).catch(() => []),
+      readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
+      readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(db)),
     ]);
 
     if (livePositions.some((p: any) => normalizeSymbol(String(p.contract || p.symbol || "")) === symbol && Math.abs(Number(p.size || 0)) > 0)) {
@@ -1499,7 +1499,7 @@ async function executeMidTerm4hKeltnerEntry(
       requiredMarginUsdt: (qty * rules.multiplier * iocPrice) / leverage,
       notionalUsdt: qty * rules.multiplier * iocPrice,
       channel: "midterm_4h",
-      accountSnapshot: { total: equity, available },
+      accountSnapshot: account,
       positionsSnapshot: livePositions,
     });
     if (!crossBudget.allowed) {
@@ -1533,7 +1533,7 @@ async function executeMidTerm4hKeltnerEntry(
       onPrepared: (id) => { intentId = id; },
       beforeTransport: async () => {
         await admission!.check();
-        await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+        await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
         await assertEntryAuthorized(symbol);
         entryTiming = assertFreshMidTermEntry(timing);
       },
@@ -1551,6 +1551,7 @@ async function executeMidTerm4hKeltnerEntry(
     };
     return { ...await settleKeltnerEntry(db, client, intent, managed.orderId, managed.filledSize, releaseExecOnce), entryTiming };
   } catch (err: any) {
+    if (err instanceof CryptoRiskReadError) return { success: false, reasonCode: err.reasonCode, message: err.message };
     if (intentId && (await pendingQuantOrders(db,symbol)).some(row=>row.client_order_id===intentId)) {
       await latchAccountHalt(db,`unknown_open_order:${symbol}:${intentId}`);
       return {success:false,intentId,reasonCode:"receipt_pending",message:"4H IOC 成交待核验，禁止重复提交"};
@@ -2065,20 +2066,20 @@ export async function runMidTerm4hTrendScan(
   let equity = 0;
   let available = 0;
   let openPositions: any[] = [];
+  let activeResting: Awaited<ReturnType<typeof getActiveLlmRestingOrders>>;
   try {
     const [acc, pos] = await Promise.all([
-      client.getFuturesAccount(),
-      client.getPositions(2, { forceRefresh: true }),
+      readCryptoRiskAccount(() => client.getFuturesAccount()),
+      readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
     ]);
-    equity = Number(acc?.total || 0) + Number(acc?.unrealisedPnl || 0);
-    available = Number(acc?.available || 0);
+    activeResting = await readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(db));
+    ({ equity, available } = acc);
     openPositions = pos.filter((p: any) => Math.abs(Number(p.size || 0)) > 0);
   } catch (err) {
     logger.warn({ err: String(err) }, "4H 中长线引擎读取账户/持仓失败，稍后重试");
-    return { skipped: true, reason: "account_read_failed", barClose, evaluated: 0, qualified: 0, placed: 0, errors: baseErrors + 1 };
+    return { skipped: true, reason: err instanceof CryptoRiskReadError ? err.reasonCode : "account_read_failed", barClose, evaluated: 0, qualified: 0, placed: 0, errors: baseErrors + 1 };
   }
 
-  let activeResting = await getActiveLlmRestingOrders(db);
   const midTermActiveResting = activeResting.filter((o: any) => String(o.owner || "") === "midterm_4h_trend");
   const openPosSymbols = new Set(openPositions.map((p: any) => normalizeSymbol(String(p.contract || p.symbol || ""))));
   const midTermPosRows = (

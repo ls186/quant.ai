@@ -1,5 +1,11 @@
+import { budgetExposure, type ExchangePosition } from "./positionExposure";
+import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
+import {
+  CryptoRiskReadError, readCryptoRiskAccount, readCryptoRiskRows, riskNumber,
+  type CryptoRiskAccount,
+} from "./cryptoRiskReads";
 import { ensureNativeProtection } from "./nativeProtection";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { latchAccountHalt } from "./accountSafety";
@@ -87,8 +93,8 @@ export interface CrossEngineRiskBudgetInput {
   requiredMarginUsdt: number;
   notionalUsdt: number;
   channel: CryptoOrderChannel;
-  accountSnapshot?: { total?: string | number; unrealisedPnl?: string | number; available?: string | number } | null;
-  positionsSnapshot?: any[] | null;
+  accountSnapshot?: CryptoRiskAccount | null;
+  positionsSnapshot?: ExchangePosition[] | null;
 }
 
 export interface CrossEngineRiskBudgetResult {
@@ -124,67 +130,64 @@ export async function assertCryptoCrossEngineRiskBudget(
     ? maxNetSideNotionalMultRaw
     : 0;
 
-  const account = input.accountSnapshot ?? (await input.client.getFuturesAccount().catch(() => null));
-  const total = Number(account?.total);
-  const unrealised = Number(account?.unrealisedPnl ?? 0);
-  const equity = Number.isFinite(total) ? total + (Number.isFinite(unrealised) ? unrealised : 0) : NaN;
-  const available = Number(account?.available);
-
+  let equity = 0;
+  let available = 0;
   let existingCryptoMargin = 0;
   let sameSideNotional = 0;
   let pendingRestingMargin = 0;
-
+  let source: CryptoRiskReadError["reasonCode"] = "cross_engine_account_read_failed";
+  let failure: CryptoRiskReadError | undefined;
   try {
-    const rawPositions = input.positionsSnapshot ?? (typeof input.client.getPositions === "function"
-      ? await input.client.getPositions().catch(() => [])
-      : []);
+    const risk = await readCryptoRiskAccount(async () =>
+      input.accountSnapshot === undefined ? input.client.getFuturesAccount() : input.accountSnapshot);
+    ({ equity, available } = risk);
+
+    source = "cross_engine_positions_read_failed";
+    const rawPositions = await readCryptoRiskRows<ExchangePosition>("positions", async () =>
+      input.positionsSnapshot === undefined
+        ? input.client.getPositions?.(2, { forceRefresh: true })
+        : input.positionsSnapshot);
     const envId = quantEnvironment().id;
-    const cryptoPositions = Array.isArray(rawPositions) && rawPositions.length
+    const cryptoPositions = rawPositions.length
       ? await filterOutTokenizedStockExchangePositions(input.db, envId, rawPositions)
       : [];
 
     for (const p of cryptoPositions) {
-      const size = Number(p?.size ?? 0);
-      if (!Number.isFinite(size) || size === 0) continue;
-      const lev = Math.max(1, Number(p?.leverage ?? 1) || 1);
-      const px = Number(p?.markPrice ?? p?.mark_price ?? p?.entryPrice ?? p?.entry_price ?? 0);
-      const explicitMargin = Number(p?.margin ?? p?.initialMargin ?? p?.positionInitialMargin ?? 0);
-      const notional = Number.isFinite(Number(p?.value ?? p?.notional)) && Math.abs(Number(p?.value ?? p?.notional)) > 0
-        ? Math.abs(Number(p?.value ?? p?.notional))
-        : (px > 0 ? Math.abs(size) * px : 0);
-      const margin = explicitMargin > 0 ? explicitMargin : (notional > 0 ? notional / lev : 0);
-      if (Number.isFinite(margin) && margin > 0) existingCryptoMargin += margin;
-
-      const posSide: "long" | "short" =
-        String(p?.positionSide || p?.posSide || "").toLowerCase() === "short" || size < 0
-          ? "short"
-          : "long";
-      if (posSide === input.side && Number.isFinite(notional) && notional > 0) {
-        sameSideNotional += notional;
-      }
+      const size = riskNumber(p?.size);
+      if (!Number.isFinite(size)) throw new CryptoRiskReadError(source);
+      if (size === 0) continue;
+      const { side, margin, notional } = budgetExposure(p, risk.account.okxConversion);
+      existingCryptoMargin += margin;
+      if (side === input.side) sameSideNotional += notional;
     }
 
+    source = "cross_engine_resting_orders_read_failed";
     const hasRestingTable = (
-      await input.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1").catch(() => ({ rows: [] }))
+      await input.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1")
     ).rows.length > 0;
     if (hasRestingTable) {
       const restRows = (
         await input.db.execute({
           sql: "SELECT margin_usdt, leverage, side, limit_price, quantity FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing','uncertain')",
           args: [envId],
-        }).catch(() => ({ rows: [] }))
+        })
       ).rows;
       for (const r of restRows) {
-        const m = Number(r.margin_usdt ?? 0);
-        if (Number.isFinite(m) && m > 0) pendingRestingMargin += m;
-        if (String(r.side || "").toLowerCase() === input.side) {
-          const rNotional = Number(r.margin_usdt ?? 0) * Math.max(1, Number(r.leverage ?? 1) || 1);
-          if (Number.isFinite(rNotional) && rNotional > 0) sameSideNotional += rNotional;
+        const m = exchangeDecimal(r.margin_usdt, "resting.margin_usdt");
+        if (!Number.isFinite(m) || m <= 0) throw new CryptoRiskReadError(source);
+        pendingRestingMargin += m;
+        const side = String(r.side || "").toLowerCase();
+        const leverage = exchangeDecimal(r.leverage, "resting.leverage");
+        if (!["long", "short"].includes(side) || leverage <= 0) throw new CryptoRiskReadError(source);
+        if (side === input.side) {
+          const rNotional = m * leverage;
+          if (!Number.isFinite(rNotional)) throw new CryptoRiskReadError(source);
+          sameSideNotional += rNotional;
         }
       }
     }
   } catch (err) {
-    logger.warn({ channel: input.channel, symbol: input.symbol, err: String(err) }, "跨引擎风险仲裁读取敞口摘要时发生非致命异常，继续按账户余额校验");
+    failure = err instanceof CryptoRiskReadError ? err : new CryptoRiskReadError(source);
   }
 
   const projectedMargin = existingCryptoMargin + pendingRestingMargin + Math.max(0, input.requiredMarginUsdt);
@@ -199,6 +202,13 @@ export async function assertCryptoCrossEngineRiskBudget(
     sameSideNotional,
     maxNetSideNotionalMult,
   };
+
+  if (!["long", "short"].includes(input.side) || ![input.requiredMarginUsdt, input.notionalUsdt].every(n => Number.isFinite(n) && n > 0)) {
+    return { allowed: false, reasonCode: "cross_engine_invalid_request", message: "Invalid order exposure", metrics };
+  }
+  if (failure) {
+    return { allowed: false, reasonCode: failure.reasonCode, message: failure.message, metrics };
+  }
 
   if (Number.isFinite(available) && available + 1e-8 < input.requiredMarginUsdt) {
     return {
@@ -222,7 +232,7 @@ export async function assertCryptoCrossEngineRiskBudget(
     maxNetSideNotionalMult > 0 &&
     Number.isFinite(equity) &&
     equity > 0 &&
-    sameSideNotional + Math.max(0, input.notionalUsdt) > equity * maxNetSideNotionalMult + 1e-6
+    sameSideNotional + Math.max(0, input.notionalUsdt) > equity * maxNetSideNotionalMult * (1 + Number.EPSILON * 4)
   ) {
     return {
       allowed: false,

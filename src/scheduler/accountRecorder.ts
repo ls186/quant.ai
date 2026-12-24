@@ -22,7 +22,8 @@
  */
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
-import { createExchangeClient } from "../services/exchangeClient";
+import { createExchangeClient, type FuturesAccountInfo } from "../services/exchangeClient";
+import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { getChinaTimeISO } from "../utils/timeUtils";
 
 const logger = createLogger({
@@ -39,26 +40,45 @@ const dbClient = createClient({
  * 记录账户资产（包含未实现盈亏）
  * @param skipLog 是否跳过日志输出（避免实时监控时日志过多）
  */
-export async function recordAccountAssets(skipLog: boolean = false, accountSnapshot?: {
-  total?: string; available?: string; unrealisedPnl?: string;
-  dashboardBalance?: { walletBalanceUsdt?: number | null };
-}) {
+export async function recordAccountAssets(
+  skipLog: boolean = false,
+  accountSnapshot?: Pick<FuturesAccountInfo, "total" | "available" | "unrealisedPnl" | "uplMissing" | "dashboardBalance">,
+  dbOverride?: Pick<ReturnType<typeof createClient>, "execute">,
+) {
   try {
+    const targetDb = dbOverride ?? dbClient;
     const account = accountSnapshot ?? await createExchangeClient().getFuturesAccount();
-    
-    // Extract account data
-    // Gate.io 的 account.total 不包含未实现盈亏
-    // 需要主动加上 unrealisedPnl 才是真实的总资产
-    const accountTotal = Number.parseFloat(account.total || "0");
-    const availableBalance = Number.parseFloat(account.available || "0");
-    const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
+    if (!account || typeof account !== "object") {
+      logger.warn("账户快照缺失，跳过本次账户历史记录与峰值更新");
+      return null;
+    }
+
+    // 仅在总权益与可用余额严格核实时落库，绝不将未核实的 undefined/坏值补零或消费硬止损上界写入伪造历史/抬高峰值
+    let accountTotal: number;
+    let availableBalance: number;
+    let parsedUpl: number | undefined;
+    try {
+      accountTotal = exchangeDecimal(account.total, "account.total");
+      availableBalance = exchangeDecimal(account.available, "account.available");
+      parsedUpl = optionalExchangeDecimal(account.unrealisedPnl, "account.unrealisedPnl");
+    } catch (parseErr) {
+      logger.warn(
+        `账户总权益或可用余额未核实，跳过本次历史记录与峰值更新: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+      );
+      return null;
+    }
     const walletBalance = account.dashboardBalance?.walletBalanceUsdt;
     
     // Total balance = account.total + unrealisedPnl (包含未实现盈亏的总资产)
-    const totalBalance = accountTotal + unrealisedPnl;
+    const totalBalance = accountTotal + (parsedUpl ?? 0);
+    const unrealisedPnl = account.uplMissing === true ? null : parsedUpl ?? null;
+    if (!Number.isFinite(totalBalance)) {
+      logger.warn("账户总权益无效，跳过本次历史记录与峰值更新");
+      return null;
+    }
     
     // Get initial balance from database
-    const initialResult = await dbClient.execute(
+    const initialResult = await targetDb.execute(
       "SELECT total_value FROM account_history ORDER BY timestamp ASC LIMIT 1"
     );
     const initialBalance = initialResult.rows[0]
@@ -72,7 +92,7 @@ export async function recordAccountAssets(skipLog: boolean = false, accountSnaps
       : 0;
     
     // Save to database
-    await dbClient.execute({
+    await targetDb.execute({
       sql: `INSERT INTO account_history 
             (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent)
             VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -91,12 +111,12 @@ export async function recordAccountAssets(skipLog: boolean = false, accountSnaps
       logger.info(
         `📊 Account recorded: Total=${totalBalance.toFixed(2)} USDT, ` +
         `Available=${availableBalance.toFixed(2)} USDT, ` +
-        `Unrealized PnL=${unrealisedPnl >= 0 ? '+' : ''}${unrealisedPnl.toFixed(2)} USDT, ` +
+        `Unrealized PnL=${unrealisedPnl === null ? "unknown" : unrealisedPnl.toFixed(2) + " USDT"}, ` +
         `Return=${returnPercent >= 0 ? '+' : ''}${returnPercent.toFixed(2)}%`
       );
     }
     
-    return { totalBalance, availableBalance, unrealisedPnl, returnPercent };
+    return { totalBalance, availableBalance, unrealisedPnl, uplMissing: unrealisedPnl === null, returnPercent };
   } catch (error) {
     logger.error("Failed to record account assets:", error as any);
     return null;

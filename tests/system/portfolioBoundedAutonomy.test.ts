@@ -291,7 +291,16 @@ function makeAccount(held: number) {
 }
 
 // 2. End-to-end execution: tighten_stop AND pyramid add (atomically tightening native stop)
-for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed","pullback","late-pullback","read-failure"]) {
+const addReadFailures: Record<string, string> = {
+  "resting-failure": "cross_engine_resting_orders_read_failed",
+  "pending-failure": "cross_engine_resting_orders_read_failed",
+  "positions-failure": "cross_engine_positions_read_failed",
+  "conflicting-precision": "cross_engine_positions_read_failed",
+  "account-failure": "cross_engine_account_read_failed",
+  "invalid-equity": "cross_engine_invalid_equity",
+  "hex-equity": "cross_engine_invalid_equity",
+};
+for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed","pullback","late-pullback","read-failure", ...Object.keys(addReadFailures)]) {
   const now=Date.now();
   const file = join(mkdtempSync(join(tmpdir(), "portfolio-autonomy-")), "test.db").replaceAll("\\", "/");
   const db = createClient({ url: `file:${file}` });
@@ -340,6 +349,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
     args: [env.id, uid, JSON.stringify({ id: "t-sol", invalidAt: 95, expires: now + 24 * hour, reason: "trend", exitPermission: { strategy: "ai-autonomous", allowed: true } }), now - 3 * hour],
   });
 
+  const { positionExposure } = await import("../../src/services/positionExposure");
   let remoteQty = 4;
   let remoteEntry = 100;
   let lastOrderId = 500;
@@ -361,7 +371,10 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
   const client: any = {
     ...stops,
     getPositions: async () => [
-      { contract: "SOL_USDT", size: String(remoteQty), positionSide: "LONG", entryPrice: String(remoteEntry), markPrice: "108", leverage: "2" },
+      {
+        contract: "SOL_USDT", size: String(remoteQty), positionSide: "LONG", entryPrice: String(remoteEntry), markPrice: "108", leverage: "2",
+        exposure: positionExposure("binance", remoteQty, { symbol: "SOLUSDT", markPrice: "108", leverage: "2" }),
+      },
     ],
     getFuturesAccount: async () => ({ total: 5000, available: 4000, unrealisedPnl: 32 }),
     getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.1, orderSizeMin: 0.1, orderSizeMax: 10000, marketOrderSizeMax: 10000, minNotional: 5, priceTick: 0.01 }),
@@ -599,6 +612,40 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
     const verdict = adjudicate(snap, plan, now);
     await claimCycle(db, snap, baseline(snap));
     await recordPlan(db, snap, verdict, "test-model", {}, now);
+    let readFailures = 0;
+    const failReadBeforeAdd = async () => { readFailures++; throw Error("offline read failure"); };
+    if (scenario === "account-failure") client.getFuturesAccount = failReadBeforeAdd;
+    if (scenario === "positions-failure") client.getPositions = failReadBeforeAdd;
+    if (scenario === "conflicting-precision") {
+      const getPositions = client.getPositions;
+      client.getPositions = async () => {
+        readFailures++;
+        return (await getPositions()).map((row: any) => ({
+          ...row, exposure: positionExposure("binance", remoteQty,
+            { symbol: "SOLUSDT", markPrice: "108", leverage: "2", lotSz: "0.01" }, { lotSize: 0.1 }),
+        }));
+      };
+    }
+    if (scenario === "pending-failure") client.getPendingOrderRisk = failReadBeforeAdd;
+    if (scenario === "hex-equity") client.getFuturesAccount = async () => {
+      readFailures++;
+      return { total: "0x3e8", available: 900, unrealisedPnl: 0 };
+    };
+    if (scenario === "invalid-equity") client.getFuturesAccount = async () => {
+      readFailures++;
+      return { total: 5000, available: 4000, unrealisedPnl: -5000 };
+    };
+    if (scenario === "resting-failure") {
+      const execute = db.execute.bind(db);
+      db.execute = (async (...args: Parameters<typeof db.execute>) => {
+        const sql = typeof args[0] === "string" ? args[0] : args[0].sql;
+        if (sql.includes("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1")) {
+          readFailures++;
+          throw Error("offline resting metadata failure");
+        }
+        return execute(...args);
+      }) as typeof db.execute;
+    }
     const out = await dispatchContext.run(
       {
         valid: true,
@@ -614,6 +661,16 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
     );
     const checkAction=async()=> (await db.execute("SELECT status,receipt,intent_id FROM ai_portfolio_actions WHERE action='add'")).rows[0];
+    if (addReadFailures[scenario]) {
+      // A usable quantity reaches both the pool proof and the final budget gate.
+      assert.equal(readFailures, scenario === "conflicting-precision" ? 2 : 1);
+      const row = await checkAction();
+      assert.equal(row.status, "rejected");
+      assert.equal(JSON.parse(String(row.receipt)).reasonCode, addReadFailures[scenario]);
+      assert.equal(lastOrderId, 500, "no add sent");
+      db.close();
+      continue;
+    }
     if(scenario.endsWith("pullback")){
       assert.equal((await checkAction()).status,"rejected");
       assert.equal(JSON.parse(String((await checkAction()).receipt)).reasonCode,"add_profit_below_1r");

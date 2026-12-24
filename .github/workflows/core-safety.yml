@@ -32,9 +32,59 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npx tsx tests/system/positionAdjustQuantGuard.test.ts
-      - run: npx tsx tests/system/midTerm4hPartialTp.test.ts
-      - run: npx tsx tests/system/capitalScaling.test.ts
-      - run: npx tsx tests/system/auditRetentionAnd4hSizing.test.ts
-      - run: npx tsx tests/system/scannerDiscoveryRanking.test.ts
-      - run: npx tsx tests/system/scannerDiscoveryPool.test.ts
+      - name: Google ID token verification
+        run: npx tsx tests/system/googleAuth.test.ts
+      - name: Position adjust quant guard regression
+        run: npx tsx tests/system/positionAdjustQuantGuard.test.ts
+      - name: Mid-term 4H partial TP regression
+        run: npx tsx tests/system/midTerm4hPartialTp.test.ts
+      - name: Capital scaling regression
+        run: npx tsx tests/system/capitalScaling.test.ts
+      - name: Audit retention & 4H sizing regression
+        run: npx tsx tests/system/auditRetentionAnd4hSizing.test.ts
+      - name: Scanner discovery ranking regression
+        run: npx tsx tests/system/scannerDiscoveryRanking.test.ts
+      - name: Scanner discovery pool regression
+        run: npx tsx tests/system/scannerDiscoveryPool.test.ts
+      - name: Crypto order gateway & entry channels regression
+        run: npx tsx tests/system/cryptoOrderGatewayAndEntryChannels.test.ts
+      - name: Crypto risk read failures regression
+        run: npx tsx tests/system/cryptoRiskReadFailures.test.ts
+      - name: Portfolio bounded autonomy regression
+        run: npx tsx tests/system/portfolioBoundedAutonomy.test.ts
+      - name: Trading safety core regression
+        run: npm run test:trading-safety
+      - name: Gate adapter parity regression
+        run: npx tsx tests/system/gateAdapterParity.test.ts
+      - name: OKX adapter parity regression
+        run: npx tsx tests/system/okxAdapterParity.test.ts
+      - name: Exchange position snapshot validation & 3-venue parity
+        run: npx tsx tests/system/exchangePositionSnapshotValidation.test.ts
+      - name: Frontend account display unknown-equity & refresh regression
+        run: npx tsx tests/system/frontendAccountDisplay.test.ts
+      - name: Tiered history & retention index regression
+        run: npx tsx tests/system/tieredHistory.test.ts
+      - name: OKX account history migration & UPL fallback regression
+        run: npx tsx tests/system/okxAccountHistory.test.ts
+      - name: InitDatabase to API & coordinator equity protection E2E
+        run: npx tsx tests/system/initDatabaseEquityProtectionE2e.test.ts
+      - name: Account initialization & strict INITIAL_BALANCE decimal parsing regression
+        run: npx tsx tests/system/accountInitialization.test.ts
+      - name: Dashboard read security & INITIAL_BALANCE API parity regression
+        run: npx tsx tests/system/dashboardReadSecurity.test.ts
+      - name: WebSocket subscription ack & three-venue state machine regression
+        run: npx tsx tests/system/websocketSubscriptionAck.test.ts
+      - name: Binance WebSocket demand reconciliation regression
+        run: npx tsx tests/system/binanceWebSocketDemand.test.ts
+      - name: Binance WebSocket rate limit & coalescing regression
+        run: npx tsx tests/system/binanceWebSocketRateLimit.test.ts
+      - name: Binance position funding overlap regression
+        run: npx tsx tests/system/binancePositionFundingOverlap.test.ts
+      - name: Binance reduction positions & cache freshness regression
+        run: npx tsx tests/system/binanceReductionPositions.test.ts
+      - name: Binance trigger race & fail-closed guards regression
+        run: npx tsx tests/system/binanceTriggerRace.test.ts
+      - name: Gate & OKX position delivery and GTX race regression
+        run: npx tsx tests/system/gateOkxPositionDelivery.test.ts
+      - name: OKX account protection regression
+        run: npx tsx tests/system/okxAccountProtection.test.ts

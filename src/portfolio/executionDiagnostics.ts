@@ -1,3 +1,4 @@
+import { CryptoRiskReadError, isCryptoRiskReadCode } from "../services/cryptoRiskReads";
 import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 import type { Client } from "@libsql/client";
 import { freshSignals } from "../scanner/portfolioSignals";
@@ -69,7 +70,8 @@ const codes = [
 	"portfolio_disabled",
 ];
 export function executionReason(error: unknown, fallback: string) {
-	const code = error instanceof Error ? error.message : error;
+	const code = error instanceof CryptoRiskReadError ? error.reasonCode : error instanceof Error ? error.message : error;
+	if (isCryptoRiskReadCode(code)) return code;
 	return typeof code === "string" && codes.includes(code) ? code : fallback;
 }
 

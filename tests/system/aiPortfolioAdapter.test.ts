@@ -16,6 +16,7 @@ import {
 } from "../../src/services/decisionDispatch";
 import { createExchangeClient } from "../../src/services/exchangeClient";
 import { mockNativeStops } from "./helpers/protectiveStops";
+import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { recoverPortfolio } from "../../src/portfolio/recovery";
 assert.equal(process.env.BINANCE_API_KEY, "offline-fixture");
 const db = createClient({ url: process.env.DATABASE_URL! });
@@ -254,8 +255,21 @@ if (emergency) {
 		"uncertain",
 	);
 	conflictingClose = false;
+	// Match startup: settle the emergency close before reconciling its portfolio reservation.
+	const recovered = await recoverQuantOrders(db, client);
+	assert.deepEqual(recovered.map(item => item.status), ["completed"], JSON.stringify(recovered));
 	await recoverPortfolio(db, client);
+	const settledState = async () => ({
+		trades: (await db.execute("SELECT order_id,type,fee,quantity FROM trades ORDER BY type")).rows,
+		reservations: (await db.execute("SELECT status,remaining FROM account_risk_reservations")).rows,
+		halt: (await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'")).rows,
+	});
+	const settled = await settledState();
+	assert.deepEqual(settled.trades.map(row => [row.type, row.fee]), [["close", 0.02], ["open", 0.01]]);
+	assert.deepEqual(settled.reservations.map(row => [row.status, row.remaining]), [["released", 0]]);
+	assert.deepEqual(await recoverQuantOrders(db, client), []);
 	await recoverPortfolio(db, client);
+	assert.deepEqual(await settledState(), settled, "repeated startup must not change settlement or halt");
 	assert.equal(submitted, 2);
 	assert.equal(stopPosts, 1);
 	assert.equal((await db.execute("SELECT fee FROM trades WHERE type='open'")).rows[0].fee,0.01);

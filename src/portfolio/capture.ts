@@ -1,3 +1,4 @@
+import { readCryptoRiskRows } from "../services/cryptoRiskReads";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { LiveAccountRisk } from "../services/accountSafety";
@@ -15,6 +16,7 @@ import { exposure } from "../quant/portfolio";
 import { isPositionAutoManagePaused } from "../quant/executionContext";
 import { readQuantExitPolicy } from "../quant/exitPolicy";
 import {
+	type ExchangeMonitorPosition,
 	decisionInventoryDifferences,
 	getExchangePositionSide,
 	type LogicalPositionRow,
@@ -129,7 +131,7 @@ export async function readBook(
 			"SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0 ORDER BY position_uid",
 		)
 	).rows;
-	const actual = await client.getPositions(2, { forceRefresh: true });
+	const actual = await readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true }));
 	const tokenizedOwnership = await readTokenizedStockExecutionOwnership(db, environment).catch(() => ({
 		pending: [],
 		positions: [],
@@ -142,7 +144,7 @@ export async function readBook(
 		const key = `${tp.contract}:${tp.side}`;
 		tokenizedQtyByKey.set(key, (tokenizedQtyByKey.get(key) || 0) + tp.quantity);
 	}
-	const cryptoActual = actual.flatMap((row) => {
+	const cryptoActual = actual.flatMap<ExchangeMonitorPosition>((row) => {
 		const side = getExchangePositionSide(row);
 		const key = `${row.contract}:${side}`;
 		const ownedQty = tokenizedQtyByKey.get(key) || 0;
@@ -453,7 +455,7 @@ export async function readBook(
 		).rows.length
 	)
 		blocks.push("quant_pending");
-	const pending = await client.getPendingOrderRisk();
+	const pending = await readCryptoRiskRows("resting_orders", () => client.getPendingOrderRisk());
 	const verifiedRestingIds = new Set<string>();
 	if (tables.has("llm_resting_orders")) {
 		const restingCols = new Set(
@@ -466,12 +468,12 @@ export async function readBook(
 			: restingCols.has("intent_note")
 				? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END AS owner"
 				: "'' AS owner";
-		const restingRows = (
+		const restingRows = await readCryptoRiskRows("resting_orders", async () => (
 			await db.execute({
 				sql: `SELECT id,symbol,contract,side,order_id,limit_price,quantity,filled_quantity,stop_loss,${ownerSelect},status,expires_at FROM llm_resting_orders WHERE environment=? AND status IN ('uncertain','preparing','open')`,
 				args: [environment],
 			})
-		).rows;
+		).rows);
 		let hasBlockingResting = false;
 		for (const row of restingRows) {
 			const status = String(row.status);

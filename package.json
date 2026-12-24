@@ -104,6 +104,7 @@
     "fast-xml-parser": "5.12.1",
     "gate-api": "^6.61.0",
     "hono": "4.13.23",
+    "jose": "6.3.0",
     "lightweight-charts": "^4.2.3",
     "node-cron": "^3.0.3",
     "pino": "^10.1.0",

@@ -1,3 +1,5 @@
+import { positionExposure, type ExchangePosition } from "./positionExposure";
+import { readReductionPositions, UnsupportedBinanceExposure } from "./reductionPositions";
 import {timedRequest} from "../marketDiscovery/cost";
 import { observedFundingRate } from "./fundingRateHistory";
 import { installExecutionCostObserver } from "./executionCostEvidence";
@@ -10,7 +12,7 @@ import { binanceContractInfo } from "./binanceContractInfo";
 import { loadSettledFundingRates } from "./fundingRateHistory";
 import { createRequire } from "node:module";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
-import { exchangeDecimal } from "../utils/exchangeDecimal";
+import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
 import { binanceExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { binanceFundingPayments } from "./fundingPayments";
@@ -40,6 +42,8 @@ const exchangeInfoInFlight = new Map<boolean, Promise<ExchangeInfoRead>>();
 class PreparationReadTimeoutError extends OrderNotSubmittedError {}
 const PREPARATION_MAX_AGE_MS = 2000;
 const ACCOUNT_CONFIGURATION_PATH = "/fapi/v1/accountConfig";
+const BINANCE_POSITION_SIDES = new Set(["BOTH", "LONG", "SHORT"]);
+const BINANCE_SYMBOL_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N}_-]*$/u;
 
 function classifyBinanceEndpoint(endpoint: string, method = "GET"): ExchangeEndpointGroup {
   const group=binancePublicGroup(endpoint);
@@ -74,7 +78,29 @@ export function normalizeBinanceOrderQuantity(params: {quantity:number;stepSize:
   return result>=minQty?result:0;
 }
 
+type BinancePositionSnapshot = { seq: number; generation: number; ok: true; data: any[]; ts: number };
+
+function verifiedBinanceSpec(info: any, contract: string) {
+  const symbol = contract.replace(/_USDT$/, "USDT");
+  const matches = info?.symbols?.filter((row: any) => row?.symbol === symbol);
+  const row = matches?.length === 1 && matches[0];
+  const equity = row?.contractType === "TRADIFI_PERPETUAL" && row.underlyingType === "EQUITY";
+  if (!row || !contract.endsWith("_USDT") || (!equity && row.contractType !== undefined && row.contractType !== "PERPETUAL")
+    || (row.quoteAsset !== undefined && row.quoteAsset !== "USDT") || (row.marginAsset !== undefined && row.marginAsset !== "USDT")
+    || (row.baseAsset !== undefined && row.baseAsset !== contract.slice(0, -5)))
+    throw new Error("Binance contract identity mismatch");
+  for (const [kind, key] of [["LOT_SIZE", "stepSize"], ["PRICE_FILTER", "tickSize"]]) {
+    const filter = row.filters?.filter((item: any) => item?.filterType === kind);
+    if (filter?.length !== 1 || exchangeDecimal(filter[0][key], kind) < 0)
+      throw new Error("Invalid Binance " + kind);
+  }
+  const spec = binanceContractInfo(info, contract);
+  if (!(spec.lotSize > 0)) throw new Error("Invalid Binance quantity step");
+  return spec;
+}
+
 export class BinanceClient {
+  private readonly rejectedContracts = new Set<string>();
   readonly capabilities = getExchangeCapabilities("binance");
   private exchange: any;
   private readonly isTestnet: boolean;
@@ -183,10 +209,13 @@ export class BinanceClient {
   private lastTimeOffsetFetch: number = 0;
   private readonly timeOffsetTTL: number = 60_000; // 1 分钟刷新一次
   // 中文注释：持仓缓存与并发抑制
-  private positionsCache?: { data: any[]; ts: number };
+  private positionsCache?: BinancePositionSnapshot;
   private positionsInFlight: Promise<any[]> | null = null;
   private positionsGeneration = 0;
   private positionsReadSequence = 0;
+  private positionsLatestOutcome?:
+    | BinancePositionSnapshot
+    | { seq: number; generation: number; ok: false; error: unknown };
 
   constructor(
     apiKey: string,
@@ -223,6 +252,7 @@ export class BinanceClient {
     this.positionsGeneration++;
     this.positionsCache = undefined;
     this.positionsInFlight = null;
+    this.positionsLatestOutcome = undefined;
   }
 
   private async limitedCcxt<T>(group: ExchangeEndpointGroup, fn: () => Promise<T>): Promise<T> {
@@ -520,7 +550,7 @@ export class BinanceClient {
   }
 
   private toGateContract(symbol: string): string {
-    const base = symbol.replace("USDT", "");
+    const base = symbol.replace(/USDT$/, "");
     return `${base}_USDT`;
   }
 
@@ -790,10 +820,28 @@ export class BinanceClient {
   }
 
   private futuresAccountSnapshot(acc: any) {
-    return { currency: "USDT", total: String(acc.totalWalletBalance), available: String(acc.availableBalance),
-      positionMargin: String(acc.totalPositionInitialMargin), orderMargin: String(acc.totalOpenOrderInitialMargin),
-      unrealisedPnl: String(acc.totalUnrealizedProfit), dashboardBalance: this.dashboardBalance(acc),
-      binanceUsdtRisk: this.nativeUsdtRisk(acc) };
+    if (!acc || typeof acc !== "object" || Array.isArray(acc)) {
+      throw new Error("Binance 账户响应格式异常");
+    }
+    const totalNum = exchangeDecimal(acc.totalWalletBalance, "Binance 账户总钱包余额");
+    const availableNum = exchangeDecimal(acc.availableBalance, "Binance 账户可用余额");
+    const unrealisedNum = exchangeDecimal(acc.totalUnrealizedProfit, "Binance 账户未实现盈亏");
+    const positionMarginNum = optionalExchangeDecimal(acc.totalPositionInitialMargin, "Binance 账户持仓保证金", { nonNegative: true }) ?? 0;
+    const orderMarginNum = optionalExchangeDecimal(acc.totalOpenOrderInitialMargin, "Binance 账户挂单保证金", { nonNegative: true }) ?? 0;
+    const marginBalanceNum = optionalExchangeDecimal(acc.totalMarginBalance, "Binance 账户保证金权益");
+    if (marginBalanceNum !== undefined && marginBalanceNum <= 0 && totalNum + unrealisedNum > 0) {
+      throw new Error("Binance 账户保证金权益与钱包余额不一致，禁止回退伪造正权益");
+    }
+    return {
+      currency: "USDT",
+      total: String(totalNum),
+      available: String(availableNum),
+      positionMargin: String(positionMarginNum),
+      orderMargin: String(orderMarginNum),
+      unrealisedPnl: String(unrealisedNum),
+      dashboardBalance: this.dashboardBalance(acc),
+      binanceUsdtRisk: this.nativeUsdtRisk(acc),
+    };
   }
 
   async getFuturesAccount(retries: number = 2): Promise<any> {
@@ -828,55 +876,149 @@ export class BinanceClient {
     throw binanceCcxtReadFailure(lastError, "持仓查询", [this.apiKey, this.apiSecret]);
   }
 
-  async getPositions(retries: number = 2, options?: { forceRefresh?: boolean }): Promise<any[]> {
-    const now = Date.now();
-    const TTL = 1500; // 中文注释：短 TTL 缓存，降低抖动
+  async getPositions(retries: number = 2, options?: { forceRefresh?: boolean }): Promise<ExchangePosition[]> {
+    const current = (snapshot: BinancePositionSnapshot) => {
+      const age = Date.now() - snapshot.ts;
+      return snapshot === this.positionsCache && snapshot === this.positionsLatestOutcome &&
+        snapshot.generation === (this.positionsGeneration ?? 0) && snapshot.seq === this.positionsReadSequence &&
+        age >= 0 && age < 1500;
+    };
     const forceRefresh = options?.forceRefresh === true;
-    if (!forceRefresh && this.positionsCache && (now - this.positionsCache.ts) < TTL) {
-      return this.positionsCache.data;
+    const cached = this.positionsCache;
+    if (!forceRefresh && cached && current(cached)) {
+      // Let invalidations queued on either side of this call run before the final delivery check.
+      await new Promise<void>(resolve => queueMicrotask(resolve));
+      if (!current(cached)) throw new PositionSnapshotInvalidatedError("Binance 缓存持仓在返回前已失效或过期");
+      return cached.data;
     }
-    if (!forceRefresh && this.positionsInFlight) {
-      return this.positionsInFlight;
-    }
-    const generation = this.positionsGeneration;
-    const sequence = ++this.positionsReadSequence;
+    const generation = this.positionsGeneration ?? 0;
+    // A write or another refresh can invalidate the result between promise resolution
+    // and delivery to the original caller or a coalesced reader.
+    const deliver = async (pending: Promise<any[]>) => {
+      let data: any[];
+      try {
+        data = await pending;
+      } catch (error) {
+        // This error carries usable reduction evidence; invalidate it like a successful read.
+        if (error instanceof UnsupportedBinanceExposure) {
+          const latest = this.positionsLatestOutcome;
+          if (!latest || latest.ok || latest.error !== error || latest.seq !== this.positionsReadSequence ||
+              generation !== this.positionsGeneration)
+            throw new PositionSnapshotInvalidatedError("Binance 混合持仓快照在返回前已失效");
+        }
+        throw error;
+      }
+      const cache = this.positionsCache;
+      if (generation !== (this.positionsGeneration ?? 0) || !cache || cache.data !== data || !current(cache))
+        throw new PositionSnapshotInvalidatedError("Binance 持仓快照在返回前已失效或过期，需重新核验持仓");
+      return data;
+    };
+    if (!forceRefresh && this.positionsInFlight) return deliver(this.positionsInFlight);
+    const sequence = (this.positionsReadSequence = (this.positionsReadSequence ?? 0) + 1);
     this.positionsCache = undefined;
     const task = (async () => {
-      const risks = await this.readPositionRisk(retries);
-      if (generation !== this.positionsGeneration)
-        throw new PositionSnapshotInvalidatedError("Binance 持仓查询期间发生下单，旧快照已失效，需重新核验持仓");
-      if (!Array.isArray(risks)) throw new Error("Binance 持仓响应格式异常，不能当作空仓");
-      for (const position of risks) {
-        if (!position || typeof position.symbol !== "string" || !position.symbol.trim())
-          throw new Error("Binance 持仓合约无效，不能当作空仓");
-        const signed = exchangeDecimal(position.positionAmt, "Binance 持仓数量");
-        // A demo close-all child once sold more than the LONG position. Never
-        // reinterpret the anomalous negative LONG as a valid SHORT (or vice versa).
-        if ((position.positionSide === "LONG" && signed < 0) || (position.positionSide === "SHORT" && signed > 0))
-          throw new Error("Binance 双向持仓方向与数量符号不一致，停止自动对账并核对原生保护成交");
+      let list: any[];
+      try {
+        const risks = await this.readPositionRisk(retries);
+        if (generation !== (this.positionsGeneration ?? 0))
+          throw new PositionSnapshotInvalidatedError("Binance 持仓查询期间发生下单，旧快照已失效，需重新核验持仓");
+        if (!Array.isArray(risks)) throw new Error("Binance 持仓响应格式异常，不能当作空仓");
+        const validatedRisks: Array<{ raw: any; symbol: string; signed: number }> = [];
+        for (const position of risks) {
+          if (!position || typeof position !== "object" || Array.isArray(position))
+            throw new Error("Binance 持仓快照包含无效记录，不能当作空仓");
+          const symbol = position.symbol;
+          if (
+            typeof symbol !== "string" ||
+            /[a-z]/.test(symbol) ||
+            !BINANCE_SYMBOL_PATTERN.test(symbol) ||
+            (symbol.endsWith("USDT") && symbol.length <= 4)
+          )
+            throw new Error("Binance 持仓合约无效，不能当作空仓");
+          const signed = exchangeDecimal(position.positionAmt, "Binance 持仓数量");
+          if (position.positionSide !== undefined) {
+            if (typeof position.positionSide !== "string" || !BINANCE_POSITION_SIDES.has(position.positionSide))
+              throw new Error("Binance 持仓方向无效，不能当作空仓");
+          }
+          // A demo close-all child once sold more than the LONG position. Never
+          // reinterpret the anomalous negative LONG as a valid SHORT (or vice versa).
+          if ((position.positionSide === "LONG" && signed < 0) || (position.positionSide === "SHORT" && signed > 0))
+            throw new Error("Binance 双向持仓方向与数量符号不一致，停止自动对账并核对原生保护成交");
+          optionalExchangeDecimal(position.leverage, "Binance 持仓杠杆", { nonNegative: true });
+          optionalExchangeDecimal(position.entryPrice, "Binance 持仓开仓均价");
+          optionalExchangeDecimal(position.markPrice, "Binance 持仓标记价格");
+          optionalExchangeDecimal(position.liquidationPrice, "Binance 持仓强平价格");
+          optionalExchangeDecimal(position.unRealizedProfit, "Binance 持仓未实现盈亏");
+          optionalExchangeDecimal(position.positionInitialMargin, "Binance 持仓保证金");
+          validatedRisks.push({ raw: position, symbol, signed });
+        }
+        // 中文注释：持仓查询必须返回交易所所有非零仓位，不能受交易白名单影响；
+        // 白名单只限制新开仓候选，风控/对账必须能看到已存在仓位。
+        const catalog = exchangeInfoCache.get(this.isTestnet);
+        const metadata = (contract: string) => {
+          if (this.rejectedContracts?.has(contract)) return { invalid: true };
+          if (!catalog || catalog.expiresAt <= Date.now()) return undefined;
+          if (!catalog.read.value.symbols.some((row: any) => row?.symbol === this.toBinanceSymbol(contract))) return undefined;
+          try { return verifiedBinanceSpec(catalog.read.value, contract); }
+          catch { return { invalid: true }; }
+        };
+        list = validatedRisks
+          .filter(({ symbol, signed }) => symbol.endsWith("USDT") && signed !== 0)
+          .map(({ raw: p, symbol, signed }) => ({
+            contract: this.toGateContract(symbol),
+            exposure: positionExposure("binance", signed, p, metadata(this.toGateContract(symbol))),
+            size: String(signed),
+            positionSide: p.positionSide,
+            leverage: String(p.leverage || "1"),
+            entryPrice: String(p.entryPrice || "0"),
+            markPrice: p.markPrice == null || p.markPrice === "" ? undefined : String(p.markPrice),
+            liqPrice: String(p.liquidationPrice || "0"),
+            unrealisedPnl: String(p.unRealizedProfit || "0"),
+            margin: String(p.positionInitialMargin || "0"),
+          }));
+        const unsupported = validatedRisks
+          .filter(({ symbol, signed }) => signed !== 0 && !symbol.endsWith("USDT"))
+          .map(({ symbol }) => symbol);
+        if (unsupported.length) {
+          if (sequence !== this.positionsReadSequence)
+            throw new PositionSnapshotInvalidatedError("Binance 混合持仓查询已被更新请求取代");
+          throw new UnsupportedBinanceExposure(list, unsupported);
+        }
+      } catch (error) {
+        if (
+          !(error instanceof PositionSnapshotInvalidatedError) &&
+          generation === (this.positionsGeneration ?? 0) &&
+          sequence >= (this.positionsLatestOutcome?.seq ?? 0)
+        ) {
+          this.positionsCache = undefined;
+          this.positionsLatestOutcome = { seq: sequence, generation, ok: false, error };
+        }
+        throw error;
       }
-      // 中文注释：持仓查询必须返回交易所所有非零仓位，不能受交易白名单影响；
-      // 白名单只限制新开仓候选，风控/对账必须能看到已存在仓位。
-      const list = risks
-        .filter((p: any) => p.symbol?.endsWith("USDT"))
-        .map((p: any) => ({
-          contract: this.toGateContract(p.symbol),
-          size: String(exchangeDecimal(p.positionAmt, "Binance 持仓数量")),
-          positionSide: p.positionSide,
-          leverage: String(p.leverage || "1"),
-          entryPrice: String(p.entryPrice || "0"),
-          markPrice: String(p.markPrice || "0"),
-          liqPrice: String(p.liquidationPrice || "0"),
-          unrealisedPnl: String(p.unRealizedProfit || "0"),
-          margin: String(p.positionInitialMargin || "0"),
-        }))
-        .filter((p: any) => parseFloat(p.size || "0") !== 0);
-      if (sequence === this.positionsReadSequence)
-        this.positionsCache = { data: list, ts: Date.now() };
+
+      if (sequence < (this.positionsReadSequence ?? 0)) {
+        const latest = this.positionsLatestOutcome;
+        if (latest && latest.seq > sequence) {
+          if (!latest.ok) {
+            if (latest.error instanceof ExchangeReadUnavailableError) {
+              throw new ExchangeReadUnavailableError(`Binance 更新的持仓查询不可用，旧快照已作废: ${latest.error.message}`);
+            }
+            const reason = latest.error instanceof Error ? latest.error.message : String(latest.error);
+            throw new Error(`Binance 更新的持仓快照校验失败，旧快照已失效不可用: ${reason}`);
+          }
+          if (!forceRefresh && latest.seq === this.positionsReadSequence && latest.generation === generation &&
+              current(latest)) return latest.data;
+        }
+        throw new PositionSnapshotInvalidatedError("Binance 并发持仓查询已被取代或过期，需重新核验持仓");
+      }
+
+      const ts = Date.now();
+      this.positionsCache = { seq: sequence, generation, ok: true, data: list, ts };
+      this.positionsLatestOutcome = this.positionsCache;
       return list;
     })();
     this.positionsInFlight = task;
-    try { return await task; }
+    try { return await deliver(task); }
     finally { if (this.positionsInFlight === task) this.positionsInFlight = null; }
   }
 
@@ -1161,8 +1303,8 @@ export class BinanceClient {
   async closeLong(contract: string, size?: number, price?: number, tif?: string): Promise<any> {
     let qty = size;
     if (!Number.isFinite(qty!) || (qty as number) <= 0) {
-      const positions = await this.getPositions();
-      const p = positions.find(p => p.contract === contract);
+      const { positions } = await readReductionPositions(this);
+      const p = positions.find(p => p.contract === contract && Number(p.size) > 0);
       const sz = p ? Math.abs(parseFloat(p.size)) : 0;
       if (sz <= 0) throw new Error(`无可平多仓位: ${contract}`);
       qty = sz;
@@ -1173,8 +1315,8 @@ export class BinanceClient {
   async closeShort(contract: string, size?: number, price?: number, tif?: string): Promise<any> {
     let qty = size;
     if (!Number.isFinite(qty!) || (qty as number) <= 0) {
-      const positions = await this.getPositions();
-      const p = positions.find(p => p.contract === contract);
+      const { positions } = await readReductionPositions(this);
+      const p = positions.find(p => p.contract === contract && Number(p.size) < 0);
       const sz = p ? Math.abs(parseFloat(p.size)) : 0;
       if (sz <= 0) throw new Error(`无可平空仓位: ${contract}`);
       qty = sz;
@@ -1288,7 +1430,16 @@ export class BinanceClient {
     const prepared=this.preparedSubmission?.getStore();
     if(prepared?.contract===contract){this.assertPreparationFresh(prepared);return structuredClone(prepared.metadata);}
     const info = await this.readExchangeInfo();
-    return binanceContractInfo(info, contract);
+    try {
+      const spec = verifiedBinanceSpec(info, contract);
+      if (this.rejectedContracts.delete(contract)) this.positionsCache = undefined;
+      return spec;
+    } catch (error) {
+      if (exchangeInfoCache.get(this.isTestnet)?.read.value === info) exchangeInfoCache.delete(this.isTestnet);
+      this.rejectedContracts.add(contract);
+      this.invalidatePositionsCache();
+      throw error;
+    }
   }
 
   async placeProtectiveStop(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {

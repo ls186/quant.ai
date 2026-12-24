@@ -1,3 +1,4 @@
+import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import { duplicateOpenOrder } from "./fillOwnership";
 import { getRuntimeStringUncached } from "../utils/runtimeConfig";
@@ -146,7 +147,14 @@ export async function latchAccountHalt(db: Client, reason: string, closeRequired
   return (await getAccountHalt(db)) || halt;
 }
 
-export type AccountSafetyInput = { total?: unknown; unrealisedPnl?: unknown; binanceUsdtRisk?: BinanceUsdtRiskAccount };
+export type AccountSafetyInput = {
+  /** Verified by the OKX adapter for the hard floor only. Never an equity estimate. */
+  okxUsdtEquityUpperBound?: number;
+  available?: unknown;
+  total?: unknown;
+  unrealisedPnl?: unknown;
+  binanceUsdtRisk?: BinanceUsdtRiskAccount;
+};
 
 export async function readAccountRiskPolicy(db: Pick<Client, "execute">) {
   const configRows = await db.execute(`SELECT key,value FROM system_config WHERE key IN ('account_stop_loss_usdt',
@@ -172,7 +180,25 @@ export async function readAccountRiskPolicy(db: Pick<Client, "execute">) {
 
 /** All live account gates consume this decision, with the hard floor evaluated before any ledger request. */
 export async function inspectAndApplyAccountSafety(db: Client, account: AccountSafetyInput) {
-  const equity = Number(account.total) + Number(account.unrealisedPnl ?? 0);
+  const okx = process.env.EXCHANGE?.toLowerCase() === "okx";
+  if (okx && (account.total == null || (typeof account.total === "string" && !account.total.trim()))) {
+    const { policy } = await readAccountRiskPolicy(db);
+    const bound = account.okxUsdtEquityUpperBound;
+    // Partial positive-equity snapshots only. Real zero/negative equity has its own verified total.
+    const crossed = account.total === undefined && account.available === undefined && typeof bound === "number" &&
+      Number.isFinite(bound) && bound > 0 && bound <= policy.stopLossEquity;
+    const halt = crossed ? await latchAccountHalt(db, "account_equity_floor_reached", true) : await getAccountHalt(db);
+    return { halt, risk: {
+      basis: "exchange_equity" as const, status: "unavailable" as const, observedAt: new Date().toISOString(),
+      liquidationEquity: null, currentEquity: null, baselineEquity: null, peakEquity: null,
+      cumulativeLoss: null, remainingLossCapacity: null, drawdownPercent: null,
+      warn: true, blockNew: true, noNewThreshold: null,
+      stopLossEquity: policy.stopLossEquity, maxLossUsdt: policy.maxLossUsdt,
+    } };
+  }
+  const equity = okx
+    ? exchangeDecimal(account.total, "OKX 账户余额") + exchangeDecimal(account.unrealisedPnl ?? 0, "OKX 未实现盈亏")
+    : Number(account.total) + Number(account.unrealisedPnl ?? 0);
   if (!Number.isFinite(equity)) throw new Error("账户权益无效，禁止增加风险");
   const { policy, warningThreshold, noNewThreshold } = await readAccountRiskPolicy(db);
   const basis = binanceUsdtRiskEnabled() ? "native_usdt" as const : "exchange_equity" as const;

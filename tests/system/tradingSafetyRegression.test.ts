@@ -108,10 +108,12 @@ async function main() {
   await oldGateStarted;
   cachedGate.invalidatePositionsCache();
   cachedGate.futuresApi.listPositions = async () => ({ body: [gatePosition] });
-  assert.deepEqual(await cachedGate.getPositions(0, { forceRefresh: true }), [gatePosition]);
+  const refreshedGate = await cachedGate.getPositions(0, { forceRefresh: true });
+  assert.deepEqual(refreshedGate.map(({ contract, size }: any) => ({ contract, size })), [gatePosition]);
+  assert.equal(refreshedGate[0].exposure.quantityUnit, "contracts");
   resolveOldGateRead({ body: [] });
   await oldGateRead;
-  assert.deepEqual(await cachedGate.getPositions(0), [gatePosition], "晚到的旧 Gate 查询不得覆盖交易后的快照");
+  assert.deepEqual(await cachedGate.getPositions(0), refreshedGate, "晚到的旧 Gate 查询不得覆盖交易后的快照");
   const gate: any = Object.create(GateClient.prototype);
   gate.settle = "usdt";
   gate.getContractInfo = async () => ({ orderSizeMin: 1, orderSizeMax: 1000, marketOrderSizeMax:1000, lotSize:1 });

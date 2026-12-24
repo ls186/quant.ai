@@ -5,15 +5,21 @@ import { BinanceWebSocketClient } from "../../src/services/binanceWebSocket";
 async function main() {
 	const ws = new BinanceWebSocketClient();
 	const sent: Array<{ ts: number; payload: { method: string; params: string[]; id: number } }> = [];
+	const mockSocket = () => ({
+		readyState: 1,
+		send: (raw: string) => {
+			const payload = JSON.parse(raw);
+			sent.push({ ts: Date.now(), payload });
+			// Simulate Binance control ack so activeStreams transitions cleanly in this rate-limit test.
+			queueMicrotask(() => {
+				(ws as any).handleMessage(JSON.stringify({ result: null, id: payload.id }));
+			});
+		},
+		close: () => {},
+	});
 	Object.assign(ws, {
 		isConnected: true,
-		ws: {
-			readyState: 1,
-			send: (raw: string) => {
-				sent.push({ ts: Date.now(), payload: JSON.parse(raw) });
-			},
-			close: () => {},
-		},
+		ws: mockSocket(),
 	});
 
 	// 1. Burst of 12 concurrent single-symbol subscribe() calls must coalesce into 1 SUBSCRIBE frame.
@@ -50,17 +56,12 @@ async function main() {
 	ws.disconnect();
 	Object.assign(ws, {
 		isConnected: true,
-		ws: {
-			readyState: 1,
-			send: (raw: string) => {
-				sent.push({ ts: Date.now(), payload: JSON.parse(raw) });
-			},
-			close: () => {},
-		},
+		ws: mockSocket(),
 	});
 	const beforeCount = sent.length;
 	await ws.subscribe("ticker", "ACUUSDT", () => {});
 	assert.equal(sent.length, beforeCount + 1, "After disconnect, stream must re-subscribe cleanly");
+	ws.disconnect();
 
 	console.log("PASS Binance WebSocket subscribe coalescing & global frame pacing");
 }

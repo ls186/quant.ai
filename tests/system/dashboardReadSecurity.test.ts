@@ -83,6 +83,362 @@ async function main() {
 		assert.equal(details.status, 200);
 		assert.equal(details.headers.get("Cache-Control"), "no-store");
 		assert.ok("build" in await details.json() as object);
+
+		// Verified vs unverified OKX account display regression (/api/account?refresh=1):
+		// When totalEq or eqUsd is missing, verified wallet (1000) and available (175) render accurately,
+		// unverified total equity / return / drawdown are explicitly null ("unknown"), never fake 0, uPnL-only 900, -100%, or upperBound.
+		await db.execute(`CREATE TABLE IF NOT EXISTS account_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			timestamp TEXT NOT NULL,
+			total_value REAL NOT NULL,
+			available_cash REAL NOT NULL,
+			wallet_balance_usdt REAL,
+			unrealized_pnl REAL,
+			realized_pnl REAL NOT NULL,
+			return_percent REAL NOT NULL
+		)`);
+		await db.execute(
+			"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-01T00:00:00Z', 600, 175, 100, 500, 0, 0)",
+		);
+		const { OkxClient } = await import("../../src/services/okxClient");
+		const { resetExchangeClient } = await import("../../src/services/exchangeClient");
+		const prevExchange = process.env.EXCHANGE;
+		const prevOkxTestnet = process.env.OKX_USE_TESTNET;
+		const prevOkxWs = process.env.OKX_USE_WEBSOCKET;
+		const prevOkxKey = process.env.OKX_API_KEY;
+		const prevOkxSecret = process.env.OKX_API_SECRET;
+		const prevOkxPass = process.env.OKX_API_PASSPHRASE;
+		const prevOkxReq = OkxClient.prototype.request;
+		Object.assign(process.env, {
+			EXCHANGE: "okx",
+			OKX_USE_TESTNET: "true",
+			OKX_USE_WEBSOCKET: "false",
+			OKX_API_KEY: "offline-key",
+			OKX_API_SECRET: "offline-secret",
+			OKX_API_PASSPHRASE: "offline-pass",
+		});
+		try {
+			for (const [label, payload, expectedWallet, expectedUpl] of [
+				[
+					"missing totalEq (wallet 1000, avail 175, upl 0)",
+					{ details: [{ ccy: "USDT", eq: "1000", eqUsd: "1000", cashBal: "1000", upl: "0", availBal: "175" }] },
+					1000,
+					0,
+				],
+				[
+					"missing eqUsd (wallet 1000, avail 175, upl 0)",
+					{ totalEq: "1000", details: [{ ccy: "USDT", eq: "1000", cashBal: "1000", upl: "0", availBal: "175" }] },
+					1000,
+					0,
+				],
+				[
+					"missing totalEq (wallet 100, upl 900, eq 1000, avail 175 - must NOT show uPnL-only 900)",
+					{ details: [{ ccy: "USDT", eq: "1000", eqUsd: "1000", cashBal: "100", upl: "900", availBal: "175" }] },
+					100,
+					900,
+				],
+				[
+					"missing eqUsd (wallet 100, upl 900, eq 1000, avail 175 - must NOT show uPnL-only 900 or upperBound 1000)",
+					{ totalEq: "600", details: [{ ccy: "USDT", eq: "1000", cashBal: "100", upl: "900", availBal: "175" }] },
+					100,
+					900,
+				],
+			] as const) {
+				resetExchangeClient();
+				OkxClient.prototype.request = (async (_m: string, ep: string) => ep === "/api/v5/account/balance" ? [payload] : []) as any;
+				const accRes = await app.request("/api/account?refresh=1", { headers });
+				assert.equal(accRes.status, 200, label);
+				const body = await accRes.json() as any;
+				assert.equal(body.equityStatus, "unknown", `${label}: equityStatus must be unknown`);
+				assert.equal(body.equityVerified, false, `${label}: equityVerified must be false`);
+				assert.equal(body.walletBalanceUsdt, expectedWallet, `${label}: verified wallet balance`);
+				assert.equal(body.dashboardBalance?.walletBalanceUsdt, expectedWallet, `${label}: dashboardBalance wallet`);
+				assert.equal(body.availableBalance, 175, `${label}: verified available balance`);
+				assert.equal(body.dashboardBalance?.availableBalanceUsdt, 175, `${label}: dashboardBalance available`);
+				assert.equal(body.dashboardBalance?.equityCurrency, null, `${label}: equityCurrency must be null`);
+				assert.equal(body.unrealisedPnl, expectedUpl, `${label}: verified uPnL`);
+				assert.equal(body.totalBalance, null, `${label}: totalBalance must be null (no fake 0)`);
+				assert.equal(body.returnPercent, null, `${label}: returnPercent must be null (no fake -100%)`);
+				assert.equal(body.assetSummary?.equity, null, `${label}: equity must be null (no fake 0, uPnL 900, or upperBound)`);
+				assert.equal(body.assetSummary?.drawdownPercent, null, `${label}: drawdownPercent must be null`);
+				assert.equal(body.assetSummary?.drawdownUsdt, null, `${label}: drawdownUsdt must be null`);
+				assert.equal(body.assetSummary?.marginUsagePercent, null, `${label}: marginUsagePercent must be null`);
+				assert.equal(body.assetSummary?.dayChange?.available, false, `${label}: dayChange unavailable`);
+				assert.equal(body.assetSummary?.weekChange?.available, false, `${label}: weekChange unavailable`);
+				assert.equal(body.assetSummary?.peakEquity, 600, `${label}: historical peak must remain 600`);
+			}
+
+			// Complete verified OKX account renders normally without regression
+			resetExchangeClient();
+			OkxClient.prototype.request = (async (_m: string, ep: string) =>
+				ep === "/api/v5/account/balance"
+					? [{ totalEq: "1000", details: [{ ccy: "USDT", eq: "1000", eqUsd: "1000", cashBal: "1000", upl: "0", availBal: "175" }] }]
+					: []) as any;
+			const okRes = await app.request("/api/account?refresh=1", { headers });
+			assert.equal(okRes.status, 200);
+			const okBody = await okRes.json() as any;
+			assert.equal(okBody.equityStatus, "verified");
+			assert.equal(okBody.equityVerified, true);
+			assert.equal(okBody.totalBalance, 1000);
+			assert.equal(okBody.walletBalanceUsdt, 1000);
+			assert.equal(okBody.availableBalance, 175);
+			assert.equal(okBody.unrealisedPnl, 0);
+			assert.equal(okBody.uplMissing, false);
+			assert.equal(okBody.assetSummary?.equity, 1000);
+			assert.equal(okBody.dashboardBalance?.equityCurrency, "USDT");
+			assert.equal(okBody.stale, false);
+
+			// Equity=600, Initial=600, uPnL=900: history API and refresh API must both report returnPercent === 0
+			await db.execute("DELETE FROM account_history");
+			await db.execute(
+				"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-01T00:00:00Z', 600, 175, 100, 900, 0, 0)",
+			);
+			const hist600 = await (await app.request("/api/account", { headers })).json() as any;
+			assert.equal(hist600.source, "history");
+			assert.equal(hist600.stale, true);
+			assert.equal(hist600.assetSummary?.equity, 600);
+			assert.equal(hist600.unrealisedPnl, 900);
+			assert.equal(hist600.returnPercent, 0, "history API equity=600/initial=600/upl=900 must yield 0%");
+
+			resetExchangeClient();
+			OkxClient.prototype.request = (async (_m: string, ep: string) =>
+				ep === "/api/v5/account/balance"
+					? [{ totalEq: "600", details: [{ ccy: "USDT", eq: "1000", eqUsd: "1000", cashBal: "100", upl: "900", availBal: "175" }] }]
+					: []) as any;
+			const refresh600 = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+			assert.equal(refresh600.source, "exchange");
+			assert.equal(refresh600.stale, false);
+			assert.equal(refresh600.assetSummary?.equity, 600);
+			assert.equal(refresh600.unrealisedPnl, 900);
+			assert.equal(refresh600.returnPercent, 0, "refresh API equity=600/initial=600/upl=900 must yield 0%");
+
+			// Missing upl (uplMissing: true with placeholder "0" or undefined) must output unrealisedPnl: null (no fake 0)
+			const prevGetFuturesAccount = OkxClient.prototype.getFuturesAccount;
+			try {
+				for (const [label, fakeAccount] of [
+					[
+						"uplMissing true with placeholder '0'",
+						{ currency: "USDT", total: "1000", available: "175", positionMargin: "0", orderMargin: "0", unrealisedPnl: "0", uplMissing: true, dashboardBalance: { walletBalanceUsdt: 1000, availableBalanceUsdt: 175, equityCurrency: "USDT" } },
+					],
+					[
+						"uplMissing true with undefined unrealisedPnl",
+						{ currency: "USDT", total: "1000", available: "175", positionMargin: "0", orderMargin: "0", unrealisedPnl: undefined, uplMissing: true, dashboardBalance: { walletBalanceUsdt: 1000, availableBalanceUsdt: 175, equityCurrency: "USDT" } },
+					],
+				] as const) {
+					resetExchangeClient();
+					OkxClient.prototype.getFuturesAccount = (async () => fakeAccount) as any;
+					const missingUplRes = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+					assert.equal(missingUplRes.unrealisedPnl, null, `${label}: unrealisedPnl must be null`);
+					assert.equal(missingUplRes.uplMissing, true, `${label}: uplMissing must be true`);
+					assert.equal(missingUplRes.assetSummary?.equity, 1000, `${label}: verified equity preserved`);
+				}
+			} finally {
+				OkxClient.prototype.getFuturesAccount = prevGetFuturesAccount;
+			}
+
+			// No history cold start must NOT claim stale historical snapshot
+			await db.execute("DELETE FROM account_history");
+			const noHistoryBody = await (await app.request("/api/account", { headers })).json() as any;
+			assert.equal(noHistoryBody.source, "unavailable");
+			assert.equal(noHistoryBody.stale, false, "unavailable cold start without history must not set stale=true");
+			assert.equal(noHistoryBody.unrealisedPnl, null);
+			assert.equal(noHistoryBody.uplMissing, true);
+			assert.equal(noHistoryBody.initialBalance, null);
+			assert.equal(noHistoryBody.initialBalanceSource, "none");
+			assert.equal(noHistoryBody.returnPercent, null);
+
+			// R7 common scenario: OKX totalEq="600", USDT eq="1000", eqUsd="1000", cashBal="1000", availBal="100", BTC eqUsd="-400"
+			// 4 upl variants (omit, "", null, "0") across live refresh, history, snapshot cache, and refresh-failure fallback,
+			// plus initial baseline controls: empty DB without INITIAL_BALANCE -> returnPercent=null (no fake +500%),
+			// explicit INITIAL_BALANCE="500" -> +20%, valid history baseline 600 -> 0% / +10%.
+			const prevInitialBalanceEnv = process.env.INITIAL_BALANCE;
+			delete process.env.INITIAL_BALANCE;
+			try {
+				const makeCommonOkx = (uplSpec: "omit" | "" | null | "0") => {
+					const usdt: Record<string, unknown> = {
+						ccy: "USDT",
+						eq: "1000",
+						eqUsd: "1000",
+						cashBal: "1000",
+						availBal: "100",
+					};
+					if (uplSpec !== "omit") usdt.upl = uplSpec;
+					return { totalEq: "600", details: [usdt, { ccy: "BTC", eq: "-0.01", eqUsd: "-400" }] };
+				};
+
+				// 1) Empty DB + no INITIAL_BALANCE -> returnPercent must be null (never +500% from hardcoded 100)
+				for (const uplSpec of ["omit", "", null, "0"] as const) {
+					resetExchangeClient();
+					OkxClient.prototype.request = (async (_m: string, ep: string) =>
+						ep === "/api/v5/account/balance" ? [makeCommonOkx(uplSpec)] : []) as any;
+					const liveBody = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+					const expectMissing = uplSpec !== "0";
+					assert.equal(liveBody.source, "exchange");
+					assert.equal(liveBody.equityVerified, true, `live[${String(uplSpec)}]: equityVerified`);
+					assert.equal(liveBody.assetSummary?.equity, 600, `live[${String(uplSpec)}]: equity=600`);
+					assert.equal(liveBody.walletBalanceUsdt, 1000, `live[${String(uplSpec)}]: wallet=1000`);
+					assert.equal(liveBody.availableBalance, 100, `live[${String(uplSpec)}]: avail=100`);
+					assert.equal(liveBody.uplMissing, expectMissing, `live[${String(uplSpec)}]: uplMissing`);
+					assert.equal(liveBody.unrealisedPnl, expectMissing ? null : 0, `live[${String(uplSpec)}]: unrealisedPnl`);
+					assert.equal(liveBody.initialBalance, null, `live[${String(uplSpec)}]: no hardcoded 100 baseline`);
+					assert.equal(liveBody.initialBalanceSource, "none");
+					assert.equal(liveBody.returnPercent, null, `live[${String(uplSpec)}]: must NOT report +500%`);
+				}
+
+				// 2) Empty DB + invalid INITIAL_BALANCE formats (hex 0x3e8, binary, octal, junk, Infinity/NaN, underflow/overflow, <=0, whitespace)
+				// must NEVER produce fake initialBalance or fake returnPercent in /api/account
+				for (const invalidInitial of [
+					"0x3e8", "0X3E8", "0b1010", "0o777", "100abc", "Infinity", "-Infinity",
+					"NaN", "1e999", "1e-999", "1e", "0", "-100", "", "   ",
+				]) {
+					process.env.INITIAL_BALANCE = invalidInitial;
+					resetExchangeClient();
+					OkxClient.prototype.request = (async (_m: string, ep: string) =>
+						ep === "/api/v5/account/balance" ? [makeCommonOkx("0")] : []) as any;
+					const invalidCfgBody = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+					assert.equal(invalidCfgBody.assetSummary?.equity, 600, `invalid INITIAL_BALANCE=${JSON.stringify(invalidInitial)}: equity`);
+					assert.equal(invalidCfgBody.initialBalance, null, `invalid INITIAL_BALANCE=${JSON.stringify(invalidInitial)}: initialBalance must be null`);
+					assert.equal(invalidCfgBody.initialBalanceSource, "none", `invalid INITIAL_BALANCE=${JSON.stringify(invalidInitial)}: source must be none`);
+					assert.equal(invalidCfgBody.returnPercent, null, `invalid INITIAL_BALANCE=${JSON.stringify(invalidInitial)}: returnPercent must be null`);
+				}
+
+				// 2b) Empty DB + explicit valid decimal INITIAL_BALANCE ("500", " 500 ", "600.5") -> consistent config baseline
+				for (const [rawInitial, expectedBase, expectedReturn] of [
+					["500", 500, 20],
+					[" 500 ", 500, 20],
+					["600.5", 600.5, ((600 - 600.5) / 600.5) * 100],
+				] as const) {
+					process.env.INITIAL_BALANCE = rawInitial;
+					resetExchangeClient();
+					OkxClient.prototype.request = (async (_m: string, ep: string) =>
+						ep === "/api/v5/account/balance" ? [makeCommonOkx("omit")] : []) as any;
+					const cfgBaseBody = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+					assert.equal(cfgBaseBody.initialBalance, expectedBase, `valid INITIAL_BALANCE=${JSON.stringify(rawInitial)}`);
+					assert.equal(cfgBaseBody.initialBalanceSource, "config", `valid INITIAL_BALANCE=${JSON.stringify(rawInitial)}`);
+					assert.ok(
+						Math.abs(cfgBaseBody.returnPercent - expectedReturn) < 1e-9,
+						`valid INITIAL_BALANCE=${JSON.stringify(rawInitial)}: expected ${expectedReturn}, got ${cfgBaseBody.returnPercent}`,
+					);
+					assert.equal(cfgBaseBody.uplMissing, true);
+					assert.equal(cfgBaseBody.unrealisedPnl, null);
+				}
+				delete process.env.INITIAL_BALANCE;
+
+				// 3) Snapshot cache path & refresh-failure fallback to snapshot
+				let mockedSnap: any = null;
+				const snapApp = createApiRoutes({ getAccountSnapshot: () => mockedSnap });
+				const snapLogin = await snapApp.request("/api/login", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ password }),
+				});
+				const snapHeaders = { Authorization: "Bearer " + ((await snapLogin.json()) as { token: string }).token };
+				for (const [label, snapValue, expectMissing] of [
+					[
+						"snapshot uplMissing=true with placeholder 0",
+						{ totalBalance: 600, availableBalance: 100, unrealisedPnl: 0, uplMissing: true, returnPercent: 0, timestamp: new Date().toISOString(), dashboardBalance: { walletBalanceUsdt: 1000, availableBalanceUsdt: 100, equityCurrency: "USDT" } },
+						true,
+					],
+					[
+						"snapshot unrealisedPnl=null",
+						{ totalBalance: 600, availableBalance: 100, unrealisedPnl: null, returnPercent: 0, timestamp: new Date().toISOString(), dashboardBalance: { walletBalanceUsdt: 1000, availableBalanceUsdt: 100, equityCurrency: "USDT" } },
+						true,
+					],
+					[
+						"snapshot explicit zero upl",
+						{ totalBalance: 600, availableBalance: 100, unrealisedPnl: 0, uplMissing: false, returnPercent: 0, timestamp: new Date().toISOString(), dashboardBalance: { walletBalanceUsdt: 1000, availableBalanceUsdt: 100, equityCurrency: "USDT" } },
+						false,
+					],
+				] as const) {
+					mockedSnap = snapValue;
+					const snapBody = await (await snapApp.request("/api/account", { headers: snapHeaders })).json() as any;
+					assert.equal(snapBody.source, "snapshot", label);
+					assert.equal(snapBody.assetSummary?.equity, 600, label);
+					assert.equal(snapBody.walletBalanceUsdt, 1000, label);
+					assert.equal(snapBody.availableBalance, 100, label);
+					assert.equal(snapBody.uplMissing, expectMissing, label);
+					assert.equal(snapBody.unrealisedPnl, expectMissing ? null : 0, label);
+					assert.equal(snapBody.returnPercent, null, `${label}: empty DB snapshot without config has null returnPercent`);
+
+					// Refresh failure falls back to snapshot with identical uplMissing & equity semantics
+					resetExchangeClient();
+					OkxClient.prototype.request = (async () => { throw new Error("offline simulated refresh failure"); }) as any;
+					const snapFallback = await (await snapApp.request("/api/account?refresh=1", { headers: snapHeaders })).json() as any;
+					assert.equal(snapFallback.source, "snapshot", `${label}: fallback source`);
+					assert.equal(snapFallback.assetSummary?.equity, 600, `${label}: fallback equity`);
+					assert.equal(snapFallback.walletBalanceUsdt, 1000, `${label}: fallback wallet`);
+					assert.equal(snapFallback.availableBalance, 100, `${label}: fallback avail`);
+					assert.equal(snapFallback.uplMissing, expectMissing, `${label}: fallback uplMissing`);
+					assert.equal(snapFallback.unrealisedPnl, expectMissing ? null : 0, `${label}: fallback upl`);
+				}
+				mockedSnap = null;
+
+				// 4) History path (NULL vs explicit 0) & refresh-failure fallback to history, plus valid history baseline (600 -> 0%, 660 -> +10%)
+				await db.execute(
+					"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-01T00:00:00Z', 600, 100, 1000, NULL, 0, 0)",
+				);
+				const histNullBody = await (await app.request("/api/account", { headers })).json() as any;
+				assert.equal(histNullBody.source, "history");
+				assert.equal(histNullBody.stale, true);
+				assert.equal(histNullBody.assetSummary?.equity, 600);
+				assert.equal(histNullBody.walletBalanceUsdt, 1000);
+				assert.equal(histNullBody.dashboardBalance?.walletBalanceUsdt, 1000);
+				assert.equal(histNullBody.availableBalance, 100);
+				assert.equal(histNullBody.uplMissing, true);
+				assert.equal(histNullBody.unrealisedPnl, null);
+				assert.equal(histNullBody.initialBalance, 600);
+				assert.equal(histNullBody.initialBalanceSource, "history");
+				assert.equal(histNullBody.returnPercent, 0);
+
+				resetExchangeClient();
+				OkxClient.prototype.request = (async () => { throw new Error("offline simulated refresh failure"); }) as any;
+				const histFallbackBody = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+				assert.equal(histFallbackBody.source, "history");
+				assert.equal(histFallbackBody.stale, true);
+				assert.equal(histFallbackBody.assetSummary?.equity, 600);
+				assert.equal(histFallbackBody.walletBalanceUsdt, 1000);
+				assert.equal(histFallbackBody.availableBalance, 100);
+				assert.equal(histFallbackBody.uplMissing, true);
+				assert.equal(histFallbackBody.unrealisedPnl, null);
+				assert.equal(histFallbackBody.returnPercent, 0);
+
+				// Live refresh after valid history baseline=600 -> equity 660 yields +10%
+				resetExchangeClient();
+				OkxClient.prototype.request = (async (_m: string, ep: string) =>
+					ep === "/api/v5/account/balance"
+						? [{ totalEq: "660", details: [{ ccy: "USDT", eq: "1000", eqUsd: "1000", cashBal: "1000", availBal: "100" }, { ccy: "BTC", eq: "-0.01", eqUsd: "-340" }] }]
+						: []) as any;
+				const liveWithHistBase = await (await app.request("/api/account?refresh=1", { headers })).json() as any;
+				assert.equal(liveWithHistBase.initialBalance, 600);
+				assert.equal(liveWithHistBase.initialBalanceSource, "history");
+				assert.equal(liveWithHistBase.returnPercent, 10);
+				assert.equal(liveWithHistBase.uplMissing, true);
+				assert.equal(liveWithHistBase.unrealisedPnl, null);
+
+				// History explicit zero unrealized_pnl=0 preserves real zero
+				await db.execute(
+					"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-02T00:00:00Z', 600, 100, 1000, 0, 0, 0)",
+				);
+				const histZeroBody = await (await app.request("/api/account", { headers })).json() as any;
+				assert.equal(histZeroBody.source, "history");
+				assert.equal(histZeroBody.uplMissing, false);
+				assert.equal(histZeroBody.unrealisedPnl, 0);
+				assert.equal(histZeroBody.walletBalanceUsdt, 1000);
+				assert.equal(histZeroBody.returnPercent, 0);
+			} finally {
+				if (prevInitialBalanceEnv === undefined) delete process.env.INITIAL_BALANCE;
+				else process.env.INITIAL_BALANCE = prevInitialBalanceEnv;
+			}
+		} finally {
+			OkxClient.prototype.request = prevOkxReq;
+			resetExchangeClient();
+			if (prevExchange === undefined) delete process.env.EXCHANGE; else process.env.EXCHANGE = prevExchange;
+			if (prevOkxTestnet === undefined) delete process.env.OKX_USE_TESTNET; else process.env.OKX_USE_TESTNET = prevOkxTestnet;
+			if (prevOkxWs === undefined) delete process.env.OKX_USE_WEBSOCKET; else process.env.OKX_USE_WEBSOCKET = prevOkxWs;
+			if (prevOkxKey === undefined) delete process.env.OKX_API_KEY; else process.env.OKX_API_KEY = prevOkxKey;
+			if (prevOkxSecret === undefined) delete process.env.OKX_API_SECRET; else process.env.OKX_API_SECRET = prevOkxSecret;
+			if (prevOkxPass === undefined) delete process.env.OKX_API_PASSPHRASE; else process.env.OKX_API_PASSPHRASE = prevOkxPass;
+		}
 		assert.equal((await app.request("/api/runtime-config", { method: "PATCH", headers: { Cookie: cookie } })).status, 403);
 		assert.equal((await app.request("/api/agent/v1/admin/tokens", { headers: { Cookie: cookie } })).status, 403);
 		const logout = await app.request("/api/logout", { method: "POST", headers: { Cookie: cookie } });

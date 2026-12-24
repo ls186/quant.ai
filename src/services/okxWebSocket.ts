@@ -32,6 +32,35 @@ interface SubscriptionCallback {
   (data: any): void;
 }
 
+export interface OkxWebSocketOptions {
+  ackTimeoutMs?: number;
+  ackRetryBaseMs?: number;
+  ackRetryMaxMs?: number;
+  minFrameIntervalMs?: number;
+}
+
+interface OkxInFlightRequest {
+  id: string;
+  op: "subscribe" | "unsubscribe";
+  remainingKeys: Set<string>;
+  keySeqs: Map<string, number>;
+  generation: number;
+  sentAt: number;
+  timer: NodeJS.Timeout;
+}
+
+interface OkxRetryEntry {
+  op: "subscribe" | "unsubscribe";
+  attempts: number;
+  nextRetryAt: number;
+  generation: number;
+}
+
+interface OkxTimedOutSubscribeRecord {
+  keys: Set<string>;
+  generation: number;
+}
+
 interface CandleCache {
   data: any[];
   lastUpdate: number;
@@ -45,12 +74,36 @@ export class OkxWebSocketClient {
   private ws: WebSocket | null = null;
   private readonly wsUrl: string;
   private subscriptions: Map<string, Set<SubscriptionCallback>> = new Map();
+  // 业务期望订阅的频道集合（含无回调的缓存型订阅）
+  private desiredChannels: Set<string> = new Set();
+  // 已确认活跃频道集合（仅在收到当前连接订阅成功回执后加入）
   private activeChannels: Set<string> = new Set();
+  // 订阅请求超时但对端可能已执行的同代不确定状态（取消时必须限速退订清理）
+  private uncertainChannels: Set<string> = new Set();
+  // 服务端可能已订阅但业务已退订、等待 unsubscribe 回执的频道集合
+  private staleServerChannels: Set<string> = new Set();
+  // 在途控制请求（按 id 追踪，支持 OKX 逐 arg 回执与整批拒绝）
+  private inFlightRequests: Map<string, OkxInFlightRequest> = new Map();
+  // 同代超时 subscribe 元数据，用于识别迟到成功回执并触发滞后退订清理
+  private timedOutSubscribes: Map<string, OkxTimedOutSubscribeRecord> = new Map();
+  private channelSeq: Map<string, number> = new Map();
+  private retryState: Map<string, OkxRetryEntry> = new Map();
+  private retryTimer: NodeJS.Timeout | null = null;
+  private outboundQueue: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private cancelDelay?: () => void;
+  private lastOutboundFrameTs = -Infinity;
+  private nextReqId = 1;
+  private readonly minFrameIntervalMs: number;
+  private readonly ackTimeoutMs: number;
+  private readonly ackRetryBaseMs: number;
+  private readonly ackRetryMaxMs: number;
   private isConnected: boolean = false;
   // 中文注释：连接中的标记，避免并发多次连接
   private isConnecting: boolean = false;
   // 中文注释：连接中的 Promise，用于复用并发请求
   private pendingConnectPromise: Promise<void> | null = null;
+  private cancelConnect?: () => void;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private pongTimer: NodeJS.Timeout | null = null;
@@ -80,11 +133,19 @@ export class OkxWebSocketClient {
   private markPriceCache: Map<string, { markPx: string; ts: string; updateTime: number }> = new Map();
   private candleCache: Map<string, CandleCache> = new Map();
 
-  constructor() {
+  constructor(options: OkxWebSocketOptions = {}) {
     const customUrl = String(process.env.OKX_WS_URL || "").trim();
     const isTestnet = process.env.OKX_USE_TESTNET === "true";
     this.wsUrl = customUrl || (isTestnet ? "wss://wspap.okx.com:8443/ws/v5/public" : "wss://ws.okx.com:8443/ws/v5/public");
+    this.minFrameIntervalMs = Math.max(1, options.minFrameIntervalMs ?? 300);
+    this.ackTimeoutMs = Math.max(10, options.ackTimeoutMs ?? 5000);
+    this.ackRetryBaseMs = Math.max(10, options.ackRetryBaseMs ?? 1000);
+    this.ackRetryMaxMs = Math.max(this.ackRetryBaseMs, options.ackRetryMaxMs ?? 30_000);
     logger.info(`OKX WebSocket 客户端初始化: ${this.wsUrl}`);
+  }
+
+  private createSocket() {
+    return new WebSocket(this.wsUrl);
   }
 
   /**
@@ -114,9 +175,34 @@ export class OkxWebSocketClient {
     this.pendingConnectPromise = new Promise((resolve, reject) => {
       try {
         logger.info("连接 OKX WebSocket...");
-        this.ws = new WebSocket(this.wsUrl);
+        const socketGeneration = this.generation;
+        const socket = this.createSocket();
+        this.ws = socket;
 
-        this.ws.on("open", () => {
+        // 连接超时处理：同时终止僵尸 socket 避免句柄泄漏
+        const connectTimeout = setTimeout(() => {
+          if (this.ws !== socket || socketGeneration !== this.generation) return;
+          if (!this.isConnected) {
+            this.isConnecting = false;
+            this.pendingConnectPromise = null;
+            this.consecutiveFailures += 1;
+            try { socket.terminate?.(); } catch {}
+            this.ws = null;
+            reject(new Error("WebSocket 连接超时"));
+          }
+        }, 10000);
+        this.cancelConnect = () => {
+          clearTimeout(connectTimeout);
+          reject(new Error("WebSocket 已断开"));
+        };
+
+        socket.on("open", () => {
+          clearTimeout(connectTimeout);
+          if (this.ws === socket) this.cancelConnect = undefined;
+          if (this.ws !== socket || socketGeneration !== this.generation) {
+            try { socket.terminate?.(); } catch {}
+            return reject(new Error("WebSocket superseded"));
+          }
           logger.info("OKX WebSocket 连接成功");
           this.isConnected = true;
           this.isConnecting = false;
@@ -124,23 +210,26 @@ export class OkxWebSocketClient {
           // 中文注释：连接成功后重置失败计数与禁用状态
           this.consecutiveFailures = 0;
           this.startPing();
-          
+
           // 重新订阅所有频道
-          this.resubscribeAll();
-          
+          void this.resubscribeAll();
+
           resolve();
         });
 
-        this.ws.on("message", (data: WebSocket.Data) => {
-          this.handleMessage(data.toString());
+        socket.on("message", (data: WebSocket.Data) => {
+          if (this.ws !== socket || socketGeneration !== this.generation) return;
+          this.handleMessage(data.toString(), socketGeneration);
         });
 
-        this.ws.on("error", (error: any) => {
+        socket.on("error", (error: any) => {
+          clearTimeout(connectTimeout);
+          if (this.ws === socket) this.cancelConnect = undefined;
+          if (this.ws !== socket || socketGeneration !== this.generation) return;
           // 中文注释：记录错误并更新失败计数
           logger.error("OKX WebSocket 错误:", error);
           this.consecutiveFailures += 1;
           // 中文注释：ECONNRESET 等网络错误触发熔断判断
-          const code = error?.code || error?.message;
           if (this.consecutiveFailures >= this.disableAfterFailures && this.shouldReconnect) {
             // 中文注释：进入禁用冷却期，停止重连
             this.wsDisabledUntil = Date.now() + this.disableCooldownMs;
@@ -165,31 +254,23 @@ export class OkxWebSocketClient {
           reject(error);
         });
 
-        this.ws.on("close", () => {
+        socket.on("close", () => {
+          clearTimeout(connectTimeout);
+          if (this.ws === socket) this.cancelConnect = undefined;
+          if (this.ws !== socket || socketGeneration !== this.generation) return;
           logger.warn("OKX WebSocket 连接关闭");
           this.isConnected = false;
           this.isConnecting = false;
           this.pendingConnectPromise = null;
           this.stopPing();
-          
+          this.ws = null;
+          this.resetOutboundState();
+          reject(new Error("WebSocket 已断开"));
+
           if (this.shouldReconnect) {
             this.scheduleReconnect();
           }
         });
-
-        // 连接超时处理：同时终止僵尸 socket 避免句柄泄漏
-        const connectTimeout = setTimeout(() => {
-          if (!this.isConnected) {
-            this.isConnecting = false;
-            this.pendingConnectPromise = null;
-            this.consecutiveFailures += 1;
-            try { this.ws?.terminate(); } catch {}
-            this.ws = null;
-            reject(new Error("WebSocket 连接超时"));
-          }
-        }, 10000);
-        this.ws.once("open", () => clearTimeout(connectTimeout));
-        this.ws.once("error", () => clearTimeout(connectTimeout));
       } catch (error) {
         logger.error("WebSocket 连接失败:", error);
         this.isConnecting = false;
@@ -207,27 +288,61 @@ export class OkxWebSocketClient {
   disconnect(): void {
     this.shouldReconnect = false;
     this.stopPing();
-    
+
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
+    this.cancelConnect?.();
+    this.cancelConnect = undefined;
+
     if (this.ws) {
-      this.ws.close();
+      const socket = this.ws;
       this.ws = null;
+      try { socket.close(); } catch {}
     }
 
     this.isConnected = false;
     this.isConnecting = false;
     this.pendingConnectPromise = null;
+    this.resetOutboundState();
     logger.info("OKX WebSocket 已断开");
+  }
+
+  private resetOutboundState(): void {
+    this.generation++;
+    this.cancelDelay?.();
+    this.outboundQueue = Promise.resolve();
+    this.activeChannels.clear();
+    this.uncertainChannels.clear();
+    this.staleServerChannels.clear();
+    for (const req of this.inFlightRequests.values()) {
+      clearTimeout(req.timer);
+    }
+    this.inFlightRequests.clear();
+    this.timedOutSubscribes.clear();
+    this.channelSeq.clear();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.retryState.clear();
+  }
+
+  private getDesiredChannels(): Set<string> {
+    const desired = new Set<string>(this.desiredChannels);
+    for (const [key, callbacks] of this.subscriptions) {
+      if (callbacks.size > 0) desired.add(key);
+    }
+    return desired;
   }
 
   /**
    * 处理 WebSocket 消息
    */
-  private handleMessage(message: string): void {
+  private handleMessage(message: string, messageGeneration: number = this.generation): void {
+    if (messageGeneration !== this.generation) return;
     try {
       // 处理 pong 响应（pong 是纯字符串，不是 JSON）
       if (message === "pong") {
@@ -240,15 +355,9 @@ export class OkxWebSocketClient {
 
       const data = JSON.parse(message);
 
-      // 处理订阅响应
-      if (data.event === "subscribe") {
-        logger.debug(`订阅成功: ${data.arg?.channel} ${data.arg?.instId || ""}`);
-        return;
-      }
-
-      // 处理错误
-      if (data.event === "error") {
-        logger.error(`WebSocket 错误: ${data.msg} (code: ${data.code})`);
+      // 处理订阅/退订/错误控制回执
+      if (data.event === "subscribe" || data.event === "unsubscribe" || data.event === "error") {
+        this.handleControlEvent(data, messageGeneration);
         return;
       }
 
@@ -330,6 +439,410 @@ export class OkxWebSocketClient {
     }
   }
 
+  private handleControlEvent(data: any, messageGeneration: number): void {
+    if (messageGeneration !== this.generation) return;
+    const rawId = data.id;
+    const reqId =
+      (typeof rawId === "string" && rawId.trim() !== "") || typeof rawId === "number"
+        ? String(rawId).trim()
+        : null;
+    const rawChannel = typeof data.arg?.channel === "string" ? data.arg.channel.trim() : "";
+    const rawInstId =
+      typeof data.arg?.instId === "string" && data.arg.instId.trim() !== ""
+        ? data.arg.instId.trim()
+        : undefined;
+    const argKey = rawChannel ? this.getSubscriptionKey(rawChannel, rawInstId) : null;
+    const eventOp: "subscribe" | "unsubscribe" | null =
+      data.event === "subscribe" ? "subscribe" : data.event === "unsubscribe" ? "unsubscribe" : null;
+    const isErrorEvent =
+      data.event === "error" ||
+      (data.code !== undefined && data.code !== null && String(data.code) !== "" && String(data.code) !== "0");
+
+    let req: OkxInFlightRequest | undefined;
+    if (reqId) {
+      req = this.inFlightRequests.get(reqId);
+      if (!req) {
+        const timedOut = this.timedOutSubscribes.get(reqId);
+        if (timedOut && timedOut.generation === this.generation && !isErrorEvent && eventOp === "subscribe" && argKey && timedOut.keys.has(argKey)) {
+          timedOut.keys.delete(argKey);
+          if (timedOut.keys.size === 0) this.timedOutSubscribes.delete(reqId);
+          const desired = this.getDesiredChannels();
+          if (!desired.has(argKey) && !this.hasLatestInFlight(argKey, "unsubscribe")) {
+            this.activeChannels.delete(argKey);
+            this.staleServerChannels.add(argKey);
+            if (this.isWebSocketConnected()) {
+              void this.sendControlBatches("unsubscribe", [argKey], 20, this.minFrameIntervalMs).catch(err =>
+                logger.warn("OKX 迟到回执清理多余订阅失败", err),
+              );
+            }
+          }
+        } else {
+          logger.debug(`OKX 忽略重复或未知控制回执: id=${reqId} event=${data.event}`);
+        }
+        return;
+      }
+    } else if (argKey) {
+      // 无 id 回执仅在精确命中唯一同操作在途请求时放行，存在歧义一律拒收
+      const matches: OkxInFlightRequest[] = [];
+      for (const candidate of this.inFlightRequests.values()) {
+        if (candidate.generation !== this.generation) continue;
+        if (eventOp && candidate.op !== eventOp) continue;
+        if (candidate.remainingKeys.has(argKey)) {
+          matches.push(candidate);
+        }
+      }
+      if (matches.length === 1) {
+        req = matches[0];
+      }
+    } else if (isErrorEvent && this.inFlightRequests.size === 1) {
+      const only = [...this.inFlightRequests.values()][0];
+      if (!eventOp || only.op === eventOp) req = only;
+    }
+
+    if (!req || req.generation !== this.generation) return;
+
+    // 严格校验操作类型一致：反向操作（如 unsubscribe 响应 subscribe 请求）一律拒收
+    if (eventOp && eventOp !== req.op) {
+      logger.warn(`OKX 拒绝反向操作回执: reqOp=${req.op} event=${eventOp} id=${req.id} arg=${argKey ?? "<missing>"}`);
+      return;
+    }
+
+    // 严格校验目标 arg：成功回执必须携带合法且属于当前请求的 arg（缺 arg 或错 arg 一律拒收，多目标绝不误确认）
+    if (!isErrorEvent) {
+      if (!eventOp || !argKey || !req.remainingKeys.has(argKey)) {
+        logger.warn(`OKX 拒绝缺 arg 或错目标成功回执: reqOp=${req.op} id=${req.id} arg=${argKey ?? "<missing>"}`);
+        return;
+      }
+    }
+
+    const targetKeys = argKey
+      ? (req.remainingKeys.has(argKey) ? [argKey] : [])
+      : (isErrorEvent && reqId ? [...req.remainingKeys] : []);
+
+    if (!targetKeys.length) {
+      logger.debug(`OKX 忽略重复或不匹配控制回执: id=${req.id} key=${argKey ?? "<missing>"}`);
+      return;
+    }
+
+    for (const key of targetKeys) req.remainingKeys.delete(key);
+    if (req.remainingKeys.size === 0) {
+      clearTimeout(req.timer);
+      this.inFlightRequests.delete(req.id);
+    }
+
+    if (!isErrorEvent) {
+      logger.debug(`OKX 订阅控制回执确认: op=${req.op} id=${req.id} keys=${targetKeys.join(",")}`);
+      this.onControlAck(req, targetKeys);
+    } else {
+      logger.error(`OKX WebSocket 控制错误: ${data.msg} (code: ${data.code}) id=${req.id} keys=${targetKeys.join(",")}`);
+      this.onControlFailure(req, targetKeys, "error");
+    }
+  }
+
+  private onControlAck(req: OkxInFlightRequest, keys: string[]): void {
+    if (req.generation !== this.generation) return;
+    const desired = this.getDesiredChannels();
+    const staleToUnsub: string[] = [];
+    const needResub: string[] = [];
+
+    for (const key of keys) {
+      if (this.channelSeq.get(key) !== req.keySeqs.get(key)) continue;
+      if (req.op === "subscribe") {
+        if (desired.has(key)) {
+          this.activeChannels.add(key);
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.delete(key);
+          this.retryState.delete(key);
+        } else {
+          this.activeChannels.delete(key);
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.add(key);
+          staleToUnsub.push(key);
+        }
+      } else {
+        this.activeChannels.delete(key);
+        this.uncertainChannels.delete(key);
+        this.staleServerChannels.delete(key);
+        this.retryState.delete(key);
+        if (desired.has(key)) needResub.push(key);
+      }
+    }
+
+    if (staleToUnsub.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches("unsubscribe", staleToUnsub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("OKX 清理多余订阅失败", err),
+      );
+    }
+    if (needResub.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches("subscribe", needResub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("OKX 退订确认后重订阅失败", err),
+      );
+    }
+  }
+
+  private onControlFailure(req: OkxInFlightRequest, keys: string[], reason: "error" | "timeout"): void {
+    if (req.generation !== this.generation) return;
+    const desired = this.getDesiredChannels();
+    const unsubCleanup: string[] = [];
+
+    if (req.op === "subscribe" && reason === "timeout" && keys.length > 0) {
+      if (this.timedOutSubscribes.size >= 512) {
+        const oldestKey = this.timedOutSubscribes.keys().next().value;
+        if (oldestKey !== undefined) this.timedOutSubscribes.delete(oldestKey);
+      }
+      this.timedOutSubscribes.set(req.id, { keys: new Set(keys), generation: req.generation });
+    }
+
+    for (const key of keys) {
+      if (this.channelSeq.get(key) !== req.keySeqs.get(key)) continue;
+      if (req.op === "subscribe") {
+        this.activeChannels.delete(key);
+        if (reason === "timeout") {
+          this.uncertainChannels.add(key);
+        }
+        if (desired.has(key)) {
+          this.scheduleChannelRetry(key, "subscribe", req.generation, reason);
+        } else {
+          this.retryState.delete(key);
+          if (this.uncertainChannels.has(key)) {
+            this.staleServerChannels.add(key);
+            unsubCleanup.push(key);
+          }
+        }
+      } else {
+        if (!desired.has(key)) {
+          this.staleServerChannels.add(key);
+          this.scheduleChannelRetry(key, "unsubscribe", req.generation, reason);
+        } else {
+          this.staleServerChannels.delete(key);
+          this.retryState.delete(key);
+        }
+      }
+    }
+
+    if (unsubCleanup.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches("unsubscribe", unsubCleanup, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("OKX 超时后清理多余订阅失败", err),
+      );
+    }
+  }
+
+  private scheduleChannelRetry(
+    key: string,
+    op: "subscribe" | "unsubscribe",
+    generation: number,
+    reason: "error" | "timeout",
+  ): void {
+    if (generation !== this.generation || !this.isWebSocketConnected()) return;
+    const existing = this.retryState.get(key);
+    const prevAttempts = existing && existing.generation === generation && existing.op === op
+      ? existing.attempts
+      : 0;
+    const delay = Math.min(this.ackRetryBaseMs * Math.pow(2, prevAttempts), this.ackRetryMaxMs);
+    this.retryState.set(key, {
+      op,
+      attempts: prevAttempts + 1,
+      nextRetryAt: Date.now() + delay,
+      generation,
+    });
+    logger.debug(`安排 OKX WS 控制重试: key=${key} op=${op} reason=${reason} attempt=${prevAttempts + 1} delayMs=${delay}`);
+    this.armRetryTimer();
+  }
+
+  private armRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const generation = this.generation;
+    let earliest = Infinity;
+    for (const entry of this.retryState.values()) {
+      if (entry.generation !== generation) continue;
+      if (Number.isFinite(entry.nextRetryAt) && entry.nextRetryAt < earliest) {
+        earliest = entry.nextRetryAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    this.retryTimer = setTimeout(() => {
+      this.flushRetryQueue(generation);
+    }, Math.max(0, earliest - Date.now()));
+    this.retryTimer.unref?.();
+  }
+
+  private flushRetryQueue(expectedGeneration: number): void {
+    this.retryTimer = null;
+    if (expectedGeneration !== this.generation || !this.isWebSocketConnected()) return;
+    const now = Date.now();
+    const desired = this.getDesiredChannels();
+    const toSub: string[] = [];
+    const toUnsub: string[] = [];
+
+    for (const [key, entry] of this.retryState) {
+      if (entry.generation !== expectedGeneration) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.op === "subscribe" && !desired.has(key)) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.op === "unsubscribe" && desired.has(key)) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.nextRetryAt <= now) {
+        entry.nextRetryAt = Infinity;
+        if (entry.op === "subscribe") toSub.push(key);
+        else toUnsub.push(key);
+      }
+    }
+
+    this.armRetryTimer();
+
+    if (toSub.length > 0) {
+      void this.sendControlBatches("subscribe", toSub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("OKX 退避重订阅失败", err),
+      );
+    }
+    if (toUnsub.length > 0) {
+      void this.sendControlBatches("unsubscribe", toUnsub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("OKX 退避退订失败", err),
+      );
+    }
+  }
+
+  private hasLatestInFlight(key: string, op: "subscribe" | "unsubscribe"): boolean {
+    const latestSeq = this.channelSeq.get(key);
+    if (latestSeq === undefined) return false;
+    for (const req of this.inFlightRequests.values()) {
+      if (req.generation !== this.generation || req.op !== op) continue;
+      if (req.remainingKeys.has(key) && req.keySeqs.get(key) === latestSeq) return true;
+    }
+    return false;
+  }
+
+  private isInBackoffCooldown(key: string, op: "subscribe" | "unsubscribe"): boolean {
+    const entry = this.retryState.get(key);
+    if (!entry || entry.generation !== this.generation || entry.op !== op) return false;
+    return Number.isFinite(entry.nextRetryAt) && entry.nextRetryAt > Date.now();
+  }
+
+  private sendControlFrame(
+    op: "subscribe" | "unsubscribe",
+    keys: string[],
+    generation: number,
+    interval = this.minFrameIntervalMs,
+  ): Promise<void> {
+    const socket = this.ws;
+    if (!socket) return Promise.reject(new Error("WebSocket 未连接"));
+    const requested = [...new Set(keys)];
+    const subscribing = op === "subscribe";
+    const pending = () => {
+      if (generation !== this.generation || socket !== this.ws || socket.readyState !== WebSocket.OPEN) {
+        throw new Error("WebSocket 已断开");
+      }
+      const desired = this.getDesiredChannels();
+      return requested.filter(key => {
+        if (subscribing) {
+          if (!desired.has(key)) return false;
+          if (this.activeChannels.has(key)) return false;
+          if (this.hasLatestInFlight(key, "subscribe")) return false;
+          if (this.isInBackoffCooldown(key, "subscribe")) return false;
+          return true;
+        }
+        if (desired.has(key)) return false;
+        const needsUnsub =
+          this.activeChannels.has(key) ||
+          this.hasLatestInFlight(key, "subscribe") ||
+          this.staleServerChannels.has(key) ||
+          this.uncertainChannels.has(key);
+        if (!needsUnsub) return false;
+        if (this.hasLatestInFlight(key, "unsubscribe")) return false;
+        if (this.isInBackoffCooldown(key, "unsubscribe")) return false;
+        return true;
+      });
+    };
+
+    const task = this.outboundQueue.then(async () => {
+      if (!pending().length) return;
+      let delay = this.lastOutboundFrameTs + interval - Date.now();
+      while (delay > 0) {
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            this.cancelDelay = undefined;
+            resolve();
+          };
+          const timer = setTimeout(finish, delay);
+          this.cancelDelay = finish;
+        });
+        if (generation !== this.generation) throw new Error("WebSocket 已断开");
+        delay = this.lastOutboundFrameTs + interval - Date.now();
+      }
+      const batchKeys = pending();
+      if (!batchKeys.length) return;
+      const reqId = String(this.nextReqId++);
+      const args = batchKeys.map(key => {
+        const [channel, instId] = this.parseSubscriptionKey(key);
+        return instId ? { channel, instId } : { channel };
+      });
+      socket.send(JSON.stringify({ id: reqId, op, args }));
+      const sentAt = Date.now();
+      this.lastOutboundFrameTs = sentAt;
+      if (generation !== this.generation) throw new Error("WebSocket 已断开");
+
+      const keySeqs = new Map<string, number>();
+      for (const key of batchKeys) {
+        const nextSeq = (this.channelSeq.get(key) ?? 0) + 1;
+        this.channelSeq.set(key, nextSeq);
+        keySeqs.set(key, nextSeq);
+        if (!subscribing) {
+          this.activeChannels.delete(key);
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.add(key);
+        } else {
+          this.staleServerChannels.delete(key);
+        }
+      }
+
+      const reqTimer = setTimeout(() => {
+        if (this.generation !== generation) return;
+        const current = this.inFlightRequests.get(reqId);
+        if (current !== req) return;
+        this.inFlightRequests.delete(reqId);
+        const timedOutKeys = [...req.remainingKeys];
+        req.remainingKeys.clear();
+        logger.warn(`OKX WS 控制回执超时: op=${op} id=${reqId} keys=${timedOutKeys.join(",")}`);
+        this.onControlFailure(req, timedOutKeys, "timeout");
+      }, this.ackTimeoutMs);
+      reqTimer.unref?.();
+      const req: OkxInFlightRequest = {
+        id: reqId,
+        op,
+        remainingKeys: new Set(batchKeys),
+        keySeqs,
+        generation,
+        sentAt,
+        timer: reqTimer,
+      };
+      this.inFlightRequests.set(reqId, req);
+    });
+    this.outboundQueue = task.catch(() => {});
+    return task;
+  }
+
+  private async sendControlBatches(
+    op: "subscribe" | "unsubscribe",
+    keys: string[],
+    size = 20,
+    interval = 350,
+  ): Promise<void> {
+    const generation = this.generation;
+    for (let i = 0; i < keys.length; i += size) {
+      await this.sendControlFrame(op, keys.slice(i, i + size), generation, interval);
+    }
+  }
+
   /**
    * 订阅频道
    */
@@ -343,32 +856,23 @@ export class OkxWebSocketClient {
       await this.connect();
     }
 
-    const arg: any = { channel };
-    if (instId) {
-      arg.instId = instId;
-    }
-
-    const subscribeMsg = {
-      op: "subscribe",
-      args: [arg],
-    };
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      const key = this.getSubscriptionKey(channel, instId);
-      this.activeChannels.add(key);
-      this.ws.send(JSON.stringify(subscribeMsg));
-      logger.debug(`发送订阅请求: ${channel} ${instId || ""}`);
-
-      // 保存回调
-      if (callback) {
-        if (!this.subscriptions.has(key)) {
-          this.subscriptions.set(key, new Set());
-        }
-        this.subscriptions.get(key)!.add(callback);
-      }
-    } else {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("WebSocket 未连接");
     }
+
+    const key = this.getSubscriptionKey(channel, instId);
+    this.desiredChannels.add(key);
+    if (this.retryState.get(key)?.op === "unsubscribe") {
+      this.retryState.delete(key);
+    }
+    if (callback) {
+      if (!this.subscriptions.has(key)) {
+        this.subscriptions.set(key, new Set());
+      }
+      this.subscriptions.get(key)!.add(callback);
+    }
+    await this.sendControlBatches("subscribe", [key], 20, this.minFrameIntervalMs);
+    logger.debug(`发送订阅请求: ${channel} ${instId || ""}`);
   }
 
   async subscribeBatch(items: Array<{ channel: string; instId?: string }>): Promise<void> {
@@ -379,46 +883,31 @@ export class OkxWebSocketClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("WebSocket 未连接");
     }
-    const args: Array<{ channel: string; instId?: string }> = [];
+    const keys: string[] = [];
     for (const item of items) {
       const key = this.getSubscriptionKey(item.channel, item.instId);
-      if (this.activeChannels.has(key)) continue;
-      this.activeChannels.add(key);
-      args.push(item.instId ? { channel: item.channel, instId: item.instId } : { channel: item.channel });
-    }
-    const BATCH_SIZE = 20;
-    for (let i = 0; i < args.length; i += BATCH_SIZE) {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
-      const chunk = args.slice(i, i + BATCH_SIZE);
-      this.ws.send(JSON.stringify({ op: "subscribe", args: chunk }));
-      if (i + BATCH_SIZE < args.length) {
-        await new Promise((r) => setTimeout(r, 350));
+      this.desiredChannels.add(key);
+      if (this.retryState.get(key)?.op === "unsubscribe") {
+        this.retryState.delete(key);
       }
+      keys.push(key);
     }
+    await this.sendControlBatches("subscribe", keys, 20, Math.max(this.minFrameIntervalMs, 350));
   }
 
   /**
    * 取消订阅频道
    */
   async unsubscribe(channel: string, instId?: string): Promise<void> {
-    const arg: any = { channel };
-    if (instId) {
-      arg.instId = instId;
+    const key = this.getSubscriptionKey(channel, instId);
+    this.subscriptions.delete(key);
+    this.desiredChannels.delete(key);
+    if (this.retryState.get(key)?.op === "subscribe") {
+      this.retryState.delete(key);
     }
-
-    const unsubscribeMsg = {
-      op: "unsubscribe",
-      args: [arg],
-    };
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(unsubscribeMsg));
+    if (this.isWebSocketConnected()) {
+      await this.sendControlBatches("unsubscribe", [key], 20, this.minFrameIntervalMs);
       logger.info(`取消订阅: ${channel} ${instId || ""}`);
-
-      // 移除回调与持久订阅记录
-      const key = this.getSubscriptionKey(channel, instId);
-      this.subscriptions.delete(key);
-      this.activeChannels.delete(key);
     }
   }
 
@@ -571,26 +1060,15 @@ export class OkxWebSocketClient {
   }
 
   /**
-   * 重新订阅所有频道（包含缓存型订阅与带回调订阅，分批发送避免限流）
+   * 重新订阅所有频道（包含缓存型订阅与带回调订阅，分批节流发送并等待回执确认）
    */
-  private resubscribeAll(): void {
-    const allKeys = new Set<string>([...this.activeChannels, ...this.subscriptions.keys()]);
-    if (allKeys.size === 0 || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const args: Array<{ channel: string; instId?: string }> = [];
-    for (const key of allKeys) {
-      const [channel, instId] = this.parseSubscriptionKey(key);
-      args.push(instId ? { channel, instId } : { channel });
-    }
-    const BATCH_SIZE = 20;
-    for (let i = 0; i < args.length; i += BATCH_SIZE) {
-      const chunk = args.slice(i, i + BATCH_SIZE);
-      const delay = Math.floor(i / BATCH_SIZE) * 350;
-      setTimeout(() => {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ op: "subscribe", args: chunk }));
-          logger.debug(`重新订阅批次 (${chunk.length} 个频道)`);
-        }
-      }, delay);
+  private async resubscribeAll(): Promise<void> {
+    const allKeys = [...this.getDesiredChannels()];
+    if (allKeys.length === 0 || !this.isWebSocketConnected()) return;
+    try {
+      await this.sendControlBatches("subscribe", allKeys, 20, Math.max(this.minFrameIntervalMs, 350));
+    } catch (error) {
+      logger.warn("OKX 重新订阅发送失败", error);
     }
   }
 
@@ -685,6 +1163,29 @@ export class OkxWebSocketClient {
    */
   isWebSocketDisabled(): boolean {
     return this.wsDisabledUntil !== null && Date.now() < this.wsDisabledUntil;
+  }
+
+  getSubscriptionState() {
+    return {
+      generation: this.generation,
+      desired: [...this.getDesiredChannels()].sort(),
+      active: [...this.activeChannels].sort(),
+      uncertain: [...this.uncertainChannels].sort(),
+      inFlight: [...this.inFlightRequests.values()].map(req => ({
+        id: req.id,
+        op: req.op,
+        keys: [...req.remainingKeys],
+        generation: req.generation,
+        sentAt: req.sentAt,
+      })),
+      retrying: [...this.retryState.entries()].map(([key, entry]) => ({
+        key,
+        op: entry.op,
+        attempts: entry.attempts,
+        nextRetryAt: entry.nextRetryAt,
+        generation: entry.generation,
+      })),
+    };
   }
 }
 

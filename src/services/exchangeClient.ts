@@ -35,6 +35,32 @@ const logger = createLogger({
   level: "info",
 });
 
+export interface FuturesAccountDashboardBalance {
+  walletBalanceUsdt: number | null;
+  availableBalanceUsdt?: number | null;
+  equityCurrency: "USDT" | "USD" | null;
+}
+
+export interface FuturesAccountInfo {
+  okxConversion?: import("./positionExposure").OkxConversion;
+  currency: string;
+  total?: string;
+  available?: string;
+  positionMargin?: string;
+  orderMargin?: string;
+  unrealisedPnl?: string;
+  /** True when the exchange omitted upl. The numeric fallback is not a reported zero. */
+  uplMissing?: boolean;
+  dashboardBalance?: FuturesAccountDashboardBalance;
+  /**
+   * OKX 硬止损专用只读上界证据（单位：USDT）。
+   * 仅当同次快照可数学证明有效权益 <= usdtEq 时输出；无法证明时必须省略（undefined）。
+   * 严禁用于增仓预算、峰值更新、accountRecorder 历史记录、回撤计算或账户 API 展示。
+   */
+  okxUsdtEquityUpperBound?: number;
+  [key: string]: any;
+}
+
 export interface FundingRateHistoryRange {
   startTime?: number;
   endTime?: number;
@@ -111,7 +137,7 @@ export interface IExchangeClient {
   /**
    * 获取当前持仓
    */
-  getPositions(retries?: number, options?: { forceRefresh?: boolean }): Promise<any[]>;
+  getPositions(retries?: number, options?: { forceRefresh?: boolean }): Promise<import("./positionExposure").ExchangePosition[]>;
 
   /** One-shot adapter preparation before the final quote; never persisted or exposed as a tool argument. */
   withOrderPreparation?<T>(params: {contract:string;size:number;price?:number;tif?:string;reduceOnly?:boolean;expectedLeverage?:number},

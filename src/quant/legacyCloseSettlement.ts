@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import { singleEntryCost } from './singleEntryCost';
 import { settleTp1Stop } from "./tp1Settlement";
 import type { Client, InValue } from "@libsql/client";
@@ -52,7 +53,7 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
       (order.quantity > Math.abs(request.size) && !near(order.quantity, Math.abs(request.size))))
     throw new Error("旧路径减仓成交价或数量不可核验");
   const uid = context.position?.position_uid ? String(context.position.position_uid) : null;
-  const exchangePositions = uid ? undefined : await client.getPositions(2, { forceRefresh: true });
+  const exchangePositions = uid ? undefined : await readExitContractPositions(client, request.contract);
   if (exchangePositions) validateExchangePositions(exchangePositions);
   // A terminal GTX partial fill owns only its executed quantity. Never allocate over the requested size.
   // An emergency exit during entry recovery is reconciled separately by settleFlat.

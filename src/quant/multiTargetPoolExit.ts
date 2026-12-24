@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import type {Client,Row} from "@libsql/client";
 import type {IExchangeClient} from "../services/exchangeClient";
 import type {QuantOrderContext,QuantOrderIntent,QuantOrderRequest} from "./orderJournal";
@@ -46,7 +47,7 @@ export async function assertMultiTargetDispatch(db:Client,intent:QuantOrderInten
 export async function prepareMultiTargetPoolExit(db:Client,client:IExchangeClient,symbol:string,side:"long"|"short",
   targets:MultiTargetExit["targets"]) {
   const positions=await poolPositions(db,symbol,side);
-  const pool=await freezePositionPoolSnapshot(db,client,positions);
+  const pool=await freezePositionPoolSnapshot(db,client,positions,"close");
   const info=await client.getContractInfo(`${symbol}_USDT`);
   const step=Number(info.orderSizeStep??info.lotSize??info.order_size_round);
   const total=targets.reduce((n,t)=>n+t.quantity,0);
@@ -79,7 +80,7 @@ export async function settleMultiTargetPoolExit(db:Client,client:IExchangeClient
   if(!exits.length||exits.some(f=>f.orderId!==orderId||f.side!==(plan.side==="long"?"sell":"buy")||f.timestamp<plan.observedAt)||
     !poolNear(exits.reduce((n,f)=>n+f.quantity,0),filledSize)) throw new Error("unknown_multi_target_execution");
   exits.forEach(f=>poolFillGross(f,plan));
-  const state=poolExchangeState(await client.getPositions(2,{forceRefresh:true}),plan.symbol,plan.side);
+  const state=poolExchangeState(await readExitContractPositions(client, `${plan.symbol}_USDT`),plan.symbol,plan.side);
   if(!poolNear(state.quantity,plan.exchangeQuantity-filledSize)||state.quantity>0&&
     (!poolNear(state.price,plan.exchangeEntryPrice)||!poolNear(state.leverage,plan.members[0].leverage)))
     throw new Error("multi_target_exchange_state_mismatch");

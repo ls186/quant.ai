@@ -21,9 +21,11 @@ import {isPolicyKey} from "../system/policyKeys";
  * 数据库初始化脚本
  */
 import "dotenv/config";
+import { configuredInitialBalance, seedConfiguredAccountHistory } from "./accountHistorySeed";
 import type { Client, InStatement } from "@libsql/client";
 import { createClient } from "./runtimeClient";
 import { ensureDatabaseWal } from "./wal";
+import { nullableAccountUplMigration } from "./nullableAccountUpl";
 import { bootstrapSchema } from "./bootstrapSchema";
 import { chronologicalIndexesMigration } from "./chronologicalIndexes";
 import { positionPeakTimeMigration } from "./positionPeakTime";
@@ -100,7 +102,7 @@ async function performDatabaseInitialization() {
   let ownedClient: ReturnType<typeof createClient> | undefined;
   try {
     const dbUrl = getPrimaryDatabaseUrl();
-    const initialBalance = Number.parseFloat(process.env.INITIAL_BALANCE || "1000");
+    const initialBalance = configuredInitialBalance();
 
     logger.info(`初始化数据库: ${dbUrl}`);
 
@@ -144,6 +146,7 @@ async function performDatabaseInitialization() {
         }
       },
     });
+    await runMigration(client, nullableAccountUplMigration);
     await ensureMigrationTable(client);
 
     await runMigration(client, {
@@ -447,34 +450,10 @@ async function performDatabaseInitialization() {
     });
     await ensureSystemDefaultConfig(client);
 
-    // 检查是否需要重新初始化
-    const existingHistory = await client.execute(
-      "SELECT COUNT(*) as count FROM account_history"
-    );
-    const count = (existingHistory.rows[0] as any).count as number;
-
-    if (count > 0) {
-      // 检查第一条记录的资金是否与当前设置不同
-      const firstRecord = await client.execute(
-        "SELECT total_value FROM account_history ORDER BY id ASC LIMIT 1"
-      );
-      const firstBalance = Number.parseFloat(firstRecord.rows[0]?.total_value as string || "0");
-      
-      if (firstBalance !== initialBalance) {
-        logger.warn(`⚠️  检测到初始资金变更: ${firstBalance} USDT -> ${initialBalance} USDT`);
-        logger.warn("保留已有账户历史、持仓及交易凭据；INITIAL_BALANCE 仅用于空账本的初始记录");
-      }
-      logger.info(`数据库已有 ${count} 条账户历史记录，保留现有账本`);
-    } else {
-      logger.info(`插入初始资金记录: ${initialBalance} USDT`);
-      await client.execute({
-        sql: `INSERT INTO account_history
-              (timestamp, total_value, available_cash, unrealized_pnl, realized_pnl, return_percent)
-              VALUES (?, ?, ?, ?, ?, ?)`,
-        args: [new Date().toISOString(), initialBalance, initialBalance, 0, 0, 0],
-      });
-      logger.info("✅ 初始资金记录已创建");
+    if (initialBalance === null && process.env.INITIAL_BALANCE?.trim()) {
+      logger.warn("INITIAL_BALANCE 不是有效正数，跳过初始资金写入，保留已有账户历史");
     }
+    await seedConfiguredAccountHistory(client, initialBalance);
 
     // 显示当前账户状态
     const latestAccount = await client.execute(
@@ -486,9 +465,11 @@ async function performDatabaseInitialization() {
       logger.info("当前账户状态:");
       logger.info(`  总资产: ${account.total_value} USDT`);
       logger.info(`  可用资金: ${account.available_cash} USDT`);
-      logger.info(`  未实现盈亏: ${account.unrealized_pnl} USDT`);
+      logger.info(account.unrealized_pnl == null ? "  未实现盈亏: 未核实" : `  未实现盈亏: ${account.unrealized_pnl} USDT`);
       logger.info(`  总收益率: ${account.return_percent}%`);
     }
+
+    if (!latestAccount.rows.length) logger.info("账户历史为空，等待首次核实的交易所权益");
 
     // 显示当前持仓
     const positions = await client.execute(

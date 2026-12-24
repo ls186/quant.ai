@@ -207,6 +207,8 @@ import {
 } from "../utils/runtimeConfig";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { findConfiguredAccountHistorySeed, parseEquityRange, readAccountHistoryRange } from "../database/accountHistoryRange";
+import { configuredInitialBalance as parseConfiguredInitialBalance } from "../database/accountHistorySeed";
+import { exchangeDecimal } from "../utils/exchangeDecimal";
 import { readAccountEquityChange } from "../database/accountEquityChange";
 import { createDashboardSharpeReader } from "../database/dashboardSharpe";
 import { getQuantoMultiplier } from "../utils/contractUtils";
@@ -784,15 +786,30 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 	});
 }
 
+function parseStrictFiniteNumber(value: unknown): number | null {
+	if (value === undefined || value === null) return null;
+	if (typeof value === "string" && value.trim() === "") return null;
+	try {
+		return exchangeDecimal(value, "number");
+	} catch {
+		return null;
+	}
+}
+
 async function readLatestAccountHistorySnapshot(): Promise<{
 	timestamp: string;
-	total_value: number;
-	available_cash: number;
-	unrealized_pnl: number;
-	return_percent: number;
+	total_value: number | null;
+	available_cash: number | null;
+	wallet_balance_usdt: number | null;
+	unrealized_pnl: number | null;
+	return_percent: number | null;
 } | null> {
+	const columns = new Set(
+		(await dbClient.execute("PRAGMA table_info(account_history)")).rows.map((r: any) => String(r.name)),
+	);
+	const hasWalletBalanceColumn = columns.has("wallet_balance_usdt");
 	const result = await dbClient.execute({
-		sql: `SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent
+		sql: `SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent${hasWalletBalanceColumn ? ", wallet_balance_usdt" : ""}
 		      FROM account_history
 		      ORDER BY julianday(timestamp) DESC, id DESC
 		      LIMIT 1`,
@@ -802,10 +819,11 @@ async function readLatestAccountHistorySnapshot(): Promise<{
 	if (!row) return null;
 	return {
 		timestamp: String(row.timestamp || new Date().toISOString()),
-		total_value: parseFiniteNumber(row.total_value),
-		available_cash: parseFiniteNumber(row.available_cash),
-		unrealized_pnl: parseFiniteNumber(row.unrealized_pnl),
-		return_percent: parseFiniteNumber(row.return_percent),
+		total_value: parseStrictFiniteNumber(row.total_value),
+		available_cash: parseStrictFiniteNumber(row.available_cash),
+		wallet_balance_usdt: hasWalletBalanceColumn ? parseStrictFiniteNumber(row.wallet_balance_usdt) : null,
+		unrealized_pnl: parseStrictFiniteNumber(row.unrealized_pnl),
+		return_percent: parseStrictFiniteNumber(row.return_percent),
 	};
 }
 
@@ -1249,6 +1267,7 @@ export interface ApiRoutesOptions {
 	portfolioMonitor?: typeof import("../portfolio/monitor").portfolioMonitor;
 	decisionReadDb?: import("@libsql/client").Client;
 	tokenizedStockContractClient?: Partial<IExchangeClient>;
+	getAccountSnapshot?: () => (ReturnType<typeof getLatestAccountSnapshot> & { uplMissing?: boolean }) | null;
 }
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
@@ -5091,7 +5110,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	 */
 	app.get("/api/account", async (c) => {
 		try {
-			let snap = getLatestAccountSnapshot();
+			let snap: (ReturnType<typeof getLatestAccountSnapshot> & { uplMissing?: boolean }) | null =
+				(options.getAccountSnapshot ?? getLatestAccountSnapshot)();
 			const historySnap = snap ? null : await readLatestAccountHistorySnapshot();
 			let account: any = null;
 			let accountSource: "snapshot" | "history" | "exchange" | "unavailable" = snap
@@ -5113,67 +5133,157 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				}
 			}
 
-			// 从数据库获取初始资金
+			// 初始权益基准优先级：有效历史正权益 > 用户显式配置的 INITIAL_BALANCE；二者均无时为 null（严禁硬编码默认 100 伪造收益率）
 			const initialResult = await dbClient.execute(
-				"SELECT total_value FROM account_history ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
+				"SELECT total_value FROM account_history WHERE CAST(total_value AS REAL) > 0 ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
 			);
-			const initialBalance = initialResult.rows[0]
-				? Number.parseFloat(initialResult.rows[0].total_value as string)
-				: 100;
+			const historyInitialBalance = initialResult.rows[0]
+				? parseStrictFiniteNumber(initialResult.rows[0].total_value)
+				: null;
+			const configuredInitialBalance = parseConfiguredInitialBalance(process.env.INITIAL_BALANCE);
+			const initialBalanceSource: "history" | "config" | "none" =
+				historyInitialBalance !== null && historyInitialBalance > 0
+					? "history"
+					: configuredInitialBalance !== null && configuredInitialBalance > 0
+						? "config"
+						: "none";
+			const initialBalance =
+				initialBalanceSource === "history"
+					? historyInitialBalance
+					: initialBalanceSource === "config"
+						? configuredInitialBalance
+						: null;
 
-			// 优先使用协调器快照，兼容API语义（totalBalance不含未实现盈亏）
-			const unrealisedPnl = snap
-				? Number.parseFloat(String(snap.unrealisedPnl || 0))
-				: account
-					? Number.parseFloat(account.unrealisedPnl || "0")
-					: parseFiniteNumber(historySnap?.unrealized_pnl);
-			const totalBalance = snap
-				? Math.max(
-						0,
-						Number.parseFloat(String(snap.totalBalance || 0)) - unrealisedPnl,
-					)
-				: account
-					? Number.parseFloat(account.total || "0")
-					: Math.max(0, parseFiniteNumber(historySnap?.total_value) - unrealisedPnl);
-			const availableBalance = snap
-				? Number.parseFloat(String(snap.availableBalance || 0))
-				: account
-					? Number.parseFloat(account.available || "0")
-					: parseFiniteNumber(historySnap?.available_cash);
-			const positionMarginFromAccount = Number.parseFloat(account?.positionMargin || "0");
+			const parseStrictFinite = parseStrictFiniteNumber;
+			const isSourceUplMissing = (sourceObj: unknown, rawUpl: unknown): boolean =>
+				(sourceObj as { uplMissing?: boolean } | null | undefined)?.uplMissing === true ||
+				rawUpl === undefined ||
+				rawUpl === null ||
+				(typeof rawUpl === "string" && rawUpl.trim() === "");
+
+			// 仅使用已核实的独立证据展示；总权益未核实时绝不补假零、绝不以仅浮盈替代、绝不输出 -100%，且严禁消费硬止损上界
+			let unrealisedPnl: number | null = null;
+			let uplMissing = false;
+			let totalBalance: number | null = null;
+			let availableBalance: number | null = null;
+			let equity: number | null = null;
+			let equityVerified = false;
+
+			if (snap) {
+				const snapTotalEquity = parseStrictFinite(snap.totalBalance);
+				const snapUplMissing = isSourceUplMissing(snap, snap.unrealisedPnl);
+				const snapUpl = snapUplMissing ? null : parseStrictFinite(snap.unrealisedPnl);
+				uplMissing = snapUplMissing || snapUpl === null;
+				unrealisedPnl = snapUpl;
+				availableBalance =
+					parseStrictFinite(snap.availableBalance) ??
+					parseStrictFinite((snap.dashboardBalance as any)?.availableBalanceUsdt);
+				if (snapTotalEquity !== null && (snapUpl !== null || snapUplMissing)) {
+					equityVerified = true;
+					equity = snapTotalEquity;
+					totalBalance = snapUpl !== null ? snapTotalEquity - snapUpl : snapTotalEquity;
+				}
+			} else if (account) {
+				const accTotal = parseStrictFinite(account.total);
+				const accUplMissing = isSourceUplMissing(account, account.unrealisedPnl);
+				const accUpl = accUplMissing ? null : parseStrictFinite(account.unrealisedPnl);
+				uplMissing = accUplMissing || accUpl === null;
+				unrealisedPnl = accUpl;
+				availableBalance =
+					parseStrictFinite(account.available) ??
+					parseStrictFinite(account.dashboardBalance?.availableBalanceUsdt);
+				if (accTotal !== null) {
+					if (accUpl !== null) {
+						equityVerified = true;
+						totalBalance = accTotal;
+						equity = accTotal + accUpl;
+					} else if (accUplMissing) {
+						// 源 upl 缺失时客户端已按有效权益给出 total（不叠加未知浮盈），展示层保留已核实权益但将 unrealisedPnl 置为 null
+						equityVerified = true;
+						totalBalance = accTotal;
+						equity = accTotal;
+					}
+				}
+			} else if (historySnap) {
+				const histTotal = parseStrictFinite(historySnap.total_value);
+				const histUplMissing = isSourceUplMissing(historySnap, historySnap.unrealized_pnl);
+				const histUpl = histUplMissing ? null : parseStrictFinite(historySnap.unrealized_pnl);
+				uplMissing = histUplMissing || histUpl === null;
+				unrealisedPnl = histUpl;
+				availableBalance = parseStrictFinite(historySnap.available_cash);
+				if (histTotal !== null) {
+					equityVerified = true;
+					equity = histTotal;
+					totalBalance = histUpl !== null ? histTotal - histUpl : histTotal;
+				}
+			} else {
+				uplMissing = true;
+			}
+
+			const positionMarginFromAccount = parseStrictFinite(account?.positionMargin);
 			const positionMargin =
-				Number.isFinite(positionMarginFromAccount) && positionMarginFromAccount > 0
+				positionMarginFromAccount !== null && positionMarginFromAccount >= 0
 					? positionMarginFromAccount
-					: Math.max(0, totalBalance - availableBalance);
-			const equity = totalBalance + unrealisedPnl;
+					: equityVerified && totalBalance !== null && availableBalance !== null
+						? Math.max(0, totalBalance - availableBalance)
+						: null;
+
 			const isBinance = getExchangeType() === "binance";
-			const dashboardBalance = isBinance ? snap?.dashboardBalance ?? account?.dashboardBalance ?? null : null;
+			const rawDashboardBalance = snap?.dashboardBalance ?? account?.dashboardBalance ?? null;
+			const walletBalanceUsdt =
+				parseStrictFinite(rawDashboardBalance?.walletBalanceUsdt) ??
+				(historySnap ? parseStrictFinite(historySnap.wallet_balance_usdt) : null);
+			const dashboardBalance = isBinance
+				? (rawDashboardBalance ?? { walletBalanceUsdt: null, equityCurrency: null })
+				: rawDashboardBalance
+					? {
+							walletBalanceUsdt,
+							availableBalanceUsdt:
+								parseStrictFinite((rawDashboardBalance as any).availableBalanceUsdt) ?? availableBalance,
+							equityCurrency: equityVerified ? (rawDashboardBalance.equityCurrency ?? "USDT") : null,
+						}
+					: walletBalanceUsdt !== null
+						? {
+								walletBalanceUsdt,
+								availableBalanceUsdt: availableBalance,
+								equityCurrency: equityVerified ? "USDT" : null,
+							}
+						: null;
 			const excludedSeed = dashboardBalance?.equityCurrency === "USD"
-				? await findConfiguredAccountHistorySeed(dbClient, Number(process.env.INITIAL_BALANCE ?? 1000))
+				? await findConfiguredAccountHistorySeed(dbClient, parseConfiguredInitialBalance(process.env.INITIAL_BALANCE) ?? undefined)
 				: null;
 
-			// 收益率 = (总资产 - 初始资金) / 初始资金 * 100
-			// 总资产不包含未实现盈亏，收益率反映已实现盈亏
+			// 收益率统一以已核实总权益（含浮盈亏）与可信初始基准比对；无有效初始基准或权益未核实时明确返回 null
+			const rawReturnPercent =
+				equityVerified && equity !== null && initialBalance !== null && initialBalance > 0
+					? ((equity - initialBalance) / initialBalance) * 100
+					: null;
 			const returnPercent =
-				((totalBalance - initialBalance) / initialBalance) * 100;
+				rawReturnPercent !== null && Math.abs(rawReturnPercent) < 1e-12 ? 0 : rawReturnPercent;
 			// Anchor both ends to the same account observation, including history fallback.
 			const observedAt = snap?.timestamp || (account ? new Date().toISOString() : historySnap?.timestamp) || new Date().toISOString();
 			const configuredInterval = Number(process.env.ACCOUNT_RECORD_INTERVAL_MINUTES || "10");
 			const maxReferenceAgeMs = 2 * (Number.isFinite(configuredInterval) ? Math.max(1, configuredInterval) : 10) * 60_000;
+			const equityForChange = equityVerified && equity !== null ? equity : Number.NaN;
 			const [dayChange, weekChange] = await Promise.all([
-				readAccountEquityChange(dbClient, equity, observedAt, 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
-				readAccountEquityChange(dbClient, equity, observedAt, 7 * 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
+				readAccountEquityChange(dbClient, equityForChange, observedAt, 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
+				readAccountEquityChange(dbClient, equityForChange, observedAt, 7 * 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
 			]);
 			const peakResult = await dbClient.execute(
 				"SELECT MAX(total_value) as peak_equity FROM account_history",
 			);
-			const historicalPeakEquity = Number.parseFloat(String(peakResult.rows[0]?.peak_equity || 0));
-			const peakEquity = Math.max(
-				Number.isFinite(historicalPeakEquity) ? historicalPeakEquity : 0,
-				equity,
-			);
-			const drawdownUsdt = Math.max(0, peakEquity - equity);
-			const drawdownPercent = peakEquity > 0 ? (drawdownUsdt / peakEquity) * 100 : 0;
+			const historicalPeakEquity = parseStrictFinite(peakResult.rows[0]?.peak_equity);
+			const peakEquity = equityVerified && equity !== null
+				? Math.max(historicalPeakEquity ?? 0, equity)
+				: historicalPeakEquity;
+			const drawdownUsdt =
+				equityVerified && equity !== null && peakEquity !== null
+					? Math.max(0, peakEquity - equity)
+					: null;
+			const drawdownPercent =
+				equityVerified && drawdownUsdt !== null && peakEquity !== null
+					? (peakEquity > 0 ? (drawdownUsdt / peakEquity) * 100 : 0)
+					: null;
 			const accountRisk = binanceUsdtRiskEnabled() ? getLatestLiveAccountRisk() : null;
 			const nativeDrawdown = binanceUsdtRiskEnabled() ? {
 				percent: accountRisk?.status === "verified" && Date.now() - Date.parse(accountRisk.observedAt) <= 30_000
@@ -5184,22 +5294,31 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const accountStopLossUsdt = Number.parseFloat(String(stopLossRow.rows[0]?.value ?? process.env.ACCOUNT_STOP_LOSS_USDT ?? 50));
 			const accountTakeProfitUsdt = Number.parseFloat(String(takeProfitRow.rows[0]?.value ?? process.env.ACCOUNT_TAKE_PROFIT_USDT ?? 10000));
 			const riskSpan = accountTakeProfitUsdt - accountStopLossUsdt;
-			const riskPositionPercent = riskSpan > 0
-				? Math.min(100, Math.max(0, ((equity - accountStopLossUsdt) / riskSpan) * 100))
-				: 0;
+			const riskPositionPercent =
+				equityVerified && equity !== null
+					? (riskSpan > 0 ? Math.min(100, Math.max(0, ((equity - accountStopLossUsdt) / riskSpan) * 100)) : 0)
+					: null;
 
 			return c.json({
-				totalBalance, // 总资产（不包含未实现盈亏）
+				totalBalance, // 总资产（扣除已知未实现盈亏）；未核实时明确为 null
 				availableBalance,
+				walletBalanceUsdt,
 				positionMargin,
 				unrealisedPnl,
-				returnPercent, // 收益率（不包含未实现盈亏）
+				uplMissing,
+				returnPercent, // 收益率（基于已核实总权益与可信初始基准，与历史/前端口径一致）；无基准或未核实时明确为 null
 				initialBalance,
-				dashboardBalance: isBinance ? (dashboardBalance ?? { walletBalanceUsdt: null, equityCurrency: null }) : null,
+				initialBalanceSource,
+				equityVerified,
+				equityStatus: equityVerified ? "verified" : "unknown",
+				dashboardBalance,
 				assetSummary: {
 					equity,
 					positionMargin,
-					marginUsagePercent: equity > 0 ? (positionMargin / equity) * 100 : 0,
+					marginUsagePercent:
+						equityVerified && equity !== null && positionMargin !== null
+							? (equity > 0 ? (positionMargin / equity) * 100 : 0)
+							: null,
 					dayChange,
 					weekChange,
 					peakEquity,
@@ -5208,13 +5327,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					nativeDrawdown,
 					accountStopLossUsdt,
 					accountTakeProfitUsdt,
-					distanceToStopLoss: equity - accountStopLossUsdt,
-					distanceToTakeProfit: accountTakeProfitUsdt - equity,
+					distanceToStopLoss: equityVerified && equity !== null ? equity - accountStopLossUsdt : null,
+					distanceToTakeProfit: equityVerified && equity !== null ? accountTakeProfitUsdt - equity : null,
 					riskPositionPercent,
 				},
 				observedAt,
 				source: accountSource,
-				stale: accountSource === "history" || accountSource === "unavailable",
+				stale: accountSource === "history",
 				timestamp: new Date().toISOString(),
 			});
 		} catch (error: any) {
@@ -5792,7 +5911,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				const equityCurrency = isBinance ? getLatestAccountSnapshot()?.dashboardBalance?.equityCurrency : "USDT";
 				if (!equityCurrency) return c.json({ error: "等待币安账户快照确认权益单位" }, 503);
 				const excludedSeed = equityCurrency === "USD"
-					? await findConfiguredAccountHistorySeed(dbClient, Number(process.env.INITIAL_BALANCE ?? 1000))
+					? await findConfiguredAccountHistorySeed(dbClient, parseConfiguredInitialBalance(process.env.INITIAL_BALANCE) ?? undefined)
 					: null;
 				return c.json({ ...await readAccountHistoryRange(dbClient, range, Date.now(), excludedSeed), equityCurrency, walletHistorySupported: isBinance });
 			}
@@ -5831,7 +5950,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				.map((row: any) => ({
 					timestamp: row.timestamp,
 					totalValue: Number.parseFloat(row.total_value as string) || 0,
-					unrealizedPnl: Number.parseFloat(row.unrealized_pnl as string) || 0,
+					unrealizedPnl: row.unrealized_pnl == null ? null : Number(row.unrealized_pnl),
 					returnPercent: Number.parseFloat(row.return_percent as string) || 0,
 				}))
 				.reverse();

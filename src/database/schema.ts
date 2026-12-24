@@ -66,7 +66,7 @@ export interface AccountHistory {
   timestamp: string;
   total_value: number;
   available_cash: number;
-  unrealized_pnl: number;
+  unrealized_pnl: number | null;
   realized_pnl: number;
   return_percent: number;
   sharpe_ratio?: number;
@@ -306,7 +306,7 @@ CREATE TABLE IF NOT EXISTS account_history (
   total_value REAL NOT NULL,
   available_cash REAL NOT NULL,
   wallet_balance_usdt REAL,
-  unrealized_pnl REAL NOT NULL,
+  unrealized_pnl REAL,
   realized_pnl REAL NOT NULL,
   return_percent REAL NOT NULL,
   sharpe_ratio REAL
@@ -611,6 +611,17 @@ CREATE TABLE IF NOT EXISTS scanner_gate_events (
   score REAL,
   metadata_json TEXT,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scanner_report_gates (
+  id INTEGER PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  gate_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  reason_code TEXT NOT NULL,
+  symbol TEXT,
+  signal_id TEXT,
+  metadata_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS scanner_forward_evaluations (

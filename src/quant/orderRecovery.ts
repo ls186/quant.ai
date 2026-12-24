@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import { verifyFilledCompatibility } from "./entryCompatibility";
 import {assertPoolExitCheckpoint} from "./poolExitCheckpoint";
 import {validateMultiTargetExit,settleMultiTargetPoolExit} from "./multiTargetPoolExit";
@@ -295,7 +296,10 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       }
       const restored = intent.action === "open" ? await restoreOpen(db, client, intent, context, orderId, parsed.filledSize) : undefined;
       let closedQuantReplay = restored?.closedReplay === true;
-      const fresh = await client.getPositions(2, { forceRefresh: true }); validateExchangePositions(fresh);
+      const fresh = intent.action === "close" && request.reduceOnly === true
+        ? await readExitContractPositions(client, request.contract)
+        : await client.getPositions(2, { forceRefresh: true });
+      validateExchangePositions(fresh);
       const side = restored?.position?.side ?? context.position?.side;
       const currentSize = fresh.filter(p => p.contract === request.contract &&
         (String(p.positionSide || p.posSide || "").toLowerCase() === "short" || Number(p.size)<0 ? "short" : "long") === side)

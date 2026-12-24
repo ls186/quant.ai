@@ -47,15 +47,17 @@ async function syncFromExchange() {
     
     const accountTotal = Number.parseFloat(account.total || "0");
     const availableBalance = Number.parseFloat(account.available || "0");
-    const unrealizedPnl = Number.parseFloat(account.unrealisedPnl || "0");
+    const unrealizedPnl = account.uplMissing === true || account.unrealisedPnl == null || account.unrealisedPnl === ""
+      ? null : Number.parseFloat(account.unrealisedPnl);
+    const pnlLabel = unrealizedPnl === null ? "未核实" : `${unrealizedPnl >= 0 ? "+" : ""}${unrealizedPnl} USDT`;
     
     // 交易所的 account.total 可能不包含未实现盈亏（视交易所而定）
     // 真实总资产 = account.total + unrealisedPnl
-    const currentBalance = accountTotal + unrealizedPnl;
+    const currentBalance = accountTotal + (unrealizedPnl ?? 0);
     
     logger.info(`\n📊 ${exchangeName} 当前账户状态:`);
     logger.info(`   账户余额: ${accountTotal} USDT`);
-    logger.info(`   未实现盈亏: ${unrealizedPnl >= 0 ? '+' : ''}${unrealizedPnl} USDT`);
+    logger.info(`   未实现盈亏: ${pnlLabel}`);
     logger.info(`   总资产(含盈亏): ${currentBalance} USDT`);
     logger.info(`   可用资金: ${availableBalance} USDT`);
     
@@ -181,7 +183,7 @@ async function syncFromExchange() {
     logger.info(`   交易所: ${exchangeName}`);
     logger.info(`   总资产: ${currentBalance} USDT`);
     logger.info(`   可用资金: ${availableBalance} USDT`);
-    logger.info(`   未实现盈亏: ${unrealizedPnl} USDT`);
+    logger.info(`   未实现盈亏: ${pnlLabel}`);
     logger.info(`   已实现盈亏: 0 USDT`);
     logger.info(`   总收益率: 0%`);
     logger.info(`   持仓数: ${activePositions.length}`);

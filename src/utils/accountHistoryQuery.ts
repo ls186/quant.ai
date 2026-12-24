@@ -17,7 +17,7 @@ export interface AccountHistoryQuery {
 export interface AccountHistoryRow {
 	timestamp: string;
 	totalValue: number;
-	unrealizedPnl: number;
+	unrealizedPnl: number | null;
 	returnPercent: number;
 }
 

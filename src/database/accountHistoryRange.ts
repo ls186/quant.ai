@@ -1,3 +1,4 @@
+import { ACCOUNT_SEED_KEY } from "./accountHistorySeed";
 import type { Client } from "@libsql/client";
 
 const durations = { "24h": 86400000, "7d": 7 * 86400000, "30d": 30 * 86400000 };
@@ -7,14 +8,11 @@ export function parseEquityRange(value: string): EquityRange {
   return value as EquityRange;
 }
 
-/** Legacy initialization records use UTC milliseconds and contain only the configured principal. */
-export async function findConfiguredAccountHistorySeed(db: Pick<Client, "execute">, initialBalance: number) {
-  if (!Number.isFinite(initialBalance) || initialBalance <= 0) return null;
-  const result = await db.execute({sql: `SELECT id FROM account_history
-    WHERE id = (SELECT MIN(id) FROM account_history)
-      AND timestamp GLOB '*.[0-9][0-9][0-9]Z'
-      AND total_value = ? AND available_cash = total_value
-      AND unrealized_pnl = 0 AND realized_pnl = 0 AND return_percent = 0`, args: [initialBalance]});
+/** Unmarked legacy rows may be genuine exchange observations, even when they look like seeds. */
+export async function findConfiguredAccountHistorySeed(db: Pick<Client, "execute">, _initialBalance?: number) {
+  const result = await db.execute({ sql: `SELECT h.id FROM account_history h
+    JOIN system_config c ON c.key=? AND h.id=c.value AND h.timestamp=c.updated_at
+    WHERE h.id=(SELECT MIN(id) FROM account_history)`, args: [ACCOUNT_SEED_KEY] });
   return result.rows[0] ? Number(result.rows[0].id) : null;
 }
 
@@ -60,5 +58,5 @@ export async function readAccountHistoryRange(db: Pick<Client, "execute">, range
   return { range, start, end, bucketSeconds, sampling: "first_last_min_max", timezone: "Asia/Shanghai",
     history: result.rows.map(row => ({timestamp: String(row.timestamp),totalValue: Number(row.total_value),
       walletBalanceUsdt: row.wallet === null ? null : Number(row.wallet),
-      unrealizedPnl: Number(row.unrealized_pnl),returnPercent: Number(row.return_percent)})) };
+      unrealizedPnl: row.unrealized_pnl === null ? null : Number(row.unrealized_pnl),returnPercent: Number(row.return_percent)})) };
 }

@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import {checkedPoolFills} from "./fillFieldsProof";
 export {checkedPoolFills} from "./fillFieldsProof";
 import { createHash } from "node:crypto";
@@ -152,11 +153,11 @@ export async function freezePositionPoolClose(db: Client, client: PoolClient, ta
     hasMultiEntry = added || openCount > 1;
   }
   if (rows.length === 1 && !previous.length && !hasMultiEntry) return undefined;
-  return { ...await freezePositionPoolSnapshot(db, client, rows), targetPositionUid: uid };
+  return { ...await freezePositionPoolSnapshot(db, client, rows, "close"), targetPositionUid: uid };
 }
 
 /** Shared entry/exit proof; caller holds the symbol lock. */
-export async function freezePositionPoolSnapshot(db: Client, client: PoolClient, rows: Row[]): Promise<PositionPoolSnapshot> {
+export async function freezePositionPoolSnapshot(db: Client, client: PoolClient, rows: Row[], purpose: "open" | "close" = "open"): Promise<PositionPoolSnapshot> {
   if (!rows.length) throw new Error("合并仓位快照缺少原始成员");
   const symbol = String(rows[0].symbol), side = String(rows[0].side) as "long" | "short";
   const previous = await positionPoolHistory(db, symbol, rows.map(row => String(row.position_uid)));
@@ -168,7 +169,10 @@ export async function freezePositionPoolSnapshot(db: Client, client: PoolClient,
   if (!Number.isFinite(queryStart)) throw new Error("合并仓位缺少有效开仓时间");
   const queried = checkedPoolFills(await client.getExecutionFills(`${symbol}_USDT`, { startTime: queryStart, endTime: observedAt }), symbol, side, queryStart, observedAt);
   const trades = (await db.execute({ sql: "SELECT * FROM trades WHERE symbol=? AND side=? AND status='filled'", args: [symbol, side] })).rows;
-  const state = poolExchangeState(await client.getPositions(2, { forceRefresh: true }), symbol, side);
+  const positions = purpose === "close"
+    ? await readExitContractPositions(client, `${symbol}_USDT`)
+    : await client.getPositions(2, { forceRefresh: true });
+  const state = poolExchangeState(positions, symbol, side);
   const info = await client.getContractInfo(`${symbol}_USDT`), multiplier = Number(info.quantoMultiplier ?? info.quanto_multiplier);
   return provePoolSnapshotEvidence(db, { rows, previous, trades, environment, state, multiplier }, queried, observedAt);
 }
@@ -353,7 +357,7 @@ export async function provePositionPoolClose(client: PoolClient, plan: PositionP
       !poolNear(added.reduce((sum, fill) => sum+fill.quantity, 0), quantity))
     throw new Error("合并仓位出现未归属变动或目标订单成交尚未齐全");
   if (!committedFills) {
-    const state = poolExchangeState(await client.getPositions(2, { forceRefresh: true }), plan.symbol, plan.side);
+    const state = poolExchangeState(await readExitContractPositions(client, `${plan.symbol}_USDT`), plan.symbol, plan.side);
     if (!poolNear(state.quantity, plan.exchangeQuantity-quantity) || (state.quantity > 0 &&
         (!poolNear(state.price, plan.exchangeEntryPrice) || !poolNear(state.leverage, target.leverage)))) throw new Error("合并仓位在委托期间出现其他变动");
   }

@@ -231,17 +231,13 @@ try {
 		{ channel: "ticker", symbol: "BTCUSDT", callback: second },
 	]);
 	ws.releaseTickerCallbacks(new Map([["BTCUSDT", first]]), true);
-	assert(
-		!(JSON.parse(messages.at(-1)!).params as string[]).includes(
-			"btcusdt@ticker",
-		),
-	);
+	await (ws as any).outboundQueue;
+	assert.equal(messages.length, 1, "first release keeps the shared ticker");
 	ws.releaseTickerCallbacks(new Map([["BTCUSDT", second]]));
-	assert(
-		(JSON.parse(messages.at(-1)!).params as string[]).includes(
-			"btcusdt@ticker",
-		),
-	);
+	await (ws as any).outboundQueue;
+	assert.equal(messages.length, 2);
+	assert.equal(JSON.parse(messages[1]).method, "UNSUBSCRIBE");
+	assert.deepEqual(JSON.parse(messages[1]).params, ["btcusdt@ticker"]);
 	assert.equal((ws as any).subscriptions.size, 0);
 	console.log("PASS shared feeds and restart boundary");
 } finally {

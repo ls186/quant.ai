@@ -1,6 +1,8 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createClient } from "@libsql/client";
 
 Object.assign(process.env, {
@@ -45,6 +47,10 @@ const {
 } = await import("../../src/services/tokenizedStockContractTradingService");
 const { openTokenizedStockContractTool } = await import("../../src/tools/trading/tokenizedStockContract");
 const { getTokenizedStockContractAgentToolNames } = await import("../../src/agents/tokenizedStockContractAgent");
+const { positionExposure } = await import("../../src/services/positionExposure");
+function baseExposure(symbol: string, size: number, markPrice: number, leverage: number) {
+  return positionExposure("binance", size, { symbol: symbol + "USDT", markPrice, leverage, positionInitialMargin: Math.abs(size) * markPrice / leverage });
+}
 const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
 
 try {
@@ -134,7 +140,7 @@ try {
   let stopAttempts = 0;
   const stopsMap = new Map<string, any>();
   const transientClient: any = {
-    getPositions: async () => [{ contract: "BTC_USDT", size: 0.01, positionSide: "LONG", leverage: 2, entryPrice: 60000, markPrice: 60000 }],
+    getPositions: async () => [{ contract: "BTC_USDT", size: 0.01, positionSide: "LONG", leverage: 2, entryPrice: 60000, exposure: baseExposure("BTC", 0.01, 60000, 2), markPrice: 60000 }],
     getContractInfo: async () => ({ quantoMultiplier: 1, priceTick: 0.1, tickSize: 0.1 }),
     getOpenConditionalOrders: async () => [...stopsMap.values()],
     findProtectiveStop: async () => [...stopsMap.values()][0] ?? null,
@@ -281,7 +287,7 @@ try {
       },
     ],
     getPositions: async () => [
-      { contract: "ETH_USDT", size: 0.1, positionSide: "LONG", leverage: 3, entryPrice: 3000, markPrice: 3005 },
+      { contract: "ETH_USDT", size: 0.1, positionSide: "LONG", leverage: 3, entryPrice: 3000, exposure: baseExposure("ETH", 0.1, 3005, 3), markPrice: 3005 },
     ],
     getContractInfo: async () => ({ quantoMultiplier: 1, priceTick: 0.01, tickSize: 0.01 }),
     getOpenConditionalOrders: async () => [...ethStops.values()],
@@ -347,9 +353,9 @@ try {
     getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "500" }),
     getPositions: async () => [
       // Crypto position: margin = 400 U (notional 800 U @ 2x)
-      { contract: "BTC_USDT", size: 0.01, positionSide: "LONG", leverage: 2, entryPrice: 80000, markPrice: 80000, margin: 400 },
+      { contract: "BTC_USDT", size: 0.01, positionSide: "LONG", leverage: 2, entryPrice: 80000, exposure: baseExposure("BTC", 0.01, 80000, 2), markPrice: 80000, margin: 400 },
       // US equity position: MUST be excluded by cross-engine crypto arbitration!
-      { contract: "NVDA_USDT", size: 10, positionSide: "LONG", leverage: 2, entryPrice: 190, markPrice: 190, margin: 950 },
+      { contract: "NVDA_USDT", size: 10, positionSide: "LONG", leverage: 2, entryPrice: 190, exposure: baseExposure("NVDA", 10, 190, 2), markPrice: 190, margin: 950 },
     ],
   };
 
@@ -395,6 +401,12 @@ try {
   });
   assert.equal(withinBudget.allowed, true, `Within-budget order should be allowed: ${withinBudget.message}`);
 
+  // Keep each fixture's exchange singleton, database and simulated clock isolated.
+  for (const fixture of ["binanceReductionPositions", "gateOkxPositionDelivery", "okxAccountProtection", "okxAccountHistory", "accountInitialization"]) {
+    execFileSync(process.execPath, [
+      ...process.execArgv, fileURLToPath(new URL(`./${fixture}.test.ts`, import.meta.url)),
+    ], { stdio: "inherit", windowsHide: true });
+  }
   console.log("PASS: cryptoOrderGatewayAndEntryChannels.test.ts");
 } finally {
   clearRuntimeConfigOverrides([

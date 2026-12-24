@@ -1,3 +1,5 @@
+import { readReductionPositions } from "../../services/reductionPositions";
+import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError, isCryptoRiskReadCode } from "../../services/cryptoRiskReads";
 import {dashboardDispatch,linkManualReceipt} from "../../api/manualReceipts";
 import { assertEntryAuthorized } from "../../services/instrumentEntryGuard";
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
@@ -420,7 +422,7 @@ type OpenPositionStateGuardResult = {
   allowed: boolean;
   warnings: string[];
   message?: string;
-  reasonCode?: "trade_state_inconsistent" | "trade_state_check_failed";
+  reasonCode?: "trade_state_inconsistent" | "trade_state_check_failed" | CryptoRiskReadError["reasonCode"];
 };
 
 async function getRuntimeBoolean(key: string, defaultValue: boolean): Promise<boolean> {
@@ -462,7 +464,7 @@ async function runOpenPositionStateGuard(exchangeClient: any, executionContext?:
     let exchangePositions = executionContext?.positionsSnapshot;
     if (!exchangePositions) {
       recordOpenContextRequest(executionContext, "positions");
-      exchangePositions = await exchangeClient.getPositions(2, { forceRefresh: true });
+      exchangePositions = await readCryptoRiskRows("positions", () => exchangeClient.getPositions(2, { forceRefresh: true }));
       if (executionContext) executionContext.positionsSnapshot = exchangePositions;
     }
     if (autoSync) {
@@ -498,12 +500,12 @@ async function runOpenPositionStateGuard(exchangeClient: any, executionContext?:
     return { allowed: true, warnings };
   } catch (error: any) {
     const message = `开仓前持仓状态自检失败：${error?.message || String(error)}`;
-    if (blockOnError) {
+    if (blockOnError || error instanceof CryptoRiskReadError) {
       return {
         allowed: false,
         warnings,
         message,
-        reasonCode: "trade_state_check_failed",
+        reasonCode: error instanceof CryptoRiskReadError ? error.reasonCode : "trade_state_check_failed",
       };
     }
     warnings.push(message);
@@ -640,6 +642,7 @@ export function calculatePartialCloseProgress(params: {
 }
 
 export type OpenRiskReasonCode =
+  | CryptoRiskReadError["reasonCode"]
   | "quant_entry_quote_stale"
   | "quant_entry_plan_changed"
   | "quant_entry_estimate_rejected"
@@ -2034,13 +2037,13 @@ export async function preTradeRiskCheck(params: {
     let allPositions = executionContext?.positionsSnapshot;
     if (!allPositions) {
       recordOpenContextRequest(executionContext, "positions");
-      allPositions = await client.getPositions();
+      allPositions = await readCryptoRiskRows("positions", () => client.getPositions());
       if (executionContext) executionContext.positionsSnapshot = allPositions;
     }
     const activePositions = allPositions.filter((p: any) => Math.abs(Number.parseFloat(p.size || "0")) !== 0);
     const logicalCountResult = await dbClient.execute("SELECT COUNT(*) AS count FROM positions WHERE ABS(CAST(quantity AS REAL)) > 0");
     const {getActiveLlmRestingOrders}=await import("../../services/restingLimitOrderService");
-    const resting=await getActiveLlmRestingOrders(dbClient);
+    const resting = await readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(dbClient));
     const activePositionsCount = Number((logicalCountResult.rows[0] as any)?.count || activePositions.length)+resting.length;
     const isManualExistingAdd = Boolean(params.allowManualExistingPositionAdd) && !getDecisionExecutionState() && !quantContext;
     const mergeableLogicalPosition = await findMergeableLogicalOpenPosition({
@@ -2170,7 +2173,7 @@ export async function preTradeRiskCheck(params: {
 
     const readRiskAccount = submissionAccountRead(async () => {
       recordOpenContextRequest(executionContext, "account");
-      const snapshot = await client.getFuturesAccount();
+      const { account: snapshot } = await readCryptoRiskAccount(() => client.getFuturesAccount());
       if (executionContext) executionContext.accountSnapshot = snapshot;
       return snapshot;
     });
@@ -2382,7 +2385,7 @@ export async function preTradeRiskCheck(params: {
       },
     };
   } catch (error: any) {
-    return rejectOpenRisk(base, "check_failed", String(error?.message || error || "开仓前风控校验失败"));
+    return rejectOpenRisk(base, error instanceof CryptoRiskReadError ? error.reasonCode : "check_failed", String(error?.message || error || "开仓前风控校验失败"));
   }
 }
 
@@ -3630,8 +3633,9 @@ export const openPositionTool = createTool({
         // Account-wide orders/positions can consume margin after the initial check,
         // even when equity-based entry sizing is disabled. Recheck at beforeSend too.
         const quantBudget=quantExecutionContext.getStore();
+        const { account: freshForCross } = await readCryptoRiskAccount(readAccount);
         if(quantBudget){
-          const fresh=await readAccount();
+          const fresh = freshForCross;
           const available=fresh?.available;
           if(!quantMarginBudgetAllows(fresh,actualMargin,quantBudget.config.maxTotalMarginUsdt)||
             available===null||available===undefined||available===""||!Number.isFinite(Number(available))||
@@ -3639,7 +3643,6 @@ export const openPositionTool = createTool({
             throw new OrderNotSubmittedError("提交前量化账户可用资金或持仓/挂单保证金预算不足或不可核验");
         }
         // Cross-engine global crypto margin & directional notional arbitration across all entry channels.
-        const freshForCross = await readAccount();
         const crossChannel = quantBudget
           ? "multi_quant"
           : approval
@@ -3658,6 +3661,7 @@ export const openPositionTool = createTool({
           accountSnapshot: freshForCross,
         });
         if (!crossBudget.allowed) {
+          if (isCryptoRiskReadCode(crossBudget.reasonCode)) throw new CryptoRiskReadError(crossBudget.reasonCode);
           throw new OrderNotSubmittedError(crossBudget.message || "跨引擎账户总风险预算超限");
         }
         if (!riskSizing || !sizingConfig) return;
@@ -3741,7 +3745,7 @@ export const openPositionTool = createTool({
         entryTiming?.begin('portfolio_recheck');
         const allowedRestingOrderIds = await loadAllowedIsolatedRestingOrderIds(symbol);
         const pendingOrders=await assertPendingOrdersReduceOnly(client, allowedRestingOrderIds);
-        const freshPositions=await client.getPositions(2,{forceRefresh:true});
+        const freshPositions = await readCryptoRiskRows("positions", () => client.getPositions(2,{forceRefresh:true}));
         if(!Array.isArray(freshPositions)||freshPositions.some((p:any)=>!p||p.size===null||p.size===undefined||p.size===""||!Number.isFinite(Number(p.size))||
           (Number(p.size)!==0&&typeof (p.contract||p.symbol||p.instId)!=="string")))
           throw new Error("提交前交易所持仓不可核验");
@@ -4782,7 +4786,7 @@ export const openPositionTool = createTool({
       });
       return {
         success: false,
-        reasonCode: openOrderUncertain || (openPositionActionIntentFilled && !openPositionActionIntentCommitted) ? "open_execution_uncertain" : "open_execution_error",
+        reasonCode: pendingReceipt ? "open_execution_uncertain" : error instanceof CryptoRiskReadError ? error.reasonCode : "open_execution_error",
         error: error.message,
         quantOrderIntentId,
         intentId: catchDurableIntentId || openPositionActionIntentId,
@@ -5184,7 +5188,7 @@ export const closePositionTool = createTool({
       const contract = `${symbol}_USDT`;
       prepareExecutionCostQuote(client,contract,{lifecycle:'close',emergency:force === true});
       
-      const allPositions = await client.getPositions(2, { forceRefresh: true });
+      const { positions: allPositions } = await readReductionPositions(client);
       const activeLegs = allPositions.filter((position: any) => {
         const size = Number.parseFloat(String(position.size ?? ""));
         return position.contract === contract && Number.isFinite(size) && size !== 0;
@@ -5392,7 +5396,7 @@ export const closePositionTool = createTool({
       // A protective order may win during journal preparation. Only a fresh, valid
       // flat snapshot can suppress an exit. A read failure must not disable reduce-only.
       if(targetPosition && !emergencyQuantClose){
-        const fresh=await client.getPositions(2,{forceRefresh:true}).then(rows=>{
+        const fresh=await readReductionPositions(client).then(({ positions: rows })=>{
           validateExchangePositions(rows);
           return rows;
         }).catch(()=>null);
@@ -5435,8 +5439,11 @@ export const closePositionTool = createTool({
       const ownedSettlement = !legacyClose ? await settleOwnedConfirmedOrder({ dbClient, exchangeClient: client, position: targetPosition,
         order: { id: String(order.id), type: "close", quantity: actualCloseSize } }) : undefined;
       const actualExitPrice = ownedSettlement?.price ?? confirmedClose.fillPrice;
-      const account = await client.getFuturesAccount();
-      const totalBalance = Number.parseFloat(account.total || "0") + Number.parseFloat(account.unrealisedPnl || "0");
+      // An existing OKX liquidation must settle even if the account snapshot is ambiguous.
+      // The balance here is only used in the receipt. Leave ordinary reconciliation guards intact.
+      const account = emergencyQuantClose && getExchangeType() === "okx" ? null : await client.getFuturesAccount();
+      const totalBalance = account?.total == null ? null
+        : Number.parseFloat(account.total) + Number.parseFloat(account.unrealisedPnl || "0");
       const legacyIntent = legacyClose ? (await pendingQuantOrders(dbClient, symbol)).find(intent => intent.client_order_id === quantCloseIntentId) : undefined;
       if (legacyClose && !legacyIntent) throw new Error("旧路径减仓记账日志缺失");
       const legacySettlement = legacyIntent ? await settleLegacyClose(dbClient, client, legacyIntent, {
@@ -5662,7 +5669,7 @@ export const closePositionTool = createTool({
         fullExitPending: !!fullExitRequest && syncedPosition.status === "open",
         partialClosePercentage,
         closeSizePlan,
-        message: `成功平仓 ${symbol} ${actualCloseSize} 张，入场价 ${entryPrice.toFixed(4)}，平仓价 ${actualExitPrice.toFixed(4)}，净盈亏 ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDT (已扣手续费 ${totalFee.toFixed(2)} USDT)，当前总资产 ${totalBalance.toFixed(2)} USDT`,
+        message: `成功平仓 ${symbol} ${actualCloseSize} 张，入场价 ${entryPrice.toFixed(4)}，平仓价 ${actualExitPrice.toFixed(4)}，净盈亏 ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDT (已扣手续费 ${totalFee.toFixed(2)} USDT)，当前总资产 ${totalBalance === null ? "未核实" : totalBalance.toFixed(2) + " USDT"}`,
       };
       if (quantCloseIntentId && !legacySettlement) {
         try { await ensureNativeProtection(dbClient, client); }
@@ -5799,6 +5806,12 @@ export async function addPositionTool(params: {
     const cap = Math.min(params.qty, risk.adjusted.amountUsdt * leverage / (quanto * price), risk.context.availableBalance * leverage / (quanto * price), max);
     const quantity = floorOrderQuantity(cap,lot,max);
     if (!Number.isFinite(quantity) || quantity < min || quantity <= 0) throw new Error("加仓预算不足最小下单量");
+    const crossBudget = await assertCryptoCrossEngineRiskBudget({
+      db: dbClient, client, symbol, side, channel: "legacy_agent",
+      requiredMarginUsdt: quantity * quanto * price / leverage,
+      notionalUsdt: quantity * quanto * price,
+    });
+    if (!crossBudget.allowed) return { success: false, reasonCode: crossBudget.reasonCode, message: crossBudget.message };
     const owner=await findPositionCycleOwner(dbClient,row);
     const pool=await freezePositionPoolSnapshot(dbClient,client,await poolPositions(dbClient,symbol,side));
     const maxMargin=Math.min(amountUsdt,risk.adjusted.amountUsdt,risk.context.availableBalance);
@@ -5809,7 +5822,7 @@ export async function addPositionTool(params: {
         positionAddition:{version:1,pool,expiresAt:Date.now()+60000,maxMargin,
           persistLayer:process.env.DISABLE_LAYER_PERSISTENCE!=="true",reason:params.reason||"position_add"}}});
     const order = await submitQuantOrder(dbClient, client, additionIntentId, assertQuantEntryAllowed, async () => {
-      await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount());
+      await assertAccountRiskIncreaseAllowed(dbClient, () => fetchCryptoRiskAccount(client));
       await admission!.check();
       if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
       assertQuantEntryAllowed();

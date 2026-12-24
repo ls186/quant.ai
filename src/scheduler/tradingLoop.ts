@@ -1,3 +1,4 @@
+import { readReductionPositions } from "../services/reductionPositions";
 import {markUnavailable} from "../system/instrumentAvailability";
 import { observedFundingRate } from "../services/fundingRateHistory";
 import { decisionOwnerLabel, isQuantManagedPosition } from "../quant/quantPositionOwnership";
@@ -1464,7 +1465,7 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     if (!(result as any)?.success) logger.warn(`账户清仓保留重试: ${row.symbol} ${(result as any)?.message || "unknown"}`);
   }
   // 本地没有记录的交易所仓位也必须逐方向处理（但跳过外部观测仓与已归属美股仓）。
-  const remaining = await exchangeClient.getPositions(2, { forceRefresh: true });
+  const { positions: remaining } = await readReductionPositions(exchangeClient);
   validateExchangePositions(remaining);
   for (const position of remaining) {
     const size = Number(position.size);
@@ -1483,7 +1484,7 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   const conditionalOrders = await exchangeClient.getOpenConditionalOrders();
   if (!Array.isArray(finalOrders) || !Array.isArray(conditionalOrders)) throw new Error("账户清仓订单核验格式无效");
   // An order can trigger while the order snapshots are read; inspect exposure afterwards.
-  const finalPositions = await exchangeClient.getPositions(2, { forceRefresh: true });
+  const { positions: finalPositions, complete: allSupported } = await readReductionPositions(exchangeClient);
   validateExchangePositions(finalPositions);
   const localRowsFinal = await dbClient.execute("SELECT symbol, side, source, intent_note FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
   const managedLocalRemaining = localRowsFinal.rows.filter((r: any) => !isExternalObserveOnlyPosition(r)).length;
@@ -1502,11 +1503,11 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     if (finalTokenized.positions.some((tp) => tp.externalObserveOnly && tp.symbol === sym && tp.side === side)) return false;
     return true;
   }).length;
-  const complete = !finalTokenized.pending.length && managedTokenizedRemaining === 0 &&
+  const complete = allSupported && !finalTokenized.pending.length && managedTokenizedRemaining === 0 &&
     ordersCleared && finalOrders.length === 0 && conditionalOrders.length === 0 &&
     managedExchangeRemaining === 0 && managedLocalRemaining === 0 && pendingOrders.length === 0 && pendingProtection.length === 0;
   if (complete) logger.warn("账户清仓已由交易所确认，保持熔断");
-  else logger.warn("账户清仓尚未完成，风控持续重试", { ordersCleared, regularOrders: finalOrders.length,
+  else logger.warn("账户清仓尚未完成，风控持续重试", { ordersCleared, allSupported, regularOrders: finalOrders.length,
     conditionalOrders: conditionalOrders.length, positions: managedExchangeRemaining,
     localPositions: managedLocalRemaining, pendingOrders: pendingOrders.length, pendingProtection: pendingProtection.length });
   return complete;

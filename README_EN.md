@@ -21,6 +21,12 @@
 
 </div>
 
+## Before upgrading to 1.2
+
+Back up the database and configuration together. Check [legacy balances](docs/ACCOUNT_HISTORY_BASELINE_ZH.md) before connecting. An old 1000 peak against 600 equity still implies a 40% drawdown. Omit `INITIAL_BALANCE` unless you know the opening equity. Only an empty ledger accepts a positive seed. Missing unrealized P&L is now nullable. [Position budgets](docs/v1.2-position-budget.md) require verified USDT exposure on all three venues. WebSocket subscriptions require matching acknowledgements.
+
+Rehearse initialization on an isolated copy without credentials. To roll back, stop writes, restore the previous code, configuration and matching database, then reconcile orders and protection before restarting. Use separate testnet keys and storage. Simulated orders can still execute. See the [migration guide in Chinese](docs/UPGRADE_1_2_ZH.md).
+
 ---
 
 > **Origin & Attribution**
@@ -242,7 +248,7 @@ BINANCE_USE_TESTNET=true
 BINANCE_API_KEY=your_testnet_api_key
 BINANCE_API_SECRET=your_testnet_api_secret
 
-INITIAL_BALANCE=300
+# INITIAL_BALANCE=300
 MAX_POSITIONS=3
 MAX_LEVERAGE=5
 ACCOUNT_STOP_LOSS_USDT=220
@@ -258,7 +264,7 @@ AI_MODEL_NAME=deepseek/deepseek-v3.2
 
 ```bash
 # Initialize SQLite schema
-npm run db:init
+npx tsx --env-file=.env src/database/init.ts
 
 # Development mode (hot reload)
 npm run dev

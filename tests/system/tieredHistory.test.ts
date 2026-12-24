@@ -97,5 +97,56 @@ try {
     assert.equal((await db.execute("SELECT count(*) n FROM ai_portfolio_snapshot_archive")).rows[0].n,2);
     await db.execute("UPDATE ai_portfolio_snapshot_archive SET sha256='changed'");
     await assert.rejects(history(db,env,1,id),/portfolio_archive_identity/);
-    console.log("PASS tiered storage, preview, restore, integrity rollback, schedule, audit and fill protection");
+
+    // Fresh DB path: bootstrapSchema alone must create scanner_report_gates and idx_retention_scanner_report_gates
+    const freshDir=mkdtempSync(join(tmpdir(),'quant-tier-fresh-'));
+    const freshDb=createClient({url:'file:'+join(freshDir,'fresh.db').replaceAll('\\','/')});
+    try {
+        await bootstrapSchema(freshDb);
+        const freshIndexes=new Set((await freshDb.execute("SELECT name FROM sqlite_master WHERE type='index'")).rows.map(r=>String(r.name)));
+        assert.ok(freshIndexes.has('idx_retention_scanner_report_gates'),'fresh DB must have idx_retention_scanner_report_gates after bootstrapSchema');
+        assert.ok(freshIndexes.has('idx_retention_scanner_gate_events'),'fresh DB must have idx_retention_scanner_gate_events after bootstrapSchema');
+        const freshResult=await cleanupRetainedData(freshDb,config,{now,dry:false});
+        assert.deepEqual(freshResult.errors,[]);
+        const freshWorker=createDataRetentionScheduler(freshDb,{env:{DATA_RETENTION_SNAPSHOT_DAYS:"80"},logger:{info(){},warn(m){throw Error(m);}}});
+        await freshWorker.runOnce();
+    } finally {freshDb.close();try {rmSync(freshDir,{recursive:true,force:true,maxRetries:2});}catch {}}
+
+    // Legacy DB upgrade path: pre-existing DB with scanner_report_gates + legacy idx_report_gates_time (missing idx_retention_scanner_report_gates)
+    const legacyDir=mkdtempSync(join(tmpdir(),'quant-tier-upgrade-'));
+    const legacyDb=createClient({url:'file:'+join(legacyDir,'legacy.db').replaceAll('\\','/')});
+    try {
+        await legacyDb.executeMultiple(`
+            CREATE TABLE scanner_report_gates(
+                id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, gate_id TEXT NOT NULL, action TEXT NOT NULL,
+                reason_code TEXT NOT NULL, symbol TEXT, signal_id TEXT, metadata_json TEXT
+            );
+            CREATE INDEX idx_report_gates_time ON scanner_report_gates(julianday(created_at));
+            INSERT INTO scanner_report_gates VALUES (1,'2000-01-01T00:00:00Z','g1','block','old_reason','BTC','s1',NULL);
+            INSERT INTO scanner_report_gates VALUES (2,'${new Date(now-day).toISOString()}','g2','pass','fresh_reason','ETH','s2',NULL);
+        `);
+        const preUpgrade=await cleanupRetainedData(legacyDb,config,{now,dry:false});
+        assert.ok(preUpgrade.errors.some(e=>e.table==='scanner_report_gates' && e.message.includes('idx_retention_scanner_report_gates')),'pre-upgrade cleanup must fail closed when idx_retention_scanner_report_gates is absent');
+        assert.equal((await legacyDb.execute("SELECT count(*) n FROM scanner_report_gates")).rows[0].n,2,'pre-upgrade fail-closed must preserve existing rows');
+
+        // Upgrade via bootstrapSchema & verify idempotency + data preservation
+        await bootstrapSchema(legacyDb);
+        await bootstrapSchema(legacyDb);
+        await prepareRetentionIndexes(legacyDb);
+        const upgradedIndexes=new Set((await legacyDb.execute("SELECT name FROM sqlite_master WHERE type='index'")).rows.map(r=>String(r.name)));
+        assert.ok(upgradedIndexes.has('idx_retention_scanner_report_gates'),'upgraded DB must build idx_retention_scanner_report_gates');
+        assert.equal((await legacyDb.execute("SELECT count(*) n FROM scanner_report_gates")).rows[0].n,2,'upgrade must not drop existing scanner_report_gates rows');
+
+        // Verify dry-run preview, actual cleanup, and scheduler execution on upgraded scanner_report_gates
+        const upgradeDry=await cleanupRetainedData(legacyDb,config,{now,dry:true});
+        assert.deepEqual(upgradeDry.errors,[]);
+        assert.equal(upgradeDry.tables.find(t=>t.table==='scanner_report_gates')?.matchedCount,1,'only expired row should match retention policy');
+        const upgradeRun=await cleanupRetainedData(legacyDb,config,{now,dry:false});
+        assert.deepEqual(upgradeRun.errors,[]);
+        assert.deepEqual((await legacyDb.execute("SELECT id FROM scanner_report_gates ORDER BY id")).rows.map(r=>Number(r.id)),[2],'expired row pruned while recent row preserved');
+        const upgradedWorker=createDataRetentionScheduler(legacyDb,{env:{DATA_RETENTION_SNAPSHOT_DAYS:"80"},logger:{info(){},warn(m){throw Error(m);}}});
+        await upgradedWorker.runOnce();
+    } finally {legacyDb.close();try {rmSync(legacyDir,{recursive:true,force:true,maxRetries:2});}catch {}}
+
+    console.log("PASS tiered storage, preview, restore, integrity rollback, schedule, audit, fresh/upgrade retention index and fill protection");
 } finally {db.close();try {rmSync(dir,{recursive:true,force:true,maxRetries:2});}catch {}}

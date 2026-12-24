@@ -21,6 +21,12 @@
 
 </div>
 
+## 1.2로 업그레이드하기 전에
+
+설정과 DB를 함께 백업하고 [기존 기준액](docs/ACCOUNT_HISTORY_BASELINE_ZH.md)을 확인하세요. 이전 최고액이 1000이고 현재 순자산이 600이면 낙폭은 40%입니다. 원금이 불확실하면 `INITIAL_BALANCE`를 생략하세요. 빈 원장에만 양수 설정값을 기록합니다. 미실현 손익이 없으면 null로 표시합니다. 세 거래소의 [포지션 예산](docs/v1.2-position-budget.md)은 USDT로 검증하며 WS 구독에는 일치하는 응답이 필요합니다.
+
+인증 정보가 없는 격리된 복사본에서 먼저 이전을 시험하세요. 복구 시 쓰기를 중지하고 이전 코드와 설정, DB를 함께 복원한 뒤 주문과 보호 상태를 대조하세요. 테스트넷에서도 모의 주문이 체결될 수 있으므로 키와 DB를 분리하세요. [이전 절차（중국어）](docs/UPGRADE_1_2_ZH.md)
+
 ---
 
 > **프로젝트 기원 및 감사 (Origin & Attribution)**
@@ -144,7 +150,7 @@ npm ci
 cp .env.example .env
 # .env 파일에 거래소 테스트넷 API 키와 관리자 비밀번호 입력
 
-npm run db:init
+npx tsx --env-file=.env src/database/init.ts
 npm run dev
 # 프로덕션 빌드 및 실행:
 npm run build

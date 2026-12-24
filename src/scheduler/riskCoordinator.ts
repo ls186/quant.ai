@@ -1,3 +1,4 @@
+import { readReductionPositions } from "../services/reductionPositions";
 import { quantScans } from "./quantScanCoordinator";
 import { sharedDiscovery } from "../marketDiscovery/compatibility";
 import { beginDiscovery } from "../marketDiscovery/metrics";
@@ -24,6 +25,7 @@ import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
 import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
 import { createLogger } from "../utils/loggerUtils";
 import { globalBusySymbols } from "../utils/monitoring";
+import { exchangeDecimal } from "../utils/exchangeDecimal";
 import { createExchangeClient } from "../services/exchangeClient";
 import { runStopLossCheck, startStopLossMonitor, stopStopLossMonitor } from "./stopLossMonitor";
 import { runTrailingStopCheck, startTrailingStopMonitor, stopTrailingStopMonitor } from "./trailingStopMonitor";
@@ -58,7 +60,7 @@ let running = false;
 let accountPeakBalance: number = 0;
 let accountCheckCount: number = 0;
 let latestPositions: any[] = [];
-let latestAccount: ({ totalBalance: number; availableBalance: number; unrealisedPnl: number; returnPercent: number; timestamp: string; dashboardBalance?: { walletBalanceUsdt: number | null; equityCurrency: "USD" | "USDT" | null } } & AccountLossGuardResult) | null = null;
+let latestAccount: ({ totalBalance: number; availableBalance: number; unrealisedPnl: number | null; uplMissing: boolean; returnPercent: number; timestamp: string; dashboardBalance?: { walletBalanceUsdt: number | null; equityCurrency: "USD" | "USDT" | null } } & AccountLossGuardResult) | null = null;
 let latestLiveAccountRisk: LiveAccountRisk | null = null;
 let initialBalance: number | null = null;
 let lastRecordedAt: number = 0;
@@ -158,10 +160,10 @@ export const __riskCoordinatorReplay = {
     if (running) throw new Error("risk_coordinator_already_running");
     initializeRiskCoordinator(true);
   },
-  async cycle() {
+  async cycle(tasks = ["account-safety", "order-recovery", "native-protection", "position-exit", "structure-exit-observation", "risk-coordinator"]) {
     if (!running || !manualScheduling) throw new Error("manual_coordinator_not_started");
     const completed: string[] = [];
-    for (const name of ["account-safety", "order-recovery", "native-protection", "position-exit", "structure-exit-observation", "risk-coordinator"]) {
+    for (const name of tasks) {
       const task = manualTasks.get(name);
       if (!task) throw new Error(`missing_coordinator_task:${name}`);
       await task(); completed.push(name);
@@ -190,11 +192,21 @@ function initializeRiskCoordinator(manual = false) {
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
         if (!halt?.closeRequired) {
-          const accountSnapshot = await createExchangeClient().getFuturesAccount();
+          const accountSnapshot = await createExchangeClient().getFuturesAccount().catch(error => {
+            // A failed refresh invalidates the prior admission and recording evidence.
+            latestSafetyAccount = null;
+            latestLiveAccountRisk = null;
+            latestAccount = null;
+            throw error; // Scheduler reports the failure and retries next tick.
+          });
           latestSafetyAccount = { data: accountSnapshot, fetchedAt: Date.now() };
           const checked = await inspectAndApplyAccountSafety(cli, accountSnapshot);
           latestLiveAccountRisk = checked.risk;
           halt = checked.halt;
+          if (checked.risk.status === "unavailable" && checked.risk.basis === "exchange_equity") {
+            latestAccount = null;
+            logger.warn("OKX 账户总权益未核实，禁止增仓，暂停净值与回撤更新，下一轮重查");
+          }
         }
         if (halt?.closeRequired) {
           const { closeAllPositions } = await import("./tradingLoop");
@@ -411,7 +423,6 @@ function initializeRiskCoordinator(manual = false) {
     try {
       const fundingScope=quantEnvironment().id;
       const exchangeClient = createExchangeClient();
-      let cyclePositions: any[] | null = null;
       // 账户净值峰值监控（统一）
       try {
         accountCheckCount++;
@@ -419,10 +430,12 @@ function initializeRiskCoordinator(manual = false) {
           latestSafetyAccount && Date.now() - latestSafetyAccount.fetchedAt <= 5500
             ? latestSafetyAccount.data
             : await exchangeClient.getFuturesAccount();
-        const accountTotal = Number.parseFloat(account.total || "0");
-        const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
+        const accountTotal = exchangeDecimal(account.total, "账户余额");
+        const unrealisedPnl = exchangeDecimal(account.unrealisedPnl ?? 0, "账户未实现盈亏");
         const totalBalance = accountTotal + unrealisedPnl;
-        const availableBalance = Number.parseFloat(account.available || "0");
+        const uplMissing = account.uplMissing === true || account.unrealisedPnl == null;
+        const availableBalance = exchangeDecimal(account.available, "账户可用余额");
+        if (!Number.isFinite(totalBalance)) throw new Error("账户净值无效");
         if (initialBalance === null) {
           try {
             const { createClient } = await import("../database/runtimeClient");
@@ -443,7 +456,8 @@ function initializeRiskCoordinator(manual = false) {
         latestAccount = {
           totalBalance,
           availableBalance,
-          unrealisedPnl,
+          unrealisedPnl: uplMissing ? null : unrealisedPnl,
+          uplMissing,
           returnPercent,
           timestamp: new Date().toISOString(),
           dashboardBalance: account.dashboardBalance,
@@ -462,6 +476,13 @@ function initializeRiskCoordinator(manual = false) {
         if (newPeak || nowTs - lastRecordedAt >= recordIntervalMs()) {
           if (await recordAccountAssets(true, account)) lastRecordedAt = nowTs;
         }
+      } catch (e: any) {
+        latestAccount = null;
+        logger.warn(`账户净值峰值监控失败: ${e.message || e}`);
+      }
+      // Position reconciliation remains independent of the account valuation.
+      {
+        const nowTs = Date.now();
         if (nowTs - lastReconciliationCheckAt >= reconciliationCheckIntervalMs()) {
           lastReconciliationCheckAt = nowTs;
           let cli: ReturnType<typeof createClient> | null = null;
@@ -519,11 +540,10 @@ function initializeRiskCoordinator(manual = false) {
             cli?.close();
           }
         }
-      } catch (e: any) {
-        logger.warn(`账户净值峰值监控失败: ${e.message || e}`);
       }
-      let positions = cyclePositions ?? await exchangeClient.getPositions();
-      latestPositions = positions;
+      let { positions, complete } = await readReductionPositions(exchangeClient, false);
+      // Never publish a partial book to consumers that may increase risk.
+      if (complete) latestPositions = positions;
       const autoCloseEnabled = getStrategyParams(getTradingStrategy()).enableCodeLevelProtection === true;
       // 改为串行执行，确保优先级顺序
       const cycleId = `risk-${Date.now()}`;
@@ -532,9 +552,8 @@ function initializeRiskCoordinator(manual = false) {
         if (!hasPositionMutatingIntent(intents)) {
           return;
         }
-        cyclePositions = await exchangeClient.getPositions(2, { forceRefresh: true });
-        positions = cyclePositions;
-        latestPositions = positions;
+        ({ positions, complete } = await readReductionPositions(exchangeClient));
+        if (complete) latestPositions = positions;
         logger.info(`风控动作后已刷新持仓快照: ${source}, 动作数=${intents.length}`);
       };
 
@@ -558,6 +577,10 @@ function initializeRiskCoordinator(manual = false) {
         dispatchStage = "partial_profit_refresh";
         await refreshPositionsAfterTradeActions(partialProfitIntents, "partial_profit");
 
+        if (!complete) {
+          dispatchStage = "unsupported_exposure";
+          return;
+        }
         dispatchStage = "position_adjust";
         const positionAdjustIntents = await runPositionAdjustCheck(positions, { cycleId }) || [];
         tradeActionIntents.push(...positionAdjustIntents);

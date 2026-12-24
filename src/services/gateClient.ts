@@ -1,3 +1,4 @@
+import { positionExposure, type ExchangePosition } from "./positionExposure";
 import {timedRequest} from "../marketDiscovery/cost";
 /**
  * quant.ai - AI 加密货币自动交易系统
@@ -28,6 +29,7 @@ import { createLogger } from "../utils/loggerUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import { contractNumber, floorOrderQuantity, alignContractPrice, formatOrderDecimal } from "../utils/orderUtils";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
+import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { getExchangeCapabilities } from "./exchangeCapabilities";
 import { exchangeRateLimiter, noteExchangeRateLimit, scheduleExchangeRequest, type ExchangeEndpointGroup } from "./exchangeRateLimiter";
 import { gatePrivateRestBaseUrl, gatePublicRestBaseUrl } from "./gateEndpointConfig";
@@ -55,6 +57,8 @@ const GATE_PREPARATION_MAX_AGE_MS = 2000;
 const GATE_CONTRACT_INFO_TTL_MS = 60_000;
 const GATE_CONTRACT_INFO_STALE_TTL_MS = 600_000;
 const GATE_PRICE_ORDER_EXPIRATION_SEC = 2592000; // 30 days (Gate V4 max)
+const GATE_POSITION_MODES = new Set(["single", "dual_long", "dual_short"]);
+const GATE_CONTRACT_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*_[\p{L}\p{N}]+$/u;
 
 function classifyGateEndpoint(path: string, method: string): ExchangeEndpointGroup {
   const m = method.toUpperCase();
@@ -144,6 +148,8 @@ function normalizeGateContractMetadata(raw: any, contractName?: string) {
   };
 }
 
+type GatePositionSnapshot = { seq: number; revision: number; ok: true; data: any[]; ts: number };
+
 export class GateClient {
   readonly capabilities = getExchangeCapabilities("gate");
   private readonly apiKey: string;
@@ -172,10 +178,15 @@ export class GateClient {
   private timeOffsetMs: number | null = null;
   private timeOffsetUpdatedAt = 0;
   private feeCache: Map<string, { maker: number; taker: number; ts: number }> = new Map();
+  private readonly rejectedContracts = new Set<string>();
   private contractInfoCache: Map<string, { data: any; ts: number }> = new Map();
-  private positionsCache?: { data: any[]; ts: number };
-  private positionsInFlight: Promise<any[]> | null = null;
+  private positionsCache?: GatePositionSnapshot;
+  private positionsInFlight: Promise<GatePositionSnapshot> | null = null;
   private positionsRevision = 0;
+  private positionsReadSequence = 0;
+  private positionsLatestOutcome?:
+    | GatePositionSnapshot
+    | { seq: number; revision: number; ok: false; error: unknown };
   private readonly positionsCacheTtlMs = 1500;
 
   constructor(
@@ -194,6 +205,7 @@ export class GateClient {
     this.positionsRevision++;
     this.positionsCache = undefined;
     this.positionsInFlight = null;
+    this.positionsLatestOutcome = undefined;
   }
 
   private sign(method: string, fullPath: string, queryString: string, bodyStr: string, timestampSec: string): string {
@@ -926,13 +938,35 @@ export class GateClient {
     }
     const now = Date.now();
     const cached = this.contractInfoCache?.get(contract);
-    if (!bypassCache && cached && now - cached.ts < GATE_CONTRACT_INFO_TTL_MS) {
+    if (cached && cached.data.name !== contract) {
+      this.contractInfoCache.delete(contract);
+      this.rejectedContracts.add(contract);
+      this.invalidatePositionsCache();
+      throw new Error("Gate contract cache identity mismatch");
+    }
+    if (!bypassCache && cached && now >= cached.ts && now - cached.ts < GATE_CONTRACT_INFO_TTL_MS) {
       return structuredClone(cached.data);
     }
     try {
       const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
-      if (!raw || !raw.name) throw new Error(`Contract not found: ${contract}`);
-      const normalized = normalizeGateContractMetadata(raw, contract);
+      let normalized;
+      try {
+        if (!raw || raw.name !== contract || !contract.endsWith("_USDT")
+          || (raw.type && raw.type !== "direct") || (raw.settle && String(raw.settle).toUpperCase() !== "USDT"))
+          throw new Error("Gate contract identity mismatch");
+        normalized = normalizeGateContractMetadata(raw, contract);
+        const tick = exchangeDecimal(raw.order_price_round ?? raw.orderPriceRound ?? raw.priceTick, "Gate price tick");
+        const mult = exchangeDecimal(raw.quanto_multiplier ?? raw.quantoMultiplier, "Gate multiplier");
+        if (!(mult > 0 && tick > 0 && normalized.lotSize > 0 && Number.isFinite(normalized.lotSize)))
+          throw new Error("Invalid Gate contract specification");
+      } catch (error) {
+        this.contractInfoCache.delete(contract);
+        this.rejectedContracts.add(contract);
+        this.invalidatePositionsCache();
+        throw error;
+      }
+      if (this.rejectedContracts.delete(contract) || !cached || cached.data.quantoMultiplier !== normalized.quantoMultiplier
+        || cached.data.lotSize !== normalized.lotSize || cached.data.priceTick !== normalized.priceTick) this.positionsCache = undefined;
       this.contractInfoCache?.set(contract, { data: normalized, ts: Date.now() });
       return structuredClone(normalized);
     } catch (error) {
@@ -970,106 +1004,200 @@ export class GateClient {
 
   async getFuturesAccount(_retries: number = 2): Promise<any> {
     const raw = await this.request("GET", `/futures/${this.settle}/accounts`);
-    if (!raw || typeof raw !== "object") throw new Error("Gate 账户响应格式异常");
-    const total = String(raw.total ?? "0");
-    const available = String(raw.available ?? "0");
-    const positionMargin = String(raw.position_margin ?? raw.positionMargin ?? "0");
-    const orderMargin = String(raw.order_margin ?? raw.orderMargin ?? "0");
-    const unrealisedPnl = String(raw.unrealised_pnl ?? raw.unrealisedPnl ?? "0");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Gate 账户响应格式异常");
+    const totalNum = exchangeDecimal(raw.total, "Gate 账户总余额");
+    const availableNum = exchangeDecimal(raw.available, "Gate 账户可用余额");
+    const uplSnake = optionalExchangeDecimal(raw.unrealised_pnl, "Gate 账户未实现盈亏");
+    const uplCamel = optionalExchangeDecimal(raw.unrealisedPnl, "Gate 账户未实现盈亏");
+    const unrealisedNum = uplSnake ?? uplCamel ?? exchangeDecimal(raw.unrealised_pnl ?? raw.unrealisedPnl, "Gate 账户未实现盈亏");
+    const posMarginSnake = optionalExchangeDecimal(raw.position_margin, "Gate 账户持仓保证金", { nonNegative: true });
+    const posMarginCamel = optionalExchangeDecimal(raw.positionMargin, "Gate 账户持仓保证金", { nonNegative: true });
+    const orderMarginSnake = optionalExchangeDecimal(raw.order_margin, "Gate 账户挂单保证金", { nonNegative: true });
+    const orderMarginCamel = optionalExchangeDecimal(raw.orderMargin, "Gate 账户挂单保证金", { nonNegative: true });
+    const crossMarginBalSnake = optionalExchangeDecimal(raw.cross_margin_balance, "Gate 账户全仓权益");
+    const crossMarginBalCamel = optionalExchangeDecimal(raw.crossMarginBalance, "Gate 账户全仓权益");
+    const crossMarginBalNum = crossMarginBalSnake ?? crossMarginBalCamel;
+    if (crossMarginBalNum !== undefined && crossMarginBalNum <= 0 && totalNum + unrealisedNum > 0) {
+      throw new Error("Gate 账户全仓权益与余额不一致，禁止回退伪造正权益");
+    }
+    const positionMarginNum = posMarginSnake ?? posMarginCamel ?? 0;
+    const orderMarginNum = orderMarginSnake ?? orderMarginCamel ?? 0;
     const inDualMode = Boolean(raw.in_dual_mode ?? raw.inDualMode);
-    const walletBalanceUsdt = Number.parseFloat(total);
     return {
       ...raw,
       currency: String(raw.currency || "USDT"),
-      total,
-      available,
-      positionMargin,
-      orderMargin,
-      unrealisedPnl,
+      total: String(totalNum),
+      available: String(availableNum),
+      positionMargin: String(positionMarginNum),
+      orderMargin: String(orderMarginNum),
+      unrealisedPnl: String(unrealisedNum),
       inDualMode,
       in_dual_mode: inDualMode,
       dashboardBalance: {
-        walletBalanceUsdt: Number.isFinite(walletBalanceUsdt) ? walletBalanceUsdt : 0,
+        walletBalanceUsdt: totalNum,
         equityCurrency: "USDT" as const,
       },
     };
   }
 
-  async getPositions(_retries: number = 2, options?: { forceRefresh?: boolean }): Promise<any[]> {
-    const now = Date.now();
+  async getPositions(_retries: number = 2, options?: { forceRefresh?: boolean }): Promise<ExchangePosition[]> {
     const forceRefresh = options?.forceRefresh === true;
-    if (!forceRefresh && this.positionsCache && now - this.positionsCache.ts < this.positionsCacheTtlMs) {
-      return this.positionsCache.data;
-    }
-    if (!forceRefresh && this.positionsInFlight) {
-      return this.positionsInFlight;
-    }
-    const revision = this.positionsRevision;
+    const current = (snapshot: GatePositionSnapshot) => {
+      const age = Date.now() - snapshot.ts;
+      return snapshot === this.positionsCache && snapshot === this.positionsLatestOutcome &&
+        snapshot.revision === (this.positionsRevision ?? 0) && snapshot.seq === this.positionsReadSequence &&
+        age >= 0 && age < (this.positionsCacheTtlMs ?? 1500);
+    };
+    // Check after each caller's final await. A write or refresh may have intervened since publication.
+    const deliver = (snapshot: GatePositionSnapshot) => {
+      if (!current(snapshot))
+        throw new PositionSnapshotInvalidatedError("Gate 持仓快照在返回前已失效或过期，需重新核验持仓");
+      return snapshot.data;
+    };
+    const cached = this.positionsCache;
+    if (!forceRefresh && cached && current(cached)) return deliver(await cached);
+    if (!forceRefresh && this.positionsInFlight) return deliver(await this.positionsInFlight);
+    const revision = this.positionsRevision ?? 0;
+    const sequence = (this.positionsReadSequence = (this.positionsReadSequence ?? 0) + 1);
     this.positionsCache = undefined;
 
     const task = (async () => {
-      let rows: any[];
-      let isStubbed = false;
-      if (typeof this.futuresApi?.listPositions === "function") {
-        isStubbed = true;
-        const result = await scheduleExchangeRequest<any>("account", () => this.futuresApi.listPositions(this.settle), "gate");
-        rows = result?.response?.data ?? result?.body ?? result;
-      } else {
-        rows = await this.request("GET", `/futures/${this.settle}/positions`, { holding: true });
-      }
-      if (!Array.isArray(rows)) throw new Error("Gate 持仓响应格式异常，无法确认账户仓位");
+      let activePositions: any[];
+      try {
+        let rows: any[];
+        if (typeof this.futuresApi?.listPositions === "function") {
+          const result = await scheduleExchangeRequest<any>("account", () => this.futuresApi.listPositions(this.settle), "gate");
+          rows = result?.response?.data ?? result?.body ?? result;
+        } else {
+          rows = await this.request("GET", `/futures/${this.settle}/positions`, { holding: true });
+        }
+        if (!Array.isArray(rows)) throw new Error("Gate 持仓响应格式异常，无法确认账户仓位");
 
-      const activePositions = rows
-        .filter((p: any) => {
-          const sz = Number(p?.size ?? 0);
-          return Number.isFinite(sz) && sz !== 0;
-        })
-        .map((p: any) => {
-          if (isStubbed && p.mode === undefined && p.cross_leverage_limit === undefined && p.entry_price === undefined) {
-            return p;
+        const expectedSuffix = `_${this.settle.toUpperCase()}`;
+        const validatedRows: Array<{
+          raw: any;
+          contract: string;
+          sizeNum: number;
+          leverageNum: number | undefined;
+          crossLimitNum: number | undefined;
+        }> = [];
+        for (const p of rows) {
+          if (!p || typeof p !== "object" || Array.isArray(p)) {
+            throw new Error("Gate 持仓快照包含无效记录，无法确认账户仓位");
           }
-          const sizeNum = Number(p.size);
-          const rawLev = Number(p.leverage ?? 0);
-          const crossLimit = Number(p.cross_leverage_limit ?? p.crossLeverageLimit ?? 0);
-          const effectiveLev = rawLev === 0 && crossLimit > 0 ? crossLimit : (rawLev > 0 ? rawLev : 1);
-          const mode = String(p.mode || "");
-          const positionSide =
-            mode === "dual_long"
-              ? "LONG"
-              : mode === "dual_short"
-                ? "SHORT"
-                : sizeNum > 0
-                  ? "LONG"
-                  : "SHORT";
-          const entryPrice = String(p.entry_price ?? p.entryPrice ?? "0");
-          const markPrice = String(p.mark_price ?? p.markPrice ?? "0");
-          const liqPrice = String(p.liq_price ?? p.liqPrice ?? "0");
-          const unrealisedPnl = String(p.unrealised_pnl ?? p.unrealisedPnl ?? "0");
-          const margin = String(p.margin ?? "0");
-          return {
-            ...p,
-            contract: String(p.contract || ""),
-            size: String(p.size),
-            positionSide,
-            leverage: String(Math.round(effectiveLev)),
-            entryPrice,
-            markPrice,
-            liqPrice,
-            liq_price: liqPrice,
-            unrealisedPnl,
-            margin,
-          };
-        });
+          const contract = p.contract;
+          if (
+            typeof contract !== "string" ||
+            /[a-z]/.test(contract) ||
+            !GATE_CONTRACT_PATTERN.test(contract) ||
+            !contract.endsWith(expectedSuffix)
+          ) {
+            throw new Error("Gate 持仓合约无效，不能当作空仓");
+          }
+          const sizeNum = exchangeDecimal(p.size, "Gate 持仓数量");
+          if (p.mode !== undefined) {
+            if (typeof p.mode !== "string" || !GATE_POSITION_MODES.has(p.mode)) {
+              throw new Error("Gate 持仓方向模式无效，不能当作空仓");
+            }
+            if ((p.mode === "dual_long" && sizeNum < 0) || (p.mode === "dual_short" && sizeNum > 0)) {
+              throw new Error("Gate 双向持仓方向与数量符号不一致，不能当作空仓");
+            }
+          }
+          const leverageNum = optionalExchangeDecimal(p.leverage, "Gate 持仓杠杆", { nonNegative: true });
+          const crossLimitSnake = optionalExchangeDecimal(p.cross_leverage_limit, "Gate 持仓全仓杠杆上限", { nonNegative: true });
+          const crossLimitCamel = optionalExchangeDecimal(p.crossLeverageLimit, "Gate 持仓全仓杠杆上限", { nonNegative: true });
+          optionalExchangeDecimal(p.entry_price, "Gate 持仓开仓均价");
+          optionalExchangeDecimal(p.entryPrice, "Gate 持仓开仓均价");
+          optionalExchangeDecimal(p.mark_price, "Gate 持仓标记价格");
+          optionalExchangeDecimal(p.markPrice, "Gate 持仓标记价格");
+          optionalExchangeDecimal(p.liq_price, "Gate 持仓强平价格");
+          optionalExchangeDecimal(p.liqPrice, "Gate 持仓强平价格");
+          optionalExchangeDecimal(p.unrealised_pnl, "Gate 持仓未实现盈亏");
+          optionalExchangeDecimal(p.unrealisedPnl, "Gate 持仓未实现盈亏");
+          optionalExchangeDecimal(p.margin, "Gate 持仓保证金");
+          validatedRows.push({
+            raw: p,
+            contract,
+            sizeNum,
+            leverageNum,
+            crossLimitNum: crossLimitSnake ?? crossLimitCamel,
+          });
+        }
 
-      if (revision === this.positionsRevision) {
-        this.positionsCache = { data: activePositions, ts: Date.now() };
+        activePositions = validatedRows
+          .filter(({ sizeNum }) => sizeNum !== 0)
+          .map(({ raw: p, contract, sizeNum, leverageNum, crossLimitNum }) => {
+            const cached = this.contractInfoCache?.get(contract);
+            const info = cached && Date.now() - cached.ts < GATE_CONTRACT_INFO_TTL_MS ? cached.data : undefined;
+            const rawLev = leverageNum ?? 0;
+            const crossLimit = crossLimitNum ?? 0;
+            const effectiveLev = rawLev === 0 && crossLimit > 0 ? crossLimit : (rawLev > 0 ? rawLev : 1);
+            const mode = String(p.mode || "");
+            const positionSide =
+              mode === "dual_long"
+                ? "LONG"
+                : mode === "dual_short"
+                  ? "SHORT"
+                  : sizeNum > 0
+                    ? "LONG"
+                    : "SHORT";
+            const entryPrice = String(p.entry_price ?? p.entryPrice ?? "0") || "0";
+            const markPrice = optionalExchangeDecimal(p.mark_price ?? p.markPrice, "Gate mark price");
+            const exposure = positionExposure("gate", sizeNum, p, info);
+            if (this.rejectedContracts?.has(contract)) exposure.invalid = true;
+            const liqPrice = String(p.liq_price ?? p.liqPrice ?? "0") || "0";
+            const unrealisedPnl = String(p.unrealised_pnl ?? p.unrealisedPnl ?? "0") || "0";
+            const margin = String(p.margin ?? "0") || "0";
+            return {
+              ...p,
+              contract,
+              exposure,
+              size: String(sizeNum),
+              positionSide,
+              leverage: String(effectiveLev),
+              entryPrice,
+              markPrice: markPrice === undefined ? undefined : String(p.mark_price ?? p.markPrice),
+              liqPrice,
+              liq_price: liqPrice,
+              unrealisedPnl,
+              margin,
+            };
+          });
+      } catch (error) {
+        if (
+          !(error instanceof PositionSnapshotInvalidatedError) &&
+          revision === (this.positionsRevision ?? 0) &&
+          sequence >= (this.positionsLatestOutcome?.seq ?? 0)
+        ) {
+          this.positionsCache = undefined;
+          this.positionsLatestOutcome = { seq: sequence, revision, ok: false, error };
+        }
+        throw error;
       }
-      return activePositions;
-    })();
 
+      const currentRevision = this.positionsRevision ?? 0;
+      const currentSeq = this.positionsReadSequence ?? 0;
+      const latest = this.positionsLatestOutcome;
+      if (revision !== currentRevision || sequence < currentSeq) {
+        if (latest && latest.seq > sequence && !latest.ok) {
+          if (latest.error instanceof ExchangeReadUnavailableError) {
+            throw new ExchangeReadUnavailableError(`Gate 更新的持仓查询不可用，旧快照已作废: ${latest.error.message}`);
+          }
+          const reason = latest.error instanceof Error ? latest.error.message : String(latest.error);
+          throw new Error(`Gate 更新的持仓快照校验失败，旧快照已失效不可用: ${reason}`);
+        }
+        if (!forceRefresh && latest?.ok && latest.seq > sequence && current(latest)) return latest;
+        throw new PositionSnapshotInvalidatedError("Gate 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓");
+      }
+
+      const snapshot: GatePositionSnapshot = { seq: sequence, revision, ok: true, data: activePositions, ts: Date.now() };
+      this.positionsCache = snapshot;
+      this.positionsLatestOutcome = snapshot;
+      return snapshot;
+    })();
     this.positionsInFlight = task;
     try {
-      return await task;
+      return deliver(await task);
     } finally {
       if (this.positionsInFlight === task) this.positionsInFlight = null;
     }

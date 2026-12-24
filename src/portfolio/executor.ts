@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
+import { fetchCryptoRiskAccount, CryptoRiskReadError } from "../services/cryptoRiskReads";
 import {
 	dispatchContext,
 	positionFingerprint,
@@ -110,7 +111,7 @@ async function currentEntry(
 		throw Error("book_changed");
 	const [balance, quote, maxPositions, aiSlots, aiLeverage, event] =
 		await Promise.all([
-			client.getFuturesAccount(),
+			fetchCryptoRiskAccount(client),
 			client.getOrderBook(q.symbol + "_USDT", 5)
 				.then(book => ({ book, received: Date.now() }))
 				.catch(() => { throw Error("portfolio_quote_unavailable"); }),
@@ -823,7 +824,7 @@ export async function executePortfolio(
 				const [liveBookState, balance, ob, info, maxPositions, aiSlots, aiLeverage] =
 					await Promise.all([
 						readBook(db, client, s.environment, s.policy, Date.now()),
-						client.getFuturesAccount(),
+						fetchCryptoRiskAccount(client),
 						client.getOrderBook(contract, 5),
 						client.getContractInfo(contract),
 						getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),
@@ -963,7 +964,7 @@ export async function executePortfolio(
 						linkedIntent = true;
 					},
 					beforeTransport: async () => {
-						await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+						await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
 						await admission!.check();
 						await check(false);
 						const latest = await client.getOrderBook(contract, 5);
@@ -1075,7 +1076,7 @@ export async function executePortfolio(
 							reasonCode: filled ? "protection_pending" :
 								needsRecon
 									? "receipt_pending"
-									: err instanceof Error
+									: err instanceof CryptoRiskReadError ? err.reasonCode : err instanceof Error
 										? err.message
 										: String(err),
 						}),

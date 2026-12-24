@@ -1,3 +1,4 @@
+import { readExitContractPositions } from "../services/reductionPositions";
 import type { Client } from "@libsql/client";
 import { poolMemberFills, advancePoolMember } from "./poolMemberLedger";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -200,7 +201,7 @@ export async function recoverEmergencyPoolBatch(
 		return { ...item, plan, proof };
 	});
 	const state = poolExchangeState(
-		await client.getPositions(2, { forceRefresh: true }),
+		await readExitContractPositions(client, `${current.symbol}_USDT`),
 		current.symbol,
 		side,
 	);

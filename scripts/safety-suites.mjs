@@ -1,6 +1,7 @@
 // Deterministic, credential-free core safety & strategy test suites.
 export const safetySuites = {
   fast: [
+    'googleAuth.test.ts',
     'instrumentPolicy.test.ts',
     'instrumentRestrictions.test.ts',
     'instrumentEntryExecution.test.ts',
@@ -32,6 +33,7 @@ export const safetySuites = {
     'discoveryLifecycle.test.ts',
     'tradableUniverseIsolation.test.ts',
     'dashboardReadSecurity.test.ts',
+    'frontendAccountDisplay.test.ts',
     'automatedRuntimeTransition.test.ts',
     'operationModePersistence.test.ts',
     'entryRiskSizing.test.ts',
@@ -57,8 +59,21 @@ export const safetySuites = {
     'phase3Integration.test.ts',
     'auditGovernanceRegression.test.ts',
     'okxAdapterParity.test.ts',
+    'okxAccountHistory.test.ts',
+    'accountInitialization.test.ts',
+    'initDatabaseEquityProtectionE2e.test.ts',
     'gateAdapterParity.test.ts',
+    'exchangePositionSnapshotValidation.test.ts',
     'cryptoOrderGatewayAndEntryChannels.test.ts',
+    'cryptoRiskReadFailures.test.ts',
+    'portfolioBoundedAutonomy.test.ts',
+    'websocketSubscriptionAck.test.ts',
+    'binanceWebSocketDemand.test.ts',
+    'binanceWebSocketRateLimit.test.ts',
+    'binanceReductionPositions.test.ts',
+    'binanceTriggerRace.test.ts',
+    'gateOkxPositionDelivery.test.ts',
+    'okxAccountProtection.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

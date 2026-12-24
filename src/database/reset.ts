@@ -20,6 +20,7 @@ import { createClient } from "@libsql/client";
 import { createLogger } from "../utils/loggerUtils";
 import { CREATE_TABLES_SQL } from "./schema";
 import "dotenv/config";
+import { configuredInitialBalance, seedConfiguredAccountHistory } from "./accountHistorySeed";
 
 const logger = createLogger({
   name: "db-reset",
@@ -33,11 +34,11 @@ const logger = createLogger({
 async function resetDatabase() {
   try {
     const dbUrl = process.env.DATABASE_URL || "file:./.voltagent/trading.db";
-    const initialBalance = Number.parseFloat(process.env.INITIAL_BALANCE || "1000");
+    const initialBalance = configuredInitialBalance();
 
     logger.info("⚠️  强制重新初始化数据库");
     logger.info(`数据库路径: ${dbUrl}`);
-    logger.info(`初始资金: ${initialBalance} USDT`);
+    logger.info(initialBalance === null ? "等待首次核实的交易所权益" : `初始资金: ${initialBalance} USDT`);
 
     const client = createClient({
       url: dbUrl,
@@ -60,21 +61,7 @@ async function resetDatabase() {
     await client.executeMultiple(CREATE_TABLES_SQL);
     logger.info("✅ 表创建完成");
 
-    // 插入初始资金记录
-    logger.info(`💰 插入初始资金记录: ${initialBalance} USDT`);
-    await client.execute({
-      sql: `INSERT INTO account_history 
-            (timestamp, total_value, available_cash, unrealized_pnl, realized_pnl, return_percent) 
-            VALUES (?, ?, ?, ?, ?, ?)`,
-      args: [
-        new Date().toISOString(),
-        initialBalance,
-        initialBalance,
-        0,
-        0,
-        0,
-      ],
-    });
+    await seedConfiguredAccountHistory(client, initialBalance);
 
     // 验证初始化结果
     const latestAccount = await client.execute(

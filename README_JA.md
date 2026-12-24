@@ -21,6 +21,12 @@
 
 </div>
 
+## 1.2 への更新前に
+
+設定と DB を一緒にバックアップし、[旧データの基準額](docs/ACCOUNT_HISTORY_BASELINE_ZH.md)を確認してください。最高額が 1000、現在の純資産が 600 なら下落率は 40% です。`INITIAL_BALANCE` は空の台帳にのみ反映されます。元本が不明なら指定しないでください。含み損益の欠損は null になります。3 取引所で [USDT 建ての予算](docs/v1.2-position-budget.md) を確認し、WS 購読には対応する応答を求めます。
+
+認証情報を除いた隔離コピーで移行を試してください。復旧時は書き込みを停止し、旧コード、設定、DB をまとめて戻し、注文と保護状態を照合します。テストネットでも模擬注文が成立するため、鍵と DB を分けてください。[移行手順（中国語）](docs/UPGRADE_1_2_ZH.md)
+
 ---
 
 > **プロジェクトの由来と謝辞（Origin & Attribution）**
@@ -232,7 +238,7 @@ BINANCE_USE_TESTNET=true
 BINANCE_API_KEY=your_testnet_api_key
 BINANCE_API_SECRET=your_testnet_api_secret
 
-INITIAL_BALANCE=300
+# INITIAL_BALANCE=300
 MAX_POSITIONS=3
 MAX_LEVERAGE=5
 ACCOUNT_STOP_LOSS_USDT=220
@@ -248,7 +254,7 @@ AI_MODEL_NAME=deepseek/deepseek-v3.2
 
 ```bash
 # データベース初期化
-npm run db:init
+npx tsx --env-file=.env src/database/init.ts
 
 # 開発モード（ホットリロード）
 npm run dev

@@ -1,3 +1,4 @@
+import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { assertFreshMidTermEntry } from "./midTermEntryGuard";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
@@ -243,7 +244,7 @@ async function aiRestingGuard(db: Client, symbol: string, leverage: number, self
   if (!await isTradingLoopsEnabled() || await dispatchExecutionGuard(db)) return "decision_expired";
   if (leverage > await getAiLoopMaxLeverage()) return "ai_max_leverage";
   const positions = await db.execute("SELECT source,opened_strategy,intent_note FROM positions WHERE ABS(CAST(quantity AS REAL))>0");
-  const active = await getActiveLlmRestingOrders(db);
+  const active = await readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(db));
   const used = positions.rows.filter(({source,opened_strategy,intent_note}) =>
     !isQuantManagedPosition({source,opened_strategy,intent_note})).length +
     active.filter(row => row.owner !== "midterm_4h_trend" && row.id !== self).length;
@@ -389,7 +390,7 @@ export async function placeLlmRestingLimitOrder(
     admission=await acquireAdmission(db,isMidTerm4h?"4h":"gtx",approval?.id);
     const denied = !isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage);
     if (denied) return {success:false, reasonCode:denied, message:"挂单未通过 AI 交易权限检查"};
-    const activeOrders = await getActiveLlmRestingOrders(db);
+    const activeOrders = await readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(db));
     if (activeOrders.some((o) => o.symbol === symbol)) {
       return {
         success: false,
@@ -412,9 +413,9 @@ export async function placeLlmRestingLimitOrder(
     const contract = `${symbol}_USDT`;
     await approval?.beforeQuote?.();
     const quoteRequestedAt = Date.now();
-    const [positions, account, contractInfo, book] = await Promise.all([
-      client.getPositions(2, { forceRefresh: true }),
-      client.getFuturesAccount(),
+    const [positions, { account, equity, available }, contractInfo, book] = await Promise.all([
+      readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
+      readCryptoRiskAccount(() => client.getFuturesAccount()),
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
     ]);
@@ -483,8 +484,6 @@ export async function placeLlmRestingLimitOrder(
       };
     }
 
-    const equity = Number(account?.total || 0) + Number(account?.unrealisedPnl || 0);
-    const available = Number(account?.available || 0);
     if (!(equity > 0) || !(available > 0)) {
       return { success: false, reasonCode: "account_unavailable", message: "账户权益或可用余额不足。" };
     }
@@ -562,7 +561,7 @@ export async function placeLlmRestingLimitOrder(
       requiredMarginUsdt: actualMargin,
       notionalUsdt: notional,
       channel: maker || input.sourceMode === "portfolio" ? "portfolio" : isMidTerm4h ? "midterm_4h" : "resting_gtx",
-      accountSnapshot: { total: equity, available: Number(account?.available ?? NaN) },
+      accountSnapshot: account,
     });
     if (!crossBudget.allowed) {
       return {
@@ -601,7 +600,7 @@ export async function placeLlmRestingLimitOrder(
           (!isManualBypass && (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true") ||
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
-      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
       await assertEntryAuthorized(symbol);
       if (isMidTerm4h && input.signalBarClose !== undefined)
         entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
@@ -694,6 +693,9 @@ export async function placeLlmRestingLimitOrder(
         return {success:false,state:"reconciling",reasonCode:"receipt_pending",clientOrderId,message:"挂单状态待核验，请勿重复提交"};
       throw error;
     }
+  } catch (error) {
+    if (error instanceof CryptoRiskReadError) return { success: false, reasonCode: error.reasonCode, message: error.message };
+    throw error;
   } finally {
     release();
     await admission?.release();

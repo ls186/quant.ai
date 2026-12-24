@@ -9,12 +9,68 @@ const logger = createLogger({
 
 type SubscriptionCallback = (data: any) => void;
 
+export interface GateWebSocketOptions {
+  ackTimeoutMs?: number;
+  ackRetryBaseMs?: number;
+  ackRetryMaxMs?: number;
+  minFrameIntervalMs?: number;
+}
+
+interface GateInFlightRequest {
+  id: number;
+  event: "subscribe" | "unsubscribe";
+  channel: string;
+  keys: string[];
+  keySeqs: Map<string, number>;
+  generation: number;
+  sentAt: number;
+  timer: NodeJS.Timeout;
+}
+
+interface GateRetryEntry {
+  event: "subscribe" | "unsubscribe";
+  channel: string;
+  attempts: number;
+  nextRetryAt: number;
+  generation: number;
+}
+
+interface GateTimedOutSubscribeRecord {
+  channel: string;
+  keys: string[];
+  generation: number;
+}
+
 export class GateWebSocketClient {
   private ws: WebSocket | null = null;
   private readonly wsUrl: string;
   private readonly isTestnet: boolean;
   private subscriptions: Map<string, Set<SubscriptionCallback>> = new Map();
+  // 业务期望订阅的频道集合
+  private desiredChannels: Map<string, { channel: string; contract: string }> = new Map();
+  // 已确认活跃频道集合（仅收到当前连接成功回执后加入）
   private activeChannels: Map<string, { channel: string; payload: string[] }> = new Map();
+  // 订阅请求超时但对端可能已执行的同代不确定状态（取消时必须限速退订清理）
+  private uncertainChannels: Map<string, { channel: string; contract: string }> = new Map();
+  // 服务端可能已订阅但业务已退订、等待退订确认的频道
+  private staleServerChannels: Map<string, { channel: string; contract: string }> = new Map();
+  // 在途控制请求（按 id 追踪）
+  private inFlightRequests: Map<number, GateInFlightRequest> = new Map();
+  // 同代超时 subscribe 元数据，用于识别迟到成功回执并触发滞后退订清理
+  private timedOutSubscribes: Map<number, GateTimedOutSubscribeRecord> = new Map();
+  private channelSeq: Map<string, number> = new Map();
+  private retryState: Map<string, GateRetryEntry> = new Map();
+  private retryTimer: NodeJS.Timeout | null = null;
+  private outboundQueue: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private cancelDelay?: () => void;
+  private cancelConnect?: () => void;
+  private lastOutboundFrameTs = -Infinity;
+  private nextReqId = 1;
+  private readonly minFrameIntervalMs: number;
+  private readonly ackTimeoutMs: number;
+  private readonly ackRetryBaseMs: number;
+  private readonly ackRetryMaxMs: number;
   private isConnected = false;
   private isConnecting = false;
   private pendingConnectPromise: Promise<void> | null = null;
@@ -32,10 +88,18 @@ export class GateWebSocketClient {
 
   private tickerCache: Map<string, any> = new Map();
 
-  constructor(useTestnet = process.env.GATE_USE_TESTNET === "true") {
+  constructor(useTestnet = process.env.GATE_USE_TESTNET === "true", options: GateWebSocketOptions = {}) {
     this.isTestnet = useTestnet;
     this.wsUrl = gatePublicWsUrl(useTestnet);
+    this.minFrameIntervalMs = Math.max(1, options.minFrameIntervalMs ?? 300);
+    this.ackTimeoutMs = Math.max(10, options.ackTimeoutMs ?? 5000);
+    this.ackRetryBaseMs = Math.max(10, options.ackRetryBaseMs ?? 1000);
+    this.ackRetryMaxMs = Math.max(this.ackRetryBaseMs, options.ackRetryMaxMs ?? 30_000);
     logger.info(`Gate WebSocket 客户端初始化: ${this.wsUrl}`);
+  }
+
+  private createSocket() {
+    return new WebSocket(this.wsUrl);
   }
 
   public getWsUrl(): string {
@@ -62,37 +126,51 @@ export class GateWebSocketClient {
     this.isConnecting = true;
     this.pendingConnectPromise = new Promise((resolve, reject) => {
       try {
-        const ws = new WebSocket(this.wsUrl);
+        const socketGeneration = this.generation;
+        const ws = this.createSocket();
         this.ws = ws;
         const connectTimeout = setTimeout(() => {
+          if (this.ws !== ws || socketGeneration !== this.generation) return;
           if (!this.isConnected) {
             this.isConnecting = false;
             this.pendingConnectPromise = null;
             this.consecutiveFailures++;
-            try { ws.terminate(); } catch {}
+            try { ws.terminate?.(); } catch {}
             if (this.ws === ws) this.ws = null;
             reject(new Error("Gate WebSocket 连接超时"));
           }
         }, 10_000);
+        this.cancelConnect = () => {
+          clearTimeout(connectTimeout);
+          reject(new Error("Gate WebSocket 已断开"));
+        };
 
         ws.on("open", () => {
           clearTimeout(connectTimeout);
+          if (this.ws === ws) this.cancelConnect = undefined;
+          if (this.ws !== ws || socketGeneration !== this.generation) {
+            try { ws.terminate?.(); } catch {}
+            return reject(new Error("Gate WebSocket superseded"));
+          }
           this.isConnected = true;
           this.isConnecting = false;
           this.pendingConnectPromise = null;
           this.consecutiveFailures = 0;
           this.startPing();
-          this.resubscribeAll();
+          void this.resubscribeAll();
           logger.info("Gate 公共 WebSocket 连接成功");
           resolve();
         });
 
         ws.on("message", (buf: WebSocket.Data) => {
-          this.handleMessage(buf.toString());
+          if (this.ws !== ws || socketGeneration !== this.generation) return;
+          this.handleMessage(buf.toString(), socketGeneration);
         });
 
         ws.on("error", (err) => {
           clearTimeout(connectTimeout);
+          if (this.ws === ws) this.cancelConnect = undefined;
+          if (this.ws !== ws || socketGeneration !== this.generation) return;
           logger.error("Gate 公共 WebSocket 错误:", err);
           this.consecutiveFailures++;
           if (this.consecutiveFailures >= this.disableAfterFailures && this.shouldReconnect) {
@@ -111,10 +189,15 @@ export class GateWebSocketClient {
 
         ws.on("close", () => {
           clearTimeout(connectTimeout);
+          if (this.ws === ws) this.cancelConnect = undefined;
+          if (this.ws !== ws || socketGeneration !== this.generation) return;
           this.isConnected = false;
           this.isConnecting = false;
           this.pendingConnectPromise = null;
           this.stopPing();
+          this.ws = null;
+          this.resetOutboundState();
+          reject(new Error("Gate WebSocket 已断开"));
           if (this.shouldReconnect) this.scheduleReconnect();
         });
       } catch (err) {
@@ -131,16 +214,41 @@ export class GateWebSocketClient {
     this.shouldReconnect = false;
     this.stopPing();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    this.cancelConnect?.();
+    this.cancelConnect = undefined;
     if (this.ws) {
-      try { this.ws.close(); } catch {}
+      const socket = this.ws;
       this.ws = null;
+      try { socket.close(); } catch {}
     }
     this.isConnected = false;
     this.isConnecting = false;
     this.pendingConnectPromise = null;
+    this.resetOutboundState();
   }
 
-  private handleMessage(raw: string): void {
+  private resetOutboundState(): void {
+    this.generation++;
+    this.cancelDelay?.();
+    this.outboundQueue = Promise.resolve();
+    this.activeChannels.clear();
+    this.uncertainChannels.clear();
+    this.staleServerChannels.clear();
+    for (const req of this.inFlightRequests.values()) {
+      clearTimeout(req.timer);
+    }
+    this.inFlightRequests.clear();
+    this.timedOutSubscribes.clear();
+    this.channelSeq.clear();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.retryState.clear();
+  }
+
+  private handleMessage(raw: string, messageGeneration: number = this.generation): void {
+    if (messageGeneration !== this.generation) return;
     let msg: any;
     try {
       msg = JSON.parse(raw);
@@ -151,8 +259,8 @@ export class GateWebSocketClient {
       if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null; }
       return;
     }
-    if (msg.error) {
-      logger.warn("Gate 公共 WS 返回错误:", msg.error);
+    if (msg.event === "subscribe" || msg.event === "unsubscribe" || msg.error) {
+      this.handleControlResponse(msg, messageGeneration);
       return;
     }
     if (msg.event !== "update" || !msg.result) return;
@@ -172,6 +280,410 @@ export class GateWebSocketClient {
     }
   }
 
+  private handleControlResponse(msg: any, messageGeneration: number): void {
+    if (messageGeneration !== this.generation) return;
+    // 严格要求合法整数 id 精确匹配，严禁无 id 按同频道 FIFO 误确认
+    const reqId = typeof msg.id === "number" && Number.isInteger(msg.id) ? msg.id : null;
+    if (reqId === null) {
+      if (msg.error) logger.warn("Gate 公共 WS 返回无 id 错误:", msg.error);
+      else logger.warn("Gate 公共 WS 拒绝无 id 控制回执:", { channel: msg.channel, event: msg.event });
+      return;
+    }
+
+    const respEvent: "subscribe" | "unsubscribe" | null =
+      msg.event === "subscribe" ? "subscribe" : msg.event === "unsubscribe" ? "unsubscribe" : null;
+    const respChannel = typeof msg.channel === "string" && msg.channel.trim() !== "" ? msg.channel.trim() : null;
+    const isValidSuccessResult =
+      !msg.error &&
+      msg.result !== null &&
+      typeof msg.result === "object" &&
+      !Array.isArray(msg.result) &&
+      msg.result.status === "success";
+
+    const req = this.inFlightRequests.get(reqId);
+    if (!req) {
+      const timedOut = this.timedOutSubscribes.get(reqId);
+      if (timedOut) {
+        if (
+          timedOut.generation === this.generation &&
+          respEvent === "subscribe" &&
+          respChannel === timedOut.channel &&
+          isValidSuccessResult
+        ) {
+          this.timedOutSubscribes.delete(reqId);
+          const lateCleanup: string[] = [];
+          for (const key of timedOut.keys) {
+            if (!this.desiredChannels.has(key) && !this.hasLatestInFlight(key, "unsubscribe")) {
+              const contract = key.slice(timedOut.channel.length + 1);
+              this.activeChannels.delete(key);
+              this.staleServerChannels.set(key, { channel: timedOut.channel, contract });
+              lateCleanup.push(contract);
+            }
+          }
+          if (lateCleanup.length > 0 && this.isWebSocketConnected()) {
+            void this.sendControlBatches(timedOut.channel, "unsubscribe", lateCleanup, 20, this.minFrameIntervalMs).catch(err =>
+              logger.warn("Gate 迟到回执清理多余订阅失败", err),
+            );
+          }
+        }
+      } else {
+        logger.debug(`Gate 忽略重复或未知控制回执: id=${reqId}`);
+      }
+      return;
+    }
+
+    if (req.generation !== this.generation) {
+      clearTimeout(req.timer);
+      this.inFlightRequests.delete(req.id);
+      return;
+    }
+
+    // 严格校验操作 event 与频道 channel 精确匹配：反向操作或错频道一律拒收，不确认也不消费在途请求
+    if (respEvent !== req.event) {
+      logger.warn(`Gate 拒绝不匹配或反向操作回执: reqEvent=${req.event} respEvent=${String(msg.event)} id=${req.id}`);
+      return;
+    }
+    if (respChannel !== req.channel) {
+      logger.warn(`Gate 拒绝错频道回执: reqChannel=${req.channel} respChannel=${String(msg.channel)} id=${req.id}`);
+      return;
+    }
+    if (Array.isArray(msg.payload)) {
+      const expectedContracts = new Set(req.keys.map(k => k.slice(req.channel.length + 1)));
+      if (
+        msg.payload.length !== expectedContracts.size ||
+        !msg.payload.every((c: unknown) => typeof c === "string" && expectedContracts.has(c))
+      ) {
+        logger.warn(`Gate 拒绝错目标 payload 回执: id=${req.id} channel=${req.channel}`);
+        return;
+      }
+    }
+
+    clearTimeout(req.timer);
+    this.inFlightRequests.delete(req.id);
+
+    if (isValidSuccessResult) {
+      logger.debug(`Gate 控制回执确认: event=${req.event} id=${req.id} count=${req.keys.length}`);
+      this.onControlAck(req);
+    } else {
+      logger.warn(`Gate 公共 WS 控制回执被拒绝或结果无效: event=${req.event} id=${req.id}`, msg.error ?? msg.result);
+      this.onControlFailure(req, "error");
+    }
+  }
+
+  private onControlAck(req: GateInFlightRequest): void {
+    if (req.generation !== this.generation) return;
+    const staleToUnsub: string[] = [];
+    const needResub: string[] = [];
+
+    for (const key of req.keys) {
+      if (this.channelSeq.get(key) !== req.keySeqs.get(key)) continue;
+      const contract = key.slice(req.channel.length + 1);
+      if (req.event === "subscribe") {
+        if (this.desiredChannels.has(key)) {
+          this.activeChannels.set(key, { channel: req.channel, payload: [contract] });
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.delete(key);
+          this.retryState.delete(key);
+        } else {
+          this.activeChannels.delete(key);
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.set(key, { channel: req.channel, contract });
+          staleToUnsub.push(contract);
+        }
+      } else {
+        this.activeChannels.delete(key);
+        this.uncertainChannels.delete(key);
+        this.staleServerChannels.delete(key);
+        this.retryState.delete(key);
+        if (this.desiredChannels.has(key)) needResub.push(contract);
+      }
+    }
+
+    if (staleToUnsub.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches(req.channel, "unsubscribe", staleToUnsub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 清理多余订阅失败", err),
+      );
+    }
+    if (needResub.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches(req.channel, "subscribe", needResub, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 退订确认后恢复订阅失败", err),
+      );
+    }
+  }
+
+  private onControlFailure(req: GateInFlightRequest, reason: "error" | "timeout"): void {
+    if (req.generation !== this.generation) return;
+    const unsubCleanup: string[] = [];
+
+    if (req.event === "subscribe" && reason === "timeout") {
+      if (this.timedOutSubscribes.size >= 512) {
+        const oldestKey = this.timedOutSubscribes.keys().next().value;
+        if (oldestKey !== undefined) this.timedOutSubscribes.delete(oldestKey);
+      }
+      this.timedOutSubscribes.set(req.id, { channel: req.channel, keys: [...req.keys], generation: req.generation });
+    }
+
+    for (const key of req.keys) {
+      if (this.channelSeq.get(key) !== req.keySeqs.get(key)) continue;
+      const contract = key.slice(req.channel.length + 1);
+      if (req.event === "subscribe") {
+        this.activeChannels.delete(key);
+        if (reason === "timeout") {
+          this.uncertainChannels.set(key, { channel: req.channel, contract });
+        }
+        if (this.desiredChannels.has(key)) {
+          this.scheduleChannelRetry(key, req.channel, "subscribe", req.generation, reason);
+        } else {
+          this.retryState.delete(key);
+          if (this.uncertainChannels.has(key)) {
+            this.staleServerChannels.set(key, { channel: req.channel, contract });
+            unsubCleanup.push(contract);
+          }
+        }
+      } else {
+        if (!this.desiredChannels.has(key)) {
+          this.staleServerChannels.set(key, { channel: req.channel, contract });
+          this.scheduleChannelRetry(key, req.channel, "unsubscribe", req.generation, reason);
+        } else {
+          this.staleServerChannels.delete(key);
+          this.retryState.delete(key);
+        }
+      }
+    }
+
+    if (unsubCleanup.length > 0 && this.isWebSocketConnected()) {
+      void this.sendControlBatches(req.channel, "unsubscribe", unsubCleanup, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 超时后清理多余订阅失败", err),
+      );
+    }
+  }
+
+  private scheduleChannelRetry(
+    key: string,
+    channel: string,
+    event: "subscribe" | "unsubscribe",
+    generation: number,
+    reason: "error" | "timeout",
+  ): void {
+    if (generation !== this.generation || !this.isWebSocketConnected()) return;
+    const existing = this.retryState.get(key);
+    const prevAttempts = existing && existing.generation === generation && existing.event === event
+      ? existing.attempts
+      : 0;
+    const delay = Math.min(this.ackRetryBaseMs * Math.pow(2, prevAttempts), this.ackRetryMaxMs);
+    this.retryState.set(key, {
+      event,
+      channel,
+      attempts: prevAttempts + 1,
+      nextRetryAt: Date.now() + delay,
+      generation,
+    });
+    logger.debug(`安排 Gate WS 控制重试: key=${key} event=${event} reason=${reason} attempt=${prevAttempts + 1} delayMs=${delay}`);
+    this.armRetryTimer();
+  }
+
+  private armRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const generation = this.generation;
+    let earliest = Infinity;
+    for (const entry of this.retryState.values()) {
+      if (entry.generation !== generation) continue;
+      if (Number.isFinite(entry.nextRetryAt) && entry.nextRetryAt < earliest) {
+        earliest = entry.nextRetryAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    this.retryTimer = setTimeout(() => {
+      this.flushRetryQueue(generation);
+    }, Math.max(0, earliest - Date.now()));
+    this.retryTimer.unref?.();
+  }
+
+  private flushRetryQueue(expectedGeneration: number): void {
+    this.retryTimer = null;
+    if (expectedGeneration !== this.generation || !this.isWebSocketConnected()) return;
+    const now = Date.now();
+    const toSub = new Map<string, string[]>();
+    const toUnsub = new Map<string, string[]>();
+
+    for (const [key, entry] of this.retryState) {
+      if (entry.generation !== expectedGeneration) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.event === "subscribe" && !this.desiredChannels.has(key)) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.event === "unsubscribe" && this.desiredChannels.has(key)) {
+        this.retryState.delete(key);
+        continue;
+      }
+      if (entry.nextRetryAt <= now) {
+        entry.nextRetryAt = Infinity;
+        const contract = key.slice(entry.channel.length + 1);
+        const target = entry.event === "subscribe" ? toSub : toUnsub;
+        const list = target.get(entry.channel) ?? [];
+        list.push(contract);
+        target.set(entry.channel, list);
+      }
+    }
+
+    this.armRetryTimer();
+
+    for (const [channel, contracts] of toSub) {
+      void this.sendControlBatches(channel, "subscribe", contracts, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 退避重订阅失败", err),
+      );
+    }
+    for (const [channel, contracts] of toUnsub) {
+      void this.sendControlBatches(channel, "unsubscribe", contracts, 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 退避退订失败", err),
+      );
+    }
+  }
+
+  private hasLatestInFlight(key: string, event: "subscribe" | "unsubscribe"): boolean {
+    const latestSeq = this.channelSeq.get(key);
+    if (latestSeq === undefined) return false;
+    for (const req of this.inFlightRequests.values()) {
+      if (req.generation !== this.generation || req.event !== event) continue;
+      if (req.keySeqs.get(key) === latestSeq) return true;
+    }
+    return false;
+  }
+
+  private isInBackoffCooldown(key: string, event: "subscribe" | "unsubscribe"): boolean {
+    const entry = this.retryState.get(key);
+    if (!entry || entry.generation !== this.generation || entry.event !== event) return false;
+    return Number.isFinite(entry.nextRetryAt) && entry.nextRetryAt > Date.now();
+  }
+
+  private sendControlFrame(
+    channel: string,
+    event: "subscribe" | "unsubscribe",
+    contracts: string[],
+    generation: number,
+    interval = this.minFrameIntervalMs,
+  ): Promise<void> {
+    const socket = this.ws;
+    if (!socket) return Promise.reject(new Error("Gate WebSocket 未连接"));
+    const requested = [...new Set(contracts)];
+    const subscribing = event === "subscribe";
+    const pending = () => {
+      if (generation !== this.generation || socket !== this.ws || socket.readyState !== WebSocket.OPEN) {
+        throw new Error("Gate WebSocket 已断开");
+      }
+      return requested.filter(contract => {
+        const key = `${channel}:${contract}`;
+        if (subscribing) {
+          if (!this.desiredChannels.has(key)) return false;
+          if (this.activeChannels.has(key)) return false;
+          if (this.hasLatestInFlight(key, "subscribe")) return false;
+          if (this.isInBackoffCooldown(key, "subscribe")) return false;
+          return true;
+        }
+        if (this.desiredChannels.has(key)) return false;
+        const needsUnsub =
+          this.activeChannels.has(key) ||
+          this.hasLatestInFlight(key, "subscribe") ||
+          this.staleServerChannels.has(key) ||
+          this.uncertainChannels.has(key);
+        if (!needsUnsub) return false;
+        if (this.hasLatestInFlight(key, "unsubscribe")) return false;
+        if (this.isInBackoffCooldown(key, "unsubscribe")) return false;
+        return true;
+      });
+    };
+
+    const task = this.outboundQueue.then(async () => {
+      if (!pending().length) return;
+      let delay = this.lastOutboundFrameTs + interval - Date.now();
+      while (delay > 0) {
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            this.cancelDelay = undefined;
+            resolve();
+          };
+          const timer = setTimeout(finish, delay);
+          this.cancelDelay = finish;
+        });
+        if (generation !== this.generation) throw new Error("Gate WebSocket 已断开");
+        delay = this.lastOutboundFrameTs + interval - Date.now();
+      }
+      const payload = pending();
+      if (!payload.length) return;
+      const reqId = this.nextReqId++;
+      socket.send(JSON.stringify({
+        time: Math.floor(Date.now() / 1000),
+        id: reqId,
+        channel,
+        event,
+        payload,
+      }));
+      const sentAt = Date.now();
+      this.lastOutboundFrameTs = sentAt;
+      if (generation !== this.generation) throw new Error("Gate WebSocket 已断开");
+
+      const keys: string[] = [];
+      const keySeqs = new Map<string, number>();
+      for (const contract of payload) {
+        const key = `${channel}:${contract}`;
+        keys.push(key);
+        const nextSeq = (this.channelSeq.get(key) ?? 0) + 1;
+        this.channelSeq.set(key, nextSeq);
+        keySeqs.set(key, nextSeq);
+        if (!subscribing) {
+          this.activeChannels.delete(key);
+          this.uncertainChannels.delete(key);
+          this.staleServerChannels.set(key, { channel, contract });
+        } else {
+          this.staleServerChannels.delete(key);
+        }
+      }
+
+      const reqTimer = setTimeout(() => {
+        if (this.generation !== generation) return;
+        const current = this.inFlightRequests.get(reqId);
+        if (current !== req) return;
+        this.inFlightRequests.delete(reqId);
+        logger.warn(`Gate WS 控制回执超时: event=${event} id=${reqId} payload=${payload.join(",")}`);
+        this.onControlFailure(req, "timeout");
+      }, this.ackTimeoutMs);
+      reqTimer.unref?.();
+      const req: GateInFlightRequest = {
+        id: reqId,
+        event,
+        channel,
+        keys,
+        keySeqs,
+        generation,
+        sentAt,
+        timer: reqTimer,
+      };
+      this.inFlightRequests.set(reqId, req);
+    });
+    this.outboundQueue = task.catch(() => {});
+    return task;
+  }
+
+  private async sendControlBatches(
+    channel: string,
+    event: "subscribe" | "unsubscribe",
+    contracts: string[],
+    size = 20,
+    interval = this.minFrameIntervalMs,
+  ): Promise<void> {
+    const generation = this.generation;
+    for (let i = 0; i < contracts.length; i += size) {
+      await this.sendControlFrame(channel, event, contracts.slice(i, i + size), generation, interval);
+    }
+  }
+
   async subscribeTicker(contract: string, callback?: SubscriptionCallback): Promise<void> {
     if (!this.isWebSocketConnected()) await this.connect();
     const key = `futures.tickers:${contract}`;
@@ -179,32 +691,28 @@ export class GateWebSocketClient {
       if (!this.subscriptions.has(key)) this.subscriptions.set(key, new Set());
       this.subscriptions.get(key)!.add(callback);
     }
-    if (!this.activeChannels.has(key)) {
-      this.activeChannels.set(key, { channel: "futures.tickers", payload: [contract] });
-      this.sendSubscribe("futures.tickers", [contract]);
+    this.desiredChannels.set(key, { channel: "futures.tickers", contract });
+    if (this.retryState.get(key)?.event === "unsubscribe") {
+      this.retryState.delete(key);
     }
+    await this.sendControlBatches("futures.tickers", "subscribe", [contract], 20, this.minFrameIntervalMs);
   }
 
   async subscribeTickersBatch(contracts: string[], callback?: SubscriptionCallback): Promise<void> {
     if (!contracts.length) return;
     if (!this.isWebSocketConnected()) await this.connect();
-    const toSend: string[] = [];
     for (const contract of contracts) {
       const key = `futures.tickers:${contract}`;
       if (callback) {
         if (!this.subscriptions.has(key)) this.subscriptions.set(key, new Set());
         this.subscriptions.get(key)!.add(callback);
       }
-      if (!this.activeChannels.has(key)) {
-        this.activeChannels.set(key, { channel: "futures.tickers", payload: [contract] });
-        toSend.push(contract);
+      this.desiredChannels.set(key, { channel: "futures.tickers", contract });
+      if (this.retryState.get(key)?.event === "unsubscribe") {
+        this.retryState.delete(key);
       }
     }
-    const BATCH = 20;
-    for (let i = 0; i < toSend.length; i += BATCH) {
-      this.sendSubscribe("futures.tickers", toSend.slice(i, i + BATCH));
-      if (i + BATCH < toSend.length) await new Promise((r) => setTimeout(r, 300));
-    }
+    await this.sendControlBatches("futures.tickers", "subscribe", contracts, 20, Math.max(this.minFrameIntervalMs, 300));
   }
 
   unsubscribeTicker(contract: string, callback?: SubscriptionCallback): void {
@@ -215,14 +723,14 @@ export class GateWebSocketClient {
       if (set && set.size > 0) return;
     }
     this.subscriptions.delete(key);
-    this.activeChannels.delete(key);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        time: Math.floor(Date.now() / 1000),
-        channel: "futures.tickers",
-        event: "unsubscribe",
-        payload: [contract],
-      }));
+    this.desiredChannels.delete(key);
+    if (this.retryState.get(key)?.event === "subscribe") {
+      this.retryState.delete(key);
+    }
+    if (this.isWebSocketConnected()) {
+      void this.sendControlBatches("futures.tickers", "unsubscribe", [contract], 20, this.minFrameIntervalMs).catch(err =>
+        logger.warn("Gate 取消订阅失败", err),
+      );
     }
   }
 
@@ -232,26 +740,41 @@ export class GateWebSocketClient {
     return null;
   }
 
-  private sendSubscribe(channel: string, payload: string[]): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || payload.length === 0) return;
-    this.ws.send(JSON.stringify({
-      time: Math.floor(Date.now() / 1000),
-      channel,
-      event: "subscribe",
-      payload,
-    }));
+  private async resubscribeAll(): Promise<void> {
+    const contracts: string[] = [];
+    for (const entry of this.desiredChannels.values()) {
+      if (entry.channel === "futures.tickers") contracts.push(entry.contract);
+    }
+    if (!contracts.length || !this.isWebSocketConnected()) return;
+    try {
+      await this.sendControlBatches("futures.tickers", "subscribe", contracts, 20, Math.max(this.minFrameIntervalMs, 300));
+    } catch (err) {
+      logger.warn("Gate 重新订阅失败", err);
+    }
   }
 
-  private resubscribeAll(): void {
-    const contracts: string[] = [];
-    for (const entry of this.activeChannels.values()) {
-      if (entry.channel === "futures.tickers") contracts.push(...entry.payload);
-    }
-    const BATCH = 20;
-    for (let i = 0; i < contracts.length; i += BATCH) {
-      const chunk = contracts.slice(i, i + BATCH);
-      setTimeout(() => this.sendSubscribe("futures.tickers", chunk), Math.floor(i / BATCH) * 300);
-    }
+  public getSubscriptionState() {
+    return {
+      generation: this.generation,
+      desired: [...this.desiredChannels.keys()].sort(),
+      active: [...this.activeChannels.keys()].sort(),
+      uncertain: [...this.uncertainChannels.keys()].sort(),
+      inFlight: [...this.inFlightRequests.values()].map(req => ({
+        id: req.id,
+        event: req.event,
+        channel: req.channel,
+        keys: [...req.keys],
+        generation: req.generation,
+        sentAt: req.sentAt,
+      })),
+      retrying: [...this.retryState.entries()].map(([key, entry]) => ({
+        key,
+        event: entry.event,
+        attempts: entry.attempts,
+        nextRetryAt: entry.nextRetryAt,
+        generation: entry.generation,
+      })),
+    };
   }
 
   private startPing(): void {

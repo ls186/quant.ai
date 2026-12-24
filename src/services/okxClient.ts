@@ -1,3 +1,4 @@
+import { positionExposure, type ExchangePosition } from "./positionExposure";
 import {timedRequest} from "../marketDiscovery/cost";
 import { observedFundingRate } from "./fundingRateHistory";
 import { installExecutionCostObserver } from "./executionCostEvidence";
@@ -8,7 +9,7 @@ import { floorOrderQuantity, contractNumber, alignContractPrice, formatOrderDeci
 import { OrderNotSubmittedError, TradingInstrumentUnavailableError, checkOrderBeforeSend } from "./orderSubmissionError";
 import {confirmedOkxPriceRejection,ConfirmedOrderRejectedError} from './confirmedOrderRejection';
 import { OrderLookupNotFoundError } from "./orderLookupNotFound";
-import { exchangeDecimal } from "../utils/exchangeDecimal";
+import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { loadSettledFundingRates } from "./fundingRateHistory";
 /**
  * quant.ai - AI 加密货币自动交易系统
@@ -33,6 +34,7 @@ import { loadSettledFundingRates } from "./fundingRateHistory";
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "crypto";
+import type { FuturesAccountInfo } from "./exchangeClient";
 import { getExchangeCapabilities } from "./exchangeCapabilities";
 import { recordExecutionClock } from "./executionClockEvidence";
 import { recordOkxRead } from "./readProvenance";
@@ -79,6 +81,10 @@ function isOkxPublicEndpoint(endpoint: string): boolean {
 function isUsdtSwapInstId(instId: unknown): boolean {
   return String(instId || "").toUpperCase().endsWith("-USDT-SWAP");
 }
+
+const OKX_POSITION_SIDES = new Set(["long", "short", "net"]);
+const OKX_SWAP_INST_ID_PATTERN = /^([\p{L}\p{N}]+)-([A-Z0-9]+)-SWAP$/u;
+const OKX_KNOWN_NON_USDT_SWAP_QUOTES = new Set(["USD", "USDC"]);
 
 function isValidOkxClientOrderId(id: string): boolean {
   return /^[a-zA-Z0-9]{1,32}$/.test(id);
@@ -174,6 +180,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+type OkxPositionSnapshot = { seq: number; generation: number; ok: true; data: any[]; ts: number };
+
 export class OkxClient {
   readonly capabilities = getExchangeCapabilities("okx");
   private modeSetupTail: Promise<unknown> = Promise.resolve();
@@ -189,6 +197,9 @@ export class OkxClient {
   }>();
   private timeOffset: number | null = null;
   private timeOffsetUpdatedAt = 0;
+  // A rejected specification must not fall back to an older multiplier or an inline estimate.
+  private readonly rejectedContracts = new Set<string>();
+  private readonly contractReads = new Map<string, number>();
   private contractInfoCache: Map<string, { data: any; ts: number }> = new Map();
 
   async placeProtectiveStop(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {
@@ -1169,48 +1180,170 @@ export class OkxClient {
   /**
    * 获取账户余额（重试统一由 request 管理）
    */
-  async getFuturesAccount(_retries: number = 2): Promise<any> {
+  async getFuturesAccount(_retries: number = 2): Promise<FuturesAccountInfo> {
     // request() owns the bounded GET retry budget; do not multiply it here.
     const data = await this.request("GET", "/api/v5/account/balance");
     
-    if (!data || data.length === 0) {
-      throw new Error("No account data returned");
+    if (!Array.isArray(data) || data.length !== 1 || !data[0] || typeof data[0] !== "object" || Array.isArray(data[0])) {
+      throw new Error("OKX 账户响应格式异常，必须恰有一条账户记录");
     }
-    
+
     const account = data[0];
-    const details = Array.isArray(account.details) ? account.details : [];
-    const usdtDetail = details.find((d: any) => d.ccy === "USDT");
+    if (!Array.isArray(account.details)) throw new Error("OKX 账户明细格式异常");
+    // Account totals cover every currency. Opposite or identical duplicate rows are both ambiguous.
+    const currencies = new Set<string>();
+    for (const row of account.details) {
+      const ccy = row?.ccy;
+      if (Array.isArray(row) || typeof ccy !== "string" || !ccy || /\s/.test(ccy)) {
+        throw new Error("OKX 账户明细格式异常");
+      }
+      const key = ccy.toUpperCase();
+      if (currencies.has(key)) throw new Error(`OKX 账户明细存在重复 ${key} 记录，无法确认账户权益`);
+      currencies.add(key);
+    }
+    const usdtDetail = account.details.find((row: any) => row.ccy === "USDT");
+    if (!usdtDetail) throw new Error("OKX USDT account not found");
+    const totalEqNum = optionalExchangeDecimal(account.totalEq, "OKX 账户总权益");
+    const accountAvailEqNum = optionalExchangeDecimal(account.availEq, "OKX 账户可用权益");
 
-    if (!usdtDetail) {
-      throw new Error("USDT account not found");
+    // 统一单位与保守权益上限校验：
+    // - totalEq 与 eqUsd 单位为 USD；eq / cashBal / upl / availBal 单位为 USDT
+    // - 严禁在缺关键字段、非正值、可用超权益或口径不一致时按虚高余额放行增仓
+    const usdtEqNum = exchangeDecimal(usdtDetail.eq, "OKX USDT 权益");
+    const usdtEqUsdNum = optionalExchangeDecimal(usdtDetail.eqUsd, "OKX USDT 美元权益");
+    const explicitUsdtUplNum = optionalExchangeDecimal(usdtDetail.upl, "OKX USDT 未实现盈亏");
+    const usdtUplNum = explicitUsdtUplNum ?? 0;
+    const uplMissing = explicitUsdtUplNum === undefined;
+    const cashBalNum = optionalExchangeDecimal(usdtDetail.cashBal, "OKX USDT 现金余额");
+    const availBalNum = optionalExchangeDecimal(usdtDetail.availBal, "OKX USDT 可用余额");
+    const availEqNum = optionalExchangeDecimal(usdtDetail.availEq, "OKX USDT 可用权益");
+    const stgyEqNum = optionalExchangeDecimal(usdtDetail.stgyEq, "OKX USDT 策略权益", { nonNegative: true });
+    const EPS = 1e-8;
+    if (cashBalNum !== undefined) {
+      const impliedEq = cashBalNum + usdtUplNum;
+      if ((usdtEqNum <= 0 && impliedEq > EPS) || impliedEq > usdtEqNum + EPS) {
+        throw new Error("OKX USDT 账户权益(eq)与现金余额口径不一致，禁止回退伪造正权益");
+      }
+    }
+    // Account availEq is USD across all currencies. Only compare it to account totalEq.
+    if (accountAvailEqNum !== undefined && (accountAvailEqNum < 0 ||
+        (totalEqNum !== undefined && accountAvailEqNum > Math.max(0, totalEqNum) + EPS))) {
+      throw new Error("OKX 账户可用权益(availEq)与账户总权益(totalEq)不一致");
+    }
+    // Both USDT fields are evidence even when availBal takes precedence for spending.
+    for (const available of [availBalNum, availEqNum]) {
+      if (available === undefined) continue;
+      if (available < 0) throw new Error("OKX USDT 可用保证金不能为负数");
+      if (available > Math.max(0, usdtEqNum) + EPS) {
+        throw new Error("OKX USDT 可用保证金超过账户权益(eq)，账户数据不一致，禁止放行");
+      }
+    }
+    const accountAvailEqInUsdt =
+      accountAvailEqNum !== undefined && usdtEqNum > 0 && usdtEqUsdNum !== undefined && usdtEqUsdNum > 0
+        ? (accountAvailEqNum * usdtEqNum) / usdtEqUsdNum
+        : undefined;
+    if (accountAvailEqInUsdt !== undefined && !Number.isFinite(accountAvailEqInUsdt)) {
+      throw new Error("OKX 账户可用权益换算 USDT 失败");
+    }
+    const verifiedUsdtAvailable = availBalNum ?? availEqNum ?? null;
+    const rawAvailableNum = verifiedUsdtAvailable ?? accountAvailEqInUsdt ?? 0;
+    if (verifiedUsdtAvailable === null && rawAvailableNum > Math.max(0, usdtEqNum) + EPS) {
+      throw new Error("OKX 账户级可用权益无法核实为 USDT 可用保证金");
     }
 
-    // 仅取 USDT 自身的未实现盈亏，绝不把 BTC/ETH 等不同单位币种的 upl 直接相加
-    const usdtUpl = Number.parseFloat(usdtDetail.upl || "0") || 0;
-    const usdtEq = Number.parseFloat(usdtDetail.eq || "0");
-    const cashBal = usdtDetail.cashBal !== undefined && usdtDetail.cashBal !== ""
-      ? usdtDetail.cashBal
-      : (Number.isFinite(usdtEq) ? (usdtEq - usdtUpl).toString() : "0");
-    const orderMarginNum = Number.parseFloat(usdtDetail.ordFrozen || "0") || 0;
-    const imrNum = Number.parseFloat(usdtDetail.imr || "");
-    const frozenNum = Number.parseFloat(usdtDetail.frozenBal || "0") || 0;
+    if (totalEqNum !== undefined && totalEqNum <= 0 && (usdtEqNum > 0 || (cashBalNum !== undefined && cashBalNum + usdtUplNum > EPS))) {
+      throw new Error("OKX 账户总权益(totalEq)非正且与 USDT 权益口径矛盾，禁止放行增仓");
+    }
+    if (usdtEqUsdNum !== undefined && ((usdtEqNum > 0 && usdtEqUsdNum <= 0) || (usdtEqNum <= 0 && usdtEqUsdNum > EPS))) {
+      throw new Error("OKX USDT 美元权益(eqUsd)与 USDT 权益(eq)符号不一致，禁止放行增仓");
+    }
+
+    const orderMarginNum = optionalExchangeDecimal(usdtDetail.ordFrozen, "OKX USDT 挂单冻结保证金", { nonNegative: true }) ?? 0;
+    const imrNum = optionalExchangeDecimal(usdtDetail.imr, "OKX USDT 初始保证金", { nonNegative: true });
+    const frozenNum = optionalExchangeDecimal(usdtDetail.frozenBal, "OKX USDT 冻结余额", { nonNegative: true }) ?? 0;
     // positionMargin 优先取 imr，避免与 orderMargin(ordFrozen) 重叠统计
-    const positionMarginNum = Number.isFinite(imrNum) && imrNum >= 0
+    const positionMarginNum = imrNum !== undefined
       ? imrNum
       : Math.max(0, frozenNum - orderMarginNum);
-    const availableStr = usdtDetail.availBal !== undefined && usdtDetail.availBal !== ""
-      ? usdtDetail.availBal
-      : (usdtDetail.availEq || account.availEq || "0");
-    const walletBalanceUsdt = Number.parseFloat(String(cashBal));
+    const realWalletBalanceUsdt =
+      cashBalNum !== undefined
+        ? cashBalNum
+        : explicitUsdtUplNum !== undefined
+          ? usdtEqNum - explicitUsdtUplNum
+          : null;
+
+    // 合法零/负权益账户：保留真实余额与保护语义（上游 equity <= 0 自动阻断增仓）
+    if (usdtEqNum <= 0) {
+      return {
+        currency: "USDT",
+        total: String(usdtEqNum - usdtUplNum),
+        available: String(Math.min(rawAvailableNum, 0)),
+        positionMargin: String(positionMarginNum),
+        orderMargin: String(orderMarginNum),
+        unrealisedPnl: String(usdtUplNum),
+        uplMissing,
+        dashboardBalance: {
+          walletBalanceUsdt: realWalletBalanceUsdt,
+          availableBalanceUsdt: verifiedUsdtAvailable !== null ? Math.min(verifiedUsdtAvailable, 0) : null,
+          equityCurrency: "USDT" as const,
+        },
+      };
+    }
+
+    // 正权益账户必须同时提供正的 totalEq 与 eqUsd 才能核实跨币种总权益（统一换算为 USDT）
+    // 缺关键字段时保留真实展示余额与保护语义，但不提供可用于增仓预算放行的 total/available（上游必然阻断增仓）。
+    // 仅当同次快照严格满足硬止损上界数学证明前提时，附带只读 okxUsdtEquityUpperBound（严禁用于展示/记录/增仓）：
+    //   1) 唯一 USDT 分账行，eq > 0 经严格十进制核实；
+    //   2) cashBal 与 upl 均显式提供（无补零）且严格闭环 |cashBal + upl - eq| <= 1e-8；
+    //   3) 无策略附加权益（stgyEq 未提供或 === 0），且其他已提供字段无冲突；
+    //   4) 本项目有效权益定义为 min(usdtEq, totalEqInUsdt) <= usdtEq 恒成立。
+    if (totalEqNum === undefined || usdtEqUsdNum === undefined) {
+      const canProveUsdtUpperBound =
+        (accountAvailEqNum === undefined || totalEqNum !== undefined) &&
+        cashBalNum !== undefined &&
+        explicitUsdtUplNum !== undefined &&
+        Math.abs((cashBalNum + explicitUsdtUplNum) - usdtEqNum) <= EPS &&
+        (stgyEqNum === undefined || stgyEqNum === 0);
+      return {
+        currency: "USDT",
+        total: undefined,
+        available: undefined,
+        positionMargin: String(positionMarginNum),
+        orderMargin: String(orderMarginNum),
+        unrealisedPnl: String(usdtUplNum),
+        uplMissing,
+        dashboardBalance: {
+          walletBalanceUsdt: realWalletBalanceUsdt,
+          availableBalanceUsdt: verifiedUsdtAvailable,
+          equityCurrency: null,
+        },
+        ...(canProveUsdtUpperBound ? { okxUsdtEquityUpperBound: usdtEqNum } : {}),
+      };
+    }
+
+    const totalEqInUsdt = totalEqNum === usdtEqUsdNum
+      ? usdtEqNum
+      : (totalEqNum * usdtEqNum) / usdtEqUsdNum;
+    if (!Number.isFinite(totalEqInUsdt) || totalEqInUsdt <= 0) {
+      throw new Error("OKX 账户总权益换算 USDT 失败，禁止放行增仓");
+    }
+
+    // 保守收口：取 USDT 分账权益与账户级总权益（已统一为 USDT）的较小值
+    const effectiveEquityUsdt = Math.min(usdtEqNum, totalEqInUsdt);
+    const totalNum = effectiveEquityUsdt - usdtUplNum;
+    const availableNum = Math.min(rawAvailableNum, Math.max(0, effectiveEquityUsdt));
     return {
       currency: "USDT",
-      total: String(cashBal),
-      available: String(availableStr),
-      positionMargin: positionMarginNum.toString(),
-      orderMargin: orderMarginNum.toString(),
-      unrealisedPnl: usdtUpl.toString(),
+      okxConversion: { usdtEquity: usdtEqNum, usdEquity: usdtEqUsdNum },
+      total: String(totalNum),
+      available: String(availableNum),
+      positionMargin: String(positionMarginNum),
+      orderMargin: String(orderMarginNum),
+      unrealisedPnl: String(usdtUplNum),
+      uplMissing,
       dashboardBalance: {
-        walletBalanceUsdt: Number.isFinite(walletBalanceUsdt) ? walletBalanceUsdt : 0,
+        walletBalanceUsdt: realWalletBalanceUsdt,
+        availableBalanceUsdt: verifiedUsdtAvailable !== null ? Math.min(verifiedUsdtAvailable, Math.max(0, effectiveEquityUsdt)) : null,
         equityCurrency: "USDT" as const,
       },
     };
@@ -1219,14 +1352,18 @@ export class OkxClient {
   /**
    * 获取当前全部持仓（重试统一由 request 管理）
    */
-  private positionsCache?: { data: any[]; ts: number };
-  private positionsInFlight: Promise<any[]> | null = null;
+  private positionsCache?: OkxPositionSnapshot;
+  private positionsInFlight: Promise<OkxPositionSnapshot> | null = null;
   private positionsGeneration = 0;
   private positionsReadSequence = 0;
+  private positionsLatestOutcome?:
+    | OkxPositionSnapshot
+    | { seq: number; generation: number; ok: false; error: unknown };
   private invalidatePositionsCache(): void {
     this.positionsGeneration++;
     this.positionsCache = undefined;
     this.positionsInFlight = null;
+    this.positionsLatestOutcome = undefined;
   }
 
   private async submitPositionOrder(endpoint: string, body: Record<string, unknown>, beforeSend?: () => void | Promise<void>): Promise<any> {
@@ -1238,74 +1375,134 @@ export class OkxClient {
     }
   }
 
-  async getPositions(_retries: number = 2, options?: { forceRefresh?: boolean }): Promise<any[]> {
-    const now = Date.now();
-    const TTL = 1500; // 短TTL，避免并发抖动导致的频繁请求
+  async getPositions(_retries: number = 2, options?: { forceRefresh?: boolean }): Promise<ExchangePosition[]> {
     const forceRefresh = options?.forceRefresh === true;
-    if (!forceRefresh && this.positionsCache && (now - this.positionsCache.ts) < TTL) {
-      return this.positionsCache.data;
-    }
-    if (!forceRefresh && this.positionsInFlight) {
-      return this.positionsInFlight;
-    }
-    const generation = this.positionsGeneration;
-    const sequence = ++this.positionsReadSequence;
+    const current = (snapshot: OkxPositionSnapshot) => {
+      const age = Date.now() - snapshot.ts;
+      return snapshot === this.positionsCache && snapshot === this.positionsLatestOutcome &&
+        snapshot.generation === (this.positionsGeneration ?? 0) && snapshot.seq === this.positionsReadSequence &&
+        age >= 0 && age < 1500;
+    };
+    // Check after each caller's final await. A write or refresh may have intervened since publication.
+    const deliver = (snapshot: OkxPositionSnapshot) => {
+      if (!current(snapshot))
+        throw new PositionSnapshotInvalidatedError("OKX 持仓快照在返回前已失效或过期，需重新核验持仓");
+      return snapshot.data;
+    };
+    const cached = this.positionsCache;
+    if (!forceRefresh && cached && current(cached)) return deliver(await cached);
+    if (!forceRefresh && this.positionsInFlight) return deliver(await this.positionsInFlight);
+    const generation = this.positionsGeneration ?? 0;
+    const sequence = (this.positionsReadSequence = (this.positionsReadSequence ?? 0) + 1);
     // Once verification starts, its failure must not resurrect the previous snapshot.
     this.positionsCache = undefined;
     const task = (async () => {
-      const data = await this.request("GET", "/api/v5/account/positions", { instType: "SWAP" });
-      if (generation !== this.positionsGeneration)
-        throw new PositionSnapshotInvalidatedError("OKX 持仓查询期间发生下单，旧快照已失效，需重新核验持仓");
-      if (!Array.isArray(data)) throw new Error("OKX 持仓响应格式异常，无法确认账户仓位");
-      for (const row of data) {
-        if (!row || !["string", "number"].includes(typeof row.pos) || String(row.pos).trim() === "" ||
-            !Number.isFinite(Number(row.pos)) || typeof row.instId !== "string" || !row.instId.trim())
-          throw new Error("OKX 持仓响应数量或合约无效，不能当作空仓");
+      let filteredPositions: any[];
+      try {
+        const data = await this.request("GET", "/api/v5/account/positions", { instType: "SWAP" });
+        if (generation !== (this.positionsGeneration ?? 0))
+          throw new PositionSnapshotInvalidatedError("OKX 持仓查询期间发生下单，旧快照已失效，需重新核验持仓");
+        if (!Array.isArray(data)) throw new Error("OKX 持仓响应格式异常，无法确认账户仓位");
+        const validatedRows: Array<{ raw: any; instId: string; rawPos: number }> = [];
+        for (const row of data) {
+          if (!row || typeof row !== "object" || Array.isArray(row))
+            throw new Error("OKX 持仓快照包含无效记录，无法确认账户仓位");
+          const instId = row.instId;
+          const instMatch = typeof instId === "string" && !/[a-z]/.test(instId)
+            ? OKX_SWAP_INST_ID_PATTERN.exec(instId)
+            : null;
+          if (!instMatch)
+            throw new Error("OKX SWAP 持仓合约格式无效，不能当作空仓");
+          const quote = instMatch[2];
+          if (quote !== "USDT" && !OKX_KNOWN_NON_USDT_SWAP_QUOTES.has(quote))
+            throw new Error(`OKX SWAP 持仓包含未知产品标识 (${instId})，不能当作空仓`);
+          const rawPos = exchangeDecimal(row.pos, "OKX 持仓数量");
+          if (row.posSide !== undefined) {
+            if (typeof row.posSide !== "string" || !OKX_POSITION_SIDES.has(row.posSide))
+              throw new Error("OKX 持仓方向无效，不能当作空仓");
+            if ((row.posSide === "long" || row.posSide === "short") && rawPos < 0)
+              throw new Error("OKX 双向持仓方向与数量符号不一致，不能当作空仓");
+          }
+          optionalExchangeDecimal(row.lever, "OKX 持仓杠杆", { nonNegative: true });
+          optionalExchangeDecimal(row.avgPx, "OKX 持仓开仓均价");
+          optionalExchangeDecimal(row.markPx, "OKX 持仓标记价格");
+          optionalExchangeDecimal(row.liqPx, "OKX 持仓强平价格");
+          optionalExchangeDecimal(row.upl, "OKX 持仓未实现盈亏");
+          optionalExchangeDecimal(row.realizedPnl, "OKX 持仓已实现盈亏");
+          optionalExchangeDecimal(row.imr, "OKX 持仓初始保证金");
+          optionalExchangeDecimal(row.margin, "OKX 持仓保证金");
+          optionalExchangeDecimal(row.notionalUsd, "OKX 持仓名义价值");
+          validatedRows.push({ raw: row, instId, rawPos });
+        }
+        if (data.length > 0) {
+          logger.info(`OKX 原始持仓数据 (${data.length} 个):`,
+            data.slice(0, 3).map((p: any) => ({ instId: p.instId, pos: p.pos, posSide: p.posSide, avgPx: p.avgPx, notionalUsd: p.notionalUsd, margin: p.margin, lever: p.lever }))
+          );
+        }
+        filteredPositions = validatedRows
+          .filter(({ instId, rawPos }) => {
+            // 仅保留 USDT 永续合约非零仓位，防止币本位/USDC 合约混入破坏风控与止损
+            return isUsdtSwapInstId(instId) && rawPos !== 0;
+          })
+          .map(({ raw: p, instId, rawPos }) => {
+            const gateContract = this.toGateContract(instId);
+            const size = p.posSide === "short" ? -Math.abs(rawPos) : p.posSide === "long" ? Math.abs(rawPos) : rawPos;
+            const cached = this.contractInfoCache?.get(instId);
+            const age = cached && Date.now() - cached.ts;
+            const info = cached && age !== undefined && age >= 0 && age < OKX_CONTRACT_INFO_TTL_MS ? cached.data : undefined;
+            const exposure = positionExposure("okx", size, p, info);
+            if (this.rejectedContracts?.has(instId) || (info && info.instId !== instId)) exposure.invalid = true;
+            const result = {
+              exposure,
+              contract: gateContract,
+              size: size.toString(),
+              positionSide: p.posSide,
+              leverage: p.lever,
+              entryPrice: p.avgPx,
+              markPrice: p.markPx,
+              liqPrice: p.liqPx || "0",
+              unrealisedPnl: p.upl,
+              realisedPnl: p.realizedPnl || "0",
+              margin: String(exposure.marginUsdt ?? "0"),
+              notionalUsd: p.notionalUsd,
+            };
+            return result;
+          });
+      } catch (error) {
+        if (
+          !(error instanceof PositionSnapshotInvalidatedError) &&
+          generation === (this.positionsGeneration ?? 0) &&
+          sequence >= (this.positionsLatestOutcome?.seq ?? 0)
+        ) {
+          this.positionsCache = undefined;
+          this.positionsLatestOutcome = { seq: sequence, generation, ok: false, error };
+        }
+        throw error;
       }
-      if (data.length > 0) {
-        logger.info(`OKX 原始持仓数据 (${data.length} 个):`,
-          data.slice(0, 3).map((p: any) => ({ instId: p.instId, pos: p.pos, posSide: p.posSide, avgPx: p.avgPx, notionalUsd: p.notionalUsd, margin: p.margin, lever: p.lever }))
-        );
+
+      const currentGeneration = this.positionsGeneration ?? 0;
+      const currentSeq = this.positionsReadSequence ?? 0;
+      const latest = this.positionsLatestOutcome;
+      if (generation !== currentGeneration || sequence < currentSeq) {
+        if (latest && latest.seq > sequence && !latest.ok) {
+          if (latest.error instanceof ExchangeReadUnavailableError) {
+            throw new ExchangeReadUnavailableError(`OKX 更新的持仓查询不可用，旧快照已作废: ${latest.error.message}`);
+          }
+          const reason = latest.error instanceof Error ? latest.error.message : String(latest.error);
+          throw new Error(`OKX 更新的持仓快照校验失败，旧快照已失效不可用: ${reason}`);
+        }
+        if (!forceRefresh && latest?.ok && latest.seq > sequence && current(latest)) return latest;
+        throw new PositionSnapshotInvalidatedError("OKX 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓");
       }
-      const filteredPositions = data
-        .filter((p: any) => {
-          // 仅保留 USDT 永续合约非零仓位，防止币本位/USDC 合约混入破坏风控与止损
-          return isUsdtSwapInstId(p.instId) && parseFloat(p.pos || "0") !== 0;
-        })
-        .map((p: any) => {
-          const gateContract = this.toGateContract(p.instId);
-          const rawPos = parseFloat(p.pos || "0");
-          const size = p.posSide === "short" ? -Math.abs(rawPos) : p.posSide === "long" ? Math.abs(rawPos) : rawPos;
-          const notionalUsd = parseFloat(p.notionalUsd || "0");
-          const leverage = parseFloat(p.lever || "1");
-          const explicitMargin = parseFloat(p.imr || p.margin || "");
-          const marginValue = Number.isFinite(explicitMargin) && explicitMargin > 0
-            ? explicitMargin
-            : (leverage > 0 ? notionalUsd / leverage : 0);
-          const result = {
-            contract: gateContract,
-            size: size.toString(),
-            positionSide: p.posSide,
-            leverage: p.lever,
-            entryPrice: p.avgPx,
-            markPrice: p.markPx,
-            liqPrice: p.liqPx || "0",
-            unrealisedPnl: p.upl,
-            realisedPnl: p.realizedPnl || "0",
-            margin: marginValue.toString(),
-            notionalUsd: p.notionalUsd,
-          };
-          logger.debug(`持仓转换: ${gateContract}`, { 原始notionalUsd: p.notionalUsd, 杠杆: leverage, 计算保证金: marginValue, 未实现盈亏: p.upl });
-          return result;
-        });
-      if (sequence === this.positionsReadSequence)
-        this.positionsCache = { data: filteredPositions, ts: Date.now() };
-      return filteredPositions;
+
+      const snapshot: OkxPositionSnapshot = { seq: sequence, generation, ok: true, data: filteredPositions, ts: Date.now() };
+      this.positionsCache = snapshot;
+      this.positionsLatestOutcome = snapshot;
+      return snapshot;
     })();
     this.positionsInFlight = task;
     try {
-      const res = await task;
-      return res;
+      return deliver(await task);
     } finally {
       if (this.positionsInFlight === task) this.positionsInFlight = null;
     }
@@ -1928,25 +2125,51 @@ export class OkxClient {
     }
     const instId = this.toOkxContract(contract);
     const now = Date.now();
+    const match = OKX_SWAP_INST_ID_PATTERN.exec(instId);
+    if (!match || match[2] !== "USDT") throw new Error("Invalid OKX USDT swap identifier");
+    const name = this.toGateContract(instId);
     const cached = this.contractInfoCache?.get(instId);
-    if (!bypassCache && cached && now - cached.ts < OKX_CONTRACT_INFO_TTL_MS) {
+    if (cached && (cached.data.instId !== instId || cached.data.name !== name)) {
+      this.contractInfoCache.delete(instId);
+      this.rejectedContracts.add(instId);
+      this.invalidatePositionsCache();
+      throw new Error("OKX contract cache identity mismatch");
+    }
+    if (!bypassCache && cached && now >= cached.ts && now - cached.ts < OKX_CONTRACT_INFO_TTL_MS) {
       return structuredClone(cached.data);
     }
+    // Only the latest request for this instrument can publish or reject its specification.
+    const read = (this.contractReads.get(instId) ?? 0) + 1;
+    this.contractReads.set(instId, read);
+    let received = false;
     try {
       const data = await this.request("GET", "/api/v5/public/instruments", {
         instType: "SWAP",
         instId,
       });
       
-      if (!data || data.length === 0) {
-        throw new Error("Contract not found");
+      if (this.contractReads.get(instId) !== read) throw new Error("Superseded OKX specification");
+      received = true;
+      const info = Array.isArray(data) && data.length === 1 ? data[0] : undefined;
+      if (!info || info.instId !== instId || (info.instType !== undefined && info.instType !== "SWAP")
+        || info.ctType !== "linear" || info.settleCcy !== "USDT" || info.ctValCcy !== match[1]
+        || (info.baseCcy && info.baseCcy !== match[1]) || (info.quoteCcy && info.quoteCcy !== "USDT")
+        || (info.uly && info.uly !== match[1] + "-USDT") || (info.instFamily && info.instFamily !== match[1] + "-USDT")
+        || (info.ctMult != null && info.ctMult !== "" && exchangeDecimal(info.ctMult, "OKX ctMult") !== 1))
+        throw new Error("OKX contract identity or denomination mismatch");
+      const positive = (field: string) => {
+        const value = exchangeDecimal(info[field], "OKX " + field);
+        if (value <= 0) throw new Error("Invalid OKX " + field);
+        return value;
+      };
+      const lotSize = positive("lotSz");
+      const minSz = positive("minSz");
+      for (const field of ["maxLmtSz", "maxMktSz"]) {
+        if (info[field] != null && info[field] !== "" && positive(field) < minSz)
+          throw new Error("Invalid OKX order size limits");
       }
-      
-      const info = data[0];
-      const lotSize = contractNumber(info.lotSz);
-      const minSz = contractNumber(info.minSz);
       const normalized = {
-        name: contract,
+        name, instId,
         contractType: info.ctType,
         multiplierCurrency: info.ctValCcy,
         settlementCurrency: info.settleCcy,
@@ -1957,15 +2180,26 @@ export class OkxClient {
         marketOrderSizeMax: contractNumber(info.maxMktSz),
         marketLotSize: lotSize,
         minNotional: 0,
-        quantoMultiplier: contractNumber(info.ctVal),
+        quantoMultiplier: positive("ctVal"),
         lotSize,
-        priceTick: parseFloat(info.tickSz || "0"),
+        priceTick: positive("tickSz"),
         priceTickZeroAllowed: false,
       };
+      if (this.rejectedContracts.delete(instId) || !cached || cached.data.quantoMultiplier !== normalized.quantoMultiplier
+        || cached.data.lotSize !== lotSize || cached.data.priceTick !== normalized.priceTick) {
+        this.positionsCache = undefined;
+      }
       this.contractInfoCache?.set(instId, { data: normalized, ts: Date.now() });
       return structuredClone(normalized);
     } catch (error: any) {
-      if (!bypassCache && cached && error instanceof ExchangeReadUnavailableError && Date.now() - cached.ts < OKX_CONTRACT_INFO_STALE_TTL_MS) {
+      if (this.contractReads.get(instId) !== read) throw error;
+      if (received) {
+        this.contractInfoCache.delete(instId);
+        this.rejectedContracts.add(instId);
+        this.invalidatePositionsCache();
+      }
+      if (!bypassCache && cached && error instanceof ExchangeReadUnavailableError
+        && Date.now() >= cached.ts && Date.now() - cached.ts < OKX_CONTRACT_INFO_STALE_TTL_MS) {
         logger.warn(`OKX 合约信息短暂不可用，降级使用缓存 (${contract})`);
         return structuredClone(cached.data);
       }

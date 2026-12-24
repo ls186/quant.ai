@@ -1,3 +1,4 @@
+import { readReductionPositions } from "./reductionPositions";
 import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
@@ -365,13 +366,14 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   };
   const snapshotStartedAt = Date.now();
   let positions;
+  let complete = false;
   try {
     // An opening/closing order may invalidate a read already in flight. Retry only
     // this typed race, before any protection writes/cleanup or persistent failure.
     // Network retries remain owned by the adapter; no exchange write is replayed.
     for (let attempt = 0; ; attempt++) {
       try {
-        positions = await client.getPositions(2, { forceRefresh: true });
+        ({ positions, complete } = await readReductionPositions(client));
         break;
       } catch (error) {
         if (!(error instanceof PositionSnapshotInvalidatedError) || attempt >= 2) throw error;
@@ -742,7 +744,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     if (failures.length) throw failures[0].error;
     return;
   }
-  const stops = await db.execute({ sql: "SELECT key,value FROM system_config WHERE key LIKE ?", args: [`${prefix}%`] });
+  // An incomplete account snapshot can prove a live leg, never authorize flat-position cleanup.
+  const stops = complete ? await db.execute({ sql: "SELECT key,value FROM system_config WHERE key LIKE ?", args: [`${prefix}%`] }) : { rows: [] };
   for (const row of stops.rows) {
     if (activeKeys.has(String(row.key))) continue;
     let contract:string|undefined;

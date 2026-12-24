@@ -1,3 +1,4 @@
+import { fetchCryptoRiskAccount, readCryptoRiskAccount, CryptoRiskReadError } from "./cryptoRiskReads";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { parseFilledOrder } from "../utils/orderUtils";
@@ -650,10 +651,11 @@ export async function previewCryptoPositionAdd(
   let availableBalance = 0;
   let equity = 0;
   try {
-    const acc: any = await client.getFuturesAccount();
-    availableBalance = Number(acc?.available ?? acc?.availableBalance ?? 0);
-    equity = Number(acc?.total ?? acc?.totalWalletBalance ?? availableBalance);
-  } catch {}
+    ({ available: availableBalance, equity } = await readCryptoRiskAccount(() => client.getFuturesAccount()));
+  } catch (error) {
+    if (error instanceof CryptoRiskReadError) return { success: false, allowed: false, reasonCode: error.reasonCode, message: error.message };
+    throw error;
+  }
 
   const configuredSafety = await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal");
   const halt = await getAccountHalt(db);
@@ -666,7 +668,7 @@ export async function previewCryptoPositionAdd(
       : "15m 量化仓位采用固定预算，不支持手动限价加仓";
   else if (halt) blockedReason = "账户处于熔断保护状态，禁止加仓";
   else if (safetyMode !== "normal") blockedReason = `当前安全模式 (${safetyMode}) 禁止开新仓与加仓`;
-  else if (availableBalance > 0 && addMargin > availableBalance * 0.95) blockedReason = `可用余额不足（需 $${addMargin.toFixed(2)}，可用 $${availableBalance.toFixed(2)}）`;
+  else if (addMargin > availableBalance * 0.95) blockedReason = `可用余额不足（需 $${addMargin.toFixed(2)}，可用 $${availableBalance.toFixed(2)}）`;
 
   if (isLosingAdd) warnings.push(`当前仓位浮亏 $${curUnrealizedPnl.toFixed(2)}，浮亏加仓将放大单边回撤风险`);
   if (curStop !== null && equity > 0 && (estRiskUsdt / equity) * 100 > 3) {
@@ -842,7 +844,7 @@ export async function executeCryptoPositionAdd(
     admission = await acquireAdmission(db,"manual");
     const verify = async () => {
       await admission!.check();
-      await assertAccountRiskIncreaseAllowed(db, () => client.getFuturesAccount());
+      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
       await assertEntryAuthorized(p.symbol);
     };
     await verify();
@@ -902,6 +904,7 @@ export async function executeCryptoPositionAdd(
       mergedQty:fill.followingFullExit?undefined:fill.nextQuantity,mergedEntry:fill.nextEntry,nativeSynced,
       message:`${partial?"部分成交":"已加仓"} ${p.symbol} ${fill.quantity} @ ${fill.price}${nativeSynced?"":"（请检查原生止损）"}`};
   } catch (error) {
+    if (error instanceof CryptoRiskReadError) return { success: false, reasonCode: error.reasonCode, message: error.message };
     if (!intentId) throw error;
     const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===intentId);
     if (!intent) throw error;

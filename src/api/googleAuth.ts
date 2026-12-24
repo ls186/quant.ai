@@ -4,6 +4,17 @@ import type { Context, Hono } from "hono";
 import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { createLogger } from "../utils/loggerUtils";
 
+import { createRemoteJWKSet, customFetch, decodeProtectedHeader, jwtVerify } from "jose";
+
+const jwksUri = "https://www.googleapis.com/oauth2/v3/certs";
+const googleKeys = createRemoteJWKSet(new URL(jwksUri), {
+	cacheMaxAge: 300_000, cooldownDuration: 30_000, timeoutDuration: 4000,
+	[customFetch]: async (url, { signal }) => {
+		if (url !== jwksUri) throw new Error("Invalid key source");
+		return fetch(jwksUri, { method: "GET", redirect: "error", signal });
+	},
+});
+
 const path = "/api/auth/google";
 const bindingKey = "auth:google:dashboard";
 const flowLifetime = 600;
@@ -80,12 +91,19 @@ async function exchangeCode(config: Settings, flow: Flow & { code: string }): Pr
 	});
 	if (!response.ok) throw new Error(`Google token endpoint returned ${response.status}`);
 	const result = await response.json() as { id_token?: unknown };
-	const jwt = typeof result.id_token === "string" ? result.id_token.split(".") : [];
-	if (jwt.length !== 3 || !jwt.every(Boolean)) throw new Error("Google ID token missing");
-	const claims = JSON.parse(Buffer.from(jwt[1], "base64url").toString("utf8"));
-	if (!["accounts.google.com", "https://accounts.google.com"].includes(claims.iss) ||
-		claims.aud !== config.clientId || (claims.azp !== undefined && claims.azp !== config.clientId) ||
-		!Number.isSafeInteger(claims.exp) || claims.exp * 1000 <= Date.now() ||
+	const token = result.id_token;
+	if (typeof token !== "string" || token.length > 16384) throw new Error("Google ID token missing");
+	const header = decodeProtectedHeader(token);
+	if (typeof header.kid !== "string" || !header.kid || header.jku || header.jwk || header.x5u || header.x5c) {
+		throw new Error("Invalid Google signing key reference");
+	}
+	const { payload: claims } = await jwtVerify(token, googleKeys, {
+		algorithms: ["RS256"], issuer: ["accounts.google.com", "https://accounts.google.com"],
+		audience: config.clientId, requiredClaims: ["sub", "exp", "iat", "nonce"],
+	});
+	if (claims.aud !== config.clientId || (claims.azp !== undefined && claims.azp !== config.clientId) ||
+		!Number.isSafeInteger(claims.exp) || !Number.isSafeInteger(claims.iat) ||
+		claims.iat! > Math.floor(Date.now() / 1000) + 60 || claims.iat! >= claims.exp! ||
 		claims.nonce !== flow.nonce || typeof claims.sub !== "string" || !/^[\x21-\x7e]{1,255}$/.test(claims.sub)) {
 		throw new Error("Google ID token claims did not match OAuth flow");
 	}

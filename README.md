@@ -21,6 +21,10 @@
 
 </div>
 
+## 升级到 1.2 前
+
+先[核对旧库本金和回撤](docs/ACCOUNT_HISTORY_BASELINE_ZH.md)，再按[迁移与回滚指南](docs/UPGRADE_1_2_ZH.md)在副本演练。空账本不再自动写入 1000。只有确认本金后才设置 `INITIAL_BALANCE`，缺失浮盈显示为未知。三所[持仓预算](docs/v1.2-position-budget.md)统一换算至 USDT，估值不明时拒绝增仓。WebSocket 订阅需要匹配的交易所回执。测试网仍可提交模拟订单。
+
 ---
 
 > **项目溯源与致谢（Origin & Attribution）**
@@ -266,7 +270,7 @@ BINANCE_API_KEY=your_testnet_api_key
 BINANCE_API_SECRET=your_testnet_api_secret
 
 # 基础风控参数（请务必按实际本金调整）
-INITIAL_BALANCE=300
+# INITIAL_BALANCE=300
 MAX_POSITIONS=3
 MAX_LEVERAGE=5
 ACCOUNT_STOP_LOSS_USDT=220
@@ -282,7 +286,7 @@ AI_MODEL_NAME=deepseek/deepseek-v3.2
 
 ```bash
 # 初始化数据库
-npm run db:init
+npx tsx --env-file=.env src/database/init.ts
 
 # 开发模式（热重载）
 npm run dev
