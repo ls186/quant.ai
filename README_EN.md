@@ -15,7 +15,16 @@
 
 [简体中文](./README.md) | **English** | [日本語](./README_JA.md) | [한국어](./README_KO.md)
 
-<br />
+</div>
+
+> [!WARNING]
+> **Simulation testing only. We do not recommend connecting a live account.** Validation was limited to offline and simulated environments. No strategy orders filled through normal matching during the simulation, and protective orders were not verified with an open position. Use separate testnet keys and a separate database.
+>
+> - Default drawdown compares equity with its historical peak without adjusting for net transfers. A transfer out can look like a loss and block entries or trigger forced closure. The optional Binance native USDT mode assumes a fixed starting principal.
+> - The startup check does not fully reconcile regular open orders or conditional orders. Check both lists at the exchange even if startup succeeds.
+> - The quant daily loss limit covers selected strategies. It can omit losses from manual GTX orders and other channels. Reconcile account-wide P&L separately.
+
+<div align="center">
 
 <img src="./docs/images/01-dashboard.png" alt="Quant.AI Dark HUD Dashboard Overview" width="100%" />
 
@@ -31,7 +40,7 @@ Rehearse initialization on an isolated copy without credentials. To roll back, s
 
 > **Origin & Attribution**
 > This project was originally derived from **[195440/nof1.ai](https://github.com/195440/nof1.ai)**. Sincere thanks to the original author and open-source community.
-> Building upon the initial codebase, this repository has been extensively refactored and evolved for live futures trading—shifting from a pure LLM-loop prototype to a **production-grade deterministic dual-engine quantitative system (zero LLM token cost 24×7), Binance TradFi US Equity Perpetuals engine, optional Portfolio AI / market scanner, AI Config Copilot, exchange-native hard stop-loss protection, and a code-aligned backtesting lab**, released under the **[AGPL-3.0](./LICENSE)** license.
+> Building upon the initial codebase, this repository has been extensively refactored—shifting from a pure LLM-loop prototype to a **deterministic dual-engine quantitative system (zero LLM token cost 24×7), Binance TradFi US Equity Perpetuals engine, optional Portfolio AI / market scanner, AI Config Copilot, exchange-native hard stop-loss protection, and a code-aligned backtesting lab**, released under the **[AGPL-3.0](./LICENSE)** license.
 
 ---
 
@@ -371,7 +380,7 @@ quant-ai-oss/
 > **Disclaimer**:
 > - Leveraged cryptocurrency futures trading carries **substantial financial risk**, including total loss of capital.
 > - This software is provided strictly for educational, research, and engineering purposes and **does not constitute financial or investment advice**.
-> - Historical backtest performance does not guarantee future live results. Always validate thoroughly on Testnet with small capital before considering live deployment.
+> - Historical backtest performance does not guarantee future live results. Use this release for simulation testing only.
 > - You are solely responsible for all trading outcomes, API key security, and operational risks.
 
 ---
