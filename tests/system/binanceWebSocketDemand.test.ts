@@ -1,4 +1,5 @@
 import "./helpers/offlineTrading.mjs";
+import "./helpers/websocketClock";
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
