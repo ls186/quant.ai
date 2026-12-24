@@ -6,7 +6,8 @@ import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { pendingNativeProtections, prepareNativeProtection } from "../../src/services/nativeProtectionJournal";
-import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
+import { clearAccountHaltAfterReconciliation, getAccountHalt, inspectAndApplyAccountSafety,
+  isNativeLegHalt, latchAccountHalt } from "../../src/services/accountSafety";
 import { nativeReductionReason, retryNativeReductions } from "../../src/services/nativeProtectionReduction";
 import { resumeNativeStopCleanup } from "../../src/services/nativeProtectionCleanup";
 import { recoverTransientReadHalt } from "../../src/services/automaticHaltRecovery";
@@ -277,10 +278,55 @@ async function restingGuard(url:string) {
   db.close();
 }
 
+async function accountEscalation(url:string) {
+  const old = "resting_fill_protection_failed:ETH:101";
+  const floor = "account_equity_floor_reached";
+  for (const mode of ["legacy","reverse","concurrent","drawdown","missing"]) {
+    const path = url+"-"+mode;
+    let db = createClient({url:path});
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    await initQuantStorage(db);
+    const account = (total:string) => inspectAndApplyAccountSafety(db,{total,unrealisedPnl:"0"});
+    const leg = () => latchAccountHalt(db,old,true);
+    if (mode==="concurrent") {
+      await Promise.all([leg(),account("20"),latchAccountHalt(db,nativeReductionReason,true)]);
+    } else if (mode==="reverse") {
+      await account("20");
+      await leg();
+    } else {
+      const prior = await leg();
+      assert(isNativeLegHalt(prior));
+      if (mode==="missing") {
+        await assert.rejects(account("unknown"));
+        assert.deepEqual(await getAccountHalt(db),prior);
+        db.close();
+        continue;
+      }
+      if (mode==="drawdown") {
+        await db.execute("INSERT INTO account_history(total_value,available_cash,realized_pnl,return_percent,timestamp) VALUES(1000,1000,0,0,datetime('now'))");
+        await account("750");
+      } else {
+        await account("50");
+      }
+      assert.deepEqual((await getAccountHalt(db))?.previousHalt,prior);
+    }
+    db.close();
+    db = createClient({url:path});
+    const stored = (await getAccountHalt(db))!;
+    assert.equal(stored.reason,mode==="drawdown"?"account_drawdown_force_close":floor);
+    assert.equal(stored.closeScope,"account");
+    assert.equal(isNativeLegHalt(stored),false);
+    assert.equal(stored.closeRequired,true);
+    assert.deepEqual(await leg(),stored);
+    db.close();
+  }
+}
+
 async function main() {
   Object.assign(process.env, { EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_API_SECRET:"fixture",BINANCE_USE_TESTNET:"true",BINANCE_USE_WEBSOCKET:"false" });
   const folder=mkdtempSync(join(tmpdir(),"native-recovery-")),source=join(folder,"source.db"),file=join(folder,"test.db");
   await restingGuard("file:"+join(folder,"guard.db").replaceAll("\\","/"));
+  await accountEscalation("file:"+join(folder,"scope.db").replaceAll("\\","/"));
   await settledRecovery(`file:${join(folder,"settled.db").replaceAll("\\","/")}`);
   const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();copyFileSync(source,file);
   let db=createClient({url:`file:${file.replaceAll("\\","/")}`});

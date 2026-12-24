@@ -16,6 +16,8 @@ import { BINANCE_USDT_RISK_PRINCIPAL, binanceUsdtRiskEnabled, readBinanceUsdtRis
 
 export const ACCOUNT_HALT_KEY = "safety:account_halt";
 export interface AccountHalt {
+  closeScope?: "account" | "leg";
+  previousHalt?: AccountHalt;
   reason: string;
   closeRequired: boolean;
   triggeredAt: string;
@@ -24,6 +26,17 @@ export interface AccountHalt {
   recoveryVersion?: 1;
   autoRecoveryBlocked?: boolean;
   recoveryReasons?: string[];
+}
+
+export function isAccountRiskReason(reason:string) {
+  return ["account_equity_floor_reached","account_max_loss_reached",
+    "account_take_profit_reached","account_drawdown_force_close"].includes(reason);
+}
+
+export function isNativeLegHalt(halt:AccountHalt) {
+  if (halt.closeScope) return halt.closeScope === "leg";
+  return halt.reason === "native_stop_coverage_lost" ||
+    (quantEnvironment().exchange === "binance" && halt.reason.startsWith("resting_fill_protection_failed:"));
 }
 
 export function effectiveAccountSafetyMode(configured: string, halt: AccountHalt | null): string {
@@ -110,7 +123,20 @@ export async function getAccountHalt(db: Client): Promise<AccountHalt | null> {
 }
 
 export async function latchAccountHalt(db: Client, reason: string, closeRequired = false): Promise<AccountHalt> {
-  const previous = await getAccountHalt(db);
+  const raw = (await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[ACCOUNT_HALT_KEY]})).rows[0]?.value;
+  const previous:AccountHalt|null = raw == null ? null : JSON.parse(String(raw));
+  const accountRisk = closeRequired && isAccountRiskReason(reason);
+  if (accountRisk && previous && isNativeLegHalt(previous)) {
+    // A leg pause must never mask a subsequent equity breach. Compare the
+    // actual stored value so concurrent writers cannot downgrade the escalation.
+    const at = new Date().toISOString();
+    const upgraded:AccountHalt = {reason,closeRequired:true,closeScope:"account",triggeredAt:at,
+      initialTriggeredAt:previous.initialTriggeredAt ?? previous.triggeredAt,previousHalt:previous};
+    const result = await db.execute({sql:"UPDATE system_config SET value=?,updated_at=? WHERE key=? AND value=?",
+      args:[JSON.stringify(upgraded),at,ACCOUNT_HALT_KEY,String(raw)]});
+    if (!result.rowsAffected) return latchAccountHalt(db,reason,closeRequired);
+    return upgraded;
+  }
   if (previous?.recoveryVersion === 1 && !previous.autoRecoveryBlocked && operationalHaltTarget(reason) && !closeRequired) {
     const reasons=previous.recoveryReasons || [previous.reason];
     if (!reasons.some(item=>JSON.stringify(operationalHaltTarget(item))===JSON.stringify(operationalHaltTarget(reason)))) {
@@ -138,6 +164,8 @@ export async function latchAccountHalt(db: Client, reason: string, closeRequired
   }
   if (previous && (previous.closeRequired || !closeRequired)) return previous;
   const halt = { reason, closeRequired, triggeredAt: new Date().toISOString(),
+    ...(accountRisk ? {closeScope:"account" as const} :
+      reason==="native_stop_coverage_lost" ? {closeScope:"leg" as const} : {}),
     ...(!previous && !closeRequired && operationalHaltTarget(reason) ? {recoveryVersion:1 as const} : {}) };
   const written = await db.execute({
     sql: "INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=json_set(excluded.value,'$.initialTriggeredAt',COALESCE(json_extract(system_config.value,'$.initialTriggeredAt'),json_extract(system_config.value,'$.triggeredAt'))), updated_at=excluded.updated_at WHERE COALESCE(json_extract(system_config.value,'$.closeRequired'),0)=0 AND json_extract(excluded.value,'$.closeRequired')=1",

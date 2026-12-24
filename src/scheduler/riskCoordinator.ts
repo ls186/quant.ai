@@ -22,7 +22,7 @@ import { runMultiQuant } from "../quant/runtime";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { auditDemoExecution, haltTiming } from "../services/demoExecutionAudit";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
-import { getAccountHalt, inspectAndApplyAccountSafety, type LiveAccountRisk } from "../services/accountSafety";
+import { getAccountHalt, inspectAndApplyAccountSafety, isNativeLegHalt, type LiveAccountRisk } from "../services/accountSafety";
 import { createLogger } from "../utils/loggerUtils";
 import { globalBusySymbols } from "../utils/monitoring";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
@@ -191,7 +191,7 @@ function initializeRiskCoordinator(manual = false) {
       try {
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
-        if (!halt?.closeRequired) {
+        if (!halt?.closeRequired || isNativeLegHalt(halt)) try {
           const accountSnapshot = await createExchangeClient().getFuturesAccount().catch(error => {
             // A failed refresh invalidates the prior admission and recording evidence.
             latestSafetyAccount = null;
@@ -207,6 +207,13 @@ function initializeRiskCoordinator(manual = false) {
             latestAccount = null;
             logger.warn("OKX 账户总权益未核实，禁止增仓，暂停净值与回撤更新，下一轮重查");
           }
+        } catch (error) {
+          latestSafetyAccount = null;
+          latestLiveAccountRisk = null;
+          latestAccount = null;
+          if (!storedHalt?.closeRequired) throw error;
+          logger.warn({error}, "账户证据不可用，保留既有降险范围并在下一轮重查");
+          halt = await getAccountHalt(cli);
         }
         if (halt?.closeRequired) {
           const { closeAllPositions } = await import("./tradingLoop");
