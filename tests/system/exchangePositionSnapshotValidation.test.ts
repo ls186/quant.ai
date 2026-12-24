@@ -835,6 +835,155 @@ async function main() {
     const budgetFor = (client: any, notionalUsdt = 300, side: "long" | "short" = "long", accountSnapshot = account) =>
       assertCryptoCrossEngineRiskBudget({ db, client, accountSnapshot, symbol: "ETH", side,
         channel: "multi_quant", requiredMarginUsdt: 30, notionalUsdt });
+    const btc = "BTC_USDT";
+    const specGate = { name: btc, quanto_multiplier: "0.002", order_price_round: "0.1",
+      order_size_min: "1", order_size_max: "10000" };
+    const heldGate = { contract: btc, size: "5", mark_price: "50000", margin: "50", mode: "dual_long", leverage: "10" };
+    const orderGate = { contract: btc, size: 1, price: 50000, expectedLeverage: 10, tif: "ioc" };
+    function gateChain(spec: (contract: string, n: number) => unknown) {
+      const client = makeGateWithRows(() => [heldGate]);
+      let requests = 0;
+      (client as any).request = async (_method: string, path: string) => {
+        if (path.endsWith("/accounts")) return { currency: "USDT", total: "1000", available: "900", unrealised_pnl: "0", in_dual_mode: true };
+        if (path.includes("/dual_comp/positions/")) return [{ contract: btc, leverage: "0", cross_leverage_limit: "10" }];
+        if (path.endsWith("/positions")) return [heldGate];
+        assert.match(path, /\/contracts\//);
+        return spec(path.split("/").at(-1)!, ++requests);
+      };
+      return { client, requests: () => requests };
+    }
+    const oldSpec = { ...specGate, quanto_multiplier: "0.0002" };
+    const wrongSpec = { ...specGate, name: "ETH_USDT" };
+    const snapshotBudget = (client: GateClient, positionsSnapshot: any[], dbClient = db) =>
+      assertCryptoCrossEngineRiskBudget({ db: dbClient, client, accountSnapshot: account, positionsSnapshot,
+        symbol: "ETH", side: "long", channel: "multi_quant", requiredMarginUsdt: 30, notionalUsdt: 1600 });
+    {
+      const chain = gateChain(() => specGate);
+      const cap = await chain.client.withOrderPreparation(orderGate, async () => {
+        await chain.client.assertTradingInstrumentAvailable(btc);
+        const spec = await chain.client.getContractInfo(btc);
+        spec.quantoMultiplier = 0.0002;
+        assert.equal((await chain.client.getContractInfo(btc)).quantoMultiplier, 0.002);
+        return budgetFor(chain.client, 1600);
+      });
+      assert.equal(chain.requests(), 1, "one verified contract read per preparation");
+      assert.equal(cap.metrics.sameSideNotional, 500);
+      assert.equal(cap.reasonCode, "cross_engine_side_notional_cap");
+      count();
+    }
+    for (const fields of [
+      { quanto_multiplier: "0.0002", quantoMultiplier: "0.002" },
+      { quantoMultiplier: "0.0002" }, { priceTick: "0.01" }, { orderSizeMin: "0.1" },
+      { enableDecimal: true, enable_decimal: false }, { order_price_round: "0.1junk" },
+    ]) {
+      const chain = gateChain(() => ({ ...specGate, ...fields }));
+      await assert.rejects(chain.client.withOrderPreparation(orderGate, async () => assert.fail("unsafe preparation")), /Gate/);
+      assert.equal(chain.requests(), 1);
+      assert.equal((await budgetFor(chain.client, 1600)).reasonCode, "cross_engine_positions_read_failed");
+      count();
+    }
+    // A barrier replaces the 25 ms delay in the reproducer. Always settle the second read first.
+    for (const outcome of ["old-success", "old-invalid", "old-error", "new-invalid", "new-error"]) {
+      const started = createDeferred<void>();
+      const first = createDeferred<unknown>();
+      const chain = gateChain((_, n) => {
+        if (n === 1) { started.resolve(); return first.promise; }
+        if (n === 2 && outcome === "new-invalid") return wrongSpec;
+        if (n === 2 && outcome === "new-error") throw new Error("new transport failure");
+        return specGate;
+      });
+      let submits = 0;
+      const old = chain.client.withOrderPreparation(orderGate, async () => { submits++; });
+      await started.promise;
+      const latest = chain.client.getContractInfo(btc, true);
+      if (outcome.startsWith("new-")) await assert.rejects(latest);
+      else assert.equal((await latest).quantoMultiplier, 0.002);
+      if (outcome === "old-error") first.reject(new Error("late failure"));
+      else first.resolve(outcome === "old-invalid" ? wrongSpec : oldSpec);
+      await assert.rejects(old);
+      assert.equal(submits, 0);
+      assert.equal(chain.requests(), 2);
+      const cap = await budgetFor(chain.client, 1600);
+      if (outcome.startsWith("new-")) {
+        assert.equal(cap.reasonCode, "cross_engine_positions_read_failed");
+        assert.equal((await chain.client.getContractInfo(btc)).quantoMultiplier, 0.002);
+        assert.equal(chain.requests(), 3);
+      } else {
+        assert.equal(cap.reasonCode, "cross_engine_side_notional_cap");
+        assert.equal(cap.metrics.sameSideNotional, 500);
+        assert.equal((await chain.client.getContractInfo(btc)).quantoMultiplier, 0.002);
+        assert.equal(chain.requests(), 2);
+      }
+      count();
+    }
+    {
+      let next = oldSpec;
+      const chain = gateChain(contract => contract === btc ? next : wrongSpec);
+      await chain.client.getContractInfo(btc);
+      const held = await chain.client.getPositions();
+      assert.equal(held[0].exposure.notional, 50);
+      await chain.client.getContractInfo("ETH_USDT", true);
+      assert.equal((await snapshotBudget(chain.client, held)).allowed, true, "independent contract");
+      assert.equal((await snapshotBudget(chain.client, structuredClone(held))).allowed, false);
+      next = specGate;
+      const original = db.execute.bind(db);
+      let refreshed = false;
+      const interleaved = { execute: async (...args: Parameters<typeof db.execute>) => {
+        if (String(args[0]).includes("llm_resting_orders") && !refreshed) {
+          refreshed = true;
+          await chain.client.getContractInfo(btc, true);
+        }
+        return original(...args);
+      } } as typeof db;
+      assert.equal((await snapshotBudget(chain.client, held, interleaved)).reasonCode, "cross_engine_positions_read_failed");
+      assert.equal(refreshed, true);
+      assert.equal((await snapshotBudget(chain.client, held)).allowed, false);
+      assert.equal((await chain.client.getPositions())[0].exposure.notional, 500);
+      const delivered = await chain.client.getPositions();
+      next = wrongSpec;
+      await assert.rejects(chain.client.getContractInfo(btc, true));
+      assert.equal((await snapshotBudget(chain.client, delivered)).allowed, false);
+      assert.equal((await chain.client.getPositions())[0].size, "5");
+      count();
+    }
+    {
+      const chain = gateChain(contract => contract === btc ? specGate : wrongSpec);
+      let sends = 0;
+      chain.client.futuresApi.createFuturesOrder = async (_settle: string, order: any) => {
+        sends++;
+        return { body: { ...order, id: "91", left: 0, status: "finished" } };
+      };
+      await chain.client.withOrderPreparation(orderGate, async () => {
+        await chain.client.getContractInfo("ETH_USDT", true);
+        await assert.rejects(chain.client.placeOrder({ ...orderGate, beforeSend: async () => {
+          await chain.client.getContractInfo(btc, true);
+        } }), /superseded/);
+        await assert.rejects(chain.client.getContractInfo(btc), /superseded/);
+      });
+      assert.equal(sends, 0);
+      await chain.client.placeOrder({ contract: btc, size: -5, reduceOnly: true });
+      assert.equal(sends, 1);
+      count();
+    }
+    {
+      const first = createDeferred<unknown>();
+      const chain = gateChain((contract, n) => n === 1 ? first.promise : { ...specGate, name: contract });
+      const pending = chain.client.getContractInfo(btc, true);
+      const independent = await chain.client.getContractInfo("ETH_USDT", true);
+      assert.equal(independent.name, "ETH_USDT");
+      first.resolve(specGate);
+      assert.equal((await pending).quantoMultiplier, 0.002);
+      const snapshot = await chain.client.getPositions();
+      const now = Date.now;
+      try {
+        Date.now = () => now() + 1600;
+        assert.equal((await snapshotBudget(chain.client, snapshot)).reasonCode, "cross_engine_positions_read_failed");
+      } finally { Date.now = now; }
+      const fresh = await chain.client.getPositions(0, { forceRefresh: true });
+      (chain.client as any).invalidatePositionsCache();
+      assert.equal((await snapshotBudget(chain.client, fresh)).reasonCode, "cross_engine_positions_read_failed");
+      count();
+    }
     const result = await budgetFor(makeOkxWithRows(() => [okRow]));
     assert.equal(result.allowed, true, JSON.stringify(result));
     assert.equal(result.metrics.sameSideNotional, 500);
@@ -1170,6 +1319,13 @@ async function main() {
     // =========================================================================
     await initQuantStorage(db);
     await initRestingLimitOrdersStorage(db);
+    // The trade tool caches contract sizing across client resets. Isolate the Gate singleton.
+    const { execFileSync } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    execFileSync(process.execPath, ["--import", new URL("./helpers/safetyPreload.mjs", import.meta.url).href,
+      "--import", "tsx", fileURLToPath(new URL("./helpers/gateBudgetEntries.ts", import.meta.url))],
+      { stdio: "inherit", windowsHide: true });
+    count();
 
     // 8a. Normal read A suspended -> forceRefresh B returns [] -> >1500ms TTL passes -> A returns non-empty
     //     Neither Gate (REST & stub) nor OKX may deliver expired [] to caller A.

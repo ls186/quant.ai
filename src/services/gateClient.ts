@@ -1,4 +1,4 @@
-import { positionExposure, type ExchangePosition } from "./positionExposure";
+import { bindGateExposure, positionExposure, type ExchangePosition } from "./positionExposure";
 import {timedRequest} from "../marketDiscovery/cost";
 /**
  * quant.ai - AI 加密货币自动交易系统
@@ -55,7 +55,6 @@ const logger = createLogger({
 const GATE_API_PREFIX = "/api/v4";
 const GATE_PREPARATION_MAX_AGE_MS = 2000;
 const GATE_CONTRACT_INFO_TTL_MS = 60_000;
-const GATE_CONTRACT_INFO_STALE_TTL_MS = 600_000;
 const GATE_PRICE_ORDER_EXPIRATION_SEC = 2592000; // 30 days (Gate V4 max)
 const GATE_POSITION_MODES = new Set(["single", "dual_long", "dual_short"]);
 const GATE_CONTRACT_PATTERN = /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*_[\p{L}\p{N}]+$/u;
@@ -148,6 +147,38 @@ function normalizeGateContractMetadata(raw: any, contractName?: string) {
   };
 }
 
+function verifiedGateContract(raw: any, contract: string) {
+  if (!raw || raw.name !== contract || !GATE_CONTRACT_PATTERN.test(contract) || !contract.endsWith("_USDT")
+    || (raw.type && raw.type !== "direct") || (raw.settle && String(raw.settle).toUpperCase() !== "USDT"))
+    throw new Error("Gate contract identity mismatch");
+  const decimal = (...names: string[]) => {
+    const values = names.filter(name => raw[name] !== undefined).map(name => exchangeDecimal(raw[name], "Gate " + name));
+    if (!values.length || values.some(value => value <= 0 || value !== values[0]))
+      throw new Error("Invalid or conflicting Gate " + names[0]);
+    return values[0];
+  };
+  decimal("quanto_multiplier", "quantoMultiplier");
+  decimal("order_price_round", "orderPriceRound", "priceTick");
+  if (raw.enable_decimal !== undefined && raw.enableDecimal !== undefined && raw.enable_decimal !== raw.enableDecimal)
+    throw new Error("Conflicting Gate decimal flags");
+  const info = normalizeGateContractMetadata(raw, contract);
+  if (info.enableDecimal || raw.order_size_min !== undefined || raw.orderSizeMin !== undefined)
+    decimal("order_size_min", "orderSizeMin");
+  if (raw.order_size_max !== undefined || raw.orderSizeMax !== undefined) {
+    if (decimal("order_size_max", "orderSizeMax") < info.orderSizeMin) throw new Error("Invalid Gate order size limits");
+  }
+  if ((raw.lotSize !== undefined || raw.lot_size !== undefined) && decimal("lotSize", "lot_size") !== info.lotSize)
+    throw new Error("Conflicting Gate lot size");
+  return info;
+}
+
+function assertGateTradingEnabled(info: any) {
+  if (info.in_delisting === true || info.inDelisting === true || info.trade_disabled === true || info.tradeDisabled === true)
+    throw new TradingInstrumentUnavailableError("Gate contract unavailable: " + info.name);
+}
+
+// Each request owns a different object. A pending or rejected read has no verified data.
+type GateSpecRead = { data?: ReturnType<typeof verifiedGateContract>; ts?: number };
 type GatePositionSnapshot = { seq: number; revision: number; ok: true; data: any[]; ts: number };
 
 export class GateClient {
@@ -169,6 +200,7 @@ export class GateClient {
     key: string;
     contract: string;
     metadata: any;
+    specRead: GateSpecRead;
     configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
     requestedAt: number;
     generation: number;
@@ -178,8 +210,7 @@ export class GateClient {
   private timeOffsetMs: number | null = null;
   private timeOffsetUpdatedAt = 0;
   private feeCache: Map<string, { maker: number; taker: number; ts: number }> = new Map();
-  private readonly rejectedContracts = new Set<string>();
-  private contractInfoCache: Map<string, { data: any; ts: number }> = new Map();
+  private readonly contractInfoCache = new Map<string, GateSpecRead>();
   private positionsCache?: GatePositionSnapshot;
   private positionsInFlight: Promise<GatePositionSnapshot> | null = null;
   private positionsRevision = 0;
@@ -416,10 +447,9 @@ export class GateClient {
 
   async assertTradingInstrumentAvailable(contract: string): Promise<void> {
     try {
-      const info = await this.getContractInfo(contract, true);
-      if (info.in_delisting === true || info.inDelisting === true || info.trade_disabled === true) {
-        throw new TradingInstrumentUnavailableError(`Gate 合约 ${contract} 已下架或暂停交易`);
-      }
+      const prepared = this.preparedSubmission?.getStore();
+      const info = await this.getContractInfo(contract, prepared?.contract !== contract);
+      assertGateTradingEnabled(info);
     } catch (error) {
       if (error instanceof TradingInstrumentUnavailableError || error instanceof OrderNotSubmittedError) throw error;
       throw new OrderNotSubmittedError(error);
@@ -444,7 +474,7 @@ export class GateClient {
     });
   }
 
-  async getTradingConfiguration(contract: string): Promise<{ hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number }> {
+  async getTradingConfiguration(contract: string, spec?: Promise<any>): Promise<{ hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number }> {
     const account = await this.getFuturesAccount();
     const dual = Boolean(account.inDualMode ?? account.in_dual_mode);
     let posData: any = null;
@@ -456,7 +486,7 @@ export class GateClient {
       const msg = String(err?.message || "");
       if (msg.includes("POSITION_NOT_FOUND")) {
         // Gate 新账户未初始化该合约仓位记录时返回 400 POSITION_NOT_FOUND（等价于杠杆未显式设置，需先 setLeverage 初始化）
-        const info = await this.getContractInfo(contract).catch(() => null);
+        const info = await (spec ?? this.getContractInfo(contract)).catch(() => null);
         const defaultRiskLimit = Number(info?.risk_limit_base ?? info?.riskLimitBase ?? Number.MAX_SAFE_INTEGER);
         return {
           hedgeMode: dual,
@@ -522,7 +552,9 @@ export class GateClient {
     ]);
   }
 
-  private assertPreparationFresh(prepared: { requestedAt: number; generation: number }): void {
+  private assertPreparationFresh(prepared: { contract: string; specRead: GateSpecRead; requestedAt: number; generation: number }): void {
+    if (!prepared.specRead?.data || this.contractInfoCache.get(prepared.contract) !== prepared.specRead)
+      throw new OrderNotSubmittedError("Gate contract preparation superseded");
     const age = Date.now() - prepared.requestedAt;
     if (prepared.generation !== this.preparationGeneration || age < 0 || age >= GATE_PREPARATION_MAX_AGE_MS) {
       throw new OrderNotSubmittedError(`Gate 下单准备快照已过期或配置已变更 (age=${age}ms)`);
@@ -550,12 +582,11 @@ export class GateClient {
     const requestedAt = Date.now();
     let configuration: { hedgeMode: boolean; marginType: "CROSSED" | "ISOLATED"; leverage: number; maxNotionalValue: number };
     let metadata: any;
+    const spec = this.getContractInfo(params.contract, true);
+    const specRead = this.contractInfoCache.get(params.contract)!;
     try {
-      const [cfg, info] = await Promise.all([
-        this.getTradingConfiguration(params.contract),
-        this.getContractInfo(params.contract, true),
-        this.assertTradingInstrumentAvailable(params.contract),
-      ]);
+      const [cfg, info] = await Promise.all([this.getTradingConfiguration(params.contract, spec), spec]);
+      assertGateTradingEnabled(info);
       configuration = cfg;
       metadata = info;
     } catch (error) {
@@ -569,7 +600,7 @@ export class GateClient {
     const prepared = {
       key: this.preparationKey(params),
       contract: params.contract,
-      metadata,
+      metadata, specRead,
       configuration,
       requestedAt,
       generation,
@@ -931,51 +962,36 @@ export class GateClient {
     );
   }
 
+  private currentSpec(contract: string, read?: GateSpecRead) {
+    if (!read?.data || read.ts === undefined || read.data.name !== contract || this.contractInfoCache.get(contract) !== read)
+      return undefined;
+    const age = Date.now() - read.ts;
+    return age >= 0 && age < GATE_CONTRACT_INFO_TTL_MS ? read.data : undefined;
+  }
+
+  private clearContractPositions(contract: string) {
+    if (this.positionsCache?.data.some(row => row.contract === contract)) this.positionsCache = undefined;
+  }
+
   async getContractInfo(contract: string, bypassCache = false): Promise<any> {
     const prepared = this.preparedSubmission?.getStore();
     if (!bypassCache && prepared && prepared.contract === contract) {
+      this.assertPreparationFresh(prepared);
       return structuredClone(prepared.metadata);
     }
-    const now = Date.now();
-    const cached = this.contractInfoCache?.get(contract);
-    if (cached && cached.data.name !== contract) {
-      this.contractInfoCache.delete(contract);
-      this.rejectedContracts.add(contract);
-      this.invalidatePositionsCache();
-      throw new Error("Gate contract cache identity mismatch");
-    }
-    if (!bypassCache && cached && now >= cached.ts && now - cached.ts < GATE_CONTRACT_INFO_TTL_MS) {
-      return structuredClone(cached.data);
-    }
-    try {
-      const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
-      let normalized;
-      try {
-        if (!raw || raw.name !== contract || !contract.endsWith("_USDT")
-          || (raw.type && raw.type !== "direct") || (raw.settle && String(raw.settle).toUpperCase() !== "USDT"))
-          throw new Error("Gate contract identity mismatch");
-        normalized = normalizeGateContractMetadata(raw, contract);
-        const tick = exchangeDecimal(raw.order_price_round ?? raw.orderPriceRound ?? raw.priceTick, "Gate price tick");
-        const mult = exchangeDecimal(raw.quanto_multiplier ?? raw.quantoMultiplier, "Gate multiplier");
-        if (!(mult > 0 && tick > 0 && normalized.lotSize > 0 && Number.isFinite(normalized.lotSize)))
-          throw new Error("Invalid Gate contract specification");
-      } catch (error) {
-        this.contractInfoCache.delete(contract);
-        this.rejectedContracts.add(contract);
-        this.invalidatePositionsCache();
-        throw error;
-      }
-      if (this.rejectedContracts.delete(contract) || !cached || cached.data.quantoMultiplier !== normalized.quantoMultiplier
-        || cached.data.lotSize !== normalized.lotSize || cached.data.priceTick !== normalized.priceTick) this.positionsCache = undefined;
-      this.contractInfoCache?.set(contract, { data: normalized, ts: Date.now() });
-      return structuredClone(normalized);
-    } catch (error) {
-      if (!bypassCache && cached && error instanceof ExchangeReadUnavailableError && Date.now() - cached.ts < GATE_CONTRACT_INFO_STALE_TTL_MS) {
-        logger.warn(`Gate 合约信息短暂不可用，降级使用缓存 (${contract})`);
-        return structuredClone(cached.data);
-      }
-      throw error;
-    }
+    const cached = this.currentSpec(contract, this.contractInfoCache.get(contract));
+    if (!bypassCache && cached) return structuredClone(cached);
+
+    const read: GateSpecRead = {};
+    this.contractInfoCache.set(contract, read);
+    this.clearContractPositions(contract);
+    const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
+    if (this.contractInfoCache.get(contract) !== read) throw new Error("Superseded Gate contract specification");
+    // Only a verified, current response can make the generation usable. A failure leaves it blocked.
+    read.data = verifiedGateContract(raw, contract);
+    read.ts = Date.now();
+    this.clearContractPositions(contract);
+    return structuredClone(read.data);
   }
 
   async getAllContracts(): Promise<any[]> {
@@ -1052,7 +1068,7 @@ export class GateClient {
     const deliver = (snapshot: GatePositionSnapshot) => {
       if (!current(snapshot))
         throw new PositionSnapshotInvalidatedError("Gate 持仓快照在返回前已失效或过期，需重新核验持仓");
-      return snapshot.data;
+      return snapshot.data.map(row => ({ ...row }));
     };
     const cached = this.positionsCache;
     if (!forceRefresh && cached && current(cached)) return deliver(await cached);
@@ -1124,11 +1140,12 @@ export class GateClient {
           });
         }
 
+        const valuationTime = Date.now();
         activePositions = validatedRows
           .filter(({ sizeNum }) => sizeNum !== 0)
           .map(({ raw: p, contract, sizeNum, leverageNum, crossLimitNum }) => {
             const cached = this.contractInfoCache?.get(contract);
-            const info = cached && Date.now() - cached.ts < GATE_CONTRACT_INFO_TTL_MS ? cached.data : undefined;
+            const info = this.currentSpec(contract, cached);
             const rawLev = leverageNum ?? 0;
             const crossLimit = crossLimitNum ?? 0;
             const effectiveLev = rawLev === 0 && crossLimit > 0 ? crossLimit : (rawLev > 0 ? rawLev : 1);
@@ -1144,7 +1161,11 @@ export class GateClient {
             const entryPrice = String(p.entry_price ?? p.entryPrice ?? "0") || "0";
             const markPrice = optionalExchangeDecimal(p.mark_price ?? p.markPrice, "Gate mark price");
             const exposure = positionExposure("gate", sizeNum, p, info);
-            if (this.rejectedContracts?.has(contract)) exposure.invalid = true;
+            if (cached && !info) exposure.invalid = true;
+            bindGateExposure(exposure, () =>
+              this.contractInfoCache?.get(contract) === cached && (!cached || this.currentSpec(contract, cached) === info)
+              && revision === (this.positionsRevision ?? 0) && sequence === this.positionsReadSequence
+              && Date.now() >= valuationTime && Date.now() - valuationTime < (this.positionsCacheTtlMs ?? 1500));
             const liqPrice = String(p.liq_price ?? p.liqPrice ?? "0") || "0";
             const unrealisedPnl = String(p.unrealised_pnl ?? p.unrealisedPnl ?? "0") || "0";
             const margin = String(p.margin ?? "0") || "0";

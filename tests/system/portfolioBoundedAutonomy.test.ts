@@ -296,6 +296,7 @@ const addReadFailures: Record<string, string> = {
   "pending-failure": "cross_engine_resting_orders_read_failed",
   "positions-failure": "cross_engine_positions_read_failed",
   "conflicting-precision": "cross_engine_positions_read_failed",
+  "gate-multiplier": "cross_engine_positions_read_failed",
   "account-failure": "cross_engine_account_read_failed",
   "invalid-equity": "cross_engine_invalid_equity",
   "hex-equity": "cross_engine_invalid_equity",
@@ -616,6 +617,20 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
     const failReadBeforeAdd = async () => { readFailures++; throw Error("offline read failure"); };
     if (scenario === "account-failure") client.getFuturesAccount = failReadBeforeAdd;
     if (scenario === "positions-failure") client.getPositions = failReadBeforeAdd;
+    if (scenario === "gate-multiplier") {
+      const { GateClient } = await import("../../src/services/gateClient");
+      const gate = new GateClient("offline", "offline", true);
+      gate.request = async (_method, path) => {
+        if (path.endsWith("/contracts/SOL_USDT")) return { name: "SOL_USDT", order_price_round: "0.01",
+          order_size_min: "1", quanto_multiplier: "0.1", quantoMultiplier: "1" };
+        assert.ok(path.endsWith("/positions"));
+        readFailures++;
+        return [{ contract: "SOL_USDT", size: String(remoteQty), mode: "dual_long", entry_price: String(remoteEntry),
+          mark_price: "108", leverage: "2", value: "432", margin: "216" }];
+      };
+      await assert.rejects(gate.getContractInfo("SOL_USDT", true), /conflicting Gate/);
+      client.getPositions = () => gate.getPositions(0, { forceRefresh: true });
+    }
     if (scenario === "conflicting-precision") {
       const getPositions = client.getPositions;
       client.getPositions = async () => {
@@ -663,7 +678,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
     const checkAction=async()=> (await db.execute("SELECT status,receipt,intent_id FROM ai_portfolio_actions WHERE action='add'")).rows[0];
     if (addReadFailures[scenario]) {
       // A usable quantity reaches both the pool proof and the final budget gate.
-      assert.equal(readFailures, scenario === "conflicting-precision" ? 2 : 1);
+      assert.equal(readFailures, ["conflicting-precision", "gate-multiplier"].includes(scenario) ? 2 : 1);
       const row = await checkAction();
       assert.equal(row.status, "rejected");
       assert.equal(JSON.parse(String(row.receipt)).reasonCode, addReadFailures[scenario]);

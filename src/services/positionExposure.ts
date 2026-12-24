@@ -108,6 +108,19 @@ export function positionExposure(venue: SupportedExchange, signed: number, raw: 
   return result;
 }
 
+// A copied or expired Gate valuation cannot authorize an increase. Its native size remains usable for exits.
+const gateEvidence = new WeakMap<PositionExposure, () => boolean>();
+
+export function bindGateExposure(exposure: PositionExposure, current: () => boolean) {
+  Object.freeze(exposure);
+  gateEvidence.set(exposure, current);
+}
+
+export function assertGateExposureCurrent(exposure: PositionExposure) {
+  if (exposure.venue === "gate" && !gateEvidence.get(exposure)?.())
+    throw new Error("Gate position specification changed");
+}
+
 export function budgetExposure(p: ExchangePosition, fx?: OkxConversion) {
   const e = p.exposure;
   const size = exchangeDecimal(p.size, "position.size");
@@ -120,6 +133,7 @@ export function budgetExposure(p: ExchangePosition, fx?: OkxConversion) {
     if (side !== undefined && ![e.side, "both", "net"].includes(String(side).toLowerCase()))
       throw new Error("Inconsistent position direction");
   }
+  assertGateExposureCurrent(e);
   const nativeSource = { binance: "notional", okx: "notionalUsd", gate: "value" }[e.venue];
   if ((e.source !== "mark" && e.source !== nativeSource) || e.currency !== (e.source === "notionalUsd" ? "USD" : "USDT"))
     throw new Error("Unverified notional source");

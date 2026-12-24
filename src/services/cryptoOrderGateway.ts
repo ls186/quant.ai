@@ -1,4 +1,4 @@
-import { budgetExposure, type ExchangePosition } from "./positionExposure";
+import { assertGateExposureCurrent, budgetExposure, type ExchangePosition } from "./positionExposure";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
@@ -185,6 +185,11 @@ export async function assertCryptoCrossEngineRiskBudget(
           sameSideNotional += rNotional;
         }
       }
+    }
+    // The resting-order reads above may overlap a Gate contract refresh.
+    source = "cross_engine_positions_read_failed";
+    for (const position of cryptoPositions) {
+      if (position.exposure?.venue === "gate") assertGateExposureCurrent(position.exposure);
     }
   } catch (err) {
     failure = err instanceof CryptoRiskReadError ? err : new CryptoRiskReadError(source);
