@@ -36,6 +36,8 @@ Back up the database and configuration together. Check [legacy balances](docs/AC
 
 Rehearse initialization on an isolated copy without credentials. To roll back, stop writes, restore the previous code, configuration and matching database, then reconcile orders and protection before restarting. Use separate testnet keys and storage. Simulated orders can still execute. See the [migration guide in Chinese](docs/UPGRADE_1_2_ZH.md).
 
+If Binance retains the previous stop, a tighter target may still be pending. Check the trigger price and final order status in the [stop troubleshooting guide](docs/NATIVE_STOP_TROUBLESHOOTING.md). A position halt can escalate to account-wide risk reduction. Manually reconcile any remaining exposure of uncertain [ownership](docs/AUTOMATIC_CLOSE_OWNERSHIP.md). Both guides are in Chinese.
+
 ---
 
 > **Origin & Attribution**
