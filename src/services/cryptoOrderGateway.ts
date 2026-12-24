@@ -266,6 +266,7 @@ export interface NativeProtectionGuardInput {
 
 export interface NativeProtectionGuardResult {
   protected: boolean;
+  retainedStop?: { orderId:string; actual:number; target:number };
   retried: boolean;
   emergencyClosed: boolean;
   error?: string;
@@ -284,10 +285,23 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   const maxRetries = Math.max(0, Math.min(2, input.maxRetries ?? 1));
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let retainedStop: NativeProtectionGuardResult["retainedStop"];
     try {
-      await ensureNativeProtection(input.db, input.client);
+      await ensureNativeProtection(input.db, input.client, {
+        onRetainedStop: proof => {
+          if (input.haltReason.startsWith("resting_fill_protection_failed:") && proof.symbol === input.symbol &&
+              proof.side === input.side && proof.positionUid === input.positionUid &&
+              Math.abs(proof.quantity - Number(input.quantity)) < 1e-8)
+            retainedStop = { orderId:proof.orderId, actual:proof.actual, target:proof.target };
+        },
+      });
       return { protected: true, retried: attempt > 0, emergencyClosed: false };
     } catch (err) {
+      if (retainedStop) {
+        logger.warn({ symbol:input.symbol, positionUid:input.positionUid, retainedStop },
+          "成交仓位已核实旧止损全量覆盖，新价尚未生效，保持暂停新增风险");
+        return { protected:true, retainedStop, retried:attempt > 0, emergencyClosed:false };
+      }
       lastError = err;
       if (attempt < maxRetries) {
         logger.warn(

@@ -245,8 +245,14 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
   return (await getRequiredNativeStopTarget(db, client, position, side, rows)).price;
 }
 
+type ProtectionOptions = {
+  stopOnly?: boolean;
+  onRetainedStop?: (coverage: { symbol:string; side:string; positionUid:string; quantity:number;
+    orderId:string; actual:number; target:number }) => void;
+};
+
 /** 每个交易所聚合方向使用全平灾难保护，逻辑仓的更紧退出由本地监控管理。 */
-export function ensureNativeProtection(db: Client, client: IExchangeClient, options?: { stopOnly?: boolean }): Promise<void> {
+export function ensureNativeProtection(db: Client, client: IExchangeClient, options?: ProtectionOptions): Promise<void> {
   return runNativeProtectionCheck(db,client,undefined,options);
 }
 
@@ -258,12 +264,12 @@ export function ensureOpeningNativeProtection(db: Client, client: IExchangeClien
 }
 
 export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>IExchangeClient),opening?:OpeningProtection,
-    options?: { stopOnly?: boolean }):Promise<void>{
+    options?: ProtectionOptions):Promise<void>{
   const task = maintenanceTail.then(async () => {
     let resolved:IExchangeClient;
     try{resolved=typeof client==="function"?client():client;}
     catch(error){throw new NativeProtectionError("client_initialization",undefined,error);}
-    await syncNativeProtection(db,resolved,opening,options?.stopOnly);
+    await syncNativeProtection(db,resolved,opening,options);
   }).catch(async error => {
     if (opening && error instanceof ProtectiveStopTriggerCrossedError) throw error;
     const failure=error instanceof NativeProtectionError?error:new NativeProtectionError("maintenance",undefined,error);
@@ -274,7 +280,8 @@ export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>I
   return task;
 }
 
-async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection, stopOnly = false): Promise<void> {
+async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection,
+    {stopOnly = false, onRetainedStop}: ProtectionOptions = {}): Promise<void> {
   if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.cancelProtectiveStop) throw new Error("交易所未实现原生止损完整参数核验");
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
@@ -455,7 +462,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       if (!opening && (await isUsEquityExchangeSymbol(symbol))) {
         return;
       }
-      const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy,source FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
+      const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,quantity,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy,source FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
       checkedRows = rows.rows;
       const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
       let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
@@ -588,6 +595,23 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
               await accept(existing);
               return true;
             }
+            // A pending tightening is still a failed sync. Separately attest coverage of
+            // this exact fill so the fill guard need not liquidate a protected position.
+            const mark = Number(position.markPrice);
+            const owner = checkedRows[0];
+            if (onRetainedStop && !opening && environment.startsWith("binance:") &&
+                state.environment === environment && !state.cleanupPending && !state.pending &&
+                checkedRows.length === 1 && owner.position_uid && owner.exchange === "binance" &&
+                !isExternalObserveOnlyPosition(owner) && Math.abs(Number(owner.quantity)-Math.abs(size)) < 1e-8 &&
+                existing.triggerPrice === state.price && protectiveStopMatches(existing,{contract,side,price:state.price}) &&
+                Number.isFinite(mark) && mark > 0 && (side === "long" ? state.price < mark : state.price > mark) &&
+                (await db.execute({sql:`SELECT 1 FROM native_protection_intents WHERE environment=? AND contract=?
+                  AND side=? AND order_id=? AND status='verified' AND price=?`,
+                  args:[environment,contract,side,existing.id,state.price]})).rows.length) {
+              assertEnvironment(state);
+              onRetainedStop({symbol,side,positionUid:String(owner.position_uid), quantity:Math.abs(size),
+                orderId:existing.id, actual:state.price, target:price});
+            }
             throw new Error(`交易所不支持原子改价，保留旧止损 ${existing.triggerPrice}，目标 ${price} 尚未生效`);
           }
           const markRef = Number(position.markPrice ?? position.currentPrice ?? position.entryPrice ?? 0);
@@ -629,6 +653,9 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         return true;
       };
       if (environment.startsWith("binance:") && current?.active) {
+        // A live but insufficient stop cannot cover the managed remainder.
+        // Compare against its own receipt so a deferred tightening is harmless.
+        coverageAtRisk = !protectiveStopMatches(current,{contract,side,price:current.triggerPrice!});
         await adoptOrAmend(current);
         return;
       }

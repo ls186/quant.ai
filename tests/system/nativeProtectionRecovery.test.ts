@@ -9,6 +9,8 @@ import { pendingNativeProtections, prepareNativeProtection } from "../../src/ser
 import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
 import { nativeReductionReason, retryNativeReductions } from "../../src/services/nativeProtectionReduction";
 import { resumeNativeStopCleanup } from "../../src/services/nativeProtectionCleanup";
+import { recoverTransientReadHalt } from "../../src/services/automaticHaltRecovery";
+import { ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { initQuantStorage } from "../../src/quant/storage";
 import { quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
@@ -132,6 +134,8 @@ async function settledRecovery(url: string) {
   await db.execute({sql:"DELETE FROM system_config WHERE key=?",args:[key]});
   restart();
   assert.equal((await backlog()).length, 1);
+  await assert.rejects(clearAccountHaltAfterReconciliation(db,client), /原生保护单仍待恢复/);
+  assert.equal(await recoverTransientReadHalt(db,client,Date.now()+120000),false);
   await assert.rejects(resumeNativeStopCleanup(db,client), /清理未完成/);
   assert.equal((await db.execute("SELECT status FROM native_protection_intents WHERE client_id='before'")).rows[0].status,"submitted");
 
@@ -190,12 +194,79 @@ async function settledRecovery(url: string) {
   assert.equal((await backlog()).length,0);
   assert.equal((await getAccountHalt(db))?.closeRequired, true);
   assert.equal(posts, 2);
+  await clearAccountHaltAfterReconciliation(db,client);
+  assert.equal(await getAccountHalt(db),null);
+  await prepare("lost-pointer");
+  await db.execute({sql:"DELETE FROM system_config WHERE key=?",args:[key]});
+  const orphan = {...next,id:"805",clientOrderId:"lost-pointer"};
+  client.getOpenConditionalOrders = async () => [external,orphan].filter(s => s.active);
+  client.getProtectiveStopByClientId = async () => orphan;
+  client.cancelProtectiveStop = async (_c:string,id:string) => {
+    assert.equal(id,orphan.id);
+    cancels++;
+    orphan.active = false;
+  };
+  restart();
+  await resumeNativeStopCleanup(db,client);
+  assert.equal(cancels,4);
+  assert.equal(external.active,true);
+  assert.equal((await backlog()).length,0);
+  db.close();
+}
+
+async function restingGuard(url:string) {
+  const db = createClient({url});
+  await db.executeMultiple(CREATE_TABLES_SQL);
+  await initQuantStorage(db);
+  const symbols = ["ETH","BTC","SOL"];
+  for (const symbol of symbols) {
+    await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
+      liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss,source)
+      VALUES(?,'binance',?,'long',0.05,3000,3005,0,0,2,?,'2026-01-01','medium_term',?,2900,?)`,
+      args:[symbol,symbol,String(101+symbols.indexOf(symbol)),symbol==="SOL"?"exchange_manual":"llm_resting_limit",
+        symbol==="SOL"?"exchange_manual":"llm"]});
+  }
+  const stops = new Map<string,ReturnType<typeof stopDetails>>();
+  let posts = 0, cancels = 0, closes = 0;
+  const client:any = {
+    getPositions:async()=>symbols.map(s=>({contract:s+"_USDT",positionSide:"LONG",size:0.05,
+      entryPrice:3000,markPrice:3005,leverage:2})),
+    getOpenOrders:async()=>[],getOpenConditionalOrders:async()=>[],
+    getContractInfo:async()=>({priceTick:0.01}),
+    getProtectiveStop:async(c:string)=>stops.get(c) ?? null,
+    findProtectiveStop:async(c:string)=>stops.get(c) ?? null,
+    placeProtectiveStop:async(c:string,side:"long",price:number)=>{
+      const stop=stopDetails(c,String(801+posts++),side,price);
+      stops.set(c,stop);
+      return stop.id;
+    },
+    cancelProtectiveStop:async()=>{cancels++;},
+  };
+  await ensureNativeProtection(db,client);
+  await db.execute("UPDATE positions SET stop_loss=2910 WHERE symbol='ETH'");
+  const guard = () => ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"ETH",side:"long",
+    positionUid:"ETH",quantity:0.05,allowEmergencyClose:true,haltReason:"resting_fill_protection_failed:ETH:101",
+    emergencyCloseFn:async()=>{closes++;return {success:true};}});
+  const result = await guard();
+  assert.equal(result.protected,true);
+  const eth = stops.get("ETH_USDT")!;
+  assert.deepEqual(result.retainedStop,{orderId:eth.id,actual:2900,target:2910});
+  assert.deepEqual([posts,cancels,closes],[2,0,0]);
+  assert.equal((await getAccountHalt(db))?.closeRequired,false);
+  assert.equal(stops.has("SOL_USDT"),false);
+  assert.equal(stops.get("BTC_USDT")?.active,true);
+  eth.closeAll = false;
+  assert.equal((await guard()).protected,false);
+  assert.equal(closes,1);
+  assert.equal((await getAccountHalt(db))?.closeRequired,true);
+  assert.equal((await getAccountHalt(db))?.reason,nativeReductionReason);
   db.close();
 }
 
 async function main() {
   Object.assign(process.env, { EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_API_SECRET:"fixture",BINANCE_USE_TESTNET:"true",BINANCE_USE_WEBSOCKET:"false" });
   const folder=mkdtempSync(join(tmpdir(),"native-recovery-")),source=join(folder,"source.db"),file=join(folder,"test.db");
+  await restingGuard("file:"+join(folder,"guard.db").replaceAll("\\","/"));
   await settledRecovery(`file:${join(folder,"settled.db").replaceAll("\\","/")}`);
   const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();copyFileSync(source,file);
   let db=createClient({url:`file:${file.replaceAll("\\","/")}`});
