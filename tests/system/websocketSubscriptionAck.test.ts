@@ -1060,3 +1060,292 @@ test("Gate: protocol validation rejects duplicate no-id acks, empty/invalid resu
     await advance(400);
   }
 });
+
+// ======================= R2 RECEIPT ATTRIBUTION & ORDERED RETRY REGRESSIONS =======================
+
+test("OKX: same-generation sub->unsub->ack->resub rejects replayed no-id & invalid-id receipts so error 60012 retries cleanly", async (t) => {
+  const { client, frames, openConnection, advance } = createOkxHarness(t, {
+    ackTimeoutMs: 5000,
+    ackRetryBaseMs: 1000,
+    ackRetryMaxMs: 4000,
+    minFrameIntervalMs: 300,
+  });
+  const sock = await openConnection();
+
+  // 1. Subscribe A (id="1") -> confirmed
+  await client.subscribe("tickers", "BTC-USDT-SWAP");
+  const sub1Id = frames[0].id;
+  sock.emit("message", JSON.stringify({ id: sub1Id, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+  assert.deepEqual(client.getSubscriptionState().active, ["tickers:BTC-USDT-SWAP"]);
+
+  // 2. Unsubscribe A (id="2") -> confirmed
+  await advance(350);
+  await client.unsubscribe("tickers", "BTC-USDT-SWAP");
+  const unsubId = frames[1].id;
+  sock.emit("message", JSON.stringify({ id: unsubId, event: "unsubscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+  assert.deepEqual(client.getSubscriptionState().active, []);
+
+  // 3. Resubscribe A (id="3") -> in-flight
+  await advance(350);
+  await client.subscribe("tickers", "BTC-USDT-SWAP");
+  const resubId = frames[2].id;
+  assert.equal(client.getSubscriptionState().inFlight.length, 1);
+
+  // Replay ambiguous no-id and malformed/invalid-id subscribe success receipts (must never downgrade or consume id="3")
+  for (const invalidReceipt of [
+    { event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: null, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: "", event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: "   ", event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: ` ${resubId} `, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: Number(resubId), event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: {}, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: [resubId], event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: sub1Id, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+    { id: "999", event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } },
+  ]) {
+    sock.emit("message", JSON.stringify(invalidReceipt));
+    assert.deepEqual(client.getSubscriptionState().active, [], `Invalid OKX receipt must not confirm: ${JSON.stringify(invalidReceipt)}`);
+    assert.equal(client.getSubscriptionState().inFlight.length, 1, `Invalid OKX receipt must not consume in-flight id=${resubId}`);
+  }
+
+  // Real error 60012 for id="3" must match, clear in-flight, and schedule bounded backoff retry
+  sock.emit("message", JSON.stringify({ id: resubId, event: "error", code: "60012", msg: "Invalid request" }));
+  assert.deepEqual(client.getSubscriptionState().active, []);
+  assert.equal(client.getSubscriptionState().inFlight.length, 0);
+  assert.equal(client.getSubscriptionState().retrying.length, 1);
+
+  // Retry fires after 1000ms backoff and confirms with valid v5 ack
+  await advance(1050);
+  assert.equal(frames.length, 4);
+  const retryId = frames[3].id;
+  sock.emit("message", JSON.stringify({ id: retryId, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+  assert.deepEqual(client.getSubscriptionState().active, ["tickers:BTC-USDT-SWAP"]);
+  assert.equal(client.getSubscriptionState().retrying.length, 0);
+});
+
+test("Gate: strict unique target-set & type validation rejects duplicate batch items, wrong/non-array payloads, and malformed types", async (t) => {
+  const { client, frames, openConnection, advance } = createGateHarness(t, {
+    ackTimeoutMs: 5000,
+    minFrameIntervalMs: 300,
+  });
+  const sock = await openConnection();
+
+  // 1. Batch [BTC_USDT, ETH_USDT]: reject duplicates, missing items, extras, non-array & invalid element types
+  await client.subscribeTickersBatch(["BTC_USDT", "ETH_USDT"]);
+  const batchId = frames[0].id;
+  for (const badBatchMsg of [
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: ["BTC_USDT", "BTC_USDT"] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: ["BTC_USDT", "ETH_USDT", "BTC_USDT"] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: ["BTC_USDT"] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: [] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: ["BTC_USDT", "ETH_USDT", "SOL_USDT"] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: "BTC_USDT" },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: null },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: 123 },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: true },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: { contract: "BTC_USDT" } },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: [123, "ETH_USDT"] },
+    { id: batchId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" }, payload: ["", "ETH_USDT"] },
+    { id: String(batchId), channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" } },
+    { id: batchId + 0.5, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" } },
+    { id: batchId, channel: null, event: "subscribe", error: null, result: { status: "success" } },
+    { id: batchId, channel: "futures.tickers", event: 123, error: null, result: { status: "success" } },
+  ]) {
+    sock.emit("message", JSON.stringify(badBatchMsg));
+    assert.deepEqual(client.getSubscriptionState().active, [], `Malformed Gate batch receipt must be rejected: ${JSON.stringify(badBatchMsg)}`);
+    assert.equal(client.getSubscriptionState().inFlight.length, 1, "Malformed Gate batch receipt must not consume in-flight request");
+  }
+
+  // Valid matching unique payload array confirms both targets
+  sock.emit("message", JSON.stringify({
+    id: batchId, channel: "futures.tickers", event: "subscribe", error: null,
+    result: { status: "success" }, payload: ["ETH_USDT", "BTC_USDT"],
+  }));
+  assert.deepEqual(client.getSubscriptionState().active, ["futures.tickers:BTC_USDT", "futures.tickers:ETH_USDT"]);
+
+  // 2. Single target [SOL_USDT]: reject single string, wrong string, wrong array; accept standard payload-less v4 ack
+  await advance(350);
+  await client.subscribeTicker("SOL_USDT");
+  const solId = frames[1].id;
+  for (const badSinglePayload of ["SOL_USDT", "ETH_USDT", ["ETH_USDT"], ["SOL_USDT", "SOL_USDT"], null]) {
+    sock.emit("message", JSON.stringify({
+      id: solId, channel: "futures.tickers", event: "subscribe", error: null,
+      result: { status: "success" }, payload: badSinglePayload,
+    }));
+    assert.ok(!client.getSubscriptionState().active.includes("futures.tickers:SOL_USDT"), `Bad single payload must be rejected: ${JSON.stringify(badSinglePayload)}`);
+    assert.equal(client.getSubscriptionState().inFlight.length, 1);
+  }
+  sock.emit("message", JSON.stringify({
+    id: solId, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" },
+  }));
+  assert.deepEqual(client.getSubscriptionState().active, ["futures.tickers:BTC_USDT", "futures.tickers:ETH_USDT", "futures.tickers:SOL_USDT"]);
+});
+
+test("Three venues: late timed-out subscribe ack after confirmed unsubscribe does not emit duplicate UNSUBSCRIBE, while un-unsubscribed late ack cleans up once", async (t) => {
+  await t.test("Binance", async (st) => {
+    const { client, frames, openConnection, advance } = createBinanceHarness(st, { ackTimeoutMs: 5000, minFrameIntervalMs: 300 });
+    const sock = await openConnection();
+
+    await client.subscribeBatch([{ channel: "ticker", symbol: "BTCUSDT", callback: () => {} }]);
+    const sub1Id = frames[0].id;
+    await advance(5000);
+    await advance(100);
+    await client.unsubscribe("ticker", "BTCUSDT");
+    const unsubId = frames[1].id;
+    await advance(100);
+    sock.emit("message", JSON.stringify({ id: unsubId, result: null }));
+    await advance(300);
+    // Late timed-out SUBSCRIBE ack arrives twice AFTER confirmed UNSUBSCRIBE -> must NOT emit duplicate UNSUBSCRIBE
+    sock.emit("message", JSON.stringify({ id: sub1Id, result: null }));
+    sock.emit("message", JSON.stringify({ id: sub1Id, result: null }));
+    await advance(500);
+    assert.equal(frames.filter(f => f.method === "UNSUBSCRIBE").length, 1, "Binance must not resend UNSUBSCRIBE after confirmed unsubscribe");
+
+    // Un-unsubscribed case (current() flips false without sending UNSUBSCRIBE): late ack triggers exactly 1 paced cleanup
+    await advance(350);
+    let live = true;
+    await client.subscribeBatch([{ channel: "ticker", symbol: "ETHUSDT", callback: () => {} }], { current: () => live });
+    const ethSubId = frames[frames.length - 1].id;
+    await advance(5000);
+    live = false;
+    await advance(100);
+    assert.equal(frames.filter(f => f.method === "UNSUBSCRIBE" && f.params.includes("ethusdt@ticker")).length, 0);
+    sock.emit("message", JSON.stringify({ id: ethSubId, result: null }));
+    sock.emit("message", JSON.stringify({ id: ethSubId, result: null }));
+    await advance(400);
+    assert.equal(frames.filter(f => f.method === "UNSUBSCRIBE" && f.params.includes("ethusdt@ticker")).length, 1, "Un-unsubscribed late ack must emit exactly 1 cleanup UNSUBSCRIBE");
+  });
+
+  await t.test("OKX", async (st) => {
+    const { client, frames, openConnection, advance } = createOkxHarness(st, { ackTimeoutMs: 5000, minFrameIntervalMs: 300 });
+    const sock = await openConnection();
+
+    await client.subscribe("tickers", "BTC-USDT-SWAP");
+    const sub1Id = frames[0].id;
+    await advance(5000);
+    await advance(100);
+    await client.unsubscribe("tickers", "BTC-USDT-SWAP");
+    const unsubId = frames[1].id;
+    await advance(100);
+    sock.emit("message", JSON.stringify({ id: unsubId, event: "unsubscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+    await advance(300);
+    sock.emit("message", JSON.stringify({ id: sub1Id, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+    sock.emit("message", JSON.stringify({ id: sub1Id, event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }));
+    await advance(500);
+    assert.equal(frames.filter(f => f.op === "unsubscribe").length, 1, "OKX must not resend unsubscribe after confirmed unsubscribe");
+  });
+
+  await t.test("Gate", async (st) => {
+    const { client, frames, openConnection, advance } = createGateHarness(st, { ackTimeoutMs: 5000, minFrameIntervalMs: 300 });
+    const sock = await openConnection();
+
+    await client.subscribeTicker("BTC_USDT");
+    const sub1Id = frames[0].id;
+    await advance(5000);
+    await advance(100);
+    client.unsubscribeTicker("BTC_USDT");
+    await advance(40);
+    const unsubId = frames[1].id;
+    await advance(60);
+    sock.emit("message", JSON.stringify({ id: unsubId, channel: "futures.tickers", event: "unsubscribe", error: null, result: { status: "success" } }));
+    await advance(300);
+    sock.emit("message", JSON.stringify({ id: sub1Id, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" } }));
+    sock.emit("message", JSON.stringify({ id: sub1Id, channel: "futures.tickers", event: "subscribe", error: null, result: { status: "success" } }));
+    await advance(500);
+    assert.equal(frames.filter(f => f.event === "unsubscribe").length, 1, "Gate must not resend unsubscribe after confirmed unsubscribe");
+  });
+});
+
+test("Three venues: ordered retries execute deterministically through shared rate limiter and never revive cancelled demand", async (t) => {
+  await t.test("Binance", async (st) => {
+    const { client, frames, openConnection, advance } = createBinanceHarness(st, {
+      ackTimeoutMs: 5000,
+      ackRetryBaseMs: 1000,
+      ackRetryMaxMs: 4000,
+      minFrameIntervalMs: 300,
+    });
+    const sock = await openConnection();
+
+    await client.subscribeBatch([{ channel: "ticker", symbol: "BTCUSDT", callback: () => {} }]);
+    sock.emit("message", JSON.stringify({ id: frames[0].id, error: { code: -1, msg: "fail btc" } }));
+
+    await advance(400);
+    await client.subscribeBatch([{ channel: "ticker", symbol: "ETHUSDT", callback: () => {} }]);
+    sock.emit("message", JSON.stringify({ id: frames[1].id, error: { code: -1, msg: "fail eth" } }));
+
+    await advance(350);
+    await client.subscribeBatch([{ channel: "ticker", symbol: "SOLUSDT", callback: () => {} }]);
+    sock.emit("message", JSON.stringify({ id: frames[2].id, error: { code: -1, msg: "fail sol" } }));
+    await client.unsubscribe("ticker", "SOLUSDT");
+
+    await advance(1500);
+    const retries = frames.slice(3).filter(f => f.method === "SUBSCRIBE");
+    assert.deepEqual(retries.map(f => f.params), [["btcusdt@ticker"], ["ethusdt@ticker"]], "Binance retries must run in due order and omit cancelled SOL");
+    for (let i = 1; i < frames.length; i++) {
+      assert(frames[i].time - frames[i - 1].time >= 300, `Binance pacing violated between frame ${i - 1} and ${i}`);
+    }
+  });
+
+  await t.test("OKX", async (st) => {
+    const { client, frames, openConnection, advance } = createOkxHarness(st, {
+      ackTimeoutMs: 5000,
+      ackRetryBaseMs: 1000,
+      ackRetryMaxMs: 4000,
+      minFrameIntervalMs: 300,
+    });
+    const sock = await openConnection();
+
+    await client.subscribe("tickers", "BTC-USDT-SWAP");
+    sock.emit("message", JSON.stringify({ id: frames[0].id, event: "error", code: "60012", msg: "fail btc" }));
+
+    await advance(400);
+    await client.subscribe("tickers", "ETH-USDT-SWAP");
+    sock.emit("message", JSON.stringify({ id: frames[1].id, event: "error", code: "60012", msg: "fail eth" }));
+
+    await advance(350);
+    await client.subscribe("tickers", "SOL-USDT-SWAP");
+    sock.emit("message", JSON.stringify({ id: frames[2].id, event: "error", code: "60012", msg: "fail sol" }));
+    await client.unsubscribe("tickers", "SOL-USDT-SWAP");
+
+    await advance(1500);
+    const retries = frames.slice(3).filter(f => f.op === "subscribe");
+    assert.deepEqual(
+      retries.map(f => f.args.map(a => a.instId)),
+      [["BTC-USDT-SWAP"], ["ETH-USDT-SWAP"]],
+      "OKX retries must run in due order and omit cancelled SOL",
+    );
+    for (let i = 1; i < frames.length; i++) {
+      assert(frames[i].time - frames[i - 1].time >= 300, `OKX pacing violated between frame ${i - 1} and ${i}`);
+    }
+  });
+
+  await t.test("Gate", async (st) => {
+    const { client, frames, openConnection, advance } = createGateHarness(st, {
+      ackTimeoutMs: 5000,
+      ackRetryBaseMs: 1000,
+      ackRetryMaxMs: 4000,
+      minFrameIntervalMs: 300,
+    });
+    const sock = await openConnection();
+
+    await client.subscribeTicker("BTC_USDT");
+    sock.emit("message", JSON.stringify({ id: frames[0].id, channel: "futures.tickers", event: "subscribe", error: { code: 2, message: "fail btc" }, result: null }));
+
+    await advance(400);
+    await client.subscribeTicker("ETH_USDT");
+    sock.emit("message", JSON.stringify({ id: frames[1].id, channel: "futures.tickers", event: "subscribe", error: { code: 2, message: "fail eth" }, result: null }));
+
+    await advance(350);
+    await client.subscribeTicker("SOL_USDT");
+    sock.emit("message", JSON.stringify({ id: frames[2].id, channel: "futures.tickers", event: "subscribe", error: { code: 2, message: "fail sol" }, result: null }));
+    client.unsubscribeTicker("SOL_USDT");
+
+    await advance(1500);
+    const retries = frames.slice(3).filter(f => f.event === "subscribe");
+    assert.deepEqual(retries.map(f => f.payload), [["BTC_USDT"], ["ETH_USDT"]], "Gate retries must run in due order and omit cancelled SOL");
+    for (let i = 1; i < frames.length; i++) {
+      assert(frames[i].time - frames[i - 1].time >= 300, `Gate pacing violated between frame ${i - 1} and ${i}`);
+    }
+  });
+});

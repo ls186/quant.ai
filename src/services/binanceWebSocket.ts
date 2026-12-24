@@ -39,6 +39,7 @@ interface RetryEntry {
 
 interface TimedOutSubscribeRecord {
   streams: string[];
+  streamSeqs: Map<string, number>;
   generation: number;
 }
 
@@ -347,7 +348,7 @@ export class BinanceWebSocketClient {
         return;
       }
       // 中文注释：SUBSCRIBE/UNSUBSCRIBE 控制回执（成功 { result: null, id } 或错误 { id, error/code/... }）
-      if (typeof data?.id === "number" && Number.isInteger(data.id)) {
+      if (typeof data?.id === "number" && Number.isSafeInteger(data.id) && data.id > 0) {
         this.handleControlResponse(data, messageGeneration);
         return;
       }
@@ -361,7 +362,7 @@ export class BinanceWebSocketClient {
   private handleControlResponse(data: any, messageGeneration: number): void {
     if (messageGeneration !== this.generation) return;
     const reqId = data.id as number;
-    if (!Number.isInteger(reqId)) return;
+    if (!Number.isSafeInteger(reqId) || reqId <= 0) return;
 
     const hasResultNull = Object.prototype.hasOwnProperty.call(data, "result") && data.result === null;
     const hasErrorFields = data.error !== undefined || data.code !== undefined || data.msg !== undefined;
@@ -376,8 +377,14 @@ export class BinanceWebSocketClient {
           const desired = this.desiredStreams();
           const lateCleanup: string[] = [];
           for (const stream of timedOut.streams) {
-            if (!desired.has(stream) && !this.hasLatestInFlight(stream, "UNSUBSCRIBE")) {
+            // 仅当尚未发过更新控制帧（如尚未发/确认退订）且不再期望订阅时，才补发一次限速退订清理
+            if (
+              !desired.has(stream) &&
+              this.streamSeq.get(stream) === timedOut.streamSeqs.get(stream) &&
+              !this.hasLatestInFlight(stream, "UNSUBSCRIBE")
+            ) {
               this.activeStreams.delete(stream);
+              this.uncertainStreams.delete(stream);
               this.staleServerStreams.add(stream);
               lateCleanup.push(stream);
             }
@@ -455,7 +462,11 @@ export class BinanceWebSocketClient {
         const oldestKey = this.timedOutSubscribes.keys().next().value;
         if (oldestKey !== undefined) this.timedOutSubscribes.delete(oldestKey);
       }
-      this.timedOutSubscribes.set(req.id, { streams: [...req.streams], generation: req.generation });
+      this.timedOutSubscribes.set(req.id, {
+        streams: [...req.streams],
+        streamSeqs: new Map(req.streamSeqs),
+        generation: req.generation,
+      });
     }
 
     for (const stream of req.streams) {
@@ -546,8 +557,8 @@ export class BinanceWebSocketClient {
     if (expectedGeneration !== this.generation || !this.isWebSocketConnected()) return;
     const now = Date.now();
     const desired = this.desiredStreams();
-    const toSub: string[] = [];
-    const toUnsub: string[] = [];
+    const dueSub: Array<{ stream: string; dueAt: number }> = [];
+    const dueUnsub: Array<{ stream: string; dueAt: number }> = [];
 
     for (const [stream, entry] of this.retryState) {
       if (entry.generation !== expectedGeneration) {
@@ -563,14 +574,20 @@ export class BinanceWebSocketClient {
         continue;
       }
       if (entry.nextRetryAt <= now) {
+        const dueAt = entry.nextRetryAt;
         // 标记为正在重发，保留 attempts 计数以便持续失败时指数退避递增
         entry.nextRetryAt = Infinity;
-        if (entry.method === "SUBSCRIBE") toSub.push(stream);
-        else toUnsub.push(stream);
+        if (entry.method === "SUBSCRIBE") dueSub.push({ stream, dueAt });
+        else dueUnsub.push({ stream, dueAt });
       }
     }
 
     this.armRetryTimer();
+
+    const byOrder = (a: { stream: string; dueAt: number }, b: { stream: string; dueAt: number }) =>
+      a.dueAt - b.dueAt || a.stream.localeCompare(b.stream);
+    const toSub = dueSub.sort(byOrder).map(item => item.stream);
+    const toUnsub = dueUnsub.sort(byOrder).map(item => item.stream);
 
     if (toSub.length > 0) {
       void this.sendBatches("SUBSCRIBE", toSub, 20, this.minFrameIntervalMs).catch(err =>

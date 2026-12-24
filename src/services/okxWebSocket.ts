@@ -58,6 +58,7 @@ interface OkxRetryEntry {
 
 interface OkxTimedOutSubscribeRecord {
   keys: Set<string>;
+  keySeqs: Map<string, number>;
   generation: number;
 }
 
@@ -441,67 +442,70 @@ export class OkxWebSocketClient {
 
   private handleControlEvent(data: any, messageGeneration: number): void {
     if (messageGeneration !== this.generation) return;
+    // 严格校验请求 id：我方 OKX 控制请求均携带非空字符串 id，缺失或非法 id 一律拒收，严禁降级为无 id 模糊匹配
     const rawId = data.id;
-    const reqId =
-      (typeof rawId === "string" && rawId.trim() !== "") || typeof rawId === "number"
-        ? String(rawId).trim()
-        : null;
-    const rawChannel = typeof data.arg?.channel === "string" ? data.arg.channel.trim() : "";
-    const rawInstId =
-      typeof data.arg?.instId === "string" && data.arg.instId.trim() !== ""
-        ? data.arg.instId.trim()
-        : undefined;
-    const argKey = rawChannel ? this.getSubscriptionKey(rawChannel, rawInstId) : null;
+    if (typeof rawId !== "string" || rawId.trim() === "" || rawId !== rawId.trim()) {
+      logger.warn(`OKX 拒绝缺失或非法 id 的控制回执: event=${String(data.event)} id=${JSON.stringify(rawId)}`);
+      return;
+    }
+    const reqId = rawId;
+
+    const rawArg = data.arg;
+    let argKey: string | null = null;
+    if (rawArg !== undefined && rawArg !== null) {
+      if (typeof rawArg !== "object" || Array.isArray(rawArg)) {
+        logger.warn(`OKX 拒绝非法 arg 类型控制回执: id=${reqId} event=${String(data.event)}`);
+        return;
+      }
+      const rawChannel = typeof rawArg.channel === "string" ? rawArg.channel.trim() : "";
+      const hasInstId = Object.prototype.hasOwnProperty.call(rawArg, "instId") && rawArg.instId !== undefined;
+      const validInstId = !hasInstId || (typeof rawArg.instId === "string" && rawArg.instId.trim() !== "" && rawArg.instId === rawArg.instId.trim());
+      if (rawChannel && rawChannel === rawArg.channel && validInstId) {
+        argKey = this.getSubscriptionKey(rawChannel, hasInstId ? rawArg.instId : undefined);
+      }
+    }
+
     const eventOp: "subscribe" | "unsubscribe" | null =
       data.event === "subscribe" ? "subscribe" : data.event === "unsubscribe" ? "unsubscribe" : null;
     const isErrorEvent =
       data.event === "error" ||
       (data.code !== undefined && data.code !== null && String(data.code) !== "" && String(data.code) !== "0");
 
-    let req: OkxInFlightRequest | undefined;
-    if (reqId) {
-      req = this.inFlightRequests.get(reqId);
-      if (!req) {
-        const timedOut = this.timedOutSubscribes.get(reqId);
-        if (timedOut && timedOut.generation === this.generation && !isErrorEvent && eventOp === "subscribe" && argKey && timedOut.keys.has(argKey)) {
-          timedOut.keys.delete(argKey);
-          if (timedOut.keys.size === 0) this.timedOutSubscribes.delete(reqId);
-          const desired = this.getDesiredChannels();
-          if (!desired.has(argKey) && !this.hasLatestInFlight(argKey, "unsubscribe")) {
-            this.activeChannels.delete(argKey);
-            this.staleServerChannels.add(argKey);
-            if (this.isWebSocketConnected()) {
-              void this.sendControlBatches("unsubscribe", [argKey], 20, this.minFrameIntervalMs).catch(err =>
-                logger.warn("OKX 迟到回执清理多余订阅失败", err),
-              );
-            }
+    const req = this.inFlightRequests.get(reqId);
+    if (!req) {
+      const timedOut = this.timedOutSubscribes.get(reqId);
+      if (timedOut && timedOut.generation === this.generation && !isErrorEvent && eventOp === "subscribe" && argKey && timedOut.keys.has(argKey)) {
+        timedOut.keys.delete(argKey);
+        if (timedOut.keys.size === 0) this.timedOutSubscribes.delete(reqId);
+        const desired = this.getDesiredChannels();
+        // 仅当尚未发过更新控制帧（例如尚未发/确认退订）且不再期望订阅时，才补发一次限速退订清理
+        if (
+          !desired.has(argKey) &&
+          this.channelSeq.get(argKey) === timedOut.keySeqs.get(argKey) &&
+          !this.hasLatestInFlight(argKey, "unsubscribe")
+        ) {
+          this.activeChannels.delete(argKey);
+          this.uncertainChannels.delete(argKey);
+          this.staleServerChannels.add(argKey);
+          if (this.isWebSocketConnected()) {
+            void this.sendControlBatches("unsubscribe", [argKey], 20, this.minFrameIntervalMs).catch(err =>
+              logger.warn("OKX 迟到回执清理多余订阅失败", err),
+            );
           }
-        } else {
-          logger.debug(`OKX 忽略重复或未知控制回执: id=${reqId} event=${data.event}`);
         }
-        return;
+      } else {
+        logger.debug(`OKX 忽略重复或未知控制回执: id=${reqId} event=${data.event}`);
       }
-    } else if (argKey) {
-      // 无 id 回执仅在精确命中唯一同操作在途请求时放行，存在歧义一律拒收
-      const matches: OkxInFlightRequest[] = [];
-      for (const candidate of this.inFlightRequests.values()) {
-        if (candidate.generation !== this.generation) continue;
-        if (eventOp && candidate.op !== eventOp) continue;
-        if (candidate.remainingKeys.has(argKey)) {
-          matches.push(candidate);
-        }
-      }
-      if (matches.length === 1) {
-        req = matches[0];
-      }
-    } else if (isErrorEvent && this.inFlightRequests.size === 1) {
-      const only = [...this.inFlightRequests.values()][0];
-      if (!eventOp || only.op === eventOp) req = only;
+      return;
     }
 
-    if (!req || req.generation !== this.generation) return;
+    if (req.generation !== this.generation) {
+      clearTimeout(req.timer);
+      this.inFlightRequests.delete(req.id);
+      return;
+    }
 
-    // 严格校验操作类型一致：反向操作（如 unsubscribe 响应 subscribe 请求）一律拒收
+    // 严格校验操作类型一致：反向操作（如 unsubscribe 响应 subscribe 请求）一律拒收，不消费在途请求
     if (eventOp && eventOp !== req.op) {
       logger.warn(`OKX 拒绝反向操作回执: reqOp=${req.op} event=${eventOp} id=${req.id} arg=${argKey ?? "<missing>"}`);
       return;
@@ -517,7 +521,7 @@ export class OkxWebSocketClient {
 
     const targetKeys = argKey
       ? (req.remainingKeys.has(argKey) ? [argKey] : [])
-      : (isErrorEvent && reqId ? [...req.remainingKeys] : []);
+      : (isErrorEvent ? [...req.remainingKeys] : []);
 
     if (!targetKeys.length) {
       logger.debug(`OKX 忽略重复或不匹配控制回执: id=${req.id} key=${argKey ?? "<missing>"}`);
@@ -590,7 +594,11 @@ export class OkxWebSocketClient {
         const oldestKey = this.timedOutSubscribes.keys().next().value;
         if (oldestKey !== undefined) this.timedOutSubscribes.delete(oldestKey);
       }
-      this.timedOutSubscribes.set(req.id, { keys: new Set(keys), generation: req.generation });
+      this.timedOutSubscribes.set(req.id, {
+        keys: new Set(keys),
+        keySeqs: new Map(req.keySeqs),
+        generation: req.generation,
+      });
     }
 
     for (const key of keys) {
@@ -674,8 +682,8 @@ export class OkxWebSocketClient {
     if (expectedGeneration !== this.generation || !this.isWebSocketConnected()) return;
     const now = Date.now();
     const desired = this.getDesiredChannels();
-    const toSub: string[] = [];
-    const toUnsub: string[] = [];
+    const dueSub: Array<{ key: string; dueAt: number }> = [];
+    const dueUnsub: Array<{ key: string; dueAt: number }> = [];
 
     for (const [key, entry] of this.retryState) {
       if (entry.generation !== expectedGeneration) {
@@ -691,13 +699,19 @@ export class OkxWebSocketClient {
         continue;
       }
       if (entry.nextRetryAt <= now) {
+        const dueAt = entry.nextRetryAt;
         entry.nextRetryAt = Infinity;
-        if (entry.op === "subscribe") toSub.push(key);
-        else toUnsub.push(key);
+        if (entry.op === "subscribe") dueSub.push({ key, dueAt });
+        else dueUnsub.push({ key, dueAt });
       }
     }
 
     this.armRetryTimer();
+
+    const byOrder = (a: { key: string; dueAt: number }, b: { key: string; dueAt: number }) =>
+      a.dueAt - b.dueAt || a.key.localeCompare(b.key);
+    const toSub = dueSub.sort(byOrder).map(item => item.key);
+    const toUnsub = dueUnsub.sort(byOrder).map(item => item.key);
 
     if (toSub.length > 0) {
       void this.sendControlBatches("subscribe", toSub, 20, this.minFrameIntervalMs).catch(err =>
@@ -1213,4 +1227,3 @@ export function closeOkxWebSocketClient(): void {
     wsClientInstance = null;
   }
 }
-

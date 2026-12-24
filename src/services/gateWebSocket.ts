@@ -38,6 +38,7 @@ interface GateRetryEntry {
 interface GateTimedOutSubscribeRecord {
   channel: string;
   keys: string[];
+  keySeqs: Map<string, number>;
   generation: number;
 }
 
@@ -280,25 +281,44 @@ export class GateWebSocketClient {
     }
   }
 
+  private isValidMatchingPayload(payload: unknown, channel: string, expectedKeys: string[]): boolean {
+    if (!Array.isArray(payload)) return false;
+    const expectedContracts = new Set(expectedKeys.map(k => k.slice(channel.length + 1)));
+    if (payload.length !== expectedContracts.size) return false;
+    const seen = new Set<string>();
+    for (const item of payload) {
+      if (typeof item !== "string" || item.trim() === "" || item !== item.trim()) return false;
+      if (!expectedContracts.has(item)) return false;
+      if (seen.has(item)) return false;
+      seen.add(item);
+    }
+    return seen.size === expectedContracts.size;
+  }
+
   private handleControlResponse(msg: any, messageGeneration: number): void {
     if (messageGeneration !== this.generation) return;
-    // 严格要求合法整数 id 精确匹配，严禁无 id 按同频道 FIFO 误确认
-    const reqId = typeof msg.id === "number" && Number.isInteger(msg.id) ? msg.id : null;
+    // 严格要求合法正安全整数 id 精确匹配，严禁无 id 或非法 id 模糊匹配
+    const reqId = typeof msg.id === "number" && Number.isSafeInteger(msg.id) && msg.id > 0 ? msg.id : null;
     if (reqId === null) {
-      if (msg.error) logger.warn("Gate 公共 WS 返回无 id 错误:", msg.error);
-      else logger.warn("Gate 公共 WS 拒绝无 id 控制回执:", { channel: msg.channel, event: msg.event });
+      if (msg.error !== undefined && msg.error !== null) logger.warn("Gate 公共 WS 返回无 id 或非法 id 错误:", msg.error);
+      else logger.warn("Gate 公共 WS 拒绝无 id 或非法 id 控制回执:", { channel: msg.channel, event: msg.event, id: msg.id });
       return;
     }
 
     const respEvent: "subscribe" | "unsubscribe" | null =
       msg.event === "subscribe" ? "subscribe" : msg.event === "unsubscribe" ? "unsubscribe" : null;
-    const respChannel = typeof msg.channel === "string" && msg.channel.trim() !== "" ? msg.channel.trim() : null;
+    const respChannel =
+      typeof msg.channel === "string" && msg.channel.trim() !== "" && msg.channel === msg.channel.trim()
+        ? msg.channel
+        : null;
+    const hasError = msg.error !== undefined && msg.error !== null;
     const isValidSuccessResult =
-      !msg.error &&
+      !hasError &&
       msg.result !== null &&
       typeof msg.result === "object" &&
       !Array.isArray(msg.result) &&
       msg.result.status === "success";
+    const hasPayloadField = Object.prototype.hasOwnProperty.call(msg, "payload") && msg.payload !== undefined;
 
     const req = this.inFlightRequests.get(reqId);
     if (!req) {
@@ -308,14 +328,21 @@ export class GateWebSocketClient {
           timedOut.generation === this.generation &&
           respEvent === "subscribe" &&
           respChannel === timedOut.channel &&
-          isValidSuccessResult
+          isValidSuccessResult &&
+          (!hasPayloadField || this.isValidMatchingPayload(msg.payload, timedOut.channel, timedOut.keys))
         ) {
           this.timedOutSubscribes.delete(reqId);
           const lateCleanup: string[] = [];
           for (const key of timedOut.keys) {
-            if (!this.desiredChannels.has(key) && !this.hasLatestInFlight(key, "unsubscribe")) {
+            // 仅当尚未发过更新控制帧（例如尚未发/确认退订）且不再期望订阅时，才补发一次限速退订清理
+            if (
+              !this.desiredChannels.has(key) &&
+              this.channelSeq.get(key) === timedOut.keySeqs.get(key) &&
+              !this.hasLatestInFlight(key, "unsubscribe")
+            ) {
               const contract = key.slice(timedOut.channel.length + 1);
               this.activeChannels.delete(key);
+              this.uncertainChannels.delete(key);
               this.staleServerChannels.set(key, { channel: timedOut.channel, contract });
               lateCleanup.push(contract);
             }
@@ -347,15 +374,10 @@ export class GateWebSocketClient {
       logger.warn(`Gate 拒绝错频道回执: reqChannel=${req.channel} respChannel=${String(msg.channel)} id=${req.id}`);
       return;
     }
-    if (Array.isArray(msg.payload)) {
-      const expectedContracts = new Set(req.keys.map(k => k.slice(req.channel.length + 1)));
-      if (
-        msg.payload.length !== expectedContracts.size ||
-        !msg.payload.every((c: unknown) => typeof c === "string" && expectedContracts.has(c))
-      ) {
-        logger.warn(`Gate 拒绝错目标 payload 回执: id=${req.id} channel=${req.channel}`);
-        return;
-      }
+    // 严格校验 payload：若携带 payload 字段，必须为无重复且与目标唯一集合双向相等的字符串数组；异常类型/重复/缺项/多余项一律拒收不消费在途请求
+    if (hasPayloadField && !this.isValidMatchingPayload(msg.payload, req.channel, req.keys)) {
+      logger.warn(`Gate 拒绝异常或目标不匹配 payload 回执: id=${req.id} channel=${req.channel}`);
+      return;
     }
 
     clearTimeout(req.timer);
@@ -420,7 +442,12 @@ export class GateWebSocketClient {
         const oldestKey = this.timedOutSubscribes.keys().next().value;
         if (oldestKey !== undefined) this.timedOutSubscribes.delete(oldestKey);
       }
-      this.timedOutSubscribes.set(req.id, { channel: req.channel, keys: [...req.keys], generation: req.generation });
+      this.timedOutSubscribes.set(req.id, {
+        channel: req.channel,
+        keys: [...req.keys],
+        keySeqs: new Map(req.keySeqs),
+        generation: req.generation,
+      });
     }
 
     for (const key of req.keys) {
@@ -506,8 +533,8 @@ export class GateWebSocketClient {
     this.retryTimer = null;
     if (expectedGeneration !== this.generation || !this.isWebSocketConnected()) return;
     const now = Date.now();
-    const toSub = new Map<string, string[]>();
-    const toUnsub = new Map<string, string[]>();
+    const dueSub = new Map<string, Array<{ contract: string; dueAt: number }>>();
+    const dueUnsub = new Map<string, Array<{ contract: string; dueAt: number }>>();
 
     for (const [key, entry] of this.retryState) {
       if (entry.generation !== expectedGeneration) {
@@ -523,23 +550,29 @@ export class GateWebSocketClient {
         continue;
       }
       if (entry.nextRetryAt <= now) {
+        const dueAt = entry.nextRetryAt;
         entry.nextRetryAt = Infinity;
         const contract = key.slice(entry.channel.length + 1);
-        const target = entry.event === "subscribe" ? toSub : toUnsub;
+        const target = entry.event === "subscribe" ? dueSub : dueUnsub;
         const list = target.get(entry.channel) ?? [];
-        list.push(contract);
+        list.push({ contract, dueAt });
         target.set(entry.channel, list);
       }
     }
 
     this.armRetryTimer();
 
-    for (const [channel, contracts] of toSub) {
+    const byOrder = (a: { contract: string; dueAt: number }, b: { contract: string; dueAt: number }) =>
+      a.dueAt - b.dueAt || a.contract.localeCompare(b.contract);
+
+    for (const [channel, items] of dueSub) {
+      const contracts = items.sort(byOrder).map(item => item.contract);
       void this.sendControlBatches(channel, "subscribe", contracts, 20, this.minFrameIntervalMs).catch(err =>
         logger.warn("Gate 退避重订阅失败", err),
       );
     }
-    for (const [channel, contracts] of toUnsub) {
+    for (const [channel, items] of dueUnsub) {
+      const contracts = items.sort(byOrder).map(item => item.contract);
       void this.sendControlBatches(channel, "unsubscribe", contracts, 20, this.minFrameIntervalMs).catch(err =>
         logger.warn("Gate 退避退订失败", err),
       );
