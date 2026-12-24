@@ -177,9 +177,12 @@ function assertGateTradingEnabled(info: any) {
     throw new TradingInstrumentUnavailableError("Gate contract unavailable: " + info.name);
 }
 
-// Each request owns a different object. A pending or rejected read has no verified data.
-type GateSpecRead = { data?: ReturnType<typeof verifiedGateContract>; ts?: number };
-type GatePositionSnapshot = { seq: number; revision: number; ok: true; data: any[]; ts: number };
+// Keep request identity across state changes so even an expired read fences older generations.
+type GateSpecRead = {
+  result: { state: "pending" | "rejected" | "expired" }
+    | { state: "verified"; data: ReturnType<typeof verifiedGateContract>; ts: number };
+};
+type GatePositionSnapshot = { seq: number; revision: number; ok: true; data: any[]; ts: number; specDeadline: number };
 
 export class GateClient {
   readonly capabilities = getExchangeCapabilities("gate");
@@ -553,7 +556,7 @@ export class GateClient {
   }
 
   private assertPreparationFresh(prepared: { contract: string; specRead: GateSpecRead; requestedAt: number; generation: number }): void {
-    if (!prepared.specRead?.data || this.contractInfoCache.get(prepared.contract) !== prepared.specRead)
+    if (!this.currentSpec(prepared.contract, prepared.specRead))
       throw new OrderNotSubmittedError("Gate contract preparation superseded");
     const age = Date.now() - prepared.requestedAt;
     if (prepared.generation !== this.preparationGeneration || age < 0 || age >= GATE_PREPARATION_MAX_AGE_MS) {
@@ -963,10 +966,18 @@ export class GateClient {
   }
 
   private currentSpec(contract: string, read?: GateSpecRead) {
-    if (!read?.data || read.ts === undefined || read.data.name !== contract || this.contractInfoCache.get(contract) !== read)
-      return undefined;
-    const age = Date.now() - read.ts;
-    return age >= 0 && age < GATE_CONTRACT_INFO_TTL_MS ? read.data : undefined;
+    if (read?.result.state !== "verified" || this.contractInfoCache.get(contract) !== read) return undefined;
+    const { ts, data } = read.result;
+    const age = Date.now() - ts;
+    if (data.name !== contract || !Number.isFinite(age) || age < 0) {
+      read.result = { state: "rejected" };
+    } else if (age >= GATE_CONTRACT_INFO_TTL_MS) {
+      // Never reuse stale specifications, even if the clock subsequently moves backwards.
+      read.result = { state: "expired" };
+    } else {
+      return data;
+    }
+    return undefined;
   }
 
   private clearContractPositions(contract: string) {
@@ -982,16 +993,20 @@ export class GateClient {
     const cached = this.currentSpec(contract, this.contractInfoCache.get(contract));
     if (!bypassCache && cached) return structuredClone(cached);
 
-    const read: GateSpecRead = {};
+    const read: GateSpecRead = { result: { state: "pending" } };
     this.contractInfoCache.set(contract, read);
     this.clearContractPositions(contract);
-    const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
-    if (this.contractInfoCache.get(contract) !== read) throw new Error("Superseded Gate contract specification");
-    // Only a verified, current response can make the generation usable. A failure leaves it blocked.
-    read.data = verifiedGateContract(raw, contract);
-    read.ts = Date.now();
-    this.clearContractPositions(contract);
-    return structuredClone(read.data);
+    try {
+      const raw = await this.request("GET", `/futures/${this.settle}/contracts/${encodeURIComponent(contract)}`);
+      if (this.contractInfoCache.get(contract) !== read) throw new Error("Superseded Gate contract specification");
+      const data = verifiedGateContract(raw, contract);
+      read.result = { state: "verified", data, ts: Date.now() };
+      this.clearContractPositions(contract);
+      return structuredClone(data);
+    } catch (error) {
+      read.result = { state: "rejected" };
+      throw error;
+    }
   }
 
   async getAllContracts(): Promise<any[]> {
@@ -1062,7 +1077,7 @@ export class GateClient {
       const age = Date.now() - snapshot.ts;
       return snapshot === this.positionsCache && snapshot === this.positionsLatestOutcome &&
         snapshot.revision === (this.positionsRevision ?? 0) && snapshot.seq === this.positionsReadSequence &&
-        age >= 0 && age < (this.positionsCacheTtlMs ?? 1500);
+        age >= 0 && age < (this.positionsCacheTtlMs ?? 1500) && Date.now() < snapshot.specDeadline;
     };
     // Check after each caller's final await. A write or refresh may have intervened since publication.
     const deliver = (snapshot: GatePositionSnapshot) => {
@@ -1079,6 +1094,7 @@ export class GateClient {
 
     const task = (async () => {
       let activePositions: any[];
+      let specDeadline = Infinity;
       try {
         let rows: any[];
         if (typeof this.futuresApi?.listPositions === "function") {
@@ -1146,6 +1162,9 @@ export class GateClient {
           .map(({ raw: p, contract, sizeNum, leverageNum, crossLimitNum }) => {
             const cached = this.contractInfoCache?.get(contract);
             const info = this.currentSpec(contract, cached);
+            if (cached?.result.state === "verified") {
+              specDeadline = Math.min(specDeadline, cached.result.ts + GATE_CONTRACT_INFO_TTL_MS);
+            }
             const rawLev = leverageNum ?? 0;
             const crossLimit = crossLimitNum ?? 0;
             const effectiveLev = rawLev === 0 && crossLimit > 0 ? crossLimit : (rawLev > 0 ? rawLev : 1);
@@ -1161,7 +1180,8 @@ export class GateClient {
             const entryPrice = String(p.entry_price ?? p.entryPrice ?? "0") || "0";
             const markPrice = optionalExchangeDecimal(p.mark_price ?? p.markPrice, "Gate mark price");
             const exposure = positionExposure("gate", sizeNum, p, info);
-            if (cached && !info) exposure.invalid = true;
+            // Only a naturally expired spec may be ignored for a new, independently priced row.
+            if (cached && !info && cached.result.state !== "expired") exposure.invalid = true;
             bindGateExposure(exposure, () =>
               this.contractInfoCache?.get(contract) === cached && (!cached || this.currentSpec(contract, cached) === info)
               && revision === (this.positionsRevision ?? 0) && sequence === this.positionsReadSequence
@@ -1211,7 +1231,7 @@ export class GateClient {
         throw new PositionSnapshotInvalidatedError("Gate 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓");
       }
 
-      const snapshot: GatePositionSnapshot = { seq: sequence, revision, ok: true, data: activePositions, ts: Date.now() };
+      const snapshot: GatePositionSnapshot = { seq: sequence, revision, ok: true, data: activePositions, ts: Date.now(), specDeadline };
       this.positionsCache = snapshot;
       this.positionsLatestOutcome = snapshot;
       return snapshot;

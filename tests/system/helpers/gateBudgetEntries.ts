@@ -12,7 +12,8 @@ import { openPositionTool } from "../../../src/tools/trading/tradeExecution";
 import { clearRuntimeConfigOverrides, setRuntimeConfigOverrides } from "../../../src/utils/runtimeConfig";
 import type { Client } from "@libsql/client";
 
-async function checkGateBudgetEntries(db: Client) {
+async function checkGateBudgetEntries(db: Client, expired = false) {
+  const expected = expired ? "cross_engine_side_notional_cap" : "cross_engine_positions_read_failed";
   const env = { EXCHANGE: "gate", GATE_USE_TESTNET: "true", GATE_API_KEY: "offline", GATE_API_SECRET: "offline",
     TRADING_SYMBOLS: "BTC,ETH,SOL", SYMBOL_BLACKLIST: "" };
   const prior = Object.keys(env).map(key => [key, process.env[key]] as const);
@@ -23,7 +24,7 @@ async function checkGateBudgetEntries(db: Client) {
     name: symbol + "_USDT", symbol: symbol + "USDT", status: "TRADING", state: "live", quoteAsset: "USDT",
     marginAsset: "USDT", contractType: "PERPETUAL", network: "testnet",
   }));
-  setRuntimeConfigOverrides({ EXECUTION_MARKET_GATE_ENABLED: "false", ENABLE_REGIME_GATE: "false" });
+  setRuntimeConfigOverrides({ CRYPTO_GLOBAL_MAX_NET_SIDE_NOTIONAL_MULT: "0.2", EXECUTION_MARKET_GATE_ENABLED: "false", ENABLE_REGIME_GATE: "false" });
   try {
     const client = createExchangeClient() as GateClient;
     assert.ok(client instanceof GateClient);
@@ -35,7 +36,7 @@ async function checkGateBudgetEntries(db: Client) {
       if (method !== "GET") { sends++; throw Error("unexpected write " + path); }
       if (path.endsWith("/accounts")) return { total: "1000", available: "900", unrealised_pnl: "0", in_dual_mode: true };
       if (path.endsWith("/positions")) return [{ ...held, contract: "BTC_USDT" }, { ...held, contract: "SOL_USDT" }];
-      if (path.endsWith("/contracts/SOL_USDT")) return { ...spec("SOL_USDT"), quantoMultiplier: "0.1" };
+      if (!expired && path.endsWith("/contracts/SOL_USDT")) return { ...spec("SOL_USDT"), quantoMultiplier: "0.1" };
       if (path.includes("/contracts/")) return spec(path.split("/").at(-1)!);
       if (path.endsWith("/contracts")) return ["BTC_USDT", "ETH_USDT", "SOL_USDT"].map(spec);
       throw Error("unmocked Gate read " + path);
@@ -54,7 +55,15 @@ async function checkGateBudgetEntries(db: Client) {
       getExecutionFills: async () => [{ id: "gate-fill", orderId: "gate-entry", contract: "BTC_USDT", side: "buy", positionSide: "long",
         price: 100, quantity: 1, fee: 0.05, feeCurrency: "USDT", realizedPnl: 0, timestamp: Date.parse("2026-01-01T00:00:00Z") }],
     });
-    await assert.rejects(client.getContractInfo("SOL_USDT", true), /conflicting Gate/);
+    if (expired) {
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() - 60001;
+        await client.getContractInfo("SOL_USDT", true);
+      } finally { Date.now = realNow; }
+    } else {
+      await assert.rejects(client.getContractInfo("SOL_USDT", true), /conflicting Gate/);
+    }
     await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon)
       VALUES('gate-r3-add','gate','BTC','long',1,100,100,50,0,2,'gate-entry','2026-01-01T00:00:00Z','medium_term','medium_term'),
       ('gate-r3-sol','gate','SOL','long',1,100,100,50,0,2,'gate-sol','2026-01-01T00:00:00Z','medium_term','medium_term')`);
@@ -64,7 +73,11 @@ async function checkGateBudgetEntries(db: Client) {
     const budget = await assertCryptoCrossEngineRiskBudget({ db, client, symbol: "ETH", side: "long", channel: "multi_quant",
       requiredMarginUsdt: 40, notionalUsdt: 80 });
     assert.equal(budget.allowed, false);
-    assert.equal(budget.reasonCode, "cross_engine_positions_read_failed");
+    assert.equal(budget.reasonCode, expected);
+    if (expired) {
+      assert.equal(budget.metrics.sameSideNotional, 200);
+      assert.equal(budget.metrics.existingCryptoMargin, 100);
+    }
     const gtx = await placeLlmRestingLimitOrder({ ...order, limitPrice: 99, stopLoss: 96, ttlMinutes: 20,
       bypassFeatureGate: true, allowExistingPositionAdd: true, intentNote: "gate-check" }, { db, client });
     const keltner = await executeMidTerm4hKeltnerEntry({ symbol: "ETH",
@@ -75,7 +88,13 @@ async function checkGateBudgetEntries(db: Client) {
     const opened = await openPositionTool.execute!({ ...order, stopLoss: 95, source: "manual", intentNote: "offline" } as any, {} as any);
     for (const [entry, result] of Object.entries({ gtx, keltner, manual, opened }) as [string, any][]) {
       assert.equal(result.success, false, entry);
-      assert.equal(result.reasonCode, "cross_engine_positions_read_failed", entry + JSON.stringify(result));
+      if (expired && entry === "opened") {
+        // The open tool wraps the side cap in its generic execution error.
+        assert.equal(result.reasonCode, "open_execution_error");
+        assert.match(result.error, /manual_open.*long.*272\.00U.*200\.00U/);
+      } else {
+        assert.equal(result.reasonCode, expected, entry + JSON.stringify(result));
+      }
     }
     assert.equal(sends, 0);
   } finally {
@@ -83,7 +102,7 @@ async function checkGateBudgetEntries(db: Client) {
     await db.execute("DELETE FROM positions WHERE position_uid IN ('gate-r3-add','gate-r3-sol')");
     GateClient.prototype.getAllContracts = catalog;
     resetExchangeClient();
-    clearRuntimeConfigOverrides(["EXECUTION_MARKET_GATE_ENABLED", "ENABLE_REGIME_GATE"]);
+    clearRuntimeConfigOverrides(["CRYPTO_GLOBAL_MAX_NET_SIDE_NOTIONAL_MULT", "EXECUTION_MARKET_GATE_ENABLED", "ENABLE_REGIME_GATE"]);
     for (const [key, value] of prior) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
@@ -94,6 +113,8 @@ await quantDb.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(quantDb);
 await initRestingLimitOrdersStorage(quantDb);
 await quantDb.execute("INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent) VALUES ('2026-01-01T00:00:00Z',1000,1000,0,0,0)");
+await checkGateBudgetEntries(quantDb, true);
+console.log("PASS Gate expired metadata preserves native exposure across five capped entries with zero sends");
 await checkGateBudgetEntries(quantDb);
 console.log("PASS Gate conflicting multiplier blocks all five entry paths with zero sends");
 process.exit(0);

@@ -840,23 +840,108 @@ async function main() {
       order_size_min: "1", order_size_max: "10000" };
     const heldGate = { contract: btc, size: "5", mark_price: "50000", margin: "50", mode: "dual_long", leverage: "10" };
     const orderGate = { contract: btc, size: 1, price: 50000, expectedLeverage: 10, tif: "ioc" };
-    function gateChain(spec: (contract: string, n: number) => unknown) {
+    function gateChain(spec: (contract: string, n: number) => unknown, positions: () => unknown[] = () => [heldGate]) {
       const client = makeGateWithRows(() => [heldGate]);
       let requests = 0;
       (client as any).request = async (_method: string, path: string) => {
         if (path.endsWith("/accounts")) return { currency: "USDT", total: "1000", available: "900", unrealised_pnl: "0", in_dual_mode: true };
         if (path.includes("/dual_comp/positions/")) return [{ contract: btc, leverage: "0", cross_leverage_limit: "10" }];
-        if (path.endsWith("/positions")) return [heldGate];
+        if (path.endsWith("/positions")) return positions();
         assert.match(path, /\/contracts\//);
         return spec(path.split("/").at(-1)!, ++requests);
       };
       return { client, requests: () => requests };
     }
-    const oldSpec = { ...specGate, quanto_multiplier: "0.0002" };
-    const wrongSpec = { ...specGate, name: "ETH_USDT" };
     const snapshotBudget = (client: GateClient, positionsSnapshot: any[], dbClient = db) =>
       assertCryptoCrossEngineRiskBudget({ db: dbClient, client, accountSnapshot: account, positionsSnapshot,
         symbol: "ETH", side: "long", channel: "multi_quant", requiredMarginUsdt: 30, notionalUsdt: 1600 });
+    // A fresh native value is independent of an expired specification. A previously
+    // delivered valuation must still fail as soon as its own specification expires.
+    for (const mark_price of [undefined, "50000"]) {
+      const native = { ...heldGate, mark_price, value: "500" };
+      let row: Record<string, unknown> = native;
+      const chain = gateChain(() => specGate, () => [row]);
+      const { client } = chain;
+      const realNow = Date.now;
+      const start = realNow();
+      let age = 0;
+      Date.now = () => start + age;
+      try {
+        const checkNative = async () => {
+          for (const additional of [300, 1500, 1600]) {
+            const result = await budgetFor(client, additional);
+            const label = JSON.stringify({ mark_price, age, additional, result });
+            assert.equal(result.metrics.sameSideNotional, 500, label);
+            assert.equal(result.metrics.existingCryptoMargin, 50, label);
+            assert.equal(result.allowed, additional <= 1500, label);
+            if (additional > 1500) assert.equal(result.reasonCode, "cross_engine_side_notional_cap", label);
+          }
+          count();
+        };
+        await checkNative();
+        assert.equal(chain.requests(), 0);
+        await client.getContractInfo(btc);
+        age = 59999;
+        await checkNative();
+        const old = await client.getPositions();
+        assert.equal(old[0].exposure.basePerUnit, 0.002);
+        age = 60000;
+        assert.equal((await snapshotBudget(client, old)).reasonCode, "cross_engine_positions_read_failed");
+        const current = await client.getPositions();
+        assert.equal(current[0].exposure.basePerUnit, null);
+        assert.equal(current[0].exposure.source, "value");
+        assert.equal((await snapshotBudget(client, current)).reasonCode, "cross_engine_side_notional_cap");
+        for (age of [60000, 60001, 3600000]) await checkNative();
+        assert.equal(chain.requests(), 1, "no implicit metadata calls from positions or budget");
+        for (row of [
+          { ...native, value: undefined },
+          { ...native, value: "500junk" },
+          { ...native, quanto_multiplier: "0.002", quantoMultiplier: "0.0002" },
+          { ...native, mark_price: "50000", quanto_multiplier: "0.0002" },
+        ]) {
+          assert.equal((await budgetFor(client)).reasonCode, "cross_engine_positions_read_failed");
+        }
+        row = heldGate;
+        assert.equal((await budgetFor(client)).reasonCode, "cross_engine_positions_read_failed");
+        await client.getContractInfo(btc);
+        assert.equal(chain.requests(), 2);
+        assert.equal((await budgetFor(client)).metrics.sameSideNotional, 500);
+        assert.equal((await budgetFor(client, 1600)).reasonCode, "cross_engine_side_notional_cap");
+        count();
+      } finally { Date.now = realNow; }
+    }
+    {
+      const realNow = Date.now;
+      let clock = realNow();
+      Date.now = () => clock;
+      try {
+        const pending = createDeferred<unknown>();
+        const chain = gateChain((contract, n) => n === 2 ? pending.promise : { ...specGate, name: contract },
+          () => [{ ...heldGate, value: "500" }]);
+        const { client } = chain;
+        await client.getContractInfo(btc);
+        clock += 60001;
+        const nativeSnapshot = await client.getPositions();
+        assert.equal((await snapshotBudget(client, nativeSnapshot)).metrics.sameSideNotional, 500);
+        const refresh = client.getContractInfo(btc);
+        assert.equal((await snapshotBudget(client, nativeSnapshot)).reasonCode, "cross_engine_positions_read_failed");
+        await client.getContractInfo("ETH_USDT", true);
+        assert.equal((await budgetFor(client)).reasonCode, "cross_engine_positions_read_failed");
+        clock += 3600000;
+        assert.equal((await budgetFor(client)).reasonCode, "cross_engine_positions_read_failed");
+        pending.resolve({ ...specGate, name: "ETH_USDT" });
+        await assert.rejects(refresh, /identity/);
+        clock += 3600000;
+        assert.equal((await budgetFor(client)).reasonCode, "cross_engine_positions_read_failed");
+        await client.getContractInfo(btc);
+        assert.equal((await budgetFor(client)).allowed, true);
+        assert.equal((await snapshotBudget(client, nativeSnapshot)).reasonCode, "cross_engine_positions_read_failed");
+        count();
+      } finally { Date.now = realNow; }
+    }
+    const oldSpec = { ...specGate, quanto_multiplier: "0.0002" };
+    const wrongSpec = { ...specGate, name: "ETH_USDT" };
+
     {
       const chain = gateChain(() => specGate);
       const cap = await chain.client.withOrderPreparation(orderGate, async () => {
@@ -961,7 +1046,15 @@ async function main() {
         await assert.rejects(chain.client.getContractInfo(btc), /superseded/);
       });
       assert.equal(sends, 0);
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() + 60001;
+        assert.equal((await budgetFor(chain.client)).reasonCode, "cross_engine_positions_read_failed");
+        assert.equal((await chain.client.getPositions())[0].size, "5");
+      } finally { Date.now = realNow; }
+      const reads = chain.requests();
       await chain.client.placeOrder({ contract: btc, size: -5, reduceOnly: true });
+      assert.equal(chain.requests(), reads + 1);
       assert.equal(sends, 1);
       count();
     }
