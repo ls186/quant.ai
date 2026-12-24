@@ -21,7 +21,8 @@ import { pendingQuantOrders, type QuantOrderContext } from "../quant/orderJourna
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
-import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection, retireFlatSubmission } from "./nativeProtectionJournal";
+import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection, restoreFlatProtectionPointers } from "./nativeProtectionJournal";
+import { missingBinanceStop, reconcileFlatBinanceSubmission, restoreVisibleNativeStops } from "./nativeProtectionCleanup";
 import { requestNativeReduction } from "./nativeProtectionReduction";
 import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
@@ -31,10 +32,6 @@ const logger = createLogger({ name: "native-protection", level: "info" });
 let maintenanceTail: Promise<void> = Promise.resolve();
 
 class MissingProtectionReceipt extends Error {}
-
-function missingBinanceStop(error: unknown) {
-  return error instanceof Error && error.message.startsWith("Binance GET /fapi/v1/algoOrder failed: 400 (code -2013)");
-}
 
 function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknown, side?: "long" | "short"): number | null {
   if (!rawIntentNote) return null;
@@ -282,6 +279,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
   const environment = quantEnvironment().id;
+  await restoreFlatProtectionPointers(db, environment);
+  if (!opening) await restoreVisibleNativeStops(db,client,environment);
   const portfolioOpening = !!opening?.portfolioId && (
     environment.startsWith("binance:testnet:") ||
     (environment.startsWith("binance:live:") && process.env.PORTFOLIO_ALLOW_LIVE_EXECUTION === "true")
@@ -347,8 +346,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         try {
           details = await read();
         } catch (err) {
-          // 币安 Algo Order 撤单后若 /algoOrder 与 /allAlgoOrders 均查不到记录（含 MissingProtectionReceipt 或 404/不存在错误），
-          // 再核验当前活动止损列表中该 ID 已消失即可确认撤单完成并关闭本地账本
+          // Binance detail, history and open lists may all lag at the same time.
+          if (environment.startsWith("binance:")) throw err;
           const lookupSide = details.side === "long" || details.side === "short" ? details.side : expectedSide;
           const errMsg = String((err as any)?.message || err || "");
           const isReceiptMissing =
@@ -458,6 +457,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       }
       const rows = await db.execute({ sql: "SELECT position_uid,exchange,symbol,side,entry_order_id,entry_price,stop_loss,leverage,risk_profile,intent_note,opened_strategy,source FROM positions WHERE symbol=? AND side=? AND ABS(CAST(quantity AS REAL))>0", args: [symbol, side] });
       checkedRows = rows.rows;
+      const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
+      let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
+      if (environment.startsWith("binance:") && state.cleanupPending && state.pending)
+        throw new Error("同合约旧止损仍待清理，不接管新仓或撤销当前保护");
       // 外部手动开仓（仅观测不干预）：只读同步交易所现有原生止损供前端展示，绝不强制补挂止损或触发熔断
       if (!opening && checkedRows.length > 0 && checkedRows.every((r) => isExternalObserveOnlyPosition(r))) {
         try {
@@ -499,8 +502,6 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         const tol = Math.max(target.tick > 0 ? target.tick * 0.55 : 0, expectedPrice * 1e-5, 1e-8);
         return typeof stop?.triggerPrice === "number" && Math.abs(stop.triggerPrice - expectedPrice) <= tol;
       };
-      const stored = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] });
-      let state = stored.rows[0] ? JSON.parse(String(stored.rows[0].value)) : { contract, side, environment, retiredIds: [] };
       if (state.contract !== contract || state.side !== side) throw new Error("原生保护本地归属冲突");
       assertEnvironment(state);
       const save = (intent?: {clientOrderId?: string; id?: string}, status?: "identified" | "verified" | "closed") => {
@@ -796,19 +797,16 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       contract=stop.contract;
       assertEnvironment(stop);
       await assertNativeProtectionPointers(db, environment, { contract: stop.contract, side: stop.side });
+      if (environment.startsWith("binance:") && stop.pending && !stop.pending.operation && !stop.id) {
+        await reconcileFlatBinanceSubmission(db, client, environment, String(row.key), cleanupStateText);
+        continue;
+      }
       if (!stop.cleanupPending) {
         stop.cleanupPending = true;
         await saveNativeProtection(db, String(row.key), stop);
         cleanupStateText = JSON.stringify(stop);
       }
-      if (stop.pending) {
-        try { await resolvePending(String(row.key), stop); }
-        catch (error) {
-          if ((missingBinanceStop(error) || error instanceof MissingProtectionReceipt) &&
-              await retireFlatSubmission(db, client, environment, String(row.key), cleanupStateText)) continue;
-          throw error;
-        }
-      }
+      if (stop.pending) await resolvePending(String(row.key), stop);
       const cleanupSide = stop.side === "long" || stop.side === "short" ? stop.side : undefined;
       for (const id of new Set<string>([stop.id, stop.pending?.id, ...(stop.retiredIds || [])].filter(Boolean))) await cancel(stop.contract, id, cleanupSide);
       if (stop.pending) {

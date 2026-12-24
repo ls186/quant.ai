@@ -216,6 +216,12 @@ async function main() {
 	}
 
 	// 3. 启动 API 服务器
+	try {
+		const { resumeNativeStopCleanup } = await import("./services/nativeProtectionCleanup");
+		await resumeNativeStopCleanup(quantDb, startupClient);
+	} catch (error) {
+		logger.warn(`启动阶段旧止损仍待核对，后续巡检继续恢复: ${String(error)}`);
+	}
 	logger.info("🌐 启动 Web 服务器...");
 	const apiRoutes = createApiRoutes();
 

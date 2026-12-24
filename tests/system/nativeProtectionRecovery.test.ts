@@ -8,6 +8,7 @@ import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { pendingNativeProtections, prepareNativeProtection } from "../../src/services/nativeProtectionJournal";
 import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
 import { nativeReductionReason, retryNativeReductions } from "../../src/services/nativeProtectionReduction";
+import { resumeNativeStopCleanup } from "../../src/services/nativeProtectionCleanup";
 import { initQuantStorage } from "../../src/quant/storage";
 import { quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
@@ -112,15 +113,81 @@ async function settledRecovery(url: string) {
   await db.execute({sql: `INSERT INTO trades(order_id,symbol,side,position_uid,type,status,quantity,price,leverage,timestamp)
     VALUES('201','ETH','long','managed','close','filled',0.04,3005,2,?)`,args:[now]});
   await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
-  await new Promise(resolve => setTimeout(resolve, 1050));
   for (const method of ["getOpenOrders", "getOpenConditionalOrders"]) {
     client[method] = async () => [{ contract }];
-    await assert.rejects(ensureNativeProtection(db, client), /禁止重复提交/);
+    await assert.rejects(ensureNativeProtection(db, client), /保留.*追踪/);
     client[method] = async () => [];
   }
-  await ensureNativeProtection(db, client);
-  assert.equal((await pendingNativeProtections(db)).length, 0);
+  const restart = () => { db.close(); db = createClient({url}); };
+  const backlog = () => pendingNativeProtections(db, {entryContract:contract});
+  for (let i=0; i<3; i++) {
+    restart();
+    await assert.rejects(resumeNativeStopCleanup(db,client), /清理未完成/);
+    await assert.rejects(ensureNativeProtection(db,client), /禁止重复提交/);
+    assert.equal((await backlog())[0].clientOrderId, "before");
+  }
   assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:native_flat_audit:before'")).rows.length, 1);
+  // Reopen exactly the erroneous legacy checkpoint: audit retained, pointer gone, no algo ID.
+  await db.execute("UPDATE native_protection_intents SET status='closed' WHERE client_id='before'");
+  await db.execute({sql:"DELETE FROM system_config WHERE key=?",args:[key]});
+  restart();
+  assert.equal((await backlog()).length, 1);
+  await assert.rejects(resumeNativeStopCleanup(db,client), /清理未完成/);
+  assert.equal((await db.execute("SELECT status FROM native_protection_intents WHERE client_id='before'")).rows[0].status,"submitted");
+
+  const late = {...stopDetails(contract,"802","long",2910),clientOrderId:"before"};
+  const external = {...late,id:"999",clientOrderId:"external"};
+  client.getOpenConditionalOrders = async () => [external];
+  client.getProtectiveStopByClientId = async () => external;
+  await assert.rejects(ensureNativeProtection(db,client), /不一致/);
+  client.getProtectiveStopByClientId = async () => late;
+  client.getPositions = async () => [{contract, size:0.02, positionSide:"LONG"}];
+  await assert.rejects(resumeNativeStopCleanup(db,client), /清理未完成/);
+  await assert.rejects(ensureNativeProtection(db,client), /不接管新仓/);
+  assert.equal(cancels, 0);
+  // The original client ID becomes visible before the list. A rejected cancel must remain retryable.
+  client.getPositions = async () => [];
+  client.cancelProtectiveStop = async (_contract:string,id:string) => {
+    assert.equal(id,late.id);
+    if (++cancels === 1) throw Error("cancel rejected");
+    late.active=false;
+    throw Error("cancel ACK timeout");
+  };
+  await assert.rejects(ensureNativeProtection(db,client), /cancel rejected/);
+  assert.equal((await backlog())[0].orderId,late.id);
+  restart();
+  await assert.rejects(ensureNativeProtection(db,client), /cancel ACK timeout/);
+  assert.equal((await backlog()).length,1);
+  restart();
+  await resumeNativeStopCleanup(db,client);
+  assert.equal(cancels,2);
+  assert.equal((await backlog()).length,0);
+  assert.equal(external.active,true);
+
+  // List-only evidence permits one identity-bound cancel, never terminal settlement.
+  const next = {...late, id:"803", clientOrderId:"listed", active:true};
+  const prepare = (clientOrderId:string) => prepareNativeProtection(db,key,{contract,side:"long",environment,
+    pending:{clientOrderId,price:2910,createdAt:Date.now()}});
+  await prepare(next.clientOrderId);
+  client.getProtectiveStopByClientId = async () => null;
+  client.getProtectiveStop = async () => null;
+  client.getOpenConditionalOrders = async () => [external,next];
+  client.cancelProtectiveStop = async (_contract:string,id:string) => {assert.equal(id,next.id); cancels++;};
+  await assert.rejects(ensureNativeProtection(db,client), /终态未确认/);
+  restart();
+  await assert.rejects(resumeNativeStopCleanup(db,client), /清理未完成/);
+  assert.equal(cancels,3);
+  client.getOpenConditionalOrders = async () => [];
+  await assert.rejects(ensureNativeProtection(db,client), /终态未知/);
+  client.getProtectiveStop = async () => ({...next,active:false});
+  await ensureNativeProtection(db,client);
+  assert.equal((await backlog()).length,0);
+  // Exchange auto-cancelled a different submission. No DELETE is needed.
+  await prepare("expired");
+  client.getProtectiveStopByClientId = async () => ({...next,id:"804",clientOrderId:"expired",active:false});
+  await ensureNativeProtection(db,client);
+  assert.equal(cancels,3);
+  assert.equal((await backlog()).length,0);
   assert.equal((await getAccountHalt(db))?.closeRequired, true);
   assert.equal(posts, 2);
   db.close();

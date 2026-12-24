@@ -1433,7 +1433,17 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   if (reason === nativeReductionReason) {
     const reduced = await retryNativeReductions(dbClient, exchangeClient, owner =>
       closePositionTool.execute!({ ...owner, percentage: 100, force: true }));
-    return reduced && !(await pendingNativeProtections(dbClient)).length;
+    if (!reduced || (await pendingNativeProtections(dbClient)).length || !exchangeClient.getOpenConditionalOrders) return false;
+    // The scoped queue can be empty while a late stop has become visible again.
+    // Do not sweep unrelated orders, but never certify an empty account from the queue alone.
+    const ordinary = await exchangeClient.getOpenOrders();
+    const conditional = await exchangeClient.getOpenConditionalOrders();
+    const fresh = await readReductionPositions(exchangeClient);
+    validateExchangePositions(fresh.positions);
+    return fresh.complete && !fresh.positions.some(p => Number(p.size) !== 0) &&
+      Array.isArray(ordinary) && !ordinary.length && Array.isArray(conditional) && !conditional.length &&
+      !(await pendingQuantOrders(dbClient)).length && !(await pendingNativeProtections(dbClient)).length &&
+      !(await dbClient.execute("SELECT 1 FROM positions WHERE ABS(CAST(quantity AS REAL))>0")).rows.length;
   }
   let ordersCleared = true;
   try {

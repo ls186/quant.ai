@@ -9,6 +9,43 @@ import type { ProtectiveStopDetails } from "./protectiveStopDetails";
 export const nativeProtectionPrefix = "safety:native_stop:";
 const ready = new WeakMap<Client, Promise<void>>();
 
+// Earlier builds closed unidentified submissions after two negative reads.
+// Only those exact audit records can reopen an intent. A rejected POST has no such audit.
+const legacyFlat = `status='closed' AND order_id IS NULL AND EXISTS (
+  SELECT 1 FROM system_config a WHERE a.key='safety:native_flat_audit:' || client_id
+    AND json_extract(a.value,'$.reason')='unidentified_after_reduction')`;
+
+export async function restoreFlatProtectionPointers(db: Client, environment: string) {
+  if (!environment.startsWith("binance:")) return;
+  const records = await db.execute({sql: `SELECT client_id FROM native_protection_intents
+    WHERE environment=? AND ${legacyFlat}`, args:[environment]});
+  for (const {client_id} of records.rows) {
+    const tx = await db.transaction("write");
+    try {
+      const row = (await tx.execute({sql: `SELECT n.*,a.value FROM native_protection_intents n
+        JOIN system_config a ON a.key='safety:native_flat_audit:' || n.client_id
+        WHERE n.client_id=? AND n.environment=? AND n.status='closed' AND n.order_id IS NULL`,
+        args:[client_id, environment]})).rows[0];
+      if (!row) continue;
+      const audit = JSON.parse(String(row.value));
+      if (audit.environment !== environment || audit.contract !== row.contract || audit.side !== row.side ||
+          audit.pending?.clientOrderId !== client_id || audit.pending.price !== row.price ||
+          audit.pending.id || audit.pending.operation || !audit.closeId || !audit.positionUid ||
+          audit.reason !== "unidentified_after_reduction" || quantEnvironment().id !== environment)
+        throw new Error("旧止损核销证据归属不明，暂停恢复");
+      const key = nativeProtectionPrefix + row.contract + ":" + row.side;
+      // Never overwrite a newer lifecycle's protection. The read gate still sees this unresolved audit.
+      const inserted = await tx.execute({sql:"INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+        args:[key, JSON.stringify({environment, contract:row.contract, side:row.side, pending:audit.pending,
+          cleanupPending:true, flatCheck:{closeId:audit.closeId, at:audit.checkedAt}}),new Date().toISOString()]});
+      if (!inserted.rowsAffected) continue;
+      await tx.execute({sql:"UPDATE native_protection_intents SET status='submitted',updated_at=? WHERE client_id=?",
+        args:[Date.now(),client_id]});
+      await tx.commit();
+    } finally { tx.close(); }
+  }
+}
+
 export function initNativeProtectionJournal(db: Client): Promise<void> {
   let task = ready.get(db);
   if (!task) {
@@ -164,7 +201,8 @@ export async function assertNativeProtectionPointers(db: Client, environment: st
 /** Read-only: also blocks on old pending records and orphaned journal entries. */
 export async function pendingNativeProtections(db: Pick<Client, "execute">, options: { entryContract?: string } = {}) {
   const table = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='native_protection_intents'");
-  const records = table.rows.length ? (await db.execute("SELECT * FROM native_protection_intents WHERE status IN ('submitted','identified') ORDER BY created_at")).rows : [];
+  const records = table.rows.length ? (await db.execute(`SELECT * FROM native_protection_intents
+    WHERE status IN ('submitted','identified') OR (${legacyFlat}) ORDER BY created_at`)).rows : [];
   const pending = records.map(row => ({ clientOrderId: String(row.client_id), orderId: row.order_id ? String(row.order_id) : null,
     symbol: String(row.contract).replace(/_USDT$/, ""), action: "protection", status: "uncertain", createdAt: Number(row.created_at),
     lastError: "原生保护单尚未核对，暂停新增仓位。" }));
@@ -192,13 +230,12 @@ export async function pendingNativeProtections(db: Pick<Client, "execute">, opti
   return pending;
 }
 
-/** Retire only an unidentified submission. Absence is never evidence of a rejected POST.
- * Require two separated clean reconciliations, including a durable reduction receipt. */
-export async function retireFlatSubmission(db: Client, client: IExchangeClient, environment: string,
+/** Record the reduction separately. No number of negative lookups proves a terminal stop. */
+export async function recordFlatSubmission(db: Client, client: IExchangeClient, environment: string,
     key: string, raw: string): Promise<boolean> {
   const state = JSON.parse(raw);
   const { contract, side, pending } = state;
-  if (!environment.startsWith("binance:") || state.environment !== environment || !state.cleanupPending ||
+  if (state.flatCheck || !environment.startsWith("binance:") || state.environment !== environment || !state.cleanupPending ||
       key !== nativeProtectionPrefix + contract + ":" + side || !/^[A-Z0-9]+_USDT$/.test(contract) ||
       !["long","short"].includes(side) || state.id || state.retiredIds?.length || pending?.id ||
       pending?.operation || !pending?.clientOrderId || !client.getOpenConditionalOrders) return false;
@@ -238,20 +275,12 @@ export async function retireFlatSubmission(db: Client, client: IExchangeClient, 
     const closeId = evidence.rows[0]?.order_id;
     if (!closeId || quantEnvironment().id !== environment) return false;
     const now = Date.now();
-    if (state.flatCheck?.closeId !== closeId) {
-      await tx.execute(nativeProtectionStateWrite(key, { ...state, flatCheck: { closeId, at: now } }));
-      await tx.commit();
-      return false;
-    }
-    if (!Number.isSafeInteger(state.flatCheck.at) || now - state.flatCheck.at < 1000) return false;
+    await tx.execute(nativeProtectionStateWrite(key, { ...state, flatCheck: { closeId, at: now } }));
     await tx.execute(nativeProtectionStateWrite("safety:native_flat_audit:" + pending.clientOrderId, {
-      environment, contract, side, pending, closeId, firstChecked: state.flatCheck.at, checkedAt: now,
+      environment, contract, side, pending, closeId, checkedAt: now,
       positionUid: evidence.rows[0].position_uid, closedQuantity: evidence.rows[0].quantity,
       reason: "unidentified_after_reduction", localQuantity: 0, exchangeQuantity: 0, orders: 0, conditional: 0,
     }));
-    await tx.execute({ sql: "UPDATE native_protection_intents SET status='closed',updated_at=? WHERE client_id=?",
-      args: [now, pending.clientOrderId] });
-    await tx.execute({ sql: "DELETE FROM system_config WHERE key=? AND value=?", args: [key, raw] });
     await tx.commit();
     return true;
   } finally { tx.close(); }
