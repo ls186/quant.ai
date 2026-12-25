@@ -237,11 +237,13 @@ export function lookupExternalSma200(
 	map: ExternalUsEquitySma200Map | undefined,
 	baseSymbol: string,
 	dayKey: string,
+	excludeCurrentDay = false,
 ): ExternalDailySmaPoint | null {
 	if (!map) return null;
 	const byDay = map[baseSymbol];
 	if (!byDay) return null;
-	if (byDay[dayKey]) return byDay[dayKey];
+	// 盘中评估（15:15–15:59 ET 尚未产生 16:00 ET 官方收盘）及历史回测必须严格排除当日收盘，防止前视偏差
+	if (!excludeCurrentDay && byDay[dayKey]) return byDay[dayKey];
 	// 向前最多回溯 5 个自然日（覆盖美东盘中当天尚未收盘或刚过节假日）
 	const baseMs = Date.parse(`${dayKey}T12:00:00Z`);
 	if (!Number.isFinite(baseMs)) return null;
@@ -333,6 +335,7 @@ export function evaluateIbsRsi2DailySignal(input: {
 	rsiMax?: number;
 	stopAtrMult?: number;
 	bypassClosingWindow?: boolean;
+	excludeCurrentDaySma200?: boolean;
 }): IbsRsi2EvaluationResult {
 	const ref = normalizeTokenizedStockContract(input.symbol);
 	const base = ref.baseSymbol;
@@ -361,8 +364,9 @@ export function evaluateIbsRsi2DailySignal(input: {
 	const ibsMax = input.ibsMax ?? 0.20;
 	const rsiMax = input.rsiMax ?? 15;
 
-	// 大势护栏：优先使用外部真实 200 日线；离线缺失时要求至少 50 日 EMA 为正
-	const extPoint = lookupExternalSma200(input.externalSma200Map, base, last.dayKey);
+	// 大势护栏：优先使用外部真实 200 日线；盘中 16:00 ET 前或回测模式严格取 T-1 交易日防前视偏差；离线缺失时要求至少 50 日 EMA 为正
+	const excludeCurrentDay = input.excludeCurrentDaySma200 ?? (input.session.minutesOfDay < 16 * 60);
+	const extPoint = lookupExternalSma200(input.externalSma200Map, base, last.dayKey, excludeCurrentDay);
 	let trendOk = false;
 	let trendLabel = "";
 	if (extPoint && extPoint.sma200 > 0) {

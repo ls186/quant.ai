@@ -80,6 +80,7 @@ export interface UsEquityBacktestInput {
 	allowOvernightEntries?: boolean;
 	feeBpsPerSide?: number;
 	slippageBpsPerSide?: number;
+	fundingBpsPer8h?: number;
 	label?: string;
 	disableCache?: boolean;
 	enableCache?: boolean;
@@ -102,6 +103,7 @@ export interface UsEquityBacktestTrade {
 	notionalUsdt: number;
 	grossPnlUsdt: number;
 	feeUsdt: number;
+	fundingUsdt?: number;
 	netPnlUsdt: number;
 	rMultiple: number;
 	holdingHours: number;
@@ -165,6 +167,7 @@ export interface UsEquityBacktestParams {
 	allowOvernightEntries: boolean;
 	feeBpsPerSide: number;
 	slippageBpsPerSide: number;
+	fundingBpsPer8h: number;
 	label: string;
 }
 
@@ -205,6 +208,7 @@ export interface UsEquityBacktestResult {
 		shortTrades: number;
 		shortPnlUsdt: number;
 		totalFeesUsdt: number;
+		totalFundingUsdt?: number;
 		avgHoldingHours: number;
 		expectancyR: number;
 		barsEvaluated: number;
@@ -564,6 +568,7 @@ export function validateUsEquityBacktestInput(
 				: Boolean(defaults?.allowOvernightEntries ?? false),
 		feeBpsPerSide: Number(clamp(Number(input.feeBpsPerSide ?? 4), 0, 30).toFixed(1)),
 		slippageBpsPerSide: Number(clamp(Number(input.slippageBpsPerSide ?? 2), 0, 30).toFixed(1)),
+		fundingBpsPer8h: Number(clamp(Number(input.fundingBpsPer8h ?? 1.0), -20, 20).toFixed(2)),
 		label: String(input.label || "").trim().slice(0, 64),
 	};
 }
@@ -909,6 +914,11 @@ export async function runUsEquityBacktest(
 		return count;
 	};
 
+	// 与实盘 tokenizedStockContractLoop / planner 对齐：启用横截面 L3/S3 时有效并发上限至少 6（避免默认 3 退化为 L1/S1）
+	const effectiveMaxConcurrentPositions = hasXSecStrategy
+		? Math.max(6, params.maxConcurrentPositions)
+		: params.maxConcurrentPositions;
+
 	const canAllocatePosition = (
 		sectorId: string,
 		entryPrice: number,
@@ -918,7 +928,7 @@ export async function runUsEquityBacktest(
 		strategy?: UsEquityQuantStrategyId,
 		xsecSideCount = 3,
 	): { marginUsdt: number; notionalUsdt: number; quantity: number; riskUsd: number } | null => {
-		if (openPositions.size >= params.maxConcurrentPositions) return null;
+		if (openPositions.size >= effectiveMaxConcurrentPositions) return null;
 		// 横截面 L3/S3 本身为市场中性多空配对，豁免单板块上限截断（避免 7 只科技股被砍成不平衡单边）
 		if (strategy !== "xsec_momentum") {
 			const existingSector = isPendingFill ? sectorCount(sectorId) - 1 : sectorCount(sectorId);
@@ -1041,7 +1051,7 @@ export async function runUsEquityBacktest(
 			xsecActivePlan = computeCrossSectionalMomentumPlan({
 				rthDailyBySymbol: dailyMap,
 				lookbackDays: 20,
-				topK: Math.min(3, Math.max(1, Math.floor(params.maxConcurrentPositions / 2))),
+				topK: Math.min(3, Math.max(1, Math.floor(effectiveMaxConcurrentPositions / 2))),
 				stopAtrMult: Math.max(3.0, params.stopAtrMult),
 			});
 			if (xsecActivePlan) {
@@ -1059,8 +1069,13 @@ export async function runUsEquityBacktest(
 			if (awaitingOpen.delete(st.symbol)) {
 				const entry = openPositions.get(st.symbol)!;
 				const dir = entry.side === "long" ? 1 : -1;
+				const entryIsSwingThreeEngine =
+					entry.strategy === "xsec_momentum" ||
+					entry.strategy === "ibs_rsi2_daily" ||
+					entry.strategy === "crypto_proxy_zscore";
 				if (!bar || ts !== entry.entryTime || !(bar.o > 0) ||
-					dir * (bar.o - entry.currentStop) <= 0 || dir * (entry.takeProfit - bar.o) <= 0) {
+					dir * (bar.o - entry.currentStop) <= 0 ||
+					(!entryIsSwingThreeEngine && dir * (entry.takeProfit - bar.o) <= 0)) {
 					openPositions.delete(st.symbol);
 				} else {
 					entry.entryPrice = bar.o;
@@ -1188,7 +1203,8 @@ export async function runUsEquityBacktest(
 				} else if (threeEngineSignalExit) {
 					exitPrice = bar.c;
 					exitReason = "signal_exit";
-				} else if (tpHit) {
+				} else if (tpHit && !isSwingThreeEngine) {
+					// 与实盘 tokenizedStockContractTradingService 对齐：三引擎由信号退出与风控止损控制，豁免固定 R 倍止盈截断
 					exitPrice = pos.takeProfit;
 					exitReason = "take_profit";
 				} else if (orbIntradayExit) {
@@ -1209,7 +1225,12 @@ export async function runUsEquityBacktest(
 					const grossPnl = (exitPrice - pos.entryPrice) * pos.quantity * dir;
 					const feeUsdt = (pos.notionalUsdt * (pos.entryFeeBps + pos.entrySlipBps) +
 						exitPrice * pos.quantity * (params.feeBpsPerSide + params.slippageBpsPerSide)) / 10_000;
-					const netPnl = grossPnl - feeUsdt;
+					// 永续资金费估算：正向费率时多头支付(-)、空头收取(+)
+					const fundingUsdt =
+						params.fundingBpsPer8h !== 0 && holdingHours > 0
+							? (-dir * pos.notionalUsdt * (params.fundingBpsPer8h / 10_000) * (holdingHours / 8))
+							: 0;
+					const netPnl = grossPnl - feeUsdt + fundingUsdt;
 					const rMult = pos.riskUsd > 0 ? netPnl / pos.riskUsd : 0;
 					equity += netPnl;
 					trades.push({
@@ -1228,6 +1249,7 @@ export async function runUsEquityBacktest(
 						notionalUsdt: Number(pos.notionalUsdt.toFixed(2)),
 						grossPnlUsdt: Number(grossPnl.toFixed(3)),
 						feeUsdt: Number(feeUsdt.toFixed(3)),
+						fundingUsdt: Number(fundingUsdt.toFixed(3)),
 						netPnlUsdt: Number(netPnl.toFixed(3)),
 						rMultiple: Number(rMult.toFixed(2)),
 						holdingHours: Number(holdingHours.toFixed(1)),
@@ -1250,7 +1272,8 @@ export async function runUsEquityBacktest(
 				}
 
 				// Move stop to breakeven if favorable peak hits breakevenRMultiple * R
-				if (!pos.breakevenMoved && params.breakevenRMultiple > 0) {
+				// 与实盘 tokenizedStockContractTradingService 对齐：三引擎豁免 1.2R 移保本止损
+				if (!isSwingThreeEngine && !pos.breakevenMoved && params.breakevenRMultiple > 0) {
 					const initialRiskDist = Math.abs(pos.entryPrice - pos.initialStop);
 					const favorable =
 						pos.side === "long" ? bar.h - pos.entryPrice : pos.entryPrice - bar.l;
@@ -1315,6 +1338,7 @@ export async function runUsEquityBacktest(
 							notionalUsdt: Number(alloc.notionalUsdt.toFixed(2)),
 							grossPnlUsdt: Number(grossPnl.toFixed(3)),
 							feeUsdt: Number(feeUsdt.toFixed(3)),
+							fundingUsdt: 0,
 							netPnlUsdt: Number(netPnl.toFixed(3)),
 							rMultiple: Number((alloc.riskUsd > 0 ? netPnl / alloc.riskUsd : -1).toFixed(2)),
 							holdingHours: Number((stepMs / 3_600_000).toFixed(1)),
@@ -1367,7 +1391,7 @@ export async function runUsEquityBacktest(
 			!allowRegularOrCrossEntry ||
 			(session.session === "overnight" && !params.allowOvernightEntries && !hasCrossProxyStrategy) ||
 			(params.weekendGuardMode !== "allow" && preWeekend && !hasCrossProxyStrategy) ||
-			openPositions.size + pendingOrders.size >= params.maxConcurrentPositions
+			openPositions.size + pendingOrders.size >= effectiveMaxConcurrentPositions
 		) {
 			continue;
 		}
@@ -1429,6 +1453,7 @@ export async function runUsEquityBacktest(
 					externalSma200Map,
 					stopAtrMult: Math.max(2.0, params.stopAtrMult),
 					bypassClosingWindow: true,
+					excludeCurrentDaySma200: true,
 				});
 				if (ibsRes.signal) {
 					candidates.push({ st, sig: ibsRes.signal, gateScale: 1 });
@@ -1547,7 +1572,7 @@ export async function runUsEquityBacktest(
 		candidates.sort((a, b) => b.sig.score - a.sig.score || (b.sig.edgeBps ?? 0) - (a.sig.edgeBps ?? 0));
 
 		for (const { st, sig, gateScale, customSizeMult } of candidates) {
-			if (openPositions.size + pendingOrders.size >= params.maxConcurrentPositions) break;
+			if (openPositions.size + pendingOrders.size >= effectiveMaxConcurrentPositions) break;
 			if (sig.strategy !== "xsec_momentum" && sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
 			const baseSessionMult =
 				sig.strategy === "crypto_proxy_zscore" || sig.strategy === "xsec_momentum"
@@ -1639,6 +1664,7 @@ export async function runUsEquityBacktest(
 	const grossLoss = Math.abs(lossTrades.reduce((s, t) => s + t.netPnlUsdt, 0));
 	const netPnlUsdt = trades.reduce((s, t) => s + t.netPnlUsdt, 0);
 	const totalFeesUsdt = trades.reduce((s, t) => s + t.feeUsdt, 0);
+	const totalFundingUsdt = trades.reduce((s, t) => s + (t.fundingUsdt ?? 0), 0);
 	const avgHoldingHours =
 		totalTrades > 0 ? trades.reduce((s, t) => s + t.holdingHours, 0) / totalTrades : 0;
 	const expectancyR =
@@ -1767,6 +1793,7 @@ export async function runUsEquityBacktest(
 			shortTrades: shortRows.length,
 			shortPnlUsdt: Number(shortRows.reduce((s, r) => s + r.netPnlUsdt, 0).toFixed(2)),
 			totalFeesUsdt: Number(totalFeesUsdt.toFixed(2)),
+			totalFundingUsdt: Number(totalFundingUsdt.toFixed(2)),
 			avgHoldingHours: Number(avgHoldingHours.toFixed(1)),
 			expectancyR: Number(expectancyR.toFixed(2)),
 			barsEvaluated,

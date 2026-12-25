@@ -1,6 +1,7 @@
 import { syncScannerExecutions } from '../database/scannerExecutionSchema';
 import type { Client } from '@libsql/client';
 import { cleanupRetainedData, compactRejectedQuantResearchSnapshots, readRetentionConfig, reclaimIncrementalVacuumPages } from '../database/dataRetention';
+import { checkpointWal } from '../database/wal';
 import { createLogger } from '../utils/loggerUtils';
 
 type RetentionLogger = { info(message: string): void; warn(message: string): void };
@@ -58,6 +59,16 @@ export function createDataRetentionScheduler(
             const vacuum = await reclaimIncrementalVacuumPages(db, 64);
             if (vacuum.reclaimedPages > 0) {
               logger.info(`SQLite 增量空间回收: 释放 ${vacuum.reclaimedPages} 页 (剩余空闲页 ${vacuum.freelistAfter})`);
+            } else if (vacuum.mode !== 2 && vacuum.freelistBefore > 0) {
+              logger.warn(`SQLite 当前 auto_vacuum=${vacuum.mode}（非 INCREMENTAL），存在 ${vacuum.freelistBefore} 个空闲页未退还 OS；建议在停服维护窗口执行 PRAGMA auto_vacuum=INCREMENTAL; VACUUM;`);
+            }
+          } catch {}
+        }
+        if ((result.deletedCount > 0 || compacted.compactedCount > 0 || result.archive?.archived) && !signal.aborted) {
+          try {
+            const ckpt = await checkpointWal(db, 'PASSIVE');
+            if (ckpt.checkpointed > 0) {
+              logger.info(`SQLite WAL PASSIVE 检查点完成: 回写 ${ckpt.checkpointed}/${ckpt.log} 页 (busy=${ckpt.busy})`);
             }
           } catch {}
         }

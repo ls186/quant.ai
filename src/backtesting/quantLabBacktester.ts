@@ -190,7 +190,8 @@ export interface QuantLabSavedRunSummary {
 const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
 const initializedDbs = new WeakSet<object>();
 const CACHE_DIR = path.resolve(process.cwd(), ".voltagent", "quant-lab-cache");
-const BINANCE_VISION_KLINES = "https://data-api.binance.vision/api/v3/klines";
+const BINANCE_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines";
+const BINANCE_VISION_SPOT_KLINES_FALLBACK = "https://data-api.binance.vision/api/v3/klines";
 const BINANCE_FAPI_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate";
 const DEFAULT_4H_SYMBOLS = ["ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
 const DEFAULT_15M_SYMBOLS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
@@ -263,7 +264,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       keltnerMax48hMovePct: Number(clamp(input.keltnerMax48hMovePct, 0, 50, 10).toFixed(1)),
       keltnerRsiExhaustion: Number(clamp(input.keltnerRsiExhaustion, 0, 40, 25).toFixed(1)),
       fundingFilterMode: normalizeFundingCrowdingMode(input.fundingFilterMode, isDual ? "z_block" : "off"),
-      applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : isDual,
+      applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : true,
       label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
     };
   }
@@ -331,12 +332,23 @@ async function fetchBinanceKlinesRange(
   const out: OhlcvBar[] = [];
   let cursor = startMs;
   let guard = 0;
+  let baseUrl = BINANCE_FAPI_KLINES;
   while (cursor < endMs && guard < 30) {
     guard++;
-    const url = `${BINANCE_VISION_KLINES}?symbol=${encodeURIComponent(symbol)}USDT&interval=${interval}&startTime=${cursor}&endTime=${endMs}&limit=1000`;
-    const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    const query = `symbol=${encodeURIComponent(symbol)}USDT&interval=${interval}&startTime=${cursor}&endTime=${endMs}&limit=1000`;
+    let resp = await fetch(`${baseUrl}?${query}`, { signal: AbortSignal.timeout(15000) });
+    if (!resp.ok && baseUrl === BINANCE_FAPI_KLINES) {
+      // 仅当永续合约接口不可达或异常时降级至现货镜像兜底，避免完全中断回测
+      const fallbackResp = await fetch(`${BINANCE_VISION_SPOT_KLINES_FALLBACK}?${query}`, {
+        signal: AbortSignal.timeout(15000),
+      });
+      if (fallbackResp.ok) {
+        baseUrl = BINANCE_VISION_SPOT_KLINES_FALLBACK;
+        resp = fallbackResp;
+      }
+    }
     if (!resp.ok) {
-      throw new Error(`Binance 历史行情读取失败 (${symbol} ${interval} HTTP ${resp.status})`);
+      throw new Error(`Binance 永续历史行情读取失败 (${symbol} ${interval} HTTP ${resp.status})`);
     }
     const raw = (await resp.json()) as any[];
     if (!Array.isArray(raw) || raw.length === 0) break;
@@ -375,7 +387,7 @@ async function loadCachedBars(
     return { bars: await customLoader(symbol, interval, startMs, endMs), fromCache: false };
   }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
-  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}.json`);
+  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}_fapi.json`);
   let cached: OhlcvBar[] = [];
   try {
     if (fs.existsSync(cacheFile)) {
@@ -870,7 +882,8 @@ export function runMidTerm4hSimulation(
   const foldSpan = (windowEndMs - windowStartMs) / config.folds;
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
   const feeMakerSlRoundTrip = 0.0002 + 0.0005 + 0.0005;
-  const feeMakerTpRoundTrip = 0.0002 + 0.0002;
+  // 实盘 4H 原生止盈采用 TAKE_PROFIT_MARKET（Taker 5 bps + 约 3 bps 滑点），加上 GTX Maker 入场 2 bps = 10 bps
+  const feeTpMarketRoundTrip = 0.0002 + 0.0005 + 0.0003;
   const feeTimeExitRoundTrip = 0.0002 + 0.0005 + 0.0002;
   const feeTakerRoundTrip = (0.0005 + 0.0002) * 2;
   const maxHoldMsEma20 = 168 * HOUR_MS;
@@ -936,12 +949,14 @@ export function runMidTerm4hSimulation(
 
       const configuredTpR = config.tpRMultiple ?? 4.0;
       const postTp1StopMode: PostTp1StopMode = config.postTp1StopMode ?? "breakeven";
+      let tp1TriggeredThisBar = false;
       if (pos.engine === "ema20_gtx" && !pos.partialTaken && pos.stopDist > 0 && configuredTpR > 2.05) {
         const tp1Price = isLong ? pos.entryPrice + 2.0 * pos.stopDist : pos.entryPrice - 2.0 * pos.stopDist;
         const hitTp1 = isLong ? bar.h >= tp1Price : bar.l <= tp1Price;
         if (hitTp1) {
+          tp1TriggeredThisBar = true;
           const grossRet1 = isLong ? (tp1Price - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - tp1Price) / pos.entryPrice;
-          pos.realizedPnl += pos.notional * 0.5 * (grossRet1 - feeMakerTpRoundTrip);
+          pos.realizedPnl += pos.notional * 0.5 * (grossRet1 - feeTpMarketRoundTrip);
           pos.remFrac = 0.5;
           pos.partialTaken = true;
           if (postTp1StopMode === "breakeven") {
@@ -955,10 +970,10 @@ export function runMidTerm4hSimulation(
         }
       }
 
-      if (hitTp) {
+      if (hitTp && !tp1TriggeredThisBar) {
         const exitPrice = pos.takeProfit;
         const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
-        const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - feeMakerTpRoundTrip);
+        const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - feeTpMarketRoundTrip);
         const netRet = pos.notional > 0 ? pnl / pos.notional : 0;
         equity += pnl;
         trades.push({
@@ -1047,35 +1062,61 @@ export function runMidTerm4hSimulation(
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = ord.side === "long";
-      if ((isLong && bar.l <= ord.stopLoss) || (!isLong && bar.h >= ord.stopLoss)) {
-        pendingOrders.delete(sym);
-        continue;
-      }
       const filled = isLong ? bar.l <= ord.limitPrice : bar.h >= ord.limitPrice;
       if (filled) {
         if (openPositions.size < config.maxConcurrent && !openPositions.has(sym)) {
           if (!isDual || sideCount(ord.side) <= maxSameSide) {
-            openPositions.set(sym, {
-              symbol: sym,
-              engine: "ema20_gtx",
-              side: ord.side,
-              entryTime: t,
-              entryPrice: ord.limitPrice,
-              initialStopLoss: ord.stopLoss,
-              stopLoss: ord.stopLoss,
-              takeProfit: ord.takeProfit,
-              stopDist: ord.stopDist,
-              leverage: ord.leverage,
-              notional: ord.notional,
-              remFrac: 1,
-              realizedPnl: 0,
-              accFunding: 0,
-              partialTaken: false,
-              peakPrice: ord.limitPrice,
-              breakevenMoved: false,
-              trailAtrMult: 0,
-              maxHoldMs: maxHoldMsEma20,
-            });
+            const instantSl = isLong ? bar.l <= ord.stopLoss : bar.h >= ord.stopLoss;
+            if (instantSl) {
+              // 保守盘中路径：挂单成交后同根 1H K 线击穿止损，按止损出场记入亏损（禁止静默删单抹除最坏插针）
+              const exitPrice = ord.stopLoss;
+              const grossRet = isLong
+                ? (exitPrice - ord.limitPrice) / ord.limitPrice
+                : (ord.limitPrice - exitPrice) / ord.limitPrice;
+              const pnl = ord.notional * (grossRet - feeMakerSlRoundTrip);
+              const netRet = ord.notional > 0 ? pnl / ord.notional : 0;
+              equity += pnl;
+              trades.push({
+                symbol: sym,
+                side: ord.side,
+                entryTime: t,
+                exitTime: t + HOUR_MS,
+                entryPrice: Number(ord.limitPrice.toFixed(6)),
+                exitPrice: Number(exitPrice.toFixed(6)),
+                stopLoss: Number(ord.stopLoss.toFixed(6)),
+                takeProfit: Number(ord.takeProfit.toFixed(6)),
+                leverage: ord.leverage,
+                notional: Number(ord.notional.toFixed(2)),
+                pnlUsdt: Number(pnl.toFixed(3)),
+                pnlPct: Number((netRet * 100).toFixed(2)),
+                exitReason: "stop_loss",
+                foldIndex: foldOf(t),
+                initialStopLoss: Number(ord.stopLoss.toFixed(6)),
+                partialTaken: false,
+              });
+            } else {
+              openPositions.set(sym, {
+                symbol: sym,
+                engine: "ema20_gtx",
+                side: ord.side,
+                entryTime: t,
+                entryPrice: ord.limitPrice,
+                initialStopLoss: ord.stopLoss,
+                stopLoss: ord.stopLoss,
+                takeProfit: ord.takeProfit,
+                stopDist: ord.stopDist,
+                leverage: ord.leverage,
+                notional: ord.notional,
+                remFrac: 1,
+                realizedPnl: 0,
+                accFunding: 0,
+                partialTaken: false,
+                peakPrice: ord.limitPrice,
+                breakevenMoved: false,
+                trailAtrMult: 0,
+                maxHoldMs: maxHoldMsEma20,
+              });
+            }
           }
         }
         pendingOrders.delete(sym);
@@ -1294,7 +1335,19 @@ export function runMidTerm4hSimulation(
   return finalized;
 }
 
-function runRange15mSimulation(
+function computeSmaSeries(values: number[], period: number): number[] {
+  const out = new Array<number>(values.length).fill(0);
+  if (period <= 0 || values.length < period) return out;
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= period) sum -= values[i - period];
+    if (i >= period - 1) out[i] = sum / period;
+  }
+  return out;
+}
+
+export function runRange15mSimulation(
   config: QuantLabBacktestConfig,
   bars15mBySymbol: Map<string, OhlcvBar[]>,
   windowStartMs: number,
@@ -1338,15 +1391,16 @@ function runRange15mSimulation(
     });
     const h1 = aggregateBars(bars, HOUR_MS);
     const h1Closes = h1.map((b) => b.c);
-    const h1Ema20 = computeEmaSeries(h1Closes, 20);
-    const h1Ema50 = computeEmaSeries(h1Closes, 50);
+    // 与生产 src/quant/strategies.ts 对齐：使用 1H SMA20 / SMA50 判定趋势方向
+    const h1Sma20 = computeSmaSeries(h1Closes, 20);
+    const h1Sma50 = computeSmaSeries(h1Closes, 50);
     const hourState = new Map<number, { adx: number; trendDown: boolean; trendUp: boolean }>();
-    for (let i = 30; i < h1.length; i++) {
+    for (let i = 49; i < h1.length; i++) {
       const adx = computeWilderAdx14(h1.slice(Math.max(0, i - 39), i + 1));
       hourState.set(h1[i].t, {
         adx,
-        trendDown: h1Ema20[i] < h1Ema50[i] && h1[i].c < h1Ema20[i],
-        trendUp: h1Ema20[i] > h1Ema50[i] && h1[i].c > h1Ema20[i],
+        trendDown: h1Sma20[i] > 0 && h1Sma50[i] > 0 && h1Sma20[i] < h1Sma50[i] && h1[i].c < h1Sma20[i],
+        trendUp: h1Sma20[i] > 0 && h1Sma50[i] > 0 && h1Sma20[i] > h1Sma50[i] && h1[i].c > h1Sma20[i],
       });
     }
     preBySymbol.set(sym, {
@@ -1465,13 +1519,36 @@ function runRange15mSimulation(
       const prevRsi7 = pre.rsi7[prevIdx];
 
       let side: "long" | "short" | null = null;
-      const longHit = (prevRsi14 <= rsi14Oversold || prevRsi7 <= rsi7Oversold) &&
+      const longSlowHit = prevRsi14 <= rsi14Oversold;
+      const longFastHit = rsi7Oversold > 0 && prevRsi7 <= rsi7Oversold;
+      const longRsiTurnUp =
+        longSlowHit && longFastHit
+          ? rsi14 > prevRsi14 || rsi7 > prevRsi7
+          : longSlowHit
+            ? rsi14 > prevRsi14
+            : longFastHit
+              ? rsi7 > prevRsi7
+              : false;
+      const shortSlowHit = prevRsi14 >= rsi14Overbought;
+      const shortFastHit = rsi7Oversold > 0 && prevRsi7 >= rsi7Overbought;
+      const shortRsiTurnDown =
+        shortSlowHit && shortFastHit
+          ? rsi14 < prevRsi14 || rsi7 < prevRsi7
+          : shortSlowHit
+            ? rsi14 < prevRsi14
+            : shortFastHit
+              ? rsi7 < prevRsi7
+              : false;
+
+      const longHit =
+        (longSlowHit || longFastHit) &&
         prev2hRetPct <= -min2hRet &&
-        (rsi14 > prevRsi14 || rsi7 > prevRsi7) &&
+        longRsiTurnUp &&
         curBar.c > prevBar.c;
-      const shortHit = (prevRsi14 >= rsi14Overbought || prevRsi7 >= rsi7Overbought) &&
+      const shortHit =
+        (shortSlowHit || shortFastHit) &&
         prev2hRetPct >= min2hRet &&
-        (rsi14 < prevRsi14 || rsi7 < prevRsi7) &&
+        shortRsiTurnDown &&
         curBar.c < prevBar.c;
 
       if (longHit) side = "long";
@@ -1498,7 +1575,11 @@ function runRange15mSimulation(
         }
       }
 
-      const stopPct = Math.max(0.002, Math.min(0.015, atrPct * slAtr));
+      const leverage = 2;
+      // 与生产 src/quant/strategies.ts 对齐：scalpFloorPriceCap = 0.03 / leverage 及高波动 0.5x 风险缩放
+      const scalpFloorPriceCap = 0.03 / Math.max(1, leverage);
+      const rangeStopCap = Math.max(0.01, Math.min(0.015, scalpFloorPriceCap));
+      const stopPct = Math.max(0.002, Math.min(rangeStopCap, atrPct * slAtr));
       if (stopPct < atrPct) continue;
       const targetPct = Math.min(0.035, Math.max(0.004, atrPct * tpAtr), stopPct * (tpAtr / slAtr));
       // Net Maker R:R check (12 bps round-trip)
@@ -1512,17 +1593,64 @@ function runRange15mSimulation(
       const filled = side === "long" ? barNow.l <= limitPrice : barNow.h >= limitPrice;
       if (!filled) continue;
 
-      const riskBudget = Math.max(0, equity) * (config.riskPercent / 100);
+      // 高波动风险折半（对齐 VOLATILITY_REGIME: baselineBars=100, highExpansion=1.8, highAtrFraction=0.015, highRiskScale=0.5）
+      let atrBaseline = 0;
+      const baseStart = Math.max(0, curIdx - 100);
+      let baseCount = 0;
+      for (let bi = baseStart; bi < curIdx; bi++) {
+        const av = pre.atr14[bi];
+        if (av > 0) {
+          atrBaseline += av;
+          baseCount++;
+        }
+      }
+      if (baseCount > 0) atrBaseline /= baseCount;
+      const isHighVol = atrPct >= 0.015 || (atrBaseline > 0 && atr / atrBaseline >= 1.8);
+      const volRiskScale = isHighVol ? 0.5 : 1;
+
+      const riskBudget = Math.max(0, equity) * (config.riskPercent / 100) * volRiskScale;
       const notional = Math.min(Math.max(0, equity) * 0.4, riskBudget / (stopPct + feeRoundTrip));
       if (notional < 5) continue;
+
+      const stopLoss = side === "long" ? limitPrice * (1 - stopPct) : limitPrice * (1 + stopPct);
+      const takeProfit = side === "long" ? limitPrice * (1 + targetPct) : limitPrice * (1 - targetPct);
+
+      // 保守盘中路径：同根 15m K 线成交后若击穿止损，立即按止损结算，禁止把已打损仓位留到下一根
+      const instantSl = side === "long" ? barNow.l <= stopLoss : barNow.h >= stopLoss;
+      if (instantSl) {
+        const grossRet = side === "long" ? (stopLoss - limitPrice) / limitPrice : (limitPrice - stopLoss) / limitPrice;
+        const netRet = grossRet - feeRoundTrip;
+        const pnl = notional * netRet;
+        equity += pnl;
+        trades.push({
+          symbol: sym,
+          side,
+          entryTime: t,
+          exitTime: t + MIN15_MS,
+          entryPrice: Number(limitPrice.toFixed(6)),
+          exitPrice: Number(stopLoss.toFixed(6)),
+          stopLoss: Number(stopLoss.toFixed(6)),
+          takeProfit: Number(takeProfit.toFixed(6)),
+          leverage,
+          notional: Number(notional.toFixed(2)),
+          pnlUsdt: Number(pnl.toFixed(3)),
+          pnlPct: Number((netRet * 100).toFixed(2)),
+          exitReason: "stop_loss",
+          foldIndex: foldOf(t),
+        });
+        if (postSlCooldownMs > 0) {
+          slCooldownUntil.set(`${sym}:${side}`, t + MIN15_MS + postSlCooldownMs);
+        }
+        continue;
+      }
 
       openPositions.set(sym, {
         symbol: sym,
         side,
         entryTime: t,
         entryPrice: limitPrice,
-        stopLoss: side === "long" ? limitPrice * (1 - stopPct) : limitPrice * (1 + stopPct),
-        takeProfit: side === "long" ? limitPrice * (1 + targetPct) : limitPrice * (1 - targetPct),
+        stopLoss,
+        takeProfit,
         notional,
         expiresAt: t + maxHoldMs,
       });
@@ -1578,7 +1706,7 @@ export async function runQuantLabBacktest(
         const sym = fetchList[nextIdx++];
         const [barRes, fr] = await Promise.all([
           loadCachedBars(sym, interval, fetchStartMs, windowEndMs, deps.loadBars),
-          needFunding && sym !== "BTC"
+          needFunding
             ? loadCachedFundingRates(sym, fetchStartMs, windowEndMs, deps.loadFunding)
             : Promise.resolve(null as FundingRatePoint[] | null),
         ]);

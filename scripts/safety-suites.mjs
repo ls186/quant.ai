@@ -76,6 +76,7 @@ export const safetySuites = {
     'okxAccountProtection.test.ts',
     'p0SafetyHardening.test.ts',
     'p1ClosedLoopHardening.test.ts',
+    'p2BacktestAndSqliteHardening.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

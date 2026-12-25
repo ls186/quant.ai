@@ -8,6 +8,33 @@ import { acquireDatabaseWrite, databaseWriteKey } from "./writeCoordinator";
 export type { Client } from "@libsql/client";
 const logger = createLogger({ name: "database-contention", level: "info" });
 
+const STRIP_LEADING_SQL_COMMENTS_RE = /^(?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
+const SQL_COMMENTS_AND_STRINGS_RE = /--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g;
+const SQL_COMMENTS_ONLY_RE = /--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\//g;
+const MUTATING_CTE_KEYWORD_RE = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA)\b/i;
+const MUTATING_PRAGMA_RE = /^PRAGMA\s+(?:[a-z0-9_]+\.)?(wal_checkpoint|incremental_vacuum|optimize|shrink_memory|analysis_limit)\b/i;
+
+/**
+ * 判断单条 SQL 是否为严格只读查询，允许绕过单写队列并发读取（WAL 模式下读写不阻塞）。
+ * 支持 SELECT / EXPLAIN、纯读 CTE（WITH ... SELECT 且不含写关键字）以及无副作用的只读 PRAGMA。
+ */
+export function isReadOnlySql(sql: string): boolean {
+  const leadingSql = sql.replace(STRIP_LEADING_SQL_COMMENTS_RE, "");
+  if (!leadingSql) return false;
+  const sanitized = leadingSql.replace(SQL_COMMENTS_AND_STRINGS_RE, " ");
+  // 拒绝多语句拼接（防御只读前缀后拼接写语句）
+  if (/;\s*\S/.test(sanitized)) return false;
+  if (/^(SELECT|EXPLAIN)\b/i.test(leadingSql)) return true;
+  if (/^WITH\b/i.test(leadingSql)) {
+    return /\bSELECT\b/i.test(sanitized) && !MUTATING_CTE_KEYWORD_RE.test(sanitized);
+  }
+  if (/^PRAGMA\b/i.test(leadingSql)) {
+    const noComments = leadingSql.replace(SQL_COMMENTS_ONLY_RE, " ").trim();
+    return !/=/.test(noComments) && !MUTATING_PRAGMA_RE.test(noComments);
+  }
+  return false;
+}
+
 /** Yield the event loop: synchronous busy_timeout prevents local lock owners from progressing. */
 async function waitForLock<T>(operation: string, timeoutMs: number, run: () => Promise<T>): Promise<T> {
   const started = performance.now();
@@ -69,6 +96,12 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
   }
   let tail: Promise<unknown> = Promise.resolve();
   let synchronousApplied = process.env.DATABASE_SYNCHRONOUS?.toUpperCase() === "FULL";
+  let walAutoCheckpointApplied = false;
+  const configuredCheckpointPages = Number(process.env.DATABASE_WAL_AUTOCHECKPOINT ?? 1000);
+  const walAutoCheckpointPages =
+    Number.isSafeInteger(configuredCheckpointPages) && configuredCheckpointPages >= 100 && configuredCheckpointPages <= 20000
+      ? configuredCheckpointPages
+      : 1000;
   // Serialize each native attempt (not the retry delay or a detached transaction).
   // Otherwise reconnecting after one failure could close a concurrent operation's connection.
   function attempt<T>(run: () => T | Promise<T>): Promise<T> {
@@ -82,6 +115,14 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
           // Best-effort WAL tuning; retry on a later call without disrupting callers.
         }
       }
+      if (!walAutoCheckpointApplied) {
+        try {
+          await execute(`PRAGMA wal_autocheckpoint=${walAutoCheckpointPages}`);
+          walAutoCheckpointApplied = true;
+        } catch {
+          // Best-effort WAL autocheckpoint tuning; never disrupt callers.
+        }
+      }
       try { return await run(); }
       catch (error) {
         // libsql 0.5.22 can retain native statement state after BUSY, even when ROLLBACK
@@ -89,6 +130,7 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
         if ((error as { code?: string })?.code === "SQLITE_BUSY" && !client.closed) {
           await reconnect();
           synchronousApplied = process.env.DATABASE_SYNCHRONOUS?.toUpperCase() === "FULL";
+          walAutoCheckpointApplied = false;
         }
         throw error;
       }
@@ -99,14 +141,14 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
   client.execute = ((...args: Parameters<Client["execute"]>) => {
     const input = args[0] as string | { sql: string };
     const sql = typeof input === "string" ? input : input.sql;
-    const leadingSql = sql.replace(/^(?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/, "");
+    const leadingSql = sql.replace(STRIP_LEADING_SQL_COMMENTS_RE, "");
     if (/^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(leadingSql)) {
       return Promise.reject(new Error("Use client.transaction() for transaction control so the database write reservation covers its lifetime"));
     }
     const run = () => waitForLock("execute", timeoutMs, () => attempt(() => execute(...args)));
-    // Only unambiguous reads bypass the writer queue. WITH/PRAGMA and unknown SQL
-    // conservatively reserve it; no business SQL is rewritten or replayed.
-    return /^(SELECT|EXPLAIN)\b/i.test(leadingSql) ? run() : writing("execute", run);
+    // Only unambiguous reads bypass the writer queue (SELECT/EXPLAIN, read-only WITH CTE, read-only PRAGMA).
+    // All writes, mutating CTEs/PRAGMAs and unknown SQL conservatively reserve the writer queue.
+    return isReadOnlySql(sql) ? run() : writing("execute", run);
   }) as Client["execute"];
   client.transaction = async (mode?: TransactionMode) => {
     const release = mode === "read" ? () => {} : await acquireDatabaseWrite(writeKey, "transaction", timeoutMs);
