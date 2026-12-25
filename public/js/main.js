@@ -483,6 +483,14 @@ class TradingMonitor {
             if (tab) tab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
             const aiEqTab = document.getElementById('ai-tab-equity');
             if (aiEqTab) aiEqTab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
+            if (this.tokenizedStockModuleEnabled && !this.tradeSymbolCatalog?.equitiesLoaded) {
+                void this.loadTradeSymbolCatalog(true).then(() => {
+                    const curSym = this.normalizeChartSymbol(this.tradeChart?.symbol || '');
+                    if (curSym && this.isUsEquityTradeSymbol(curSym) && (!this.tradeChart?.candles?.length || this._renderedChartSymbol !== curSym)) {
+                        void this.loadTradeChart();
+                    }
+                });
+            }
         } catch (error) {
             console.warn('模块开关加载失败，保持默认隐藏', error);
         }
@@ -516,7 +524,8 @@ class TradingMonitor {
             this.loadTickerPrices(),
             this.loadOperationMode(),
             this.loadCircuitBreakerStatus(),
-            this.loadOpsSafetyStatus()
+            this.loadOpsSafetyStatus(),
+            this.loadTradeSymbolCatalog(true)
         ]);
     }
 
@@ -1324,6 +1333,10 @@ class TradingMonitor {
             btn.classList.toggle('is-active', active);
             btn.setAttribute('aria-pressed', String(active));
         });
+        if (next === 'us_equity' && this.tokenizedStockModuleEnabled && !this.tradeSymbolCatalog?.equitiesLoaded) {
+            void this.loadTradeSymbolCatalog(true);
+        }
+        this.renderTradeChartSymbolOptions({ force: true });
         void this.loadPositionsData();
         void this.loadOpenOrdersData();
     }
@@ -1335,6 +1348,9 @@ class TradingMonitor {
             this.tradeSymbolCatalog.equitySet.add(base);
             if (!this.tradeSymbolCatalog.equities.includes(base)) {
                 this.tradeSymbolCatalog.equities.push(base);
+            }
+            if (!this.tradeSymbolCatalog.equitiesLoaded) {
+                void this.loadTradeSymbolCatalog(true);
             }
         }
         if (filterAsset) this.setPortfolioAssetFilter(filterAsset);
@@ -1352,7 +1368,8 @@ class TradingMonitor {
     }
 
     async loadTradeSymbolCatalog(force = false) {
-        if (this.tradeSymbolCatalog.loaded && !force) return this.tradeSymbolCatalog;
+        const needEquities = Boolean(this.tokenizedStockModuleEnabled) && !this.tradeSymbolCatalog.equitiesLoaded;
+        if (this.tradeSymbolCatalog.loaded && !force && !needEquities) return this.tradeSymbolCatalog;
         try {
             if (force) this._requestCache?.delete?.('trade-symbol-filter');
             const [data, eqCatalog] = await Promise.all([
@@ -1393,6 +1410,7 @@ class TradingMonitor {
                 this.tradeSymbolCatalog.equitySet = eqSet;
                 this.tradeSymbolCatalog.equityPrices = eqPrices;
                 this.tradeSymbolCatalog.equityChanges = eqChanges;
+                this.tradeSymbolCatalog.equitiesLoaded = eqBases.length > 0;
             }
             this.tradeSymbolCatalog.loaded = true;
             this.renderTradeChartSymbolOptions({ force: true });
@@ -1519,12 +1537,15 @@ class TradingMonitor {
             `<option value="${this.escapeHtml(sym)}"${sym === activeVal ? ' selected' : ''}>${this.escapeHtml(formatOptionLabel(sym, isCustom))}</option>`;
 
         const groups = [];
+        const preferEquityFirst = this._portfolioAssetFilter === 'us_equity';
+        const eqGroupHtml = eqPool.length
+            ? `<optgroup label="${this.escapeHtml(t('美股永续 (Binance TradFi)'))}">${eqPool.map((s) => optHtml(s)).join('')}</optgroup>`
+            : '';
+        if (preferEquityFirst && eqGroupHtml) groups.push(eqGroupHtml);
         if (filteredPriority.length) {
             groups.push(`<optgroup label="${this.escapeHtml(t('★ 白名单与当前持仓'))}">${filteredPriority.map((s) => optHtml(s)).join('')}</optgroup>`);
         }
-        if (eqPool.length) {
-            groups.push(`<optgroup label="${this.escapeHtml(t('美股永续 (Binance TradFi)'))}">${eqPool.map((s) => optHtml(s)).join('')}</optgroup>`);
-        }
+        if (!preferEquityFirst && eqGroupHtml) groups.push(eqGroupHtml);
         if (filteredOther.length) {
             groups.push(`<optgroup label="${this.escapeHtml(t('其他可交易合约'))}">${filteredOther.map((s) => optHtml(s)).join('')}</optgroup>`);
         }
@@ -1571,7 +1592,7 @@ class TradingMonitor {
 
     async loadTradeChart() {
         if (!this.tradeChartContainer) return;
-        if (!this.tradeSymbolCatalog?.loaded) void this.loadTradeSymbolCatalog();
+        if (!this.tradeSymbolCatalog?.loaded || (this.tokenizedStockModuleEnabled && !this.tradeSymbolCatalog?.equitiesLoaded)) void this.loadTradeSymbolCatalog();
         const symbolInput = document.getElementById('trade-chart-symbol');
         const timeframeInput = document.getElementById('trade-chart-timeframe');
         const request = this._chartRequest = (this._chartRequest || 0) + 1;
