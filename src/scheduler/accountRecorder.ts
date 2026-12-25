@@ -82,13 +82,26 @@ export async function recordAccountAssets(
     await ensureAccountHistoryEnvironmentColumn(targetDb);
     const envId = quantEnvironment().id;
     // Get initial balance from database scoped to current trading environment
-    const initialResult = await targetDb.execute({
-      sql: "SELECT total_value FROM account_history WHERE environment = ? ORDER BY timestamp ASC LIMIT 1",
-      args: [envId],
+    // (preserving legacy untagged seed/history rows when no other environment rows exist,
+    // while strictly isolating cross-environment switches such as testnet -> live).
+    const envStats = await targetDb.execute({
+      sql: `SELECT
+        (SELECT total_value FROM account_history WHERE environment = ? ORDER BY timestamp ASC LIMIT 1) AS env_initial,
+        (SELECT COUNT(*) FROM account_history WHERE environment IS NOT NULL AND environment <> ?) AS other_env_rows,
+        (SELECT total_value FROM account_history WHERE environment IS NULL ORDER BY timestamp ASC LIMIT 1) AS legacy_initial`,
+      args: [envId, envId],
     });
-    const initialBalance = initialResult.rows[0]
-      ? Number.parseFloat(initialResult.rows[0].total_value as string)
-      : totalBalance; // Use current balance as initial if no history exists for this environment
+    const envInitial = envStats.rows[0]?.env_initial;
+    const otherEnvRows = Number(envStats.rows[0]?.other_env_rows ?? 0);
+    const legacyInitial = envStats.rows[0]?.legacy_initial;
+    const initialBalance =
+      envInitial != null
+        ? Number.parseFloat(String(envInitial))
+        : otherEnvRows > 0
+          ? totalBalance
+          : legacyInitial != null
+            ? Number.parseFloat(String(legacyInitial))
+            : totalBalance;
     
     // Calculate realized PnL and return percentage
     const realizedPnl = totalBalance - initialBalance;

@@ -5462,8 +5462,14 @@ export const closePositionTool = createTool({
         order: { id: String(order.id), type: "close", quantity: actualCloseSize } }) : undefined;
       const actualExitPrice = ownedSettlement?.price ?? confirmedClose.fillPrice;
       // An existing OKX liquidation must settle even if the account snapshot is ambiguous.
-      // The balance here is only used in the receipt. Leave ordinary reconciliation guards intact.
-      const account = emergencyQuantClose && getExchangeType() === "okx" ? null : await client.getFuturesAccount().catch(() => null);
+      // The balance here is only used in the receipt. Leave ordinary reconciliation guards intact,
+      // while allowing pure transient read outages (ExchangeReadUnavailableError) not to derail settlement.
+      const account = emergencyQuantClose && getExchangeType() === "okx"
+        ? null
+        : await client.getFuturesAccount().catch((err) => {
+            if (err instanceof ExchangeReadUnavailableError) return null;
+            throw err;
+          });
       const totalBalance = account?.total == null ? null
         : Number.parseFloat(account.total) + Number.parseFloat(account.unrealisedPnl || "0");
       const legacyIntent = legacyClose ? (await pendingQuantOrders(dbClient, symbol)).find(intent => intent.client_order_id === quantCloseIntentId) : undefined;
