@@ -38,7 +38,7 @@ function readManualDashboardStop(rawIntentNote: unknown, currentRowStop?: unknow
   try {
     const parsed = typeof rawIntentNote === "string" ? JSON.parse(rawIntentNote) : rawIntentNote;
     const mp = parsed && typeof parsed === "object" ? (parsed as any).manualProtection : null;
-    if (mp && (mp.source === "dashboard_manual" || mp.source === "exchange_manual")) {
+    if (mp && (mp.source === "dashboard_manual" || mp.source === "dashboard_manual_open" || mp.source === "exchange_manual")) {
       const sl = Number(mp.stopLoss);
       if (Number.isFinite(sl) && sl > 0) {
         const rowSl = Number(currentRowStop);

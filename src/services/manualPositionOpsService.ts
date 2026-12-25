@@ -350,16 +350,25 @@ export async function updateCryptoPositionProtection(
         const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
         const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
         const npState = nativeProtectionView(npKey, npRow.rows[0]?.value, quantEnvironment().id);
-        const actual = npState ? await client.getProtectiveStop(contract, npState.id).catch(() => null) : null;
-        if (
-          actual &&
-          actual.active &&
-          actual.id === npState?.id &&
-          Number.isFinite(Number(actual.triggerPrice)) &&
-          Number(actual.triggerPrice) > 0 &&
-          protectiveStopMatches(actual, { contract, side, price: Number(actual.triggerPrice) })
-        ) {
-          activeNativeStop = { id: actual.id, triggerPrice: Number(actual.triggerPrice) };
+        if (npState) {
+          let readFailed = false;
+          const actual = await client.getProtectiveStop(contract, npState.id).catch(() => {
+            readFailed = true;
+            return null;
+          });
+          if (
+            actual &&
+            actual.active &&
+            actual.id === npState.id &&
+            Number.isFinite(Number(actual.triggerPrice)) &&
+            Number(actual.triggerPrice) > 0 &&
+            protectiveStopMatches(actual, { contract, side, price: Number(actual.triggerPrice) })
+          ) {
+            activeNativeStop = { id: actual.id, triggerPrice: Number(actual.triggerPrice) };
+          } else if (readFailed && Number.isFinite(Number(npState.price)) && Number(npState.price) > 0) {
+            // 瞬时查询失败时保守按已追踪原生止损价走软硬分层，绝不贸然覆写硬止损引发非原子改价熔断
+            activeNativeStop = { id: npState.id, triggerPrice: Number(npState.price) };
+          }
         }
       } catch {}
     }

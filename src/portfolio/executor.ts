@@ -1001,7 +1001,7 @@ export async function executePortfolio(
 							maxMargin,
 							persistLayer: true,
 							reason: "portfolio_add",
-							...(deferTightenToSoftStop ? {} : { tightenStopLoss: add.newStop }),
+							tightenStopLoss: add.newStop,
 						},
 					},
 					onPrepared: (id) => { intentId = id; },

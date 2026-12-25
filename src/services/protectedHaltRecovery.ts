@@ -18,7 +18,7 @@ import { reconciliationRead } from "./exchangeReadFailure";
 type Reader = Pick<Client, "execute">;
 type RequiredStop = { contract: string; side: "long" | "short"; price: number; id: string };
 export type ProtectedRecoveryClient = Pick<IExchangeClient, "getPositions" | "getFuturesAccount"> &
-  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo">>;
+  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo" | "amendProtectiveStop">>;
 
 export const PROTECTED_HALT_RECOVERY_PHRASE = "保留已保护持仓解除熔断";
 
@@ -179,7 +179,7 @@ export async function readProtectedHaltRecoveryPreview(db: Reader): Promise<Prot
 export function isTransientReadHalt(halt: AccountHalt, failure: any): boolean {
   return halt.reason === "native_stop_verification_failed" && !halt.closeRequired &&
     failure?.haltTriggeredAt === (halt.initialTriggeredAt ?? halt.triggeredAt) &&
-    failure.kind === "exchange_read_unavailable" && ["get_positions", "sync_position"].includes(failure.stage) && !failure.autoRecoveryBlocked;
+    failure.kind === "exchange_read_unavailable" && ["get_positions", "sync_position", "cleanup_stop"].includes(failure.stage) && !failure.autoRecoveryBlocked;
 }
 
 function positive(value: unknown): number {
@@ -384,7 +384,17 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
     if (!state || state.environment !== environment.id || state.contract !== position.contract || state.side !== position.side ||
         typeof state.id !== "string" || !state.id || state.pending || state.cleanupPending || state.retiredIds?.length)
       throw new Error("持仓缺少已确认的原生保护归属，不能自动恢复");
-    const price = await getRequiredNativeStopPrice(db, { getContractInfo: client.getContractInfo.bind(client) }, position, position.side, rows);
+    const price = await getRequiredNativeStopPrice(
+      db,
+      {
+        getContractInfo: client.getContractInfo.bind(client),
+        ...(client.amendProtectiveStop ? { amendProtectiveStop: client.amendProtectiveStop.bind(client) } : {}),
+      },
+      position,
+      position.side,
+      rows,
+      { hasExistingTrackedStop: typeof client.amendProtectiveStop !== "function" },
+    );
     if (expected.has(`${position.contract}:${state.id}`)) throw new Error("多个持仓方向共用了同一原生止损编号，不能自动恢复");
     expected.set(`${position.contract}:${state.id}`, { contract: position.contract, side: position.side, price, id: state.id });
     const rawTp = before.config.find(row => row.key === `${nativeTakeProfitPrefix}${position.key}`)?.value;
@@ -534,7 +544,17 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
         typeof state.id !== "string" || !state.id || state.pending || state.cleanupPending || state.retiredIds?.length) {
       throw new Error("持仓缺少已确认的原生保护归属，不能带仓解除熔断");
     }
-    const price = await getRequiredNativeStopPrice(db, { getContractInfo: client.getContractInfo.bind(client) }, position, position.side, rows);
+    const price = await getRequiredNativeStopPrice(
+      db,
+      {
+        getContractInfo: client.getContractInfo.bind(client),
+        ...(client.amendProtectiveStop ? { amendProtectiveStop: client.amendProtectiveStop.bind(client) } : {}),
+      },
+      position,
+      position.side,
+      rows,
+      { hasExistingTrackedStop: typeof client.amendProtectiveStop !== "function" },
+    );
     if (expected.has(`${position.contract}:${state.id}`)) throw new Error("多个持仓方向共用了同一原生止损编号，不能带仓解除熔断");
     expected.set(`${position.contract}:${state.id}`, { contract: position.contract, side: position.side, price, id: state.id });
     const rawTp = before.config.find(row => row.key === `${nativeTakeProfitPrefix}${position.key}`)?.value;

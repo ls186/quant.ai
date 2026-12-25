@@ -11,7 +11,7 @@ export async function isReconciledHaltRecoveryEnabled(db: Pick<Client, "execute"
 export function operationalHaltTarget(reason: string) {
   const opening = /^unknown_open_order:([A-Z0-9]+):(q[a-f0-9]{24})$/.exec(reason);
   if (opening) return {symbol:opening[1],clientOrderId:opening[2],action:"open" as const};
-  const order = /^(add_accounting_failed|unknown_add_order|close_accounting_failed|unknown_close_order):([A-Z0-9]+):(q[a-f0-9]{24})$/.exec(reason);
+  const order = /^(add_accounting_failed|unknown_add_order|portfolio_add|close_accounting_failed|unknown_close_order):([A-Z0-9]+):(q[a-f0-9]{24})$/.exec(reason);
   if (order) return {symbol:order[2],clientOrderId:order[3]};
   const reconciliation = /^(quant_reconciliation|quant_order_recovery|position_cycle_reconciliation|position_pool_reconciliation):([A-Z0-9]+):.+/.exec(reason);
   if (reconciliation) return {symbol:reconciliation[2],clientOrderId:undefined};
@@ -19,6 +19,8 @@ export function operationalHaltTarget(reason: string) {
   if (portfolioUncertain) return {symbol:undefined,clientOrderId:portfolioUncertain[1],action:"portfolio_uncertain" as const};
   const portfolioExit = /^portfolio_exit:([A-Za-z0-9:_-]{4,128})$/.exec(reason);
   if (portfolioExit) return {symbol:undefined,clientOrderId:portfolioExit[1],action:"portfolio_exit" as const};
+  const portfolioStop = /^portfolio_stop:([A-Za-z0-9:_-]{4,128})$/.exec(reason);
+  if (portfolioStop) return {symbol:undefined,clientOrderId:portfolioStop[1],action:"portfolio_stop" as const};
   return null;
 }
 export function canRecoverOperationalHalt(halt: AccountHalt) {
@@ -42,6 +44,8 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
     return portfolioUncertainRecoveryProof(db, halt, target.clientOrderId, environment.id);
   if (target.action === "portfolio_exit" && target.clientOrderId)
     return portfolioExitRecoveryProof(db, halt, target.clientOrderId);
+  if (target.action === "portfolio_stop" && target.clientOrderId)
+    return portfolioStopRecoveryProof(db, halt, target.clientOrderId);
   if (target.action === "open" && target.clientOrderId && target.symbol)
     return openingRecoveryProof(db, halt, {symbol:target.symbol,clientOrderId:target.clientOrderId}, environment);
   if (!target.symbol) throw new Error("此熔断缺少目标标的");
@@ -280,6 +284,26 @@ async function portfolioExitRecoveryProof(db: Pick<Client, "execute">, halt: Acc
       throw new Error("组合退出成交回执与本地交易账本不一致");
     }
     return JSON.stringify({ positionUid, actions, openPos, trades });
+  }
+  return JSON.stringify({ positionUid, actions, openPos });
+}
+
+async function portfolioStopRecoveryProof(db: Pick<Client, "execute">, halt: AccountHalt, positionUid: string) {
+  const triggeredMs = Date.parse(halt.triggeredAt);
+  const actions = (await db.execute({
+    sql: "SELECT cycle_id, status, receipt, updated FROM ai_portfolio_actions WHERE target = ? AND action = 'tighten_stop' ORDER BY updated DESC LIMIT 5",
+    args: ["position:" + positionUid],
+  })).rows;
+  if (actions.some(a => ["submitting", "check_required"].includes(String(a.status)))) {
+    throw new Error("组合止损收紧动作仍待核验");
+  }
+  const settledAfter = actions.find(a => String(a.status) === "settled" && Number(a.updated) >= triggeredMs);
+  const openPos = (await db.execute({
+    sql: "SELECT position_uid, stop_loss FROM positions WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
+    args: [positionUid],
+  })).rows;
+  if (!settledAfter && openPos.length > 0) {
+    throw new Error("组合止损熔断尚未核验最终止损状态");
   }
   return JSON.stringify({ positionUid, actions, openPos });
 }

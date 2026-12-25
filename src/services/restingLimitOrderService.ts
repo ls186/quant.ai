@@ -248,7 +248,7 @@ export async function readProvisionalRestingOrderStop(
   if (!hasTable) return null;
   const envId = quantEnvironment().id;
   const rows = (await db.execute({
-    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','uncertain') AND contract=? AND side=?",
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('preparing','open','uncertain') AND contract=? AND side=?",
     args: [envId, contract, side],
   })).rows as unknown as RestingLimitOrderRecord[];
   const matched = rows.filter(
@@ -1084,7 +1084,7 @@ async function settleRestingOrderFill(
     if (filledSize < prior) throw new Error("regressing_resting_fill");
     const delta = filledSize - prior;
     const existingPos = await tx.execute({
-      sql: "SELECT quantity,entry_price FROM positions WHERE position_uid=? LIMIT 1",
+      sql: "SELECT quantity,entry_price,intent_note FROM positions WHERE position_uid=? LIMIT 1",
       args: [positionUid],
     });
     const isMidTerm4hOrder = order.owner === "midterm_4h_trend" ||
@@ -1094,13 +1094,35 @@ async function settleRestingOrderFill(
     if (delta > 0 && existingPos.rows.length) {
       if (!previous && !isMergeAddToExisting) throw new Error("unmatched_resting_position");
       const held = Number(existingPos.rows[0].quantity);
+      const heldEntry = Number(existingPos.rows[0].entry_price);
       const additionalCost = previous
         ? filledSize * fillPrice - prior * Number(previous.price)
         : delta * fillPrice;
       if (!(additionalCost > 0 && held >= 0)) throw new Error("invalid_resting_cost");
-      const average = (held * Number(existingPos.rows[0].entry_price) + additionalCost) / (held + delta);
-      await tx.execute({sql:"UPDATE positions SET quantity=?,entry_price=?,risk_usd=? WHERE position_uid=?",
-        args:[held+delta,average,Number(((held+delta)*quantoMultiplier*Math.abs(average-order.stop_loss)).toFixed(4)),positionUid]});
+      const average = (held * heldEntry + additionalCost) / (held + delta);
+      let nextIntentNote: string | null = existingPos.rows[0].intent_note == null ? null : String(existingPos.rows[0].intent_note);
+      const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+      const favorableShift = order.side === "long" ? average > heldEntry + 1e-12 : average < heldEntry - 1e-12;
+      if (!supportsAtomicAmend && favorableShift && heldEntry > 0) {
+        let noteObj: Record<string, unknown> = {};
+        try {
+          if (nextIntentNote) {
+            const parsed = JSON.parse(nextIntentNote);
+            noteObj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+              ? { ...(parsed as Record<string, unknown>) }
+              : { legacyIntentNote: nextIntentNote };
+          }
+        } catch {
+          noteObj = { legacyIntentNote: nextIntentNote };
+        }
+        const prevAnchor = Number(noteObj.nativeStopAnchorEntryPrice);
+        noteObj.nativeStopAnchorEntryPrice = Number.isFinite(prevAnchor) && prevAnchor > 0
+          ? (order.side === "long" ? Math.min(prevAnchor, heldEntry) : Math.max(prevAnchor, heldEntry))
+          : heldEntry;
+        nextIntentNote = JSON.stringify(noteObj);
+      }
+      await tx.execute({sql:"UPDATE positions SET quantity=?,entry_price=?,risk_usd=?,intent_note=? WHERE position_uid=?",
+        args:[held+delta,average,Number(((held+delta)*quantoMultiplier*Math.abs(average-order.stop_loss)).toFixed(4)),nextIntentNote,positionUid]});
     } else if (delta > 0) {
       if (previous) throw new Error("resting_closed_during_fill");
       await tx.execute({

@@ -44,7 +44,7 @@ export async function recordNativeProtectionFailure(db:Client,error:NativeProtec
       args:[NATIVE_PROTECTION_FAILURE_KEY,JSON.stringify(failure),failedAt]},
     {sql:`UPDATE system_config SET value=json_set(value,'$.lastFailureAt',?,'$.failureRevision',COALESCE(json_extract(value,'$.failureRevision'),0)+1,'$.autoRecoveryBlocked',
       CASE WHEN COALESCE(json_extract(value,'$.autoRecoveryBlocked'),0)=1 OR ?=1 THEN 1 ELSE 0 END),updated_at=? WHERE key=?`,
-      args:[failedAt,error.kind !== "exchange_read_unavailable" || !["get_positions", "sync_position"].includes(error.stage) ? 1 : 0,failedAt,NATIVE_PROTECTION_FAILURE_KEY]},
+      args:[failedAt,error.kind !== "exchange_read_unavailable" || !["get_positions", "sync_position", "cleanup_stop"].includes(error.stage) ? 1 : 0,failedAt,NATIVE_PROTECTION_FAILURE_KEY]},
     {sql:"INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
       args:["safety:account_halt",JSON.stringify(halt),failedAt]}], "write");
   }catch(diagnosticError){

@@ -394,7 +394,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         const rawNote = logicalPosition.localRow?.intent_note;
         const parsedNote = rawNote ? (typeof rawNote === "string" ? JSON.parse(rawNote) : rawNote) : null;
         const mp = parsedNote?.manualProtection;
-        if (mp && (mp.source === "dashboard_manual" || mp.source === "exchange_manual")) {
+        if (mp && (mp.source === "dashboard_manual" || mp.source === "dashboard_manual_open" || mp.source === "exchange_manual")) {
           if (Number(mp.stopLoss) > 0) hasManualStop = true;
           if (Number(mp.takeProfit) > 0) hasManualTakeProfit = true;
         }

@@ -19,7 +19,11 @@ import { binanceFundingPayments } from "./fundingPayments";
 import { parseBinanceSignedJson } from "./binanceSignedJson";
 import { binanceOrderReducesExposure, binancePendingOrderRisk } from "./pendingOrderRisk";
 import { binanceProtectiveStop } from "./protectiveStopDetails";
-import { ProtectiveStopAlreadyExistsError } from "./protectiveStopConflict";
+import {
+  ProtectiveStopAlreadyExistsError,
+  ProtectiveStopPositionMissingError,
+  ProtectiveStopTriggerCrossedError,
+} from "./protectiveStopConflict";
 import { binancePrivateRestBaseUrl, binancePublicRestBaseUrls } from "./binanceEndpointConfig";
 import { OrderNotSubmittedError, checkOrderBeforeSend } from "./orderSubmissionError";
 import { OrderLookupNotFoundError } from "./orderLookupNotFound";
@@ -66,8 +70,12 @@ function binanceLookupMissing(error: unknown, endpoint: "/fapi/v1/order" | "/fap
 }
 
 function binanceCcxtReadFailure(error: unknown, operation: string, secrets: string[]) {
-  const { ExchangeNotAvailable, RequestTimeout } = createRequire(import.meta.url)("ccxt");
-  return error instanceof ExchangeNotAvailable || error instanceof RequestTimeout
+  const { ExchangeNotAvailable, RequestTimeout, RateLimitExceeded, DDoSProtection, NetworkError } = createRequire(import.meta.url)("ccxt");
+  return error instanceof ExchangeNotAvailable ||
+    error instanceof RequestTimeout ||
+    error instanceof RateLimitExceeded ||
+    error instanceof DDoSProtection ||
+    error instanceof NetworkError
     ? new ExchangeReadUnavailableError(`Binance ${operation} 暂不可用: ${tradingErrorMessage(error, secrets)}`) : error;
 }
 
@@ -309,17 +317,19 @@ export class BinanceClient {
 
             throw new OrderNotSubmittedError(`Binance 提交准备 GET ${endpoint} failed: HTTP ${res.status}`);
           }
-          if (isRateLimited && i < maxRetries) {
-
-            const retryAfterHeader = res.headers.get("Retry-After");
-            let delayMs = 600 * Math.pow(2, i) + Math.floor(Math.random() * 300);
-            if (retryAfterHeader) {
-              const ra = parseFloat(retryAfterHeader);
-              if (!Number.isNaN(ra) && ra > 0 && ra < 60) delayMs = Math.min(ra * 1000, 5000);
+          if (isRateLimited) {
+            if (i < maxRetries) {
+              const retryAfterHeader = res.headers.get("Retry-After");
+              let delayMs = 600 * Math.pow(2, i) + Math.floor(Math.random() * 300);
+              if (retryAfterHeader) {
+                const ra = parseFloat(retryAfterHeader);
+                if (!Number.isNaN(ra) && ra > 0 && ra < 60) delayMs = Math.min(ra * 1000, 5000);
+              }
+              logger.warn(`命中限流(HTTP ${res.status}), 延迟 ${delayMs}ms 后重试 ${i + 1}/${maxRetries}: GET ${endpoint}`);
+              await new Promise(r => setTimeout(r, delayMs));
+              continue;
             }
-            logger.warn(`命中限流(HTTP ${res.status}), 延迟 ${delayMs}ms 后重试 ${i + 1}/${maxRetries}: GET ${endpoint}`);
-            await new Promise(r => setTimeout(r, delayMs));
-            continue;
+            throw new ExchangeReadUnavailableError(`Binance GET ${endpoint} 暂不可用: HTTP ${res.status}`);
           }
           // 中文注释：5xx 服务端错误可重试（指数退避）；418/403 表示 IP 或访问受限，直接抛错；其它错误解析 code/msg 便于排查
           if (res.status >= 500) {
@@ -424,7 +434,7 @@ export class BinanceClient {
           await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
           const {res: res2, text: t2} = await send();
           if (!res2.ok) {
-            if ([500, 502, 503, 504].includes(res2.status))
+            if (method === "GET" && [429, 500, 502, 503, 504].includes(res2.status))
               throw new ExchangeReadUnavailableError(`Binance GET ${endpoint} 暂不可用: HTTP ${res2.status}`);
             throw new Error(`Binance ${method} ${endpoint} failed: ${res2.status} ${t2}`);
           }
@@ -438,7 +448,7 @@ export class BinanceClient {
           await exchangeRateLimiter.acquire("binance", classifyBinanceEndpoint(endpoint, method));
           const {res: res2, text: t2} = await send();
           if (!res2.ok) {
-            if ([500, 502, 503, 504].includes(res2.status))
+            if (method === "GET" && [429, 500, 502, 503, 504].includes(res2.status))
               throw new ExchangeReadUnavailableError(`Binance GET ${endpoint} 暂不可用: HTTP ${res2.status}`);
             throw new Error(`Binance ${method} ${endpoint} failed: ${res2.status} ${t2}`);
           }
@@ -1449,8 +1459,14 @@ export class BinanceClient {
       triggerPrice: formatOrderDecimal(triggerPrice), closePosition: "true", workingType: "MARK_PRICE",
       ...(clientOrderId ? { clientAlgoId: clientOrderId } : {}),
     }, "POST").catch(error => {
-      if (error instanceof Error && /^Binance POST \/fapi\/v1\/algoOrder failed: 400 \(code -4130\)/.test(error.message))
-        throw new ProtectiveStopAlreadyExistsError("Binance -4130");
+      if (error instanceof Error) {
+        if (/^Binance POST \/fapi\/v1\/algoOrder failed: 400 \(code -4130\)/.test(error.message))
+          throw new ProtectiveStopAlreadyExistsError("Binance -4130");
+        if (/^Binance POST \/fapi\/v1\/algoOrder failed: 400 \(code -2021\)/.test(error.message))
+          throw new ProtectiveStopTriggerCrossedError("Binance -2021");
+        if (/^Binance POST \/fapi\/v1\/algoOrder failed: 400 \(code -2022\)/.test(error.message))
+          throw new ProtectiveStopPositionMissingError("Binance -2022");
+      }
       throw error;
     });
     if (!result.algoId) throw new Error("Binance 保护单未返回 algoId");
