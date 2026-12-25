@@ -2960,58 +2960,88 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						const prevOrderId = position.nativeStopOrderId;
 						const prevStop = position.stopLoss;
 						const prevMeta = position.metadata;
-						position.stopLoss = beStop;
-						const nextMeta = {
-							...(position.metadata || {}),
-							initialStopLoss: initialStop,
-							stopLoss: beStop,
-							breakevenMoved: true,
-							breakevenMovedAt: new Date(nowMs).toISOString(),
-						};
-						position.metadata = nextMeta;
-						if (executionMode !== "dry_run" && typeof client.placeProtectiveStop === "function") {
-							if (prevOrderId && typeof client.cancelProtectiveStop === "function") {
-								await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
-							}
-							try {
-								await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
-							} catch (reattachErr) {
-								console.error(
-									`[tokenized-stock] 美股移保本重挂原生止损失败 (${position.symbol} beStop=${beStop} prevStop=${prevStop})，立即回退尝试恢复原止损单避免裸仓:`,
-									message(reattachErr),
-								);
-								position.stopLoss = prevStop;
-								position.metadata = prevMeta;
-								if (prevStop && prevStop > 0) {
-									try {
-										await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
-										actions.push({
-											positionId: position.positionId,
-											symbol: position.symbol,
-											action: "stop_reattached",
-											detail: `移保本至 ${beStop} 失败，已恢复原原生止损 ${prevStop}`,
-										});
-										continue;
-									} catch (restoreErr) {
-										await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
-										throw restoreErr;
-									}
-								}
-								await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
-								throw reattachErr;
-							}
-						} else {
+						const supportsAtomicAmend = typeof (client as any).amendProtectiveStop === "function";
+						const useLayeredSoftBe =
+							executionMode !== "dry_run" &&
+							Boolean(prevOrderId) &&
+							!supportsAtomicAmend &&
+							Number.isFinite(Number(prevStop)) &&
+							Number(prevStop) > 0;
+						if (useLayeredSoftBe) {
+							// 不支持原子改价的交易所（如 Binance）：采用软硬分层保本，保留原原生止损硬单避免先撤后挂造裸仓与熔断，
+							// 将保本价写入 metadata.softBreakevenStop 由本地监控实时触发市价平仓。
+							const nextMeta = {
+								...(position.metadata || {}),
+								initialStopLoss: initialStop,
+								softBreakevenStop: beStop,
+								breakevenMoved: true,
+								breakevenMovedAt: new Date(nowMs).toISOString(),
+							};
+							position.metadata = nextMeta;
 							await dbClient.execute({
-								sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, metadata_json=?, updated_at=? WHERE position_id=?",
-								args: [beStop, encodeJson(nextMeta), new Date(nowMs).toISOString(), position.positionId],
+								sql: "UPDATE tokenized_stock_contract_positions SET metadata_json=?, updated_at=? WHERE position_id=?",
+								args: [encodeJson(nextMeta), new Date(nowMs).toISOString(), position.positionId],
+							});
+							actions.push({
+								positionId: position.positionId,
+								symbol: position.symbol,
+								action: "breakeven_moved",
+								detail: `浮盈达到 ${settings.breakevenRMultiple}R，软硬分层保本生效：保留原原生止损 ${prevStop}，本地软保本止损收紧至 ${beStop}`,
+							});
+						} else {
+							position.stopLoss = beStop;
+							const nextMeta = {
+								...(position.metadata || {}),
+								initialStopLoss: initialStop,
+								stopLoss: beStop,
+								breakevenMoved: true,
+								breakevenMovedAt: new Date(nowMs).toISOString(),
+							};
+							position.metadata = nextMeta;
+							if (executionMode !== "dry_run" && typeof client.placeProtectiveStop === "function") {
+								if (prevOrderId && typeof client.cancelProtectiveStop === "function") {
+									await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
+								}
+								try {
+									await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+								} catch (reattachErr) {
+									console.error(
+										`[tokenized-stock] 美股移保本重挂原生止损失败 (${position.symbol} beStop=${beStop} prevStop=${prevStop})，立即回退尝试恢复原止损单避免裸仓:`,
+										message(reattachErr),
+									);
+									position.stopLoss = prevStop;
+									position.metadata = prevMeta;
+									if (prevStop && prevStop > 0) {
+										try {
+											await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+											actions.push({
+												positionId: position.positionId,
+												symbol: position.symbol,
+												action: "stop_reattached",
+												detail: `移保本至 ${beStop} 失败，已恢复原原生止损 ${prevStop}`,
+											});
+											continue;
+										} catch (restoreErr) {
+											await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
+											throw restoreErr;
+										}
+									}
+									await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
+									throw reattachErr;
+								}
+							} else {
+								await dbClient.execute({
+									sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, metadata_json=?, updated_at=? WHERE position_id=?",
+									args: [beStop, encodeJson(nextMeta), new Date(nowMs).toISOString(), position.positionId],
+								});
+							}
+							actions.push({
+								positionId: position.positionId,
+								symbol: position.symbol,
+								action: "breakeven_moved",
+								detail: `浮盈达到 ${settings.breakevenRMultiple}R，止损已上移至保本价 ${beStop}`,
 							});
 						}
-						actions.push({
-							positionId: position.positionId,
-							symbol: position.symbol,
-							action: "breakeven_moved",
-							detail: `浮盈达到 ${settings.breakevenRMultiple}R，止损已上移至保本价 ${beStop}`,
-						});
 					}
 				}
 			}
@@ -3070,6 +3100,37 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					detail: res.success
 						? `模拟止损触发平仓 @ ${markPrice}`
 						: `模拟止损平仓失败: ${res.message}`,
+				});
+				continue;
+			}
+
+			// 2b. Real-mode soft breakeven trigger (layered on top of preserved native stop)
+			const softBeStop = Number(position.metadata?.softBreakevenStop);
+			if (
+				executionMode !== "dry_run" &&
+				!pauseAutoManage &&
+				Number.isFinite(softBeStop) &&
+				softBeStop > 0 &&
+				((position.side === "long" && markPrice <= softBeStop) ||
+					(position.side === "short" && markPrice >= softBeStop))
+			) {
+				const res = await executeTokenizedStockContractClose(
+					{
+						positionId: position.positionId,
+						percent: 100,
+						price: markPrice,
+						source: "equity_soft_breakeven",
+						idempotencyKey: `eq-softbe-${position.positionId}-${closeBucket}`,
+					},
+					{ client },
+				);
+				actions.push({
+					positionId: position.positionId,
+					symbol: position.symbol,
+					action: res.success ? "stop_loss_closed" : "error",
+					detail: res.success
+						? `触发软保本止损 ${softBeStop}，已市价平仓 @ ${markPrice}`
+						: `软保本止损平仓失败: ${res.message}`,
 				});
 				continue;
 			}

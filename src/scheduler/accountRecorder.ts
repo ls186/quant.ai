@@ -25,6 +25,8 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type FuturesAccountInfo } from "../services/exchangeClient";
 import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { getChinaTimeISO } from "../utils/timeUtils";
+import { ensureAccountHistoryEnvironmentColumn } from "../services/accountSafety";
+import { quantEnvironment } from "../quant/environment";
 
 const logger = createLogger({
   name: "account-recorder",
@@ -77,13 +79,16 @@ export async function recordAccountAssets(
       return null;
     }
     
-    // Get initial balance from database
-    const initialResult = await targetDb.execute(
-      "SELECT total_value FROM account_history ORDER BY timestamp ASC LIMIT 1"
-    );
+    await ensureAccountHistoryEnvironmentColumn(targetDb);
+    const envId = quantEnvironment().id;
+    // Get initial balance from database scoped to current trading environment
+    const initialResult = await targetDb.execute({
+      sql: "SELECT total_value FROM account_history WHERE environment = ? ORDER BY timestamp ASC LIMIT 1",
+      args: [envId],
+    });
     const initialBalance = initialResult.rows[0]
       ? Number.parseFloat(initialResult.rows[0].total_value as string)
-      : totalBalance; // Use current balance as initial if no history exists
+      : totalBalance; // Use current balance as initial if no history exists for this environment
     
     // Calculate realized PnL and return percentage
     const realizedPnl = totalBalance - initialBalance;
@@ -91,11 +96,11 @@ export async function recordAccountAssets(
       ? (realizedPnl / initialBalance) * 100 
       : 0;
     
-    // Save to database
+    // Save to database with environment tag to isolate testnet/live equity peaks
     await targetDb.execute({
       sql: `INSERT INTO account_history 
-            (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent, environment)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         getChinaTimeISO(),
         totalBalance,
@@ -104,6 +109,7 @@ export async function recordAccountAssets(
         unrealisedPnl,
         realizedPnl,
         returnPercent,
+        envId,
       ],
     });
     

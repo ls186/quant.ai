@@ -15,6 +15,22 @@ import { operationalHaltTarget } from "./operationalHaltPolicy";
 import { BINANCE_USDT_RISK_PRINCIPAL, binanceUsdtRiskEnabled, readBinanceUsdtRisk, type BinanceUsdtRiskAccount } from "./binanceUsdtRisk";
 
 export const ACCOUNT_HALT_KEY = "safety:account_halt";
+const accountHistoryEnvReady = new WeakSet<object>();
+
+export async function ensureAccountHistoryEnvironmentColumn(db: Pick<Client, "execute">): Promise<boolean> {
+  if (accountHistoryEnvReady.has(db as unknown as object)) return true;
+  try {
+    const cols = (await db.execute("PRAGMA table_info(account_history)")).rows;
+    if (!cols.length) return false;
+    if (!cols.some((r) => String(r.name) === "environment")) {
+      await db.execute("ALTER TABLE account_history ADD COLUMN environment TEXT");
+    }
+    accountHistoryEnvReady.add(db as unknown as object);
+    return true;
+  } catch {
+    return false;
+  }
+}
 export interface AccountHalt {
   closeScope?: "account" | "leg";
   previousHalt?: AccountHalt;
@@ -276,10 +292,40 @@ export async function inspectAndApplyAccountSafety(db: Client, account: AccountS
   let baseline = native?.baseline ?? equity;
   let peak = native?.peak ?? equity;
   if (!native) {
-    const result = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history) AS peak,
-      (SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
-    baseline = Number(result.rows[0]?.baseline ?? equity);
-    peak = Math.max(equity, Number(result.rows[0]?.peak ?? 0));
+    const envId = quantEnvironment().id;
+    const cols = (await db.execute("PRAGMA table_info(account_history)")).rows;
+    const hasEnvCol = cols.some((r) => String(r.name) === "environment");
+    if (hasEnvCol) {
+      const envStats = await db.execute({
+        sql: `SELECT
+          (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment = ?) AS env_peak,
+          (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL) > 0 ORDER BY timestamp ASC LIMIT 1) AS env_baseline,
+          (SELECT COUNT(*) FROM account_history WHERE environment IS NOT NULL AND environment <> ?) AS other_env_rows`,
+        args: [envId, envId, envId],
+      });
+      const envPeak = Number(envStats.rows[0]?.env_peak ?? 0);
+      const envBaseline = Number(envStats.rows[0]?.env_baseline ?? 0);
+      const otherEnvRows = Number(envStats.rows[0]?.other_env_rows ?? 0);
+      if (envBaseline > 0 || envPeak > 0) {
+        baseline = envBaseline > 0 ? envBaseline : equity;
+        peak = Math.max(equity, envPeak);
+      } else if (otherEnvRows > 0) {
+        // 切换到全新环境（如从测试网 5000U 切换到实盘 500U）时，绝不沿用旧环境历史峰值误触发回撤强平。
+        baseline = equity;
+        peak = equity;
+      } else {
+        // 兼容老库无 environment 标记的历史行
+        const legacy = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment IS NULL) AS peak,
+          (SELECT total_value FROM account_history WHERE environment IS NULL AND CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
+        baseline = Number(legacy.rows[0]?.baseline ?? equity);
+        peak = Math.max(equity, Number(legacy.rows[0]?.peak ?? 0));
+      }
+    } else {
+      const result = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history) AS peak,
+        (SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
+      baseline = Number(result.rows[0]?.baseline ?? equity);
+      peak = Math.max(equity, Number(result.rows[0]?.peak ?? 0));
+    }
   }
   const decision=evaluateAccountSafetySnapshot({protocol:1,currentEquity,initialEquity:baseline,peakEquity:peak,
     liquidationEquity:equity,policy});
