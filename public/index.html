@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261225-eqp1">
+<html lang="zh-CN" data-asset-version="20261225-eqp2">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -30,7 +30,7 @@
     <link rel="stylesheet" href="/css/scanner-lab.css?v=20261214-labapply1">
     <link rel="stylesheet" href="/css/quant-lab-backtest.css?v=20261215-equity12">
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
-    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261225-eqp1">
+    <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261225-eqp2">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261219-ui3">
     <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/manual-open-drawer.css?v=20261217-mo1">
@@ -1362,6 +1362,7 @@
                             </div>
                             <div class="equity-header-actions" role="group" aria-label="美股永续总览操作" data-i18n-attrs>
                                 <span class="equity-refresh-meta" id="equity-last-refresh" role="status" data-i18n>尚未刷新</span>
+                                <button type="button" class="cyber-btn cyber-btn-primary" id="equity-manual-open-btn" data-i18n>手动开仓</button>
                                 <button type="button" class="cyber-btn" id="equity-jump-backtest" data-i18n>美股回测</button>
                                 <button type="button" class="cyber-btn" id="equity-refresh-all" data-i18n>刷新总览</button>
                             </div>
@@ -1369,6 +1370,7 @@
 
                         <nav class="equity-subtabs" aria-label="美股永续工作区导航" data-i18n-attrs>
                             <button type="button" class="cyber-btn equity-subtab-btn is-active" aria-current="true" data-equity-tab-target="dashboard" data-i18n>交易看板</button>
+                            <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="audit" data-i18n>决策审计</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="ledger" data-i18n>持仓与流水</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="context" data-i18n>标的上下文</button>
                             <button type="button" class="cyber-btn equity-subtab-btn" aria-current="false" data-equity-tab-target="config" data-i18n>配置与风控</button>
@@ -1480,7 +1482,10 @@
                                                 <h2 class="equity-card-title" data-i18n>结构化组合决策</h2>
                                                 <p class="equity-card-sub" data-i18n>单次 JSON 裁决 · 确定性止损与风险仓位 · 完整周期审计。</p>
                                             </div>
-                                            <button type="button" class="cyber-btn" id="equity-decision-run" data-i18n>立即运行组合决策</button>
+                                            <div class="equity-card-actions">
+                                                <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-open-audit-tab" data-i18n>完整审计 ›</button>
+                                                <button type="button" class="cyber-btn" id="equity-decision-run" data-i18n>立即运行组合决策</button>
+                                            </div>
                                         </div>
                                         <div class="equity-wait-banner" id="equity-wait-banner" hidden></div>
                                         <div class="equity-cycles-list custom-scroll" id="equity-cycles-list">
@@ -1492,6 +1497,30 @@
                                             <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-cycles-next" data-i18n>下一页</button>
                                         </div>
                                     </div>
+                                </div>
+                            </div>
+
+                            <div class="equity-card" id="equity-radar-card" style="margin-top:14px;">
+                                <div class="equity-card-head">
+                                    <div>
+                                        <h2 class="equity-card-title" data-i18n>全市场准入矩阵与三引擎实时雷达</h2>
+                                        <p class="equity-card-sub" data-i18n>查看币安美股全目录流动性、上市天数、准入层级、财报预警与三引擎实时监控，点击任意合约切换 K 线。</p>
+                                    </div>
+                                    <div class="equity-radar-toolbar">
+                                        <input type="search" id="equity-radar-search" class="cyber-input equity-radar-search" placeholder="筛选标的或板块" aria-label="筛选全市场标的或板块" data-i18n-attrs="placeholder,aria-label" />
+                                        <label class="equity-radar-check"><input type="checkbox" id="equity-radar-watchlist-only" /> <span data-i18n>仅白名单</span></label>
+                                        <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-radar-refresh" data-i18n>刷新雷达</button>
+                                    </div>
+                                </div>
+                                <div class="equity-radar-tabs" role="tablist" aria-label="美股雷达视图切换" data-i18n-attrs>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn is-active" data-equity-radar-tab="matrix" data-i18n>全市场准入矩阵</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-radar-tab="xsec" data-i18n>XSec 动量榜 (L3/S3)</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-radar-tab="ibs" data-i18n>IBS+RSI2 蓝筹雷达</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-radar-tab="proxy" data-i18n>COIN-BTC 跨市场残差</button>
+                                    <span class="equity-refresh-meta" id="equity-radar-meta" style="margin-left:auto;">--</span>
+                                </div>
+                                <div class="equity-table-wrap" id="equity-radar-content">
+                                    <div class="equity-empty" data-i18n>正在加载全市场行情与三引擎雷达…</div>
                                 </div>
                             </div>
 
@@ -1525,9 +1554,88 @@
                             </div>
                         </div>
 
+                        <!-- SUB-TAB 1B: DECISION AUDIT (MASTER-DETAIL) -->
+                        <div data-equity-tab-panel="audit" hidden>
+                            <div class="equity-card">
+                                <div class="equity-card-head">
+                                    <div>
+                                        <h2 class="equity-card-title" data-i18n>美股组合决策审计工作台</h2>
+                                        <p class="equity-card-sub" data-i18n>左右分栏原地审查每轮候选比较、三引擎触发、风控拦截与执行回执。</p>
+                                    </div>
+                                    <div class="equity-radar-toolbar">
+                                        <input type="search" id="equity-audit-search" class="cyber-input equity-radar-search" placeholder="搜索标的或理由" aria-label="搜索美股决策记录" data-i18n-attrs="placeholder,aria-label" />
+                                        <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-audit-refresh" data-i18n>刷新审计</button>
+                                        <button type="button" class="cyber-btn" id="equity-audit-run" data-i18n>立即运行组合决策</button>
+                                    </div>
+                                </div>
+                                <div class="equity-audit-chips" id="equity-audit-chips" role="group" aria-label="按决策状态筛选" data-i18n-attrs>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn is-active" data-equity-audit-status="all" data-i18n>全部</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-audit-status="executed" data-i18n>已执行</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-audit-status="resting" data-i18n>挂单中</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-audit-status="hold" data-i18n>观望</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-audit-status="blocked" data-i18n>已阻断</button>
+                                    <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-audit-status="failed" data-i18n>执行失败</button>
+                                </div>
+                                <div class="equity-audit-split">
+                                    <div class="equity-audit-master">
+                                        <div id="equity-audit-list" class="equity-audit-list">
+                                            <div class="equity-empty" data-i18n>正在加载决策审计列表…</div>
+                                        </div>
+                                        <div class="equity-cycles-pagination" id="equity-audit-pagination" hidden>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-audit-prev" data-i18n>上一页</button>
+                                            <span class="equity-refresh-meta" id="equity-audit-page-info">--</span>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-audit-next" data-i18n>下一页</button>
+                                        </div>
+                                    </div>
+                                    <div class="equity-audit-detail" id="equity-audit-detail">
+                                        <div class="equity-empty" data-i18n>点击左侧任意决策记录，在此查看完整候选对比、执行回执与审计详情。</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
                         <!-- SUB-TAB 2: LEDGER -->
                         <div data-equity-tab-panel="ledger" hidden>
                             <div class="equity-side-stack">
+                                <div class="equity-card" id="equity-perf-card">
+                                    <div class="equity-card-head">
+                                        <div>
+                                            <h2 class="equity-card-title" data-i18n>美股绩效归因与交易收益日历</h2>
+                                            <p class="equity-card-sub" data-i18n>支持按模拟演练 (dry_run) / 测试网 / 实盘独立统计平仓盈亏、分引擎表现与逐日热力日历。</p>
+                                        </div>
+                                        <div class="equity-perf-mode-tabs" id="equity-perf-mode-tabs" role="tablist" aria-label="绩效口径切换" data-i18n-attrs>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn is-active" data-equity-perf-mode="all" data-i18n>全部口径</button>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-perf-mode="dry_run" data-i18n>模拟演练</button>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-perf-mode="testnet" data-i18n>测试网</button>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" data-equity-perf-mode="live" data-i18n>正式实盘</button>
+                                            <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-perf-refresh" data-i18n>刷新绩效</button>
+                                        </div>
+                                    </div>
+                                    <div class="equity-perf-kpi-grid" id="equity-perf-kpi-grid">
+                                        <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>已平仓 / 胜率</span><strong class="equity-kpi-value" id="equity-perf-trades">--</strong><span class="equity-kpi-sub" id="equity-perf-winrate">--</span></div>
+                                        <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>已实现净盈亏</span><strong class="equity-kpi-value" id="equity-perf-pnl">--</strong><span class="equity-kpi-sub" id="equity-perf-avg">--</span></div>
+                                        <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>盈亏比 (PF)</span><strong class="equity-kpi-value" id="equity-perf-pf">--</strong><span class="equity-kpi-sub" id="equity-perf-fees">--</span></div>
+                                        <div class="equity-kpi-card"><span class="equity-kpi-label" data-i18n>当前在持浮盈亏</span><strong class="equity-kpi-value" id="equity-perf-open-pnl">--</strong><span class="equity-kpi-sub" id="equity-perf-open-cnt">--</span></div>
+                                    </div>
+                                    <div class="equity-table-wrap" style="margin-top:12px;">
+                                        <table class="cyber-table">
+                                            <thead>
+                                                <tr>
+                                                    <th data-i18n>策略引擎</th>
+                                                    <th data-i18n>平仓笔数</th>
+                                                    <th data-i18n>胜 / 负</th>
+                                                    <th data-i18n>胜率</th>
+                                                    <th data-i18n>盈亏比 (PF)</th>
+                                                    <th data-i18n>已实现净盈亏</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="equity-perf-strategy-body">
+                                                <tr class="paper-empty-row"><td colspan="6" data-i18n>当前口径下暂无已平仓归因记录</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <div id="equity-trading-calendar-host" style="margin-top:14px;"></div>
+                                </div>
                                 <div class="equity-card">
                                     <div class="equity-card-head">
                                         <div>
@@ -1568,7 +1676,9 @@
                                             <button type="button" class="cyber-btn tokenized-mini-btn" id="equity-limit-prefill" data-i18n>按当前行情填入</button>
                                         </div>
                                     </div>
-                                    <div class="equity-config-grid" id="equity-manual-limit-form" style="margin-bottom:12px;">
+                                    <details class="equity-manual-gtx-fold" style="margin-bottom:12px;">
+                                        <summary class="equity-manual-gtx-summary" data-i18n>展开手工 GTX 限价表单（日常推荐使用顶部「手动开仓」抽屉）</summary>
+                                    <div class="equity-config-grid" id="equity-manual-limit-form" style="margin-top:10px;">
                                         <label class="equity-config-field">
                                             <span class="equity-config-label" data-i18n>合约</span>
                                             <input id="equity-limit-symbol" type="text" class="cyber-input" value="NVDAUSDT" />
@@ -1608,6 +1718,7 @@
                                             <button type="button" class="cyber-btn cyber-btn-primary tokenized-mini-btn" id="equity-limit-submit" data-i18n>提交被动限价单</button>
                                         </div>
                                     </div>
+                                    </details>
                                     <div class="equity-table-wrap">
                                         <table class="cyber-table">
                                             <thead>
@@ -4430,7 +4541,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261225-eqp1"></script>
+    <script src="/locales/en-US.js?v=20261225-eqp2"></script>
     <script src="/locales/modules-en-US.js?v=20261225-evo1"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5306,7 +5417,7 @@
     <script src="/js/advanced-settings.js?v=20261221-ui4"></script>
     <script src="/js/config-help.js?v=20261221-forward2"></script>
     <script src="/js/main.js?v=20261223-funding1"></script>
-    <script src="/js/us-equity-perp.js?v=20261225-eqp1"></script>
+    <script src="/js/us-equity-perp.js?v=20261225-eqp2"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>

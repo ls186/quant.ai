@@ -39,6 +39,7 @@ const { loadExternalUsEquitySma200Map } = await import("../../src/services/usEqu
 const { previewUsEquityBacktestApply, saveUsEquityBacktestRun } = await import(
 	"../../src/services/usEquityBacktestLabService"
 );
+const { buildUsEquityPerformanceReport } = await import("../../src/services/usEquityRadarService");
 const { quantDb } = await import("../../src/quant/storage");
 
 const tmpDir = mkdtempSync(join(tmpdir(), "us-equity-p0p1-"));
@@ -385,6 +386,79 @@ try {
 			applyPreview.diffs.some((d) => d.key === "TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE" && d.nextValue === "3"),
 			"回测应用差异预览必须包含 TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE",
 		);
+
+		// =========================================================================
+		// 8. P2: 美股分口径绩效归因与收益日历数据聚合（支持 dry_run / testnet / live 切换）
+		// =========================================================================
+		await db.execute(`
+			CREATE TABLE IF NOT EXISTS tokenized_stock_contract_positions (
+				position_id TEXT PRIMARY KEY,
+				asset_class TEXT NOT NULL,
+				symbol TEXT NOT NULL,
+				contract TEXT NOT NULL,
+				side TEXT NOT NULL,
+				status TEXT NOT NULL,
+				leverage REAL NOT NULL,
+				quantity REAL NOT NULL,
+				entry_price REAL NOT NULL,
+				mark_price REAL NOT NULL,
+				margin_usdt REAL NOT NULL,
+				notional_usdt REAL NOT NULL,
+				unrealized_pnl REAL NOT NULL DEFAULT 0,
+				stop_loss REAL,
+				take_profit REAL,
+				native_stop_order_id TEXT,
+				risk_usd REAL,
+				max_holding_hours REAL,
+				opened_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				source TEXT NOT NULL,
+				llm_decision_id TEXT,
+				idempotency_key TEXT UNIQUE,
+				metadata_json TEXT
+			)
+		`);
+		await db.execute(`
+			CREATE TABLE IF NOT EXISTS tokenized_stock_contract_trades (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				position_id TEXT NOT NULL,
+				timestamp TEXT NOT NULL,
+				symbol TEXT NOT NULL,
+				contract TEXT NOT NULL,
+				side TEXT NOT NULL,
+				type TEXT NOT NULL,
+				quantity REAL NOT NULL,
+				price REAL NOT NULL,
+				margin_usdt REAL NOT NULL,
+				notional_usdt REAL NOT NULL,
+				leverage REAL NOT NULL,
+				source TEXT NOT NULL,
+				order_id TEXT,
+				idempotency_key TEXT UNIQUE,
+				metadata_json TEXT
+			)
+		`);
+		await db.execute({
+			sql: `INSERT INTO tokenized_stock_contract_trades
+				(position_id,timestamp,symbol,contract,side,type,quantity,price,margin_usdt,notional_usdt,leverage,source,metadata_json)
+				VALUES
+				('p-dry-1','2026-12-01T15:00:00Z','NVDAUSDT','NVDA_USDT','long','open',1,100,50,100,2,'us_equity_quant:xsec_momentum','{"executionMode":"dry_run","strategy":"xsec_momentum"}'),
+				('p-dry-1','2026-12-03T15:00:00Z','NVDAUSDT','NVDA_USDT','long','close',1,112,50,112,2,'xsec_rebalance','{"executionMode":"dry_run","entryPrice":100,"realizedPnl":11.8,"fee":0.2,"reason":"rebalance"}'),
+				('p-test-1','2026-12-02T15:00:00Z','COINUSDT','COIN_USDT','short','open',1,200,100,200,2,'us_equity_quant:crypto_proxy_zscore','{"executionMode":"testnet","strategy":"crypto_proxy_zscore"}'),
+				('p-test-1','2026-12-02T20:00:00Z','COINUSDT','COIN_USDT','short','close',1,205,100,205,2,'stop_loss','{"executionMode":"testnet","entryPrice":200,"realizedPnl":-5.2,"fee":0.2,"reason":"stop_loss"}')`,
+		});
+		const perfAll = await buildUsEquityPerformanceReport({ mode: "all", db });
+		assert.equal(perfAll.summary.totalClosedTrades, 2);
+		assert.equal(perfAll.byModeCounts.dry_run, 1);
+		assert.equal(perfAll.byModeCounts.testnet, 1);
+		assert.equal(perfAll.calendarTrades.length, 2);
+		assert.equal(perfAll.byStrategy.length, 2);
+
+		const perfDry = await buildUsEquityPerformanceReport({ mode: "dry_run", db });
+		assert.equal(perfDry.summary.totalClosedTrades, 1);
+		assert.equal(perfDry.summary.netPnlUsdt, 11.8);
+		assert.equal(perfDry.summary.winRatePct, 100);
+		assert.equal(perfDry.calendarTrades[0].strategy, "xsec_momentum");
 	} finally {
 		db.close();
 	}

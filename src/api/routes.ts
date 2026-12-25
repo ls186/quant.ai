@@ -2777,6 +2777,29 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
+	app.get("/api/tokenized-stock-contracts/radar", async (c) => {
+		try {
+			const { buildUsEquityMarketRadar } = await import("../services/usEquityRadarService");
+			const report = await buildUsEquityMarketRadar({ db: dbClient });
+			return c.json({ success: true, ...report });
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.get("/api/tokenized-stock-contracts/performance", async (c) => {
+		try {
+			const rawMode = String(c.req.query("mode") || "all").trim().toLowerCase();
+			const mode =
+				rawMode === "dry_run" || rawMode === "testnet" || rawMode === "live" ? rawMode : "all";
+			const { buildUsEquityPerformanceReport } = await import("../services/usEquityRadarService");
+			const report = await buildUsEquityPerformanceReport({ mode, db: dbClient });
+			return c.json({ success: true, ...report });
+		} catch (e: any) {
+			return c.json({ success: false, error: String(e?.message || e) }, 500);
+		}
+	});
+
 	app.get("/api/tokenized-stock-contracts/context", async (c) => {
 		try {
 			const symbol = String(c.req.query("symbol") || "");

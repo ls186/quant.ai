@@ -48,9 +48,19 @@
 		recommendedWatchlist: null,
 		cycles: [],
 		cyclesPage: 1,
-		cyclesPageSize: 6,
+		cyclesPageSize: 10,
 		cyclesTotal: 0,
 		cyclesTotalPages: 1,
+		radar: null,
+		radarTab: "matrix",
+		radarSearch: "",
+		radarWatchlistOnly: false,
+		auditStatusFilter: "all",
+		auditSearch: "",
+		selectedAuditCycleId: null,
+		perfMode: "all",
+		perfData: null,
+		calendarInstance: null,
 		resizeObserver: null,
 		lastRefreshAt: null,
 	};
@@ -295,6 +305,11 @@
 		});
 		if (state.activeTab === "dashboard") {
 			requestAnimationFrame(() => resizeChart());
+			if (!state.radar) void loadRadar();
+		} else if (state.activeTab === "audit") {
+			renderAuditWorkspace();
+		} else if (state.activeTab === "ledger") {
+			void loadPerformance(state.perfMode);
 		}
 	}
 
@@ -1213,10 +1228,343 @@
 			.join("");
 	}
 
-	function renderBacktestResult() {
-		const res = state.backtestResult;
-		if (!res) return;
-		const s = res.summary || {};
+	async function loadRadar() {
+		try {
+			const res = await fetch("/api/tokenized-stock-contracts/radar", { headers: getAuthHeaders() });
+			const data = await res.json().catch(() => null);
+			if (res.ok && data?.success) {
+				state.radar = data;
+				renderRadar();
+			}
+		} catch {}
+	}
+
+	function discoveryTierBadge(tier) {
+		const map = {
+			reviewed: { label: "人工核验", cls: "equity-badge-ok" },
+			dynamic_verified: { label: "动态准入", cls: "equity-badge-info" },
+			cooling: { label: "新股冷却", cls: "equity-badge-warn" },
+			unclassified: { label: "待核验", cls: "equity-badge-warn" },
+		};
+		const item = map[tier] || map.unclassified;
+		return `<span class="equity-badge ${item.cls}">${esc(t(item.label))}</span>`;
+	}
+
+	function renderRadar() {
+		const host = el("equity-radar-content");
+		const meta = el("equity-radar-meta");
+		if (!host) return;
+		root.querySelectorAll("[data-equity-radar-tab]").forEach((btn) => {
+			btn.classList.toggle("is-active", btn.dataset.equityRadarTab === state.radarTab);
+		});
+		const data = state.radar;
+		if (!data) {
+			host.innerHTML = `<div class="equity-empty">${esc(t("正在加载全市场行情与三引擎雷达…"))}</div>`;
+			return;
+		}
+		if (meta) {
+			meta.textContent = `${data.watchlistCount || 0} / ${data.catalogCount || 0} · ${data.latestCycleAt ? fmtTime(data.latestCycleAt) : "--"}`;
+		}
+
+		const q = String(state.radarSearch || "").trim().toUpperCase();
+		const onlyWl = Boolean(state.radarWatchlistOnly);
+
+		if (state.radarTab === "matrix") {
+			const rows = (data.marketMatrix || []).filter((r) => {
+				if (onlyWl && !r.inWatchlist) return false;
+				if (!q) return true;
+				return (
+					String(r.symbol || "").toUpperCase().includes(q) ||
+					String(r.baseSymbol || "").toUpperCase().includes(q) ||
+					String(r.sectorLabel || "").toUpperCase().includes(q)
+				);
+			});
+			if (!rows.length) {
+				host.innerHTML = `<div class="equity-empty">${esc(t("当前筛选条件下暂无美股标的"))}</div>`;
+				return;
+			}
+			host.innerHTML = `<table class="cyber-table">
+				<thead><tr>
+					<th>${esc(t("合约"))}</th>
+					<th>${esc(t("板块"))}</th>
+					<th>${esc(t("最新价"))} / 24h</th>
+					<th>${esc(t("24h 成交额"))}</th>
+					<th>${esc(t("上市天数 / 准入"))}</th>
+					<th>${esc(t("点差 / 基差"))}</th>
+					<th>${esc(t("财报预警"))}</th>
+					<th>${esc(t("操作"))}</th>
+				</tr></thead>
+				<tbody>
+					${rows.map((r) => {
+						const chgCls = Number(r.changePercent24h || 0) > 0 ? "equity-positive" : Number(r.changePercent24h || 0) < 0 ? "equity-negative" : "";
+						const daysTxt = r.listedDays != null ? `${r.listedDays}d` : "--";
+						const spreadTxt = r.spreadBps != null ? `${fmtNum(r.spreadBps, 1)}bps` : "--";
+						const devTxt = r.indexDeviationBps != null ? `${fmtNum(r.indexDeviationBps, 1)}bps` : "--";
+						const earnHtml = r.earningsDate
+							? `<span class="equity-badge equity-badge-bad" translate="no">${esc(t("财报日"))} ${esc(r.earningsDate)}</span>`
+							: `<span class="text-dim">--</span>`;
+						const wlHtml = r.inWatchlist
+							? `<span class="equity-badge equity-badge-ok">${esc(t("已入白名单"))}</span>`
+							: `<button type="button" class="cyber-btn tokenized-mini-btn" data-radar-allow-base="${esc(r.baseSymbol)}">${esc(t("白名单草稿"))}</button>`;
+						return `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
+							<td translate="no"><strong>${esc(r.symbol)}</strong></td>
+							<td translate="no"><span class="equity-badge equity-badge-info">${esc(r.sectorLabel || "--")}</span></td>
+							<td translate="no">$${esc(fmtPrice(r.lastPrice))} <span class="${chgCls}">${esc(fmtPct(r.changePercent24h))}</span></td>
+							<td translate="no">${esc(fmtCompactUsdt(r.quoteVolume24h))}</td>
+							<td><span translate="no">${esc(daysTxt)}</span> ${discoveryTierBadge(r.discoveryTier)}</td>
+							<td translate="no">${esc(spreadTxt)} / ${esc(devTxt)}</td>
+							<td>${earnHtml}</td>
+							<td>${wlHtml}</td>
+						</tr>`;
+					}).join("")}
+				</tbody>
+			</table>`;
+			return;
+		}
+
+		if (state.radarTab === "xsec") {
+			const rows = (data.engines?.xsec?.rows || []).filter((r) => !q || r.symbol.toUpperCase().includes(q) || String(r.sector || "").toUpperCase().includes(q));
+			if (!rows.length) {
+				host.innerHTML = `<div class="equity-empty">${esc(t("暂无三引擎评估记录，请先运行一次美股组合决策。"))}</div>`;
+				return;
+			}
+			host.innerHTML = `<table class="cyber-table">
+				<thead><tr>
+					<th>${esc(t("合约"))}</th>
+					<th>${esc(t("板块"))}</th>
+					<th>${esc(t("方向"))}</th>
+					<th>${esc(t("得分"))}</th>
+					<th>24h / RS vs QQQ</th>
+					<th>${esc(t("状态"))}</th>
+					<th>${esc(t("策略诊断"))}</th>
+				</tr></thead>
+				<tbody>
+					${rows.map((r) => `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
+						<td translate="no"><strong>${esc(r.symbol)}</strong></td>
+						<td translate="no">${esc(r.sector)}</td>
+						<td><span class="equity-badge ${r.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(r.side === "long" ? t("做多") : t("做空"))}</span></td>
+						<td translate="no">${esc(fmtNum(r.score, 2))}</td>
+						<td translate="no">${esc(r.return24h != null ? fmtPct(r.return24h * 100) : "--")} / ${esc(r.rsVsQqq != null ? fmtPct(r.rsVsQqq * 100) : "--")}</td>
+						<td><span class="equity-badge ${r.triggered ? "equity-badge-ok" : "equity-badge-info"}">${esc(r.triggered ? t("已触发") : t("观察中"))}</span></td>
+						<td translate="no">${esc(r.reason)}</td>
+					</tr>`).join("")}
+				</tbody>
+			</table>`;
+			return;
+		}
+
+		if (state.radarTab === "ibs") {
+			const rows = (data.engines?.ibs?.rows || []).filter((r) => (!onlyWl || r.inWatchlist) && (!q || r.symbol.toUpperCase().includes(q)));
+			host.innerHTML = `<table class="cyber-table">
+				<thead><tr>
+					<th>${esc(t("合约"))}</th>
+					<th>${esc(t("白名单"))}</th>
+					<th>${esc(t("最新价"))}</th>
+					<th>EMA20 偏离</th>
+					<th>${esc(t("状态"))}</th>
+					<th>${esc(t("策略诊断"))}</th>
+				</tr></thead>
+				<tbody>
+					${rows.map((r) => `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
+						<td translate="no"><strong>${esc(r.symbol)}</strong></td>
+						<td>${r.inWatchlist ? `<span class="equity-badge equity-badge-ok">${esc(t("已入白名单"))}</span>` : `<span class="equity-badge equity-badge-warn">${esc(t("未入池"))}</span>`}</td>
+						<td translate="no">$${esc(fmtPrice(r.price))}</td>
+						<td translate="no">${esc(r.ema20DistPct != null ? fmtPct(r.ema20DistPct) : "--")}</td>
+						<td><span class="equity-badge ${r.triggered ? "equity-badge-ok" : "equity-badge-info"}">${esc(r.triggered ? t("已触发") : t("观察中"))}</span></td>
+						<td translate="no">${esc(r.reason)}</td>
+					</tr>`).join("")}
+				</tbody>
+			</table>`;
+			return;
+		}
+
+		if (state.radarTab === "proxy") {
+			const rows = data.engines?.crossProxy?.rows || [];
+			host.innerHTML = `<table class="cyber-table">
+				<thead><tr>
+					<th>${esc(t("合约"))}</th>
+					<th>${esc(t("白名单"))}</th>
+					<th>${esc(t("最新价"))}</th>
+					<th>${esc(t("买卖价差"))}</th>
+					<th>${esc(t("资金费率"))}</th>
+					<th>${esc(t("状态"))}</th>
+					<th>${esc(t("策略诊断"))}</th>
+				</tr></thead>
+				<tbody>
+					${rows.map((r) => `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
+						<td translate="no"><strong>${esc(r.symbol)}</strong></td>
+						<td>${r.inWatchlist ? `<span class="equity-badge equity-badge-ok">${esc(t("已入白名单"))}</span>` : `<span class="equity-badge equity-badge-warn">${esc(t("未入池"))}</span>`}</td>
+						<td translate="no">$${esc(fmtPrice(r.price))}</td>
+						<td translate="no">${esc(r.spreadBps != null ? `${fmtNum(r.spreadBps, 1)} bps` : "--")}</td>
+						<td translate="no">${esc(r.fundingRate != null ? `${(r.fundingRate * 100).toFixed(4)}%` : "--")}</td>
+						<td><span class="equity-badge ${r.triggered ? "equity-badge-ok" : "equity-badge-info"}">${esc(r.triggered ? t("已触发") : t("观察中"))}</span></td>
+						<td translate="no">${esc(r.reason)}</td>
+					</tr>`).join("")}
+				</tbody>
+			</table>`;
+		}
+	}
+
+	function renderAuditWorkspace() {
+		const listEl = el("equity-audit-list");
+		const detailEl = el("equity-audit-detail");
+		const pagEl = el("equity-audit-pagination");
+		const pageInfoEl = el("equity-audit-page-info");
+		const prevBtn = el("equity-audit-prev");
+		const nextBtn = el("equity-audit-next");
+		if (!listEl || !detailEl) return;
+
+		root.querySelectorAll("[data-equity-audit-status]").forEach((btn) => {
+			btn.classList.toggle("is-active", btn.dataset.equityAuditStatus === state.auditStatusFilter);
+		});
+
+		const allCycles = Array.isArray(state.cycles) && state.cycles.length
+			? state.cycles
+			: Array.isArray(state.status?.cycles)
+				? state.status.cycles
+				: [];
+
+		if (pagEl) {
+			if (state.cyclesTotal > 0) {
+				pagEl.hidden = false;
+				if (pageInfoEl) {
+					pageInfoEl.textContent = t("第 {page} / {totalPages} 页 · 共 {total} 条", {
+						page: state.cyclesPage,
+						totalPages: state.cyclesTotalPages,
+						total: state.cyclesTotal,
+					});
+				}
+				if (prevBtn) prevBtn.disabled = state.cyclesPage <= 1;
+				if (nextBtn) nextBtn.disabled = state.cyclesPage >= state.cyclesTotalPages;
+			} else {
+				pagEl.hidden = true;
+			}
+		}
+
+		const q = String(state.auditSearch || "").trim().toLowerCase();
+		const filtered = allCycles.filter((cy) => {
+			if (state.auditStatusFilter !== "all" && cy.status !== state.auditStatusFilter) return false;
+			if (!q) return true;
+			const plan = cy.proposal?.plan || cy.baseline || {};
+			const hay = `${cy.id || ""} ${plan.select?.symbol || ""} ${plan.rationale || ""} ${cy.reason || ""} ${cy.model || ""}`.toLowerCase();
+			return hay.includes(q);
+		});
+
+		if (!filtered.length) {
+			listEl.innerHTML = `<div class="equity-empty">${esc(t("当前筛选下暂无美股决策记录"))}</div>`;
+			detailEl.innerHTML = `<div class="equity-empty">${esc(t("点击左侧任意决策记录，在此查看完整候选对比、执行回执与审计详情。"))}</div>`;
+			return;
+		}
+
+		let selected = filtered.find((c) => c.id === state.selectedAuditCycleId);
+		if (!selected) {
+			selected = filtered[0];
+			state.selectedAuditCycleId = selected.id;
+		}
+
+		listEl.innerHTML = filtered
+			.map((cy) => {
+				const plan = cy.proposal?.plan || cy.baseline || {};
+				const active = cy.id === selected.id;
+				return `<button type="button" class="equity-audit-row${active ? " is-selected" : ""}" data-equity-audit-cycle-id="${esc(cy.id)}">
+					<div class="equity-audit-row-top">
+						<span>
+							<span class="equity-cycle-status" data-status="${esc(cy.status)}">${esc(cycleStatusLabel(cy.status))}</span>
+							<span class="equity-session-badge" data-session="${esc(cy.session)}">${esc(sessionLabel(cy.session))}</span>
+						</span>
+						<span class="equity-refresh-meta" translate="no">${esc(fmtTime(cy.asOf))}</span>
+					</div>
+					<strong translate="no">${esc(plan.select ? `${plan.select.symbol} · ${plan.select.side.toUpperCase()}` : `${cy.executionMode} · ${cy.model || "deterministic"}`)}</strong>
+					<span class="equity-audit-row-rationale" translate="no">${esc(plan.rationale || cy.reason || "--")}</span>
+				</button>`;
+			})
+			.join("");
+
+		const plan = selected.proposal?.plan || selected.baseline || {};
+		const usage = selected.usage || {};
+		const latency = Number.isFinite(Number(usage.latencyMs)) ? `${Math.round(Number(usage.latencyMs))}ms` : "--";
+		const tokens = Number.isFinite(Number(usage.totalTokens)) ? `${usage.totalTokens} tok` : "--";
+		const rejected = Array.isArray(selected.proposal?.rejectedReasons) ? selected.proposal.rejectedReasons : [];
+		const actions = Array.isArray(selected.actions) ? selected.actions : [];
+		const candidates = Array.isArray(selected.snapshot?.candidates) ? selected.snapshot.candidates : [];
+
+		detailEl.innerHTML = `
+			<div class="equity-audit-detail-head">
+				<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+					<span class="equity-cycle-status" data-status="${esc(selected.status)}">${esc(cycleStatusLabel(selected.status))}</span>
+					<span class="equity-session-badge" data-session="${esc(selected.session)}">${esc(sessionLabel(selected.session))}</span>
+					<strong translate="no">${esc(fmtTime(selected.asOf))}</strong>
+				</div>
+				<button type="button" class="cyber-btn tokenized-mini-btn" id="equity-audit-copy-json">${esc(t("复制决策 JSON"))}</button>
+			</div>
+			<p class="equity-cycle-rationale" translate="no">${esc(plan.rationale || selected.reason || "--")}</p>
+			${plan.waitFor ? `<div class="equity-cycle-meta"><span>${esc(t("观察条件："))}<span translate="no">${esc(plan.waitFor)}</span></span></div>` : ""}
+			<div class="equity-cycle-meta" style="margin:8px 0 12px;">
+				<span>${esc(t("模型："))}<span translate="no">${esc(selected.model || "deterministic")}</span></span>
+				<span>${esc(t("耗时："))}<span translate="no">${esc(latency)}</span></span>
+				<span>Tokens: <span translate="no">${esc(tokens)}</span></span>
+				<span>${esc(t("模式："))}<span translate="no">${esc(selected.executionMode)}</span></span>
+			</div>
+			${rejected.length ? `<div class="equity-cycle-meta" style="margin-bottom:10px;"><span class="equity-badge equity-badge-warn">${esc(t("硬风控拦截：{reasons}", { reasons: rejected.map((r) => budgetReasonLabel(r)).join("、") }))}</span></div>` : ""}
+			${actions.length ? `<div style="margin-bottom:12px;">
+				<div class="equity-kpi-label" style="margin-bottom:6px;">${esc(t("执行回执"))} (${actions.length})</div>
+				${actions.map((a) => `<div class="equity-candidate-row">
+					<strong translate="no">${esc(a.symbol)} · ${esc(t(({ open: "市价开仓", close: "平仓", cancel_limit: "撤销挂单", place_limit: "GTX挂单", protection: "保护同步" })[a.type] || a.type))}</strong>
+					<span class="equity-badge ${a.success ? "equity-badge-ok" : "equity-badge-bad"}">${esc(a.success ? t("成功") : t("失败"))}</span>
+					<span translate="no">${esc(a.orderId ? `#${a.orderId}` : (a.message || ""))}</span>
+				</div>`).join("")}
+			</div>` : ""}
+			${candidates.length ? `<div>
+				<div class="equity-kpi-label" style="margin-bottom:6px;">${esc(t("本轮 Top 候选快照"))} (${candidates.length})</div>
+				<div class="equity-table-wrap">
+					<table class="cyber-table">
+						<thead><tr><th>${esc(t("合约"))}</th><th>${esc(t("方向"))}</th><th>${esc(t("命中策略"))}</th><th>${esc(t("现价 / 止损 / 目标"))}</th><th>${esc(t("预算校验"))}</th></tr></thead>
+						<tbody>
+							${candidates.slice(0, 12).map((c) => `<tr>
+								<td translate="no"><strong>${esc(c.symbol)}</strong></td>
+								<td><span class="equity-badge ${c.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(c.side === "long" ? t("做多") : t("做空"))}</span></td>
+								<td>${esc(strategyLabel(c.quantSignal?.strategy))}</td>
+								<td translate="no">$${esc(fmtPrice(c.price))} / ${esc(fmtPrice(c.stopLoss))} / ${esc(fmtPrice(c.takeProfit))}</td>
+								<td><span class="equity-badge ${c.budget?.ok ? "equity-badge-ok" : "equity-badge-warn"}">${esc(c.budget?.ok ? t("可开仓") : budgetReasonLabel(c.budget?.reason))}</span></td>
+							</tr>`).join("")}
+						</tbody>
+					</table>
+				</div>
+			</div>` : ""}
+		`;
+
+		el("equity-audit-copy-json")?.addEventListener("click", async () => {
+			try {
+				await navigator.clipboard.writeText(JSON.stringify(selected, null, 2));
+				toast("审计数据", t("已复制美股决策 JSON"), "success");
+			} catch {
+				toast("审计数据", t("复制失败，请手动选中复制"), "warning");
+			}
+		});
+	}
+
+	async function loadPerformance(mode) {
+		const targetMode = mode || state.perfMode || "all";
+		state.perfMode = targetMode;
+		try {
+			const res = await fetch(`/api/tokenized-stock-contracts/performance?mode=${encodeURIComponent(targetMode)}`, {
+				headers: getAuthHeaders(),
+			});
+			const data = await res.json().catch(() => null);
+			if (res.ok && data?.success) {
+				state.perfData = data;
+				renderPerformance();
+			}
+		} catch {}
+	}
+
+	function renderPerformance() {
+		root.querySelectorAll("[data-equity-perf-mode]").forEach((btn) => {
+			btn.classList.toggle("is-active", btn.dataset.equityPerfMode === state.perfMode);
+		});
+		const data = state.perfData;
+		if (!data) return;
+		const s = data.summary || {};
 		const setTxt = (id, val, cls = "") => {
 			const node = el(id);
 			if (!node) return;
@@ -1224,75 +1572,64 @@
 			node.classList.remove("equity-positive", "equity-negative");
 			if (cls) node.classList.add(cls);
 		};
-		setTxt("equity-bt-trades", `${s.totalTrades ?? 0}`);
+
+		setTxt("equity-perf-trades", `${s.totalClosedTrades ?? 0}`);
 		setTxt(
-			"equity-bt-winrate",
-			t("胜 {w} / 负 {l} · 胜率 {rate}%", {
-				w: s.wins ?? 0,
-				l: s.losses ?? 0,
-				rate: fmtNum(s.winRatePct ?? 0, 1),
-			}),
+			"equity-perf-winrate",
+			t("胜 {w} / 负 {l} · 胜率 {rate}%", { w: s.wins ?? 0, l: s.losses ?? 0, rate: fmtNum(s.winRatePct ?? 0, 1) }),
 		);
 		const pnl = Number(s.netPnlUsdt || 0);
 		setTxt(
-			"equity-bt-pnl",
+			"equity-perf-pnl",
 			`${pnl >= 0 ? "+" : ""}${fmtNum(pnl, 2)} USDT`,
 			pnl > 0 ? "equity-positive" : pnl < 0 ? "equity-negative" : "",
 		);
-		setTxt("equity-bt-return", t("区间收益 {pct}", { pct: fmtPct(s.returnPct ?? 0) }));
-		setTxt("equity-bt-pf", fmtNum(s.profitFactor ?? 0, 2));
-		setTxt("equity-bt-exp-r", t("单笔期望 {r}R", { r: fmtNum(s.expectancyR ?? 0, 2) }));
-		setTxt("equity-bt-dd", `${fmtNum(s.maxDrawdownPct ?? 0, 2)}%`, Number(s.maxDrawdownPct || 0) > 5 ? "equity-negative" : "");
-		setTxt("equity-bt-bars", t("评估 {bars} 根闭合 K 线", { bars: s.barsEvaluated ?? 0 }));
-		setTxt("equity-bt-fees", `${fmtNum(s.totalFeesUsdt ?? 0, 2)} USDT`);
-		setTxt("equity-bt-hold", `${fmtNum(s.avgHoldingHours ?? 0, 1)}h`);
-		setTxt("equity-bt-time", fmtTime(res.generatedAt));
+		setTxt(
+			"equity-perf-avg",
+			t("均盈 {w} / 均亏 {l}", { w: fmtNum(s.avgWinUsdt ?? 0, 2), l: fmtNum(s.avgLossUsdt ?? 0, 2) }),
+		);
+		setTxt("equity-perf-pf", fmtNum(s.profitFactor ?? 0, 2));
+		setTxt("equity-perf-fees", t("手续费 {fee} USDT", { fee: fmtNum(s.totalFeesUsdt ?? 0, 2) }));
+		const openPnl = Number(s.openUnrealizedPnlUsdt || 0);
+		setTxt(
+			"equity-perf-open-pnl",
+			`${openPnl >= 0 ? "+" : ""}${fmtNum(openPnl, 2)} USDT`,
+			openPnl > 0 ? "equity-positive" : openPnl < 0 ? "equity-negative" : "",
+		);
+		setTxt("equity-perf-open-cnt", t("当前在持 {n} 笔", { n: s.openPositionsCount ?? 0 }));
 
-		const renderGroups = (tbodyId, groups, emptyMsg) => {
-			const tbody = el(tbodyId);
-			if (!tbody) return;
-			if (!Array.isArray(groups) || !groups.length) {
-				tbody.innerHTML = `<tr class="paper-empty-row"><td colspan="6">${esc(t(emptyMsg))}</td></tr>`;
-				return;
-			}
-			tbody.innerHTML = groups
-				.map((g) => {
-					const cls = g.netPnlUsdt > 0 ? "equity-positive" : g.netPnlUsdt < 0 ? "equity-negative" : "";
-					return `<tr>
-						<td translate="no"><strong>${esc(g.label)}</strong></td>
-						<td translate="no">${esc(g.trades)}</td>
-						<td translate="no">${esc(fmtNum(g.winRatePct, 1))}%</td>
-						<td translate="no">${esc(fmtNum(g.profitFactor, 2))}</td>
-						<td translate="no">${g.avgR >= 0 ? "+" : ""}${esc(fmtNum(g.avgR, 2))}R</td>
-						<td class="${cls}" translate="no">${g.netPnlUsdt >= 0 ? "+" : ""}${esc(fmtNum(g.netPnlUsdt, 2))} USDT</td>
-					</tr>`;
-				})
-				.join("");
-		};
-
-		renderGroups("equity-bt-by-strategy", res.byStrategy, "本次回测窗口内暂无触发交易");
-		renderGroups("equity-bt-by-symbol", res.bySymbol, "本次回测窗口内暂无触发交易");
-
-		const tradesBody = el("equity-bt-trades-body");
-		if (tradesBody) {
-			const trades = Array.isArray(res.trades) ? res.trades : [];
-			if (!trades.length) {
-				tradesBody.innerHTML = `<tr class="paper-empty-row"><td colspan="7">${esc(t("本次回测窗口内暂无触发交易（可尝试增加回测天数或调整策略）"))}</td></tr>`;
+		const tbody = el("equity-perf-strategy-body");
+		if (tbody) {
+			const rows = Array.isArray(data.byStrategy) ? data.byStrategy : [];
+			if (!rows.length) {
+				tbody.innerHTML = `<tr class="paper-empty-row"><td colspan="6">${esc(t("当前口径下暂无已平仓归因记录"))}</td></tr>`;
 			} else {
-				tradesBody.innerHTML = trades
-					.map((tr) => {
-						const cls = tr.netPnlUsdt > 0 ? "equity-positive" : tr.netPnlUsdt < 0 ? "equity-negative" : "";
+				tbody.innerHTML = rows
+					.map((g) => {
+						const cls = g.netPnlUsdt > 0 ? "equity-positive" : g.netPnlUsdt < 0 ? "equity-negative" : "";
 						return `<tr>
-							<td translate="no">${esc(fmtTime(tr.entryTime))} → ${esc(fmtTime(tr.exitTime))}</td>
-							<td translate="no"><strong>${esc(tr.symbol)}</strong></td>
-							<td>${esc(strategyLabel(tr.strategy))}</td>
-							<td><span class="equity-badge ${tr.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(tr.side === "long" ? t("做多") : t("做空"))}</span></td>
-							<td translate="no">$${esc(fmtPrice(tr.entryPrice))} → $${esc(fmtPrice(tr.exitPrice))}</td>
-							<td><span class="equity-badge equity-badge-info">${esc(exitReasonLabel(tr.exitReason))}</span></td>
-							<td class="${cls}" translate="no">${tr.netPnlUsdt >= 0 ? "+" : ""}${esc(fmtNum(tr.netPnlUsdt, 2))} (${tr.rMultiple >= 0 ? "+" : ""}${esc(fmtNum(tr.rMultiple, 2))}R)</td>
+							<td><strong>${esc(strategyLabel(g.strategy))}</strong></td>
+							<td translate="no">${esc(g.trades)}</td>
+							<td translate="no">${esc(g.wins)} / ${esc(g.losses)}</td>
+							<td translate="no">${esc(fmtNum(g.winRatePct, 1))}%</td>
+							<td translate="no">${esc(fmtNum(g.profitFactor, 2))}</td>
+							<td class="${cls}" translate="no">${g.netPnlUsdt >= 0 ? "+" : ""}${esc(fmtNum(g.netPnlUsdt, 2))} USDT</td>
 						</tr>`;
 					})
 					.join("");
+			}
+		}
+
+		const calHost = el("equity-trading-calendar-host");
+		if (calHost && window.QuantUI?.TradingCalendar?.mount) {
+			const calInput = {
+				trades: Array.isArray(data.calendarTrades) ? data.calendarTrades : [],
+				emptyText: t("当前口径下暂无已平仓归因记录"),
+			};
+			if (!state.calendarInstance) {
+				state.calendarInstance = window.QuantUI.TradingCalendar.mount(calHost, calInput);
+			} else {
+				state.calendarInstance.update(calInput);
 			}
 		}
 	}
@@ -1368,6 +1705,7 @@
 				state.cyclesTotal = Number(data.total || state.cycles.length);
 				state.cyclesTotalPages = Math.max(1, Number(data.totalPages || 1));
 				renderCycles();
+				renderAuditWorkspace();
 			}
 		} catch {}
 	}
@@ -1929,9 +2267,11 @@
 			renderChartLinkedOrders();
 			renderQuantSignalsAndPerf();
 			renderCycles();
+			renderAuditWorkspace();
 			renderLedger();
 			renderContext();
-			renderBacktestResult();
+			void loadRadar();
+			if (state.activeTab === "ledger") void loadPerformance(state.perfMode);
 			await loadMarketPanels();
 			window.QuantI18n?.apply?.(root);
 		} finally {
@@ -2443,6 +2783,35 @@
 				setTab(tabBtn.dataset.equityTabTarget);
 				return;
 			}
+			const radarTabBtn = event.target.closest("[data-equity-radar-tab]");
+			if (radarTabBtn) {
+				state.radarTab = radarTabBtn.dataset.equityRadarTab || "matrix";
+				renderRadar();
+				return;
+			}
+			const radarAllowBtn = event.target.closest("[data-radar-allow-base]");
+			if (radarAllowBtn) {
+				event.stopPropagation();
+				openEquityPolicy([radarAllowBtn.dataset.radarAllowBase], { action: "allow" });
+				return;
+			}
+			const auditChipBtn = event.target.closest("[data-equity-audit-status]");
+			if (auditChipBtn) {
+				state.auditStatusFilter = auditChipBtn.dataset.equityAuditStatus || "all";
+				renderAuditWorkspace();
+				return;
+			}
+			const auditRowBtn = event.target.closest("[data-equity-audit-cycle-id]");
+			if (auditRowBtn) {
+				state.selectedAuditCycleId = auditRowBtn.dataset.equityAuditCycleId;
+				renderAuditWorkspace();
+				return;
+			}
+			const perfModeBtn = event.target.closest("[data-equity-perf-mode]");
+			if (perfModeBtn) {
+				void loadPerformance(perfModeBtn.dataset.equityPerfMode || "all");
+				return;
+			}
 			const stratPresetBtn = event.target.closest("[data-equity-strategy-preset]");
 			if (stratPresetBtn) {
 				handleStrategyPresetClick(stratPresetBtn.dataset.equityStrategyPreset);
@@ -2507,6 +2876,40 @@
 		el("equity-cycles-next")?.addEventListener("click", () => {
 			if (state.cyclesPage < state.cyclesTotalPages) void loadCyclesPage(state.cyclesPage + 1);
 		});
+		el("equity-audit-prev")?.addEventListener("click", () => {
+			if (state.cyclesPage > 1) void loadCyclesPage(state.cyclesPage - 1);
+		});
+		el("equity-audit-next")?.addEventListener("click", () => {
+			if (state.cyclesPage < state.cyclesTotalPages) void loadCyclesPage(state.cyclesPage + 1);
+		});
+		el("equity-open-audit-tab")?.addEventListener("click", () => setTab("audit"));
+		el("equity-audit-refresh")?.addEventListener("click", () => void loadCyclesPage(state.cyclesPage));
+		el("equity-audit-run")?.addEventListener("click", () => void runDecisionNow());
+		el("equity-audit-search")?.addEventListener("input", (event) => {
+			state.auditSearch = event.target.value || "";
+			renderAuditWorkspace();
+		});
+		el("equity-radar-refresh")?.addEventListener("click", () => void loadRadar());
+		el("equity-radar-search")?.addEventListener("input", (event) => {
+			state.radarSearch = event.target.value || "";
+			renderRadar();
+		});
+		el("equity-radar-watchlist-only")?.addEventListener("change", (event) => {
+			state.radarWatchlistOnly = Boolean(event.target.checked);
+			renderRadar();
+		});
+		el("equity-perf-refresh")?.addEventListener("click", () => void loadPerformance(state.perfMode));
+		el("equity-manual-open-btn")?.addEventListener("click", () => {
+			const sym = state.selectedSymbol || "NVDAUSDT";
+			const existingPos = (state.status?.state?.positions || []).find((p) => p.symbol === sym);
+			window.ManualOpenDrawer?.open?.({
+				symbol: sym,
+				isEquity: true,
+				latestPrice: state.chartKit?.getLatestPrice?.() || state.orderbook?.lastPrice || 0,
+				existingPosition: existingPos ? { ...existingPos, assetClass: "us_equity" } : null,
+				chartHostKind: "equity",
+			});
+		});
 
 		el("equity-refresh-all")?.addEventListener("click", () => void load({ force: true }));
 		el("equity-jump-backtest")?.addEventListener("click", () => jumpToUsEquityBacktest());
@@ -2545,6 +2948,10 @@
 		const syncPlaceholder = () => {
 			const searchEl = el("equity-symbol-search");
 			if (searchEl) searchEl.placeholder = t("搜索 NVDA / TSLA");
+			const radarSearchEl = el("equity-radar-search");
+			if (radarSearchEl) radarSearchEl.placeholder = t("筛选标的或板块");
+			const auditSearchEl = el("equity-audit-search");
+			if (auditSearchEl) auditSearchEl.placeholder = t("搜索标的或理由");
 			syncSelectOptionLabels();
 		};
 		syncPlaceholder();
@@ -2558,10 +2965,12 @@
 			renderChartLinkedOrders();
 			renderOrderbook();
 			renderQuantSignalsAndPerf();
+			renderRadar();
 			renderCycles();
+			renderAuditWorkspace();
+			renderPerformance();
 			renderLedger();
 			renderContext();
-			renderBacktestResult();
 			observationForm();
 			renderWatchlistRecommendation();
 			populateConfigForm();
