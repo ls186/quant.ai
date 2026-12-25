@@ -86,7 +86,8 @@
     "backtest:intelligent": "tsx --env-file=.env ./scripts/intelligent-backtest.ts",
     "backtest:strategy-report": "tsx --env-file=.env ./scripts/strategy-spec-audit-report.ts",
     "config:anti-chop-runtime": "tsx --env-file=.env ./scripts/apply-anti-chop-runtime-config.ts",
-    "mcp:agent": "tsx --env-file=.env ./src/mcp/agentMcpServer.ts"
+    "mcp:agent": "tsx --env-file=.env ./src/mcp/agentMcpServer.ts",
+    "mcp:inspect": "tsx ./src/mcp/readOnlyInspectMcpServer.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^2.0.53",

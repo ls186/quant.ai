@@ -63,6 +63,8 @@ export interface QuantLabBacktestConfig {
   btcCascade1hPct?: number;
   postSlCooldownMinutes?: number;
   allowCounterTrend?: boolean;
+  /** 成本敏感度压力测试乘数（默认 1.0；如 1.5/2.0 用于验证高滑点/高费率下的策略鲁棒性） */
+  costMultiplier?: number;
   label?: string;
 }
 
@@ -265,6 +267,9 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
       keltnerRsiExhaustion: Number(clamp(input.keltnerRsiExhaustion, 0, 40, 25).toFixed(1)),
       fundingFilterMode: normalizeFundingCrowdingMode(input.fundingFilterMode, isDual ? "z_block" : "off"),
       applyRealFunding: input.applyRealFunding !== undefined ? Boolean(input.applyRealFunding) : true,
+      ...(input.costMultiplier !== undefined
+        ? { costMultiplier: Number(clamp(input.costMultiplier, 0.5, 5.0, 1.0).toFixed(2)) }
+        : {}),
       label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
     };
   }
@@ -288,6 +293,9 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
     btcCascade1hPct: Number(clamp(input.btcCascade1hPct, 0.4, 3.0, 1.0).toFixed(2)),
     postSlCooldownMinutes: Math.round(clamp(input.postSlCooldownMinutes, 0, 240, 60)),
     allowCounterTrend: input.allowCounterTrend !== false,
+    ...(input.costMultiplier !== undefined
+      ? { costMultiplier: Number(clamp(input.costMultiplier, 0.5, 5.0, 1.0).toFixed(2)) }
+      : {}),
     label: typeof input.label === "string" ? input.label.trim().slice(0, 80) : "",
   };
 }
@@ -881,11 +889,12 @@ export function runMidTerm4hSimulation(
 
   const foldSpan = (windowEndMs - windowStartMs) / config.folds;
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
-  const feeMakerSlRoundTrip = 0.0002 + 0.0005 + 0.0005;
+  const costMult = clamp(config.costMultiplier, 0.5, 5.0, 1.0);
+  const feeMakerSlRoundTrip = (0.0002 + 0.0005 + 0.0005) * costMult;
   // 实盘 4H 原生止盈采用 TAKE_PROFIT_MARKET（Taker 5 bps + 约 3 bps 滑点），加上 GTX Maker 入场 2 bps = 10 bps
-  const feeTpMarketRoundTrip = 0.0002 + 0.0005 + 0.0003;
-  const feeTimeExitRoundTrip = 0.0002 + 0.0005 + 0.0002;
-  const feeTakerRoundTrip = (0.0005 + 0.0002) * 2;
+  const feeTpMarketRoundTrip = (0.0002 + 0.0005 + 0.0003) * costMult;
+  const feeTimeExitRoundTrip = (0.0002 + 0.0005 + 0.0002) * costMult;
+  const feeTakerRoundTrip = (0.0005 + 0.0002) * 2 * costMult;
   const maxHoldMsEma20 = 168 * HOUR_MS;
   const maxHoldMsKeltner = 336 * HOUR_MS;
 
@@ -1445,7 +1454,8 @@ export function runRange15mSimulation(
   const equityPoints: Array<{ t: number; equity: number }> = [{ t: windowStartMs, equity }];
   const foldSpan = (windowEndMs - windowStartMs) / config.folds;
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
-  const feeRoundTrip = 0.0012; // 12 bps Maker entry + Taker/Maker exit
+  const costMult = clamp(config.costMultiplier, 0.5, 5.0, 1.0);
+  const feeRoundTrip = 0.0012 * costMult; // 12 bps Maker entry + Taker/Maker exit (scaled by costMultiplier)
 
   for (let ti = 0; ti < timeline.length; ti++) {
     const t = timeline[ti];

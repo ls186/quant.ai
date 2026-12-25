@@ -32,6 +32,7 @@ import {
 	stopRiskCoordinator,
 } from "./scheduler/riskCoordinator";
 import { initDatabase } from "./database/init";
+import { hydrateExchangeRateLimitFuses } from "./services/exchangeRateLimiter";
 import { RISK_PARAMS } from "./config/riskParams";
 import { DEFAULT_TRADING_INTERVAL_MINUTES } from "./config/systemDefaultParams";
 import { getRuntimeString } from "./utils/runtimeConfig";
@@ -189,6 +190,7 @@ async function main() {
 	// 1. 初始化数据库
 	logger.info("初始化数据库...");
 	await initDatabase();
+	await hydrateExchangeRateLimitFuses(quantDb).catch(() => {});
 	assertExchangeSupportsLogicalProfiles(getExchangeType());
 
 	// 2. 初始化交易系统配置（读取环境变量并同步到数据库）

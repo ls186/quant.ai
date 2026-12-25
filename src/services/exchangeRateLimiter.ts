@@ -1,5 +1,11 @@
+import type { Client } from "@libsql/client";
 import { recordCost, quoteExpiresAt } from "../marketDiscovery/cost";
 import { createLogger } from "../utils/loggerUtils";
+import {
+	PUBLIC_FUSE_GROUP,
+	RestRateLimitFuseStore,
+	sharedRestRateLimitFuse,
+} from "./restRateLimitFuse";
 
 type ExchangeName = "gate" | "okx" | "binance";
 
@@ -174,6 +180,35 @@ export class ExchangeRateLimiter {
 	private readonly budget = new WeightWindow();
 	private readonly buckets = new Map<string, BucketState>();
 	private readonly queueTail = new Map<string, Promise<void>>();
+	private readonly fuseStore: RestRateLimitFuseStore;
+
+	constructor(fuseStore: RestRateLimitFuseStore = sharedRestRateLimitFuse) {
+		this.fuseStore = fuseStore;
+	}
+
+	async hydratePersistedFuses(db: Pick<Client, "execute">, now = Date.now()): Promise<number> {
+		const loaded = await this.fuseStore.hydrateFromDatabase(db, now);
+		for (const rec of loaded) {
+			if (rec.endpointGroup === PUBLIC_FUSE_GROUP) {
+				this.publicUntil.set(
+					rec.exchange,
+					Math.max(this.publicUntil.get(rec.exchange) ?? 0, rec.retryAt),
+				);
+			} else {
+				const group = rec.endpointGroup as ExchangeEndpointGroup;
+				const state = this.getState(rec.exchange, group, now);
+				state.coolingDownUntil = Math.max(state.coolingDownUntil, rec.retryAt);
+				this.buckets.set(this.key(rec.exchange, group), state);
+			}
+		}
+		if (loaded.length > 0) {
+			logger.warn(
+				{ count: loaded.length, scopes: loaded.map((r) => r.scope) },
+				"已从数据库恢复活跃的交易所 REST 限频熔断冷却窗口",
+			);
+		}
+		return loaded.length;
+	}
 
 	async schedule<T>(
 		exchange: ExchangeName,
@@ -249,12 +284,15 @@ export class ExchangeRateLimiter {
 	}
 
 	isCoolingDown(exchange: ExchangeName, group: ExchangeEndpointGroup): boolean {
+		const now = Date.now();
 		const state = this.buckets.get(this.key(exchange, group));
+		const persistedUntil = this.fuseStore.getActiveUntil(exchange, group, market(group), now);
 		return (
-			Date.now() <
+			now <
 			Math.max(
 				state?.coolingDownUntil ?? 0,
 				market(group) ? (this.publicUntil.get(exchange) ?? 0) : 0,
+				persistedUntil,
 			)
 		);
 	}
@@ -269,21 +307,40 @@ export class ExchangeRateLimiter {
 		const state = this.getState(exchange, group);
 		const now = Date.now();
 		const recent = now - state.lastRateLimitAt < 30_000;
+		const reasonText = formatError(error);
 		const cooldownMs = Math.max(
 			retryAt(headers, now) - now,
-			/HTTP 418/.test(formatError(error)) ? 120000 : recent ? 60000 : 15000,
+			/HTTP 418/.test(reasonText) ? 120000 : recent ? 60000 : 15000,
 		);
+		const retryTarget = now + cooldownMs;
 		recordCost(exchange, group, "limited");
-		if (market(group) || exchange === "binance")
+		if (market(group) || exchange === "binance") {
 			this.publicUntil.set(
 				exchange,
-				Math.max(this.publicUntil.get(exchange) ?? 0, now + cooldownMs),
+				Math.max(this.publicUntil.get(exchange) ?? 0, retryTarget),
 			);
-		state.coolingDownUntil = Math.max(state.coolingDownUntil, now + cooldownMs);
+			this.fuseStore.openFuseSync({
+				exchange,
+				endpointGroup: PUBLIC_FUSE_GROUP,
+				retryAt: retryTarget,
+				reason: reasonText,
+				now,
+			});
+		}
+		state.coolingDownUntil = Math.max(state.coolingDownUntil, retryTarget);
 		state.lastRateLimitAt = now;
-		logger.warn(
-			`交易所接口进入限流冷却: ${exchange}/${group}, cooldown=${cooldownMs}ms, error=${formatError(error)}`,
-		);
+		const { announcedFirst } = this.fuseStore.openFuseSync({
+			exchange,
+			endpointGroup: group,
+			retryAt: retryTarget,
+			reason: reasonText,
+			now,
+		});
+		if (announcedFirst) {
+			logger.warn(
+				`交易所接口进入持久化限流熔断: ${exchange}/${group}, cooldown=${cooldownMs}ms, error=${reasonText}`,
+			);
+		}
 		this.buckets.set(key, state);
 	}
 
@@ -293,6 +350,7 @@ export class ExchangeRateLimiter {
 		weight: number,
 	): Promise<void> {
 		const cfg = this.getConfig(exchange, group);
+		const failFast = String(process.env.REST_RATE_LIMIT_FUSE_FAIL_FAST || "").trim().toLowerCase() === "true";
 		while (true) {
 			const now = Date.now();
 			const state = this.getState(exchange, group, now);
@@ -302,9 +360,14 @@ export class ExchangeRateLimiter {
 				(now >= deadline || this.isCoolingDown(exchange, group))
 			)
 				throw Error("quote_budget_expired");
+			if (failFast) {
+				this.fuseStore.assertClosed(exchange, group, market(group), now);
+			}
+			const persistedUntil = this.fuseStore.getActiveUntil(exchange, group, market(group), now);
 			const until = Math.max(
 				state.coolingDownUntil,
 				market(group) ? (this.publicUntil.get(exchange) ?? 0) : 0,
+				persistedUntil,
 			);
 			if (now < until) {
 				await sleep(Math.min(5000, until - now));
@@ -424,4 +487,11 @@ export function noteExchangeRateLimit(
 	headers?: Headers,
 ): void {
 	exchangeRateLimiter.noteRateLimit(exchange, group, error, headers);
+}
+
+export async function hydrateExchangeRateLimitFuses(
+	db: Pick<Client, "execute">,
+	now = Date.now(),
+): Promise<number> {
+	return exchangeRateLimiter.hydratePersistedFuses(db, now);
 }

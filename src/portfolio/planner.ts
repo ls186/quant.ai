@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { CounterfactualReferenceItem } from "./counterfactualCases";
 import type { RecentPerformanceFeedback } from "./adaptation";
+import { type ExperienceLessonSummary, formatStandingExperiencePrompt } from "./experienceProtocol";
 import type { PortfolioSnapshot } from "./snapshot";
 import { allocate, digest } from "./policy";
 
@@ -108,6 +109,7 @@ export function portfolioPrompt(
 	prior: WaitObservation[] = [],
 	counterfactualCases: CounterfactualReferenceItem[] = [],
 	recentPerformance?: RecentPerformanceFeedback | null,
+	standingExperience: ExperienceLessonSummary[] = [],
 ) {
 	const { environment, epoch, policyHash, cycle, excluded, ...facts } = s;
 	const compared=s.blocks.length ? [] : comparison(s,prior);
@@ -194,6 +196,9 @@ export function portfolioPrompt(
 							: `当前样本量偏少（${recentPerformance.totalEvidence}/${recentPerformance.minRequiredSamples}），严禁因少量样本过度保守或激进`
 					}）：` + JSON.stringify(recentPerformance),
 				]
+			: []),
+		...(formatStandingExperiencePrompt(standingExperience)
+			? [formatStandingExperiencePrompt(standingExperience)!]
 			: []),
 		"快照：" + JSON.stringify(facts),
 	].join("\n");

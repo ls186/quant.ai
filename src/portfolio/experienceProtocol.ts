@@ -1,0 +1,596 @@
+/**
+ * AI Portfolio 经验自进化协议（借鉴 TalyxTerminal bots/experience.py）。
+ *
+ * 核心治理约束：
+ * 1. 不可变事实账本（`ai_portfolio_experience_ledger`）与可演进教训库（`ai_portfolio_experience_lessons`）严格分离，
+ *    禁止任何更新/覆盖历史实验与实盘结果数字。
+ * 2. 严格晋升门槛：同一教训须在 30 天滚动窗口内复现 >= 3 次且跨越 >= 2 个独立任务/周期（`distinctTasks >= 2`），
+ *    才具备晋升常驻指令（`standing`）资格。
+ * 3. 三档治理模式（`AI_PORTFOLIO_EXPERIENCE_MODE`）：
+ *    - `off`（默认）：不读取、不注入、不自动晋升，确保零意外 Prompt 漂移；
+ *    - `ask`：达标后进入 `pending_approval`，需显式审批后晋升；
+ *    - `auto`：达标且未超上限时自动晋升为 `standing`。
+ * 4. 常驻指令硬上限 `12` 条（`EXPERIENCE_STANDING_HARD_CAP = 12`），防止 Prompt 膨胀与注意力稀释。
+ * 5. 整理（`consolidateExperienceLessons`）前自动备份快照，支持一键回滚（`rollbackExperienceLessons`），且绝不修改不可变账本。
+ */
+import crypto from "node:crypto";
+import type { Client } from "@libsql/client";
+import { getRuntimeString } from "../utils/runtimeConfig";
+
+export type ExperienceMode = "off" | "ask" | "auto";
+export type ExperienceLessonStatus = "candidate" | "pending_approval" | "standing" | "archived";
+
+export const EXPERIENCE_PROMOTE_MIN_OCCURRENCES = 3;
+export const EXPERIENCE_PROMOTE_MIN_TASKS = 2;
+export const EXPERIENCE_RECURRENCE_WINDOW_DAYS = 30;
+export const EXPERIENCE_STANDING_HARD_CAP = 12;
+export const EXPERIENCE_MAX_BACKUPS = 20;
+
+export interface ExperienceLedgerEntry {
+	id: string;
+	environment: string;
+	taskId: string;
+	symbol: string | null;
+	strategy: string | null;
+	action: string | null;
+	hypothesis: string;
+	outcome: string;
+	deltaR: number | null;
+	runRef: string | null;
+	createdAt: number;
+}
+
+export interface ExperienceOccurrence {
+	taskId: string;
+	ledgerId: string | null;
+	at: number;
+}
+
+export interface ExperienceLesson {
+	id: string;
+	environment: string;
+	signature: string;
+	title: string;
+	ruleText: string;
+	applicability: string;
+	status: ExperienceLessonStatus;
+	occurrences: ExperienceOccurrence[];
+	occurrenceCount30d: number;
+	distinctTasks30d: number;
+	promotedAt: number | null;
+	updatedAt: number;
+}
+
+export interface ExperienceLessonSummary {
+	id: string;
+	title: string;
+	ruleText: string;
+	applicability: string;
+	occurrences30d: number;
+	distinctTasks30d: number;
+}
+
+export interface ExperienceBackupSummary {
+	id: string;
+	environment: string;
+	reason: string;
+	lessonCount: number;
+	createdAt: number;
+}
+
+const initializedDbs = new WeakSet<object>();
+
+export function getExperienceMode(): ExperienceMode {
+	const raw = String(
+		getRuntimeString("AI_PORTFOLIO_EXPERIENCE_MODE", process.env.AI_PORTFOLIO_EXPERIENCE_MODE || "off"),
+	)
+		.trim()
+		.toLowerCase();
+	if (raw === "ask" || raw === "auto") return raw;
+	return "off";
+}
+
+export function normalizeLessonSignature(title: string, applicability: string): string {
+	const norm = `${title.trim().toLowerCase()}|${applicability.trim().toLowerCase()}`.replace(/\s+/g, " ");
+	return crypto.createHash("sha256").update(norm).digest("hex").slice(0, 24);
+}
+
+export function computeRecurrence30d(
+	occurrences: ExperienceOccurrence[],
+	now = Date.now(),
+): { count: number; distinctTasks: number } {
+	const cutoff = now - EXPERIENCE_RECURRENCE_WINDOW_DAYS * 86_400_000;
+	const recent = occurrences.filter((o) => Number.isFinite(o.at) && o.at >= cutoff && o.at <= now + 60_000);
+	const tasks = new Set(recent.map((o) => o.taskId).filter(Boolean));
+	return { count: recent.length, distinctTasks: tasks.size };
+}
+
+export async function ensureExperienceTables(db: Pick<Client, "execute">): Promise<void> {
+	if (initializedDbs.has(db as unknown as object)) return;
+	await db.execute(`
+		CREATE TABLE IF NOT EXISTS ai_portfolio_experience_ledger (
+			id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			task_id TEXT NOT NULL,
+			symbol TEXT,
+			strategy TEXT,
+			action TEXT,
+			hypothesis TEXT NOT NULL,
+			outcome TEXT NOT NULL,
+			delta_r REAL,
+			run_ref TEXT,
+			created_at INTEGER NOT NULL
+		)
+	`);
+	await db.execute(
+		"CREATE INDEX IF NOT EXISTS idx_exp_ledger_env_created ON ai_portfolio_experience_ledger(environment, created_at DESC)",
+	);
+	await db.execute(`
+		CREATE TABLE IF NOT EXISTS ai_portfolio_experience_lessons (
+			id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			signature TEXT NOT NULL,
+			title TEXT NOT NULL,
+			rule_text TEXT NOT NULL,
+			applicability TEXT NOT NULL,
+			status TEXT NOT NULL,
+			occurrences_json TEXT NOT NULL,
+			occurrence_count_30d INTEGER NOT NULL DEFAULT 0,
+			distinct_tasks_30d INTEGER NOT NULL DEFAULT 0,
+			promoted_at INTEGER,
+			updated_at INTEGER NOT NULL,
+			UNIQUE(environment, signature)
+		)
+	`);
+	await db.execute(
+		"CREATE INDEX IF NOT EXISTS idx_exp_lessons_env_status ON ai_portfolio_experience_lessons(environment, status, updated_at DESC)",
+	);
+	await db.execute(`
+		CREATE TABLE IF NOT EXISTS ai_portfolio_experience_backups (
+			id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			lessons_snapshot_json TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)
+	`);
+	await db.execute(
+		"CREATE INDEX IF NOT EXISTS idx_exp_backups_env_created ON ai_portfolio_experience_backups(environment, created_at DESC)",
+	);
+	initializedDbs.add(db as unknown as object);
+}
+
+function mapLessonRow(row: Record<string, unknown>, now = Date.now()): ExperienceLesson {
+	let occurrences: ExperienceOccurrence[] = [];
+	try {
+		const parsed = JSON.parse(String(row.occurrences_json || "[]"));
+		if (Array.isArray(parsed)) {
+			occurrences = parsed
+				.filter((x) => x && typeof x === "object" && typeof x.taskId === "string" && Number.isFinite(Number(x.at)))
+				.map((x) => ({
+					taskId: String(x.taskId),
+					ledgerId: x.ledgerId ? String(x.ledgerId) : null,
+					at: Number(x.at),
+				}));
+		}
+	} catch {}
+	const rec = computeRecurrence30d(occurrences, now);
+	return {
+		id: String(row.id),
+		environment: String(row.environment),
+		signature: String(row.signature),
+		title: String(row.title),
+		ruleText: String(row.rule_text),
+		applicability: String(row.applicability),
+		status: String(row.status) as ExperienceLessonStatus,
+		occurrences,
+		occurrenceCount30d: rec.count,
+		distinctTasks30d: rec.distinctTasks,
+		promotedAt: row.promoted_at != null ? Number(row.promoted_at) : null,
+		updatedAt: Number(row.updated_at),
+	};
+}
+
+/**
+ * 追加不可变事实记录（Append-Only）：记录单次交易/周期/回测假设与实际结果。
+ */
+export async function appendExperienceLedger(
+	db: Pick<Client, "execute">,
+	input: Omit<ExperienceLedgerEntry, "id" | "createdAt"> & { now?: number },
+): Promise<ExperienceLedgerEntry> {
+	await ensureExperienceTables(db);
+	const createdAt = input.now ?? Date.now();
+	const id = `exp_led_${createdAt}_${crypto.randomBytes(4).toString("hex")}`;
+	const entry: ExperienceLedgerEntry = {
+		id,
+		environment: input.environment,
+		taskId: input.taskId.trim(),
+		symbol: input.symbol ? input.symbol.trim().toUpperCase() : null,
+		strategy: input.strategy ? input.strategy.trim() : null,
+		action: input.action ? input.action.trim() : null,
+		hypothesis: input.hypothesis.trim().slice(0, 400),
+		outcome: input.outcome.trim().slice(0, 400),
+		deltaR: input.deltaR !== null && Number.isFinite(input.deltaR) ? Number(input.deltaR.toFixed(4)) : null,
+		runRef: input.runRef ? input.runRef.trim().slice(0, 120) : null,
+		createdAt,
+	};
+	await db.execute({
+		sql: `INSERT INTO ai_portfolio_experience_ledger
+		        (id, environment, task_id, symbol, strategy, action, hypothesis, outcome, delta_r, run_ref, created_at)
+		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		args: [
+			entry.id,
+			entry.environment,
+			entry.taskId,
+			entry.symbol,
+			entry.strategy,
+			entry.action,
+			entry.hypothesis,
+			entry.outcome,
+			entry.deltaR,
+			entry.runRef,
+			entry.createdAt,
+		],
+	});
+	return entry;
+}
+
+/**
+ * 记录一条教训复现观测；达到 30 天内 >=3 次且 >=2 独立任务时，按模式进入待审批或自动晋升（受 12 条常驻硬上限保护）。
+ */
+export async function recordExperienceLessonObservation(
+	db: Pick<Client, "execute">,
+	input: {
+		environment: string;
+		title: string;
+		ruleText: string;
+		applicability: string;
+		taskId: string;
+		ledgerId?: string | null;
+		mode?: ExperienceMode;
+		now?: number;
+	},
+): Promise<{ lesson: ExperienceLesson; promoted: boolean; proposedForApproval: boolean; capReached: boolean }> {
+	await ensureExperienceTables(db);
+	const now = input.now ?? Date.now();
+	const mode = input.mode ?? getExperienceMode();
+	const title = input.title.trim().slice(0, 120);
+	const ruleText = input.ruleText.trim().slice(0, 240);
+	const applicability = input.applicability.trim().slice(0, 120);
+	const signature = normalizeLessonSignature(title, applicability);
+
+	const existingRes = await db.execute({
+		sql: "SELECT * FROM ai_portfolio_experience_lessons WHERE environment = ? AND signature = ? LIMIT 1",
+		args: [input.environment, signature],
+	});
+
+	let id: string;
+	let status: ExperienceLessonStatus;
+	let occurrences: ExperienceOccurrence[];
+	let promotedAt: number | null;
+
+	if (existingRes.rows.length > 0) {
+		const prev = mapLessonRow(existingRes.rows[0] as Record<string, unknown>, now);
+		id = prev.id;
+		status = prev.status === "archived" ? "candidate" : prev.status;
+		occurrences = [...prev.occurrences, { taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: now }];
+		// 保留最近 60 条复现记录防止 JSON 无限膨胀
+		if (occurrences.length > 60) occurrences = occurrences.slice(-60);
+		promotedAt = prev.promotedAt;
+	} else {
+		id = `exp_lsn_${now}_${crypto.randomBytes(4).toString("hex")}`;
+		status = "candidate";
+		occurrences = [{ taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: now }];
+		promotedAt = null;
+	}
+
+	const rec = computeRecurrence30d(occurrences, now);
+	const meetsThreshold =
+		rec.count >= EXPERIENCE_PROMOTE_MIN_OCCURRENCES && rec.distinctTasks >= EXPERIENCE_PROMOTE_MIN_TASKS;
+
+	let promoted = false;
+	let proposedForApproval = false;
+	let capReached = false;
+
+	if (meetsThreshold && status !== "standing") {
+		if (mode === "auto") {
+			const standingCountRes = await db.execute({
+				sql: "SELECT COUNT(*) AS n FROM ai_portfolio_experience_lessons WHERE environment = ? AND status = 'standing'",
+				args: [input.environment],
+			});
+			const standingCount = Number((standingCountRes.rows[0] as Record<string, unknown>)?.n ?? 0);
+			if (standingCount < EXPERIENCE_STANDING_HARD_CAP) {
+				status = "standing";
+				promotedAt = now;
+				promoted = true;
+			} else {
+				status = "pending_approval";
+				capReached = true;
+				proposedForApproval = true;
+			}
+		} else if (mode === "ask") {
+			status = "pending_approval";
+			proposedForApproval = true;
+		}
+	}
+
+	await db.execute({
+		sql: `INSERT INTO ai_portfolio_experience_lessons
+		        (id, environment, signature, title, rule_text, applicability, status, occurrences_json, occurrence_count_30d, distinct_tasks_30d, promoted_at, updated_at)
+		      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		      ON CONFLICT(environment, signature) DO UPDATE SET
+		        title = excluded.title,
+		        rule_text = excluded.rule_text,
+		        applicability = excluded.applicability,
+		        status = excluded.status,
+		        occurrences_json = excluded.occurrences_json,
+		        occurrence_count_30d = excluded.occurrence_count_30d,
+		        distinct_tasks_30d = excluded.distinct_tasks_30d,
+		        promoted_at = excluded.promoted_at,
+		        updated_at = excluded.updated_at`,
+		args: [
+			id,
+			input.environment,
+			signature,
+			title,
+			ruleText,
+			applicability,
+			status,
+			JSON.stringify(occurrences),
+			rec.count,
+			rec.distinctTasks,
+			promotedAt,
+			now,
+		],
+	});
+
+	return {
+		lesson: {
+			id,
+			environment: input.environment,
+			signature,
+			title,
+			ruleText,
+			applicability,
+			status,
+			occurrences,
+			occurrenceCount30d: rec.count,
+			distinctTasks30d: rec.distinctTasks,
+			promotedAt,
+			updatedAt: now,
+		},
+		promoted,
+		proposedForApproval,
+		capReached,
+	};
+}
+
+export async function approveExperienceLesson(
+	db: Pick<Client, "execute">,
+	lessonId: string,
+	now = Date.now(),
+): Promise<ExperienceLesson> {
+	await ensureExperienceTables(db);
+	const rowRes = await db.execute({
+		sql: "SELECT * FROM ai_portfolio_experience_lessons WHERE id = ? LIMIT 1",
+		args: [lessonId],
+	});
+	if (rowRes.rows.length === 0) throw new Error(`未找到经验教训: ${lessonId}`);
+	const lesson = mapLessonRow(rowRes.rows[0] as Record<string, unknown>, now);
+	if (lesson.status === "standing") return lesson;
+
+	const countRes = await db.execute({
+		sql: "SELECT COUNT(*) AS n FROM ai_portfolio_experience_lessons WHERE environment = ? AND status = 'standing'",
+		args: [lesson.environment],
+	});
+	const standingCount = Number((countRes.rows[0] as Record<string, unknown>)?.n ?? 0);
+	if (standingCount >= EXPERIENCE_STANDING_HARD_CAP) {
+		throw new Error(`常驻经验指令已达硬上限 ${EXPERIENCE_STANDING_HARD_CAP} 条，请先归档旧条目再晋升`);
+	}
+
+	await db.execute({
+		sql: "UPDATE ai_portfolio_experience_lessons SET status = 'standing', promoted_at = ?, updated_at = ? WHERE id = ?",
+		args: [now, now, lessonId],
+	});
+	return { ...lesson, status: "standing", promotedAt: now, updatedAt: now };
+}
+
+export async function archiveExperienceLesson(
+	db: Pick<Client, "execute">,
+	lessonId: string,
+	now = Date.now(),
+): Promise<boolean> {
+	await ensureExperienceTables(db);
+	const res = await db.execute({
+		sql: "UPDATE ai_portfolio_experience_lessons SET status = 'archived', updated_at = ? WHERE id = ?",
+		args: [now, lessonId],
+	});
+	return Number(res.rowsAffected || 0) > 0;
+}
+
+/**
+ * 整理过期候选教训前自动创建备份快照（绝不篡改不可变 ledger），支持通过 rollbackExperienceLessons 一键还原。
+ */
+export async function consolidateExperienceLessons(
+	db: Pick<Client, "execute">,
+	input: { environment: string; staleDays?: number; reason?: string; now?: number },
+): Promise<{ backupId: string; archivedCount: number; standingCount: number }> {
+	await ensureExperienceTables(db);
+	const now = input.now ?? Date.now();
+	const staleDays = Math.max(7, Math.floor(input.staleDays ?? 60));
+	const cutoff = now - staleDays * 86_400_000;
+
+	const allRes = await db.execute({
+		sql: "SELECT * FROM ai_portfolio_experience_lessons WHERE environment = ? ORDER BY updated_at DESC",
+		args: [input.environment],
+	});
+	const snapshotRows = allRes.rows as Array<Record<string, unknown>>;
+	const backupId = `exp_bak_${now}_${crypto.randomBytes(4).toString("hex")}`;
+	await db.execute({
+		sql: `INSERT INTO ai_portfolio_experience_backups (id, environment, reason, lessons_snapshot_json, created_at)
+		      VALUES (?, ?, ?, ?, ?)`,
+		args: [backupId, input.environment, input.reason || "consolidate", JSON.stringify(snapshotRows), now],
+	});
+
+	// 裁剪超出保留上限的历史备份
+	await db.execute({
+		sql: `DELETE FROM ai_portfolio_experience_backups
+		      WHERE environment = ? AND id NOT IN (
+		        SELECT id FROM ai_portfolio_experience_backups
+		        WHERE environment = ? ORDER BY created_at DESC LIMIT ?
+		      )`,
+		args: [input.environment, input.environment, EXPERIENCE_MAX_BACKUPS],
+	});
+
+	// 仅归档长期未复现的 candidate / pending_approval（保留已验证 standing，且永不改 ledger）
+	const archivedRes = await db.execute({
+		sql: `UPDATE ai_portfolio_experience_lessons
+		      SET status = 'archived', updated_at = ?
+		      WHERE environment = ?
+		        AND status IN ('candidate', 'pending_approval')
+		        AND updated_at < ?`,
+		args: [now, input.environment, cutoff],
+	});
+
+	const standingRes = await db.execute({
+		sql: "SELECT COUNT(*) AS n FROM ai_portfolio_experience_lessons WHERE environment = ? AND status = 'standing'",
+		args: [input.environment],
+	});
+
+	return {
+		backupId,
+		archivedCount: Number(archivedRes.rowsAffected || 0),
+		standingCount: Number((standingRes.rows[0] as Record<string, unknown>)?.n ?? 0),
+	};
+}
+
+/**
+ * 一键回滚至指定备份快照的教训表状态（在事务内原子还原；不可变事实账本 ledger 保持完整不变）。
+ */
+export async function rollbackExperienceLessons(
+	db: Pick<Client, "execute"> & Pick<Client, "transaction">,
+	backupId: string,
+): Promise<{ environment: string; restoredLessons: number }> {
+	await ensureExperienceTables(db);
+	const bakRes = await db.execute({
+		sql: "SELECT environment, lessons_snapshot_json FROM ai_portfolio_experience_backups WHERE id = ? LIMIT 1",
+		args: [backupId],
+	});
+	if (bakRes.rows.length === 0) throw new Error(`未找到经验备份快照: ${backupId}`);
+	const environment = String((bakRes.rows[0] as Record<string, unknown>).environment);
+	const snapshotRows = JSON.parse(
+		String((bakRes.rows[0] as Record<string, unknown>).lessons_snapshot_json || "[]"),
+	) as Array<Record<string, unknown>>;
+
+	const tx = await db.transaction("write");
+	try {
+		await tx.execute({
+			sql: "DELETE FROM ai_portfolio_experience_lessons WHERE environment = ?",
+			args: [environment],
+		});
+		for (const row of snapshotRows) {
+			await tx.execute({
+				sql: `INSERT INTO ai_portfolio_experience_lessons
+				        (id, environment, signature, title, rule_text, applicability, status, occurrences_json, occurrence_count_30d, distinct_tasks_30d, promoted_at, updated_at)
+				      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				args: [
+					String(row.id),
+					String(row.environment),
+					String(row.signature),
+					String(row.title),
+					String(row.rule_text),
+					String(row.applicability),
+					String(row.status),
+					String(row.occurrences_json || "[]"),
+					Number(row.occurrence_count_30d ?? 0),
+					Number(row.distinct_tasks_30d ?? 0),
+					row.promoted_at != null ? Number(row.promoted_at) : null,
+					Number(row.updated_at ?? Date.now()),
+				],
+			});
+		}
+		await tx.commit();
+	} finally {
+		tx.close();
+	}
+
+	return { environment, restoredLessons: snapshotRows.length };
+}
+
+export async function getStandingExperienceLessons(
+	db: Pick<Client, "execute">,
+	environment: string,
+	now = Date.now(),
+): Promise<ExperienceLessonSummary[]> {
+	const tableExists = await db.execute(
+		"SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_experience_lessons' LIMIT 1",
+	);
+	if (tableExists.rows.length === 0) return [];
+	const res = await db.execute({
+		sql: `SELECT * FROM ai_portfolio_experience_lessons
+		      WHERE environment = ? AND status = 'standing'
+		      ORDER BY occurrence_count_30d DESC, promoted_at DESC
+		      LIMIT ?`,
+		args: [environment, EXPERIENCE_STANDING_HARD_CAP],
+	});
+	return (res.rows as Array<Record<string, unknown>>).map((row) => {
+		const l = mapLessonRow(row, now);
+		return {
+			id: l.id,
+			title: l.title,
+			ruleText: l.ruleText,
+			applicability: l.applicability,
+			occurrences30d: l.occurrenceCount30d,
+			distinctTasks30d: l.distinctTasks30d,
+		};
+	});
+}
+
+export async function listExperienceBackups(
+	db: Pick<Client, "execute">,
+	environment: string,
+	limit = 10,
+): Promise<ExperienceBackupSummary[]> {
+	const tableExists = await db.execute(
+		"SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_experience_backups' LIMIT 1",
+	);
+	if (tableExists.rows.length === 0) return [];
+	const res = await db.execute({
+		sql: `SELECT id, environment, reason, lessons_snapshot_json, created_at
+		      FROM ai_portfolio_experience_backups
+		      WHERE environment = ?
+		      ORDER BY created_at DESC LIMIT ?`,
+		args: [environment, Math.max(1, Math.min(20, limit))],
+	});
+	return (res.rows as Array<Record<string, unknown>>).map((row) => {
+		let count = 0;
+		try {
+			const arr = JSON.parse(String(row.lessons_snapshot_json || "[]"));
+			if (Array.isArray(arr)) count = arr.length;
+		} catch {}
+		return {
+			id: String(row.id),
+			environment: String(row.environment),
+			reason: String(row.reason || ""),
+			lessonCount: count,
+			createdAt: Number(row.created_at),
+		};
+	});
+}
+
+export function formatStandingExperiencePrompt(lessons: ExperienceLessonSummary[]): string | null {
+	if (!lessons.length) return null;
+	const capped = lessons.slice(0, EXPERIENCE_STANDING_HARD_CAP);
+	return (
+		`已验证常驻组合经验指令（经 30 天跨任务复现晋升，上限 ${EXPERIENCE_STANDING_HARD_CAP} 条，仅在满足适用条件时参考，不得覆盖风控硬护栏）：` +
+		JSON.stringify(
+			capped.map((l) => ({
+				id: l.id,
+				title: l.title,
+				rule: l.ruleText,
+				when: l.applicability,
+				seen: `${l.occurrences30d}次/${l.distinctTasks30d}任务`,
+			})),
+		)
+	);
+}

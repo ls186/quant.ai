@@ -77,6 +77,7 @@ export const safetySuites = {
     'p0SafetyHardening.test.ts',
     'p1ClosedLoopHardening.test.ts',
     'p2BacktestAndSqliteHardening.test.ts',
+    'talyxInspiredHardening.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

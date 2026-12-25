@@ -16,6 +16,7 @@ import type { PortfolioSnapshot } from "./snapshot";
 import { baseline, portfolioPrompt, adjudicate, type Verdict, type WaitObservation } from "./planner";
 import { retrieveCounterfactualCases } from "./counterfactualCases";
 import { buildRecentPerformanceFeedback } from "./adaptation";
+import { getExperienceMode, getStandingExperienceLessons } from "./experienceProtocol";
 import { configuration, claimCycle, recordPlan } from "./store";
 import { assertEntryFresh, executionReason, expiryReason, finalQuoteWindowMs } from "./executionDiagnostics";
 import { createLogger } from "../utils/loggerUtils";
@@ -174,12 +175,17 @@ export async function evaluatePortfolio(
 			s.environment,
 			s.asOf,
 		).catch(() => null);
+		const standingExperience =
+			getExperienceMode() !== "off"
+				? await getStandingExperienceLessons(db, s.environment, s.asOf).catch(() => [])
+				: [];
 		if(deps.now()>=s.expiresAt)throw Error("stale_plan");
 		const basePrompt = portfolioPrompt(
 			s,
 			prior,
 			counterfactualCases,
 			recentPerformance,
+			standingExperience,
 		);
 		const parseAndValidate = (rawResult: ModelResult) => {
 			if (rawResult.finishReason !== undefined && rawResult.finishReason !== "stop") {
