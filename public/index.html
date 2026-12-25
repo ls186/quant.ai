@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261223-funding1">
+<html lang="zh-CN" data-asset-version="20261225-exp1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -2718,6 +2718,34 @@
                                             <button type="button" id="portfolio-adapt-rollback" class="cyber-btn btn-danger" disabled hidden data-i18n>回滚上一版</button>
                                         </div>
                                     </section>
+                                    <section id="portfolio-experience-box" class="cfg-item" style="margin:12px 0;overflow-wrap:anywhere">
+                                        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+                                            <strong id="portfolio-exp-title" data-i18n>AI 组合经验自进化治理</strong>
+                                            <span id="portfolio-exp-cap-badge" class="qs-badge" data-tone="ok">0 / 12</span>
+                                        </div>
+                                        <small class="cfg-group-note" style="margin:4px 0" data-i18n>不可变事实账本记录每次已结算结果；30 天内跨 2 个以上任务复现 ≥3 次才可晋升常驻指令（硬上限 12 条，整理前自动备份可一键回滚）。</small>
+                                        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:6px">
+                                            <select id="portfolio-exp-mode" class="cyber-input" style="margin:0;width:auto;min-width:150px;height:36px" disabled aria-label="经验自进化模式">
+                                                <option value="off" data-i18n>关闭（不读不写）</option>
+                                                <option value="ask" data-i18n>需审批（推荐）</option>
+                                                <option value="auto" data-i18n>自动晋升（上限12条）</option>
+                                            </select>
+                                            <button type="button" id="portfolio-exp-save-mode" class="cyber-btn" style="margin:0;height:36px" disabled data-i18n>应用模式</button>
+                                            <button type="button" id="portfolio-exp-consolidate" class="cyber-btn btn-muted" style="margin:0;height:36px" disabled data-i18n>整理并备份</button>
+                                            <button type="button" id="portfolio-exp-refresh" class="cyber-btn btn-muted" style="margin:0;height:36px" data-readonly-exempt="1" data-i18n>刷新经验库</button>
+                                        </div>
+                                        <div id="portfolio-exp-rollback-row" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px" hidden>
+                                            <select id="portfolio-exp-backup-select" class="cyber-input" style="margin:0;width:auto;min-width:210px;height:36px" disabled aria-label="经验备份快照"></select>
+                                            <button type="button" id="portfolio-exp-rollback" class="cyber-btn btn-danger" style="margin:0;height:36px" disabled data-i18n>回滚所选快照</button>
+                                        </div>
+                                        <small id="portfolio-exp-status" role="status" aria-live="polite"></small>
+                                        <div id="portfolio-exp-pending" style="margin-top:8px" hidden></div>
+                                        <div id="portfolio-exp-standing" style="margin-top:8px" hidden></div>
+                                        <details id="portfolio-exp-ledger-wrap" style="margin-top:8px" hidden>
+                                            <summary data-i18n>最近不可变事实账本</summary>
+                                            <div id="portfolio-exp-ledger" style="margin-top:6px"></div>
+                                        </details>
+                                    </section>
                                     <button id="portfolio-load" type="button" class="cyber-btn" data-i18n>读取组合设置</button>
                                     <button id="portfolio-save" type="button" class="cyber-btn" data-i18n disabled>保存组合设置</button>
                                     <span id="portfolio-feedback" role="status"></span>
@@ -4387,8 +4415,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261223-funding1"></script>
-    <script src="/locales/modules-en-US.js?v=20261223-aiwb1"></script>
+    <script src="/locales/en-US.js?v=20261225-exp1"></script>
+    <script src="/locales/modules-en-US.js?v=20261225-exp1"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5248,7 +5276,7 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261222-expiry"></script>
+    <script src="/js/shared/ui-core.js?v=20261225-exp1"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261219-drawer-live1"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
@@ -5258,7 +5286,7 @@
     <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
     <script src="/js/decision-dispatch.js?v=20261223-aiwb1"></script>
-    <script src="/js/portfolio.js?v=20261223-funding1"></script>
+    <script src="/js/portfolio.js?v=20261225-exp1"></script>
     <script src="/js/portfolio-monitor.js?v=20261223-aiwb1"></script>
     <script src="/js/advanced-settings.js?v=20261221-ui4"></script>
     <script src="/js/config-help.js?v=20261221-forward2"></script>
@@ -5272,8 +5300,8 @@
     <script src="/js/quant-workspace.js?v=20261211-slim-4h"></script>
     <script src="/js/multi-quant.js?v=20261221-native1"></script>
     <script src="/js/midterm-4h-panel.js?v=20261221-native1"></script>
-    <script src="/js/quant-lab-backtest.js?v=20261219-eq3fix1"></script>
-    <script src="/js/us-equity-backtest.js?v=20261223-ledger6"></script>
+    <script src="/js/quant-lab-backtest.js?v=20261225-exp1"></script>
+    <script src="/js/us-equity-backtest.js?v=20261225-exp1"></script>
     <script src="/js/analytics-panel.js?v=20261218-analytics2"></script>
     <script src="/js/scanner-lab.js?v=20261219-gov2"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>

@@ -9,6 +9,7 @@
 
 import type { Client } from "@libsql/client";
 import { computeTripleBarrierSample } from "../backtesting/tripleBarrierDiagnostics";
+import { appendExperienceLedger, getExperienceModeFromDb } from "./experienceProtocol";
 import type { Proposal } from "./planner";
 import type { PortfolioSnapshot } from "./snapshot";
 
@@ -749,6 +750,24 @@ export async function settlePendingCounterfactualCases(
 			});
 			if (record && (await saveCounterfactualCase(db, record, options.now))) {
 				casesSaved++;
+				// 当经验自进化模式非 off 时，把已结算的反事实事实自动追加写入不可变账本（绝不干扰结算主链路）
+				try {
+					if ((await getExperienceModeFromDb(db)) !== "off") {
+						await appendExperienceLedger(db, {
+							environment: options.environment,
+							taskId: record.cycleId,
+							symbol: record.symbol,
+							strategy: "portfolio_ai",
+							action: record.execution ? `${record.action}_${record.execution}` : record.action,
+							hypothesis: record.rationale || `${record.action} (${record.reasonCode})`,
+							outcome: `反事实结算 deltaR=${record.deltaR.toFixed(2)}R` +
+								(record.executionDeltaR !== null ? `, execDeltaR=${record.executionDeltaR.toFixed(2)}R` : ""),
+							deltaR: record.deltaR,
+							runRef: record.id,
+							now: options.now,
+						});
+					}
+				} catch {}
 			}
 		}
 	}

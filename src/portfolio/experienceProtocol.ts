@@ -15,7 +15,7 @@
  */
 import crypto from "node:crypto";
 import type { Client } from "@libsql/client";
-import { getRuntimeString } from "../utils/runtimeConfig";
+import { getRuntimeString, invalidateRuntimeConfigCache } from "../utils/runtimeConfig";
 
 export type ExperienceMode = "off" | "ask" | "auto";
 export type ExperienceLessonStatus = "candidate" | "pending_approval" | "standing" | "archived";
@@ -576,6 +576,127 @@ export async function listExperienceBackups(
 			createdAt: Number(row.created_at),
 		};
 	});
+}
+
+export async function getExperienceModeFromDb(db: Pick<Client, "execute">): Promise<ExperienceMode> {
+	try {
+		const res = await db.execute({
+			sql: "SELECT value FROM system_config WHERE key = 'runtime:AI_PORTFOLIO_EXPERIENCE_MODE' LIMIT 1",
+			args: [],
+		});
+		const raw = String((res.rows[0] as Record<string, unknown> | undefined)?.value ?? getExperienceMode())
+			.trim()
+			.toLowerCase();
+		if (raw === "ask" || raw === "auto") return raw;
+		return "off";
+	} catch {
+		return getExperienceMode();
+	}
+}
+
+export async function setExperienceMode(
+	db: Pick<Client, "execute">,
+	mode: ExperienceMode,
+	now = Date.now(),
+): Promise<ExperienceMode> {
+	const normalized: ExperienceMode = mode === "ask" || mode === "auto" ? mode : "off";
+	await db.execute({
+		sql: `INSERT INTO system_config (key, value, updated_at)
+		      VALUES ('runtime:AI_PORTFOLIO_EXPERIENCE_MODE', ?, ?)
+		      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		args: [normalized, new Date(now).toISOString()],
+	});
+	invalidateRuntimeConfigCache(["AI_PORTFOLIO_EXPERIENCE_MODE"]);
+	return normalized;
+}
+
+export interface PortfolioExperienceSummary {
+	environment: string;
+	mode: ExperienceMode;
+	hardCap: number;
+	standing: ExperienceLesson[];
+	pendingApproval: ExperienceLesson[];
+	candidates: ExperienceLesson[];
+	recentLedger: ExperienceLedgerEntry[];
+	backups: ExperienceBackupSummary[];
+}
+
+export async function summarizePortfolioExperience(
+	db: Pick<Client, "execute">,
+	environment: string,
+	options: { ledgerLimit?: number; now?: number } = {},
+): Promise<PortfolioExperienceSummary> {
+	const now = options.now ?? Date.now();
+	const ledgerLimit = Math.max(1, Math.min(30, Math.floor(options.ledgerLimit ?? 12)));
+	const mode = await getExperienceModeFromDb(db);
+	const hasLessons = (
+		await db.execute(
+			"SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_experience_lessons' LIMIT 1",
+		)
+	).rows.length > 0;
+	const hasLedger = (
+		await db.execute(
+			"SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_portfolio_experience_ledger' LIMIT 1",
+		)
+	).rows.length > 0;
+
+	const standing: ExperienceLesson[] = [];
+	const pendingApproval: ExperienceLesson[] = [];
+	const candidates: ExperienceLesson[] = [];
+
+	if (hasLessons) {
+		const res = await db.execute({
+			sql: `SELECT * FROM ai_portfolio_experience_lessons
+			      WHERE environment = ? AND status != 'archived'
+			      ORDER BY occurrence_count_30d DESC, updated_at DESC
+			      LIMIT 60`,
+			args: [environment],
+		});
+		for (const row of res.rows as Array<Record<string, unknown>>) {
+			const lesson = mapLessonRow(row, now);
+			if (lesson.status === "standing") standing.push(lesson);
+			else if (lesson.status === "pending_approval") pendingApproval.push(lesson);
+			else if (lesson.status === "candidate") candidates.push(lesson);
+		}
+	}
+
+	const recentLedger: ExperienceLedgerEntry[] = [];
+	if (hasLedger) {
+		const res = await db.execute({
+			sql: `SELECT id, environment, task_id, symbol, strategy, action, hypothesis, outcome, delta_r, run_ref, created_at
+			      FROM ai_portfolio_experience_ledger
+			      WHERE environment = ?
+			      ORDER BY created_at DESC LIMIT ?`,
+			args: [environment, ledgerLimit],
+		});
+		for (const row of res.rows as Array<Record<string, unknown>>) {
+			recentLedger.push({
+				id: String(row.id),
+				environment: String(row.environment),
+				taskId: String(row.task_id),
+				symbol: row.symbol ? String(row.symbol) : null,
+				strategy: row.strategy ? String(row.strategy) : null,
+				action: row.action ? String(row.action) : null,
+				hypothesis: String(row.hypothesis || ""),
+				outcome: String(row.outcome || ""),
+				deltaR: row.delta_r != null ? Number(row.delta_r) : null,
+				runRef: row.run_ref ? String(row.run_ref) : null,
+				createdAt: Number(row.created_at),
+			});
+		}
+	}
+
+	const backups = await listExperienceBackups(db, environment, 10);
+	return {
+		environment,
+		mode,
+		hardCap: EXPERIENCE_STANDING_HARD_CAP,
+		standing: standing.slice(0, EXPERIENCE_STANDING_HARD_CAP),
+		pendingApproval,
+		candidates: candidates.slice(0, 20),
+		recentLedger,
+		backups,
+	};
 }
 
 export function formatStandingExperiencePrompt(lessons: ExperienceLessonSummary[]): string | null {

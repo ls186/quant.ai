@@ -1676,27 +1676,30 @@ export function runRange15mSimulation(
   });
 }
 
-export async function runQuantLabBacktest(
+export async function loadQuantLabSimulationInputs(
   rawConfig: Partial<QuantLabBacktestConfig>,
   deps: {
-    db?: Client;
     now?: number;
-    persist?: boolean;
     loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
     loadFunding?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>;
   } = {},
-): Promise<QuantLabBacktestResult> {
-  const startedAt = Date.now();
+): Promise<{
+  config: QuantLabBacktestConfig;
+  is4h: boolean;
+  windowStartMs: number;
+  windowEndMs: number;
+  barsBySymbol: Map<string, OhlcvBar[]>;
+  fundingBySymbol: Map<string, FundingRatePoint[]>;
+  cachedSymbols: number;
+  fetchedSymbols: number;
+}> {
   const config = validateQuantLabConfig(rawConfig);
   const now = deps.now ?? Date.now();
-  const db = deps.db ?? defaultDb;
-
   const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
   const interval: "1h" | "15m" = is4h ? "1h" : "15m";
   const stepMs = interval === "1h" ? HOUR_MS : MIN15_MS;
   const windowEndMs = Math.floor(now / stepMs) * stepMs;
   const windowStartMs = windowEndMs - config.days * 24 * HOUR_MS;
-  // Warmup bars: 60d for 4H EMA200 & 1D EMA50, 4d for 15m/1h ADX
   const warmupMs = interval === "1h" ? 60 * 24 * HOUR_MS : 4 * 24 * HOUR_MS;
   const fetchStartMs = windowStartMs - warmupMs;
 
@@ -1707,7 +1710,6 @@ export async function runQuantLabBacktest(
   let fetchedSymbols = 0;
 
   const needFunding = is4h && (config.applyRealFunding || (config.fundingFilterMode && config.fundingFilterMode !== "off"));
-  // 3 路受控并发拉取各币种 K 线与资金费率，显著缩短冷启动耗时且避免触发交易所限频
   const fetchConcurrency = 3;
   let nextIdx = 0;
   await Promise.all(
@@ -1727,6 +1729,41 @@ export async function runQuantLabBacktest(
       }
     }),
   );
+
+  return {
+    config,
+    is4h,
+    windowStartMs,
+    windowEndMs,
+    barsBySymbol,
+    fundingBySymbol,
+    cachedSymbols,
+    fetchedSymbols,
+  };
+}
+
+export async function runQuantLabBacktest(
+  rawConfig: Partial<QuantLabBacktestConfig>,
+  deps: {
+    db?: Client;
+    now?: number;
+    persist?: boolean;
+    loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
+    loadFunding?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>;
+  } = {},
+): Promise<QuantLabBacktestResult> {
+  const startedAt = Date.now();
+  const db = deps.db ?? defaultDb;
+  const {
+    config,
+    is4h,
+    windowStartMs,
+    windowEndMs,
+    barsBySymbol,
+    fundingBySymbol,
+    cachedSymbols,
+    fetchedSymbols,
+  } = await loadQuantLabSimulationInputs(rawConfig, deps);
 
   const result = is4h
     ? runMidTerm4hSimulation(

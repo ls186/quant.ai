@@ -78,6 +78,7 @@
     let busy = false;
     let currentResult = null;
     let currentDiagnosis = null;
+    let currentVerification = null;
     let currentAppliedAt = null;
     let currentApplyPreview = null;
     let baselineResult = null;
@@ -217,10 +218,10 @@
 
     function setBusy(flag) {
         busy = flag;
-        for (const id of ['eql-parse-btn', 'eql-run-btn', 'eql-run-ai-btn', 'eql-diagnose-btn', 'eql-apply-btn', 'eql-set-baseline-btn', 'eql-prune-btn']) {
+        for (const id of ['eql-parse-btn', 'eql-run-btn', 'eql-run-ai-btn', 'eql-verify-btn', 'eql-diagnose-btn', 'eql-apply-btn', 'eql-set-baseline-btn', 'eql-prune-btn']) {
             const btn = el(id);
             if (!btn) continue;
-            if (id === 'eql-diagnose-btn' || id === 'eql-apply-btn' || id === 'eql-set-baseline-btn') {
+            if (id === 'eql-verify-btn' || id === 'eql-diagnose-btn' || id === 'eql-apply-btn' || id === 'eql-set-baseline-btn') {
                 btn.disabled = flag || !currentResult;
             } else {
                 btn.disabled = flag;
@@ -367,6 +368,7 @@
                 <div class="ql-actions">
                     <button type="button" id="eql-run-btn" class="cyber-btn">${t('运行回测（$0 AI 费）')}</button>
                     <button type="button" id="eql-run-ai-btn" class="cyber-btn">${t('运行并 AI 深度诊断')}</button>
+                    <button type="button" id="eql-verify-btn" class="cyber-btn" data-readonly-exempt="1" disabled>${t('严谨度检验（防前视 / 成本压测）')}</button>
                     <button type="button" id="eql-diagnose-btn" class="cyber-btn" disabled>${t('仅对当前结果做 AI 诊断')}</button>
                     <button type="button" id="eql-apply-btn" class="cyber-btn" disabled>${t('应用参数到实盘…')}</button>
                     <button type="button" id="eql-set-baseline-btn" class="cyber-btn" disabled>${t('设为 A/B 对比基准')}</button>
@@ -447,6 +449,11 @@
                     </div>
                 </div>
 
+                <div id="eql-verify-section" style="margin-top:16px;" hidden>
+                    <h4 class="ql-subtitle" style="margin-bottom:8px;">${t('严谨度验证（防前视截断检验 · 成本敏感度 · PSR）')}</h4>
+                    <div id="eql-verify-card" class="ql-ai-card"></div>
+                </div>
+
                 <div id="eql-ai-section" style="margin-top:16px;" hidden>
                     <h4 class="ql-subtitle" style="margin-bottom:8px;">${t('AI 量化诊断与反过拟合评审')}</h4>
                     <div id="eql-ai-card" class="ql-ai-card"></div>
@@ -512,6 +519,7 @@
         el('eql-parse-btn').addEventListener('click', handleParsePrompt);
         el('eql-run-btn').addEventListener('click', () => handleRun(false));
         el('eql-run-ai-btn').addEventListener('click', () => handleRun(true));
+        el('eql-verify-btn').addEventListener('click', handleVerifyCurrent);
         el('eql-diagnose-btn').addEventListener('click', handleDiagnoseOnly);
         el('eql-apply-btn').addEventListener('click', handleOpenApplyPreview);
         el('eql-set-baseline-btn').addEventListener('click', () => {
@@ -652,7 +660,9 @@
             currentResult = data.result;
             currentDiagnosis = data.aiDiagnosis || null;
             currentAppliedAt = data.appliedAt || null;
+            currentVerification = null;
             renderResult();
+            renderVerification();
             await loadHistory();
             setStatus(
                 `${t('回测完成')}（${(currentResult.durationMs / 1000).toFixed(1)}s · ${currentResult.summary.totalTrades} ${t('笔交易')} · ${t('缓存命中')} ${currentResult.dataWindow.cachedSymbols}/${currentResult.params.symbols.length}）。`,
@@ -665,6 +675,94 @@
             hideBusyOverlay();
             setBusy(false);
         }
+    }
+
+    async function handleVerifyCurrent() {
+        if (!currentResult || busy) return;
+        setBusy(true);
+        showBusyOverlay(t('正在执行美股回测严谨度验证…'), t('自动截断 60% 未来 K 线核对防前视一致性，并执行 1.0x / 1.5x / 2.0x 成本与资金费压测'));
+        try {
+            const data = await api('/api/tokenized-stock-contracts/backtest/verify', {
+                method: 'POST',
+                body: JSON.stringify({ runId: currentResult.id }),
+            });
+            currentVerification = data.verification || null;
+            renderVerification();
+            const lh = currentVerification?.lookahead;
+            const cs = currentVerification?.costSensitivity;
+            const lhText = lh?.status === 'clean' ? t('防前视通过') : lh?.status === 'mismatch' ? t('发现前视偏移') : t('样本不足');
+            setStatus(`${t('严谨度验证完成')}：${lhText} · 2x ${cs?.survivesStress20x ? t('存活') : t('承压')}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
+        } catch (err) {
+            setStatus(`${t('严谨度验证失败')}：${err.message}`, 'error');
+            window.monitor?.showToast?.(t('严谨度验证'), err.message, 'error');
+        } finally {
+            hideBusyOverlay();
+            setBusy(false);
+        }
+    }
+
+    function renderVerification() {
+        const sec = el('eql-verify-section');
+        const card = el('eql-verify-card');
+        if (!sec || !card) return;
+        if (!currentVerification) {
+            sec.hidden = true;
+            return;
+        }
+        sec.hidden = false;
+        card.replaceChildren();
+        const { lookahead: lh, costSensitivity: cs, checkedAt } = currentVerification;
+        const lhMeta = {
+            clean: { text: t('防前视截断：通过（零偏移）'), tone: 'ok' },
+            mismatch: { text: `${t('防前视截断：发现偏移')}（${(lh?.mismatches || []).length}）`, tone: 'error' },
+            inconclusive: { text: t('防前视截断：样本不足'), tone: 'warn' },
+        }[lh?.status] || { text: t('防前视截断：未知'), tone: '' };
+
+        const head = make('div', 'ql-section-head');
+        const badges = make('div', 'ql-title-wrap');
+        const b1 = make('span', 'ql-badge', lhMeta.text); b1.dataset.tone = lhMeta.tone;
+        const b2 = make('span', 'ql-badge', cs?.survivesStress15x ? t('1.5x 成本压测：存活') : t('1.5x 成本压测：承压'));
+        b2.dataset.tone = cs?.survivesStress15x ? 'ok' : 'warn';
+        const b3 = make('span', 'ql-badge', cs?.survivesStress20x ? t('2.0x 成本压测：存活') : t('2.0x 成本压测：承压'));
+        b3.dataset.tone = cs?.survivesStress20x ? 'ok' : 'warn';
+        badges.append(b1, b2, b3);
+        head.append(badges, make('span', 'ql-muted', fmtDate(checkedAt)));
+        card.append(head);
+
+        card.append(make(
+            'p',
+            'ql-muted',
+            `${t('截断比例')} ${Math.round((lh?.cutFraction ?? 0.6) * 100)}%（${lh?.fullTradesBeforeCut ?? 0} / ${lh?.truncatedTradesBeforeCut ?? 0}）` +
+                (cs?.degradationPct20x != null ? ` · 2.0x ${t('收益衰减')} ${cs.degradationPct20x}%` : ''),
+        ));
+
+        if (Array.isArray(lh?.mismatches) && lh.mismatches.length) {
+            const ul = make('ul', 'ql-list');
+            for (const m of lh.mismatches) ul.append(make('li', 'ql-neg', m.detail || JSON.stringify(m)));
+            card.append(ul);
+        }
+
+        const wrap = make('div', 'ql-table-wrap');
+        const table = make('table', 'ql-table');
+        table.innerHTML = `<thead><tr><th>${t('成本乘数')}</th><th class="ql-num">${t('笔数')}</th><th class="ql-num">${t('胜率')}</th><th class="ql-num">${t('净收益')}</th><th class="ql-num">${t('收益率')}</th><th class="ql-num">PF</th><th class="ql-num">${t('最大回撤')}</th><th class="ql-num">${t('PSR 显著性')}</th></tr></thead>`;
+        const tbody = make('tbody');
+        for (const pt of cs?.points || []) {
+            const tr = make('tr');
+            tr.append(
+                make('td', 'mono', `${Number(pt.costMultiplier).toFixed(1)}x`),
+                make('td', 'ql-num mono', pt.trades),
+                make('td', 'ql-num mono', `${Number(pt.winRatePct).toFixed(1)}%`),
+                make('td', `ql-num mono ${pt.netPnlUsdt >= 0 ? 'ql-pos' : 'ql-neg'}`, fmtSigned(pt.netPnlUsdt, ' U')),
+                make('td', `ql-num mono ${pt.returnPct >= 0 ? 'ql-pos' : 'ql-neg'}`, fmtSigned(pt.returnPct, '%', 1)),
+                make('td', 'ql-num mono', Number(pt.profitFactor).toFixed(2)),
+                make('td', 'ql-num mono', `-${Number(pt.maxDrawdownPct).toFixed(1)}%`),
+                make('td', `ql-num mono ${pt.psr >= 0.8 ? 'ql-pos' : pt.psr >= 0.5 ? '' : 'ql-neg'}`, `${(Number(pt.psr) * 100).toFixed(1)}%`),
+            );
+            tbody.append(tr);
+        }
+        table.append(tbody);
+        wrap.append(table);
+        card.append(wrap);
     }
 
     async function handleDiagnoseOnly() {

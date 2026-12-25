@@ -80,6 +80,214 @@
 	const readonly = () =>
 		document.getElementById("tab-config")?.dataset?.configReadonly === "1";
 	let adaptBusy = false, adaptation = null;
+	let expBusy = false, experience = null;
+	const expToken = () => sessionStorage.getItem("auth_token") || localStorage.getItem("auth_token") || "";
+	function renderExperience() {
+		if (!el("exp-title")) return;
+		if (!experience) return;
+		const t = window.QuantI18n.t;
+		const cap = experience.hardCap || 12;
+		const standing = experience.standing || [];
+		const pending = experience.pendingApproval || [];
+		const backups = experience.backups || [];
+		const ledger = experience.recentLedger || [];
+		const modeText = { off: "关闭", ask: "需审批", auto: "自动晋升" }[experience.mode] || "关闭";
+
+		const badge = el("exp-cap-badge");
+		if (badge) {
+			badge.textContent = `${standing.length} / ${cap}`;
+			badge.dataset.tone = standing.length >= cap ? "warn" : "ok";
+		}
+		if (el("exp-mode")) el("exp-mode").value = experience.mode || "off";
+		bind(el("exp-status"), "当前模式：{mode} · 常驻 {s}/{cap} · 待审批 {p} · 候选 {c} · 事实账本 {l} 条", {
+			mode: t(modeText),
+			s: standing.length,
+			cap,
+			p: pending.length,
+			c: (experience.candidates || []).length,
+			l: ledger.length,
+		});
+
+		const rbRow = el("exp-rollback-row");
+		const rbSel = el("exp-backup-select");
+		if (rbRow && rbSel) {
+			rbSel.replaceChildren();
+			if (backups.length) {
+				rbRow.hidden = false;
+				for (const b of backups) {
+					const opt = document.createElement("option");
+					opt.value = b.id;
+					const ts = new Date(b.createdAt).toLocaleString(document.documentElement.lang || "zh-CN", { hour12: false });
+					opt.textContent = `${ts} · ${b.lessonCount} ${t("条教训")} (${b.id.slice(-6)})`;
+					rbSel.append(opt);
+				}
+			} else {
+				rbRow.hidden = true;
+			}
+		}
+
+		const renderLessonGroup = (hostId, heading, items, allowApprove) => {
+			const host = el(hostId);
+			if (!host) return;
+			host.replaceChildren();
+			if (!items.length) {
+				host.hidden = true;
+				return;
+			}
+			host.hidden = false;
+			host.append(node("strong", heading));
+			for (const item of items) {
+				const row = document.createElement("div");
+				row.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;margin-top:6px;border:1px solid rgba(148,163,184,0.22);border-radius:6px;";
+				const info = document.createElement("div");
+				info.style.cssText = "flex:1 1 240px;min-width:0;";
+				const ttl = document.createElement("div");
+				ttl.style.fontWeight = "600";
+				ttl.textContent = `${item.title} (${item.occurrenceCount30d}/${item.distinctTasks30d})`;
+				const rule = document.createElement("small");
+				rule.style.opacity = "0.85";
+				rule.textContent = `${item.ruleText} [${item.applicability}]`;
+				info.append(ttl, rule);
+				const acts = document.createElement("div");
+				acts.style.cssText = "display:flex;gap:6px;flex-shrink:0;";
+				if (allowApprove) {
+					const okBtn = node("button", "审批晋升");
+					okBtn.type = "button";
+					okBtn.dataset.expAction = "approve";
+					okBtn.className = "cyber-btn";
+					okBtn.style.cssText = "margin:0;height:32px;padding:0 10px;";
+					okBtn.disabled = busy || expBusy || readonly() || standing.length >= cap;
+					okBtn.onclick = () => void mutateExperience("approve", item.id, item.title);
+					acts.append(okBtn);
+				}
+				const archBtn = node("button", "归档");
+				archBtn.type = "button";
+				archBtn.className = "cyber-btn btn-muted";
+				archBtn.style.cssText = "margin:0;height:32px;padding:0 10px;";
+				archBtn.disabled = busy || expBusy || readonly();
+				archBtn.onclick = () => void mutateExperience("archive", item.id, item.title);
+				acts.append(archBtn);
+				row.append(info, acts);
+				host.append(row);
+			}
+		};
+
+		renderLessonGroup("exp-pending", "待审批晋升教训", pending, true);
+		renderLessonGroup("exp-standing", "已生效常驻经验指令", standing, false);
+
+		const ledWrap = el("exp-ledger-wrap");
+		const ledHost = el("exp-ledger");
+		if (ledWrap && ledHost) {
+			ledHost.replaceChildren();
+			if (!ledger.length) {
+				ledWrap.hidden = true;
+			} else {
+				ledWrap.hidden = false;
+				for (const entry of ledger.slice(0, 8)) {
+					const p = document.createElement("div");
+					p.style.cssText = "font-size:12px;padding:4px 0;border-bottom:1px dashed rgba(148,163,184,0.18);";
+					const dR = entry.deltaR != null ? ` (${entry.deltaR >= 0 ? "+" : ""}${Number(entry.deltaR).toFixed(2)}R)` : "";
+					p.textContent = `${entry.symbol || "--"} · ${entry.action || "--"}${dR} · ${entry.outcome}`;
+					ledHost.append(p);
+				}
+			}
+		}
+		if (window.QuantI18n?.apply && el("experience-box")) window.QuantI18n.apply(el("experience-box"));
+	}
+
+	async function loadExperience(token) {
+		if (expBusy || !el("experience-box")) return;
+		expBusy = true;
+		lock();
+		try {
+			const tk = token || expToken();
+			const r = await fetch("/api/decision-dispatch/portfolio/experience", {
+				headers: tk ? { Authorization: "Bearer " + tk } : {},
+			});
+			const data = await r.json();
+			if (!r.ok || !data.success) throw Error(data.message || "load_failed");
+			experience = data;
+			renderExperience();
+		} catch {
+			if (el("exp-status")) bind(el("exp-status"), "经验自进化状态暂不可用，请点击刷新重试。");
+		} finally {
+			expBusy = false;
+			lock();
+		}
+	}
+
+	async function mutateExperience(action, idOrValue, titleHint = "") {
+		if (expBusy || readonly()) return;
+		const t = window.QuantI18n.t;
+		if (action === "approve") {
+			const ok = await window.QuantUI?.Modal?.confirm?.({
+				title: t("确认晋升常驻经验指令"),
+				message: `${t("确认将以下教训晋升为 AI 组合常驻指令？")}「${titleHint}」`,
+				tone: "warning",
+			});
+			if (!ok || readonly()) return;
+		} else if (action === "rollback") {
+			const ok = await window.QuantUI?.Modal?.confirm?.({
+				title: t("确认回滚经验教训库"),
+				message: t("将恢复教训库至所选历史备份快照（不可变事实账本不受影响），是否继续？"),
+				tone: "warning",
+			});
+			if (!ok || readonly()) return;
+		} else if (action === "consolidate") {
+			const ok = await window.QuantUI?.Modal?.confirm?.({
+				title: t("整理并备份经验库"),
+				message: t("整理前将自动创建完整备份快照，并归档超过 60 天未复现的陈旧候选，是否继续？"),
+				tone: "default",
+			});
+			if (!ok || readonly()) return;
+		}
+		expBusy = true;
+		lock();
+		try {
+			const tk = expToken();
+			let url = "/api/decision-dispatch/portfolio/experience";
+			let method = "POST";
+			let body;
+			if (action === "mode") {
+				url += "/mode";
+				method = "PUT";
+				body = JSON.stringify({ mode: idOrValue });
+			} else if (action === "approve") {
+				url += `/lessons/${encodeURIComponent(idOrValue)}/approve`;
+			} else if (action === "archive") {
+				url += `/lessons/${encodeURIComponent(idOrValue)}/archive`;
+			} else if (action === "consolidate") {
+				url += "/consolidate";
+			} else if (action === "rollback") {
+				url += "/rollback";
+				body = JSON.stringify({ backupId: idOrValue });
+			}
+			const r = await fetch(url, {
+				method,
+				headers: {
+					...(tk ? { Authorization: "Bearer " + tk } : {}),
+					...(body ? { "Content-Type": "application/json" } : {}),
+				},
+				body,
+			});
+			const data = await r.json().catch(() => ({}));
+			if (!r.ok || !data.success) throw Error(data.message || t("经验治理操作失败"));
+			experience = data;
+			renderExperience();
+			window.monitor?.showToast?.(t("AI 经验治理"), t("操作已完成并刷新经验库"), "success");
+		} catch (e) {
+			window.monitor?.showToast?.(t("AI 经验治理"), e.message || t("操作失败"), "error");
+			if (el("exp-status")) el("exp-status").textContent = e.message || t("操作失败");
+		} finally {
+			expBusy = false;
+			lock();
+		}
+	}
+
+	if (el("exp-save-mode")) el("exp-save-mode").onclick = () => void mutateExperience("mode", el("exp-mode")?.value || "off");
+	if (el("exp-consolidate")) el("exp-consolidate").onclick = () => void mutateExperience("consolidate");
+	if (el("exp-rollback")) el("exp-rollback").onclick = () => void mutateExperience("rollback", el("exp-backup-select")?.value || "");
+	if (el("exp-refresh")) el("exp-refresh").onclick = () => void loadExperience();
 	function renderAdaptation() {
 		if (!adaptation) return;
 		const {state:st, recentPerformance:perf={}} = adaptation;
@@ -137,6 +345,14 @@
 	function lock() {
 		for (const button of [el("adapt-toggle"),el("adapt-rollback")])
 			button.disabled=busy || adaptBusy || !adaptation || !epoch || readonly();
+		for (const item of [el("exp-mode"), el("exp-save-mode"), el("exp-consolidate"), el("exp-backup-select"), el("exp-rollback")].filter(Boolean))
+			item.disabled = busy || expBusy || readonly();
+		if (el("exp-refresh")) el("exp-refresh").disabled = expBusy;
+		const standingFull = Boolean(experience && (experience.standing || []).length >= (experience.hardCap || 12));
+		for (const btn of document.querySelectorAll("#portfolio-exp-pending button, #portfolio-exp-standing button")) {
+			const isApprove = btn.dataset.expAction === "approve";
+			btn.disabled = busy || expBusy || readonly() || (isApprove && standingFull);
+		}
 		for (const item of [...Object.values(fields), el("mode"), el("save-budget"), el("save"), el("resting"), el("controlledA"), el("waitRecheck"), el("counterfactualRecall")].filter(Boolean))
 			item.disabled = busy || !epoch || readonly();
 		if(readonly())bind(el("budget-status"),"请先点击配置页的编辑按钮。");
@@ -869,6 +1085,7 @@
 						}).catch(() => {});
 					}
 					if (!adaptBusy) void loadAdaptation(token);
+					if (!expBusy) void loadExperience(token);
 					el("resting").value = String(data.policy.resting === true);
 					executionAvailable = data.executionAvailable ?? executionAvailable;
 					executionNetwork = data.executionNetwork || executionNetwork;

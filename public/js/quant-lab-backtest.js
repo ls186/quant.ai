@@ -58,6 +58,7 @@
     let busy = false;
     let currentResult = null;
     let currentDiagnosis = null;
+    let currentVerification = null;
     let currentAppliedAt = null;
     let currentApplyPreview = null;
     let baselineResult = null;
@@ -275,6 +276,7 @@
                 <div class="ql-actions">
                     <button type="button" id="ql-run-btn" class="cyber-btn">运行回测（$0 AI 费）</button>
                     <button type="button" id="ql-run-ai-btn" class="cyber-btn">运行并 AI 深度诊断</button>
+                    <button type="button" id="ql-verify-btn" class="cyber-btn" data-readonly-exempt="1" disabled>严谨度检验（防前视 / 成本压测）</button>
                     <button type="button" id="ql-diagnose-btn" class="cyber-btn" disabled>仅对当前结果做 AI 诊断</button>
                     <button type="button" id="ql-apply-btn" class="cyber-btn" disabled>应用参数到实盘…</button>
                     <button type="button" id="ql-set-baseline-btn" class="cyber-btn" disabled>设为 A/B 对比基准</button>
@@ -331,6 +333,11 @@
                             </table>
                         </div>
                     </div>
+                </div>
+
+                <div id="ql-verify-section" style="margin-top:16px;" hidden>
+                    <h4 class="ql-subtitle" style="margin-bottom:8px;">严谨度验证（防前视截断检验 · 成本敏感度 · PSR）</h4>
+                    <div id="ql-verify-card" class="ql-ai-card"></div>
                 </div>
 
                 <div id="ql-ai-section" style="margin-top:16px;" hidden>
@@ -422,6 +429,7 @@
         el('ql-parse-btn').addEventListener('click', () => void handleParsePrompt());
         el('ql-run-btn').addEventListener('click', () => void handleRun(false));
         el('ql-run-ai-btn').addEventListener('click', () => void handleRun(true));
+        el('ql-verify-btn').addEventListener('click', () => void handleVerifyCurrent());
         el('ql-diagnose-btn').addEventListener('click', () => void handleDiagnoseCurrent());
         el('ql-apply-btn').addEventListener('click', () => void handleOpenApplyPreview());
         el('ql-export-csv-btn').addEventListener('click', () => exportTradesCsv());
@@ -610,10 +618,10 @@
 
     function setBusy(next) {
         busy = next;
-        for (const id of ['ql-parse-btn', 'ql-run-btn', 'ql-run-ai-btn', 'ql-diagnose-btn', 'ql-apply-btn']) {
+        for (const id of ['ql-parse-btn', 'ql-run-btn', 'ql-run-ai-btn', 'ql-verify-btn', 'ql-diagnose-btn', 'ql-apply-btn']) {
             const btn = el(id);
             if (!btn) continue;
-            if (id === 'ql-diagnose-btn' || id === 'ql-apply-btn') btn.disabled = next || !currentResult;
+            if (id === 'ql-verify-btn' || id === 'ql-diagnose-btn' || id === 'ql-apply-btn') btn.disabled = next || !currentResult;
             else btn.disabled = next;
         }
     }
@@ -664,8 +672,10 @@
             });
             currentResult = data.result;
             currentDiagnosis = data.aiDiagnosis || null;
+            currentVerification = null;
             currentAppliedAt = null;
             renderResult();
+            renderVerification();
             void loadHistory();
             setStatus(`回测完成（耗时 ${(data.result.durationMs / 1000).toFixed(1)}s，缓存命中 ${data.result.dataWindow.cachedSymbols} 币种 / 新拉取 ${data.result.dataWindow.fetchedSymbols} 币种）。`, 'ok');
             window.monitor?.showToast?.('智能回测', `完成 ${data.result.summary.trades} 笔仿真，净收益 ${fmtSigned(data.result.summary.netPnlUsdt, ' U')}`, 'success');
@@ -676,6 +686,98 @@
             hideBusyOverlay();
             setBusy(false);
         }
+    }
+
+    async function handleVerifyCurrent() {
+        if (busy || !currentResult) return;
+        setBusy(true);
+        setStatus('正在执行 60% 截断防前视检验与 1.0x / 1.5x / 2.0x 成本敏感度压力测试…');
+        showBusyOverlay('正在执行回测严谨度验证', '自动截断 60% 未来 K 线重跑核对防前视一致性，并按 1.0x / 1.5x / 2.0x 成本进行压力测试与 PSR 计算…');
+        try {
+            const data = await api('/api/quant-lab/verify', {
+                method: 'POST',
+                body: JSON.stringify({ runId: currentResult.id }),
+            });
+            currentVerification = data.verification || null;
+            renderVerification();
+            const lh = currentVerification?.lookahead;
+            const cs = currentVerification?.costSensitivity;
+            const lhText = lh?.status === 'clean' ? '防前视通过' : lh?.status === 'mismatch' ? '发现前视偏移' : '样本不足';
+            setStatus(`严谨度验证完成：${lhText} · 2x成本${cs?.survivesStress20x ? '存活' : '承压'}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
+            window.monitor?.showToast?.('严谨度验证', `${lhText} · 2.0x 成本${cs?.survivesStress20x ? '仍盈利' : '承压'}`, lh?.status === 'mismatch' ? 'warning' : 'success');
+        } catch (err) {
+            setStatus(`严谨度验证失败：${err.message}`, 'error');
+            window.monitor?.showToast?.('严谨度验证', err.message, 'error');
+        } finally {
+            hideBusyOverlay();
+            setBusy(false);
+        }
+    }
+
+    function renderVerification() {
+        const sec = el('ql-verify-section');
+        const card = el('ql-verify-card');
+        if (!sec || !card) return;
+        if (!currentVerification) {
+            sec.hidden = true;
+            return;
+        }
+        sec.hidden = false;
+        card.replaceChildren();
+        const { lookahead: lh, costSensitivity: cs, checkedAt } = currentVerification;
+        const lhMeta = {
+            clean: { text: '防前视截断：通过（零偏移）', tone: 'ok' },
+            mismatch: { text: `防前视截断：发现偏移（${(lh?.mismatches || []).length} 处）`, tone: 'error' },
+            inconclusive: { text: '防前视截断：样本不足', tone: 'warn' },
+        }[lh?.status] || { text: '防前视截断：未知', tone: '' };
+
+        const head = make('div', 'ql-section-head');
+        const badges = make('div', 'ql-title-wrap');
+        const b1 = make('span', 'ql-badge', lhMeta.text); b1.dataset.tone = lhMeta.tone;
+        const b2 = make('span', 'ql-badge', cs?.survivesStress15x ? '1.5x 成本压测：存活' : '1.5x 成本压测：承压');
+        b2.dataset.tone = cs?.survivesStress15x ? 'ok' : 'warn';
+        const b3 = make('span', 'ql-badge', cs?.survivesStress20x ? '2.0x 成本压测：存活' : '2.0x 成本压测：承压');
+        b3.dataset.tone = cs?.survivesStress20x ? 'ok' : 'warn';
+        badges.append(b1, b2, b3);
+        head.append(badges, make('span', 'ql-muted', fmtDate(checkedAt)));
+        card.append(head);
+
+        const summaryLine = make(
+            'p',
+            'ql-muted',
+            `截断比例 ${Math.round((lh?.cutFraction ?? 0.6) * 100)}%（截断前全量 ${lh?.fullTradesBeforeCut ?? 0} 笔 / 截断重跑 ${lh?.truncatedTradesBeforeCut ?? 0} 笔，最大净值差 ${Number(lh?.maxEquityDiff ?? 0).toFixed(4)} U）` +
+                (cs?.degradationPct20x != null ? ` · 2.0x 成本下收益衰减 ${cs.degradationPct20x}%` : ''),
+        );
+        card.append(summaryLine);
+
+        if (Array.isArray(lh?.mismatches) && lh.mismatches.length) {
+            const ul = make('ul', 'ql-note-list');
+            for (const m of lh.mismatches) ul.append(make('li', 'ql-neg', m.detail || JSON.stringify(m)));
+            card.append(ul);
+        }
+
+        const wrap = make('div', 'ql-table-wrap');
+        const table = make('table', 'ql-table');
+        table.innerHTML = '<thead><tr><th>成本乘数</th><th class="ql-num">笔数</th><th class="ql-num">胜率</th><th class="ql-num">净收益</th><th class="ql-num">收益率</th><th class="ql-num">PF</th><th class="ql-num">最大回撤</th><th class="ql-num">PSR 显著性</th></tr></thead>';
+        const tbody = make('tbody');
+        for (const pt of cs?.points || []) {
+            const tr = make('tr');
+            tr.append(
+                make('td', 'mono', `${Number(pt.costMultiplier).toFixed(1)}x`),
+                make('td', 'ql-num', pt.trades),
+                make('td', 'ql-num', `${Number(pt.winRatePct).toFixed(1)}%`),
+                make('td', `ql-num ${pt.netPnlUsdt >= 0 ? 'ql-pos' : 'ql-neg'}`, fmtSigned(pt.netPnlUsdt, ' U')),
+                make('td', `ql-num ${pt.returnPct >= 0 ? 'ql-pos' : 'ql-neg'}`, fmtSigned(pt.returnPct, '%', 1)),
+                make('td', 'ql-num', Number(pt.profitFactor).toFixed(2)),
+                make('td', 'ql-num', `-${Number(pt.maxDrawdownPct).toFixed(1)}%`),
+                make('td', `ql-num ${pt.psr >= 0.8 ? 'ql-pos' : pt.psr >= 0.5 ? '' : 'ql-neg'}`, `${(Number(pt.psr) * 100).toFixed(1)}%`),
+            );
+            tbody.append(tr);
+        }
+        table.append(tbody);
+        wrap.append(table);
+        card.append(wrap);
+        if (window.QuantI18n?.apply) window.QuantI18n.apply(sec);
     }
 
     async function handleDiagnoseCurrent() {

@@ -2240,6 +2240,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				gtxTtlMinutes: body.gtxTtlMinutes !== undefined ? Number(body.gtxTtlMinutes) : undefined,
 				feeBpsPerSide: body.feeBpsPerSide !== undefined ? Number(body.feeBpsPerSide) : undefined,
 				slippageBpsPerSide: body.slippageBpsPerSide !== undefined ? Number(body.slippageBpsPerSide) : undefined,
+				fundingBpsPer8h: body.fundingBpsPer8h !== undefined ? Number(body.fundingBpsPer8h) : undefined,
 				require4hAlignment:
 					body.require4hAlignment !== undefined ? Boolean(body.require4hAlignment) : undefined,
 				postSlCooldownMinutes:
@@ -2269,6 +2270,63 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			return c.json({ success: true, result, aiDiagnosis, appliedAt: null });
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e), message: String(e?.message || e) }, 500);
+		}
+	});
+
+	app.post("/api/tokenized-stock-contracts/backtest/verify", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		try {
+			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			let baseParams: Record<string, unknown> = (body.params && typeof body.params === "object" ? body.params : body) as Record<string, unknown>;
+			if (typeof body.runId === "string" && body.runId.trim()) {
+				const run = await getUsEquityBacktestRun(body.runId.trim(), dbClient);
+				if (!run) return c.json({ success: false, message: "未找到该美股回测记录" }, 404);
+				baseParams = { ...(run.result.params as unknown as Record<string, unknown>) };
+			}
+			const rawClient =
+				tokenizedStockContractClient ||
+				(await createTokenizedStockContractMarketClient().catch(() => undefined));
+			const fetchCandles = rawClient?.getFuturesCandles?.bind(rawClient);
+			if (!fetchCandles) {
+				return c.json({ success: false, message: "美股行情数据源暂不可用，无法执行严谨度检验" }, 503);
+			}
+			// 单次验证内对相同 (symbol, interval, limit) 缓存 K 线，避免防前视截断与多档压测重复拉取
+			const candleCache = new Map<string, Promise<any[]>>();
+			const memoClient = {
+				getFuturesCandles: (symbol: string, interval: string, limit?: number) => {
+					const key = `${symbol}|${interval}|${limit ?? ""}`;
+					let p = candleCache.get(key);
+					if (!p) {
+						p = fetchCandles(symbol, interval, limit);
+						candleCache.set(key, p);
+					}
+					return p;
+				},
+			};
+			const { runUsEquityLookaheadCheck, runUsEquityCostSensitivity } = await import("../backtesting/backtestVerification");
+			const btInput = {
+				...(baseParams as any),
+				client: memoClient,
+			};
+			const lookahead = await runUsEquityLookaheadCheck({
+				backtestInput: btInput,
+				cutFraction: body.cutFraction !== undefined ? Number(body.cutFraction) : 0.6,
+			});
+			const costSensitivity = await runUsEquityCostSensitivity({
+				backtestInput: btInput,
+				multipliers: Array.isArray(body.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0],
+			});
+			return c.json({
+				success: true,
+				verification: {
+					lookahead,
+					costSensitivity,
+					checkedAt: new Date().toISOString(),
+				},
+			});
+		} catch (e: any) {
+			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
 	});
 
@@ -11774,6 +11832,55 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         await saveQuantLabDiagnosis(result.id, aiDiagnosis, dbClient);
       }
       return c.json({ success: true, result, aiDiagnosis });
+    } catch (error: any) {
+      return c.json({ success: false, message: error.message }, 500);
+    } finally {
+      quantLabRunning = false;
+    }
+  });
+  app.post("/api/quant-lab/verify", async (c) => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    if (quantLabRunning || (await scannerLab()).running()) {
+      return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+    }
+    quantLabRunning = true;
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const { getQuantLabRun, loadQuantLabSimulationInputs } = await import("../backtesting/quantLabBacktester");
+      const { runQuantLabLookaheadCheck, runQuantLabCostSensitivity } = await import("../backtesting/backtestVerification");
+      let rawConfig = body?.config || body || {};
+      const runId = typeof body?.runId === "string" ? body.runId.trim() : "";
+      if (runId) {
+        const record = await getQuantLabRun(runId, dbClient);
+        if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
+        rawConfig = record.result.config;
+      }
+      const inputs = await loadQuantLabSimulationInputs(rawConfig);
+      const lookahead = runQuantLabLookaheadCheck({
+        config: inputs.config,
+        barsBySymbol: inputs.barsBySymbol,
+        fundingBySymbol: inputs.fundingBySymbol,
+        windowStartMs: inputs.windowStartMs,
+        windowEndMs: inputs.windowEndMs,
+        cutFraction: body?.cutFraction !== undefined ? Number(body.cutFraction) : 0.6,
+      });
+      const costSensitivity = runQuantLabCostSensitivity({
+        config: inputs.config,
+        barsBySymbol: inputs.barsBySymbol,
+        fundingBySymbol: inputs.fundingBySymbol,
+        windowStartMs: inputs.windowStartMs,
+        windowEndMs: inputs.windowEndMs,
+        multipliers: Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0],
+      });
+      return c.json({
+        success: true,
+        verification: {
+          lookahead,
+          costSensitivity,
+          checkedAt: new Date().toISOString(),
+        },
+      });
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     } finally {

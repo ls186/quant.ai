@@ -69,6 +69,57 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       return c.json({success:res.success,message:res.message,...await summarizePortfolioAdaptation(db,envId)},res.success?200:400);
     } catch {return c.json({success:false,code:'portfolio_adaptation_rollback_failed'},500);}
   });
+  app.get('/portfolio/experience',async c=>{
+    c.header('Cache-Control','no-store');
+    try {
+      const {summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      const limit=Number(c.req.query('ledgerLimit')||12);
+      return c.json({success:true,...await summarizePortfolioExperience(reader,quantEnvironment().id,{ledgerLimit:Number.isFinite(limit)?limit:12})});
+    } catch {return c.json({success:false,code:'portfolio_experience_unavailable'},503);}
+  });
+  app.put('/portfolio/experience/mode',async c=>{
+    try {
+      const body=await c.req.json().catch(()=>({}));
+      const mode=String(body?.mode||'').trim().toLowerCase();
+      if(!['off','ask','auto'].includes(mode)) return c.json({success:false,code:'invalid_experience_mode',message:'无效的经验模式（仅支持 off / ask / auto）'},400);
+      const {setExperienceMode,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      await setExperienceMode(db,mode as 'off'|'ask'|'auto');
+      return c.json({success:true,...await summarizePortfolioExperience(db,quantEnvironment().id)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_mode_failed',message:String(e?.message||e)},500);}
+  });
+  app.post('/portfolio/experience/lessons/:id/approve',async c=>{
+    try {
+      const {approveExperienceLesson,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      await approveExperienceLesson(db,c.req.param('id'));
+      return c.json({success:true,...await summarizePortfolioExperience(db,quantEnvironment().id)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_approve_failed',message:String(e?.message||e)},400);}
+  });
+  app.post('/portfolio/experience/lessons/:id/archive',async c=>{
+    try {
+      const {archiveExperienceLesson,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      const ok=await archiveExperienceLesson(db,c.req.param('id'));
+      if(!ok) return c.json({success:false,code:'portfolio_experience_not_found',message:'未找到该经验教训'},404);
+      return c.json({success:true,...await summarizePortfolioExperience(db,quantEnvironment().id)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_archive_failed',message:String(e?.message||e)},500);}
+  });
+  app.post('/portfolio/experience/consolidate',async c=>{
+    try {
+      const {consolidateExperienceLessons,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      const envId=quantEnvironment().id;
+      const result=await consolidateExperienceLessons(db,{environment:envId,reason:'manual_consolidate'});
+      return c.json({success:true,consolidate:result,...await summarizePortfolioExperience(db,envId)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_consolidate_failed',message:String(e?.message||e)},500);}
+  });
+  app.post('/portfolio/experience/rollback',async c=>{
+    try {
+      const body=await c.req.json().catch(()=>({}));
+      const backupId=String(body?.backupId||'').trim();
+      if(!backupId) return c.json({success:false,code:'missing_backup_id',message:'缺少 backupId'},400);
+      const {rollbackExperienceLessons,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      const rolled=await rollbackExperienceLessons(db,backupId);
+      return c.json({success:true,rollback:rolled,...await summarizePortfolioExperience(db,quantEnvironment().id)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_rollback_failed',message:String(e?.message||e)},400);}
+  });
   app.get('/portfolio',async c=>{
     try{
       c.header('Cache-Control','no-store');

@@ -36,6 +36,8 @@ import {
 	ReadOnlyInspectMcpServer,
 	redactSensitiveFields,
 } from "../../src/mcp/readOnlyInspectMcpServer";
+import { createDecisionDispatchRoutes } from "../../src/api/decisionDispatchRoutes";
+import { quantEnvironment } from "../../src/quant/environment";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -478,6 +480,86 @@ try {
 		assert.equal(bigErr.execution, "completed");
 		assert.equal(bigErr.effects, "none");
 		assert.ok(bigErr.actualChars > 512);
+
+		// =========================================================================
+		// 5. 经验自进化管理 HTTP API（GET / PUT mode / approve / archive / consolidate / rollback）
+		// =========================================================================
+		const dispatchApp = createDecisionDispatchRoutes(() => undefined, db as any);
+		const apiEnv = quantEnvironment().id;
+
+		// 初始读取
+		const rInit = await dispatchApp.request("http://local/portfolio/experience");
+		assert.equal(rInit.status, 200);
+		const jInit = (await rInit.json()) as any;
+		assert.equal(jInit.success, true);
+		assert.equal(jInit.hardCap, EXPERIENCE_STANDING_HARD_CAP);
+
+		// 切换模式 -> ask，校验非法模式返回 400
+		const rBadMode = await dispatchApp.request("http://local/portfolio/experience/mode", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ mode: "invalid" }),
+		});
+		assert.equal(rBadMode.status, 400);
+
+		const rAskMode = await dispatchApp.request("http://local/portfolio/experience/mode", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ mode: "ask" }),
+		});
+		assert.equal(rAskMode.status, 200);
+		const jAskMode = (await rAskMode.json()) as any;
+		assert.equal(jAskMode.mode, "ask");
+
+		// 构造 1 条待审批教训并用 HTTP 接口审批 -> 整理备份 -> 归档 -> 回滚
+		let pendingId = "";
+		for (const tk of ["api-t1", "api-t1", "api-t2"]) {
+			const obs = await recordExperienceLessonObservation(db, {
+				environment: apiEnv,
+				title: "API 验收教训",
+				ruleText: "高波动缩半仓位",
+				applicability: "api_test",
+				taskId: tk,
+				mode: "ask",
+			});
+			pendingId = obs.lesson.id;
+		}
+		const rApprove = await dispatchApp.request(`http://local/portfolio/experience/lessons/${pendingId}/approve`, {
+			method: "POST",
+		});
+		assert.equal(rApprove.status, 200);
+		const jApprove = (await rApprove.json()) as any;
+		assert.ok(jApprove.standing.some((s: any) => s.id === pendingId), "HTTP approve 应将教训晋升为 standing");
+
+		const rCons = await dispatchApp.request("http://local/portfolio/experience/consolidate", {
+			method: "POST",
+		});
+		assert.equal(rCons.status, 200);
+		const jCons = (await rCons.json()) as any;
+		assert.ok(jCons.consolidate?.backupId, "consolidate 必须返回 backupId");
+
+		const rArchive = await dispatchApp.request(`http://local/portfolio/experience/lessons/${pendingId}/archive`, {
+			method: "POST",
+		});
+		assert.equal(rArchive.status, 200);
+		const jArchive = (await rArchive.json()) as any;
+		assert.ok(!jArchive.standing.some((s: any) => s.id === pendingId), "archive 后应移出 standing");
+
+		const rRollback = await dispatchApp.request("http://local/portfolio/experience/rollback", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ backupId: jCons.consolidate.backupId }),
+		});
+		assert.equal(rRollback.status, 200);
+		const jRollback = (await rRollback.json()) as any;
+		assert.ok(jRollback.standing.some((s: any) => s.id === pendingId), "rollback 后必须恢复被归档的 standing 教训");
+
+		// 恢复默认 off 模式
+		await dispatchApp.request("http://local/portfolio/experience/mode", {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ mode: "off" }),
+		});
 	} finally {
 		db.close();
 	}
