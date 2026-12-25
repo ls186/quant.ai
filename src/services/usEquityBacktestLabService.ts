@@ -116,6 +116,7 @@ export async function saveUsEquityBacktestRun(
 	db: Client = defaultDb,
 ): Promise<void> {
 	await ensureBacktestRunsTable(db);
+	const { allTrades: _omitAllTrades, ...persistedResult } = result;
 	await db.execute({
 		sql: `
 			INSERT OR REPLACE INTO us_equity_backtest_runs
@@ -130,7 +131,7 @@ export async function saveUsEquityBacktestRun(
 			result.params.executionStyle,
 			JSON.stringify(result.params),
 			JSON.stringify(result.summary),
-			JSON.stringify(result),
+			JSON.stringify(persistedResult),
 		],
 	});
 }
@@ -728,6 +729,13 @@ export async function previewUsEquityBacktestApply(
 			label: "单笔风险 (%)",
 			nextValue: String(p.riskPercent),
 			fallback: String(settings.riskPercent),
+			kind: "number",
+		},
+		{
+			key: "TOKENIZED_STOCK_CONTRACT_MAX_LEVERAGE",
+			label: "最大杠杆上限 (x)",
+			nextValue: String(p.maxLeverage),
+			fallback: String(settings.maxLeverage),
 			kind: "number",
 		},
 		{

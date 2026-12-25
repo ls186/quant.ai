@@ -37,6 +37,7 @@ import {
 	isTokenizedStockLiveExecutionAllowed,
 	isUsEquityThreeEngineStrategy,
 	normalizeTokenizedStockContract,
+	resolveThreeEngineMarginCaps,
 } from "./tokenizedStockContractConfig";
 import {
 	type TokenizedStockSessionInfo,
@@ -1196,19 +1197,14 @@ export async function evaluateTokenizedStockContractRisk(input: {
 		budgetUsdt > 0
 			? (totalMarginUsdt + marginUsdt) / budgetUsdt
 			: Number.POSITIVE_INFINITY;
-	const baseSymbolLimit = settings.maxSymbolMarginPct * sessionRisk.sizeMultiplier;
-	const adjustedSymbolLimit = isXsecStrategy
-		? Math.max(baseSymbolLimit, 0.3)
-		: isIbsStrategy
-			? Math.max(baseSymbolLimit, 0.2)
-			: isCryptoProxyStrategy
-				? Math.max(baseSymbolLimit, 0.15)
-				: baseSymbolLimit;
-	const adjustedTotalLimit = isXsecStrategy
-		? Math.max(settings.maxTotalMarginPct, 0.7)
-		: isIbsStrategy || isCryptoProxyStrategy
-			? Math.max(settings.maxTotalMarginPct, 0.45)
-			: settings.maxTotalMarginPct;
+	const marginCaps = resolveThreeEngineMarginCaps({
+		strategy: input.strategy,
+		maxSymbolMarginPct: settings.maxSymbolMarginPct,
+		maxTotalMarginPct: settings.maxTotalMarginPct,
+		sessionSizeMultiplier: sessionRisk.sizeMultiplier,
+	});
+	const adjustedSymbolLimit = marginCaps.symbolMarginPct;
+	const adjustedTotalLimit = marginCaps.totalMarginPct;
 	if (projectedSymbolMarginPct > adjustedSymbolLimit + 1e-9) {
 		addReason(
 			reasons,

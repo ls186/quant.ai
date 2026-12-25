@@ -425,8 +425,21 @@ export async function runUsEquityLookaheadCheck(input: {
 
 	const cutTime = Math.floor((startMs + (endMs - startMs) * cutFraction) / 3_600_000) * 3_600_000;
 	const truncClient = {
-		getFuturesCandles: async (symbol: string, interval: string, limit?: number) => {
-			const bars = await baseClient.getFuturesCandles(symbol, interval, limit);
+		getFuturesCandles: async (
+			symbol: string,
+			interval: string,
+			limit?: number,
+			retries?: number,
+			range?: { startTime?: number; endTime?: number },
+		) => {
+			const effectiveRange =
+				range && (range.startTime !== undefined || range.endTime !== undefined)
+					? {
+							...range,
+							endTime: range.endTime !== undefined ? Math.min(range.endTime, cutTime) : cutTime,
+						}
+					: { endTime: cutTime };
+			const bars = await baseClient.getFuturesCandles(symbol, interval, limit, retries, effectiveRange);
 			return bars.filter((b: any) => {
 				const rawT = Number(b.t ?? b.timestamp ?? b.openTime ?? 0);
 				const ms = rawT > 0 && rawT < 1e12 ? rawT * 1000 : rawT;
@@ -441,9 +454,9 @@ export async function runUsEquityLookaheadCheck(input: {
 		enableCache: false,
 	});
 
-	// 排除截断尾部的强制 end_of_test 平仓，严格比对所有自然平仓且 exitTime <= cutTime 的成交
+	// 排除截断尾部的强制 end_of_test 平仓，使用全量成交（不受展示 100 笔截断污染）严格比对所有自然平仓且 exitTime <= cutTime 的成交
 	const normalizeTrades = (res: UsEquityBacktestResult) =>
-		res.trades
+		(res.allTrades ?? res.trades)
 			.filter((t) => t.exitReason !== "end_of_test" && Date.parse(t.exitTime) <= cutTime)
 			.sort(
 				(a, b) =>
@@ -531,7 +544,7 @@ export async function runUsEquityCostSensitivity(input: {
 			disableCache: true,
 			enableCache: false,
 		});
-		const tradeReturns = res.trades.map((t) =>
+		const tradeReturns = (res.allTrades ?? res.trades).map((t) =>
 			t.marginUsdt > 0 ? t.netPnlUsdt / t.marginUsdt : 0,
 		);
 		const sig = computeProbabilisticSharpeRatio(tradeReturns);

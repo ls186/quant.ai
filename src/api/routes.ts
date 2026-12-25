@@ -2291,14 +2291,20 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			if (!fetchCandles) {
 				return c.json({ success: false, message: "美股行情数据源暂不可用，无法执行严谨度检验" }, 503);
 			}
-			// 单次验证内对相同 (symbol, interval, limit) 缓存 K 线，避免防前视截断与多档压测重复拉取
+			// 单次验证内对相同 (symbol, interval, limit, startTime, endTime) 缓存 K 线，避免长周期翻页丢参截断或重复拉取
 			const candleCache = new Map<string, Promise<any[]>>();
 			const memoClient = {
-				getFuturesCandles: (symbol: string, interval: string, limit?: number) => {
-					const key = `${symbol}|${interval}|${limit ?? ""}`;
+				getFuturesCandles: (
+					symbol: string,
+					interval: string,
+					limit?: number,
+					retries?: number,
+					range?: { startTime?: number; endTime?: number },
+				) => {
+					const key = `${symbol}|${interval}|${limit ?? ""}|${range?.startTime ?? ""}|${range?.endTime ?? ""}`;
 					let p = candleCache.get(key);
 					if (!p) {
-						p = fetchCandles(symbol, interval, limit);
+						p = fetchCandles(symbol, interval, limit, retries, range);
 						candleCache.set(key, p);
 					}
 					return p;
@@ -2880,7 +2886,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				TOKENIZED_STOCK_CONTRACT_DECISION_MODE: String(config.decisionMode || "quant_ai"),
 				TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES: Array.isArray(config.enabledStrategies)
 					? config.enabledStrategies.join(",")
-					: "trend_pullback,volatility_breakout,midterm_4h_trend",
+					: "xsec_momentum,ibs_rsi2_daily,crypto_proxy_zscore",
 				TOKENIZED_STOCK_CONTRACT_WEEKEND_GUARD: String(config.weekendGuardMode || "block_new"),
 				TOKENIZED_STOCK_CONTRACT_MAX_SECTOR_POSITIONS: String(config.maxSectorPositions ?? 1),
 				TOKENIZED_STOCK_CONTRACT_ALLOW_OVERNIGHT_ENTRIES: config.allowOvernightEntries ? "true" : "false",

@@ -142,20 +142,48 @@ function writeSmaCacheFile(cache: ExternalSmaCacheFile): void {
 	} catch {}
 }
 
+async function fetchStooqDailyCloses(
+	base: string,
+	fetchFn: typeof globalThis.fetch,
+): Promise<Array<{ day: string; close: number }>> {
+	const url = `https://stooq.com/q/d/l/?s=${encodeURIComponent(base.toLowerCase())}.us&i=d`;
+	const resp = await fetchFn(url, {
+		headers: { "User-Agent": "Mozilla/5.0" },
+		signal: AbortSignal.timeout(8000),
+	});
+	if (!resp.ok) return [];
+	const text = await resp.text();
+	const lines = text.trim().split(/\r?\n/);
+	if (lines.length < 201) return [];
+	const rows: Array<{ day: string; close: number }> = [];
+	for (let i = 1; i < lines.length; i++) {
+		const cols = lines[i].split(",");
+		if (cols.length < 5) continue;
+		const day = cols[0].trim();
+		const close = Number(cols[4]);
+		if (/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(close) && close > 0) {
+			rows.push({ day, close });
+		}
+	}
+	return rows.slice(-520);
+}
+
 /**
- * 从 Yahoo Finance 拉取标的美股 2 年日线并计算逐日真实 SMA200（用于解决新上市美股永续缺乏 200 日线的问题）。
- * 12 小时磁盘+内存缓存，网络异常时优雅回退旧缓存，绝不阻塞主循环。
+ * 从 Yahoo Finance 拉取标的美股 2 年日线并计算逐日真实 SMA200（用于解决新上市美股永续缺乏 200 日线的问题）；
+ * 若 Yahoo 限流/异常则自动回退 Stooq 日线 CSV。12 小时磁盘+内存缓存，网络异常时优雅回退旧缓存，绝不阻塞主循环。
  */
 export async function loadExternalUsEquitySma200Map(
 	symbols: string[],
 	options: {
 		nowMs?: number;
 		disableNetwork?: boolean;
+		forceRefresh?: boolean;
+		skipDiskCache?: boolean;
 		fetchImpl?: typeof globalThis.fetch;
 	} = {},
 ): Promise<ExternalUsEquitySma200Map> {
 	const nowMs = options.nowMs ?? Date.now();
-	const cache = readSmaCacheFile();
+	const cache = options.skipDiskCache ? { updatedAt: 0, symbols: {} } : readSmaCacheFile();
 	const bases = Array.from(
 		new Set(
 			symbols
@@ -171,7 +199,10 @@ export async function loadExternalUsEquitySma200Map(
 		if (entry && entry.days && Object.keys(entry.days).length > 0) {
 			out[base] = entry.days;
 		}
-		if (!options.disableNetwork && (!entry || nowMs - entry.fetchedAt > SMA200_TTL_MS)) {
+		if (
+			!options.disableNetwork &&
+			(options.forceRefresh || !entry || nowMs - entry.fetchedAt > SMA200_TTL_MS)
+		) {
 			toFetch.push(base);
 		}
 	}
@@ -182,28 +213,34 @@ export async function loadExternalUsEquitySma200Map(
 		await Promise.allSettled(
 			toFetch.map(async (base) => {
 				try {
-					const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(base)}?range=2y&interval=1d`;
-					const resp = await fetchFn(url, {
-						headers: { "User-Agent": "Mozilla/5.0" },
-						signal: AbortSignal.timeout(8000),
-					});
-					if (!resp.ok) return;
-					const json = (await resp.json()) as any;
-					const result = json?.chart?.result?.[0];
-					const tsList: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
-					const closesRaw: unknown[] = result?.indicators?.quote?.[0]?.close || [];
-					const adjRaw: unknown[] = result?.indicators?.adjclose?.[0]?.adjclose || [];
-					const rows: Array<{ day: string; close: number }> = [];
-					for (let i = 0; i < tsList.length; i++) {
-						const rawC = Number(closesRaw[i]);
-						const adjC = Number(adjRaw[i]);
-						const c = Number.isFinite(adjC) && adjC > 0 ? adjC : rawC;
-						if (Number.isFinite(c) && c > 0) {
-							rows.push({
-								day: getUsEquityEasternDayKey(new Date(tsList[i] * 1000)),
-								close: c,
-							});
+					let rows: Array<{ day: string; close: number }> = [];
+					try {
+						const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(base)}?range=2y&interval=1d`;
+						const resp = await fetchFn(url, {
+							headers: { "User-Agent": "Mozilla/5.0" },
+							signal: AbortSignal.timeout(8000),
+						});
+						if (resp.ok) {
+							const json = (await resp.json()) as any;
+							const result = json?.chart?.result?.[0];
+							const tsList: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
+							const closesRaw: unknown[] = result?.indicators?.quote?.[0]?.close || [];
+							const adjRaw: unknown[] = result?.indicators?.adjclose?.[0]?.adjclose || [];
+							for (let i = 0; i < tsList.length; i++) {
+								const rawC = Number(closesRaw[i]);
+								const adjC = Number(adjRaw[i]);
+								const c = Number.isFinite(adjC) && adjC > 0 ? adjC : rawC;
+								if (Number.isFinite(c) && c > 0) {
+									rows.push({
+										day: getUsEquityEasternDayKey(new Date(tsList[i] * 1000)),
+										close: c,
+									});
+								}
+							}
 						}
+					} catch {}
+					if (rows.length < 200) {
+						rows = await fetchStooqDailyCloses(base, fetchFn).catch(() => []);
 					}
 					if (rows.length < 200) return;
 					const days: Record<string, ExternalDailySmaPoint> = {};
@@ -224,7 +261,7 @@ export async function loadExternalUsEquitySma200Map(
 				} catch {}
 			}),
 		);
-		if (dirty) {
+		if (dirty && !options.skipDiskCache) {
 			cache.updatedAt = nowMs;
 			writeSmaCacheFile(cache);
 		}

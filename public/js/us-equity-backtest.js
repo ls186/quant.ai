@@ -479,10 +479,6 @@
                             <option value="xsec_momentum">${t('含横截面动量 (L3/S3)')}</option>
                             <option value="ibs_rsi2_daily">${t('含蓝筹恐慌回归 (IBS+RSI2)')}</option>
                             <option value="crypto_proxy_zscore">${t('含 BTC 跨市场残差')}</option>
-                            <option value="orb_30m_regular">${t('含开盘突破 (ORB 30m)')}</option>
-                            <option value="midterm_4h_trend">${t('含 4H 波段趋势')}</option>
-                            <option value="trend_pullback">${t('含趋势回踩 (15m)')}</option>
-                            <option value="volatility_breakout">${t('含波动突破 (15m)')}</option>
                             <option value="gtx">${t('Post-Only GTX 挂单')}</option>
                         </select>
                         <button type="button" id="eql-prune-btn" class="cyber-btn ql-mini-btn">${t('清理旧记录')}</button>

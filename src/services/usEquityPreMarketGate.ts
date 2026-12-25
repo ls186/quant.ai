@@ -8,6 +8,7 @@ import {
 	type UsEquityPreMarketGateMode,
 	normalizeTokenizedStockContract,
 } from "./tokenizedStockContractConfig";
+import { getUsEquityEarningsBlackoutSymbols } from "./usEquityEarningsCalendar";
 import type { NormalizedEquityCandle } from "./usEquityQuantEngine";
 
 const logger = createLogger({
@@ -514,24 +515,47 @@ export async function resolveUsEquityPreMarketGate(input: {
 		});
 	}
 
+	const earningsBlackout = await getUsEquityEarningsBlackoutSymbols({
+		dayKey: input.dayKey,
+		watchlistSymbols: input.watchlistSymbols,
+		db: dbClient,
+	}).catch(() => ({ blockedSymbols: [] as string[], events: [] }));
+
+	const withEarningsBlackout = (decision: UsEquityPreMarketGateDecision): UsEquityPreMarketGateDecision => {
+		if (!earningsBlackout.blockedSymbols.length) return decision;
+		const mergedBlocked = Array.from(
+			new Set([...decision.blockedSymbols, ...earningsBlackout.blockedSymbols]),
+		);
+		const tag = `财报黑名单(${earningsBlackout.blockedSymbols.join("/")})`;
+		return {
+			...decision,
+			blockedSymbols: mergedBlocked,
+			summary: decision.summary.includes(tag) ? decision.summary : `${decision.summary} · ${tag}`,
+		};
+	};
+
 	if (!input.aiEnabled) {
-		return mergeUsEquityPreMarketGate({
-			mode: input.mode,
-			aiEnabled: false,
-			quant,
-			ai: null,
-		});
+		return withEarningsBlackout(
+			mergeUsEquityPreMarketGate({
+				mode: input.mode,
+				aiEnabled: false,
+				quant,
+				ai: null,
+			}),
+		);
 	}
 
 	if (!input.forceRefresh) {
 		const cached = await getCachedUsEquityPreMarketAiOverlay(input.dayKey);
 		if (cached) {
-			return mergeUsEquityPreMarketGate({
-				mode: input.mode,
-				aiEnabled: true,
-				quant,
-				ai: cached,
-			});
+			return withEarningsBlackout(
+				mergeUsEquityPreMarketGate({
+					mode: input.mode,
+					aiEnabled: true,
+					quant,
+					ai: cached,
+				}),
+			);
 		}
 	}
 
@@ -552,16 +576,17 @@ export async function resolveUsEquityPreMarketGate(input: {
 	});
 
 	const prompt = [
-		"你是币安美股 USDT 永续合约的每日盘前风控闸门顾问（每天仅在美东交易日评估一次，服务于 ORB 30m 常规盘突破与量化策略）。",
+		"你是币安美股 USDT 永续合约的每日盘前风控闸门顾问（每天仅在美东交易日评估一次，服务于美股三引擎：横截面动量 L3/S3、蓝筹恐慌回归 IBS+RSI2、COIN-BTC 跨市场残差）。",
 		"请基于以下客观数据输出严格 JSON（禁止输出多余说明文字）：",
 		`交易日(ET): ${input.dayKey}`,
 		`量化盘前基线(${input.mode}): bias=${quant.macroBias}, volRegime=${quant.volRegime}, riskScale=${quant.riskScale}, SPY_20H_ATR%=${quant.spyAtrPct ?? "N/A"}, SPY_5D=${quant.spyRet5dPct ?? "N/A"}%, QQQ_5D=${quant.qqqRet5dPct ?? "N/A"}%`,
 		`未来28小时宏观日历: ${macroEvents.length ? macroEvents.join(" | ") : "无高危宏观日程记录"}`,
+		`结构化财报日历命中(当日/次日): ${earningsBlackout.blockedSymbols.length ? earningsBlackout.blockedSymbols.join(", ") : "无"}`,
 		"监控标的上下文:",
 		...contextLines,
 		"",
 		"硬规则（必须遵守）：",
-		"1. 不要因为个股盘前跳空大涨/大跌（Gap-and-Go 动量）就盲目屏蔽标的——115天实证表明跳空动量是 ORB 的核心盈利来源。",
+		"1. 不要因为正常技术波动或单日跳空就盲目屏蔽标的，保留三引擎在正常趋势/恐慌回归中的收益来源。",
 		"2. 仅当个股面临【尚未公布财报前的二元赌博风险】或【重大监管/停牌/退市异动】时，才将该标的加入 blockedSymbols。",
 		"3. 仅当当日面临重大宏观二元事件（FOMC 利率决议、CPI、非农 NFP 公布前）或全市场极端事件风险时，才将 riskScale 降为 0.5 或 0。",
 		"4. 仅当量化基线为 both 且上下文呈现明显单边一致风险时，才可用 biasOverride 输出 long_only 或 short_only；其余情况输出 keep。",
@@ -597,12 +622,14 @@ export async function resolveUsEquityPreMarketGate(input: {
 			rationale: parsed.rationale || quant.summary,
 		};
 		await saveCachedUsEquityPreMarketAiOverlay(overlay);
-		return mergeUsEquityPreMarketGate({
-			mode: input.mode,
-			aiEnabled: true,
-			quant,
-			ai: overlay,
-		});
+		return withEarningsBlackout(
+			mergeUsEquityPreMarketGate({
+				mode: input.mode,
+				aiEnabled: true,
+				quant,
+				ai: overlay,
+			}),
+		);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		logger.warn("美股盘前 AI 闸门调用失败，自动回退量化盘前规则", {
@@ -610,11 +637,13 @@ export async function resolveUsEquityPreMarketGate(input: {
 			error: msg,
 		});
 		const fallback = buildQuantFallbackOverlay(quant, `AI暂不可用已自动回退量化基线`);
-		return mergeUsEquityPreMarketGate({
-			mode: input.mode,
-			aiEnabled: true,
-			quant,
-			ai: fallback,
-		});
+		return withEarningsBlackout(
+			mergeUsEquityPreMarketGate({
+				mode: input.mode,
+				aiEnabled: true,
+				quant,
+				ai: fallback,
+			}),
+		);
 	}
 }

@@ -59,6 +59,9 @@ export interface BinanceUsEquityCatalogItem {
 	status: string;
 	contractType: string;
 	underlyingType: string;
+	underlyingSubType?: string[];
+	listedAt?: number | null;
+	listedDays?: number | null;
 	lastPrice: number | null;
 	changePercent24h: number | null;
 	quoteVolume24h: number | null;
@@ -409,6 +412,13 @@ export async function getBinanceUsEquityCatalog(options?: {
 		if (!isTradingStatus(status)) continue;
 		seen.add(norm.symbol);
 		const ticker = tickerMap.get(norm.symbol);
+		const rawListedAt = toOptionalFinite(raw.listedAt ?? raw.onboardDate);
+		const listedAt = rawListedAt && rawListedAt > 0 ? Math.floor(rawListedAt) : null;
+		const listedDays =
+			listedAt !== null ? Math.max(0, Math.floor((now - listedAt) / 86_400_000)) : null;
+		const underlyingSubType = Array.isArray(raw.underlyingSubType)
+			? raw.underlyingSubType.map((s) => String(s)).filter(Boolean)
+			: [];
 		items.push({
 			symbol: norm.symbol,
 			contract: norm.contract,
@@ -416,6 +426,9 @@ export async function getBinanceUsEquityCatalog(options?: {
 			status,
 			contractType: String(raw.contractType || ""),
 			underlyingType: String(raw.underlyingType || ""),
+			underlyingSubType,
+			listedAt,
+			listedDays,
 			lastPrice: ticker?.lastPrice ?? null,
 			changePercent24h: ticker?.changePercent24h ?? null,
 			quoteVolume24h: ticker?.quoteVolume24h ?? null,

@@ -92,6 +92,7 @@
 
 .equity-session-badge[data-session="regular"] { color: #4ade80; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.35); }
 .equity-session-badge[data-session="premarket"] { color: #60a5fa; background: rgba(96, 165, 250, 0.14); border: 1px solid rgba(96, 165, 250, 0.35); }
+.equity-session-badge[data-session="postmarket"],
 .equity-session-badge[data-session="afterhours"] { color: #fb923c; background: rgba(251, 146, 60, 0.14); border: 1px solid rgba(251, 146, 60, 0.35); }
 .equity-session-badge[data-session="overnight"] { color: #c084fc; background: rgba(192, 132, 252, 0.14); border: 1px solid rgba(192, 132, 252, 0.35); }
 .equity-session-badge[data-session="closed"] { color: #94a3b8; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.35); }

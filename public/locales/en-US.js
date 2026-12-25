@@ -2603,6 +2603,7 @@ window.QuantEnglish = Object.freeze({
     '2.0x 成本压测：承压': '2.0x Cost Stress: Strained',
     '截断比例': 'Cut ratio',
     '收益衰减': 'return decay',
+    '独立预算 (USDT，须大于 0)': 'Dedicated Budget (USDT, must be > 0)',
     '成本乘数': 'Cost Mult',
     'PSR 显著性': 'PSR',
 });

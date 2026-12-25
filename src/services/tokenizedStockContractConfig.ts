@@ -37,6 +37,45 @@ export function isUsEquityThreeEngineStrategy(strategy?: string | null): boolean
 	return US_EQUITY_THREE_ENGINE_STRATEGIES.some((id) => raw === id || raw.includes(id));
 }
 
+/**
+ * 统一三引擎（实盘规划 / 下单风控 / 组合回测）的单标与总保证金占比上限，消除三处脱节。
+ */
+export function resolveThreeEngineMarginCaps(input: {
+	strategy?: string | null;
+	maxSymbolMarginPct: number;
+	maxTotalMarginPct: number;
+	sessionSizeMultiplier?: number;
+}): { symbolMarginPct: number; totalMarginPct: number } {
+	const raw = String(input.strategy || "").trim().toLowerCase();
+	const mult =
+		input.sessionSizeMultiplier !== undefined && Number.isFinite(input.sessionSizeMultiplier)
+			? Math.max(0.1, input.sessionSizeMultiplier)
+			: 1;
+	const baseSymbolLimit = input.maxSymbolMarginPct * mult;
+	if (raw.includes("xsec_momentum")) {
+		return {
+			symbolMarginPct: Math.max(baseSymbolLimit, 0.3),
+			totalMarginPct: Math.max(input.maxTotalMarginPct, 0.7),
+		};
+	}
+	if (raw.includes("ibs_rsi2_daily")) {
+		return {
+			symbolMarginPct: Math.max(baseSymbolLimit, 0.2),
+			totalMarginPct: Math.max(input.maxTotalMarginPct, 0.45),
+		};
+	}
+	if (raw.includes("crypto_proxy_zscore")) {
+		return {
+			symbolMarginPct: Math.max(baseSymbolLimit, 0.15),
+			totalMarginPct: Math.max(input.maxTotalMarginPct, 0.45),
+		};
+	}
+	return {
+		symbolMarginPct: baseSymbolLimit,
+		totalMarginPct: input.maxTotalMarginPct,
+	};
+}
+
 export const DEFAULT_US_EQUITY_ENABLED_STRATEGIES: readonly UsEquityQuantStrategyId[] = [
 	"xsec_momentum",
 	"ibs_rsi2_daily",

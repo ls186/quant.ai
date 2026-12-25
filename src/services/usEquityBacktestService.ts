@@ -15,6 +15,7 @@ import {
 	normalizeTokenizedStockContract,
 	parseEnabledQuantStrategies,
 	parsePreMarketGateMode,
+	resolveThreeEngineMarginCaps,
 } from "./tokenizedStockContractConfig";
 import {
 	type UsEquityPreMarketFeaturePoint,
@@ -225,6 +226,8 @@ export interface UsEquityBacktestResult {
 	bySector: UsEquityBacktestGroupMetric[];
 	equityCurve: Array<{ time: string; t: number; equity: number; drawdownPct: number }>;
 	trades: UsEquityBacktestTrade[];
+	/** 全量成交（仅内存中供严谨度检验 / PSR / 导出使用，落库前剥离避免体积膨胀） */
+	allTrades?: UsEquityBacktestTrade[];
 	warnings: string[];
 }
 
@@ -938,15 +941,18 @@ export async function runUsEquityBacktest(
 		const stopPct = Math.abs(entryPrice - stopLoss) / entryPrice;
 		if (!(stopPct > 0.002)) return null;
 		const baseCapital = Math.max(50, equity);
-		const effSymMarginPct = hasThreeEngineStrategy
-			? Math.max(settings.maxSymbolMarginPct, 0.3)
-			: settings.maxSymbolMarginPct;
-		const effTotalMarginPct = hasThreeEngineStrategy
-			? Math.max(settings.maxTotalMarginPct, 0.9)
-			: settings.maxTotalMarginPct;
+		const marginCaps = resolveThreeEngineMarginCaps({
+			strategy,
+			maxSymbolMarginPct: settings.maxSymbolMarginPct,
+			maxTotalMarginPct: settings.maxTotalMarginPct,
+			sessionSizeMultiplier: strategy === "xsec_momentum" ? 1 : sizeMultiplier,
+		});
+		const effSymMarginPct = marginCaps.symbolMarginPct;
+		const effTotalMarginPct = hasXSecStrategy
+			? Math.max(marginCaps.totalMarginPct, 0.7)
+			: marginCaps.totalMarginPct;
 		const targetRiskUsd = baseCapital * (params.riskPercent / 100) * sizeMultiplier;
-		const maxSymbolNotional =
-			baseCapital * effSymMarginPct * (strategy === "xsec_momentum" ? 1 : sizeMultiplier) * params.maxLeverage;
+		const maxSymbolNotional = baseCapital * effSymMarginPct * params.maxLeverage;
 		const remainingMargin = Math.max(0, baseCapital * effTotalMarginPct - totalUsedMargin());
 		const maxByRemainingNotional = remainingMargin * params.maxLeverage;
 		const strategyDesiredNotional =
@@ -1819,6 +1825,7 @@ export async function runUsEquityBacktest(
 		})),
 		equityCurve: sampledCurve,
 		trades: trades.slice(-100).reverse(),
+		allTrades: [...trades],
 		warnings,
 	};
 }

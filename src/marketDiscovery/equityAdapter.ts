@@ -59,12 +59,14 @@ const BLUE_CHIP_AND_ETF_BASES = new Set([
 	"PLTR",
 ]);
 
-// Product review is independent of sector membership. New listings remain unclassified.
+// Product review covers core US equities/ETFs; newly listed Binance TRADIFI_PERPETUAL/EQUITY contracts
+// with verified onboardDate >= MIN_DYNAMIC_LISTED_DAYS are dynamically admitted via objective quality gates.
 const REVIEWED_STANDARD = new Set(
 	"NVDA AMD MU INTC TSM AVGO ARM COIN MSTR HOOD CRCL RIOT MARA IBIT AAPL MSFT AMZN META GOOGL GOOG TSLA NFLX PLTR SPY QQQ IWM DIA EWJ".split(
 		" ",
 	),
 );
+const MIN_DYNAMIC_LISTED_DAYS = 30;
 const asset = "tokenized_equity_derivative";
 const PROBE_LIMIT = 18;
 const QUOTE_TTL = 30000;
@@ -74,7 +76,9 @@ type Row = BinanceUsEquityCatalogItem & {
 	access: string;
 	sector: string;
 	sectorId: string;
+	discoveryTier: "reviewed" | "dynamic_verified" | "cooling" | "unclassified";
 	spreadBps: number | null;
+	depthUsdt: number | null;
 	quoteTime: number | null;
 	excluded: string | null;
 	score: number;
@@ -82,28 +86,44 @@ type Row = BinanceUsEquityCatalogItem & {
 };
 const supported = () =>
 	isTokenizedStockModuleEnabled() && quantEnvironment().exchange === "binance";
+function isLeveragedOrInverseName(base: string, subTypes?: string[]): boolean {
+	if (LEVERAGED_OR_INVERSE_ETFS.has(base)) return true;
+	const sub = (subTypes || []).join(" ").toUpperCase();
+	if (sub.includes("LEVERAGE") || sub.includes("INVERSE")) return true;
+	return /(?:2X|3X|BULL|BEAR|SHORT|INV)$/.test(base);
+}
 function score(row: Row, profile: Recommendation["profile"]) {
 	const vol = Math.min(
 		45,
 		Math.log10(Math.max(1, row.quoteVolume24h! / 1e6)) * 16,
 	);
 	const spread = Math.max(0, 25 - row.spreadBps! * 1.4);
+	const depthBonus =
+		row.depthUsdt !== null && row.depthUsdt > 0
+			? Math.min(8, Math.log10(Math.max(1, row.depthUsdt / 10_000)) * 4)
+			: 0;
+	const listedDays = row.listedDays ?? null;
+	const maturityBonus =
+		listedDays !== null && listedDays >= 90 ? 3 : listedDays !== null && listedDays >= 30 ? 1 : 0;
 	const move = Math.abs(row.changePercent24h ?? 0);
 	const core = BLUE_CHIP_AND_ETF_BASES.has(row.baseSymbol);
 	if (profile === "high_liquidity")
-		return vol * 1.5 + spread * 1.2 + (core ? 6 : 0);
+		return vol * 1.5 + spread * 1.2 + depthBonus + (core ? 6 : 0);
 	if (profile === "momentum")
-		return vol * 0.9 + spread * 0.8 + Math.min(35, move * 4.5) + (core ? 4 : 0);
+		return vol * 0.9 + spread * 0.8 + depthBonus + Math.min(35, move * 4.5) + (core ? 4 : 0);
 	if (profile === "low_vol_etf")
 		return (
 			vol +
 			spread * 1.3 +
+			depthBonus * 0.5 +
 			(move <= 3.5 ? 24 : Math.max(0, 20 - move * 2)) +
 			(row.sectorId === "broad_etf" ? 12 : 6)
 		);
 	return (
 		vol +
 		spread +
+		depthBonus +
+		maturityBonus +
 		(move >= 0.8 && move <= 8 ? 18 : move > 8 ? 8 : 10) +
 		(core ? 12 : 0)
 	);
@@ -136,38 +156,59 @@ async function compute(
 		.map((item) => {
 			const base = item.baseSymbol;
 			const sector = US_EQUITY_SECTOR_MAP[base];
-			const leveraged = LEVERAGED_OR_INVERSE_ETFS.has(base);
+			const leveraged = isLeveragedOrInverseName(base, item.underlyingSubType);
 			const access = policyBlock(p, base) ?? "listed";
+			const isReviewed = REVIEWED_STANDARD.has(base);
+			const hasVerifiedOnboard =
+				item.listedDays !== null &&
+				item.listedDays !== undefined &&
+				String(item.contractType || "").toUpperCase() === "TRADIFI_PERPETUAL" &&
+				String(item.underlyingType || "").toUpperCase() === "EQUITY";
+			const isDynamicMature = hasVerifiedOnboard && item.listedDays! >= MIN_DYNAMIC_LISTED_DAYS;
+			const isNewlyListedCooling = hasVerifiedOnboard && item.listedDays! < MIN_DYNAMIC_LISTED_DAYS;
+			const discoveryTier: Row["discoveryTier"] = isReviewed
+				? "reviewed"
+				: isDynamicMature
+					? "dynamic_verified"
+					: isNewlyListedCooling
+						? "cooling"
+						: "unclassified";
 			const excluded =
 				access === "explicit_deny"
 					? "explicit_deny"
 					: leveraged && r.excludeLeveragedInverse
 						? "leveraged_inverse"
-						: !leveraged && !REVIEWED_STANDARD.has(base)
-							? "unclassified"
-							: r.profile === "low_vol_etf" &&
-									!BLUE_CHIP_AND_ETF_BASES.has(base)
-								? "outside_profile"
-								: !(item.lastPrice! > 0)
-									? "missing_price"
-									: item.quoteVolume24h === null || item.quoteVolume24h < 0
-										? "missing_turnover"
-										: item.quoteVolume24h < r.minVolume24hUsdt
-											? "insufficient_turnover"
-											: null;
+						: !leveraged && isNewlyListedCooling && !isReviewed
+							? "newly_listed_cooling"
+							: !leveraged && !isReviewed && !isDynamicMature
+								? "unclassified"
+								: r.profile === "low_vol_etf" &&
+										!BLUE_CHIP_AND_ETF_BASES.has(base)
+									? "outside_profile"
+									: !(item.lastPrice! > 0)
+										? "missing_price"
+										: item.quoteVolume24h === null || item.quoteVolume24h < 0
+											? "missing_turnover"
+											: item.quoteVolume24h < r.minVolume24hUsdt
+												? "insufficient_turnover"
+												: null;
 			return {
 				...item,
 				access,
-				sector: sector?.label ?? "未知行业",
-				sectorId: sector?.id ?? "unknown",
+				sector: sector?.label ?? (item.underlyingSubType?.[0] || "未知行业"),
+				sectorId: sector?.id ?? `dynamic_${base.toLowerCase()}`,
+				discoveryTier,
 				excluded,
 				spreadBps: null,
+				depthUsdt: null,
 				quoteTime: null,
 				score: 0,
 				reason: "",
 			};
 		});
-	const pool = rows.filter((i) => !i.excluded);
+	const pool = rows
+		.filter((i) => !i.excluded)
+		.sort((a, b) => (b.quoteVolume24h ?? -1) - (a.quoteVolume24h ?? -1));
 	for (const item of pool.slice(PROBE_LIMIT)) item.excluded = "probe_limit";
 	const probes = pool.slice(0, PROBE_LIMIT);
 	let probed = 0;
@@ -188,6 +229,18 @@ async function compute(
 					}
 					row.quoteTime = Number(book.exchangeTimestamp) || null;
 					row.spreadBps = (20000 * (ask - bid)) / (ask + bid);
+					const sumSide = (levels: any[] | undefined) => {
+						if (!Array.isArray(levels)) return 0;
+						let total = 0;
+						for (const lv of levels.slice(0, 5)) {
+							const p = Number(lv?.p ?? lv?.[0]);
+							const s = Number(lv?.s ?? lv?.[1]);
+							if (Number.isFinite(p) && p > 0 && Number.isFinite(s) && s > 0) total += p * s;
+						}
+						return total;
+					};
+					const topDepth = sumSide(book?.bids) + sumSide(book?.asks);
+					row.depthUsdt = topDepth > 0 ? Number(topDepth.toFixed(2)) : null;
 					row.excluded = null;
 				} catch {
 					/* Missing books remain excluded. */

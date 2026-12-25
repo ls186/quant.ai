@@ -7,7 +7,13 @@ import {
 	type UsEquityPortfolioCycleRecord,
 	runUsEquityPortfolioCycle,
 } from "../services/tokenizedStockPortfolioPlanner";
-import { getTokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
+import {
+	type TokenizedStockContractSettings,
+	type UsEquityQuantStrategyId,
+	getTokenizedStockContractSettings,
+	isUsEquityThreeEngineStrategy,
+} from "../services/tokenizedStockContractConfig";
+import { isUsEquityClosingWindow } from "../services/usEquityThreeEngines";
 import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
@@ -16,7 +22,6 @@ import {
 	isUsEquityOrbAlignedScheduleWindow,
 } from "../services/tokenizedStockContractSession";
 import { getTokenizedStockContractUniverse } from "../services/tokenizedStockContractUniverse";
-import type { TokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 import { getExchangeType } from "../services/exchangeClient";
@@ -190,11 +195,35 @@ function recordLoopResult(
 	return result;
 }
 
+function computeNext1hBarCloseDelayMs(nowMs = Date.now(), offsetMs = 6_000): number {
+	const hourMs = 3_600_000;
+	const nextHour = Math.floor(nowMs / hourMs) * hourMs + hourMs + offsetMs;
+	const delay = nextHour - nowMs;
+	return delay >= 1_000 ? delay : delay + hourMs;
+}
+
 export function computeTokenizedStockContractSchedulerIntervalMs(
 	session: TokenizedStockSessionInfo,
 	nowMs = Date.now(),
+	enabledStrategies?: readonly UsEquityQuantStrategyId[],
 ): number {
-	// 美东常规盘 09:45–12:00 ET ORB 活跃窗内精准对齐每根 15m 闭合棒收盘后 +6 秒，杜绝 30 分钟随机漂移错过突破或追地板
+	// 若显式传入启用策略且全为三引擎策略（无已退役的 ORB/15m 策略），跳过 09:45–12:00 ET 废弃高频轮询：
+	// 尾盘 15:15–16:00 ET（XSec/IBS 触发窗）按 15m 收盘 +6s 对齐，其余常规/盘前/夜盘按 1H 收盘 +6s 对齐（供 CrossProxy 1H 信号触发）
+	if (Array.isArray(enabledStrategies) && enabledStrategies.length > 0) {
+		const threeEngineOnly = enabledStrategies.every((s) => isUsEquityThreeEngineStrategy(s));
+		if (threeEngineOnly) {
+			if (isUsEquityClosingWindow(session)) {
+				return computeNext15mBarCloseDelayMs(nowMs, 6_000);
+			}
+			const hasCrossProxy = enabledStrategies.includes("crypto_proxy_zscore");
+			if (hasCrossProxy || session.session === "regular" || session.session === "premarket") {
+				return computeNext1hBarCloseDelayMs(nowMs, 6_000);
+			}
+			const profile = getSessionRiskProfile(session);
+			return Math.max(1, profile.llmIntervalMinutes) * 60 * 1000;
+		}
+	}
+	// 兼容旧调用（未传 enabledStrategies 时沿用原 ORB 对齐窗口，确保旧测试行为不变）
 	if (isUsEquityOrbAlignedScheduleWindow(session)) {
 		return computeNext15mBarCloseDelayMs(nowMs, 6_000);
 	}
@@ -255,6 +284,8 @@ export function resolveTokenizedStockContractLoopDecision(input: {
 
 let lifecycleGeneration = 0;
 
+let lastEnabledStrategies: UsEquityQuantStrategyId[] | undefined;
+
 function scheduleNextRun(delayMs?: number) {
 	const generation = lifecycleGeneration;
 	if (!started) return;
@@ -262,7 +293,9 @@ function scheduleNextRun(delayMs?: number) {
 	const session = classifyTokenizedStockSession();
 	currentIntervalMs = Math.max(
 		1000,
-		Math.floor(delayMs ?? computeTokenizedStockContractSchedulerIntervalMs(session)),
+		Math.floor(
+			delayMs ?? computeTokenizedStockContractSchedulerIntervalMs(session, Date.now(), lastEnabledStrategies),
+		),
 	);
 	nextRunAt = new Date(Date.now() + currentIntervalMs).toISOString();
 	timer = setTimeout(() => {
@@ -298,6 +331,7 @@ export async function runTokenizedStockContractDecisionOnce(
 	}
 
 	const settings = await getTokenizedStockContractSettings();
+	lastEnabledStrategies = [...settings.enabledStrategies];
 	const session = classifyTokenizedStockSession();
 	const globalTradingLoopsEnabled = await isTradingLoopsEnabled().catch(() => false);
 	const isManualTrigger = reason === "dashboard_manual" || reason === "manual";
@@ -377,6 +411,8 @@ export async function runTokenizedStockContractDecisionOnce(
 		lastFinishedAt = new Date().toISOString();
 		currentIntervalMs = computeTokenizedStockContractSchedulerIntervalMs(
 			classifyTokenizedStockSession(),
+			Date.now(),
+			lastEnabledStrategies,
 		);
 	}
 }
@@ -390,6 +426,7 @@ export async function startTokenizedStockContractLoop(options: {
     const generation = lifecycleGeneration;
     const [settings, enabled] = await Promise.all([getTokenizedStockContractSettings(), isTradingLoopsEnabled()]);
     if (generation !== lifecycleGeneration || !settings.enabled || !enabled) return;
+    lastEnabledStrategies = [...settings.enabledStrategies];
 	await restoreResultHistory().catch((error) => {
 		logger.warn(`恢复美股代币合约 LLM 历史失败: ${String(error)}`);
 	});

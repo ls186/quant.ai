@@ -141,6 +141,7 @@
 		const map = {
 			regular: "常规盘 (美东)",
 			premarket: "盘前 (美东)",
+			postmarket: "盘后 (美东)",
 			afterhours: "盘后 (美东)",
 			overnight: "夜盘 (美东)",
 			closed: "休市 (美东)",
@@ -2145,7 +2146,7 @@
 		const names={
 			missing_quote:"缺盘口",stale_quote:"报价过期或时间未知",invalid_quote:"异常盘口",spread_exceeded:"价差超限",
 			missing_turnover:"成交额缺失",insufficient_turnover:"成交额不足",explicit_deny:"禁止开仓",unclassified:"产品待核验",
-			leveraged_inverse:"杠杆或反向",sector_limit:"行业已满",limit:"数量已满",probe_limit:"未探测",
+			newly_listed_cooling:"新上市观察期(<30天)",leveraged_inverse:"杠杆或反向",sector_limit:"行业已满",limit:"数量已满",probe_limit:"未探测",
 			missing_price:"缺价格",outside_profile:"模板范围外",outside_allowlist:"未授权",manage_only:"仅管理",listed:"名单内"
 		};
 		const label=k=>tr(names[k]||k,k.replaceAll("_"," "));

@@ -26,6 +26,7 @@ import {
 	type UsEquityDecisionMode,
 	getTokenizedStockContractSettings,
 	getUsEquitySector,
+	resolveThreeEngineMarginCaps,
 } from "./tokenizedStockContractConfig";
 import {
 	type TokenizedStockSessionInfo,
@@ -130,6 +131,7 @@ export interface UsEquityHoldingReview {
 	maxHoldingHours: number | null;
 	openedAt: string;
 	executionMode: string;
+	strategy?: string;
 	autoManagePaused?: boolean;
 	externalObserveOnly?: boolean;
 }
@@ -924,6 +926,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			maxHoldingHours: pos.maxHoldingHours ?? settings.maxHoldingHours,
 			openedAt: pos.openedAt,
 			executionMode: mode,
+			strategy: inferHoldingStrategy(pos) || undefined,
 			autoManagePaused: isTokenizedStockAutoManagePaused(pos),
 			externalObserveOnly: isExternalObserveOnlyPosition(pos),
 		});
@@ -1326,9 +1329,23 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 				gateRiskMult;
 			const stopPct = Math.abs(price - stopLoss) / price;
 			const leverage = Math.max(1, Math.min(settings.maxLeverage, 2));
-			const maxMarginAllowed = Math.min(symbolMarginCap * Math.max(0.1, gateRiskMult || 1), remainingTotalMargin);
-			const maxNotionalByMargin = maxMarginAllowed * leverage;
 			const stratId = quantSignal?.strategy;
+			const stratMarginCaps = resolveThreeEngineMarginCaps({
+				strategy: stratId,
+				maxSymbolMarginPct: settings.maxSymbolMarginPct,
+				maxTotalMarginPct: settings.maxTotalMarginPct,
+				sessionSizeMultiplier: sessionRisk.sizeMultiplier,
+			});
+			const effectiveSymMarginCap = settings.budgetUsdt * stratMarginCaps.symbolMarginPct;
+			const effectiveRemainingTotalMargin = Math.max(
+				0,
+				settings.budgetUsdt * stratMarginCaps.totalMarginPct - usedMarginUsdt,
+			);
+			const maxMarginAllowed = Math.min(
+				effectiveSymMarginCap * Math.max(0.1, gateRiskMult || 1),
+				effectiveRemainingTotalMargin,
+			);
+			const maxNotionalByMargin = maxMarginAllowed * leverage;
 			const riskBasedNotional =
 				stratId === "ibs_rsi2_daily" || stratId === "crypto_proxy_zscore"
 					? resolveThreeEngineTargetNotional({
@@ -1337,7 +1354,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 							riskPercent: settings.riskPercent,
 							stopPct,
 							sizeMultiplier: stratId === "crypto_proxy_zscore" ? 1 : Math.max(0.5, sessionRisk.sizeMultiplier),
-							maxSymbolNotional: symbolMarginCap * leverage,
+							maxSymbolNotional: effectiveSymMarginCap * leverage,
 						})
 					: stopPct > 0
 						? targetRiskUsd / stopPct
@@ -1350,11 +1367,13 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			const actualRiskUsd = finalNotional * stopPct;
 
 			const isCrossProxySig = quantSignal?.strategy === "crypto_proxy_zscore";
+			const isEventSymbolBlocked = !preMarketCheck.allowed && preMarketCheck.reasonCode === "premarket_event_symbol_blocked";
 			let budgetReason: string | undefined;
 			if(authorized&&window.blocked&&!isCrossProxySig)budgetReason="calendar_closed_or_unknown";
 			else if (!sessionRisk.allowNewEntries && !isCrossProxySig) budgetReason = "session_closed";
 			else if (session.session === "overnight" && !settings.allowOvernightEntries && !isCrossProxySig) budgetReason = "overnight_entries_disabled";
 			else if (settings.weekendGuardMode !== "allow" && isUsEquityPreWeekendWindow(session) && !isCrossProxySig) budgetReason = "pre_weekend_guard";
+			else if (isEventSymbolBlocked) budgetReason = "premarket_event_symbol_blocked";
 			else if (!preMarketCheck.allowed && !isCrossProxySig && quantSignal?.strategy !== "ibs_rsi2_daily") budgetReason = preMarketCheck.reasonCode || "premarket_gate_paused";
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
 			else if (restingContracts.has(item.contract)) budgetReason = "already_resting";
@@ -1469,8 +1488,24 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const sampleDaily = Object.values(rthDailyBySymbol)[0] || [];
 	const xsecDaysSinceLast = countTradingDaysSince(sampleDaily, xsecLastRebalanceDay);
 	const skipFridayXSecRebalance = settings.weekendGuardMode !== "allow" && session.dayOfWeek === 5;
-	const evaluated=candidates.map(c=>c.symbol);
-	const complete=fullSample(expected,rthDailyBySymbol,evaluated);
+	// 新上市不满 35 自然日（无法凑齐 22 个完整 RTH 交易日）的合约自动隔离出 XSec 排名样本，避免新股入池拖垮全盘再平衡；
+	// 已成熟标的若出现历史缺失仍按 incomplete 严格阻断，防止残缺数据破坏多空排名。
+	const YOUNG_LISTING_MS = 35 * 86_400_000;
+	const youngListingSymbols = new Set<string>();
+	for (const item of entryContracts) {
+		const rawListed = Number(item.raw?.listedAt ?? item.raw?.onboardDate ?? 0);
+		if (Number.isFinite(rawListed) && rawListed > 0 && nowMs - rawListed < YOUNG_LISTING_MS) {
+			youngListingSymbols.add(item.symbol);
+		}
+	}
+	const evaluated = candidates.map((c) => c.symbol);
+	const xsecExpected = expected.filter((sym) => !youngListingSymbols.has(sym));
+	const evaluatedMature = evaluated.filter((sym) => !youngListingSymbols.has(sym));
+	const rthDailyForXsec: Record<string, RthDailyBar[]> = {};
+	for (const [sym, bars] of Object.entries(rthDailyBySymbol)) {
+		if (!youngListingSymbols.has(sym)) rthDailyForXsec[sym] = bars;
+	}
+	const complete = xsecExpected.length > 0 && fullSample(xsecExpected, rthDailyForXsec, evaluatedMature);
 	const xsecInWindow = hasXSecStrategy && closing && !skipFridayXSecRebalance;
 	const xsecRebalanceDue =
 		xsecInWindow && (xsecDaysSinceLast >= 10 || xsecLastRebalanceDay === etDayKey || xsecOpenPositions.length === 0);
@@ -1478,15 +1513,16 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	let xsec=!hasXSecStrategy?"disabled":!xsecInWindow?"outside_window":authorized&&!complete?"incomplete":!xsecRebalanceDue?"not_due":"insufficient";
 	const rebalanceExits=new Set<string>();
 	if (xsecRebalanceDue && (!authorized||complete)) {
-		const topK = Math.min(3, Math.max(1, Math.floor(settings.maxConcurrentPositions / 2)));
+		const effectiveXsecMaxConcurrent = Math.max(6, settings.maxConcurrentPositions);
+		const topK = Math.min(3, Math.max(1, Math.floor(effectiveXsecMaxConcurrent / 2)));
 		const xsecPlan = computeCrossSectionalMomentumPlan({
-			rthDailyBySymbol,
+			rthDailyBySymbol: rthDailyForXsec,
 			tickBySymbol,
 			lookbackDays: 20,
 			topK,
 			stopAtrMult: Math.max(3.0, settings.stopAtrMult),
 		});
-		if (xsecPlan && (!authorized||xsecPlan.rankings.length===expected.length)) {
+		if (xsecPlan && (!authorized||xsecPlan.rankings.length===xsecExpected.length)) {
 			xsec="ranked";
 			const targetList = [...xsecPlan.longTargets, ...xsecPlan.shortTargets];
 			const ranked = new Set(xsecPlan.rankings.map(row => row.symbol));
@@ -1565,6 +1601,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					}
 					const xRelaxableReasons = new Set([
 						"premarket_gate_paused",
+						"premarket_macro_bias_blocked",
+						"premarket_stock_htf_blocked",
 						"sector_limit_exceeded",
 						"max_concurrent_positions",
 						"below_min_notional",
@@ -1950,13 +1988,13 @@ export function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot
 请严格基于下列结构化快照，只输出一个 JSON 对象，禁止输出任何 Markdown 或解释文字。
 
 硬规则：
-1. 参考基准是美股 SPYUSDT 与 QQQUSDT，不参考加密货币大盘。
-2. 只能从 candidates 中选择 budgetOk=true 的标的，且每轮最多新开/新挂 1 个标的。当 decisionMode="quant_ai" 时，**严禁**对 quantSignal=null 且 recheckTriggered=false 的标的开仓（AI 仅负责对已触发量化信号做结构/事件复核、选择执行方式或否决观望）；严禁在远离 sessionVwap 或 ema20（ema20DistPct > 3%）处市价追涨杀跌。
+1. 参考基准是美股 SPYUSDT 与 QQQUSDT（COIN 跨市场残差策略参考 BTCUSDT 168h 因果残差）。
+2. 只能从 candidates 中选择 budgetOk=true 的标的，当前核心三引擎为：横截面动量 L3/S3（xsec_momentum，选中领衔标的即授权本轮多空对称组合建仓）、蓝筹恐慌回归（ibs_rsi2_daily）、BTC 跨市场残差（crypto_proxy_zscore）。当 decisionMode="quant_ai" 时，**严禁**对 quantSignal=null 且 recheckTriggered=false 的标的开仓（AI 仅负责对已触发三引擎信号做财报/事件/结构终审、选择执行方式或否决观望）；严禁在远离 sessionVwap 或 ema20（ema20DistPct > 3%）处无信号追涨杀跌。
 3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
    - 立即市价入场（select, execution="market"）
-   - 若 account.restingLimitEnabled=true 且候选的 quantSignal 提供了 suggestedLimitPrice（特别是 orb_30m_regular 的 OR 沿回测位），**优先**使用 select.execution="limit" 挂 Post-Only(GTX) 被动限价回测单（limitPrice 取 suggestedLimitPrice，做多 < ask 且 > stopLoss，做空 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%，ttlMinutes 默认 ${snapshot.account.restingMaxTtlMinutes} 分钟），绝不在地板/高位市价追单
+   - 若 account.restingLimitEnabled=true 且候选的 quantSignal 提供了合理的被动盘口价位（suggestedLimitPrice），**优先**使用 select.execution="limit" 挂 Post-Only(GTX) 被动限价单（做多 < ask 且 > stopLoss，做空 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%，ttlMinutes 默认 ${snapshot.account.restingMaxTtlMinutes} 分钟），减少 Taker 滑点；对于 xsec_momentum，挂单方式会同步应用到本轮其余多空目标腿
    - 若 restingOrders 非空且结构已破坏，可在 orderReviews 中输出 { "orderId": "...", "action": "cancel", "reason": "..." } 主动撤单
-   - 设定回调等待区间（mode="wait"+waitTarget）或退出已有持仓（exits）。
+   - 仅当出现强制策略退出（mandatoryStrategyExits）或重大财报/停牌等事件风险时才退出已有三引擎波段仓位（exits），避免情绪化提前破坏 10 日动量或 IBS 回归结构。
 4. confidence 必须在 0~1 之间，且开仓/挂单时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
 5. 若 blocks 非空或 allowNewEntries=false，严禁输出 select。
 6. 若认为结构不错但不适合立刻挂单，可返回 mode="wait" 并提供 waitTarget；否则返回 mode="hold"。
@@ -2387,6 +2425,19 @@ export async function runUsEquityPortfolioCycle(options: {
 	const hasActionableQuantCandidate = snapshot.candidates.some(
 		(c) => c.budget.ok && (Boolean(c.quantSignal) || Boolean(c.recheckTriggered)),
 	);
+	const managedHoldings = snapshot.holdings.filter((h) => !h.externalObserveOnly && !h.autoManagePaused);
+	const allManagedHoldingsCalmThreeEngine =
+		managedHoldings.length > 0 &&
+		managedHoldings.every((h) => {
+			const strat = h.strategy || "";
+			const isThreeEngine =
+				strat === "xsec_momentum" || strat === "ibs_rsi2_daily" || strat === "crypto_proxy_zscore";
+			if (!isThreeEngine) return false;
+			if (h.maxHoldingHours && h.holdingHours >= h.maxHoldingHours * 0.9) return false;
+			const ctx = snapshot.candidates.find((c) => c.symbol === h.symbol)?.context;
+			if (ctx?.eventRiskLevel === "high" || ctx?.overallBias === "no_new_position") return false;
+			return true;
+		});
 	if (settings.decisionMode === "quant_only") {
 		model = "us_equity_quant_only";
 		proposal = {
@@ -2398,11 +2449,12 @@ export async function runUsEquityPortfolioCycle(options: {
 		settings.decisionMode === "quant_ai" &&
 		!hasActionableQuantCandidate &&
 		(snapshot.strategyExits || []).length === 0 &&
-		snapshot.holdings.length === 0 &&
-		snapshot.restingOrders.length === 0
+		snapshot.restingOrders.length === 0 &&
+		(managedHoldings.length === 0 || allManagedHoldingsCalmThreeEngine)
 	) {
-		// 量化+AI 模式下无任何量化信号且无持仓/挂单需要复核：零 Token 静默跳过付费 LLM，避免 15m 高频空跑与无信号裸追
-		model = "us_equity_quant_gate_hold";
+		// 量化+AI 模式下无任何量化信号、无挂单且在持仓均为健康三引擎波段仓（无到期/高危事件预警）：
+		// 零 Token 静默托管，避免持仓期间高频空跑付费 LLM 及情绪化提前平仓
+		model = managedHoldings.length > 0 ? "us_equity_three_engine_hold" : "us_equity_quant_gate_hold";
 		proposal = {
 			plan: baseline,
 			source: "quant_direct",
@@ -2615,6 +2667,67 @@ export async function runUsEquityPortfolioCycle(options: {
 					if(!await validSupply())break;
 					delete timing.entryBlock;
 					delete timing.entryCheckMs;
+					const useExtraGtx =
+						proposal.plan.select.execution === "limit" &&
+						settings.restingLimitEnabled &&
+						extra.bid > 0 &&
+						extra.ask > 0;
+					const extraLimitPrice = useExtraGtx
+						? extra.quantSignal?.suggestedLimitPrice &&
+							((extra.side === "long" && extra.quantSignal.suggestedLimitPrice < extra.ask) ||
+								(extra.side === "short" && extra.quantSignal.suggestedLimitPrice > extra.bid))
+							? extra.quantSignal.suggestedLimitPrice
+							: extra.side === "long"
+								? extra.bid
+								: extra.ask
+						: undefined;
+					if (useExtraGtx && extraLimitPrice && extraLimitPrice > 0) {
+						const extraStop = extra.quantSignal?.limitStopLoss ?? extra.stopLoss;
+						const extraTp = extra.quantSignal?.limitTakeProfit ?? extra.takeProfit;
+						const extraRes = await placeTokenizedStockRestingOrder(
+							{
+								symbol: extra.symbol,
+								side: extra.side,
+								limitPrice: extraLimitPrice,
+								stopLoss: extraStop,
+								takeProfit: extraTp,
+								leverage: extra.budget.leverage,
+								marginUsdt: extra.budget.marginUsdt,
+								confidence: proposal.plan.select.confidence,
+								ttlMinutes: proposal.plan.select.ttlMinutes ?? settings.restingMaxTtlMinutes,
+								invalidationPrice: extraStop,
+								maxHoldingHours: resolveStrategyMaxHoldingHours("xsec_momentum", settings.maxHoldingHours),
+								session: snapshot.session,
+								market: {
+									price: extra.price,
+									bid: extra.bid,
+									ask: extra.ask,
+									depthUsdt: extra.depthUsdt,
+									referencePrice: extra.indexPrice ?? undefined,
+									referenceStale: false,
+								},
+								strategy: "xsec_momentum",
+								source: `${orderSource}:gtx`,
+								llmDecisionId: snapshot.cycleId,
+								intentNote: proposal.plan.select.thesis,
+							},
+							{ client: options.client as ExecutionClient | undefined, nowMs, entryWindow },
+						);
+						if (extraRes.success) anyXsecSuccess = true;
+						actions.push({
+							...timing,
+							type: "place_limit",
+							symbol: extra.symbol,
+							side: extra.side,
+							success: extraRes.success,
+							dryRun: extraRes.dryRun,
+							message: extraRes.message,
+							orderId: extraRes.order?.orderId || extraRes.order?.id,
+							state: extraRes.state || (extraRes.success ? "open" : "rejected"),
+							intentId: extraRes.intentId || extraRes.order?.id,
+						});
+						continue;
+					}
 					const extraRes = await executeTokenizedStockContractOpen(
 						{
 							symbol: extra.symbol,
