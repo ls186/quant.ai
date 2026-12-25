@@ -154,7 +154,7 @@ export async function allocateQuantLiveRisk(db:Client,client:any,signal:QuantSig
   const sizingConfig=await loadEntrySizingConfig(db);
   const account=sizingConfig.enabled?await readAccount():undefined;
   const equity=account?Number(account.total)+Number(account.unrealisedPnl??0):0;
-  const health=await loadQuantStrategyHealth(db,signal.strategy);
+  const health=await loadQuantStrategyHealth(db,signal.strategy,undefined,config.execution);
   return allocateQuantRisk(signal,config,exposures,entry,leverage,await loadScalpLiveDailyLossUsdt(),correlation,
     sizingConfig.enabled?{equity,config:sizingConfig}:undefined,health.scale);
 }

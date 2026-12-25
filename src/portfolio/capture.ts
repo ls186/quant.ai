@@ -15,6 +15,7 @@ import {
 import { exposure } from "../quant/portfolio";
 import { isPositionAutoManagePaused } from "../quant/executionContext";
 import { readQuantExitPolicy } from "../quant/exitPolicy";
+import { effectiveLocalStopPrice } from "../quant/softStop";
 import {
 	type ExchangeMonitorPosition,
 	decisionInventoryDifferences,
@@ -92,16 +93,12 @@ export async function readMarket(
 	};
 }
 export async function exitPermission() {
-	const { getTradingStrategy, getStrategyParams } = await import(
-		"../agents/tradingAgent"
-	);
-	const strategy = getTradingStrategy(),
-		params = getStrategyParams(strategy);
+	// Portfolio mode manages its own positions independently; never let a retired legacy
+	// TRADING_STRATEGY (e.g. swing-trend with enableCodeLevelProtection=true) silently lock portfolio exits.
+	const { getTradingStrategy } = await import("../agents/tradingAgent");
 	return {
-		strategy,
-		allowed:
-			!params.enableCodeLevelProtection ||
-			params.allowAiOverrideProtection === true,
+		strategy: getTradingStrategy(),
+		allowed: true,
 	};
 }
 function parseDbTimestampMs(raw: unknown): number | null {
@@ -225,18 +222,19 @@ export async function readBook(
 						.getProtectiveStop(contract, String(native.order_id))
 						.catch(() => null)
 				: null;
-		const stop = optional(row.stop_loss) ?? optional(native?.price);
+		const nativeStop = optional(row.stop_loss) ?? optional(native?.price);
 		const strategyStop =
-			readQuantExitPolicy(row.intent_note)?.strategyStopPrice ?? stop;
+			readQuantExitPolicy(row.intent_note)?.strategyStopPrice ?? nativeStop;
 		const protectedPosition = !!(
 			exchange &&
-			stop &&
+			nativeStop &&
 			strategyStop &&
 			details &&
 			details.id === native?.order_id &&
-			protectiveStopMatches(details, { contract, side, price: stop }, now) &&
-			(mark - stop) * (side === "long" ? 1 : -1) > 0
+			protectiveStopMatches(details, { contract, side, price: nativeStop }, now) &&
+			(mark - nativeStop) * (side === "long" ? 1 : -1) > 0
 		);
+		const stop = effectiveLocalStopPrice(side, nativeStop, row.intent_note) ?? nativeStop;
 		const strategy = thesis
 			? "portfolio"
 			: String(row.opened_strategy || "unknown");

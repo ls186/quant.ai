@@ -102,6 +102,16 @@ export async function assertNoPending(
 		)
 			throw new OrderNotSubmittedError("resting_pending");
 	}
+	if (
+		tables.has("tokenized_stock_resting_orders") &&
+		(
+			await db.execute({
+				sql: "SELECT 1 FROM tokenized_stock_resting_orders WHERE environment=? AND status IN ('uncertain','preparing') LIMIT 1",
+				args: [env],
+			})
+		).rows.length
+	)
+		throw new OrderNotSubmittedError("tokenized_resting_pending");
 }
 // Account-wide writer, not a symbol lock. Every increase rechecks ownership
 // at the adapter boundary. Expiring a writer never frees a submitted reservation.

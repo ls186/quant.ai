@@ -3544,9 +3544,13 @@ export async function placeTokenizedStockRestingOrder(
 		return { success: false, reasonCode: "symbol_busy", message: `${normalized.symbol} 正在执行其他交易操作，请稍后再试。` };
 	}
 
+	let admission: Awaited<ReturnType<typeof acquireAdmission>> | undefined;
 	try {
 		const execMode = settings.executionMode;
 		const isDryRun = execMode === "dry_run";
+		if (!isDryRun) {
+			admission = await acquireAdmission(dbClient, "equity_perp_resting");
+		}
 		const client =
 			options.client ||
 			(execMode === "dry_run"
@@ -3662,8 +3666,13 @@ export async function placeTokenizedStockRestingOrder(
 			if (typeof client.getFuturesAccount === "function") {
 				await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
 			}
-			const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(quantEnvironment().id).catch(() => new Set<string>());
-			await assertPendingOrdersReduceOnly(client as any, allowedCryptoRestingIds).catch(() => {});
+			const envId = quantEnvironment().id;
+			const allowedRestingIds = await readKnownCryptoRestingOrderIds(envId);
+			for (const ao of activeOrders) {
+				if (ao.orderId) allowedRestingIds.add(String(ao.orderId));
+				if (ao.id) allowedRestingIds.add(String(ao.id));
+			}
+			await assertPendingOrdersReduceOnly(client as any, allowedRestingIds);
 		}
 
 		const quantity = floorOrderQuantity(
@@ -3808,11 +3817,15 @@ export async function placeTokenizedStockRestingOrder(
 			};
 		}
 
-		// Real mode (testnet / live): verify account safety, leverage, then place GTX order
+		// Real mode (testnet / live): verify account safety, admission, runtime snapshot, leverage, then place GTX order
 		let attempted = false;
 		const beforeSend = async () => {
-			await assertTokenizedExecutionMode(envObj);
+			await admission?.check();
+			const { digest } = await withRuntimeConfigSnapshot(async () => {
+				await assertTokenizedExecutionMode(envObj);
+			}, dbClient);
 			await assertTokenizedAccountSafety(client, actualMarginUsdt);
+			await assertRuntimeConfigSnapshot(digest, dbClient);
 			await assertEntryAuthorized(normalized.symbol, execMode);
 			checkWindow();
 		};
@@ -3919,6 +3932,7 @@ export async function placeTokenizedStockRestingOrder(
 			};
 		}
 	} finally {
+		await admission?.release().catch(() => {});
 		release();
 	}
 }

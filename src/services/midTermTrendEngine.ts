@@ -20,6 +20,7 @@ import { closedRegimeCandles } from "../utils/closedRegimeCandles";
 import { computeEfficiencyRatio, computeWilderAdx14 } from "../quant/regimeQuality";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { calculateEntrySizing, updateEntrySizing, writeEntrySizingAudit } from "./entryRiskSizing";
+import { effectiveLocalStopPrice, writeTightenedSoftStopNote } from "../quant/softStop";
 import { createLogger } from "../utils/loggerUtils";
 import { RISK_PARAMS } from "../config/riskParams";
 import { closePositionTool } from "../tools/trading/tradeExecution";
@@ -1210,11 +1211,12 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
         ? Number(meta.trailAtrMult)
         : defaultTrailAtr;
 
+      const effectiveCurrentStop = effectiveLocalStopPrice(side, currentStopLoss, parsedNote);
       const plan = evaluate4hKeltnerTrailPlan({
         side,
         entryPrice,
         currentPrice: livePrice,
-        currentStopLoss,
+        currentStopLoss: effectiveCurrentStop,
         initialStopLoss: Number(meta.initialStopLoss) > 0 ? Number(meta.initialStopLoss) : null,
         stopPct: Number(meta.stopPct) > 0 ? Number(meta.stopPct) : null,
         peakPrice,
@@ -1260,37 +1262,62 @@ export async function runMidTerm4hKeltnerTrailAndTimeoutCheck(
             continue;
           }
 
-          const syncedManualProt =
-            freshParsedNote?.manualProtection && typeof freshParsedNote.manualProtection === "object"
-              ? {
-                  manualProtection: {
-                    ...freshParsedNote.manualProtection,
-                    stopLoss: alignedStop,
-                    updatedAt: new Date().toISOString(),
-                  },
-                }
-              : {};
-          const updatedNote = JSON.stringify({
-            ...freshParsedNote,
-            ...syncedManualProt,
-            midTermTrend4h: {
-              ...meta,
-              strategy: MIDTERM_4H_KELTNER_STRATEGY,
-              peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
-              breakevenMoved: plan.breakevenMoved,
-              lastTrailBarClose: barClose,
-              lastTrailAtr14: Number(atr14.toFixed(6)),
-            },
-          });
-          await db.execute({
-            sql: positionUid
-              ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-              : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-            args: [alignedStop, updatedNote, positionUid || row.id],
-          });
-          tightened++;
-          needNativeSync = true;
-          logger.warn(`【4H Keltner 移动止损】${symbol} ${side.toUpperCase()} — ${plan.reason}`);
+          const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+          const hasExistingNativeStop = Number.isFinite(Number(currentStopLoss)) && Number(currentStopLoss) > 0;
+          if (!supportsAtomicAmend && hasExistingNativeStop) {
+            const baseNote = JSON.stringify({
+              ...freshParsedNote,
+              midTermTrend4h: {
+                ...meta,
+                strategy: MIDTERM_4H_KELTNER_STRATEGY,
+                peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
+                breakevenMoved: plan.breakevenMoved,
+                lastTrailBarClose: barClose,
+                lastTrailAtr14: Number(atr14.toFixed(6)),
+              },
+            });
+            const softNote = writeTightenedSoftStopNote(baseNote, side, alignedStop, "midterm_4h_keltner_trail");
+            await db.execute({
+              sql: positionUid
+                ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+              args: [softNote, positionUid || row.id],
+            });
+            tightened++;
+            logger.warn(`【4H Keltner 移动止损·软硬分层】${symbol} ${side.toUpperCase()} — 保留原生止损 ${currentStopLoss}，本地软追踪止损收紧至 ${alignedStop}（${plan.reason}）`);
+          } else {
+            const syncedManualProt =
+              freshParsedNote?.manualProtection && typeof freshParsedNote.manualProtection === "object"
+                ? {
+                    manualProtection: {
+                      ...freshParsedNote.manualProtection,
+                      stopLoss: alignedStop,
+                      updatedAt: new Date().toISOString(),
+                    },
+                  }
+                : {};
+            const updatedNote = JSON.stringify({
+              ...freshParsedNote,
+              ...syncedManualProt,
+              midTermTrend4h: {
+                ...meta,
+                strategy: MIDTERM_4H_KELTNER_STRATEGY,
+                peakPrice: Number(plan.nextPeakPrice.toFixed(6)),
+                breakevenMoved: plan.breakevenMoved,
+                lastTrailBarClose: barClose,
+                lastTrailAtr14: Number(atr14.toFixed(6)),
+              },
+            });
+            await db.execute({
+              sql: positionUid
+                ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+              args: [alignedStop, updatedNote, positionUid || row.id],
+            });
+            tightened++;
+            needNativeSync = true;
+            logger.warn(`【4H Keltner 移动止损】${symbol} ${side.toUpperCase()} — ${plan.reason}`);
+          }
           const trailEventId = `mt4h_ktrail:${envId}:${symbol}:${barClose}`;
           await db.execute({
             sql: `INSERT OR IGNORE INTO midterm_trend_events(

@@ -1454,16 +1454,26 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
   try {
     const orders = await exchangeClient.getOpenOrders();
     if (!Array.isArray(orders)) throw new Error("账户清仓挂单快照格式无效");
+    const hasTokenizedRestingTable = (
+      await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tokenized_stock_resting_orders' LIMIT 1")
+    ).rows.length > 0;
     for (const order of orders) {
       try {
         if (typeof order?.contract !== "string" || !/^[A-Z0-9]+_USDT$/.test(order.contract)) throw new Error("账户清仓撤单缺少有效合约");
         // The recovery loop owns market reductions until the exchange reports a terminal order.
         if (order.is_reduce_only === true && order.order_type === "market") continue;
         const id = exchangeIdentifier(order.id);
-        const owned = await dbClient.execute({sql:`SELECT 1 FROM llm_resting_orders WHERE environment=? AND contract=?
-          AND order_id=? AND status IN ('open','uncertain')
-          UNION ALL SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='open'`,
-          args:[quantEnvironment().id,order.contract,id,quantEnvironment().id,order.contract.slice(0,-5),id]});
+        const envId = quantEnvironment().id;
+        const ownedSql = hasTokenizedRestingTable
+          ? `SELECT 1 FROM llm_resting_orders WHERE environment=? AND contract=? AND order_id=? AND status IN ('open','uncertain')
+             UNION ALL SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='open'
+             UNION ALL SELECT 1 FROM tokenized_stock_resting_orders WHERE environment=? AND contract=? AND order_id=? AND status IN ('open','uncertain')`
+          : `SELECT 1 FROM llm_resting_orders WHERE environment=? AND contract=? AND order_id=? AND status IN ('open','uncertain')
+             UNION ALL SELECT 1 FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='open'`;
+        const ownedArgs = hasTokenizedRestingTable
+          ? [envId, order.contract, id, envId, order.contract.slice(0, -5), id, envId, order.contract, id]
+          : [envId, order.contract, id, envId, order.contract.slice(0, -5), id];
+        const owned = await dbClient.execute({ sql: ownedSql, args: ownedArgs });
         if (!owned.rows.length) { ordersCleared = false; continue; }
         await exchangeClient.cancelOrder(id, order.contract);
       }
@@ -1509,7 +1519,28 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     logger.warn({ legacySymbols: finalTokenized.legacySymbols }, "账户清仓检测到旧版未归属美股仓记录，跳过阻断以避免清仓死循环");
   }
   const remaining = finalPositions.filter(p => Number(p.size)!==0);
-  const managedExchangeRemaining = remaining.length;
+  const observeOnlyKeys = new Set<string>();
+  const localByKey = new Map<string, Array<Record<string, any>>>();
+  for (const r of localRowsFinal.rows as Array<Record<string, any>>) {
+    const k = `${String(r.symbol)}:${String(r.side)}`;
+    localByKey.set(k, [...(localByKey.get(k) || []), r]);
+  }
+  for (const [k, list] of localByKey.entries()) {
+    if (list.length > 0 && list.every((r) => isExternalObserveOnlyPosition(r as any))) {
+      observeOnlyKeys.add(k);
+    }
+  }
+  for (const t of finalTokenized.positions) {
+    const k = `${t.symbol}:${t.side}`;
+    if (t.externalObserveOnly && !finalTokenized.positions.some((o) => `${o.symbol}:${o.side}` === k && !o.externalObserveOnly)) {
+      observeOnlyKeys.add(k);
+    }
+  }
+  const managedExchangeRemaining = remaining.filter((p) => {
+    const symbol = String(p.contract).replace(/_USDT$/, "");
+    const side = Number(p.size) < 0 ? "short" : "long";
+    return !observeOnlyKeys.has(`${symbol}:${side}`);
+  }).length;
   const unassigned = remaining.filter(p => {
     const symbol = String(p.contract).replace(/_USDT$/, "");
     const side = Number(p.size)<0 ? "short" : "long";

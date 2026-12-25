@@ -63,6 +63,7 @@ function toIsoTimestamp(raw: unknown): string {
 export function normalizeExchangeOpenOrders(
   rawOrders: any[],
   intents: OpenOrderIntentMeta[] = [],
+  contractMultipliers?: Map<string, number> | Record<string, number>,
 ): NormalizedOpenOrder[] {
   if (!Array.isArray(rawOrders) || rawOrders.length === 0) return [];
   const intentByClientId = new Map<string, OpenOrderIntentMeta>();
@@ -108,7 +109,17 @@ export function normalizeExchangeOpenOrders(
     const price = Math.max(0, toNumber(o.price ?? 0));
     const stopPrice = Math.max(0, toNumber(o.stopPrice ?? o.triggerPrice ?? 0));
     const effectivePrice = price > 0 ? price : stopPrice;
-    const notional = effectivePrice > 0 ? Number((quantity * effectivePrice).toFixed(4)) : 0;
+    const rawMult =
+      o.quantoMultiplier ??
+      o.quanto_multiplier ??
+      o.ctVal ??
+      (contractMultipliers instanceof Map
+        ? contractMultipliers.get(contract) ?? contractMultipliers.get(`${symbol}_USDT`)
+        : contractMultipliers
+          ? contractMultipliers[contract] ?? contractMultipliers[`${symbol}_USDT`]
+          : undefined);
+    const multiplier = Number.isFinite(Number(rawMult)) && Number(rawMult) > 0 ? Number(rawMult) : 1;
+    const notional = effectivePrice > 0 ? Number((quantity * multiplier * effectivePrice).toFixed(4)) : 0;
 
     const orderType = String(o.order_type ?? o.type ?? "limit").trim().toLowerCase() || "limit";
     const clientOrderId = o.clientOrderId !== undefined && o.clientOrderId !== null && String(o.clientOrderId).trim() !== ""

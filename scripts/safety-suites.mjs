@@ -74,6 +74,7 @@ export const safetySuites = {
     'binanceTriggerRace.test.ts',
     'gateOkxPositionDelivery.test.ts',
     'okxAccountProtection.test.ts',
+    'p0SafetyHardening.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

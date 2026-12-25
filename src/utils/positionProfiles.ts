@@ -273,16 +273,25 @@ export function effectiveProfileMaxMarginPercent(
   riskProfile: PositionRiskProfile,
   leverage?: number,
   isQuant = false,
+  totalBalance?: number,
 ): number {
   const base = POSITION_PROFILES[riskProfile].maxSingleMarginPercent;
   if (!Number.isFinite(leverage) || (leverage as number) <= 0) return base;
   const lev = Math.max(1, Number(leverage));
   if (riskProfile === "scalp" && lev < 5) {
-    // Low-leverage scalp/quant trades carry proportionally lower stop-loss risk per unit margin.
-    // Quant paths enforce independent maxTradeLossUsdt/maxPortfolioLossUsdt caps, so allow up to 38%
-    // margin at <=2x (e.g. to clear BTC 100 USDT min notional on ~200 USDT accounts) while keeping >=5x at 8%.
-    const scaled = isQuant ? Math.min(0.38, base * (10 / Math.max(2, lev))) : Math.min(0.25, base * (5 / lev));
-    return Math.max(base, scaled);
+    // Low-leverage scalp/quant trades on small accounts may need extra margin% strictly to clear
+    // exchange min-notional (~110 USDT on BTC). On larger accounts where `totalBalance * base`
+    // already clears the min-notional floor, strictly enforce the base 8% cap so small-cap scalp
+    // orders cannot blow up to 38% of equity.
+    const capPct = isQuant ? Math.min(0.38, base * (10 / Math.max(2, lev))) : Math.min(0.25, base * (5 / lev));
+    if (Number.isFinite(totalBalance) && (totalBalance as number) > 0) {
+      const minNotionalFloorMargin = 110 / lev;
+      const baseMargin = (totalBalance as number) * base;
+      if (baseMargin >= minNotionalFloorMargin) return base;
+      const floorPct = minNotionalFloorMargin / (totalBalance as number);
+      return Math.max(base, Math.min(capPct, floorPct));
+    }
+    return Math.max(base, capPct);
   }
   return base;
 }
@@ -295,7 +304,7 @@ export function clampMarginForPositionProfile(
   isQuant = false,
 ): number {
   if (!Number.isFinite(totalBalance) || totalBalance <= 0) return 0;
-  const maxPct = effectiveProfileMaxMarginPercent(riskProfile, leverage, isQuant);
+  const maxPct = effectiveProfileMaxMarginPercent(riskProfile, leverage, isQuant, totalBalance);
   return Math.max(0, Math.min(amountUsdt, totalBalance * maxPct));
 }
 

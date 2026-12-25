@@ -2236,7 +2236,7 @@ export async function preTradeRiskCheck(params: {
     const approval = portfolioApproval.getStore();
     if (!approval) {
       leverage = quantContext ? Math.min(leverage, quantLeverageLimit()) : clampLeverageForPositionProfile(leverage, profile.riskProfile, RISK_PARAMS.MAX_LEVERAGE);
-      const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext));
+      const effectiveMaxMarginPct = effectiveProfileMaxMarginPercent(profile.riskProfile, leverage, Boolean(quantContext), totalBalance);
       const profileCappedAmount = clampMarginForPositionProfile(amountUsdt, profile.riskProfile, totalBalance, leverage, Boolean(quantContext));
       if (profileCappedAmount < amountUsdt) {
         warnings.push(
@@ -2880,7 +2880,7 @@ export const openPositionTool = createTool({
       const availableBalance = baseRisk.context.availableBalance;
       
       // 7. 检查单笔仓位（按档案限制，账户级总保证金仍由硬风控兜底）
-      const maxSinglePosition = totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, leverage, Boolean(quantExecutionContext.getStore()));
+      const maxSinglePosition = totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, leverage, Boolean(quantExecutionContext.getStore()), totalBalance);
       if (amountUsdt > maxSinglePosition) {
         logger.warn(`开仓金额 ${amountUsdt.toFixed(2)} USDT 超过 ${positionProfile.definition.label} 单笔上限 ${maxSinglePosition.toFixed(2)} USDT`);
       }
@@ -3336,7 +3336,7 @@ export const openPositionTool = createTool({
           RISK_PARAMS.MAX_LEVERAGE,
         );
         const profileCeiling = Number.isFinite(totalBalance) && totalBalance > 0
-          ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget))
+          ? totalBalance * effectiveProfileMaxMarginPercent(positionProfile.riskProfile, adjustedLeverage, Boolean(quantBudget), totalBalance)
           : 0;
         const balanceCeiling = idleTrialOverrideActive && Number.isFinite(totalBalance) && totalBalance > 0
           ? Math.min(profileCeiling, totalBalance * 0.1)

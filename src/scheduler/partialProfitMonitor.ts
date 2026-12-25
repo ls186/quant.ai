@@ -1,5 +1,6 @@
 import {recordPendingExecution} from "../services/receiptSync";
 import { syncTightenedStopToManualProtectionNote } from "../quant/tp1Settlement";
+import { writeTightenedSoftStopNote } from "../quant/softStop";
 import { checkPartialProfit, nextSameBasisConfirmation, FIRST_PARTIAL_MIN_PROFIT_USDT } from "../quant/exitRuleMath";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
 /**
@@ -739,31 +740,51 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
               try {
                 const targetId = positionUid || logicalPosition.localRow?.id || null;
                 if (targetId !== null) {
-                  const updatedIntentNote = syncTightenedStopToManualProtectionNote(
-                    logicalPosition.localRow?.intent_note,
-                    side,
-                    beDecision.stopPrice,
-                  );
-                  await dbClient.execute({
-                    sql: updatedIntentNote !== null
-                      ? (positionUid
-                          ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                          : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
-                      : (positionUid
-                          ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                          : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
-                    args: updatedIntentNote !== null
-                      ? [beDecision.stopPrice, updatedIntentNote, targetId]
-                      : [beDecision.stopPrice, targetId],
-                  });
-                  logger.warn(
-                    `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +
-                    `(入场=${entryPrice.toFixed(6)}, 缓冲=+${rangeAdaptiveConfig.postTp1BreakevenBufferPct.toFixed(2)}%, 原止损=${logicalPosition.stopLoss ?? "无"})`,
-                  );
-                  try {
-                    await ensureNativeProtection(dbClient, exchangeClient);
-                  } catch (nativeErr: any) {
-                    logger.warn(`${symbol} TP1 后保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+                  const supportsAtomicAmend = typeof exchangeClient.amendProtectiveStop === "function";
+                  const hasExistingNativeStop = Number.isFinite(Number(logicalPosition.stopLoss)) && Number(logicalPosition.stopLoss) > 0;
+                  if (!supportsAtomicAmend && hasExistingNativeStop) {
+                    const softNote = writeTightenedSoftStopNote(
+                      logicalPosition.localRow?.intent_note,
+                      side,
+                      beDecision.stopPrice,
+                      "post_tp1_breakeven",
+                    );
+                    await dbClient.execute({
+                      sql: positionUid
+                        ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                        : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+                      args: [softNote, targetId],
+                    });
+                    logger.warn(
+                      `【TP1后含费保本·软硬分层】${symbol} ${side} 交易所不支持原子改价，保留原原生止损 ${logicalPosition.stopLoss}，本地软保本止损收紧至 ${beDecision.stopPrice.toFixed(6)}`,
+                    );
+                  } else {
+                    const updatedIntentNote = syncTightenedStopToManualProtectionNote(
+                      logicalPosition.localRow?.intent_note,
+                      side,
+                      beDecision.stopPrice,
+                    );
+                    await dbClient.execute({
+                      sql: updatedIntentNote !== null
+                        ? (positionUid
+                            ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                            : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
+                        : (positionUid
+                            ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                            : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
+                      args: updatedIntentNote !== null
+                        ? [beDecision.stopPrice, updatedIntentNote, targetId]
+                        : [beDecision.stopPrice, targetId],
+                    });
+                    logger.warn(
+                      `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +
+                      `(入场=${entryPrice.toFixed(6)}, 缓冲=+${rangeAdaptiveConfig.postTp1BreakevenBufferPct.toFixed(2)}%, 原止损=${logicalPosition.stopLoss ?? "无"})`,
+                    );
+                    try {
+                      await ensureNativeProtection(dbClient, exchangeClient);
+                    } catch (nativeErr: any) {
+                      logger.warn(`${symbol} TP1 后保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+                    }
                   }
                 }
               } catch (beErr: any) {

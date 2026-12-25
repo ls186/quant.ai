@@ -410,7 +410,12 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
       const key = `${contract}:${order?.id}`;
       const isExpectedStop = expected.has(key);
       const isExpectedTp = expectedTp.has(key);
-      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || (!isExpectedStop && !isExpectedTp) || seen.has(key))
+      const validKind = isExpectedStop
+        ? order?.kind === "conditional"
+        : isExpectedTp
+          ? order?.kind === "conditional" || order?.kind === "trigger"
+          : false;
+      if (!validKind || order.reduceOnly !== true || typeof order.id !== "string" || seen.has(key))
         throw new Error("存在非原生保护挂单或重复挂单，不能自动恢复");
       seen.add(key);
       if (isExpectedStop) seenStops.add(key);
@@ -487,6 +492,8 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   const started = Date.now(), environment = quantEnvironment(), environmentBefore = environmentSnapshot();
   const execution = captureTradeExecutionState();
   if (execution.busySymbols.size) throw new Error("当前有交易正在执行，请稍后重试");
+  const failureRow = (await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [NATIVE_PROTECTION_FAILURE_KEY] })).rows[0];
+  const failureValue = failureRow ? String(failureRow.value) : undefined;
   await assertNoPending(db);
   const before = await localSnapshot(db);
   const allRemotePositions = remoteSnapshot(await reconciliationRead("positions", () => client.getPositions(2, { forceRefresh: true })));
@@ -553,7 +560,12 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
       const key = `${contract}:${order?.id}`;
       const isExpectedStop = expected.has(key);
       const isExpectedTp = expectedTp.has(key);
-      if (order?.kind !== "conditional" || order.reduceOnly !== true || typeof order.id !== "string" || (!isExpectedStop && !isExpectedTp) || seen.has(key)) {
+      const validKind = isExpectedStop
+        ? order?.kind === "conditional"
+        : isExpectedTp
+          ? order?.kind === "conditional" || order?.kind === "trigger"
+          : false;
+      if (!validKind || order.reduceOnly !== true || typeof order.id !== "string" || seen.has(key)) {
         throw new Error("存在非原生保护挂单或重复挂单，不能带仓解除熔断");
       }
       seen.add(key);
@@ -592,11 +604,14 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
       throw new Error("核验期间本地持仓、保护配置或执行状态发生变化，保留熔断");
     }
     if (Date.now() - started > 60_000) throw new Error("账户熔断恢复核验超过 60 秒，保留熔断");
+    const failureGuard = failureValue === undefined
+      ? "NOT EXISTS(SELECT 1 FROM system_config WHERE key=?)"
+      : "EXISTS(SELECT 1 FROM system_config WHERE key=? AND value=?)";
     const result = await tx.execute({
-      sql: "DELETE FROM system_config WHERE key=? AND value=?",
-      args: [ACCOUNT_HALT_KEY, JSON.stringify(originalHalt)],
+      sql: `DELETE FROM system_config WHERE key=? AND value=? AND ${failureGuard}`,
+      args: [ACCOUNT_HALT_KEY, JSON.stringify(originalHalt), NATIVE_PROTECTION_FAILURE_KEY, ...(failureValue === undefined ? [] : [failureValue])],
     });
-    if (result.rowsAffected !== 1) throw new Error("熔断状态在核验期间发生变化，未解除");
+    if (result.rowsAffected !== 1) throw new Error("核验期间熔断或故障版本发生变化，未解除");
     const nowIso = new Date().toISOString();
     const protection = [...expected.values()];
     await tx.execute({

@@ -64,6 +64,15 @@ async function assertNoPendingPortfolioOrResting(db: Pick<Client, "execute">, in
       })).rows.length) {
     throw new Error("被动限价挂单仍待恢复核对，不能解除账户熔断");
   }
+  if (tables.has("tokenized_stock_resting_orders") &&
+      (await db.execute({
+        sql: includeOpenResting
+          ? "SELECT 1 FROM tokenized_stock_resting_orders WHERE environment=? AND status IN ('preparing','uncertain','open') LIMIT 1"
+          : "SELECT 1 FROM tokenized_stock_resting_orders WHERE environment=? AND status IN ('preparing','uncertain') LIMIT 1",
+        args: [env],
+      })).rows.length) {
+    throw new Error("美股被动限价挂单仍待恢复核对，不能解除账户熔断");
+  }
   if (tables.has("position_action_intents") &&
       (await db.execute("SELECT 1 FROM position_action_intents WHERE status NOT IN ('committed','failed') LIMIT 1")).rows.length) {
     throw new Error("持仓执行意图仍待核对，不能解除账户熔断");

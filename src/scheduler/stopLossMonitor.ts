@@ -2,6 +2,7 @@ import {recordPendingExecution} from "../services/receiptSync";
 import { calculateSoftStopThreshold, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
 import { calculatePnlPercent } from "../utils/indicators";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
+import { effectiveLocalStopPrice, writeTightenedSoftStopNote } from "../quant/softStop";
 import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hKeltnerPosition, isMidTerm4hTrendPosition, isPositionAutoManagePaused, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { readQuantExitPolicy, quantExitAtPrice } from "../quant/exitPolicy";
 import { capturePositionExitBasis, tradeExitContext, VALIDATION_PROFIT_EXIT_REASON, type PositionExitBasis } from "../quant/exitContext";
@@ -383,7 +384,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           logger.error("量化退出规则异常，进入账户清仓保护", error);
         }
       }
-      const hardPrice = logicalPosition.stopLoss;
+      const hardPrice = effectiveLocalStopPrice(side, logicalPosition.stopLoss, logicalPosition.localRow?.intent_note);
       const hitHardPrice = Number.isFinite(hardPrice) && Number(hardPrice) > 0 && (side === "long" ? currentPrice <= Number(hardPrice) : currentPrice >= Number(hardPrice));
       // 隐患 1 修复：若用户在仪表盘经高危确认手动放宽了止损价（manualProtection.stopLoss），本地硬止损以人工止损价为准，
       // 仅保留绝对防穿仓底线（-25%），不再被旧周期的 profileExtremeStopLoss（如 -7%）抢先强平。
@@ -495,9 +496,24 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         }
       }
 
-      // 中文注释：保本线重锚处理（仅加仓后未设人工保护时生效，严格单向收紧，绝不把一键保本/更紧止损拉回亏损区）
+      // 中文注释：保本线重锚处理（仅加仓后未设人工保护时生效，严格单向收紧，绝不把一键保本/更紧止损拉回亏损区；
+      // 同时尊重持仓归属矩阵，禁止越权改写 AI Portfolio / 4H / 15m 量化托管仓位）
       const breakevenFlag = logicalPosition.breakevenReanchorFlag;
-      if (breakevenFlag === 1 && paramsBase.enableCodeLevelProtection && !isPausedAutoManage) {
+      const breakevenOwnership = resolvePositionMonitorOwnership({
+        pureRangeExitEnabled: false,
+        openedStrategy: logicalPosition.localRow?.opened_strategy,
+        intentNote: logicalPosition.localRow?.intent_note,
+      });
+      if (breakevenFlag === 1 && breakevenOwnership.owner !== "general") {
+        try {
+          await dbClient.execute({
+            sql: positionUid
+              ? "UPDATE positions SET breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+              : "UPDATE positions SET breakeven_reanchor_flag = 0 WHERE id = ?",
+            args: [positionUid || logicalPosition.localRow?.id || null],
+          });
+        } catch {}
+      } else if (breakevenFlag === 1 && paramsBase.enableCodeLevelProtection && !isPausedAutoManage) {
         // 获取策略配置，判断是否启用加仓后保本线
         const effParams = effectiveParamsForPosition;
         const runtimeBreakevenEnabled = (
@@ -521,7 +537,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
             : dbEntry + buffer; // 做空：止损价略高于入场价
 
           // 严格单向防退化：若存在人工保护或当前止损已比 breakevenStopPrice 更紧，清除标记并跳过，禁止放宽止损
-          const curStop = Number(logicalPosition.stopLoss);
+          const curStop = Number(effectiveLocalStopPrice(side, logicalPosition.stopLoss, logicalPosition.localRow?.intent_note) ?? 0);
           const alreadyTighter =
             Number.isFinite(curStop) && curStop > 0 &&
             (side === "long" ? curStop >= breakevenStopPrice : curStop <= breakevenStopPrice);
@@ -544,19 +560,38 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
             } catch {}
           } else if (pnlNow > 0) {
             try {
-              await dbClient.execute({
-                sql: positionUid
-                  ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
-                  : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
-                args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
-              });
-              logger.warn(`【保本线重锚】${symbol} 加仓后止损价已调整至保本线: ${breakevenStopPrice.toFixed(4)} (入场价: ${dbEntry.toFixed(4)}, 缓冲: ${bufferPct.toFixed(3)}%)`);
-              // 更新本地缓存以便本周期使用新止损价
-              logicalPosition.stopLoss = breakevenStopPrice;
-              try {
-                await ensureNativeProtection(dbClient, exchangeClient);
-              } catch (nativeErr: any) {
-                logger.warn(`${symbol} 保本线重锚原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+              const supportsAtomicAmend = typeof exchangeClient.amendProtectiveStop === "function";
+              const hasExistingNativeStop = Number.isFinite(Number(logicalPosition.stopLoss)) && Number(logicalPosition.stopLoss) > 0;
+              if (!supportsAtomicAmend && hasExistingNativeStop) {
+                const softNote = writeTightenedSoftStopNote(
+                  logicalPosition.localRow?.intent_note,
+                  side,
+                  breakevenStopPrice,
+                  "pyramid_breakeven_reanchor",
+                );
+                await dbClient.execute({
+                  sql: positionUid
+                    ? "UPDATE positions SET intent_note = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                    : "UPDATE positions SET intent_note = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
+                  args: [softNote, positionUid || logicalPosition.localRow?.id || null],
+                });
+                if (logicalPosition.localRow) logicalPosition.localRow.intent_note = softNote;
+                logger.warn(`【保本线重锚·软硬分层】${symbol} 交易所不支持原子改价，保留原原生止损 ${logicalPosition.stopLoss}，本地软保本止损已收紧至 ${breakevenStopPrice.toFixed(4)}`);
+              } else {
+                await dbClient.execute({
+                  sql: positionUid
+                    ? "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE position_uid = ?"
+                    : "UPDATE positions SET stop_loss = ?, breakeven_reanchor_flag = 0 WHERE id = ?",
+                  args: [breakevenStopPrice, positionUid || logicalPosition.localRow?.id || null],
+                });
+                logger.warn(`【保本线重锚】${symbol} 加仓后止损价已调整至保本线: ${breakevenStopPrice.toFixed(4)} (入场价: ${dbEntry.toFixed(4)}, 缓冲: ${bufferPct.toFixed(3)}%)`);
+                // 更新本地缓存以便本周期使用新止损价
+                logicalPosition.stopLoss = breakevenStopPrice;
+                try {
+                  await ensureNativeProtection(dbClient, exchangeClient);
+                } catch (nativeErr: any) {
+                  logger.warn(`${symbol} 保本线重锚原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+                }
               }
             } catch (e: any) {
               logger.error(`${symbol} 保本线重锚失败: ${e?.message || e}`);

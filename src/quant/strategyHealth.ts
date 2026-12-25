@@ -25,8 +25,50 @@ export function quantStrategyHealthRiskScale(health: QuantStrategyHealth, execut
   return execution === "paper" && health.scale === 0 ? STRATEGY_HEALTH_POLICY.reducedScale : health.scale;
 }
 
-/** Evidence comes from closed paper positions, which exist for every strategy before testnet/live use. */
-export async function loadQuantStrategyHealth(db: Client, strategy: string, symbol?: string) {
+/**
+ * Evidence comes from closed real/testnet trades when execution is live/testnet (once sufficient real
+ * samples accumulate), falling back to closed paper positions so real consecutive losses can never
+ * evade strategy health throttling even when paper shadow tracking is idle.
+ */
+export async function loadQuantStrategyHealth(
+  db: Client,
+  strategy: string,
+  symbol?: string,
+  execution: QuantConfig["execution"] = "paper",
+) {
+  if (execution === "testnet" || execution === "live") {
+    try {
+      const hasTrades = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades' LIMIT 1")).rows.length > 0;
+      if (hasTrades) {
+        const stratPrefix = `multi_quant:${strategy}%`;
+        const liveRows = (await db.execute({
+          sql: `SELECT c.pnl FROM trades c
+            WHERE c.type='close' AND c.status='filled' AND c.pnl IS NOT NULL
+              ${symbol === undefined ? "" : "AND c.symbol=?"}
+              AND (
+                c.opened_strategy LIKE ?
+                OR EXISTS (
+                  SELECT 1 FROM trades o
+                  WHERE o.position_uid = c.position_uid AND o.type='open' AND o.opened_strategy LIKE ?
+                )
+              )
+            ORDER BY c.id DESC LIMIT ?`,
+          args: symbol === undefined
+            ? [stratPrefix, stratPrefix, STRATEGY_HEALTH_POLICY.lookbackTrades]
+            : [symbol, stratPrefix, stratPrefix, STRATEGY_HEALTH_POLICY.lookbackTrades],
+        })).rows;
+        const livePnls = liveRows
+          .map(r => Number(r.pnl))
+          .filter(n => Number.isFinite(n))
+          .reverse();
+        if (livePnls.length >= STRATEGY_HEALTH_POLICY.minimumTrades) {
+          return quantStrategyHealth(strategy, livePnls);
+        }
+      }
+    } catch {
+      // Fall back to paper evidence below if real trades table schema differs in isolated tests.
+    }
+  }
   const rows = (await db.execute({ sql: `WITH recent AS (
     SELECT id,pnl,closed_at FROM quant_paper_positions WHERE strategy=? AND status='closed' AND closed_at IS NOT NULL
     ${symbol === undefined ? "" : "AND symbol=?"}

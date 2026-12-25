@@ -90,8 +90,12 @@ async function checkGateBudgetEntries(db: Client, expired = false) {
       assert.equal(result.success, false, entry);
       if (expired && entry === "opened") {
         // The open tool wraps the side cap in its generic execution error.
+        // Note: UTC 02:00-06:00 (0.7x) and weekend (0.8x) liquidity discounts reduce the manual order size,
+        // so cumulative notional varies (e.g. 250.00U vs 272.00U) while always exceeding the 200.00U cap.
         assert.equal(result.reasonCode, "open_execution_error");
-        assert.match(result.error, /manual_open.*long.*272\.00U.*200\.00U/);
+        const m = String(result.error || "").match(/manual_open.*long.*?(\d+\.\d{2})U.*200\.00U/);
+        assert.ok(m, `Expected manual_open side cap error over 200.00U, got: ${result.error}`);
+        assert.ok(Number(m[1]) > 200, `Expected cumulative notional > 200U, got: ${m[1]}`);
       } else {
         assert.equal(result.reasonCode, expected, entry + JSON.stringify(result));
       }

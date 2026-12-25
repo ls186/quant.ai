@@ -180,7 +180,30 @@ function normalizeSymbol(raw: string): string {
 
 function isBenignCancelError(error: unknown): boolean {
   const msg = String((error as any)?.message || error || "").toLowerCase();
-  return msg.includes("-2011") || msg.includes("unknown order") || msg.includes("order does not exist") || msg.includes("already");
+  return (
+    msg.includes("-2011") ||
+    msg.includes("51400") ||
+    msg.includes("51603") ||
+    msg.includes("order_not_found") ||
+    msg.includes("unknown order") ||
+    msg.includes("order does not exist") ||
+    msg.includes("already")
+  );
+}
+
+function isPostOnlyCrossError(error: unknown): boolean {
+  if (!(error instanceof OrderNotSubmittedError)) return false;
+  const msg = String(error.message || "");
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes("-5022") ||
+    msg.includes("51008") ||
+    msg.includes("51121") ||
+    msg.includes("51094") ||
+    lower.includes("order_poc_immediate") ||
+    lower.includes("post only") ||
+    lower.includes("post_only")
+  );
 }
 
 function extractBestBidAsk(book: any): { bid: number; ask: number } {
@@ -673,7 +696,7 @@ export async function placeLlmRestingLimitOrder(
         message: `已在交易所挂出 ${symbol} ${input.side === "long" ? "做多" : "做空"} Post-Only(GTX) 限价单：价位 ${alignedLimit}，数量 ${qty}，杠杆 ${leverage}x，止损 ${alignedStop}，有效至 ${expiresAt}（超时、跌破失效价或价格踏空将自动撤单；成交后后台立即记账并安装原生硬止损）。`,
       };
     } catch (error: any) {
-      const isPostOnlyCross = error instanceof OrderNotSubmittedError && String(error.message || "").includes("-5022");
+      const isPostOnlyCross = isPostOnlyCrossError(error);
       await db.execute({
         sql: "UPDATE llm_resting_orders SET status=?, cancel_reason=?, updated_at=? WHERE id=?",
         args: [isPostOnlyCross ? "cancelled" : attempted && !(error instanceof OrderNotSubmittedError) ? "uncertain" : "failed",
@@ -1022,9 +1045,17 @@ async function settleRestingOrderFill(
     symbol: order.symbol,
     side: order.side,
   });
+  let quantoMultiplier = 1;
+  if (typeof client.getContractInfo === "function") {
+    try {
+      const info = await client.getContractInfo(order.contract);
+      const rawMult = Number(info?.quantoMultiplier ?? info?.quanto_multiplier ?? (info as any)?.ctVal ?? 1);
+      if (Number.isFinite(rawMult) && rawMult > 0) quantoMultiplier = rawMult;
+    } catch {}
+  }
   const openedAt = getChinaTimeISO();
   const finalStatus = !terminal ? "open" : filledSize >= order.quantity - 1e-8 ? "filled" : "partially_filled";
-  const riskUsd = Number((filledSize * Math.abs(fillPrice - order.stop_loss)).toFixed(4));
+  const riskUsd = Number((filledSize * quantoMultiplier * Math.abs(fillPrice - order.stop_loss)).toFixed(4));
   const nowIso = new Date().toISOString();
 
   const tx = await db.transaction("write");
@@ -1056,7 +1087,7 @@ async function settleRestingOrderFill(
       if (!(additionalCost > 0 && held >= 0)) throw new Error("invalid_resting_cost");
       const average = (held * Number(existingPos.rows[0].entry_price) + additionalCost) / (held + delta);
       await tx.execute({sql:"UPDATE positions SET quantity=?,entry_price=?,risk_usd=? WHERE position_uid=?",
-        args:[held+delta,average,(held+delta)*Math.abs(average-order.stop_loss),positionUid]});
+        args:[held+delta,average,Number(((held+delta)*quantoMultiplier*Math.abs(average-order.stop_loss)).toFixed(4)),positionUid]});
     } else if (delta > 0) {
       if (previous) throw new Error("resting_closed_during_fill");
       await tx.execute({

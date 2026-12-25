@@ -1,5 +1,8 @@
 import type { Transaction } from "@libsql/client";
 import type { TradeExitContext } from "./exitContext";
+import { getExchangeCapabilities } from "../services/exchangeCapabilities";
+import { getExchangeType } from "../services/exchangeClient";
+import { writeTightenedSoftStopNote } from "./softStop";
 
 export function syncTightenedStopToManualProtectionNote(
   rawNote: unknown,
@@ -47,6 +50,13 @@ export async function settleTp1Stop(tx: Pick<Transaction,"execute">, exit: Trade
   try { manual = Number(JSON.parse(String(row.intent_note))?.manualProtection?.stopLoss); } catch { /* plain text note */ }
   const levels = [target,Number(row.stop_loss),manual].filter(v=>Number.isFinite(v) && v>0);
   const stop = basis.side === "long" ? Math.max(...levels) : Math.min(...levels);
+  const hasExistingStop = Number.isFinite(Number(row.stop_loss)) && Number(row.stop_loss) > 0;
+  const supportsAtomicAmend = getExchangeCapabilities(getExchangeType()).supportsNativeStopAmend;
+  if (!supportsAtomicAmend && hasExistingStop) {
+    const softNote = writeTightenedSoftStopNote(row.intent_note, basis.side, stop, "midterm_4h_tp1_2r");
+    await tx.execute({sql:"UPDATE positions SET intent_note=? WHERE position_uid=?",args:[softNote,uid]});
+    return;
+  }
   const note = syncTightenedStopToManualProtectionNote(row.intent_note,basis.side,stop);
   await tx.execute({sql:"UPDATE positions SET stop_loss=?,intent_note=coalesce(?,intent_note) WHERE position_uid=?",args:[stop,note,uid]});
 }

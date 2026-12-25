@@ -13,6 +13,7 @@ import {
 	getAiLoopMaxPositions,
 } from "../quant/quantPositionOwnership";
 import { tradeExitContext } from "../quant/exitContext";
+import { effectiveLocalStopPrice, writeTightenedSoftStopNote } from "../quant/softStop";
 import { isPositionAutoManagePaused } from "../quant/executionContext";
 import { getRuntimeNumber } from "../utils/runtimeConfig";
 import { RISK_PARAMS } from "../config/riskParams";
@@ -635,8 +636,9 @@ export async function executePortfolio(
 				) {
 					throw new OrderNotSubmittedError("portfolio_exit_changed");
 				}
-				oldStop = Number(current.stop_loss ?? 0);
+				const nativeStop = Number(current.stop_loss ?? 0);
 				const long = p.side === "long";
+				oldStop = effectiveLocalStopPrice(p.side, nativeStop, current.intent_note) ?? nativeStop;
 				const strictlyTighter =
 					!(oldStop > 0) ||
 					(long ? tighten.targetStop > oldStop + 1e-8 : tighten.targetStop < oldStop - 1e-8);
@@ -668,6 +670,53 @@ export async function executePortfolio(
 					continue;
 				}
 				await check(false);
+				const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+				if (!supportsAtomicAmend && nativeStop > 0) {
+					// Exchange does not support atomic stop amendment (Binance / Gate): preserve the
+					// verified exchange native STOP_MARKET anchor and layer the tightened stop in
+					// intent_note.softStopLoss (monitored locally by stopLossMonitor) without latching halt.
+					const tx = await db.transaction("write");
+					try {
+						const fresh = (await tx.execute({
+							sql: "SELECT * FROM positions WHERE position_uid=? AND source='llm' AND ABS(quantity)>0",
+							args: [p.uid],
+						})).rows[0];
+						if (!fresh || positionFingerprint(fresh) !== tighten.fingerprint ||
+							isPositionAutoManagePaused(fresh.intent_note))
+							throw new OrderNotSubmittedError("portfolio_position_changed");
+						const softNote = writeTightenedSoftStopNote(
+							fresh.intent_note,
+							p.side,
+							tighten.targetStop,
+							`portfolio_tighten_${tighten.tier}`,
+						);
+						const changed = await tx.execute({
+							sql: "UPDATE positions SET intent_note=? WHERE position_uid=? AND stop_loss IS ? AND ABS(quantity)>0",
+							args: [softNote, p.uid, current.stop_loss],
+						});
+						if (changed.rowsAffected !== 1) throw new OrderNotSubmittedError("portfolio_position_changed");
+						await tx.commit();
+					} finally {
+						tx.close();
+					}
+					await db.execute({
+						sql: "UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=? WHERE cycle_id=? AND target=? AND status='submitting'",
+						args: [
+							JSON.stringify({
+								mode: "soft_stop_layered",
+								tier: tighten.tier,
+								nativeStop,
+								oldStop,
+								newStop: tighten.targetStop,
+								stopPrice: tighten.targetStop,
+							}),
+							Date.now(),
+							s.snapshotId,
+							target,
+						],
+					});
+					continue;
+				}
 				// No network I/O inside the writer transaction. Recheck the full fingerprint
 				// after the quote read, including quantity, management flags and protection.
 				const tx = await db.transaction("write");
@@ -927,6 +976,9 @@ export async function executePortfolio(
 					await poolPositions(db, p.symbol, p.side),
 				);
 				const maxMargin = Math.max(add.margin, finalMargin) * 1.05;
+					const supportsAtomicAmendForAdd = typeof client.amendProtectiveStop === "function";
+				const hasNativeStopForAdd = Number.isFinite(Number(current.stop_loss)) && Number(current.stop_loss) > 0;
+				const deferTightenToSoftStop = !supportsAtomicAmendForAdd && hasNativeStopForAdd;
 				const managed = await submitManagedCryptoOrder({
 					db,
 					client,
@@ -949,7 +1001,7 @@ export async function executePortfolio(
 							maxMargin,
 							persistLayer: true,
 							reason: "portfolio_add",
-							tightenStopLoss: add.newStop,
+							...(deferTightenToSoftStop ? {} : { tightenStopLoss: add.newStop }),
 						},
 					},
 					onPrepared: (id) => { intentId = id; },
@@ -1013,6 +1065,19 @@ export async function executePortfolio(
 				);
 				confirmed = fill;
 				const nativeSynced = await finalizePositionAddition(db, client, intent, fill);
+				if (nativeSynced && deferTightenToSoftStop && Number.isFinite(add.newStop) && add.newStop > 0) {
+					const latestAddRow = (await db.execute({
+						sql: "SELECT intent_note FROM positions WHERE position_uid=? AND ABS(quantity)>0 LIMIT 1",
+						args: [p.uid],
+					})).rows[0];
+					if (latestAddRow) {
+						const softNote = writeTightenedSoftStopNote(latestAddRow.intent_note, p.side, add.newStop, "portfolio_add_breakeven");
+						await db.execute({
+							sql: "UPDATE positions SET intent_note=? WHERE position_uid=? AND ABS(quantity)>0",
+							args: [softNote, p.uid],
+						});
+					}
+				}
 				const afterBook = await readBook(db, client, s.environment, s.policy, Date.now());
 				const afterPos = afterBook.holdings.find((row) => row.uid === p.uid);
 				const addVerified = Boolean(
