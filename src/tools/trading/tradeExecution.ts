@@ -45,6 +45,8 @@ import { assertQuantLeverage, assertQuantLeverageConfirmation, quantLeverageLimi
 import { validateExecutionMicrostructure } from "../../utils/executionMicrostructure";
 import { checkScannerExecutionMarket } from "../../services/scannerExecutionGuard";
 import { ensureNativeProtection, ensureOpeningNativeProtection } from "../../services/nativeProtection";
+import { NativeProtectionError } from "../../services/nativeProtectionFailure";
+import { ExchangeReadUnavailableError } from "../../services/exchangeReadFailure";
 import {
   assertCryptoCrossEngineRiskBudget,
   ensureCryptoNativeProtectionOrEmergencyClose,
@@ -5461,7 +5463,7 @@ export const closePositionTool = createTool({
       const actualExitPrice = ownedSettlement?.price ?? confirmedClose.fillPrice;
       // An existing OKX liquidation must settle even if the account snapshot is ambiguous.
       // The balance here is only used in the receipt. Leave ordinary reconciliation guards intact.
-      const account = emergencyQuantClose && getExchangeType() === "okx" ? null : await client.getFuturesAccount();
+      const account = emergencyQuantClose && getExchangeType() === "okx" ? null : await client.getFuturesAccount().catch(() => null);
       const totalBalance = account?.total == null ? null
         : Number.parseFloat(account.total) + Number.parseFloat(account.unrealisedPnl || "0");
       const legacyIntent = legacyClose ? (await pendingQuantOrders(dbClient, symbol)).find(intent => intent.client_order_id === quantCloseIntentId) : undefined;
@@ -5693,7 +5695,15 @@ export const closePositionTool = createTool({
       };
       if (quantCloseIntentId && !legacySettlement) {
         try { await ensureNativeProtection(dbClient, client); }
-        catch (error) { await latchAccountHalt(dbClient, `quant_close_protection:${symbol}:${String(error)}`, true); }
+        catch (error) {
+          const isTransientRead = error instanceof ExchangeReadUnavailableError ||
+            (error instanceof NativeProtectionError && error.kind === "exchange_read_unavailable");
+          if (!isTransientRead) {
+            await latchAccountHalt(dbClient, `quant_close_protection:${symbol}:${String(error)}`, true);
+          } else {
+            logger.warn({ symbol, err: String(error) }, "量化平仓后原生保护同步遇瞬时只读抖动，交由后台巡检补同步");
+          }
+        }
         await updateQuantOrder(dbClient, quantCloseIntentId, "completed", String(order.id));
       } else if (legacySettlement) {
         // 组合 AI / 4H / 手动 / 扫描器仓位平仓或减仓后立即同步交易所原生止损与止盈（非致命兜底）
@@ -5866,7 +5876,13 @@ export async function addPositionTool(params: {
       await updateQuantOrder(dbClient,pending.client_order_id,"uncertain",undefined,String(error));
       await latchAccountHalt(dbClient, `${accountingPending ? "add_accounting_failed" : "unknown_add_order"}:${symbol}:${additionIntentId}`).catch(e => logger.error("加仓熔断持久化失败", e));
       try {await ensureNativeProtection(dbClient,createExchangeClient());}
-      catch(protectionError) {await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);}
+      catch(protectionError) {
+        const isTransientRead = protectionError instanceof ExchangeReadUnavailableError ||
+          (protectionError instanceof NativeProtectionError && protectionError.kind === "exchange_read_unavailable");
+        if (!isTransientRead) {
+          await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);
+        }
+      }
     }
     return pending && pending.status!=="prepared"
       ? {success:false,state:"reconciling",reasonCode:"receipt_pending",message:"加仓成交待核验",orderIntentId:additionIntentId}

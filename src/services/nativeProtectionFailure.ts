@@ -32,8 +32,10 @@ export class NativeProtectionError extends Error {
 
 /** Preserve the first diagnostic for this halt; neither a retry nor success unlocks it. */
 export async function recordNativeProtectionFailure(db:Client,error:NativeProtectionError){
+  const isTransientRead = error.kind === "exchange_read_unavailable" &&
+    ["get_positions", "sync_position", "cleanup_stop"].includes(error.stage);
   let halt;
-  try{halt=await latchAccountHalt(db,"native_stop_verification_failed",false);}
+  try{halt=await latchAccountHalt(db,"native_stop_verification_failed",false,{transientRead:isTransientRead});}
   catch(haltError){throw new AggregateError([error,new Error(tradingErrorMessage(haltError))],`原生保护失败且账户暂停未落库: ${error.message}; ${tradingErrorMessage(haltError)}`);}
   const failedAt=new Date().toISOString();
   const failure={haltTriggeredAt:halt.initialTriggeredAt??halt.triggeredAt,failedAt,stage:error.stage,kind:error.kind,contract:error.contract,message:error.message};

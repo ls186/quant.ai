@@ -304,10 +304,12 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
       }
       lastError = err;
       if (attempt < maxRetries) {
+        const backoffMs = process.env.NODE_ENV === "test" ? 10 : 450 * (attempt + 1);
         logger.warn(
-          { symbol: input.symbol, positionUid: input.positionUid, attempt: attempt + 1, err: String(err) },
-          "原生止损安装首次失败，立即重试一次",
+          { symbol: input.symbol, positionUid: input.positionUid, attempt: attempt + 1, backoffMs, err: String(err) },
+          "原生止损安装首次失败，短暂退避后重试一次",
         );
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
       }
     }
   }
@@ -316,8 +318,8 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   const scopedFill = input.haltReason.startsWith("resting_fill_protection_failed:") &&
     quantEnvironment().exchange === "binance";
   // Native maintenance escalates confirmed coverage loss on the affected leg.
-  // An unrelated failure or ambiguous ownership must not start an account sweep.
-  await latchAccountHalt(input.db, input.haltReason, !scopedFill).catch((haltErr) => {
+  // Single-leg open protection failures must use closeScope="leg" so they never sweep unrelated healthy positions.
+  await latchAccountHalt(input.db, input.haltReason, !scopedFill, { closeScope: "leg" }).catch((haltErr) => {
     logger.error({ symbol: input.symbol, haltReason: input.haltReason, err: String(haltErr) }, "原生止损失败后持久化熔断异常");
   });
 
@@ -353,7 +355,7 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
       return { protected: false, retried: maxRetries > 0, emergencyClosed: true, error: errMsg };
     }
     const emergencyError = closeRes.message || "紧急平仓未确认成功";
-    await latchAccountHalt(input.db, `${input.haltReason}:emergency_close_unconfirmed`, true).catch(() => {});
+    await latchAccountHalt(input.db, `${input.haltReason}:emergency_close_unconfirmed`, true, { closeScope: "leg" }).catch(() => {});
     return {
       protected: false,
       retried: maxRetries > 0,

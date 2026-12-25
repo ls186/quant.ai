@@ -7,6 +7,13 @@ import { inspectExternalPoolClose } from "./externalCloseObservation";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { ensureNativeProtection } from "../services/nativeProtection";
+import { NativeProtectionError } from "../services/nativeProtectionFailure";
+import { ExchangeReadUnavailableError } from "../services/exchangeReadFailure";
+
+function isTransientProtectionReadError(error: unknown): boolean {
+  return error instanceof ExchangeReadUnavailableError ||
+    (error instanceof NativeProtectionError && error.kind === "exchange_read_unavailable");
+}
 import { latchAccountHalt } from "../services/accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { quantPositionSnapshot, restoreQuantPositionSnapshot } from "./positionSnapshot";
@@ -258,7 +265,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         await settleLegacyClose(db, client, intent, { id: orderId, quantity: parsed.filledSize,
           price: evidence.fillPrice, status: evidence.internalStatus });
         try { await ensureNativeProtection(db, client); }
-        catch (error) { await latchAccountHalt(db, `legacy_close_protection:${intent.symbol}:${String(error)}`, true); }
+        catch (error) {
+          if (!isTransientProtectionReadError(error)) {
+            await latchAccountHalt(db, `legacy_close_protection:${intent.symbol}:${String(error)}`, true);
+          }
+        }
         results.push({ id: intent.client_order_id, status: "completed" });
         continue;
       }
@@ -277,7 +288,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       if(context.multiTargetExit) {
         await settleMultiTargetPoolExit(db,client,intent,orderId,parsed.filledSize);
         try {await ensureNativeProtection(db,client);}
-        catch(error) {await latchAccountHalt(db,`multi_target_recovery_protection:${intent.symbol}:${String(error)}`,true);}
+        catch(error) {
+          if (!isTransientProtectionReadError(error)) {
+            await latchAccountHalt(db,`multi_target_recovery_protection:${intent.symbol}:${String(error)}`,true);
+          }
+        }
         await updateQuantOrder(db,intent.client_order_id,"completed",orderId);
         results.push({id:intent.client_order_id,status:"completed"});continue;
       }
@@ -290,7 +305,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         await settlePositionPoolClose(db, client, intent, orderId, parsed.filledSize);
         await finishActionIntent(db, context, "committed", orderId);
         try { await ensureNativeProtection(db, client); }
-        catch (error) { await latchAccountHalt(db, `pool_recovery_protection:${intent.symbol}:${String(error)}`, true); }
+        catch (error) {
+          if (!isTransientProtectionReadError(error)) {
+            await latchAccountHalt(db, `pool_recovery_protection:${intent.symbol}:${String(error)}`, true);
+          }
+        }
         await updateQuantOrder(db, intent.client_order_id, "completed", orderId);
         results.push({ id: intent.client_order_id, status: "completed" }); continue;
       }
@@ -324,7 +343,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       await finishActionIntent(db, context, "committed", orderId);
       await auditRecoveredOpen(db, intent, context, "opened", { success: true, orderId, positionUid: position.position_uid, size: parsed.filledSize });
       try { await ensureNativeProtection(db, client); }
-      catch (error) { await latchAccountHalt(db, `quant_recovery_protection:${intent.symbol}:${String(error)}`, true); }
+      catch (error) {
+        if (!isTransientProtectionReadError(error)) {
+          await latchAccountHalt(db, `quant_recovery_protection:${intent.symbol}:${String(error)}`, true);
+        }
+      }
       await updateQuantOrder(db, intent.client_order_id, "completed", orderId);
       results.push({ id: intent.client_order_id, status: "completed" });
     } catch (error) {
@@ -334,7 +357,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       // Even if order history lags, protect exchange-visible exposure using existing account hard stops.
       if (environmentValid) {
         try { await ensureNativeProtection(db, client); }
-        catch (protectionError) { await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true); }
+        catch (protectionError) {
+          if (!isTransientProtectionReadError(protectionError)) {
+            await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true);
+          }
+        }
       }
       results.push({ id: captured.client_order_id, status: "uncertain", reason });
     } finally { release(); }
