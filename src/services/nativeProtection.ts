@@ -393,8 +393,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         ({ positions, complete } = await readReductionPositions(client));
         break;
       } catch (error) {
-        if (!(error instanceof PositionSnapshotInvalidatedError) || attempt >= 2) throw error;
-        logger.info({ retry: attempt + 1 }, "下单使持仓快照失效，重新读取后核验原生止损");
+        if (!(error instanceof PositionSnapshotInvalidatedError) || attempt >= 4) throw error;
+        const waitMs = (process.env.NODE_ENV === "test" ? 20 : 120) * (attempt + 1);
+        logger.info({ retry: attempt + 1, waitMs }, "并发或下单使持仓快照失效，退避重读后核验原生止损");
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }
     // Validate the entire snapshot before any write or flat-position cleanup.

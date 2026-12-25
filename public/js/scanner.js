@@ -5685,8 +5685,15 @@ class ScannerManager {
 			this.renderSymbolFilter(this._symbolFilterConfig);
 			if (!crypto && panel.pendingObservations?.length) {
 				const target = panel.pendingTarget;
-				if (target && (target.scope !== p.scope || target.revision !== p.revision || target.expiresAt <= Date.now())) {
-					throw new Error('Observation expired or policy changed');
+				if (
+					target &&
+					!target.directCatalog &&
+					(target.scope !== p.scope || target.revision !== p.revision || target.expiresAt <= Date.now())
+				) {
+					const msg = window.QuantI18n
+						? window.QuantI18n.t('观察结果已过期或准入策略已变更，请刷新后重试')
+						: '观察结果已过期或准入策略已变更，请刷新后重试';
+					throw new Error(msg);
 				}
 				const fields = {observe:'symbol-observed', allow:'symbol-whitelist', deny:'symbol-blacklist'};
 				this.appendDraft(fields[target?.action] || 'symbol-observed', panel.pendingObservations);

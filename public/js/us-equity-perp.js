@@ -177,6 +177,18 @@
 		return "量化+AI 裁决";
 	}
 
+	function modelLabel(raw) {
+		const key = String(raw || "").trim();
+		const map = {
+			us_equity_quant_gate_hold: "量化闸门静默（$0 Token）",
+			us_equity_three_engine_hold: "三引擎持仓静默托管（$0 Token）",
+			us_equity_quant_only: "纯量化直通引擎",
+			deterministic: "确定性规则引擎",
+		};
+		if (!key) return t("确定性规则引擎");
+		return map[key] ? t(map[key]) : key;
+	}
+
 	function strategyLabel(id) {
 		const map = {
 			xsec_momentum: "横截面动量 (L3/S3)",
@@ -256,6 +268,21 @@
 			below_min_notional: "低于最小名义金额",
 			depth_insufficient: "盘口深度不足",
 			session_closed: "当前时段休市",
+			calendar_closed_or_unknown: "美股日历休市或未核验",
+			no_eligible_contracts: "无授权可交易标的",
+			budget_missing: "独立预算未配置",
+			outside_strategy_scope: "不在该策略标的池",
+			not_watchlisted: "未加入白名单",
+			macro_event_risk_block: "宏观事件静默窗口",
+			invalid_price: "行情价格无效",
+			invalid_margin: "开仓保证金无效",
+			max_leverage_exceeded: "超出杠杆上限",
+			symbol_budget_exceeded: "超出单标保证金上限",
+			total_budget_exceeded: "超出总保证金上限",
+			llm_confidence_too_low: "置信度低于门槛",
+			spread_required: "缺少买卖盘口价",
+			depth_required: "缺少盘口深度",
+			incomplete_rebalance: "样本不全暂停再平衡",
 			overnight_entries_disabled: "夜盘开仓已关闭",
 			pre_weekend_guard: "周五尾盘防跳空",
 			premarket_gate_paused: "盘前环境闸门暂停",
@@ -1474,7 +1501,7 @@
 						</span>
 						<span class="equity-refresh-meta" translate="no">${esc(fmtTime(cy.asOf))}</span>
 					</div>
-					<strong translate="no">${esc(plan.select ? `${plan.select.symbol} · ${plan.select.side.toUpperCase()}` : `${cy.executionMode} · ${cy.model || "deterministic"}`)}</strong>
+					<strong translate="no">${esc(plan.select ? `${plan.select.symbol} · ${plan.select.side.toUpperCase()}` : `${cy.executionMode} · ${modelLabel(cy.model)}`)}</strong>
 					<span class="equity-audit-row-rationale" translate="no">${esc(plan.rationale || cy.reason || "--")}</span>
 				</button>`;
 			})
@@ -1500,7 +1527,7 @@
 			<p class="equity-cycle-rationale" translate="no">${esc(plan.rationale || selected.reason || "--")}</p>
 			${plan.waitFor ? `<div class="equity-cycle-meta"><span>${esc(t("观察条件："))}<span translate="no">${esc(plan.waitFor)}</span></span></div>` : ""}
 			<div class="equity-cycle-meta" style="margin:8px 0 12px;">
-				<span>${esc(t("模型："))}<span translate="no">${esc(selected.model || "deterministic")}</span></span>
+				<span>${esc(t("模型："))}<span translate="no">${esc(modelLabel(selected.model))}</span></span>
 				<span>${esc(t("耗时："))}<span translate="no">${esc(latency)}</span></span>
 				<span>Tokens: <span translate="no">${esc(tokens)}</span></span>
 				<span>${esc(t("模式："))}<span translate="no">${esc(selected.executionMode)}</span></span>
@@ -1808,7 +1835,7 @@
 						<p class="equity-cycle-rationale" translate="no">${esc(plan.rationale || cycle.reason || "--")}</p>
 						${plan.waitFor ? `<div class="equity-cycle-meta"><span>${esc(t("观察条件："))}<span translate="no">${esc(plan.waitFor)}</span></span></div>` : ""}
 						<div class="equity-cycle-meta">
-							<span>${esc(t("模型："))}<span translate="no">${esc(cycle.model || "deterministic")}</span></span>
+							<span>${esc(t("模型："))}<span translate="no">${esc(modelLabel(cycle.model))}</span></span>
 							<span>${esc(t("耗时："))}<span translate="no">${esc(latency)}</span></span>
 							${tokens ? `<span translate="no">${esc(tokens)}</span>` : ""}
 							<span>${esc(t("模式："))}<span translate="no">${esc(cycle.executionMode)}</span></span>
@@ -2792,7 +2819,7 @@
 			const radarAllowBtn = event.target.closest("[data-radar-allow-base]");
 			if (radarAllowBtn) {
 				event.stopPropagation();
-				openEquityPolicy([radarAllowBtn.dataset.radarAllowBase], { action: "allow" });
+				openEquityPolicy([radarAllowBtn.dataset.radarAllowBase], { action: "allow", directCatalog: true });
 				return;
 			}
 			const auditChipBtn = event.target.closest("[data-equity-audit-status]");
