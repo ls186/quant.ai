@@ -6315,7 +6315,7 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    margin: -4px 0 10px;
+    margin: 4px 0 10px;
 }
 .portfolio-asset-pill {
     box-sizing: border-box;

@@ -1656,7 +1656,9 @@ class TradingMonitor {
                 }
                 const lastClose = normCandles.length ? normCandles[normCandles.length - 1].close : (obData?.lastPrice || obData?.markPrice || 0);
                 if (lastClose > 0) {
-                    this.tradeSymbolCatalog.equityPrices.set(symbol, lastClose);
+                    if (this.tradeSymbolCatalog?.equityPrices && typeof this.tradeSymbolCatalog.equityPrices === 'object') {
+                        this.tradeSymbolCatalog.equityPrices[symbol] = lastClose;
+                    }
                     window.ManualOpenDrawer?.syncLivePrice?.();
                 }
                 this.updateChartPosition();
