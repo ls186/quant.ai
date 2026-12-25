@@ -340,7 +340,43 @@ export class SignalAggregator {
         structureEntry({...originalCandidate,filterResults:evidence.conflict ? originalCandidate.filterResults : evidence.usable});
       if (structure) shadowRules.structureEntry = {...structure.rule,
         indicatorsReady:projectIndicatorCandidate(originalCandidate,originalCandidate.timestamp).status==="ready"};
-      if (!evidence.eligible) {
+      // Major-only strong-trend RSI 75->85 buffer:
+      // Keep strict g2_rsi_conflict_v1 veto for all non-majors (shadow data shows negative expectancy on alts).
+      // Only for major crypto symbols with confirmed strong-trend MA alignment (>=80) + breakout/trend structure
+      // and RSI still inside the relaxed 85/15 strong-trend ceiling, downgrade opposing rsi_extreme from a hard
+      // direction conflict so downstream antiChase & forward evaluation can judge it cleanly.
+      const majorTrendRsiBuffer = (() => {
+        if (
+          !evidence.conflict ||
+          !structure?.rule?.conflict ||
+          !structure.rule.eligible ||
+          !structure.rule.side ||
+          originalCandidate.marketData.assetClass === "tokenized_equity_spot" ||
+          getSymbolTier(originalCandidate.symbol) !== "major"
+        ) {
+          return null;
+        }
+        const side = structure.rule.side;
+        const qualified = structure.rule.qualified || [];
+        if (!qualified.includes("breakout") && !qualified.includes("trend")) return null;
+        const maRes = structure.evidence.usable.find((r) => r.filterId === "ma_alignment");
+        const maScore = Number(maRes?.score ?? 0);
+        if (!maRes || maScore < 80 || directionFromFilterMetadata("ma_alignment", maRes.metadata) !== side) {
+          return null;
+        }
+        const rsiRes = originalCandidate.filterResults.find((r) => r.filterId === "rsi_extreme" && r.matched);
+        if (typeof rsiRes?.metadata?.rsi !== "number" || !Number.isFinite(rsiRes.metadata.rsi)) return null;
+        const rsiVal = rsiRes.metadata.rsi;
+        const relaxedMax = Math.min(100, Number(rsiRes?.metadata?.rsiSellZone ?? 75) + 10);
+        const relaxedMin = Math.max(0, Number(rsiRes?.metadata?.rsiBuyZone ?? 25) - 10);
+        if (side === "long" && rsiVal > relaxedMax) return null;
+        if (side === "short" && rsiVal < relaxedMin) return null;
+        return { applied: true, side, rsi: rsiVal, maScore, relaxedMax, relaxedMin };
+      })();
+      if (majorTrendRsiBuffer) {
+        shadowRules.majorTrendRsiBuffer = majorTrendRsiBuffer;
+      }
+      if (!evidence.eligible && !majorTrendRsiBuffer) {
         trace.finish("reject", evidence.conflict ? "opposing_direction_evidence" : "insufficient_direction_evidence");
         if (directionMode === 'shadow' && v2.eligible && shadowRules.directionV2)
           Object.assign(shadowRules.directionV2 as Record<string, unknown>,
@@ -352,7 +388,7 @@ export class SignalAggregator {
           metadata: { gateShadow, v2:v2Summary, long: legacyEvidence.long.map(r => r.filterId), short: legacyEvidence.short.map(r => r.filterId), neutral: legacyEvidence.neutral.map(r => r.filterId) } });
         continue;
       }
-      if (structure && (!structure.rule.eligible || structure.rule.conflict)) {
+      if (structure && (!structure.rule.eligible || (structure.rule.conflict && !majorTrendRsiBuffer))) {
         trace.finish("reject", "structure_unconfirmed");
         void recordScannerGateEvent({stage:"aggregator", gateId:"structure_entry", action:"block",
           reasonCode:"structure_unconfirmed", riskFamilies:["signal_quality"], symbol:originalCandidate.symbol,

@@ -3,6 +3,7 @@ import { candleOpenTimeMs } from "../utils/candleTiming";
 import { signalLifetime, type SignalBatch, type BridgeEvidence } from "../scanner/portfolioSignals";
 import { alignOrderPrice } from "../utils/orderUtils";
 import { quantCorrelation } from "../quant/correlation";
+import { getSymbolTier } from "../scanner/utils/symbolTier";
 import { computeTradeflowFeatures } from "../quant/tradeflowFeatures";
 import { computeDynamicVolumeProfile } from "../quant/volumeProfile";
 import type { OptionsMacroContext } from "../services/optionsMacroService";
@@ -465,20 +466,31 @@ export async function buildPortfolioSnapshot(
 			reject("wait_scope");
 			continue;
 		}
-		const structuralRaw = long ? f.low12 : f.high12;
-		// Enforce a structural stop floor of max(1.8x ATR, min(3.5x ATR, 1.5%)) so crypto entries
-		// never mount paper-thin 0.5%-1.1% stops that get wicked out by routine 1H noise,
-		// while still scaling cleanly on low-volatility regimes.
 		const minStopDist = Math.max(1.8 * f.atr, Math.min(3.5 * f.atr, entry * 0.015));
-		const flooredRaw = long
-			? Math.min(structuralRaw, entry - minStopDist)
-			: Math.max(structuralRaw, entry + minStopDist);
-		const stop = alignOrderPrice(
-			flooredRaw,
-			m.tick,
-			long ? "up" : "down",
-		);
-		const distance = (entry - stop) * (long ? 1 : -1);
+		const computeStopCandidate = (rawAnchor: number) => {
+			const floored = long
+				? Math.min(rawAnchor, entry - minStopDist)
+				: Math.max(rawAnchor, entry + minStopDist);
+			const aligned = alignOrderPrice(floored, m.tick, long ? "up" : "down");
+			const dist = (entry - aligned) * (long ? 1 : -1);
+			return { stop: aligned, distance: dist };
+		};
+		let chosenStop = computeStopCandidate(long ? f.low12 : f.high12);
+		// Secondary 6H raised/lowered structure fallback: after a V-bottom impulse rally where low12/high12
+		// is > 4.5*ATR away, allow the recent 6H consolidation base (f.low/f.high) if it forms a strictly
+		// raised higher-low (long) or lower-high (short) on the trend-support side of EMA20 within [minStopDist, 4.5*ATR].
+		if (chosenStop.distance > 4.5 * f.atr) {
+			const hasRaisedBase = long
+				? f.low > f.low12 && entry >= f.ema20
+				: f.high < f.high12 && entry <= f.ema20;
+			if (hasRaisedBase) {
+				const secondary = computeStopCandidate(long ? f.low : f.high);
+				if (secondary.distance > 0 && secondary.distance <= 4.5 * f.atr) {
+					chosenStop = secondary;
+				}
+			}
+		}
+		const { stop, distance } = chosenStop;
 		if (!(distance > 0 && distance <= 4.5 * f.atr)) {
 			reject("structure");
 			continue;
@@ -526,16 +538,22 @@ export async function buildPortfolioSnapshot(
 				: undefined;
 		const fundingScoreMult =
 			adverseFundingBps !== undefined ? PORTFOLIO_WARN_FUNDING_SCORE_MULT : 1;
+		const rawAbs = dirSign * f.return24h;
 		const rawRel = dirSign * (f.return24h - (btc?.return24h ?? 0));
-		const atrPct = f.atr / Math.max(f.last, 1e-9);
-		const volNormRel = rawRel / Math.max(atrPct, 0.005);
+		const atrPct = Math.max(f.atr / Math.max(f.last, 1e-9), 0.005);
+		const volNormAbs = rawAbs / atrPct;
+		const volNormRel = rawRel / atrPct;
+		// Blend absolute volatility-normalized trend strength (65%) with BTC-relative strength (35%),
+		// and use pure absolute trend strength for BTC itself so BTC and BTC-led majors are never zeroed or penalized negative.
+		const trendStrength =
+			m.symbol === "BTC" ? volNormAbs : 0.65 * volNormAbs + 0.35 * volNormRel;
 		const extPenalty = 1 / (1 + Math.max(0, extAtr - 0.5) * 0.5);
 		const htfScoreMult = gtxOnly ? PORTFOLIO_HTF_CAUTION_SCORE_MULT : 1;
 		const score = signal
 			? (signal.score / 100) * fundingScoreMult
-			: volNormRel > 0
-				? volNormRel * extPenalty * htfScoreMult * fundingScoreMult
-				: volNormRel;
+			: trendStrength > 0
+				? trendStrength * extPenalty * htfScoreMult * fundingScoreMult
+				: trendStrength;
 		const id = digest([cycle, m.symbol, side, f.hourlyHash, entry, stop]).slice(
 			0,
 			24,
@@ -576,13 +594,22 @@ export async function buildPortfolioSnapshot(
 			a.quote.spreadBps - b.quote.spreadBps ||
 			bySymbol(a.quote, b.quote),
 	);
+	const isMajorEntry = (c: { quote: { symbol: string } }) =>
+		getSymbolTier(c.quote.symbol) === "major";
 	// Check the next ranked names too, so a rejected leader cannot consume a shortlist slot.
-	// Bound I/O to six per side and six concurrent reads, preserving deterministic ranking.
+	// Bound I/O to six per side and six concurrent reads, preserving deterministic ranking,
+	// while reserving 1 slot per side for the top eligible major symbol so BTC/ETH/SOL/BNB are never crowded out.
 	if (marketGate && policy.mode === "execute" && !blocks.size) {
 		const eligible = entries.filter((c) => c.budget.ok);
-		const pool = (["long", "short"] as const).flatMap((side) =>
-			eligible.filter((c) => c.quote.side === side).slice(0, 6),
-		);
+		const pool = (["long", "short"] as const).flatMap((side) => {
+			const sideEligible = eligible.filter((c) => c.quote.side === side);
+			const top = sideEligible.slice(0, 6);
+			if (top.length === 6 && !top.some(isMajorEntry)) {
+				const topMajor = sideEligible.slice(6).find((c) => isMajorEntry(c) && c.score > 0);
+				if (topMajor && !top[5].signalId) top[5] = topMajor;
+			}
+			return top;
+		});
 		const reasons = new Map<string, string | null>();
 		for (let start = 0; start < pool.length; start += 6) {
 			await Promise.all(
@@ -631,11 +658,22 @@ export async function buildPortfolioSnapshot(
 			);
 			if (corr.members.length === 1) chosen.push(c);
 		}
-		for (const c of ranked)
-			if (!chosen.includes(c)) {
-				if (chosen.length < 3) chosen.push(c);
-				else excluded.push({ symbol: c.quote.symbol, reason: "shortlist" });
+		for (const c of ranked) {
+			if (!chosen.includes(c) && chosen.length < 3) chosen.push(c);
+		}
+		// Reserve 1 shortlist slot for the highest-scoring eligible major symbol if none made the top 3
+		// (only replacing a non-signal 3rd slot, never relaxing any risk or budget rule).
+		if (chosen.length === 3 && !chosen.some(isMajorEntry)) {
+			const topMajor = ranked.find((c) => !chosen.includes(c) && isMajorEntry(c) && c.score > 0);
+			if (topMajor && !chosen[2].signalId) {
+				chosen[2] = topMajor;
 			}
+		}
+		for (const c of ranked) {
+			if (!chosen.includes(c)) {
+				excluded.push({ symbol: c.quote.symbol, reason: "shortlist" });
+			}
+		}
 		candidates.push(...chosen);
 	}
 	const marketBySymbol = new Map(markets.map((m) => [m.symbol, m]));
