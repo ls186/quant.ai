@@ -111,6 +111,7 @@ export const safetySuites = {
     'scannerIndicatorAndGateSlim.test.ts',
     'executionVolumeRollover.test.ts',
     'provisionalRestingStopRace.test.ts',
+    'nonAtomicStopHaltHardening.test.ts',
   ],
   migration: [
     'partialEntryFees.test.ts',

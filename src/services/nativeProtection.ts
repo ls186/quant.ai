@@ -102,13 +102,26 @@ async function reverseSyncExchangeStopToLocal(
   }
 }
 
-async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
-  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<{ price: number; exactMatch: boolean; tick: number }> {
+function readNativeStopAnchorEntryPrice(rawIntentNote: unknown): number | null {
+  if (!rawIntentNote) return null;
+  try {
+    const parsed = typeof rawIntentNote === "string" ? JSON.parse(rawIntentNote) : rawIntentNote;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const anchor = Number((parsed as Record<string, unknown>).nativeStopAnchorEntryPrice);
+      if (Number.isFinite(anchor) && anchor > 0) return anchor;
+    }
+  } catch {}
+  return null;
+}
+
+async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeClient, "getContractInfo" | "amendProtectiveStop">,
+  position: any, side: "long" | "short", rows: Array<Record<string, any>>,
+  options?: { hasExistingTrackedStop?: boolean }): Promise<{ price: number; exactMatch: boolean; tick: number }> {
   const globalStop = Number(process.env.EXTREME_STOP_LOSS_PERCENT || -30);
   if (!Number.isFinite(globalStop) || globalStop >= 0) throw new Error("极端止损参数无效");
+  const contract = String(position.contract);
   if (!rows.length && quantEnvironment().exchange === "binance") {
     // A fill can reach positionRisk while its durable opening intent still owns the accounting.
-    const contract = String(position.contract);
     const intents = (await pendingQuantOrders(db, contract.replace(/_USDT$/, "")))
       .filter(intent => intent.action === "open" && intent.status !== "prepared" &&
         intent.environment === quantEnvironment().id);
@@ -132,49 +145,52 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
           intent_note: JSON.stringify({ multiQuant: { exitPolicy: policy } }) }];
       }
     }
-    // Also check active position_cycle opening candidates so background protection never places a loose globalStop
-    // before openPositionTool finishes inserting the medium_term/long_term local position row.
-    if (!rows.length) {
-      const symbol = contract.replace(/_USDT$/, "");
-      const hasTable = (await db.execute("PRAGMA table_info(position_cycle_candidates)")).rows.some(r => r.name === "execution_context");
-      if (hasTable) {
-        const candidates = (await db.execute({
-          sql: `SELECT execution_context, execution_environment FROM position_cycle_candidates
-                WHERE status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL AND claim_token<>''
-                  AND execution_context IS NOT NULL AND symbol=?`,
-          args: [symbol],
-        })).rows;
-        const size = Math.abs(Number(position.size));
-        const leverage = Number(position.leverage);
-        const entry = Number(position.entryPrice);
-        const envId = quantEnvironment().id;
-        const matched: Array<{ riskProfile: string; exitRisk?: ReturnType<typeof validateCycleExitRisk> }> = [];
-        for (const candidate of candidates as any[]) {
-          try {
-            const savedEnv = candidate.execution_environment ? JSON.parse(String(candidate.execution_environment)) : null;
-            if (savedEnv?.id && savedEnv.id !== envId) continue;
-            const ctx = JSON.parse(String(candidate.execution_context));
-            const req = ctx?.request;
-            const openPlan = ctx?.openPlan;
-            if (!req || !openPlan || req.contract !== contract || req.reduceOnly === true) continue;
-            if (typeof req.size !== "number" || !Number.isFinite(req.size)) continue;
-            if (req.size * (side === "long" ? 1 : -1) < size - 1e-8 || size <= 0) continue;
-            if (ctx.leverage !== leverage || !(leverage > 0) || !(entry > 0)) continue;
-            const riskProfile = String(openPlan.riskProfile || "");
-            if (!["medium_term", "long_term"].includes(riskProfile)) continue;
-            const exitRisk = openPlan.exitRisk ? validateCycleExitRisk(openPlan.exitRisk, riskProfile) : undefined;
-            matched.push({ riskProfile, exitRisk });
-          } catch {}
-        }
-        if (matched.length === 1) {
-          rows = [{
-            entry_price: entry,
-            leverage,
-            risk_profile: matched[0].riskProfile,
-            opened_strategy: "position_cycle:provisional",
-            provisionalCycleExitRisk: matched[0].exitRisk,
-          }];
-        }
+  }
+  // Also check active position_cycle opening candidates (all venues, scoped by environment id) so background
+  // protection never places a loose globalStop before openPositionTool finishes inserting the local position row.
+  if (!rows.length) {
+    const symbol = contract.replace(/_USDT$/, "");
+    const hasTable = (await db.execute("PRAGMA table_info(position_cycle_candidates)")).rows.some(r => r.name === "execution_context");
+    if (hasTable) {
+      const candidates = (await db.execute({
+        sql: `SELECT execution_context, execution_environment FROM position_cycle_candidates
+              WHERE status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL AND claim_token<>''
+                AND execution_context IS NOT NULL AND symbol=?`,
+        args: [symbol],
+      })).rows;
+      const size = Math.abs(Number(position.size));
+      const leverage = Number(position.leverage);
+      const entry = Number(position.entryPrice);
+      const envId = quantEnvironment().id;
+      const matched: Array<{ riskProfile: string; exitRisk?: ReturnType<typeof validateCycleExitRisk>; stopPrice?: number }> = [];
+      for (const candidate of candidates as any[]) {
+        try {
+          const savedEnv = candidate.execution_environment ? JSON.parse(String(candidate.execution_environment)) : null;
+          if (savedEnv?.id && savedEnv.id !== envId) continue;
+          const ctx = JSON.parse(String(candidate.execution_context));
+          const req = ctx?.request;
+          const openPlan = ctx?.openPlan;
+          if (!req || !openPlan || req.contract !== contract || req.reduceOnly === true) continue;
+          if (typeof req.size !== "number" || !Number.isFinite(req.size)) continue;
+          if (req.size * (side === "long" ? 1 : -1) < size - 1e-8 || size <= 0) continue;
+          if (ctx.leverage !== leverage || !(leverage > 0) || !(entry > 0)) continue;
+          const riskProfile = String(openPlan.riskProfile || "");
+          if (!["medium_term", "long_term"].includes(riskProfile)) continue;
+          const exitRisk = openPlan.exitRisk ? validateCycleExitRisk(openPlan.exitRisk, riskProfile) : undefined;
+          const rawStop = Number(openPlan.stopPrice);
+          const stopPrice = Number.isFinite(rawStop) && rawStop > 0 ? rawStop : undefined;
+          matched.push({ riskProfile, exitRisk, stopPrice });
+        } catch {}
+      }
+      if (matched.length === 1) {
+        rows = [{
+          entry_price: entry,
+          leverage,
+          risk_profile: matched[0].riskProfile,
+          stop_loss: matched[0].stopPrice,
+          opened_strategy: "position_cycle:provisional",
+          provisionalCycleExitRisk: matched[0].exitRisk,
+        }];
       }
     }
   }
@@ -209,6 +225,8 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
       }];
     }
   }
+  const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+  const allowOptionalLocalTightening = supportsAtomicAmend || !options?.hasExistingTrackedStop;
   let hasManualDashboardStop = false;
   const levels = await Promise.all(rows.map(async row => {
     // 仪表盘高危确认后的人工止损拥有最高优先级，允许收紧也允许显式放宽，同时不回退已被后台追踪进一步收紧的止损。
@@ -220,16 +238,25 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
     const cycleRisk = row.provisionalCycleExitRisk ?? await readPositionCycleExitRisk(db, row);
     const roi = Math.max(cycleRisk?.extremeRoiPercent ?? -Infinity,
       getPositionExtremeStopLossPercent(normalizePositionRiskProfile(row.risk_profile), globalStop));
-    const price = Number(row.entry_price) * (1 + (side === "long" ? 1 : -1) * roi / (100 * Number(row.leverage)));
+    const rawEntry = Number(row.entry_price);
+    const anchorEntry = !supportsAtomicAmend ? readNativeStopAnchorEntryPrice(row.intent_note) : null;
+    const disasterEntry =
+      anchorEntry !== null && Number.isFinite(rawEntry) && rawEntry > 0
+        ? side === "long"
+          ? Math.min(rawEntry, anchorEntry)
+          : Math.max(rawEntry, anchorEntry)
+        : rawEntry;
+    const price = disasterEntry * (1 + (side === "long" ? 1 : -1) * roi / (100 * Number(row.leverage)));
     const policy = String(row.opened_strategy || "").startsWith("multi_quant:") ? readQuantExitPolicy(row.intent_note) : undefined;
     let tightened = policy ? (side === "long" ? Math.max(price, policy.stopPrice) : Math.min(price, policy.stopPrice)) : price;
     if (row.opened_strategy === "portfolio" || row.opened_strategy === "llm_resting_limit") {
       const stop = Number(row.stop_loss);
       if (!Number.isFinite(stop) || stop <= 0) throw new Error("缺少已核定的结构止损价");
       tightened = side === "long" ? Math.max(tightened, stop) : Math.min(tightened, stop);
-    } else {
-      // 4H 中长线趋势及普通加密仓位（含加仓保本重锚、TP1 保本或人工收紧后的本地 stop_loss）：
-      // 若本地 stop_loss 比灾难保护位更紧且距标记价留有 >=0.3% 安全缓冲，则单向收紧交易所原生止损。
+    } else if (allowOptionalLocalTightening) {
+      // 4H 中长线趋势及普通加密仓位：首次挂单或在支持原子改价的交易所上，
+      // 若本地 stop_loss 比灾难保护位更紧且距标记价留有 >=0.3% 安全缓冲，则单向收紧交易所原生止损；
+      // 不支持原子改价且已存在追踪原生止损时，避免因 safeFromMark 随价格波动翻转而触发非原子改价熔断。
       const localStop = Number(row.stop_loss);
       const mark = Number(position.markPrice || position.lastPrice || 0);
       const hasMark = Number.isFinite(mark) && mark > 0;
@@ -252,9 +279,10 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
 }
 
 /** Shared by maintenance and read-only halt recovery; never trust a saved stop price alone. */
-export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExchangeClient, "getContractInfo">,
-  position: any, side: "long" | "short", rows: Array<Record<string, any>>): Promise<number> {
-  return (await getRequiredNativeStopTarget(db, client, position, side, rows)).price;
+export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExchangeClient, "getContractInfo" | "amendProtectiveStop">,
+  position: any, side: "long" | "short", rows: Array<Record<string, any>>,
+  options?: { hasExistingTrackedStop?: boolean }): Promise<number> {
+  return (await getRequiredNativeStopTarget(db, client, position, side, rows, options)).price;
 }
 
 type ProtectionOptions = {
@@ -513,9 +541,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       }
       await assertNativeProtectionPointers(db, environment, { contract, side });
       if (opening && checkedRows.length) throw new Error("同侧仓位已有本地归属，不能按单笔成交调整全仓止损");
+      const hasExistingTrackedStop = Boolean(!client.amendProtectiveStop && state.id && !state.cleanupPending && !state.pending);
       const target = opening
         ? { price: alignContractPrice(opening.stopPrice, await client.getContractInfo(contract), side === "long" ? "up" : "down"), exactMatch: false, tick: 0 }
-        : await readWithTransientRetry(() => getRequiredNativeStopTarget(db, client, position, side, rows.rows));
+        : await readWithTransientRetry(() => getRequiredNativeStopTarget(db, client, position, side, rows.rows, { hasExistingTrackedStop }));
       const price = target.price;
       const matchesTarget = (stop: ProtectiveStopDetails | null, expectedPrice = price) => {
         if (!protectiveStopMatches(stop, { contract, side, price: expectedPrice })) return false;

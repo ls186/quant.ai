@@ -1,6 +1,7 @@
 import { stampTradeAttribution } from "../services/tradeSourceAttribution";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
+import { writeTightenedSoftStopNote } from "./softStop";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
 import { assertQuantEnvironment } from "./environment";
 import { isMultiQuantPosition } from "./executionContext";
@@ -275,20 +276,66 @@ export async function settlePositionAddition(
 				],
 			});
 			const curStopNum = Number(position.stop_loss ?? 0);
-			const nextStopLoss: number | null =
+			const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+			const wantsTightenStop =
 				plan.tightenStopLoss !== undefined &&
 				Number.isFinite(plan.tightenStopLoss) &&
 				plan.tightenStopLoss > 0 &&
 				(!(curStopNum > 0) ||
 					(plan.pool.side === "long"
 						? plan.tightenStopLoss >= curStopNum - 1e-8
-						: plan.tightenStopLoss <= curStopNum + 1e-8))
-					? plan.tightenStopLoss
+						: plan.tightenStopLoss <= curStopNum + 1e-8));
+			const deferTightenToSoft =
+				!supportsAtomicAmend && wantsTightenStop && curStopNum > 0;
+			const nextStopLoss: number | null =
+				wantsTightenStop && !deferTightenToSoft
+					? plan.tightenStopLoss!
 					: Number.isFinite(curStopNum) && curStopNum > 0
 						? curStopNum
 						: null;
+
+			// 在不支持原子改价的交易所（Binance / Gate.io）上，盈利加仓会抬高多单均价（或拉低空单均价），
+			// 保留初始入场灾备锚点供 nativeProtection 避免仅因均价顺向漂移强迫非原子改价触发熔断。
+			let nextIntentNote: string | null | undefined =
+				position.intent_note === undefined ? null : (position.intent_note as string | null);
+			const favorableEntryShift =
+				plan.pool.side === "long"
+					? nextEntry > member.entryPrice + 1e-12
+					: nextEntry < member.entryPrice - 1e-12;
+			if (!supportsAtomicAmend && favorableEntryShift && member.entryPrice > 0) {
+				let noteObj: Record<string, unknown> = {};
+				try {
+					if (nextIntentNote && typeof nextIntentNote === "string") {
+						const parsed = JSON.parse(nextIntentNote);
+						if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+							noteObj = { ...(parsed as Record<string, unknown>) };
+						} else {
+							noteObj = { legacyIntentNote: nextIntentNote };
+						}
+					}
+				} catch {
+					noteObj = { legacyIntentNote: String(nextIntentNote) };
+				}
+				const prevAnchor = Number(noteObj.nativeStopAnchorEntryPrice);
+				const anchor =
+					Number.isFinite(prevAnchor) && prevAnchor > 0
+						? plan.pool.side === "long"
+							? Math.min(prevAnchor, member.entryPrice)
+							: Math.max(prevAnchor, member.entryPrice)
+						: member.entryPrice;
+				noteObj.nativeStopAnchorEntryPrice = anchor;
+				nextIntentNote = JSON.stringify(noteObj);
+			}
+			if (deferTightenToSoft && plan.tightenStopLoss !== undefined) {
+				nextIntentNote = writeTightenedSoftStopNote(
+					nextIntentNote,
+					plan.pool.side,
+					plan.tightenStopLoss,
+					plan.reason || "position_add_tighten",
+				);
+			}
 			await tx.execute({
-				sql: "UPDATE positions SET quantity=?,entry_price=?,current_price=?,last_add_price=?,breakeven_reanchor_flag=1,pyramid_layer_index=?,partial_close_percentage=?,stop_loss=? WHERE position_uid=?",
+				sql: "UPDATE positions SET quantity=?,entry_price=?,current_price=?,last_add_price=?,breakeven_reanchor_flag=1,pyramid_layer_index=?,partial_close_percentage=?,stop_loss=?,intent_note=? WHERE position_uid=?",
 				args: [
 					nextQuantity,
 					nextEntry,
@@ -297,6 +344,7 @@ export async function settlePositionAddition(
 					nextLayer,
 					closedPercent,
 					nextStopLoss,
+					nextIntentNote ?? null,
 					String(position.position_uid),
 				],
 			});

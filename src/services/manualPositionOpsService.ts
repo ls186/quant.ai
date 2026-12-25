@@ -31,6 +31,7 @@ import {
 } from "./restingLimitOrderService";
 import { closePositionTool, preTradeRiskCheck } from "../tools/trading/tradeExecution";
 import { tradeExitContext } from "../quant/exitContext";
+import { writeTightenedSoftStopNote } from "../quant/softStop";
 import { nativeProtectionView } from "./nativeProtectionView";
 import { protectiveStopMatches } from "./protectiveStopDetails";
 import { quantEnvironment } from "../quant/environment";
@@ -338,6 +339,38 @@ export async function updateCryptoPositionProtection(
     );
     const pauseAutoManage =
       typeof params.pauseAutoManage === "boolean" ? params.pauseAutoManage : existingPause;
+
+    // 针对不支持原子改价的交易所（Binance / Gate.io），当用户手动收紧止损或一键保本且交易所已有活跃全仓原生止损时，
+    // 采用「软硬分层」：保留交易所原灾备硬止损避免触发非原子改价熔断，同时写入本地高频 softStop 立即生效。
+    const supportsAtomicAmend = typeof client.amendProtectiveStop === "function";
+    const stopTol = Math.max(tickSize * 0.49, alignedStop * Number.EPSILON * 4);
+    let activeNativeStop: { id: string; triggerPrice: number } | null = null;
+    if (!supportsAtomicAmend && typeof client.getProtectiveStop === "function") {
+      try {
+        const npKey = `${nativeProtectionPrefix}${contract}:${side}`;
+        const npRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [npKey] }).catch(() => ({ rows: [] as any[] }));
+        const npState = nativeProtectionView(npKey, npRow.rows[0]?.value, quantEnvironment().id);
+        const actual = npState ? await client.getProtectiveStop(contract, npState.id).catch(() => null) : null;
+        if (
+          actual &&
+          actual.active &&
+          actual.id === npState?.id &&
+          Number.isFinite(Number(actual.triggerPrice)) &&
+          Number(actual.triggerPrice) > 0 &&
+          protectiveStopMatches(actual, { contract, side, price: Number(actual.triggerPrice) })
+        ) {
+          activeNativeStop = { id: actual.id, triggerPrice: Number(actual.triggerPrice) };
+        }
+      } catch {}
+    }
+    const isTighteningAgainstNative =
+      activeNativeStop !== null &&
+      (side === "long"
+        ? alignedStop > activeNativeStop.triggerPrice + stopTol
+        : alignedStop < activeNativeStop.triggerPrice - stopTol);
+    const useLayeredSoftStop = !supportsAtomicAmend && activeNativeStop !== null && isTighteningAgainstNative;
+    const persistedHardStop = useLayeredSoftStop ? activeNativeStop!.triggerPrice : alignedStop;
+
     const nextNote: Record<string, any> = {
       ...note,
       ...(note.externalManual || String(row.source || "").trim().toLowerCase() === "exchange_manual"
@@ -352,7 +385,8 @@ export async function updateCryptoPositionProtection(
         : {}),
       manualProtection: {
         ...(note.manualProtection || {}),
-        stopLoss: alignedStop,
+        stopLoss: persistedHardStop,
+        ...(useLayeredSoftStop ? { softStopLoss: alignedStop } : {}),
         takeProfit: alignedTp,
         pauseAutoManage,
         source: "dashboard_manual",
@@ -374,13 +408,22 @@ export async function updateCryptoPositionProtection(
       if (isWideningStop) nextNote.midTermTrend4h.manualWidenedAt = nowIso;
     }
 
+    const finalNoteStr = useLayeredSoftStop
+      ? writeTightenedSoftStopNote(
+          JSON.stringify(nextNote),
+          side,
+          alignedStop,
+          params.moveToBreakeven ? "dashboard_manual_breakeven" : "dashboard_manual_tighten",
+        )
+      : JSON.stringify(nextNote);
+
     const updated = await db.execute({
       sql: "UPDATE positions SET stop_loss = ?, profit_target = ?, breakeven_reanchor_flag = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0",
       args: [
-        alignedStop,
+        persistedHardStop,
         alignedTp,
         params.moveToBreakeven ? 0 : Number(row.breakeven_reanchor_flag || 0),
-        JSON.stringify(nextNote),
+        finalNoteStr,
         params.positionUid,
       ],
     });
@@ -406,13 +449,14 @@ export async function updateCryptoPositionProtection(
         nativeStopOrderId = actual.id;
         exchangeStopPrice = actual.triggerPrice;
       }
-      const tol = Math.max(tickSize * 0.49, alignedStop * Number.EPSILON * 4);
+      const expectedNativeStop = persistedHardStop;
+      const tol = Math.max(tickSize * 0.49, expectedNativeStop * Number.EPSILON * 4);
       if (exchangeStopPrice === null) {
         nativeSynced = false;
-        nativeWarning ??= `未能确认交易所已生效原生止损单（目标价 ${alignedStop}），请立即核查`;
-      } else if (Math.abs(exchangeStopPrice - alignedStop) > tol) {
+        nativeWarning ??= `未能确认交易所已生效原生止损单（目标价 ${expectedNativeStop}），请立即核查`;
+      } else if (Math.abs(exchangeStopPrice - expectedNativeStop) > tol) {
         nativeSynced = false;
-        nativeWarning = `交易所实际止损价 (${exchangeStopPrice}) 与目标止损价 (${alignedStop}) 不一致，请立即核查`;
+        nativeWarning = `交易所实际止损价 (${exchangeStopPrice}) 与目标止损价 (${expectedNativeStop}) 不一致，请立即核查`;
       } else {
         nativeSynced = true;
       }
@@ -437,10 +481,12 @@ export async function updateCryptoPositionProtection(
     const result = {
       success: nativeSynced,
       localSaved: true,
+      layeredSoftStop: useLayeredSoftStop,
       positionUid: params.positionUid,
       symbol,
       side,
       stopLoss: alignedStop,
+      ...(useLayeredSoftStop ? { nativeStopPrice: persistedHardStop, softStopPrice: alignedStop } : {}),
       takeProfit: alignedTp,
       pauseAutoManage,
       nativeSynced,
@@ -452,7 +498,9 @@ export async function updateCryptoPositionProtection(
       ...(nativeWarning ? { nativeWarning } : {}),
       ...(nativeTpWarning ? { nativeTpWarning } : {}),
       message: nativeSynced
-        ? `已更新 ${symbol} 保护线（止损 ${alignedStop}${nativeStopOrderId ? ` #${nativeStopOrderId}` : ""}${tpDesc}）`
+        ? useLayeredSoftStop
+          ? `已更新 ${symbol} 软硬分层保护线（交易所保留原原生止损 ${persistedHardStop}${nativeStopOrderId ? ` #${nativeStopOrderId}` : ""}，本地高频软止损已收紧至 ${alignedStop}${tpDesc}）`
+          : `已更新 ${symbol} 保护线（止损 ${alignedStop}${nativeStopOrderId ? ` #${nativeStopOrderId}` : ""}${tpDesc}）`
         : `已更新 ${symbol} 本地保护线（止损 ${alignedStop}${tpDesc}），但交易所原生止损同步警告：${nativeWarning}`,
     };
     writeIdempotency(params.idempotencyKey, result);
