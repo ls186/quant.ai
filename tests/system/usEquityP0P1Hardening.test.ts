@@ -40,6 +40,7 @@ const { previewUsEquityBacktestApply, saveUsEquityBacktestRun } = await import(
 	"../../src/services/usEquityBacktestLabService"
 );
 const { buildUsEquityPerformanceReport } = await import("../../src/services/usEquityRadarService");
+const { computeTradingAnalytics } = await import("../../src/services/tradingAnalyticsService");
 const { quantDb } = await import("../../src/quant/storage");
 
 const tmpDir = mkdtempSync(join(tmpdir(), "us-equity-p0p1-"));
@@ -459,6 +460,41 @@ try {
 		assert.equal(perfDry.summary.netPnlUsdt, 11.8);
 		assert.equal(perfDry.summary.winRatePct, 100);
 		assert.equal(perfDry.calendarTrades[0].strategy, "xsec_momentum");
+
+		// 10. Plan A: Unified Analytics (computeTradingAnalytics) supports US Equity equityMode breakdown
+		const anlAll = await computeTradingAnalytics(db, {
+			assetClass: "us_equity",
+			equityMode: "all",
+			range: "all",
+		});
+		assert.equal(anlAll.summary.totalTrades, 2, "equityMode=all should include both dry_run and testnet closes");
+		assert.ok(Math.abs(anlAll.summary.netPnl - 6.6) < 1e-6);
+
+		const anlDry = await computeTradingAnalytics(db, {
+			assetClass: "us_equity",
+			equityMode: "dry_run",
+			range: "all",
+		});
+		assert.equal(anlDry.summary.totalTrades, 1, "equityMode=dry_run should isolate dry_run closes");
+		assert.ok(Math.abs(anlDry.summary.netPnl - 11.8) < 1e-6);
+
+		const anlTest = await computeTradingAnalytics(db, {
+			assetClass: "us_equity",
+			equityMode: "testnet",
+			range: "all",
+		});
+		assert.equal(anlTest.summary.totalTrades, 1, "equityMode=testnet should isolate testnet closes");
+		assert.ok(Math.abs(anlTest.summary.netPnl - -5.2) < 1e-6);
+
+		const anlDefault = await computeTradingAnalytics(db, {
+			assetClass: "us_equity",
+			range: "all",
+		});
+		assert.equal(
+			anlDefault.summary.totalTrades,
+			1,
+			"default equityMode (live_and_testnet) must remain backward-compatible and exclude dry_run",
+		);
 	} finally {
 		db.close();
 	}

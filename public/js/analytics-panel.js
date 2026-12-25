@@ -42,6 +42,7 @@
     const state = {
         range: '90d',
         assetClass: 'all',
+        equityMode: 'all', // 'all' | 'dry_run' | 'testnet' | 'live' (used when assetClass === 'us_equity')
         includeFunding: false,
         timeMode: 'weekday', // 'weekday' | 'hour'
         loading: false,
@@ -59,23 +60,10 @@
     function jumpToSymbolChart(symbol, assetClass) {
         const cleanSym = String(symbol || '').replace(/[_-]?USDT$/i, '').toUpperCase();
         if (!cleanSym) return;
-        if (assetClass === 'us_equity') {
-            const eqBtn = document.querySelector('.main-tab-btn[data-tab="tab-tokenized-equities"]');
-            if (eqBtn && eqBtn.style.display !== 'none') {
-                if (window.QuantUI?.AppNav?.go) {
-                    window.QuantUI.AppNav.go({ tab: 'tab-tokenized-equities' });
-                } else {
-                    eqBtn.click();
-                }
-                setTimeout(() => {
-                    if (typeof window.UsEquityPerp?.focusSymbol === 'function') {
-                        window.UsEquityPerp.focusSymbol(cleanSym);
-                    }
-                    const chartEl = document.getElementById('equity-kline-chart');
-                    chartEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-                }, 180);
-                return;
-            }
+        const isEq = assetClass === 'us_equity';
+        if (typeof window.monitor?.openTradeSymbol === 'function') {
+            window.monitor.openTradeSymbol(cleanSym, { isEquity: isEq });
+            return;
         }
         if (window.QuantUI?.AppNav?.go) {
             window.QuantUI.AppNav.go({ tab: 'tab-portfolio', symbol: cleanSym });
@@ -116,6 +104,12 @@
                             <button type="button" class="anl-seg-btn" data-anl-asset="all"></button>
                             <button type="button" class="anl-seg-btn" data-anl-asset="crypto"></button>
                             <button type="button" class="anl-seg-btn" data-anl-asset="us_equity"></button>
+                        </div>
+                        <div class="anl-seg" id="anl-eq-mode-seg" role="group" hidden>
+                            <button type="button" class="anl-seg-btn" data-anl-eqmode="all"></button>
+                            <button type="button" class="anl-seg-btn" data-anl-eqmode="dry_run"></button>
+                            <button type="button" class="anl-seg-btn" data-anl-eqmode="testnet"></button>
+                            <button type="button" class="anl-seg-btn" data-anl-eqmode="live"></button>
                         </div>
                         <label class="anl-toggle-pill" id="anl-funding-pill">
                             <input type="checkbox" id="anl-funding-toggle" />
@@ -206,6 +200,16 @@
                 }
             });
         });
+        root.querySelectorAll('[data-anl-eqmode]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const next = btn.getAttribute('data-anl-eqmode');
+                if (next && next !== state.equityMode) {
+                    state.equityMode = next;
+                    syncControlLabels();
+                    void refresh();
+                }
+            });
+        });
         const fundInput = document.getElementById('anl-funding-toggle');
         fundInput?.addEventListener('change', () => {
             state.includeFunding = Boolean(fundInput.checked);
@@ -267,7 +271,17 @@
 
         const fundPill = document.getElementById('anl-funding-pill');
         const fundInput = document.getElementById('anl-funding-toggle');
+        const eqModeSeg = document.getElementById('anl-eq-mode-seg');
         const eqOnly = state.assetClass === 'us_equity';
+        if (eqModeSeg) {
+            eqModeSeg.hidden = !eqOnly;
+            const modeLabels = { all: '全部口径', dry_run: '模拟演练', testnet: '测试网', live: '正式实盘' };
+            eqModeSeg.querySelectorAll('[data-anl-eqmode]').forEach((btn) => {
+                const k = btn.getAttribute('data-anl-eqmode');
+                btn.textContent = t(modeLabels[k] || k);
+                btn.classList.toggle('is-active', k === state.equityMode);
+            });
+        }
         if (fundPill) fundPill.classList.toggle('is-disabled', eqOnly);
         if (fundInput) {
             fundInput.disabled = eqOnly;
@@ -703,6 +717,9 @@
                 assetClass: state.assetClass,
                 includeFunding: state.includeFunding ? '1' : '0',
             });
+            if (state.assetClass === 'us_equity') {
+                params.set('equityMode', state.equityMode || 'all');
+            }
             const res = await fetch(`/api/analytics/overview?${params.toString()}`, {
                 headers: getAuthHeaders(),
             });
@@ -728,9 +745,25 @@
         if (state.initialized) renderAll();
     });
 
+    function openUsEquity(mode) {
+        if (!state.initialized) buildShell();
+        state.assetClass = 'us_equity';
+        if (mode && ['all', 'dry_run', 'testnet', 'live'].includes(mode)) {
+            state.equityMode = mode;
+        }
+        syncControlLabels();
+        if (window.QuantUI?.AppNav?.go) {
+            window.QuantUI.AppNav.go({ tab: 'tab-analytics' });
+        } else {
+            document.querySelector('.main-tab-btn[data-tab="tab-analytics"]')?.click();
+        }
+        return refresh();
+    }
+
     window.QuantAnalytics = {
         activate,
         refresh,
         jumpToSymbolChart,
+        openUsEquity,
     };
 })();

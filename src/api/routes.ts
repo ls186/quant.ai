@@ -6631,6 +6631,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const from = c.req.query("from") || undefined;
 			const to = c.req.query("to") || undefined;
 			const includeFunding = c.req.query("includeFunding") === "1" || c.req.query("includeFunding") === "true";
+			const equityMode = c.req.query("equityMode") || undefined;
 
 			const data = await computeTradingAnalytics(dbClient, {
 				assetClass,
@@ -6638,6 +6639,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				from,
 				to,
 				includeFunding,
+				equityMode,
 			});
 			c.header("Cache-Control", "no-store");
 			return c.json(data);

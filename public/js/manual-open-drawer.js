@@ -1168,10 +1168,16 @@
         $('mo-confirm-cancel')?.addEventListener('click', () => closeConfirmModal(false));
         $('mo-confirm-ok')?.addEventListener('click', () => closeConfirmModal(true));
 
-        // 持仓页/美股页快捷手动开仓入口按钮
+        // 持仓页/美股页快捷手动开仓入口按钮（自动识别加密或美股合约）
         $('portfolio-manual-open-btn')?.addEventListener('click', () => {
             const sym = window.monitor?.tradeChart?.symbol || $('trade-chart-symbol')?.value || 'BTC';
-            open({ symbol: sym, isEquity: false, chartHostKind: 'portfolio' });
+            const isEq = Boolean(window.monitor?.isUsEquityTradeSymbol?.(sym));
+            const cleanBase = String(sym || '').replace(/[_-]?USDT$/i, '').toUpperCase();
+            open({
+                symbol: isEq ? `${cleanBase}USDT` : sym,
+                isEquity: isEq,
+                chartHostKind: 'portfolio',
+            });
         });
 
         const syncPlaceholders = () => {

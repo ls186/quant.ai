@@ -33,11 +33,16 @@ class TradingMonitor {
         this.equityRange = '24h';
         this.showWalletBalanceCurve = false;
         this._walletSeriesPoints = [];
+        this._portfolioAssetFilter = 'all';
         this.tradeSymbolCatalog = {
             mode: 'whitelist',
             whitelist: [],
             blacklist: [],
             discovered: [],
+            equities: [],
+            equitySet: new Set(),
+            equityPrices: {},
+            equityChanges: {},
             searchQuery: '',
             loaded: false,
             lastSignature: '',
@@ -476,6 +481,8 @@ class TradingMonitor {
             }
             const tab = document.getElementById('tokenized-equities-tab');
             if (tab) tab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
+            const aiEqTab = document.getElementById('ai-tab-equity');
+            if (aiEqTab) aiEqTab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
         } catch (error) {
             console.warn('模块开关加载失败，保持默认隐藏', error);
         }
@@ -1219,9 +1226,10 @@ class TradingMonitor {
             },
             onQuickOpen: (ctx) => {
                 const sym = this.tradeChart?.symbol || document.getElementById('trade-chart-symbol')?.value || 'BTC';
+                const isEq = this.isUsEquityTradeSymbol(sym);
                 window.ManualOpenDrawer?.open?.({
-                    symbol: sym,
-                    isEquity: false,
+                    symbol: isEq ? `${this.normalizeChartSymbol(sym)}USDT` : sym,
+                    isEquity: isEq,
                     latestPrice: ctx?.latestPrice || 0,
                     existingPosition: ctx?.position || null,
                     chartHostKind: 'portfolio',
@@ -1288,14 +1296,76 @@ class TradingMonitor {
         this._tradeExtremaOverlay?.refresh();
     }
 
+    isUsEquityTradeSymbol(rawSym) {
+        const base = this.normalizeChartSymbol(rawSym || '');
+        if (!base) return false;
+        if (this.tradeSymbolCatalog?.equitySet?.has?.(base)) return true;
+        if (Array.isArray(this._portfolioPositions)) {
+            const matchPos = this._portfolioPositions.find(
+                (p) => this.normalizeChartSymbol(p.symbol) === base &&
+                    (p.assetClass === 'us_equity' || p.source === 'us_equity' || p.riskProfile === 'us_equity'),
+            );
+            if (matchPos) return true;
+        }
+        if (Array.isArray(this._portfolioOpenOrders)) {
+            const matchOrd = this._portfolioOpenOrders.find(
+                (o) => this.normalizeChartSymbol(o.symbol) === base && o.source === 'us_equity_resting',
+            );
+            if (matchOrd) return true;
+        }
+        return false;
+    }
+
+    setPortfolioAssetFilter(mode) {
+        const next = mode === 'crypto' || mode === 'us_equity' ? mode : 'all';
+        this._portfolioAssetFilter = next;
+        document.querySelectorAll('#portfolio-asset-filter [data-portfolio-asset]').forEach((btn) => {
+            const active = btn.dataset.portfolioAsset === next;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-pressed', String(active));
+        });
+        void this.loadPositionsData();
+        void this.loadOpenOrdersData();
+    }
+
+    openTradeSymbol(rawSym, { isEquity = false, filterAsset = null } = {}) {
+        const base = this.normalizeChartSymbol(rawSym || 'BTC');
+        if (isEquity && base) {
+            if (!this.tradeSymbolCatalog.equitySet) this.tradeSymbolCatalog.equitySet = new Set();
+            this.tradeSymbolCatalog.equitySet.add(base);
+            if (!this.tradeSymbolCatalog.equities.includes(base)) {
+                this.tradeSymbolCatalog.equities.push(base);
+            }
+        }
+        if (filterAsset) this.setPortfolioAssetFilter(filterAsset);
+        if (window.QuantUI?.AppNav?.go) {
+            window.QuantUI.AppNav.go({ tab: 'tab-portfolio', symbol: base });
+        } else {
+            document.querySelector('.main-tab-btn[data-tab="tab-portfolio"]')?.click();
+        }
+        setTimeout(() => {
+            this.setTradeChartSymbolValue(base, { triggerChange: false });
+            this.ensureTradeChartInitialized();
+            void this.loadTradeChart();
+            document.querySelector('.portfolio-trades-section')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+        }, 120);
+    }
+
     async loadTradeSymbolCatalog(force = false) {
         if (this.tradeSymbolCatalog.loaded && !force) return this.tradeSymbolCatalog;
         try {
             if (force) this._requestCache?.delete?.('trade-symbol-filter');
-            const data = await this.fetchJsonOnce('trade-symbol-filter', '/api/scanner/symbol-filter', {
-                timeoutMs: 8000,
-                cacheMs: 30000,
-            });
+            const [data, eqCatalog] = await Promise.all([
+                this.fetchJsonOnce('trade-symbol-filter', '/api/scanner/symbol-filter', {
+                    timeoutMs: 8000,
+                    cacheMs: 30000,
+                }),
+                this.tokenizedStockModuleEnabled
+                    ? fetch('/api/tokenized-stock-contracts/catalog', {
+                        headers: this.getAuthHeaders ? this.getAuthHeaders() : {},
+                    }).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+                    : Promise.resolve(null),
+            ]);
             const cfg = data?.config || {};
             const normList = (arr) => Array.from(new Set(
                 (Array.isArray(arr) ? arr : [])
@@ -1306,6 +1376,24 @@ class TradingMonitor {
             this.tradeSymbolCatalog.whitelist = normList(cfg.whitelist);
             this.tradeSymbolCatalog.blacklist = normList(cfg.blacklist);
             this.tradeSymbolCatalog.discovered = normList(cfg.discoveredSymbols);
+            if (eqCatalog?.success && Array.isArray(eqCatalog.items)) {
+                const eqBases = [];
+                const eqSet = new Set();
+                const eqPrices = {};
+                const eqChanges = {};
+                for (const item of eqCatalog.items) {
+                    const b = this.normalizeChartSymbol(item.baseSymbol || item.symbol);
+                    if (!b || eqSet.has(b)) continue;
+                    eqSet.add(b);
+                    eqBases.push(b);
+                    if (Number.isFinite(Number(item.lastPrice)) && Number(item.lastPrice) > 0) eqPrices[b] = Number(item.lastPrice);
+                    if (Number.isFinite(Number(item.changePercent24h))) eqChanges[b] = Number(item.changePercent24h);
+                }
+                this.tradeSymbolCatalog.equities = eqBases;
+                this.tradeSymbolCatalog.equitySet = eqSet;
+                this.tradeSymbolCatalog.equityPrices = eqPrices;
+                this.tradeSymbolCatalog.equityChanges = eqChanges;
+            }
             this.tradeSymbolCatalog.loaded = true;
             this.renderTradeChartSymbolOptions({ force: true });
         } catch (err) {
@@ -1387,6 +1475,9 @@ class TradingMonitor {
         };
         const filteredPriority = priorityList.filter(matchesQuery);
         const filteredOther = otherPool.filter(matchesQuery);
+        const eqPool = Array.isArray(cat.equities)
+            ? cat.equities.filter((s) => !seen.has(s) && matchesQuery(s))
+            : [];
 
         let customCandidate = '';
         if (query) {
@@ -1394,16 +1485,18 @@ class TradingMonitor {
             if (
                 /^[A-Z0-9]{2,15}$/.test(cleanQuery) &&
                 !filteredPriority.includes(cleanQuery) &&
-                !filteredOther.includes(cleanQuery)
+                !filteredOther.includes(cleanQuery) &&
+                !eqPool.includes(cleanQuery)
             ) {
                 customCandidate = cleanQuery;
             }
         }
 
-        const prices = tracked.prices || {};
-        const changes = tracked.changes24h || {};
+        const prices = { ...(tracked.prices || {}), ...(cat.equityPrices || {}) };
+        const changes = { ...(tracked.changes24h || {}), ...(cat.equityChanges || {}) };
         const formatOptionLabel = (sym, isCustom = false) => {
             const tags = [];
+            if (cat.equitySet?.has?.(sym)) tags.push(t('[美股]'));
             if (posSet.has(sym)) tags.push(t('[持]'));
             else if (orderSet.has(sym)) tags.push(t('[挂]'));
             const star = whitelistSet.has(sym) ? '★ ' : '';
@@ -1418,9 +1511,9 @@ class TradingMonitor {
             return `${star}${prefix}${sym}${pxText}${chgText}${customSuffix}`;
         };
 
-        const activeVal = (filteredPriority.includes(currentSym) || filteredOther.includes(currentSym))
+        const activeVal = (filteredPriority.includes(currentSym) || filteredOther.includes(currentSym) || eqPool.includes(currentSym))
             ? currentSym
-            : (filteredPriority[0] || filteredOther[0] || customCandidate || currentSym || 'BTC');
+            : (filteredPriority[0] || eqPool[0] || filteredOther[0] || customCandidate || currentSym || 'BTC');
 
         const optHtml = (sym, isCustom = false) =>
             `<option value="${this.escapeHtml(sym)}"${sym === activeVal ? ' selected' : ''}>${this.escapeHtml(formatOptionLabel(sym, isCustom))}</option>`;
@@ -1428,6 +1521,9 @@ class TradingMonitor {
         const groups = [];
         if (filteredPriority.length) {
             groups.push(`<optgroup label="${this.escapeHtml(t('★ 白名单与当前持仓'))}">${filteredPriority.map((s) => optHtml(s)).join('')}</optgroup>`);
+        }
+        if (eqPool.length) {
+            groups.push(`<optgroup label="${this.escapeHtml(t('美股永续 (Binance TradFi)'))}">${eqPool.map((s) => optHtml(s)).join('')}</optgroup>`);
         }
         if (filteredOther.length) {
             groups.push(`<optgroup label="${this.escapeHtml(t('其他可交易合约'))}">${filteredOther.map((s) => optHtml(s)).join('')}</optgroup>`);
@@ -1498,7 +1594,65 @@ class TradingMonitor {
         if (loadingMetaWrap) loadingMetaWrap.hidden = false;
         this.setTxt('trade-chart-meta', `${symbol} ${timeframe} 加载中`);
         this.toggleTradeChartEmpty(true, '加载K线中...');
+        const isEqSymbol = this.isUsEquityTradeSymbol(symbol);
+        const eqStrip = document.getElementById('portfolio-equity-strip');
+        if (eqStrip) eqStrip.hidden = !isEqSymbol;
         try {
+            if (isEqSymbol) {
+                const eqPair = `${symbol}USDT`;
+                const authHeaders = this.getAuthHeaders ? this.getAuthHeaders() : {};
+                const [kRes, obRes] = await Promise.all([
+                    fetch(`/api/tokenized-stock-contracts/klines?symbol=${encodeURIComponent(eqPair)}&interval=${encodeURIComponent(timeframe)}&limit=240`, { headers: authHeaders }),
+                    fetch(`/api/tokenized-stock-contracts/orderbook?symbol=${encodeURIComponent(eqPair)}&limit=10`, { headers: authHeaders }).catch(() => null),
+                ]);
+                const kData = await kRes.json();
+                const obData = obRes ? await obRes.json().catch(() => null) : null;
+                if (request !== this._chartRequest) return;
+                if (!kRes.ok || !Array.isArray(kData.candles)) throw new Error('美股行情响应无效');
+                const normCandles = kData.candles
+                    .map((c) => {
+                        const rawT = Number(c.t ?? c.time ?? c.timestamp ?? 0);
+                        const sec = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+                        return {
+                            time: sec,
+                            open: Number(c.o ?? c.open),
+                            high: Number(c.h ?? c.high),
+                            low: Number(c.l ?? c.low),
+                            close: Number(c.c ?? c.close),
+                            volume: Number(c.v ?? c.volume ?? 0),
+                        };
+                    })
+                    .filter((c) => Number.isFinite(c.time) && c.time > 0 && Number.isFinite(c.close))
+                    .sort((a, b) => a.time - b.time);
+                this._previousChartMode = null;
+                this._chartInterrupted = false;
+                this._renderedChartSymbol = symbol;
+                this._renderedChartTimeframe = timeframe;
+                this.tradeChart.candles = normCandles;
+                this.tradeChart.trades = [];
+                this.tradeChart.loading = false;
+                if (eqStrip && obData?.success) {
+                    const spread = obData.spreadBps != null ? `${Number(obData.spreadBps).toFixed(1)} bps` : '--';
+                    const idxPx = obData.indexPrice != null ? `$${this.formatChartPrice(Number(obData.indexPrice))}` : '--';
+                    const dev = obData.indexDeviationBps != null ? `${Number(obData.indexDeviationBps).toFixed(1)} bps` : '--';
+                    const depth = obData.depthUsdt != null ? `$${Math.round(Number(obData.depthUsdt)).toLocaleString()}` : '--';
+                    const fr = obData.fundingRate != null ? `${(Number(obData.fundingRate) * 100).toFixed(4)}%` : '--';
+                    const tFn = (k) => (window.QuantI18n?.t ? window.QuantI18n.t(k) : k);
+                    eqStrip.innerHTML = `<span class="position-profile-mini equity">${this.escapeHtml(tFn('美股永续'))}</span>
+                        <span>${this.escapeHtml(tFn('指数价'))} <strong translate="no">${this.escapeHtml(idxPx)}</strong></span>
+                        <span>${this.escapeHtml(tFn('标指偏离'))} <strong translate="no">${this.escapeHtml(dev)}</strong></span>
+                        <span>${this.escapeHtml(tFn('买卖价差'))} <strong translate="no">${this.escapeHtml(spread)}</strong></span>
+                        <span>${this.escapeHtml(tFn('盘口深度'))} <strong translate="no">${this.escapeHtml(depth)}</strong></span>
+                        <span>${this.escapeHtml(tFn('资金费率'))} <strong translate="no">${this.escapeHtml(fr)}</strong></span>`;
+                    eqStrip.hidden = false;
+                }
+                this.updateChartPosition();
+                this.updateCandleReadout();
+                this.toggleTradeChartEmpty(normCandles.length === 0, normCandles.length ? '' : '暂无K线数据');
+                this.renderTradeChart({ resetPriceScale: chartContextChanged });
+                this.setTxt('trade-chart-live-status', window.QuantI18n?.t ? window.QuantI18n.t('美股快照') : '美股快照');
+                return;
+            }
             const [candleRes, tradeRes] = await Promise.all([
                 fetch(`/api/market/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=500`),
                 fetch(`/api/trades?page=1&pageSize=300&symbol=${encodeURIComponent(symbol)}`)
@@ -3170,10 +3324,17 @@ class TradingMonitor {
         try {
             const data = await this.loadOpenOrdersSnapshot();
             if (!Array.isArray(data.openOrders)) throw new Error('挂单响应无效');
-            const orders = data.openOrders;
-            this._portfolioOpenOrders = orders;
-            window.DashboardOverview?.syncOpenOrders?.(orders);
+            const ordersAll = data.openOrders;
+            this._portfolioOpenOrders = ordersAll;
+            window.DashboardOverview?.syncOpenOrders?.(ordersAll);
             this.renderTradeChartSymbolOptions();
+            const assetFilter = this._portfolioAssetFilter || 'all';
+            const orders = assetFilter === 'all'
+                ? ordersAll
+                : ordersAll.filter((o) => {
+                    const isEq = o.source === 'us_equity_resting' || o.assetClass === 'us_equity';
+                    return assetFilter === 'us_equity' ? isEq : !isEq;
+                });
             if (countEl) {
                 countEl.textContent = String(orders.length);
                 countEl.classList.toggle('has-orders', orders.length > 0);
@@ -3402,12 +3563,19 @@ class TradingMonitor {
         try {
             const data = await this.loadPositionsSnapshot();
             if (!Array.isArray(data.positions)) throw new Error('持仓响应无效');
-            const filtered = data.positions.filter(pos => !this._recentlyClosedSymbols.has(this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid)));
+            const allActive = data.positions.filter(pos => !this._recentlyClosedSymbols.has(this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid)));
+            const assetFilter = this._portfolioAssetFilter || 'all';
+            const filtered = assetFilter === 'all'
+                ? allActive
+                : allActive.filter((pos) => {
+                    const isEq = pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity';
+                    return assetFilter === 'us_equity' ? isEq : !isEq;
+                });
             const riskStates = {queued:'等待退出', closing:'退出中', reconciling:'成交待核对', blocked:'退出需核对'};
             const alerts = filtered.filter(pos => riskStates[pos.exitProgress?.state]);
             QuantI18n.bind(document.getElementById('portfolio-positions-status'), t => alerts.map(pos => pos.symbol + ' ' + t(riskStates[pos.exitProgress.state])).join(' · '));
-            this.updatePortfolioPositionSummary(filtered);
-            this._portfolioPositions = filtered;
+            this.updatePortfolioPositionSummary(allActive);
+            this._portfolioPositions = allActive;
             this.renderTradeChartSymbolOptions();
             if (!this._tradeChartDefaultResolved && filtered.length) {
                 const symbol = this.normalizeChartSymbol(filtered[0].symbol);
@@ -6323,6 +6491,10 @@ class TradingMonitor {
             this.syncPositionOrderControl();
             this.loadPositionsData();
         });
+        document.getElementById('portfolio-asset-filter')?.addEventListener('click', (event) => {
+            const btn = event.target.closest('[data-portfolio-asset]');
+            if (btn) this.setPortfolioAssetFilter(btn.dataset.portfolioAsset || 'all');
+        });
         this.syncPositionOrderControl();
         document.getElementById('position-switch')?.addEventListener('click', event => {
             const expanded = event.currentTarget.getAttribute('aria-expanded') === 'true';
@@ -6484,6 +6656,10 @@ class TradingMonitor {
             const aiBtn = event.target.closest('[data-jump-ai]');
             if (aiBtn) {
                 const sym = aiBtn.dataset.jumpAi || '';
+                if (this.isUsEquityTradeSymbol(sym) && window.AiDecisionWorkbench?.openEquityAudit) {
+                    window.AiDecisionWorkbench.openEquityAudit();
+                    return;
+                }
                 window.QuantUI?.AppNav?.go({ tab: 'tab-ai-logs', symbol: sym });
                 return;
             }

@@ -49,6 +49,7 @@
         review: byId('ai-view-review'),
         efficiency: byId('ai-view-efficiency'),
         dispatch: byId('ai-view-dispatch'),
+        equity: byId('ai-view-equity'),
     };
 
     const tabButtons = Array.from(root.querySelectorAll('.ai-wb-tab[data-ai-view]'));
@@ -88,6 +89,9 @@
         }
         if (next === 'review' && !options.silent && !state.portfolioCycles.length) {
             window.PortfolioAuditBridge?.reload?.();
+        }
+        if (next === 'equity' && !options.silent) {
+            window.UsEquityPerp?.loadAuditView?.();
         }
     }
 
@@ -763,6 +767,16 @@
             };
             renderMasterList({ autoSelect: true });
             updateKpiStrip();
+        },
+        activateView,
+        openEquityAudit() {
+            if (window.QuantUI?.AppNav?.go) {
+                window.QuantUI.AppNav.go({ tab: 'tab-ai-logs' });
+            } else {
+                document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]')?.click();
+            }
+            activateView('equity');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
         },
         openLatestStream() {
             activateView('stream');

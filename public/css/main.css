@@ -6306,3 +6306,44 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
         line-height: 42px;
     }
 }
+
+/* Plan A: Unified Cross-Asset Positions Filter & US Equity K-Line Basis Strip */
+.portfolio-asset-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.portfolio-asset-pill {
+    box-sizing: border-box;
+    margin: 0;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+    white-space: nowrap;
+}
+.portfolio-asset-pill.is-active {
+    border-color: var(--neon-cyan);
+    background: rgba(0, 243, 255, 0.16);
+    color: var(--neon-cyan);
+}
+.portfolio-equity-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-bottom: 8px;
+    padding: 6px 12px;
+    border: 1px solid rgba(0, 243, 255, 0.18);
+    border-radius: 6px;
+    background: rgba(6, 16, 30, 0.65);
+    font-size: 12px;
+    color: var(--text-dim);
+}
+.portfolio-equity-strip[hidden] {
+    display: none;
+}
+.portfolio-equity-strip strong {
+    color: var(--text-main);
+    font-family: var(--font-mono), var(--font-cn-mono);
+}

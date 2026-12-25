@@ -3,6 +3,7 @@ import { getLifecycleSqlGroupExpression } from "../utils/tradeLifecycle";
 
 export type AnalyticsAssetClass = "all" | "crypto" | "us_equity";
 export type AnalyticsRangePreset = "month" | "30d" | "90d" | "ytd" | "all" | "custom";
+export type AnalyticsEquityMode = "live_and_testnet" | "all" | "dry_run" | "testnet" | "live";
 
 export interface TradingAnalyticsQuery {
 	assetClass?: string;
@@ -10,6 +11,7 @@ export interface TradingAnalyticsQuery {
 	from?: string;
 	to?: string;
 	includeFunding?: boolean;
+	equityMode?: string;
 	nowMs?: number;
 }
 
@@ -595,8 +597,13 @@ export async function computeTradingAnalytics(
 		}
 	}
 
-	// 2. 美股永续已平仓生命周期（与 /api/trades 保持完全一致的 realizedPnl 兜底口径）
+	// 2. 美股永续已平仓生命周期（支持按 equityMode 切换 live_and_testnet / all / dry_run / testnet / live）
 	if ((assetClass === "all" || assetClass === "us_equity") && tables.has("tokenized_stock_contract_trades")) {
+		const rawEqMode = String(query.equityMode || "").trim().toLowerCase();
+		const equityMode: AnalyticsEquityMode =
+			rawEqMode === "all" || rawEqMode === "dry_run" || rawEqMode === "testnet" || rawEqMode === "live"
+				? rawEqMode
+				: "live_and_testnet";
 		try {
 			const eqRes = await db.execute({
 				sql: `SELECT
@@ -607,14 +614,29 @@ export async function computeTradingAnalytics(
 					  FROM tokenized_stock_contract_trades t
 					  LEFT JOIN tokenized_stock_contract_positions p ON p.position_id = t.position_id
 					  WHERE LOWER(COALESCE(t.type, '')) = 'close'
-					    AND COALESCE(t.metadata_json, '') NOT LIKE '%"dry_run"%'
 					  ORDER BY julianday(t.timestamp) ASC, t.id ASC`,
 				args: [],
 			});
 
-			// 按 position_id 合并分批平仓腿
+			// 按 position_id 合并分批平仓腿（并按 equityMode 精确过滤）
 			const eqGroups = new Map<string, any[]>();
 			for (const row of eqRes.rows as any[]) {
+				let rowMeta: Record<string, any> = {};
+				let rowPosMeta: Record<string, any> = {};
+				try {
+					if (typeof row.metadata_json === "string" && row.metadata_json) rowMeta = JSON.parse(row.metadata_json);
+				} catch {}
+				try {
+					if (typeof row.position_metadata_json === "string" && row.position_metadata_json) {
+						rowPosMeta = JSON.parse(row.position_metadata_json);
+					}
+				} catch {}
+				const rawMode = String(rowMeta.executionMode || rowPosMeta.executionMode || "dry_run").trim().toLowerCase();
+				const rowMode = rawMode === "live" ? "live" : rawMode === "testnet" ? "testnet" : "dry_run";
+				if (equityMode === "live_and_testnet" && rowMode === "dry_run") continue;
+				if (equityMode === "dry_run" && rowMode !== "dry_run") continue;
+				if (equityMode === "testnet" && rowMode !== "testnet") continue;
+				if (equityMode === "live" && rowMode !== "live") continue;
 				const pid = String(row.position_id || "").trim();
 				const key = pid ? `pos:${pid}` : `row:${row.id}`;
 				const list = eqGroups.get(key) || [];

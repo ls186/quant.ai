@@ -1433,6 +1433,7 @@
 	}
 
 	function renderAuditWorkspace() {
+		const auditRoot = el("ai-view-equity") || root;
 		const listEl = el("equity-audit-list");
 		const detailEl = el("equity-audit-detail");
 		const pagEl = el("equity-audit-pagination");
@@ -1441,7 +1442,7 @@
 		const nextBtn = el("equity-audit-next");
 		if (!listEl || !detailEl) return;
 
-		root.querySelectorAll("[data-equity-audit-status]").forEach((btn) => {
+		auditRoot.querySelectorAll("[data-equity-audit-status]").forEach((btn) => {
 			btn.classList.toggle("is-active", btn.dataset.equityAuditStatus === state.auditStatusFilter);
 		});
 
@@ -2226,7 +2227,14 @@
 		applyConfigLockState();
 	}
 
+	async function loadAuditView() {
+		await loadCyclesPage(state.cyclesPage || 1);
+		renderAuditWorkspace();
+	}
+
 	async function loadMarketPanels() {
+		// Plan A: K-line & orderbook live exclusively in unified 「持仓/交易」 (#tab-portfolio)
+		if (!el("equity-kline-canvas")) return;
 		const sym = state.selectedSymbol || "NVDAUSDT";
 		const tf = state.timeframe || "15m";
 		const [candleRes, obRes] = await Promise.all([
@@ -2881,13 +2889,48 @@
 			const focusRow = event.target.closest("[data-equity-focus-symbol]");
 			if (focusRow && !event.target.closest("button")) {
 				const sym = focusRow.dataset.equityFocusSymbol;
-				if (sym && sym !== state.selectedSymbol) {
+				if (sym) {
 					state.selectedSymbol = sym;
-					renderCatalogControls();
-					renderChartLinkedOrders();
-					void loadMarketPanels();
+					if (typeof window.monitor?.openTradeSymbol === "function") {
+						window.monitor.openTradeSymbol(sym, { isEquity: true });
+					}
 				}
 				return;
+			}
+		});
+
+		const auditPane = el("ai-view-equity");
+		auditPane?.addEventListener("click", (event) => {
+			const auditChipBtn = event.target.closest("[data-equity-audit-status]");
+			if (auditChipBtn) {
+				state.auditStatusFilter = auditChipBtn.dataset.equityAuditStatus || "all";
+				renderAuditWorkspace();
+				return;
+			}
+			const auditRowBtn = event.target.closest("[data-equity-audit-cycle-id]");
+			if (auditRowBtn) {
+				state.selectedAuditCycleId = auditRowBtn.dataset.equityAuditCycleId;
+				renderAuditWorkspace();
+				return;
+			}
+		});
+
+		el("equity-jump-portfolio")?.addEventListener("click", () => {
+			if (typeof window.monitor?.openTradeSymbol === "function") {
+				window.monitor.openTradeSymbol(state.selectedSymbol || "NVDAUSDT", { isEquity: true, filterAsset: "us_equity" });
+			} else if (window.QuantUI?.AppNav?.go) {
+				window.QuantUI.AppNav.go({ tab: "tab-portfolio" });
+			}
+		});
+		el("equity-jump-audit")?.addEventListener("click", () => {
+			window.AiDecisionWorkbench?.openEquityAudit?.();
+		});
+		el("equity-jump-analytics")?.addEventListener("click", () => {
+			window.QuantAnalytics?.openUsEquity?.("all");
+		});
+		el("equity-kpi-positions")?.closest(".equity-kpi-card")?.addEventListener("click", () => {
+			if (typeof window.monitor?.openTradeSymbol === "function") {
+				window.monitor.openTradeSymbol(state.selectedSymbol || "NVDAUSDT", { isEquity: true, filterAsset: "us_equity" });
 			}
 		});
 
@@ -3076,6 +3119,7 @@
 
 	window.UsEquityPerp = {
 		load,
+		loadAuditView,
 		refresh: (opts = {}) => load({ force: true, ...opts }),
 		setTab,
 		focusSymbol,
