@@ -7,10 +7,12 @@ import { computeIndicatorSnapshot, type IndicatorSnapshot } from "../scanner/uti
 import { bindIndicatorSource, configuredIndicatorSource, projectIndicatorCandidate } from "../scanner/utils/indicatorComparison";
 import { candleDurationMs } from "../utils/candleTiming";
 import { incMetric } from "../utils/metrics";
+import { getSymbolTier } from "../scanner/utils/symbolTier";
 
 
 const snapshots = new IndicatorMemo<IndicatorSnapshot>();
 const failures = new IndicatorMemo<IndicatorSnapshot>();
+const inflightSingle = new Map<string, Promise<void>>();
 const durationMs = 900_000;
 const scope = (symbol:string, timeframe:string, limit:number, now:number) => {
   const duration=candleDurationMs(timeframe) ?? durationMs;
@@ -63,6 +65,70 @@ export function prepareScannerIndicators(items:MarketData[], now=Date.now()):Mar
 
 // Rotate cold starts so a slow or failing instrument cannot monopolize the budget.
 let cursor=0;
+
+async function fetchAndCacheIndicatorSnapshot(
+  d: MarketData,
+  timeframe: string,
+  limit: number,
+  ttlMs?: number,
+  allowRetry = true,
+): Promise<{ usedBudget: number }> {
+  const symbol = contract(d.symbol);
+  const now = Date.now();
+  const { key, route, through, duration } = scope(symbol, timeframe, limit, now);
+  const missing: IndicatorSnapshot = { schema: "closed-indicators-v1", timeframe, sourceKey: key, observedAt: now, status: "missing" };
+  let usedBudget = 1;
+  try {
+    const candles = await scannerMarketDataCache.getCandles(symbol, timeframe, limit);
+    let snapshot = computeIndicatorSnapshot(candles, timeframe, now, key);
+    if (route?.exchange === "binance" && allowRetry && ["missing", "insufficient_history", "stale"].includes(snapshot.status)) {
+      usedBudget++;
+      incMetric("signals:indicator_closed_window_retry");
+      const bounded = await scannerMarketDataCache.getCandlesThrough(symbol, timeframe, limit, through).catch(() => undefined);
+      const recovered = bounded && computeIndicatorSnapshot(bounded, timeframe, now, key);
+      if (recovered?.status === "valid") incMetric("signals:indicator_closed_window_recovered");
+      snapshot = { ...(recovered ?? snapshot), candleRead: { through, rollingCount: candles.length, boundedCount: bounded?.length, recovered: recovered?.status === "valid" } };
+    }
+    if (scope(symbol, timeframe, limit, Date.now()).key !== key) {
+      d.indicatorShadow = { ...missing, status: "invalid", reason: "source_or_boundary_changed" };
+      return { usedBudget };
+    }
+    d.indicatorShadow = bindIndicatorSource({ ...snapshot, symbol: d.symbol }, d, route);
+    if (snapshot.status === "valid") {
+      snapshots.set(key, timeframe, now, ttlMs ?? duration, snapshot);
+    } else {
+      failures.set(key, timeframe, now, 10000, snapshot);
+    }
+  } catch {
+    d.indicatorShadow = { ...missing, status: "fetch_error", reason: "indicator_fetch_failed" };
+    failures.set(key, timeframe, now, 10000, d.indicatorShadow);
+  }
+  return { usedBudget };
+}
+
+/** On-demand verified closed-indicator refresh for a single high-grade candidate when a 15m boundary just rolled over. */
+export async function refreshSingleScannerIndicator(item: MarketData, now = Date.now()): Promise<MarketData> {
+  if (item.assetClass === "tokenized_equity_spot") return item;
+  const timeframe = "15m";
+  const limit = 120;
+  const symbol = contract(item.symbol);
+  const { key } = scope(symbol, timeframe, limit, now);
+  if (!snapshots.get(key, now)) {
+    let pending = inflightSingle.get(key);
+    if (!pending) {
+      const workItem: MarketData = { ...item };
+      pending = fetchAndCacheIndicatorSnapshot(workItem, timeframe, limit, undefined, true)
+        .then(() => undefined)
+        .finally(() => {
+          inflightSingle.delete(key);
+        });
+      inflightSingle.set(key, pending);
+    }
+    await pending;
+  }
+  return prepareScannerIndicators([item], Date.now())[0];
+}
+
 export async function attachIndicators(items:MarketData[],
   opts?:{timeframe?:string;ttlMs?:number;fetchLimit?:number;maxFetchesPerRun?:number}):Promise<void>{
   const timeframe=opts?.timeframe??"15m", limit=Math.max(60,Math.min(500,opts?.fetchLimit??120));
@@ -78,11 +144,16 @@ export async function attachIndicators(items:MarketData[],
     return false;
   });
   if(!eligible.length)return;
+  // Prioritize major symbols first after 15m boundary rollovers while preserving round-robin fairness within each group.
   const start=cursor%eligible.length;
-  for(let i=0;i<eligible.length;i++){
-    const index=(start+i)%eligible.length;
-    const d=eligible[index], symbol=contract(d.symbol), now=Date.now();
-    const {key,route,through,duration}=scope(symbol,timeframe,limit,now);
+  const rotated=eligible.map((_,i)=>eligible[(start+i)%eligible.length]);
+  const ordered=[
+    ...rotated.filter(d=>getSymbolTier(d.symbol)==="major"),
+    ...rotated.filter(d=>getSymbolTier(d.symbol)!=="major"),
+  ];
+  for(let i=0;i<ordered.length;i++){
+    const d=ordered[i], symbol=contract(d.symbol), now=Date.now();
+    const {key,route}=scope(symbol,timeframe,limit,now);
     const cached=snapshots.get(key,now) ?? failures.get(key,now);
     if(cached){d.indicatorShadow=bindIndicatorSource({...cached,symbol:d.symbol},d,route);continue;}
     const missing:IndicatorSnapshot={schema:"closed-indicators-v1",timeframe,sourceKey:key,observedAt:now,status:"missing"};
@@ -91,30 +162,9 @@ export async function attachIndicators(items:MarketData[],
       failures.set(key,timeframe,now,1000,d.indicatorShadow);
       continue;
     }
-    cursor=index+1;
-    try{
-      budget--;
-      const candles=await scannerMarketDataCache.getCandles(symbol,timeframe,limit);
-      let snapshot=computeIndicatorSnapshot(candles,timeframe,now,key);
-      if(route?.exchange==="binance" && budget>0 && ["missing","insufficient_history","stale"].includes(snapshot.status)){
-        budget--;
-        incMetric("signals:indicator_closed_window_retry");
-        const bounded=await scannerMarketDataCache.getCandlesThrough(symbol,timeframe,limit,through).catch(()=>undefined);
-        const recovered=bounded && computeIndicatorSnapshot(bounded,timeframe,now,key);
-        if(recovered?.status==="valid")incMetric("signals:indicator_closed_window_recovered");
-        snapshot={...(recovered??snapshot),candleRead:{through,rollingCount:candles.length,boundedCount:bounded?.length,recovered:recovered?.status==="valid"}};
-      }
-      if(scope(symbol,timeframe,limit,Date.now()).key!==key){
-        d.indicatorShadow={...missing,status:"invalid",reason:"source_or_boundary_changed"};
-        continue;
-      }
-      d.indicatorShadow=bindIndicatorSource({...snapshot,symbol:d.symbol},d,route);
-      if(snapshot.status==="valid"){
-        snapshots.set(key,timeframe,now,opts?.ttlMs??duration,snapshot);
-      }else failures.set(key,timeframe,now,10000,snapshot);
-    }catch{
-      d.indicatorShadow={...missing,status:"fetch_error",reason:"indicator_fetch_failed"};
-      failures.set(key,timeframe,now,10000,d.indicatorShadow);
-    }
+    const origIdx=eligible.indexOf(d);
+    if(origIdx>=0)cursor=origIdx+1;
+    const {usedBudget}=await fetchAndCacheIndicatorSnapshot(d,timeframe,limit,opts?.ttlMs,budget>1);
+    budget-=usedBudget;
   }
 }

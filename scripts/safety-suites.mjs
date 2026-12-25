@@ -108,6 +108,7 @@ export const safetySuites = {
     'eventLoopAndGateSnapshot.test.ts',
     'scannerExecutionHistory.test.ts',
     'majorTrendCaptureABC.test.ts',
+    'scannerIndicatorAndGateSlim.test.ts',
   ],
   migration: [
     'partialEntryFees.test.ts',

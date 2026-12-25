@@ -75,7 +75,9 @@ const memoryStats = {
 
 let ensurePromise: Promise<void> | null = null;
 let lastPrunedAt = 0;
-const PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+let pruneRunning = false;
+const PRUNE_INTERVAL_MS = 5 * 60 * 1000;
+const PRUNE_MAX_BATCHES_PER_TICK = 4;
 const NO_PRIMARY_SUMMARY_INTERVAL_MS = 5 * 60 * 1000;
 let noPrimaryAccumulator: {
 	windowStartedAt: number;
@@ -176,19 +178,28 @@ CREATE INDEX IF NOT EXISTS idx_scanner_gate_events_reason_created ON scanner_gat
 }
 
 async function pruneScannerGateEvents(): Promise<void> {
+	if (pruneRunning) return;
+	const now = Date.now();
+	if (now - lastPrunedAt < PRUNE_INTERVAL_MS) return;
+	lastPrunedAt = now;
+	pruneRunning = true;
 	try {
-		const now = Date.now();
-		if (now - lastPrunedAt < PRUNE_INTERVAL_MS) return;
-		lastPrunedAt = now;
 		const configuredRows = Math.floor(
 			await getRuntimeNumber("SCANNER_GATE_EVENT_RETENTION_ROWS", 20000),
 		);
 		const retentionRows = Number.isFinite(configuredRows)
 			? Math.max(1000, Math.min(200000, configuredRows))
 			: 20000;
-		await trimGateDiagnostics(dbClient,retentionRows);
+		for (let i = 0; i < PRUNE_MAX_BATCHES_PER_TICK; i += 1) {
+			await trimGateDiagnostics(dbClient, retentionRows);
+			if (i + 1 < PRUNE_MAX_BATCHES_PER_TICK) {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+			}
+		}
 	} catch {
 		// 中文注释：清理失败不影响扫描链路，下一轮节流窗口再尝试。
+	} finally {
+		pruneRunning = false;
 	}
 }
 
@@ -354,6 +365,68 @@ function normalizeGateEvent(event: ScannerGateEvent): ScannerGateEvent {
 	});
 }
 
+function compactCandidateEvidence(raw: unknown): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const ce = raw as Record<string, unknown>;
+	return {
+		...(ce.candidateId !== undefined ? { candidateId: ce.candidateId } : {}),
+		...(ce.scanId !== undefined ? { scanId: ce.scanId } : {}),
+		...(ce.source !== undefined ? { source: ce.source } : {}),
+		...(ce.ruleVersion !== undefined ? { ruleVersion: ce.ruleVersion } : {}),
+	};
+}
+
+/**
+ * 瘦身写入 SQLite 的高频 gate 事件 metadata_json，消除每条 ~3.5KB 的重复过滤器全文膨胀；
+ * 保留所有下游报表（scanner_report_gates）、诊断与审计依赖字段，且内存对象保持完整供 recordGateShadow 消费。
+ */
+export function compactGateMetadataForStorage(
+	event: ScannerGateEvent,
+): Record<string, unknown> | undefined {
+	const meta = event.metadata;
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return meta;
+	const isHighFreqRoutine =
+		event.gateId === "candidate_evidence" ||
+		event.gateId === "aggregation_terminal" ||
+		event.gateId === "direction_evidence_gate" ||
+		event.gateId === "min_grade_gate" ||
+		event.gateId === "structure_entry" ||
+		event.gateId === "anti_chase_gate";
+	if (!isHighFreqRoutine) return meta;
+
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(meta)) {
+		if (k === "candidateEvidence") {
+			out.candidateEvidence = compactCandidateEvidence(v);
+			continue;
+		}
+		if (k === "gateShadow" && v && typeof v === "object" && !Array.isArray(v)) {
+			const gs = v as Record<string, unknown>;
+			const ish = gs.indicatorShadow && typeof gs.indicatorShadow === "object" && !Array.isArray(gs.indicatorShadow)
+				? gs.indicatorShadow as Record<string, unknown>
+				: undefined;
+			const rules = gs.rules && typeof gs.rules === "object" && !Array.isArray(gs.rules)
+				? gs.rules as Record<string, unknown>
+				: undefined;
+			const se = rules?.structureEntry && typeof rules.structureEntry === "object" && !Array.isArray(rules.structureEntry)
+				? rules.structureEntry as Record<string, unknown>
+				: undefined;
+			out.gateShadow = {
+				...(gs.price !== undefined ? { price: gs.price } : {}),
+				...(gs.observedAt !== undefined ? { observedAt: gs.observedAt } : {}),
+				...(gs.source !== undefined ? { source: gs.source } : {}),
+				...(gs.scoreReachability !== undefined ? { scoreReachability: gs.scoreReachability } : {}),
+				...(gs.candidateEvidence !== undefined ? { candidateEvidence: compactCandidateEvidence(gs.candidateEvidence) } : {}),
+				...(ish ? { indicatorShadow: { status: ish.status, reason: ish.reason, closedAt: ish.closedAt } } : {}),
+				...(se ? { rules: { structureEntry: { family: se.family, side: se.side, eligible: se.eligible, conflict: se.conflict } } } : {}),
+			};
+			continue;
+		}
+		out[k] = v;
+	}
+	return out;
+}
+
 export async function recordScannerGateEvent(
 	event: ScannerGateEvent,
 ): Promise<void> {
@@ -377,6 +450,7 @@ export async function recordScannerGateEvent(
 			return;
 		}
 		await ensureTable();
+		const storageMeta = compactGateMetadataForStorage(normalized);
 		const inserted = await dbClient.execute({
 			sql: `INSERT INTO scanner_gate_events
 				(signal_id, stage, gate_id, action, reason_code, risk_families, original_grade, effective_grade, symbol, side, score, metadata_json, created_at)
@@ -395,7 +469,7 @@ export async function recordScannerGateEvent(
 				Number.isFinite(Number(normalized.score))
 					? Number(normalized.score)
 					: null,
-				normalized.metadata ? JSON.stringify(normalized.metadata) : null,
+				storageMeta ? JSON.stringify(storageMeta) : null,
 				normalized.createdAt || getChinaTimeISO(),
 			] satisfies InValue[],
 		});

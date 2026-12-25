@@ -75,7 +75,7 @@ import {
 import { scannerUsesMainnet, scannerMarketSource } from "../services/scannerMarketSource";
 import { attachClosedMinuteMetrics } from "./utils/closedCandleMetrics";
 import { getOrderBookStats } from "./filters/orderBookStats";
-import { prepareScannerIndicators } from "../services/indicatorService";
+import { prepareScannerIndicators, refreshSingleScannerIndicator } from "../services/indicatorService";
 import { scannerMarketDataCache } from "../services/scannerMarketDataCache";
 import { beginScannerReplayCapture, readScannerReplayPersistence, rememberScannerSignalDispatch, scannerReplayCaptureRequested } from "./research/scannerReplayCapture";
 import { riskConfigRevision } from "../quant/riskConfigRevision";
@@ -473,6 +473,7 @@ export class MarketScanner {
 			this.signalDeduplicator,
 			{
 				minGrade: this.config.minSignalGrade,
+				onDemandIndicatorRefresh: refreshSingleScannerIndicator,
 			},
 		);
 

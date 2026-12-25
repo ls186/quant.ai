@@ -221,6 +221,7 @@ export interface SignalAggregatorConfig {
   forwardMaxUncertainty?: number;       // 最大不确定性
   forwardWaitAsBlock?: boolean;         // 等待确认是否阻止本轮信号
   forwardRegimeThresholds?: Partial<Record<MarketRegime, Partial<ForwardEvaluationThresholds>>>; // 按行情状态覆盖前瞻阈值
+  onDemandIndicatorRefresh?: (item: SignalCandidate["marketData"], now?: number) => Promise<SignalCandidate["marketData"]>; // 15m整点切换瞬间对高分候选按需补拉收盘指标（通过依赖注入避免污染离线回放包）
 }
 
 /**
@@ -232,6 +233,7 @@ export class SignalAggregator {
   private deduplicator: SignalDeduplicator;
   private filterGroupManager: FilterGroupManager;
   private forwardEvaluator: ForwardEvaluator;
+  private onDemandIndicatorRefresh?: (item: SignalCandidate["marketData"], now?: number) => Promise<SignalCandidate["marketData"]>;
   // 运行统计（中文注释：用于监控冲突与依赖情况）
   private stats = {
     candidatesProcessed: 0,
@@ -251,6 +253,8 @@ export class SignalAggregator {
     this.scorer = scorer;
     this.deduplicator = deduplicator;
     this.filterGroupManager = new FilterGroupManager();
+    const { onDemandIndicatorRefresh, ...serializableConfig } = config || {};
+    this.onDemandIndicatorRefresh = onDemandIndicatorRefresh;
     this.config = {
       minGrade: "B",
       enableConflictDetection: true,      // 中文注释：默认启用冲突检测
@@ -280,7 +284,7 @@ export class SignalAggregator {
       forwardMaxUncertainty: 0.72,
       forwardWaitAsBlock: false,
       forwardRegimeThresholds: {},
-      ...config,
+      ...serializableConfig,
     };
     this.forwardEvaluator = this.createForwardEvaluator();
 
@@ -299,6 +303,8 @@ export class SignalAggregator {
     const insufficientCoverageSymbols: string[] = [];
 
     const maAlignmentBackgroundOnly = process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY === "true";
+    let onDemandIndicatorRefreshes = 0;
+    const MAX_ON_DEMAND_INDICATOR_REFRESHES_PER_BATCH = 4;
     for (const observedCandidate of candidates) {
       const originalCandidate = maAlignmentBackgroundOnly && observedCandidate.marketData.assetClass !== "tokenized_equity_spot"
         ? { ...observedCandidate, filterResults: withMaAlignmentAsBackground(observedCandidate.filterResults) }
@@ -433,7 +439,8 @@ export class SignalAggregator {
       // 计算评分（根据配置选择普通评分或分层评分）
       trace.enter("scoring");
       let { score, layeredScoreInfo } = this.baseScore(candidate, true);
-      const entry = candidate.marketData.assetClass !== "tokenized_equity_spot" &&
+      const baseScoreValue = score;
+      let entry = candidate.marketData.assetClass !== "tokenized_equity_spot" &&
         projectIndicatorCandidate(candidate, Date.now()).status === "ready"
         ? scannerEntry(candidate, score, this.scorer.getMarketCapFactor(candidate.symbol)) : undefined;
       if (entry) {
@@ -713,7 +720,38 @@ export class SignalAggregator {
         forwardEvaluation.structureEntry = structure?.rule;
       }
       const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
-      const projection = projectIndicatorCandidate(candidate, Date.now());
+      let projection = projectIndicatorCandidate(candidate, Date.now());
+      if (
+        typeof this.onDemandIndicatorRefresh === "function" &&
+        requiresSnapshot &&
+        projection.status !== "ready" &&
+        onDemandIndicatorRefreshes < MAX_ON_DEMAND_INDICATOR_REFRESHES_PER_BATCH &&
+        ["awaiting_closed_snapshot", "missing_indicators", "stale_or_future_indicators", "fetch_budget_exhausted"].includes(projection.reason)
+      ) {
+        onDemandIndicatorRefreshes += 1;
+        incMetric("signals:indicator_on_demand_attempted", 1);
+        try {
+          const refreshedMarket = await this.onDemandIndicatorRefresh(candidate.marketData, Date.now());
+          const refreshedCandidate = { ...candidate, marketData: refreshedMarket };
+          const refreshedProjection = projectIndicatorCandidate(refreshedCandidate, Date.now());
+          if (refreshedProjection.status === "ready") {
+            candidate.marketData = refreshedMarket;
+            projection = refreshedProjection;
+            entry = scannerEntry(candidate, baseScoreValue, this.scorer.getMarketCapFactor(candidate.symbol));
+            if (entry) {
+              shadowRules.scannerEntry = entry;
+              score = entry.score;
+              if (forwardEvaluation) {
+                forwardEvaluation.scannerEntry = entry;
+                forwardEvaluation.structureEntry = structure?.rule;
+              }
+            }
+            incMetric("signals:indicator_on_demand_recovered", 1);
+          }
+        } catch {
+          // 补拉失败仍按严格未核验门控拦截，绝不放宽风控。
+        }
+      }
       const unverified = requiresSnapshot && (!entry || projection.status !== "ready");
       if (unverified || entry?.blocked) {
         const reasonCode = unverified ? "forward_indicator_unverified" : "forward_atr_extension";
