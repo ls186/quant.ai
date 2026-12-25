@@ -247,12 +247,20 @@ export async function recordExperienceLessonObservation(
 		applicability: string;
 		taskId: string;
 		ledgerId?: string | null;
+		observedAt?: number;
 		mode?: ExperienceMode;
 		now?: number;
 	},
-): Promise<{ lesson: ExperienceLesson; promoted: boolean; proposedForApproval: boolean; capReached: boolean }> {
+): Promise<{
+	lesson: ExperienceLesson;
+	promoted: boolean;
+	proposedForApproval: boolean;
+	capReached: boolean;
+	deduplicated?: boolean;
+}> {
 	await ensureExperienceTables(db);
 	const now = input.now ?? Date.now();
+	const observedAt = input.observedAt ?? now;
 	const mode = input.mode ?? getExperienceMode();
 	const title = input.title.trim().slice(0, 120);
 	const ruleText = input.ruleText.trim().slice(0, 240);
@@ -271,16 +279,26 @@ export async function recordExperienceLessonObservation(
 
 	if (existingRes.rows.length > 0) {
 		const prev = mapLessonRow(existingRes.rows[0] as Record<string, unknown>, now);
+		// 若携带 ledgerId 且该事实账本条目已计入本教训，幂等跳过避免重复聚类虚增复现次数
+		if (input.ledgerId && prev.occurrences.some((o) => o.ledgerId === input.ledgerId)) {
+			return {
+				lesson: prev,
+				promoted: false,
+				proposedForApproval: false,
+				capReached: false,
+				deduplicated: true,
+			};
+		}
 		id = prev.id;
 		status = prev.status === "archived" ? "candidate" : prev.status;
-		occurrences = [...prev.occurrences, { taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: now }];
+		occurrences = [...prev.occurrences, { taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: observedAt }];
 		// 保留最近 60 条复现记录防止 JSON 无限膨胀
 		if (occurrences.length > 60) occurrences = occurrences.slice(-60);
 		promotedAt = prev.promotedAt;
 	} else {
 		id = `exp_lsn_${now}_${crypto.randomBytes(4).toString("hex")}`;
 		status = "candidate";
-		occurrences = [{ taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: now }];
+		occurrences = [{ taskId: input.taskId.trim(), ledgerId: input.ledgerId ?? null, at: observedAt }];
 		promotedAt = null;
 	}
 
@@ -696,6 +714,195 @@ export async function summarizePortfolioExperience(
 		candidates: candidates.slice(0, 20),
 		recentLedger,
 		backups,
+	};
+}
+
+export interface ExperienceDistillationResult {
+	scannedLedgerCount: number;
+	clustersMatched: number;
+	observationsAdded: number;
+	promotedCount: number;
+	pendingApprovalCount: number;
+}
+
+function actionLabelZh(action: string): string {
+	switch (action) {
+		case "select_ioc":
+			return "IOC 追单";
+		case "select_gtx":
+			return "GTX 挂单";
+		case "select":
+			return "开仓选择";
+		case "wait":
+			return "观望等待";
+		case "reject":
+			return "拒绝放弃";
+		default:
+			return action || "决策动作";
+	}
+}
+
+/**
+ * 确定性经验聚类提炼引擎（零 LLM 幻觉）：
+ * 从近 30 天不可变事实账本按 `action` 与 `symbol × action` 统计高频负归因与高胜率正向路径，
+ * 幂等写入教训库并按当前治理模式触发 `pending_approval` 或 `standing` 晋升。
+ */
+export async function distillExperienceCandidatesFromLedger(
+	db: Pick<Client, "execute">,
+	input: { environment: string; windowDays?: number; mode?: ExperienceMode; now?: number },
+): Promise<ExperienceDistillationResult> {
+	await ensureExperienceTables(db);
+	const now = input.now ?? Date.now();
+	const windowDays = Math.max(7, Math.min(90, Math.floor(input.windowDays ?? EXPERIENCE_RECURRENCE_WINDOW_DAYS)));
+	const mode = input.mode ?? (await getExperienceModeFromDb(db));
+	if (mode === "off") {
+		return {
+			scannedLedgerCount: 0,
+			clustersMatched: 0,
+			observationsAdded: 0,
+			promotedCount: 0,
+			pendingApprovalCount: 0,
+		};
+	}
+
+	const cutoff = now - windowDays * 86_400_000;
+	const res = await db.execute({
+		sql: `SELECT id, task_id, symbol, action, delta_r, created_at
+		      FROM ai_portfolio_experience_ledger
+		      WHERE environment = ? AND created_at >= ? AND delta_r IS NOT NULL
+		      ORDER BY created_at ASC`,
+		args: [input.environment, cutoff],
+	});
+	const rows = (res.rows as Array<Record<string, unknown>>).map((r) => ({
+		id: String(r.id),
+		taskId: String(r.task_id || ""),
+		symbol: r.symbol ? String(r.symbol).trim().toUpperCase() : "",
+		action: r.action ? String(r.action).trim().toLowerCase() : "",
+		deltaR: Number(r.delta_r),
+		createdAt: Number(r.created_at),
+	}));
+
+	if (rows.length < EXPERIENCE_PROMOTE_MIN_OCCURRENCES) {
+		return {
+			scannedLedgerCount: rows.length,
+			clustersMatched: 0,
+			observationsAdded: 0,
+			promotedCount: 0,
+			pendingApprovalCount: 0,
+		};
+	}
+
+	interface ClusterSpec {
+		title: string;
+		ruleText: string;
+		applicability: string;
+		members: typeof rows;
+	}
+	const clusters: ClusterSpec[] = [];
+
+	const qualifies = (items: typeof rows) => {
+		if (items.length < EXPERIENCE_PROMOTE_MIN_OCCURRENCES) return false;
+		const tasks = new Set(items.map((x) => x.taskId).filter(Boolean));
+		return tasks.size >= EXPERIENCE_PROMOTE_MIN_TASKS;
+	};
+	const avg = (items: typeof rows) => items.reduce((s, x) => s + x.deltaR, 0) / items.length;
+
+	// 1. 执行路径负归因聚类（IOC / GTX 反复磨损）
+	for (const act of ["select_ioc", "select_gtx"] as const) {
+		const neg = rows.filter((r) => r.action === act && r.deltaR <= -0.25);
+		if (qualifies(neg) && avg(neg) <= -0.25) {
+			const meanStr = avg(neg).toFixed(2);
+			clusters.push({
+				title: act === "select_ioc" ? "IOC 追单高频负归因" : "GTX 挂单高频负归因",
+				applicability: `execution:${act}`,
+				ruleText:
+					act === "select_ioc"
+						? `近${windowDays}天 IOC 追单跨多轮产生负归因（均 ΔR ${meanStr}R），相近盘口优先评估 GTX 挂单或提高确信度，避免市价追单滑点`
+						: `近${windowDays}天 GTX 挂单跨多轮产生负归因（均 ΔR ${meanStr}R），需收紧逆势接飞刀过滤并确认结构支撑`,
+				members: neg,
+			});
+		}
+	}
+
+	// 2. 过度等待踏空聚类（wait 反复错失主趋势）
+	const missedWaits = rows.filter((r) => r.action === "wait" && r.deltaR <= -0.35);
+	if (qualifies(missedWaits) && avg(missedWaits) <= -0.35) {
+		clusters.push({
+			title: "高频过度等待踏空",
+			applicability: "execution:wait",
+			ruleText: `近${windowDays}天多次 wait 错失主升/主跌行情（均 ΔR ${avg(missedWaits).toFixed(2)}R），方向优势清晰且点差正常时应果断择优挂单参与`,
+			members: missedWaits,
+		});
+	}
+
+	// 3. 单标的 × 动作连续负归因聚类
+	const bySymAct = new Map<string, typeof rows>();
+	for (const r of rows) {
+		if (!r.symbol || !r.action || r.deltaR > -0.3) continue;
+		const key = `${r.symbol}|${r.action}`;
+		const arr = bySymAct.get(key) ?? [];
+		arr.push(r);
+		bySymAct.set(key, arr);
+	}
+	for (const [key, items] of bySymAct.entries()) {
+		if (!qualifies(items) || avg(items) > -0.3) continue;
+		const [sym, act] = key.split("|");
+		const actZh = actionLabelZh(act);
+		clusters.push({
+			title: `${sym} ${actZh}连续负归因`,
+			applicability: `symbol:${sym}|action:${act}`,
+			ruleText: `近${windowDays}天 ${sym} 的 ${actZh} 跨多轮出现负归因（均 ΔR ${avg(items).toFixed(2)}R），同类入场前需更高相对强弱与量价确认`,
+			members: items,
+		});
+	}
+
+	// 4. 高胜率正向优势执行路径聚类
+	for (const act of ["select_gtx", "select_ioc"] as const) {
+		const allAct = rows.filter((r) => r.action === act);
+		if (!qualifies(allAct)) continue;
+		const wins = allAct.filter((r) => r.deltaR > 0);
+		const winRate = wins.length / allAct.length;
+		const mean = avg(allAct);
+		if (winRate >= 0.65 && mean >= 0.35) {
+			const actZh = actionLabelZh(act);
+			clusters.push({
+				title: `${actZh}正向优势执行路径`,
+				applicability: `execution:${act}:edge`,
+				ruleText: `近${windowDays}天 ${actZh} 跨多轮表现稳健（胜率 ${Math.round(winRate * 100)}% / 均 ΔR +${mean.toFixed(2)}R），相近环境下优先沿用该执行方式`,
+				members: wins,
+			});
+		}
+	}
+
+	let observationsAdded = 0;
+	let promotedCount = 0;
+	let pendingApprovalCount = 0;
+
+	for (const cluster of clusters) {
+		for (const m of cluster.members) {
+			const resObs = await recordExperienceLessonObservation(db, {
+				environment: input.environment,
+				title: cluster.title,
+				ruleText: cluster.ruleText,
+				applicability: cluster.applicability,
+				taskId: m.taskId,
+				ledgerId: m.id,
+				observedAt: m.createdAt,
+				mode,
+				now,
+			});
+			if (!resObs.deduplicated) observationsAdded++;
+			if (resObs.promoted) promotedCount++;
+			if (resObs.proposedForApproval) pendingApprovalCount++;
+		}
+	}
+
+	return {
+		scannedLedgerCount: rows.length,
+		clustersMatched: clusters.length,
+		observationsAdded,
+		promotedCount,
+		pendingApprovalCount,
 	};
 }
 

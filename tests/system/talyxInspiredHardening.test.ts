@@ -26,6 +26,7 @@ import {
 	appendExperienceLedger,
 	approveExperienceLesson,
 	consolidateExperienceLessons,
+	distillExperienceCandidatesFromLedger,
 	formatStandingExperiencePrompt,
 	getStandingExperienceLessons,
 	recordExperienceLessonObservation,
@@ -267,7 +268,7 @@ try {
 				ruleText: "点差 > 8bps 时优先 GTX 挂单而非 IOC 追单",
 				applicability: "crypto_breakout",
 				taskId: "single-task-only",
-				ledgerId: led1.id,
+				ledgerId: `${led1.id}_${i}`,
 				mode: "auto",
 				now: t0 + i * 1000,
 			});
@@ -282,7 +283,7 @@ try {
 			ruleText: "点差 > 8bps 时优先 GTX 挂单而非 IOC 追单",
 			applicability: "crypto_breakout",
 			taskId: "cycle-102",
-			ledgerId: led1.id,
+			ledgerId: `${led1.id}_cross`,
 			mode: "ask",
 			now: t0 + 5000,
 		});
@@ -553,6 +554,52 @@ try {
 		assert.equal(rRollback.status, 200);
 		const jRollback = (await rRollback.json()) as any;
 		assert.ok(jRollback.standing.some((s: any) => s.id === pendingId), "rollback 后必须恢复被归档的 standing 教训");
+
+		// 确定性聚类提炼 + ledgerId 幂等防重复计数 + HTTP /distill 验证
+		const distillNow = Date.now();
+		for (const [idx, taskId] of ["dist-task-1", "dist-task-2", "dist-task-3"].entries()) {
+			await appendExperienceLedger(db, {
+				environment: apiEnv,
+				taskId,
+				symbol: "SOL",
+				strategy: "portfolio_ai",
+				action: "select_ioc",
+				hypothesis: "高点差追多测试",
+				outcome: "滑点触发止损",
+				deltaR: -0.42,
+				runRef: `dist-run-${idx}`,
+				now: distillNow - (3 - idx) * 60_000,
+			});
+		}
+		const d1 = await distillExperienceCandidatesFromLedger(db, {
+			environment: apiEnv,
+			windowDays: 30,
+			mode: "ask",
+			now: distillNow,
+		});
+		assert.ok(d1.scannedLedgerCount >= 3, "确定性聚类应扫描到 >=3 条账本记录");
+		assert.ok(d1.clustersMatched >= 2, `应命中 IOC 执行路径与 SOL×select_ioc 聚类，实际=${d1.clustersMatched}`);
+		assert.ok(d1.observationsAdded >= 6, `首次提炼应新增观测，实际=${d1.observationsAdded}`);
+		assert.ok(d1.pendingApprovalCount >= 2, `ask 模式下达到 3次/2任务 的聚类应转入 pending_approval，实际=${d1.pendingApprovalCount}`);
+
+		// 幂等校验：相同账本再次聚类提炼，绝不可重复计数
+		const d2 = await distillExperienceCandidatesFromLedger(db, {
+			environment: apiEnv,
+			windowDays: 30,
+			mode: "ask",
+			now: distillNow + 1000,
+		});
+		assert.equal(d2.observationsAdded, 0, "重复聚类同一事实账本必须 100% 幂等，严禁重复计数");
+
+		// HTTP POST /portfolio/experience/distill 接口验收
+		const rDistill = await dispatchApp.request("http://local/portfolio/experience/distill", {
+			method: "POST",
+		});
+		assert.equal(rDistill.status, 200);
+		const jDistill = (await rDistill.json()) as any;
+		assert.equal(jDistill.success, true);
+		assert.equal(jDistill.distill.observationsAdded, 0);
+		assert.ok(jDistill.pendingApproval.length >= 2, "HTTP /distill 返回应包含待审批聚类教训");
 
 		// 恢复默认 off 模式
 		await dispatchApp.request("http://local/portfolio/experience/mode", {

@@ -6194,22 +6194,63 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     }
 }
 
-/* AI Portfolio Experience Self-Evolution Governance Card */
-.portfolio-exp-box {
+/* Unified AI Portfolio Self-Evolution Card (Numeric Adaptation + Experience Governance) */
+.portfolio-evo-card {
     margin: 14px 0;
-    padding: 14px 16px;
-    border: 1px solid rgba(0, 243, 255, 0.2);
+    padding: 16px 18px;
+    border: 1px solid rgba(0, 243, 255, 0.22);
     border-radius: 8px;
-    background: rgba(6, 14, 28, 0.55);
+    background: rgba(6, 14, 28, 0.58);
     overflow-wrap: anywhere;
 }
-.portfolio-exp-head {
+.portfolio-evo-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+.portfolio-evo-main-title {
+    font-size: 14px;
+    color: var(--neon-cyan);
+    letter-spacing: 0.3px;
+}
+.portfolio-evo-section {
+    padding: 10px 0 4px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.portfolio-evo-divider {
+    margin-top: 12px;
+    padding-top: 14px;
+    border-top: 1px dashed rgba(148, 163, 184, 0.24);
+}
+.portfolio-evo-subhead {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     margin-bottom: 6px;
+    min-width: 0;
+}
+.portfolio-evo-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border: 1px solid rgba(0, 243, 255, 0.32);
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--neon-cyan);
+    background: rgba(0, 243, 255, 0.08);
+    max-width: 100%;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.portfolio-evo-knobs {
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--text-main);
 }
 .portfolio-exp-note {
     display: block;
@@ -6228,7 +6269,7 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
 .portfolio-exp-row[hidden] {
     display: none;
 }
-#tab-config #portfolio-experience-box .cyber-input {
+#tab-config #portfolio-evolution-box .cyber-input {
     box-sizing: border-box;
     margin: 0;
     width: auto;
@@ -6240,7 +6281,7 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     line-height: 36px;
     font-size: 13px;
 }
-#tab-config #portfolio-experience-box .cyber-btn {
+#tab-config #portfolio-evolution-box .cyber-btn {
     box-sizing: border-box;
     margin: 0;
     height: 38px;
@@ -6258,8 +6299,8 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     color: var(--text-dim);
 }
 @media (max-width: 600px) {
-    #tab-config #portfolio-experience-box .cyber-input,
-    #tab-config #portfolio-experience-box .cyber-btn {
+    #tab-config #portfolio-evolution-box .cyber-input,
+    #tab-config #portfolio-evolution-box .cyber-btn {
         height: 44px;
         min-height: 44px;
         line-height: 42px;

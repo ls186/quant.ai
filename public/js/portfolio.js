@@ -256,6 +256,8 @@
 				url += `/lessons/${encodeURIComponent(idOrValue)}/approve`;
 			} else if (action === "archive") {
 				url += `/lessons/${encodeURIComponent(idOrValue)}/archive`;
+			} else if (action === "distill") {
+				url += "/distill";
 			} else if (action === "consolidate") {
 				url += "/consolidate";
 			} else if (action === "rollback") {
@@ -274,7 +276,19 @@
 			if (!r.ok || !data.success) throw Error(data.message || t("经验治理操作失败"));
 			experience = data;
 			renderExperience();
-			window.monitor?.showToast?.(t("AI 经验治理"), t("操作已完成并刷新经验库"), "success");
+			if (action === "distill" && data.distill) {
+				window.monitor?.showToast?.(
+					t("AI 经验治理"),
+					t("扫描账本 {n} 条 · 命中聚类 {c} 组 · 新增观测 {a} 条", {
+						n: data.distill.scannedLedgerCount ?? 0,
+						c: data.distill.clustersMatched ?? 0,
+						a: data.distill.observationsAdded ?? 0,
+					}),
+					"success",
+				);
+			} else {
+				window.monitor?.showToast?.(t("AI 经验治理"), t("操作已完成并刷新经验库"), "success");
+			}
 		} catch (e) {
 			window.monitor?.showToast?.(t("AI 经验治理"), e.message || t("操作失败"), "error");
 			if (el("exp-status")) el("exp-status").textContent = e.message || t("操作失败");
@@ -285,6 +299,7 @@
 	}
 
 	if (el("exp-save-mode")) el("exp-save-mode").onclick = () => void mutateExperience("mode", el("exp-mode")?.value || "off");
+	if (el("exp-distill")) el("exp-distill").onclick = () => void mutateExperience("distill");
 	if (el("exp-consolidate")) el("exp-consolidate").onclick = () => void mutateExperience("consolidate");
 	if (el("exp-rollback")) el("exp-rollback").onclick = () => void mutateExperience("rollback", el("exp-backup-select")?.value || "");
 	if (el("exp-refresh")) el("exp-refresh").onclick = () => void loadExperience();
@@ -345,7 +360,7 @@
 	function lock() {
 		for (const button of [el("adapt-toggle"),el("adapt-rollback")])
 			button.disabled=busy || adaptBusy || !adaptation || !epoch || readonly();
-		for (const item of [el("exp-mode"), el("exp-save-mode"), el("exp-consolidate"), el("exp-backup-select"), el("exp-rollback")].filter(Boolean))
+		for (const item of [el("exp-mode"), el("exp-save-mode"), el("exp-distill"), el("exp-consolidate"), el("exp-backup-select"), el("exp-rollback")].filter(Boolean))
 			item.disabled = busy || expBusy || readonly();
 		if (el("exp-refresh")) el("exp-refresh").disabled = expBusy;
 		const standingFull = Boolean(experience && (experience.standing || []).length >= (experience.hardCap || 12));

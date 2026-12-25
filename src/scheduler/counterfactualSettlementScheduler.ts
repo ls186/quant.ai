@@ -10,6 +10,10 @@ import {
 	settlePendingReviewCounterfactuals,
 } from "../portfolio/counterfactualCases";
 import { runPortfolioAdaptationCycle } from "../portfolio/adaptation";
+import {
+	distillExperienceCandidatesFromLedger,
+	getExperienceModeFromDb,
+} from "../portfolio/experienceProtocol";
 import { initPortfolio } from "../portfolio/store";
 import { quantEnvironment } from "../quant/environment";
 import { createExchangeClient } from "../services/exchangeClient";
@@ -124,6 +128,21 @@ export function createCounterfactualSettlementScheduler(
 						autoPromote: adaptation.state.autoPromote,
 						detail: adaptation.detail,
 					});
+				}
+				const expMode = await getExperienceModeFromDb(db).catch(() => "off" as const);
+				if (expMode !== "off") {
+					const distill = await distillExperienceCandidatesFromLedger(db, {
+						environment: env,
+						mode: expMode,
+						now,
+					}).catch(() => null);
+					if (distill && (distill.observationsAdded > 0 || distill.promotedCount > 0 || distill.pendingApprovalCount > 0)) {
+						logger.info("组合经验确定性聚类提炼完成", {
+							environment: env,
+							mode: expMode,
+							...distill,
+						});
+					}
 				}
 			} catch (error) {
 				logger.warn("组合反事实决策档案结算跳过（下轮重试）", {

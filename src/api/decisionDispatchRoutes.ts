@@ -102,6 +102,14 @@ export function createDecisionDispatchRoutes(authorize:(c:Context)=>Response|und
       return c.json({success:true,...await summarizePortfolioExperience(db,quantEnvironment().id)});
     } catch (e:any) {return c.json({success:false,code:'portfolio_experience_archive_failed',message:String(e?.message||e)},500);}
   });
+  app.post('/portfolio/experience/distill',async c=>{
+    try {
+      const {distillExperienceCandidatesFromLedger,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
+      const envId=quantEnvironment().id;
+      const distill=await distillExperienceCandidatesFromLedger(db,{environment:envId});
+      return c.json({success:true,distill,...await summarizePortfolioExperience(db,envId)});
+    } catch (e:any) {return c.json({success:false,code:'portfolio_experience_distill_failed',message:String(e?.message||e)},500);}
+  });
   app.post('/portfolio/experience/consolidate',async c=>{
     try {
       const {consolidateExperienceLessons,summarizePortfolioExperience}=await import('../portfolio/experienceProtocol');
