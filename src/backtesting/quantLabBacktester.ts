@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
+import { binancePrivateRestBaseUrl } from "../services/binanceEndpointConfig";
 import {
   evaluate4hEma20PullbackSetup,
   evaluate4hKeltnerBreakoutSetup,
@@ -192,9 +193,26 @@ export interface QuantLabSavedRunSummary {
 const defaultDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
 const initializedDbs = new WeakSet<object>();
 const CACHE_DIR = path.resolve(process.cwd(), ".voltagent", "quant-lab-cache");
-const BINANCE_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines";
 const BINANCE_VISION_SPOT_KLINES_FALLBACK = "https://data-api.binance.vision/api/v3/klines";
-const BINANCE_FAPI_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate";
+
+export function resolveQuantLabBinanceEndpoints(
+  useTestnet = process.env.BINANCE_USE_TESTNET === "true",
+): {
+  useTestnet: boolean;
+  klinesUrl: string;
+  fundingUrl: string;
+  allowVisionFallback: boolean;
+  cacheSuffix: string;
+} {
+  const base = binancePrivateRestBaseUrl(useTestnet);
+  return {
+    useTestnet,
+    klinesUrl: `${base}/fapi/v1/klines`,
+    fundingUrl: `${base}/fapi/v1/fundingRate`,
+    allowVisionFallback: !useTestnet,
+    cacheSuffix: useTestnet ? "demo_fapi" : "fapi",
+  };
+}
 const DEFAULT_4H_SYMBOLS = ["ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
 const DEFAULT_15M_SYMBOLS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "ZEC"];
 const HOUR_MS = 3600_000;
@@ -340,13 +358,14 @@ async function fetchBinanceKlinesRange(
   const out: OhlcvBar[] = [];
   let cursor = startMs;
   let guard = 0;
-  let baseUrl = BINANCE_FAPI_KLINES;
+  const endpoints = resolveQuantLabBinanceEndpoints();
+  let baseUrl = endpoints.klinesUrl;
   while (cursor < endMs && guard < 30) {
     guard++;
     const query = `symbol=${encodeURIComponent(symbol)}USDT&interval=${interval}&startTime=${cursor}&endTime=${endMs}&limit=1000`;
     let resp = await fetch(`${baseUrl}?${query}`, { signal: AbortSignal.timeout(15000) });
-    if (!resp.ok && baseUrl === BINANCE_FAPI_KLINES) {
-      // 仅当永续合约接口不可达或异常时降级至现货镜像兜底，避免完全中断回测
+    if (!resp.ok && endpoints.allowVisionFallback && baseUrl === endpoints.klinesUrl) {
+      // 仅当正式网永续合约接口不可达或异常时降级至现货镜像兜底，避免测试网/受限演示环境访问非授权域名
       const fallbackResp = await fetch(`${BINANCE_VISION_SPOT_KLINES_FALLBACK}?${query}`, {
         signal: AbortSignal.timeout(15000),
       });
@@ -395,7 +414,8 @@ async function loadCachedBars(
     return { bars: await customLoader(symbol, interval, startMs, endMs), fromCache: false };
   }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
-  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}_fapi.json`);
+  const endpoints = resolveQuantLabBinanceEndpoints();
+  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}_${endpoints.cacheSuffix}.json`);
   let cached: OhlcvBar[] = [];
   try {
     if (fs.existsSync(cacheFile)) {
@@ -429,11 +449,12 @@ async function loadCachedBars(
 
 async function fetchBinanceFundingRange(symbol: string, startMs: number, endMs: number): Promise<FundingRatePoint[]> {
   const out: FundingRatePoint[] = [];
+  const endpoints = resolveQuantLabBinanceEndpoints();
   let cursor = startMs;
   let guard = 0;
   while (cursor < endMs && guard < 15) {
     guard++;
-    const url = `${BINANCE_FAPI_FUNDING}?symbol=${encodeURIComponent(symbol)}USDT&startTime=${cursor}&endTime=${endMs}&limit=1000`;
+    const url = `${endpoints.fundingUrl}?symbol=${encodeURIComponent(symbol)}USDT&startTime=${cursor}&endTime=${endMs}&limit=1000`;
     const resp = await fetch(url, { signal: AbortSignal.timeout(12000) });
     if (!resp.ok) break;
     const raw = (await resp.json()) as any[];
@@ -461,7 +482,8 @@ async function loadCachedFundingRates(
   if (customLoader) return customLoader(symbol, startMs, endMs);
   try {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
-    const cacheFile = path.join(CACHE_DIR, `${symbol}_funding.json`);
+    const endpoints = resolveQuantLabBinanceEndpoints();
+    const cacheFile = path.join(CACHE_DIR, `${symbol}_${endpoints.cacheSuffix}_funding.json`);
     let cached: FundingRatePoint[] = [];
     if (fs.existsSync(cacheFile)) {
       const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));

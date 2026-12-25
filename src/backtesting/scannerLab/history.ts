@@ -1,6 +1,7 @@
 import { closedMinuteMetrics } from "../../scanner/utils/closedCandleMetrics";
 import { bindIndicatorSource } from "../../scanner/utils/indicatorComparison";
 import { computeIndicatorSnapshot } from "../../scanner/utils/indicatorContract";
+import { binancePrivateRestBaseUrl } from "../../services/binanceEndpointConfig";
 const minute = 60000;
 export type Bar = { t: number; o: number; h: number; l: number; c: number; v: number; q: number };
 export type History = Record<string, Bar[]>;
@@ -10,6 +11,7 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 	const warm: History = {};
 	const funding: Funding = {};
 	const deadline = AbortSignal.timeout(65000);
+	const fapiBase = binancePrivateRestBaseUrl(process.env.BINANCE_USE_TESTNET === "true");
 	const concurrency = 3;
 	let nextIdx = 0;
 
@@ -25,7 +27,7 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 				endTime: String(end - 1),
 				limit: "1500",
 			});
-			const response = await fetch("https://fapi.binance.com/fapi/v1/klines?" + query, {
+			const response = await fetch(`${fapiBase}/fapi/v1/klines?` + query, {
 				signal: deadline,
 				redirect: "error",
 			});
@@ -61,7 +63,7 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 					endTime: String(end - 1),
 					limit: "200",
 				});
-				const r = await fetch("https://fapi.binance.com/fapi/v1/fundingRate?" + params, {
+				const r = await fetch(`${fapiBase}/fapi/v1/fundingRate?` + params, {
 					signal: AbortSignal.timeout(5000),
 					redirect: "error",
 				});
@@ -104,7 +106,7 @@ export async function fetchHistory(symbols: string[], start: number, end: number
 					endTime: String(boundary - 1),
 					limit: "300",
 				});
-				const r = await fetch("https://fapi.binance.com/fapi/v1/klines?" + params, {
+				const r = await fetch(`${fapiBase}/fapi/v1/klines?` + params, {
 					signal: deadline,
 					redirect: "error",
 				});

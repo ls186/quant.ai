@@ -1,4 +1,5 @@
 import type { IExchangeClient, FundingRateHistoryPoint } from "./exchangeClient";
+import { binancePrivateRestBaseUrl } from "./binanceEndpointConfig";
 import { createLogger } from "../utils/loggerUtils";
 
 const logger = createLogger({ name: "funding-crowding-filter", level: "info" });
@@ -222,7 +223,8 @@ export async function getSymbolFundingCrowding(
     if (client && typeof client.getFundingRateHistory === "function") {
       rows = await client.getFundingRateHistory(`${symbol}_USDT`, { limit: 92 });
     } else {
-      const url = `https://fapi.binance.com/fapi/v1/fundingRate?symbol=${encodeURIComponent(symbol)}USDT&limit=92`;
+      const fapiBase = binancePrivateRestBaseUrl(process.env.BINANCE_USE_TESTNET === "true");
+      const url = `${fapiBase}/fapi/v1/fundingRate?symbol=${encodeURIComponent(symbol)}USDT&limit=92`;
       const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (resp.ok) {
         const parsed = await resp.json();

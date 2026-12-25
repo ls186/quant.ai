@@ -157,13 +157,23 @@
   width: 100%;
   grid-column: 1 / -1;
   box-sizing: border-box;
-  z-index: 40;
+  z-index: 60;
   min-height: 180px;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 48px;
+  padding-top: 72px;
   background: rgba(3, 7, 13, 0.45);
   backdrop-filter: blur(2px);
+}
+
+.tab-loading-mask > .tab-loading-card {
+  position: sticky;
+  top: clamp(96px, 32vh, 240px);
+}
+
+/* 父级主标签页加载时强制隐藏子标签页遮罩，杜绝双遮罩重叠 */
+.main-tab-pane.tab-loading-active .tab-pane > .tab-loading-mask {
+  display: none !important;
 }
 
 /* 5. Unified modals, responsive sizing & native confirm dialog */

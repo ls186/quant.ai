@@ -71,11 +71,25 @@
 
     function runWithPaneLoading(pane, loader, text) {
         if (!pane || typeof loader !== 'function') return Promise.resolve();
+        // 中文注释：若外层主标签页已处于加载态，跳过子标签页遮罩，杜绝父子双遮罩同时重叠。
+        const parentMainPane = pane.classList.contains('tab-pane') ? pane.closest('.main-tab-pane') : null;
+        if (parentMainPane && (parentMainPane.classList.contains('tab-loading-active') || (tabLoadingState.get(parentMainPane)?.pending || 0) > 0)) {
+            return Promise.resolve()
+                .then(loader)
+                .catch((error) => {
+                    console.error(error);
+                });
+        }
         const state = tabLoadingState.get(pane) || { pending: 0 };
         state.pending += 1;
         tabLoadingState.set(pane, state);
 
-        const show = () => setPaneLoading(pane, true, text);
+        const show = () => {
+            if (parentMainPane && (parentMainPane.classList.contains('tab-loading-active') || (tabLoadingState.get(parentMainPane)?.pending || 0) > 0)) {
+                return;
+            }
+            setPaneLoading(pane, true, text);
+        };
         const timer = pane.classList.contains('tab-loading-active')
             ? (show(), null)
             : setTimeout(show, TAB_LOADING_DELAY_MS);
@@ -112,16 +126,24 @@
         return window.__scannerScriptPromise;
     }
 
-    function loadConfigSubTabData(targetSubTab) {
+    function loadConfigSubTabData(targetSubTab, { skipMask = false } = {}) {
         if (!document.getElementById('tab-config')?.classList.contains('active')) return Promise.resolve();
+        const runLoader = (pane, loader, text) => {
+            if (skipMask) {
+                return Promise.resolve().then(loader).catch((error) => {
+                    console.error(error);
+                });
+            }
+            return runWithPaneLoading(pane, loader, text);
+        };
         if (targetSubTab === 'tab-news-insight') {
             const targetPane = document.getElementById(targetSubTab);
-            return runWithPaneLoading(targetPane, () => window.monitor?.loadNewsInsightStatus?.({ silent: true }), subTabLoadingText[targetSubTab]);
+            return runLoader(targetPane, () => window.monitor?.loadNewsInsightStatus?.({ silent: true }), subTabLoadingText[targetSubTab]);
         }
         const scannerTabs = new Set(['tab-account-risk', 'tab-scanner', 'tab-symbol-filter', 'tab-filter-config']);
         if (!scannerTabs.has(targetSubTab)) return Promise.resolve();
         const targetPane = document.getElementById(targetSubTab);
-        return runWithPaneLoading(targetPane, () => loadScannerManager().then((scanner) => {
+        return runLoader(targetPane, () => loadScannerManager().then((scanner) => {
             if (!scanner) return;
             if (targetSubTab === 'tab-account-risk') return scanner.ensureSymbolFilterLoaded?.();
             if (targetSubTab === 'tab-scanner') return Promise.all([scanner.ensureScannerConfigLoaded?.(), scanner.ensureSymbolFilterLoaded?.()]);
@@ -425,7 +447,10 @@
                             case 'tab-config':
                                 return Promise.allSettled([
                                     window.loadConfig?.(),
-                                    loadConfigSubTabData(document.querySelector('#tab-config .tab-btn.active')?.getAttribute('data-tab'))
+                                    loadConfigSubTabData(
+                                        document.querySelector('#tab-config .tab-btn.active')?.getAttribute('data-tab'),
+                                        { skipMask: true },
+                                    )
                                 ]);
                             default:
                                 return undefined;
