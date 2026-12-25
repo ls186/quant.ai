@@ -83,6 +83,8 @@
             pane.hidden = !active;
             pane.classList.toggle('active', active);
         }
+        const kpiStrip = root.querySelector('.ai-wb-kpi-strip');
+        if (kpiStrip) kpiStrip.hidden = next === 'equity';
         if (next !== 'stream') setDrawerOpen(false);
         if (next === 'dispatch' && !options.silent) {
             window.DecisionDispatchAuditUI?.load?.();

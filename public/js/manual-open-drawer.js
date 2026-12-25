@@ -450,6 +450,11 @@
                 });
             }
             state.lastServerPreview = res.data;
+            const srvPx = Number(res.data?.preview?.refPrice || res.data?.preview?.markPrice || 0);
+            if (Number.isFinite(srvPx) && srvPx > 0 && !(Number(state.latestPrice) > 0)) {
+                state.latestPrice = srvPx;
+                updateLocalMetrics();
+            }
             if (!box) return;
             const blockers = Array.isArray(res.data?.blockers) ? res.data.blockers : [];
             const warnings = Array.isArray(res.data?.warnings) ? res.data.warnings : [];

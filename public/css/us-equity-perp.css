@@ -1206,7 +1206,7 @@
 .eo-limits[data-warning=true] {background:#292116;color:#ffd185;}
 
 @media (max-width: 520px) {
-  #eo-form .eo-grid label:nth-child(-n+2) {grid-column:1/-1;}
+  #eo-form .eo-grid {grid-template-columns:1fr;}
 }
 
 /* P2: Market Matrix, Three-Engine Radar, Master-Detail Audit & Performance Calendar */
@@ -1282,6 +1282,8 @@
   border: 1px solid rgba(148, 163, 184, 0.18);
   border-radius: 6px;
   background: rgba(6, 14, 28, 0.48);
+  color: var(--text-main, #e6edf3);
+  font-family: inherit;
   cursor: pointer;
   text-align: left;
   transition: border-color 0.15s ease, background 0.15s ease;
@@ -1359,6 +1361,10 @@
 }
 
 @media (max-width: 600px) {
+  .equity-header-actions .equity-refresh-meta {
+    width: 100%;
+    margin-bottom: 2px;
+  }
   .equity-radar-toolbar .cyber-input,
   .equity-radar-toolbar .cyber-btn,
   .equity-radar-tabs .cyber-btn,

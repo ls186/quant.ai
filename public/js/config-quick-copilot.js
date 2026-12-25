@@ -295,7 +295,12 @@
     const eng = data.engines || {};
     const ctx = data.runtimeContext || {};
     const eventRiskLabel = eng.eventRiskMode === 'enforce' ? '拦截' : eng.eventRiskMode === 'shadow' ? '影子' : '关闭';
-    const portfolioLabel = eng.portfolioMode === 'execute' ? '实盘' : eng.portfolioMode === 'shadow' ? '影子' : '传统';
+    const isTestnet = eng.network === 'testnet' || eng.quant15mExecution === 'testnet';
+    const portfolioLabel = eng.portfolioMode === 'execute'
+      ? (isTestnet ? '测试网' : '实盘')
+      : eng.portfolioMode === 'shadow' ? '影子' : '传统';
+    const quant15mExecLabel = eng.quant15mExecution === 'testnet' ? '测试网' : eng.quant15mExecution === 'live' ? '实盘' : eng.quant15mExecution === 'paper' ? '模拟' : (eng.quant15mExecution || '模拟');
+    const eqModeLabel = eng.usEquityDecisionMode === 'quant_only' ? '纯量化' : eng.usEquityDecisionMode === 'quant_ai' ? '量化+AI' : (eng.usEquityDecisionMode || '量化+AI');
     const pills = [
       {
         label: '安全模式',
@@ -304,7 +309,7 @@
       },
       {
         label: '15m 量化',
-        value: eng.quant15mEnabled ? `开启 (${eng.quant15mExecution})` : '已关闭',
+        value: eng.quant15mEnabled ? `开启 (${quant15mExecLabel})` : '已关闭',
         tone: eng.quant15mEnabled ? 'ok' : '',
       },
       {
@@ -314,7 +319,7 @@
       },
       {
         label: '美股三引擎',
-        value: eng.usEquityEnabled ? `开启 (${eng.usEquityDecisionMode || 'quant_ai'})` : '已关闭',
+        value: eng.usEquityEnabled ? `开启 (${eqModeLabel})` : '已关闭',
         tone: eng.usEquityEnabled ? 'ok' : '',
       },
       {

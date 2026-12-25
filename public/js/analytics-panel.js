@@ -308,8 +308,8 @@
 
         const netTone = s.netPnl > 0 ? 'anl-pos' : s.netPnl < 0 ? 'anl-neg' : 'anl-muted';
         const netSub = state.data?.filters?.includeFunding
-            ? `${t('平仓')} ${fmtSigned(s.tradePnl, ' U')} · ${t('资费')} ${fmtSigned(s.totalFunding, ' U')}`
-            : `${t('手续费')} ${Number(s.totalFee || 0).toFixed(2)} U · ${t('资费参考')} ${fmtSigned(s.totalFunding, ' U')}`;
+            ? `${t('平仓')} ${fmtSigned(s.tradePnl, 'U')} · ${t('资费')} ${fmtSigned(s.totalFunding, 'U')}`
+            : `${t('费')} ${Number(s.totalFee || 0).toFixed(2)}U · ${t('资费')} ${fmtSigned(s.totalFunding, 'U')}`;
         addKpi('净实现盈亏', `${fmtSigned(s.netPnl, ' U')}`, netSub, netTone);
 
         const wrTone = s.winRatePct >= 50 ? 'anl-pos' : s.totalTrades > 0 && s.winRatePct < 40 ? 'anl-neg' : '';
@@ -324,7 +324,7 @@
         addKpi(
             '利润因子 PF',
             s.totalTrades > 0 ? s.profitFactor.toFixed(2) : '--',
-            `${t('均盈')} +${s.avgWin.toFixed(2)} / ${t('均亏')} -${s.avgLoss.toFixed(2)} · E ${fmtSigned(s.expectancy, 'U')}`,
+            `${t('均盈')} +${s.avgWin.toFixed(2)} / ${t('均亏')} -${s.avgLoss.toFixed(2)} · E${fmtSigned(s.expectancy, 'U')}`,
             pfTone,
         );
 
@@ -345,11 +345,15 @@
             s.bestDay && s.bestDay.pnl > 0 ? 'anl-pos' : '',
         );
 
+        const ddPct = Math.abs(Number(s.maxDrawdownPct || 0));
+        const ddUsdt = Math.abs(Number(s.maxDrawdownUsdt || 0));
+        const ddValText = ddPct > 1e-6 ? `-${ddPct.toFixed(2)}%` : (ddUsdt > 1e-6 ? `-${ddUsdt.toFixed(2)} U` : '0.00 U');
+        const ddSubUsdt = ddUsdt > 1e-6 ? `-${ddUsdt.toFixed(2)} U` : '0.00 U';
         addKpi(
             '最大回撤 / 夏普',
-            s.maxDrawdownPct > 0 ? `-${s.maxDrawdownPct.toFixed(2)}%` : `-${s.maxDrawdownUsdt.toFixed(2)} U`,
-            `-${s.maxDrawdownUsdt.toFixed(2)} U · Sharpe ${s.sharpeRatio.toFixed(2)}`,
-            s.maxDrawdownPct > 15 ? 'anl-neg' : '',
+            ddValText,
+            `${ddSubUsdt} · Sharpe ${Number(s.sharpeRatio || 0).toFixed(2)}`,
+            ddPct > 15 ? 'anl-neg' : '',
         );
     }
 

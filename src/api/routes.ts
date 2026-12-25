@@ -10537,6 +10537,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				snapshots: snapshots.slice(0, 8),
 				runtimeContext,
 				engines: {
+					network: quantEnvironment().network,
 					safetyMode: values.OPERATION_SAFETY_MODE || "normal",
 					eventRiskMode: values.EVENT_RISK_MODE || "shadow",
 					tradingLoopsEnabled: values.TRADING_LOOPS_ENABLED === "true",

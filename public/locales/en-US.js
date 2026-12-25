@@ -2699,4 +2699,13 @@ window.QuantEnglish = Object.freeze({
     '美股快照': 'Equity Snapshot',
     '美股行情响应无效': 'Invalid US equity market response',
     '美股绩效口径筛选': 'Filter US equity performance mode',
+    '当前无美股持仓': 'No open US equity positions',
+    '{asset} {shown} / 总 {total}': '{asset} {shown} / {total} total',
+    '费': 'Fee',
+    '已核验': 'Verified',
+    '量化+AI': 'Quant+AI',
+    '纯量化': 'Pure Quant',
+    '模拟': 'Paper',
+    '实盘': 'Live',
+    '影子评估': 'Shadow Eval',
 });

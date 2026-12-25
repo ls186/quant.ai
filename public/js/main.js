@@ -1596,13 +1596,16 @@ class TradingMonitor {
         this.toggleTradeChartEmpty(true, '加载K线中...');
         const isEqSymbol = this.isUsEquityTradeSymbol(symbol);
         const eqStrip = document.getElementById('portfolio-equity-strip');
-        if (eqStrip) eqStrip.hidden = !isEqSymbol;
+        if (eqStrip) {
+            eqStrip.hidden = true;
+            if (!isEqSymbol) eqStrip.innerHTML = '';
+        }
         try {
             if (isEqSymbol) {
                 const eqPair = `${symbol}USDT`;
                 const authHeaders = this.getAuthHeaders ? this.getAuthHeaders() : {};
                 const [kRes, obRes] = await Promise.all([
-                    fetch(`/api/tokenized-stock-contracts/klines?symbol=${encodeURIComponent(eqPair)}&interval=${encodeURIComponent(timeframe)}&limit=240`, { headers: authHeaders }),
+                    fetch(`/api/tokenized-stock-contracts/candles?symbol=${encodeURIComponent(eqPair)}&interval=${encodeURIComponent(timeframe)}&limit=240`, { headers: authHeaders }),
                     fetch(`/api/tokenized-stock-contracts/orderbook?symbol=${encodeURIComponent(eqPair)}&limit=10`, { headers: authHeaders }).catch(() => null),
                 ]);
                 const kData = await kRes.json();
@@ -1632,11 +1635,16 @@ class TradingMonitor {
                 this.tradeChart.trades = [];
                 this.tradeChart.loading = false;
                 if (eqStrip && obData?.success) {
-                    const spread = obData.spreadBps != null ? `${Number(obData.spreadBps).toFixed(1)} bps` : '--';
-                    const idxPx = obData.indexPrice != null ? `$${this.formatChartPrice(Number(obData.indexPrice))}` : '--';
-                    const dev = obData.indexDeviationBps != null ? `${Number(obData.indexDeviationBps).toFixed(1)} bps` : '--';
-                    const depth = obData.depthUsdt != null ? `$${Math.round(Number(obData.depthUsdt)).toLocaleString()}` : '--';
-                    const fr = obData.fundingRate != null ? `${(Number(obData.fundingRate) * 100).toFixed(4)}%` : '--';
+                    const obSum = obData.summary || {};
+                    const rawSpread = obSum.spreadBps ?? obData.spreadBps;
+                    const rawDepth = obSum.depthUsdt ?? ((Number.isFinite(Number(obSum.bidDepthUsdt)) && Number.isFinite(Number(obSum.askDepthUsdt)))
+                        ? Number(obSum.bidDepthUsdt) + Number(obSum.askDepthUsdt)
+                        : obData.depthUsdt);
+                    const spread = rawSpread != null && Number.isFinite(Number(rawSpread)) ? `${Number(rawSpread).toFixed(1)} bps` : '--';
+                    const idxPx = obData.indexPrice != null && Number.isFinite(Number(obData.indexPrice)) ? `$${this.formatChartPrice(Number(obData.indexPrice))}` : '--';
+                    const dev = obData.indexDeviationBps != null && Number.isFinite(Number(obData.indexDeviationBps)) ? `${Number(obData.indexDeviationBps).toFixed(1)} bps` : '--';
+                    const depth = rawDepth != null && Number.isFinite(Number(rawDepth)) && Number(rawDepth) > 0 ? `$${Math.round(Number(rawDepth)).toLocaleString()}` : '--';
+                    const fr = obData.fundingRate != null && Number.isFinite(Number(obData.fundingRate)) ? `${(Number(obData.fundingRate) * 100).toFixed(4)}%` : '--';
                     const tFn = (k) => (window.QuantI18n?.t ? window.QuantI18n.t(k) : k);
                     eqStrip.innerHTML = `<span class="position-profile-mini equity">${this.escapeHtml(tFn('美股永续'))}</span>
                         <span>${this.escapeHtml(tFn('指数价'))} <strong translate="no">${this.escapeHtml(idxPx)}</strong></span>
@@ -1645,6 +1653,11 @@ class TradingMonitor {
                         <span>${this.escapeHtml(tFn('盘口深度'))} <strong translate="no">${this.escapeHtml(depth)}</strong></span>
                         <span>${this.escapeHtml(tFn('资金费率'))} <strong translate="no">${this.escapeHtml(fr)}</strong></span>`;
                     eqStrip.hidden = false;
+                }
+                const lastClose = normCandles.length ? normCandles[normCandles.length - 1].close : (obData?.lastPrice || obData?.markPrice || 0);
+                if (lastClose > 0) {
+                    this.tradeSymbolCatalog.equityPrices.set(symbol, lastClose);
+                    window.ManualOpenDrawer?.syncLivePrice?.();
                 }
                 this.updateChartPosition();
                 this.updateCandleReadout();
@@ -2007,10 +2020,21 @@ class TradingMonitor {
         const matches = positions?.filter(pos => this.normalizeChartSymbol(pos.symbol) === this.tradeChart.symbol) || [];
         const position = matches.find(pos => this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid) === this._selectedPositionKey) || matches[0];
         this._selectedPositionKey = position ? this.posKey(position.symbol, position.side, position.positionUid || position.position_uid) : '';
+        const assetFilter = this._portfolioAssetFilter || 'all';
+        const filteredList = assetFilter === 'all'
+            ? (positions || [])
+            : (positions || []).filter((pos) => {
+                const isEq = pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity';
+                return assetFilter === 'us_equity' ? isEq : !isEq;
+            });
         const selection = t => position ? [
             position.symbol, t(String(position.side).toLowerCase() === 'long' ? '多' : '空'),
             Number(position.unrealizedPnl || 0).toFixed(2)
-        ].filter(Boolean).join(' · ') : positions?.length === 0 ? t('暂无活动持仓') :
+        ].filter(Boolean).join(' · ') : assetFilter !== 'all' ? t('{asset} {shown} / 总 {total}', {
+            asset: t(assetFilter === 'us_equity' ? '美股' : '加密'),
+            shown: filteredList.length,
+            total: positions?.length || 0,
+        }) : positions?.length === 0 ? t('暂无活动持仓') :
             positions?.length ? t('持仓数 {count}', {count:positions.length}) : '';
         QuantI18n.bind(document.getElementById('position-selection'), selection);
         for (const row of panel.querySelectorAll('[data-pos-key]')) row.classList.toggle('is-selected', row.dataset.posKey === this._selectedPositionKey);
@@ -3588,7 +3612,10 @@ class TradingMonitor {
             this._positionMetaByKey.clear();
             if (filtered.length === 0) {
                 this.updateChartPosition();
-                const emptyMarkup = `<tr class="portfolio-empty-row"><td colspan="6"><div class="portfolio-empty-state"><div class="portfolio-empty-copy"><strong data-i18n>暂无活动持仓</strong></div><button type="button" class="cyber-btn" data-jump-quant="1" data-i18n>前往量化交易</button></div></td></tr>`;
+                const isEqEmpty = assetFilter === 'us_equity';
+                const emptyMarkup = isEqEmpty
+                    ? `<tr class="portfolio-empty-row"><td colspan="6"><div class="portfolio-empty-state"><div class="portfolio-empty-copy"><strong data-i18n>当前无美股持仓</strong></div><button type="button" class="cyber-btn" data-jump-equity="1" data-i18n>前往美股永续</button></div></td></tr>`
+                    : `<tr class="portfolio-empty-row"><td colspan="6"><div class="portfolio-empty-state"><div class="portfolio-empty-copy"><strong data-i18n>暂无活动持仓</strong></div><button type="button" class="cyber-btn" data-jump-quant="1" data-i18n>前往量化交易</button></div></td></tr>`;
                 if (tbody._posMarkup !== emptyMarkup) {
                     tbody.innerHTML = emptyMarkup;
                     QuantI18n.apply(tbody);
@@ -5498,8 +5525,8 @@ class TradingMonitor {
             if (data.success) {
                 this.showToast('恢复完成', `${data.message || '系统默认参数已恢复'}，共更新 ${data.updatedCount || 0} 项`, 'success');
                 await Promise.allSettled([
-                    this.loadRuntimeConfig(),
-                    this.loadDynamicPositionConfig()
+                    this.loadRuntimeConfig({ silent: true }),
+                    this.loadDynamicPositionConfig({ silent: true })
                 ]);
             } else {
                 this.showToast('恢复失败', data.message || '恢复默认参数失败', 'error');
@@ -5700,8 +5727,8 @@ class TradingMonitor {
                 this.showToast('导入完成', `${data.message || '配置备份已导入'}，共更新 ${data.updatedCount || 0} 项${reloaded}${skipped}${stopped}`, 'success');
                 this.pendingConfigBackup = null;
                 await Promise.allSettled([
-                    this.loadRuntimeConfig(),
-                    this.loadDynamicPositionConfig(),
+                    this.loadRuntimeConfig({ silent: true }),
+                    this.loadDynamicPositionConfig({ silent: true }),
                     this.loadNewsInsightStatus({ silent: true }),
                     this.loadOperationMode(),
                     window.scannerManager?.loadScannerAdmissionConfig?.(),
@@ -6661,6 +6688,10 @@ class TradingMonitor {
                     return;
                 }
                 window.QuantUI?.AppNav?.go({ tab: 'tab-ai-logs', symbol: sym });
+                return;
+            }
+            if (event.target.closest('[data-jump-equity="1"]')) {
+                window.QuantUI?.AppNav?.go({ tab: 'tab-tokenized-equities' });
                 return;
             }
             if (event.target.closest('[data-jump-quant="1"], [data-jump-scan="1"]')) {
@@ -11655,8 +11686,8 @@ window.loadPositions = () => runMonitorTask(() => monitor.loadPositionsData());
 window.loadTrades = () => runMonitorTask(() => monitor.loadTradesPage(monitor.tradesPage || 1));
 window.loadPortfolioTab = () => runMonitorTask(() => monitor.loadPortfolioTab());
 window.loadConfig = () => runMonitorTask(() => Promise.allSettled([
-    monitor.loadRuntimeConfig(),
-    monitor.loadDynamicPositionConfig(),
+    monitor.loadRuntimeConfig({ silent: true }),
+    monitor.loadDynamicPositionConfig({ silent: true }),
     monitor.loadNewsInsightStatus({ silent: true })
 ]));
 window.loadDecisions = () => runMonitorTask(() => monitor.loadDecisionsHistory());

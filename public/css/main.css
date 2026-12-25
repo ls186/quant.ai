@@ -2092,6 +2092,8 @@ body {
   position: relative;
   height: 420px;
   min-height: 300px;
+  overflow: hidden;
+  max-width: 100%;
 }
 #trade-kline-chart {
   width: 100%;
@@ -6309,18 +6311,27 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
 
 /* Plan A: Unified Cross-Asset Positions Filter & US Equity K-Line Basis Strip */
 .portfolio-asset-filter {
-    display: inline-flex;
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
+    margin: -4px 0 10px;
 }
 .portfolio-asset-pill {
     box-sizing: border-box;
     margin: 0;
     height: 28px;
     min-height: 28px;
-    padding: 0 10px;
+    padding: 0 12px;
     font-size: 12px;
     white-space: nowrap;
+}
+@media (max-width: 600px) {
+    .portfolio-asset-pill {
+        flex: 1 1 0;
+        height: 34px;
+        min-height: 34px;
+    }
 }
 .portfolio-asset-pill.is-active {
     border-color: var(--neon-cyan);

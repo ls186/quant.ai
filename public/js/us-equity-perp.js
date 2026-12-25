@@ -1432,6 +1432,23 @@
 		}
 	}
 
+	function executionModeLabel(mode) {
+		const m = String(mode || "").toLowerCase();
+		if (m === "dry_run") return t("模拟演练");
+		if (m === "testnet") return t("测试网");
+		if (m === "live") return t("正式实盘");
+		return m || "--";
+	}
+
+	function formatObservationScope(scope, revision) {
+		const raw = String(scope || "");
+		const parts = raw.split(":");
+		const ex = (parts[0] || "binance").toUpperCase();
+		const net = parts[1] === "testnet" ? t("测试网") : parts[1] === "live" ? t("正式盘") : (parts[1] || "");
+		const rev = revision != null ? ` · v${revision}` : "";
+		return `${ex} ${net}${rev}`.trim();
+	}
+
 	function renderAuditWorkspace() {
 		const auditRoot = el("ai-view-equity") || root;
 		const listEl = el("equity-audit-list");
@@ -1502,7 +1519,7 @@
 						</span>
 						<span class="equity-refresh-meta" translate="no">${esc(fmtTime(cy.asOf))}</span>
 					</div>
-					<strong translate="no">${esc(plan.select ? `${plan.select.symbol} · ${plan.select.side.toUpperCase()}` : `${cy.executionMode} · ${modelLabel(cy.model)}`)}</strong>
+					<strong translate="no">${esc(plan.select ? `${plan.select.symbol} · ${plan.select.side.toUpperCase()}` : `${executionModeLabel(cy.executionMode)} · ${modelLabel(cy.model)}`)}</strong>
 					<span class="equity-audit-row-rationale" translate="no">${esc(plan.rationale || cy.reason || "--")}</span>
 				</button>`;
 			})
@@ -1531,7 +1548,7 @@
 				<span>${esc(t("模型："))}<span translate="no">${esc(modelLabel(selected.model))}</span></span>
 				<span>${esc(t("耗时："))}<span translate="no">${esc(latency)}</span></span>
 				<span>Tokens: <span translate="no">${esc(tokens)}</span></span>
-				<span>${esc(t("模式："))}<span translate="no">${esc(selected.executionMode)}</span></span>
+				<span>${esc(t("模式："))}<span>${esc(executionModeLabel(selected.executionMode))}</span></span>
 			</div>
 			${rejected.length ? `<div class="equity-cycle-meta" style="margin-bottom:10px;"><span class="equity-badge equity-badge-warn">${esc(t("硬风控拦截：{reasons}", { reasons: rejected.map((r) => budgetReasonLabel(r)).join("、") }))}</span></div>` : ""}
 			${actions.length ? `<div style="margin-bottom:12px;">
@@ -2392,7 +2409,11 @@
 				if(field.type==="checkbox")target.checked=field.checked;
 				else target.value=field.value;
 			}
-			obs("scope").textContent=observation.scope+" · v"+observation.revision;
+			const scopeEl = obs("scope");
+			if (scopeEl) {
+				scopeEl.textContent = formatObservationScope(observation.scope, observation.revision);
+				scopeEl.title = observation.scope + " · v" + observation.revision;
+			}
 			resetPreview();
 			syncRefresh();
 			if(dirty)obs("message").textContent=tr("偏好尚未保存","Unsaved preferences");
@@ -2442,7 +2463,11 @@
 		observation=data;
 		dirty=false;
 		resetPreview();
-		obs("scope").textContent=data.scope+" · v"+data.revision;
+		const scopeEl = obs("scope");
+		if (scopeEl) {
+			scopeEl.textContent = formatObservationScope(data.scope, data.revision);
+			scopeEl.title = data.scope + " · v" + data.revision;
+		}
 		for(const [key,value] of Object.entries({...data.recommendation,equityDiscoveryMode:data.equityDiscoveryMode,equityObserveScope:data.equityObserveScope})){
 			if(key==="excludeLeveragedInverse")obs(key).checked=value;
 			else obs(key).value=value;

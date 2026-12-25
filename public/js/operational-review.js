@@ -68,8 +68,33 @@
 
   function fmtSignedUsdt(v) {
     if (v == null || !Number.isFinite(Number(v))) return '—';
-    const n = Number(v);
-    return `${n >= 0 ? '+' : ''}${n.toFixed(8).replace(/(\.\d{2,}?)0+$/, '$1')} U`;
+    const n = Math.abs(Number(v)) < 1e-9 ? 0 : Number(v);
+    return `${n >= 0 ? '+' : ''}${n.toFixed(4).replace(/(\.\d{2,}?)0+$/, '$1')} U`;
+  }
+
+  function channelModeLabel(mode) {
+    const raw = String(mode || '').trim();
+    if (!raw) return '';
+    const map = {
+      execute: '组合执行',
+      shadow: '影子评估',
+      legacy: '传统模式',
+      paper: '模拟',
+      testnet: '测试网',
+      live: '实盘',
+      dry_run: '模拟演练',
+      quant_ai: '量化+AI',
+      quant_only: '纯量化',
+    };
+    return raw.split(/(\s*[·\/,]\s*)/).map((part) => map[part.toLowerCase()] ? t(map[part.toLowerCase()]) : part).join('');
+  }
+
+  function formatStatusText(text) {
+    const raw = String(text || '');
+    if (!raw) return '';
+    return t(raw)
+      .replace(/\(reviewed\)/gi, `(${t('已核验')})`)
+      .replace(/\(settled\)/gi, `(${t('已结算')})`);
   }
 
   function setStaleBadge(visible) {
@@ -255,14 +280,14 @@
       nameTh.scope = 'row';
       nameTh.append(
         make('span', t(ch.label)),
-        make('span', ch.mode || '', 'diag-subline diag-mono'),
+        make('span', channelModeLabel(ch.mode), 'diag-subline diag-mono'),
       );
 
       const stTd = make('td', '');
       if (ch.strategy) stTd.append(make('span', t('策略明细'), 'diag-subline'));
       else stTd.append(
         make('span', cLabels[ch.status] || ch.status, `diagnostic-badge diagnostic-${ch.status}`),
-        make('span', t(ch.statusText || ''), 'diag-subline'),
+        make('span', formatStatusText(ch.statusText || ''), 'diag-subline'),
       );
       const funnelTd = make('td', '');
       renderFunnel(funnelTd, ch);

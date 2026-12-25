@@ -144,9 +144,19 @@
   transform: none;
 }
 
+.main-tab-pane.tab-loading-active,
+.tab-pane.tab-loading-active {
+  position: relative;
+}
+
 .tab-loading-mask {
   position: absolute;
   inset: 0;
+  left: 0;
+  right: 0;
+  width: 100%;
+  grid-column: 1 / -1;
+  box-sizing: border-box;
   z-index: 40;
   min-height: 180px;
   align-items: flex-start;

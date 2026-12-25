@@ -64,6 +64,9 @@
     padding: 2px;
     gap: 2px;
 }
+.anl-seg[hidden] {
+    display: none !important;
+}
 
 .anl-seg-btn {
     border: none;
