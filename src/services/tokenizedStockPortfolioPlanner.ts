@@ -2656,8 +2656,35 @@ export async function runUsEquityPortfolioCycle(options: {
 						state:extraRes.state, intentId:extraRes.intentId, orderId: (extraRes.order as any)?.id ? String((extraRes.order as any).id) : undefined,
 					});
 				}
-				if (anyXsecSuccess && await validSupply()) {
+				const allXsecTargets = [candidate, ...extraXsecCandidates];
+				const targetLongCount = allXsecTargets.filter((c) => c.side === "long").length;
+				const targetShortCount = allXsecTargets.filter((c) => c.side === "short").length;
+				const xsecEntryActions = actions.filter(
+					(a) => (a.type === "open" || a.type === "place_limit") && a.success,
+				);
+				const longSuccessCount = xsecEntryActions.filter((a) => a.side === "long").length;
+				const shortSuccessCount = xsecEntryActions.filter((a) => a.side === "short").length;
+				const totalSuccessCount = longSuccessCount + shortSuccessCount;
+				const isTwoSidedTarget = targetLongCount > 0 && targetShortCount > 0;
+				const xsecBalanced = isTwoSidedTarget
+					? longSuccessCount >= 1 &&
+						shortSuccessCount >= 1 &&
+						Math.abs(longSuccessCount - shortSuccessCount) <= 1 &&
+						totalSuccessCount >= Math.ceil(allXsecTargets.length * (2 / 3))
+					: totalSuccessCount >= allXsecTargets.length && totalSuccessCount > 0;
+				if (xsecBalanced && await validSupply()) {
 					await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
+				} else if (anyXsecSuccess) {
+					logger.warn(
+						{
+							cycleId: snapshot.cycleId,
+							targetLongCount,
+							targetShortCount,
+							longSuccessCount,
+							shortSuccessCount,
+						},
+						"xsec_momentum 再平衡多空腿不平衡或未达目标，暂不标记当日已完成以允许后续补腿",
+					);
 				}
 			}
 		}

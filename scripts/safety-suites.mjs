@@ -75,6 +75,7 @@ export const safetySuites = {
     'gateOkxPositionDelivery.test.ts',
     'okxAccountProtection.test.ts',
     'p0SafetyHardening.test.ts',
+    'p1ClosedLoopHardening.test.ts',
   ],
   core: [
     'dataRetention.test.ts',

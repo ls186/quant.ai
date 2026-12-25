@@ -2962,6 +2962,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						(position.side === "short" && beStop > markPrice && beStop < (position.stopLoss || Infinity));
 					if (validBe) {
 						const prevOrderId = position.nativeStopOrderId;
+						const prevStop = position.stopLoss;
+						const prevMeta = position.metadata;
 						position.stopLoss = beStop;
 						const nextMeta = {
 							...(position.metadata || {}),
@@ -2975,7 +2977,33 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 							if (prevOrderId && typeof client.cancelProtectiveStop === "function") {
 								await client.cancelProtectiveStop(position.contract, prevOrderId).catch(() => null);
 							}
-							await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+							try {
+								await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+							} catch (reattachErr) {
+								console.error(
+									`[tokenized-stock] 美股移保本重挂原生止损失败 (${position.symbol} beStop=${beStop} prevStop=${prevStop})，立即回退尝试恢复原止损单避免裸仓:`,
+									message(reattachErr),
+								);
+								position.stopLoss = prevStop;
+								position.metadata = prevMeta;
+								if (prevStop && prevStop > 0) {
+									try {
+										await attachVerifiedNativeStop(client, position, info, { allowProfitLock: true, markPrice });
+										actions.push({
+											positionId: position.positionId,
+											symbol: position.symbol,
+											action: "stop_reattached",
+											detail: `移保本至 ${beStop} 失败，已恢复原原生止损 ${prevStop}`,
+										});
+										continue;
+									} catch (restoreErr) {
+										await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
+										throw restoreErr;
+									}
+								}
+								await latchAccountHalt(dbClient, `equity_breakeven_reattach_failed:${position.symbol}`, false).catch(() => {});
+								throw reattachErr;
+							}
 						} else {
 							await dbClient.execute({
 								sql: "UPDATE tokenized_stock_contract_positions SET stop_loss=?, metadata_json=?, updated_at=? WHERE position_id=?",

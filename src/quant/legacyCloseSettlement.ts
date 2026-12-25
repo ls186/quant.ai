@@ -1,6 +1,7 @@
 import { readExitContractPositions } from "../services/reductionPositions";
 import { singleEntryCost } from './singleEntryCost';
 import { settleTp1Stop } from "./tp1Settlement";
+import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import type { Client, InValue } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { calculateRoundTripFee, getTakerFeeRate } from "../utils/feeUtils";
@@ -139,6 +140,12 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
       args: [order.id, intent.symbol, uid, String(context.position?.time_horizon || "medium_term"),
         String(context.position?.risk_profile || "medium_term"), plan.side, order.price, order.quantity, plan.leverage, pnl, fee,
         getChinaTimeISO(), toTradeDbStatus(order.status, true)],
+    });
+    await stampCloseTradeAttribution(tx, {
+      orderId: order.id,
+      positionUid: uid,
+      orderSource: context.position?.source,
+      openedStrategy: context.position?.opened_strategy,
     });
     await settleTp1Stop(tx, context.exitContext, uid || undefined, remaining);
     await tx.execute({ sql: "UPDATE quant_order_intents SET status='completed',updated_at=?,last_error=NULL WHERE client_order_id=?",

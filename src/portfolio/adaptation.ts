@@ -355,8 +355,6 @@ export async function buildRecentPerformanceFeedback(
 	let shortCount = 0;
 	let shortNetPnlUsdt = 0;
 	if (tables.has("trades") && tables.has("ai_portfolio_actions")) {
-		const sinceIso = new Date(sinceMs).toISOString();
-		const asOfIso = new Date(asOf).toISOString();
 		const tradeRows = (
 			await db.execute({
 				sql: `WITH pf_uids AS (
@@ -376,13 +374,17 @@ export async function buildRecentPerformanceFeedback(
         JOIN pf_uids u ON u.uid = t.position_uid
         WHERE t.status = 'filled'
         GROUP BY t.position_uid
-        HAVING open_qty > 0 AND abs(open_qty - close_qty) <= 1e-8
-          AND closed_at >= ? AND closed_at < ?
-        ORDER BY closed_at DESC LIMIT 40`,
-				args: [environment, sinceIso, asOfIso],
+        HAVING open_qty > 0 AND abs(open_qty - close_qty) <= 1e-8`,
+				args: [environment],
 			})
 		).rows;
-		for (const r of tradeRows) {
+		// Parse timestamps in JS so mixed +08:00 and UTC 'Z' strings never suffer 8h lexical drift.
+		const filtered = tradeRows
+			.map((r) => ({ r, closedMs: Date.parse(String(r.closed_at || "")) }))
+			.filter(({ closedMs }) => Number.isFinite(closedMs) && closedMs >= sinceMs && closedMs < asOf)
+			.sort((a, b) => b.closedMs - a.closedMs)
+			.slice(0, 40);
+		for (const { r } of filtered) {
 			const pnl = Number(r.net_pnl);
 			if (!Number.isFinite(pnl)) continue;
 			closedCount++;
@@ -687,8 +689,8 @@ function scoreOutOfSampleEntryCase(
 ): number {
 	if (row.action !== "select") return 0;
 	let baseR = Number(row.action_r || 0);
-	// Anti-chase filter effect
-	const ret4h = Math.abs(Number(row.features?.return4h ?? 0));
+	// Anti-chase filter effect (supports both nested 'market.return4h' and legacy flat 'return4h')
+	const ret4h = Math.abs(Number(row.features?.["market.return4h"] ?? row.features?.return4h ?? 0));
 	if (Number.isFinite(ret4h) && ret4h > knobs.antiChase4hPct) {
 		return 0;
 	}
@@ -911,19 +913,27 @@ export async function runPortfolioAdaptationCycle(
 				champR = scoreOutOfSampleReviewCase(state.championKnobs, payload);
 				challR = scoreOutOfSampleReviewCase(ch.proposedKnobs, payload);
 			}
-			ch.shadowEvaluations += 1;
-			ch.championShadowR = round(ch.championShadowR + champR, 4);
-			ch.challengerShadowR = round(ch.challengerShadowR + challR, 4);
-			ch.championPeakR = Math.max(ch.championPeakR, ch.championShadowR);
-			ch.challengerPeakR = Math.max(ch.challengerPeakR, ch.challengerShadowR);
-			ch.championMaxDdR = round(
-				Math.max(ch.championMaxDdR, ch.championPeakR - ch.championShadowR),
-				4,
-			);
-			ch.challengerMaxDdR = round(
-				Math.max(ch.challengerMaxDdR, ch.challengerPeakR - ch.challengerShadowR),
-				4,
-			);
+			// Do not dilute shadowEvaluations with zero-impact wait/reject entry candidates.
+			const isZeroNonSelectEntry =
+				item.kind === "entry" &&
+				String(item.row.action) !== "select" &&
+				champR === 0 &&
+				challR === 0;
+			if (!isZeroNonSelectEntry) {
+				ch.shadowEvaluations += 1;
+				ch.championShadowR = round(ch.championShadowR + champR, 4);
+				ch.challengerShadowR = round(ch.challengerShadowR + challR, 4);
+				ch.championPeakR = Math.max(ch.championPeakR, ch.championShadowR);
+				ch.challengerPeakR = Math.max(ch.challengerPeakR, ch.challengerShadowR);
+				ch.championMaxDdR = round(
+					Math.max(ch.championMaxDdR, ch.championPeakR - ch.championShadowR),
+					4,
+				);
+				ch.challengerMaxDdR = round(
+					Math.max(ch.challengerMaxDdR, ch.challengerPeakR - ch.challengerShadowR),
+					4,
+				);
+			}
 			seen.add(item.id);
 			ch.evaluatedCaseIds = [...seen].slice(-200);
 			progressed = true;

@@ -2,6 +2,7 @@ import { captureTradeExecutionState, tryAcquirePositionReconciliation } from "./
 import type { Client } from "@libsql/client";
 import type { InternalOrderStatus } from "./orderUtils";
 import { getChinaTimeISO } from "./timeUtils";
+import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import { clearClosedPositionAuxState, validateExchangePositions } from "./positionStateUtils";
 import { quantEnvironment } from "../quant/environment";
 import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
@@ -440,6 +441,12 @@ async function backfillExternalCryptoFills(params: {
           tsIso,
         ],
       });
+      if (tradeType === "close" && positionUid) {
+        await stampCloseTradeAttribution(dbClient, {
+          orderId: oid,
+          positionUid,
+        }).catch(() => {});
+      }
       inserted++;
     }
     return inserted;

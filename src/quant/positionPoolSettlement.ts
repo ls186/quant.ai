@@ -7,6 +7,7 @@ import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership"
 import { settlePositionCycleTransitionFeedback } from "../utils/positionCycleTransitionFeedback";
 import { clearClosedPositionAuxState } from "../utils/positionStateUtils";
 import { quantCloseStatement } from "./closeAudit";
+import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import type { ExecutionFill } from "../services/executionFills";
 import { resolveEmergencyPoolPlan } from './emergencyPool';
 import { settleDynamicReduction } from "./dynamicReduceSettlement";
@@ -104,6 +105,12 @@ export async function settlePositionPoolClose(db: Client, client: PoolClient, in
       await tx.execute({ sql: `INSERT INTO trades(order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,pnl,fee,timestamp,status)
         VALUES(?,?,?,?,?,?,'close',?,?,?,?,?,?,'filled')`, args: [orderId, plan.symbol, plan.targetPositionUid, proof.target.timeHorizon, proof.target.riskProfile,
         plan.side, proof.price, quantity, proof.target.leverage, proof.pnl, proof.fee, proof.timestamp] });
+      await stampCloseTradeAttribution(tx, {
+        orderId,
+        positionUid: plan.targetPositionUid,
+        orderSource: position?.source,
+        openedStrategy: position?.opened_strategy,
+      });
     }
     const audit = quantCloseStatement({ position, orderId, price: proof.price, quantity, remaining: proof.remaining, pnl: proof.pnl, fee: proof.fee,
       fillIds: proof.fills.map(fill => fill.id), occurredAt: proof.timestamp, exitContext: context.exitContext, costBasis });

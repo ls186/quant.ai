@@ -365,7 +365,7 @@ export function evaluateCounterfactualChoice(params: {
 
 	if (choice.action === "select") {
 		counterfactualR = 0;
-		if (execution === "gtx" && candidate.makerPrice) {
+		if (candidate.makerPrice) {
 			const gtxRisk = Math.abs(candidate.makerPrice - stop);
 			const gtxTp = isLong
 				? candidate.makerPrice + gtxRisk * tpMultiple
@@ -380,7 +380,9 @@ export function evaluateCounterfactualChoice(params: {
 				orderType: "gtx",
 				futureCandles,
 			});
-			actionR = gtx.netR;
+			actionR = execution === "gtx" ? gtx.netR : ioc.netR;
+			// Positive executionDeltaR means GTX outperformed IOC; computed for both GTX and IOC selects
+			// so adaptation can evaluate both prefer_gtx and prefer_ioc challengers symmetrically.
 			executionDeltaR = round(gtx.netR - ioc.netR);
 		} else {
 			actionR = ioc.netR;
@@ -678,18 +680,19 @@ export async function settlePendingCounterfactualCases(
 	const horizonMs = options.horizonMs ?? 24 * 3600_000;
 	const maxCycles = Math.max(1, options.maxCycles ?? 20);
 	const cutoffAsOf = options.now - horizonMs;
+	const minAsOf = options.now - Math.max(30 * 86_400_000, horizonMs * 3);
 
 	const rows = (
 		await db.execute({
 			sql: `SELECT * FROM ai_portfolio_cycles
         WHERE environment = ? AND status IN ('shadow', 'reviewed', 'settled', 'partially_filled')
-          AND proposal IS NOT NULL AND as_of <= ?
+          AND proposal IS NOT NULL AND as_of <= ? AND as_of >= ?
           AND NOT EXISTS (
             SELECT 1 FROM ai_portfolio_counterfactual_cases cf
             WHERE cf.cycle_id = ai_portfolio_cycles.id
           )
         ORDER BY as_of ASC LIMIT ?`,
-			args: [options.environment, cutoffAsOf, maxCycles],
+			args: [options.environment, cutoffAsOf, minAsOf, maxCycles],
 		})
 	).rows;
 
@@ -1052,12 +1055,13 @@ export async function settlePendingReviewCounterfactuals(
 	const horizonMs = options.horizonMs ?? 24 * 3600_000;
 	const maxCycles = Math.max(1, options.maxCycles ?? 20);
 	const cutoffAsOf = options.now - horizonMs;
+	const minAsOf = options.now - Math.max(30 * 86_400_000, horizonMs * 3);
 
 	const rows = (
 		await db.execute({
 			sql: `SELECT c.* FROM ai_portfolio_cycles c
         WHERE c.environment = ? AND c.status IN ('reviewed', 'settled')
-          AND c.proposal IS NOT NULL AND c.as_of <= ?
+          AND c.proposal IS NOT NULL AND c.as_of <= ? AND c.as_of >= ?
           AND EXISTS (
             SELECT 1 FROM ai_portfolio_actions a
             WHERE a.cycle_id = c.id
@@ -1069,7 +1073,7 @@ export async function settlePendingReviewCounterfactuals(
             WHERE r.cycle_id = c.id
           )
         ORDER BY c.as_of ASC LIMIT ?`,
-			args: [options.environment, cutoffAsOf, maxCycles],
+			args: [options.environment, cutoffAsOf, minAsOf, maxCycles],
 		})
 	).rows;
 

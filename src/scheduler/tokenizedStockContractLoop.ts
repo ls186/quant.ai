@@ -18,6 +18,8 @@ import {
 import { getTokenizedStockContractUniverse } from "../services/tokenizedStockContractUniverse";
 import type { TokenizedStockContractSettings } from "../services/tokenizedStockContractConfig";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
+import { getExchangeCapabilities } from "../services/exchangeCapabilities";
+import { getExchangeType } from "../services/exchangeClient";
 import { createLogger } from "../utils/loggerUtils";
 import { getRuntimeNumber } from "../utils/runtimeConfig";
 
@@ -277,6 +279,15 @@ export async function runTokenizedStockContractDecisionOnce(
 	reason = "manual",
 ): Promise<TokenizedStockContractLoopResult> {
 	const generation = lifecycleGeneration;
+	if (!getExchangeCapabilities(getExchangeType()).supportsTradFiEquityPerp) {
+		stopTokenizedStockContractLoop();
+		lastResult = makeResult(
+			"skipped",
+			"disabled",
+			`当前交易所 (${getExchangeType()}) 不支持美股代币永续合约，已自动跳过`,
+		);
+		return lastResult;
+	}
 	if (running) {
 		lastResult = makeResult(
 			"skipped",

@@ -695,7 +695,7 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
           },
         }));
         
-        // 执行分批平仓
+        // 执行分批平仓（在持有 symbolActionLock 期间同步完成 TP1 后保本止损写入，消除释放锁后并发脏覆盖）
         let success = false;
         try {
           success = await executePartialClose(
@@ -717,81 +717,83 @@ export async function runPartialProfitCheck(positionsSnapshot?: any[], options: 
                 pnlRoiPercent: pnlPercent, firstPartialMinGrossProfitUsdt: 2, alreadyClosedPercent,
                 targetClosedPercent: finalTotalClosedPercent, remainingClosePercent: finalClosePercent } })
           );
+          if (success) {
+            await markPositionExitReviewExecuted(exitReview.decision.reviewId);
+            logger.info(`${symbol} 分批止盈平仓成功`);
+            if (rangeAdaptiveConfig.postTp1BreakevenEnabled) {
+              const beDecision = computePostTp1BreakevenStop({
+                side,
+                entryPrice,
+                currentPrice,
+                currentStopLoss: logicalPosition.stopLoss,
+                bufferPct: rangeAdaptiveConfig.postTp1BreakevenBufferPct,
+                finalTotalClosedPercent,
+                stage1ClosePercent: paramsEffForPosition.partialTakeProfit?.stage1?.closePercent ?? 30,
+                isQuant: isQuantPosition,
+              });
+              if (beDecision.shouldTighten && beDecision.stopPrice !== null) {
+                try {
+                  const targetId = positionUid || logicalPosition.localRow?.id || null;
+                  if (targetId !== null) {
+                    const supportsAtomicAmend = typeof exchangeClient.amendProtectiveStop === "function";
+                    const hasExistingNativeStop = Number.isFinite(Number(logicalPosition.stopLoss)) && Number(logicalPosition.stopLoss) > 0;
+                    if (!supportsAtomicAmend && hasExistingNativeStop) {
+                      const softNote = writeTightenedSoftStopNote(
+                        logicalPosition.localRow?.intent_note,
+                        side,
+                        beDecision.stopPrice,
+                        "post_tp1_breakeven",
+                      );
+                      await dbClient.execute({
+                        sql: positionUid
+                          ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                          : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
+                        args: [softNote, targetId],
+                      });
+                      logger.warn(
+                        `【TP1后含费保本·软硬分层】${symbol} ${side} 交易所不支持原子改价，保留原原生止损 ${logicalPosition.stopLoss}，本地软保本止损收紧至 ${beDecision.stopPrice.toFixed(6)}`,
+                      );
+                    } else {
+                      const updatedIntentNote = syncTightenedStopToManualProtectionNote(
+                        logicalPosition.localRow?.intent_note,
+                        side,
+                        beDecision.stopPrice,
+                      );
+                      await dbClient.execute({
+                        sql: updatedIntentNote !== null
+                          ? (positionUid
+                              ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                              : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
+                          : (positionUid
+                              ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
+                              : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
+                        args: updatedIntentNote !== null
+                          ? [beDecision.stopPrice, updatedIntentNote, targetId]
+                          : [beDecision.stopPrice, targetId],
+                      });
+                      logger.warn(
+                        `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +
+                        `(入场=${entryPrice.toFixed(6)}, 缓冲=+${rangeAdaptiveConfig.postTp1BreakevenBufferPct.toFixed(2)}%, 原止损=${logicalPosition.stopLoss ?? "无"})`,
+                      );
+                      try {
+                        await ensureNativeProtection(dbClient, exchangeClient);
+                      } catch (nativeErr: any) {
+                        logger.warn(`${symbol} TP1 后保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
+                      }
+                    }
+                  }
+                } catch (beErr: any) {
+                  logger.warn(`${symbol} TP1 后保本止损更新失败（不影响已成交减仓）: ${beErr?.message || beErr}`);
+                }
+              }
+            }
+          }
         } finally {
           releaseSymbolActionLock(lock);
           markCooldown(actionKey);
         }
-        
+
         if (success) {
-          await markPositionExitReviewExecuted(exitReview.decision.reviewId);
-          logger.info(`${symbol} 分批止盈平仓成功`);
-          if (rangeAdaptiveConfig.postTp1BreakevenEnabled) {
-            const beDecision = computePostTp1BreakevenStop({
-              side,
-              entryPrice,
-              currentPrice,
-              currentStopLoss: logicalPosition.stopLoss,
-              bufferPct: rangeAdaptiveConfig.postTp1BreakevenBufferPct,
-              finalTotalClosedPercent,
-              stage1ClosePercent: paramsEffForPosition.partialTakeProfit?.stage1?.closePercent ?? 30,
-              isQuant: isQuantPosition,
-            });
-            if (beDecision.shouldTighten && beDecision.stopPrice !== null) {
-              try {
-                const targetId = positionUid || logicalPosition.localRow?.id || null;
-                if (targetId !== null) {
-                  const supportsAtomicAmend = typeof exchangeClient.amendProtectiveStop === "function";
-                  const hasExistingNativeStop = Number.isFinite(Number(logicalPosition.stopLoss)) && Number(logicalPosition.stopLoss) > 0;
-                  if (!supportsAtomicAmend && hasExistingNativeStop) {
-                    const softNote = writeTightenedSoftStopNote(
-                      logicalPosition.localRow?.intent_note,
-                      side,
-                      beDecision.stopPrice,
-                      "post_tp1_breakeven",
-                    );
-                    await dbClient.execute({
-                      sql: positionUid
-                        ? "UPDATE positions SET intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                        : "UPDATE positions SET intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0",
-                      args: [softNote, targetId],
-                    });
-                    logger.warn(
-                      `【TP1后含费保本·软硬分层】${symbol} ${side} 交易所不支持原子改价，保留原原生止损 ${logicalPosition.stopLoss}，本地软保本止损收紧至 ${beDecision.stopPrice.toFixed(6)}`,
-                    );
-                  } else {
-                    const updatedIntentNote = syncTightenedStopToManualProtectionNote(
-                      logicalPosition.localRow?.intent_note,
-                      side,
-                      beDecision.stopPrice,
-                    );
-                    await dbClient.execute({
-                      sql: updatedIntentNote !== null
-                        ? (positionUid
-                            ? "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                            : "UPDATE positions SET stop_loss = ?, intent_note = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0")
-                        : (positionUid
-                            ? "UPDATE positions SET stop_loss = ? WHERE position_uid = ? AND ABS(CAST(quantity AS REAL)) > 0"
-                            : "UPDATE positions SET stop_loss = ? WHERE id = ? AND ABS(CAST(quantity AS REAL)) > 0"),
-                      args: updatedIntentNote !== null
-                        ? [beDecision.stopPrice, updatedIntentNote, targetId]
-                        : [beDecision.stopPrice, targetId],
-                    });
-                    logger.warn(
-                      `【TP1后含费保本止损】${symbol} ${side} 剩余仓位止损单向收紧至 ${beDecision.stopPrice.toFixed(6)} ` +
-                      `(入场=${entryPrice.toFixed(6)}, 缓冲=+${rangeAdaptiveConfig.postTp1BreakevenBufferPct.toFixed(2)}%, 原止损=${logicalPosition.stopLoss ?? "无"})`,
-                    );
-                    try {
-                      await ensureNativeProtection(dbClient, exchangeClient);
-                    } catch (nativeErr: any) {
-                      logger.warn(`${symbol} TP1 后保本原生止损即时同步延迟（下轮风控将自动补同步）: ${nativeErr?.message || nativeErr}`);
-                    }
-                  }
-                }
-              } catch (beErr: any) {
-                logger.warn(`${symbol} TP1 后保本止损更新失败（不影响已成交减仓）: ${beErr?.message || beErr}`);
-              }
-            }
-          }
           // 中文注释：分批止盈是主动管理操作，不计入熔断系统。
           // 熔断仅统计完整交易周期的结果（止损/移动止盈/强制平仓），
           // 分批止盈的"盈利"计入会把连续亏损计数器清零，干扰真实的策略亏损趋势检测。

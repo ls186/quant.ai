@@ -53,7 +53,11 @@ export function createCounterfactualSettlementScheduler(
 	): Promise<CounterfactualCandle[]> => {
 		const client = createExchangeClient();
 		const contract = symbol.includes("_") ? symbol : `${symbol}_USDT`;
-		const raw = await client.getFuturesCandles(contract, "1h", 72);
+		// Dynamically size lookback (up to 1000 1h bars ≈ 41 days) so downtime or backlog > 72h
+		// never triggers head-of-line blocking on oldest pending cycles.
+		const hoursAgo = Math.ceil(Math.max(0, nowFn() - afterMs) / HOUR_MS) + 4;
+		const limit = Math.min(1000, Math.max(72, hoursAgo));
+		const raw = await client.getFuturesCandles(contract, "1h", limit);
 		if (!Array.isArray(raw)) return [];
 		const out: CounterfactualCandle[] = [];
 		for (const row of raw) {

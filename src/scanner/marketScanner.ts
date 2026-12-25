@@ -1940,6 +1940,17 @@ export class MarketScanner {
 			if (this.config.wsEnabled) {
 				this.wsStream = new BinanceWebSocketStream({ enabled: true });
 			}
+		} else if (this.config.exchange === "gate") {
+			if (this.config.restEnabled) {
+				this.restPoller = new GateRestPoller({
+					pollInterval: this.config.restInterval,
+					layeredScan: {
+						enabled: this.config.tieredScanEnabled,
+						coarseIntervalMs: this.config.coarseScanInterval,
+						fineIntervalMs: this.config.fineScanInterval,
+					},
+				});
+			}
 		}
 
 		if (!wasRunning) return;

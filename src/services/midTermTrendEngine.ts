@@ -953,10 +953,21 @@ export async function runMidTerm4hReversalExitCheck(
 
     const revEventId = `mt4h_rev:${envId}:${symbol}:${barClose}`;
     const already = await db.execute({
-      sql: "SELECT id FROM midterm_trend_events WHERE id=?",
+      sql: "SELECT status, details_json FROM midterm_trend_events WHERE id=?",
       args: [revEventId],
     });
-    if (already.rows.length > 0) continue;
+    if (already.rows.length > 0) {
+      const existingStatus = String(already.rows[0].status || "");
+      // Never retry already-succeeded exits or uncertain in-flight receipt_pending exits.
+      if (existingStatus === "reversal_exit" || existingStatus === "receipt_pending") continue;
+      // Allow up to 3 retry attempts within the same 4H bar after a definite close failure.
+      let priorAttempts = 1;
+      try {
+        const parsed = JSON.parse(String(already.rows[0].details_json || "{}"));
+        if (Number.isFinite(Number(parsed?.attempts))) priorAttempts = Number(parsed.attempts);
+      } catch {}
+      if (priorAttempts >= 3) continue;
+    }
 
     try {
       const bars4h = symbol === "BTC" ? btcBars4h : await client.getFuturesCandles(`${symbol}_USDT`, "4h", 120);
@@ -1018,7 +1029,7 @@ export async function runMidTerm4hReversalExitCheck(
           logger.warn({ symbol, err: String(auditErr) }, "4H 共振反转离场决策审计写入失败");
         }
         await db.execute({
-          sql: `INSERT OR IGNORE INTO midterm_trend_events(
+          sql: `INSERT OR REPLACE INTO midterm_trend_events(
             id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
           args: [
@@ -1030,15 +1041,25 @@ export async function runMidTerm4hReversalExitCheck(
       } else {
         errors++;
         const failMsg = res?.message || res?.error || "平仓未成功";
-        logger.warn(`${symbol} 4H 共振反转离场平仓未成功: ${failMsg}`);
+        let prevAttempts = 0;
+        if (already.rows.length > 0) {
+          prevAttempts = 1;
+          try {
+            const parsed = JSON.parse(String(already.rows[0].details_json || "{}"));
+            if (Number.isFinite(Number(parsed?.attempts))) prevAttempts = Number(parsed.attempts);
+          } catch {}
+        }
+        const nextAttempts = prevAttempts + 1;
+        const nextStatus = res?.state === "reconciling" ? "receipt_pending" : "reversal_exit_failed";
+        logger.warn(`${symbol} 4H 共振反转离场平仓未成功 (${nextStatus}, 尝试 ${nextAttempts}/3): ${failMsg}`);
         await db.execute({
-          sql: `INSERT OR IGNORE INTO midterm_trend_events(
+          sql: `INSERT OR REPLACE INTO midterm_trend_events(
             id, environment, symbol, bar_close, status, side, limit_price, stop_loss, take_profit, reason, details_json, created_at
           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
           args: [
-            revEventId, envId, symbol, barClose, res?.state==="reconciling"?"receipt_pending":"reversal_exit_failed", side,
-            null, null, null, res?.state==="reconciling"?"反转退出待核验":`${evalRes.reason}（执行失败: ${failMsg}）`,
-            JSON.stringify({ metrics: evalRes.metrics, intentId:res?.quantOrderIntentId, error: failMsg }), nowIso,
+            revEventId, envId, symbol, barClose, nextStatus, side,
+            null, null, null, res?.state === "reconciling" ? "反转退出待核验" : `${evalRes.reason}（执行失败: ${failMsg}）`,
+            JSON.stringify({ metrics: evalRes.metrics, intentId: res?.quantOrderIntentId, error: failMsg, attempts: nextAttempts }), nowIso,
           ],
         });
       }
@@ -1499,10 +1520,16 @@ export async function executeMidTerm4hKeltnerEntry(
       return { success: false, reasonCode: "invalid_stop_price", message: `Keltner 止损价 ${alignedStop} 与现价 ${refPrice} 方向无效` };
     }
 
+    const sameSideDecayEnabled = (
+      await getRuntimeString(
+        "MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED",
+        process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED || "false",
+      )
+    ).toLowerCase() === "true";
     const { effectiveRiskPct, marginBudget } = midTermEntryBudget({
       engine: "keltner", equity, available, riskPercent, riskScale, leverage, stopPct,
       sameSideCount: input.sameSideCount,
-      sameSideDecayEnabled: process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED === "true",
+      sameSideDecayEnabled,
     });
     if (!(marginBudget > 0)) {
       return { success: false, reasonCode: "insufficient_margin", message: `可用保证金不足 (${available.toFixed(2)} U)` };
@@ -2350,10 +2377,16 @@ export async function runMidTerm4hTrendScan(
       // Engine B: EMA20 GTX Pullback resting limit order
       const setup = cand.ema20Setup!;
       const leverage = setup.recommendedLeverage!;
+      const ema20SameSideDecayEnabled = (
+        await getRuntimeString(
+          "MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED",
+          process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED || "false",
+        )
+      ).toLowerCase() === "true";
       const { effectiveRiskPct, maxNotional, amountUsdt } = midTermEntryBudget({
         engine: "ema20_gtx", equity, available, riskPercent, riskScale, leverage, stopPct: setup.stopPct!,
         sameSideCount: sideCounts[side],
-        sameSideDecayEnabled: process.env.MIDTERM_4H_SAME_SIDE_RISK_DECAY_ENABLED === "true",
+        sameSideDecayEnabled: ema20SameSideDecayEnabled,
       });
 
       const intentNote = JSON.stringify({

@@ -4,6 +4,7 @@ import type { ExecutionFill, ExecutionFillRange } from "../services/executionFil
 import { latchAccountHalt } from "../services/accountSafety";
 import { validateExchangePositions, clearClosedPositionAuxState } from "../utils/positionStateUtils";
 import { assertQuantEnvironment, quantEnvironment } from "./environment";
+import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import { initQuantStorage } from "./storage";
 import { quantCloseStatement } from "./closeAudit";
 import { assertPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
@@ -215,6 +216,12 @@ export async function settleOwnedPositionChange(input: {
         } else {
           await tx.execute({ sql: "INSERT INTO trades(order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,pnl,fee,timestamp,status) VALUES(?,?,?,?,?,?,'close',?,?,?,?,?,?,'filled')",
             args: [orderId, symbol, position.position_uid, position.time_horizon, position.risk_profile, side, price, qty, Number(position.leverage), pnl, fee, timestamp] });
+          await stampCloseTradeAttribution(tx, {
+            orderId,
+            positionUid: String(position.position_uid || ""),
+            orderSource: position.source,
+            openedStrategy: position.opened_strategy,
+          });
         }
         const intent = await tx.execute({ sql: "SELECT context_json FROM quant_order_intents WHERE environment=? AND symbol=? AND order_id=? AND action='close'",
           args: [environment.id, symbol, orderId] });

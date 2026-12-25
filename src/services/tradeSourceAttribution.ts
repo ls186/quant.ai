@@ -148,6 +148,45 @@ export async function stampTradeAttribution(
 	}
 }
 
+/**
+ * 专门用于平仓落库后的归因继承：自动检测 trades 表是否含归因列（兼容精简测试表），
+ * 优先采用传入持仓的 source / openedStrategy，缺失时回查同 position_uid 的开仓 trades 行补齐。
+ */
+export async function stampCloseTradeAttribution(
+	db: Pick<Client, "execute">,
+	params: {
+		orderId?: string | null;
+		positionUid?: string | null;
+		orderSource?: unknown;
+		openedStrategy?: unknown;
+	},
+): Promise<void> {
+	if (!(await hasTradesSourceColumns(db))) return;
+	let orderSource = String(params.orderSource || "").trim() || null;
+	let openedStrategy = String(params.openedStrategy || "").trim() || null;
+	const uid = String(params.positionUid || "").trim();
+	if ((!orderSource || !openedStrategy) && uid) {
+		try {
+			const openAttr = (await db.execute({
+				sql: "SELECT order_source, opened_strategy FROM trades WHERE position_uid=? AND type='open' AND (order_source IS NOT NULL OR opened_strategy IS NOT NULL) ORDER BY id ASC LIMIT 1",
+				args: [uid],
+			})).rows[0];
+			if (openAttr) {
+				if (!orderSource && openAttr.order_source) orderSource = String(openAttr.order_source).trim() || null;
+				if (!openedStrategy && openAttr.opened_strategy) openedStrategy = String(openAttr.opened_strategy).trim() || null;
+			}
+		} catch {}
+	}
+	if (!orderSource && !openedStrategy) return;
+	await stampTradeAttribution(db, {
+		orderId: params.orderId,
+		positionUid: uid || null,
+		type: "close",
+		orderSource,
+		openedStrategy,
+	});
+}
+
 export function buildAttributionFromKey(key: string, detailOverride?: string, strategyKey?: string | null): TradeSourceAttribution {
 	const meta = ATTRIBUTION_CATALOG[key] || ATTRIBUTION_CATALOG.unknown;
 	return {

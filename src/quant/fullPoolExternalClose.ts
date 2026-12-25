@@ -23,6 +23,7 @@ import {
 import { inspectExternalPoolClose } from "./externalCloseObservation";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
 import { quantCloseStatement } from "./closeAudit";
+import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import { settlePositionCycleTransitionFeedback } from "../utils/positionCycleTransitionFeedback";
 import { clearClosedPositionAuxState } from "../utils/positionStateUtils";
 import { allocatePoolExits } from "./poolExitAllocation";
@@ -397,6 +398,10 @@ export async function settleFullPoolExternalClose(
 					fee,
 					stamp,
 				],
+			});
+			await stampCloseTradeAttribution(tx, {
+				orderId,
+				positionUid: m.positionUid,
 			});
 			const costBasis = {
 				mode: "exchange_pool" as const,
