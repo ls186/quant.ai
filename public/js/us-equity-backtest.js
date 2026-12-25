@@ -89,6 +89,9 @@
     let busyTimer = null;
     let busyStartedAt = 0;
     let initialWatchlistSynced = false;
+    let activeJob = null;
+    let activeJobPollTimer = null;
+    let activeJobElapsedTimer = null;
 
     const el = (id) => document.getElementById(id);
     const make = (tag, cls, text) => {
@@ -373,6 +376,25 @@
                     <button type="button" id="eql-apply-btn" class="cyber-btn" disabled>${t('应用参数到实盘…')}</button>
                     <button type="button" id="eql-set-baseline-btn" class="cyber-btn" disabled>${t('设为 A/B 对比基准')}</button>
                 </div>
+                <div id="eql-async-job-bar" class="ql-async-job-bar" hidden role="status" aria-live="polite">
+                    <div class="ql-async-job-head">
+                        <div class="ql-async-job-title-wrap">
+                            <span class="ql-async-spinner" aria-hidden="true"></span>
+                            <span id="eql-async-title" class="ql-async-job-title">${t('后台异步任务执行中')}</span>
+                            <span id="eql-async-badge" class="ql-badge" data-tone="warn">${t('后台异步执行中')}</span>
+                        </div>
+                        <div class="ql-async-job-meta">
+                            <span id="eql-async-pct" class="mono">0%</span>
+                            <span id="eql-async-elapsed" class="mono">${t('已耗时')} 0.0s</span>
+                            <button type="button" id="eql-async-dismiss" class="cyber-btn ql-mini-btn" hidden>${t('收起')}</button>
+                        </div>
+                    </div>
+                    <div class="ql-progress-track" aria-hidden="true"><div id="eql-async-fill" class="ql-progress-fill"></div></div>
+                    <div class="ql-async-job-foot">
+                        <span id="eql-async-stage">${t('任务已提交…')}</span>
+                        <span id="eql-async-hint">${t('可自由切换页签查看持仓/行情或浏览历史记录，完成后自动刷新并通知')}</span>
+                    </div>
+                </div>
                 <p id="eql-status" class="ql-status-line" role="status" aria-live="polite">${t('就绪：点击美股快捷预设或调整参数即可运行真实 K 线组合回测。')}</p>
             </section>
 
@@ -538,6 +560,137 @@
             renderHistory();
         });
         el('eql-prune-btn').addEventListener('click', handlePruneRuns);
+        el('eql-async-dismiss')?.addEventListener('click', () => {
+            if (el('eql-async-job-bar')) el('eql-async-job-bar').hidden = true;
+        });
+    }
+
+    function stopActiveJobTimers() {
+        if (activeJobPollTimer) { clearTimeout(activeJobPollTimer); activeJobPollTimer = null; }
+        if (activeJobElapsedTimer) { clearInterval(activeJobElapsedTimer); activeJobElapsedTimer = null; }
+    }
+
+    function renderAsyncJobBar(job) {
+        const bar = el('eql-async-job-bar');
+        if (!bar) return;
+        if (!job) {
+            bar.hidden = true;
+            return;
+        }
+        bar.hidden = false;
+        const state = job.status === 'done' ? 'done' : job.status === 'error' ? 'error' : 'running';
+        bar.dataset.state = state;
+        const pct = Math.max(0, Math.min(100, Math.round(Number(job.progressPct ?? (state === 'done' ? 100 : 10)))));
+        if (el('eql-async-title')) el('eql-async-title').textContent = t(job.title || '后台异步任务');
+        const badge = el('eql-async-badge');
+        if (badge) {
+            badge.textContent = state === 'done' ? t('已完成') : state === 'error' ? t('执行失败') : t('后台异步执行中');
+            badge.dataset.tone = state === 'done' ? 'ok' : state === 'error' ? 'error' : 'warn';
+        }
+        if (el('eql-async-pct')) el('eql-async-pct').textContent = `${pct}%`;
+        if (el('eql-async-fill')) el('eql-async-fill').style.width = `${pct}%`;
+        if (el('eql-async-stage')) el('eql-async-stage').textContent = state === 'error' ? (job.message || t('任务执行失败')) : t(job.stage || '执行中…');
+        if (el('eql-async-hint')) {
+            el('eql-async-hint').textContent = state === 'running'
+                ? t('可自由切换页签查看持仓/行情或浏览历史记录，完成后自动刷新并通知')
+                : state === 'done'
+                    ? t('结果已自动载入下方报告区')
+                    : t('请检查参数或稍后重试');
+        }
+        if (el('eql-async-dismiss')) el('eql-async-dismiss').hidden = state === 'running';
+        const elapsedMs = Number.isFinite(Number(job.elapsedMs)) ? Number(job.elapsedMs) : (Date.now() - (job.startedAt || Date.now()));
+        if (el('eql-async-elapsed')) el('eql-async-elapsed').textContent = `${t('已耗时')} ${(Math.max(0, elapsedMs) / 1000).toFixed(1)}s`;
+    }
+
+    function applyCompletedAsyncJob(job) {
+        if (job.kind === 'run' && job.result) {
+            currentResult = job.result;
+            currentDiagnosis = job.aiDiagnosis || null;
+            currentAppliedAt = job.appliedAt || null;
+            currentVerification = null;
+            renderResult();
+            renderVerification();
+            void loadHistory();
+            setStatus(
+                `${t('回测完成')}（${(currentResult.durationMs / 1000).toFixed(1)}s · ${currentResult.summary.totalTrades} ${t('笔交易')} · ${t('缓存命中')} ${currentResult.dataWindow.cachedSymbols}/${currentResult.params.symbols.length}）。`,
+                'ok',
+            );
+            window.monitor?.showToast?.(t('美股永续回测'), `${t('回测完成')} · ${currentResult.summary.totalTrades} ${t('笔交易')}`, 'success');
+        } else if (job.kind === 'verify' && job.verification) {
+            currentVerification = job.verification;
+            renderVerification();
+            const lh = currentVerification?.lookahead;
+            const cs = currentVerification?.costSensitivity;
+            const lhText = lh?.status === 'clean' ? t('防前视通过') : lh?.status === 'mismatch' ? t('发现前视偏移') : t('样本不足');
+            setStatus(`${t('严谨度验证完成')}：${lhText} · 2x ${cs?.survivesStress20x ? t('存活') : t('承压')}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
+            window.monitor?.showToast?.(t('严谨度验证'), `${lhText} · 2x ${cs?.survivesStress20x ? t('存活') : t('承压')}`, lh?.status === 'mismatch' ? 'warning' : 'success');
+        } else if (job.kind === 'diagnose' && job.aiDiagnosis) {
+            currentDiagnosis = job.aiDiagnosis;
+            renderDiagnosis();
+            updateStepIndicator();
+            void loadHistory();
+            setStatus(t('已完成 AI 量化诊断。'), 'ok');
+            window.monitor?.showToast?.(t('AI 诊断'), job.aiDiagnosis?.headline || t('已完成 AI 量化诊断。'), 'success');
+        }
+    }
+
+    function trackAsyncJob(initialJob) {
+        stopActiveJobTimers();
+        const startedAtLocal = Date.now() - Math.max(0, Number(initialJob.elapsedMs || 0));
+        activeJob = { ...initialJob, startedAt: startedAtLocal };
+        setBusy(true);
+        renderAsyncJobBar(activeJob);
+
+        activeJobElapsedTimer = setInterval(() => {
+            if (!activeJob || activeJob.status !== 'running') return;
+            const node = el('eql-async-elapsed');
+            if (node) node.textContent = `${t('已耗时')} ${((Date.now() - startedAtLocal) / 1000).toFixed(1)}s`;
+        }, 250);
+
+        const poll = async () => {
+            if (!activeJob) return;
+            try {
+                const data = await api(`/api/tokenized-stock-contracts/backtest/jobs/${encodeURIComponent(activeJob.jobId)}`);
+                activeJob = { ...activeJob, ...data, startedAt: startedAtLocal };
+                renderAsyncJobBar(activeJob);
+                if (data.status === 'done') {
+                    stopActiveJobTimers();
+                    setBusy(false);
+                    applyCompletedAsyncJob(data);
+                    return;
+                }
+                if (data.status === 'error') {
+                    stopActiveJobTimers();
+                    setBusy(false);
+                    const errMsg = data.message || t('任务执行失败');
+                    setStatus(`${t('任务执行失败')}：${errMsg}`, 'error');
+                    window.monitor?.showToast?.(t('美股永续回测'), errMsg, 'error');
+                    return;
+                }
+            } catch (err) {
+                stopActiveJobTimers();
+                setBusy(false);
+                activeJob = { ...activeJob, status: 'error', message: err.message };
+                renderAsyncJobBar(activeJob);
+                setStatus(`${t('轮询任务状态失败')}：${err.message}`, 'error');
+                return;
+            }
+            activeJobPollTimer = setTimeout(() => void poll(), 700);
+        };
+        activeJobPollTimer = setTimeout(() => void poll(), 600);
+    }
+
+    async function syncActiveJob() {
+        try {
+            const data = await api('/api/tokenized-stock-contracts/backtest/jobs');
+            if (data.activeJob && data.activeJob.status === 'running') {
+                if (!activeJob || activeJob.jobId !== data.activeJob.jobId || !activeJobPollTimer) {
+                    trackAsyncJob(data.activeJob);
+                }
+            }
+        } catch {
+            // Ignore when unauthenticated or endpoint unavailable
+        }
     }
 
     function readForm() {
@@ -641,34 +794,25 @@
     }
 
     async function handleRun(includeAiDiagnosis, overrideParams = null) {
+        if (busy) return;
         const params = overrideParams ? { ...overrideParams } : readForm();
         if (overrideParams) writeForm(params);
         setBusy(true);
-        showBusyOverlay(
-            includeAiDiagnosis ? t('正在运行美股回测并执行 AI 评审…') : t('正在运行美股真实 K 线组合回测…'),
-            t('首次拉取历史 K 线会自动写入本地磁盘缓存，后续同周期调参仅需 1~2 秒。'),
-        );
+        setStatus(t('已提交后台异步美股回测任务，可自由切换页面…'));
         try {
             const data = await api('/api/tokenized-stock-contracts/backtest', {
                 method: 'POST',
-                body: JSON.stringify({ ...params, includeAiDiagnosis }),
+                body: JSON.stringify({ ...params, includeAiDiagnosis, async: true }),
             });
-            currentResult = data.result;
-            currentDiagnosis = data.aiDiagnosis || null;
-            currentAppliedAt = data.appliedAt || null;
-            currentVerification = null;
-            renderResult();
-            renderVerification();
-            await loadHistory();
-            setStatus(
-                `${t('回测完成')}（${(currentResult.durationMs / 1000).toFixed(1)}s · ${currentResult.summary.totalTrades} ${t('笔交易')} · ${t('缓存命中')} ${currentResult.dataWindow.cachedSymbols}/${currentResult.params.symbols.length}）。`,
-                'ok',
-            );
+            if (data.async && data.jobId) {
+                trackAsyncJob(data);
+                return;
+            }
+            applyCompletedAsyncJob({ kind: 'run', result: data.result, aiDiagnosis: data.aiDiagnosis, appliedAt: data.appliedAt || null });
+            setBusy(false);
         } catch (err) {
             setStatus(`${t('美股回测失败')}：${err.message}`, 'error');
             window.monitor?.showToast?.(t('美股永续回测'), err.message, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -676,23 +820,21 @@
     async function handleVerifyCurrent() {
         if (!currentResult || busy) return;
         setBusy(true);
-        showBusyOverlay(t('正在执行美股回测严谨度验证…'), t('自动截断 60% 未来 K 线核对防前视一致性，并执行 1.0x / 1.5x / 2.0x 成本与资金费压测'));
+        setStatus(t('已提交后台异步美股严谨度检验任务，可自由切换页面…'));
         try {
             const data = await api('/api/tokenized-stock-contracts/backtest/verify', {
                 method: 'POST',
-                body: JSON.stringify({ runId: currentResult.id }),
+                body: JSON.stringify({ runId: currentResult.id, async: true }),
             });
-            currentVerification = data.verification || null;
-            renderVerification();
-            const lh = currentVerification?.lookahead;
-            const cs = currentVerification?.costSensitivity;
-            const lhText = lh?.status === 'clean' ? t('防前视通过') : lh?.status === 'mismatch' ? t('发现前视偏移') : t('样本不足');
-            setStatus(`${t('严谨度验证完成')}：${lhText} · 2x ${cs?.survivesStress20x ? t('存活') : t('承压')}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
+            if (data.async && data.jobId) {
+                trackAsyncJob(data);
+                return;
+            }
+            applyCompletedAsyncJob({ kind: 'verify', verification: data.verification });
+            setBusy(false);
         } catch (err) {
             setStatus(`${t('严谨度验证失败')}：${err.message}`, 'error');
             window.monitor?.showToast?.(t('严谨度验证'), err.message, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -762,23 +904,22 @@
     }
 
     async function handleDiagnoseOnly() {
-        if (!currentResult) return;
+        if (!currentResult || busy) return;
         setBusy(true);
-        showBusyOverlay(t('正在执行 AI 反过拟合诊断…'), t('评估 Walk-Forward 多折一致性、回撤与标的集中度'));
+        setStatus(t('已提交后台异步 AI 诊断任务，可自由切换页面…'));
         try {
             const data = await api('/api/tokenized-stock-contracts/backtest/diagnose', {
                 method: 'POST',
-                body: JSON.stringify({ runId: currentResult.id }),
+                body: JSON.stringify({ runId: currentResult.id, async: true }),
             });
-            currentDiagnosis = data.aiDiagnosis;
-            renderDiagnosis();
-            updateStepIndicator();
-            await loadHistory();
-            setStatus(t('已完成 AI 量化诊断。'), 'ok');
+            if (data.async && data.jobId) {
+                trackAsyncJob(data);
+                return;
+            }
+            applyCompletedAsyncJob({ kind: 'diagnose', aiDiagnosis: data.aiDiagnosis });
+            setBusy(false);
         } catch (err) {
             setStatus(`${t('AI 诊断失败')}：${err.message}`, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -1397,6 +1538,7 @@
             el('eql-symbols').value = opts.watchlist;
             initialWatchlistSynced = true;
         }
+        void syncActiveJob();
         void loadHistory();
     }
 
@@ -1407,6 +1549,7 @@
         buildShell();
         writeForm(draft);
         if (el('eql-prompt')) el('eql-prompt').value = promptVal;
+        if (activeJob) renderAsyncJobBar(activeJob);
         if (currentResult) renderResult();
         renderHistory();
     });

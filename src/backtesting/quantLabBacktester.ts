@@ -1540,7 +1540,7 @@ export async function runMidTerm4hSimulationAsync(
   meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
   fundingBySymbol: Map<string, FundingRatePoint[]> = new Map(),
   entryUniverse?: (barClose: number) => ReadonlySet<string>,
-  options: { evalCache?: QuantLab4hEvalCache; yieldSliceMs?: number } = {},
+  options: { evalCache?: QuantLab4hEvalCache; yieldSliceMs?: number; onFraction?: (fraction: number) => void } = {},
 ): Promise<QuantLabBacktestResult> {
   const runner = createMidTerm4hRunner(
     config,
@@ -1553,14 +1553,17 @@ export async function runMidTerm4hSimulationAsync(
     options.evalCache,
   );
   const sliceMs = Math.max(8, options.yieldSliceMs ?? 20);
+  const total = Math.max(1, runner.timeline.length);
   let lastYield = Date.now();
   for (let i = 0; i < runner.timeline.length; i++) {
     runner.stepAt(runner.timeline[i]);
     if ((i & 31) === 31 && Date.now() - lastYield >= sliceMs) {
+      options.onFraction?.(i / total);
       await yieldToEventLoop();
       lastYield = Date.now();
     }
   }
+  options.onFraction?.(1);
   await yieldToEventLoop();
   return runner.finish();
 }
@@ -1921,18 +1924,21 @@ export async function runRange15mSimulationAsync(
   windowStartMs: number,
   windowEndMs: number,
   meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
-  options: { yieldSliceMs?: number } = {},
+  options: { yieldSliceMs?: number; onFraction?: (fraction: number) => void } = {},
 ): Promise<QuantLabBacktestResult> {
   const runner = createRange15mRunner(config, bars15mBySymbol, windowStartMs, windowEndMs, meta);
   const sliceMs = Math.max(8, options.yieldSliceMs ?? 20);
+  const total = Math.max(1, runner.timelineLength);
   let lastYield = Date.now();
   for (let ti = 0; ti < runner.timelineLength; ti++) {
     runner.stepIndex(ti);
     if ((ti & 127) === 127 && Date.now() - lastYield >= sliceMs) {
+      options.onFraction?.(ti / total);
       await yieldToEventLoop();
       lastYield = Date.now();
     }
   }
+  options.onFraction?.(1);
   await yieldToEventLoop();
   return runner.finish();
 }
@@ -2011,10 +2017,12 @@ export async function runQuantLabBacktest(
     persist?: boolean;
     loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
     loadFunding?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>;
+    onProgress?: (stage: string, progressPct: number) => void;
   } = {},
 ): Promise<QuantLabBacktestResult> {
   const startedAt = Date.now();
   const db = deps.db ?? defaultDb;
+  deps.onProgress?.("正在读取缓存 / 拉取历史 K 线与资金费率…", 10);
   const {
     config,
     is4h,
@@ -2026,6 +2034,7 @@ export async function runQuantLabBacktest(
     fetchedSymbols,
   } = await loadQuantLabSimulationInputs(rawConfig, deps);
 
+  deps.onProgress?.("正在执行确定性历史 K 线仿真…", 25);
   const result = is4h
     ? await runMidTerm4hSimulationAsync(
         config,
@@ -2034,12 +2043,27 @@ export async function runQuantLabBacktest(
         windowEndMs,
         { cachedSymbols, fetchedSymbols, startedAt },
         fundingBySymbol,
+        undefined,
+        {
+          onFraction: (frac) => {
+            const pct = Math.min(84, Math.max(25, Math.round(25 + frac * 58)));
+            deps.onProgress?.("正在执行确定性历史 K 线仿真…", pct);
+          },
+        },
       )
-    : await runRange15mSimulationAsync(config, barsBySymbol, windowStartMs, windowEndMs, {
-        cachedSymbols,
-        fetchedSymbols,
-        startedAt,
-      });
+    : await runRange15mSimulationAsync(
+        config,
+        barsBySymbol,
+        windowStartMs,
+        windowEndMs,
+        { cachedSymbols, fetchedSymbols, startedAt },
+        {
+          onFraction: (frac) => {
+            const pct = Math.min(84, Math.max(25, Math.round(25 + frac * 58)));
+            deps.onProgress?.("正在执行确定性历史 K 线仿真…", pct);
+          },
+        },
+      );
 
   const quality = analyzeQuantLabDataQuality(barsBySymbol, windowStartMs, windowEndMs);
   result.dataWindow = {
@@ -2052,6 +2076,7 @@ export async function runQuantLabBacktest(
   };
 
   if (deps.persist !== false) {
+    deps.onProgress?.("正在保存回测记录…", 88);
     await initQuantLabStorage(db);
     await db.execute({
       sql: `INSERT INTO quant_lab_backtest_runs(id, strategy, label, config_json, summary_json, result_json, ai_diagnosis_json, created_at)

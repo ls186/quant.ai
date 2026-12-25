@@ -2205,69 +2205,209 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 	});
 
+	type UsEquityAsyncJob = {
+		jobId: string;
+		kind: "run" | "verify" | "diagnose";
+		title: string;
+		status: "running" | "done" | "error";
+		stage: string;
+		progressPct: number;
+		startedAt: number;
+		finishedAt?: number;
+		runId?: string;
+		result?: unknown;
+		aiDiagnosis?: unknown;
+		appliedAt?: string | null;
+		verification?: unknown;
+		message?: string;
+	};
+	const usEquityBacktestJobs = new Map<string, UsEquityAsyncJob>();
+	let usEquityBacktestRunning = false;
+	const pruneUsEquityBacktestJobs = () => {
+		const cutoff = Date.now() - 30 * 60_000;
+		for (const [id, job] of usEquityBacktestJobs.entries()) {
+			if (job.status !== "running" && (job.finishedAt ?? job.startedAt) < cutoff) {
+				usEquityBacktestJobs.delete(id);
+			}
+		}
+		while (usEquityBacktestJobs.size > 20) {
+			const oldest = usEquityBacktestJobs.keys().next().value;
+			if (!oldest) break;
+			usEquityBacktestJobs.delete(oldest);
+		}
+	};
+	const serializeUsEquityJob = (job: UsEquityAsyncJob) => ({
+		jobId: job.jobId,
+		kind: job.kind,
+		title: job.title,
+		status: job.status,
+		stage: job.stage,
+		progressPct: job.progressPct,
+		startedAt: job.startedAt,
+		elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+		...(job.runId ? { runId: job.runId } : {}),
+		...(job.result !== undefined ? { result: job.result } : {}),
+		...(job.aiDiagnosis !== undefined ? { aiDiagnosis: job.aiDiagnosis } : {}),
+		...(job.appliedAt !== undefined ? { appliedAt: job.appliedAt } : {}),
+		...(job.verification !== undefined ? { verification: job.verification } : {}),
+		...(job.message ? { message: job.message } : {}),
+	});
+
+	app.get("/api/tokenized-stock-contracts/backtest/jobs", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		pruneUsEquityBacktestJobs();
+		const jobs = [...usEquityBacktestJobs.values()].sort((a, b) => b.startedAt - a.startedAt);
+		const active = jobs.find((j) => j.status === "running") || null;
+		return c.json({
+			success: true,
+			running: Boolean(active),
+			activeJob: active ? serializeUsEquityJob(active) : null,
+			recentJobs: jobs.slice(0, 5).map((j) => ({
+				jobId: j.jobId,
+				kind: j.kind,
+				title: j.title,
+				status: j.status,
+				stage: j.stage,
+				progressPct: j.progressPct,
+				elapsedMs: (j.finishedAt ?? Date.now()) - j.startedAt,
+				...(j.runId ? { runId: j.runId } : {}),
+				...(j.message ? { message: j.message } : {}),
+			})),
+		});
+	});
+
+	app.get("/api/tokenized-stock-contracts/backtest/jobs/:jobId", async (c) => {
+		const auth = requireDashboardAuth(c);
+		if (!auth.ok) return auth.response;
+		pruneUsEquityBacktestJobs();
+		const job = usEquityBacktestJobs.get(c.req.param("jobId"));
+		if (!job) {
+			return c.json({ success: false, message: "未找到对应的美股异步回测任务（可能已过期或服务重启）" }, 404);
+		}
+		return c.json({ success: true, ...serializeUsEquityJob(job) });
+	});
+
 	app.post("/api/tokenized-stock-contracts/backtest", async (c) => {
 		const auth = requireDashboardAuth(c);
 		if (!auth.ok) return auth.response;
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const asyncMode = body.async === true;
+			if (usEquityBacktestRunning) {
+				return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
+			}
 			const symbols = Array.isArray(body.symbols)
 				? body.symbols.map((s) => String(s || ""))
 				: typeof body.symbols === "string" && body.symbols.trim()
 					? body.symbols.split(/[,\s]+/).filter(Boolean)
 					: undefined;
-			const client =
-				tokenizedStockContractClient ||
-				(await createTokenizedStockContractMarketClient().catch(() => undefined));
-			const result = await runUsEquityBacktest({
-				symbols,
-				days: body.days !== undefined ? Number(body.days) : undefined,
-				budgetUsdt: body.budgetUsdt !== undefined ? Number(body.budgetUsdt) : undefined,
-				riskPercent: body.riskPercent !== undefined ? Number(body.riskPercent) : undefined,
-				maxLeverage: body.maxLeverage !== undefined ? Number(body.maxLeverage) : undefined,
-				stopAtrMult: body.stopAtrMult !== undefined ? Number(body.stopAtrMult) : undefined,
-				takeProfitRMultiple:
-					body.takeProfitRMultiple !== undefined ? Number(body.takeProfitRMultiple) : undefined,
-				breakevenRMultiple:
-					body.breakevenRMultiple !== undefined ? Number(body.breakevenRMultiple) : undefined,
-				maxHoldingHours:
-					body.maxHoldingHours !== undefined ? Number(body.maxHoldingHours) : undefined,
-				maxConcurrentPositions:
-					body.maxConcurrentPositions !== undefined ? Number(body.maxConcurrentPositions) : undefined,
-				maxSectorPositions:
-					body.maxSectorPositions !== undefined ? Number(body.maxSectorPositions) : undefined,
-				folds: body.folds !== undefined ? Number(body.folds) : undefined,
-				executionStyle: body.executionStyle as any,
-				gtxTtlMinutes: body.gtxTtlMinutes !== undefined ? Number(body.gtxTtlMinutes) : undefined,
-				feeBpsPerSide: body.feeBpsPerSide !== undefined ? Number(body.feeBpsPerSide) : undefined,
-				slippageBpsPerSide: body.slippageBpsPerSide !== undefined ? Number(body.slippageBpsPerSide) : undefined,
-				fundingBpsPer8h: body.fundingBpsPer8h !== undefined ? Number(body.fundingBpsPer8h) : undefined,
-				require4hAlignment:
-					body.require4hAlignment !== undefined ? Boolean(body.require4hAlignment) : undefined,
-				postSlCooldownMinutes:
-					body.postSlCooldownMinutes !== undefined ? Number(body.postSlCooldownMinutes) : undefined,
-				enabledStrategies: Array.isArray(body.enabledStrategies)
-					? (body.enabledStrategies as any)
-					: undefined,
-				weekendGuardMode: body.weekendGuardMode as any,
-				preMarketGateMode: body.preMarketGateMode as any,
-				allowOvernightEntries:
-					body.allowOvernightEntries !== undefined
-						? Boolean(body.allowOvernightEntries)
+			const includeAi = body.includeAiDiagnosis === true;
+			const executeRun = async (onProgress?: (stage: string, pct: number) => void) => {
+				onProgress?.("正在读取缓存 / 拉取美股历史 K 线并执行组合撮合…", 18);
+				const client =
+					tokenizedStockContractClient ||
+					(await createTokenizedStockContractMarketClient().catch(() => undefined));
+				const result = await runUsEquityBacktest({
+					symbols,
+					days: body.days !== undefined ? Number(body.days) : undefined,
+					budgetUsdt: body.budgetUsdt !== undefined ? Number(body.budgetUsdt) : undefined,
+					riskPercent: body.riskPercent !== undefined ? Number(body.riskPercent) : undefined,
+					maxLeverage: body.maxLeverage !== undefined ? Number(body.maxLeverage) : undefined,
+					stopAtrMult: body.stopAtrMult !== undefined ? Number(body.stopAtrMult) : undefined,
+					takeProfitRMultiple:
+						body.takeProfitRMultiple !== undefined ? Number(body.takeProfitRMultiple) : undefined,
+					breakevenRMultiple:
+						body.breakevenRMultiple !== undefined ? Number(body.breakevenRMultiple) : undefined,
+					maxHoldingHours:
+						body.maxHoldingHours !== undefined ? Number(body.maxHoldingHours) : undefined,
+					maxConcurrentPositions:
+						body.maxConcurrentPositions !== undefined ? Number(body.maxConcurrentPositions) : undefined,
+					maxSectorPositions:
+						body.maxSectorPositions !== undefined ? Number(body.maxSectorPositions) : undefined,
+					folds: body.folds !== undefined ? Number(body.folds) : undefined,
+					executionStyle: body.executionStyle as any,
+					gtxTtlMinutes: body.gtxTtlMinutes !== undefined ? Number(body.gtxTtlMinutes) : undefined,
+					feeBpsPerSide: body.feeBpsPerSide !== undefined ? Number(body.feeBpsPerSide) : undefined,
+					slippageBpsPerSide: body.slippageBpsPerSide !== undefined ? Number(body.slippageBpsPerSide) : undefined,
+					fundingBpsPer8h: body.fundingBpsPer8h !== undefined ? Number(body.fundingBpsPer8h) : undefined,
+					require4hAlignment:
+						body.require4hAlignment !== undefined ? Boolean(body.require4hAlignment) : undefined,
+					postSlCooldownMinutes:
+						body.postSlCooldownMinutes !== undefined ? Number(body.postSlCooldownMinutes) : undefined,
+					enabledStrategies: Array.isArray(body.enabledStrategies)
+						? (body.enabledStrategies as any)
 						: undefined,
-				label: typeof body.label === "string" ? body.label : undefined,
-				enableCache: body.disableCache !== true,
-				disableCache: Boolean(body.disableCache),
-				client: client?.getFuturesCandles
-					? (client as Pick<IExchangeClient, "getFuturesCandles">)
-					: undefined,
-			});
-			await saveUsEquityBacktestRun(result, dbClient).catch(() => {});
-			let aiDiagnosis = null;
-			if (body.includeAiDiagnosis === true) {
-				aiDiagnosis = await diagnoseUsEquityBacktestResult(result);
-				await saveUsEquityBacktestDiagnosis(result.id, aiDiagnosis, dbClient).catch(() => {});
+					weekendGuardMode: body.weekendGuardMode as any,
+					preMarketGateMode: body.preMarketGateMode as any,
+					allowOvernightEntries:
+						body.allowOvernightEntries !== undefined
+							? Boolean(body.allowOvernightEntries)
+							: undefined,
+					label: typeof body.label === "string" ? body.label : undefined,
+					enableCache: body.disableCache !== true,
+					disableCache: Boolean(body.disableCache),
+					client: client?.getFuturesCandles
+						? (client as Pick<IExchangeClient, "getFuturesCandles">)
+						: undefined,
+				});
+				onProgress?.("正在保存美股回测结果…", includeAi ? 72 : 90);
+				await saveUsEquityBacktestRun(result, dbClient).catch(() => {});
+				let aiDiagnosis = null;
+				if (includeAi) {
+					onProgress?.("正在生成 AI 反过拟合深度评审…", 84);
+					aiDiagnosis = await diagnoseUsEquityBacktestResult(result);
+					await saveUsEquityBacktestDiagnosis(result.id, aiDiagnosis, dbClient).catch(() => {});
+				}
+				return { result, aiDiagnosis };
+			};
+
+			if (asyncMode) {
+				pruneUsEquityBacktestJobs();
+				const jobId = `eql_run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+				const job: UsEquityAsyncJob = {
+					jobId,
+					kind: "run",
+					title: includeAi ? "美股回测 + AI 深度评审" : "美股真实 K 线组合回测",
+					status: "running",
+					stage: "任务已提交，正在初始化美股历史行情…",
+					progressPct: 8,
+					startedAt: Date.now(),
+				};
+				usEquityBacktestJobs.set(jobId, job);
+				usEquityBacktestRunning = true;
+				void (async () => {
+					try {
+						const { result, aiDiagnosis } = await executeRun((stage, pct) => {
+							job.stage = stage;
+							job.progressPct = pct;
+						});
+						job.status = "done";
+						job.stage = "美股回测已完成";
+						job.progressPct = 100;
+						job.runId = result.id;
+						job.result = result;
+						job.aiDiagnosis = aiDiagnosis;
+						job.appliedAt = null;
+						job.finishedAt = Date.now();
+					} catch (e: any) {
+						job.status = "error";
+						job.message = String(e?.message || e);
+						job.finishedAt = Date.now();
+					} finally {
+						usEquityBacktestRunning = false;
+					}
+				})();
+				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
 			}
-			return c.json({ success: true, result, aiDiagnosis, appliedAt: null });
+
+			usEquityBacktestRunning = true;
+			try {
+				const { result, aiDiagnosis } = await executeRun();
+				return c.json({ success: true, result, aiDiagnosis, appliedAt: null });
+			} finally {
+				usEquityBacktestRunning = false;
+			}
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e), message: String(e?.message || e) }, 500);
 		}
@@ -2277,10 +2417,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		const auth = requireDashboardAuth(c);
 		if (!auth.ok) return auth.response;
 		try {
+			if (usEquityBacktestRunning) {
+				return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
+			}
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const asyncMode = body.async === true;
 			let baseParams: Record<string, unknown> = (body.params && typeof body.params === "object" ? body.params : body) as Record<string, unknown>;
-			if (typeof body.runId === "string" && body.runId.trim()) {
-				const run = await getUsEquityBacktestRun(body.runId.trim(), dbClient);
+			const targetRunId = typeof body.runId === "string" ? body.runId.trim() : "";
+			if (targetRunId) {
+				const run = await getUsEquityBacktestRun(targetRunId, dbClient);
 				if (!run) return c.json({ success: false, message: "未找到该美股回测记录" }, 404);
 				baseParams = { ...(run.result.params as unknown as Record<string, unknown>) };
 			}
@@ -2291,46 +2436,93 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			if (!fetchCandles) {
 				return c.json({ success: false, message: "美股行情数据源暂不可用，无法执行严谨度检验" }, 503);
 			}
-			// 单次验证内对相同 (symbol, interval, limit, startTime, endTime) 缓存 K 线，避免长周期翻页丢参截断或重复拉取
-			const candleCache = new Map<string, Promise<any[]>>();
-			const memoClient = {
-				getFuturesCandles: (
-					symbol: string,
-					interval: string,
-					limit?: number,
-					retries?: number,
-					range?: { startTime?: number; endTime?: number },
-				) => {
-					const key = `${symbol}|${interval}|${limit ?? ""}|${range?.startTime ?? ""}|${range?.endTime ?? ""}`;
-					let p = candleCache.get(key);
-					if (!p) {
-						p = fetchCandles(symbol, interval, limit, retries, range);
-						candleCache.set(key, p);
-					}
-					return p;
-				},
-			};
-			const { runUsEquityLookaheadCheck, runUsEquityCostSensitivity } = await import("../backtesting/backtestVerification");
-			const btInput = {
-				...(baseParams as any),
-				client: memoClient,
-			};
-			const lookahead = await runUsEquityLookaheadCheck({
-				backtestInput: btInput,
-				cutFraction: body.cutFraction !== undefined ? Number(body.cutFraction) : 0.6,
-			});
-			const costSensitivity = await runUsEquityCostSensitivity({
-				backtestInput: btInput,
-				multipliers: Array.isArray(body.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0],
-			});
-			return c.json({
-				success: true,
-				verification: {
+			const cutFraction = body.cutFraction !== undefined ? Number(body.cutFraction) : 0.6;
+			const multipliers = Array.isArray(body.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0];
+			const executeVerify = async (onProgress?: (stage: string, pct: number) => void) => {
+				const candleCache = new Map<string, Promise<any[]>>();
+				const memoClient = {
+					getFuturesCandles: (
+						symbol: string,
+						interval: string,
+						limit?: number,
+						retries?: number,
+						range?: { startTime?: number; endTime?: number },
+					) => {
+						const key = `${symbol}|${interval}|${limit ?? ""}|${range?.startTime ?? ""}|${range?.endTime ?? ""}`;
+						let p = candleCache.get(key);
+						if (!p) {
+							p = fetchCandles(symbol, interval, limit, retries, range);
+							candleCache.set(key, p);
+						}
+						return p;
+					},
+				};
+				const { runUsEquityLookaheadCheck, runUsEquityCostSensitivity } = await import("../backtesting/backtestVerification");
+				const btInput = {
+					...(baseParams as any),
+					client: memoClient,
+				};
+				onProgress?.("阶段 1/2：截断 60% 未来美股 K 线核对防前视一致性…", 25);
+				const lookahead = await runUsEquityLookaheadCheck({
+					backtestInput: btInput,
+					cutFraction,
+				});
+				onProgress?.("阶段 2/2：执行 1.0x / 1.5x / 2.0x 成本与资金费压测…", 68);
+				const costSensitivity = await runUsEquityCostSensitivity({
+					backtestInput: btInput,
+					multipliers,
+				});
+				return {
 					lookahead,
 					costSensitivity,
 					checkedAt: new Date().toISOString(),
-				},
-			});
+				};
+			};
+
+			if (asyncMode) {
+				pruneUsEquityBacktestJobs();
+				const jobId = `eql_ver_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+				const job: UsEquityAsyncJob = {
+					jobId,
+					kind: "verify",
+					title: "美股回测严谨度检验",
+					status: "running",
+					stage: "任务已提交，准备拉取/复用美股历史 K 线…",
+					progressPct: 8,
+					startedAt: Date.now(),
+					...(targetRunId ? { runId: targetRunId } : {}),
+				};
+				usEquityBacktestJobs.set(jobId, job);
+				usEquityBacktestRunning = true;
+				void (async () => {
+					try {
+						const verification = await executeVerify((stage, pct) => {
+							job.stage = stage;
+							job.progressPct = pct;
+						});
+						job.status = "done";
+						job.stage = "严谨度验证完成";
+						job.progressPct = 100;
+						job.verification = verification;
+						job.finishedAt = Date.now();
+					} catch (e: any) {
+						job.status = "error";
+						job.message = String(e?.message || e);
+						job.finishedAt = Date.now();
+					} finally {
+						usEquityBacktestRunning = false;
+					}
+				})();
+				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
+			}
+
+			usEquityBacktestRunning = true;
+			try {
+				const verification = await executeVerify();
+				return c.json({ success: true, verification });
+			} finally {
+				usEquityBacktestRunning = false;
+			}
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2412,6 +2604,43 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const runId = String(body.runId || "").trim();
 			const record = runId ? await getUsEquityBacktestRun(runId, dbClient) : null;
 			if (!record) return c.json({ success: false, message: "未找到对应的美股回测记录" }, 404);
+			if (body.async === true) {
+				if (usEquityBacktestRunning) {
+					return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
+				}
+				pruneUsEquityBacktestJobs();
+				const jobId = `eql_diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+				const job: UsEquityAsyncJob = {
+					jobId,
+					kind: "diagnose",
+					title: "美股回测 AI 深度诊断",
+					status: "running",
+					stage: "正在调用 AI 评审 Walk-Forward 多折一致性与过拟合风险…",
+					progressPct: 30,
+					startedAt: Date.now(),
+					runId,
+				};
+				usEquityBacktestJobs.set(jobId, job);
+				usEquityBacktestRunning = true;
+				void (async () => {
+					try {
+						const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
+						await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
+						job.status = "done";
+						job.stage = "AI 深度诊断完成";
+						job.progressPct = 100;
+						job.aiDiagnosis = aiDiagnosis;
+						job.finishedAt = Date.now();
+					} catch (e: any) {
+						job.status = "error";
+						job.message = String(e?.message || e);
+						job.finishedAt = Date.now();
+					} finally {
+						usEquityBacktestRunning = false;
+					}
+				})();
+				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
+			}
 			const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
 			await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
 			return c.json({ success: true, aiDiagnosis });
@@ -11846,19 +12075,160 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       return c.json({ success: false, message: error.message }, 500);
     }
   });
+  type QuantLabAsyncJob = {
+    jobId: string;
+    kind: "run" | "verify" | "diagnose";
+    title: string;
+    status: "running" | "done" | "error";
+    stage: string;
+    progressPct: number;
+    startedAt: number;
+    finishedAt?: number;
+    runId?: string;
+    result?: unknown;
+    aiDiagnosis?: unknown;
+    verification?: unknown;
+    message?: string;
+  };
+  const quantLabJobs = new Map<string, QuantLabAsyncJob>();
+  const pruneQuantLabJobs = () => {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [id, job] of quantLabJobs.entries()) {
+      if (job.status !== "running" && (job.finishedAt ?? job.startedAt) < cutoff) {
+        quantLabJobs.delete(id);
+      }
+    }
+    while (quantLabJobs.size > 20) {
+      const oldest = quantLabJobs.keys().next().value;
+      if (!oldest) break;
+      quantLabJobs.delete(oldest);
+    }
+  };
+  const serializeQuantLabJob = (job: QuantLabAsyncJob) => ({
+    jobId: job.jobId,
+    kind: job.kind,
+    title: job.title,
+    status: job.status,
+    stage: job.stage,
+    progressPct: job.progressPct,
+    startedAt: job.startedAt,
+    elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+    ...(job.runId ? { runId: job.runId } : {}),
+    ...(job.result !== undefined ? { result: job.result } : {}),
+    ...(job.aiDiagnosis !== undefined ? { aiDiagnosis: job.aiDiagnosis } : {}),
+    ...(job.verification !== undefined ? { verification: job.verification } : {}),
+    ...(job.message ? { message: job.message } : {}),
+  });
+  app.get("/api/quant-lab/jobs", async (c) => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    pruneQuantLabJobs();
+    const jobs = [...quantLabJobs.values()].sort((a, b) => b.startedAt - a.startedAt);
+    const active = jobs.find((j) => j.status === "running") || null;
+    return c.json({
+      success: true,
+      running: Boolean(active || quantLabRunning),
+      activeJob: active ? serializeQuantLabJob(active) : null,
+      recentJobs: jobs.slice(0, 5).map((j) => ({
+        jobId: j.jobId,
+        kind: j.kind,
+        title: j.title,
+        status: j.status,
+        stage: j.stage,
+        progressPct: j.progressPct,
+        elapsedMs: (j.finishedAt ?? Date.now()) - j.startedAt,
+        ...(j.runId ? { runId: j.runId } : {}),
+        ...(j.message ? { message: j.message } : {}),
+      })),
+    });
+  });
+  app.get("/api/quant-lab/jobs/:jobId", async (c) => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    pruneQuantLabJobs();
+    const job = quantLabJobs.get(c.req.param("jobId"));
+    if (!job) {
+      return c.json({ success: false, message: "未找到对应的回测异步任务（可能已过期或服务重启）" }, 404);
+    }
+    return c.json({ success: true, ...serializeQuantLabJob(job) });
+  });
+  app.get("/api/quant-lab/verify/:jobId", async (c) => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    pruneQuantLabJobs();
+    const job = quantLabJobs.get(c.req.param("jobId"));
+    if (!job) {
+      return c.json({ success: false, message: "未找到对应的严谨度验证任务（可能已过期或服务重启）" }, 404);
+    }
+    return c.json({ success: true, ...serializeQuantLabJob(job) });
+  });
   app.post("/api/quant-lab/run", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
     if (quantLabRunning || (await scannerLab()).running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
+    const body = await c.req.json().catch(() => ({}));
+    const asyncMode = body?.async === true;
+    const withAi = body?.withAiDiagnosis === true;
+    const rawConfig = body?.config || body || {};
+
+    if (asyncMode) {
+      pruneQuantLabJobs();
+      const jobId = `qlr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const job: QuantLabAsyncJob = {
+        jobId,
+        kind: "run",
+        title: withAi ? "历史回测 + AI 深度诊断" : "确定性历史回测",
+        status: "running",
+        stage: "任务已提交，准备读取缓存 / 拉取历史 K 线…",
+        progressPct: 6,
+        startedAt: Date.now(),
+      };
+      quantLabJobs.set(jobId, job);
+      quantLabRunning = true;
+      void (async () => {
+        try {
+          const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
+          const result = await runQuantLabBacktest(rawConfig, {
+            db: dbClient,
+            onProgress: (stage, pct) => {
+              job.stage = stage;
+              job.progressPct = withAi ? Math.min(82, Math.round(pct * 0.85)) : pct;
+            },
+          });
+          let aiDiagnosis = null;
+          if (withAi) {
+            job.stage = "正在生成 AI 量化诊断与反过拟合评审…";
+            job.progressPct = 88;
+            const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
+            aiDiagnosis = await diagnoseQuantLabResult(result);
+            await saveQuantLabDiagnosis(result.id, aiDiagnosis, dbClient);
+          }
+          job.status = "done";
+          job.stage = "回测任务已完成";
+          job.progressPct = 100;
+          job.runId = result.id;
+          job.result = result;
+          job.aiDiagnosis = aiDiagnosis;
+          job.finishedAt = Date.now();
+        } catch (error: any) {
+          job.status = "error";
+          job.message = error?.message || "回测执行失败";
+          job.finishedAt = Date.now();
+        } finally {
+          quantLabRunning = false;
+        }
+      })();
+      return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
+    }
+
     quantLabRunning = true;
     try {
-      const body = await c.req.json().catch(() => ({}));
       const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
-      const result = await runQuantLabBacktest(body?.config || body || {}, { db: dbClient });
+      const result = await runQuantLabBacktest(rawConfig, { db: dbClient });
       let aiDiagnosis = null;
-      if (body?.withAiDiagnosis === true) {
+      if (withAi) {
         const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
         aiDiagnosis = await diagnoseQuantLabResult(result);
         await saveQuantLabDiagnosis(result.id, aiDiagnosis, dbClient);
@@ -11869,49 +12239,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     } finally {
       quantLabRunning = false;
     }
-  });
-  type QuantLabVerifyJob = {
-    jobId: string;
-    status: "running" | "done" | "error";
-    stage: string;
-    progressPct: number;
-    startedAt: number;
-    finishedAt?: number;
-    verification?: unknown;
-    message?: string;
-  };
-  const quantLabVerifyJobs = new Map<string, QuantLabVerifyJob>();
-  const pruneQuantLabVerifyJobs = () => {
-    const cutoff = Date.now() - 30 * 60_000;
-    for (const [id, job] of quantLabVerifyJobs.entries()) {
-      if (job.status !== "running" && (job.finishedAt ?? job.startedAt) < cutoff) {
-        quantLabVerifyJobs.delete(id);
-      }
-    }
-    while (quantLabVerifyJobs.size > 20) {
-      const oldest = quantLabVerifyJobs.keys().next().value;
-      if (!oldest) break;
-      quantLabVerifyJobs.delete(oldest);
-    }
-  };
-  app.get("/api/quant-lab/verify/:jobId", async (c) => {
-    const auth = requireDashboardAuth(c);
-    if (!auth.ok) return auth.response;
-    pruneQuantLabVerifyJobs();
-    const job = quantLabVerifyJobs.get(c.req.param("jobId"));
-    if (!job) {
-      return c.json({ success: false, message: "未找到对应的严谨度验证任务（可能已过期或服务重启）" }, 404);
-    }
-    return c.json({
-      success: true,
-      jobId: job.jobId,
-      status: job.status,
-      stage: job.stage,
-      progressPct: job.progressPct,
-      elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
-      ...(job.verification !== undefined ? { verification: job.verification } : {}),
-      ...(job.message ? { message: job.message } : {}),
-    });
   });
   app.post("/api/quant-lab/verify", async (c) => {
     const auth = requireDashboardAuth(c);
@@ -11934,16 +12261,19 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const multipliers = Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0];
 
     if (asyncMode) {
-      pruneQuantLabVerifyJobs();
+      pruneQuantLabJobs();
       const jobId = `qlv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const job: QuantLabVerifyJob = {
+      const job: QuantLabAsyncJob = {
         jobId,
+        kind: "verify",
+        title: "回测严谨度验证（防前视 / 成本压测）",
         status: "running",
         stage: "正在加载缓存历史 K 线与资金费率…",
         progressPct: 5,
         startedAt: Date.now(),
+        ...(runId ? { runId } : {}),
       };
-      quantLabVerifyJobs.set(jobId, job);
+      quantLabJobs.set(jobId, job);
       quantLabRunning = true;
       void (async () => {
         try {
@@ -11974,17 +12304,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           quantLabRunning = false;
         }
       })();
-      return c.json(
-        {
-          success: true,
-          async: true,
-          jobId,
-          status: job.status,
-          stage: job.stage,
-          progressPct: job.progressPct,
-        },
-        202,
-      );
+      return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
     }
 
     quantLabRunning = true;
@@ -12019,6 +12339,44 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const { getQuantLabRun, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
       const record = await getQuantLabRun(runId, dbClient);
       if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
+      if (body?.async === true) {
+        if (quantLabRunning || (await scannerLab()).running()) {
+          return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+        }
+        pruneQuantLabJobs();
+        const jobId = `qld_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const job: QuantLabAsyncJob = {
+          jobId,
+          kind: "diagnose",
+          title: "AI 量化诊断与反过拟合评审",
+          status: "running",
+          stage: "正在调用 LLM 评估多折稳健性与过拟合风险…",
+          progressPct: 30,
+          startedAt: Date.now(),
+          runId,
+        };
+        quantLabJobs.set(jobId, job);
+        quantLabRunning = true;
+        void (async () => {
+          try {
+            const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
+            const aiDiagnosis = await diagnoseQuantLabResult(record.result);
+            await saveQuantLabDiagnosis(runId, aiDiagnosis, dbClient);
+            job.status = "done";
+            job.stage = "AI 量化诊断完成";
+            job.progressPct = 100;
+            job.aiDiagnosis = aiDiagnosis;
+            job.finishedAt = Date.now();
+          } catch (error: any) {
+            job.status = "error";
+            job.message = error?.message || "AI 诊断失败";
+            job.finishedAt = Date.now();
+          } finally {
+            quantLabRunning = false;
+          }
+        })();
+        return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
+      }
       const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
       const aiDiagnosis = await diagnoseQuantLabResult(record.result);
       await saveQuantLabDiagnosis(runId, aiDiagnosis, dbClient);

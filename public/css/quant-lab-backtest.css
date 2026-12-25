@@ -178,6 +178,99 @@
 .ql-status-line[data-tone="ok"] {
   color: var(--neon-green);
 }
+.ql-async-job-bar {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(0, 243, 255, .38);
+  background: rgba(6, 18, 30, .84);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ql-async-job-bar[data-state="done"] {
+  border-color: rgba(10, 255, 96, .38);
+  background: rgba(6, 24, 18, .72);
+}
+.ql-async-job-bar[data-state="error"] {
+  border-color: rgba(255, 68, 102, .45);
+  background: rgba(30, 8, 16, .76);
+}
+.ql-async-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ql-async-job-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ql-async-spinner {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(0, 243, 255, .25);
+  border-top-color: var(--neon-cyan);
+  animation: ql-spin .85s linear infinite;
+}
+.ql-async-job-bar[data-state="done"] .ql-async-spinner,
+.ql-async-job-bar[data-state="error"] .ql-async-spinner {
+  display: none;
+}
+@keyframes ql-spin {
+  to { transform: rotate(360deg); }
+}
+.ql-async-job-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--neon-cyan);
+}
+.ql-async-job-bar[data-state="done"] .ql-async-job-title {
+  color: var(--neon-green);
+}
+.ql-async-job-bar[data-state="error"] .ql-async-job-title {
+  color: var(--neon-red);
+}
+.ql-async-job-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ql-muted);
+  white-space: nowrap;
+}
+.ql-progress-track {
+  width: 100%;
+  height: 6px;
+  background: rgba(159, 194, 215, .14);
+  overflow: hidden;
+}
+.ql-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, rgba(0, 243, 255, .75), var(--neon-cyan));
+  transition: width .35s ease;
+}
+.ql-async-job-bar[data-state="done"] .ql-progress-fill {
+  background: var(--neon-green);
+}
+.ql-async-job-bar[data-state="error"] .ql-progress-fill {
+  background: var(--neon-red);
+}
+.ql-async-job-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ql-muted);
+}
 .ql-compare-strip {
   display: flex;
   flex-wrap: wrap;

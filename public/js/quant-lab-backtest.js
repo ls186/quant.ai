@@ -68,6 +68,9 @@
     const HISTORY_PAGE_SIZE = 8;
     let busyTimer = null;
     let busyStartedAt = 0;
+    let activeJob = null;
+    let activeJobPollTimer = null;
+    let activeJobElapsedTimer = null;
 
     function summarizeConfig(cfg) {
         if (!cfg) return '';
@@ -281,6 +284,25 @@
                     <button type="button" id="ql-apply-btn" class="cyber-btn" disabled>应用参数到实盘…</button>
                     <button type="button" id="ql-set-baseline-btn" class="cyber-btn" disabled>设为 A/B 对比基准</button>
                 </div>
+                <div id="ql-async-job-bar" class="ql-async-job-bar" hidden role="status" aria-live="polite">
+                    <div class="ql-async-job-head">
+                        <div class="ql-async-job-title-wrap">
+                            <span class="ql-async-spinner" aria-hidden="true"></span>
+                            <span id="ql-async-title" class="ql-async-job-title">后台异步任务执行中</span>
+                            <span id="ql-async-badge" class="ql-badge" data-tone="ok">异步执行中</span>
+                        </div>
+                        <div class="ql-async-job-meta">
+                            <span id="ql-async-pct" class="mono">0%</span>
+                            <span id="ql-async-elapsed" class="mono">已耗时 0.0s</span>
+                            <button type="button" id="ql-async-dismiss" class="cyber-btn ql-mini-btn" hidden>收起</button>
+                        </div>
+                    </div>
+                    <div class="ql-progress-track" aria-hidden="true"><div id="ql-async-fill" class="ql-progress-fill"></div></div>
+                    <div class="ql-async-job-foot">
+                        <span id="ql-async-stage">任务已提交…</span>
+                        <span id="ql-async-hint">可自由切换页签查看持仓/行情或浏览历史记录，完成后自动刷新并通知</span>
+                    </div>
+                </div>
                 <p id="ql-status" class="ql-status-line" role="status" aria-live="polite">就绪：点击快捷方案或输入想法即可开始真实历史回测。</p>
             </section>
 
@@ -467,8 +489,136 @@
             renderHistory();
         });
         el('ql-history-prune').addEventListener('click', () => void handlePruneDrafts());
+        el('ql-async-dismiss')?.addEventListener('click', () => {
+            if (el('ql-async-job-bar')) el('ql-async-job-bar').hidden = true;
+        });
         syncStrategyFields();
         updateFlowSteps();
+    }
+
+    function stopActiveJobTimers() {
+        if (activeJobPollTimer) { clearTimeout(activeJobPollTimer); activeJobPollTimer = null; }
+        if (activeJobElapsedTimer) { clearInterval(activeJobElapsedTimer); activeJobElapsedTimer = null; }
+    }
+
+    function renderAsyncJobBar(job) {
+        const bar = el('ql-async-job-bar');
+        if (!bar) return;
+        if (!job) {
+            bar.hidden = true;
+            return;
+        }
+        bar.hidden = false;
+        const state = job.status === 'done' ? 'done' : job.status === 'error' ? 'error' : 'running';
+        bar.dataset.state = state;
+        const pct = Math.max(0, Math.min(100, Math.round(Number(job.progressPct ?? (state === 'done' ? 100 : 10)))));
+        if (el('ql-async-title')) el('ql-async-title').textContent = job.title || '后台异步任务';
+        const badge = el('ql-async-badge');
+        if (badge) {
+            badge.textContent = state === 'done' ? '已完成' : state === 'error' ? '执行失败' : '后台异步执行中';
+            badge.dataset.tone = state === 'done' ? 'ok' : state === 'error' ? 'error' : 'warn';
+        }
+        if (el('ql-async-pct')) el('ql-async-pct').textContent = `${pct}%`;
+        if (el('ql-async-fill')) el('ql-async-fill').style.width = `${pct}%`;
+        if (el('ql-async-stage')) el('ql-async-stage').textContent = state === 'error' ? (job.message || '任务执行失败') : (job.stage || '执行中…');
+        if (el('ql-async-hint')) {
+            el('ql-async-hint').textContent = state === 'running'
+                ? '可自由切换页签查看持仓/行情或浏览历史记录，完成后自动刷新并通知'
+                : state === 'done'
+                    ? '结果已自动载入下方报告区'
+                    : '请检查参数或稍后重试';
+        }
+        if (el('ql-async-dismiss')) el('ql-async-dismiss').hidden = state === 'running';
+        const elapsedMs = Number.isFinite(Number(job.elapsedMs)) ? Number(job.elapsedMs) : (Date.now() - (job.startedAt || Date.now()));
+        if (el('ql-async-elapsed')) el('ql-async-elapsed').textContent = `已耗时 ${(Math.max(0, elapsedMs) / 1000).toFixed(1)}s`;
+        if (window.QuantI18n?.apply) window.QuantI18n.apply(bar);
+    }
+
+    function applyCompletedAsyncJob(job) {
+        if (job.kind === 'run' && job.result) {
+            currentResult = job.result;
+            currentDiagnosis = job.aiDiagnosis || null;
+            currentVerification = null;
+            currentAppliedAt = null;
+            renderResult();
+            renderVerification();
+            void loadHistory();
+            setStatus(`回测完成（耗时 ${(job.result.durationMs / 1000).toFixed(1)}s，缓存命中 ${job.result.dataWindow.cachedSymbols} 币种 / 新拉取 ${job.result.dataWindow.fetchedSymbols} 币种）。`, 'ok');
+            window.monitor?.showToast?.('智能回测', `完成 ${job.result.summary.trades} 笔仿真，净收益 ${fmtSigned(job.result.summary.netPnlUsdt, ' U')}`, 'success');
+        } else if (job.kind === 'verify' && job.verification) {
+            currentVerification = job.verification;
+            renderVerification();
+            const lh = currentVerification?.lookahead;
+            const cs = currentVerification?.costSensitivity;
+            const lhText = lh?.status === 'clean' ? '防前视通过' : lh?.status === 'mismatch' ? '发现前视偏移' : '样本不足';
+            setStatus(`严谨度验证完成：${lhText} · 2x成本${cs?.survivesStress20x ? '存活' : '承压'}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
+            window.monitor?.showToast?.('严谨度验证', `${lhText} · 2.0x 成本${cs?.survivesStress20x ? '仍盈利' : '承压'}`, lh?.status === 'mismatch' ? 'warning' : 'success');
+        } else if (job.kind === 'diagnose' && job.aiDiagnosis) {
+            currentDiagnosis = job.aiDiagnosis;
+            renderDiagnosis();
+            void loadHistory();
+            setStatus('AI 诊断完成。', 'ok');
+            window.monitor?.showToast?.('AI 诊断', job.aiDiagnosis?.headline || '诊断已完成', 'success');
+        }
+    }
+
+    function trackAsyncJob(initialJob) {
+        stopActiveJobTimers();
+        const startedAtLocal = Date.now() - Math.max(0, Number(initialJob.elapsedMs || 0));
+        activeJob = { ...initialJob, startedAt: startedAtLocal };
+        setBusy(true);
+        renderAsyncJobBar(activeJob);
+
+        activeJobElapsedTimer = setInterval(() => {
+            if (!activeJob || activeJob.status !== 'running') return;
+            const node = el('ql-async-elapsed');
+            if (node) node.textContent = `已耗时 ${((Date.now() - startedAtLocal) / 1000).toFixed(1)}s`;
+        }, 250);
+
+        const poll = async () => {
+            if (!activeJob) return;
+            try {
+                const data = await api(`/api/quant-lab/jobs/${encodeURIComponent(activeJob.jobId)}`);
+                activeJob = { ...activeJob, ...data, startedAt: startedAtLocal };
+                renderAsyncJobBar(activeJob);
+                if (data.status === 'done') {
+                    stopActiveJobTimers();
+                    setBusy(false);
+                    applyCompletedAsyncJob(data);
+                    return;
+                }
+                if (data.status === 'error') {
+                    stopActiveJobTimers();
+                    setBusy(false);
+                    const errMsg = data.message || '后台任务执行失败';
+                    setStatus(`任务执行失败：${errMsg}`, 'error');
+                    window.monitor?.showToast?.(activeJob.title || '智能回测', errMsg, 'error');
+                    return;
+                }
+            } catch (err) {
+                stopActiveJobTimers();
+                setBusy(false);
+                activeJob = { ...activeJob, status: 'error', message: err.message };
+                renderAsyncJobBar(activeJob);
+                setStatus(`轮询任务状态失败：${err.message}`, 'error');
+                return;
+            }
+            activeJobPollTimer = setTimeout(() => void poll(), 700);
+        };
+        activeJobPollTimer = setTimeout(() => void poll(), 600);
+    }
+
+    async function syncActiveJob() {
+        try {
+            const data = await api('/api/quant-lab/jobs');
+            if (data.activeJob && data.activeJob.status === 'running') {
+                if (!activeJob || activeJob.jobId !== data.activeJob.jobId || !activeJobPollTimer) {
+                    trackAsyncJob(data.activeJob);
+                }
+            }
+        } catch {
+            // Ignore when unauthenticated or endpoint unavailable
+        }
     }
 
     function updateFlowSteps() {
@@ -662,30 +812,21 @@
         if (overrideConfig) applyConfigToForm(overrideConfig);
         if (currentResult && !baselineResult) baselineResult = currentResult;
         setBusy(true);
-        setStatus(withAiDiagnosis ? '正在拉取/读取缓存历史 K 线并运行回测与 AI 诊断…' : '正在拉取/读取缓存历史 K 线并运行确定性回测…');
-        showBusyOverlay(
-            withAiDiagnosis ? '正在运行回测并生成 AI 诊断' : '正在运行确定性历史回测',
-            `策略：${config.strategy === 'midterm_4h_dual_trend' ? '4H 双引擎协同' : config.strategy === 'midterm_4h_ema20_gtx' ? '4H 趋势回踩' : '15m 区间回归'} · ${config.days} 天 · ${(config.symbols || []).length} 币种（首次拉取长周期约需 10–30 秒，后续缓存秒级完成）`,
-        );
+        setStatus(withAiDiagnosis ? '已提交后台异步回测与 AI 诊断任务，可自由切换页面…' : '已提交后台异步历史回测任务，可自由切换页面…');
         try {
             const data = await api('/api/quant-lab/run', {
                 method: 'POST',
-                body: JSON.stringify({ config, withAiDiagnosis }),
+                body: JSON.stringify({ config, withAiDiagnosis, async: true }),
             });
-            currentResult = data.result;
-            currentDiagnosis = data.aiDiagnosis || null;
-            currentVerification = null;
-            currentAppliedAt = null;
-            renderResult();
-            renderVerification();
-            void loadHistory();
-            setStatus(`回测完成（耗时 ${(data.result.durationMs / 1000).toFixed(1)}s，缓存命中 ${data.result.dataWindow.cachedSymbols} 币种 / 新拉取 ${data.result.dataWindow.fetchedSymbols} 币种）。`, 'ok');
-            window.monitor?.showToast?.('智能回测', `完成 ${data.result.summary.trades} 笔仿真，净收益 ${fmtSigned(data.result.summary.netPnlUsdt, ' U')}`, 'success');
+            if (data.async && data.jobId) {
+                trackAsyncJob(data);
+                return;
+            }
+            applyCompletedAsyncJob({ kind: 'run', result: data.result, aiDiagnosis: data.aiDiagnosis });
+            setBusy(false);
         } catch (err) {
             setStatus(`回测执行失败：${err.message}`, 'error');
             window.monitor?.showToast?.('智能回测', err.message, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -693,47 +834,21 @@
     async function handleVerifyCurrent() {
         if (busy || !currentResult) return;
         setBusy(true);
-        setStatus('正在执行 60% 截断防前视检验与 1.0x / 1.5x / 2.0x 成本敏感度压力测试…');
-        showBusyOverlay('正在执行回测严谨度验证', '自动截断 60% 未来 K 线重跑核对防前视一致性，并按 1.0x / 1.5x / 2.0x 成本进行压力测试与 PSR 计算…');
+        setStatus('已提交后台异步严谨度检验任务（60% 防前视 + 1.0x/1.5x/2.0x 成本压测），可自由切换页面…');
         try {
-            let data = await api('/api/quant-lab/verify', {
+            const data = await api('/api/quant-lab/verify', {
                 method: 'POST',
                 body: JSON.stringify({ runId: currentResult.id, async: true }),
             });
             if (data.async && data.jobId) {
-                const jobId = data.jobId;
-                const deadline = Date.now() + 10 * 60_000;
-                while (Date.now() < deadline) {
-                    const detailNode = el('ql-busy-detail');
-                    if (detailNode && data.stage) {
-                        const pct = Number.isFinite(Number(data.progressPct)) ? `（${Math.round(Number(data.progressPct))}%）` : '';
-                        detailNode.textContent = `${data.stage}${pct}`;
-                    }
-                    if (data.status === 'done' && data.verification) {
-                        break;
-                    }
-                    if (data.status === 'error') {
-                        throw new Error(data.message || '严谨度验证执行失败');
-                    }
-                    await new Promise((resolve) => setTimeout(resolve, 700));
-                    data = await api(`/api/quant-lab/verify/${encodeURIComponent(jobId)}`);
-                }
-                if (!data.verification) {
-                    throw new Error('严谨度验证等待超时，请稍后重试');
-                }
+                trackAsyncJob(data);
+                return;
             }
-            currentVerification = data.verification || null;
-            renderVerification();
-            const lh = currentVerification?.lookahead;
-            const cs = currentVerification?.costSensitivity;
-            const lhText = lh?.status === 'clean' ? '防前视通过' : lh?.status === 'mismatch' ? '发现前视偏移' : '样本不足';
-            setStatus(`严谨度验证完成：${lhText} · 2x成本${cs?.survivesStress20x ? '存活' : '承压'}。`, lh?.status === 'mismatch' ? 'error' : 'ok');
-            window.monitor?.showToast?.('严谨度验证', `${lhText} · 2.0x 成本${cs?.survivesStress20x ? '仍盈利' : '承压'}`, lh?.status === 'mismatch' ? 'warning' : 'success');
+            applyCompletedAsyncJob({ kind: 'verify', verification: data.verification });
+            setBusy(false);
         } catch (err) {
             setStatus(`严谨度验证失败：${err.message}`, 'error');
             window.monitor?.showToast?.('严谨度验证', err.message, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -807,23 +922,21 @@
     async function handleDiagnoseCurrent() {
         if (busy || !currentResult) return;
         setBusy(true);
-        setStatus('正在调用 LLM 对当前回测结果做反过拟合诊断与对照实验设计…');
-        showBusyOverlay('正在生成 AI 深度诊断', '严格依据真实分段牛熊指标、回撤与逐币归因做反过拟合评审，并生成对照实验…');
+        setStatus('已提交后台异步 AI 诊断任务，可自由切换页面…');
         try {
             const data = await api('/api/quant-lab/diagnose', {
                 method: 'POST',
-                body: JSON.stringify({ runId: currentResult.id }),
+                body: JSON.stringify({ runId: currentResult.id, async: true }),
             });
-            currentDiagnosis = data.aiDiagnosis;
-            renderDiagnosis();
-            void loadHistory();
-            setStatus('AI 诊断完成。', 'ok');
-            window.monitor?.showToast?.('AI 诊断', data.aiDiagnosis?.headline || '诊断已完成', 'success');
+            if (data.async && data.jobId) {
+                trackAsyncJob(data);
+                return;
+            }
+            applyCompletedAsyncJob({ kind: 'diagnose', aiDiagnosis: data.aiDiagnosis });
+            setBusy(false);
         } catch (err) {
             setStatus(`AI 诊断失败：${err.message}`, 'error');
             window.monitor?.showToast?.('AI 诊断', err.message, 'error');
-        } finally {
-            hideBusyOverlay();
             setBusy(false);
         }
     }
@@ -1398,6 +1511,7 @@
             buildShell();
             initialized = true;
         }
+        void syncActiveJob();
         return loadHistory();
     }
 
