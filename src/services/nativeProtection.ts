@@ -177,24 +177,36 @@ async function getRequiredNativeStopTarget(db: Client, client: Pick<IExchangeCli
         }
       }
     }
-    if (!rows.length) {
-      const resting = await readProvisionalRestingOrderStop(
-        db,
-        contract,
-        side,
-        Number(position.leverage),
-        Math.abs(Number(position.size)),
-        Number(position.entryPrice),
-      );
-      if (resting) {
-        rows = [{
-          entry_price: Number(position.entryPrice),
-          leverage: Number(position.leverage),
-          risk_profile: resting.riskProfile,
-          opened_strategy: "llm_resting_limit:provisional",
-          provisionalCycleExitRisk: resting.exitRisk,
-        }];
-      }
+  }
+  if (!rows.length) {
+    const resting = await readProvisionalRestingOrderStop(
+      db,
+      String(position.contract),
+      side,
+      Number(position.leverage),
+      Math.abs(Number(position.size)),
+      Number(position.entryPrice),
+    );
+    if (resting) {
+      const isMidTerm4h =
+        resting.owner === "midterm_4h_trend" ||
+        (!resting.owner && Boolean(resting.intentNote?.includes('"midTermTrend4h"')));
+      const provisionalStrategy =
+        resting.stopLoss !== undefined
+          ? resting.owner === "portfolio"
+            ? "portfolio"
+            : isMidTerm4h
+              ? "midterm_4h_ema20_gtx"
+              : "llm_resting_limit"
+          : "llm_resting_limit:provisional";
+      rows = [{
+        entry_price: Number(position.entryPrice),
+        leverage: Number(position.leverage),
+        risk_profile: resting.riskProfile,
+        stop_loss: resting.stopLoss,
+        opened_strategy: provisionalStrategy,
+        provisionalCycleExitRisk: resting.exitRisk,
+      }];
     }
   }
   let hasManualDashboardStop = false;

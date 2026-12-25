@@ -237,12 +237,18 @@ export async function readProvisionalRestingOrderStop(
   leverage: number,
   size: number,
   entryPrice: number,
-): Promise<{ riskProfile: "medium_term" | "long_term"; exitRisk?: PositionCycleExitRisk } | null> {
+): Promise<{
+  riskProfile: "medium_term" | "long_term";
+  exitRisk?: PositionCycleExitRisk;
+  stopLoss?: number;
+  owner?: string;
+  intentNote?: string;
+} | null> {
   const hasTable = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
   if (!hasTable) return null;
   const envId = quantEnvironment().id;
   const rows = (await db.execute({
-    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND contract=? AND side=?",
+    sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','uncertain') AND contract=? AND side=?",
     args: [envId, contract, side],
   })).rows as unknown as RestingLimitOrderRecord[];
   const matched = rows.filter(
@@ -256,7 +262,14 @@ export async function readProvisionalRestingOrderStop(
       exitRisk = validateCycleExitRisk(JSON.parse(rec.exit_risk_json), rec.risk_profile);
     } catch {}
   }
-  return { riskProfile: rec.risk_profile, exitRisk };
+  const stopLoss = Number(rec.stop_loss);
+  return {
+    riskProfile: rec.risk_profile,
+    exitRisk,
+    stopLoss: Number.isFinite(stopLoss) && stopLoss > 0 ? stopLoss : undefined,
+    owner: rec.owner ? String(rec.owner) : undefined,
+    intentNote: rec.intent_note ? String(rec.intent_note) : undefined,
+  };
 }
 
 async function aiRestingGuard(db: Client, symbol: string, leverage: number, self?: string) {
