@@ -2,6 +2,7 @@ import { observedFundingRate } from "../../services/fundingRateHistory";
 import { scannerMarketDataCache } from "../../services/scannerMarketDataCache";
 import { scannerMarketSource } from "../../services/scannerMarketSource";
 import { closedRegimeCandles } from "../../utils/closedRegimeCandles";
+import { candleDurationMs, candleOpenTimeMs } from "../../utils/candleTiming";
 /**
  * quant.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 sixi
@@ -272,7 +273,94 @@ function calculateADX(candles: any[], period: number = 14) {
  *   sum: string   // 总成交额
  * }
  */
-function calculateIndicators(candles: any[]) {
+export interface EffectiveCandleVolumeMetrics {
+  rawVolume: number;
+  effectiveVolume: number;
+  avgVolume: number;
+  volumeRatio: number;
+  barProgress: number;
+  isUnclosed: boolean;
+}
+
+/**
+ * 计算 K 线等效成交量与量比：
+ * 当最后一根 K 线尚未收盘时，以「前一根完整收盘棒 × (1 - 当前棒进度) + 当前棒实时成交量」
+ * 构造平滑的 1-bar 滚动等效成交量，并与已完成历史棒均量比值，避免换棒初期误杀正常趋势量能。
+ */
+export function computeEffectiveCandleVolume(
+  candles: any[],
+  volumes: number[],
+  options?: { durationMs?: number; nowMs?: number },
+): EffectiveCandleVolumeMetrics {
+  const rawVolume = ensureFinite(volumes.at(-1) || 0);
+  const durationMs = options?.durationMs;
+  if (
+    typeof durationMs === "number" &&
+    Number.isFinite(durationMs) &&
+    durationMs > 0 &&
+    candles.length >= 2 &&
+    volumes.length >= 2
+  ) {
+    const lastCandle = candles.at(-1);
+    const openMs = candleOpenTimeMs(lastCandle);
+    const nowMs = options?.nowMs ?? Date.now();
+    const explicitUnclosed = Boolean(
+      lastCandle &&
+      typeof lastCandle === "object" &&
+      ([false, 0, "0"].includes((lastCandle as Record<string, unknown>).confirm as any) ||
+        (lastCandle as Record<string, unknown>).x === false),
+    );
+    const timeUnclosed = openMs !== undefined && openMs + durationMs > nowMs;
+    if (explicitUnclosed || timeUnclosed) {
+      const closedVolumes = volumes.slice(0, -1);
+      const avgVolume = ensureFinite(
+        closedVolumes.length > 0
+          ? closedVolumes.reduce((a, b) => a + b, 0) / closedVolumes.length
+          : 0,
+      );
+      const prevClosedVolume = ensureFinite(closedVolumes.at(-1) || 0);
+      const barProgress =
+        openMs !== undefined
+          ? ensureRange((nowMs - openMs) / durationMs, 0, 1, 0)
+          : 0;
+      const effectiveVolume = ensureFinite(
+        prevClosedVolume * (1 - barProgress) + rawVolume,
+      );
+      const volumeRatio = ensureFinite(
+        avgVolume > 0 ? effectiveVolume / avgVolume : 0,
+        0,
+      );
+      return {
+        rawVolume,
+        effectiveVolume,
+        avgVolume,
+        volumeRatio,
+        barProgress,
+        isUnclosed: true,
+      };
+    }
+  }
+  const avgVolume = ensureFinite(
+    volumes.length > 0 ? volumes.reduce((a, b) => a + b, 0) / volumes.length : 0,
+  );
+  const volumeRatio = ensureFinite(
+    avgVolume > 0 ? rawVolume / avgVolume : 1,
+    1,
+  );
+  return {
+    rawVolume,
+    effectiveVolume: rawVolume,
+    avgVolume,
+    volumeRatio,
+    barProgress: 1,
+    isUnclosed: false,
+  };
+}
+
+export function calculateIndicators(
+  candles: any[],
+  options?: { durationMs?: number; nowMs?: number },
+) {
   if (!candles || candles.length === 0) {
     return {
       currentPrice: 0,
@@ -335,6 +423,8 @@ function calculateIndicators(candles: any[]) {
     };
   }
 
+  const vol = computeEffectiveCandleVolume(candles, volumes, options);
+
   return {
     currentPrice: ensureFinite(closes.at(-1) || 0),
     ema20: ensureFinite(calculateEMA(closes, 20)),
@@ -342,13 +432,15 @@ function calculateIndicators(candles: any[]) {
     macd: ensureFinite(calculateMACD(closes)),
     rsi7: ensureRange(calculateRSI(closes, 7), 0, 100, 50),
     rsi14: ensureRange(calculateRSI(closes, 14), 0, 100, 50),
-    volume: ensureFinite(volumes.at(-1) || 0),
-    avgVolume: ensureFinite(volumes.length > 0 ? volumes.reduce((a, b) => a + b, 0) / volumes.length : 0),
+    volume: vol.rawVolume,
+    rawVolume: vol.rawVolume,
+    effectiveVolume: vol.effectiveVolume,
+    avgVolume: vol.avgVolume,
     atr3: ensureFinite(calculateATR(candles, 3)),
     atr14: ensureFinite(calculateATR(candles, 14)),
-    volumeRatio: ensureFinite(volumes.length > 0 && (volumes.reduce((a, b) => a + b, 0) / volumes.length) > 0 
-      ? (volumes.at(-1) || 0) / (volumes.reduce((a, b) => a + b, 0) / volumes.length) 
-      : 1),
+    volumeRatio: vol.volumeRatio,
+    volumeBarProgress: vol.barProgress,
+    volumeBarUnclosed: vol.isUnclosed,
     bbWidthNorm: ensureFinite(calculateBollingerBandwidth(closes, 20, 2)),
     choppiness14: ensureFinite(calculateChoppinessIndex(candles, 14)),
     adx14: ensureFinite(calculateADX(candles, 14)),
@@ -439,7 +531,10 @@ export const getTechnicalIndicatorsTool = createTool({
     const contract = `${symbol}_USDT`;
     // 中文注释：改用共享缓存获取K线，避免工具层重复请求
     const candles = await sharedMarketDataCache.getCandles(contract, interval, limit);
-    const indicators = calculateIndicators(candles);
+    const indicators = calculateIndicators(candles, {
+      durationMs: candleDurationMs(interval),
+      nowMs: Date.now(),
+    });
     
     return {
       symbol,
@@ -600,8 +695,8 @@ export async function getMarketRegime(symbol: string, source: "scanner" | "execu
     const candles15m = source === "scanner" ? closedRegimeCandles(raw15m, 900_000, now) : raw15m;
     const raw5m = await cache.getCandles(contract, "5m", 120);
     const candles5m = source === "scanner" ? closedRegimeCandles(raw5m, 300_000, now) : raw5m;
-    const indicators15m = calculateIndicators(candles15m);
-    const indicators5m = calculateIndicators(candles5m);
+    const indicators15m = calculateIndicators(candles15m, { durationMs: 900_000, nowMs: now });
+    const indicators5m = calculateIndicators(candles5m, { durationMs: 300_000, nowMs: now });
     const adx = ensureFinite(indicators15m.adx14 ?? 0, 20);
     const bb = ensureFinite(indicators15m.bbWidthNorm ?? 0, 0);
     const ci = ensureFinite(indicators15m.choppiness14 ?? 50, 50);

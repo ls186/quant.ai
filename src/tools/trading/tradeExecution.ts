@@ -1110,6 +1110,20 @@ function positiveRuntimeNumber(value: number, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+export function resolveIndicatorVolumeRatio(
+  indicators: Record<string, unknown> | undefined,
+): number {
+  if (!indicators) return 0;
+  const avgVolume = Number(indicators.avgVolume || 0);
+  if (!(avgVolume > 0)) return 0;
+  const effectiveVolume = Number(indicators.effectiveVolume);
+  const volume =
+    Number.isFinite(effectiveVolume) && effectiveVolume >= 0
+      ? effectiveVolume
+      : Number(indicators.volume || 0);
+  return Number.isFinite(volume) && volume >= 0 ? volume / avgVolume : 0;
+}
+
 export function classifyExecutionMarketGate(params: {
   regime: string;
   adx14: number;
@@ -1651,9 +1665,11 @@ async function checkExecutionMarketGate(params: {
     }
     const indicators15m = (regimeRes?.indicators15m || {}) as Record<string, unknown>;
     const adx14 = Number(regimeRes?.adx14 ?? indicators15m.adx14 ?? 0);
-    const volume = Number(indicators15m.volume || 0);
-    const avgVolume = Number(indicators15m.avgVolume || 0);
-    const volumeRatio = avgVolume > 0 ? volume / avgVolume : 0;
+    const volumeRatio = resolveIndicatorVolumeRatio(indicators15m);
+    const volumeBarUnclosed = indicators15m.volumeBarUnclosed === true;
+    const volumeBarProgress = Number.isFinite(Number(indicators15m.volumeBarProgress))
+      ? Number(indicators15m.volumeBarProgress)
+      : undefined;
     const rsi7 = Number(indicators15m.rsi7 ?? 50);
     const hardChopAdx = positiveRuntimeNumber(
       await getRuntimeNumber(
@@ -1763,7 +1779,7 @@ async function checkExecutionMarketGate(params: {
         score,
         marketDataSource: regimeRes?.marketDataSource,
       candleBasis: regimeRes?.candleBasis,
-      indicators: { adx14, volumeRatio, rsi7 },
+      indicators: { adx14, volumeRatio, rsi7, volumeBarUnclosed, volumeBarProgress },
         microstructure: { spread, imbalance },
         thresholds: {
           regimeScoreMin,
@@ -1810,7 +1826,7 @@ async function checkExecutionMarketGate(params: {
       reason: reasons.join("; "),
       regime,
       score: Number(regimeRes?.score || 0),
-      indicators: { adx14, volumeRatio, rsi7 },
+      indicators: { adx14, volumeRatio, rsi7, volumeBarUnclosed, volumeBarProgress },
       thresholds: { hardChopAdx, minVolumeRatio: Math.max(minVolumeRatio, profileMinVolumeRatio), shortRsiFloor, longRsiCeiling },
     });
     return rejectOpenRisk(
@@ -1825,6 +1841,8 @@ async function checkExecutionMarketGate(params: {
           candleBasis: regimeRes?.candleBasis,
           adx14,
           volumeRatio,
+          volumeBarUnclosed,
+          volumeBarProgress,
           rsi7,
           thresholds: { hardChopAdx, minVolumeRatio: Math.max(minVolumeRatio, profileMinVolumeRatio), shortRsiFloor, longRsiCeiling },
           retryMinutes,
@@ -3014,9 +3032,9 @@ export const openPositionTool = createTool({
               const volRMin = await getRuntimeNumber('PROBE_IN_CHOP_VOL_RATIO_MIN', Number.parseFloat(String(process.env.PROBE_IN_CHOP_VOL_RATIO_MIN ?? '1.2')) || 1.2);
               const capPercent = await getRuntimeNumber('PROBE_IN_CHOP_CAP_PERCENT', Number.parseFloat(String(process.env.PROBE_IN_CHOP_CAP_PERCENT ?? '0.07')) || 0.07);
               const maxProbeLeverage = await getRuntimeNumber('PROBE_IN_CHOP_MAX_LEVERAGE', Number.parseFloat(String(process.env.PROBE_IN_CHOP_MAX_LEVERAGE ?? '2')) || 2);
-              const volNow = Number(regimeRes?.indicators15m?.volume || 0);
-              const volAvg = Number(regimeRes?.indicators15m?.avgVolume || 1);
-              const volRatio = volAvg > 0 ? (volNow / volAvg) : 1;
+              const volRatio = resolveIndicatorVolumeRatio(
+                regimeRes?.indicators15m as Record<string, unknown> | undefined,
+              );
               const directionalOk = side === "long" ? (imbalance >= 0.52) : (imbalance <= 0.48);
               if (score >= scoreMin && volRatio >= volRMin && spreadOk && directionalOk) {
                 chopProbeOverrideActive = true;
