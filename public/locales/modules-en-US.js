@@ -6663,5 +6663,18 @@ window.QuantModuleEnglish = Object.freeze({
     "成本乘数": "Cost Mult",
     "PSR 显著性": "PSR",
     "经验自进化模式": "Experience evolution mode",
-    "经验备份快照": "Experience backup snapshot"
+    "经验备份快照": "Experience backup snapshot",
+    "测试网模拟盘数据": "Testnet paper data",
+    "测试网模拟盘数据（@ 根异常假针）": "Testnet paper data (@ abnormal wicks)",
+    "数据源与行情质量提醒：": "Data source & candle quality notice:",
+    "正在加载缓存历史 K 线与资金费率…": "Loading cached historical K-lines & funding rates…",
+    "阶段 1/3：运行 1.0x 全量基线仿真…": "Stage 1/3: Running 1.0x full baseline simulation…",
+    "阶段 2/3：截断 @% 未来数据独立重跑防前视核对…": "Stage 2/3: Independent lookahead check with @% truncation…",
+    "阶段 3/3：执行 @x 手续费/滑点成本压测…": "Stage 3/3: Running @x fee/slippage stress test…",
+    "严谨度验证完成": "Rigor verification complete",
+    "严谨度验证执行失败": "Rigor verification failed",
+    "严谨度验证等待超时，请稍后重试": "Rigor verification timed out, please retry later",
+    "当前使用 Binance 测试网（demo-fapi）模拟盘 K 线，区间内检测到 @ 根单根振幅 >15% 的异常假针（最大振幅 @%，涉及 @），会大量误打止损并严重失真收益；真实策略表现请以主网历史数据为准。": "Using Binance Testnet (demo-fapi) paper K-lines: detected @ abnormal single-bar wicks >15% range (max @%, symbols: @), which trigger false stop-outs and distort PnL; evaluate true strategy performance on Mainnet data.",
+    "当前使用 Binance 测试网（demo-fapi）模拟盘 K 线，流动性与撮合深度显著异于主网，回测结果仅供功能验证参考。": "Using Binance Testnet (demo-fapi) paper K-lines: liquidity and orderbook depth differ materially from Mainnet; treat results as functional verification only.",
+    "历史 K 线中检测到 @ 根单根振幅 >15% 的极端插针（最大 @%），请注意极端行情滑点与止损冲击。": "Detected @ extreme single-bar wicks >15% range (max @%) in historical K-lines; account for tail slippage and stop impact."
 });

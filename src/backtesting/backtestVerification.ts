@@ -8,10 +8,13 @@
 import type { FundingRatePoint } from "../services/fundingCrowdingFilter";
 import {
 	type OhlcvBar,
+	type QuantLab4hEvalCache,
 	type QuantLabBacktestConfig,
 	type QuantLabBacktestResult,
 	runMidTerm4hSimulation,
+	runMidTerm4hSimulationAsync,
 	runRange15mSimulation,
+	runRange15mSimulationAsync,
 	validateQuantLabConfig,
 } from "./quantLabBacktester";
 import {
@@ -176,67 +179,38 @@ function runQuantLabSim(
 	windowStartMs: number,
 	windowEndMs: number,
 	fundingBySymbol: Map<string, FundingRatePoint[]>,
+	evalCache?: QuantLab4hEvalCache,
 ): QuantLabBacktestResult {
 	const meta = { cachedSymbols: barsBySymbol.size, fetchedSymbols: 0, startedAt: Date.now() };
 	const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
 	return is4h
-		? runMidTerm4hSimulation(config, barsBySymbol, windowStartMs, windowEndMs, meta, fundingBySymbol)
+		? runMidTerm4hSimulation(config, barsBySymbol, windowStartMs, windowEndMs, meta, fundingBySymbol, undefined, evalCache)
 		: runRange15mSimulation(config, barsBySymbol, windowStartMs, windowEndMs, meta);
 }
 
-/**
- * Quant Lab 加密回测截断一致性前视偏差检验（4H 双引擎/单引擎 & 15m 震荡回归）。
- */
-export function runQuantLabLookaheadCheck(input: {
-	config: Partial<QuantLabBacktestConfig>;
-	barsBySymbol: Map<string, OhlcvBar[]>;
-	fundingBySymbol?: Map<string, FundingRatePoint[]>;
-	windowStartMs: number;
-	windowEndMs: number;
-	cutFraction?: number;
-	tolerance?: number;
-}): LookaheadCheckResult {
-	const checkedAt = Date.now();
-	const cfg = validateQuantLabConfig(input.config);
-	const is4h = cfg.strategy === "midterm_4h_ema20_gtx" || cfg.strategy === "midterm_4h_dual_trend";
-	const engine = is4h ? "quant_lab_4h" : "quant_lab_15m";
-	const stepMs = is4h ? 3_600_000 : 900_000;
-	const cutFraction = Math.min(0.85, Math.max(0.25, input.cutFraction ?? 0.6));
-	const tol = input.tolerance ?? 1e-4;
-	const span = input.windowEndMs - input.windowStartMs;
+async function runQuantLabSimAsync(
+	config: QuantLabBacktestConfig,
+	barsBySymbol: Map<string, OhlcvBar[]>,
+	windowStartMs: number,
+	windowEndMs: number,
+	fundingBySymbol: Map<string, FundingRatePoint[]>,
+	evalCache?: QuantLab4hEvalCache,
+): Promise<QuantLabBacktestResult> {
+	const meta = { cachedSymbols: barsBySymbol.size, fetchedSymbols: 0, startedAt: Date.now() };
+	const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
+	return is4h
+		? runMidTerm4hSimulationAsync(config, barsBySymbol, windowStartMs, windowEndMs, meta, fundingBySymbol, undefined, {
+				evalCache,
+			})
+		: runRange15mSimulationAsync(config, barsBySymbol, windowStartMs, windowEndMs, meta);
+}
 
-	if (span < stepMs * 10) {
-		return {
-			status: "inconclusive",
-			engine,
-			cutFraction,
-			cutTime: input.windowStartMs,
-			fullTradesBeforeCut: 0,
-			truncatedTradesBeforeCut: 0,
-			maxEquityDiff: 0,
-			mismatches: [],
-			checkedAt,
-		};
-	}
-
-	const cutTime =
-		input.windowStartMs + Math.floor((span * cutFraction) / stepMs) * stepMs;
-	const fundingFull = input.fundingBySymbol ?? new Map<string, FundingRatePoint[]>();
-
-	const fullRes = runQuantLabSim(cfg, input.barsBySymbol, input.windowStartMs, input.windowEndMs, fundingFull);
-
-	// 严格截断未来数据（K 线与资金费率均只保留 t <= cutTime）
-	const truncBars = new Map<string, OhlcvBar[]>();
-	for (const [sym, bars] of input.barsBySymbol.entries()) {
-		truncBars.set(sym, bars.filter((b) => b.t <= cutTime));
-	}
-	const truncFunding = new Map<string, FundingRatePoint[]>();
-	for (const [sym, rows] of fundingFull.entries()) {
-		truncFunding.set(sym, rows.filter((r) => r.t <= cutTime));
-	}
-
-	const truncRes = runQuantLabSim(cfg, truncBars, input.windowStartMs, cutTime, truncFunding);
-
+function compareQuantLabLookahead(
+	fullRes: QuantLabBacktestResult,
+	truncRes: QuantLabBacktestResult,
+	meta: { engine: "quant_lab_4h" | "quant_lab_15m"; cutFraction: number; cutTime: number; tol: number; checkedAt: number },
+): LookaheadCheckResult {
+	const { engine, cutFraction, cutTime, tol, checkedAt } = meta;
 	const fullTrades = (fullRes.calendarTrades ?? fullRes.recentTrades)
 		.filter((tr) => tr.exitTime <= cutTime)
 		.sort((a, b) => a.entryTime - b.entryTime || a.exitTime - b.exitTime || a.symbol.localeCompare(b.symbol));
@@ -325,40 +299,22 @@ export function runQuantLabLookaheadCheck(input: {
 	};
 }
 
-/**
- * Quant Lab 加密回测成本敏感度压力测试矩阵（默认 1.0x / 1.5x / 2.0x）。
- */
-export function runQuantLabCostSensitivity(input: {
-	config: Partial<QuantLabBacktestConfig>;
-	barsBySymbol: Map<string, OhlcvBar[]>;
-	fundingBySymbol?: Map<string, FundingRatePoint[]>;
-	windowStartMs: number;
-	windowEndMs: number;
-	multipliers?: number[];
-}): CostSensitivityReport {
-	const multipliers = (input.multipliers?.length ? input.multipliers : [1.0, 1.5, 2.0]).map((m) =>
-		Number(Math.max(0.5, Math.min(5.0, m)).toFixed(2)),
-	);
-	const funding = input.fundingBySymbol ?? new Map<string, FundingRatePoint[]>();
-	const points: CostSensitivityPoint[] = [];
+function toCostSensitivityPoint(mult: number, res: QuantLabBacktestResult): CostSensitivityPoint {
+	const tradeReturns = (res.calendarTrades ?? res.recentTrades).map((t) => t.pnlPct / 100);
+	const sig = computeProbabilisticSharpeRatio(tradeReturns);
+	return {
+		costMultiplier: mult,
+		trades: res.summary.trades,
+		winRatePct: res.summary.winRatePct,
+		netPnlUsdt: res.summary.netPnlUsdt,
+		returnPct: res.summary.returnPct,
+		profitFactor: res.summary.profitFactor,
+		maxDrawdownPct: res.summary.maxDrawdownPct,
+		psr: sig.psr,
+	};
+}
 
-	for (const mult of multipliers) {
-		const cfg = validateQuantLabConfig({ ...input.config, costMultiplier: mult });
-		const res = runQuantLabSim(cfg, input.barsBySymbol, input.windowStartMs, input.windowEndMs, funding);
-		const tradeReturns = (res.calendarTrades ?? res.recentTrades).map((t) => t.pnlPct / 100);
-		const sig = computeProbabilisticSharpeRatio(tradeReturns);
-		points.push({
-			costMultiplier: mult,
-			trades: res.summary.trades,
-			winRatePct: res.summary.winRatePct,
-			netPnlUsdt: res.summary.netPnlUsdt,
-			returnPct: res.summary.returnPct,
-			profitFactor: res.summary.profitFactor,
-			maxDrawdownPct: res.summary.maxDrawdownPct,
-			psr: sig.psr,
-		});
-	}
-
+function buildCostSensitivityReport(points: CostSensitivityPoint[]): CostSensitivityReport {
 	const base = points.find((p) => Math.abs(p.costMultiplier - 1.0) < 1e-6) ?? points[0];
 	const p15 = points.find((p) => Math.abs(p.costMultiplier - 1.5) < 1e-6);
 	const p20 = points.find((p) => Math.abs(p.costMultiplier - 2.0) < 1e-6);
@@ -373,6 +329,212 @@ export function runQuantLabCostSensitivity(input: {
 		survivesStress15x: Boolean(p15 && p15.netPnlUsdt > 0 && p15.profitFactor >= 1.0),
 		survivesStress20x: Boolean(p20 && p20.netPnlUsdt > 0 && p20.profitFactor >= 1.0),
 		degradationPct20x,
+	};
+}
+
+/**
+ * Quant Lab 加密回测截断一致性前视偏差检验（4H 双引擎/单引擎 & 15m 震荡回归）。
+ */
+export function runQuantLabLookaheadCheck(input: {
+	config: Partial<QuantLabBacktestConfig>;
+	barsBySymbol: Map<string, OhlcvBar[]>;
+	fundingBySymbol?: Map<string, FundingRatePoint[]>;
+	windowStartMs: number;
+	windowEndMs: number;
+	cutFraction?: number;
+	tolerance?: number;
+}): LookaheadCheckResult {
+	const checkedAt = Date.now();
+	const cfg = validateQuantLabConfig(input.config);
+	const is4h = cfg.strategy === "midterm_4h_ema20_gtx" || cfg.strategy === "midterm_4h_dual_trend";
+	const engine = is4h ? "quant_lab_4h" : "quant_lab_15m";
+	const stepMs = is4h ? 3_600_000 : 900_000;
+	const cutFraction = Math.min(0.85, Math.max(0.25, input.cutFraction ?? 0.6));
+	const tol = input.tolerance ?? 1e-4;
+	const span = input.windowEndMs - input.windowStartMs;
+
+	if (span < stepMs * 10) {
+		return {
+			status: "inconclusive",
+			engine,
+			cutFraction,
+			cutTime: input.windowStartMs,
+			fullTradesBeforeCut: 0,
+			truncatedTradesBeforeCut: 0,
+			maxEquityDiff: 0,
+			mismatches: [],
+			checkedAt,
+		};
+	}
+
+	const cutTime =
+		input.windowStartMs + Math.floor((span * cutFraction) / stepMs) * stepMs;
+	const fundingFull = input.fundingBySymbol ?? new Map<string, FundingRatePoint[]>();
+
+	const fullRes = runQuantLabSim(cfg, input.barsBySymbol, input.windowStartMs, input.windowEndMs, fundingFull);
+
+	// 严格截断未来数据（K 线与资金费率均只保留 t <= cutTime）
+	const truncBars = new Map<string, OhlcvBar[]>();
+	for (const [sym, bars] of input.barsBySymbol.entries()) {
+		truncBars.set(sym, bars.filter((b) => b.t <= cutTime));
+	}
+	const truncFunding = new Map<string, FundingRatePoint[]>();
+	for (const [sym, rows] of fundingFull.entries()) {
+		truncFunding.set(sym, rows.filter((r) => r.t <= cutTime));
+	}
+
+	const truncRes = runQuantLabSim(cfg, truncBars, input.windowStartMs, cutTime, truncFunding);
+	return compareQuantLabLookahead(fullRes, truncRes, { engine, cutFraction, cutTime, tol, checkedAt });
+}
+
+/**
+ * Quant Lab 加密回测成本敏感度压力测试矩阵（默认 1.0x / 1.5x / 2.0x）。
+ */
+export function runQuantLabCostSensitivity(input: {
+	config: Partial<QuantLabBacktestConfig>;
+	barsBySymbol: Map<string, OhlcvBar[]>;
+	fundingBySymbol?: Map<string, FundingRatePoint[]>;
+	windowStartMs: number;
+	windowEndMs: number;
+	multipliers?: number[];
+	baseline1xResult?: QuantLabBacktestResult;
+	evalCache?: QuantLab4hEvalCache;
+}): CostSensitivityReport {
+	const multipliers = (input.multipliers?.length ? input.multipliers : [1.0, 1.5, 2.0]).map((m) =>
+		Number(Math.max(0.5, Math.min(5.0, m)).toFixed(2)),
+	);
+	const funding = input.fundingBySymbol ?? new Map<string, FundingRatePoint[]>();
+	const sharedCache: QuantLab4hEvalCache = input.evalCache ?? new Map();
+	const points: CostSensitivityPoint[] = [];
+
+	for (const mult of multipliers) {
+		const res =
+			Math.abs(mult - 1.0) < 1e-6 && input.baseline1xResult
+				? input.baseline1xResult
+				: runQuantLabSim(
+						validateQuantLabConfig({ ...input.config, costMultiplier: mult }),
+						input.barsBySymbol,
+						input.windowStartMs,
+						input.windowEndMs,
+						funding,
+						sharedCache,
+					);
+		points.push(toCostSensitivityPoint(mult, res));
+	}
+
+	return buildCostSensitivityReport(points);
+}
+
+/**
+ * 异步非阻塞（周期让出事件循环）组合严谨度验证：
+ * 1. 全量 1.0x 基线仿真（同时缓存同一窗口内的 4H 纯信号评估结果，供 1.5x/2.0x 成本压测复用，零语义差异）；
+ * 2. 60% 截断重跑（不使用缓存，保证防前视验证 100% 独立）；
+ * 3. 成本敏感度压测（1.0x 直接复用全量基线，消除重复全量重跑，总耗时降低约 5x–9x 且不阻塞 Node 事件循环）。
+ */
+export async function runQuantLabVerificationAsync(input: {
+	config: Partial<QuantLabBacktestConfig>;
+	barsBySymbol: Map<string, OhlcvBar[]>;
+	fundingBySymbol?: Map<string, FundingRatePoint[]>;
+	windowStartMs: number;
+	windowEndMs: number;
+	cutFraction?: number;
+	tolerance?: number;
+	multipliers?: number[];
+	onProgress?: (stage: string, progressPct: number) => void;
+}): Promise<{
+	lookahead: LookaheadCheckResult;
+	costSensitivity: CostSensitivityReport;
+	checkedAt: string;
+}> {
+	const checkedAtMs = Date.now();
+	const cfgBase = validateQuantLabConfig({ ...input.config, costMultiplier: 1.0 });
+	const is4h = cfgBase.strategy === "midterm_4h_ema20_gtx" || cfgBase.strategy === "midterm_4h_dual_trend";
+	const engine = is4h ? "quant_lab_4h" : "quant_lab_15m";
+	const stepMs = is4h ? 3_600_000 : 900_000;
+	const cutFraction = Math.min(0.85, Math.max(0.25, input.cutFraction ?? 0.6));
+	const tol = input.tolerance ?? 1e-4;
+	const span = input.windowEndMs - input.windowStartMs;
+	const fundingFull = input.fundingBySymbol ?? new Map<string, FundingRatePoint[]>();
+	const multipliers = (input.multipliers?.length ? input.multipliers : [1.0, 1.5, 2.0]).map((m) =>
+		Number(Math.max(0.5, Math.min(5.0, m)).toFixed(2)),
+	);
+
+	// 仅在同一窗口的成本缩放压测间共享纯行情信号评估缓存，截断前视检验严格独立不使用该缓存
+	const evalCache: QuantLab4hEvalCache = new Map();
+
+	input.onProgress?.("阶段 1/3：运行 1.0x 全量基线仿真…", 18);
+	const fullRes = await runQuantLabSimAsync(
+		cfgBase,
+		input.barsBySymbol,
+		input.windowStartMs,
+		input.windowEndMs,
+		fundingFull,
+		is4h ? evalCache : undefined,
+	);
+
+	let lookahead: LookaheadCheckResult;
+	if (span < stepMs * 10) {
+		lookahead = {
+			status: "inconclusive",
+			engine,
+			cutFraction,
+			cutTime: input.windowStartMs,
+			fullTradesBeforeCut: 0,
+			truncatedTradesBeforeCut: 0,
+			maxEquityDiff: 0,
+			mismatches: [],
+			checkedAt: checkedAtMs,
+		};
+	} else {
+		const cutTime = input.windowStartMs + Math.floor((span * cutFraction) / stepMs) * stepMs;
+		input.onProgress?.(`阶段 2/3：截断 ${Math.round(cutFraction * 100)}% 未来数据独立重跑防前视核对…`, 52);
+		const truncBars = new Map<string, OhlcvBar[]>();
+		for (const [sym, bars] of input.barsBySymbol.entries()) {
+			truncBars.set(sym, bars.filter((b) => b.t <= cutTime));
+		}
+		const truncFunding = new Map<string, FundingRatePoint[]>();
+		for (const [sym, rows] of fundingFull.entries()) {
+			truncFunding.set(sym, rows.filter((r) => r.t <= cutTime));
+		}
+		const truncRes = await runQuantLabSimAsync(cfgBase, truncBars, input.windowStartMs, cutTime, truncFunding);
+		lookahead = compareQuantLabLookahead(fullRes, truncRes, {
+			engine,
+			cutFraction,
+			cutTime,
+			tol,
+			checkedAt: checkedAtMs,
+		});
+	}
+
+	const points: CostSensitivityPoint[] = [];
+	const stressMults = multipliers.filter((m) => Math.abs(m - 1.0) >= 1e-6);
+	let stressDone = 0;
+	for (const mult of multipliers) {
+		if (Math.abs(mult - 1.0) < 1e-6) {
+			points.push(toCostSensitivityPoint(mult, fullRes));
+			continue;
+		}
+		const pct = 72 + Math.round((stressDone / Math.max(1, stressMults.length)) * 22);
+		input.onProgress?.(`阶段 3/3：执行 ${mult.toFixed(1)}x 手续费/滑点成本压测…`, pct);
+		const stressCfg = validateQuantLabConfig({ ...input.config, costMultiplier: mult });
+		const stressRes = await runQuantLabSimAsync(
+			stressCfg,
+			input.barsBySymbol,
+			input.windowStartMs,
+			input.windowEndMs,
+			fundingFull,
+			is4h ? evalCache : undefined,
+		);
+		points.push(toCostSensitivityPoint(mult, stressRes));
+		stressDone++;
+	}
+
+	const costSensitivity = buildCostSensitivityReport(points);
+	input.onProgress?.("严谨度验证完成", 100);
+	return {
+		lookahead,
+		costSensitivity,
+		checkedAt: new Date().toISOString(),
 	};
 }
 

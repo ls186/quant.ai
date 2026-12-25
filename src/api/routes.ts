@@ -11870,48 +11870,138 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       quantLabRunning = false;
     }
   });
+  type QuantLabVerifyJob = {
+    jobId: string;
+    status: "running" | "done" | "error";
+    stage: string;
+    progressPct: number;
+    startedAt: number;
+    finishedAt?: number;
+    verification?: unknown;
+    message?: string;
+  };
+  const quantLabVerifyJobs = new Map<string, QuantLabVerifyJob>();
+  const pruneQuantLabVerifyJobs = () => {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [id, job] of quantLabVerifyJobs.entries()) {
+      if (job.status !== "running" && (job.finishedAt ?? job.startedAt) < cutoff) {
+        quantLabVerifyJobs.delete(id);
+      }
+    }
+    while (quantLabVerifyJobs.size > 20) {
+      const oldest = quantLabVerifyJobs.keys().next().value;
+      if (!oldest) break;
+      quantLabVerifyJobs.delete(oldest);
+    }
+  };
+  app.get("/api/quant-lab/verify/:jobId", async (c) => {
+    const auth = requireDashboardAuth(c);
+    if (!auth.ok) return auth.response;
+    pruneQuantLabVerifyJobs();
+    const job = quantLabVerifyJobs.get(c.req.param("jobId"));
+    if (!job) {
+      return c.json({ success: false, message: "未找到对应的严谨度验证任务（可能已过期或服务重启）" }, 404);
+    }
+    return c.json({
+      success: true,
+      jobId: job.jobId,
+      status: job.status,
+      stage: job.stage,
+      progressPct: job.progressPct,
+      elapsedMs: (job.finishedAt ?? Date.now()) - job.startedAt,
+      ...(job.verification !== undefined ? { verification: job.verification } : {}),
+      ...(job.message ? { message: job.message } : {}),
+    });
+  });
   app.post("/api/quant-lab/verify", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
     if (quantLabRunning || (await scannerLab()).running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
+    const body = await c.req.json().catch(() => ({}));
+    const asyncMode = body?.async === true;
+    const { getQuantLabRun, loadQuantLabSimulationInputs } = await import("../backtesting/quantLabBacktester");
+    const { runQuantLabVerificationAsync } = await import("../backtesting/backtestVerification");
+    let rawConfig = body?.config || body || {};
+    const runId = typeof body?.runId === "string" ? body.runId.trim() : "";
+    if (runId) {
+      const record = await getQuantLabRun(runId, dbClient);
+      if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
+      rawConfig = record.result.config;
+    }
+    const cutFraction = body?.cutFraction !== undefined ? Number(body.cutFraction) : 0.6;
+    const multipliers = Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0];
+
+    if (asyncMode) {
+      pruneQuantLabVerifyJobs();
+      const jobId = `qlv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const job: QuantLabVerifyJob = {
+        jobId,
+        status: "running",
+        stage: "正在加载缓存历史 K 线与资金费率…",
+        progressPct: 5,
+        startedAt: Date.now(),
+      };
+      quantLabVerifyJobs.set(jobId, job);
+      quantLabRunning = true;
+      void (async () => {
+        try {
+          const inputs = await loadQuantLabSimulationInputs(rawConfig);
+          const verification = await runQuantLabVerificationAsync({
+            config: inputs.config,
+            barsBySymbol: inputs.barsBySymbol,
+            fundingBySymbol: inputs.fundingBySymbol,
+            windowStartMs: inputs.windowStartMs,
+            windowEndMs: inputs.windowEndMs,
+            cutFraction,
+            multipliers,
+            onProgress: (stage, progressPct) => {
+              job.stage = stage;
+              job.progressPct = progressPct;
+            },
+          });
+          job.status = "done";
+          job.stage = "严谨度验证完成";
+          job.progressPct = 100;
+          job.verification = verification;
+          job.finishedAt = Date.now();
+        } catch (error: any) {
+          job.status = "error";
+          job.message = error?.message || "严谨度验证执行失败";
+          job.finishedAt = Date.now();
+        } finally {
+          quantLabRunning = false;
+        }
+      })();
+      return c.json(
+        {
+          success: true,
+          async: true,
+          jobId,
+          status: job.status,
+          stage: job.stage,
+          progressPct: job.progressPct,
+        },
+        202,
+      );
+    }
+
     quantLabRunning = true;
     try {
-      const body = await c.req.json().catch(() => ({}));
-      const { getQuantLabRun, loadQuantLabSimulationInputs } = await import("../backtesting/quantLabBacktester");
-      const { runQuantLabLookaheadCheck, runQuantLabCostSensitivity } = await import("../backtesting/backtestVerification");
-      let rawConfig = body?.config || body || {};
-      const runId = typeof body?.runId === "string" ? body.runId.trim() : "";
-      if (runId) {
-        const record = await getQuantLabRun(runId, dbClient);
-        if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
-        rawConfig = record.result.config;
-      }
       const inputs = await loadQuantLabSimulationInputs(rawConfig);
-      const lookahead = runQuantLabLookaheadCheck({
+      const verification = await runQuantLabVerificationAsync({
         config: inputs.config,
         barsBySymbol: inputs.barsBySymbol,
         fundingBySymbol: inputs.fundingBySymbol,
         windowStartMs: inputs.windowStartMs,
         windowEndMs: inputs.windowEndMs,
-        cutFraction: body?.cutFraction !== undefined ? Number(body.cutFraction) : 0.6,
-      });
-      const costSensitivity = runQuantLabCostSensitivity({
-        config: inputs.config,
-        barsBySymbol: inputs.barsBySymbol,
-        fundingBySymbol: inputs.fundingBySymbol,
-        windowStartMs: inputs.windowStartMs,
-        windowEndMs: inputs.windowEndMs,
-        multipliers: Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0],
+        cutFraction,
+        multipliers,
       });
       return c.json({
         success: true,
-        verification: {
-          lookahead,
-          costSensitivity,
-          checkedAt: new Date().toISOString(),
-        },
+        verification,
       });
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);

@@ -288,6 +288,7 @@
                 <div class="ql-section-head">
                     <div class="ql-title-wrap">
                         <h3 class="ql-subtitle" id="ql-result-title">回测结果</h3>
+                        <span id="ql-datasource-badge" class="ql-badge" data-tone="warn" hidden>测试网模拟盘数据</span>
                         <span id="ql-applied-badge" class="ql-badge" data-tone="ok" hidden>已应用到实盘</span>
                     </div>
                     <div class="ql-result-actions">
@@ -296,6 +297,7 @@
                         <button type="button" id="ql-export-json-btn" class="cyber-btn ql-mini-btn">导出报告 JSON</button>
                     </div>
                 </div>
+                <div id="ql-data-warning" class="ql-warn-box" style="margin-bottom:12px;" hidden></div>
                 <div id="ql-compare-strip" class="ql-compare-strip" hidden></div>
                 <div id="ql-kpi-grid" class="ql-kpi-grid"></div>
                 <div class="ql-chart-box" style="margin-top:14px;">
@@ -694,10 +696,32 @@
         setStatus('正在执行 60% 截断防前视检验与 1.0x / 1.5x / 2.0x 成本敏感度压力测试…');
         showBusyOverlay('正在执行回测严谨度验证', '自动截断 60% 未来 K 线重跑核对防前视一致性，并按 1.0x / 1.5x / 2.0x 成本进行压力测试与 PSR 计算…');
         try {
-            const data = await api('/api/quant-lab/verify', {
+            let data = await api('/api/quant-lab/verify', {
                 method: 'POST',
-                body: JSON.stringify({ runId: currentResult.id }),
+                body: JSON.stringify({ runId: currentResult.id, async: true }),
             });
+            if (data.async && data.jobId) {
+                const jobId = data.jobId;
+                const deadline = Date.now() + 10 * 60_000;
+                while (Date.now() < deadline) {
+                    const detailNode = el('ql-busy-detail');
+                    if (detailNode && data.stage) {
+                        const pct = Number.isFinite(Number(data.progressPct)) ? `（${Math.round(Number(data.progressPct))}%）` : '';
+                        detailNode.textContent = `${data.stage}${pct}`;
+                    }
+                    if (data.status === 'done' && data.verification) {
+                        break;
+                    }
+                    if (data.status === 'error') {
+                        throw new Error(data.message || '严谨度验证执行失败');
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 700));
+                    data = await api(`/api/quant-lab/verify/${encodeURIComponent(jobId)}`);
+                }
+                if (!data.verification) {
+                    throw new Error('严谨度验证等待超时，请稍后重试');
+                }
+            }
             currentVerification = data.verification || null;
             renderVerification();
             const lh = currentVerification?.lookahead;
@@ -1106,6 +1130,29 @@
         if (el('ql-applied-badge')) {
             el('ql-applied-badge').hidden = !currentAppliedAt;
             if (currentAppliedAt) el('ql-applied-badge').textContent = `已应用 · ${fmtDate(currentAppliedAt)}`;
+        }
+        const dsBadge = el('ql-datasource-badge');
+        if (dsBadge) {
+            const isTestnet = Boolean(r.dataWindow?.isTestnetData);
+            dsBadge.hidden = !isTestnet;
+            if (isTestnet) {
+                const wicks = Number(r.dataWindow?.abnormalWickBars || 0);
+                dsBadge.textContent = wicks > 0 ? `测试网模拟盘数据（${wicks} 根异常假针）` : '测试网模拟盘数据';
+            }
+        }
+        const dataWarnBox = el('ql-data-warning');
+        if (dataWarnBox) {
+            const warnings = Array.isArray(r.dataWindow?.warnings) ? r.dataWindow.warnings.filter(Boolean) : [];
+            dataWarnBox.replaceChildren();
+            if (warnings.length) {
+                dataWarnBox.hidden = false;
+                dataWarnBox.append(make('strong', '', '数据源与行情质量提醒：'));
+                const ul = make('ul');
+                for (const w of warnings) ul.append(make('li', '', w));
+                dataWarnBox.append(ul);
+            } else {
+                dataWarnBox.hidden = true;
+            }
         }
 
         const stratName = r.config.strategy === 'midterm_4h_dual_trend'

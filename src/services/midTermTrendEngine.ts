@@ -223,6 +223,115 @@ export interface MidTerm4hKeltnerSetupResult {
   reason: string;
 }
 
+export interface Precomputed4hSliceIndicators {
+  closes: number[];
+  closePrice: number;
+  prevClose: number;
+  ema20: number;
+  prevEma20: number;
+  ema50: number;
+  ema100: number;
+  ema200: number;
+  atr14: number;
+  prevAtr14: number;
+  adx14: number;
+  er20: number;
+  distancePct: number;
+}
+
+export interface PrecomputedBtcMacro {
+  btc4hOk: boolean;
+  btcEma20?: number;
+  btcEma50?: number;
+  btc1dOk: boolean;
+  btc1dEma20?: number;
+  btc1dEma50?: number;
+}
+
+export function precompute4hSliceIndicators(
+  rawBars4h: any[],
+  now = Date.now(),
+): Precomputed4hSliceIndicators | { error: string } {
+  let closed: any[];
+  try {
+    closed = closedRegimeCandles(rawBars4h, FOUR_HOURS_MS, now, 205);
+  } catch (err) {
+    return { error: `4H K线不足或无效: ${String((err as any)?.message || err)}` };
+  }
+  const closes = closed.map((b) => Number(b.c));
+  if (closes.length < 205 || closes.some((v) => !Number.isFinite(v) || v <= 0)) {
+    return { error: "4H 收盘价存在无效值" };
+  }
+  const e20Arr = emaSeries(closes, 20);
+  const e50Arr = emaSeries(closes, 50);
+  const e100Arr = emaSeries(closes, 100);
+  const e200Arr = emaSeries(closes, 200);
+  const atrArr = wilderAtrSeries(closed, 14);
+  const lastIdx = closes.length - 1;
+  const closePrice = closes[lastIdx];
+  const ema20 = e20Arr[lastIdx];
+  return {
+    closes,
+    closePrice,
+    prevClose: closes[lastIdx - 1],
+    ema20,
+    prevEma20: e20Arr[lastIdx - 1],
+    ema50: e50Arr[lastIdx],
+    ema100: e100Arr[lastIdx],
+    ema200: e200Arr[lastIdx],
+    atr14: atrArr[lastIdx],
+    prevAtr14: atrArr[lastIdx - 1],
+    adx14: computeWilderAdx14(closed, 14),
+    er20: computeEfficiencyRatio(closes, 20),
+    distancePct: ema20 > 0 ? Math.abs(closePrice - ema20) / ema20 : 0,
+  };
+}
+
+export function precomputeBtcMacro(
+  rawBtcBars4h: any[] | undefined,
+  rawBtcBars1d: any[] | undefined,
+  now = Date.now(),
+  includeDaily = true,
+): PrecomputedBtcMacro {
+  let btc4hOk = false;
+  let btcEma20: number | undefined;
+  let btcEma50: number | undefined;
+  try {
+    const btcClosed = closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
+    btc4hOk = true;
+    const btcCloses = btcClosed.map((b) => Number(b.c));
+    if (btcCloses.every((v) => Number.isFinite(v) && v > 0)) {
+      const b20 = emaSeries(btcCloses, 20);
+      const b50 = emaSeries(btcCloses, 50);
+      btcEma20 = b20[b20.length - 1];
+      btcEma50 = b50[b50.length - 1];
+    }
+  } catch {
+    btc4hOk = false;
+  }
+
+  let btc1dOk = false;
+  let btc1dEma20: number | undefined;
+  let btc1dEma50: number | undefined;
+  if (includeDaily) {
+    try {
+      const btcDailyClosed = closedRegimeCandles(rawBtcBars1d ?? [], DAY_MS, now, 55);
+      btc1dOk = true;
+      const btcDailyCloses = btcDailyClosed.map((b) => Number(b.c));
+      if (btcDailyCloses.every((v) => Number.isFinite(v) && v > 0)) {
+        const d20 = emaSeries(btcDailyCloses, 20);
+        const d50 = emaSeries(btcDailyCloses, 50);
+        btc1dEma20 = d20[d20.length - 1];
+        btc1dEma50 = d50[d50.length - 1];
+      }
+    } catch {
+      btc1dOk = false;
+    }
+  }
+
+  return { btc4hOk, btcEma20, btcEma50, btc1dOk, btc1dEma20, btc1dEma50 };
+}
+
 /**
  * Pure deterministic 4H Keltner Channel Breakout + Daily BTC Macro + Anti-Chase evaluator.
  * 3-year 16-coin bull->chop->bear empirical proof:
@@ -236,6 +345,7 @@ export function evaluate4hKeltnerBreakoutSetup(
   rawBtcBars1d: any[] | undefined,
   cfg: MidTerm4hKeltnerConfig = {},
   now = Date.now(),
+  precomputed?: { slice?: Precomputed4hSliceIndicators; btc?: PrecomputedBtcMacro },
 ): MidTerm4hKeltnerSetupResult {
   const symbol = normalizeSymbol(rawSymbol);
   const keltnerMult = cfg.keltnerMult ?? 2.2;
@@ -256,36 +366,26 @@ export function evaluate4hKeltnerBreakoutSetup(
   };
   const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
 
-  let closed: any[];
-  try {
-    closed = closedRegimeCandles(rawBars4h, FOUR_HOURS_MS, now, 205);
-  } catch (err) {
-    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: `4H K线不足或无效: ${String((err as any)?.message || err)}` };
+  const sliceData = precomputed?.slice ?? precompute4hSliceIndicators(rawBars4h, now);
+  if ("error" in sliceData) {
+    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: sliceData.error };
   }
-  const closes = closed.map((b) => Number(b.c));
-  if (closes.length < 205 || closes.some((v) => !Number.isFinite(v) || v <= 0)) {
-    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: "4H 收盘价存在无效值" };
-  }
-
-  const e20Arr = emaSeries(closes, 20);
-  const e50Arr = emaSeries(closes, 50);
-  const e100Arr = emaSeries(closes, 100);
-  const e200Arr = emaSeries(closes, 200);
-  const atrArr = wilderAtrSeries(closed, 14);
-
+  const {
+    closes,
+    closePrice,
+    prevClose,
+    ema20,
+    prevEma20,
+    ema50,
+    ema100,
+    ema200,
+    atr14,
+    prevAtr14,
+    adx14,
+    er20,
+    distancePct,
+  } = sliceData;
   const lastIdx = closes.length - 1;
-  const closePrice = closes[lastIdx];
-  const prevClose = closes[lastIdx - 1];
-  const ema20 = e20Arr[lastIdx];
-  const prevEma20 = e20Arr[lastIdx - 1];
-  const ema50 = e50Arr[lastIdx];
-  const ema100 = e100Arr[lastIdx];
-  const ema200 = e200Arr[lastIdx];
-  const atr14 = atrArr[lastIdx];
-  const prevAtr14 = atrArr[lastIdx - 1];
-  const adx14 = computeWilderAdx14(closed, 14);
-  const er20 = computeEfficiencyRatio(closes, 20);
-  const distancePct = ema20 > 0 ? Math.abs(closePrice - ema20) / ema20 : 0;
 
   const upperBand = ema20 + atr14 * keltnerMult;
   const lowerBand = ema20 - atr14 * keltnerMult;
@@ -295,49 +395,80 @@ export function evaluate4hKeltnerBreakoutSetup(
   let btcEma20: number | undefined;
   let btcEma50: number | undefined;
   if (symbol !== "BTC") {
-    try {
-      const btcClosed = closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
-      const btcCloses = btcClosed.map((b) => Number(b.c));
-      if (btcCloses.every((v) => Number.isFinite(v) && v > 0)) {
-        const b20 = emaSeries(btcCloses, 20);
-        const b50 = emaSeries(btcCloses, 50);
-        btcEma20 = b20[b20.length - 1];
-        btcEma50 = b50[b50.length - 1];
+    if (precomputed?.btc) {
+      if (!precomputed.btc.btc4hOk) {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct },
+          reason: "缺少 BTC 4H 宏观趋势数据",
+        };
       }
-    } catch {
-      return {
-        qualified: false,
-        symbol,
-        barClose,
-        metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct },
-        reason: "缺少 BTC 4H 宏观趋势数据",
-      };
+      btcEma20 = precomputed.btc.btcEma20;
+      btcEma50 = precomputed.btc.btcEma50;
+    } else {
+      try {
+        const btcClosed = closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
+        const btcCloses = btcClosed.map((b) => Number(b.c));
+        if (btcCloses.every((v) => Number.isFinite(v) && v > 0)) {
+          const b20 = emaSeries(btcCloses, 20);
+          const b50 = emaSeries(btcCloses, 50);
+          btcEma20 = b20[b20.length - 1];
+          btcEma50 = b50[b50.length - 1];
+        }
+      } catch {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct },
+          reason: "缺少 BTC 4H 宏观趋势数据",
+        };
+      }
     }
   }
 
   let btc1dEma20: number | undefined;
   let btc1dEma50: number | undefined;
   if (requireDailyMacro) {
-    try {
-      const btcDailyClosed = closedRegimeCandles(rawBtcBars1d ?? [], DAY_MS, now, 55);
-      const btcDailyCloses = btcDailyClosed.map((b) => Number(b.c));
-      if (btcDailyCloses.every((v) => Number.isFinite(v) && v > 0)) {
-        const d20 = emaSeries(btcDailyCloses, 20);
-        const d50 = emaSeries(btcDailyCloses, 50);
-        btc1dEma20 = d20[d20.length - 1];
-        btc1dEma50 = d50[d50.length - 1];
+    if (precomputed?.btc) {
+      if (!precomputed.btc.btc1dOk) {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: {
+            ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct,
+            ...(btcEma20 !== undefined ? { btcEma20, btcEma50 } : {}),
+          },
+          reason: "缺少 BTC 日线宏观趋势数据",
+        };
       }
-    } catch {
-      return {
-        qualified: false,
-        symbol,
-        barClose,
-        metrics: {
-          ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct,
-          ...(btcEma20 !== undefined ? { btcEma20, btcEma50 } : {}),
-        },
-        reason: "缺少 BTC 日线宏观趋势数据",
-      };
+      btc1dEma20 = precomputed.btc.btc1dEma20;
+      btc1dEma50 = precomputed.btc.btc1dEma50;
+    } else {
+      try {
+        const btcDailyClosed = closedRegimeCandles(rawBtcBars1d ?? [], DAY_MS, now, 55);
+        const btcDailyCloses = btcDailyClosed.map((b) => Number(b.c));
+        if (btcDailyCloses.every((v) => Number.isFinite(v) && v > 0)) {
+          const d20 = emaSeries(btcDailyCloses, 20);
+          const d50 = emaSeries(btcDailyCloses, 50);
+          btc1dEma20 = d20[d20.length - 1];
+          btc1dEma50 = d50[d50.length - 1];
+        }
+      } catch {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: {
+            ema20, ema50, ema100, ema200, adx14, atr14, er20, upperBand, lowerBand, extensionAtr: 0, distancePct,
+            ...(btcEma20 !== undefined ? { btcEma20, btcEma50 } : {}),
+          },
+          reason: "缺少 BTC 日线宏观趋势数据",
+        };
+      }
     }
   }
 
@@ -586,6 +717,7 @@ export function evaluate4hEma20PullbackSetup(
   rawBtcBars4h: any[] | undefined,
   cfg: MidTerm4hSetupConfig = {},
   now = Date.now(),
+  precomputed?: { slice?: Precomputed4hSliceIndicators; btc?: PrecomputedBtcMacro },
 ): MidTerm4hSetupResult {
   const symbol = normalizeSymbol(rawSymbol);
   const minAdx = cfg.minAdx ?? 22;
@@ -601,52 +733,46 @@ export function evaluate4hEma20PullbackSetup(
   const emptyMetrics = { ema20: 0, ema50: 0, ema100: 0, ema200: 0, adx14: 0, atr14: 0, er20: 0, distancePct: 0 };
   const barClose = Math.floor(now / FOUR_HOURS_MS) * FOUR_HOURS_MS;
 
-  let closed: any[];
-  try {
-    closed = closedRegimeCandles(rawBars4h, FOUR_HOURS_MS, now, 205);
-  } catch (err) {
-    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: `4H K线不足或无效: ${String((err as any)?.message || err)}` };
+  const sliceData = precomputed?.slice ?? precompute4hSliceIndicators(rawBars4h, now);
+  if ("error" in sliceData) {
+    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: sliceData.error };
   }
-  const closes = closed.map((b) => Number(b.c));
-  if (closes.some((v) => !Number.isFinite(v) || v <= 0)) {
-    return { qualified: false, symbol, barClose, metrics: emptyMetrics, reason: "4H 收盘价存在无效值" };
-  }
-
-  const e20Arr = emaSeries(closes, 20);
-  const e50Arr = emaSeries(closes, 50);
-  const e100Arr = emaSeries(closes, 100);
-  const e200Arr = emaSeries(closes, 200);
-  const lastIdx = closes.length - 1;
-  const closePrice = closes[lastIdx];
-  const ema20 = e20Arr[lastIdx];
-  const ema50 = e50Arr[lastIdx];
-  const ema100 = e100Arr[lastIdx];
-  const ema200 = e200Arr[lastIdx];
-  const adx14 = computeWilderAdx14(closed, 14);
-  const atr14 = wilderAtr14(closed, 14);
-  const er20 = computeEfficiencyRatio(closes, 20);
-  const distancePct = ema20 > 0 ? Math.abs(closePrice - ema20) / ema20 : 0;
+  const { closePrice, ema20, ema50, ema100, ema200, adx14, atr14, er20, distancePct } = sliceData;
 
   let btcEma20: number | undefined;
   let btcEma50: number | undefined;
   if (symbol !== "BTC") {
-    try {
-      const btcClosed = closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
-      const btcCloses = btcClosed.map((b) => Number(b.c));
-      if (btcCloses.every((v) => Number.isFinite(v) && v > 0)) {
-        const b20 = emaSeries(btcCloses, 20);
-        const b50 = emaSeries(btcCloses, 50);
-        btcEma20 = b20[b20.length - 1];
-        btcEma50 = b50[b50.length - 1];
+    if (precomputed?.btc) {
+      if (!precomputed.btc.btc4hOk) {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, distancePct },
+          reason: "缺少 BTC 4H 宏观趋势数据",
+        };
       }
-    } catch {
-      return {
-        qualified: false,
-        symbol,
-        barClose,
-        metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, distancePct },
-        reason: "缺少 BTC 4H 宏观趋势数据",
-      };
+      btcEma20 = precomputed.btc.btcEma20;
+      btcEma50 = precomputed.btc.btcEma50;
+    } else {
+      try {
+        const btcClosed = closedRegimeCandles(rawBtcBars4h ?? [], FOUR_HOURS_MS, now, 60);
+        const btcCloses = btcClosed.map((b) => Number(b.c));
+        if (btcCloses.every((v) => Number.isFinite(v) && v > 0)) {
+          const b20 = emaSeries(btcCloses, 20);
+          const b50 = emaSeries(btcCloses, 50);
+          btcEma20 = b20[b20.length - 1];
+          btcEma50 = b50[b50.length - 1];
+        }
+      } catch {
+        return {
+          qualified: false,
+          symbol,
+          barClose,
+          metrics: { ema20, ema50, ema100, ema200, adx14, atr14, er20, distancePct },
+          reason: "缺少 BTC 4H 宏观趋势数据",
+        };
+      }
     }
   }
 
