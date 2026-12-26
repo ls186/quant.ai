@@ -32,7 +32,9 @@
 
 ## 升级到 1.2 前
 
-先[核对旧库本金和回撤](docs/ACCOUNT_HISTORY_BASELINE_ZH.md)，再按[迁移与回滚指南](docs/UPGRADE_1_2_ZH.md)在副本演练。空账本不再自动写入 1000。只有确认本金后才设置 `INITIAL_BALANCE`，缺失浮盈显示为未知。三所[持仓预算](docs/v1.2-position-budget.md)统一换算至 USDT，估值不明时拒绝增仓。WebSocket 订阅需要匹配的交易所回执。测试网仍可提交模拟订单。
+旧库升级前先阅读[账户历史与回撤基准](docs/ACCOUNT_HISTORY_BASELINE_ZH.md)，按[旧账户历史迁移与离线核对指南](docs/account-history-reconciliation.md)停写、备份、只读预检，并在隔离副本演练[升级与回滚](docs/UPGRADE_1_2_ZH.md)。执行库、旧熔断和历史行需分别核对归属。未确权的旧记录不计入当前账户峰值，未决历史会阻止增险。
+
+新库不再默认写入 1000。确认本金后，在首次建库前设置 `INITIAL_BALANCE`。缺失浮盈显示为未知。三所[持仓预算](docs/v1.2-position-budget.md)统一换算至 USDT，估值不明时拒绝增仓。WebSocket 订阅需要匹配的交易所回执。测试网仍可提交模拟订单。
 
 Binance 保留旧止损时，收紧目标可能尚未生效。请按[止损排障](docs/NATIVE_STOP_TROUBLESHOOTING.md)核对实际触发价和条件单终态。单仓熔断可能升级为账户级降险，未确认归属的余仓须按[自动清仓归属说明](docs/AUTOMATIC_CLOSE_OWNERSHIP.md)人工核对。
 
