@@ -197,6 +197,14 @@ async function settledRecovery(url: string) {
   assert.equal((await backlog()).length,0);
   assert.equal((await getAccountHalt(db))?.closeRequired, true);
   assert.equal(posts, 2);
+  // No local pointer or position remains. An unrelated active stop still prevents reset.
+  const beforeReset = await getAccountHalt(db);
+  assert.equal((await db.execute({sql:"SELECT 1 FROM system_config WHERE key=?",args:[key]})).rows.length, 0);
+  client.getOpenConditionalOrders = async () => [external];
+  await assert.rejects(clearAccountHaltAfterReconciliation(db,client), /仍有持仓\/挂单，不能解除熔断/);
+  assert.deepEqual(await getAccountHalt(db), beforeReset);
+  assert.equal(cancels, 3);
+  client.getOpenConditionalOrders = async () => [];
   await clearAccountHaltAfterReconciliation(db,client);
   assert.equal(await getAccountHalt(db),null);
   await prepare("lost-pointer");
