@@ -267,10 +267,10 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
   if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
   const context: QuantOrderContext = JSON.parse(row.context_json);
   const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
-  const checkOwner = async () => {
+  const checkOwner = async (reader: Pick<Client, "execute"> = db) => {
     // Only a same-environment, reduce-only exit can proceed without a database
     // binding. A conflicting binding always throws, including for exits.
-    const bound = await checkExecutionOwner(db, row.environment);
+    const bound = await checkExecutionOwner(reader, row.environment);
     if (!bound && !(row.action === "close" && JSON.parse(row.request_json).reduceOnly === true))
       throw new OrderNotSubmittedError("执行库绑定丢失，禁止增加风险");
   };
@@ -333,20 +333,25 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         await checkSubmission();
       }
       await beforeTransport?.();
-      // Recheck every close attempt after both asynchronous callbacks, before
-      // consuming a scoped reduction authorization or returning to the adapter.
-      if (row.action === "close") {
-        await checkOwner();
-        assertEnvironment(row.execution, row.environment);
-      }
       if (scoped) {
         const leg = nativeReductionDispatch.getStore()!;
-        const claimed = await db.execute({sql:`UPDATE quant_order_intents SET status='submitted',updated_at=?
-          WHERE client_order_id=? AND status='prepared' AND ${currentReductionSql}
-          AND EXISTS (SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND symbol=? AND side=? AND quantity=?)`,
-          args:[new Date().toISOString(),id,...versionArgs(leg.version),leg.positionUid,leg.entryId,row.symbol,leg.side,leg.quantity]});
-        if (claimed.rowsAffected !== 1) throw new OrderNotSubmittedError("降险目标已撤销或已提交");
-        dispatched = true;
+        // A WAL reader may still see the old owner while the claim waits for
+        // another writer. Validate under the same write lock as the claim.
+        const tx = await db.transaction("write");
+        try {
+          await checkOwner(tx);
+          const claimed = await tx.execute({sql:`UPDATE quant_order_intents SET status='submitted',updated_at=?
+            WHERE client_order_id=? AND status='prepared' AND ${currentReductionSql}
+            AND EXISTS (SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND symbol=? AND side=? AND quantity=?)`,
+            args:[new Date().toISOString(),id,...versionArgs(leg.version),leg.positionUid,leg.entryId,row.symbol,leg.side,leg.quantity]});
+          if (claimed.rowsAffected !== 1) throw new OrderNotSubmittedError("降险目标已撤销或已提交");
+          assertEnvironment(row.execution, row.environment);
+          await tx.commit();
+          dispatched = true;
+        } finally { tx.close(); }
+      } else if (row.action === "close") {
+        await checkOwner();
+        assertEnvironment(row.execution, row.environment);
       }
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);

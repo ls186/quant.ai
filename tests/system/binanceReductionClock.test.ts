@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
+import { createClient as runtimeClient } from "../../src/database/runtimeClient";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { initQuantStorage } from "../../src/quant/storage";
 import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
@@ -23,12 +24,16 @@ const response=(status:number,body:unknown)=>({
 const rejected=()=>response(400,{code:-1021,msg:"timestamp"});
 const info=async()=>({quantoMultiplier:1,lotSize:0.001,orderSizeMin:0.001,marketOrderSizeMax:100,priceTick:0.01});
 
-async function exercise(mode:"covered"|"lost"|"repeat"|"timeout"|"ambiguous"|"duplicate"|"clockDown"|"lateStop"|"lateLookup") {
-  const connect=()=>createClient({url:"file:"+join(dir,mode+".db").replaceAll("\\","/")});
+type Race = { retry:boolean; change:"safety"|"quant"|"runtime"|"unchanged"|"missing" };
+async function exercise(mode:"covered"|"lost"|"repeat"|"timeout"|"ambiguous"|"duplicate"|"clockDown"|"lateStop"|"lateLookup", race?:Race) {
+  const name=race ? race.change+race.retry : mode;
+  const connect=()=>(race ? runtimeClient : createClient)({url:"file:"+join(dir,name+".db").replaceAll("\\","/")});
   let db=connect();
+  if (race) assert.equal((await db.execute("PRAGMA journal_mode=WAL")).rows[0].journal_mode,"wal");
   await db.executeMultiple(CREATE_TABLES_SQL);
   await bindRuntimeOwner(db);
   await initQuantStorage(db);
+  if (race) await db.execute("INSERT INTO system_config(key,value,updated_at) SELECT 'quant:execution_environment',value,updated_at FROM system_config WHERE key='safety:execution_environment'");
   await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
     liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
     VALUES('btc','binance','BTC','long',0.512,100,100,0,0,2,'101','2026-01-01','medium_term','manual',95)`);
@@ -70,19 +75,76 @@ async function exercise(mode:"covered"|"lost"|"repeat"|"timeout"|"ambiguous"|"du
         if(mode==="timeout") throw Error("timeout -1021");
         if(mode==="ambiguous") return response(400,{code:-1021,msg:"timestamp",orderId:"123"});
         if(mode==="duplicate") return {...rejected(),text:'{"code":-1007,"code":-1021,"msg":"timestamp"}'};
-        if(wires.length===1 || mode==="repeat") return rejected();
+        if((wires.length===1 && (!race || race.retry)) || mode==="repeat") return rejected();
         return response(200,{orderId:"502"});
       }
     });
     return client;
   };
   let client=adapter();
+  const bindings=async()=> (await db.execute("SELECT key,json_extract(value,'$.account') AS account FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment') ORDER BY key")).rows;
+  let release:Promise<void>|undefined;
+  const contend=async()=>{
+    if (!race || wires.length!==Number(race.retry)) return;
+    const other=connect(), tx=await other.transaction("write");
+    const key=race.change==="quant" ? "quant:execution_environment" : "safety:execution_environment";
+    const conflict=race.change==="quant" || race.change==="safety";
+    try {
+      if (race.change==="missing") await tx.execute("DELETE FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment')");
+      else await tx.execute({sql:"UPDATE system_config SET value=json_set(value,'$.account',?) WHERE key=?",
+        args:[conflict ? "other" : quantEnvironment().account,key]});
+      // The reader still sees both old values while the other connection holds the write lock.
+      assert.deepEqual((await bindings()).map(r=>r.account),Array(2).fill(quantEnvironment().account));
+    } catch (error) { tx.close(); other.close(); throw error; }
+    // Local WAL reads run as microtasks. The writer holds the FIFO reservation
+    // through this turn, so the claim must queue before the next event-loop turn.
+    release=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+      try {
+        if (race.change==="runtime") process.env.TRADING_ACCOUNT_ID="other";
+        await tx.commit();
+      } finally { tx.close(); other.close(); }
+    });
+  };
   const round=()=>retryNativeReductions(db,client,async()=>{
     const id=await prepareQuantOrder(db,{symbol:"BTC",action:"close",execution:"testnet",environmentId,
       request:{contract,size:-0.512,price:0,reduceOnly:true},context:{position,emergency:true,
         legacyClose:{side:"long",quantity:0.512,entryPrice:100,leverage:2,multiplier:1,partialClosedPercent:0}}});
-    return submitQuantOrder(db,client,id,()=>recheckOwnedClose("btc",-0.512));
+    return submitQuantOrder(db,client,id,()=>recheckOwnedClose("btc",-0.512),race ? contend : undefined);
   });
+  if (race) {
+    if (race.retry) {
+      await assert.rejects(round());
+      assert.equal(wires.length,1);
+      db.close(); db=connect(); client=adapter();
+    }
+    const target=async()=> (await db.execute("SELECT * FROM system_config WHERE key='safety:native_reduction:btc'")).rows[0];
+    const before=await target();
+    assert.ok(before);
+    const allowed=race.change==="unchanged" || race.change==="missing";
+    const account=process.env.TRADING_ACCOUNT_ID;
+    try {
+      if (allowed) await round();
+      else await assert.rejects(round(),/绑定不一致|账户.*变化/);
+      assert.ok(release);
+    } finally {
+      await release;
+      process.env.TRADING_ACCOUNT_ID=account;
+      db.close();
+    }
+    db=connect();
+    assert.equal(wires.length,Number(race.retry)+Number(allowed));
+    const accounts=await bindings();
+    assert.equal(accounts.length,race.change==="missing" ? 0 : 2);
+    for (const row of accounts)
+      assert.equal(row.account,row.key===race.change+":execution_environment" ? "other" : quantEnvironment().account);
+    assert.deepEqual(await target(),before);
+    assert.deepEqual((await db.execute("SELECT * FROM positions WHERE position_uid='btc'")).rows[0],position);
+    const intents=(await db.execute("SELECT status,order_id FROM quant_order_intents ORDER BY rowid")).rows;
+    assert.deepEqual(intents.map(i=>i.status),[...(race.retry ? ["aborted"] : []),allowed ? "acknowledged" : "aborted"]);
+    assert.equal(intents.at(-1)!.order_id,allowed ? "502" : null);
+    db.close();
+    return;
+  }
   firstRound=assert.rejects(round());
   if(mode==="lateLookup"){
     await posted;
@@ -133,6 +195,10 @@ async function exercise(mode:"covered"|"lost"|"repeat"|"timeout"|"ambiguous"|"du
   }
   db.close();
 }
+for(const retry of [false,true])
+  for(const change of ["safety","quant","runtime","unchanged","missing"] as const)
+    await exercise("lost",{retry,change});
+console.log("PASS WAL owner changes on first dispatch and fresh clock retry");
 for(const mode of ["covered","lost","repeat","timeout","ambiguous","duplicate","clockDown","lateStop","lateLookup"] as const)
   await exercise(mode);
 
