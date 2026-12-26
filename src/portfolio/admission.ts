@@ -43,6 +43,7 @@ export type Approval = {
 		size: number,
 		price: number,
 		leverage: number,
+		finalCheck: () => Promise<void>,
 	) => Promise<void>;
 };
 export const portfolioApproval = new AsyncLocalStorage<Approval>();

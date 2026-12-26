@@ -1,3 +1,6 @@
+import { stopIsTerminal } from "./nativeStopTerminal";
+import { boundedPendingRead } from "./pendingOrderRisk";
+import { currentRevision, snapshotStopRevisions, terminalKey } from "./nativeStopRevision";
 import type { Client } from "@libsql/client";
 import { quantEnvironment } from "../quant/environment";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
@@ -59,13 +62,37 @@ function matches(venue: string, raw: any, p: Pointer, size: number) {
     Number(raw.initial.price) === 0 && raw.initial.tif === "ioc";
 }
 
+// A list may lag a cancellation. Check both synchronous stream state and
+// committed evidence, including the legacy per-leg marker during migration.
+async function assertNoTerminal(db: Client, env: string, p: Pointer) {
+  if (await stopIsTerminal(db, env, p.contract, p.side, p.id) ||
+      currentRevision(terminalKey(env, p.contract, p.side)) === p.id)
+    throw new ConditionalRiskError("conditional_ownership_unverified");
+}
+
 /** Read-only, uncached. Call again inside the transport callback on every opening attempt. */
 export async function assertConditionalRiskClear(db: Client, client: ConditionalReader) {
   const env = quantEnvironment();
   try {
     if (typeof client.getOpenConditionalOrders !== "function")
       throw new ConditionalRiskError("conditional_orders_unsupported");
-    const orders = await client.getOpenConditionalOrders();
+    const before = await snapshotStopRevisions(db, env.id);
+    const verified: Pointer[] = [];
+    const verifyTerminals = async () => {
+      if (!verified.length) return;
+      try {
+        const after = await snapshotStopRevisions(db, env.id);
+        for (const p of verified) {
+          const initial = before(p.contract);
+          await assertNoTerminal(db, env.id, p);
+          if (currentRevision(initial.key) !== initial.local || initial.shared !== after(p.contract).shared)
+            throw new ConditionalRiskError("conditional_ownership_unverified");
+        }
+      } catch { throw new ConditionalRiskError("conditional_ownership_unverified"); }
+    };
+    const orders = env.exchange === "okx"
+      ? await boundedPendingRead(() => client.getOpenConditionalOrders!())
+      : await client.getOpenConditionalOrders();
     if (!Array.isArray(orders)) throw new ConditionalRiskError("conditional_orders_invalid");
     if (orders.length) {
       const ids = new Set<string>();
@@ -91,6 +118,7 @@ export async function assertConditionalRiskClear(db: Client, client: Conditional
         const owned = pointers.filter(p => p.id === id);
         if (owned.length !== 1) throw new ConditionalRiskError("conditional_ownership_unverified");
         const p = owned[0];
+        verified.push(p);
         const legs = open.filter(leg => leg.contract === p.contract &&
           (Number(leg.size) > 0 ? "long" : "short") === p.side &&
           (!leg.positionSide || ["both", "net", p.side].includes(String(leg.positionSide).toLowerCase())));
@@ -99,7 +127,9 @@ export async function assertConditionalRiskClear(db: Client, client: Conditional
           throw new ConditionalRiskError("conditional_ownership_unverified");
       }
     }
+    await verifyTerminals();
     if (env.id !== quantEnvironment().id) throw new ConditionalRiskError("conditional_orders_unknown");
+    return verifyTerminals;
   } catch (error) {
     if (error instanceof ConditionalRiskError) throw error;
     throw new ConditionalRiskError("conditional_orders_unknown");

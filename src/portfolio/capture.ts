@@ -462,7 +462,7 @@ export async function readBook(
 		).rows.length
 	)
 		blocks.push("quant_pending");
-	const pending = await readCryptoRiskRows("resting_orders", () => client.getPendingOrderRisk());
+	const pending = await readCryptoRiskRows("resting_orders", () => client.getPendingOrderRisk({ entry: true }));
 	const verifiedRestingIds = new Set<string>();
 	if (tables.has("llm_resting_orders")) {
 		const restingCols = new Set(

@@ -306,7 +306,7 @@ export async function executePortfolio(
 						leverage: sizing.leverage,
 						beforeQuote: () => before("quote"),
 						beforeLeverage: () => before("leverage"),
-						beforeSend: async (intent, size, price, leverage) => {
+						beforeSend: async (intent, size, price, leverage, finalCheck) => {
 							try {
 								await entryStep(db,s,"recheck",Date.now());
 								assertEntryFresh(s,Date.now());
@@ -320,6 +320,7 @@ export async function executePortfolio(
 								)
 									throw Error("request_changed");
 								const assertQuoteFresh = await currentEntry(db, client, s, v, id, intent, risk(), price, Math.abs(size));
+								await finalCheck();
 								await check(true);
 								if (maker) {
 									if (intent !== id || price !== q.entry ||

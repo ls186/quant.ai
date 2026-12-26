@@ -1,3 +1,4 @@
+import type { Client } from "@libsql/client";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 
 /** Re-read policy at dispatch, even for a previously approved decision or retry. */
@@ -8,8 +9,19 @@ export async function entryRestriction(symbol: string, stockMode?: string) {
     : entryBlock(symbol, "tokenized_equity_derivative", stockMode);
 }
 
-export async function assertEntryAuthorized(symbol: string, stockMode?: string) {
+export async function assertEntryAuthorized(symbol: string, stockMode?: string, db?: Client) {
   const reason = await entryRestriction(symbol, stockMode);
+  if (reason) throw new OrderNotSubmittedError(`${symbol} 禁止新增风险 (${reason})`);
+  if (db) await assertLocalEntryPolicy(db, symbol, stockMode);
+}
+
+export async function assertLocalEntryPolicy(db: Client, symbol: string, stockMode?: string) {
+  let reason;
+  // Also honor the execution DB when the catalog uses a separate reader.
+  const { loadPolicy, policyBlock, policySymbol } = await import("../system/instrumentPolicy");
+  try {
+    reason = policyBlock(await loadPolicy(db, stockMode ? "tokenized_equity_derivative" : "crypto_perp", stockMode), policySymbol(symbol));
+  } catch { reason = "policy_unavailable"; }
   if (reason) throw new OrderNotSubmittedError(`${symbol} 禁止新增风险 (${reason})`);
 }
 

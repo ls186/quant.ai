@@ -1,9 +1,10 @@
+import { assertDispatchOpen } from "../../services/dispatchSafety";
 import { assertConditionalRiskClear, ConditionalRiskError } from "../../services/conditionalRisk";
 import { recheckOwnedClose } from "../../services/automaticCloseGuard";
 import { readReductionPositions } from "../../services/reductionPositions";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError, isCryptoRiskReadCode } from "../../services/cryptoRiskReads";
 import {dashboardDispatch,linkManualReceipt} from "../../api/manualReceipts";
-import { assertEntryAuthorized } from "../../services/instrumentEntryGuard";
+import { assertEntryAuthorized, assertLocalEntryPolicy } from "../../services/instrumentEntryGuard";
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
 import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
@@ -3758,19 +3759,29 @@ export const openPositionTool = createTool({
       }
       assertQuantEntryAllowed();
       const bridgeExecutionEnvironment = bridgeOrderContext.getStore()?.signalId ? quantEnvironment() : undefined;
+      const dispatchEnv = quantEnvironment().id;
       const recheckOpenBeforeSend = async () => {
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
-        const readAccount = submissionAccountRead(() => client.getFuturesAccount());
-        await assertSizingBudget(readAccount);
-        await assertAccountRiskIncreaseAllowed(dbClient, readAccount);
-        await admission!.check();
-        if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
-        if (!quantOrderIntentId) {
-          await assertConditionalRiskClear(dbClient, client);
-          await assertEntryAuthorized(symbol);
+        const verifyTerminals = !quantOrderIntentId && !manualOpenIntentId
+          ? await assertConditionalRiskClear(dbClient, client) : undefined;
+        if (verifyTerminals) {
+          await assertDispatchOpen(dbClient, dispatchEnv, admission!);
+          await assertEntryAuthorized(symbol, undefined, dbClient);
         }
-        if(approval)await approval.beforeSend(openPositionActionIntentId,size,openOrderExecution.price,adjustedLeverage);
+        const finalCheck = async () => {
+          await assertDispatchOpen(dbClient, dispatchEnv, admission!);
+          const readAccount = submissionAccountRead(() => client.getFuturesAccount());
+          await assertSizingBudget(readAccount);
+          await assertDispatchOpen(dbClient, dispatchEnv, admission!);
+          await assertAccountRiskIncreaseAllowed(dbClient, readAccount, actualMargin);
+          if (await staleDecision(dbClient)) throw new OrderNotSubmittedError("decision_changed");
+          await verifyTerminals?.();
+          await assertLocalEntryPolicy(dbClient, symbol);
+          await assertDispatchOpen(dbClient, dispatchEnv, admission!);
+        };
+        if (approval) await approval.beforeSend(openPositionActionIntentId, size, openOrderExecution.price, adjustedLeverage, finalCheck);
+        else await finalCheck();
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };

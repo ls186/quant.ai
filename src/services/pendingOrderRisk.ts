@@ -1,3 +1,4 @@
+import { quoteExpiresAt, withQuoteDeadline } from "../marketDiscovery/cost";
 import { createHash } from "node:crypto";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 
@@ -55,6 +56,23 @@ export async function binancePendingOrderRisk(request: (path: string) => Promise
 
 // OKX algo lists require ordType and have separate cursor namespaces.
 export const OKX_PENDING_ALGO_TYPES = ["conditional","oco","trigger","move_order_stop","chase","twap","iceberg","smart_iceberg"] as const;
+/** Entry only. Never carry a pending-order deadline into a reduction or a write. */
+export async function boundedPendingRead<T>(read: () => Promise<T>): Promise<T> {
+  const deadline = Math.min(quoteExpiresAt() ?? Infinity, Date.now() + 5000);
+  if (Date.now() >= deadline) throw Error("quote_budget_expired");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const value = await Promise.race([
+      withQuoteDeadline(deadline, read),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error("quote_budget_expired")), deadline - Date.now());
+      }),
+    ]);
+    if (Date.now() >= deadline) throw Error("quote_budget_expired");
+    return value;
+  } finally { clearTimeout(timer); }
+}
+
 export async function okxPendingOrderRisk(request: (path: string, params: Record<string,string>) => Promise<unknown>) {
   const result: PendingOrderRisk[] = [];
   // Read trigger parents before chase children, and every algo before the regular-order list.
@@ -114,11 +132,11 @@ export async function gatePendingOrderRisk(request: (conditional: boolean, param
 
 /** External opening orders have no verified strategy stop budget. Never guess it or cancel them. */
 export async function assertPendingOrdersReduceOnly(
-  client: {getPendingOrderRisk?:()=>Promise<PendingOrderRisk[]>},
+  client: {getPendingOrderRisk?:(options?: { entry?: boolean })=>Promise<PendingOrderRisk[]>},
   allowedOrderIds?: ReadonlySet<string>,
 ):Promise<PendingOrderEvidence>{
   if(!client.getPendingOrderRisk)throw new Error("交易所缺少完整挂单风险核验，暂停量化开仓");
-  const rows=unique(array(await client.getPendingOrderRisk()));
+  const rows=unique(array(await client.getPendingOrderRisk({ entry: true })));
   for(const r of rows){
     order(r.id,r.contract,r.kind,r.reduceOnly);
     if(r.reduceOnly!==true && !allowedOrderIds?.has(r.id))throw new Error(`未成交委托 ${r.contract} ${r.kind}:${r.id} 不能确认为只减仓，暂停量化开仓`);

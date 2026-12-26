@@ -1717,6 +1717,7 @@ export async function executeMidTerm4hKeltnerEntry(
         await admission!.check();
         await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), (qty * rules.multiplier * iocPrice) / leverage);
         await assertEntryAuthorized(symbol);
+        await admission!.check();
         entryTiming = assertFreshMidTermEntry(timing);
       },
     });

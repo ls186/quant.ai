@@ -1,3 +1,4 @@
+import { assertDispatchOpen } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
@@ -1941,12 +1942,15 @@ export async function executeTokenizedStockContractOpen(
         const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(environment.id);
         await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
         await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
+        const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
+        await assertDispatchOpen(dbClient, environment.id, admission!);
         await assertTokenizedAccountSafety(client, input.marginUsdt);
-        await assertConditionalRiskClear(dbClient, client);
         await assertRuntimeConfigSnapshot(digest, dbClient);
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
-        await assertEntryAuthorized(normalized.symbol, mode);
+        await assertEntryAuthorized(normalized.symbol, mode, dbClient);
+        await verifyTerminals();
+        await assertDispatchOpen(dbClient, environment.id, admission!);
         checkWindow(attemptMarkStartedAt, attemptTrusted.market);
         if (Date.now() - attemptMarkStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
       });
@@ -3913,10 +3917,13 @@ export async function placeTokenizedStockRestingOrder(
 			const { digest } = await withRuntimeConfigSnapshot(async () => {
 				await assertTokenizedExecutionMode(envObj);
 			}, dbClient);
+			const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
+			await assertDispatchOpen(dbClient, envObj.id, admission!);
 			await assertTokenizedAccountSafety(client, notionalUsdt / leverage);
 			await assertRuntimeConfigSnapshot(digest, dbClient);
-			await assertEntryAuthorized(normalized.symbol, execMode);
-			await assertConditionalRiskClear(dbClient, client);
+			await assertEntryAuthorized(normalized.symbol, execMode, dbClient);
+			await verifyTerminals();
+			await assertDispatchOpen(dbClient, envObj.id, admission!);
 			checkWindow();
 		};
 		try {
@@ -4767,9 +4774,14 @@ export async function executeTokenizedStockPositionAdd(
 						await admission!.check();
 						await assertTokenizedExecutionMode(environment);
 						await assertTokenizedAccountPermission();
+						const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
+						await assertDispatchOpen(dbClient, environment.id, admission!);
 						await assertTokenizedAccountSafety(client, p.exactAddMargin);
-						await assertEntryAuthorized(position.symbol, executionMode);
-						await assertConditionalRiskClear(dbClient, client);
+						await assertTokenizedExecutionMode(environment);
+						await assertTokenizedAccountPermission();
+						await assertEntryAuthorized(position.symbol, executionMode, dbClient);
+						await verifyTerminals();
+						await assertDispatchOpen(dbClient, environment.id, admission!);
 						assertQuantEnvironment(executionMode, environment.id);
 					});
 					const status = await recoverTokenizedOrder(intent, client);

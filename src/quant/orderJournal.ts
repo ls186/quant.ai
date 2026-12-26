@@ -1,8 +1,9 @@
+import { assertDispatchOpen } from "../services/dispatchSafety";
 import { assertConditionalRiskClear, type ConditionalReader } from "../services/conditionalRisk";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
 import {discoveryLink,trackOrder} from "../marketDiscovery/journal";
-import { assertEntryAuthorized } from "../services/instrumentEntryGuard";
+import { assertEntryAuthorized, assertLocalEntryPolicy } from "../services/instrumentEntryGuard";
 import {withExecutionCostContext, executionCostEmergency} from '../services/executionCostEvidence';
 import { saveSubmissionReceipt } from './submissionReceipt';
 import {makePoolExitCheckpoint,assertPoolExitCheckpoint,type PoolExitCheckpoint} from "./poolExitCheckpoint";
@@ -325,6 +326,12 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       const expiresAt=context.positionAddition?.expiresAt ?? context.keltner?.expiresAt ?? context.signal?.expiresAt ?? context.manualOpen?.expiresAt;
       if (row.action === "open" && (!Number.isFinite(expiresAt) || Date.now() >= expiresAt!))
         throw new OrderNotSubmittedError("量化信号已过期，禁止发送开仓请求");
+      const verifyTerminals = row.action === "open" ? await assertConditionalRiskClear(db, client) : undefined;
+      if (row.action === "open") {
+        await assertDispatchOpen(db, row.environment);
+        await assertEntryAuthorized(row.symbol, undefined, db);
+      }
+      await beforeTransport?.();
       if(row.action === "open" && (context.signalConfig || context.entryEstimate || context.entryCompatibility?.mode === "reject")) {
         const digests=new Set<string>();
         if(context.signalConfig) digests.add(context.signalConfig.runtimeConfigDigest);
@@ -337,7 +344,6 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         });
         await checkSubmission();
       }
-      await beforeTransport?.();
       if (scoped) {
         const leg = nativeReductionDispatch.getStore()!;
         // A WAL reader may still see the old owner while the claim waits for
@@ -360,8 +366,9 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       }
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
-        await assertConditionalRiskClear(db, client);
-        await assertEntryAuthorized(row.symbol);
+        await verifyTerminals?.();
+        await assertLocalEntryPolicy(db, row.symbol);
+        await assertDispatchOpen(db, row.environment);
         // The asynchronous admission/transport callbacks may outlive the binding.
         await checkOwner();
         assertEnvironment(row.execution, row.environment);

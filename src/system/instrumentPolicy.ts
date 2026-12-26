@@ -108,7 +108,7 @@ export async function appendLegacyDeny(raw:string) {
   } finally {tx.close()}
 }
 
-async function loadPolicy(reader:Pick<typeof db,"execute">,asset:PolicyAsset,mode?:string):Promise<Policy>{
+export async function loadPolicy(reader:Pick<typeof db,"execute">,asset:PolicyAsset,mode?:string):Promise<Policy>{
   if (asset !== "crypto_perp" && asset !== equity) throw Error("无效资产类别");
   const env = quantEnvironment();
   const execution = asset === equity ? mode ?? await equityMode() : mode ?? env.network;

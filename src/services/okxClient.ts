@@ -1,5 +1,5 @@
 import { positionExposure, type ExchangePosition } from "./positionExposure";
-import {timedRequest} from "../marketDiscovery/cost";
+import {quoteExpiresAt, timedRequest} from "../marketDiscovery/cost";
 import { observedFundingRate } from "./fundingRateHistory";
 import { installExecutionCostObserver } from "./executionCostEvidence";
 import { parseMarkPrice } from "./markPriceObservation";
@@ -41,7 +41,7 @@ import { recordOkxRead } from "./readProvenance";
 import { okxExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { okxFundingPayments } from "./fundingPayments";
 import { readOkxPositionHistory } from "./okxPositionHistory";
-import { okxPendingOrderRisk, OKX_PENDING_ALGO_TYPES } from "./pendingOrderRisk";
+import { boundedPendingRead, okxPendingOrderRisk, OKX_PENDING_ALGO_TYPES } from "./pendingOrderRisk";
 import { okxProtectiveStop } from "./protectiveStopDetails";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { createLogger } from "../utils/loggerUtils";
@@ -510,7 +510,9 @@ export class OkxClient {
     const methodUpper = method.toUpperCase();
     const endpointGroup = classifyOkxEndpoint(endpoint, methodUpper);
     // A write timeout is an unknown execution, not evidence that retrying is safe.
-    const maxRetries = methodUpper === "GET" ? 3 : 0;
+    const deadline = methodUpper === "GET" && ["/api/v5/trade/orders-algo-pending", "/api/v5/trade/orders-pending"].includes(endpoint)
+      ? quoteExpiresAt() : undefined;
+    const maxRetries = methodUpper === "GET" && deadline === undefined ? 3 : 0;
     let lastError: any;
     for (let i = 0; i <= maxRetries; i++) {
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -526,7 +528,9 @@ export class OkxClient {
           headers["OK-ACCESS-SIGN"] = this.sign(timestamp, method, requestPath, bodyStr);
         }
         const controller = new AbortController();
-        timeout = setTimeout(() => controller.abort(), 10000);
+        const remaining = deadline === undefined ? 10000 : Math.min(10000, deadline - Date.now());
+        if (remaining <= 0) throw Error("quote_budget_expired");
+        timeout = setTimeout(() => controller.abort(), remaining);
         const readStartedAt = Date.now();
         const response = await timedRequest("okx",endpointGroup,()=>okxFetch(url, {
           method,
@@ -560,6 +564,8 @@ export class OkxClient {
         // 针对 429/50011 的限流处理：遵循 Retry-After 或指数退避后重试
         const isRateLimited = response.status === 429 || responseCode === "50011";
         if(response.status!==429&&isRateLimited)noteExchangeRateLimit(endpointGroup,"code 50011","okx",response.headers);
+        if (deadline !== undefined && (isRateLimited || !response.ok || Date.now() >= deadline))
+          throw new ExchangeReadUnavailableError("OKX 条件单核验超时或不可用");
         if (isRateLimited && i < maxRetries) {
           const delayMs = getRetryDelayMs(response.headers, i, 600);
           logger.warn(`命中限流(HTTP ${response.status}/code ${responseCode}), 延迟 ${delayMs}ms 后重试 ${i + 1}/${maxRetries}: ${method} ${endpoint}`);
@@ -1953,10 +1959,13 @@ export class OkxClient {
   async getOpenConditionalOrders(contract?: string): Promise<any[]> {
     const pending: any[] = [];
     const instId = contract ? this.toOkxContract(contract) : undefined;
+    let reads = 0;
     for (const ordType of OKX_PENDING_ALGO_TYPES) {
       let after = "";
       const seen = new Set<string>();
       for (let page = 0; page < 50; page++) {
+        if (quoteExpiresAt() !== undefined && ++reads > 16)
+          throw new Error("OKX 条件单分页超过增险核验预算");
         const rows = await this.request("GET", "/api/v5/trade/orders-algo-pending", {
           instType: "SWAP",
           ordType,
@@ -1979,8 +1988,13 @@ export class OkxClient {
     return pending;
   }
 
-  async getPendingOrderRisk() {
-    return okxPendingOrderRisk((path,params) => this.request("GET",path,params));
+  async getPendingOrderRisk(options?: { entry?: boolean }) {
+    if (!options?.entry) return okxPendingOrderRisk((path, params) => this.request("GET", path, params));
+    let reads = 0;
+    return boundedPendingRead(() => okxPendingOrderRisk((path, params) => {
+      if (++reads > 17) throw new Error("OKX 挂单分页超过增险核验预算");
+      return this.request("GET", path, params);
+    }));
   }
 
   async getProtectiveStopByClientId(contract: string, clientOrderId: string) {

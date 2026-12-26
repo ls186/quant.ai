@@ -1,8 +1,9 @@
+import { assertDispatchOpen } from "./dispatchSafety";
 import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { assertFreshMidTermEntry } from "./midTermEntryGuard";
 import {linkManualReceipt} from "../api/manualReceipts";
-import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
+import { assertLocalEntryPolicy, assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
 import { randomBytes } from "node:crypto";
 import {installRestingProjection,restingStillEnabled} from "../portfolio/resting";
 import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
@@ -15,7 +16,7 @@ import type { Client } from "@libsql/client";
 import { createLogger } from "../utils/loggerUtils";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
-import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
+import { getRuntimeNumber, getRuntimeString, getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
 import { withEntryAccount, readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
@@ -636,18 +637,25 @@ export async function placeLlmRestingLimitOrder(
 
     let attempted = false;
     let entryTiming: { checkedAt: number } | undefined;
-    const beforeSend = async () => {
+    const beforeSend = async (dispatch = false) => {
       await admission!.check();
+      // OKX enumerates eight namespaces. Keep admission and every wire attempt,
+      // without another full sweep on both sides of a leverage change.
+      const verifyTerminals = dispatch || quantEnvironment().exchange !== "okx"
+        ? await assertConditionalRiskClear(db, client) : undefined;
+      await assertDispatchOpen(db, envId, admission!);
+      await assertEntryAuthorized(symbol, undefined, db);
+      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), actualMargin);
       if (approval) await approval.beforeLeverage();
       const key = isMidTerm4h ? "MIDTERM_4H_TREND_ENGINE_ENABLED" : "LLM_RESTING_LIMIT_ORDER_ENABLED";
       if (quantEnvironment().id !== envId || await getAccountHalt(db) ||
           await getRuntimeString("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal") !== "normal" ||
-          (!isManualBypass && (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true") ||
+          (!isManualBypass && (await getRuntimeStringUncached(key, process.env[key] || "false", db)).trim().toLowerCase() !== "true") ||
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
-      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), actualMargin);
-      await assertEntryAuthorized(symbol);
-      await assertConditionalRiskClear(db, client);
+      await verifyTerminals?.();
+      await assertLocalEntryPolicy(db, symbol);
+      await assertDispatchOpen(db, envId, admission!);
       if (isMidTerm4h && input.signalBarClose !== undefined)
         entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
           exchangeTimestamp: book.exchangeTimestamp,
@@ -662,11 +670,8 @@ export async function placeLlmRestingLimitOrder(
       attempted = true;
       const placed = await client.placeOrder({
         beforeSend: async () => {
-          await beforeSend();
-          if (approval) {
-            await approval.beforeSend(clientOrderId, signedSize, alignedLimit, leverage);
-            await beforeSend();
-          }
+          if (approval) await approval.beforeSend(clientOrderId, signedSize, alignedLimit, leverage, () => beforeSend(true));
+          else await beforeSend(true);
         },
         contract,
         size: signedSize,
@@ -725,6 +730,8 @@ export async function placeLlmRestingLimitOrder(
         args: [isPostOnlyCross ? "cancelled" : attempted && !(error instanceof OrderNotSubmittedError) ? "uncertain" : "failed",
           String(error?.message || error).slice(0, 300), new Date().toISOString(), clientOrderId],
       });
+      if (error instanceof OrderNotSubmittedError && ["risk_writer_expired", "account_safety_blocked", "resting_authorization_changed"].includes(error.message))
+        return {success: false, reasonCode: error.message, message: error.message};
       if (isMidTerm4h && error instanceof OrderNotSubmittedError && /^midterm_4h_(signal_expired|quote_stale)$/.test(error.message))
         return { success: false, reasonCode: error.message, message: error.message };
       if (isPostOnlyCross) {

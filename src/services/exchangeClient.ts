@@ -180,7 +180,7 @@ export interface IExchangeClient {
    * 获取未成交订单
    */
   getOpenOrders(contract?: string): Promise<any[]>;
-  getPendingOrderRisk(): Promise<import("./pendingOrderRisk").PendingOrderRisk[]>;
+  getPendingOrderRisk(options?: { entry?: boolean }): Promise<import("./pendingOrderRisk").PendingOrderRisk[]>;
   getOpenConditionalOrders?(contract?: string): Promise<any[]>;
 
   /**
