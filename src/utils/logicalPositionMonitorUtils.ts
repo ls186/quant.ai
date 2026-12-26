@@ -4,6 +4,7 @@ import {
 } from "./positionProfiles";
 
 export interface LogicalPositionRow {
+ exchange?: string | null;
  id?: number | string | null;
  entry_order_id?: string | null;
  peak_pnl_at?: number | string | null;

@@ -35,8 +35,8 @@ assert.equal(check(3.21, 0.5, 1.2).shouldClose, false, 'volatility-adjusted acti
 assert.equal(check(3.7, 0.87, 1.2).shouldClose, true);
 assert.equal(check(3.7, 0.89, 1.2).shouldClose, false);
 
-const { createExchangeClient } = await import('../../src/services/exchangeClient');
-const client: any = createExchangeClient();
+const { createExchangeClient, resetExchangeClient } = await import('../../src/services/exchangeClient');
+let client: any = createExchangeClient();
 client.getFuturesCandles = async () => [];
 client.getFuturesTicker = async () => ({ last: '100' });
 const { closePositionTool } = await import('../../src/tools/trading/tradeExecution');
@@ -136,38 +136,83 @@ try {
     }
   }
 
-  // Anti-race buffer for exchange-backed native STOP_MARKET orders:
-  // When a verified native stop sits at 99.9, local stopLossMonitor leaves 15 bps (to 99.75015)
-  // so the exchange's STOP_MARKET fills first without -2022 collision, while layered tighter soft
-  // stops (no matching exchange stop) keep 0 buffer and fire immediately.
-  {
-    const { nativeProtectionPrefix } = await import('../../src/services/nativeProtectionJournal');
-    const { quantEnvironment } = await import('../../src/quant/environment');
-    const envId = quantEnvironment().id;
-    const stopKey = `${nativeProtectionPrefix}BTC_USDT:long`;
-    await db.execute({
-      sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
-      args: [stopKey, JSON.stringify({ environment: envId, contract: "BTC_USDT", side: "long", orderId: "algo-1", price: 99.9 }), new Date().toISOString()],
-    });
-    const justPastNative = await fixture('long', 'medium_term', 99.85, 0, 99.9);
-    await stop.runStopLossCheck(justPastNative);
-    assert.equal(calls, 0, '5 bps breach past verified native STOP_MARKET must yield to exchange stop (no -2022 race)');
-
-    const pastBufferBackup = await fixture('long', 'medium_term', 99.74, 0, 99.9);
-    await stop.runStopLossCheck(pastBufferBackup);
-    assert.equal(calls, 1, 'breach beyond 15 bps anti-race buffer must still trigger local backup hard stop');
-
-    // Tighter layered soft stop (100.0 > exchange native 99.9) must keep 0 buffer and trigger immediately.
-    const softLayered = await fixture('long', 'medium_term', 99.99, 0, 99.9);
-    await db.execute({
-      sql: "UPDATE positions SET intent_note=? WHERE position_uid='fixture'",
-      args: [JSON.stringify({ softStopLoss: 100.0 })],
-    });
-    await stop.runStopLossCheck(softLayered);
-    assert.equal(calls, 1, 'tighter layered softStopLoss must trigger immediately with 0 buffer');
-
-    await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [stopKey] });
+  // Exercise the actual journal writer and receipt verifier, including signed short quantities.
+  const { mockNativeStops } = await import('./helpers/protectiveStops');
+  const { ensureNativeProtection, verifiedNativeStopPrice } = await import('../../src/services/nativeProtection');
+  const { nativeProtectionPrefix } = await import('../../src/services/nativeProtectionJournal');
+  const { quantEnvironment } = await import('../../src/quant/environment');
+  const { PROTECTION_MAX_GAP_MS } = await import('../../src/quant/protectionEvidence');
+  Object.assign(process.env, { GATE_API_KEY: 'offline', GATE_API_SECRET: 'offline', GATE_USE_TESTNET: 'true', OKX_USE_TESTNET: 'true' });
+  for (const exchange of ['binance', 'gate', 'okx']) for (const side of ['long', 'short'] as const) {
+    process.env.EXCHANGE = exchange;
+    resetExchangeClient();
+    client = Object.assign(createExchangeClient(), { getFuturesCandles: client.getFuturesCandles, getFuturesTicker: client.getFuturesTicker });
+    const long = side === 'long';
+    const hard = long ? 99.9 : 100.1;
+    const boundary = long ? 99.75015 : 100.25015;
+    const near = long ? 99.85 : 100.15;
+    const soft = long ? 99.93 : 100.07;
+    const snapshot = await fixture(side, 'medium_term', long ? 101 : 99, 0, hard);
+    snapshot[0].size = long ? '1' : '-1';
+    await db.execute({ sql: "UPDATE positions SET exchange=?", args: [exchange] });
+    const id = exchange + '-' + side;
+    const api: any = { ...mockNativeStops(id), getPositions: async () => snapshot,
+      getContractInfo: async () => ({ priceTick: 0.01 }) };
+    const key = nativeProtectionPrefix + 'BTC_USDT:' + side;
+    await ensureNativeProtection(db, api, { stopOnly: true });
+    const raw = (await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] })).rows[0].value;
+    const state = JSON.parse(String(raw));
+    assert.equal(state.id, id);
+    assert.equal(state.price, hard);
+    const leg = { environment: quantEnvironment().id, symbol: 'BTC', side, positionUid: 'fixture', entryId: 'entry', quantity: 1 };
+    assert.equal(verifiedNativeStopPrice(key, raw, leg), hard);
+    for (const change of [{ positionUid: 'new' }, { entryId: 'new' }, { quantity: 2 }, { environment: 'other' }])
+      assert.equal(verifiedNativeStopPrice(key, raw, { ...leg, ...change }), undefined);
+    const checkPrice = async (mark: number, expected: number, softStopLoss?: number) => {
+      calls = 0;
+      await db.execute({ sql: "UPDATE positions SET intent_note=?", args: [JSON.stringify({ softStopLoss })] });
+      const intents = await stop.runStopLossCheck([{ ...snapshot[0], markPrice: String(mark) }]);
+      assert.equal(calls, expected, [exchange, side, mark, softStopLoss].join(' '));
+      assert.equal(intents.length, expected);
+      if (expected) assert.equal(context.metadata.triggerSource, softStopLoss ? 'intent_note.softStopLoss' : 'positions.stop_loss');
+    };
+    await checkPrice(near, 0);
+    await checkPrice(near, 0);
+    assert.equal(stop.computeEffectiveHardStopTriggerPrice(side, soft, hard, 15).buffered, false);
+    await checkPrice(boundary + (long ? 0.00001 : -0.00001), 0);
+    await checkPrice(boundary, 1);
+    await checkPrice(long ? 99.74 : 100.26, 1);
+    await checkPrice(long ? 99.92 : 100.08, 1, soft);
+    await checkPrice(soft, 1, soft);
+    await checkPrice(hard, 1, hard);
+    await checkPrice(boundary, 1, soft);
+    calls = 0;
+    const duplicate = { ...snapshot[0], markPrice: String(boundary) };
+    assert.equal((await stop.runStopLossCheck([duplicate, duplicate])).length, 1);
+    assert.equal(calls, 1, 'one exit for overlapping soft and hard breaches in a duplicated snapshot');
+    for (const change of [{ id: undefined, orderId: id }, { environment: undefined }, { pending: {} },
+      { cleanupPending: true }, { retiredIds: [id] }, { id: 'replaced' }, { contract: 'ETH_USDT' }, { price: hard + 0.01 }]) {
+      await db.execute({ sql: "UPDATE system_config SET value=? WHERE key=?", args: [JSON.stringify({ ...state, ...change }), key] });
+      await checkPrice(near, 1);
+    }
+    await db.execute({ sql: "UPDATE system_config SET value=? WHERE key=?", args: [raw, key] });
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + PROTECTION_MAX_GAP_MS + 1;
+      assert.equal(verifiedNativeStopPrice(key, raw, leg), undefined);
+    } finally { Date.now = clock; }
+    await db.execute({ sql: "UPDATE native_protection_intents SET status='closed' WHERE order_id=?", args: [id] });
+    await checkPrice(near, 1);
+    if (exchange === 'okx' && side === 'short') {
+      api.getPositions = async () => { throw new Error('offline snapshot unavailable'); };
+      await assert.rejects(ensureNativeProtection(db, api, { stopOnly: true }));
+      assert.equal(verifiedNativeStopPrice(key, raw, leg), undefined, 'failed check invalidates recent evidence');
+    }
+    await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
   }
+  process.env.EXCHANGE = 'binance';
+  resetExchangeClient();
+  client = Object.assign(createExchangeClient(), { getFuturesCandles: client.getFuturesCandles, getFuturesTicker: client.getFuturesTicker });
   process.env.TRADING_STRATEGY = 'ai-autonomous';
   setRuntimeConfigOverrides({ STOPLOSS_CONFIRMATION_CHECKS: '2', MIN_HOLD_MS_STOPLOSS: '0', MIN_PROFIT_FLOOR_PERCENT: '3' });
   const soft = await fixture('long', 'scalp', 99.82);

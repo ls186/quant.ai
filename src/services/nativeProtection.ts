@@ -6,7 +6,8 @@ import { getPositionExtremeStopLossPercent, normalizePositionRiskProfile } from 
 import { readPositionCycleExitRisk, validateCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
 import { isMidTerm4hTrendPosition } from "../quant/executionContext";
 import { createQuantExitPolicy, readQuantExitPolicy } from "../quant/exitPolicy";
-import { recordQuantProtection } from "../quant/protectionEvidence";
+import { nativeProtectionView } from "./nativeProtectionView";
+import { PROTECTION_MAX_GAP_MS, recordQuantProtection } from "../quant/protectionEvidence";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { quantEnvironment } from "../quant/environment";
 import { NativeProtectionError, recordNativeProtectionFailure } from "./nativeProtectionFailure";
@@ -290,6 +291,22 @@ export type NativeProtectionLeg = {
   positionUid: string; entryId: string; quantity: number;
 };
 
+// A saved pointer alone cannot establish live coverage after restart.
+type StopCoverage = NativeProtectionLeg & { startedAt: number; details: ProtectiveStopDetails };
+let coverage = new Map<string, StopCoverage>();
+
+export function verifiedNativeStopPrice(key: string, raw: unknown, leg: NativeProtectionLeg): number | undefined {
+  const proof = coverage.get(key);
+  const now = Date.now();
+  if (!proof || proof.environment !== leg.environment || proof.symbol !== leg.symbol || proof.side !== leg.side ||
+      proof.positionUid !== leg.positionUid || proof.entryId !== leg.entryId || proof.quantity !== leg.quantity ||
+      now < proof.startedAt || now - proof.startedAt > PROTECTION_MAX_GAP_MS) return;
+  const view = nativeProtectionView(key, raw, leg.environment);
+  if (!view || JSON.parse(String(raw)).pending || view.id !== proof.details.id ||
+      view.price !== proof.details.triggerPrice || !protectiveStopMatches(proof.details, view, now)) return;
+  return view.price;
+}
+
 type ProtectionOptions = {
   stopOnly?: boolean;
   onLeg?: (leg: NativeProtectionLeg, verified: boolean) => void;
@@ -339,6 +356,7 @@ export function ensureOpeningNativeProtection(db: Client, client: IExchangeClien
 export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>IExchangeClient),opening?:OpeningProtection,
     options?: ProtectionOptions):Promise<void>{
   const task = maintenanceTail.then(async () => {
+    coverage.clear();
     let resolved:IExchangeClient;
     try{resolved=typeof client==="function"?client():client;}
     catch(error){throw new NativeProtectionError("client_initialization",undefined,error);}
@@ -498,6 +516,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     try { await recordNativeProtectionFailure(db,error); }
     catch (haltError) { failures.push({ scope: "account_halt", error: haltError }); }
   };
+  const checkedCoverage = new Map<string, StopCoverage>();
   const activeKeys = new Set<string>();
   if (opening) {
     positions = positions.filter(position => position.contract === opening.contract && Number(position.size) !== 0 &&
@@ -886,12 +905,15 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       catch (auditError) { await failed(`${contract}:${side}:audit`, new NativeProtectionError("protection_audit",contract,auditError)); }
     } finally {
       const owner = checkedRows[0];
-      if (onLeg && !opening && !flatAfterTrigger && (!readUnavailable || verifiedStop) && checkedRows.length === 1 &&
+      if (!opening && !flatAfterTrigger && (!readUnavailable || verifiedStop) && checkedRows.length === 1 &&
           owner.position_uid && owner.entry_order_id && owner.exchange === quantEnvironment().exchange &&
           !isExternalObserveOnlyPosition(owner) && Number(owner.quantity) === Math.abs(size) &&
           (side === "long" ? size > 0 : size < 0)) {
-        onLeg({environment, symbol, side, positionUid:String(owner.position_uid),
-          entryId:String(owner.entry_order_id), quantity:Math.abs(size)}, Boolean(verifiedStop));
+        const leg: NativeProtectionLeg = { environment, symbol, side, positionUid: String(owner.position_uid),
+          entryId: String(owner.entry_order_id), quantity: Math.abs(size) };
+        if (verifiedStop && leg.positionUid.trim() && leg.entryId.trim())
+          checkedCoverage.set(key, { ...leg, startedAt, details: { ...verifiedStop.details } });
+        onLeg?.(leg, Boolean(verifiedStop));
       }
     }
   }
@@ -1007,6 +1029,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     throw new AggregateError(failures.map(item => item.error),
       `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
   }
+  coverage = checkedCoverage;
   if (!opening && !stopOnly) {
     // 止损核验通过后非阻断同步所有加密在持仓位的交易所原生止盈条件单，失败仅告警绝不触发熔断
     await syncAllCryptoNativeTakeProfits(db, client).catch(() => {});

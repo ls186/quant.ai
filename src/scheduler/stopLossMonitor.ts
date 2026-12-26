@@ -2,14 +2,14 @@ import {recordPendingExecution} from "../services/receiptSync";
 import { calculateSoftStopThreshold, nextTimedStopConfirmation, type TimedStopConfirmation } from "../quant/exitRuleMath";
 import { calculatePnlPercent } from "../utils/indicators";
 import { observeRiskConfiguration } from "../quant/riskConfigRecorder";
-import { effectiveLocalStopPrice, writeTightenedSoftStopNote } from "../quant/softStop";
+import { effectiveLocalStopPrice, readSoftStopLoss, writeTightenedSoftStopNote } from "../quant/softStop";
 import { quantHoldingHours, isMultiQuantPosition, isMidTerm4hKeltnerPosition, isMidTerm4hTrendPosition, isPositionAutoManagePaused, resolvePositionMonitorOwnership } from "../quant/executionContext";
 import { readQuantExitPolicy, quantExitAtPrice } from "../quant/exitPolicy";
 import { capturePositionExitBasis, tradeExitContext, VALIDATION_PROFIT_EXIT_REASON, type PositionExitBasis } from "../quant/exitContext";
 import { readValidationProfitExit } from "../quant/validationProfitExit";
 import { VALIDATION_QUOTE_MAX_AGE_MS } from "../quant/testnetCadence";
 import { latchAccountHalt } from "../services/accountSafety";
-import { ensureNativeProtection } from "../services/nativeProtection";
+import { ensureNativeProtection, verifiedNativeStopPrice } from "../services/nativeProtection";
 import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
 import { nativeProtectionView } from "../services/nativeProtectionView";
 import { quantEnvironment } from "../quant/environment";
@@ -71,7 +71,7 @@ import { RISK_PARAMS } from "../config/riskParams";
 import { getEffectiveProtectionParams } from "../services/riskConfigService";
 import { captureRiskDecisionObservation, type RiskDecisionObservation } from "../quant/riskObservation";
 import { closePositionTool } from "../tools/trading/tradeExecution";
-import { composeLogicalMonitorPositions } from "../utils/logicalPositionMonitorUtils";
+import { composeLogicalMonitorPositions, type LogicalMonitorPosition } from "../utils/logicalPositionMonitorUtils";
 import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
@@ -296,6 +296,7 @@ export function computeEffectiveHardStopTriggerPrice(
     verifiedNativeStopPrice !== undefined &&
     Number.isFinite(verifiedNativeStopPrice) &&
     verifiedNativeStopPrice > 0 &&
+    (side === "long" ? verifiedNativeStopPrice >= hardPrice : verifiedNativeStopPrice <= hardPrice) &&
     Math.abs(hardPrice - verifiedNativeStopPrice) / verifiedNativeStopPrice <= 0.0005;
   if (!backedByMatchingNativeStop) {
     return { triggerPrice: hardPrice, buffered: false };
@@ -305,30 +306,26 @@ export function computeEffectiveHardStopTriggerPrice(
   return { triggerPrice, buffered: true };
 }
 
-async function loadVerifiedNativeStopPrices(): Promise<Map<string, number>> {
-  const prices = new Map<string, number>();
+async function coveredStopPrice(position: LogicalMonitorPosition) {
   try {
-    const envId = quantEnvironment().id;
-    const rows = (await dbClient.execute({
-      sql: "SELECT key, value FROM system_config WHERE key LIKE ?",
-      args: [`${nativeProtectionPrefix}%`],
-    })).rows;
-    for (const row of rows) {
-      try {
-        const parsed = JSON.parse(String(row.value || "{}"));
-        if (!parsed || typeof parsed !== "object") continue;
-        if (parsed.environment && parsed.environment !== envId) continue;
-        if (!parsed.orderId || parsed.pending || parsed.cleanupPending) continue;
-        const price = Number(parsed.price);
-        const contract = String(parsed.contract || "").trim();
-        const side = String(parsed.side || "").toLowerCase();
-        if (contract && (side === "long" || side === "short") && Number.isFinite(price) && price > 0) {
-          prices.set(`${contract}:${side}`, price);
-        }
-      } catch {}
-    }
-  } catch {}
-  return prices;
+    const { symbol, side, positionUid, localRow, quantity, exchangePosition } = position;
+    const env = quantEnvironment();
+    if (env.account === "unconfigured" || !positionUid || !localRow?.entry_order_id || localRow.exchange !== env.exchange ||
+        quantity !== Number(localRow.quantity) || Number(exchangePosition.size) !== (side === "long" ? quantity : -quantity) ||
+        exchangePosition.contract !== symbol + "_USDT") return;
+    const key = nativeProtectionPrefix + exchangePosition.contract + ":" + side;
+    const row = (await dbClient.execute({
+      sql: `SELECT value FROM system_config WHERE key=? AND NOT EXISTS (
+        SELECT 1 FROM native_protection_intents
+        WHERE environment=? AND contract=? AND side=? AND
+          (status IN ('submitted','identified') OR (status='closed' AND order_id=json_extract(system_config.value,'$.id')))
+      )`,
+      args: [key, env.id, exchangePosition.contract, side],
+    })).rows[0];
+    if (row && env.id === quantEnvironment().id) return verifiedNativeStopPrice(key, row.value, {
+      environment: env.id, symbol, side, positionUid, entryId: localRow.entry_order_id, quantity,
+    });
+  } catch { /* Unavailable evidence must never delay a local exit. */ }
 }
 
 /**
@@ -361,7 +358,6 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     }
     
     const now = Date.now();
-    const verifiedNativeStopPrices = await loadVerifiedNativeStopPrices();
     const nativeStopRaceBufferBps = await getRuntimeNumber(
       "STOP_LOSS_NATIVE_RACE_BUFFER_BPS",
       Number(process.env.STOP_LOSS_NATIVE_RACE_BUFFER_BPS ?? 15),
@@ -381,6 +377,8 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     const validationChecks: Array<{ position: (typeof logicalPositions)[number]; expiresAt: number;
       close: typeof executeStopLossClose; hardPnl: number; threshold: number }> = [];
 
+    // Duplicate snapshot rows must not submit two exits. A later poll may still need to close a remainder.
+    const triggeredStops = new Set<string>();
     // 3. 检查每个持仓
     for (const logicalPosition of logicalPositions) {
       if (!logicalPosition.localRow || isExternalObserveOnlyPosition(logicalPosition.localRow)) {
@@ -389,6 +387,7 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       const { symbol, side, quantity, entryPrice, currentPrice, leverage, positionUid } = logicalPosition;
       const key = logicalPosition.historyKey;
       const actionKey = logicalPosition.key;
+      if (triggeredStops.has(actionKey)) continue;
       const riskProfile = normalizePositionRiskProfile(logicalPosition.riskProfile);
       if (riskProfile === "scalp" && !positionUid) {
         logger.warn(`${symbol} 短线逻辑仓缺少 positionUid，按 scalp_live_risk_position_uid_missing 跳过，禁止 symbol 级回退`);
@@ -448,18 +447,16 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
           logger.error("量化退出规则异常，进入账户清仓保护", error);
         }
       }
-      const hardPrice = effectiveLocalStopPrice(side, logicalPosition.stopLoss, logicalPosition.localRow?.intent_note);
-      const nativeStopPrice = verifiedNativeStopPrices.get(`${symbol}_USDT:${side}`);
-      const { triggerPrice: effectiveHardTriggerPrice } = computeEffectiveHardStopTriggerPrice(
-        side,
-        Number(hardPrice),
-        nativeStopPrice,
-        nativeStopRaceBufferBps,
-      );
-      const hitHardPrice =
-        Number.isFinite(effectiveHardTriggerPrice) &&
-        effectiveHardTriggerPrice > 0 &&
-        (side === "long" ? currentPrice <= effectiveHardTriggerPrice : currentPrice >= effectiveHardTriggerPrice);
+      const hardPrice = Number(logicalPosition.stopLoss);
+      const softPrice = readSoftStopLoss(logicalPosition.localRow.intent_note);
+      const crossed = (price: number) => Number.isFinite(price) && price > 0 &&
+        (side === "long" ? currentPrice <= price : currentPrice >= price);
+      const hitSoft = softPrice !== null && crossed(softPrice);
+      const nativePrice = !hitSoft && crossed(hardPrice) && nativeStopRaceBufferBps > 0
+        ? await coveredStopPrice(logicalPosition) : undefined;
+      const hardTrigger = computeEffectiveHardStopTriggerPrice(side, hardPrice, nativePrice, nativeStopRaceBufferBps);
+      const triggerPrice = hitSoft ? softPrice : hardTrigger.triggerPrice;
+      const hitPrice = hitSoft || crossed(hardTrigger.triggerPrice);
       // 隐患 1 修复：若用户在仪表盘经高危确认手动放宽了止损价（manualProtection.stopLoss），本地硬止损以人工止损价为准，
       // 仅保留绝对防穿仓底线（-25%），不再被旧周期的 profileExtremeStopLoss（如 -7%）抢先强平。
       let hasManualStop = false;
@@ -476,22 +473,23 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
       const effectiveExtremeStopLoss = hasManualStop && Number.isFinite(hardPrice) && Number(hardPrice) > 0
         ? Math.max(-25, Math.min(profileExtremeStopLoss, calculatePnlPercent(entryPrice, Number(hardPrice), side, leverage) - 0.5))
         : profileExtremeStopLoss;
-      if (hitHardPrice || hardPnl <= effectiveExtremeStopLoss) {
-        const hardStopOptions: StopLossCloseOptions = hitHardPrice ? {
-          exitReason: "stop_loss", triggerType: "price", triggerPrice: Number(hardPrice),
-          triggerSource: "positions.stop_loss", thresholdDisplayText: String(hardPrice),
-          triggerConditionText: `当前价格${currentPrice}已触及${side === "long" ? "多头" : "空头"}固定止损价${hardPrice}，当前盈亏${hardPnl.toFixed(2)}%`,
+      if (hitPrice || hardPnl <= effectiveExtremeStopLoss) {
+        triggeredStops.add(actionKey);
+        const hardStopOptions: StopLossCloseOptions = hitPrice ? {
+          exitReason: "stop_loss", triggerType: "price", triggerPrice,
+          triggerSource: hitSoft ? "intent_note.softStopLoss" : "positions.stop_loss", thresholdDisplayText: String(triggerPrice),
+          triggerConditionText: `当前价格${currentPrice}已触及${side === "long" ? "多头" : "空头"}${hitSoft ? "软" : "固定"}止损价${triggerPrice}，当前盈亏${hardPnl.toFixed(2)}%`,
         } : {
           exitReason: "risk_stop", triggerType: "percent", triggerSource: "profile_extreme_roi",
         };
-        const hardThreshold = hitHardPrice
-          ? calculatePnlPercent(entryPrice, Number(hardPrice), side, leverage) : effectiveExtremeStopLoss;
+        const hardThreshold = hitPrice
+          ? calculatePnlPercent(entryPrice, triggerPrice, side, leverage) : effectiveExtremeStopLoss;
         tradeActionIntents.push(createTradeActionIntent({ cycleId: options.cycleId, symbol, side, positionUid,
           actionKind: "force_close", source: "stop_loss", reasonCode: "hard_stop", percentage: 100, force: true,
-          message: hitHardPrice ? "固定止损价格触发" : "极端亏损触发",
+          message: hitSoft ? "软止损价格触发" : hitPrice ? "固定止损价格触发" : "极端亏损触发",
           metadata: { ...hardStopOptions, currentPrice, pnlPercent: hardPnl, threshold: hardThreshold } }));
         await closeWithRiskObservation(symbol, side, quantity, currentPrice, leverage, hardPnl,
-          hardThreshold, "硬止损（无持仓等待）", hardStopOptions, positionUid);
+          hardThreshold, hitSoft ? "软止损（无持仓等待）" : "硬止损（无持仓等待）", hardStopOptions, positionUid);
         continue;
       }
       if (quantExpiresAt && positionUid) validationChecks.push({ position: logicalPosition, expiresAt: quantExpiresAt,
