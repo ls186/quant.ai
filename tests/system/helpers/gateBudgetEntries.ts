@@ -37,6 +37,7 @@ async function checkGateBudgetEntries(db: Client, expired = false) {
     client.request = async (method, path) => {
       if (method !== "GET") { sends++; throw Error("unexpected write " + path); }
       if (path.endsWith("/accounts")) return { total: "1000", available: "900", unrealised_pnl: "0", in_dual_mode: true };
+      if (path.endsWith("/price_orders")) return [];
       if (path.endsWith("/positions")) return [{ ...held, contract: "BTC_USDT" }, { ...held, contract: "SOL_USDT" }];
       if (!expired && path.endsWith("/contracts/SOL_USDT")) return { ...spec("SOL_USDT"), quantoMultiplier: "0.1" };
       if (path.includes("/contracts/")) return spec(path.split("/").at(-1)!);

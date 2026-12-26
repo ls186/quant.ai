@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { assertFreshMidTermEntry } from "./midTermEntryGuard";
 import {linkManualReceipt} from "../api/manualReceipts";
@@ -465,6 +466,7 @@ export async function placeLlmRestingLimitOrder(
       };
     }
 
+    await assertConditionalRiskClear(db, client);
     const openPosCount = positions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
     if (!isManualExistingAdd && positions.some((p: any) => String(p.contract) === contract && Math.abs(Number(p.size || 0)) > 0)) {
       return { success: false, reasonCode: "position_already_open", message: `${symbol} 当前已有实盘持仓，不再重复挂开仓单。` };
@@ -638,6 +640,7 @@ export async function placeLlmRestingLimitOrder(
         throw new OrderNotSubmittedError("resting_authorization_changed");
       await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), actualMargin);
       await assertEntryAuthorized(symbol);
+      await assertConditionalRiskClear(db, client);
       if (isMidTerm4h && input.signalBarClose !== undefined)
         entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
           exchangeTimestamp: book.exchangeTimestamp,
@@ -730,7 +733,7 @@ export async function placeLlmRestingLimitOrder(
       throw error;
     }
   } catch (error) {
-    if (error instanceof CryptoRiskReadError) return { success: false, reasonCode: error.reasonCode, message: error.message };
+    if (error instanceof CryptoRiskReadError || error instanceof ConditionalRiskError) return { success: false, reasonCode: error.reasonCode, message: error.message };
     throw error;
   } finally {
     release();

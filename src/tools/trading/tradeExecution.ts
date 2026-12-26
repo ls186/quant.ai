@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, ConditionalRiskError } from "../../services/conditionalRisk";
 import { recheckOwnedClose } from "../../services/automaticCloseGuard";
 import { readReductionPositions } from "../../services/reductionPositions";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError, isCryptoRiskReadCode } from "../../services/cryptoRiskReads";
@@ -425,7 +426,7 @@ type OpenPositionStateGuardResult = {
   allowed: boolean;
   warnings: string[];
   message?: string;
-  reasonCode?: "trade_state_inconsistent" | "trade_state_check_failed" | CryptoRiskReadError["reasonCode"];
+  reasonCode?: ConditionalRiskError["reasonCode"] | "account_safety_blocked" | "risk_increase_unknown" | "trade_state_inconsistent" | "trade_state_check_failed" | CryptoRiskReadError["reasonCode"];
 };
 
 async function getRuntimeBoolean(key: string, defaultValue: boolean): Promise<boolean> {
@@ -443,7 +444,14 @@ function summarizeStartupCheckIssues(result: Awaited<ReturnType<typeof runTradin
 
 async function runOpenPositionStateGuard(exchangeClient: any, executionContext?: OpenExecutionContext): Promise<OpenPositionStateGuardResult> {
   const enabled = await getRuntimeBoolean("OPEN_POSITION_STATE_CHECK", true);
-  if (!enabled) return { allowed: true, warnings: [] };
+  if (!enabled) {
+    try { await assertConditionalRiskClear(dbClient, exchangeClient); }
+    catch (error) {
+      const reasonCode = error instanceof ConditionalRiskError ? error.reasonCode : "conditional_orders_unknown";
+      return { allowed: false, warnings: [], reasonCode, message: reasonCode };
+    }
+    return { allowed: true, warnings: [] };
+  }
 
   const warnings: string[] = [];
   const autoSync = await getRuntimeBoolean("OPEN_POSITION_STATE_SYNC", false);
@@ -487,6 +495,9 @@ async function runOpenPositionStateGuard(exchangeClient: any, executionContext?:
     setLatestTradingStartupCheckResult(result);
     logTradingStartupCheckResult(result);
 
+    const reasonCode = result.riskIncrease.reasonCode;
+    if (reasonCode && reasonCode !== "trade_state_inconsistent")
+      return { allowed: false, warnings, reasonCode, message: reasonCode };
     if (!result.ok) {
       const message = `开仓前持仓状态自检未通过：${result.issues.length} 个问题${summarizeStartupCheckIssues(result)}`;
       if (blockOnIssue) {
@@ -3750,8 +3761,11 @@ export const openPositionTool = createTool({
         await assertAccountRiskIncreaseAllowed(dbClient, readAccount);
         await admission!.check();
         if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
+        if (!quantOrderIntentId) {
+          await assertConditionalRiskClear(dbClient, client);
+          await assertEntryAuthorized(symbol);
+        }
         if(approval)await approval.beforeSend(openPositionActionIntentId,size,openOrderExecution.price,adjustedLeverage);
-        if (!quantOrderIntentId) await assertEntryAuthorized(symbol);
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };
@@ -3775,6 +3789,7 @@ export const openPositionTool = createTool({
           (Number(p.size)!==0&&typeof (p.contract||p.symbol||p.instId)!=="string")))
           throw new Error("提交前交易所持仓不可核验");
         const positionCheck=await runTradingStartupCheck({dbClient,exchangeClient:client,exchangePositions:freshPositions});
+        if(positionCheck.riskIncrease.reasonCode && positionCheck.ok) throw new OrderNotSubmittedError(positionCheck.riskIncrease.reasonCode);
         if(!positionCheck.ok)throw new Error(`提交前持仓发生变化，等待核对${summarizeStartupCheckIssues(positionCheck)}`);
         const allocation=await allocateQuantLiveRisk(dbClient,client,quantSubmission.signal,
           quantSubmission.allocationConfig ?? quantSubmission.config,riskSizingPrice,adjustedLeverage);
@@ -4803,7 +4818,7 @@ export const openPositionTool = createTool({
         stage: "open_position",
         gateId: "open_position_terminal",
         action: "block",
-        reasonCode:pendingReceipt?"receipt_pending":"open_position_failed",
+        reasonCode:pendingReceipt?"receipt_pending":error instanceof ConditionalRiskError ? error.reasonCode : "open_position_failed",
         riskFamilies: ["execution_error"],
         symbol,
         side,
@@ -4811,7 +4826,7 @@ export const openPositionTool = createTool({
       });
       return {
         success: false,
-        reasonCode: pendingReceipt ? "open_execution_uncertain" : error instanceof CryptoRiskReadError ? error.reasonCode : "open_execution_error",
+        reasonCode: pendingReceipt ? "open_execution_uncertain" : error instanceof CryptoRiskReadError || error instanceof ConditionalRiskError ? error.reasonCode : "open_execution_error",
         error: error.message,
         quantOrderIntentId,
         intentId: catchDurableIntentId || openPositionActionIntentId,
@@ -5857,6 +5872,7 @@ export async function addPositionTool(params: {
     const pool=await freezePositionPoolSnapshot(dbClient,client,await poolPositions(dbClient,symbol,side));
     const maxMargin=Math.min(amountUsdt,risk.adjusted.amountUsdt,risk.context.availableBalance);
     await assertEntryAuthorized(symbol);
+    await assertConditionalRiskClear(dbClient, client);
     additionIntentId=await prepareQuantOrder(dbClient,{symbol,action:"open",execution:pool.environment.network,environmentId:pool.environment.id,
       request:{contract,size:side==="long"?quantity:-quantity,price:0},
       context:{position:row,positionCycleCandidateId:owner?String(owner.candidate.id):undefined,
@@ -5890,7 +5906,7 @@ export async function addPositionTool(params: {
     }
     return pending && pending.status!=="prepared"
       ? {success:false,state:"reconciling",reasonCode:"receipt_pending",message:"加仓成交待核验",orderIntentId:additionIntentId}
-      : { success: false, message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
+      : { success: false, ...(error instanceof ConditionalRiskError ? { reasonCode: error.reasonCode } : {}), message: `加仓失败: ${error.message}`,orderIntentId:additionIntentId };
   } finally { release(); await admission?.release(); }
 }
 

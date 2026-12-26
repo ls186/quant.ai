@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, ConditionalRiskError, type ConditionalReader } from "../services/conditionalRisk";
 import type { Client } from "@libsql/client";
 import { quantEnvironment } from "../quant/environment";
 import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
@@ -22,7 +23,9 @@ export interface TradingStartupCheckIssue {
 }
 
 export interface TradingStartupCheckResult {
+	/** Position reconciliation remains independent so a halt cannot disable exits. */
 	ok: boolean;
+	riskIncrease: { allowed: boolean; reasonCode: ConditionalRiskError["reasonCode"] | "risk_increase_unknown" | "account_safety_blocked" | "trade_state_inconsistent" | null };
 	checkedAt: string;
 	exchangeOpenPositions: number;
 	localOpenPositions: number;
@@ -40,7 +43,7 @@ interface PositionGroup {
 
 type PositionRow = Record<string, unknown>;
 
-interface ExchangeClientLike {
+interface ExchangeClientLike extends ConditionalReader {
 	getPositions(
 		retries?: number,
 		options?: { forceRefresh?: boolean },
@@ -272,7 +275,17 @@ export async function runTradingStartupCheck(params: {
 		});
 	}
 
+	let reasonCode: TradingStartupCheckResult["riskIncrease"]["reasonCode"] = null;
+	try {
+		await assertConditionalRiskClear(params.dbClient, params.exchangeClient);
+		if ((await params.dbClient.execute("SELECT 1 FROM system_config WHERE key='safety:account_halt'")).rows.length)
+			reasonCode = "account_safety_blocked";
+		else if (issues.length) reasonCode = "trade_state_inconsistent";
+	} catch (error) {
+		reasonCode = error instanceof ConditionalRiskError ? error.reasonCode : "risk_increase_unknown";
+	}
 	return {
+		riskIncrease: { allowed: !reasonCode, reasonCode },
 		ok: issues.length === 0,
 		checkedAt: new Date().toISOString(),
 		exchangeOpenPositions: exchangeOpen.size,
@@ -295,9 +308,10 @@ export function getLatestTradingStartupCheckResult(): TradingStartupCheckResult 
 export function logTradingStartupCheckResult(
 	result: TradingStartupCheckResult,
 ): void {
+	if (!result.riskIncrease.allowed) logger.warn(`启动自检禁止增险: ${result.riskIncrease.reasonCode}`);
 	if (result.ok) {
 		logger.info(
-			`交易启动自检通过: 交易所持仓=${result.exchangeOpenPositions}, 本地持仓=${result.localOpenPositions}`,
+			`持仓对账通过: 交易所持仓=${result.exchangeOpenPositions}, 本地持仓=${result.localOpenPositions}`,
 		);
 		return;
 	}

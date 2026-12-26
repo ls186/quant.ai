@@ -93,6 +93,7 @@ async function check(scenario: (typeof scenarios)[number]) {
 			submitQuantOrder(
 				db,
 				{
+					getOpenConditionalOrders: async () => [],
 					placeOrder: async (request) => {
 						await checkOrderBeforeSend(request.beforeSend);
 						sends++;

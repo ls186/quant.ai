@@ -36,6 +36,7 @@ let sends = 0;
 let hits = 0;
 const fail = () => { hits++; throw Error("offline read failure"); };
 const client: any = {
+  getOpenConditionalOrders: async () => [],
   getFuturesAccount: async () => {
     if (fault === "account") return fail();
     if (fault === "hex") { hits++; return { ...account, total: "0x3e8" }; }

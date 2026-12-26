@@ -1972,6 +1972,7 @@ export class OkxClient {
           pending.push(row);
         }
         if (rows.length < 100) break;
+        if (page === 49 || rows.length > 100) throw new Error("OKX 条件单列表不完整");
         after = exchangeIdentifier(rows.at(-1)?.algoId);
       }
     }

@@ -617,7 +617,7 @@ if (emergency) {
 					left: 1,
 				}),
 			});
-			for (const kind of ["read", "valuation"]) {
+			for (const kind of ["read", "valuation", "conditional"]) {
 				const bad = await capturePortfolio({
 					db, client: gtxClient, ...gtxCfg, cycle: "gtx-fault-" + kind,
 					allowed: ["BTC", "ETH", "SOL"], risk: gtxRisk,
@@ -627,8 +627,15 @@ if (emergency) {
 				plan.choices.find(c => c.action === "select")!.execution = "gtx";
 				job.options.epoch = bad.epoch;
 				job.options.cycle = bad.cycle;
+				let atTransport = false;
 				const faulty = Object.assign(Object.create(gtxClient), {
+					getOpenConditionalOrders: async () => atTransport ? [{ algoId: "801", symbol: "SOLUSDT", reduceOnly: true }] : [],
+					placeOrder: async (request: any) => {
+						atTransport = true;
+						return gtxClient.placeOrder(request);
+					},
 					getPositions: async () => {
+						if (kind === "conditional") return [];
 						if (kind === "read") throw Error("private adapter response");
 						return [{ contract: "BNB_USDT", size: "0.06", positionSide: "LONG" }];
 					},
@@ -641,6 +648,22 @@ if (emergency) {
 						execute: (snapshot, v) => executePortfolio(db, faulty, snapshot, v, async () => {}, gtxRisk),
 					}),
 				);
+				if (kind === "conditional") {
+					assert(atTransport);
+					assert.equal(denied.reasonCode, "conditional_without_position", JSON.stringify(denied));
+					await recoverPortfolio(db, gtxClient);
+					await recoverPortfolio(db, gtxClient);
+					const released = await db.execute({
+						sql: `SELECT r.status,r.remaining,o.status AS resting_status,o.order_id,o.cancel_reason
+							FROM account_risk_reservations r JOIN llm_resting_orders o ON o.id=r.id
+							WHERE r.cycle_id=?`,
+						args: [bad.snapshotId],
+					});
+					assert.deepEqual(released.rows.map(r => [r.status,r.remaining,r.resting_status,r.order_id,r.cancel_reason]),
+						[["released", 0, "failed", null, "conditional_without_position"]]);
+					assert.equal(restingSubmitted, 0);
+					continue;
+				}
 				assert.equal(denied.reasonCode, "cross_engine_positions_read_failed", JSON.stringify(denied));
 				const rows = (await db.execute({
 					sql: `SELECT r.status,r.remaining,a.receipt,a.status AS action_status FROM account_risk_reservations r

@@ -73,7 +73,7 @@ try {
       },
     });
     await assert.rejects(
-      () => submitQuantOrder(jdb, { placeOrder: async (req: any) => { await req.beforeSend?.(); return { id: "never" }; } }, expiredId),
+      () => submitQuantOrder(jdb, { getOpenConditionalOrders: async () => [], placeOrder: async (req: any) => { await req.beforeSend?.(); return { id: "never" }; } }, expiredId),
       (err: unknown) => err instanceof OrderNotSubmittedError,
     );
     assert.equal(

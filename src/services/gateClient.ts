@@ -795,13 +795,14 @@ export class GateClient {
       if (!Array.isArray(rows)) throw new Error("Gate 条件单列表格式异常");
       for (const row of rows) {
         const id = exchangeIdentifier(row.id_string ?? row.idString ?? row.id);
-        if (seen.has(id)) continue;
+        if (seen.has(id)) throw new Error("Gate 条件单分页重复");
         seen.add(id);
         out.push(row);
       }
-      if (rows.length < 100) break;
+      if (rows.length < 100) return out;
+      if (rows.length > 100) throw new Error("Gate 条件单分页超限");
     }
-    return out;
+    throw new Error("Gate 条件单列表不完整");
   }
 
   async placeNativeTakeProfit(contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string): Promise<string> {

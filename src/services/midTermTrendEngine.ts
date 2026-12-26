@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { midTermEntryBudget } from "./midTermEntryBudget";
 import { assertFreshMidTermEntry, readMidTermOpeningFills } from "./midTermEntryGuard";
@@ -1604,6 +1605,7 @@ export async function executeMidTerm4hKeltnerEntry(
     await admission.check();
     const { account } = await readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount()));
     await assertAccountRiskIncreaseAllowed(db, async () => account);
+    await assertConditionalRiskClear(db, client);
     const quoteRequestedAt = Date.now();
     const [contractInfo, book, livePositions, activeResting] = await Promise.all([
       client.getContractInfo(contract),
@@ -1731,7 +1733,7 @@ export async function executeMidTerm4hKeltnerEntry(
     };
     return { ...await settleKeltnerEntry(db, client, intent, managed.orderId, managed.filledSize, releaseExecOnce), entryTiming };
   } catch (err: any) {
-    if (err instanceof CryptoRiskReadError) return { success: false, reasonCode: err.reasonCode, message: err.message };
+    if (err instanceof CryptoRiskReadError || err instanceof ConditionalRiskError) return { success: false, reasonCode: err.reasonCode, message: err.message };
     if (intentId && (await pendingQuantOrders(db,symbol)).some(row=>row.client_order_id===intentId)) {
       await latchAccountHalt(db,`unknown_open_order:${symbol}:${intentId}`);
       return {success:false,intentId,reasonCode:"receipt_pending",message:"4H IOC 成交待核验，禁止重复提交"};

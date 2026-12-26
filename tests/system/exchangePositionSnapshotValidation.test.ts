@@ -1638,6 +1638,7 @@ async function main() {
             orderSizeMax: 1000, marketOrderSizeMax: 1000, priceTick: 0.01, minNotional: 5,
           }),
           getOrderBook: async () => ({ bids: [{ p: 99.99, s: 10000 }], asks: [{ p: 100, s: 10000 }] }),
+          getOpenConditionalOrders: async () => [],
           setLeverage: async () => ({ leverage: "2" }),
           placeOrder: async (req: any) => {
             await req.beforeSend?.();

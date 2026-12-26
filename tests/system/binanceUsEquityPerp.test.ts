@@ -156,6 +156,7 @@ try {
 	let failNextStop = false;
 
 	const execClient: any = {
+		getOpenConditionalOrders: async () => [],
 		getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "1000" }),
 		getPendingOrderRisk: async () => [
 			// Known crypto 4H resting order: must NOT block US equity open!

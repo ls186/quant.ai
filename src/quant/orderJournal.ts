@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, type ConditionalReader } from "../services/conditionalRisk";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
 import {discoveryLink,trackOrder} from "../marketDiscovery/journal";
@@ -261,7 +262,7 @@ export async function updateQuantOrder(db: Client, id: string, status: QuantOrde
 }
 
 /** A retry may query this intent, but must never call placeOrder again. Caller owns the symbol action lock. */
-export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient, "placeOrder">, id: string,
+export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient, "placeOrder"> & ConditionalReader, id: string,
   beforeSubmit?: () => void | Promise<void>, beforeTransport?: () => void | Promise<void>) {
   const row = (await db.execute({ sql: "SELECT * FROM quant_order_intents WHERE client_order_id=?", args: [id] })).rows[0] as unknown as QuantOrderIntent;
   if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
@@ -286,7 +287,11 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         !(Number.isFinite(exit.submitBefore) && Date.now() < exit.submitBefore!))
       throw new OrderNotSubmittedError("验证单净利盘口已过期，等待重新核验");
   };
-  try { await linkManualReceipt(id); await checkSubmission(); }
+  try {
+    await linkManualReceipt(id);
+    await checkSubmission();
+    if (row.action === "open") await assertConditionalRiskClear(db, client);
+  }
   catch (error) {
     // This caller has not claimed submission. Another process may have advanced
     // the intent after our read; never relabel its dispatched order as unsent.
@@ -355,6 +360,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       }
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
+        await assertConditionalRiskClear(db, client);
         await assertEntryAuthorized(row.symbol);
         // The asynchronous admission/transport callbacks may outlive the binding.
         await checkOwner();

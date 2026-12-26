@@ -46,7 +46,7 @@ for (const action of ["open", "close"] as const) {
       if (scenario === "missing") await remove();
       if (scenario === "conflict") await journal.execute("UPDATE system_config SET value=json_set(value,'$.account','other') WHERE key='safety:execution_environment'");
       let sends = 0;
-      const submit = submitQuantOrder(journal, { placeOrder: async request => {
+      const submit = submitQuantOrder(journal, { getOpenConditionalOrders: async () => [], placeOrder: async request => {
         await request.beforeSend!();
         sends++;
         return { id: "123" };
@@ -112,16 +112,36 @@ for (const retry of [false, true]) {
   }
 }
 
+// A definitive first rejection never authorizes a second attempt with changed conditionals.
+const retryId = await prepareQuantOrder(db, {
+  execution: "testnet", symbol: "BTC", action: "open", request: { contract: "BTC_USDT", size: 1 },
+  context: { signal: { expiresAt: Date.now() + 60000 }, config: {}, intentNote: "fixture" } as any,
+});
+let attempts = 0;
+await assert.rejects(submitQuantOrder(db, {
+  getOpenConditionalOrders: async () => attempts ? [{ algoId: "801" }] : [],
+  getPositions: async () => [],
+  placeOrder: async request => {
+    await request.beforeSend!();
+    attempts++;
+    await request.beforeSend!();
+    attempts++;
+    return { id: "never" };
+  },
+}, retryId), /conditional_without_position/);
+assert.equal(attempts, 1);
+assert.equal((await db.execute({sql:"SELECT status FROM quant_order_intents WHERE client_order_id=?",args:[retryId]})).rows[0].status, "aborted");
+
 const open = await prepareQuantOrder(db, {
   execution: "testnet", symbol: "BTC", action: "open", request: { contract: "BTC_USDT", size: 1 },
   context: { signal: { expiresAt: Date.now() + 60000 }, config: {}, intentNote: "fixture" } as any,
 });
-await assert.rejects(submitQuantOrder(db, { placeOrder: async request => {
+await assert.rejects(submitQuantOrder(db, { getOpenConditionalOrders: async () => [], placeOrder: async request => {
   await db.execute("INSERT INTO system_config(key,value,updated_at) VALUES('runtime:SYMBOL_BLACKLIST','BTC',datetime('now'))");
   await request.beforeSend!();
   throw Error("revoked order reached transport");
 } }, open), /explicit_deny/);
-assert.equal((await db.execute("SELECT status FROM quant_order_intents")).rows[0].status, "aborted");
+assert.equal((await db.execute({sql:"SELECT status FROM quant_order_intents WHERE client_order_id=?",args:[open]})).rows[0].status, "aborted");
 const close = await prepareQuantOrder(db, {
   execution: "testnet", symbol: "BTC", action: "close", request: { contract: "BTC_USDT", size: -1, reduceOnly: true },
   context: { position: { position_uid: "fixture" } },

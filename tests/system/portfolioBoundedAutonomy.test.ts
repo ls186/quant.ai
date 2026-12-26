@@ -393,6 +393,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
   const stops = mockNativeStops("stop-1");
   let injected=false, adding=false, addQuotes=0, failRead=scenario==="read-failure";
   const client: any = {
+    getOpenConditionalOrders: async () => [],
     ...stops,
     // The successful tightening scenario requires exchange-side atomic amendment.
     amendProtectiveStop: async (contract: string, _id: string, side: "long" | "short", price: number) =>

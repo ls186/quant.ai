@@ -105,7 +105,7 @@ try {
         request: { contract: "ETH_USDT", size: 1, price: 99.95, tif: "gtx" },
         context: { signal: admitted, config, intentNote: "offline", entryEstimate: scenario === "missing" ? undefined : refreshed },
       });
-      const submit = () => submitQuantOrder(db, { placeOrder: async request => {
+      const submit = () => submitQuantOrder(db, { getOpenConditionalOrders: async () => [], placeOrder: async request => {
         await checkOrderBeforeSend(request.beforeSend);
         sends++;
         return { id: "fixture" };

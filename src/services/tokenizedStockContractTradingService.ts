@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
 import {US_EQUITY_CRYPTO_PROXY_BASES,US_EQUITY_IBS_CORE_BASES} from "./usEquityThreeEngines";
@@ -1834,6 +1835,7 @@ export async function executeTokenizedStockContractOpen(
     }
     const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
     await assertTokenizedAccountSafety(client, input.marginUsdt);
+    await assertConditionalRiskClear(dbClient, client);
     if (!hasPosition) {
       assertQuantEnvironment(environment.network, environment.id);
       await withRuntimeConfigSnapshot(() => assertTokenizedExecutionMode(environment), dbClient);
@@ -1877,6 +1879,7 @@ export async function executeTokenizedStockContractOpen(
         await assertTokenizedAccountSafety(client, input.marginUsdt);
       }
 
+      if (attempt > 0) await assertConditionalRiskClear(dbClient, client);
       checkWindow(attemptMarkStartedAt, attemptTrusted.market);
       const iocPlan = computeUsEquityProtectedIocPlan({
         side: input.side,
@@ -1939,6 +1942,7 @@ export async function executeTokenizedStockContractOpen(
         await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
         await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
         await assertTokenizedAccountSafety(client, input.marginUsdt);
+        await assertConditionalRiskClear(dbClient, client);
         await assertRuntimeConfigSnapshot(digest, dbClient);
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
@@ -3757,6 +3761,7 @@ export async function placeTokenizedStockRestingOrder(
 				if (ao.id) allowedRestingIds.add(String(ao.id));
 			}
 			await assertPendingOrdersReduceOnly(client as any, allowedRestingIds);
+			await assertConditionalRiskClear(dbClient, client);
 		}
 
 		const quantity = floorOrderQuantity(
@@ -3911,6 +3916,7 @@ export async function placeTokenizedStockRestingOrder(
 			await assertTokenizedAccountSafety(client, notionalUsdt / leverage);
 			await assertRuntimeConfigSnapshot(digest, dbClient);
 			await assertEntryAuthorized(normalized.symbol, execMode);
+			await assertConditionalRiskClear(dbClient, client);
 			checkWindow();
 		};
 		try {
@@ -3999,7 +4005,7 @@ export async function placeTokenizedStockRestingOrder(
 					message: `挂单价 ${alignedLimit} 将立即吃单被币安 Post-Only(-5022) 拒绝，未成交；保持观望不追单。`,
 				};
 			}
-			if (error instanceof OrderNotSubmittedError && /^equity_[a-z_]+$/.test(rawMsg))
+			if (error instanceof OrderNotSubmittedError && /^(equity|conditional)_[a-z_]+$/.test(rawMsg))
 				return { success: false, reasonCode: rawMsg, message: rawMsg };
 			if (/code -4411|TradFi-Perps agreement/i.test(rawMsg)) {
 				return {
@@ -4739,6 +4745,7 @@ export async function executeTokenizedStockPositionAdd(
 					admission = await acquireAdmission(dbClient, "equity_perp");
 					await assertTokenizedAccountSafety(client, p.exactAddMargin);
 					await assertEntryAuthorized(position.symbol, executionMode);
+					await assertConditionalRiskClear(dbClient, client);
 					const signedSize = position.side === "long" ? p.addQty : -p.addQty;
 					await assertTokenizedAccountPermission();
 					await verifyTokenizedExchangePosition(client, position.contract, environment, position.leverage);
@@ -4762,6 +4769,7 @@ export async function executeTokenizedStockPositionAdd(
 						await assertTokenizedAccountPermission();
 						await assertTokenizedAccountSafety(client, p.exactAddMargin);
 						await assertEntryAuthorized(position.symbol, executionMode);
+						await assertConditionalRiskClear(dbClient, client);
 						assertQuantEnvironment(executionMode, environment.id);
 					});
 					const status = await recoverTokenizedOrder(intent, client);

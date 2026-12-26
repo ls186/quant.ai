@@ -1,3 +1,4 @@
+import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, CryptoRiskReadError } from "./cryptoRiskReads";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
@@ -916,6 +917,7 @@ export async function executeCryptoPositionAdd(
     };
     const accountSnapshot = await verify();
     const pool = await freezePositionPoolSnapshot(db,client,await poolPositions(db,p.symbol,p.side));
+    await assertConditionalRiskClear(db, client);
     const member=pool.members.find(m=>m.positionUid===params.positionUid);
     if (!member || member.quantity!==p.currentQty || member.leverage!==p.leverage)
       return {success:false,message:"仓位已变化，请重新预览"};
@@ -972,7 +974,7 @@ export async function executeCryptoPositionAdd(
       mergedQty:fill.followingFullExit?undefined:fill.nextQuantity,mergedEntry:fill.nextEntry,nativeSynced,
       message:`${partial?"部分成交":"已加仓"} ${p.symbol} ${fill.quantity} @ ${fill.price}${nativeSynced?"":"（请检查原生止损）"}`};
   } catch (error) {
-    if (error instanceof CryptoRiskReadError) return { success: false, reasonCode: error.reasonCode, message: error.message };
+    if (error instanceof CryptoRiskReadError || error instanceof ConditionalRiskError) return { success: false, reasonCode: error.reasonCode, message: error.message };
     if (!intentId) throw error;
     const intent=(await pendingQuantOrders(db,p.symbol)).find(r=>r.client_order_id===intentId);
     if (!intent) throw error;

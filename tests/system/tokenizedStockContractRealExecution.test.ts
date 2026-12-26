@@ -36,6 +36,7 @@ const detail = (order: {id: string; request: Request}) => ({
 });
 const client = {
   getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "1000" }),
+  getOpenConditionalOrders: async () => [],
   getPendingOrderRisk: async () => [],
   getPositions: async () => exchangeQuantity ? [{ contract: "SPAX_USDT", size: exchangeQuantity, positionSide: "LONG", leverage: 2 }] : [],
   getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.001, orderSizeMin: 0.001, marketOrderSizeMax: 100 }),
