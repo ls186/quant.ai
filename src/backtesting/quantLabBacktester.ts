@@ -1,3 +1,4 @@
+import { createReplayMargin, requestedLimits, runtimeReplayLimits, type ReplayLimits } from "./quantLabMargin";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -31,7 +32,7 @@ import {
 export type QuantLabStrategyId = "midterm_4h_dual_trend" | "midterm_4h_ema20_gtx" | "range_reversion_15m_gtx";
 export type PostTp1StopMode = "breakeven" | "keep_initial" | "half_risk";
 
-export interface QuantLabBacktestConfig {
+export interface QuantLabBacktestConfig extends ReplayLimits {
   strategy: QuantLabStrategyId;
   symbols: string[];
   days: number;
@@ -59,6 +60,7 @@ export interface QuantLabBacktestConfig {
   fundingFilterMode?: FundingCrowdingMode;
   applyRealFunding?: boolean;
   // 15m range reversion parameters
+  leverage?: number;
   maxHourAdx?: number;
   rsi14Oversold?: number;
   rsi7Oversold?: number;
@@ -180,6 +182,8 @@ export interface QuantLabBacktestResult {
     longPnlUsdt: number;
     shortTrades: number;
     shortPnlUsdt: number;
+    grossMarginLimitPct?: number;
+    maxAdmissionMarginPct?: number;
     maxGrossMarginPct?: number;
     marginCapSkippedCount?: number;
     tripleBarrier?: TripleBarrierSummary;
@@ -353,6 +357,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
     const defaultFolds = days >= 600 ? 6 : days >= 300 ? 4 : 3;
     const isDual = strategy === "midterm_4h_dual_trend";
     return {
+      ...requestedLimits(input),
       strategy,
       symbols: normalizeSymbols(input.symbols, DEFAULT_4H_SYMBOLS),
       days,
@@ -389,6 +394,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
 
   const days = Math.round(clamp(input.days, 15, 90, 60));
   return {
+    ...requestedLimits(input),
     strategy,
     symbols: normalizeSymbols(input.symbols, DEFAULT_15M_SYMBOLS),
     days,
@@ -396,6 +402,7 @@ export function validateQuantLabConfig(input: Partial<QuantLabBacktestConfig> = 
     riskPercent: Number(clamp(input.riskPercent, 0.2, 2.0, 1.0).toFixed(2)),
     maxConcurrent: Math.round(clamp(input.maxConcurrent, 1, 5, 3)),
     folds: Math.round(clamp(input.folds, 2, 5, 3)),
+    leverage: Math.floor(clamp(input.leverage, 1, 2, 2)),
     maxHourAdx: Number(clamp(input.maxHourAdx, 12, 35, 22).toFixed(1)),
     rsi14Oversold: Number(clamp(input.rsi14Oversold, 15, 40, 26).toFixed(1)),
     rsi7Oversold: Number(clamp(input.rsi7Oversold, 0, 35, 14).toFixed(1)),
@@ -476,7 +483,7 @@ async function fetchBinanceKlinesRange(
     if (!Array.isArray(raw) || raw.length === 0) break;
     for (const k of raw) {
       const t = Number(k[0]);
-      if (t >= startMs && t <= endMs) {
+      if (t >= startMs && t + stepMs <= endMs) {
         out.push({
           t,
           o: Number(k[1]),
@@ -505,12 +512,14 @@ async function loadCachedBars(
   endMs: number,
   customLoader?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>,
 ): Promise<{ bars: OhlcvBar[]; fromCache: boolean }> {
+  const step = interval === "1h" ? HOUR_MS : MIN15_MS;
+  const inRange = (b: OhlcvBar) => b.t >= startMs && b.t + step <= endMs;
   if (customLoader) {
-    return { bars: await customLoader(symbol, interval, startMs, endMs), fromCache: false };
+    return { bars: (await customLoader(symbol, interval, startMs, endMs)).filter(inRange), fromCache: false };
   }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   const endpoints = resolveQuantLabBinanceEndpoints();
-  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}_${endpoints.cacheSuffix}.json`);
+  const cacheFile = path.join(CACHE_DIR, `${symbol}_${interval}_${endpoints.cacheSuffix}_closed.json`);
   let cached: OhlcvBar[] = [];
   try {
     if (fs.existsSync(cacheFile)) {
@@ -526,7 +535,7 @@ async function loadCachedBars(
   const hasEnd = cached.length > 0 && cached[cached.length - 1].t >= endMs - freshToleranceMs;
 
   if (hasStart && hasEnd) {
-    return { bars: cached.filter((b) => b.t >= startMs && b.t <= endMs), fromCache: true };
+    return { bars: cached.filter(inRange), fromCache: true };
   }
 
   const fetched = await fetchBinanceKlinesRange(symbol, interval, startMs, endMs);
@@ -539,7 +548,7 @@ async function loadCachedBars(
   } catch {
     // Non-fatal cache write failure
   }
-  return { bars: all.filter((b) => b.t >= startMs && b.t <= endMs), fromCache: false };
+  return { bars: all.filter(inRange), fromCache: false };
 }
 
 async function fetchBinanceFundingRange(symbol: string, startMs: number, endMs: number): Promise<FundingRatePoint[]> {
@@ -601,24 +610,36 @@ async function loadCachedFundingRates(
   }
 }
 
-function aggregateBars(bars: OhlcvBar[], bucketMs: number): OhlcvBar[] {
+// Pre-window history seeds indicators only. Never expose an unfinished candle to a runner.
+function closedSeries(source: Map<string, OhlcvBar[]>, step: number, end: number) {
+  const result = new Map<string, OhlcvBar[]>();
+  for (const [sym, bars] of source) {
+    result.set(sym, bars.filter(b => b.t + step <= end).sort((a, b) => a.t - b.t));
+  }
+  return result;
+}
+
+function aggregateBars(bars: OhlcvBar[], bucketMs: number, step: number): OhlcvBar[] {
   const out: OhlcvBar[] = [];
   let cur: OhlcvBar | null = null;
   let curBucket = -1;
+  let count = 0;
   for (const b of bars) {
     const bucket = Math.floor(b.t / bucketMs) * bucketMs;
     if (bucket !== curBucket) {
-      if (cur) out.push(cur);
+      if (cur && count * step === bucketMs) out.push(cur);
       curBucket = bucket;
+      count = b.t === bucket ? 1 : 0;
       cur = { t: bucket, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v };
     } else if (cur) {
+      count = b.t === bucket + count * step ? count + 1 : 0;
       if (b.h > cur.h) cur.h = b.h;
       if (b.l < cur.l) cur.l = b.l;
       cur.c = b.c;
       cur.v += b.v;
     }
   }
-  if (cur) out.push(cur);
+  if (cur && count * step === bucketMs) out.push(cur);
   return out;
 }
 
@@ -774,7 +795,7 @@ function finalizeMetrics(
     }
     const fNet = fGp - fGl;
     if (fNet > 0) positiveFolds++;
-    const fBtcBars = btcBars.filter((b) => b.t >= fStart && b.t <= fEnd);
+    const fBtcBars = btcBars.filter((b) => b.t >= fStart && b.t + (meta.interval === "1h" ? HOUR_MS : MIN15_MS) <= fEnd);
     const btcRet =
       fBtcBars.length >= 2 && fBtcBars[0].o > 0
         ? ((fBtcBars[fBtcBars.length - 1].c - fBtcBars[0].o) / fBtcBars[0].o) * 100
@@ -819,7 +840,7 @@ function finalizeMetrics(
     }))
     .sort((a, b) => b.netPnlUsdt - a.netPnlUsdt);
 
-  const windowBtcBars = btcBars.filter((b) => b.t >= windowStartMs && b.t <= windowEndMs);
+  const windowBtcBars = btcBars.filter((b) => b.t >= windowStartMs && b.t < windowEndMs);
   const btcReturnPct =
     windowBtcBars.length >= 2 && windowBtcBars[0].o > 0
       ? ((windowBtcBars[windowBtcBars.length - 1].c - windowBtcBars[0].o) / windowBtcBars[0].o) * 100
@@ -926,14 +947,15 @@ function createMidTerm4hRunner(
   entryUniverse?: (barClose: number) => ReadonlySet<string>,
   evalCache?: QuantLab4hEvalCache,
 ) {
+  bars1hBySymbol = closedSeries(bars1hBySymbol, HOUR_MS, windowEndMs);
   const isDual = config.strategy === "midterm_4h_dual_trend";
   const applyFunding = Boolean(config.applyRealFunding);
   const fundingFilterMode = normalizeFundingCrowdingMode(config.fundingFilterMode, isDual ? "z_block" : "off");
   const maxSameSide = config.maxSameSide ?? config.maxConcurrent;
 
   const btc1h = bars1hBySymbol.get("BTC") || [];
-  const btc4h = aggregateBars(btc1h, FOUR_H_MS);
-  const btc1d = aggregateBars(btc1h, DAY_MS);
+  const btc4h = aggregateBars(btc1h, FOUR_H_MS, HOUR_MS);
+  const btc1d = aggregateBars(btc1h, DAY_MS, HOUR_MS);
   const bars4hBySymbol = new Map<string, OhlcvBar[]>();
   const atr4hBySymbol = new Map<string, number[]>();
   const bars1hMapBySymbol = new Map<string, Map<number, OhlcvBar>>();
@@ -946,14 +968,14 @@ function createMidTerm4hRunner(
   const allHours = new Set<number>();
   for (const sym of config.symbols) {
     const h1 = bars1hBySymbol.get(sym) || [];
-    const b4 = aggregateBars(h1, FOUR_H_MS);
+    const b4 = aggregateBars(h1, FOUR_H_MS, HOUR_MS);
     bars4hBySymbol.set(sym, b4);
     atr4hBySymbol.set(sym, computeAtrSeries(b4, 14));
-    fundingMaps.set(sym, buildCausalFundingMaps(fundingBySymbol.get(sym) || []));
+    fundingMaps.set(sym, buildCausalFundingMaps((fundingBySymbol.get(sym) || []).filter(row => row.t < windowEndMs)));
     const m = new Map<number, OhlcvBar>();
     for (const b of h1) {
       m.set(b.t, b);
-      if (b.t >= windowStartMs && b.t <= windowEndMs) allHours.add(b.t);
+      if (b.t >= windowStartMs && b.t < windowEndMs) allHours.add(b.t);
     }
     bars1hMapBySymbol.set(sym, m);
   }
@@ -1022,26 +1044,8 @@ function createMidTerm4hRunner(
     for (const p of pendingOrders.values()) if (p.side === s) c++;
     return c;
   };
-  const MAX_GROSS_MARGIN_PCT = 0.90;
-  let maxGrossMarginPct = 0;
+  const margin = createReplayMargin(config, () => equity, openPositions, pendingOrders);
   let marginCapSkippedCount = 0;
-  const usedMarginUsdt = (includePending: boolean) => {
-    let m = 0;
-    for (const p of openPositions.values()) {
-      m += (p.notional * p.remFrac) / Math.max(1, p.leverage);
-    }
-    if (includePending) {
-      for (const o of pendingOrders.values()) {
-        m += o.notional / Math.max(1, o.leverage);
-      }
-    }
-    return m;
-  };
-  const recordMarginPeak = () => {
-    if (equity <= 0) return;
-    const pct = (usedMarginUsdt(false) / equity) * 100;
-    if (Number.isFinite(pct) && pct > maxGrossMarginPct) maxGrossMarginPct = pct;
-  };
 
   const stepAt = (t: number) => {
     // 1. Apply 8h real funding cashflow + manage open positions at 1H resolution
@@ -1088,6 +1092,7 @@ function createMidTerm4hRunner(
           partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
+        margin.record();
         continue;
       }
 
@@ -1142,6 +1147,7 @@ function createMidTerm4hRunner(
           partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
+        margin.record();
         continue;
       }
 
@@ -1170,6 +1176,7 @@ function createMidTerm4hRunner(
           partialTaken: pos.partialTaken,
         });
         openPositions.delete(sym);
+        margin.record();
         continue;
       }
 
@@ -1200,25 +1207,25 @@ function createMidTerm4hRunner(
       }
     }
 
+    for (const [sym, order] of pendingOrders) {
+      if (t >= order.expiresAt) pendingOrders.delete(sym);
+    }
     // 2. Check pending GTX limit fills / expirations at 1H resolution
     for (const [sym, ord] of [...pendingOrders.entries()]) {
-      if (t >= ord.expiresAt) {
-        pendingOrders.delete(sym);
-        continue;
-      }
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = ord.side === "long";
       const filled = isLong ? bar.l <= ord.limitPrice : bar.h >= ord.limitPrice;
       if (filled) {
+        pendingOrders.delete(sym); // Replace only this reservation with the fill.
         if (equity > 0 && openPositions.size < config.maxConcurrent && !openPositions.has(sym)) {
-          if (!isDual || sideCount(ord.side) <= maxSameSide) {
-            const availMargin = Math.max(0, equity * MAX_GROSS_MARGIN_PCT - usedMarginUsdt(false));
-            const maxFillNotional = availMargin * Math.max(1, ord.leverage);
+          if (!isDual || sideCount(ord.side) < maxSameSide) {
+            const maxFillNotional = margin.budget(ord.side, ord.leverage).notional;
             const fillNotional = Math.min(ord.notional, maxFillNotional);
             if (fillNotional < 5) {
               marginCapSkippedCount++;
             } else {
+              margin.record(fillNotional / ord.leverage);
               const instantSl = isLong ? bar.l <= ord.stopLoss : bar.h >= ord.stopLoss;
               if (instantSl) {
                 // 保守盘中路径：挂单成交后同根 1H K 线击穿止损，按止损出场记入亏损（禁止静默删单抹除最坏插针）
@@ -1229,6 +1236,7 @@ function createMidTerm4hRunner(
                 const pnl = fillNotional * (grossRet - feeMakerSlRoundTrip);
                 const netRet = fillNotional > 0 ? pnl / fillNotional : 0;
                 equity += pnl;
+                margin.record();
                 trades.push({
                   symbol: sym,
                   side: ord.side,
@@ -1269,12 +1277,11 @@ function createMidTerm4hRunner(
                   trailAtrMult: 0,
                   maxHoldMs: maxHoldMsEma20,
                 });
-                recordMarginPeak();
+                margin.marks.set(sym, ord.limitPrice);
               }
             }
           }
         }
-        pendingOrders.delete(sym);
       }
     }
 
@@ -1302,6 +1309,7 @@ function createMidTerm4hRunner(
       const eligible = entryUniverse?.(t);
       for (const sym of config.symbols) {
         if (eligible && !eligible.has(sym)) continue;
+        if (!bars1hMapBySymbol.get(sym)?.has(t)) continue;
         if (openPositions.has(sym) || pendingOrders.has(sym)) continue;
         if (!isDual && openPositions.size + pendingOrders.size >= config.maxConcurrent) break;
 
@@ -1364,14 +1372,16 @@ function createMidTerm4hRunner(
                 exec: () => {
                   if (equity <= 0 || sideCount(setupSnap.side!) >= maxSameSide) return;
                   const lev = setupSnap.recommendedLeverage ?? 2;
-                  const riskBudget = Math.max(0, equity) * ((config.riskPercent * frDec.riskScale) / 100);
-                  const availMargin = Math.max(0, equity * MAX_GROSS_MARGIN_PCT - usedMarginUsdt(true));
-                  const maxNotional = Math.min(Math.max(0, equity) * 0.30, availMargin * Math.max(1, lev));
+                  const room = margin.budget(setupSnap.side!, lev);
+                  const riskBudget = room.equity * ((config.riskPercent * frDec.riskScale) / 100);
+                  const maxNotional = Math.min(room.equity * 0.30, room.notional);
                   const notional = Math.min(maxNotional, riskBudget / (setupSnap.stopPct! + 0.0014));
                   if (notional < 5) {
-                    if (availMargin * Math.max(1, lev) < 5) marginCapSkippedCount++;
+                    if (room.notional < 5) marginCapSkippedCount++;
                     return;
                   }
+                  margin.record(notional / lev);
+                  margin.marks.set(sym, setupSnap.closePrice!);
                   openPositions.set(sym, {
                     symbol: sym,
                     engine: "keltner",
@@ -1393,7 +1403,6 @@ function createMidTerm4hRunner(
                     trailAtrMult: setupSnap.trailAtrMult ?? 2.8,
                     maxHoldMs: maxHoldMsKeltner,
                   });
-                  recordMarginPeak();
                 },
               });
             }
@@ -1432,11 +1441,12 @@ function createMidTerm4hRunner(
               const placeEma = () => {
                 if (equity <= 0 || (isDual && sideCount(setupSnap.side!) >= maxSameSide)) return;
                 const lev = setupSnap.recommendedLeverage ?? 2;
-                const riskBudget = Math.max(0, equity) * ((config.riskPercent * frDec.riskScale) / 100);
-                const availMargin = Math.max(0, equity * MAX_GROSS_MARGIN_PCT - usedMarginUsdt(true));
-                const maxNotional = Math.min(Math.max(0, equity) * 0.30, availMargin * Math.max(1, lev));
+                const room = margin.budget(setupSnap.side!, lev);
+                const riskBudget = room.equity * ((config.riskPercent * frDec.riskScale) / 100);
+                const maxNotional = Math.min(room.equity * 0.30, room.notional);
                 const notional = Math.min(maxNotional, riskBudget / (setupSnap.stopPct! + 0.0012));
                 if (notional >= 5) {
+                  margin.record(notional / lev);
                   pendingOrders.set(sym, {
                     symbol: sym,
                     side: setupSnap.side!,
@@ -1448,7 +1458,7 @@ function createMidTerm4hRunner(
                     notional,
                     expiresAt: t + (config.ttlHours ?? 12) * HOUR_MS,
                   });
-                } else if (availMargin * Math.max(1, lev) < 5) {
+                } else if (room.notional < 5) {
                   marginCapSkippedCount++;
                 }
               };
@@ -1469,6 +1479,11 @@ function createMidTerm4hRunner(
 
       equityPoints.push({ t, equity });
     }
+    for (const sym of openPositions.keys()) {
+      const bar = bars1hMapBySymbol.get(sym)?.get(t);
+      if (bar) margin.marks.set(sym, bar.c);
+    }
+    margin.record();
   };
 
   const finish = (): QuantLabBacktestResult => {
@@ -1487,7 +1502,7 @@ function createMidTerm4hRunner(
         symbol: sym,
         side: pos.side,
         entryTime: pos.entryTime,
-        exitTime: lastBar.t,
+        exitTime: lastBar.t + HOUR_MS,
         entryPrice: Number(pos.entryPrice.toFixed(6)),
         exitPrice: Number(lastBar.c.toFixed(6)),
         stopLoss: Number(pos.stopLoss.toFixed(6)),
@@ -1533,11 +1548,11 @@ function createMidTerm4hRunner(
     }
     const tripleBarrierSummary = summarizeTripleBarrier(tbSamples);
 
-    const finalized = finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc1h, {
+    const finalized = finalizeMetrics({ ...config, ...margin.limits }, trades, equityPoints, windowStartMs, windowEndMs, btc1h, {
       interval: "1h",
       ...meta,
     });
-    finalized.summary.maxGrossMarginPct = Number(maxGrossMarginPct.toFixed(2));
+    Object.assign(finalized.summary, margin.summary());
     finalized.summary.marginCapSkippedCount = marginCapSkippedCount;
     if (tripleBarrierSummary) {
       finalized.summary.tripleBarrier = tripleBarrierSummary;
@@ -1629,14 +1644,15 @@ function createRange15mRunner(
   windowEndMs: number,
   meta: { cachedSymbols: number; fetchedSymbols: number; startedAt: number },
 ) {
+  bars15mBySymbol = closedSeries(bars15mBySymbol, MIN15_MS, windowEndMs);
   const btc15 = bars15mBySymbol.get("BTC") || [];
-  const btc1h = aggregateBars(btc15, HOUR_MS);
+  const btc1h = aggregateBars(btc15, HOUR_MS, MIN15_MS);
   const btc1hByTime = new Map<number, { adx: number; ret1hPct: number; ema20: number; ema50: number }>();
   if (btc1h.length >= 60) {
     const closes = btc1h.map((b) => b.c);
     const ema20 = computeEmaSeries(closes, 20);
     const ema50 = computeEmaSeries(closes, 50);
-    for (let i = 30; i < btc1h.length; i++) {
+    for (let i = 59; i < btc1h.length; i++) {
       const adx = computeWilderAdx14(btc1h.slice(Math.max(0, i - 39), i + 1));
       const prevC = btc1h[i - 1].c;
       const ret1hPct = prevC > 0 ? ((btc1h[i].c - prevC) / prevC) * 100 : 0;
@@ -1662,9 +1678,9 @@ function createRange15mRunner(
     const idxByTime = new Map<number, number>();
     bars.forEach((b, i) => {
       idxByTime.set(b.t, i);
-      if (b.t >= windowStartMs && b.t <= windowEndMs) timelineSet.add(b.t);
+      if (b.t >= windowStartMs && b.t < windowEndMs) timelineSet.add(b.t);
     });
-    const h1 = aggregateBars(bars, HOUR_MS);
+    const h1 = aggregateBars(bars, HOUR_MS, MIN15_MS);
     const h1Closes = h1.map((b) => b.c);
     // 与生产 src/quant/strategies.ts 对齐：使用 1H SMA20 / SMA50 判定趋势方向
     const h1Sma20 = computeSmaSeries(h1Closes, 20);
@@ -1689,6 +1705,7 @@ function createRange15mRunner(
   }
 
   const timeline = [...timelineSet].sort((a, b) => a - b);
+  const leverage = Math.floor(clamp(config.leverage, 1, 2, 2));
   const maxHourAdx = config.maxHourAdx ?? 22;
   const rsi14Oversold = config.rsi14Oversold ?? 26;
   const rsi14Overbought = 100 - rsi14Oversold;
@@ -1710,6 +1727,7 @@ function createRange15mRunner(
     stopLoss: number;
     takeProfit: number;
     notional: number;
+    leverage: number;
     expiresAt: number;
   }
 
@@ -1722,19 +1740,8 @@ function createRange15mRunner(
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
   const costMult = clamp(config.costMultiplier, 0.5, 5.0, 1.0);
   const feeRoundTrip = 0.0012 * costMult; // 12 bps Maker entry + Taker/Maker exit (scaled by costMultiplier)
-  const MAX_GROSS_MARGIN_PCT_15M = 0.90;
-  let maxGrossMarginPct15m = 0;
+  const margin = createReplayMargin(config, () => equity, openPositions);
   let marginCapSkippedCount15m = 0;
-  const usedMargin15m = () => {
-    let m = 0;
-    for (const p of openPositions.values()) m += p.notional / 2;
-    return m;
-  };
-  const recordMarginPeak15m = () => {
-    if (equity <= 0) return;
-    const pct = (usedMargin15m() / equity) * 100;
-    if (Number.isFinite(pct) && pct > maxGrossMarginPct15m) maxGrossMarginPct15m = pct;
-  };
 
   const stepIndex = (ti: number) => {
     const t = timeline[ti];
@@ -1764,7 +1771,7 @@ function createRange15mRunner(
           exitPrice: Number(exitPrice.toFixed(6)),
           stopLoss: Number(pos.stopLoss.toFixed(6)),
           takeProfit: Number(pos.takeProfit.toFixed(6)),
-          leverage: 2,
+          leverage: pos.leverage,
           notional: Number(pos.notional.toFixed(2)),
           pnlUsdt: Number(pnl.toFixed(3)),
           pnlPct: Number((netRet * 100).toFixed(2)),
@@ -1775,6 +1782,7 @@ function createRange15mRunner(
           slCooldownUntil.set(`${sym}:${pos.side}`, t + MIN15_MS + postSlCooldownMs);
         }
         openPositions.delete(sym);
+        margin.record();
       }
     }
 
@@ -1864,7 +1872,7 @@ function createRange15mRunner(
         }
       }
 
-      const leverage = 2;
+
       // 与生产 src/quant/strategies.ts 对齐：scalpFloorPriceCap = 0.03 / leverage 及高波动 0.5x 风险缩放
       const scalpFloorPriceCap = 0.03 / Math.max(1, leverage);
       const rangeStopCap = Math.max(0.01, Math.min(0.015, scalpFloorPriceCap));
@@ -1898,12 +1906,12 @@ function createRange15mRunner(
       const volRiskScale = isHighVol ? 0.5 : 1;
 
       if (equity <= 0) continue;
-      const riskBudget = Math.max(0, equity) * (config.riskPercent / 100) * volRiskScale;
-      const availMargin15m = Math.max(0, equity * MAX_GROSS_MARGIN_PCT_15M - usedMargin15m());
-      const maxNotional15m = Math.min(Math.max(0, equity) * 0.4, availMargin15m * leverage);
+      const room = margin.budget(side, leverage);
+      const riskBudget = room.equity * (config.riskPercent / 100) * volRiskScale;
+      const maxNotional15m = Math.min(room.equity * 0.4, room.notional);
       const notional = Math.min(maxNotional15m, riskBudget / (stopPct + feeRoundTrip));
       if (notional < 5) {
-        if (availMargin15m * leverage < 5) marginCapSkippedCount15m++;
+        if (room.notional < 5) marginCapSkippedCount15m++;
         continue;
       }
 
@@ -1911,12 +1919,14 @@ function createRange15mRunner(
       const takeProfit = side === "long" ? limitPrice * (1 + targetPct) : limitPrice * (1 - targetPct);
 
       // 保守盘中路径：同根 15m K 线成交后若击穿止损，立即按止损结算，禁止把已打损仓位留到下一根
+      margin.record(notional / leverage);
       const instantSl = side === "long" ? barNow.l <= stopLoss : barNow.h >= stopLoss;
       if (instantSl) {
         const grossRet = side === "long" ? (stopLoss - limitPrice) / limitPrice : (limitPrice - stopLoss) / limitPrice;
         const netRet = grossRet - feeRoundTrip;
         const pnl = notional * netRet;
         equity += pnl;
+        margin.record();
         trades.push({
           symbol: sym,
           side,
@@ -1947,10 +1957,17 @@ function createRange15mRunner(
         stopLoss,
         takeProfit,
         notional,
+        leverage,
         expiresAt: t + maxHoldMs,
       });
-      recordMarginPeak15m();
+      margin.marks.set(sym, limitPrice);
     }
+    for (const sym of openPositions.keys()) {
+      const pre = preBySymbol.get(sym);
+      const idx = pre?.idxByTime.get(t);
+      if (pre && idx !== undefined) margin.marks.set(sym, pre.bars[idx].c);
+    }
+    margin.record();
 
     if (ti % 16 === 0) equityPoints.push({ t, equity });
   };
@@ -1970,12 +1987,12 @@ function createRange15mRunner(
         symbol: sym,
         side: pos.side,
         entryTime: pos.entryTime,
-        exitTime: windowEndMs,
+        exitTime: lastBar.t + MIN15_MS,
         entryPrice: Number(pos.entryPrice.toFixed(6)),
         exitPrice: Number(lastBar.c.toFixed(6)),
         stopLoss: Number(pos.stopLoss.toFixed(6)),
         takeProfit: Number(pos.takeProfit.toFixed(6)),
-        leverage: 2,
+        leverage: pos.leverage,
         notional: Number(pos.notional.toFixed(2)),
         pnlUsdt: Number(pnl.toFixed(3)),
         pnlPct: Number((netRet * 100).toFixed(2)),
@@ -1984,11 +2001,11 @@ function createRange15mRunner(
       });
     }
     equityPoints.push({ t: windowEndMs, equity });
-    const finalized = finalizeMetrics(config, trades, equityPoints, windowStartMs, windowEndMs, btc15, {
+    const finalized = finalizeMetrics({ ...config, ...margin.limits }, trades, equityPoints, windowStartMs, windowEndMs, btc15, {
       interval: "15m",
       ...meta,
     });
-    finalized.summary.maxGrossMarginPct = Number(maxGrossMarginPct15m.toFixed(2));
+    Object.assign(finalized.summary, margin.summary());
     finalized.summary.marginCapSkippedCount = marginCapSkippedCount15m;
     return finalized;
   };
@@ -2053,6 +2070,7 @@ export async function loadQuantLabSimulationInputs(
   fetchedSymbols: number;
 }> {
   const config = validateQuantLabConfig(rawConfig);
+  Object.assign(config, await runtimeReplayLimits(config));
   const now = deps.now ?? Date.now();
   const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
   const interval: "1h" | "15m" = is4h ? "1h" : "15m";

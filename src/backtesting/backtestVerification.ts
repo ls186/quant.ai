@@ -211,11 +211,12 @@ function compareQuantLabLookahead(
 	meta: { engine: "quant_lab_4h" | "quant_lab_15m"; cutFraction: number; cutTime: number; tol: number; checkedAt: number },
 ): LookaheadCheckResult {
 	const { engine, cutFraction, cutTime, tol, checkedAt } = meta;
+	// A prefix settles open positions artificially. Only natural exits can match the longer run.
 	const fullTrades = (fullRes.calendarTrades ?? fullRes.recentTrades)
-		.filter((tr) => tr.exitTime <= cutTime)
+		.filter((tr) => tr.exitReason !== "end_of_test" && tr.exitTime <= cutTime)
 		.sort((a, b) => a.entryTime - b.entryTime || a.exitTime - b.exitTime || a.symbol.localeCompare(b.symbol));
 	const truncTrades = (truncRes.calendarTrades ?? truncRes.recentTrades)
-		.filter((tr) => tr.exitTime <= cutTime)
+		.filter((tr) => tr.exitReason !== "end_of_test" && tr.exitTime <= cutTime)
 		.sort((a, b) => a.entryTime - b.entryTime || a.exitTime - b.exitTime || a.symbol.localeCompare(b.symbol));
 
 	const mismatches: LookaheadMismatch[] = [];
@@ -257,7 +258,7 @@ function compareQuantLabLookahead(
 	// 比对截断点之前的重合权益曲线节点
 	const truncEqMap = new Map<number, number>();
 	for (const pt of truncRes.equityCurve) {
-		if (pt.t <= cutTime) truncEqMap.set(pt.t, pt.equity);
+		if (pt.t < cutTime) truncEqMap.set(pt.t, pt.equity);
 	}
 	let maxEquityDiff = 0;
 	let firstEqDiffTs: number | undefined;
@@ -373,14 +374,14 @@ export function runQuantLabLookaheadCheck(input: {
 
 	const fullRes = runQuantLabSim(cfg, input.barsBySymbol, input.windowStartMs, input.windowEndMs, fundingFull);
 
-	// 严格截断未来数据（K 线与资金费率均只保留 t <= cutTime）
+	// 截断至已收线行情，资金费率事件不含下一根开盘时刻
 	const truncBars = new Map<string, OhlcvBar[]>();
 	for (const [sym, bars] of input.barsBySymbol.entries()) {
-		truncBars.set(sym, bars.filter((b) => b.t <= cutTime));
+		truncBars.set(sym, bars.filter((b) => b.t + stepMs <= cutTime));
 	}
 	const truncFunding = new Map<string, FundingRatePoint[]>();
 	for (const [sym, rows] of fundingFull.entries()) {
-		truncFunding.set(sym, rows.filter((r) => r.t <= cutTime));
+		truncFunding.set(sym, rows.filter((r) => r.t < cutTime));
 	}
 
 	const truncRes = runQuantLabSim(cfg, truncBars, input.windowStartMs, cutTime, truncFunding);
@@ -490,11 +491,11 @@ export async function runQuantLabVerificationAsync(input: {
 		input.onProgress?.(`阶段 2/3：截断 ${Math.round(cutFraction * 100)}% 未来数据独立重跑防前视核对…`, 52);
 		const truncBars = new Map<string, OhlcvBar[]>();
 		for (const [sym, bars] of input.barsBySymbol.entries()) {
-			truncBars.set(sym, bars.filter((b) => b.t <= cutTime));
+			truncBars.set(sym, bars.filter((b) => b.t + stepMs <= cutTime));
 		}
 		const truncFunding = new Map<string, FundingRatePoint[]>();
 		for (const [sym, rows] of fundingFull.entries()) {
-			truncFunding.set(sym, rows.filter((r) => r.t <= cutTime));
+			truncFunding.set(sym, rows.filter((r) => r.t < cutTime));
 		}
 		const truncRes = await runQuantLabSimAsync(cfgBase, truncBars, input.windowStartMs, cutTime, truncFunding);
 		lookahead = compareQuantLabLookahead(fullRes, truncRes, {

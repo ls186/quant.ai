@@ -298,8 +298,8 @@ async function main() {
 	assert.deepEqual(asyncSim.summary, syncSim.summary, "async yielded 4H simulation summary must match sync exactly");
 	assert.deepEqual(asyncSim.recentTrades, syncSim.recentTrades, "async yielded 4H trades must match sync exactly");
 	assert.ok(
-		typeof asyncSim.summary.maxGrossMarginPct === "number" && asyncSim.summary.maxGrossMarginPct <= 90.01,
-		`4H backtest must enforce live 90% gross margin cap (got ${asyncSim.summary.maxGrossMarginPct}%)`,
+		typeof asyncSim.summary.maxAdmissionMarginPct === "number" && asyncSim.summary.maxAdmissionMarginPct <= 90.01,
+		`4H backtest must enforce 90% admission cap (got ${asyncSim.summary.maxAdmissionMarginPct}%)`,
 	);
 	assert.equal(typeof asyncSim.summary.marginCapSkippedCount, "number");
 
