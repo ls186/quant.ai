@@ -1,4 +1,4 @@
-import { assertDispatchOpen } from "./dispatchSafety";
+import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
@@ -1949,8 +1949,7 @@ export async function executeTokenizedStockContractOpen(
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
         await assertEntryAuthorized(normalized.symbol, mode, dbClient);
-        await verifyTerminals();
-        await assertDispatchOpen(dbClient, environment.id, admission!);
+        await finalAuthorization(dbClient, environment.id, normalized.symbol, verifyTerminals, admission!, { stockMode: mode })();
         checkWindow(attemptMarkStartedAt, attemptTrusted.market);
         if (Date.now() - attemptMarkStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
       });
@@ -3922,8 +3921,7 @@ export async function placeTokenizedStockRestingOrder(
 			await assertTokenizedAccountSafety(client, notionalUsdt / leverage);
 			await assertRuntimeConfigSnapshot(digest, dbClient);
 			await assertEntryAuthorized(normalized.symbol, execMode, dbClient);
-			await verifyTerminals();
-			await assertDispatchOpen(dbClient, envObj.id, admission!);
+			await finalAuthorization(dbClient, envObj.id, normalized.symbol, verifyTerminals, admission!, { stockMode: execMode })();
 			checkWindow();
 		};
 		try {
@@ -4780,8 +4778,7 @@ export async function executeTokenizedStockPositionAdd(
 						await assertTokenizedExecutionMode(environment);
 						await assertTokenizedAccountPermission();
 						await assertEntryAuthorized(position.symbol, executionMode, dbClient);
-						await verifyTerminals();
-						await assertDispatchOpen(dbClient, environment.id, admission!);
+						await finalAuthorization(dbClient, environment.id, position.symbol, verifyTerminals, admission!, { stockMode: executionMode })();
 						assertQuantEnvironment(executionMode, environment.id);
 					});
 					const status = await recoverTokenizedOrder(intent, client);

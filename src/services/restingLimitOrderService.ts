@@ -1,9 +1,9 @@
-import { assertDispatchOpen } from "./dispatchSafety";
+import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
 import { assertFreshMidTermEntry } from "./midTermEntryGuard";
 import {linkManualReceipt} from "../api/manualReceipts";
-import { assertLocalEntryPolicy, assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
+import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
 import { randomBytes } from "node:crypto";
 import {installRestingProjection,restingStillEnabled} from "../portfolio/resting";
 import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
@@ -637,7 +637,7 @@ export async function placeLlmRestingLimitOrder(
 
     let attempted = false;
     let entryTiming: { checkedAt: number } | undefined;
-    const beforeSend = async (dispatch = false) => {
+    const prepareAuthorization = async (dispatch = false) => {
       await admission!.check();
       // OKX enumerates eight namespaces. Keep admission and every wire attempt,
       // without another full sweep on both sides of a leverage change.
@@ -653,13 +653,20 @@ export async function placeLlmRestingLimitOrder(
           (!isManualBypass && (await getRuntimeStringUncached(key, process.env[key] || "false", db)).trim().toLowerCase() !== "true") ||
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
-      await verifyTerminals?.();
-      await assertLocalEntryPolicy(db, symbol);
-      await assertDispatchOpen(db, envId, admission!);
-      if (isMidTerm4h && input.signalBarClose !== undefined)
-        entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
-          exchangeTimestamp: book.exchangeTimestamp,
-          quoteMaxAgeMs: Number(await getRuntimeString("QUANT_ENTRY_QUOTE_MAX_AGE_MS", "30000")) });
+      const quoteMaxAgeMs = isMidTerm4h && input.signalBarClose !== undefined
+        ? Number(await getRuntimeString("QUANT_ENTRY_QUOTE_MAX_AGE_MS", "30000")) : undefined;
+      const authorize = finalAuthorization(db, envId, symbol, verifyTerminals, admission!,
+        { feature: isManualBypass ? undefined : key });
+      return async () => {
+        await authorize();
+        if (quoteMaxAgeMs !== undefined && input.signalBarClose !== undefined)
+          entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,
+            exchangeTimestamp: book.exchangeTimestamp, quoteMaxAgeMs });
+      };
+    };
+    const beforeSend = async (dispatch = false) => {
+      const authorize = await prepareAuthorization(dispatch);
+      await authorize();
     };
     try {
       await beforeSend();
@@ -670,7 +677,7 @@ export async function placeLlmRestingLimitOrder(
       attempted = true;
       const placed = await client.placeOrder({
         beforeSend: async () => {
-          if (approval) await approval.beforeSend(clientOrderId, signedSize, alignedLimit, leverage, () => beforeSend(true));
+          if (approval) await approval.beforeSend(clientOrderId, signedSize, alignedLimit, leverage, () => prepareAuthorization(true));
           else await beforeSend(true);
         },
         contract,

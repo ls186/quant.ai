@@ -1,10 +1,10 @@
-import { assertDispatchOpen } from "../../services/dispatchSafety";
+import { assertDispatchOpen, finalAuthorization } from "../../services/dispatchSafety";
 import { assertConditionalRiskClear, ConditionalRiskError } from "../../services/conditionalRisk";
 import { recheckOwnedClose } from "../../services/automaticCloseGuard";
 import { readReductionPositions } from "../../services/reductionPositions";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError, isCryptoRiskReadCode } from "../../services/cryptoRiskReads";
 import {dashboardDispatch,linkManualReceipt} from "../../api/manualReceipts";
-import { assertEntryAuthorized, assertLocalEntryPolicy } from "../../services/instrumentEntryGuard";
+import { assertEntryAuthorized } from "../../services/instrumentEntryGuard";
 import { bridgeOrderContext, checkpointBridgeOrder } from "../../scanner/utils/bridgeOrderRecovery";
 import { getDecisionExecutionState, requireDecisionExecutionState, recordDecisionOpenedPosition } from '../../utils/decisionExecutionContext';
 import { acquireAdmission, portfolioApproval, portfolioExitCheck, staleDecision, type Admission } from "../../portfolio/admission";
@@ -3776,12 +3776,16 @@ export const openPositionTool = createTool({
           await assertDispatchOpen(dbClient, dispatchEnv, admission!);
           await assertAccountRiskIncreaseAllowed(dbClient, readAccount, actualMargin);
           if (await staleDecision(dbClient)) throw new OrderNotSubmittedError("decision_changed");
-          await verifyTerminals?.();
-          await assertLocalEntryPolicy(dbClient, symbol);
-          await assertDispatchOpen(dbClient, dispatchEnv, admission!);
+          return finalAuthorization(dbClient, dispatchEnv, symbol, verifyTerminals, admission!);
         };
         if (approval) await approval.beforeSend(openPositionActionIntentId, size, openOrderExecution.price, adjustedLeverage, finalCheck);
-        else await finalCheck();
+        else if (verifyTerminals) {
+          const authorize = await finalCheck();
+          await authorize();
+        } else {
+          // The journal owns the last transaction, including this writer and its own stop batch.
+          await finalCheck();
+        }
         if (bridgeExecutionEnvironment) assertQuantEnvironment(bridgeExecutionEnvironment.network, bridgeExecutionEnvironment.id);
         if (positionCycleEnvironment) assertQuantEnvironment(positionCycleEnvironment.network, positionCycleEnvironment.id);
       };
@@ -4005,7 +4009,7 @@ export const openPositionTool = createTool({
         return durableOrderIntentId ? await submitQuantOrder(dbClient, client, durableOrderIntentId, assertQuantEntryAllowed, async () => {
           await recheckOpenBeforeSend();
           assertQuantEntryAllowed();
-        }) : await withExecutionCostContext({lifecycle:'open'}, () => client.placeOrder(orderRequest));
+        }, admission) : await withExecutionCostContext({lifecycle:'open'}, () => client.placeOrder(orderRequest));
       };
       // Adapter checks and limiter waits precede the final book. The capability is exact-order,
       // single-use and expires in 2s; all journal/send/config guards still execute.
@@ -5899,7 +5903,7 @@ export async function addPositionTool(params: {
       await admission!.check();
       if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
       assertQuantEntryAllowed();
-    });
+    }, admission);
     await new Promise(resolve => setTimeout(resolve, 500));
     const parsed = await confirmQuantOrder(dbClient, client, additionIntentId, price, { maxAttempts: 8, retryDelayMs: 500 });
     if (parsed.filledSize <= 0) {

@@ -1,3 +1,4 @@
+import { getAccountHalt, latchAccountHalt, clearAccountHaltAfterReconciliation } from "../../src/services/accountSafety";
 import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -686,6 +687,68 @@ if (emergency) {
 				await recoverPortfolio(db, gtxClient);
 				await recoverPortfolio(db, gtxClient);
 				assert.equal(restingSubmitted, 0);
+			}
+			for (const retry of [false, true]) {
+				const snapshot = await capturePortfolio({
+					db, client: gtxClient, ...gtxCfg, cycle: "gtx-lease-" + retry,
+					allowed: ["BTC", "ETH", "SOL"], risk: gtxRisk,
+					eventRisk: async () => ({ blocked: false, reasons: [] }),
+				});
+				const plan = baseline(snapshot);
+				plan.choices.find(c => c.action === "select")!.execution = "gtx";
+				job.options.epoch = snapshot.epoch;
+				job.options.cycle = snapshot.cycle;
+				let posts = 0, attempts = 0, checks = 0, armed = false;
+				const exchange = new BinanceClient("fixture", "fixture", true, false);
+				const response = (status: number, body: unknown) => ({
+					res: { ok: status === 200, status, headers: new Headers({ "content-type": "application/json" }) },
+					text: JSON.stringify(body),
+				});
+				const racing = Object.assign(Object.create(gtxClient), {
+					getOpenConditionalOrders: async () => {
+						armed = attempts === (retry ? 2 : 1);
+						return [];
+					},
+					placeOrder: async (req: any) => {
+						Object.assign(exchange, {
+							getContractInfo: gtxClient.getContractInfo, ensureModes: async () => ({ leverage: req.expectedLeverage }),
+							fetchText: async (raw: string, opts: any) => {
+								const path = new URL(raw).pathname;
+								if (path === "/fapi/v1/time") return response(200, { serverTime: Date.now() });
+								assert.equal(path, "/fapi/v1/order");
+								assert.equal(opts.method, "POST");
+								posts++;
+								if (retry && posts === 1) return response(400, { code: -1021, msg: "timestamp" });
+								return response(200, { orderId: "901" });
+							},
+						});
+						return exchange.placeOrder({ ...req, beforeSend: async () => { attempts++; await req.beforeSend(); } });
+					},
+				});
+				const assertCurrent = async () => {
+					if (armed && ++checks === 3) await latchAccountHalt(db, "last-portfolio-check", true);
+				};
+				const denied = await dispatchContext.run(
+					{ job, leaseOwner: "fixture", valid: true, positions: [] },
+					() => evaluatePortfolio(db, snapshot, {
+						now: Date.now, assertCurrent: async () => {},
+						complete: async () => ({ text: JSON.stringify(plan), model: "fixture", usage: {} }),
+						execute: (s, v) => executePortfolio(db, racing, s, v, assertCurrent, gtxRisk),
+					}),
+				);
+				assert.equal(denied.reasonCode, "account_safety_blocked", JSON.stringify(denied));
+				assert.equal((await getAccountHalt(db))?.reason, "last-portfolio-check");
+				await recoverPortfolio(db, racing);
+				await recoverPortfolio(db, racing);
+				assert.equal(attempts, retry ? 2 : 1);
+				assert.equal(posts, Number(retry));
+				const rows = (await db.execute({
+					sql: "SELECT r.status,r.remaining,o.status AS ord,o.order_id FROM account_risk_reservations r JOIN llm_resting_orders o ON o.id=r.id WHERE r.cycle_id=?",
+					args: [snapshot.snapshotId],
+				})).rows;
+				assert.deepEqual(rows.map(r => [r.status, r.remaining, r.ord, r.order_id]), [["released", 0, "failed", null]]);
+				assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key GLOB 'entry-writer:*'")).rows.length, 0);
+				await clearAccountHaltAfterReconciliation(db, gtxClient);
 			}
 			const sGtx = await capturePortfolio({
 				db,

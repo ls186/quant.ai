@@ -958,6 +958,7 @@ export async function executeCryptoPositionAdd(
         },
       },
       onPrepared: (id) => { intentId = id; },
+      admission,
       beforeTransport: async () => { await verify(); await admission!.check(); },
     });
     const orderId = managed.orderId;

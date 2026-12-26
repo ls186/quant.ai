@@ -1410,7 +1410,6 @@ export class GateClient {
     }
 
     if (typeof this.futuresApi?.createFuturesOrder === "function") {
-      await checkOrderBeforeSend(effectiveBeforeSend);
       this.invalidatePositionsCache();
       try {
         const stubOrder: Record<string, any> = {
@@ -1422,7 +1421,10 @@ export class GateClient {
           ...(params.autoSize ? { autoSize: params.autoSize } : {}),
           ...(wiredText ? { text: wiredText } : {}),
         };
-        const res = await scheduleExchangeRequest<any>("trading", () => this.futuresApi.createFuturesOrder(this.settle, stubOrder), "gate");
+        const res = await scheduleExchangeRequest<any>("trading", async () => {
+          await checkOrderBeforeSend(effectiveBeforeSend);
+          return this.futuresApi.createFuturesOrder(this.settle, stubOrder);
+        }, "gate");
         const raw = res?.response?.data ?? res?.body ?? res;
         return this.normalizeOrder(raw);
       } finally {

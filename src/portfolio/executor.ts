@@ -320,18 +320,31 @@ export async function executePortfolio(
 								)
 									throw Error("request_changed");
 								const assertQuoteFresh = await currentEntry(db, client, s, v, id, intent, risk(), price, Math.abs(size));
-								await finalCheck();
+								const authorize = await finalCheck();
 								await check(true);
 								if (maker) {
 									if (intent !== id || price !== q.entry ||
 										!await (await import("../system/symbolRegistry")).isSymbolAllowed(q.symbol))
 										throw Error("request_changed");
 									await check(true);
+									await authorize();
 									assertEntryFresh(s,Date.now());
 									assertQuoteFresh();
 									return;
 								}
-								await markSending(db, s, id, { intent, size, price, leverage }, assertQuoteFresh);
+								// A local cancellation may arrive during commit. Only this
+								// callback knows that no transport has started yet.
+								let claimed = false;
+								try {
+									await authorize(async guard => {
+										await markSending(db, s, id, { intent, size, price, leverage }, assertQuoteFresh, guard);
+										claimed = true;
+									});
+								} catch (error) {
+									if (claimed) await finishReservation(db, id, ["sending"], "released",
+										executionReason(error, "portfolio_execution_failed"));
+									throw error;
+								}
 								sent = true;
 							} catch (e) {
 								denial = executionReason(e, "portfolio_execution_failed");
@@ -1004,6 +1017,7 @@ export async function executePortfolio(
 							tightenStopLoss: add.newStop,
 						},
 					},
+					admission,
 					onPrepared: (id) => { intentId = id; },
 					// The journal aborts prepared orders if this link cannot be persisted.
 					beforeSubmit: async () => {

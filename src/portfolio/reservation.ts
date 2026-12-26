@@ -1,3 +1,4 @@
+import type { LocalCheck } from "../services/dispatchSafety";
 import type { Client } from "@libsql/client";
 import type { PortfolioSnapshot } from "./snapshot";
 import type { Verdict } from "./planner";
@@ -185,6 +186,7 @@ export async function markSending(
 	id: string,
 	request: { intent: string; size: number; price: number; leverage: number },
 	assertQuoteFresh?: () => void,
+	authorize?: LocalCheck,
 ) {
 	const tx = await db.transaction("write");
 	try {
@@ -215,6 +217,7 @@ export async function markSending(
 			args: [now, s.snapshotId],
 		});
 		if (action.rowsAffected !== 1 || cycle.rowsAffected !== 1) throw Error("reservation_unavailable");
+		await authorize?.(tx);
 		assertEntryFresh(s, Date.now());
 		assertQuoteFresh?.();
 		await tx.commit();

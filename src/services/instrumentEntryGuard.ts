@@ -15,7 +15,7 @@ export async function assertEntryAuthorized(symbol: string, stockMode?: string, 
   if (db) await assertLocalEntryPolicy(db, symbol, stockMode);
 }
 
-export async function assertLocalEntryPolicy(db: Client, symbol: string, stockMode?: string) {
+export async function assertLocalEntryPolicy(db: Pick<Client, "execute">, symbol: string, stockMode?: string) {
   let reason;
   // Also honor the execution DB when the catalog uses a separate reader.
   const { loadPolicy, policyBlock, policySymbol } = await import("../system/instrumentPolicy");

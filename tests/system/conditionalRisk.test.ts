@@ -1,7 +1,7 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
-import { createClient } from "@libsql/client";
+import { createClient, type TransactionMode } from "@libsql/client";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { BinanceClient } from "../../src/services/binanceClient";
 import { terminalKey, markTerminal, persistTerminal } from "../../src/services/nativeStopTerminal";
 import { suspendStopBuffer } from "../../src/services/nativeStopRevision";
 import { prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
+import { acquireAdmission } from "../../src/portfolio/admission";
 import { bindExecutionOwner } from "../../src/quant/environment";
 import { assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
 import { GateClient } from "../../src/services/gateClient";
@@ -39,6 +40,7 @@ const reasons = {
   stop: "conditional_without_position", entry: "conditional_without_position",
   error: "conditional_orders_unknown", invalid: "conditional_orders_invalid",
   sparse: "conditional_orders_invalid", missing: "conditional_orders_unsupported",
+  wireBatch: null, wireBatchPending: null, wireBatchReplace: null, wireBatchRetry: null, wireBatchWriter: null,
   wireTerminal: null, wirePending: null, wireReplace: null, wireRetry: null,
   unknownReceipt: null, halt: null, writer: null, owner: null, mode: null, policy: null, margin: null, clock: null, journal: null,
   late: null, retry: null, clean: null,
@@ -60,7 +62,7 @@ for (const venue of ["binance", "gate", "okx"]) {
   for (const locked of [false, true]) for (const [mode, reason] of Object.entries(reasons)) {
     const dispatch = !reason && !["late", "retry", "clean"].includes(mode);
     if (locked && !reason && mode !== "clean") continue;
-    if (["clock", "wireRetry"].includes(mode) && venue !== "binance") continue;
+    if (["clock", "wireRetry", "wireBatchRetry"].includes(mode) && venue !== "binance") continue;
     const label = [venue, locked, mode].join("-");
     const originalFetch = globalThis.fetch;
     const db = createClient({ url: "file:" + join(root, label + ".db").replaceAll("\\", "/") });
@@ -176,7 +178,7 @@ for (const venue of ["binance", "gate", "okx"]) {
             if (path === "/fapi/v1/order" && opts.method === "POST") {
               posts++;
               if (mode === "clock") callbacks++;
-              if ((mode === "clock" || mode === "wireRetry") && posts === 1) return response(400, { code: -1021, msg: "timestamp" });
+              if ((mode === "clock" || mode === "wireRetry" || mode === "wireBatchRetry") && posts === 1) return response(400, { code: -1021, msg: "timestamp" });
               sends++;
               return response(200, { orderId: "901" });
             }
@@ -190,6 +192,70 @@ for (const venue of ["binance", "gate", "okx"]) {
           callbacks++;
           await req.beforeSend();
         } });
+      }
+      if (mode.startsWith("wireBatch")) {
+        const retry = mode === "wireBatchRetry";
+        const pending = mode === "wireBatchPending";
+        const healthy = mode === "wireBatchReplace";
+        const env = quantEnvironment().id;
+        const second = { ...stop, algoId: "803", id: "803", symbol: "BTCUSDT", instId: "BTC-USDT-SWAP",
+          initial: { ...stop.initial, contract: "BTC_USDT" } };
+        await db.execute({ sql: "INSERT INTO system_config(key,value,updated_at) VALUES ('safety:native_stop:BTC_USDT:long',?,datetime('now'))",
+          args: [JSON.stringify({ environment: env, contract: "BTC_USDT", side: "long", id: "803", price: 96 })] });
+        client.getPositions = async () => ["ETH_USDT", "BTC_USDT"].map(contract => ({ contract, size: 1, positionSide: "LONG" }));
+        client.getOpenConditionalOrders = async () => pending ? [second, stop] : [stop, second];
+        const key = terminalKey(env, pending ? "BTC_USDT" : "ETH_USDT", "long", pending ? "803" : healthy ? "802" : "801");
+        await bindExecutionOwner(db);
+        const writer = await acquireAdmission(db, "quant");
+        const other = createClient({ url: "file:" + join(root, label + ".db").replaceAll(String.fromCharCode(92), "/") });
+        try {
+          const id = await prepareQuantOrder(db, { execution: "testnet", symbol: "ETH", action: "open",
+            request: { contract: "ETH_USDT", size: 0.8, price: 99, tif: "gtx", expectedLeverage: 2 },
+            context: { signal: { expiresAt: Date.now() + 90000 }, config: {}, intentNote: "fixture" } as any });
+          let armed = false, injected = false;
+          const transaction = db.transaction.bind(db);
+          db.transaction = async (kind?: TransactionMode) => {
+            const tx = await transaction(kind);
+            if (!armed || !pending) return tx;
+            const execute = tx.execute.bind(tx);
+            tx.execute = (async (stmt: any) => {
+              const rows = await execute(stmt);
+              // Invalidate the first ID after SQLite has already produced the entire result.
+              if (stmt.sql?.includes("json_each") && stmt.args[0].includes("803") && stmt.args[0].includes("801")) {
+                markTerminal(key);
+                injected = true;
+              }
+              return rows;
+            }) as typeof tx.execute;
+            return tx;
+          };
+          const admit = async () => { await assertAccountRiskIncreaseAllowed(db, client.getFuturesAccount, 40); };
+          const result = submitQuantOrder(db, client, id, admit, async () => {
+            await admit();
+            if (callbacks !== (retry ? 2 : 1)) return;
+            armed = true;
+            if (pending) return;
+            if (mode === "wireBatchWriter") await other.execute("DELETE FROM system_config WHERE key GLOB 'entry-writer:*'");
+            else await other.execute({ sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
+              args: [key, healthy ? "802" : "801"] });
+            injected = true;
+          }, writer);
+          if (healthy) await result;
+          else await assert.rejects(result, mode === "wireBatchWriter" ? /risk_writer_expired/ : /conditional_ownership_unverified/);
+          assert(injected, label);
+          await assert.rejects(submitQuantOrder(db, client, id), /禁止重发/);
+          assert.equal(posts, Number(retry) + Number(healthy), label);
+          assert.equal(sends, Number(healthy), label);
+          assert.equal(callbacks, retry ? 2 : 1, label);
+          const rows = (await db.execute("SELECT status,order_id FROM quant_order_intents")).rows;
+          assert.deepEqual(rows.map(r => [r.status, r.order_id]), [healthy ? ["acknowledged", "901"] : ["aborted", null]]);
+        } finally {
+          if (pending) await persistTerminal(db, key, "803");
+          await writer.release();
+          other.close();
+        }
+        assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key GLOB 'entry-writer:*'")).rows.length, 0);
+        continue;
       }
       if (locked) await latchAccountHalt(db, "fixture", true);
       const original = await getAccountHalt(db);

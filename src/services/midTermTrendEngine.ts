@@ -1713,6 +1713,7 @@ export async function executeMidTerm4hKeltnerEntry(
       request: { contract, size: side === "long" ? qty : -qty, price: iocPrice, tif: "ioc", expectedLeverage: leverage },
       context: { keltner: snapshot },
       onPrepared: (id) => { intentId = id; },
+      admission,
       beforeTransport: async () => {
         await admission!.check();
         await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), (qty * rules.multiplier * iocPrice) / leverage);

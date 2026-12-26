@@ -1,9 +1,10 @@
-import { assertDispatchOpen } from "../services/dispatchSafety";
+import type { Admission } from "../portfolio/admission";
+import { assertDispatchOpen, finalAuthorization } from "../services/dispatchSafety";
 import { assertConditionalRiskClear, type ConditionalReader } from "../services/conditionalRisk";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { retiredQuantPeriod, retiredQuantReason } from "./strategies";
 import {discoveryLink,trackOrder} from "../marketDiscovery/journal";
-import { assertEntryAuthorized, assertLocalEntryPolicy } from "../services/instrumentEntryGuard";
+import { assertEntryAuthorized } from "../services/instrumentEntryGuard";
 import {withExecutionCostContext, executionCostEmergency} from '../services/executionCostEvidence';
 import { saveSubmissionReceipt } from './submissionReceipt';
 import {makePoolExitCheckpoint,assertPoolExitCheckpoint,type PoolExitCheckpoint} from "./poolExitCheckpoint";
@@ -264,7 +265,7 @@ export async function updateQuantOrder(db: Client, id: string, status: QuantOrde
 
 /** A retry may query this intent, but must never call placeOrder again. Caller owns the symbol action lock. */
 export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient, "placeOrder"> & ConditionalReader, id: string,
-  beforeSubmit?: () => void | Promise<void>, beforeTransport?: () => void | Promise<void>) {
+  beforeSubmit?: () => void | Promise<void>, beforeTransport?: () => void | Promise<void>, admission?: Admission) {
   const row = (await db.execute({ sql: "SELECT * FROM quant_order_intents WHERE client_order_id=?", args: [id] })).rows[0] as unknown as QuantOrderIntent;
   if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
   const context: QuantOrderContext = JSON.parse(row.context_json);
@@ -366,11 +367,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       }
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
-        await verifyTerminals?.();
-        await assertLocalEntryPolicy(db, row.symbol);
-        await assertDispatchOpen(db, row.environment);
-        // The asynchronous admission/transport callbacks may outlive the binding.
-        await checkOwner();
+        await finalAuthorization(db, row.environment, row.symbol, verifyTerminals, admission)();
         assertEnvironment(row.execution, row.environment);
         if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);

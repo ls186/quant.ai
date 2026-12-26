@@ -1,4 +1,4 @@
-import { stopIsTerminal } from "./nativeStopTerminal";
+import { readUnlessTerminal, terminalKeys } from "./nativeStopTerminal";
 import { boundedPendingRead } from "./pendingOrderRisk";
 import { currentRevision, snapshotStopRevisions, terminalKey } from "./nativeStopRevision";
 import type { Client } from "@libsql/client";
@@ -62,13 +62,38 @@ function matches(venue: string, raw: any, p: Pointer, size: number) {
     Number(raw.initial.price) === 0 && raw.initial.tif === "ioc";
 }
 
-// A list may lag a cancellation. Check both synchronous stream state and
-// committed evidence, including the legacy per-leg marker during migration.
-async function assertNoTerminal(db: Client, env: string, p: Pointer) {
-  if (await stopIsTerminal(db, env, p.contract, p.side, p.id) ||
-      currentRevision(terminalKey(env, p.contract, p.side)) === p.id)
-    throw new ConditionalRiskError("conditional_ownership_unverified");
+// Fence every relevant order for the whole local authorization, including a
+// reservation commit. One indexed read covers all terminals and revisions.
+function terminalBatch(db: Client, env: string, pointers: Pointer[],
+  before: Awaited<ReturnType<typeof snapshotStopRevisions>>) {
+  const items = pointers.map(p => ({
+    id: p.id, keys: terminalKeys(env, p.contract, p.side, p.id),
+    leg: terminalKey(env, p.contract, p.side), revision: before(p.contract),
+  }));
+  const keys = [...new Set(items.flatMap(item => item.keys))];
+  const queryKeys = JSON.stringify([...keys, ...items.map(item => item.revision.key)]);
+  const denied = () => new ConditionalRiskError("conditional_ownership_unverified");
+  const protect = async (run: () => Promise<void>) => {
+    if (!items.length) return run();
+    const valid = await readUnlessTerminal(keys, async () => { await run(); return true; });
+    if (!valid || items.some(({ leg, id, revision }) =>
+      currentRevision(leg) === id || currentRevision(revision.key) !== revision.local)) throw denied();
+  };
+  const read = async (reader: Pick<Client, "execute">) => {
+    if (!items.length) return;
+    const rows = await reader.execute({
+      sql: "SELECT key,value FROM system_config WHERE key IN (SELECT value FROM json_each(?))",
+      args: [queryKeys],
+    });
+    const evidence = new Map(rows.rows.map(r => [String(r.key), String(r.value)]));
+    for (const { keys, id, revision } of items) {
+      if (keys.some(key => evidence.get(key) === id) ||
+          (evidence.get(revision.key) ?? null) !== revision.shared) throw denied();
+    }
+  };
+  return Object.assign(() => protect(() => read(db)), { protect, read });
 }
+export type TerminalBatch = ReturnType<typeof terminalBatch>;
 
 /** Read-only, uncached. Call again inside the transport callback on every opening attempt. */
 export async function assertConditionalRiskClear(db: Client, client: ConditionalReader) {
@@ -78,18 +103,6 @@ export async function assertConditionalRiskClear(db: Client, client: Conditional
       throw new ConditionalRiskError("conditional_orders_unsupported");
     const before = await snapshotStopRevisions(db, env.id);
     const verified: Pointer[] = [];
-    const verifyTerminals = async () => {
-      if (!verified.length) return;
-      try {
-        const after = await snapshotStopRevisions(db, env.id);
-        for (const p of verified) {
-          const initial = before(p.contract);
-          await assertNoTerminal(db, env.id, p);
-          if (currentRevision(initial.key) !== initial.local || initial.shared !== after(p.contract).shared)
-            throw new ConditionalRiskError("conditional_ownership_unverified");
-        }
-      } catch { throw new ConditionalRiskError("conditional_ownership_unverified"); }
-    };
     const orders = env.exchange === "okx"
       ? await boundedPendingRead(() => client.getOpenConditionalOrders!())
       : await client.getOpenConditionalOrders();
@@ -127,6 +140,7 @@ export async function assertConditionalRiskClear(db: Client, client: Conditional
           throw new ConditionalRiskError("conditional_ownership_unverified");
       }
     }
+    const verifyTerminals = terminalBatch(db, env.id, verified, before);
     await verifyTerminals();
     if (env.id !== quantEnvironment().id) throw new ConditionalRiskError("conditional_orders_unknown");
     return verifyTerminals;

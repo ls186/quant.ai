@@ -31,6 +31,7 @@ const codes = [
 	"event_blocked",
 	"price_changed",
 	"stale_plan",
+	"account_safety_blocked",
 	"risk_writer_busy",
 	"risk_writer_expired",
 	"risk_reservation_pending",

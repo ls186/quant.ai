@@ -1,3 +1,4 @@
+import type { FinalAuthorization } from "../services/dispatchSafety";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
@@ -43,14 +44,14 @@ export type Approval = {
 		size: number,
 		price: number,
 		leverage: number,
-		finalCheck: () => Promise<void>,
+		finalCheck: () => Promise<FinalAuthorization>,
 	) => Promise<void>;
 };
 export const portfolioApproval = new AsyncLocalStorage<Approval>();
 export const portfolioExitCheck = new AsyncLocalStorage<() => Promise<void>>();
 const duration = 120_000;
 export type Admission = {
-	check: () => Promise<void>;
+	check: (reader?: Pick<Client, "execute">) => Promise<void>;
 	release: () => Promise<void>;
 };
 
@@ -157,8 +158,8 @@ export async function acquireAdmission(
 		tx.close();
 	}
 	let lost = false;
-	const check = async () => {
-		const current = await db.execute({
+	const check = async (reader: Pick<Client, "execute"> = db) => {
+		const current = await reader.execute({
 			sql: "SELECT json_extract(value,'$.until') AS expiry FROM system_config WHERE key=? AND json_extract(value,'$.token')=?",
 			args: [key, token],
 		});

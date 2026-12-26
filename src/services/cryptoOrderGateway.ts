@@ -1,3 +1,4 @@
+import type { Admission } from "../portfolio/admission";
 import { combinedMarginRejection } from "./accountSafety";
 import { assertGateExposureCurrent, budgetExposure, type ExchangePosition } from "./positionExposure";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
@@ -430,6 +431,7 @@ export async function submitManagedCryptoOrder(params: {
   waitTtlMs?: number;
   beforeSubmit?: () => void | Promise<void>;
   beforeTransport?: () => void | Promise<void>;
+  admission?: Admission;
   onPrepared?: (intentId: string) => void | Promise<void>;
 }): Promise<ManagedCryptoOrderResult> {
   const intentId = await prepareQuantOrder(params.db, {
@@ -448,6 +450,7 @@ export async function submitManagedCryptoOrder(params: {
     intentId,
     params.beforeSubmit,
     params.beforeTransport,
+    params.admission,
   );
   const orderId = String(order.id);
   const parsed = await confirmQuantOrder(
