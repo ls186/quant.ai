@@ -37,8 +37,8 @@ assert.throws(()=>assertWinningAdd(short,0,94),/price_changed/);
 const hour = 3600_000;
 const now = Date.now();
 
-function makeHourly(basePrice: number, driftPerBar: number, count = 80) {
-  const start = Math.floor(now / hour) * hour - count * hour;
+function makeHourly(basePrice: number, driftPerBar: number, count = 80, asOf = now) {
+  const start = Math.floor(asOf / hour) * hour - count * hour;
   return Array.from({ length: count }, (_, i) => {
     const o = basePrice * (1 + driftPerBar * i);
     const c = basePrice * (1 + driftPerBar * (i + 1));
@@ -48,12 +48,12 @@ function makeHourly(basePrice: number, driftPerBar: number, count = 80) {
   });
 }
 
-function makeMarket(symbol: string, last: number, drift = 0.001): Market {
-  const hourly = makeHourly(last / (1 + drift * 80), drift, 80);
+function makeMarket(symbol: string, last: number, drift = 0.001, asOf = now): Market {
+  const hourly = makeHourly(last / (1 + drift * 80), drift, 80, asOf);
   return {
     symbol,
     hourly,
-    observedAt: now - 1000,
+    observedAt: asOf - 1000,
     bid: last * 0.9999,
     ask: last * 1.0001,
     buyCapacity: 100_000,
@@ -89,10 +89,10 @@ const basePolicy = {
   ttlSeconds: 90,
 };
 
-function makeAccount(held: number) {
+function makeAccount(held: number, asOf = now) {
   return {
     basis: "binance_testnet",
-    asOf: now - 1000,
+    asOf: asOf - 1000,
     equity: 5000,
     wallet: 5000,
     available: 4000,
@@ -251,6 +251,26 @@ function makeAccount(held: number) {
     preferred: "keep",
     nextReviewRuleId: "periodic",
   });
+
+  // Hold snapshot time fixed so only the quote crosses the inclusive freshness limit.
+  for (const age of [30_000, 30_001]) {
+    const sample = await buildPortfolioSnapshot({
+      environment: quantEnvironment().id, epoch: "ep-1", cycle: "age-" + age, asOf: now,
+      policy: basePolicy, account: makeAccount(1), allowed: ["SOL"], holdings: [solHolding], orders: [],
+      markets: [{ ...makeMarket("SOL", 108), observedAt: now - age }], blocks: [], events: [],
+      exitPermission: { strategy: "ai-autonomous", allowed: true },
+    });
+    const plan = {
+      ...mkPlan({}), snapshotId: sample.snapshotId,
+      reviews: [{
+        positionUid: solHolding.uid, action: "tighten_stop" as const, thesis: "intact" as const,
+        stopTier: "breakeven" as const, evidenceIds: [sample.holdings[0].evidenceId],
+      }],
+    };
+    if (age === 30_000) assert.equal(adjudicate(sample, plan, now).stopTightens.length, 1);
+    else assert.throws(() => adjudicate(sample, plan, now), { message: "exit_evidence" });
+    console.log("PASS quote age", age);
+  }
 
   // Allowed: profit reduce on SOL + tighten_stop on BTC
   const vProfit = adjudicate(snap, mkPlan({
@@ -455,7 +475,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       cycle: "201",
       asOf: now,
       policy: basePolicy,
-      account: makeAccount(1),
+      account: makeAccount(1, now),
       allowed: ["BTC", "ETH", "SOL"],
       holdings: [{
         uid,
@@ -480,9 +500,9 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       }],
       orders: [],
       markets: [
-        makeMarket("BTC", 64000, 0.001),
-        makeMarket("ETH", 2000, 0.001),
-        makeMarket("SOL", 108, 0.0015),
+        makeMarket("BTC", 64000, 0.001, now),
+        makeMarket("ETH", 2000, 0.001, now),
+        makeMarket("SOL", 108, 0.0015, now),
       ],
       blocks: [],
       events: [],
@@ -562,7 +582,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       cycle: "202",
       asOf: now,
       policy: basePolicy,
-      account: makeAccount(1),
+      account: makeAccount(1, now),
       allowed: ["BTC", "ETH", "SOL"],
       holdings: [{
         uid,
@@ -587,9 +607,9 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       }],
       orders: [],
       markets: [
-        makeMarket("BTC", 64000, 0.001),
-        makeMarket("ETH", 2000, 0.001),
-        makeMarket("SOL", 108, 0.0015),
+        makeMarket("BTC", 64000, 0.001, now),
+        makeMarket("ETH", 2000, 0.001, now),
+        makeMarket("SOL", 108, 0.0015, now),
       ],
       blocks: [],
       events: [],
