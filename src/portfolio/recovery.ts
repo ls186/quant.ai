@@ -3,7 +3,7 @@ import { portfolioAdditionLedger, validZeroAdditionReceipt, verifyAdditionFills 
 import {nativeExitReceipt} from "../services/nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
-import { quantEnvironment } from "../quant/environment";
+import { checkExecutionOwner, quantEnvironment } from "../quant/environment";
 import { parseFilledOrder } from "../utils/orderUtils";
 import { acquireAdmission, portfolioExitCheck } from "./admission";
 import { validateExchangePositions } from "../utils/positionStateUtils";
@@ -747,6 +747,9 @@ async function reconcileAdditionReceipt(
 			args:[env,proof.ledger.final.contract,proof.plan.pool.side],
 		})).rows;
 		if (!stops.length || stops.some(stop=>stop.status!=="verified")) throw Error("组合加仓保护单尚未核实");
+		// Equal snapshots can both be unbound. Require an existing owner before
+		// exchange reads and again in the settlement transaction, without binding.
+		if (!await checkExecutionOwner(reader,env)) throw Error("组合加仓执行库绑定丢失，保留待核");
 		return {proof,action,config,stops};
 	};
 	const before=await readProof(db);

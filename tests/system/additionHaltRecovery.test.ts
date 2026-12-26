@@ -11,7 +11,7 @@ import { recoverTransientReadHalt } from "../../src/services/automaticHaltRecove
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { operationalRecoveryProof } from "../../src/services/operationalHaltPolicy";
 import { initPortfolio } from "../../src/portfolio/store";
-import { reconcilePendingPortfolioExits } from "../../src/portfolio/recovery";
+import { reconcilePendingPortfolioExits, recoverPortfolio } from "../../src/portfolio/recovery";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -285,6 +285,46 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 				assert.equal(submits,2);
 			};
 			const readFills = client.getExecutionFills;
+			const ownerKeys = "key IN ('safety:execution_environment','quant:execution_environment')";
+			const bindings = async () => (await db.execute("SELECT * FROM system_config WHERE "+ownerKeys+" ORDER BY key")).rows;
+			const owners = await bindings();
+			assert.equal(owners.length, 2);
+			const original = await portfolioState();
+			for (const change of [
+				"DELETE FROM system_config WHERE "+ownerKeys,
+				"UPDATE system_config SET value=json_set(value,'$.account','other') WHERE key='safety:execution_environment'",
+			]) for (const concurrent of [false,true]) {
+				let reads = 0;
+				const invalidate = async () => {
+					const other = connect();
+					try { await other.execute(change); } finally { other.close(); }
+					return bindings();
+				};
+				let changed = concurrent ? undefined : await invalidate();
+				client.getPositions = async () => { reads++; return get(); };
+				client.getExecutionFills = async () => {
+					reads++;
+					if (concurrent) changed = await invalidate();
+					return fills;
+				};
+				await recoverPortfolio(db,client);
+				assert.ok(changed);
+				assert.equal(reads>0,concurrent);
+				reopen();
+				assert.equal(await recoverTransientReadHalt(db,client,Date.now()+120000),false);
+				reopen();
+				assert.deepEqual(await bindings(),changed);
+				const pending = await portfolioState();
+				assert.ok(pending.halt?.ownershipUnverified);
+				const raw = await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'");
+				assert.deepEqual({...pending,halt:JSON.parse(String(raw.rows[0].value))},original);
+				assert.equal(submits,2);
+				for (const owner of owners) await db.execute({
+					sql:"INSERT OR REPLACE INTO system_config(id,key,value,updated_at) VALUES(?,?,?,?)",
+					args:[owner.id,owner.key,owner.value,owner.updated_at],
+				});
+			}
+			client.getPositions = get;
 			// Recheck the frozen pool even if the position and its stop still look healthy.
 			client.getExecutionFills = async () => zero ? [...fills,added] : [entry,{...added,price:101}];
 			await expectPending();
@@ -332,11 +372,11 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			assert.deepEqual(closed, mode === "missing" ? [position.position_uid] : []);
 			assert.equal(writes, mode === "write" ? 1 : 0);
 			if (portfolio && zero) {
-				await reconcilePendingPortfolioExits(db, client);
+				await recoverPortfolio(db, client);
 				assert.equal((await db.execute("SELECT status FROM ai_portfolio_actions")).rows[0].status,"rejected");
 			}
 			if (portfolio && !zero) {
-				await reconcilePendingPortfolioExits(db, client);
+				await recoverPortfolio(db, client);
 				const next = await operationalRecoveryProof(db, halt);
 				if (proof) assert.equal(next, proof);
 				proof = next;
