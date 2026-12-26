@@ -9,6 +9,8 @@ import {
 import { ensureNativeProtection } from "./nativeProtection";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { latchAccountHalt } from "./accountSafety";
+import { canCloseNativeRemainder, latchLegReduction } from "./nativeProtectionReduction";
+import { runOwnedClose } from "./automaticCloseGuard";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
 import { stampTradeAttribution } from "./tradeSourceAttribution";
 import { assertQuantEnvironment, quantEnvironment } from "../quant/environment";
@@ -282,6 +284,7 @@ export interface NativeProtectionGuardResult {
 export async function ensureCryptoNativeProtectionOrEmergencyClose(
   input: NativeProtectionGuardInput,
 ): Promise<NativeProtectionGuardResult> {
+  const environment = quantEnvironment();
   const maxRetries = Math.max(0, Math.min(2, input.maxRetries ?? 1));
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -316,15 +319,20 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
 
   const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
   const scopedFill = input.haltReason.startsWith("resting_fill_protection_failed:") &&
-    quantEnvironment().exchange === "binance";
+    environment.exchange === "binance";
   // Native maintenance escalates confirmed coverage loss on the affected leg.
   // Single-leg open protection failures must use closeScope="leg" so they never sweep unrelated healthy positions.
-  await latchAccountHalt(input.db, input.haltReason, !scopedFill, { closeScope: "leg" }).catch((haltErr) => {
+  try {
+    if (scopedFill) await latchAccountHalt(input.db,input.haltReason,false,{closeScope:"leg"});
+    else await latchLegReduction(input.db,environment.id,input);
+  } catch (haltErr) {
     logger.error({ symbol: input.symbol, haltReason: input.haltReason, err: String(haltErr) }, "原生止损失败后持久化熔断异常");
-  });
+    await latchAccountHalt(input.db,input.haltReason,!scopedFill,{closeScope:"leg"});
+    throw haltErr;
+  }
 
-  if (!input.allowEmergencyClose || !input.positionUid || (scopedFill &&
-      !await (await import("./nativeProtectionReduction")).canCloseNativeRemainder(input.db,input.client,input))) {
+  if (!input.allowEmergencyClose || !input.positionUid || environment.id !== quantEnvironment().id ||
+      !await canCloseNativeRemainder(input.db,input.client,input).catch(()=>false)) {
     logger.error({ symbol: input.symbol, positionUid: input.positionUid, err: errMsg }, "原生止损未核实，保留熔断及降险待办");
     return { protected: false, retried: maxRetries > 0, emergencyClosed: false, error: errMsg };
   }
@@ -335,26 +343,29 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   );
 
   try {
-    input.onBeforeEmergencyClose?.();
-    const closeRes = input.emergencyCloseFn
-      ? await input.emergencyCloseFn()
-      : await (async () => {
-          const { closePositionTool } = await import("../tools/trading/tradeExecution");
-          const res: any = await closePositionTool.execute!(
-            { positionUid: input.positionUid, percentage: 100, force: true } as any,
-            {} as any,
-          );
-          return { success: Boolean(res?.success), message: String(res?.message || "") };
-        })();
+    const owner = { symbol: input.symbol, side: input.side, positionUid: input.positionUid };
+    const closeRes = await runOwnedClose(input.db, input.client, owner, async () => {
+      // Capture ownership before releasing the entry lock. The transport guard
+      // then checks the same entry and quantity again immediately before send.
+      input.onBeforeEmergencyClose?.();
+      if (environment.id !== quantEnvironment().id) return;
+      if (input.emergencyCloseFn) return input.emergencyCloseFn();
+      const { closePositionTool } = await import("../tools/trading/tradeExecution");
+      const res: any = await closePositionTool.execute!(
+        { ...owner, percentage: 100, force: true } as any,
+        {} as any,
+      );
+      return { success: Boolean(res?.success), message: String(res?.message || "") };
+    });
 
-    if (closeRes.success) {
+    if (closeRes?.success) {
       logger.warn(
         { symbol: input.symbol, positionUid: input.positionUid, message: closeRes.message },
         "原生止损安装失败后的紧急平仓已完成，零裸仓残留",
       );
       return { protected: false, retried: maxRetries > 0, emergencyClosed: true, error: errMsg };
     }
-    const emergencyError = closeRes.message || "紧急平仓未确认成功";
+    const emergencyError = closeRes?.message || "紧急平仓未确认成功";
     await latchAccountHalt(input.db, `${input.haltReason}:emergency_close_unconfirmed`, true, { closeScope: "leg" }).catch(() => {});
     return {
       protected: false,
@@ -365,7 +376,7 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
     };
   } catch (closeErr) {
     const emergencyError = closeErr instanceof Error ? closeErr.message : String(closeErr);
-    await latchAccountHalt(input.db, `${input.haltReason}:emergency_close_error`, true).catch(() => {});
+    await latchAccountHalt(input.db, `${input.haltReason}:emergency_close_error`, true, { closeScope: "leg" }).catch(() => {});
     logger.error({ symbol: input.symbol, positionUid: input.positionUid, err: emergencyError }, "原生止损失败后紧急平仓异常，账户维持强制清仓熔断");
     return {
       protected: false,

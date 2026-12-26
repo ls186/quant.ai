@@ -1427,7 +1427,8 @@ export async function closeAllPositions(reason: string, expected?: AccountHalt):
   // Older versions persisted a fill-specific failure as an account sweep.
   // A restart must not turn that stale reason into authority over other legs.
   if (isNativeLegHalt(halt)) {
-    const reduced = await retryNativeReductions(dbClient, exchangeClient, closeOwned);
+    const reduced = await retryNativeReductions(dbClient, exchangeClient, owner =>
+      closePositionTool.execute!({ ...owner, percentage:100, force:true }));
     if (!reduced || (await pendingNativeProtections(dbClient)).length || !exchangeClient.getOpenConditionalOrders) return false;
     // The scoped queue can be empty while a late stop has become visible again.
     // Do not sweep unrelated orders, but never certify an empty account from the queue alone.
