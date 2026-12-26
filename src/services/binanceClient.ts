@@ -27,6 +27,7 @@ import {
 import { binancePrivateRestBaseUrl, binancePublicRestBaseUrls } from "./binanceEndpointConfig";
 import { OrderNotSubmittedError, checkOrderBeforeSend } from "./orderSubmissionError";
 import { OrderLookupNotFoundError } from "./orderLookupNotFound";
+import { nativeReductionDispatch, ReductionClockRejection } from "./nativeReductionDispatch";
 import { createHash, createHmac } from "crypto";
 import { binanceUsdtRiskEnabled, readBinanceNativeUsdt, type BinanceUsdtRiskAccount } from "./binanceUsdtRisk";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -389,7 +390,11 @@ export class BinanceClient {
 
   // 中文注释：签名请求（自动时间偏移校准、超时、429 限流退避）
   private async signedFetch(endpoint: string, params: Record<string, string | number | boolean> = {}, method: "GET" | "POST" | "DELETE" = "GET", networkRetries: number = 1, beforeSend?: () => void | Promise<void>): Promise<any> {
-    await this.ensureTimeOffset();
+    const reduction = endpoint === "/fapi/v1/order" && method === "POST" ? nativeReductionDispatch.getStore() : undefined;
+    // A different process may own the next attempt. Verify its own clock
+    // before the journal's final protection and version checks.
+    if (reduction?.clockRejections) await this.ensureTimeOffset(true,true);
+    else await this.ensureTimeOffset();
     const prepared = endpoint === '/fapi/v1/order' && method === 'POST' ? this.preparedSubmission?.getStore() : undefined;
     const send = async (backdateMs = 500) => {
       await checkOrderBeforeSend(beforeSend);
@@ -465,6 +470,19 @@ export class BinanceClient {
         const code = errorBody?.code;
         const msg = errorBody?.msg || errorBody?.message || text;
         if (code === -1021 || (typeof msg === "string" && msg.toLowerCase().includes("recvwindow") && msg.toLowerCase().includes("timestamp"))) {
+          if (reduction) {
+            // JSON.parse alone discards duplicate fields. Accept only one
+            // unambiguous Binance error envelope for this POST, never an ACK.
+            if (res.status===400 && contentType.split(";")[0].trim()==="application/json" &&
+                code===-1021 && typeof errorBody.msg==="string" && errorBody.msg.trim() &&
+                text.match(/"(?:[^"\\]|\\.)*"\s*:/g)?.length===2 &&
+                Object.keys(errorBody).every(key=>key==="code" || key==="msg")) {
+              this.timeOffset=null;
+              recordExecutionClock(this,null);
+              throw new ReductionClockRejection({...params},()=>this.ensureTimeOffset(true,true));
+            }
+            throw new Error("Binance 减仓时间异常，缺少明确拒单凭据");
+          }
           if (prepared) {
             this.timeOffset = null;
             recordExecutionClock(this, null);
@@ -516,16 +534,18 @@ export class BinanceClient {
   }
 
   // 中文注释：时间偏移校准（TTL 内复用）
-  private async ensureTimeOffset(force: boolean = false): Promise<void> {
+  private async ensureTimeOffset(force: boolean = false, strict = false): Promise<void> {
     const now = Date.now();
     if (!force && this.timeOffset !== null && (now - this.lastTimeOffsetFetch) < this.timeOffsetTTL) return;
     try {
       const host = this.getHost();
       await exchangeRateLimiter.acquire("binance", "other");
       const evidenceRequestedAt=Date.now();
-      const {text} = await this.fetchText(`${host}/fapi/v1/time`, { headers: { "User-Agent": "nof1.ai/1.0", Connection: "keep-alive" } }, 15000);
+      const {res,text} = await this.fetchText(`${host}/fapi/v1/time`, { headers: { "User-Agent": "nof1.ai/1.0", Connection: "keep-alive" } }, 15000);
       const data = JSON.parse(text);
       const serverTime = Number(data.serverTime || 0);
+      if (strict && (!res.ok || !Number.isSafeInteger(data.serverTime) || serverTime<=0))
+        throw new Error("Binance 减仓校时未确认");
       if (Number.isFinite(serverTime) && serverTime > 0) {
         // Anchor to receipt time: queue/network delay must not make signed timestamps run ahead.
         const receivedAt = Date.now();
@@ -538,6 +558,7 @@ export class BinanceClient {
       }
     } catch (e) {
       recordExecutionClock(this,null);
+      if (strict) { this.timeOffset=null; throw new OrderNotSubmittedError(e); }
       // 中文注释：失败时使用保守负偏移，避免本机时间略快导致 Binance -1021。
       logger.warn(`服务器时间校准失败，使用保守时间偏移: ${String((e as any)?.message || e)}`);
       this.timeOffset = -2000;

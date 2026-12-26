@@ -22,7 +22,8 @@ import { assertQuantEnvironment, checkExecutionOwner } from "./environment";
 import { initQuantStorage } from "./storage";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { OrderNotSubmittedError } from "../services/orderSubmissionError";
-import { currentReductionSql, nativeReductionDispatch, pendingLegCloseSql, versionArgs } from "../services/nativeReductionDispatch";
+import { currentReductionSql, nativeReductionDispatch, pendingLegCloseSql, versionArgs,
+  ReductionClockRejection, settleClockRejection } from "../services/nativeReductionDispatch";
 import { duplicateOpenOrder } from "../services/fillOwnership";
 import {ConfirmedOrderRejectedError,saveConfirmedOrderRejection} from '../services/confirmedOrderRejection';
 import type { QuantExitRisk } from "./exitPolicy";
@@ -363,6 +364,14 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
     if (scoped && !dispatched) {
       await db.execute({sql:"UPDATE quant_order_intents SET status='aborted',updated_at=?,last_error=? WHERE client_order_id=? AND status='prepared'",
         args:[new Date().toISOString(),String(error),id]});
+      throw new OrderNotSubmittedError(error);
+    }
+    if (scoped && dispatched && error instanceof ReductionClockRejection &&
+        await settleClockRejection(db,error,id,row.environment,row.symbol,JSON.parse(row.request_json).size)) {
+      // The rejection is already terminal. A failed clock read must never
+      // downgrade it to an unknown POST or replay the old beforeSend.
+      try { await error.synchronize(); }
+      catch (cause) { throw new OrderNotSubmittedError(cause); }
       throw new OrderNotSubmittedError(error);
     }
     if(error instanceof ConfirmedOrderRejectedError) {

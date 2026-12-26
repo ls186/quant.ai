@@ -99,6 +99,7 @@ export const safetySuites = {
     'nativeProtectionRecovery.test.ts',
     'nativeLegScheduler.test.ts',
     'nativeReductionConcurrency.test.ts',
+    'binanceReductionClock.test.ts',
     'nativeLegKeltner.test.ts',
     'accountEquityEvidence.test.ts',
     'nativeProtectionIsolation.test.ts',

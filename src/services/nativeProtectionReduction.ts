@@ -46,7 +46,7 @@ async function managedRemainder(db: Client, client: IExchangeClient, leg: Leg) {
     quantity, local:row, position:matching[0] };
 }
 
-type Target = Leg & NativeProtectionLeg;
+type Target = Leg & NativeProtectionLeg & {clockRejections?:number};
 
 // Capture the local lifecycle even when the exchange read that failed protection
 // is still unavailable. The queued quantity is a ceiling, never an order size.
@@ -141,6 +141,10 @@ type Captured = {owner:NonNullable<Awaited<ReturnType<typeof managedRemainder>>>
 
 export async function runNativeReduction<T>(db:Client,client:IExchangeClient,
     {owner,target,version}:Captured,close:()=>Promise<T>, releaseEntry?:()=>void) {
+  // One fresh, independently authorized attempt after a timestamp rejection.
+  // Keep the target and halt on repeated rejection, including across restart.
+  const clockRejections = target.clockRejections ?? 0;
+  if (clockRejections !== 0 && clockRejections !== 1) return;
   const verify = async (ownId?:string) => {
     if (target.environment !== quantEnvironment().id ||
         !await reconciled(db,target,owner.quantity,ownId) ||
@@ -152,7 +156,7 @@ export async function runNativeReduction<T>(db:Client,client:IExchangeClient,
     releaseEntry?.();
     try { await verify(); }
     catch (error) { if (error instanceof OrderNotSubmittedError) return; throw error; }
-    return nativeReductionDispatch.run({version,positionUid:owner.positionUid,environment:target.environment,
+    return nativeReductionDispatch.run({version,clockRejections,positionUid:owner.positionUid,environment:target.environment,
       entryId:owner.entryId,quantity:owner.quantity,side:owner.side,verify},close);
   });
 }

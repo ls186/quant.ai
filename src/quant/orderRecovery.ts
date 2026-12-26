@@ -165,11 +165,13 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
     if (!release) continue;
     let environmentValid = false;
     let recoveringAddition = false;
+    let scopedReduction = false;
     let openingHaltReason: string | undefined;
     try {
       const intent = (await pendingQuantOrders(db, captured.symbol)).find(i => i.client_order_id === captured.client_order_id);
       if (!intent) continue;
       const context: QuantOrderContext = JSON.parse(intent.context_json), request = JSON.parse(intent.request_json);
+      scopedReduction = intent.action === "close" && !!context.nativeReductionId;
       if (intent.action === "close" && context.nativeReductionId && intent.status === "prepared") {
         // Race the adapter's final claim, never roll a sent order back to unsent.
         if (intent.environment !== quantEnvironment().id) continue;
@@ -373,7 +375,13 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       if (captured.status === "prepared")
         await db.execute({sql:"UPDATE quant_order_intents SET last_error=? WHERE client_order_id=? AND status='prepared'",
           args:[reason,captured.client_order_id]});
-      else await updateQuantOrder(db, captured.client_order_id, "uncertain", undefined, reason);
+      else if (scopedReduction) {
+        // A concurrent POST response may have proved rejection during lookup.
+        const changed=await db.execute({sql:`UPDATE quant_order_intents SET status='uncertain',last_error=?,updated_at=?
+          WHERE client_order_id=? AND status NOT IN ('aborted','unfilled','completed')`,
+          args:[reason,new Date().toISOString(),captured.client_order_id]});
+        if (!changed.rowsAffected) continue;
+      } else await updateQuantOrder(db, captured.client_order_id, "uncertain", undefined, reason);
       await latchAccountHalt(db, openingHaltReason ?? `quant_order_recovery:${captured.symbol}:${reason}`);
       // Even if order history lags, protect exchange-visible exposure using existing account hard stops.
       if (environmentValid && recoveringAddition) {
