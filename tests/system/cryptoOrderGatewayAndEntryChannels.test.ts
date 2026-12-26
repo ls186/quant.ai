@@ -1,10 +1,12 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createClient } from "@libsql/client";
 
+process.env.TRADING_ACCOUNT_ID = "offline-cryptoOrderGatewayAndEntryChannels";
 Object.assign(process.env, {
   EXCHANGE: "binance",
   BINANCE_USE_TESTNET: "true",
@@ -26,6 +28,7 @@ Date.now = () => fixedNow;
 const db = createClient({ url: process.env.DATABASE_URL! });
 const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindRuntimeOwner(db);
 
 const { quantEnvironment } = await import("../../src/quant/environment");
 const { initQuantStorage } = await import("../../src/quant/storage");

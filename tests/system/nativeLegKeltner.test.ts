@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
 import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { freezePositionPoolSnapshot, poolPositions } from "../../src/quant/positionPoolProof";
@@ -17,11 +17,13 @@ import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { retryNativeReductions } from "../../src/services/nativeProtectionReduction";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
+process.env.TRADING_ACCOUNT_ID = "offline-nativeLegKeltner";
 async function exercise(fresh: boolean) {
   const url="file:"+join(mkdtempSync(join(tmpdir(),"leg-keltner-")),"test.db").replaceAll("\\","/");
   let db=createClient({url});
   try {
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initMidTermTrendStorage(db);
     const contract="BTC_USDT", stamp=Date.now()-1000;
     const common={execution:"testnet" as const,environmentId:quantEnvironment().id,symbol:"BTC"};

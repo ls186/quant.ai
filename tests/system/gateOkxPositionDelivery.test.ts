@@ -1,4 +1,7 @@
 import "./helpers/safetyPreload.mjs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { GateClient } from "../../src/services/gateClient";
 import { OkxClient } from "../../src/services/okxClient";
@@ -10,7 +13,21 @@ import { quantDb as db, initQuantStorage } from "../../src/quant/storage";
 import { setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
 
 type Venue = "gate" | "okx";
-const venues: Venue[] = ["gate", "okx"];
+// Entry policy also reads the process-wide quantDb. Each child gets a fresh
+// DATABASE_URL from safetyPreload, including when launched by the gateway test.
+const selected = process.argv[2];
+if (!selected) {
+  for (const venue of ["gate", "okx"]) {
+    execFileSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), venue],
+      { stdio: "inherit", windowsHide: true });
+  }
+  db.close();
+  process.exit(0);
+}
+assert(selected === "gate" || selected === "okx");
+const venues: Venue[] = [selected];
+process.env.EXCHANGE = selected;
+process.env.TRADING_ACCOUNT_ID = `offline-delivery-${selected}`;
 const sol = {
   gate: [{ contract: "SOL_USDT", mode: "dual_long", quanto_multiplier: "1", size: "20", entry_price: "100", mark_price: "100", leverage: "2", margin: "1000" }],
   okx: [{ instId: "SOL-USDT-SWAP", posSide: "long", ctVal: "1", ctValCcy: "SOL", pos: "20", avgPx: "100", markPx: "100", lever: "2", imr: "1000" }],
@@ -30,6 +47,7 @@ function adapter(venue: Venue, request: () => unknown) {
 Object.assign(process.env, { TRADING_SYMBOLS: "ETH,SOL", SYMBOL_BLACKLIST: "" });
 setRuntimeConfigOverrides({ CRYPTO_GLOBAL_MAX_GROSS_MARGIN_PCT: "0.90" });
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindRuntimeOwner(db);
 await initQuantStorage(db);
 const catalog = async () => ["ETH", "SOL"].map(base => ({
   name: base + "_USDT", symbol: base + "USDT", instId: base + "-USDT-SWAP", state: "live",
@@ -39,7 +57,6 @@ GateClient.prototype.getAllContracts = catalog;
 OkxClient.prototype.getAllContracts = catalog;
 const outcomes = [];
 for (const venue of venues) {
-  process.env.EXCHANGE = venue;
   let reads = 0, sends = 0, invalidations = 0;
   const second = deferred();
   const exchange = adapter(venue, () => {
@@ -189,4 +206,4 @@ try {
 } finally {
   Date.now = realNow;
 }
-console.log("PASS Gate and OKX position delivery and GTX race");
+console.log("PASS", selected, "position delivery and GTX race");

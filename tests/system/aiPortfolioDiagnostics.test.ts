@@ -1,3 +1,4 @@
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
@@ -26,12 +27,14 @@ import {
 	portfolioQuoteBlock,
 } from "../../src/portfolio/executionDiagnostics";
 
+process.env.TRADING_ACCOUNT_ID = "offline-aiPortfolioDiagnostics";
 assert.equal(process.env.BINANCE_API_KEY, "offline-fixture");
 assert.equal(process.env.BINANCE_USE_TESTNET, "true");
 assert.ok(process.env.DATABASE_URL);
 const db = createClient({ url: process.env.DATABASE_URL });
 try {
 	await db.executeMultiple(CREATE_TABLES_SQL);
+	await bindRuntimeOwner(db);
 	assert.deepEqual(await latestPortfolioSteps(db, ["missing"]), []);
 	await initPortfolio(db);
 	const approval = { price: 100, leverage: 2 };

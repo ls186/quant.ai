@@ -333,6 +333,7 @@ async function emergencyRestart(url: string, exchange: string) {
   const environment = quantEnvironment().id;
   let db = createClient({url});
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   for (const side of ["long","short"]) {
     await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,

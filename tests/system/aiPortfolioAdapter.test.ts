@@ -1,3 +1,4 @@
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 const emergency = process.argv.includes("--missing-stop");
@@ -18,10 +19,12 @@ import { createExchangeClient } from "../../src/services/exchangeClient";
 import { mockNativeStops } from "./helpers/protectiveStops";
 import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { recoverPortfolio } from "../../src/portfolio/recovery";
+process.env.TRADING_ACCOUNT_ID = "offline-aiPortfolioAdapter";
 assert.equal(process.env.BINANCE_API_KEY, "offline-fixture");
 const db = createClient({ url: process.env.DATABASE_URL! });
 const now = Date.now();
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindRuntimeOwner(db);
 await db.execute({
 	sql: "INSERT INTO system_config(key,value,updated_at) VALUES('decision-dispatch:lease',?,?)",
 	args: [

@@ -16,7 +16,7 @@ import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { getAccountHalt, latchAccountHalt } from "../../src/services/accountSafety";
 import { clearProtectedAccountHaltAfterManualReconciliation } from "../../src/services/protectedHaltRecovery";
 import { dispatchContext, positionFingerprint } from "../../src/services/decisionDispatch";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { effectiveLocalStopPrice, readSoftStopLoss, writeTightenedSoftStopNote } from "../../src/quant/softStop";
 import { effectiveProfileMaxMarginPercent, clampMarginForPositionProfile } from "../../src/utils/positionProfiles";
 import { normalizeExchangeOpenOrders } from "../../src/utils/openOrdersFormat";
@@ -24,6 +24,7 @@ import { loadQuantStrategyHealth } from "../../src/quant/strategyHealth";
 import { mockNativeStops } from "./helpers/protectiveStops";
 import { positionExposure } from "../../src/services/positionExposure";
 
+process.env.TRADING_ACCOUNT_ID = "offline-p0SafetyHardening";
 const tmp = mkdtempSync(join(tmpdir(), "p0-safety-hardening-"));
 
 try {
@@ -85,6 +86,7 @@ try {
   {
     const db = createClient({ url: "file:" + join(tmp, "health.db") });
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     for (let i = 0; i < 30; i++) {
       const uid = `SYRUP-short-scalp-${i}`;
@@ -112,6 +114,7 @@ try {
     Object.assign(process.env, { EXCHANGE: "binance", BINANCE_API_KEY: "offline-p0", BINANCE_USE_TESTNET: "true" });
     const db = createClient({ url: "file:" + join(tmp, "portfolio-soft.db") });
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     await initPortfolio(db);
     const env = quantEnvironment();
@@ -222,6 +225,7 @@ try {
   {
     const db = createClient({ url: "file:" + join(tmp, "okx-trigger-recovery.db") });
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     const env = quantEnvironment();
     await db.execute({

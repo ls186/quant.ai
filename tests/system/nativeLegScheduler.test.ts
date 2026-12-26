@@ -6,6 +6,7 @@ import { stopDetails } from "./helpers/protectiveStops";
 
 // Start a second process on the same isolated ledger. No singleton client,
 // symbol lock or in-memory stop from the opening pass survives this boundary.
+process.env.TRADING_ACCOUNT_ID = "offline-nativeLegScheduler";
 const restart = process.argv[2];
 if (restart) process.env.DATABASE_URL = restart;
 Object.assign(process.env,{EXCHANGE:"gate",TRADING_SYMBOLS:"BTC",SYMBOL_BLACKLIST:""});
@@ -18,8 +19,9 @@ const {getAccountHalt} = await import("../../src/services/accountSafety");
 const {__riskCoordinatorReplay:replay} = await import("../../src/scheduler/riskCoordinator");
 const {ExchangeReadUnavailableError} = await import("../../src/services/exchangeReadFailure");
 const {latchLegReduction} = await import("../../src/services/nativeProtectionReduction");
-const {quantEnvironment} = await import("../../src/quant/environment");
+const {bindRuntimeOwner,quantEnvironment} = await import("../../src/quant/environment");
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindRuntimeOwner(db);
 await initQuantStorage(db);
 setRuntimeConfigOverrides({EXECUTION_MARKET_GATE_ENABLED:"false",ENABLE_REGIME_GATE:"false"});
 const client = createExchangeClient();

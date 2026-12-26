@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { initQuantStorage } from "../../src/quant/storage";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { pendingQuantOrders, prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
 import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { BinanceClient } from "../../src/services/binanceClient";
@@ -15,6 +15,7 @@ import { recheckOwnedClose } from "../../src/services/automaticCloseGuard";
 import { stopDetails } from "./helpers/protectiveStops";
 
 const dir=mkdtempSync(join(tmpdir(),"binance-clock-"));
+process.env.TRADING_ACCOUNT_ID = "offline-binanceReductionClock";
 const contract="BTC_USDT", environmentId=quantEnvironment().id;
 const response=(status:number,body:unknown)=>({
   res:{ok:status===200,status,headers:new Headers({"content-type":"application/json"})},text:JSON.stringify(body)
@@ -26,6 +27,7 @@ async function exercise(mode:"covered"|"lost"|"repeat"|"timeout"|"ambiguous"|"du
   const connect=()=>createClient({url:"file:"+join(dir,mode+".db").replaceAll("\\","/")});
   let db=connect();
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
     liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)

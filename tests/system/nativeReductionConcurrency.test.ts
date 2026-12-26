@@ -9,13 +9,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { initQuantStorage } from "../../src/quant/storage";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { pendingQuantOrders, prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
 import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { latchLegReduction, retryNativeReductions } from "../../src/services/nativeProtectionReduction";
 import { recheckOwnedClose } from "../../src/services/automaticCloseGuard";
 import { stopDetails } from "./helpers/protectiveStops";
 
+process.env.TRADING_ACCOUNT_ID = "offline-nativeReductionConcurrency";
 const [role,dir] = process.argv.slice(2);
 const root = dir || mkdtempSync(join(tmpdir(),"leg-concurrency-"));
 const venues = ["gate","binance","okx"];
@@ -41,6 +42,7 @@ if (!role) {
     process.env.EXCHANGE=venues.includes(name)?name:"gate";
     const db=connect(name);
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
       liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
