@@ -913,7 +913,7 @@ function buildCausalFundingMaps(rows: FundingRatePoint[]) {
       const sd = Math.sqrt(win.reduce((a, b) => a + (b - m) ** 2, 0) / win.length);
       z = sd > 1e-7 ? (row.r - m) / sd : 0;
     }
-    const hKey = Math.floor(row.t / HOUR_MS) * HOUR_MS;
+    const hKey = Math.ceil(row.t / HOUR_MS) * HOUR_MS;
     hourMap.set(hKey, { r: row.r, z });
     ordered.push({ t: row.t, r: row.r, z });
     win.push(row.r);
@@ -1047,20 +1047,14 @@ function createMidTerm4hRunner(
   const margin = createReplayMargin(config, () => equity, openPositions, pendingOrders);
   let marginCapSkippedCount = 0;
 
-  const stepAt = (t: number) => {
-    // 1. Apply 8h real funding cashflow + manage open positions at 1H resolution
+  // Stable tie-break for equal scores and simultaneous signals.
+  const decisionSymbols = [...new Set(config.symbols)].sort();
+  const settleHour = (t: number) => {
+    // 3. Resolve the entire hour only after every admission and fill, including new Keltner stops.
     for (const [sym, pos] of [...openPositions.entries()]) {
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = pos.side === "long";
-
-      if (applyFunding) {
-        const fr = fundingMaps.get(sym)?.hourMap.get(t);
-        if (fr) {
-          const curNotional = pos.notional * pos.remFrac * (bar.c / pos.entryPrice);
-          pos.accFunding += (isLong ? -1 : 1) * curNotional * fr.r;
-        }
-      }
 
       const hitSl = isLong ? bar.l <= pos.stopLoss : bar.h >= pos.stopLoss;
       const hitTp = pos.takeProfit > 0 && (isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit);
@@ -1096,6 +1090,8 @@ function createMidTerm4hRunner(
         continue;
       }
 
+      // A resting fill may occur after the high/low. Only the adverse stop is assumed reachable.
+      if (pos.engine === "ema20_gtx" && pos.entryTime === t) continue;
       if (isLong && bar.h > pos.peakPrice) pos.peakPrice = bar.h;
       if (!isLong && bar.l < pos.peakPrice) pos.peakPrice = bar.l;
 
@@ -1151,7 +1147,7 @@ function createMidTerm4hRunner(
         continue;
       }
 
-      if (t - pos.entryTime >= pos.maxHoldMs) {
+      if (t + HOUR_MS - pos.entryTime >= pos.maxHoldMs) {
         const exitPrice = bar.c;
         const grossRet = isLong ? (exitPrice - pos.entryPrice) / pos.entryPrice : (pos.entryPrice - exitPrice) / pos.entryPrice;
         const pnl = pos.realizedPnl + pos.accFunding + pos.notional * pos.remFrac * (grossRet - timeFee);
@@ -1181,8 +1177,8 @@ function createMidTerm4hRunner(
       }
 
       // Chandelier ATR trail update on 4H bar close for Keltner positions
-      if (pos.engine === "keltner" && t % FOUR_H_MS === 0) {
-        const closedBarOpen = t - FOUR_H_MS;
+      if (pos.engine === "keltner" && (t + HOUR_MS) % FOUR_H_MS === 0) {
+        const closedBarOpen = t + HOUR_MS - FOUR_H_MS;
         const idx4h = bars4hIdxBySymbol.get(sym)?.get(closedBarOpen);
         const atr4 = idx4h !== undefined ? (atr4hBySymbol.get(sym)?.[idx4h] ?? 0) : 0;
         if (atr4 > 0) {
@@ -1206,12 +1202,11 @@ function createMidTerm4hRunner(
         }
       }
     }
+  };
 
-    for (const [sym, order] of pendingOrders) {
-      if (t >= order.expiresAt) pendingOrders.delete(sym);
-    }
-    // 2. Check pending GTX limit fills / expirations at 1H resolution
-    for (const [sym, ord] of [...pendingOrders.entries()]) {
+  const fillResting = (t: number, resting: [string, PendingOrder][]) => {
+    // 2. Only orders already resting at the start of the hour may fill.
+    for (const [sym, ord] of resting) {
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (!bar) continue;
       const isLong = ord.side === "long";
@@ -1226,66 +1221,37 @@ function createMidTerm4hRunner(
               marginCapSkippedCount++;
             } else {
               margin.record(fillNotional / ord.leverage);
-              const instantSl = isLong ? bar.l <= ord.stopLoss : bar.h >= ord.stopLoss;
-              if (instantSl) {
-                // 保守盘中路径：挂单成交后同根 1H K 线击穿止损，按止损出场记入亏损（禁止静默删单抹除最坏插针）
-                const exitPrice = ord.stopLoss;
-                const grossRet = isLong
-                  ? (exitPrice - ord.limitPrice) / ord.limitPrice
-                  : (ord.limitPrice - exitPrice) / ord.limitPrice;
-                const pnl = fillNotional * (grossRet - feeMakerSlRoundTrip);
-                const netRet = fillNotional > 0 ? pnl / fillNotional : 0;
-                equity += pnl;
-                margin.record();
-                trades.push({
-                  symbol: sym,
-                  side: ord.side,
-                  entryTime: t,
-                  exitTime: t + HOUR_MS,
-                  entryPrice: Number(ord.limitPrice.toFixed(6)),
-                  exitPrice: Number(exitPrice.toFixed(6)),
-                  stopLoss: Number(ord.stopLoss.toFixed(6)),
-                  takeProfit: Number(ord.takeProfit.toFixed(6)),
-                  leverage: ord.leverage,
-                  notional: Number(fillNotional.toFixed(2)),
-                  pnlUsdt: Number(pnl.toFixed(3)),
-                  pnlPct: Number((netRet * 100).toFixed(2)),
-                  exitReason: "stop_loss",
-                  foldIndex: foldOf(t),
-                  initialStopLoss: Number(ord.stopLoss.toFixed(6)),
-                  partialTaken: false,
-                });
-              } else {
-                openPositions.set(sym, {
-                  symbol: sym,
-                  engine: "ema20_gtx",
-                  side: ord.side,
-                  entryTime: t,
-                  entryPrice: ord.limitPrice,
-                  initialStopLoss: ord.stopLoss,
-                  stopLoss: ord.stopLoss,
-                  takeProfit: ord.takeProfit,
-                  stopDist: ord.stopDist,
-                  leverage: ord.leverage,
-                  notional: fillNotional,
-                  remFrac: 1,
-                  realizedPnl: 0,
-                  accFunding: 0,
-                  partialTaken: false,
-                  peakPrice: ord.limitPrice,
-                  breakevenMoved: false,
-                  trailAtrMult: 0,
-                  maxHoldMs: maxHoldMsEma20,
-                });
-                margin.marks.set(sym, ord.limitPrice);
-              }
+              openPositions.set(sym, {
+                symbol: sym,
+                engine: "ema20_gtx",
+                side: ord.side,
+                entryTime: t,
+                entryPrice: ord.limitPrice,
+                initialStopLoss: ord.stopLoss,
+                stopLoss: ord.stopLoss,
+                takeProfit: ord.takeProfit,
+                stopDist: ord.stopDist,
+                leverage: ord.leverage,
+                notional: fillNotional,
+                remFrac: 1,
+                realizedPnl: 0,
+                accFunding: 0,
+                partialTaken: false,
+                peakPrice: ord.limitPrice,
+                breakevenMoved: false,
+                trailAtrMult: 0,
+                maxHoldMs: maxHoldMsEma20,
+              });
+              margin.marks.set(sym, ord.limitPrice);
             }
           }
         }
       }
     }
+  };
 
-    // 3. On 4H boundary, evaluate closed 4H candles using production evaluators (with shared BTC macro & 4H slice indicators)
+  const admitAtBoundary = (t: number) => {
+    // 1. On 4H boundary, evaluate closed 4H candles using production evaluators (with shared BTC macro & 4H slice indicators)
     if (t % FOUR_H_MS === 0) {
       const closedBarOpen = t - FOUR_H_MS;
       const btcIdx = btc4hIdxByTime.get(closedBarOpen);
@@ -1307,7 +1273,7 @@ function createMidTerm4hRunner(
       const cands: Cand[] = [];
 
       const eligible = entryUniverse?.(t);
-      for (const sym of config.symbols) {
+      for (const sym of decisionSymbols) {
         if (eligible && !eligible.has(sym)) continue;
         if (!bars1hMapBySymbol.get(sym)?.has(t)) continue;
         if (openPositions.has(sym) || pendingOrders.has(sym)) continue;
@@ -1479,6 +1445,27 @@ function createMidTerm4hRunner(
 
       equityPoints.push({ t, equity });
     }
+  };
+
+  const stepAt = (t: number) => {
+    for (const [sym, order] of pendingOrders) {
+      if (t >= order.expiresAt) pendingOrders.delete(sym);
+    }
+    const resting = [...pendingOrders.entries()];
+    // Funding at the boundary belongs only to carried positions. Never value it at this hour's close.
+    if (applyFunding) {
+      for (const [sym, pos] of openPositions) {
+        const fr = fundingMaps.get(sym)?.hourMap.get(t);
+        if (!fr) continue;
+        const mark = margin.marks.get(sym) ?? pos.entryPrice;
+        pos.accFunding += (pos.side === "long" ? -1 : 1) * pos.notional * pos.remFrac * (mark / pos.entryPrice) * fr.r;
+      }
+      margin.record();
+    }
+
+    admitAtBoundary(t);
+    fillResting(t, resting);
+    settleHour(t);
     for (const sym of openPositions.keys()) {
       const bar = bars1hMapBySymbol.get(sym)?.get(t);
       if (bar) margin.marks.set(sym, bar.c);
@@ -1740,12 +1727,13 @@ function createRange15mRunner(
   const foldOf = (t: number) => Math.min(config.folds - 1, Math.max(0, Math.floor((t - windowStartMs) / foldSpan))) + 1;
   const costMult = clamp(config.costMultiplier, 0.5, 5.0, 1.0);
   const feeRoundTrip = 0.0012 * costMult; // 12 bps Maker entry + Taker/Maker exit (scaled by costMultiplier)
-  const margin = createReplayMargin(config, () => equity, openPositions);
+  const attempts = new Map<string, OpenPos>();
+  const margin = createReplayMargin(config, () => equity, openPositions, attempts);
   let marginCapSkippedCount15m = 0;
 
-  const stepIndex = (ti: number) => {
-    const t = timeline[ti];
-    // 1. Exit checks on current bar (Pure Exit: SL -> TP -> maxHolding)
+  const decisionSymbols = [...new Set(config.symbols)].sort();
+  const settleQuarter = (t: number) => {
+    // 2. Exit checks on current bar (Pure Exit: SL -> TP -> maxHolding)
     for (const [sym, pos] of [...openPositions.entries()]) {
       const pre = preBySymbol.get(sym);
       const idx = pre?.idxByTime.get(t);
@@ -1753,6 +1741,7 @@ function createRange15mRunner(
       const bar = pre.bars[idx];
       const isLong = pos.side === "long";
       const hitSl = isLong ? bar.l <= pos.stopLoss : bar.h >= pos.stopLoss;
+      if (pos.entryTime === t && !hitSl) continue;
       const hitTp = isLong ? bar.h >= pos.takeProfit : bar.l <= pos.takeProfit;
       const hitTime = t + MIN15_MS >= pos.expiresAt;
       if (hitSl || hitTp || hitTime) {
@@ -1785,13 +1774,15 @@ function createRange15mRunner(
         margin.record();
       }
     }
+  };
 
-    // 2. Entry scan on closed previous 15m bar -> passive GTX fill attempt at -5 bps on bar t
+  const admitAttempts = (t: number) => {
+    // 1. Entry scan on closed previous 15m bar -> passive GTX fill attempt at -5 bps on bar t
     const closedHourOpen = Math.floor(t / HOUR_MS) * HOUR_MS - HOUR_MS;
     const btcHour = btc1hByTime.get(closedHourOpen);
 
-    for (const sym of config.symbols) {
-      if (openPositions.has(sym) || openPositions.size >= config.maxConcurrent) continue;
+    for (const sym of decisionSymbols) {
+      if (openPositions.has(sym) || openPositions.size + attempts.size >= config.maxConcurrent) continue;
       const pre = preBySymbol.get(sym);
       const idx = pre?.idxByTime.get(t);
       if (!pre || idx === undefined || idx < 20) continue;
@@ -1885,10 +1876,7 @@ function createRange15mRunner(
       if (netReward < 0.001 || netReward / netRisk < 1.2) continue;
 
       // Passive GTX limit at -5 bps improvement, filled if current bar touches limit price
-      const barNow = pre.bars[idx];
       const limitPrice = side === "long" ? curBar.c * (1 - 0.0005) : curBar.c * (1 + 0.0005);
-      const filled = side === "long" ? barNow.l <= limitPrice : barNow.h >= limitPrice;
-      if (!filled) continue;
 
       // 高波动风险折半（对齐 VOLATILITY_REGIME: baselineBars=100, highExpansion=1.8, highAtrFraction=0.015, highRiskScale=0.5）
       let atrBaseline = 0;
@@ -1918,38 +1906,9 @@ function createRange15mRunner(
       const stopLoss = side === "long" ? limitPrice * (1 - stopPct) : limitPrice * (1 + stopPct);
       const takeProfit = side === "long" ? limitPrice * (1 + targetPct) : limitPrice * (1 - targetPct);
 
-      // 保守盘中路径：同根 15m K 线成交后若击穿止损，立即按止损结算，禁止把已打损仓位留到下一根
+      // Reserve every admitted attempt before inspecting the current candle.
       margin.record(notional / leverage);
-      const instantSl = side === "long" ? barNow.l <= stopLoss : barNow.h >= stopLoss;
-      if (instantSl) {
-        const grossRet = side === "long" ? (stopLoss - limitPrice) / limitPrice : (limitPrice - stopLoss) / limitPrice;
-        const netRet = grossRet - feeRoundTrip;
-        const pnl = notional * netRet;
-        equity += pnl;
-        margin.record();
-        trades.push({
-          symbol: sym,
-          side,
-          entryTime: t,
-          exitTime: t + MIN15_MS,
-          entryPrice: Number(limitPrice.toFixed(6)),
-          exitPrice: Number(stopLoss.toFixed(6)),
-          stopLoss: Number(stopLoss.toFixed(6)),
-          takeProfit: Number(takeProfit.toFixed(6)),
-          leverage,
-          notional: Number(notional.toFixed(2)),
-          pnlUsdt: Number(pnl.toFixed(3)),
-          pnlPct: Number((netRet * 100).toFixed(2)),
-          exitReason: "stop_loss",
-          foldIndex: foldOf(t),
-        });
-        if (postSlCooldownMs > 0) {
-          slCooldownUntil.set(`${sym}:${side}`, t + MIN15_MS + postSlCooldownMs);
-        }
-        continue;
-      }
-
-      openPositions.set(sym, {
+      attempts.set(sym, {
         symbol: sym,
         side,
         entryTime: t,
@@ -1960,8 +1919,22 @@ function createRange15mRunner(
         leverage,
         expiresAt: t + maxHoldMs,
       });
-      margin.marks.set(sym, limitPrice);
     }
+    for (const [sym, order] of attempts) {
+      const pre = preBySymbol.get(sym)!;
+      const bar = pre.bars[pre.idxByTime.get(t)!];
+      if (order.side === "long" ? bar.l <= order.entryPrice : bar.h >= order.entryPrice) {
+        openPositions.set(sym, order);
+        margin.marks.set(sym, order.entryPrice);
+      }
+    }
+    attempts.clear();
+  };
+
+  const stepIndex = (ti: number) => {
+    const t = timeline[ti];
+    admitAttempts(t);
+    settleQuarter(t);
     for (const sym of openPositions.keys()) {
       const pre = preBySymbol.get(sym);
       const idx = pre?.idxByTime.get(t);
@@ -1969,7 +1942,7 @@ function createRange15mRunner(
     }
     margin.record();
 
-    if (ti % 16 === 0) equityPoints.push({ t, equity });
+    if (ti % 16 === 0) equityPoints.push({ t: t + MIN15_MS, equity });
   };
 
   const finish = (): QuantLabBacktestResult => {
@@ -2055,6 +2028,7 @@ export async function runRange15mSimulationAsync(
 export async function loadQuantLabSimulationInputs(
   rawConfig: Partial<QuantLabBacktestConfig>,
   deps: {
+    db?: Client;
     now?: number;
     loadBars?: (symbol: string, interval: "1h" | "15m", startMs: number, endMs: number) => Promise<OhlcvBar[]>;
     loadFunding?: (symbol: string, startMs: number, endMs: number) => Promise<FundingRatePoint[]>;
@@ -2070,7 +2044,7 @@ export async function loadQuantLabSimulationInputs(
   fetchedSymbols: number;
 }> {
   const config = validateQuantLabConfig(rawConfig);
-  Object.assign(config, await runtimeReplayLimits(config));
+  Object.assign(config, await runtimeReplayLimits(config, deps.db ?? defaultDb));
   const now = deps.now ?? Date.now();
   const is4h = config.strategy === "midterm_4h_ema20_gtx" || config.strategy === "midterm_4h_dual_trend";
   const interval: "1h" | "15m" = is4h ? "1h" : "15m";

@@ -5,7 +5,8 @@ import {
   type QuantLabBacktestConfig, type QuantLab4hEvalCache, type QuantLabBacktestResult,
 } from "../../src/backtesting/quantLabBacktester";
 import { createReplayMargin } from "../../src/backtesting/quantLabMargin";
-import { setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
+import { createClient } from "@libsql/client";
+import { clearRuntimeConfigOverrides, setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
 
 const H = 3600000, M = H / 4;
 const meta = { cachedSymbols: 0, fetchedSymbols: 0, startedAt: 0 };
@@ -71,17 +72,74 @@ async function main() {
   assert.equal(fills.summary.trades, 2);
   assert.ok(fills.recentTrades.every(t => t.exitReason === "stop_loss" && t.pnlUsdt < 0));
   assert.equal(fills.recentTrades[1].notional, 300);
-  assert.equal(fills.recentTrades[0].notional, 100); // first stop releases its reserve
+  assert.equal(fills.recentTrades[0].notional, 100); // both fills precede any stop
   assert.ok(trend([...hours.slice(0, 841), { ...hours[841], l: 96, c: 96 }], ["ETH", "SOL"])
     .summary.maxGrossMarginPct! > 20);
 
   // After marking a loss on ETH, SOL must resize while the third reservation stays locked.
   const delayed = new Map([["ETH", [...hours.slice(0, 841), { ...hours[841], l: 96, c: 96 }, { ...hours[841], t: 842 * H }]],
     ["SOL", [...hours.slice(0, 841), { ...hours[841], l: 101 }, { ...hours[841], t: 842 * H }]],
-    ["BNB", [...hours.slice(0, 841), { ...hours[841], l: 101 }, { ...hours[841], t: 842 * H, l: 101 }]]]);
-  const resized = trend(hours, ["ETH", "SOL", "BNB"], 843 * H, delayed, 0.4);
+    ["XRP", [...hours.slice(0, 841), { ...hours[841], l: 101 }, { ...hours[841], t: 842 * H, l: 101 }]]]);
+  const resized = trend(hours, ["ETH", "SOL", "XRP"], 843 * H, delayed, 0.4);
   assert.equal(resized.recentTrades.find(t => t.symbol === "SOL")?.notional, 290.4);
   assert.equal(resized.summary.maxAdmissionMarginPct, 40);
+
+  // The 844h decision cannot consume an exit first observed at 845h.
+  function dual(mode: "first" | "recycle" | "resting" | "tie" | "short", reverse = false,
+    maxConcurrent = 1, ttlHours = 12, append = false) {
+    const symbols = reverse ? ["SOL", "ETH"] : ["ETH", "SOL"];
+    const cache: QuantLab4hEvalCache = new Map();
+    for (const symbol of symbols) for (const barClose of [start, start + 4 * H]) {
+      const enabled = mode === "tie" ? barClose === start : (symbol === "ETH") === (barClose === start);
+      const gtx = mode === "resting" && symbol === "ETH";
+      const setup = {
+        symbol, barClose, side: mode === "short" ? "short" as const : "long" as const,
+        closePrice: 100, limitPrice: 100, stopLoss: mode === "short" ? 105 : 95,
+        takeProfit: 115, stopPct: 0.05, recommendedLeverage: 2, reason: "timing",
+        metrics: { ema20: 100, ema50: 99, ema100: 98, ema200: 97, adx14: 30, atr14: 1,
+          er20: 0.5, distancePct: 0, upperBand: 102, lowerBand: 98, extensionAtr: 0 },
+      };
+      cache.set(`${barClose}:${symbol}`, {
+        kSetup: { ...setup, qualified: enabled && !gtx }, eSetup: { ...setup, qualified: enabled && gtx },
+      });
+    }
+    const data = new Map(symbols.map(symbol => [symbol, Array.from({ length: append ? 849 : 846 }, (_, i) => {
+      const hit = symbol === "ETH" && i === (mode === "first" || mode === "short" ? 840 : 844);
+      const c = i >= 846 ? 150 : mode === "resting" && i < 844 ? 101 : 100;
+      return { t: i * H, o: c, c, h: hit && mode === "short" ? 110 : c + 1,
+        l: hit && mode !== "tie" ? 90 : c, v: 10 };
+    })]));
+    return runMidTerm4hSimulation({ ...cfg, strategy: "midterm_4h_dual_trend", symbols, ttlHours,
+      fundingFilterMode: "off", maxConcurrent, grossMarginLimit: 0.30 }, data, start, 846 * H,
+      meta, new Map(), undefined, cache);
+  }
+  for (const reverse of [false, true]) {
+    for (const mode of ["first", "short"] as const) {
+      const result = dual(mode, reverse);
+      const eth = result.recentTrades.find(t => t.symbol === "ETH")!;
+      assert.deepEqual([eth.entryTime / H, eth.exitTime / H, eth.exitReason, eth.pnlUsdt],
+        [840, 841, "stop_loss", -15.42]);
+      assert.equal(result.recentTrades[0].symbol, "SOL");
+      assert.equal(result.summary.maxAdmissionMarginPct, 15);
+      assert.deepEqual(deterministic(dual(mode, reverse, 1, 12, true)), deterministic(result));
+    }
+    for (const mode of ["recycle", "resting"] as const) {
+      const single = dual(mode, reverse);
+      assert.deepEqual(single.recentTrades.map(t => [t.symbol, t.exitTime / H, t.exitReason]),
+        [["ETH", 845, "stop_loss"]]);
+      const both = dual(mode, reverse, 2);
+      assert.equal(both.summary.maxAdmissionMarginPct, 30);
+      assert.ok(both.recentTrades.every(t => t.notional === 300));
+      assert.equal(both.summary.trades, 2);
+      assert.deepEqual(deterministic(dual(mode, reverse, 2, 12, true)), deterministic(both));
+    }
+    assert.equal(dual("tie", reverse).recentTrades[0].symbol, "ETH");
+    assert.deepEqual(dual("resting", reverse, 1, 4).recentTrades.map(t => t.symbol), ["SOL"]);
+    const symbols = reverse ? ["SOL", "ETH"] : ["ETH", "SOL"];
+    const simultaneous = runRange15mSimulation({ ...cfg, symbols, maxConcurrent: 1 },
+      new Map(symbols.map(sym => [sym, stop])), 311 * M, 313 * M, meta);
+    assert.deepEqual(simultaneous.recentTrades.map(t => t.symbol), ["ETH"]);
+  }
 
   const book = createReplayMargin({ grossMarginLimit: 0.2, maxNetSideNotionalMult: 0.4 }, () => 1000,
     new Map([["ETH", { symbol: "ETH", side: "long", notional: 200, leverage: 2, entryPrice: 100 }]]),
@@ -108,6 +166,33 @@ async function main() {
     assert.deepEqual(frozen.marginSnapshot, { combined: 0.12, crypto: 0.15, side: 0.5 });
     assert.equal(createReplayMargin(frozen, () => 1000, new Map()).budget("long", 2).notional, 240);
   }
+  for (const bad of ["", "0.09", "1.1", "0.2x", "1e-1"]) {
+    setRuntimeConfigOverrides({ ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT: bad });
+    await assert.rejects(loadQuantLabSimulationInputs(cfg, { loadBars: async () => [] }), /联合保证金/);
+  }
+  const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
+  clearRuntimeConfigOverrides([key]);
+  const db = createClient({ url: "file::memory:" });
+  try {
+    const read = () => loadQuantLabSimulationInputs(cfg, { db, loadBars: async () => [] });
+    await assert.rejects(read(), /system_config/);
+    await db.execute("CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT)");
+    assert.equal((await read()).config.marginSnapshot?.combined, 0.1);
+    delete process.env[key];
+    assert.equal((await read()).config.marginSnapshot?.combined, 0.9);
+    await db.execute({ sql: "INSERT INTO system_config VALUES (?, '0.25')", args: ["runtime:" + key] });
+    const prior = await read();
+    assert.equal(prior.config.marginSnapshot?.combined, 0.25);
+    await db.execute("UPDATE system_config SET value='0.11'");
+    assert.equal((await read()).config.marginSnapshot?.combined, 0.11);
+    assert.equal(createReplayMargin(prior.config, () => 1000, new Map()).limits.marginSnapshot.combined, 0.25);
+    await db.execute("UPDATE system_config SET value=NULL");
+    await assert.rejects(read(), /联合保证金/);
+  } finally {
+    db.close();
+  }
+  assert.throws(() => createReplayMargin({ marginSnapshot: { combined: 0, side: 0, crypto: 0.9 } },
+    () => 1000, new Map()), /联合保证金/);
 }
 main().then(() => { console.log("PASS quantLabBacktestWindowMargin"); process.exit(0); })
   .catch(error => { console.error(error); process.exit(1); });

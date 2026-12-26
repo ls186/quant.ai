@@ -1,4 +1,5 @@
 import test from "node:test";
+import { setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
 import assert from "node:assert/strict";
 import {
   computeFundingCrowdingStats,
@@ -21,6 +22,7 @@ import {
   type OhlcvBar,
 } from "../../src/backtesting/quantLabBacktester";
 
+setRuntimeConfigOverrides({ ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT: "0.90" });
 const HOUR_MS = 3_600_000;
 const FOUR_H_MS = 4 * HOUR_MS;
 const DAY_MS = 24 * HOUR_MS;
