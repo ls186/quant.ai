@@ -1541,11 +1541,33 @@ async function verifyTokenizedExchangePosition(client: ExecutionClient, contract
 }
 
 async function assertTokenizedAccountSafety(client: ExecutionClient, margin: number) {
+  const maxCombinedRaw = Number(
+    await getRuntimeString("ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT", process.env.ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT || "0.90"),
+  );
+  const maxCombinedMarginPct = Number.isFinite(maxCombinedRaw) && maxCombinedRaw > 0
+    ? Math.min(1.0, Math.max(0.1, maxCombinedRaw))
+    : 0.90;
   await assertAccountRiskIncreaseAllowed(dbClient, async () => {
     const account = await client.getFuturesAccount?.();
     const available = account?.available;
     if (!account || available === null || available === undefined || String(available).trim() === "" ||
         !Number.isFinite(Number(available)) || Number(available) < margin) throw new Error("账户可用保证金不足或不可核验");
+    const totalNum = Number(account.total);
+    const uplNum = account.unrealisedPnl === undefined || account.unrealisedPnl === null || String(account.unrealisedPnl).trim() === ""
+      ? 0
+      : Number(account.unrealisedPnl);
+    if (Number.isFinite(totalNum) && Number.isFinite(uplNum)) {
+      const equity = totalNum + uplNum;
+      if (equity > 0) {
+        const usedMargin = Math.max(0, equity - Number(available));
+        const projectedPct = (usedMargin + Math.max(0, margin)) / equity;
+        if (projectedPct > maxCombinedMarginPct + 1e-9) {
+          throw new OrderNotSubmittedError(
+            `全账户跨资产联合保证金占用将达 ${(projectedPct * 100).toFixed(1)}%，超过上限 ${(maxCombinedMarginPct * 100).toFixed(0)}%，禁止继续新增美股敞口`,
+          );
+        }
+      }
+    }
     return account;
   });
 }

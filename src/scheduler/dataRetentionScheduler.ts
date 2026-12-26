@@ -54,17 +54,27 @@ export function createDataRetentionScheduler(
             logger.warn(`研究快照瘦身跳过: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        if ((result.deletedCount >= 200 || compacted.compactedCount > 0 || result.archive?.archived) && !signal.aborted) {
+        if (!signal.aborted) {
           try {
-            const vacuum = await reclaimIncrementalVacuumPages(db, 64);
-            if (vacuum.reclaimedPages > 0) {
-              logger.info(`SQLite 增量空间回收: 释放 ${vacuum.reclaimedPages} 页 (剩余空闲页 ${vacuum.freelistAfter})`);
-            } else if (vacuum.mode !== 2 && vacuum.freelistBefore > 0) {
-              logger.warn(`SQLite 当前 auto_vacuum=${vacuum.mode}（非 INCREMENTAL），存在 ${vacuum.freelistBefore} 个空闲页未退还 OS；建议在停服维护窗口执行 PRAGMA auto_vacuum=INCREMENTAL; VACUUM;`);
+            // Even when scheduled age-deletion count is 0, scanner_gate_events row-cap trimming
+            // (trimGateDiagnostics) can leave freelist pages; reclaim whenever freelist accumulates.
+            const freelistCount = Number((await db.execute('PRAGMA freelist_count')).rows[0]?.freelist_count ?? 0);
+            const shouldVacuum =
+              result.deletedCount >= 200 ||
+              compacted.compactedCount > 0 ||
+              Boolean(result.archive?.archived) ||
+              freelistCount >= 64;
+            if (shouldVacuum) {
+              const vacuum = await reclaimIncrementalVacuumPages(db, freelistCount >= 256 ? 256 : 64);
+              if (vacuum.reclaimedPages > 0) {
+                logger.info(`SQLite 增量空间回收: 释放 ${vacuum.reclaimedPages} 页 (剩余空闲页 ${vacuum.freelistAfter})`);
+              } else if (vacuum.mode !== 2 && vacuum.freelistBefore > 0) {
+                logger.warn(`SQLite 当前 auto_vacuum=${vacuum.mode}（非 INCREMENTAL），存在 ${vacuum.freelistBefore} 个空闲页未退还 OS；建议在停服维护窗口执行 PRAGMA auto_vacuum=INCREMENTAL; VACUUM;`);
+              }
             }
           } catch {}
         }
-        if ((result.deletedCount > 0 || compacted.compactedCount > 0 || result.archive?.archived) && !signal.aborted) {
+        if (!signal.aborted) {
           try {
             const ckpt = await checkpointWal(db, 'PASSIVE');
             if (ckpt.checkpointed > 0) {

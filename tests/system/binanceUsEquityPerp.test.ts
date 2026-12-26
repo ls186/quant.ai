@@ -237,6 +237,35 @@ try {
 		},
 	};
 
+	// Cross-asset combined margin ceiling: when crypto positions already consume 88% of shared wallet
+	// (available=120 out of total=1000), a new 60U US equity margin (projected 94% > 90% cap) must fail closed.
+	{
+		const tightClient = {
+			...execClient,
+			getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "120" }),
+		};
+		const blockedRes = await tradingService.executeTokenizedStockContractOpen(
+			{
+				symbol: "NVDAUSDT",
+				side: "long",
+				leverage: 2,
+				marginUsdt: 60,
+				confidence: 0.85,
+				stopLoss: 184.5,
+				takeProfit: 204.0,
+				riskUsd: 3.5,
+				maxHoldingHours: 72,
+				market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
+				session: classifyTokenizedStockSession(new Date(fixedNow)),
+				idempotencyKey: "nvda-open-combined-margin-cap-1",
+			},
+			{ client: tightClient },
+		);
+		assert.equal(blockedRes.success, false, "Cross-asset combined margin > 90% must block US equity open");
+		assert.match(String(blockedRes.message || ""), /联合保证金占用/);
+		assert.equal(orderSeq, 0, "Blocked open must not send any exchange order");
+	}
+
 	const openRes = await tradingService.executeTokenizedStockContractOpen(
 		{
 			symbol: "NVDAUSDT",

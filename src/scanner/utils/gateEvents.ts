@@ -369,15 +369,44 @@ function compactCandidateEvidence(raw: unknown): Record<string, unknown> | undef
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const ce = raw as Record<string, unknown>;
 	return {
+		...(ce.protocol !== undefined ? { protocol: ce.protocol } : {}),
 		...(ce.candidateId !== undefined ? { candidateId: ce.candidateId } : {}),
 		...(ce.scanId !== undefined ? { scanId: ce.scanId } : {}),
 		...(ce.source !== undefined ? { source: ce.source } : {}),
 		...(ce.ruleVersion !== undefined ? { ruleVersion: ce.ruleVersion } : {}),
+		...(ce.observedAt !== undefined ? { observedAt: ce.observedAt } : {}),
+	};
+}
+
+function compactAggregationEvidence(raw: unknown): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const ae = raw as Record<string, unknown>;
+	let stages: Record<string, unknown> | undefined;
+	if (ae.stages && typeof ae.stages === "object" && !Array.isArray(ae.stages)) {
+		const kept: Record<string, unknown> = {};
+		for (const [stageName, stageVal] of Object.entries(ae.stages as Record<string, unknown>)) {
+			if (stageVal && typeof stageVal === "object" && !Array.isArray(stageVal)) {
+				const st = stageVal as Record<string, unknown>;
+				if (st.status === "not_evaluated") continue;
+				kept[stageName] = {
+					...(st.status !== undefined ? { status: st.status } : {}),
+					...(st.reason !== undefined ? { reason: st.reason } : {}),
+				};
+			}
+		}
+		if (Object.keys(kept).length > 0) stages = kept;
+	}
+	return {
+		...(ae.protocol !== undefined ? { protocol: ae.protocol } : {}),
+		...(ae.scope !== undefined ? { scope: ae.scope } : {}),
+		...(ae.outcome !== undefined ? { outcome: ae.outcome } : {}),
+		...(ae.reason !== undefined ? { reason: ae.reason } : {}),
+		...(stages ? { stages } : {}),
 	};
 }
 
 /**
- * 瘦身写入 SQLite 的高频 gate 事件 metadata_json，消除每条 ~3.5KB 的重复过滤器全文膨胀；
+ * 瘦身写入 SQLite 的高频 gate 事件 metadata_json，消除每条 ~1.4-3.5KB 的重复过滤器全文膨胀；
  * 保留所有下游报表（scanner_report_gates）、诊断与审计依赖字段，且内存对象保持完整供 recordGateShadow 消费。
  */
 export function compactGateMetadataForStorage(
@@ -396,8 +425,12 @@ export function compactGateMetadataForStorage(
 
 	const out: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(meta)) {
-		if (k === "candidateEvidence") {
-			out.candidateEvidence = compactCandidateEvidence(v);
+		if (k === "candidateEvidence" || k === "evidence") {
+			out[k] = compactCandidateEvidence(v);
+			continue;
+		}
+		if (k === "aggregationEvidence") {
+			out[k] = compactAggregationEvidence(v);
 			continue;
 		}
 		if (k === "gateShadow" && v && typeof v === "object" && !Array.isArray(v)) {

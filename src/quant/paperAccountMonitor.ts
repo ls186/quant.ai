@@ -1,5 +1,5 @@
 import type { Client } from "@libsql/client";
-import { initQuantStorage,loadQuantConfig,quantDb } from "./storage";
+import { initQuantStorage,quantDb } from "./storage";
 import { recordPaperAccountObservation } from "./paperAccountStore";
 import { paperAccountHash } from "./paperAccountValuation";
 import { quantSimulationSource } from "./simulationExecution";
@@ -58,8 +58,9 @@ function readIdleHeartbeatMs():number {
   return Number.isFinite(raw)&&raw>=5000?Math.floor(raw):DEFAULT_IDLE_HEARTBEAT_MS;
 }
 /**
- * Avoid appending identical empty-account snapshots every 5s when running live/testnet with zero paper positions.
- * Keeps full 5s cadence whenever execution==='paper' or any paper position is open, and immediately records on policy change or heartbeat.
+ * Avoid appending identical empty-account snapshots every 5s whenever there are zero open paper positions.
+ * Keeps full 5s cadence while any paper position is open, and immediately records on policy/equity change or hourly heartbeat.
+ * Paper entry admission (`capturePaperAccountAdmission`) always calls `refreshPaperAccount()` on demand before opening.
  */
 export async function shouldRecordPeriodicPaperObservation(
   db:Client=quantDb,
@@ -70,8 +71,7 @@ export async function shouldRecordPeriodicPaperObservation(
   await initQuantStorage(db);
   const openRow=(await db.execute("SELECT 1 FROM quant_paper_positions WHERE status='open' LIMIT 1")).rows[0];
   if(openRow)return true;
-  const execution=executionOverride??(await loadQuantConfig(db).catch(()=>null))?.execution;
-  if(execution==="paper")return true;
+  void executionOverride;
   const source=quantSimulationSource();
   const latest=(await db.execute({sql:"SELECT observed_at,payload FROM quant_paper_account_observations WHERE source=? ORDER BY revision DESC LIMIT 1",args:[source]})).rows[0];
   if(!latest)return true;
