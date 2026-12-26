@@ -1,6 +1,7 @@
 // Deterministic, credential-free core safety & strategy test suites.
 export const safetySuites = {
   fast: [
+    'conditionalRisk.test.ts',
     'quantLabBacktestWindowMargin.test.ts',
     'portfolioHistorySchema.test.ts',
     'googleAuth.test.ts',

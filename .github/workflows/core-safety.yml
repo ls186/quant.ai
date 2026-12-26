@@ -102,3 +102,5 @@ jobs:
         run: npx tsx tests/system/binanceUsEquityPerp.test.ts
       - name: Tokenized stock real execution regression with offline fixtures
         run: npx tsx tests/system/tokenizedStockContractRealExecution.test.ts
+      - name: Conditional order ownership and opening risk regression
+        run: npx tsx tests/system/conditionalRisk.test.ts
