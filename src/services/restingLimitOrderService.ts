@@ -17,7 +17,7 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
-import { readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
+import { withEntryAccount, readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -450,21 +450,28 @@ export async function placeLlmRestingLimitOrder(
     const contract = `${symbol}_USDT`;
     await approval?.beforeQuote?.();
     const quoteRequestedAt = Date.now();
-    const [positions, { account, equity, available }, contractInfo, book] = await Promise.all([
+    const checkAccount = async () => {
+      const snapshot = await readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount()));
+      try {
+        await assertAccountRiskIncreaseAllowed(db, async () => snapshot.account);
+        return { snapshot };
+      } catch (error) {
+        return { error: error instanceof Error ? error : new Error(String(error)) };
+      }
+    };
+    const [checked, [positions, contractInfo, book]] = await withEntryAccount(checkAccount(), () => Promise.all([
       readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
-      readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount())),
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
-    ]);
-    try {
-      await assertAccountRiskIncreaseAllowed(db, async () => account);
-    } catch (riskErr: any) {
+    ]));
+    if (checked.error) {
       return {
         success: false,
         reasonCode: "account_drawdown_block_new",
-        message: riskErr?.message || "账户回撤已触及禁开新仓线，禁止新建挂单。",
+        message: checked.error.message || "账户回撤已触及禁开新仓线，禁止新建挂单。",
       };
     }
+    const { account, equity, available } = checked.snapshot;
 
     await assertConditionalRiskClear(db, client);
     const openPosCount = positions.filter((p: any) => Math.abs(Number(p.size || 0)) > 0).length;
@@ -1293,7 +1300,7 @@ export async function syncLlmRestingOrders(
   } else {
     try {
       if (typeof client.getFuturesAccount === "function") {
-        const acc = await client.getFuturesAccount();
+        const acc = await readEntryEvidence(db, () => client.getFuturesAccount());
         const inspected = await inspectAndApplyAccountSafety(db, acc);
         if (inspected?.halt) {
           halt = inspected.halt;

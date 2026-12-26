@@ -24,7 +24,7 @@ import { runMultiQuant } from "../quant/runtime";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { auditDemoExecution, haltTiming } from "../services/demoExecutionAudit";
 import { recoverTransientReadHalt } from "../services/automaticHaltRecovery";
-import { getAccountHalt, inspectAndApplyAccountSafety, isNativeLegHalt, type LiveAccountRisk } from "../services/accountSafety";
+import { getAccountHalt, readEntryEvidence, inspectAndApplyAccountSafety, isNativeLegHalt, type LiveAccountRisk } from "../services/accountSafety";
 import { createLogger } from "../utils/loggerUtils";
 import { globalBusySymbols } from "../utils/monitoring";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
@@ -198,7 +198,7 @@ function initializeRiskCoordinator(manual = false) {
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
         if (!halt?.closeRequired || isNativeLegHalt(halt)) try {
-          const accountSnapshot = await createExchangeClient().getFuturesAccount().catch(error => {
+          const accountSnapshot = await readEntryEvidence(cli, () => createExchangeClient().getFuturesAccount()).catch(error => {
             // A failed refresh invalidates the prior admission and recording evidence.
             latestSafetyAccount = null;
             latestLiveAccountRisk = null;
@@ -219,9 +219,10 @@ function initializeRiskCoordinator(manual = false) {
           latestSafetyAccount = null;
           latestLiveAccountRisk = null;
           latestAccount = null;
-          if (!storedHalt?.closeRequired) throw error;
-          logger.warn({error}, "账户证据不可用，保留既有降险范围并在下一轮重查");
+          await checkExecutionOwner(cli, environment);
           halt = await getAccountHalt(cli);
+          if (!halt?.closeRequired) throw error;
+          logger.warn({error}, "账户证据不可用，保留既有降险范围并在下一轮重查");
         }
         if (halt?.closeRequired) {
           const { closeAllPositions } = await import("./tradingLoop");

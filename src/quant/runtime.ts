@@ -50,7 +50,7 @@ import { assertQuantLeverage, quantLeverageLimit } from "./leverage";
 import { scannerMarketDataCache } from "../services/scannerMarketDataCache";
 import { createExchangeClient, getExchangeType } from "../services/exchangeClient";
 import { readEntryLiquidity } from "../services/scannerExecutionGuard";
-import { getAccountHalt } from "../services/accountSafety";
+import { getAccountHalt, inspectEntryAccount } from "../services/accountSafety";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { createLogger } from "../utils/loggerUtils";
 import {runtimeMonitoring, runtimeMonitoringWriterStats} from '../services/runtimeMonitoring';
@@ -275,7 +275,8 @@ async function budget(
 		if (r.rows.some((p) => String(p.symbol).replace(/_USDT$/, "") === s.symbol))
 			return "同币已有实际持仓，禁止策略叠加";
 		// Conservative margin: exchange account margin also includes orders and other strategies.
-		const account = await createExchangeClient().getFuturesAccount();
+		const { account, halt } = await inspectEntryAccount(db, () => createExchangeClient().getFuturesAccount());
+		if (halt) return "账户已熔断";
 		if (
 			r.rows.length >= c.maxPositions ||
 			!quantMarginBudgetAllows(account, c.marginUsdt, c.maxTotalMarginUsdt)

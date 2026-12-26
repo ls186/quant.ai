@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createClient } from "../database/runtimeClient";
 import { completePortfolio } from "../portfolio/completion";
+import { inspectEntryAccount, withEntryAccount } from "./accountSafety";
 import { quantEnvironment } from "../quant/environment";
 import { quantCorrelation } from "../quant/correlation";
 import { alignOrderPrice, floorOrderQuantity, meetsMinimumNotional, readContractQuantityRules } from "../utils/orderUtils";
@@ -830,10 +831,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	const needIntraday=settings.enabledStrategies.some(s=>!["ibs_rsi2_daily","crypto_proxy_zscore","xsec_momentum"].includes(s));
 	const needProxy=manageProxy||(hasCrossProxyStrategy&&(!authorized||entryContracts.some(r=>US_EQUITY_CRYPTO_PROXY_BASES.has(r.baseSymbol))));
 	let proxyState=needProxy?"pending":"unused";
-	const [spyLoaded, qqqLoaded, accountInfo, externalSma200Map, btcCandlesRaw, xsecLastRebalanceDay] = await Promise.all([
+	// Dry-run and other-network snapshots cannot establish evidence for this execution owner.
+	const accountRead = settings.executionMode !== "dry_run" && env.network === network && env.exchange === "binance"
+		? inspectEntryAccount(dbClient, () => client.getFuturesAccount()).then(result => result.account)
+		: client.getFuturesAccount();
+	const [accountInfo, [spyLoaded, qqqLoaded, externalSma200Map, btcCandlesRaw, xsecLastRebalanceDay]] =
+		await withEntryAccount(accountRead.catch(() => null), () => Promise.all([
 		loadBenchmarkWithBars(historyClient, "SPYUSDT", "SPY_USDT", nowMs),
 		loadBenchmarkWithBars(historyClient, "QQQUSDT", "QQQ_USDT", nowMs),
-		client.getFuturesAccount().catch(() => null),
 		hasIbsStrategy&&(!authorized||closing)&&entrySymbols.length>0
 			? loadExternalUsEquitySma200Map(entrySymbols, { nowMs })
 			: Promise.resolve({} as ExternalUsEquitySma200Map),
@@ -841,7 +846,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			? historyClient.getFuturesCandles("BTC_USDT", "1h", 240).catch(() => [])
 			: Promise.resolve([]),
 		hasXSecStrategy ? readXSecLastRebalanceDay() : Promise.resolve(""),
-	]);
+	]));
 	const spy = spyLoaded.metric;
 	const qqq = qqqLoaded.metric;
 	const btcClosed1h = hasCrossProxyStrategy || manageProxy

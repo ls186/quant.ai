@@ -237,6 +237,19 @@ try {
     assert.equal(await getAccountHalt(db), null);
     assert.equal(orders.length, 0);
   }
+  // A transport adapter may have validated equity before rejecting available margin.
+  const { UnavailableMarginError } = await import("../../src/services/exchangeReadFailure");
+  await seedManagedLeg();
+  Object.assign(client, { getFuturesAccount: async () => { throw new UnavailableMarginError("offline", 60, -20); } });
+  await cycle();
+  assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+  assert.equal(orders.length, 1);
+  await cycle();
+  assert.deepEqual(orders.map(o => [o.contract, o.reduceOnly, Number(o.size)]), [["SOL_USDT", true, -2]]);
+  await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [ACCOUNT_HALT_KEY] });
+  orders.length = 0;
+  qty = 2;
+  Object.assign(client, { getFuturesAccount: mockAccount });
   snapshot = { total: undefined, available: undefined };
   await latchAccountHalt(db, "existing_halt", true);
   await cycle();

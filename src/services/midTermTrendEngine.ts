@@ -13,7 +13,7 @@ import { assertQuantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
-import { inspectAndApplyAccountSafety, readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
+import { inspectEntryAccount, withEntryAccount, readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode } from "./accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { placeLlmRestingLimitOrder, getActiveLlmRestingOrders } from "./restingLimitOrderService";
 import { quantEnvironment } from "../quant/environment";
@@ -2250,11 +2250,10 @@ export async function runMidTerm4hTrendScan(
   let openPositions: any[] = [];
   let activeResting: Awaited<ReturnType<typeof getActiveLlmRestingOrders>>;
   try {
-    const [acc, pos] = await Promise.all([
-      readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount())),
-      readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
-    ]);
-    await inspectAndApplyAccountSafety(db, acc.account);
+    const [acc, pos] = await withEntryAccount(
+      inspectEntryAccount(db, () => client.getFuturesAccount()),
+      () => readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
+    );
     activeResting = await readCryptoRiskRows("resting_orders", () => getActiveLlmRestingOrders(db));
     ({ equity, available } = acc);
     openPositions = pos.filter((p: any) => Math.abs(Number(p.size || 0)) > 0);

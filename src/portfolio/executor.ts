@@ -6,7 +6,7 @@ import {
 	positionFingerprint,
 	type DispatchOutcome,
 } from "../services/decisionDispatch";
-import { getAccountHalt, latchAccountHalt, readEntryEvidence, inspectAndApplyAccountSafety, assertAccountRiskIncreaseAllowed } from "../services/accountSafety";
+import { getAccountHalt, latchAccountHalt, inspectEntryAccount, withEntryAccount, assertAccountRiskIncreaseAllowed } from "../services/accountSafety";
 import { evaluateCurrentEventRisk } from "../services/eventRiskOverlay";
 import {
 	getAiLoopMaxLeverage,
@@ -48,12 +48,6 @@ const logger = createLogger({ name: "portfolio-executor", level: "info" });
 import type { PortfolioSnapshot } from "./snapshot";
 import type { LiveAccountRisk } from "../services/accountSafety";
 import { assertEntryFresh, entryStep, executionReason, finalQuoteWindowMs } from "./executionDiagnostics";
-
-async function readPortfolioAccount(db: Client, client: Pick<IExchangeClient, "getFuturesAccount">) {
-	const account = await readEntryEvidence(db, () => fetchCryptoRiskAccount(client));
-	await inspectAndApplyAccountSafety(db, account);
-	return account;
-}
 
 async function currentEntry(
 	db: Client,
@@ -116,9 +110,8 @@ async function currentEntry(
 		)
 	)
 		throw Error("book_changed");
-	const [balance, quote, maxPositions, aiSlots, aiLeverage, event] =
-		await Promise.all([
-			readPortfolioAccount(db, client),
+	const [{ account: balance }, [quote, maxPositions, aiSlots, aiLeverage, event]] =
+		await withEntryAccount(inspectEntryAccount(db, () => client.getFuturesAccount()), () => Promise.all([
 			client.getOrderBook(q.symbol + "_USDT", 5)
 				.then(book => ({ book, received: Date.now() }))
 				.catch(() => { throw Error("portfolio_quote_unavailable"); }),
@@ -126,7 +119,7 @@ async function currentEntry(
 			getAiLoopMaxPositions(),
 			getAiLoopMaxLeverage(),
 			evaluateCurrentEventRisk("open", { client: db }),
-		]);
+		]));
 	if (event?.action === "block") throw Error("event_blocked");
 	const { book, received } = quote;
 	const bid = Number(book?.bids?.[0]?.p),
@@ -876,16 +869,15 @@ export async function executePortfolio(
 					throw new OrderNotSubmittedError("portfolio_exit_changed");
 				}
 				const contract = `${p.symbol}_USDT`;
-				const [liveBookState, balance, ob, info, maxPositions, aiSlots, aiLeverage] =
-					await Promise.all([
+				const [{ account: balance }, [liveBookState, ob, info, maxPositions, aiSlots, aiLeverage]] =
+					await withEntryAccount(inspectEntryAccount(db, () => client.getFuturesAccount()), () => Promise.all([
 						readBook(db, client, s.environment, s.policy, Date.now()),
-						readPortfolioAccount(db, client),
 						client.getOrderBook(contract, 5),
 						client.getContractInfo(contract),
 						getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),
 						getAiLoopMaxPositions(),
 						getAiLoopMaxLeverage(),
-					]);
+					]));
 				if (liveBookState.blocks.length) throw new OrderNotSubmittedError("book_changed");
 				const bid = Number(ob?.bids?.[0]?.p ?? 0);
 				const ask = Number(ob?.asks?.[0]?.p ?? 0);

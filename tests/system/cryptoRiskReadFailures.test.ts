@@ -8,7 +8,7 @@ import { mockNativeStops } from "./helpers/protectiveStops";
 import { prepareQuantOrder, submitQuantOrder, updateQuantOrder } from "../../src/quant/orderJournal";
 import { assertCryptoCrossEngineRiskBudget, ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { riskNumber } from "../../src/services/cryptoRiskReads";
-import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "../../src/services/exchangeReadFailure";
+import { UnavailableMarginError, ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "../../src/services/exchangeReadFailure";
 import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
 import { getAccountHalt, assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
@@ -166,6 +166,97 @@ assert.equal(hexOpen.reasonCode, "cross_engine_invalid_equity", JSON.stringify(h
 assert.ok(hits > 0);
 assert.equal(sends, 0);
 
+// A failed parallel quote must not return while a floor check is still in flight.
+const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
+const originalFloor = process.env.ACCOUNT_STOP_LOSS_USDT;
+process.env.ACCOUNT_STOP_LOSS_USDT = "1001";
+fault = "";
+async function verifyFloor(expected: boolean) {
+  const restarted = createClient({ url: process.env.DATABASE_URL! });
+  const halt = await getAccountHalt(restarted);
+  restarted.close();
+  if (expected) {
+    assert.equal(halt?.reason, "account_equity_floor_reached");
+    assert.equal(halt?.closeRequired, true);
+    assert.equal(halt?.closeScope, "account");
+    await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'");
+  } else assert.equal(halt, null);
+  assert.equal(sends, 0);
+}
+const evidence = [
+  { total: 1000, available: 0, breached: true },
+  { total: 1000, available: undefined, breached: true },
+  { total: 1000, available: 200, breached: true },
+  { total: 1002, available: 0, breached: false },
+  { total: "bad", available: 0, breached: false },
+  { total: 1000, available: undefined, breached: true, adapterError: true },
+];
+for (const sample of evidence) {
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    if (sample.adapterError) throw new UnavailableMarginError("offline", 1000, 0);
+    return { total: sample.total, available: sample.available, unrealisedPnl: 0 };
+  };
+  for (const accountFirst of [true, false]) {
+    reads = 0;
+    let release!: () => void;
+    const first = new Promise<void>(resolve => { release = resolve; });
+    const parallelClient = {
+      ...client,
+      getFuturesAccount: async () => {
+        if (accountFirst) setImmediate(release); else await first;
+        return read();
+      },
+      getOrderBook: async () => {
+        if (accountFirst) await first; else setImmediate(release);
+        throw Error("book-failed");
+      },
+    };
+    const rejected = await placeLlmRestingLimitOrder({
+      ...order, limitPrice: 99, stopLoss: 96, ttlMinutes: 20, bypassFeatureGate: true,
+      allowExistingPositionAdd: true, intentNote: "offline",
+    }, { db, client: parallelClient }).catch(() => ({ success: false }));
+    assert.equal(rejected.success, false);
+    assert.equal(reads, 1);
+    await verifyFloor(sample.breached);
+  }
+  reads = 0;
+  setRuntimeConfigOverrides({ ENTRY_RISK_SIZING: JSON.stringify({ enabled: true }) });
+  Object.assign(BinanceClient.prototype, {
+    getFuturesAccount: read, getFeeRates: async () => ({ taker: 0.0005 }),
+    getFuturesCandles: async (_contract: string, interval: string) => {
+      if (sample.adapterError) throw Error("no candles");
+      const duration = interval === "15m" ? 900 : 3600;
+      return Array.from({ length: 80 }, (_, j) => ({
+        t: (Math.floor(Date.now() / 1000 / duration) - 80 + j) * duration,
+        o: 100, h: 101, l: 99, c: 100, v: 1000,
+      }));
+    },
+  });
+  const sized: any = await openPositionTool.execute!({ ...order, source: "manual", intentNote: "offline" } as any, {} as any);
+  assert.equal(sized.success, false);
+  assert.equal(reads, 1, JSON.stringify(sized));
+  await verifyFloor(sample.breached);
+}
+// An in-flight response must not be attributed to the account selected later.
+const originalId = process.env.TRADING_ACCOUNT_ID;
+const { inspectEntryAccount } = await import("../../src/services/accountSafety");
+try {
+  await assert.rejects(inspectEntryAccount(db, async () => {
+    process.env.TRADING_ACCOUNT_ID = "offline-other-account";
+    return account;
+  }), /执行环境已变化/);
+} finally {
+  if (originalId === undefined) delete process.env.TRADING_ACCOUNT_ID;
+  else process.env.TRADING_ACCOUNT_ID = originalId;
+}
+await verifyFloor(false);
+clearRuntimeConfigOverrides(["ENTRY_RISK_SIZING"]);
+Object.assign(BinanceClient.prototype, client);
+if (originalFloor === undefined) delete process.env.ACCOUNT_STOP_LOSS_USDT;
+else process.env.ACCOUNT_STOP_LOSS_USDT = originalFloor;
+
 await db.execute(`INSERT INTO positions(position_uid,symbol,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,side,
   stop_loss,entry_order_id,opened_at,time_horizon,risk_profile,source,opened_strategy,exchange)
   VALUES ('manual-test','SOL',2,95,100,0,0,2,'long',90,'1',datetime('now'),'medium_term','medium_term','manual','manual','binance')`);
@@ -220,7 +311,6 @@ assert.ok(hits > 0);
 assert.equal(sends, 0);
 // Re-use the same admission callback on transport retries, without advancing the clock.
 const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
-const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
 const saveLimit = (value: string) => db.execute({
   sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
   args: ["runtime:" + key, value],

@@ -147,13 +147,24 @@ export async function loadQuantPaperExposure(db: Client, config: QuantConfig, qu
 }
 
 export async function allocateQuantLiveRisk(db:Client,client:any,signal:QuantSignal,config:QuantConfig,entry=signal.entry,leverage=config.leverage,
-  readAccount: () => Promise<{total?: unknown; unrealisedPnl?: unknown}> = () => client.getFuturesAccount()) {
+  readAccount?: () => Promise<{total?: unknown; unrealisedPnl?: unknown}>) {
   const {loadScalpLiveDailyLossUsdt}=await import("./scalpLiveRisk");
   const exposures=await loadQuantLiveExposure(db,client,config);
   const correlation=await quantCorrelation(signal,exposures,symbol=>client.getFuturesCandles(`${symbol}_USDT`,"1h",80));
   const sizingConfig=await loadEntrySizingConfig(db);
-  const account=sizingConfig.enabled?await readAccount():undefined;
-  const equity=account?Number(account.total)+Number(account.unrealisedPnl??0):0;
+  let equity = 0;
+  if (sizingConfig.enabled) {
+    if (readAccount) {
+      // The execution gate already inspected this memoized snapshot.
+      const account = await readAccount();
+      equity = Number(account.total) + Number(account.unrealisedPnl);
+    } else {
+      const { inspectEntryAccount } = await import("../services/accountSafety");
+      const snapshot = await inspectEntryAccount(db, () => client.getFuturesAccount());
+      if (snapshot.halt) throw Error("账户已熔断: " + snapshot.halt.reason);
+      equity = snapshot.equity;
+    }
+  }
   const health=await loadQuantStrategyHealth(db,signal.strategy,undefined,config.execution);
   return allocateQuantRisk(signal,config,exposures,entry,leverage,await loadScalpLiveDailyLossUsdt(),correlation,
     sizingConfig.enabled?{equity,config:sizingConfig}:undefined,health.scale);

@@ -2474,11 +2474,15 @@ export const checkOpenEligibilityTool = createTool({
     if (cached) return cached;
 
     let sizing: EntrySizing | undefined;
+    let sizingContext: OpenExecutionContext | undefined;
     try {
       const config = await loadEntrySizingConfig();
       if (config.enabled && !quantExecutionContext.getStore()) {
-        sizing = (await planScannerRiskSizing(createExchangeClient(), {symbol,side,leverage,
-          riskProfile:resolvedProfile.riskProfile,advisoryMargin:amountUsdt,config})).sizing;
+        const plan = await planScannerRiskSizing(dbClient, createExchangeClient(), {symbol,side,leverage,
+          riskProfile:resolvedProfile.riskProfile,advisoryMargin:amountUsdt,config});
+        sizing = plan.sizing;
+        sizingContext = createOpenExecutionContext();
+        sizingContext.accountSnapshot = plan.account;
         amountUsdt = sizing.margin;
       }
     } catch (error) {
@@ -2493,6 +2497,7 @@ export const checkOpenEligibilityTool = createTool({
       timeHorizon: resolvedProfile.timeHorizon,
       riskProfile: resolvedProfile.riskProfile,
       intentNote,
+      executionContext: sizingContext,
     });
     if (sizing && result.allowed) {
       updateEntrySizing(sizing,result.adjusted.amountUsdt,result.adjusted.leverage,
@@ -2845,7 +2850,7 @@ export const openPositionTool = createTool({
           requestedMarginBudget = amountUsdt;
           currentQuantContext.config.maxTradeLossUsdt = Math.min(currentQuantContext.config.maxTradeLossUsdt,riskSizing.approvedRiskUsdt);
         } else {
-          scannerSizingPlan = await planScannerRiskSizing(client,{symbol,side,leverage,
+          scannerSizingPlan = await planScannerRiskSizing(dbClient,client,{symbol,side,leverage,
             riskProfile:positionProfile.riskProfile,advisoryMargin:amountUsdt,config:sizingConfig});
           riskSizing = scannerSizingPlan.sizing;
           amountUsdt = requestedMarginBudget = approval?Math.min(requestedMarginBudget,riskSizing.margin):riskSizing.margin;

@@ -3,7 +3,7 @@ import { readCryptoRiskRows } from "../services/cryptoRiskReads";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { LiveAccountRisk } from "../services/accountSafety";
-import { getAccountHalt } from "../services/accountSafety";
+import { inspectAndApplyAccountSafety, getAccountHalt, readEntryEvidence, withEntryAccount } from "../services/accountSafety";
 import { protectiveStopMatches } from "../services/protectiveStopDetails";
 import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
 import { positionFingerprint } from "../services/decisionDispatch";
@@ -677,10 +677,17 @@ export async function capturePortfolio(input: {
 			extraSeries.set(symbol,bars);
 		}));
 	}
-	const [account, halt, event, aiSlots, aiLeverage, maxPositions, mode] =
-		await Promise.all([
-			client.getFuturesAccount(),
-			getAccountHalt(db),
+	// A review may use a wallet-only display snapshot alongside the independently
+	// verified risk below. Never infer zero PnL from that partial display.
+	const readAccount = async () => {
+		const account = await readEntryEvidence(db, () => client.getFuturesAccount());
+		const halt = account.unrealisedPnl === undefined
+			? await getAccountHalt(db)
+			: (await inspectAndApplyAccountSafety(db, account)).halt;
+		return { account, halt };
+	};
+	const [{ account, halt }, [event, aiSlots, aiLeverage, maxPositions, mode]] =
+		await withEntryAccount(readAccount(), () => Promise.all([
 			eventRisk(),
 			getAiLoopMaxPositions(),
 			getAiLoopMaxLeverage(),
@@ -689,7 +696,7 @@ export async function capturePortfolio(input: {
 				"OPERATION_SAFETY_MODE",
 				process.env.OPERATION_SAFETY_MODE || "normal",
 			),
-		]);
+		]));
 	const quoteCutoff = now() - portfolioQuoteMaxAgeMs;
 	const expiredQuotes = markets.filter(
 		(market) => market.observedAt < quoteCutoff,

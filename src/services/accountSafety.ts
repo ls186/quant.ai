@@ -1,7 +1,7 @@
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import { duplicateOpenOrder } from "./fillOwnership";
-import { CryptoRiskReadError } from "./cryptoRiskReads";
+import { CryptoRiskReadError, readCryptoRiskAccount, type CryptoRiskAccount } from "./cryptoRiskReads";
 import { readCombinedMarginLimit, getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { readAccountHistoryStats } from "../database/accountHistorySeed";
@@ -373,12 +373,32 @@ export async function combinedMarginRejection(equity: number, available: number,
 // Rejection of an unusable trading balance must still preserve verified floor evidence.
 export async function readEntryEvidence<T>(db: Client, read: () => Promise<T>): Promise<T> {
   const expected = executionIdentity().id;
-  try { return await read(); }
+  try {
+    const value = await read();
+    if (executionIdentity().id !== expected) throw new OrderNotSubmittedError("账户读取期间执行环境已变化");
+    return value;
+  }
   catch (error) {
     if ((error instanceof CryptoRiskReadError || error instanceof UnavailableMarginError) && error.evidence && await checkExecutionOwner(db, expected))
       await inspectAndApplyAccountSafety(db, error.evidence);
     throw error;
   }
+}
+
+/** Finish the account check even when another parallel read fails first. */
+export async function withEntryAccount<A, R>(account: Promise<A>, otherReads: () => Promise<R>): Promise<[A, R]> {
+  try { return await Promise.all([account, otherReads()]); }
+  catch (error) {
+    await account;
+    throw error;
+  }
+}
+
+/** Check the actual snapshot before sizing, including paths that never reach submission. */
+export async function inspectEntryAccount<T extends CryptoRiskAccount>(db: Client, read: () => Promise<T>) {
+  const snapshot = await readEntryEvidence(db, () => readCryptoRiskAccount(read));
+  const safety = await inspectAndApplyAccountSafety(db, snapshot.account);
+  return { ...snapshot, ...safety };
 }
 
 /** Read current account evidence at the adapter's risk-increasing send boundary. */
