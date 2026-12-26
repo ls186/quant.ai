@@ -1,5 +1,9 @@
 import "./helpers/offlineTrading.mjs";
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
+
+process.env.TRADING_ACCOUNT_ID = "offline-exchangePositionSnapshotValidation";
+Object.assign(process.env, { EXCHANGE: "binance", BINANCE_USE_TESTNET: "true" });
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { GateClient } from "../../src/services/gateClient";
 import { BinanceClient } from "../../src/services/binanceClient";
@@ -822,6 +826,7 @@ async function main() {
   // =========================================================================
   const db = quantDb;
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await seedConfiguredAccountHistory(db, 1000);
 
   const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
@@ -1603,6 +1608,7 @@ async function main() {
     // The next isolated fixture exercises a different execution owner.
     await db.execute("DELETE FROM system_config WHERE key='safety:execution_environment'");
     Object.assign(process.env, { EXCHANGE: "okx", OKX_USE_TESTNET: "true", TRADING_SYMBOLS: "BTC,ETH,SOL", SYMBOL_BLACKLIST: "" });
+    await bindRuntimeOwner(db);
     OkxClient.prototype.getAllContracts = async () =>
       ["BTC", "ETH", "SOL"].map((base) => ({
         symbol: `${base}USDT`,
