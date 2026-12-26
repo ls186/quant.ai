@@ -1,4 +1,5 @@
 import { readReductionPositions } from "../services/reductionPositions";
+import { retryInvalidatedPositionRead } from "../services/exchangeReadFailure";
 import { quantScans } from "./quantScanCoordinator";
 import { sharedDiscovery } from "../marketDiscovery/compatibility";
 import { beginDiscovery } from "../marketDiscovery/metrics";
@@ -548,7 +549,10 @@ function initializeRiskCoordinator(manual = false) {
           }
         }
       }
-      let { positions, complete } = await readReductionPositions(exchangeClient, false);
+      let { positions, complete } = await retryInvalidatedPositionRead(
+        () => readReductionPositions(exchangeClient, false),
+        { maxAttempts: 3 },
+      );
       // Never publish a partial book to consumers that may increase risk.
       if (complete) latestPositions = positions;
       const autoCloseEnabled = getStrategyParams(getTradingStrategy()).enableCodeLevelProtection === true;
@@ -559,7 +563,10 @@ function initializeRiskCoordinator(manual = false) {
         if (!hasPositionMutatingIntent(intents)) {
           return;
         }
-        ({ positions, complete } = await readReductionPositions(exchangeClient));
+        ({ positions, complete } = await retryInvalidatedPositionRead(
+          () => readReductionPositions(exchangeClient),
+          { maxAttempts: 3 },
+        ));
         if (complete) latestPositions = positions;
         logger.info(`风控动作后已刷新持仓快照: ${source}, 动作数=${intents.length}`);
       };

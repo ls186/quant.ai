@@ -1,5 +1,6 @@
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { IExchangeClient } from "./exchangeClient";
+import { retryInvalidatedPositionRead } from "./exchangeReadFailure";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 
 export interface CryptoRiskAccount {
@@ -55,7 +56,9 @@ export async function readCryptoRiskRows<T>(
   read: () => Promise<T[] | null | undefined>,
 ): Promise<T[]> {
   try {
-    const rows = await read();
+    const rows = source === "positions"
+      ? await retryInvalidatedPositionRead(read, { maxAttempts: 3 })
+      : await read();
     if (Array.isArray(rows) && rows.every(row =>
       row != null && typeof row === "object" &&
       (source !== "positions" || ("size" in row && Number.isFinite(riskNumber(row.size))))

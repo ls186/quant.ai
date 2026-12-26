@@ -15,6 +15,7 @@ import { distinctFills } from "../services/fillOwnership";
 import { recoverPositionCycleCandidateLinks } from "../scanner/utils/positionCycleRecovery";
 import { ensurePositionCycleCandidateTable } from "../scanner/utils/positionCycleCandidateSchema";
 import { buildExternalManualIntentNote, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
+import { retryInvalidatedPositionRead } from "../services/exchangeReadFailure";
 
 // Read before taking a local position snapshot. A pending order may already have
 // filled on the exchange while its owner is still waiting for the status poll.
@@ -699,7 +700,10 @@ export async function recordTradeReconciliation(input: TradeReconciliationInput)
 }> {
   await ensureTradeReconciliationTable(input.dbClient);
 
-  const positions = input.exchangePositions ?? await input.exchangeClient.getPositions(2, { forceRefresh: true });
+  const positions = input.exchangePositions ?? await retryInvalidatedPositionRead<any[]>(
+    () => input.exchangeClient.getPositions(2, { forceRefresh: true }),
+    { maxAttempts: 3 },
+  );
   const exchangePosition = getActiveExchangePosition(positions, input.symbol, input.side);
 
   const rawExchangeSize = toFiniteNumber(exchangePosition?.size);
@@ -812,8 +816,9 @@ export async function repairTradeReconciliationMismatch(params: {
     if ((await pendingQuantOrders(dbClient, symbol)).length) return { reconciliationId: reconciliation.id, symbol, action: "noop", repaired: false,
       exchangePositionStatus: reconciliation.exchangePositionStatus, exchangePositionSize: reconciliation.exchangePositionSize, reason: "量化订单等待专用恢复，保留原仓位凭据" };
     await ensureLogicalPositionColumns(dbClient, normalizeExchangeName(process.env.EXCHANGE));
-    const positions = candidateRecovery.length ? await exchangeClient.getPositions(2, { forceRefresh: true })
-      : params.exchangePositions ?? await exchangeClient.getPositions(2, { forceRefresh: true });
+    const positions = candidateRecovery.length
+      ? await retryInvalidatedPositionRead<any[]>(() => exchangeClient.getPositions(2, { forceRefresh: true }), { maxAttempts: 3 })
+      : params.exchangePositions ?? await retryInvalidatedPositionRead<any[]>(() => exchangeClient.getPositions(2, { forceRefresh: true }), { maxAttempts: 3 });
     validateExchangePositions(positions);
     const exchangePosition = getActiveExchangePosition(positions, symbol, side);
     const exchangeState = buildExchangePositionState(exchangePosition);
@@ -987,7 +992,10 @@ export async function reconcileLogicalPositionsWithExchange(params: {
   const { dbClient, exchangeClient } = params;
   const exchange = normalizeExchangeName(process.env.EXCHANGE);
   await ensureLogicalPositionColumns(dbClient, exchange);
-  const exchangePositions = params.exchangePositions ?? await exchangeClient.getPositions(2, { forceRefresh: true });
+  const exchangePositions = params.exchangePositions ?? await retryInvalidatedPositionRead<any[]>(
+    () => exchangeClient.getPositions(2, { forceRefresh: true }),
+    { maxAttempts: 3 },
+  );
   validateExchangePositions(exchangePositions);
   const activeExchangePositions = (exchangePositions || []).filter((position: any) => Math.abs(toFiniteNumber(position?.size)) > 0);
   const resting = await restingOwners(dbClient);

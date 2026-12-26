@@ -16,6 +16,33 @@ export class PositionSnapshotInvalidatedError extends ExchangeReadUnavailableErr
   }
 }
 
+/**
+ * Retries a position read ONLY when invalidated by a concurrent refresh or order write
+ * (`PositionSnapshotInvalidatedError`). Never retries network/validation/other errors
+ * and never replays exchange writes.
+ */
+export async function retryInvalidatedPositionRead<T>(
+  read: () => Promise<T>,
+  options?: {
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    onRetry?: (attempt: number, waitMs: number, error: PositionSnapshotInvalidatedError) => void;
+  },
+): Promise<T> {
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 3);
+  const baseDelayMs = options?.baseDelayMs ?? (process.env.NODE_ENV === "test" ? 20 : 120);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (!(error instanceof PositionSnapshotInvalidatedError) || attempt + 1 >= maxAttempts) throw error;
+      const waitMs = baseDelayMs * (attempt + 1);
+      options?.onRetry?.(attempt + 1, waitMs, error);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
 export type ReconciliationPhase = "regular_orders" | "conditional_orders" | "positions";
 const phaseLabels: Record<ReconciliationPhase, string> = {
   regular_orders: "普通挂单", conditional_orders: "条件挂单", positions: "持仓",

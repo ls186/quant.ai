@@ -7,6 +7,8 @@ import { mockNativeStops } from "./helpers/protectiveStops";
 import { prepareQuantOrder, submitQuantOrder, updateQuantOrder } from "../../src/quant/orderJournal";
 import { assertCryptoCrossEngineRiskBudget, ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { riskNumber } from "../../src/services/cryptoRiskReads";
+import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "../../src/services/exchangeReadFailure";
+import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
 import { executeCryptoPositionAdd } from "../../src/services/manualPositionOpsService";
@@ -189,5 +191,68 @@ assert.equal((await budget()).reasonCode, "cross_engine_resting_orders_read_fail
 await db.execute("UPDATE llm_resting_orders SET margin_usdt=40, leverage='0x2' WHERE status='open'");
 assert.equal((await budget()).reasonCode, "cross_engine_resting_orders_read_failed");
 assert.equal(sends, 1);
+
+// Transient PositionSnapshotInvalidatedError (e.g. concurrent forceRefresh from risk-coordinator
+// or native-protection across Binance/OKX/Gate) must retry and recover cleanly, while persistent
+// invalidation or other read errors must still fail closed.
+await db.execute("DELETE FROM llm_resting_orders");
+{
+  let posAttempts = 0;
+  const racingClient = {
+    ...client,
+    getPositions: async () => {
+      posAttempts++;
+      if (posAttempts <= 2) throw new PositionSnapshotInvalidatedError("Binance 并发持仓查询已被取代或过期，需重新核验持仓");
+      return [];
+    },
+  };
+  const recovered = await budget({ client: racingClient });
+  assert.equal(recovered.allowed, true, JSON.stringify(recovered));
+  assert.equal(posAttempts, 3, "transient PositionSnapshotInvalidatedError must retry up to 3 attempts");
+}
+{
+  let posAttempts = 0;
+  const alwaysInvalidatedClient = {
+    ...client,
+    getPositions: async () => {
+      posAttempts++;
+      throw new PositionSnapshotInvalidatedError("OKX 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓");
+    },
+  };
+  const denied = await budget({ client: alwaysInvalidatedClient });
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.reasonCode, "cross_engine_positions_read_failed");
+  assert.equal(posAttempts, 3, "persistent PositionSnapshotInvalidatedError must stop after 3 attempts and fail closed");
+}
+{
+  let posAttempts = 0;
+  const unavailableClient = {
+    ...client,
+    getPositions: async () => {
+      posAttempts++;
+      throw new ExchangeReadUnavailableError("upstream 503");
+    },
+  };
+  const denied = await budget({ client: unavailableClient });
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.reasonCode, "cross_engine_positions_read_failed");
+  assert.equal(posAttempts, 1, "non-invalidation ExchangeReadUnavailableError must not be retried by snapshot-race guard");
+}
+{
+  await db.execute("DELETE FROM positions");
+  let recAttempts = 0;
+  const reconcileClient = {
+    ...client,
+    getPositions: async () => {
+      recAttempts++;
+      if (recAttempts === 1) throw new PositionSnapshotInvalidatedError("Gate 持仓快照在返回前已失效或过期，需重新核验持仓");
+      return [];
+    },
+  };
+  const repairs = await reconcileLocalPositionsWithExchange({ dbClient: db, exchangeClient: reconcileClient });
+  assert.equal(recAttempts, 2, "reconcileLocalPositionsWithExchange must retry transient PositionSnapshotInvalidatedError");
+  assert.equal(repairs.length, 0);
+}
+
 db.close();
 console.log("PASS crypto risk read failures and empty exposure");
