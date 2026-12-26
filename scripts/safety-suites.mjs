@@ -85,6 +85,8 @@ export const safetySuites = {
     'usEquityP0P1Hardening.test.ts',
   ],
   core: [
+    'quantLabBacktestWindowMargin.test.ts',
+    'portfolioHistorySchema.test.ts',
     'dataRetention.test.ts',
     'tieredHistory.test.ts',
     'dataRetentionScheduler.test.ts',
