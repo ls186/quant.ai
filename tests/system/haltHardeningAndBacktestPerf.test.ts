@@ -1,5 +1,8 @@
 import "./helpers/offlineTrading.mjs";
 import assert from "node:assert/strict";
+
+process.env.TRADING_ACCOUNT_ID = "offline-haltHardeningAndBacktestPerf";
+Object.assign(process.env, { EXCHANGE: "binance", BINANCE_USE_TESTNET: "true" });
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +12,7 @@ import {
 	canRecoverOperationalHalt,
 	operationalHaltTarget,
 } from "../../src/services/operationalHaltPolicy";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import {
 	ACCOUNT_HALT_KEY,
 	ensureAccountHistoryEnvironmentColumn,
@@ -122,6 +125,7 @@ async function main() {
 			if (sql) await db.execute(sql);
 		}
 		await ensureAccountHistoryEnvironmentColumn(db);
+		await bindRuntimeOwner(db);
 
 		// 2A. Latch operational halt (recoveryVersion=1), then transientRead outage arrives -> must NOT brick autoRecoveryBlocked
 		await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [ACCOUNT_HALT_KEY] });
@@ -293,6 +297,11 @@ async function main() {
 	);
 	assert.deepEqual(asyncSim.summary, syncSim.summary, "async yielded 4H simulation summary must match sync exactly");
 	assert.deepEqual(asyncSim.recentTrades, syncSim.recentTrades, "async yielded 4H trades must match sync exactly");
+	assert.ok(
+		typeof asyncSim.summary.maxGrossMarginPct === "number" && asyncSim.summary.maxGrossMarginPct <= 90.01,
+		`4H backtest must enforce live 90% gross margin cap (got ${asyncSim.summary.maxGrossMarginPct}%)`,
+	);
+	assert.equal(typeof asyncSim.summary.marginCapSkippedCount, "number");
 
 	const syncLookahead = runQuantLabLookaheadCheck({
 		config: cfgDual,
