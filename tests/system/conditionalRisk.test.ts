@@ -16,6 +16,11 @@ import { assertConditionalRiskClear } from "../../src/services/conditionalRisk";
 import { latchAccountHalt, getAccountHalt, clearAccountHaltAfterReconciliation } from "../../src/services/accountSafety";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
 
+Object.assign(process.env, {
+  TRADING_ACCOUNT_ID: "offline-conditional-risk",
+  GATE_API_KEY: "offline-fixture", GATE_API_SECRET: "offline-fixture",
+  BINANCE_USE_TESTNET: "true", GATE_USE_TESTNET: "true", OKX_USE_TESTNET: "true",
+});
 await quantDb.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(quantDb);
 Object.assign(process.env, { MIDTERM_4H_TREND_ENGINE_ENABLED: "true", TRADING_SYMBOLS: "BTC,ETH,SOL", SYMBOL_BLACKLIST: "" });
