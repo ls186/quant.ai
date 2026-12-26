@@ -1,5 +1,6 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
+import type { InStatement, InArgs } from "@libsql/client";
 import assert from "node:assert/strict";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { quantDb as db, initQuantStorage } from "../../src/quant/storage";
@@ -55,11 +56,11 @@ const budget = (overrides = {}) => assertCryptoCrossEngineRiskBudget({
   db, client, symbol: "BTC", side: "long", channel: "multi_quant", requiredMarginUsdt: 10, notionalUsdt: 20, ...overrides,
 });
 const execute = db.execute.bind(db);
-db.execute = (async (...args: Parameters<typeof db.execute>) => {
-  const sql = typeof args[0] === "string" ? args[0] : args[0].sql;
+db.execute = (async (statement: InStatement, args?: InArgs) => {
+  const sql = typeof statement === "string" ? statement : statement.sql;
   if (fault === "metadata" && sql.includes("sqlite_master") && sql.includes("llm_resting_orders")) fail();
   if (fault === "resting" && sql.includes("SELECT margin_usdt, leverage, side")) fail();
-  return execute(...args);
+  return typeof statement === "string" ? execute(statement, args) : execute(statement);
 }) as typeof db.execute;
 assert.equal((await budget()).allowed, true, "empty positions and no resting table");
 await initRestingLimitOrdersStorage(db);

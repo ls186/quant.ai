@@ -2,6 +2,7 @@ import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
 import {quantDb} from "../../src/quant/storage";
 import {assertWinningAdd} from "../../src/portfolio/autonomy";
+import type { InStatement, InArgs } from "@libsql/client";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -91,7 +92,7 @@ const basePolicy = {
 
 function makeAccount(held: number, asOf = now) {
   return {
-    basis: "binance_testnet",
+    basis: "exchange_equity" as const,
     asOf: asOf - 1000,
     equity: 5000,
     wallet: 5000,
@@ -457,9 +458,17 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
 
   const liveRisk = () => ({
     status: "verified" as const,
-    basis: "binance_testnet",
+    basis: "exchange_equity" as const,
     observedAt: new Date().toISOString(),
+    liquidationEquity: 5000,
     currentEquity: 5000,
+    baselineEquity: 5000,
+    peakEquity: 5000,
+    cumulativeLoss: 0,
+    drawdownPercent: 0,
+    noNewThreshold: 8,
+    stopLossEquity: 4500,
+    maxLossUsdt: 500,
     warn: false,
     blockNew: false,
     remainingLossCapacity: 500,
@@ -686,13 +695,13 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
     };
     if (scenario === "resting-failure") {
       const execute = db.execute.bind(db);
-      db.execute = (async (...args: Parameters<typeof db.execute>) => {
-        const sql = typeof args[0] === "string" ? args[0] : args[0].sql;
+      db.execute = (async (statement: InStatement, args?: InArgs) => {
+        const sql = typeof statement === "string" ? statement : statement.sql;
         if (sql.includes("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1")) {
           readFailures++;
           throw Error("offline resting metadata failure");
         }
-        return execute(...args);
+        return typeof statement === "string" ? execute(statement, args) : execute(statement);
       }) as typeof db.execute;
     }
     const out = await dispatchContext.run(
