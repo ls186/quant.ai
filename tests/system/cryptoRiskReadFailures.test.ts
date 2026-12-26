@@ -7,6 +7,7 @@ import { mockNativeStops } from "./helpers/protectiveStops";
 import { prepareQuantOrder, submitQuantOrder, updateQuantOrder } from "../../src/quant/orderJournal";
 import { assertCryptoCrossEngineRiskBudget, ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { riskNumber } from "../../src/services/cryptoRiskReads";
+import { assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
 import { executeCryptoPositionAdd } from "../../src/services/manualPositionOpsService";
@@ -19,6 +20,13 @@ Object.assign(process.env, {
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(db);
 const account = { total: 1000, available: 900, unrealisedPnl: 0 };
+// A clean first admission may establish ownership. A later read cannot restore it.
+await assert.rejects(assertAccountRiskIncreaseAllowed(db, async () => {
+  const removed = await db.execute("DELETE FROM system_config WHERE key='safety:execution_environment'");
+  assert.equal(removed.rowsAffected, 1);
+  return account;
+}), /绑定丢失/);
+assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:execution_environment'")).rows.length, 0);
 let fault = "";
 let sends = 0;
 let hits = 0;

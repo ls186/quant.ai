@@ -359,8 +359,10 @@ export function isFreshVerifiedLiveAccountRisk(
 /** Read current account evidence at the adapter's risk-increasing send boundary. */
 export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: () => Promise<AccountSafetyInput>): Promise<void> {
   const expected = executionIdentity().id;
+  const requireOwner = async () => {
+    if (!await checkExecutionOwner(db, expected)) throw new OrderNotSubmittedError("执行库绑定丢失，禁止增加风险");
+  };
   const assertAdmissionOpen = async () => {
-    await bindExecutionOwner(db, expected);
     const mode = await getRuntimeStringUncached("OPERATION_SAFETY_MODE", process.env.OPERATION_SAFETY_MODE || "normal", db);
     if (mode !== "normal") throw new OrderNotSubmittedError("当前账户模式不允许增加风险");
     const conflict = await duplicateOpenOrder(db);
@@ -368,9 +370,11 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
     const halt = await getAccountHalt(db);
     if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
   };
+  // Only initial admission may bind an empty database. Never rebind after I/O.
+  await bindExecutionOwner(db, expected);
   await assertAdmissionOpen();
   const snapshot = await readAccount();
-  await checkExecutionOwner(db, expected);
+  await requireOwner();
   const { risk, halt } = await inspectAndApplyAccountSafety(db, snapshot);
   if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
   if ("historyUnresolved" in risk) throw new OrderNotSubmittedError("请核对账户历史所属交易所、网络和账户，禁止增加风险");
@@ -378,6 +382,7 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
     ? "提交前账户风控证据不可用，禁止增加风险"
     : "提交前账户回撤超过准入阈值，禁止增加风险");
   await assertAdmissionOpen();
+  await requireOwner();
 }
 
 export async function checkAccountSafety(db: Client, account: AccountSafetyInput): Promise<AccountHalt | null> {
