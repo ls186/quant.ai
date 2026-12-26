@@ -333,6 +333,12 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         await checkSubmission();
       }
       await beforeTransport?.();
+      // Recheck every close attempt after both asynchronous callbacks, before
+      // consuming a scoped reduction authorization or returning to the adapter.
+      if (row.action === "close") {
+        await checkOwner();
+        assertEnvironment(row.execution, row.environment);
+      }
       if (scoped) {
         const leg = nativeReductionDispatch.getStore()!;
         const claimed = await db.execute({sql:`UPDATE quant_order_intents SET status='submitted',updated_at=?
