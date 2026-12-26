@@ -34,7 +34,7 @@ import { assertLegacyCloseEnvironment, settleLegacyClose, validateLegacyClose } 
 import { parseFilledOrder as parseLegacyCloseFill } from "../utils/orderUtils";
 import { recoverEmergencyPoolBatch } from './emergencyPoolBatch';
 import { recoverNativeCloseRace } from './nativeCloseRaceRecovery';
-import { settlePositionAddition, validatePositionAddition, finalizePositionAddition } from "./positionAddition";
+import { settlePositionAddition, validatePositionAddition, finalizePositionAddition, verifyAdditionProtection } from "./positionAddition";
 
 const near = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a-b) <= Math.max(1e-10, Math.abs(b)*1e-8);
 const MARKET_REDUCTION_RECOVERY_GRACE_MS = 90_000;
@@ -364,12 +364,13 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       await updateQuantOrder(db, captured.client_order_id, captured.status === "prepared" ? "prepared" : "uncertain", undefined, reason);
       await latchAccountHalt(db, openingHaltReason ?? `quant_order_recovery:${captured.symbol}:${reason}`);
       // Even if order history lags, protect exchange-visible exposure using existing account hard stops.
-      if (environmentValid) {
+      if (environmentValid && recoveringAddition) {
+        await verifyAdditionProtection(db,client,captured);
+      } else if (environmentValid) {
         try { await ensureNativeProtection(db, client); }
         catch (protectionError) {
           if (!isTransientProtectionReadError(protectionError)) {
-            await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true,
-              recoveringAddition ? {closeScope:"leg"} : undefined);
+            await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true);
           }
         }
       }

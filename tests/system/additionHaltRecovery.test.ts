@@ -31,7 +31,7 @@ Object.assign(process.env, {
 	BINANCE_API_SECRET: "offline",
 });
 
-async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfolio" | "wrong" | "zero" | "portfolioZero", restart: boolean) {
+async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfolio" | "wrong" | "zero" | "portfolioZero" | "other429" | "own429", restart: boolean) {
 	const folder = mkdtempSync(join(tmpdir(), "receipts-"));
 	const connect = () => createClient({ url: "file:" + join(folder, "test.db").replaceAll("\\", "/") });
 	let db = connect();
@@ -174,9 +174,19 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			}
 			return positions;
 		};
+		const stopOutage = mode === "other429" || mode === "own429";
+		if (stopOutage) {
+			positions[0].size="2";
+			await ensureNativeProtection(db,client);
+			positions[0].size="3";
+		}
 		const read = client.getProtectiveStop,
 			place = client.placeProtectiveStop;
 		client.getProtectiveStop = async (c: string, id: string) => {
+			if (stopOutage && c === (mode === "other429" ? "ETH_USDT" : contract)) {
+				outages++;
+				throw new ExchangeReadUnavailableError("429");
+			}
 			if (c === contract && mode === "missing") return null;
 			if (c === contract && mode === "write") {
 				if (writes) throw new ExchangeReadUnavailableError("timeout after write");
@@ -213,7 +223,12 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			const terminal = await confirmQuantOrder(db, client, add);
 			const intent = (await pendingQuantOrders(db))[0];
 			const result = await settlePositionAddition(db, client, intent, "102", terminal.filledSize);
-			assert.equal(await finalizePositionAddition(db, client, intent, result), portfolio);
+			assert.equal(await finalizePositionAddition(db, client, intent, result), portfolio || mode==="other429");
+		}
+		if (stopOutage) {
+			assert.ok(outages > 0);
+			assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key GLOB 'safety:native_reduction:*'")).rows.length,0);
+			client.getProtectiveStop=read;
 		}
 		if (portfolio) {
 			await initPortfolio(db);
@@ -317,14 +332,15 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 						await assert.rejects(operationalRecoveryProof(tx, halt), sql);
 					} finally { await tx.rollback(); tx.close(); }
 				}
-			} else if (mode === "429" || mode === "timeout") {
-				assert.equal(outages, 1);
+			} else if (mode === "429" || mode === "timeout" || stopOutage) {
+				if (!stopOutage) assert.equal(outages, 1);
 				const diagnostic = (
 					await db.execute("SELECT value FROM system_config WHERE key='safety:native_protection_failure'")
 				).rows[0];
 				assert.ok(isTransientReadHalt(halt, JSON.parse(String(diagnostic.value))));
 			} else {
-				assert.ok(halt.closeRequired && isNativeLegHalt(halt));
+				if (mode==="missing") assert.ok(halt.closeRequired && isNativeLegHalt(halt));
+				else assert.equal(halt.closeRequired,false);
 				if (mode === "write")
 					assert.ok(
 						(
@@ -335,7 +351,7 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 					);
 			}
 		}
-		if (portfolio || mode === "429" || mode === "timeout" || mode === "wrong" || zero) {
+		if (portfolio || mode === "429" || mode === "timeout" || mode === "wrong" || zero || stopOutage) {
 			client.getFuturesAccount = async () => ({ total: 5000, unrealisedPnl: 0 });
 			await ensureNativeProtection(db, client);
 			client.placeProtectiveStop = client.cancelProtectiveStop = async () =>
@@ -376,6 +392,6 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 await exercise("wrong", true);
 await exercise("zero", true);
 await exercise("portfolioZero", true);
-for (const mode of ["429", "timeout", "missing", "write", "portfolio"] as const)
+for (const mode of ["429", "timeout", "missing", "write", "portfolio", "other429", "own429"] as const)
 	for (const restart of [false, true]) await exercise(mode, restart);
 console.log("PASS addition read halts, owned reduction, unknown write and portfolio recovery across two restarts");

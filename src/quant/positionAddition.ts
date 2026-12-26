@@ -13,9 +13,10 @@ import type {
 import { proveOpeningFills } from "./openFillProof";
 import { provePositionPoolEntry } from "./positionPoolEntry";
 import { settleFullPoolExternalClose } from "./fullPoolExternalClose";
-import { latchAccountHalt } from "../services/accountSafety";
-import { ensureNativeProtection } from "../services/nativeProtection";
-import { NativeProtectionError } from "../services/nativeProtectionFailure";
+import { getAccountHalt, latchAccountHalt } from "../services/accountSafety";
+import { ensureNativeProtectionForLeg } from "../services/nativeProtection";
+import { latchLegReduction } from "../services/nativeProtectionReduction";
+import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
 import { updateQuantOrder } from "./orderJournal";
 import { createLogger } from "../utils/loggerUtils";
 import {
@@ -442,6 +443,35 @@ export async function settlePositionAddition(
 	};
 }
 
+/** A maintenance error elsewhere in the account cannot authorize reducing this addition. */
+export async function verifyAdditionProtection(
+	db: Client, client: IExchangeClient, intent: QuantOrderIntent, nextQuantity?: number,
+) {
+	const {position} = JSON.parse(intent.context_json);
+	const leg = {
+		environment: intent.environment, symbol: intent.symbol, side: position.side,
+		positionUid: position.position_uid, entryId: position.entry_order_id,
+		quantity: nextQuantity ?? Number(position.quantity),
+	};
+	const result = await ensureNativeProtectionForLeg(db, client, leg);
+	if (result.status === "verified") return true;
+	if (result.status === "failed") {
+		// An unresolved placement/amendment can still be active at the exchange.
+		// Leave it to the protection journal before authorizing a reduction.
+		const key = nativeProtectionPrefix + leg.symbol + "_USDT:" + leg.side;
+		const state = (await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[key]})).rows[0];
+		if (!state || !JSON.parse(String(state.value)).pending) {
+			await latchLegReduction(db,leg.environment,{...leg,haltReason:`add_recovery_protection:${leg.symbol}:${intent.client_order_id}`});
+			return false;
+		}
+	}
+	// Keep the typed maintenance diagnostic eligible for read-only recovery.
+	// A missing or ambiguous owner may have produced no maintenance exception.
+	if (!await getAccountHalt(db))
+		await latchAccountHalt(db,`unknown_add_order:${leg.symbol}:${intent.client_order_id}`);
+	return false;
+}
+
 /** An addition and its later external exit are separately durable facts. Never reopen a completed addition when exit accounting is delayed. */
 export async function finalizePositionAddition(
 	db: Client,
@@ -486,21 +516,7 @@ export async function finalizePositionAddition(
 			logger.warn(`加仓已结算，后续外部退出继续核对: ${String(error)}`);
 		}
 	}
-	let nativeSynced = false;
-	try {
-		await ensureNativeProtection(db, client);
-		nativeSynced = true;
-	} catch (error) {
-		// Maintenance has already persisted the read halt and its diagnostic.
-		// Keep it eligible for full account/stop revalidation. Only the native
-		// reduction journal can identify an owned remainder to close.
-		if (!(error instanceof NativeProtectionError && error.kind === "exchange_read_unavailable"))
-			await latchAccountHalt(
-				db,
-				`add_recovery_protection:${intent.symbol}:${String(error)}`,
-				true, { closeScope: "leg" },
-			);
-	}
+	const nativeSynced = await verifyAdditionProtection(db,client,intent,result.nextQuantity);
 	if (!result.followingFullExit)
 		await updateQuantOrder(
 			db,

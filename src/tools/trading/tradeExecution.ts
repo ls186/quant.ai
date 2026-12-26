@@ -55,7 +55,7 @@ import { stampTradeAttribution } from "../../services/tradeSourceAttribution";
 import { syncNativeTakeProfitForContract } from "../../services/nativeTakeProfit";
 import { ProtectiveStopTriggerCrossedError } from "../../services/protectiveStopConflict";
 import { settleOwnedConfirmedOrder } from "../../quant/fillReconciliation";
-import { settlePositionAddition, finalizePositionAddition } from "../../quant/positionAddition";
+import { settlePositionAddition, finalizePositionAddition, verifyAdditionProtection } from "../../quant/positionAddition";
 import { existingContractLeverage } from "../../quant/positionPoolEntry";
 import { recoverPositionCycleOrder } from "../../scanner/utils/positionCycleOrderRecovery";
 import { freezePositionPoolSnapshot, poolPositions, freezePositionPoolClose, reconciledPositionPoolCloseHalt } from "../../quant/positionPoolProof";
@@ -5881,14 +5881,7 @@ export async function addPositionTool(params: {
     if (pending && pending.status!=="prepared") {
       await updateQuantOrder(dbClient,pending.client_order_id,"uncertain",undefined,String(error));
       await latchAccountHalt(dbClient, `${accountingPending ? "add_accounting_failed" : "unknown_add_order"}:${symbol}:${additionIntentId}`).catch(e => logger.error("加仓熔断持久化失败", e));
-      try {await ensureNativeProtection(dbClient,createExchangeClient());}
-      catch(protectionError) {
-        const isTransientRead = protectionError instanceof ExchangeReadUnavailableError ||
-          (protectionError instanceof NativeProtectionError && protectionError.kind === "exchange_read_unavailable");
-        if (!isTransientRead) {
-          await latchAccountHalt(dbClient,`add_recovery_protection:${symbol}:${String(protectionError)}`,true);
-        }
-      }
+      await verifyAdditionProtection(dbClient,createExchangeClient(),pending);
     }
     return pending && pending.status!=="prepared"
       ? {success:false,state:"reconciling",reasonCode:"receipt_pending",message:"加仓成交待核验",orderIntentId:additionIntentId}
