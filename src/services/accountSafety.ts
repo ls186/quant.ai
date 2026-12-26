@@ -95,6 +95,8 @@ export async function clearAccountHaltAfterReconciliation(db: Client, client: {
     if (expectedHalt) throw new Error("账户熔断已变化，请刷新后重试");
     return;
   }
+  if (originalHalt.reason === "legacy_halt_manual_review" && (!expectedHalt || automaticFailureValue !== undefined))
+    throw new Error("旧熔断须人工确认完整版本并完成空仓复核");
   if (originalHalt.ownershipUnverified) throw new Error("熔断归属未核实，禁止解除");
   if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) throw new Error("账户熔断已变化，请刷新后重试");
   if ((await pendingQuantOrders(db)).length) throw new Error("量化订单仍待恢复核对，不能解除账户熔断");
@@ -130,7 +132,7 @@ export async function clearAccountHaltAfterReconciliation(db: Client, client: {
   const env = quantEnvironment();
   const bindingArgs = automaticFailureValue === undefined ? [] : [env.id,env.exchange,env.network,env.account];
   const guardArgs = automaticFailureValue === undefined ? [] : [automaticFailureValue];
-  await checkExecutionOwner(db, originalHalt.environment);
+  if (!await checkExecutionOwner(db, originalHalt.environment)) throw new Error("执行库绑定丢失，禁止解除");
   const results = await db.batch([
     {sql: "INSERT INTO system_config(key,value,updated_at) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?" + failureGuard + ") ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", args:["safety:last_account_halt_reset",JSON.stringify({previousHalt:originalHalt,reconciledAt:new Date().toISOString(),positions:0,regularOrders:0,conditionalOrders:0,mode:automaticFailureValue === undefined ? "manual" : "automatic_transient_read"}),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs,...bindingArgs]},
     {sql:"DELETE FROM system_config WHERE key=? AND value=?" + failureGuard,args:[ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs,...bindingArgs]}

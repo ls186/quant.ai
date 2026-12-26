@@ -14,12 +14,13 @@ import { resumeNativeStopCleanup } from "../../src/services/nativeProtectionClea
 import { recoverTransientReadHalt } from "../../src/services/automaticHaltRecovery";
 import { ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { initQuantStorage } from "../../src/quant/storage";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
 
 async function settledRecovery(url: string) {
   let db = createClient({ url });
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
     liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
@@ -219,6 +220,7 @@ async function settledRecovery(url: string) {
 async function restingGuard(url:string) {
   const db = createClient({url});
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   const symbols = ["ETH","BTC","SOL"];
   for (const symbol of symbols) {
@@ -286,6 +288,7 @@ async function accountEscalation(url:string) {
     const path = url+"-"+mode;
     let db = createClient({url:path});
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     const account = (total:string) => inspectAndApplyAccountSafety(db,{total,unrealisedPnl:"0"});
     const leg = () => latchAccountHalt(db,old,true);
@@ -422,7 +425,7 @@ async function main() {
   await restingGuard("file:"+join(folder,"guard.db").replaceAll("\\","/"));
   await accountEscalation("file:"+join(folder,"scope.db").replaceAll("\\","/"));
   await settledRecovery(`file:${join(folder,"settled.db").replaceAll("\\","/")}`);
-  const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();copyFileSync(source,file);
+  const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);await bindRuntimeOwner(seed);seed.close();copyFileSync(source,file);
   let db=createClient({url:`file:${file.replaceAll("\\","/")}`});
   let sequence=0, quantity=1, loseResponse=true, visible=true, wrongContract=false, loseCancelResponse=false, hideAfterCancel=false, cancellations=0;
   const remote=new Map<string,{clientId:string;details:ReturnType<typeof stopDetails>}>();

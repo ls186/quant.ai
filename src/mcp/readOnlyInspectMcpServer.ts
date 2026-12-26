@@ -7,6 +7,7 @@
  * 3. 响应硬上限 20,000 字符（超过时返回结构化 `too_large` 错误并提示缩小 `limit` 分页，严禁静默截断）。
  * 4. 所有错误携带二维语义：`execution` + `effects: "none"`。
  */
+import { quantEnvironment } from "../quant/environment";
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -330,10 +331,11 @@ export class ReadOnlyInspectMcpServer {
 		}
 
 		let latestAccount: Record<string, unknown> | null = null;
-		if (await tableExists(this.db, "account_history")) {
-			const acc = await this.db.execute(
-				"SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent FROM account_history ORDER BY timestamp DESC LIMIT 1",
-			);
+		if (process.env.TRADING_ACCOUNT_ID?.trim() && (await this.db.execute("PRAGMA table_info(account_history)")).rows.some(r => r.name === "environment")) {
+			const acc = await this.db.execute({
+				sql: "SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp) DESC,id DESC LIMIT 1",
+				args: [quantEnvironment().id],
+			});
 			if (acc.rows.length > 0) latestAccount = acc.rows[0] as Record<string, unknown>;
 		}
 

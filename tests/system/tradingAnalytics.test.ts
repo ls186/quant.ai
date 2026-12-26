@@ -124,6 +124,7 @@ async function runTests() {
 		`INSERT INTO tokenized_stock_contract_trades (position_id, order_id, symbol, contract, side, type, price, quantity, leverage, source, metadata_json, timestamp)
 		 VALUES
 		 ('eq-nvda-1', 'eq-o1', 'NVDAUSDT', 'NVDA_USDT', 'short', 'close', 115.0, 1.0, 2, 'us_equity_quant', '{"fee":0.1}', '2026-12-12T06:00:00Z'),
+		 ('eq-unknown', 'eq-unknown', 'MSFTUSDT', 'MSFT_USDT', 'long', 'close', 200.0, 1.0, 2, 'us_equity_quant', '{"realizedPnl":999}', '2026-12-12T07:00:00Z'),
 		 ('eq-dry-1', 'eq-d1', 'AAPLUSDT', 'AAPL_USDT', 'long', 'close', 200.0, 1.0, 2, 'us_equity_quant', '{"dry_run":true,"realizedPnl":999}', '2026-12-12T07:00:00Z')`,
 		// 资金费率：2026-12-11 CST 收到 +1.5，2026-12-13 CST 支付 -0.5（无平仓单但有资金费率）
 		`INSERT INTO quant_funding_payments (environment, bill_id, contract, amount, timestamp, payload)

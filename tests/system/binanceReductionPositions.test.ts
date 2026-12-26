@@ -103,6 +103,7 @@ const client = createExchangeClient();
 assert.ok(client instanceof BinanceClient);
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(db);
+await (await import("../../src/quant/environment")).bindRuntimeOwner(db);
 await db.execute("INSERT INTO positions(position_uid,exchange,opened_strategy,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,time_horizon,stop_loss) VALUES('sol-live','binance','llm_resting_limit','SOL','long',2,100,101,50,2,2,'entry',datetime('now','-2 hours'),'medium_term','medium_term',95)");
 let qty = 2;
 let rows = () => [{ ...sol, positionAmt: String(qty) }, other];

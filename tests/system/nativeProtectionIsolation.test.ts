@@ -16,6 +16,7 @@ async function main() {
   const url = (path: string) => `file:${path.replaceAll("\\", "/")}`;
   const seed = createClient({ url: url(source) });
   await seed.executeMultiple(CREATE_TABLES_SQL);
+  await (await import("../../src/quant/environment")).bindRuntimeOwner(seed);
   for (const symbol of ["BTC", "ETH"]) await seed.execute({
     sql: `INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile)
       VALUES(?,?,'long',1,100,100,50,0,20,?,?,'scalp')`, args: [symbol, symbol, symbol, new Date().toISOString()] });

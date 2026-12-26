@@ -16,7 +16,7 @@ import { clearAccountHaltAfterReconciliation, getAccountHalt, latchAccountHalt }
 import { NativeProtectionError, recordNativeProtectionFailure } from "../../src/services/nativeProtectionFailure";
 import { ExchangeReadUnavailableError } from "../../src/services/exchangeReadFailure";
 import { tryAcquireTradeExecution } from "../../src/utils/tradeExecutionLock";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
 Object.assign(process.env, { EXCHANGE: "okx", OKX_USE_TESTNET: "true", EXTREME_STOP_LOSS_PERCENT: "-30" });
@@ -24,6 +24,7 @@ async function fixture(split = false, side: "long" | "short" = "short") {
   const file = join(mkdtempSync(join(tmpdir(), "protected-halt-")), "test.db").replaceAll("\\", "/");
   const db = createClient({ url: `file:${file}` });
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   const insert = async (id: string, quantity: number) => db.execute({ sql: `INSERT INTO positions
     (position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile)
     VALUES(?,'okx','XRP',?,?,1.4278,1.4278,2,0,3,?,?,'medium_term')`, args: [id, side, quantity, id, new Date().toISOString()] });
@@ -372,6 +373,7 @@ console.log("PASS protected halt recovery with verified native SL + tracked nati
     const file = join(mkdtempSync(join(tmpdir(), "protected-halt-equity-")), "test.db").replaceAll("\\", "/");
     const db = createClient({ url: `file:${file}` });
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     await db.execute(`CREATE TABLE IF NOT EXISTS tokenized_stock_contract_positions (
       position_id TEXT PRIMARY KEY,
@@ -431,7 +433,6 @@ console.log("PASS protected halt recovery with verified native SL + tracked nati
       sql: "INSERT INTO quant_order_observations (id, client_order_id, payload, observed_at) VALUES (?, ?, ?, ?)",
       args: [obsHash, clientOrderId, JSON.stringify(obsPayload), Date.parse(reconciledAt)],
     });
-    await (await import("../../src/quant/environment")).bindExecutionOwner(db);
     const halt = {
       environment: envId,
       reason: `unknown_open_order:GPS:${clientOrderId}`,

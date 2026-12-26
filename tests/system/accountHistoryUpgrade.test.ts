@@ -82,7 +82,7 @@ if (!step) {
   try {
     if (step === "B") await assert.rejects(bindRuntimeOwner(db), /绑定不一致/);
     else await bindRuntimeOwner(db);
-    if (step !== "breach") await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,
+    if (step === "upgrade" || step === "B") await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,
       current_price,liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,source,opened_strategy)
       VALUES(?,'okx','SOL','long',2,100,101,55,2,2,?,datetime('now','-1 hour'),'ai','llm_resting_limit')`,args:[step,step]});
     if (step === "upgrade") {
@@ -93,6 +93,15 @@ if (!step) {
       await cycle();
       await assert.rejects(assertAccountRiskIncreaseAllowed(db, async () => account), /核对账户历史/);
       assert.deepEqual(orders, []);
+    } else if (step === "migrated") {
+      await cycle();
+      assert.deepEqual(orders, []);
+      assert.equal((await getAccountHalt(db))?.reason, "legacy_halt_manual_review");
+      account.total = "49";
+      await cycle();
+      await cycle();
+      assert.deepEqual(orders, [[true,-2]]);
+      assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
     } else if (step === "breach") {
       await cycle();
       await cycle();
@@ -106,6 +115,6 @@ if (!step) {
       assert.equal(await raw(), before);
       assert.deepEqual(orders, []);
     }
-    assert.equal((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n, 2);
+    assert.equal((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n, step === "migrated" ? 0 : 2);
   } finally { replay.stop(); db.close(); }
 }

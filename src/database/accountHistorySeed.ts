@@ -1,5 +1,5 @@
 import type { Client } from "@libsql/client";
-import { bindRuntimeOwner, checkExecutionOwner, executionIdentity, type QuantEnvironment } from "../quant/environment";
+import { bindRuntimeOwner, checkExecutionOwner, executionInventoryQueries, executionIdentity, type QuantEnvironment } from "../quant/environment";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 
 export const ACCOUNT_SEED_KEY = "account_history:configured_seed";
@@ -65,7 +65,15 @@ export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction
   const env = executionIdentity();
   const tx = await db.transaction("write");
   try {
-    await checkExecutionOwner(tx, env.id);
+    if (!await checkExecutionOwner(tx, env.id)) {
+      // An inherited INITIAL_BALANCE must not seed an unclaimed execution ledger.
+      for (const query of await executionInventoryQueries(tx)) {
+        if ((await tx.execute(query.sql + " LIMIT 1")).rows.length) {
+          await tx.commit();
+          return;
+        }
+      }
+    }
     await ensureAccountHistoryEnvironmentColumn(tx);
     const timestamp = new Date().toISOString();
     const inserted = await tx.execute({

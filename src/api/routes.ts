@@ -1777,15 +1777,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       if (body.expectedHalt.recoveryVersion !== undefined && body.expectedHalt.recoveryVersion !== 1) return c.json({success:false,message:"熔断版本无效，请刷新后重试"},400);
       if (body.expectedHalt.autoRecoveryBlocked !== undefined && typeof body.expectedHalt.autoRecoveryBlocked !== "boolean") return c.json({success:false,message:"熔断恢复标记无效，请刷新后重试"},400);
       if (body.expectedHalt.recoveryReasons !== undefined && (!Array.isArray(body.expectedHalt.recoveryReasons) || body.expectedHalt.recoveryReasons.some((item: unknown) => typeof item !== "string"))) return c.json({success:false,message:"熔断原因列表无效，请刷新后重试"},400);
-      const expected: AccountHalt = {
-        reason: body.expectedHalt.reason,
-        closeRequired: body.expectedHalt.closeRequired,
-        triggeredAt: body.expectedHalt.triggeredAt,
-        ...(body.expectedHalt.initialTriggeredAt !== undefined ? { initialTriggeredAt: body.expectedHalt.initialTriggeredAt } : {}),
-        ...(body.expectedHalt.recoveryVersion === 1 ? { recoveryVersion: 1 as const } : {}),
-        ...(body.expectedHalt.autoRecoveryBlocked !== undefined ? { autoRecoveryBlocked: body.expectedHalt.autoRecoveryBlocked } : {}),
-        ...(body.expectedHalt.recoveryReasons !== undefined ? { recoveryReasons: body.expectedHalt.recoveryReasons } : {}),
-      };
+      // Compare the complete version returned by ops/status, including signed
+      // ownership and prior halt evidence. Recovery always acts on the DB copy.
+      const expected: AccountHalt = body.expectedHalt;
       if (body.allowProtectedPositions === true) {
         if (String(body.protectedPositionsPhrase || "").trim() !== PROTECTED_HALT_RECOVERY_PHRASE) {
           return c.json({success:false,message:"请输入完整的确认短语后再执行带仓解除"},400);
@@ -7609,9 +7603,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			await initDatabase({ exitOnError: false });
 
-			const history = await dbClient.execute(
-				"SELECT COUNT(*) as count FROM account_history",
-			);
+			const history = await dbClient.execute({ sql: "SELECT COUNT(*) as count FROM account_history WHERE environment=?", args: [quantEnvironment().id] });
 			const account = await dbClient.execute({ sql: "SELECT total_value, available_cash, timestamp FROM account_history WHERE environment=? ORDER BY id ASC LIMIT 1", args: [quantEnvironment().id] });
 			return c.json({
 				success: true,

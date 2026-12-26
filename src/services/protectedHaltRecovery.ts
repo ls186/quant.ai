@@ -496,7 +496,7 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
   if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) {
     throw new Error("账户熔断已变化，请刷新后重试");
   }
-  if (originalHalt.closeRequired) {
+  if (originalHalt.closeRequired || originalHalt.reason === "legacy_halt_manual_review") {
     throw new Error("当前熔断要求先平仓，不支持带仓解除");
   }
   if (!client.getPendingOrderRisk || !client.getProtectiveStop || !client.getContractInfo) {

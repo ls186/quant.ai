@@ -18,7 +18,7 @@ import { latchAccountHalt } from "../services/accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { quantPositionSnapshot, restoreQuantPositionSnapshot } from "./positionSnapshot";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { assertQuantEnvironment } from "./environment";
+import { assertQuantEnvironment, bindRuntimeOwner } from "./environment";
 import { pendingQuantOrders, updateQuantOrder, type QuantOrderIntent, type QuantOrderContext } from "./orderJournal";
 import { quantEntryPlan, quantFilledStopRisk } from "./entryPlan";
 import { assertValidationStopLeverage } from "./exitPolicy";
@@ -158,6 +158,7 @@ async function restoreOpen(db: Client, client: IExchangeClient, intent: QuantOrd
 export async function recoverQuantOrders(db: Client, client: IExchangeClient): Promise<Array<{ id: string; status: string; reason?: string }>> {
   const pending = await pendingQuantOrders(db), results: Array<{ id: string; status: string; reason?: string }> = [];
   if (!pending.length) return results;
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   for (const captured of pending) {
     const release = tryAcquireTradeExecution(captured.symbol, false);

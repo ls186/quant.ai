@@ -50,24 +50,49 @@ export async function checkExecutionOwner(db: Db, expected = executionIdentity()
 	return rows.length > 0;
 }
 
+// Only fixed schema names and predicates may enter this SQL. Older installations
+// may not yet contain every execution journal.
+const activeState: Record<string, string> = {
+	positions: "quantity IS NULL OR quantity<>0",
+	tokenized_stock_contract_positions: "status IS NULL OR upper(status)<>'CLOSED' OR quantity<>0",
+	quant_order_intents: "status IS NULL OR status NOT IN ('completed','unfilled','aborted')",
+	tokenized_stock_contract_orders: "status IS NULL OR status NOT IN ('completed','unfilled','aborted')",
+	llm_resting_orders: "status IS NULL OR status NOT IN ('filled','cancelled','expired','failed')",
+	tokenized_stock_resting_orders: "status IS NULL OR status NOT IN ('filled','cancelled','expired','failed')",
+	native_protection_intents: "status<>'closed'",
+	position_action_intents: "status NOT IN ('committed','failed')",
+	position_cycle_candidates: "status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL",
+	scanner_cooldown_receipts: "status='pending'",
+	ai_portfolio_actions: "status IN ('submitting','check_required')",
+	account_risk_reservations: "status NOT IN ('released','settled')",
+	quant_reduction_requests: "1",
+	system_config: "key='safety:account_halt' OR key GLOB 'safety:native_reduction:*' OR key GLOB 'safety:native_stop:*' OR key GLOB 'safety:native_tp:*'",
+};
+
+export async function executionInventoryQueries(db: Db) {
+	const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => r.name));
+	return Object.entries(activeState).filter(([name]) => tables.has(name)).map(([name, where]) => {
+		if (name === "quant_reduction_requests" && tables.has("quant_reduction_completions"))
+			where = "NOT EXISTS (SELECT 1 FROM quant_reduction_completions c WHERE c.action_key=quant_reduction_requests.action_key)";
+		return { name, sql: `SELECT * FROM ${name} WHERE ${where}` };
+	});
+}
+
+/** Every ordinary entry point uses the same atomic first-owner guard. */
 export async function bindExecutionOwner(db: Db, expected = executionIdentity().id) {
 	const env = executionIdentity();
 	if (!await checkExecutionOwner(db, expected)) {
-		await db.execute({sql:"INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+		const queries = await executionInventoryQueries(db);
+		const guard = queries.map(q => ` AND NOT EXISTS (${q.sql})`).join("");
+		await db.execute({sql:`INSERT OR IGNORE INTO system_config(key,value,updated_at)
+			SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM system_config WHERE key='quant:execution_environment')${guard}`,
 			args:[EXECUTION_OWNER_KEY, JSON.stringify(env), new Date().toISOString()]});
-		if (!await checkExecutionOwner(db, expected)) throw new Error("执行库绑定失败");
+		if (!await checkExecutionOwner(db, expected)) throw new Error("执行库已有未绑定持仓、订单或熔断，请先离线核对账户归属");
 	}
 	return env;
 }
 
-/** Startup must not adopt unowned exposure merely because this process has credentials. */
-export async function bindRuntimeOwner(db: Db, expected = executionIdentity().id) {
-	if (!await checkExecutionOwner(db, expected)) {
-		const positions = await db.execute("SELECT 1 FROM positions WHERE ABS(CAST(quantity AS REAL))>0 LIMIT 1");
-		if (positions.rows.length) throw new Error("执行库已有未绑定持仓，请先离线核对账户归属");
-	}
-	return bindExecutionOwner(db, expected);
-}
+export const bindRuntimeOwner = bindExecutionOwner;
 
 /** One execution DB belongs to one account/network. Never relabel historical testnet fills as live. */
 export async function bindQuantEnvironment(db: Client, execution: QuantConfig["execution"]) {
