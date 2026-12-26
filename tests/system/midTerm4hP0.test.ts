@@ -82,7 +82,7 @@ test("late 4H candles remain pending, recover once and deduplicate within the ba
   let late = true;
   const client = {
     getPositions: async () => [],
-    getFuturesAccount: async () => ({ total: 100, available: 100 }),
+    getFuturesAccount: async () => ({ total: 100, available: 100, unrealisedPnl: 0 }),
     async getFuturesCandles(symbol: string, tf: string, limit: number) {
       calls.push(symbol);
       const ms = tf === "4h" ? 14400000 : 86400000;
