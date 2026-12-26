@@ -15,6 +15,7 @@ import { provePositionPoolEntry } from "./positionPoolEntry";
 import { settleFullPoolExternalClose } from "./fullPoolExternalClose";
 import { latchAccountHalt } from "../services/accountSafety";
 import { ensureNativeProtection } from "../services/nativeProtection";
+import { NativeProtectionError } from "../services/nativeProtectionFailure";
 import { updateQuantOrder } from "./orderJournal";
 import { createLogger } from "../utils/loggerUtils";
 import {
@@ -490,11 +491,15 @@ export async function finalizePositionAddition(
 		await ensureNativeProtection(db, client);
 		nativeSynced = true;
 	} catch (error) {
-		await latchAccountHalt(
-			db,
-			`add_recovery_protection:${intent.symbol}:${String(error)}`,
-			true,
-		);
+		// Maintenance has already persisted the read halt and its diagnostic.
+		// Keep it eligible for full account/stop revalidation. Only the native
+		// reduction journal can identify an owned remainder to close.
+		if (!(error instanceof NativeProtectionError && error.kind === "exchange_read_unavailable"))
+			await latchAccountHalt(
+				db,
+				`add_recovery_protection:${intent.symbol}:${String(error)}`,
+				true, { closeScope: "leg" },
+			);
 	}
 	if (!result.followingFullExit)
 		await updateQuantOrder(

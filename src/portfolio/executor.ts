@@ -1078,16 +1078,18 @@ export async function executePortfolio(
 						});
 					}
 				}
-				const afterBook = await readBook(db, client, s.environment, s.policy, Date.now());
-				const afterPos = afterBook.holdings.find((row) => row.uid === p.uid);
+				// A failed native sync already latched its own halt. Preserve its
+				// diagnostic and let receipt recovery perform the next fresh read.
+				const afterBook = nativeSynced ? await readBook(db, client, s.environment, s.policy, Date.now()) : undefined;
+				const afterPos = afterBook?.holdings.find((row) => row.uid === p.uid);
 				const addVerified = Boolean(
-					nativeSynced &&
+					afterBook &&
 						afterPos &&
 						afterPos.protected && afterPos.symbol === p.symbol && afterPos.side === p.side &&
 						afterPos.stop && (long ? afterPos.stop >= add.newStop : afterPos.stop <= add.newStop) &&
 						!afterBook.blocks.includes("inventory_mismatch"),
 				);
-				if (!addVerified) {
+				if (nativeSynced && !addVerified) {
 					await latchAccountHalt(db, `portfolio_add:${p.symbol}:${managed.intentId}`);
 				}
 				await db.execute({
@@ -1126,7 +1128,7 @@ export async function executePortfolio(
 				} : evidence?.fill;
 				const needsRecon = !!filled || (!!intentId && !["prepared","unfilled","aborted"].includes(evidence?.status ?? ""));
 				if (needsRecon) {
-					await latchAccountHalt(db, `unknown_add_order:${p.symbol}:${intentId}`).catch(
+					await latchAccountHalt(db, `${confirmed ? "portfolio_add" : "unknown_add_order"}:${p.symbol}:${intentId}`).catch(
 						() => {},
 					);
 				}

@@ -1,4 +1,5 @@
 import { additionEvidence } from "./autonomy";
+import { portfolioAdditionLedger } from "../services/operationalHaltPolicy";
 import {nativeExitReceipt} from "../services/nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -723,11 +724,15 @@ async function reconcileAdditionReceipt(
 	if (result?.status!=="completed" || !result.fill || !(result.stop>0) ||
 		(receipt.orderId && String(receipt.orderId)!==result.fill.orderId) ||
 		(receipt.quantity!=null && Number(receipt.quantity)!==result.fill.quantity)) return;
+	const environment=quantEnvironment();
+	if (environment.id!==env || row.intent_id!==intentId) return;
+	await portfolioAdditionLedger(db,{symbol:String(result.symbol),clientOrderId:intentId},environment,uid);
+	const protectionCheckedAt=Date.now();
 	const holding=await protectedHolding(uid);
 	if (!holding || holding.symbol!==result.symbol || holding.side!==result.side || !holding.stop ||
 		(holding.side==="long" ? holding.stop<result.stop : holding.stop>result.stop)) return;
 	await settleVerifiedAction(db,env,row,JSON.stringify({...receipt,...result.fill,intentId,
-		stopPrice:holding.stop,reasonCode:undefined}));
+		stopPrice:holding.stop,protectionCheckedAt,reasonCode:undefined}));
 }
 
 async function settleVerifiedAction(db:Client,env:string,row:Record<string,unknown>,evidence:string) {

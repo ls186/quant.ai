@@ -163,6 +163,7 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
     const release = tryAcquireTradeExecution(captured.symbol, false);
     if (!release) continue;
     let environmentValid = false;
+    let recoveringAddition = false;
     let openingHaltReason: string | undefined;
     try {
       const intent = (await pendingQuantOrders(db, captured.symbol)).find(i => i.client_order_id === captured.client_order_id);
@@ -191,6 +192,8 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       if (context.positionAddition) {
         if(intent.action!=="open") throw new Error("加仓恢复动作与日志不一致");
         validatePositionAddition(context,request,intent.environment,intent.symbol);
+        recoveringAddition = true;
+        openingHaltReason = `unknown_add_order:${intent.symbol}:${intent.client_order_id}`;
       }
       if (context.manualOpen) {
         if (intent.action !== "open") throw new Error("手动开仓恢复动作与日志不一致");
@@ -222,6 +225,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         if (!await recoverNativeCloseRace(db,client,intent,error)) throw error;
         results.push({id:intent.client_order_id,status:"unfilled",reason:"已核验原生保护单先行全平并完成记账"});continue;
       }
+      const checkAdditionOwner = (receipt: {clientOrderId?: string}) => {
+        if (recoveringAddition && intent.environment.startsWith("binance:") && receipt?.clientOrderId &&
+            receipt.clientOrderId !== intent.client_order_id) throw new Error("加仓恢复回报客户端标识不一致");
+      };
+      checkAdditionOwner(order);
       let parsed;
       if (context.externalObservedOrder?.receipt) {
         if (!context.positionPool || !intent.order_id) throw new Error("外部全平订单缺少冻结归属");
@@ -244,6 +252,7 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         }
         await client.cancelOrder(orderId, request.contract);
         order = await client.getOrder(orderId, request.contract);
+        checkAdditionOwner(order);
         parsed = inspectRecoveryOrder(order, request, orderId);
         await recordQuantOrderObservation(db, intent, parsed);
       }
@@ -359,7 +368,8 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         try { await ensureNativeProtection(db, client); }
         catch (protectionError) {
           if (!isTransientProtectionReadError(protectionError)) {
-            await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true);
+            await latchAccountHalt(db, `quant_recovery_protection:${captured.symbol}:${String(protectionError)}`, true,
+              recoveringAddition ? {closeScope:"leg"} : undefined);
           }
         }
       }
