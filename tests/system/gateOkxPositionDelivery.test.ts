@@ -102,6 +102,43 @@ for (const venue of venues) {
     reads, invalidations, sends, gtx: gtx.reasonCode ?? gtx.status, recheck: recheck.reasonCode, metrics: recheck.metrics,
   }));
   outcomes.push({ venue, reads, invalidations, sends, gtx, recheck });
+  // A newer forced read can supersede an older one without a write. Only this
+  // race is retryable on entry. Exercise the actual adapter's classification.
+  const originalRead = client.getPositions;
+  for (const persistent of [false, true]) {
+    let attempts = 0, superseded = 0;
+    const racing = adapter(venue, () => sol[venue]);
+    client.getPositions = async (retries: number, options: { forceRefresh: boolean }) => {
+      assert.equal(options.forceRefresh, true);
+      attempts++;
+      if (attempts === 1) return []; // Empty preflight, before the budget check.
+      if (!persistent && attempts > 2) return racing.getPositions(retries, options);
+
+      const stale = deferred();
+      racing.request = () => stale.promise;
+      const older = racing.getPositions(retries, options);
+      racing.request = () => sol[venue];
+      const newer = await racing.getPositions(0, { forceRefresh: true });
+      assert.equal(newer[0].contract, "SOL_USDT");
+      stale.resolve([]);
+      try {
+        return await older;
+      } catch (error) {
+        assert.ok(error instanceof PositionSnapshotInvalidatedError);
+        assert.equal(error.causeKind, "read_superseded");
+        superseded++;
+        throw error;
+      }
+    };
+    const result = await submit();
+    assert.equal(result.success, false, venue);
+    assert.equal(result.reasonCode, persistent ? "cross_engine_positions_read_failed" : "cross_engine_gross_margin_cap");
+    assert.equal(attempts, persistent ? 4 : 3, venue);
+    assert.equal(superseded, persistent ? 3 : 1, venue);
+    assert.equal(sends, 0, venue);
+    console.log(venue, { attempts, superseded, sends, reason: result.reasonCode });
+  }
+  client.getPositions = originalRead;
   if (sends === 0) {
     // A subsequent verified empty account must still reach the mock transport.
     exchange.request = async () => [];
