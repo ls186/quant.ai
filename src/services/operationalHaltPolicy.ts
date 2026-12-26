@@ -81,25 +81,18 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
         const {rows} = await db.execute({sql:`SELECT a.*,c.environment FROM ai_portfolio_actions a
           JOIN ai_portfolio_cycles c ON c.id=a.cycle_id WHERE a.intent_id=?`,args:[identity.clientOrderId]});
         const action = rows[0];
-        const receipt = JSON.parse(String(action?.receipt ?? "null"));
         if (rows.length !== 1 || action.environment !== environment.id || action.action !== "add" ||
             action.target !== "position:"+proof.position.position_uid || action.status !== "rejected" ||
-            receipt?.reasonCode !== "unfilled" || receipt.intentId !== identity.clientOrderId ||
-            receipt.orderId !== proof.ledger.order.order_id || receipt.quantity !== 0 ||
-            !(receipt.protectionCheckedAt >= Date.parse(halt.triggeredAt) && receipt.protectionCheckedAt <= Number(action.updated)))
+            !validZeroAdditionReceipt(JSON.parse(String(action.receipt)),identity.clientOrderId,proof.ledger.final.orderId,{
+              since:Math.max(Date.parse(halt.triggeredAt),Date.parse(String(proof.ledger.order.updated_at))),
+              updated:Number(action.updated),
+            }))
           throw Error("组合加仓缺少本次零成交保护复核回执");
         Object.assign(proof,{action});
       }
       // Only the first pass performs exchange reads. The commit transaction
       // rechecks the same frozen pool, terminal observation and local ledger.
-      if (client) {
-        if (!client.getExecutionFills) throw Error("缺少加仓零成交复核能力");
-        const pool = proof.plan.pool, endTime = Date.now();
-        const fills = await client.getExecutionFills(proof.ledger.final.contract,{startTime:pool.startTime,endTime});
-        if (fills.some(fill => fill.orderId === proof.ledger.order.order_id) ||
-            newPoolFills(pool,checkedPoolFills(fills,pool.symbol,pool.side,pool.startTime,endTime)).length)
-          throw Error("加仓零成交与交易所逐笔成交冲突");
-      }
+      if (client) await verifyAdditionFills(client,proof);
     }
     return JSON.stringify(proof);
   }
@@ -268,6 +261,50 @@ async function openingLedger(db: Pick<Client,"execute">,
   return {order,observations,fills,trades,final};
 }
 
+// Pending receipts may be empty after a crash. Only the linked journal can supply
+// missing identifiers. Never overwrite evidence of a fill with a zero receipt.
+export function validZeroAdditionReceipt(receipt: Record<string,unknown>, intentId:string, orderId:string,
+    final?: {since:number;updated:number}) {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || !intentId || !orderId) return false;
+  const allowed = new Set(["intentId","orderId","quantity","reasonCode","state","scale"]);
+  if (final) { allowed.add("protectionCheckedAt"); allowed.add("stopPrice"); }
+  if (Object.keys(receipt).some(key => !allowed.has(key)) ||
+      ("state" in receipt && receipt.state !== "unfilled") ||
+      ("intentId" in receipt && receipt.intentId !== intentId) ||
+      ("orderId" in receipt && receipt.orderId !== orderId) ||
+      ("quantity" in receipt && receipt.quantity !== 0)) return false;
+  if (!final) return !("reasonCode" in receipt) || receipt.reasonCode === "receipt_pending" || receipt.reasonCode === "unfilled";
+  // Historical rejected actions have no state field. Their explicit zero,
+  // unfilled reason and timed protection receipt are still mandatory.
+  const checked = receipt.protectionCheckedAt;
+  return receipt.intentId === intentId && receipt.orderId === orderId && receipt.quantity === 0 &&
+    receipt.reasonCode === "unfilled" && typeof receipt.stopPrice === "number" &&
+    Number.isFinite(receipt.stopPrice) && receipt.stopPrice > 0 &&
+    typeof checked === "number" && Number.isSafeInteger(checked) && Number.isSafeInteger(final.updated) &&
+    checked >= final.since && checked <= final.updated && final.updated <= Date.now();
+}
+
+/** Compare the complete same-side delta against the immutable rows, including
+ * the zero case. A receipt for this order on a different side cannot be ignored. */
+export async function verifyAdditionFills(client: Partial<Pick<IExchangeClient,"getExecutionFills">>,
+    {plan,ledger}: Awaited<ReturnType<typeof additionLedger>>) {
+  const {pool} = plan;
+  const assertOwner = () => {
+    if (quantEnvironment().id !== pool.environment.id) throw Error("加仓复核期间交易账户已变化");
+  };
+  assertOwner();
+  if (!client.getExecutionFills) throw Error("缺少加仓逐笔成交复核能力");
+  const endTime = Date.now();
+  const fills = await client.getExecutionFills(ledger.final.contract,{startTime:pool.startTime,endTime});
+  assertOwner();
+  const added = newPoolFills(pool,checkedPoolFills(fills,pool.symbol,pool.side,pool.startTime,endTime));
+  const recorded = new Map(ledger.fills.map(row => [row.fill_id,row.payload]));
+  if (fills.filter(fill => fill.orderId === ledger.order.order_id).length !== ledger.fills.length ||
+      added.length !== ledger.fills.length || added.some(fill => fill.orderId !== ledger.order.order_id ||
+        recorded.get(fill.id) !== JSON.stringify(fill)))
+    throw Error("加仓账本与交易所逐笔成交冲突");
+}
+
 // A portfolio add can finish accounting before the subsequent book read fails.
 // The post-halt evidence is the verified action, never a rewritten order timestamp.
 export async function portfolioAdditionLedger(db: Pick<Client,"execute">, target: {symbol:string;clientOrderId:string},
@@ -285,6 +322,10 @@ async function additionLedger(db: Pick<Client,"execute">, target: {symbol:string
     environment: ReturnType<typeof quantEnvironment>, completedSince: number) {
   const ledger = await openingLedger(db, target, environment, completedSince);
   const {order,final,fills,trades} = ledger;
+  const duplicate = await db.execute({sql:`SELECT 1 FROM quant_order_intents
+    WHERE environment=? AND symbol=? AND order_id=? AND client_order_id<>? LIMIT 1`,
+    args:[environment.id,target.symbol,order.order_id,target.clientOrderId]});
+  if (duplicate.rows.length) throw Error("同一加仓订单关联多个委托");
   const context = JSON.parse(String(order.context_json));
   const request = JSON.parse(String(order.request_json));
   const {validatePositionAddition} = await import("../quant/positionAddition");

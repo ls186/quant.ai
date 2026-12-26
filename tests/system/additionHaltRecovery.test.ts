@@ -153,6 +153,18 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 		remaining = zero ? 2 : 3;
 		const added = { ...entry, id: "02", orderId: "102", quantity: 1, fee: 0.05, timestamp: Date.now() };
 		if (!zero) fills.push(added);
+		const reopen = () => { db.close(); db = connect(); };
+		const portfolioState = async () => {
+			const rows = async (sql:string) => (await db.execute(sql)).rows.map(r => ({...r}));
+			return {
+				actions: await rows("SELECT * FROM ai_portfolio_actions"),
+				cycles: await rows("SELECT * FROM ai_portfolio_cycles"),
+				halt: await getAccountHalt(db),
+				audit: await rows("SELECT value FROM system_config WHERE key='safety:last_account_halt_reset'"),
+				ledger: await Promise.all(["positions","trades","quant_order_intents","quant_order_observations","quant_exchange_fills"]
+					.map(table => rows("SELECT * FROM "+table+" ORDER BY rowid"))),
+			};
+		};
 		await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,quantity,entry_price,current_price,liquidation_price,
     unrealized_pnl,leverage,side,stop_loss,entry_order_id,opened_at,source,opened_strategy)
     SELECT 'healthy','binance','ETH',1,100,100,0,0,2,'long',95,'healthy-order',opened_at,source,opened_strategy FROM positions WHERE symbol='BTC'`);
@@ -259,6 +271,53 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			await reconcilePendingPortfolioExits(db, client);
 			await assert.rejects(operationalRecoveryProof(db, halt));
 			client.getPositions = get;
+			const expectPending = async () => {
+				const before = await portfolioState();
+				assert.equal(before.actions[0].status,"check_required");
+				assert.equal(before.cycles[0].status,"check_required");
+				assert.deepEqual(before.halt,halt);
+				assert.deepEqual(before.audit,[]);
+				await reconcilePendingPortfolioExits(db,client);
+				reopen();
+				assert.deepEqual(await portfolioState(),before);
+				assert.equal(submits,2);
+			};
+			const readFills = client.getExecutionFills;
+			// Recheck the frozen pool even if the position and its stop still look healthy.
+			client.getExecutionFills = async () => zero ? [...fills,added] : [entry,{...added,price:101}];
+			await expectPending();
+			await expectPending();
+			client.getExecutionFills = async () => { throw new ExchangeReadUnavailableError("429"); };
+			await expectPending();
+			client.getExecutionFills = async () => [];
+			await expectPending();
+			client.getExecutionFills = readFills;
+			if (zero) {
+				for (const conflict of [{state:"filled"},{state:"partially_filled"},{filledSize:1},{quantity:1},
+					{reasonCode:"protection_pending"},{orderId:"101"},{intentId:id},{price:100},{fee:0.1}]) {
+					await db.execute({sql:"UPDATE ai_portfolio_actions SET receipt=?",args:[JSON.stringify(conflict)]});
+					await expectPending();
+				}
+				await db.execute("UPDATE ai_portfolio_actions SET receipt='{}'");
+				// A second connection changes local evidence while the remote request is in flight.
+				let changed = false;
+				client.getExecutionFills = async () => {
+					const other=connect();
+					try {
+						await other.execute("UPDATE positions SET quantity=3 WHERE symbol='BTC'");
+						changed=true;
+					} finally { other.close(); }
+					return fills;
+				};
+				const before = await portfolioState();
+				await reconcilePendingPortfolioExits(db,client);
+				assert.ok(changed);
+				reopen();
+				assert.equal((await poolPositions(db,"BTC","long"))[0].quantity,3);
+				await db.execute("UPDATE positions SET quantity=2 WHERE symbol='BTC'");
+				assert.deepEqual(await portfolioState(),before);
+				client.getExecutionFills=readFills;
+			}
 		}
 		let proof = "";
 		for (let i = 0; i < 2; i++) {
@@ -362,6 +421,26 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 				positions.map(({ contract }: any) => ({ contract, id: "stop-1", kind: "conditional", reduceOnly: true }));
 			const retry = () => recoverTransientReadHalt(db, client, Date.now() + 120000);
 			const halt = await getAccountHalt(db);
+			if (portfolio && zero) {
+				const verified=await portfolioState();
+				const receipt=JSON.parse(String(verified.actions[0].receipt));
+				assert.equal(verified.actions[0].status,"rejected");
+				assert.equal(verified.cycles[0].status,"failed");
+				assert.equal(receipt.quantity,0);
+				assert.equal(receipt.orderId,"102");
+				for (const conflict of [{state:"filled"},{state:"partially_filled"},{filled:1},{quantity:1},
+					{quantity:undefined},{reasonCode:undefined},{intentId:id},{orderId:"101"},{stopPrice:undefined},
+					{protectionCheckedAt:undefined},{protectionCheckedAt:0},{fee:0.1}]) {
+					await db.execute({sql:"UPDATE ai_portfolio_actions SET receipt=?",args:[JSON.stringify({...receipt,...conflict})]});
+					const before=await portfolioState();
+					await assert.rejects(retry(),/零成交保护复核回执/);
+					reopen();
+					assert.deepEqual(await portfolioState(),before);
+					assert.deepEqual(before.halt,halt);
+					assert.deepEqual(before.audit,[]);
+				}
+				await db.execute({sql:"UPDATE ai_portfolio_actions SET receipt=?",args:[JSON.stringify(receipt)]});
+			}
 			await db.execute({sql:"INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES('quant:execution_environment',?,datetime('now'))",
 				args:[JSON.stringify({...env,id:env.id+"-other",account:"other"})]});
 			assert.equal(await retry().catch(() => false),false);
@@ -380,8 +459,23 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 				await db.execute({sql:"UPDATE trades SET position_uid=?,side='long',quantity=1 WHERE order_id='102'",args:[position.position_uid]});
 			}
 			assert.deepEqual(await getAccountHalt(db),halt);
+			const beforeReset=portfolio ? await portfolioState() : undefined;
 			assert.equal(await recoverTransientReadHalt(db, client, Date.now() + 120000), true);
+			reopen();
 			assert.equal(await getAccountHalt(db), null);
+			if (beforeReset) {
+				const settled=await portfolioState();
+				assert.deepEqual(settled.ledger,beforeReset.ledger);
+				assert.equal(settled.actions[0].status,zero?"rejected":"settled");
+				assert.equal(settled.cycles[0].status,zero?"failed":"reviewed");
+				assert.equal(JSON.parse(String(settled.actions[0].receipt)).quantity,zero?0:1);
+				assert.equal(settled.audit.length,1);
+				assert.deepEqual(JSON.parse(String(settled.audit[0].value)).previousHalt,halt);
+				assert.equal(await retry(),false);
+				await reconcilePendingPortfolioExits(db,client);
+				reopen();
+				assert.deepEqual(await portfolioState(),settled);
+			}
 		}
 		assert.equal(submits, 2);
 		assert.equal(await count(), zero ? 1 : 2);
