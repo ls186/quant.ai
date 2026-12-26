@@ -64,6 +64,30 @@ db.execute = (async (...args: Parameters<typeof db.execute>) => {
 assert.equal((await budget()).allowed, true, "empty positions and no resting table");
 await initRestingLimitOrdersStorage(db);
 assert.equal((await budget()).allowed, true, "empty resting table");
+// Synthetic Binance V2 position. No initial margin field, valuation must use verified leverage.
+const bnb = Object.create(BinanceClient.prototype);
+bnb.readPositionRisk = async () => [{
+  symbol: "BNBUSDT", positionSide: "LONG", positionAmt: "0.060", leverage: "2",
+  markPrice: "462.56498485", notional: "27.75389909",
+}];
+const [held] = await bnb.getPositions(2, { forceRefresh: true });
+const portfolio = (p: any) => budget({ channel: "portfolio", symbol: "ETH", positionsSnapshot: [p] });
+const valued = await portfolio(held);
+assert.equal(valued.allowed, true, JSON.stringify(valued));
+assert.equal(valued.metrics.sameSideNotional, 0.06 * 462.56498485);
+assert.equal(valued.metrics.existingCryptoMargin, valued.metrics.sameSideNotional / 2);
+for (const p of [{ ...held, exposure: undefined }, { ...held, markPrice: "465" },
+  { ...held, exposure: { ...held.exposure, leverage: null } }]) {
+  const rejected = await portfolio(p);
+  assert.equal(rejected.allowed, false);
+  assert.equal(rejected.reasonCode, "cross_engine_positions_read_failed");
+  assert.doesNotMatch(JSON.stringify(rejected), /BNB_USDT|462\.56498485/);
+}
+for (const positionsSnapshot of [null, Array(1)]) {
+  const rejected = await budget({ positionsSnapshot });
+  assert.equal(rejected.allowed, false);
+  assert.equal(rejected.reasonCode, "cross_engine_positions_read_failed");
+}
 for (const invalid of [
   "0x3e8", "0b101", "0o700", "1_000", "10 USD", "1,000", "1e", ".", " ", "NaN", "Infinity",
   NaN, Infinity, -Infinity, "1e309", "1e-400", "-1e-400", true, null, [1000], {},
@@ -191,7 +215,10 @@ assert.equal(late.reasonCode, "cross_engine_account_read_failed", JSON.stringify
 assert.equal(sends, 0);
 assert.equal((await db.execute("SELECT status FROM llm_resting_orders")).rows[0].status, "failed");
 client.getFuturesAccount = readBalance;
+const originalPositions = client.getPositions;
+client.getPositions = async () => [held];
 const normal = await resting();
+client.getPositions = originalPositions;
 assert.equal(normal.success, true, JSON.stringify(normal));
 assert.equal(sends, 1);
 await db.execute("UPDATE llm_resting_orders SET margin_usdt='0x10' WHERE status='open'");

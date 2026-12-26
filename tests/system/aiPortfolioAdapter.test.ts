@@ -5,7 +5,8 @@ const emergency = process.argv.includes("--missing-stop");
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { defaults } from "../../src/portfolio/policy";
-import { saveConfiguration } from "../../src/portfolio/store";
+import { decisionSource } from "../../src/portfolio/decisionHistory";
+import { history, saveConfiguration } from "../../src/portfolio/store";
 import { capturePortfolio } from "../../src/portfolio/capture";
 import { baseline } from "../../src/portfolio/planner";
 import { evaluatePortfolio } from "../../src/portfolio/runtime";
@@ -616,6 +617,53 @@ if (emergency) {
 					left: 1,
 				}),
 			});
+			for (const kind of ["read", "valuation"]) {
+				const bad = await capturePortfolio({
+					db, client: gtxClient, ...gtxCfg, cycle: "gtx-fault-" + kind,
+					allowed: ["BTC", "ETH", "SOL"], risk: gtxRisk,
+					eventRisk: async () => ({ blocked: false, reasons: [] }),
+				});
+				const plan = baseline(bad);
+				plan.choices.find(c => c.action === "select")!.execution = "gtx";
+				job.options.epoch = bad.epoch;
+				job.options.cycle = bad.cycle;
+				const faulty = Object.assign(Object.create(gtxClient), {
+					getPositions: async () => {
+						if (kind === "read") throw Error("private adapter response");
+						return [{ contract: "BNB_USDT", size: "0.06", positionSide: "LONG" }];
+					},
+				});
+				const denied = await dispatchContext.run(
+					{ job, leaseOwner: "fixture", valid: true, positions: [] },
+					() => evaluatePortfolio(db, bad, {
+						now: Date.now, assertCurrent: async () => {},
+						complete: async () => ({ text: JSON.stringify(plan), model: "fixture", usage: {} }),
+						execute: (snapshot, v) => executePortfolio(db, faulty, snapshot, v, async () => {}, gtxRisk),
+					}),
+				);
+				assert.equal(denied.reasonCode, "cross_engine_positions_read_failed", JSON.stringify(denied));
+				const rows = (await db.execute({
+					sql: `SELECT r.status,r.remaining,a.receipt,a.status AS action_status FROM account_risk_reservations r
+						JOIN ai_portfolio_actions a ON a.intent_id=r.id
+						JOIN ai_portfolio_execution_steps s ON s.cycle_id=r.cycle_id AND s.target=a.target
+						WHERE r.cycle_id=? AND s.status='released' AND s.stage='quote'`,
+					args: [bad.snapshotId],
+				})).rows;
+				assert.deepEqual(rows.map(r => [r.status,r.remaining,r.receipt,r.action_status]),
+					[["released", 0, null, "released"]]);
+				const [cycle] = await history(db, bad.environment, 1, bad.snapshotId);
+				const source = await decisionSource(db, true, { size: 10, offset: 0 });
+				const projection = (await db.execute({
+					sql: "SELECT portfolio FROM " + source.sql + " WHERE id=?", args: [...source.args, "portfolio:" + bad.snapshotId],
+				})).rows[0];
+				const log = JSON.parse(String(projection.portfolio));
+				assert.equal(cycle.reason, denied.reasonCode);
+				assert.doesNotMatch(JSON.stringify([denied, cycle, log]), /private adapter response/);
+				assert.equal(log.reason, denied.reasonCode);
+				await recoverPortfolio(db, gtxClient);
+				await recoverPortfolio(db, gtxClient);
+				assert.equal(restingSubmitted, 0);
+			}
 			const sGtx = await capturePortfolio({
 				db,
 				client: gtxClient,
