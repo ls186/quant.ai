@@ -135,6 +135,39 @@ try {
       assert.match(String(row.decision), /-12\.00/);
     }
   }
+
+  // Anti-race buffer for exchange-backed native STOP_MARKET orders:
+  // When a verified native stop sits at 99.9, local stopLossMonitor leaves 15 bps (to 99.75015)
+  // so the exchange's STOP_MARKET fills first without -2022 collision, while layered tighter soft
+  // stops (no matching exchange stop) keep 0 buffer and fire immediately.
+  {
+    const { nativeProtectionPrefix } = await import('../../src/services/nativeProtectionJournal');
+    const { quantEnvironment } = await import('../../src/quant/environment');
+    const envId = quantEnvironment().id;
+    const stopKey = `${nativeProtectionPrefix}BTC_USDT:long`;
+    await db.execute({
+      sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+      args: [stopKey, JSON.stringify({ environment: envId, contract: "BTC_USDT", side: "long", orderId: "algo-1", price: 99.9 }), new Date().toISOString()],
+    });
+    const justPastNative = await fixture('long', 'medium_term', 99.85, 0, 99.9);
+    await stop.runStopLossCheck(justPastNative);
+    assert.equal(calls, 0, '5 bps breach past verified native STOP_MARKET must yield to exchange stop (no -2022 race)');
+
+    const pastBufferBackup = await fixture('long', 'medium_term', 99.74, 0, 99.9);
+    await stop.runStopLossCheck(pastBufferBackup);
+    assert.equal(calls, 1, 'breach beyond 15 bps anti-race buffer must still trigger local backup hard stop');
+
+    // Tighter layered soft stop (100.0 > exchange native 99.9) must keep 0 buffer and trigger immediately.
+    const softLayered = await fixture('long', 'medium_term', 99.99, 0, 99.9);
+    await db.execute({
+      sql: "UPDATE positions SET intent_note=? WHERE position_uid='fixture'",
+      args: [JSON.stringify({ softStopLoss: 100.0 })],
+    });
+    await stop.runStopLossCheck(softLayered);
+    assert.equal(calls, 1, 'tighter layered softStopLoss must trigger immediately with 0 buffer');
+
+    await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [stopKey] });
+  }
   process.env.TRADING_STRATEGY = 'ai-autonomous';
   setRuntimeConfigOverrides({ STOPLOSS_CONFIRMATION_CHECKS: '2', MIN_HOLD_MS_STOPLOSS: '0', MIN_PROFIT_FLOOR_PERCENT: '3' });
   const soft = await fixture('long', 'scalp', 99.82);

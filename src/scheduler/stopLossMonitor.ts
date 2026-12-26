@@ -74,6 +74,7 @@ import { closePositionTool } from "../tools/trading/tradeExecution";
 import { composeLogicalMonitorPositions } from "../utils/logicalPositionMonitorUtils";
 import { resolveManualTimeoutOverride } from "../services/manualPositionOpsService";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
+import { nativeProtectionPrefix } from "../services/nativeProtectionJournal";
 import {
   applyPositionProfileToParams,
   getPositionExtremeStopLossPercent,
@@ -273,6 +274,64 @@ async function executeStopLossClose(
 }
 
 /**
+ * Compute the local backup hard-stop trigger price.
+ * When `hardPrice` matches an exchange-backed verified native `STOP_MARKET` order (within 5 bps),
+ * apply a small anti-race buffer (default 15 bps) past `hardPrice` so local 10s polling does not
+ * collide with the exchange's native stop on the exact same second and trigger `-2022` rejections.
+ * Layered tighter soft stops (e.g. Chandelier trail / soft breakeven) and positions without a
+ * verified native stop keep 0 buffer and trigger immediately.
+ */
+export function computeEffectiveHardStopTriggerPrice(
+  side: "long" | "short",
+  hardPrice: number,
+  verifiedNativeStopPrice: number | undefined,
+  bufferBps: number,
+): { triggerPrice: number; buffered: boolean } {
+  if (!Number.isFinite(hardPrice) || hardPrice <= 0) {
+    return { triggerPrice: hardPrice, buffered: false };
+  }
+  const safeBufferBps = Number.isFinite(bufferBps) && bufferBps > 0 ? Math.min(100, bufferBps) : 0;
+  const backedByMatchingNativeStop =
+    safeBufferBps > 0 &&
+    verifiedNativeStopPrice !== undefined &&
+    Number.isFinite(verifiedNativeStopPrice) &&
+    verifiedNativeStopPrice > 0 &&
+    Math.abs(hardPrice - verifiedNativeStopPrice) / verifiedNativeStopPrice <= 0.0005;
+  if (!backedByMatchingNativeStop) {
+    return { triggerPrice: hardPrice, buffered: false };
+  }
+  const ratio = safeBufferBps / 10_000;
+  const triggerPrice = side === "long" ? hardPrice * (1 - ratio) : hardPrice * (1 + ratio);
+  return { triggerPrice, buffered: true };
+}
+
+async function loadVerifiedNativeStopPrices(): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  try {
+    const envId = quantEnvironment().id;
+    const rows = (await dbClient.execute({
+      sql: "SELECT key, value FROM system_config WHERE key LIKE ?",
+      args: [`${nativeProtectionPrefix}%`],
+    })).rows;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.value || "{}"));
+        if (!parsed || typeof parsed !== "object") continue;
+        if (parsed.environment && parsed.environment !== envId) continue;
+        if (!parsed.orderId || parsed.pending || parsed.cleanupPending) continue;
+        const price = Number(parsed.price);
+        const contract = String(parsed.contract || "").trim();
+        const side = String(parsed.side || "").toLowerCase();
+        if (contract && (side === "long" || side === "short") && Number.isFinite(price) && price > 0) {
+          prices.set(`${contract}:${side}`, price);
+        }
+      } catch {}
+    }
+  } catch {}
+  return prices;
+}
+
+/**
  * 检查所有持仓的止损条件
  */
 export async function runStopLossCheck(positionsSnapshot?: any[], options: TradeActionMonitorOptions = {}): Promise<TradeActionIntent[]> {
@@ -302,7 +361,12 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
     }
     
     const now = Date.now();
-    
+    const verifiedNativeStopPrices = await loadVerifiedNativeStopPrices();
+    const nativeStopRaceBufferBps = await getRuntimeNumber(
+      "STOP_LOSS_NATIVE_RACE_BUFFER_BPS",
+      Number(process.env.STOP_LOSS_NATIVE_RACE_BUFFER_BPS ?? 15),
+    );
+
     // 2. 从数据库获取持仓信息（获取开仓时间、峰值盈利、保本线重锚标记）
     const dbResult = await dbClient.execute(`
       SELECT id, position_uid, exchange, entry_order_id, symbol, side, quantity, entry_price, current_price, leverage,
@@ -385,7 +449,17 @@ export async function runStopLossCheck(positionsSnapshot?: any[], options: Trade
         }
       }
       const hardPrice = effectiveLocalStopPrice(side, logicalPosition.stopLoss, logicalPosition.localRow?.intent_note);
-      const hitHardPrice = Number.isFinite(hardPrice) && Number(hardPrice) > 0 && (side === "long" ? currentPrice <= Number(hardPrice) : currentPrice >= Number(hardPrice));
+      const nativeStopPrice = verifiedNativeStopPrices.get(`${symbol}_USDT:${side}`);
+      const { triggerPrice: effectiveHardTriggerPrice } = computeEffectiveHardStopTriggerPrice(
+        side,
+        Number(hardPrice),
+        nativeStopPrice,
+        nativeStopRaceBufferBps,
+      );
+      const hitHardPrice =
+        Number.isFinite(effectiveHardTriggerPrice) &&
+        effectiveHardTriggerPrice > 0 &&
+        (side === "long" ? currentPrice <= effectiveHardTriggerPrice : currentPrice >= effectiveHardTriggerPrice);
       // 隐患 1 修复：若用户在仪表盘经高危确认手动放宽了止损价（manualProtection.stopLoss），本地硬止损以人工止损价为准，
       // 仅保留绝对防穿仓底线（-25%），不再被旧周期的 profileExtremeStopLoss（如 -7%）抢先强平。
       let hasManualStop = false;
