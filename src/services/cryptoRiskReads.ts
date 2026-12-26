@@ -57,7 +57,7 @@ export async function readCryptoRiskRows<T>(
 ): Promise<T[]> {
   try {
     const rows = source === "positions"
-      ? await retryInvalidatedPositionRead(read, { maxAttempts: 3 })
+      ? await retryInvalidatedPositionRead(read, { maxAttempts: 3, onlyReadSuperseded: true })
       : await read();
     if (Array.isArray(rows) && rows.every(row =>
       row != null && typeof row === "object" &&

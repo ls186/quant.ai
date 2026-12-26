@@ -1385,8 +1385,14 @@ export class OkxClient {
     };
     // Check after each caller's final await. A write or refresh may have intervened since publication.
     const deliver = (snapshot: OkxPositionSnapshot) => {
-      if (!current(snapshot))
-        throw new PositionSnapshotInvalidatedError("OKX 持仓快照在返回前已失效或过期，需重新核验持仓");
+      if (!current(snapshot)) {
+        const readSuperseded = snapshot.generation === (this.positionsGeneration ?? 0) &&
+          snapshot.seq < (this.positionsReadSequence ?? 0);
+        throw new PositionSnapshotInvalidatedError(
+          "OKX 持仓快照在返回前已失效或过期，需重新核验持仓",
+          readSuperseded ? "read_superseded" : "write_or_stale",
+        );
+      }
       return snapshot.data;
     };
     const cached = this.positionsCache;
@@ -1492,7 +1498,11 @@ export class OkxClient {
           throw new Error(`OKX 更新的持仓快照校验失败，旧快照已失效不可用: ${reason}`);
         }
         if (!forceRefresh && latest?.ok && latest.seq > sequence && current(latest)) return latest;
-        throw new PositionSnapshotInvalidatedError("OKX 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓");
+        const readSuperseded = generation === currentGeneration && sequence < currentSeq;
+        throw new PositionSnapshotInvalidatedError(
+          "OKX 持仓旧读期间已失效或更新快照未就绪/已过期，旧快照已作废，需重新核验持仓",
+          readSuperseded ? "read_superseded" : "write_or_stale",
+        );
       }
 
       const snapshot: OkxPositionSnapshot = { seq: sequence, generation, ok: true, data: filteredPositions, ts: Date.now() };

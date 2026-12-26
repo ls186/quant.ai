@@ -919,8 +919,18 @@ export class BinanceClient {
         throw error;
       }
       const cache = this.positionsCache;
-      if (generation !== (this.positionsGeneration ?? 0) || !cache || cache.data !== data || !current(cache))
-        throw new PositionSnapshotInvalidatedError("Binance 持仓快照在返回前已失效或过期，需重新核验持仓");
+      if (generation !== (this.positionsGeneration ?? 0) || !cache || cache.data !== data || !current(cache)) {
+        const readSuperseded = generation === (this.positionsGeneration ?? 0) &&
+          this.positionsReadSequence > (cache?.seq ?? 0) &&
+          (this.positionsInFlight !== null ||
+            (this.positionsLatestOutcome?.ok === true &&
+              this.positionsLatestOutcome.generation === generation &&
+              this.positionsLatestOutcome.seq === this.positionsReadSequence));
+        throw new PositionSnapshotInvalidatedError(
+          "Binance 持仓快照在返回前已失效或过期，需重新核验持仓",
+          readSuperseded ? "read_superseded" : "write_or_stale",
+        );
+      }
       return data;
     };
     if (!forceRefresh && this.positionsInFlight) return deliver(this.positionsInFlight);
@@ -1019,7 +1029,11 @@ export class BinanceClient {
           if (!forceRefresh && latest.seq === this.positionsReadSequence && latest.generation === generation &&
               current(latest)) return latest.data;
         }
-        throw new PositionSnapshotInvalidatedError("Binance 并发持仓查询已被取代或过期，需重新核验持仓");
+        const readSuperseded = generation === (this.positionsGeneration ?? 0);
+        throw new PositionSnapshotInvalidatedError(
+          "Binance 并发持仓查询已被取代或过期，需重新核验持仓",
+          readSuperseded ? "read_superseded" : "write_or_stale",
+        );
       }
 
       const ts = Date.now();
