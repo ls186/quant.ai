@@ -1,7 +1,7 @@
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import { duplicateOpenOrder } from "./fillOwnership";
-import { getRuntimeStringUncached } from "../utils/runtimeConfig";
+import { getRuntimeString, getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { bindExecutionOwner, checkExecutionOwner, executionIdentity, quantEnvironment } from "../quant/environment";
@@ -356,8 +356,21 @@ export function isFreshVerifiedLiveAccountRisk(
   return ageMs >= -5_000 && ageMs <= maxAgeMs;
 }
 
+// Exchange available already reflects frozen order margin. Keep local crypto
+// reservations in their own budget so an acknowledged order isn't charged twice.
+export async function combinedMarginRejection(equity: number, available: number, margin: number) {
+  if (![equity, available, margin].every(Number.isFinite) || equity <= 0 || margin <= 0 || available < margin)
+    return "账户可用保证金不足或不可核验";
+  const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
+  const raw = Number(await getRuntimeString(key, process.env[key] || "0.90"));
+  const cap = Number.isFinite(raw) && raw > 0 ? Math.min(1, Math.max(0.1, raw)) : 0.90;
+  const projected = (Math.max(0, equity - available) + margin) / equity;
+  if (projected > cap + 1e-9)
+    return `全账户跨资产联合保证金占用将达 ${(projected * 100).toFixed(1)}%，超过上限 ${(cap * 100).toFixed(0)}%，禁止继续新增敞口`;
+}
+
 /** Read current account evidence at the adapter's risk-increasing send boundary. */
-export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: () => Promise<AccountSafetyInput>): Promise<void> {
+export async function assertAccountRiskIncreaseAllowed<T extends AccountSafetyInput>(db: Client, readAccount: () => Promise<T>, margin?: number): Promise<T> {
   const expected = executionIdentity().id;
   const requireOwner = async () => {
     if (!await checkExecutionOwner(db, expected)) throw new OrderNotSubmittedError("执行库绑定丢失，禁止增加风险");
@@ -381,8 +394,16 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
   if (risk.blockNew) throw new OrderNotSubmittedError(risk.status === "unavailable"
     ? "提交前账户风控证据不可用，禁止增加风险"
     : "提交前账户回撤超过准入阈值，禁止增加风险");
+  if (margin !== undefined) {
+    let available: number;
+    try { available = exchangeDecimal(snapshot.available, "可用保证金"); }
+    catch { throw new OrderNotSubmittedError("账户可用保证金不足或不可核验"); }
+    const rejection = await combinedMarginRejection(risk.liquidationEquity ?? NaN, available, margin);
+    if (rejection) throw new OrderNotSubmittedError(rejection);
+  }
   await assertAdmissionOpen();
   await requireOwner();
+  return snapshot;
 }
 
 export async function checkAccountSafety(db: Client, account: AccountSafetyInput): Promise<AccountHalt | null> {

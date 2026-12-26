@@ -636,7 +636,7 @@ export async function placeLlmRestingLimitOrder(
           (!isManualBypass && (await getRuntimeString(key, process.env[key] || "false")).trim().toLowerCase() !== "true") ||
           (!isMidTerm4h && !isManualExistingAdd && await aiRestingGuard(db, symbol, leverage, clientOrderId)))
         throw new OrderNotSubmittedError("resting_authorization_changed");
-      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
+      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), actualMargin);
       await assertEntryAuthorized(symbol);
       if (isMidTerm4h && input.signalBarClose !== undefined)
         entryTiming = assertFreshMidTermEntry({ barClose: input.signalBarClose, quoteRequestedAt,

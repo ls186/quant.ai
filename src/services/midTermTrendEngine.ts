@@ -1713,7 +1713,7 @@ export async function executeMidTerm4hKeltnerEntry(
       onPrepared: (id) => { intentId = id; },
       beforeTransport: async () => {
         await admission!.check();
-        await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
+        await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), (qty * rules.multiplier * iocPrice) / leverage);
         await assertEntryAuthorized(symbol);
         entryTiming = assertFreshMidTermEntry(timing);
       },

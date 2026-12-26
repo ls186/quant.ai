@@ -908,10 +908,11 @@ export async function executeCryptoPositionAdd(
     admission = await acquireAdmission(db,"manual");
     const verify = async () => {
       await admission!.check();
-      await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
+      const account = await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), p.exactMargin);
       await assertEntryAuthorized(p.symbol);
+      return account;
     };
-    await verify();
+    const accountSnapshot = await verify();
     const pool = await freezePositionPoolSnapshot(db,client,await poolPositions(db,p.symbol,p.side));
     const member=pool.members.find(m=>m.positionUid===params.positionUid);
     if (!member || member.quantity!==p.currentQty || member.leverage!==p.leverage)
@@ -924,6 +925,7 @@ export async function executeCryptoPositionAdd(
       client,
       symbol: p.symbol,
       side: p.side,
+      accountSnapshot,
       requiredMarginUsdt: p.exactMargin,
       notionalUsdt: p.exactMargin * p.leverage,
       channel: "manual_add",
@@ -952,7 +954,7 @@ export async function executeCryptoPositionAdd(
         },
       },
       onPrepared: (id) => { intentId = id; },
-      beforeTransport: verify,
+      beforeTransport: async () => { await verify(); },
     });
     const orderId = managed.orderId;
     if (managed.unfilled) {

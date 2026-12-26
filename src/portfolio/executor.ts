@@ -963,6 +963,7 @@ export async function executePortfolio(
 					client,
 					symbol: p.symbol,
 					side: p.side,
+					accountSnapshot: await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client)),
 					requiredMarginUsdt: finalMargin,
 					notionalUsdt: finalMargin * add.leverage,
 					channel: "portfolio",
@@ -1016,7 +1017,7 @@ export async function executePortfolio(
 						linkedIntent = true;
 					},
 					beforeTransport: async () => {
-						await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client));
+						await assertAccountRiskIncreaseAllowed(db, () => fetchCryptoRiskAccount(client), finalMargin);
 						await admission!.check();
 						await check(false);
 						const latest = await client.getOrderBook(contract, 5);

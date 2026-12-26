@@ -1541,35 +1541,11 @@ async function verifyTokenizedExchangePosition(client: ExecutionClient, contract
 }
 
 async function assertTokenizedAccountSafety(client: ExecutionClient, margin: number) {
-  const maxCombinedRaw = Number(
-    await getRuntimeString("ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT", process.env.ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT || "0.90"),
-  );
-  const maxCombinedMarginPct = Number.isFinite(maxCombinedRaw) && maxCombinedRaw > 0
-    ? Math.min(1.0, Math.max(0.1, maxCombinedRaw))
-    : 0.90;
   await assertAccountRiskIncreaseAllowed(dbClient, async () => {
     const account = await client.getFuturesAccount?.();
-    const available = account?.available;
-    if (!account || available === null || available === undefined || String(available).trim() === "" ||
-        !Number.isFinite(Number(available)) || Number(available) < margin) throw new Error("账户可用保证金不足或不可核验");
-    const totalNum = Number(account.total);
-    const uplNum = account.unrealisedPnl === undefined || account.unrealisedPnl === null || String(account.unrealisedPnl).trim() === ""
-      ? 0
-      : Number(account.unrealisedPnl);
-    if (Number.isFinite(totalNum) && Number.isFinite(uplNum)) {
-      const equity = totalNum + uplNum;
-      if (equity > 0) {
-        const usedMargin = Math.max(0, equity - Number(available));
-        const projectedPct = (usedMargin + Math.max(0, margin)) / equity;
-        if (projectedPct > maxCombinedMarginPct + 1e-9) {
-          throw new OrderNotSubmittedError(
-            `全账户跨资产联合保证金占用将达 ${(projectedPct * 100).toFixed(1)}%，超过上限 ${(maxCombinedMarginPct * 100).toFixed(0)}%，禁止继续新增美股敞口`,
-          );
-        }
-      }
-    }
+    if (!account) throw new OrderNotSubmittedError("账户快照不可核验");
     return account;
-  });
+  }, margin);
 }
 
 async function assertTokenizedExecutionMode(environment: QuantEnvironment) {
@@ -3932,7 +3908,7 @@ export async function placeTokenizedStockRestingOrder(
 			const { digest } = await withRuntimeConfigSnapshot(async () => {
 				await assertTokenizedExecutionMode(envObj);
 			}, dbClient);
-			await assertTokenizedAccountSafety(client, actualMarginUsdt);
+			await assertTokenizedAccountSafety(client, notionalUsdt / leverage);
 			await assertRuntimeConfigSnapshot(digest, dbClient);
 			await assertEntryAuthorized(normalized.symbol, execMode);
 			checkWindow();
@@ -4653,6 +4629,7 @@ export async function previewTokenizedStockPositionAdd(
 			mergedEntry: Number(mergedEntry.toFixed(4)),
 			currentMargin: Number(position.marginUsdt.toFixed(2)),
 			addMargin: Number(addMargin.toFixed(2)),
+			exactAddMargin: addMargin,
 			mergedMargin: Number((position.marginUsdt + addMargin).toFixed(2)),
 			stopLoss: curStop,
 			estimatedRiskUsdt: Number(estRiskUsdt.toFixed(2)),
@@ -4760,9 +4737,7 @@ export async function executeTokenizedStockPositionAdd(
 					filledQty = fill.quantity; fillPrice = fill.price; orderId = fill.orderId;
 				} else {
 					admission = await acquireAdmission(dbClient, "equity_perp");
-					if (typeof client.getFuturesAccount === "function") {
-						await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
-					}
+					await assertTokenizedAccountSafety(client, p.exactAddMargin);
 					await assertEntryAuthorized(position.symbol, executionMode);
 					const signedSize = position.side === "long" ? p.addQty : -p.addQty;
 					await assertTokenizedAccountPermission();
@@ -4785,7 +4760,7 @@ export async function executeTokenizedStockPositionAdd(
 						await admission!.check();
 						await assertTokenizedExecutionMode(environment);
 						await assertTokenizedAccountPermission();
-						if (client.getFuturesAccount) await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
+						await assertTokenizedAccountSafety(client, p.exactAddMargin);
 						await assertEntryAuthorized(position.symbol, executionMode);
 						assertQuantEnvironment(executionMode, environment.id);
 					});

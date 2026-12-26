@@ -239,10 +239,14 @@ try {
 
 	// Cross-asset combined margin ceiling: when crypto positions already consume 88% of shared wallet
 	// (available=120 out of total=1000), a new 60U US equity margin (projected 94% > 90% cap) must fail closed.
-	{
+	const { getAccountHalt } = await import("../../src/services/accountSafety");
+	const previousFloor = process.env.ACCOUNT_STOP_LOSS_USDT;
+	for (const [floor, available] of [["0", "120"], ["1001", "120"], ["1001", "10"]]) {
+		process.env.ACCOUNT_STOP_LOSS_USDT = floor;
+		let reads = 0;
 		const tightClient = {
 			...execClient,
-			getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "120" }),
+			getFuturesAccount: async () => { reads++; return { total: "1000", unrealisedPnl: "0", available }; },
 		};
 		const blockedRes = await tradingService.executeTokenizedStockContractOpen(
 			{
@@ -257,14 +261,27 @@ try {
 				maxHoldingHours: 72,
 				market: { price: 190, bid: 189.98, ask: 190.02, depthUsdt: 50_000, referencePrice: 190.05 },
 				session: classifyTokenizedStockSession(new Date(fixedNow)),
-				idempotencyKey: "nvda-open-combined-margin-cap-1",
+				idempotencyKey: "nvda-open-combined-margin-cap-" + floor + "-" + available,
 			},
 			{ client: tightClient },
 		);
 		assert.equal(blockedRes.success, false, "Cross-asset combined margin > 90% must block US equity open");
-		assert.match(String(blockedRes.message || ""), /联合保证金占用/);
+		assert.equal(reads, 1);
+		const halt = await getAccountHalt(db);
+		if (floor === "0") {
+			assert.match(String(blockedRes.message || ""), /联合保证金占用/);
+			assert.equal(halt, null);
+		} else {
+			assert.equal(halt?.reason, "account_equity_floor_reached");
+			assert.equal(halt?.closeRequired, true);
+			assert.equal(halt?.closeScope, "account");
+			await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'"); // isolated fixture
+		}
 		assert.equal(orderSeq, 0, "Blocked open must not send any exchange order");
 	}
+
+	if (previousFloor === undefined) delete process.env.ACCOUNT_STOP_LOSS_USDT;
+	else process.env.ACCOUNT_STOP_LOSS_USDT = previousFloor;
 
 	const openRes = await tradingService.executeTokenizedStockContractOpen(
 		{
@@ -494,7 +511,6 @@ try {
 
 	// 7. Native stop isolation (ensureNativeProtection) + external exchange stop-trigger auto-reconciliation
 	const { ensureNativeProtection } = await import("../../src/services/nativeProtection");
-	const { getAccountHalt } = await import("../../src/services/accountSafety");
 	setRuntimeConfigOverrides({
 		TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "testnet",
 		TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED: "false",

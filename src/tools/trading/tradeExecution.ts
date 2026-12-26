@@ -2198,6 +2198,15 @@ export async function preTradeRiskCheck(params: {
       if (executionContext) executionContext.accountSnapshot = snapshot;
       return snapshot;
     });
+    // Quant starts a new read at each check. Portfolio sizing and the account gates share it within that check.
+    const account = quantContext ? await readRiskAccount() : executionContext?.accountSnapshot ?? await readRiskAccount();
+    const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
+    // 中文注释：account.total 是钱包余额，账户回撤判断必须使用包含未实现盈亏的真实净值。
+    const totalBalance = Number.parseFloat(account.total || "0") + unrealisedPnl;
+    const availableBalance = Number.parseFloat(account.available || "0");
+    const { halt: accountHalt, risk: accountRisk } = await inspectAndApplyAccountSafety(dbClient, account);
+    if (accountHalt) return rejectOpenRisk(base, "account_halted", `账户已熔断: ${accountHalt.reason}`);
+
     if (quantContext) {
       try {
         const allocation = await allocateQuantLiveRisk(dbClient, client, quantContext.signal,
@@ -2210,17 +2219,8 @@ export async function preTradeRiskCheck(params: {
           "quant_budget_exceeded", getErrorMessage(error));
       }
     }
-    // Quant starts a new read at each check. Portfolio sizing and the account gates share it within that check.
-    const account = quantContext ? await readRiskAccount() : executionContext?.accountSnapshot ?? await readRiskAccount();
     if (quantContext && !quantMarginBudgetAllows(account, amountUsdt, quantContext.config.maxTotalMarginUsdt))
       return rejectOpenRisk(base, "quant_budget_exceeded", "账户保证金占用已变化或数据不可用，拒绝突破多策略总预算");
-    const unrealisedPnl = Number.parseFloat(account.unrealisedPnl || "0");
-    // 中文注释：account.total 是钱包余额，账户回撤判断必须使用包含未实现盈亏的真实净值。
-    const totalBalance = Number.parseFloat(account.total || "0") + unrealisedPnl;
-    const availableBalance = Number.parseFloat(account.available || "0");
-    const { halt: accountHalt, risk: accountRisk } = await inspectAndApplyAccountSafety(dbClient, account);
-    if (accountHalt) return rejectOpenRisk(base, "account_halted", `账户已熔断: ${accountHalt.reason}`);
-
     if (!Number.isFinite(availableBalance) || availableBalance <= 0) {
       return rejectOpenRisk(
         { ...base, activePositionsCount, totalBalance, availableBalance },
@@ -3655,6 +3655,10 @@ export const openPositionTool = createTool({
         // even when equity-based entry sizing is disabled. Recheck at beforeSend too.
         const quantBudget=quantExecutionContext.getStore();
         const { account: freshForCross } = await readCryptoRiskAccount(readAccount);
+        // Latch before any budget rejection. The final admission check after
+        // position I/O still verifies ownership and halt state on this same read.
+        const { halt } = await inspectAndApplyAccountSafety(dbClient, freshForCross);
+        if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
         if(quantBudget){
           const fresh = freshForCross;
           const available=fresh?.available;
@@ -5844,6 +5848,7 @@ export async function addPositionTool(params: {
     if (!Number.isFinite(quantity) || quantity < min || quantity <= 0) throw new Error("加仓预算不足最小下单量");
     const crossBudget = await assertCryptoCrossEngineRiskBudget({
       db: dbClient, client, symbol, side, channel: "legacy_agent",
+      accountSnapshot: await assertAccountRiskIncreaseAllowed(dbClient, () => fetchCryptoRiskAccount(client)),
       requiredMarginUsdt: quantity * quanto * price / leverage,
       notionalUsdt: quantity * quanto * price,
     });
@@ -5858,7 +5863,7 @@ export async function addPositionTool(params: {
         positionAddition:{version:1,pool,expiresAt:Date.now()+60000,maxMargin,
           persistLayer:process.env.DISABLE_LAYER_PERSISTENCE!=="true",reason:params.reason||"position_add"}}});
     const order = await submitQuantOrder(dbClient, client, additionIntentId, assertQuantEntryAllowed, async () => {
-      await assertAccountRiskIncreaseAllowed(dbClient, () => fetchCryptoRiskAccount(client));
+      await assertAccountRiskIncreaseAllowed(dbClient, () => fetchCryptoRiskAccount(client), quantity * quanto * price / leverage);
       await admission!.check();
       if(await staleDecision(dbClient))throw new OrderNotSubmittedError("decision_changed");
       assertQuantEntryAllowed();

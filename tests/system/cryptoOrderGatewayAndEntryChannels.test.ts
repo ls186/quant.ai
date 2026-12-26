@@ -405,6 +405,22 @@ try {
   });
   assert.equal(withinBudget.allowed, true, `Within-budget order should be allowed: ${withinBudget.message}`);
 
+  // The wallet also contains NVDA and already reserves SOL. A floating loss
+  // leaves 900 equity and 170 free. 730 used + 80 new is exactly 90%.
+  const reverse = (margin: number) => assertCryptoCrossEngineRiskBudget({
+    db, client: crossClient, symbol: "ETH", side: "short", channel: "multi_quant",
+    accountSnapshot: { total: "1000", unrealisedPnl: "-100", available: "170" },
+    requiredMarginUsdt: margin, notionalUsdt: 2 * margin,
+  });
+  assert.equal((await reverse(80)).allowed, true);
+  assert.equal((await reverse(80.01)).reasonCode, "cross_engine_gross_margin_cap");
+  setRuntimeConfigOverrides({ CRYPTO_GLOBAL_MAX_GROSS_MARGIN_PCT: "0.90", ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT: "0.90" });
+  assert.equal((await reverse(80)).allowed, true);
+  assert.equal((await reverse(80.01)).reasonCode, "account_combined_margin_cap");
+  setRuntimeConfigOverrides({ ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT: "0.85" });
+  assert.equal((await reverse(35)).allowed, true);
+  assert.equal((await reverse(35.01)).reasonCode, "account_combined_margin_cap");
+
   // Keep each fixture's exchange singleton, database and simulated clock isolated.
   for (const fixture of ["binanceReductionPositions", "gateOkxPositionDelivery", "okxAccountProtection", "okxAccountHistory", "accountInitialization"]) {
     execFileSync(process.execPath, [
@@ -414,6 +430,7 @@ try {
   console.log("PASS: cryptoOrderGatewayAndEntryChannels.test.ts");
 } finally {
   clearRuntimeConfigOverrides([
+    "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT",
     "CRYPTO_GLOBAL_MAX_GROSS_MARGIN_PCT",
     "CRYPTO_GLOBAL_MAX_NET_SIDE_NOTIONAL_MULT",
   ]);

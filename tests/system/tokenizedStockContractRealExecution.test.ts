@@ -101,6 +101,13 @@ try {
   assert.ok(orders.get("1")?.request.clientOrderId);
 
   const positionId = recovered.position!.positionId;
+  const cappedAdd = await service.executeTokenizedStockPositionAdd(
+    { positionId, marginUsdt: 10, confirmHighRisk: true, idempotencyKey: "manual-add-capped" },
+    { client: { ...client, getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "100" }) } },
+  );
+  assert.equal(cappedAdd.success, false);
+  assert.match(String(cappedAdd.message), /联合保证金占用/);
+  assert.equal(submissions, 1);
   failResponse=true;
   hideOrder=true;
   const add=await service.executeTokenizedStockPositionAdd({positionId,marginUsdt:10,confirmHighRisk:true,idempotencyKey:"manual-add"},{client});
