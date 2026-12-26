@@ -173,6 +173,9 @@ async function main() {
 
 			process.env.ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT = "20";
 
+			await assert.rejects(inspectAndApplyAccountSafety(db, { total: 495, unrealisedPnl: 0 }), /绑定不一致/);
+			// Start the independent live fixture after checking the testnet binding.
+			await db.execute("DELETE FROM system_config WHERE key='safety:execution_environment'");
 			const safety = await inspectAndApplyAccountSafety(db, {
 				total: 495,
 				available: 495,

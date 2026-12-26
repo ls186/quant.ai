@@ -18,10 +18,12 @@ import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { QuantConfig, QuantSignal } from "./strategies";
 import type { QuantAllocation } from "./portfolio";
-import { assertQuantEnvironment } from "./environment";
+import { assertQuantEnvironment, checkExecutionOwner } from "./environment";
 import { initQuantStorage } from "./storage";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { OrderNotSubmittedError } from "../services/orderSubmissionError";
+import { currentReductionSql, nativeReductionDispatch, pendingLegCloseSql, versionArgs,
+  ReductionClockRejection, settleClockRejection } from "../services/nativeReductionDispatch";
 import { duplicateOpenOrder } from "../services/fillOwnership";
 import {ConfirmedOrderRejectedError,saveConfirmedOrderRejection} from '../services/confirmedOrderRejection';
 import type { QuantExitRisk } from "./exitPolicy";
@@ -60,6 +62,7 @@ export type QuantOrderContext = {
   leverage?: number;
   position?: Record<string, unknown>;
   emergency?: boolean;
+  nativeReductionId?: string;
   emergencyPool?: EmergencyPoolCapture;
   nativeTpAtClose?: {id:string;environment:string;contract:string;side:string;updatedAt:string};
   /** Only the original, filled open may authorize its immediate reduce-only rollback. */
@@ -171,8 +174,9 @@ export async function prepareQuantOrder(db: Client, input: {
   const pending = await pendingQuantOrders(db, input.action === "close" ? input.symbol : undefined);
   if (pending.length) {
     const halt = await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'");
-    const hardClose = halt.rows[0] && JSON.parse(String(halt.rows[0].value)).closeRequired === true;
-    if (input.action==='close' && input.context.emergency && pending.some(order=>order.action==='close' &&
+    const active = halt.rows[0] && JSON.parse(String(halt.rows[0].value));
+    const hardClose = active?.environment === env.id && active.closeRequired === true;
+    if (input.action==='close' && input.context.emergency && pending.some(order=>order.action==='close' && order.environment===env.id &&
         JSON.parse(order.context_json).position?.position_uid===input.context.position?.position_uid))
       throw new OrderNotSubmittedError('该逻辑仓已有待核对减仓，禁止重复应急委托；其他成员仍可降险');
     const parent = pending.length === 1 ? pending[0] : undefined;
@@ -205,11 +209,22 @@ export async function prepareQuantOrder(db: Client, input: {
     client_order_id:id,environment:env.id,execution:input.execution,symbol:input.symbol,action:input.action,request_json:requestJson,
   },context);
   const manualKey = context.positionAddition?.manualRequestKey;
+  const uid = input.action === "close" && context.position?.position_uid;
+  const dispatch = input.action === "close" ? nativeReductionDispatch.getStore() : undefined;
+  if (dispatch && (dispatch.environment !== env.id || dispatch.positionUid !== uid))
+    throw new OrderNotSubmittedError("单腿降险账户或仓位不一致");
+  if (dispatch) context.nativeReductionId = dispatch.version.id;
+  else delete context.nativeReductionId;
+  // The read above is diagnostic only. SQLite serializes the predicate and
+  // INSERT together, including contenders from other scheduler processes.
+  const guard = manualKey ? `WHERE NOT EXISTS (SELECT 1 FROM quant_order_intents WHERE environment=? AND action='open'
+      AND json_extract(context_json,'$.positionAddition.manualRequestKey')=?)` :
+    uid ? `WHERE NOT ${pendingLegCloseSql()}${dispatch ? " AND "+currentReductionSql : ""}` : "";
   const inserted = await db.execute({ sql: `INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,status,request_json,context_json,created_at,updated_at)
-    SELECT ?,?,?,?,?,'prepared',?,?,?,? ${manualKey ? `WHERE NOT EXISTS (SELECT 1 FROM quant_order_intents WHERE environment=? AND action='open'
-      AND json_extract(context_json,'$.positionAddition.manualRequestKey')=?)` : ""}`,
-    args: [id, env.id, input.execution, input.symbol, input.action, requestJson, JSON.stringify(context), now, now,...(manualKey?[env.id,manualKey]:[])] });
-  if (inserted.rowsAffected!==1) throw new OrderNotSubmittedError("加仓请求已受理，请核对原订单");
+    SELECT ?,?,?,?,?,'prepared',?,?,?,? ${guard}`,
+    args: [id, env.id, input.execution, input.symbol, input.action, requestJson, JSON.stringify(context), now, now,
+      ...(manualKey?[env.id,manualKey]:uid?[env.id,String(uid)]:[]),...(dispatch?versionArgs(dispatch.version):[])] });
+  if (inserted.rowsAffected!==1) throw new OrderNotSubmittedError(manualKey ? "加仓请求已受理，请核对原订单" : "降险目标已变化或该逻辑仓已有待核对减仓");
   if(input.action==="open")trackOrder(input.symbol,id);
   return id;
 }
@@ -252,8 +267,16 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
   if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
   const context: QuantOrderContext = JSON.parse(row.context_json);
   const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
+  const checkOwner = async () => {
+    // Only a same-environment, reduce-only exit can proceed without a database
+    // binding. A conflicting binding always throws, including for exits.
+    const bound = await checkExecutionOwner(db, row.environment);
+    if (!bound && !(row.action === "close" && JSON.parse(row.request_json).reduceOnly === true))
+      throw new OrderNotSubmittedError("执行库绑定丢失，禁止增加风险");
+  };
   const checkSubmission = async () => {
     assertEnvironment(row.execution, row.environment);
+    await checkOwner();
     assertPoolExitCheckpoint(row, context);
     if(context.multiTargetExit) await assertMultiTargetDispatch(db,row,context);
     await beforeSubmit?.();
@@ -273,13 +296,24 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
     });
     throw error;
   }
-  const claimed = await db.execute({ sql: "UPDATE quant_order_intents SET status='submitted',updated_at=? WHERE client_order_id=? AND status='prepared'", args: [new Date().toISOString(), id] });
-  if (claimed.rowsAffected !== 1) throw new Error("量化订单提交状态已变化，禁止重发");
-  try { await checkSubmission(); }
-  catch (error) { await updateQuantOrder(db, id, "aborted", undefined, String(error)); throw error; }
+  const scoped = row.action === "close" && !!context.nativeReductionId;
+  let dispatched = false;
+  if (!scoped) {
+    const claimed = await db.execute({ sql: "UPDATE quant_order_intents SET status='submitted',updated_at=? WHERE client_order_id=? AND status='prepared'", args: [new Date().toISOString(), id] });
+    if (claimed.rowsAffected !== 1) throw new Error("量化订单提交状态已变化，禁止重发");
+    try { await checkSubmission(); }
+    catch (error) { await updateQuantOrder(db, id, "aborted", undefined, String(error)); throw error; }
+  }
   try {
     const request: QuantOrderRequest = JSON.parse(row.request_json);
     const beforeSend = async () => {
+      if (scoped) {
+        const dispatch = nativeReductionDispatch.getStore();
+        if (dispatched || !dispatch || dispatch.version.id !== context.nativeReductionId ||
+            dispatch.environment !== row.environment || dispatch.positionUid !== context.position?.position_uid)
+          throw new OrderNotSubmittedError("降险授权失效");
+        await dispatch.verify(id);
+      }
       await checkSubmission();
       if(row.action==='open'&&context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
       if(row.action==='open'&&context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
@@ -299,9 +333,26 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
         await checkSubmission();
       }
       await beforeTransport?.();
+      // Recheck every close attempt after both asynchronous callbacks, before
+      // consuming a scoped reduction authorization or returning to the adapter.
+      if (row.action === "close") {
+        await checkOwner();
+        assertEnvironment(row.execution, row.environment);
+      }
+      if (scoped) {
+        const leg = nativeReductionDispatch.getStore()!;
+        const claimed = await db.execute({sql:`UPDATE quant_order_intents SET status='submitted',updated_at=?
+          WHERE client_order_id=? AND status='prepared' AND ${currentReductionSql}
+          AND EXISTS (SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND symbol=? AND side=? AND quantity=?)`,
+          args:[new Date().toISOString(),id,...versionArgs(leg.version),leg.positionUid,leg.entryId,row.symbol,leg.side,leg.quantity]});
+        if (claimed.rowsAffected !== 1) throw new OrderNotSubmittedError("降险目标已撤销或已提交");
+        dispatched = true;
+      }
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
         await assertEntryAuthorized(row.symbol);
+        // The asynchronous admission/transport callbacks may outlive the binding.
+        await checkOwner();
         assertEnvironment(row.execution, row.environment);
         if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);
@@ -325,12 +376,25 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
     await updateQuantOrder(db, id, "acknowledged", exchangeIdentifier(result.id));
     return result;
   } catch (error) {
+    if (scoped && !dispatched) {
+      await db.execute({sql:"UPDATE quant_order_intents SET status='aborted',updated_at=?,last_error=? WHERE client_order_id=? AND status='prepared'",
+        args:[new Date().toISOString(),String(error),id]});
+      throw new OrderNotSubmittedError(error);
+    }
+    if (scoped && dispatched && error instanceof ReductionClockRejection &&
+        await settleClockRejection(db,error,id,row.environment,row.symbol,JSON.parse(row.request_json).size)) {
+      // The rejection is already terminal. A failed clock read must never
+      // downgrade it to an unknown POST or replay the old beforeSend.
+      try { await error.synchronize(); }
+      catch (cause) { throw new OrderNotSubmittedError(cause); }
+      throw new OrderNotSubmittedError(error);
+    }
     if(error instanceof ConfirmedOrderRejectedError) {
       await saveConfirmedOrderRejection(db,error,id,JSON.parse(row.request_json).contract);
       await updateQuantOrder(db,id,'aborted',undefined,JSON.stringify({reason:'confirmed_exchange_rejection',receipt:error.receipt}));
       throw error;
     }
-    await updateQuantOrder(db, id, error instanceof OrderNotSubmittedError ? "aborted" : "uncertain", undefined, error instanceof Error ? error.message : String(error));
+    await updateQuantOrder(db, id, !dispatched && error instanceof OrderNotSubmittedError ? "aborted" : "uncertain", undefined, error instanceof Error ? error.message : String(error));
     throw error;
   }
 }

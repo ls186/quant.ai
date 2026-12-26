@@ -46,7 +46,7 @@ for (const wallet of [false, true]) {
     await initDatabase({ exitOnError: false });
     await checkNullable(old);
     const after = await old.execute("SELECT * FROM account_history ORDER BY id");
-    assert.deepEqual(after.rows.map(row => ({ ...row })), before.map(row => ({ ...row, wallet_balance_usdt: wallet ? 1000 : null })));
+    assert.deepEqual(after.rows.map(row => ({ ...row })), before.map(row => ({ ...row, environment: null, wallet_balance_usdt: wallet ? 1000 : null })));
     const indexes = (await old.execute("PRAGMA index_list(account_history)")).rows.map(row => row.name);
     for (const index of ["custom_history_idx", "idx_history_timestamp", "idx_account_history_total_value",
       "idx_account_history_instant", "idx_account_history_stats_instant"]) assert.ok(indexes.includes(index), index);

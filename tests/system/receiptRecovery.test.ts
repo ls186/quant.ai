@@ -1,4 +1,6 @@
+import "./helpers/offlineTrading.mjs";
 import {mkdtempSync} from "node:fs";
+import {effectiveLocalStopPrice,readSoftStopLoss} from "../../src/quant/softStop";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import assert from "node:assert/strict";
@@ -10,7 +12,8 @@ import {recoverQuantOrders} from "../../src/quant/orderRecovery";
 import {freezePositionPoolSnapshot,poolPositions} from "../../src/quant/positionPoolProof";
 import {mockNativeStops} from "./helpers/protectiveStops";
 import {settleTp1Stop} from "../../src/quant/tp1Settlement";
-import {quantEnvironment} from "../../src/quant/environment";
+import {bindQuantEnvironment} from "../../src/quant/environment";
+import {initQuantStorage} from "../../src/quant/storage";
 Object.assign(process.env,{EXCHANGE:"binance",BINANCE_USE_TESTNET:"true",BINANCE_API_KEY:"offline",BINANCE_API_SECRET:"offline"});
 
 async function exercise(mode:"zero"|"add"|"tp1"){
@@ -19,7 +22,8 @@ async function exercise(mode:"zero"|"add"|"tp1"){
  try {
  await db.executeMultiple(CREATE_TABLES_SQL);
  await initMidTermTrendStorage(db);
- const env=quantEnvironment();
+ await initQuantStorage(db);
+ const env=await bindQuantEnvironment(db,"testnet");
  const stamp=Date.now()-1000,contract="BTC_USDT";
  let submits=0,missing=true,remaining=0;
  let order={id:"101",contract,status:"finished",size:3,filled:mode==="zero"?0:2,fill_price:100};
@@ -83,15 +87,20 @@ async function exercise(mode:"zero"|"add"|"tp1"){
    await lost(close);
    remaining=1;
    await recover();
-   assert.equal((await poolPositions(db,"BTC","long"))[0].stop_loss,100.2);
+   // Binance keeps the exchange stop in place. The monitor uses the tighter local stop.
+   const stopLayers=async(side:"long"|"short")=>{
+     const row=(await poolPositions(db,"BTC",side))[0];
+     return [row.stop_loss,readSoftStopLoss(row.intent_note),effectiveLocalStopPrice(side,Number(row.stop_loss),row.intent_note)];
+   };
+   assert.deepEqual(await stopLayers("long"),[95,100.2,100.2]);
    await db.execute("UPDATE positions SET stop_loss=102");
    await settleTp1Stop(db,exitContext,String(position.position_uid),1);
-   assert.equal((await poolPositions(db,"BTC","long"))[0].stop_loss,102);
+   assert.deepEqual(await stopLayers("long"),[102,102,102]);
    await db.execute("UPDATE positions SET side='short',stop_loss=105,intent_note='{\"manualProtection\":{\"stopLoss\":99}}'");
    exitContext.positionBasis.side="short";
    exitContext.metadata.breakevenStopPrice=99.8;
    await settleTp1Stop(db,exitContext,String(position.position_uid),1);
-   assert.equal((await poolPositions(db,"BTC","short"))[0].stop_loss,99);
+   assert.deepEqual(await stopLayers("short"),[105,99,99]);
  }
  assert.equal(submits,2);assert.equal(await count(),2);
  }finally{db.close();}

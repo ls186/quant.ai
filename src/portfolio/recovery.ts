@@ -1,8 +1,9 @@
 import { additionEvidence } from "./autonomy";
+import { portfolioAdditionLedger, validZeroAdditionReceipt, verifyAdditionFills } from "../services/operationalHaltPolicy";
 import {nativeExitReceipt} from "../services/nativeExitReceipt";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
-import { quantEnvironment } from "../quant/environment";
+import { checkExecutionOwner, quantEnvironment } from "../quant/environment";
 import { parseFilledOrder } from "../utils/orderUtils";
 import { acquireAdmission, portfolioExitCheck } from "./admission";
 import { validateExchangePositions } from "../utils/positionStateUtils";
@@ -606,7 +607,7 @@ export async function reconcilePendingPortfolioExits(
 			continue;
 		}
 		if (row.action === "add") {
-			await reconcileAdditionReceipt(db, env, row, async uid => {
+			await reconcileAdditionReceipt(db, client, env, row, async uid => {
 				const book = await readBook(db, client, env, defaults, Date.now());
 				if (book.blocks.includes("inventory_mismatch")) return;
 				return book.holdings.find(h => h.uid === uid && h.protected);
@@ -712,7 +713,7 @@ async function reconcileTightenStopReceipt(
 }
 
 async function reconcileAdditionReceipt(
-	db:Client, env:string, row:Record<string,unknown>,
+	db:Client, client:IExchangeClient, env:string, row:Record<string,unknown>,
 	protectedHolding:(uid:string)=>Promise<Pick<import("./snapshot").Holding,"symbol"|"side"|"stop">|undefined>,
 ) {
 	const uid=String(row.target).slice("position:".length);
@@ -720,29 +721,92 @@ async function reconcileAdditionReceipt(
 	const intentId=String(row.intent_id || receipt.intentId || "");
 	if (!uid || !intentId || (receipt.intentId && receipt.intentId!==intentId)) return;
 	const result=await additionEvidence(db,env,uid,intentId);
-	if (result?.status!=="completed" || !result.fill || !(result.stop>0) ||
-		(receipt.orderId && String(receipt.orderId)!==result.fill.orderId) ||
-		(receipt.quantity!=null && Number(receipt.quantity)!==result.fill.quantity)) return;
+	const environment=quantEnvironment();
+	if (environment.id!==env || row.intent_id!==intentId || !result || !result.orderId ||
+		(result.status!=="unfilled" && result.status!=="completed")) return;
+	const zero=result.status==="unfilled";
+	const target={symbol:String(result.symbol),clientOrderId:intentId};
+	const readProof=async (reader: Pick<Client,"execute">) => {
+		const proof=await portfolioAdditionLedger(reader,target,environment,uid,zero?"unfilled":"completed");
+		const {rows}=await reader.execute({
+			sql:`SELECT a.*,c.status AS cycle_status,c.updated AS cycle_updated,c.environment
+				FROM ai_portfolio_actions a JOIN ai_portfolio_cycles c ON c.id=a.cycle_id WHERE a.intent_id=?`,
+			args:[intentId],
+		});
+		const action=rows[0];
+		if (rows.length!==1 || action.environment!==env || action.cycle_status!=="check_required" ||
+			action.action!=="add" || action.cycle_id!==row.cycle_id || action.target!==row.target ||
+			action.status!==row.status || action.receipt!==row.receipt || proof.ledger.order.order_id!==result.orderId)
+			throw Error("组合加仓待核动作归属或状态变化");
+		const config=(await reader.execute({sql:`SELECT key,value FROM system_config WHERE key IN
+			('safety:account_halt','safety:execution_environment','quant:execution_environment',?) ORDER BY key`,
+			args:[`safety:native_stop:${proof.ledger.final.contract}:${proof.plan.pool.side}`]})).rows;
+		const stops=(await reader.execute({
+			sql:`SELECT client_id,order_id,price,status,updated_at FROM native_protection_intents
+				WHERE environment=? AND contract=? AND side=? AND status<>'closed' ORDER BY client_id`,
+			args:[env,proof.ledger.final.contract,proof.plan.pool.side],
+		})).rows;
+		if (!stops.length || stops.some(stop=>stop.status!=="verified")) throw Error("组合加仓保护单尚未核实");
+		// Equal snapshots can both be unbound. Require an existing owner before
+		// exchange reads and again in the settlement transaction, without binding.
+		if (!await checkExecutionOwner(reader,env)) throw Error("组合加仓执行库绑定丢失，保留待核");
+		return {proof,action,config,stops};
+	};
+	const before=await readProof(db);
+	const {proof}=before;
+	const orderId=proof.ledger.final.orderId;
+	if (zero) {
+		if (!validZeroAdditionReceipt(receipt,intentId,orderId)) return;
+	} else {
+		const fill=result.fill;
+		if (!fill || (receipt.orderId!=null && receipt.orderId!==orderId) ||
+			(receipt.state!=null && receipt.state!=="filled") || receipt.reasonCode==="unfilled" ||
+			(["price","fee","quantity"] as const).some(key =>
+				fill[key]!==proof.trade[key] || (receipt[key]!=null && receipt[key]!==proof.trade[key]))) return;
+	}
+	const protectionCheckedAt=Date.now();
 	const holding=await protectedHolding(uid);
-	if (!holding || holding.symbol!==result.symbol || holding.side!==result.side || !holding.stop ||
-		(holding.side==="long" ? holding.stop<result.stop : holding.stop>result.stop)) return;
-	await settleVerifiedAction(db,env,row,JSON.stringify({...receipt,...result.fill,intentId,
-		stopPrice:holding.stop,reasonCode:undefined}));
+	if (!holding || holding.symbol!==target.symbol || holding.side!==proof.plan.pool.side ||
+		!holding.stop || !Number.isFinite(holding.stop) || holding.stop<=0 ||
+		(!zero && (holding.side==="long" ? holding.stop<proof.stop : holding.stop>proof.stop))) return;
+	await verifyAdditionFills(client,proof);
+	const evidence=zero
+		? {intentId,orderId,state:"unfilled",quantity:0,reasonCode:"unfilled",protectionCheckedAt,stopPrice:holding.stop}
+		: {...receipt,...result.fill,intentId,stopPrice:holding.stop,protectionCheckedAt,reasonCode:undefined};
+	if (zero && !validZeroAdditionReceipt(evidence,intentId,orderId,{
+		since:Date.parse(String(proof.ledger.order.updated_at)),updated:Date.now(),
+	})) return;
+	// Exchange reads run outside the write lock. Revalidate the exact local
+	// evidence under that lock before either the action or its cycle can finish.
+	const tx=await db.transaction("write");
+	try {
+		const after=await readProof(tx);
+		if (env!==quantEnvironment().id || JSON.stringify(before)!==JSON.stringify(after))
+			throw Error("组合加仓复核期间账本或保护凭据变化");
+		await tx.batch(verifiedActionStatements(env,row,JSON.stringify(evidence),zero));
+		await tx.commit();
+	} finally {
+		tx.close();
+	}
 }
 
 async function settleVerifiedAction(db:Client,env:string,row:Record<string,unknown>,evidence:string) {
+	await db.batch(verifiedActionStatements(env,row,evidence,false),"write");
+}
+
+function verifiedActionStatements(env:string,row:Record<string,unknown>,evidence:string,unfilled:boolean) {
 	const cycle=String(row.cycle_id),target=String(row.target);
 	const now=Date.now();
-	await db.batch([{
-		sql: `UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=?
+	return [{
+		sql: `UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=?
 		      WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ? AND receipt IS ?`,
-		args:[evidence,now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id),
+		args:[unfilled?"rejected":"settled",evidence,now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id),
 			row.receipt == null ? null : String(row.receipt)],
 	},{
-		sql: `UPDATE ai_portfolio_cycles SET status='reviewed',updated=?
+		sql: `UPDATE ai_portfolio_cycles SET status=?,updated=?
 		      WHERE id=? AND environment=? AND status='check_required' AND changes()=1
 		      AND NOT EXISTS (SELECT 1 FROM ai_portfolio_actions WHERE cycle_id=?
-		          AND status IN ('submitting','check_required','rejected','uncertain','failed'))`,
-		args:[now,cycle,env,cycle],
-	}], "write");
+		          AND (status IN ('submitting','check_required','uncertain') OR (?=0 AND status IN ('rejected','failed'))))`,
+		args:[unfilled?"failed":"reviewed",now,cycle,env,cycle,Number(unfilled)],
+	}];
 }

@@ -21,6 +21,7 @@
  * 从当前配置的交易所同步持仓到本地数据库
  */
 import "dotenv/config";
+import { bindRuntimeOwner } from "../quant/environment";
 import { createClient } from "@libsql/client";
 import { createLogger } from "../utils/loggerUtils";
 import { createExchangeClient, getExchangeType } from "../services/exchangeClient";
@@ -48,6 +49,7 @@ async function syncPositionsOnly() {
       url: dbUrl,
     });
     
+    await bindRuntimeOwner(client);
     // 3. 从交易所获取持仓，并复用统一对账入口修正本地记录
     const exchangeClient = createExchangeClient();
     const positions = await exchangeClient.getPositions(2, { forceRefresh: true });

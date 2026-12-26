@@ -5,6 +5,7 @@ import { quantEntryPlan } from "../../src/quant/entryPlan";
 import { assertRangeMakerSignal, assertRangeMakerQuote, type RangeMakerQuote } from "../../src/quant/rangeMakerGuard";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { bindExecutionOwner } from "../../src/quant/environment";
 import { captureQuantEntryEstimate, refreshQuantEntryEstimate } from "../../src/quant/entryEstimate";
 import { prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
 import { checkOrderBeforeSend, OrderNotSubmittedError } from "../../src/services/orderSubmissionError";
@@ -89,6 +90,7 @@ try {
       let time = now, sends = 0;
       Date.now = () => time;
       await db.executeMultiple(CREATE_TABLES_SQL);
+      await bindExecutionOwner(db);
       const snapshot = await withRuntimeConfigSnapshot(async () => true, db);
       const admitted = scenario === "expired" ? { ...signal, barClose: now - 59_980 } : signal;
       const estimate = captureQuantEntryEstimate({

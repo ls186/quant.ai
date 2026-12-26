@@ -45,6 +45,7 @@ import { manualReceipts, manualTradePath } from "./manualReceipts";
 import { indicatorHealth } from "../services/indicatorService";
 import { readAuditHealth } from "../services/demoExecutionAudit";
 import { nativeProtectionView } from "../services/nativeProtectionView";
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
@@ -807,13 +808,14 @@ async function readLatestAccountHistorySnapshot(): Promise<{
 	const columns = new Set(
 		(await dbClient.execute("PRAGMA table_info(account_history)")).rows.map((r: any) => String(r.name)),
 	);
+	if (!columns.has("environment")) return null;
 	const hasWalletBalanceColumn = columns.has("wallet_balance_usdt");
 	const result = await dbClient.execute({
 		sql: `SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent${hasWalletBalanceColumn ? ", wallet_balance_usdt" : ""}
-		      FROM account_history
-		      ORDER BY julianday(timestamp) DESC, id DESC
+		      FROM account_history WHERE environment=?
+		      ORDER BY unixepoch(timestamp) DESC, id DESC
 		      LIMIT 1`,
-		args: [],
+		args: [quantEnvironment().id],
 	});
 	const row = result.rows[0] as any;
 	if (!row) return null;
@@ -1775,15 +1777,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       if (body.expectedHalt.recoveryVersion !== undefined && body.expectedHalt.recoveryVersion !== 1) return c.json({success:false,message:"熔断版本无效，请刷新后重试"},400);
       if (body.expectedHalt.autoRecoveryBlocked !== undefined && typeof body.expectedHalt.autoRecoveryBlocked !== "boolean") return c.json({success:false,message:"熔断恢复标记无效，请刷新后重试"},400);
       if (body.expectedHalt.recoveryReasons !== undefined && (!Array.isArray(body.expectedHalt.recoveryReasons) || body.expectedHalt.recoveryReasons.some((item: unknown) => typeof item !== "string"))) return c.json({success:false,message:"熔断原因列表无效，请刷新后重试"},400);
-      const expected: AccountHalt = {
-        reason: body.expectedHalt.reason,
-        closeRequired: body.expectedHalt.closeRequired,
-        triggeredAt: body.expectedHalt.triggeredAt,
-        ...(body.expectedHalt.initialTriggeredAt !== undefined ? { initialTriggeredAt: body.expectedHalt.initialTriggeredAt } : {}),
-        ...(body.expectedHalt.recoveryVersion === 1 ? { recoveryVersion: 1 as const } : {}),
-        ...(body.expectedHalt.autoRecoveryBlocked !== undefined ? { autoRecoveryBlocked: body.expectedHalt.autoRecoveryBlocked } : {}),
-        ...(body.expectedHalt.recoveryReasons !== undefined ? { recoveryReasons: body.expectedHalt.recoveryReasons } : {}),
-      };
+      // Compare the complete version returned by ops/status, including signed
+      // ownership and prior halt evidence. Recovery always acts on the DB copy.
+      const expected: AccountHalt = body.expectedHalt;
       if (body.allowProtectedPositions === true) {
         if (String(body.protectedPositionsPhrase || "").trim() !== PROTECTED_HALT_RECOVERY_PHRASE) {
           return c.json({success:false,message:"请输入完整的确认短语后再执行带仓解除"},400);
@@ -5450,12 +5446,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			}
 
 			// 初始权益基准优先级：有效历史正权益 > 用户显式配置的 INITIAL_BALANCE；二者均无时为 null（严禁硬编码默认 100 伪造收益率）
-			const initialResult = await dbClient.execute(
-				"SELECT total_value FROM account_history WHERE CAST(total_value AS REAL) > 0 ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
-			);
-			const historyInitialBalance = initialResult.rows[0]
-				? parseStrictFiniteNumber(initialResult.rows[0].total_value)
-				: null;
+			const historyStats = await readAccountHistoryStats(dbClient, quantEnvironment());
+			const historyInitialBalance = historyStats.baseline;
 			const configuredInitialBalance = parseConfiguredInitialBalance(process.env.INITIAL_BALANCE);
 			const initialBalanceSource: "history" | "config" | "none" =
 				historyInitialBalance !== null && historyInitialBalance > 0
@@ -5585,10 +5577,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				readAccountEquityChange(dbClient, equityForChange, observedAt, 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
 				readAccountEquityChange(dbClient, equityForChange, observedAt, 7 * 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
 			]);
-			const peakResult = await dbClient.execute(
-				"SELECT MAX(total_value) as peak_equity FROM account_history",
-			);
-			const historicalPeakEquity = parseStrictFinite(peakResult.rows[0]?.peak_equity);
+			const historicalPeakEquity = historyStats.peak;
 			const peakEquity = equityVerified && equity !== null
 				? Math.max(historicalPeakEquity ?? 0, equity)
 				: historicalPeakEquity;
@@ -6257,9 +6246,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			// 中文注释：默认仍只取最近数据；聚合查询必须显式限定范围，避免无边界扫描。
 			const result = await dbClient.execute({
 				sql: `SELECT timestamp, total_value, unrealized_pnl, return_percent
-				FROM account_history ${filter.where}
+				FROM (SELECT * FROM account_history WHERE environment=?) ${filter.where}
 				ORDER BY julianday(timestamp) DESC, id DESC ${rawLimitSql}`,
-				args,
+				args: [quantEnvironment().id, ...args],
 			});
 
 			const raw = result.rows
@@ -6785,20 +6774,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			// 分批平仓、历史重置或重复对账记录都会让 SUM(trades.pnl) 偏离真实账户表现。
 			let totalPnl = closedTradePnl;
 			try {
-				const initialResult = await dbClient.execute(
-					"SELECT total_value FROM account_history ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
-				);
-				const initialBalance = initialResult.rows[0]
-					? Number.parseFloat(String(initialResult.rows[0].total_value || 0))
-					: 0;
+				const initialBalance = (await readAccountHistoryStats(dbClient, quantEnvironment())).baseline ?? 0;
 				if (initialBalance > 0) {
 					const snap = getLatestAccountSnapshot();
 					if (snap && Number.isFinite(Number(snap.totalBalance))) {
 						totalPnl = Number(snap.totalBalance) - initialBalance;
 					} else {
-						const latestResult = await dbClient.execute(
-							"SELECT total_value FROM account_history ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1",
-						);
+						const latestResult = await dbClient.execute({ sql: "SELECT total_value FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp) DESC, id DESC LIMIT 1", args: [quantEnvironment().id] });
 						if (latestResult.rows[0]) {
 							const latestBalance = Number.parseFloat(
 								String(latestResult.rows[0].total_value || 0),
@@ -7621,12 +7603,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			await initDatabase({ exitOnError: false });
 
-			const history = await dbClient.execute(
-				"SELECT COUNT(*) as count FROM account_history",
-			);
-			const account = await dbClient.execute(
-				"SELECT total_value, available_cash, timestamp FROM account_history ORDER BY id ASC LIMIT 1",
-			);
+			const history = await dbClient.execute({ sql: "SELECT COUNT(*) as count FROM account_history WHERE environment=?", args: [quantEnvironment().id] });
+			const account = await dbClient.execute({ sql: "SELECT total_value, available_cash, timestamp FROM account_history WHERE environment=? ORDER BY id ASC LIMIT 1", args: [quantEnvironment().id] });
 			return c.json({
 				success: true,
 				message: "数据初始化完成",
@@ -7759,9 +7737,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			await initDatabase({ exitOnError: false });
 
-			const account = await dbClient.execute(
-				"SELECT total_value, available_cash, timestamp FROM account_history ORDER BY id ASC LIMIT 1",
-			);
+			const account = await dbClient.execute({ sql: "SELECT total_value, available_cash, timestamp FROM account_history WHERE environment=? ORDER BY id ASC LIMIT 1", args: [quantEnvironment().id] });
 			return c.json({
 				success: true,
 				message: "数据已清空并重置完成",
@@ -10487,9 +10463,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 		if (liveEquityUsdt <= 0) {
 			try {
-				const hist = await dbClient.execute(
-					"SELECT total_value, wallet_balance_usdt FROM account_history ORDER BY id DESC LIMIT 1",
-				);
+				const hist = await dbClient.execute({ sql: "SELECT total_value, wallet_balance_usdt FROM account_history WHERE environment=? ORDER BY id DESC LIMIT 1", args: [quantEnvironment().id] });
 				const row = hist.rows[0] as any;
 				const val = Number.parseFloat(String(row?.total_value ?? row?.wallet_balance_usdt ?? "0"));
 				if (Number.isFinite(val) && val > 0) {
@@ -12000,7 +11974,16 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       return c.json({ success: false, message: error.message }, 500);
     }
   });
-  let quantLabRunning = false;
+  // Claim synchronously after preflight awaits, before publishing a job.
+  let labOwner: { kind: "quant" | "scanner" } | undefined;
+  const tryClaimLab = (scanner: { running(): boolean }, kind: "quant" | "scanner" = "quant") => {
+    if (labOwner || scanner.running()) return;
+    const owner = { kind };
+    labOwner = owner;
+    return () => {
+      if (labOwner === owner) labOwner = undefined;
+    };
+  };
   const scannerLab = () => import("../backtesting/scannerLab/service");
   app.get("/api/scanner-lab", async c => {
     const auth = requireDashboardAuth(c);
@@ -12036,9 +12019,16 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     if (!auth.ok) return auth.response;
     try {
       const input=await c.req.json();
-      if(quantLabRunning)return c.json({success:false,error:"busy"},409);
-      const id=await (await scannerLab()).submit(input);
-      return c.json({success:true,id},202);
+      const scanner = await scannerLab();
+      const release = tryClaimLab(scanner, "scanner");
+      if (!release) return c.json({success:false,error:"busy"},409);
+      try {
+        const id = await scanner.submit(input);
+        return c.json({success:true,id},202);
+      } finally {
+        // On success scanner.running() now protects the background work.
+        release();
+      }
     } catch(e:any) {
       const error=["busy","stale","invalid_filter","research_disabled"].includes(e.message)?e.message:"invalid";
       return c.json({success:false,error},error==="busy"||error==="stale"?409:400);
@@ -12127,7 +12117,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const active = jobs.find((j) => j.status === "running") || null;
     return c.json({
       success: true,
-      running: Boolean(active || quantLabRunning),
+      running: Boolean(active || labOwner?.kind === "quant"),
       activeJob: active ? serializeQuantLabJob(active) : null,
       recentJobs: jobs.slice(0, 5).map((j) => ({
         jobId: j.jobId,
@@ -12165,7 +12155,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   app.post("/api/quant-lab/run", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
-    if (quantLabRunning || (await scannerLab()).running()) {
+    const scanner = await scannerLab();
+    if (labOwner || scanner.running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12173,6 +12164,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const withAi = body?.withAiDiagnosis === true;
     const rawConfig = body?.config || body || {};
 
+    const release = tryClaimLab(scanner);
+    if (!release) {
+      return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+    }
     if (asyncMode) {
       pruneQuantLabJobs();
       const jobId = `qlr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -12186,7 +12181,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         startedAt: Date.now(),
       };
       quantLabJobs.set(jobId, job);
-      quantLabRunning = true;
       void (async () => {
         try {
           const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
@@ -12217,13 +12211,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           job.message = error?.message || "回测执行失败";
           job.finishedAt = Date.now();
         } finally {
-          quantLabRunning = false;
+          release();
         }
       })();
       return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
     }
 
-    quantLabRunning = true;
     try {
       const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
       const result = await runQuantLabBacktest(rawConfig, { db: dbClient });
@@ -12237,13 +12230,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     } finally {
-      quantLabRunning = false;
+      release();
     }
   });
   app.post("/api/quant-lab/verify", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
-    if (quantLabRunning || (await scannerLab()).running()) {
+    const scanner = await scannerLab();
+    if (labOwner || scanner.running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12260,6 +12254,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const cutFraction = body?.cutFraction !== undefined ? Number(body.cutFraction) : 0.6;
     const multipliers = Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0];
 
+    const release = tryClaimLab(scanner);
+    if (!release) {
+      return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+    }
     if (asyncMode) {
       pruneQuantLabJobs();
       const jobId = `qlv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -12274,7 +12272,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         ...(runId ? { runId } : {}),
       };
       quantLabJobs.set(jobId, job);
-      quantLabRunning = true;
       void (async () => {
         try {
           const inputs = await loadQuantLabSimulationInputs(rawConfig);
@@ -12301,13 +12298,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           job.message = error?.message || "严谨度验证执行失败";
           job.finishedAt = Date.now();
         } finally {
-          quantLabRunning = false;
+          release();
         }
       })();
       return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
     }
 
-    quantLabRunning = true;
     try {
       const inputs = await loadQuantLabSimulationInputs(rawConfig);
       const verification = await runQuantLabVerificationAsync({
@@ -12326,7 +12322,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     } finally {
-      quantLabRunning = false;
+      release();
     }
   });
   app.post("/api/quant-lab/diagnose", async (c) => {
@@ -12340,7 +12336,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const record = await getQuantLabRun(runId, dbClient);
       if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
       if (body?.async === true) {
-        if (quantLabRunning || (await scannerLab()).running()) {
+        const release = tryClaimLab(await scannerLab());
+        if (!release) {
           return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
         }
         pruneQuantLabJobs();
@@ -12356,7 +12353,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           runId,
         };
         quantLabJobs.set(jobId, job);
-        quantLabRunning = true;
         void (async () => {
           try {
             const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
@@ -12372,7 +12368,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
             job.message = error?.message || "AI 诊断失败";
             job.finishedAt = Date.now();
           } finally {
-            quantLabRunning = false;
+            release();
           }
         })();
         return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);

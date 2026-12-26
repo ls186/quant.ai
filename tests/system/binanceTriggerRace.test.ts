@@ -1,3 +1,4 @@
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
@@ -6,6 +7,7 @@ import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { getAccountHalt } from "../../src/services/accountSafety";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
+process.env.TRADING_ACCOUNT_ID = "offline-binanceTriggerRace";
 Object.assign(process.env, { EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_API_SECRET:"fixture",BINANCE_USE_TESTNET:"true",BINANCE_USE_WEBSOCKET:"false" });
 const raw = { algoId:"123",symbol:"TRBUSDT",positionSide:"SHORT",side:"BUY",algoType:"CONDITIONAL",
   orderType:"STOP_MARKET",closePosition:true,workingType:"MARK_PRICE",priceProtect:false,
@@ -23,6 +25,7 @@ function adapter(states:string[]) {
 for(const mode of ["flat","residual","reopened","alias","invalid","unknown","stuck"]) {
   const db=createClient({url:"file::memory:"});
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   const positions=[{contract:"TRB_USDT",size:-222,entryPrice:11.257,leverage:2,positionSide:"SHORT"}];
   const client:any={...mockNativeStops("123"),getContractInfo:async()=>({priceTick:0.001}),getPositions:async()=>positions};
   await ensureNativeProtection(db,client);

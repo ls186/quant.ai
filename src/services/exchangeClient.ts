@@ -20,6 +20,7 @@
  * 统一交易所接口
  * 提供统一的API，屏蔽不同交易所的差异
  */
+import { quantEnvironment } from "../quant/environment";
 import { createGateClient, GateClient } from "./gateClient";
 import { createOkxClient, OkxClient } from "./okxClient";
 import { createBinanceClient, BinanceClient } from "./binanceClient";
@@ -263,6 +264,7 @@ export interface IExchangeClient {
  * 全局交易所客户端实例（单例模式）
  */
 let exchangeClientInstance: IExchangeClient | null = null;
+let clientEnvironment: string | undefined;
 
 /**
  * 获取当前配置的交易所类型
@@ -315,7 +317,9 @@ export function createExchangeClientForExecutionMode(
 
 export function createExchangeClient(): IExchangeClient {
   // 如果已存在实例，直接返回
+  const environment = quantEnvironment().id;
   if (exchangeClientInstance) {
+    if (clientEnvironment !== environment) throw new Error("交易所客户端账户环境已变更，请重新初始化");
     return exchangeClientInstance;
   }
 
@@ -332,6 +336,7 @@ export function createExchangeClient(): IExchangeClient {
     exchangeClientInstance = createGateClient() as IExchangeClient;
   }
 
+  clientEnvironment = environment;
   return exchangeClientInstance;
 }
 

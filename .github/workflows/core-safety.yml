@@ -54,6 +54,10 @@ jobs:
         run: npx tsx tests/system/portfolioBoundedAutonomy.test.ts
       - name: Trading safety core regression
         run: npm run test:trading-safety
+      - name: Order receipt recovery and TP1 stop layers
+        run: npx tsx tests/system/receiptRecovery.test.ts
+      - name: Addition halt recovery and execution evidence
+        run: npx tsx tests/system/additionHaltRecovery.test.ts
       - name: Gate adapter parity regression
         run: npx tsx tests/system/gateAdapterParity.test.ts
       - name: OKX adapter parity regression
@@ -72,6 +76,8 @@ jobs:
         run: npx tsx tests/system/accountInitialization.test.ts
       - name: Dashboard read security & INITIAL_BALANCE API parity regression
         run: npx tsx tests/system/dashboardReadSecurity.test.ts
+      - name: Quant lab concurrent submission regression
+        run: npx tsx tests/system/quantLabMutex.test.ts
       - name: WebSocket subscription ack & three-venue state machine regression
         run: npx tsx tests/system/websocketSubscriptionAck.test.ts
       - name: Binance WebSocket demand reconciliation regression

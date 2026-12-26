@@ -2044,7 +2044,7 @@ export async function executeTokenizedStockContractOpen(
 
 export async function executeTokenizedStockContractClose(
   input: TokenizedStockContractCloseInput,
-  options: { client?: ExecutionClient } = {},
+  options: { client?: ExecutionClient; recheckHalt?: () => Promise<void> } = {},
 ): Promise<TokenizedStockContractCloseResult> {
   await ensureStorage();
   const percent = input.percent ?? 100;
@@ -2105,6 +2105,7 @@ export async function executeTokenizedStockContractClose(
     const order = await submitTokenizedOrder(dbClient, client, prepared, async () => {
       await verifyTokenizedExchangePosition(client, position.contract, environment);
       assertQuantEnvironment(mode, environmentId);
+      await options.recheckHalt?.();
     });
     const closeResult = await readRealOrderResult(prepared, "close", identity, client);
     if (closeResult.position.status === "CLOSED") {

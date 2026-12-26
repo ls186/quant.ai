@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
 import { getLifecycleSqlGroupExpression } from "../utils/tradeLifecycle";
 
@@ -1019,7 +1020,7 @@ export async function computeTradingAnalytics(
 	if (tables.has("account_history")) {
 		try {
 			const histRes = await db.execute(
-				"SELECT timestamp, total_value FROM account_history ORDER BY julianday(timestamp) ASC, id ASC",
+				{ sql: "SELECT timestamp, total_value FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp), id", args: [quantEnvironment().id] },
 			);
 			const inRangeHist: Array<{ ms: number; equity: number }> = [];
 			for (const r of histRes.rows as any[]) {

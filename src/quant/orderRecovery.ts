@@ -18,7 +18,7 @@ import { latchAccountHalt } from "../services/accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { quantPositionSnapshot, restoreQuantPositionSnapshot } from "./positionSnapshot";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { assertQuantEnvironment } from "./environment";
+import { assertQuantEnvironment, bindRuntimeOwner, quantEnvironment } from "./environment";
 import { pendingQuantOrders, updateQuantOrder, type QuantOrderIntent, type QuantOrderContext } from "./orderJournal";
 import { quantEntryPlan, quantFilledStopRisk } from "./entryPlan";
 import { assertValidationStopLeverage } from "./exitPolicy";
@@ -34,7 +34,7 @@ import { assertLegacyCloseEnvironment, settleLegacyClose, validateLegacyClose } 
 import { parseFilledOrder as parseLegacyCloseFill } from "../utils/orderUtils";
 import { recoverEmergencyPoolBatch } from './emergencyPoolBatch';
 import { recoverNativeCloseRace } from './nativeCloseRaceRecovery';
-import { settlePositionAddition, validatePositionAddition, finalizePositionAddition } from "./positionAddition";
+import { settlePositionAddition, validatePositionAddition, finalizePositionAddition, verifyAdditionProtection } from "./positionAddition";
 
 const near = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a-b) <= Math.max(1e-10, Math.abs(b)*1e-8);
 const MARKET_REDUCTION_RECOVERY_GRACE_MS = 90_000;
@@ -158,16 +158,28 @@ async function restoreOpen(db: Client, client: IExchangeClient, intent: QuantOrd
 export async function recoverQuantOrders(db: Client, client: IExchangeClient): Promise<Array<{ id: string; status: string; reason?: string }>> {
   const pending = await pendingQuantOrders(db), results: Array<{ id: string; status: string; reason?: string }> = [];
   if (!pending.length) return results;
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   for (const captured of pending) {
     const release = tryAcquireTradeExecution(captured.symbol, false);
     if (!release) continue;
     let environmentValid = false;
+    let recoveringAddition = false;
+    let scopedReduction = false;
     let openingHaltReason: string | undefined;
     try {
       const intent = (await pendingQuantOrders(db, captured.symbol)).find(i => i.client_order_id === captured.client_order_id);
       if (!intent) continue;
       const context: QuantOrderContext = JSON.parse(intent.context_json), request = JSON.parse(intent.request_json);
+      scopedReduction = intent.action === "close" && !!context.nativeReductionId;
+      if (intent.action === "close" && context.nativeReductionId && intent.status === "prepared") {
+        // Race the adapter's final claim, never roll a sent order back to unsent.
+        if (intent.environment !== quantEnvironment().id) continue;
+        const aborted = await db.execute({sql:`UPDATE quant_order_intents SET status='aborted',updated_at=?
+          WHERE client_order_id=? AND status='prepared'`,args:[new Date().toISOString(),intent.client_order_id]});
+        if (aborted.rowsAffected) results.push({id:intent.client_order_id,status:"aborted"});
+        continue;
+      }
       assertPoolExitCheckpoint(intent,context);
       if(context.multiTargetExit) validateMultiTargetExit(context,request,intent.environment,intent.symbol);
       if (context.legacyClose) {
@@ -191,6 +203,8 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       if (context.positionAddition) {
         if(intent.action!=="open") throw new Error("加仓恢复动作与日志不一致");
         validatePositionAddition(context,request,intent.environment,intent.symbol);
+        recoveringAddition = true;
+        openingHaltReason = `unknown_add_order:${intent.symbol}:${intent.client_order_id}`;
       }
       if (context.manualOpen) {
         if (intent.action !== "open") throw new Error("手动开仓恢复动作与日志不一致");
@@ -222,6 +236,11 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         if (!await recoverNativeCloseRace(db,client,intent,error)) throw error;
         results.push({id:intent.client_order_id,status:"unfilled",reason:"已核验原生保护单先行全平并完成记账"});continue;
       }
+      const checkAdditionOwner = (receipt: {clientOrderId?: string}) => {
+        if (recoveringAddition && intent.environment.startsWith("binance:") && receipt?.clientOrderId &&
+            receipt.clientOrderId !== intent.client_order_id) throw new Error("加仓恢复回报客户端标识不一致");
+      };
+      checkAdditionOwner(order);
       let parsed;
       if (context.externalObservedOrder?.receipt) {
         if (!context.positionPool || !intent.order_id) throw new Error("外部全平订单缺少冻结归属");
@@ -244,6 +263,7 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
         }
         await client.cancelOrder(orderId, request.contract);
         order = await client.getOrder(orderId, request.contract);
+        checkAdditionOwner(order);
         parsed = inspectRecoveryOrder(order, request, orderId);
         await recordQuantOrderObservation(db, intent, parsed);
       }
@@ -352,10 +372,21 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       results.push({ id: intent.client_order_id, status: "completed" });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      await updateQuantOrder(db, captured.client_order_id, captured.status === "prepared" ? "prepared" : "uncertain", undefined, reason);
+      if (captured.status === "prepared")
+        await db.execute({sql:"UPDATE quant_order_intents SET last_error=? WHERE client_order_id=? AND status='prepared'",
+          args:[reason,captured.client_order_id]});
+      else if (scopedReduction) {
+        // A concurrent POST response may have proved rejection during lookup.
+        const changed=await db.execute({sql:`UPDATE quant_order_intents SET status='uncertain',last_error=?,updated_at=?
+          WHERE client_order_id=? AND status NOT IN ('aborted','unfilled','completed')`,
+          args:[reason,new Date().toISOString(),captured.client_order_id]});
+        if (!changed.rowsAffected) continue;
+      } else await updateQuantOrder(db, captured.client_order_id, "uncertain", undefined, reason);
       await latchAccountHalt(db, openingHaltReason ?? `quant_order_recovery:${captured.symbol}:${reason}`);
       // Even if order history lags, protect exchange-visible exposure using existing account hard stops.
-      if (environmentValid) {
+      if (environmentValid && recoveringAddition) {
+        await verifyAdditionProtection(db,client,captured);
+      } else if (environmentValid) {
         try { await ensureNativeProtection(db, client); }
         catch (protectionError) {
           if (!isTransientProtectionReadError(protectionError)) {

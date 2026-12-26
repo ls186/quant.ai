@@ -17,8 +17,8 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 # =====================================================
-# 从交易所同步账户并重置数据库
-# 支持 Gate.io 和 OKX 交易所
+# 从交易所同步账户并保留历史
+# 支持 Gate.io、Binance 和 OKX 交易所
 # =====================================================
 
 set -e
@@ -50,50 +50,15 @@ source .env
 EXCHANGE=${EXCHANGE:-gate}
 EXCHANGE=$(echo "$EXCHANGE" | tr '[:upper:]' '[:lower:]')
 
-if [ "$EXCHANGE" = "okx" ]; then
-    echo -e "${BLUE}📊 当前交易所: OKX${NC}"
-    
-    # 检查 OKX API 配置
-    if [ -z "$OKX_API_KEY" ] || [ -z "$OKX_API_SECRET" ] || [ -z "$OKX_API_PASSPHRASE" ]; then
-        echo -e "${RED}❌ 错误: 未配置 OKX API 密钥${NC}"
-        echo ""
-        echo "请在 .env 文件中配置："
-        echo "  OKX_API_KEY=your_key"
-        echo "  OKX_API_SECRET=your_secret"
-        echo "  OKX_API_PASSPHRASE=your_passphrase"
-        exit 1
-    fi
-    
-    echo -e "${GREEN}✅ OKX API 配置检查通过${NC}"
-else
-    echo -e "${BLUE}📊 当前交易所: Gate.io${NC}"
-    
-    # 检查 Gate.io API 配置
-    if [ -z "$GATE_API_KEY" ] || [ -z "$GATE_API_SECRET" ]; then
-        echo -e "${RED}❌ 错误: 未配置 Gate.io API 密钥${NC}"
-        echo ""
-        echo "请在 .env 文件中配置："
-        echo "  GATE_API_KEY=your_key"
-        echo "  GATE_API_SECRET=your_secret"
-        exit 1
-    fi
-    
-    echo -e "${GREEN}✅ Gate.io API 配置检查通过${NC}"
-fi
-
+echo "交易所: $EXCHANGE"
 echo ""
 
 # 显示警告
 echo -e "${YELLOW}⚠️  警告:${NC}"
 echo "   此操作将："
-if [ "$EXCHANGE" = "okx" ]; then
-    echo "   1. 从 OKX 获取当前账户余额"
-else
-    echo "   1. 从 Gate.io 获取当前账户余额"
-fi
-echo "   2. 以该余额作为新的初始资金"
-echo "   3. 重置所有历史数据和收益率统计"
-echo "   4. 同步当前持仓到数据库"
+echo "   1. 获取已绑定账户余额和持仓"
+echo "   2. 追加账户快照，保留原有历史、基准及熔断"
+echo "   3. 对账当前持仓"
 echo ""
 
 # 询问确认
@@ -111,7 +76,7 @@ echo "=================================================="
 echo ""
 
 # 执行同步脚本
-npx tsx --env-file=.env ./src/database/sync-from-exchange.ts
+node --env-file=.env --import tsx ./src/database/sync-from-exchange.ts
 
 echo ""
 echo "=================================================="

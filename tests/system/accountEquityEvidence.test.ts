@@ -68,8 +68,16 @@ try {
   await assert.rejects(checkAccountSafety(db, { total: null, unrealisedPnl: 0 }));
   process.env.EXCHANGE = "okx";
   await assert.rejects(checkAccountSafety(db, { total: "", unrealisedPnl: 0 }));
+  assert.equal((await getAccountHalt(db))?.ownershipUnverified, true);
+  await assert.rejects(checkAccountSafety(db, { okxUsdtEquityUpperBound: 50 }), /绑定不一致/);
+  process.env.EXCHANGE = "binance";
   assert.deepEqual(await getAccountHalt(db), pause);
-  assert.equal((await checkAccountSafety(db, { okxUsdtEquityUpperBound: 50 }))?.closeScope, "account");
+  process.env.EXCHANGE = "okx";
+  const other = (await import("@libsql/client")).createClient({url:process.env.DATABASE_URL+"-okx"});
+  try {
+    await other.executeMultiple(CREATE_TABLES_SQL);
+    assert.equal((await checkAccountSafety(other, { okxUsdtEquityUpperBound: 50 }))?.closeScope, "account");
+  } finally { other.close(); }
   console.log("PASS account equity evidence and registered account-safety task");
 } finally {
   replay.stop();

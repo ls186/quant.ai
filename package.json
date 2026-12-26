@@ -53,6 +53,7 @@
     "db:cleanup:process": "tsx ./scripts/cleanup-process-data.ts",
     "db:close-and-reset": "bash scripts/close-reset-and-start.sh",
     "db:status": "bash scripts/db-status.sh",
+    "db:history": "node --import tsx ./src/database/reconcileAccountHistory.ts",
     "db:sync": "bash scripts/sync-from-exchange.sh",
     "db:sync-positions": "bash scripts/sync-positions.sh",
     "db:check-consistency": "tsx --env-file=.env ./scripts/check-consistency.ts",

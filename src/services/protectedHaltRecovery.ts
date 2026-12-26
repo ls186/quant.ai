@@ -1,3 +1,4 @@
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
 import { ACCOUNT_HALT_KEY, checkAccountSafety, getAccountHalt, type AccountHalt } from "./accountSafety";
@@ -11,14 +12,14 @@ import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycl
 import { quantEnvironment } from "../quant/environment";
 import { captureTradeExecutionState } from "../utils/tradeExecutionLock";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { canRecoverOperationalHalt, isReconciledHaltRecoveryEnabled, operationalRecoveryProof } from "./operationalHaltPolicy";
+import { assertRecoveryBinding, canRecoverOperationalHalt, isReconciledHaltRecoveryEnabled, operationalRecoveryProof } from "./operationalHaltPolicy";
 import { readTokenizedStockExecutionOwnership } from "./tokenizedStockOrderOwnership";
 import { reconciliationRead } from "./exchangeReadFailure";
 
 type Reader = Pick<Client, "execute">;
 type RequiredStop = { contract: string; side: "long" | "short"; price: number; id: string };
 export type ProtectedRecoveryClient = Pick<IExchangeClient, "getPositions" | "getFuturesAccount"> &
-  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo" | "amendProtectiveStop">>;
+  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo" | "amendProtectiveStop" | "getExecutionFills">>;
 
 export const PROTECTED_HALT_RECOVERY_PHRASE = "保留已保护持仓解除熔断";
 
@@ -327,9 +328,8 @@ async function localSnapshot(db: Reader) {
   const candidates = table.rows.length ? (await db.execute(`SELECT * FROM position_cycle_candidates
     WHERE linked_position_uid IN (SELECT position_uid FROM positions WHERE ABS(CAST(quantity AS REAL))>0)
       OR (status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL) ORDER BY id`)).rows : [];
-  const peak = (await db.execute("SELECT MAX(CAST(total_value AS REAL)) AS peak FROM account_history")).rows;
-  const baseline = (await db.execute("SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1")).rows;
-  return { positions, config, candidates, peak, baseline };
+  const history = await readAccountHistoryStats(db, quantEnvironment());
+  return { positions, config, candidates, history };
 }
 function environmentSnapshot() {
   return JSON.stringify([quantEnvironment(), ...["EXTREME_STOP_LOSS_PERCENT", "ACCOUNT_STOP_LOSS_USDT", "ACCOUNT_MAX_LOSS_USDT",
@@ -349,7 +349,8 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   const execution = captureTradeExecutionState();
   if (execution.busySymbols.size) throw new Error("交易执行中，等待下一轮自动恢复核验");
   await assertNoPending(db);
-  const accountingBefore = operational ? await operationalRecoveryProof(db,halt) : undefined;
+  if (!operational) await assertRecoveryBinding(db);
+  const accountingBefore = operational ? await operationalRecoveryProof(db,halt,client) : undefined;
   const before = await localSnapshot(db);
   const allRemotePositions = remoteSnapshot(await client.getPositions(2, { forceRefresh: true }));
   if (!allRemotePositions.length && !operational) throw new Error("持仓已变化，等待下一轮空仓恢复核验");
@@ -453,6 +454,7 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   const tx = await db.transaction("write");
   try {
     await assertNoPending(tx);
+    if (!operational) await assertRecoveryBinding(tx);
     if (operational && !await isReconciledHaltRecoveryEnabled(tx))
       throw new Error("技术性熔断自动恢复已关闭，保留熔断");
     if (operational && await operationalRecoveryProof(tx,halt) !== accountingBefore)
@@ -490,10 +492,11 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
     if (expectedHalt) throw new Error("账户熔断已变化，请刷新后重试");
     return { positions: 0, logicalPositions: 0, conditionalOrders: 0, protection: [] };
   }
+  if (originalHalt.ownershipUnverified) throw new Error("熔断归属未核实，禁止解除");
   if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) {
     throw new Error("账户熔断已变化，请刷新后重试");
   }
-  if (originalHalt.closeRequired) {
+  if (originalHalt.closeRequired || originalHalt.reason === "legacy_halt_manual_review") {
     throw new Error("当前熔断要求先平仓，不支持带仓解除");
   }
   if (!client.getPendingOrderRisk || !client.getProtectiveStop || !client.getContractInfo) {

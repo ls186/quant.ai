@@ -1,4 +1,5 @@
 import { fixtureMarkPrice } from "./helpers/markPrice";
+import { bindRuntimeOwner } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { stopDetails } from "./helpers/protectiveStops";
 import { mkdtempSync } from "node:fs";
@@ -10,6 +11,7 @@ import { DEFAULT_QUANT_CONFIG, type QuantSignal } from "../../src/quant/strategi
 import { createQuantExitPolicy, freezeQuantExitRisk, quantExitAtPrice, quantExitInBar, readQuantExitPolicy } from "../../src/quant/exitPolicy";
 
 Object.assign(process.env, { DATABASE_URL: `file:${join(mkdtempSync(join(tmpdir(), "quant-exit-policy-")), "test.db").replaceAll("\\", "/")}`,
+  TRADING_ACCOUNT_ID: "quant-exit-policy-fixture",
   EXCHANGE: "binance", BINANCE_USE_TESTNET: "true", BINANCE_USE_WEBSOCKET: "false", TRADING_STRATEGY: "balanced",
   EXTREME_STOP_LOSS_PERCENT: "-30", RISK_COORDINATOR_MODE: "true" });
 const now = Date.now();
@@ -41,6 +43,7 @@ assert.throws(()=>readQuantExitPolicy('multiQuant corrupted'),/损坏/);
 
 const db = createClient({ url: process.env.DATABASE_URL! });
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindRuntimeOwner(db);
 // A legacy malformed adjustment setting must not disable frozen quant exits or trailing protection.
 await db.batch([
   {sql:"INSERT INTO system_config(key,value,updated_at) VALUES('runtime:DYNREDUCE_BASE_PCT','broken',datetime('now'))",args:[]},
@@ -103,7 +106,6 @@ try {
   const { initQuantStorage } = await import("../../src/quant/storage");
   const { quantEnvironment } = await import("../../src/quant/environment");
   await initQuantStorage(db);
-  process.env.TRADING_ACCOUNT_ID = "quant-exit-policy-fixture";
   const environment = quantEnvironment();
   const validationPolicy = createQuantExitPolicy({ ...signal, validation: "testnet_cadence", maxHoldingHours: 0.5 }, DEFAULT_QUANT_CONFIG, 100, 2);
   const validationNote = JSON.stringify({multiQuant:{strategy:signal.strategy,validation:"testnet_cadence",execution:"testnet",environment,exitPolicy:validationPolicy}});

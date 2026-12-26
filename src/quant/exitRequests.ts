@@ -1,7 +1,7 @@
 import type { Client } from "@libsql/client";
 import { readRiskDecisionObservation } from "./riskObservation";
 import { initQuantStorage } from "./storage";
-import { assertQuantEnvironment } from "./environment";
+import { assertQuantEnvironment, pendingExitSql } from "./environment";
 import { tradeExitContext, VALIDATION_PROFIT_EXIT_REASON, type TradeExitContext } from "./exitContext";
 import { pendingQuantOrders } from "./orderJournal";
 import { findPositionCycleOwner } from "../scanner/utils/positionCycleOwnership";
@@ -78,7 +78,7 @@ export async function requestPositionExit(db: Client, position: Record<string, u
 export async function pendingPositionExits(db: Client): Promise<PositionExitRequest[]> {
   await initQuantStorage(db);
   if (!(await db.execute("SELECT 1 FROM quant_exit_requests LIMIT 1")).rows.length) return [];
-  const rows=await db.execute("SELECT e.*,p.quantity AS remaining FROM quant_exit_requests e JOIN positions p ON p.position_uid=e.position_uid WHERE ABS(CAST(p.quantity AS REAL))>0 ORDER BY e.created_at,e.position_uid");
+  const rows=await db.execute(pendingExitSql + " ORDER BY e.created_at,e.position_uid");
   return rows.rows as unknown as PositionExitRequest[];
 }
 

@@ -25,8 +25,8 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, type FuturesAccountInfo } from "../services/exchangeClient";
 import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { getChinaTimeISO } from "../utils/timeUtils";
-import { ensureAccountHistoryEnvironmentColumn } from "../services/accountSafety";
-import { quantEnvironment } from "../quant/environment";
+import { ensureAccountHistoryEnvironmentColumn, readAccountHistoryStats } from "../database/accountHistorySeed";
+import { bindExecutionOwner, executionIdentity } from "../quant/environment";
 
 const logger = createLogger({
   name: "account-recorder",
@@ -48,6 +48,7 @@ export async function recordAccountAssets(
   dbOverride?: Pick<ReturnType<typeof createClient>, "execute">,
 ) {
   try {
+    const env = executionIdentity();
     const targetDb = dbOverride ?? dbClient;
     const account = accountSnapshot ?? await createExchangeClient().getFuturesAccount();
     if (!account || typeof account !== "object") {
@@ -79,30 +80,11 @@ export async function recordAccountAssets(
       return null;
     }
     
+    await bindExecutionOwner(targetDb, env.id);
     await ensureAccountHistoryEnvironmentColumn(targetDb);
-    const envId = quantEnvironment().id;
-    // Get initial balance from database scoped to current trading environment
-    // (preserving legacy untagged seed/history rows when no other environment rows exist,
-    // while strictly isolating cross-environment switches such as testnet -> live).
-    const envStats = await targetDb.execute({
-      sql: `SELECT
-        (SELECT total_value FROM account_history WHERE environment = ? ORDER BY timestamp ASC LIMIT 1) AS env_initial,
-        (SELECT COUNT(*) FROM account_history WHERE environment IS NOT NULL AND environment <> ?) AS other_env_rows,
-        (SELECT total_value FROM account_history WHERE environment IS NULL ORDER BY timestamp ASC LIMIT 1) AS legacy_initial`,
-      args: [envId, envId],
-    });
-    const envInitial = envStats.rows[0]?.env_initial;
-    const otherEnvRows = Number(envStats.rows[0]?.other_env_rows ?? 0);
-    const legacyInitial = envStats.rows[0]?.legacy_initial;
-    const initialBalance =
-      envInitial != null
-        ? Number.parseFloat(String(envInitial))
-        : otherEnvRows > 0
-          ? totalBalance
-          : legacyInitial != null
-            ? Number.parseFloat(String(legacyInitial))
-            : totalBalance;
-    
+    const history = await readAccountHistoryStats(targetDb, env);
+    const initialBalance = history.baseline ?? totalBalance;
+
     // Calculate realized PnL and return percentage
     const realizedPnl = totalBalance - initialBalance;
     const returnPercent = initialBalance > 0 
@@ -110,6 +92,7 @@ export async function recordAccountAssets(
       : 0;
     
     // Save to database with environment tag to isolate testnet/live equity peaks
+    if (executionIdentity().id !== env.id) throw new Error("账户快照环境已变化");
     await targetDb.execute({
       sql: `INSERT INTO account_history 
             (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent, environment)
@@ -122,7 +105,7 @@ export async function recordAccountAssets(
         unrealisedPnl,
         realizedPnl,
         returnPercent,
-        envId,
+        env.id,
       ],
     });
     

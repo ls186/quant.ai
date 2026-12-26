@@ -1,3 +1,4 @@
+import { seedConfiguredAccountHistory } from "../../src/database/accountHistorySeed";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,12 +14,13 @@ import { resumeNativeStopCleanup } from "../../src/services/nativeProtectionClea
 import { recoverTransientReadHalt } from "../../src/services/automaticHaltRecovery";
 import { ensureCryptoNativeProtectionOrEmergencyClose } from "../../src/services/cryptoOrderGateway";
 import { initQuantStorage } from "../../src/quant/storage";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { stopDetails } from "./helpers/protectiveStops";
 
 async function settledRecovery(url: string) {
   let db = createClient({ url });
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
     liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
@@ -218,6 +220,7 @@ async function settledRecovery(url: string) {
 async function restingGuard(url:string) {
   const db = createClient({url});
   await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
   await initQuantStorage(db);
   const symbols = ["ETH","BTC","SOL"];
   for (const symbol of symbols) {
@@ -285,8 +288,10 @@ async function accountEscalation(url:string) {
     const path = url+"-"+mode;
     let db = createClient({url:path});
     await db.executeMultiple(CREATE_TABLES_SQL);
+    await bindRuntimeOwner(db);
     await initQuantStorage(db);
     const account = (total:string) => inspectAndApplyAccountSafety(db,{total,unrealisedPnl:"0"});
+    if (mode==="drawdown") await seedConfiguredAccountHistory(db, 1000);
     const leg = () => latchAccountHalt(db,old,true);
     if (mode==="concurrent") {
       await Promise.all([leg(),account("20"),latchAccountHalt(db,nativeReductionReason,true)]);
@@ -303,7 +308,6 @@ async function accountEscalation(url:string) {
         continue;
       }
       if (mode==="drawdown") {
-        await db.execute("INSERT INTO account_history(total_value,available_cash,realized_pnl,return_percent,timestamp) VALUES(1000,1000,0,0,datetime('now'))");
         await account("750");
       } else {
         await account("50");
@@ -322,13 +326,118 @@ async function accountEscalation(url:string) {
   }
 }
 
+async function emergencyRestart(url: string, exchange: string) {
+  process.env.EXCHANGE = exchange;
+  process.env[exchange.toUpperCase()+"_USE_TESTNET"] = "true";
+  process.env.TRADING_ACCOUNT_ID = "fixture-owner";
+  const environment = quantEnvironment().id;
+  let db = createClient({url});
+  await db.executeMultiple(CREATE_TABLES_SQL);
+  await bindRuntimeOwner(db);
+  await initQuantStorage(db);
+  for (const side of ["long","short"]) {
+    await db.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,
+      liquidation_price,unrealized_pnl,leverage,entry_order_id,opened_at,risk_profile,opened_strategy,stop_loss)
+      VALUES(?,?,'BTC',?,3,100,100,0,0,2,?,'2026-01-01','medium_term','manual',?)`,
+      args:[side,exchange,side,"entry-"+side,side==="long"?90:110]});
+  }
+  let qty = 3, shortQty = 3, open = false;
+  let ordinary: unknown[] = [], conditional: unknown[] = [];
+  const client:any = {
+    getPositions: async () => [{contract:"BTC_USDT",size:qty,positionSide:"LONG"},
+      {contract:"BTC_USDT",size:-shortQty,positionSide:"SHORT"},{contract:"ETH_USDT",size:2,positionSide:"LONG"}],
+    getOpenOrders: async () => open ? [{reduceOnly:true}] : ordinary,
+    getOpenConditionalOrders: async () => conditional,
+  };
+  let attempts = 0;
+  let released = false;
+  client.getContractInfo=async()=>({priceTick:0.01});
+  client.findProtectiveStop=async()=>released ? stopDetails("BTC_USDT","809","long",99) : null;
+  await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"long",positionUid:"long",
+    quantity:3,haltReason:"keltner_protection:BTC:entry-long",maxRetries:0,allowEmergencyClose:true,
+    onBeforeEmergencyClose:()=>{released=true;},
+    emergencyCloseFn:async()=>{attempts++;return {success:false};}});
+  assert(released);
+  assert.equal(attempts,0,"protection recovered at entry lock release");
+  assert(await retryNativeReductions(db,client,async()=>assert.fail("recovered stop")));
+  released=false;
+  const now=new Date().toISOString();
+  await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"long",positionUid:"long",
+    quantity:3,haltReason:"keltner_protection:BTC:entry-long",maxRetries:0,allowEmergencyClose:true,
+    emergencyCloseFn:async()=>{
+      const stored = (await db.execute("SELECT value FROM system_config WHERE key='safety:native_reduction:long'")).rows[0];
+      assert.deepEqual(JSON.parse(String(stored.value)),{environment,contract:"BTC_USDT",symbol:"BTC",side:"long",
+        positionUid:"long",entryId:"entry-long",quantity:3});
+      await db.execute({sql:`INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,
+          status,request_json,context_json,created_at,updated_at) VALUES('unknown',?,'testnet','BTC','close','uncertain',
+          '{}','{"position":{"position_uid":"long"}}',?,?)`,
+          args:[environment,now,now]});
+      attempts++;
+      if (exchange === "okx") throw Error("lost receipt");
+      return {success:false};
+    }});
+  assert.equal(attempts,1);
+  assert(isNativeLegHalt((await getAccountHalt(db))!));
+  assert.equal((await getAccountHalt(db))?.closeRequired,true);
+  db.close();
+  db=createClient({url});
+  const calls:string[]=[];
+  const retry=()=>retryNativeReductions(db,client,async owner=>{calls.push(owner.positionUid);});
+  process.env.TRADING_ACCOUNT_ID="other";
+  await retry();
+  process.env.TRADING_ACCOUNT_ID="fixture-owner";
+  assert.equal(await retry(),false,exchange+" must retain the target across restart");
+  await db.execute("UPDATE quant_order_intents SET status='completed',order_id='exit' WHERE client_order_id='unknown'");
+  await retry();
+  qty=1;
+  await retry();
+  await db.execute("UPDATE positions SET quantity=1 WHERE position_uid='long'");
+  await retry();
+  await db.execute(`INSERT INTO trades(order_id,symbol,position_uid,side,type,quantity,price,leverage,timestamp,status)
+    VALUES ('entry-long','BTC','long','long','open',3,100,2,'2026-01-01','filled'),
+    ('exit','BTC','long','long','close',2,101,2,'2026-01-02','filled')`);
+  open=true;
+  await retry();
+  open=false;
+  ordinary=[{contract:"BTC_USDT",positionSide:"SHORT",size:2,is_reduce_only:true}];
+  conditional=[{contract:"BTC_USDT",side:"buy",id:"unclear"}];
+  await retry();
+  conditional=[exchange==="gate" ? {initial:{contract:"BTC_USDT",auto_size:"close_short",reduce_only:true}} :
+    exchange==="binance" ? {symbol:"BTCUSDT",positionSide:"SHORT",side:"BUY",closePosition:true} :
+      {instId:"BTC-USDT-SWAP",posSide:"short",side:"buy",closeFraction:"1"}];
+  assert.deepEqual(calls,[]);
+  await retry();
+  assert.deepEqual(calls,["long"]);
+  ordinary=[]; conditional=[];
+  await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"short",positionUid:"short",
+    quantity:3,haltReason:"native_stop_failed:BTC",maxRetries:0,allowEmergencyClose:false});
+  const dual:string[]=[];
+  await assert.rejects(retryNativeReductions(db,client,async owner=>{
+    dual.push(owner.side);
+    if (owner.side==="long") throw Error("failed before dispatch");
+    shortQty=0;
+    await db.execute("DELETE FROM positions WHERE position_uid='short'");
+  }),/failed before dispatch/);
+  assert.deepEqual(dual.sort(),["long","short"]);
+  assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:native_reduction:short'")).rows.length,0);
+  await db.execute("UPDATE positions SET entry_order_id='new' WHERE position_uid='long'");
+  await retry();
+  await db.execute("UPDATE positions SET position_uid='replacement',entry_order_id='entry-long' WHERE position_uid='long'");
+  await retry();
+  assert.deepEqual(calls,["long"]);
+  db.close();
+  delete process.env.TRADING_ACCOUNT_ID;
+}
+
 async function main() {
   Object.assign(process.env, { EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_API_SECRET:"fixture",BINANCE_USE_TESTNET:"true",BINANCE_USE_WEBSOCKET:"false" });
   const folder=mkdtempSync(join(tmpdir(),"native-recovery-")),source=join(folder,"source.db"),file=join(folder,"test.db");
+  for (const exchange of ["gate","okx","binance"])
+    await emergencyRestart("file:"+join(folder,exchange+".db").replaceAll("\\","/"),exchange);
   await restingGuard("file:"+join(folder,"guard.db").replaceAll("\\","/"));
   await accountEscalation("file:"+join(folder,"scope.db").replaceAll("\\","/"));
   await settledRecovery(`file:${join(folder,"settled.db").replaceAll("\\","/")}`);
-  const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();copyFileSync(source,file);
+  const seed=createClient({url:`file:${source.replaceAll("\\","/")}`});await seed.executeMultiple(CREATE_TABLES_SQL);await bindRuntimeOwner(seed);seed.close();copyFileSync(source,file);
   let db=createClient({url:`file:${file.replaceAll("\\","/")}`});
   let sequence=0, quantity=1, loseResponse=true, visible=true, wrongContract=false, loseCancelResponse=false, hideAfterCancel=false, cancellations=0;
   const remote=new Map<string,{clientId:string;details:ReturnType<typeof stopDetails>}>();

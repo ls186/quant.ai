@@ -15,7 +15,7 @@ import { adjudicate, baseline } from "../../src/portfolio/planner";
 import { executePortfolio } from "../../src/portfolio/executor";
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
 import { dispatchContext, positionFingerprint } from "../../src/services/decisionDispatch";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindQuantEnvironment, quantEnvironment } from "../../src/quant/environment";
 import { clearRuntimeConfigOverrides, setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
@@ -310,7 +310,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
   await db.executeMultiple(CREATE_TABLES_SQL);
   await initQuantStorage(db);
   await initPortfolio(db);
-  const env = quantEnvironment();
+  const env = await bindQuantEnvironment(db,"testnet");
   await db.execute({
     sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('runtime:AI_PORTFOLIO', ?, ?)",
     args: [JSON.stringify({ epoch: "ep-exec", policy: basePolicy, environment: env.id }), new Date().toISOString()],

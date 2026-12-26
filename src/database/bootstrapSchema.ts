@@ -16,9 +16,12 @@ export async function bootstrapSchema(client: Pick<Client, 'transaction'>): Prom
     const hasSystemConfig = (await transaction.execute(
       "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_config' LIMIT 1"
     )).rows.length > 0;
-    // loadStartupSettings creates system_config before bootstrapSchema; only non-startup keys indicate an upgraded DB.
+    // The atomic cold-start seed can precede portfolio initialization.
     const hasLegacyRuntime = hasSystemConfig && (await transaction.execute(
-      "SELECT 1 FROM system_config WHERE key NOT LIKE 'startup:%' LIMIT 1"
+      `SELECT 1 FROM system_config WHERE key NOT LIKE 'startup:%' AND NOT (
+        key IN ('account_history:origin','account_history:configured_seed','safety:execution_environment')
+        AND EXISTS (SELECT 1 FROM system_config WHERE key='account_history:origin' AND value='new')
+      ) LIMIT 1`
     )).rows.length > 0;
     const fresh = !hasCoreTables && !hasLegacyRuntime;
     await ensureLegacyScannerForwardColumns(transaction);

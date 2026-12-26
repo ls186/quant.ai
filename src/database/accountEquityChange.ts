@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
 
 /** Equity delta (including floating P&L and cash flows), not closed-trade P&L. */
@@ -16,9 +17,9 @@ export async function readAccountEquityChange(
   // Use the most recent sample at/before the boundary; never silently shorten the window.
   const result = await db.execute({
     sql: `SELECT timestamp, total_value FROM account_history
-      WHERE julianday(timestamp) <= julianday(?) AND id IS NOT ?
+      WHERE environment=? AND julianday(timestamp) <= julianday(?) AND id IS NOT ?
       ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1`,
-    args: [targetAt, excludedId],
+    args: [quantEnvironment().id, targetAt, excludedId],
   });
   const row = result.rows[0];
   if (!row) return { ...unavailable, targetAt, reason: "insufficient_history" };

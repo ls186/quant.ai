@@ -71,6 +71,7 @@ async function runScenario(scenario: ScenarioName): Promise<void> {
 	try {
 		resetExchangeClient();
 		await initDatabase({ exitOnError: false });
+		await (await import("../../src/quant/environment")).bindRuntimeOwner(db);
 
 		const historyCount = async () => Number((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n);
 		const stopLossRow = await db.execute({ sql: "SELECT value FROM system_config WHERE key = ?", args: ["account_stop_loss_usdt"] });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
+import { bindExecutionOwner } from "../../src/quant/environment";
 import {
 	prepareQuantOrder,
 	submitQuantOrder,
@@ -53,6 +54,7 @@ async function check(scenario: (typeof scenarios)[number]) {
 	Date.now = () => now;
 	try {
 		await db.executeMultiple(CREATE_TABLES_SQL);
+		await bindExecutionOwner(db);
 		const signal = {
 			symbol: "BTC",
 			strategy: "range_reversion",

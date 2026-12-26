@@ -9,6 +9,7 @@ import { assertCryptoCrossEngineRiskBudget, ensureCryptoNativeProtectionOrEmerge
 import { riskNumber } from "../../src/services/cryptoRiskReads";
 import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "../../src/services/exchangeReadFailure";
 import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
+import { assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
 import { executeCryptoPositionAdd } from "../../src/services/manualPositionOpsService";
@@ -21,6 +22,13 @@ Object.assign(process.env, {
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(db);
 const account = { total: 1000, available: 900, unrealisedPnl: 0 };
+// A clean first admission may establish ownership. A later read cannot restore it.
+await assert.rejects(assertAccountRiskIncreaseAllowed(db, async () => {
+  const removed = await db.execute("DELETE FROM system_config WHERE key='safety:execution_environment'");
+  assert.equal(removed.rowsAffected, 1);
+  return account;
+}), /绑定丢失/);
+assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:execution_environment'")).rows.length, 0);
 let fault = "";
 let sends = 0;
 let hits = 0;
@@ -126,8 +134,8 @@ assert.ok(hits > 0);
 assert.equal(sends, 0);
 
 await db.execute(`INSERT INTO positions(position_uid,symbol,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,side,
-  stop_loss,entry_order_id,opened_at,time_horizon,risk_profile,source,opened_strategy)
-  VALUES ('manual-test','SOL',2,95,100,0,0,2,'long',90,'1',datetime('now'),'medium_term','medium_term','manual','manual')`);
+  stop_loss,entry_order_id,opened_at,time_horizon,risk_profile,source,opened_strategy,exchange)
+  VALUES ('manual-test','SOL',2,95,100,0,0,2,'long',90,'1',datetime('now'),'medium_term','medium_term','manual','manual','binance')`);
 for (const [source, code] of Object.entries({
   hex: "cross_engine_invalid_equity", positions: "cross_engine_positions_read_failed", equity: "cross_engine_invalid_equity", account: "cross_engine_account_read_failed",
 })) {

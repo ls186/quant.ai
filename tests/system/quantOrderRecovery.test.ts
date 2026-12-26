@@ -113,10 +113,19 @@ for (const scenario of ["prepared", "zero", "conflicting_zero", "unknown", "part
       scenario==="stored-order"?"wrong":f.entry.orderId,JSON.stringify(f.entry),scenario==="stored-time"?f.entry.timestamp-1:f.entry.timestamp,
       scenario==="stored-profile"?"other":"scalp",scenario==="stored-type"?"close":"open",scenario==="stored-pnl"?99:null]});
   }
-  if (scenario === "foreign") process.env.BINANCE_API_KEY = "different-account";
+  if (scenario === "foreign") {
+    const before = await pendingQuantOrders(f.db);
+    process.env.BINANCE_API_KEY = "different-account";
+    try {
+      await assert.rejects(recoverQuantOrders(f.db, f.client), /绑定不一致/);
+      assert.equal(f.counters().queryCount, 0);
+      assert.deepEqual(await pendingQuantOrders(f.db), before);
+      assert.equal(await getAccountHalt(f.db), null);
+    } finally { process.env.BINANCE_API_KEY = "offline"; f.db.close(); }
+    continue;
+  }
   const release = scenario === "busy" ? tryAcquireTradeExecution("BTC", false) : null;
   const result = await recoverQuantOrders(f.db, f.client); release?.();
-  if (scenario === "foreign") process.env.BINANCE_API_KEY = "offline";
   if (scenario === "prepared" || scenario === "zero") {
     assert.equal(result[0].status, scenario === "prepared" ? "aborted" : "unfilled");
     assert.equal((await f.db.execute("SELECT * FROM positions")).rows.length, 0);
@@ -135,7 +144,6 @@ for (const scenario of ["prepared", "zero", "conflicting_zero", "unknown", "part
       assert.equal((await f.db.execute("SELECT * FROM quant_exchange_fills")).rows.length, 1, "Original evidence is retained");
     }
     await assert.rejects(clearAccountHaltAfterReconciliation(f.db, f.client), /待恢复/);
-    if (scenario === "foreign") assert.equal(f.counters().queryCount, 0);
     if (scenario === "unknown") {
       await f.db.execute("UPDATE position_action_intents SET expires_at='2000-01-01T00:00:00Z'");
       await reconcileLocalPositionsWithExchange({ dbClient: f.db, exchangeClient: f.client });

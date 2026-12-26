@@ -7,7 +7,8 @@ import { validateExchangePositions } from "../utils/positionStateUtils";
 import { quantEnvironment } from "../quant/environment";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 
-type Owner = { positionUid: string; symbol: string; side: "long" | "short" };
+type Owner = { positionUid: string; symbol: string; side: "long" | "short";
+  entryId?: string; quantity?: number };
 // Allow only rounding at machine precision, never a fixed tradable surplus.
 function sameAmount(a: number, b: number) {
   return Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0 &&
@@ -18,11 +19,12 @@ const automaticClose = new AsyncLocalStorage<(uid: string | undefined, size: num
 // A halt determines urgency. It is never proof that a particular exchange leg
 // belongs to the application. Capture one lifecycle and recheck at transport.
 export async function runOwnedClose<T>(db: Client, client: IExchangeClient, owner: Owner,
-    close: () => Promise<T>): Promise<T | undefined> {
+    close: () => Promise<T>, recheck?: () => Promise<void>): Promise<T | undefined> {
   const env = quantEnvironment();
   const { symbol, side, positionUid } = owner;
   if (!positionUid || !symbol || !["long","short"].includes(side)) return;
   const read = async () => {
+    await recheck?.();
     const { positions } = await readReductionPositions(client);
     validateExchangePositions(positions);
     const legs = positions.filter(p => p.contract === symbol + "_USDT" && Number(p.size) !== 0 &&
@@ -35,7 +37,12 @@ export async function runOwnedClose<T>(db: Client, client: IExchangeClient, owne
         isExternalObserveOnlyPosition({source:r.source,opened_strategy:r.opened_strategy,intent_note:r.intent_note}))) return;
     const quantity = rows.reduce((n,r) => n + Math.abs(Number(r.quantity)),0);
     const remote = Number(legs[0].size) * (side === "long" ? 1 : -1);
+    // A scoped reduction has already reconciled an exact decimal remainder.
+    // Do not let relative tolerances admit even one extra lot at transport.
+    if (owner.entryId !== undefined && (rows.length !== 1 || rows[0].entry_order_id !== owner.entryId ||
+        quantity !== owner.quantity || remote !== owner.quantity)) return;
     if (!sameAmount(quantity, remote)) return;
+    await recheck?.();
     return rows.find(r => r.position_uid === positionUid);
   };
   const original = await read();
@@ -44,6 +51,7 @@ export async function runOwnedClose<T>(db: Client, client: IExchangeClient, owne
     const size = side === "long" ? -signedSize : signedSize;
     const current = await read();
     if (!current || uid !== positionUid || current.entry_order_id !== original.entry_order_id ||
+        (owner.entryId !== undefined && size > Number(owner.quantity)) ||
         current.opened_at !== original.opened_at || current.quantity !== original.quantity ||
         !(size > 0 && (size <= Math.abs(Number(current.quantity)) || sameAmount(size, Math.abs(Number(current.quantity))))))
       throw new OrderNotSubmittedError("自动平仓归属或数量已变化，保留熔断等待核对");

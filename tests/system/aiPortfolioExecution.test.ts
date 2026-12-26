@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
 import { defaults } from "../../src/portfolio/policy";
 import {
 	claimCycle,
@@ -29,6 +29,7 @@ import {
 } from "../../src/portfolio/recovery";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
+process.env.TRADING_ACCOUNT_ID = "offline-aiPortfolioExecution";
 const url =
 	"file:" +
 	join(mkdtempSync(join(tmpdir(), "portfolio-test-")), "fixture.db").replaceAll(
@@ -42,6 +43,7 @@ try {
 	assert(executionAvailable());
 	await db.execute("PRAGMA journal_mode=WAL");
 	await db.executeMultiple(CREATE_TABLES_SQL);
+	await bindRuntimeOwner(db);
 	await db.execute(
 		"CREATE TABLE position_action_intents(intent_id TEXT PRIMARY KEY,status TEXT,order_id TEXT)",
 	);
