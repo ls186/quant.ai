@@ -6,7 +6,7 @@ import type { Client, InValue } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { calculateRoundTripFee, getTakerFeeRate } from "../utils/feeUtils";
 import { getExchangePositionSide } from "../utils/logicalPositionMonitorUtils";
-import { parseFilledOrder, toTradeDbStatus } from "../utils/orderUtils";
+import { parseFilledOrder, subtractOrderQuantity, toTradeDbStatus } from "../utils/orderUtils";
 import { syncPositionRecordFromExchange, validateExchangePositions } from "../utils/positionStateUtils";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { quantEnvironment } from "./environment";
@@ -105,7 +105,7 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
     const beforeQuantity = uid ? Number(context.position?.quantity) : plan.quantity;
     if (!Number.isFinite(beforeQuantity) || beforeQuantity <= 0 || order.quantity > beforeQuantity && !near(order.quantity, beforeQuantity))
       throw new Error("旧路径减仓成交量超过实际本地归属");
-    let remaining = near(beforeQuantity, order.quantity) ? 0 : Math.max(0, beforeQuantity - order.quantity);
+    let remaining = Math.max(0, subtractOrderQuantity(beforeQuantity, order.quantity));
     if (uid) {
       const row = (await tx.execute({ sql: "SELECT symbol,side,quantity,unrealized_pnl FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
       if (!row || row.symbol !== intent.symbol || row.side !== plan.side ||

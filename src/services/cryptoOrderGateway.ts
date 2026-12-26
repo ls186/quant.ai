@@ -6,9 +6,9 @@ import {
   CryptoRiskReadError, readCryptoRiskAccount, readCryptoRiskRows, riskNumber,
   type CryptoRiskAccount,
 } from "./cryptoRiskReads";
-import { ensureNativeProtection } from "./nativeProtection";
+import { ensureNativeProtectionForLeg } from "./nativeProtection";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
-import { latchAccountHalt } from "./accountSafety";
+import { getAccountHalt, latchAccountHalt } from "./accountSafety";
 import { canCloseNativeRemainder, latchLegReduction } from "./nativeProtectionReduction";
 import { runOwnedClose } from "./automaticCloseGuard";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
@@ -285,22 +285,31 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   input: NativeProtectionGuardInput,
 ): Promise<NativeProtectionGuardResult> {
   const environment = quantEnvironment();
+  const entry = (await input.db.execute({sql:`SELECT entry_order_id FROM positions
+    WHERE position_uid=? AND symbol=? AND side=? AND exchange=?`,
+    args:[input.positionUid ?? null,input.symbol,input.side,environment.exchange]})).rows[0];
+  const leg = { environment:environment.id, symbol:input.symbol, side:input.side,
+    entryId:String(entry?.entry_order_id ?? ""), positionUid:input.positionUid ?? "", quantity:Number(input.quantity) };
   const maxRetries = Math.max(0, Math.min(2, input.maxRetries ?? 1));
   let lastError: unknown;
+  let failedLeg = false;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     let retainedStop: NativeProtectionGuardResult["retainedStop"];
+    failedLeg = false;
     try {
-      await ensureNativeProtection(input.db, input.client, {
+      const result = await ensureNativeProtectionForLeg(input.db, input.client, leg, {
         onRetainedStop: proof => {
           if (input.haltReason.startsWith("resting_fill_protection_failed:") && proof.symbol === input.symbol &&
               proof.side === input.side && proof.positionUid === input.positionUid &&
-              Math.abs(proof.quantity - Number(input.quantity)) < 1e-8)
+              proof.quantity === leg.quantity)
             retainedStop = { orderId:proof.orderId, actual:proof.actual, target:proof.target };
         },
       });
+      failedLeg = result.status === "failed";
+      if (result.status !== "verified") throw result.error ?? new Error("未确认本次成交对应的原生保护归属");
       return { protected: true, retried: attempt > 0, emergencyClosed: false };
     } catch (err) {
-      if (retainedStop) {
+      if (failedLeg && retainedStop) {
         logger.warn({ symbol:input.symbol, positionUid:input.positionUid, retainedStop },
           "成交仓位已核实旧止损全量覆盖，新价尚未生效，保持暂停新增风险");
         return { protected:true, retainedStop, retried:attempt > 0, emergencyClosed:false };
@@ -318,13 +327,19 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   }
 
   const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
+  if (!failedLeg) {
+    // Keep the original read-outage diagnosis eligible for protected recovery.
+    if (!await getAccountHalt(input.db))
+      await latchAccountHalt(input.db, input.haltReason, false, {closeScope:"leg"});
+    return { protected:false, retried:maxRetries > 0, emergencyClosed:false, error:errMsg };
+  }
   const scopedFill = input.haltReason.startsWith("resting_fill_protection_failed:") &&
     environment.exchange === "binance";
   // Native maintenance escalates confirmed coverage loss on the affected leg.
   // Single-leg open protection failures must use closeScope="leg" so they never sweep unrelated healthy positions.
   try {
     if (scopedFill) await latchAccountHalt(input.db,input.haltReason,false,{closeScope:"leg"});
-    else await latchLegReduction(input.db,environment.id,input);
+    else await latchLegReduction(input.db,environment.id,{...input,entryId:leg.entryId});
   } catch (haltErr) {
     logger.error({ symbol: input.symbol, haltReason: input.haltReason, err: String(haltErr) }, "原生止损失败后持久化熔断异常");
     await latchAccountHalt(input.db,input.haltReason,!scopedFill,{closeScope:"leg"});
@@ -343,8 +358,7 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
   );
 
   try {
-    const owner = { symbol: input.symbol, side: input.side, positionUid: input.positionUid };
-    const closeRes = await runOwnedClose(input.db, input.client, owner, async () => {
+    const closeRes = await runOwnedClose(input.db, input.client, leg, async () => {
       // Capture ownership before releasing the entry lock. The transport guard
       // then checks the same entry and quantity again immediately before send.
       input.onBeforeEmergencyClose?.();
@@ -352,7 +366,7 @@ export async function ensureCryptoNativeProtectionOrEmergencyClose(
       if (input.emergencyCloseFn) return input.emergencyCloseFn();
       const { closePositionTool } = await import("../tools/trading/tradeExecution");
       const res: any = await closePositionTool.execute!(
-        { ...owner, percentage: 100, force: true } as any,
+        { symbol: leg.symbol, side: leg.side, positionUid: leg.positionUid, percentage: 100, force: true } as any,
         {} as any,
       );
       return { success: Boolean(res?.success), message: String(res?.message || "") };

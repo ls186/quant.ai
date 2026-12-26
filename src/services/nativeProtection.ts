@@ -285,8 +285,14 @@ export async function getRequiredNativeStopPrice(db: Client, client: Pick<IExcha
   return (await getRequiredNativeStopTarget(db, client, position, side, rows, options)).price;
 }
 
+export type NativeProtectionLeg = {
+  environment: string; symbol: string; side: "long" | "short";
+  positionUid: string; entryId: string; quantity: number;
+};
+
 type ProtectionOptions = {
   stopOnly?: boolean;
+  onLeg?: (leg: NativeProtectionLeg, verified: boolean) => void;
   onRetainedStop?: (coverage: { symbol:string; side:string; positionUid:string; quantity:number;
     orderId:string; actual:number; target:number }) => void;
 };
@@ -294,6 +300,33 @@ type ProtectionOptions = {
 /** 每个交易所聚合方向使用全平灾难保护，逻辑仓的更紧退出由本地监控管理。 */
 export function ensureNativeProtection(db: Client, client: IExchangeClient, options?: ProtectionOptions): Promise<void> {
   return runNativeProtectionCheck(db,client,undefined,options);
+}
+
+/** One maintenance pass, scoped to the caller's exact fill. An account-level
+ * exception or a missing/ambiguous leg is never evidence of a failed stop. */
+export async function ensureNativeProtectionForLeg(db: Client, client: IExchangeClient,
+    leg: NativeProtectionLeg, options: Pick<ProtectionOptions,"stopOnly"|"onRetainedStop"> = {}) {
+  const results: boolean[] = [];
+  let error: unknown;
+  try {
+    await ensureNativeProtection(db, client, { ...options, onLeg: (seen, verified) => {
+      if (seen.environment === leg.environment && seen.symbol === leg.symbol && seen.side === leg.side &&
+          seen.positionUid === leg.positionUid && seen.entryId === leg.entryId && seen.quantity === leg.quantity)
+        results.push(verified);
+    }});
+  } catch (cause) { error = cause; }
+  // An adapter without stop support cannot protect a new fill. Bind even
+  // this pre-snapshot failure to the exact durable owner before escalating.
+  if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.cancelProtectiveStop) {
+    const local = await db.execute({sql:`SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=?
+      AND exchange=? AND symbol=? AND side=? AND quantity=?`,args:[leg.positionUid,leg.entryId,
+      quantEnvironment().exchange,leg.symbol,leg.side,leg.quantity]});
+    if (local.rows.length === 1) results.push(false);
+  }
+  const status = quantEnvironment().id !== leg.environment || !leg.entryId || !leg.positionUid ||
+    !Number.isFinite(leg.quantity) || leg.quantity <= 0 || results.length !== 1 ? "unknown" :
+    results[0] ? "verified" : "failed";
+  return { status, error } as const;
 }
 
 type OpeningProtection = { contract: string; side: "long" | "short"; quantity: number; stopPrice: number; portfolioId?: string };
@@ -321,7 +354,7 @@ export function runNativeProtectionCheck(db:Client,client:IExchangeClient|(()=>I
 }
 
 async function syncNativeProtection(db: Client, client: IExchangeClient, opening?: OpeningProtection,
-    {stopOnly = false, onRetainedStop}: ProtectionOptions = {}): Promise<void> {
+    {stopOnly = false, onRetainedStop, onLeg}: ProtectionOptions = {}): Promise<void> {
   if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.cancelProtectiveStop) throw new Error("交易所未实现原生止损完整参数核验");
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
@@ -489,6 +522,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     let wroteExchange = false;
     let flatAfterTrigger = false;
     let coverageAtRisk = false;
+    let readUnavailable = false;
     const readWithTransientRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
       try {
         return await fn();
@@ -841,14 +875,24 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         ? new Error(error.message)
         : error;
       const failure=new NativeProtectionError("sync_position",contract,classifiedCause);
+      readUnavailable = failure.kind === "exchange_read_unavailable";
       await failed(`${contract}:${side}`, failure);
-      if (!opening && environment.startsWith("binance:") && !verifiedStop &&
+      if (!opening && environment.startsWith("binance:") && !readUnavailable && !verifiedStop &&
           (coverageAtRisk || error instanceof MissingProtectionReceipt || missingBinanceStop(error))) {
         try { await requestNativeReduction(db, client, environment, contract, side); }
         catch (cause) { await failed("reduction", new NativeProtectionError("reduction", contract, cause)); }
       }
       try { await recordQuantProtection(db, checkedRows, { contract, side, startedAt, error: failure.message }); }
       catch (auditError) { await failed(`${contract}:${side}:audit`, new NativeProtectionError("protection_audit",contract,auditError)); }
+    } finally {
+      const owner = checkedRows[0];
+      if (onLeg && !opening && !flatAfterTrigger && (!readUnavailable || verifiedStop) && checkedRows.length === 1 &&
+          owner.position_uid && owner.entry_order_id && owner.exchange === quantEnvironment().exchange &&
+          !isExternalObserveOnlyPosition(owner) && Number(owner.quantity) === Math.abs(size) &&
+          (side === "long" ? size > 0 : size < 0)) {
+        onLeg({environment, symbol, side, positionUid:String(owner.position_uid),
+          entryId:String(owner.entry_order_id), quantity:Math.abs(size)}, Boolean(verifiedStop));
+      }
     }
   }
   if (opening) {

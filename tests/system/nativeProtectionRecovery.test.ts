@@ -338,11 +338,12 @@ async function emergencyRestart(url: string, exchange: string) {
       args:[side,exchange,side,"entry-"+side,side==="long"?90:110]});
   }
   let qty = 3, shortQty = 3, open = false;
+  let ordinary: unknown[] = [], conditional: unknown[] = [];
   const client:any = {
     getPositions: async () => [{contract:"BTC_USDT",size:qty,positionSide:"LONG"},
       {contract:"BTC_USDT",size:-shortQty,positionSide:"SHORT"},{contract:"ETH_USDT",size:2,positionSide:"LONG"}],
-    getOpenOrders: async () => open ? [{reduceOnly:true}] : [],
-    getOpenConditionalOrders: async () => [],
+    getOpenOrders: async () => open ? [{reduceOnly:true}] : ordinary,
+    getOpenConditionalOrders: async () => conditional,
   };
   let attempts = 0;
   const now=new Date().toISOString();
@@ -352,12 +353,10 @@ async function emergencyRestart(url: string, exchange: string) {
       const stored = (await db.execute("SELECT value FROM system_config WHERE key='safety:native_reduction:long'")).rows[0];
       assert.deepEqual(JSON.parse(String(stored.value)),{environment,contract:"BTC_USDT",symbol:"BTC",side:"long",
         positionUid:"long",entryId:"entry-long",quantity:3});
-      if (exchange==="okx") {
-        await db.execute({sql:`INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,
+      await db.execute({sql:`INSERT INTO quant_order_intents(client_order_id,environment,execution,symbol,action,
           status,request_json,context_json,created_at,updated_at) VALUES('unknown',?,'testnet','BTC','close','uncertain',
           '{}','{"position":{"position_uid":"long"}}',?,?)`,
           args:[environment,now,now]});
-      }
       attempts++;
       if (exchange === "okx") throw Error("lost receipt");
       return {success:false};
@@ -372,13 +371,9 @@ async function emergencyRestart(url: string, exchange: string) {
   process.env.TRADING_ACCOUNT_ID="other";
   await retry();
   process.env.TRADING_ACCOUNT_ID="fixture-owner";
-  open=exchange!=="okx";
   assert.equal(await retry(),false,exchange+" must retain the target across restart");
-  open=false;
-  if (exchange==="okx") {
-    await db.execute("UPDATE quant_order_intents SET status='completed',order_id='exit' WHERE client_order_id='unknown'");
-    await retry();
-  }
+  await db.execute("UPDATE quant_order_intents SET status='completed',order_id='exit' WHERE client_order_id='unknown'");
+  await retry();
   qty=1;
   await retry();
   await db.execute("UPDATE positions SET quantity=1 WHERE position_uid='long'");
@@ -389,9 +384,16 @@ async function emergencyRestart(url: string, exchange: string) {
   open=true;
   await retry();
   open=false;
+  ordinary=[{contract:"BTC_USDT",positionSide:"SHORT",size:2,is_reduce_only:true}];
+  conditional=[{contract:"BTC_USDT",side:"buy",id:"unclear"}];
+  await retry();
+  conditional=[exchange==="gate" ? {initial:{contract:"BTC_USDT",auto_size:"close_short",reduce_only:true}} :
+    exchange==="binance" ? {symbol:"BTCUSDT",positionSide:"SHORT",side:"BUY",closePosition:true} :
+      {instId:"BTC-USDT-SWAP",posSide:"short",side:"buy",closeFraction:"1"}];
   assert.deepEqual(calls,[]);
   await retry();
   assert.deepEqual(calls,["long"]);
+  ordinary=[]; conditional=[];
   await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"short",positionUid:"short",
     quantity:3,haltReason:"native_stop_failed:BTC",maxRetries:0,allowEmergencyClose:false});
   const dual:string[]=[];

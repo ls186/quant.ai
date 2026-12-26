@@ -114,7 +114,7 @@ import {
 } from "../../config/marketGateProfile";
 import { getQuantoMultiplier } from "../../utils/contractUtils";
 import { writeRejectionAudit } from "../../utils/auditUtils";
-import { alignOrderPrice, confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder } from "../../utils/orderUtils";
+import { alignOrderPrice, confirmTerminalOrder, contractNumber, floorOrderQuantity, mapExchangeOrderStatus, meetsMinimumNotional, toTradeDbStatus, readContractQuantityRules, parseFilledOrder, subtractOrderQuantity } from "../../utils/orderUtils";
 import { getReentryCooldownMinutes } from "../../utils/reentryCooldown";
 import { getExchangePositionSide } from "../../utils/logicalPositionMonitorUtils";
 import { validateExchangePositions, clearClosedPositionAuxState, resetPyramidLayerIfNeeded, syncPositionRecordFromExchange } from "../../utils/positionStateUtils";
@@ -5529,7 +5529,7 @@ export const closePositionTool = createTool({
 
       // 原生止损/止盈单清理由下方 ensureNativeProtection / syncNativeTakeProfitForContract 统一负责。
       // 残仓由下一轮风控通过完整下单、成交确认和记账流程重试。
-      const remainingLogicalQuantity = Math.max(0, quantity - actualCloseSize);
+      const remainingLogicalQuantity = Math.max(0, subtractOrderQuantity(quantity, actualCloseSize));
       const completedSettlement = ownedSettlement ?? legacySettlement;
       const syncedPosition = completedSettlement ? { status: completedSettlement.remaining > 0 ? "open" as const : "closed" as const,
         quantity: completedSettlement.remaining, side } : targetPosition
