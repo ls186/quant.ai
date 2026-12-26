@@ -721,11 +721,22 @@ async function reconcileAdditionReceipt(
 	const intentId=String(row.intent_id || receipt.intentId || "");
 	if (!uid || !intentId || (receipt.intentId && receipt.intentId!==intentId)) return;
 	const result=await additionEvidence(db,env,uid,intentId);
+	const environment=quantEnvironment();
+	if (environment.id!==env || row.intent_id!==intentId) return;
+	if (result?.status==="unfilled") {
+		if (result.fill || !result.orderId || (receipt.orderId && receipt.orderId!==result.orderId) ||
+			receipt.state==="filled" || (receipt.quantity!=null && receipt.quantity!==0)) return;
+		await portfolioAdditionLedger(db,{symbol:String(result.symbol),clientOrderId:intentId},environment,uid,"unfilled");
+		const protectionCheckedAt=Date.now();
+		const holding=await protectedHolding(uid);
+		if (!holding || holding.symbol!==result.symbol || holding.side!==result.side) return;
+		await settleVerifiedAction(db,env,row,JSON.stringify({intentId,orderId:result.orderId,quantity:0,
+			reasonCode:"unfilled",protectionCheckedAt,stopPrice:holding.stop}),true);
+		return;
+	}
 	if (result?.status!=="completed" || !result.fill || !(result.stop>0) ||
 		(receipt.orderId && String(receipt.orderId)!==result.fill.orderId) ||
 		(receipt.quantity!=null && Number(receipt.quantity)!==result.fill.quantity)) return;
-	const environment=quantEnvironment();
-	if (environment.id!==env || row.intent_id!==intentId) return;
 	await portfolioAdditionLedger(db,{symbol:String(result.symbol),clientOrderId:intentId},environment,uid);
 	const protectionCheckedAt=Date.now();
 	const holding=await protectedHolding(uid);
@@ -735,19 +746,19 @@ async function reconcileAdditionReceipt(
 		stopPrice:holding.stop,protectionCheckedAt,reasonCode:undefined}));
 }
 
-async function settleVerifiedAction(db:Client,env:string,row:Record<string,unknown>,evidence:string) {
+async function settleVerifiedAction(db:Client,env:string,row:Record<string,unknown>,evidence:string,unfilled=false) {
 	const cycle=String(row.cycle_id),target=String(row.target);
 	const now=Date.now();
 	await db.batch([{
-		sql: `UPDATE ai_portfolio_actions SET status='settled',receipt=?,updated=?
+		sql: `UPDATE ai_portfolio_actions SET status=?,receipt=?,updated=?
 		      WHERE cycle_id=? AND target=? AND status=? AND intent_id IS ? AND receipt IS ?`,
-		args:[evidence,now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id),
+		args:[unfilled?"rejected":"settled",evidence,now,cycle,target,String(row.status),row.intent_id == null ? null : String(row.intent_id),
 			row.receipt == null ? null : String(row.receipt)],
 	},{
-		sql: `UPDATE ai_portfolio_cycles SET status='reviewed',updated=?
+		sql: `UPDATE ai_portfolio_cycles SET status=?,updated=?
 		      WHERE id=? AND environment=? AND status='check_required' AND changes()=1
 		      AND NOT EXISTS (SELECT 1 FROM ai_portfolio_actions WHERE cycle_id=?
-		          AND status IN ('submitting','check_required','rejected','uncertain','failed'))`,
-		args:[now,cycle,env,cycle],
+		          AND (status IN ('submitting','check_required','uncertain') OR (?=0 AND status IN ('rejected','failed'))))`,
+		args:[unfilled?"failed":"reviewed",now,cycle,env,cycle,Number(unfilled)],
 	}], "write");
 }

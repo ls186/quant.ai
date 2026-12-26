@@ -12,14 +12,14 @@ import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycl
 import { quantEnvironment } from "../quant/environment";
 import { captureTradeExecutionState } from "../utils/tradeExecutionLock";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { canRecoverOperationalHalt, isReconciledHaltRecoveryEnabled, operationalRecoveryProof } from "./operationalHaltPolicy";
+import { assertRecoveryBinding, canRecoverOperationalHalt, isReconciledHaltRecoveryEnabled, operationalRecoveryProof } from "./operationalHaltPolicy";
 import { readTokenizedStockExecutionOwnership } from "./tokenizedStockOrderOwnership";
 import { reconciliationRead } from "./exchangeReadFailure";
 
 type Reader = Pick<Client, "execute">;
 type RequiredStop = { contract: string; side: "long" | "short"; price: number; id: string };
 export type ProtectedRecoveryClient = Pick<IExchangeClient, "getPositions" | "getFuturesAccount"> &
-  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo" | "amendProtectiveStop">>;
+  Partial<Pick<IExchangeClient, "getPendingOrderRisk" | "getProtectiveStop" | "getContractInfo" | "amendProtectiveStop" | "getExecutionFills">>;
 
 export const PROTECTED_HALT_RECOVERY_PHRASE = "保留已保护持仓解除熔断";
 
@@ -349,7 +349,8 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   const execution = captureTradeExecutionState();
   if (execution.busySymbols.size) throw new Error("交易执行中，等待下一轮自动恢复核验");
   await assertNoPending(db);
-  const accountingBefore = operational ? await operationalRecoveryProof(db,halt) : undefined;
+  if (!operational) await assertRecoveryBinding(db);
+  const accountingBefore = operational ? await operationalRecoveryProof(db,halt,client) : undefined;
   const before = await localSnapshot(db);
   const allRemotePositions = remoteSnapshot(await client.getPositions(2, { forceRefresh: true }));
   if (!allRemotePositions.length && !operational) throw new Error("持仓已变化，等待下一轮空仓恢复核验");
@@ -453,6 +454,7 @@ export async function recoverProtectedReadHalt(db: Client, client: ProtectedReco
   const tx = await db.transaction("write");
   try {
     await assertNoPending(tx);
+    if (!operational) await assertRecoveryBinding(tx);
     if (operational && !await isReconciledHaltRecoveryEnabled(tx))
       throw new Error("技术性熔断自动恢复已关闭，保留熔断");
     if (operational && await operationalRecoveryProof(tx,halt) !== accountingBefore)

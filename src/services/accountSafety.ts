@@ -123,12 +123,17 @@ export async function clearAccountHaltAfterReconciliation(db: Client, client: {
   const lastTokenized = await readTokenizedStockExecutionOwnership(db, quantEnvironment().id);
   if (lastTokenized.pending.length || lastTokenized.positions.length || lastTokenized.legacyUnattributed)
     throw new Error("美股代币合约状态在核验期间发生变化，不能解除账户熔断");
-  const failureGuard = automaticFailureValue === undefined ? "" : " AND EXISTS (SELECT 1 FROM system_config WHERE key='safety:native_protection_failure' AND value=?)";
+  const failureGuard = automaticFailureValue === undefined ? "" : ` AND EXISTS (SELECT 1 FROM system_config WHERE key='safety:native_protection_failure' AND value=?)
+    AND NOT EXISTS (SELECT 1 FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment')
+      AND (json_extract(value,'$.id') IS NOT ? OR json_extract(value,'$.exchange') IS NOT ?
+        OR json_extract(value,'$.network') IS NOT ? OR json_extract(value,'$.account') IS NOT ?))`;
+  const env = quantEnvironment();
+  const bindingArgs = automaticFailureValue === undefined ? [] : [env.id,env.exchange,env.network,env.account];
   const guardArgs = automaticFailureValue === undefined ? [] : [automaticFailureValue];
   await checkExecutionOwner(db, originalHalt.environment);
   const results = await db.batch([
-    {sql: "INSERT INTO system_config(key,value,updated_at) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?" + failureGuard + ") ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", args:["safety:last_account_halt_reset",JSON.stringify({previousHalt:originalHalt,reconciledAt:new Date().toISOString(),positions:0,regularOrders:0,conditionalOrders:0,mode:automaticFailureValue === undefined ? "manual" : "automatic_transient_read"}),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs]},
-    {sql:"DELETE FROM system_config WHERE key=? AND value=?" + failureGuard,args:[ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs]}
+    {sql: "INSERT INTO system_config(key,value,updated_at) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?" + failureGuard + ") ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", args:["safety:last_account_halt_reset",JSON.stringify({previousHalt:originalHalt,reconciledAt:new Date().toISOString(),positions:0,regularOrders:0,conditionalOrders:0,mode:automaticFailureValue === undefined ? "manual" : "automatic_transient_read"}),new Date().toISOString(),ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs,...bindingArgs]},
+    {sql:"DELETE FROM system_config WHERE key=? AND value=?" + failureGuard,args:[ACCOUNT_HALT_KEY,JSON.stringify(originalHalt),...guardArgs,...bindingArgs]}
   ], "write");
   if (results[1].rowsAffected !== 1) throw new Error("熔断状态在核验期间发生变化，未解除");
 }

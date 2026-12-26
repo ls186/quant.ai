@@ -3,6 +3,8 @@ import type { AccountHalt } from "./accountSafety";
 import { quantEnvironment } from "../quant/environment";
 import { proveOpeningFills } from "../quant/openFillProof";
 import { effectiveLocalStopPrice } from "../quant/softStop";
+import type { IExchangeClient } from "./exchangeClient";
+import { assertPoolMembersUnchanged, checkedPoolFills, newPoolFills, poolNear, poolPositions } from "../quant/positionPoolProof";
 import { getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { createHash } from "node:crypto";
 
@@ -30,15 +32,28 @@ export function canRecoverOperationalHalt(halt: AccountHalt) {
 }
 
 /** A completed recovery after the incident plus immutable execution evidence is required. */
-export async function operationalRecoveryProof(db: Pick<Client,"execute">, halt: AccountHalt): Promise<string> {
+export async function operationalRecoveryProof(db: Pick<Client,"execute">, halt: AccountHalt,
+    client?: Partial<Pick<IExchangeClient,"getExecutionFills">>): Promise<string> {
+  await assertRecoveryBinding(db);
   const reasons=halt.recoveryReasons || [halt.reason];
   if (!Array.isArray(reasons) || !reasons.length || !reasons.includes(halt.reason) || reasons.length>16)
     throw new Error("技术性熔断原因记录不完整");
   const proofs=[];
-  for (const reason of reasons) proofs.push(await recoveryProofForReason(db,{...halt,reason}));
+  for (const reason of reasons) proofs.push(await recoveryProofForReason(db,{...halt,reason},client));
   return JSON.stringify(proofs);
 }
-async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountHalt): Promise<string> {
+export async function assertRecoveryBinding(db: Pick<Client,"execute">) {
+  const environment = quantEnvironment();
+  const bindings = await db.execute("SELECT value FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment')");
+  for (const row of bindings.rows) {
+    const stored = JSON.parse(String(row.value));
+    if (stored?.id !== environment.id || stored.exchange !== environment.exchange ||
+        stored.network !== environment.network || stored.account !== environment.account)
+      throw Error("当前账户与执行库绑定不一致，禁止自动解除熔断");
+  }
+}
+async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountHalt,
+    client?: Partial<Pick<IExchangeClient,"getExecutionFills">>): Promise<string> {
   const target=operationalHaltTarget(halt.reason);
   if (!target || !canRecoverOperationalHalt(halt)) throw new Error("此熔断不支持已对账自动恢复");
   const environment=quantEnvironment();
@@ -54,9 +69,40 @@ async function recoveryProofForReason(db: Pick<Client,"execute">, halt: AccountH
   const orders=(await db.execute({sql:`SELECT client_order_id,order_id,action,status,environment,execution,updated_at,context_json,request_json FROM quant_order_intents
     WHERE environment=? AND symbol=? ORDER BY client_order_id`,args:[environment.id,target.symbol]})).rows;
   const exact = target.clientOrderId && orders.find(row => row.client_order_id === target.clientOrderId);
-  if (target.clientOrderId && (halt.reason.startsWith("portfolio_add:") ||
-      (halt.reason.startsWith("unknown_add_order:") && exact && JSON.parse(String(exact.context_json)).positionAddition?.reason === "portfolio_add")))
-    return portfolioAdditionProof(db, halt, {symbol:target.symbol,clientOrderId:target.clientOrderId}, environment);
+  if (target.clientOrderId && /^(portfolio_add|unknown_add_order|add_accounting_failed):/.test(halt.reason)) {
+    const identity = {symbol:target.symbol,clientOrderId:target.clientOrderId};
+    const portfolio = exact && JSON.parse(String(exact.context_json)).positionAddition?.reason === "portfolio_add";
+    if (halt.reason.startsWith("portfolio_add:") || (portfolio && exact && exact.status !== "unfilled"))
+      return portfolioAdditionProof(db, halt, identity, environment);
+    const proof = await additionLedger(db,identity,environment,Date.parse(halt.triggeredAt));
+    if (proof.ledger.order.status === "unfilled") {
+      if (!halt.reason.startsWith("unknown_add_order:")) throw Error("加仓入账故障不能凭零成交解除");
+      if (portfolio) {
+        const {rows} = await db.execute({sql:`SELECT a.*,c.environment FROM ai_portfolio_actions a
+          JOIN ai_portfolio_cycles c ON c.id=a.cycle_id WHERE a.intent_id=?`,args:[identity.clientOrderId]});
+        const action = rows[0];
+        const receipt = JSON.parse(String(action?.receipt ?? "null"));
+        if (rows.length !== 1 || action.environment !== environment.id || action.action !== "add" ||
+            action.target !== "position:"+proof.position.position_uid || action.status !== "rejected" ||
+            receipt?.reasonCode !== "unfilled" || receipt.intentId !== identity.clientOrderId ||
+            receipt.orderId !== proof.ledger.order.order_id || receipt.quantity !== 0 ||
+            !(receipt.protectionCheckedAt >= Date.parse(halt.triggeredAt) && receipt.protectionCheckedAt <= Number(action.updated)))
+          throw Error("组合加仓缺少本次零成交保护复核回执");
+        Object.assign(proof,{action});
+      }
+      // Only the first pass performs exchange reads. The commit transaction
+      // rechecks the same frozen pool, terminal observation and local ledger.
+      if (client) {
+        if (!client.getExecutionFills) throw Error("缺少加仓零成交复核能力");
+        const pool = proof.plan.pool, endTime = Date.now();
+        const fills = await client.getExecutionFills(proof.ledger.final.contract,{startTime:pool.startTime,endTime});
+        if (fills.some(fill => fill.orderId === proof.ledger.order.order_id) ||
+            newPoolFills(pool,checkedPoolFills(fills,pool.symbol,pool.side,pool.startTime,endTime)).length)
+          throw Error("加仓零成交与交易所逐笔成交冲突");
+      }
+    }
+    return JSON.stringify(proof);
+  }
   if (exact && !(exact.status==='unfilled' && exact.order_id===null) && JSON.parse(String(exact.context_json)).legacyClose)
     return legacyCloseRecoveryProof(db, halt, {symbol: target.symbol, clientOrderId: String(exact.client_order_id)}, exact);
   const completed=orders.filter(row=>row.status==="completed" && row.execution===environment.network &&
@@ -225,31 +271,57 @@ async function openingLedger(db: Pick<Client,"execute">,
 // A portfolio add can finish accounting before the subsequent book read fails.
 // The post-halt evidence is the verified action, never a rewritten order timestamp.
 export async function portfolioAdditionLedger(db: Pick<Client,"execute">, target: {symbol:string;clientOrderId:string},
-    environment: ReturnType<typeof quantEnvironment>, uid: string) {
-  const ledger = await openingLedger(db, target, environment, 0);
-  const {order,final,fills,trades} = ledger;
-  const {position,positionAddition:plan} = JSON.parse(String(order.context_json));
-  const request = JSON.parse(String(order.request_json));
-  const trade = trades[0];
-  if (!uid || order.status !== "completed" || plan?.reason !== "portfolio_add" || plan.pool?.environment?.id !== environment.id ||
-      position?.position_uid !== uid || position.symbol !== target.symbol || position.exchange !== environment.exchange ||
-      !["long","short"].includes(position.side) || request.clientOrderId !== target.clientOrderId ||
-      request.contract !== final.contract || request.reduceOnly || !Number.isFinite(request.size) ||
-      Math.sign(request.size) !== (position.side === "long" ? 1 : -1) || Math.abs(request.size-final.size)>Math.abs(final.size)*1e-10 ||
-      trades.length !== 1 || trade.position_uid !== uid || trade.side !== position.side ||
-      !Number.isFinite(plan.tightenStopLoss) || !(plan.tightenStopLoss > 0))
+    environment: ReturnType<typeof quantEnvironment>, uid: string, expected: "completed"|"unfilled" = "completed") {
+  await assertRecoveryBinding(db);
+  const proof = await additionLedger(db,target,environment,0);
+  const {plan,position,ledger} = proof;
+  if (!uid || ledger.order.status !== expected || plan.reason !== "portfolio_add" || position.position_uid !== uid ||
+      !Number.isFinite(plan.tightenStopLoss) || !(plan.tightenStopLoss! > 0))
     throw Error("组合加仓订单、持仓归属或止损目标不一致");
+  return {...proof,trade:ledger.trades[0],stop:plan.tightenStopLoss!};
+}
+
+async function additionLedger(db: Pick<Client,"execute">, target: {symbol:string;clientOrderId:string},
+    environment: ReturnType<typeof quantEnvironment>, completedSince: number) {
+  const ledger = await openingLedger(db, target, environment, completedSince);
+  const {order,final,fills,trades} = ledger;
+  const context = JSON.parse(String(order.context_json));
+  const request = JSON.parse(String(order.request_json));
+  const {validatePositionAddition} = await import("../quant/positionAddition");
+  const {plan,position,member} = validatePositionAddition(context,request,environment.id,target.symbol);
+  const uid = member.positionUid;
+  const locals = await poolPositions(db,target.symbol,plan.pool.side);
+  const local = locals.find(row => row.position_uid === uid);
+  if (request.clientOrderId !== target.clientOrderId || request.contract !== final.contract ||
+      !poolNear(request.size,final.size) || !local || local.entry_order_id !== member.entryOrderId ||
+      local.exchange !== environment.exchange || member.entryOrderId === order.order_id)
+    throw Error("加仓委托、回执或原始持仓归属不一致");
+  const proof = {ledger,position,plan,locals};
+  if (order.status === "unfilled") {
+    if (trades.length) throw Error("零成交加仓存在冲突流水");
+    assertPoolMembersUnchanged(plan.pool,locals);
+    return proof;
+  }
+  const trade = trades[0];
+  if (trades.length !== 1 || trade.position_uid !== uid || trade.side !== plan.pool.side ||
+      trade.risk_profile !== member.riskProfile || trade.time_horizon !== member.timeHorizon ||
+      !poolNear(Number(trade.leverage),member.leverage)) throw Error("加仓成交账本归属不一致");
   const entry = proveOpeningFills(fills.map(row => {
     const fill = JSON.parse(String(row.payload));
-    if (row.position_uid !== uid || row.fill_id !== fill.id || row.timestamp !== fill.timestamp || fill.orderId !== order.order_id)
-      throw Error("组合加仓逐笔成交归属不一致");
+    if (row.position_uid !== uid || row.fill_id !== fill.id || row.timestamp !== fill.timestamp ||
+        row.risk_profile !== member.riskProfile || fill.orderId !== order.order_id)
+      throw Error("加仓逐笔成交归属不一致");
     return fill;
-  }), {orderId:final.orderId,contract:final.contract,side:position.side,filledSize:final.filledSize,
+  }), {orderId:final.orderId,contract:final.contract,side:plan.pool.side,filledSize:final.filledSize,
        startTime:plan.pool.startTime,endTime:Date.parse(String(order.updated_at))});
   if (trade.timestamp !== entry.openedAt || trade.fee == null ||
       !(Math.abs(Number(trade.price)-entry.price) <= entry.price*1e-8) || !(Math.abs(Number(trade.fee)-entry.fee) <= 1e-8))
-    throw Error("组合加仓成交价格、时间或费用与账本不一致");
-  return {ledger,trade,position,stop:plan.tightenStopLoss};
+    throw Error("加仓成交价格、时间或费用与账本不一致");
+  const quantity = member.quantity + entry.quantity;
+  if (!poolNear(Number(local.quantity),quantity) ||
+      !poolNear(Number(local.entry_price),(member.quantity*member.entryPrice+entry.quantity*entry.price)/quantity))
+    throw Error("加仓后的持仓数量或均价与成交不一致");
+  return proof;
 }
 
 async function portfolioAdditionProof(db: Pick<Client,"execute">, halt: AccountHalt,
@@ -276,7 +348,7 @@ async function portfolioAdditionProof(db: Pick<Client,"execute">, halt: AccountH
       receipt.fee !== trade.fee || !sufficient(receipt.stopPrice) || !Number.isSafeInteger(checkedAt) ||
       !(checkedAt >= Math.max(since, Date.parse(String(ledger.order.updated_at))) && checkedAt <= Number(action.updated)) ||
       locals.length !== 1 || local.symbol !== target.symbol || local.exchange !== environment.exchange || local.side !== position.side ||
-      local.entry_order_id !== position.entry_order_id || !sufficient(effectiveLocalStopPrice(position.side,Number(local.stop_loss),local.intent_note)))
+      local.entry_order_id !== position.entry_order_id || !sufficient(effectiveLocalStopPrice(position.side as "long"|"short",Number(local.stop_loss),local.intent_note)))
     throw Error("组合加仓保护回执与持仓或成交不一致");
   return JSON.stringify({ledger,action,local});
 }

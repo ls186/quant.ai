@@ -31,7 +31,7 @@ Object.assign(process.env, {
 	BINANCE_API_SECRET: "offline",
 });
 
-async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfolio" | "wrong", restart: boolean) {
+async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfolio" | "wrong" | "zero" | "portfolioZero", restart: boolean) {
 	const folder = mkdtempSync(join(tmpdir(), "receipts-"));
 	const connect = () => createClient({ url: "file:" + join(folder, "test.db").replaceAll("\\", "/") });
 	let db = connect();
@@ -128,7 +128,7 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 		assert.equal(position.stop_loss, 95);
 		assert.equal(position.quantity, 2);
 		const pool = await freezePositionPoolSnapshot(db, client, [position]);
-		const portfolio = mode === "portfolio";
+		const portfolio = mode === "portfolio" || mode === "portfolioZero";
 		const add = await prepareQuantOrder(db, {
 			...common,
 			action: "open",
@@ -146,11 +146,13 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 				},
 			},
 		});
-		order = { ...order, id: "102", size: 2, filled: 1 };
+		const zero = mode === "zero" || mode === "portfolioZero";
+		order = { ...order, id: "102", size: 2, filled: zero ? 0 : 1, status: zero ? "cancelled" : "finished" };
 
 		await submitQuantOrder(db, client, add);
-		remaining = 3;
-		fills.push({ ...entry, id: "02", orderId: "102", quantity: 1, fee: 0.05, timestamp: Date.now() });
+		remaining = zero ? 2 : 3;
+		const added = { ...entry, id: "02", orderId: "102", quantity: 1, fee: 0.05, timestamp: Date.now() };
+		if (!zero) fills.push(added);
 		await db.execute(`INSERT INTO positions(position_uid,exchange,symbol,quantity,entry_price,current_price,liquidation_price,
     unrealized_pnl,leverage,side,stop_loss,entry_order_id,opened_at,source,opened_strategy)
     SELECT 'healthy','binance','ETH',1,100,100,0,0,2,'long',95,'healthy-order',opened_at,source,opened_strategy FROM positions WHERE symbol='BTC'`);
@@ -189,21 +191,24 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 		if (restart) {
 			db.close();
 			db = connect();
-			if (mode === "wrong") {
-				client.getOrder = async () => ({ ...order, clientOrderId: id });
+			if (mode === "wrong" || zero) {
+				client.getOrder = async () => {
+					if (zero) throw new ExchangeReadUnavailableError("timeout");
+					return { ...order, clientOrderId: id };
+				};
 				for (let i = 0; i < 2; i++) {
 					const [result] = await recoverQuantOrders(db, client);
 					assert.equal(result.status, "uncertain");
-					assert.match(result.reason!, /客户端标识不一致/);
+					assert.match(result.reason!, zero ? /timeout/ : /客户端标识不一致/);
 					assert.equal(await count(), 1);
 					assert.equal(submits, 2);
 					assert.equal((await getAccountHalt(db))?.reason, "unknown_add_order:BTC:" + add);
 					db.close();
 					db = connect();
 				}
-				return;
+				client.getOrder = async () => ({ ...order, clientOrderId: add });
 			}
-			await recover();
+			await recover(zero ? "unfilled" : "completed");
 		} else {
 			const terminal = await confirmQuantOrder(db, client, add);
 			const intent = (await pendingQuantOrders(db))[0];
@@ -222,8 +227,8 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 				args: ["position:" + position.position_uid, add],
 			});
 			await new Promise((resolve) => setTimeout(resolve, 5));
-			const halt = await latchAccountHalt(db, "portfolio_add:BTC:" + add);
-			assert.ok(
+			const halt = zero ? (await getAccountHalt(db))! : await latchAccountHalt(db, "portfolio_add:BTC:" + add);
+			if (!zero) assert.ok(
 				Date.parse(
 					String(
 						(await db.execute("SELECT updated_at FROM quant_order_intents WHERE order_id='102'")).rows[0]
@@ -250,7 +255,11 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			await retryNativeReductions(db, client, async (leg) => closed.push(leg.positionUid));
 			assert.deepEqual(closed, mode === "missing" ? [position.position_uid] : []);
 			assert.equal(writes, mode === "write" ? 1 : 0);
-			if (portfolio) {
+			if (portfolio && zero) {
+				await reconcilePendingPortfolioExits(db, client);
+				assert.equal((await db.execute("SELECT status FROM ai_portfolio_actions")).rows[0].status,"rejected");
+			}
+			if (portfolio && !zero) {
 				await reconcilePendingPortfolioExits(db, client);
 				const next = await operationalRecoveryProof(db, halt);
 				if (proof) assert.equal(next, proof);
@@ -283,6 +292,31 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 						tx.close();
 					}
 				}
+			} else if (mode === "wrong" || zero) {
+				await operationalRecoveryProof(db, halt);
+				const defects = zero ? [
+					"UPDATE positions SET quantity=3 WHERE symbol='BTC'",
+					"UPDATE positions SET entry_order_id='other' WHERE symbol='BTC'",
+					"UPDATE trades SET order_id='102' WHERE order_id='101'",
+					"INSERT INTO quant_exchange_fills SELECT environment,contract,'extra',position_uid,'102',payload,timestamp,risk_profile,type,pnl FROM quant_exchange_fills WHERE order_id='101'",
+				] : [
+					"UPDATE trades SET position_uid='healthy' WHERE order_id='102'",
+					"UPDATE trades SET quantity=88 WHERE order_id='102'",
+					"UPDATE trades SET side='short' WHERE order_id='102'",
+					"UPDATE quant_exchange_fills SET position_uid='healthy' WHERE order_id='102'",
+					"UPDATE quant_exchange_fills SET payload=json_set(payload,'$.side','sell') WHERE order_id='102'",
+					"DELETE FROM quant_exchange_fills WHERE order_id='102'",
+				];
+				defects.push("DELETE FROM quant_order_observations WHERE client_order_id=(SELECT client_order_id FROM quant_order_intents WHERE order_id='102')");
+				for (const sql of defects) {
+					const tx = await db.transaction("write");
+					try {
+						for (const trigger of ["quant_fills_no_update","quant_fills_no_delete","quant_order_observations_no_delete"])
+							await tx.execute("DROP TRIGGER " + trigger);
+						await tx.execute(sql);
+						await assert.rejects(operationalRecoveryProof(tx, halt), sql);
+					} finally { await tx.rollback(); tx.close(); }
+				}
 			} else if (mode === "429" || mode === "timeout") {
 				assert.equal(outages, 1);
 				const diagnostic = (
@@ -301,7 +335,7 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 					);
 			}
 		}
-		if (portfolio || mode === "429" || mode === "timeout") {
+		if (portfolio || mode === "429" || mode === "timeout" || mode === "wrong" || zero) {
 			client.getFuturesAccount = async () => ({ total: 5000, unrealisedPnl: 0 });
 			await ensureNativeProtection(db, client);
 			client.placeProtectiveStop = client.cancelProtectiveStop = async () =>
@@ -310,16 +344,38 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			assert.ok(await getAccountHalt(db));
 			client.getPendingOrderRisk = async () =>
 				positions.map(({ contract }: any) => ({ contract, id: "stop-1", kind: "conditional", reduceOnly: true }));
+			const retry = () => recoverTransientReadHalt(db, client, Date.now() + 120000);
+			const halt = await getAccountHalt(db);
+			await db.execute({sql:"INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES('quant:execution_environment',?,datetime('now'))",
+				args:[JSON.stringify({...env,id:env.id+"-other",account:"other"})]});
+			assert.equal(await retry().catch(() => false),false);
+			await db.execute({sql:"UPDATE system_config SET value=? WHERE key='quant:execution_environment'",args:[JSON.stringify(env)]});
+			if (zero) {
+				fills.push(added);
+				await assert.rejects(retry(),/逐笔成交冲突/);
+				fills.pop();
+				positions[0].size="3";
+				await assert.rejects(retry(),/数量/);
+				positions[0].size="2";
+			}
+			if (mode === "wrong") {
+				await db.execute("UPDATE trades SET position_uid='healthy',side='short',quantity=88 WHERE order_id='102'");
+				await assert.rejects(retry(),/入账数量/);
+				await db.execute({sql:"UPDATE trades SET position_uid=?,side='long',quantity=1 WHERE order_id='102'",args:[position.position_uid]});
+			}
+			assert.deepEqual(await getAccountHalt(db),halt);
 			assert.equal(await recoverTransientReadHalt(db, client, Date.now() + 120000), true);
 			assert.equal(await getAccountHalt(db), null);
 		}
 		assert.equal(submits, 2);
-		assert.equal(await count(), 2);
+		assert.equal(await count(), zero ? 1 : 2);
 	} finally {
 		db.close();
 	}
 }
 await exercise("wrong", true);
+await exercise("zero", true);
+await exercise("portfolioZero", true);
 for (const mode of ["429", "timeout", "missing", "write", "portfolio"] as const)
 	for (const restart of [false, true]) await exercise(mode, restart);
 console.log("PASS addition read halts, owned reduction, unknown write and portfolio recovery across two restarts");
