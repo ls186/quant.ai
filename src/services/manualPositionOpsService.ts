@@ -21,7 +21,7 @@ import { acquireAdmission } from "../portfolio/admission";
 import { initQuantStorage } from "../quant/storage";
 import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
-import { latchAccountHalt, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
+import { inspectAndApplyAccountSafety, latchAccountHalt, readEntryEvidence, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import {
   cancelRestingOrderByAdmin,
@@ -715,7 +715,9 @@ export async function previewCryptoPositionAdd(
   let availableBalance = 0;
   let equity = 0;
   try {
-    ({ available: availableBalance, equity } = await readCryptoRiskAccount(() => client.getFuturesAccount()));
+    const snapshot = await readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount()));
+    await inspectAndApplyAccountSafety(db, snapshot.account);
+    ({ available: availableBalance, equity } = snapshot);
   } catch (error) {
     if (error instanceof CryptoRiskReadError) return { success: false, allowed: false, reasonCode: error.reasonCode, message: error.message };
     throw error;

@@ -43,6 +43,20 @@ export async function getRuntimeStringUncached(key: string, def: string, db: Pic
   return String(result.rows[0]?.value ?? process.env[key] ?? def);
 }
 
+// A present but empty or malformed limit is not permission to use a higher default.
+export async function readCombinedMarginLimit(db: Pick<Client, "execute"> = dbClient): Promise<number> {
+  const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
+  const ck = runtimeKey(key);
+  let value: unknown = overrides.get(ck);
+  if (value === undefined) {
+    const { rows } = await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [ck] });
+    value = rows.length ? rows[0].value : process.env[key] ?? "0.90";
+  }
+  if (typeof value !== "string" || !/^(?:0?\.\d+|1(?:\.0+)?)$/.test(value.trim()) ||
+      !(Number(value) >= 0.1 && Number(value) <= 1)) throw Error("联合保证金上限必须为 0.1 到 1 的比例");
+  return Number(value);
+}
+
 export function invalidateRuntimeConfigCache(keys?: string[]): void {
   advanceRiskConfigRevision();
   if (!keys || keys.length === 0) {

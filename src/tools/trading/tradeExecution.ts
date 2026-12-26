@@ -102,7 +102,7 @@ import { getChinaTimeISO } from "../../utils/timeUtils";
 import { getRuntimeNumber, getRuntimeString,withRuntimeConfigSnapshot } from "../../utils/runtimeConfig";
 import { settleLegacyClose, type LegacyClosePlan } from "../../quant/legacyCloseSettlement";
 import { readTokenizedStockExecutionOwnership } from "../../services/tokenizedStockOrderOwnership";
-import { assertAccountRiskIncreaseAllowed, inspectAndApplyAccountSafety, getAccountHalt, latchAccountHalt } from "../../services/accountSafety";
+import { readEntryEvidence, assertAccountRiskIncreaseAllowed, inspectAndApplyAccountSafety, getAccountHalt, latchAccountHalt } from "../../services/accountSafety";
 import { pendingQuantOrders, prepareQuantOrder, submitQuantOrder, updateQuantOrder, type QuantOrderIntent } from "../../quant/orderJournal";
 import { confirmQuantOrder } from "../../quant/orderConfirmation";
 import { pendingNativeProtections } from "../../services/nativeProtectionJournal";
@@ -2194,7 +2194,7 @@ export async function preTradeRiskCheck(params: {
 
     const readRiskAccount = submissionAccountRead(async () => {
       recordOpenContextRequest(executionContext, "account");
-      const { account: snapshot } = await readCryptoRiskAccount(() => client.getFuturesAccount());
+      const { account: snapshot } = await readEntryEvidence(dbClient, () => readCryptoRiskAccount(() => client.getFuturesAccount()));
       if (executionContext) executionContext.accountSnapshot = snapshot;
       return snapshot;
     });
@@ -3654,7 +3654,7 @@ export const openPositionTool = createTool({
         // Account-wide orders/positions can consume margin after the initial check,
         // even when equity-based entry sizing is disabled. Recheck at beforeSend too.
         const quantBudget=quantExecutionContext.getStore();
-        const { account: freshForCross } = await readCryptoRiskAccount(readAccount);
+        const { account: freshForCross } = await readEntryEvidence(dbClient, () => readCryptoRiskAccount(readAccount));
         // Latch before any budget rejection. The final admission check after
         // position I/O still verifies ownership and halt state on this same read.
         const { halt } = await inspectAndApplyAccountSafety(dbClient, freshForCross);

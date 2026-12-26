@@ -58,6 +58,7 @@ const client = {
   placeOrder: async (request: Request) => {
     if (haltBeforeSend) await latchAccountHalt(db, "fixture_queued_account_halt", true);
     await request.beforeSend?.();
+    if (submissions === 2) assert.equal(request.reduceOnly, true);
     const id = String(++submissions);
     exchangeQuantity += request.size;
     orders.set(id, { id, request });
@@ -67,6 +68,25 @@ const client = {
 };
 
 try {
+  // A transport retry must re-read the live limit even inside one simulated millisecond.
+  let retried = false;
+  const tightened = await service.executeTokenizedStockContractOpen({ ...input, idempotencyKey: "limit-retry" }, {
+    client: {
+      ...client,
+      getFuturesAccount: async () => ({ total: "1000", unrealisedPnl: "0", available: "170" }),
+      placeOrder: async (request: Request) => {
+        await request.beforeSend!();
+        await db.execute("INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES('runtime:ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT','0.85',datetime('now'))");
+        retried = true;
+        return client.placeOrder(request);
+      },
+    },
+  });
+  assert.equal(retried, true, tightened.message);
+  assert.equal(tightened.success, false);
+  assert.match(String(tightened.message), /88.0%.*85%/);
+  assert.equal(submissions, 0);
+  await db.execute("DELETE FROM system_config WHERE key='runtime:ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT'");
   haltBeforeSend = true;
   assert.equal((await open("halted")).success, false, "halt committed inside the adapter must block send");
   assert.equal(submissions, 0);
@@ -124,7 +144,18 @@ try {
   assert.equal((await close(positionId, "close-wrong-network")).success, false);
   assert.equal(submissions, 2);
   process.env.BINANCE_USE_TESTNET = "true";
-  await latchAccountHalt(db, "fixture_close_only", true);
+  process.env.ACCOUNT_STOP_LOSS_USDT = "1001";
+  client.getFuturesAccount = async () => ({ total: "1000", unrealisedPnl: "0", available: "0" });
+  const haltedAdd = await service.executeTokenizedStockPositionAdd(
+    { positionId, marginUsdt: 10, confirmHighRisk: true, idempotencyKey: "floor-add" }, { client });
+  assert.equal(haltedAdd.success, false);
+  const reader = createClient({ url: process.env.DATABASE_URL! });
+  const halt = await (await import("../../src/services/accountSafety")).getAccountHalt(reader);
+  reader.close();
+  assert.equal(halt?.reason, "account_equity_floor_reached");
+  assert.equal(halt?.closeRequired, true);
+  assert.equal(halt?.closeScope, "account");
+  assert.equal(submissions, 2);
   await db.execute(`CREATE TRIGGER no_close_trade BEFORE INSERT ON tokenized_stock_contract_trades WHEN NEW.type='close'
     BEGIN SELECT RAISE(ABORT,'fixture: close trade write failed'); END`);
   const [failedClose, overlappingClose] = await Promise.all([close(positionId, "first-close"), close(positionId, "other-close")]);

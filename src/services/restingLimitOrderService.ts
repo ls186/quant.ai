@@ -16,7 +16,7 @@ import { createClient } from "../database/runtimeClient";
 import { createExchangeClient, getExchangeCapabilities, getExchangeType, type IExchangeClient } from "./exchangeClient";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { alignOrderPrice, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, readContractQuantityRules } from "../utils/orderUtils";
-import { assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
+import { readEntryEvidence, assertAccountRiskIncreaseAllowed, getAccountHalt, effectiveAccountSafetyMode, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type LiveAccountRisk } from "./accountSafety";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { quantEnvironment } from "../quant/environment";
 import { freezeCycleExitRisk, validateCycleExitRisk, type PositionCycleExitRisk } from "../scanner/utils/positionCycleExitRisk";
@@ -451,7 +451,7 @@ export async function placeLlmRestingLimitOrder(
     const quoteRequestedAt = Date.now();
     const [positions, { account, equity, available }, contractInfo, book] = await Promise.all([
       readCryptoRiskRows("positions", () => client.getPositions(2, { forceRefresh: true })),
-      readCryptoRiskAccount(() => client.getFuturesAccount()),
+      readEntryEvidence(db, () => readCryptoRiskAccount(() => client.getFuturesAccount())),
       client.getContractInfo(contract),
       client.getOrderBook(contract, 5),
     ]);
@@ -587,7 +587,7 @@ export async function placeLlmRestingLimitOrder(
     const exitRisk = freezeCycleExitRisk(input.riskProfile);
     const clientOrderId = approval?.id ?? `r${randomBytes(12).toString("hex")}`;
     const envId = quantEnvironment().id;
-    const actualMargin = Number((notional / leverage).toFixed(4));
+    const actualMargin = notional / leverage;
 
     const crossBudget = await assertCryptoCrossEngineRiskBudget({
       db,

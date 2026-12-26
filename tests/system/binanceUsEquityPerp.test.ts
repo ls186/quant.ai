@@ -241,8 +241,9 @@ try {
 	// (available=120 out of total=1000), a new 60U US equity margin (projected 94% > 90% cap) must fail closed.
 	const { getAccountHalt } = await import("../../src/services/accountSafety");
 	const previousFloor = process.env.ACCOUNT_STOP_LOSS_USDT;
-	for (const [floor, available] of [["0", "120"], ["1001", "120"], ["1001", "10"]]) {
+	for (const [floor, available] of [["0", "120"], ["1001", "120"], ["1001", "10"], ["0", "180"]]) {
 		process.env.ACCOUNT_STOP_LOSS_USDT = floor;
+		if (available === "180") await db.execute("INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES('runtime:ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT','0.85',datetime('now'))");
 		let reads = 0;
 		const tightClient = {
 			...execClient,
@@ -270,6 +271,10 @@ try {
 		const halt = await getAccountHalt(db);
 		if (floor === "0") {
 			assert.match(String(blockedRes.message || ""), /联合保证金占用/);
+			if (available === "180") {
+				assert.match(String(blockedRes.message), /88.0%.*85%/);
+				await db.execute("DELETE FROM system_config WHERE key='runtime:ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT'");
+			}
 			assert.equal(halt, null);
 		} else {
 			assert.equal(halt?.reason, "account_equity_floor_reached");

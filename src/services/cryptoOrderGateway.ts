@@ -249,7 +249,7 @@ export async function assertCryptoCrossEngineRiskBudget(
     };
   }
 
-  const rejection = await combinedMarginRejection(equity, available, input.requiredMarginUsdt);
+  const rejection = await combinedMarginRejection(equity, available, input.requiredMarginUsdt, input.db);
   if (rejection) return { allowed: false, reasonCode: "account_combined_margin_cap", message: rejection, metrics };
   return { allowed: true, metrics };
 }

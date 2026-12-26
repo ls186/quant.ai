@@ -40,7 +40,7 @@ import { recordExecutionClock } from "./executionClockEvidence";
 import { parseMarkPrice } from "./markPriceObservation";
 import { OrderNotSubmittedError, TradingInstrumentUnavailableError, checkOrderBeforeSend } from "./orderSubmissionError";
 import { OrderLookupNotFoundError } from "./orderLookupNotFound";
-import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
+import { UnavailableMarginError, ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
 import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import { gateExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { gateFundingPayments } from "./fundingPayments";
@@ -1037,7 +1037,6 @@ export class GateClient {
     const raw = await this.request("GET", `/futures/${this.settle}/accounts`);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Gate 账户响应格式异常");
     const totalNum = exchangeDecimal(raw.total, "Gate 账户总余额");
-    const availableNum = exchangeDecimal(raw.available, "Gate 账户可用余额");
     const uplSnake = optionalExchangeDecimal(raw.unrealised_pnl, "Gate 账户未实现盈亏");
     const uplCamel = optionalExchangeDecimal(raw.unrealisedPnl, "Gate 账户未实现盈亏");
     const unrealisedNum = uplSnake ?? uplCamel ?? exchangeDecimal(raw.unrealised_pnl ?? raw.unrealisedPnl, "Gate 账户未实现盈亏");
@@ -1050,6 +1049,12 @@ export class GateClient {
     const crossMarginBalNum = crossMarginBalSnake ?? crossMarginBalCamel;
     if (crossMarginBalNum !== undefined && crossMarginBalNum <= 0 && totalNum + unrealisedNum > 0) {
       throw new Error("Gate 账户全仓权益与余额不一致，禁止回退伪造正权益");
+    }
+    let availableNum: number;
+    try { availableNum = exchangeDecimal(raw.available, "Gate 账户可用余额"); }
+    catch (error) {
+      if (!Number.isFinite(totalNum + unrealisedNum)) throw error;
+      throw new UnavailableMarginError("Gate 账户可用余额不可核验", totalNum, unrealisedNum);
     }
     const positionMarginNum = posMarginSnake ?? posMarginCamel ?? 0;
     const orderMarginNum = orderMarginSnake ?? orderMarginCamel ?? 0;

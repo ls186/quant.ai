@@ -13,7 +13,7 @@ import { loadSettledFundingRates } from "./fundingRateHistory";
 import { createRequire } from "node:module";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
-import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
+import { UnavailableMarginError, ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "./exchangeReadFailure";
 import { binanceExecutionFills, type ExecutionFillRange } from "./executionFills";
 import { binanceFundingPayments } from "./fundingPayments";
 import { parseBinanceSignedJson } from "./binanceSignedJson";
@@ -855,13 +855,18 @@ export class BinanceClient {
       throw new Error("Binance 账户响应格式异常");
     }
     const totalNum = exchangeDecimal(acc.totalWalletBalance, "Binance 账户总钱包余额");
-    const availableNum = exchangeDecimal(acc.availableBalance, "Binance 账户可用余额");
     const unrealisedNum = exchangeDecimal(acc.totalUnrealizedProfit, "Binance 账户未实现盈亏");
     const positionMarginNum = optionalExchangeDecimal(acc.totalPositionInitialMargin, "Binance 账户持仓保证金", { nonNegative: true }) ?? 0;
     const orderMarginNum = optionalExchangeDecimal(acc.totalOpenOrderInitialMargin, "Binance 账户挂单保证金", { nonNegative: true }) ?? 0;
     const marginBalanceNum = optionalExchangeDecimal(acc.totalMarginBalance, "Binance 账户保证金权益");
     if (marginBalanceNum !== undefined && marginBalanceNum <= 0 && totalNum + unrealisedNum > 0) {
       throw new Error("Binance 账户保证金权益与钱包余额不一致，禁止回退伪造正权益");
+    }
+    let availableNum: number;
+    try { availableNum = exchangeDecimal(acc.availableBalance, "Binance 账户可用余额"); }
+    catch (error) {
+      if (!Number.isFinite(totalNum + unrealisedNum)) throw error;
+      throw new UnavailableMarginError("Binance 账户可用余额不可核验", totalNum, unrealisedNum);
     }
     return {
       currency: "USDT",
@@ -886,6 +891,7 @@ export class BinanceClient {
         const acc = await this.limitedCcxt<any>("account", () => this.exchange.fapiPrivateV2GetAccount());
         return this.futuresAccountSnapshot(acc);
       } catch (e) {
+        if (e instanceof UnavailableMarginError) throw e;
         lastError = e;
         if (i < retries) await new Promise(r => setTimeout(r, 300 * (i + 1)));
       }

@@ -1,7 +1,8 @@
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { Client } from "@libsql/client";
 import { duplicateOpenOrder } from "./fillOwnership";
-import { getRuntimeString, getRuntimeStringUncached } from "../utils/runtimeConfig";
+import { CryptoRiskReadError } from "./cryptoRiskReads";
+import { readCombinedMarginLimit, getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { bindExecutionOwner, checkExecutionOwner, executionIdentity, quantEnvironment } from "../quant/environment";
@@ -10,7 +11,7 @@ import { evaluateAccountSafetySnapshot } from "../quant/accountSafetyMath";
 import { pendingQuantOrders } from "../quant/orderJournal";
 import { pendingNativeProtections } from "./nativeProtectionJournal";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { reconciliationRead } from "./exchangeReadFailure";
+import { UnavailableMarginError, reconciliationRead } from "./exchangeReadFailure";
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
 import { operationalHaltTarget } from "./operationalHaltPolicy";
 import { BINANCE_USDT_RISK_PRINCIPAL, binanceUsdtRiskEnabled, readBinanceUsdtRisk, type BinanceUsdtRiskAccount } from "./binanceUsdtRisk";
@@ -358,15 +359,26 @@ export function isFreshVerifiedLiveAccountRisk(
 
 // Exchange available already reflects frozen order margin. Keep local crypto
 // reservations in their own budget so an acknowledged order isn't charged twice.
-export async function combinedMarginRejection(equity: number, available: number, margin: number) {
+export async function combinedMarginRejection(equity: number, available: number, margin: number, db?: Pick<Client, "execute">) {
   if (![equity, available, margin].every(Number.isFinite) || equity <= 0 || margin <= 0 || available < margin)
     return "账户可用保证金不足或不可核验";
-  const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
-  const raw = Number(await getRuntimeString(key, process.env[key] || "0.90"));
-  const cap = Number.isFinite(raw) && raw > 0 ? Math.min(1, Math.max(0.1, raw)) : 0.90;
+  let cap: number;
+  try { cap = await readCombinedMarginLimit(db); }
+  catch { return "全账户联合保证金上限不可核验，禁止新增敞口"; }
   const projected = (Math.max(0, equity - available) + margin) / equity;
   if (projected > cap + 1e-9)
     return `全账户跨资产联合保证金占用将达 ${(projected * 100).toFixed(1)}%，超过上限 ${(cap * 100).toFixed(0)}%，禁止继续新增敞口`;
+}
+
+// Rejection of an unusable trading balance must still preserve verified floor evidence.
+export async function readEntryEvidence<T>(db: Client, read: () => Promise<T>): Promise<T> {
+  const expected = executionIdentity().id;
+  try { return await read(); }
+  catch (error) {
+    if ((error instanceof CryptoRiskReadError || error instanceof UnavailableMarginError) && error.evidence && await checkExecutionOwner(db, expected))
+      await inspectAndApplyAccountSafety(db, error.evidence);
+    throw error;
+  }
 }
 
 /** Read current account evidence at the adapter's risk-increasing send boundary. */
@@ -386,7 +398,7 @@ export async function assertAccountRiskIncreaseAllowed<T extends AccountSafetyIn
   // Only initial admission may bind an empty database. Never rebind after I/O.
   await bindExecutionOwner(db, expected);
   await assertAdmissionOpen();
-  const snapshot = await readAccount();
+  const snapshot = await readEntryEvidence(db, readAccount);
   await requireOwner();
   const { risk, halt } = await inspectAndApplyAccountSafety(db, snapshot);
   if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
@@ -398,7 +410,7 @@ export async function assertAccountRiskIncreaseAllowed<T extends AccountSafetyIn
     let available: number;
     try { available = exchangeDecimal(snapshot.available, "可用保证金"); }
     catch { throw new OrderNotSubmittedError("账户可用保证金不足或不可核验"); }
-    const rejection = await combinedMarginRejection(risk.liquidationEquity ?? NaN, available, margin);
+    const rejection = await combinedMarginRejection(risk.liquidationEquity ?? NaN, available, margin, db);
     if (rejection) throw new OrderNotSubmittedError(rejection);
   }
   await assertAdmissionOpen();

@@ -1,6 +1,6 @@
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 import type { IExchangeClient } from "./exchangeClient";
-import { retryInvalidatedPositionRead } from "./exchangeReadFailure";
+import { UnavailableMarginError, retryInvalidatedPositionRead } from "./exchangeReadFailure";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 
 export interface CryptoRiskAccount {
@@ -22,8 +22,11 @@ export function isCryptoRiskReadCode(code: unknown): code is keyof typeof riskRe
 }
 
 export class CryptoRiskReadError extends OrderNotSubmittedError {
-  constructor(readonly reasonCode: keyof typeof riskReadMessages) {
+  #evidence?: CryptoRiskAccount;
+  get evidence() { return this.#evidence; }
+  constructor(readonly reasonCode: keyof typeof riskReadMessages, evidence?: CryptoRiskAccount) {
     super(`${reasonCode}：${riskReadMessages[reasonCode]}，禁止新增风险`);
+    this.#evidence = evidence;
   }
 }
 
@@ -40,14 +43,16 @@ export async function readCryptoRiskAccount<T extends CryptoRiskAccount | null |
   let account: T;
   try {
     account = await read();
-  } catch {
-    throw new CryptoRiskReadError("cross_engine_account_read_failed");
+  } catch (error) {
+    throw new CryptoRiskReadError("cross_engine_account_read_failed", error instanceof UnavailableMarginError ? error.evidence : undefined);
   }
   if (!account) throw new CryptoRiskReadError("cross_engine_account_read_failed");
-  const equity = riskNumber(account.total) + riskNumber(account.unrealisedPnl === undefined ? 0 : account.unrealisedPnl);
-  if (!Number.isFinite(equity) || equity <= 0) throw new CryptoRiskReadError("cross_engine_invalid_equity");
+  const equity = riskNumber(account.total) + riskNumber(account.unrealisedPnl);
+  if (!Number.isFinite(equity)) throw new CryptoRiskReadError("cross_engine_invalid_equity",
+    account.total === undefined && "okxUsdtEquityUpperBound" in account ? account : undefined);
+  if (equity <= 0) throw new CryptoRiskReadError("cross_engine_invalid_equity", account);
   const available = riskNumber(account.available);
-  if (!Number.isFinite(available)) throw new CryptoRiskReadError("cross_engine_account_read_failed");
+  if (!Number.isFinite(available)) throw new CryptoRiskReadError("cross_engine_account_read_failed", account);
   return { account, equity, available };
 }
 

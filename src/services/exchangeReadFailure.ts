@@ -1,5 +1,15 @@
 import { tradingErrorMessage } from "../utils/tradingErrorMessage";
 
+// The adapter rejected a balance for trading, but independently decoded wallet and PnL.
+export class UnavailableMarginError extends Error {
+  #evidence: { total: number; unrealisedPnl: number };
+  get evidence() { return this.#evidence; }
+  constructor(message: string, total: number, unrealisedPnl: number) {
+    super(message);
+    this.#evidence = { total, unrealisedPnl };
+  }
+}
+
 /** Only describes a failed read; never authorizes replaying an exchange write. */
 export class ExchangeReadUnavailableError extends Error {
   constructor(message: string) {

@@ -6,7 +6,7 @@ import {
 	positionFingerprint,
 	type DispatchOutcome,
 } from "../services/decisionDispatch";
-import { getAccountHalt, latchAccountHalt, assertAccountRiskIncreaseAllowed } from "../services/accountSafety";
+import { getAccountHalt, latchAccountHalt, readEntryEvidence, inspectAndApplyAccountSafety, assertAccountRiskIncreaseAllowed } from "../services/accountSafety";
 import { evaluateCurrentEventRisk } from "../services/eventRiskOverlay";
 import {
 	getAiLoopMaxLeverage,
@@ -48,6 +48,12 @@ const logger = createLogger({ name: "portfolio-executor", level: "info" });
 import type { PortfolioSnapshot } from "./snapshot";
 import type { LiveAccountRisk } from "../services/accountSafety";
 import { assertEntryFresh, entryStep, executionReason, finalQuoteWindowMs } from "./executionDiagnostics";
+
+async function readPortfolioAccount(db: Client, client: Pick<IExchangeClient, "getFuturesAccount">) {
+	const account = await readEntryEvidence(db, () => fetchCryptoRiskAccount(client));
+	await inspectAndApplyAccountSafety(db, account);
+	return account;
+}
 
 async function currentEntry(
 	db: Client,
@@ -112,7 +118,7 @@ async function currentEntry(
 		throw Error("book_changed");
 	const [balance, quote, maxPositions, aiSlots, aiLeverage, event] =
 		await Promise.all([
-			fetchCryptoRiskAccount(client),
+			readPortfolioAccount(db, client),
 			client.getOrderBook(q.symbol + "_USDT", 5)
 				.then(book => ({ book, received: Date.now() }))
 				.catch(() => { throw Error("portfolio_quote_unavailable"); }),
@@ -873,7 +879,7 @@ export async function executePortfolio(
 				const [liveBookState, balance, ob, info, maxPositions, aiSlots, aiLeverage] =
 					await Promise.all([
 						readBook(db, client, s.environment, s.policy, Date.now()),
-						fetchCryptoRiskAccount(client),
+						readPortfolioAccount(db, client),
 						client.getOrderBook(contract, 5),
 						client.getContractInfo(contract),
 						getRuntimeNumber("MAX_POSITIONS", RISK_PARAMS.MAX_POSITIONS),

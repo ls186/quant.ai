@@ -1,6 +1,6 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
-import type { InStatement, InArgs } from "@libsql/client";
+import { createClient, type InStatement, type InArgs } from "@libsql/client";
 import assert from "node:assert/strict";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { quantDb as db, initQuantStorage } from "../../src/quant/storage";
@@ -10,7 +10,7 @@ import { assertCryptoCrossEngineRiskBudget, ensureCryptoNativeProtectionOrEmerge
 import { riskNumber } from "../../src/services/cryptoRiskReads";
 import { ExchangeReadUnavailableError, PositionSnapshotInvalidatedError } from "../../src/services/exchangeReadFailure";
 import { reconcileLocalPositionsWithExchange } from "../../src/utils/tradeReconciliation";
-import { assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
+import { getAccountHalt, assertAccountRiskIncreaseAllowed } from "../../src/services/accountSafety";
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
 import { executeCryptoPositionAdd } from "../../src/services/manualPositionOpsService";
@@ -30,6 +30,7 @@ await assert.rejects(assertAccountRiskIncreaseAllowed(db, async () => {
   return account;
 }), /绑定丢失/);
 assert.equal((await db.execute("SELECT 1 FROM system_config WHERE key='safety:execution_environment'")).rows.length, 0);
+await (await import("../../src/quant/environment")).bindRuntimeOwner(db);
 let fault = "";
 let sends = 0;
 let hits = 0;
@@ -58,6 +59,7 @@ const budget = (overrides = {}) => assertCryptoCrossEngineRiskBudget({
 const execute = db.execute.bind(db);
 db.execute = (async (statement: InStatement, args?: InArgs) => {
   const sql = typeof statement === "string" ? statement : statement.sql;
+  if (fault === "limit" && JSON.stringify(statement).includes("runtime:ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT")) fail();
   if (fault === "metadata" && sql.includes("sqlite_master") && sql.includes("llm_resting_orders")) fail();
   if (fault === "resting" && sql.includes("SELECT margin_usdt, leverage, side")) fail();
   return typeof statement === "string" ? execute(statement, args) : execute(statement);
@@ -146,9 +148,14 @@ for (const [source, code] of Object.entries({
     assert.equal("allowed" in result ? result.allowed : result.success, false);
     if (source !== "equity") assert.ok(hits > 0);
     assert.equal(sends, 0);
+    if (source === "equity" && run !== budget) {
+      assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+      await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'");
+    }
   }
 }
 
+const binanceAccount = BinanceClient.prototype.getFuturesAccount;
 Object.assign(BinanceClient.prototype, client);
 fault = "hex";
 hits = 0;
@@ -170,6 +177,10 @@ for (const [source, code] of Object.entries({
   assert.equal(manual.success, false);
   assert.match(manual.message!, new RegExp(code));
   if (source !== "equity") assert.equal(hits, 1);
+  else {
+    assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+    await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'");
+  }
   assert.equal(sends, 0);
 }
 
@@ -206,6 +217,32 @@ assert.equal(opened.reasonCode, "cross_engine_positions_read_failed");
 assert.match(opened.message, /cross_engine_positions_read_failed/, JSON.stringify(opened));
 assert.ok(hits > 0);
 assert.equal(sends, 0);
+// Re-use the same admission callback on transport retries, without advancing the clock.
+const key = "ACCOUNT_GLOBAL_MAX_COMBINED_MARGIN_PCT";
+const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
+const saveLimit = (value: string) => db.execute({
+  sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
+  args: ["runtime:" + key, value],
+});
+const retry = () => assertAccountRiskIncreaseAllowed(db, async () => ({ ...account, available: 180 }), 60);
+fault = "";
+await saveLimit("0.90");
+await retry();
+await saveLimit("0.85");
+await assert.rejects(retry, /88.0%.*85%/);
+setRuntimeConfigOverrides({ [key]: "0.90" });
+await retry();
+clearRuntimeConfigOverrides([key]);
+await assert.rejects(retry, /85%/);
+for (const invalid of ["90", "0", "1.01", "85%", "", "bad"]) {
+  await saveLimit(invalid);
+  await assert.rejects(retry, /不可核验/);
+}
+await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: ["runtime:" + key] });
+fault = "limit";
+await assert.rejects(retry, /不可核验/);
+assert.equal((await budget()).allowed, false);
+assert.equal(await getAccountHalt(db), null);
 // Lose the balance only after the GTX intent has been recorded.
 fault = "";
 let reads = 0;
@@ -317,4 +354,54 @@ await db.execute("DELETE FROM llm_resting_orders");
 }
 
 db.close();
+
+// Isolated execution owners. Read the durable halt through another connection.
+Object.assign(process.env, { ACCOUNT_STOP_LOSS_USDT: "1001", OKX_USE_TESTNET: "true", GATE_USE_TESTNET: "true",
+  TRADING_ACCOUNT_ID: "offline-entry-evidence" });
+for (const exchange of ["binance", "gate", "okx"]) {
+  process.env.EXCHANGE = exchange;
+  const url = process.env.DATABASE_URL + "." + exchange;
+  const store = createClient({ url }), reader = createClient({ url });
+  await store.executeMultiple(CREATE_TABLES_SQL);
+  await (await import("../../src/quant/environment")).bindRuntimeOwner(store);
+  await store.execute({ sql: `INSERT INTO positions(position_uid,symbol,quantity,entry_price,current_price,liquidation_price,unrealized_pnl,leverage,side,
+    stop_loss,entry_order_id,opened_at,time_horizon,risk_profile,source,opened_strategy,exchange)
+    VALUES ('floor','SOL',2,95,100,0,0,2,'long',90,'1',datetime('now'),'medium_term','medium_term','manual','manual',?)`, args: [exchange] });
+  for (const [total, unrealisedPnl, available, breached] of [
+    ["1000", "0", "0", true], ["1100", "-100", undefined, true], ["bad", "0", "0", false],
+    ["1000", undefined, "0", false], ["1002", "0", undefined, false],
+  ] as const) {
+    let count = 0;
+    const result = await executeCryptoPositionAdd({ positionUid: "floor", marginUsdt: 20, confirmHighRisk: true }, {
+      db: store, client: { ...client, getFuturesAccount: async () => { count++; return { total, unrealisedPnl, available }; } },
+    });
+    assert.equal(result.success, false);
+    assert.equal(count, 1);
+    const halt = await getAccountHalt(reader);
+    if (breached) {
+      assert.equal(halt?.reason, "account_equity_floor_reached", exchange);
+      assert.equal(halt?.closeRequired, true);
+      assert.equal(halt?.closeScope, "account");
+      await store.execute("DELETE FROM system_config WHERE key='safety:account_halt'");
+    } else assert.equal(halt, null);
+  }
+  if (exchange !== "okx") {
+    const { GateClient } = await import("../../src/services/gateClient");
+    const adapter = exchange === "binance" ? new BinanceClient("offline", "offline", true, false)
+      : new GateClient("offline", "offline", true);
+    if (adapter instanceof BinanceClient) {
+      adapter.getFuturesAccount = binanceAccount;
+      (adapter as any).signedFetch = async () => ({ totalWalletBalance: "1100", totalUnrealizedProfit: "-100" });
+    } else {
+      (adapter as any).request = async () => ({ total: "1100", unrealised_pnl: "-100" });
+    }
+    const result = await executeCryptoPositionAdd({ positionUid: "floor", marginUsdt: 20, confirmHighRisk: true }, {
+      db: store, client: { ...client, getFuturesAccount: () => adapter.getFuturesAccount() },
+    });
+    assert.equal(result.success, false);
+    assert.equal((await getAccountHalt(reader))?.reason, "account_equity_floor_reached");
+  }
+  reader.close();
+  store.close();
+}
 console.log("PASS crypto risk read failures and empty exposure");
