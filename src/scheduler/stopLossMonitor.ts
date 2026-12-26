@@ -314,15 +314,7 @@ async function coveredStopPrice(position: LogicalMonitorPosition) {
         quantity !== Number(localRow.quantity) || Number(exchangePosition.size) !== (side === "long" ? quantity : -quantity) ||
         exchangePosition.contract !== symbol + "_USDT") return;
     const key = nativeProtectionPrefix + exchangePosition.contract + ":" + side;
-    const row = (await dbClient.execute({
-      sql: `SELECT value FROM system_config WHERE key=? AND NOT EXISTS (
-        SELECT 1 FROM native_protection_intents
-        WHERE environment=? AND contract=? AND side=? AND
-          (status IN ('submitted','identified') OR (status='closed' AND order_id=json_extract(system_config.value,'$.id')))
-      )`,
-      args: [key, env.id, exchangePosition.contract, side],
-    })).rows[0];
-    if (row && env.id === quantEnvironment().id) return verifiedNativeStopPrice(key, row.value, {
+    return await verifiedNativeStopPrice(dbClient, key, {
       environment: env.id, symbol, side, positionUid, entryId: localRow.entry_order_id, quantity,
     });
   } catch { /* Unavailable evidence must never delay a local exit. */ }

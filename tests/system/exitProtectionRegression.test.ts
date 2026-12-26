@@ -137,6 +137,7 @@ try {
   }
 
   // Exercise the actual journal writer and receipt verifier, including signed short quantities.
+  await (await import('../../src/portfolio/store')).initPortfolio(db);
   const { mockNativeStops } = await import('./helpers/protectiveStops');
   const { ensureNativeProtection, verifiedNativeStopPrice } = await import('../../src/services/nativeProtection');
   const { nativeProtectionPrefix } = await import('../../src/services/nativeProtectionJournal');
@@ -157,7 +158,8 @@ try {
     await db.execute({ sql: "UPDATE positions SET exchange=?", args: [exchange] });
     const id = exchange + '-' + side;
     const api: any = { ...mockNativeStops(id), getPositions: async () => snapshot,
-      getContractInfo: async () => ({ priceTick: 0.01 }) };
+      getContractInfo: async () => ({ priceTick: 0.01, lotSize: 1, quantoMultiplier: 1 }),
+      getFundingRateHistory: async () => [], getPendingOrderRisk: async () => [] };
     const key = nativeProtectionPrefix + 'BTC_USDT:' + side;
     await ensureNativeProtection(db, api, { stopOnly: true });
     const raw = (await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] })).rows[0].value;
@@ -165,9 +167,9 @@ try {
     assert.equal(state.id, id);
     assert.equal(state.price, hard);
     const leg = { environment: quantEnvironment().id, symbol: 'BTC', side, positionUid: 'fixture', entryId: 'entry', quantity: 1 };
-    assert.equal(verifiedNativeStopPrice(key, raw, leg), hard);
+    assert.equal(await verifiedNativeStopPrice(db, key, leg), hard);
     for (const change of [{ positionUid: 'new' }, { entryId: 'new' }, { quantity: 2 }, { environment: 'other' }])
-      assert.equal(verifiedNativeStopPrice(key, raw, { ...leg, ...change }), undefined);
+      assert.equal(await verifiedNativeStopPrice(db, key, { ...leg, ...change }), undefined);
     const checkPrice = async (mark: number, expected: number, softStopLoss?: number) => {
       calls = 0;
       await db.execute({ sql: "UPDATE positions SET intent_note=?", args: [JSON.stringify({ softStopLoss })] });
@@ -199,14 +201,72 @@ try {
     const clock = Date.now;
     try {
       Date.now = () => clock() + PROTECTION_MAX_GAP_MS + 1;
-      assert.equal(verifiedNativeStopPrice(key, raw, leg), undefined);
+      assert.equal(await verifiedNativeStopPrice(db, key, leg), undefined);
     } finally { Date.now = clock; }
-    await db.execute({ sql: "UPDATE native_protection_intents SET status='closed' WHERE order_id=?", args: [id] });
+    const stream = exchange === 'binance' ? (await import('../../src/services/binanceUserDataStream')).binanceUserDataStream
+      : exchange === 'gate' ? (await import('../../src/services/gateUserDataStream')).gateUserDataStream
+      : (await import('../../src/services/okxUserDataStream')).okxUserDataStream;
+    const notify = (orderId = "801", direction?: string) => {
+      const signal = 'handleParsedMessage' in stream
+        ? stream.handleParsedMessage({ e: 'ALGO_UPDATE', o: { s: 'BTCUSDT', o: 'STOP_MARKET', X: 'CANCELED', aid: orderId, ps: direction?.toUpperCase() } })
+        : stream.handleParsedPayload(exchange === 'gate'
+          ? { event: 'update', channel: 'futures.autoorders', result: [{ initial: { contract: 'BTC_USDT', auto_size: direction && 'close_' + direction }, id: orderId, finish_as: 'cancelled' }] }
+          : { arg: { channel: 'orders-algo' }, data: [{ instId: 'BTC-USDT-SWAP', algoId: orderId, posSide: direction, state: 'canceled' }] });
+      assert.ok(signal.relevant);
+      stream.stop(); // Cancel the debounce timer without running reconciliation.
+    };
+    notify();
     await checkPrice(near, 1);
+    const refresh = () => ensureNativeProtection(db, api, { stopOnly: true });
+    await refresh();
+    await checkPrice(near, 0);
+    const readStop = api.getProtectiveStop;
+    api.getProtectiveStop = async (...args: any[]) => {
+      const old = await readStop(...args);
+      notify();
+      return old;
+    };
+    await refresh();
+    await checkPrice(near, 1); // A response from before the notification cannot restore the buffer.
+    api.getProtectiveStop = readStop;
+    await refresh();
+    await checkPrice(near, 0);
+    if (exchange === 'binance' && long) {
+      const { execFileSync } = await import('node:child_process');
+      execFileSync(process.execPath, ['--import', 'tsx', 'tests/system/helpers/stopRestart.ts',
+        process.env.DATABASE_URL!, key, JSON.stringify(leg)], { timeout: 60000 });
+      await checkPrice(near, 1);
+      await refresh();
+      await checkPrice(near, 0);
+    }
+    const { readBook } = await import('../../src/portfolio/capture');
+    const { defaults } = await import('../../src/portfolio/policy');
+    const active = await readStop('BTC_USDT', id);
+    await api.cancelProtectiveStop('BTC_USDT', id);
+    await checkPrice(near, 0); // Remote-only change is still unobserved.
+    const book = await readBook(db, api, leg.environment, defaults, Date.now());
+    assert.equal(book.holdings[0].protected, false);
+    await checkPrice(near, 1);
+    api.getProtectiveStop = async () => active;
+    await refresh();
+    await checkPrice(near, 1); // A late active receipt cannot reopen the terminal ID.
+    // A new verified order recovers coverage. A matching cancellation persists through a stale refresh.
+    const nextId = id + '-new';
+    Object.assign(api, mockNativeStops(nextId));
+    await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
+    await refresh();
+    await checkPrice(near, 0);
+    notify(id, side); // A delayed cancellation for the previous ID must not invalidate its replacement.
+    await checkPrice(near, 0);
+    notify(nextId, side);
+    await checkPrice(near, 1);
+    await refresh();
+    await checkPrice(near, 1);
+    assert.equal((await db.execute({ sql: "SELECT status FROM native_protection_intents WHERE order_id=?", args: [nextId] })).rows[0].status, 'closed');
     if (exchange === 'okx' && side === 'short') {
       api.getPositions = async () => { throw new Error('offline snapshot unavailable'); };
       await assert.rejects(ensureNativeProtection(db, api, { stopOnly: true }));
-      assert.equal(verifiedNativeStopPrice(key, raw, leg), undefined, 'failed check invalidates recent evidence');
+      assert.equal(await verifiedNativeStopPrice(db, key, leg), undefined, 'failed check invalidates recent evidence');
     }
     await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
   }

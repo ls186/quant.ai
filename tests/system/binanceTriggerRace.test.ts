@@ -44,6 +44,10 @@ for(const mode of ["flat","residual","reopened","alias","invalid","unknown","stu
     assert.equal(reads,3);
     assert(!await getAccountHalt(db));
     assert.equal((await db.execute("SELECT status FROM native_protection_intents")).rows[0].status,"verified");
+    const { terminalKey } = await import("../../src/services/nativeStopRevision");
+    const { quantEnvironment } = await import("../../src/quant/environment");
+    assert.equal((await db.execute({ sql: "SELECT value FROM system_config WHERE key=?",
+      args: [terminalKey(quantEnvironment().id, "TRB_USDT", "short")] })).rows[0].value, "123");
   }else{
     await assert.rejects(()=>ensureNativeProtection(db,client));
     assert.equal((await getAccountHalt(db))?.reason,"native_stop_verification_failed");

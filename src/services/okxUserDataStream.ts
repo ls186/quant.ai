@@ -1,3 +1,4 @@
+import { onStopStreamChange } from "./nativeStopRevision";
 import * as crypto from "node:crypto";
 import WebSocket from "ws";
 import { createExchangeClient, getExchangeType } from "./exchangeClient";
@@ -349,6 +350,7 @@ class OkxUserDataStreamService {
   public handleParsedPayload(raw: unknown): ParsedOkxUserStreamSignal {
     const signal = parseOkxUserDataPayload(raw);
     if (!signal.relevant) return signal;
+    onStopStreamChange("okx", signal.symbols, raw, error => logger.warn({ error: String(error) }, "原生止损失效标记写入失败"));
     this.eventsReceived++;
     this.lastEventAt = new Date().toISOString();
     for (const s of signal.symbols) this.pendingSymbols.add(s);

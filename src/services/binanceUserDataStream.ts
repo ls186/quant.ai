@@ -1,3 +1,4 @@
+import { onStopStreamChange } from "./nativeStopRevision";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import { binancePrivateRestBaseUrl } from "./binanceEndpointConfig";
@@ -371,6 +372,7 @@ class BinanceUserDataStreamService {
       return signal;
     }
     if (!signal.relevant) return signal;
+    onStopStreamChange("binance", signal.symbols, payload, error => logger.warn({ error: String(error) }, "原生止损失效标记写入失败"));
 
     this.eventsReceived++;
     this.lastEventAt = new Date().toISOString();

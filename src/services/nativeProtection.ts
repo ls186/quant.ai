@@ -1,3 +1,4 @@
+import { currentRevision, observeInactiveStop, terminalKey, snapshotStopRevisions, type StopRevision } from "./nativeStopRevision";
 import { readReductionPositions } from "./reductionPositions";
 import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import type { Client } from "@libsql/client";
@@ -292,13 +293,30 @@ export type NativeProtectionLeg = {
 };
 
 // A saved pointer alone cannot establish live coverage after restart.
-type StopCoverage = NativeProtectionLeg & { startedAt: number; details: ProtectiveStopDetails };
+type StopCoverage = NativeProtectionLeg & { revision: StopRevision; startedAt: number; details: ProtectiveStopDetails };
 let coverage = new Map<string, StopCoverage>();
 
-export function verifiedNativeStopPrice(key: string, raw: unknown, leg: NativeProtectionLeg): number | undefined {
+export async function verifiedNativeStopPrice(db: Client, key: string, leg: NativeProtectionLeg): Promise<number | undefined> {
   const proof = coverage.get(key);
+  if (!proof) return;
+  const { revision, details } = proof;
+  const terminal = terminalKey(leg.environment, details.contract, leg.side);
+  const row = (await db.execute({
+    sql: `SELECT value, (SELECT value FROM system_config WHERE key=?) AS revision FROM system_config
+      WHERE key=? AND NOT EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?) AND EXISTS (
+        SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND symbol=? AND side=? AND quantity=?
+      ) AND NOT EXISTS (
+        SELECT 1 FROM native_protection_intents WHERE environment=? AND contract=? AND side=?
+        AND (status IN ('submitted','identified') OR (status='closed' AND order_id=?))
+      )`,
+    args: [revision.key, key, terminal, details.id, leg.positionUid, leg.entryId, leg.symbol, leg.side, leg.quantity,
+      leg.environment, details.contract, leg.side, details.id],
+  })).rows[0];
+  if (!row || currentRevision(terminal) === details.id || row.revision !== revision.shared || currentRevision(revision.key) !== revision.local ||
+      coverage.get(key) !== proof || quantEnvironment().id !== leg.environment) return;
+  const raw = row.value;
   const now = Date.now();
-  if (!proof || proof.environment !== leg.environment || proof.symbol !== leg.symbol || proof.side !== leg.side ||
+  if (proof.environment !== leg.environment || proof.symbol !== leg.symbol || proof.side !== leg.side ||
       proof.positionUid !== leg.positionUid || proof.entryId !== leg.entryId || proof.quantity !== leg.quantity ||
       now < proof.startedAt || now - proof.startedAt > PROTECTION_MAX_GAP_MS) return;
   const view = nativeProtectionView(key, raw, leg.environment);
@@ -377,6 +395,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
   try { await initNativeProtectionJournal(db); }
   catch (error) { throw new NativeProtectionError("journal_initialization", undefined, error); }
   const environment = quantEnvironment().id;
+  // Capture before any position or order reads. Failure only disables the optional buffer.
+  const revisionAtStart = await snapshotStopRevisions(db, environment).catch(() => undefined);
   await restoreFlatProtectionPointers(db, environment);
   if (!opening) await restoreVisibleNativeStops(db,client,environment);
   const portfolioOpening = !!opening?.portfolioId && (
@@ -657,6 +677,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
       const current = state.id ? await readWithTransientRetry(() => client.getProtectiveStop!(contract, state.id)) : null;
       if (current && (current.id !== state.id || current.contract !== contract || current.side !== side ||
           typeof current.active !== "boolean")) throw new Error("原生止损回执归属或状态不一致");
+      if (current?.active === false) await observeInactiveStop(db, environment, current);
       if (!opening && !wroteExchange && environment.startsWith("binance:") &&
           current && !current.active && (current.execution || current.unresolvedTrigger)) {
         if (current.id !== state.id || current.contract !== contract || current.side !== side ||
@@ -911,8 +932,8 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           (side === "long" ? size > 0 : size < 0)) {
         const leg: NativeProtectionLeg = { environment, symbol, side, positionUid: String(owner.position_uid),
           entryId: String(owner.entry_order_id), quantity: Math.abs(size) };
-        if (verifiedStop && leg.positionUid.trim() && leg.entryId.trim())
-          checkedCoverage.set(key, { ...leg, startedAt, details: { ...verifiedStop.details } });
+        if (revisionAtStart && verifiedStop && leg.positionUid.trim() && leg.entryId.trim())
+          checkedCoverage.set(key, { ...leg, revision: revisionAtStart(contract), startedAt, details: { ...verifiedStop.details } });
         onLeg?.(leg, Boolean(verifiedStop));
       }
     }

@@ -100,8 +100,8 @@ export async function closeNativeProtectionJournal(db: Client, environment: stri
   // Legacy pointers may predate the journal. Never invent an old submission or
   // alter another account/contract merely because an exchange reuses an ID.
   await db.execute({ sql: `UPDATE native_protection_intents SET status='closed',updated_at=?
-    WHERE environment=? AND contract=? AND order_id=? AND status<>'closed'`,
-    args: [Date.now(), environment, details.contract, details.id] });
+    WHERE environment=? AND contract=? AND order_id=? AND (side=? OR ?='unknown') AND status<>'closed'`,
+    args: [Date.now(), environment, details.contract, details.id, details.side, details.side] });
 }
 
 /**
@@ -173,7 +173,7 @@ export async function saveNativeProtection(db: Client, key: string, state: any, 
     const row = stored.rows[0];
     if (!row || row.environment !== quantEnvironment().id || row.contract !== state.contract || row.side !== state.side)
       throw new Error("原生保护提交日志缺失或归属不一致，保留待核对状态");
-    statements.push({ sql: "UPDATE native_protection_intents SET order_id=COALESCE(?,order_id),status=?,updated_at=? WHERE client_id=? AND environment=?",
+    statements.push({ sql: "UPDATE native_protection_intents SET order_id=COALESCE(?,order_id),status=?,updated_at=? WHERE client_id=? AND environment=? AND status<>'closed'",
       args: [intent.id || null, status, Date.now(), intent.clientOrderId, quantEnvironment().id] });
     if (status === "closed" && state.rejected?.clientOrderId === intent.clientOrderId)
       statements.push(nativeProtectionStateWrite("safety:native_rejection:" + intent.clientOrderId, {

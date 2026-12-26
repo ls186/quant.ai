@@ -1,3 +1,4 @@
+import { observeInactiveStop, suspendStopBuffer } from "../services/nativeStopRevision";
 import { readCryptoRiskRows } from "../services/cryptoRiskReads";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -222,6 +223,14 @@ export async function readBook(
 						.getProtectiveStop(contract, String(native.order_id))
 						.catch(() => null)
 				: null;
+		if (native?.order_id && client.getProtectiveStop) {
+			if (details?.active === false && details.id === native.order_id && details.contract === contract && details.side === side) {
+				await observeInactiveStop(db, environment, details);
+			} else if (!details || details.id !== native.order_id ||
+				!protectiveStopMatches(details, { contract, side, price: Number(native.price) })) {
+				await suspendStopBuffer(db, environment, contract);
+			}
+		}
 		const nativeStop = optional(row.stop_loss) ?? optional(native?.price);
 		const strategyStop =
 			readQuantExitPolicy(row.intent_note)?.strategyStopPrice ?? nativeStop;
