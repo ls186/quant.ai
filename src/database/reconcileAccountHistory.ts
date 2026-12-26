@@ -46,7 +46,7 @@ export async function executionSnapshot(db: Db) {
         throw new Error("Foreign execution state: " + name);
       const metadata = row.metadata_json ? JSON.parse(String(row.metadata_json)) : {};
       const context = row.execution_environment ? JSON.parse(String(row.execution_environment)) : {};
-      const reduction = name === "system_config" ? JSON.parse(String(row.value)) : {};
+      const reduction = name === "system_config" && row.key !== HISTORY_ORIGIN_KEY ? JSON.parse(String(row.value)) : {};
       for (const id of [row.environment, row.environment_id, metadata.executionEnvironment, context.id, reduction.environment]) {
         if (id && id !== env.id) throw new Error("Foreign execution state: " + name);
       }

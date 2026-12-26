@@ -61,6 +61,7 @@ export const safetySuites = {
     'okxAdapterParity.test.ts',
     'okxAccountHistory.test.ts',
     'accountInitialization.test.ts',
+    'accountColdStart.test.ts',
     'accountHistoryUpgrade.test.ts',
     'executionMigration.test.ts',
     'accountSync.test.ts',

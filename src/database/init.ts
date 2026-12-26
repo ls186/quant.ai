@@ -114,7 +114,7 @@ async function performDatabaseInitialization() {
       url: dbUrl,
     });
 
-    const fresh = !(await client.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1")).rows.length;
+    await seedConfiguredAccountHistory(client, initialBalance, "startup");
     // 旧库可能还保留 symbol UNIQUE 的 positions 表；先补齐新版索引依赖的列，再执行完整 schema。
     const addLegacyColumnIfMissing = async (table: string, column: string, ddl: string) => {
       const info = await client.execute({ sql: `PRAGMA table_info(${table})`, args: [] });
@@ -457,7 +457,7 @@ async function performDatabaseInitialization() {
     if (initialBalance === null && process.env.INITIAL_BALANCE?.trim()) {
       logger.warn("INITIAL_BALANCE 不是有效正数，跳过初始资金写入，保留已有账户历史");
     }
-    await seedConfiguredAccountHistory(client, initialBalance, fresh ? "new" : "existing");
+    await client.execute("INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES('account_history:origin','existing',datetime('now'))");
 
     // 显示当前账户状态
     const latestAccount = await client.execute({

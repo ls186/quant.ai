@@ -145,6 +145,26 @@ export interface ScannerConfig {
 /**
  * SQL 建表语句
  */
+export const ACCOUNT_HISTORY_SQL = `CREATE TABLE IF NOT EXISTS account_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp TEXT NOT NULL,
+  total_value REAL NOT NULL,
+  available_cash REAL NOT NULL,
+  wallet_balance_usdt REAL,
+  unrealized_pnl REAL,
+  realized_pnl REAL NOT NULL,
+  return_percent REAL NOT NULL,
+  environment TEXT,
+  sharpe_ratio REAL
+);`;
+
+export const SYSTEM_CONFIG_SQL = `CREATE TABLE IF NOT EXISTS system_config (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT NOT NULL UNIQUE,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);`;
+
 export const CREATE_TABLES_SQL = `
 -- 交易记录表
 CREATE TABLE IF NOT EXISTS trades (
@@ -300,18 +320,7 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 
 -- 账户历史表
-CREATE TABLE IF NOT EXISTS account_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  timestamp TEXT NOT NULL,
-  total_value REAL NOT NULL,
-  available_cash REAL NOT NULL,
-  wallet_balance_usdt REAL,
-  unrealized_pnl REAL,
-  realized_pnl REAL NOT NULL,
-  return_percent REAL NOT NULL,
-  environment TEXT,
-  sharpe_ratio REAL
-);
+${ACCOUNT_HISTORY_SQL}
 
 -- 技术指标表
 CREATE TABLE IF NOT EXISTS trading_signals (
@@ -547,12 +556,7 @@ CREATE TABLE IF NOT EXISTS paper_events (
 );
 
 -- 系统配置表
-CREATE TABLE IF NOT EXISTS system_config (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  key TEXT NOT NULL UNIQUE,
-  value TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+${SYSTEM_CONFIG_SQL}
 
 -- 数据库迁移版本记录表
 CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -1,3 +1,4 @@
+import { ACCOUNT_HISTORY_SQL, SYSTEM_CONFIG_SQL } from "./schema";
 import type { Client } from "@libsql/client";
 import { bindRuntimeOwner, checkExecutionOwner, executionInventoryQueries, executionIdentity, type QuantEnvironment } from "../quant/environment";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
@@ -52,7 +53,7 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
       (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL)>0
         ORDER BY unixepoch(timestamp), id LIMIT 1) AS baseline,
       EXISTS(SELECT 1 FROM account_history WHERE ${unresolvedHistory}) AS unresolved,
-      EXISTS(SELECT 1 FROM system_config WHERE key='${HISTORY_ORIGIN_KEY}' AND value='existing') AS migrated`,
+      EXISTS(SELECT 1 FROM system_config WHERE key='${HISTORY_ORIGIN_KEY}' AND value<>'new') AS migrated`,
     args: [env.id, env.id],
   });
   const row = result.rows[0];
@@ -62,18 +63,35 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
 
 /** Insert only into an empty ledger. Persist provenance atomically, never infer it from amounts. */
 export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction">, balance: number | null,
-  mode: "new" | "existing" | "reset" = "reset") {
+  mode: "startup" | "reset" = "reset") {
   const tx = await db.transaction("write");
   try {
-    // Only first creation may consume startup configuration. Reopening an older
-    // ledger (including one approved before this marker existed) cannot seed it.
-    if (mode !== "reset") {
-      const origin = await tx.execute({sql:"INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
-        args:[HISTORY_ORIGIN_KEY, mode]});
-      if (mode !== "new" || !origin.rowsAffected) {
+    // Commit the empty-catalog check, first DDL, ownership and seed together.
+    // No in-memory "fresh" flag can outlive the lock or move between files.
+    if (mode === "startup") {
+      const tables = (await tx.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")).rows;
+      if (tables.length) {
+        // A different initializer may have won without a balance. Never adopt
+        // its empty ledger as if this process had committed its own seed.
+        if (balance !== null && tables.some(t => t.name === "system_config") &&
+            (await tx.execute("SELECT 1 FROM system_config WHERE key='account_history:origin' AND value='new'")).rows.length &&
+            (!tables.some(t => t.name === "account_history") || !(await tx.execute("SELECT 1 FROM account_history LIMIT 1")).rows.length))
+          throw new Error("新库缺少已确认权益基准，禁止补种或首录替代 INITIAL_BALANCE，请先核对配置和账单");
+        // A config-only file may have been interrupted by an older loader. Do
+        // not silently substitute a first observation for a configured seed.
+        if (balance !== null && tables.length === 1 && tables[0].name === "system_config") {
+          await tx.execute({sql:`INSERT OR IGNORE INTO system_config(key,value,updated_at)
+            SELECT ?,'unverified',datetime('now') WHERE NOT EXISTS (SELECT 1 FROM system_config
+              WHERE key IN ('safety:execution_environment','quant:execution_environment','account_history:ledger_id'))`,
+            args:[HISTORY_ORIGIN_KEY]});
+        }
         await tx.commit();
         return;
       }
+      await tx.execute(SYSTEM_CONFIG_SQL);
+      await tx.execute(ACCOUNT_HISTORY_SQL);
+      await tx.execute({sql:"INSERT INTO system_config(key,value,updated_at) VALUES(?,'new',datetime('now'))",
+        args:[HISTORY_ORIGIN_KEY]});
     }
     if (balance === null || !Number.isFinite(balance) || balance <= 0) {
       await tx.commit();
@@ -81,7 +99,7 @@ export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction
     }
     const env = executionIdentity();
     await checkExecutionOwner(tx, env.id);
-    if (mode === "reset" && (await tx.execute({sql:"SELECT 1 FROM system_config WHERE key=? AND value='existing'",
+    if (mode === "reset" && (await tx.execute({sql:"SELECT 1 FROM system_config WHERE key=? AND value<>'new'",
       args:[HISTORY_ORIGIN_KEY]})).rows.length) {
       await tx.commit();
       return;

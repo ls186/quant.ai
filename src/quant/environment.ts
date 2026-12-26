@@ -73,7 +73,7 @@ const activeState: Record<string, string> = {
 	quant_exit_requests: "1",
 	scanner_bridge_orders: "1",
 	quant_emergency_pool_plans: "1",
-	system_config: "key='safety:account_halt' OR key GLOB 'safety:native_reduction:*' OR key GLOB 'safety:native_stop:*' OR key GLOB 'safety:native_tp:*'",
+	system_config: "(key='account_history:origin' AND value='unverified') OR key='safety:account_halt' OR key GLOB 'safety:native_reduction:*' OR key GLOB 'safety:native_stop:*' OR key GLOB 'safety:native_tp:*'",
 };
 
 export async function executionInventoryQueries(db: Db) {
