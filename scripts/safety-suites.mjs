@@ -90,6 +90,8 @@ export const safetySuites = {
     'databaseStartupPreflight.test.ts',
     'tradingSafetyRegression.test.ts',
     'quantOrderRecovery.test.ts',
+    'receiptRecovery.test.ts',
+    'additionHaltRecovery.test.ts',
     'quantOrderConfirmation.test.ts',
     'quantFillReconciliation.test.ts',
     'quantFundingIntegrity.test.ts',
