@@ -10,6 +10,8 @@ import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveS
 import { missingBinanceStop } from "./nativeProtectionCleanup";
 import { addOrderQuantities, snapOrderQuantityToLot, subtractOrderQuantity } from "../utils/orderUtils";
 import type { NativeProtectionLeg } from "./nativeProtection";
+import { currentReductionSql, nativeReductionDispatch, pendingLegCloseSql, versionArgs, type ReductionVersion } from "./nativeReductionDispatch";
+import { OrderNotSubmittedError } from "./orderSubmissionError";
 
 export const nativeReductionReason = "native_stop_coverage_lost";
 const prefix = "safety:native_reduction:";
@@ -48,8 +50,12 @@ type Target = Leg & NativeProtectionLeg;
 
 // Capture the local lifecycle even when the exchange read that failed protection
 // is still unavailable. The queued quantity is a ceiling, never an order size.
-export async function latchLegReduction(db: Client, environment: string,
-    input: { symbol:string; side:Leg["side"]; positionUid?:string; haltReason:string; entryId?:string; quantity?:number }) {
+type ReductionInput = { symbol:string; side:Leg["side"]; positionUid?:string; haltReason:string; entryId?:string; quantity?:number };
+export async function latchLegReduction(db: Client, environment: string, input: ReductionInput) {
+  await latchVersionedLegReduction(db,environment,input);
+}
+
+export async function latchVersionedLegReduction(db: Client, environment: string, input: ReductionInput) {
   const tx = await db.transaction("write");
   try {
     const { symbol, side, positionUid, haltReason } = input;
@@ -66,14 +72,27 @@ export async function latchLegReduction(db: Client, environment: string,
         args:[prefix+positionUid,JSON.stringify(target),new Date().toISOString()]});
     }
     await latchAccountHalt(tx as unknown as Client,haltReason,true,{closeScope:"leg"});
+    const stored = positionUid && (await tx.execute({sql:"SELECT id,key,value,updated_at FROM system_config WHERE key=?",
+      args:[prefix+positionUid]})).rows[0];
     await tx.commit();
+    return stored ? versionOf(stored) : undefined;
   } finally { tx.close(); }
 }
 
-async function reconciled(db: Client, target: Target, quantity: number) {
+async function blocked(db: Client, target: Target, ownId?: string, allowRevocation=false) {
+  return (await pendingQuantOrders(db,target.symbol)).some(order => {
+    if (order.environment !== target.environment || order.client_order_id === ownId) return false;
+    const {position,nativeReductionId} = JSON.parse(order.context_json);
+    if (allowRevocation && order.action==="close" && order.status==="prepared" && nativeReductionId) return false;
+    return order.action !== "close" || !position?.position_uid || position.position_uid === target.positionUid ||
+      position.side !== (target.side === "long" ? "short" : "long");
+  });
+}
+
+async function reconciled(db: Client, target: Target, quantity: number, ownId?:string) {
   if (target.environment !== quantEnvironment().id || !Number.isFinite(target.quantity) ||
       quantity > target.quantity ||
-      (await pendingQuantOrders(db,target.symbol)).length) return false;
+      await blocked(db,target,ownId)) return false;
   // A terminal intent alone is not proof that its fill reached the position ledger.
   if ((await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_order_intents'")).rows.length) {
     const missing = await db.execute({sql:`SELECT 1 FROM quant_order_intents q
@@ -98,18 +117,44 @@ async function reconciled(db: Client, target: Target, quantity: number) {
 
 /** The synchronous GTX fallback may act only on the same loss and ownership
  * already recorded by protection maintenance, never on a general sync error. */
-export async function canCloseNativeRemainder(db:Client, client:IExchangeClient,
-    fill:{symbol:string;side:Leg["side"];positionUid?:string;quantity?:number}) {
+export async function captureNativeRemainder(db:Client, client:IExchangeClient,
+    fill:{symbol:string;side:Leg["side"];positionUid?:string;quantity?:number}, expected?:ReductionVersion) {
   if (!fill.positionUid || !(Number(fill.quantity)>0)) return false;
   const key = prefix + fill.positionUid;
-  const row = (await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[key]})).rows[0];
-  if (!row || (await pendingQuantOrders(db,fill.symbol)).length) return false;
+  const row = (await db.execute({sql:"SELECT id,key,value,updated_at FROM system_config WHERE key=?",args:[key]})).rows[0];
+  if (!row || (expected && (expected.id !== String(row.id) || expected.value !== row.value ||
+      expected.updatedAt !== row.updated_at))) return false;
   const target = JSON.parse(String(row.value));
   if (target.positionUid !== fill.positionUid || target.symbol !== fill.symbol || target.contract !== fill.symbol + "_USDT" ||
       target.side !== fill.side) return false;
   const owner = await managedRemainder(db,client,target);
   return owner?.positionUid === fill.positionUid && owner.entryId === target.entryId &&
-    owner.quantity === Number(fill.quantity) && await reconciled(db,target,owner.quantity);
+    owner.quantity === Number(fill.quantity) && await reconciled(db,target,owner.quantity) &&
+    {owner,target,version:versionOf(row)};
+}
+
+function versionOf(row: Record<string,unknown>): ReductionVersion {
+  return {id:String(row.id),key:String(row.key),value:String(row.value),updatedAt:String(row.updated_at)};
+}
+
+type Captured = {owner:NonNullable<Awaited<ReturnType<typeof managedRemainder>>>; target:Target; version:ReductionVersion};
+
+export async function runNativeReduction<T>(db:Client,client:IExchangeClient,
+    {owner,target,version}:Captured,close:()=>Promise<T>, releaseEntry?:()=>void) {
+  const verify = async (ownId?:string) => {
+    if (target.environment !== quantEnvironment().id ||
+        !await reconciled(db,target,owner.quantity,ownId) ||
+        !await clearForLeg(client,target) || await restored(db,client,target,owner) ||
+        !(await db.execute({sql:"SELECT 1 WHERE "+currentReductionSql,args:versionArgs(version)})).rows.length)
+      throw new OrderNotSubmittedError("降险目标已变化、保护已恢复或订单尚待核验");
+  };
+  return runOwnedClose(db,client,owner,async()=>{
+    releaseEntry?.();
+    try { await verify(); }
+    catch (error) { if (error instanceof OrderNotSubmittedError) return; throw error; }
+    return nativeReductionDispatch.run({version,positionUid:owner.positionUid,environment:target.environment,
+      entryId:owner.entryId,quantity:owner.quantity,side:owner.side,verify},close);
+  });
 }
 
 // Bind the retry to one lifecycle. An account-wide sweep would also close unowned exchange legs.
@@ -191,7 +236,7 @@ async function restored(db: Client, client: IExchangeClient, target: Target,
 
 export async function retryNativeReductions(db: Client, client: IExchangeClient,
     close: (args: { symbol: string; side: Leg["side"]; positionUid: string }) => Promise<unknown>) {
-  const { rows } = await db.execute({ sql: "SELECT key,value FROM system_config WHERE key GLOB ?", args: [prefix + "*"] });
+  const { rows } = await db.execute({ sql: "SELECT id,key,value,updated_at FROM system_config WHERE key GLOB ?", args: [prefix + "*"] });
   const failures: unknown[] = [];
   for (const row of rows) {
     try {
@@ -208,19 +253,22 @@ export async function retryNativeReductions(db: Client, client: IExchangeClient,
     const target: Target = JSON.parse(String(row.value));
     if (target.environment !== quantEnvironment().id || row.key !== prefix + target.positionUid ||
         target.contract !== target.symbol + "_USDT") return;
-    if ((await pendingQuantOrders(db, target.symbol)).length) return;
+    if (await blocked(db,target,undefined,true)) return;
+    const version = versionOf(row);
+    const remove = `DELETE FROM system_config WHERE id=? AND key=? AND value=? AND updated_at=? AND NOT ${pendingLegCloseSql(true)}`;
+    const args = [...versionArgs(version),target.environment,target.positionUid];
     const owner = await managedRemainder(db, client, target);
     if (owner && owner.positionUid === target.positionUid && owner.entryId === target.entryId &&
         target.environment === quantEnvironment().id) {
-      if (!await reconciled(db,target,owner.quantity)) return;
       if (await restored(db,client,target,owner)) {
         if (target.environment === quantEnvironment().id)
-          await db.execute({sql:`DELETE FROM system_config WHERE key=? AND value=? AND EXISTS
+          await db.execute({sql:`${remove} AND EXISTS
             (SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND quantity=?)`,
-            args:[String(row.key),String(row.value),owner.positionUid,owner.entryId,owner.local.quantity]});
+            args:[...args,owner.positionUid,owner.entryId,owner.local.quantity]});
         return;
       }
-      if (!await clearForLeg(client,target) || target.environment !== quantEnvironment().id) return;
+      if (!await reconciled(db,target,owner.quantity) ||
+          !await clearForLeg(client,target) || target.environment !== quantEnvironment().id) return;
       // Repair historical binary subtraction drift only after the exact fill
       // ledger and live size agree, so every downstream guard sees the same lot.
       if (Number(owner.local.quantity) !== owner.quantity) {
@@ -229,21 +277,19 @@ export async function retryNativeReductions(db: Client, client: IExchangeClient,
           args:[owner.quantity,owner.positionUid,owner.entryId,owner.local.quantity,owner.symbol,owner.side]});
         if (!repaired.rowsAffected) return;
       }
-      await runOwnedClose(db,client,owner,async()=>{
-        if (target.environment === quantEnvironment().id && !(await pendingQuantOrders(db,target.symbol)).length)
-          await close({ symbol: owner.symbol, side: owner.side, positionUid: owner.positionUid });
-      });
+      await runNativeReduction(db,client,{owner,target,version},() =>
+        close({ symbol: owner.symbol, side: owner.side, positionUid: owner.positionUid }));
     }
-    if (client.getOpenConditionalOrders && !(await pendingQuantOrders(db, target.symbol)).length) {
+    if (client.getOpenConditionalOrders && !await blocked(db,target)) {
       if (!await clearForLeg(client,target)) return;
       const fresh = await client.getPositions(2, { forceRefresh: true });
       validateExchangePositions(fresh);
       if (target.environment !== quantEnvironment().id ||
           fresh.some(p => Number(p.size) !== 0 && (!p.contract || (p.contract === target.contract &&
             String(p.positionSide ?? p.posSide).toLowerCase() !== (target.side === "long" ? "short" : "long"))))) return;
-      await db.execute({ sql: `DELETE FROM system_config WHERE key=? AND value=? AND NOT EXISTS
+      await db.execute({ sql: `${remove} AND NOT EXISTS
         (SELECT 1 FROM positions WHERE position_uid=? AND ABS(CAST(quantity AS REAL))>0)`,
-        args: [String(row.key), String(row.value), target.positionUid] });
+        args: [...args, target.positionUid] });
     }
   }
 }

@@ -18,7 +18,7 @@ import { latchAccountHalt } from "../services/accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { quantPositionSnapshot, restoreQuantPositionSnapshot } from "./positionSnapshot";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { assertQuantEnvironment, bindRuntimeOwner } from "./environment";
+import { assertQuantEnvironment, bindRuntimeOwner, quantEnvironment } from "./environment";
 import { pendingQuantOrders, updateQuantOrder, type QuantOrderIntent, type QuantOrderContext } from "./orderJournal";
 import { quantEntryPlan, quantFilledStopRisk } from "./entryPlan";
 import { assertValidationStopLeverage } from "./exitPolicy";
@@ -170,6 +170,14 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       const intent = (await pendingQuantOrders(db, captured.symbol)).find(i => i.client_order_id === captured.client_order_id);
       if (!intent) continue;
       const context: QuantOrderContext = JSON.parse(intent.context_json), request = JSON.parse(intent.request_json);
+      if (intent.action === "close" && context.nativeReductionId && intent.status === "prepared") {
+        // Race the adapter's final claim, never roll a sent order back to unsent.
+        if (intent.environment !== quantEnvironment().id) continue;
+        const aborted = await db.execute({sql:`UPDATE quant_order_intents SET status='aborted',updated_at=?
+          WHERE client_order_id=? AND status='prepared'`,args:[new Date().toISOString(),intent.client_order_id]});
+        if (aborted.rowsAffected) results.push({id:intent.client_order_id,status:"aborted"});
+        continue;
+      }
       assertPoolExitCheckpoint(intent,context);
       if(context.multiTargetExit) validateMultiTargetExit(context,request,intent.environment,intent.symbol);
       if (context.legacyClose) {
@@ -362,7 +370,10 @@ export async function recoverQuantOrders(db: Client, client: IExchangeClient): P
       results.push({ id: intent.client_order_id, status: "completed" });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      await updateQuantOrder(db, captured.client_order_id, captured.status === "prepared" ? "prepared" : "uncertain", undefined, reason);
+      if (captured.status === "prepared")
+        await db.execute({sql:"UPDATE quant_order_intents SET last_error=? WHERE client_order_id=? AND status='prepared'",
+          args:[reason,captured.client_order_id]});
+      else await updateQuantOrder(db, captured.client_order_id, "uncertain", undefined, reason);
       await latchAccountHalt(db, openingHaltReason ?? `quant_order_recovery:${captured.symbol}:${reason}`);
       // Even if order history lags, protect exchange-visible exposure using existing account hard stops.
       if (environmentValid && recoveringAddition) {

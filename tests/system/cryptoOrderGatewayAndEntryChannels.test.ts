@@ -179,6 +179,7 @@ try {
   let emergencyCloseInvoked = false;
   const failingStopClient: any = {
     ...transientClient,
+    getOpenOrders: async () => [],
     getOpenConditionalOrders: async () => [],
     findProtectiveStop: async () => null,
     getProtectiveStop: async () => null,

@@ -349,6 +349,17 @@ async function emergencyRestart(url: string, exchange: string) {
     getOpenConditionalOrders: async () => conditional,
   };
   let attempts = 0;
+  let released = false;
+  client.getContractInfo=async()=>({priceTick:0.01});
+  client.findProtectiveStop=async()=>released ? stopDetails("BTC_USDT","809","long",99) : null;
+  await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"long",positionUid:"long",
+    quantity:3,haltReason:"keltner_protection:BTC:entry-long",maxRetries:0,allowEmergencyClose:true,
+    onBeforeEmergencyClose:()=>{released=true;},
+    emergencyCloseFn:async()=>{attempts++;return {success:false};}});
+  assert(released);
+  assert.equal(attempts,0,"protection recovered at entry lock release");
+  assert(await retryNativeReductions(db,client,async()=>assert.fail("recovered stop")));
+  released=false;
   const now=new Date().toISOString();
   await ensureCryptoNativeProtectionOrEmergencyClose({db,client,symbol:"BTC",side:"long",positionUid:"long",
     quantity:3,haltReason:"keltner_protection:BTC:entry-long",maxRetries:0,allowEmergencyClose:true,
