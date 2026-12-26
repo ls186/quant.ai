@@ -267,9 +267,16 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
   if (!row || row.status !== "prepared") throw new Error("量化订单已提交或已终止，禁止重发");
   const context: QuantOrderContext = JSON.parse(row.context_json);
   const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
+  const checkOwner = async () => {
+    // Only a same-environment, reduce-only exit can proceed without a database
+    // binding. A conflicting binding always throws, including for exits.
+    const bound = await checkExecutionOwner(db, row.environment);
+    if (!bound && !(row.action === "close" && JSON.parse(row.request_json).reduceOnly === true))
+      throw new OrderNotSubmittedError("执行库绑定丢失，禁止增加风险");
+  };
   const checkSubmission = async () => {
     assertEnvironment(row.execution, row.environment);
-    await checkExecutionOwner(db, row.environment);
+    await checkOwner();
     assertPoolExitCheckpoint(row, context);
     if(context.multiTargetExit) await assertMultiTargetDispatch(db,row,context);
     await beforeSubmit?.();
@@ -338,6 +345,8 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
       if (row.action === "open") {
         if ((context.config && retiredQuantPeriod(context.config)) || context.signal?.strategy === "minute_scalp") throw new OrderNotSubmittedError(retiredQuantReason);
         await assertEntryAuthorized(row.symbol);
+        // The asynchronous admission/transport callbacks may outlive the binding.
+        await checkOwner();
         assertEnvironment(row.execution, row.environment);
         if (context.signalConfig) assertQuantSignalConfigRevision(context.signalConfig);
         if (context.entryEstimate) assertQuantQuoteFresh(context.entryEstimate);

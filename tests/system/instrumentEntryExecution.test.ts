@@ -1,10 +1,11 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
 import assert from "node:assert/strict";
+import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { quantDb as db } from "../../src/quant/storage";
 import { prepareQuantOrder, submitQuantOrder } from "../../src/quant/orderJournal";
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindExecutionOwner, quantEnvironment } from "../../src/quant/environment";
 import { assertEntryAuthorized, revocationReason } from "../../src/services/instrumentEntryGuard";
 import { initRestingLimitOrdersStorage, modifyRestingOrderByAdmin, syncLlmRestingOrders } from "../../src/services/restingLimitOrderService";
 
@@ -14,6 +15,7 @@ Object.assign(process.env, {
   TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
 });
 await db.executeMultiple(CREATE_TABLES_SQL);
+await bindExecutionOwner(db);
 await initRestingLimitOrdersStorage(db);
 await assertEntryAuthorized("BTC");
 await assertEntryAuthorized("NVDAUSDT", "dry_run");
@@ -21,6 +23,41 @@ await assert.rejects(assertEntryAuthorized("BTC", "dry_run"), /outside_allowlist
 assert.equal(revocationReason("catalog_unavailable"), null);
 assert.equal(revocationReason("instrument_unverified"), null);
 assert.equal(revocationReason("manage_only"), "manage_only");
+
+// Exercise the journal directly, without relying on an entry caller's risk callback.
+for (const action of ["open", "close"] as const) {
+  for (const scenario of ["bound", "missing", "conflict", "late"] as const) {
+    if (scenario === "late" && action === "close") continue;
+    const journal = createClient({ url: ":memory:" });
+    try {
+      await journal.executeMultiple(CREATE_TABLES_SQL);
+      const owner = await bindExecutionOwner(journal);
+      const close = action === "close";
+      const id = await prepareQuantOrder(journal, {
+        execution: "testnet", symbol: "BTC", action, environmentId: owner.id,
+        request: { contract: "BTC_USDT", size: close ? -1 : 1, reduceOnly: close },
+        context: close ? { position: { position_uid: "owned" } } :
+          { signal: { expiresAt: Date.now() + 60000 }, config: {}, intentNote: "fixture" } as any,
+      });
+      const remove = async () => { await journal.execute("DELETE FROM system_config WHERE key='safety:execution_environment'"); };
+      if (scenario === "missing") await remove();
+      if (scenario === "conflict") await journal.execute("UPDATE system_config SET value=json_set(value,'$.account','other') WHERE key='safety:execution_environment'");
+      let sends = 0;
+      const submit = submitQuantOrder(journal, { placeOrder: async request => {
+        await request.beforeSend!();
+        sends++;
+        return { id: "123" };
+      } }, id, undefined, scenario === "late" ? remove : undefined);
+      const allowed = scenario === "bound" || (close && scenario === "missing");
+      if (allowed) await submit;
+      else await assert.rejects(submit, /绑定/);
+      assert.equal(sends, Number(allowed));
+      assert.equal((await journal.execute("SELECT status FROM quant_order_intents")).rows[0].status, allowed ? "acknowledged" : "aborted");
+      if (scenario === "missing" || scenario === "late")
+        assert.equal((await journal.execute("SELECT 1 FROM system_config WHERE key IN ('safety:execution_environment','quant:execution_environment')")).rows.length, 0);
+    } finally { journal.close(); }
+  }
+}
 
 const open = await prepareQuantOrder(db, {
   execution: "testnet", symbol: "BTC", action: "open", request: { contract: "BTC_USDT", size: 1 },
