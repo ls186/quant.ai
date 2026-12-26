@@ -15,7 +15,7 @@ import { buildPortfolioSnapshot, type Holding, type Market } from "../../src/por
 import { adjudicate, baseline } from "../../src/portfolio/planner";
 import { executePortfolio } from "../../src/portfolio/executor";
 import { ensureNativeProtection } from "../../src/services/nativeProtection";
-import { dispatchContext, positionFingerprint } from "../../src/services/decisionDispatch";
+import { dispatchContext, positionFingerprint, saveDispatchConfig } from "../../src/services/decisionDispatch";
 import { bindQuantEnvironment, quantEnvironment } from "../../src/quant/environment";
 import { clearRuntimeConfigOverrides, setRuntimeConfigOverrides } from "../../src/utils/runtimeConfig";
 import { mockNativeStops } from "./helpers/protectiveStops";
@@ -324,7 +324,7 @@ const addReadFailures: Record<string, string> = {
   "invalid-equity": "cross_engine_invalid_equity",
   "hex-equity": "cross_engine_invalid_equity",
 };
-for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed","pullback","late-pullback","read-failure", ...Object.keys(addReadFailures)]) {
+for (const scenario of ["normal","lease-replaced","dispatch-disabled","stop-timeout","stop-race","pause-race","closed","pullback","late-pullback","read-failure", ...Object.keys(addReadFailures)]) {
   const now=Date.now();
   const file = join(mkdtempSync(join(tmpdir(), "portfolio-autonomy-")), "test.db").replaceAll("\\", "/");
   const db = createClient({ url: `file:${file}` });
@@ -332,6 +332,12 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
   await initQuantStorage(db);
   await initPortfolio(db);
   const env = await bindQuantEnvironment(db,"testnet");
+  // Match the persisted lease and enabled dispatcher created by the scheduler.
+  await saveDispatchConfig(db, { enabled: true });
+  await db.execute({
+    sql: "INSERT INTO system_config(key,value,updated_at) VALUES('decision-dispatch:lease',?,?)",
+    args: [JSON.stringify({ owner: "test", until: now + 90_000 }), new Date(now).toISOString()],
+  });
   await db.execute({
     sql: "INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('runtime:AI_PORTFOLIO', ?, ?)",
     args: [JSON.stringify({ epoch: "ep-exec", policy: basePolicy, environment: env.id }), new Date().toISOString()],
@@ -426,6 +432,11 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       return [];
     },
     placeOrder: async (req: any) => {
+      // Withdraw authorization after the add was admitted, before its only wire attempt.
+      if (scenario === "lease-replaced") {
+        await db.execute("UPDATE system_config SET value=json_set(value,'$.owner','other') WHERE key='decision-dispatch:lease'");
+      }
+      if (scenario === "dispatch-disabled") await saveDispatchConfig(db, { enabled: false });
       await req.beforeSend?.();
       const id = String(++lastOrderId);
       const qty = Math.abs(Number(req.size));
@@ -720,6 +731,18 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       () => executePortfolio(db, client, snap, verdict, async () => {}, liveRisk),
     );
     const checkAction=async()=> (await db.execute("SELECT status,receipt,intent_id FROM ai_portfolio_actions WHERE action='add'")).rows[0];
+    if (scenario === "lease-replaced" || scenario === "dispatch-disabled") {
+      const action = await checkAction();
+      assert.equal(action.status, "rejected");
+      assert.equal(JSON.parse(String(action.receipt)).reasonCode, "decision_changed");
+      assert.equal(lastOrderId, 500, "revoked add must not reach the exchange");
+      const intent = (await db.execute({
+        sql: "SELECT status,order_id FROM quant_order_intents WHERE client_order_id=?", args: [action.intent_id],
+      })).rows[0];
+      assert.deepEqual([intent.status, intent.order_id], ["aborted", null]);
+      db.close();
+      continue;
+    }
     if (addReadFailures[scenario]) {
       if (scenario === "gate-expired") {
         clearRuntimeConfigOverrides(["CRYPTO_GLOBAL_MAX_NET_SIDE_NOTIONAL_MULT"]);
@@ -758,6 +781,7 @@ for (const scenario of ["normal","stop-timeout","stop-race","pause-race","closed
       assert.equal(lastOrderId,501);
     }else assert.equal(out.completed,true);
     const act = (await db.execute({ sql: "SELECT status, receipt FROM ai_portfolio_actions WHERE cycle_id=? AND target=?", args: [snap.snapshotId, `position:${uid}`] })).rows[0];
+    assert.equal(lastOrderId, 501, "exactly one add sent");
     assert.equal(act.status, "settled", `add action failed: ${JSON.stringify(act)}`);
     const afterPos = (await db.execute({ sql: "SELECT quantity, entry_price, stop_loss, pyramid_layer_index FROM positions WHERE position_uid=?", args: [uid] })).rows[0];
     assert.equal(Number(afterPos.quantity), 6); // 4 + 2 (half of 4)
