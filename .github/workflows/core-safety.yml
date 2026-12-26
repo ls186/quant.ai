@@ -94,3 +94,7 @@ jobs:
         run: npx tsx tests/system/gateOkxPositionDelivery.test.ts
       - name: OKX account protection regression
         run: npx tsx tests/system/okxAccountProtection.test.ts
+      - name: Quant Lab closed candles and margin regression
+        run: npx tsx tests/system/quantLabBacktestWindowMargin.test.ts
+      - name: Portfolio history schema and pagination regression
+        run: npx tsx tests/system/portfolioHistorySchema.test.ts

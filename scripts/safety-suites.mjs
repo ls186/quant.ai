@@ -1,6 +1,8 @@
 // Deterministic, credential-free core safety & strategy test suites.
 export const safetySuites = {
   fast: [
+    'quantLabBacktestWindowMargin.test.ts',
+    'portfolioHistorySchema.test.ts',
     'googleAuth.test.ts',
     'instrumentPolicy.test.ts',
     'instrumentRestrictions.test.ts',
@@ -85,8 +87,6 @@ export const safetySuites = {
     'usEquityP0P1Hardening.test.ts',
   ],
   core: [
-    'quantLabBacktestWindowMargin.test.ts',
-    'portfolioHistorySchema.test.ts',
     'dataRetention.test.ts',
     'tieredHistory.test.ts',
     'dataRetentionScheduler.test.ts',
