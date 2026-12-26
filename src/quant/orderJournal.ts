@@ -18,7 +18,7 @@ import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { QuantConfig, QuantSignal } from "./strategies";
 import type { QuantAllocation } from "./portfolio";
-import { assertQuantEnvironment } from "./environment";
+import { assertQuantEnvironment, checkExecutionOwner } from "./environment";
 import { initQuantStorage } from "./storage";
 import { exchangeIdentifier } from "../utils/exchangeIdentifier";
 import { OrderNotSubmittedError } from "../services/orderSubmissionError";
@@ -171,7 +171,8 @@ export async function prepareQuantOrder(db: Client, input: {
   const pending = await pendingQuantOrders(db, input.action === "close" ? input.symbol : undefined);
   if (pending.length) {
     const halt = await db.execute("SELECT value FROM system_config WHERE key='safety:account_halt'");
-    const hardClose = halt.rows[0] && JSON.parse(String(halt.rows[0].value)).closeRequired === true;
+    const active = halt.rows[0] && JSON.parse(String(halt.rows[0].value));
+    const hardClose = active?.environment === env.id && active.closeRequired === true;
     if (input.action==='close' && input.context.emergency && pending.some(order=>order.action==='close' &&
         JSON.parse(order.context_json).position?.position_uid===input.context.position?.position_uid))
       throw new OrderNotSubmittedError('该逻辑仓已有待核对减仓，禁止重复应急委托；其他成员仍可降险');
@@ -254,6 +255,7 @@ export async function submitQuantOrder(db: Client, client: Pick<IExchangeClient,
   const assertEnvironment = context.legacyClose ? assertLegacyCloseEnvironment : assertQuantEnvironment;
   const checkSubmission = async () => {
     assertEnvironment(row.execution, row.environment);
+    await checkExecutionOwner(db, row.environment);
     assertPoolExitCheckpoint(row, context);
     if(context.multiTargetExit) await assertMultiTargetDispatch(db,row,context);
     await beforeSubmit?.();

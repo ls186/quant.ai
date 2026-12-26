@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../src/quant/environment";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -49,7 +50,8 @@ async function collectRealBackendAccountPayloads() {
 			wallet_balance_usdt REAL,
 			unrealized_pnl REAL,
 			realized_pnl REAL NOT NULL,
-			return_percent REAL NOT NULL
+			return_percent REAL NOT NULL,
+			environment TEXT DEFAULT '${quantEnvironment().id}'
 		)`);
 		const { createApiRoutes } = await import("../src/api/routes");
 		let mockedSnap: any = null;

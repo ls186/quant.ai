@@ -1,17 +1,18 @@
+import { quantEnvironment } from "../quant/environment";
 import type { Client } from "@libsql/client";
 
 const cacheMs = 60_000;
 
 export function createDashboardSharpeReader(db: Pick<Client, "execute">, clock = () => performance.now()) {
+  let environment = quantEnvironment().id;
   let cached: { value: number; expiresAt: number } | undefined;
   let pending: Promise<number> | undefined;
 
-  async function calculate() {
-    // The deployed planner can choose the narrower time index and read the whole
-    // account table. This projection needs only the existing covering index.
-    const { rows } = await db.execute(
-      "SELECT total_value FROM account_history INDEXED BY idx_account_history_stats_instant ORDER BY julianday(timestamp) ASC, id ASC",
-    );
+  async function calculate(env: string) {
+    const { rows } = await db.execute({
+      sql: "SELECT total_value FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp), id",
+      args: [env],
+    });
     const returns: number[] = [];
     for (let i = 1; i < rows.length; i++) {
       const prev = Number.parseFloat(String(rows[i - 1].total_value || "0"));
@@ -26,11 +27,17 @@ export function createDashboardSharpeReader(db: Pick<Client, "execute">, clock =
   }
 
   return async () => {
+    const env = quantEnvironment().id;
+    if (environment !== env) {
+      environment = env;
+      cached = pending = undefined;
+    }
     if (cached && clock() < cached.expiresAt) return cached.value;
-    pending ??= calculate().then(value => {
+    pending ??= calculate(env).then(value => {
+      if (env !== environment) return 0;
       cached = { value, expiresAt: clock() + cacheMs };
       return value;
-    }).finally(() => { pending = undefined; });
+    }).finally(() => { if (env === environment) pending = undefined; });
     return pending;
   };
 }

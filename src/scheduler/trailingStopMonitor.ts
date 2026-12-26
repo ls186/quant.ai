@@ -68,6 +68,7 @@ import { isExternalObserveOnlyPosition } from "../services/externalPositionPolic
 import { createClient } from "../database/runtimeClient";
 import { createExchangeClient } from "../services/exchangeClient";
 import { filterOutTokenizedStockExchangePositions } from "../services/tokenizedStockOrderOwnership";
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { quantEnvironment } from "../quant/environment";
 import { computeVolatility, getCachedCandles, getCooldownMs, getMinHoldMs, inCooldown, markCooldown, getStopLossPriorityBuffer, computeTrendStrength, clearMonitoringCache, tryAcquireSymbolActionLock, releaseSymbolActionLock } from "../utils/monitoring";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
@@ -118,6 +119,7 @@ const positionPnlHistory = new Map<string, {
 const pendingTrailingStop = new Map<string, number>();
 
 // 账户净值峰值记录（用于精确捕获账户净值峰值）
+let accountPeakEnvironment = "";
 let accountPeakBalance: number = 0;
 let accountCheckCount: number = 0;
 
@@ -276,15 +278,10 @@ export async function runTrailingStopCheck(autoCloseEnabled: boolean, positionsS
         const totalBalance = accountTotal + unrealisedPnl; // 包含未实现盈亏的真实总资产
         
         // 初始化峰值（首次运行）
-        if (accountPeakBalance === 0) {
-          // 从数据库获取历史峰值
-          const peakResult = await dbClient.execute(
-            "SELECT MAX(total_value) as peak FROM account_history"
-          );
-          accountPeakBalance = peakResult.rows[0]?.peak 
-            ? Number.parseFloat(peakResult.rows[0].peak as string)
-            : totalBalance;
-          
+        const env = quantEnvironment();
+        if (accountPeakBalance === 0 || accountPeakEnvironment !== env.id) {
+          accountPeakBalance = (await readAccountHistoryStats(dbClient, env)).peak ?? totalBalance;
+          accountPeakEnvironment = env.id;
           logger.info(`账户净值峰值初始化: ${accountPeakBalance.toFixed(2)} USDT`);
         }
         

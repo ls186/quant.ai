@@ -1,3 +1,4 @@
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "./exchangeClient";
 import { ACCOUNT_HALT_KEY, checkAccountSafety, getAccountHalt, type AccountHalt } from "./accountSafety";
@@ -327,9 +328,8 @@ async function localSnapshot(db: Reader) {
   const candidates = table.rows.length ? (await db.execute(`SELECT * FROM position_cycle_candidates
     WHERE linked_position_uid IN (SELECT position_uid FROM positions WHERE ABS(CAST(quantity AS REAL))>0)
       OR (status IN ('created','promoted_to_llm') AND claim_token IS NOT NULL) ORDER BY id`)).rows : [];
-  const peak = (await db.execute("SELECT MAX(CAST(total_value AS REAL)) AS peak FROM account_history")).rows;
-  const baseline = (await db.execute("SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1")).rows;
-  return { positions, config, candidates, peak, baseline };
+  const history = await readAccountHistoryStats(db, quantEnvironment());
+  return { positions, config, candidates, history };
 }
 function environmentSnapshot() {
   return JSON.stringify([quantEnvironment(), ...["EXTREME_STOP_LOSS_PERCENT", "ACCOUNT_STOP_LOSS_USDT", "ACCOUNT_MAX_LOSS_USDT",
@@ -490,6 +490,7 @@ export async function clearProtectedAccountHaltAfterManualReconciliation(
     if (expectedHalt) throw new Error("账户熔断已变化，请刷新后重试");
     return { positions: 0, logicalPositions: 0, conditionalOrders: 0, protection: [] };
   }
+  if (originalHalt.ownershipUnverified) throw new Error("熔断归属未核实，禁止解除");
   if (expectedHalt && JSON.stringify(originalHalt) !== JSON.stringify(expectedHalt)) {
     throw new Error("账户熔断已变化，请刷新后重试");
   }

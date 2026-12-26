@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -97,9 +98,6 @@ async function main() {
 			realized_pnl REAL NOT NULL,
 			return_percent REAL NOT NULL
 		)`);
-		await db.execute(
-			"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-01T00:00:00Z', 600, 175, 100, 500, 0, 0)",
-		);
 		const { OkxClient } = await import("../../src/services/okxClient");
 		const { resetExchangeClient } = await import("../../src/services/exchangeClient");
 		const prevExchange = process.env.EXCHANGE;
@@ -117,6 +115,10 @@ async function main() {
 			OKX_API_SECRET: "offline-secret",
 			OKX_API_PASSPHRASE: "offline-pass",
 		});
+		await db.execute(`ALTER TABLE account_history ADD COLUMN environment TEXT DEFAULT '${quantEnvironment().id}'`);
+		await db.execute(
+			"INSERT INTO account_history (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent) VALUES ('2026-01-01T00:00:00Z', 600, 175, 100, 500, 0, 0)",
+		);
 		try {
 			for (const [label, payload, expectedWallet, expectedUpl] of [
 				[

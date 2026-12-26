@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../../src/quant/environment";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import { computeTradingAnalytics, toChinaDateParts } from "../../src/services/tradingAnalyticsService";
@@ -96,7 +97,8 @@ async function runTests() {
 		`CREATE TABLE account_history (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			timestamp TEXT,
-			total_value REAL
+			total_value REAL,
+			environment TEXT DEFAULT '${quantEnvironment().id}'
 		)`,
 	]);
 
@@ -118,7 +120,7 @@ async function runTests() {
 		 VALUES ('live', 'uid-btc-1', 1, 'cyc1', '{}')`,
 		// 美股交易 1：NVDA SHORT（2026-12-12 CST），无 meta.realizedPnl，应通过 (entry - close)*qty - fee = (120 - 115)*1 - 0.1 = +4.9 兜底
 		`INSERT INTO tokenized_stock_contract_positions (position_id, symbol, entry_price, opened_at, metadata_json)
-		 VALUES ('eq-nvda-1', 'NVDAUSDT', 120.0, '2026-12-12T01:00:00Z', '{"strategy":"orb_30m_regular","quantoMultiplier":1}')`,
+		 VALUES ('eq-nvda-1', 'NVDAUSDT', 120.0, '2026-12-12T01:00:00Z', '{"executionMode":"testnet","strategy":"orb_30m_regular","quantoMultiplier":1}')`,
 		`INSERT INTO tokenized_stock_contract_trades (position_id, order_id, symbol, contract, side, type, price, quantity, leverage, source, metadata_json, timestamp)
 		 VALUES
 		 ('eq-nvda-1', 'eq-o1', 'NVDAUSDT', 'NVDA_USDT', 'short', 'close', 115.0, 1.0, 2, 'us_equity_quant', '{"fee":0.1}', '2026-12-12T06:00:00Z'),
@@ -135,6 +137,9 @@ async function runTests() {
 		 ('2026-12-11T02:00:00Z', 312),
 		 ('2026-12-12T02:00:00Z', 297),
 		 ('2026-12-13T02:00:00Z', 310)`,
+		`INSERT INTO account_history (timestamp, total_value, environment)
+		 VALUES ('2026-12-09T00:00:00Z', 5000, 'gate:live:0123456789abcdef01234567'),
+		        ('2026-12-09T12:00:00Z', 10000, NULL)`,
 	]);
 
 	// 3a. 全资产 + 不含资金费率

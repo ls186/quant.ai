@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS account_history (
   unrealized_pnl REAL,
   realized_pnl REAL NOT NULL,
   return_percent REAL NOT NULL,
+  environment TEXT,
   sharpe_ratio REAL
 );
 

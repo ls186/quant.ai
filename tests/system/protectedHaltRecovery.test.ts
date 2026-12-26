@@ -431,7 +431,9 @@ console.log("PASS protected halt recovery with verified native SL + tracked nati
       sql: "INSERT INTO quant_order_observations (id, client_order_id, payload, observed_at) VALUES (?, ?, ?, ?)",
       args: [obsHash, clientOrderId, JSON.stringify(obsPayload), Date.parse(reconciledAt)],
     });
+    await (await import("../../src/quant/environment")).bindExecutionOwner(db);
     const halt = {
+      environment: envId,
       reason: `unknown_open_order:GPS:${clientOrderId}`,
       closeRequired: false,
       triggeredAt,

@@ -1,3 +1,5 @@
+import { readAccountHistoryStats } from "../../database/accountHistorySeed";
+import { quantEnvironment } from "../../quant/environment";
 /**
  * quant.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 sixi
@@ -334,13 +336,7 @@ export const calculateRiskTool = createTool({
       const usedMarginPercent = totalBalance > 0 ? (totalMargin / totalBalance) * 100 : 0;
       
       // 从数据库获取初始资金
-      const initialBalanceResult = await dbClient.execute(
-        "SELECT total_value FROM account_history ORDER BY timestamp ASC LIMIT 1"
-      );
-      const initialBalance = initialBalanceResult.rows[0]
-        ? Number.parseFloat(initialBalanceResult.rows[0].total_value as string)
-        : 100;
-      
+      const initialBalance = (await readAccountHistoryStats(dbClient, quantEnvironment())).baseline ?? totalBalance;
       const returnPercent = initialBalance > 0 
         ? ((totalBalance - initialBalance) / initialBalance) * 100 
         : 0;

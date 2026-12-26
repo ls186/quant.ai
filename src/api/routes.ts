@@ -45,6 +45,7 @@ import { manualReceipts, manualTradePath } from "./manualReceipts";
 import { indicatorHealth } from "../services/indicatorService";
 import { readAuditHealth } from "../services/demoExecutionAudit";
 import { nativeProtectionView } from "../services/nativeProtectionView";
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
 import { decisionSource } from "../portfolio/decisionHistory";
@@ -807,13 +808,14 @@ async function readLatestAccountHistorySnapshot(): Promise<{
 	const columns = new Set(
 		(await dbClient.execute("PRAGMA table_info(account_history)")).rows.map((r: any) => String(r.name)),
 	);
+	if (!columns.has("environment")) return null;
 	const hasWalletBalanceColumn = columns.has("wallet_balance_usdt");
 	const result = await dbClient.execute({
 		sql: `SELECT timestamp, total_value, available_cash, unrealized_pnl, return_percent${hasWalletBalanceColumn ? ", wallet_balance_usdt" : ""}
-		      FROM account_history
-		      ORDER BY julianday(timestamp) DESC, id DESC
+		      FROM account_history WHERE environment=?
+		      ORDER BY unixepoch(timestamp) DESC, id DESC
 		      LIMIT 1`,
-		args: [],
+		args: [quantEnvironment().id],
 	});
 	const row = result.rows[0] as any;
 	if (!row) return null;
@@ -5450,12 +5452,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			}
 
 			// 初始权益基准优先级：有效历史正权益 > 用户显式配置的 INITIAL_BALANCE；二者均无时为 null（严禁硬编码默认 100 伪造收益率）
-			const initialResult = await dbClient.execute(
-				"SELECT total_value FROM account_history WHERE CAST(total_value AS REAL) > 0 ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
-			);
-			const historyInitialBalance = initialResult.rows[0]
-				? parseStrictFiniteNumber(initialResult.rows[0].total_value)
-				: null;
+			const historyStats = await readAccountHistoryStats(dbClient, quantEnvironment());
+			const historyInitialBalance = historyStats.baseline;
 			const configuredInitialBalance = parseConfiguredInitialBalance(process.env.INITIAL_BALANCE);
 			const initialBalanceSource: "history" | "config" | "none" =
 				historyInitialBalance !== null && historyInitialBalance > 0
@@ -5585,10 +5583,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				readAccountEquityChange(dbClient, equityForChange, observedAt, 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
 				readAccountEquityChange(dbClient, equityForChange, observedAt, 7 * 24 * 60 * 60 * 1000, maxReferenceAgeMs, excludedSeed),
 			]);
-			const peakResult = await dbClient.execute(
-				"SELECT MAX(total_value) as peak_equity FROM account_history",
-			);
-			const historicalPeakEquity = parseStrictFinite(peakResult.rows[0]?.peak_equity);
+			const historicalPeakEquity = historyStats.peak;
 			const peakEquity = equityVerified && equity !== null
 				? Math.max(historicalPeakEquity ?? 0, equity)
 				: historicalPeakEquity;
@@ -6257,9 +6252,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			// 中文注释：默认仍只取最近数据；聚合查询必须显式限定范围，避免无边界扫描。
 			const result = await dbClient.execute({
 				sql: `SELECT timestamp, total_value, unrealized_pnl, return_percent
-				FROM account_history ${filter.where}
+				FROM (SELECT * FROM account_history WHERE environment=?) ${filter.where}
 				ORDER BY julianday(timestamp) DESC, id DESC ${rawLimitSql}`,
-				args,
+				args: [quantEnvironment().id, ...args],
 			});
 
 			const raw = result.rows
@@ -6785,20 +6780,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			// 分批平仓、历史重置或重复对账记录都会让 SUM(trades.pnl) 偏离真实账户表现。
 			let totalPnl = closedTradePnl;
 			try {
-				const initialResult = await dbClient.execute(
-					"SELECT total_value FROM account_history ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1",
-				);
-				const initialBalance = initialResult.rows[0]
-					? Number.parseFloat(String(initialResult.rows[0].total_value || 0))
-					: 0;
+				const initialBalance = (await readAccountHistoryStats(dbClient, quantEnvironment())).baseline ?? 0;
 				if (initialBalance > 0) {
 					const snap = getLatestAccountSnapshot();
 					if (snap && Number.isFinite(Number(snap.totalBalance))) {
 						totalPnl = Number(snap.totalBalance) - initialBalance;
 					} else {
-						const latestResult = await dbClient.execute(
-							"SELECT total_value FROM account_history ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1",
-						);
+						const latestResult = await dbClient.execute({ sql: "SELECT total_value FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp) DESC, id DESC LIMIT 1", args: [quantEnvironment().id] });
 						if (latestResult.rows[0]) {
 							const latestBalance = Number.parseFloat(
 								String(latestResult.rows[0].total_value || 0),
@@ -7624,9 +7612,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const history = await dbClient.execute(
 				"SELECT COUNT(*) as count FROM account_history",
 			);
-			const account = await dbClient.execute(
-				"SELECT total_value, available_cash, timestamp FROM account_history ORDER BY id ASC LIMIT 1",
-			);
+			const account = await dbClient.execute({ sql: "SELECT total_value, available_cash, timestamp FROM account_history WHERE environment=? ORDER BY id ASC LIMIT 1", args: [quantEnvironment().id] });
 			return c.json({
 				success: true,
 				message: "数据初始化完成",
@@ -7759,9 +7745,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 			await initDatabase({ exitOnError: false });
 
-			const account = await dbClient.execute(
-				"SELECT total_value, available_cash, timestamp FROM account_history ORDER BY id ASC LIMIT 1",
-			);
+			const account = await dbClient.execute({ sql: "SELECT total_value, available_cash, timestamp FROM account_history WHERE environment=? ORDER BY id ASC LIMIT 1", args: [quantEnvironment().id] });
 			return c.json({
 				success: true,
 				message: "数据已清空并重置完成",
@@ -10487,9 +10471,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		}
 		if (liveEquityUsdt <= 0) {
 			try {
-				const hist = await dbClient.execute(
-					"SELECT total_value, wallet_balance_usdt FROM account_history ORDER BY id DESC LIMIT 1",
-				);
+				const hist = await dbClient.execute({ sql: "SELECT total_value, wallet_balance_usdt FROM account_history WHERE environment=? ORDER BY id DESC LIMIT 1", args: [quantEnvironment().id] });
 				const row = hist.rows[0] as any;
 				const val = Number.parseFloat(String(row?.total_value ?? row?.wallet_balance_usdt ?? "0"));
 				if (Number.isFinite(val) && val > 0) {

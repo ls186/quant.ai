@@ -1,3 +1,4 @@
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { runOwnedClose } from "../services/automaticCloseGuard";
 import { readReductionPositions } from "../services/reductionPositions";
 import {markUnavailable} from "../system/instrumentAvailability";
@@ -14,7 +15,7 @@ import {quantEnvironment} from '../quant/environment';
 import { filterOutTokenizedStockExchangePositions, readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
 import { isExternalObserveOnlyPosition } from "../services/externalPositionPolicy";
 import { isPositionAutoManagePaused, quantHoldingHours } from "../quant/executionContext";
-import { inspectAndApplyAccountSafety, isNativeLegHalt, latchAccountHalt } from "../services/accountSafety";
+import { type AccountHalt, assertCurrentHalt, inspectAndApplyAccountSafety, isNativeLegHalt, latchAccountHalt } from "../services/accountSafety";
 import { binanceUsdtRiskEnabled } from "../services/binanceUsdtRisk";
 import { loadRuntimeLlmConfig } from "../agents/llmConfig";
 import { extractLlmUsage, extractCompletedStepUsage, normalizeLlmUsage } from "../utils/llmUsage";
@@ -904,9 +905,9 @@ async function calculateSharpeRatio(): Promise<number> {
   try {
     // 尝试获取所有账户历史数据（不限制30天）
     const result = await dbClient.execute({
-      sql: `SELECT total_value, timestamp FROM account_history 
-            ORDER BY julianday(timestamp) ASC, id ASC`,
-      args: [],
+      sql: `SELECT total_value, timestamp FROM account_history WHERE environment=?
+            ORDER BY unixepoch(timestamp), id`,
+      args: [quantEnvironment().id],
     });
     
     if (!result.rows || result.rows.length < 2) {
@@ -970,22 +971,7 @@ async function getAccountInfo() {
     const snap = binanceUsdtRiskEnabled() ? null : getLatestAccountSnapshot();
     const account = snap ? null : await exchangeClient.getFuturesAccount();
     
-    // 从数据库获取初始资金
-    const initialResult = await dbClient.execute(
-      "SELECT total_value FROM account_history ORDER BY julianday(timestamp) ASC, id ASC LIMIT 1"
-    );
-    const initialBalance = initialResult.rows[0]
-      ? Number.parseFloat(initialResult.rows[0].total_value as string)
-      : 100;
-    
-    // 从数据库获取峰值净值
-    const peakResult = await dbClient.execute(
-      "SELECT MAX(total_value) as peak FROM account_history"
-    );
-    const peakBalance = peakResult.rows[0]?.peak 
-      ? Number.parseFloat(peakResult.rows[0].peak as string)
-      : initialBalance;
-    
+    const history = await readAccountHistoryStats(dbClient, quantEnvironment());
     // 从 Gate.io API 返回的数据中提取字段
     const accountTotal = snap ? Math.max(0, Number.parseFloat(String(snap.totalBalance || 0)) - Number.parseFloat(String(snap.unrealisedPnl || 0))) : Number.parseFloat(account.total || "0");
     const availableBalance = snap ? Number.parseFloat(String(snap.availableBalance || 0)) : Number.parseFloat(account.available || "0");
@@ -994,10 +980,12 @@ async function getAccountInfo() {
     // Gate.io 的 account.total 不包含未实现盈亏
     // totalBalance 直接使用 account.total（不包含未实现盈亏）
     const totalBalance = accountTotal;
+    const initialBalance = history.baseline ?? totalBalance;
+    const peakBalance = history.peak ?? initialBalance;
     
     // 实时收益率 = (总资产 - 初始资金) / 初始资金 * 100
     // 总资产不包含未实现盈亏，收益率反映已实现盈亏
-    const returnPercent = ((totalBalance - initialBalance) / initialBalance) * 100;
+    const returnPercent = initialBalance > 0 ? ((totalBalance - initialBalance) / initialBalance) * 100 : 0;
     
     // 计算 Sharpe Ratio
     const sharpeRatio = await calculateSharpeRatio();
@@ -1428,12 +1416,14 @@ function parseAlertsFromDecision(decisionText: string): Array<{symbol: string; p
 /**
  * 清仓所有持仓
  */
-export async function closeAllPositions(reason: string): Promise<boolean> {
+export async function closeAllPositions(reason: string, expected?: AccountHalt): Promise<boolean> {
+  const halt = expected ?? await latchAccountHalt(dbClient, reason, true);
+  const recheck = () => assertCurrentHalt(dbClient, halt);
+  await recheck();
   const exchangeClient = createExchangeClient();
-  const halt = await latchAccountHalt(dbClient, reason, true);
   const closeOwned = (owner: {symbol:string; side:"long" | "short"; positionUid:string}) =>
     runOwnedClose(dbClient,exchangeClient,owner,() =>
-      closePositionTool.execute!({ ...owner, percentage:100, force:true }));
+      closePositionTool.execute!({ ...owner, percentage:100, force:true }), recheck);
   // Older versions persisted a fill-specific failure as an account sweep.
   // A restart must not turn that stale reason into authority over other legs.
   if (isNativeLegHalt(halt)) {
@@ -1475,6 +1465,7 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
           : [envId, order.contract, id, envId, order.contract.slice(0, -5), id];
         const owned = await dbClient.execute({ sql: ownedSql, args: ownedArgs });
         if (!owned.rows.length) { ordersCleared = false; continue; }
+        await recheck();
         await exchangeClient.cancelOrder(id, order.contract);
       }
       catch (error) { ordersCleared = false; logger.error("账户清仓撤单失败", error); }
@@ -1486,7 +1477,8 @@ export async function closeAllPositions(reason: string): Promise<boolean> {
     const { executeTokenizedStockContractClose } = await import("../services/tokenizedStockContractTradingService");
     for (const position of tokenized.positions) {
       if (position.externalObserveOnly) continue;
-      const result = await executeTokenizedStockContractClose({ positionId: position.positionId, percent: 100, source: "account_protection" }, { client: exchangeClient });
+      await recheck();
+      const result = await executeTokenizedStockContractClose({ positionId: position.positionId, percent: 100, source: "account_protection" }, { client: exchangeClient, recheckHalt: recheck });
       if (!result.success) logger.warn({ positionId: position.positionId, reason: result.message }, "美股代币合约清仓等待核对");
     }
   }

@@ -26,7 +26,7 @@ import { createExchangeClient, type FuturesAccountInfo } from "../services/excha
 import { exchangeDecimal, optionalExchangeDecimal } from "../utils/exchangeDecimal";
 import { getChinaTimeISO } from "../utils/timeUtils";
 import { ensureAccountHistoryEnvironmentColumn, readAccountHistoryStats } from "../database/accountHistorySeed";
-import { quantEnvironment } from "../quant/environment";
+import { bindExecutionOwner, executionIdentity } from "../quant/environment";
 
 const logger = createLogger({
   name: "account-recorder",
@@ -48,7 +48,7 @@ export async function recordAccountAssets(
   dbOverride?: Pick<ReturnType<typeof createClient>, "execute">,
 ) {
   try {
-    const env = quantEnvironment();
+    const env = executionIdentity();
     const targetDb = dbOverride ?? dbClient;
     const account = accountSnapshot ?? await createExchangeClient().getFuturesAccount();
     if (!account || typeof account !== "object") {
@@ -80,6 +80,7 @@ export async function recordAccountAssets(
       return null;
     }
     
+    await bindExecutionOwner(targetDb, env.id);
     await ensureAccountHistoryEnvironmentColumn(targetDb);
     const history = await readAccountHistoryStats(targetDb, env);
     const initialBalance = history.baseline ?? totalBalance;
@@ -91,6 +92,7 @@ export async function recordAccountAssets(
       : 0;
     
     // Save to database with environment tag to isolate testnet/live equity peaks
+    if (executionIdentity().id !== env.id) throw new Error("账户快照环境已变化");
     await targetDb.execute({
       sql: `INSERT INTO account_history 
             (timestamp, total_value, available_cash, wallet_balance_usdt, unrealized_pnl, realized_pnl, return_percent, environment)
@@ -103,7 +105,7 @@ export async function recordAccountAssets(
         unrealisedPnl,
         realizedPnl,
         returnPercent,
-        env.account === "unconfigured" ? null : env.id,
+        env.id,
       ],
     });
     

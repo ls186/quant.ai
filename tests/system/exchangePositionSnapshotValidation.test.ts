@@ -1600,6 +1600,8 @@ async function main() {
     const prevSymbols = process.env.TRADING_SYMBOLS;
     const prevBlacklist = process.env.SYMBOL_BLACKLIST;
     const prevOkxGetAllContracts = OkxClient.prototype.getAllContracts;
+    // The next isolated fixture exercises a different execution owner.
+    await db.execute("DELETE FROM system_config WHERE key='safety:execution_environment'");
     Object.assign(process.env, { EXCHANGE: "okx", OKX_USE_TESTNET: "true", TRADING_SYMBOLS: "BTC,ETH,SOL", SYMBOL_BLACKLIST: "" });
     OkxClient.prototype.getAllContracts = async () =>
       ["BTC", "ETH", "SOL"].map((base) => ({

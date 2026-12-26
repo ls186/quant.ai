@@ -16,192 +16,37 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-/**
- * 从交易所同步账户资金并重新初始化数据库
- * 支持 Gate.io 和 OKX 交易所
- */
 import "dotenv/config";
-import { createClient } from "@libsql/client";
-import { CREATE_TABLES_SQL } from "./schema";
-import { createLogger } from "../utils/loggerUtils";
-import { createExchangeClient, getExchangeType } from "../services/exchangeClient";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { createClient } from "./runtimeClient";
+import { initDatabase } from "./init";
+import { getPrimaryDatabaseUrl } from "./fileDatabase";
+import { bindRuntimeOwner, executionIdentity } from "../quant/environment";
+import { createExchangeClient } from "../services/exchangeClient";
+import { recordAccountAssets } from "../scheduler/accountRecorder";
 import { reconcileLocalPositionsWithExchange } from "../utils/tradeReconciliation";
-import * as fs from "node:fs";
-import * as path from "node:path";
 
-const logger = createLogger({
-  name: "sync-from-exchange",
-  level: "info",
-});
-
-async function syncFromExchange() {
+/** Append a verified observation and reconcile positions without resetting history or halts. */
+export async function syncFromExchange(gateOnly = false) {
+  const env = executionIdentity();
+  if (gateOnly && env.exchange !== "gate") throw new Error("Gate sync requires EXCHANGE=gate");
+  await initDatabase({ exitOnError: false });
+  const db = createClient({ url: getPrimaryDatabaseUrl() });
   try {
-    const exchangeType = getExchangeType();
-    const exchangeName = exchangeType === "binance" ? "Binance" : exchangeType === "okx" ? "OKX" : "Gate.io";
-    
-    logger.info(`🔄 从 ${exchangeName} 同步账户信息...`);
-    
-    // 1. 连接交易所获取当前账户余额
+    await bindRuntimeOwner(db, env.id);
     const exchangeClient = createExchangeClient();
     const account = await exchangeClient.getFuturesAccount();
-    
-    const accountTotal = Number.parseFloat(account.total || "0");
-    const availableBalance = Number.parseFloat(account.available || "0");
-    const unrealizedPnl = account.uplMissing === true || account.unrealisedPnl == null || account.unrealisedPnl === ""
-      ? null : Number.parseFloat(account.unrealisedPnl);
-    const pnlLabel = unrealizedPnl === null ? "未核实" : `${unrealizedPnl >= 0 ? "+" : ""}${unrealizedPnl} USDT`;
-    
-    // 交易所的 account.total 可能不包含未实现盈亏（视交易所而定）
-    // 真实总资产 = account.total + unrealisedPnl
-    const currentBalance = accountTotal + (unrealizedPnl ?? 0);
-    
-    logger.info(`\n📊 ${exchangeName} 当前账户状态:`);
-    logger.info(`   账户余额: ${accountTotal} USDT`);
-    logger.info(`   未实现盈亏: ${pnlLabel}`);
-    logger.info(`   总资产(含盈亏): ${currentBalance} USDT`);
-    logger.info(`   可用资金: ${availableBalance} USDT`);
-    
-    // 2. 获取持仓信息
-    const positions = await exchangeClient.getPositions();
-    const activePositions = positions.filter(p => Number.parseFloat(p.size || "0") !== 0);
-    logger.info(`   当前持仓数: ${activePositions.length}`);
-    
-    if (activePositions.length > 0) {
-      logger.info(`\n   持仓详情:`);
-      for (const pos of activePositions) {
-        const size = Number.parseFloat(pos.size || "0");
-        const symbol = pos.contract.replace("_USDT", "");
-        const side = size > 0 ? "做多" : "做空";
-        const pnl = Number.parseFloat(pos.unrealisedPnl || "0");
-        logger.info(`     ${symbol}: ${Math.abs(size)} 张 (${side}) | 盈亏: ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDT`);
-      }
-    }
-    
-    // 3. 确认是否继续
-    logger.info(`\n${"=".repeat(60)}`);
-    logger.info(`⚠️  将以当前账户资金 ${currentBalance} USDT 作为新的初始资金`);
-    logger.info(`   这将重置所有历史数据和收益率统计！`);
-    logger.info(`${"=".repeat(60)}\n`);
-    
-    // 等待 3 秒让用户看清信息
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    
-    // 4. 连接数据库
-    const dbUrl = process.env.DATABASE_URL || "file:./.voltagent/trading.db";
-    logger.info(`📦 连接数据库: ${dbUrl}`);
-    
-    const client = createClient({
-      url: dbUrl,
-    });
-    
-    // 5. 删除现有表
-    logger.info("🗑️  删除现有表...");
-    await client.executeMultiple(`
-      DROP TABLE IF EXISTS trades;
-      DROP TABLE IF EXISTS trade_reconciliations;
-      DROP TABLE IF EXISTS positions;
-      DROP TABLE IF EXISTS account_history;
-      DROP TABLE IF EXISTS trading_signals;
-      DROP TABLE IF EXISTS agent_decisions;
-      DROP TABLE IF EXISTS schema_migrations;
-    `);
-    logger.info("✅ 现有表已删除");
-    
-    // 6. 创建新表
-    logger.info("📦 创建新表...");
-    await client.executeMultiple(CREATE_TABLES_SQL);
-    logger.info("✅ 表创建完成");
-    
-    // 7. 插入初始账户记录（使用交易所的实际资金）
-    logger.info(`💰 插入初始资金记录: ${currentBalance} USDT`);
-    await client.execute({
-      sql: `INSERT INTO account_history 
-            (timestamp, total_value, available_cash, unrealized_pnl, realized_pnl, return_percent) 
-            VALUES (?, ?, ?, ?, ?, ?)`,
-      args: [
-        new Date().toISOString(),
-        currentBalance,
-        availableBalance,
-        unrealizedPnl,
-        0, // realized_pnl 从 0 开始
-        0, // return_percent 从 0% 开始
-      ],
-    });
-    
-    // 8. 同步持仓到数据库，统一生成逻辑仓位字段
-    if (activePositions.length > 0) {
-      logger.info(`\n🔄 同步 ${activePositions.length} 个持仓到数据库...`);
-    }
-    const repairs = await reconcileLocalPositionsWithExchange({
-      dbClient: client,
-      exchangeClient,
-      exchangePositions: positions,
-    });
-    for (const repair of repairs.filter((item) => item.repaired)) {
-      logger.info(`   ✅ ${repair.symbol}: ${repair.action} | ${repair.reason}`);
-    }
-    
-    // 9. 更新 .env 文件中的 INITIAL_BALANCE
-    logger.info(`\n🔧 更新 .env 文件...`);
-    try {
-      const envPath = path.join(process.cwd(), ".env");
-      let envContent = fs.readFileSync(envPath, "utf-8");
-      
-      // 替换 INITIAL_BALANCE 的值
-      const newBalance = currentBalance.toFixed(2);
-      const balanceRegex = /^INITIAL_BALANCE=.*$/m;
-      
-      if (balanceRegex.test(envContent)) {
-        // 如果存在，则替换
-        envContent = envContent.replace(balanceRegex, `INITIAL_BALANCE=${newBalance}`);
-        logger.info(`   更新 INITIAL_BALANCE: ${newBalance} USDT`);
-      } else {
-        // 如果不存在，则在交易配置部分添加
-        const tradingConfigRegex = /(# 交易配置[\s\S]*?)(# =+)/;
-        if (tradingConfigRegex.test(envContent)) {
-          envContent = envContent.replace(
-            tradingConfigRegex,
-            `$1INITIAL_BALANCE=${newBalance}\n\n$2`
-          );
-          logger.info(`   添加 INITIAL_BALANCE: ${newBalance} USDT`);
-        }
-      }
-      
-      fs.writeFileSync(envPath, envContent, "utf-8");
-      logger.info(`✅ .env 文件已更新`);
-    } catch (error) {
-      logger.warn(`⚠️  更新 .env 文件失败:`, error);
-      logger.warn(`   请手动设置 INITIAL_BALANCE=${currentBalance.toFixed(2)}`);
-    }
-    
-    // 10. 显示最终状态
-    logger.info(`\n${"=".repeat(60)}`);
-    logger.info("✅ 数据库和配置同步完成！");
-    logger.info(`${"=".repeat(60)}`);
-    
-    logger.info(`\n📊 新的初始状态:`);
-    logger.info(`   交易所: ${exchangeName}`);
-    logger.info(`   总资产: ${currentBalance} USDT`);
-    logger.info(`   可用资金: ${availableBalance} USDT`);
-    logger.info(`   未实现盈亏: ${pnlLabel}`);
-    logger.info(`   已实现盈亏: 0 USDT`);
-    logger.info(`   总收益率: 0%`);
-    logger.info(`   持仓数: ${activePositions.length}`);
-    
-    logger.info(`\n💡 提示:`);
-    logger.info(`   1. 数据库已同步，初始资金: ${currentBalance.toFixed(2)} USDT`);
-    logger.info(`   2. .env 文件已更新，INITIAL_BALANCE: ${currentBalance.toFixed(2)} USDT`);
-    logger.info(`   3. 从现在开始，收益率将基于此金额计算`);
-    logger.info(`\n🚀 可以运行以下命令启动交易系统:`);
-    logger.info(`   npm run trading:start`);
-    
-    client.close();
-  } catch (error) {
-    logger.error("❌ 同步失败:", error as any);
-    process.exit(1);
+    const exchangePositions = await exchangeClient.getPositions();
+    await bindRuntimeOwner(db, env.id);
+    if (!await recordAccountAssets(false, account, db)) throw new Error("账户快照未通过验证，同步停止");
+    await bindRuntimeOwner(db, env.id);
+    return await reconcileLocalPositionsWithExchange({ dbClient: db, exchangeClient, exchangePositions });
+  } finally {
+    db.close();
   }
 }
 
-// 执行同步
-syncFromExchange();
-
+if (resolve(process.argv[1] || "") === fileURLToPath(import.meta.url)) {
+  syncFromExchange().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

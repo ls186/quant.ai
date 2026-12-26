@@ -1,5 +1,5 @@
 import type { Client } from "@libsql/client";
-import { quantEnvironment, type QuantEnvironment } from "../quant/environment";
+import { bindRuntimeOwner, checkExecutionOwner, executionIdentity, type QuantEnvironment } from "../quant/environment";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 
 export const ACCOUNT_SEED_KEY = "account_history:configured_seed";
@@ -32,20 +32,12 @@ export async function ensureAccountHistoryEnvironmentColumn(db: HistoryDb) {
   return true;
 }
 
-/** A database binding or a later tagged sample cannot attest to earlier rows.
- * Only call after independent reconciliation of this specific observation. */
-export async function bindReconciledHistoryRow(db: HistoryDb, row: {
-  id: number; timestamp: string; totalValue: number; environment: string;
-}) {
-  const env = quantEnvironment();
-  if (env.account === "unconfigured" || env.id !== row.environment) throw new Error("Account history environment mismatch");
-  await ensureAccountHistoryEnvironmentColumn(db);
-  const result = await db.execute({
-    sql: "UPDATE account_history SET environment=? WHERE id=? AND timestamp=? AND total_value=? AND environment IS NULL",
-    args: [env.id, row.id, row.timestamp, row.totalValue],
-  });
-  if (result.rowsAffected !== 1) throw new Error("Account history reconciliation conflict");
-}
+// Only a complete exchange:network:account fingerprint is attributable.
+// This also covers NULL, whitespace, "unconfigured" and malformed old tags.
+export const unresolvedHistory = `(environment IS NULL OR
+  substr(environment, 1, length(environment) - 24) NOT IN
+    ('gate:testnet:', 'gate:live:', 'okx:testnet:', 'okx:live:', 'binance:testnet:', 'binance:live:')
+  OR substr(environment, -24) GLOB '*[^0-9a-f]*')`;
 
 export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironment) {
   if (env.account === "unconfigured") return { unresolved: true, baseline: null, peak: null };
@@ -59,8 +51,7 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
       (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment = ?) AS peak,
       (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL)>0
         ORDER BY unixepoch(timestamp), id LIMIT 1) AS baseline,
-      EXISTS(SELECT 1 FROM account_history WHERE environment IS NULL OR trim(environment)=''
-        OR environment LIKE '%:unconfigured') AS unresolved`,
+      EXISTS(SELECT 1 FROM account_history WHERE ${unresolvedHistory}) AS unresolved`,
     args: [env.id, env.id],
   });
   const row = result.rows[0];
@@ -71,21 +62,19 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
 /** Insert only into an empty ledger. Persist provenance atomically, never infer it from amounts. */
 export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction">, balance: number | null) {
   if (balance === null || !Number.isFinite(balance) || balance <= 0) return;
-  const env = quantEnvironment();
+  const env = executionIdentity();
   const tx = await db.transaction("write");
   try {
+    await checkExecutionOwner(tx, env.id);
+    await ensureAccountHistoryEnvironmentColumn(tx);
     const timestamp = new Date().toISOString();
     const inserted = await tx.execute({
-      sql: `INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent)
-            SELECT ?,?,?,0,0,0 WHERE NOT EXISTS (SELECT 1 FROM account_history)`,
-      args: [timestamp, balance, balance],
+      sql: `INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent,environment)
+            SELECT ?,?,?,0,0,0,? WHERE NOT EXISTS (SELECT 1 FROM account_history)`,
+      args: [timestamp, balance, balance, env.id],
     });
     if (inserted.rowsAffected) {
-      if (env.account !== "unconfigured") {
-        await ensureAccountHistoryEnvironmentColumn(tx);
-        await tx.execute({ sql: "UPDATE account_history SET environment=? WHERE id=?",
-          args: [env.id, String(inserted.lastInsertRowid)] });
-      }
+      await bindRuntimeOwner(tx, env.id);
       await tx.execute({
         sql: `INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)
               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,

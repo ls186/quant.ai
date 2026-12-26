@@ -14,7 +14,8 @@ import { quantDb } from "../quant/storage";
 import { startQuantFundingMonitor, stopQuantFundingMonitor } from "../quant/fundingMonitor";
 import { runNativeProtectionCheck } from "../services/nativeProtection";
 import { startExchangeUserDataStream, stopExchangeUserDataStream, getExchangeUserDataStreamStatus as getUnifiedExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
-import {quantEnvironment} from "../quant/environment";
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
+import {checkExecutionOwner, quantEnvironment} from "../quant/environment";
 import {markUnavailable,temporaryRestrictions} from "../system/instrumentAvailability";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
@@ -61,8 +62,10 @@ let accountPeakBalance: number = 0;
 let accountCheckCount: number = 0;
 let latestPositions: any[] = [];
 let latestAccount: ({ totalBalance: number; availableBalance: number; unrealisedPnl: number | null; uplMissing: boolean; returnPercent: number; timestamp: string; dashboardBalance?: { walletBalanceUsdt: number | null; equityCurrency: "USD" | "USDT" | null } } & AccountLossGuardResult) | null = null;
+let latestAccountEnvironment: string | undefined;
+let latestRiskEnvironment: string | undefined;
 let latestLiveAccountRisk: LiveAccountRisk | null = null;
-let initialBalance: number | null = null;
+
 let lastRecordedAt: number = 0;
 let lastReconciliationCheckAt: number = 0;
 let lastAlertedReconciliationId: number = 0;
@@ -183,12 +186,14 @@ function initializeRiskCoordinator(manual = false) {
   // 中文注释：只启动各监控器的状态机与日志，由协调器统一执行单次检查，避免重复定时调度。
   startMonitorStateMachinesForCoordinator();
   if (!manual) startQuantFundingMonitor();
-  let latestSafetyAccount: { data: any; fetchedAt: number } | null = null;
+  let latestSafetyAccount: { data: any; fetchedAt: number; environment: string } | null = null;
   accountSafetyScheduler = coordinatorScheduler({
     name: "account-safety", intervalMs: 5000,
     task: async () => {
       const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
       try {
+        const environment = quantEnvironment().id;
+        await checkExecutionOwner(cli, environment);
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
         if (!halt?.closeRequired || isNativeLegHalt(halt)) try {
@@ -199,13 +204,15 @@ function initializeRiskCoordinator(manual = false) {
             latestAccount = null;
             throw error; // Scheduler reports the failure and retries next tick.
           });
-          latestSafetyAccount = { data: accountSnapshot, fetchedAt: Date.now() };
+          await checkExecutionOwner(cli, environment);
+          latestSafetyAccount = { data: accountSnapshot, fetchedAt: Date.now(), environment };
           const checked = await inspectAndApplyAccountSafety(cli, accountSnapshot);
+          latestRiskEnvironment = environment;
           latestLiveAccountRisk = checked.risk;
           halt = checked.halt;
           if (checked.risk.status === "unavailable" && checked.risk.basis === "exchange_equity") {
             latestAccount = null;
-            logger.warn("OKX 账户总权益未核实，禁止增仓，暂停净值与回撤更新，下一轮重查");
+            logger.warn("账户权益或历史归属未核实，禁止增仓，暂停净值与回撤更新，下一轮重查");
           }
         } catch (error) {
           latestSafetyAccount = null;
@@ -217,7 +224,7 @@ function initializeRiskCoordinator(manual = false) {
         }
         if (halt?.closeRequired) {
           const { closeAllPositions } = await import("./tradingLoop");
-          await closeAllPositions(halt.reason);
+          await closeAllPositions(halt.reason, halt);
         }
       } finally { cli.close(); }
     },
@@ -349,12 +356,12 @@ function initializeRiskCoordinator(manual = false) {
     name: "resting-limit-orders",
     intervalMs: 5 * 1000,
     task: async () => {
-      await syncLlmRestingOrders({ liveAccountRisk: latestLiveAccountRisk });
+      await syncLlmRestingOrders({ liveAccountRisk: getLatestLiveAccountRisk() });
       try {
         const { isTokenizedStockModuleEnabled } = await import("../config/tokenizedStockModule");
         if (isTokenizedStockModuleEnabled()) {
           const { syncTokenizedStockRestingOrders } = await import("../services/tokenizedStockContractTradingService");
-          const eqRes = await syncTokenizedStockRestingOrders({ liveAccountRisk: latestLiveAccountRisk });
+          const eqRes = await syncTokenizedStockRestingOrders({ liveAccountRisk: getLatestLiveAccountRisk() });
           if (eqRes.settled > 0 || eqRes.cancelled > 0) {
             logger.info(
               `美股被动限价挂单巡检完成: checked=${eqRes.checked}, settled=${eqRes.settled}, cancelled=${eqRes.cancelled}`,
@@ -434,7 +441,7 @@ function initializeRiskCoordinator(manual = false) {
       try {
         accountCheckCount++;
         const account =
-          latestSafetyAccount && Date.now() - latestSafetyAccount.fetchedAt <= 5500
+          latestSafetyAccount?.environment === fundingScope && Date.now() - latestSafetyAccount.fetchedAt <= 5500
             ? latestSafetyAccount.data
             : await exchangeClient.getFuturesAccount();
         const accountTotal = exchangeDecimal(account.total, "账户余额");
@@ -443,16 +450,14 @@ function initializeRiskCoordinator(manual = false) {
         const uplMissing = account.uplMissing === true || account.unrealisedPnl == null;
         const availableBalance = exchangeDecimal(account.available, "账户可用余额");
         if (!Number.isFinite(totalBalance)) throw new Error("账户净值无效");
-        if (initialBalance === null) {
-          try {
-            const { createClient } = await import("../database/runtimeClient");
-            const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
-            try {
-              const initRes = await cli.execute("SELECT total_value FROM account_history WHERE CAST(total_value AS REAL) > 0 ORDER BY timestamp ASC LIMIT 1");
-              initialBalance = initRes.rows[0] ? Number.parseFloat((initRes.rows[0] as any).total_value as string) : totalBalance;
-            } finally { cli.close(); }
-          } catch {}
-        }
+        let initialBalance: number | null = null;
+        const historyDb = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
+        try {
+          const stats = await readAccountHistoryStats(historyDb, quantEnvironment());
+          initialBalance = stats.unresolved ? null : stats.baseline ?? totalBalance;
+        } catch {
+          logger.warn("账户历史不可用，暂停累计亏损估算");
+        } finally { historyDb.close(); }
         const returnPercent = initialBalance && initialBalance > 0 ? ((totalBalance - initialBalance) / initialBalance) * 100 : 0;
         const lossGuard = evaluateAccountLossGuard({
           currentEquity: totalBalance,
@@ -460,6 +465,11 @@ function initializeRiskCoordinator(manual = false) {
           initialEquity: initialBalance,
           maxLossUsdt: Number.parseFloat(process.env.ACCOUNT_MAX_LOSS_USDT || "0"),
         });
+        if (fundingScope !== quantEnvironment().id) throw new Error("账户快照环境已变化");
+        if (latestAccountEnvironment !== fundingScope) {
+          accountPeakBalance = lastRecordedAt = 0;
+          latestAccountEnvironment = fundingScope;
+        }
         latestAccount = {
           totalBalance,
           availableBalance,
@@ -695,11 +705,11 @@ export function getRiskCoordinatorRuntimeStatus() {
 }
 
 export function getLatestAccountSnapshot() {
-  return latestAccount;
+  return latestAccountEnvironment === quantEnvironment().id ? latestAccount : null;
 }
 
 export function getLatestLiveAccountRisk() {
-  return latestLiveAccountRisk;
+  return latestRiskEnvironment === quantEnvironment().id ? latestLiveAccountRisk : null;
 }
 
 export function getLatestPositionsSnapshot() {

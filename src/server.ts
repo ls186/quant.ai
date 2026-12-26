@@ -16,6 +16,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { bindRuntimeOwner } from "./quant/environment";
 import "dotenv/config";
 import "./database/startupPreflight";
 import { initializeScannerConnectionSettings } from "./services/scannerConnectionSettings";
@@ -190,6 +191,7 @@ async function main() {
 	// 1. 初始化数据库
 	logger.info("初始化数据库...");
 	await initDatabase();
+	await bindRuntimeOwner(quantDb);
 	await hydrateExchangeRateLimitFuses(quantDb).catch(() => {});
 	assertExchangeSupportsLogicalProfiles(getExchangeType());
 

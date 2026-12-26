@@ -1,3 +1,4 @@
+import { quantEnvironment } from "../quant/environment";
 import { ACCOUNT_SEED_KEY } from "./accountHistorySeed";
 import type { Client } from "@libsql/client";
 
@@ -18,12 +19,13 @@ export async function findConfiguredAccountHistorySeed(db: Pick<Client, "execute
 
 /** Bound the response, not the history: retain first/last and both extrema in every bucket. */
 export async function readAccountHistoryRange(db: Pick<Client, "execute">, range: EquityRange, now = Date.now(), excludedId: number | null = null) {
+  const env = quantEnvironment().id;
   let startMs = range === "all" ? now : now - durations[range];
   if (range === "all") {
     const bounds = await db.execute({sql: `SELECT
-      (SELECT timestamp FROM account_history WHERE julianday(timestamp)<=julianday(?) AND id IS NOT ? ORDER BY julianday(timestamp),id LIMIT 1) AS first_at,
-      (SELECT timestamp FROM account_history WHERE julianday(timestamp)<=julianday(?) AND id IS NOT ? ORDER BY julianday(timestamp) DESC,id DESC LIMIT 1) AS last_at`,
-      args:[new Date(now).toISOString(),excludedId,new Date(now).toISOString(),excludedId]});
+      (SELECT timestamp FROM account_history WHERE environment=? AND julianday(timestamp)<=julianday(?) AND id IS NOT ? ORDER BY julianday(timestamp),id LIMIT 1) AS first_at,
+      (SELECT timestamp FROM account_history WHERE environment=? AND julianday(timestamp)<=julianday(?) AND id IS NOT ? ORDER BY julianday(timestamp) DESC,id DESC LIMIT 1) AS last_at`,
+      args:[env,new Date(now).toISOString(),excludedId,env,new Date(now).toISOString(),excludedId]});
     if (bounds.rows[0]?.first_at && bounds.rows[0]?.last_at) {
       startMs = Date.parse(String(bounds.rows[0].first_at));
       now = Date.parse(String(bounds.rows[0].last_at));
@@ -36,7 +38,7 @@ export async function readAccountHistoryRange(db: Pick<Client, "execute">, range
   const result = await db.execute({sql: `WITH filtered AS (
     SELECT id,timestamp,total_value,unrealized_pnl,return_percent,${wallet} AS wallet,julianday(timestamp) AS instant,
       CAST((unixepoch(timestamp)-unixepoch(?)) / ? AS INTEGER) AS bucket
-    FROM account_history WHERE julianday(timestamp)>=julianday(?) AND julianday(timestamp)<=julianday(?) AND id IS NOT ?
+    FROM account_history WHERE environment=? AND julianday(timestamp)>=julianday(?) AND julianday(timestamp)<=julianday(?) AND id IS NOT ?
   ), bounds AS (
     SELECT bucket,MIN(instant) first_at,MAX(instant) last_at,MIN(total_value) low,MAX(total_value) high,
       MIN(wallet) wallet_low,MAX(wallet) wallet_high
@@ -54,7 +56,7 @@ export async function readAccountHistoryRange(db: Pick<Client, "execute">, range
       UNION SELECT low_id FROM selected UNION SELECT high_id FROM selected
       UNION SELECT wallet_low_id FROM selected UNION SELECT wallet_high_id FROM selected)
     ORDER BY julianday(timestamp),id`,
-    args: [start,bucketSeconds,start,end,excludedId]});
+    args: [start,bucketSeconds,env,start,end,excludedId]});
   return { range, start, end, bucketSeconds, sampling: "first_last_min_max", timezone: "Asia/Shanghai",
     history: result.rows.map(row => ({timestamp: String(row.timestamp),totalValue: Number(row.total_value),
       walletBalanceUsdt: row.wallet === null ? null : Number(row.wallet),

@@ -21,6 +21,7 @@ import {isPolicyKey} from "../system/policyKeys";
  * 数据库初始化脚本
  */
 import "dotenv/config";
+import { quantEnvironment } from "../quant/environment";
 import { configuredInitialBalance, seedConfiguredAccountHistory } from "./accountHistorySeed";
 import type { Client, InStatement } from "@libsql/client";
 import { createClient } from "./runtimeClient";
@@ -122,6 +123,7 @@ async function performDatabaseInitialization() {
         await client.execute({ sql: `ALTER TABLE ${table} ADD COLUMN ${ddl}`, args: [] });
       }
     };
+    await addLegacyColumnIfMissing("account_history", "environment", "environment TEXT");
     await addLegacyColumnIfMissing("trades", "position_uid", "position_uid TEXT");
     await addLegacyColumnIfMissing("trades", "time_horizon", "time_horizon TEXT DEFAULT 'medium_term'");
     await addLegacyColumnIfMissing("trades", "risk_profile", "risk_profile TEXT DEFAULT 'medium_term'");
@@ -449,6 +451,7 @@ async function performDatabaseInitialization() {
       },
     });
     await ensureSystemDefaultConfig(client);
+    await client.execute("INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES('account_history:ledger_id',lower(hex(randomblob(16))),datetime('now'))");
 
     if (initialBalance === null && process.env.INITIAL_BALANCE?.trim()) {
       logger.warn("INITIAL_BALANCE 不是有效正数，跳过初始资金写入，保留已有账户历史");
@@ -456,9 +459,10 @@ async function performDatabaseInitialization() {
     await seedConfiguredAccountHistory(client, initialBalance);
 
     // 显示当前账户状态
-    const latestAccount = await client.execute(
-      "SELECT * FROM account_history ORDER BY timestamp DESC LIMIT 1"
-    );
+    const latestAccount = await client.execute({
+      sql: "SELECT * FROM account_history WHERE environment=? ORDER BY unixepoch(timestamp) DESC, id DESC LIMIT 1",
+      args: [quantEnvironment().id],
+    });
 
     if (latestAccount.rows.length > 0) {
       const account = latestAccount.rows[0] as any;

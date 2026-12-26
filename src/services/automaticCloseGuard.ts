@@ -18,11 +18,12 @@ const automaticClose = new AsyncLocalStorage<(uid: string | undefined, size: num
 // A halt determines urgency. It is never proof that a particular exchange leg
 // belongs to the application. Capture one lifecycle and recheck at transport.
 export async function runOwnedClose<T>(db: Client, client: IExchangeClient, owner: Owner,
-    close: () => Promise<T>): Promise<T | undefined> {
+    close: () => Promise<T>, recheck?: () => Promise<void>): Promise<T | undefined> {
   const env = quantEnvironment();
   const { symbol, side, positionUid } = owner;
   if (!positionUid || !symbol || !["long","short"].includes(side)) return;
   const read = async () => {
+    await recheck?.();
     const { positions } = await readReductionPositions(client);
     validateExchangePositions(positions);
     const legs = positions.filter(p => p.contract === symbol + "_USDT" && Number(p.size) !== 0 &&
@@ -36,6 +37,7 @@ export async function runOwnedClose<T>(db: Client, client: IExchangeClient, owne
     const quantity = rows.reduce((n,r) => n + Math.abs(Number(r.quantity)),0);
     const remote = Number(legs[0].size) * (side === "long" ? 1 : -1);
     if (!sameAmount(quantity, remote)) return;
+    await recheck?.();
     return rows.find(r => r.position_uid === positionUid);
   };
   const original = await read();
