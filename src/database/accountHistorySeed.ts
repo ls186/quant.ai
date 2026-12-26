@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import { bindRuntimeOwner, checkExecutionOwner, executionInventoryQueries, executionIdentity, type QuantEnvironment } from "../quant/environment";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 
+export const HISTORY_ORIGIN_KEY = "account_history:origin";
 export const ACCOUNT_SEED_KEY = "account_history:configured_seed";
 
 export function configuredInitialBalance(value: unknown = process.env.INITIAL_BALANCE): number | null {
@@ -42,8 +43,7 @@ export const unresolvedHistory = `(environment IS NULL OR
 export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironment) {
   if (env.account === "unconfigured") return { unresolved: true, baseline: null, peak: null };
   if (!await hasEnvironment(db)) {
-    const rows = (await db.execute("SELECT 1 FROM account_history LIMIT 1")).rows;
-    return { unresolved: rows.length > 0, baseline: null, peak: null };
+    return { unresolved: true, baseline: null, peak: null };
   }
   // Recorder timestamps have second precision. Break same-second ties by insertion id, including ISO millisecond seeds.
   const result = await db.execute({
@@ -51,27 +51,45 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
       (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment = ?) AS peak,
       (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL)>0
         ORDER BY unixepoch(timestamp), id LIMIT 1) AS baseline,
-      EXISTS(SELECT 1 FROM account_history WHERE ${unresolvedHistory}) AS unresolved`,
+      EXISTS(SELECT 1 FROM account_history WHERE ${unresolvedHistory}) AS unresolved,
+      EXISTS(SELECT 1 FROM system_config WHERE key='${HISTORY_ORIGIN_KEY}' AND value='existing') AS migrated`,
     args: [env.id, env.id],
   });
   const row = result.rows[0];
-  return { unresolved: Boolean(row.unresolved), baseline: row.baseline == null ? null : Number(row.baseline),
+  return { unresolved: Boolean(row.unresolved || (row.migrated && row.baseline == null)), baseline: row.baseline == null ? null : Number(row.baseline),
     peak: row.peak == null ? null : Number(row.peak) };
 }
 
 /** Insert only into an empty ledger. Persist provenance atomically, never infer it from amounts. */
-export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction">, balance: number | null) {
-  if (balance === null || !Number.isFinite(balance) || balance <= 0) return;
-  const env = executionIdentity();
+export async function seedConfiguredAccountHistory(db: Pick<Client, "transaction">, balance: number | null,
+  mode: "new" | "existing" | "reset" = "reset") {
   const tx = await db.transaction("write");
   try {
-    if (!await checkExecutionOwner(tx, env.id)) {
-      // An inherited INITIAL_BALANCE must not seed an unclaimed execution ledger.
-      for (const query of await executionInventoryQueries(tx)) {
-        if ((await tx.execute(query.sql + " LIMIT 1")).rows.length) {
-          await tx.commit();
-          return;
-        }
+    // Only first creation may consume startup configuration. Reopening an older
+    // ledger (including one approved before this marker existed) cannot seed it.
+    if (mode !== "reset") {
+      const origin = await tx.execute({sql:"INSERT OR IGNORE INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
+        args:[HISTORY_ORIGIN_KEY, mode]});
+      if (mode !== "new" || !origin.rowsAffected) {
+        await tx.commit();
+        return;
+      }
+    }
+    if (balance === null || !Number.isFinite(balance) || balance <= 0) {
+      await tx.commit();
+      return;
+    }
+    const env = executionIdentity();
+    await checkExecutionOwner(tx, env.id);
+    if (mode === "reset" && (await tx.execute({sql:"SELECT 1 FROM system_config WHERE key=? AND value='existing'",
+      args:[HISTORY_ORIGIN_KEY]})).rows.length) {
+      await tx.commit();
+      return;
+    }
+    for (const query of await executionInventoryQueries(tx)) {
+      if ((await tx.execute(query.sql + " LIMIT 1")).rows.length) {
+        await tx.commit();
+        return;
       }
     }
     await ensureAccountHistoryEnvironmentColumn(tx);

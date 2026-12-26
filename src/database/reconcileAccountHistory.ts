@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createClient, type Client, type Row } from "@libsql/client";
 import { EXECUTION_OWNER_KEY, checkExecutionOwner, executionIdentity, executionInventoryQueries } from "../quant/environment";
 import { resolveFileDatabasePath } from "./fileDatabase";
-import { unresolvedHistory } from "./accountHistorySeed";
+import { HISTORY_ORIGIN_KEY, unresolvedHistory } from "./accountHistorySeed";
 
 type Db = Pick<Client, "execute">;
 const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -42,6 +42,8 @@ export async function executionSnapshot(db: Db) {
     inventory[name] = rows.map(rowHash).sort();
     for (const row of rows) {
       if (name === "system_config" && row.key === "safety:account_halt") halt = row;
+      if (name === "quant_exit_requests" && (row.environment !== env.id || row.execution !== env.network))
+        throw new Error("Foreign execution state: " + name);
       const metadata = row.metadata_json ? JSON.parse(String(row.metadata_json)) : {};
       const context = row.execution_environment ? JSON.parse(String(row.execution_environment)) : {};
       const reduction = name === "system_config" ? JSON.parse(String(row.value)) : {};
@@ -79,6 +81,9 @@ async function applyApproval(tx: Db, proof: any, manifestHash: string) {
     throw new Error("Wrong owner, ledger or stale execution snapshot");
   const now = new Date().toISOString();
   if (proof.action === "owner") {
+    // Approving execution custody does not approve a configured equity baseline.
+    await tx.execute({sql:`INSERT INTO system_config(key,value,updated_at) VALUES(?,'existing',?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,args:[HISTORY_ORIGIN_KEY,now]});
     await tx.execute({sql:"INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)",
       args:[EXECUTION_OWNER_KEY, JSON.stringify(executionIdentity()), now]});
   } else {

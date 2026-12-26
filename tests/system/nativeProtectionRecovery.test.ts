@@ -291,6 +291,7 @@ async function accountEscalation(url:string) {
     await bindRuntimeOwner(db);
     await initQuantStorage(db);
     const account = (total:string) => inspectAndApplyAccountSafety(db,{total,unrealisedPnl:"0"});
+    if (mode==="drawdown") await seedConfiguredAccountHistory(db, 1000);
     const leg = () => latchAccountHalt(db,old,true);
     if (mode==="concurrent") {
       await Promise.all([leg(),account("20"),latchAccountHalt(db,nativeReductionReason,true)]);
@@ -307,7 +308,6 @@ async function accountEscalation(url:string) {
         continue;
       }
       if (mode==="drawdown") {
-        await seedConfiguredAccountHistory(db, 1000);
         await account("750");
       } else {
         await account("50");

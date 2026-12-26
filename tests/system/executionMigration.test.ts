@@ -55,6 +55,8 @@ try {
   assert.equal(await recordAccountAssets(true,snapshot,db), null);
   assert.equal(await checkExecutionOwner(db),false);
   await addHalt(db);
+  process.env.INITIAL_BALANCE = "5000";
+  await initDatabase({exitOnError:false});
   assert.deepEqual(preview("preview").rows,[]);
   const first = preview("preview-owner");
   assert.match(apply({...first,source:"okx:testnet:000000000000000000000000"},true),/Wrong owner/);
@@ -83,7 +85,98 @@ try {
   assert.equal(audits.rows.length,2);
   assert.ok(audits.rows.some(row=>JSON.parse(String(row.value)).priorHalt?.value===legacy));
   await assert.rejects(assertAccountRiskIncreaseAllowed(db,async()=>snapshot), /熔断/);
-  command("tests/system/accountHistoryUpgrade.test.ts",["migrated",url]);
+  for (const phase of ["migrated-normal","migrated","migrated-flat"])
+    command("tests/system/accountHistoryUpgrade.test.ts",[phase,url]);
+
+  // A previously bound pre-marker database, with no halt to mask the admission check.
+  process.env.DATABASE_URL = url+"-old-bound";
+  const bound = createClient({url:process.env.DATABASE_URL});
+  try {
+    await bound.execute("CREATE TABLE system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)");
+    await bindRuntimeOwner(bound);
+    await initDatabase({exitOnError:false});
+    await initDatabase({exitOnError:false});
+    const { seedConfiguredAccountHistory } = await import("../../src/database/accountHistorySeed");
+    await seedConfiguredAccountHistory(bound,5000);
+    assert.equal((await bound.execute("SELECT COUNT(*) n FROM account_history")).rows[0].n,0);
+    await assert.rejects(assertAccountRiskIncreaseAllowed(bound,async()=>snapshot), /核对账户历史/);
+    assert.equal(await getAccountHalt(bound),null);
+    assert.equal((await recordAccountAssets(true,snapshot,bound))?.totalBalance,790);
+    await initDatabase({exitOnError:false});
+    await assertAccountRiskIncreaseAllowed(bound,async()=>snapshot);
+  } finally {bound.close();}
+  delete process.env.INITIAL_BALANCE;
+
+  process.env.DATABASE_URL = url+"-exits";
+  const exits = createClient({url:process.env.DATABASE_URL});
+  try {
+    await initDatabase({exitOnError:false});
+    const { initQuantStorage } = await import("../../src/quant/storage");
+    const { pendingPositionExits, requestPositionExit } = await import("../../src/quant/exitRequests");
+    await initQuantStorage(exits);
+    await exits.execute({sql:"INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent,environment) VALUES('2020-01-01',500,500,0,0,0,?)",args:[owner]});
+    await addHalt(exits);
+    const config = async () => (await exits.execute("SELECT * FROM system_config ORDER BY key")).rows;
+    const note = JSON.stringify({multiQuant:{environment:executionIdentity(),execution:"testnet"}});
+    for (const uid of ["owner","halt","foreign-owner","foreign-halt"]) {
+      await exits.execute({sql:`INSERT INTO positions(position_uid,exchange,symbol,side,quantity,entry_price,current_price,liquidation_price,
+        unrealized_pnl,leverage,entry_order_id,opened_at,source,opened_strategy,intent_note)
+        VALUES(?,'okx',?,'long',2,100,101,55,2,2,?,datetime('now'),'ai','multi_quant:fixture',?)`,args:[uid,uid.toUpperCase(),uid,note]});
+    }
+    for (const uid of ["owner","halt"]) {
+      const mode = "preview-"+uid;
+      const position = (await exits.execute({sql:"SELECT * FROM positions WHERE position_uid=?",args:[uid]})).rows[0];
+      const before = await config();
+      const old = preview(mode);
+      if (uid === "owner") {
+        await requestPositionExit(exits,position,{source:"risk",reason:"stop_loss"});
+      } else {
+        // The only permitted change to an existing authorization is replacement of a legacy profit quote.
+        await exits.execute({sql:"INSERT INTO quant_exit_requests VALUES('halt',?,'testnet','HALT','long','halt',2,?,datetime('now'))",
+          args:[owner,JSON.stringify({source:"risk",reason:"validation_net_profit"})]});
+      }
+      assert.notEqual(old.stateDigest,preview("preflight").stateDigest);
+      assert.match(apply(old,true),/stale/);
+      assert.deepEqual(await config(),before);
+      const current = preview(mode);
+      assert.equal(current.inventory.quant_exit_requests.length,(await pendingPositionExits(exits)).length);
+      if (uid === "halt") {
+        await requestPositionExit(exits,position,{source:"risk",reason:"stop_loss"});
+        assert.match(apply(current,true),/stale/);
+        assert.deepEqual(await config(),before);
+      }
+      const valid = preview(mode);
+      const foreign = "foreign-"+uid;
+      await exits.execute({sql:`INSERT INTO quant_exit_requests SELECT ?,'foreign',execution,?,side,?,quantity,context_json,created_at
+        FROM quant_exit_requests WHERE position_uid='owner'`,args:[foreign,foreign.toUpperCase(),foreign]});
+      assert.match(apply(valid,true),/Foreign execution state: quant_exit_requests/);
+      assert.match(command(cli,["preflight"],true),/Foreign/);
+      assert.deepEqual(await config(),before);
+      await exits.execute({sql:"UPDATE positions SET quantity=0 WHERE position_uid=?",args:[foreign]});
+      assert.equal(preview(mode).inventory.quant_exit_requests.length,uid === "owner" ? 1 : 2);
+      apply(preview(mode));
+    }
+  } finally {exits.close();}
+
+  process.env.DATABASE_URL = url+"-journals";
+  const journals = createClient({url:process.env.DATABASE_URL});
+  try {
+    await journals.executeMultiple(`
+      CREATE TABLE scanner_bridge_orders(signal_id TEXT,environment_id TEXT,action_intent_id TEXT);
+      CREATE TABLE scanner_cooldown_receipts(signal_id TEXT,environment_id TEXT,status TEXT);
+      CREATE TABLE position_action_intents(intent_id TEXT,status TEXT);
+      CREATE TABLE quant_emergency_pool_plans(client_order_id TEXT,payload TEXT);
+      CREATE TABLE quant_order_intents(client_order_id TEXT,status TEXT);
+      INSERT INTO position_action_intents VALUES('a','uncertain');
+      INSERT INTO quant_order_intents VALUES('q','pending');
+      INSERT INTO quant_emergency_pool_plans VALUES('q','{}')`);
+    await journals.execute({sql:"INSERT INTO scanner_bridge_orders VALUES('s',?,'a')",args:[owner]});
+    const active = preview("preflight").inventory;
+    assert.equal(active.scanner_bridge_orders.length,1);
+    assert.equal(active.quant_emergency_pool_plans.length,1);
+    await journals.executeMultiple("UPDATE position_action_intents SET status='committed'; UPDATE quant_order_intents SET status='completed'");
+    assert.deepEqual(preview("preflight").inventory,{});
+  } finally {journals.close();}
 
   // Different, fully tagged ledger. Each pending asset alone must prevent automatic adoption.
   process.env.DATABASE_URL = url+"-tagged";

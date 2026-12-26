@@ -9,7 +9,7 @@ import { createClient } from "@libsql/client";
 const step = process.argv[2];
 process.env.EXCHANGE = "okx";
 process.env.TRADING_ACCOUNT_ID = step === "B" ? "fixture-b" : "fixture-a";
-delete process.env.INITIAL_BALANCE;
+process.env.INITIAL_BALANCE = "5000";
 if (!step) {
   const url = process.env.DATABASE_URL!;
   const db = createClient({ url });
@@ -57,7 +57,9 @@ if (!step) {
   await initDatabase({exitOnError:false});
   await initQuantStorage(db);
   const account = { total: step === "upgrade" ? "850" : "790", available: "100", unrealisedPnl: "0" };
-  let qty = 2;
+  const migrated = step.startsWith("migrated");
+  if (migrated) account.total = step === "migrated-flat" ? "49" : "500";
+  let qty = step === "migrated-flat" ? 0 : 2;
   const orders: any[] = [];
   Object.assign(createExchangeClient(), {
     getFuturesAccount: async () => account,
@@ -93,15 +95,23 @@ if (!step) {
       await cycle();
       await assert.rejects(assertAccountRiskIncreaseAllowed(db, async () => account), /核对账户历史/);
       assert.deepEqual(orders, []);
-    } else if (step === "migrated") {
+    } else if (step === "migrated-flat") {
+      await cycle();
+      assert.deepEqual(orders, []);
+      assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+    } else if (migrated) {
+      await cycle();
+      assert.equal(getLatestLiveAccountRisk()?.status, "unavailable");
       await cycle();
       assert.deepEqual(orders, []);
       assert.equal((await getAccountHalt(db))?.reason, "legacy_halt_manual_review");
-      account.total = "49";
-      await cycle();
-      await cycle();
-      assert.deepEqual(orders, [[true,-2]]);
-      assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+      if (step === "migrated") {
+        account.total = "49";
+        await cycle();
+        await cycle();
+        assert.deepEqual(orders, [[true,-2]]);
+        assert.equal((await getAccountHalt(db))?.reason, "account_equity_floor_reached");
+      }
     } else if (step === "breach") {
       await cycle();
       await cycle();
@@ -115,6 +125,6 @@ if (!step) {
       assert.equal(await raw(), before);
       assert.deepEqual(orders, []);
     }
-    assert.equal((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n, step === "migrated" ? 0 : 2);
+    assert.equal((await db.execute("SELECT COUNT(*) AS n FROM account_history")).rows[0].n, migrated ? 0 : 2);
   } finally { replay.stop(); db.close(); }
 }

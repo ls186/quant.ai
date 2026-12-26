@@ -50,6 +50,10 @@ export async function checkExecutionOwner(db: Db, expected = executionIdentity()
 	return rows.length > 0;
 }
 
+// The migration inventory and the restart dispatcher must see identical requests.
+export const pendingExitSql = `SELECT e.*,p.quantity AS remaining FROM quant_exit_requests e
+  JOIN positions p ON p.position_uid=e.position_uid WHERE ABS(CAST(p.quantity AS REAL))>0`;
+
 // Only fixed schema names and predicates may enter this SQL. Older installations
 // may not yet contain every execution journal.
 const activeState: Record<string, string> = {
@@ -66,12 +70,27 @@ const activeState: Record<string, string> = {
 	ai_portfolio_actions: "status IN ('submitting','check_required')",
 	account_risk_reservations: "status NOT IN ('released','settled')",
 	quant_reduction_requests: "1",
+	quant_exit_requests: "1",
+	scanner_bridge_orders: "1",
+	quant_emergency_pool_plans: "1",
 	system_config: "key='safety:account_halt' OR key GLOB 'safety:native_reduction:*' OR key GLOB 'safety:native_stop:*' OR key GLOB 'safety:native_tp:*'",
 };
 
 export async function executionInventoryQueries(db: Db) {
 	const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => r.name));
+	const hasUid = tables.has("quant_exit_requests") && tables.has("positions") &&
+		(await db.execute("PRAGMA table_info(positions)")).rows.some(r => r.name === "position_uid");
 	return Object.entries(activeState).filter(([name]) => tables.has(name)).map(([name, where]) => {
+		// Incomplete old schemas retain the entire journal for manual review.
+		if (name === "quant_exit_requests" && hasUid) return { name, sql: pendingExitSql };
+		if (name === "scanner_bridge_orders" && tables.has("scanner_cooldown_receipts") && tables.has("position_action_intents"))
+			where = `EXISTS (SELECT 1 FROM scanner_cooldown_receipts r WHERE r.signal_id=scanner_bridge_orders.signal_id
+				AND r.environment_id=scanner_bridge_orders.environment_id AND r.status='pending')
+				OR EXISTS (SELECT 1 FROM position_action_intents a WHERE a.intent_id=scanner_bridge_orders.action_intent_id
+					AND a.status IN ('pending','uncertain'))`;
+		if (name === "quant_emergency_pool_plans" && tables.has("quant_order_intents"))
+			where = `EXISTS (SELECT 1 FROM quant_order_intents i WHERE i.client_order_id=quant_emergency_pool_plans.client_order_id
+				AND (i.status IS NULL OR i.status NOT IN ('completed','unfilled','aborted')))`;
 		if (name === "quant_reduction_requests" && tables.has("quant_reduction_completions"))
 			where = "NOT EXISTS (SELECT 1 FROM quant_reduction_completions c WHERE c.action_key=quant_reduction_requests.action_key)";
 		return { name, sql: `SELECT * FROM ${name} WHERE ${where}` };
