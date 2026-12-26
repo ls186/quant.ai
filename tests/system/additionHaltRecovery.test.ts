@@ -209,7 +209,11 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 			return read(c, id);
 		};
 		client.placeProtectiveStop = async (c: string, ...args: any[]) => {
-			if (c === contract) writes++;
+			if (c === contract) {
+				writes++;
+				// The failed BTC stop is terminal. Its replacement must have a new ID.
+				if (mode === "write") return mockNativeStops("stop-2").placeProtectiveStop(c, args[0], args[1]);
+			}
 			return place(c, ...args);
 		};
 		if (restart) {
