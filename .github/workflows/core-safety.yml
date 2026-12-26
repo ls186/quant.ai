@@ -72,6 +72,8 @@ jobs:
         run: npx tsx tests/system/accountInitialization.test.ts
       - name: Dashboard read security & INITIAL_BALANCE API parity regression
         run: npx tsx tests/system/dashboardReadSecurity.test.ts
+      - name: Quant lab concurrent submission regression
+        run: npx tsx tests/system/quantLabMutex.test.ts
       - name: WebSocket subscription ack & three-venue state machine regression
         run: npx tsx tests/system/websocketSubscriptionAck.test.ts
       - name: Binance WebSocket demand reconciliation regression

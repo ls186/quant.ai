@@ -12000,7 +12000,16 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       return c.json({ success: false, message: error.message }, 500);
     }
   });
-  let quantLabRunning = false;
+  // Claim synchronously after preflight awaits, before publishing a job.
+  let labOwner: { kind: "quant" | "scanner" } | undefined;
+  const tryClaimLab = (scanner: { running(): boolean }, kind: "quant" | "scanner" = "quant") => {
+    if (labOwner || scanner.running()) return;
+    const owner = { kind };
+    labOwner = owner;
+    return () => {
+      if (labOwner === owner) labOwner = undefined;
+    };
+  };
   const scannerLab = () => import("../backtesting/scannerLab/service");
   app.get("/api/scanner-lab", async c => {
     const auth = requireDashboardAuth(c);
@@ -12036,9 +12045,16 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     if (!auth.ok) return auth.response;
     try {
       const input=await c.req.json();
-      if(quantLabRunning)return c.json({success:false,error:"busy"},409);
-      const id=await (await scannerLab()).submit(input);
-      return c.json({success:true,id},202);
+      const scanner = await scannerLab();
+      const release = tryClaimLab(scanner, "scanner");
+      if (!release) return c.json({success:false,error:"busy"},409);
+      try {
+        const id = await scanner.submit(input);
+        return c.json({success:true,id},202);
+      } finally {
+        // On success scanner.running() now protects the background work.
+        release();
+      }
     } catch(e:any) {
       const error=["busy","stale","invalid_filter","research_disabled"].includes(e.message)?e.message:"invalid";
       return c.json({success:false,error},error==="busy"||error==="stale"?409:400);
@@ -12127,7 +12143,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const active = jobs.find((j) => j.status === "running") || null;
     return c.json({
       success: true,
-      running: Boolean(active || quantLabRunning),
+      running: Boolean(active || labOwner?.kind === "quant"),
       activeJob: active ? serializeQuantLabJob(active) : null,
       recentJobs: jobs.slice(0, 5).map((j) => ({
         jobId: j.jobId,
@@ -12165,7 +12181,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
   app.post("/api/quant-lab/run", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
-    if (quantLabRunning || (await scannerLab()).running()) {
+    const scanner = await scannerLab();
+    if (labOwner || scanner.running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12173,6 +12190,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const withAi = body?.withAiDiagnosis === true;
     const rawConfig = body?.config || body || {};
 
+    const release = tryClaimLab(scanner);
+    if (!release) {
+      return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+    }
     if (asyncMode) {
       pruneQuantLabJobs();
       const jobId = `qlr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -12186,7 +12207,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         startedAt: Date.now(),
       };
       quantLabJobs.set(jobId, job);
-      quantLabRunning = true;
       void (async () => {
         try {
           const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
@@ -12217,13 +12237,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           job.message = error?.message || "回测执行失败";
           job.finishedAt = Date.now();
         } finally {
-          quantLabRunning = false;
+          release();
         }
       })();
       return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
     }
 
-    quantLabRunning = true;
     try {
       const { runQuantLabBacktest, saveQuantLabDiagnosis } = await import("../backtesting/quantLabBacktester");
       const result = await runQuantLabBacktest(rawConfig, { db: dbClient });
@@ -12237,13 +12256,14 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     } finally {
-      quantLabRunning = false;
+      release();
     }
   });
   app.post("/api/quant-lab/verify", async (c) => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
-    if (quantLabRunning || (await scannerLab()).running()) {
+    const scanner = await scannerLab();
+    if (labOwner || scanner.running()) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12260,6 +12280,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const cutFraction = body?.cutFraction !== undefined ? Number(body.cutFraction) : 0.6;
     const multipliers = Array.isArray(body?.multipliers) ? body.multipliers.map(Number) : [1.0, 1.5, 2.0];
 
+    const release = tryClaimLab(scanner);
+    if (!release) {
+      return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
+    }
     if (asyncMode) {
       pruneQuantLabJobs();
       const jobId = `qlv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -12274,7 +12298,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         ...(runId ? { runId } : {}),
       };
       quantLabJobs.set(jobId, job);
-      quantLabRunning = true;
       void (async () => {
         try {
           const inputs = await loadQuantLabSimulationInputs(rawConfig);
@@ -12301,13 +12324,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           job.message = error?.message || "严谨度验证执行失败";
           job.finishedAt = Date.now();
         } finally {
-          quantLabRunning = false;
+          release();
         }
       })();
       return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
     }
 
-    quantLabRunning = true;
     try {
       const inputs = await loadQuantLabSimulationInputs(rawConfig);
       const verification = await runQuantLabVerificationAsync({
@@ -12326,7 +12348,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     } finally {
-      quantLabRunning = false;
+      release();
     }
   });
   app.post("/api/quant-lab/diagnose", async (c) => {
@@ -12340,7 +12362,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const record = await getQuantLabRun(runId, dbClient);
       if (!record) return c.json({ success: false, message: "未找到该回测记录" }, 404);
       if (body?.async === true) {
-        if (quantLabRunning || (await scannerLab()).running()) {
+        const release = tryClaimLab(await scannerLab());
+        if (!release) {
           return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
         }
         pruneQuantLabJobs();
@@ -12356,7 +12379,6 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
           runId,
         };
         quantLabJobs.set(jobId, job);
-        quantLabRunning = true;
         void (async () => {
           try {
             const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
@@ -12372,7 +12394,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
             job.message = error?.message || "AI 诊断失败";
             job.finishedAt = Date.now();
           } finally {
-            quantLabRunning = false;
+            release();
           }
         })();
         return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
