@@ -23,7 +23,8 @@ import { recoverQuantOrders } from "../../src/quant/orderRecovery";
 import { freezePositionPoolSnapshot, poolPositions } from "../../src/quant/positionPoolProof";
 import { mockNativeStops } from "./helpers/protectiveStops";
 
-import { quantEnvironment } from "../../src/quant/environment";
+import { bindQuantEnvironment } from "../../src/quant/environment";
+import { initQuantStorage } from "../../src/quant/storage";
 Object.assign(process.env, {
 	EXCHANGE: "binance",
 	BINANCE_USE_TESTNET: "true",
@@ -38,7 +39,8 @@ async function exercise(mode: "429" | "timeout" | "missing" | "write" | "portfol
 	try {
 		await db.executeMultiple(CREATE_TABLES_SQL);
 		await initMidTermTrendStorage(db);
-		const env = quantEnvironment();
+		await initQuantStorage(db);
+		const env = await bindQuantEnvironment(db,"testnet");
 		const stamp = Date.now() - 1000,
 			contract = "BTC_USDT";
 		let submits = 0,

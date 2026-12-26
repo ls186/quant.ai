@@ -12,7 +12,8 @@ import {recoverQuantOrders} from "../../src/quant/orderRecovery";
 import {freezePositionPoolSnapshot,poolPositions} from "../../src/quant/positionPoolProof";
 import {mockNativeStops} from "./helpers/protectiveStops";
 import {settleTp1Stop} from "../../src/quant/tp1Settlement";
-import {quantEnvironment} from "../../src/quant/environment";
+import {bindQuantEnvironment} from "../../src/quant/environment";
+import {initQuantStorage} from "../../src/quant/storage";
 Object.assign(process.env,{EXCHANGE:"binance",BINANCE_USE_TESTNET:"true",BINANCE_API_KEY:"offline",BINANCE_API_SECRET:"offline"});
 
 async function exercise(mode:"zero"|"add"|"tp1"){
@@ -21,7 +22,8 @@ async function exercise(mode:"zero"|"add"|"tp1"){
  try {
  await db.executeMultiple(CREATE_TABLES_SQL);
  await initMidTermTrendStorage(db);
- const env=quantEnvironment();
+ await initQuantStorage(db);
+ const env=await bindQuantEnvironment(db,"testnet");
  const stamp=Date.now()-1000,contract="BTC_USDT";
  let submits=0,missing=true,remaining=0;
  let order={id:"101",contract,status:"finished",size:3,filled:mode==="zero"?0:2,fill_price:100};
