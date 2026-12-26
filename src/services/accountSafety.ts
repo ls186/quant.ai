@@ -3,6 +3,7 @@ import type { Client } from "@libsql/client";
 import { duplicateOpenOrder } from "./fillOwnership";
 import { getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
+import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { quantEnvironment } from "../quant/environment";
 import { readTokenizedStockExecutionOwnership } from "./tokenizedStockOrderOwnership";
 import { evaluateAccountSafetySnapshot } from "../quant/accountSafetyMath";
@@ -15,22 +16,7 @@ import { operationalHaltTarget } from "./operationalHaltPolicy";
 import { BINANCE_USDT_RISK_PRINCIPAL, binanceUsdtRiskEnabled, readBinanceUsdtRisk, type BinanceUsdtRiskAccount } from "./binanceUsdtRisk";
 
 export const ACCOUNT_HALT_KEY = "safety:account_halt";
-const accountHistoryEnvReady = new WeakSet<object>();
-
-export async function ensureAccountHistoryEnvironmentColumn(db: Pick<Client, "execute">): Promise<boolean> {
-  if (accountHistoryEnvReady.has(db as unknown as object)) return true;
-  try {
-    const cols = (await db.execute("PRAGMA table_info(account_history)")).rows;
-    if (!cols.length) return false;
-    if (!cols.some((r) => String(r.name) === "environment")) {
-      await db.execute("ALTER TABLE account_history ADD COLUMN environment TEXT");
-    }
-    accountHistoryEnvReady.add(db as unknown as object);
-    return true;
-  } catch {
-    return false;
-  }
-}
+export { ensureAccountHistoryEnvironmentColumn } from "../database/accountHistorySeed";
 export interface AccountHalt {
   closeScope?: "account" | "leg";
   previousHalt?: AccountHalt;
@@ -291,45 +277,18 @@ export async function inspectAndApplyAccountSafety(db: Client, account: AccountS
   const currentEquity = native?.equity ?? equity;
   let baseline = native?.baseline ?? equity;
   let peak = native?.peak ?? equity;
+  let unresolved = false;
   if (!native) {
-    const envId = quantEnvironment().id;
-    const cols = (await db.execute("PRAGMA table_info(account_history)")).rows;
-    const hasEnvCol = cols.some((r) => String(r.name) === "environment");
-    if (hasEnvCol) {
-      const envStats = await db.execute({
-        sql: `SELECT
-          (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment = ?) AS env_peak,
-          (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL) > 0 ORDER BY timestamp ASC LIMIT 1) AS env_baseline,
-          (SELECT COUNT(*) FROM account_history WHERE environment IS NOT NULL AND environment <> ?) AS other_env_rows`,
-        args: [envId, envId, envId],
-      });
-      const envPeak = Number(envStats.rows[0]?.env_peak ?? 0);
-      const envBaseline = Number(envStats.rows[0]?.env_baseline ?? 0);
-      const otherEnvRows = Number(envStats.rows[0]?.other_env_rows ?? 0);
-      if (envBaseline > 0 || envPeak > 0) {
-        baseline = envBaseline > 0 ? envBaseline : equity;
-        peak = Math.max(equity, envPeak);
-      } else if (otherEnvRows > 0) {
-        // 切换到全新环境（如从测试网 5000U 切换到实盘 500U）时，绝不沿用旧环境历史峰值误触发回撤强平。
-        baseline = equity;
-        peak = equity;
-      } else {
-        // 兼容老库无 environment 标记的历史行
-        const legacy = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment IS NULL) AS peak,
-          (SELECT total_value FROM account_history WHERE environment IS NULL AND CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
-        baseline = Number(legacy.rows[0]?.baseline ?? equity);
-        peak = Math.max(equity, Number(legacy.rows[0]?.peak ?? 0));
-      }
-    } else {
-      const result = await db.execute(`SELECT (SELECT MAX(CAST(total_value AS REAL)) FROM account_history) AS peak,
-        (SELECT total_value FROM account_history WHERE CAST(total_value AS REAL)>0 ORDER BY timestamp ASC LIMIT 1) AS baseline`);
-      baseline = Number(result.rows[0]?.baseline ?? equity);
-      peak = Math.max(equity, Number(result.rows[0]?.peak ?? 0));
-    }
+    const history = await readAccountHistoryStats(db, quantEnvironment());
+    baseline = history.baseline ?? equity;
+    peak = Math.max(equity, history.peak ?? equity);
+    unresolved = history.unresolved;
   }
   const decision=evaluateAccountSafetySnapshot({protocol:1,currentEquity,initialEquity:baseline,peakEquity:peak,
     liquidationEquity:equity,policy});
   const halt = decision.selected ? await latchAccountHalt(db,decision.selected,true) : await getAccountHalt(db);
+  // Independent floors and verified tagged breaches still apply during reconciliation.
+  if (unresolved) return { halt, risk: { ...unavailable, baselineEquity: null, warn: true, historyUnresolved: true as const } };
   return { halt,risk:{ basis,status:"verified" as const,observedAt,liquidationEquity:equity,currentEquity,
     baselineEquity:baseline,peakEquity:decision.peakEquity,cumulativeLoss:decision.guard.cumulativeLoss,
     remainingLossCapacity:decision.guard.remainingLossCapacity,drawdownPercent:decision.drawdownPercent,
@@ -372,6 +331,7 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
   await assertAdmissionOpen();
   const { risk, halt } = await inspectAndApplyAccountSafety(db, await readAccount());
   if (halt) throw new OrderNotSubmittedError(`账户已熔断: ${halt.reason}`);
+  if ("historyUnresolved" in risk) throw new OrderNotSubmittedError("请核对账户历史所属交易所、网络和账户，禁止增加风险");
   if (risk.blockNew) throw new OrderNotSubmittedError(risk.status === "unavailable"
     ? "提交前账户风控证据不可用，禁止增加风险"
     : "提交前账户回撤超过准入阈值，禁止增加风险");
@@ -381,6 +341,7 @@ export async function assertAccountRiskIncreaseAllowed(db: Client, readAccount: 
 export async function checkAccountSafety(db: Client, account: AccountSafetyInput): Promise<AccountHalt | null> {
   const { risk,halt } = await inspectAndApplyAccountSafety(db,account);
   // Recovery compares the returned halt with its original value. Unknown equity cannot certify a pause as safe to clear.
+  if (!halt?.closeRequired && "historyUnresolved" in risk) throw new Error("请核对账户历史所属交易所、网络和账户，禁止增加风险");
   if (!halt?.closeRequired && risk.status === "unavailable") throw new Error("USDT 风控证据未通过核验，禁止增加风险");
   return halt;
 }

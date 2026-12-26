@@ -1,3 +1,4 @@
+import { seedConfiguredAccountHistory } from "../../src/database/accountHistorySeed";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -303,7 +304,7 @@ async function accountEscalation(url:string) {
         continue;
       }
       if (mode==="drawdown") {
-        await db.execute("INSERT INTO account_history(total_value,available_cash,realized_pnl,return_percent,timestamp) VALUES(1000,1000,0,0,datetime('now'))");
+        await seedConfiguredAccountHistory(db, 1000);
         await account("750");
       } else {
         await account("50");

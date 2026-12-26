@@ -1,5 +1,6 @@
 import "./safetyPreload.mjs";
 import assert from "node:assert/strict";
+import { seedConfiguredAccountHistory } from "../../../src/database/accountHistorySeed";
 import { CREATE_TABLES_SQL } from "../../../src/database/schema";
 import { quantDb, initQuantStorage } from "../../../src/quant/storage";
 import { createExchangeClient, resetExchangeClient } from "../../../src/services/exchangeClient";
@@ -18,6 +19,7 @@ async function checkGateBudgetEntries(db: Client, expired = false) {
     TRADING_SYMBOLS: "BTC,ETH,SOL", SYMBOL_BLACKLIST: "" };
   const prior = Object.keys(env).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, env);
+  await seedConfiguredAccountHistory(db, 1000);
   resetExchangeClient();
   const catalog = GateClient.prototype.getAllContracts;
   GateClient.prototype.getAllContracts = async () => ["BTC", "ETH", "SOL"].map(symbol => ({
@@ -116,7 +118,6 @@ async function checkGateBudgetEntries(db: Client, expired = false) {
 await quantDb.executeMultiple(CREATE_TABLES_SQL);
 await initQuantStorage(quantDb);
 await initRestingLimitOrdersStorage(quantDb);
-await quantDb.execute("INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent) VALUES ('2026-01-01T00:00:00Z',1000,1000,0,0,0)");
 await checkGateBudgetEntries(quantDb, true);
 console.log("PASS Gate expired metadata preserves native exposure across five capped entries with zero sends");
 await checkGateBudgetEntries(quantDb);

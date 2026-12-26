@@ -1,3 +1,4 @@
+import { seedConfiguredAccountHistory } from "../../src/database/accountHistorySeed";
 import assert from "node:assert/strict";
 import { mockNativeStops, stopDetails } from "./helpers/protectiveStops";
 import { mkdtempSync } from "node:fs";
@@ -55,7 +56,7 @@ async function main() {
   closeOther(); unlock();
   const unlockAgain = tryAcquireTradeExecution("BTC", false)!; unlockAgain();
 
-  await db.execute("INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent) VALUES ('2026-01-01',1000,1000,0,0,0)");
+  await seedConfiguredAccountHistory(db, 1000);
   const halted = await checkAccountSafety(db, { total: 1000, unrealisedPnl: -250 });
   assert.equal(halted?.closeRequired, true);
   assert.equal((await checkAccountSafety(db, { total: 1100, unrealisedPnl: 0 }))?.reason, halted?.reason, "反弹不能解除熔断");

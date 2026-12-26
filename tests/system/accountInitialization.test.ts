@@ -5,12 +5,13 @@ process.env.EXCHANGE = "okx";
 delete process.env.INITIAL_BALANCE;
 const { createClient } = await import("@libsql/client");
 const { findConfiguredAccountHistorySeed } = await import("../../src/database/accountHistoryRange");
-const { configuredInitialBalance } = await import("../../src/database/accountHistorySeed");
+const { quantEnvironment } = await import("../../src/quant/environment");
+const { configuredInitialBalance, bindReconciledHistoryRow } = await import("../../src/database/accountHistorySeed");
 const { createExchangeClient } = await import("../../src/services/exchangeClient");
 const { initDatabase } = await import("../../src/database/init");
 const { recordAccountAssets } = await import("../../src/scheduler/accountRecorder");
 const { quantDb: db, initQuantStorage } = await import("../../src/quant/storage");
-const { ACCOUNT_HALT_KEY, getAccountHalt, inspectAndApplyAccountSafety } = await import("../../src/services/accountSafety");
+const { ACCOUNT_HALT_KEY, assertAccountRiskIncreaseAllowed, getAccountHalt, inspectAndApplyAccountSafety } = await import("../../src/services/accountSafety");
 const { __riskCoordinatorReplay: replay, getLatestLiveAccountRisk } =
   await import("../../src/scheduler/riskCoordinator");
 const startup = () => initDatabase({ exitOnError: false });
@@ -128,6 +129,29 @@ try {
       process.env.INITIAL_BALANCE = "500";
       await startup();
       assert.deepEqual((await other.execute("SELECT * FROM account_history ORDER BY id")).rows, rows);
+      const environment = quantEnvironment().id;
+      if (scenario === "legacy") {
+        const observation = { id: 42, timestamp: String(rows[0].timestamp), totalValue: 1000, environment };
+        await assert.rejects(bindReconciledHistoryRow(other, { ...observation, environment: "wrong" }));
+        await assert.rejects(bindReconciledHistoryRow(other, { ...observation, totalValue: 999 }));
+        await bindReconciledHistoryRow(other, observation);
+        await assert.rejects(bindReconciledHistoryRow(other, observation));
+      }
+      const snapshot = (total: string) => ({ total, available: "100", unrealisedPnl: "0" });
+      const inspect = (total: string) => inspectAndApplyAccountSafety(other, snapshot(total));
+      assert.equal((await inspect("850")).risk.drawdownPercent, 15);
+      assert.equal((await recordAccountAssets(true, snapshot("850"), other))?.returnPercent, -15);
+      other.close();
+      other = createClient({ url: process.env.DATABASE_URL });
+      const after = await inspect("810");
+      assert.equal(after.risk.baselineEquity, 1000);
+      assert.equal(after.risk.peakEquity, 1000);
+      assert.equal(after.risk.cumulativeLoss, 190);
+      assert.equal(after.halt, null);
+      assert.equal((await recordAccountAssets(true, snapshot("810"), other))?.returnPercent, -19);
+      const breach = await inspect("790");
+      assert.equal(breach.risk.drawdownPercent, 21);
+      assert.equal(breach.halt?.reason, "account_drawdown_force_close");
       const result = await inspectAndApplyAccountSafety(other, { total: "600", unrealisedPnl: "0" });
       assert.equal(result.risk.drawdownPercent, 40);
       assert.equal(result.halt?.reason, "account_drawdown_force_close");
@@ -138,6 +162,57 @@ try {
       delete process.env.INITIAL_BALANCE;
     }
   }
+  process.env.EXCHANGE = "gate";
+  process.env.GATE_USE_TESTNET = "false";
+  process.env.TRADING_ACCOUNT_ID = "fixture-a";
+  const { CREATE_TABLES_SQL } = await import("../../src/database/schema");
+  for (const hasColumn of [false, true]) {
+    const path = url + "-unknown-" + hasColumn;
+    let other = createClient({ url: path });
+    try {
+      await other.executeMultiple(CREATE_TABLES_SQL);
+      if (hasColumn) await other.execute("ALTER TABLE account_history ADD COLUMN environment TEXT");
+      await other.execute(`INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent)
+        VALUES ('2026-01-01',5000,5000,0,0,0)`);
+      await other.execute("INSERT INTO system_config(key,value,updated_at) VALUES('account_max_loss_usdt','300',datetime('now'))");
+      await other.execute({ sql: "INSERT INTO system_config(key,value,updated_at) VALUES('quant:execution_environment',?,datetime('now'))",
+        args: [JSON.stringify(quantEnvironment())] });
+      const snapshot = (total: string) => ({ total, available: "100", unrealisedPnl: "0" });
+      const inspect = (total: string) => inspectAndApplyAccountSafety(other, snapshot(total));
+      const blocked = async () => {
+        const { risk, halt } = await inspect("500");
+        assert.equal(halt, null);
+        assert.equal(risk.status, "unavailable");
+        assert.equal(risk.blockNew, true);
+        assert.equal(risk.drawdownPercent, null);
+        await assert.rejects(assertAccountRiskIncreaseAllowed(other, async () => snapshot("500")), /核对账户历史/);
+      };
+      await blocked();
+      assert.equal((await recordAccountAssets(true, snapshot("500"), other))?.returnPercent, 0);
+      await blocked();
+      other.close();
+      other = createClient({ url: path });
+      await blocked();
+      process.env.GATE_USE_TESTNET = "true";
+      await blocked();
+      await bindReconciledHistoryRow(other, { id: 1, timestamp: "2026-01-01", totalValue: 5000, environment: quantEnvironment().id });
+      assert.equal((await inspect("4900")).risk.peakEquity, 5000);
+      process.env.GATE_USE_TESTNET = "false";
+      assert.equal((await inspect("490")).risk.peakEquity, 500);
+      process.env.TRADING_ACCOUNT_ID = "fixture-b";
+      assert.equal((await inspect("100")).risk.peakEquity, 100);
+      assert.equal((await recordAccountAssets(true, snapshot("100"), other))?.returnPercent, 0);
+      process.env.TRADING_ACCOUNT_ID = "fixture-a";
+      assert.equal((await inspect("490")).risk.baselineEquity, 500);
+      await assertAccountRiskIncreaseAllowed(other, async () => snapshot("490"));
+      assert.equal(await getAccountHalt(other), null);
+      await other.execute("UPDATE account_history SET environment=NULL WHERE id=1");
+      assert.equal((await inspect("49")).halt?.reason, "account_equity_floor_reached");
+    } finally {
+      other.close();
+    }
+  }
+  console.log("PASS unresolved history blocks admission across first record and restart, reconciled peaks isolated");
   console.log("PASS legacy 1000 retained, explicit seed identified, invalid configuration omitted");
 } finally {
   replay.stop();

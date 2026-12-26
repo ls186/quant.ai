@@ -9,6 +9,7 @@ import { assertCryptoCrossEngineRiskBudget } from "../../src/services/cryptoOrde
 import { executeMidTerm4hKeltnerEntry } from "../../src/services/midTermTrendEngine";
 import { executeCryptoPositionAdd } from "../../src/services/manualPositionOpsService";
 import { initRestingLimitOrdersStorage, placeLlmRestingLimitOrder } from "../../src/services/restingLimitOrderService";
+import { seedConfiguredAccountHistory } from "../../src/database/accountHistorySeed";
 import { recordAccountAssets } from "../../src/scheduler/accountRecorder";
 import { openPositionTool } from "../../src/tools/trading/tradeExecution";
 import { quantDb, initQuantStorage } from "../../src/quant/storage";
@@ -821,9 +822,7 @@ async function main() {
   // =========================================================================
   const db = quantDb;
   await db.executeMultiple(CREATE_TABLES_SQL);
-  await db.execute(
-    "INSERT INTO account_history(timestamp,total_value,available_cash,unrealized_pnl,realized_pnl,return_percent) VALUES ('2026-01-01T00:00:00Z',1000,1000,0,0,0)",
-  );
+  await seedConfiguredAccountHistory(db, 1000);
 
   const { setRuntimeConfigOverrides, clearRuntimeConfigOverrides } = await import("../../src/utils/runtimeConfig");
   setRuntimeConfigOverrides({ CRYPTO_GLOBAL_MAX_NET_SIDE_NOTIONAL_MULT: "2" });
