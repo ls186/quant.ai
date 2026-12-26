@@ -98,3 +98,7 @@ jobs:
         run: npx tsx tests/system/quantLabBacktestWindowMargin.test.ts
       - name: Portfolio history schema and pagination regression
         run: npx tsx tests/system/portfolioHistorySchema.test.ts
+      - name: Binance US equity perpetual regression
+        run: npx tsx tests/system/binanceUsEquityPerp.test.ts
+      - name: Tokenized stock real execution regression with offline fixtures
+        run: npx tsx tests/system/tokenizedStockContractRealExecution.test.ts
