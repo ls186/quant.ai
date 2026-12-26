@@ -1,4 +1,6 @@
-import { closeNativeProtectionJournal, nativeProtectionPrefix } from "./nativeProtectionJournal";
+import { markTerminal, persistTerminal, terminalKey } from "./nativeStopTerminal";
+export { terminalKey } from "./nativeStopTerminal";
+import { closeNativeProtectionJournal } from "./nativeProtectionJournal";
 import type { ProtectiveStopDetails } from "./protectiveStopDetails";
 import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
@@ -16,19 +18,10 @@ const writes = new Set<Promise<void>>();
 export function currentRevision(key: string) { return local.get(key); }
 
 // A trigger awaiting fill attribution must retain the verified journal record.
-export const terminalKey = (environment: string, contract: string, side: string) =>
-  "safety:stop_terminal:" + environment + ":" + contract + ":" + side;
-
 export async function observeInactiveStop(db: Client, environment: string, details: ProtectiveStopDetails) {
   if (details.active !== false || !details.id || details.side === "unknown" || environment !== quantEnvironment().id) return;
-  const key = terminalKey(environment, details.contract, details.side);
-  local.set(key, details.id);
-  if (details.execution || details.unresolvedTrigger || details.gateChild) {
-    await db.execute({
-      sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-      args: [key, details.id, new Date().toISOString()],
-    });
-  } else {
+  await persistTerminal(db, terminalKey(environment, details.contract, details.side, details.id), details.id);
+  if (!details.execution && !details.unresolvedTrigger && !details.gateChild) {
     await closeNativeProtectionJournal(db, environment, details);
   }
 }
@@ -79,29 +72,19 @@ export function onStopStreamChange(exchange: string, symbols: string[], message:
   const env = quantEnvironment();
   if (env.exchange !== exchange || !symbols.length) return;
   const contracts = symbols.map(symbol => symbol.replace(/USDT$/, "_USDT"));
-  const canceled = cancellations(exchange, message);
-  const exact = canceled.find(item => item.single && contracts.includes(item.contract) && ["long", "short"].includes(item.side));
+  const canceled = cancellations(exchange, message).filter(item => contracts.includes(item.contract));
+  const exact = canceled.length === 1 && canceled[0].single && ["long", "short"].includes(canceled[0].side);
+  const terminals = canceled.map(({ contract, id, side }) => ({
+    contract, id, side, key: terminalKey(env.id, contract, ["long", "short"].includes(side) ? side : "unknown", id),
+  }));
   const task = (async () => {
-    // Revoke before opening the database, even if the shared write fails.
-    if (exact) local.set(terminalKey(env.id, exact.contract, exact.side), exact.id);
-    else for (const contract of contracts) local.set(revisionKey(env.id, contract), randomUUID());
+    for (const { key } of terminals) markTerminal(key);
+    if (!exact) for (const contract of contracts) local.set(revisionKey(env.id, contract), randomUUID());
     const db = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
     try {
-      if (exact) {
-        // Also fence legacy and in-flight pointers with no verified journal row yet.
-        await db.execute({
-          sql: `INSERT INTO system_config(key,value,updated_at)
-            SELECT ?,?,? FROM system_config WHERE key=? AND json_extract(value,'$.environment')=?
-            AND (json_extract(value,'$.id')=? OR json_extract(value,'$.pending.id')=?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
-          args: [terminalKey(env.id, exact.contract, exact.side), exact.id, new Date().toISOString(),
-            nativeProtectionPrefix + exact.contract + ":" + exact.side, env.id, exact.id, exact.id],
-        });
-      } else {
-        await Promise.all(contracts.map(contract => suspendStopBuffer(db, env.id, contract)));
-      }
-      for (const { contract, id, side } of canceled) {
-        if (!contracts.includes(contract)) continue;
+      for (const { key, id } of terminals) await persistTerminal(db, key, id);
+      if (!exact) await Promise.all(contracts.map(contract => suspendStopBuffer(db, env.id, contract)));
+      for (const { contract, id, side } of terminals) {
         await db.execute({
           sql: `UPDATE native_protection_intents SET status='closed', updated_at=?
             WHERE environment=? AND contract=? AND order_id=? AND status='verified'

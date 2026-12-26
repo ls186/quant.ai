@@ -1,4 +1,5 @@
-import { currentRevision, observeInactiveStop, terminalKey, snapshotStopRevisions, type StopRevision } from "./nativeStopRevision";
+import { stopIsTerminal, terminalKeys, readUnlessTerminal } from "./nativeStopTerminal";
+import { currentRevision, observeInactiveStop, snapshotStopRevisions, type StopRevision } from "./nativeStopRevision";
 import { readReductionPositions } from "./reductionPositions";
 import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import type { Client } from "@libsql/client";
@@ -300,19 +301,19 @@ export async function verifiedNativeStopPrice(db: Client, key: string, leg: Nati
   const proof = coverage.get(key);
   if (!proof) return;
   const { revision, details } = proof;
-  const terminal = terminalKey(leg.environment, details.contract, leg.side);
-  const row = (await db.execute({
+  const terminals = terminalKeys(leg.environment, details.contract, leg.side, details.id);
+  const row = (await readUnlessTerminal(terminals, () => db.execute({
     sql: `SELECT value, (SELECT value FROM system_config WHERE key=?) AS revision FROM system_config
-      WHERE key=? AND NOT EXISTS (SELECT 1 FROM system_config WHERE key=? AND value=?) AND EXISTS (
+      WHERE key=? AND NOT EXISTS (SELECT 1 FROM system_config WHERE key IN (?,?,?) AND value=?) AND EXISTS (
         SELECT 1 FROM positions WHERE position_uid=? AND entry_order_id=? AND symbol=? AND side=? AND quantity=?
       ) AND NOT EXISTS (
         SELECT 1 FROM native_protection_intents WHERE environment=? AND contract=? AND side=?
         AND (status IN ('submitted','identified') OR (status='closed' AND order_id=?))
       )`,
-    args: [revision.key, key, terminal, details.id, leg.positionUid, leg.entryId, leg.symbol, leg.side, leg.quantity,
+    args: [revision.key, key, ...terminals, details.id, leg.positionUid, leg.entryId, leg.symbol, leg.side, leg.quantity,
       leg.environment, details.contract, leg.side, details.id],
-  })).rows[0];
-  if (!row || currentRevision(terminal) === details.id || row.revision !== revision.shared || currentRevision(revision.key) !== revision.local ||
+  })))?.rows[0];
+  if (!row || row.revision !== revision.shared || currentRevision(revision.key) !== revision.local ||
       coverage.get(key) !== proof || quantEnvironment().id !== leg.environment) return;
   const raw = row.value;
   const now = Date.now();
@@ -631,11 +632,22 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         assertEnvironment(state);
         return saveNativeProtection(db, key, state, intent, status);
       };
+      const rejectTerminal = async (id: string) => {
+        if (!await stopIsTerminal(db, environment, contract, side, id)) return;
+        // Only resolve this submission. Never cancel the old protection or retire a replacement.
+        if (state.pending?.id === id && !state.pending.operation) {
+          const intent = state.pending;
+          delete state.pending;
+          await save(intent, "closed");
+        }
+        throw new Error("原生止损已有终态，拒绝陈旧活动回执");
+      };
       const accept = async (details: ProtectiveStopDetails) => {
         const intent = state.pending;
         const retiredIds = [...new Set<string>([...(state.retiredIds || []), ...(state.id && state.id !== details.id ? [state.id] : [])])].filter(id => id !== details.id);
         state = { id: details.id, price: details.triggerPrice, contract, side, environment, retiredIds };
         await save(intent, "verified");
+        await rejectTerminal(details.id);
         verifiedStop = { id: details.id, price: details.triggerPrice!, details };
         // Only retire previous coverage after its replacement has passed the full parameter check.
         for (const id of retiredIds) await cancel(contract, id, side);
@@ -645,6 +657,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         if (!details) throw new MissingProtectionReceipt(`原生止损未确认生效: ${contract}:${state.pending.id}`);
         if (details.id !== state.pending.id || details.contract !== contract || details.side !== side)
           throw new Error("原生止损回执归属不一致");
+        if (details.active) await rejectTerminal(details.id);
         const frozenAmendmentSatisfied = state.pending.operation !== "amend" ||
           protectiveStopMatches(details, { contract, side, price: state.pending.price });
         if (!frozenAmendmentSatisfied || !protectiveStopMatches(details, { contract, side, price })) {
@@ -660,6 +673,7 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         // A failed lookup keeps the ID durable and cannot create another order on the next cycle.
         coverageAtRisk = !state.id && !state.pending.operation;
         const pending = await resolvePending(key, state);
+        if (pending?.active) await rejectTerminal(pending.id);
         if (pending?.active && (state.pending.operation === "amend" || environment.startsWith("binance:")) &&
             protectiveStopMatches(pending,{contract,side,price:state.pending.price}) &&
             !protectiveStopMatches(pending,{contract,side,price})) {
@@ -901,11 +915,16 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
         throw new Error("OKX 拒绝重复全仓保护单，但原单尚未查明，保留待核对");
       }
       state.pending.id = id; await save(state.pending, "identified");
+      await rejectTerminal(id);
       await confirmPending(await client.getProtectiveStop!(contract, id));
     })();
     try {
       await task;
       if (flatAfterTrigger) continue;
+      if (verifiedStop && await stopIsTerminal(db, environment, contract, side, verifiedStop.id)) {
+        verifiedStop = undefined;
+        throw new Error("原生止损核验完成前已失效");
+      }
       if (opening && !verifiedStop) throw new Error("验证单尚未取得原生止损生效证据");
       await recordQuantProtection(db, checkedRows, { contract, side, startedAt, stop: verifiedStop });
     } catch (error) {
@@ -1049,6 +1068,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     }
     throw new AggregateError(failures.map(item => item.error),
       `原生保护维护失败: ${failures.map(item => `${item.scope}: ${item.error instanceof Error ? item.error.message : String(item.error)}`).join("; ")}`);
+  }
+  for (const [key, proof] of checkedCoverage) {
+    if (await stopIsTerminal(db, environment, proof.details.contract, proof.side, proof.details.id))
+      checkedCoverage.delete(key);
   }
   coverage = checkedCoverage;
   if (!opening && !stopOnly) {

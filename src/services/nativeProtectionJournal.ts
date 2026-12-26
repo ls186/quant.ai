@@ -1,3 +1,4 @@
+import { terminalKeys, terminalPending } from "./nativeStopTerminal";
 import { randomBytes } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 import { quantEnvironment } from "../quant/environment";
@@ -168,19 +169,34 @@ export async function prepareNativeProtection(db: Client, key: string, state: an
 /** Known order identity and the state pointer must advance atomically. */
 export async function saveNativeProtection(db: Client, key: string, state: any, intent?: { clientOrderId?: string; id?: string }, status?: "identified" | "verified" | "closed") {
   const statements: InStatement[] = [nativeProtectionStateWrite(key, state)];
+  if (status === "verified") {
+    const keys = terminalKeys(state.environment, state.contract, state.side, state.id);
+    if (terminalPending(keys)) throw new Error("原生止损已有终态，拒绝陈旧活动回执");
+    // Guard the pointer and its journal promotion in one write batch. A cancellation
+    // may have committed after the exchange read, or before the ID was bound.
+    statements[0] = {
+      sql: `INSERT INTO system_config(key,value,updated_at) SELECT ?,?,?
+        WHERE NOT EXISTS (SELECT 1 FROM system_config WHERE key IN (?,?,?) AND value=?)
+        AND NOT EXISTS (SELECT 1 FROM native_protection_intents WHERE client_id=? AND status='closed')
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
+      args: [key, JSON.stringify(state), new Date().toISOString(), ...keys, state.id, intent?.clientOrderId ?? null],
+    };
+  }
   if (intent?.clientOrderId && status) {
     const stored = await db.execute({ sql: "SELECT environment,contract,side FROM native_protection_intents WHERE client_id=?", args: [intent.clientOrderId] });
     const row = stored.rows[0];
     if (!row || row.environment !== quantEnvironment().id || row.contract !== state.contract || row.side !== state.side)
       throw new Error("原生保护提交日志缺失或归属不一致，保留待核对状态");
-    statements.push({ sql: "UPDATE native_protection_intents SET order_id=COALESCE(?,order_id),status=?,updated_at=? WHERE client_id=? AND environment=? AND status<>'closed'",
+    statements.push({ sql: "UPDATE native_protection_intents SET order_id=COALESCE(?,order_id),status=?,updated_at=? WHERE client_id=? AND environment=? AND status<>'closed' AND changes()=1",
       args: [intent.id || null, status, Date.now(), intent.clientOrderId, quantEnvironment().id] });
     if (status === "closed" && state.rejected?.clientOrderId === intent.clientOrderId)
       statements.push(nativeProtectionStateWrite("safety:native_rejection:" + intent.clientOrderId, {
         ...state.rejected, environment: row.environment, contract: row.contract, side: row.side, rejectedAt: Date.now(),
       }));
   }
-  await db.batch(statements, "write");
+  const result = await db.batch(statements, "write");
+  if (status === "verified" && result.some(row => row.rowsAffected !== 1))
+    throw new Error("原生止损已有终态，拒绝陈旧活动回执");
 }
 
 /** Never replace an unresolved submission just because its operational pointer is missing. */

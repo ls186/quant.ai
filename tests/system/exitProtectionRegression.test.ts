@@ -206,7 +206,7 @@ try {
     const stream = exchange === 'binance' ? (await import('../../src/services/binanceUserDataStream')).binanceUserDataStream
       : exchange === 'gate' ? (await import('../../src/services/gateUserDataStream')).gateUserDataStream
       : (await import('../../src/services/okxUserDataStream')).okxUserDataStream;
-    const notify = (orderId = "801", direction?: string) => {
+    const notify = (orderId = "799", direction?: string) => {
       const signal = 'handleParsedMessage' in stream
         ? stream.handleParsedMessage({ e: 'ALGO_UPDATE', o: { s: 'BTCUSDT', o: 'STOP_MARKET', X: 'CANCELED', aid: orderId, ps: direction?.toUpperCase() } })
         : stream.handleParsedPayload(exchange === 'gate'
@@ -248,7 +248,7 @@ try {
     assert.equal(book.holdings[0].protected, false);
     await checkPrice(near, 1);
     api.getProtectiveStop = async () => active;
-    await refresh();
+    await assert.rejects(refresh(), /终态/);
     await checkPrice(near, 1); // A late active receipt cannot reopen the terminal ID.
     // A new verified order recovers coverage. A matching cancellation persists through a stale refresh.
     const nextId = id + '-new';
@@ -260,9 +260,43 @@ try {
     await checkPrice(near, 0);
     notify(nextId, side);
     await checkPrice(near, 1);
-    await refresh();
+    await assert.rejects(refresh(), /终态/);
     await checkPrice(near, 1);
     assert.equal((await db.execute({ sql: "SELECT status FROM native_protection_intents WHERE order_id=?", args: [nextId] })).rows[0].status, 'closed');
+    // The exchange ID does not exist in the pointer or journal when the notification arrives.
+    const { snapshotStopRevisions, terminalKey } = await import('../../src/services/nativeStopRevision');
+    await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
+    const gap = mockNativeStops("801");
+    Object.assign(api, gap);
+    api.placeProtectiveStop = async (contract: string, direction: typeof side, price: number) => {
+      const placed = await gap.placeProtectiveStop(contract, direction, price);
+      const ptr = JSON.parse(String((await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [key] })).rows[0].value));
+      assert.ok(ptr.pending.clientOrderId && !ptr.pending.id);
+      if (exchange === 'binance' && long) {
+        const { execFileSync } = await import('node:child_process');
+        execFileSync(process.execPath, ['--import', 'tsx', 'tests/system/helpers/stopRestart.ts',
+          process.env.DATABASE_URL!, key, JSON.stringify(leg), placed], { timeout: 90000 });
+      } else {
+        notify(placed, side);
+        await snapshotStopRevisions(db, leg.environment);
+      }
+      notify("800", side);
+      await snapshotStopRevisions(db, leg.environment);
+      return placed;
+    };
+    await assert.rejects(refresh(), /终态/);
+    for (const canceled of ['801', '800']) {
+      const marker = terminalKey(leg.environment, 'BTC_USDT', side, canceled);
+      assert.equal((await db.execute({ sql: "SELECT value FROM system_config WHERE key=?", args: [marker] })).rows[0].value, canceled);
+    }
+    assert.equal((await db.execute({ sql: "SELECT status FROM native_protection_intents WHERE environment=? AND side=? AND order_id='801'",
+      args: [leg.environment, side] })).rows[0].status, 'closed');
+    await checkPrice(near, 1);
+    Object.assign(api, mockNativeStops('802'));
+    await refresh();
+    notify('801', side);
+    await checkPrice(near, 0);
+    await checkPrice(boundary, 1, soft);
     if (exchange === 'okx' && side === 'short') {
       api.getPositions = async () => { throw new Error('offline snapshot unavailable'); };
       await assert.rejects(ensureNativeProtection(db, api, { stopOnly: true }));
