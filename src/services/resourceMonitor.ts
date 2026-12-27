@@ -11,7 +11,7 @@ type Sources = {
 	scannerCache?: () => CacheStats;
 	blockedDecisionKeys?: Count;
 	cleanupBacklog?: () => {
-		updatedAt: number; failed: boolean; backlogRows: number | null; eligibleRows: number | null;
+		updatedAt: number; failed: boolean; lastFailureAt?: number | null; backlogRows: number | null; eligibleRows: number | null;
 	} | null;
 };
 
@@ -135,6 +135,7 @@ export class ResourceMonitor {
 	private previous?: Reading;
 	private backlogSince?: number;
 	private lastCleanupAt = -1;
+	private lastFailureAt = -1;
 
 	private cleanupSample(at: number, continuous: boolean) {
 		const stats = readStats(this.providers.cleanupBacklog);
@@ -148,6 +149,13 @@ export class ResourceMonitor {
 			this.backlogSince = undefined;
 			return unknown;
 		}
+		// A failed pass and its retry may both finish between two monitor ticks.
+		const failure = count(() => stats.lastFailureAt ?? null);
+		if (failure !== null && failure > this.lastFailureAt) {
+			this.backlogSince = undefined;
+			this.lastFailureAt = failure;
+		}
+		if (updated < this.lastFailureAt) return unknown;
 		const previous = this.lastCleanupAt;
 		this.lastCleanupAt = updated;
 		const candidates = count(() => stats.backlogRows);

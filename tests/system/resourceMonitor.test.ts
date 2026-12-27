@@ -112,6 +112,30 @@ test("only distinct fresh passes advance incidents and only a fresh confirmed ze
 	assert.deepEqual(events, ["yellow", "red", "recovered"]);
 });
 
+test("a failure between ticks interrupts a positive run once, without clearing the incident", async () => {
+	const stats = { updatedAt: 0, failed: false, lastFailureAt: null as number | null, backlogRows: 3, eligibleRows: 2 };
+	const monitor = new ResourceMonitor(config, { cleanupBacklog: () => stats });
+	const events: string[] = [];
+	function tick(i: number) {
+		stats.updatedAt = i * step;
+		monitor.record(healthy, stats.updatedAt, async event => {
+			events.push(String(event.data?.severity));
+			throw Error("offline");
+		});
+		return monitor.snapshot().latest!;
+	}
+	for (let i = 0; i <= 72; i++) tick(i);
+	assert.equal(monitor.snapshot().alerts.backlogHours, "red");
+	stats.lastFailureAt = 72 * step + 1;
+	assert.equal(tick(73).backlogHours, 0);
+	assert.equal(tick(74).backlogHours, step / 3_600_000);
+	assert.equal(monitor.snapshot().alerts.backlogHours, "red");
+	stats.eligibleRows = 0;
+	assert.equal(tick(75).backlogHours, 0);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(events, ["yellow", "red", "recovered"]);
+});
+
 test("bounded trend, rolling lows, swap reset and missing baseline", () => {
 	const { sample, monitor } = fixture();
 	sample({ ...healthy, rssMB: 100, heapUsedMiB: 1, externalMiB: 0 });
