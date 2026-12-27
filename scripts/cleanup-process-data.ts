@@ -21,7 +21,7 @@ if (flags.some(flag => !['--execute', '--prepare-indexes'].includes(flag)) || (f
           WHERE key GLOB 'startup:DATA_RETENTION_*' OR key GLOB 'runtime:DATA_RETENTION_*' ORDER BY key`);
         for (const row of saved.rows) {
           const key=String(row.key).slice(8);
-          if (row.value==="") delete settings[key];
+          if (key==="DATA_RETENTION_TABLE_DAYS" && row.value==="") delete settings[key];
           else settings[key]=String(row.value);
         }
       }

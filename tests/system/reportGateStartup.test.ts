@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const enabled = 'DATA_RETENTION_ENABLED';
+const gate = 'DATA_RETENTION_GATE_DAYS';
+const table = 'DATA_RETENTION_TABLE_DAYS';
+const mode = process.argv[2];
+const loader = ['--import', import.meta.resolve('tsx')];
+if (!mode) {
+  const dir = mkdtempSync(join(tmpdir(), 'retention-startup-'));
+  try {
+    for (const stage of ['empty-enabled', 'empty-gate', 'legacy', 'default', 'reload', 'rollback']) {
+      execFileSync(
+        process.execPath,
+        [
+          '--import',
+          new URL('./helpers/safetyPreload.mjs', import.meta.url).href,
+          ...loader,
+          fileURLToPath(import.meta.url),
+          stage,
+        ],
+        { cwd: dir, stdio: 'inherit', env: { ...process.env, RETENTION_STARTUP_FIXTURE: dir } },
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+  }
+} else {
+  assert.equal(process.cwd(), process.env.RETENTION_STARTUP_FIXTURE);
+  for (const key of Object.keys(process.env)) if (key.startsWith('DATA_RETENTION_')) delete process.env[key];
+  process.env.DATABASE_URL = 'file:' + (mode === 'rollback' ? 'reload' : mode) + '.db';
+  process.env.SCANNER_GATE_EVENT_RETENTION_ROWS = '20000';
+  const { createClient } = await import('../../src/database/runtimeClient');
+  const { prepareRetentionIndexes, readRetentionConfig, getReportGateRetentionStats } = await import(
+    '../../src/database/dataRetention'
+  );
+  const db = createClient({ url: process.env.DATABASE_URL });
+  const set = async (key: string, value: string) =>
+    db.execute({ sql: 'INSERT OR REPLACE INTO system_config VALUES(?,?,?)', args: [key, value, 'fixture'] });
+  const count = async () =>
+    Number((await db.execute('SELECT count(*) FROM scanner_report_gates')).rows[0][0]);
+  try {
+    if (mode !== 'rollback') {
+      await db.executeMultiple(`
+        CREATE TABLE system_config(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TEXT);
+        CREATE TABLE scanner_report_gates(id INTEGER PRIMARY KEY,created_at TEXT,gate_id TEXT DEFAULT 'g',
+          action TEXT DEFAULT 'block',reason_code TEXT DEFAULT 'r',signal_id TEXT,metadata_json TEXT,symbol TEXT);
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<400)
+          INSERT INTO scanner_report_gates(id,created_at) SELECT i,'2000-01-01' FROM seq;`);
+      await prepareRetentionIndexes(db);
+    }
+    if (mode === 'empty-enabled') process.env[enabled] = '';
+    if (mode === 'empty-gate') process.env[gate] = '';
+    if (mode === 'legacy') {
+      process.env[enabled] = 'false';
+      await set('runtime:' + enabled, '');
+    }
+    if (mode === 'reload') {
+      process.env[enabled] = 'true';
+      await set('runtime:' + enabled, 'false');
+    }
+    if (mode === 'rollback') process.env[enabled] = 'true';
+    // The same startup barrier as src/index.ts, without importing the server.
+    await import('../../src/config/loadStartupSettings');
+    const { createDataRetentionScheduler } = await import('../../src/scheduler/dataRetentionScheduler');
+    const { recordScannerGateEvent } = await import('../../src/scanner/utils/gateEvents');
+    const {
+      initializeAdvancedSettings,
+      readAdvancedSettings,
+      saveAdvancedSettings,
+      reloadAdvancedSettings,
+      publishPersistedOverrides,
+    } = await import('../../src/services/advancedSettingsService');
+    const warnings: string[] = [];
+    const scheduler = createDataRetentionScheduler(db, {
+      logger: {
+        info() {},
+        warn(s) {
+          warnings.push(s);
+        },
+      },
+    });
+    const real = Date.now;
+    let clock = real();
+    async function both(deleted: number, invalid = false) {
+      const before = await count();
+      warnings.length = 0;
+      await scheduler.runOnce();
+      assert.equal(await count(), before - deleted, 'scheduled');
+      if (invalid)
+        assert.ok(
+          warnings.some((s) => s.includes('DATA_RETENTION_')),
+          warnings.join('\n'),
+        );
+      clock += 301000;
+      Date.now = () => clock;
+      try {
+        await recordScannerGateEvent({
+          stage: 'aggregator',
+          gateId: 'grade',
+          action: 'block',
+          reasonCode: 'low',
+          symbol: 'TEST',
+        });
+      } finally {
+        Date.now = real;
+      }
+      assert.equal(await count(), before - 2 * deleted, 'write path');
+      if (invalid) assert.equal(getReportGateRetentionStats()?.failed, true);
+    }
+    if (mode === 'empty-enabled' || mode === 'empty-gate' || mode === 'legacy') {
+      assert.throws(() => readRetentionConfig(), /Invalid DATA_RETENTION_/);
+      await both(0, true);
+      if (mode === 'legacy') {
+        const cli = spawnSync(
+          process.execPath,
+          [
+            ...loader,
+            fileURLToPath(new URL('../../scripts/cleanup-process-data.ts', import.meta.url)),
+            '--execute',
+          ],
+          { encoding: 'utf8', env: { ...process.env, DATA_RETENTION_ENABLED: 'false' } },
+        );
+        assert.equal(cli.status, 1);
+        assert.match(cli.stdout + cli.stderr, /Invalid DATA_RETENTION_ENABLED/);
+        assert.equal(await count(), 400);
+      }
+    } else if (mode === 'default') {
+      assert.equal(readRetentionConfig().reportGateDays, 8);
+      assert.equal(readRetentionConfig().gateDays, 14);
+      await both(125);
+    } else if (mode === 'rollback') {
+      assert.equal(readRetentionConfig().enabled, false);
+      assert.equal(await count(), 150);
+      await both(0);
+    } else {
+      assert.equal(readRetentionConfig().enabled, false);
+      await both(0);
+      const revision = async () => (await readAdvancedSettings(db)).revision;
+      for (const [key, value] of [
+        [enabled, ''],
+        [enabled, '  '],
+        [gate, ''],
+        [gate, '1e1'],
+        [gate, '-1'],
+      ]) {
+        const current = await revision();
+        await assert.rejects(saveAdvancedSettings(db, { updates: { [key]: value }, revision: current }));
+        assert.equal(await revision(), current);
+      }
+      await set('startup:' + enabled, '');
+      await assert.rejects(reloadAdvancedSettings(db, await revision(), 'retention'));
+      await assert.rejects(initializeAdvancedSettings(db));
+      assert.equal(process.env[enabled], 'false');
+      await both(0);
+      await db.execute("DELETE FROM system_config WHERE key LIKE 'startup:%'");
+      await assert.rejects(
+        initializeAdvancedSettings({
+          ...db,
+          execute: async () => {
+            throw Error('read fault');
+          },
+        }),
+        /read fault/,
+      );
+      await both(0);
+      for (const [key, value] of [
+        [enabled, '  '],
+        [gate, 'bad'],
+        [gate, '\t'],
+        ['DATA_RETENTION_BATCH_SIZE', ''],
+      ]) {
+        await publishPersistedOverrides({ [enabled]: 'true', [key]: value });
+        await both(0, true);
+        delete process.env[key];
+      }
+      process.env[gate] = '0';
+      await set('runtime:' + gate, '');
+      await initializeAdvancedSettings(db);
+      await both(0, true);
+      await set('runtime:' + gate, '0');
+      await set('runtime:' + enabled, 'true');
+      await initializeAdvancedSettings(db);
+      assert.equal(readRetentionConfig().enabled, true);
+      assert.equal(readRetentionConfig().gateDays, 0);
+      await both(0);
+      await set('startup:' + enabled, 'false');
+      await initializeAdvancedSettings(db);
+      await both(0);
+      const apply = async (updates: Record<string, string>) => {
+        const saved = await saveAdvancedSettings(db, { updates, revision: await revision() });
+        await reloadAdvancedSettings(db, saved.revision, 'retention');
+      };
+      await apply({ [enabled]: 'true', [gate]: '0' });
+      assert.equal(readRetentionConfig().gateDays, 0);
+      await both(0);
+      await apply({ [gate]: '8', [table]: '{"scanner_report_gates":0}' });
+      await both(0);
+      await apply({ [table]: '' });
+      assert.equal(process.env[table], undefined);
+      await both(125);
+      await apply({ [enabled]: 'false' });
+      await set('runtime:' + enabled, 'false');
+      await both(0);
+    }
+    console.log('PASS', mode, await count());
+  } finally {
+    db.close();
+  }
+}

@@ -311,6 +311,7 @@ export function validateAdvancedValue(setting: AdvancedSetting, input: unknown):
     return JSON.stringify(parsed);
   }
   if (setting.type === "number") {
+    if (setting.key === "DATA_RETENTION_GATE_DAYS") readRetentionConfig({ DATA_RETENTION_GATE_DAYS: value });
     const num = Number(value);
     if (!value || !Number.isFinite(num) || (setting.integer && !Number.isSafeInteger(num)) || num < setting.min! || num > setting.max!)
       throw new Error(`${setting.label}：请输入 ${setting.min} 至 ${setting.max} 的${setting.integer ? "整数" : "数值"}`);

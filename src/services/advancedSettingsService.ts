@@ -21,6 +21,14 @@ function merged(values: Record<string, string>) {
   return Object.fromEntries(ADVANCED_SETTINGS.map(s => [s.key, values[s.key] ?? baseline(s.key)]));
 }
 
+// An explicitly empty required retention value must reach readRetentionConfig
+// unchanged so both deletion paths reject it. Optional JSON still supports reset.
+function publishEnvironment(key: string, value: string) {
+  const requiredRetention = key.startsWith("DATA_RETENTION_") && definitions.get(key)?.defaultValue !== "";
+  if (value === "" && !requiredRetention) delete process.env[key];
+  else process.env[key] = value;
+}
+
 /** Called before any business module imports. Never writes .env or changes existing records. */
 export async function initializeAdvancedSettings(db: Client) {
   await db.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
@@ -35,9 +43,7 @@ export async function initializeAdvancedSettings(db: Client) {
   for (const [key, value] of Object.entries(saved)) validateAdvancedValue(definitions.get(key)!, value);
   if (Object.keys(saved).length) validateAdvancedRelations(merged(resolved));
   for (const [key, value] of Object.entries(resolved)) {
-    // An inherited numeric value must be absent: Number("") would silently become zero.
-    if (value === "") delete process.env[key];
-    else process.env[key] = value;
+    publishEnvironment(key, value);
   }
   const { setRuntimeConfigOverrides } = await import("../utils/runtimeConfig");
   setRuntimeConfigOverrides(resolved);
@@ -78,7 +84,7 @@ export async function reloadAdvancedSettings(db: Reader, expected: string, group
   if (expected !== revision(await savedValues(db))) throw new AdvancedSettingsConflict("准备重载期间配置已变化，请刷新后重试");
   validateAdvancedRelations(merged(updates));
   for (const [key, value] of Object.entries(updates)) {
-    if (value === "") delete process.env[key]; else process.env[key] = value;
+    publishEnvironment(key, value);
   }
   setRuntimeConfigOverrides(updates);
   // Prepared lifecycle updates are synchronous: readers cannot observe half-applied values.
@@ -169,8 +175,7 @@ export async function publishPersistedOverrides(validated: Record<string,string>
     throw Error("discovery_restart_required");
   const { setRuntimeConfigOverrides, invalidateRuntimeConfigCache } = await import("../utils/runtimeConfig");
   for (const [key, value] of Object.entries(validated)) {
-    if (value === "") delete process.env[key];
-    else process.env[key] = value;
+    publishEnvironment(key, value);
     if (definitions.has(key)) active.set(key, value);
   }
   setRuntimeConfigOverrides(validated);

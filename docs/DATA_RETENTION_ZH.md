@@ -21,6 +21,8 @@ DATA_RETENTION_MAX_BATCHES=4
 
 `DATA_RETENTION_TABLE_DAYS` 接受下表白名单中的表名，值为 1–3650 天或 0。0 跳过该表的索引准备、预览及删除。覆盖天数仍要求满足完成状态和关联保护条件。
 
+启动时同名设置按 `startup:`、`runtime:`、环境变量的顺序取首个已设置的值，全部缺省才用默认值。必填保留参数的空串或纯空白属于错误。环境或旧版运行配置中的错误会让定时和写入清理跳过本轮，清理 CLI 也会拒绝删除。高级设置保存或重载校验失败时保留上次生效值，已有非法 `startup:` 值会阻止启动。可选的 `DATA_RETENTION_TABLE_DAYS` 仍可用空串清除逐表覆盖。停用时请明确保存 `false` 或适用的 `0`，避免使用空串。离线复核命令为 `node --import tsx tests/system/reportGateStartup.test.ts`。
+
 ## 扫描报表明细
 
 定时任务、清理 CLI 和扫描器写入后的行数整理共用同一规则。报表明细取 `DATA_RETENTION_TABLE_DAYS.scanner_report_gates`、显式 `DATA_RETENTION_GATE_DAYS`、默认 8 天中首个已设置的值。0 关闭到期清理，正数至少保留 8 天，覆盖 7 天报告和去重所需的额外 30 分钟。显式指定 14 天仍保留 14 天。全局关闭时两条自动路径都不执行。单独关闭报表到期清理时，原始事件行数整理会继续转存可用的报表证据。原始事件按表覆盖单独生效，短窗口也不会提前移除最近 8 天的 aggregator 报表来源。重复 JSON 键或非法天数会拒绝该轮配置。
