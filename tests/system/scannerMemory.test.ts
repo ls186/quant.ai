@@ -162,7 +162,8 @@ try {
       }
     }
   }
-  if (global.gc) assert.ok(Math.max(...heap) - Math.min(...heap) < 8 * 1024 * 1024, JSON.stringify(heap));
+  assert.equal(heap.length, 7, "Run scannerMemory with --expose-gc");
+  assert.ok(Math.max(...heap) - Math.min(...heap) < 8 * 1024 * 1024, JSON.stringify(heap));
   now += 1440 * minute + 1;
   aggregator["cleanupExpiredData"](now);
   assert.equal(aggregator.getResourceStats().seriesKeys, 0);

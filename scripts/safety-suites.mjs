@@ -87,6 +87,10 @@ export const safetySuites = {
     'talyxInspiredHardening.test.ts',
     'usEquityP0P1Hardening.test.ts',
   ],
+  resources: [
+    'resourceMonitor.test.ts',
+    'scannerMemory.test.ts',
+  ],
   core: [
     'dataRetention.test.ts',
     'tieredHistory.test.ts',

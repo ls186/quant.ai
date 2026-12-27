@@ -6,7 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {safetySuites} from './safety-suites.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const suite=process.argv[2] || 'all';
-if(suite!=='all'&&!Object.hasOwn(safetySuites,suite))throw Error('Usage: node scripts/run-safety-suite.mjs [fast|core|migration|all]');
+if(suite!=='all'&&!Object.hasOwn(safetySuites,suite))throw Error('Usage: node scripts/run-safety-suite.mjs [fast|core|migration|resources|all]');
 const files=suite==='all'?Object.values(safetySuites).flat():safetySuites[suite];
 const isolated=mkdtempSync(join(tmpdir(),'quant-safety-suite-'));
 const output=join(root,'reports','core-safety',`${new Date().toISOString().replace(/[:.]/g,'-')}-${suite}`);
@@ -21,10 +21,11 @@ const results=[];
 for(const file of files){
   const log=join(output,`${file}.log`),stream=createWriteStream(log),started=Date.now();
   const result=await new Promise(resolveResult=>{
-    const child=spawn(process.execPath,['--import',preload,'--import',import.meta.resolve('tsx'),join(root,'tests/system',file)],{cwd:root,env:environment,windowsHide:true,stdio:['ignore','pipe','pipe']});
+    const memoryTest=file==='scannerMemory.test.ts';
+    const child=spawn(process.execPath,[...(memoryTest?['--expose-gc']:[]),'--import',preload,'--import',import.meta.resolve('tsx'),join(root,'tests/system',file)],{cwd:root,env:environment,windowsHide:true,stdio:['ignore','pipe','pipe']});
     child.stdout.pipe(stream,{end:false});child.stderr.pipe(stream,{end:false});
     let timedOut=false;
-    const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},120000);
+    const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},memoryTest?300000:120000);
     child.on('error',error=>{stream.write(`Failed to launch: ${error.message}\n`);});
     child.on('close',(code,signal)=>{clearTimeout(timer);stream.end(()=>resolveResult({file,code,signal,timedOut,durationMs:Date.now()-started,log}));});
   });
