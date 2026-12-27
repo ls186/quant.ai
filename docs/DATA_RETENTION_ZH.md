@@ -21,7 +21,7 @@ DATA_RETENTION_MAX_BATCHES=4
 
 `DATA_RETENTION_TABLE_DAYS` 接受下表白名单中的表名，值为 1–3650 天或 0。0 跳过该表的索引准备、预览及删除。覆盖天数仍要求满足完成状态和关联保护条件。
 
-启动时同名设置按 `startup:`、`runtime:`、环境变量的顺序取首个已设置的值，全部缺省才用默认值。必填保留参数的空串或纯空白属于错误。环境或旧版运行配置中的错误会让定时和写入清理跳过本轮，清理 CLI 也会拒绝删除。高级设置保存或重载校验失败时保留上次生效值，已有非法 `startup:` 值会阻止启动。可选的 `DATA_RETENTION_TABLE_DAYS` 仍可用空串清除逐表覆盖。停用时请明确保存 `false` 或适用的 `0`，避免使用空串。离线复核命令为 `node --import tsx tests/system/reportGateStartup.test.ts`。
+启动和清理 CLI 对同名设置按 `startup:`、`runtime:`、环境变量的顺序取首个已设置的值，全部缺省才用默认值。必填保留参数的空串或纯空白属于错误。仅校验合并后生效的保留值。生效的环境或旧版运行配置有误时，定时和写入清理跳过本轮，清理 CLI 也会拒绝删除。CLI 在目标库读取配置失败时直接退出。高级设置保存或重载校验失败时保留上次生效值，已有非法 `startup:` 值会阻止启动。可选的 `DATA_RETENTION_TABLE_DAYS` 仍可用空串清除逐表覆盖。停用时请明确保存 `false` 或适用的 `0`，避免使用空串。离线复核命令为 `node --import tsx tests/system/reportGateStartup.test.ts`。
 
 ## 扫描报表明细
 

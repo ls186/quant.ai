@@ -13,7 +13,16 @@ const loader = ['--import', import.meta.resolve('tsx')];
 if (!mode) {
   const dir = mkdtempSync(join(tmpdir(), 'retention-startup-'));
   try {
-    for (const stage of ['empty-enabled', 'empty-gate', 'legacy', 'default', 'reload', 'rollback']) {
+    for (const stage of [
+      'empty-enabled',
+      'empty-gate',
+      'legacy',
+      'default',
+      'reload',
+      'rollback',
+      'optional',
+      'higher',
+    ]) {
       execFileSync(
         process.execPath,
         [
@@ -64,6 +73,64 @@ if (!mode) {
       await set('runtime:' + enabled, 'false');
     }
     if (mode === 'rollback') process.env[enabled] = 'true';
+    // Capture the original environment before startup replaces values with database overrides.
+    // The network guard normally substitutes a new empty database. Restore only this fixture.
+    const cliEnv = { ...process.env };
+    const preload = `const url=process.env.DATABASE_URL;
+      await import(${JSON.stringify(new URL('./helpers/safetyPreload.mjs', import.meta.url).href)});
+      process.env.DATABASE_URL=url;`;
+    function cli(status: number, ...flags: string[]) {
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          'data:text/javascript,' + encodeURIComponent(preload),
+          ...loader,
+          fileURLToPath(new URL('../../scripts/cleanup-process-data.ts', import.meta.url)),
+          ...flags,
+        ],
+        { encoding: 'utf8', env: cliEnv },
+      );
+      const output = result.stdout + result.stderr;
+      assert.equal(result.status, status, output);
+      return output;
+    }
+    const parity = mode === 'optional' || mode === 'higher';
+    const ids = async () =>
+      (await db.execute('SELECT id FROM scanner_report_gates ORDER BY id')).rows.map((r) => Number(r.id));
+    const seed = () =>
+      db.executeMultiple(`DELETE FROM scanner_report_gates;
+      INSERT INTO scanner_report_gates(id,created_at,signal_id) VALUES
+        (1,'2000-01-01','protected'),(2,'2000-01-01',NULL),(3,datetime('now','-7 days','-30 minutes'),NULL);`);
+    if (parity) {
+      await db.executeMultiple(
+        "CREATE TABLE scanner_bridge_orders(signal_id TEXT PRIMARY KEY); INSERT INTO scanner_bridge_orders VALUES('protected');",
+      );
+      await prepareRetentionIndexes(db);
+      if (mode === 'optional') cliEnv[table] = process.env[table] = '';
+      else {
+        cliEnv[enabled] = process.env[enabled] = '';
+        await set('runtime:' + enabled, 'true');
+        await set('startup:' + enabled, 'true');
+      }
+      await seed();
+      const version = async () => (await db.execute('PRAGMA data_version')).rows[0][0];
+      const before = await version();
+      assert.match(cli(0), /"matchedCount":1/);
+      assert.equal(await version(), before, 'preview must not commit writes');
+      assert.deepEqual(await ids(), [1, 2, 3]);
+      if (mode === 'optional') {
+        // With valid environment defaults, a failed settings query must never fall back to deletion.
+        assert.match(cli(1, '--prepare-indexes', '--execute'), /Usage:/);
+        await db.execute('ALTER TABLE system_config RENAME COLUMN value TO unreadable');
+        assert.match(cli(1, '--execute'), /no such column: value/);
+        await db.execute('ALTER TABLE system_config RENAME COLUMN unreadable TO value');
+        assert.deepEqual(await ids(), [1, 2, 3]);
+      }
+      cli(0, '--execute');
+      assert.deepEqual(await ids(), [1, 3]);
+      await seed();
+    }
     // The same startup barrier as src/index.ts, without importing the server.
     await import('../../src/config/loadStartupSettings');
     const { createDataRetentionScheduler } = await import('../../src/scheduler/dataRetentionScheduler');
@@ -106,6 +173,10 @@ if (!mode) {
           warnings.join('\n'),
         );
       }
+      if (parity) {
+        assert.deepEqual(await ids(), [1, 3]);
+        await seed();
+      }
       clock += 301000;
       Date.now = () => clock;
       try {
@@ -119,32 +190,27 @@ if (!mode) {
       } finally {
         Date.now = real;
       }
-      assert.equal(await count(), before - 2 * deleted, 'write path');
+      if (parity) assert.deepEqual(await ids(), [1, 3]);
+      else assert.equal(await count(), before - 2 * deleted, 'write path');
       if (invalid) assertFailedPass(clock);
     }
     if (mode === 'empty-enabled' || mode === 'empty-gate' || mode === 'legacy') {
       assert.throws(() => readRetentionConfig(), /Invalid DATA_RETENTION_/);
       await both(0, true);
-      if (mode === 'legacy') {
-        const cli = spawnSync(
-          process.execPath,
-          [
-            ...loader,
-            fileURLToPath(new URL('../../scripts/cleanup-process-data.ts', import.meta.url)),
-            '--execute',
-          ],
-          { encoding: 'utf8', env: { ...process.env, DATA_RETENTION_ENABLED: 'false' } },
-        );
-        assert.equal(cli.status, 1);
-        assert.match(cli.stdout + cli.stderr, /Invalid DATA_RETENTION_ENABLED/);
-        assert.equal(await count(), 400);
-      }
+      assert.match(
+        cli(1, '--execute'),
+        mode === 'empty-gate' ? /Invalid DATA_RETENTION_GATE_DAYS/ : /Invalid DATA_RETENTION_ENABLED/,
+      );
+      assert.equal(await count(), 400);
+    } else if (parity) {
+      await both(1);
     } else if (mode === 'default') {
       assert.equal(readRetentionConfig().reportGateDays, 8);
       assert.equal(readRetentionConfig().gateDays, 14);
       await both(125);
     } else if (mode === 'rollback') {
       assert.equal(readRetentionConfig().enabled, false);
+      cli(0, '--execute');
       assert.equal(await count(), 150);
       await both(0);
     } else {
