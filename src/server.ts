@@ -44,6 +44,8 @@ import { pendingQuantOrders } from "./quant/orderJournal";
 import { recoverQuantOrders } from "./quant/orderRecovery";
 import { quantDb } from "./quant/storage";
 import { createDataRetentionScheduler } from "./scheduler/dataRetentionScheduler";
+import { resourceMonitor } from "./services/resourceMonitor";
+import { sendNotification } from "./services/notificationService";
 import { createCounterfactualSettlementScheduler } from "./scheduler/counterfactualSettlementScheduler";
 import { pendingPositionCycleExecutions, recoverPositionCycleCandidateLinks } from "./scanner/utils/positionCycleRecovery";
 import { assertExchangeSupportsLogicalProfiles } from "./utils/positionProfiles";
@@ -236,6 +238,7 @@ async function main() {
 	});
 	configureHttpServerTimeouts(server, port);
 	await listenHttpServer(server, port);
+	resourceMonitor.start(sendNotification);
 	dataRetentionScheduler.start();
 	counterfactualSettlementScheduler.start();
 
@@ -374,6 +377,7 @@ process.on("unhandledRejection", (reason: unknown) => {
 async function gracefulShutdown(signal: string) {
 	if (shuttingDown) return;
 	shuttingDown = true;
+	resourceMonitor.stop();
 	await dataRetentionScheduler.stop();
 	await counterfactualSettlementScheduler.stop();
 	logger.info(`\n\n收到 ${signal} 信号，正在关闭系统...`);

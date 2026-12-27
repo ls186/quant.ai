@@ -83,7 +83,15 @@ async function main() {
 		const details = await app.request("/api/healthz/details", { headers: { Cookie: cookie } });
 		assert.equal(details.status, 200);
 		assert.equal(details.headers.get("Cache-Control"), "no-store");
-		assert.ok("build" in await details.json() as object);
+		const detailBody = await details.json() as { resources: { latest: unknown; history?: unknown } };
+		assert.ok("build" in detailBody);
+		assert.equal(detailBody.resources.latest, null);
+		assert.equal(detailBody.resources.history, undefined);
+		const trendPath = "/api/healthz/details?history=1";
+		assert.equal((await app.request(trendPath)).status, 403);
+		const trend = await app.request(trendPath, { headers: { Cookie: cookie } });
+		assert.equal(trend.headers.get("Cache-Control"), "no-store");
+		assert.deepEqual((await trend.json() as { resources: { history: unknown } }).resources.history, []);
 
 		// Verified vs unverified OKX account display regression (/api/account?refresh=1):
 		// When totalEq or eqUsd is missing, verified wallet (1000) and available (175) render accurately,

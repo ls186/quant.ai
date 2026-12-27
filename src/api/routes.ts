@@ -354,6 +354,7 @@ import {
 } from "../services/backgroundJobRunner";
 import { getSerialTaskSchedulerStats } from "../utils/serialScheduler";
 import { getProcessHealthSnapshot } from "../utils/processHealth";
+import { resourceMonitor } from "../services/resourceMonitor";
 import { createClient } from "../database/runtimeClient";
 import { getQuantShadowStatus } from "../quant/shadowStatus";
 import { initDatabase } from "../database/init";
@@ -1455,6 +1456,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			build: buildIdentity,
 			mode: getActiveOperationMode(),
 			process: getProcessHealthSnapshot(),
+			resources: resourceMonitor.snapshot(c.req.query("history") === "1"),
 			api: getApiRuntimeStats(),
 			timestamp: new Date().toISOString(),
 		});

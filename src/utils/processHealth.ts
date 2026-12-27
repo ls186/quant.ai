@@ -54,8 +54,7 @@ export class EventLoopWindow {
 const loop = new EventLoopWindow(performance.now());
 setInterval(() => loop.tick(performance.now()), sampleMs).unref();
 
-export function getProcessHealthSnapshot() {
-	const memory = process.memoryUsage();
+export function getProcessHealthSnapshot(memory = process.memoryUsage()) {
 	return {
 		uptimeSeconds: Math.round(process.uptime()),
 		memory: {

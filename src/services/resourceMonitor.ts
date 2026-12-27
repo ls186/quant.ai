@@ -1,0 +1,193 @@
+import { readFile, statfs } from "node:fs/promises";
+import { getProcessHealthSnapshot } from "../utils/processHealth";
+import type { sendNotification } from "./notificationService";
+
+type Count = () => number | null;
+type Sources = { cachePoints?: Count; cleanupBacklog?: Count };
+const sources: Sources = {};
+
+// Only read already computed counters. Neither the sampler nor the API queries the DB.
+export function registerResourceSources(providers: Sources) {
+	Object.assign(sources, providers);
+}
+
+function count(provider?: Count) {
+	try {
+		const value = provider?.();
+		return value != null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+	} catch {
+		return null;
+	}
+}
+
+type Disk = { blocks: number; bsize: number; bavail: number; bfree: number };
+
+export function hostMetrics(disk: Disk | null, mem: string, vm: string) {
+	const valid = disk && disk.blocks > 0 && disk.bsize > 0 &&
+		disk.bavail >= 0 && disk.bavail <= disk.bfree && disk.bfree <= disk.blocks;
+	const used = valid ? disk.blocks - disk.bfree : 0;
+	const available = count(() => Number(/^MemAvailable:[ \t]+(\d+)[ \t]+kB[ \t]*$/m.exec(mem)?.[1]));
+	return {
+		// Like df, exclude reserved blocks from space available to the service.
+		diskUsedPct: valid && used + disk.bavail > 0 ? used / (used + disk.bavail) * 100 : null,
+		diskFreeGB: valid ? disk.bavail * disk.bsize / 1e9 : null,
+		availableMiB: available === null ? null : available / 1024,
+		swapIn: count(() => Number(/^pswpin[ \t]+(\d+)$/m.exec(vm)?.[1])),
+		swapOut: count(() => Number(/^pswpout[ \t]+(\d+)$/m.exec(vm)?.[1])),
+	};
+}
+
+async function collect() {
+	const proc = (file: string) => process.platform === "linux" ? readFile(file, "utf8").catch(() => "") : "";
+	const [disk, mem, vm] = await Promise.all([
+		statfs("/").catch(() => null), proc("/proc/meminfo"), proc("/proc/vmstat"),
+	]);
+	const raw = process.memoryUsage();
+	const { memory, eventLoopDelay } = getProcessHealthSnapshot(raw);
+	return {
+		...hostMetrics(disk, mem, vm),
+		rssMB: raw.rss / 1e6,
+		heapUsedMiB: memory.heapUsedMb,
+		externalMiB: memory.externalMb,
+		loopP99Ms: eventLoopDelay.samples ? eventLoopDelay.p99Ms : null,
+		loopMaxMs: eventLoopDelay.samples ? eventLoopDelay.maxMs : null,
+	};
+}
+
+type Reading = Awaited<ReturnType<typeof collect>>;
+const defaults = {
+	diskUsedPct: ["DISK_USED_PCT", 85, 90],
+	diskFreeGB: ["DISK_FREE_GB", 2, 1],
+	availableMiB: ["AVAILABLE_MIB", 768, 384],
+	rssMB: ["RSS_MB", 800, 1000],
+	backlogHours: ["BACKLOG_HOURS", 2, 6],
+} as const;
+type Metric = keyof typeof defaults;
+const metrics = Object.keys(defaults) as Metric[];
+type Severity = "yellow" | "red";
+type Limits = Record<Metric, { yellow: number; red: number }>;
+
+export function resourceConfig(env: Record<string, string | undefined>) {
+	const thresholds = {} as Limits;
+	for (const key of metrics) {
+		const [suffix, yellow, red] = defaults[key];
+		const y = Number(env[`RESOURCE_${suffix}_YELLOW`] ?? yellow);
+		const r = Number(env[`RESOURCE_${suffix}_RED`] ?? red);
+		const valid = Number.isFinite(y) && Number.isFinite(r) && y > 0 && r > 0 &&
+			(red > yellow ? r > y : r < y) && (key !== "diskUsedPct" || r <= 100);
+		thresholds[key] = valid ? { yellow: y, red: r } : { yellow, red };
+	}
+	const minutes = Number(env.RESOURCE_INTERVAL_MINUTES);
+	const intervalMs = (Number.isInteger(minutes) && minutes >= 5 && minutes <= 10 ? minutes : 5) * 60_000;
+	return { thresholds, intervalMs };
+}
+
+function delta(current: number | null, previous?: number | null) {
+	return current != null && previous != null && current >= previous ? current - previous : null;
+}
+
+type Sample = Omit<Reading, "swapIn" | "swapOut"> & {
+	at: number;
+	swapInPages: number | null;
+	swapOutPages: number | null;
+	cachePoints: number | null;
+	cleanupBacklog: number | null;
+	backlogHours: number | null;
+};
+
+const hour = 3_600_000;
+
+export class ResourceMonitor {
+	private readonly history: Sample[] = [];
+	private readonly alerts: Partial<Record<Metric, Severity>> = {};
+	private previous?: Reading;
+	private backlogSince?: number;
+	private timer?: ReturnType<typeof setInterval>;
+	private busy = false;
+
+	constructor(
+		private readonly config: ReturnType<typeof resourceConfig>,
+		private readonly providers: Sources,
+		private readonly read = collect,
+	) {}
+
+	start(notify: typeof sendNotification) {
+		if (this.timer) return;
+		const tick = () => {
+			if (this.busy) return;
+			this.busy = true;
+			void this.read().then(reading => {
+				if (this.timer === timer) this.record(reading, Date.now(), notify);
+			}).catch(() => {
+				// A failed collection is a gap, never a recovery.
+				this.previous = undefined;
+				this.backlogSince = undefined;
+			}).finally(() => { this.busy = false; });
+		};
+		const timer = setInterval(tick, this.config.intervalMs);
+		this.timer = timer;
+		timer.unref();
+		tick();
+	}
+
+	stop() {
+		clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	record(reading: Reading, at: number, notify: typeof sendNotification) {
+		const last = this.history.at(-1);
+		const continuous = last && at > last.at && at - last.at < 2 * this.config.intervalMs;
+		const previous = continuous ? this.previous : undefined;
+		const { swapIn, swapOut, ...gauges } = reading;
+		const cleanupBacklog = count(this.providers.cleanupBacklog);
+		if (!continuous || !cleanupBacklog) this.backlogSince = undefined;
+		if (cleanupBacklog) this.backlogSince ??= at;
+		const sample: Sample = {
+			...gauges, at, cleanupBacklog,
+			cachePoints: count(this.providers.cachePoints),
+			swapInPages: delta(swapIn, previous?.swapIn),
+			swapOutPages: delta(swapOut, previous?.swapOut),
+			backlogHours: cleanupBacklog === null ? null : (at - (this.backlogSince ?? at)) / hour,
+		};
+		this.previous = reading;
+		this.history.push(sample);
+		if (this.history.length > 288) this.history.shift();
+
+		for (const key of metrics) {
+			const value = sample[key];
+			if (value === null || !Number.isFinite(value)) continue;
+			const { yellow, red } = this.config.thresholds[key];
+			const reached = (limit: number) => red > yellow ? value >= limit : value <= limit;
+			const next = reached(red) ? "red" : reached(yellow) ? "yellow" : undefined;
+			const prior = this.alerts[key];
+			if (next === prior) continue;
+			// After a gap, a still-positive backlog cannot prove recovery or downgrade.
+			if (key === "backlogHours" && cleanupBacklog && prior && next !== "red") continue;
+			if (next) this.alerts[key] = next;
+			else delete this.alerts[key];
+			const severity = next ?? "recovered";
+			void Promise.resolve().then(() => notify({
+				type: "system.resource",
+				level: (next ?? prior) === "red" ? "error" : "warn",
+				title: `资源监控 ${key} ${severity}`,
+				message: `${key}=${Number(value.toFixed(3))} (${prior ?? "normal"} → ${severity}, yellow=${yellow}, red=${red})`,
+				data: { key, value, severity, yellow, red, at },
+			})).catch(() => {});
+		}
+	}
+
+	snapshot(includeHistory = false) {
+		const latest = this.history.at(-1) ?? null;
+		const recent = this.history.filter(s => latest && latest.at - s.at < hour);
+		const low = (key: "rssMB" | "heapUsedMiB" | "externalMiB") =>
+			recent.length ? Math.min(...recent.map(s => s[key])) : null;
+		return {
+			...this.config, latest, alerts: { ...this.alerts },
+			low1h: { rssMB: low("rssMB"), heapUsedMiB: low("heapUsedMiB"), externalMiB: low("externalMiB") },
+			history: includeHistory ? this.history.slice() : undefined,
+		};
+	}
+}
+
+export const resourceMonitor = new ResourceMonitor(resourceConfig(process.env), sources);
