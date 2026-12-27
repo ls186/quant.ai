@@ -18,6 +18,16 @@ export class RollingWindowSeries {
 	private points: SeriesPoint[] = [];
 	private maxMinutes: number;
 
+	get pointCount(): number {
+		return this.points.length;
+	}
+
+	// Keep the inclusive boundary used by push(), even after marketState expires.
+	isExpired(now: number): boolean {
+		const latest = this.points.at(-1);
+		return !latest || now - latest.ts > this.maxMinutes * 60_000;
+	}
+
 	constructor(maxMinutes: number = 24 * 60) {
 		this.maxMinutes = Math.max(5, maxMinutes);
 	}

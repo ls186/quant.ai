@@ -32,6 +32,7 @@ import type { ConflictResult } from "./filterGroupManager";
 import { getSymbolTier } from "../utils/symbolTier";
 import { ForwardEvaluator, type ForwardEvaluation, type ForwardEvaluationThresholds, type MarketRegime } from "./forwardEvaluator";
 import { scannerEventBus } from "../utils/eventBus";
+import { BlockedDecisionDedupe } from "./blockedDecisionDedupe";
 import { saveForwardEvaluation } from "../utils/forwardEvaluationPersistence";
 import { recordScannerGateEvent } from "../utils/gateEvents";
 import { directionFromFilterMetadata, normalizeSignalDirection } from "../utils/signalDirection";
@@ -56,7 +57,10 @@ const FORWARD_BLOCK_THRESHOLD_CODES = [
   "forward_win_probability_low",
   "forward_uncertainty_high",
 ];
-const blockedDecisionDedupe = new Map<string, number>();
+const blockedDecisionDedupe = new BlockedDecisionDedupe();
+export function getBlockedDecisionDedupeStats() {
+  return blockedDecisionDedupe.getStats();
+}
 const getRuntimeString = (key: string, def: string) => observeScannerPolicyRead(key, readRuntimeString(key, def));
 const getRuntimeNumber = (key: string, def: number) => observeScannerPolicyRead(key, readRuntimeNumber(key, def));
 
@@ -97,9 +101,7 @@ async function recordBlockedCandidateDecision(
 ): Promise<void> {
   const key = `${candidate.symbol}|${reasonCode}|${reason}`;
   const now = Date.now();
-  const last = blockedDecisionDedupe.get(key) || 0;
-  if (now - last < 5 * 60 * 1000) return;
-  blockedDecisionDedupe.set(key, now);
+  if (!blockedDecisionDedupe.accept(key, now)) return;
   const triggerPrice = Number(candidate.marketData?.price || 0) || undefined;
   const filters = candidate.filterResults
     .map((item) => item.filterId)

@@ -99,9 +99,8 @@ export class SharedMarketDataCache {
       const previous=this.tickerCache.get(key);
       if(!row.symbol||!Number.isFinite(row.price)||row.price<=0||!Number.isFinite(row.timestamp)||
         row.timestamp<=0||row.timestamp>Date.now()+MAX_EXCHANGE_CLOCK_SKEW_MS||(previous && previous.ts>=row.timestamp))return;
-      this.tickerCache.set(key,{...previous,ts:row.timestamp,price:row.price,bid:row.bid,ask:row.ask,
+      this.storeTicker(key,{...previous,ts:row.timestamp,price:row.price,bid:row.bid,ask:row.ask,
         ...tickerChange(row.priceChange24h,row.timestamp)});
-      this.trimTickerCache();
     };
     scannerEventBus.on("market:snapshots",rows=>rows.forEach(observe));
     scannerEventBus.on("market:tick",observe);
@@ -121,7 +120,7 @@ export class SharedMarketDataCache {
   }
 
   private cachedWindow(key: string, limit: number): any[] | undefined {
-    this.pruneCandles();
+    this.pruneCaches();
     const cached=this.candleCache.get(key),now=Date.now();
     if(!cached || now < cached.ts || now >= cached.expiresAt || !cached.candles.length) return;
     if(cached.requestedLimit !== limit && (!cached.ordered || cached.candles.length < limit)) return;
@@ -129,11 +128,58 @@ export class SharedMarketDataCache {
     return cached.requestedLimit === limit ? cached.candles : cached.candles.slice(-limit);
   }
 
-  private pruneCandles() {
-    if(this.candleCache.size <= this.maxEntries) return;
-    for(const [key,entry] of this.candleCache) {
-      if(this.candleCache.size <= this.maxEntries) break;
-      if(!entry.inflight) { this.candleCache.delete(key); this.candleMetrics.evicted++; }
+  private nextExpiry = Infinity;
+  private sweepTimer?: NodeJS.Timeout;
+  private expiredCandles = 0;
+  private expiredTickers = 0;
+  private evictedTickers = 0;
+
+  // One idle sweep per active instance. nextExpiry avoids scanning on every tick.
+  private trackExpiry(expiresAt: number) {
+    this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => this.pruneCaches(), 30_000);
+    this.sweepTimer.unref();
+  }
+
+  private pruneCaches() {
+    const now = Date.now();
+    const cap = this.maxEntries;
+    if (now >= this.nextExpiry) {
+      this.nextExpiry = Infinity;
+      for (const [key, entry] of this.candleCache) {
+        if (entry.inflight) continue; // settlement registers its own expiry
+        if (now >= entry.expiresAt) {
+          this.candleCache.delete(key);
+          this.expiredCandles++;
+        } else this.nextExpiry = Math.min(this.nextExpiry, entry.expiresAt);
+      }
+      const ttl = this.ttlMs;
+      for (const [key, entry] of this.tickerCache) {
+        if (now - entry.ts >= ttl) {
+          this.tickerCache.delete(key);
+          this.expiredTickers++;
+        } else this.nextExpiry = Math.min(this.nextExpiry, entry.ts + ttl);
+      }
+    }
+    if (this.candleCache.size > cap) {
+      for (const [key, entry] of this.candleCache) {
+        if (this.candleCache.size <= cap) break;
+        if (!entry.inflight) {
+          this.candleCache.delete(key);
+          this.candleMetrics.evicted++;
+        }
+      }
+    }
+    while (this.tickerCache.size > cap) {
+      const oldest = this.tickerCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.tickerCache.delete(oldest);
+      this.evictedTickers++;
+    }
+    if (!this.candleCache.size && !this.tickerCache.size && this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
     }
   }
 
@@ -240,12 +286,13 @@ export class SharedMarketDataCache {
       } finally {
         this.currentFetches = Math.max(0, this.currentFetches - 1);
         if (entry.inflight === inflight) entry.inflight = undefined;
-        this.pruneCandles();
+        if (this.candleCache.get(key) === entry) this.trackExpiry(entry.expiresAt);
+        this.pruneCaches();
       }
     });
     entry.inflight = inflight;
     this.candleCache.set(key, entry);
-    this.pruneCandles();
+    this.pruneCaches();
     const rows=await inflight;
     if(entry.requestedLimit===limit) return rows;
     if(entry.ordered && rows.length >= limit && Date.now() < entry.expiresAt) return rows.slice(-limit);
@@ -276,16 +323,28 @@ export class SharedMarketDataCache {
     return `${source}|${symbol}|c${clientId}`;
   }
 
-  private trimTickerCache(): void {
-    const cap = Math.max(this.maxEntries, 500);
-    while (this.tickerCache.size > cap) {
-      const oldest = this.tickerCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.tickerCache.delete(oldest);
+  private storeTicker(key: string, entry: TickerCacheEntry) {
+    const expiry = entry.ts + this.ttlMs;
+    if (expiry > Date.now()) {
+      this.tickerCache.delete(key);
+      this.tickerCache.set(key, entry);
+      this.trackExpiry(expiry);
     }
+    this.pruneCaches();
+  }
+
+  getResourceStats() {
+    return {
+      candleKeys: this.candleCache.size, tickerKeys: this.tickerCache.size,
+      tickerReads: this.tickerReads.size, currentFetches: this.currentFetches,
+      expiredCandles: this.expiredCandles, expiredTickers: this.expiredTickers,
+      evictedCandles: this.candleMetrics.evicted, evictedTickers: this.evictedTickers,
+      maxEntries: this.maxEntries, ttlMs: this.ttlMs,
+    } as const;
   }
 
   async getTicker(contract: string, exchangeClient?: any, options?: { maxAgeMs?: number; includeTimestamp?: boolean }): Promise<{ price: number; bid?: number; ask?: number; observedAt?: number }> {
+    this.pruneCaches();
     const cacheKey = this.tickerKey(contract, exchangeClient);
     const entry = this.tickerCache.get(cacheKey);
     const now = Date.now();
@@ -315,9 +374,8 @@ export class SharedMarketDataCache {
     const bid = Number.parseFloat(String((ticker && (ticker.bid || ticker.bestBid)) || "")) || undefined;
     const ask = Number.parseFloat(String((ticker && (ticker.ask || ticker.bestAsk)) || "")) || undefined;
     if (Number.isFinite(price) && price > 0 && (this.tickerCache.get(cacheKey)?.ts??0)<=now) {
-      this.tickerCache.set(cacheKey, { ...this.tickerCache.get(cacheKey), ts: now, price, bid, ask,
+      this.storeTicker(cacheKey, { ...this.tickerCache.get(cacheKey), ts: now, price, bid, ask,
         ...tickerChange(ticker?.priceChange24h ?? ticker?.changePercentage, now) });
-      this.trimTickerCache();
     }
     // Preserve cache/request age; a slow read must not refresh the observation clock.
     return {price,bid,ask,ts:now};
@@ -328,13 +386,12 @@ export class SharedMarketDataCache {
     if (!Number.isFinite(price) || price <= 0) return;
     const key = this.tickerKey(contract);
     if(!Number.isFinite(ts)||ts<=0||ts>Date.now()||(this.tickerCache.get(key)?.ts??0)>ts)return;
-    this.tickerCache.set(key, {
+    this.storeTicker(key, {
       bid:undefined,ask:undefined,
       ts,
       price,
       ...tickerChange(priceChange24h, ts),
     });
-    this.trimTickerCache();
   }
 
   /** Display-only read: never schedules exchange requests for a dashboard. */
@@ -382,7 +439,11 @@ export class SharedMarketDataCache {
     minFetchIntervalMs?: number;
     candleFetchTimeoutMs?: number;
   }) {
-    if (typeof opts.ttlMs === "number" && opts.ttlMs >= 10000) this.configuredTtlMs = opts.ttlMs;
+    if (typeof opts.ttlMs === "number" && opts.ttlMs >= 10000) {
+      this.configuredTtlMs = opts.ttlMs;
+      this.nextExpiry = 0;
+      this.pruneCaches();
+    }
     if (typeof opts.maxConcurrentFetches === "number" && opts.maxConcurrentFetches >= 1) this.configuredMaxConcurrentFetches = opts.maxConcurrentFetches;
     if (typeof opts.minFetchIntervalMs === "number" && opts.minFetchIntervalMs >= 0) this.configuredMinFetchIntervalMs = opts.minFetchIntervalMs;
     if (typeof opts.candleFetchTimeoutMs === "number" && opts.candleFetchTimeoutMs >= 1000) this.configuredFetchTimeout = opts.candleFetchTimeoutMs;

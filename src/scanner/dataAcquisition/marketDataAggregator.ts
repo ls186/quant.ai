@@ -67,6 +67,8 @@ export interface MarketDataAggregatorConfig {
 	fetchFundingRateIfMissing?: boolean; // 若快照/缓存缺失是否回退直连交易所
 }
 
+const HL20_TTL_MS = 120_000;
+
 /**
  * 市场数据聚合器
  * 负责合并来自不同源的市场数据，并定期触发过滤引擎
@@ -625,9 +627,25 @@ export class MarketDataAggregator {
 	}
 
 	/**
-	 * 清理过期数据
+	 * 只读统计，按交易对计数，不遍历或复制价格点。
 	 */
+	getResourceStats() {
+		let seriesPoints = 0;
+		for (const window of this.series.values()) seriesPoints += window.pointCount;
+		return {
+			seriesKeys: this.series.size, seriesPoints, hl20Keys: this.hl20Cache.size,
+			hl20Inflight: this.hlFetchesInFlight,
+		} as const;
+	}
+
 	private cleanupExpiredData(now: number): void {
+		for (const [symbol, window] of this.series) {
+			if (window.isExpired(now)) this.series.delete(symbol);
+		}
+		for (const [symbol, entry] of this.hl20Cache) {
+			if (now - entry.ts >= HL20_TTL_MS) this.hl20Cache.delete(symbol);
+		}
+
 		let expiredCount = 0;
 
 		for (const [symbol, entry] of this.marketState.entries()) {
@@ -863,8 +881,7 @@ export class MarketDataAggregator {
 		if (!this.isActive(generation)) return;
 		const cache = this.hl20Cache.get(symbol);
 		const now = Date.now();
-		const ttl = 120_000; // 2分钟缓存
-		if (cache && now - cache.ts < ttl) return;
+		if (cache && now - cache.ts < HL20_TTL_MS) return;
 		if (this.hlFetchesInFlight >= this.maxHlFetches) return;
 		try {
 			this.hlFetchesInFlight++;
