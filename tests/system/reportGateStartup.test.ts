@@ -86,16 +86,26 @@ if (!mode) {
     });
     const real = Date.now;
     let clock = real();
+    function assertFailedPass(expectedTime?: number) {
+      const result = getReportGateRetentionStats();
+      assert.ok(result?.failed);
+      assert.equal(result.backlogRows, null);
+      assert.equal(result.eligibleRows, null);
+      assert.equal(result.lastFailureAt, result.updatedAt);
+      if (expectedTime !== undefined) assert.equal(result.updatedAt, expectedTime);
+    }
     async function both(deleted: number, invalid = false) {
       const before = await count();
       warnings.length = 0;
       await scheduler.runOnce();
       assert.equal(await count(), before - deleted, 'scheduled');
-      if (invalid)
+      if (invalid) {
+        assertFailedPass();
         assert.ok(
           warnings.some((s) => s.includes('DATA_RETENTION_')),
           warnings.join('\n'),
         );
+      }
       clock += 301000;
       Date.now = () => clock;
       try {
@@ -110,7 +120,7 @@ if (!mode) {
         Date.now = real;
       }
       assert.equal(await count(), before - 2 * deleted, 'write path');
-      if (invalid) assert.equal(getReportGateRetentionStats()?.failed, true);
+      if (invalid) assertFailedPass(clock);
     }
     if (mode === 'empty-enabled' || mode === 'empty-gate' || mode === 'legacy') {
       assert.throws(() => readRetentionConfig(), /Invalid DATA_RETENTION_/);
