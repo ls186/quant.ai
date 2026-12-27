@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const enabled = 'DATA_RETENTION_ENABLED';
 const gate = 'DATA_RETENTION_GATE_DAYS';
@@ -23,6 +23,7 @@ if (!mode) {
       'optional',
       'higher',
       'sources',
+      'paths',
     ]) {
       execFileSync(
         process.execPath,
@@ -95,6 +96,72 @@ if (!mode) {
       const output = result.stdout + result.stderr;
       assert.equal(result.status, status, output);
       return output;
+    }
+    if (mode === 'paths') {
+      const { createClient: openFixture } = await import('@libsql/client');
+      const filename = join(process.cwd(), 'normal space', 'test.db');
+      const literal = join(process.cwd(), 'normal%20space', 'test.db');
+      const absolute = pathToFileURL(filename).href;
+      const relative = 'file:normal%20space/test.db';
+      const drive = 'file:' + filename.replaceAll('\\', '/').replaceAll(' ', '%20');
+      mkdirSync('normal space');
+      await db.execute("VACUUM INTO 'normal space/test.db'");
+      const normal = openFixture({ url: 'file:normal space/test.db' });
+      const reportIds = async (client: typeof db) =>
+        (await client.execute('SELECT id FROM scanner_report_gates ORDER BY id')).rows.map((row) => row.id);
+      const version = async (client: typeof db) => (await client.execute('PRAGMA data_version')).rows[0][0];
+      try {
+        await normal.execute('DELETE FROM scanner_report_gates');
+        for (const url of [relative, absolute, drive]) {
+          cliEnv.DATABASE_URL = url;
+          await normal.execute("INSERT INTO scanner_report_gates(id,created_at) VALUES(101,'2000-01-01')");
+          const before = await version(normal);
+          assert.match(cli(0), /"matchedCount":1/);
+          assert.equal(await version(normal), before);
+          assert.equal(existsSync('normal%20space'), false);
+          cli(0, '--execute');
+          assert.deepEqual(await reportIds(normal), []);
+          assert.equal(existsSync('normal%20space'), false);
+        }
+        await normal.execute("INSERT INTO scanner_report_gates(id,created_at) VALUES(101,'2000-01-01')");
+        // Double decoding would silently select the existing normal-space database.
+        for (const url of ['file:normal%2520space/test.db', pathToFileURL(literal).href]) {
+          cliEnv.DATABASE_URL = url;
+          for (const flags of [[], ['--execute']]) {
+            assert.match(cli(1, ...flags), /existing database file/);
+            assert.equal(existsSync('normal%20space'), false);
+            assert.deepEqual(await reportIds(normal), [101]);
+          }
+        }
+        mkdirSync('normal%20space');
+        await db.execute("VACUUM INTO 'normal%20space/test.db'");
+        const encoded = openFixture({ url: 'file:normal%2520space/test.db' });
+        try {
+          await encoded.execute('DELETE FROM scanner_report_gates WHERE id<>202');
+          for (const url of ['file:normal%2520space/test.db', pathToFileURL(literal).href]) {
+            cliEnv.DATABASE_URL = url;
+            const before = await version(encoded);
+            assert.match(cli(0), /"matchedCount":1/);
+            assert.equal(await version(encoded), before);
+            cli(0, '--execute');
+            assert.deepEqual(await reportIds(encoded), []);
+            assert.deepEqual(await reportIds(normal), [101]);
+            await encoded.execute("INSERT INTO scanner_report_gates(id,created_at) VALUES(202,'2000-01-01')");
+          }
+          cliEnv.DATABASE_URL = relative;
+          cli(0, '--execute');
+          assert.deepEqual(await reportIds(normal), []);
+          assert.deepEqual(await reportIds(encoded), [202]);
+          assert.equal(existsSync('normal%2520space'), false);
+          assert.equal(await count(), 400);
+        } finally {
+          encoded.close();
+        }
+      } finally {
+        normal.close();
+      }
+      console.log('PASS relative, native absolute, full URI, literal percent and missing database paths');
+      return;
     }
     if (mode === 'sources') {
       const version = async () => (await db.execute('PRAGMA data_version')).rows[0][0];
