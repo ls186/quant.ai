@@ -1,6 +1,6 @@
 import { sharedDiscovery } from "../marketDiscovery/compatibility";
 import { quantScans } from "../scheduler/quantScanCoordinator";
-import { getMarketScanner } from "../scanner/marketScanner";
+import { getMarketScanner, peekPrimaryScannerRunning } from "../scanner/marketScanner";
 import { installScannerSignalBridge, uninstallScannerSignalBridge } from "../scanner/signalBridge";
 import { getTradingLoopRuntimeStatus, startSignalMonitor, startTradingLoop, stopTradingLoop } from "../scheduler/tradingLoop";
 import { startNewsInsightScheduler, stopNewsInsightScheduler } from "../scheduler/newsInsightScheduler";
@@ -130,7 +130,14 @@ export function stopAutomatedRuntime() {
 }
 
 export function getActiveOperationMode(): "market_scanner" | "trading_loop" | "idle" | "conflict" {
-  const scannerRunning = getMarketScanner().isPrimaryScanner();
+  return activeMode(getMarketScanner().isPrimaryScanner());
+}
+
+export function peekActiveOperationMode() {
+  return activeMode(peekPrimaryScannerRunning());
+}
+
+function activeMode(scannerRunning: boolean) {
   const periodicDecisionScheduled = getTradingLoopRuntimeStatus().tradingLoopScheduled;
   if (scannerRunning && periodicDecisionScheduled) return "conflict";
   if (scannerRunning) return "market_scanner";

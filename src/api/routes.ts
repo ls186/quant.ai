@@ -308,7 +308,7 @@ import {
 	stampTradeAttribution,
 } from "../services/tradeSourceAttribution";
 import { getOperationMode, setOperationMode } from "../system/operationMode";
-import { getActiveOperationMode, scheduleAutomatedRuntime, stopAutomatedRuntime } from "../system/automatedRuntime";
+import { getActiveOperationMode, peekActiveOperationMode, scheduleAutomatedRuntime, stopAutomatedRuntime } from "../system/automatedRuntime";
 import { tradingIntervalMs } from "../system/tradingStartupGate";
 import { isTradingLoopsEnabled, isTradingLoopsEnabledValue } from "../system/tradingLoopsSwitch";
 import {
@@ -1454,7 +1454,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			uptimeSeconds: Math.round(process.uptime()),
 			startedAt: processStartedAt,
 			build: buildIdentity,
-			mode: getActiveOperationMode(),
+			mode: peekActiveOperationMode(),
 			process: getProcessHealthSnapshot(),
 			resources: resourceMonitor.snapshot(c.req.query("history") === "1"),
 			api: getApiRuntimeStats(),

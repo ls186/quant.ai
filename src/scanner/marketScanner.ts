@@ -2146,6 +2146,10 @@ export class MarketScanner {
 // 导出单例创建函数
 let scannerInstance: MarketScanner | null = null;
 
+export function peekPrimaryScannerRunning() {
+	return scannerInstance?.isPrimaryScanner() ?? false;
+}
+
 // Sampling must never construct a scanner or acquire a discovery lease.
 export function peekScannerResourceStats() {
 	const aggregator = sharedDiscovery() ? sharedFeeds.aggregator : scannerInstance?.getDataAggregator();

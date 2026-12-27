@@ -35,6 +35,30 @@ async function main() {
 		for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict"]) assert.ok(setCookie.includes(attribute), attribute);
 		const cookie = setCookie.split(";")[0];
 		const { token } = await login.json() as { token: string };
+		const { MarketScanner, getMarketScanner, resetMarketScanner, peekScannerResourceStats } =
+			await import("../../src/scanner/marketScanner");
+		const loadConfig = MarketScanner.prototype["loadPersistedConfig"];
+		let configLoads = 0;
+		MarketScanner.prototype["loadPersistedConfig"] = function () {
+			configLoads++;
+			return loadConfig.call(this);
+		};
+		try {
+			assert.equal(peekScannerResourceStats(), undefined);
+			for (const method of ["GET", "HEAD"]) {
+				for (const path of ["/api/healthz/details", "/api/healthz/details?history=1"]) {
+					assert.equal((await app.request(path, { method })).status, 403);
+					const result = await app.request(path, { method, headers: { Cookie: cookie } });
+					assert.equal(result.status, 200);
+					assert.equal(result.headers.get("Cache-Control"), "no-store");
+					if (method === "GET") assert.equal((await result.json() as {mode: string}).mode, "idle");
+					assert.equal(peekScannerResourceStats(), undefined);
+					assert.equal(configLoads, 0);
+				}
+			}
+		} finally {
+			MarketScanner.prototype["loadPersistedConfig"] = loadConfig;
+		}
 		await import("./helpers/verifiedBinance");
 		const policyUrl = "/api/market-discovery/policy";
 		const headers = { Authorization: "Bearer " + token, "Content-Type":"application/json" };
@@ -95,7 +119,6 @@ async function main() {
 
 		const { registerRuntimeResourceSources } = await import("../../src/services/resourceSources");
 		const { resourceMonitor } = await import("../../src/services/resourceMonitor");
-		const { getMarketScanner, resetMarketScanner } = await import("../../src/scanner/marketScanner");
 		const { sharedMarketDataCache } = await import("../../src/services/SharedMarketDataCache");
 		const { scannerMarketDataCache } = await import("../../src/services/scannerMarketDataCache");
 		const { prepareRetentionIndexes, trimGateDiagnostics } = await import("../../src/database/dataRetention");
@@ -108,7 +131,9 @@ async function main() {
 		await prepareRetentionIndexes(db);
 		await trimGateDiagnostics(db, 1);
 		registerRuntimeResourceSources();
-		const window = getMarketScanner().getDataAggregator()["getSeries"]("OFFLINE_USDT");
+		const scanner = getMarketScanner();
+		await scanner["configReadyPromise"];
+		const window = scanner.getDataAggregator()["getSeries"]("OFFLINE_USDT");
 		const at = Date.now();
 		window.updateFromTick(10, undefined, at - 60_000);
 		window.updateFromTick(11, undefined, at);
@@ -135,8 +160,30 @@ async function main() {
 		assert.deepEqual(resources.history, [sample]);
 		assert.deepEqual(await (await app.request("/api/healthz")).json(), { ok: true });
 		assert.equal((await app.request(trendPath)).status, 403);
+		const { sharedFeeds } = await import("../../src/marketDiscovery/runtime");
+		const { MarketDataAggregator } = await import("../../src/scanner/dataAcquisition/marketDataAggregator");
+		const shared = new MarketDataAggregator({});
+		const original = Object.getOwnPropertyDescriptor(sharedFeeds, "aggregator")!;
+		const mode = process.env.MARKET_DISCOVERY_MODE;
+		const consumers = sharedFeeds.consumers();
+		try {
+			process.env.MARKET_DISCOVERY_MODE = "shared";
+			Object.defineProperty(sharedFeeds, "aggregator", { get: () => shared });
+			shared["getSeries"]("SHARED").updateFromTick(20, undefined, at);
+			resourceMonitor.record(reading, at + 1, notify);
+			const hot = await app.request(trendPath, { headers });
+			assert.equal((await hot.json() as { resources: typeof resources }).resources.latest?.cachePoints, 1);
+			assert.deepEqual(sharedFeeds.consumers(), consumers);
+		} finally {
+			Object.defineProperty(sharedFeeds, "aggregator", original);
+			if (mode === undefined) delete process.env.MARKET_DISCOVERY_MODE;
+			else process.env.MARKET_DISCOVERY_MODE = mode;
+			shared.dispose();
+		}
+		assert.equal(peekScannerResourceStats()?.seriesPoints, 2);
 		resetMarketScanner();
-		resourceMonitor.record(reading, at + 1, notify);
+		await app.request(trendPath, { headers });
+		resourceMonitor.record(reading, at + 2, notify);
 		assert.equal(resourceMonitor.snapshot().latest?.cachePoints, null);
 		await new Promise(resolve => setImmediate(resolve));
 		assert.deepEqual(alerts, ["system.resource"]);
