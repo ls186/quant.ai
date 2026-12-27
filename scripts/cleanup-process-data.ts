@@ -1,6 +1,7 @@
 /** Safe retention CLI: no exchange imports, preview by default, explicit --execute to delete. */
 import 'dotenv/config';
 import { statSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { expandConfig } from '@libsql/core/config';
 import { getPrimaryDatabaseUrl } from '../src/database/fileDatabase';
 import { readAdvancedLayer } from '../src/services/advancedSettingsService';
@@ -16,11 +17,24 @@ if (flags.some(flag => !['--execute', '--prepare-indexes'].includes(flag)) || (f
 } else {
   try {
     const url = getPrimaryDatabaseUrl();
-    // Resolve the same percent-decoded path as the driver before it can create a file or parent.
     const target = expandConfig({ url }, true);
-    if (target.scheme === 'file' && !statSync(target.path, { throwIfNoEntry: false })?.isFile())
-      throw new Error('Cleanup requires an existing database file');
-    const db = createClient({ url });
+    let connectionUrl = url;
+    if (target.scheme === 'file') {
+      if (target.authority?.host && target.authority.host.toLowerCase() !== 'localhost')
+        throw new Error('Cleanup requires a local file URL');
+      // libSQL already decoded relative paths and drive-letter paths. Full URIs need
+      // platform conversion from the original URL (not another decode of target.path).
+      const path = target.authority || (process.platform === 'win32' && /^\/[a-z]:\//i.test(target.path))
+        ? fileURLToPath(url) : target.path;
+      // The runtime resolves full file URIs for parent checks and write coordination.
+      const canonical = pathToFileURL(path);
+      if (!statSync(canonical, { throwIfNoEntry: false })?.isFile())
+        throw new Error('Cleanup requires an existing database file');
+      const query = url.indexOf('?');
+      if (query >= 0) canonical.search = url.slice(query);
+      connectionUrl = canonical.href;
+    }
+    const db = createClient({ url: connectionUrl });
     try {
       // Match startup precedence on this same connection. A lower-priority
       // value may be invalid but superseded by a valid persisted setting.
