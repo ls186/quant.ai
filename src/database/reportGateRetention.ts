@@ -11,6 +11,7 @@ interface ReportGateStats {
   deletedCount: number;
   durationMs: number;
   backlogRows: number | null;
+  eligibleRows: number | null;
   oldestExpiredAt: string | null;
   failed: boolean;
   totalDeleted: number;
@@ -45,6 +46,7 @@ export async function pruneReportGates(
     durationMs: 0,
     failed: false,
     backlogRows: null as number | null,
+    eligibleRows: null as number | null,
     oldestExpiredAt: null as string | null,
   };
   const size = Math.min(500, options.batchSize);
@@ -120,13 +122,17 @@ export async function pruneReportGates(
       // A bounded index probe, including protected rows. 501 means at least 501.
       const probe = (
         await db.execute({
-          sql: `SELECT count(*) AS n,min(stamp) AS oldest FROM (
-        SELECT julianday(created_at) AS stamp FROM ${table} INDEXED BY ${index}
-        WHERE ${expired} ORDER BY julianday(created_at) LIMIT 501)`,
+          sql: `SELECT count(*) AS n,min(stamp) AS oldest,
+          count(*) FILTER (WHERE ${options.guard}) AS eligible FROM (
+        SELECT *,julianday(created_at) AS stamp FROM ${table} INDEXED BY ${index}
+        WHERE ${expired} ORDER BY julianday(created_at),id LIMIT 501) AS ${table}`,
           args: [cutoff],
         })
       ).rows[0];
       snapshot.backlogRows = Number(probe.n);
+      // A fully protected prefix says nothing about the unobserved tail.
+      const eligible = Number(probe.eligible);
+      snapshot.eligibleRows = snapshot.backlogRows === 501 && !eligible ? null : eligible;
       snapshot.oldestExpiredAt =
         probe.oldest == null
           ? null

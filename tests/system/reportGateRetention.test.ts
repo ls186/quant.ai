@@ -60,6 +60,7 @@ if (process.argv[2] !== '--synthetic-child') {
     assert.equal(getReportGateRetentionStats()?.backlogRows, 0);
     await run(db, readRetentionConfig({ DATA_RETENTION_GATE_DAYS: '3650' }));
     assert.equal(getReportGateRetentionStats()?.backlogRows, 2);
+    assert.equal(getReportGateRetentionStats()?.eligibleRows, 0);
     for (const bad of ['NaN', '-1', '1.1', '1e1', ' ', '0x10'])
       assert.throws(() => readRetentionConfig({ DATA_RETENTION_GATE_DAYS: bad }));
     for (const env of [
@@ -125,10 +126,20 @@ if (process.argv[2] !== '--synthetic-child') {
     assert.equal(await read('SELECT count(*) FROM scanner_report_gates'), 1000006 - 10000);
     assert.equal((await run(peer, large)).deletedCount, 0);
     assert.equal(getReportGateRetentionStats()?.backlogRows, 501);
+    assert.equal(getReportGateRetentionStats()?.eligibleRows, 499);
     assert.equal(getReportGateRetentionStats()?.totalDeleted, 10000);
+    await db.execute(`WITH RECURSIVE seq(i) AS (VALUES(-501) UNION ALL SELECT i+1 FROM seq WHERE i<-1)
+      INSERT INTO scanner_report_gates(id,created_at,signal_id) SELECT i,'1999-01-01','protected' FROM seq`);
+    await run(peer, large);
+    assert.equal(getReportGateRetentionStats()?.backlogRows, 501);
+    assert.equal(getReportGateRetentionStats()?.eligibleRows, null);
     assert.equal(await read('SELECT count(*) FROM unrelated_log'), writes);
     await db.execute('UPDATE report_gate_budget SET bucket=bucket-61');
-    assert.ok((await run(peer)).deletedCount > 0);
+    let progress = 0;
+    for (let i = 0; i < 5 && !progress; i++) progress += (await run(peer, large)).deletedCount;
+    assert.ok(progress > 0);
+    assert.equal(await read('SELECT count(*) FROM scanner_report_gates WHERE id<0'), 501);
+    assert.equal(getReportGateRetentionStats()?.eligibleRows, null);
     assert.equal((await db.execute('PRAGMA quick_check')).rows[0][0], 'ok');
     console.log({
       plan: plan.map((r) => r.detail),
