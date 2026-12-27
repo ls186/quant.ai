@@ -12,7 +12,7 @@ HTTP 监听成功后立即采一次，之后每 5 分钟采一次，关闭时停
 - 根目录 statfs 的 diskFreeGB 用非特权可用块计算，diskUsedPct 为已用块占已用与可用之和的百分比。检查对应挂载点，注意保留块。Linux 的 availableMiB 来自 /proc/meminfo 的 MemAvailable，反映主机视图，不代表容器限额。swapInPages、swapOutPages 为 /proc/vmstat 在相邻采样间的换入换出页数差，首次、计数回退、断档或来源缺失时为空。非 Linux 缺少 proc 指标。
 - cachePoints 仅为当前发现聚合器的滚动窗口点数。seriesKeys、hl20Keys 分别是序列与高低价缓存键数。sharedCandleKeys、sharedTickerKeys、scannerCandleKeys、scannerTickerKeys 分别反映两套实例的 K 线与报价键数。blockedDecisionKeys 是被阻止决策的去重键数。无聚合器时点数与对应键数为空，已有空实例为零。
 - cleanupUpdatedAt 是清理快照的 Unix 毫秒时间。cleanupCandidates 包含引用保护行，cleanupBacklog 只计探针中符合删除条件的行。cleanupTruncated 为 true 表示达到 501 行上限，两项计数均按下界理解。截断且可清数为零时返回未知，因为后续可能仍有可清数据。
-- backlogHours 按不同且递增的清理时间戳累计，重复读取不延长。清理每小时调度，允许 30 分钟偏差。快照龄或清理间隔达到 90 分钟、监控间隔达到两倍周期、失败、时钟回退或未知值会中断累计。已有告警仅在新鲜快照确认可清数为零时解除。
+- backlogHours 按不同且递增的清理时间戳累计，重复读取不延长。报告专项清理默认间隔 10 秒，完整清理每小时调度。按完整周期另留 30 分钟偏差。两次采样间发生失败又重试成功时，新的 lastFailureAt 也会中断累计一次。快照龄或清理间隔达到 90 分钟、监控间隔达到两倍周期、失败、时钟回退或未知值会中断累计。已有告警仅在新鲜快照确认可清数为零时解除。
 
 ## 启动环境配置
 
@@ -32,4 +32,4 @@ alerts 按指标保存当前告警。只在进入、升级、降级、恢复时�
 
 服务调用 registerRuntimeResourceSources 注册当前实例。每轮采样遍历一次窗口计数，读取缓存键数和最近的有界清理结果，不触发查询或清理。详情请求只读历史。
 
-运行 `node scripts/run-safety-suite.mjs resources` 验证监控、数据库和内存。门禁仅对 scannerMemory 开启 --expose-gc，时限为 300 秒。运行 `npm run test:safety:fast` 覆盖详情鉴权、合成实例读数和通知异常隔离。完整 `npm run test:safety` 包含两组测试。
+运行 `node scripts/run-safety-suite.mjs resources` 验证监控、数据库和内存。门禁仅对 scannerMemory 开启 --expose-gc。scannerMemory 与 reportGateSchedulerRecovery 各自时限为 300 秒。运行 `npm run test:safety:fast` 覆盖详情鉴权、合成实例读数和通知异常隔离。完整 `npm run test:safety` 包含两组测试。

@@ -142,7 +142,7 @@ export class ResourceMonitor {
 		const unknown = { cleanupUpdatedAt: null, cleanupCandidates: null, cleanupTruncated: null,
 			cleanupBacklog: null, backlogHours: null };
 		const updated = count(() => stats?.updatedAt ?? null);
-		// Hourly scheduler plus 30 minutes of jitter. Keep the high-water mark across gaps.
+		// Allow one full hourly pass plus jitter even if faster report-only passes pause. Keep the high-water mark across gaps.
 		const maxAge = 90 * 60_000;
 		if (!continuous) this.backlogSince = undefined;
 		if (!stats || updated === null || updated > at || at - updated >= maxAge || updated < this.lastCleanupAt) {

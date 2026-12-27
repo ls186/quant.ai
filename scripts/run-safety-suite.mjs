@@ -22,10 +22,11 @@ for(const file of files){
   const log=join(output,`${file}.log`),stream=createWriteStream(log),started=Date.now();
   const result=await new Promise(resolveResult=>{
     const memoryTest=file==='scannerMemory.test.ts';
+    const longTest=memoryTest || file==='reportGateSchedulerRecovery.test.ts';
     const child=spawn(process.execPath,[...(memoryTest?['--expose-gc']:[]),'--import',preload,'--import',import.meta.resolve('tsx'),join(root,'tests/system',file)],{cwd:root,env:environment,windowsHide:true,stdio:['ignore','pipe','pipe']});
     child.stdout.pipe(stream,{end:false});child.stderr.pipe(stream,{end:false});
     let timedOut=false;
-    const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},memoryTest?300000:120000);
+    const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL');},longTest?300000:120000);
     child.on('error',error=>{stream.write(`Failed to launch: ${error.message}\n`);});
     child.on('close',(code,signal)=>{clearTimeout(timer);stream.end(()=>resolveResult({file,code,signal,timedOut,durationMs:Date.now()-started,log}));});
   });

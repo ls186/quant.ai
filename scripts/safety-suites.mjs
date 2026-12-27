@@ -90,6 +90,7 @@ export const safetySuites = {
   resources: [
     'resourceMonitor.test.ts',
     'reportGateRetention.test.ts',
+    'reportGateSchedulerRecovery.test.ts',
     'scannerMemory.test.ts',
   ],
   core: [

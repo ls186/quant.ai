@@ -125,8 +125,8 @@ async function main() {
 		await db.executeMultiple(`
 			CREATE TABLE scanner_report_gates(id INTEGER PRIMARY KEY, created_at TEXT, gate_id TEXT,
 				action TEXT, reason_code TEXT, signal_id TEXT);
-			CREATE TABLE scanner_gate_shadow_outcomes(gate_event_id INTEGER PRIMARY KEY, resolved_at TEXT);
-			INSERT INTO scanner_gate_shadow_outcomes VALUES(1,NULL);
+			CREATE TABLE scanner_gate_shadow_outcomes(gate_event_id INTEGER PRIMARY KEY, resolved_at TEXT, outcome_status TEXT);
+			INSERT INTO scanner_gate_shadow_outcomes VALUES(1,NULL,'pending');
 			INSERT INTO scanner_report_gates VALUES(1,'2001-01-01','g','a','r',NULL);`);
 		await prepareRetentionIndexes(db);
 		await trimGateDiagnostics(db, 1);
@@ -187,6 +187,73 @@ async function main() {
 		assert.equal(resourceMonitor.snapshot().latest?.cachePoints, null);
 		await new Promise(resolve => setImmediate(resolve));
 		assert.deepEqual(alerts, ["system.resource"]);
+
+		// Exercise the real retention preflight, registered source, sampler and authorized response together.
+		const { cleanupRetainedData, readRetentionConfig } = await import("../../src/database/dataRetention");
+		await db.executeMultiple(`
+			CREATE TABLE IF NOT EXISTS report_gate_budget(bucket INTEGER PRIMARY KEY,n INTEGER NOT NULL);
+			INSERT OR REPLACE INTO report_gate_budget VALUES(CAST(strftime('%s','now') AS INTEGER)/60,10000);
+			INSERT INTO scanner_report_gates VALUES(2,'2001-01-02','g','a','r',NULL);`);
+		const realNow = Date.now;
+		const step = 300_000;
+		let clock = at + step;
+		const incidents: string[] = [];
+		const run = () => cleanupRetainedData(db, readRetentionConfig({}), { dry: false, now: clock });
+		const tick = () => resourceMonitor.record(reading, clock, async event => {
+			incidents.push(String(event.data?.severity));
+			throw Error("offline");
+		});
+		const view = async () => {
+			const result = await app.request(trendPath, { headers });
+			assert.equal(result.status, 200);
+			return (await result.json() as { resources: typeof resources }).resources;
+		};
+		const fail = async () => {
+			await db.execute("DROP INDEX idx_retention_scanner_report_gates");
+			assert.ok((await run()).errors.some(e => e.table === "scanner_report_gates"));
+		};
+		try {
+			Date.now = () => clock;
+			for (let i = 0; i <= 72; i++, clock += step) {
+				if (i % 12 === 0) assert.deepEqual((await run()).errors, []);
+				tick();
+			}
+			assert.equal((await view()).latest?.backlogHours, 6);
+			await fail();
+			tick();
+			const failed = await view();
+			assert.equal(failed.latest?.cleanupBacklog, null);
+			assert.equal(failed.latest?.backlogHours, null);
+			assert.equal(failed.alerts.backlogHours, "red");
+			clock += step;
+			await prepareRetentionIndexes(db);
+			assert.deepEqual((await run()).errors, []);
+			tick();
+			assert.equal((await view()).latest?.backlogHours, 0);
+			clock += step;
+			assert.deepEqual((await run()).errors, []);
+			tick();
+			assert.equal((await view()).latest?.backlogHours, 1 / 12);
+			clock += 1000;
+			await fail();
+			clock += step - 1000;
+			await prepareRetentionIndexes(db);
+			assert.deepEqual((await run()).errors, []);
+			tick();
+			const retried = await view();
+			assert.equal(retried.latest?.backlogHours, 0);
+			assert.equal(retried.latest?.cleanupBacklog, 1);
+			assert.equal(retried.alerts.backlogHours, "red");
+			assert.deepEqual(incidents, ["yellow", "red"]);
+			clock += step;
+			await db.execute("DELETE FROM report_gate_budget");
+			assert.deepEqual((await run()).errors, []);
+			tick();
+			assert.equal((await view()).latest?.cleanupBacklog, 0);
+			assert.deepEqual(incidents, ["yellow", "red", "recovered"]);
+		} finally {
+			Date.now = realNow;
+		}
 
 		// Verified vs unverified OKX account display regression (/api/account?refresh=1):
 		// When totalEq or eqUsd is missing, verified wallet (1000) and available (175) render accurately,
