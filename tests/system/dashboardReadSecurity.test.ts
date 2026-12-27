@@ -93,6 +93,54 @@ async function main() {
 		assert.equal(trend.headers.get("Cache-Control"), "no-store");
 		assert.deepEqual((await trend.json() as { resources: { history: unknown } }).resources.history, []);
 
+		const { registerRuntimeResourceSources } = await import("../../src/services/resourceSources");
+		const { resourceMonitor } = await import("../../src/services/resourceMonitor");
+		const { getMarketScanner, resetMarketScanner } = await import("../../src/scanner/marketScanner");
+		const { sharedMarketDataCache } = await import("../../src/services/SharedMarketDataCache");
+		const { scannerMarketDataCache } = await import("../../src/services/scannerMarketDataCache");
+		const { prepareRetentionIndexes, trimGateDiagnostics } = await import("../../src/database/dataRetention");
+		await db.executeMultiple(`
+			CREATE TABLE scanner_report_gates(id INTEGER PRIMARY KEY, created_at TEXT, gate_id TEXT,
+				action TEXT, reason_code TEXT, signal_id TEXT);
+			CREATE TABLE scanner_gate_shadow_outcomes(gate_event_id INTEGER PRIMARY KEY, resolved_at TEXT);
+			INSERT INTO scanner_gate_shadow_outcomes VALUES(1,NULL);
+			INSERT INTO scanner_report_gates VALUES(1,'2001-01-01','g','a','r',NULL);`);
+		await prepareRetentionIndexes(db);
+		await trimGateDiagnostics(db, 1);
+		registerRuntimeResourceSources();
+		const window = getMarketScanner().getDataAggregator()["getSeries"]("OFFLINE_USDT");
+		const at = Date.now();
+		window.updateFromTick(10, undefined, at - 60_000);
+		window.updateFromTick(11, undefined, at);
+		sharedMarketDataCache.seedTicker("SIM1", 10);
+		scannerMarketDataCache.seedTicker("SIM2", 12);
+		scannerMarketDataCache.seedTicker("SIM3", 13);
+		const reading = { diskUsedPct: 40, diskFreeGB: 5, availableMiB: 2048, swapIn: 0, swapOut: 0,
+			rssMB: 1100, heapUsedMiB: 130, externalMiB: 10, loopP99Ms: 21, loopMaxMs: 30 };
+		const alerts: string[] = [];
+		const notify = async (event: {type: string}) => { alerts.push(event.type); throw Error("offline"); };
+		resourceMonitor.record(reading, at, notify);
+		const response = await app.request(trendPath, { headers });
+		assert.equal(response.status, 200);
+		const { resources } = await response.json() as { resources: ReturnType<typeof resourceMonitor.snapshot> };
+		const sample = resources.latest!;
+		assert.equal(sample.cachePoints, 2);
+		assert.equal(sample.seriesKeys, 1);
+		assert.equal(sample.sharedTickerKeys, 1);
+		assert.equal(sample.scannerTickerKeys, 2);
+		assert.equal(sample.blockedDecisionKeys, 0);
+		assert.equal(sample.cleanupCandidates, 1);
+		assert.equal(sample.cleanupBacklog, 0);
+		assert.equal(sample.cleanupTruncated, false);
+		assert.deepEqual(resources.history, [sample]);
+		assert.deepEqual(await (await app.request("/api/healthz")).json(), { ok: true });
+		assert.equal((await app.request(trendPath)).status, 403);
+		resetMarketScanner();
+		resourceMonitor.record(reading, at + 1, notify);
+		assert.equal(resourceMonitor.snapshot().latest?.cachePoints, null);
+		await new Promise(resolve => setImmediate(resolve));
+		assert.deepEqual(alerts, ["system.resource"]);
+
 		// Verified vs unverified OKX account display regression (/api/account?refresh=1):
 		// When totalEq or eqUsd is missing, verified wallet (1000) and available (175) render accurately,
 		// unverified total equity / return / drawdown are explicitly null ("unknown"), never fake 0, uPnL-only 900, -100%, or upperBound.
