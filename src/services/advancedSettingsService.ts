@@ -9,9 +9,31 @@ const active = new Map<string, string>();
 const definitions = new Map(ADVANCED_SETTINGS.map(s => [s.key, s]));
 type Reader = Pick<Client, "execute">;
 export class AdvancedSettingsConflict extends Error {}
-async function savedValues(db: Reader) {
-  const result = await db.execute("SELECT key,value FROM system_config WHERE key LIKE 'startup:%' ORDER BY key");
-  return Object.fromEntries(result.rows.filter(r => definitions.has(String(r.key).slice(prefix.length))).map(r => [String(r.key).slice(prefix.length), String(r.value)]));
+// SQLite folds ASCII case in the namespace, but setting names are exact.
+export async function readAdvancedLayer(db: Reader, layer: "startup" | "runtime", retentionOnly = false) {
+  const pattern = layer + ":%";
+  const scope = retentionOnly ? " AND upper(substr(key,9)) GLOB 'DATA_RETENTION_*'" : "";
+  const result = await db.execute({
+    sql: `SELECT key AS setting_key, value AS setting_value FROM system_config
+          WHERE typeof(key) != 'text' OR (key LIKE ?${scope}) ORDER BY key`,
+    args: [pattern],
+  });
+  const values: Record<string, string> = {};
+  for (const row of result.rows) {
+    if (typeof row.setting_key !== "string") throw new Error("Invalid system_config key");
+    const key = row.setting_key.slice(prefix.length);
+    if (/^DATA_RETENTION_/i.test(key)) {
+      if (!definitions.has(key) || typeof row.setting_value !== "string")
+        throw new Error("Invalid retention setting in system_config");
+      if (Object.hasOwn(values, key)) throw new Error(`Ambiguous ${layer} retention setting: ${key}`);
+    }
+    if (definitions.has(key)) values[key] = String(row.setting_value);
+  }
+  return values;
+}
+
+function savedValues(db: Reader) {
+  return readAdvancedLayer(db, "startup");
 }
 function revision(values: Record<string, string>) {
   return createHash("sha256").update(JSON.stringify(Object.entries(values).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
@@ -33,8 +55,7 @@ function publishEnvironment(key: string, value: string) {
 export async function initializeAdvancedSettings(db: Client) {
   await db.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
   const saved = await savedValues(db);
-  const legacyRows = await db.execute("SELECT key,value FROM system_config WHERE key LIKE 'runtime:%'");
-  const legacy = Object.fromEntries(legacyRows.rows.filter(r => definitions.has(String(r.key).slice(8))).map(r => [String(r.key).slice(8), String(r.value)]));
+  const legacy = await readAdvancedLayer(db, "runtime");
   // Existing runtime values keep their database precedence. Freeze the resolved startup
   // value for both environment readers and runtime getters (some numeric getters ignore env).
   const configured = Object.fromEntries(ADVANCED_SETTINGS.filter(s => process.env[s.key] !== undefined).map(s => [s.key, process.env[s.key]!]));

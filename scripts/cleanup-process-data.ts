@@ -1,5 +1,9 @@
 /** Safe retention CLI: no exchange imports, preview by default, explicit --execute to delete. */
 import 'dotenv/config';
+import { statSync } from 'node:fs';
+import { expandConfig } from '@libsql/core/config';
+import { getPrimaryDatabaseUrl } from '../src/database/fileDatabase';
+import { readAdvancedLayer } from '../src/services/advancedSettingsService';
 import { createClient } from '../src/database/runtimeClient';
 import { cleanupRetainedData, prepareRetentionIndexes, readRetentionConfig } from '../src/database/dataRetention';
 import { createLogger } from '../src/utils/loggerUtils';
@@ -11,16 +15,21 @@ if (flags.some(flag => !['--execute', '--prepare-indexes'].includes(flag)) || (f
   process.exitCode = 1;
 } else {
   try {
-    const db = createClient({ url: process.env.DATABASE_URL || 'file:./.voltagent/trading.db' });
+    const url = getPrimaryDatabaseUrl();
+    // Resolve the same percent-decoded path as the driver before it can create a file or parent.
+    const target = expandConfig({ url }, true);
+    if (target.scheme === 'file' && !statSync(target.path, { throwIfNoEntry: false })?.isFile())
+      throw new Error('Cleanup requires an existing database file');
+    const db = createClient({ url });
     try {
       // Match startup precedence on this same connection. A lower-priority
       // value may be invalid but superseded by a valid persisted setting.
       const settings = {...process.env};
-      if ((await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_config'")).rows.length) {
-        const saved = await db.execute(`SELECT key,value FROM system_config
-          WHERE key GLOB 'startup:DATA_RETENTION_*' OR key GLOB 'runtime:DATA_RETENTION_*' ORDER BY key`);
-        // ORDER BY key applies runtime: first, then startup:.
-        for (const row of saved.rows) settings[String(row.key).slice(8)] = String(row.value);
+      const source = await db.execute("SELECT type FROM sqlite_master WHERE name='system_config' COLLATE NOCASE");
+      if (source.rows.length) {
+        if (source.rows.length !== 1 || !['table','view'].includes(String(source.rows[0].type)))
+          throw new Error('Ambiguous or unsupported system_config source');
+        Object.assign(settings, await readAdvancedLayer(db, 'runtime', true), await readAdvancedLayer(db, 'startup', true));
       }
       // Only the optional table override supports an explicit empty reset.
       if (settings.DATA_RETENTION_TABLE_DAYS === '') delete settings.DATA_RETENTION_TABLE_DAYS;

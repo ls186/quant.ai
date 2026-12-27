@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,7 @@ if (!mode) {
       'rollback',
       'optional',
       'higher',
+      'sources',
     ]) {
       execFileSync(
         process.execPath,
@@ -52,7 +53,7 @@ if (!mode) {
     db.execute({ sql: 'INSERT OR REPLACE INTO system_config VALUES(?,?,?)', args: [key, value, 'fixture'] });
   const count = async () =>
     Number((await db.execute('SELECT count(*) FROM scanner_report_gates')).rows[0][0]);
-  try {
+  async function checkFixture() {
     if (mode !== 'rollback') {
       await db.executeMultiple(`
         CREATE TABLE system_config(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TEXT);
@@ -94,6 +95,95 @@ if (!mode) {
       const output = result.stdout + result.stderr;
       assert.equal(result.status, status, output);
       return output;
+    }
+    if (mode === 'sources') {
+      const version = async () => (await db.execute('PRAGMA data_version')).rows[0][0];
+      const { initializeAdvancedSettings } = await import('../../src/services/advancedSettingsService');
+      const fixture = cliEnv.DATABASE_URL;
+      cliEnv.DATABASE_URL = 'file:absent/nested.db';
+      for (const flags of [[], ['--execute']]) {
+        assert.match(cli(1, ...flags), /existing database file/);
+        assert.equal(existsSync('absent'), false);
+      }
+      cliEnv.DATABASE_URL = fixture;
+      await db.executeMultiple(`
+        CREATE TABLE trading_signals(id INTEGER PRIMARY KEY,timestamp TEXT);
+        INSERT INTO trading_signals VALUES(1,'2000-01-01');
+        CREATE TABLE scanner_bridge_orders(signal_id TEXT PRIMARY KEY);
+        INSERT INTO scanner_bridge_orders VALUES('protected');
+        UPDATE scanner_report_gates SET signal_id='protected' WHERE id=1;
+        DROP TABLE system_config;`);
+      await prepareRetentionIndexes(db);
+      const cases = [
+        [
+          "CREATE TABLE SYSTEM_CONFIG(key TEXT,value TEXT); INSERT INTO SYSTEM_CONFIG VALUES('startup:DATA_RETENTION_ENABLED','false')",
+          0,
+        ],
+        ["CREATE VIEW system_config AS SELECT 'startup:DATA_RETENTION_ENABLED' AS key,'false' AS value", 0],
+        [
+          "CREATE TABLE system_config(key TEXT,value TEXT); INSERT INTO system_config VALUES('STARTUP:DATA_RETENTION_ENABLED','false')",
+          0,
+        ],
+        [
+          "CREATE TABLE System_Config(KEY TEXT,VALUE TEXT); INSERT INTO system_config VALUES('RuNtImE:DATA_RETENTION_ENABLED','false')",
+          0,
+        ],
+        [
+          "CREATE TABLE system_config(key TEXT,value TEXT); INSERT INTO system_config VALUES('runtime:DATA_RETENTION_ENABLED','true'),('StArTuP:DATA_RETENTION_ENABLED','false')",
+          0,
+        ],
+        [
+          "CREATE TABLE system_config(key TEXT,value TEXT); INSERT INTO system_config VALUES('startup:DATA_RETENTION_ENABLED','false'),('STARTUP:DATA_RETENTION_ENABLED','true')",
+          1,
+        ],
+        [
+          "CREATE VIEW system_config AS SELECT 'runtime:DATA_RETENTION_ENABLED' AS key,'false' AS value UNION ALL SELECT 'RUNTIME:DATA_RETENTION_ENABLED','true'",
+          1,
+        ],
+        ['CREATE VIEW system_config AS SELECT key,value FROM missing_config', 1],
+        [
+          "CREATE TABLE system_config(key BLOB,value TEXT); INSERT INTO system_config VALUES(CAST('startup:DATA_RETENTION_ENABLED' AS BLOB),'false')",
+          1,
+        ],
+        [
+          "CREATE TABLE system_config(key TEXT,value TEXT); INSERT INTO system_config VALUES('runtime:DATA_RETENTION_ENABLED',NULL)",
+          1,
+        ],
+      ] as const;
+      for (const [sql, status] of cases) {
+        await db.executeMultiple(sql);
+        const before = await version();
+        cli(status);
+        assert.equal(await version(), before, sql);
+        cli(status, '--execute');
+        assert.equal(await version(), before, sql);
+        if (status) await assert.rejects(initializeAdvancedSettings(db));
+        else {
+          process.env[enabled] = 'true';
+          await initializeAdvancedSettings(db);
+          assert.equal(readRetentionConfig().enabled, false, sql);
+        }
+        await db.execute(
+          sql.startsWith('CREATE VIEW') ? 'DROP VIEW system_config' : 'DROP TABLE system_config',
+        );
+      }
+      // No source at all is a legitimate default. A valid startup override also beats runtime.
+      for (const override of [false, true]) {
+        if (override)
+          await db.executeMultiple(`CREATE TABLE system_config(key TEXT,value TEXT);
+          INSERT INTO system_config VALUES('RuNtImE:DATA_RETENTION_ENABLED','false'),('STARTUP:DATA_RETENTION_ENABLED','true');
+          INSERT INTO scanner_report_gates(id,created_at) VALUES(2,'2000-01-01');`);
+        const before = await version();
+        cli(0);
+        assert.equal(await version(), before);
+        cli(0, '--execute');
+        assert.deepEqual(
+          (await db.execute('SELECT id FROM scanner_report_gates')).rows.map((r) => r.id),
+          [1],
+        );
+      }
+      console.log('PASS sources, duplicate rejection, whole-database write checks and missing paths');
+      return;
     }
     const parity = mode === 'optional' || mode === 'higher';
     const ids = async () =>
@@ -284,6 +374,9 @@ if (!mode) {
       await both(0);
     }
     console.log('PASS', mode, await count());
+  }
+  try {
+    await checkFixture();
   } finally {
     db.close();
   }

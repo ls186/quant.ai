@@ -93,7 +93,9 @@ npm run db:cleanup:process
 npm run db:cleanup:process -- --execute
 ```
 
-连接使用 `DATABASE_URL`，默认 `file:./.voltagent/trading.db`。命令行拒绝未知参数；`--prepare-indexes` 与 `--execute` 不可同时传入。
+连接使用 `DATABASE_URL`，默认 `file:./.voltagent/trading.db`。清理 CLI 要求本地目标文件已存在，路径缺失时预览和执行均报错，不会创建库或父目录。命令行拒绝未知参数，`--prepare-indexes` 与 `--execute` 不可同时传入。
+
+配置来源可以是 `system_config` 表或同名视图。SQLite 对表名、视图名以及 `startup:` 和 `runtime:` 前缀不区分 ASCII 大小写，参数名须使用登记的拼写。同一层出现重复保留参数、结构异常或读取失败时停止清理。只有配置来源确实不存在时，CLI 才直接使用环境配置和默认值。
 
 每张表每轮最多检查 `BATCH_SIZE × MAX_BATCHES` 个过期候选，默认 2000 条，实际删除数不会超过该上限。先在写锁外读取有限候选，再在删除语句中重新校验时间、状态和关联，每批独立提交并让出事件循环。内存游标让后续轮次越过已经检查的受保护记录；重启后重新扫描，修改天数也会重置对应游标。历史积压逐轮清理，所以预览的匹配总数可能高于单轮删除数。定时任务不重叠执行；退出时取消后续批次并等待当前操作结束。失败会记录表名和错误，下一轮继续尝试。
 
