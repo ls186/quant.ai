@@ -10,21 +10,20 @@ if (flags.some(flag => !['--execute', '--prepare-indexes'].includes(flag)) || (f
   logger.error('Usage: npm run db:cleanup:process -- [--execute | --prepare-indexes]');
   process.exitCode = 1;
 } else {
-  // Validate before opening a database; typoed windows must never cause deletion.
   try {
-    readRetentionConfig();
     const db = createClient({ url: process.env.DATABASE_URL || 'file:./.voltagent/trading.db' });
     try {
+      // Match startup precedence on this same connection. A lower-priority
+      // value may be invalid but superseded by a valid persisted setting.
       const settings = {...process.env};
       if ((await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_config'")).rows.length) {
         const saved = await db.execute(`SELECT key,value FROM system_config
           WHERE key GLOB 'startup:DATA_RETENTION_*' OR key GLOB 'runtime:DATA_RETENTION_*' ORDER BY key`);
-        for (const row of saved.rows) {
-          const key=String(row.key).slice(8);
-          if (key==="DATA_RETENTION_TABLE_DAYS" && row.value==="") delete settings[key];
-          else settings[key]=String(row.value);
-        }
+        // ORDER BY key applies runtime: first, then startup:.
+        for (const row of saved.rows) settings[String(row.key).slice(8)] = String(row.value);
       }
+      // Only the optional table override supports an explicit empty reset.
+      if (settings.DATA_RETENTION_TABLE_DAYS === '') delete settings.DATA_RETENTION_TABLE_DAYS;
       const config = readRetentionConfig(settings);
       if (flags.includes('--prepare-indexes')) {
         await prepareRetentionIndexes(db, config);
