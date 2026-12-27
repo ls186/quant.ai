@@ -1,4 +1,4 @@
-import {trimGateDiagnostics} from '../../database/dataRetention';
+import {readRetentionConfig, trimGateDiagnostics} from '../../database/dataRetention';
 import { recordGateShadow } from './gateShadowOutcomes';
 /**
  * 扫描链路统一 gate 事件持久化。
@@ -7,7 +7,7 @@ import { createClient } from "../../database/runtimeClient";
 import type { InValue, Client } from "@libsql/core/api";
 import { createLogger } from "../../utils/loggerUtils";
 import { incMetric } from "../../utils/metrics";
-import { getRuntimeNumber } from "../../utils/runtimeConfig";
+import { getRuntimeString } from "../../utils/runtimeConfig";
 import { getChinaTimeISO } from "../../utils/timeUtils";
 import type { ScannerGateAction, ScannerGateEvent } from "../types/decision";
 import { scannerEventBus } from "./eventBus";
@@ -184,15 +184,16 @@ async function pruneScannerGateEvents(): Promise<void> {
 	lastPrunedAt = now;
 	pruneRunning = true;
 	try {
-		const configuredRows = Math.floor(
-			await getRuntimeNumber("SCANNER_GATE_EVENT_RETENTION_ROWS", 20000),
-		);
-		const retentionRows = Number.isFinite(configuredRows)
-			? Math.max(1000, Math.min(200000, configuredRows))
-			: 20000;
-		for (let i = 0; i < PRUNE_MAX_BATCHES_PER_TICK; i += 1) {
-			await trimGateDiagnostics(dbClient, retentionRows);
-			if (i + 1 < PRUNE_MAX_BATCHES_PER_TICK) {
+		const started = performance.now();
+		const config = readRetentionConfig();
+		if (!config.enabled) return;
+		const raw = await getRuntimeString("SCANNER_GATE_EVENT_RETENTION_ROWS", "20000");
+		if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1) return;
+		const retentionRows = Math.max(1000, Math.min(200000, Number(raw)));
+		const batches = Math.min(PRUNE_MAX_BATCHES_PER_TICK, config.maxBatches);
+		for (let i = 0; i < batches && performance.now() - started < 200; i += 1) {
+			await trimGateDiagnostics(dbClient, retentionRows, config);
+			if (i + 1 < batches) {
 				await new Promise<void>((resolve) => setImmediate(resolve));
 			}
 		}

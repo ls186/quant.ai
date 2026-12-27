@@ -6,7 +6,8 @@
 
 ```dotenv
 DATA_RETENTION_ENABLED=true
-DATA_RETENTION_GATE_DAYS=14
+# 不显式设置时原始事件 14 天、报表明细 8 天。取消注释会将两表都设为 14 天。
+# DATA_RETENTION_GATE_DAYS=14
 DATA_RETENTION_SNAPSHOT_DAYS=60
 DATA_RETENTION_PROCESS_DAYS=30
 DATA_RETENTION_EVALUATION_DAYS=90
@@ -19,6 +20,22 @@ DATA_RETENTION_MAX_BATCHES=4
 过程和评估天数必须是 1–3650 的整数。扫描过程和组合快照天数允许 0–3650，0 分别关闭诊断清理或快照归档。批次大小范围 1–5000，每表批次数范围 1–100。无效配置会停止该轮清理并记录警告，不会悄悄使用更短的保留期。`DATA_RETENTION_ENABLED=false` 同时关闭定时清理和保留规则 CLI 的删除。
 
 `DATA_RETENTION_TABLE_DAYS` 接受下表白名单中的表名，值为 1–3650 天或 0。0 跳过该表的索引准备、预览及删除。覆盖天数仍要求满足完成状态和关联保护条件。
+
+## 扫描报表明细
+
+定时任务、清理 CLI 和扫描器写入后的行数整理共用同一规则。报表明细取 `DATA_RETENTION_TABLE_DAYS.scanner_report_gates`、显式 `DATA_RETENTION_GATE_DAYS`、默认 8 天中首个已设置的值。0 关闭到期清理，正数至少保留 8 天，覆盖 7 天报告和去重所需的额外 30 分钟。显式指定 14 天仍保留 14 天。全局关闭时两条自动路径都不执行。单独关闭报表到期清理时，原始事件行数整理会继续转存可用的报表证据。原始事件按表覆盖单独生效，短窗口也不会提前移除最近 8 天的 aggregator 报表来源。重复 JSON 键或非法天数会拒绝该轮配置。
+
+报表明细每次按时间索引预读最多 500 行，写事务内复查到期时间、影子评估、市场信号和交易引用。按 UTC 日、gate_id、action、reason_code 将本次移除的明细计数累加到 `report_gate_daily`，与删除和额度记账一起提交或回滚。日汇总长期保留，只统计本版本上线后清理的报表明细，不代表所有原始事件。它不参与现有明细报表的查询。
+
+`report_gate_budget` 按 SQLite 时间记录最近 61 个分钟桶，两条路径、多个连接和重启共用每滚动小时 10,000 行的删除上限，最早一分钟整桶计入。每批独立提交并让出事件循环。每次报表清理最多 20 批，仍受更小的配置值约束。扫描器每 5 分钟最多 4 批。200 毫秒是停止发起后续批次的软限时，不能中断已提交给驱动的 SQL 或锁等待。达到额度后积压留待后续清理。持续超期量超过上限时，积压会增长。
+
+从 `src/database/dataRetention` 调用同步函数 `getReportGateRetentionStats()` 获取当前进程最近一次报表清理的内存快照，传入客户端可限定到该客户端。未运行返回 null。字段包括本次删除行数 `deletedCount`、累计删除行数 `totalDeleted`、耗时 `durationMs`、毫秒时间戳 `updatedAt`、失败标记 `failed` 和最早超期时间 `oldestExpiredAt`。清理结束用索引探测最多 501 行，`backlogRows` 包括受保护行，501 表示至少 501 行，0 表示没有超期记录，失败或取消时为 null。监控读取不执行 SQL。停用或跳过时检查快照时间，进程重启清空内存。
+
+### 备份与回退
+
+维护前停写，使用 SQLite 在线备份接口或 sqlite3 的 `.backup` 保存一致副本，在隔离副本执行 `PRAGMA integrity_check` 并核对报表和引用。WAL 模式下避免单独复制主文件。先预览并确认配置、索引和备份，再启用清理。出现异常先关闭全局清理并重启，保留现场一致副本。代码回退可保留新增两表，旧版本不读取它们。恢复已删明细需要备份，先在隔离环境核对新增交易、引用、日汇总和额度，按同一恢复点恢复报表明细及两张附表，避免重复汇总或覆盖后续交易。不要直接用旧库替换仍在写入的账本。
+
+离线验证可运行 `node --import tsx tests/system/reportGateRetention.test.ts`。测试在独立临时目录创建百万行合成 SQLite 库，检查索引、双连接读写、跨路径额度、故障回滚与到期后恢复。另用 `tests/system/forwardResearch.test.ts` 检查正常报表一致性。
 
 ## 组合快照分级存储
 
@@ -42,6 +59,7 @@ npm run db:cleanup:process -- --prepare-indexes
 
 | 类型 | 表 | 规则 |
 | --- | --- | --- |
+| 报表 | `scanner_report_gates` | 默认 8 天，保留受保护关联及长期日汇总 |
 | 扫描 | `scanner_gate_events` | 默认 14 天，仅 pipeline、aggregator、forward。保留存在市场信号、影子评估或其他受保护关联的事件。扫描器行数上限采用相同保护，受保护数据可超过上限 |
 | 过程 | `quant_events` | 默认 30 天，仅 evaluated 和 risk_config_observed，排除 signal、exit 前缀 |
 | 过程 | `trading_signals`、`regime_signals` | 技术指标、市场状态记录，按记录时间保留 30 天 |
