@@ -1,4 +1,4 @@
-import { pruneReportGates } from './reportGateRetention';
+import { pruneReportGates, reportGatePreflightFailed } from './reportGateRetention';
 export { getReportGateRetentionStats } from './reportGateRetention';
 import type { Client, InValue } from '@libsql/client';
 import {archiveSnapshots,archiveSchema} from './portfolioArchive';
@@ -124,28 +124,39 @@ function validateConfig(config:RetentionConfig) {
   return {...validated,reportGateDays:reportDays(config)};
 }
 
-export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:number,input=readRetentionConfig()) {
+export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:number,input=readRetentionConfig(), liveOnly=false) {
   const config = validateConfig(input);
   if (!config.enabled || !Number.isSafeInteger(cap) || cap<1) return;
   const days = config.reportGateDays;
   const tables=new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>String(r.name)));
   const indexes=await retentionIndexes(db);
-  if (marketReferences.some(([table])=>tables.has(table) && !indexes.has('idx_retention_ref_'+table))) return;
-  if (days && tables.has('scanner_report_gates')) {
+  if (marketReferences.some(([table])=>tables.has(table) && !indexes.has('idx_retention_ref_'+table))) {
+    if (days && !liveOnly) reportGatePreflightFailed(db);
+    return;
+  }
+  if (days && !liveOnly && tables.has('scanner_report_gates')) {
     await pruneReportGates(db,{cutoff:Date.now()/DAY_MS+2440587.5-days, guard:gateReferences(tables,'scanner_report_gates'),
-      batchSize:config.batchSize,maxBatches:1,record(){}});
+      batchSize:Math.min(125,config.batchSize),maxBatches:1,record(){}});
     await setImmediate();
   }
   if (!tables.has('scanner_gate_events') || !(config.tableDays?.scanner_gate_events ?? config.gateDays)) return;
   const guard=gateReferences(tables);
   // Leave old records if the schema or time cannot be verified.
   // Use julianday(created_at) so mixed +08:00 and Z timestamps sort chronologically.
-  const selected = `SELECT id FROM scanner_gate_events WHERE (julianday(created_at),id)<(
+  const scan = `SELECT id FROM scanner_gate_events WHERE (julianday(created_at),id)<(
       SELECT julianday(created_at),id FROM scanner_gate_events WHERE julianday(created_at)>0
       ORDER BY julianday(created_at) DESC,id DESC LIMIT 1 OFFSET ?)
       AND julianday(created_at)>0 AND ${policies[0].guard} AND ${guard}
       ORDER BY julianday(created_at),id LIMIT ?`;
-  const args = [cap-1,Math.min(config.batchSize,500)];
+  // Read the cap boundary and filter protected rows without a writer reservation.
+  const candidates = (await db.execute({sql:scan,args:[cap-1,Math.min(config.batchSize,500)]})).rows;
+  if (!candidates.length) return;
+  const args = [...candidates.map(row=>row.id),cap-1];
+  const selected = `SELECT id FROM scanner_gate_events WHERE id IN (${candidates.map(()=>'?').join(',')})
+    AND (julianday(created_at),id)<(
+      SELECT julianday(created_at),id FROM scanner_gate_events WHERE julianday(created_at)>0
+      ORDER BY julianday(created_at) DESC,id DESC LIMIT 1 OFFSET ?)
+    AND julianday(created_at)>0 AND ${policies[0].guard} AND ${guard}`;
   // The report accepts seven days plus a 30-minute deduplication lookback.
   // Preserve only the fields used by its aggregates, never a replayable signal.
   // Disabling archive expiry keeps the entire available history during live row-cap moves.
@@ -220,7 +231,7 @@ export interface RetentionResult {
 export async function cleanupRetainedData(
   db: Pick<Client, 'execute'> & Partial<Pick<Client,'transaction'|'batch'>>,
   config: RetentionConfig,
-  options: { dry?: boolean; now?: number; signal?: AbortSignal } = {},
+  options: { dry?: boolean; now?: number; signal?: AbortSignal; reportOnly?: boolean; scheduled?: boolean } = {},
 ): Promise<RetentionResult> {
   // Also validate programmatic callers before constructing any SQL.
   const validated = validateConfig(config);
@@ -228,12 +239,19 @@ export async function cleanupRetainedData(
   if (!Number.isSafeInteger(now) || now <= 0) throw new Error('Invalid retention timestamp');
   const result: RetentionResult = { dry: options.dry !== false, deletedCount: 0, tables: [], errors: [] };
   if (!validated.enabled || options.signal?.aborted) return result;
-  const tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
-  const indexes = await retentionIndexes(db);
+  let tables: Set<string>, indexes: Set<string>;
+  try {
+    tables = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r => String(r.name)));
+    indexes = await retentionIndexes(db);
+  } catch(error) {
+    if (!result.dry && validated.reportGateDays) reportGatePreflightFailed(db);
+    throw error;
+  }
   let cursors = scanCursors.get(db);
   if (!cursors) { cursors = new Map(); scanCursors.set(db, cursors); }
   for (const policy of policies) {
     if (options.signal?.aborted) break;
+    if (options.reportOnly && policy.table !== 'scanner_report_gates') continue;
     if (!tables.has(policy.table)) continue;
     const days = policy.table === 'scanner_report_gates' ? validated.reportGateDays :
       validated.tableDays?.[policy.table] ?? (policy.group === 'gate' ? validated.gateDays! :
@@ -242,6 +260,7 @@ export async function cleanupRetainedData(
     if (policy.table === 'scanner_gate_events' && !(await gateSchemaSupported(db))) continue;
     const entry: RetentionResult['tables'][number] = { table: policy.table, deletedCount: 0 };
     result.tables.push(entry);
+    let reportStarted = false;
     try {
       const requireIndex = (name: string) => {
         if (!result.dry && !indexes.has(name)) throw new Error(`Missing retention index ${name}; run npm run db:cleanup:process -- --prepare-indexes during maintenance`);
@@ -283,8 +302,11 @@ export async function cleanupRetainedData(
         continue;
       }
       if (policy.table === 'scanner_report_gates') {
-        await pruneReportGates(db,{cutoff:cutoffValue,guard:guards.join(' AND '),batchSize:validated.batchSize,
-          maxBatches:validated.maxBatches,signal:options.signal,record(n){entry.deletedCount+=n; result.deletedCount+=n;}});
+        reportStarted = true;
+        const paced = options.scheduled || options.reportOnly;
+        await pruneReportGates(db,{cutoff:cutoffValue,guard:guards.join(' AND '),
+          batchSize: paced ? Math.min(125,validated.batchSize) : validated.batchSize,
+          maxBatches: paced ? 1 : validated.maxBatches,signal:options.signal,record(n){entry.deletedCount+=n; result.deletedCount+=n;}});
         continue;
       }
       // The expression indexes were prepared offline; automatic cleanup never builds indexes.
@@ -320,11 +342,12 @@ export async function cleanupRetainedData(
         await setImmediate();
       }
     } catch (error) {
+      if (!result.dry && policy.table === 'scanner_report_gates' && !reportStarted) reportGatePreflightFailed(db);
       // Fail closed for this table, report it, and allow unrelated process tables to progress.
       result.errors.push({ table: policy.table, message: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (!options.signal?.aborted && validated.snapshotDays && tables.has('ai_portfolio_cycles')) {
+  if (!options.reportOnly && !options.signal?.aborted && validated.snapshotDays && tables.has('ai_portfolio_cycles')) {
     try {
       result.archive = await archiveSnapshots(db, {days:validated.snapshotDays,now,dry:result.dry,
         limit:Math.min(100,validated.batchSize * validated.maxBatches),signal:options.signal});

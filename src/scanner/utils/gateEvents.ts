@@ -1,3 +1,4 @@
+import { reportGatePreflightFailed } from '../../database/reportGateRetention';
 import {readRetentionConfig, trimGateDiagnostics} from '../../database/dataRetention';
 import { recordGateShadow } from './gateShadowOutcomes';
 /**
@@ -7,7 +8,7 @@ import { createClient } from "../../database/runtimeClient";
 import type { InValue, Client } from "@libsql/core/api";
 import { createLogger } from "../../utils/loggerUtils";
 import { incMetric } from "../../utils/metrics";
-import { getRuntimeString } from "../../utils/runtimeConfig";
+import { readGateRetentionRows } from "../../utils/runtimeConfig";
 import { getChinaTimeISO } from "../../utils/timeUtils";
 import type { ScannerGateAction, ScannerGateEvent } from "../types/decision";
 import { scannerEventBus } from "./eventBus";
@@ -187,17 +188,18 @@ async function pruneScannerGateEvents(): Promise<void> {
 		const started = performance.now();
 		const config = readRetentionConfig();
 		if (!config.enabled) return;
-		const raw = await getRuntimeString("SCANNER_GATE_EVENT_RETENTION_ROWS", "20000");
-		if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1) return;
+		const raw = await readGateRetentionRows(dbClient);
+		if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1) throw new Error("Invalid gate retention row cap");
 		const retentionRows = Math.max(1000, Math.min(200000, Number(raw)));
 		const batches = Math.min(PRUNE_MAX_BATCHES_PER_TICK, config.maxBatches);
 		for (let i = 0; i < batches && performance.now() - started < 200; i += 1) {
-			await trimGateDiagnostics(dbClient, retentionRows, config);
+			await trimGateDiagnostics(dbClient, retentionRows, config, i > 0);
 			if (i + 1 < batches) {
 				await new Promise<void>((resolve) => setImmediate(resolve));
 			}
 		}
 	} catch {
+		reportGatePreflightFailed(dbClient);
 		// 中文注释：清理失败不影响扫描链路，下一轮节流窗口再尝试。
 	} finally {
 		pruneRunning = false;

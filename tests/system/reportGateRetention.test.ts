@@ -82,8 +82,24 @@ if (process.argv[2] !== '--synthetic-child') {
     assert.equal(await read('SELECT count(*) FROM scanner_report_gates'), 6);
     await db.execute('DROP INDEX idx_retention_scanner_report_gates');
     await prepareRetentionIndexes(db);
+    await run(db, readRetentionConfig({ DATA_RETENTION_GATE_DAYS: '3650' }));
+    assert.equal(getReportGateRetentionStats()?.failed, false);
+    await db.execute('DROP INDEX idx_retention_scanner_report_gates');
+    const totalBefore = getReportGateRetentionStats()?.totalDeleted;
+    const missing = await run();
+    assert.match(missing.errors[0].message, /Missing retention index idx_retention_scanner_report_gates/);
+    const failed = getReportGateRetentionStats()!;
+    assert.equal(failed.failed, true);
+    assert.equal(failed.eligibleRows, null);
+    assert.equal(failed.backlogRows, null);
+    assert.equal(failed.totalDeleted, totalBefore);
+    assert.equal(failed.lastFailureAt, failed.updatedAt);
+    await prepareRetentionIndexes(db);
     assert.equal((await cleanupRetainedData(db, config, { now })).tables[0].matchedCount, 1);
     assert.equal((await run(db, readRetentionConfig({ DATA_RETENTION_GATE_DAYS: '1' }))).deletedCount, 1);
+    assert.equal(getReportGateRetentionStats()?.lastFailureAt, failed.updatedAt);
+    assert.equal(getReportGateRetentionStats()?.failed, false);
+    assert.equal(getReportGateRetentionStats()?.eligibleRows, 0);
     assert.equal(await read('SELECT count(*) FROM scanner_report_gates WHERE id<=5'), 5);
     await db.executeMultiple(`
     WITH RECURSIVE seq(i) AS (VALUES(10) UNION ALL SELECT i+1 FROM seq WHERE i<1000009)
@@ -135,6 +151,7 @@ if (process.argv[2] !== '--synthetic-child') {
     assert.equal(getReportGateRetentionStats()?.eligibleRows, null);
     assert.equal(await read('SELECT count(*) FROM unrelated_log'), writes);
     await db.execute('UPDATE report_gate_budget SET bucket=bucket-61');
+    assert.ok((await run(peer)).deletedCount > 0);
     let progress = 0;
     for (let i = 0; i < 5 && !progress; i++) progress += (await run(peer, large)).deletedCount;
     assert.ok(progress > 0);

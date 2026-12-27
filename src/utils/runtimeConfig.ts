@@ -114,6 +114,16 @@ export async function getRuntimeNumber(key: string, def: number): Promise<number
   }
 }
 
+// Destructive maintenance must distinguish absent settings from empty values and failed reads.
+export async function readGateRetentionRows(db: Pick<Client, "execute">): Promise<string> {
+  const key = "SCANNER_GATE_EVENT_RETENTION_ROWS";
+  const ck = runtimeKey(key);
+  if (overrides.has(ck)) return overrides.get(ck)!;
+  const {rows} = await db.execute({sql:"SELECT value FROM system_config WHERE key=?",args:[ck]});
+  if (rows.length) return typeof rows[0].value === "string" ? rows[0].value : "";
+  return process.env[key] ?? "20000";
+}
+
 export async function getRuntimeString(key: string, def: string): Promise<string> {
   const now = Date.now();
   const ck = runtimeKey(key);
