@@ -2146,6 +2146,12 @@ export class MarketScanner {
 // 导出单例创建函数
 let scannerInstance: MarketScanner | null = null;
 
+// Sampling must never construct a scanner or acquire a discovery lease.
+export function peekScannerResourceStats() {
+	const aggregator = sharedDiscovery() ? sharedFeeds.aggregator : scannerInstance?.getDataAggregator();
+	return aggregator?.getResourceStats();
+}
+
 export function getMarketScanner(
 	config?: Partial<MarketScannerConfig>,
 ): MarketScanner {

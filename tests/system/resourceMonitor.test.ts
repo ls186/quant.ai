@@ -12,7 +12,7 @@ function fixture() {
 	const events: string[] = [];
 	let backlog: number | null = 0;
 	const monitor = new ResourceMonitor(config, {
-		cachePoints: () => 543, cleanupBacklog: () => backlog,
+		windows: () => ({ seriesPoints: 543, seriesKeys: 2, hl20Keys: 0 }), cleanupBacklog: () => backlog,
 	});
 	let at = 0;
 	const sample = (reading: Parameters<ResourceMonitor["record"]>[0] = healthy, gap = step) => {
@@ -101,7 +101,7 @@ test("safe configuration, failing adapter and rejected notification", async () =
 		RESOURCE_RSS_MB_RED: "NaN" }), config);
 	const custom = resourceConfig({ RESOURCE_INTERVAL_MINUTES: "10", RESOURCE_RSS_MB_YELLOW: "400" });
 	assert.equal(custom.intervalMs, 600000);
-	const monitor = new ResourceMonitor(custom, { cachePoints: () => { throw Error(); }, cleanupBacklog: () => -1 });
+	const monitor = new ResourceMonitor(custom, { windows: () => { throw Error(); }, cleanupBacklog: () => -1 });
 	monitor.record(healthy, 0, async () => { throw Error(); });
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(monitor.snapshot().latest?.cachePoints, null);

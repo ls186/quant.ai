@@ -44,6 +44,7 @@ import { pendingQuantOrders } from "./quant/orderJournal";
 import { recoverQuantOrders } from "./quant/orderRecovery";
 import { quantDb } from "./quant/storage";
 import { createDataRetentionScheduler } from "./scheduler/dataRetentionScheduler";
+import { registerRuntimeResourceSources } from "./services/resourceSources";
 import { resourceMonitor } from "./services/resourceMonitor";
 import { sendNotification } from "./services/notificationService";
 import { createCounterfactualSettlementScheduler } from "./scheduler/counterfactualSettlementScheduler";
@@ -238,6 +239,7 @@ async function main() {
 	});
 	configureHttpServerTimeouts(server, port);
 	await listenHttpServer(server, port);
+	registerRuntimeResourceSources();
 	resourceMonitor.start(sendNotification);
 	dataRetentionScheduler.start();
 	counterfactualSettlementScheduler.start();

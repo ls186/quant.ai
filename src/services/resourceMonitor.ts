@@ -3,10 +3,38 @@ import { getProcessHealthSnapshot } from "../utils/processHealth";
 import type { sendNotification } from "./notificationService";
 
 type Count = () => number | null;
-type Sources = { cachePoints?: Count; cleanupBacklog?: Count };
+type WindowStats = { seriesPoints: number; seriesKeys: number; hl20Keys: number };
+type CacheStats = { candleKeys: number; tickerKeys: number };
+type Sources = {
+	windows?: () => WindowStats | undefined;
+	sharedCache?: () => CacheStats;
+	scannerCache?: () => CacheStats;
+	blockedDecisionKeys?: Count;
+	cleanupBacklog?: Count;
+};
+
+function readStats<T>(provider?: () => T) {
+	try { return provider?.(); } catch { return undefined; }
+}
+
+function cacheSample(providers: Sources) {
+	const windows = readStats(providers.windows);
+	const shared = readStats(providers.sharedCache);
+	const scanner = readStats(providers.scannerCache);
+	return {
+		cachePoints: count(() => windows?.seriesPoints ?? null),
+		seriesKeys: count(() => windows?.seriesKeys ?? null),
+		hl20Keys: count(() => windows?.hl20Keys ?? null),
+		sharedCandleKeys: count(() => shared?.candleKeys ?? null),
+		sharedTickerKeys: count(() => shared?.tickerKeys ?? null),
+		scannerCandleKeys: count(() => scanner?.candleKeys ?? null),
+		scannerTickerKeys: count(() => scanner?.tickerKeys ?? null),
+		blockedDecisionKeys: count(providers.blockedDecisionKeys),
+	};
+}
 const sources: Sources = {};
 
-// Only read already computed counters. Neither the sampler nor the API queries the DB.
+// Only read in-memory counters. Neither the sampler nor the API queries the DB.
 export function registerResourceSources(providers: Sources) {
 	Object.assign(sources, providers);
 }
@@ -86,11 +114,10 @@ function delta(current: number | null, previous?: number | null) {
 	return current != null && previous != null && current >= previous ? current - previous : null;
 }
 
-type Sample = Omit<Reading, "swapIn" | "swapOut"> & {
+type Sample = Omit<Reading, "swapIn" | "swapOut"> & ReturnType<typeof cacheSample> & {
 	at: number;
 	swapInPages: number | null;
 	swapOutPages: number | null;
-	cachePoints: number | null;
 	cleanupBacklog: number | null;
 	backlogHours: number | null;
 };
@@ -145,7 +172,7 @@ export class ResourceMonitor {
 		if (cleanupBacklog) this.backlogSince ??= at;
 		const sample: Sample = {
 			...gauges, at, cleanupBacklog,
-			cachePoints: count(this.providers.cachePoints),
+			...cacheSample(this.providers),
 			swapInPages: delta(swapIn, previous?.swapIn),
 			swapOutPages: delta(swapOut, previous?.swapOut),
 			backlogHours: cleanupBacklog === null ? null : (at - (this.backlogSince ?? at)) / hour,
