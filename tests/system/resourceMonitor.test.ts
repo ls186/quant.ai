@@ -12,7 +12,7 @@ function fixture() {
 	const events: string[] = [];
 	let backlog: number | null = 0;
 	const monitor = new ResourceMonitor(config, {
-		windows: () => ({ seriesPoints: 543, seriesKeys: 2, hl20Keys: 0 }), cleanupBacklog: () => backlog,
+		windows: () => ({ seriesPoints: 543, seriesKeys: 2, hl20Keys: 0 }), cleanupBacklog: () => ({ updatedAt: at, failed: false, backlogRows: backlog, eligibleRows: backlog }),
 	});
 	let at = 0;
 	const sample = (reading: Parameters<ResourceMonitor["record"]>[0] = healthy, gap = step) => {
@@ -75,6 +75,43 @@ test("backlog requires consecutive observations, gaps do not clear incidents", a
 	assert.deepEqual(events, ["backlogHours/yellow/warn", "backlogHours/red/error", "backlogHours/recovered/error"]);
 });
 
+test("only distinct fresh passes advance incidents and only a fresh confirmed zero recovers", async () => {
+	let stats = { updatedAt: 0, failed: false, backlogRows: 501, eligibleRows: 1 as number | null };
+	const events: string[] = [];
+	const monitor = new ResourceMonitor(config, { cleanupBacklog: () => stats });
+	let at = 0;
+	function tick() {
+		monitor.record(healthy, at, async event => {
+			events.push(String(event.data?.severity));
+			throw Error("delivery offline");
+		});
+		at += step;
+		return monitor.snapshot().latest!;
+	}
+	for (let i = 0; i <= 72; i++) assert.equal(tick().backlogHours, i < 18 ? 0 : null);
+	assert.deepEqual(monitor.snapshot().alerts, {});
+	for (let i = 0; i <= 72; i++) {
+		if (i % 12 === 0) stats.updatedAt = at;
+		assert.equal(tick().backlogHours, Math.floor(i / 12));
+	}
+	assert.equal(monitor.snapshot().alerts.backlogHours, "red");
+	stats = { ...stats, updatedAt: at, eligibleRows: null };
+	assert.equal(tick().cleanupTruncated, true);
+	stats = { ...stats, eligibleRows: 0, updatedAt: at };
+	assert.equal(tick().cleanupBacklog, null);
+	stats = { ...stats, backlogRows: 2, updatedAt: at, failed: true };
+	assert.equal(tick().cleanupBacklog, null);
+	stats = { ...stats, updatedAt: at - 2 * step, failed: false };
+	assert.equal(tick().cleanupBacklog, null);
+	stats.updatedAt = at + step;
+	assert.equal(tick().cleanupBacklog, null);
+	assert.equal(monitor.snapshot().alerts.backlogHours, "red");
+	stats.updatedAt = at;
+	assert.equal(tick().cleanupBacklog, 0);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(events, ["yellow", "red", "recovered"]);
+});
+
 test("bounded trend, rolling lows, swap reset and missing baseline", () => {
 	const { sample, monitor } = fixture();
 	sample({ ...healthy, rssMB: 100, heapUsedMiB: 1, externalMiB: 0 });
@@ -101,7 +138,7 @@ test("safe configuration, failing adapter and rejected notification", async () =
 		RESOURCE_RSS_MB_RED: "NaN" }), config);
 	const custom = resourceConfig({ RESOURCE_INTERVAL_MINUTES: "10", RESOURCE_RSS_MB_YELLOW: "400" });
 	assert.equal(custom.intervalMs, 600000);
-	const monitor = new ResourceMonitor(custom, { windows: () => { throw Error(); }, cleanupBacklog: () => -1 });
+	const monitor = new ResourceMonitor(custom, { windows: () => { throw Error(); }, cleanupBacklog: () => null });
 	monitor.record(healthy, 0, async () => { throw Error(); });
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(monitor.snapshot().latest?.cachePoints, null);

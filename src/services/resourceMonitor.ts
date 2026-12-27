@@ -10,7 +10,9 @@ type Sources = {
 	sharedCache?: () => CacheStats;
 	scannerCache?: () => CacheStats;
 	blockedDecisionKeys?: Count;
-	cleanupBacklog?: Count;
+	cleanupBacklog?: () => {
+		updatedAt: number; failed: boolean; backlogRows: number | null; eligibleRows: number | null;
+	} | null;
 };
 
 function readStats<T>(provider?: () => T) {
@@ -118,6 +120,9 @@ type Sample = Omit<Reading, "swapIn" | "swapOut"> & ReturnType<typeof cacheSampl
 	at: number;
 	swapInPages: number | null;
 	swapOutPages: number | null;
+	cleanupUpdatedAt: number | null;
+	cleanupCandidates: number | null;
+	cleanupTruncated: boolean | null;
 	cleanupBacklog: number | null;
 	backlogHours: number | null;
 };
@@ -129,6 +134,44 @@ export class ResourceMonitor {
 	private readonly alerts: Partial<Record<Metric, Severity>> = {};
 	private previous?: Reading;
 	private backlogSince?: number;
+	private lastCleanupAt = -1;
+
+	private cleanupSample(at: number, continuous: boolean) {
+		const stats = readStats(this.providers.cleanupBacklog);
+		const unknown = { cleanupUpdatedAt: null, cleanupCandidates: null, cleanupTruncated: null,
+			cleanupBacklog: null, backlogHours: null };
+		const updated = count(() => stats?.updatedAt ?? null);
+		// Hourly scheduler plus 30 minutes of jitter. Keep the high-water mark across gaps.
+		const maxAge = 90 * 60_000;
+		if (!continuous) this.backlogSince = undefined;
+		if (!stats || updated === null || updated > at || at - updated >= maxAge || updated < this.lastCleanupAt) {
+			this.backlogSince = undefined;
+			return unknown;
+		}
+		const previous = this.lastCleanupAt;
+		this.lastCleanupAt = updated;
+		const candidates = count(() => stats.backlogRows);
+		if (stats.failed || candidates === null || candidates > 501) {
+			this.backlogSince = undefined;
+			return unknown;
+		}
+		const truncated = candidates === 501;
+		const eligible = count(() => stats.eligibleRows);
+		const last = this.history.at(-1);
+		if (previous === updated && (!continuous || last?.cleanupUpdatedAt !== updated ||
+			last.cleanupCandidates !== candidates || last.cleanupBacklog !== eligible)) {
+			this.backlogSince = undefined;
+			return unknown;
+		}
+		const backlog = eligible === null || eligible > candidates || (truncated && eligible === 0) ? null : eligible;
+		if (!backlog || updated - previous >= maxAge) this.backlogSince = undefined;
+		if (backlog) this.backlogSince ??= updated;
+		return {
+			cleanupUpdatedAt: updated, cleanupCandidates: candidates, cleanupTruncated: truncated,
+			cleanupBacklog: backlog,
+			backlogHours: backlog === null ? null : (updated - (this.backlogSince ?? updated)) / hour,
+		};
+	}
 	private timer?: ReturnType<typeof setInterval>;
 	private busy = false;
 
@@ -167,15 +210,12 @@ export class ResourceMonitor {
 		const continuous = last && at > last.at && at - last.at < 2 * this.config.intervalMs;
 		const previous = continuous ? this.previous : undefined;
 		const { swapIn, swapOut, ...gauges } = reading;
-		const cleanupBacklog = count(this.providers.cleanupBacklog);
-		if (!continuous || !cleanupBacklog) this.backlogSince = undefined;
-		if (cleanupBacklog) this.backlogSince ??= at;
+		const cleanup = this.cleanupSample(at, !!continuous);
 		const sample: Sample = {
-			...gauges, at, cleanupBacklog,
+			...gauges, at, ...cleanup,
 			...cacheSample(this.providers),
 			swapInPages: delta(swapIn, previous?.swapIn),
 			swapOutPages: delta(swapOut, previous?.swapOut),
-			backlogHours: cleanupBacklog === null ? null : (at - (this.backlogSince ?? at)) / hour,
 		};
 		this.previous = reading;
 		this.history.push(sample);
@@ -190,7 +230,7 @@ export class ResourceMonitor {
 			const prior = this.alerts[key];
 			if (next === prior) continue;
 			// After a gap, a still-positive backlog cannot prove recovery or downgrade.
-			if (key === "backlogHours" && cleanupBacklog && prior && next !== "red") continue;
+			if (key === "backlogHours" && cleanup.cleanupBacklog && prior && next !== "red") continue;
 			if (next) this.alerts[key] = next;
 			else delete this.alerts[key];
 			const severity = next ?? "recovered";
