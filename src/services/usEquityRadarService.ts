@@ -39,6 +39,8 @@ export interface UsEquityMarketMatrixRow {
 
 export interface UsEquityRadarReport {
 	policyScope?: string;
+	pendingEquitySymbols?: string[];
+	isolatedEquityCount?: number;
 	generatedAt: string;
 	latestCycleAt: string | null;
 	directoryStatus: string;
@@ -265,6 +267,8 @@ export async function buildUsEquityMarketRadar(options?: {
 	const discovery = latestCycle?.snapshot?.discovery;
 	return {
 		generatedAt: new Date(nowMs).toISOString(),
+		pendingEquitySymbols: settings.pendingEquitySymbols,
+		isolatedEquityCount: settings.isolatedEquityCount,
 		policyScope: obsSummary?.scope.endsWith(":" + settings.executionMode) && catalog.executionMode === settings.executionMode
 			? obsSummary.scope : undefined,
 		latestCycleAt: latestCycle?.asOf ?? null,

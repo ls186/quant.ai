@@ -1358,11 +1358,18 @@
 				);
 			});
 			const listed = new Set((data.marketMatrix || []).filter(r => r.inWatchlist).map(radarBase));
-			const available = new Set(rows.map(radarBase).filter(base => base && !listed.has(base)));
+			const pending = new Set(data.pendingEquitySymbols || []);
+			const available = new Set(rows.map(radarBase).filter(base => base && !listed.has(base) && !pending.has(base)));
+			const migrationNotice = [
+				pending.size ? tr("待迁移（未授权）", "Pending (not authorized) ") + [...pending].join(", ") : "",
+				data.isolatedEquityCount ? tr("已隔离条目 ", "Isolated entries ") + data.isolatedEquityCount : "",
+			].filter(Boolean).join(" · ");
 			for (const base of radarSelection) if (!available.has(base)) radarSelection.delete(base);
 			const locked = !data.policyScope || data.directoryStatus !== "available" || window.monitor?.configLocked;
 			const disabled = locked || radarBusy;
-			batch.innerHTML = `<label class="equity-radar-check"><input type="checkbox" id="radar-select-all" ${disabled || !available.size ? "disabled" : ""}>
+			batch.innerHTML = `${migrationNotice ? `<span>${esc(migrationNotice)}</span>
+				<button type="button" class="cyber-btn tokenized-mini-btn" id="radar-migration">${tr("核对准入设置", "Review policy")}</button>` : ""}
+				<label class="equity-radar-check"><input type="checkbox" id="radar-select-all" ${disabled || !available.size ? "disabled" : ""}>
 				${tr("全选当前筛选结果", "Select all filtered")} (${available.size})</label>
 				<span id="radar-selected-count"></span>
 				<button type="button" class="cyber-btn tokenized-mini-btn" id="radar-clear">${tr("取消选择", "Clear selection")}</button>
@@ -1418,11 +1425,13 @@
 							? `<span class="equity-badge equity-badge-bad" translate="no">${esc(t("财报日"))} ${esc(r.earningsDate)}</span>`
 							: `<span class="text-dim">--</span>`;
 						const base = radarBase(r);
-						const wlHtml = !base ? "--" : listed.has(base)
+						const wlHtml = !base ? "--" : pending.has(base)
+							? `<span class="equity-badge equity-badge-warn">${tr("待迁移（未授权）", "Pending (not authorized)")}</span>`
+							: listed.has(base)
 							? `<span class="equity-badge equity-badge-ok">${esc(t("已入白名单"))}</span>`
 							: `<button type="button" class="cyber-btn tokenized-mini-btn" data-radar-allow-base="${base}" ${disabled ? "disabled" : ""}>${esc(t("白名单草稿"))}</button>`;
 						return `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
-							<td translate="no">${base && !listed.has(base) ? `<input type="checkbox" aria-label="${base}" data-radar-select="${base}" ${radarSelection.has(base) ? "checked" : ""} ${disabled ? "disabled" : ""}> ` : ""}<strong>${esc(r.symbol)}</strong></td>
+							<td translate="no">${available.has(base) ? `<input type="checkbox" aria-label="${base}" data-radar-select="${base}" ${radarSelection.has(base) ? "checked" : ""} ${disabled ? "disabled" : ""}> ` : ""}<strong>${esc(r.symbol)}</strong></td>
 							<td translate="no"><span class="equity-badge equity-badge-info">${esc(r.sectorLabel || "--")}</span></td>
 							<td translate="no">$${esc(fmtPrice(r.lastPrice))} <span class="${chgCls}">${esc(fmtPct(r.changePercent24h))}</span></td>
 							<td translate="no">${esc(fmtCompactUsdt(r.quoteVolume24h))}</td>
@@ -2938,6 +2947,10 @@
 				return;
 			}
 			if (event.target.matches("[data-radar-select]")) return;
+			if (event.target.id === "radar-migration") {
+				openEquityPolicy();
+				return;
+			}
 			if (event.target.id === "radar-add") {
 				void addRadarDraft([...radarSelection]);
 				return;

@@ -131,6 +131,8 @@ export interface TokenizedStockContractRef {
 export interface TokenizedStockContractSettings {
 	enabled: boolean;
 	watchlist: TokenizedStockContractRef[];
+	pendingEquitySymbols?: string[];
+	isolatedEquityCount?: number;
 	executionMode: TokenizedStockContractExecutionMode;
 	budgetUsdt: number;
 	maxLeverage: number;
@@ -516,6 +518,8 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		enabled,
 		// The policy read includes the current legacy CSV before first migration.
 		watchlist: policy.allowedSymbols.map(base => normalizeTokenizedStockContract(base + "_USDT")),
+		pendingEquitySymbols: policy.pendingEquitySymbols ?? [],
+		isolatedEquityCount: policy.isolatedEquityEntries?.length ?? 0,
 		executionMode,
 		budgetUsdt: Math.max(
 			0,

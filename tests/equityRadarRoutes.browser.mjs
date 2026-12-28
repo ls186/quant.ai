@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -28,9 +29,10 @@ BinanceClient.prototype.getTradFiEquityContracts = async () => {
 	const rows = await metadata();
 	if (changeDuringVerification) {
 		changeDuringVerification = false;
-		await setLegacy("NVDA,SPY-PERP"); // same bases, different raw CSV after compare read
+		await setLegacy("NVDA, spy_perp"); // same bases, different raw CSV after compare read
 	}
-	return [...rows, { ...rows[0], symbol: "AMDUSDTUSDT", name: "AMDUSDT_USDT" }];
+	return [...rows, { ...rows[0], symbol: "AMDUSDTUSDT", name: "AMDUSDT_USDT" },
+		{ ...rows[0], symbol: "XPERPUSDT", name: "XPERP_USDT" }];
 };
 const { bindLegacyPolicyScopes, readPolicy } = await import("../src/system/instrumentPolicy");
 await bindLegacyPolicyScopes();
@@ -105,7 +107,62 @@ try {
 	for (const action of ["preview", "apply"]) assert.equal((await post(action, {}, {})).status, 403);
 	assert.equal((await app.request(path + "?assetClass=" + asset)).status, 403);
 	assert(!(await (await app.request(rp)).json()).policyScope);
+	const { assertEntryAuthorized, entryRestriction } = await import("../src/services/instrumentEntryGuard");
+	const readAll = async () => {
+		const results = [];
+		for (const url of [path + "?assetClass=" + asset, rp, "/api/tokenized-stock-contracts/config"]) {
+			const response = await app.request(url, { headers });
+			assert.equal(response.status, 200, url);
+			results.push(await response.json());
+		}
+		return results;
+	};
+	const cold = (mode, allowed, pending) => execFileSync(process.execPath, [
+		"--import", "tsx", fileURLToPath(new URL("./system/helpers/equityColdStart.mjs", import.meta.url)),
+		process.env.DATABASE_URL, mode, allowed, pending,
+	], { stdio: "pipe" });
+	for (const raw of ["SPY/USDT", "SPY:USDT", "SPY-USDT-SWAP"]) {
+		await setLegacy("NVDA," + raw);
+		const [status, report, config] = await readAll();
+		assert.deepEqual(status.effective, ["NVDA", "SPY"]);
+		assert.equal(report.marketMatrix.find(row => row.baseSymbol === "SPY").inWatchlist, true);
+		assert.deepEqual(config.settings.watchlist.map(w => w.baseSymbol), ["NVDA", "SPY"]);
+		await assertEntryAuthorized("SPYUSDT", "dry_run", db);
+	}
+	await setLegacy("SPY_PERP");
+	cold("manage_only", "", "SPY");
+	const [paused] = await readAll();
+	assert.equal(paused.policy.entryMode, "manage_only");
+	assert.deepEqual(paused.effective, []);
+	const staged = await (await post("preview", { ...paused.policy, allowedSymbols: ["NVDX"] })).json();
+	assert.deepEqual(staged.added, []);
+	assert.deepEqual(staged.policy.pendingEquitySymbols, ["SPY"]);
+	assert.equal(staged.policy.entryMode, "manage_only");
+	await assert.rejects(assertEntryAuthorized("SPYUSDT", "dry_run", db), /manage_only/);
+	await setLegacy("NVDA,AMDUSDTUSDT");
+	const [isolated, isolatedRadar, isolatedConfig] = await readAll();
+	assert.deepEqual(isolated.policy.isolatedEquityEntries, ["AMDUSDTUSDT"]);
+	assert.equal(isolatedRadar.isolatedEquityCount, 1);
+	assert.equal(isolatedConfig.settings.isolatedEquityCount, 1);
+	assert.equal(await entryRestriction("AMDUSDT", "dry_run"), "outside_allowlist");
+	await setLegacy("NVDA");
 	const initial = await readPolicy(asset);
+	const key = "instrument-policy:v1:" + asset + ":" + initial.scope;
+	for (const list of ["allowedSymbols", "observedSymbols", "deniedSymbols"]) {
+		const row = { ...initial, revision: 1, [list]: [...initial[list], "XPERP"] };
+		delete row.legacyWatchlistVersion;
+		await db.execute({ sql: "INSERT OR REPLACE INTO system_config(key,value) VALUES(?,?)", args: [key, JSON.stringify(row)] });
+		const [status] = await readAll();
+		assert.deepEqual(status.policy[list], row[list]);
+		await assertEntryAuthorized("NVDAUSDT", "dry_run", db);
+		assert.equal(await entryRestriction("XPERPUSDT", "dry_run"),
+			list === "allowedSymbols" ? null : list === "deniedSymbols" ? "explicit_deny" : "outside_allowlist");
+	}
+	await db.execute({ sql: "DELETE FROM system_config WHERE key=?", args: [key] });
+	for (const alias of ["XPERP", "XPERP_USDT", "XPERPUSDT"]) {
+		const view = await (await post("preview", { ...initial, allowedSymbols: ["NVDA", alias] })).json();
+		assert.deepEqual(view.added, ["XPERP"]);
+	}
 	assert.equal((await post("preview", { ...initial, legacyWatchlistVersion: undefined })).status, 409);
 	const denyShort = await (await post("preview", {
 		...initial, allowedSymbols: ["NVDA", "AMD"], deniedSymbols: ["AMD_USDT"],
@@ -135,31 +192,49 @@ try {
 
 	// No runtime cache invalidation. Radar and policy must both reflect this write.
 	await setLegacy("NVDA,SPY_PERP");
-	assert.deepEqual(await listed(), ["NVDAUSDT", "SPYUSDT"]);
+	cold("normal", "NVDA", "SPY");
+	assert.deepEqual(await listed(), ["NVDAUSDT"]);
+	const [mixed, report, config] = await readAll();
+	assert.deepEqual(mixed.effective, ["NVDA"]);
+	assert.deepEqual(report.pendingEquitySymbols, ["SPY"]);
+	assert.deepEqual(config.settings.pendingEquitySymbols, ["SPY"]);
+	assert.equal((await post("preview", { ...mixed.policy, allowedSymbols: ["NVDA", "SPY"] })).status, 400);
+	const migration = await (await post("preview", { ...mixed.policy, allowedSymbols: ["NVDA", "SPY"], migrateSymbols: ["SPY"] })).json();
+	assert.deepEqual(migration.migrating, ["SPY"]);
+	assert.deepEqual(migration.added, ["SPY"]);
+	assert(migration.requiresConfirmation);
+	assert.equal((await post("apply", { previewId: migration.previewId, expectedRevision: 0 })).status, 409);
+	await assert.rejects(assertEntryAuthorized("SPYUSDT", "dry_run", db), /outside_allowlist/);
 	await save();
 	await settled();
 	assert.equal(lastPreview, 409);
 	assert.equal(await page.inputValue(field), "NVDA\nNVDX");
 	await reload();
-	assert.equal(await page.inputValue(field), "NVDA\nSPY\nNVDX");
+	assert.equal(await page.inputValue(field), "NVDA\nNVDX");
 	await save();
 	await page.waitForSelector(confirm);
+	assert.match(await page.textContent(".policy-confirm"), /保留待迁移（未授权）.*SPY/);
 	changeDuringVerification = true;
 	await page.click(confirm);
 	await settled();
 	assert.equal(lastApply, 409);
 	assert.equal((await readPolicy(asset)).revision, 0);
-	assert.equal(await page.inputValue(field), "NVDA\nSPY\nNVDX");
+	assert.equal(await page.inputValue(field), "NVDA\nNVDX");
 	await reload();
 	await save();
 	await page.click(confirm);
 	await settled();
 	assert.equal(lastApply, 200);
 	await page.waitForFunction(() => !document.querySelector("[data-radar-select=NVDX]"));
-	assert.deepEqual(await listed(), ["NVDAUSDT", "NVDXUSDT", "SPYUSDT"]);
-	assert.deepEqual((await readPolicy(asset)).allowedSymbols, ["NVDA", "SPY", "NVDX"]);
+	assert.deepEqual(await listed(), ["NVDAUSDT", "NVDXUSDT"]);
+	assert.deepEqual((await readPolicy(asset)).allowedSymbols, ["NVDA", "NVDX"]);
 	assert(await page.locator("[data-radar-select=AMD]").count());
 	assert(await page.locator("[data-radar-select=AMDUSDT]").count());
+
+	cold("normal", "NVDA,NVDX", "SPY");
+	await assert.rejects(assertEntryAuthorized("SPYUSDT", "dry_run", db), /outside_allowlist/);
+	assert.equal(await page.locator("[data-radar-select=SPY]").count(), 0);
+	assert.match(await page.textContent("#equity-radar-batch"), /待迁移（未授权）SPY/);
 
 	// The ordinary contract can still be added individually and never grants the long one.
 	await radar();
@@ -174,10 +249,36 @@ try {
 	const stored = await db.execute("SELECT value FROM system_config WHERE key LIKE 'instrument-policy:v1:tokenized_equity_derivative:%'");
 	assert.equal(stored.rows.length, 1);
 	assert.deepEqual(JSON.parse(String(stored.rows[0].value)), saved);
-	assert.deepEqual(saved.allowedSymbols, ["NVDA", "SPY", "NVDX", "AMD"]);
-	assert.deepEqual(await listed(), ["AMDUSDT", "NVDAUSDT", "NVDXUSDT", "SPYUSDT"]);
+	assert.deepEqual(saved.allowedSymbols, ["NVDA", "NVDX", "AMD"]);
+	assert.deepEqual(await listed(), ["AMDUSDT", "NVDAUSDT", "NVDXUSDT"]);
 	assert.equal(await page.evaluate(() => window.scannerManager.saveSymbolFilter()), false);
 	assert.equal((await readPolicy(asset)).revision, 2);
+	const migrate = "#policy-migration input[value=SPY]";
+	assert.equal(await page.isChecked(migrate), false);
+	await page.check(migrate);
+	await save();
+	assert.match(await page.textContent(".policy-confirm"), /本次明确迁移至白名单.*SPY/);
+	await page.click(".policy-confirm footer button:first-child");
+	await settled();
+	cold("normal", "NVDA,NVDX,AMD", "SPY");
+	await save();
+	await page.click(confirm);
+	await settled();
+	assert.equal(lastApply, 200);
+	cold("normal", "NVDA,NVDX,AMD,SPY", "");
+	await assertEntryAuthorized("SPYUSDT", "dry_run", db);
+	await radar();
+	await page.click("[data-radar-allow-base=XPERP]");
+	await page.waitForSelector(field);
+	assert.equal(await page.inputValue(field), "NVDA\nNVDX\nAMD\nSPY\nXPERP");
+	await save();
+	await page.click(confirm);
+	await settled();
+	assert.equal(lastApply, 200);
+	await assertEntryAuthorized("XPERPUSDT", "dry_run", db);
+	const [, refreshed, refreshedSettings] = await readAll();
+	assert(refreshed.marketMatrix.find(row => row.baseSymbol === "XPERP").inWatchlist);
+	assert(refreshedSettings.settings.watchlist.some(row => row.symbol === "XPERPUSDT"));
 	const limits = await page.evaluate(async scope => {
 		document.querySelector("#symbol-whitelist").value = Array.from({ length: 1999 }, (_, i) => "X" + i).join(",");
 		return window.scannerManager.appendRadarDraft(scope, ["QQQ", "QQQ", "COIN", "AMDUSDT"], () => true);

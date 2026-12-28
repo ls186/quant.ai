@@ -21,10 +21,20 @@ const updateLegacy = (raw:string) => db.execute({
 });
 await updateLegacy("NVDA, spy_perp, SPY-USDT-SWAP,spy_USDT,SPY-PERP");
 assert.deepEqual((await readPolicy(legacy.assetClass)).allowedSymbols,["NVDA","SPY"]);
-for (const raw of ["NVDA,INVALID@TOKEN","NVDA,AMDUSDTUSDT",Array(2001).fill("AMD").join(",")]) {
-  await updateLegacy(raw);
-  await assert.rejects(readPolicy(legacy.assetClass), /原白名单无法无损迁移/);
+for (const token of ["INVALID@TOKEN","AMDUSDTUSDT"]) {
+  await updateLegacy("NVDA," + token);
+  const isolated = await readPolicy(legacy.assetClass);
+  assert.deepEqual(isolated.allowedSymbols,["NVDA"]);
+  assert.deepEqual(isolated.isolatedEquityEntries,[token]);
 }
+await updateLegacy(Array(2001).fill("AMD").join(","));
+assert.deepEqual((await readPolicy(legacy.assetClass)).allowedSymbols,["AMD"]);
+await updateLegacy("SPY_PERP");
+const paused = await readPolicy(legacy.assetClass);
+assert.equal(paused.entryMode,"manage_only");
+assert.deepEqual(paused.allowedSymbols,[]);
+assert.deepEqual(paused.pendingEquitySymbols,["SPY"]);
+assert.equal(await entryBlock("SPYUSDT",legacy.assetClass,"dry_run"),"manage_only");
 await db.execute("DELETE FROM system_config WHERE key='runtime:TOKENIZED_STOCK_CONTRACT_WATCHLIST'");
 process.env.TRADING_ACCOUNT_ID="other";
 assert.equal((await readPolicy("crypto_perp")).entryMode,"manage_only");

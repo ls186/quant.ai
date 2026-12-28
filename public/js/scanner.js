@@ -5665,7 +5665,7 @@ class ScannerManager {
 		return [...new Set(values.map(value => {
 			const token = value.trim().toUpperCase();
 			if (token.endsWith('USDT') && this._symbolFilterConfig?.verifiedSymbols?.includes(token)) return token;
-			const base = token.replace(/[-_]PERP$/, '').replace(/[-_]?USDT(?:-SWAP)?$/, '');
+			const base = token.replace(/[-_]PERP$/, '').replace(/[:\/]USDT$/, '_USDT').replace(/[-_]?USDT(?:-SWAP)?$/, '');
 			if (base.endsWith('USDT')) return token;
 			return /^[A-Z0-9]{1,40}$/.test(base) ? base : token;
 		}))];
@@ -5701,14 +5701,14 @@ class ScannerManager {
 		let skipped = 0;
 		// The radar already supplies verified bases. Never interpret them as contract aliases.
 		for (const base of symbols) {
-			if (/(?:USDT|PERP)$/.test(base)) {
+			if (base.endsWith('USDT')) {
 				ambiguous.push(base);
 				failed.push(base);
 				continue;
 			}
 			if (seen.has(base)) { skipped++; continue; }
 			seen.add(base);
-			if (!verified.has(base)) unverified.push(base);
+			if (!verified.has(base) || p.pendingEquitySymbols?.includes(base)) unverified.push(base);
 			else if (denied.has(base)) deniedRows.push(base);
 			else if (allowed.length + added.length >= 2000) overLimit.push(base);
 			else {
@@ -5769,7 +5769,7 @@ class ScannerManager {
 				if (p.scope !== previous.scope || p.assetClass !== previous.assetClass ||
 					!window.monitor?.isConfigEditable || window.monitor.configLocked ||
 					data.catalogState !== 'available' || additions.some(s => !data.verifiedSymbols?.includes(s) ||
-						p.deniedSymbols.includes(s) || /(?:USDT|PERP)$/.test(s)) ||
+						p.deniedSymbols.includes(s) || p.pendingEquitySymbols?.includes(s) || s.endsWith('USDT')) ||
 					new Set([...p.allowedSymbols, ...additions]).size > 2000) {
 					throw Error('无法安全合并，请核对账户、合约、禁止名单与数量上限');
 				}
@@ -5925,6 +5925,13 @@ class ScannerManager {
 		${window.monitor?.configLocked ? t('只读模式') : '<button id="policy-edit" type="button" class="cyber-btn" data-readonly-exempt="1">编辑</button>'}</div>
 		${config.catalogState !== 'available' ? `<p class="policy-alert">${t('暂时无法核验合约，请稍后重新读取。')}</p>` : ''}
 		${!p.revision && p.entryMode === 'normal' ? `<small class="policy-note">${t('已沿用原设置，无需重复保存。')}</small>` : ''}
+		${!crypto && p.pendingEquitySymbols?.length ? `<fieldset class="policy-options" id="policy-migration">
+			<legend>旧名单待迁移（未授权）</legend>
+			<p>仅勾选要加入白名单的标的。未选项将保留，暂停开仓与禁止名单仍生效。</p>
+			${p.pendingEquitySymbols.map(base => `<label><input type="checkbox" name="policy-migrate" value="${this.escapeHtml(base)}">
+			<span translate="no">${this.escapeHtml(base)}</span></label>`).join('')}
+		</fieldset>` : ''}
+		${!crypto && p.isolatedEquityEntries?.length ? `<p class="policy-alert" id="policy-isolated">无法识别的旧条目已隔离，未授权，请核对原始配置。<span translate="no">${this.escapeHtml(p.isolatedEquityEntries.join(', '))}</span></p>` : ''}
 		<fieldset class="policy-options"><legend>允许哪些品种开仓？</legend>
 		${options.map(([id,label,hint]) => `<label><input type="radio" name="policy-choice" value="${id}" ${choice === id ? 'checked' : ''}>
 		<span><b>${t(label)}</b><small>${t(hint)}</small></span></label>`).join('')}
@@ -6187,6 +6194,11 @@ class ScannerManager {
 			observedSymbols: list('symbol-observed'),
 			anchorSymbols: policy.assetClass === 'crypto_perp' ? list('symbol-anchors') : policy.anchorSymbols,
 		};
+		const migrating = [...document.querySelectorAll('#policy-migration input:checked')].map(box => box.value);
+		if (migrating.length) {
+			draft.migrateSymbols = migrating;
+			draft.allowedSymbols = [...new Set([...draft.allowedSymbols, ...migrating])];
+		}
 		return Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
 			JSON.stringify(value) !== JSON.stringify(policy[key])));
 	}
@@ -6278,11 +6290,14 @@ class ScannerManager {
 		line(t(p.entryMode === 'manage_only' ? '暂停开仓' : p.rangeMode === 'blacklist' ? '允许所有已核验品种' : '只交易指定品种'), 'policy-mode');
 		if (p.entryMode === 'manage_only') line(t('只管理已有仓位，不开新仓、不加仓。'));
 		else if (p.rangeMode === 'blacklist') line(t('新合约通过核验后自动加入，黑名单除外。'));
-		if (preview.requiresConfirmation) line(t('本次修改会扩大交易范围。'), 'policy-alert');
+		if (preview.requiresConfirmation && p.entryMode === 'normal') line(t('本次修改会扩大交易范围。'), 'policy-alert');
 		if (preview.catalogState !== 'available') line(t('暂时无法核验合约，请稍后重新读取。'), 'policy-alert');
 		const list = (label, items, warning = false) => {
 			if (items?.length) line(t(label) + ' (' + items.length + ')  ' + items.join(', '), warning ? 'policy-alert' : '');
 		};
+		list('本次明确迁移至白名单', preview.migrating, true);
+		list('保留待迁移（未授权）', p.pendingEquitySymbols);
+		list('隔离保留（未授权）', p.isolatedEquityEntries, true);
 		list('受影响持仓', preview.affectedPositions, true);
 		list('待处理增仓单', preview.affectedOrders, true);
 		list('名单重叠（禁止优先）', preview.conflicts, true);
@@ -6301,7 +6316,7 @@ class ScannerManager {
 		}
 		line(t('名单变更不直接平仓，策略仍可能再平衡。'));
 		return this.confirmPolicyAction(t('确认交易设置'), detail,
-			t(preview.requiresConfirmation ? '确认扩大交易范围并应用' : '确认应用'));
+			t(preview.migrating?.length && p.entryMode === 'manage_only' ? '确认迁移并保持暂停开仓' : preview.requiresConfirmation ? '确认扩大交易范围并应用' : '确认应用'));
 	}
 
 	async saveSymbolFilter() {
@@ -6336,7 +6351,7 @@ class ScannerManager {
 			if (!await this.loadSymbolFilter(policy.scope.endsWith(':paper') ? 'paper' : policy.assetClass, true)) throw new Error('请重新读取并核对生效范围');
 			const active = this._symbolFilterConfig.policy;
 			if (active.scope !== policy.scope || active.revision !== policy.revision + 1 ||
-				['allowedSymbols','deniedSymbols','anchorSymbols','observedSymbols','entryMode','rangeMode'].some(
+				['allowedSymbols','deniedSymbols','anchorSymbols','observedSymbols','entryMode','rangeMode','pendingEquitySymbols','isolatedEquityEntries'].some(
 					key => JSON.stringify(active[key]) !== JSON.stringify(preview.policy[key])))
 				throw new Error('请重新读取并核对生效范围');
 			if (active.assetClass === 'tokenized_equity_derivative') window.dispatchEvent(new Event('quant:equity-policy-saved'));
