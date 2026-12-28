@@ -5656,6 +5656,68 @@ class ScannerManager {
 		return data;
 	}
 
+	// Match the equity policy writer. Keep unrelated contracts and invalid edits distinct.
+	equityAllowlist(values) {
+		return [...new Set(values.map(value => {
+			const token = value.trim().toUpperCase();
+			const base = token.replace(/[-_]PERP$/, '').replace(/[-_]?USDT(?:-SWAP)?$/, '');
+			return /^[A-Z0-9]{1,40}$/.test(base) ? base : token;
+		}))];
+	}
+
+	async appendRadarDraft(scope, symbols, isCurrent) {
+		const assetClass = 'tokenized_equity_derivative';
+		const panel = document.getElementById('global-symbol-filter-panel');
+		const busy = () => !panel || panel.inert || this._savingSymbolFilter || panel.querySelector('.policy-confirm') ||
+			!window.monitor?.isLoggedIn || window.monitor.configLocked;
+		const retry = '请先登录、解除只读或等待名单操作完成后重试';
+		if (!scope || busy()) throw Error(retry);
+		const request = this._policyRequest;
+		const data = await this.policyRequest('?assetClass=' + assetClass);
+		if (request !== this._policyRequest || busy()) throw Error(retry);
+		const p = data.policy;
+		if (!isCurrent() || p.assetClass !== assetClass || p.scope !== scope) throw Error('账户或执行环境已变化，请刷新雷达');
+		if (data.catalogState !== 'available' || !Array.isArray(data.verifiedSymbols)) throw Error('暂时无法核验合约，请稍后重新读取。');
+
+		const draft = this.symbolFilterChanges();
+		const dirty = Object.keys(draft).length > 0;
+		const current = this._symbolFilterConfig?.policy;
+		if (dirty && (current.assetClass !== assetClass || current.scope !== scope ||
+			current.revision !== p.revision || JSON.stringify(current) !== JSON.stringify(p))) {
+			throw Error('已有其他范围或旧版本的草稿，请先处理准入设置中的修改');
+		}
+		const allowed = draft.allowedSymbols ?? p.allowedSymbols;
+		// A deliberate draft removal must not be undone by importing a stale radar row.
+		const seen = new Set([...p.allowedSymbols, ...allowed]);
+		const denied = new Set([...p.deniedSymbols, ...(draft.deniedSymbols || [])].map(s => s.replace(/[-_]?USDT(?:-SWAP)?$/, '')));
+		const verified = new Set(data.verifiedSymbols);
+		const added = [], failed = [], deniedRows = [], unverified = [], overLimit = [];
+		let skipped = 0;
+		for (const symbol of symbols) {
+			const [base] = this.equityAllowlist([symbol]);
+			if (seen.has(base)) { skipped++; continue; }
+			seen.add(base);
+			if (!verified.has(base)) unverified.push(base);
+			else if (denied.has(base)) deniedRows.push(base);
+			else if (allowed.length + added.length >= 2000) overLimit.push(base);
+			else {
+				added.push(base);
+				continue;
+			}
+			failed.push(base);
+		}
+		if (added.length) {
+			if (!dirty) {
+				panel.dataset.asset = assetClass;
+				this._symbolFilterConfig = { ...data, mode: p.rangeMode, whitelist: p.allowedSymbols, blacklist: p.deniedSymbols };
+				this.renderSymbolFilter(this._symbolFilterConfig);
+			}
+			this._symbolFilterLoaded = true;
+			this.appendDraft('symbol-whitelist', added);
+		}
+		return { added, failed, skipped, deniedRows, unverified, overLimit };
+	}
+
 	async loadSymbolFilter(assetClass, afterSave = false) {
 		const panel = document.getElementById('global-symbol-filter-panel');
 		if (!panel || (this._savingSymbolFilter && !afterSave)) return false;
@@ -5687,7 +5749,6 @@ class ScannerManager {
 				const target = panel.pendingTarget;
 				if (
 					target &&
-					!target.directCatalog &&
 					(target.scope !== p.scope || target.revision !== p.revision || target.expiresAt <= Date.now())
 				) {
 					const msg = window.QuantI18n
@@ -6085,7 +6146,7 @@ class ScannerManager {
 		const draft = {
 			entryMode: choice === 'pause' ? 'manage_only' : 'normal',
 			rangeMode: choice === 'pause' ? policy.rangeMode : choice,
-			allowedSymbols: list('symbol-whitelist'),
+			allowedSymbols: policy.assetClass === 'crypto_perp' ? list('symbol-whitelist') : this.equityAllowlist(list('symbol-whitelist')),
 			deniedSymbols: list('symbol-blacklist'),
 			observedSymbols: list('symbol-observed'),
 			anchorSymbols: policy.assetClass === 'crypto_perp' ? list('symbol-anchors') : policy.anchorSymbols,
@@ -6213,6 +6274,9 @@ class ScannerManager {
 		const policy = this._symbolFilterConfig?.policy;
 		if (!policy) return false;
 		const draft = { ...policy, ...this.symbolFilterChanges() };
+		if (policy.assetClass === 'tokenized_equity_derivative' && !policy.revision) {
+			draft.expectedLegacyAllowlist = policy.allowedSymbols;
+		}
 		if (draft.entryMode === 'normal' && draft.rangeMode === 'whitelist' && !draft.allowedSymbols.length) {
 			this.showToast('CONFIG', '请填写至少一个品种，或选择暂停开仓。', 'warning');
 			document.getElementById('symbol-whitelist')?.focus();
@@ -6242,6 +6306,7 @@ class ScannerManager {
 				['allowedSymbols','deniedSymbols','anchorSymbols','observedSymbols','entryMode','rangeMode'].some(
 					key => JSON.stringify(active[key]) !== JSON.stringify(preview.policy[key])))
 				throw new Error('请重新读取并核对生效范围');
+			if (active.assetClass === 'tokenized_equity_derivative') window.dispatchEvent(new Event('quant:equity-policy-saved'));
 			this.showToast('CONFIG', '标的准入已保存', 'success');
 			return true;
 		} catch (error) {
@@ -6261,7 +6326,9 @@ class ScannerManager {
 			section.hidden = false;
 			section.open = true;
 		}
-		field.value = this.parseSymbols([field.value, ...symbols].join(',')).join('\n');
+		const values = this.parseSymbols([field.value, ...symbols].join(','));
+		field.value = (id === 'symbol-whitelist' && this._symbolFilterConfig?.policy.assetClass === 'tokenized_equity_derivative'
+			? this.equityAllowlist(values) : values).join('\n');
 		field.dispatchEvent(new Event('input', { bubbles: true }));
 		window.monitor?.syncSymbolFilterStatus?.();
 	}

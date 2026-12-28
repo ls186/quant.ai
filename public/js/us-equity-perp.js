@@ -1255,11 +1255,22 @@
 			.join("");
 	}
 
+	const radarSelection = new Set();
+	let radarRequest = 0;
+	let radarBusy = false;
+	let radarResult = "";
+
 	async function loadRadar() {
+		const request = ++radarRequest;
 		try {
 			const res = await fetch("/api/tokenized-stock-contracts/radar", { headers: getAuthHeaders() });
 			const data = await res.json().catch(() => null);
 			if (res.ok && data?.success) {
+				if (request !== radarRequest) return;
+				if (state.radar?.policyScope !== data.policyScope) {
+					radarSelection.clear();
+					radarResult = "";
+				}
 				state.radar = data;
 				renderRadar();
 			}
@@ -1277,6 +1288,43 @@
 		return `<span class="equity-badge ${item.cls}">${esc(t(item.label))}</span>`;
 	}
 
+	function radarBase(row) {
+		const base = String(row.baseSymbol || "").trim().toUpperCase();
+		const symbol = String(row.symbol || "").trim().toUpperCase();
+		return /^[A-Z0-9]{1,40}$/.test(base) && [base+"USDT", base+"_USDT", base+"-USDT", base+"-USDT-SWAP"].includes(symbol) ? base : "";
+	}
+
+	async function addRadarDraft(symbols) {
+		if (radarBusy || !symbols.length) return;
+		const scope = state.radar?.policyScope;
+		radarBusy = true;
+		renderRadar();
+		const summary = (added, skipped, failed) => tr(
+			'白名单草稿 · 新增 ' + added + ' · 重复跳过 ' + skipped + ' · 失败 ' + failed,
+			'Allowlist draft · Added ' + added + ' · Skipped duplicates ' + skipped + ' · Failed ' + failed);
+		try {
+			const scanner = await window.loadQuantScannerManager();
+			const { added, skipped, failed, deniedRows, unverified, overLimit } =
+				await scanner.appendRadarDraft(scope, symbols, () => scope === state.radar?.policyScope);
+			if (scope !== state.radar?.policyScope) return;
+			for (const symbol of symbols) if (!failed.includes(symbol)) radarSelection.delete(symbol);
+			radarResult = summary(added.length, skipped, failed.length);
+			if (deniedRows.length) radarResult += tr(" · 禁止开仓 ", " · Denied ") + deniedRows.join(", ");
+			if (unverified.length) radarResult += tr(" · 未核验 ", " · Unverified ") + unverified.join(", ");
+			if (overLimit.length) radarResult += tr(" · 超出 2000 项上限 ", " · Over 2000 limit ") + overLimit.join(", ");
+			if (added.length) {
+				radarResult += tr(" · 尚未保存，请检查并保存", " · Unsaved, review and save");
+				window.TradingAuditUI.openConfigPanel("tab-account-risk", "global-symbol-filter-panel");
+				toast("CONFIG", radarResult, failed.length ? "warning" : "success");
+			}
+		} catch (error) {
+			if (scope === state.radar?.policyScope) radarResult = summary(0, 0, symbols.length) + " · " + error.message;
+		} finally {
+			radarBusy = false;
+			renderRadar();
+		}
+	}
+
 	function renderRadar() {
 		const host = el("equity-radar-content");
 		const meta = el("equity-radar-meta");
@@ -1284,6 +1332,8 @@
 		root.querySelectorAll("[data-equity-radar-tab]").forEach((btn) => {
 			btn.classList.toggle("is-active", btn.dataset.equityRadarTab === state.radarTab);
 		});
+		const batch = el("equity-radar-batch");
+		batch.hidden = state.radarTab !== "matrix" || !state.radar;
 		const data = state.radar;
 		if (!data) {
 			host.innerHTML = `<div class="equity-empty">${esc(t("正在加载全市场行情与三引擎雷达…"))}</div>`;
@@ -1306,6 +1356,42 @@
 					String(r.sectorLabel || "").toUpperCase().includes(q)
 				);
 			});
+			const listed = new Set((data.marketMatrix || []).filter(r => r.inWatchlist).map(radarBase));
+			const available = new Set(rows.map(radarBase).filter(base => base && !listed.has(base)));
+			for (const base of radarSelection) if (!available.has(base)) radarSelection.delete(base);
+			const locked = !data.policyScope || data.directoryStatus !== "available" || window.monitor?.configLocked;
+			const disabled = locked || radarBusy;
+			batch.innerHTML = `<label class="equity-radar-check"><input type="checkbox" id="radar-select-all" ${disabled || !available.size ? "disabled" : ""}>
+				${tr("全选当前筛选结果", "Select all filtered")} (${available.size})</label>
+				<span id="radar-selected-count"></span>
+				<button type="button" class="cyber-btn tokenized-mini-btn" id="radar-clear">${tr("取消选择", "Clear selection")}</button>
+				<button type="button" class="cyber-btn tokenized-mini-btn" id="radar-add">${tr("批量加入白名单草稿", "Add to allowlist draft")}</button>
+				<span role="status">${esc(locked ? tr("只读或目录不可用", "Read only or catalog unavailable") : radarResult)}</span>`;
+			const all = el("radar-select-all");
+			const syncSelection = () => {
+				all.checked = available.size > 0 && available.size === radarSelection.size;
+				all.indeterminate = radarSelection.size > 0 && !all.checked;
+				el("radar-selected-count").textContent = tr("已选", "Selected") + " " + radarSelection.size;
+				el("radar-add").disabled = disabled || !radarSelection.size;
+				el("radar-clear").disabled = radarBusy || !radarSelection.size;
+			};
+			syncSelection();
+			const selectAll = checked => {
+				radarSelection.clear();
+				if (checked) for (const base of available) radarSelection.add(base);
+				host.querySelectorAll("[data-radar-select]").forEach(box => { box.checked = checked; });
+				syncSelection();
+			};
+			all.onchange = () => selectAll(all.checked);
+			el("radar-clear").onclick = () => selectAll(false);
+			host.onchange = event => {
+				const base = event.target.dataset.radarSelect;
+				if (!available.has(base)) return;
+				if (event.target.checked) radarSelection.add(base);
+				else radarSelection.delete(base);
+				for (const box of host.querySelectorAll('[data-radar-select="' + base + '"]')) box.checked = event.target.checked;
+				syncSelection();
+			};
 			if (!rows.length) {
 				host.innerHTML = `<div class="equity-empty">${esc(t("当前筛选条件下暂无美股标的"))}</div>`;
 				return;
@@ -1330,11 +1416,12 @@
 						const earnHtml = r.earningsDate
 							? `<span class="equity-badge equity-badge-bad" translate="no">${esc(t("财报日"))} ${esc(r.earningsDate)}</span>`
 							: `<span class="text-dim">--</span>`;
-						const wlHtml = r.inWatchlist
+						const base = radarBase(r);
+						const wlHtml = !base ? "--" : listed.has(base)
 							? `<span class="equity-badge equity-badge-ok">${esc(t("已入白名单"))}</span>`
-							: `<button type="button" class="cyber-btn tokenized-mini-btn" data-radar-allow-base="${esc(r.baseSymbol)}">${esc(t("白名单草稿"))}</button>`;
+							: `<button type="button" class="cyber-btn tokenized-mini-btn" data-radar-allow-base="${base}" ${disabled ? "disabled" : ""}>${esc(t("白名单草稿"))}</button>`;
 						return `<tr class="equity-radar-row-clickable" data-equity-focus-symbol="${esc(r.symbol)}">
-							<td translate="no"><strong>${esc(r.symbol)}</strong></td>
+							<td translate="no">${base && !listed.has(base) ? `<input type="checkbox" aria-label="${base}" data-radar-select="${base}" ${radarSelection.has(base) ? "checked" : ""} ${disabled ? "disabled" : ""}> ` : ""}<strong>${esc(r.symbol)}</strong></td>
 							<td translate="no"><span class="equity-badge equity-badge-info">${esc(r.sectorLabel || "--")}</span></td>
 							<td translate="no">$${esc(fmtPrice(r.lastPrice))} <span class="${chgCls}">${esc(fmtPct(r.changePercent24h))}</span></td>
 							<td translate="no">${esc(fmtCompactUsdt(r.quoteVolume24h))}</td>
@@ -2849,10 +2936,15 @@
 				renderRadar();
 				return;
 			}
+			if (event.target.matches("[data-radar-select]")) return;
+			if (event.target.id === "radar-add") {
+				void addRadarDraft([...radarSelection]);
+				return;
+			}
 			const radarAllowBtn = event.target.closest("[data-radar-allow-base]");
 			if (radarAllowBtn) {
 				event.stopPropagation();
-				openEquityPolicy([radarAllowBtn.dataset.radarAllowBase], { action: "allow", directCatalog: true });
+				void addRadarDraft([radarAllowBtn.dataset.radarAllowBase]);
 				return;
 			}
 			const auditChipBtn = event.target.closest("[data-equity-audit-status]");
@@ -2983,6 +3075,10 @@
 		el("equity-audit-search")?.addEventListener("input", (event) => {
 			state.auditSearch = event.target.value || "";
 			renderAuditWorkspace();
+		});
+		window.addEventListener("quant:equity-policy-saved", () => {
+			radarResult = "";
+			void loadRadar();
 		});
 		el("equity-radar-refresh")?.addEventListener("click", () => void loadRadar());
 		el("equity-radar-search")?.addEventListener("input", (event) => {

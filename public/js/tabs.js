@@ -331,6 +331,7 @@
     }
 
     // Config handlers are loaded only when that view is opened, not on every overview visit.
+    window.loadQuantScannerManager = loadScannerManager;
     window.loadQuantScannerConfig = () => loadScannerManager().then(async scanner => {
         await scanner?.ensureScannerConfigLoaded?.();
         if (scanner?.scannerAdmissionConfigLoaded !== true) throw new Error('原超短线参数未完整加载，请重新进入配置页重试');

@@ -1237,6 +1237,13 @@
   justify-content: center;
   white-space: nowrap;
 }
+#equity-radar-batch[hidden] { display: none; }
+#equity-radar-batch {
+  margin: 10px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#equity-radar-batch [role="status"] { min-width: 0; }
 .equity-radar-search {
   width: 190px;
   max-width: 100%;

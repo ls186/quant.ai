@@ -3008,6 +3008,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const { buildUsEquityMarketRadar } = await import("../services/usEquityRadarService");
 			const report = await buildUsEquityMarketRadar({ db: dbClient });
+			c.header("Cache-Control", "no-store");
+			if (!requireDashboardAuth(c).ok) delete report.policyScope;
 			return c.json({ success: true, ...report });
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e) }, 500);

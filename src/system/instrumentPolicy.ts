@@ -40,11 +40,12 @@ function normalizeLegacyCsv(raw: string): string[] {
   return out.slice(0, 2000);
 }
 
-function normalizeList(items: unknown): string[] {
+function normalizeList(items: unknown, equityAllowlist = false): string[] {
   if (!Array.isArray(items) || items.length > 2000) throw Error("名单格式或长度无效");
   return [...new Set(items.map(s => {
     if (typeof s !== "string") throw Error("标的格式无效");
-    const base = policySymbol(s);
+    // Accept explicit equity perpetual aliases without stripping punctuation from unrelated contracts.
+    const base = policySymbol(equityAllowlist ? s.trim().replace(/[-_]PERP$/i,"") : s);
     if (!/^[A-Z0-9]{1,40}$/.test(base)) throw Error("无效标的 " + s);
     return base;
   }))];
@@ -56,7 +57,7 @@ function validate(p: Policy): Policy {
   else if(observationKeys.some(key=>Object.hasOwn(p,key))) throw Error("asset_mismatch");
   if (!["normal","manage_only"].includes(p.entryMode) || !["whitelist","blacklist"].includes(p.rangeMode))
     throw Error("交易状态或范围无效");
-  for (const key of lists) p[key] = normalizeList(p[key]);
+  for (const key of lists) p[key] = normalizeList(p[key], p.assetClass === equity && key === "allowedSymbols");
   if (p.assetClass === equity && (p.rangeMode !== "whitelist" || p.anchorSymbols.length))
     throw Error("美股只支持固定交易范围");
   if (p.rangeMode === "whitelist" && !p.allowedSymbols.length && p.entryMode === "normal")
@@ -200,7 +201,7 @@ export async function policyStatus(asset: PolicyAsset, paper = false) {
   const catalog = await directory(policy);
   const temporary=asset==="crypto_perp"?temporaryRestrictions():[];
   const suspended=new Set(temporary.map(r=>r.symbol));
-  return {policy,sources,temporary,catalogState:catalog.status,effective:effective(policy,catalog.symbols).filter(s=>!suspended.has(s))};
+  return {policy,sources,temporary,...(asset === equity ? {verifiedSymbols:catalog.symbols} : {}),catalogState:catalog.status,effective:effective(policy,catalog.symbols).filter(s=>!suspended.has(s))};
 }
 
 async function impact(p: Policy, old: Policy) {
@@ -227,11 +228,15 @@ async function impact(p: Policy, old: Policy) {
   return {affectedPositions:positions.sort(),affectedOrders:[...new Set([...resting,...pending])].sort()};
 }
 
-type Draft = Partial<Omit<Policy,"recommendation">> & {recommendation?:Partial<EquityPreferences["recommendation"]>} & Pick<Policy,"assetClass"|"scope"|"revision">;
+type Draft = Partial<Omit<Policy,"recommendation">> & {expectedLegacyAllowlist?:string[], recommendation?:Partial<EquityPreferences["recommendation"]>} & Pick<Policy,"assetClass"|"scope"|"revision">;
 async function compare(draft: Draft) {
   const paper = draft.assetClass === "crypto_perp" && draft.scope?.endsWith(":paper");
   const old = await readPolicy(draft.assetClass, paper ? "paper" : undefined);
   if (old.scope !== draft.scope || old.revision !== draft.revision) throw new PolicyConflict("环境或配置已变化，请重新读取");
+  // Legacy watchlist edits do not increment revision until the first policy save.
+  if (old.assetClass === equity && !old.revision && draft.expectedLegacyAllowlist !== undefined &&
+      JSON.stringify(old.allowedSymbols) !== JSON.stringify(draft.expectedLegacyAllowlist))
+    throw new PolicyConflict("原白名单已变化，请重新读取");
   const p = {...old};
   for (const k of [...lists,...observationKeys,"entryMode","rangeMode"] as const) {
     if (Object.hasOwn(draft,k)) Object.assign(p,{[k]:draft[k]});
