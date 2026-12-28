@@ -1304,11 +1304,12 @@
 			'Allowlist draft · Added ' + added + ' · Skipped duplicates ' + skipped + ' · Failed ' + failed);
 		try {
 			const scanner = await window.loadQuantScannerManager();
-			const { added, skipped, failed, deniedRows, unverified, overLimit } =
+			const { added, skipped, failed, deniedRows, unverified, overLimit, ambiguous } =
 				await scanner.appendRadarDraft(scope, symbols, () => scope === state.radar?.policyScope);
 			if (scope !== state.radar?.policyScope) return;
 			for (const symbol of symbols) if (!failed.includes(symbol)) radarSelection.delete(symbol);
 			radarResult = summary(added.length, skipped, failed.length);
+			if (ambiguous.length) radarResult += tr(" · 合约标识有歧义 ", " · Ambiguous contract ") + ambiguous.map(base => base + "USDT").join(", ");
 			if (deniedRows.length) radarResult += tr(" · 禁止开仓 ", " · Denied ") + deniedRows.join(", ");
 			if (unverified.length) radarResult += tr(" · 未核验 ", " · Unverified ") + unverified.join(", ");
 			if (overLimit.length) radarResult += tr(" · 超出 2000 项上限 ", " · Over 2000 limit ") + overLimit.join(", ");

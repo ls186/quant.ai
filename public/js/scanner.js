@@ -5652,7 +5652,11 @@ class ScannerManager {
 			...(payload ? { method: 'POST', body: JSON.stringify(payload) } : {}),
 		});
 		const data = await res.json();
-		if (!res.ok || !data.success) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+		if (!res.ok || !data.success) {
+			const error = new Error(data.error || data.message || `HTTP ${res.status}`);
+			error.status = res.status;
+			throw error;
+		}
 		return data;
 	}
 
@@ -5660,7 +5664,9 @@ class ScannerManager {
 	equityAllowlist(values) {
 		return [...new Set(values.map(value => {
 			const token = value.trim().toUpperCase();
+			if (token.endsWith('USDT') && this._symbolFilterConfig?.verifiedSymbols?.includes(token)) return token;
 			const base = token.replace(/[-_]PERP$/, '').replace(/[-_]?USDT(?:-SWAP)?$/, '');
+			if (base.endsWith('USDT')) return token;
 			return /^[A-Z0-9]{1,40}$/.test(base) ? base : token;
 		}))];
 	}
@@ -5689,12 +5695,17 @@ class ScannerManager {
 		const allowed = draft.allowedSymbols ?? p.allowedSymbols;
 		// A deliberate draft removal must not be undone by importing a stale radar row.
 		const seen = new Set([...p.allowedSymbols, ...allowed]);
-		const denied = new Set([...p.deniedSymbols, ...(draft.deniedSymbols || [])].map(s => s.replace(/[-_]?USDT(?:-SWAP)?$/, '')));
+		const denied = new Set([...p.deniedSymbols, ...this.equityAllowlist(draft.deniedSymbols || [])]);
 		const verified = new Set(data.verifiedSymbols);
-		const added = [], failed = [], deniedRows = [], unverified = [], overLimit = [];
+		const added = [], failed = [], deniedRows = [], unverified = [], overLimit = [], ambiguous = [];
 		let skipped = 0;
-		for (const symbol of symbols) {
-			const [base] = this.equityAllowlist([symbol]);
+		// The radar already supplies verified bases. Never interpret them as contract aliases.
+		for (const base of symbols) {
+			if (/(?:USDT|PERP)$/.test(base)) {
+				ambiguous.push(base);
+				failed.push(base);
+				continue;
+			}
 			if (seen.has(base)) { skipped++; continue; }
 			seen.add(base);
 			if (!verified.has(base)) unverified.push(base);
@@ -5715,14 +5726,28 @@ class ScannerManager {
 			this._symbolFilterLoaded = true;
 			this.appendDraft('symbol-whitelist', added);
 		}
-		return { added, failed, skipped, deniedRows, unverified, overLimit };
+		return { added, failed, skipped, deniedRows, unverified, overLimit, ambiguous };
 	}
 
 	async loadSymbolFilter(assetClass, afterSave = false) {
 		const panel = document.getElementById('global-symbol-filter-panel');
 		if (!panel || (this._savingSymbolFilter && !afterSave)) return false;
+		const previous = this._symbolFilterConfig?.policy;
+		let additions;
+		// Only an explicit reload after conflict may rebase a purely additive draft.
+		if (!assetClass && !afterSave && previous && previous === this._equityConflict &&
+			!panel.pendingObservations?.length && window.monitor?.isConfigEditable && !window.monitor.configLocked) {
+			const changes = this.symbolFilterChanges();
+			if (Object.keys(changes).length === 1 && changes.allowedSymbols &&
+				previous.allowedSymbols.every(s => changes.allowedSymbols.includes(s))) {
+				additions = changes.allowedSymbols.filter(s => !previous.allowedSymbols.includes(s));
+				const detail = document.createElement('div');
+				detail.textContent = '保留以下新增项并合入最新白名单草稿，仍需预览并确认保存。' + additions.join(', ');
+				if (!await this.confirmPolicyAction('重新读取并合并新增项？', detail, '合并草稿', true)) return false;
+			}
+		}
 		assetClass ||= panel.dataset.asset || 'crypto_perp';
-		if (!afterSave && this.hasSymbolFilterChanges() && !await this.confirmDiscardPolicy()) {
+		if (!afterSave && !additions && this.hasSymbolFilterChanges() && !await this.confirmDiscardPolicy()) {
 			panel.dataset.asset = this._symbolFilterConfig.policy.scope.endsWith(':paper') ? 'paper' : this._symbolFilterConfig.policy.assetClass;
 			panel.pendingObservations = [];
 			panel.pendingTarget = null;
@@ -5740,11 +5765,22 @@ class ScannerManager {
 			if (request !== this._policyRequest) return false;
 			const p = data.policy;
 			if (p.assetClass !== (assetClass === 'paper' ? 'crypto_perp' : assetClass)) throw new Error('asset_mismatch');
+			if (additions) {
+				if (p.scope !== previous.scope || p.assetClass !== previous.assetClass ||
+					!window.monitor?.isConfigEditable || window.monitor.configLocked ||
+					data.catalogState !== 'available' || additions.some(s => !data.verifiedSymbols?.includes(s) ||
+						p.deniedSymbols.includes(s) || /(?:USDT|PERP)$/.test(s)) ||
+					new Set([...p.allowedSymbols, ...additions]).size > 2000) {
+					throw Error('无法安全合并，请核对账户、合约、禁止名单与数量上限');
+				}
+			}
+			this._equityConflict = null;
 			panel.dataset.asset = assetClass;
 			this._symbolFilterConfig = {
 				...scanner?.config, ...data, mode: p.rangeMode, whitelist: p.allowedSymbols, blacklist: p.deniedSymbols,
 			};
 			this.renderSymbolFilter(this._symbolFilterConfig);
+			if (additions) this.appendDraft('symbol-whitelist', additions);
 			if (!crypto && panel.pendingObservations?.length) {
 				const target = panel.pendingTarget;
 				if (
@@ -6274,9 +6310,6 @@ class ScannerManager {
 		const policy = this._symbolFilterConfig?.policy;
 		if (!policy) return false;
 		const draft = { ...policy, ...this.symbolFilterChanges() };
-		if (policy.assetClass === 'tokenized_equity_derivative' && !policy.revision) {
-			draft.expectedLegacyAllowlist = policy.allowedSymbols;
-		}
 		if (draft.entryMode === 'normal' && draft.rangeMode === 'whitelist' && !draft.allowedSymbols.length) {
 			this.showToast('CONFIG', '请填写至少一个品种，或选择暂停开仓。', 'warning');
 			document.getElementById('symbol-whitelist')?.focus();
@@ -6310,6 +6343,7 @@ class ScannerManager {
 			this.showToast('CONFIG', '标的准入已保存', 'success');
 			return true;
 		} catch (error) {
+			if (error.status === 409 && policy.assetClass === 'tokenized_equity_derivative') this._equityConflict = policy;
 			this.showToast('CONFIG', error.message + ' · 请重新读取并预览', 'error');
 			return false;
 		} finally {

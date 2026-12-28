@@ -158,8 +158,10 @@ try {
 	await page.click("#equity-radar-refresh");
 	await page.waitForFunction(() => document.querySelectorAll("[data-radar-select]").length === 1);
 	assert.equal(await page.getAttribute("[data-radar-select]", "data-radar-select"), "TSLA");
+	assert.deepEqual(await page.evaluate(() => window.scannerManager.equityAllowlist(
+		[" aapl_usdt ", "AAPL-USDT-SWAP", "spy", "SPY_PERP"])), ["AAPL", "SPY"]);
 	const duplicates = await page.evaluate(scope => window.scannerManager.appendRadarDraft(
-		scope, [" aapl_usdt ", "AAPL-USDT-SWAP", "spy", "NOTVERIFIED"], () => true), scope);
+		scope, ["AAPL", "AAPL", "SPY", "NOTVERIFIED"], () => true), scope);
 	assert.equal(duplicates.skipped, 3);
 	assert.deepEqual(duplicates.unverified, ["NOTVERIFIED"]);
 	assert.deepEqual(duplicates.added, []);

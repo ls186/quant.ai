@@ -497,10 +497,6 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 		),
 		false,
 	);
-	let watchlistRaw = await getRuntimeString(
-		"TOKENIZED_STOCK_CONTRACT_WATCHLIST",
-		process.env.TOKENIZED_STOCK_CONTRACT_WATCHLIST || "",
-	);
 	const executionMode = parseExecutionMode(
 		await getRuntimeString(
 			"TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE",
@@ -509,7 +505,6 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 	);
 	const {readPolicy} = await import("../system/instrumentPolicy");
 	const policy = await readPolicy("tokenized_equity_derivative", executionMode);
-	if (policy.revision || policy.entryMode === "manage_only") watchlistRaw = policy.allowedSymbols.join(",");
 	const liveEnabled = parseBoolean(
 		await getRuntimeString(
 			"TOKENIZED_STOCK_CONTRACT_LIVE_ENABLED",
@@ -519,7 +514,8 @@ export async function getTokenizedStockContractSettings(): Promise<TokenizedStoc
 	);
 	return {
 		enabled,
-		watchlist: parseTokenizedStockContractWatchlist(watchlistRaw),
+		// The policy read includes the current legacy CSV before first migration.
+		watchlist: policy.allowedSymbols.map(base => normalizeTokenizedStockContract(base + "_USDT")),
 		executionMode,
 		budgetUsdt: Math.max(
 			0,

@@ -2,7 +2,7 @@ import {policySymbol, temporaryRestrictions,temporarilyUnavailable} from "./inst
 export {policySymbol} from "./instrumentAvailability";
 import { preferences, type EquityPreferences } from "../marketDiscovery/equityPreferences";
 import { advanceRiskConfigRevision } from "../quant/riskConfigRevision";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createClient } from "../database/runtimeClient";
 import { quantEnvironment } from "../quant/environment";
 import { getRuntimeString } from "../utils/runtimeConfig";
@@ -14,6 +14,7 @@ type Policy = Partial<EquityPreferences> & {
   assetClass: PolicyAsset;
   scope: string;
   revision: number;
+  legacyWatchlistVersion?: string;
   entryMode: "normal" | "manage_only";
   rangeMode: "whitelist" | "blacklist";
   allowedSymbols: string[];
@@ -40,24 +41,34 @@ function normalizeLegacyCsv(raw: string): string[] {
   return out.slice(0, 2000);
 }
 
-function normalizeList(items: unknown, equityAllowlist = false): string[] {
+// Policy rows contain bases. Only ingress accepts aliases, and only one quote
+// may be removed. A base ending in USDT would change identity on a second parse.
+function equityBase(value: string, stored: boolean): string {
+  const token = value.trim().toUpperCase();
+  const base = stored ? token : policySymbol(token.replace(/[-_]PERP$/, ""));
+  if (!/^[A-Z0-9]{1,40}$/.test(base) || /(?:USDT|PERP)$/.test(base))
+    throw Error("无法无损识别美股标的 " + value);
+  return base;
+}
+
+function normalizeList(items: unknown, equitySymbols = false, stored = false): string[] {
   if (!Array.isArray(items) || items.length > 2000) throw Error("名单格式或长度无效");
   return [...new Set(items.map(s => {
     if (typeof s !== "string") throw Error("标的格式无效");
-    // Accept explicit equity perpetual aliases without stripping punctuation from unrelated contracts.
-    const base = policySymbol(equityAllowlist ? s.trim().replace(/[-_]PERP$/i,"") : s);
+    if (equitySymbols) return equityBase(s, stored);
+    const base = policySymbol(s);
     if (!/^[A-Z0-9]{1,40}$/.test(base)) throw Error("无效标的 " + s);
     return base;
   }))];
 }
 
 const observationKeys=["equityDiscoveryMode","equityObserveScope","recommendation"] as const;
-function validate(p: Policy): Policy {
+function validate(p: Policy, stored = false): Policy {
   if(p.assetClass===equity) Object.assign(p,preferences(p));
   else if(observationKeys.some(key=>Object.hasOwn(p,key))) throw Error("asset_mismatch");
   if (!["normal","manage_only"].includes(p.entryMode) || !["whitelist","blacklist"].includes(p.rangeMode))
     throw Error("交易状态或范围无效");
-  for (const key of lists) p[key] = normalizeList(p[key], p.assetClass === equity && key === "allowedSymbols");
+  for (const key of lists) p[key] = normalizeList(p[key], p.assetClass === equity, stored);
   if (p.assetClass === equity && (p.rangeMode !== "whitelist" || p.anchorSymbols.length))
     throw Error("美股只支持固定交易范围");
   if (p.rangeMode === "whitelist" && !p.allowedSymbols.length && p.entryMode === "normal")
@@ -127,7 +138,7 @@ export async function loadPolicy(reader:Pick<typeof db,"execute">,asset:PolicyAs
     const p = JSON.parse(values.get(key)!) as Policy;
     if (p.scope !== scope || p.assetClass !== asset || !Number.isSafeInteger(p.revision) || p.revision < 1)
       throw Error("标的准入配置损坏");
-    return validate(p);
+    return validate(p, true);
   }
   const origin = values.get("instrument-origin:"+asset);
   if (origin === scope) values.delete("migrated");
@@ -135,10 +146,20 @@ export async function loadPolicy(reader:Pick<typeof db,"execute">,asset:PolicyAs
   const get = (k: string, fallback = "") => values.get("runtime:" + k) ?? process.env[k] ?? fallback;
   const csv = (s: string) => normalizeLegacyCsv(s);
   const stock = asset === equity;
-  const allowed = values.has("migrated") ? [] : csv(stock ? get("TOKENIZED_STOCK_CONTRACT_WATCHLIST") :
-    get("TRADING_SYMBOLS","BTC,ETH,SOL,XRP,DOGE,BCH"));
+  const legacy = stock && !values.has("migrated") ? get("TOKENIZED_STOCK_CONTRACT_WATCHLIST") : "";
+  const legacyWatchlistVersion = stock ? createHash("sha256").update(legacy).digest("hex") : undefined;
+  let allowed: string[];
+  if (stock) {
+    try {
+      allowed = normalizeList(legacy.split(/[,，;\s]+/).filter(Boolean), true);
+    } catch (error) {
+      throw new PolicyConflict("原白名单无法无损迁移，请核对旧配置：" + String(error));
+    }
+  } else {
+    allowed = values.has("migrated") ? [] : csv(get("TRADING_SYMBOLS","BTC,ETH,SOL,XRP,DOGE,BCH"));
+  }
   const dynamic = !stock && !values.has("migrated") && get("SYMBOL_FILTER_MODE") === "blacklist";
-  return { ...(stock?preferences({}):{}),scope, revision:0, assetClass:asset, entryMode: allowed.length || dynamic ? "normal" : "manage_only",
+  return { ...(stock?{...preferences({}),legacyWatchlistVersion}:{}),scope, revision:0, assetClass:asset, entryMode: allowed.length || dynamic ? "normal" : "manage_only",
     rangeMode: dynamic ? "blacklist" : "whitelist", allowedSymbols:allowed,
     deniedSymbols:stock ? [] : csv(get("SYMBOL_BLACKLIST")), observedSymbols:[], anchorSymbols:stock ? [] : [...allowed] };
 }
@@ -228,14 +249,14 @@ async function impact(p: Policy, old: Policy) {
   return {affectedPositions:positions.sort(),affectedOrders:[...new Set([...resting,...pending])].sort()};
 }
 
-type Draft = Partial<Omit<Policy,"recommendation">> & {expectedLegacyAllowlist?:string[], recommendation?:Partial<EquityPreferences["recommendation"]>} & Pick<Policy,"assetClass"|"scope"|"revision">;
+type Draft = Partial<Omit<Policy,"recommendation">> & {recommendation?:Partial<EquityPreferences["recommendation"]>} & Pick<Policy,"assetClass"|"scope"|"revision">;
 async function compare(draft: Draft) {
   const paper = draft.assetClass === "crypto_perp" && draft.scope?.endsWith(":paper");
   const old = await readPolicy(draft.assetClass, paper ? "paper" : undefined);
   if (old.scope !== draft.scope || old.revision !== draft.revision) throw new PolicyConflict("环境或配置已变化，请重新读取");
   // Legacy watchlist edits do not increment revision until the first policy save.
-  if (old.assetClass === equity && !old.revision && draft.expectedLegacyAllowlist !== undefined &&
-      JSON.stringify(old.allowedSymbols) !== JSON.stringify(draft.expectedLegacyAllowlist))
+  if (old.assetClass === equity && !old.revision && Object.hasOwn(draft,"allowedSymbols") &&
+      draft.legacyWatchlistVersion !== old.legacyWatchlistVersion)
     throw new PolicyConflict("原白名单已变化，请重新读取");
   const p = {...old};
   for (const k of [...lists,...observationKeys,"entryMode","rangeMode"] as const) {
@@ -245,6 +266,14 @@ async function compare(draft: Draft) {
     p.recommendation={...old.recommendation!,...draft.recommendation};
   validate(p);
   const catalog = await directory(p);
+  if (p.assetClass === equity) {
+    // A bare token may name both a contract and another verified base.
+    for (const key of lists) for (const value of draft[key] ?? []) {
+      const token = value.trim().toUpperCase();
+      if (token.endsWith("USDT") && catalog.symbols.includes(token))
+        throw Error("美股合约标识有歧义，请使用明确的基础代码：" + token);
+    }
+  }
   const before = effective(old,catalog.symbols);
   const after = effective(p,catalog.symbols);
   const added = after.filter(s=>!before.includes(s));
@@ -285,7 +314,8 @@ export async function applyPolicy(input:{previewId:string,expectedRevision:numbe
   if (JSON.stringify(await compare(view.policy)) !== JSON.stringify(saved.snapshot))
     throw new PolicyConflict("目录、名单或订单状态已变化，请重新预览");
   const policy = {...view.policy,revision:old.revision+1};
-  // Close the first-migration race with a legacy deny added after preview.
+  delete policy.legacyWatchlistVersion;
+  // Re-read in the write transaction, including the raw legacy CSV version.
   const tx=await db.transaction("write");
   try {
     const current = await loadPolicy(tx,old.assetClass,old.scope.endsWith(":paper") ? "paper" : undefined);

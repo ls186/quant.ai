@@ -15,7 +15,16 @@ const {bindLegacyPolicyScopes}=await import("../../src/system/instrumentPolicy")
 await bindLegacyPolicyScopes();
 const legacy = await readPolicy("tokenized_equity_derivative");
 await db.execute("INSERT INTO system_config(key,value) VALUES('runtime:TOKENIZED_STOCK_CONTRACT_WATCHLIST','SPY')");
-await assert.rejects(previewPolicy({...legacy,expectedLegacyAllowlist:legacy.allowedSymbols,allowedSymbols:["AMD"]}), /原白名单已变化/);
+await assert.rejects(previewPolicy({...legacy,allowedSymbols:["AMD"]}), /原白名单已变化/);
+const updateLegacy = (raw:string) => db.execute({
+  sql:"UPDATE system_config SET value=? WHERE key='runtime:TOKENIZED_STOCK_CONTRACT_WATCHLIST'", args:[raw],
+});
+await updateLegacy("NVDA, spy_perp, SPY-USDT-SWAP,spy_USDT,SPY-PERP");
+assert.deepEqual((await readPolicy(legacy.assetClass)).allowedSymbols,["NVDA","SPY"]);
+for (const raw of ["NVDA,INVALID@TOKEN","NVDA,AMDUSDTUSDT",Array(2001).fill("AMD").join(",")]) {
+  await updateLegacy(raw);
+  await assert.rejects(readPolicy(legacy.assetClass), /原白名单无法无损迁移/);
+}
 await db.execute("DELETE FROM system_config WHERE key='runtime:TOKENIZED_STOCK_CONTRACT_WATCHLIST'");
 process.env.TRADING_ACCOUNT_ID="other";
 assert.equal((await readPolicy("crypto_perp")).entryMode,"manage_only");
