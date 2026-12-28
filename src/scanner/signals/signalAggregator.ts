@@ -13,7 +13,7 @@ import { scannerEntry, applyEntryCap } from "../utils/scannerEntry";
 import { shadowEvidenceScore } from '../utils/shadowEvidenceScore';
 import { marketRiskLabels } from '../utils/marketRiskLabels';
 import { independentTriggers } from '../utils/independentTriggers';
-import { directionalEvidence, directionalEvidenceV2, withMaAlignmentAsBackground } from "../utils/signalEvidence";
+import { directionalEvidence, directionalEvidenceV2, evidenceDirection, withMaAlignmentAsBackground } from "../utils/signalEvidence";
 /**
  * quant.ai - 信号聚合器
  * 将信号候选转换为最终信号，集成冲突检测和分层评分
@@ -353,21 +353,44 @@ export class SignalAggregator {
       // Only for major crypto symbols with confirmed strong-trend MA alignment (>=80) + breakout/trend structure
       // and RSI still inside the relaxed 85/15 strong-trend ceiling, downgrade opposing rsi_extreme from a hard
       // direction conflict so downstream antiChase & forward evaluation can judge it cleanly.
+      // When SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY=true stripped ma_alignment solely because rsi_extreme opposed
+      // the primary trigger(s), restore same-direction ma_alignment from observedCandidate ONLY for this buffer check.
+      const bufferStructure = (() => {
+        if (
+          !maAlignmentBackgroundOnly ||
+          !evidence.conflict ||
+          originalCandidate.marketData.assetClass === "tokenized_equity_spot" ||
+          getSymbolTier(originalCandidate.symbol) !== "major"
+        ) {
+          return structure;
+        }
+        const nonRsiNonMa = observedCandidate.filterResults.filter(
+          (r) => r.filterId !== "ma_alignment" && r.filterId !== "rsi_extreme",
+        );
+        const nonRsiEvidence = directionalEvidence(nonRsiNonMa);
+        if (nonRsiEvidence.conflict || !nonRsiEvidence.direction) {
+          return structure;
+        }
+        const restoredResults = observedCandidate.filterResults.filter(
+          (r) => r.filterId !== "ma_alignment" || evidenceDirection(r) === nonRsiEvidence.direction,
+        );
+        return structureEntry({ ...observedCandidate, filterResults: restoredResults });
+      })();
       const majorTrendRsiBuffer = (() => {
         if (
           !evidence.conflict ||
-          !structure?.rule?.conflict ||
-          !structure.rule.eligible ||
-          !structure.rule.side ||
+          !bufferStructure?.rule?.conflict ||
+          !bufferStructure.rule.eligible ||
+          !bufferStructure.rule.side ||
           originalCandidate.marketData.assetClass === "tokenized_equity_spot" ||
           getSymbolTier(originalCandidate.symbol) !== "major"
         ) {
           return null;
         }
-        const side = structure.rule.side;
-        const qualified = structure.rule.qualified || [];
+        const side = bufferStructure.rule.side;
+        const qualified = bufferStructure.rule.qualified || [];
         if (!qualified.includes("breakout") && !qualified.includes("trend")) return null;
-        const maRes = structure.evidence.usable.find((r) => r.filterId === "ma_alignment");
+        const maRes = bufferStructure.evidence.usable.find((r) => r.filterId === "ma_alignment");
         const maScore = Number(maRes?.score ?? 0);
         if (!maRes || maScore < 80 || directionFromFilterMetadata("ma_alignment", maRes.metadata) !== side) {
           return null;
@@ -381,8 +404,15 @@ export class SignalAggregator {
         if (side === "short" && rsiVal < relaxedMin) return null;
         return { applied: true, side, rsi: rsiVal, maScore, relaxedMax, relaxedMin };
       })();
+      const activeStructure = majorTrendRsiBuffer ? bufferStructure : structure;
       if (majorTrendRsiBuffer) {
         shadowRules.majorTrendRsiBuffer = majorTrendRsiBuffer;
+        if (activeStructure) {
+          shadowRules.structureEntry = {
+            ...activeStructure.rule,
+            indicatorsReady: projectIndicatorCandidate(originalCandidate, originalCandidate.timestamp).status === "ready",
+          };
+        }
       }
       if (!evidence.eligible && !majorTrendRsiBuffer) {
         trace.finish("reject", evidence.conflict ? "opposing_direction_evidence" : "insufficient_direction_evidence");
@@ -396,15 +426,15 @@ export class SignalAggregator {
           metadata: { gateShadow, v2:v2Summary, long: legacyEvidence.long.map(r => r.filterId), short: legacyEvidence.short.map(r => r.filterId), neutral: legacyEvidence.neutral.map(r => r.filterId) } });
         continue;
       }
-      if (structure && (!structure.rule.eligible || (structure.rule.conflict && !majorTrendRsiBuffer))) {
+      if (activeStructure && (!activeStructure.rule.eligible || (activeStructure.rule.conflict && !majorTrendRsiBuffer))) {
         trace.finish("reject", "structure_unconfirmed");
         void recordScannerGateEvent({stage:"aggregator", gateId:"structure_entry", action:"block",
           reasonCode:"structure_unconfirmed", riskFamilies:["signal_quality"], symbol:originalCandidate.symbol,
-          signalId:observationSignalId,side:structure.rule.side,metadata:{gateShadow}});
+          signalId:observationSignalId,side:activeStructure.rule.side,metadata:{gateShadow}});
         continue;
       }
       trace.finish("pass");
-      const candidate = { ...originalCandidate, filterResults: structure?.evidence.usable ?? evidence.usable };
+      const candidate = { ...originalCandidate, filterResults: activeStructure?.evidence.usable ?? evidence.usable };
       const filterIds = candidate.filterResults.map((r) => r.filterId!);
 
       // 冲突检测
@@ -719,7 +749,7 @@ export class SignalAggregator {
       // Retain the observation and the original decision, even when entry is unsafe.
       if (forwardEvaluation && entry) {
         forwardEvaluation.scannerEntry = entry;
-        forwardEvaluation.structureEntry = structure?.rule;
+        forwardEvaluation.structureEntry = activeStructure?.rule;
       }
       const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
       let projection = projectIndicatorCandidate(candidate, Date.now());
@@ -745,7 +775,7 @@ export class SignalAggregator {
               score = entry.score;
               if (forwardEvaluation) {
                 forwardEvaluation.scannerEntry = entry;
-                forwardEvaluation.structureEntry = structure?.rule;
+                forwardEvaluation.structureEntry = activeStructure?.rule;
               }
             }
             incMetric("signals:indicator_on_demand_recovered", 1);
@@ -876,7 +906,7 @@ export class SignalAggregator {
           trigger_price: triggerPrice,
           direction: aggregatedDirection || undefined,
           scannerEntry: entry,
-          structureEntry: structure?.rule,
+          structureEntry: activeStructure?.rule,
           _antiChase: antiChase.reasons.length ? { reasons: antiChase.reasons } : undefined,
         }, aggregatedDirection);
       } catch {}

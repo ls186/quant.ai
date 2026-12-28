@@ -13,6 +13,7 @@ const MAJOR_COINS = new Set([
 	"LINK",
 	"DOT",
 	"MATIC",
+	"POL",
 	"LTC",
 	"BCH",
 	"SHIB",
@@ -70,6 +71,19 @@ const MEDIUM_COINS = new Set([
 	"FET",
 	"AGIX",
 	"OCEAN",
+	"TAO",
+	"STRK",
+	"ENA",
+	"XMR",
+	"HBAR",
+	"ICP",
+	"ONDO",
+	"PENDLE",
+	"ORDI",
+	"DYDX",
+	"GRT",
+	"VET",
+	"ALGO",
 ]);
 
 export function normalizeSymbolBase(symbol: string): string {

@@ -13,6 +13,9 @@ const { SignalScorer } = await import("../../src/scanner/signals/signalScorer");
 const { SignalDeduplicator } = await import("../../src/scanner/signals/signalDeduplicator");
 const { scannerWindowAt } = await import("../../src/backtesting/intelligentBacktest");
 const { bindIndicatorSource } = await import("../../src/scanner/utils/indicatorComparison");
+const { getSymbolTier, getMarketCapFactor } = await import("../../src/scanner/utils/symbolTier");
+const { scoreReachability } = await import("../../src/scanner/utils/scoreReachability");
+const { compactGateMetadataForStorage } = await import("../../src/scanner/utils/gateEvents");
 type SignalCandidate = import("../../src/scanner/types").SignalCandidate;
 
 const now = Date.UTC(2026, 11, 25, 10, 0, 0);
@@ -282,6 +285,99 @@ function makeSnapshotInput(markets: ReturnType<typeof makeMarket>[], allowed: st
 	// 3. Small-cap altcoin HEI_USDT with identical RSI 76.5 -> STILL BLOCKED (preserves g2_rsi_conflict_v1 altcoin guard)!
 	const altBlocked = await aggregator.generateSignals([makeCandidate("HEI_USDT", 76.5)]);
 	assert.equal(altBlocked.length, 0, "Expected small-cap altcoin HEI_USDT RSI 76.5 to remain strictly blocked");
+
+	// 4. Live config parity: SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY=true MUST NOT disable majorTrendRsiBuffer!
+	const prevBgOnly = process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY;
+	process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY = "true";
+	const bgDeduplicator = new SignalDeduplicator({ cooldownMs: 0 });
+	bgDeduplicator.stop();
+	const bgAggregator = new SignalAggregator(new SignalScorer(), bgDeduplicator, {
+		minGrade: "A",
+		enableForwardEvaluation: false,
+		enableLayeredScoring: true,
+		enableConflictDetection: true,
+		enableSVeto: false,
+	});
+	try {
+		const bgEthSignals = await bgAggregator.generateSignals([makeCandidate("ETH_USDT", 76.5)]);
+		assert.equal(bgEthSignals.length, 1, "Expected major ETH_USDT RSI 76.5 to pass buffer when MA_ALIGNMENT_BACKGROUND_ONLY=true");
+		assert.equal(bgEthSignals[0].direction, "long");
+		assert.equal((bgEthSignals[0].metadata?.gateShadow as any)?.rules?.majorTrendRsiBuffer?.applied, true);
+		assert.equal((bgEthSignals[0].metadata?.structureEntry as any)?.family, "breakout");
+
+		// 4b. Extreme RSI 87 (>85) STILL blocked under MA_ALIGNMENT_BACKGROUND_ONLY=true
+		const bgEthExtreme = await bgAggregator.generateSignals([makeCandidate("BTC_USDT", 87.0)]);
+		assert.equal(bgEthExtreme.length, 0, "Expected major BTC_USDT RSI 87 to stay blocked under MA_ALIGNMENT_BACKGROUND_ONLY=true");
+
+		// 4c. Small-cap HEI_USDT STILL strictly blocked under MA_ALIGNMENT_BACKGROUND_ONLY=true
+		const bgAltBlocked = await bgAggregator.generateSignals([makeCandidate("HEI_USDT", 76.5)]);
+		assert.equal(bgAltBlocked.length, 0, "Expected small-cap HEI_USDT to stay blocked under MA_ALIGNMENT_BACKGROUND_ONLY=true");
+
+		// 4d. Opposing MA alignment (short MA vs long breakout) MUST NOT trigger buffer
+		const opposingMa = makeCandidate("SOL_USDT", 76.5);
+		opposingMa.filterResults[1] = {
+			...opposingMa.filterResults[1],
+			metadata: { direction: "short" },
+		};
+		assert.equal((await bgAggregator.generateSignals([opposingMa])).length, 0, "Expected opposing MA alignment to stay blocked");
+
+		// 4e. MA alignment + RSI ONLY (no primary breakout/trend trigger) MUST NOT originate a signal
+		const maOnly = makeCandidate("SOL_USDT", 76.5);
+		maOnly.filterResults = maOnly.filterResults.filter((r) => r.filterId !== "breakout");
+		assert.equal((await bgAggregator.generateSignals([maOnly])).length, 0, "Expected MA-only without trigger to stay blocked");
+
+		// 4f. Non-RSI trigger conflict (breakout long vs divergence short) MUST NOT be bypassed by RSI buffer
+		const nonRsiConflict = makeCandidate("SOL_USDT", 76.5);
+		nonRsiConflict.filterResults.push({
+			filterId: "divergence",
+			matched: true,
+			score: 88,
+			filterWeight: 1.0,
+			reason: "顶背离",
+			metadata: { direction: "short" },
+		});
+		assert.equal((await bgAggregator.generateSignals([nonRsiConflict])).length, 0, "Expected non-RSI trigger conflict to stay blocked");
+	} finally {
+		if (prevBgOnly === undefined) delete process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY;
+		else process.env.SCANNER_MA_ALIGNMENT_BACKGROUND_ONLY = prevBgOnly;
+	}
+
+	// 5. Compact gate metadata preserves majorTrendRsiBuffer observability field when present
+	const compacted = compactGateMetadataForStorage({
+		stage: "aggregator",
+		gateId: "min_grade_gate",
+		action: "block",
+		reasonCode: "below_aggregator_min_grade",
+		symbol: "ETH_USDT",
+		metadata: {
+			gateShadow: {
+				price: 1620,
+				observedAt: scanNow,
+				rules: {
+					structureEntry: { family: "breakout", side: "long", eligible: true, conflict: true, extra: "drop" },
+					majorTrendRsiBuffer: { applied: true, side: "long", rsi: 76.5, maScore: 92, relaxedMax: 85, relaxedMin: 15 },
+				},
+			},
+		},
+	}) as any;
+	assert.deepEqual(compacted?.gateShadow?.rules?.majorTrendRsiBuffer, {
+		applied: true,
+		side: "long",
+		rsi: 76.5,
+		maScore: 92,
+	});
+
+	// 6. Symbol tier & A-grade reachability calibration
+	assert.equal(getSymbolTier("POL_USDT"), "major");
+	assert.equal(getMarketCapFactor("POL_USDT"), 1);
+	for (const sym of ["TAO_USDT", "STRK_USDT", "ENA_USDT", "XMR_USDT", "ONDO_USDT", "PENDLE_USDT"]) {
+		assert.equal(getSymbolTier(sym), "medium", `Expected ${sym} in medium tier`);
+		assert.equal(scoreReachability(sym, true, "A", true).reachable, true, `Expected ${sym} A-grade reachable`);
+	}
+	for (const sym of ["HEI_USDT", "SKYAI_USDT"]) {
+		assert.equal(getSymbolTier(sym), "small", `Expected ${sym} to remain small tier`);
+		assert.equal(scoreReachability(sym, true, "A", true).reachable, false, `Expected ${sym} capped below A`);
+	}
 }
 
-console.log("PASS Major Trend Capture A+B+C: portfolio major scoring/reserved slot, 6H secondary structure stop, and scanner major-only RSI 75->85 buffer");
+console.log("PASS Major Trend Capture A+B+C: portfolio major scoring/reserved slot, 6H secondary structure stop, scanner major-only RSI 75->85 buffer (incl. MA background-only), and symbol tier calibration");

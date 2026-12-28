@@ -447,6 +447,13 @@ export function compactGateMetadataForStorage(
 			const se = rules?.structureEntry && typeof rules.structureEntry === "object" && !Array.isArray(rules.structureEntry)
 				? rules.structureEntry as Record<string, unknown>
 				: undefined;
+			const rsiBuf = rules?.majorTrendRsiBuffer && typeof rules.majorTrendRsiBuffer === "object" && !Array.isArray(rules.majorTrendRsiBuffer)
+				? rules.majorTrendRsiBuffer as Record<string, unknown>
+				: undefined;
+			const compactRules = se || rsiBuf ? {
+				...(se ? { structureEntry: { family: se.family, side: se.side, eligible: se.eligible, conflict: se.conflict } } : {}),
+				...(rsiBuf ? { majorTrendRsiBuffer: { applied: rsiBuf.applied, side: rsiBuf.side, rsi: rsiBuf.rsi, maScore: rsiBuf.maScore } } : {}),
+			} : undefined;
 			out.gateShadow = {
 				...(gs.price !== undefined ? { price: gs.price } : {}),
 				...(gs.observedAt !== undefined ? { observedAt: gs.observedAt } : {}),
@@ -454,7 +461,7 @@ export function compactGateMetadataForStorage(
 				...(gs.scoreReachability !== undefined ? { scoreReachability: gs.scoreReachability } : {}),
 				...(gs.candidateEvidence !== undefined ? { candidateEvidence: compactCandidateEvidence(gs.candidateEvidence) } : {}),
 				...(ish ? { indicatorShadow: { status: ish.status, reason: ish.reason, closedAt: ish.closedAt } } : {}),
-				...(se ? { rules: { structureEntry: { family: se.family, side: se.side, eligible: se.eligible, conflict: se.conflict } } } : {}),
+				...(compactRules ? { rules: compactRules } : {}),
 			};
 			continue;
 		}
