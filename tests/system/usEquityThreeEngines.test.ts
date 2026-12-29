@@ -74,9 +74,11 @@ function run() {
 	{
 		const closes = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 110, 106];
 		const bars = makeRthDailySeries(closes, { open: 110, high: 111, low: 105.5, close: 106 }); // IBS = 0.5/5.5 = 0.09
+		// Intraday decisions may only consume a previous completed daily SMA.
+		const previousDay = bars[bars.length - 2].dayKey;
 		const lastDay = bars[bars.length - 1].dayKey;
-		const smaAbove: ExternalUsEquitySma200Map = { NVDA: { [lastDay]: { close: 106, sma200: 95 } } };
-		const smaBelow: ExternalUsEquitySma200Map = { NVDA: { [lastDay]: { close: 106, sma200: 120 } } };
+		const smaAbove: ExternalUsEquitySma200Map = { NVDA: { [previousDay]: { close: 110, sma200: 95 } } };
+		const smaBelow: ExternalUsEquitySma200Map = { NVDA: { [previousDay]: { close: 110, sma200: 120 } } };
 
 		const ok = evaluateIbsRsi2DailySignal({
 			symbol: "NVDAUSDT",

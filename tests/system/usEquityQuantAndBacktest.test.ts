@@ -642,7 +642,7 @@ try {
 	assert.equal(eqPreviewReq.symbol, "NVDAUSDT");
 
 	// 8. US Equity closing-window scheduler clamp (15:00 ET must wake at 15:15:06 ET, not skip to 16:00:06 ET)
-	const threeEngineStrategies = ["ibs_rsi2_daily", "xsec_momentum_daily", "crypto_proxy_zscore"] as const;
+	const threeEngineStrategies = ["ibs_rsi2_daily", "xsec_momentum", "crypto_proxy_zscore"] as const;
 	const proxyOnlyStrategies = ["crypto_proxy_zscore"] as const;
 	// Monday 2026-12-28 (EST = UTC-5)
 	const et1400 = Date.parse("2026-12-28T19:00:06Z");
@@ -680,6 +680,23 @@ try {
 		3_600_000,
 		"Weekend closed session must not clamp to closing window",
 	);
+
+	for (const [date, delay] of [
+		["2026-12-28T20:00:06Z", 900000],
+		["2026-07-06T19:00:06Z", 900000],
+		["2026-12-24T17:00:06Z", 900000],
+		["2026-12-24T17:15:06Z", 900000],
+		["2026-12-24T20:00:06Z", 3600000],
+		["2026-12-25T20:00:06Z", 3600000],
+	] as const) {
+		const time = Date.parse(date);
+		for (const ids of [["xsec_momentum"], ["xsec_momentum", "crypto_proxy_zscore"], ["ibs_rsi2_daily"], threeEngineStrategies] as const) {
+			assert.equal(computeTokenizedStockContractSchedulerIntervalMs(
+				classifyTokenizedStockSession(new Date(time)), time, ids),
+				date.startsWith("2026-12-25") && !ids.some(id => id === "crypto_proxy_zscore")
+					? 6 * 3600000 : delay, date + " " + ids.join(","));
+		}
+	}
 
 	// 9. Empty 15m multi-quant universe diagnostic warning check
 	const emptyQuantDiag = buildOperationalDiagnostics({

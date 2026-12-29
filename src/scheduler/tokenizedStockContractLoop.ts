@@ -13,7 +13,7 @@ import {
 	getTokenizedStockContractSettings,
 	isUsEquityThreeEngineStrategy,
 } from "../services/tokenizedStockContractConfig";
-import { isUsEquityClosingWindow } from "../services/usEquityThreeEngines";
+import { tradingWindow } from "../marketDiscovery/equitySupply";
 import {
 	type TokenizedStockSessionInfo,
 	classifyTokenizedStockSession,
@@ -83,9 +83,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let started = false;
 let running = false;
 let nextRunAt: string | null = null;
-let currentIntervalMs = computeTokenizedStockContractSchedulerIntervalMs(
-	classifyTokenizedStockSession(),
-);
+// The first run is scheduled on start, after all calendar modules have initialized.
+let currentIntervalMs = 0;
 let lastRunAt: string | null = null;
 let lastFinishedAt: string | null = null;
 let lastResult: TokenizedStockContractLoopResult | null = null;
@@ -202,70 +201,31 @@ function computeNext1hBarCloseDelayMs(nowMs = Date.now(), offsetMs = 6_000): num
 	return delay >= 1_000 ? delay : delay + hourMs;
 }
 
-const US_EQUITY_CLOSING_WINDOW_START_MINUTES = 15 * 60 + 15; // 15:15 ET
-
-function computeDelayToUsEquityClosingWindowStartMs(
-	session: TokenizedStockSessionInfo,
-	nowMs = Date.now(),
-	offsetMs = 6_000,
-): number | null {
-	if (session.session === "closed") return null;
-	if (session.dayOfWeek < 1 || session.dayOfWeek > 5) return null;
-	if (session.minutesOfDay >= US_EQUITY_CLOSING_WINDOW_START_MINUTES) return null;
-	const minutesUntil = US_EQUITY_CLOSING_WINDOW_START_MINUTES - session.minutesOfDay;
-	const remMsInMin = ((nowMs % 60_000) + 60_000) % 60_000;
-	const delayMs = minutesUntil * 60_000 - remMsInMin + offsetMs;
-	if (!Number.isFinite(delayMs) || delayMs < 1_000) return null;
-	const targetSession = classifyTokenizedStockSession(new Date(nowMs + delayMs));
-	if (!isUsEquityClosingWindow(targetSession)) return null;
-	return delayMs;
-}
-
 export function computeTokenizedStockContractSchedulerIntervalMs(
 	session: TokenizedStockSessionInfo,
 	nowMs = Date.now(),
 	enabledStrategies?: readonly UsEquityQuantStrategyId[],
 ): number {
-	// 若显式传入启用策略且全为三引擎策略（无已退役的 ORB/15m 策略），跳过 09:45–12:00 ET 废弃高频轮询：
-	// 尾盘 15:15–16:00 ET（XSec/IBS 触发窗）按 15m 收盘 +6s 对齐，其余常规/盘前/夜盘按 1H 收盘 +6s 对齐（供 CrossProxy 1H 信号触发）；
-	// 并在 15:15 ET 前钳位唤醒时间，确保 15:00 ET 整点运行后不会直接睡到 16:00 ET 而跳过整个尾盘窗口。
-	if (Array.isArray(enabledStrategies) && enabledStrategies.length > 0) {
-		const threeEngineOnly = enabledStrategies.every((s) => isUsEquityThreeEngineStrategy(s));
-		if (threeEngineOnly) {
-			if (isUsEquityClosingWindow(session)) {
-				return computeNext15mBarCloseDelayMs(nowMs, 6_000);
-			}
-			const hasCrossProxy = enabledStrategies.includes("crypto_proxy_zscore");
-			const hasClosingStrategy =
-				enabledStrategies.includes("ibs_rsi2_daily") ||
-				enabledStrategies.includes("xsec_momentum_daily");
-			const profile = getSessionRiskProfile(session);
-			const baseDelay =
-				hasCrossProxy || session.session === "regular" || session.session === "premarket"
-					? computeNext1hBarCloseDelayMs(nowMs, 6_000)
-					: Math.max(1, profile.llmIntervalMinutes) * 60 * 1000;
-			if (hasClosingStrategy) {
-				const closingStartDelay = computeDelayToUsEquityClosingWindowStartMs(session, nowMs, 6_000);
-				if (closingStartDelay !== null && closingStartDelay < baseDelay) {
-					return closingStartDelay;
-				}
-			}
-			return baseDelay;
-		}
-	}
-	// 兼容旧调用（未传 enabledStrategies 时沿用原 ORB 对齐窗口，确保旧测试行为不变，同时防止跨过 15:15 ET 尾盘窗）
-	if (isUsEquityOrbAlignedScheduleWindow(session)) {
+	const window = tradingWindow(nowMs);
+	const threeOnly = !!enabledStrategies?.length && enabledStrategies.every(isUsEquityThreeEngineStrategy);
+	const needsClosing = !threeOnly || enabledStrategies.includes("ibs_rsi2_daily") ||
+		enabledStrategies.includes("xsec_momentum");
+	const legacyMorning = !threeOnly && session.minutesOfDay < 12 * 60 &&
+		isUsEquityOrbAlignedScheduleWindow(session);
+	if (!window.blocked && (legacyMorning || (needsClosing && window.closing))) {
 		return computeNext15mBarCloseDelayMs(nowMs, 6_000);
 	}
-	const profile = getSessionRiskProfile(session);
-	const baseDelay = Math.max(1, profile.llmIntervalMinutes) * 60 * 1000;
-	if (session.session === "regular") {
-		const closingStartDelay = computeDelayToUsEquityClosingWindowStartMs(session, nowMs, 6_000);
-		if (closingStartDelay !== null && closingStartDelay < baseDelay) {
-			return closingStartDelay;
-		}
+	const hourly = threeOnly && (enabledStrategies.includes("crypto_proxy_zscore") ||
+		session.session === "regular" || session.session === "premarket");
+	const base = hourly ? computeNext1hBarCloseDelayMs(nowMs, 6_000)
+		: Math.max(1, getSessionRiskProfile(session).llmIntervalMinutes) * 60_000;
+	// Use the planner's actual trading day, including early closes. Never sleep
+	// through the first eligible bar when waking on the preceding hour.
+	if (needsClosing && window.close && !window.blocked && session.session === "regular") {
+		const minutes = window.close - 45 - session.minutesOfDay;
+		if (minutes > 0) return Math.min(base, minutes * 60_000 - (nowMs % 60_000) + 6_000);
 	}
-	return baseDelay;
+	return base;
 }
 
 export function resolveTokenizedStockContractLoopDecision(input: {
