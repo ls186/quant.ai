@@ -87,7 +87,13 @@ export function validationConfig(config: QuantConfig, exchange: string, network:
 
 export async function hasRecentQuantOpen(db: Client, environment: string, since: number) {
   const recent = await db.execute({
-    sql: "SELECT 1 FROM quant_exchange_fills WHERE environment=? AND type='open' AND timestamp>? LIMIT 1",
+    sql: `SELECT 1 FROM quant_exchange_fills f WHERE environment=? AND type='open' AND timestamp>?
+      AND EXISTS (SELECT 1 FROM trades t WHERE t.position_uid=f.position_uid AND t.order_id=f.order_id
+        AND t.type='open' AND (t.opened_strategy GLOB 'multi_quant:*' OR
+          (NULLIF(t.opened_strategy,'') IS NULL AND f.risk_profile='scalp' AND EXISTS (
+            SELECT 1 FROM quant_order_intents i WHERE i.environment=f.environment
+              AND i.order_id=f.order_id AND i.action='open' AND i.symbol=t.symbol
+              AND json_type(i.context_json,'$.signal')='object')))) LIMIT 1`,
     args: [environment, since],
   });
   if (recent.rows.length) return true;

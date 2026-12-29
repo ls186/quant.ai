@@ -13,6 +13,27 @@ import { loadTradeAttribution, type CryptoChannel } from "./tradeAttribution";
 const DAY = 86_400_000;
 const round = (value: number) => Number(value.toFixed(8));
 
+/** Empty scans are archived every 15 s. A gap or a policy change breaks the run.
+ * Bound the query to the most recent hour and report a lower bound. */
+export async function emptyUniverseMinutes(
+	db: Pick<Client, "execute">, scope: string, revision: number, now: number,
+): Promise<number | null> {
+	const { rows } = await db.execute({
+		sql: `SELECT generated_at, json_extract(payload,'$.policyRevision') AS revision,
+			json_array_length(payload,'$.symbols') AS size, json_type(payload,'$.symbols') AS kind
+			FROM universe_snapshots WHERE scope=? AND consumer='15m' AND generated_at BETWEEN ? AND ?
+			ORDER BY generated_at DESC LIMIT 300`,
+		args: [scope, now - 3600000, now],
+	});
+	let oldest = now;
+	for (const row of rows) {
+		if (row.revision !== revision || row.kind !== "array" || row.size !== 0 ||
+			oldest - Number(row.generated_at) > 90000) break;
+		oldest = Number(row.generated_at);
+	}
+	return oldest < now ? Math.floor((now - oldest) / 60000) : null;
+}
+
 /** Totals must cover every closed position. Never replace unknown commission/funding with zero. */
 export function summarizeClosed(
 	rows: readonly ClosedTradeRow[],

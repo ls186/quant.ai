@@ -2,7 +2,7 @@ import { portfolioSteps } from "../portfolio/executionDiagnostics";
 import { getRuntimeStringUncached } from "../utils/runtimeConfig";
 import { classifyPosition, classifyRestingOrder, type CryptoChannel } from "./tradeAttribution";
 import {
-	diagnosticCode, readChannelPerformance, readEquityWindow, readPortfolioWindow, readQuantWindow,
+	diagnosticCode, emptyUniverseMinutes, readChannelPerformance, readEquityWindow, readPortfolioWindow, readQuantWindow,
 	readTrendWindow, selectionStatus, summarizeClosed, timingSummary, unavailableFunnel,
 } from "./operationalMetrics";
 import { createHash, randomUUID } from "node:crypto";
@@ -368,6 +368,8 @@ export function createOperationalReviewService(
 			let qEntryMode = "normal";
 			let qRangeMode = "whitelist";
 			let qAllowedCount = 0;
+			let emptyMinutes: number | null = null;
+			let inspectionFailed = false;
 			if (qEnabled && tables.has("system_config")) {
 				try {
 					const qPolicy = await loadPolicy(db, "crypto_perp", qCfg.execution === "paper" ? "paper" : undefined);
@@ -378,8 +380,13 @@ export function createOperationalReviewService(
 						? qPolicy.allowedSymbols.filter((s) => !denied.has(s)).length
 						: -1;
 					qUniverseWarning = qPolicy.entryMode === "manage_only" || (qPolicy.rangeMode === "whitelist" && qAllowedCount === 0);
+					if (tables.has("universe_snapshots")) {
+						emptyMinutes = await emptyUniverseMinutes(db, qPolicy.scope, qPolicy.revision, nowMs);
+						qUniverseWarning ||= emptyMinutes !== null && emptyMinutes >= 15;
+					}
 				} catch {
-					// Ignore policy inspection errors in minimal test DBs
+					inspectionFailed = true;
+					qUniverseWarning = true;
 				}
 			}
 			quantChannel = {
@@ -390,6 +397,7 @@ export function createOperationalReviewService(
 				rangeMode: qRangeMode,
 				allowedSymbolCount: qAllowedCount,
 				universeWarning: qUniverseWarning,
+				emptyMinutes, inspectionFailed,
 			};
 			quantSummary = {
 				id: "crypto_quant",
@@ -400,7 +408,10 @@ export function createOperationalReviewService(
 				statusText: !qEnabled
 					? "未启用 (legacy)"
 					: qUniverseWarning
-						? `${qCfg.execution} · 选币池为空（未配置准入范围）`
+						? inspectionFailed ? "选币池状态无法核验"
+							: emptyMinutes !== null && emptyMinutes >= 15
+								? `${qCfg.execution} · 选币池连续为空至少 ${emptyMinutes} 分钟`
+								: `${qCfg.execution} · 选币池为空（未配置准入范围）`
 						: `${qCfg.execution} · ${qCfg.timeframe}`,
 				lastActivityAt: quant.last,
 				funnel24h: quant.funnel,

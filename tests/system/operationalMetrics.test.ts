@@ -2,6 +2,7 @@ import "./helpers/offlineTrading.mjs";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 import {
+	emptyUniverseMinutes,
 	readEquityWindow,
 	readPortfolioWindow,
 	readQuantWindow,
@@ -146,6 +147,20 @@ try {
 	);
 	assert.equal(p.verifiedNetSubtotalUsdt, 1);
 	assert.equal(summarizeClosed([]).netPnlUsdt, null);
+	await db.execute("CREATE TABLE universe_snapshots(scope,consumer,generated_at,payload)");
+	for (let i = 0; i <= 16; i++) {
+		await db.execute({
+			sql: "INSERT INTO universe_snapshots VALUES('paper','15m',?,?)",
+			args: [now - i * 60000, JSON.stringify({policyRevision: 2, symbols: []})],
+		});
+	}
+	assert.equal(await emptyUniverseMinutes(db, "paper", 2, now), 16);
+	assert.equal(await emptyUniverseMinutes(db, "live", 2, now), null);
+	assert.equal(await emptyUniverseMinutes(db, "paper", 3, now), null);
+	assert.equal(await emptyUniverseMinutes(db, "paper", 2, now + 120000), null);
+	await db.execute({sql:"UPDATE universe_snapshots SET payload=? WHERE generated_at=?",
+		args:[JSON.stringify({policyRevision: 2, symbols: ["BTC"]}), now - 300000]});
+	assert.equal(await emptyUniverseMinutes(db, "paper", 2, now), 4);
 } finally {
 	db.close();
 }

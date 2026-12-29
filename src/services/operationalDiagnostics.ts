@@ -113,6 +113,8 @@ export type QuantChannelObservation = {
   rangeMode: string;
   allowedSymbolCount: number;
   universeWarning: boolean;
+  emptyMinutes?: number | null;
+  inspectionFailed?: boolean;
 };
 
 export type PortfolioChannelObservation = {
@@ -324,10 +326,15 @@ export function buildOperationalDiagnostics(input: {
       "crypto_quant_universe",
       "多策略量化选币池",
       "warning",
-      q.entryMode === "manage_only"
+      q.inspectionFailed ? "选币池状态无法核验"
+        : q.entryMode === "manage_only"
         ? `15m 多策略量化（${q.execution}）当前处于仅管理模式，无可用准入标的`
+        : q.emptyMinutes != null && q.emptyMinutes >= 15
+          ? `${q.execution} · 选币池连续为空至少 ${q.emptyMinutes} 分钟`
         : `15m 多策略量化（${q.execution}）准入标的池为空（0 个可用标的）`,
-      "在策略与标的准入设置中为当前执行环境配置允许交易的标的名单，或关闭 15m 多策略模式",
+      q.inspectionFailed || (q.entryMode === "normal" && q.allowedSymbolCount !== 0)
+        ? "检查当前环境的标的准入、行情覆盖和选币过滤条件"
+        : "在策略与标的准入设置中为当前执行环境配置允许交易的标的名单，或关闭 15m 多策略模式",
     );
   }
 
