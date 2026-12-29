@@ -699,9 +699,14 @@ export class BinanceClient {
           const markPrice = (m?.p) || last;
           // 中文注释：markPrice 事件中的 i 才是指数价，缺失时必须让上层阻断可信参考价。
           const indexPrice = m?.i;
+          const bt = (t.b && t.a)
+            ? { bidPrice: t.b, askPrice: t.a }
+            : await this.publicFetch("/fapi/v1/ticker/bookTicker", { symbol }, retries).catch(() => null);
           return {
             contract,
             last: String(last || 0),
+            bid: bt?.bidPrice != null ? String(bt.bidPrice) : undefined,
+            ask: bt?.askPrice != null ? String(bt.askPrice) : undefined,
             markPrice: String(markPrice || 0),
             indexPrice: String(indexPrice || 0),
             high24h: String(t.h || t.highPrice || 0),
@@ -720,9 +725,10 @@ export class BinanceClient {
         }
       }
     }
-    const [pi, t] = await Promise.all([
+    const [pi, t, bt] = await Promise.all([
       this.publicFetch("/fapi/v1/premiumIndex", { symbol }, retries),
       this.publicFetch("/fapi/v1/ticker/24hr", { symbol }, retries),
+      this.publicFetch("/fapi/v1/ticker/bookTicker", { symbol }, retries).catch(() => null),
     ]);
     const last = t.lastPrice || t.prevClosePrice || t.close || 0;
     const markPrice = pi.markPrice || last;
@@ -731,6 +737,8 @@ export class BinanceClient {
     return {
       contract,
       last: String(last || 0),
+      bid: bt?.bidPrice != null ? String(bt.bidPrice) : undefined,
+      ask: bt?.askPrice != null ? String(bt.askPrice) : undefined,
       markPrice: String(markPrice || 0),
       indexPrice: String(indexPrice || 0),
       fundingRate: String(pi.lastFundingRate || 0),

@@ -1025,6 +1025,8 @@ export class OkxClient {
           return {
             contract,
             last: ticker.last,
+            bid: ticker.bidPx != null ? String(ticker.bidPx) : undefined,
+            ask: ticker.askPx != null ? String(ticker.askPx) : undefined,
             markPrice: cachedMark?.markPx || ticker.markPx || "0",
             indexPrice: ticker.idxPx || "0",
             high24h: ticker.high24h,
@@ -1064,6 +1066,8 @@ export class OkxClient {
     return {
       contract,
       last: ticker.last,
+      bid: ticker.bidPx != null ? String(ticker.bidPx) : undefined,
+      ask: ticker.askPx != null ? String(ticker.askPx) : undefined,
       markPrice: markPx,
       indexPrice: "0",
       high24h: ticker.high24h,

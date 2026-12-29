@@ -42,7 +42,7 @@ export function refreshQuantPaperPositions() {
 				if (payload.simulation && payload.simulation.source !== source) throw new Error("影子仓行情来源与开仓记录不一致，保留仓位等待原行情源恢复");
 				const forceAccountExit=accountExit&&source===accountSource&&payload.simulation?.source===source;
 				let quoteRequestedAt = Date.now();
-				let ticker = await scannerMarketDataCache.getTicker(`${p.symbol}_USDT`, undefined, { maxAgeMs: 5000, includeTimestamp: true });
+				let ticker = await scannerMarketDataCache.getTicker(`${p.symbol}_USDT`, undefined, { maxAgeMs: 5000, includeTimestamp: true, requireBidAsk: true });
 				let quoteObservedAt = ticker.observedAt ?? quoteRequestedAt;
 				if (source !== quantSimulationSource()) throw new Error("影子仓退出读取期间行情来源发生变化");
 				const long = p.side === "long";
@@ -89,7 +89,7 @@ export function refreshQuantPaperPositions() {
                   // Refresh once, outside the write transaction; failed/slow refreshes never settle.
                   if (!Number.isSafeInteger(quoteObservedAt) || now < quoteObservedAt || now - quoteObservedAt >= 5000) {
                     quoteRequestedAt=Date.now();
-                    ticker=await scannerMarketDataCache.getTicker(`${p.symbol}_USDT`,undefined,{maxAgeMs:0,includeTimestamp:true});
+                    ticker=await scannerMarketDataCache.getTicker(`${p.symbol}_USDT`,undefined,{maxAgeMs:0,includeTimestamp:true,requireBidAsk:true});
                     quoteObservedAt=ticker.observedAt??quoteRequestedAt;
                     raw=Number(ticker.price);bid=Number(ticker.bid);ask=Number(ticker.ask);
                     if(![raw,bid,ask].every(n=>Number.isFinite(n)&&n>0)||ask<bid)throw new Error("退出报价缺失或无效");

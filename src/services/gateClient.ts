@@ -894,6 +894,8 @@ export class GateClient {
       ...t,
       contract: t.contract || contract,
       last: String(t.last ?? "0"),
+      bid: t.highest_bid != null ? String(t.highest_bid) : undefined,
+      ask: t.lowest_ask != null ? String(t.lowest_ask) : undefined,
       markPrice: String(t.mark_price ?? "0"),
       indexPrice: String(t.index_price ?? "0"),
       high24h: String(t.high_24h ?? "0"),

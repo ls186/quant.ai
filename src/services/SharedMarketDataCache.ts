@@ -343,13 +343,19 @@ export class SharedMarketDataCache {
     } as const;
   }
 
-  async getTicker(contract: string, exchangeClient?: any, options?: { maxAgeMs?: number; includeTimestamp?: boolean }): Promise<{ price: number; bid?: number; ask?: number; observedAt?: number }> {
+  async getTicker(contract: string, exchangeClient?: any, options?: { maxAgeMs?: number; includeTimestamp?: boolean; requireBidAsk?: boolean }): Promise<{ price: number; bid?: number; ask?: number; observedAt?: number }> {
     this.pruneCaches();
     const cacheKey = this.tickerKey(contract, exchangeClient);
     const entry = this.tickerCache.get(cacheKey);
     const now = Date.now();
     const maxAgeMs = Math.min(this.ttlMs, options?.maxAgeMs ?? this.ttlMs);
-    if (entry && Number.isFinite(entry.price) && entry.price > 0 && now >= entry.ts && now - entry.ts < maxAgeMs) {
+    const hasValidBidAsk =
+      entry !== undefined &&
+      Number.isFinite(entry.bid) && (entry.bid as number) > 0 &&
+      Number.isFinite(entry.ask) && (entry.ask as number) > 0 &&
+      (entry.ask as number) >= (entry.bid as number);
+    if (entry && Number.isFinite(entry.price) && entry.price > 0 && now >= entry.ts && now - entry.ts < maxAgeMs &&
+        (!options?.requireBidAsk || hasValidBidAsk)) {
       recordCost(this.sourceTag(),"ticker","hit");
       return { price: entry.price, bid: entry.bid, ask: entry.ask, ...(options?.includeTimestamp ? {observedAt: entry.ts} : {}) };
     }
@@ -371,8 +377,8 @@ export class SharedMarketDataCache {
     const client = exchangeClient || this.clientFactory();
     const ticker = await client.getFuturesTicker(contract);
     const price = Number.parseFloat(String((ticker && (ticker.last || ticker.price || ticker.markPrice)) || "0")) || 0;
-    const bid = Number.parseFloat(String((ticker && (ticker.bid || ticker.bestBid)) || "")) || undefined;
-    const ask = Number.parseFloat(String((ticker && (ticker.ask || ticker.bestAsk)) || "")) || undefined;
+    const bid = Number.parseFloat(String((ticker && (ticker.bid || ticker.bestBid || ticker.highestBid || ticker.bidPrice || ticker.bidPx || ticker.highest_bid)) || "")) || undefined;
+    const ask = Number.parseFloat(String((ticker && (ticker.ask || ticker.bestAsk || ticker.lowestAsk || ticker.askPrice || ticker.askPx || ticker.lowest_ask)) || "")) || undefined;
     if (Number.isFinite(price) && price > 0 && (this.tickerCache.get(cacheKey)?.ts??0)<=now) {
       this.storeTicker(cacheKey, { ...this.tickerCache.get(cacheKey), ts: now, price, bid, ask,
         ...tickerChange(ticker?.priceChange24h ?? ticker?.changePercentage, now) });
