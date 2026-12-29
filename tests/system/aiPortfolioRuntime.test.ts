@@ -500,6 +500,10 @@ try {
 		const due=(price:number)=>dueReview(db,{getOrderBook:async()=>({bids:[{p:price-0.01}],asks:[{p:price}],exchangeTimestamp:at})} as any,parent.environment,parent.epoch,at,60,10);
 		assert.equal(await due(c.quote.entry),null);
 		assert.deepEqual(await due(quote),{recheckOf:parent.snapshotId});
+		await saveDispatchConfig(db,{...DISPATCH_DEFAULTS,enabled:true});
+		await enqueueDispatch(db,{source:"periodic",symbol:"ALL",environment:parent.environment,
+			options:{dispatchKind:"portfolio",epoch:parent.epoch,cycle:"recheck-"+parent.snapshotId,recheckOf:parent.snapshotId}},at);
+		await saveDispatchConfig(db,DISPATCH_DEFAULTS);
 		assert.equal(await due(quote),null);
 		assert.deepEqual(await resolveRecheck(db,parent.environment,parent.epoch,parent.snapshotId,at,10),w);
 		await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,proposal,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",

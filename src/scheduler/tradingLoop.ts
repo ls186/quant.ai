@@ -2728,6 +2728,7 @@ export async function runDecisionOnce(opts?: TradingDecisionOptions, reminder?: 
         });
       }
     }
+    if(opts?.recheckOf)return {started:false,completed:false,reasonCode:"portfolio_changed",message:"组合重评模式已切换"};
     return await dispatchDecision(opts,opts?.dispatchSource||(opts?.triggerInfo?'scanner':'periodic'),()=>runDispatchedDecision(opts),reminder);
   }catch(error){
     logger.warn(`统一评估入口不可用：${String(error)}`);

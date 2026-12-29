@@ -133,6 +133,22 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
       status:'pending',createdAt:now,expiresAt:Number.isSafeInteger(alertExpiry)?Math.min(now+180_000,alertExpiry):now+180_000,
       updatedAt:now,environment:input.environment};
     if(signalExpiry)job.expiresAt=Math.min(job.expiresAt,signalExpiry);
+    if(input.options?.dispatchKind==='portfolio'&&input.options.recheckOf){
+      const {epoch,cycle,recheckOf}=input.options;
+      const config=await loadDispatchConfig(tx);
+      if(!config.enabled||input.source!=='periodic'||input.symbol!=='ALL'||input.options.review||
+        input.options.signalBatch||input.options.reviewSignals||cycle!=='recheck-'+recheckOf)throw Error('invalid_wait');
+      const {resolveRecheck}=await import('../portfolio/review');
+      const window=await resolveRecheck(tx,input.environment,epoch,recheckOf,now,config.minIntervalMinutes);
+      // A missing job behind an event or a legacy claim is ambiguous. Never replay it.
+      if(seen||pending)throw Error('wait_already_claimed');
+      const claim=await tx.execute({
+        sql:'INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING',
+        args:['portfolio-recheck:'+recheckOf,JSON.stringify({jobId:job.id}),new Date(now).toISOString()],
+      });
+      if(claim.rowsAffected!==1)throw Error('wait_already_claimed');
+      job.expiresAt=Math.min(job.expiresAt,window.until);
+    }
     const previousTriggers=job.options.dispatchTriggers||[];
     if(pending&&(candidateId||job.sources.every(s=>s==='gap')||(input.source==='scanner'&&!job.candidateId))){job.options=input.options;job.candidateId=candidateId;}
     if(!job.sources.includes(input.source))job.sources.push(input.source);
@@ -140,7 +156,10 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     // Preserve each trigger as data, not additional instructions or trade authorization.
     const details=input.options?.triggerInfo?.details||(signalExpiry?'portfolio_scan':input.source==='periodic'?'periodic':'定期补漏');
     job.options={...job.options,dispatchTriggers:[...previousTriggers,{source:input.source,details}].slice(-12)};
-    await tx.execute(statement(JOB+job.id,job));await tx.execute(statement(EVENT+event,{id:job.id,at:now}));await tx.commit();return {job,duplicate:false};
+    const saved=await tx.execute(statement(JOB+job.id,job));
+    const indexed=await tx.execute(statement(EVENT+event,{id:job.id,at:now}));
+    if(saved.rowsAffected!==1||indexed.rowsAffected!==1)throw Error('dispatch_write_failed');
+    await tx.commit();return {job,duplicate:false};
   }catch(e){await tx.rollback();throw e;}finally{tx.close();}
 }
 export async function duePositions(db:Pick<Client,'execute'>,config:DispatchConfig,environment:string,now=Date.now(),symbol?:string){

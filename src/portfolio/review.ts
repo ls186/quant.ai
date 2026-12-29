@@ -36,7 +36,7 @@ export function waitWindow(s: PortfolioSnapshot, plan: Proposal, now: number, in
 		high:side === "long" ? (entry+low)/2 : high};
 }
 
-export async function resolveRecheck(db: Client, environment:string, epoch:string, parent:string, now:number, minutes:number) {
+export async function resolveRecheck(db: Pick<Client,"execute">, environment:string, epoch:string, parent:string, now:number, minutes:number) {
 	const row = (await db.execute({
 		sql:"SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' ORDER BY as_of DESC LIMIT 1",
 		args:[environment,epoch],
@@ -82,7 +82,8 @@ export async function dueReview(
 		if (!book || (book.exchangeTimestamp != null && !(Math.abs(now - Number(book.exchangeTimestamp)) <= 5000)) ||
 			!(bid > 0 && ask >= bid && price >= window.low && price <= window.high &&
 			((ask-bid)*20000)/(ask+bid) <= s.policy.maxSpreadBps)) return null;
-		due.add(window.symbol);
+		// Only the dispatch transaction can consume this wakeup.
+		return {recheckOf:window.parent};
 	} else if (!s.policy.waitRecheck && now - s.asOf < 3600000) {
 		for (const w of plan.choices.filter((w) => w.action === "wait")) {
 			const c = s.candidates.find(
@@ -121,7 +122,6 @@ export async function dueReview(
 		],
 	});
 	if (!claim.rowsAffected) return null;
-	if (window) return {recheckOf:window.parent};
 	// Legacy rows may only contain volume observations. They cannot grant a bridge direction.
 	const batch = signalBatch.safeParse(s.signalBatch);
 	const original = batch.success ? batch.data.signals.filter(e => due.has(e.symbol)) : [];

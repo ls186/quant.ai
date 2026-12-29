@@ -92,7 +92,7 @@ async function evaluateGap(job:DispatchJob,positions:any[]):Promise<DispatchOutc
 export async function dispatchDecision(options:any,source:DispatchSource,legacy:()=>Promise<DispatchOutcome>,
   reminder?:ScannerEntryReminderSnapshot):Promise<DispatchOutcome>{
   const config=await loadDispatchConfig(db);
-  if(options?.dispatchKind==='portfolio'&&options.signalBatch&&!config.enabled)
+  if(options?.dispatchKind==='portfolio'&&(options.signalBatch||options.recheckOf)&&!config.enabled)
     return {started:false,completed:false,reasonCode:'dispatch_required',message:'事件评估需要统一调度'};
   if(!config.enabled&&!reminder)return legacy();
   if(dispatchContext.getStore())throw new Error('禁止从评估内部递归调度新的评估');
