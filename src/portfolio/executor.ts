@@ -277,6 +277,7 @@ export async function executePortfolio(
 			s.adaptation?.knobs.fallbackTpR,
 		);
 		const id = await reserveEntry(db, s, v);
+		let quoteRejection: import("./executionDiagnostics").QuoteRejection | undefined;
 		let sent = false,
 			denial = "entry_denied";
 		const before = async (stage: "quote" | "leverage") => {
@@ -305,6 +306,7 @@ export async function executePortfolio(
 						quantity: sizing.quantity,
 						leverage: sizing.leverage,
 						beforeQuote: () => before("quote"),
+						onQuoteRejection: evidence => { quoteRejection = evidence; },
 						beforeLeverage: () => before("leverage"),
 						beforeSend: async (intent, size, price, leverage, finalCheck) => {
 							try {
@@ -425,7 +427,9 @@ export async function executePortfolio(
 				return { ...result(active, active ? "portfolio_resting" : denial), openedPosition:false };
 			}
 		}
-		if (await finishReservation(db, id, ["reserved"], "released", denial))
+		const rejectionReceipt = !sent && !maker && denial === "portfolio_quote" && quoteRejection
+			? { quoteRejection } : undefined;
+		if (await finishReservation(db, id, ["reserved"], "released", denial, rejectionReceipt))
 			return result(false, denial);
 		if (
 			!(await finishReservation(

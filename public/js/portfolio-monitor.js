@@ -56,14 +56,14 @@
         portfolio_selection_conflict:'候选选择冲突', portfolio_stale_plan:'组合计划已过期',
         portfolio_plan_expired:'组合计划已过期', portfolio_signal_expired:'扫描信号已过期',
         portfolio_entry_deadline:'已超出开仓时效窗口', portfolio_quote_unavailable:'执行前盘口不可用',
-        portfolio_quote_stale:'执行前盘口已过期', portfolio_price_changed:'执行前报价偏离过大',
+        portfolio_quote:'执行前盘口超出授权区间', portfolio_quote_stale:'执行前盘口已过期', portfolio_price_changed:'执行前报价偏离过大',
         portfolio_leverage_changed:'授权杠杆已变化', portfolio_execution_type:'保护限价执行方式不可用',
         portfolio_exit_changed:'平仓前持仓状态已变化', portfolio_inventory_changed:'账本与持仓已变化',
         portfolio_review_incomplete:'持仓复核未完成', portfolio_exit_unverified:'平仓结果待核验',
         settled:'已结清', released:'已释放', uncertain:'待核验', rejected:'已拒绝',
         reviewed:'已评估', shadow:'影子模式', reviewing:'评估中', check_required:'待核验',
         expired:'已过期', protected:'止损已核验', closed_after_fill:'成交后已平仓', unfilled:'未成交',
-        no_eligible_entry:'无合格候选', portfolio_quote:'报价已变化', execution_market_gate:'行情拦截',
+        no_eligible_entry:'无合格候选', execution_market_gate:'行情拦截',
         budget_changed:'可用预算已变化', request_changed:'订单参数已变化', price_changed:'报价已变化',
         stale_account:'账户快照已过期', stale_plan:'组合计划已过期', book_changed:'持仓或预留已变化',
         event_blocked:'事件风控拦截', strategy_changed:'决策条件已变化', lease_required:'调度授权失效',
@@ -86,7 +86,10 @@
         paused:'保护暂停', running:'运行中', done:'已结束', stale:'心跳超时',
     };
     window.QuantUI.executionLabel = key => Object.hasOwn(labels, key) ? t(labels[key]) : null;
-    const label = key => Object.hasOwn(labels,key) ? t(labels[key]) : key || '—';
+    const label = key => window.PortfolioAuditBridge?.label(key) || window.QuantUI.executionLabel(key) || key || '—';
+    const verdict = r => r.audit && window.PortfolioAuditBridge
+        ? [...new Set([window.PortfolioAuditBridge.outcomeLabel(r), r.reason && label(r.reason)].filter(Boolean))].join(' · ')
+        : label(r.reason || r.status);
     const direction = row => row.symbol ? row.symbol + ' ' + (row.side==='long' ? t('做多') : row.side==='short' ? t('做空') : '')
         : row.choice==='cash' ? t('保留现金') : row.choice==='keep' ? t('维持持仓') : '—';
     let data, updated, timer, pending, failed=false, only=false;
@@ -108,7 +111,7 @@
         get('ai-summary').textContent = !data ? get('sync').textContent : [
             get('mode').textContent,
             latest ? t('最近一轮 {time} · {choice} · {status}', {
-                time:clock(latest.at),choice:direction(latest),status:label(latest.reason||latest.status)
+                time:clock(latest.at),choice:direction(latest),status:verdict(latest)
             }) : t('暂无组合决策记录')
         ].join(' · ');
         for (const k of ['cycles','calls','entries']) get(k).textContent = num(data?.[k]);
@@ -123,11 +126,11 @@
         window.QuantI18n.bind(get('count-label'),data?.start?'测试持仓 / 挂单':'快照持仓 / 预留');
         const fragment = document.createDocumentFragment();
         for (const r of all) {
-            const issue = ['uncertain','failed','rejected','check_required','expired'].includes(r.status) ||
+            const issue = r.audit ? r.audit.issue : ['uncertain','failed','rejected','check_required','expired'].includes(r.status) ||
                 (r.status==='released' && r.reason!=='unfilled');
             if (only && !r.filled && !issue) continue;
             const tr = document.createElement('tr');
-            const fields = [clock(r.at),direction(r),label(r.reason||r.status),
+            const fields = [clock(r.at),direction(r),verdict(r),
                 r.filled ? num(r.quantity)+' / '+num(r.price) : '—',num(r.stop),ms(r.gap),ms(r.latency)];
             fields.forEach((value,i)=>{
                 const td = document.createElement('td');
@@ -146,7 +149,7 @@
                         const source = document.createElement('div');
                         source.className='pm-source';
                         source.textContent = r.source==='scanner' ? t('扫描触发')+' · '+(Array.isArray(r.triggers)?r.triggers:[]).join(' / ')
-                            : t(r.source==='periodic'?'周期触发':r.source==='recheck'?'等待重评':'持仓复核');
+                            : t(r.source==='periodic'?'周期触发':r.source==='recheck'?'重评触发':'持仓复核');
                         td.append(source);
                     }
                 }

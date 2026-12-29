@@ -71,16 +71,17 @@ function project(legacy:string, restrict:string) {
 				json_object('id',c.id,'mode',c.mode,'model',c.model,'status',c.status,'reason',c.reason,
 					'source',CASE WHEN json_type(c.snapshot,'$.signalBatch')='object' THEN 'scanner'
 						WHEN c.cycle LIKE 'recheck-%' THEN 'recheck' WHEN c.cycle NOT GLOB '*[^0-9]*' THEN 'periodic' ELSE 'review' END,
-					'fee',json_extract(a.receipt,'$.fee'),
+					'fee',json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.fee'),
 					'triggerSymbols',(SELECT group_concat(json_extract(value,'$.symbol'), ' / ') FROM json_each(c.snapshot,'$.signalBatch.signals')),
 					'choice',json_extract(c.proposal,'$.preferred'),'symbol',json_extract(q.value,'$.quote.symbol'),
 					'side',json_extract(q.value,'$.quote.side'),'latency',json_extract(c.usage,'$.latencyMs'),
-					'quantity',json_extract(a.receipt,'$.quantity'),'price',json_extract(a.receipt,'$.price'),
-					'stop',json_extract(a.receipt,'$.stopPrice'),'gap',json_extract(a.receipt,'$.protectionGapMs'),
-					'localNet',(SELECT SUM(t.pnl) FROM trades t WHERE t.position_uid=json_extract(a.receipt,'$.uid')
+					'quantity',json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.quantity'),'price',json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.price'),
+					'stop',json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.stopPrice'),'gap',json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.protectionGapMs'),
+					'localNet',(SELECT SUM(t.pnl) FROM trades t WHERE t.position_uid=json_extract(CASE WHEN json_valid(a.receipt) THEN a.receipt END,'$.uid')
 						AND t.type='close' AND t.status='filled'))
 			FROM ai_portfolio_cycles c
 			LEFT JOIN json_each(c.snapshot,'$.candidates') q ON json_extract(q.value,'$.id')=json_extract(c.proposal,'$.preferred')
-			LEFT JOIN ai_portfolio_actions a ON a.cycle_id=c.id AND a.action='select'
+			LEFT JOIN ai_portfolio_actions a ON a.cycle_id=c.id AND a.rowid=(
+				SELECT min(e.rowid) FROM ai_portfolio_actions e WHERE e.cycle_id=c.id AND e.action='select')
 			WHERE c.environment=?${restrict})`;
 }

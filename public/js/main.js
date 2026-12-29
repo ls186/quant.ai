@@ -4720,6 +4720,8 @@ class TradingMonitor {
             pre_weekend_guard: '周五尾盘防跳空',
             deterministic: '规则引擎',
         };
+        const mapped = window.PortfolioAuditBridge?.label(key);
+        if (mapped && mapped !== key) return mapped;
         if (exact[key]) return t(exact[key]);
         return raw.replace(/\b(session_closed|pre_weekend_guard|protected|unprotected|deterministic|cancelled|canceled|rejected|settled|reviewed|expired)\b/gi, (m) => {
             const hit = exact[m.toLowerCase()];
@@ -4735,11 +4737,11 @@ class TradingMonitor {
         const ms = n => Number.isFinite(Number(n)) && Number(n) > 0 ? Math.round(Number(n))+' ms' : '';
         const metric = (key,value) => '<div><span>'+esc(t(key))+'</span><strong>'+esc(value)+'</strong></div>';
         const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration)>0 ? 'periodic' : 'review');
-        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':source==='recheck'?'等待重评':'只读复核');
+        const trigger = source==='scanner' ? t('扫描触发')+' · '+(p.triggerSymbols || '—') : t(source==='periodic'?'周期触发':source==='recheck'?'重评触发':'只读复核');
         const state = p.mode === 'execute' ? t('组合执行') : t('影子模式');
-        const statusText = this.formatPortfolioDecisionStatus(p.status);
+        const statusText = window.PortfolioAuditBridge?.outcomeLabel(p) || this.formatPortfolioDecisionStatus(p.status);
         const statusKey = String(p.status || '').toLowerCase();
-        const tone = ['settled', 'filled', 'partially_filled'].includes(statusKey)
+        const tone = p.audit?.issue ? 'is-danger' : p.audit?.blocked ? 'is-warn' : ['settled', 'filled', 'partially_filled'].includes(statusKey)
             ? 'is-success'
             : ['failed', 'error'].includes(statusKey)
                 ? 'is-danger'
@@ -4752,13 +4754,13 @@ class TradingMonitor {
         const metaParts = [timeText, modelText, ms(p.latency), reasonText].filter(Boolean);
 
         const metricItems = [];
-        if (Number(p.quantity) > 0) metricItems.push(metric('成交量 / 均价', `${p.quantity} / ${p.price}`));
+        if (p.audit?.filled && Number(p.quantity) > 0 && p.price != null) metricItems.push(metric('成交量 / 均价', `${p.quantity} / ${p.price}`));
         if (p.stop !== undefined && p.stop !== null && p.stop !== '' && p.stop !== '—' && Number(p.stop) !== 0) {
             metricItems.push(metric('止损价', p.stop));
         }
-        if (Number.isFinite(Number(p.gap)) && Number(p.gap) >= 0) metricItems.push(metric('保护空窗', `${Math.round(Number(p.gap))} ms`));
-        if (Number.isFinite(Number(p.fee))) metricItems.push(metric('开仓手续费 (USDT)', p.fee));
-        if (Number.isFinite(Number(p.localNet))) metricItems.push(metric('本地已实现净额 (USDT)', Number(p.localNet).toFixed(6)));
+        if (p.audit?.filled && p.gap != null && Number.isFinite(Number(p.gap)) && Number(p.gap) >= 0) metricItems.push(metric('保护空窗', `${Math.round(Number(p.gap))} ms`));
+        if (p.audit?.filled && p.fee != null && Number.isFinite(Number(p.fee))) metricItems.push(metric('开仓手续费 (USDT)', p.fee));
+        if (p.audit?.filled && p.localNet != null && Number.isFinite(Number(p.localNet))) metricItems.push(metric('本地已实现净额 (USDT)', Number(p.localNet).toFixed(6)));
 
         const detail = index === undefined;
         const compact = !detail && metricItems.length === 0;
@@ -4766,7 +4768,7 @@ class TradingMonitor {
             ? `<div class="decision-history-metrics">${metricItems.join('')}</div>`
             : detail
                 ? ''
-                : `<div class="decision-compact-tail"><span class="decision-compact-hint">${esc(t('无成交变动'))}</span><span class="decision-compact-arrow">${esc(t('详情'))} ›</span></div>`;
+                : `<div class="decision-compact-tail"><span class="decision-compact-hint">${esc(statusText)}</span><span class="decision-compact-arrow">${esc(t('详情'))} ›</span></div>`;
 
         return `<article class="decision-history-card ${tone}${compact ? ' is-compact' : ''}" ${detail ? '' : 'data-index="'+index+'" tabindex="0" role="button"'}>
             <div class="decision-history-main">

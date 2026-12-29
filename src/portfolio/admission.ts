@@ -38,6 +38,7 @@ export type Approval = {
 	quantity: number;
 	leverage: number;
 	beforeQuote?: () => Promise<void>;
+	onQuoteRejection?: (evidence: import("./executionDiagnostics").QuoteRejection) => void;
 	beforeLeverage: () => Promise<void>;
 	beforeSend: (
 		intent: string,

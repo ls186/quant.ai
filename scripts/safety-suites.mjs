@@ -53,6 +53,7 @@ export const safetySuites = {
     'operationalMetrics.test.ts',
     'tradeAttribution.test.ts',
     'aiPortfolioAdapter.test.ts',
+    'portfolioAudit.test.ts',
     'aiPortfolioEvaluation.test.ts',
     'quantOrderBudget.test.ts',
     'multiQuant.test.ts',

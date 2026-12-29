@@ -377,9 +377,11 @@
 		el("load").disabled = el("reload").disabled = busy;
 	}
 	const text = key => window.QuantI18n.t(key);
-	const sourceLabels = { periodic:"周期评估", scanner:"扫描触发", review:"持仓复核", recheck:"等待重评" };
+	const sourceLabels = { periodic:"周期评估", scanner:"扫描触发", review:"持仓复核", recheck:"重评触发" };
 	const codes = {
 		...statusLabels, ...sourceLabels,
+		unfilled:"委托未成交", cross_engine_positions_read_failed:"跨引擎持仓读取失败",
+		position_read_failed:"持仓读取失败", position_valuation_failed:"持仓估值失败",
 		review_only:"本轮仅复核已有仓位，开仓权限以其他轮次为准", event_risk:"市场事件限制", group:"相关组预算不足",
 		group_data_missing:"相关性样本不足，保守合组", wait_scope:"超出重评范围",
 		open:"挂单中", resting:"挂单中", cancelled:"已撤单", partially_filled:"部分成交", filled:"已成交", failed:"失败",
@@ -448,9 +450,9 @@
 			if (key.startsWith("portfolio_exit:")) return text("平仓待核验");
 			const base = key.split(":")[0];
 			if (base && Object.hasOwn(codes, base)) return text(codes[base]);
-			if (key.startsWith("portfolio_entry_")) return text(codes.portfolio_entry_blocked);
+			if (key.startsWith("portfolio_entry_")) return window.QuantUI?.executionLabel?.(key) || text(codes.portfolio_entry_blocked);
 		}
-		return String(key);
+		return window.QuantUI?.executionLabel?.(key) || String(key);
 	};
 	const num = (v,d=4) => Number.isFinite(v) ? v.toLocaleString(document.documentElement.lang,{maximumFractionDigits:d,useGrouping:false}) : "—";
 	const usd = (v) => {
@@ -587,15 +589,37 @@
 		if(reviews)box.append(part("p","",text("持仓复核独立统计，不计入开仓评估")+" · "+num(reviews.cycles,0)));
 		if (!data.rows.some(r=>r.source!=="review")) box.append(part("span","",text("暂无组合执行轮次")));
 	}
+	const recheckStates = {
+		wait_invalidated:"重评条件失效，已跳过", pending:"重评排队中", running:"重评运行中", completed:"重评任务已完成",
+		expired:"重评任务已过期", failed:"重评任务失败，原因待核", interrupted:"重评任务中断",
+		skipped:"重评任务已跳过", quote_blocked:"重评任务已结束（报价拦截）", unknown:"重评任务状态未核实",
+	};
+	function outcomeLabel(c) {
+		const a = c.audit;
+		if (!a) return label(c.blocks?.includes("daily_loss_unknown") ? "check_required" : c.status);
+		const parts = [];
+		if (a.issue) parts.push(text("异常待核"));
+		if (a.duplicate) parts.push(text("重复开仓回执"));
+		if (a.blocked) parts.push(text("风控拦截"));
+		if (a.quoteRejection) parts.push(text("开仓未发单"));
+		if (a.filled) parts.push(text("开仓成交"));
+		if (a.pending) parts.push(text("挂单中"));
+		if (a.unfilled) parts.push(text("委托未成交"));
+		else if (a.inactive) parts.push(text("已评估未执行"));
+		if (a.reservationReleased) parts.push(text("风险预留已释放"));
+		if (!parts.length) parts.push(label(c.status));
+		if (c.recheckStatus) parts.push(text(recheckStates[c.recheckStatus] || recheckStates.unknown));
+		return parts.join(" · ");
+	}
 	function describe(c) {
 		const plan = c.plan;
 		const selected = plan?.choices?.find(x => x.action === "select");
 		const q = c.candidates?.find(x => x.id === selected?.candidateId)?.quote;
 		const exit = plan?.reviews?.find(x=>x.action!=="hold");
 		const change = plan?.orderReviews?.find(x=>x.action!=="keep");
-		const issue = c.blocks?.includes("daily_loss_unknown") || ["rejected","failed","uncertain","check_required","expired","released"].includes(c.status);
-		const filled = c.actions?.some(a=>a.status==="settled" || a.status==="partially_filled") || ["settled","partially_filled"].includes(c.status);
-		const group = issue ? "issue" : c.status==="resting" ? "pending" : filled ? "filled" : "review";
+		const group = c.audit?.group || (c.blocks?.includes("daily_loss_unknown") ||
+			["rejected","failed","uncertain","check_required","expired","released"].includes(c.status)
+			? "issue" : c.status==="resting" ? "pending" : "other");
 		const nativeLabels=(c.actions||[]).flatMap(a=>{
             try{
                 const r=typeof a.receipt==="string"?JSON.parse(a.receipt):a.receipt;
@@ -636,13 +660,26 @@
 				: badge("is-danger",text("未生成有效计划"))
 		);
 		if(c.model) metaRow.append(badge("is-mono",c.model+(Number.isFinite(c.usage?.latencyMs)?" · "+num(c.usage.latencyMs,0)+" ms":"")));
+		if (c.audit) metaRow.append(badge(c.audit.issue ? "is-danger" : c.audit.blocked ? "is-warn" : "is-muted", outcomeLabel(c)));
 		verdictBox.append(metaRow);
+		const evidence = c.audit?.quoteRejection;
+		if (evidence) {
+			const side = evidence.bookSide === "ask" ? text("卖一价") : text("买一价");
+			verdictBox.append(part("div","ph-reason-row",[
+				side+" "+evidence.price, text("快照价")+" "+evidence.snapshotPrice,
+				text("授权区间")+" ["+evidence.low+", "+evidence.high+"]",
+				text("盘口接收")+" "+new Date(evidence.receivedAt).toISOString(),
+				text("拦截时间")+" "+new Date(evidence.blockedAt).toISOString(),
+			].join(" · ")));
+		} else if (c.reason === "portfolio_quote") {
+			verdictBox.append(part("div","ph-reason-row",text("缺少完整拦截证据，请核对委托回执")));
+		}
 
 		const rawReasons=[...new Set([c.reason,...(c.blocks||[])].filter(Boolean))];
 		if(rawReasons.length){
 			const reasonRow=node("div"); reasonRow.className="ph-reason-row";
 			for(const code of rawReasons){
-				const isWarn=["rejected","failed","uncertain","check_required","expired","released"].includes(c.status)
+				const isWarn=c.audit ? c.audit.issue : ["rejected","failed","uncertain","check_required","expired","released"].includes(c.status)
 					|| ["account_halt","portfolio_execution_unavailable","inventory_mismatch","pending_order","unverified_position"].includes(code);
 				reasonRow.append(badge(isWarn?"is-danger":"is-warn",label(code),code));
 			}
@@ -854,7 +891,7 @@
 			let r={};
 			try { r=(typeof act.receipt==="string"?JSON.parse(act.receipt):act.receipt)||{}; } catch {}
 			const tags=[
-				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed"].includes(act.status)?"is-danger":["uncertain","check_required"].includes(act.status)?"is-warn":"is-cyan",text:label(act.status==="settled" && ["reduce","close"].includes(act.action) ? "filled" : act.status),raw:act.status},
+				{cls:["settled","filled","partially_filled"].includes(act.status)?"is-ok":["rejected","failed"].includes(act.status)?"is-danger":["uncertain","check_required"].includes(act.status)?"is-warn":"is-cyan",text:act.action==="select" && c.audit?.reservationReleased ? text("风险预留已释放") : label(act.status==="settled" && ["reduce","close"].includes(act.action) ? "filled" : act.status),raw:act.status},
 			];
 			if(act.action==="add" && r.state==="filled" && Number(r.quantity)>0 && r.orderId && ["settled","check_required"].includes(act.status)){
 				tags[0]={cls:"is-ok",text:label("filled"),raw:"filled"};
@@ -865,13 +902,14 @@
                 tags[0].text=window.tradeReceiptLabel("filled",r.source);
                 tags.push({cls:"is-muted",text:text("本地请求未成交")});
             }
-            if(r.execution) tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
+            if(typeof r.execution==="string") tags.push({cls:"is-mono",text:r.execution.toUpperCase()});
 			if(r.reasonCode && !(act.status==="settled" && r.reasonCode==="receipt_pending")) tags.push({cls:"is-warn",text:label(r.reasonCode),raw:r.reasonCode});
+			const confirmed = act.action!=="select" || c.audit?.filled || c.audit?.unfilled;
 			const meta=[
 				r.limit && text("挂单价")+" "+num(r.limit,4),
 				r.requested && text("委托量")+" "+num(r.requested,4),
-				r.quantity!=null && text("成交量")+" "+num(r.quantity,4),
-				r.price && text("成交价")+" "+num(r.price,10),
+				confirmed && r.quantity!=null && text("成交量")+" "+num(r.quantity,4),
+				confirmed && r.price && text("成交价")+" "+num(r.price,10),
 				r.stopPrice && text("止损价")+" "+num(r.stopPrice,10),
 				r.fee!=null && text("手续费")+" "+usd(r.fee)+" USDT",
 				r.expires && at(Date.parse(r.expires)),
@@ -994,17 +1032,17 @@
 		area.replaceChildren();
 		const rows=cycles.map(c=>({c,...describe(c)}));
 		bind(el("counts"),"最近 {n} 轮 · 成交 {filled} · 挂单中 {open} · 需关注 {issue}",{
-			n:rows.length,filled:rows.filter(x=>x.group==="filled").length,open:rows.filter(x=>x.group==="pending").length,issue:rows.filter(x=>x.group==="issue").length});
+			n:rows.length,filled:rows.filter(x=>x.c.audit?.filled).length,open:rows.filter(x=>x.c.audit?.pending).length,issue:rows.filter(x=>x.group==="issue").length});
 		for (const {c,head,note,group} of rows) {
 			if(filter.value==="review" ? c.source!=="review" :
-				filter.value!=="all" && filter.value!==group && filter.value!==c.source) continue;
+				filter.value!=="all" && filter.value!==group && !c.audit?.[filter.value] && filter.value!==c.source) continue;
 			const box=node("details"), header=node("summary");
 			box.className="ph-cycle"; box.dataset.id=c.id; box.dataset.group=group;
 			const time=part("span","ph-time",at(c.asOf));
 			time.append(part("small","",label(c.source)+" · "+text(modeLabels[c.mode]||c.mode)));
 			const title=part("strong","ph-title",head);
 			title.append(part("small","",note));
-			header.append(time,title,part("span","ph-state",label(c.blocks?.includes("daily_loss_unknown")?"check_required":group==="filled" && c.status==="reviewed" ? "filled" : c.status)));
+			header.append(time,title,part("span","ph-state",outcomeLabel(c)));
 			box.append(header);
 			const expand=()=>{if(box.open && !box.querySelector(".ph-body")) detail(c,box);};
 			box.addEventListener("toggle",expand);
@@ -1121,7 +1159,8 @@
 				window.monitor?.loadOpsSafetyStatus?.();
 			}
 			if (data.admission !== undefined) renderAdmission(data.admission);
-			if (data.cycles) render(data.cycles,cycleId);
+			if (data.cycles && !cycleId) render(data.cycles);
+			else if (data.cycles) for (const c of data.cycles) cycleCache.set(c.id,c);
 			if (data.policy) {
 				const trigger = {hybrid:"混合驱动",event:"仅扫描事件",periodic:"仅周期"};
 				const state = data.policy.mode==="legacy" ? "传统模式" : trigger[data.policy.trigger || "periodic"];
@@ -1181,19 +1220,15 @@
 	}
 
 	window.PortfolioAuditBridge = {
+		label, outcomeLabel,
 		getCycles: () => lastCycles || [],
 		getCycleById: (id) => (id ? cycleCache.get(id) || null : null),
 		fetchCycleById,
 		describeCycle: (c) => {
 			const d = describe(c);
-			const stateKey = c.blocks?.includes("daily_loss_unknown")
-				? "check_required"
-				: d.group === "filled" && c.status === "reviewed"
-					? "filled"
-					: c.status;
 			return {
 				...d,
-				statusText: label(stateKey),
+				statusText: outcomeLabel(c),
 				sourceText: label(c.source),
 				modeText: text(modeLabels[c.mode] || c.mode),
 				timeText: at(c.asOf),

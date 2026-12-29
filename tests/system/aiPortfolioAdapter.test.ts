@@ -501,6 +501,19 @@ if (emergency) {
 		);
 		assert.equal(resOut.reasonCode, "portfolio_quote", JSON.stringify(resOut));
 		assert.equal(driftSubmitted, 0);
+		const [blocked] = await history(db, sOut.environment, 1, sOut.snapshotId);
+		const selected = blocked.actions.find(a => a.action === "select")!;
+		assert.equal(selected.status, "released");
+		const {quoteRejection} = JSON.parse(String(selected.receipt));
+		const {receivedAt, blockedAt, ...details} = quoteRejection;
+		assert(receivedAt >= sOut.asOf && receivedAt <= blockedAt && blockedAt <= Date.now());
+		const [low, high] = sOut.candidates.find(c => c.id === pOut.preferred)!.range;
+		assert.deepEqual(details, {stage:"before_submission", side:"long", bookSide:"ask",
+			price:102, snapshotPrice:100, low, high});
+		const reserved = (await db.execute({sql:"SELECT status,remaining FROM account_risk_reservations WHERE id=?",
+			args:[selected.intent_id]})).rows[0];
+		assert.equal(reserved.status, "released");
+		assert.equal(reserved.remaining, 0);
 
 		// In-band slight adverse drift (+0.08%, inside approved band) must succeed and respect range & risk cap.
 		liveBid = 99.99; liveAsk = 100.00;

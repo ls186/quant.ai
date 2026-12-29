@@ -3452,7 +3452,16 @@ export const openPositionTool = createTool({
         const maxApprovedPrice = approval.range ? approval.range[1] : (side==="long" ? approval.price : Infinity);
         const block = portfolioQuoteBlock(approval, {exchange,side,executionType:openOrderExecution.executionType,
           source:executionReferenceSource,price:executionReferencePrice,leverage:adjustedLeverage});
-        if (block) return { success:false, ...block };
+        if (block) {
+          if (block.reasonCode === "portfolio_quote" && approval.range) {
+            approval.onQuoteRejection?.({
+              stage: "before_submission", side, bookSide: side === "long" ? "ask" : "bid",
+              price: executionReferencePrice, receivedAt: referenceReceivedAt, blockedAt: Date.now(),
+              snapshotPrice: approval.price, low: approval.range[0], high: approval.range[1],
+            });
+          }
+          return { success:false, ...block };
+        }
         const tick = Number(contractInfo.priceTick ?? contractInfo.tickSize ?? contractInfo.price_tick);
         const driftedAdversely = side==="long"
           ? executionReferencePrice > approval.price

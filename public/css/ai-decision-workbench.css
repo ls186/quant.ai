@@ -500,6 +500,7 @@
 
 #tab-ai-logs .ai-stream-item-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -527,8 +528,10 @@
   padding: 2px 7px;
   font-size: 11px;
   font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid rgba(159, 194, 215, 0.24);
   color: #b8cddb;
   background: rgba(22, 40, 58, 0.55);

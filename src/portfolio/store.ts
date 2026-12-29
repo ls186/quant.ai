@@ -215,7 +215,7 @@ export async function history(
 	args.push(cycleId ? 1 : limit);
 	const rows = (
 		await db.execute({
-			sql: `SELECT * FROM ai_portfolio_cycles WHERE ${clauses.join(" AND ")} ORDER BY as_of DESC LIMIT ?`,
+			sql: `SELECT * FROM ai_portfolio_cycles WHERE ${clauses.join(" AND ")} ORDER BY as_of DESC,id DESC LIMIT ?`,
 			args,
 		})
 	).rows;

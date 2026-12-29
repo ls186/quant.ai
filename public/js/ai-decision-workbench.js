@@ -116,16 +116,12 @@
     function updateKpiStrip() {
         const cycles = state.portfolioCycles || [];
         const bridge = window.PortfolioAuditBridge;
-        let filled = 0;
-        let pending = 0;
-        let issue = 0;
+        const counts = { filled: 0, pending: 0, issue: 0, blocked: 0, inactive: 0 };
         for (const c of cycles) {
-            const d = bridge?.describeCycle ? bridge.describeCycle(c) : null;
-            if (!d) continue;
-            if (d.group === 'filled') filled += 1;
-            else if (d.group === 'pending') pending += 1;
-            else if (d.group === 'issue') issue += 1;
+            const flags = c.audit || { [bridge?.describeCycle?.(c)?.group]: true };
+            for (const key of Object.keys(counts)) if (flags[key]) counts[key]++;
         }
+        const { filled, pending, issue } = counts;
 
         const cyclesVal = byId('ai-kpi-cycles');
         const cyclesSub = byId('ai-kpi-cycles-sub');
@@ -135,10 +131,7 @@
                 : '—';
         }
         if (cyclesSub) {
-            const entries = state.monitorData?.entries;
-            cyclesSub.textContent = Number.isFinite(entries)
-                ? t('累计触发开仓 {n} 次 · 点击筛选成交', { n: entries })
-                : t('点击筛选已成交记录');
+            cyclesSub.textContent = t('按开仓回执去重 · 点击筛选成交');
         }
 
         const attVal = byId('ai-kpi-attention');
@@ -154,7 +147,8 @@
         }
 
         // Update chip count badges
-        const counts = { filled, pending, issue };
+        const attentionSub = byId('ai-kpi-attention-sub');
+        if (attentionSub) attentionSub.textContent = t(pending && !issue ? '点击筛选挂单' : '点击筛选待核验与异常');
         for (const [key, val] of Object.entries(counts)) {
             const badge = root.querySelector(`[data-chip-count="${key}"]`);
             if (badge) {
@@ -213,7 +207,10 @@
 
     // --- 3. Item Normalization ---
     function getPortfolioTone(group, status) {
-        if (group === 'filled' || ['settled', 'filled', 'partially_filled'].includes(status)) return 'success';
+        if (group === 'issue') return 'danger';
+        if (group === 'blocked') return 'warn';
+        if (group === 'inactive') return 'neutral';
+        if (group === 'filled') return 'success';
         if (group === 'pending' || ['resting', 'pending', 'open'].includes(status)) return 'info';
         if (['failed', 'error'].includes(status)) return 'danger';
         if (group === 'issue' || ['cancelled', 'canceled', 'rejected', 'blocked', 'expired', 'uncertain', 'check_required', 'released'].includes(status)) return 'warn';
@@ -237,7 +234,7 @@
         const modelText = String(c.model || '').toLowerCase() === 'deterministic' ? t('规则引擎') : (c.model || '');
         const subParts = [d.note, modelText, latency].filter(Boolean);
         let metricPill = '';
-        const filledAct = (c.actions || []).find((a) => ['settled', 'filled', 'partially_filled'].includes(a.status));
+        const filledAct = c.audit?.filled && (c.actions || []).find(a => a.action === 'select');
         if (filledAct) {
             try {
                 const r = typeof filledAct.receipt === 'string' ? JSON.parse(filledAct.receipt) : filledAct.receipt;
@@ -296,23 +293,15 @@
             const source = p.source || (p.triggerSymbols ? 'scanner' : Number(log.iteration) > 0 ? 'periodic' : 'review');
             const sourceLabel = source === 'scanner'
                 ? `${t('扫描触发')}${p.triggerSymbols ? ' · ' + p.triggerSymbols : ''}`
-                : t(source === 'periodic' ? '周期评估' : source === 'recheck' ? '等待重评' : '持仓复核');
-            const statusText = mon?.formatPortfolioDecisionStatus
-                ? mon.formatPortfolioDecisionStatus(p.status)
-                : (p.status || '—');
+                : t(source === 'periodic' ? '周期评估' : source === 'recheck' ? '重评触发' : '持仓复核');
+            const statusText = window.PortfolioAuditBridge?.outcomeLabel(p) || mon?.formatPortfolioDecisionStatus?.(p.status) || p.status || '—';
             const statusKey = String(p.status || '').toLowerCase();
-            const group = ['settled', 'filled', 'partially_filled'].includes(statusKey)
-                ? 'filled'
-                : ['resting', 'pending', 'open'].includes(statusKey)
-                    ? 'pending'
-                    : ['failed', 'error', 'cancelled', 'canceled', 'rejected', 'blocked', 'expired', 'uncertain', 'check_required', 'released'].includes(statusKey)
-                        ? 'issue'
-                        : 'review';
+            const group = p.audit?.group || 'other';
             const tone = getPortfolioTone(group, statusKey);
             const modelText = String(p.model || '').toLowerCase() === 'deterministic' ? t('规则引擎') : (p.model || '');
             const latency = Number.isFinite(Number(p.latency)) && Number(p.latency) > 0 ? `${Math.round(Number(p.latency))} ms` : '';
             const reasonText = mon?.formatPortfolioDecisionReason ? mon.formatPortfolioDecisionReason(p.reason) : (p.reason || '');
-            const metricPill = Number(p.quantity) > 0 ? `${p.quantity} @ ${p.price}` : '';
+            const metricPill = p.audit?.filled && Number(p.quantity) > 0 && p.price ? `${p.quantity} @ ${p.price}` : '';
             return {
                 key: `p:${p.id}`,
                 kind: 'portfolio',
@@ -421,7 +410,7 @@
             const filtered = normalized.filter((item) => {
                 const matchChip = state.chipFilter === 'review'
                     ? item.source === 'review'
-                    : item.group === state.chipFilter || item.source === state.chipFilter;
+                    : item.cycle?.audit?.[state.chipFilter] === true || item.group === state.chipFilter || item.source === state.chipFilter;
                 if (!matchChip) return false;
                 if (q && !item.searchBlob.includes(q)) return false;
                 return true;
@@ -473,9 +462,10 @@
                 : t('暂无匹配的 AI 决策记录');
             listEl.innerHTML = `<div class="decision-empty-state">${esc(emptyMsg)}</div>`;
             updateDetailNavButtons();
-            if (options.autoSelect && !state.selectedItem) {
-                renderDetailEmpty();
-            }
+            state.selectedItem = null;
+            state.selectedKey = null;
+            state.detailRequestSeq++;
+            renderDetailEmpty();
             return;
         }
 
@@ -747,6 +737,16 @@
 
     document.addEventListener('quant:portfolio-monitor-updated', (event) => {
         state.monitorData = event.detail?.data || null;
+        const rows = state.monitorData?.rows;
+        // The monitor polls independently. Refresh all 50 details together
+        // when a new cycle, receipt, or dispatch state changes the window.
+        if (Array.isArray(rows) && !state.monitorData.start && (rows.length !== state.portfolioCycles.length ||
+            rows.some((r,i) => {
+                const c = state.portfolioCycles[i];
+                return !c || c.id !== r.id || c.status !== r.status || c.reason !== r.reason ||
+                    c.recheckStatus !== r.recheckStatus || c.audit?.group !== r.audit?.group ||
+                    c.audit?.filled !== r.audit?.filled;
+            }))) void window.PortfolioAuditBridge?.reload?.();
         updateKpiStrip();
     });
 

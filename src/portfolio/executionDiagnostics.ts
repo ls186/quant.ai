@@ -101,6 +101,20 @@ export function assertEntryFresh(
 	if (s.expiresAt - now <= reserveMs) throw Error("portfolio_entry_deadline");
 }
 
+// Stored only with an atomic reserved -> released transition. receivedAt is
+// the local receipt time of the actual book used (possibly cached).
+export type QuoteRejection = {
+	stage: "before_submission";
+	side: "long" | "short";
+	bookSide: "ask" | "bid";
+	price: number;
+	receivedAt: number;
+	blockedAt: number;
+	snapshotPrice: number;
+	low: number;
+	high: number;
+};
+
 export function portfolioQuoteBlock(
 	approval: { price: number; leverage: number; range?: readonly number[] },
 	input: {

@@ -1,3 +1,4 @@
+import { withRecheckStatus } from "../portfolio/recheckStatus";
 import {queryDiscovery,QueryError} from "../marketDiscovery/diagnostics";
 import {assertNoPolicyKeys,isPolicyKey} from "../system/policyKeys";
 import {discoveryCosts} from "../marketDiscovery/cost";
@@ -48,6 +49,7 @@ import { nativeProtectionView } from "../services/nativeProtectionView";
 import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import { quantEnvironment } from "../quant/environment";
 import { decisionPerformance } from "../portfolio/performance";
+import { auditPage } from "../portfolio/audit";
 import { decisionSource } from "../portfolio/decisionHistory";
 import { getTradableBaseSymbols, shouldIncludeInScannerUniverse } from "../system/tradableUniverse";
 import { rankWhitelistSymbols, whitelistMetrics } from "../system/whitelistRanking";
@@ -6714,6 +6716,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			});
 			const total = (countRes.rows[0] as any).total || 0;
 
+			const portfolioRows = result.rows.filter(row => row.portfolio).map(row => JSON.parse(String(row.portfolio)));
+			const summaries = await withRecheckStatus(reader, await auditPage(reader, quantEnvironment().id, portfolioRows));
+			const byCycle = new Map(summaries.map(p => [p.id,p]));
 			const logs = result.rows.map((row: any) => {
 				const {decisionCompletion,postProcessing}=readDecisionAuditStatus(row.market_analysis);
 				let actionsCount = 0;
@@ -6730,7 +6735,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					id: row.id,
 					timestamp: row.timestamp,
 					iteration: row.iteration,
-					...(row.portfolio ? { portfolio: JSON.parse(row.portfolio) } : {}),
+					...(row.portfolio ? { portfolio: byCycle.get(String(row.id).slice("portfolio:".length)) } : {}),
 					decision: row.decision,
 					decisionCompletion,
 					postProcessing,
