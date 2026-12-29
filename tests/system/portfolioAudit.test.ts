@@ -18,7 +18,7 @@ const { withRecheckStatus } = await import("../../src/portfolio/recheckStatus");
 const environment = quantEnvironment().id;
 const now = Date.now();
 const id = (i:number) => i.toString(16).padStart(64,"0");
-const evidence = {stage:"before_submission",side:"long",bookSide:"ask",price:96.86,
+const evidence = {symbol:"AAVE",stage:"before_submission",side:"long",bookSide:"ask",price:96.86,
 	snapshotPrice:96.82,low:96.80,high:96.85,receivedAt:now-35,blockedAt:now};
 for (const side of ["long","short"]) {
 	for (const price of [96.799,96.80,96.82,96.85,96.851]) {
@@ -27,7 +27,9 @@ for (const side of ["long","short"]) {
 		assert.equal(block?.reasonCode,price<96.8 || price>96.85 ? "portfolio_quote" : undefined);
 		const quoteRejection = {...evidence,price,side,bookSide:side==="long"?"ask":"bid"};
 		const c = {mode:"execute",status:"released",reason:"portfolio_quote",
-			actions:[{action:"select",status:"released",intent_id:"reserved",receipt:{quoteRejection}}]};
+			plan:{preferred:"a",choices:[{action:"select",candidateId:"a"}]},
+			candidates:[{id:"a",quote:{symbol:"AAVE",side,entry:96.82},range:[96.80,96.85]}],
+			actions:[{action:"select",target:"candidate:a",status:"released",intent_id:"reserved",receipt:{quoteRejection}}]};
 		assert.equal(!!auditCycle(c).audit.quoteRejection,!!block);
 		assert.equal(auditCycle({...c,actions:[{...c.actions[0],receipt:{quoteRejection,orderId:"sent"}}]}).audit.issue,true);
 	}
@@ -39,6 +41,46 @@ for (const receipt of [{uid:"p",quantity:1,state:"uncertain"}, {uid:"p",quantity
 const unresolved = auditCycle({status:"settled",mode:"execute",reason:"receipt_pending",
 	actions:[{action:"select",status:"settled",receipt:{uid:"p",quantity:1}}]});
 assert(unresolved.audit.issue && !unresolved.audit.filled);
+const authorization = {
+	plan:{preferred:"a",choices:[{action:"select",candidateId:"a",execution:"ioc"}]},
+	candidates:[{id:"a",quote:{symbol:"AAVE",side:"long",entry:96.82},range:[96.80,96.85]}],
+};
+const selected = {action:"select",target:"candidate:a",status:"released",intent_id:"reserved",receipt:{quoteRejection:evidence}};
+const original = {...authorization,mode:"execute",status:"released",reason:"portfolio_quote",actions:[selected]};
+for (const invalid of [
+	{plan:null}, {candidates:[]}, {candidates:authorization.candidates.concat(authorization.candidates)},
+	{plan:{...authorization.plan,preferred:"other"}},
+	{plan:{...authorization.plan,choices:[{action:"select",candidateId:"a",execution:"gtx"}]}},
+	{actions:[{...selected,target:"candidate:other"}]},
+	{actions:[{...selected,decision:{proposal:{action:"select",candidateId:"other"}}}]},
+	...[{side:"short",bookSide:"bid"},{bookSide:"bid"},{symbol:"BTC"},{symbol:undefined},
+		{snapshotPrice:96.81},{low:96.79},{high:96.84}].map(change=>({
+		actions:[{...selected,receipt:{quoteRejection:{...evidence,...change}}}],
+	})),
+]) {
+	const {audit} = auditCycle({...original,...invalid});
+	assert(audit.issue && !audit.blocked && !audit.filled && !audit.quoteRejection,JSON.stringify(invalid));
+}
+const standalone = {action:"select",status:"settled",target:"candidate:a",receipt:{uid:"unique",quantity:1}};
+const opened = {...authorization,status:"settled",mode:"execute",reason:null,actions:[standalone]};
+const seen = new Set<string>();
+for (const change of [
+	...["unfilled","rejected","interrupted","pending_reconciliation","receipt_pending","cancelled","expired"]
+		.flatMap(state=>[{state},{status:state},{reasonCode:state}]),
+	{symbol:"BTC"}, {side:"short"}, {bookSide:"bid"}, {intentState:"unfilled"}, {execution:"gtx"}, {candidateId:"b"},
+	{uid:"AAVE-short-medium_term-99"}, {quoteRejection:evidence},
+]) {
+	const {audit}=auditCycle({...opened,actions:[{...standalone,receipt:{...standalone.receipt,...change}}]},seen);
+	assert(audit.issue && !audit.filled && !audit.quoteRejection,JSON.stringify(change));
+}
+assert.equal(seen.size,0);
+const partial = auditCycle({mode:"execute",status:"resting",reason:null,actions:[{
+	action:"select",status:"resting",receipt:{uid:"partial",orderId:"p",quantity:1,execution:"gtx"},
+}]});
+assert(partial.audit.pending && partial.audit.filled && !partial.audit.issue);
+const independent = auditCycle({...opened,actions:[standalone,{action:"close",status:"check_required"}]},seen);
+assert(independent.audit.issue && independent.audit.filled);
+assert.equal(seen.size,1);
 let db = createClient({url});
 await db.executeMultiple(CREATE_TABLES_SQL);
 await initPortfolio(db);
@@ -56,13 +98,17 @@ for (let i=1; i<=52; i++) {
 		case 4: status="uncertain"; reason="receipt_pending"; action="select"; receipt=fill; break;
 		case 5: status="released"; reason="unfilled"; action="select"; receipt={orderId:"sent",quantity:0}; break;
 		case 6: action="close"; actionStatus="settled"; receipt=fill; break;
-		case 7: status="resting"; action="select"; receipt={orderId:"rest",quantity:0}; break;
+		case 7: status="resting"; action="select"; receipt={orderId:"rest",quantity:0,execution:"gtx"}; break;
 		case 8: status="failed"; reason="portfolio_execution_failed"; action="select"; break;
 		case 9: status="released"; reason="closed_after_fill"; action="select"; receipt={...fill,uid:"closed",orderId:"c"}; break;
-		case 10: status="resting"; action="select"; receipt={...fill,uid:"partial",orderId:"p"}; break;
+		case 10: status="resting"; action="select"; receipt={...fill,uid:"partial",orderId:"p",state:"partially_filled",execution:"gtx"}; break;
 		case 11: status="settled"; action="select"; receipt="broken-json"; break;
 		case 12: status="released"; action="select"; break;
 		case 13: status="reviewed"; action="reduce"; actionStatus="check_required"; break;
+		case 15: status="planning"; break;
+		case 16: status="released"; action="select"; reason="portfolio_quote";
+			receipt={quoteRejection:{...evidence,side:"short",bookSide:"bid"}}; break;
+		case 17: status="settled"; action="select"; receipt={...fill,state:"unfilled"}; break;
 		case 25: case 45: case 51:
 			status="settled"; action="select"; receipt=i===51 ? {...fill,uid:"outside"} : fill; break;
 	}
@@ -72,10 +118,11 @@ for (let i=1; i<=52; i++) {
 		account:{equity:499.43,available:435.79,aiHeld:0,aiReserved:0,aiSlots:3},totals:{gross:63.7,net:63.7},
 		candidates:[{id:"aave",quote:{symbol:"AAVE",side:"long",entry:96.82},range:[96.8,96.85],budget:{ok:true}}]};
 	const proposal = {preferred:action==="select"?"aave":"cash",stance:"normal",reviews:[],
-		nextReviewRuleId:i===14?"target":"periodic",choices:[{action,ruleId:"target",candidateId:"aave",execution:"ioc",reasonCode:"relative_strength"}]};
+		nextReviewRuleId:i===14?"target":"periodic",choices:[{action,ruleId:"target",candidateId:"aave",execution:status==="resting"?"gtx":"ioc",reasonCode:"relative_strength"}]};
 	await db.execute({sql:"INSERT INTO ai_portfolio_cycles VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
 		args:[id(i),environment,epoch,cycle,"execute",asOf,asOf+30000,JSON.stringify(snapshot),status,
-			"deepseek-flash",JSON.stringify({latencyMs:2288}),JSON.stringify(proposal),null,reason,now]});
+			"deepseek-flash",JSON.stringify({latencyMs:2288}),status==="planning"?null:JSON.stringify(proposal),null,reason,now]});
+	if(status==="planning") continue;
 	await db.execute({sql:"INSERT INTO ai_portfolio_actions VALUES(?,?,?,?,?,?,?,?)",
 		args:[id(i),"candidate:aave",action,"{}",actionStatus||status,"r"+i,
 			receipt===null?null:typeof receipt==="string"?receipt:JSON.stringify(receipt),now]});
@@ -153,8 +200,16 @@ assert.equal(monitor.rows[0].recheckStatus,"quote_blocked");
 assert.deepEqual(portfolio.cycles[0].audit.quoteRejection,evidence);
 assert.equal(portfolio.cycles[1].audit.quoteRejection,null);
 assert.equal(portfolio.cycles[4].audit.unfilled,true);
+assert.equal(portfolio.cycles[14].plan,null);
+assert.equal(portfolio.cycles[14].status,"planning");
+for (const i of [16,17]) {
+	const c = portfolio.cycles[i-1];
+	assert(c.audit.issue && !c.audit.filled && !c.audit.quoteRejection && !c.audit.blocked);
+	assert.deepEqual(pages[0].logs[i-1].portfolio.audit,c.audit);
+	assert.deepEqual((await read(base+"?cycleId="+id(i))).cycles[0].audit,c.audit);
+}
 assert.equal(portfolio.cycles[44].audit.duplicate,true);
-assert.deepEqual(monitor.rows.filter((r:any)=>r.audit.issue).map((r:any)=>r.id),[3,4,8,9,11,12,13,45].map(id));
+assert.deepEqual(monitor.rows.filter((r:any)=>r.audit.issue).map((r:any)=>r.id),[3,4,8,9,11,12,13,16,17,45].map(id));
 assert.deepEqual(monitor.rows.filter((r:any)=>r.audit.pending).map((r:any)=>r.id),[7,10].map(id));
 assert.equal((await read(base+"?cycleId="+id(52))).cycles.length,1);
 if(process.argv.includes("--browser")) console.log("AUDIT_FIXTURE="+JSON.stringify({portfolio,monitor,pages}));

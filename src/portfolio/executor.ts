@@ -428,7 +428,7 @@ export async function executePortfolio(
 			}
 		}
 		const rejectionReceipt = !sent && !maker && denial === "portfolio_quote" && quoteRejection
-			? { quoteRejection } : undefined;
+			? { quoteRejection: { ...quoteRejection, symbol: q.symbol } } : undefined;
 		if (await finishReservation(db, id, ["reserved"], "released", denial, rejectionReceipt))
 			return result(false, denial);
 		if (

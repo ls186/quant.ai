@@ -6,6 +6,7 @@ const emergency = process.argv.includes("--missing-stop");
 import { createClient } from "@libsql/client";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { defaults } from "../../src/portfolio/policy";
+import { auditCycle } from "../../src/portfolio/audit";
 import { decisionSource } from "../../src/portfolio/decisionHistory";
 import { history, saveConfiguration } from "../../src/portfolio/store";
 import { capturePortfolio } from "../../src/portfolio/capture";
@@ -505,10 +506,11 @@ if (emergency) {
 		const selected = blocked.actions.find(a => a.action === "select")!;
 		assert.equal(selected.status, "released");
 		const {quoteRejection} = JSON.parse(String(selected.receipt));
+		assert.deepEqual(auditCycle(blocked).audit.quoteRejection,quoteRejection);
 		const {receivedAt, blockedAt, ...details} = quoteRejection;
 		assert(receivedAt >= sOut.asOf && receivedAt <= blockedAt && blockedAt <= Date.now());
 		const [low, high] = sOut.candidates.find(c => c.id === pOut.preferred)!.range;
-		assert.deepEqual(details, {stage:"before_submission", side:"long", bookSide:"ask",
+		assert.deepEqual(details, {stage:"before_submission", symbol:sOut.candidates.find(c => c.id === pOut.preferred)!.quote.symbol, side:"long", bookSide:"ask",
 			price:102, snapshotPrice:100, low, high});
 		const reserved = (await db.execute({sql:"SELECT status,remaining FROM account_risk_reservations WHERE id=?",
 			args:[selected.intent_id]})).rows[0];
@@ -538,6 +540,8 @@ if (emergency) {
 			}),
 		);
 		assert.equal(resIn.reasonCode, "settled", JSON.stringify(resIn));
+		const [settled] = await history(db,sIn.environment,1,sIn.snapshotId);
+		assert.equal(auditCycle(settled).audit.filled,true);
 		assert.equal(driftSubmitted, 1);
 		assert(driftedOrder.price > 100 && driftedOrder.price <= picked.range[1], `unexpected drifted price ${driftedOrder.price}`);
 		const driftedPos = (

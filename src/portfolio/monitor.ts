@@ -11,7 +11,7 @@ export async function portfolioMonitor(db: Client) {
 	const schema = new Set((await db.execute("SELECT name FROM sqlite_master WHERE type='table'")).rows.map(r=>r.name));
 	const latest = schema.has("ai_portfolio_cycles") ? (await db.execute({
 		sql: `SELECT c.id,c.as_of,c.mode,c.status,c.reason,c.model,
-          c.cycle, json_extract(c.snapshot,'$.signalBatch.signals') signals,
+          c.cycle, c.proposal, json_extract(c.snapshot,'$.signalBatch.signals') signals,
           json_extract(c.usage,'$.latencyMs') latency,
           json_extract(c.proposal,'$.preferred') choice,
           json_extract(c.snapshot,'$.candidates') candidates,
@@ -27,7 +27,7 @@ export async function portfolioMonitor(db: Client) {
 		const candidates = JSON.parse(String(r.candidates??"[]"));
 		const quote = candidates.find((c:{id:string})=>c.id===r.choice)?.quote;
 		const {audit, receipt} = auditCycle({
-			status:r.status, reason:r.reason, mode:r.mode,
+			id:r.id, status:r.status, reason:r.reason, mode:r.mode, plan:r.proposal, candidates,
 			blocks:JSON.parse(String(r.blocks ?? "[]")), actions:JSON.parse(String(r.actions)),
 		}, seen);
 		const { filled } = audit;

@@ -4753,14 +4753,20 @@ class TradingMonitor {
         const timeText = new Date(log.timestamp).toLocaleString(document.documentElement.lang);
         const metaParts = [timeText, modelText, ms(p.latency), reasonText].filter(Boolean);
 
+        // Older summaries predate audit flags. Preserve their settled trade
+        // metrics without overriding a current negative audit or KPI counts.
+        const showFill = p.audit == null
+            ? p.mode === 'execute' && ['settled','filled','partially_filled'].includes(statusKey) &&
+                Number(p.quantity) > 0 && Number(p.price) > 0 && !p.reason
+            : p.audit.filled === true;
         const metricItems = [];
-        if (p.audit?.filled && Number(p.quantity) > 0 && p.price != null) metricItems.push(metric('成交量 / 均价', `${p.quantity} / ${p.price}`));
+        if (showFill && Number(p.quantity) > 0 && p.price != null) metricItems.push(metric('成交量 / 均价', `${p.quantity} / ${p.price}`));
         if (p.stop !== undefined && p.stop !== null && p.stop !== '' && p.stop !== '—' && Number(p.stop) !== 0) {
             metricItems.push(metric('止损价', p.stop));
         }
-        if (p.audit?.filled && p.gap != null && Number.isFinite(Number(p.gap)) && Number(p.gap) >= 0) metricItems.push(metric('保护空窗', `${Math.round(Number(p.gap))} ms`));
-        if (p.audit?.filled && p.fee != null && Number.isFinite(Number(p.fee))) metricItems.push(metric('开仓手续费 (USDT)', p.fee));
-        if (p.audit?.filled && p.localNet != null && Number.isFinite(Number(p.localNet))) metricItems.push(metric('本地已实现净额 (USDT)', Number(p.localNet).toFixed(6)));
+        if (showFill && p.gap != null && Number.isFinite(Number(p.gap)) && Number(p.gap) >= 0) metricItems.push(metric('保护空窗', `${Math.round(Number(p.gap))} ms`));
+        if (showFill && p.fee != null && Number.isFinite(Number(p.fee))) metricItems.push(metric('开仓手续费 (USDT)', p.fee));
+        if (showFill && p.localNet != null && Number.isFinite(Number(p.localNet))) metricItems.push(metric('本地已实现净额 (USDT)', Number(p.localNet).toFixed(6)));
 
         const detail = index === undefined;
         const compact = !detail && metricItems.length === 0;

@@ -635,7 +635,7 @@
 			: plan.preferred==="cash" ? text("保留现金") : text("维持组合");
 		const why = [c.reason, ...(c.blocks || []), selected?.reasonCode].filter(Boolean).map(label);
 		const note = [...new Set(why)].filter(x=>x!==head).join(" · ") ||
-			(!plan && issue ? text("未生成有效计划") : window.QuantI18n.t("候选 {n} · 持仓 {h}",{n:c.candidates?.length||0,h:c.holdings?.length||0}));
+			(!plan && group==="issue" ? text("未生成有效计划") : window.QuantI18n.t("候选 {n} · 持仓 {h}",{n:c.candidates?.length||0,h:c.holdings?.length||0}));
 		return {head,note,group};
 	}
 	function detail(c,box) {
@@ -657,7 +657,7 @@
 			badge("is-muted",text(modeLabels[c.mode]||c.mode)),
 			plan
 				? badge(plan.stance==="normal"?"is-ok":plan.stance==="defensive"?"is-warn":"is-danger",text("风险姿态")+" · "+label(plan.stance))
-				: badge("is-danger",text("未生成有效计划"))
+				: c.status==="planning" ? badge("is-muted",label(c.status)) : badge("is-danger",text("未生成有效计划"))
 		);
 		if(c.model) metaRow.append(badge("is-mono",c.model+(Number.isFinite(c.usage?.latencyMs)?" · "+num(c.usage.latencyMs,0)+" ms":"")));
 		if (c.audit) metaRow.append(badge(c.audit.issue ? "is-danger" : c.audit.blocked ? "is-warn" : "is-muted", outcomeLabel(c)));

@@ -48,8 +48,19 @@ try {
     const cards = page.locator("#decisions-list .ai-stream-item");
     const chip = name=>page.locator('[data-ai-chip="'+name+'"]').click();
     assert.match(await page.innerText("#ai-kpi-cycles"),/50 轮 · 成交 3/);
-    assert.match(await page.innerText("#ai-kpi-attention"),/挂单 2 · 异常 8/);
+    assert.match(await page.innerText("#ai-kpi-attention"),/挂单 2 · 异常 10/);
     await page.waitForFunction(()=>document.querySelector("#pm-ai-summary").innerText.includes("执行前盘口超出授权区间"));
+    await page.waitForFunction(()=>document.querySelectorAll("#decisions-list .ai-stream-item").length===20);
+    assert.match(await cards.nth(14).innerText(),/评估中/);
+    await cards.nth(14).click();
+    assert.doesNotMatch(await page.innerText("#ai-detail-pane"),/未生成有效计划|加载失败/);
+    await cards.nth(15).click();
+    assert.match(await cards.nth(15).innerText(),/异常待核/);
+    assert.doesNotMatch(await page.innerText("#ai-detail-pane"),/开仓未发单|买一价/);
+    for (const status of ["planning","validated","reserved","sending","resting","reviewed","rejected","uncertain","failed","released","settled"]) {
+        const d = await page.evaluate(status=>window.PortfolioAuditBridge.describeCycle({status,blocks:[],plan:null,reason:null}),status);
+        assert(d.head && d.statusText && d.note,status);
+    }
     await chip("blocked");
     assert.equal(await cards.count(),2);
     const first = await cards.first().innerText();
@@ -65,7 +76,7 @@ try {
     await page.waitForFunction(()=>window.monitor.decisionsPage===2);
     await page.click("#ai-kpi-cycles-btn");
     assert.equal(await cards.count(),3);
-    for (const [key,count] of [["pending",2],["issue",8],["recheck",1],["inactive",portfolio.cycles.filter(c=>c.audit.inactive).length]]) {
+    for (const [key,count] of [["pending",2],["issue",10],["recheck",1],["inactive",portfolio.cycles.filter(c=>c.audit.inactive).length]]) {
         await chip(key);
         assert.equal(await cards.count(),count,key);
     }
