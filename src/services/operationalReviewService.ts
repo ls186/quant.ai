@@ -24,12 +24,14 @@ import { createDecisionPreviewMarket } from "./decisionPreviewMarket";
 import { previewDecision, type PreviewRequest } from "./decisionPreview";
 import { createExchangeClient } from "./exchangeClient";
 import { pendingNativeProtections } from "./nativeProtectionJournal";
+import { loadPolicy } from "../system/instrumentPolicy";
 import {
 	buildOperationalDiagnostics,
 	type OperationalChannelSummary,
 	type OperationalIncidentItem,
 	type OperationalPositionProtection,
 	type PortfolioChannelObservation,
+	type QuantChannelObservation,
 	type SafetyObservation,
 	type UsEquityChannelObservation,
 } from "./operationalDiagnostics";
@@ -96,6 +98,7 @@ export function createOperationalReviewService(
 		nowMs: number,
 	): Promise<{
 		portfolioChannel?: PortfolioChannelObservation;
+		quantChannel?: QuantChannelObservation;
 		usEquityChannel?: UsEquityChannelObservation;
 		channels: OperationalChannelSummary[];
 		positionsProtection: OperationalPositionProtection[];
@@ -355,18 +358,50 @@ export function createOperationalReviewService(
 		}
 
 		// 2. Crypto Multi-Strategy Quant Channel
+		let quantChannel: QuantChannelObservation | undefined;
 		let quantSummary: OperationalChannelSummary | null = null;
 		try {
 			const qCfg = await loadQuantConfig(db);
 			const qEnabled = qCfg.mode === "multi";
 			const quant = await readQuantWindow(db, nowMs, qCfg.execution).catch(() => ({ funnel: unavailableFunnel(), last: null }));
+			let qUniverseWarning = false;
+			let qEntryMode = "normal";
+			let qRangeMode = "whitelist";
+			let qAllowedCount = 0;
+			if (qEnabled && tables.has("system_config")) {
+				try {
+					const qPolicy = await loadPolicy(db, "crypto_perp", qCfg.execution === "paper" ? "paper" : undefined);
+					qEntryMode = qPolicy.entryMode;
+					qRangeMode = qPolicy.rangeMode;
+					const denied = new Set(qPolicy.deniedSymbols);
+					qAllowedCount = qPolicy.rangeMode === "whitelist"
+						? qPolicy.allowedSymbols.filter((s) => !denied.has(s)).length
+						: -1;
+					qUniverseWarning = qPolicy.entryMode === "manage_only" || (qPolicy.rangeMode === "whitelist" && qAllowedCount === 0);
+				} catch {
+					// Ignore policy inspection errors in minimal test DBs
+				}
+			}
+			quantChannel = {
+				enabled: qEnabled,
+				execution: qCfg.execution,
+				timeframe: qCfg.timeframe,
+				entryMode: qEntryMode,
+				rangeMode: qRangeMode,
+				allowedSymbolCount: qAllowedCount,
+				universeWarning: qUniverseWarning,
+			};
 			quantSummary = {
 				id: "crypto_quant",
 				label: "多策略量化 (15m)",
 				enabled: qEnabled,
 				mode: `${qCfg.mode}/${qCfg.execution}`,
-				status: !qEnabled ? "disabled" : "ok",
-				statusText: !qEnabled ? "未启用 (legacy)" : `${qCfg.execution} · ${qCfg.timeframe}`,
+				status: !qEnabled ? "disabled" : qUniverseWarning ? "warning" : "ok",
+				statusText: !qEnabled
+					? "未启用 (legacy)"
+					: qUniverseWarning
+						? `${qCfg.execution} · 选币池为空（未配置准入范围）`
+						: `${qCfg.execution} · ${qCfg.timeframe}`,
 				lastActivityAt: quant.last,
 				funnel24h: quant.funnel,
 				perf7d: perf("crypto_quant"),
@@ -618,6 +653,7 @@ export function createOperationalReviewService(
 
 		return {
 			portfolioChannel,
+			quantChannel,
 			usEquityChannel,
 			channels,
 			positionsProtection,
@@ -646,6 +682,7 @@ export function createOperationalReviewService(
 		const safetyVal = safety.status === "fulfilled" ? safety.value : undefined;
 		const overview = await readOperationalOverview(safetyVal, observedAt).catch(() => ({
 			portfolioChannel: undefined,
+			quantChannel: undefined,
 			usEquityChannel: undefined,
 			channels: [] as OperationalChannelSummary[],
 			positionsProtection: [] as OperationalPositionProtection[],
@@ -672,6 +709,7 @@ export function createOperationalReviewService(
 				startedAt: processStartedAt,
 			},
 			portfolioChannel: overview.portfolioChannel,
+			quantChannel: overview.quantChannel,
 			usEquityChannel: overview.usEquityChannel,
 			channels: overview.channels,
 			positionsProtection: overview.positionsProtection,

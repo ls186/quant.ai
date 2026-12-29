@@ -1704,6 +1704,7 @@ window.QuantEnglish = Object.freeze({
     '检测到主线程高延迟，排查是否运行同步重计算任务并核对保护心跳': 'High main thread latency. Check synchronous workloads and the protection heartbeat.',
     '进程与事件循环': 'Process & Event Loop',
     '组合 AI 通道': 'Portfolio AI Channel',
+    '多策略量化选币池': 'Multi-Quant Universe',
     '美股永续与盘前闸门': 'US Equity & Pre-Market Gate',
     '扫描器信号桥接': 'Scanner Signal Bridge',
     '告警通知通道': 'Alerting Channel',

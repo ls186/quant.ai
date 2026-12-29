@@ -1,6 +1,6 @@
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
-import { assertQuantEnvironment, quantEnvironment } from "./environment";
+import { assertQuantEnvironment, quantEnvironment, readExecutionEnvironmentBinding } from "./environment";
 import { initQuantStorage } from "./storage";
 import { fundingBillsHash, fundingHash, readFundingEvidence } from "./fundingEvidence";
 import { positionFundingStatus } from "./positionFunding";
@@ -26,9 +26,8 @@ export async function syncQuantFunding(db: Client, client: Pick<IExchangeClient,
   let fundingEnvironmentId: string | undefined;
   const task = (async () => {
     await initQuantStorage(db);
-    const binding = (await db.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'")).rows[0];
-    if (!binding) throw new Error("资金费账本缺少账户/环境绑定");
-    const saved = JSON.parse(String(binding.value));
+    const saved = await readExecutionEnvironmentBinding(db);
+    if (!saved) throw new Error("资金费账本缺少账户/环境绑定");
     const environment = assertQuantEnvironment(saved.network, saved.id);
     fundingEnvironmentId = environment.id;
     const now = options.now ?? Date.now(), maxAge = options.maxAgeMs ?? 60000;
@@ -50,8 +49,8 @@ export async function syncQuantFunding(db: Client, client: Pick<IExchangeClient,
     assertQuantEnvironment(saved.network, environment.id);
     const tx = await db.transaction("write");
     try {
-      const bound = (await tx.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'")).rows[0];
-      if (JSON.parse(String(bound?.value)).id !== environment.id) throw new Error("核验期间资金费账本绑定变化");
+      const bound = await readExecutionEnvironmentBinding(tx);
+      if (!bound || bound.id !== environment.id) throw new Error("核验期间资金费账本绑定变化");
       if (!Array.isArray(bills)) throw new Error("资金费列表无效");
       const seen = new Set<string>();
       for (const bill of bills) {
@@ -101,9 +100,18 @@ export async function syncQuantFunding(db: Client, client: Pick<IExchangeClient,
 /** Read-only dashboard: never issues exchange requests when the user opens a panel. */
 export async function quantFundingStatus(db: Client, now = Date.now()) {
   await initQuantStorage(db);
-  const binding = (await db.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'")).rows[0];
-  if (!binding) return { scope: "account", status: "not_initialized", positionAttribution: false };
-  const environment = JSON.parse(String(binding.value));
+  let environment: { id: string } | null;
+  try {
+    environment = await readExecutionEnvironmentBinding(db);
+  } catch (error) {
+    return {
+      scope: "account",
+      status: "error",
+      positionAttribution: false,
+      error: String((error as Error)?.message || error),
+    };
+  }
+  if (!environment) return { scope: "account", status: "not_initialized", positionAttribution: false };
   if (environment.id !== quantEnvironment().id) return { scope: "account", status: "environment_mismatch", positionAttribution: false,
     environment: environment.id, error: "当前账户或网络与资金费账本不一致，不能显示为当前账户收益" };
   const { checkpoint, payments, evidence } = await readFundingEvidence(db, environment.id, now);

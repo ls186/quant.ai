@@ -12,7 +12,7 @@ async function main() {
   await seed.executeMultiple(CREATE_TABLES_SQL);seed.close();const original=readFileSync(sourceFile);
   Object.assign(process.env,{EXCHANGE:"binance",BINANCE_API_KEY:"fixture",BINANCE_USE_TESTNET:"true"});
   const {CREATE_QUANT_FUNDING_SQL,initQuantStorage,quantDb}=await import("../../src/quant/storage");
-  const {bindQuantEnvironment,quantEnvironment}=await import("../../src/quant/environment");
+  const {bindQuantEnvironment,quantEnvironment,readExecutionEnvironmentBinding}=await import("../../src/quant/environment");
   const {syncQuantFunding,quantFundingStatus}=await import("../../src/quant/fundingLedger");
   const {fundingBillsHash,fundingHash}=await import("../../src/quant/fundingEvidence");
   const environment=quantEnvironment().id,now=Date.now(),origin=Math.floor((now+28800000)/86400000)*86400000-28800000;
@@ -114,6 +114,37 @@ async function main() {
     assert.equal((await quantFundingStatus(quantDb,now+60_001)).status,"fresh");
     assert.equal((await quantFundingStatus(quantDb,now+90_001)).status,"stale","Keep the 60-second proof expiry");
   } finally { Date.now=clock;quantDb.close();}
-  console.log(`PASS funding cache integrity, copied legacy corruption, replacement refusal, backdated additions, malformed proof, refresh and read-only status; fixture=${folder}`);
+
+  // Safety-only execution environment binding (e.g. live deployment with 15m multi-quant in paper mode)
+  const safetyOnlyDir = join(folder, "safety-only");
+  mkdirSync(safetyOnlyDir);
+  const safetyOnlyFile = join(safetyOnlyDir, "test.db");
+  copyFileSync(sourceFile, safetyOnlyFile);
+  const safetyOnlyDb = createClient({ url: `file:${safetyOnlyFile.replaceAll("\\", "/")}` });
+  try {
+    await initQuantStorage(safetyOnlyDb);
+    await safetyOnlyDb.execute({
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES('safety:execution_environment',?,?)",
+      args: [JSON.stringify({ ...quantEnvironment(), boundAt: new Date(now).toISOString() }), new Date(now).toISOString()],
+    });
+    assert.equal((await readExecutionEnvironmentBinding(safetyOnlyDb))?.id, environment);
+    await syncQuantFunding(safetyOnlyDb, { getFundingPayments: async () => [bill] }, { now: now + 10 });
+    const safetyOnlyStatus = await quantFundingStatus(safetyOnlyDb, now + 10);
+    assert.equal(safetyOnlyStatus.status, "fresh", "safety:execution_environment alone must enable funding sync and verification");
+    assert.equal(safetyOnlyStatus.totalsVerified, true);
+    assert.equal(safetyOnlyStatus.dailyPaid, 0.4);
+    // Conflicting quant:execution_environment vs safety:execution_environment must be strictly rejected
+    await safetyOnlyDb.execute({
+      sql: "INSERT INTO system_config(key,value,updated_at) VALUES('quant:execution_environment',?,?)",
+      args: [JSON.stringify({ id: "binance:testnet:conflict" }), new Date(now).toISOString()],
+    });
+    await assert.rejects(() => readExecutionEnvironmentBinding(safetyOnlyDb), /不一致/);
+    await assert.rejects(() => syncQuantFunding(safetyOnlyDb, { getFundingPayments: async () => [bill] }, { now: now + 11, maxAgeMs: 0 }), /不一致/);
+    assert.equal((await quantFundingStatus(safetyOnlyDb, now + 11)).status, "error");
+  } finally {
+    safetyOnlyDb.close();
+  }
+
+  console.log(`PASS funding cache integrity, copied legacy corruption, replacement refusal, backdated additions, malformed proof, refresh, safety-only binding and read-only status; fixture=${folder}`);
 }
 main().then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});

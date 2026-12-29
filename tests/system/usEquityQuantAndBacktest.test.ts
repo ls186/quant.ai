@@ -641,6 +641,85 @@ try {
 	assert.equal(eqPreviewReq.market, "us_equity");
 	assert.equal(eqPreviewReq.symbol, "NVDAUSDT");
 
+	// 8. US Equity closing-window scheduler clamp (15:00 ET must wake at 15:15:06 ET, not skip to 16:00:06 ET)
+	const threeEngineStrategies = ["ibs_rsi2_daily", "xsec_momentum_daily", "crypto_proxy_zscore"] as const;
+	const proxyOnlyStrategies = ["crypto_proxy_zscore"] as const;
+	// Monday 2026-12-28 (EST = UTC-5)
+	const et1400 = Date.parse("2026-12-28T19:00:06Z");
+	const et1500 = Date.parse("2026-12-28T20:00:06Z");
+	const et1515 = Date.parse("2026-12-28T20:15:06Z");
+	const et1545 = Date.parse("2026-12-28T20:45:06Z");
+	const sat1500 = Date.parse("2026-12-26T20:00:06Z");
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(et1400)), et1400, threeEngineStrategies),
+		3_600_000,
+		"14:00:06 ET should wait until 15:00:06 ET (1 hour)",
+	);
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(et1500)), et1500, threeEngineStrategies),
+		900_000,
+		"15:00:06 ET MUST clamp to 15:15:06 ET closing window start instead of skipping to 16:00:06 ET",
+	);
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(et1515)), et1515, threeEngineStrategies),
+		900_000,
+		"15:15:06 ET inside closing window should wake at 15:30:06 ET",
+	);
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(et1545)), et1545, threeEngineStrategies),
+		900_000,
+		"15:45:06 ET inside closing window should wake at 16:00:06 ET",
+	);
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(et1500)), et1500, proxyOnlyStrategies),
+		3_600_000,
+		"15:00:06 ET without IBS/XSec enabled should stay on hourly cadence",
+	);
+	assert.equal(
+		computeTokenizedStockContractSchedulerIntervalMs(classifyTokenizedStockSession(new Date(sat1500)), sat1500, threeEngineStrategies),
+		3_600_000,
+		"Weekend closed session must not clamp to closing window",
+	);
+
+	// 9. Empty 15m multi-quant universe diagnostic warning check
+	const emptyQuantDiag = buildOperationalDiagnostics({
+		observedAt: Date.now(),
+		consistent: true,
+		pendingOrders: 0,
+		model: { configured: true, retryAt: 0, required: false, fallback: "rules" },
+		safety: {
+			mode: "trading_loop",
+			tradingLoopsEnabled: true,
+			effectiveSafetyMode: "normal",
+			accountHalt: null,
+			nativeProtectionFailure: null,
+			accountRisk: { observedAt: diagNowIso, totalBalance: 500, lossLocked: false },
+			tradingLoop: { tradingLoopScheduled: true },
+			scanner: { isRunning: true, portfolioSource: true },
+			scannerBridge: { expected: true, healthy: true, missingServices: [] },
+			runtimeLoad: {
+				schedulers: {
+					"account-safety": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"native-protection": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+					"order-recovery": { stopped: false, lastFinishedAt: diagNowIso, lastError: null, intervalMs: 15000 },
+				},
+			},
+		},
+		quantChannel: {
+			enabled: true,
+			execution: "paper",
+			timeframe: "15m",
+			entryMode: "manage_only",
+			rangeMode: "whitelist",
+			allowedSymbolCount: 0,
+			universeWarning: true,
+		},
+	});
+	const qUniverseCheck = emptyQuantDiag.checks.find((c) => c.id === "crypto_quant_universe");
+	assert.ok(qUniverseCheck, "Empty 15m quant universe must emit crypto_quant_universe check");
+	assert.equal(qUniverseCheck?.status, "warning");
+	assert.equal(emptyQuantDiag.state, "degraded");
+
 	console.log("US Equity Quant Engine, Risk Guards, Pre-Market Gate, Equity Isolation, Ops Diagnostics & Backtest suite PASSED");
 } finally {
 	clearRuntimeConfigOverrides([

@@ -1,4 +1,5 @@
 import { quantDb } from "./storage";
+import { readExecutionEnvironmentBinding } from "./environment";
 import { syncQuantFunding } from "./fundingLedger";
 import { syncPositionFunding } from "./positionFunding";
 import { createExchangeClient } from "../services/exchangeClient";
@@ -12,14 +13,14 @@ let positionScheduler:SerialTaskScheduler|undefined;
 
 /** Shared one-shot tasks for the independent scheduler and isolated historical driver. */
 export async function runQuantFundingCycle(){
-  const binding=await quantDb.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'");
-  if(!binding.rows.length)return;
+  const binding=await readExecutionEnvironmentBinding(quantDb);
+  if(!binding)return;
   // Refresh one polling interval before the 60-second admission proof expires.
   await syncQuantFunding(quantDb,createExchangeClient(),{maxAgeMs:ACCOUNT_FUNDING_REFRESH_MS});
 }
 export async function runPositionFundingCycle(){
-  const binding=await quantDb.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'");
-  if(!binding.rows.length)return;
+  const binding=await readExecutionEnvironmentBinding(quantDb);
+  if(!binding)return;
   await syncPositionFunding(quantDb,createExchangeClient());
 }
 /** Funding pagination runs independently of protection, with an application-owned connection. */

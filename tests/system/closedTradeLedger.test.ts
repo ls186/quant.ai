@@ -549,6 +549,22 @@ try {
 		"UPDATE quant_position_funding_checks SET last_error='failed' WHERE position_uid='equity:V'",
 	);
 	assert.equal((await equity("V")).netPnlUsdt, null);
+	await db.execute(
+		"UPDATE quant_position_funding_checks SET last_error=NULL WHERE position_uid='equity:V'",
+	);
+	// safety:execution_environment alone must verify cleanly when quant:execution_environment is absent,
+	// while conflicting safety vs quant bindings must reject verification.
+	await db.execute("DELETE FROM system_config WHERE key='quant:execution_environment'");
+	await db.execute({
+		sql: "INSERT INTO system_config(key,value) VALUES('safety:execution_environment',?)",
+		args: [JSON.stringify({ id: env })],
+	});
+	near((await equity("V")).netPnlUsdt, 0.8);
+	await db.execute({
+		sql: "INSERT INTO system_config(key,value) VALUES('quant:execution_environment',?)",
+		args: [JSON.stringify({ id: "binance:testnet:other" })],
+	});
+	assert.equal((await equity("V")).netPnlUsdt, null);
 	console.log("closedTradeLedger: all checks passed");
 } finally {
 	Date.now = originalNow;

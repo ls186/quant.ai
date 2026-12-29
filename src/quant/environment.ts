@@ -37,6 +37,38 @@ export function executionIdentity() {
 	return env;
 }
 
+/** Read the active account/network binding from quant or general execution owner, rejecting conflicts. */
+export async function readExecutionEnvironmentBinding(db: Db): Promise<QuantEnvironment | null> {
+	const rows = (await db.execute(
+		"SELECT key,value FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment')",
+	)).rows;
+	if (!rows.length) return null;
+	let resolved: QuantEnvironment | null = null;
+	for (const row of rows) {
+		const parsed = JSON.parse(String(row.value)) as Partial<QuantEnvironment> | null;
+		if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string" || !parsed.id.trim()) {
+			throw new Error("执行环境绑定格式无效");
+		}
+		const normalized: QuantEnvironment = {
+			exchange: parsed.exchange as QuantEnvironment["exchange"],
+			network: parsed.network as QuantEnvironment["network"],
+			account: String(parsed.account ?? ""),
+			id: parsed.id,
+		};
+		if (!resolved) {
+			resolved = normalized;
+		} else if (
+			resolved.id !== normalized.id ||
+			(resolved.exchange && normalized.exchange && resolved.exchange !== normalized.exchange) ||
+			(resolved.network && normalized.network && resolved.network !== normalized.network) ||
+			(resolved.account && normalized.account && resolved.account !== normalized.account)
+		) {
+			throw new Error("当前交易账户/环境与执行库绑定不一致，请使用独立 DATABASE_URL");
+		}
+	}
+	return resolved;
+}
+
 /** Check both the general execution owner and the independent quant ledger binding. */
 export async function checkExecutionOwner(db: Db, expected = executionIdentity().id) {
 	const env = executionIdentity();

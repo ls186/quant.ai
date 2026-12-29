@@ -105,6 +105,16 @@ export type OperationalIncidentItem = {
   detail: string;
 };
 
+export type QuantChannelObservation = {
+  enabled: boolean;
+  execution: string;
+  timeframe: string;
+  entryMode: string;
+  rangeMode: string;
+  allowedSymbolCount: number;
+  universeWarning: boolean;
+};
+
 export type PortfolioChannelObservation = {
   mode: string;
   enabled: boolean;
@@ -164,6 +174,7 @@ export function buildOperationalDiagnostics(input: {
   safety?: SafetyObservation; pendingOrders?: number; model?: { configured: boolean; retryAt: number; required: boolean; fallback?: string };
   buildInfo?: { commit?: string | null; builtAt?: string | null; startedAt?: string | null };
   portfolioChannel?: PortfolioChannelObservation;
+  quantChannel?: QuantChannelObservation;
   usEquityChannel?: UsEquityChannelObservation;
   channels?: OperationalChannelSummary[];
   positionsProtection?: OperationalPositionProtection[];
@@ -303,6 +314,20 @@ export function buildOperationalDiagnostics(input: {
         ? "继续按周期与扫描器事件调度评估"
         : "前往 AI 决策页查看失败周期详情与风控约束，必要时核查账户预留表",
       latest?.updatedAt,
+    );
+  }
+
+  // 15m Multi-Strategy Quant Universe Health (catches manage_only / empty allowlist)
+  const q = input.quantChannel;
+  if (q && q.enabled && q.universeWarning) {
+    add(
+      "crypto_quant_universe",
+      "多策略量化选币池",
+      "warning",
+      q.entryMode === "manage_only"
+        ? `15m 多策略量化（${q.execution}）当前处于仅管理模式，无可用准入标的`
+        : `15m 多策略量化（${q.execution}）准入标的池为空（0 个可用标的）`,
+      "在策略与标的准入设置中为当前执行环境配置允许交易的标的名单，或关闭 15m 多策略模式",
     );
   }
 

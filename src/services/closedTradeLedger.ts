@@ -267,7 +267,7 @@ async function readSnapshot(db: LedgerDb, from: number, nowMs: number) {
 	const requests: Record<string, InStatement> = {};
 	if (tables.has("system_config"))
 		requests.binding = {
-			sql: "SELECT json_extract(value,'$.id') id FROM system_config WHERE key='quant:execution_environment' AND json_valid(value)",
+			sql: "SELECT CASE WHEN json_valid(value) THEN json_extract(value,'$.id') ELSE '' END id FROM system_config WHERE key IN ('quant:execution_environment','safety:execution_environment')",
 		};
 	for (const equity of [false, true]) {
 		const table = equity ? "tokenized_stock_contract_trades" : "trades";
@@ -369,7 +369,12 @@ export async function loadClosedTradeLedger(
 	const equityConflicts = new Set(
 		data.equityConflicts?.map((r) => r.position_id),
 	);
-	const binding = text(data.binding?.[0]?.id);
+	const rawBindings = data.binding ?? [];
+	const bindingIds = new Set(rawBindings.map((r) => text(r.id)));
+	const binding =
+		rawBindings.length > 0 && bindingIds.size === 1 && !bindingIds.has("")
+			? [...bindingIds][0]
+			: "";
 	const result: { crypto: ClosedTradeRow[]; equity: ClosedTradeRow[] } = {
 		crypto: [],
 		equity: [],

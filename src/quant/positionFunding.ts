@@ -2,7 +2,7 @@ import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import { tradingErrorMessage } from "../utils/tradingErrorMessage";
-import { assertQuantEnvironment, quantEnvironment } from "./environment";
+import { assertQuantEnvironment, quantEnvironment, readExecutionEnvironmentBinding } from "./environment";
 import { fundingHash } from "./fundingEvidence";
 import { BINANCE_POSITION_FUNDING_DELAY_MS, binancePositionFundingRanges, matchBinancePositionFunding, matchOkxPositionFunding, type BinancePositionFundingWindow } from "./positionFundingMatch";
 import type { ExecutionFill } from "../services/executionFills";
@@ -64,8 +64,8 @@ async function reconcileOnePosition(db: Client, client: FundingClient, positionU
   assertQuantEnvironment(environment.network, environment.id);
   const assertBinding = async (connection: Pick<Client, "execute"> = db) => {
     assertQuantEnvironment(environment.network, environment.id);
-    const row = (await connection.execute("SELECT value FROM system_config WHERE key='quant:execution_environment'")).rows[0];
-    if (JSON.parse(String(row?.value)).id !== environment.id) throw new Error("仓位资金费账户绑定不一致");
+    const bound = await readExecutionEnvironmentBinding(connection);
+    if (!bound || bound.id !== environment.id) throw new Error("仓位资金费账户绑定不一致");
   };
   await assertBinding();
   try {
