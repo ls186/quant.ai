@@ -1,3 +1,7 @@
+import { recordOwnedExecution } from "./ownedExecution";
+import type { ExecutionFill } from "../services/executionFills";
+import { proveOpeningFills } from "./openFillProof";
+import { readExecutionEnvironmentBinding } from "./environment";
 import { readExitContractPositions } from "../services/reductionPositions";
 import { singleEntryCost } from './singleEntryCost';
 import { settleTp1Stop } from "./tp1Settlement";
@@ -68,6 +72,8 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
   })).rows[0] : undefined;
   const entry = portfolioEntry ?? (uid && context.position ? await singleEntryCost(db, context.position, order.quantity) : undefined);
   let fee: number;
+  let openingEvidence: ExecutionFill[] = [];
+  let exitEvidence: ExecutionFill[] = [];
   if (entry) {
     if (portfolioEntry && portfolioEntry.status === "partially_filled") {
       const opening = (await db.execute({
@@ -91,6 +97,38 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
           f.feeCurrency !== "USDT" || !Number.isFinite(f.quantity) || f.quantity <= 0) ||
         Math.abs(fills.reduce((sum,f)=>sum+f.quantity,0)-order.quantity) > 1e-9)
       throw Error("portfolio_exit_fills_unverified");
+    // For pre-upgrade entries retrieve the exact opening order, never fabricate
+    // fills from average prices. Entries without order-level proof remain trades-only.
+    if (uid && context.position?.entry_order_id &&
+        (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_exchange_fills'")).rows.length) {
+      const entryId = String(context.position.entry_order_id);
+      const stored = (await db.execute({
+        sql: "SELECT payload FROM quant_exchange_fills WHERE environment=? AND position_uid=? AND type='open' AND order_id=?",
+        args: [env.id, uid, entryId],
+      })).rows;
+      let raw = stored.map(row => JSON.parse(String(row.payload)) as ExecutionFill);
+      let startTime = raw.length ? Math.min(...raw.map(f => f.timestamp)) : 0;
+      const endTime = Date.now() + 5000;
+      if (!raw.length && (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length) {
+        const original = (await db.execute({
+          sql: "SELECT created_at FROM llm_resting_orders WHERE environment=? AND contract=? AND side=? AND order_id=?",
+          args: [env.id, request.contract, plan.side, entryId],
+        })).rows[0];
+        if (original) {
+          startTime = Date.parse(String(original.created_at)) - 60000;
+          raw = await client.getExecutionFills(request.contract, {
+            startTime, endTime, expectedOrder: { id: entryId, quantity: Number(entry.quantity) },
+          });
+        }
+      }
+      if (startTime > 0) {
+        const proof = proveOpeningFills(raw, {orderId: entryId, contract: request.contract,
+          side: plan.side, startTime, endTime, filledSize: Number(entry.quantity)});
+        if (Math.abs(proof.fee - Number(entry.fee)) > 1e-9) throw Error("开仓费用与委托凭据冲突");
+        openingEvidence = proof.fills;
+        exitEvidence = fills;
+      }
+    }
     fee = Number(entry.fee) * order.quantity / Number(entry.quantity) + fills.reduce((sum,f)=>sum+f.fee,0);
   } else {
     const rate = await getTakerFeeRate(client, request.contract);
@@ -141,6 +179,19 @@ export async function settleLegacyClose(db: Client, client: IExchangeClient, int
         String(context.position?.risk_profile || "medium_term"), plan.side, order.price, order.quantity, plan.leverage, pnl, fee,
         getChinaTimeISO(), toTradeDbStatus(order.status, true)],
     });
+    if (uid && entry && exitEvidence.length) {
+      if ((await readExecutionEnvironmentBinding(tx))?.id !== env.id)
+        throw Error("平仓成交环境与执行账本不一致");
+      const profile = String(context.position?.risk_profile || "medium_term");
+      for (const f of openingEvidence)
+        await recordOwnedExecution(tx, env.id, uid, profile, f, "open", null);
+      for (const f of exitEvidence) {
+        const gross = f.realizedPnl ?? (f.price - plan.entryPrice) *
+          (plan.side === "long" ? 1 : -1) * f.quantity * plan.multiplier;
+        const net = gross - f.fee - Number(entry.fee) * f.quantity / Number(entry.quantity);
+        await recordOwnedExecution(tx, env.id, uid, profile, f, "close", net);
+      }
+    }
     await stampCloseTradeAttribution(tx, {
       orderId: order.id,
       positionUid: uid,

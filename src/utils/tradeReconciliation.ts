@@ -4,7 +4,7 @@ import type { InternalOrderStatus } from "./orderUtils";
 import { getChinaTimeISO } from "./timeUtils";
 import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import { clearClosedPositionAuxState, validateExchangePositions } from "./positionStateUtils";
-import { quantEnvironment, readExecutionEnvironmentBinding } from "../quant/environment";
+import { quantEnvironment } from "../quant/environment";
 import { readTokenizedStockExecutionOwnership } from "../services/tokenizedStockOrderOwnership";
 import { buildExchangePositionKey, normalizeExchangeName } from "./positionProfiles";
 import { settleOwnedPositionChange } from "../quant/fillReconciliation";
@@ -16,67 +16,6 @@ import { recoverPositionCycleCandidateLinks } from "../scanner/utils/positionCyc
 import { ensurePositionCycleCandidateTable } from "../scanner/utils/positionCycleCandidateSchema";
 import { buildExternalManualIntentNote, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
 import { retryInvalidatedPositionRead } from "../services/exchangeReadFailure";
-
-async function persistReconciledExchangeFills(params: {
-  dbClient: Client;
-  contract: string;
-  positionUid: string;
-  riskProfile: string;
-  tradeType: "open" | "close";
-  fills: any[];
-}): Promise<void> {
-  const { dbClient, contract, positionUid, riskProfile, tradeType, fills } = params;
-  if (!positionUid || !fills.length) return;
-  try {
-    const hasTable = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_exchange_fills'")).rows.length > 0;
-    if (!hasTable) return;
-    const binding = await readExecutionEnvironmentBinding(dbClient);
-    if (!binding?.id || binding.id !== quantEnvironment().id) return;
-    for (const f of fills) {
-      if (
-        !f ||
-        !f.id ||
-        !f.orderId ||
-        String(f.contract || "") !== contract ||
-        f.feeCurrency !== "USDT" ||
-        !Number.isFinite(Number(f.quantity)) ||
-        !(Number(f.quantity) > 0) ||
-        !Number.isFinite(Number(f.price)) ||
-        !(Number(f.price) > 0) ||
-        !Number.isFinite(Number(f.fee)) ||
-        !Number.isSafeInteger(Number(f.timestamp))
-      ) {
-        continue;
-      }
-      const existing = await dbClient.execute({
-        sql: "SELECT 1 FROM quant_exchange_fills WHERE environment=? AND contract=? AND fill_id=? LIMIT 1",
-        args: [binding.id, contract, String(f.id)],
-      });
-      if (existing.rows.length > 0) continue;
-      const fillPnl =
-        tradeType === "close" && typeof f.realizedPnl === "number" && Number.isFinite(f.realizedPnl)
-          ? Number((f.realizedPnl - Number(f.fee)).toFixed(8))
-          : null;
-      await dbClient.execute({
-        sql: "INSERT INTO quant_exchange_fills(environment,contract,fill_id,position_uid,order_id,payload,timestamp,risk_profile,type,pnl) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        args: [
-          binding.id,
-          contract,
-          String(f.id),
-          positionUid,
-          String(f.orderId),
-          JSON.stringify(f),
-          Number(f.timestamp),
-          riskProfile,
-          tradeType,
-          fillPnl,
-        ],
-      });
-    }
-  } catch (err) {
-    console.warn(`[tradeReconciliation] 写入 quant_exchange_fills 跳过 (${contract} ${positionUid}):`, String(err));
-  }
-}
 
 // Read before taking a local position snapshot. A pending order may already have
 // filled on the exchange while its owner is still waiting for the status poll.
@@ -510,16 +449,6 @@ async function backfillExternalCryptoFills(params: {
           orderSource: params.soleOwner?.source,
           openedStrategy: params.soleOwner?.opened_strategy,
         }).catch(() => {});
-        if (params.soleOwner) {
-          await persistReconciledExchangeFills({
-            dbClient,
-            contract,
-            positionUid,
-            riskProfile: params.riskProfile || "medium_term",
-            tradeType: "close",
-            fills: orderFills,
-          });
-        }
       }
       inserted++;
     }
@@ -1412,14 +1341,6 @@ export async function reconcileLogicalPositionsWithExchange(params: {
                   orderSource: first?.source,
                   openedStrategy: first?.opened_strategy,
                 }).catch(() => {});
-                await persistReconciledExchangeFills({
-                  dbClient,
-                  contract,
-                  positionUid,
-                  riskProfile,
-                  tradeType: "close",
-                  fills: orderFills,
-                });
               }
               recordedExternalCloses++;
             }

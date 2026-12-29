@@ -473,7 +473,10 @@ try {
 	}
 	await sync("BTC_USDT"); // Existing crypto due always consumes this round's only slot.
 	assert.equal((await equity("V")).netPnlUsdt, null);
+	// Generate the proof (not just read it) on a safety-only live-style binding.
+	await db.execute("UPDATE system_config SET key='safety:execution_environment' WHERE key='quant:execution_environment'");
 	await sync("NVDA_USDT");
+	await db.execute("UPDATE system_config SET key='quant:execution_environment' WHERE key='safety:execution_environment'");
 	const proven = await equity("V");
 	near(proven.netPnlUsdt, 0.8);
 	assert.equal(proven.fundingUsdt, 0);

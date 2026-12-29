@@ -1,3 +1,4 @@
+import { recoverRestingFillHistory } from "./restingFillHistory";
 import { getExchangeCapabilities } from "../services/exchangeCapabilities";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
@@ -23,7 +24,7 @@ const BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS = [
 ] as const;
 
 type FundingClient = Pick<IExchangeClient, "getPositionStatements" | "getExecutionFills" | "getFundingPayments"> &
-  Partial<Pick<IExchangeClient, "getFundingRateHistory">>;
+  Partial<Pick<IExchangeClient, "getFundingRateHistory" | "getContractInfo">>;
 type MatchResult = ReturnType<typeof matchBinancePositionFunding | typeof matchOkxPositionFunding>;
 type ExchangeEvidence = { protocol: 1; statement: OkxPositionStatement; accountFills: ExecutionFill[] } |
   { protocol: 2; window: Omit<BinancePositionFundingWindow, "observedAt">; accountFills: ExecutionFill[] };
@@ -152,9 +153,22 @@ async function nextEquityDue(db: Client, environment: string, now: number) {
 export async function syncPositionFunding(db: Client, client: FundingClient) {
   const { id: environment, exchange } = quantEnvironment();
   const binance = exchange === "binance";
-  if (binance ? !client.getFundingPayments || !client.getFundingRateHistory : exchange !== "okx" || !client.getPositionStatements) return;
-  await initQuantStorage(db);
   const now = Date.now();
+  const recoverHistory = async () => {
+    if (!client.getContractInfo || !client.getExecutionFills) return;
+    await recoverRestingFillHistory(db, {
+      getContractInfo: client.getContractInfo.bind(client),
+      getExecutionFills: client.getExecutionFills.bind(client),
+    }, now);
+  };
+  if (exchange === "gate") {
+    // Gate has execution history but no per-position funding statement.
+    await initQuantStorage(db);
+    await recoverHistory();
+    return;
+  }
+  if (binance ? !client.getFundingPayments || !client.getFundingRateHistory : !client.getPositionStatements) return;
+  await initQuantStorage(db);
   let due = (await db.execute({ sql: `SELECT f.position_uid FROM quant_exchange_fills f
     LEFT JOIN quant_position_funding_checks c ON c.environment=f.environment AND c.position_uid=f.position_uid
     WHERE f.environment=? AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.position_uid=f.position_uid AND CAST(p.quantity AS REAL)<>0)
@@ -173,10 +187,13 @@ export async function syncPositionFunding(db: Client, client: FundingClient) {
       ] : [3])] })).rows;
   // Share Binance's single reconciliation slot. Existing crypto work always takes precedence.
   if (!due.length && getExchangeCapabilities(exchange).supportsTradFiEquityPerp) due = await nextEquityDue(db, environment, now);
+  // OKX rotates even verified statements. Run those first so a history
+  // inspection failure cannot prevent normal funding reconciliation.
   for (const row of due) {
     try { await reconcilePositionFunding(db, client, String(row.position_uid)); }
     catch (error) { logger.warn(`仓位资金费核验未完成 (${String(row.position_uid)}): ${tradingErrorMessage(error)}`); }
   }
+  if (!binance || !due.length) await recoverHistory();
 }
 
 /** Read-only display. A failed refresh must not present an older proof as currently verified. */

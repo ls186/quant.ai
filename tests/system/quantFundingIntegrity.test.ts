@@ -133,6 +133,16 @@ async function main() {
     assert.equal(safetyOnlyStatus.status, "fresh", "safety:execution_environment alone must enable funding sync and verification");
     assert.equal(safetyOnlyStatus.totalsVerified, true);
     assert.equal(safetyOnlyStatus.dailyPaid, 0.4);
+    const earlier = origin - 3600000;
+    await safetyOnlyDb.execute({
+      sql: "INSERT INTO quant_exchange_fills VALUES(?,'BTC_USDT','a','old','old-open','{}',?,'medium_term','open',NULL)",
+      args:[environment,earlier],
+    });
+    await syncQuantFunding(safetyOnlyDb, {getFundingPayments: async range => {
+      assert.equal(range.startTime,earlier);
+      return [bill];
+    }}, {now:now+11,maxAgeMs:0});
+    assert.equal((await quantFundingStatus(safetyOnlyDb,now+11)).from,earlier);
     // Conflicting quant:execution_environment vs safety:execution_environment must be strictly rejected
     await safetyOnlyDb.execute({
       sql: "INSERT INTO system_config(key,value,updated_at) VALUES('quant:execution_environment',?,?)",

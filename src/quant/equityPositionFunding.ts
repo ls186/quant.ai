@@ -1,3 +1,4 @@
+import { readExecutionEnvironmentBinding } from "./environment";
 import type { Client, Row } from "@libsql/client";
 import type { ExecutionFill } from "../services/executionFills";
 
@@ -154,14 +155,13 @@ export async function readEquityFundingFills(
 	environment: string,
 	uid: string,
 ) {
+	if ((await readExecutionEnvironmentBinding(db))?.id !== environment) return [];
 	const args = [uid.slice(EQUITY_FUNDING_PREFIX.length)];
 	const positions = (
 		await db.execute({
 			sql: `SELECT position_id,symbol,contract,side,status,quantity,metadata_json
-			  FROM tokenized_stock_contract_positions WHERE position_id=? AND EXISTS (
-			    SELECT 1 FROM system_config WHERE key='quant:execution_environment'
-			      AND CASE WHEN json_valid(value) THEN json_extract(value,'$.id') END=?)`,
-			args: [...args, environment],
+			  FROM tokenized_stock_contract_positions WHERE position_id=?`,
+			args,
 		})
 	).rows;
 	const trades = (

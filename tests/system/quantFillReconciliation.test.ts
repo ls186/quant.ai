@@ -29,6 +29,73 @@ async function fixture() {
     getExecutionFills: async () => fills, getContractInfo: async () => ({ quantoMultiplier: 1 }) };
   return { db, client, setRemaining: (n: number) => { remaining = n; }, setFills: (f: ExecutionFill[]) => { fills = f; } };
 }
+// Only independently matched, already-flat orders are eligible for historical repair.
+{
+  const f = await fixture();
+  const { syncPositionFunding } = await import("../../src/quant/positionFunding");
+  await initQuantStorage(f.db);
+  await f.db.executeMultiple(`
+    UPDATE system_config SET key='safety:execution_environment' WHERE key='quant:execution_environment';
+    DELETE FROM positions;
+    CREATE TABLE llm_resting_orders(environment,contract,side,order_id,status,symbol,filled_quantity,created_at);
+    INSERT INTO llm_resting_orders VALUES('${env.id}','BTC_USDT','long','entry','filled','BTC',2,'${new Date(now-1000).toISOString()}');
+    UPDATE trades SET opened_strategy='portfolio',fee=0.1;
+    INSERT INTO trades(order_id,symbol,position_uid,time_horizon,risk_profile,side,type,price,quantity,leverage,fee,pnl,timestamp,status)
+      VALUES('native-stop','BTC','position','scalp','scalp','long','close',99,2,20,0.2,-2.2,'${new Date(now+1000).toISOString()}','filled');
+  `);
+  const history = () => syncPositionFunding(f.db,{
+    ...f.client, getFundingRateHistory: async () => [], getFundingPayments: async () => [],
+    getPositionStatements: async () => [],
+  });
+  await history();
+  assert.equal((await f.db.execute("SELECT * FROM quant_exchange_fills")).rows.length,0);
+  assert.equal((await f.db.execute("SELECT * FROM quant_position_funding_checks WHERE last_error IS NOT NULL")).rows.length,1);
+  await f.db.execute("UPDATE quant_position_funding_checks SET checked_at=0");
+  f.setFills([openFill,{...exitFill,quantity:2,fee:0.1,realizedPnl:-2}]);
+  await history();
+  await history();
+  assert.equal((await f.db.execute("SELECT * FROM quant_exchange_fills")).rows.length,2);
+  assert.equal((await f.db.execute("SELECT * FROM trades")).rows.length,2);
+  f.db.close();
+}
+// A resting position opened before fill persistence, including Gate-style fills without realizedPnl.
+for (const strategy of ["portfolio","midterm_4h_ema20_gtx","llm_resting_limit"]) {
+  const f = await fixture();
+  const { dayLoss } = await import("../../src/portfolio/loss");
+  const { hasRecentQuantOpen } = await import("../../src/quant/testnetCadence");
+  await f.db.executeMultiple(`
+    UPDATE system_config SET key='safety:execution_environment' WHERE key='quant:execution_environment';
+    UPDATE positions SET opened_strategy='${strategy}',intent_note='',risk_profile='medium_term';
+    UPDATE trades SET opened_strategy='${strategy}',risk_profile='medium_term',fee=0.1;
+    CREATE TABLE llm_resting_orders(environment,contract,side,order_id,status,symbol,filled_quantity,created_at);
+    INSERT INTO llm_resting_orders VALUES('${env.id}','BTC_USDT','long','entry','filled','BTC',2,'${new Date(now-300000).toISOString()}');
+  `);
+  const run = () => reconcileLocalPositionsWithExchange({ dbClient: f.db, exchangeClient: f.client });
+  const first = { ...exitFill, realizedPnl: undefined };
+  f.setFills([openFill,first]);
+  const result = (await run())[0];
+  assert.equal(result.repaired,true,result.reason);
+  assert.equal(await hasRecentQuantOpen(f.db,env.id,now-1),false);
+  f.setRemaining(0);
+  f.setFills([openFill,first,{...first,id:"3",timestamp:now+2000}]);
+  if (strategy === "portfolio") {
+    await f.db.execute("CREATE TRIGGER reject_fill BEFORE INSERT ON quant_exchange_fills BEGIN SELECT RAISE(ABORT,'fixture'); END");
+    assert.equal((await run())[0].repaired,false);
+    assert.equal((await f.db.execute("SELECT quantity FROM positions")).rows[0].quantity,1);
+    assert.equal((await f.db.execute("SELECT quantity FROM trades WHERE type='close'")).rows[0].quantity,1);
+    await f.db.execute("DROP TRIGGER reject_fill");
+  }
+  assert.equal((await run())[0].repaired,true);
+  assert.equal((await f.db.execute("SELECT * FROM positions")).rows.length,0);
+  assert.equal((await f.db.execute("SELECT * FROM quant_exchange_fills")).rows.length,3);
+  const closed = (await f.db.execute("SELECT quantity,pnl FROM trades WHERE type='close'")).rows;
+  assert.equal(closed.length,1);
+  assert.equal(closed[0].quantity,2);
+  assert(Math.abs(Number(closed[0].pnl)+2.2)<1e-8);
+  assert(Math.abs(await dayLoss(f.db, env.id, now+2000)-2.2)<1e-8);
+  f.db.close();
+}
+
 {
   const f = await fixture();
   const run = () => reconcileLocalPositionsWithExchange({ dbClient: f.db, exchangeClient: f.client });

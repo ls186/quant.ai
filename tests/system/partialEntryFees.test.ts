@@ -35,6 +35,18 @@ try {
   await db.execute("UPDATE trades SET quantity=17291");
   await assert.rejects(settle(1527),/partial_entry/);
   await db.execute("UPDATE trades SET quantity=1527");
+  const { CREATE_QUANT_FILLS_SQL } = await import('../../src/quant/storage');
+  const { POOL_ALLOCATION_SQL } = await import('../../src/quant/poolAllocationSchema');
+  const { dayLoss } = await import('../../src/portfolio/loss');
+  await db.execute(CREATE_QUANT_FILLS_SQL);
+  for (const sql of POOL_ALLOCATION_SQL) await db.execute(sql);
+  await db.execute("CREATE TABLE system_config(key,value)");
+  await db.execute({sql:"INSERT INTO system_config VALUES('safety:execution_environment',?)",args:[JSON.stringify(quantEnvironment())]});
+  const at=Date.now();
+  const entry={...fill,id:'entry-fill',orderId:'entry',side:'buy',quantity:1527,price:0.05942,fee:receipt.fee,timestamp:at};
+  await db.execute({sql:"INSERT INTO quant_exchange_fills VALUES(?,?,?,'uid','entry',?,?,'medium_term','open',NULL)",
+    args:[env,entry.contract,entry.id,JSON.stringify(entry),at]});
+  Object.assign(fill,{timestamp:at+1});
   const first=await settle(1527);
   assert.equal(first.remaining,1145);
   assert(Math.abs(first.pnl-1.0875391240144074)<1e-10);
@@ -48,6 +60,10 @@ try {
   await db.execute("UPDATE quant_order_intents SET order_id='final',status='accounting'");
   const final=await settle(1145);
   assert.equal(final.remaining,0);
+  const exits=(await db.execute("SELECT pnl FROM quant_exchange_fills WHERE type='close'")).rows;
+  assert.equal(exits.length,2);
+  assert(Math.abs(Number(exits[0].pnl)+Number(exits[1].pnl)-first.pnl-final.pnl)<1e-9);
+  assert(Math.abs((await dayLoss(db,env,at))-receipt.fee)<1e-9);
   assert(Math.abs(first.fee+final.fee-(receipt.fee+0.01190121-0.003))<1e-10);
   assert.equal((await db.execute("SELECT count(*) n FROM trades WHERE type='close'")).rows[0].n,2);
 } finally { db.close(); }

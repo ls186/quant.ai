@@ -1,3 +1,5 @@
+import { recordOwnedExecution } from "../quant/ownedExecution";
+import type { ExecutionFill } from "./executionFills";
 import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear, ConditionalRiskError } from "./conditionalRisk";
 import { fetchCryptoRiskAccount, readCryptoRiskAccount, readCryptoRiskRows, CryptoRiskReadError } from "./cryptoRiskReads";
@@ -1018,19 +1020,7 @@ async function settleRestingOrderFill(
   const orderId = String(order.order_id || "");
   let fillPrice = fallbackPrice > 0 ? fallbackPrice : order.limit_price;
   let totalFee: number | null = null;
-  let verifiedFills: Array<{
-    id: string;
-    orderId: string;
-    contract: string;
-    positionSide: string;
-    side: string;
-    quantity: number;
-    price: number;
-    fee: number;
-    feeCurrency: string;
-    realizedPnl?: number;
-    timestamp: number;
-  }> = [];
+  let verifiedFills: ExecutionFill[] = [];
   try {
     if (typeof client.getExecutionFills === "function") {
       const fills = await client.getExecutionFills(order.contract, {
@@ -1050,7 +1040,7 @@ async function settleRestingOrderFill(
             (f.positionSide !== "net" && f.positionSide !== order.side))) throw Error("invalid_resting_fill_evidence");
         if (qtySum > 0 && notionalSum > 0) fillPrice = notionalSum / qtySum;
         totalFee = matched.reduce((sum, f) => sum + f.fee, 0);
-        verifiedFills = matched;
+        if (matched.every(f => Number.isSafeInteger(f.timestamp) && f.timestamp > 0)) verifiedFills = matched;
       }
     }
   } catch (err) {
@@ -1223,26 +1213,8 @@ async function settleRestingOrderFill(
       const hasFillsTable = (await tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_exchange_fills'")).rows.length > 0;
       if (hasFillsTable) {
         for (const f of verifiedFills) {
-          if (!Number.isSafeInteger(f.timestamp) || !f.orderId) continue;
-          const priorFill = await tx.execute({
-            sql: "SELECT 1 FROM quant_exchange_fills WHERE environment=? AND contract=? AND fill_id=? LIMIT 1",
-            args: [order.environment, f.contract, f.id],
-          });
-          if (!priorFill.rows.length) {
-            await tx.execute({
-              sql: "INSERT INTO quant_exchange_fills(environment,contract,fill_id,position_uid,order_id,payload,timestamp,risk_profile,type,pnl) VALUES(?,?,?,?,?,?,?,?,'open',NULL)",
-              args: [
-                order.environment,
-                f.contract,
-                f.id,
-                positionUid,
-                String(f.orderId),
-                JSON.stringify(f),
-                f.timestamp,
-                String(order.risk_profile || "medium_term"),
-              ],
-            });
-          }
+          await recordOwnedExecution(tx, order.environment, positionUid,
+            String(order.risk_profile || "medium_term"), f, "open", null);
         }
       }
     }

@@ -37,7 +37,10 @@ export async function syncQuantFunding(db: Client, client: Pick<IExchangeClient,
     if (previous && cached.queryVerified && Number(previous.through) <= now && now - Number(previous.through) < maxAge) return;
     const firstFill = (await db.execute({ sql: "SELECT MIN(timestamp) AS first FROM quant_exchange_fills WHERE environment=?", args: [environment.id] })).rows[0]?.first;
     const today = Math.floor((now + 28800000) / DAY) * DAY - 28800000;
-    const origin = previous ? Number(previous.origin) : Math.min(today, firstFill == null ? today : Number(firstFill));
+    // Newly proven historical fills can precede the first account checkpoint.
+    // Extend only after re-reading and verifying the entire retained interval.
+    const priorOrigin = previous ? Number(previous.origin) : today;
+    const origin = Math.min(priorOrigin, firstFill == null ? priorOrigin : Number(firstFill));
     const through = previous ? Number(previous.through) : origin;
     // Leave one day inside the documented retention boundary. A gap is never accepted as a zero bill.
     if (![origin, through].every(t => Number.isSafeInteger(t) && t > 0 && t <= now) || through < origin || through < now - 79 * DAY)
@@ -77,7 +80,7 @@ export async function syncQuantFunding(db: Client, client: Pick<IExchangeClient,
         throw new Error("资金费查询凭据内容变化，需核验历史证据");
       if (!oldProof) await tx.execute({ sql: "INSERT INTO quant_funding_verifications(id,environment,through,payload) VALUES(?,?,?,?)",
         args: [proofId, environment.id, now, proofPayload] });
-      await tx.execute({ sql: "INSERT INTO quant_funding_sync(environment,origin,through) VALUES(?,?,?) ON CONFLICT(environment) DO UPDATE SET through=MAX(through,excluded.through),last_error=NULL",
+      await tx.execute({ sql: "INSERT INTO quant_funding_sync(environment,origin,through) VALUES(?,?,?) ON CONFLICT(environment) DO UPDATE SET origin=MIN(origin,excluded.origin),through=MAX(through,excluded.through),last_error=NULL",
         args: [environment.id, origin, now] });
       await tx.commit();
     } finally { tx.close(); }

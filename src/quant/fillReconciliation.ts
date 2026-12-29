@@ -3,7 +3,7 @@ import type { Client } from "@libsql/client";
 import type { ExecutionFill, ExecutionFillRange } from "../services/executionFills";
 import { latchAccountHalt } from "../services/accountSafety";
 import { validateExchangePositions, clearClosedPositionAuxState } from "../utils/positionStateUtils";
-import { assertQuantEnvironment, quantEnvironment } from "./environment";
+import { assertQuantEnvironment, quantEnvironment, readExecutionEnvironmentBinding } from "./environment";
 import { stampCloseTradeAttribution } from "../services/tradeSourceAttribution";
 import { initQuantStorage } from "./storage";
 import { quantCloseStatement } from "./closeAudit";
@@ -83,7 +83,23 @@ export async function settleOwnedPositionChange(input: {
       cycleCandidates = records.rows;
     }
   }
-  if (!quantPosition && !cycleCandidates.length && !input.bridgeRecovery) return { handled: false, settled: false, reason: "" };
+  // Sole resting entries can use the same atomic cumulative settlement as scanner
+  // positions. Never infer ownership from a symbol or a close order alone.
+  let restingOrder: Record<string,unknown> | undefined;
+  if (!quantPosition && !cycleCandidates.length && !input.bridgeRecovery) {
+    const p = locals[0];
+    if (locals.length === 1 && !input.expectedOrder && exchangeSize < Number(p.quantity) &&
+        ["portfolio","midterm_4h_ema20_gtx","llm_resting_limit"].includes(p.opened_strategy) &&
+        p.entry_order_id && p.position_uid &&
+        (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length) {
+      restingOrder = (await db.execute({
+        sql: `SELECT * FROM llm_resting_orders WHERE environment=? AND contract=? AND side=? AND order_id=?
+              AND status IN ('filled','partially_filled') LIMIT 1`,
+        args: [quantEnvironment().id, p.symbol+"_USDT", p.side, p.entry_order_id],
+      })).rows[0];
+    }
+    if (!restingOrder) return { handled: false, settled: false, reason: "" };
+  }
   const candidate = cycleCandidates[0];
   const position = quantPosition || (candidate ? locals.find(row => row.position_uid === candidate.linked_position_uid) : locals[0]);
   const symbol = String(position.symbol);
@@ -101,7 +117,7 @@ export async function settleOwnedPositionChange(input: {
     if(input.nativeRace && (candidate ? String(candidate.id) : undefined)!==input.nativeRace.candidateId)
       throw Error("候选仓归属变化");
     if (candidate) assertPositionCycleOwner(candidate, position, closedReplay);
-    const cycleEnvironment = candidate ? JSON.parse(String(candidate.execution_environment || "null")) : bridgeEnvironment;
+    const cycleEnvironment = candidate ? JSON.parse(String(candidate.execution_environment || "null")) : restingOrder ? await readExecutionEnvironmentBinding(db) : bridgeEnvironment;
     const note = quantPosition ? JSON.parse(String(position.intent_note)).multiQuant
       : { environment: cycleEnvironment, execution: cycleEnvironment?.network };
     if (!note?.environment?.id || !["testnet", "live"].includes(note.execution)) throw new Error("仓位缺少账户/环境归属，需先核验历史账单");
@@ -111,7 +127,10 @@ export async function settleOwnedPositionChange(input: {
       const bound = await db.execute({ sql: "SELECT value FROM system_config WHERE key='quant:execution_environment'", args: [] });
       if (JSON.parse(String(bound.rows[0]?.value)).id !== environment.id) throw new Error("量化账本与当前账户绑定不一致");
     }
-    const openedAt = Date.parse(String(position.opened_at));
+    // A delayed poll can register the position minutes after the first fill.
+    const submitted = Date.parse(String(restingOrder?.created_at));
+    const registered = Date.parse(String(position.opened_at));
+    const openedAt = Number.isFinite(submitted) ? Math.min(submitted,registered) : registered;
     if (!Number.isFinite(openedAt) || !position.position_uid || !position.entry_order_id) throw new Error("仓位缺少开仓凭据");
     const contract = `${symbol}_USDT`, endTime = Date.now();
     const fills = await client.getExecutionFills(contract, { startTime: openedAt - 60000, endTime,
@@ -172,6 +191,8 @@ export async function settleOwnedPositionChange(input: {
     let transitionFeedbackCount = 0;
     const tx = await db.transaction("write");
     try {
+      if (restingOrder && (await readExecutionEnvironmentBinding(tx))?.id !== environment.id)
+        throw Error("挂单仓位核验期间执行环境发生变化");
       const current = await tx.execute({ sql: "SELECT * FROM positions WHERE position_uid=?", args: [position.position_uid] });
       if (closedReplay ? current.rows.length !== 0 : (current.rows.length !== 1 ||
           !same(Number(current.rows[0].quantity), Number(position.quantity)) || !same(Number(current.rows[0].entry_price),Number(position.entry_price)) ||
