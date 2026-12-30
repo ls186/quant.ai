@@ -5,7 +5,7 @@ import type { IExchangeClient } from "../services/exchangeClient";
 import { tradingErrorMessage } from "../utils/tradingErrorMessage";
 import { assertQuantEnvironment, quantEnvironment, readExecutionEnvironmentBinding } from "./environment";
 import { fundingHash } from "./fundingEvidence";
-import { BINANCE_POSITION_FUNDING_DELAY_MS, binancePositionFundingRanges, matchBinancePositionFunding, matchOkxPositionFunding, type BinancePositionFundingWindow } from "./positionFundingMatch";
+import { UNPROVEN_SETTLEMENT, BINANCE_POSITION_FUNDING_DELAY_MS, binancePositionFundingRanges, matchBinancePositionFunding, matchOkxPositionFunding, type BinancePositionFundingWindow } from "./positionFundingMatch";
 import type { ExecutionFill } from "../services/executionFills";
 import type { OkxPositionStatement } from "../services/okxPositionHistory";
 import { initQuantStorage } from "./storage";
@@ -16,7 +16,7 @@ import { EQUITY_FUNDING_PREFIX, readEquityFundingFills } from "./equityPositionF
 
 const logger = createLogger({ name: "position-funding", level: "info" });
 
-// Binance 资金费账单不提供持仓方向，已平仓且跨越结算点的仓位重试永远无法自动归属；
+// 无法独立证明仓位归属时保留待核验状态；
 // 后台轮询仅在新成交写入后或显式调用 reconcilePositionFunding 时复核，避免每 15 分钟持续重复请求与告警刷屏。
 const BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS = [
   "Binance 仓位接近或跨越资金费结算，账单未提供方向，资金费归属待核验",
@@ -24,7 +24,9 @@ const BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS = [
 ] as const;
 
 type FundingClient = Pick<IExchangeClient, "getPositionStatements" | "getExecutionFills" | "getFundingPayments"> &
-  Partial<Pick<IExchangeClient, "getFundingRateHistory" | "getContractInfo">>;
+  Partial<Pick<IExchangeClient, "getFundingRateHistory" | "getContractInfo">> & {
+    getPositions?: (retries: number, options: {forceRefresh: true}) => Promise<Array<{contract: string}>>;
+  };
 type MatchResult = ReturnType<typeof matchBinancePositionFunding | typeof matchOkxPositionFunding>;
 type ExchangeEvidence = { protocol: 1; statement: OkxPositionStatement; accountFills: ExecutionFill[] } |
   { protocol: 2; window: Omit<BinancePositionFundingWindow, "observedAt">; accountFills: ExecutionFill[] };
@@ -82,7 +84,17 @@ async function reconcileOnePosition(db: Client, client: FundingClient, positionU
       const accountFills = await client.getExecutionFills(contract, fillRange);
       const rates = await client.getFundingRateHistory!(contract, calendar);
       const payments = (await client.getFundingPayments!(journal)).filter(payment => payment.contract === contract);
-      evidence = { protocol: 2, window: { contract, from, through, rates, payments }, accountFills };
+      const window: Omit<BinancePositionFundingWindow,"observedAt"> = { contract, from, through, rates, payments };
+      if (!positionUid.startsWith(EQUITY_FUNDING_PREFIX) && client.getPositions &&
+          rates.some(rate => Number(rate.t) >= journal.startTime)) {
+        const positions = await client.getPositions(0, {forceRefresh:true});
+        const checkedAt = Date.now();
+        const exposure = positions.filter(p => !p.contract || p.contract === contract).map(p => p.contract);
+        if (exposure.length) throw new Error(UNPROVEN_SETTLEMENT);
+        const subsequent = await client.getExecutionFills(contract, {startTime: through+1, endTime: checkedAt});
+        window.flat = {contract, checkedAt, through: checkedAt, positions: exposure, subsequent};
+      }
+      evidence = { protocol: 2, window, accountFills };
     } else {
       const statements = await client.getPositionStatements!(contract, { startTime: from, endTime: Date.now() });
       await assertBinding();
@@ -181,7 +193,7 @@ export async function syncPositionFunding(db: Client, client: FundingClient) {
         now - 79 * 86400000,
         now - BINANCE_POSITION_FUNDING_DELAY_MS,
         now - 15 * 60_000,
-        BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[0],
+        client.getPositions ? UNPROVEN_SETTLEMENT : BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[0],
         BINANCE_DETERMINISTIC_UNRESOLVABLE_ERRORS[1],
         1,
       ] : [3])] })).rows;

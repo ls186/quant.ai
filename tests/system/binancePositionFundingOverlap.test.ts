@@ -26,7 +26,7 @@ try {
   const environment = quantEnvironment().id;
 
   const oldNow = Date.now() - 30 * 60_000;
-  const from = oldNow - 10_000;
+  const from = oldNow - 310_000;
   const through = oldNow - 1_000;
   const uid = "ENA-long-scalp-overlap-fixture";
   const fills = [
@@ -67,6 +67,50 @@ try {
   await assert.rejects(reconcilePositionFunding(db, client, uid));
   assert.equal(fillReads, 2, "显式 reconcilePositionFunding 调用仍应触发核验");
 
+  // Old pending results must get one new attempt when independent flat evidence exists.
+  const settlement = { ...overlappingSettlement, t: from + 150_000, markPrice: 0.1 };
+  const bill = { id:"bill", contract:"ENA_USDT", currency:"USDT" as const, timestamp:settlement.t, amount:-0.001 };
+  const complete = {
+    ...client,
+    getPositions: async (_:number,options:{forceRefresh:true}) => {assert.equal(options.forceRefresh,true);return [];},
+    getExecutionFills: async (_:string,range:{startTime:number}) => range.startTime>through ? [] : fills,
+    getFundingRateHistory: async () => [priorFunding, settlement],
+    getFundingPayments: async () => [bill],
+  };
+  await db.execute("UPDATE quant_position_funding_checks SET checked_at=checked_at-1200000");
+  await syncPositionFunding(db,complete);
+  assert.equal((await positionFundingStatus(db,environment)).positions[0]?.status,"verified");
+  for (const bad of [
+    {getFundingPayments:async()=>[bill,bill]},
+    {getFundingPayments:async()=>[{...bill,amount:0.001}]},
+    {getFundingPayments:async()=>[{...bill,amount:-0.002}]},
+    {getPositions:async()=>[{contract:"ENA_USDT"}]},
+    {getExecutionFills:async()=>fills},
+    {getFundingRateHistory:async()=>[priorFunding,{...settlement,markPrice:undefined}]},
+  ]) await assert.rejects(reconcilePositionFunding(db,{...complete,...bad},uid));
+  const proven=await reconcilePositionFunding(db,complete,uid);
+  assert.equal(proven.fundingFee,bill.amount);
+  assert.ok(Math.abs(proven.netPnlAfterFunding-0.192)<1e-9);
+  // Two settlements, a partial close between them, opposite payment signs.
+  const {matchBinancePositionFunding} = await import("../../src/quant/positionFundingMatch");
+  const split = [
+    {...fills[0], side:"sell" as const, positionSide:"short" as const, timestamp:from-8*3600000},
+    {...fills[1], side:"buy" as const, positionSide:"short" as const, quantity:30, timestamp:from-3600000},
+    {...fills[1], side:"buy" as const, positionSide:"short" as const, quantity:70, id:"3", orderId:"13"},
+  ];
+  const rows = split.map((f,i)=>({environment,position_uid:uid,contract:f.contract,fill_id:f.id,order_id:f.orderId,
+    timestamp:f.timestamp,type:i?"close":"open",payload:JSON.stringify(f)}));
+  const second = {...settlement,r:-0.0001};
+  const first = {...settlement,t:second.t-8*3600000};
+  const receipt = {...bill,id:"first",timestamp:first.t,amount:0.001};
+  const window = {contract:bill.contract,from:split[0].timestamp,through,observedAt:Date.now(),
+    rates:[{...priorFunding,t:first.t-8*3600000},first,second],payments:[receipt,{...bill,amount:-0.0007}],
+    flat:{contract:bill.contract,checkedAt:oldNow+200000,through:oldNow+200000,positions:[],subsequent:[]}};
+  const match = (w:typeof window)=>matchBinancePositionFunding(environment,uid,w,split,rows);
+  assert.ok(Math.abs(match(window).fundingFee-0.0003)<1e-10);
+  assert.throws(()=>match({...window,payments:[receipt,{...bill,amount:-0.001}]}));
+  assert.throws(()=>match({...window,payments:[receipt,{...bill,amount:-0.0007,timestamp:first.t}]}));
+  assert.throws(()=>match({...window,rates:[...window.rates,first]}));
   console.log("PASS binancePositionFundingOverlap: deterministic overlap avoids 15m infinite retry loop");
 } finally {
   db.close();

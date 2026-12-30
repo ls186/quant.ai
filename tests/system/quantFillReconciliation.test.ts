@@ -29,6 +29,27 @@ async function fixture() {
     getExecutionFills: async () => fills, getContractInfo: async () => ({ quantoMultiplier: 1 }) };
   return { db, client, setRemaining: (n: number) => { remaining = n; }, setFills: (f: ExecutionFill[]) => { fills = f; } };
 }
+// A prior-version GTX entry may be proven while still open. No synthetic exit.
+{
+  const f = await fixture();
+  const {recoverRestingFillHistory} = await import("../../src/quant/restingFillHistory");
+  await initQuantStorage(f.db);
+  await f.db.executeMultiple(`
+    CREATE TABLE llm_resting_orders(environment,contract,side,order_id,status,symbol,filled_quantity,created_at);
+    INSERT INTO llm_resting_orders VALUES('${env.id}','BTC_USDT','long','entry','filled','BTC',2,'${new Date(now-1000).toISOString()}');
+    UPDATE trades SET opened_strategy='midterm_4h_ema20_gtx',fee=0.1;
+    UPDATE positions SET opened_strategy='midterm_4h_ema20_gtx',quantity=1;
+  `);
+  f.setFills([openFill]);
+  await recoverRestingFillHistory(f.db,f.client,Date.now());
+  assert.equal((await f.db.execute("SELECT * FROM quant_exchange_fills")).rows.length,0);
+  await f.db.executeMultiple("UPDATE positions SET quantity=2; UPDATE quant_position_funding_checks SET checked_at=0;");
+  for(let i=0;i<2;i++)await recoverRestingFillHistory(f.db,f.client,Date.now());
+  const recovered=(await f.db.execute("SELECT type FROM quant_exchange_fills")).rows;
+  assert.deepEqual(recovered.map(x=>x.type),["open"]);
+  assert.equal((await f.db.execute("SELECT quantity FROM positions")).rows[0].quantity,2);
+  f.db.close();
+}
 // Only independently matched, already-flat orders are eligible for historical repair.
 {
   const f = await fixture();

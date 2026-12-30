@@ -94,9 +94,47 @@ export function binancePositionFundingRanges(from: number, through: number) {
 export type BinancePositionFundingWindow = {
   contract: string; from: number; through: number; observedAt: number;
   rates: FundingRateHistoryPoint[]; payments: FundingPayment[];
+  // Fresh, flat contract snapshot followed by a complete post-close fill query.
+  flat?: { contract: string; checkedAt: number; through: number; positions: string[]; subsequent: ExecutionFill[] };
 };
 
-/** Binance income has no position side. Certify zero only with a covered calendar and a matching account ledger. */
+export const UNPROVEN_SETTLEMENT = "Binance 资金费结算缺少唯一仓位与账单匹配证据，归属待核验";
+
+/** A flat endpoint and no later executions exclude a pre-existing hedge.
+ * Require one actual receipt per regular settlement, not just matching times. */
+function settledCash(window: BinancePositionFundingWindow, fills: ExecutionFill[], side: "long" | "short") {
+  const {flat, payments, rates, contract, from, through, observedAt} = window;
+  const settlements = rates.filter(r => Number(r.t) >= from - SETTLEMENT_BUFFER_MS);
+  if (!flat || flat.contract !== contract || !Number.isSafeInteger(flat.checkedAt) ||
+      !Number.isSafeInteger(flat.through) || flat.checkedAt < through + BINANCE_POSITION_FUNDING_DELAY_MS ||
+      flat.through < flat.checkedAt || flat.through > observedAt ||
+      !Array.isArray(flat.positions) || flat.positions.length || !Array.isArray(flat.subsequent) || flat.subsequent.length ||
+      !Array.isArray(payments) || payments.length !== settlements.length ||
+      new Set(payments.map(p=>p.id)).size !== payments.length ||
+      new Set(settlements.map(r=>r.t)).size !== settlements.length ||
+      fills.some(f => f.positionSide !== side)) throw new Error(UNPROVEN_SETTLEMENT);
+  const used = new Set<string>();
+  let cash = 0;
+  for (const rate of settlements) {
+    const time = Number(rate.t);
+    if (rate.rateType !== "Regular" || !Number.isFinite(rate.markPrice) || !(rate.markPrice! > 0) ||
+        time <= from || time >= through || fills.some(f => Math.abs(f.timestamp-time) <= SETTLEMENT_BUFFER_MS))
+      throw new Error(UNPROVEN_SETTLEMENT);
+    const matches = payments.filter(p => Math.abs(p.timestamp-time) <= SETTLEMENT_BUFFER_MS);
+    const bill = matches[0];
+    if (matches.length !== 1 || !bill.id || used.has(bill.id) || bill.contract !== contract ||
+        bill.currency !== "USDT" || !Number.isSafeInteger(bill.timestamp) || !Number.isFinite(bill.amount))
+      throw new Error(UNPROVEN_SETTLEMENT);
+    const signedSize = fills.reduce((size,f) => f.timestamp < time ? size + (f.side==="buy"?1:-1)*f.quantity : size, 0);
+    const expected = -signedSize * rate.markPrice! * Number(rate.r);
+    if (expected * bill.amount <= 0 || !near(expected,bill.amount)) throw new Error(UNPROVEN_SETTLEMENT);
+    cash += bill.amount;
+    used.add(bill.id);
+  }
+  return cash;
+}
+
+/** Without a covered settlement only a proven zero is admissible. */
 export function matchBinancePositionFunding(environment: string, positionUid: string, window: BinancePositionFundingWindow,
   accountFills: ExecutionFill[], localRows: Record<string, unknown>[]) {
   const { contract, from, through, observedAt, rates, payments } = window;
@@ -109,9 +147,9 @@ export function matchBinancePositionFunding(environment: string, positionUid: st
       Number(rate.t) > calendar.endTime || !Number.isFinite(rate.r) || !["Regular", "Special"].includes(String(rate.rateType))) ||
       !rates.some(rate => rate.rateType === "Regular" && Number(rate.t) < journal.startTime))
     throw new Error("Binance 缺少覆盖持仓窗口的有效资金费结算历史");
-  if (rates.some(rate => Number(rate.t) >= journal.startTime))
-    throw new Error("Binance 仓位接近或跨越资金费结算，账单未提供方向，资金费归属待核验");
-  if (!Array.isArray(payments) || payments.length > 0)
+  const crossed = rates.some(rate => Number(rate.t) >= journal.startTime);
+  if (crossed && !window.flat) throw new Error("Binance 仓位接近或跨越资金费结算，账单未提供方向，资金费归属待核验");
+  if (!Array.isArray(payments) || (!crossed && payments.length > 0))
     throw new Error("Binance 账户资金费账单与零资金费结算证据不一致");
   const opening = localRows.find(row => row.timestamp === from && row.type === "open");
   const entry = JSON.parse(String(opening?.payload ?? "null")) as ExecutionFill | null;
@@ -120,7 +158,8 @@ export function matchBinancePositionFunding(environment: string, positionUid: st
   const { fills, gross, fee } = matchOwnedFills(environment, positionUid, contract, side, from, through, accountFills, localRows);
   if (fills.some(fill => fill.positionSide !== entry.positionSide) || (entry.positionSide !== "net" && entry.positionSide !== side))
     throw new Error("Binance 账户成交包含其他仓位方向");
-  return { protocol: 2, source: "binance_no_funding_settlement" as const, environment, positionUid, contract, side, from, through,
-    fillIds: fills.map(fill => fill.id), grossPnl: gross, tradingFee: fee, fundingFee: 0,
-    netPnlBeforeFunding: gross - fee, netPnlAfterFunding: gross - fee };
+  const fundingFee = crossed ? settledCash(window, fills, side) : 0;
+  return { protocol: 2, source: crossed ? "binance_verified_income" as const : "binance_no_funding_settlement" as const, environment, positionUid, contract, side, from, through,
+    fillIds: fills.map(fill => fill.id), grossPnl: gross, tradingFee: fee, fundingFee,
+    netPnlBeforeFunding: gross - fee, netPnlAfterFunding: gross - fee + fundingFee };
 }
