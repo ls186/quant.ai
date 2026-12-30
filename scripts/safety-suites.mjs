@@ -89,6 +89,7 @@ export const safetySuites = {
     'p2BacktestAndSqliteHardening.test.ts',
     'talyxInspiredHardening.test.ts',
     'usEquityP0P1Hardening.test.ts',
+    'marketBoards.test.ts',
   ],
   resources: [
     'resourceMonitor.test.ts',

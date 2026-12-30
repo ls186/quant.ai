@@ -1,0 +1,877 @@
+import "./helpers/offlineTrading.mjs";
+import { quantDb } from "../../src/quant/storage";
+import { providerRetryAt } from "../../src/quant/aiProviderCooldown";
+import { readOptionsMacroContext } from "../../src/services/optionsMacroService";
+import { readRuntimeLlmConfig } from "../../src/agents/llmConfig";
+import assert from "node:assert/strict";
+import { ExchangeRateLimiter, WeightWindow, exchangeRateLimiter, publicWeight } from "../../src/services/exchangeRateLimiter";
+import { createClient } from "@libsql/client";
+import { getAllExchangeCapabilities, getExchangeCapabilities } from "../../src/services/exchangeCapabilities";
+import {
+	buildCrossExchangeArbRows,
+	deleteBoardPreset,
+	filterAndRankSingleBoard,
+	getMarketBoardSnapshot,
+	loadBoardPresets,
+	saveBoardPreset,
+	sortCrossExchangeRows,
+	serializeBoardSnapshot,
+} from "../../src/services/marketBoards/boardEngine";
+import {
+	analyzeBoardPortfolio,
+	clearPortfolioAnalysisCache,
+	deleteSavedPortfolioReport,
+	getSavedPortfolioReport,
+	listSavedPortfolioReports,
+} from "../../src/services/marketBoards/portfolioAnalyzer";
+import {
+	setMarketBoardTestOverrides,
+	fetchPublicHourlyCandles,
+	fetchBoardOptionsMacro,
+	fetchAllVenuesBoardSnapshots,
+	fetchVenueBoardSnapshot,
+	type RawVenueSnapshot,
+} from "../../src/services/marketBoards/publicFeeds";
+import type { MarketBoardExchange, MarketBoardRow } from "../../src/services/marketBoards/types";
+import { createMarketBoardRoutes } from "../../src/api/marketBoardRoutes";
+
+function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange: MarketBoardExchange }): MarketBoardRow {
+	const price = overrides.price ?? 100;
+	const fr = overrides.fundingRate !== undefined ? overrides.fundingRate : 0.0001;
+	const intervalHours = overrides.fundingIntervalHours ?? 8;
+	const daily = fr !== null ? Number((fr * (24 / intervalHours) * 100).toFixed(4)) : null;
+	const apr = daily !== null ? Number((daily * 365).toFixed(2)) : null;
+	return {
+		symbol: overrides.symbol,
+		contract: `${overrides.symbol}_USDT`,
+		exchange: overrides.exchange,
+		assetClass: overrides.assetClass ?? "crypto_perp",
+		price,
+		bid: overrides.bid !== undefined ? overrides.bid : price * 0.9999,
+		ask: overrides.ask !== undefined ? overrides.ask : price * 1.0001,
+		spreadBps: overrides.spreadBps !== undefined ? overrides.spreadBps : 2.0,
+		priceChange5m: overrides.priceChange5m ?? 0.5,
+		priceChange15m: overrides.priceChange15m ?? 1.1,
+		priceChange1h: overrides.priceChange1h ?? 2.0,
+		priceChange24h: overrides.priceChange24h ?? 5.0,
+		quoteVolume24h: overrides.quoteVolume24h ?? 80_000_000,
+		quoteVolumeIsEstimate: overrides.quoteVolumeIsEstimate ?? false,
+		high24h: overrides.high24h ?? price * 1.05,
+		low24h: overrides.low24h ?? price * 0.95,
+		amplitude24hPct: overrides.amplitude24hPct ?? 10.5,
+		rangePos24h: overrides.rangePos24h ?? 0.6,
+		fundingRate: fr,
+		fundingIntervalHours: intervalHours,
+		fundingDailyPct: daily,
+		fundingAnnualizedPct: apr,
+		nextFundingTimeMs: overrides.nextFundingTimeMs ?? Date.now() + 3_600_000,
+		markPrice: overrides.markPrice ?? price,
+		indexPrice: overrides.indexPrice ?? price,
+		basisBps: overrides.basisBps ?? 0,
+		openInterestUsd: overrides.openInterestUsd !== undefined ? overrides.openInterestUsd : 40_000_000,
+		oiChange15mPct: overrides.oiChange15mPct ?? 2.5,
+		listedAtMs: overrides.listedAtMs ?? Date.now() - 120 * 86_400_000,
+		listedDays: overrides.listedDays ?? 120,
+		sparkline: overrides.sparkline ?? [price * 0.98, price * 0.99, price],
+		tags: overrides.tags ?? [],
+		observedAt: overrides.observedAt ?? Date.now(),
+	};
+}
+
+function makeHourlyCandles(nowMs: number, count: number, basePrice: number, driftPerBar: number, waveAmp: number, phase = 0) {
+	const hourMs = 3_600_000;
+	const latestClosedOpen = Math.floor(nowMs / hourMs) * hourMs - hourMs;
+	const rows = [];
+	let price = basePrice;
+	for (let i = count - 1; i >= 0; i--) {
+		const tMs = latestClosedOpen - i * hourMs;
+		const step = driftPerBar + Math.sin((count - i) * 0.35 + phase) * waveAmp;
+		const o = price;
+		const c = Math.max(0.01, o * (1 + step));
+		const h = Math.max(o, c) * 1.006;
+		const l = Math.min(o, c) * 0.994;
+		rows.push({
+			t: Math.floor(tMs / 1000),
+			o,
+			h,
+			l,
+			c,
+			v: 10_000 + (i % 7) * 500,
+			sum: 10_000 * c,
+		});
+		price = c;
+	}
+	return rows;
+}
+
+async function verifyFeedVersions() {
+	const clock = Date.now;
+	let now = clock();
+	let offline = false;
+	let missingPremium = false;
+	let emptyDirectory = false;
+	let calls = 0;
+	let reads = 0;
+	let price = 100;
+	let staleBook = false;
+	let staleTicker = false;
+	Date.now = () => now;
+	const db = createClient({ url: ":memory:" });
+	await db.execute("CREATE TABLE positions (symbol TEXT, side TEXT, quantity REAL, exchange TEXT DEFAULT 'binance')");
+	const counter = { execute: async (...args: Parameters<typeof db.execute>) => {
+		reads++;
+		return db.execute(...args);
+	} } as Pick<typeof db, "execute">;
+	try {
+		setMarketBoardTestOverrides({ fetchJson: async (url, ex) => {
+			calls++;
+			const path = new URL(url).pathname;
+			if (ex === "binance") {
+				const coin = { symbol: "BBUSDT", baseAsset: "BB", status: "TRADING", quoteAsset: "USDT", marginAsset: "USDT", contractType: "PERPETUAL", underlyingType: "COIN" };
+				const stock = { ...coin, baseAsset: "AAPL", symbol: "AAPLUSDT", contractType: "TRADIFI_PERPETUAL", underlyingType: "EQUITY" };
+				if (path.endsWith("exchangeInfo")) return { symbols: emptyDirectory ? [] : [coin, stock] };
+				if (path.endsWith("fundingInfo")) return [];
+				if (path.endsWith("premiumIndex") && missingPremium) throw Error("unavailable");
+				return [coin, stock].map(({ symbol }) => ({
+					symbol, lastPrice: price, closeTime: staleTicker ? now - 99_000 : now, quoteVolume: 1e8,
+					bidPrice: price - 0.01, askPrice: price + 0.01, priceChangePercent: 4,
+					time: staleBook && path.endsWith("bookTicker") ? now - 61_000 : now,
+					lastFundingRate: 0.001, nextFundingTime: now + 3_600_000,
+				}));
+			}
+			if (ex === "gate") {
+				if (offline) throw Error("unavailable");
+				return ["BB", "XAU", "KR200", "UNCLASSIFIED"].map((base, i) => ({
+					name: base + "_USDT", contract: base + "_USDT", contract_type: ["", "metals", "indices"][i],
+					type: "direct", status: "trading", quanto_multiplier: 0.01, total_size: 100, funding_interval: 14400,
+					funding_rate: -0.001, last: price, highest_bid: price - 0.02, lowest_ask: price + 0.02,
+					volume_24h_quote: 1e8, cur_time: now, create_time: now / 1000 - 3600,
+				}));
+			}
+			if (path.endsWith("candles")) {
+				assert.equal(new URL(url).searchParams.get("limit"), "241");
+				return { data: Array.from({ length: 241 }, (_, i) => [now - i * 3_600_000, 1, 2, 1, 2, 100, 100, 200, i ? "1" : "0"]) };
+			}
+			return { data: ["BB", "XAU", "SOL", "UNCLASSIFIED"].map((base, i) => ({
+				instId: base + "-USDT-SWAP", state: "live", instCategory: ["3", "4", "1"][i],
+				ctType: "linear", settleCcy: "USDT", ctValCcy: base, uly: base + "-USDT", ts: now,
+				last: 12, bidPx: 11.99, askPx: 12.01, volCcy24h: 1e7, oiUsd: 1e6,
+				fundingRate: 0.0001, fundingTime: now + 3_600_000, nextFundingTime: now + 18_000_000,
+			})) };
+		} });
+		const query = { scope: "cross", board: "cross_arb" } as const;
+		const batch = await Promise.all(Array.from({ length: 32 }, () => getMarketBoardSnapshot(query, { db: counter })));
+		assert.equal(calls, 12);
+		assert.equal(reads, 1);
+		assert.ok(batch.every(item => item === batch[0]));
+		assert.equal(JSON.parse(serializeBoardSnapshot(batch[0])).crossRows.length, 1);
+		assert.equal(batch[0].crossRows[0].venues.okx, undefined);
+		assert.equal(batch[0].crossRows[0].longExchange, "gate");
+		const all = await fetchAllVenuesBoardSnapshots();
+		assert.deepEqual(all.okx.rows.map(r => r.symbol), ["SOL"]);
+		assert.deepEqual(all.gate.rows.map(r => r.symbol), ["BB"]);
+		assert.equal(all.gate.rows[0].openInterestUsd, 100);
+		assert.equal(all.gate.rows[0].listedDays, 0);
+		assert.equal(all.okx.rows[0].fundingIntervalHours, 4);
+		assert.deepEqual(all.binance.rows.map(r => r.symbol), ["BB"]);
+		const equity = await getMarketBoardSnapshot({ scope: "binance", board: "us_equity" }, { activeExchange: "gate" });
+		assert.deepEqual(equity.rows.map(r => r.symbol), ["AAPL"]);
+		assert.equal(equity.rows[0].assetClass, "us_equity");
+		await db.execute("CREATE TABLE tokenized_stock_contract_positions (symbol TEXT, side TEXT, quantity REAL, status TEXT, asset_class TEXT)");
+		await db.execute("INSERT INTO tokenized_stock_contract_positions VALUES " +
+			"('AAPLUSDT', 'long', 2, 'OPEN', 'tokenized_equity_derivative'), ('BBUSDT', 'short', 1, 'CLOSED', 'tokenized_equity_derivative')");
+		await db.execute("INSERT INTO positions VALUES ('AAPL', 'short', 3, 'binance')");
+		const active = await getMarketBoardSnapshot({ scope: "binance", board: "us_equity" }, { activeExchange: "binance", db });
+		assert.ok(active.rows[0].tags.includes("held"));
+		const research = await analyzeBoardPortfolio({
+			scope: "binance", symbols: ["AAPL"], assetClass: "us_equity", includeMacro: false,
+		}, { db, activeExchange: "binance", candlesReader: async () => [], fundingHistoryReader: async () => [] });
+		assert.equal(research.quant.holdingsOverlap.activeHoldingsCount, 1);
+		assert.equal(research.quant.holdingsOverlap.overlaps[0].heldSide, "long");
+		assert.equal(research.quant.holdingsOverlap.coverage, "complete");
+		assert.equal(calls, 12);
+		assert.equal((await fetchPublicHourlyCandles("okx", "SOL")).length, 241);
+
+		const momentum = { scope: "binance", board: "momentum_5m" } as const;
+		assert.equal((await getMarketBoardSnapshot(momentum)).totalMatched, 0);
+		for (let i = 1; i <= 10; i++) {
+			now += 30_000;
+			price += 1;
+			const snap = await getMarketBoardSnapshot(momentum);
+			if (i <= 9) assert.equal(snap.totalMatched, 0);
+			if (i === 10) assert.equal(snap.rows[0].priceChange5m, 10);
+		}
+		now += 6 * 3_600_000;
+		offline = true;
+		price *= 2;
+		const degraded = await getMarketBoardSnapshot(query);
+		assert.equal(degraded.crossRows.length, 0);
+		assert.equal(degraded.venueHealth.gate.ok, false);
+		assert.ok(degraded.degradedNotice);
+		assert.equal((await getMarketBoardSnapshot(momentum)).totalMatched, 0);
+
+		offline = false;
+		now += 31_000;
+		missingPremium = true;
+		const noFunding = await getMarketBoardSnapshot(query);
+		assert.equal(noFunding.crossRows.length, 0);
+		assert.ok(noFunding.venueHealth.binance.stale);
+		const priceOnly = await getMarketBoardSnapshot({ ...query, board: "cross_spread" });
+		assert.equal(priceOnly.crossRows[0].dailyFundingSpreadPct, null);
+		assert.equal(priceOnly.crossRows[0].breakEvenDays, null);
+		now += 31_000;
+		missingPremium = false;
+		staleBook = true;
+		assert.equal((await getMarketBoardSnapshot(query)).crossRows.length, 0);
+		now += 31_000;
+		staleTicker = true;
+		assert.equal((await fetchVenueBoardSnapshot("binance")).rows.length, 0);
+		staleTicker = false;
+		emptyDirectory = true;
+		now += 16 * 60_000;
+		assert.equal((await fetchVenueBoardSnapshot("binance")).rows.length, 0);
+	} finally {
+		Date.now = clock;
+		db.close();
+		setMarketBoardTestOverrides();
+	}
+}
+
+function verifyPairChoice() {
+	const a = makeRow({ symbol: "SOL", exchange: "binance", price: 102, fundingRate: -0.0001 });
+	const b = makeRow({ symbol: "SOL", exchange: "gate", price: 100, fundingRate: 0.0001 });
+	const c = makeRow({ symbol: "SOL", exchange: "okx", price: 110, fundingRate: 0, quoteVolume24h: 1000 });
+	const venues = { binance: [a], gate: [b], okx: [c] };
+	const [arb] = buildCrossExchangeArbRows(venues);
+	assert.equal(arb.longExchange, "binance");
+	assert.equal(arb.shortExchange, "gate");
+	assert.ok(arb.estimatedRoundTripCostBps > 200);
+	assert.ok(arb.breakEvenDays! > 30);
+	const [spread] = buildCrossExchangeArbRows(venues, { board: "cross_spread" });
+	assert.equal(spread.shortExchange, "okx");
+	assert.equal(spread.longExchange, "gate");
+	assert.equal(spread.minLegVolume24h, 1000);
+	const [liquid] = buildCrossExchangeArbRows(venues, { board: "cross_spread", minVolume24h: 1e6 });
+	assert.equal(liquid.shortExchange, "binance");
+	assert.equal(liquid.longExchange, "gate");
+	assert.ok(liquid.dailyFundingSpreadPct! < 0);
+	assert.equal(liquid.breakEvenDays, null);
+	for (const invalid of [{ bid: null }, { ask: null }, { spreadBps: null }, { price: 102000 },
+		{ observedAt: Date.now() - 30_000 }, { bookAt: Date.now() - 61_000 }, { fundingAt: Date.now() - 80_000 }]) {
+		assert.equal(buildCrossExchangeArbRows({ binance: [{ ...a, ...invalid }], gate: [b] }).length, 0);
+	}
+}
+
+async function verifyAnalysisGuards(db: ReturnType<typeof createClient>, now: number, candles: Record<string, any[]>) {
+	const base = { scope: "binance", mode: "rank", symbols: ["SOL"], includeMacro: false, includeHoldings: false, forceRefresh: true };
+	const item = { symbol: "SOL", role: "core_long", suggestedWeightPct: 60, executionStyle: "gtx", rationale: "test", keyLevelNote: "test" };
+	const answer = { stance: "neutral", headline: "test", summary: "test", riskAlerts: [], allocations: [item], evidenceIds: ["sym-SOL"] };
+	const readers = {
+		activeExchange: "binance" as const, now: () => now,
+		candlesReader: async (_ex: MarketBoardExchange, sym: string) => candles[sym] ?? [],
+		fundingHistoryReader: async () => [],
+	};
+	let calls = 0;
+	let running = 0;
+	let peak = 0;
+	const app = createMarketBoardRoutes(db, () => undefined, {
+		...readers,
+		llmTransport: async () => {
+			calls++;
+			peak = Math.max(peak, ++running);
+			await new Promise(resolve => setTimeout(resolve, 35));
+			running--;
+			return { model: "fixture", text: JSON.stringify(answer) };
+		},
+	});
+	const send = async (stream: number, customFocus: string) => {
+		const res = await app.request("/ai-analyze?stream=" + stream, {
+			method: "POST", body: JSON.stringify({ ...base, customFocus }),
+		});
+		const text = await res.text();
+		if (res.status === 200) assert.ok(text.includes('"llmStatus":"ok"'));
+		return res.status;
+	};
+	for (const stream of [0, 1]) {
+		calls = peak = 0;
+		const results = await Promise.all(Array.from({ length: 6 }, (_, i) => send(stream, "job" + i)));
+		assert.deepEqual(results.sort(), [200, 200, 429, 429, 429, 429]);
+		assert.equal(peak, 2);
+		assert.equal(calls, 2);
+		calls = 0;
+		const joined = await Promise.all(Array.from({ length: 6 }, (_, i) => send(i % 2, "same")));
+		assert.ok(joined.every(status => status === 200));
+		assert.equal(calls, 1);
+	}
+
+	let started!: () => void;
+	const ready = new Promise<void>(resolve => { started = resolve; });
+	let canceled = false;
+	const abortApp = createMarketBoardRoutes(db, () => undefined, {
+		...readers,
+		llmTransport: async ({ signal }) => {
+			started();
+			await new Promise<void>((resolve, reject) => {
+				const timeout = setTimeout(() => reject(Error("abort timeout")), 1_000);
+				signal.addEventListener("abort", () => { canceled = true; clearTimeout(timeout); resolve(); }, { once: true });
+			});
+			throw Error("canceled");
+		},
+	});
+	const controller = new AbortController();
+	const response = abortApp.request("/ai-analyze", { method: "POST", signal: controller.signal, body: JSON.stringify(base) });
+	await ready;
+	controller.abort();
+	await response;
+	assert.ok(canceled);
+	// Also release a slot if an upstream transport does not honor its signal.
+	const hanging = createMarketBoardRoutes(db, () => undefined, {
+		...readers, modelTimeoutMs: 15, llmTransport: () => new Promise(() => {}),
+	});
+	for (let i = 0; i < 3; i++) {
+		const timedOut = await hanging.request("/ai-analyze", { method: "POST", body: JSON.stringify(base) });
+		assert.equal(timedOut.status, 200);
+		assert.equal(((await timedOut.json()) as any).report.llmStatus, "fallback_quant_only");
+	}
+	let entered!: () => void;
+	const reading = new Promise<void>(resolve => { entered = resolve; });
+	const stalled = createMarketBoardRoutes(db, () => undefined, {
+		...readers, candlesReader: async () => { entered(); return new Promise(() => {}); },
+	});
+	const left = new AbortController();
+	const pending = stalled.request("/ai-analyze", { method: "POST", signal: left.signal, body: JSON.stringify(base) });
+	await reading;
+	left.abort();
+	assert.equal((await pending).status, 400);
+	assert.deepEqual(await Promise.all([send(0, "free-1"), send(1, "free-2")]), [200, 200]);
+	for (const invalid of [
+		{ allocations: [{ ...item, symbol: "OTHER" }] },
+		{ allocations: [item, item] },
+		{ allocations: [{ ...item, role: "watch" }] },
+		{ evidenceIds: ["invented"] },
+		{ pairIdeas: [{ longSymbol: "SOL", shortSymbol: "SOL", longVenue: "gate", shortVenue: "gate", thesis: "test", riskNote: "test" }] },
+	]) {
+		const report = await analyzeBoardPortfolio(base, { ...readers,
+			llmTransport: async () => ({ model: "fixture", text: JSON.stringify({ ...answer, ...invalid }) }),
+		});
+		assert.equal(report.llmStatus, "fallback_quant_only");
+		assert.equal(report.ai, null);
+	}
+	const over = await analyzeBoardPortfolio({ ...base, symbols: ["SOL", "BTC"] }, { ...readers,
+		llmTransport: async () => ({ model: "fixture", text: JSON.stringify({ ...answer, allocations: [item, { ...item, symbol: "BTC" }] }) }),
+	});
+	assert.equal(over.ai, null);
+	const thirds = await analyzeBoardPortfolio({ ...base, symbols: ["SOL", "BTC", "HYPER"] }, {
+		...readers, candlesReader: async () => candles.SOL, llmTransport: async () => ({ model: "fixture", text: "{}" }),
+	});
+	assert.deepEqual(thirds.quant.features.map(f => f.volatilityParityWeightPct).sort(), [33.3, 33.3, 33.4]);
+	let modelCalls = 0;
+	const transport = async () => {
+		modelCalls++;
+		return { model: "fixture", text: JSON.stringify(answer) };
+	};
+	const missing = await analyzeBoardPortfolio({ ...base, symbols: ["UNKNOWN"] }, { ...readers, llmTransport: transport });
+	assert.equal(missing.quant.features[0].price, null);
+	assert.equal(missing.quant.features[0].volatilityParityWeightPct, 0);
+	assert.equal(modelCalls, 0);
+	const shortHistory = await analyzeBoardPortfolio({ ...base, mode: "pair", symbols: ["SOL", "BTC"] }, {
+		...readers, candlesReader: async () => candles.SOL.slice(-40), llmTransport: transport,
+	});
+	assert.equal(shortHistory.llmFallbackReason, "相关性样本不足");
+	assert.equal(modelCalls, 0);
+	// Exercise the actual SDK error path in the isolated database. The board
+	// must honor a 429 locally without writing the trading provider cooldown.
+	assert.match(process.env.DATABASE_URL ?? "", /offline-trading-import-/);
+	await quantDb.execute("CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
+	const original = globalThis.fetch;
+	let attempts = 0;
+	try {
+		globalThis.fetch = async () => {
+			attempts++;
+			return new Response(JSON.stringify({ error: { message: "rate limit", type: "limited" } }), {
+				status: 429, headers: { "Content-Type": "application/json" },
+			});
+		};
+		const config = await readRuntimeLlmConfig();
+		assert.equal(await providerRetryAt(config), 0);
+		const limited = await analyzeBoardPortfolio(base, readers);
+		assert.equal(limited.llmStatus, "fallback_quant_only");
+		const cooling = await analyzeBoardPortfolio(base, readers);
+		assert.match(cooling.llmFallbackReason ?? "", /冷却/);
+		assert.equal(attempts, 1);
+		assert.equal(await providerRetryAt(config), 0);
+	} finally {
+		globalThis.fetch = original;
+	}
+	const holdingsRequest = { ...base, includeHoldings: true, forceRefresh: false };
+	const unavailable = await analyzeBoardPortfolio(holdingsRequest, { ...readers, llmTransport: transport });
+	assert.equal(unavailable.quant.holdingsOverlap.coverage, "unavailable");
+	assert.equal(unavailable.quant.holdingsOverlap.checked, false);
+	const options = { ...readers, db, llmTransport: transport };
+	const first = await analyzeBoardPortfolio(holdingsRequest, options);
+	assert.equal(first.quant.features[0].rangePos10d, null);
+	assert.equal(first.quant.features[0].fundingCrowdingZ, null);
+	assert.equal((await analyzeBoardPortfolio(holdingsRequest, options)).cached, true);
+	await db.execute("UPDATE positions SET quantity=1.5");
+	assert.equal((await analyzeBoardPortfolio(holdingsRequest, options)).cached, false);
+	for (let i = 0; i < 12; i++) {
+		await db.execute({ sql: "INSERT INTO positions (symbol, side, quantity) VALUES (?, 'long', 1)", args: ["ASSET" + i] });
+	}
+	const partial = await analyzeBoardPortfolio(holdingsRequest, options);
+	assert.equal(partial.quant.holdingsOverlap.coverage, "partial");
+	assert.equal(partial.quant.holdingsOverlap.activeHoldingsCount, 13);
+}
+
+async function verifyAnalysisExpiry(venues: Record<MarketBoardExchange, RawVenueSnapshot>) {
+	const originalNow = Date.now;
+	let now = originalNow();
+	Date.now = () => now;
+	try {
+		const start = now;
+		const hourly = makeHourlyCandles(now, 160, 100, 0.0003, 0.01);
+		setMarketBoardTestOverrides({
+			snapshot: async ex => ({
+				...venues[ex],
+				rows: venues[ex].rows.map(row => ({ ...row, observedAt: ex === "okx" ? start - 15_000 : start })),
+			}),
+		});
+		let modelCalls = 0;
+		const report = await analyzeBoardPortfolio({
+			scope: "cross", mode: "cross_arb", symbols: ["SOL"], includeHoldings: false, includeMacro: false, forceRefresh: true,
+		}, {
+			candlesReader: async () => { now += 26_000; return hourly; },
+			fundingHistoryReader: async () => [],
+			llmTransport: async () => { modelCalls++; throw Error("unexpected model call"); },
+		});
+		assert.equal(modelCalls, 0, "The short leg expired while fetching history");
+		assert.equal(report.quant.features[0].crossArbSummary, null);
+		assert.equal(report.quant.features[0].volatilityParityWeightPct, 0);
+	} finally {
+		Date.now = originalNow;
+		setMarketBoardTestOverrides(undefined);
+	}
+}
+
+async function verifyMacroIsolation() {
+	const originalFetch = globalThis.fetch;
+	let requests = 0;
+	try {
+		globalThis.fetch = async input => {
+			requests++;
+			const path = new URL(String(input)).pathname;
+			const result = path.endsWith("exchangeInfo") ? {
+				optionSymbols: ["BTC", "ETH"].map(sym => ({ symbol: sym + "-300101-10-C", expiryDate: Date.now() + 86_400_000 })),
+			} : path.endsWith("index") ? { indexPrice: "10" } : [];
+			return new Response(JSON.stringify(result));
+		};
+		const results = await Promise.all(Array.from({ length: 6 }, () => fetchBoardOptionsMacro()));
+		assert.ok(results.every(r => r?.btc && r.eth));
+		await fetchBoardOptionsMacro();
+		assert.equal(requests, 6, "Coalesce option reads, including BTC and ETH public data");
+		const cached = await readOptionsMacroContext({ transport: async () => new Response(null, { status: 503 }) });
+		assert.equal(cached, null, "Research must never populate the trading macro cache");
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+}
+
+async function verifyPublicQuota() {
+	const getTime = Date.now;
+	const originalFetch = globalThis.fetch;
+	// Simulate a separate quiet minute. Exercise the real admission path,
+	// mocking only the public transport (the feed override bypasses quotas).
+	let now = getTime() + 61_000;
+	const start = now;
+	const live = [0, 0];
+	let historical = 0;
+	const endpoints = new Set<string>();
+	try {
+		setMarketBoardTestOverrides(undefined);
+		Date.now = () => now;
+		globalThis.fetch = async (input, init) => {
+			const url = new URL(String(input));
+			assert.equal(url.host, "fapi.binance.com");
+			assert.equal(init?.method, "GET");
+			const path = url.pathname;
+			endpoints.add(path);
+			if (path.endsWith("/klines")) {
+				historical += publicWeight(path, { limit: Number(url.searchParams.get("limit")) });
+			} else {
+				live[Math.floor((now - start) / 60_000)] += publicWeight(path);
+			}
+			return new Response(path.endsWith("exchangeInfo") ? '{"symbols":[]}' : '[]');
+		};
+		for (let i = 0; i < 24; i++) {
+			now = start + i * 5_000;
+			await Promise.all(Array.from({ length: 32 }, () => fetchVenueBoardSnapshot("binance")));
+		}
+		assert.deepEqual(live, [157, 155]);
+		const series = await Promise.allSettled(Array.from({ length: 17 }, (_, i) => fetchPublicHourlyCandles("binance", "ASSET" + i)));
+		assert.equal(historical, 32);
+		assert.equal(series.filter(x => x.status === "rejected").length, 1);
+		assert.equal(endpoints.size, 6);
+		for (const group of ["trading", "pendingOrders", "account"] as const) {
+			assert.equal(exchangeRateLimiter.isCoolingDown("binance", group), false);
+			await exchangeRateLimiter.acquire("binance", group);
+		}
+	} finally {
+		Date.now = getTime;
+		globalThis.fetch = originalFetch;
+		setMarketBoardTestOverrides(undefined);
+	}
+}
+
+async function run() {
+	process.env.OPENAI_API_KEY = "offline-fixture";
+	process.env.OPENAI_BASE_URL = "https://model.invalid/v1";
+	process.env.AI_MODEL_NAME = "offline-model";
+	const budget = new WeightWindow(100);
+	assert.ok(budget.tryReserveSpare(0, 75));
+	assert.equal(budget.tryReserveSpare(1, 40), false);
+	assert.equal(budget.reserve(2, 25), 0, "rejected board work must not block remaining trading weight");
+	assert.ok(budget.tryReserveSpare(60_003, 50));
+	const limits = new ExchangeRateLimiter();
+	for (const ex of ["binance", "okx", "gate"] as const) {
+		const queued = limits.acquire(ex, "ticker");
+		assert.equal(limits.tryAcquireSparePublic(ex, "ticker", 1), false);
+		await queued;
+		assert.ok(limits.tryAcquireSparePublic(ex, "ticker", 1));
+		await limits.acquire(ex, "trading");
+	}
+	assert.equal(limits.tryAcquireSparePublic("binance", "ticker", 900), false);
+	await verifyFeedVersions();
+	verifyPairChoice();
+	const now = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 60_000;
+
+	// 1. ExchangeCapabilities parity across Binance, OKX, Gate.io
+	const allCaps = getAllExchangeCapabilities();
+	assert.equal(allCaps.binance.supportsBulkFundingRate, true);
+	assert.equal(allCaps.binance.supportsBulkOpenInterest, false);
+	assert.equal(allCaps.binance.supportsTradFiEquityPerp, true);
+	assert.equal(allCaps.okx.supportsBulkFundingRate, true);
+	assert.equal(allCaps.okx.supportsBulkOpenInterest, true);
+	assert.equal(allCaps.okx.supportsTradFiEquityPerp, false);
+	assert.equal(allCaps.gate.supportsBulkFundingRate, true);
+	assert.equal(allCaps.gate.supportsBulkOpenInterest, true);
+	assert.equal(allCaps.gate.supportsListingTimestamp, true);
+	assert.equal(getExchangeCapabilities("gate").supportsTradFiEquityPerp, false);
+
+	// 2. Single-exchange ranking & filtering (stablecoin exclusion, minVol, held badge)
+	const sampleRows: MarketBoardRow[] = [
+		makeRow({ symbol: "SOL", exchange: "binance", price: 210, priceChange24h: 12.5, quoteVolume24h: 900_000_000, spreadBps: 1.2 }),
+		makeRow({ symbol: "SUI", exchange: "binance", price: 4.2, priceChange24h: 18.2, quoteVolume24h: 350_000_000, spreadBps: 2.4, listedDays: 12 }),
+		makeRow({ symbol: "USDC", exchange: "binance", price: 1.0, priceChange24h: 0.05, quoteVolume24h: 500_000_000, spreadBps: 0.5 }),
+		makeRow({ symbol: "WLD", exchange: "binance", price: 2.1, priceChange24h: -6.5, quoteVolume24h: 120_000_000, spreadBps: 4.5, fundingRate: -0.0008 }),
+		makeRow({ symbol: "THIN", exchange: "binance", price: 0.5, priceChange24h: 40.0, quoteVolume24h: 1_000_000, spreadBps: 25.0 }),
+	];
+
+	const gainers = filterAndRankSingleBoard(
+		sampleRows,
+		{ scope: "binance", board: "gainers", minVolume24h: 10_000_000, excludeStablecoins: true, limit: 10 },
+		new Set(["SOL"]),
+	);
+	assert.deepEqual(gainers.rows.map((r) => r.symbol), ["SUI", "SOL"]);
+	assert.ok(gainers.rows[1].tags.includes("held"), "held position symbol should be tagged");
+
+	const losers = filterAndRankSingleBoard(sampleRows, { scope: "binance", board: "losers", limit: 10 });
+	assert.deepEqual(losers.rows.map((r) => r.symbol), ["WLD"]);
+
+	const newListings = filterAndRankSingleBoard(sampleRows, { scope: "binance", board: "new_listing", limit: 10 });
+	assert.deepEqual(newListings.rows.map((r) => r.symbol), ["SUI"]);
+
+	// 3. Cross-3-exchange funding arbitrage math & interval normalization (4h vs 8h!)
+	const venueSnapshots: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		binance: {
+			exchange: "binance",
+			rows: [
+				// SOL: 8h interval, +0.01% per 8h -> +0.03%/day
+				makeRow({ symbol: "SOL", exchange: "binance", price: 210.0, bid: 209.98, ask: 210.02, spreadBps: 1.9, fundingRate: 0.0001, fundingIntervalHours: 8, quoteVolume24h: 900_000_000 }),
+				// HYPER: 4h interval, +0.08% per 4h -> +0.48%/day (6 settlements/day!)
+				makeRow({ symbol: "HYPER", exchange: "binance", price: 1.85, bid: 1.849, ask: 1.851, spreadBps: 10.8, fundingRate: 0.0008, fundingIntervalHours: 4, quoteVolume24h: 60_000_000 }),
+				// BTC
+				makeRow({ symbol: "BTC", exchange: "binance", price: 96000, fundingRate: 0.0001, fundingIntervalHours: 8, quoteVolume24h: 5_000_000_000 }),
+			],
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 3, fetchedAt: now, fundingFetchedAt: now, oiFetchedAt: null, error: null },
+		},
+		okx: {
+			exchange: "okx",
+			rows: [
+				// SOL: 8h interval, +0.04% per 8h -> +0.12%/day
+				makeRow({ symbol: "SOL", exchange: "okx", price: 210.2, bid: 210.18, ask: 210.22, spreadBps: 1.9, fundingRate: 0.0004, fundingIntervalHours: 8, quoteVolume24h: 450_000_000 }),
+				// HYPER: 8h interval, -0.02% per 8h -> -0.06%/day (different interval than Binance 4h!)
+				makeRow({ symbol: "HYPER", exchange: "okx", price: 1.845, bid: 1.844, ask: 1.846, spreadBps: 10.8, fundingRate: -0.0002, fundingIntervalHours: 8, quoteVolume24h: 45_000_000 }),
+				makeRow({ symbol: "BTC", exchange: "okx", price: 96010, fundingRate: 0.00012, fundingIntervalHours: 8, quoteVolume24h: 3_000_000_000 }),
+			],
+			health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 3, fetchedAt: now, fundingFetchedAt: now, oiFetchedAt: now, error: null },
+		},
+		gate: {
+			exchange: "gate",
+			rows: [
+				// SOL: 8h interval, -0.01% per 8h -> -0.03%/day (BEST LONG venue for SOL!)
+				makeRow({ symbol: "SOL", exchange: "gate", price: 209.9, bid: 209.88, ask: 209.92, spreadBps: 1.9, fundingRate: -0.0001, fundingIntervalHours: 8, quoteVolume24h: 180_000_000 }),
+				makeRow({ symbol: "BTC", exchange: "gate", price: 95995, fundingRate: 0.00009, fundingIntervalHours: 8, quoteVolume24h: 1_200_000_000 }),
+			],
+			health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: now, fundingFetchedAt: now, oiFetchedAt: now, error: null },
+		},
+	};
+
+	const crossRows = sortCrossExchangeRows(
+		buildCrossExchangeArbRows({
+			binance: venueSnapshots.binance.rows,
+			okx: venueSnapshots.okx.rows,
+			gate: venueSnapshots.gate.rows,
+		}),
+		"cross_arb",
+	);
+
+	assert.equal(crossRows.length, 3);
+	// HYPER should rank #1: Binance 4h (+0.48%/day) - OKX 8h (-0.06%/day) = +0.54%/day -> 197.1% APR!
+	assert.equal(crossRows[0].symbol, "HYPER");
+	assert.equal(crossRows[0].longExchange, "okx");
+	assert.equal(crossRows[0].shortExchange, "binance");
+	assert.equal(crossRows[0].settlementMismatch, true);
+	assert.ok(Math.abs(crossRows[0].dailyFundingSpreadPct - 0.54) < 0.001, `expected 0.54%/day, got ${crossRows[0].dailyFundingSpreadPct}`);
+	assert.ok(crossRows[0].breakEvenDays !== null && crossRows[0].breakEvenDays < 1, "fast break-even expected");
+
+	// SOL should pair Gate (Long -0.03%/day) vs OKX (Short +0.12%/day) = +0.15%/day, no mismatch, Grade A!
+	const solArb = crossRows.find((r) => r.symbol === "SOL")!;
+	assert.equal(solArb.longExchange, "gate");
+	assert.equal(solArb.shortExchange, "okx");
+	assert.equal(solArb.settlementMismatch, false);
+	assert.equal(solArb.liquidityGrade, "A");
+	assert.ok(Math.abs(solArb.dailyFundingSpreadPct - 0.15) < 0.001);
+
+	// 4. Snapshot capability degradation (us_equity on OKX must degrade cleanly)
+	setMarketBoardTestOverrides({
+		snapshot: async (ex) => venueSnapshots[ex],
+	});
+	const db = createClient({ url: ":memory:" });
+	await db.execute(`CREATE TABLE positions (symbol TEXT, side TEXT, quantity REAL, exchange TEXT DEFAULT 'binance')`);
+	await db.execute({ sql: `INSERT INTO positions (symbol, side, quantity) VALUES (?, ?, ?)`, args: ["BTC_USDT", "long", 0.5] });
+
+	await db.execute("INSERT INTO positions VALUES ('SOL_USDT', 'short', 1, 'okx')");
+	const eqOnOkx = await getMarketBoardSnapshot({ scope: "okx", board: "us_equity" }, { db, activeExchange: "okx" });
+	assert.equal(eqOnOkx.rows.length, 0);
+	assert.ok(eqOnOkx.degradedNotice && eqOnOkx.degradedNotice.includes("美股永续"));
+
+	const crossSnap = await getMarketBoardSnapshot({ scope: "cross", board: "cross_arb", limit: 10 }, { db, activeExchange: "binance" });
+	assert.equal(crossSnap.scope, "cross");
+	assert.equal(crossSnap.crossRows[0].symbol, "HYPER");
+	assert.ok(crossSnap.crossRows.find(r => r.symbol === "BTC")?.tags.includes("held"));
+	assert.ok(!crossSnap.crossRows.find(r => r.symbol === "SOL")?.tags.includes("held"));
+	const switched = await getMarketBoardSnapshot({ scope: "cross", board: "cross_arb" }, { db, activeExchange: "okx" });
+	assert.ok(switched.crossRows.find(r => r.symbol === "SOL")?.tags.includes("held"));
+	assert.ok(!switched.crossRows.find(r => r.symbol === "BTC")?.tags.includes("held"));
+
+	// 5. Custom Board Presets CRUD
+	const saved1 = await saveBoardPreset(db, { name: "跨所高年化套利", scope: "cross", board: "cross_arb", minVolume24h: 20_000_000, limit: 25 });
+	assert.equal(saved1.length, 1);
+	const loaded = await loadBoardPresets(db);
+	assert.equal(loaded[0].name, "跨所高年化套利");
+	const afterDel = await deleteBoardPreset(db, loaded[0].id);
+	assert.equal(afterDel.length, 0);
+	await Promise.all(["SOL", "ETH", "BTC"].map(name => saveBoardPreset(db, { name, scope: "gate", board: "volume" })));
+	assert.deepEqual((await loadBoardPresets(db)).map(p => p.name).sort(), ["BTC", "ETH", "SOL"]);
+	await db.execute("UPDATE system_config SET value='invalid' WHERE key='market_boards:presets'");
+	await assert.rejects(saveBoardPreset(db, { name: "no-overwrite", scope: "gate", board: "volume" }));
+	assert.equal((await db.execute("SELECT value FROM system_config WHERE key='market_boards:presets'")).rows[0].value, "invalid");
+	await db.execute("DELETE FROM system_config WHERE key='market_boards:presets'");
+	assert.deepEqual(await listSavedPortfolioReports(db), []);
+	assert.equal((await db.execute("SELECT name FROM sqlite_master WHERE name='market_board_ai_reports'")).rows.length, 0);
+
+	// 6. Portfolio AI Analyzer: Two-stage quant + correlation + holdings overlap + strict zod + evidenceIds + fallback
+	clearPortfolioAnalysisCache();
+	// SOL and BTC share identical phase -> high 72h correlation >= 0.75! HYPER has opposite phase -> low/negative correlation!
+	const candlesMap: Record<string, any[]> = {
+		BTC: makeHourlyCandles(now, 160, 90000, 0.0004, 0.012, 0),
+		SOL: makeHourlyCandles(now, 160, 190, 0.0008, 0.018, 0.05),
+		HYPER: makeHourlyCandles(now, 160, 1.5, 0.001, 0.025, Math.PI),
+	};
+	const fundingHist = Array.from({ length: 40 }, (_, i) => ({
+		t: now - (40 - i) * 8 * 3_600_000,
+		r: i === 39 ? 0.0008 : 0.0001 + (i % 3) * 0.00002,
+	}));
+
+	const stagesSeen: string[] = [];
+	const report = await analyzeBoardPortfolio(
+		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
+		{
+			db,
+			activeExchange: "binance",
+			now: () => now,
+			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			fundingHistoryReader: async () => fundingHist,
+			onStage: (evt) => stagesSeen.push(evt.stage),
+			llmTransport: async () => ({
+				model: "mock-deepseek-flash",
+				inputTokens: 600,
+				outputTokens: 320,
+				text: JSON.stringify({
+					stance: "market_neutral",
+					headline: "推荐 HYPER 与 SOL 跨所中性套利，注意 HYPER 结算周期错配",
+					summary: "HYPER 跨所日化费率差达 0.54%，回本周期极短，但存在 4h/8h 结算错配需控制仓位；SOL 流动性为 A 级，适合作为底仓。",
+					riskAlerts: ["HYPER 存在 Binance(4h) 与 OKX(8h) 结算周期错配风险", "SOL 与当前 BTC 多单高度正相关，方向性敞口需严格对冲"],
+					allocations: [
+						{
+							symbol: "SOL",
+							role: "hedge_long",
+							suggestedWeightPct: 60,
+							executionStyle: "gtx",
+							rationale: "A 级流动性，Gate 做多 / OKX 做空净年化稳定。",
+							keyLevelNote: "关注 209.5–210.5 区间双边挂单对齐",
+							venueHint: "多Gate/空OKX",
+						},
+						{
+							symbol: "HYPER",
+							role: "core_long",
+							suggestedWeightPct: 40,
+							executionStyle: "gtx",
+							rationale: "归一化费率差显著，但盘口点差偏宽，宜小仓分批。",
+							keyLevelNote: "严格控制双腿入场滑点不超过 12bps",
+							venueHint: "多OKX/空Binance",
+						},
+					],
+					pairIdeas: [
+						{
+							longSymbol: "HYPER",
+							shortSymbol: "HYPER",
+							longVenue: "OKX",
+							shortVenue: "Binance",
+							thesis: "跨所费率套利收割 0.54%/日净利差",
+							riskNote: "若 Binance 4h 费率快速回落至 0.01% 以下则双边离场",
+						},
+					],
+					evidenceIds: ["correlation-matrix", "sym-SOL", "sym-HYPER", "fabricated-id-should-be-stripped"],
+				}),
+			}),
+		},
+	);
+
+	assert.deepEqual(stagesSeen, ["quant", "complete"], "two-stage quant -> complete events must fire in order");
+	assert.equal(report.llmStatus, "ok");
+	assert.equal(report.model, "mock-deepseek-flash");
+	assert.equal(report.quant.holdingsOverlap.checked, true);
+	assert.equal(report.quant.holdingsOverlap.activeHoldingsCount, 1);
+	assert.ok(
+		report.quant.holdingsOverlap.overlaps.some((o) => o.candidateSymbol === "SOL" && o.heldSymbol === "BTC" && o.highOverlap),
+		"SOL should trigger high 72h correlation overlap warning against held BTC long",
+	);
+	assert.ok(report.ai !== null);
+	assert.ok(!report.ai!.evidenceIds.includes("fabricated-id-should-be-stripped"), "fabricated evidence IDs must be stripped");
+	assert.ok(report.ai!.evidenceIds.includes("sym-SOL"));
+
+	// Check saved history & cache hit
+	const history = await listSavedPortfolioReports(db, 10);
+	assert.equal(history.length, 1);
+	const loadedReport = await getSavedPortfolioReport(db, report.id);
+	assert.equal(loadedReport?.id, report.id);
+
+	const cachedHit = await analyzeBoardPortfolio(
+		{ symbols: ["HYPER", "SOL"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
+		{ db, activeExchange: "binance", now: () => now + 5_000 },
+	);
+	assert.equal(cachedHit.cached, true, "reordered identical basket within 60s must hit cache");
+
+	// Graceful LLM fallback test
+	const fallbackReport = await analyzeBoardPortfolio(
+		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			db,
+			activeExchange: "binance",
+			now: () => now,
+			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => {
+				throw new Error("simulated provider 429");
+			},
+		},
+	);
+	assert.equal(fallbackReport.llmStatus, "fallback_quant_only");
+	assert.equal(fallbackReport.ai, null);
+	assert.ok(fallbackReport.quant.features.length === 2, "deterministic quant report must still succeed when LLM fails");
+
+	assert.equal(await deleteSavedPortfolioReport(db, report.id), true);
+
+	// 7. HTTP Route contract & auth security test
+	const app = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization") === "Bearer ok-token" ? undefined : c.json({ success: false, message: "未授权" }, 401)),
+		{
+			activeExchange: "binance",
+			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({
+				model: "mock-model",
+				text: JSON.stringify({
+					stance: "neutral",
+					headline: "测试路由研报",
+					summary: "仅用于路由集成验证。",
+					riskAlerts: ["测试风险提示"],
+					allocations: [
+						{ symbol: "SOL", role: "watch", suggestedWeightPct: 0, executionStyle: "wait", rationale: "观察", keyLevelNote: "210" },
+					],
+					evidenceIds: ["sym-SOL"],
+				}),
+			}),
+		},
+	);
+
+	const unauthRes = await app.request("/snapshot?scope=binance&board=gainers");
+	assert.equal(unauthRes.status, 401);
+
+	const authHeaders = { Authorization: "Bearer ok-token" };
+	const metaRes = await app.request("/meta", { headers: authHeaders });
+	assert.equal(metaRes.status, 200);
+	const metaJson = (await metaRes.json()) as any;
+	assert.equal(metaJson.success, true);
+	assert.equal(metaJson.capabilities.okx.supportsBulkOpenInterest, true);
+
+	const snapRes = await app.request("/snapshot?scope=cross&board=cross_arb", { headers: authHeaders });
+	assert.equal(snapRes.status, 200);
+	const snapJson = (await snapRes.json()) as any;
+	assert.equal(snapJson.snapshot.crossRows[0].symbol, "HYPER");
+
+	const sseAnalyzeRes = await app.request("/ai-analyze?stream=1", {
+		method: "POST",
+		headers: { ...authHeaders, "Content-Type": "application/json", Accept: "text/event-stream" },
+		body: JSON.stringify({ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true }),
+	});
+	assert.equal(sseAnalyzeRes.status, 200);
+	const sseText = await sseAnalyzeRes.text();
+	assert.ok(sseText.includes("event: quant"), "SSE analyze response must emit quant stage");
+	assert.ok(sseText.includes("event: complete"), "SSE analyze response must emit complete stage");
+
+	assert.ok(sseText.includes('"llmStatus":"ok"'));
+	const subscriptions = Array.from({ length: 32 }, () => new AbortController());
+	const streams = await Promise.all(subscriptions.map(controller => app.request("/stream?scope=cross", {
+		headers: authHeaders, signal: controller.signal,
+	})));
+	assert.ok(streams.every(response => response.status === 200));
+	assert.equal((await app.request("/stream?scope=cross", { headers: authHeaders })).status, 503);
+	await Promise.all(streams.map(async (stream, i) => {
+		const reader = stream.body!.getReader();
+		const first = await reader.read();
+		assert.match(new TextDecoder().decode(first.value), /event: snapshot/);
+		subscriptions[i].abort();
+		await reader.cancel();
+	}));
+	const meta = await (await app.request("/meta", { headers: authHeaders })).json() as any;
+	assert.equal(meta.limits.activeSseClients, 0);
+	const burst = await Promise.all(Array.from({ length: 40 }, () => app.request("/snapshot?scope=cross", { headers: authHeaders })));
+	assert.equal(burst.filter(r => r.status === 429).length, 8);
+	assert.equal(burst.filter(r => r.status === 200).length, 32);
+	await verifyAnalysisGuards(db, now, candlesMap);
+	await verifyAnalysisExpiry(venueSnapshots);
+	await verifyMacroIsolation();
+	await verifyPublicQuota();
+	db.close();
+	quantDb.close();
+	setMarketBoardTestOverrides(undefined);
+	console.log("PASS marketBoards.test.ts");
+}
+
+run().catch((err) => {
+	setMarketBoardTestOverrides(undefined);
+	console.error("FAIL marketBoards.test.ts:", err);
+	process.exit(1);
+});

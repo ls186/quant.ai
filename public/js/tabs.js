@@ -14,6 +14,7 @@
     const mainTabLoadingText = {
         'tab-dashboard': '正在刷新仪表盘数据...',
         'tab-portfolio': '正在加载持仓与交易数据...',
+        'tab-boards': '正在加载实时榜单与跨所行情...',
         'tab-scan': '正在加载市场扫描数据...',
         'tab-quant': '正在加载量化工作区...',
         'tab-tokenized-equities': '正在加载美股代币合约数据...',
@@ -124,6 +125,56 @@
             document.body.appendChild(script);
         });
         return window.__scannerScriptPromise;
+    }
+
+    // Keep the two board-only resources off the dashboard startup path.
+    const boardAssets = new Map();
+    let boardActivation = 0;
+    function loadBoardAsset(url, isStyle) {
+        if (boardAssets.has(url)) return boardAssets.get(url);
+        const task = new Promise((resolve, reject) => {
+            const asset = document.createElement(isStyle ? 'link' : 'script');
+            if (isStyle) {
+                asset.rel = 'stylesheet';
+                asset.href = url;
+            } else {
+                asset.src = url;
+            }
+            asset.onerror = () => {
+                boardAssets.delete(url);
+                asset.remove();
+                reject(new Error('board_asset_unavailable'));
+            };
+            asset.onload = () => {
+                if (isStyle || window.MarketBoards?.activate) resolve();
+                else asset.onerror();
+            };
+            document.head.appendChild(asset);
+        });
+        boardAssets.set(url, task);
+        return task;
+    }
+
+    async function loadMarketBoards() {
+        const pane = document.getElementById('tab-boards');
+        const current = ++boardActivation;
+        const visible = () => current === boardActivation && pane?.classList.contains('active') &&
+            document.visibilityState !== 'hidden';
+        if (!visible()) return;
+        const error = document.getElementById('mb-load-error');
+        error.hidden = true;
+        try {
+            await Promise.all([
+                loadBoardAsset(pane.dataset.boardStyle, true),
+                loadBoardAsset(pane.dataset.boardScript, false),
+            ]);
+        } catch {
+            if (visible()) error.hidden = false;
+            return;
+        }
+        if (!visible()) return;
+        pane.querySelector('.mb-shell').hidden = false;
+        return window.MarketBoards.activate();
     }
 
     function loadConfigSubTabData(targetSubTab, { skipMask = false } = {}) {
@@ -362,6 +413,10 @@
         if (window.scannerManager?.setLiveActive) {
             window.scannerManager.setLiveActive(shouldRun);
         }
+        const boardsLive = activeTab === 'tab-boards' && document.visibilityState !== 'hidden';
+        if (!boardsLive && window.MarketBoards?.deactivate) {
+            window.MarketBoards.deactivate();
+        }
     }
 
     // =========================================
@@ -371,6 +426,9 @@
     function initMainTabs() {
         const tabButtons = document.querySelectorAll('.main-tab-btn[data-tab]');
         const tabPanes = document.querySelectorAll('.main-tab-pane');
+        document.getElementById('mb-load-retry')?.addEventListener('click', () => {
+            runWithPaneLoading(document.getElementById('tab-boards'), loadMarketBoards, mainTabLoadingText['tab-boards']);
+        });
 
         const nav = document.querySelector('.main-tabs');
         const more = document.getElementById('main-nav-more');
@@ -425,6 +483,8 @@
                                 ]);
                             case 'tab-portfolio':
                                 return window.loadPortfolioTab?.();
+                            case 'tab-boards':
+                                return loadMarketBoards();
                             case 'tab-scan':
                                 void refreshOperationModeBanners();
                                 void refreshScannerPipelineStatus();
@@ -475,6 +535,9 @@
         document.addEventListener('visibilitychange', () => {
             const activeTab = document.querySelector('.main-tab-btn.active')?.getAttribute('data-tab');
             syncScannerLiveState(activeTab);
+            if (activeTab === 'tab-boards' && document.visibilityState !== 'hidden') {
+                void loadMarketBoards();
+            }
             if (activeTab === 'tab-scan' && document.visibilityState !== 'hidden') {
                 loadScannerManager().then((scanner) => scanner?.loadSignalOverview?.()).catch((error) => console.error(error));
             }

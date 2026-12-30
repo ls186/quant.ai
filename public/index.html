@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261230-signal">
+<html lang="zh-CN" data-asset-version="20261231-boards7">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -144,6 +144,14 @@
                         <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"></path>
                     </svg>
                     <span class="nav-full-label" data-i18n>量化交易</span><span class="nav-short-label" aria-hidden="true" data-i18n>量化</span>
+                </button>
+                <button class="main-tab-btn" data-tab="tab-boards" id="boards-tab" aria-label="实时榜单" title="实时榜单" data-i18n-attrs>
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M18 20V10"></path>
+                        <path d="M12 20V4"></path>
+                        <path d="M6 20v-6"></path>
+                    </svg>
+                    <span class="nav-full-label" data-i18n>实时榜单</span><span class="nav-short-label" aria-hidden="true" data-i18n>榜单</span>
                 </button>
                 <button class="main-tab-btn" data-tab="tab-scan" aria-label="信号扫描" data-i18n-attrs>
                     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -925,6 +933,184 @@
                                 </div>
                             </section>
 
+                        </div>
+                    </div>
+                </div>
+
+                <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards7" data-board-script="/js/market-boards.js?v=20261231-boards7">
+                    <div id="mb-load-error" role="alert" hidden>
+                        <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
+                    </div>
+                    <div class="mb-shell" hidden>
+                        <section class="hud-panel mb-header-panel" aria-labelledby="mb-page-title">
+                            <div class="mb-topbar">
+                                <div class="mb-title-group">
+                                    <h1 id="mb-page-title" class="panel-title" data-i18n>实时榜单与 AI 组合分析</h1>
+                                    <span id="mb-live-badge" class="mb-live-badge" data-state="idle" role="status">
+                                        <span class="mb-live-dot" aria-hidden="true"></span>
+                                        <span id="mb-live-text" data-i18n>待连接</span>
+                                    </span>
+                                    <span class="text-dim mono" style="font-size:12px;"><span data-i18n>最早报价</span>: <span id="mb-last-updated">--</span></span>
+                                </div>
+                                <div class="mb-topbar-controls">
+                                    <div id="mb-scope-group" class="mb-scope-group" role="group" aria-label="选择交易所或跨所视图" data-i18n-attrs></div>
+                                    <select id="mb-interval-select" class="cyber-input mb-ctrl" data-readonly-exempt="1" aria-label="刷新频率" data-i18n-attrs>
+                                        <option value="5" data-i18n>实时流 5s</option>
+                                        <option value="8" data-i18n>实时流 8s</option>
+                                        <option value="15" data-i18n>实时流 15s</option>
+                                        <option value="0" data-i18n>手动刷新</option>
+                                    </select>
+                                    <button type="button" id="mb-pause-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>暂停刷新</button>
+                                    <button type="button" id="mb-refresh-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>立即刷新</button>
+                                    <button type="button" id="mb-save-preset-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>＋ 保存自定义榜</button>
+                                </div>
+                            </div>
+
+                            <div id="mb-category-row" class="mb-category-row" role="tablist" aria-label="实时榜单类型" data-i18n-attrs></div>
+                            <div id="mb-presets-row" class="mb-presets-row" hidden></div>
+
+                            <div class="mb-health-strip">
+                                <div id="mb-health-badges" class="mb-health-badges"></div>
+                                <span class="text-dim mono" style="font-size:11.5px;"><span data-i18n>展示条数</span>: <strong id="mb-total-matched">--</strong></span>
+                            </div>
+                            <div id="mb-degraded-notice" class="mb-notice-banner" role="status" hidden></div>
+                        </section>
+
+                        <div class="mb-workspace">
+                            <!-- Left: Realtime Leaderboard Table -->
+                            <div class="mb-board-col">
+                                <section class="hud-panel mb-board-panel" aria-label="实时榜单列表" data-i18n-attrs>
+                                    <div class="mb-filter-toolbar">
+                                        <input type="search" id="mb-search-input" class="cyber-input mb-ctrl mb-search-input" data-readonly-exempt="1" placeholder="搜索标的，如 BTC / SOL / NVDA" aria-label="搜索标的" autocomplete="off" spellcheck="false" />
+                                        <select id="mb-min-vol" class="cyber-input mb-ctrl" data-readonly-exempt="1" aria-label="最小24h成交额" data-i18n-attrs>
+                                            <option value="0" data-i18n>全部成交额</option>
+                                            <option value="5000000" data-i18n>成交额 ≥ 500万</option>
+                                            <option value="20000000" data-i18n>成交额 ≥ 2000万</option>
+                                            <option value="100000000" data-i18n>成交额 ≥ 1亿</option>
+                                        </select>
+                                        <select id="mb-max-spread" class="cyber-input mb-ctrl" data-readonly-exempt="1" aria-label="最大价差" data-i18n-attrs>
+                                            <option value="" data-i18n>不限价差</option>
+                                            <option value="3" data-i18n>价差 ≤ 3bps</option>
+                                            <option value="8" data-i18n>价差 ≤ 8bps</option>
+                                            <option value="15" data-i18n>价差 ≤ 15bps</option>
+                                        </select>
+                                        <select id="mb-limit-select" class="cyber-input mb-ctrl" data-readonly-exempt="1" aria-label="展示条数" data-i18n-attrs>
+                                            <option value="20">Top 20</option>
+                                            <option value="30" selected>Top 30</option>
+                                            <option value="50">Top 50</option>
+                                            <option value="80">Top 80</option>
+                                        </select>
+                                        <label class="mb-check-label">
+                                            <input type="checkbox" id="mb-exclude-stables" data-readonly-exempt="1" checked />
+                                            <span data-i18n>排除稳定币</span>
+                                        </label>
+                                    </div>
+
+                                    <div class="mb-quick-select-bar">
+                                        <span class="text-dim" style="font-size:12px;" data-i18n>勾选标的或点击快捷入篮，右侧一键生成 AI 组合分析：</span>
+                                        <div class="mb-quick-btns">
+                                            <button type="button" id="mb-quick-top3" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top3</button>
+                                            <button type="button" id="mb-quick-top5" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top5</button>
+                                            <button type="button" id="mb-quick-pair" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键强弱配对</button>
+                                        </div>
+                                    </div>
+
+                                    <div class="mb-table-wrap">
+                                        <table class="mb-table cyber-table" id="mb-board-table">
+                                            <thead id="mb-table-head"></thead>
+                                            <tbody id="mb-table-body">
+                                                <tr><td colspan="10" class="mb-empty-state" data-i18n>正在同步交易所实时榜单…</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </section>
+                            </div>
+
+                            <!-- Right: AI Portfolio Analysis Basket & Report -->
+                            <aside class="mb-ai-col">
+                                <section class="hud-panel mb-ai-panel" aria-labelledby="mb-ai-title">
+                                    <div class="panel-header" style="margin-bottom:10px;">
+                                        <h2 id="mb-ai-title" class="panel-title" style="font-size:14px;">
+                                            <span data-i18n>AI 组合分析篮</span>
+                                            <span id="mb-basket-counter" class="qs-badge" data-tone="ok" style="margin-left:6px;">0 / 8</span>
+                                        </h2>
+                                        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                                            <select id="mb-ai-history-select" class="cyber-input mb-ctrl" data-readonly-exempt="1" style="height:30px; font-size:11.5px; max-width:170px;" aria-label="历史研报档案" data-i18n-attrs>
+                                                <option value="" data-i18n>历史研报档案 (0)</option>
+                                            </select>
+                                            <button type="button" id="mb-basket-clear-btn" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" style="height:30px; padding:0 9px; font-size:11.5px;" data-i18n>清空</button>
+                                        </div>
+                                    </div>
+
+                                    <div id="mb-basket-chips" class="mb-basket-box"></div>
+
+                                    <div class="mb-basket-add-row">
+                                        <input type="text" id="mb-basket-add-input" class="cyber-input mb-ctrl" data-readonly-exempt="1" placeholder="手动输入标的添加（如 BTC, ETH, SOL）" aria-label="手动添加标的" autocomplete="off" spellcheck="false" />
+                                        <button type="button" id="mb-basket-add-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>添加</button>
+                                    </div>
+
+                                    <div id="mb-mode-grid" class="mb-mode-grid" role="radiogroup" aria-label="AI 组合分析模式" data-i18n-attrs>
+                                        <button type="button" class="mb-mode-card active" data-mb-mode="rank" data-readonly-exempt="1">
+                                            <strong data-i18n>横向强弱优选</strong>
+                                            <span data-i18n>筛选真突破与高位衰竭陷阱</span>
+                                        </button>
+                                        <button type="button" class="mb-mode-card" data-mb-mode="pair" data-readonly-exempt="1">
+                                            <strong data-i18n>多空强弱对冲</strong>
+                                            <span data-i18n>高相关分化配对（多强空弱）</span>
+                                        </button>
+                                        <button type="button" class="mb-mode-card" data-mb-mode="parity" data-readonly-exempt="1">
+                                            <strong data-i18n>风险平价配比</strong>
+                                            <span data-i18n>ATR 波动倒数 + 72H 相关去重</span>
+                                        </button>
+                                        <button type="button" class="mb-mode-card" data-mb-mode="funding" data-readonly-exempt="1">
+                                            <strong data-i18n>费率拥挤避坑</strong>
+                                            <span data-i18n>最多 90 期费率 Z-Score 与持仓成本</span>
+                                        </button>
+                                        <button type="button" class="mb-mode-card is-full" data-mb-mode="cross_arb" data-readonly-exempt="1">
+                                            <strong data-i18n>跨三所费率套利排雷</strong>
+                                            <span data-i18n>评估 Binance / OKX / Gate 归一化年化差、回本天数与周期错配风险</span>
+                                        </button>
+                                    </div>
+
+                                    <div class="mb-ai-options">
+                                        <label>
+                                            <input type="checkbox" id="mb-ai-include-holdings" data-readonly-exempt="1" checked />
+                                            <span data-i18n>叠加当前在持仓位，执行 72H 增量相关性冲突体检</span>
+                                        </label>
+                                        <label>
+                                            <input type="checkbox" id="mb-ai-include-macro" data-readonly-exempt="1" checked />
+                                            <span data-i18n>注入 BTC/ETH 期权波动偏度与最新舆情上下文</span>
+                                        </label>
+                                        <input type="text" id="mb-ai-custom-focus" class="cyber-input mb-ctrl" data-readonly-exempt="1" maxlength="200" placeholder="可选补充研究视角（如：侧重低回撤回调买点）" aria-label="补充研究视角" />
+                                    </div>
+
+                                    <div class="mb-ai-cta-row">
+                                        <button type="button" id="mb-ai-run-btn" class="cyber-btn mb-ctrl mb-ai-run-btn" data-readonly-exempt="1" data-i18n>一键 AI 组合分析（只读不下单）</button>
+                                        <button type="button" id="mb-ai-force-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" title="忽略60秒缓存强制重新推演" aria-label="强制重新推演" data-i18n-attrs data-i18n>重算</button>
+                                    </div>
+
+                                    <div id="mb-ai-report-area" class="mb-report-area" aria-live="polite"></div>
+                                </section>
+                            </aside>
+                        </div>
+                    </div>
+
+                    <!-- Save Custom Preset Modal -->
+                    <div id="mb-preset-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="mb-preset-modal-title">
+                        <div class="modal-content" style="max-width:460px;">
+                            <div class="modal-inner" style="display:flex; flex-direction:column; gap:12px;">
+                                <h3 id="mb-preset-modal-title" class="panel-title" style="font-size:15px;" data-i18n>保存当前筛选为自定义实时榜</h3>
+                                <p id="mb-preset-summary" class="text-dim" style="font-size:12px;"></p>
+                                <label style="display:flex; flex-direction:column; gap:6px; font-size:12.5px;">
+                                    <span data-i18n>自定义榜单名称</span>
+                                    <input type="text" id="mb-preset-name-input" class="cyber-input mb-ctrl" data-readonly-exempt="1" maxlength="40" placeholder="例如：高流动性负费率异动榜" />
+                                </label>
+                                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                                    <button type="button" id="mb-preset-save-cancel" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
+                                    <button type="button" id="mb-preset-save-confirm" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>保存榜单</button>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -4299,8 +4485,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261230-signal"></script>
-    <script src="/locales/modules-en-US.js?v=20261230-signal"></script>
+    <script src="/locales/en-US.js?v=20261231-boards7"></script>
+    <script src="/locales/modules-en-US.js?v=20261231-boards7"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5165,7 +5351,7 @@
     <script src="/js/shared/trading-chart-kit.js?v=20261219-drawer-live1"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
     <script src="/js/operational-review.js?v=20261225-polish1"></script>
-    <script src="/js/tabs.js?v=20261229-radar3"></script>
+    <script src="/js/tabs.js?v=20261231-boards7"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>

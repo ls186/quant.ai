@@ -1,0 +1,970 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Client } from "@libsql/client";
+import { generateText } from "ai";
+import { z } from "zod";
+import { createOpenAIClient, readRuntimeLlmConfig } from "../../agents/llmConfig";
+import { computeHigherTimeframeExhaustion } from "../../portfolio/snapshot";
+import { inspectProviderRetryAt, providerFailureDelay } from "../../quant/aiProviderCooldown";
+import { correlationSeries, QUANT_CORRELATION_POLICY, type CorrelationSeries } from "../../quant/correlation";
+import { computeTradeflowFeatures } from "../../quant/tradeflowFeatures";
+import { computeDynamicVolumeProfile } from "../../quant/volumeProfile";
+import { closedRegimeCandles } from "../../utils/closedRegimeCandles";
+import { createLogger } from "../../utils/loggerUtils";
+import { normalizeLlmUsage } from "../../utils/llmUsage";
+import { getExchangeCapabilities } from "../exchangeCapabilities";
+import { getExchangeType } from "../exchangeClient";
+import { computeFundingCrowdingStats } from "../fundingCrowdingFilter";
+import { getLatestValidNewsInsightSnapshot } from "../newsInsightService";
+import { readBoardHoldings } from "./holdings";
+import { sharedCrossRows, normalizeBoardScope } from "./boardEngine";
+import {
+	fetchAllVenuesBoardSnapshots,
+	fetchVenueBoardSnapshot,
+	fetchBoardOptionsMacro,
+	MAX_FUNDING_AGE_MS,
+	fetchPublicFundingHistory,
+	fetchPublicHourlyCandles,
+	MAX_QUOTE_AGE_MS,
+	recent,
+} from "./publicFeeds";
+import type {
+	AiPortfolioSynthesis,
+	CorrelationMatrixPayload,
+	DeterministicPortfolioQuantReport,
+	HoldingOverlapItem,
+	MarketBoardExchange,
+	MarketBoardRow,
+	MarketBoardScope,
+	PortfolioAiAnalysisMode,
+	PortfolioAiAnalysisReport,
+	PortfolioAiAnalysisRequest,
+	QuantSymbolFeaturePack,
+} from "./types";
+
+const logger = createLogger({ name: "market-boards-ai", level: "info" });
+
+const MAX_SYMBOLS = 8;
+const CACHE_TTL_MS = 60_000;
+const MAX_SAVED_REPORTS = 30;
+const CORR_THRESHOLD = QUANT_CORRELATION_POLICY.threshold; // 0.75
+const DISCLAIMER_TEXT = "本报告由量化因子预计算与大语言模型共同生成，仅作研究参考与只读辅助，绝不触发自动下单；实盘决策请以人工核验为准。";
+
+const VALID_MODES = new Set<PortfolioAiAnalysisMode>(["rank", "pair", "parity", "funding", "cross_arb"]);
+
+const allocationSchema = z.object({
+	symbol: z.string().min(1).max(24),
+	role: z.enum(["core_long", "core_short", "hedge_long", "hedge_short", "watch", "avoid"]),
+	suggestedWeightPct: z.number().min(0).max(100),
+	executionStyle: z.enum(["gtx", "ioc_protected", "wait", "avoid"]),
+	rationale: z.string().min(1).max(240),
+	keyLevelNote: z.string().min(1).max(140),
+	venueHint: z.string().max(60).optional(),
+});
+
+const pairIdeaSchema = z.object({
+	longSymbol: z.string().min(1).max(24),
+	shortSymbol: z.string().min(1).max(24),
+	longVenue: z.string().max(24).optional(),
+	shortVenue: z.string().max(24).optional(),
+	thesis: z.string().min(1).max(220),
+	riskNote: z.string().min(1).max(160),
+});
+
+const aiSynthesisSchema = z.object({
+	stance: z.enum(["bullish", "bearish", "neutral", "cautious", "market_neutral"]),
+	headline: z.string().min(1).max(120),
+	summary: z.string().min(1).max(900),
+	riskAlerts: z.array(z.string().min(1).max(180)).max(6),
+	allocations: z.array(allocationSchema).min(1).max(MAX_SYMBOLS),
+	pairIdeas: z.array(pairIdeaSchema).max(4).optional(),
+	evidenceIds: z.array(z.string().min(1).max(64)).min(1).max(20),
+});
+
+export type PortfolioAiLlmTransport = (params: {
+	system: string;
+	prompt: string;
+	modelName: string;
+	signal: AbortSignal;
+}) => Promise<{ text: string; model: string; inputTokens?: number | null; outputTokens?: number | null }>;
+
+export interface PortfolioAnalyzerDeps {
+	signal?: AbortSignal;
+	db?: Pick<Client, "execute">;
+	activeExchange?: MarketBoardExchange;
+	llmTransport?: PortfolioAiLlmTransport;
+	modelTimeoutMs?: number;
+	candlesReader?: (exchange: MarketBoardExchange, symbol: string) => Promise<any[]>;
+	fundingHistoryReader?: (exchange: MarketBoardExchange, symbol: string) => Promise<any[]>;
+	now?: () => number;
+	onStage?: (event: { stage: "quant"; quant: DeterministicPortfolioQuantReport } | { stage: "complete"; report: PortfolioAiAnalysisReport }) => void;
+}
+
+type ReportCache = Map<string, { expiresAt: number; report: PortfolioAiAnalysisReport }>;
+const withoutDb = {};
+let caches = new WeakMap<object, ReportCache>();
+// Respect ongoing transaction-side cooldowns, but never write to them from research.
+let boardRetryAt = 0;
+let boardProvider = "";
+class AnalysisUnavailable extends Error {}
+
+// Detach one abandoned analysis without aborting shared market reads used
+// by other clients. The remaining readers finish under their own timeouts.
+async function whileConnected<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return work;
+	let stop!: () => void;
+	const aborted = new Promise<never>((_, reject) => {
+		stop = () => reject(signal.reason);
+		signal.addEventListener("abort", stop, { once: true });
+		if (signal.aborted) stop();
+	});
+	try {
+		return await Promise.race([work, aborted]);
+	} finally {
+		signal.removeEventListener("abort", stop);
+	}
+}
+
+export function clearPortfolioAnalysisCache(): void {
+	caches = new WeakMap();
+}
+
+export function parsePortfolioAiRequest(raw: unknown): PortfolioAiAnalysisRequest {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("分析请求必须为 JSON 对象");
+	}
+	const body = raw as Record<string, unknown>;
+	const rawSymbols = Array.isArray(body.symbols) ? body.symbols : [];
+	const symbols: string[] = [];
+	const seen = new Set<string>();
+	for (const item of rawSymbols) {
+		const sym = String(item || "")
+			.trim()
+			.toUpperCase()
+			.replace(/-USDT-SWAP$/i, "")
+			.replace(/[-_]?USDT$/i, "");
+		if (!sym || !/^[A-Z0-9]{1,20}$/.test(sym) || seen.has(sym)) continue;
+		seen.add(sym);
+		symbols.push(sym);
+		if (symbols.length >= MAX_SYMBOLS) break;
+	}
+	if (symbols.length === 0) {
+		throw new Error("请至少选择 1 个有效合约标的进行组合分析");
+	}
+
+	const rawMode = String(body.mode || "rank").trim().toLowerCase() as PortfolioAiAnalysisMode;
+	const mode: PortfolioAiAnalysisMode = VALID_MODES.has(rawMode) ? rawMode : "rank";
+	const scope = normalizeBoardScope(body.scope);
+	const assetClass = body.assetClass === "us_equity" ? "us_equity" : "crypto_perp";
+	if (assetClass === "us_equity" && (scope === "cross" || mode === "cross_arb" || !getExchangeCapabilities(scope).supportsTradFiEquityPerp)) {
+		throw new Error("美股永续必须选择支持的单一交易所");
+	}
+	const customFocus = typeof body.customFocus === "string" ? body.customFocus.trim().slice(0, 200) : undefined;
+
+	return {
+		symbols,
+		scope,
+		mode,
+		assetClass,
+		includeHoldings: body.includeHoldings !== false,
+		includeMacro: body.includeMacro !== false,
+		...(customFocus ? { customFocus } : {}),
+		forceRefresh: body.forceRefresh === true,
+	};
+}
+
+function pearsonSeries(a?: CorrelationSeries, b?: CorrelationSeries): number | null {
+	if (!a || !b || a.end !== b.end || a.returns.length < 24 || a.returns.length !== b.returns.length) return null;
+	const n = a.returns.length;
+	const ma = a.returns.reduce((s, v) => s + v, 0) / n;
+	const mb = b.returns.reduce((s, v) => s + v, 0) / n;
+	let cov = 0;
+	let va = 0;
+	let vb = 0;
+	for (let i = 0; i < n; i++) {
+		const x = a.returns[i] - ma;
+		const y = b.returns[i] - mb;
+		cov += x * y;
+		va += x * x;
+		vb += y * y;
+	}
+	if (va <= 1e-16 || vb <= 1e-16) return null;
+	const r = cov / Math.sqrt(va * vb);
+	return Number.isFinite(r) ? Math.max(-1, Math.min(1, r)) : null;
+}
+
+function computeCorrelationMatrix(
+	symbols: string[],
+	seriesMap: Map<string, CorrelationSeries>,
+): CorrelationMatrixPayload {
+	const matrix: Array<Array<number | null>> = [];
+	const highCorrelationPairs: Array<{ a: string; b: string; correlation: number }> = [];
+	const adj = new Map<string, Set<string>>(symbols.map((s) => [s, new Set()]));
+
+	for (let i = 0; i < symbols.length; i++) {
+		const row: Array<number | null> = [];
+		for (let j = 0; j < symbols.length; j++) {
+			if (i === j) {
+				row.push(1);
+			} else {
+				const r = pearsonSeries(seriesMap.get(symbols[i]), seriesMap.get(symbols[j]));
+				row.push(r);
+				if (j > i && r !== null && Math.abs(r) >= CORR_THRESHOLD) {
+					highCorrelationPairs.push({ a: symbols[i], b: symbols[j], correlation: r });
+					adj.get(symbols[i])!.add(symbols[j]);
+					adj.get(symbols[j])!.add(symbols[i]);
+				}
+			}
+		}
+		matrix.push(row);
+	}
+
+	// Connected components = correlated risk clusters
+	const visited = new Set<string>();
+	const clusters: string[][] = [];
+	for (const sym of symbols) {
+		if (visited.has(sym)) continue;
+		const comp: string[] = [];
+		const q = [sym];
+		visited.add(sym);
+		while (q.length) {
+			const cur = q.shift()!;
+			comp.push(cur);
+			for (const nxt of adj.get(cur) || []) {
+				if (!visited.has(nxt)) {
+					visited.add(nxt);
+					q.push(nxt);
+				}
+			}
+		}
+		clusters.push(comp);
+	}
+
+	return {
+		hours: QUANT_CORRELATION_POLICY.hours,
+		threshold: CORR_THRESHOLD,
+		symbols,
+		matrix,
+		highCorrelationPairs,
+		clusters,
+	};
+}
+
+function computeAtr14Pct(closedHourly: any[]): number | null {
+	if (!Array.isArray(closedHourly) || closedHourly.length < 16) return null;
+	const slice = closedHourly.slice(-16);
+	const trs: number[] = [];
+	for (let i = 1; i < slice.length; i++) {
+		const h = Number(slice[i].h);
+		const l = Number(slice[i].l);
+		const prevC = Number(slice[i - 1].c);
+		if (![h, l, prevC].every(Number.isFinite) || prevC <= 0) continue;
+		trs.push(Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC)));
+	}
+	if (trs.length < 10) return null;
+	const atr = trs.slice(-14).reduce((s, v) => s + v, 0) / Math.min(14, trs.length);
+	const lastC = Number(slice[slice.length - 1].c);
+	if (!Number.isFinite(lastC) || lastC <= 0) return null;
+	return Number(((atr / lastC) * 100).toFixed(3));
+}
+
+function computeVolatilityParityWeights(
+	features: Array<{ symbol: string; atr14hPct: number | null }>,
+	clusters: string[][],
+): Map<string, number> {
+	const clusterSizeBySym = new Map<string, number>();
+	for (const c of clusters) {
+		for (const sym of c) clusterSizeBySym.set(sym, Math.max(1, c.length));
+	}
+	const raw = new Map<string, number>();
+	let sum = 0;
+	for (const f of features) {
+		if (f.atr14hPct === null || !Number.isFinite(f.atr14hPct) || f.atr14hPct <= 0) continue;
+		const vol = Math.max(0.05, f.atr14hPct);
+		const clusterPenalty = Math.sqrt(clusterSizeBySym.get(f.symbol) ?? 1);
+		const score = 1 / (vol * clusterPenalty);
+		raw.set(f.symbol, score);
+		sum += score;
+	}
+	// Allocate integer tenths by largest remainder. Missing data always gets zero.
+	const out = new Map(features.map(f => [f.symbol, 0]));
+	if (sum <= 0) return out;
+	const parts = [...raw].map(([symbol, score]) => {
+		const scaled = score / sum * 1_000;
+		return { symbol, units: Math.floor(scaled), remainder: scaled % 1 };
+	}).sort((a, b) => b.remainder - a.remainder || a.symbol.localeCompare(b.symbol));
+	const left = 1_000 - parts.reduce((total, item) => total + item.units, 0);
+	parts.forEach((part, i) => out.set(part.symbol, (part.units + (i < left ? 1 : 0)) / 10));
+	return out;
+}
+
+function summarizeVp(vp: ReturnType<typeof computeDynamicVolumeProfile>): string | null {
+	if (!vp || !vp.available) return null;
+	const posMap: Record<string, string> = {
+		above_vah: "价格高于价值区上沿(VAH上方)",
+		below_val: "价格低于价值区下沿(VAL下方)",
+		inside_va: "价格位于价值区(VA)内部",
+	};
+	const migMap: Record<string, string> = {
+		up: "价值区上移",
+		down: "价值区下移",
+		flat: "价值区走平",
+	};
+	const pos = posMap[vp.location] || vp.location;
+	const mig = migMap[vp.pocMigration] || vp.pocMigration;
+	return `${pos} · ${mig} · POC ${vp.poc}`;
+}
+
+function summarizeFlow(flow: ReturnType<typeof computeTradeflowFeatures>): string | null {
+	if (!flow || !flow.available || flow.imbalance === null) return null;
+	const imb = Number((flow.imbalance * 100).toFixed(1));
+	const dir = imb >= 12 ? "主动买盘偏强" : imb <= -12 ? "主动卖盘偏强" : "主动买卖均衡";
+	const div = flow.divergence ? ` · CVD背离(${flow.divergence})` : "";
+	return `${dir}(失衡 ${imb >= 0 ? "+" : ""}${imb}%)${div}`;
+}
+
+function extractJsonObject(text: string): unknown {
+	const trimmed = String(text || "").trim();
+	try {
+		return JSON.parse(trimmed);
+	} catch {}
+	const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+	if (fenced?.[1]) {
+		try {
+			return JSON.parse(fenced[1].trim());
+		} catch {}
+	}
+	const start = trimmed.indexOf("{");
+	const end = trimmed.lastIndexOf("}");
+	if (start >= 0 && end > start) {
+		return JSON.parse(trimmed.slice(start, end + 1));
+	}
+	throw new Error("模型未返回有效 JSON 结构");
+}
+
+function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFocus?: string): {
+	system: string;
+	prompt: string;
+} {
+	const modeGuide: Record<PortfolioAiAnalysisMode, string> = {
+		rank: "【模式：横向强弱优选】从候选篮中排出操作优先级，区分真突破/高流动性龙头与高位衰竭(RSI4H>72或10日分位>0.9)/追高陷阱；对高波动暴涨标的优先建议 gtx 回调挂单而非市价追单。",
+		pair: "【模式：多空强弱配对对冲】寻找具备较高 72h 相关性但相对强弱明显分化的配对（Long 强势龙头 + Short 弱势跟跌），在 pairIdeas 中给出配对逻辑与风控失效条件，测算方向中性对冲思路。",
+		parity: "【模式：风险平价与资金配比】参考 volatilityParityWeightPct（基于 ATR 波动率倒数与 72h 相关簇惩罚）给出合理权重分配，严格警示 r>=0.75 高相关标的不可重复满仓押注同一贝塔。",
+		funding: "【模式：资金费率拥挤度与避坑】重点评估 fundingAnnualizedPct 与 最近最多 90 次历史结算的费率 Z-Score（fundingCrowdingZ）：警示同向极度拥挤(|Z|>2)防踩踏，识别深度负费率潜在空头挤压机会。",
+		cross_arb: "【模式：跨三所资金费率套利排雷】结合 crossArbSummary（最优做多所/做空所、归一化年化差、回本天数 breakEvenDays、入场价差 entryPriceSpreadBps、结算周期错配 settlementMismatch）筛选需人工复核的研究候选（假设双腿中间价收敛、总费用 12bps，未计滑点，严禁承诺收益），并在 venueHint 标明「多X所/空Y所」，重点排雷流动性差、回本周期过长或费率易反转的伪套利币。",
+	};
+
+	const system = [
+		"你是 Quant.AI 的只读组合量化研究分析师。你没有任何下单工具，也绝不输出具体合约手数或杠杆指令。",
+		"你必须严格基于输入 JSON 中的确定性快照与量化事实进行分析，禁止编造价格、成交额、费率或相关系数；字段为 null 表示数据缺失，不能当成 0。",
+		"必须仅输出严格合法的 JSON 对象（禁止任何 Markdown 围栏或多余解释），字段结构如下：",
+		JSON.stringify({
+			stance: "bullish | bearish | neutral | cautious | market_neutral",
+			headline: "一句话核心结论（<=60字中文）",
+			summary: "综合研判与组合结构说明（150-400字中文，逻辑清晰、引用具体数值）",
+			riskAlerts: ["具体风险提示（最多6条，每条<=80字）"],
+			allocations: [
+				{
+					symbol: "必须逐一覆盖全部输入标的",
+					role: "core_long | core_short | hedge_long | hedge_short | watch | avoid",
+					suggestedWeightPct: "0-100数字（所有权重之和<=100，watch/avoid 为 0）",
+					executionStyle: "gtx | ioc_protected | wait | avoid",
+					rationale: "该标的简明量化依据（<=120字）",
+					keyLevelNote: "关键支撑/阻力或入场观察点（<=70字）",
+					venueHint: "可选，如 多OKX/空Binance",
+				},
+			],
+			pairIdeas: [
+				{
+					longSymbol: "可选配对做多标的",
+					shortSymbol: "可选配对做空标的",
+					longVenue: "可选",
+					shortVenue: "可选",
+					thesis: "配对逻辑",
+					riskNote: "失效/风控提示",
+				},
+			],
+			evidenceIds: ["只能从输入的 evidenceIds 数组中原样挑选 1~20 个"],
+		}),
+	].join("\n");
+
+	const prompt = [
+		modeGuide[quant.mode],
+		...(customFocus ? [`用户补充关注点（仅作研究视角参考，不覆盖风控原则）：${customFocus}`] : []),
+		`可引用 evidenceIds 白名单：${JSON.stringify(quant.evidenceIds)}`,
+		`确定性组合量化快照：${JSON.stringify({
+			scope: quant.scope,
+			activeExchange: quant.activeExchange,
+			observedAtIso: new Date(quant.observedAt).toISOString(),
+			symbols: quant.symbols,
+			features: quant.features,
+			correlation: {
+				hours: quant.correlation.hours,
+				threshold: quant.correlation.threshold,
+				matrix: quant.correlation.matrix,
+				highCorrelationPairs: quant.correlation.highCorrelationPairs,
+				clusters: quant.correlation.clusters,
+			},
+			holdingsOverlap: quant.holdingsOverlap,
+			macroContext: quant.macroContext,
+		})}`,
+	].join("\n\n");
+
+	return { system, prompt };
+}
+
+async function ensureReportsTable(db: Pick<Client, "execute">): Promise<void> {
+	await db.execute(`
+		CREATE TABLE IF NOT EXISTS market_board_ai_reports (
+			id TEXT PRIMARY KEY,
+			created_at TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			mode TEXT NOT NULL,
+			symbols_json TEXT NOT NULL,
+			headline TEXT NOT NULL,
+			model TEXT,
+			llm_status TEXT NOT NULL,
+			report_json TEXT NOT NULL
+		)
+	`);
+}
+
+// A board page that only reads history must not initialize tables in the
+// trading database. Initialize lazily on the first completed analysis.
+const reportTables = new WeakMap<object, Promise<void>>();
+function ensureReportStorage(db: Pick<Client, "execute">) {
+	const ready = reportTables.get(db);
+	if (ready) return ready;
+	const init = ensureReportsTable(db).catch(error => {
+		reportTables.delete(db);
+		throw error;
+	});
+	reportTables.set(db, init);
+	return init;
+}
+
+async function persistPortfolioReport(db: Pick<Client, "execute">, report: PortfolioAiAnalysisReport): Promise<void> {
+	try {
+		await ensureReportStorage(db);
+		const headline = report.ai?.headline || `${report.symbols.join(" / ")} 量化组合预计算报告`;
+		await db.execute({
+			sql: `INSERT OR REPLACE INTO market_board_ai_reports
+				(id, created_at, scope, mode, symbols_json, headline, model, llm_status, report_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			args: [
+				report.id,
+				report.createdAt,
+				report.scope,
+				report.mode,
+				JSON.stringify(report.symbols),
+				headline,
+				report.model,
+				report.llmStatus,
+				JSON.stringify(report),
+			],
+		});
+		// Keep bounded retention
+		await db.execute({
+			sql: `DELETE FROM market_board_ai_reports WHERE id NOT IN (
+				SELECT id FROM market_board_ai_reports ORDER BY created_at DESC LIMIT ?
+			)`,
+			args: [MAX_SAVED_REPORTS],
+		});
+	} catch (err) {
+		logger.warn("保存组合 AI 报告失败");
+	}
+}
+
+export async function listSavedPortfolioReports(
+	db: Pick<Client, "execute">,
+	limit = 15,
+): Promise<Array<{ id: string; createdAt: string; scope: string; mode: string; symbols: string[]; headline: string; model: string | null; llmStatus: string }>> {
+	try {
+		const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+		const res = await db.execute({
+			sql: `SELECT id, created_at, scope, mode, symbols_json, headline, model, llm_status
+				FROM market_board_ai_reports ORDER BY created_at DESC LIMIT ?`,
+			args: [safeLimit],
+		});
+		return res.rows.map((r) => ({
+			id: String(r.id),
+			createdAt: String(r.created_at),
+			scope: String(r.scope),
+			mode: String(r.mode),
+			symbols: JSON.parse(String(r.symbols_json || "[]")),
+			headline: String(r.headline || ""),
+			model: r.model ? String(r.model) : null,
+			llmStatus: String(r.llm_status || "ok"),
+		}));
+	} catch {
+		return [];
+	}
+}
+
+export async function getSavedPortfolioReport(
+	db: Pick<Client, "execute">,
+	id: string,
+): Promise<PortfolioAiAnalysisReport | null> {
+	try {
+		const res = await db.execute({
+			sql: "SELECT report_json FROM market_board_ai_reports WHERE id = ?",
+			args: [id],
+		});
+		if (!res.rows.length) return null;
+		return JSON.parse(String(res.rows[0].report_json)) as PortfolioAiAnalysisReport;
+	} catch {
+		return null;
+	}
+}
+
+export async function deleteSavedPortfolioReport(
+	db: Pick<Client, "execute">,
+	id: string,
+): Promise<boolean> {
+	try {
+		const res = await db.execute({
+			sql: "DELETE FROM market_board_ai_reports WHERE id = ?",
+			args: [id],
+		});
+		const reports = caches.get(db);
+		if (reports) {
+			for (const [key, value] of reports) if (value.report.id === id) reports.delete(key);
+		}
+		return (res.rowsAffected ?? 0) > 0;
+	} catch {
+		return false;
+	}
+}
+
+function validateSynthesis(value: unknown, quant: DeterministicPortfolioQuantReport): AiPortfolioSynthesis {
+	const ai = aiSynthesisSchema.parse(value);
+	const expected = new Set(quant.symbols);
+	const seen = new Set<string>();
+	let total = 0;
+	for (const item of ai.allocations) {
+		if (!expected.has(item.symbol) || seen.has(item.symbol)) throw new Error("allocation_symbol");
+		if (["watch", "avoid"].includes(item.role) && item.suggestedWeightPct !== 0) throw new Error("inactive_weight");
+		seen.add(item.symbol);
+		total += item.suggestedWeightPct;
+	}
+	if (seen.size !== expected.size || total > 100 + 1e-8) throw new Error("allocation_total");
+	const venue = (name?: string) => name?.trim().toLowerCase().replace(/^gate\.io$/, "gate");
+	for (const pair of ai.pairIdeas ?? []) {
+		if (!expected.has(pair.longSymbol) || !expected.has(pair.shortSymbol)) throw new Error("pair_symbol");
+		const li = quant.symbols.indexOf(pair.longSymbol);
+		const ri = quant.symbols.indexOf(pair.shortSymbol);
+		const l = quant.features[li];
+		const r = quant.features[ri];
+		if (li !== ri && quant.correlation.matrix[li]?.[ri] == null) throw new Error("missing_pair_correlation");
+		if (l === r) {
+			const arb = l.crossArbSummary;
+			if (!arb || venue(pair.longVenue) !== arb.longExchange || venue(pair.shortVenue) !== arb.shortExchange) {
+				throw new Error("pair_venue");
+			}
+		} else if ((pair.longVenue && venue(pair.longVenue) !== l.exchange) ||
+			(pair.shortVenue && venue(pair.shortVenue) !== r.exchange)) throw new Error("pair_venue");
+	}
+	const evidenceIds = [...new Set(ai.evidenceIds.filter(id => quant.evidenceIds.includes(id)))];
+	if (!evidenceIds.length) throw new Error("missing_evidence");
+	return { ...ai, evidenceIds, pairIdeas: ai.pairIdeas ?? [] };
+}
+
+export async function analyzeBoardPortfolio(
+	rawRequest: unknown,
+	deps: PortfolioAnalyzerDeps = {},
+): Promise<PortfolioAiAnalysisReport> {
+	const request = parsePortfolioAiRequest(rawRequest);
+	const nowFn = deps.now ?? Date.now;
+	const startedAt = nowFn();
+	const activeExchange = deps.activeExchange ?? getExchangeType();
+	const primaryVenue: MarketBoardExchange = request.scope === "cross" ? activeExchange : request.scope;
+
+	deps.signal?.throwIfAborted();
+	const holdings = request.includeHoldings ? await whileConnected(
+		readBoardHoldings(deps.db, activeExchange, request.assetClass ?? "crypto_perp"), deps.signal,
+	) : [];
+	deps.signal?.throwIfAborted();
+	const activeHoldings = holdings?.slice(0, 12) ?? [];
+	const owner = deps.db ?? withoutDb;
+	const reportCache: ReportCache = caches.get(owner) ?? new Map();
+	caches.set(owner, reportCache);
+	const cacheKey = createHash("sha256")
+		.update(
+			JSON.stringify({
+				scope: request.scope,
+				assetClass: request.assetClass,
+				holdings,
+				activeExchange,
+				mode: request.mode,
+				symbols: [...request.symbols].sort(),
+				includeHoldings: request.includeHoldings,
+				includeMacro: request.includeMacro,
+				customFocus: request.customFocus || "",
+			}),
+		)
+		.digest("hex");
+
+	if (!request.forceRefresh) {
+		const cached = reportCache.get(cacheKey);
+		if (cached && nowFn() >= cached.report.quant.observedAt && nowFn() < cached.expiresAt) {
+			const hit = { ...cached.report, cached: true };
+			deps.onStage?.({ stage: "quant", quant: hit.quant });
+			deps.onStage?.({ stage: "complete", report: hit });
+			return hit;
+		}
+	}
+
+	// Stage 1: Deterministic multi-venue + quant pre-computation
+	const equity = request.assetClass === "us_equity";
+	const allVenues = equity ? null : await whileConnected(fetchAllVenuesBoardSnapshots(), deps.signal);
+	const equitySnapshot = equity ? await whileConnected(fetchVenueBoardSnapshot(primaryVenue), deps.signal) : null;
+	deps.signal?.throwIfAborted();
+	const crossArbList = allVenues ? sharedCrossRows(allVenues, { excludeStablecoins: false }) : [];
+	const crossArbBySym = new Map(crossArbList.map(r => [r.symbol, r]));
+	const venueRow = (venue: MarketBoardExchange, symbol: string) => {
+		const rows = allVenues ? allVenues[venue].rows : venue === primaryVenue ? equitySnapshot?.equities ?? [] : [];
+		return rows.find(row => row.symbol === symbol && row.assetClass === request.assetClass &&
+			recent(row.observedAt, MAX_QUOTE_AGE_MS));
+	};
+	const pickVenueRow = (symbol: string) => {
+		if (request.scope !== "cross") return venueRow(primaryVenue, symbol);
+		const arb = crossArbBySym.get(symbol);
+		if (arb) return venueRow(arb.longExchange, symbol);
+		if (request.mode === "cross_arb") return undefined;
+		const hits = (["binance", "okx", "gate"] as const).map(ex => venueRow(ex, symbol)).filter(Boolean);
+		return hits.length >= 2 ? venueRow(primaryVenue, symbol) ?? hits[0] : undefined;
+	};
+
+	const readCandles = deps.candlesReader ?? fetchPublicHourlyCandles;
+	const readFundingHist = deps.fundingHistoryReader ?? fetchPublicFundingHistory;
+	const candlesBySym = new Map<string, any[]>();
+	const fundingStatsBySym = new Map<string, ReturnType<typeof computeFundingCrowdingStats>>();
+	const candidates = new Map(request.symbols.map(sym => [sym, pickVenueRow(sym)]));
+	// A slow history or macro read can outlive either leg, even when the
+	// selected venue's own ticker is still valid.
+	const quoteDeadline = (row: MarketBoardRow) => Math.min(
+		row.observedAt + MAX_QUOTE_AGE_MS,
+		row.bookAt === undefined ? Infinity : row.bookAt + MAX_QUOTE_AGE_MS,
+		row.fundingAt === undefined ? Infinity : row.fundingAt + MAX_FUNDING_AGE_MS,
+		row.fundingRate === null ? Infinity : row.nextFundingTimeMs ?? Infinity,
+	);
+	const validUntil = new Map<string, number>();
+	for (const [symbol, row] of candidates) {
+		if (!row) continue;
+		const arb = crossArbBySym.get(symbol);
+		const legs = arb ? [venueRow(arb.longExchange, symbol), venueRow(arb.shortExchange, symbol)] : [];
+		validUntil.set(symbol, Math.min(quoteDeadline(row), ...legs.map(leg => leg ? quoteDeadline(leg) : 0)));
+	}
+	// Holdings always use the active venue's own series. No cross-venue
+	// substitution for missing instruments or similarly named equities.
+	const jobs = new Map<string, MarketBoardRow>();
+	const seriesKey = (row: MarketBoardRow) => row.exchange + ":" + row.symbol;
+	for (const row of candidates.values()) if (row) jobs.set(seriesKey(row), row);
+	for (const held of activeHoldings) {
+		const row = venueRow(activeExchange, held.symbol);
+		if (row) jobs.set(seriesKey(row), row);
+	}
+	const queue = [...jobs.values()];
+	async function loadSeries() {
+		while (queue.length) {
+			deps.signal?.throwIfAborted();
+			const row = queue.shift()!;
+			const sym = row.symbol;
+			const [candles, hist] = await Promise.all([
+				readCandles(row.exchange, sym).catch(() => []),
+				candidates.get(sym) === row ? readFundingHist(row.exchange, sym).catch(() => []) : Promise.resolve([]),
+			]);
+			if (candles.length) candlesBySym.set(seriesKey(row), candles);
+			if (hist.length) fundingStatsBySym.set(sym, computeFundingCrowdingStats(sym, hist));
+		}
+	}
+	const [macroOptions, latestNews] = await whileConnected(Promise.all([
+		request.includeMacro ? fetchBoardOptionsMacro().catch(() => null) : Promise.resolve(null),
+		request.includeMacro && deps.db ? getLatestValidNewsInsightSnapshot(deps.db as any).catch(() => null) : Promise.resolve(null),
+		loadSeries(), loadSeries(),
+	]), deps.signal);
+	deps.signal?.throwIfAborted();
+	const observedAt = nowFn();
+	const marketDeadline = Math.min(...validUntil.values());
+	for (const [sym, until] of validUntil) {
+		if (Date.now() >= until) candidates.set(sym, undefined);
+	}
+	const byContract = new Map<string, CorrelationSeries>();
+	for (const [sym, rawCandles] of candlesBySym.entries()) {
+		try {
+			byContract.set(sym, correlationSeries(rawCandles, observedAt));
+		} catch {
+			// Skip insufficient or irregular series gracefully
+		}
+	}
+
+	const corrSeriesMap = new Map<string, CorrelationSeries>();
+	for (const [sym, row] of candidates) {
+		const series = row && byContract.get(seriesKey(row));
+		if (series) corrSeriesMap.set(sym, series);
+	}
+	const correlation = computeCorrelationMatrix(request.symbols, corrSeriesMap);
+
+	// Assemble per-symbol quant features
+	const rawFeatures: Array<Omit<QuantSymbolFeaturePack, "volatilityParityWeightPct">> = request.symbols.map((sym) => {
+		const row = candidates.get(sym);
+		const rawCandles = row ? candlesBySym.get(seriesKey(row)) ?? [] : [];
+		let closedHourly: any[] = [];
+		try {
+			closedHourly = closedRegimeCandles(rawCandles, 3_600_000, observedAt, 24);
+		} catch {
+			closedHourly = [];
+		}
+		const htf = closedHourly.length >= 120 ? computeHigherTimeframeExhaustion(closedHourly) : undefined;
+		const atr14hPct = computeAtr14Pct(closedHourly);
+		const lastPrice = row?.price ?? 0;
+		const atrAbs = atr14hPct !== null && lastPrice > 0 ? (lastPrice * atr14hPct) / 100 : undefined;
+		const vp =
+			closedHourly.length >= 24 && lastPrice > 0
+				? computeDynamicVolumeProfile(closedHourly.slice(-72), { intervalSec: 3600, atr: atrAbs, price: lastPrice })
+				: null;
+		const flow =
+			closedHourly.length >= 24
+				? computeTradeflowFeatures(closedHourly.slice(-72), 3600, { atr: atrAbs })
+				: { available: false, imbalance: 0, divergence: "none" as const };
+		const crowd = row ? fundingStatsBySym.get(sym) ?? null : null;
+		const arb = row ? crossArbBySym.get(sym) : undefined;
+
+		return {
+			symbol: sym,
+			observedAt: row?.observedAt ?? null,
+			exchange: row?.exchange ?? primaryVenue,
+			assetClass: request.assetClass ?? "crypto_perp",
+			price: row?.price ?? null,
+			priceChange24h: row?.priceChange24h ?? null,
+			priceChange1h: row?.priceChange1h ?? null,
+			priceChange5m: row?.priceChange5m ?? null,
+			quoteVolume24h: row?.quoteVolume24h ?? null,
+			spreadBps: row?.spreadBps ?? null,
+			fundingRate: row?.fundingRate ?? null,
+			fundingIntervalHours: row?.fundingIntervalHours ?? 8,
+			fundingAnnualizedPct: row?.fundingAnnualizedPct ?? null,
+			fundingSamples: crowd?.sampleCount ?? 0,
+			fundingCrowdingZ: crowd && crowd.sampleCount >= 20 ? Number(crowd.zScore.toFixed(2)) : null,
+			fundingMeanPerSettlement: crowd && crowd.sampleCount > 0 ? Number((crowd.mean30d * 100).toFixed(4)) : null,
+			openInterestUsd: row?.openInterestUsd ?? null,
+			rsi4h: htf?.rsi4h ?? null,
+			rangePos10d: closedHourly.length >= 240 ? htf?.rangePos10d ?? null : null,
+			atr14hPct,
+			vpPosition: summarizeVp(vp),
+			flowBias: summarizeFlow(flow as any),
+			crossArbSummary: arb && arb.annualizedSpreadPct !== null
+				? {
+						longExchange: arb.longExchange,
+						shortExchange: arb.shortExchange,
+						annualizedSpreadPct: arb.annualizedSpreadPct,
+						breakEvenDays: arb.breakEvenDays,
+						entryPriceSpreadBps: arb.entryPriceSpreadBps,
+						settlementMismatch: arb.settlementMismatch,
+					}
+				: null,
+			evidenceId: `sym-${sym}`,
+		};
+	});
+
+	const parityWeights = computeVolatilityParityWeights(rawFeatures, correlation.clusters);
+	const features: QuantSymbolFeaturePack[] = rawFeatures.map((f) => ({
+		...f,
+		volatilityParityWeightPct: parityWeights.get(f.symbol) ?? 0,
+	}));
+
+	// Holdings overlap check
+	const overlaps: HoldingOverlapItem[] = [];
+	if (request.includeHoldings && activeHoldings.length > 0) {
+		for (const sym of request.symbols) {
+			for (const held of activeHoldings) {
+				const heldRow = venueRow(activeExchange, held.symbol);
+				const same = sym === held.symbol && !!heldRow && !!candidates.get(sym);
+				const r = same ? 1 : pearsonSeries(corrSeriesMap.get(sym), heldRow && byContract.get(seriesKey(heldRow)));
+				const highOverlap = same || (r !== null && Math.abs(r) >= CORR_THRESHOLD);
+				overlaps.push({
+					candidateSymbol: sym,
+					heldSymbol: held.symbol,
+					heldSide: held.side,
+					correlation72h: r,
+					highOverlap,
+				});
+			}
+		}
+	}
+
+	const optionsSummary = macroOptions
+		? [
+				macroOptions.btc?.nearestExpiry
+					? `BTC期权(到期${macroOptions.btc.nearestExpiry.expiry}): IV=${macroOptions.btc.nearestExpiry.atmIv ?? "--"} RR25=${macroOptions.btc.nearestExpiry.rr25 ?? "--"} MaxPain=${macroOptions.btc.nearestExpiry.maxPain ?? "--"}`
+					: null,
+				macroOptions.eth?.nearestExpiry
+					? `ETH期权(到期${macroOptions.eth.nearestExpiry.expiry}): IV=${macroOptions.eth.nearestExpiry.atmIv ?? "--"} RR25=${macroOptions.eth.nearestExpiry.rr25 ?? "--"} MaxPain=${macroOptions.eth.nearestExpiry.maxPain ?? "--"}`
+					: null,
+			]
+				.filter(Boolean)
+				.join(" | ") || null
+		: null;
+
+	const evidenceIds = [
+		"correlation-matrix",
+		...(request.includeHoldings && holdings ? ["holdings-overlap"] : []),
+		...(optionsSummary ? ["macro-options"] : []),
+		...(latestNews ? ["macro-news"] : []),
+		...features.map((f) => f.evidenceId),
+	];
+
+	const snapshotId = createHash("sha256")
+		.update(JSON.stringify({ observedAt, scope: request.scope, symbols: request.symbols, mode: request.mode }))
+		.digest("hex")
+		.slice(0, 16);
+
+	const quant: DeterministicPortfolioQuantReport = {
+		snapshotId,
+		observedAt,
+		scope: request.scope,
+		activeExchange,
+		mode: request.mode,
+		symbols: request.symbols,
+		features,
+		correlation,
+		holdingsOverlap: {
+			checked: request.includeHoldings === true && holdings !== null,
+			coverage: !request.includeHoldings ? "off" : !holdings ? "unavailable" :
+				holdings.length > activeHoldings.length || overlaps.some(item => item.correlation72h === null) ? "partial" : "complete",
+			activeHoldingsCount: holdings?.length ?? 0,
+			overlaps: overlaps.filter((o) => o.highOverlap).slice(0, 16),
+			warningCount: overlaps.filter((o) => o.highOverlap).length,
+		},
+		macroContext: {
+			optionsSummary,
+			newsSummary: latestNews?.summary ? String(latestNews.summary).slice(0, 260) : null,
+			newsDirection: latestNews?.direction ?? null,
+		},
+		evidenceIds,
+	};
+
+	// Immediately notify Stage 1 completion so UI can render quant cards + correlation heatmap!
+	deps.onStage?.({ stage: "quant", quant });
+
+	// Stage 2: Read-only LLM synthesis (default runtime AI_MODEL_NAME)
+	let ai: AiPortfolioSynthesis | null = null;
+	let llmStatus: "ok" | "fallback_quant_only" = "fallback_quant_only";
+	let llmFallbackReason: string | undefined;
+	let modelUsed: string | null = null;
+	let usage: { inputTokens: number | null; outputTokens: number | null } | null = null;
+
+	const { system, prompt } = buildAnalysisPrompts(quant, request.customFocus);
+
+	try {
+		if (request.mode === "pair" && !correlation.matrix.some((row, i) => row.some((r, j) => i !== j && r !== null))) {
+			throw new AnalysisUnavailable("相关性样本不足");
+		}
+		if (features.some(f => f.price === null || !f.atr14hPct ||
+			(request.mode === "cross_arb" && !f.crossArbSummary) ||
+			(request.mode === "funding" && (f.fundingRate === null || f.fundingCrowdingZ === null)))) {
+			throw new AnalysisUnavailable("行情或历史样本不足，已跳过模型分析。");
+		}
+		const llmConfig = await whileConnected(readRuntimeLlmConfig(), deps.signal);
+		deps.signal?.throwIfAborted();
+		modelUsed = llmConfig.modelName;
+		let provider = "";
+		if (!deps.llmTransport) {
+			if (!llmConfig.apiKey) throw new AnalysisUnavailable("未配置模型，已返回量化报告。");
+			provider = createHash("sha256").update(JSON.stringify([llmConfig.baseUrl, llmConfig.apiKey])).digest("hex");
+			if (provider !== boardProvider) {
+				boardProvider = provider;
+				boardRetryAt = 0;
+			}
+			const retryAt = Math.max(boardRetryAt, await whileConnected(inspectProviderRetryAt(llmConfig), deps.signal));
+			if (retryAt > nowFn()) throw new AnalysisUnavailable("模型服务冷却中，已返回量化报告。");
+		}
+
+		if (Date.now() >= marketDeadline) throw new AnalysisUnavailable("行情已过期，请刷新后重试。");
+		const controller = new AbortController();
+		deps.signal?.throwIfAborted();
+		const cancel = () => controller.abort();
+		deps.signal?.addEventListener("abort", cancel, { once: true });
+		const timeout = setTimeout(() => controller.abort(), deps.modelTimeoutMs ?? 55_000);
+		let rawText = "";
+		try {
+			if (deps.llmTransport) {
+				const out = await whileConnected(deps.llmTransport({
+					system,
+					prompt,
+					modelName: llmConfig.modelName,
+					signal: controller.signal,
+				}), controller.signal);
+				rawText = out.text;
+				modelUsed = out.model || llmConfig.modelName;
+				usage = { inputTokens: out.inputTokens ?? null, outputTokens: out.outputTokens ?? null };
+			} else {
+				const openai = createOpenAIClient(llmConfig);
+				const result = await whileConnected(generateText({
+					model: openai.chat(llmConfig.modelName),
+					system,
+					prompt,
+					temperature: 0.2,
+					maxRetries: 0,
+					maxOutputTokens: 4096,
+					abortSignal: controller.signal,
+				}), controller.signal);
+				rawText = result.text || "";
+				const norm = normalizeLlmUsage((result as any).usage);
+				usage = {
+					inputTokens: norm.inputTokens ?? null,
+					outputTokens: norm.outputTokens ?? null,
+				};
+			}
+		} catch (err) {
+			if (!deps.llmTransport && provider === boardProvider && !controller.signal.aborted) {
+				boardRetryAt = Math.max(boardRetryAt, nowFn() + providerFailureDelay(err));
+			}
+			throw err;
+		} finally {
+			deps.signal?.removeEventListener("abort", cancel);
+			clearTimeout(timeout);
+		}
+
+		ai = validateSynthesis(extractJsonObject(rawText), quant);
+		llmStatus = "ok";
+	} catch (error) {
+		deps.signal?.throwIfAborted();
+		llmFallbackReason = error instanceof AnalysisUnavailable ? error.message :
+			"模型不可用或报告未通过校验，已返回量化报告。";
+		ai = null;
+		llmStatus = "fallback_quant_only";
+	}
+
+	deps.signal?.throwIfAborted();
+	const report: PortfolioAiAnalysisReport = {
+		id: `mbar_${randomUUID().slice(0, 12)}`,
+		createdAt: new Date(nowFn()).toISOString(),
+		scope: request.scope,
+		activeExchange,
+		mode: request.mode,
+		symbols: request.symbols,
+		quant,
+		ai,
+		llmStatus,
+		...(llmFallbackReason ? { llmFallbackReason } : {}),
+		model: modelUsed,
+		durationMs: Math.max(1, nowFn() - startedAt),
+		usage,
+		cached: false,
+		disclaimer: DISCLAIMER_TEXT,
+	};
+
+	if (deps.db) {
+		await whileConnected(persistPortfolioReport(deps.db, report), deps.signal);
+	}
+	const now = nowFn();
+	for (const [key, value] of reportCache) if (value.expiresAt <= now) reportCache.delete(key);
+	const expiresAt = Math.min(startedAt + CACHE_TTL_MS, now + marketDeadline - Date.now());
+	if (llmStatus === "ok" && holdings !== null && expiresAt > now) {
+		reportCache.delete(cacheKey);
+		if (reportCache.size >= MAX_SAVED_REPORTS) reportCache.delete(reportCache.keys().next().value!);
+		reportCache.set(cacheKey, { expiresAt, report });
+	}
+	deps.onStage?.({ stage: "complete", report });
+	return report;
+}

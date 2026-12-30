@@ -34,6 +34,14 @@ export interface ExchangeCapabilities {
   readonly maxClientOrderIdLength: number;
   /** Whether clientOrderId permits underscores (OKX forbids underscores). */
   readonly clientOrderIdAllowsUnderscore: boolean;
+  /** Supports single-request bulk funding rate snapshot for all perpetuals. */
+  readonly supportsBulkFundingRate: boolean;
+  /** Supports single-request bulk open interest snapshot for all perpetuals. */
+  readonly supportsBulkOpenInterest: boolean;
+  /** Public REST requests consume a shared 60-second weight budget. */
+  readonly usesPublicWeightBudget: boolean;
+  /** Supports contract listing timestamp metadata for new-listing rankings. */
+  readonly supportsListingTimestamp: boolean;
 }
 
 const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> = {
@@ -54,6 +62,10 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsUsdtPrincipalRiskLedger: true,
     maxClientOrderIdLength: 36,
     clientOrderIdAllowsUnderscore: true,
+    supportsBulkFundingRate: true,
+    supportsBulkOpenInterest: false,
+    usesPublicWeightBudget: true,
+    supportsListingTimestamp: true,
   }),
   okx: Object.freeze({
     exchange: "okx",
@@ -72,6 +84,10 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsUsdtPrincipalRiskLedger: false,
     maxClientOrderIdLength: 32,
     clientOrderIdAllowsUnderscore: false,
+    supportsBulkFundingRate: true,
+    supportsBulkOpenInterest: true,
+    usesPublicWeightBudget: false,
+    supportsListingTimestamp: true,
   }),
   gate: Object.freeze({
     exchange: "gate",
@@ -90,8 +106,16 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsUsdtPrincipalRiskLedger: false,
     maxClientOrderIdLength: 26,
     clientOrderIdAllowsUnderscore: true,
+    supportsBulkFundingRate: true,
+    supportsBulkOpenInterest: true,
+    usesPublicWeightBudget: false,
+    supportsListingTimestamp: true,
   }),
 };
+
+export function getAllExchangeCapabilities(): Record<SupportedExchange, ExchangeCapabilities> {
+  return { ...CAPABILITIES_BY_EXCHANGE };
+}
 
 export function resolveSupportedExchange(exchange?: string | null): SupportedExchange {
   const raw = String(exchange || process.env.EXCHANGE || "gate").trim().toLowerCase();

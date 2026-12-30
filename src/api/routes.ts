@@ -17,6 +17,7 @@ import { startTokenizedStockContractLoop, stopTokenizedStockContractLoop } from 
 import { restartTokenizedStockContextScheduler, stopTokenizedStockContextScheduler, getTokenizedStockContextSchedulerStatus } from "../scheduler/tokenizedStockContextScheduler";
 import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
+import { createMarketBoardRoutes } from "./marketBoardRoutes";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
 import { createEntrySizingRoutes } from "./entrySizingRoutes";
@@ -13372,6 +13373,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 
 	app.route('/api/scanner/forward-outcome-report', createForwardOutcomeReportRoutes());
 	app.route('/api/ai/efficiency', createAiEfficiencyRoutes(options.decisionReadDb ?? dbClient, c => {
+		const auth = requireDashboardAuth(c);
+		return auth.ok ? undefined : auth.response;
+	}));
+	app.route('/api/market-boards', createMarketBoardRoutes(dbClient, c => {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
 	}));

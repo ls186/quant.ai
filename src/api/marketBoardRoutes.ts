@@ -1,0 +1,368 @@
+import type { Client } from "@libsql/client";
+import { type Context, Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import { getAllExchangeCapabilities } from "../services/exchangeCapabilities";
+import { getExchangeType } from "../services/exchangeClient";
+import {
+	BoardBusyError,
+	serializeBoardSnapshot,
+	deleteBoardPreset,
+	getMarketBoardSnapshot,
+	loadBoardPresets,
+	normalizeBoardCategory,
+	normalizeBoardScope,
+	saveBoardPreset,
+} from "../services/marketBoards/boardEngine";
+import {
+	analyzeBoardPortfolio,
+	parsePortfolioAiRequest,
+	deleteSavedPortfolioReport,
+	getSavedPortfolioReport,
+	listSavedPortfolioReports,
+	type PortfolioAnalyzerDeps,
+} from "../services/marketBoards/portfolioAnalyzer";
+import { getVenueHealthSnapshot } from "../services/marketBoards/publicFeeds";
+import type { MarketBoardQuery, DeterministicPortfolioQuantReport, PortfolioAiAnalysisReport } from "../services/marketBoards/types";
+
+const MAX_SSE_CLIENTS = 32;
+const MAX_SNAPSHOT_CLIENTS = 32;
+const MAX_CONCURRENT_AI_ANALYSES = 2;
+const MAX_ANALYSIS_MS = 90_000;
+const SSE_REVALIDATE_MS = 5 * 60_000;
+
+let activeSseClients = 0;
+let activeSnapshotClients = 0;
+let activeAiAnalyses = 0;
+type QuantListener = (quant: DeterministicPortfolioQuantReport) => void;
+type AnalysisJob = {
+	controller: AbortController;
+	listeners: Set<QuantListener>;
+	quant?: DeterministicPortfolioQuantReport;
+	result: Promise<PortfolioAiAnalysisReport>;
+};
+
+function parseSnapshotQuery(c: Context): MarketBoardQuery {
+	const active = getExchangeType();
+	const scope = normalizeBoardScope(c.req.query("scope"), active);
+	const board = normalizeBoardCategory(c.req.query("board"), scope);
+	const query = (c.req.query("query") || "").trim().slice(0, 32);
+	const minVolRaw = Number(c.req.query("minVol") ?? c.req.query("minVolume24h") ?? 0);
+	const minVolume24h = Number.isFinite(minVolRaw) && minVolRaw > 0 ? minVolRaw : 0;
+	const maxSpreadRaw = c.req.query("maxSpreadBps");
+	const maxSpreadBps =
+		maxSpreadRaw !== undefined && maxSpreadRaw !== "" && Number.isFinite(Number(maxSpreadRaw)) && Number(maxSpreadRaw) > 0
+			? Number(maxSpreadRaw)
+			: undefined;
+	const excludeStablecoins = c.req.query("excludeStables") !== "false";
+	const onlyPositiveArb = c.req.query("onlyPositiveArb") === "true";
+	const limitRaw = Number(c.req.query("limit") ?? 30);
+	const limit = Number.isFinite(limitRaw) ? Math.max(5, Math.min(100, Math.floor(limitRaw))) : 30;
+	const sortBy = (c.req.query("sortBy") || "").trim().slice(0, 32) || undefined;
+	const sortDirRaw = (c.req.query("sortDir") || "").trim().toLowerCase();
+	const sortDir = sortDirRaw === "asc" || sortDirRaw === "desc" ? sortDirRaw : undefined;
+	return {
+		scope,
+		board,
+		query,
+		minVolume24h,
+		maxSpreadBps,
+		excludeStablecoins,
+		onlyPositiveArb,
+		limit,
+		sortBy,
+		sortDir,
+	};
+}
+
+export function createMarketBoardRoutes(
+	db: Pick<Client, "execute">,
+	authorize: (context: Context) => Response | undefined,
+	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage">,
+) {
+	const app = new Hono();
+	const jobs = new Map<string, AnalysisJob>();
+
+	// Synchronous admission after parsing. The slot belongs to the job,
+	// not to an individual streaming response or a detached browser.
+	function acquireAnalysis(request: ReturnType<typeof parsePortfolioAiRequest>) {
+		const key = JSON.stringify([analyzerDeps?.activeExchange ?? getExchangeType(),
+			{ ...request, symbols: [...request.symbols].sort() }]);
+		const existing = jobs.get(key);
+		if (existing) return existing.listeners.size < MAX_SSE_CLIENTS && !existing.controller.signal.aborted ? existing : null;
+		if (activeAiAnalyses >= MAX_CONCURRENT_AI_ANALYSES) return null;
+		activeAiAnalyses++;
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), MAX_ANALYSIS_MS);
+		const listeners = new Set<QuantListener>();
+		const job: AnalysisJob = {
+			controller, listeners,
+			result: Promise.resolve().then(() => analyzeBoardPortfolio(request, {
+				...analyzerDeps, db, signal: controller.signal,
+				onStage(event) {
+					if (event.stage !== "quant") return;
+					job.quant = event.quant;
+					for (const notify of listeners) notify(event.quant);
+				},
+			})).finally(() => {
+				clearTimeout(timeout);
+				jobs.delete(key);
+				activeAiAnalyses--;
+			}),
+		};
+		// A disconnected client may never reach the await after the SSE handshake.
+		void job.result.catch(() => undefined);
+		jobs.set(key, job);
+		return job;
+	}
+
+	app.get("/meta", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		try {
+			const presets = await loadBoardPresets(db);
+			return c.json({
+				success: true,
+				activeExchange: getExchangeType(),
+				capabilities: getAllExchangeCapabilities(),
+				venueHealth: getVenueHealthSnapshot(),
+				presets,
+				limits: {
+					maxSymbolsPerAnalysis: 8,
+					maxSnapshotClients: MAX_SNAPSHOT_CLIENTS,
+					activeSseClients,
+					maxSseClients: MAX_SSE_CLIENTS,
+				},
+			});
+		} catch (error) {
+			return c.json(
+				{ success: false, message: "读取榜单元数据失败" },
+				500,
+			);
+		}
+	});
+
+	app.get("/snapshot", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		if (activeSnapshotClients >= MAX_SNAPSHOT_CLIENTS) {
+			return c.json({ success: false, message: "榜单请求繁忙，请稍后重试" }, 429);
+		}
+		activeSnapshotClients++;
+		try {
+			const query = parseSnapshotQuery(c);
+			const snapshot = await getMarketBoardSnapshot(query, { db });
+			c.header("Cache-Control", "no-store");
+			c.header("Content-Type", "application/json; charset=utf-8");
+			return c.body('{"success":true,"snapshot":' + serializeBoardSnapshot(snapshot) + "}");
+		} catch (error) {
+			return c.json(
+				{ success: false, message: error instanceof BoardBusyError ? error.message : "读取实时榜单失败" },
+				error instanceof BoardBusyError ? 429 : 503,
+			);
+		} finally {
+			activeSnapshotClients--;
+		}
+	});
+
+	app.get("/stream", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		if (activeSseClients >= MAX_SSE_CLIENTS) {
+			return c.json({ success: false, message: "实时榜单流连接数已达上限，请稍后重试" }, 503);
+		}
+
+		const query = parseSnapshotQuery(c);
+		const reqInterval = Number(c.req.query("intervalSec") ?? (query.scope === "cross" ? 8 : 5));
+		const intervalMs = Math.max(3, Math.min(30, Number.isFinite(reqInterval) ? Math.floor(reqInterval) : 5)) * 1000;
+
+		c.header("X-Accel-Buffering", "no");
+		c.header("Cache-Control", "no-store, no-transform");
+
+		activeSseClients++;
+		return streamSSE(c, async (stream) => {
+			let closed = false;
+			let timer: ReturnType<typeof setInterval> | undefined;
+			let expiry: ReturnType<typeof setTimeout> | undefined;
+			let pushing = false;
+			let finish!: () => void;
+			const done = new Promise<void>((resolve) => {
+				finish = () => {
+					if (closed) return;
+					closed = true;
+					resolve();
+				};
+			});
+
+			stream.onAbort(finish);
+			c.req.raw.signal.addEventListener("abort", finish, { once: true });
+			if (c.req.raw.signal.aborted) finish();
+
+			const pushSnapshot = async () => {
+				if (closed || pushing) return;
+				pushing = true;
+				try {
+					const snapshot = await getMarketBoardSnapshot(query, { db });
+					if (closed) return;
+					await stream.writeSSE({
+						event: "snapshot",
+						data: serializeBoardSnapshot(snapshot),
+						retry: 5000,
+					});
+				} catch (err) {
+					if (!closed) {
+						await stream
+							.writeSSE({
+								event: "error",
+								data: JSON.stringify({
+									message: err instanceof BoardBusyError ? err.message : "实时榜单刷新失败",
+								}),
+							})
+							.catch(finish);
+					}
+				} finally {
+					pushing = false;
+				}
+			};
+
+			try {
+				expiry = setTimeout(finish, SSE_REVALIDATE_MS);
+				void pushSnapshot();
+				timer = setInterval(() => {
+					void pushSnapshot();
+				}, intervalMs);
+				await done;
+			} finally {
+				c.req.raw.signal.removeEventListener("abort", finish);
+				if (timer) clearInterval(timer);
+				if (expiry) clearTimeout(expiry);
+				activeSseClients = Math.max(0, activeSseClients - 1);
+			}
+		});
+	});
+
+	app.get("/presets", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const presets = await loadBoardPresets(db);
+		return c.json({ success: true, presets });
+	});
+
+	app.post("/presets", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		try {
+			const body = await c.req.json();
+			const presets = await saveBoardPreset(db, body);
+			return c.json({ success: true, presets });
+		} catch (error) {
+			return c.json(
+				{ success: false, message: error instanceof Error && error.message === "请输入榜单名称" ? error.message : "保存失败" },
+				400,
+			);
+		}
+	});
+
+	app.delete("/presets/:id", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const id = c.req.param("id");
+		try {
+			const presets = await deleteBoardPreset(db, id);
+			return c.json({ success: true, presets });
+		} catch {
+			return c.json({ success: false, message: "删除失败" }, 500);
+		}
+	});
+
+	app.post("/ai-analyze", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		if (Number(c.req.header("Content-Length")) > 16_384) {
+			return c.json({ success: false, message: "分析请求过大" }, 413);
+		}
+		let request: ReturnType<typeof parsePortfolioAiRequest>;
+		try {
+			request = parsePortfolioAiRequest(await c.req.json());
+		} catch (error) {
+			const message = error instanceof SyntaxError ? "请求体必须为合法 JSON" :
+				error instanceof Error ? error.message : "AI 组合分析失败";
+			return c.json({ success: false, message }, 400);
+		}
+		const signal = c.req.raw.signal;
+		if (signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
+		const job = acquireAnalysis(request);
+		if (!job) return c.json({ success: false, message: "已有 AI 组合分析正在运行，请等待当前分析完成后再试" }, 429);
+		let deliver: QuantListener | undefined;
+		const notify: QuantListener = quant => deliver?.(quant);
+		job.listeners.add(notify);
+		const detach = () => {
+			signal.removeEventListener("abort", detach);
+			if (job.listeners.delete(notify) && !job.listeners.size) job.controller.abort();
+		};
+		signal.addEventListener("abort", detach, { once: true });
+		const wantsStream = c.req.query("stream") === "1" ||
+			(c.req.header("Accept") || "").toLowerCase().includes("text/event-stream");
+		if (!wantsStream) {
+			try {
+				return c.json({ success: true, report: await job.result });
+			} catch {
+				if (signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
+				return c.json({ success: false, message: "AI 组合分析失败" }, 500);
+			} finally {
+				detach();
+			}
+		}
+
+		c.header("X-Accel-Buffering", "no");
+		c.header("Cache-Control", "no-store, no-transform");
+		return streamSSE(c, async (stream) => {
+			stream.onAbort(detach);
+			try {
+				await stream.writeSSE({
+					event: "progress",
+					data: JSON.stringify({ stage: "collecting", message: "正在采集行情与 1H K 线..." }),
+				});
+				if (!job.listeners.has(notify)) return;
+				deliver = quant => {
+					void stream.writeSSE({ event: "quant", data: JSON.stringify({ stage: "quant", quant }) }).catch(detach);
+				};
+				if (job.quant) deliver(job.quant);
+				const report = await job.result;
+				if (job.listeners.has(notify)) {
+					await stream.writeSSE({ event: "complete", data: JSON.stringify({ stage: "complete", report }) });
+				}
+			} catch {
+				if (job.listeners.has(notify)) {
+					await stream.writeSSE({ event: "error", data: JSON.stringify({ message: "AI 组合分析失败" }) }).catch(detach);
+				}
+			} finally {
+				detach();
+			}
+		});
+	});
+
+	app.get("/ai-reports", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const limit = Number(c.req.query("limit") ?? 15);
+		const reports = await listSavedPortfolioReports(db, Number.isFinite(limit) ? limit : 15);
+		return c.json({ success: true, reports });
+	});
+
+	app.get("/ai-reports/:id", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const report = await getSavedPortfolioReport(db, c.req.param("id"));
+		if (!report) return c.json({ success: false, message: "未找到该分析报告" }, 404);
+		return c.json({ success: true, report });
+	});
+
+	app.delete("/ai-reports/:id", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const deleted = await deleteSavedPortfolioReport(db, c.req.param("id"));
+		return c.json({ success: true, deleted });
+	});
+
+	return app;
+}

@@ -1,0 +1,315 @@
+import type { ExchangeCapabilities, SupportedExchange } from "../exchangeCapabilities";
+
+export type MarketBoardExchange = SupportedExchange;
+export type MarketBoardScope = MarketBoardExchange | "cross";
+
+export type SingleBoardCategory =
+	| "gainers"
+	| "losers"
+	| "volume"
+	| "funding_high"
+	| "funding_low"
+	| "funding_abs"
+	| "volatility"
+	| "spread"
+	| "momentum_5m"
+	| "oi"
+	| "new_listing"
+	| "us_equity";
+
+export type CrossBoardCategory = "cross_arb" | "cross_spread";
+
+export type BoardCategory = SingleBoardCategory | CrossBoardCategory;
+
+export type BoardRowTag =
+	| "new_listing"
+	| "high_funding"
+	| "negative_funding"
+	| "high_volatility"
+	| "tight_spread"
+	| "held"
+	| "us_equity"
+	| "settlement_mismatch";
+
+export interface MarketBoardRow {
+	/** Exchange event time, separate from the HTTP refresh time. */
+	bookAt?: number;
+	fundingAt?: number;
+
+	symbol: string;
+	contract: string;
+	exchange: MarketBoardExchange;
+	assetClass: "crypto_perp" | "us_equity";
+	price: number;
+	bid: number | null;
+	ask: number | null;
+	spreadBps: number | null;
+	priceChange5m: number | null;
+	priceChange15m: number | null;
+	priceChange1h: number | null;
+	priceChange24h: number;
+	quoteVolume24h: number;
+	quoteVolumeIsEstimate: boolean;
+	high24h: number | null;
+	low24h: number | null;
+	amplitude24hPct: number | null;
+	rangePos24h: number | null;
+	fundingRate: number | null;
+	fundingIntervalHours: number;
+	fundingDailyPct: number | null;
+	fundingAnnualizedPct: number | null;
+	nextFundingTimeMs: number | null;
+	markPrice: number | null;
+	indexPrice: number | null;
+	basisBps: number | null;
+	openInterestUsd: number | null;
+	oiChange15mPct: number | null;
+	listedAtMs: number | null;
+	listedDays: number | null;
+	sparkline: number[];
+	tags: BoardRowTag[];
+	sectorLabel?: string;
+	quantStrategy?: string | null;
+	quantScore?: number | null;
+	observedAt: number;
+}
+
+export interface CrossVenueLegQuote {
+	exchange: MarketBoardExchange;
+	price: number;
+	bid: number | null;
+	ask: number | null;
+	spreadBps: number | null;
+	fundingRate: number | null;
+	fundingIntervalHours: number;
+	dailyFundingPct: number | null;
+	annualizedFundingPct: number | null;
+	nextFundingTimeMs: number | null;
+	quoteVolume24h: number;
+	openInterestUsd: number | null;
+	basisBps: number | null;
+}
+
+export interface CrossExchangeArbRow {
+	symbol: string;
+	exchangesCount: number;
+	venues: Partial<Record<MarketBoardExchange, CrossVenueLegQuote>>;
+	/** Funding board uses daily rate, spread board uses last trade price. */
+	longExchange: MarketBoardExchange;
+	shortExchange: MarketBoardExchange;
+	longFundingRate: number | null;
+	shortFundingRate: number | null;
+	longIntervalHours: number;
+	shortIntervalHours: number;
+	/** Normalized daily funding spread in percentage points (e.g. 0.12 means +0.12%/day). */
+	dailyFundingSpreadPct: number | null;
+	/** Normalized annualized APR in percentage points (dailyFundingSpreadPct * 365). */
+	annualizedSpreadPct: number | null;
+	/** Executable entry price edge in bps: (shortBid - longAsk) / mid * 10000. Positive = favorable entry basis. */
+	entryPriceSpreadBps: number | null;
+	/** Absolute last-price gap of the selected, eligible pair. */
+	maxPriceSpreadBps: number;
+	highestPriceExchange: MarketBoardExchange;
+	lowestPriceExchange: MarketBoardExchange;
+	/** Signed entry edge, half-spread exit at convergence, and 12 bps assumed fees, floored at zero. */
+	estimatedRoundTripCostBps: number;
+	/** Days of normalized funding spread needed to recover round-trip friction cost. */
+	breakEvenDays: number | null;
+	minLegVolume24h: number;
+	liquidityGrade: "A" | "B" | "C";
+	settlementMismatch: boolean;
+	arbScore: number | null;
+	tags: BoardRowTag[];
+	observedAt: number;
+}
+
+export interface VenueFeedHealth {
+	exchange: MarketBoardExchange;
+	ok: boolean;
+	stale: boolean;
+	coolingDown: boolean;
+	symbolCount: number;
+	fetchedAt: number | null;
+	fundingFetchedAt: number | null;
+	oiFetchedAt: number | null;
+	error: string | null;
+}
+
+export interface MarketBoardQuery {
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	query?: string;
+	minVolume24h?: number;
+	maxSpreadBps?: number;
+	excludeStablecoins?: boolean;
+	limit?: number;
+	sortBy?: string;
+	sortDir?: "asc" | "desc";
+	onlyPositiveArb?: boolean;
+}
+
+export interface MarketBoardSnapshotResponse {
+	observedAt?: number;
+
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	activeExchange: MarketBoardExchange;
+	generatedAt: number;
+	totalMatched: number;
+	rows: MarketBoardRow[];
+	crossRows: CrossExchangeArbRow[];
+	venueHealth: Record<MarketBoardExchange, VenueFeedHealth>;
+	capabilities: Record<MarketBoardExchange, ExchangeCapabilities>;
+	degradedNotice?: string;
+}
+
+export interface MarketBoardPreset {
+	id: string;
+	name: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	minVolume24h: number;
+	maxSpreadBps: number | null;
+	excludeStablecoins: boolean;
+	limit: number;
+	sortBy?: string;
+	sortDir?: "asc" | "desc";
+	createdAt: string;
+}
+
+export type PortfolioAiAnalysisMode = "rank" | "pair" | "parity" | "funding" | "cross_arb";
+
+export interface PortfolioAiAnalysisRequest {
+	assetClass?: "crypto_perp" | "us_equity";
+	symbols: string[];
+	scope: MarketBoardScope;
+	mode: PortfolioAiAnalysisMode;
+	includeHoldings?: boolean;
+	includeMacro?: boolean;
+	customFocus?: string;
+	forceRefresh?: boolean;
+}
+
+export interface QuantSymbolFeaturePack {
+	observedAt: number | null;
+	assetClass: MarketBoardRow["assetClass"];
+	fundingSamples: number;
+
+	symbol: string;
+	exchange: MarketBoardExchange;
+	price: number | null;
+	priceChange24h: number | null;
+	priceChange1h: number | null;
+	priceChange5m: number | null;
+	quoteVolume24h: number | null;
+	spreadBps: number | null;
+	fundingRate: number | null;
+	fundingIntervalHours: number;
+	fundingAnnualizedPct: number | null;
+	fundingCrowdingZ: number | null;
+	fundingMeanPerSettlement: number | null;
+	openInterestUsd: number | null;
+	rsi4h: number | null;
+	rangePos10d: number | null;
+	atr14hPct: number | null;
+	volatilityParityWeightPct: number;
+	vpPosition: string | null;
+	flowBias: string | null;
+	crossArbSummary: {
+		longExchange: MarketBoardExchange;
+		shortExchange: MarketBoardExchange;
+		annualizedSpreadPct: number;
+		breakEvenDays: number | null;
+		entryPriceSpreadBps: number | null;
+		settlementMismatch: boolean;
+	} | null;
+	evidenceId: string;
+}
+
+export interface CorrelationMatrixPayload {
+	hours: number;
+	threshold: number;
+	symbols: string[];
+	matrix: Array<Array<number | null>>;
+	highCorrelationPairs: Array<{ a: string; b: string; correlation: number }>;
+	clusters: string[][];
+}
+
+export interface HoldingOverlapItem {
+	candidateSymbol: string;
+	heldSymbol: string;
+	heldSide: "long" | "short";
+	correlation72h: number | null;
+	highOverlap: boolean;
+}
+
+export interface DeterministicPortfolioQuantReport {
+	snapshotId: string;
+	observedAt: number;
+	scope: MarketBoardScope;
+	activeExchange: MarketBoardExchange;
+	mode: PortfolioAiAnalysisMode;
+	symbols: string[];
+	features: QuantSymbolFeaturePack[];
+	correlation: CorrelationMatrixPayload;
+	holdingsOverlap: {
+		checked: boolean;
+		coverage: "off" | "complete" | "partial" | "unavailable";
+		activeHoldingsCount: number;
+		overlaps: HoldingOverlapItem[];
+		warningCount: number;
+	};
+	macroContext: {
+		optionsSummary: string | null;
+		newsSummary: string | null;
+		newsDirection: string | null;
+	};
+	evidenceIds: string[];
+}
+
+export interface AiPortfolioAllocationItem {
+	symbol: string;
+	role: "core_long" | "core_short" | "hedge_long" | "hedge_short" | "watch" | "avoid";
+	suggestedWeightPct: number;
+	executionStyle: "gtx" | "ioc_protected" | "wait" | "avoid";
+	rationale: string;
+	keyLevelNote: string;
+	venueHint?: string;
+}
+
+export interface AiPortfolioPairIdea {
+	longSymbol: string;
+	shortSymbol: string;
+	longVenue?: string;
+	shortVenue?: string;
+	thesis: string;
+	riskNote: string;
+}
+
+export interface AiPortfolioSynthesis {
+	stance: "bullish" | "bearish" | "neutral" | "cautious" | "market_neutral";
+	headline: string;
+	summary: string;
+	riskAlerts: string[];
+	allocations: AiPortfolioAllocationItem[];
+	pairIdeas: AiPortfolioPairIdea[];
+	evidenceIds: string[];
+}
+
+export interface PortfolioAiAnalysisReport {
+	id: string;
+	createdAt: string;
+	scope: MarketBoardScope;
+	activeExchange: MarketBoardExchange;
+	mode: PortfolioAiAnalysisMode;
+	symbols: string[];
+	quant: DeterministicPortfolioQuantReport;
+	ai: AiPortfolioSynthesis | null;
+	llmStatus: "ok" | "fallback_quant_only";
+	llmFallbackReason?: string;
+	model: string | null;
+	durationMs: number;
+	usage: { inputTokens: number | null; outputTokens: number | null } | null;
+	cached: boolean;
+	disclaimer: string;
+}
