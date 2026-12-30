@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { type Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { quantEnvironment } from "../quant/environment";
 import { getAllExchangeCapabilities } from "../services/exchangeCapabilities";
 import { getExchangeType } from "../services/exchangeClient";
 import {
@@ -11,14 +13,17 @@ import {
 	loadBoardPresets,
 	normalizeBoardCategory,
 	normalizeBoardScope,
+	resolveBoardSelections,
 	saveBoardPreset,
 } from "../services/marketBoards/boardEngine";
+import { parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
 import {
 	analyzeBoardPortfolio,
 	parsePortfolioAiRequest,
 	deleteSavedPortfolioReport,
 	getSavedPortfolioReport,
 	listSavedPortfolioReports,
+	SelectionValidationError,
 	type PortfolioAnalyzerDeps,
 } from "../services/marketBoards/portfolioAnalyzer";
 import { getVenueHealthSnapshot } from "../services/marketBoards/publicFeeds";
@@ -29,6 +34,47 @@ const MAX_SNAPSHOT_CLIENTS = 32;
 const MAX_CONCURRENT_AI_ANALYSES = 2;
 const MAX_ANALYSIS_MS = 90_000;
 const SSE_REVALIDATE_MS = 5 * 60_000;
+const MAX_JSON_BODY_BYTES = 16_384;
+
+function derivePrincipalKey(c: Context): string {
+	const raw = c.req.header("Authorization") || c.req.header("Cookie") || "anon";
+	return createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+class PayloadTooLargeError extends Error {}
+
+async function readBoundedJson(c: Context, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
+	const contentLen = Number(c.req.header("Content-Length"));
+	if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+		throw new PayloadTooLargeError("请求体过大");
+	}
+	const bodyStream = c.req.raw.body;
+	if (!bodyStream) {
+		const text = await c.req.text();
+		if (Buffer.byteLength(text, "utf8") > maxBytes) throw new PayloadTooLargeError("请求体过大");
+		return JSON.parse(text);
+	}
+	const reader = bodyStream.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new PayloadTooLargeError("请求体过大");
+			}
+			chunks.push(value);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	const text = Buffer.concat(chunks.map((ch) => Buffer.from(ch.buffer, ch.byteOffset, ch.byteLength))).toString("utf8");
+	return JSON.parse(text);
+}
 
 let activeSseClients = 0;
 let activeSnapshotClients = 0;
@@ -83,10 +129,15 @@ export function createMarketBoardRoutes(
 	const jobs = new Map<string, AnalysisJob>();
 
 	// Synchronous admission after parsing. The slot belongs to the job,
-	// not to an individual streaming response or a detached browser.
-	function acquireAnalysis(request: ReturnType<typeof parsePortfolioAiRequest>) {
-		const key = JSON.stringify([analyzerDeps?.activeExchange ?? getExchangeType(),
-			{ ...request, symbols: [...request.symbols].sort() }]);
+	// isolated per principal, network, model & preserving exact candidate order & versions.
+	function acquireAnalysis(request: ReturnType<typeof parsePortfolioAiRequest>, principalKey: string) {
+		const key = JSON.stringify([
+			principalKey,
+			quantEnvironment().network,
+			process.env.AI_MODEL_NAME || "",
+			analyzerDeps?.activeExchange ?? getExchangeType(),
+			request,
+		]);
 		const existing = jobs.get(key);
 		if (existing) return existing.listeners.size < MAX_SSE_CLIENTS && !existing.controller.signal.aborted ? existing : null;
 		if (activeAiAnalyses >= MAX_CONCURRENT_AI_ANALYSES) return null;
@@ -97,7 +148,7 @@ export function createMarketBoardRoutes(
 		const job: AnalysisJob = {
 			controller, listeners,
 			result: Promise.resolve().then(() => analyzeBoardPortfolio(request, {
-				...analyzerDeps, db, signal: controller.signal,
+				...analyzerDeps, db, principalKey, signal: controller.signal,
 				onStage(event) {
 					if (event.stage !== "quant") return;
 					job.quant = event.quant;
@@ -251,10 +302,13 @@ export function createMarketBoardRoutes(
 		const denied = authorize(c);
 		if (denied) return denied;
 		try {
-			const body = await c.req.json();
+			const body = (await readBoundedJson(c)) as Parameters<typeof saveBoardPreset>[1];
 			const presets = await saveBoardPreset(db, body);
 			return c.json({ success: true, presets });
 		} catch (error) {
+			if (error instanceof PayloadTooLargeError) {
+				return c.json({ success: false, message: "请求体过大" }, 413);
+			}
 			return c.json(
 				{ success: false, message: error instanceof Error && error.message === "请输入榜单名称" ? error.message : "保存失败" },
 				400,
@@ -274,23 +328,48 @@ export function createMarketBoardRoutes(
 		}
 	});
 
+	app.post("/selections/resolve", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		let req: ReturnType<typeof parseSelectionResolveRequest>;
+		try {
+			req = parseSelectionResolveRequest(await readBoundedJson(c));
+		} catch (error) {
+			if (error instanceof PayloadTooLargeError) {
+				return c.json({ success: false, message: "解析请求过大" }, 413);
+			}
+			const message = error instanceof SyntaxError ? "请求体必须为合法 JSON" :
+				error instanceof Error ? error.message : "候选解析参数无效";
+			return c.json({ success: false, message }, 400);
+		}
+		try {
+			const principalKey = derivePrincipalKey(c);
+			const { response } = await resolveBoardSelections(req, { principalKey });
+			c.header("Cache-Control", "no-store");
+			return c.json({ success: true, ...response });
+		} catch {
+			return c.json({ success: false, message: "候选解析失败，请稍后重试" }, 503);
+		}
+	});
+
 	app.post("/ai-analyze", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
-		if (Number(c.req.header("Content-Length")) > 16_384) {
-			return c.json({ success: false, message: "分析请求过大" }, 413);
-		}
 		let request: ReturnType<typeof parsePortfolioAiRequest>;
 		try {
-			request = parsePortfolioAiRequest(await c.req.json());
+			request = parsePortfolioAiRequest(await readBoundedJson(c));
 		} catch (error) {
+			if (error instanceof PayloadTooLargeError) {
+				return c.json({ success: false, message: "分析请求过大" }, 413);
+			}
 			const message = error instanceof SyntaxError ? "请求体必须为合法 JSON" :
 				error instanceof Error ? error.message : "AI 组合分析失败";
 			return c.json({ success: false, message }, 400);
 		}
 		const signal = c.req.raw.signal;
 		if (signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
-		const job = acquireAnalysis(request);
+		const principalKey = derivePrincipalKey(c);
+		const job = acquireAnalysis(request, principalKey);
 		if (!job) return c.json({ success: false, message: "已有 AI 组合分析正在运行，请等待当前分析完成后再试" }, 429);
 		let deliver: QuantListener | undefined;
 		const notify: QuantListener = quant => deliver?.(quant);
@@ -305,8 +384,11 @@ export function createMarketBoardRoutes(
 		if (!wantsStream) {
 			try {
 				return c.json({ success: true, report: await job.result });
-			} catch {
+			} catch (err) {
 				if (signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
+				if (err instanceof SelectionValidationError) {
+					return c.json({ success: false, message: err.message }, err.status as 400 | 409 | 422);
+				}
 				return c.json({ success: false, message: "AI 组合分析失败" }, 500);
 			} finally {
 				detach();

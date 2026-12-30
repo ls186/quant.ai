@@ -6,6 +6,7 @@ import { createOpenAIClient, readRuntimeLlmConfig } from "../../agents/llmConfig
 import { computeHigherTimeframeExhaustion } from "../../portfolio/snapshot";
 import { inspectProviderRetryAt, providerFailureDelay } from "../../quant/aiProviderCooldown";
 import { correlationSeries, QUANT_CORRELATION_POLICY, type CorrelationSeries } from "../../quant/correlation";
+import { quantEnvironment } from "../../quant/environment";
 import { computeTradeflowFeatures } from "../../quant/tradeflowFeatures";
 import { computeDynamicVolumeProfile } from "../../quant/volumeProfile";
 import { closedRegimeCandles } from "../../utils/closedRegimeCandles";
@@ -16,7 +17,8 @@ import { getExchangeType } from "../exchangeClient";
 import { computeFundingCrowdingStats } from "../fundingCrowdingFilter";
 import { getLatestValidNewsInsightSnapshot } from "../newsInsightService";
 import { readBoardHoldings } from "./holdings";
-import { sharedCrossRows, normalizeBoardScope } from "./boardEngine";
+import { sharedCrossRows, normalizeBoardScope, resolveBoardSelections } from "./boardEngine";
+import { normalizeBoardSymbol } from "./selectionStore";
 import {
 	fetchAllVenuesBoardSnapshots,
 	fetchVenueBoardSnapshot,
@@ -30,6 +32,7 @@ import {
 import type {
 	AiPortfolioSynthesis,
 	CorrelationMatrixPayload,
+	CrossExchangeArbRow,
 	DeterministicPortfolioQuantReport,
 	HoldingOverlapItem,
 	MarketBoardExchange,
@@ -39,6 +42,8 @@ import type {
 	PortfolioAiAnalysisReport,
 	PortfolioAiAnalysisRequest,
 	QuantSymbolFeaturePack,
+	SelectedVsAnalyzedDiff,
+	SelectionResolveItem,
 } from "./types";
 
 const logger = createLogger({ name: "market-boards-ai", level: "info" });
@@ -91,6 +96,7 @@ export interface PortfolioAnalyzerDeps {
 	signal?: AbortSignal;
 	db?: Pick<Client, "execute">;
 	activeExchange?: MarketBoardExchange;
+	principalKey?: string;
 	llmTransport?: PortfolioAiLlmTransport;
 	modelTimeoutMs?: number;
 	candlesReader?: (exchange: MarketBoardExchange, symbol: string) => Promise<any[]>;
@@ -106,6 +112,13 @@ let caches = new WeakMap<object, ReportCache>();
 let boardRetryAt = 0;
 let boardProvider = "";
 class AnalysisUnavailable extends Error {}
+export class SelectionValidationError extends Error {
+	readonly status: number;
+	constructor(message: string, status: 400 | 409 | 422 = 422) {
+		super(message);
+		this.status = status;
+	}
+}
 
 // Detach one abandoned analysis without aborting shared market reads used
 // by other clients. The remaining readers finish under their own timeouts.
@@ -128,26 +141,68 @@ export function clearPortfolioAnalysisCache(): void {
 	caches = new WeakMap();
 }
 
+const ALLOWED_ANALYZE_KEYS = new Set([
+	"assetClass",
+	"symbols",
+	"selectionIds",
+	"manifestVersion",
+	"scope",
+	"mode",
+	"includeHoldings",
+	"includeMacro",
+	"customFocus",
+	"forceRefresh",
+]);
+
 export function parsePortfolioAiRequest(raw: unknown): PortfolioAiAnalysisRequest {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		throw new Error("分析请求必须为 JSON 对象");
 	}
 	const body = raw as Record<string, unknown>;
-	const rawSymbols = Array.isArray(body.symbols) ? body.symbols : [];
+	for (const key of Object.keys(body)) {
+		if (!ALLOWED_ANALYZE_KEYS.has(key)) {
+			throw new Error(`不允许的请求字段: ${key}`);
+		}
+	}
+
+	const selectionIds: string[] = [];
+	const seenIds = new Set<string>();
+	if (body.selectionIds !== undefined) {
+		if (!Array.isArray(body.selectionIds)) {
+			throw new Error("selectionIds 必须为数组");
+		}
+		if (body.selectionIds.length > MAX_SYMBOLS) {
+			throw new Error(`单次组合分析最多支持 ${MAX_SYMBOLS} 个标的`);
+		}
+		for (const rawId of body.selectionIds) {
+			const id = String(rawId || "").trim();
+			if (!/^sel_[a-f0-9]{10,32}$/.test(id)) {
+				throw new Error("包含无效的候选标识格式");
+			}
+			if (seenIds.has(id)) continue;
+			seenIds.add(id);
+			selectionIds.push(id);
+		}
+	}
+
 	const symbols: string[] = [];
 	const seen = new Set<string>();
-	for (const item of rawSymbols) {
-		const sym = String(item || "")
-			.trim()
-			.toUpperCase()
-			.replace(/-USDT-SWAP$/i, "")
-			.replace(/[-_]?USDT$/i, "");
-		if (!sym || !/^[A-Z0-9]{1,20}$/.test(sym) || seen.has(sym)) continue;
-		seen.add(sym);
-		symbols.push(sym);
-		if (symbols.length >= MAX_SYMBOLS) break;
+	if (body.symbols !== undefined) {
+		if (!Array.isArray(body.symbols)) {
+			throw new Error("symbols 必须为数组");
+		}
+		if (body.symbols.length > MAX_SYMBOLS) {
+			throw new Error(`单次组合分析最多支持 ${MAX_SYMBOLS} 个标的`);
+		}
+		for (const item of body.symbols) {
+			const sym = normalizeBoardSymbol(item);
+			if (!sym) throw new Error("包含无效的合约名称格式");
+			if (seen.has(sym)) continue;
+			seen.add(sym);
+			symbols.push(sym);
+		}
 	}
-	if (symbols.length === 0) {
+	if (symbols.length === 0 && selectionIds.length === 0) {
 		throw new Error("请至少选择 1 个有效合约标的进行组合分析");
 	}
 
@@ -159,9 +214,14 @@ export function parsePortfolioAiRequest(raw: unknown): PortfolioAiAnalysisReques
 		throw new Error("美股永续必须选择支持的单一交易所");
 	}
 	const customFocus = typeof body.customFocus === "string" ? body.customFocus.trim().slice(0, 200) : undefined;
+	const manifestVersion = Number.isInteger(Number(body.manifestVersion)) && Number(body.manifestVersion) >= 1
+		? Number(body.manifestVersion)
+		: (selectionIds.length ? 2 : 1);
 
 	return {
 		symbols,
+		...(selectionIds.length ? { selectionIds } : {}),
+		manifestVersion,
 		scope,
 		mode,
 		assetClass,
@@ -584,18 +644,27 @@ export async function analyzeBoardPortfolio(
 	) : [];
 	deps.signal?.throwIfAborted();
 	const activeHoldings = holdings?.slice(0, 12) ?? [];
+	const principalKey = deps.principalKey || "default";
+	const envNetwork = quantEnvironment().network;
+	const modelVersionHint = (await whileConnected(readRuntimeLlmConfig().catch(() => ({ modelName: process.env.AI_MODEL_NAME || "" })), deps.signal)).modelName || "";
 	const owner = deps.db ?? withoutDb;
 	const reportCache: ReportCache = caches.get(owner) ?? new Map();
 	caches.set(owner, reportCache);
+	// Preserve exact candidate order, selectionIds/versions, principal, network, model & holdings version.
 	const cacheKey = createHash("sha256")
 		.update(
 			JSON.stringify({
+				principalKey,
+				network: envNetwork,
+				modelVersion: modelVersionHint,
 				scope: request.scope,
 				assetClass: request.assetClass,
+				manifestVersion: request.manifestVersion ?? 1,
 				holdings,
 				activeExchange,
 				mode: request.mode,
-				symbols: [...request.symbols].sort(),
+				selectionIds: request.selectionIds ?? null,
+				symbols: request.symbols,
 				includeHoldings: request.includeHoldings,
 				includeMacro: request.includeMacro,
 				customFocus: request.customFocus || "",
@@ -618,16 +687,97 @@ export async function analyzeBoardPortfolio(
 	const allVenues = equity ? null : await whileConnected(fetchAllVenuesBoardSnapshots(), deps.signal);
 	const equitySnapshot = equity ? await whileConnected(fetchVenueBoardSnapshot(primaryVenue), deps.signal) : null;
 	deps.signal?.throwIfAborted();
-	const crossArbList = allVenues ? sharedCrossRows(allVenues, { excludeStablecoins: false }) : [];
-	const crossArbBySym = new Map(crossArbList.map(r => [r.symbol, r]));
+
 	const venueRow = (venue: MarketBoardExchange, symbol: string) => {
 		const rows = allVenues ? allVenues[venue].rows : venue === primaryVenue ? equitySnapshot?.equities ?? [] : [];
 		return rows.find(row => row.symbol === symbol && row.assetClass === request.assetClass &&
 			recent(row.observedAt, MAX_QUOTE_AGE_MS));
 	};
+
+	// Resolve locked selectionIds (v2) with ZERO silent leg swaps, reversals, or drops.
+	let resolvedSymbols = [...request.symbols];
+	const lockedCrossBySym = new Map<string, CrossExchangeArbRow>();
+	const lockedRowBySym = new Map<string, MarketBoardRow>();
+	const resolveItemBySym = new Map<string, SelectionResolveItem>();
+	let selectionAudit: DeterministicPortfolioQuantReport["selectionAudit"] | undefined;
+
+	if (request.selectionIds?.length) {
+		const resolved = await resolveBoardSelections(
+			{
+				selectionIds: request.selectionIds,
+				scope: request.scope,
+				assetClass: request.assetClass,
+			},
+			{
+				principalKey,
+				now: Date.now(),
+				allVenues,
+				singleVenueSnapshots: equitySnapshot ? { [primaryVenue]: equitySnapshot } : undefined,
+			},
+		);
+		const orderedSyms: string[] = [];
+		const seenOrdered = new Set<string>();
+		for (let i = 0; i < resolved.response.items.length; i++) {
+			const item = resolved.response.items[i];
+			if (item.status === "selection_expired") {
+				throw new SelectionValidationError("候选快照已过期，请刷新榜单后重新选择。", 409);
+			}
+			if (item.reasonCode === "scope_mismatch" || item.reasonCode === "asset_class_mismatch") {
+				throw new SelectionValidationError(item.reason, 422);
+			}
+			const symKey = item.symbol || request.symbols[i] || item.inputId;
+			if (seenOrdered.has(symKey)) {
+				throw new SelectionValidationError(`单次分析同标的仅允许保留 1 个候选方向: ${symKey}`, 422);
+			}
+			seenOrdered.add(symKey);
+			orderedSyms.push(symKey);
+			resolveItemBySym.set(symKey, item);
+			const directed = item.selectionId ? resolved.directedPairs.get(item.selectionId) : undefined;
+			if (directed) {
+				lockedCrossBySym.set(symKey, directed);
+				const longRow = venueRow(directed.longExchange, directed.symbol);
+				if (longRow) lockedRowBySym.set(symKey, longRow);
+			}
+			const single = item.selectionId ? resolved.singleRows.get(item.selectionId) : undefined;
+			if (single) lockedRowBySym.set(symKey, single);
+		}
+		if (orderedSyms.length) resolvedSymbols = orderedSyms;
+		selectionAudit = {
+			manifestVersion: request.manifestVersion ?? 2,
+			legacyReselected: false,
+			items: resolved.response.items,
+		};
+	} else {
+		const crossArbList = allVenues ? sharedCrossRows(allVenues, { excludeStablecoins: false }) : [];
+		for (const r of crossArbList) lockedCrossBySym.set(r.symbol, r);
+		if (request.scope === "cross") {
+			selectionAudit = {
+				manifestVersion: 1,
+				legacyReselected: true,
+				items: resolvedSymbols.map((sym) => ({
+					inputId: sym,
+					selectionId: null,
+					candidateKey: null,
+					symbol: sym,
+					status: lockedCrossBySym.has(sym) ? "legacy_reselect_required" : "unavailable",
+					reasonCode: lockedCrossBySym.has(sym) ? "legacy_reselect_required" : "unsupported_instrument",
+					reason: lockedCrossBySym.has(sym)
+						? "旧版跨所请求未锁定来源快照，已按当前默认费率规则重筛（不可直接用于执行试算）。"
+						: "当前交易所公开行情中未找到该标的。",
+					original: null,
+					current: null,
+					alternateCandidate: null,
+				})),
+			};
+		}
+	}
+
 	const pickVenueRow = (symbol: string) => {
+		if (request.selectionIds?.length) {
+			return lockedRowBySym.get(symbol);
+		}
 		if (request.scope !== "cross") return venueRow(primaryVenue, symbol);
-		const arb = crossArbBySym.get(symbol);
+		const arb = lockedCrossBySym.get(symbol);
 		if (arb) return venueRow(arb.longExchange, symbol);
 		if (request.mode === "cross_arb") return undefined;
 		const hits = (["binance", "okx", "gate"] as const).map(ex => venueRow(ex, symbol)).filter(Boolean);
@@ -638,7 +788,7 @@ export async function analyzeBoardPortfolio(
 	const readFundingHist = deps.fundingHistoryReader ?? fetchPublicFundingHistory;
 	const candlesBySym = new Map<string, any[]>();
 	const fundingStatsBySym = new Map<string, ReturnType<typeof computeFundingCrowdingStats>>();
-	const candidates = new Map(request.symbols.map(sym => [sym, pickVenueRow(sym)]));
+	const candidates = new Map(resolvedSymbols.map(sym => [sym, pickVenueRow(sym)]));
 	// A slow history or macro read can outlive either leg, even when the
 	// selected venue's own ticker is still valid.
 	const quoteDeadline = (row: MarketBoardRow) => Math.min(
@@ -650,7 +800,7 @@ export async function analyzeBoardPortfolio(
 	const validUntil = new Map<string, number>();
 	for (const [symbol, row] of candidates) {
 		if (!row) continue;
-		const arb = crossArbBySym.get(symbol);
+		const arb = lockedCrossBySym.get(symbol);
 		const legs = arb ? [venueRow(arb.longExchange, symbol), venueRow(arb.shortExchange, symbol)] : [];
 		validUntil.set(symbol, Math.min(quoteDeadline(row), ...legs.map(leg => leg ? quoteDeadline(leg) : 0)));
 	}
@@ -702,10 +852,10 @@ export async function analyzeBoardPortfolio(
 		const series = row && byContract.get(seriesKey(row));
 		if (series) corrSeriesMap.set(sym, series);
 	}
-	const correlation = computeCorrelationMatrix(request.symbols, corrSeriesMap);
+	const correlation = computeCorrelationMatrix(resolvedSymbols, corrSeriesMap);
 
 	// Assemble per-symbol quant features
-	const rawFeatures: Array<Omit<QuantSymbolFeaturePack, "volatilityParityWeightPct">> = request.symbols.map((sym) => {
+	const rawFeatures: Array<Omit<QuantSymbolFeaturePack, "volatilityParityWeightPct">> = resolvedSymbols.map((sym) => {
 		const row = candidates.get(sym);
 		const rawCandles = row ? candlesBySym.get(seriesKey(row)) ?? [] : [];
 		let closedHourly: any[] = [];
@@ -727,13 +877,42 @@ export async function analyzeBoardPortfolio(
 				? computeTradeflowFeatures(closedHourly.slice(-72), 3600, { atr: atrAbs })
 				: { available: false, imbalance: 0, divergence: "none" as const };
 		const crowd = row ? fundingStatsBySym.get(sym) ?? null : null;
-		const arb = row ? crossArbBySym.get(sym) : undefined;
+		const arb = row ? lockedCrossBySym.get(sym) : undefined;
+		const resolvedItem = resolveItemBySym.get(sym);
+		const selectedVsAnalyzed: SelectedVsAnalyzedDiff | null = resolvedItem && resolvedItem.selectionId
+			? {
+				selectionId: resolvedItem.selectionId,
+				candidateKey: resolvedItem.candidateKey || "",
+				status: resolvedItem.status,
+				reasonCode: resolvedItem.reasonCode,
+				selectedAt: resolvedItem.original?.observedAt ?? observedAt,
+				analyzedAt: observedAt,
+				longExchange: resolvedItem.original?.longExchange ?? arb?.longExchange,
+				shortExchange: resolvedItem.original?.shortExchange ?? arb?.shortExchange,
+				selectedPrice: resolvedItem.original?.price ?? null,
+				analyzedPrice: row?.price ?? null,
+				selectedEntrySpreadBps: resolvedItem.original?.entryPriceSpreadBps ?? null,
+				analyzedEntrySpreadBps: arb?.entryPriceSpreadBps ?? null,
+				selectedAnnualizedSpreadPct: resolvedItem.original?.annualizedSpreadPct ?? null,
+				analyzedAnnualizedSpreadPct: arb?.annualizedSpreadPct ?? null,
+				fundingDirectionFlipped: resolvedItem.reasonCode === "funding_direction_reversed",
+				priceDirectionFlipped: resolvedItem.reasonCode === "price_edge_reversed",
+			}
+			: null;
 
 		return {
 			symbol: sym,
 			observedAt: row?.observedAt ?? null,
 			exchange: row?.exchange ?? primaryVenue,
 			assetClass: request.assetClass ?? "crypto_perp",
+			candidateKey: resolvedItem?.candidateKey ?? row?.candidateKey ?? arb?.candidateKey,
+			selectionId: resolvedItem?.selectionId ?? row?.selectionId ?? arb?.selectionId,
+			selectionStatus: resolvedItem?.status ?? (row ? "unchanged" : "unavailable"),
+			selectionReasonCode: resolvedItem?.reasonCode ?? (row ? "ok" : "unsupported_instrument"),
+			selectedVsAnalyzed,
+			instrumentRef: row?.instrumentRef,
+			longInstrumentRef: arb?.longInstrumentRef,
+			shortInstrumentRef: arb?.shortInstrumentRef,
 			price: row?.price ?? null,
 			priceChange24h: row?.priceChange24h ?? null,
 			priceChange1h: row?.priceChange1h ?? null,
@@ -752,7 +931,7 @@ export async function analyzeBoardPortfolio(
 			atr14hPct,
 			vpPosition: summarizeVp(vp),
 			flowBias: summarizeFlow(flow as any),
-			crossArbSummary: arb && arb.annualizedSpreadPct !== null
+			crossArbSummary: arb && (arb.annualizedSpreadPct !== null || arb.entryPriceSpreadBps !== null)
 				? {
 						longExchange: arb.longExchange,
 						shortExchange: arb.shortExchange,
@@ -775,7 +954,7 @@ export async function analyzeBoardPortfolio(
 	// Holdings overlap check
 	const overlaps: HoldingOverlapItem[] = [];
 	if (request.includeHoldings && activeHoldings.length > 0) {
-		for (const sym of request.symbols) {
+		for (const sym of resolvedSymbols) {
 			for (const held of activeHoldings) {
 				const heldRow = venueRow(activeExchange, held.symbol);
 				const same = sym === held.symbol && !!heldRow && !!candidates.get(sym);
@@ -814,7 +993,7 @@ export async function analyzeBoardPortfolio(
 	];
 
 	const snapshotId = createHash("sha256")
-		.update(JSON.stringify({ observedAt, scope: request.scope, symbols: request.symbols, mode: request.mode }))
+		.update(JSON.stringify({ observedAt, scope: request.scope, symbols: resolvedSymbols, selectionIds: request.selectionIds ?? null, mode: request.mode }))
 		.digest("hex")
 		.slice(0, 16);
 
@@ -824,7 +1003,7 @@ export async function analyzeBoardPortfolio(
 		scope: request.scope,
 		activeExchange,
 		mode: request.mode,
-		symbols: request.symbols,
+		symbols: resolvedSymbols,
 		features,
 		correlation,
 		holdingsOverlap: {
@@ -841,6 +1020,7 @@ export async function analyzeBoardPortfolio(
 			newsDirection: latestNews?.direction ?? null,
 		},
 		evidenceIds,
+		...(selectionAudit ? { selectionAudit } : {}),
 	};
 
 	// Immediately notify Stage 1 completion so UI can render quant cards + correlation heatmap!
@@ -942,7 +1122,7 @@ export async function analyzeBoardPortfolio(
 		scope: request.scope,
 		activeExchange,
 		mode: request.mode,
-		symbols: request.symbols,
+		symbols: resolvedSymbols,
 		quant,
 		ai,
 		llmStatus,

@@ -79,6 +79,85 @@
     const VENUE_SHORT = { binance: 'BN', okx: 'OKX', gate: 'GATE' };
     const VENUE_NAME = { binance: 'Binance', okx: 'OKX', gate: 'Gate.io' };
 
+    const SELECTION_STATUS_META = {
+        unchanged: { text: '候选一致', tone: 'ok' },
+        updated: { text: '报价已更新', tone: 'ok' },
+        no_longer_matches: { text: '方向已反转', tone: 'danger' },
+        superseded: { text: '有新候选', tone: 'warn' },
+        unavailable: { text: '腿不可用', tone: 'danger' },
+        selection_expired: { text: '候选快照已过期', tone: 'warn' },
+        legacy_reselect_required: { text: '旧版重筛', tone: 'warn' },
+    };
+
+    /**
+     * Unified symbol normalizer matching backend `normalizeBoardSymbol`.
+     * Preserves verified non-ASCII native symbols (e.g. CJK perp bases) while
+     * rejecting pure-punctuation, `..`, control/HTML/whitespace characters.
+     */
+    function normalizeSymbol(raw) {
+        const cleaned = String(raw || '')
+            .trim()
+            .replace(/-USDT-SWAP$/i, '')
+            .replace(/[-_]?USDT$/i, '')
+            .trim();
+        if (!cleaned) return null;
+        const normalized = cleaned.replace(/[a-z]+/g, (m) => m.toUpperCase());
+        if (Array.from(normalized).length > 24) return null;
+        if (normalized.includes('..')) return null;
+        if (!/^(?=.*[\p{L}\p{N}])[\p{L}\p{N}._-]+$/u.test(normalized)) return null;
+        return normalized;
+    }
+
+    function promoteSelectionsInSession(ids) {
+        const valid = (ids || []).filter((id) => typeof id === 'string' && /^sel_[a-f0-9]{10,32}$/.test(id)).slice(0, MAX_BASKET);
+        if (!valid.length) return;
+        fetch('/api/market-boards/selections/resolve', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+            body: JSON.stringify({ selectionIds: valid }),
+        }).catch(() => {});
+    }
+
+    function hydrateBasketEntries(savedData) {
+        if (Array.isArray(savedData.basketEntries) && savedData.basketEntries.length) {
+            return savedData.basketEntries
+                .map((item) => {
+                    const symbol = normalizeSymbol(item?.symbol);
+                    if (!symbol) return null;
+                    return {
+                        symbol,
+                        candidateKey: item.candidateKey || null,
+                        selectionId: item.selectionId || null,
+                        scope: item.scope || null,
+                        board: item.board || null,
+                        longExchange: item.longExchange || null,
+                        shortExchange: item.shortExchange || null,
+                        legacy: !item.selectionId,
+                    };
+                })
+                .filter(Boolean)
+                .slice(0, MAX_BASKET);
+        }
+        if (Array.isArray(savedData.basket) && savedData.basket.length) {
+            return savedData.basket
+                .map((s) => normalizeSymbol(s))
+                .filter(Boolean)
+                .slice(0, MAX_BASKET)
+                .map((symbol) => ({
+                    symbol,
+                    candidateKey: null,
+                    selectionId: null,
+                    scope: null,
+                    board: null,
+                    longExchange: null,
+                    shortExchange: null,
+                    legacy: true,
+                }));
+        }
+        return [];
+    }
+
     function loadSavedPrefs() {
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
@@ -91,6 +170,7 @@
     }
 
     const saved = loadSavedPrefs();
+    const initialEntries = hydrateBasketEntries(saved);
     const state = {
         initialized: false,
         active: false,
@@ -111,7 +191,8 @@
         presets: [],
         snapshot: null,
         prevPrices: new Map(),
-        basket: Array.isArray(saved.basket) ? saved.basket.slice(0, MAX_BASKET) : [],
+        basketEntries: initialEntries,
+        basket: initialEntries.map((e) => e.symbol),
         aiMode: saved.aiMode || 'rank',
         includeHoldings: true,
         includeMacro: true,
@@ -136,6 +217,7 @@
     };
 
     function persistPrefs() {
+        state.basket = state.basketEntries.map((e) => e.symbol);
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 scope: state.scope,
@@ -146,6 +228,7 @@
                 limit: state.limit,
                 intervalSec: state.intervalSec,
                 basket: state.basket,
+                basketEntries: state.basketEntries,
                 aiMode: state.aiMode,
             }));
         } catch {}
@@ -633,8 +716,12 @@
                 ? `<span class="mb-row-tag" data-tone="warn">${r.fundingIntervalHours}h</span>`
                 : '';
 
-            return `<tr class="${inBasket ? 'is-selected' : ''}${flCls}">
-                <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-readonly-exempt="1" ${inBasket ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
+            const rowKey = r.candidateKey || `single:${r.exchange}:${r.assetClass}:${r.contract || r.symbol}`;
+            const selId = r.selectionId || '';
+            const exactSelected = state.basketEntries.some((e) => e.symbol === r.symbol && (!e.candidateKey || e.candidateKey === rowKey));
+            const diffDirectionInBasket = inBasket && !exactSelected;
+            return `<tr class="${inBasket ? 'is-selected' : ''}${flCls}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}">
+                <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1" ${exactSelected ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
                 <td class="mono text-dim">${idx + 1}</td>
                 <td>
                     <div class="mb-sym-cell">
@@ -655,7 +742,7 @@
                 <td class="mono" style="font-size:11.5px;">${extraCol}</td>
                 <td>
                     <div class="mb-row-actions">
-                        <button type="button" class="mb-mini-btn${inBasket ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-readonly-exempt="1">${esc(inBasket ? t('已入篮') : t('+ 入篮'))}</button>
+                        <button type="button" class="mb-mini-btn${exactSelected ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1">${esc(exactSelected ? t('已入篮') : diffDirectionInBasket ? t('替换入篮') : t('+ 入篮'))}</button>
                         ${localVenue ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-chart="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-readonly-exempt="1" title="${esc(t('跳转查看K线'))}">${esc(t('K线'))}</button>
                         <button type="button" class="mb-mini-btn is-secondary" data-mb-open="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-mb-side="${r.priceChange24h >= 0 ? 'long' : 'short'}" data-readonly-exempt="1" title="${esc(t('预填手动开仓抽屉'))}">${esc(t('开仓'))}</button>` : ''}
                     </div>
@@ -702,8 +789,13 @@
                 ? `<span class="mb-row-tag" data-tone="warn" title="${esc(t('两所资金费率结算周期不同，已按日化归一化，需注意时间错配风险'))}">${esc(t('周期错配'))}</span>`
                 : '';
 
-            return `<tr class="${inBasket ? 'is-selected' : ''}">
-                <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-readonly-exempt="1" ${inBasket ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
+            const rowKey = r.candidateKey || `cross:${r.symbol}:${r.longExchange}->${r.shortExchange}:${state.board}`;
+            const selId = r.selectionId || '';
+            const exactSelected = state.basketEntries.some((e) => e.symbol === r.symbol && (!e.candidateKey || e.candidateKey === rowKey));
+            const diffDirectionInBasket = inBasket && !exactSelected;
+
+            return `<tr class="${inBasket ? 'is-selected' : ''}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}">
+                <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1" ${exactSelected ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
                 <td class="mono text-dim">${idx + 1}</td>
                 <td>
                     <div class="mb-sym-cell">
@@ -737,7 +829,7 @@
                 <td class="mono text-cyan" style="font-weight:700;">${r.arbScore == null ? '--' : r.arbScore.toFixed(1)}</td>
                 <td>
                     <div class="mb-row-actions">
-                        <button type="button" class="mb-mini-btn${inBasket ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-readonly-exempt="1">${esc(inBasket ? t('已入篮') : t('+ 入篮'))}</button>
+                        <button type="button" class="mb-mini-btn${exactSelected ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1">${esc(exactSelected ? t('已入篮') : diffDirectionInBasket ? t('替换入篮') : t('+ 入篮'))}</button>
                         ${r.venues?.[state.activeExchange] ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-chart="${esc(r.symbol)}" data-mb-equity="0" data-readonly-exempt="1">${esc(t('K线'))}</button>` : ''}
                     </div>
                 </td>
@@ -749,29 +841,139 @@
     // BASKET & AI ANALYSIS WORKBENCH
     // =========================================================================
 
-    function toggleSymbolInBasket(rawSym) {
-        const sym = String(rawSym || '').trim().toUpperCase().replace(/-USDT-SWAP$/i, '').replace(/[-_]?USDT$/i, '');
-        if (!sym || !/^[A-Z0-9]{1,20}$/.test(sym)) return;
-        const idx = state.basket.indexOf(sym);
+    function findRowEntryForSymbol(sym, selectionId) {
+        if (!state.snapshot) return null;
+        if (state.scope === 'cross') {
+            const rows = state.snapshot.crossRows || [];
+            const row = (selectionId && rows.find((r) => r.selectionId === selectionId)) || rows.find((r) => r.symbol === sym);
+            if (!row) return null;
+            return {
+                symbol: row.symbol,
+                candidateKey: row.candidateKey || `cross:${row.symbol}:${row.longExchange}->${row.shortExchange}:${state.board}`,
+                selectionId: row.selectionId || null,
+                scope: 'cross',
+                board: row.board || state.board,
+                longExchange: row.longExchange,
+                shortExchange: row.shortExchange,
+                legacy: !row.selectionId,
+            };
+        }
+        const rows = state.snapshot.rows || [];
+        const row = (selectionId && rows.find((r) => r.selectionId === selectionId)) || rows.find((r) => r.symbol === sym);
+        if (!row) return null;
+        return {
+            symbol: row.symbol,
+            candidateKey: row.candidateKey || `single:${row.exchange}:${row.assetClass}:${row.contract || row.symbol}`,
+            selectionId: row.selectionId || null,
+            scope: row.exchange,
+            board: state.board,
+            longExchange: null,
+            shortExchange: null,
+            legacy: !row.selectionId,
+        };
+    }
+
+    function formatEntryDesc(entry) {
+        if (!entry) return '';
+        if (entry.longExchange && entry.shortExchange) {
+            return `${entry.symbol} (${t('多')} ${VENUE_SHORT[entry.longExchange]} / ${t('空')} ${VENUE_SHORT[entry.shortExchange]})`;
+        }
+        if (entry.scope) return `${entry.symbol} (${VENUE_SHORT[entry.scope] || entry.scope})`;
+        return entry.symbol;
+    }
+
+    async function toggleSymbolInBasket(rawSym, opts = {}) {
+        const sym = normalizeSymbol(rawSym);
+        if (!sym) {
+            showToast(t('AI 组合分析篮'), t('不支持该合约名称格式，请从榜单选择有效标的'), 'warning');
+            return;
+        }
+        const matched = findRowEntryForSymbol(sym, opts.selectionId);
+        const nextEntry = matched || {
+            symbol: sym,
+            candidateKey: opts.candidateKey || null,
+            selectionId: opts.selectionId || null,
+            scope: state.scope,
+            board: state.board,
+            longExchange: null,
+            shortExchange: null,
+            legacy: !opts.selectionId,
+        };
+        const idx = state.basketEntries.findIndex((e) => e.symbol === sym);
         if (idx >= 0) {
-            state.basket.splice(idx, 1);
+            const existing = state.basketEntries[idx];
+            if (!opts.forceRemove && existing.candidateKey && nextEntry.candidateKey && existing.candidateKey !== nextEntry.candidateKey) {
+                const confirmed = window.QuantUI?.Modal?.confirm
+                    ? await window.QuantUI.Modal.confirm({
+                        title: t('替换分析篮中的同标候选'),
+                        message: t('分析篮已包含不同方向/交易所组合的同标候选，是否替换？'),
+                        detail: `${t('当前')}: ${formatEntryDesc(existing)}\n${t('替换为')}: ${formatEntryDesc(nextEntry)}`,
+                        confirmText: t('确认替换'),
+                        cancelText: t('保留原候选'),
+                        tone: 'warning',
+                    })
+                    : false;
+                if (!confirmed) {
+                    renderBoardTable();
+                    return;
+                }
+                state.basketEntries[idx] = nextEntry;
+                if (nextEntry.selectionId) promoteSelectionsInSession([nextEntry.selectionId]);
+            } else if (opts.addOnly) {
+                return;
+            } else {
+                state.basketEntries.splice(idx, 1);
+            }
         } else {
-            if (state.basket.length >= MAX_BASKET) {
+            if (state.basketEntries.length >= MAX_BASKET) {
                 showToast(t('AI 组合分析篮'), t('单次组合分析最多支持 {max} 个标的', { max: MAX_BASKET }), 'warning');
                 return;
             }
-            state.basket.push(sym);
+            state.basketEntries.push(nextEntry);
+            if (nextEntry.selectionId) promoteSelectionsInSession([nextEntry.selectionId]);
         }
         persistPrefs();
         renderBasket();
         renderBoardTable();
     }
 
-    function setBasket(symbols, mode) {
-        const uniq = Array.from(new Set(symbols.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))).slice(0, MAX_BASKET);
-        state.basket = uniq;
+    function setBasket(items, mode) {
+        const nextEntries = [];
+        const seen = new Set();
+        for (const item of items || []) {
+            const isObj = item && typeof item === 'object';
+            const sym = normalizeSymbol(isObj ? item.symbol : item);
+            if (!sym || seen.has(sym)) continue;
+            seen.add(sym);
+            const fromRow = isObj
+                ? {
+                    symbol: sym,
+                    candidateKey: item.candidateKey || null,
+                    selectionId: item.selectionId || null,
+                    scope: item.scope || state.scope,
+                    board: item.board || state.board,
+                    longExchange: item.longExchange || null,
+                    shortExchange: item.shortExchange || null,
+                    legacy: !item.selectionId,
+                }
+                : (findRowEntryForSymbol(sym) || {
+                    symbol: sym,
+                    candidateKey: null,
+                    selectionId: null,
+                    scope: state.scope,
+                    board: state.board,
+                    longExchange: null,
+                    shortExchange: null,
+                    legacy: true,
+                });
+            nextEntries.push(fromRow);
+            if (nextEntries.length >= MAX_BASKET) break;
+        }
+        state.basketEntries = nextEntries;
         if (mode) state.aiMode = mode;
         persistPrefs();
+        const lockedIds = nextEntries.map((e) => e.selectionId).filter(Boolean);
+        if (lockedIds.length) promoteSelectionsInSession(lockedIds);
         renderBasket();
         renderModeCards();
         renderBoardTable();
@@ -780,24 +982,33 @@
     function renderBasket() {
         const counter = $('mb-basket-counter');
         const box = $('mb-basket-chips');
-        if (counter) counter.textContent = `${state.basket.length} / ${MAX_BASKET}`;
+        if (counter) counter.textContent = `${state.basketEntries.length} / ${MAX_BASKET}`;
         if (!box) return;
-        if (!state.basket.length) {
+        if (!state.basketEntries.length) {
             box.innerHTML = `<span class="text-dim" style="font-size:12px;">${esc(t('在左侧榜单勾选 1–8 个标的，或点击「一键选 Top3 / 强弱配对」开始组合分析。'))}</span>`;
             return;
         }
-        box.innerHTML = state.basket.map((sym) => `
-            <span class="mb-basket-chip" translate="no">
-                <span>${esc(sym)}</span>
-                <button type="button" data-mb-rm="${esc(sym)}" data-readonly-exempt="1" aria-label="${esc(t('移除'))}">×</button>
-            </span>
-        `).join('');
+        box.innerHTML = state.basketEntries.map((entry) => {
+            const metaTxt = entry.longExchange && entry.shortExchange
+                ? `<span class="mb-chip-meta">${VENUE_SHORT[entry.longExchange]}/${VENUE_SHORT[entry.shortExchange]}</span>`
+                : entry.legacy
+                    ? `<span class="mb-chip-meta is-warn">${esc(t('待重选'))}</span>`
+                    : '';
+            return `
+                <span class="mb-basket-chip" translate="no" data-row-key="${esc(entry.candidateKey || '')}" data-selection-id="${esc(entry.selectionId || '')}">
+                    <span>${esc(entry.symbol)}</span>
+                    ${metaTxt}
+                    <button type="button" data-mb-rm="${esc(entry.symbol)}" data-readonly-exempt="1" aria-label="${esc(t('移除'))}">×</button>
+                </span>
+            `;
+        }).join('');
     }
 
     function syncBasketClass() {
         const nextClass = state.board === 'us_equity' ? 'us_equity' : 'crypto_perp';
         if (state.basketClass !== nextClass) {
             state.basketClass = nextClass;
+            state.basketEntries = [];
             state.basket = [];
             state.analysis?.abort();
             state.historySequence++;
@@ -848,9 +1059,28 @@
         renderAiReport();
         updateRunButtonState();
 
+        const selectionIds = state.basketEntries.map((e) => e.selectionId).filter(Boolean);
+        const unlockedEntries = state.basketEntries.filter((e) => !e.selectionId);
+        // Never silently discard locked selectionIds and downgrade a mixed basket to v1!
+        if (selectionIds.length > 0 && unlockedEntries.length > 0) {
+            showToast(
+                t('AI 组合分析篮'),
+                t('以下标的缺少榜单来源锁定，请从实时榜单重新选择或移除后再分析：{symbols}', {
+                    symbols: unlockedEntries.map((e) => e.symbol).join(', '),
+                }),
+                'warning',
+            );
+            state.aiBusy = false;
+            state.aiStage = state.aiReport ? 'complete' : 'idle';
+            renderAiReport();
+            updateRunButtonState();
+            return;
+        }
+        const allLocked = selectionIds.length === state.basketEntries.length && selectionIds.length > 0;
         const payload = {
             assetClass: state.basketClass,
-            symbols: state.basket,
+            symbols: state.basketEntries.map((e) => e.symbol),
+            ...(allLocked ? { selectionIds, manifestVersion: 2 } : {}),
             scope: state.scope,
             mode: state.aiMode,
             includeHoldings: Boolean($('mb-ai-include-holdings')?.checked),
@@ -1133,17 +1363,35 @@
                 const crossInfo = f.crossArbSummary
                     ? `<span>${esc(t('跨所套利'))}: ${VENUE_SHORT[f.crossArbSummary.longExchange]} ${esc(t('多'))}/${VENUE_SHORT[f.crossArbSummary.shortExchange]} ${esc(t('空'))} APR ${fmtPct(f.crossArbSummary.annualizedSpreadPct, 1)}${f.crossArbSummary.breakEvenDays !== null ? ` (${f.crossArbSummary.breakEvenDays}d)` : ''}</span>`
                     : '';
+                const selMeta = f.selectionStatus && f.selectionStatus !== 'unchanged' ? SELECTION_STATUS_META[f.selectionStatus] : null;
+                const diff = f.selectedVsAnalyzed;
+                const hasCrossDiff = diff && diff.longExchange && diff.shortExchange &&
+                    (diff.selectedEntrySpreadBps != null || diff.selectedAnnualizedSpreadPct != null);
+                const hasSingleDiff = diff && !diff.longExchange && diff.selectedPrice != null;
+                const diffLine = hasCrossDiff
+                    ? `<div class="mb-sel-diff text-dim">
+                        <span>${esc(t('选中时 / 分析时'))}:</span>
+                        <span class="mono" translate="no">${esc(VENUE_SHORT[diff.longExchange])}/${esc(VENUE_SHORT[diff.shortExchange])}${diff.selectedEntrySpreadBps != null ? ` · ${esc(diff.selectedEntrySpreadBps)}→${esc(diff.analyzedEntrySpreadBps ?? '--')}bps` : ''}${diff.selectedAnnualizedSpreadPct != null ? ` · APR ${esc(fmtPct(diff.selectedAnnualizedSpreadPct, 1))}→${esc(fmtPct(diff.analyzedAnnualizedSpreadPct, 1))}` : ''}</span>
+                    </div>`
+                    : hasSingleDiff
+                        ? `<div class="mb-sel-diff text-dim">
+                            <span>${esc(t('选中时 / 分析时'))}:</span>
+                            <span class="mono" translate="no">${esc(fmtPrice(diff.selectedPrice))} → ${esc(fmtPrice(diff.analyzedPrice))}</span>
+                        </div>`
+                        : '';
 
                 return `<div class="mb-alloc-card">
                     <div class="mb-alloc-top">
                         <div class="mb-sym-cell">
                             <strong class="mb-sym-name" translate="no">${esc(f.symbol)}</strong>
                             <span class="mb-row-tag" data-tone="${roleMeta.tone}">${esc(t(roleMeta.text))}</span>
+                            ${selMeta ? `<span class="mb-row-tag" data-tone="${selMeta.tone}">${esc(t(selMeta.text))}</span>` : ''}
                             ${a?.venueHint ? `<span class="mb-row-tag" data-tone="purple" translate="no">${esc(a.venueHint)}</span>` : ''}
                         </div>
                         <span class="mono text-cyan" style="font-weight:700;">${esc(t('建议权重'))} ${Number(weight)}%</span>
                     </div>
                     <div class="mb-weight-track"><div class="mb-weight-fill" style="width:${Math.max(0, Math.min(100, Number(weight) || 0))}%;"></div></div>
+                    ${diffLine}
                     <div class="mb-alloc-kv">
                         <span>${esc(t('现价'))} ${fmtPrice(f.price)}</span>
                         <span>24H ${fmtPct(f.priceChange24h, 2)}</span>
@@ -1518,25 +1766,34 @@
             if (modal) window.QuantUI?.Modal?.closeModalElement?.(modal) || modal.classList.remove('show');
         });
 
-        // Quick basket buttons
+        // Quick basket buttons (capture exact row selectionId + candidateKey)
+        const toBasketItem = (r) => ({
+            symbol: r.symbol,
+            candidateKey: r.candidateKey || null,
+            selectionId: r.selectionId || null,
+            scope: state.scope === 'cross' ? 'cross' : (r.exchange || state.scope),
+            board: r.board || state.board,
+            longExchange: r.longExchange || null,
+            shortExchange: r.shortExchange || null,
+        });
         $('mb-quick-top3')?.addEventListener('click', () => {
             const list = state.scope === 'cross'
-                ? (state.snapshot?.crossRows || []).slice(0, 3).map((r) => r.symbol)
-                : (state.snapshot?.rows || []).slice(0, 3).map((r) => r.symbol);
+                ? (state.snapshot?.crossRows || []).slice(0, 3).map(toBasketItem)
+                : (state.snapshot?.rows || []).slice(0, 3).map(toBasketItem);
             if (!list.length) return;
             setBasket(list, state.scope === 'cross' ? 'cross_arb' : 'rank');
         });
         $('mb-quick-top5')?.addEventListener('click', () => {
             const list = state.scope === 'cross'
-                ? (state.snapshot?.crossRows || []).slice(0, 5).map((r) => r.symbol)
-                : (state.snapshot?.rows || []).slice(0, 5).map((r) => r.symbol);
+                ? (state.snapshot?.crossRows || []).slice(0, 5).map(toBasketItem)
+                : (state.snapshot?.rows || []).slice(0, 5).map(toBasketItem);
             if (!list.length) return;
             setBasket(list, state.scope === 'cross' ? 'cross_arb' : 'parity');
         });
         $('mb-quick-pair')?.addEventListener('click', () => {
             const rows = state.scope === 'cross' ? (state.snapshot?.crossRows || []) : (state.snapshot?.rows || []);
             if (rows.length < 2) return;
-            const picks = [rows[0].symbol, rows[1]?.symbol, rows[rows.length - 1]?.symbol, rows[rows.length - 2]?.symbol].filter(Boolean);
+            const picks = [rows[0], rows[1], rows[rows.length - 1], rows[rows.length - 2]].filter(Boolean).map(toBasketItem);
             setBasket(picks, state.scope === 'cross' ? 'cross_arb' : 'pair');
         });
 
@@ -1557,17 +1814,23 @@
         root.addEventListener('click', (e) => {
             const chk = e.target.closest('.mb-row-chk');
             if (chk) {
-                toggleSymbolInBasket(chk.dataset.sym);
+                void toggleSymbolInBasket(chk.dataset.sym, {
+                    candidateKey: chk.dataset.rowKey || null,
+                    selectionId: chk.dataset.selectionId || null,
+                });
                 return;
             }
             const toggleBtn = e.target.closest('[data-mb-toggle]');
             if (toggleBtn) {
-                toggleSymbolInBasket(toggleBtn.dataset.mbToggle);
+                void toggleSymbolInBasket(toggleBtn.dataset.mbToggle, {
+                    candidateKey: toggleBtn.dataset.rowKey || null,
+                    selectionId: toggleBtn.dataset.selectionId || null,
+                });
                 return;
             }
             const rmBtn = e.target.closest('[data-mb-rm]');
             if (rmBtn) {
-                toggleSymbolInBasket(rmBtn.dataset.mbRm);
+                void toggleSymbolInBasket(rmBtn.dataset.mbRm, { forceRemove: true });
                 return;
             }
             const chartBtn = e.target.closest('[data-mb-chart]');
@@ -1594,22 +1857,27 @@
             }
         });
 
-        // Manual basket add
-        const addFromInput = () => {
+        // Manual basket add (add-only semantics: never removes an already-selected symbol)
+        const addFromInput = async () => {
             const inp = $('mb-basket-add-input');
             if (!inp) return;
             const raw = inp.value.trim();
             if (!raw) return;
+            const seen = new Set();
             for (const piece of raw.split(/[\s,，/]+/)) {
-                if (piece) toggleSymbolInBasket(piece);
+                if (!piece) continue;
+                const key = normalizeSymbol(piece);
+                if (key && seen.has(key)) continue;
+                if (key) seen.add(key);
+                await toggleSymbolInBasket(piece, { addOnly: true });
             }
             inp.value = '';
         };
-        $('mb-basket-add-btn')?.addEventListener('click', addFromInput);
+        $('mb-basket-add-btn')?.addEventListener('click', () => { void addFromInput(); });
         $('mb-basket-add-input')?.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                addFromInput();
+                void addFromInput();
             }
         });
 
@@ -1706,11 +1974,11 @@
 
     function focusSymbol(symbol) {
         ensureInit();
-        const clean = String(symbol || '').trim().toUpperCase().replace(/[-_]?USDT$/i, '');
+        const clean = normalizeSymbol(symbol);
         if (!clean) return;
         state.query = clean;
         if ($('mb-search-input')) $('mb-search-input').value = clean;
-        if (!state.basket.includes(clean)) toggleSymbolInBasket(clean);
+        if (!state.basket.includes(clean)) void toggleSymbolInBasket(clean);
         if (state.active) startStream(true);
     }
 
@@ -1723,6 +1991,7 @@
             scope: state.scope,
             board: state.board,
             basket: [...state.basket],
+            basketEntries: state.basketEntries.map((e) => ({ ...e })),
             aiMode: state.aiMode,
         }),
     };

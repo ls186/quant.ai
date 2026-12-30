@@ -766,6 +766,28 @@
     color: var(--neon-red);
 }
 
+.mb-chip-meta {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: rgba(188, 19, 254, 0.16);
+    color: #e9d5ff;
+}
+
+.mb-chip-meta.is-warn {
+    background: rgba(252, 238, 10, 0.16);
+    color: var(--neon-yellow);
+}
+
+.mb-sel-diff {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+}
+
 .mb-basket-add-row {
     display: flex;
     gap: 6px;

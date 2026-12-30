@@ -29,6 +29,9 @@ const mockCrossSnapshot = {
   crossRows: [
     {
       symbol: 'HYPER', exchangesCount: 2,
+      candidateKey: 'cross:HYPER:okx->binance:cross_arb',
+      selectionId: 'sel_1111111111111111',
+      board: 'cross_arb',
       venues: {
         binance: { exchange: 'binance', price: 1.85, fundingRate: 0.0008, fundingIntervalHours: 4, dailyFundingPct: 0.48, annualizedFundingPct: 175.2, quoteVolume24h: 60000000 },
         okx: { exchange: 'okx', price: 1.845, fundingRate: -0.0002, fundingIntervalHours: 8, dailyFundingPct: -0.06, annualizedFundingPct: -21.9, quoteVolume24h: 45000000 },
@@ -45,6 +48,9 @@ const mockCrossSnapshot = {
     },
     {
       symbol: 'SOL', exchangesCount: 3,
+      candidateKey: 'cross:SOL:gate->okx:cross_arb',
+      selectionId: 'sel_2222222222222222',
+      board: 'cross_arb',
       venues: {
         binance: { exchange: 'binance', price: 210, fundingRate: 0.0001, fundingIntervalHours: 8, dailyFundingPct: 0.03, annualizedFundingPct: 10.95, quoteVolume24h: 900000000 },
         okx: { exchange: 'okx', price: 210.2, fundingRate: 0.0004, fundingIntervalHours: 8, dailyFundingPct: 0.12, annualizedFundingPct: 43.8, quoteVolume24h: 450000000 },
@@ -147,6 +153,7 @@ try {
 
   let staleAccount = false;
   let analyzeCalls = 0;
+  let lastAnalyzeBody = null;
   let deletes = 0;
   let boardRequests = 0;
   const boardAssets = { js: 0, css: 0 };
@@ -174,7 +181,12 @@ try {
     const rows = original.rows.map(row => ({ ...row, exchange: scope, observedAt: Date.now(),
       assetClass: board === 'us_equity' ? 'us_equity' : 'crypto_perp',
       sectorLabel: board === 'us_equity' ? '半导体' : undefined }));
-    return { ...original, scope, board, rows, observedAt: Date.now(), generatedAt: Date.now() };
+    const crossRows = scope === 'cross' && board === 'cross_spread'
+      ? original.crossRows.map(r => r.symbol === 'HYPER'
+        ? { ...r, board: 'cross_spread', longExchange: 'binance', shortExchange: 'okx', candidateKey: 'cross:HYPER:binance->okx:cross_spread', selectionId: 'sel_3333333333333333' }
+        : { ...r, board: 'cross_spread' })
+      : original.crossRows;
+    return { ...original, scope, board, rows, crossRows, observedAt: Date.now(), generatedAt: Date.now() };
   }
   await page.route('**/*', async (route) => {
     const req = route.request();
@@ -223,6 +235,7 @@ try {
     }
     if (url.pathname === '/api/market-boards/ai-analyze') {
       analyzeCalls++;
+      try { lastAnalyzeBody = req.postDataJSON(); } catch { lastAnalyzeBody = null; }
       if (singleMode) {
         return route.fulfill({ json: { success: true, report: singleReport(singleMode) } });
       }
@@ -296,12 +309,31 @@ try {
   await page.click('[data-mb-scope="cross"]');
   await page.waitForFunction(() => document.querySelector('#mb-table-body')?.textContent?.includes('HYPER'));
 
-  // Quick select Top 3 -> run AI portfolio analysis (ensure no global config overlay blocks!)
+  // Quick select Top 3 -> run AI portfolio analysis (ensure selectionIds + manifestVersion=2 sent, no global overlay!)
   await page.click('#mb-quick-top3');
   await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('2'));
   await page.click('#mb-ai-run-btn');
   await page.waitForFunction(() => document.getElementById('mb-ai-report-area')?.textContent?.includes('推荐 SOL'));
   assert.equal(analyzeCalls, 1);
+  assert.deepEqual(lastAnalyzeBody?.selectionIds, ['sel_1111111111111111', 'sel_2222222222222222']);
+  assert.equal(lastAnalyzeBody?.manifestVersion, 2);
+
+  // Verify non-ASCII symbol manual add works consistently (no silent drop!)
+  await page.fill('#mb-basket-add-input', '龙虾');
+  await page.click('#mb-basket-add-btn');
+  await page.waitForFunction(() => document.getElementById('mb-basket-chips')?.textContent?.includes('龙虾'));
+  await page.click('[data-mb-rm="龙虾"]');
+  await page.waitForFunction(() => !document.getElementById('mb-basket-chips')?.textContent?.includes('龙虾'));
+
+  // Verify same-symbol different-direction replacement asks explicit modal confirmation (never silent overwrite)
+  await page.click('[data-mb-board="cross_spread"]');
+  await page.waitForSelector('#mb-table-body [data-selection-id="sel_3333333333333333"]');
+  await page.click('#mb-table-body [data-mb-toggle="HYPER"]');
+  await page.waitForSelector('#quant-ui-confirm-cancel', { state: 'visible' });
+  await page.click('#quant-ui-confirm-cancel');
+  assert.equal(await page.evaluate(() => window.MarketBoards.getState().basketEntries[0].selectionId), 'sel_1111111111111111');
+  await page.click('[data-mb-board="cross_arb"]');
+  await page.waitForSelector('#mb-table-body [data-selection-id="sel_1111111111111111"]');
 
   const overlayHidden = await page.evaluate(() => {
     const ov = document.getElementById('global-overlay');

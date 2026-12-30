@@ -14,6 +14,13 @@ import {
 	recent,
 	type RawVenueSnapshot,
 } from "./publicFeeds";
+import {
+	buildResolveResponse,
+	normalizeBoardSymbol,
+	promoteSelection,
+	registerCrossRowSelection,
+	registerSingleRowSelection,
+} from "./selectionStore";
 import type {
 	BoardCategory,
 	BoardRowTag,
@@ -25,6 +32,10 @@ import type {
 	MarketBoardRow,
 	MarketBoardScope,
 	MarketBoardSnapshotResponse,
+	SelectionResolveItem,
+	SelectionResolveRequest,
+	SelectionResolveResponse,
+	SelectionSnapshotSummary,
 } from "./types";
 
 const PRESETS_CONFIG_KEY = "market_boards:presets";
@@ -91,6 +102,83 @@ function priceGapBps(high: number, low: number) {
 	return round((high - low) * 20_000 / (high + low));
 }
 
+/**
+ * Evaluate an explicitly ordered (long -> short) cross-exchange pair WITHOUT
+ * swapping venues or reversing direction. Used by selection resolution and
+ * portfolio analysis so locked user selections never drift silently.
+ */
+export function evaluateDirectedPair(
+	long: MarketBoardRow,
+	short: MarketBoardRow,
+	priceBoard: boolean,
+	now: number,
+	venues: CrossExchangeArbRow["venues"],
+): CrossExchangeArbRow | null {
+	if (long.exchange === short.exchange || long.symbol !== short.symbol) return null;
+	if (!recent(long.observedAt, MAX_QUOTE_AGE_MS, now) || !recent(short.observedAt, MAX_QUOTE_AGE_MS, now)) return null;
+	if (!recent(long.bookAt ?? long.observedAt, MAX_QUOTE_AGE_MS, now) || !recent(short.bookAt ?? short.observedAt, MAX_QUOTE_AGE_MS, now)) return null;
+	const times = [long.observedAt, short.observedAt, long.bookAt ?? long.observedAt, short.bookAt ?? short.observedAt];
+	if (Math.max(...times) - Math.min(...times) > MAX_LEG_SKEW_MS) return null;
+	if (!Number.isFinite(long.price) || !Number.isFinite(short.price) || long.price <= 0 || short.price <= 0) return null;
+	if (Math.max(long.price, short.price) > 2 * Math.min(long.price, short.price)) return null;
+	if (long.bid === null || long.ask === null || short.bid === null || short.ask === null ||
+		long.spreadBps === null || short.spreadBps === null ||
+		long.bid <= 0 || long.ask < long.bid || short.bid <= 0 || short.ask < short.bid) return null;
+
+	const funded = [long, short].every(r => r.fundingRate !== null && r.fundingDailyPct !== null &&
+		recent(r.fundingAt ?? r.observedAt, MAX_FUNDING_AGE_MS, now) &&
+		(r.nextFundingTimeMs === null || r.nextFundingTimeMs > now));
+	if (!priceBoard && !funded) return null;
+
+	const lower = long.price <= short.price ? long : short;
+	const higher = lower === long ? short : long;
+	const daily = funded ? round(short.fundingDailyPct! - long.fundingDailyPct!, 6) : null;
+	const annual = daily === null ? null : round(daily * 365);
+	const volume = Math.min(long.quoteVolume24h, short.quoteVolume24h);
+	const spread = Math.max(long.spreadBps, short.spreadBps);
+	const entry = priceGapBps(short.bid, long.ask);
+	const cost = round(Math.max(0, 12 + (long.spreadBps + short.spreadBps) / 2 - entry));
+	const days = daily !== null && daily > 0 ? round(cost / (100 * daily)) : null;
+	const mismatch = funded && long.fundingIntervalHours !== short.fundingIntervalHours;
+	const grade = volume >= 50_000_000 && spread <= 4 ? "A" : volume >= 10_000_000 && spread <= 12 ? "B" : "C";
+	const score = annual === null ? null : round(Math.max(0, Math.min(100,
+		Math.min(55, Math.max(0, annual * 0.55)) + (grade === "A" ? 22 : grade === "B" ? 12 : 2) +
+		Math.max(-12, Math.min(15, entry * 0.4)) +
+		(days === null ? 0 : Math.max(0, Math.min(15, (14 - days) * 1.1))) - (mismatch ? 6 : 0)
+	)), 1);
+	const tags: BoardRowTag[] = [];
+	if (mismatch) tags.push("settlement_mismatch");
+	if (spread <= 2) tags.push("tight_spread");
+	return {
+		board: priceBoard ? "cross_spread" : "cross_arb",
+		longInstrumentRef: long.instrumentRef,
+		shortInstrumentRef: short.instrumentRef,
+		symbol: long.symbol,
+		exchangesCount: Object.keys(venues).length,
+		venues,
+		longExchange: long.exchange,
+		shortExchange: short.exchange,
+		longFundingRate: long.fundingRate,
+		shortFundingRate: short.fundingRate,
+		longIntervalHours: long.fundingIntervalHours,
+		shortIntervalHours: short.fundingIntervalHours,
+		dailyFundingSpreadPct: daily,
+		annualizedSpreadPct: annual,
+		entryPriceSpreadBps: entry,
+		maxPriceSpreadBps: priceGapBps(higher.price, lower.price),
+		highestPriceExchange: higher.exchange,
+		lowestPriceExchange: lower.exchange,
+		estimatedRoundTripCostBps: cost,
+		breakEvenDays: days,
+		minLegVolume24h: volume,
+		liquidityGrade: grade,
+		settlementMismatch: mismatch,
+		arbScore: score,
+		tags,
+		observedAt: Math.min(...times),
+	};
+}
+
 function evaluatePair(
 	a: MarketBoardRow, b: MarketBoardRow, priceBoard: boolean, now: number,
 	venues: CrossExchangeArbRow["venues"],
@@ -105,41 +193,10 @@ function evaluatePair(
 	if (!priceBoard && !funded) return null;
 
 	const lower = a.price <= b.price ? a : b;
-	const higher = lower === a ? b : a;
 	const long = priceBoard || a.fundingDailyPct === b.fundingDailyPct ? lower :
 		a.fundingDailyPct! < b.fundingDailyPct! ? a : b;
 	const short = long === a ? b : a;
-	const daily = funded ? round(short.fundingDailyPct! - long.fundingDailyPct!, 6) : null;
-	const annual = daily === null ? null : round(daily * 365);
-	const volume = Math.min(long.quoteVolume24h, short.quoteVolume24h);
-	const spread = Math.max(long.spreadBps!, short.spreadBps!);
-	const entry = priceGapBps(short.bid!, long.ask!);
-	// Entry already crosses both books. Assume exit at equal mid prices,
-	// paying half of each spread again. Fees are illustrative, not account rates.
-	const cost = round(Math.max(0, 12 + (long.spreadBps! + short.spreadBps!) / 2 - entry));
-	const days = daily !== null && daily > 0 ? round(cost / (100 * daily)) : null;
-	const mismatch = funded && long.fundingIntervalHours !== short.fundingIntervalHours;
-	const grade = volume >= 50_000_000 && spread <= 4 ? "A" : volume >= 10_000_000 && spread <= 12 ? "B" : "C";
-	const score = annual === null ? null : round(Math.max(0, Math.min(100,
-		Math.min(55, Math.max(0, annual * 0.55)) + (grade === "A" ? 22 : grade === "B" ? 12 : 2) +
-		Math.max(-12, Math.min(15, entry * 0.4)) +
-		(days === null ? 0 : Math.max(0, Math.min(15, (14 - days) * 1.1))) - (mismatch ? 6 : 0)
-	)), 1);
-	const tags: BoardRowTag[] = [];
-	if (mismatch) tags.push("settlement_mismatch");
-	if (spread <= 2) tags.push("tight_spread");
-	return {
-		symbol: a.symbol, exchangesCount: Object.keys(venues).length, venues,
-		longExchange: long.exchange, shortExchange: short.exchange,
-		longFundingRate: long.fundingRate, shortFundingRate: short.fundingRate,
-		longIntervalHours: long.fundingIntervalHours, shortIntervalHours: short.fundingIntervalHours,
-		dailyFundingSpreadPct: daily, annualizedSpreadPct: annual, entryPriceSpreadBps: entry,
-		maxPriceSpreadBps: priceGapBps(higher.price, lower.price),
-		highestPriceExchange: higher.exchange, lowestPriceExchange: lower.exchange,
-		estimatedRoundTripCostBps: cost, breakEvenDays: days, minLegVolume24h: volume,
-		liquidityGrade: grade, settlementMismatch: mismatch, arbScore: score, tags,
-		observedAt: Math.min(...times),
-	};
+	return evaluateDirectedPair(long, short, priceBoard, now, venues);
 }
 
 function buildPairs(byVenue: VenueRows, priceBoard: boolean) {
@@ -468,9 +525,22 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 		const all = await fetchAllVenuesBoardSnapshots();
 		return cachedView(heldSymbols, query, activeExchange, VENUES.map(v => all[v]), () => {
 			const arbBoard: "cross_arb" | "cross_spread" = board === "cross_spread" ? "cross_spread" : "cross_arb";
-			const allCross = sharedCrossRows(all, { ...query, board: arbBoard, heldSymbols });
+			const effectiveQuery = { ...query, scope: "cross" as const, board: arbBoard };
+			const allCross = sharedCrossRows(all, { ...effectiveQuery, heldSymbols });
 			const sorted = sortCrossExchangeRows(allCross, arbBoard, query.sortBy, query.sortDir);
 			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
+			const now = Date.now();
+			const crossRows = sorted.slice(0, limit).map((row, idx) => {
+				const { candidateKey, selectionId } = registerCrossRowSelection(
+					row,
+					effectiveQuery,
+					idx + 1,
+					row.longInstrumentRef,
+					row.shortInstrumentRef,
+					now,
+				);
+				return { ...row, board: arbBoard, candidateKey, selectionId };
+			});
 			const degradedNotice = VENUES.some(v => !all[v].health.ok || all[v].health.stale)
 				? "部分交易所数据不完整，已排除不可用的报价或指标。"
 				: undefined;
@@ -479,10 +549,10 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 				scope: "cross",
 				board: arbBoard,
 				activeExchange,
-				generatedAt: Date.now(),
+				generatedAt: now,
 				totalMatched: sorted.length,
 				rows: [],
-				crossRows: sorted.slice(0, limit),
+				crossRows,
 				venueHealth: {
 					binance: all.binance.health,
 					okx: all.okx.health,
@@ -516,7 +586,13 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 	return cachedView(heldSymbols, query, activeExchange, [snap], () => {
 		const rows = board === "us_equity" ? snap.equities ?? [] : snap.rows;
 		const held = board === "us_equity" && scope !== activeExchange ? undefined : heldSymbols;
-		const ranked = filterAndRankSingleBoard(rows, { ...query, scope, board }, held);
+		const effectiveQuery: MarketBoardQuery = { ...query, scope, board };
+		const ranked = filterAndRankSingleBoard(rows, effectiveQuery, held);
+		const now = Date.now();
+		const taggedRows = ranked.rows.map((row, idx) => {
+			const { candidateKey, selectionId, instrumentRef } = registerSingleRowSelection(row, effectiveQuery, idx + 1, now);
+			return { ...row, candidateKey, selectionId, instrumentRef };
+		});
 		let degradedNotice: string | undefined;
 		if (!snap.health.ok && !rows.length) {
 			degradedNotice = "公开行情暂时不可用，正在等待重试。";
@@ -534,9 +610,9 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 			scope,
 			board,
 			activeExchange,
-			generatedAt: Date.now(),
+			generatedAt: now,
 			totalMatched: ranked.totalMatched,
-			rows: ranked.rows,
+			rows: taggedRows,
 			crossRows: [],
 			venueHealth: getVenueHealthSnapshot(),
 			capabilities,
@@ -644,4 +720,338 @@ export async function deleteBoardPreset(
 	id: string,
 ): Promise<MarketBoardPreset[]> {
 	return updatePresets(db, current => current.filter(p => p.id !== id));
+}
+
+// ============================================================================
+// SELECTION RESOLUTION (M2.0: ZERO SILENT LEG SWAPS / REVERSALS / DROPS)
+// ============================================================================
+
+export async function resolveBoardSelections(
+	request: SelectionResolveRequest,
+	options: {
+		principalKey?: string;
+		now?: number;
+		allVenues?: Record<MarketBoardExchange, RawVenueSnapshot> | null;
+		singleVenueSnapshots?: Partial<Record<MarketBoardExchange, RawVenueSnapshot>>;
+	} = {},
+): Promise<{ response: SelectionResolveResponse; directedPairs: Map<string, CrossExchangeArbRow>; singleRows: Map<string, MarketBoardRow> }> {
+	const now = options.now ?? Date.now();
+	const principalKey = options.principalKey || "default";
+	const items: SelectionResolveItem[] = [];
+	const directedPairs = new Map<string, CrossExchangeArbRow>();
+	const singleRows = new Map<string, MarketBoardRow>();
+
+	let allVenues = options.allVenues ?? null;
+	const singleCache: Partial<Record<MarketBoardExchange, RawVenueSnapshot>> = { ...(options.singleVenueSnapshots ?? {}) };
+
+	const ensureAllVenues = async () => {
+		if (!allVenues) allVenues = await fetchAllVenuesBoardSnapshots();
+		return allVenues;
+	};
+	const ensureSingleVenue = async (ex: MarketBoardExchange) => {
+		if (allVenues) return allVenues[ex];
+		if (!singleCache[ex]) singleCache[ex] = await fetchVenueBoardSnapshot(ex);
+		return singleCache[ex]!;
+	};
+
+	for (const id of request.selectionIds ?? []) {
+		const record = promoteSelection(id, principalKey, now);
+		if (!record) {
+			items.push({
+				inputId: id,
+				selectionId: id,
+				candidateKey: null,
+				symbol: null,
+				status: "selection_expired",
+				reasonCode: "selection_expired",
+				reason: "该候选来源引用已过期，请刷新榜单后重新对比选择。",
+				original: null,
+				current: null,
+				alternateCandidate: null,
+			});
+			continue;
+		}
+
+		if (request.assetClass && record.assetClass !== request.assetClass) {
+			items.push({
+				inputId: id,
+				selectionId: record.selectionId,
+				candidateKey: record.candidateKey,
+				symbol: record.symbol,
+				status: "unavailable",
+				reasonCode: "asset_class_mismatch",
+				reason: "候选资产类别与当前分析上下文不一致，未静默替换。",
+				original: record.summary,
+				current: null,
+				alternateCandidate: null,
+			});
+			continue;
+		}
+		if (request.scope && record.scope !== request.scope) {
+			items.push({
+				inputId: id,
+				selectionId: record.selectionId,
+				candidateKey: record.candidateKey,
+				symbol: record.symbol,
+				status: "unavailable",
+				reasonCode: "scope_mismatch",
+				reason: "候选所属视图范围与当前请求不一致，未静默替换。",
+				original: record.summary,
+				current: null,
+				alternateCandidate: null,
+			});
+			continue;
+		}
+
+		const matchesRef = (row: MarketBoardRow, ref?: typeof record.instrumentRef) => {
+			if (!ref || !row.instrumentRef) return true;
+			return (
+				row.instrumentRef.nativeInstrumentId === ref.nativeInstrumentId &&
+				row.instrumentRef.unitScale === ref.unitScale &&
+				row.instrumentRef.assetClass === ref.assetClass
+			);
+		};
+
+		if (record.scope === "cross") {
+			const venuesData = await ensureAllVenues();
+			const longEx = record.summary.longExchange!;
+			const shortEx = record.summary.shortExchange!;
+			const board: "cross_arb" | "cross_spread" = record.board === "cross_spread" ? "cross_spread" : "cross_arb";
+			const isPriceBoard = board === "cross_spread";
+
+			const venueRowMap = new Map<MarketBoardExchange, MarketBoardRow>();
+			const venuesQuotes: CrossExchangeArbRow["venues"] = {};
+			for (const ex of VENUES) {
+				const found = venuesData[ex].rows.find(
+					r =>
+						r.symbol === record.symbol &&
+						r.assetClass === "crypto_perp" &&
+						recent(r.observedAt, MAX_QUOTE_AGE_MS, now) &&
+						recent(r.bookAt ?? r.observedAt, MAX_QUOTE_AGE_MS, now),
+				);
+				if (found) {
+					venueRowMap.set(ex, found);
+					venuesQuotes[ex] = legQuote(found);
+				}
+			}
+
+			const longRow = venueRowMap.get(longEx);
+			const shortRow = venueRowMap.get(shortEx);
+			if (
+				!longRow ||
+				!shortRow ||
+				!matchesRef(longRow, record.longInstrumentRef) ||
+				!matchesRef(shortRow, record.shortInstrumentRef)
+			) {
+				items.push({
+					inputId: id,
+					selectionId: record.selectionId,
+					candidateKey: record.candidateKey,
+					symbol: record.symbol,
+					status: "unavailable",
+					reasonCode: "leg_unavailable",
+					reason: `原锁定双腿（多 ${longEx.toUpperCase()} / 空 ${shortEx.toUpperCase()}）行情不可用或合约规格已变更，未自动替换为其他交易所。`,
+					original: record.summary,
+					current: null,
+					alternateCandidate: null,
+				});
+				continue;
+			}
+
+			const directed = evaluateDirectedPair(longRow, shortRow, isPriceBoard, now, venuesQuotes);
+			if (!directed) {
+				items.push({
+					inputId: id,
+					selectionId: record.selectionId,
+					candidateKey: record.candidateKey,
+					symbol: record.symbol,
+					status: "unavailable",
+					reasonCode: "pair_quote_invalid",
+					reason: "原锁定双腿报价过期、资金费缺失或双腿价差异常，当前不可复核。",
+					original: record.summary,
+					current: null,
+					alternateCandidate: null,
+				});
+				continue;
+			}
+
+			directedPairs.set(record.selectionId, { ...directed, candidateKey: record.candidateKey, selectionId: record.selectionId });
+			const currentSummary: SelectionSnapshotSummary = {
+				symbol: directed.symbol,
+				scope: "cross",
+				board,
+				assetClass: "crypto_perp",
+				longExchange: directed.longExchange,
+				shortExchange: directed.shortExchange,
+				entryPriceSpreadBps: directed.entryPriceSpreadBps,
+				maxPriceSpreadBps: directed.maxPriceSpreadBps,
+				dailyFundingSpreadPct: directed.dailyFundingSpreadPct,
+				annualizedSpreadPct: directed.annualizedSpreadPct,
+				minLegVolume24h: directed.minLegVolume24h,
+				liquidityGrade: directed.liquidityGrade,
+				settlementMismatch: directed.settlementMismatch,
+				observedAt: directed.observedAt,
+			};
+
+			// Check if another pair or reversed direction is now top-ranked (offered ONLY as optional alternate).
+			const topAlternates = sharedCrossRows(venuesData, { board, excludeStablecoins: false });
+			const topForSymbol = topAlternates.find(r => r.symbol === record.symbol);
+			let alternateCandidate: SelectionResolveItem["alternateCandidate"] = null;
+			if (topForSymbol && (topForSymbol.longExchange !== longEx || topForSymbol.shortExchange !== shortEx)) {
+				const altReg = registerCrossRowSelection(
+					topForSymbol,
+					{ scope: "cross", board, excludeStablecoins: false },
+					0,
+					topForSymbol.longInstrumentRef,
+					topForSymbol.shortInstrumentRef,
+					now,
+				);
+				alternateCandidate = {
+					selectionId: altReg.selectionId,
+					candidateKey: altReg.candidateKey,
+					summary: {
+						symbol: topForSymbol.symbol,
+						scope: "cross",
+						board,
+						assetClass: "crypto_perp",
+						longExchange: topForSymbol.longExchange,
+						shortExchange: topForSymbol.shortExchange,
+						entryPriceSpreadBps: topForSymbol.entryPriceSpreadBps,
+						maxPriceSpreadBps: topForSymbol.maxPriceSpreadBps,
+						dailyFundingSpreadPct: topForSymbol.dailyFundingSpreadPct,
+						annualizedSpreadPct: topForSymbol.annualizedSpreadPct,
+						minLegVolume24h: topForSymbol.minLegVolume24h,
+						liquidityGrade: topForSymbol.liquidityGrade,
+						settlementMismatch: topForSymbol.settlementMismatch,
+						observedAt: topForSymbol.observedAt,
+					},
+				};
+			}
+
+			const fundingFlipped =
+				!isPriceBoard &&
+				(record.summary.dailyFundingSpreadPct ?? 0) > 0 &&
+				(directed.dailyFundingSpreadPct ?? 0) <= 0;
+			const priceFlipped =
+				isPriceBoard &&
+				(record.summary.entryPriceSpreadBps ?? 0) > 0 &&
+				(directed.entryPriceSpreadBps ?? 0) < 0;
+
+			let status: SelectionResolveItem["status"] = "unchanged";
+			let reasonCode = "ok";
+			let reason = "原锁定双腿与方向一致。";
+			if (fundingFlipped) {
+				status = "no_longer_matches";
+				reasonCode = "funding_direction_reversed";
+				reason = "原锁定方向的资金费率差已转负或归零，保留原腿未自动反向。";
+			} else if (priceFlipped) {
+				status = "no_longer_matches";
+				reasonCode = "price_edge_reversed";
+				reason = "原锁定方向的入场价差已转负，保留原腿未自动反向。";
+			} else if (alternateCandidate) {
+				status = "superseded";
+				reasonCode = "alternate_pair_ranked_higher";
+				reason = "市场出现其他更优组合，已保留原锁定双腿并提供可选新候选。";
+			} else if (
+				directed.observedAt !== record.summary.observedAt ||
+				directed.entryPriceSpreadBps !== record.summary.entryPriceSpreadBps ||
+				directed.annualizedSpreadPct !== record.summary.annualizedSpreadPct
+			) {
+				status = "updated";
+				reasonCode = "market_updated";
+				reason = "原锁定双腿报价已刷新。";
+			}
+
+			items.push({
+				inputId: id,
+				selectionId: record.selectionId,
+				candidateKey: record.candidateKey,
+				symbol: record.symbol,
+				status,
+				reasonCode,
+				reason,
+				original: record.summary,
+				current: currentSummary,
+				alternateCandidate,
+			});
+			continue;
+		}
+
+		// Single-venue selection
+		const venueSnap = await ensureSingleVenue(record.scope);
+		const pool = record.assetClass === "us_equity" ? venueSnap.equities ?? [] : venueSnap.rows;
+		const row = pool.find(
+			r =>
+				r.symbol === record.symbol &&
+				r.assetClass === record.assetClass &&
+				recent(r.observedAt, MAX_QUOTE_AGE_MS, now) &&
+				recent(r.bookAt ?? r.observedAt, MAX_QUOTE_AGE_MS, now) &&
+				matchesRef(r, record.instrumentRef),
+		);
+		if (!row) {
+			items.push({
+				inputId: id,
+				selectionId: record.selectionId,
+				candidateKey: record.candidateKey,
+				symbol: record.symbol,
+				status: "unavailable",
+				reasonCode: "instrument_unavailable",
+				reason: `目标交易所 ${record.scope.toUpperCase()} 当前无该合约新鲜报价。`,
+				original: record.summary,
+				current: null,
+				alternateCandidate: null,
+			});
+			continue;
+		}
+
+		singleRows.set(record.selectionId, { ...row, candidateKey: record.candidateKey, selectionId: record.selectionId });
+		const currentSummary: SelectionSnapshotSummary = {
+			symbol: row.symbol,
+			scope: row.exchange,
+			board: record.board,
+			assetClass: row.assetClass,
+			exchange: row.exchange,
+			price: row.price,
+			fundingRate: row.fundingRate,
+			fundingAnnualizedPct: row.fundingAnnualizedPct,
+			quoteVolume24h: row.quoteVolume24h,
+			spreadBps: row.spreadBps,
+			observedAt: row.observedAt,
+		};
+		const unchanged =
+			row.observedAt === record.summary.observedAt &&
+			row.price === record.summary.price &&
+			row.fundingRate === record.summary.fundingRate;
+		items.push({
+			inputId: id,
+			selectionId: record.selectionId,
+			candidateKey: record.candidateKey,
+			symbol: record.symbol,
+			status: unchanged ? "unchanged" : "updated",
+			reasonCode: unchanged ? "ok" : "market_updated",
+			reason: unchanged ? "候选快照未变化。" : "候选报价已更新。",
+			original: record.summary,
+			current: currentSummary,
+			alternateCandidate: null,
+		});
+	}
+
+	for (const rawSym of request.legacySymbols ?? []) {
+		const sym = normalizeBoardSymbol(rawSym);
+		if (!sym) continue;
+		items.push({
+			inputId: sym,
+			selectionId: null,
+			candidateKey: null,
+			symbol: sym,
+			status: "legacy_reselect_required",
+			reasonCode: "legacy_reselect_required",
+			reason: "旧草稿仅含币种名，请从实时榜单重新选择以锁定目标交易所与方向。",
+			original: null,
+			current: null,
+			alternateCandidate: null,
+		});
+	}
+
+	return { response: buildResolveResponse(items, now), directedPairs, singleRows };
 }

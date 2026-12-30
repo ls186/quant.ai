@@ -31,10 +31,126 @@ export type BoardRowTag =
 	| "us_equity"
 	| "settlement_mismatch";
 
+export interface InstrumentRef {
+	venue: MarketBoardExchange;
+	network: "mainnet" | "testnet";
+	assetClass: "crypto_perp" | "us_equity";
+	nativeInstrumentId: string;
+	underlyingId: string;
+	settleCcy: "USDT";
+	type: "linear_perp";
+	contractVersion: string;
+	unitScale: number;
+}
+
+export type SelectionResolveStatus =
+	| "unchanged"
+	| "updated"
+	| "no_longer_matches"
+	| "unavailable"
+	| "superseded"
+	| "selection_expired"
+	| "legacy_reselect_required";
+
+export interface SelectionSnapshotSummary {
+	symbol: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	assetClass: "crypto_perp" | "us_equity";
+	exchange?: MarketBoardExchange;
+	longExchange?: MarketBoardExchange;
+	shortExchange?: MarketBoardExchange;
+	price?: number | null;
+	entryPriceSpreadBps?: number | null;
+	maxPriceSpreadBps?: number | null;
+	dailyFundingSpreadPct?: number | null;
+	annualizedSpreadPct?: number | null;
+	fundingRate?: number | null;
+	fundingAnnualizedPct?: number | null;
+	minLegVolume24h?: number | null;
+	quoteVolume24h?: number | null;
+	spreadBps?: number | null;
+	liquidityGrade?: "A" | "B" | "C";
+	settlementMismatch?: boolean;
+	observedAt: number;
+	rank?: number;
+}
+
+export interface SelectionRecord {
+	selectionId: string;
+	candidateKey: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	assetClass: "crypto_perp" | "us_equity";
+	symbol: string;
+	filterHash: string;
+	rank: number;
+	selectedAt: number;
+	observedAt: number;
+	instrumentRef?: InstrumentRef;
+	longInstrumentRef?: InstrumentRef;
+	shortInstrumentRef?: InstrumentRef;
+	summary: SelectionSnapshotSummary;
+}
+
+export interface SelectedVsAnalyzedDiff {
+	selectionId: string;
+	candidateKey: string;
+	status: SelectionResolveStatus;
+	reasonCode?: string;
+	selectedAt: number;
+	analyzedAt: number;
+	longExchange?: MarketBoardExchange;
+	shortExchange?: MarketBoardExchange;
+	selectedPrice?: number | null;
+	analyzedPrice?: number | null;
+	selectedEntrySpreadBps?: number | null;
+	analyzedEntrySpreadBps?: number | null;
+	selectedAnnualizedSpreadPct?: number | null;
+	analyzedAnnualizedSpreadPct?: number | null;
+	fundingDirectionFlipped?: boolean;
+	priceDirectionFlipped?: boolean;
+}
+
+export interface SelectionResolveItem {
+	inputId: string;
+	selectionId: string | null;
+	candidateKey: string | null;
+	symbol: string | null;
+	status: SelectionResolveStatus;
+	reasonCode: string;
+	reason: string;
+	original: SelectionSnapshotSummary | null;
+	current: SelectionSnapshotSummary | null;
+	alternateCandidate?: {
+		selectionId: string;
+		candidateKey: string;
+		summary: SelectionSnapshotSummary;
+	} | null;
+}
+
+export interface SelectionResolveRequest {
+	selectionIds?: string[];
+	legacySymbols?: string[];
+	scope?: MarketBoardScope;
+	board?: BoardCategory;
+	assetClass?: "crypto_perp" | "us_equity";
+}
+
+export interface SelectionResolveResponse {
+	requestId: string;
+	contractVersion: number;
+	asOf: number;
+	items: SelectionResolveItem[];
+}
+
 export interface MarketBoardRow {
 	/** Exchange event time, separate from the HTTP refresh time. */
 	bookAt?: number;
 	fundingAt?: number;
+	candidateKey?: string;
+	selectionId?: string;
+	instrumentRef?: InstrumentRef;
 
 	symbol: string;
 	contract: string;
@@ -91,6 +207,11 @@ export interface CrossVenueLegQuote {
 }
 
 export interface CrossExchangeArbRow {
+	candidateKey?: string;
+	selectionId?: string;
+	board?: CrossBoardCategory;
+	longInstrumentRef?: InstrumentRef;
+	shortInstrumentRef?: InstrumentRef;
 	symbol: string;
 	exchangesCount: number;
 	venues: Partial<Record<MarketBoardExchange, CrossVenueLegQuote>>;
@@ -182,6 +303,9 @@ export type PortfolioAiAnalysisMode = "rank" | "pair" | "parity" | "funding" | "
 export interface PortfolioAiAnalysisRequest {
 	assetClass?: "crypto_perp" | "us_equity";
 	symbols: string[];
+	selectionIds?: string[];
+	manifestVersion?: number;
+	principalKey?: string;
 	scope: MarketBoardScope;
 	mode: PortfolioAiAnalysisMode;
 	includeHoldings?: boolean;
@@ -194,6 +318,14 @@ export interface QuantSymbolFeaturePack {
 	observedAt: number | null;
 	assetClass: MarketBoardRow["assetClass"];
 	fundingSamples: number;
+	candidateKey?: string;
+	selectionId?: string;
+	selectionStatus?: SelectionResolveStatus;
+	selectionReasonCode?: string;
+	selectedVsAnalyzed?: SelectedVsAnalyzedDiff | null;
+	instrumentRef?: InstrumentRef;
+	longInstrumentRef?: InstrumentRef;
+	shortInstrumentRef?: InstrumentRef;
 
 	symbol: string;
 	exchange: MarketBoardExchange;
@@ -218,7 +350,7 @@ export interface QuantSymbolFeaturePack {
 	crossArbSummary: {
 		longExchange: MarketBoardExchange;
 		shortExchange: MarketBoardExchange;
-		annualizedSpreadPct: number;
+		annualizedSpreadPct: number | null;
 		breakEvenDays: number | null;
 		entryPriceSpreadBps: number | null;
 		settlementMismatch: boolean;
@@ -265,6 +397,11 @@ export interface DeterministicPortfolioQuantReport {
 		newsDirection: string | null;
 	};
 	evidenceIds: string[];
+	selectionAudit?: {
+		manifestVersion: number;
+		legacyReselected: boolean;
+		items: SelectionResolveItem[];
+	};
 }
 
 export interface AiPortfolioAllocationItem {
@@ -294,6 +431,11 @@ export interface AiPortfolioSynthesis {
 	allocations: AiPortfolioAllocationItem[];
 	pairIdeas: AiPortfolioPairIdea[];
 	evidenceIds: string[];
+	selectionAudit?: {
+		manifestVersion: number;
+		legacyReselected: boolean;
+		items: SelectionResolveItem[];
+	};
 }
 
 export interface PortfolioAiAnalysisReport {

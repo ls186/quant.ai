@@ -14,6 +14,7 @@ import { getOkxRestBaseUrl, getOkxRestFallbackBaseUrls } from "../okxEndpointCon
 import { okxFetch } from "../okxHttpFetch";
 import type { FundingRateHistoryPoint } from "../exchangeClient";
 import { quoteTurnover } from "../../scanner/utils/liquidityEvidence";
+import { buildInstrumentRef } from "./selectionStore";
 import type { MarketBoardExchange, MarketBoardRow, VenueFeedHealth } from "./types";
 
 const BINANCE_PUBLIC_BASE = "https://fapi.binance.com";
@@ -502,6 +503,13 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 				contract: meta.equity ? rawSym : base + "_USDT",
 				exchange: "binance",
 				assetClass: meta.equity ? "us_equity" : "crypto_perp",
+				instrumentRef: buildInstrumentRef({
+					venue: "binance",
+					assetClass: meta.equity ? "us_equity" : "crypto_perp",
+					nativeInstrumentId: rawSym,
+					underlyingId: base,
+					unitScale: 1,
+				}),
 				sectorLabel: meta.equity ? getUsEquitySector(rawSym).label : undefined,
 				price,
 				bid,
@@ -615,7 +623,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 		const previous = normalized.get("okx");
 		if (previous?.key === version && previous.expiresAt > now) return previous.snapshot;
 
-		const metaMap = new Map<string, { listedAtMs: number | null }>();
+		const metaMap = new Map<string, { listedAtMs: number | null; unitScale: number }>();
 		const instRows = Array.isArray(instRes.value?.data) ? instRes.value.data : [];
 		for (const inst of instRows) {
 			const instId = String(inst?.instId || "").toUpperCase();
@@ -625,7 +633,8 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				inst.settleCcy !== "USDT" || inst.ctValCcy !== base || inst.uly !== base + "-USDT" ||
 				!shouldIncludeInScannerUniverse(base) || !cryptoContractKind(inst, "okx", base)) continue;
 			const listTime = num(inst.listTime);
-			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null });
+			const ctVal = num(inst.ctVal);
+			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null, unitScale: ctVal && ctVal > 0 ? ctVal : 1 });
 		}
 
 		const oiMap = new Map<string, number>();
@@ -715,6 +724,13 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				contract: `${base}_USDT`,
 				exchange: "okx",
 				assetClass: "crypto_perp",
+				instrumentRef: buildInstrumentRef({
+					venue: "okx",
+					assetClass: "crypto_perp",
+					nativeInstrumentId: instId,
+					underlyingId: base,
+					unitScale: meta.unitScale,
+				}),
 				price,
 				bid,
 				ask,
@@ -873,6 +889,13 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 				contract,
 				exchange: "gate",
 				assetClass: "crypto_perp",
+				instrumentRef: buildInstrumentRef({
+					venue: "gate",
+					assetClass: "crypto_perp",
+					nativeInstrumentId: contract,
+					underlyingId: base,
+					unitScale: meta.quantoMultiplier,
+				}),
 				price,
 				bid,
 				ask,
@@ -1112,10 +1135,13 @@ export async function fetchPublicFundingHistory(
 					"funding",
 				);
 				const rows = Array.isArray(json?.data) ? json.data : [];
-				return rows.map((r: any) => ({
-					t: Number(r.fundingTime),
-					r: Number(r.realizedRate || r.fundingRate),
-				}));
+				return rows
+					.map((r: any): { t: number; r: number } | null => {
+						const realized = num(r?.realizedRate);
+						const t = num(r?.fundingTime);
+						return realized !== null && t !== null ? { t, r: realized } : null;
+					})
+					.filter((item: { t: number; r: number } | null): item is { t: number; r: number } => item !== null);
 			}
 			const baseUrl = gatePublicRestBaseUrl(false);
 			const rows = await fetchPublicJson(

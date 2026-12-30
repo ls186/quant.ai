@@ -13,10 +13,12 @@ import {
 	filterAndRankSingleBoard,
 	getMarketBoardSnapshot,
 	loadBoardPresets,
+	resolveBoardSelections,
 	saveBoardPreset,
 	sortCrossExchangeRows,
 	serializeBoardSnapshot,
 } from "../../src/services/marketBoards/boardEngine";
+import { clearSelectionStore, normalizeBoardSymbol } from "../../src/services/marketBoards/selectionStore";
 import {
 	analyzeBoardPortfolio,
 	clearPortfolioAnalysisCache,
@@ -767,10 +769,42 @@ async function run() {
 	assert.equal(loadedReport?.id, report.id);
 
 	const cachedHit = await analyzeBoardPortfolio(
-		{ symbols: ["HYPER", "SOL"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
+		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
 		{ db, activeExchange: "binance", now: () => now + 5_000 },
 	);
-	assert.equal(cachedHit.cached, true, "reordered identical basket within 60s must hit cache");
+	assert.equal(cachedHit.cached, true, "identical ordered basket within 60s must hit cache");
+
+	// Reordered basket or different principal must NOT falsely hit another cache entry.
+	const reorderedMiss = await analyzeBoardPortfolio(
+		{ symbols: ["HYPER", "SOL"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
+		{
+			db,
+			activeExchange: "binance",
+			now: () => now + 5_000,
+			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => {
+				throw new Error("simulated miss");
+			},
+		},
+	);
+	assert.equal(reorderedMiss.cached, false, "reordered basket must not falsely hit cache");
+
+	const otherPrincipalMiss = await analyzeBoardPortfolio(
+		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
+		{
+			db,
+			activeExchange: "binance",
+			principalKey: "principal-B",
+			now: () => now + 5_000,
+			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => {
+				throw new Error("simulated miss");
+			},
+		},
+	);
+	assert.equal(otherPrincipalMiss.cached, false, "different principal must not hit another user's cache");
 
 	// Graceful LLM fallback test
 	const fallbackReport = await analyzeBoardPortfolio(
@@ -862,12 +896,293 @@ async function run() {
 	assert.equal(burst.filter(r => r.status === 200).length, 32);
 	await verifyAnalysisGuards(db, now, candlesMap);
 	await verifyAnalysisExpiry(venueSnapshots);
+	await verifySelectionConsistencyM20(db, now, candlesMap, fundingHist);
 	await verifyMacroIsolation();
 	await verifyPublicQuota();
 	db.close();
 	quantDb.close();
 	setMarketBoardTestOverrides(undefined);
 	console.log("PASS marketBoards.test.ts");
+}
+
+async function verifySelectionConsistencyM20(
+	db: Pick<ReturnType<typeof createClient>, "execute">,
+	now: number,
+	candlesMap: Record<string, any[]>,
+	fundingHist: any[],
+) {
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+
+	// Construct fixed 3-venue snapshot where:
+	// - On cross_spread (with 20M/5bps filter), DRIFT selects long=binance (100.0) / short=gate (100.6)
+	//   while OKX has higher price (101.2) but fails 5bps spread filter (spread=15bps)
+	//   and on cross_arb (funding), DRIFT prefers long=gate (-0.0005) / short=binance (+0.0008) (REVERSED!).
+	// - Non-ASCII native symbol "龙虾" exists on Binance & Gate.
+	let driftFundingFlipped = false;
+	const liveNow = Date.now();
+	const makeVenues = (): Record<MarketBoardExchange, RawVenueSnapshot> => ({
+		binance: {
+			exchange: "binance",
+			rows: [
+				makeRow({
+					symbol: "DRIFT", exchange: "binance", price: 100.0, bid: 99.99, ask: 100.01, spreadBps: 2.0,
+					quoteVolume24h: 80_000_000, fundingRate: driftFundingFlipped ? -0.0006 : 0.0008, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "龙虾", exchange: "binance", price: 2.0, bid: 1.999, ask: 2.001, spreadBps: 10.0,
+					quoteVolume24h: 35_000_000, fundingRate: 0.0005, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: null, error: null },
+		},
+		okx: {
+			exchange: "okx",
+			rows: [
+				makeRow({
+					symbol: "DRIFT", exchange: "okx", price: 101.2, bid: 101.12, ask: 101.28, spreadBps: 15.8,
+					quoteVolume24h: 5_000_000, fundingRate: 0.0001, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 1, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+		gate: {
+			exchange: "gate",
+			rows: [
+				makeRow({
+					symbol: "DRIFT", exchange: "gate", price: 100.6, bid: 100.59, ask: 100.61, spreadBps: 2.0,
+					quoteVolume24h: 70_000_000, fundingRate: driftFundingFlipped ? 0.0007 : -0.0005, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "龙虾", exchange: "gate", price: 2.02, bid: 2.018, ask: 2.022, spreadBps: 19.8,
+					quoteVolume24h: 25_000_000, fundingRate: -0.0003, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+	});
+
+	setMarketBoardTestOverrides({ snapshot: async (ex) => makeVenues()[ex] });
+
+	// 1. Filtered cross_spread selects DRIFT as long=binance / short=gate (NOT okx, NOT reversed funding legs)
+	const spreadSnap = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_spread", minVolume24h: 20_000_000, maxSpreadBps: 5, excludeStablecoins: true, limit: 30 },
+		{ db, activeExchange: "binance" },
+	);
+	const driftSpread = spreadSnap.crossRows.find(r => r.symbol === "DRIFT");
+	assert.ok(driftSpread?.selectionId, "cross_spread row must carry selectionId");
+	assert.equal(driftSpread!.longExchange, "binance");
+	assert.equal(driftSpread!.shortExchange, "gate");
+
+	// 2. Unfiltered cross_arb selects DRIFT in REVERSED direction (long=gate / short=binance) AND includes 龙虾
+	const arbSnap = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_arb", excludeStablecoins: true, limit: 30 },
+		{ db, activeExchange: "binance" },
+	);
+	const driftArb = arbSnap.crossRows.find(r => r.symbol === "DRIFT");
+	const lobsterArb = arbSnap.crossRows.find(r => r.symbol === "龙虾");
+	assert.ok(driftArb?.selectionId && lobsterArb?.selectionId);
+	assert.equal(driftArb!.longExchange, "gate");
+	assert.equal(driftArb!.shortExchange, "binance");
+	assert.notEqual(driftSpread!.candidateKey, driftArb!.candidateKey, "reversed direction must produce distinct candidateKey");
+	assert.equal(normalizeBoardSymbol("龙虾_USDT"), "龙虾");
+
+	// 3. Analyzing the cross_spread selectionId MUST preserve long=binance / short=gate (ZERO silent swap/reversal!)
+	const spreadReport = await analyzeBoardPortfolio(
+		{
+			symbols: ["DRIFT"],
+			selectionIds: [driftSpread!.selectionId!],
+			manifestVersion: 2,
+			scope: "cross",
+			mode: "cross_arb",
+			includeHoldings: false,
+			includeMacro: false,
+		},
+		{
+			db,
+			activeExchange: "binance",
+			principalKey: "user-1",
+			now: () => now,
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({
+				model: "mock-m20",
+				text: JSON.stringify({
+					stance: "market_neutral",
+					headline: "DRIFT 价差组合核验",
+					summary: "锁定 Binance 多 / Gate 空方向一致。",
+					riskAlerts: ["注意双腿基差变化"],
+					allocations: [
+						{ symbol: "DRIFT", role: "hedge_long", suggestedWeightPct: 50, executionStyle: "gtx", rationale: "保持原锁定方向", keyLevelNote: "100.0/100.6", venueHint: "多Binance/空Gate" },
+					],
+					pairIdeas: [
+						{ longSymbol: "DRIFT", shortSymbol: "DRIFT", longVenue: "Binance", shortVenue: "Gate", thesis: "保持原腿", riskNote: "价差收敛" },
+					],
+					evidenceIds: ["sym-DRIFT"],
+				}),
+			}),
+		},
+	);
+	assert.equal(spreadReport.llmStatus, "ok");
+	assert.equal(spreadReport.quant.features[0].crossArbSummary?.longExchange, "binance", "must keep locked longExchange=binance");
+	assert.equal(spreadReport.quant.features[0].crossArbSummary?.shortExchange, "gate", "must keep locked shortExchange=gate");
+	assert.equal(spreadReport.quant.selectionAudit?.legacyReselected, false);
+
+	// 4. Analyzing non-ASCII native symbol 龙虾 must NOT drop it silently!
+	const lobsterReport = await analyzeBoardPortfolio(
+		{
+			symbols: ["龙虾"],
+			selectionIds: [lobsterArb!.selectionId!],
+			manifestVersion: 2,
+			scope: "cross",
+			mode: "cross_arb",
+			includeHoldings: false,
+			includeMacro: false,
+		},
+		{
+			db,
+			activeExchange: "binance",
+			principalKey: "user-1",
+			now: () => now,
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => { throw new Error("skip llm"); },
+		},
+	);
+	assert.deepEqual(lobsterReport.symbols, ["龙虾"]);
+	assert.equal(lobsterReport.quant.features[0].symbol, "龙虾");
+	assert.equal(lobsterReport.quant.features[0].crossArbSummary?.longExchange, "gate");
+	assert.equal(lobsterReport.quant.features[0].crossArbSummary?.shortExchange, "binance");
+
+	// 5. Funding direction flips after selection -> resolve MUST keep original legs + flag no_longer_matches + offer alternate
+	driftFundingFlipped = true;
+	const flippedResolve = await resolveBoardSelections(
+		{ selectionIds: [driftArb!.selectionId!], scope: "cross" },
+		{ principalKey: "user-1", now: liveNow },
+	);
+	const flippedItem = flippedResolve.response.items[0];
+	assert.equal(flippedItem.status, "no_longer_matches");
+	assert.equal(flippedItem.reasonCode, "funding_direction_reversed");
+	assert.equal(flippedItem.current?.longExchange, "gate", "original locked long leg must NOT auto-flip");
+	assert.equal(flippedItem.current?.shortExchange, "binance", "original locked short leg must NOT auto-flip");
+	assert.equal(flippedItem.alternateCandidate?.summary.longExchange, "binance", "alternate direction offered explicitly");
+
+	// 6. HTTP route /selections/resolve + forged field rejection + 413 actual byte limit + expired selectionId
+	const routeApp = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance", candlesReader: async () => candlesMap.SOL, fundingHistoryReader: async () => fundingHist },
+	);
+	const forgedRes = await routeApp.request("/selections/resolve", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ selectionIds: [driftArb!.selectionId!], price: 99999 }),
+	});
+	assert.equal(forgedRes.status, 400, "client-forged price must be rejected");
+
+	const forgedCaseRes = await routeApp.request("/selections/resolve", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ selectionIds: [driftArb!.selectionId!], PrincipalKey: "hijack" }),
+	});
+	assert.equal(forgedCaseRes.status, 400, "unknown/case-varied fields must be rejected by strict allowlist");
+
+	// Pure-punctuation symbol rejected; valid Unicode preserved
+	assert.equal(normalizeBoardSymbol("___"), null);
+	assert.equal(normalizeBoardSymbol(".."), null);
+	assert.equal(normalizeBoardSymbol("BTC..ETH"), null);
+
+	// Duplicate-symbol selectionIds with conflicting directions must be explicitly rejected (never silently dropped)
+	const dupRes = await routeApp.request("/ai-analyze", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			symbols: ["DRIFT"],
+			selectionIds: [driftSpread!.selectionId!, driftArb!.selectionId!],
+			scope: "cross",
+			mode: "cross_arb",
+		}),
+	});
+	assert.equal(dupRes.status, 422, "duplicate-symbol conflicting selectionIds must return 422");
+
+	// Scope mismatch on selectionId must not silently cross-resolve
+	const scopeMismatchRes = await routeApp.request("/selections/resolve", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ selectionIds: [driftSpread!.selectionId!], scope: "binance", assetClass: "us_equity" }),
+	});
+	assert.equal(scopeMismatchRes.status, 200);
+	const scopeMismatchJson = (await scopeMismatchRes.json()) as any;
+	assert.equal(scopeMismatchJson.items[0].status, "unavailable");
+	assert.equal(scopeMismatchJson.items[0].reasonCode, "asset_class_mismatch");
+
+	// Route-level multi-principal concurrent isolation: two tokens running concurrently must NOT share job or cache
+	let concurrentCalls = 0;
+	const multiPrincipalApp = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => {
+				concurrentCalls++;
+				await new Promise((r) => setTimeout(r, 40));
+				return {
+					model: "mock-iso",
+					text: JSON.stringify({
+						stance: "neutral",
+						headline: "多主体并发隔离",
+						summary: "隔离校验通过。",
+						riskAlerts: ["无"],
+						allocations: [{ symbol: "DRIFT", role: "watch", suggestedWeightPct: 0, executionStyle: "wait", rationale: "观察", keyLevelNote: "100" }],
+						evidenceIds: ["sym-DRIFT"],
+					}),
+				};
+			},
+		},
+	);
+	const [pa, pb] = await Promise.all([
+		multiPrincipalApp.request("/ai-analyze", {
+			method: "POST",
+			headers: { Authorization: "Bearer user-alpha", "Content-Type": "application/json" },
+			body: JSON.stringify({ symbols: ["DRIFT"], selectionIds: [driftSpread!.selectionId!], scope: "cross", mode: "cross_arb", includeHoldings: false, includeMacro: false }),
+		}),
+		multiPrincipalApp.request("/ai-analyze", {
+			method: "POST",
+			headers: { Authorization: "Bearer user-beta", "Content-Type": "application/json" },
+			body: JSON.stringify({ symbols: ["DRIFT"], selectionIds: [driftSpread!.selectionId!], scope: "cross", mode: "cross_arb", includeHoldings: false, includeMacro: false }),
+		}),
+	]);
+	assert.equal(pa.status, 200);
+	assert.equal(pb.status, 200);
+	assert.equal(concurrentCalls, 2, "two distinct principals must not share in-flight analysis jobs");
+
+	const expiredRes = await routeApp.request("/selections/resolve", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ selectionIds: ["sel_deadbeef00001111"] }),
+	});
+	assert.equal(expiredRes.status, 200);
+	const expiredJson = (await expiredRes.json()) as any;
+	assert.equal(expiredJson.items[0].status, "selection_expired");
+
+	const hugeRes = await routeApp.request("/selections/resolve", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ selectionIds: ["sel_deadbeef00001111"], pad: "x".repeat(20_000) }),
+	});
+	assert.equal(hugeRes.status, 413, "oversized body must return 413 even without Content-Length");
+
+	const hugePresetRes = await routeApp.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer tok-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ name: "x".repeat(20_000) }),
+	});
+	assert.equal(hugePresetRes.status, 413, "oversized preset body must return 413");
+
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
 }
 
 run().catch((err) => {
