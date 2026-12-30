@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { DEFAULT_QUANT_CONFIG, type QuantConfig, type QuantSignal } from "../../src/quant/strategies";
-import { QuantEntryBlockedError } from "../../src/quant/entryGuard";
+import { QuantEntryBlockedError, isLiquidityRejection } from "../../src/quant/entryGuard";
 import { quantEntryPlan } from "../../src/quant/entryPlan";
 import { assertRangeMakerSignal, assertRangeMakerQuote, type RangeMakerQuote } from "../../src/quant/rangeMakerGuard";
 import { createClient } from "@libsql/client";
@@ -20,6 +20,9 @@ const signal = { symbol: "ETH", strategy: "range_reversion", entryCostMode: "mak
   barClose: now - 30_000, expiresAt: now + 870_000, ruleProfile: "standard", version: 2, maxHoldingHours: 2 } as QuantSignal;
 const quote: RangeMakerQuote = { reference: 100, requestedAt: now - 100, exchangeTimestamp: now - 50,
   limit: 99.95, priceTick: 0.01, offsetBps: 5 };
+for (const reason of ["depth","spread","price_gap"]) assert.ok(isLiquidityRejection("scanner_execution_"+reason));
+assert.equal(isLiquidityRejection("scanner_execution_data_invalid"),false);
+assert.equal(isLiquidityRejection("scanner_execution_ready"),false);
 const lowEdge = { ...signal, stopPct: 0.006, targetPct: 0.0104 };
 // Supply the isolated policy store and contract catalogue used at dispatch.
 Object.assign(process.env, { EXCHANGE: "binance", BINANCE_USE_TESTNET: "true", TRADING_SYMBOLS: "BTC,ETH" });

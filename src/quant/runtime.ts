@@ -24,7 +24,7 @@ import {assessCandidateExecution,assessCandidateQuantity,canTryNextValidationCan
 import {buildOpenOrderExecutionParams} from '../services/openOrderExecution';
 import {claimRankedCandidate} from './candidateClaim';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
-import { liquidityMessage, quantEntryDeviationLimits, quantInstrumentBlock, quantSignalTimingBlock } from "./entryGuard";
+import { isLiquidityRejection, liquidityMessage, quantEntryDeviationLimits, quantInstrumentBlock, quantSignalTimingBlock } from "./entryGuard";
 import { observeTrendSlope } from './trendSlopeObservation';
 import {alignShadowRisk,type PrimaryRiskReceipt} from './shadowRiskAlignment';
 import { providerRetryAt } from "./aiProviderCooldown";
@@ -353,7 +353,15 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     const client=c.execution==="paper"?createScannerMarketClient():createExchangeClient();
     const contract=`${s.symbol}_USDT`, instrument=await client.getContractInfo(contract);
     const quote=await readEntryLiquidity(depth=>client.getOrderBook(contract,depth),s.entry,s.side,{...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:c.minDepthUsdt},Number(instrument.quantoMultiplier??instrument.quanto_multiplier));
-    if(!quote.allowed)throw new Error("自动降杠杆不能绕过盘口门槛");
+    if (!quote.allowed) {
+      const message = liquidityMessage(quote, s.side, { ...c, ...deviationLimits });
+      if (!isLiquidityRejection(quote.reasonCode))
+        throw new Error(message);
+      await event(id, s.symbol, s.strategy, s.barClose, c.execution, "blocked", message,
+        { signal: s, config: c, reasonCode: quote.reasonCode, quote,
+          limits: { ...deviationLimits, maxSpreadBps: c.maxSpreadBps, minDepthUsdt: c.minDepthUsdt } });
+      return;
+    }
     const {getStrategyParams,getTradingStrategy}=await import("../agents/tradingAgent");
     const {applyPositionProfileToParams}=await import("../utils/positionProfiles");
     const {freezeQuantExitRisk}=await import("./exitPolicy");

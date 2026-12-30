@@ -7,7 +7,7 @@ import {assertQuantEstimateOrder,assertQuantEstimateInputs,assertQuantQuoteFresh
 import type { LeverageSelectionEvidence } from "./leverageSelection";
 import { assertEntryCompatibility, type EntryCompatibilityEvidence } from "./entryCompatibility";
 import { riskConfigRevision } from "./riskConfigRevision";
-import { QuantEntryBlockedError, liquidityMessage, quantEntryDeviationLimits } from "./entryGuard";
+import { QuantEntryBlockedError, isLiquidityRejection, liquidityMessage, quantEntryDeviationLimits } from "./entryGuard";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { QuantConfig, QuantSignal } from "./strategies";
 import { readEntryLiquidity } from "../services/scannerExecutionGuard";
@@ -98,7 +98,7 @@ export async function validateQuantExecution(
   assertMinuteScalpTiming(signal, Date.now(), quoteRequestedAt);
 	if (!result.allowed) {
 		const message = liquidityMessage(result, signal.side, { ...config, ...deviationLimits });
-		if (["scanner_execution_depth", "scanner_execution_spread", "scanner_execution_price_gap"].includes(result.reasonCode))
+		if (isLiquidityRejection(result.reasonCode))
 			throw new QuantEntryBlockedError(result.reasonCode, message, { ...result, quoteSource });
 		throw new Error(`${result.reasonCode}：${message}`);
 	}

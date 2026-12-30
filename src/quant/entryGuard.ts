@@ -48,6 +48,11 @@ export function quantSignalTimingBlock(signal: {entry:number;side:"long"|"short"
   return undefined;
 }
 
+/** Only a measurable execution constraint is a normal refusal. Invalid books remain errors. */
+export function isLiquidityRejection(code: string) {
+  return code === "scanner_execution_depth" || code === "scanner_execution_spread" || code === "scanner_execution_price_gap";
+}
+
 export function liquidityMessage(
   book: { spreadBps?: number; depthUsdt?: number; deviationBps?: number; maxDeviationBps?: number;
     sampling: { levels: number; windowEdgeReached: boolean } },
