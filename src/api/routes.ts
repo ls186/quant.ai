@@ -18,6 +18,7 @@ import { restartTokenizedStockContextScheduler, stopTokenizedStockContextSchedul
 import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { createMarketBoardRoutes } from "./marketBoardRoutes";
+import { createBoardResearchRoutes } from "./boardResearchRoutes";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
 import { createEntrySizingRoutes } from "./entrySizingRoutes";
@@ -13376,10 +13377,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
 	}));
+	const resolveStableBoardPrincipal = () => "dashboard-admin";
 	app.route('/api/market-boards', createMarketBoardRoutes(dbClient, c => {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
-	}));
+	}, { resolvePrincipalKey: resolveStableBoardPrincipal }));
+	app.route('/api/board-research', createBoardResearchRoutes(dbClient, c => {
+		const auth = requireDashboardAuth(c);
+		return auth.ok ? undefined : auth.response;
+	}, { resolvePrincipalKey: resolveStableBoardPrincipal }));
 
 	app.get("/api/backtest/intelligent", async (c) => {
 		try {

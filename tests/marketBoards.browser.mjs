@@ -156,6 +156,10 @@ try {
   let quantPreviewCalls = 0;
   let lastAnalyzeBody = null;
   let previewWithMissing = false;
+  let watchItems = [];
+  let watchEvents = [];
+  let registeredManifests = [];
+  let explainCalls = 0;
   let deletes = 0;
   let boardRequests = 0;
   const boardAssets = { js: 0, css: 0 };
@@ -179,16 +183,37 @@ try {
   function snapshotFor(url) {
     const scope = url.searchParams.get('scope');
     const board = url.searchParams.get('board');
+    const viewMode = url.searchParams.get('viewMode') === 'curated' ? 'curated' : 'raw';
     const original = scope === 'cross' ? mockCrossSnapshot : mockSingleSnapshot;
     const rows = original.rows.map(row => ({ ...row, exchange: scope, observedAt: Date.now(),
       assetClass: board === 'us_equity' ? 'us_equity' : 'crypto_perp',
-      sectorLabel: board === 'us_equity' ? '半导体' : undefined }));
-    const crossRows = scope === 'cross' && board === 'cross_spread'
+      sectorLabel: board === 'us_equity' ? '半导体' : undefined,
+      ...(viewMode === 'curated' ? { curated: { ruleVersion: 'curated-v2.1a-1', tier: 'review_ready', depthStage: 'orderbook_screen_only', gateFailures: [], topDrivers: ['24H 涨跌 +14.82%', '24H 成交额 $980.0M'], primaryUncertainty: '单所榜单未包含深层订单簿验证', quoteAgeMs: 500 } } : {}) }));
+    const crossRows = (scope === 'cross' && board === 'cross_spread'
       ? original.crossRows.map(r => r.symbol === 'HYPER'
         ? { ...r, board: 'cross_spread', longExchange: 'binance', shortExchange: 'okx', candidateKey: 'cross:HYPER:binance->okx:cross_spread', selectionId: 'sel_3333333333333333' }
         : { ...r, board: 'cross_spread' })
-      : original.crossRows;
-    return { ...original, scope, board, rows, crossRows, observedAt: Date.now(), generatedAt: Date.now() };
+      : original.crossRows).map(r => viewMode === 'curated' ? {
+        ...r,
+        curated: {
+          ruleVersion: 'curated-v2.1a-1',
+          tier: r.symbol === 'SOL' ? 'review_ready' : 'screened_only',
+          depthStage: 'orderbook_screen_only',
+          gateFailures: [],
+          topDrivers: ['未来 8H 已知结算净费率 +12.5 bps', '盘口入场价差 +11.4 bps'],
+          primaryUncertainty: '当前仅为盘口初筛，未验证目标金额下的逐档深度可成交性',
+          quoteAgeMs: 400,
+          nextWindowFundingBps: 12.5,
+          nextWindowConvergenceNetBps: 18.2,
+          nextWindowFlatNetBps: -2.4,
+          nextWindowWidenNetBps: -12.4,
+          breakEvenStatus: '第 1 次已知结算覆盖',
+          alternateDirections: [
+            { candidateKey: `cross:${r.symbol}:binance->gate:${board}`, selectionId: 'sel_4444444444444444', longExchange: 'binance', shortExchange: 'gate', tier: 'screened_only', entryPriceSpreadBps: -4.2, dailyFundingSpreadPct: 0.04, annualizedSpreadPct: 14.6, nextWindowFundingBps: 1.3, minLegVolume24h: 60000000, gateFailures: [] },
+          ],
+        },
+      } : r);
+    return { ...original, scope, board, viewMode, rows, crossRows, observedAt: Date.now(), generatedAt: Date.now() };
   }
   await page.route('**/*', async (route) => {
     const req = route.request();
@@ -209,6 +234,41 @@ try {
       return route.fulfill({ json: { prices: { SUI: 4.25 }, timestamp: new Date().toISOString(), stale: staleAccount } });
     }
     if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
+    if (url.pathname === '/api/market-boards/watchlist' && req.method() === 'GET') {
+      return route.fulfill({ json: { success: true, items: watchItems, events: watchEvents } });
+    }
+    if (url.pathname === '/api/market-boards/watchlist' && req.method() === 'POST') {
+      const b = req.postDataJSON();
+      const item = { id: 'wl_mock_1', ...b, enabled: true, runtime: { status: 'idle', triggerCount: 0 }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+      watchItems = [item, ...watchItems.filter(w => w.candidateKey !== b.candidateKey)];
+      return route.fulfill({ json: { success: true, item, items: watchItems } });
+    }
+    if (url.pathname === '/api/market-boards/watchlist/evaluate' && req.method() === 'POST') {
+      return route.fulfill({ json: { success: true, items: watchItems, newlyTriggered: [], events: watchEvents } });
+    }
+    if (url.pathname === '/api/board-research/manifests' && req.method() === 'GET') {
+      return route.fulfill({ json: { success: true, manifests: registeredManifests } });
+    }
+    if (url.pathname === '/api/board-research/manifests' && req.method() === 'POST') {
+      const mf = { manifestId: 'mf_mock_001', viewMode: 'curated', candidates: [{ symbol: 'HYPER' }], createdAt: new Date().toISOString() };
+      registeredManifests = [mf, ...registeredManifests];
+      return route.fulfill({ status: 201, json: { success: true, manifest: mf } });
+    }
+    if (url.pathname === '/api/board-research/observations' && req.method() === 'POST') {
+      return route.fulfill({ status: 201, json: { success: true, deduplicated: false, observation: { observationId: 'obs_mock_001' } } });
+    }
+    if (url.pathname === '/api/market-discovery/explain') {
+      explainCalls++;
+      const action = url.searchParams.get('action') || 'observe';
+      return route.fulfill({
+        json: {
+          success: true,
+          id: 'batch_abc123',
+          at: Date.now(),
+          rows: [{ symbol: url.searchParams.get('symbol'), reason: 'not_observed', access: action === 'open' ? 'policy_eligible' : 'read_only', events: [] }],
+        },
+      });
+    }
     if (url.pathname === '/api/market-boards/meta') {
       return route.fulfill({ json: { success: true, activeExchange: 'binance', capabilities: mockCapabilities, venueHealth: mockHealth, presets: deletes ? [] : [preset] } });
     }
@@ -359,6 +419,56 @@ try {
   assert.equal(await page.locator('#mb-table-head th[data-sort="entryPriceSpreadBps"]').count(), 1);
   assert.equal(await page.locator('#mb-table-head th[data-sort="maxPriceSpreadBps"]').count(), 1);
 
+  // Batch 03: Curated toggle + row detail expansion + read-only explain diagnostics + alternate direction + registry
+  await page.click('#mb-view-mode-curated');
+  await page.waitForFunction(() => document.querySelector('#mb-table-body')?.textContent?.includes('可复核'));
+  await page.click('#mb-table-body [data-mb-expand]');
+  await page.waitForSelector('.mb-detail-row');
+  await page.waitForFunction(() => document.querySelector('.mb-detail-row')?.textContent?.includes('政策放行'));
+  assert.ok(explainCalls >= 2, 'Expanding row on active-covered cross leg must query observe + open explain');
+  assert.match(await page.locator('.mb-detail-row').textContent(), /跨所策略未接入/);
+  assert.match(await page.locator('.mb-detail-row').textContent(), /其余有向组合/);
+  await page.click('.mb-detail-row [data-mb-save-watch]');
+  await page.waitForFunction(() => document.getElementById('mb-watch-count')?.textContent === '1');
+  await page.click('.mb-detail-row [data-mb-register-row-manifest]');
+  await page.waitForFunction(() => document.getElementById('mb-manifest-count')?.textContent === '1');
+  await page.click('#mb-registry-section > summary');
+  await page.click('#mb-watch-eval-btn');
+  const watchOverlayHidden = await page.evaluate(() => {
+    const ov = document.getElementById('global-overlay');
+    return !ov || getComputedStyle(ov).display === 'none';
+  });
+  assert.equal(watchOverlayHidden, true, '/watchlist/evaluate must not trigger global write overlay');
+  // Verify en-US translation inside expanded detail row & registry panel has zero stray Chinese (excluding translate="no")
+  await page.evaluate(() => {
+    const picker = document.querySelector('[data-language-picker]');
+    if (picker) { picker.value = 'en-US'; picker.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+  const enDetailLeak = await page.evaluate(() => {
+    const collectVisibleText = (root) => {
+      let out = '';
+      const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walk.nextNode())) {
+        if (node.parentElement?.closest('[translate="no"]')) continue;
+        out += ' ' + (node.textContent || '');
+      }
+      return out;
+    };
+    const detail = document.querySelector('.mb-detail-row');
+    const reg = document.getElementById('mb-registry-section');
+    const txt = (detail ? collectVisibleText(detail) : '') + ' ' + (reg ? collectVisibleText(reg) : '');
+    return (txt.match(/\p{Script=Han}+/gu) || []);
+  });
+  assert.deepEqual(enDetailLeak, [], `en-US detail/registry leaked Chinese: ${JSON.stringify(enDetailLeak)}`);
+  // Switch back to zh-CN and raw mode for subsequent checks
+  await page.evaluate(() => {
+    const picker = document.querySelector('[data-language-picker]');
+    if (picker) { picker.value = 'zh-CN'; picker.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+  await page.click('#mb-view-mode-raw');
+  await page.waitForFunction(() => document.querySelectorAll('.mb-detail-row').length === 0);
+
   // Pure quant preview ($0 LLM): partial missing data shows coverage banner + remove-missing-recompute + candleSourceVenue
   await page.click('#mb-quick-top3');
   await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('2'));
@@ -492,6 +602,9 @@ try {
   });
   assert.equal(await page.locator('#mb-save-preset-btn').isDisabled(), true);
   assert.equal(await page.locator('[data-preset-del="sample"]').isDisabled(), true);
+  assert.equal(await page.locator('#mb-watch-eval-btn').isDisabled(), true);
+  assert.equal(await page.locator('#mb-obs-record-btn').isDisabled(), true);
+  assert.equal(await page.locator('#mb-manifest-register-btn').isDisabled(), true);
   await page.evaluate(() => {
     delete document.documentElement.dataset.configLocked;
     window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readonly: false } }));

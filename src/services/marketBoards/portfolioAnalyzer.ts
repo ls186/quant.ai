@@ -1338,6 +1338,7 @@ export async function analyzeBoardPortfolio(
 		usage,
 		cached: false,
 		disclaimer: DISCLAIMER_TEXT,
+		principalKey,
 	};
 
 	if (deps.db) {

@@ -89,6 +89,7 @@ export function computeFilterHash(query: MarketBoardQuery): string {
 			JSON.stringify({
 				scope: query.scope,
 				board: query.board,
+				viewMode: query.viewMode || "raw",
 				query: query.query || "",
 				minVolume24h: query.minVolume24h ?? 0,
 				maxSpreadBps: query.maxSpreadBps ?? null,

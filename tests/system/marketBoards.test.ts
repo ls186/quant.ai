@@ -37,6 +37,9 @@ import {
 } from "../../src/services/marketBoards/publicFeeds";
 import type { MarketBoardExchange, MarketBoardRow } from "../../src/services/marketBoards/types";
 import { createMarketBoardRoutes } from "../../src/api/marketBoardRoutes";
+import { createBoardResearchRoutes } from "../../src/api/boardResearchRoutes";
+import { computeCrossLegScenarioAccounting, CURATED_RULE_VERSION } from "../../src/services/marketBoards/curatedEngine";
+import { defaultWatchRuntime, evaluateWatchAlertTransition } from "../../src/services/marketBoards/researchRegistry";
 
 function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange: MarketBoardExchange }): MarketBoardRow {
 	const price = overrides.price ?? 100;
@@ -67,7 +70,7 @@ function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange
 		fundingIntervalHours: intervalHours,
 		fundingDailyPct: daily,
 		fundingAnnualizedPct: apr,
-		nextFundingTimeMs: overrides.nextFundingTimeMs ?? Date.now() + 3_600_000,
+		nextFundingTimeMs: overrides.nextFundingTimeMs !== undefined ? overrides.nextFundingTimeMs : Date.now() + 3_600_000,
 		markPrice: overrides.markPrice ?? price,
 		indexPrice: overrides.indexPrice ?? price,
 		basisBps: overrides.basisBps ?? 0,
@@ -899,6 +902,7 @@ async function run() {
 	await verifyAnalysisExpiry(venueSnapshots);
 	await verifySelectionConsistencyM20(db, now, candlesMap, fundingHist);
 	await verifyUsabilityM20Batch02(db, now, candlesMap, fundingHist);
+	await verifyCuratedAndRegistryBatch03(db, now);
 	await verifyMacroIsolation();
 	await verifyPublicQuota();
 	db.close();
@@ -1515,6 +1519,367 @@ async function verifyUsabilityM20Batch02(
 	);
 	assert.equal(previewBurst.filter((r) => r.status === 200).length, 4);
 	assert.equal(previewBurst.filter((r) => r.status === 429).length, 1, "5th concurrent /quant/preview must hit 429");
+
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+}
+
+async function verifyCuratedAndRegistryBatch03(
+	db: Pick<ReturnType<typeof createClient>, "execute">,
+	now: number,
+) {
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+
+	// 1. Exact v2 Section 4.2 discrete accounting verification example (-0.3012 USDT)
+	const t0 = now;
+	const tExit = t0 + 2 * 3_600_000;
+	const acct = computeCrossLegScenarioAccounting({
+		longEntryPrice: 100.0,
+		shortEntryPrice: 100.2,
+		longExitPrice: 100.05,
+		shortExitPrice: 100.15,
+		longQty: 10,
+		shortQty: 10,
+		feeBpsPerLeg: 3,
+		entryTimeMs: t0,
+		exitTimeMs: tExit,
+		fundingEvents: [
+			// Long leg settles once during holding window (positive rate 0.01% on 1000 USDT -> pays -0.1000)
+			{ leg: "long", settlementTimeMs: t0 + 3_600_000, notionalUsdt: 1000, rate: 0.0001 },
+			// Short leg settles AFTER exit -> MUST NOT be counted!
+			{ leg: "short", settlementTimeMs: tExit + 2 * 3_600_000, notionalUsdt: 1000, rate: 0.0005 },
+		],
+	});
+	assert.equal(acct.entrySpreadBps, 19.98);
+	assert.equal(acct.pricePnlUsdt, 1.0);
+	assert.equal(acct.totalFeeUsdt, -1.2012);
+	assert.equal(acct.fundingCashflowUsdt, -0.1);
+	assert.equal(acct.includedFundingEvents, 1);
+	assert.equal(acct.excludedFutureFundingEvents, 1);
+	assert.equal(acct.netPnlUsdt, -0.3012, "discrete accounting must exactly match v2 Section 4.2 example");
+	assert.equal(acct.discreteBreakEvenEventIndex, null, "losing net scenario must NEVER claim break-even at event 0");
+	assert.equal(acct.breakEvenLabel, "期内未覆盖 / 证据不足");
+
+	// 1b. Micro-cap price precision (0.00001000 / 0.00001002, qty=100_000_000, same $1000 notional) -> exact -0.3012 USDT!
+	const microAcct = computeCrossLegScenarioAccounting({
+		longEntryPrice: 0.00001,
+		shortEntryPrice: 0.00001002,
+		longExitPrice: 0.000010005,
+		shortExitPrice: 0.000010015,
+		longQty: 100_000_000,
+		shortQty: 100_000_000,
+		feeBpsPerLeg: 3,
+		entryTimeMs: t0,
+		exitTimeMs: tExit,
+		fundingEvents: [
+			{ leg: "long", settlementTimeMs: t0 + 3_600_000, notionalUsdt: 1000, rate: 0.0001 },
+			{ leg: "short", settlementTimeMs: tExit + 2 * 3_600_000, notionalUsdt: 1000, rate: 0.0005 },
+		],
+	});
+	assert.equal(microAcct.entrySpreadBps, 19.98);
+	assert.equal(microAcct.pricePnlUsdt, 1.0);
+	assert.equal(microAcct.totalFeeUsdt, -1.2012);
+	assert.equal(microAcct.fundingCashflowUsdt, -0.1);
+	assert.equal(microAcct.netPnlUsdt, -0.3012, "micro-cap prices & large qty must preserve exact decimal precision");
+
+	// Ultra-micro price 0.0000004 (meme perp) must NOT collapse to 0
+	const memeAcct = computeCrossLegScenarioAccounting({
+		longEntryPrice: 0.0000004,
+		shortEntryPrice: 0.000000402,
+		longExitPrice: 0.000000401,
+		shortExitPrice: 0.000000401,
+		longQty: 2_500_000_000,
+		shortQty: 2_500_000_000,
+		feeBpsPerLeg: 3,
+		entryTimeMs: t0,
+		exitTimeMs: tExit,
+		fundingEvents: [],
+	});
+	assert.equal(memeAcct.pricePnlUsdt, 5.0);
+	assert.ok(memeAcct.totalFeeUsdt < -1.2, "ultra-micro price fees must remain non-zero");
+
+	// 2. 6-directed-pair enumeration + transparent multi-field ranking + live selectionIds for alternates
+	const liveNow = Date.now();
+	const venues: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		binance: {
+			exchange: "binance",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "binance", price: 150.0, bid: 149.98, ask: 150.02, spreadBps: 2.7,
+					quoteVolume24h: 900_000_000, fundingRate: 0.0006, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "THIN", exchange: "binance", price: 10.0, bid: 9.98, ask: 10.02, spreadBps: 40,
+					quoteVolume24h: 1_000_000, fundingRate: 0.0012, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: null, error: null },
+		},
+		okx: {
+			exchange: "okx",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "okx", price: 150.15, bid: 150.13, ask: 150.17, spreadBps: 2.7,
+					quoteVolume24h: 500_000_000, fundingRate: -0.0002, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "THIN", exchange: "okx", price: 10.1, bid: 10.08, ask: 10.12, spreadBps: 40,
+					quoteVolume24h: 900_000, fundingRate: -0.0005, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+		gate: {
+			exchange: "gate",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "gate", price: 150.25, bid: 150.22, ask: 150.28, spreadBps: 4.0,
+					quoteVolume24h: 200_000_000, fundingRate: 0.0001, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 1, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+	};
+	setMarketBoardTestOverrides({ snapshot: async (ex) => venues[ex] });
+
+	const curatedCross = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_arb", viewMode: "curated", limit: 30 },
+		{ db, activeExchange: "binance" },
+	);
+	assert.equal(curatedCross.viewMode, "curated");
+	assert.equal(curatedCross.curatedRuleVersion, CURATED_RULE_VERSION);
+	assert.equal(curatedCross.crossRows[0].symbol, "SOL", "review_ready SOL must rank ahead of excluded THIN despite higher raw rate");
+	assert.equal(curatedCross.crossRows[0].curated?.tier, "review_ready");
+	assert.equal(curatedCross.crossRows[1].curated?.tier, "excluded");
+	assert.ok((curatedCross.crossRows[0].curated?.topDrivers.length ?? 0) <= 3);
+	assert.equal(curatedCross.crossRows[0].curated?.alternateDirections?.length, 5, "3-venue SOL must enumerate all 6 directed pairs (1 primary + 5 alternates)");
+	const altDir = curatedCross.crossRows[0].curated!.alternateDirections![0];
+	assert.ok(altDir.selectionId, "alternate directed combination must carry a live selectionId");
+	const altResolved = await resolveBoardSelections(
+		{ selectionIds: [altDir.selectionId!], scope: "cross" },
+		{ principalKey: "u-alt", now: liveNow },
+	);
+	assert.equal(altResolved.response.items[0].current?.longExchange, altDir.longExchange);
+	assert.equal(altResolved.response.items[0].current?.shortExchange, altDir.shortExchange);
+
+	// 3. Watchlist alert state machine: threshold + dwell + quote-gap reset + hysteresis + cooldown + invalidation
+	const cond = { metric: "entryPriceSpreadBps" as const, operator: "gte" as const, threshold: 10, hysteresis: 2, minDwellSec: 20, cooldownSec: 60 };
+	let rt = defaultWatchRuntime();
+	// t=0: crosses >= 10 -> starts dwelling, does NOT trigger yet
+	let step = evaluateWatchAlertTransition(cond, rt, { value: 12, observedAt: 100_000 }, 100_000);
+	assert.equal(step.triggered, false);
+	assert.equal(step.next.status, "dwelling");
+	rt = step.next;
+	// t=50s (gap > 40s MAX_QUOTE_AGE_MS): stream interruption resets dwell timer!
+	step = evaluateWatchAlertTransition(cond, rt, { value: 12, observedAt: 150_000 }, 150_000);
+	assert.equal(step.triggered, false, "quote gap must reset dwell clock");
+	assert.equal(step.next.dwellStartedAt, 150_000);
+	rt = step.next;
+	// t=171s (21s continuous dwell >= 20s): triggers ONCE!
+	step = evaluateWatchAlertTransition(cond, rt, { value: 13, observedAt: 171_000 }, 171_000);
+	assert.equal(step.triggered, true);
+	assert.equal(step.next.status, "triggered");
+	rt = step.next;
+	// t=175s: drops to 9 (above threshold - hysteresis = 8) -> remains latched, no re-trigger
+	step = evaluateWatchAlertTransition(cond, rt, { value: 9, observedAt: 175_000 }, 175_000);
+	assert.equal(step.triggered, false);
+	assert.equal(step.next.status, "triggered");
+	rt = step.next;
+	// t=180s: drops to 7 (< 8) -> exits hysteresis back to idle
+	step = evaluateWatchAlertTransition(cond, rt, { value: 7, observedAt: 180_000 }, 180_000);
+	assert.equal(step.next.status, "idle");
+	rt = step.next;
+	// t=185s -> t=210s: dwells 25s again, STILL within 60s cooldown from t=171s -> suppressed!
+	rt = evaluateWatchAlertTransition(cond, rt, { value: 12, observedAt: 185_000 }, 185_000).next;
+	step = evaluateWatchAlertTransition(cond, rt, { value: 12, observedAt: 210_000 }, 210_000);
+	assert.equal(step.triggered, false, "cooldown must suppress re-trigger");
+	// Missing/stale sample -> invalidated
+	step = evaluateWatchAlertTransition(cond, rt, { value: null, observedAt: null }, 215_000);
+	assert.equal(step.next.status, "invalidated");
+
+	// 4. Independent /api/board-research routes (manifests, observations dedup, principal isolation, hard 403 on apply)
+	const researchApp = createBoardResearchRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance" },
+	);
+	const emptyMfRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", candidates: [] }),
+	});
+	assert.equal(emptyMfRes.status, 400, "empty manifest must be rejected");
+
+	const forgedMfRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", rawApiKey: "secret" }),
+	});
+	assert.equal(forgedMfRes.status, 400, "undeclared field must be rejected");
+
+	const okMfRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			scope: "cross",
+			board: "cross_arb",
+			viewMode: "curated",
+			mode: "cross_arb",
+			selectionIds: [curatedCross.crossRows[0].selectionId!],
+		}),
+	});
+	assert.equal(okMfRes.status, 201);
+	const okMfJson = (await okMfRes.json()) as any;
+	assert.equal(okMfJson.manifest.immutable, true);
+	assert.ok(okMfJson.manifest.comparisonGroup.rawTopSymbols.includes("SOL"));
+	assert.ok(okMfJson.manifest.comparisonGroup.curatedTopSymbols.includes("SOL"));
+
+	// Principal B cannot read Principal A's manifest
+	const crossPrincipalRes = await researchApp.request(`/manifests/${okMfJson.manifest.manifestId}`, {
+		headers: { Authorization: "Bearer u-b" },
+	});
+	assert.equal(crossPrincipalRes.status, 404, "manifest must be isolated per principal");
+
+	// Deduplicated observations within same minute bucket
+	const obs1 = await researchApp.request("/observations", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", viewMode: "curated" }),
+	});
+	assert.equal(obs1.status, 201);
+	const obs2 = await researchApp.request("/observations", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", viewMode: "curated" }),
+	});
+	assert.equal(obs2.status, 200);
+	const obs2Json = (await obs2.json()) as any;
+	assert.equal(obs2Json.deduplicated, true, "repeat observation in same bucket must deduplicate");
+
+	// Hard 403 on any /apply path
+	const applyRes = await researchApp.request("/apply/preview", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a" },
+	});
+	assert.equal(applyRes.status, 403, "research routes must hard-reject apply");
+
+	// 5. Watchlist HTTP endpoints + evaluate
+	const boardApp = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance" },
+	);
+	const addW = await boardApp.request("/watchlist", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			candidateKey: curatedCross.crossRows[0].candidateKey,
+			symbol: "SOL",
+			scope: "cross",
+			board: "cross_arb",
+			longExchange: curatedCross.crossRows[0].longExchange,
+			shortExchange: curatedCross.crossRows[0].shortExchange,
+			condition: { metric: "annualizedSpreadPct", operator: "gte", threshold: 10, hysteresis: 1, minDwellSec: 0, cooldownSec: 60 },
+		}),
+	});
+	assert.equal(addW.status, 200);
+	const evalW = await boardApp.request("/watchlist/evaluate", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a" },
+	});
+	assert.equal(evalW.status, 200);
+	const evalJson = (await evalW.json()) as any;
+	assert.equal(evalJson.newlyTriggered.length, 1, "minDwellSec=0 crossing threshold must trigger alert event");
+
+	// 6. Watchlist evaluation MUST support alternate cross directions & symbols dropped from gainers (>0 filter)
+	const altDirection = curatedCross.crossRows[0].curated!.alternateDirections![0];
+	const addAltW = await boardApp.request("/watchlist", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-alt-eval", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			candidateKey: altDirection.candidateKey,
+			symbol: "SOL",
+			scope: "cross",
+			board: "cross_arb",
+			longExchange: altDirection.longExchange,
+			shortExchange: altDirection.shortExchange,
+			condition: { metric: "annualizedSpreadPct", operator: "lte", threshold: 500, hysteresis: 1, minDwellSec: 0, cooldownSec: 60 },
+		}),
+	});
+	assert.equal(addAltW.status, 200);
+	const evalAltW = await boardApp.request("/watchlist/evaluate", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-alt-eval" },
+	});
+	const evalAltJson = (await evalAltW.json()) as any;
+	assert.notEqual(evalAltJson.items[0].runtime.status, "invalidated", "alternate cross direction must evaluate via evaluateDirectedPair, not invalidated");
+
+	// 7. Unknown nextFundingTimeMs MUST hard-block cross_arb review_ready & emit nextWindowFundingBps = null
+	const venuesWithNoClock: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		...venues,
+		binance: {
+			...venues.binance,
+			rows: [
+				...venues.binance.rows,
+				makeRow({
+					symbol: "NOCLOCK", exchange: "binance", price: 50, bid: 49.99, ask: 50.01, spreadBps: 4.0,
+					quoteVolume24h: 200_000_000, fundingRate: 0.001, nextFundingTimeMs: null, observedAt: liveNow,
+				}),
+			],
+		},
+		okx: {
+			...venues.okx,
+			rows: [
+				...venues.okx.rows,
+				makeRow({
+					symbol: "NOCLOCK", exchange: "okx", price: 50.02, bid: 50.01, ask: 50.03, spreadBps: 4.0,
+					quoteVolume24h: 200_000_000, fundingRate: -0.0002, nextFundingTimeMs: liveNow + 3_600_000, observedAt: liveNow,
+				}),
+			],
+		},
+	};
+	setMarketBoardTestOverrides({ snapshot: async (ex) => venuesWithNoClock[ex] });
+	const noClockSnap = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_arb", viewMode: "curated", limit: 30 },
+		{ db, activeExchange: "binance" },
+	);
+	const noClockRow = noClockSnap.crossRows.find((r) => r.symbol === "NOCLOCK");
+	assert.ok(noClockRow?.curated);
+	assert.equal(noClockRow!.curated!.tier, "excluded", "missing nextFundingTimeMs must block review_ready/screened_only on cross_arb");
+	assert.equal(noClockRow!.curated!.nextWindowFundingBps, null, "partial one-leg funding clock must not fabricate netWindowFundingBps");
+
+	// 8. Forged candidate symbol, 413 body limit, and configReadOnly 403 on /board-research & /watchlist/evaluate
+	const forgedCandRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			scope: "binance",
+			board: "gainers",
+			candidates: [{ symbol: "NONEXISTENT999", candidateKey: "fake" }],
+		}),
+	});
+	assert.equal(forgedCandRes.status, 422, "manifest must reject candidates missing from live snapshot");
+
+	const hugeMfRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-a", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", pad: "x".repeat(20_000) }),
+	});
+	assert.equal(hugeMfRes.status, 413, "oversized manifest body must return 413");
+
+	const roResearchApp = createBoardResearchRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance", isConfigReadOnly: () => true },
+	);
+	assert.equal((await roResearchApp.request("/manifests", { method: "POST", headers: { Authorization: "Bearer u-ro", "Content-Type": "application/json" }, body: JSON.stringify({ scope: "cross", board: "cross_arb" }) })).status, 403);
+	const roBoardApp = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance", isConfigReadOnly: () => true },
+	);
+	assert.equal((await roBoardApp.request("/watchlist/evaluate", { method: "POST", headers: { Authorization: "Bearer u-ro" } })).status, 403);
 
 	clearSelectionStore();
 	clearPortfolioAnalysisCache();

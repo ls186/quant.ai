@@ -106,6 +106,100 @@
         save_failed: '存储失败',
     };
 
+    const CURATED_TIER_META = {
+        review_ready: { text: '可复核', tone: 'ok' },
+        screened_only: { text: '盘口初筛', tone: 'warn' },
+        excluded: { text: '已排除', tone: 'danger' },
+    };
+
+    const WATCH_STATUS_META = {
+        idle: { text: '监听中', tone: 'ok' },
+        dwelling: { text: '持续计时中', tone: 'warn' },
+        triggered: { text: '已触发', tone: 'danger' },
+        invalidated: { text: '条件失效', tone: 'danger' },
+    };
+
+    const DIAG_REASON_LABELS = {
+        not_observed: '已观察、未在该批次发现',
+        observed: '已观察',
+        recommended: '推荐候选',
+        ranking: '排序候选',
+        stale_price: '行情过期',
+        missing_quote: '缺少盘口报价',
+        completed: '已完成评估',
+        selected: '已选中',
+        dispatched: '已派发',
+        strategy: '策略筛选',
+        deadline: '超时截止',
+        failed: '执行受阻',
+    };
+
+    const DIAG_ACCESS_LABELS = {
+        policy_eligible: '政策放行',
+        read_only: '只读观察',
+        instrument_unverified: '未核实合约',
+        temporarily_unavailable: '临时受限',
+        catalog_empty: '目录为空',
+        catalog_unavailable: '合约目录不可用',
+        blacklisted: '已列入黑名单',
+        not_whitelisted: '未在白名单',
+        paused: '已暂停开仓',
+    };
+
+    function translateCuratedText(raw) {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        const direct = t(s);
+        if (direct !== s) return direct;
+        let m;
+        if ((m = s.match(/^未来 (\d+)H 已知结算净费率 ([+-]?[\d.]+) bps$/))) {
+            return t('未来 {h}H 已知结算净费率 {val} bps', { h: m[1], val: m[2] });
+        }
+        if ((m = s.match(/^归一化日化费率差 ([+-]?[\d.]+)%$/))) {
+            return t('归一化日化费率差 {val}%', { val: m[1] });
+        }
+        if ((m = s.match(/^盘口入场价差 ([+-]?[\d.]+) bps$/))) {
+            return t('盘口入场价差 {val} bps', { val: m[1] });
+        }
+        if ((m = s.match(/^收敛情景净结果 ([+-]?[\d.]+) bps（含 4 笔费）$/))) {
+            return t('收敛情景净结果 {val} bps（含 4 笔费）', { val: m[1] });
+        }
+        if ((m = s.match(/^最弱腿 24H 成交额 \$([\d.]+)M · 点差 ([\d.]+) bps$/))) {
+            return t('最弱腿 24H 成交额 ${vol}M · 点差 {sp} bps', { vol: m[1], sp: m[2] });
+        }
+        if ((m = s.match(/^5M 异动 ([+-]?[\d.]+)%$/))) {
+            return t('5M 异动 {val}%', { val: m[1] });
+        }
+        if ((m = s.match(/^年化资金费率 ([+-]?[\d.]+)%$/))) {
+            return t('年化资金费率 {val}%', { val: m[1] });
+        }
+        if ((m = s.match(/^24H 涨跌 ([+-]?[\d.]+)%（占日振幅 (\d+)%）$/))) {
+            return t('24H 涨跌 {val}%（占日振幅 {amp}%）', { val: m[1], amp: m[2] });
+        }
+        if ((m = s.match(/^24H 涨跌 ([+-]?[\d.]+)%$/))) {
+            return t('24H 涨跌 {val}%', { val: m[1] });
+        }
+        if ((m = s.match(/^24H 成交额 \$([\d.]+)M$/))) {
+            return t('24H 成交额 ${vol}M', { vol: m[1] });
+        }
+        if ((m = s.match(/^买一卖一点差 ([\d.]+) bps$/))) {
+            return t('买一卖一点差 {sp} bps', { sp: m[1] });
+        }
+        if ((m = s.match(/^第 (\d+) 次已知结算覆盖（后续曾回撤）$/))) {
+            return t('第 {n} 次已知结算覆盖（后续曾回撤）', { n: m[1] });
+        }
+        if ((m = s.match(/^第 (\d+) 次已知结算覆盖$/))) {
+            return t('第 {n} 次已知结算覆盖', { n: m[1] });
+        }
+        if ((m = s.match(/^两所结算周期错配（(\d+)h \/ (\d+)h），存在单边先付垫资与费率反转风险$/))) {
+            return t('两所结算周期错配（{a}h / {b}h），存在单边先付垫资与费率反转风险', { a: m[1], b: m[2] });
+        }
+        if ((m = s.match(/^若双腿价差未收敛即平仓，净结果预计 ([+-]?[\d.]+) bps$/))) {
+            return t('若双腿价差未收敛即平仓，净结果预计 {val} bps', { val: m[1] });
+        }
+        return s;
+    }
+
     /**
      * Unified symbol normalizer matching backend `normalizeBoardSymbol`.
      * Preserves verified non-ASCII native symbols (e.g. CJK perp bases) while
@@ -194,6 +288,7 @@
         activeExchange: 'binance',
         scope: saved.scope || 'cross',
         board: saved.board || 'cross_arb',
+        viewMode: saved.viewMode === 'curated' ? 'curated' : 'raw',
         query: '',
         minVol: Number(saved.minVol || 0) || 0,
         maxSpreadBps: saved.maxSpreadBps ? Number(saved.maxSpreadBps) : '',
@@ -232,6 +327,14 @@
         basketClass: saved.board === 'us_equity' ? 'us_equity' : 'crypto_perp',
         liveLabel: '',
         liveState: 'idle',
+        expandedRowKey: '',
+        diagCache: new Map(),
+        diagController: null,
+        watchDrafts: new Map(),
+        pendingTableRefresh: false,
+        watchlist: [],
+        alertEvents: [],
+        manifests: [],
     };
 
     function persistPrefs() {
@@ -240,6 +343,7 @@
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 scope: state.scope,
                 board: state.board,
+                viewMode: state.viewMode,
                 minVol: state.minVol,
                 maxSpreadBps: state.maxSpreadBps,
                 excludeStables: state.excludeStables,
@@ -323,6 +427,7 @@
         const params = new URLSearchParams();
         params.set('scope', state.scope);
         params.set('board', state.board);
+        if (state.viewMode === 'curated') params.set('viewMode', 'curated');
         if (state.query) params.set('query', state.query);
         if (state.minVol > 0) params.set('minVol', String(state.minVol));
         if (state.maxSpreadBps) params.set('maxSpreadBps', String(state.maxSpreadBps));
@@ -534,7 +639,12 @@
         renderScopeButtons();
         renderCategoryPills();
         renderHealthStrip();
-        renderBoardTable(flashes);
+        if (document.activeElement?.closest?.('.mb-detail-row')) {
+            state.pendingTableRefresh = true;
+        } else {
+            state.pendingTableRefresh = false;
+            renderBoardTable(flashes);
+        }
     }
 
     // =========================================================================
@@ -645,6 +755,560 @@
             btn.disabled = locked;
             btn.title = locked ? t('当前为配置只读态，无法删除自定义榜') : '';
         });
+        for (const id of ['mb-watch-eval-btn', 'mb-obs-record-btn', 'mb-manifest-register-btn', 'mb-register-report-manifest-btn']) {
+            const el = $(id);
+            if (el) {
+                el.disabled = locked;
+                el.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
+            }
+        }
+        document.querySelectorAll('#tab-boards [data-mb-watch], #tab-boards [data-mb-save-watch], #tab-boards [data-mb-watch-del], #tab-boards [data-mb-register-row-manifest], #tab-boards [data-mb-alert-review]').forEach((btn) => {
+            btn.disabled = locked;
+            btn.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
+        });
+    }
+
+    function renderViewModeToggle() {
+        document.querySelectorAll('#mb-view-mode-group [data-mb-view]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.mbView === state.viewMode);
+        });
+    }
+
+    function isWatchedKey(rowKey) {
+        return state.watchlist.some((w) => w.candidateKey === rowKey);
+    }
+
+    function findRowByKey(rowKey) {
+        if (!state.snapshot || !rowKey) return null;
+        if (state.scope === 'cross') {
+            return (state.snapshot.crossRows || []).find((r) => (r.candidateKey || `cross:${r.symbol}:${r.longExchange}->${r.shortExchange}:${state.board}`) === rowKey) || null;
+        }
+        return (state.snapshot.rows || []).find((r) => (r.candidateKey || `single:${r.exchange}:${r.assetClass}:${r.contract || r.symbol}`) === rowKey) || null;
+    }
+
+    async function loadWatchlistAndManifests(activation) {
+        try {
+            const [wResp, mResp] = await Promise.all([
+                fetch('/api/market-boards/watchlist', { credentials: 'same-origin', headers: getAuthHeaders() }),
+                fetch('/api/board-research/manifests?limit=15', { credentials: 'same-origin', headers: getAuthHeaders() }),
+            ]);
+            const [wData, mData] = await Promise.all([
+                wResp.json().catch(() => ({})),
+                mResp.json().catch(() => ({})),
+            ]);
+            if (activation !== undefined && (activation !== state.activation || !state.active)) return;
+            if (wResp.ok && wData.success) {
+                state.watchlist = Array.isArray(wData.items) ? wData.items : [];
+                state.alertEvents = Array.isArray(wData.events) ? wData.events : [];
+            }
+            if (mResp.ok && mData.success) {
+                state.manifests = Array.isArray(mData.manifests) ? mData.manifests : [];
+            }
+            renderRegistryPanel();
+            if (state.snapshot) renderBoardTable();
+        } catch {}
+    }
+
+    async function loadRowDiagnostics(rowKey, row) {
+        if (!row) return;
+        const cached = state.diagCache.get(rowKey);
+        if (cached && cached.status !== 'loading' && Date.now() - cached.fetchedAt < 30_000) {
+            return;
+        }
+        const isCross = state.scope === 'cross';
+        const isEquity = !isCross && row.assetClass === 'us_equity';
+        const activeVenue = state.activeExchange;
+
+        // Abort any previous row's in-flight explain request (v2 Section 4.3)
+        state.diagController?.abort();
+        const ctrl = new AbortController();
+        state.diagController = ctrl;
+
+        const cacheDiag = (val) => {
+            if (state.diagCache.size >= 50 && !state.diagCache.has(rowKey)) {
+                state.diagCache.delete(state.diagCache.keys().next().value);
+            }
+            state.diagCache.set(rowKey, val);
+        };
+
+        // Determine if active exchange covers this candidate
+        const coversSingle = !isCross && row.exchange === activeVenue;
+        const coversCrossLeg = isCross && (row.longExchange === activeVenue || row.shortExchange === activeVenue);
+        if (!coversSingle && !coversCrossLeg) {
+            cacheDiag({
+                status: 'not_covered',
+                isCross,
+                activeVenue,
+                uncoveredVenue: isCross ? `${VENUE_NAME[row.longExchange] || row.longExchange} / ${VENUE_NAME[row.shortExchange] || row.shortExchange}` : (VENUE_NAME[row.exchange] || row.exchange),
+                fetchedAt: Date.now(),
+            });
+            renderBoardTable();
+            return;
+        }
+
+        cacheDiag({ status: 'loading', isCross, fetchedAt: Date.now() });
+        renderBoardTable();
+
+        const assetClass = isEquity ? 'tokenized_equity_derivative' : 'crypto_perp';
+        const consumer = isEquity ? 'equity' : 'scanner';
+        const baseQs = `assetClass=${encodeURIComponent(assetClass)}&consumer=${encodeURIComponent(consumer)}&symbol=${encodeURIComponent(row.symbol)}`;
+        const uncoveredLegVenue = isCross
+            ? (row.longExchange === activeVenue ? row.shortExchange : row.longExchange)
+            : null;
+        try {
+            const [obsResp, openResp] = await Promise.all([
+                fetch(`/api/market-discovery/explain?${baseQs}&action=observe`, {
+                    signal: ctrl.signal, credentials: 'same-origin', headers: getAuthHeaders(),
+                }),
+                fetch(`/api/market-discovery/explain?${baseQs}&action=open`, {
+                    signal: ctrl.signal, credentials: 'same-origin', headers: getAuthHeaders(),
+                }),
+            ]);
+            if (ctrl.signal.aborted) return;
+            if (obsResp.status === 409 || openResp.status === 409) {
+                cacheDiag({ status: 'expired', isCross, fetchedAt: Date.now() });
+                renderBoardTable();
+                return;
+            }
+            if (!obsResp.ok) {
+                cacheDiag({ status: 'unavailable', isCross, fetchedAt: Date.now() });
+                renderBoardTable();
+                return;
+            }
+            const obsData = await obsResp.json().catch(() => ({}));
+            const openData = openResp.ok ? await openResp.json().catch(() => ({})) : null;
+            if (ctrl.signal.aborted) return;
+            const obsRow = Array.isArray(obsData.rows) ? obsData.rows[0] : null;
+            const openRow = Array.isArray(openData?.rows) ? openData.rows[0] : null;
+            cacheDiag({
+                status: 'ok',
+                isCross,
+                activeVenue,
+                uncoveredLegVenue,
+                batchId: obsData.id || null,
+                batchAt: obsData.at || null,
+                observeReason: obsRow?.reason || 'not_observed',
+                openStatus: openResp.ok ? 'ok' : 'unavailable',
+                openAccess: openRow?.access || null,
+                events: Array.isArray(obsRow?.events) ? obsRow.events : [],
+                fetchedAt: Date.now(),
+            });
+            renderBoardTable();
+        } catch {
+            if (ctrl.signal.aborted) return;
+            cacheDiag({ status: 'unavailable', isCross, fetchedAt: Date.now() });
+            renderBoardTable();
+        }
+    }
+
+    function renderRowDetailExpansion(row, rowKey, colspan, isCross) {
+        const curated = row.curated || null;
+        const tierMeta = curated?.tier ? (CURATED_TIER_META[curated.tier] || null) : null;
+        const drivers = Array.isArray(curated?.topDrivers) ? curated.topDrivers.slice(0, 3) : [];
+        const uncertainty = curated?.primaryUncertainty || (isCross
+            ? '当前仅为盘口初筛，未验证目标金额下的逐档深度可成交性'
+            : '单所榜单未包含深层订单簿验证，下单前须核对滑点与方向');
+
+        const scenarioHtml = isCross && curated
+            ? `<div class="mono text-dim" style="font-size:11px;">
+                ${esc(t('收敛 / 持平 / 扩大'))}: ${curated.nextWindowConvergenceNetBps ?? '--'} / ${curated.nextWindowFlatNetBps ?? '--'} / ${curated.nextWindowWidenNetBps ?? '--'} bps
+                · ${esc(t('未来8H已知费率'))}: ${curated.nextWindowFundingBps != null ? `${curated.nextWindowFundingBps >= 0 ? '+' : ''}${curated.nextWindowFundingBps}bps` : '--'}
+                ${curated.breakEvenStatus ? ` · ${esc(translateCuratedText(curated.breakEvenStatus))}` : ''}
+            </div>`
+            : '';
+
+        const altDirs = isCross && Array.isArray(curated?.alternateDirections) && curated.alternateDirections.length
+            ? `<div style="margin-top:4px; display:flex; flex-direction:column; gap:4px;">
+                <div class="text-dim" style="font-size:11px;">${esc(t('其余有向组合'))} (${curated.alternateDirections.length})</div>
+                ${curated.alternateDirections.slice(0, 5).map((alt) => {
+                    const altTier = CURATED_TIER_META[alt.tier] || { text: alt.tier, tone: '' };
+                    return `<div class="mb-alt-dir-row">
+                        <span class="mono" translate="no">
+                            <span class="text-green">${esc(t('多'))} ${esc(VENUE_SHORT[alt.longExchange] || alt.longExchange)}</span> /
+                            <span class="text-red">${esc(t('空'))} ${esc(VENUE_SHORT[alt.shortExchange] || alt.shortExchange)}</span>
+                            · ${alt.entryPriceSpreadBps != null ? `${alt.entryPriceSpreadBps >= 0 ? '+' : ''}${alt.entryPriceSpreadBps}bps` : '--'}
+                            · APR ${fmtPct(alt.annualizedSpreadPct, 1)}
+                        </span>
+                        <span style="display:inline-flex; align-items:center; gap:4px;">
+                            <span class="mb-row-tag" data-tone="${altTier.tone}">${esc(t(altTier.text))}</span>
+                            <button type="button" class="mb-mini-btn" data-mb-lock-alt="${esc(row.symbol)}" data-alt-key="${esc(alt.candidateKey)}" data-alt-sel="${esc(alt.selectionId || '')}" data-alt-long="${esc(alt.longExchange)}" data-alt-short="${esc(alt.shortExchange)}" data-readonly-exempt="1">${esc(t('锁此方向'))}</button>
+                        </span>
+                    </div>`;
+                }).join('')}
+            </div>`
+            : '';
+
+        // Strict evidence-bounded read-only diagnostics panel (v2 Section 4.3)
+        const diag = state.diagCache.get(rowKey);
+        let diagBody = `<div class="text-dim">${esc(t('正在查询系统只读诊断…'))}</div>`;
+        if (diag?.status === 'not_covered') {
+            const msg = t('主扫描器仅监控当前主所 {venue}', { venue: VENUE_NAME[diag.activeVenue] || diag.activeVenue });
+            diagBody = `<dl class="mb-diag-kv">
+                <dt>${esc(t('本批次观察状态'))}</dt><dd><span class="mb-row-tag" data-tone="warn">${esc(t('未覆盖'))}</span> ${esc(msg)}</dd>
+                ${diag.isCross ? `<dt>${esc(t('跨所策略未接入'))}</dt><dd class="text-dim">${esc(t('跨所策略未接入'))}</dd>` : ''}
+            </dl>`;
+        } else if (diag?.status === 'expired') {
+            diagBody = `<div class="text-dim"><span class="mb-row-tag" data-tone="warn">${esc(t('未覆盖'))}</span> ${esc(t('批次已过期或政策变更'))}</div>`;
+        } else if (diag?.status === 'unavailable') {
+            diagBody = `<div class="text-dim"><span class="mb-row-tag" data-tone="warn">${esc(t('未覆盖'))}</span> ${esc(t('诊断暂不可用'))}</div>`;
+        } else if (diag?.status === 'ok') {
+            const hasBatch = Boolean(diag.batchId);
+            const obsTxt = hasBatch
+                ? (DIAG_REASON_LABELS[diag.observeReason] || diag.observeReason)
+                : '暂无观察批次';
+            const openTxt = diag.openStatus === 'unavailable'
+                ? '诊断暂不可用'
+                : (diag.openAccess ? (DIAG_ACCESS_LABELS[diag.openAccess] || diag.openAccess) : '未覆盖');
+            const batchTimeTxt = diag.batchAt
+                ? ` · ${window.QuantUI?.formatTime?.(diag.batchAt) || new Date(diag.batchAt).toLocaleTimeString()}`
+                : '';
+            const batchMeta = hasBatch ? ` (#${esc(String(diag.batchId).slice(0, 10))}${esc(batchTimeTxt)})` : '';
+            const eventsTxt = diag.events.length
+                ? diag.events.slice(0, 3).map((ev) => {
+                    const st = ev.status ? `:${ev.status}` : '';
+                    const ex = ev.execution ? `/${ev.execution}` : '';
+                    return `${ev.strategy || 'strategy'}${st}${ex}`;
+                }).join(', ')
+                : '--';
+            const counterLegHtml = diag.isCross && diag.uncoveredLegVenue
+                ? `<dt>${esc(t('对侧腿状态'))}</dt><dd><span class="mb-row-tag" data-tone="warn">${esc(t('未覆盖'))}</span> <span translate="no">${esc(VENUE_NAME[diag.uncoveredLegVenue] || diag.uncoveredLegVenue)}</span></dd>`
+                : '';
+            diagBody = `<dl class="mb-diag-kv">
+                <dt>${esc(t('本批次观察状态'))}</dt><dd>${!hasBatch ? `<span class="mb-row-tag" data-tone="warn">${esc(t('未覆盖'))}</span> ` : ''}${esc(t(obsTxt))}${batchMeta}</dd>
+                <dt>${esc(t('当前开仓政策资格'))}</dt><dd>${esc(t(openTxt))}</dd>
+                <dt>${esc(t('阶段事件'))}</dt><dd translate="no">${esc(eventsTxt)}</dd>
+                ${counterLegHtml}
+                ${diag.isCross ? `<dt>${esc(t('跨所策略未接入'))}</dt><dd class="text-dim">${esc(t('主扫描器仅监控当前主所 {venue}', { venue: VENUE_NAME[diag.activeVenue] || diag.activeVenue }))}</dd>` : ''}
+            </dl>`;
+        }
+
+        const existingWatch = state.watchlist.find((w) => w.candidateKey === rowKey);
+        const defaultMetric = isCross
+            ? (state.board === 'cross_spread' ? 'entryPriceSpreadBps' : 'annualizedSpreadPct')
+            : 'priceChange24h';
+        const draft = state.watchDrafts.get(rowKey);
+        const curCond = draft || existingWatch?.condition || { metric: defaultMetric, operator: 'gte', threshold: isCross ? 10 : 5, hysteresis: 1, minDwellSec: 15, cooldownSec: 300 };
+        const notesVal = draft ? (draft.notes ?? '') : (existingWatch?.notes || '');
+        const metricOpts = isCross
+            ? [['entryPriceSpreadBps', '入场价差'], ['annualizedSpreadPct', '日化 / 年化费率差']]
+            : [['priceChange24h', '24H 涨跌'], ['price', '最新价'], ['spreadBps', '价差 / OI'], ['fundingAnnualizedPct', '资金费率 (年化)']];
+
+        return `<tr class="mb-detail-row" data-detail-for="${esc(rowKey)}">
+            <td colspan="${colspan}">
+                <div class="mb-detail-grid">
+                    <div class="mb-detail-card">
+                        <h4>
+                            <span>${esc(t('入选依据与不确定性'))}</span>
+                            ${tierMeta ? `<span class="mb-row-tag" data-tone="${tierMeta.tone}">${esc(t(tierMeta.text))}</span>` : ''}
+                        </h4>
+                        ${drivers.length ? `<ul class="mb-detail-list">${drivers.map((d) => `<li>${esc(translateCuratedText(d))}</li>`).join('')}</ul>` : ''}
+                        <div class="text-dim" style="font-size:11.5px;"><strong>${esc(t('主要不确定性'))}:</strong> ${esc(translateCuratedText(uncertainty))}</div>
+                        ${scenarioHtml}
+                        ${altDirs}
+                    </div>
+                    <div class="mb-detail-card">
+                        <h4><span>${esc(t('系统只读诊断'))}</span><span class="text-dim mono" style="font-size:10.5px;">explain</span></h4>
+                        ${diagBody}
+                        <div style="margin-top:auto; display:flex; gap:6px; flex-wrap:wrap;">
+                            <button type="button" class="mb-mini-btn is-secondary" data-mb-register-row-manifest="${esc(rowKey)}" data-row-sel="${esc(row.selectionId || '')}">${esc(t('登记此候选清单'))}</button>
+                        </div>
+                    </div>
+                    <div class="mb-detail-card">
+                        <h4><span>${esc(t('关注与阈值提醒'))}</span>${existingWatch ? `<span class="mb-row-tag" data-tone="ok">${esc(t('已关注'))}</span>` : ''}</h4>
+                        <div class="mb-watch-form" data-watch-form="${esc(rowKey)}">
+                            <select class="cyber-input" data-wf="metric" data-readonly-exempt="1">
+                                ${metricOpts.map(([k, lbl]) => `<option value="${k}" ${curCond.metric === k ? 'selected' : ''}>${esc(t(lbl))}</option>`).join('')}
+                            </select>
+                            <select class="cyber-input" data-wf="operator" data-readonly-exempt="1">
+                                <option value="gte" ${curCond.operator === 'gte' ? 'selected' : ''}>≥</option>
+                                <option value="lte" ${curCond.operator === 'lte' ? 'selected' : ''}>≤</option>
+                            </select>
+                            <input type="number" step="any" class="cyber-input" data-wf="threshold" data-readonly-exempt="1" value="${esc(curCond.threshold)}" placeholder="${esc(t('阈值'))}" title="${esc(t('阈值'))}" />
+                            <input type="number" step="any" min="0" class="cyber-input" data-wf="hysteresis" data-readonly-exempt="1" value="${esc(curCond.hysteresis)}" placeholder="${esc(t('退出滞后'))}" title="${esc(t('退出滞后'))}" />
+                            <input type="number" min="0" max="3600" class="cyber-input" data-wf="minDwellSec" data-readonly-exempt="1" value="${esc(curCond.minDwellSec)}" placeholder="${esc(t('最短持续(秒)'))}" title="${esc(t('最短持续(秒)'))}" />
+                            <input type="number" min="10" max="86400" class="cyber-input" data-wf="cooldownSec" data-readonly-exempt="1" value="${esc(curCond.cooldownSec)}" placeholder="${esc(t('冷却(秒)'))}" title="${esc(t('冷却(秒)'))}" />
+                            <input type="text" maxlength="120" class="cyber-input mb-watch-full" data-wf="notes" data-readonly-exempt="1" value="${esc(notesVal)}" placeholder="${esc(t('备注'))}" />
+                            <button type="button" class="mb-mini-btn mb-watch-full" data-mb-save-watch="${esc(rowKey)}">${esc(t('保存关注规则'))}</button>
+                        </div>
+                    </div>
+                </div>
+            </td>
+        </tr>`;
+    }
+
+    function renderRegistryPanel() {
+        const wCnt = $('mb-watch-count');
+        const mCnt = $('mb-manifest-count');
+        const wBox = $('mb-watchlist-box');
+        const mBox = $('mb-manifests-box');
+        if (wCnt) wCnt.textContent = String(state.watchlist.length);
+        if (mCnt) mCnt.textContent = String(state.manifests.length);
+
+        if (wBox) {
+            if (!state.watchlist.length) {
+                wBox.innerHTML = `<div class="text-dim" style="font-size:11.5px;">${esc(t('暂无关注候选'))}</div>`;
+            } else {
+                wBox.innerHTML = state.watchlist.map((w) => {
+                    const st = WATCH_STATUS_META[w.runtime?.status || 'idle'] || WATCH_STATUS_META.idle;
+                    const dirStr = w.longExchange && w.shortExchange
+                        ? `${VENUE_SHORT[w.longExchange] || w.longExchange}/${VENUE_SHORT[w.shortExchange] || w.shortExchange}`
+                        : (w.scope || '').toUpperCase();
+                    const condStr = w.condition
+                        ? `${w.condition.metric} ${w.condition.operator === 'gte' ? '≥' : '≤'} ${w.condition.threshold} (${w.condition.minDwellSec}s)`
+                        : '--';
+                    return `<div class="mb-reg-item">
+                        <div class="mb-reg-item-head">
+                            <span class="mono" translate="no"><strong>${esc(w.symbol)}</strong> · ${esc(dirStr)}</span>
+                            <span style="display:inline-flex; align-items:center; gap:4px;">
+                                <span class="mb-row-tag" data-tone="${st.tone}">${esc(t(st.text))}</span>
+                                <button type="button" class="mb-mini-btn is-secondary" data-mb-watch-del="${esc(w.id)}" data-watch-sym="${esc(w.symbol)}">×</button>
+                            </span>
+                        </div>
+                        <div class="mono text-dim" style="font-size:10.5px;">${esc(condStr)}${w.runtime?.invalidReason ? ` · ${esc(translateCuratedText(w.runtime.invalidReason))}` : ''}</div>
+                    </div>`;
+                }).join('') + (state.alertEvents.length
+                    ? state.alertEvents.slice(0, 5).map((ev) => `<div class="mb-reg-item">
+                        <div class="mb-reg-item-head">
+                            <span class="mono" translate="no">⚡ ${esc(ev.symbol)} ${esc(ev.metric)}=${esc(ev.metricValue)}</span>
+                            ${ev.status === 'reviewed'
+                                ? `<span class="mb-row-tag" data-tone="ok">${esc(t('已复核'))}</span>`
+                                : `<button type="button" class="mb-mini-btn" data-mb-alert-review="${esc(ev.id)}">${esc(t('标记复核'))}</button>`}
+                        </div>
+                    </div>`).join('')
+                    : '');
+            }
+        }
+
+        if (mBox) {
+            if (!state.manifests.length) {
+                mBox.innerHTML = `<div class="text-dim" style="font-size:11.5px;">${esc(t('暂无已登记研究清单'))}</div>`;
+            } else {
+                mBox.innerHTML = state.manifests.slice(0, 8).map((mf) => `
+                    <div class="mb-reg-item">
+                        <div class="mb-reg-item-head">
+                            <span class="mono" translate="no"><strong>${esc(mf.manifestId)}</strong></span>
+                            <span class="mb-row-tag" data-tone="${mf.viewMode === 'curated' ? 'ok' : 'warn'}">${esc(t(mf.viewMode === 'curated' ? '精选复核' : '原始'))}</span>
+                        </div>
+                        <div class="mono text-dim" style="font-size:10.5px;" translate="no">${esc((mf.candidates || []).map((c) => c.symbol).join('/'))} · ${esc(String(mf.createdAt || '').slice(5, 16).replace('T', ' '))}</div>
+                    </div>
+                `).join('');
+            }
+        }
+        syncWriteGating();
+    }
+
+    async function saveWatchRuleForRow(rowKey) {
+        if (isWriteConfigLocked()) {
+            showToast(t('关注与阈值提醒'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        const row = findRowByKey(rowKey);
+        if (!row) return;
+        const form = document.querySelector(`[data-watch-form="${CSS.escape(rowKey)}"]`);
+        const readVal = (k) => form?.querySelector(`[data-wf="${k}"]`)?.value ?? '';
+        const thresholdNum = Number(readVal('threshold'));
+        const condition = Number.isFinite(thresholdNum) && readVal('threshold') !== ''
+            ? {
+                metric: readVal('metric') || (state.scope === 'cross' ? 'entryPriceSpreadBps' : 'priceChange24h'),
+                operator: readVal('operator') === 'lte' ? 'lte' : 'gte',
+                threshold: thresholdNum,
+                hysteresis: Math.max(0, Number(readVal('hysteresis')) || 0),
+                minDwellSec: Math.max(0, Math.floor(Number(readVal('minDwellSec')) || 0)),
+                cooldownSec: Math.max(10, Math.floor(Number(readVal('cooldownSec')) || 300)),
+            }
+            : null;
+        try {
+            const resp = await fetch('/api/market-boards/watchlist', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify({
+                    candidateKey: rowKey,
+                    symbol: row.symbol,
+                    scope: state.scope,
+                    board: state.board,
+                    assetClass: row.assetClass || (state.board === 'us_equity' ? 'us_equity' : 'crypto_perp'),
+                    longExchange: row.longExchange || null,
+                    shortExchange: row.shortExchange || null,
+                    condition,
+                    notes: String(readVal('notes') || '').trim().slice(0, 120),
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            state.watchlist = Array.isArray(data.items) ? data.items : state.watchlist;
+            state.watchDrafts.delete(rowKey);
+            renderRegistryPanel();
+            renderBoardTable();
+            showToast(t('关注与阈值提醒'), `${row.symbol} ${t('已关注')}`, 'success');
+        } catch (err) {
+            showToast(t('关注与阈值提醒'), t(err.message || '保存失败'), 'error');
+        }
+    }
+
+    async function quickToggleWatch(rowKey) {
+        if (isWriteConfigLocked()) {
+            showToast(t('关注与阈值提醒'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        const existing = state.watchlist.find((w) => w.candidateKey === rowKey);
+        if (existing) {
+            await removeWatchlistItem(existing.id, existing.symbol);
+            return;
+        }
+        const row = findRowByKey(rowKey);
+        if (!row) return;
+        try {
+            const resp = await fetch('/api/market-boards/watchlist', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify({
+                    candidateKey: rowKey,
+                    symbol: row.symbol,
+                    scope: state.scope,
+                    board: state.board,
+                    assetClass: row.assetClass || (state.board === 'us_equity' ? 'us_equity' : 'crypto_perp'),
+                    longExchange: row.longExchange || null,
+                    shortExchange: row.shortExchange || null,
+                    condition: null,
+                    notes: '',
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            state.watchlist = Array.isArray(data.items) ? data.items : state.watchlist;
+            state.watchDrafts.delete(rowKey);
+            renderRegistryPanel();
+            renderBoardTable();
+            showToast(t('关注与阈值提醒'), `${row.symbol} ${t('已关注')}`, 'success');
+        } catch (err) {
+            showToast(t('关注与阈值提醒'), t(err.message || '保存失败'), 'error');
+        }
+    }
+
+    async function removeWatchlistItem(id, symbol) {
+        if (isWriteConfigLocked()) {
+            showToast(t('关注与阈值提醒'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        const confirmed = window.QuantUI?.Modal?.confirm
+            ? await window.QuantUI.Modal.confirm({
+                title: t('移除关注候选'),
+                message: t('确认移除关注候选「{symbol}」？', { symbol: symbol || '' }),
+                confirmText: t('删除'),
+                cancelText: t('取消'),
+                tone: 'danger',
+            })
+            : false;
+        if (!confirmed) return;
+        try {
+            const resp = await fetch(`/api/market-boards/watchlist/${encodeURIComponent(id)}`, {
+                method: 'DELETE',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'X-Quant-No-Overlay': '1' }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            state.watchlist = Array.isArray(data.items) ? data.items : state.watchlist.filter((w) => w.id !== id);
+            renderRegistryPanel();
+            renderBoardTable();
+        } catch (err) {
+            showToast(t('关注与阈值提醒'), t(err.message || '删除失败'), 'error');
+        }
+    }
+
+    async function evaluateWatchlistNow() {
+        if (isWriteConfigLocked()) {
+            showToast(t('关注与阈值提醒'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        try {
+            const resp = await fetch('/api/market-boards/watchlist/evaluate', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'X-Quant-No-Overlay': '1' }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            state.watchlist = Array.isArray(data.items) ? data.items : state.watchlist;
+            state.alertEvents = Array.isArray(data.events) ? data.events : state.alertEvents;
+            renderRegistryPanel();
+            for (const ev of data.newlyTriggered || []) {
+                showToast(t('提醒触发：{symbol}', { symbol: ev.symbol }), `${ev.metric} = ${ev.metricValue}`, 'warning');
+            }
+        } catch (err) {
+            showToast(t('关注与阈值提醒'), t(err.message || '评估失败'), 'error');
+        }
+    }
+
+    async function markAlertReviewed(eventId) {
+        if (isWriteConfigLocked()) return;
+        try {
+            const resp = await fetch(`/api/market-boards/watchlist/alerts/${encodeURIComponent(eventId)}/review`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify({ reviewNote: 'reviewed' }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data.success) {
+                state.alertEvents = Array.isArray(data.events) ? data.events : state.alertEvents;
+                renderRegistryPanel();
+            }
+        } catch {}
+    }
+
+    async function recordCurrentObservation() {
+        if (isWriteConfigLocked()) {
+            showToast(t('登记当前观测'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        try {
+            const resp = await fetch('/api/board-research/observations', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify({
+                    scope: state.scope,
+                    board: state.board,
+                    viewMode: state.viewMode,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
+            showToast(
+                t('登记当前观测'),
+                data.deduplicated
+                    ? t('已记录去重观测快照（同时间窗已合并）')
+                    : t('已登记当前榜单观测快照：{id}', { id: data.observation?.observationId || '' }),
+                'success',
+            );
+        } catch (err) {
+            showToast(t('登记当前观测'), t(err.message || '保存失败'), 'error');
+        }
+    }
+
+    async function registerManifestPayload(payload) {
+        if (isWriteConfigLocked()) {
+            showToast(t('登记研究清单'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        try {
+            const resp = await fetch('/api/board-research/manifests', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success || !data.manifest) throw new Error(data.message || `HTTP ${resp.status}`);
+            state.manifests = [data.manifest, ...state.manifests.filter((m) => m.manifestId !== data.manifest.manifestId)].slice(0, 20);
+            renderRegistryPanel();
+            showToast(t('登记研究清单'), t('已登记不可变研究清单：{id}', { id: data.manifest.manifestId }), 'success');
+        } catch (err) {
+            showToast(t('登记研究清单'), t(err.message || '保存失败'), 'error');
+        }
     }
 
     function renderHealthStrip() {
@@ -783,13 +1447,18 @@
             const selId = r.selectionId || '';
             const exactSelected = state.basketEntries.some((e) => e.symbol === r.symbol && (!e.candidateKey || e.candidateKey === rowKey));
             const diffDirectionInBasket = inBasket && !exactSelected;
+            const watched = isWatchedKey(rowKey);
+            const expanded = state.expandedRowKey === rowKey;
+            const curatedTag = r.curated?.tier && CURATED_TIER_META[r.curated.tier]
+                ? `<span class="mb-row-tag" data-tone="${CURATED_TIER_META[r.curated.tier].tone}">${esc(t(CURATED_TIER_META[r.curated.tier].text))}</span>`
+                : '';
             return `<tr class="${inBasket ? 'is-selected' : ''}${flCls}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}">
                 <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1" ${exactSelected ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
                 <td class="mono text-dim">${idx + 1}</td>
                 <td>
                     <div class="mb-sym-cell">
                         <span class="mb-sym-name" translate="no">${esc(r.symbol)}</span>
-                        ${sectorTag}${tagsHtml}
+                        ${curatedTag}${sectorTag}${tagsHtml}
                     </div>
                 </td>
                 <td class="mono">${fmtPrice(r.price)}</td>
@@ -806,12 +1475,15 @@
                 <td>
                     <div class="mb-row-actions">
                         <button type="button" class="mb-mini-btn${exactSelected ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1">${esc(exactSelected ? t('已入篮') : diffDirectionInBasket ? t('替换入篮') : t('+ 入篮'))}</button>
+                        <button type="button" class="mb-mini-btn is-secondary${expanded ? ' is-selected' : ''}" data-mb-expand="${esc(rowKey)}" data-readonly-exempt="1">${esc(t('详情'))}</button>
+                        <button type="button" class="mb-mini-btn is-secondary${watched ? ' is-selected' : ''}" data-mb-watch="${esc(rowKey)}" title="${esc(watched ? t('已关注') : t('关注'))}">${watched ? '★' : '☆'}</button>
                         ${localVenue ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-chart="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-readonly-exempt="1" title="${esc(t('跳转查看K线'))}">${esc(t('K线'))}</button>
                         <button type="button" class="mb-mini-btn is-secondary" data-mb-open="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-readonly-exempt="1" title="${esc(t('预填手动开仓抽屉'))}">${esc(t('开仓'))}</button>` : ''}
                     </div>
                 </td>
-            </tr>`;
+            </tr>${expanded ? renderRowDetailExpansion(r, rowKey, 11, false) : ''}`;
         }).join('');
+        syncWriteGating();
     }
 
     function renderCrossTable(thead, tbody) {
@@ -826,7 +1498,7 @@
             <th class="mb-sortable" data-sort="maxPriceSpreadBps">${esc(t('双腿末价差'))}${sortArrow('maxPriceSpreadBps')}</th>
             <th class="mb-sortable" data-sort="breakEvenDays">${esc(t('预估回本'))}${sortArrow('breakEvenDays')}</th>
             <th class="mb-sortable" data-sort="minLegVolume24h">${esc(t('最小腿成交额 / 流动性'))}${sortArrow('minLegVolume24h')}</th>
-            <th class="mb-sortable" data-sort="arbScore">${esc(t('套利分'))}${sortArrow('arbScore')}</th>
+            ${state.viewMode === 'curated' ? `<th>${esc(t('精选等级'))}</th>` : `<th class="mb-sortable" data-sort="arbScore">${esc(t('套利分'))}${sortArrow('arbScore')}</th>`}
             <th>${esc(t('操作'))}</th>
         </tr>`;
 
@@ -857,6 +1529,11 @@
             const selId = r.selectionId || '';
             const exactSelected = state.basketEntries.some((e) => e.symbol === r.symbol && (!e.candidateKey || e.candidateKey === rowKey));
             const diffDirectionInBasket = inBasket && !exactSelected;
+            const watched = isWatchedKey(rowKey);
+            const expanded = state.expandedRowKey === rowKey;
+            const curatedTag = r.curated?.tier && CURATED_TIER_META[r.curated.tier]
+                ? `<span class="mb-row-tag" data-tone="${CURATED_TIER_META[r.curated.tier].tone}">${esc(t(CURATED_TIER_META[r.curated.tier].text))}</span>`
+                : '';
 
             return `<tr class="${inBasket ? 'is-selected' : ''}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}">
                 <td><input type="checkbox" class="mb-row-chk" data-sym="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1" ${exactSelected ? 'checked' : ''} aria-label="${esc(r.symbol)}"></td>
@@ -865,7 +1542,7 @@
                     <div class="mb-sym-cell">
                         <span class="mb-sym-name" translate="no">${esc(r.symbol)}</span>
                         <span class="mb-row-tag">${r.exchangesCount}${esc(t('所'))}</span>
-                        ${mismatchTag}
+                        ${curatedTag}${mismatchTag}
                     </div>
                 </td>
                 <td class="mono" style="font-size:11.5px;">
@@ -893,25 +1570,47 @@
                     ${fmtUsdCompact(r.minLegVolume24h)}
                     <span class="mb-row-tag" data-tone="${liqTone}">${r.liquidityGrade}</span>
                 </td>
-                <td class="mono text-cyan" style="font-weight:700;">${r.arbScore == null ? '--' : r.arbScore.toFixed(1)}</td>
+                <td class="mono text-cyan" style="font-weight:700;">${state.viewMode === 'curated' ? (r.curated?.tier ? esc(t(CURATED_TIER_META[r.curated.tier]?.text || r.curated.tier)) : '--') : (r.arbScore == null ? '--' : r.arbScore.toFixed(1))}</td>
                 <td>
                     <div class="mb-row-actions">
                         <button type="button" class="mb-mini-btn${exactSelected ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1">${esc(exactSelected ? t('已入篮') : diffDirectionInBasket ? t('替换入篮') : t('+ 入篮'))}</button>
+                        <button type="button" class="mb-mini-btn is-secondary${expanded ? ' is-selected' : ''}" data-mb-expand="${esc(rowKey)}" data-readonly-exempt="1">${esc(t('详情'))}</button>
+                        <button type="button" class="mb-mini-btn is-secondary${watched ? ' is-selected' : ''}" data-mb-watch="${esc(rowKey)}" title="${esc(watched ? t('已关注') : t('关注'))}">${watched ? '★' : '☆'}</button>
                         ${r.venues?.[state.activeExchange] ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-chart="${esc(r.symbol)}" data-mb-equity="0" data-readonly-exempt="1">${esc(t('K线'))}</button>` : ''}
                     </div>
                 </td>
-            </tr>`;
+            </tr>${expanded ? renderRowDetailExpansion(r, rowKey, 12, true) : ''}`;
         }).join('');
+        syncWriteGating();
     }
 
     // =========================================================================
     // BASKET & AI ANALYSIS WORKBENCH
     // =========================================================================
 
-    function findRowEntryForSymbol(sym, selectionId) {
+    function findRowEntryForSymbol(sym, selectionId, candidateKey) {
         if (!state.snapshot) return null;
         if (state.scope === 'cross') {
             const rows = state.snapshot.crossRows || [];
+            // First check alternate directed combinations if selectionId or candidateKey matches an alternate
+            if (selectionId || candidateKey) {
+                for (const r of rows) {
+                    const alts = r.curated?.alternateDirections || [];
+                    const alt = alts.find((a) => (selectionId && a.selectionId === selectionId) || (candidateKey && a.candidateKey === candidateKey));
+                    if (alt) {
+                        return {
+                            symbol: r.symbol,
+                            candidateKey: alt.candidateKey,
+                            selectionId: alt.selectionId || null,
+                            scope: 'cross',
+                            board: r.board || state.board,
+                            longExchange: alt.longExchange,
+                            shortExchange: alt.shortExchange,
+                            legacy: !alt.selectionId,
+                        };
+                    }
+                }
+            }
             const row = (selectionId && rows.find((r) => r.selectionId === selectionId)) || rows.find((r) => r.symbol === sym);
             if (!row) return null;
             return {
@@ -955,15 +1654,15 @@
             showToast(t('AI 组合分析篮'), t('不支持该合约名称格式，请从榜单选择有效标的'), 'warning');
             return;
         }
-        const matched = findRowEntryForSymbol(sym, opts.selectionId);
+        const matched = findRowEntryForSymbol(sym, opts.selectionId, opts.candidateKey);
         const nextEntry = matched || {
             symbol: sym,
             candidateKey: opts.candidateKey || null,
             selectionId: opts.selectionId || null,
             scope: state.scope,
             board: state.board,
-            longExchange: null,
-            shortExchange: null,
+            longExchange: opts.longExchange || null,
+            shortExchange: opts.shortExchange || null,
             legacy: !opts.selectionId,
         };
         const idx = state.basketEntries.findIndex((e) => e.symbol === sym);
@@ -1606,7 +2305,10 @@
                     <div class="text-dim">${esc(t('报告时间'))} <span class="mono" translate="no">${esc(window.QuantUI?.formatTime?.(Date.parse(report.createdAt)) || report.createdAt)}</span></div>
                     <div class="mb-report-footer-row">
                         <span class="mono" translate="no">${esc(report.model || t('纯量化'))} · ${(report.durationMs / 1000).toFixed(1)}s · ${tok}${report.cached ? ` · ${t('缓存命中')}` : ''}</span>
-                        <button type="button" class="mb-mini-btn" id="mb-export-md-btn" data-readonly-exempt="1">${esc(t('导出 Markdown'))}</button>
+                        <span style="display:inline-flex; gap:6px; flex-wrap:wrap;">
+                            ${report.id && !report.storageFailed ? `<button type="button" class="mb-mini-btn is-secondary" id="mb-register-report-manifest-btn">${esc(t('登记研报清单'))}</button>` : ''}
+                            <button type="button" class="mb-mini-btn" id="mb-export-md-btn" data-readonly-exempt="1">${esc(t('导出 Markdown'))}</button>
+                        </span>
                     </div>
                     <div>${esc(t(report.disclaimer))}</div>
                 </div>
@@ -1615,6 +2317,7 @@
 
         area.innerHTML = html;
         window.QuantI18n?.apply?.(area);
+        syncWriteGating();
     }
 
     function exportCurrentReportMarkdown() {
@@ -1843,6 +2546,9 @@
             state.initializedScope = true;
             state.scope = nextScope;
             state.sortBy = '';
+            state.expandedRowKey = '';
+            state.diagCache.clear();
+            state.diagController?.abort();
             if (state.board === 'us_equity' && !state.capabilities?.[nextScope]?.supportsTradFiEquityPerp) state.board = 'gainers';
             if (nextScope === 'cross') {
                 if (state.board !== 'cross_arb' && state.board !== 'cross_spread') state.board = 'cross_arb';
@@ -1964,6 +2670,86 @@
             if (modal) window.QuantUI?.Modal?.closeModalElement?.(modal) || modal.classList.remove('show');
         });
 
+        // View mode toggle (Raw / Curated)
+        $('mb-view-mode-group')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-mb-view]');
+            if (!btn) return;
+            const next = btn.dataset.mbView === 'curated' ? 'curated' : 'raw';
+            if (next === state.viewMode) return;
+            state.viewMode = next;
+            state.sortBy = '';
+            state.expandedRowKey = '';
+            state.diagController?.abort();
+            persistPrefs();
+            renderViewModeToggle();
+            startStream(true);
+        });
+
+        $('mb-watch-eval-btn')?.addEventListener('click', () => void evaluateWatchlistNow());
+        $('mb-obs-record-btn')?.addEventListener('click', () => void recordCurrentObservation());
+        $('mb-manifest-register-btn')?.addEventListener('click', () => {
+            if (!state.basketEntries.length) {
+                showToast(t('登记研究清单'), t('请先从左侧榜单勾选或添加至少 1 个标的'), 'warning');
+                return;
+            }
+            const selectionIds = state.basketEntries.map((e) => e.selectionId).filter(Boolean);
+            const unlockedEntries = state.basketEntries.filter((e) => !e.selectionId);
+            if (selectionIds.length > 0 && unlockedEntries.length > 0) {
+                showToast(
+                    t('登记研究清单'),
+                    t('以下标的缺少榜单来源锁定，请从实时榜单重新选择或移除后再分析：{symbols}', {
+                        symbols: unlockedEntries.map((e) => e.symbol).join(', '),
+                    }),
+                    'warning',
+                );
+                return;
+            }
+            const allLocked = selectionIds.length === state.basketEntries.length && selectionIds.length > 0;
+            void registerManifestPayload({
+                scope: state.scope,
+                board: state.board,
+                viewMode: state.viewMode,
+                mode: state.aiMode,
+                assetClass: state.basketClass,
+                ...(allLocked ? { selectionIds } : {
+                    candidates: state.basketEntries.map((e) => ({
+                        symbol: e.symbol,
+                        candidateKey: e.candidateKey || `${state.scope}:${e.symbol}:${state.board}`,
+                        longExchange: e.longExchange || null,
+                        shortExchange: e.shortExchange || null,
+                    })),
+                }),
+            });
+        });
+
+        // Persist inline watch form drafts & flush deferred SSE table redraw when form blurs
+        const syncWatchFormDraft = (target) => {
+            const form = target?.closest?.('[data-watch-form]');
+            if (!form) return;
+            const rk = form.dataset.watchForm;
+            if (!rk) return;
+            const read = (k) => form.querySelector(`[data-wf="${k}"]`)?.value ?? '';
+            state.watchDrafts.set(rk, {
+                metric: read('metric'),
+                operator: read('operator'),
+                threshold: read('threshold'),
+                hysteresis: read('hysteresis'),
+                minDwellSec: read('minDwellSec'),
+                cooldownSec: read('cooldownSec'),
+                notes: read('notes'),
+            });
+        };
+        $('mb-table-body')?.addEventListener('input', (e) => syncWatchFormDraft(e.target));
+        $('mb-table-body')?.addEventListener('change', (e) => syncWatchFormDraft(e.target));
+        $('mb-table-body')?.addEventListener('focusout', () => {
+            setTimeout(() => {
+                if (state.pendingTableRefresh && !document.activeElement?.closest?.('.mb-detail-row')) {
+                    state.pendingTableRefresh = false;
+                    renderBoardTable();
+                }
+            }, 60);
+        });
+
         // Quick basket buttons (capture exact row selectionId + candidateKey)
         const toBasketItem = (r) => ({
             symbol: r.symbol,
@@ -2067,6 +2853,92 @@
                 }
                 return;
             }
+            const expandBtn = e.target.closest('[data-mb-expand]');
+            if (expandBtn) {
+                const rk = expandBtn.dataset.mbExpand || '';
+                if (state.expandedRowKey === rk) {
+                    state.expandedRowKey = '';
+                    state.diagController?.abort();
+                    renderBoardTable();
+                } else {
+                    state.expandedRowKey = rk;
+                    const rowObj = findRowByKey(rk);
+                    renderBoardTable();
+                    if (rowObj) void loadRowDiagnostics(rk, rowObj);
+                }
+                return;
+            }
+            const watchBtn = e.target.closest('[data-mb-watch]');
+            if (watchBtn) {
+                void quickToggleWatch(watchBtn.dataset.mbWatch || '');
+                return;
+            }
+            const saveWatchBtn = e.target.closest('[data-mb-save-watch]');
+            if (saveWatchBtn) {
+                void saveWatchRuleForRow(saveWatchBtn.dataset.mbSaveWatch || '');
+                return;
+            }
+            const delWatchBtn = e.target.closest('[data-mb-watch-del]');
+            if (delWatchBtn) {
+                void removeWatchlistItem(delWatchBtn.dataset.mbWatchDel || '', delWatchBtn.dataset.watchSym || '');
+                return;
+            }
+            const reviewBtn = e.target.closest('[data-mb-alert-review]');
+            if (reviewBtn) {
+                void markAlertReviewed(reviewBtn.dataset.mbAlertReview || '');
+                return;
+            }
+            const lockAltBtn = e.target.closest('[data-mb-lock-alt]');
+            if (lockAltBtn) {
+                void toggleSymbolInBasket(lockAltBtn.dataset.mbLockAlt || '', {
+                    candidateKey: lockAltBtn.dataset.altKey || null,
+                    selectionId: lockAltBtn.dataset.altSel || null,
+                    longExchange: lockAltBtn.dataset.altLong || null,
+                    shortExchange: lockAltBtn.dataset.altShort || null,
+                    addOnly: true,
+                });
+                return;
+            }
+            const regRowBtn = e.target.closest('[data-mb-register-row-manifest]');
+            if (regRowBtn) {
+                const rk = regRowBtn.dataset.mbRegisterRowManifest || '';
+                const sel = regRowBtn.dataset.rowSel || '';
+                const rowObj = findRowByKey(rk);
+                if (!rowObj) return;
+                const diag = state.diagCache.get(rk);
+                void registerManifestPayload({
+                    scope: state.scope,
+                    board: state.board,
+                    viewMode: state.viewMode,
+                    mode: 'board_selection',
+                    assetClass: rowObj.assetClass || (state.board === 'us_equity' ? 'us_equity' : 'crypto_perp'),
+                    ...(sel ? { selectionIds: [sel] } : {
+                        candidates: [{
+                            symbol: rowObj.symbol,
+                            candidateKey: rk,
+                            longExchange: rowObj.longExchange || null,
+                            shortExchange: rowObj.shortExchange || null,
+                        }],
+                    }),
+                    evidenceSummary: diag?.status === 'ok'
+                        ? { discoveryBatchId: diag.batchId, discoveryReason: diag.observeReason, discoveryAccess: diag.openAccess }
+                        : {},
+                });
+                return;
+            }
+            if (e.target.closest('#mb-register-report-manifest-btn')) {
+                if (state.aiReport?.id && !state.aiReport.storageFailed) {
+                    void registerManifestPayload({
+                        scope: state.aiReport.scope,
+                        board: state.board,
+                        viewMode: state.viewMode,
+                        mode: state.aiReport.mode,
+                        assetClass: state.basketClass,
+                        reportId: state.aiReport.id,
+                    });
+                }
+                return;
+            }
             if (e.target.closest('#mb-export-md-btn')) {
                 exportCurrentReportMarkdown();
             }
@@ -2147,12 +3019,14 @@
             if (state.liveLabel) setLiveIndicator(state.liveState, state.liveLabel);
             renderScopeButtons();
             renderCategoryPills();
+            renderViewModeToggle();
             renderPresetsRow();
             renderHealthStrip();
             renderBoardTable();
             renderBasket();
             renderHistorySelect();
             renderAiReport();
+            renderRegistryPanel();
             syncFilterInputsFromState();
             updateRunButtonState();
             syncWriteGating();
@@ -2174,9 +3048,11 @@
         syncFilterInputsFromState();
         renderScopeButtons();
         renderCategoryPills();
+        renderViewModeToggle();
         renderModeCards();
         renderBasket();
         renderAiReport();
+        renderRegistryPanel();
         bindEvents();
         syncWriteGating();
         window.QuantUI?.Modal?.enhanceModals?.();
@@ -2187,7 +3063,7 @@
         syncWriteGating();
         state.active = true;
         const activation = ++state.activation;
-        await Promise.allSettled([loadMeta(activation), loadHistoryList()]);
+        await Promise.allSettled([loadMeta(activation), loadHistoryList(), loadWatchlistAndManifests(activation)]);
         if (activation === state.activation && state.active) startStream(true);
     }
 
@@ -2196,6 +3072,7 @@
         state.activation++;
         state.historySequence++;
         state.analysis?.abort();
+        state.diagController?.abort();
         stopStream();
     }
 

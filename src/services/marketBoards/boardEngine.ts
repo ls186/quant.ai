@@ -15,6 +15,12 @@ import {
 	type RawVenueSnapshot,
 } from "./publicFeeds";
 import {
+	buildCuratedCrossCandidates,
+	CURATED_RULE_VERSION,
+	evaluateCuratedSingleRow,
+	sortCuratedSingleRows,
+} from "./curatedEngine";
+import {
 	buildResolveResponse,
 	normalizeBoardSymbol,
 	promoteSelection,
@@ -314,6 +320,7 @@ export function filterAndRankSingleBoard(
 	rawRows: readonly MarketBoardRow[],
 	query: MarketBoardQuery,
 	heldSymbols?: ReadonlySet<string>,
+	opts?: { unbounded?: boolean },
 ): { totalMatched: number; rows: MarketBoardRow[] } {
 	const q = String(query.query || "").trim().toUpperCase();
 	const minVol = Math.max(0, Number(query.minVolume24h ?? 0) || 0);
@@ -439,7 +446,7 @@ export function filterAndRankSingleBoard(
 	});
 
 	const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
-	return { totalMatched: filtered.length, rows: filtered.slice(0, limit) };
+	return { totalMatched: filtered.length, rows: opts?.unbounded ? filtered : filtered.slice(0, limit) };
 }
 
 type BoardContext = { db?: Pick<Client, "execute">; activeExchange?: MarketBoardExchange };
@@ -525,11 +532,51 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 		const all = await fetchAllVenuesBoardSnapshots();
 		return cachedView(heldSymbols, query, activeExchange, VENUES.map(v => all[v]), () => {
 			const arbBoard: "cross_arb" | "cross_spread" = board === "cross_spread" ? "cross_spread" : "cross_arb";
-			const effectiveQuery = { ...query, scope: "cross" as const, board: arbBoard };
-			const allCross = sharedCrossRows(all, { ...effectiveQuery, heldSymbols });
-			const sorted = sortCrossExchangeRows(allCross, arbBoard, query.sortBy, query.sortDir);
-			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
+			const viewMode = query.viewMode === "curated" ? "curated" as const : "raw" as const;
+			const effectiveQuery = { ...query, scope: "cross" as const, board: arbBoard, viewMode };
 			const now = Date.now();
+			let sorted: CrossExchangeArbRow[];
+
+			if (viewMode === "curated") {
+				// Enumerate ALL 6 directed combinations per symbol BEFORE filtering/ranking (v2 Section 4.2)
+				const grouped = new Map<string, MarketBoardRow[]>();
+				for (const ex of VENUES) {
+					for (const row of all[ex].rows) {
+						if (row.exchange !== ex || row.assetClass !== "crypto_perp") continue;
+						const list = grouped.get(row.symbol) ?? [];
+						list.push(row);
+						grouped.set(row.symbol, list);
+					}
+				}
+				const curatedAll = buildCuratedCrossCandidates(
+					grouped,
+					arbBoard,
+					now,
+					evaluateDirectedPair,
+					(rows) => {
+						const vMap: CrossExchangeArbRow["venues"] = {};
+						for (const r of rows) vMap[r.exchange] = legQuote(r);
+						return vMap;
+					},
+					{
+						query: effectiveQuery.query,
+						minVolume24h: effectiveQuery.minVolume24h,
+						maxSpreadBps: effectiveQuery.maxSpreadBps,
+						onlyPositiveArb: effectiveQuery.onlyPositiveArb,
+						excludeStablecoins: effectiveQuery.excludeStablecoins,
+						isStable: isDiscoveryStable,
+						heldSymbols,
+					},
+				);
+				sorted = query.sortBy && query.sortBy !== "arbScore"
+					? sortCrossExchangeRows(curatedAll, arbBoard, query.sortBy, query.sortDir)
+					: curatedAll;
+			} else {
+				const allCross = sharedCrossRows(all, { ...effectiveQuery, heldSymbols });
+				sorted = sortCrossExchangeRows(allCross, arbBoard, query.sortBy, query.sortDir);
+			}
+
+			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
 			const crossRows = sorted.slice(0, limit).map((row, idx) => {
 				const { candidateKey, selectionId } = registerCrossRowSelection(
 					row,
@@ -539,7 +586,21 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 					row.shortInstrumentRef,
 					now,
 				);
-				return { ...row, board: arbBoard, candidateKey, selectionId };
+				// Also register live selectionIds for every alternate directed pair so user can expand & lock any direction
+				let curated = row.curated;
+				if (curated?.alternateDirections?.length) {
+					const altWithIds = curated.alternateDirections.map((alt) => {
+						const longRow = all[alt.longExchange]?.rows.find((r) => r.symbol === row.symbol && r.assetClass === "crypto_perp");
+						const shortRow = all[alt.shortExchange]?.rows.find((r) => r.symbol === row.symbol && r.assetClass === "crypto_perp");
+						if (!longRow || !shortRow) return alt;
+						const evalAlt = evaluateDirectedPair(longRow, shortRow, arbBoard === "cross_spread", now, row.venues);
+						if (!evalAlt) return alt;
+						const reg = registerCrossRowSelection(evalAlt, effectiveQuery, idx + 1, evalAlt.longInstrumentRef, evalAlt.shortInstrumentRef, now);
+						return { ...alt, candidateKey: reg.candidateKey, selectionId: reg.selectionId };
+					});
+					curated = { ...curated, alternateDirections: altWithIds };
+				}
+				return { ...row, board: arbBoard, candidateKey, selectionId, ...(curated ? { curated } : {}) };
 			});
 			const degradedNotice = VENUES.some(v => !all[v].health.ok || all[v].health.stale)
 				? "部分交易所数据不完整，已排除不可用的报价或指标。"
@@ -548,6 +609,8 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 			return {
 				scope: "cross",
 				board: arbBoard,
+				viewMode,
+				...(viewMode === "curated" ? { curatedRuleVersion: CURATED_RULE_VERSION } : {}),
 				activeExchange,
 				generatedAt: now,
 				totalMatched: sorted.length,
@@ -586,10 +649,28 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 	return cachedView(heldSymbols, query, activeExchange, [snap], () => {
 		const rows = board === "us_equity" ? snap.equities ?? [] : snap.rows;
 		const held = board === "us_equity" && scope !== activeExchange ? undefined : heldSymbols;
-		const effectiveQuery: MarketBoardQuery = { ...query, scope, board };
-		const ranked = filterAndRankSingleBoard(rows, effectiveQuery, held);
+		const viewMode = query.viewMode === "curated" ? "curated" as const : "raw" as const;
+		const effectiveQuery: MarketBoardQuery = { ...query, scope, board, viewMode };
 		const now = Date.now();
-		const taggedRows = ranked.rows.map((row, idx) => {
+		let rankedRows: MarketBoardRow[];
+		let totalMatched: number;
+		if (viewMode === "curated") {
+			// Evaluate curated quality on the ENTIRE filtered candidate universe BEFORE truncating to limit!
+			const fullRanked = filterAndRankSingleBoard(rows, effectiveQuery, held, { unbounded: true });
+			totalMatched = fullRanked.totalMatched;
+			const withCurated = fullRanked.rows.map((row) => ({
+				...row,
+				curated: evaluateCuratedSingleRow(row, board, now),
+			}));
+			const ordered = query.sortBy ? withCurated : sortCuratedSingleRows(withCurated, board);
+			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
+			rankedRows = ordered.slice(0, limit);
+		} else {
+			const ranked = filterAndRankSingleBoard(rows, effectiveQuery, held);
+			totalMatched = ranked.totalMatched;
+			rankedRows = ranked.rows;
+		}
+		const taggedRows = rankedRows.map((row, idx) => {
 			const { candidateKey, selectionId, instrumentRef } = registerSingleRowSelection(row, effectiveQuery, idx + 1, now);
 			return { ...row, candidateKey, selectionId, instrumentRef };
 		});
@@ -609,9 +690,11 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 		return {
 			scope,
 			board,
+			viewMode,
+			...(viewMode === "curated" ? { curatedRuleVersion: CURATED_RULE_VERSION } : {}),
 			activeExchange,
 			generatedAt: now,
-			totalMatched: ranked.totalMatched,
+			totalMatched,
 			rows: taggedRows,
 			crossRows: [],
 			venueHealth: getVenueHealthSnapshot(),

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-boards10">
+<html lang="zh-CN" data-asset-version="20261231-boards11">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -938,7 +938,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards10" data-board-script="/js/market-boards.js?v=20261231-boards10">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards11" data-board-script="/js/market-boards.js?v=20261231-boards11">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -1008,7 +1008,11 @@
                                     </div>
 
                                     <div class="mb-quick-select-bar">
-                                        <span class="text-dim" style="font-size:12px;" data-i18n>勾选标的或点击快捷入篮，右侧一键生成 AI 组合分析：</span>
+                                        <div class="mb-view-toggle" id="mb-view-mode-group" role="group" aria-label="视图模式" data-i18n-attrs>
+                                            <button type="button" id="mb-view-mode-raw" class="mb-view-btn active" data-mb-view="raw" data-readonly-exempt="1" data-i18n>原始</button>
+                                            <button type="button" id="mb-view-mode-curated" class="mb-view-btn" data-mb-view="curated" data-readonly-exempt="1" data-i18n>精选复核</button>
+                                        </div>
+                                        <span class="text-dim mb-quick-hint" style="font-size:12px;" data-i18n>勾选标的或点击快捷入篮，右侧一键生成 AI 组合分析：</span>
                                         <div class="mb-quick-btns">
                                             <button type="button" id="mb-quick-top3" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top3</button>
                                             <button type="button" id="mb-quick-top5" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top5</button>
@@ -1094,6 +1098,25 @@
                                     </div>
 
                                     <div id="mb-ai-report-area" class="mb-report-area" aria-live="polite"></div>
+
+                                    <details id="mb-registry-section" class="advanced-settings-section mb-registry-panel">
+                                        <summary class="mb-registry-summary">
+                                            <span data-i18n>关注提醒与观测台账</span>
+                                            <span class="mb-registry-badges">
+                                                <span id="mb-watch-count" class="qs-badge" data-tone="ok">0</span>
+                                                <span id="mb-manifest-count" class="qs-badge" data-tone="warn">0</span>
+                                            </span>
+                                        </summary>
+                                        <div class="mb-registry-body">
+                                            <div class="mb-registry-actions">
+                                                <button type="button" id="mb-watch-eval-btn" class="mb-mini-btn" data-i18n>立即核验提醒</button>
+                                                <button type="button" id="mb-obs-record-btn" class="mb-mini-btn is-secondary" data-i18n>登记当前观测</button>
+                                                <button type="button" id="mb-manifest-register-btn" class="mb-mini-btn is-secondary" data-i18n>登记研究清单</button>
+                                            </div>
+                                            <div id="mb-watchlist-box" class="mb-registry-list"></div>
+                                            <div id="mb-manifests-box" class="mb-registry-list"></div>
+                                        </div>
+                                    </details>
                                 </section>
                             </aside>
                         </div>
@@ -4488,8 +4511,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261231-boards10"></script>
-    <script src="/locales/modules-en-US.js?v=20261231-boards10"></script>
+    <script src="/locales/en-US.js?v=20261231-boards11"></script>
+    <script src="/locales/modules-en-US.js?v=20261231-boards11"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5349,12 +5372,12 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261231-boards10"></script>
+    <script src="/js/shared/ui-core.js?v=20261231-boards11"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261231-boards10"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
     <script src="/js/operational-review.js?v=20261225-polish1"></script>
-    <script src="/js/tabs.js?v=20261231-boards10"></script>
+    <script src="/js/tabs.js?v=20261231-boards11"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>

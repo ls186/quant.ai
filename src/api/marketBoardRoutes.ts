@@ -7,6 +7,7 @@ import { getAllExchangeCapabilities } from "../services/exchangeCapabilities";
 import { getExchangeType } from "../services/exchangeClient";
 import {
 	BoardBusyError,
+	evaluateDirectedPair,
 	serializeBoardSnapshot,
 	deleteBoardPreset,
 	getMarketBoardSnapshot,
@@ -16,7 +17,16 @@ import {
 	resolveBoardSelections,
 	saveBoardPreset,
 } from "../services/marketBoards/boardEngine";
-import { parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
+import {
+	deleteWatchlistItem,
+	evaluatePrincipalWatchlist,
+	extractWatchMetricFromRow,
+	listWatchAlertEvents,
+	listWatchlistItems,
+	markAlertEventReviewed,
+	upsertWatchlistItem,
+} from "../services/marketBoards/researchRegistry";
+import { normalizeBoardSymbol, parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
 import {
 	analyzeBoardPortfolio,
 	computeBoardPortfolioQuant,
@@ -27,8 +37,17 @@ import {
 	SelectionValidationError,
 	type PortfolioAnalyzerDeps,
 } from "../services/marketBoards/portfolioAnalyzer";
-import { getVenueHealthSnapshot } from "../services/marketBoards/publicFeeds";
-import type { MarketBoardQuery, DeterministicPortfolioQuantReport, PortfolioAiAnalysisReport } from "../services/marketBoards/types";
+import { fetchAllVenuesBoardSnapshots, fetchVenueBoardSnapshot, getVenueHealthSnapshot } from "../services/marketBoards/publicFeeds";
+import type {
+	BoardViewMode,
+	MarketBoardExchange,
+	MarketBoardQuery,
+	DeterministicPortfolioQuantReport,
+	PortfolioAiAnalysisReport,
+	WatchAlertCondition,
+	WatchAlertMetric,
+	WatchAlertOperator,
+} from "../services/marketBoards/types";
 
 const MAX_SSE_CLIENTS = 32;
 const MAX_SNAPSHOT_CLIENTS = 32;
@@ -115,9 +134,12 @@ function parseSnapshotQuery(c: Context): MarketBoardQuery {
 	const sortBy = (c.req.query("sortBy") || "").trim().slice(0, 32) || undefined;
 	const sortDirRaw = (c.req.query("sortDir") || "").trim().toLowerCase();
 	const sortDir = sortDirRaw === "asc" || sortDirRaw === "desc" ? sortDirRaw : undefined;
+	const viewModeRaw = (c.req.query("viewMode") || "").trim().toLowerCase();
+	const viewMode: BoardViewMode | undefined = viewModeRaw === "curated" ? "curated" : viewModeRaw === "raw" ? "raw" : undefined;
 	return {
 		scope,
 		board,
+		...(viewMode ? { viewMode } : {}),
 		query,
 		minVolume24h,
 		maxSpreadBps,
@@ -132,11 +154,15 @@ function parseSnapshotQuery(c: Context): MarketBoardQuery {
 export function createMarketBoardRoutes(
 	db: Pick<Client, "execute">,
 	authorize: (context: Context) => Response | undefined,
-	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage"> & { isConfigReadOnly?: () => boolean },
+	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage"> & {
+		isConfigReadOnly?: () => boolean;
+		resolvePrincipalKey?: (c: Context) => string;
+	},
 ) {
 	const app = new Hono();
 	const jobs = new Map<string, AnalysisJob>();
 	const previewJobs = new Map<string, QuantPreviewJob>();
+	const principalOf = (c: Context) => analyzerDeps?.resolvePrincipalKey ? analyzerDeps.resolvePrincipalKey(c) : derivePrincipalKey(c);
 
 	function checkConfigWritable(c: Context): Response | undefined {
 		const isReadOnly = analyzerDeps?.isConfigReadOnly
@@ -405,7 +431,7 @@ export function createMarketBoardRoutes(
 			return c.json({ success: false, message }, 400);
 		}
 		try {
-			const principalKey = derivePrincipalKey(c);
+			const principalKey = principalOf(c);
 			const { response } = await resolveBoardSelections(req, { principalKey });
 			c.header("Cache-Control", "no-store");
 			return c.json({ success: true, ...response });
@@ -430,7 +456,7 @@ export function createMarketBoardRoutes(
 			return c.json({ success: false, message }, 400);
 		}
 		if (c.req.raw.signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
-		const principalKey = derivePrincipalKey(c);
+		const principalKey = principalOf(c);
 		const job = acquireQuantPreview(request, principalKey);
 		if (!job) {
 			return c.json({ success: false, message: "纯量化预检并发已达上限，请稍后再试" }, 429);
@@ -480,7 +506,7 @@ export function createMarketBoardRoutes(
 		}
 		const signal = c.req.raw.signal;
 		if (signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
-		const principalKey = derivePrincipalKey(c);
+		const principalKey = principalOf(c);
 		const job = acquireAnalysis(request, principalKey);
 		if (!job) return c.json({ success: false, message: "已有 AI 组合分析正在运行，请等待当前分析完成后再试" }, 429);
 		let deliver: QuantListener | undefined;
@@ -558,6 +584,213 @@ export function createMarketBoardRoutes(
 		if (locked) return locked;
 		const deleted = await deleteSavedPortfolioReport(db, c.req.param("id"));
 		return c.json({ success: true, deleted });
+	});
+
+	// =========================================================================
+	// WATCHLIST & IN-APP ALERT RULES (M2.1a — ZERO EXTERNAL NOTIFICATIONS)
+	// =========================================================================
+	const ALLOWED_WATCH_KEYS = new Set([
+		"candidateKey", "symbol", "scope", "board", "assetClass",
+		"longExchange", "shortExchange", "ruleVersion", "condition", "enabled", "notes",
+	]);
+	const ALLOWED_ALERT_METRICS = new Set<WatchAlertMetric>([
+		"price", "priceChange24h", "spreadBps", "fundingAnnualizedPct", "entryPriceSpreadBps", "annualizedSpreadPct",
+	]);
+
+	const ALLOWED_CROSS_METRICS = new Set<WatchAlertMetric>(["entryPriceSpreadBps", "annualizedSpreadPct"]);
+	const ALLOWED_SINGLE_METRICS = new Set<WatchAlertMetric>(["price", "priceChange24h", "spreadBps", "fundingAnnualizedPct"]);
+
+	function parseWatchCondition(raw: unknown, scope: string): WatchAlertCondition | null {
+		if (raw === null || raw === undefined) return null;
+		if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("提醒条件格式无效");
+		const rec = raw as Record<string, unknown>;
+		const metric = String(rec.metric || "") as WatchAlertMetric;
+		if (!ALLOWED_ALERT_METRICS.has(metric)) throw new Error("不支持的提醒指标");
+		if (scope === "cross" && !ALLOWED_CROSS_METRICS.has(metric)) throw new Error("跨所候选仅支持入场价差或年化费率差指标");
+		if (scope !== "cross" && !ALLOWED_SINGLE_METRICS.has(metric)) throw new Error("单所候选不支持跨所套利指标");
+		const operator = String(rec.operator || "") as WatchAlertOperator;
+		if (operator !== "gte" && operator !== "lte") throw new Error("不支持的提醒比较方向");
+		const threshold = Number(rec.threshold);
+		if (!Number.isFinite(threshold)) throw new Error("提醒阈值必须为有效数字");
+		const rawHyst = rec.hysteresis === undefined || rec.hysteresis === null || rec.hysteresis === "" ? 0 : Number(rec.hysteresis);
+		if (!Number.isFinite(rawHyst) || rawHyst < 0) throw new Error("退出滞后必须为非负有限数字");
+		const minDwellRaw = Number(rec.minDwellSec ?? 15);
+		const cooldownRaw = Number(rec.cooldownSec ?? 300);
+		const minDwellSec = Number.isFinite(minDwellRaw) ? Math.max(0, Math.min(3600, Math.floor(minDwellRaw))) : 15;
+		const cooldownSec = Number.isFinite(cooldownRaw) ? Math.max(10, Math.min(86400, Math.floor(cooldownRaw))) : 300;
+		return { metric, operator, threshold, hysteresis: rawHyst, minDwellSec, cooldownSec };
+	}
+
+	app.get("/watchlist", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const principalKey = principalOf(c);
+		try {
+			const [items, events] = await Promise.all([
+				listWatchlistItems(db, principalKey),
+				listWatchAlertEvents(db, principalKey, 30),
+			]);
+			c.header("Cache-Control", "no-store");
+			return c.json({ success: true, items, events });
+		} catch {
+			return c.json({ success: false, message: "读取关注列表失败" }, 500);
+		}
+	});
+
+	app.post("/watchlist", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
+		let raw: unknown;
+		try {
+			raw = await readBoundedJson(c);
+		} catch (err) {
+			if (err instanceof PayloadTooLargeError) return c.json({ success: false, message: "请求体过大" }, 413);
+			return c.json({ success: false, message: "请求体必须为合法 JSON" }, 400);
+		}
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+			return c.json({ success: false, message: "关注参数格式无效" }, 400);
+		}
+		const body = raw as Record<string, unknown>;
+		for (const k of Object.keys(body)) {
+			if (!ALLOWED_WATCH_KEYS.has(k)) return c.json({ success: false, message: `不允许传入未声明字段: ${k}` }, 400);
+		}
+		const symbol = normalizeBoardSymbol(body.symbol);
+		if (!symbol) return c.json({ success: false, message: "标的格式无效" }, 400);
+		const active = analyzerDeps?.activeExchange ?? getExchangeType();
+		const scope = normalizeBoardScope(body.scope, active);
+		const board = normalizeBoardCategory(body.board, scope);
+		const assetClass = body.assetClass === "us_equity" || board === "us_equity" ? "us_equity" : "crypto_perp";
+		const candidateKey = typeof body.candidateKey === "string" && body.candidateKey.trim()
+			? body.candidateKey.trim().slice(0, 128)
+			: `${scope}:${symbol}:${board}`;
+		const validVenue = (v: unknown): MarketBoardExchange | null =>
+			v === "binance" || v === "okx" || v === "gate" ? v : null;
+		let condition: WatchAlertCondition | null = null;
+		try {
+			condition = parseWatchCondition(body.condition, scope);
+		} catch (err) {
+			return c.json({ success: false, message: err instanceof Error ? err.message : "提醒条件无效" }, 400);
+		}
+		const principalKey = principalOf(c);
+		try {
+			const item = await upsertWatchlistItem(db, principalKey, {
+				candidateKey,
+				symbol,
+				scope,
+				board,
+				assetClass,
+				longExchange: validVenue(body.longExchange),
+				shortExchange: validVenue(body.shortExchange),
+				ruleVersion: typeof body.ruleVersion === "string" ? body.ruleVersion.slice(0, 48) : "watch-v1",
+				condition,
+				enabled: body.enabled !== false,
+				notes: typeof body.notes === "string" ? body.notes : "",
+			});
+			const items = await listWatchlistItems(db, principalKey);
+			return c.json({ success: true, item, items });
+		} catch (err) {
+			return c.json({ success: false, message: err instanceof Error ? err.message : "保存关注项失败" }, 400);
+		}
+	});
+
+	app.delete("/watchlist/:id", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
+		const principalKey = principalOf(c);
+		const deleted = await deleteWatchlistItem(db, principalKey, c.req.param("id"));
+		if (!deleted) return c.json({ success: false, message: "未找到该关注项" }, 404);
+		const items = await listWatchlistItems(db, principalKey);
+		return c.json({ success: true, items });
+	});
+
+	// In-app alert evaluation while page is open (zero external webhooks/messages).
+	// Evaluates directly against full raw venue snapshots (NEVER truncated at Top 100 or filtered by gainers/primary-direction!).
+	app.post("/watchlist/evaluate", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
+		const principalKey = principalOf(c);
+		try {
+			const current = await listWatchlistItems(db, principalKey);
+			if (!current.some((w) => w.enabled && w.condition)) {
+				const events = await listWatchAlertEvents(db, principalKey, 30);
+				return c.json({ success: true, items: current, newlyTriggered: [], events });
+			}
+			const needsCross = current.some((w) => w.enabled && w.condition && w.scope === "cross");
+			const singleVenuesNeeded = new Set<MarketBoardExchange>();
+			for (const w of current) {
+				if (w.enabled && w.condition && w.scope !== "cross") singleVenuesNeeded.add(w.scope);
+			}
+			const allVenues = needsCross ? await fetchAllVenuesBoardSnapshots() : null;
+			const singleSnaps = new Map<MarketBoardExchange, Awaited<ReturnType<typeof fetchVenueBoardSnapshot>>>();
+			await Promise.all(
+				[...singleVenuesNeeded].map(async (ex) => {
+					const snap = allVenues ? allVenues[ex] : await fetchVenueBoardSnapshot(ex).catch(() => null);
+					if (snap) singleSnaps.set(ex, snap);
+				}),
+			);
+			const evalNow = Date.now();
+
+			const evalResult = await evaluatePrincipalWatchlist(db, principalKey, (item) => {
+				if (!item.condition) return { value: null, observedAt: null, invalidReason: "未配置提醒条件" };
+				if (item.scope === "cross") {
+					if (!allVenues || !item.longExchange || !item.shortExchange || item.longExchange === item.shortExchange) {
+						return { value: null, observedAt: null, invalidReason: "跨所双腿行情不可用" };
+					}
+					const lRow = allVenues[item.longExchange]?.rows.find((r) => r.symbol === item.symbol && r.assetClass === "crypto_perp");
+					const sRow = allVenues[item.shortExchange]?.rows.find((r) => r.symbol === item.symbol && r.assetClass === "crypto_perp");
+					if (!lRow || !sRow) {
+						return { value: null, observedAt: null, invalidReason: "原方向跨所候选当前不可用" };
+					}
+					const evaluated = evaluateDirectedPair(lRow, sRow, item.board === "cross_spread", evalNow, {});
+					if (!evaluated) {
+						return { value: null, observedAt: null, invalidReason: "原方向双腿报价已过期或偏斜超限" };
+					}
+					return extractWatchMetricFromRow(item.condition.metric, evaluated);
+				}
+				const snap = singleSnaps.get(item.scope);
+				if (!snap) return { value: null, observedAt: null, invalidReason: "交易所公开行情暂不可用" };
+				const rows = item.assetClass === "us_equity" ? (snap.equities ?? []) : snap.rows;
+				const match = rows.find((r) => r.symbol === item.symbol && r.assetClass === item.assetClass);
+				if (!match) return { value: null, observedAt: null, invalidReason: "当前交易所未找到该标的" };
+				return extractWatchMetricFromRow(item.condition.metric, match);
+			}, evalNow);
+			const events = await listWatchAlertEvents(db, principalKey, 30);
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				items: evalResult.items,
+				newlyTriggered: evalResult.newlyTriggered,
+				events,
+			});
+		} catch {
+			return c.json({ success: false, message: "评估关注提醒失败" }, 500);
+		}
+	});
+
+	app.post("/watchlist/alerts/:id/review", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
+		let note = "";
+		try {
+			const raw = await readBoundedJson(c);
+			if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+				note = String((raw as Record<string, unknown>).reviewNote || "").slice(0, 200);
+			}
+		} catch (err) {
+			if (err instanceof PayloadTooLargeError) return c.json({ success: false, message: "请求体过大" }, 413);
+		}
+		const principalKey = principalOf(c);
+		const ok = await markAlertEventReviewed(db, principalKey, c.req.param("id"), note);
+		const events = await listWatchAlertEvents(db, principalKey, 30);
+		return c.json({ success: ok, events });
 	});
 
 	return app;

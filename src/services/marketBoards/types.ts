@@ -21,6 +21,79 @@ export type CrossBoardCategory = "cross_arb" | "cross_spread";
 
 export type BoardCategory = SingleBoardCategory | CrossBoardCategory;
 
+export type BoardViewMode = "raw" | "curated";
+
+export type CuratedQualityTier = "review_ready" | "screened_only" | "excluded";
+
+export interface DiscreteFundingEvent {
+	leg: "long" | "short";
+	settlementTimeMs: number;
+	notionalUsdt: number;
+	rate: number;
+}
+
+export interface CrossScenarioAccountingInput {
+	longEntryPrice: number;
+	shortEntryPrice: number;
+	longExitPrice: number;
+	shortExitPrice: number;
+	longQty: number;
+	shortQty?: number;
+	feeBpsPerLeg: number;
+	entryTimeMs: number;
+	exitTimeMs: number;
+	fundingEvents: DiscreteFundingEvent[];
+	extraSlippageUsdt?: number;
+}
+
+export interface CrossScenarioAccountingResult {
+	entrySpreadBps: number;
+	pricePnlUsdt: number;
+	totalFeeUsdt: number;
+	fundingCashflowUsdt: number;
+	includedFundingEvents: number;
+	excludedFutureFundingEvents: number;
+	maxCumulativeAdvanceUsdt: number;
+	netPnlUsdt: number;
+	netReturnOnSingleLegNotionalBps: number | null;
+	netReturnOnDualLegNotionalBps: number | null;
+	discreteBreakEvenEventIndex: number | null;
+	breakEvenLabel: string;
+}
+
+export interface CuratedAlternateDirection {
+	candidateKey: string;
+	selectionId?: string;
+	longExchange: MarketBoardExchange;
+	shortExchange: MarketBoardExchange;
+	tier: CuratedQualityTier;
+	entryPriceSpreadBps: number | null;
+	dailyFundingSpreadPct: number | null;
+	annualizedSpreadPct: number | null;
+	nextWindowFundingBps: number | null;
+	minLegVolume24h: number;
+	gateFailures: string[];
+}
+
+export interface CuratedMeta {
+	ruleVersion: string;
+	tier: CuratedQualityTier;
+	depthStage: "orderbook_screen_only" | "insufficient_quote";
+	gateFailures: string[];
+	/** At most 3 primary ranking drivers. */
+	topDrivers: string[];
+	/** Single largest uncertainty for transparent review. */
+	primaryUncertainty: string;
+	quoteAgeMs: number;
+	fundingAgeMs?: number | null;
+	nextWindowFundingBps?: number | null;
+	nextWindowConvergenceNetBps?: number | null;
+	nextWindowFlatNetBps?: number | null;
+	nextWindowWidenNetBps?: number | null;
+	maxAdvanceFundingBps?: number | null;
+	breakEvenStatus?: string;
+	alternateDirections?: CuratedAlternateDirection[];
+}
 export type BoardRowTag =
 	| "new_listing"
 	| "high_funding"
@@ -188,6 +261,7 @@ export interface MarketBoardRow {
 	quantStrategy?: string | null;
 	quantScore?: number | null;
 	observedAt: number;
+	curated?: CuratedMeta;
 }
 
 export interface CrossVenueLegQuote {
@@ -242,6 +316,7 @@ export interface CrossExchangeArbRow {
 	arbScore: number | null;
 	tags: BoardRowTag[];
 	observedAt: number;
+	curated?: CuratedMeta;
 }
 
 export interface VenueFeedHealth {
@@ -259,6 +334,7 @@ export interface VenueFeedHealth {
 export interface MarketBoardQuery {
 	scope: MarketBoardScope;
 	board: BoardCategory;
+	viewMode?: BoardViewMode;
 	query?: string;
 	minVolume24h?: number;
 	maxSpreadBps?: number;
@@ -274,6 +350,8 @@ export interface MarketBoardSnapshotResponse {
 
 	scope: MarketBoardScope;
 	board: BoardCategory;
+	viewMode?: BoardViewMode;
+	curatedRuleVersion?: string;
 	activeExchange: MarketBoardExchange;
 	generatedAt: number;
 	totalMatched: number;
@@ -491,4 +569,156 @@ export interface PortfolioAiAnalysisReport {
 	usage: { inputTokens: number | null; outputTokens: number | null } | null;
 	cached: boolean;
 	disclaimer: string;
+	principalKey?: string;
+}
+
+export type WatchAlertMetric =
+	| "price"
+	| "priceChange24h"
+	| "spreadBps"
+	| "fundingAnnualizedPct"
+	| "entryPriceSpreadBps"
+	| "annualizedSpreadPct";
+
+export type WatchAlertOperator = "gte" | "lte";
+
+export type WatchAlertRuntimeState = "idle" | "dwelling" | "triggered" | "invalidated";
+
+export interface WatchAlertCondition {
+	metric: WatchAlertMetric;
+	operator: WatchAlertOperator;
+	threshold: number;
+	hysteresis: number;
+	minDwellSec: number;
+	cooldownSec: number;
+}
+
+export interface WatchAlertStateSnapshot {
+	status: WatchAlertRuntimeState;
+	dwellStartedAt: number | null;
+	lastSampleAt: number | null;
+	lastTriggeredAt: number | null;
+	lastMetricValue: number | null;
+	invalidReason: string | null;
+	triggerCount: number;
+}
+
+export interface BoardWatchlistItem {
+	id: string;
+	candidateKey: string;
+	symbol: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	assetClass: "crypto_perp" | "us_equity";
+	longExchange?: MarketBoardExchange | null;
+	shortExchange?: MarketBoardExchange | null;
+	ruleVersion: string;
+	condition: WatchAlertCondition | null;
+	enabled: boolean;
+	runtime: WatchAlertStateSnapshot;
+	notes: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface BoardAlertEvent {
+	id: string;
+	watchlistId: string;
+	candidateKey: string;
+	symbol: string;
+	ruleVersion: string;
+	direction: WatchAlertOperator;
+	metric: WatchAlertMetric;
+	metricValue: number;
+	thresholdValue: number;
+	status: "active" | "reviewed" | "invalidated";
+	triggeredAt: string;
+	reviewedAt: string | null;
+	reviewNote: string | null;
+}
+
+export interface BoardResearchManifestCandidate {
+	symbol: string;
+	candidateKey: string;
+	selectionId: string | null;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	assetClass: "crypto_perp" | "us_equity";
+	exchange?: MarketBoardExchange | null;
+	longExchange?: MarketBoardExchange | null;
+	shortExchange?: MarketBoardExchange | null;
+	role?: string | null;
+	weightPct?: number | null;
+	observedAt: number | null;
+	price?: number | null;
+	entryPriceSpreadBps?: number | null;
+	annualizedSpreadPct?: number | null;
+	curatedTier?: CuratedQualityTier | null;
+}
+
+export interface BoardResearchManifest {
+	manifestId: string;
+	parentManifestId: string | null;
+	environment: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	viewMode: BoardViewMode;
+	mode: PortfolioAiAnalysisMode | "board_selection";
+	assetClass: "crypto_perp" | "us_equity";
+	ruleVersion: string;
+	algorithmVersion: string;
+	modelVersion: string | null;
+	reportId: string | null;
+	selectedAt: number;
+	dataAvailableAt: number;
+	quantReadyAt: number | null;
+	aiReadyAt: number | null;
+	firstTradableAt: number | null;
+	candidates: BoardResearchManifestCandidate[];
+	comparisonGroup: {
+		rawTopSymbols: string[];
+		curatedTopSymbols: string[];
+		quantOnlyParityWeights?: Record<string, number>;
+		aiWeights?: Record<string, number> | null;
+	};
+	costAssumptions: {
+		feeBpsPerLeg: number;
+		slippageBps: number;
+		referenceNotionalUsdt: number;
+		fundingWindowHours: number;
+	};
+	missingReasons: string[];
+	evidenceSummary: {
+		observationId?: string | null;
+		discoveryBatchId?: string | null;
+		discoveryReason?: string | null;
+		discoveryAccess?: string | null;
+		notes?: string | null;
+	};
+	immutable: true;
+	createdAt: string;
+}
+
+export interface BoardResearchObservation {
+	observationId: string;
+	environment: string;
+	scope: MarketBoardScope;
+	board: BoardCategory;
+	viewMode: BoardViewMode;
+	ruleVersion: string;
+	bucketMinute: number;
+	observedAt: number;
+	dataAvailableAt: number;
+	candidateCount: number;
+	topCandidates: Array<{
+		symbol: string;
+		candidateKey: string;
+		rank: number;
+		tier?: CuratedQualityTier;
+		price?: number | null;
+		entryPriceSpreadBps?: number | null;
+		annualizedSpreadPct?: number | null;
+	}>;
+	gaps: string[];
+	createdAt: string;
 }
