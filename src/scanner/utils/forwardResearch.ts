@@ -30,6 +30,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
     )
     SELECT kind, reason_code, count(*) AS n,
       sum(CASE WHEN kind='event' AND json_extract(score_info,'$.reachable')=0 THEN 1 ELSE 0 END) AS unreachable,
+      sum(CASE WHEN kind='event' AND json_extract(score_info,'$.reachable')=1 THEN 1 ELSE 0 END) AS reachable,
       min(CASE WHEN kind='event' THEN json_extract(score_info,'$.ceiling') END) AS low,
       max(CASE WHEN kind='event' THEN json_extract(score_info,'$.ceiling') END) AS high,
       min(CASE WHEN kind='event' THEN json_extract(score_info,'$.threshold') END) AS minimum,
@@ -67,7 +68,7 @@ export async function readForwardResearch(tx: Pick<Transaction,"execute">, from:
 async function compareWindows(tx: Pick<Transaction,"execute">, from:number, to:number) {
   const capture = captureForwardCostModel(process.env.SCANNER_FORWARD_COST_MODEL_JSON, Date.now());
   const scenario = capture.status === "configured" ? capture.model : null;
-  const groups = ["emitted","B","C","unscaled","v2"].map(key => ({
+  const groups = ["emitted","B","C","unscaled","v2","structure_unconfirmed"].map(key => ({
     key, until:new Map<string,number>(), windows:0, excluded:0, settled:0, hits:0, gross:0, net:0, netSamples:0,
   }));
   const data = await tx.execute({
@@ -82,7 +83,7 @@ async function compareWindows(tx: Pick<Transaction,"execute">, from:number, to:n
       FROM scanner_gate_shadow_outcomes s CROSS JOIN scanner_gate_events g ON g.id=s.gate_event_id
       WHERE coalesce(s.gate_id,'')<>'g2_rsi_conflict_v1' AND g.stage='aggregator' AND s.horizon_ms=1800000 AND s.reference_at>=? AND s.reference_at<?
       AND json_valid(s.protocol_json) AND g.reason_code IN ('signal_emitted','below_aggregator_min_grade',
-        'opposing_direction_evidence','insufficient_direction_evidence')
+        'opposing_direction_evidence','insufficient_direction_evidence','structure_unconfirmed')
       ORDER BY s.reference_at,s.id`,
     args:[from,to],
   });
@@ -96,6 +97,7 @@ async function compareWindows(tx: Pick<Transaction,"execute">, from:number, to:n
       if (info?.mode === "layered" && info.marketCapFactor > 0 && info.marketCapFactor < 1
         && Number(r.score) < info.threshold && Number(r.score)/info.marketCapFactor >= info.threshold) arms.push("unscaled");
     } else if (r.reason_code === "signal_emitted" && direction === r.original_side) arms.push("emitted");
+    else if (r.reason_code === "structure_unconfirmed" && direction === r.original_side) arms.push("structure_unconfirmed");
     else if (r.reason_code === "opposing_direction_evidence" || r.reason_code === "insufficient_direction_evidence") {
       const rule = JSON.parse(String(r.v2 || "null"));
       if (rule?.eligible === true && rule.direction === direction) arms.push("v2");

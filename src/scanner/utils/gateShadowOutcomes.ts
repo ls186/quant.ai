@@ -54,7 +54,8 @@ export async function recordGateShadow(event: ScannerGateEvent, eventId: number,
       return;
     }
     if (event.reasonCode==="below_aggregator_min_grade" && await recordGradeStudy(client,event,eventId,configuredCooldown)) return;
-    if (event.reasonCode==="structure_unconfirmed") return;
+    // An unconfirmed structure only has a directional outcome if a side was observed.
+    if (event.reasonCode==="structure_unconfirmed" && event.side!=="long" && event.side!=="short") return;
     const sides = event.side ? [event.side] : ['long','short'] as const;
     for (const side of sides) {
       let protocol: ForwardOutcomeProtocol | undefined, failure = '';

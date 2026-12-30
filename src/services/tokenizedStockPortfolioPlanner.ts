@@ -1,3 +1,4 @@
+import { completeXsec, priceXsec, xsecBatch, type XsecLeg } from "./xsecExecution";
 import {verifiedEquity} from "./tokenizedStockContractUniverse";
 import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
 import {withConsumer} from "../marketDiscovery/cost";
@@ -157,6 +158,8 @@ export interface UsEquityWaitTarget {
 }
 
 export interface UsEquityCandidateMetric {
+	xsecQuote?: { signalRefPrice: number; liveBid: number; liveAsk: number; deviationBps: number;
+		stopLoss: number; takeProfit: number; valid: boolean };
 	symbol: string;
 	contract: string;
 	baseSymbol: string;
@@ -226,6 +229,7 @@ export interface UsEquityRestingOrderReview {
 
 export interface UsEquityPortfolioSnapshot {
 	discovery?:SupplyReport;
+	xsecTargets?: XsecLeg[];
 	cycleId: string;
 	asOf: number;
 	asOfIso: string;
@@ -744,7 +748,9 @@ async function writeXSecLastRebalanceDay(dayKey: string): Promise<void> {
 			      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 			args: [dayKey, new Date().toISOString()],
 		});
-	} catch {}
+	} catch {
+		logger.warn("横截面再平衡日期写入失败");
+	}
 }
 
 function countTradingDaysSince(rthBars: RthDailyBar[], lastDayKey: string): number {
@@ -1489,6 +1495,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	}
 
 	// 3B. 横截面波动率调整动量 L3/S3（需聚合全池 RTH 日线后统一排名，并在美东尾盘 10 交易日再平衡）
+	const xsecTargets: XsecLeg[] = [];
 	const xsecOpenPositions = state.positions.filter((p) => inferHoldingStrategy(p) === "xsec_momentum");
 	const sampleDaily = Object.values(rthDailyBySymbol)[0] || [];
 	const xsecDaysSinceLast = countTradingDaysSince(sampleDaily, xsecLastRebalanceDay);
@@ -1549,9 +1556,22 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			}
 			// 将目标池中尚未持仓的标的注入候选信号（按多空对称目标敞口重算定仓并豁免单板块截断）
 			const xsecSideCount = Math.max(1, xsecPlan.longTargets.length);
-			for (const target of targetList) {
-				const cand = candidates.find((c) => c.symbol === target.symbol);
+			for (const daily of targetList) {
+				xsecTargets.push({symbol: daily.symbol, side: daily.side});
+				const cand = candidates.find(c => c.symbol === daily.symbol);
 				if (!cand) continue;
+				const target = priceXsec(daily, cand, tickBySymbol[daily.symbol], settings.restingMaxDistancePct, settings.restingLimitEnabled);
+				const book = daily.side === "long" ? cand.bid : cand.ask;
+				cand.xsecQuote = {
+					signalRefPrice: daily.price, liveBid: cand.bid, liveAsk: cand.ask,
+					deviationBps: (book / daily.price - 1) * 10000,
+					stopLoss: daily.stopLoss, takeProfit: daily.takeProfit, valid: !!target,
+				};
+				if (!target) {
+					cand.quantDiagnostics.push({ strategy: "xsec_momentum", enabled: true, triggered: false,
+						side: daily.side, score: 0, reason: "横截面实时盘口或保护价校验未通过" });
+					continue;
+				}
 				const xsig = buildCrossSectionalQuantSignal(target, 20);
 				cand.quantDiagnostics.push({
 					strategy: "xsec_momentum",
@@ -1567,7 +1587,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					cand.takeProfit = target.takeProfit;
 					cand.quantSignal = xsig;
 					cand.score = Number((cand.score + xsig.score * 0.25).toFixed(3));
-					const xStopPct = cand.price > 0 ? Math.abs(cand.price - target.stopLoss) / cand.price : 0.05;
+					const xStopPct = Math.abs(target.price - target.stopLoss) / target.price;
 					const relWeight = Math.max(0.6, Math.min(1.5, target.invVolWeight * xsecSideCount));
 					const xLeverage = Math.max(1, Math.min(settings.maxLeverage, 2));
 					const xSymCapNotional = Math.max(symbolMarginCap, settings.budgetUsdt * 0.3) * xLeverage;
@@ -1588,14 +1608,14 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 						xRemainingTotalMargin * xLeverage,
 					);
 					const xContractInfo = supply?metadata.get(cand.contract):await client.getContractInfo?.(cand.contract).catch(() => null);
-					const xRules = readContractQuantityRules(xContractInfo, "market");
+					const xRules = readContractQuantityRules(xContractInfo, settings.restingLimitEnabled ? "limit" : "market");
 					const xMinNotional = Math.max(5, Number(xContractInfo?.minNotional || 5));
 					const xQty = floorOrderQuantity(
-						cand.price > 0 ? xDesired / (cand.price * xRules.multiplier) : 0,
+						xDesired / (target.price * xRules.multiplier),
 						xRules.step,
 						xRules.max,
 					);
-					const xFinalNotional = xQty * cand.price * xRules.multiplier;
+					const xFinalNotional = xQty * target.price * xRules.multiplier;
 					const xFinalMargin = xFinalNotional / xLeverage;
 					if (xQty >= xRules.min && xFinalNotional >= xMinNotional) {
 						cand.budget.leverage = xLeverage;
@@ -1615,7 +1635,9 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 					if (!cand.budget.reason || xRelaxableReasons.has(cand.budget.reason)) {
 						// 重新校验所有不可豁免的硬性流动性/事件/偏离/名义/现金风控，避免提前短路放行脏候选
 						let xHardBlock: string | undefined;
-						if (cand.context?.overallBias === "no_new_position") {
+						if (heldContracts.has(cand.contract)) xHardBlock = "already_held";
+						else if (restingContracts.has(cand.contract)) xHardBlock = "already_resting";
+						else if (cand.context?.overallBias === "no_new_position") {
 							xHardBlock = "context_no_new_position";
 						} else if (cand.context?.eventRiskLevel === "high") {
 							xHardBlock = "context_event_risk_high";
@@ -1626,7 +1648,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 							(!cand.indexPrice || Math.abs(cand.price - cand.indexPrice) / cand.indexPrice > maxDeviationPct)
 						) {
 							xHardBlock = !cand.indexPrice ? "reference_required" : "reference_deviation_too_wide";
-						} else if (!(xQty >= xRules.min) || !meetsMinimumNotional(xQty * xRules.multiplier, cand.price, xMinNotional)) {
+						} else if (!(xQty >= xRules.min) || !meetsMinimumNotional(xQty * xRules.multiplier, target.price, xMinNotional)) {
 							xHardBlock = "below_min_notional";
 						} else if (cand.depthUsdt < xFinalNotional * sessionRisk.depthMultiplier) {
 							xHardBlock = "depth_insufficient";
@@ -1713,7 +1735,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	}:undefined;
 	if(discovery)publishSupply(discovery);
 	return {
-		discovery,
+		discovery, xsecTargets,
 		cycleId,
 		asOf: nowMs,
 		asOfIso,
@@ -2181,7 +2203,8 @@ export function adjudicateUsEquityPlan(
 		const enforceOrbGtx =
 			Boolean(snapshot.account.restingLimitEnabled && orbSuggestedIsPassive) &&
 			(snapshot.account.restingCount || 0) - cancelledRestingCount < (snapshot.account.restingMaxConcurrent || 2);
-		const wantsLimit =
+		const xsecMaker = candidate?.quantSignal?.strategy === "xsec_momentum" && snapshot.account.restingLimitEnabled;
+		const wantsLimit = xsecMaker ||
 			(data.select.execution === "limit" || enforceOrbGtx) && !candidate?.quantSignal?.preferMarketExecution;
 		if (snapshot.blocks.length > 0) {
 			rejectedReasons.push(`blocked:${snapshot.blocks.join(",")}`);
@@ -2227,7 +2250,7 @@ export function adjudicateUsEquityPlan(
 					? px < candidate.ask && px > limitStop && ((candidate.bid - px) / candidate.bid) * 100 <= maxDist
 					: px > candidate.bid && px < limitStop && ((px - candidate.ask) / candidate.ask) * 100 <= maxDist);
 			const rawLim = Number(data.select.limitPrice || 0);
-			const lim =
+			const lim = xsecMaker ? Number(candidate.quantSignal?.suggestedLimitPrice) :
 				rawLim > 0 && (!enforceOrbGtx || isPassiveValid(rawLim))
 					? rawLim
 					: orbSuggestedLimit > 0
@@ -2259,11 +2282,11 @@ export function adjudicateUsEquityPlan(
 					side: candidate.side,
 					strategy: candidate.quantSignal?.strategy,
 					execution: "limit",
-					limitPrice: Number(lim.toFixed(4)),
+					limitPrice: xsecMaker ? lim : Number(lim.toFixed(4)),
 					ttlMinutes: data.select.ttlMinutes
 						? Math.max(10, Math.min(720, Math.round(data.select.ttlMinutes)))
 						: defaultTtl,
-					invalidationPrice:
+					invalidationPrice: xsecMaker ? limitStop :
 						data.select.invalidationPrice && data.select.invalidationPrice > 0
 							? Number(data.select.invalidationPrice.toFixed(4))
 							: limitStop,
@@ -2556,6 +2579,26 @@ export async function runUsEquityPortfolioCycle(options: {
 		delete proposal.plan.select;
 		proposal.plan.mode=proposal.plan.exits.length?"manage":"hold";
 	}
+	let batch: UsEquityCandidateMetric[] = [];
+	if (proposal.plan.select?.strategy === "xsec_momentum") {
+		const select = proposal.plan.select;
+		const eligible = snapshot.candidates.filter(c => c.budget.ok && c.xsecQuote?.valid &&
+			c.quantSignal?.strategy === "xsec_momentum" && c.side === c.quantSignal.side);
+		const leader = eligible.find(c => c.symbol === select.symbol && c.side === select.side);
+		const occupied = [...snapshot.holdings, ...snapshot.restingOrders];
+		const slots = Math.min(Math.max(6, settings.maxConcurrentPositions) - occupied.length,
+			settings.restingLimitEnabled ? settings.restingMaxConcurrent - snapshot.restingOrders.length : Infinity);
+		if (leader && (!settings.restingLimitEnabled || (select.execution === "limit" &&
+			select.limitPrice === leader.quantSignal?.suggestedLimitPrice))) {
+			batch = xsecBatch(leader, eligible.filter(c => c !== leader),
+				occupied.filter(c => c.strategy === "xsec_momentum"), slots);
+		}
+		if (!batch.length) {
+			proposal.rejectedReasons.push("xsec_capacity_or_pair_unavailable");
+			delete proposal.plan.select;
+			proposal.plan.mode = proposal.plan.exits.length ? "manage" : "hold";
+		}
+	}
 	if (proposal.plan.select) {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
@@ -2582,6 +2625,7 @@ export async function runUsEquityPortfolioCycle(options: {
 						symbol: candidate.symbol,
 						side: candidate.side,
 						limitPrice: proposal.plan.select.limitPrice,
+						xsecBounds: candidate.xsecQuote,
 						stopLoss: restingStopLoss,
 						takeProfit: restingTakeProfit,
 						leverage: candidate.budget.leverage,
@@ -2627,6 +2671,7 @@ export async function runUsEquityPortfolioCycle(options: {
 						stopLoss: candidate.stopLoss,
 						takeProfit: candidate.takeProfit,
 						riskUsd: candidate.budget.riskUsd,
+						xsecBounds: candidate.xsecQuote,
 						atrPct: candidate.atrPct ?? undefined,
 						maxHoldingHours: resolveStrategyMaxHoldingHours(proposal.plan.select.strategy, settings.maxHoldingHours),
 						session: snapshot.session,
@@ -2659,34 +2704,15 @@ export async function runUsEquityPortfolioCycle(options: {
 			}
 			// 若本次为横截面动量再平衡，继续建仓本轮其余多空目标腿，避免单轮只开 1 条腿破坏 L3/S3 市场中性
 			if (proposal.plan.select.strategy === "xsec_momentum") {
-				const extraXsecCandidates = snapshot.candidates.filter(
-					(c) =>
-						c.symbol !== candidate.symbol &&
-						c.budget.ok &&
-						c.quantSignal?.strategy === "xsec_momentum",
-				);
-				let anyXsecSuccess = actions.some(
-					(a) => (a.type === "open" || a.type === "place_limit") && a.success,
-				);
-				for (const extra of extraXsecCandidates) {
+				for (const extra of batch.slice(1)) {
+					const prior = actions[actions.length - 1];
+					if (!prior?.success || prior.state === "partially_filled") break;
 					if(!await validSupply())break;
 					delete timing.entryBlock;
 					delete timing.entryCheckMs;
-					const useExtraGtx =
-						proposal.plan.select.execution === "limit" &&
-						settings.restingLimitEnabled &&
-						extra.bid > 0 &&
-						extra.ask > 0;
-					const extraLimitPrice = useExtraGtx
-						? extra.quantSignal?.suggestedLimitPrice &&
-							((extra.side === "long" && extra.quantSignal.suggestedLimitPrice < extra.ask) ||
-								(extra.side === "short" && extra.quantSignal.suggestedLimitPrice > extra.bid))
-							? extra.quantSignal.suggestedLimitPrice
-							: extra.side === "long"
-								? extra.bid
-								: extra.ask
-						: undefined;
-					if (useExtraGtx && extraLimitPrice && extraLimitPrice > 0) {
+					if (proposal.plan.select.execution === "limit") {
+						const extraLimitPrice = extra.quantSignal?.suggestedLimitPrice;
+						if (!extraLimitPrice) break;
 						const extraStop = extra.quantSignal?.limitStopLoss ?? extra.stopLoss;
 						const extraTp = extra.quantSignal?.limitTakeProfit ?? extra.takeProfit;
 						const extraRes = await placeTokenizedStockRestingOrder(
@@ -2694,6 +2720,7 @@ export async function runUsEquityPortfolioCycle(options: {
 								symbol: extra.symbol,
 								side: extra.side,
 								limitPrice: extraLimitPrice,
+								xsecBounds: extra.xsecQuote,
 								stopLoss: extraStop,
 								takeProfit: extraTp,
 								leverage: extra.budget.leverage,
@@ -2718,7 +2745,6 @@ export async function runUsEquityPortfolioCycle(options: {
 							},
 							{ client: options.client as ExecutionClient | undefined, nowMs, entryWindow },
 						);
-						if (extraRes.success) anyXsecSuccess = true;
 						actions.push({
 							...timing,
 							type: "place_limit",
@@ -2743,6 +2769,7 @@ export async function runUsEquityPortfolioCycle(options: {
 							stopLoss: extra.stopLoss,
 							takeProfit: extra.takeProfit,
 							riskUsd: extra.budget.riskUsd,
+							xsecBounds: extra.xsecQuote,
 							atrPct: extra.atrPct ?? undefined,
 							maxHoldingHours: resolveStrategyMaxHoldingHours("xsec_momentum", settings.maxHoldingHours),
 							session: snapshot.session,
@@ -2761,7 +2788,6 @@ export async function runUsEquityPortfolioCycle(options: {
 						},
 						{ client: options.client as ExecutionClient | undefined, entryWindow },
 					);
-					if (extraRes.success) anyXsecSuccess = true;
 					actions.push({
 						...timing,
 						type: "open",
@@ -2774,37 +2800,22 @@ export async function runUsEquityPortfolioCycle(options: {
 						state:extraRes.state, intentId:extraRes.intentId, orderId: (extraRes.order as any)?.id ? String((extraRes.order as any).id) : undefined,
 					});
 				}
-				const allXsecTargets = [candidate, ...extraXsecCandidates];
-				const targetLongCount = allXsecTargets.filter((c) => c.side === "long").length;
-				const targetShortCount = allXsecTargets.filter((c) => c.side === "short").length;
-				const xsecEntryActions = actions.filter(
-					(a) => (a.type === "open" || a.type === "place_limit") && a.success,
-				);
-				const longSuccessCount = xsecEntryActions.filter((a) => a.side === "long").length;
-				const shortSuccessCount = xsecEntryActions.filter((a) => a.side === "short").length;
-				const totalSuccessCount = longSuccessCount + shortSuccessCount;
-				const isTwoSidedTarget = targetLongCount > 0 && targetShortCount > 0;
-				const xsecBalanced = isTwoSidedTarget
-					? longSuccessCount >= 1 &&
-						shortSuccessCount >= 1 &&
-						Math.abs(longSuccessCount - shortSuccessCount) <= 1 &&
-						totalSuccessCount >= Math.ceil(allXsecTargets.length * (2 / 3))
-					: totalSuccessCount >= allXsecTargets.length && totalSuccessCount > 0;
-				if (xsecBalanced && await validSupply()) {
-					await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
-				} else if (anyXsecSuccess) {
-					logger.warn(
-						{
-							cycleId: snapshot.cycleId,
-							targetLongCount,
-							targetShortCount,
-							longSuccessCount,
-							shortSuccessCount,
-						},
-						"xsec_momentum 再平衡多空腿不平衡或未达目标，暂不标记当日已完成以允许后续补腿",
-					);
-				}
 			}
+		}
+	}
+
+	// A later cycle can confirm resting fills even if no new entry was selected.
+	if (snapshot.xsecTargets?.length && settings.executionMode !== "dry_run") {
+		const current = await getTokenizedStockContractState({tradesLimit: 1, refreshMarket: false}).catch(() => null);
+		const pending = await listTokenizedStockRestingOrders({activeOnly: true}).catch(() => null);
+		const positions = current?.positions.filter(p => inferHoldingStrategy(p) === "xsec_momentum");
+		if (positions && pending && !pending.some(o => o.strategy === "xsec_momentum") &&
+			positions.every(p => !isExternalObserveOnlyPosition(p) && !isTokenizedStockAutoManagePaused(p) &&
+				p.metadata?.executionMode === settings.executionMode && p.metadata.executionEnvironment === snapshot.environment) &&
+			completeXsec(snapshot.xsecTargets, positions.map(p => ({
+				symbol: p.symbol, side: p.side, quantity: p.quantity, requested: Number(p.metadata?.requestedEntryQuantity),
+			}))) && await validSupply()) {
+			await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
 		}
 	}
 

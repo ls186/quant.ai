@@ -1,3 +1,4 @@
+import { priceXsec, xsecBatch, completeXsec } from "../../src/services/xsecExecution";
 import assert from "node:assert/strict";
 import {
 	DEFAULT_US_EQUITY_ENABLED_STRATEGIES,
@@ -136,6 +137,32 @@ function run() {
 		assert.ok(plan);
 		assert.equal(plan!.longTargets.length, 3);
 		assert.equal(plan!.shortTargets.length, 3);
+		const [long, other] = plan!.longTargets;
+		const short = plan!.shortTargets[0];
+		const ref = { ...short, price: 63.72, stopLoss: 68, takeProfit: 55.16 };
+		const live = { bid: 62.05, ask: 62.06, price: 62.06 };
+		const calibrated = priceXsec(ref, live, 0.01, 3, true)!;
+		assert.deepEqual([calibrated.price, calibrated.stopLoss, calibrated.takeProfit], [62.08, 66.36, 53.52]);
+		assert.equal(priceXsec(ref, {...live, price: 68}, 0.01, 3, true), null);
+		assert.equal(priceXsec(ref, {...live, price: 55}, 0.01, 3, true), null);
+		assert.equal(priceXsec(ref, {...live, ask: 62}, 0.01, 3, true), null);
+		assert.equal(priceXsec(ref, live, 0.01, 0.001, true), null);
+		const buy = priceXsec({...long, price: 274.41, stopLoss: 260, takeProfit: 303.23},
+			{bid: 274, ask: 274.01, price: 274}, 0.01, 3, true)!;
+		assert.equal(buy.price, 273.91);
+		assert.equal(buy.stopLoss, 259.5);
+		assert.deepEqual(xsecBatch(long, [other, short], [], 2), [long, short]);
+		assert.deepEqual(xsecBatch(long, [short], [], 1), []);
+		assert.deepEqual(xsecBatch(long, [other], [], 2), []);
+		assert.deepEqual(xsecBatch(short, [other], [long], 1), [short]);
+		const targets = [...plan!.longTargets, ...plan!.shortTargets];
+		const fills = targets.map(t => ({...t, quantity: 1, requested: 1}));
+		assert(completeXsec(targets, fills));
+		assert(!completeXsec(targets, []));
+		assert(!completeXsec(targets, fills.slice(0, 3)));
+		assert(!completeXsec(targets, fills.slice(0, 5)));
+		fills[0].quantity = 0.5;
+		assert(!completeXsec(targets, fills));
 		const longWeightSum = plan!.longTargets.reduce((s, t) => s + t.invVolWeight, 0);
 		const shortWeightSum = plan!.shortTargets.reduce((s, t) => s + t.invVolWeight, 0);
 		assert.ok(Math.abs(longWeightSum - 1) < 0.01);

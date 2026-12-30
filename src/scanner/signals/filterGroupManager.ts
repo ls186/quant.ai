@@ -53,6 +53,7 @@ export interface ConflictResult {
  */
 export interface LayeredScore {
   totalScore: number;
+  layerWeights: Record<string, number>;
   layerScores: {
     environment: number;
     signal: number;
@@ -557,6 +558,7 @@ export class FilterGroupManager {
     return {
       totalScore: Math.min(100, totalScore),
       layerScores,
+      layerWeights,
       coverage,
       qualityMultiplier,
       liquidityGate,

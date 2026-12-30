@@ -58,5 +58,12 @@ try {
   await capture(4,p.targetAt,{eligible:false});
   assert.equal((await report())!.unconfirmed,1);
   assert.equal((await report())!.observations,2);
+  const structure = {symbol, stage:"aggregator", gateId:"structure_entry", action:"block",
+    reasonCode:"structure_unconfirmed", metadata:{gateShadow:{observedAt:at,price:100,source,rules:{structureEntry:rule}}}} as const;
+  await recordGateShadow(structure,5,db);
+  await recordGateShadow({...structure,side:"long"},6,db);
+  await recordGateShadow({...structure,side:"long"},7,db);
+  const captures=(await db.execute("SELECT gate_event_id,side FROM scanner_gate_shadow_outcomes WHERE gate_id='structure_entry'")).rows;
+  assert.deepEqual(captures.map(r=>[r.gate_event_id,r.side]),[[6,"long"]]);
   console.log("PASS G2 structure, conflict isolation, overlap, evidence and costs");
 } finally {db.close();}

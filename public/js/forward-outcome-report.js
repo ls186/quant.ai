@@ -43,7 +43,7 @@
     const limit = grade && grade.low===grade.high && grade.minimum===grade.maximum && grade.high<grade.minimum
       ? t(`未达标组最高可得 ${grade.high} 分，门槛为 ${grade.minimum} 分。`,`Below-grade group ceiling ${grade.high}, required score ${grade.minimum}.`)
       : unreachable ? t('评分上限已计入市值系数。上限低于门槛的候选也可能先因方向冲突被拦截。','The ceiling includes the market cap adjustment. A candidate below the ceiling requirement may be rejected earlier for conflicting directions.') : '';
-    const titles = { emitted:t('已发信号','Sent signals'), B:t('拦截 · B 级','Rejected · B'), C:t('拦截 · C 级','Rejected · C'),
+    const titles = { structure_unconfirmed:names.structure_unconfirmed, emitted:t('已发信号','Sent signals'), B:t('拦截 · B 级','Rejected · B'), C:t('拦截 · C 级','Rejected · C'),
       unscaled:t('去市值折扣后分数达标','Meets score without cap discount'), v2:t('按 V2 确定方向','Direction resolved by V2') };
     const a = research.scenario;
     const pct = x => Number.isFinite(x) ? percent(x) : '—';
@@ -63,6 +63,7 @@
       <div class="sd-columns"><div>
         <h3>${t('未发出原因','Why signals were held')}</h3>
         ${Array.from(reasons,([name,n])=>`<div class="sd-reason"><span>${escape(name)}</span><b>${n}</b><progress max="${total}" value="${n}" aria-label="${escape(name)}"></progress></div>`).join('') || '—'}
+        ${grade && grade.reachable != null ? `<p class="sd-limit">${t('最低评级拦截中，理论不可达 / 可达但未通过 / 缺少证据','Grade rejections, unreachable / reachable but rejected / unknown')} · ${grade.unreachable} / ${grade.reachable} / ${grade.n-grade.unreachable-grade.reachable}</p>` : ''}
         ${limit ? `<p class="sd-limit">${escape(limit)}</p>` : ''}
       </div><div>
         <h3>${t('拦截后表现 · 30 分钟','After rejection · 30 min')}</h3>
@@ -107,7 +108,7 @@
           ${cell(t('其他未核验','Other unverified'),other)}</div>`;
       }).join('')}
       <p>${t('含首分钟的平均最大有利 / 不利波动','Mean favorable / adverse excursion including opening trades')} · ${m.mfeAvailable} / ${m.resolved} · ${pct(m.meanMfePct)} / ${pct(m.meanMaePct)}</p>
-      <p>${t('采集时成本覆盖率','Cost coverage at capture')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
+      <p>${t('采集时估算成本覆盖率（非实付）','Estimated cost coverage at capture (not actual fees)')} · ${ratio(m.costCoverage)} (${m.simulatedNetSamples} / ${m.resolved})</p>
       ${scenario?.samples ? `<p class="sd-note">${t('按当前成本回算','Current-cost scenario')} · ${escape(scenario.assumption)} · ${pct(scenario.meanNetPct)} (n=${scenario.samples}) · ${t('仅供研究，不计入正式净收益','Research only, excluded from formal net returns')}</p>` : ''}
       ${report.entryComparison ? `<p>${g.version==='G2'?t('下方仅比较 G2 评级','G2 grades only below'):t('下方仅比较 G1 评级','G1 grades only below')} · ${t('有效窗口','Windows')} ${escape(g.observations)} · ${t('追价限制仅观察','Extension blocks')} ${escape(g.blocked)}</p>` : ''}
       ${g.version==='previous' ? `<p>${t('下方仅比较旧版评级','Legacy grades only below')}</p>` : ''}
@@ -283,6 +284,7 @@
         return `<tr><td>${escape(Object.hasOwn(labels, row.key) ? labels[row.key] : ['grade','scoringVersion'].includes(group.value) ? versionLabel(row.key,en) : row.key)}</td><td>${number(row.raw.observations)}</td><td>${number(m.observations)}</td><td>${number(m.due)}</td><td>${number(m.resolved)}</td><td>${rate(m.dueMissingRate)}</td><td>${rate(m.directionHitRate)}</td><td>${number(m.meanDirectionReturnPct, 3)}</td><td>${number(m.simulatedNetReturnPct, 3)}（${number(m.simulatedNetSamples)}）</td><td>${number(m.meanMfePct, 3)}（${number(m.mfeAvailable)}）</td><td>${number(m.meanMaePct, 3)}（${number(m.maeAvailable)}）</td></tr>`;
       }).join('')}</tbody></table></div></details>
       ${reasons ? `<details><summary>缺失与核验原因</summary><ul>${reasons}</ul></details>` : ''}
+      ${raw.costEvidence ? `<p class="sd-note" translate="no">${en?'Settled costs, unconfigured / estimated / incomplete or invalid':'已结算样本成本，未配置 / 估算 / 缺失或无效'} · ${number(raw.costEvidence.unconfigured)} / ${number(raw.costEvidence.estimated)} / ${number(raw.costEvidence.incompleteOrInvalid)} · ${en?'Actual fees unavailable':'未关联实际成交费用'}</p>` : ''}
       ${costModels || costReasons ? `<details><summary>成本假设与缺失</summary><ul>${costModels}${costReasons}</ul></details>` : ''}
       <details><summary>核验范围与限制</summary>
       <p class="text-dim">库中最早记录：${escape(date(report.coverage?.earliestStoredAt))}；最新记录：${escape(date(report.coverage?.latestStoredAt))}。完整读取不证明历史未清理。登记单元保留率不覆盖登记失败或进程中断；重复尝试可能对应窗口外的首次观察。成本和实单归属不足时显示未知，不自动调整阈值。</p>

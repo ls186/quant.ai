@@ -268,6 +268,7 @@ async function forwardToDecision(
 }
 
 async function emitTerminal(params: {
+	thresholdEvidence: Record<string, unknown>;
 	signal: Signal;
 	symbol: string;
 	grade: string;
@@ -303,7 +304,7 @@ async function emitTerminal(params: {
 		score: params.score,
 		effectiveGrade: params.grade,
 		riskFamilies: [],
-		metadata: { reason: params.reason },
+		metadata: { reason: params.reason, thresholdEvidence: params.thresholdEvidence },
 	});
 }
 
@@ -315,8 +316,20 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 	const side = inferSide(signal, bridgeSignal);
 	const minGrade = (cfg.bridgeMinGrade || cfg.llmTriggerMinGrade || "A") as Grade;
 
+	// Snapshot the actual bridge configuration before any async forwarding.
+	// Controlled-A thresholds only apply on the exceptional review route.
+	const thresholdEvidence = {
+		bridgeMinGrade: minGrade, llmTriggerMinGrade: cfg.llmTriggerMinGrade,
+		autoMinGrade: { configured: cfg.autoMinGrade, appliedByBridge: false },
+		controlledA: {
+			enabled: portfolio?.controlledA === true,
+			minWinProbability: cfg.llmReviewMinForwardWinProbability,
+			minRiskReward: cfg.llmReviewMinRiskReward, maxUncertainty: cfg.llmReviewMaxUncertainty,
+		},
+	};
 	if ((gradeOrder[grade] || 0) < (gradeOrder[minGrade] || 0)) {
 		await emitTerminal({
+			thresholdEvidence,
 			signal,
 			symbol,
 			grade,
@@ -332,6 +345,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 
 	if (portfolio && portfolioEquitySignal(signal)) {
 		await emitTerminal({
+			thresholdEvidence,
 			signal,
 			symbol,
 			grade,
@@ -347,6 +361,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 
 	if (!portfolio) {
 		await emitTerminal({
+			thresholdEvidence,
 			signal,
 			symbol,
 			grade,
@@ -363,7 +378,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 	const effectiveGrade = signal.metadata?.scannerEntry?.version === "family-atr-v1"
 		? applyForwardGradePolicy(grade, bridgeSignal).effectiveGrade : grade;
 	if (!g1ReviewAllowed(grade, effectiveGrade, cfg, bridgeSignal, portfolio.controlledA === true)) {
-		await emitTerminal({ signal, symbol, grade, score: bridgeSignal.score, route:"blocked",
+		await emitTerminal({ thresholdEvidence, signal, symbol, grade, score: bridgeSignal.score, route:"blocked",
 			reasonCode:"below_llm_min_grade", reason:scannerReasonCodeLabel("below_llm_min_grade"), side, accepted:false });
 		return;
 	}
@@ -377,6 +392,7 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 		},
 	);
 	await emitTerminal({
+		thresholdEvidence,
 		signal,
 		symbol,
 		grade,

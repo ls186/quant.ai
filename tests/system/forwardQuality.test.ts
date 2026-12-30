@@ -32,6 +32,8 @@ const rows=[sample(0,"A",101),sample(1,"S",99),sample(2,"S",99,"short")];
 const window={from:start,to:start+400000,asOf:start+400000};
 const report=await buildForwardOutcomeReportAsync(rows,window,model);
 assert.equal(report.effective.costCoverage,1/3);
+assert.equal(report.effective.costEvidence.estimated,1);
+assert.equal(report.effective.costEvidence.actual,null);
 assert.equal(report.retrospective?.samples,3);
 assert.equal(report.effective.mfeAvailable,3);
 assert.equal(report.gradeComparison.sharedStrata,1);

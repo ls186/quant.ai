@@ -471,6 +471,7 @@ export class SignalAggregator {
       // 计算评分（根据配置选择普通评分或分层评分）
       trace.enter("scoring");
       let { score, layeredScoreInfo } = this.baseScore(candidate, true);
+      const baseAfterMarket = score;
       const baseScoreValue = score;
       let entry = candidate.marketData.assetClass !== "tokenized_equity_spot" &&
         projectIndicatorCandidate(candidate, Date.now()).status === "ready"
@@ -716,6 +717,14 @@ export class SignalAggregator {
       const gradePassed=gradeMode==='b' ? ['S','A','B'].includes(finalGradeAC) && this.meetsMinGrade(finalGradeAC,effectiveMinGrade) : this.meetsMinGrade(finalGradeAC);
       if(gradeMode==='legacy') delete shadowRules.gradeB;
       // 检查是否达到最小等级
+      const scoreBreakdown = {
+        ...(layeredScoreInfo ? {
+          mode: "layered", layers: layeredScoreInfo.layerScores, weights: layeredScoreInfo.layerWeights,
+          coverage: layeredScoreInfo.coverage, qualityMultiplier: layeredScoreInfo.qualityMultiplier,
+          capped: layeredScoreInfo.totalScore, marketFactor: this.scorer.getMarketCapFactor(candidate.symbol),
+        } : { mode: "ordinary" }),
+        baseAfterMarket, finalScore: score, grade: finalGradeAC, minimum: effectiveMinGrade,
+      };
       if (!gradePassed) {
         trace.finish("reject", "below_aggregator_min_grade");
         void recordScannerGateEvent({
@@ -730,7 +739,7 @@ export class SignalAggregator {
           side: this.getDirectionalVote(candidate),
           score,
           metadata: { gateShadow, v2:v2Summary, minGrade: effectiveMinGrade, configuredMinGrade: this.config.minGrade, gradeMode,
-            scoreReachability: scoreReachability(candidate.symbol, this.config.enableLayeredScoring, effectiveMinGrade, !!entry), filters: filterIds },
+            scoreReachability: { ...scoreReachability(candidate.symbol, this.config.enableLayeredScoring, effectiveMinGrade, !!entry), scoreBreakdown }, filters: filterIds },
         });
         continue;
       }
@@ -805,6 +814,7 @@ export class SignalAggregator {
           applyEntryCost(forwardEvaluation, candidate.marketData,
             entryCostCapture(candidate.marketData, process.env.SCANNER_FORWARD_COST_MODEL_JSON, Date.now()));
         }
+        forwardEvaluation.scoreBreakdown = { ...scoreBreakdown, gradeGateScore: scoreBreakdown.finalScore, finalScore: score };
         const event = { candidate, evaluation: forwardEvaluation, score, grade: finalGradeAC };
         const captured = await saveForwardEvaluation(event);
         incMetric(`signals:forward_capture_${captured.status}`, 1);
@@ -856,6 +866,7 @@ export class SignalAggregator {
               winProbability: forwardEvaluation.winProbability,
               uncertainty: forwardEvaluation.uncertainty,
               limits: forwardEvaluation.thresholds,
+              sources: forwardEvaluation.thresholdSources,
             },
             reasons: forwardEvaluation.reasons.slice(0, 6),
             regime: forwardEvaluation.regime,

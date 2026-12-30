@@ -299,6 +299,7 @@
 			live_env_gate_closed: "服务端实盘未授权",
 			max_concurrent_resting_orders: "活动挂单已满",
 			resting_limit_disabled: "限价挂单已关闭",
+			xsec_capacity_or_pair_unavailable: "横截面挂单额度不足或缺少配对标的",
 			invalid_passive_limit_price: "非被动挂单价",
 			limit_too_far: "挂单偏离过大",
 			session_disallows_new_entries: "当前时段禁开新仓",
@@ -1012,7 +1013,7 @@
 		if (!raw) return "";
 		const text = String(raw).trim();
 		return text.replace(
-			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
+			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
 			(code) => budgetReasonLabel(code),
 		);
 	}
@@ -1666,7 +1667,7 @@
 								<td translate="no"><strong>${esc(c.symbol)}</strong></td>
 								<td><span class="equity-badge ${c.side === "long" ? "equity-badge-ok" : "equity-badge-bad"}">${esc(c.side === "long" ? t("做多") : t("做空"))}</span></td>
 								<td>${esc(strategyLabel(c.quantSignal?.strategy))}</td>
-								<td translate="no">$${esc(fmtPrice(c.price))} / ${esc(fmtPrice(c.stopLoss))} / ${esc(fmtPrice(c.takeProfit))}</td>
+								<td translate="no">$${esc(fmtPrice(c.price))} / ${esc(fmtPrice(c.stopLoss))} / ${esc(fmtPrice(c.takeProfit))}${c.quantSignal?.strategy === "xsec_momentum" && c.xsecQuote?.valid ? `<br><small>${esc(t("日线参考价 / 买一 / 卖一 / 同侧偏离"))} · ${esc(fmtPrice(c.xsecQuote.signalRefPrice))} / ${esc(fmtPrice(c.xsecQuote.liveBid))} / ${esc(fmtPrice(c.xsecQuote.liveAsk))} / ${esc(Number(c.xsecQuote.deviationBps).toFixed(2))} bp</small>` : ""}</td>
 								<td><span class="equity-badge ${c.budget?.ok ? "equity-badge-ok" : "equity-badge-warn"}">${esc(c.budget?.ok ? t("可开仓") : budgetReasonLabel(c.budget?.reason))}</span></td>
 							</tr>`).join("")}
 						</tbody>

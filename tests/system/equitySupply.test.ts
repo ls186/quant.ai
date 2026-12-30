@@ -161,6 +161,15 @@ try {
 		"ranked",
 		JSON.stringify(after.discovery),
 	);
+	assert.equal(after.xsecTargets?.length, 6);
+	const ranked = after.candidates.filter(c => c.quantSignal?.strategy === "xsec_momentum");
+	assert.equal(ranked.length, 6);
+	for (const c of ranked) {
+		assert(c.xsecQuote?.valid);
+		assert.equal(c.quantSignal?.suggestedLimitPrice, c.side === "long" ? 99.96 : 100.05);
+		assert.equal(c.quantSignal?.limitStopLoss, c.stopLoss);
+		assert.equal(c.quantSignal?.limitTakeProfit, c.takeProfit);
+	}
 	assert.equal(after.discovery?.proxy, "aligned");
 	assert(!reads.some((s) => s.includes("METAUSDT") || s.includes("AMZNUSDT")));
 	assert(

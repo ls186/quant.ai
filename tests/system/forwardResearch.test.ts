@@ -38,6 +38,7 @@ try {
   assert.equal(report?.events.length,2);
   assert.equal(report.terminal.length,2);
   assert.equal(report.events.find(r=>r.reason_code==='below_aggregator_min_grade')?.unreachable,1);
+  assert.equal(report.events.find(r=>r.reason_code==='below_aggregator_min_grade')?.reachable,0);
   assert.deepEqual({...report.samples},{total:3,settled:2,pending:1,ambiguous:2,measured:1,meanReturn:1.3});
   const original = process.env.SCANNER_FORWARD_COST_MODEL_JSON;
   try {

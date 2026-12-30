@@ -1329,6 +1329,8 @@ window.QuantEnglish = Object.freeze({
     '服务端实盘未授权': 'Server Live Gate Off',
     '活动挂单已满': 'Max Resting Orders',
     '限价挂单已关闭': 'Resting Limit Off',
+    '横截面挂单额度不足或缺少配对标的': 'Insufficient order capacity or no matching opposite leg',
+    '日线参考价 / 买一 / 卖一 / 同侧偏离': 'Daily reference / Best bid / Best ask / Same-side deviation',
     '非被动挂单价': 'Non-Passive Limit',
     '挂单偏离过大': 'Limit Too Far',
     '当前时段禁开新仓': 'Session Blocks Entry',

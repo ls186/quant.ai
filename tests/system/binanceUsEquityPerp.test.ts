@@ -713,13 +713,26 @@ try {
 	const closingNow = Date.parse("2026-12-29T20:15:06Z");
 	Date.now = () => closingNow;
 	try {
-		const closingOrder = await tradingService.placeTokenizedStockRestingOrder({
+		const closingInput = {
 			symbol: "NVDAUSDT", side: "long", limitPrice: 193, stopLoss: 186, takeProfit: 207,
 			leverage: 2, marginUsdt: 50, confidence: 0.86, ttlMinutes: 120, strategy: "xsec_momentum",
 			session: classifyTokenizedStockSession(new Date(closingNow)),
 			market: { price: 195, bid: 194.98, ask: 195.02, depthUsdt: 50_000, referencePrice: 195 },
+			xsecBounds: {signalRefPrice: 193, stopLoss: 186, takeProfit: 207},
+		} as const;
+		const breached = await tradingService.placeTokenizedStockRestingOrder({
+			...closingInput, market: {...closingInput.market, bid: 185.99, ask: 186.01, price: 186},
 		}, {client: plannerClient, nowMs: closingNow});
+		assert.equal(breached.reasonCode,"equity_price_changed");
+		const closingOrder = await tradingService.placeTokenizedStockRestingOrder(closingInput,
+			{client: plannerClient, nowMs: closingNow});
 		assert.equal(closingOrder.success,true,closingOrder.message);
+		assert.equal(closingOrder.order?.limitPrice,194.92);
+		assert.equal(closingOrder.order?.stopLoss,187.92);
+		assert.equal(closingOrder.order?.invalidationPrice,187.92);
+		assert.equal(closingOrder.order?.takeProfit,208.92);
+		assert.equal(closingOrder.order?.metadata?.signalRefPrice,193);
+		assert.ok(closingOrder.order!.marginUsdt <= 50);
 		assert.equal(closingOrder.order?.expiresAt,"2026-12-29T20:59:00.000Z");
 		const afterClose = Date.parse("2026-12-29T21:00:10Z");
 		Date.now = () => afterClose;
@@ -794,6 +807,16 @@ try {
 	assert.equal(limitAdj.plan.mode, "enter");
 	assert.equal(limitAdj.plan.select?.execution, "limit");
 	assert.equal(limitAdj.plan.select?.limitPrice, 193.5);
+	const xsecSnapshot = structuredClone(cycle.snapshot!);
+	const leg = xsecSnapshot.candidates.find(c => c.symbol === "NVDAUSDT")!;
+	leg.quantSignal = { ...leg.quantSignal!, strategy:"xsec_momentum", side:"long",
+		suggestedLimitPrice:194.92, limitStopLoss:187.92, preferMarketExecution:false };
+	const stale = planner.adjudicateUsEquityPlan(xsecSnapshot, {
+		mode:"enter", exits:[], rationale:"fixture",
+		select:{...limitAdj.plan.select, limitPrice:193, invalidationPrice:180},
+	});
+	assert.equal(stale.plan.select?.limitPrice,194.92);
+	assert.equal(stale.plan.select?.invalidationPrice,187.92);
 
 	// 7. Regression: buildUsEquityPortfolioPrompt must strip stale non-passive suggestedLimitPrice
 	//    while preserving valid passive suggestedLimitPrice on the live orderbook.

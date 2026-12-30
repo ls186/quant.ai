@@ -100,6 +100,12 @@ function summarize(observations: Observation[]) {
     simulatedCostMissingSamples: resolved.length - modeled.length,
     simulatedNetHitRate: modeled.length ? modeled.filter(o => o.costs!.netReturnPct! > 0).length / modeled.length : null,
     costReasons, actualTradeNetReturnPct: null,
+    costEvidence: {
+      unconfigured: costReasons.cost_model_unconfigured ?? 0,
+      estimated: modeled.length,
+      incompleteOrInvalid: resolved.length - modeled.length - (costReasons.cost_model_unconfigured ?? 0),
+      actual: null, // No trade ledger join in the shadow report.
+    },
   };
 }
 

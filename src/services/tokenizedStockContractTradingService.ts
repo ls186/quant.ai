@@ -1,3 +1,4 @@
+import { insideXsecProtection, priceXsec, type XsecBounds } from "./xsecExecution";
 import { closingOrderDeadline } from "../marketDiscovery/equitySupply";
 import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
@@ -152,6 +153,7 @@ export interface TokenizedStockContractState {
 }
 
 export interface TokenizedStockContractOpenInput {
+	xsecBounds?: XsecBounds;
 	symbol: string;
 	side: TokenizedStockContractSide;
 	leverage: number;
@@ -279,6 +281,7 @@ export interface TokenizedStockRestingOrder {
 }
 
 export interface TokenizedStockRestingOrderInput {
+	xsecBounds?: XsecBounds;
 	symbol: string;
 	side: TokenizedStockContractSide;
 	limitPrice: number;
@@ -1883,6 +1886,14 @@ export async function executeTokenizedStockContractOpen(
 
       if (attempt > 0) await assertConditionalRiskClear(dbClient, client);
       checkWindow(attemptMarkStartedAt, attemptTrusted.market);
+      if (input.strategy === "xsec_momentum" && input.xsecBounds) {
+        const { bid, ask, price } = attemptTrusted.market;
+        const book = { bid: Number(bid), ask: Number(ask), price };
+        if (!insideXsecProtection(input.side, book, input.xsecBounds.stopLoss, input.xsecBounds.takeProfit) ||
+            !insideXsecProtection(input.side, book, stopLossValInitial ?? 0, takeProfitValInitial ?? 0)) {
+          throw new OrderNotSubmittedError("equity_price_changed");
+        }
+      }
       const iocPlan = computeUsEquityProtectedIocPlan({
         side: input.side,
         market: attemptTrusted.market,
@@ -1907,6 +1918,7 @@ export async function executeTokenizedStockContractOpen(
         metadata: {
           ...(position.metadata || {}),
           market: attemptTrusted.market,
+          requestedEntryQuantity: quantity,
           orderProtection: {
             mode: iocPlan.useProtectedIoc ? "protected_ioc" : "market",
             protectionBps: iocPlan.protectionBps,
@@ -2035,7 +2047,10 @@ export async function executeTokenizedStockContractOpen(
         };
       }
     }
-    return { success: true, dryRun: false, message: "美股代币合约开仓成交已入账", risk, order, ...settledResult };
+    const partialXsec = input.strategy === "xsec_momentum" &&
+      settledResult.position.quantity < Number(settledResult.position.metadata?.requestedEntryQuantity) - 1e-8;
+    return { success: true, dryRun: false, ...(partialXsec ? {state: "partially_filled"} : {}),
+      message: "美股代币合约开仓成交已入账", risk, order, ...settledResult };
   } catch (error) {
     if (prepared && !submitting) await dbClient.execute({
       sql: "UPDATE tokenized_stock_contract_orders SET status='aborted',last_error=? WHERE client_order_id=? AND status='prepared'",
@@ -3289,6 +3304,7 @@ async function settleTokenizedStockRestingFill(
 		executionEnvironment: order.environment,
 		quantoMultiplier: mult,
 		restingOrderId: order.id,
+		requestedEntryQuantity: order.quantity,
 		exchangeOrderId: orderId,
 		strategy: order.strategy || undefined,
 		intentNote: order.intentNote || undefined,
@@ -3701,9 +3717,16 @@ export async function placeTokenizedStockRestingOrder(
 			return { success: false, reasonCode: "invalid_orderbook", message: `无法获取 ${normalized.symbol} 有效买卖盘口。` };
 		}
 
-		const alignedLimit = tick > 0 ? alignOrderPrice(limitPriceRaw, tick, side === "long" ? "down" : "up") : limitPriceRaw;
-		const alignedStop = tick > 0 ? alignOrderPrice(stopLossRaw, tick, side === "long" ? "up" : "down") : stopLossRaw;
-		const alignedTp =
+		// Refresh the same daily setup against the execution quote, including secondary legs.
+		const bounds = input.strategy === "xsec_momentum" ? input.xsecBounds : undefined;
+		const fresh = bounds && priceXsec({ ...bounds, side, price: bounds.signalRefPrice },
+			{bid, ask, price: market.price}, tick, settings.restingMaxDistancePct, true);
+		if (bounds && (!fresh || !insideXsecProtection(side, {bid, ask, price: market.price}, stopLossRaw, takeProfitRaw ?? 0))) {
+			return { success: false, reasonCode: "equity_price_changed", message: "横截面挂单已越过保护价或盘口无效" };
+		}
+		const alignedLimit = fresh ? fresh.price : tick > 0 ? alignOrderPrice(limitPriceRaw, tick, side === "long" ? "down" : "up") : limitPriceRaw;
+		const alignedStop = fresh ? fresh.stopLoss : tick > 0 ? alignOrderPrice(stopLossRaw, tick, side === "long" ? "up" : "down") : stopLossRaw;
+		const alignedTp = fresh ? fresh.takeProfit :
 			takeProfitRaw !== null && tick > 0
 				? alignOrderPrice(takeProfitRaw, tick, side === "long" ? "down" : "up")
 				: takeProfitRaw;
@@ -3769,8 +3792,11 @@ export async function placeTokenizedStockRestingOrder(
 			await assertConditionalRiskClear(dbClient, client);
 		}
 
+		// Repricing must not increase the planned risk or margin.
+		const plannedRisk = marginUsdt * leverage * Math.abs(limitPriceRaw - stopLossRaw) / limitPriceRaw;
 		const quantity = floorOrderQuantity(
-			(marginUsdt * leverage) / (rules.multiplier * alignedLimit),
+			Math.min((marginUsdt * leverage) / (rules.multiplier * alignedLimit),
+				fresh ? plannedRisk / (rules.multiplier * Math.abs(alignedLimit - alignedStop)) : Infinity),
 			rules.step,
 			rules.max,
 		);
@@ -3801,7 +3827,7 @@ export async function placeTokenizedStockRestingOrder(
 		const ttlMinutes = Math.ceil((expiresMs - nowMs) / 60_000);
 		const stopDistanceRatio = Math.abs(alignedLimit - alignedStop) / alignedLimit;
 		const invalidationRaw = toOptionalPositive(input.invalidationPrice);
-		const invalidationPrice = invalidationRaw ?? alignedStop;
+		const invalidationPrice = fresh ? alignedStop : invalidationRaw ?? alignedStop;
 		const runawayPct = Math.max(0.025, Math.min(0.06, stopDistanceRatio * 1.5));
 		const runawayBase =
 			side === "long" ? Math.max(ask, alignedLimit) : Math.min(bid, alignedLimit);
@@ -3815,6 +3841,10 @@ export async function placeTokenizedStockRestingOrder(
 		const clientOrderId = `eqr${randomBytes(10).toString("hex")}`;
 		const meta: Record<string, unknown> = {
 			quantoMultiplier: rules.multiplier,
+			...(bounds ? {
+				signalRefPrice: bounds.signalRefPrice,
+				deviationBps: ((side === "long" ? bid : ask) / bounds.signalRefPrice - 1) * 10000,
+			} : {}),
 			bidAtPlace: bid,
 			askAtPlace: ask,
 			distancePct: Number(distancePct.toFixed(3)),

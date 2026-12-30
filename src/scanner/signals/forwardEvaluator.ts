@@ -49,6 +49,8 @@ export interface ForwardEvaluation {
 	riskFamilies?: string[];
 	reasons: string[];
 	thresholds: ForwardEvaluationThresholds;
+	thresholdSources?: Record<keyof ForwardEvaluationThresholds, "regime" | "global">;
+	scoreBreakdown?: Record<string, unknown>;
 	regimeDetection?: RegimeDetection;
 }
 
@@ -94,6 +96,7 @@ export class ForwardEvaluator {
 		const regimeDetection = this.regimeDetector.detect(candidate);
 		const regime = regimeDetection.regime;
 		const thresholds = this.resolveThresholds(regime);
+		const override = this.config.regimeThresholds?.[regime];
 		const reasons: string[] = [];
 		reasons.push(...regimeDetection.reasons);
 
@@ -323,6 +326,11 @@ export class ForwardEvaluator {
 			riskFamilies: this.buildRiskFamilies(reasonCodes),
 			reasons,
 			thresholds,
+			thresholdSources: {
+				minWinProbability: override?.minWinProbability == null ? "global" : "regime",
+				minRiskReward: override?.minRiskReward == null ? "global" : "regime",
+				maxUncertainty: override?.maxUncertainty == null ? "global" : "regime",
+			},
 			regimeDetection,
 		};
 	}
