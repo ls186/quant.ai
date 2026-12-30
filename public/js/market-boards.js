@@ -460,6 +460,14 @@
         }).join('');
     }
 
+    function scrollActiveCategoryIntoView(container) {
+        if (!container || container.scrollWidth <= container.clientWidth + 2) return;
+        const activePill = container.querySelector('.mb-cat-pill.active');
+        if (!activePill) return;
+        const target = activePill.offsetLeft - Math.max(0, (container.clientWidth - activePill.offsetWidth) / 2);
+        container.scrollLeft = Math.max(0, target);
+    }
+
     function renderCategoryPills() {
         const container = $('mb-category-row');
         if (!container) return;
@@ -482,7 +490,15 @@
             return `<button type="button" class="mb-cat-pill is-cross-pill ${active}" data-mb-board="${b.id}" data-mb-target-scope="cross" data-readonly-exempt="1">${esc(t(b.label))}</button>`;
         }).join('');
 
+        const prevScrollLeft = container.scrollLeft;
         container.innerHTML = `${singleHtml}<span class="mb-cat-divider" aria-hidden="true"></span>${crossHtml}`;
+        const activeKey = `${state.scope}:${state.board}:${document.documentElement.lang || ''}:${Math.round(container.clientWidth / 40)}`;
+        if (container.dataset.scrolledKey !== activeKey) {
+            container.dataset.scrolledKey = activeKey;
+            scrollActiveCategoryIntoView(container);
+        } else {
+            container.scrollLeft = prevScrollLeft;
+        }
     }
 
     function renderPresetsRow() {
@@ -510,38 +526,42 @@
         if (badgesEl) {
             const health = state.venueHealth || {};
             const venues = state.scope === 'cross' ? ['binance', 'okx', 'gate'] : [state.scope];
-            const chips = venues.map((v) => {
+            const parts = venues.map((v) => {
                 const h = health[v];
                 const tone = !h || h.fetchedAt === null ? 'warn' : (h.ok && !h.stale ? 'ok' : (h.coolingDown ? 'error' : 'warn'));
                 const statusTxt = !h || h.fetchedAt === null
                     ? t('待同步')
                     : h.ok
-                        ? (h.stale ? `${h.symbolCount} · ${t('部分指标缺失')}` : `${h.symbolCount} ${t('合约')}`)
+                        ? (h.stale ? `${h.symbolCount} · ${t('部分指标缺失')}` : `${h.symbolCount}`)
                         : t('暂不可达');
-                return `<span class="qs-badge" data-tone="${tone}">${esc(VENUE_NAME[v] || v)}: ${esc(statusTxt)}</span>`;
+                return `<span class="mb-meta-item" data-tone="${tone}"><span class="mb-meta-dot" aria-hidden="true"></span><span>${esc(VENUE_NAME[v] || v)} ${esc(statusTxt)}</span></span>`;
             });
+            const caps = [];
             if (state.scope !== 'cross' && state.capabilities?.[state.scope]) {
                 const cap = state.capabilities[state.scope];
-                chips.push(`<span class="qs-badge" data-tone="ok">${esc(t('批量费率'))}</span>`);
-                chips.push(`<span class="qs-badge" data-tone="${cap.supportsBulkOpenInterest ? 'ok' : 'warn'}">${esc(cap.supportsBulkOpenInterest ? t('全量 OI') : t('OI 需切所/跨所'))}</span>`);
-                if (cap.supportsTradFiEquityPerp) {
-                    chips.push(`<span class="qs-badge" data-tone="ok">${esc(t('支持美股永续'))}</span>`);
-                }
+                caps.push(t('批量费率'));
+                caps.push(cap.supportsBulkOpenInterest ? t('全量 OI') : t('OI 需切所/跨所'));
+                if (cap.supportsTradFiEquityPerp) caps.push(t('支持美股永续'));
             } else if (state.scope === 'cross') {
-                chips.push(`<span class="qs-badge" data-tone="ok">${esc(t('周期已归一化年化'))}</span>`);
-                chips.push(`<span class="qs-badge" data-tone="ok">${esc(t('公共只读 · 免多所 Key'))}</span>`);
+                caps.push(t('周期已归一化年化'));
+                caps.push(t('公共只读 · 免多所 Key'));
             }
-            badgesEl.innerHTML = chips.join('');
+            const capHtml = caps.length
+                ? `<span class="mb-meta-sep" aria-hidden="true">|</span><span class="mb-meta-cap">${esc(caps.join(' · '))}</span>`
+                : '';
+            badgesEl.innerHTML = parts.join('') + capHtml;
         }
         if (countEl && state.snapshot) {
             const shown = state.scope === 'cross' ? (state.snapshot.crossRows?.length || 0) : (state.snapshot.rows?.length || 0);
             countEl.textContent = `${shown} / ${state.snapshot.totalMatched ?? shown}`;
         }
         if (noticeEl) {
+            const isDegraded = Boolean(state.snapshot?.degradedNotice);
             const msg = state.snapshot?.degradedNotice || (state.scope === 'cross'
                 ? '回本估算假设平仓时两所中间价收敛，双腿总费用 12 bps，未计滑点。费率可能变化。' : '');
             if (msg) {
                 noticeEl.hidden = false;
+                noticeEl.dataset.tone = isDegraded ? 'warn' : 'info';
                 noticeEl.textContent = t(msg);
             } else {
                 noticeEl.hidden = true;
@@ -1644,6 +1664,15 @@
             syncFilterInputsFromState();
             updateRunButtonState();
         });
+
+        const onViewportResize = window.QuantUI?.debounce
+            ? window.QuantUI.debounce(() => {
+                if (state.active) scrollActiveCategoryIntoView($('mb-category-row'));
+            }, 120)
+            : () => {
+                if (state.active) scrollActiveCategoryIntoView($('mb-category-row'));
+            };
+        window.addEventListener('resize', onViewportResize, { passive: true });
     }
 
     function ensureInit() {
