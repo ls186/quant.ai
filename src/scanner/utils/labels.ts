@@ -101,6 +101,21 @@ const RISK_FAMILY_LABELS: Record<string, string> = {
 };
 
 const REASON_LABELS: Record<string, string> = {
+	portfolio_event_suppressed: "组合扫描被抑制（旧记录）",
+	portfolio_periodic_reserved: "已为即将开始的定时评估预留时间",
+	portfolio_periodic_running: "组合定时评估进行中",
+	portfolio_schedule_unavailable: "组合定时计划暂不可用",
+	portfolio_dispatch_disabled: "组合统一调度已关闭",
+	portfolio_dispatch_busy: "已有组合评估任务",
+	portfolio_event_cooldown: "组合事件仍在冷却期",
+	portfolio_review_cooldown: "组合评估间隔未到",
+	portfolio_pipeline_disabled: "扫描信号管道已关闭",
+	portfolio_context_changed: "组合执行环境或配置已变化",
+	portfolio_signal_expired: "扫描信号已过期",
+	portfolio_invalid_signal: "组合扫描信号无效",
+	portfolio_signal_skipped: "扫描批次去重、方向冲突或排名未入选",
+	portfolio_bridge_inactive: "组合桥接未就绪",
+	portfolio_dispatch_error: "组合信号调度异常",
 	candidate_forward_evaluated: "候选进入前瞻",
 	anti_chase_degrade: "追价风险降级",
 	paper_open: "影子开仓",
@@ -312,8 +327,8 @@ export function scannerRiskFamilyLabel(riskFamily: unknown): string {
 	return labelFromMap(RISK_FAMILY_LABELS, riskFamily, "未归类风险");
 }
 
-export function scannerReasonCodeLabel(reasonCode: unknown): string {
-	return labelFromMap(REASON_LABELS, reasonCode, "未归类原因");
+export function scannerReasonCodeLabel(reasonCode: unknown, fallback = "未归类原因"): string {
+	return labelFromMap(REASON_LABELS, reasonCode, fallback);
 }
 
 export function scannerLinkModeLabel(linkMode: unknown): string {

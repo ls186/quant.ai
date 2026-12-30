@@ -472,17 +472,25 @@ export class SignalAggregator {
       trace.enter("scoring");
       let { score, layeredScoreInfo } = this.baseScore(candidate, true);
       const baseAfterMarket = score;
-      const baseScoreValue = score;
-      let entry = candidate.marketData.assetClass !== "tokenized_equity_spot" &&
-        projectIndicatorCandidate(candidate, Date.now()).status === "ready"
-        ? scannerEntry(candidate, score, this.scorer.getMarketCapFactor(candidate.symbol)) : undefined;
-      if (entry) {
-        shadowRules.scannerEntry = entry;
+      const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
+      const snapshot = projectIndicatorCandidate(candidate, Date.now());
+      const readEntry = () => {
+        const current = scannerEntry(candidate, baseAfterMarket, this.scorer.getMarketCapFactor(candidate.symbol));
+        shadowRules.scannerEntry = current;
         try {
-          shadowRules.gradeShadow = gradeShadow(originalCandidate.marketData,originalCandidate.timestamp,entry);
+          // The depth book is bound to the original observation, including on a refresh.
+          shadowRules.gradeShadow = gradeShadow(originalCandidate.marketData,originalCandidate.timestamp,current);
         } catch { /* A research diagnostic must never change a live decision. */ }
-        score = entry.score;
-      }
+        return current;
+      };
+      let entry = requiresSnapshot && snapshot.status === "ready" ? readEntry() : undefined;
+      if (entry) score = entry.score;
+      // Replay the exact factors in order if a cold candidate acquires a lower evidence ceiling.
+      const deferredPenalties = requiresSnapshot && !entry && this.onDemandIndicatorRefresh ? [] as number[] : undefined;
+      const penalize = (factor: number) => {
+        score *= factor;
+        deferredPenalties?.push(factor);
+      };
       trace.finish("pass");
       trace.enter("coverage");
 
@@ -601,7 +609,7 @@ export class SignalAggregator {
 
         if (warningCount > 0 && (this.config.warningPenalty ?? 1) < 1) {
           const penalty = Math.pow(this.config.warningPenalty!, warningCount);
-          score *= penalty;
+          penalize(penalty);
           logger.warn(
             `Warning冲突惩罚: ${candidate.symbol}, 次数 ${warningCount}, 乘数 ${penalty.toFixed(3)}, 新评分 ${score.toFixed(1)}`
           );
@@ -622,7 +630,7 @@ export class SignalAggregator {
             if (highScore && highWeight) {
               const ip = c.severity === "error" ? (this.config.errorIntensityPenalty ?? 1) : (this.config.warningIntensityPenalty ?? 1);
               if (ip < 1) {
-                score *= ip;
+                penalize(ip);
                 logger.warn(`强度惩罚: ${candidate.symbol}, 冲突 ${c.filter1}↔${c.filter2}, 级别 ${c.severity}, 乘数 ${ip}, 新评分 ${score.toFixed(1)}`);
               }
             }
@@ -635,14 +643,43 @@ export class SignalAggregator {
       // 应用依赖缺失惩罚
       trace.enter("scoring");
       if (missingDeps.length > 0 && !this.config.skipIfMissingDeps) {
-        score *= this.config.depsPenalty!;
+        penalize(this.config.depsPenalty!);
         this.stats.depsMissingTotal += 1;
         logger.warn(
           `依赖缺失惩罚: ${candidate.symbol}, 缺失 ${missingDeps.join(",")}, 新评分 ${score.toFixed(1)}`
         );
       }
 
-      if(directionMode==='v2' && v2.counterTrend) score*=penalty;
+      if(directionMode==='v2' && v2.counterTrend) penalize(penalty);
+      const gradeMode=await getRuntimeString('SCANNER_GRADE_MODE',process.env.SCANNER_GRADE_MODE || 'shadow');
+      // Burst rate limiting raises minGrade to S; B mode must not bypass that protection.
+      const effectiveMinGrade=gradeMode==='b' && this.config.minGrade!=='S' ? 'B' : this.config.minGrade;
+      let indicatorRefresh: { reason: string; previousScore: number; recovered: boolean } | undefined;
+      // The preliminary score is only an upper bound for spending the refresh budget.
+      // Grade, vetoes, anti-chase and forward evaluation run once, on the same final input.
+      if (deferredPenalties && this.onDemandIndicatorRefresh && snapshot.status !== "ready" &&
+          onDemandIndicatorRefreshes < MAX_ON_DEMAND_INDICATOR_REFRESHES_PER_BATCH &&
+          this.meetsMinGrade(this.scorer.gradeSignal(score), effectiveMinGrade) &&
+          ["awaiting_closed_snapshot", "missing_indicators", "stale_or_future_indicators", "fetch_budget_exhausted"].includes(snapshot.reason)) {
+        onDemandIndicatorRefreshes++;
+        indicatorRefresh = {reason: snapshot.reason, previousScore: score, recovered: false};
+        incMetric("signals:indicator_on_demand_attempted", 1);
+        const refreshed = await this.onDemandIndicatorRefresh(candidate.marketData, Date.now()).catch(() => undefined);
+        if (refreshed && (refreshed.indicatorShadow?.closedAt ?? Infinity) <= candidate.timestamp) {
+          const next = projectIndicatorCandidate({...candidate, marketData: {
+            ...candidate.marketData, indicatorShadow: refreshed.indicatorShadow,
+          }}, Date.now());
+          if (next.status === "ready") {
+            candidate.marketData = next.candidate.marketData;
+            gateShadow.indicatorShadow = candidate.marketData.indicatorShadow;
+            if (activeStructure) shadowRules.structureEntry = {...activeStructure.rule, indicatorsReady: true};
+            entry = readEntry();
+            score = deferredPenalties.reduce((value, factor) => value * factor, entry.score);
+            indicatorRefresh.recovered = true;
+            incMetric("signals:indicator_on_demand_recovered", 1);
+          }
+        }
+      }
       const computedGrade = applyEntryCap(this.scorer.gradeSignal(score), entry);
       const gradeBeforeVeto = directionMode==='v2' && v2.counterTrend && computedGrade==='S' ? 'A' : computedGrade;
       trace.finish("pass");
@@ -711,9 +748,6 @@ export class SignalAggregator {
       trace.enter("grade");
       shadowRules.gradeB = {eligible:['S','A','B'].includes(finalGradeAC), score, grade:finalGradeAC,
         legacyEligible:this.meetsMinGrade(finalGradeAC)};
-      const gradeMode=await getRuntimeString('SCANNER_GRADE_MODE',process.env.SCANNER_GRADE_MODE || 'shadow');
-      // Burst rate limiting raises minGrade to S; B mode must not bypass that protection.
-      const effectiveMinGrade=gradeMode==='b' && this.config.minGrade!=='S' ? 'B' : this.config.minGrade;
       const gradePassed=gradeMode==='b' ? ['S','A','B'].includes(finalGradeAC) && this.meetsMinGrade(finalGradeAC,effectiveMinGrade) : this.meetsMinGrade(finalGradeAC);
       if(gradeMode==='legacy') delete shadowRules.gradeB;
       // 检查是否达到最小等级
@@ -724,6 +758,7 @@ export class SignalAggregator {
           capped: layeredScoreInfo.totalScore, marketFactor: this.scorer.getMarketCapFactor(candidate.symbol),
         } : { mode: "ordinary" }),
         baseAfterMarket, finalScore: score, grade: finalGradeAC, minimum: effectiveMinGrade,
+        ...(indicatorRefresh ? {indicatorRefresh} : {}),
       };
       if (!gradePassed) {
         trace.finish("reject", "below_aggregator_min_grade");
@@ -760,39 +795,7 @@ export class SignalAggregator {
         forwardEvaluation.scannerEntry = entry;
         forwardEvaluation.structureEntry = activeStructure?.rule;
       }
-      const requiresSnapshot = candidate.marketData.assetClass !== "tokenized_equity_spot";
-      let projection = projectIndicatorCandidate(candidate, Date.now());
-      if (
-        typeof this.onDemandIndicatorRefresh === "function" &&
-        requiresSnapshot &&
-        projection.status !== "ready" &&
-        onDemandIndicatorRefreshes < MAX_ON_DEMAND_INDICATOR_REFRESHES_PER_BATCH &&
-        ["awaiting_closed_snapshot", "missing_indicators", "stale_or_future_indicators", "fetch_budget_exhausted"].includes(projection.reason)
-      ) {
-        onDemandIndicatorRefreshes += 1;
-        incMetric("signals:indicator_on_demand_attempted", 1);
-        try {
-          const refreshedMarket = await this.onDemandIndicatorRefresh(candidate.marketData, Date.now());
-          const refreshedCandidate = { ...candidate, marketData: refreshedMarket };
-          const refreshedProjection = projectIndicatorCandidate(refreshedCandidate, Date.now());
-          if (refreshedProjection.status === "ready") {
-            candidate.marketData = refreshedMarket;
-            projection = refreshedProjection;
-            entry = scannerEntry(candidate, baseScoreValue, this.scorer.getMarketCapFactor(candidate.symbol));
-            if (entry) {
-              shadowRules.scannerEntry = entry;
-              score = entry.score;
-              if (forwardEvaluation) {
-                forwardEvaluation.scannerEntry = entry;
-                forwardEvaluation.structureEntry = activeStructure?.rule;
-              }
-            }
-            incMetric("signals:indicator_on_demand_recovered", 1);
-          }
-        } catch {
-          // 补拉失败仍按严格未核验门控拦截，绝不放宽风控。
-        }
-      }
+      const projection = projectIndicatorCandidate(candidate, Date.now());
       const unverified = requiresSnapshot && (!entry || projection.status !== "ready");
       if (unverified || entry?.blocked) {
         const reasonCode = unverified ? "forward_indicator_unverified" : "forward_atr_extension";

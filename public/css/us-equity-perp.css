@@ -844,6 +844,15 @@
   gap: 4px;
 }
 
+.equity-risk-message {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 3px 7px;
+  border-radius: 4px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .equity-candidate-row {
   display: flex;
   flex-wrap: wrap;

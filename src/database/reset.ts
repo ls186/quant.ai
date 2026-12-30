@@ -77,7 +77,7 @@ async function resetDatabase() {
       logger.info(`  总资产: ${account.total_value} USDT`);
       logger.info(`  可用资金: ${account.available_cash} USDT`);
       logger.info(`  未实现盈亏: ${account.unrealized_pnl} USDT`);
-      logger.info(`  已实现盈亏: ${account.realized_pnl} USDT`);
+      logger.info(`  相对初始权益变化（含浮盈亏） ${account.realized_pnl} USDT`);
       logger.info(`  总收益率: ${account.return_percent}%`);
       logger.info("\n当前无持仓");
       logger.info("\n" + "=".repeat(60));

@@ -8,7 +8,8 @@ import {consumeScannerEntryAlert,type ScannerEntryReminderSnapshot} from '../sca
 export const DISPATCH_DEFAULTS={enabled:false,gapMinutes:60,minIntervalMinutes:10,executeGapExits:false};
 export type DispatchConfig=typeof DISPATCH_DEFAULTS;
 export type DispatchSource='scanner'|'alert'|'periodic'|'gap';
-export type DispatchOutcome={started:boolean;completed:boolean;reasonCode:string;message:string;iteration?:number;openedPosition?:boolean;openedSignalId?:string;reviews?:PositionReview[];executionSummary?:unknown};
+export type DispatchTiming = { remainingMs?: number; reserveMs?: number; signalAgeMs?: number; signalLifetimeMs?: number };
+export type DispatchOutcome={started:boolean;completed:boolean;reasonCode:string;message:string;iteration?:number;openedPosition?:boolean;openedSignalId?:string;reviews?:PositionReview[];executionSummary?:unknown;dispatchTiming?:DispatchTiming};
 export type PositionReview={positionUid:string;action:'hold'|'reduce'|'close'|'tighten_stop'|'add';percentage?:number;reason:string};
 export type DispatchJob={id:string;symbol:string;candidateId?:string;options:any;sources:DispatchSource[];events:string[];
   status:'pending'|'running'|'completed'|'failed'|'expired'|'interrupted'|'skipped';createdAt:number;expiresAt:number;updatedAt:number;
@@ -80,15 +81,22 @@ export async function scannerAlertDispatchReady(db: Pick<Client,'execute'>, envi
   return !last || now-last.at>=config.minIntervalMinutes*60_000;
 }
 export class ScannerEntryReminderChanged extends Error {}
-export class PortfolioEventSuppressed extends Error {}
+export class PortfolioEventSuppressed extends Error {
+  constructor(readonly reasonCode: string, readonly remainingMs?: number) { super(reasonCode); }
+}
 
 // Check before spending exchange requests, then recheck in the enqueue transaction.
-export async function portfolioScanReady(db:Pick<Client,'execute'>, environment:string, config:DispatchConfig, now=Date.now()){
-  if(!config.enabled)return false;
+export async function portfolioScanBlock(db:Pick<Client,'execute'>, environment:string, config:DispatchConfig, now=Date.now()){
+  if(!config.enabled)return {reasonCode:"portfolio_dispatch_disabled"};
   const last=await read<{at:number}>(db,'decision-last:'+environment+':ALL');
-  if(last&&now-last.at<config.minIntervalMinutes*60000)return false;
+  if(last&&now-last.at<config.minIntervalMinutes*60000)
+    return {reasonCode:"portfolio_review_cooldown",remainingMs:config.minIntervalMinutes*60000-(now-last.at)};
   const recent=await read<{at:number}>(db,'portfolio-event-last:'+environment);
-  return !recent||now-recent.at>=300000;
+  if(recent&&!(now-recent.at>=300000))
+    return {reasonCode:"portfolio_event_cooldown",remainingMs:300000-(now-recent.at)};
+}
+export async function portfolioScanReady(db:Pick<Client,'execute'>, environment:string, config:DispatchConfig, now=Date.now()){
+  return !await portfolioScanBlock(db,environment,config,now);
 }
 
 export async function enqueueDispatch(db:Client,input:{source:DispatchSource;symbol:string;options:any;environment:string;
@@ -105,10 +113,13 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
       signalExpiry=batch.closedAt+signalLifetime;
       const config=await loadDispatchConfig(tx);
       const key='portfolio-event-last:'+input.environment;
-      if(input.source!=='scanner'||input.symbol!=='ALL'||
-        !freshSignals(batch,now)||input.options.cycle!=='event-'+batch.closedAt||
-        jobs.some(j=>j.environment===input.environment&&j.symbol==='ALL'&&j.expiresAt>now)||
-        !(await portfolioScanReady(tx,input.environment,config,now)))throw new PortfolioEventSuppressed();
+      if(input.source!=='scanner'||input.symbol!=='ALL'||input.options.cycle!=='event-'+batch.closedAt)
+        throw new PortfolioEventSuppressed("portfolio_invalid_signal");
+      if(!freshSignals(batch,now))throw new PortfolioEventSuppressed("portfolio_signal_expired");
+      if(jobs.some(j=>j.environment===input.environment&&j.symbol==='ALL'&&j.expiresAt>now))
+        throw new PortfolioEventSuppressed("portfolio_dispatch_busy");
+      const block=await portfolioScanBlock(tx,input.environment,config,now);
+      if(block)throw new PortfolioEventSuppressed(block.reasonCode,block.remainingMs);
       await tx.execute(statement(key,{at:now}));
       input.options={...input.options,signalBatch:batch};
     }

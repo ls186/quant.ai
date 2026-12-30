@@ -21,6 +21,16 @@ const { buildScannerBridgeHealth } = await import("../../src/scanner/bridgeHealt
 const { createPortfolioBatcher } = await import("../../src/scanner/portfolioSignals");
 
 const timestamp = Date.now();
+const {periodicScanBlock} = await import("../../src/scanner/portfolioSignals");
+const checkSchedule = (ms: number, running = false, interval = 3600000) =>
+	periodicScanBlock({running, nextRunAt: new Date(timestamp + ms).toISOString()}, interval, 10, timestamp);
+assert.equal(checkSchedule(480000), undefined);
+assert.deepEqual(checkSchedule(468000),
+	{reasonCode:"portfolio_periodic_reserved", remainingMs:468000, reserveMs:480000});
+assert.equal(checkSchedule(480000, true)?.reasonCode, "portfolio_periodic_running");
+assert.equal(periodicScanBlock(undefined, 3600000, 10, timestamp)?.reasonCode, "portfolio_schedule_unavailable");
+assert.equal(checkSchedule(240000, false, 600000), undefined);
+assert.equal(checkSchedule(239999, false, 600000)?.reserveMs, 240000);
 const original: Signal = {
 	symbol: "TRX", id: "fixture-1", grade: "S", score: 95, filters: ["trend"],
 	direction: "short", timestamp, metadata: {},
@@ -64,6 +74,10 @@ try {
 		bus.emit(topic, {...original, id: topic, grade:"C", score:15});
 		assert.equal((await terminal).reasonCode, "below_bridge_min_grade");
 	}
+	assert.equal(calls, 0);
+	const stale = await batcher.submit({symbol:"BTC",signalId:"old",timestamp:timestamp-90000,
+		side:"short",originalGrade:"S",grade:"S",score:90,filters:["trend"],triggerPrice:1,readOnly:false});
+	assert.equal(stale.reasonCode, "portfolio_signal_expired");
 	assert.equal(calls, 0);
 	const outcomes = await Promise.all([original, {...original,id:"fixture-2",symbol:"SOL"}].map((s,i) =>
 		bridge.forwardToDecision(s.symbol, "scanner:high_quality_signal", {

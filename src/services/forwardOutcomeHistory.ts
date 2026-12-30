@@ -1,4 +1,4 @@
-import { noteExchangeRateLimit,scheduleExchangeRequest } from './exchangeRateLimiter';
+import { noteExchangeRateLimit,publicWeight,scheduleExchangeRequest } from './exchangeRateLimiter';
 import { okxFetch } from './okxHttpFetch';
 import { openingTrades, freezeForwardOutcome, type ForwardOutcomeProtocol, type ForwardOutcomeCandle } from '../scanner/utils/forwardOutcomeProtocol';
 import { loadSettledFundingRates } from './fundingRateHistory';
@@ -76,10 +76,14 @@ async function loadHistory(protocol: ForwardOutcomeProtocol, interval: '1m' | '1
   const candles: ForwardOutcomeCandle[] = [];
   if (exchange === 'binance') {
     const origin = binancePrivateRestBaseUrl(environment === 'testnet');
-    const query = new URLSearchParams({ symbol: `${base}USDT`, interval, limit: '1500',
+    // Both bounds are closed-bar boundaries. Charge the weight for the same
+    // page size we actually send, including long-horizon and structure reads.
+    const limit = (end - start) / duration;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1500) throw new Error('invalid_history_range');
+    const query = new URLSearchParams({ symbol: `${base}USDT`, interval, limit: String(limit),
       startTime: String(start), endTime: String(end - 1) });
     const response = await scheduleExchangeRequest('candles', () => fetch(`${origin}/fapi/v1/klines?${query}`,
-      { signal: AbortSignal.timeout(10000), redirect: 'error' }), 'binance',10);
+      { signal: AbortSignal.timeout(10000), redirect: 'error' }), 'binance',publicWeight('/fapi/v1/klines',{limit}));
     if([418,429].includes(response.status))noteExchangeRateLimit("candles","HTTP "+response.status,exchange,response.headers);
     if (!response.ok) throw new Error(`history_http_${response.status}`);
     const rows = await response.json();

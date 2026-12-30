@@ -66,5 +66,22 @@ try {
   await compact.hydrate(compact.events.map(e=>e.metadata));
   assert.deepEqual(compact.events,(await readScannerGateSnapshot(window, db)).events);
   assert.equal((await readScannerGateSnapshot({...window, symbol: 'ETH'}, db)).events.length, 0);
+  const {retainedGateSummary} = await import('../../src/scanner/utils/reportGates');
+  const current = await retainedGateSummary(db, window.since, window.until, 1);
+  assert.equal(current.total, 533);
+  assert.equal(current.byReason[0].action,'block');
+  await db.executeMultiple(`
+    CREATE TABLE scanner_report_gates(id INTEGER PRIMARY KEY,created_at TEXT,gate_id TEXT,action TEXT,reason_code TEXT);
+    INSERT INTO scanner_report_gates VALUES
+      (801,'2026-12-19T08:00:00+08:00','aggregation_terminal','pass','aggregation_emitted'),
+      (802,'2026-12-19T09:00:00+08:00','aggregation_terminal','block','aggregation_reject'),
+      (803,'2026-12-20T08:00:00+08:00','aggregation_terminal','block','aggregation_reject');
+    UPDATE scanner_gate_events SET gate_id='aggregation_terminal', reason_code='aggregation_emitted' WHERE id=1;
+  `);
+  const summary = await retainedGateSummary(db, window.since, window.until, 1);
+  assert.equal(summary.total, 535);
+  assert.equal(summary.aggregationTerminals, 3);
+  assert.equal(summary.aggregationEmitted, 2);
+  assert.deepEqual(summary.byReason,[{reasonCode:'below_bridge_min_grade',action:'block',count:532}]);
 } finally { db.close(); }
 console.log('PASS rolling event loop alerts and indexed scanner snapshot parity');

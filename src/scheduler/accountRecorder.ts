@@ -85,10 +85,11 @@ export async function recordAccountAssets(
     const history = await readAccountHistoryStats(targetDb, env);
     const initialBalance = history.baseline ?? totalBalance;
 
-    // Calculate realized PnL and return percentage
-    const realizedPnl = totalBalance - initialBalance;
+    // The legacy realized_pnl column stores equity change including open PnL.
+    // Keep that convention across history. Realized trade PnL comes from fills.
+    const equityChange = totalBalance - initialBalance;
     const returnPercent = initialBalance > 0 
-      ? (realizedPnl / initialBalance) * 100 
+      ? (equityChange / initialBalance) * 100
       : 0;
     
     // Save to database with environment tag to isolate testnet/live equity peaks
@@ -103,7 +104,7 @@ export async function recordAccountAssets(
         availableBalance,
         typeof walletBalance === "number" && Number.isFinite(walletBalance) ? walletBalance : null,
         unrealisedPnl,
-        realizedPnl,
+        equityChange,
         returnPercent,
         env.id,
       ],
@@ -118,7 +119,7 @@ export async function recordAccountAssets(
       );
     }
     
-    return { totalBalance, availableBalance, unrealisedPnl, uplMissing: unrealisedPnl === null, returnPercent };
+    return { totalBalance, availableBalance, unrealisedPnl, uplMissing: unrealisedPnl === null, equityChange, returnPercent };
   } catch (error) {
     logger.error("Failed to record account assets:", error as any);
     return null;

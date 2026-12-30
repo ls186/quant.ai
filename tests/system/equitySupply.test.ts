@@ -19,6 +19,7 @@ Object.assign(process.env, {
 	TOKENIZED_STOCK_CONTRACT_ENABLED: "true",
 	TOKENIZED_STOCK_CONTRACT_WATCHLIST: bases.join(","),
 	TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
+	TOKENIZED_STOCK_CONTRACT_BUDGET_USDT: "500",
 	TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_only",
 	TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES:
 		"xsec_momentum,crypto_proxy_zscore",
@@ -188,6 +189,37 @@ try {
 		coverage: after.candidates.length,
 	});
 	assert(actual < control);
+	// The last pair may fill after the final decision at 15:45 ET. Only the
+	// most recent ranking in the same close window can settle that day's fills.
+	const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
+	await planner.listTokenizedStockCycles(1);
+	const atClose = now + H / 2;
+	const settled = {
+		...after, asOf: atClose, asOfIso: new Date(atClose).toISOString(), executionMode: "testnet" as const,
+		xsecTargets: [], discovery: {...after.discovery!, xsec:"outside_window", window:tradingWindow(atClose)},
+	};
+	const saveClosingCycle = async (offset: number, ranked: boolean) => {
+		const asOf = now + offset, asOfIso = new Date(asOf).toISOString();
+		const snapshot = {...after, asOf, asOfIso, executionMode: settled.executionMode,
+			discovery:{...after.discovery!, at:asOf, xsec:ranked?"ranked":"incomplete"},
+			xsecTargets:ranked?after.xsecTargets:[]};
+		await db.execute({sql: `INSERT INTO tokenized_stock_contract_cycles
+			(id,environment,execution_mode,session,status,model,snapshot_json,as_of,updated_at)
+			VALUES (?,?,?,'regular','hold','fixture',?,?,?)`,
+			args:[String(asOf),snapshot.environment,snapshot.executionMode,JSON.stringify(snapshot),asOfIso,asOfIso]});
+	};
+	await saveClosingCycle(0,true);
+	assert.deepEqual(await planner.xsecSettlementTargets(settled), after.xsecTargets);
+	assert.deepEqual(settled.xsecTargets, [], "past ranks must never be injected for new entries");
+	assert.deepEqual(await planner.xsecSettlementTargets({...settled,environment:"different"}), []);
+	assert.deepEqual(await planner.xsecSettlementTargets({...settled,executionMode:"dry_run"}), []);
+	assert.deepEqual(await planner.xsecSettlementTargets({...settled,discovery:{...settled.discovery,revision:999}}), []);
+	assert.deepEqual(await planner.xsecSettlementTargets({...settled,asOf:atClose+24*H}), []);
+	await db.execute("INSERT INTO system_config (key,value,updated_at) VALUES ('us_equity:xsec_last_rebalance_day','2026-12-16',datetime('now'))");
+	assert.deepEqual(await planner.xsecSettlementTargets(settled), [], "do not re-settle the same close every hour");
+	await db.execute("DELETE FROM system_config WHERE key='us_equity:xsec_last_rebalance_day'");
+	await saveClosingCycle(H/4,false);
+	assert.deepEqual(await planner.xsecSettlementTargets(settled), [], "never skip an incomplete final ranking");
 	const { dropUnclosedEquityCandles } = await import(
 		"../../src/services/usEquityQuantEngine"
 	);
@@ -205,6 +237,39 @@ try {
 		completeDaily(early, Date.parse("2026-11-27T18:00:00Z")).length,
 		1,
 	);
+	// Force a local minimum-order rejection on the second leg. Exercise the
+	// planner, persisted receipts and cancellation code against dry-run orders.
+	const originalInfo = client.getContractInfo;
+	client.getContractInfo = async (contract: string) => {
+		const info = await originalInfo.call(client, contract);
+		const active = await db.execute("SELECT 1 FROM tokenized_stock_resting_orders WHERE status='open' LIMIT 1");
+		return active.rows.length ? {...info, minNotional:1_000_000} : info;
+	};
+	const pair = await planner.runUsEquityPortfolioCycle({client, nowMs:now});
+	client.getContractInfo = originalInfo;
+	assert.deepEqual(pair.actions.map(a => [a.type, a.state]), [
+		["place_limit", "open"], ["place_limit", "rejected"], ["cancel_limit", "cancelled"],
+	], JSON.stringify([pair.status,pair.actions.map(a=>a.message),pair.proposal?.rejectedReasons]));
+	assert.equal(pair.actions[0].intentId, pair.actions[2].intentId);
+	assert.notEqual(pair.actions[0].side, pair.actions[1].side);
+	assert.equal(pair.status,"cancelled");
+	assert.deepEqual((await db.execute("SELECT status FROM tokenized_stock_resting_orders")).rows.map(r=>r.status),["cancelled"]);
+	const partialLong = ranked.find(c => c.side === "long")!;
+	await db.execute({sql: `INSERT INTO tokenized_stock_contract_positions
+		(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source,metadata_json)
+		VALUES ('partial','tokenized_equity_derivative',?,?,'long','OPEN',2,0.2,100,100,10,20,90,?,?,'us_equity_quant:xsec_momentum',?)`,
+		args:[partialLong.symbol,partialLong.contract,after.asOfIso,after.asOfIso,
+			JSON.stringify({executionMode:"dry_run",requestedEntryQuantity:1})]});
+	const partialFill = await capture({client,nowMs:now});
+	const remaining = partialFill.candidates.filter(c=>c.quantSignal?.strategy==="xsec_momentum" && c.symbol!==partialLong.symbol);
+	assert(remaining.length > 0);
+	assert(remaining.every(c=>!c.budget.ok), "partial fill must not admit another pair");
+	assert(remaining.some(c=>c.budget.reason==="xsec_quantity_mismatch"), JSON.stringify(remaining.map(c=>c.budget.reason)));
+	await db.execute("UPDATE tokenized_stock_contract_positions SET quantity=1 WHERE position_id='partial'");
+	const missingShort = await capture({client,nowMs:now});
+	const repair = missingShort.candidates.filter(c=>c.quantSignal?.strategy==="xsec_momentum" && c.budget.ok);
+	assert(repair.length > 0 && repair.every(c=>c.side==="short"),"only the missing side can lead a repair");
+	await db.execute("DELETE FROM tokenized_stock_contract_positions WHERE position_id='partial'");
 	await db.execute(`INSERT INTO tokenized_stock_contract_positions
 	(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source)
 	VALUES ('legacy','tokenized_equity_derivative','SPYUSDT','SPY_USDT','long','OPEN',2,1,100,100,50,100,90,'2026-12-14T20:00:00Z','2026-12-14T20:00:00Z','us_equity_quant:xsec_momentum')`);

@@ -1,4 +1,4 @@
-import { priceXsec, xsecBatch, completeXsec } from "../../src/services/xsecExecution";
+import { priceXsec, xsecBatch, completeXsec, xsecEntryBlock, unmatchedXsecOrder } from "../../src/services/xsecExecution";
 import assert from "node:assert/strict";
 import {
 	DEFAULT_US_EQUITY_ENABLED_STRATEGIES,
@@ -157,11 +157,33 @@ function run() {
 		assert.deepEqual(xsecBatch(short, [other], [long], 1), [short]);
 		const targets = [...plan!.longTargets, ...plan!.shortTargets];
 		const fills = targets.map(t => ({...t, quantity: 1, requested: 1}));
+		// An existing long must be paired before opening an unrelated new pair.
+		assert.deepEqual(xsecBatch(short, [other, plan!.shortTargets[1]], [long], 3), [short]);
+		const half = {...fills[0], quantity: 0.2};
+		assert.equal(xsecEntryBlock(targets, [half, fills[3]], [], "long"), "xsec_quantity_mismatch");
+		assert.equal(xsecEntryBlock(targets, [fills[0]], [short], "short"), "xsec_waiting_receipts");
+		assert.equal(xsecEntryBlock(targets, [fills[0]], [], "long"), "xsec_need_short");
+		assert.equal(xsecEntryBlock(targets, [fills[3]], [], "short"), "xsec_need_long");
+		assert.equal(xsecEntryBlock(targets, [fills[0]], [], "short"), undefined);
+		assert.equal(xsecEntryBlock(targets, [fills[0],fills[3]], [], "long"), undefined);
+		assert.equal(xsecEntryBlock(targets, [{...fills[0],requested:NaN}], [], "short"), "xsec_quantity_mismatch");
+		assert.equal(xsecEntryBlock(targets, [{...fills[0],symbol:"UNRANKED"}], [], "short"), "xsec_holdings_changed");
+		const first = {type:"place_limit", success:true, state:"open", intentId:"new", side:"long" as const};
+		const failed = {...first, side:"short" as const, success:false, state:"rejected", intentId:"other"};
+		assert.equal(unmatchedXsecOrder([first,failed]),first);
+		assert.equal(unmatchedXsecOrder([first]),first);
+		assert.equal(unmatchedXsecOrder([first,{...failed, state:"reconciling"}]),undefined);
+		assert.equal(unmatchedXsecOrder([first,{...failed, state:"open", success:true}]),undefined);
+		assert.equal(unmatchedXsecOrder([{...first,state:"filled"},failed]),undefined);
+		assert.equal(unmatchedXsecOrder([{...first, type:"open"},failed]),undefined);
+		assert.equal(unmatchedXsecOrder([{...first,intentId:undefined},failed]),undefined);
 		assert(completeXsec(targets, fills));
 		assert(!completeXsec(targets, []));
 		assert(!completeXsec(targets, fills.slice(0, 3)));
 		assert(!completeXsec(targets, fills.slice(0, 5)));
 		fills[0].quantity = 0.5;
+		assert(!completeXsec(targets, fills));
+		fills[0].quantity = 1.5;
 		assert(!completeXsec(targets, fills));
 		const longWeightSum = plan!.longTargets.reduce((s, t) => s + t.invVolWeight, 0);
 		const shortWeightSum = plan!.shortTargets.reduce((s, t) => s + t.invVolWeight, 0);

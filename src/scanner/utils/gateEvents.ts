@@ -1,6 +1,7 @@
 import { reportGatePreflightFailed } from '../../database/reportGateRetention';
 import {readRetentionConfig, trimGateDiagnostics} from '../../database/dataRetention';
 import { recordGateShadow } from './gateShadowOutcomes';
+import { reportedGateAction } from './reportGates';
 /**
  * 扫描链路统一 gate 事件持久化。
  */
@@ -218,10 +219,6 @@ function normalizeSymbol(value: unknown): string {
 		.toUpperCase()
 		.replace(/[-_]?USDT$/, "");
 }
-
-// Older compatibility rows wrote bridge grade rejections as passes.
-const reportedGateAction = (alias = "") =>
-	`CASE WHEN ${alias}gate_id = 'ignored' AND ${alias}reason_code = 'below_bridge_min_grade' THEN 'block' ELSE ${alias}action END`;
 
 function buildGateWhere(
 	input: ScannerGateStatsQuery,

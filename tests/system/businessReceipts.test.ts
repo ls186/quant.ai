@@ -74,6 +74,12 @@ try {
     assert.equal(equityStatus([{type:"place_limit",success:false,state}]),state);
   }
   assert.equal(equityStatus([{type:"place_limit",success:true,state:"partially_filled"}]),"partial");
+  const liveFirst = {type:"place_limit", success:true, state:"open", intentId:"left"};
+  const cancelFirst = {type:"cancel_limit", success:true, state:"cancelled", intentId:"left"};
+  assert.equal(equityStatus([liveFirst, rejected, cancelFirst]),"cancelled");
+  assert.equal(equityStatus([liveFirst, rejected, {...cancelFirst,intentId:"other"}]),"resting");
+  assert.equal(equityStatus([liveFirst, rejected, {...cancelFirst,state:"reconciling",success:false}]),"reconciling");
+  assert.equal(equityStatus([liveFirst, rejected, {...cancelFirst,state:"filled"}]),"partial");
   await db.executeMultiple(`
     CREATE TABLE tokenized_stock_resting_orders(id TEXT,environment TEXT,order_id TEXT,status TEXT,filled_quantity REAL,cancel_reason TEXT,updated_at TEXT,expires_at TEXT);
     INSERT INTO tokenized_stock_resting_orders VALUES('pltr','${env}','123','expired',0,'exchange_cancelled','2026-12-22T06:20:17Z','2026-12-22T06:20:12Z');

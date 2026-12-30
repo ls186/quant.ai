@@ -35,19 +35,50 @@ export function priceXsec<T extends Pick<CrossSectionalTarget, "price" | "side" 
 	return { ...target, price: entry, suggestedLimitPrice: limit, stopLoss: stop, takeProfit: take };
 }
 
-export function completeXsec(targets: XsecLeg[], positions: (XsecLeg & {quantity: number; requested: number})[]) {
+export type XsecFill = XsecLeg & {quantity: number; requested: number};
+
+function fullLeg(p: XsecFill) {
+	return Number.isFinite(p.quantity) && p.quantity > 0 && Number.isFinite(p.requested) && p.requested > 0 &&
+		Math.abs(p.quantity - p.requested) <= 1e-8;
+}
+
+export function completeXsec(targets: XsecLeg[], positions: XsecFill[]) {
 	const longs = targets.filter(t => t.side === "long").length;
 	if (!longs || longs * 2 !== targets.length || positions.length !== targets.length ||
 		new Set(targets.map(t => t.symbol)).size !== targets.length) return false;
-	return targets.every(t => positions.some(p => p.symbol === t.symbol && p.side === t.side &&
-		Number.isFinite(p.quantity) && p.requested > 0 && p.quantity >= p.requested - 1e-8 && p.quantity > 0));
+	return targets.every(t => positions.some(p => p.symbol === t.symbol && p.side === t.side && fullLeg(p)));
+}
+
+const sign = (p: XsecLeg) => p.side === "long" ? 1 : -1;
+export const xsecBalance = (legs: XsecLeg[]) => legs.reduce((sum, p) => sum + sign(p), 0);
+
+// A resting order is not a hedge. A partial fill never qualifies as a full leg.
+export function xsecEntryBlock(targets: XsecLeg[], positions: XsecFill[], pending: XsecLeg[], side: XsecLeg["side"]) {
+	if (pending.length) return "xsec_waiting_receipts";
+	if (!positions.every(fullLeg)) return "xsec_quantity_mismatch";
+	if (new Set(positions.map(p => p.symbol)).size !== positions.length ||
+		positions.some(p => !targets.some(t => t.symbol === p.symbol && t.side === p.side))) return "xsec_holdings_changed";
+	const balance = xsecBalance(positions);
+	if (balance > 0 && side === "long") return "xsec_need_short";
+	if (balance < 0 && side === "short") return "xsec_need_long";
+}
+
+// Only a new, confirmed resting first leg is cancellable. An ambiguous peer
+// receipt has to be reconciled first, and a repair order is never a new pair.
+export function unmatchedXsecOrder<T extends {type: string; success: boolean; state?: string; intentId?: string}>(entries: T[]) {
+	const at = entries.length % 2 ? entries.length - 1 : entries.length - 2;
+	const first = entries[at], peer = entries[at + 1];
+	if (!first?.success || first.type !== "place_limit" || first.state !== "open" || !first.intentId) return;
+	if (!peer || (peer.type === "place_limit" && !peer.success &&
+		["rejected", "cancelled", "expired", "failed"].includes(peer.state ?? ""))) return first;
 }
 
 // Keep the selected leader and existing ordering within each side. Never spend
 // an odd spare slot opening a new pair or add to the more exposed side.
 export function xsecBatch<T extends XsecLeg>(leader: T, others: T[], occupied: XsecLeg[], slots: number) {
-	const sign = (p: XsecLeg) => p.side === "long" ? 1 : -1;
-	let balance = occupied.reduce((sum, p) => sum + sign(p), 0);
+	let balance = xsecBalance(occupied);
+	// Wait for the missing legs to fill before committing any new pair.
+	if (balance) slots = Math.min(slots, Math.abs(balance));
 	const remaining = [leader, ...others];
 	const batch: T[] = [];
 	while (batch.length < slots && remaining.length) {

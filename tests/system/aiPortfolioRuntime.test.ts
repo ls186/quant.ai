@@ -225,24 +225,31 @@ try {
 	assert.deepEqual(await cancelled,skipped("portfolio_bridge_inactive"));
 	const eventInput = {source:"scanner" as const,symbol:"ALL",environment:quantEnvironment().id,
 		options:{epoch:config.epoch,cycle:"event-"+now,dispatchKind:"portfolio",signalBatch:scan}};
-	await assert.rejects(enqueueDispatch(db,eventInput,now),PortfolioEventSuppressed);
+	const suppressed = (reasonCode: string) => (error: unknown) =>
+		error instanceof PortfolioEventSuppressed && error.reasonCode === reasonCode;
+	await assert.rejects(enqueueDispatch(db,eventInput,now),suppressed("portfolio_dispatch_disabled"));
 	await saveDispatchConfig(db,{...DISPATCH_DEFAULTS,enabled:true});
-	await assert.rejects(enqueueDispatch(db,eventInput,now+90000),PortfolioEventSuppressed);
+	await assert.rejects(enqueueDispatch(db,eventInput,now+90000),suppressed("portfolio_signal_expired"));
 	const firstEvent=await enqueueDispatch(db,eventInput,now);
 	assert.equal(firstEvent.duplicate,false);
 	assert.equal(firstEvent.job.expiresAt,now+90000);
 	assert.equal(firstEvent.job.options.dispatchTriggers[0].details,"portfolio_scan");
 	const timing = {...DISPATCH_DEFAULTS, enabled:true};
+	const {portfolioScanBlock} = await import("../../src/services/decisionDispatch");
+	assert.deepEqual(await portfolioScanBlock(db,eventInput.environment,timing,now+299999),
+		{reasonCode:"portfolio_event_cooldown", remainingMs:1});
 	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+299999),false);
 	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+300000),true);
 	await db.execute({sql:"INSERT INTO system_config(key,value,updated_at) VALUES(?,?,datetime('now'))",
 		args:["decision-last:"+eventInput.environment+":ALL",JSON.stringify({at:now})]});
 	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+599999),false);
+	assert.deepEqual(await portfolioScanBlock(db,eventInput.environment,timing,now+599999),
+		{reasonCode:"portfolio_review_cooldown", remainingMs:1});
 	assert.equal(await portfolioScanReady(db,eventInput.environment,timing,now+600000),true);
 	await assert.rejects(enqueueDispatch(db,{...eventInput,source:"periodic",environment:"different"},now),PortfolioEventSuppressed);
 	assert.equal((await enqueueDispatch(db,eventInput,now+1)).duplicate,true);
 	const second={...eventInput,options:{...eventInput.options,cycle:"event-"+(now+60000),signalBatch:{...scan,closedAt:now+60000,signals:scan.signals.map(e=>({...e,timestamp:now+60000}))}}};
-	await assert.rejects(enqueueDispatch(db,second,now+60000),PortfolioEventSuppressed);
+	await assert.rejects(enqueueDispatch(db,second,now+60000),suppressed("portfolio_dispatch_busy"));
 	await saveDispatchConfig(db,DISPATCH_DEFAULTS);
 	const app = createDecisionDispatchRoutes(
 		(c) =>

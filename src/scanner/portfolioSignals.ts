@@ -40,6 +40,17 @@ export function freshSignals(batch: SignalBatch, now: number) {
         now >= batch.closedAt && now - batch.closedAt < signalLifetime;
 }
 
+// Reserve the same window as the periodic trading loop. A reserved signal is
+// never re-timestamped or carried over into an unrelated, later decision.
+export function periodicScanBlock(state: {running: boolean; nextRunAt: string | null} | undefined,
+    intervalMs: number, minIntervalMinutes: number, now: number) {
+    if (state?.running) return {reasonCode:"portfolio_periodic_running"};
+    const remainingMs = Date.parse(state?.nextRunAt ?? "") - now;
+    if (!Number.isFinite(remainingMs)) return {reasonCode:"portfolio_schedule_unavailable"};
+    const reserveMs = Math.min(Math.max(1, minIntervalMinutes - 2) * 60000, Math.floor(intervalMs * 0.4));
+    if (remainingMs < reserveMs) return {reasonCode:"portfolio_periodic_reserved", remainingMs, reserveMs};
+}
+
 export function scannerEvidence(signal: Signal, symbol: string, side: string, effectiveGrade: string,
     forward: Record<string, unknown> | undefined, readOnly: boolean, profile?: string | null) {
     const m = signal.marketData;
@@ -71,9 +82,14 @@ export function createPortfolioBatcher(send: (batch: SignalBatch) => Promise<Dis
         timer = undefined;
         const items = pending;
         pending = [];
-        const selected = rankSignalBatch(items,item=>item.event,Date.now());
+        const now = Date.now();
+        const selected = rankSignalBatch(items,item=>item.event,now);
         for (const item of items) {
-            if (!selected.includes(item)) item.resolve(skipped("portfolio_signal_skipped"));
+            if (selected.includes(item)) continue;
+            const signalAgeMs = now - item.event.timestamp;
+            const code = signalAgeMs < 0 ? "portfolio_invalid_signal" :
+                signalAgeMs >= signalLifetime ? "portfolio_signal_expired" : "portfolio_signal_skipped";
+            item.resolve({...skipped(code), dispatchTiming:{signalAgeMs,signalLifetimeMs:signalLifetime}});
         }
         if (!selected.length) return;
         let outcome: DispatchOutcome;
@@ -84,9 +100,11 @@ export function createPortfolioBatcher(send: (batch: SignalBatch) => Promise<Dis
             outcome = skipped("portfolio_dispatch_error");
         }
         for (const item of selected) {
+            const result = {...outcome, dispatchTiming:{...outcome.dispatchTiming,
+                signalAgeMs:now - item.event.timestamp, signalLifetimeMs:signalLifetime}};
             if (outcome.openedPosition && outcome.openedSignalId !== item.event.signalId)
-                item.resolve({...outcome, openedPosition: false, openedSignalId: undefined});
-            else item.resolve(outcome);
+                item.resolve({...result, openedPosition: false, openedSignalId: undefined});
+            else item.resolve(result);
         }
     }
     const submit: PortfolioSink = event => new Promise(resolve => {

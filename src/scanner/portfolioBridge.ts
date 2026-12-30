@@ -1,9 +1,9 @@
 import type {Client} from "@libsql/client";
 import { getMarketScanner } from "./marketScanner";
 import { withPortfolioQuota, installScannerSignalBridge, uninstallScannerSignalBridge, getScannerSignalBridgeStatus } from "./signalBridge";
-import { createPortfolioBatcher, freshSignals, skipped } from "./portfolioSignals";
+import { createPortfolioBatcher, freshSignals, periodicScanBlock, skipped } from "./portfolioSignals";
 import { configuration } from "../portfolio/store";
-import { loadDispatchConfig, portfolioScanReady } from "../services/decisionDispatch";
+import { loadDispatchConfig, portfolioScanBlock } from "../services/decisionDispatch";
 import { dispatchDecision } from "../scheduler/unifiedDecisionScheduler";
 import { quantEnvironment } from "../quant/environment";
 import { getOperationMode } from "../system/operationMode";
@@ -16,7 +16,8 @@ export async function signalPipelineEnabled() {
 }
 
 // The full scanner has its own polling cadence. This controller only reconciles ownership and settings.
-export function portfolioBridge(db: Client, current: () => boolean, periodicDue: (minutes: number) => boolean) {
+export function portfolioBridge(db: Client, current: () => boolean,
+    schedule: () => import("../utils/serialScheduler").SerialTaskSchedulerStatus | undefined) {
     const scanner = getMarketScanner();
     let active: {epoch:string; environment:string; stop:()=>void} | undefined;
     function stop() {
@@ -41,12 +42,20 @@ export function portfolioBridge(db: Client, current: () => boolean, periodicDue:
         const valid = () => current() && active === owner;
         const batcher = createPortfolioBatcher(async batch => {
             const cfg = await loadDispatchConfig(db);
-            if (!valid() || !freshSignals(batch, Date.now()) ||
-                (policy.trigger === "hybrid" && periodicDue(cfg.minIntervalMinutes)) ||
-                !await portfolioScanReady(db, environment, cfg) || !await signalPipelineEnabled() ||
-                await getOperationMode() !== "trading_loop" || (await configuration(db)).epoch !== epoch ||
-                quantEnvironment().id !== environment || !valid())
-                return skipped("portfolio_event_suppressed");
+            if (!valid()) return skipped("portfolio_bridge_inactive");
+            const now = Date.now();
+            if (!freshSignals(batch, now)) return skipped("portfolio_signal_expired");
+            const state = policy.trigger === "hybrid" ? schedule() : undefined;
+            const periodic = policy.trigger === "hybrid" &&
+                periodicScanBlock(state, state?.intervalMs ?? 0, cfg.minIntervalMinutes, now);
+            const block = periodic || await portfolioScanBlock(db, environment, cfg);
+            if (block) {
+                const {reasonCode, ...dispatchTiming} = block;
+                return {...skipped(reasonCode), dispatchTiming};
+            }
+            if (!await signalPipelineEnabled()) return skipped("portfolio_pipeline_disabled");
+            if (await getOperationMode() !== "trading_loop" || (await configuration(db)).epoch !== epoch ||
+                quantEnvironment().id !== environment || !valid()) return skipped("portfolio_context_changed");
             return withPortfolioQuota(batch, () => dispatchDecision({dispatchKind:"portfolio", epoch, cycle:"event-"+batch.closedAt, signalBatch:batch},
                 "scanner",async()=>skipped("dispatch_required")));
         });

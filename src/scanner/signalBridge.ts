@@ -244,7 +244,8 @@ async function forwardToDecision(
 		return {
 			forwarded: false,
 			reasonCode: destination ? reasonCode : `llm_not_started_${reasonCode}`,
-			reason: `LLM 决策未启动：${outcome.message || outcome.reasonCode || "未知原因"}`,
+			reason: destination && outcome.dispatchTiming ? scannerReasonCodeLabel(reasonCode, outcome.message)
+				: `LLM 决策未启动：${outcome.message || outcome.reasonCode || "未知原因"}`,
 			outcome,
 		};
 	}
@@ -392,7 +393,8 @@ async function handleBridgeSignal(signal: Signal, high: boolean, portfolio?: Por
 		},
 	);
 	await emitTerminal({
-		thresholdEvidence,
+		thresholdEvidence: forward.outcome?.dispatchTiming
+			? {...thresholdEvidence, dispatch: forward.outcome.dispatchTiming} : thresholdEvidence,
 		signal,
 		symbol,
 		grade,

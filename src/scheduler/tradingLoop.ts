@@ -1614,6 +1614,7 @@ async function getAiDecisionTimeoutSeconds(): Promise<number> {
 }
 
 export type TradingDecisionOutcome = {
+  dispatchTiming?: import("../services/decisionDispatch").DispatchTiming;
   reviews?: PositionReview[];
   executionSummary?: unknown;
   started: boolean;
@@ -3054,12 +3055,8 @@ export async function startTradingLoop(options?: {
   tradingLoopScheduler.start({ runImmediately: options?.runImmediately !== false, initialDelayMs: options?.initialDelayMs });
   const {portfolioBridge} = await import("../scanner/portfolioBridge");
   if (!isCurrent()) return;
-  const source = portfolioBridge(dbClient, () => generation === tradingLifecycleGeneration, minutes => {
-    const state = tradingLoopScheduler?.getStatus();
-    const reserveMs = Math.min(Math.max(1, minutes - 2) * 60000, Math.floor(intervalMs * 0.4));
-    return !state || state.running ||
-      Date.parse(state.nextRunAt || "") - Date.now() < reserveMs;
-  });
+  const source = portfolioBridge(dbClient, () => generation === tradingLifecycleGeneration,
+    () => tradingLoopScheduler?.getStatus());
   stopPortfolioBridge = source.stop;
   portfolioScanner = createSerialTaskScheduler({
     name: "portfolio-signal-scan", intervalMs: 15000,

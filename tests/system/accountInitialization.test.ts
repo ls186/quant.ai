@@ -181,6 +181,9 @@ try {
       assert.equal(result.risk.drawdownPercent, 40);
       assert.equal(result.halt?.reason, "account_drawdown_force_close");
       assert.equal((await recordAccountAssets(true, { total: "600", available: "100", unrealisedPnl: "0" }, other))?.returnPercent, -40);
+      const marked = await recordAccountAssets(true, { total: "600", available: "100", unrealisedPnl: "12" }, other);
+      assert.equal(marked?.equityChange, -388, "equity change includes open PnL, measured against the original baseline");
+      assert.equal(marked?.unrealisedPnl, 12);
     } finally {
       other.close();
       process.env.DATABASE_URL = url;

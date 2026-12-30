@@ -67,7 +67,7 @@ export interface AccountHistory {
   total_value: number;
   available_cash: number;
   unrealized_pnl: number | null;
-  realized_pnl: number;
+  realized_pnl: number; // Legacy name for account equity change from baseline, including open PnL.
   return_percent: number;
   sharpe_ratio?: number;
 }

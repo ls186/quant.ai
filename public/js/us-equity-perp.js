@@ -300,6 +300,12 @@
 			max_concurrent_resting_orders: "活动挂单已满",
 			resting_limit_disabled: "限价挂单已关闭",
 			xsec_capacity_or_pair_unavailable: "横截面挂单额度不足或缺少配对标的",
+			xsec_waiting_receipts: "横截面挂单待结算",
+			xsec_quantity_mismatch: "横截面持仓与委托数量不符",
+			xsec_holdings_changed: "横截面持仓或保护待核验",
+			xsec_need_short: "仅允许补空",
+			xsec_need_long: "仅允许补多",
+			xsec_peer_unavailable: "对侧挂单失败，已申请撤回首腿",
 			invalid_passive_limit_price: "非被动挂单价",
 			limit_too_far: "挂单偏离过大",
 			session_disallows_new_entries: "当前时段禁开新仓",
@@ -1648,7 +1654,7 @@
 				<span>Tokens: <span translate="no">${esc(tokens)}</span></span>
 				<span>${esc(t("模式："))}<span>${esc(executionModeLabel(selected.executionMode))}</span></span>
 			</div>
-			${rejected.length ? `<div class="equity-cycle-meta" style="margin-bottom:10px;"><span class="equity-badge equity-badge-warn">${esc(t("硬风控拦截：{reasons}", { reasons: rejected.map((r) => budgetReasonLabel(r)).join("、") }))}</span></div>` : ""}
+			${rejected.length ? `<div class="equity-cycle-meta" style="margin-bottom:10px;"><span class="equity-risk-message equity-badge-warn">${esc(t("硬风控拦截：{reasons}", { reasons: rejected.map((r) => budgetReasonLabel(r)).join("、") }))}</span></div>` : ""}
 			${actions.length ? `<div style="margin-bottom:12px;">
 				<div class="equity-kpi-label" style="margin-bottom:6px;">${esc(t("执行回执"))} (${actions.length})</div>
 				${actions.map((a) => `<div class="equity-candidate-row">
@@ -1986,6 +1992,7 @@
 			dashboard_manual_reprice: "手动改价",
 			manual_close: "手动平仓",
 			ttl_expired: "超时自动撤单",
+			xsec_peer_unavailable: "对侧挂单失败，已申请撤回首腿",
 			structure_invalidated: "结构失效撤单",
 			price_ran_away: "偏离挂单价撤单",
 			equity_max_holding_timeout: "持仓到期平仓",

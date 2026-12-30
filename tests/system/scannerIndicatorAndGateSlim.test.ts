@@ -102,6 +102,64 @@ try {
 	const recovered = await aggOn.generateSignals([{ symbol: "ETH_USDT", timestamp: nextNow, marketData: coldEth, filterResults }]);
 	assert.equal(recovered.length, 1, "Expected on-demand closed indicator refresh to recover high-grade ETH signal");
 	assert.equal(recovered[0].direction, "long");
+	// One independent family cannot earn S, even when the layered baseline exceeded 90.
+	assert.equal(recovered[0].grade, "A", "recovered entry must apply the same S cap as a warm snapshot");
+	const warmEth = prepareScannerIndicators([coldEth], nextNow)[0];
+	const {setRuntimeConfigOverrides, clearRuntimeConfigOverrides} = await import("../../src/utils/runtimeConfig");
+	setRuntimeConfigOverrides({FORWARD_EVAL_ENABLED: true});
+	const { scannerEventBus: bus } = await import("../../src/scanner/utils/eventBus");
+	const observed: any[] = [];
+	const capture = (e: unknown) => observed.push(e);
+	bus.on("scanner:forward_evaluation", capture);
+	const evaluate = async (marketData: typeof coldEth, breakoutScore: number,
+		refresh = refreshSingleScannerIndicator, timestamp = nextNow) => {
+		const dedup = new SignalDeduplicator({ cooldownMs: 0 });
+		dedup.stop();
+		const agg = new SignalAggregator(new SignalScorer(), dedup, {
+			minGrade: "A", enableSVeto: false, onDemandIndicatorRefresh: refresh,
+		});
+		return agg.generateSignals([{ symbol: "ETH_USDT", timestamp, marketData,
+			filterResults: [{...filterResults[0], score: breakoutScore}, ...filterResults.slice(1)] }]);
+	};
+	try {
+		await evaluate(coldEth, 86);
+		await evaluate(warmEth, 86);
+		assert.equal(observed.length, 2);
+		for (const {score, grade, evaluation} of observed) {
+			assert.equal(grade, "A");
+			assert.equal(score, 86);
+			assert.equal(evaluation.atrInput.status, "validated");
+			assert.equal(evaluation.atrInput.atr, 10);
+			assert.equal(evaluation.scoreBreakdown.gradeGateScore, score);
+			assert.equal(evaluation.scoreBreakdown.finalScore, score);
+		}
+		assert.equal(observed[0].evaluation.riskReward, observed[1].evaluation.riskReward);
+		assert.equal(observed[0].evaluation.winProbability, observed[1].evaluation.winProbability);
+		assert.equal(observed[0].evaluation.decision, observed[1].evaluation.decision);
+		assert.deepEqual(await evaluate(coldEth, 68), []);
+		assert.equal(observed.length, 2, "recovered C must fail the grade gate before forward capture");
+		assert.equal(observed[0].evaluation.scoreBreakdown.indicatorRefresh.recovered, true);
+		assert.equal(observed[1].evaluation.scoreBreakdown.indicatorRefresh, undefined);
+		await evaluate(coldEth, 86, async () => ({...warmEth, price: 900, depth10BpsUsdt: 0}));
+		assert.equal(observed.at(-1).candidate.marketData.price, coldEth.price, "do not replace the signal's price on refresh");
+		assert.equal(observed.at(-1).candidate.marketData.depth10BpsUsdt, coldEth.depth10BpsUsdt);
+		for (const [refresh, timestamp] of [
+			[async () => { throw new Error("refresh failed"); }, nextNow],
+			[async () => ({...warmEth, indicatorShadow:{...warmEth.indicatorShadow!, symbol:"BTC_USDT"}}), nextNow],
+			[async () => warmEth, warmEth.indicatorShadow!.closedAt! - 1],
+		] as const) {
+			const before = observed.length;
+			assert.deepEqual(await evaluate(coldEth, 86, refresh, timestamp), []);
+			assert.equal(observed.length, before + 1);
+			const { evaluation } = observed.at(-1);
+			assert.equal(evaluation.scoreBreakdown.indicatorRefresh.recovered, false);
+			assert.equal(evaluation.decision, "block");
+			assert(evaluation.reasonCodes.includes("forward_indicator_unverified"));
+		}
+	} finally {
+		bus.off("scanner:forward_evaluation", capture);
+		clearRuntimeConfigOverrides(["FORWARD_EVAL_ENABLED"]);
+	}
 
 	// 3. P0-2: compactGateMetadataForStorage shrinks bloated routine metadata >70% while keeping report fields intact
 	const verboseFilters = Object.fromEntries(

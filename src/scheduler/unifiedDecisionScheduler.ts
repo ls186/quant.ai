@@ -108,11 +108,12 @@ export async function dispatchDecision(options:any,source:DispatchSource,legacy:
   const symbol=options?.triggerInfo?.symbol||(focusSymbols.length===1?focusSymbols[0]:'ALL');
   const queued=await enqueueDispatch(db,{source,symbol,options:options||{},environment,reminder}).catch(error=>{
     if(error instanceof ScannerEntryReminderChanged)return null;
-    if(error instanceof PortfolioEventSuppressed)return 'suppressed' as const;
+    if(error instanceof PortfolioEventSuppressed)return error;
     throw error;
   });
   if(!queued)return claimLost;
-  if(queued==='suppressed')return {started:false,completed:false,reasonCode:'portfolio_event_suppressed',message:'事件已过期、已有评估或仍在冷却期'};
+  if(queued instanceof PortfolioEventSuppressed)return {started:false,completed:false,reasonCode:queued.reasonCode,
+    message:'本次扫描未转交组合决策',dispatchTiming:{remainingMs:queued.remainingMs}};
   const {job,duplicate}=queued;
   startUnifiedDecisionScheduler();
   if(duplicate)return {started:false,completed:false,reasonCode:'dispatch_duplicate',message:`相同事件已记录，任务 ${job.id}`};

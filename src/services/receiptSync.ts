@@ -6,7 +6,12 @@ import { getChinaTimeISO } from "../utils/timeUtils";
 
 type Leg={type:string;success:boolean;state?:string;intentId?:string;dryRun?:boolean;message?:string;orderId?:string};
 export function equityStatus(actions:Leg[]){
-  const legs=actions.filter(a=>a.type!=="protection");
+  // A same-cycle cancellation supersedes the earlier open receipt, including
+  // a fill discovered while cancelling. Keep both receipts in the audit trail.
+  const legs=actions.filter((a,i)=>a.type!=="protection" &&
+    !(a.type==="place_limit" && a.state==="open" && a.intentId && actions.slice(i+1).some(b=>
+      b.type==="cancel_limit" && b.intentId===a.intentId && b.success &&
+      ["cancelled","filled","partially_filled"].includes(b.state??""))));
   if(!legs.length) return undefined;
   if(legs.some(a=>a.state==="reconciling"))return "reconciling";
   // A terminal, zero-fill entry is neither an execution failure nor a successful fill.

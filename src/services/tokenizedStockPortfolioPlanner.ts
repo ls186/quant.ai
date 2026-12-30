@@ -1,4 +1,4 @@
-import { completeXsec, priceXsec, xsecBatch, type XsecLeg } from "./xsecExecution";
+import { completeXsec, priceXsec, xsecBatch, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
 import {verifiedEquity} from "./tokenizedStockContractUniverse";
 import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
 import {withConsumer} from "../marketDiscovery/cost";
@@ -41,6 +41,7 @@ import {
 import { isExternalObserveOnlyPosition } from "./externalPositionPolicy";
 import {
 	type ExecutionClient,
+	type TokenizedStockContractPosition,
 	type TokenizedStockContractSide,
 	cancelTokenizedStockRestingOrder,
 	executeTokenizedStockContractClose,
@@ -776,6 +777,47 @@ function inferHoldingStrategy(pos: { source?: string; metadata?: Record<string, 
 	if (src.includes("orb_30m_regular")) return "orb_30m_regular";
 	if (src.includes("midterm_4h_trend")) return "midterm_4h_trend";
 	return "";
+}
+
+function xsecFills(positions: TokenizedStockContractPosition[], mode: string, environment: string) {
+	const managed = positions.filter(p => inferHoldingStrategy(p) === "xsec_momentum");
+	if (managed.some(p => isExternalObserveOnlyPosition(p) || isTokenizedStockAutoManagePaused(p) ||
+		(mode !== "dry_run" && (p.metadata?.executionMode !== mode || p.metadata.executionEnvironment !== environment ||
+			!p.nativeStopOrderId || !(Number(p.stopLoss) > 0))))) return null;
+	return managed.map(p => ({symbol:p.symbol, side:p.side, quantity:p.quantity,
+		requested:Number(p.metadata?.requestedEntryQuantity)}));
+}
+
+// Settlement only. Never expose a prior ranking to the entry planner. A final
+// GTX fill can arrive after the last closing-window decision but before expiry.
+export async function xsecSettlementTargets(snapshot: UsEquityPortfolioSnapshot): Promise<XsecLeg[]> {
+	if (snapshot.executionMode === "dry_run") return [];
+	if (snapshot.xsecTargets?.length) return snapshot.xsecTargets;
+	const report = snapshot.discovery;
+	if (report?.mode !== "authorized" || report.xsec !== "outside_window") return [];
+	const { day, close } = tradingWindow(snapshot.asOf);
+	const minutes = classifyTokenizedStockSession(new Date(snapshot.asOf)).minutesOfDay;
+	if (!close || minutes < close || report.window.day !== day) return [];
+	if (await readXSecLastRebalanceDay() === day) return [];
+	const end = snapshot.asOf - snapshot.asOf % 60000 - (minutes - close) * 60000;
+	const begin = end - 45 * 60000;
+	await ensureCycleTable();
+	// Check the latest cycle even if it failed to rank. Skipping it would allow
+	// an earlier complete sample to mask missing data or a changed policy.
+	const { rows } = await dbClient.execute({
+		sql: `SELECT snapshot_json FROM tokenized_stock_contract_cycles
+		      WHERE as_of >= ? AND as_of < ? ORDER BY as_of DESC, rowid DESC LIMIT 1`,
+		args: [new Date(begin).toISOString(), new Date(end).toISOString()],
+	});
+	const last = safeParseJson<UsEquityPortfolioSnapshot | null>(rows[0]?.snapshot_json, null);
+	const prior = last?.discovery;
+	if (!last || !(last.asOf >= begin && last.asOf < end) || last.environment !== snapshot.environment ||
+		last.executionMode !== snapshot.executionMode || prior?.mode !== "authorized" || prior.xsec !== "ranked" ||
+		prior.scope !== report.scope || prior.revision !== report.revision ||
+		!prior.window?.closing || prior.window.day !== day || prior.window.close !== close) return [];
+	const targets = last.xsecTargets;
+	return Array.isArray(targets) && targets.length === 6 &&
+		targets.every(t => t?.symbol && (t.side === "long" || t.side === "short")) ? targets : [];
 }
 
 export async function captureUsEquityPortfolioSnapshot(options: {
@@ -1537,6 +1579,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 		if (xsecPlan && (!authorized||xsecPlan.rankings.length===xsecExpected.length)) {
 			xsec="ranked";
 			const targetList = [...xsecPlan.longTargets, ...xsecPlan.shortTargets];
+			const confirmed = xsecFills(state.positions, settings.executionMode, env.id);
+			const pending = activeRestingRaw.filter(o => o.strategy === "xsec_momentum");
 			const ranked = new Set(xsecPlan.rankings.map(row => row.symbol));
 			const targetKeySet = new Set(targetList.map((t) => `${t.symbol}:${t.side}`));
 			// 先将不再属于新 Top-K/Bottom-K 的旧 xsec 持仓列入退出清单（不触碰手动/外部仓/暂停托管仓）
@@ -1659,6 +1703,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 						) {
 							xHardBlock = "insufficient_available_cash";
 						}
+						xHardBlock ??= confirmed ? xsecEntryBlock(targetList, confirmed, pending, target.side)
+							: "xsec_holdings_changed";
 						cand.budget.ok = !xHardBlock;
 						cand.budget.reason = xHardBlock;
 					}
@@ -2580,21 +2626,32 @@ export async function runUsEquityPortfolioCycle(options: {
 		proposal.plan.mode=proposal.plan.exits.length?"manage":"hold";
 	}
 	let batch: UsEquityCandidateMetric[] = [];
+	let openingXsecPairs = false;
 	if (proposal.plan.select?.strategy === "xsec_momentum") {
 		const select = proposal.plan.select;
+		// Orders may have filled or been cancelled during model review. Read pending
+		// orders first so a fill cannot disappear between the two local reads.
+		const orders = await listTokenizedStockRestingOrders({activeOnly:true}).catch(() => null);
+		const current = await getTokenizedStockContractState({tradesLimit:1, refreshMarket:false}).catch(() => null);
+		const confirmed = current && xsecFills(current.positions, settings.executionMode, snapshot.environment);
+		const targets = snapshot.xsecTargets ?? [];
+		const block = confirmed && orders && targets.length
+			? xsecEntryBlock(targets, confirmed, orders.filter(o => o.strategy === "xsec_momentum"), select.side)
+			: "xsec_holdings_changed";
+		const occupied = [...(current?.positions ?? []), ...(orders ?? [])];
 		const eligible = snapshot.candidates.filter(c => c.budget.ok && c.xsecQuote?.valid &&
-			c.quantSignal?.strategy === "xsec_momentum" && c.side === c.quantSignal.side);
+			c.quantSignal?.strategy === "xsec_momentum" && c.side === c.quantSignal.side &&
+			targets.some(t => t.symbol === c.symbol && t.side === c.side) && !occupied.some(o => o.symbol === c.symbol));
 		const leader = eligible.find(c => c.symbol === select.symbol && c.side === select.side);
-		const occupied = [...snapshot.holdings, ...snapshot.restingOrders];
 		const slots = Math.min(Math.max(6, settings.maxConcurrentPositions) - occupied.length,
-			settings.restingLimitEnabled ? settings.restingMaxConcurrent - snapshot.restingOrders.length : Infinity);
-		if (leader && (!settings.restingLimitEnabled || (select.execution === "limit" &&
+			settings.restingLimitEnabled ? settings.restingMaxConcurrent - (orders?.length ?? 0) : Infinity);
+		if (!block && confirmed && leader && (!settings.restingLimitEnabled || (select.execution === "limit" &&
 			select.limitPrice === leader.quantSignal?.suggestedLimitPrice))) {
-			batch = xsecBatch(leader, eligible.filter(c => c !== leader),
-				occupied.filter(c => c.strategy === "xsec_momentum"), slots);
+			batch = xsecBatch(leader, eligible.filter(c => c !== leader), confirmed, slots);
+			openingXsecPairs = xsecBalance(confirmed) === 0;
 		}
 		if (!batch.length) {
-			proposal.rejectedReasons.push("xsec_capacity_or_pair_unavailable");
+			proposal.rejectedReasons.push(block ?? "xsec_capacity_or_pair_unavailable");
 			delete proposal.plan.select;
 			proposal.plan.mode = proposal.plan.exits.length ? "manage" : "hold";
 		}
@@ -2602,6 +2659,7 @@ export async function runUsEquityPortfolioCycle(options: {
 	if (proposal.plan.select) {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
+			const entryStart = actions.length;
 			const timing: Pick<UsEquityCycleActionReceipt, "entryCheckMs" | "entryBlock"> = {};
 			const entryWindow = {
 				asOf: snapshot.asOf,
@@ -2800,21 +2858,35 @@ export async function runUsEquityPortfolioCycle(options: {
 						state:extraRes.state, intentId:extraRes.intentId, orderId: (extraRes.order as any)?.id ? String((extraRes.order as any).id) : undefined,
 					});
 				}
+				const orphan = openingXsecPairs ? unmatchedXsecOrder(actions.slice(entryStart)) : undefined;
+				if (orphan?.intentId) {
+					// Cancel only this cycle's unmatched entry. Cancellation may reveal
+					// a fill, so use the existing settlement and native protection path.
+					const result = await cancelTokenizedStockRestingOrder(
+						{id:orphan.intentId, reason:"xsec_peer_unavailable"},
+						{client:options.client as ExecutionClient | undefined, nowMs:options.nowMs},
+					).catch(() => null);
+					proposal.rejectedReasons.push("xsec_peer_unavailable");
+					actions.push({
+						type:"cancel_limit", symbol:orphan.symbol, side:orphan.side, intentId:orphan.intentId,
+						orderId:orphan.orderId, success:result?.success ?? false, state:result?.state ?? "reconciling",
+						message:result?.message ?? "配对挂单撤销结果待核验",
+					});
+				}
 			}
 		}
 	}
 
 	// A later cycle can confirm resting fills even if no new entry was selected.
-	if (snapshot.xsecTargets?.length && settings.executionMode !== "dry_run") {
-		const current = await getTokenizedStockContractState({tradesLimit: 1, refreshMarket: false}).catch(() => null);
+	const canSettle = settings.executionMode !== "dry_run" && settings.enabledStrategies.includes("xsec_momentum") &&
+		(snapshot.xsecTargets?.length || snapshot.holdings.filter(h => h.strategy === "xsec_momentum").length === 6);
+	const settlementTargets = canSettle ? await xsecSettlementTargets(snapshot).catch(() => []) : [];
+	if (settlementTargets.length) {
 		const pending = await listTokenizedStockRestingOrders({activeOnly: true}).catch(() => null);
-		const positions = current?.positions.filter(p => inferHoldingStrategy(p) === "xsec_momentum");
+		const current = await getTokenizedStockContractState({tradesLimit: 1, refreshMarket: false}).catch(() => null);
+		const positions = current && xsecFills(current.positions,settings.executionMode,snapshot.environment);
 		if (positions && pending && !pending.some(o => o.strategy === "xsec_momentum") &&
-			positions.every(p => !isExternalObserveOnlyPosition(p) && !isTokenizedStockAutoManagePaused(p) &&
-				p.metadata?.executionMode === settings.executionMode && p.metadata.executionEnvironment === snapshot.environment) &&
-			completeXsec(snapshot.xsecTargets, positions.map(p => ({
-				symbol: p.symbol, side: p.side, quantity: p.quantity, requested: Number(p.metadata?.requestedEntryQuantity),
-			}))) && await validSupply()) {
+			completeXsec(settlementTargets, positions) && await validSupply()) {
 			await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
 		}
 	}

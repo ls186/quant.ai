@@ -3,6 +3,7 @@
  * 中文注释：该模块只处理“建议”和“人工应用”，不会让 LLM 直接交易或自动改参数。
  */
 import { FORWARD_CAPTURE_PATTERN } from "./forwardCaptureLedger";
+import { retainedGateSummary } from "./reportGates";
 import { randomUUID } from "node:crypto";
 import { createClient } from "../../database/runtimeClient";
 import type { InValue } from "@libsql/core/api";
@@ -108,6 +109,8 @@ export interface ScannerLlmReviewSnapshot {
 	};
 	gate: {
 		total: number;
+		aggregationTerminals: number;
+		aggregationEmitted: number;
 		byReason: Array<{ reasonCode: string; action: string; count: number }>;
 	};
 	positionCycle: {
@@ -874,14 +877,6 @@ function numberFromRow(row: DbRow | undefined, key: string): number {
 	return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function compactReasonRows(rows: DbRow[]) {
-	return rows.map((row) => ({
-		reasonCode: String(row.reason_code || row.reasonCode || "unknown"),
-		action: String(row.action || "unknown"),
-		count: numberFromRow(row, "count"),
-	}));
-}
-
 function rowToSuggestion(row: DbRow): ScannerReviewSuggestionRecord {
 	return {
 		id: String(row.id || ""),
@@ -1196,26 +1191,9 @@ export async function buildScannerLlmReviewSnapshot(
 		};
 	}
 
-	let gate: ScannerLlmReviewSnapshot["gate"] = { total: 0, byReason: [] };
-	if (await tableExists("scanner_gate_events")) {
-		const totalResult = await dbClient.execute({
-			sql: "SELECT COUNT(*) AS total FROM scanner_gate_events WHERE julianday(created_at) BETWEEN julianday(?) AND julianday(?)",
-			args: [sinceIso, untilIso],
-		});
-		const reasonResult = await dbClient.execute({
-			sql: `SELECT reason_code, action, COUNT(*) AS count
-				FROM scanner_gate_events
-				WHERE julianday(created_at) BETWEEN julianday(?) AND julianday(?)
-				GROUP BY reason_code, action
-				ORDER BY count DESC
-				LIMIT ?`,
-			args: [sinceIso, untilIso, Math.min(20, limit)],
-		});
-		gate = {
-			total: numberFromRow(totalResult.rows[0] as DbRow | undefined, "total"),
-			byReason: compactReasonRows(reasonResult.rows as DbRow[]),
-		};
-	}
+	const gate: ScannerLlmReviewSnapshot["gate"] = await tableExists("scanner_gate_events")
+		? await retainedGateSummary(dbClient, sinceIso, untilIso, Math.min(20, limit))
+		: { total: 0, aggregationTerminals: 0, aggregationEmitted: 0, byReason: [] };
 
 	let positionCycle = { total: 0, closedFeedback: 0, realizedPnl: 0 };
 	if (await tableExists("position_cycle_candidates")) {
@@ -1331,6 +1309,7 @@ function buildScannerLlmReviewPrompt(
 - 放宽建议必须有充分样本，且只能小幅放宽；样本不足时只建议收紧或观察。
 - evidenceSummary 引用快照字段路径及原值，reason 写出推翻建议的条件；证据不足可返回空 suggestions。
 - 每条建议必须包含 evidenceSummary、reason、sampleSize、direction。
+- gate.total 统计保留的门控事件，一条候选可有多条事件。聚合器发出率仅用 aggregationEmitted / aggregationTerminals，分母为零时不可估计。发出后还需通过流动性、限流与桥接。前瞻方向收益不能代替实际成交净收益，重叠样本不足以证明统计显著性。
 - closeExecutions 是全账户已成交平仓记录，包含分批平仓，不是完整仓位数，也不是扫描策略独立绩效。missingPnl 表示盈亏缺失记录，不得把它们当作零盈亏样本；不得仅据全账户盈亏放宽扫描参数。
 
 输出格式：
