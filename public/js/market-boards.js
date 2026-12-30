@@ -89,6 +89,23 @@
         legacy_reselect_required: { text: '旧版重筛', tone: 'warn' },
     };
 
+    const FALLBACK_CODE_LABELS = {
+        quant_only_requested: '纯量化预检',
+        insufficient_samples: '样本不足',
+        model_not_configured: '未启用模型',
+        budget_exceeded: '额度不足',
+        provider_cooldown: '服务冷却中',
+        quote_expired: '行情过期',
+        llm_timeout: '模型超时',
+        llm_unavailable: '模型不可用',
+        json_parse_error: 'JSON 解析失败',
+        schema_mismatch: '结构校验不符',
+        evidence_mismatch: '证据白名单不符',
+        legs_mismatch: '双腿方向不符',
+        user_cancelled: '用户取消',
+        save_failed: '存储失败',
+    };
+
     /**
      * Unified symbol normalizer matching backend `normalizeBoardSymbol`.
      * Preserves verified non-ASCII native symbols (e.g. CJK perp bases) while
@@ -110,8 +127,8 @@
 
     function promoteSelectionsInSession(ids) {
         const valid = (ids || []).filter((id) => typeof id === 'string' && /^sel_[a-f0-9]{10,32}$/.test(id)).slice(0, MAX_BASKET);
-        if (!valid.length) return;
-        fetch('/api/market-boards/selections/resolve', {
+        if (!valid.length) return Promise.resolve();
+        return fetch('/api/market-boards/selections/resolve', {
             method: 'POST',
             credentials: 'same-origin',
             headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
@@ -198,6 +215,7 @@
         includeMacro: true,
         aiBusy: false,
         aiStage: 'idle', // idle | collecting | quant | complete | error
+        lastRunKind: 'ai', // 'ai' | 'quant'
         aiQuant: null,
         aiReport: null,
         historicalReport: false,
@@ -597,9 +615,36 @@
             state.presets.map((p) => `
                 <span class="mb-preset-chip" data-preset-apply="${esc(p.id)}" data-readonly-exempt="1" title="${esc(`${p.scope.toUpperCase()} · ${p.board}`)}">
                     <span translate="no">${esc(p.name)}</span>
-                    <button type="button" class="mb-preset-del" data-preset-del="${esc(p.id)}" data-readonly-exempt="1" aria-label="${esc(t('删除自定义榜'))}">×</button>
+                    <button type="button" class="mb-preset-del" data-preset-del="${esc(p.id)}" aria-label="${esc(t('删除自定义榜'))}">×</button>
                 </span>
             `).join('');
+        syncWriteGating();
+    }
+
+    function isWriteConfigLocked() {
+        return Boolean(
+            window.monitor?.configLocked
+            || document.documentElement?.dataset?.configLocked === '1'
+            || document.body?.hasAttribute?.('data-readonly-mode')
+        );
+    }
+
+    function syncWriteGating() {
+        const locked = isWriteConfigLocked();
+        const saveBtn = $('mb-save-preset-btn');
+        const confirmBtn = $('mb-preset-save-confirm');
+        if (saveBtn) {
+            saveBtn.disabled = locked;
+            saveBtn.title = locked ? t('当前为配置只读态，无法保存自定义榜') : '';
+        }
+        if (confirmBtn) {
+            confirmBtn.disabled = locked;
+            confirmBtn.title = locked ? t('当前为配置只读态，无法保存自定义榜') : '';
+        }
+        document.querySelectorAll('#mb-presets-row [data-preset-del]').forEach((btn) => {
+            btn.disabled = locked;
+            btn.title = locked ? t('当前为配置只读态，无法删除自定义榜') : '';
+        });
     }
 
     function renderHealthStrip() {
@@ -674,6 +719,20 @@
         }
 
         const isEquity = state.board === 'us_equity';
+        const extraColSort = state.board === 'oi'
+            ? 'openInterestUsd'
+            : state.board === 'volatility'
+                ? 'amplitude24hPct'
+                : state.board === 'new_listing'
+                    ? 'listedDays'
+                    : 'spreadBps';
+        const extraColLabel = state.board === 'oi'
+            ? 'OI / 价差'
+            : state.board === 'volatility'
+                ? '24H 振幅 / 价差'
+                : state.board === 'new_listing'
+                    ? '上线天数 / 价差'
+                    : '价差 / OI';
         thead.innerHTML = `<tr>
             <th style="width:28px;">${esc(t('选'))}</th>
             <th>#</th>
@@ -684,7 +743,7 @@
             <th class="mb-sortable" data-sort="priceChange5m">${esc(t('5M / 1H'))}${sortArrow('priceChange5m')}</th>
             <th class="mb-sortable" data-sort="quoteVolume24h">${esc(t('24H 成交额'))}${sortArrow('quoteVolume24h')}</th>
             <th class="mb-sortable" data-sort="fundingAnnualizedPct">${esc(t('资金费率 (年化)'))}${sortArrow('fundingAnnualizedPct')}</th>
-            <th class="mb-sortable" data-sort="${state.board === 'oi' ? 'openInterestUsd' : 'spreadBps'}">${esc(state.board === 'oi' ? t('OI / 价差') : t('价差 / OI'))}${sortArrow(state.board === 'oi' ? 'openInterestUsd' : 'spreadBps')}</th>
+            <th class="mb-sortable" data-sort="${extraColSort}">${esc(t(extraColLabel))}${sortArrow(extraColSort)}</th>
             <th>${esc(t('快捷操作'))}</th>
         </tr>`;
 
@@ -698,7 +757,7 @@
             const inBasket = state.basket.includes(r.symbol);
             const localVenue = r.exchange === state.activeExchange &&
                 (r.assetClass !== 'us_equity' || window.monitor?.tokenizedStockModuleEnabled === true);
-            const fk = `${r.exchange}:${r.symbol}`;
+            const fk = `${r.exchange}:${r.assetClass}:${r.symbol}`;
             const fl = flashes.get(fk);
             const flCls = fl === 'up' ? ' mb-flash-up' : fl === 'down' ? ' mb-flash-down' : '';
             const chgCls = r.priceChange24h >= 0 ? 'text-green' : 'text-red';
@@ -710,7 +769,11 @@
             const sectorTag = r.sectorLabel ? `<span class="mb-row-tag" data-tone="purple">${esc(t(r.sectorLabel))}</span>` : '';
             const extraCol = state.board === 'oi'
                 ? `${fmtUsdCompact(r.openInterestUsd)} <span class="text-dim">/ ${r.spreadBps !== null ? `${r.spreadBps}bps` : '--'}</span>`
-                : `${r.spreadBps !== null ? `${r.spreadBps}bps` : '--'} <span class="text-dim">/ ${r.openInterestUsd ? fmtUsdCompact(r.openInterestUsd) : '--'}</span>`;
+                : state.board === 'volatility'
+                    ? `${r.amplitude24hPct != null ? `${Number(r.amplitude24hPct).toFixed(1)}%` : '--'} <span class="text-dim">/ ${r.spreadBps !== null ? `${r.spreadBps}bps` : '--'}</span>`
+                    : state.board === 'new_listing'
+                        ? `${r.listedDays != null ? `${r.listedDays}d` : '--'} <span class="text-dim">/ ${r.spreadBps !== null ? `${r.spreadBps}bps` : '--'}</span>`
+                        : `${r.spreadBps !== null ? `${r.spreadBps}bps` : '--'} <span class="text-dim">/ ${r.openInterestUsd ? fmtUsdCompact(r.openInterestUsd) : '--'}</span>`;
             const shortMom = `${fmtPct(r.priceChange5m, 2)} <span class="text-dim">/ ${fmtPct(r.priceChange1h, 2)}</span>`;
             const intervalBadge = r.fundingRate != null && r.fundingIntervalHours && r.fundingIntervalHours !== 8
                 ? `<span class="mb-row-tag" data-tone="warn">${r.fundingIntervalHours}h</span>`
@@ -744,7 +807,7 @@
                     <div class="mb-row-actions">
                         <button type="button" class="mb-mini-btn${exactSelected ? ' is-selected' : ''}" data-mb-toggle="${esc(r.symbol)}" data-row-key="${esc(rowKey)}" data-selection-id="${esc(selId)}" data-readonly-exempt="1">${esc(exactSelected ? t('已入篮') : diffDirectionInBasket ? t('替换入篮') : t('+ 入篮'))}</button>
                         ${localVenue ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-chart="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-readonly-exempt="1" title="${esc(t('跳转查看K线'))}">${esc(t('K线'))}</button>
-                        <button type="button" class="mb-mini-btn is-secondary" data-mb-open="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-mb-side="${r.priceChange24h >= 0 ? 'long' : 'short'}" data-readonly-exempt="1" title="${esc(t('预填手动开仓抽屉'))}">${esc(t('开仓'))}</button>` : ''}
+                        <button type="button" class="mb-mini-btn is-secondary" data-mb-open="${esc(r.symbol)}" data-mb-equity="${isEquity ? '1' : '0'}" data-readonly-exempt="1" title="${esc(t('预填手动开仓抽屉'))}">${esc(t('开仓'))}</button>` : ''}
                     </div>
                 </td>
             </tr>`;
@@ -759,7 +822,8 @@
             <th>${esc(t('套利腿 (多 / 空)'))}</th>
             <th>${esc(t('三所费率对比'))}</th>
             <th class="mb-sortable" data-sort="annualizedSpreadPct">${esc(t('日化 / 年化费率差'))}${sortArrow('annualizedSpreadPct')}</th>
-            <th class="mb-sortable" data-sort="maxPriceSpreadBps">${esc(t('入场价差 / 双腿价差'))}${sortArrow('maxPriceSpreadBps')}</th>
+            <th class="mb-sortable" data-sort="entryPriceSpreadBps">${esc(t('入场价差'))}${sortArrow('entryPriceSpreadBps')}</th>
+            <th class="mb-sortable" data-sort="maxPriceSpreadBps">${esc(t('双腿末价差'))}${sortArrow('maxPriceSpreadBps')}</th>
             <th class="mb-sortable" data-sort="breakEvenDays">${esc(t('预估回本'))}${sortArrow('breakEvenDays')}</th>
             <th class="mb-sortable" data-sort="minLegVolume24h">${esc(t('最小腿成交额 / 流动性'))}${sortArrow('minLegVolume24h')}</th>
             <th class="mb-sortable" data-sort="arbScore">${esc(t('套利分'))}${sortArrow('arbScore')}</th>
@@ -768,7 +832,7 @@
 
         const rows = Array.isArray(state.snapshot.crossRows) ? state.snapshot.crossRows : [];
         if (!rows.length) {
-            tbody.innerHTML = `<tr><td colspan="11" class="mb-empty-state">${esc(t('当前筛选条件下暂无跨所套利/价差标的，请放宽条件或等待三所行情同步。'))}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="12" class="mb-empty-state">${esc(t('当前筛选条件下暂无跨所套利/价差标的，请放宽条件或等待三所行情同步。'))}</td></tr>`;
             return;
         }
 
@@ -805,9 +869,9 @@
                     </div>
                 </td>
                 <td class="mono" style="font-size:11.5px;">
-                    <span class="text-green">${esc(t('多'))} ${VENUE_SHORT[r.longExchange]}</span>
+                    <span class="text-green">${esc(t('多'))} ${esc(VENUE_SHORT[r.longExchange] || r.longExchange)}</span>
                     <span class="text-dim"> / </span>
-                    <span class="text-red">${esc(t('空'))} ${VENUE_SHORT[r.shortExchange]}</span>
+                    <span class="text-red">${esc(t('空'))} ${esc(VENUE_SHORT[r.shortExchange] || r.shortExchange)}</span>
                 </td>
                 <td><div class="mb-venue-mini-stack">${venueLines}</div></td>
                 <td class="mono">
@@ -816,7 +880,10 @@
                 </td>
                 <td class="mono" style="font-size:11.5px;">
                     <span class="${entryCls}">${r.entryPriceSpreadBps !== null ? `${r.entryPriceSpreadBps >= 0 ? '+' : ''}${r.entryPriceSpreadBps}bps` : '--'}</span>
-                    <div class="text-dim">Δ ${r.maxPriceSpreadBps}bps (${VENUE_SHORT[r.lowestPriceExchange]}→${VENUE_SHORT[r.highestPriceExchange]})</div>
+                </td>
+                <td class="mono" style="font-size:11.5px;">
+                    <span>Δ ${esc(r.maxPriceSpreadBps)}bps</span>
+                    <div class="text-dim" style="font-size:10.5px;">${esc(VENUE_SHORT[r.lowestPriceExchange] || r.lowestPriceExchange)}→${esc(VENUE_SHORT[r.highestPriceExchange] || r.highestPriceExchange)}</div>
                 </td>
                 <td class="mono">
                     ${r.breakEvenDays !== null ? `${r.breakEvenDays}${esc(t('天'))}` : '--'}
@@ -1042,23 +1109,7 @@
         if (cur) sel.value = cur;
     }
 
-    async function runAiPortfolioAnalysis(forceRefresh = false) {
-        if (!state.basket.length) {
-            showToast(t('AI 组合分析'), t('请先从左侧榜单勾选或添加至少 1 个标的'), 'warning');
-            return;
-        }
-        if (state.aiBusy) return;
-        const controller = new AbortController();
-        state.analysis = controller;
-        state.historySequence++;
-        state.aiBusy = true;
-        state.aiStage = 'collecting';
-        state.aiQuant = null;
-        state.aiReport = null;
-        state.historicalReport = false;
-        renderAiReport();
-        updateRunButtonState();
-
+    function buildAnalysisRequestPayload(forceRefresh = false) {
         const selectionIds = state.basketEntries.map((e) => e.selectionId).filter(Boolean);
         const unlockedEntries = state.basketEntries.filter((e) => !e.selectionId);
         // Never silently discard locked selectionIds and downgrade a mixed basket to v1!
@@ -1070,14 +1121,10 @@
                 }),
                 'warning',
             );
-            state.aiBusy = false;
-            state.aiStage = state.aiReport ? 'complete' : 'idle';
-            renderAiReport();
-            updateRunButtonState();
-            return;
+            return null;
         }
         const allLocked = selectionIds.length === state.basketEntries.length && selectionIds.length > 0;
-        const payload = {
+        return {
             assetClass: state.basketClass,
             symbols: state.basketEntries.map((e) => e.symbol),
             ...(allLocked ? { selectionIds, manifestVersion: 2 } : {}),
@@ -1088,6 +1135,106 @@
             customFocus: ($('mb-ai-custom-focus')?.value || '').trim().slice(0, 200),
             forceRefresh,
         };
+    }
+
+    async function runQuantOnlyPreview() {
+        if (!state.basket.length) {
+            showToast(t('纯量化预检'), t('请先从左侧榜单勾选或添加至少 1 个标的'), 'warning');
+            return;
+        }
+        if (state.aiBusy) return;
+        const payload = buildAnalysisRequestPayload(false);
+        if (!payload) return;
+
+        const controller = new AbortController();
+        state.analysis = controller;
+        state.historySequence++;
+        state.aiBusy = true;
+        state.lastRunKind = 'quant';
+        state.aiStage = 'collecting';
+        state.aiQuant = null;
+        state.aiReport = null;
+        state.historicalReport = false;
+        renderAiReport();
+        updateRunButtonState();
+
+        try {
+            const resp = await fetch('/api/market-boards/quant/preview', {
+                signal: controller.signal,
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({
+                    'Content-Type': 'application/json',
+                    'X-Quant-No-Overlay': '1',
+                }),
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            controller.signal.throwIfAborted();
+            if (!resp.ok || !data.success || !data.quant) {
+                throw new Error(data.message || t('纯量化预计算失败'));
+            }
+            const quant = data.quant;
+            state.aiQuant = quant;
+            state.aiReport = {
+                id: '',
+                createdAt: new Date(quant.observedAt || Date.now()).toISOString(),
+                scope: quant.scope,
+                activeExchange: quant.activeExchange,
+                mode: quant.mode,
+                symbols: quant.symbols,
+                quant,
+                ai: null,
+                llmStatus: 'fallback_quant_only',
+                llmFallbackCode: 'quant_only_requested',
+                llmFallbackStage: 'quant_only',
+                llmFallbackReason: '已执行纯量化预检（未调用付费模型）。',
+                model: null,
+                durationMs: Number(data.durationMs || 1),
+                usage: null,
+                cached: false,
+                disclaimer: '纯量化预计算仅供研究参考，未调用模型且绝不触发自动下单。',
+            };
+            state.aiStage = 'complete';
+            renderAiReport();
+        } catch (err) {
+            if (controller.signal.aborted) {
+                state.aiStage = 'idle';
+                state.aiQuant = null;
+                state.aiReport = null;
+                renderAiReport();
+                return;
+            }
+            state.aiStage = 'error';
+            renderAiReport(t(err.message || '纯量化预计算失败'));
+            showToast(t('纯量化预检'), t(err.message || '纯量化预计算失败'), 'error');
+        } finally {
+            state.analysis = null;
+            state.aiBusy = false;
+            updateRunButtonState();
+        }
+    }
+
+    async function runAiPortfolioAnalysis(forceRefresh = false) {
+        if (!state.basket.length) {
+            showToast(t('AI 组合分析'), t('请先从左侧榜单勾选或添加至少 1 个标的'), 'warning');
+            return;
+        }
+        if (state.aiBusy) return;
+        const payload = buildAnalysisRequestPayload(forceRefresh);
+        if (!payload) return;
+
+        const controller = new AbortController();
+        state.analysis = controller;
+        state.historySequence++;
+        state.aiBusy = true;
+        state.lastRunKind = 'ai';
+        state.aiStage = 'collecting';
+        state.aiQuant = null;
+        state.aiReport = null;
+        state.historicalReport = false;
+        renderAiReport();
+        updateRunButtonState();
 
         try {
             const resp = await fetch('/api/market-boards/ai-analyze?stream=1', {
@@ -1190,8 +1337,10 @@
 
     function updateRunButtonState() {
         if ($('mb-ai-history-select')) $('mb-ai-history-select').disabled = state.aiBusy;
+        const quantBtn = $('mb-quant-preview-btn');
         const btn = $('mb-ai-run-btn');
         const forceBtn = $('mb-ai-force-btn');
+        if (quantBtn) quantBtn.disabled = state.aiBusy;
         if (btn) {
             btn.disabled = state.aiBusy;
             btn.textContent = state.aiBusy ? t('正在执行多标的组合推演…') : t('一键 AI 组合分析（只读不下单）');
@@ -1309,7 +1458,17 @@
                 html += `<ul class="mb-risk-list" translate="no">${report.ai.riskAlerts.map((a) => `<li>⚠ ${esc(a)}</li>`).join('')}</ul>`;
             }
         } else if (report && report.llmStatus === 'fallback_quant_only') {
-            html += `<div class="mb-notice-banner">${esc(t('当前为纯量化预计算模式'))}: ${esc(t(report.llmFallbackReason || '未启用模型'))}</div>`;
+            const codeLabel = report.llmFallbackCode && FALLBACK_CODE_LABELS[report.llmFallbackCode]
+                ? FALLBACK_CODE_LABELS[report.llmFallbackCode]
+                : null;
+            const billedTag = report.llmBilledInvalid
+                ? `<span class="mb-row-tag" data-tone="danger">${esc(t('模型已计费但未通过校验'))}</span>`
+                : '';
+            html += `<div class="mb-notice-banner mb-fallback-head">
+                ${codeLabel ? `<span class="mb-row-tag" data-tone="${report.llmFallbackCode === 'quant_only_requested' ? 'ok' : 'warn'}">${esc(t(codeLabel))}</span>` : ''}
+                ${billedTag}
+                <span>${esc(t('当前为纯量化预计算模式'))}: ${esc(t(report.llmFallbackReason || '未启用模型'))}</span>
+            </div>`;
         } else if (state.aiStage === 'quant') {
             html += `<div class="mb-callout"><div class="mb-callout-body">${esc(t('量化因子与 72H 相关性矩阵已就绪，正在等待运行时 AI 模型输出组合研判…'))}</div></div>`;
         } else if (state.aiStage === 'collecting') {
@@ -1318,7 +1477,23 @@
             return;
         }
 
+        if (report?.storageFailed) {
+            html += `<div class="mb-notice-banner" data-tone="warn">${esc(t('报告保存失败，当前结果未写入历史档案，暂无法用于后续复算登记。'))}</div>`;
+        }
+
         if (quant) {
+            if (quant.quantCoverage && Array.isArray(quant.quantCoverage.missingSymbols) && quant.quantCoverage.missingSymbols.length > 0) {
+                const cov = quant.quantCoverage;
+                const itemsText = cov.missingSymbols.map((m) => `${m.symbol}(${m.missingFields.join('/')})`).join(', ');
+                const missingSet = new Set(cov.missingSymbols.map((m) => m.symbol));
+                const basketHasMissing = state.basketEntries.some((entry) => missingSet.has(entry.symbol));
+                const basketHasRemaining = state.basketEntries.some((entry) => !missingSet.has(entry.symbol));
+                const canOneClickRecompute = !state.historicalReport && cov.complete > 0 && basketHasMissing && basketHasRemaining;
+                html += `<div class="mb-notice-banner mb-coverage-banner" data-tone="warn">
+                    <span>${esc(t('数据覆盖 {complete}/{total}，缺失项：{items}', { complete: cov.complete, total: cov.total, items: itemsText }))}</span>
+                    ${canOneClickRecompute ? `<button type="button" class="mb-mini-btn" id="mb-remove-missing-recompute" data-readonly-exempt="1">${esc(t('移除缺项并重算'))}</button>` : ''}
+                </div>`;
+            }
             if (quant.holdingsOverlap?.coverage === 'unavailable' || quant.holdingsOverlap?.coverage === 'partial') {
                 html += `<div class="mb-notice-banner">${esc(t(quant.holdingsOverlap.coverage === 'partial'
                     ? '持仓核对不完整，最多检查 12 个持仓，部分相关性可能缺失。' : '持仓读取失败，未完成重叠检查。'))}</div>`;
@@ -1380,6 +1555,10 @@
                         </div>`
                         : '';
 
+                const candleSrcLine = f.candleSourceVenue && (f.candleSourceScope === 'long_leg_reference_only' || f.candleSourceScope === 'single_venue_reference')
+                    ? `<div class="mb-candle-src-tag">${esc(t('K线参考'))}: <span translate="no">${esc(VENUE_NAME[f.candleSourceVenue] || f.candleSourceVenue)}</span> · ${esc(t(f.candleSourceScope === 'long_leg_reference_only' ? '仅多腿参考' : '跨所单源参考'))}</div>`
+                    : '';
+
                 return `<div class="mb-alloc-card">
                     <div class="mb-alloc-top">
                         <div class="mb-sym-cell">
@@ -1392,6 +1571,7 @@
                     </div>
                     <div class="mb-weight-track"><div class="mb-weight-fill" style="width:${Math.max(0, Math.min(100, Number(weight) || 0))}%;"></div></div>
                     ${diffLine}
+                    ${candleSrcLine}
                     <div class="mb-alloc-kv">
                         <span>${esc(t('现价'))} ${fmtPrice(f.price)}</span>
                         <span>24H ${fmtPct(f.priceChange24h, 2)}</span>
@@ -1485,6 +1665,10 @@
     // =========================================================================
 
     function openSavePresetModal() {
+        if (isWriteConfigLocked()) {
+            showToast(t('自定义榜单'), t('当前为配置只读态，无法保存自定义榜'), 'warning');
+            return;
+        }
         const modal = $('mb-preset-modal');
         const input = $('mb-preset-name-input');
         const summary = $('mb-preset-summary');
@@ -1501,6 +1685,10 @@
     }
 
     async function submitSavePreset() {
+        if (isWriteConfigLocked()) {
+            showToast(t('自定义榜单'), t('当前为配置只读态，无法保存自定义榜'), 'warning');
+            return;
+        }
         const input = $('mb-preset-name-input');
         const name = (input?.value || '').trim();
         if (!name) {
@@ -1540,6 +1728,10 @@
     }
 
     async function removePreset(id) {
+        if (isWriteConfigLocked()) {
+            showToast(t('自定义榜单'), t('当前为配置只读态，无法删除自定义榜'), 'warning');
+            return;
+        }
         const preset = state.presets.find(p => p.id === id);
         if (!preset || !await window.QuantUI?.Modal?.confirm({
             title: t('删除自定义榜单'), message: t('确认删除榜单「{name}」？', { name: preset.name }),
@@ -1570,6 +1762,10 @@
     }
 
     async function openManualDrawer(symbol, side, isEquity, executionType, reportId) {
+        if (state.scope === 'cross') {
+            showToast(t('手动开仓'), t('跨所研究候选禁止直接跳转生成单腿交易草稿。'), 'warning');
+            return;
+        }
         const validSource = () => !reportId || (state.aiReport?.id === reportId && canPrefillReport(
             state.aiReport, state.aiReport.quant.features.find(f => f.symbol === symbol),
             state.aiReport.ai?.allocations?.find(a => a.symbol === symbol),
@@ -1608,10 +1804,12 @@
         if (!state.active || !validSource() || activation !== state.activation || view !== buildQueryString() ||
             !state.snapshot?.rows?.some(item => item.symbol === symbol && item.assetClass === row.assetClass &&
                 item.exchange === state.activeExchange && freshQuote(item.observedAt))) return;
+        const explicitSide = reportId && (side === 'long' || side === 'short') ? side : null;
         window.ManualOpenDrawer.open({
             symbol: isEquity ? `${symbol}USDT` : symbol,
             isEquity: Boolean(isEquity),
-            side: side === 'short' ? 'short' : 'long',
+            side: explicitSide,
+            requireDirectionConfirm: !explicitSide,
             executionType: executionType === 'limit' ? 'limit' : 'market',
             latestPrice,
         });
@@ -1806,7 +2004,7 @@
                 state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
             } else {
                 state.sortBy = field;
-                state.sortDir = field === 'spreadBps' || field === 'breakEvenDays' ? 'asc' : 'desc';
+                state.sortDir = field === 'spreadBps' || field === 'breakEvenDays' || field === 'listedDays' ? 'asc' : 'desc';
             }
             startStream(true);
         });
@@ -1852,6 +2050,23 @@
                 ));
                 return;
             }
+            if (e.target.closest('#mb-remove-missing-recompute')) {
+                if (state.historicalReport) return;
+                const missing = new Set((state.aiQuant?.quantCoverage?.missingSymbols || []).map((m) => m.symbol));
+                if (missing.size) {
+                    const remaining = state.basketEntries.filter((entry) => !missing.has(entry.symbol));
+                    if (remaining.length && remaining.length < state.basketEntries.length) {
+                        void (async () => {
+                            setBasket(remaining);
+                            const lockedIds = remaining.map((entry) => entry.selectionId).filter(Boolean);
+                            if (lockedIds.length) await promoteSelectionsInSession(lockedIds);
+                            if (state.lastRunKind === 'quant') void runQuantOnlyPreview();
+                            else void runAiPortfolioAnalysis(false);
+                        })();
+                    }
+                }
+                return;
+            }
             if (e.target.closest('#mb-export-md-btn')) {
                 exportCurrentReportMarkdown();
             }
@@ -1894,6 +2109,7 @@
             renderModeCards();
         });
 
+        $('mb-quant-preview-btn')?.addEventListener('click', () => void runQuantOnlyPreview());
         $('mb-ai-run-btn')?.addEventListener('click', () => void runAiPortfolioAnalysis(false));
         $('mb-ai-force-btn')?.addEventListener('click', () => void runAiPortfolioAnalysis(true));
 
@@ -1918,6 +2134,14 @@
             } catch {}
         });
 
+        // Config readonly & auth state sync across tabs
+        window.addEventListener('quant:config-readonly-change', () => {
+            syncWriteGating();
+        });
+        window.addEventListener('quant:auth-changed', () => {
+            syncWriteGating();
+        });
+
         // Locale switch: re-render labels only, never trigger API requests
         document.addEventListener('quant:locale', () => {
             if (state.liveLabel) setLiveIndicator(state.liveState, state.liveLabel);
@@ -1931,6 +2155,7 @@
             renderAiReport();
             syncFilterInputsFromState();
             updateRunButtonState();
+            syncWriteGating();
         });
 
         const onViewportResize = window.QuantUI?.debounce
@@ -1953,11 +2178,13 @@
         renderBasket();
         renderAiReport();
         bindEvents();
+        syncWriteGating();
         window.QuantUI?.Modal?.enhanceModals?.();
     }
 
     async function activate() {
         ensureInit();
+        syncWriteGating();
         state.active = true;
         const activation = ++state.activation;
         await Promise.allSettled([loadMeta(activation), loadHistoryList()]);

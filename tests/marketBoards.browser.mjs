@@ -153,7 +153,9 @@ try {
 
   let staleAccount = false;
   let analyzeCalls = 0;
+  let quantPreviewCalls = 0;
   let lastAnalyzeBody = null;
+  let previewWithMissing = false;
   let deletes = 0;
   let boardRequests = 0;
   const boardAssets = { js: 0, css: 0 };
@@ -233,6 +235,35 @@ try {
     if (url.pathname === '/api/market-boards/ai-reports/' + mockReport.id) {
       return route.fulfill({ json: { success: true, report: singleReport('history') } });
     }
+    if (url.pathname === '/api/market-boards/quant/preview') {
+      quantPreviewCalls++;
+      const quantPayload = previewWithMissing
+        ? {
+            ...mockQuant,
+            features: mockQuant.features.map((f, i) => ({
+              ...f,
+              candleSourceVenue: i === 0 ? 'okx' : null,
+              candleSourceScope: i === 0 ? 'long_leg_reference_only' : 'unavailable',
+              atr14hPct: i === 0 ? f.atr14hPct : null,
+              volatilityParityWeightPct: i === 0 ? 100 : 0,
+            })),
+            quantCoverage: {
+              total: 2,
+              complete: 1,
+              missingSymbols: [{ symbol: 'SOL', missingFields: ['atr14hPct'] }],
+              affectedMetrics: ['volatilityParityWeightPct'],
+              canRunLlm: false,
+              blockingReasons: ['部分标的缺少必要量化数据（SOL）'],
+            },
+          }
+        : {
+            ...mockQuant,
+            symbols: ['HYPER'],
+            features: [{ ...mockQuant.features[0], candleSourceVenue: 'okx', candleSourceScope: 'long_leg_reference_only', volatilityParityWeightPct: 100 }],
+            quantCoverage: { total: 1, complete: 1, missingSymbols: [], affectedMetrics: [], canRunLlm: true, blockingReasons: [] },
+          };
+      return route.fulfill({ json: { success: true, contractVersion: 2, quant: quantPayload, durationMs: 42 } });
+    }
     if (url.pathname === '/api/market-boards/ai-analyze') {
       analyzeCalls++;
       try { lastAnalyzeBody = req.postDataJSON(); } catch { lastAnalyzeBody = null; }
@@ -245,7 +276,21 @@ try {
           flowBias: '主动买盘偏强(失衡 +12.7%) · CVD背离(bullish)',
         })), correlation: { ...mockQuant.correlation, matrix: [[1, null], [null, 1]], highCorrelationPairs: [] },
           holdingsOverlap: { checked: false, coverage: 'unavailable', warningCount: 0 } };
-        return route.fulfill({ json: { success: true, report: { ...mockReport, ai: null, llmStatus: 'fallback_quant_only', quant } } });
+        return route.fulfill({
+          json: {
+            success: true,
+            report: {
+              ...mockReport,
+              ai: null,
+              llmStatus: 'fallback_quant_only',
+              llmFallbackCode: 'json_parse_error',
+              llmFallbackStage: 'parse',
+              llmBilledInvalid: true,
+              storageFailed: true,
+              quant,
+            },
+          },
+        });
       }
       const sseBody = `event: quant\ndata: ${JSON.stringify({ stage: 'quant', quant: mockQuant })}\n\nevent: complete\ndata: ${JSON.stringify({ stage: 'complete', report: mockReport })}\n\n`;
       return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: sseBody });
@@ -294,22 +339,46 @@ try {
 
   // Never pass a public or stale quote to the account drawer.
   await page.evaluate(() => {
+    window.__realManualOpenDrawer = window.ManualOpenDrawer;
     window.drawerCalls = [];
     window.ManualOpenDrawer = { open: opts => window.drawerCalls.push(opts) };
   });
   await page.click('#mb-table-body [data-mb-open="SUI"]');
   await page.waitForFunction(() => window.drawerCalls.length === 1);
   assert.equal(await page.evaluate(() => window.drawerCalls[0].latestPrice), 4.25);
+  assert.equal(await page.evaluate(() => window.drawerCalls[0].side), null, 'Board row open must not auto-guess side from 24h change');
+  assert.equal(await page.evaluate(() => window.drawerCalls[0].requireDirectionConfirm), true);
   staleAccount = true;
   await page.click('#mb-table-body [data-mb-open="SUI"]');
   await page.waitForFunction(() => !window.QuantUI.ActionGuard.isBusy('boards-open-preview'));
   assert.equal(await page.evaluate(() => window.drawerCalls.length), 1);
 
-  // Switch to cross-3-venue view and verify rows render
+  // Switch to cross-3-venue view and verify rows + independent entry/max spread sort headers render
   await page.click('[data-mb-scope="cross"]');
   await page.waitForFunction(() => document.querySelector('#mb-table-body')?.textContent?.includes('HYPER'));
+  assert.equal(await page.locator('#mb-table-head th[data-sort="entryPriceSpreadBps"]').count(), 1);
+  assert.equal(await page.locator('#mb-table-head th[data-sort="maxPriceSpreadBps"]').count(), 1);
 
-  // Quick select Top 3 -> run AI portfolio analysis (ensure selectionIds + manifestVersion=2 sent, no global overlay!)
+  // Pure quant preview ($0 LLM): partial missing data shows coverage banner + remove-missing-recompute + candleSourceVenue
+  await page.click('#mb-quick-top3');
+  await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('2'));
+  previewWithMissing = true;
+  await page.click('#mb-quant-preview-btn');
+  await page.waitForSelector('#mb-remove-missing-recompute');
+  assert.equal(quantPreviewCalls, 1);
+  assert.equal(analyzeCalls, 0, 'Pure quant preview must not call /ai-analyze');
+  assert.match(await page.locator('#mb-ai-report-area').textContent(), /仅多腿参考/);
+  const previewOverlayHidden = await page.evaluate(() => {
+    const ov = document.getElementById('global-overlay');
+    return !ov || getComputedStyle(ov).display === 'none';
+  });
+  assert.equal(previewOverlayHidden, true, 'global write overlay must not appear for /quant/preview');
+  previewWithMissing = false;
+  await page.click('#mb-remove-missing-recompute');
+  await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('1'));
+  assert.equal(quantPreviewCalls, 2);
+
+  // Re-select Top 3 -> run AI portfolio analysis (ensure selectionIds + manifestVersion=2 sent, no global overlay!)
   await page.click('#mb-quick-top3');
   await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('2'));
   await page.click('#mb-ai-run-btn');
@@ -381,8 +450,8 @@ try {
       return {
         overflow: document.documentElement.scrollWidth - innerWidth,
         heights: ['mb-interval-select', 'mb-pause-btn', 'mb-refresh-btn', 'mb-save-preset-btn'].map(id => byId(id).height),
-        aiButtons: ['mb-ai-run-btn', 'mb-ai-force-btn'].map(id => byId(id).height),
-        clipped: ['mb-ai-run-btn', 'mb-ai-force-btn', 'mb-basket-add-btn'].filter(id => {
+        aiButtons: ['mb-quant-preview-btn', 'mb-ai-run-btn', 'mb-ai-force-btn'].map(id => byId(id).height),
+        clipped: ['mb-quant-preview-btn', 'mb-ai-run-btn', 'mb-ai-force-btn', 'mb-basket-add-btn'].filter(id => {
           const el = document.getElementById(id);
           return el.scrollWidth > el.clientWidth + 1 || byId(id).right > innerWidth;
         }),
@@ -416,6 +485,18 @@ try {
     assert.equal(await page.inputValue('#mb-preset-name-input'), 'My draft');
   }
   await page.click('#mb-preset-save-cancel');
+  // Config readonly lock disables save/delete custom preset write buttons
+  await page.evaluate(() => {
+    document.documentElement.dataset.configLocked = '1';
+    window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readonly: true } }));
+  });
+  assert.equal(await page.locator('#mb-save-preset-btn').isDisabled(), true);
+  assert.equal(await page.locator('[data-preset-del="sample"]').isDisabled(), true);
+  await page.evaluate(() => {
+    delete document.documentElement.dataset.configLocked;
+    window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readonly: false } }));
+  });
+  assert.equal(await page.locator('#mb-save-preset-btn').isDisabled(), false);
   await page.click('[data-preset-del="sample"]');
   await page.click('#quant-ui-confirm-cancel');
   assert.equal(deletes, 0);
@@ -429,6 +510,9 @@ try {
   assert.match(await page.locator('#mb-ai-report-area').textContent(), /Positions unavailable/);
   assert.match(await page.locator('#mb-ai-report-area').textContent(), /Value area rising · POC 123\.45/);
   assert.match(await page.locator('#mb-ai-report-area').textContent(), /Buyers dominant \(imbalance \+12\.7%\) · Bullish CVD divergence/);
+  assert.match(await page.locator('#mb-ai-report-area').textContent(), /JSON parse error/);
+  assert.match(await page.locator('#mb-ai-report-area').textContent(), /LLM billed but failed validation/);
+  assert.match(await page.locator('#mb-ai-report-area').textContent(), /Failed to save report/);
   assert.equal(await page.locator('#mb-ai-report-area [data-mb-open]').count(), 0);
 
   delayNext = true;
@@ -455,9 +539,42 @@ try {
   await page.click('#mb-ai-report-area [data-mb-open]');
   await page.waitForFunction(() => window.drawerCalls.length === 2);
   assert.equal(await page.evaluate(() => window.drawerCalls[1].executionType), 'limit');
+  assert.equal(await page.evaluate(() => window.drawerCalls[1].side), 'long', 'AI report allocation retains explicit side');
+  assert.equal(await page.evaluate(() => window.drawerCalls[1].requireDirectionConfirm), false);
   await page.selectOption('#mb-ai-history-select', mockReport.id);
   await page.waitForFunction(() => document.querySelector('.mb-callout-headline')?.textContent === 'SUI history');
   assert.equal(await page.locator('#mb-ai-report-area [data-mb-open]').count(), 0);
+  assert.equal(await page.locator('#mb-remove-missing-recompute').count(), 0, 'historical report must not render remove-missing-recompute button');
+
+  // Verify real ManualOpenDrawer requireDirectionConfirm safety (no short/long auto-fill when side === null)
+  const drawerSafety = await page.evaluate(() => {
+    const plans = [];
+    window.monitor = { ...(window.monitor || {}), isLoggedIn: true, setManualOpenOrderPlan: (p) => plans.push(p) };
+    // Re-load saved real ManualOpenDrawer reference captured before stubbing if available
+    if (typeof window.__realManualOpenDrawer?.open !== 'function') return { skipped: true };
+    window.__realManualOpenDrawer.open({ symbol: 'SUI', side: null, requireDirectionConfirm: true, latestPrice: 4.25 });
+    const submitBefore = document.getElementById('mo-d-submit-btn')?.disabled;
+    const activeSidesBefore = document.querySelectorAll('[data-mo-side].is-active').length;
+    document.querySelector('[data-mo-sl-pct]')?.click();
+    document.querySelector('[data-mo-tp-r]')?.click();
+    document.querySelector('[data-mo-exec="limit"]')?.click();
+    const slAfterNoSide = document.getElementById('mo-d-sl-input')?.value || '';
+    const tpAfterNoSide = document.getElementById('mo-d-tp-input')?.value || '';
+    const entryAfterNoSide = document.getElementById('mo-d-entry-input')?.value || '';
+    const nonNullPlansBefore = plans.filter(Boolean).length;
+    document.querySelector('[data-mo-side="long"]')?.click();
+    const submitAfterLong = document.getElementById('mo-d-submit-btn')?.disabled;
+    window.__realManualOpenDrawer.close();
+    return { skipped: false, submitBefore, activeSidesBefore, slAfterNoSide, tpAfterNoSide, entryAfterNoSide, nonNullPlansBefore, submitAfterLong };
+  });
+  assert.equal(drawerSafety.skipped, false, 'real ManualOpenDrawer must be exercised');
+  assert.equal(drawerSafety.submitBefore, true);
+  assert.equal(drawerSafety.activeSidesBefore, 0);
+  assert.equal(drawerSafety.slAfterNoSide, '');
+  assert.equal(drawerSafety.tpAfterNoSide, '');
+  assert.equal(drawerSafety.entryAfterNoSide, '');
+  assert.equal(drawerSafety.nonNullPlansBefore, 0, 'chart must not draw directional plan before side chosen');
+  assert.equal(drawerSafety.submitAfterLong, false);
   await page.click('[data-mb-board="us_equity"]');
   await page.waitForFunction(() => document.querySelector('#mb-basket-counter').textContent.startsWith('0'));
   assert.equal(await page.locator('[data-mb-mode="cross_arb"]').isDisabled(), true);

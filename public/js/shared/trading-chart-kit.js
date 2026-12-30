@@ -941,9 +941,9 @@
                 }
             }
 
-            // 手动开仓三线计划（入场 / 止损 / 止盈）
-            if (orderPlan) {
-                const isLong = String(orderPlan.side || 'long').toLowerCase() !== 'short';
+            // 手动开仓三线计划（入场 / 止损 / 止盈）；方向未显式选定时不画计划线
+            if (orderPlan && (String(orderPlan.side || '').toLowerCase() === 'long' || String(orderPlan.side || '').toLowerCase() === 'short')) {
+                const isLong = String(orderPlan.side).toLowerCase() === 'long';
                 const pEntry = Number(orderPlan.entryPrice);
                 const pSl = Number(orderPlan.stopLoss);
                 const pTp = Number(orderPlan.takeProfit);
@@ -1223,9 +1223,9 @@
                 }
             }
 
-            // 手动开仓三线可视化计划胶囊（入场 / 止损 / 止盈均可独立拖线精调）
-            if (orderPlan) {
-                const isLong = String(orderPlan.side || 'long').toLowerCase() !== 'short';
+            // 手动开仓三线可视化计划胶囊（入场 / 止损 / 止盈均可独立拖线精调）；方向未显式选定时不渲染
+            if (orderPlan && (String(orderPlan.side || '').toLowerCase() === 'long' || String(orderPlan.side || '').toLowerCase() === 'short')) {
+                const isLong = String(orderPlan.side).toLowerCase() === 'long';
                 const sideText = isLong ? t('做多') : t('做空');
                 const pEntry = Number(orderPlan.entryPrice);
                 const pSl = Number(orderPlan.stopLoss);
@@ -1480,7 +1480,8 @@
         // ---- 3b. TradingView 风格手动开仓红绿盈亏区间渲染 ----
         function renderPlanZones() {
             if (!planZonesLayer) return;
-            if (!orderPlan) {
+            const planSide = String(orderPlan?.side || '').toLowerCase();
+            if (!orderPlan || (planSide !== 'long' && planSide !== 'short')) {
                 planZonesLayer.innerHTML = '';
                 return;
             }

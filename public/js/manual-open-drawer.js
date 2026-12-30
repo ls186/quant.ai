@@ -39,7 +39,13 @@
         lastServerPreview: null,
         busy: false,
         confirmResolver: null,
+        statusKey: '',
+        statusTone: '',
     };
+
+    function hasDirection() {
+        return state.side === 'long' || state.side === 'short';
+    }
 
     function genIdempotencyKey(prefix) {
         return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -96,7 +102,9 @@
         }
     }
 
-    function setStatus(text, tone = '') {
+    function setStatus(text, tone = '', i18nKey = '') {
+        state.statusKey = i18nKey || '';
+        state.statusTone = tone || '';
         const el = $('mo-drawer-status');
         if (!el) return;
         if (!text) {
@@ -194,14 +202,15 @@
             }
         }
 
+        const hasSide = state.side === 'long' || state.side === 'short';
         const dir = state.side === 'long' ? 1 : -1;
-        const slValid = stopLoss > 0 && entryPrice > 0 && (state.side === 'long' ? stopLoss < entryPrice : stopLoss > entryPrice);
-        const tpValid = takeProfit === null || (takeProfit > 0 && entryPrice > 0 && (state.side === 'long' ? takeProfit > entryPrice : takeProfit < entryPrice));
+        const slValid = hasSide && stopLoss > 0 && entryPrice > 0 && (state.side === 'long' ? stopLoss < entryPrice : stopLoss > entryPrice);
+        const tpValid = takeProfit === null || (hasSide && takeProfit > 0 && entryPrice > 0 && (state.side === 'long' ? takeProfit > entryPrice : takeProfit < entryPrice));
         const riskUsdt = slValid && qty > 0 ? Math.abs(entryPrice - stopLoss) * qty : 0;
         const profitUsdt = takeProfit && tpValid && qty > 0 ? Math.abs(takeProfit - entryPrice) * qty : 0;
         const rr = riskUsdt > 0 && profitUsdt > 0 ? profitUsdt / riskUsdt : 0;
         const liqDist = Math.max(0.01, (1 / leverage) * 0.9);
-        const estLiqPrice = entryPrice > 0 ? (dir > 0 ? entryPrice * (1 - liqDist) : entryPrice * (1 + liqDist)) : 0;
+        const estLiqPrice = hasSide && entryPrice > 0 ? (dir > 0 ? entryPrice * (1 - liqDist) : entryPrice * (1 + liqDist)) : 0;
 
         return {
             latest,
@@ -225,7 +234,7 @@
     }
 
     function syncChartOrderPlan() {
-        if (!state.open) {
+        if (!state.open || !hasDirection()) {
             window.monitor?.setManualOpenOrderPlan?.(null);
             window.UsEquityPerp?.setManualOpenOrderPlan?.(null);
             return;
@@ -343,11 +352,18 @@
 
         const submitBtn = $('mo-d-submit-btn');
         if (submitBtn) {
-            const sideTxt = state.side === 'long' ? t('确认做多') : t('确认做空');
+            const hasSide = state.side === 'long' || state.side === 'short';
             const modeTxt = state.executionType === 'limit' ? 'GTX' : (state.isEquity ? 'IOC' : t('市价'));
-            submitBtn.textContent = `${sideTxt} ${state.symbol} (${modeTxt})`;
-            submitBtn.className = `cyber-btn mo-submit-btn ${state.side === 'long' ? 'is-long' : 'is-short'}`;
-            submitBtn.disabled = isWriteLocked() || state.busy;
+            if (!hasSide) {
+                submitBtn.textContent = t('请先选择做多或做空方向');
+                submitBtn.className = 'cyber-btn mo-submit-btn';
+                submitBtn.disabled = true;
+            } else {
+                const sideTxt = state.side === 'long' ? t('确认做多') : t('确认做空');
+                submitBtn.textContent = `${sideTxt} ${state.symbol} (${modeTxt})`;
+                submitBtn.className = `cyber-btn mo-submit-btn ${state.side === 'long' ? 'is-long' : 'is-short'}`;
+                submitBtn.disabled = isWriteLocked() || state.busy;
+            }
         }
     }
 
@@ -367,14 +383,18 @@
         const warnEl = $('mo-d-local-warn');
         if (warnEl) {
             const errs = [];
-            if (m.stopLoss && !m.slValid) {
-                errs.push(state.side === 'long' ? t('做多止损价必须低于入场价') : t('做空止损价必须高于入场价'));
-            }
-            if (m.takeProfit && !m.tpValid) {
-                errs.push(state.side === 'long' ? t('做多止盈价必须高于入场价') : t('做空止盈价必须低于入场价'));
-            }
-            if (state.sizingMode === 'risk' && m.riskBudgetUsdt > 0 && (!m.stopLoss || !m.slValid)) {
-                errs.push(t('以损定仓模式需先填写有效止损价，才能反算精准仓位'));
+            if (!hasDirection()) {
+                errs.push(t('请先手动选择做多或做空方向'));
+            } else {
+                if (m.stopLoss && !m.slValid) {
+                    errs.push(state.side === 'long' ? t('做多止损价必须低于入场价') : t('做空止损价必须高于入场价'));
+                }
+                if (m.takeProfit && !m.tpValid) {
+                    errs.push(state.side === 'long' ? t('做多止盈价必须高于入场价') : t('做空止盈价必须低于入场价'));
+                }
+                if (state.sizingMode === 'risk' && m.riskBudgetUsdt > 0 && (!m.stopLoss || !m.slValid)) {
+                    errs.push(t('以损定仓模式需先填写有效止损价，才能反算精准仓位'));
+                }
             }
             warnEl.hidden = errs.length === 0;
             warnEl.textContent = errs.join('；');
@@ -411,7 +431,7 @@
     }
 
     async function runServerPreview() {
-        if (!state.open || isWriteLocked()) return;
+        if (!state.open || isWriteLocked() || (state.side !== 'long' && state.side !== 'short')) return;
         const m = getCurrentMetrics();
         const box = $('mo-d-server-warnings');
         if (!(m.marginUsdt > 0)) {
@@ -513,9 +533,9 @@
 
         const symEl = $('mo-fp-symbol');
         if (symEl) {
-            const sideTxt = state.side === 'long' ? t('做多') : t('做空');
+            const sideTxt = hasDirection() ? (state.side === 'long' ? t('做多') : t('做空')) : t('待选方向');
             symEl.textContent = `${state.symbol} · ${sideTxt} ${m.leverage}x`;
-            symEl.className = `pos-ops-fp-symbol mono ${state.side === 'long' ? 'is-long' : 'is-short'}`;
+            symEl.className = `pos-ops-fp-symbol mono ${hasDirection() ? (state.side === 'long' ? 'is-long' : 'is-short') : ''}`;
         }
 
         const labelEl = $('mo-fp-label');
@@ -574,8 +594,13 @@
 
         const submitBtn = $('mo-fp-submit');
         if (submitBtn) {
-            submitBtn.textContent = state.side === 'long' ? t('下单做多') : t('下单做空');
-            submitBtn.disabled = isWriteLocked() || state.busy;
+            if (!hasDirection()) {
+                submitBtn.textContent = t('请先选择做多或做空方向');
+                submitBtn.disabled = true;
+            } else {
+                submitBtn.textContent = state.side === 'long' ? t('下单做多') : t('下单做空');
+                submitBtn.disabled = isWriteLocked() || state.busy;
+            }
         }
         const backBtn = $('mo-fp-back');
         if (backBtn) {
@@ -595,6 +620,16 @@
             document.querySelectorAll('[data-mo-pick]').forEach((b) => b.classList.remove('is-active'));
             syncLayoutClasses();
             syncChartOrderPlan();
+            return;
+        }
+        if (!hasDirection()) {
+            setStatus(t('请先手动选择做多或做空方向'), 'warn', '请先手动选择做多或做空方向');
+            showToast(t('手动开仓'), t('请先手动选择做多或做空方向'), 'warning');
+            return;
+        }
+        const hostCheck = getChartHost();
+        if (!hostCheck.chartEl || hostCheck.chartEl.offsetParent === null || hostCheck.chartEl.clientWidth <= 20) {
+            showToast(t('手动开仓'), t('请先在持仓页看图画单'), 'info');
             return;
         }
         if (target === 'entry' && state.executionType !== 'limit') {
@@ -731,6 +766,10 @@
 
     async function submitManualOpen() {
         if (state.busy || isWriteLocked()) return;
+        if (state.side !== 'long' && state.side !== 'short') {
+            setStatus(t('请先手动选择做多或做空方向'), 'error');
+            return;
+        }
         const m = getCurrentMetrics();
         if (!(m.marginUsdt > 0)) {
             setStatus(t('请输入有效的保证金或固定止损风险金额'), 'error');
@@ -898,7 +937,11 @@
         state.isEquity = isEquity;
         state.symbol = sym;
         state.chartHostKind = opts.chartHostKind || (isEquity ? 'equity' : 'portfolio');
-        state.side = opts.side === 'short' ? 'short' : 'long';
+        state.side = opts.side === 'short'
+            ? 'short'
+            : opts.side === 'long'
+                ? 'long'
+                : (opts.requireDirectionConfirm ? null : 'long');
         state.executionType = opts.executionType === 'limit' ? 'limit' : 'market';
         state.sizingMode = 'margin';
         state.existingPosition = opts.existingPosition || null;
@@ -951,12 +994,17 @@
         if ($('mo-d-ttl')) $('mo-d-ttl').value = isEquity ? '60' : '240';
         if ($('mo-d-entry-input')) $('mo-d-entry-input').value = '';
         if ($('mo-d-pause-auto')) $('mo-d-pause-auto').checked = false; // 默认允许后台自动管理
-        setStatus('');
-
-        applyDefaultLevelsForSide(state.latestPrice);
+        if (state.side === 'long' || state.side === 'short') {
+            setStatus('');
+            applyDefaultLevelsForSide(state.latestPrice);
+        } else {
+            if ($('mo-d-sl-input')) $('mo-d-sl-input').value = '';
+            if ($('mo-d-tp-input')) $('mo-d-tp-input').value = '';
+            setStatus(t('请先手动选择做多或做空方向'), 'warn', '请先手动选择做多或做空方向');
+        }
         syncModeUi();
         updateLocalMetrics();
-        scheduleServerPreview(120);
+        if (state.side === 'long' || state.side === 'short') scheduleServerPreview(120);
         clearInterval(state.livePriceTimer);
         state.livePriceTimer = setInterval(() => syncLivePrice(), 1000);
 
@@ -1024,6 +1072,7 @@
                 const next = btn.dataset.moSide;
                 if (next && next !== state.side) {
                     state.side = next;
+                    setStatus('');
                     if ($('mo-d-entry-input')) $('mo-d-entry-input').value = '';
                     applyDefaultLevelsForSide();
                     syncModeUi();
@@ -1037,7 +1086,7 @@
                 const next = btn.dataset.moExec;
                 if (next && next !== state.executionType) {
                     state.executionType = next;
-                    if (next === 'limit' && !$('mo-d-entry-input')?.value && state.latestPrice > 0) {
+                    if (next === 'limit' && !$('mo-d-entry-input')?.value && state.latestPrice > 0 && hasDirection()) {
                         const d = priceDigits(state.latestPrice);
                         const px = state.side === 'long' ? state.latestPrice * 0.996 : state.latestPrice * 1.004;
                         $('mo-d-entry-input').value = px.toFixed(d);
@@ -1047,7 +1096,7 @@
                     }
                     syncModeUi();
                     updateLocalMetrics();
-                    scheduleServerPreview(160);
+                    if (hasDirection()) scheduleServerPreview(160);
                 }
             });
         });
@@ -1087,6 +1136,10 @@
         });
         document.querySelectorAll('[data-mo-sl-pct]').forEach((btn) => {
             btn.addEventListener('click', () => {
+                if (!hasDirection()) {
+                    setStatus(t('请先手动选择做多或做空方向'), 'warn', '请先手动选择做多或做空方向');
+                    return;
+                }
                 const m = getCurrentMetrics();
                 if (!(m.entryPrice > 0)) return;
                 const pct = Number(btn.dataset.moSlPct) / 100;
@@ -1098,6 +1151,10 @@
         });
         document.querySelectorAll('[data-mo-tp-r]').forEach((btn) => {
             btn.addEventListener('click', () => {
+                if (!hasDirection()) {
+                    setStatus(t('请先手动选择做多或做空方向'), 'warn', '请先手动选择做多或做空方向');
+                    return;
+                }
                 const m = getCurrentMetrics();
                 if (!(m.entryPrice > 0)) return;
                 const rDist = m.stopLoss && m.slValid ? Math.abs(m.entryPrice - m.stopLoss) : m.entryPrice * 0.02;
@@ -1201,6 +1258,7 @@
         document.addEventListener('quant:locale', () => {
             syncPlaceholders();
             if (state.open) {
+                if (state.statusKey) setStatus(t(state.statusKey), state.statusTone, state.statusKey);
                 syncModeUi();
                 updateLocalMetrics();
                 window.QuantI18n?.apply?.($('manual-open-drawer'));

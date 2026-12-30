@@ -22,6 +22,7 @@ import { clearSelectionStore, normalizeBoardSymbol } from "../../src/services/ma
 import {
 	analyzeBoardPortfolio,
 	clearPortfolioAnalysisCache,
+	computeBoardPortfolioQuant,
 	deleteSavedPortfolioReport,
 	getSavedPortfolioReport,
 	listSavedPortfolioReports,
@@ -897,6 +898,7 @@ async function run() {
 	await verifyAnalysisGuards(db, now, candlesMap);
 	await verifyAnalysisExpiry(venueSnapshots);
 	await verifySelectionConsistencyM20(db, now, candlesMap, fundingHist);
+	await verifyUsabilityM20Batch02(db, now, candlesMap, fundingHist);
 	await verifyMacroIsolation();
 	await verifyPublicQuota();
 	db.close();
@@ -1180,6 +1182,339 @@ async function verifySelectionConsistencyM20(
 		body: JSON.stringify({ name: "x".repeat(20_000) }),
 	});
 	assert.equal(hugePresetRes.status, 413, "oversized preset body must return 413");
+
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+}
+
+async function verifyUsabilityM20Batch02(
+	db: Pick<ReturnType<typeof createClient>, "execute">,
+	now: number,
+	candlesMap: Record<string, any[]>,
+	fundingHist: any[],
+) {
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+
+	const liveNow = Date.now();
+	const venues: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		binance: {
+			exchange: "binance",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "binance", price: 150, bid: 149.95, ask: 150.05, spreadBps: 6.7,
+					quoteVolume24h: 800_000_000, fundingRate: 0.0006, amplitude24hPct: 12.5, listedDays: 400, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "NOCANDLE", exchange: "binance", price: 5, bid: 4.99, ask: 5.01, spreadBps: 40,
+					quoteVolume24h: 40_000_000, fundingRate: 0.0002, amplitude24hPct: 28.4, listedDays: 12, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: null, error: null },
+		},
+		okx: {
+			exchange: "okx",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "okx", price: 150.4, bid: 150.35, ask: 150.45, spreadBps: 6.6,
+					quoteVolume24h: 500_000_000, fundingRate: -0.0002, observedAt: liveNow,
+				}),
+				makeRow({
+					symbol: "NOCANDLE", exchange: "okx", price: 5.08, bid: 5.05, ask: 5.11, spreadBps: 118,
+					quoteVolume24h: 25_000_000, fundingRate: -0.0001, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+		gate: {
+			exchange: "gate",
+			rows: [
+				makeRow({
+					symbol: "SOL", exchange: "gate", price: 149.8, bid: 149.75, ask: 149.85, spreadBps: 6.7,
+					quoteVolume24h: 200_000_000, fundingRate: 0.0001, observedAt: liveNow,
+				}),
+			],
+			health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 1, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: liveNow, error: null },
+		},
+	};
+	setMarketBoardTestOverrides({ snapshot: async (ex) => venues[ex] });
+
+	// 1. Pure quant preview endpoint (/quant/preview) MUST run ZERO LLM calls, tolerate partial missing candles,
+	//    report quantCoverage, and mark cross-venue candleSourceScope as long_leg_reference_only.
+	let llmCalls = 0;
+	const app = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{
+			activeExchange: "binance",
+			candlesReader: async (_ex, sym) => (sym === "SOL" ? candlesMap.SOL : []),
+			fundingHistoryReader: async (_ex, sym) => (sym === "SOL" ? fundingHist : []),
+			llmTransport: async () => {
+				llmCalls++;
+				throw new Error("should_never_invoke_llm_in_quant_preview");
+			},
+		},
+	);
+	const previewRes = await app.request("/quant/preview", {
+		method: "POST",
+		headers: { Authorization: "Bearer batch02-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			symbols: ["SOL", "NOCANDLE"],
+			scope: "cross",
+			mode: "cross_arb",
+			includeHoldings: false,
+			includeMacro: false,
+		}),
+	});
+	assert.equal(previewRes.status, 200);
+	assert.equal(llmCalls, 0, "/quant/preview must make zero LLM calls");
+	const previewJson = (await previewRes.json()) as any;
+	assert.equal(previewJson.success, true);
+	assert.equal(previewJson.quant.quantCoverage.total, 2);
+	assert.equal(previewJson.quant.quantCoverage.complete, 1);
+	assert.deepEqual(previewJson.quant.quantCoverage.missingSymbols.map((m: any) => m.symbol), ["NOCANDLE"]);
+	const solFeat = previewJson.quant.features.find((f: any) => f.symbol === "SOL");
+	const missFeat = previewJson.quant.features.find((f: any) => f.symbol === "NOCANDLE");
+	assert.equal(solFeat.candleSourceScope, "long_leg_reference_only");
+	assert.equal(solFeat.candleSourceVenue, "okx");
+	assert.equal(solFeat.volatilityParityWeightPct, 100, "remaining valid symbol keeps full valid parity weight");
+	assert.equal(missFeat.candleSourceScope, "unavailable");
+	assert.equal(missFeat.volatilityParityWeightPct, 0);
+
+	// Single-venue preview marks exact_single candle source
+	const singlePrevRes = await app.request("/quant/preview", {
+		method: "POST",
+		headers: { Authorization: "Bearer batch02-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false }),
+	});
+	const singlePrevJson = (await singlePrevRes.json()) as any;
+	assert.equal(singlePrevJson.quant.features[0].candleSourceScope, "exact_single");
+	assert.equal(singlePrevJson.quant.features[0].candleSourceVenue, "binance");
+
+	// 2. Granular fallback codes + llmBilledInvalid
+	const parseFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({ text: "not json at all", model: "mock", inputTokens: 120, outputTokens: 45 }),
+		},
+	);
+	assert.equal(parseFail.llmStatus, "fallback_quant_only");
+	assert.equal(parseFail.llmFallbackCode, "json_parse_error");
+	assert.equal(parseFail.llmFallbackStage, "parse");
+	assert.equal(parseFail.llmBilledInvalid, true);
+
+	const schemaFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({
+				text: JSON.stringify({
+					stance: "bullish", headline: "超额权重", summary: "测试", riskAlerts: [],
+					allocations: [{ symbol: "SOL", role: "core_long", suggestedWeightPct: 120, executionStyle: "gtx", rationale: "r", keyLevelNote: "k" }],
+					evidenceIds: ["sym-SOL"],
+				}),
+				model: "mock", inputTokens: 100, outputTokens: 50,
+			}),
+		},
+	);
+	assert.equal(schemaFail.llmFallbackCode, "schema_mismatch");
+	assert.equal(schemaFail.llmBilledInvalid, true);
+
+	const evidenceFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({
+				text: JSON.stringify({
+					stance: "bullish", headline: "非法证据", summary: "测试", riskAlerts: [],
+					allocations: [{ symbol: "SOL", role: "core_long", suggestedWeightPct: 50, executionStyle: "gtx", rationale: "r", keyLevelNote: "k" }],
+					evidenceIds: ["forged-evidence-id"],
+				}),
+				model: "mock", inputTokens: 100, outputTokens: 50,
+			}),
+		},
+	);
+	assert.equal(evidenceFail.llmFallbackCode, "evidence_mismatch");
+	assert.equal(evidenceFail.llmBilledInvalid, true);
+
+	const legsFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "cross", mode: "cross_arb", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => ({
+				text: JSON.stringify({
+					stance: "market_neutral", headline: "反转腿", summary: "测试", riskAlerts: [],
+					allocations: [{ symbol: "SOL", role: "hedge_long", suggestedWeightPct: 50, executionStyle: "gtx", rationale: "r", keyLevelNote: "k" }],
+					pairIdeas: [{ longSymbol: "SOL", shortSymbol: "SOL", longVenue: "binance", shortVenue: "okx", thesis: "wrong leg", riskNote: "r" }],
+					evidenceIds: ["sym-SOL"],
+				}),
+				model: "mock", inputTokens: 100, outputTokens: 50,
+			}),
+		},
+	);
+	assert.equal(legsFail.llmFallbackCode, "legs_mismatch");
+	assert.equal(legsFail.llmBilledInvalid, true);
+
+	const timeoutFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			modelTimeoutMs: 30,
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async ({ signal }) => new Promise((_res, rej) => {
+				signal.addEventListener("abort", () => rej(new Error("aborted")));
+			}),
+		},
+	);
+	assert.equal(timeoutFail.llmFallbackCode, "llm_timeout");
+	assert.equal(timeoutFail.llmFallbackStage, "provider");
+
+	// 3. DB persist failure sets storageFailed=true and MUST NOT cache the failed report
+	let okTransportCalls = 0;
+	const brokenDb = {
+		execute: async () => { throw new Error("disk_full"); },
+	};
+	const storageFailOpts = {
+		db: brokenDb,
+		now: () => now,
+		activeExchange: "binance" as const,
+		candlesReader: async () => candlesMap.SOL,
+		fundingHistoryReader: async () => fundingHist,
+		llmTransport: async () => {
+			okTransportCalls++;
+			return {
+				text: JSON.stringify({
+					stance: "neutral", headline: "落盘失败验证", summary: "测试", riskAlerts: [],
+					allocations: [{ symbol: "SOL", role: "watch", suggestedWeightPct: 0, executionStyle: "wait", rationale: "r", keyLevelNote: "k" }],
+					evidenceIds: ["sym-SOL"],
+				}),
+				model: "mock", inputTokens: 50, outputTokens: 30,
+			};
+		},
+	};
+	const sf1 = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false },
+		storageFailOpts,
+	);
+	assert.equal(sf1.storageFailed, true);
+	const sf2 = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false },
+		storageFailOpts,
+	);
+	assert.equal(sf2.cached, false, "report with storageFailed must not be served from cache");
+	assert.equal(okTransportCalls, 2);
+
+	// 4. Independent sort checks: entryPriceSpreadBps vs maxPriceSpreadBps, volatility (amplitude24hPct) & new_listing (listedDays)
+	const crossByEntry = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_arb", sortBy: "entryPriceSpreadBps", sortDir: "desc" },
+		{ db, activeExchange: "binance" },
+	);
+	const crossByMax = await getMarketBoardSnapshot(
+		{ scope: "cross", board: "cross_arb", sortBy: "maxPriceSpreadBps", sortDir: "desc" },
+		{ db, activeExchange: "binance" },
+	);
+	assert.equal(crossByEntry.crossRows.length, 2);
+	assert.equal(crossByMax.crossRows.length, 2);
+	assert.ok((crossByEntry.crossRows[0].entryPriceSpreadBps ?? -Infinity) >= (crossByEntry.crossRows[1].entryPriceSpreadBps ?? -Infinity));
+	assert.ok(crossByMax.crossRows[0].maxPriceSpreadBps >= crossByMax.crossRows[1].maxPriceSpreadBps);
+
+	const volSnap = await getMarketBoardSnapshot({ scope: "binance", board: "volatility" }, { db, activeExchange: "binance" });
+	assert.equal(volSnap.rows[0].symbol, "NOCANDLE", "volatility board sorts by amplitude24hPct desc");
+	const newSnap = await getMarketBoardSnapshot({ scope: "binance", board: "new_listing" }, { db, activeExchange: "binance" });
+	assert.equal(newSnap.rows[0].symbol, "NOCANDLE", "new_listing board sorts by listedDays asc and excludes >90d");
+	assert.equal(newSnap.rows.length, 1);
+
+	// 5. Provider SyntaxError (e.g. upstream 502 HTML) MUST classify as llm_unavailable/provider, NOT json_parse_error
+	const providerHtmlFail = await analyzeBoardPortfolio(
+		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now,
+			activeExchange: "binance",
+			candlesReader: async () => candlesMap.SOL,
+			fundingHistoryReader: async () => fundingHist,
+			llmTransport: async () => { throw new SyntaxError("Unexpected token < in JSON at position 0"); },
+		},
+	);
+	assert.equal(providerHtmlFail.llmFallbackCode, "llm_unavailable");
+	assert.equal(providerHtmlFail.llmFallbackStage, "provider");
+	assert.equal(providerHtmlFail.llmBilledInvalid, undefined);
+
+	// 6. Client abort during loadSeries MUST NOT emit unhandledRejection
+	let unhandledCount = 0;
+	const onUnhandled = () => { unhandledCount++; };
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const abortCtrl = new AbortController();
+		const slowPromise = computeBoardPortfolioQuant(
+			{ symbols: ["SOL", "NOCANDLE"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false },
+			{
+				signal: abortCtrl.signal,
+				activeExchange: "binance",
+				candlesReader: async () => {
+					await new Promise((r) => setTimeout(r, 35));
+					throw new Error("late_candle_error");
+				},
+				fundingHistoryReader: async () => [],
+			},
+		);
+		setTimeout(() => abortCtrl.abort(new Error("client_disconnected")), 5);
+		await assert.rejects(slowPromise);
+		await new Promise((r) => setTimeout(r, 60));
+		assert.equal(unhandledCount, 0, "aborted quant preview must not leak unhandledRejection");
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+
+	// 7. /quant/preview concurrency limit (4 slots -> 5th distinct principal returns 429) & server-side configReadOnly 403
+	const slowPreviewApp = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{
+			activeExchange: "binance",
+			isConfigReadOnly: () => true,
+			candlesReader: async () => {
+				await new Promise((r) => setTimeout(r, 60));
+				return candlesMap.SOL;
+			},
+			fundingHistoryReader: async () => fundingHist,
+		},
+	);
+	const roPresetRes = await slowPreviewApp.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer u-ro", "Content-Type": "application/json" },
+		body: JSON.stringify({ name: "Blocked", scope: "binance", board: "gainers" }),
+	});
+	assert.equal(roPresetRes.status, 403, "server-side configReadOnly must reject preset writes with 403");
+	const roDelRes = await slowPreviewApp.request("/presets/any", {
+		method: "DELETE",
+		headers: { Authorization: "Bearer u-ro" },
+	});
+	assert.equal(roDelRes.status, 403, "server-side configReadOnly must reject preset delete with 403");
+
+	const previewBurst = await Promise.all(
+		[1, 2, 3, 4, 5].map((n) => slowPreviewApp.request("/quant/preview", {
+			method: "POST",
+			headers: { Authorization: `Bearer preview-u-${n}`, "Content-Type": "application/json" },
+			body: JSON.stringify({ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false }),
+		})),
+	);
+	assert.equal(previewBurst.filter((r) => r.status === 200).length, 4);
+	assert.equal(previewBurst.filter((r) => r.status === 429).length, 1, "5th concurrent /quant/preview must hit 429");
 
 	clearSelectionStore();
 	clearPortfolioAnalysisCache();

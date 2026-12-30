@@ -19,6 +19,7 @@ import {
 import { parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
 import {
 	analyzeBoardPortfolio,
+	computeBoardPortfolioQuant,
 	parsePortfolioAiRequest,
 	deleteSavedPortfolioReport,
 	getSavedPortfolioReport,
@@ -32,7 +33,9 @@ import type { MarketBoardQuery, DeterministicPortfolioQuantReport, PortfolioAiAn
 const MAX_SSE_CLIENTS = 32;
 const MAX_SNAPSHOT_CLIENTS = 32;
 const MAX_CONCURRENT_AI_ANALYSES = 2;
+const MAX_CONCURRENT_QUANT_PREVIEWS = 4;
 const MAX_ANALYSIS_MS = 90_000;
+const MAX_QUANT_PREVIEW_MS = 45_000;
 const SSE_REVALIDATE_MS = 5 * 60_000;
 const MAX_JSON_BODY_BYTES = 16_384;
 
@@ -79,12 +82,18 @@ async function readBoundedJson(c: Context, maxBytes = MAX_JSON_BODY_BYTES): Prom
 let activeSseClients = 0;
 let activeSnapshotClients = 0;
 let activeAiAnalyses = 0;
+let activeQuantPreviews = 0;
 type QuantListener = (quant: DeterministicPortfolioQuantReport) => void;
 type AnalysisJob = {
 	controller: AbortController;
 	listeners: Set<QuantListener>;
 	quant?: DeterministicPortfolioQuantReport;
 	result: Promise<PortfolioAiAnalysisReport>;
+};
+type QuantPreviewJob = {
+	controller: AbortController;
+	waiters: number;
+	result: Promise<Awaited<ReturnType<typeof computeBoardPortfolioQuant>>>;
 };
 
 function parseSnapshotQuery(c: Context): MarketBoardQuery {
@@ -123,10 +132,21 @@ function parseSnapshotQuery(c: Context): MarketBoardQuery {
 export function createMarketBoardRoutes(
 	db: Pick<Client, "execute">,
 	authorize: (context: Context) => Response | undefined,
-	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage">,
+	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage"> & { isConfigReadOnly?: () => boolean },
 ) {
 	const app = new Hono();
 	const jobs = new Map<string, AnalysisJob>();
+	const previewJobs = new Map<string, QuantPreviewJob>();
+
+	function checkConfigWritable(c: Context): Response | undefined {
+		const isReadOnly = analyzerDeps?.isConfigReadOnly
+			? analyzerDeps.isConfigReadOnly()
+			: (process.env.CONFIG_READ_ONLY === "true" || process.env.QUANT_CONFIG_READ_ONLY === "true");
+		if (isReadOnly) {
+			return c.json({ success: false, message: "当前为配置只读态，禁止修改或删除配置数据" }, 403);
+		}
+		return undefined;
+	}
 
 	// Synchronous admission after parsing. The slot belongs to the job,
 	// isolated per principal, network, model & preserving exact candidate order & versions.
@@ -136,6 +156,7 @@ export function createMarketBoardRoutes(
 			quantEnvironment().network,
 			process.env.AI_MODEL_NAME || "",
 			analyzerDeps?.activeExchange ?? getExchangeType(),
+			request.manifestVersion ?? 1,
 			request,
 		]);
 		const existing = jobs.get(key);
@@ -163,6 +184,43 @@ export function createMarketBoardRoutes(
 		// A disconnected client may never reach the await after the SSE handshake.
 		void job.result.catch(() => undefined);
 		jobs.set(key, job);
+		return job;
+	}
+
+	function acquireQuantPreview(request: ReturnType<typeof parsePortfolioAiRequest>, principalKey: string) {
+		const key = JSON.stringify([
+			principalKey,
+			quantEnvironment().network,
+			analyzerDeps?.activeExchange ?? getExchangeType(),
+			request.manifestVersion ?? 1,
+			request,
+		]);
+		const existing = previewJobs.get(key);
+		if (existing) {
+			if (existing.waiters >= MAX_SSE_CLIENTS || existing.controller.signal.aborted) return null;
+			existing.waiters++;
+			return existing;
+		}
+		if (activeQuantPreviews >= MAX_CONCURRENT_QUANT_PREVIEWS) return null;
+		activeQuantPreviews++;
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), MAX_QUANT_PREVIEW_MS);
+		const job: QuantPreviewJob = {
+			controller,
+			waiters: 1,
+			result: Promise.resolve().then(() => computeBoardPortfolioQuant(request, {
+				...analyzerDeps,
+				db,
+				principalKey,
+				signal: controller.signal,
+			})).finally(() => {
+				clearTimeout(timeout);
+				if (previewJobs.get(key) === job) previewJobs.delete(key);
+				activeQuantPreviews = Math.max(0, activeQuantPreviews - 1);
+			}),
+		};
+		void job.result.catch(() => undefined);
+		previewJobs.set(key, job);
 		return job;
 	}
 
@@ -301,6 +359,8 @@ export function createMarketBoardRoutes(
 	app.post("/presets", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
 		try {
 			const body = (await readBoundedJson(c)) as Parameters<typeof saveBoardPreset>[1];
 			const presets = await saveBoardPreset(db, body);
@@ -319,6 +379,8 @@ export function createMarketBoardRoutes(
 	app.delete("/presets/:id", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
 		const id = c.req.param("id");
 		try {
 			const presets = await deleteBoardPreset(db, id);
@@ -349,6 +411,56 @@ export function createMarketBoardRoutes(
 			return c.json({ success: true, ...response });
 		} catch {
 			return c.json({ success: false, message: "候选解析失败，请稍后重试" }, 503);
+		}
+	});
+
+	// Pure deterministic quant preview (ZERO LLM calls, $0 cost, matches WRITE_OVERLAY_SKIP_RE `/preview`)
+	app.post("/quant/preview", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		let request: ReturnType<typeof parsePortfolioAiRequest>;
+		try {
+			request = parsePortfolioAiRequest(await readBoundedJson(c));
+		} catch (error) {
+			if (error instanceof PayloadTooLargeError) {
+				return c.json({ success: false, message: "分析请求过大" }, 413);
+			}
+			const message = error instanceof SyntaxError ? "请求体必须为合法 JSON" :
+				error instanceof Error ? error.message : "量化预检参数无效";
+			return c.json({ success: false, message }, 400);
+		}
+		if (c.req.raw.signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
+		const principalKey = derivePrincipalKey(c);
+		const job = acquireQuantPreview(request, principalKey);
+		if (!job) {
+			return c.json({ success: false, message: "纯量化预检并发已达上限，请稍后再试" }, 429);
+		}
+		let detached = false;
+		const releaseWaiter = () => {
+			if (detached) return;
+			detached = true;
+			job.waiters = Math.max(0, job.waiters - 1);
+			if (job.waiters === 0) job.controller.abort();
+		};
+		c.req.raw.signal.addEventListener("abort", releaseWaiter, { once: true });
+		try {
+			const computed = await job.result;
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				contractVersion: 2,
+				quant: computed.quant,
+				durationMs: Math.max(1, Date.now() - computed.startedAt),
+			});
+		} catch (err) {
+			if (c.req.raw.signal.aborted) return c.json({ success: false, message: "请求已取消" }, 400);
+			if (err instanceof SelectionValidationError) {
+				return c.json({ success: false, message: err.message }, err.status as 400 | 409 | 422);
+			}
+			return c.json({ success: false, message: "纯量化预计算失败" }, 500);
+		} finally {
+			c.req.raw.signal.removeEventListener("abort", releaseWaiter);
+			releaseWaiter();
 		}
 	});
 
@@ -442,6 +554,8 @@ export function createMarketBoardRoutes(
 	app.delete("/ai-reports/:id", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
+		const locked = checkConfigWritable(c);
+		if (locked) return locked;
 		const deleted = await deleteSavedPortfolioReport(db, c.req.param("id"));
 		return c.json({ success: true, deleted });
 	});

@@ -35,12 +35,15 @@ import type {
 	CrossExchangeArbRow,
 	DeterministicPortfolioQuantReport,
 	HoldingOverlapItem,
+	LlmFallbackReasonCode,
+	LlmFallbackStage,
 	MarketBoardExchange,
 	MarketBoardRow,
 	MarketBoardScope,
 	PortfolioAiAnalysisMode,
 	PortfolioAiAnalysisReport,
 	PortfolioAiAnalysisRequest,
+	QuantCoverageSummary,
 	QuantSymbolFeaturePack,
 	SelectedVsAnalyzedDiff,
 	SelectionResolveItem,
@@ -111,7 +114,15 @@ let caches = new WeakMap<object, ReportCache>();
 // Respect ongoing transaction-side cooldowns, but never write to them from research.
 let boardRetryAt = 0;
 let boardProvider = "";
-class AnalysisUnavailable extends Error {}
+class AnalysisUnavailable extends Error {
+	readonly code: LlmFallbackReasonCode;
+	readonly stage: LlmFallbackStage;
+	constructor(message: string, code: LlmFallbackReasonCode = "insufficient_samples", stage: LlmFallbackStage = "precheck") {
+		super(message);
+		this.code = code;
+		this.stage = stage;
+	}
+}
 export class SelectionValidationError extends Error {
 	readonly status: number;
 	constructor(message: string, status: 400 | 409 | 422 = 422) {
@@ -121,9 +132,11 @@ export class SelectionValidationError extends Error {
 }
 
 // Detach one abandoned analysis without aborting shared market reads used
-// by other clients. The remaining readers finish under their own timeouts.
+// by other clients. Swallow late rejection on the detached work promise so
+// Node never emits an unhandledRejection after client disconnect.
 async function whileConnected<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return work;
+	work.catch(() => {});
 	let stop!: () => void;
 	const aborted = new Promise<never>((_, reject) => {
 		stop = () => reject(signal.reason);
@@ -135,6 +148,36 @@ async function whileConnected<T>(work: Promise<T>, signal?: AbortSignal): Promis
 	} finally {
 		signal.removeEventListener("abort", stop);
 	}
+}
+
+function buildPortfolioCacheKey(params: {
+	principalKey: string;
+	network: string;
+	modelVersion: string;
+	activeExchange: MarketBoardExchange;
+	request: PortfolioAiAnalysisRequest;
+	holdings: unknown;
+}): string {
+	return createHash("sha256")
+		.update(
+			JSON.stringify({
+				principalKey: params.principalKey,
+				network: params.network,
+				modelVersion: params.modelVersion,
+				scope: params.request.scope,
+				assetClass: params.request.assetClass,
+				manifestVersion: params.request.manifestVersion ?? 1,
+				holdings: params.holdings,
+				activeExchange: params.activeExchange,
+				mode: params.request.mode,
+				selectionIds: params.request.selectionIds ?? null,
+				symbols: params.request.symbols,
+				includeHoldings: params.request.includeHoldings,
+				includeMacro: params.request.includeMacro,
+				customFocus: params.request.customFocus || "",
+			}),
+		)
+		.digest("hex");
 }
 
 export function clearPortfolioAnalysisCache(): void {
@@ -502,7 +545,7 @@ function ensureReportStorage(db: Pick<Client, "execute">) {
 	return init;
 }
 
-async function persistPortfolioReport(db: Pick<Client, "execute">, report: PortfolioAiAnalysisReport): Promise<void> {
+async function persistPortfolioReport(db: Pick<Client, "execute">, report: PortfolioAiAnalysisReport): Promise<boolean> {
 	try {
 		await ensureReportStorage(db);
 		const headline = report.ai?.headline || `${report.symbols.join(" / ")} 量化组合预计算报告`;
@@ -529,8 +572,10 @@ async function persistPortfolioReport(db: Pick<Client, "execute">, report: Portf
 			)`,
 			args: [MAX_SAVED_REPORTS],
 		});
+		return true;
 	} catch (err) {
 		logger.warn("保存组合 AI 报告失败");
+		return false;
 	}
 }
 
@@ -628,10 +673,94 @@ function validateSynthesis(value: unknown, quant: DeterministicPortfolioQuantRep
 	return { ...ai, evidenceIds, pairIdeas: ai.pairIdeas ?? [] };
 }
 
-export async function analyzeBoardPortfolio(
+function classifyValidationFailure(err: unknown): { code: LlmFallbackReasonCode; stage: LlmFallbackStage; message: string } {
+	if (err instanceof z.ZodError) {
+		return { code: "schema_mismatch", stage: "validate", message: "模型输出结构不符合校验规范，已返回量化报告。" };
+	}
+	const msg = err instanceof Error ? err.message : "";
+	if (msg === "模型未返回有效 JSON 结构" || err instanceof SyntaxError) {
+		return { code: "json_parse_error", stage: "parse", message: "模型未返回合法 JSON 结构，已返回量化报告。" };
+	}
+	if (msg === "missing_evidence") {
+		return { code: "evidence_mismatch", stage: "validate", message: "模型引用证据不在本次快照白名单中，已返回量化报告。" };
+	}
+	if (msg === "pair_venue" || msg === "pair_symbol" || msg === "missing_pair_correlation") {
+		return { code: "legs_mismatch", stage: "validate", message: "模型输出的配对/双腿方向与锁定快照不一致，已返回量化报告。" };
+	}
+	if (msg === "allocation_symbol" || msg === "allocation_total" || msg === "inactive_weight") {
+		return { code: "schema_mismatch", stage: "validate", message: "模型权重或标的覆盖未通过校验，已返回量化报告。" };
+	}
+	return { code: "llm_unavailable", stage: "provider", message: "模型不可用或报告未通过校验，已返回量化报告。" };
+}
+
+function buildQuantCoverage(
+	features: QuantSymbolFeaturePack[],
+	correlation: CorrelationMatrixPayload,
+	mode: PortfolioAiAnalysisMode,
+): QuantCoverageSummary {
+	const missingSymbols: Array<{ symbol: string; missingFields: string[] }> = [];
+	const affected = new Set<string>();
+	const blocking: string[] = [];
+
+	for (const f of features) {
+		const missing: string[] = [];
+		if (f.price === null) {
+			missing.push("price");
+			affected.add("price");
+		}
+		if (!f.atr14hPct) {
+			missing.push("atr14hPct");
+			affected.add("volatilityParityWeightPct");
+		}
+		if (mode === "cross_arb" && !f.crossArbSummary) {
+			missing.push("crossArbSummary");
+			affected.add("crossArbSummary");
+		}
+		if (mode === "funding" && (f.fundingRate === null || f.fundingCrowdingZ === null)) {
+			if (f.fundingRate === null) missing.push("fundingRate");
+			if (f.fundingCrowdingZ === null) missing.push("fundingCrowdingZ");
+			affected.add("fundingCrowding");
+		}
+		if (missing.length) missingSymbols.push({ symbol: f.symbol, missingFields: missing });
+	}
+	if (mode === "pair" && !correlation.matrix.some((row, i) => row.some((r, j) => i !== j && r !== null))) {
+		affected.add("correlation");
+		blocking.push("相关性样本不足");
+	}
+	if (missingSymbols.length) {
+		blocking.push(`部分标的缺少必要量化数据（${missingSymbols.map((m) => m.symbol).join(", ")}）`);
+	}
+	return {
+		total: features.length,
+		complete: features.length - missingSymbols.length,
+		missingSymbols,
+		affectedMetrics: [...affected],
+		canRunLlm: blocking.length === 0,
+		blockingReasons: blocking,
+	};
+}
+
+export interface PortfolioQuantComputation {
+	request: PortfolioAiAnalysisRequest;
+	quant: DeterministicPortfolioQuantReport;
+	holdings: Awaited<ReturnType<typeof readBoardHoldings>>;
+	marketDeadline: number;
+	startedAt: number;
+	activeExchange: MarketBoardExchange;
+	principalKey: string;
+	cacheKey: string;
+}
+
+interface InternalQuantOptions {
+	preloadedHoldings?: Awaited<ReturnType<typeof readBoardHoldings>>;
+	precomputedModelVersion?: string;
+}
+
+export async function computeBoardPortfolioQuant(
 	rawRequest: unknown,
 	deps: PortfolioAnalyzerDeps = {},
-): Promise<PortfolioAiAnalysisReport> {
+	internal: InternalQuantOptions = {},
+): Promise<PortfolioQuantComputation> {
 	const request = parsePortfolioAiRequest(rawRequest);
 	const nowFn = deps.now ?? Date.now;
 	const startedAt = nowFn();
@@ -639,48 +768,27 @@ export async function analyzeBoardPortfolio(
 	const primaryVenue: MarketBoardExchange = request.scope === "cross" ? activeExchange : request.scope;
 
 	deps.signal?.throwIfAborted();
-	const holdings = request.includeHoldings ? await whileConnected(
-		readBoardHoldings(deps.db, activeExchange, request.assetClass ?? "crypto_perp"), deps.signal,
-	) : [];
+	const holdings = internal.preloadedHoldings !== undefined
+		? internal.preloadedHoldings
+		: (request.includeHoldings
+			? await whileConnected(readBoardHoldings(deps.db, activeExchange, request.assetClass ?? "crypto_perp"), deps.signal)
+			: []);
 	deps.signal?.throwIfAborted();
 	const activeHoldings = holdings?.slice(0, 12) ?? [];
 	const principalKey = deps.principalKey || "default";
 	const envNetwork = quantEnvironment().network;
-	const modelVersionHint = (await whileConnected(readRuntimeLlmConfig().catch(() => ({ modelName: process.env.AI_MODEL_NAME || "" })), deps.signal)).modelName || "";
-	const owner = deps.db ?? withoutDb;
-	const reportCache: ReportCache = caches.get(owner) ?? new Map();
-	caches.set(owner, reportCache);
+	const modelVersionHint = internal.precomputedModelVersion !== undefined
+		? internal.precomputedModelVersion
+		: ((await whileConnected(readRuntimeLlmConfig().catch(() => ({ modelName: process.env.AI_MODEL_NAME || "" })), deps.signal)).modelName || "");
 	// Preserve exact candidate order, selectionIds/versions, principal, network, model & holdings version.
-	const cacheKey = createHash("sha256")
-		.update(
-			JSON.stringify({
-				principalKey,
-				network: envNetwork,
-				modelVersion: modelVersionHint,
-				scope: request.scope,
-				assetClass: request.assetClass,
-				manifestVersion: request.manifestVersion ?? 1,
-				holdings,
-				activeExchange,
-				mode: request.mode,
-				selectionIds: request.selectionIds ?? null,
-				symbols: request.symbols,
-				includeHoldings: request.includeHoldings,
-				includeMacro: request.includeMacro,
-				customFocus: request.customFocus || "",
-			}),
-		)
-		.digest("hex");
-
-	if (!request.forceRefresh) {
-		const cached = reportCache.get(cacheKey);
-		if (cached && nowFn() >= cached.report.quant.observedAt && nowFn() < cached.expiresAt) {
-			const hit = { ...cached.report, cached: true };
-			deps.onStage?.({ stage: "quant", quant: hit.quant });
-			deps.onStage?.({ stage: "complete", report: hit });
-			return hit;
-		}
-	}
+	const cacheKey = buildPortfolioCacheKey({
+		principalKey,
+		network: envNetwork,
+		modelVersion: modelVersionHint,
+		activeExchange,
+		request,
+		holdings,
+	});
 
 	// Stage 1: Deterministic multi-venue + quant pre-computation
 	const equity = request.assetClass === "us_equity";
@@ -789,8 +897,6 @@ export async function analyzeBoardPortfolio(
 	const candlesBySym = new Map<string, any[]>();
 	const fundingStatsBySym = new Map<string, ReturnType<typeof computeFundingCrowdingStats>>();
 	const candidates = new Map(resolvedSymbols.map(sym => [sym, pickVenueRow(sym)]));
-	// A slow history or macro read can outlive either leg, even when the
-	// selected venue's own ticker is still valid.
 	const quoteDeadline = (row: MarketBoardRow) => Math.min(
 		row.observedAt + MAX_QUOTE_AGE_MS,
 		row.bookAt === undefined ? Infinity : row.bookAt + MAX_QUOTE_AGE_MS,
@@ -804,8 +910,6 @@ export async function analyzeBoardPortfolio(
 		const legs = arb ? [venueRow(arb.longExchange, symbol), venueRow(arb.shortExchange, symbol)] : [];
 		validUntil.set(symbol, Math.min(quoteDeadline(row), ...legs.map(leg => leg ? quoteDeadline(leg) : 0)));
 	}
-	// Holdings always use the active venue's own series. No cross-venue
-	// substitution for missing instruments or similarly named equities.
 	const jobs = new Map<string, MarketBoardRow>();
 	const seriesKey = (row: MarketBoardRow) => row.exchange + ":" + row.symbol;
 	for (const row of candidates.values()) if (row) jobs.set(seriesKey(row), row);
@@ -816,13 +920,14 @@ export async function analyzeBoardPortfolio(
 	const queue = [...jobs.values()];
 	async function loadSeries() {
 		while (queue.length) {
-			deps.signal?.throwIfAborted();
+			if (deps.signal?.aborted) return;
 			const row = queue.shift()!;
 			const sym = row.symbol;
 			const [candles, hist] = await Promise.all([
 				readCandles(row.exchange, sym).catch(() => []),
 				candidates.get(sym) === row ? readFundingHist(row.exchange, sym).catch(() => []) : Promise.resolve([]),
 			]);
+			if (deps.signal?.aborted) return;
 			if (candles.length) candlesBySym.set(seriesKey(row), candles);
 			if (hist.length) fundingStatsBySym.set(sym, computeFundingCrowdingStats(sym, hist));
 		}
@@ -842,9 +947,7 @@ export async function analyzeBoardPortfolio(
 	for (const [sym, rawCandles] of candlesBySym.entries()) {
 		try {
 			byContract.set(sym, correlationSeries(rawCandles, observedAt));
-		} catch {
-			// Skip insufficient or irregular series gracefully
-		}
+		} catch {}
 	}
 
 	const corrSeriesMap = new Map<string, CorrelationSeries>();
@@ -854,7 +957,6 @@ export async function analyzeBoardPortfolio(
 	}
 	const correlation = computeCorrelationMatrix(resolvedSymbols, corrSeriesMap);
 
-	// Assemble per-symbol quant features
 	const rawFeatures: Array<Omit<QuantSymbolFeaturePack, "volatilityParityWeightPct">> = resolvedSymbols.map((sym) => {
 		const row = candidates.get(sym);
 		const rawCandles = row ? candlesBySym.get(seriesKey(row)) ?? [] : [];
@@ -900,6 +1002,13 @@ export async function analyzeBoardPortfolio(
 			}
 			: null;
 
+		const candleSourceScope: QuantSymbolFeaturePack["candleSourceScope"] =
+			!row || !closedHourly.length
+				? "unavailable"
+				: request.scope === "cross"
+					? (arb ? "long_leg_reference_only" : "single_venue_reference")
+					: "exact_single";
+
 		return {
 			symbol: sym,
 			observedAt: row?.observedAt ?? null,
@@ -913,6 +1022,8 @@ export async function analyzeBoardPortfolio(
 			instrumentRef: row?.instrumentRef,
 			longInstrumentRef: arb?.longInstrumentRef,
 			shortInstrumentRef: arb?.shortInstrumentRef,
+			candleSourceVenue: row && closedHourly.length ? row.exchange : null,
+			candleSourceScope,
 			price: row?.price ?? null,
 			priceChange24h: row?.priceChange24h ?? null,
 			priceChange1h: row?.priceChange1h ?? null,
@@ -951,21 +1062,28 @@ export async function analyzeBoardPortfolio(
 		volatilityParityWeightPct: parityWeights.get(f.symbol) ?? 0,
 	}));
 
-	// Holdings overlap check
 	const overlaps: HoldingOverlapItem[] = [];
 	if (request.includeHoldings && activeHoldings.length > 0) {
 		for (const sym of resolvedSymbols) {
+			const candDir: "long" | "short" | "neutral" =
+				request.scope === "cross" ? "neutral" : "neutral";
 			for (const held of activeHoldings) {
 				const heldRow = venueRow(activeExchange, held.symbol);
 				const same = sym === held.symbol && !!heldRow && !!candidates.get(sym);
 				const r = same ? 1 : pearsonSeries(corrSeriesMap.get(sym), heldRow && byContract.get(seriesKey(heldRow)));
 				const highOverlap = same || (r !== null && Math.abs(r) >= CORR_THRESHOLD);
+				const signedOverlap =
+					r !== null && candDir !== "neutral"
+						? Number(((candDir === "long" ? 1 : -1) * (held.side === "long" ? 1 : -1) * r).toFixed(3))
+						: null;
 				overlaps.push({
 					candidateSymbol: sym,
 					heldSymbol: held.symbol,
 					heldSide: held.side,
 					correlation72h: r,
 					highOverlap,
+					candidateDirection: candDir,
+					signedOverlap,
 				});
 			}
 		}
@@ -997,6 +1115,8 @@ export async function analyzeBoardPortfolio(
 		.digest("hex")
 		.slice(0, 16);
 
+	const quantCoverage = buildQuantCoverage(features, correlation, request.mode);
+
 	const quant: DeterministicPortfolioQuantReport = {
 		snapshotId,
 		observedAt,
@@ -1020,8 +1140,56 @@ export async function analyzeBoardPortfolio(
 			newsDirection: latestNews?.direction ?? null,
 		},
 		evidenceIds,
+		quantCoverage,
 		...(selectionAudit ? { selectionAudit } : {}),
 	};
+
+	return { request, quant, holdings, marketDeadline, startedAt, activeExchange, principalKey, cacheKey };
+}
+
+export async function analyzeBoardPortfolio(
+	rawRequest: unknown,
+	deps: PortfolioAnalyzerDeps = {},
+): Promise<PortfolioAiAnalysisReport> {
+	const parsed = parsePortfolioAiRequest(rawRequest);
+	const nowFn = deps.now ?? Date.now;
+	const activeExchange = deps.activeExchange ?? getExchangeType();
+	const principalKey = deps.principalKey || "default";
+	const envNetwork = quantEnvironment().network;
+	const modelVersionHint = (await whileConnected(readRuntimeLlmConfig().catch(() => ({ modelName: process.env.AI_MODEL_NAME || "" })), deps.signal)).modelName || "";
+	const holdings = parsed.includeHoldings ? await whileConnected(
+		readBoardHoldings(deps.db, activeExchange, parsed.assetClass ?? "crypto_perp"), deps.signal,
+	) : [];
+	const owner = deps.db ?? withoutDb;
+	const reportCache: ReportCache = caches.get(owner) ?? new Map();
+	caches.set(owner, reportCache);
+	const preCacheKey = buildPortfolioCacheKey({
+		principalKey,
+		network: envNetwork,
+		modelVersion: modelVersionHint,
+		activeExchange,
+		request: parsed,
+		holdings,
+	});
+
+	if (!parsed.forceRefresh) {
+		const cached = reportCache.get(preCacheKey);
+		if (cached && nowFn() >= cached.report.quant.observedAt && nowFn() < cached.expiresAt) {
+			const hit = { ...cached.report, cached: true };
+			deps.onStage?.({ stage: "quant", quant: hit.quant });
+			deps.onStage?.({ stage: "complete", report: hit });
+			return hit;
+		}
+	}
+
+	const computed = await computeBoardPortfolioQuant(rawRequest, deps, {
+		preloadedHoldings: holdings,
+		precomputedModelVersion: modelVersionHint,
+	});
+	const { request, quant, marketDeadline, startedAt, cacheKey } = computed;
+	const resolvedSymbols = quant.symbols;
+	const features = quant.features;
+	const correlation = quant.correlation;
 
 	// Immediately notify Stage 1 completion so UI can render quant cards + correlation heatmap!
 	deps.onStage?.({ stage: "quant", quant });
@@ -1030,41 +1198,48 @@ export async function analyzeBoardPortfolio(
 	let ai: AiPortfolioSynthesis | null = null;
 	let llmStatus: "ok" | "fallback_quant_only" = "fallback_quant_only";
 	let llmFallbackReason: string | undefined;
+	let llmFallbackCode: LlmFallbackReasonCode | undefined;
+	let llmFallbackStage: LlmFallbackStage | undefined;
+	let llmBilledInvalid = false;
 	let modelUsed: string | null = null;
 	let usage: { inputTokens: number | null; outputTokens: number | null } | null = null;
 
 	const { system, prompt } = buildAnalysisPrompts(quant, request.customFocus);
 
+	let timedOut = false;
 	try {
-		if (request.mode === "pair" && !correlation.matrix.some((row, i) => row.some((r, j) => i !== j && r !== null))) {
-			throw new AnalysisUnavailable("相关性样本不足");
-		}
-		if (features.some(f => f.price === null || !f.atr14hPct ||
-			(request.mode === "cross_arb" && !f.crossArbSummary) ||
-			(request.mode === "funding" && (f.fundingRate === null || f.fundingCrowdingZ === null)))) {
-			throw new AnalysisUnavailable("行情或历史样本不足，已跳过模型分析。");
+		const coverage = quant.quantCoverage;
+		if (coverage && !coverage.canRunLlm) {
+			const msg = coverage.blockingReasons.includes("相关性样本不足") && coverage.missingSymbols.length === 0
+				? "相关性样本不足"
+				: "行情或历史样本不足，已跳过模型分析。";
+			throw new AnalysisUnavailable(msg, "insufficient_samples", "precheck");
 		}
 		const llmConfig = await whileConnected(readRuntimeLlmConfig(), deps.signal);
 		deps.signal?.throwIfAborted();
 		modelUsed = llmConfig.modelName;
 		let provider = "";
 		if (!deps.llmTransport) {
-			if (!llmConfig.apiKey) throw new AnalysisUnavailable("未配置模型，已返回量化报告。");
+			if (!llmConfig.apiKey) throw new AnalysisUnavailable("未配置模型，已返回量化报告。", "model_not_configured", "precheck");
 			provider = createHash("sha256").update(JSON.stringify([llmConfig.baseUrl, llmConfig.apiKey])).digest("hex");
 			if (provider !== boardProvider) {
 				boardProvider = provider;
 				boardRetryAt = 0;
 			}
 			const retryAt = Math.max(boardRetryAt, await whileConnected(inspectProviderRetryAt(llmConfig), deps.signal));
-			if (retryAt > nowFn()) throw new AnalysisUnavailable("模型服务冷却中，已返回量化报告。");
+			if (retryAt > nowFn()) throw new AnalysisUnavailable("模型服务冷却中，已返回量化报告。", "provider_cooldown", "precheck");
 		}
 
-		if (Date.now() >= marketDeadline) throw new AnalysisUnavailable("行情已过期，请刷新后重试。");
+		// Quote freshness is evaluated against wall-clock `Date.now()` because `nowFn()` may be candle-aligned in tests.
+		if (Date.now() >= marketDeadline) throw new AnalysisUnavailable("行情已过期，请刷新后重试。", "quote_expired", "precheck");
 		const controller = new AbortController();
 		deps.signal?.throwIfAborted();
 		const cancel = () => controller.abort();
 		deps.signal?.addEventListener("abort", cancel, { once: true });
-		const timeout = setTimeout(() => controller.abort(), deps.modelTimeoutMs ?? 55_000);
+		const timeout = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, deps.modelTimeoutMs ?? 55_000);
 		let rawText = "";
 		try {
 			if (deps.llmTransport) {
@@ -1095,27 +1270,55 @@ export async function analyzeBoardPortfolio(
 					outputTokens: norm.outputTokens ?? null,
 				};
 			}
-		} catch (err) {
+		} catch (providerErr) {
 			if (!deps.llmTransport && provider === boardProvider && !controller.signal.aborted) {
-				boardRetryAt = Math.max(boardRetryAt, nowFn() + providerFailureDelay(err));
+				boardRetryAt = Math.max(boardRetryAt, nowFn() + providerFailureDelay(providerErr));
 			}
-			throw err;
+			deps.signal?.throwIfAborted();
+			if (timedOut) {
+				throw new AnalysisUnavailable("模型响应超时，已返回量化报告。", "llm_timeout", "provider");
+			}
+			const status = Number((providerErr as any)?.statusCode ?? (providerErr as any)?.status ?? 0);
+			const errTxt = String((providerErr as any)?.message || "").toLowerCase();
+			if (status === 429 || status === 402 || /quota|insufficient.*balance|rate.?limit|budget/.test(errTxt)) {
+				throw new AnalysisUnavailable("模型额度或限流受限，已返回量化报告。", "budget_exceeded", "provider");
+			}
+			throw new AnalysisUnavailable("模型不可用或报告未通过校验，已返回量化报告。", "llm_unavailable", "provider");
 		} finally {
 			deps.signal?.removeEventListener("abort", cancel);
 			clearTimeout(timeout);
 		}
 
-		ai = validateSynthesis(extractJsonObject(rawText), quant);
-		llmStatus = "ok";
+		try {
+			ai = validateSynthesis(extractJsonObject(rawText), quant);
+			llmStatus = "ok";
+		} catch (valErr) {
+			const hasUsage = Boolean(usage && ((usage.inputTokens ?? 0) > 0 || (usage.outputTokens ?? 0) > 0)) || rawText.length > 0;
+			if (hasUsage) llmBilledInvalid = true;
+			const classified = classifyValidationFailure(valErr);
+			throw new AnalysisUnavailable(classified.message, classified.code, classified.stage);
+		}
 	} catch (error) {
 		deps.signal?.throwIfAborted();
-		llmFallbackReason = error instanceof AnalysisUnavailable ? error.message :
-			"模型不可用或报告未通过校验，已返回量化报告。";
+		if (error instanceof AnalysisUnavailable) {
+			llmFallbackReason = error.message;
+			llmFallbackCode = error.code;
+			llmFallbackStage = error.stage;
+		} else if (timedOut) {
+			llmFallbackReason = "模型响应超时，已返回量化报告。";
+			llmFallbackCode = "llm_timeout";
+			llmFallbackStage = "provider";
+		} else {
+			llmFallbackReason = "模型不可用或报告未通过校验，已返回量化报告。";
+			llmFallbackCode = "llm_unavailable";
+			llmFallbackStage = "provider";
+		}
 		ai = null;
 		llmStatus = "fallback_quant_only";
 	}
 
 	deps.signal?.throwIfAborted();
+	let storageFailed = false;
 	const report: PortfolioAiAnalysisReport = {
 		id: `mbar_${randomUUID().slice(0, 12)}`,
 		createdAt: new Date(nowFn()).toISOString(),
@@ -1127,6 +1330,9 @@ export async function analyzeBoardPortfolio(
 		ai,
 		llmStatus,
 		...(llmFallbackReason ? { llmFallbackReason } : {}),
+		...(llmFallbackCode ? { llmFallbackCode } : {}),
+		...(llmFallbackStage ? { llmFallbackStage } : {}),
+		...(llmBilledInvalid ? { llmBilledInvalid: true } : {}),
 		model: modelUsed,
 		durationMs: Math.max(1, nowFn() - startedAt),
 		usage,
@@ -1135,12 +1341,16 @@ export async function analyzeBoardPortfolio(
 	};
 
 	if (deps.db) {
-		await whileConnected(persistPortfolioReport(deps.db, report), deps.signal);
+		const saved = await whileConnected(persistPortfolioReport(deps.db, report), deps.signal);
+		if (!saved) {
+			storageFailed = true;
+			report.storageFailed = true;
+		}
 	}
 	const now = nowFn();
 	for (const [key, value] of reportCache) if (value.expiresAt <= now) reportCache.delete(key);
 	const expiresAt = Math.min(startedAt + CACHE_TTL_MS, now + marketDeadline - Date.now());
-	if (llmStatus === "ok" && holdings !== null && expiresAt > now) {
+	if (llmStatus === "ok" && !storageFailed && computed.holdings !== null && expiresAt > now) {
 		reportCache.delete(cacheKey);
 		if (reportCache.size >= MAX_SAVED_REPORTS) reportCache.delete(reportCache.keys().next().value!);
 		reportCache.set(cacheKey, { expiresAt, report });

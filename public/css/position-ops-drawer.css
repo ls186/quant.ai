@@ -721,6 +721,12 @@ body[data-readonly-mode] .dash-resting-cancel-btn {
     color: #9bf0c2;
 }
 
+.pos-ops-status-msg.is-warn {
+    border-color: rgba(252, 238, 10, 0.55);
+    background: rgba(252, 238, 10, 0.12);
+    color: #fef08a;
+}
+
 .pos-ops-pick-banner {
     display: flex;
     align-items: center;

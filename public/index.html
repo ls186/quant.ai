@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-boards9">
+<html lang="zh-CN" data-asset-version="20261231-boards10">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -32,7 +32,7 @@
     <link rel="stylesheet" href="/css/capital-scaling.css?v=20261214-portfolio-audit2">
     <link rel="stylesheet" href="/css/us-equity-perp.css?v=20261230-signal">
     <link rel="stylesheet" href="/css/config-quick-copilot.css?v=20261219-ui3">
-    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261217-mo1">
+    <link rel="stylesheet" href="/css/position-ops-drawer.css?v=20261231-boards10">
     <link rel="stylesheet" href="/css/manual-open-drawer.css?v=20261217-mo1">
     <link rel="stylesheet" href="/css/trading-chart-kit.css?v=20261218-micro-p4">
     <link rel="stylesheet" href="/css/trading-calendar.css?v=20261218-analytics1">
@@ -938,7 +938,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards9" data-board-script="/js/market-boards.js?v=20261231-boards9">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards10" data-board-script="/js/market-boards.js?v=20261231-boards10">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -963,7 +963,7 @@
                                     </select>
                                     <button type="button" id="mb-pause-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>暂停刷新</button>
                                     <button type="button" id="mb-refresh-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>立即刷新</button>
-                                    <button type="button" id="mb-save-preset-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>＋ 保存自定义榜</button>
+                                    <button type="button" id="mb-save-preset-btn" class="cyber-btn mb-ctrl" data-i18n>＋ 保存自定义榜</button>
                                 </div>
                             </div>
 
@@ -1012,7 +1012,7 @@
                                         <div class="mb-quick-btns">
                                             <button type="button" id="mb-quick-top3" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top3</button>
                                             <button type="button" id="mb-quick-top5" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键选 Top5</button>
-                                            <button type="button" id="mb-quick-pair" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>一键强弱配对</button>
+                                            <button type="button" id="mb-quick-pair" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>选当前榜首尾</button>
                                         </div>
                                     </div>
 
@@ -1085,6 +1085,9 @@
                                         <input type="text" id="mb-ai-custom-focus" class="cyber-input mb-ctrl" data-readonly-exempt="1" maxlength="200" placeholder="可选补充研究视角（如：侧重低回撤回调买点）" aria-label="补充研究视角" />
                                     </div>
 
+                                    <div class="mb-quant-preview-row">
+                                        <button type="button" id="mb-quant-preview-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>纯量化预检（不调模型）</button>
+                                    </div>
                                     <div class="mb-ai-cta-row">
                                         <button type="button" id="mb-ai-run-btn" class="cyber-btn mb-ctrl mb-ai-run-btn" data-readonly-exempt="1" data-i18n>一键 AI 组合分析（只读不下单）</button>
                                         <button type="button" id="mb-ai-force-btn" class="cyber-btn mb-ctrl" data-readonly-exempt="1" title="忽略60秒缓存强制重新推演" aria-label="强制重新推演" data-i18n-attrs data-i18n>重算</button>
@@ -1108,7 +1111,7 @@
                                 </label>
                                 <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
                                     <button type="button" id="mb-preset-save-cancel" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
-                                    <button type="button" id="mb-preset-save-confirm" class="cyber-btn mb-ctrl" data-readonly-exempt="1" data-i18n>保存榜单</button>
+                                    <button type="button" id="mb-preset-save-confirm" class="cyber-btn mb-ctrl" data-i18n>保存榜单</button>
                                 </div>
                             </div>
                         </div>
@@ -4485,8 +4488,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261231-boards9"></script>
-    <script src="/locales/modules-en-US.js?v=20261231-boards9"></script>
+    <script src="/locales/en-US.js?v=20261231-boards10"></script>
+    <script src="/locales/modules-en-US.js?v=20261231-boards10"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>
@@ -5346,12 +5349,12 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261231-boards9"></script>
+    <script src="/js/shared/ui-core.js?v=20261231-boards10"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
-    <script src="/js/shared/trading-chart-kit.js?v=20261219-drawer-live1"></script>
+    <script src="/js/shared/trading-chart-kit.js?v=20261231-boards10"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
     <script src="/js/operational-review.js?v=20261225-polish1"></script>
-    <script src="/js/tabs.js?v=20261231-boards9"></script>
+    <script src="/js/tabs.js?v=20261231-boards10"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
@@ -5379,6 +5382,6 @@
     <script src="/js/dashboard-overview.js?v=20261222-openorders1"></script>
     <script src="/js/ai-decision-workbench.js?v=20261229-audit69"></script>
     <script src="/js/position-ops-drawer.js?v=20261221-native1"></script>
-    <script src="/js/manual-open-drawer.js?v=20261225-polish1"></script>
+    <script src="/js/manual-open-drawer.js?v=20261231-boards10"></script>
 </body>
 </html>

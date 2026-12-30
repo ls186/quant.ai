@@ -314,6 +314,33 @@ export interface PortfolioAiAnalysisRequest {
 	forceRefresh?: boolean;
 }
 
+export type LlmFallbackReasonCode =
+	| "insufficient_samples"
+	| "budget_exceeded"
+	| "quote_expired"
+	| "llm_timeout"
+	| "llm_unavailable"
+	| "json_parse_error"
+	| "schema_mismatch"
+	| "evidence_mismatch"
+	| "legs_mismatch"
+	| "user_cancelled"
+	| "save_failed"
+	| "model_not_configured"
+	| "provider_cooldown"
+	| "quant_only_requested";
+
+export type LlmFallbackStage = "precheck" | "provider" | "parse" | "validate" | "persist" | "quant_only";
+
+export interface QuantCoverageSummary {
+	total: number;
+	complete: number;
+	missingSymbols: Array<{ symbol: string; missingFields: string[] }>;
+	affectedMetrics: string[];
+	canRunLlm: boolean;
+	blockingReasons: string[];
+}
+
 export interface QuantSymbolFeaturePack {
 	observedAt: number | null;
 	assetClass: MarketBoardRow["assetClass"];
@@ -326,6 +353,8 @@ export interface QuantSymbolFeaturePack {
 	instrumentRef?: InstrumentRef;
 	longInstrumentRef?: InstrumentRef;
 	shortInstrumentRef?: InstrumentRef;
+	candleSourceVenue?: MarketBoardExchange | null;
+	candleSourceScope?: "exact_single" | "long_leg_reference_only" | "single_venue_reference" | "unavailable";
 
 	symbol: string;
 	exchange: MarketBoardExchange;
@@ -373,6 +402,8 @@ export interface HoldingOverlapItem {
 	heldSide: "long" | "short";
 	correlation72h: number | null;
 	highOverlap: boolean;
+	candidateDirection?: "long" | "short" | "neutral";
+	signedOverlap?: number | null;
 }
 
 export interface DeterministicPortfolioQuantReport {
@@ -397,6 +428,7 @@ export interface DeterministicPortfolioQuantReport {
 		newsDirection: string | null;
 	};
 	evidenceIds: string[];
+	quantCoverage?: QuantCoverageSummary;
 	selectionAudit?: {
 		manifestVersion: number;
 		legacyReselected: boolean;
@@ -431,6 +463,7 @@ export interface AiPortfolioSynthesis {
 	allocations: AiPortfolioAllocationItem[];
 	pairIdeas: AiPortfolioPairIdea[];
 	evidenceIds: string[];
+	quantCoverage?: QuantCoverageSummary;
 	selectionAudit?: {
 		manifestVersion: number;
 		legacyReselected: boolean;
@@ -449,6 +482,10 @@ export interface PortfolioAiAnalysisReport {
 	ai: AiPortfolioSynthesis | null;
 	llmStatus: "ok" | "fallback_quant_only";
 	llmFallbackReason?: string;
+	llmFallbackCode?: LlmFallbackReasonCode;
+	llmFallbackStage?: LlmFallbackStage;
+	llmBilledInvalid?: boolean;
+	storageFailed?: boolean;
 	model: string | null;
 	durationMs: number;
 	usage: { inputTokens: number | null; outputTokens: number | null } | null;
