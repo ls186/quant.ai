@@ -90,6 +90,7 @@ export const safetySuites = {
     'talyxInspiredHardening.test.ts',
     'usEquityP0P1Hardening.test.ts',
     'marketBoards.test.ts',
+    'arbPaperAndReplay.test.ts',
   ],
   resources: [
     'resourceMonitor.test.ts',

@@ -348,6 +348,11 @@
         manifests: [],
         activeResearchRun: null,
         researchPollTimer: null,
+        paperArbBusy: false,
+        paperArbMode: null, // 'preview' | 'simulate'
+        paperArbPreview: null,
+        paperArbRun: null,
+        paperArbError: '',
     };
 
     function persistPrefs() {
@@ -879,7 +884,16 @@
                 el.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
             }
         }
-        document.querySelectorAll('#tab-boards [data-mb-watch], #tab-boards [data-mb-save-watch], #tab-boards [data-mb-watch-del], #tab-boards [data-mb-register-row-manifest], #tab-boards [data-mb-alert-review], #tab-boards [data-mb-run-forward]').forEach((btn) => {
+        const paperSimBtn = $('mb-paper-simulate-btn');
+        if (paperSimBtn) {
+            paperSimBtn.disabled = locked || state.paperArbBusy;
+            paperSimBtn.title = locked ? t('当前为配置只读态，禁止写入纸面模拟账本（可继续只读预览）') : '';
+        }
+        const paperPrevBtn = $('mb-paper-preview-btn');
+        if (paperPrevBtn) {
+            paperPrevBtn.disabled = state.paperArbBusy;
+        }
+        document.querySelectorAll('#tab-boards [data-mb-watch], #tab-boards [data-mb-save-watch], #tab-boards [data-mb-watch-del], #tab-boards [data-mb-register-row-manifest], #tab-boards [data-mb-alert-review], #tab-boards [data-mb-run-forward], #tab-boards [data-mb-run-replay]').forEach((btn) => {
             btn.disabled = locked;
             btn.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
         });
@@ -1162,6 +1176,7 @@
                         <div style="margin-top:auto; display:flex; gap:6px; flex-wrap:wrap;">
                             <button type="button" class="mb-mini-btn is-secondary" data-mb-register-row-manifest="${esc(rowKey)}" data-row-sel="${esc(row.selectionId || '')}">${esc(t('登记此候选清单'))}</button>
                             ${sentimentVenue ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-load-sentiment="${esc(sentimentVenue)}:${esc(row.symbol)}" data-readonly-exempt="1">${esc(t('查询公开情绪'))}</button>` : ''}
+                            ${state.scope === 'cross' && row.longExchange && row.shortExchange ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-fill-paper="${esc(row.symbol)}" data-paper-long="${esc(row.longExchange)}" data-paper-short="${esc(row.shortExchange)}" data-readonly-exempt="1">${esc(t('带入纸面试算'))}</button>` : ''}
                         </div>
                     </div>
                     <div class="mb-detail-card">
@@ -1243,6 +1258,8 @@
                         <div class="mono text-dim" style="font-size:10.5px;" translate="no">${esc((mf.candidates || []).map((c) => c.symbol).join('/'))} · ${esc(String(mf.createdAt || '').slice(5, 16).replace('T', ' '))}</div>
                         <div class="mb-row-actions">
                             <button type="button" class="mb-mini-btn" data-mb-run-forward="${esc(mf.manifestId)}">${esc(t('前向评估'))}</button>
+                            <button type="button" class="mb-mini-btn is-secondary" data-mb-run-replay="${esc(mf.manifestId)}" data-replay-tier="R1">${esc(t('历史回放 R1'))}</button>
+                            <button type="button" class="mb-mini-btn is-secondary" data-mb-run-replay="${esc(mf.manifestId)}" data-replay-tier="R0">${esc(t('资金费 R0'))}</button>
                             <button type="button" class="mb-mini-btn is-secondary" data-mb-handoff-lab="${esc(mf.manifestId)}" data-readonly-exempt="1">${esc(t('预填实验室'))}</button>
                         </div>
                     </div>
@@ -1277,6 +1294,39 @@
                     <span class="mb-row-tag" data-tone="warn">${esc(t(run.status === 'cancelled' ? '研究任务已取消' : '分析失败，请重试'))}</span>
                 </div>
                 ${run.errorMessage ? `<div class="text-dim" style="font-size:11px;">${esc(t(run.errorMessage))}</div>` : ''}
+            </div>`;
+            return;
+        }
+        const hr = run.historicalReplay;
+        if (hr) {
+            const statusTone = hr.dataStatus === 'complete' ? 'ok' : 'warn';
+            const statusText = hr.dataStatus === 'complete' ? '历史数据完整' : '历史数据存在缺口';
+            const tot = hr.totals || {};
+            const venueRows = (hr.venueMarginAccounts || []).map((v) =>
+                `<div class="mono text-dim" style="font-size:10.5px;">${esc(VENUE_NAME[v.exchange] || v.exchange)}: ${esc(t('期末权益'))} ${esc(v.finalEquityUsdt)} · ${esc(t('最大回撤'))} ${esc(v.maxDrawdownPct)}%${v.liquidationTriggered ? ` · <span style="color:var(--neon-red);">${esc(t('独立账户触发强平线'))}</span>` : ''}</div>`,
+            ).join('');
+            const gapLine = Array.isArray(hr.gaps) && hr.gaps.length
+                ? `<div class="text-dim" style="font-size:10.5px; color:var(--neon-yellow);">${esc(t('数据缺口'))}: ${esc(hr.gaps.slice(0, 3).map((g) => translatePaperReasonCode(g)).join(' · '))}</div>`
+                : '';
+            const sameMsLine = tot.sameMsAmbiguousEventCount > 0
+                ? `<div class="mono text-dim" style="font-size:10.5px;">${esc(t('同毫秒边界区间'))}: [${esc(tot.sameMsConservativeNetPnlUsdt)}, ${esc(tot.sameMsOptimisticNetPnlUsdt)}] USDT</div>`
+                : '';
+            box.innerHTML = `<div class="mb-reg-item">
+                <div class="mb-reg-item-head">
+                    <span style="font-weight:700; font-size:11.5px;">${esc(t('分级历史回放结果（只读禁实盘）'))} · <span class="mono" translate="no">${esc(hr.replayTier)}</span></span>
+                    <span class="mb-row-tag" data-tone="${statusTone}">${esc(t(statusText))}</span>
+                </div>
+                <div class="text-dim" style="font-size:10.5px; line-height:1.45;">${esc(t(hr.tierDisclosure || ''))}</div>
+                <div class="mono text-dim" style="font-size:10.5px;">
+                    ${esc(t('净资金费'))}: ${esc(tot.netFundingUsdt ?? 0)} USDT ·
+                    ${esc(t('价格损益'))}: ${esc(tot.pricePnlUsdt != null ? `${tot.pricePnlUsdt} USDT` : '--')} ·
+                    ${esc(t('回放净收益'))}: ${esc(tot.netTotalPnlUsdt != null ? `${tot.netTotalPnlUsdt} USDT` : '--')}
+                </div>
+                ${sameMsLine}
+                <div class="text-dim" style="font-size:10.5px; font-weight:600;">${esc(t('各交易所独立保证金账户（不共享池）'))}</div>
+                ${venueRows || `<div class="text-dim" style="font-size:10.5px;">--</div>`}
+                ${gapLine}
+                <div class="text-dim" style="font-size:10px;">${esc(t('事后选择偏差提醒：回放仅用于压力与机制情景验证，不可归因于实盘前向收益。'))}</div>
             </div>`;
             return;
         }
@@ -1442,6 +1492,384 @@
         };
         if (window.QuantUI?.ActionGuard?.run) {
             await window.QuantUI.ActionGuard.run({ key: `mb-forward-eval-${manifestId}`, overlay: false }, execTask);
+        } else {
+            await execTask();
+        }
+    }
+
+    async function runHistoricalReplayForManifest(manifestId, tier) {
+        if (isWriteConfigLocked()) {
+            showToast(t('分级历史回放'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        const replayTier = ['R0', 'R1', 'R2', 'R3'].includes(tier) ? tier : 'R1';
+        const execTask = async () => {
+            stopResearchRunPoll();
+            const act = state.activation;
+            const ctrl = new AbortController();
+            state.researchAbort = ctrl;
+            try {
+                const resp = await fetch('/api/board-research/runs', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    signal: ctrl.signal,
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                    body: JSON.stringify({
+                        manifestId,
+                        researchRunType: 'historical_replay',
+                        replayTier,
+                        lookbackDays: 7,
+                    }),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!state.active || state.activation !== act) return;
+                if (!resp.ok || !data.success || !data.run) throw new Error(data.message || `HTTP ${resp.status}`);
+                state.activeResearchRun = data.run;
+                renderResearchRunResult();
+                showToast(t('分级历史回放'), t('已启动独立历史回放任务：{id}', { id: data.run.runId }), 'info');
+
+                const runId = data.run.runId;
+                let consecutiveFailures = 0;
+                const pollOnce = async () => {
+                    if (!state.active || state.activation !== act || state.activeResearchRun?.runId !== runId) {
+                        stopResearchRunPoll();
+                        return;
+                    }
+                    try {
+                        const rResp = await fetch(`/api/board-research/runs/${encodeURIComponent(runId)}`, {
+                            credentials: 'same-origin',
+                            signal: ctrl.signal,
+                            headers: getAuthHeaders(),
+                        });
+                        if (rResp.status === 401 || rResp.status === 403 || rResp.status === 404 || rResp.status >= 500) {
+                            stopResearchRunPoll();
+                            return;
+                        }
+                        const rData = await rResp.json().catch(() => ({}));
+                        if (!state.active || state.activation !== act || state.activeResearchRun?.runId !== runId) {
+                            stopResearchRunPoll();
+                            return;
+                        }
+                        if (rResp.ok && rData.success && rData.run) {
+                            consecutiveFailures = 0;
+                            state.activeResearchRun = rData.run;
+                            renderResearchRunResult();
+                            if (rData.run.status !== 'running') stopResearchRunPoll();
+                        } else if (++consecutiveFailures >= 2) {
+                            stopResearchRunPoll();
+                        }
+                    } catch (err) {
+                        if (err?.name === 'AbortError' || ++consecutiveFailures >= 2) {
+                            stopResearchRunPoll();
+                        }
+                    }
+                };
+                void pollOnce();
+                if (state.active && state.activation === act && state.activeResearchRun?.runId === runId && state.activeResearchRun.status === 'running') {
+                    state.researchPollTimer = setInterval(() => void pollOnce(), 1200);
+                }
+            } catch (err) {
+                if (err?.name === 'AbortError') return;
+                showToast(t('分级历史回放'), t(err.message || '分析失败，请重试'), 'error');
+            }
+        };
+        if (window.QuantUI?.ActionGuard?.run) {
+            await window.QuantUI.ActionGuard.run({ key: `mb-replay-${manifestId}-${replayTier}`, overlay: false }, execTask);
+        } else {
+            await execTask();
+        }
+    }
+
+    function translatePaperReasonCode(code) {
+        const raw = String(code || '');
+        if (!raw) return '';
+        // Strip leading `exchange:symbol:` or `exchange:` tag when present (e.g. `binance:BTC:kline_missing_hours:...`)
+        const parts = raw.split(':');
+        const normalized = parts.length >= 3 && ['binance', 'okx', 'gate'].includes(parts[0])
+            ? parts.slice(2).join(':')
+            : (parts.length >= 2 && ['binance', 'okx', 'gate'].includes(parts[0]) ? parts.slice(1).join(':') : raw);
+        const map = {
+            economic_underlying_mismatch: '经济标的资产不一致',
+            leg_price_scale_mismatch: '双腿标的报价量级不一致（请核对合约乘数与报价单位）',
+            long_crossed_orderbook: '多腿盘口买一卖一交叉异常',
+            short_crossed_orderbook: '空腿盘口买一卖一交叉异常',
+            target_notional_non_positive: '目标名义金额必须为正数',
+            exact_match_excluded_by_min_utilization: '存在零残余精确解，但未达到最低利用率要求',
+            search_budget_exhausted_unproven_feasible: '有界整数搜索达到预算上限，未能证明可行',
+            no_integer_pair_within_residual_and_utilization_limits: '在当前残余与利用率约束下无可行整数解',
+            missing_next_funding_timestamp: '缺少下次资金费结算时间戳',
+            asynchronous_funding_settlement_clocks: '跨所资金费结算时钟不同步',
+            long_insufficient_margin: '多腿所在交易所可用保证金不足',
+            short_insufficient_margin: '空腿所在交易所可用保证金不足',
+            long_insufficient_depth_within_limit: '多腿保护限价内盘口深度不足',
+            short_insufficient_depth_within_limit: '空腿保护限价内盘口深度不足',
+            long_risk_tier_limit_exceeded: '多腿超出风险档位上限',
+            short_risk_tier_limit_exceeded: '空腿超出风险档位上限',
+            long_orderbook_empty: '多腿公开盘口为空',
+            short_orderbook_empty: '空腿公开盘口为空',
+            long_min_exceeds_max_feasible_steps: '多腿最小下单步数超出可行上限',
+            short_min_exceeds_max_feasible_steps: '空腿最小下单步数超出可行上限',
+            long_non_linear_or_non_usdt: '多腿非 USDT 线性永续合约',
+            short_non_linear_or_non_usdt: '空腿非 USDT 线性永续合约',
+            long_invalid_contract_precision: '多腿合约精度规则无效',
+            short_invalid_contract_precision: '空腿合约精度规则无效',
+            long_leverage_invalid_or_exceeds_tier: '多腿杠杆超出风险档上限',
+            short_leverage_invalid_or_exceeds_tier: '空腿杠杆超出风险档上限',
+            long_protective_limit_non_positive: '多腿保护限价取整后非正',
+            short_protective_limit_non_positive: '空腿保护限价取整后非正',
+            r3_no_actual_order_bill_records: '缺少实际成交/资金账单记录',
+            kline_duplicate_conflict: '小时 K 线存在重复冲突记录',
+            kline_clock_reversal: '小时 K 线响应存在时钟倒退',
+            funding_clock_reversal: '资金费率响应存在时钟倒退',
+            no_replayable_legs_in_manifest: '清单中无可供历史回放的加密永续候选',
+        };
+        if (map[normalized]) return t(map[normalized]);
+        if (normalized.startsWith('long_contract_not_trading:') || normalized.startsWith('short_contract_not_trading:')) {
+            return t('目标合约当前非正常交易状态');
+        }
+        if (normalized.startsWith('estimated_depth_ladder_from_public_top_of_book:')) {
+            return t('使用公开一档推演保守深度（非实时 L2 盘口）');
+        }
+        if (normalized.startsWith('inferred_contract_spec_not_live_metadata:')) {
+            return t('合约规格由公开行情推演，非实时交易规则元数据');
+        }
+        if (normalized.startsWith('missing_top_of_book_fallback_to_last_price:')) {
+            return t('缺少买一卖一报价，回退至最新成交价估算');
+        }
+        if (normalized.startsWith('missing_public_quote:')) {
+            return t('公开行情缺少该标的报价');
+        }
+        if (normalized.startsWith('stale_public_quote:')) {
+            return t('公开报价已过期');
+        }
+        if (normalized.includes('okx_exceeds_80d')) {
+            return t('OKX 历史资金费超出 80 天核验边界');
+        }
+        if (normalized.includes('empty_funding_history_not_proof') || normalized.includes('empty_kline_history_not_proof')) {
+            return t('历史序列为空，不能作为完整历史证明');
+        }
+        if (normalized.includes('research_budget_exhausted') || normalized.includes('exchange_spare_quota_exhausted') || normalized.includes('exchange_rate_limit_cooldown')) {
+            return t('研究历史拉取配额已耗尽或接口限频冷却中');
+        }
+        if (normalized.startsWith('kline_missing_hours:') || normalized.startsWith('kline_leading_gap:') || normalized.startsWith('kline_trailing_gap:') || normalized.startsWith('kline_empty_page:')) {
+            return t('小时 K 线历史存在缺失时段');
+        }
+        if (normalized.startsWith('funding_internal_gap:') || normalized.startsWith('funding_leading_uncovered:') || normalized.startsWith('funding_trailing_uncovered:')) {
+            return t('历史资金费率存在缺失结算周期');
+        }
+        if (normalized.startsWith('insufficient_1h_candles:')) {
+            return t('小时 K 线样本不足，无法核算价格损益');
+        }
+        if (normalized.startsWith('missing_r2_quote_depth_archive:')) {
+            return t('缺少带时间戳的双腿盘口深度档案');
+        }
+        if (normalized.startsWith('us_equity_funding_replay_unsupported:')) {
+            return t('美股永续暂不支持加密资金费率历史回放');
+        }
+        if (normalized.startsWith('missing_candidate_exchange:') || normalized.startsWith('missing_cross_leg_exchange:')) {
+            return t('候选缺少明确的交易所标识');
+        }
+        if (normalized.startsWith('funding_fetch_error:') || normalized.startsWith('kline_fetch_error:')) {
+            return t('历史数据拉取异常或受限');
+        }
+        return t('存在未覆盖数据缺口或约束限制');
+    }
+
+    function readPaperArbFormPayload() {
+        const sym = normalizeSymbol($('mb-paper-symbol')?.value || 'BTC') || 'BTC';
+        const longExchange = $('mb-paper-long-ex')?.value || 'binance';
+        const shortExchange = $('mb-paper-short-ex')?.value || 'okx';
+        const targetNotionalUsdt = Number($('mb-paper-notional')?.value || 1000);
+        const slippageBps = Number($('mb-paper-slippage')?.value || 15);
+        const maxRelativeResidualPct = Number($('mb-paper-max-rel')?.value || 1);
+        const longAvailableBalanceUsdt = Number($('mb-paper-long-bal')?.value || 2000);
+        const shortAvailableBalanceUsdt = Number($('mb-paper-short-bal')?.value || 2000);
+        const seed = Number($('mb-paper-seed')?.value || 42);
+        return {
+            symbol: sym,
+            longExchange,
+            shortExchange,
+            targetNotionalUsdt,
+            slippageBps,
+            maxRelativeResidualPct,
+            longAvailableBalanceUsdt,
+            shortAvailableBalanceUsdt,
+            seed,
+        };
+    }
+
+    function renderPaperArbResult() {
+        const box = $('mb-paper-arb-result');
+        if (!box) return;
+        if (state.paperArbBusy) {
+            box.innerHTML = `<div class="mb-reg-item"><span class="text-dim">${esc(t('正在执行纸面套利试算…'))}</span></div>`;
+            return;
+        }
+        if (state.paperArbError) {
+            box.innerHTML = `<div class="mb-reg-item"><span style="color:var(--neon-red);">${esc(t(state.paperArbError))}</span></div>`;
+            return;
+        }
+        const run = state.paperArbMode === 'simulate' ? state.paperArbRun : null;
+        const preview = state.paperArbMode === 'preview' ? state.paperArbPreview : null;
+        const alignment = run ? run.alignment : preview?.alignment;
+        if (!alignment) {
+            box.innerHTML = '';
+            return;
+        }
+        const statusMeta = {
+            feasible_exact: { text: '零残余精确对齐', tone: 'ok' },
+            feasible_bounded: { text: '有界整数对齐', tone: 'ok' },
+            infeasible: { text: '当前约束不可行', tone: 'danger' },
+            unproven_feasible: { text: '预算耗尽未证明可行', tone: 'warn' },
+        }[alignment.status] || { text: '待试算', tone: 'warn' };
+
+        const outcomeMeta = run ? ({
+            HEDGED_PAPER_ACTIVE: { text: '纸面对冲生效', tone: 'ok' },
+            IMBALANCED_PAPER: { text: '纸面成交失衡', tone: 'danger' },
+            CANCELLED_ZERO_FILL: { text: '保护限价零成交', tone: 'warn' },
+            REJECTED_INFEASIBLE: { text: '试算不可行未提交', tone: 'danger' },
+        }[run.outcome] || { text: '已完成', tone: 'warn' }) : null;
+
+        const legsHtml = alignment.longLeg && alignment.shortLeg ? `
+            <div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('做多腿'))} (${esc(VENUE_NAME[alignment.longLeg.exchange] || alignment.longLeg.exchange)}):
+                ${esc(alignment.longLeg.nativeQty)} ${esc(t(alignment.longLeg.nativeUnit === 'contract' ? '张' : '币'))}
+                (<span translate="no">${esc(alignment.longLeg.baseQty)} ${esc(alignment.economicSymbol)}</span>) ·
+                ${esc(t('保护买限价'))} ${esc(alignment.longLeg.protectiveLimitPrice)} ·
+                ${esc(t('保证金占用'))} ${esc(alignment.longLeg.marginUtilizationPct)}%
+            </div>
+            <div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('做空腿'))} (${esc(VENUE_NAME[alignment.shortLeg.exchange] || alignment.shortLeg.exchange)}):
+                ${esc(alignment.shortLeg.nativeQty)} ${esc(t(alignment.shortLeg.nativeUnit === 'contract' ? '张' : '币'))}
+                (<span translate="no">${esc(alignment.shortLeg.baseQty)} ${esc(alignment.economicSymbol)}</span>) ·
+                ${esc(t('保护卖底价'))} ${esc(alignment.shortLeg.protectiveLimitPrice)} ·
+                ${esc(t('保守预算价'))} ${esc(alignment.shortLeg.budgetPrice)} ·
+                ${esc(t('保证金占用'))} ${esc(alignment.shortLeg.marginUtilizationPct)}%
+            </div>
+            <div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('相对残余'))}: ${esc(alignment.worstCase?.relativeResidualPct ?? 0)}% ·
+                ${esc(t('绝对残余'))}: ${esc(alignment.worstCase?.absoluteResidualUsdt ?? 0)} USDT ·
+                ${esc(t('最坏单边裸露'))}: ${esc(alignment.worstCase?.worstSingleLegNakedUsdt ?? 0)} USDT
+            </div>
+        ` : `<div class="text-dim" style="font-size:11px; color:var(--neon-yellow);">${esc((alignment.blockingReasons || []).map((r) => translatePaperReasonCode(r)).join(' · '))}</div>`;
+
+        const simHtml = run ? `
+            <div class="mb-reg-item" style="background:rgba(0,243,255,0.06); border-color:rgba(0,243,255,0.28);">
+                <div class="mb-reg-item-head">
+                    <span class="mono" style="font-size:11px;" translate="no">${esc(run.runId)} · seed=${esc(run.seed)}</span>
+                    <span class="mb-row-tag" data-tone="${outcomeMeta.tone}">${esc(t(outcomeMeta.text))}</span>
+                </div>
+                ${run.longFill && run.shortFill ? `
+                <div class="mono text-dim" style="font-size:10.5px;">
+                    ${esc(t('多腿成交'))}: ${esc(Math.round(run.longFill.fillRatio * 100))}% (${esc(run.longFill.latencyMs)}ms) ·
+                    ${esc(t('空腿成交'))}: ${esc(Math.round(run.shortFill.fillRatio * 100))}% (${esc(run.shortFill.latencyMs)}ms)
+                </div>
+                <div class="mono text-dim" style="font-size:10.5px;">
+                    ${esc(t('模拟手续费'))}: ${esc(run.totalFeeUsdt)} USDT ·
+                    ${esc(t('成交后净失衡'))}: ${esc(run.netImbalanceUsdt)} USDT
+                </div>` : ''}
+            </div>
+        ` : '';
+
+        const scenarios = (run ? run.riskScenarios : preview?.riskScenarios) || [];
+        const scenHtml = scenarios.length ? `
+            <div class="text-dim" style="font-size:10.5px; font-weight:700; margin-top:2px;">${esc(t('四类极端风险情景说明'))}</div>
+            <div class="mb-paper-scenarios">
+                ${scenarios.map((sc) => `<div class="mb-paper-scenario-card" data-sev="${esc(sc.severity)}">
+                    <div style="font-weight:700;">${esc(t(sc.title))}</div>
+                    <div class="mono text-dim" style="font-size:10px;">${esc(t('裸露'))}: ${esc(sc.nakedExposureUsdt)} USDT · ${esc(t('应急平仓估费'))}: ${esc(sc.estimatedEmergencyExitCostUsdt)} USDT</div>
+                    <div class="text-dim" style="font-size:10px; line-height:1.35;">${esc(t(sc.recommendedAction))}</div>
+                </div>`).join('')}
+            </div>
+        ` : '';
+
+        const gaps = (run ? run.dataGaps : preview?.dataGaps) || [];
+        const gapsHtml = gaps.length
+            ? `<div class="text-dim" style="font-size:10px;">${esc(t('数据披露'))}: ${esc(gaps.slice(0, 3).map((g) => translatePaperReasonCode(g)).join(' · '))}</div>`
+            : '';
+
+        box.innerHTML = `<div class="mb-reg-item">
+            <div class="mb-reg-item-head">
+                <span style="font-weight:700; font-size:11.5px;">${esc(t('纸面对齐结果（不可提交实盘）'))}</span>
+                <span class="mb-row-tag" data-tone="${statusMeta.tone}">${esc(t(statusMeta.text))}</span>
+            </div>
+            ${legsHtml}
+            ${simHtml}
+            ${scenHtml}
+            ${gapsHtml}
+        </div>`;
+    }
+
+    async function runPaperArbPreview() {
+        if (state.paperArbBusy) return;
+        const execTask = async () => {
+            const payload = readPaperArbFormPayload();
+            delete payload.seed;
+            state.paperArbBusy = true;
+            state.paperArbError = '';
+            syncWriteGating();
+            renderPaperArbResult();
+            try {
+                const resp = await fetch('/api/arb-paper/preview', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                    body: JSON.stringify(payload),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok || !data.success || !data.data) throw new Error(data.message || `HTTP ${resp.status}`);
+                state.paperArbMode = 'preview';
+                state.paperArbPreview = data.data;
+                state.paperArbRun = null;
+            } catch (err) {
+                state.paperArbError = err?.message || '纸面套利试算失败';
+            } finally {
+                state.paperArbBusy = false;
+                syncWriteGating();
+                renderPaperArbResult();
+            }
+        };
+        if (window.QuantUI?.ActionGuard?.run) {
+            await window.QuantUI.ActionGuard.run({ key: 'mb-paper-arb', overlay: false }, execTask);
+        } else {
+            await execTask();
+        }
+    }
+
+    async function runPaperArbSimulate() {
+        if (state.paperArbBusy) return;
+        if (isWriteConfigLocked()) {
+            showToast(t('纸面跨所套利试算（无实盘权限）'), t('当前为配置只读态，禁止写入纸面模拟账本（可继续只读预览）'), 'warning');
+            return;
+        }
+        const execTask = async () => {
+            const payload = readPaperArbFormPayload();
+            state.paperArbBusy = true;
+            state.paperArbError = '';
+            syncWriteGating();
+            renderPaperArbResult();
+            try {
+                const resp = await fetch('/api/arb-paper/simulate', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                    body: JSON.stringify(payload),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok || !data.success || !data.data) throw new Error(data.message || `HTTP ${resp.status}`);
+                state.paperArbMode = 'simulate';
+                state.paperArbRun = data.data;
+                showToast(t('纸面模拟撮合'), `${data.data.economicSymbol} · ${data.data.runId}`, 'info');
+            } catch (err) {
+                state.paperArbError = err?.message || '纸面撮合模拟失败';
+            } finally {
+                state.paperArbBusy = false;
+                syncWriteGating();
+                renderPaperArbResult();
+            }
+        };
+        if (window.QuantUI?.ActionGuard?.run) {
+            await window.QuantUI.ActionGuard.run({ key: 'mb-paper-arb', overlay: false }, execTask);
         } else {
             await execTask();
         }
@@ -3614,6 +4042,24 @@
                 void runForwardEvalForManifest(fwdBtn.dataset.mbRunForward || '');
                 return;
             }
+            const replayBtn = e.target.closest('[data-mb-run-replay]');
+            if (replayBtn) {
+                void runHistoricalReplayForManifest(replayBtn.dataset.mbRunReplay || '', replayBtn.dataset.replayTier || 'R1');
+                return;
+            }
+            const fillPaperBtn = e.target.closest('[data-mb-fill-paper]');
+            if (fillPaperBtn) {
+                const sym = fillPaperBtn.dataset.mbFillPaper || 'BTC';
+                const lx = fillPaperBtn.dataset.paperLong || 'binance';
+                const sx = fillPaperBtn.dataset.paperShort || 'okx';
+                if ($('mb-paper-symbol')) $('mb-paper-symbol').value = sym;
+                if ($('mb-paper-long-ex')) $('mb-paper-long-ex').value = lx;
+                if ($('mb-paper-short-ex')) $('mb-paper-short-ex').value = sx;
+                const det = $('mb-paper-arb-section');
+                if (det) det.open = true;
+                void runPaperArbPreview();
+                return;
+            }
             const handoffBtn = e.target.closest('[data-mb-handoff-lab]');
             if (handoffBtn) {
                 handoffManifestToLab(handoffBtn.dataset.mbHandoffLab || '');
@@ -3676,6 +4122,8 @@
         $('mb-quant-preview-btn')?.addEventListener('click', () => void runQuantOnlyPreview());
         $('mb-ai-run-btn')?.addEventListener('click', () => void runAiPortfolioAnalysis(false));
         $('mb-ai-force-btn')?.addEventListener('click', () => void runAiPortfolioAnalysis(true));
+        $('mb-paper-preview-btn')?.addEventListener('click', () => void runPaperArbPreview());
+        $('mb-paper-simulate-btn')?.addEventListener('click', () => void runPaperArbSimulate());
 
         // Load saved report from history
         $('mb-ai-history-select')?.addEventListener('change', async (e) => {
@@ -3719,6 +4167,7 @@
             renderHistorySelect();
             renderAiReport();
             renderRegistryPanel();
+            renderPaperArbResult();
             if ($('mb-preset-modal')?.classList.contains('show')) {
                 syncPresetModalFormulaUI();
                 renderPresetPreviewBox();

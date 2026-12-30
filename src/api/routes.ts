@@ -19,6 +19,7 @@ import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloa
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { createMarketBoardRoutes } from "./marketBoardRoutes";
 import { createBoardResearchRoutes } from "./boardResearchRoutes";
+import { createArbPaperRoutes } from "./arbPaperRoutes";
 import { unifiedLabMutex } from "../services/labMutex";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
@@ -13449,6 +13450,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		runDeps: {
 			extraBusy: isAnyHeavyLabBusy,
 		},
+	}));
+	app.route('/api/arb-paper', createArbPaperRoutes(c => {
+		const auth = requireDashboardAuth(c);
+		return auth.ok ? undefined : auth.response;
+	}, {
+		resolvePrincipalKey: resolveStableBoardPrincipal,
 	}));
 
 	app.get("/api/backtest/intelligent", async (c) => {

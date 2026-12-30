@@ -3,6 +3,14 @@ import type { Client } from "@libsql/client";
 import { unifiedLabMutex } from "../labMutex";
 import { computeCrossLegScenarioAccounting } from "./curatedEngine";
 import { evaluateDirectedPair } from "./boardEngine";
+import {
+	type ActualExecutionRecord,
+	executeManifestHistoricalReplay,
+	type HistoricalQuoteDepthFrame,
+	type HistoricalReplayResult,
+	type HistoricalReplayTier,
+	type PublicJsonFetcher,
+} from "./historicalReplay";
 import { fetchAllVenuesBoardSnapshots, fetchVenueBoardSnapshot, MAX_QUOTE_AGE_MS } from "./publicFeeds";
 import { ensureBoardResearchStorage, getResearchManifest } from "./researchRegistry";
 import type {
@@ -219,6 +227,10 @@ export interface RunExecutionDeps {
 		allVenues?: Awaited<ReturnType<typeof fetchAllVenuesBoardSnapshots>> | null;
 		singleSnap?: Awaited<ReturnType<typeof fetchVenueBoardSnapshot>> | null;
 	}>;
+	/** Optional injected public JSON fetcher & budget gate for tiered historical replay tests. */
+	replayFetcher?: PublicJsonFetcher;
+	replayReserveBudget?: (ex: "binance" | "okx" | "gate", weight: number) => boolean;
+	replayUseWorker?: boolean;
 }
 
 interface ActiveRunControl {
@@ -244,12 +256,21 @@ export async function executeBoardResearchRun(
 		horizonsMinutes?: number[];
 		cooldownMinutes?: number;
 		extraSlippageBps?: number;
+		replayTier?: HistoricalReplayTier;
+		lookbackDays?: number;
+		notionalPerLegUsdt?: number;
+		initialBalancePerVenueUsdt?: number;
+		maintenanceMarginRate?: number;
+		feeBpsPerLeg?: number;
+		stressShockBps?: number;
+		actualRecords?: ActualExecutionRecord[];
+		quoteDepthBySymbol?: Record<string, HistoricalQuoteDepthFrame[]>;
 	},
 	deps: RunExecutionDeps = {},
 ): Promise<{ run: BoardResearchRun; done: Promise<BoardResearchRun> }> {
 	await ensureResearchRunStorage(db);
 
-	const allowedTypes = new Set<BoardResearchRunType>(["forward_eval", "scenario_snapshot"]);
+	const allowedTypes = new Set<BoardResearchRunType>(["forward_eval", "scenario_snapshot", "historical_replay"]);
 	if (!allowedTypes.has(params.researchRunType)) {
 		throw new ResearchRunError("不支持的研究任务类型", 400);
 	}
@@ -260,6 +281,12 @@ export async function executeBoardResearchRun(
 	}
 	if (!manifest.candidates.length) {
 		throw new ResearchRunError("研究清单为空，拒绝启动研究任务", 400);
+	}
+	if (params.researchRunType === "historical_replay") {
+		const precheck = validateWeightedManifestPool(manifest);
+		if (precheck.active.length === 0) {
+			throw new ResearchRunError("有效研究候选池为空（全部为观察/回避或零权重），拒绝启动历史回放", 422);
+		}
 	}
 
 	const runId = `brr_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
@@ -282,7 +309,20 @@ export async function executeBoardResearchRun(
 		const cooldownMinutes = Math.max(1, Math.min(1440, Math.floor(Number(params.cooldownMinutes ?? 30) || 30)));
 		const extraSlippageBps = Math.max(0, Math.min(200, Number(params.extraSlippageBps ?? manifest.costAssumptions.slippageBps) || 0));
 
-		const runParams = { horizonsMinutes: horizons, cooldownMinutes, extraSlippageBps };
+		const runParams: BoardResearchRun["params"] = {
+			horizonsMinutes: horizons,
+			cooldownMinutes,
+			extraSlippageBps,
+			...(params.researchRunType === "historical_replay"
+				? {
+					replayTier: params.replayTier && ["R0", "R1", "R2", "R3"].includes(params.replayTier) ? params.replayTier : "R1",
+					lookbackDays: Math.max(1, Math.min(90, Math.floor(Number(params.lookbackDays ?? 7) || 7))),
+					notionalPerLegUsdt: Math.max(10, Math.min(500_000, Number(params.notionalPerLegUsdt ?? manifest.costAssumptions.referenceNotionalUsdt ?? 1000) || 1000)),
+					initialBalancePerVenueUsdt: Math.max(50, Math.min(10_000_000, Number(params.initialBalancePerVenueUsdt ?? 2000) || 2000)),
+					stressShockBps: Math.max(10, Math.min(2000, Number(params.stressShockBps ?? 150) || 150)),
+				}
+				: {}),
+		};
 		const initialRun: BoardResearchRun = {
 			runId,
 			manifestId: manifest.manifestId,
@@ -296,6 +336,7 @@ export async function executeBoardResearchRun(
 			cancelledAt: null,
 			params: runParams,
 			result: null,
+			historicalReplay: null,
 			errorMessage: null,
 		};
 
@@ -326,6 +367,64 @@ export async function executeBoardResearchRun(
 			try {
 				const evaluatedAt = nowFn();
 				if (controller.signal.aborted) throw new Error("cancelled");
+
+				// Branch A: Tiered Historical Replay (M3.1b — R0/R1/R2/R3 in isolated worker_threads)
+				if (params.researchRunType === "historical_replay") {
+					const weights = validateWeightedManifestPool(manifest);
+					const replayResult: HistoricalReplayResult = await executeManifestHistoricalReplay(
+						manifest,
+						{
+							active: weights.active,
+							weightsAudit: {
+								longWeightPct: weights.longWeightPct,
+								shortWeightPct: weights.shortWeightPct,
+								grossWeightPct: weights.grossWeightPct,
+								netExposurePct: weights.netExposurePct,
+								cashPct: weights.cashPct,
+								overAllocated: weights.overAllocated,
+								excludedItems: weights.excluded,
+							},
+						},
+						{
+							tier: runParams.replayTier ?? "R1",
+							lookbackDays: runParams.lookbackDays ?? 7,
+							notionalPerLegUsdt: runParams.notionalPerLegUsdt,
+							initialBalancePerVenueUsdt: runParams.initialBalancePerVenueUsdt,
+							maintenanceMarginRate: params.maintenanceMarginRate,
+							feeBpsPerLeg: params.feeBpsPerLeg ?? manifest.costAssumptions.feeBpsPerLeg,
+							stressShockBps: runParams.stressShockBps ?? 150,
+							actualRecords: params.actualRecords,
+							quoteDepthBySymbol: params.quoteDepthBySymbol,
+							nowMs: evaluatedAt,
+							signal: controller.signal,
+							fetcher: deps.replayFetcher,
+							reserveBudget: deps.replayReserveBudget,
+							useWorker: deps.replayUseWorker,
+						},
+					);
+					if (controller.signal.aborted) throw new Error("cancelled");
+
+					const completedAt = new Date(nowFn()).toISOString();
+					const wrappedPayload = { kind: "historical_replay", historicalReplay: replayResult };
+					const updateRes = await db.execute({
+						sql: `UPDATE board_research_runs
+							SET status = 'completed', completed_at = ?, result_json = ?
+							WHERE run_id = ? AND principal_key = ? AND status = 'running'`,
+						args: [completedAt, JSON.stringify(wrappedPayload), runId, params.principalKey],
+					});
+					if (!updateRes.rowsAffected) {
+						const latest = await getBoardResearchRun(db, params.principalKey, runId);
+						return latest ?? { ...initialRun, status: "cancelled", cancelledAt: completedAt, errorMessage: "任务已取消或超时" };
+					}
+					await db.execute({
+						sql: `DELETE FROM board_research_runs
+							WHERE principal_key = ? AND run_id NOT IN (
+								SELECT run_id FROM board_research_runs WHERE principal_key = ? ORDER BY created_at DESC LIMIT ?
+							)`,
+						args: [params.principalKey, params.principalKey, MAX_RESEARCH_RUNS_PER_PRINCIPAL],
+					});
+					return { ...initialRun, status: "completed", completedAt, result: null, historicalReplay: replayResult };
+				}
 
 				// Fetch live/injected evaluation quotes with cooperative AbortSignal racing
 				let allVenues: Awaited<ReturnType<typeof fetchAllVenuesBoardSnapshots>> | null = null;
@@ -991,6 +1090,8 @@ export async function listBoardResearchRuns(
 }
 
 function hydrateResearchRunRow(row: Record<string, unknown>): BoardResearchRun {
+	const parsedResult = row.result_json != null ? safeParseJson<Record<string, unknown> | null>(row.result_json, null) : null;
+	const isHistorical = parsedResult && parsedResult.kind === "historical_replay" && "historicalReplay" in parsedResult;
 	return {
 		runId: String(row.run_id),
 		manifestId: String(row.manifest_id),
@@ -1007,7 +1108,8 @@ function hydrateResearchRunRow(row: Record<string, unknown>): BoardResearchRun {
 			cooldownMinutes: 30,
 			extraSlippageBps: 0,
 		}),
-		result: row.result_json != null ? safeParseJson<ForwardEvaluationSummary | null>(row.result_json, null) : null,
+		result: isHistorical ? null : (parsedResult as ForwardEvaluationSummary | null),
+		historicalReplay: isHistorical ? parsedResult.historicalReplay : null,
 		errorMessage: row.error_message != null ? String(row.error_message) : null,
 	};
 }

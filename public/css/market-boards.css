@@ -1633,3 +1633,68 @@
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
     gap: 8px;
 }
+
+/* Batch 06 Paper Arbitrage Workbench & Tiered Replay Styles */
+.mb-paper-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr));
+    gap: 8px;
+    align-items: stretch;
+}
+
+.mb-paper-grid .cfg-item {
+    justify-content: space-between;
+}
+
+.mb-paper-grid .cfg-item span {
+    font-size: 11px;
+    color: var(--text-dim);
+}
+
+.mb-paper-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.mb-paper-actions .cyber-btn.mb-ctrl {
+    flex: 1 1 130px;
+    min-width: 0;
+    margin: 0;
+}
+
+.mb-paper-scenarios {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.mb-paper-scenario-card {
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(6, 12, 24, 0.72);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.mb-paper-scenario-card[data-sev="critical"] {
+    border-color: rgba(255, 42, 42, 0.36);
+}
+
+.mb-paper-scenario-card[data-sev="high"] {
+    border-color: rgba(252, 238, 10, 0.34);
+}
+
+@media (max-width: 600px) {
+    .mb-paper-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .mb-paper-actions .cyber-btn.mb-ctrl {
+        min-height: 44px;
+    }
+}

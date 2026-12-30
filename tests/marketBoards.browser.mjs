@@ -305,7 +305,116 @@ try {
       });
     }
     if (url.pathname === '/api/board-research/runs' && req.method() === 'POST') {
+      const b = req.postDataJSON();
+      if (b?.researchRunType === 'historical_replay') {
+        return route.fulfill({ status: 202, json: { success: true, run: { runId: 'brr_replay_001', manifestId: b.manifestId || 'mf_mock_001', researchRunType: 'historical_replay', status: 'running', canApplyToLive: false } } });
+      }
       return route.fulfill({ status: 202, json: { success: true, run: { runId: 'brr_mock_001', manifestId: 'mf_mock_001', researchRunType: 'forward_eval', status: 'running', canApplyToLive: false } } });
+    }
+    if (url.pathname === '/api/board-research/runs/brr_replay_001' && req.method() === 'GET') {
+      return route.fulfill({
+        json: {
+          success: true,
+          run: {
+            runId: 'brr_replay_001',
+            manifestId: 'mf_mock_001',
+            researchRunType: 'historical_replay',
+            status: 'completed',
+            canApplyToLive: false,
+            result: null,
+            historicalReplay: {
+              replayTier: 'R1',
+              tierDisclosure: 'R1 价格情景回放：R0 叠加同周期小时 K 线、独立各所保证金账户与压力冲击区间；小时 K 无法证明盘中次序、精确强平或盘口队列成交。',
+              dataStatus: 'complete',
+              executedInWorker: true,
+              sharedMarginPoolUsed: false,
+              venueMarginAccounts: [
+                { exchange: 'okx', initialBalanceUsdt: 2000, finalEquityUsdt: 2018.4, maxDrawdownPct: 1.2, liquidationTriggered: false },
+                { exchange: 'binance', initialBalanceUsdt: 2000, finalEquityUsdt: 1994.2, maxDrawdownPct: 2.1, liquidationTriggered: false },
+              ],
+              totals: { netFundingUsdt: 16.5, pricePnlUsdt: -1.9, feesUsdt: 2.0, netTotalPnlUsdt: 12.6, sameMsAmbiguousEventCount: 1, sameMsConservativeNetPnlUsdt: 12.1, sameMsOptimisticNetPnlUsdt: 13.1 },
+              gaps: [],
+            },
+          },
+        },
+      });
+    }
+    if (url.pathname === '/api/arb-paper/preview' && req.method() === 'POST') {
+      const b = req.postDataJSON();
+      return route.fulfill({
+        json: {
+          success: true,
+          requestId: 'req_paper_prev_1',
+          contractVersion: 2,
+          asOf: Date.now(),
+          coverage: 'partial',
+          reasonCodes: [],
+          data: {
+            planOrigin: 'paper_only',
+            executable: false,
+            paperPlanId: 'pp_mock_001',
+            alignment: {
+              status: 'feasible_exact',
+              feasible: true,
+              economicSymbol: b.symbol || 'BTC',
+              longLeg: { exchange: b.longExchange || 'binance', nativeQty: '0.02', nativeUnit: 'base', baseQty: '0.02', protectiveLimitPrice: '50075', budgetPrice: '50075', marginUtilizationPct: 16.8 },
+              shortLeg: { exchange: b.shortExchange || 'okx', nativeQty: '2', nativeUnit: 'contract', baseQty: '0.02', protectiveLimitPrice: '49945', budgetPrice: '50520', marginUtilizationPct: 17.0 },
+              worstCase: { relativeResidualPct: 0, absoluteResidualUsdt: 0, worstSingleLegNakedUsdt: 1010.4 },
+              blockingReasons: [],
+            },
+            riskScenarios: [
+              { scenarioId: 'single_leg_filled', title: '仅一腿成交（单边裸露）', severity: 'critical', nakedExposureUsdt: 1010.4, estimatedEmergencyExitCostUsdt: 3.03, recommendedAction: '禁止自动补开缺口腿，立即撤清未决增险单并按授权平掉已证实超额腿' },
+              { scenarioId: 'asymmetric_partial_fill', title: '两腿不同比例成交（失衡残留）', severity: 'high', nakedExposureUsdt: 404.16, estimatedEmergencyExitCostUsdt: 1.21, recommendedAction: '先核验双腿真实已成交量，仅减超额腿差额（不双腿同减），低于最小单量残余挂账人工处理' },
+              { scenarioId: 'one_venue_frozen', title: '一方行情冻结或连接中断', severity: 'critical', nakedExposureUsdt: 1010.4, estimatedEmergencyExitCostUsdt: 5.56, recommendedAction: '立即冻结新增风险并切入 RECONCILING_UNKNOWN，严禁以单次 NOT_FOUND 或旧报价判断零成交，必要时人工接管' },
+              { scenarioId: 'both_closed_funding_pending', title: '双腿均退出但资金费待到账', severity: 'medium', nakedExposureUsdt: 0, estimatedEmergencyExitCostUsdt: 0, recommendedAction: '进入 FLAT_PENDING_ACCOUNTING 停止撮合，持续拉取迟到成交与资金费账单直至 CLOSED_RECONCILED' },
+            ],
+            dataGaps: ['estimated_depth_ladder_from_public_top_of_book:binance'],
+          },
+        },
+      });
+    }
+    if (url.pathname === '/api/arb-paper/simulate' && req.method() === 'POST') {
+      const b = req.postDataJSON();
+      return route.fulfill({
+        status: 201,
+        json: {
+          success: true,
+          requestId: 'req_paper_sim_1',
+          contractVersion: 2,
+          asOf: Date.now(),
+          coverage: 'partial',
+          reasonCodes: [],
+          data: {
+            runId: 'pr_mock_001',
+            paperPlanId: 'pp_mock_001',
+            planOrigin: 'paper_only',
+            executable: false,
+            seed: Number(b.seed || 42),
+            economicSymbol: b.symbol || 'BTC',
+            outcome: 'HEDGED_PAPER_ACTIVE',
+            longFill: { fillRatio: 1, latencyMs: 88 },
+            shortFill: { fillRatio: 1, latencyMs: 112 },
+            totalFeeUsdt: 0.95,
+            netImbalanceUsdt: 0,
+            alignment: {
+              status: 'feasible_exact',
+              feasible: true,
+              economicSymbol: b.symbol || 'BTC',
+              longLeg: { exchange: b.longExchange || 'binance', nativeQty: '0.02', nativeUnit: 'base', baseQty: '0.02', protectiveLimitPrice: '50075', budgetPrice: '50075', marginUtilizationPct: 16.8 },
+              shortLeg: { exchange: b.shortExchange || 'okx', nativeQty: '2', nativeUnit: 'contract', baseQty: '0.02', protectiveLimitPrice: '49945', budgetPrice: '50520', marginUtilizationPct: 17.0 },
+              worstCase: { relativeResidualPct: 0, absoluteResidualUsdt: 0, worstSingleLegNakedUsdt: 1010.4 },
+              blockingReasons: [],
+            },
+            riskScenarios: [
+              { scenarioId: 'single_leg_filled', title: '仅一腿成交（单边裸露）', severity: 'critical', nakedExposureUsdt: 1010.4, estimatedEmergencyExitCostUsdt: 3.03, recommendedAction: '禁止自动补开缺口腿，立即撤清未决增险单并按授权平掉已证实超额腿' },
+              { scenarioId: 'asymmetric_partial_fill', title: '两腿不同比例成交（失衡残留）', severity: 'high', nakedExposureUsdt: 404.16, estimatedEmergencyExitCostUsdt: 1.21, recommendedAction: '先核验双腿真实已成交量，仅减超额腿差额（不双腿同减），低于最小单量残余挂账人工处理' },
+              { scenarioId: 'one_venue_frozen', title: '一方行情冻结或连接中断', severity: 'critical', nakedExposureUsdt: 1010.4, estimatedEmergencyExitCostUsdt: 5.56, recommendedAction: '立即冻结新增风险并切入 RECONCILING_UNKNOWN，严禁以单次 NOT_FOUND 或旧报价判断零成交，必要时人工接管' },
+              { scenarioId: 'both_closed_funding_pending', title: '双腿均退出但资金费待到账', severity: 'medium', nakedExposureUsdt: 0, estimatedEmergencyExitCostUsdt: 0, recommendedAction: '进入 FLAT_PENDING_ACCOUNTING 停止撮合，持续拉取迟到成交与资金费账单直至 CLOSED_RECONCILED' },
+            ],
+            dataGaps: ['estimated_depth_ladder_from_public_top_of_book:binance'],
+          },
+        },
+      });
     }
     if (url.pathname === '/api/board-research/runs/brr_mock_001' && req.method() === 'GET') {
       return route.fulfill({
@@ -860,9 +969,52 @@ try {
   assert.equal(await page.locator('#mb-watch-eval-btn').isDisabled(), true);
   assert.equal(await page.locator('#mb-obs-record-btn').isDisabled(), true);
   assert.equal(await page.locator('#mb-manifest-register-btn').isDisabled(), true);
+  assert.equal(await page.locator('#mb-paper-simulate-btn').isDisabled(), true, 'paper simulate write button must lock in readonly mode');
+  assert.equal(await page.locator('#mb-paper-preview-btn').isDisabled(), false, 'paper read-only preview button must remain enabled in readonly mode');
+  // Exercise Paper Arb preview in readonly mode + en-US zero-CJK check
+  await page.evaluate(() => { const d = document.getElementById('mb-paper-arb-section'); if (d) d.open = true; });
+  await page.click('#mb-paper-preview-btn');
+  await page.waitForFunction(() => document.getElementById('mb-paper-arb-result')?.textContent?.includes('Exact Zero-Residual Match'));
+  const paperOverlayHidden = await page.evaluate(() => {
+    const ov = document.getElementById('global-overlay');
+    return !ov || getComputedStyle(ov).display === 'none';
+  });
+  assert.equal(paperOverlayHidden, true, 'global write overlay must not appear for /api/arb-paper/preview');
+  const enPaperLeak = await page.evaluate(() => {
+    const el = document.getElementById('mb-paper-arb-section');
+    const txt = el ? el.innerText : '';
+    return (txt.match(/\p{Script=Han}+/gu) || []);
+  });
+  assert.deepEqual(enPaperLeak, [], `en-US paper arb workbench leaked Chinese: ${JSON.stringify(enPaperLeak)}`);
   await page.evaluate(() => {
     delete document.documentElement.dataset.configLocked;
     window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readonly: false } }));
+  });
+  assert.equal(await page.locator('#mb-paper-simulate-btn').isDisabled(), false);
+  await page.click('#mb-paper-simulate-btn');
+  await page.waitForFunction(() => document.getElementById('mb-paper-arb-result')?.textContent?.includes('pr_mock_001'));
+  // Exercise R1 Historical Replay from manifest card + verify en-US zero-CJK leak on replay result!
+  await page.evaluate(() => { const d = document.getElementById('mb-registry-section'); if (d) d.open = true; });
+  if (await page.locator('[data-mb-run-replay][data-replay-tier="R1"]').count() > 0) {
+    await page.click('[data-mb-run-replay][data-replay-tier="R1"]');
+    await page.waitForFunction(() => document.getElementById('mb-research-run-result')?.textContent?.includes('R1'));
+    const enReplayLeak = await page.evaluate(() => {
+      const box = document.getElementById('mb-research-run-result');
+      if (!box) return [];
+      let txt = '';
+      const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = walk.nextNode())) {
+        if (n.parentElement?.closest('[translate="no"]')) continue;
+        txt += ' ' + (n.textContent || '');
+      }
+      return (txt.match(/\p{Script=Han}+/gu) || []);
+    });
+    assert.deepEqual(enReplayLeak, [], `en-US R1 replay card leaked Chinese: ${JSON.stringify(enReplayLeak)}`);
+  }
+  await page.evaluate(() => {
+    const d = document.getElementById('mb-paper-arb-section'); if (d) d.open = false;
+    const r = document.getElementById('mb-registry-section'); if (r) r.open = false;
   });
   assert.equal(await page.locator('#mb-save-preset-btn').isDisabled(), false);
   await page.click('[data-preset-del="sample"]');

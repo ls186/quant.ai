@@ -68,6 +68,15 @@ const ALLOWED_RUN_KEYS = new Set([
 	"horizonsMinutes",
 	"cooldownMinutes",
 	"extraSlippageBps",
+	"replayTier",
+	"lookbackDays",
+	"notionalPerLegUsdt",
+	"initialBalancePerVenueUsdt",
+	"maintenanceMarginRate",
+	"feeBpsPerLeg",
+	"stressShockBps",
+	"actualRecords",
+	"quoteDepthBySymbol",
 ]);
 
 class ResearchPayloadTooLargeError extends Error {}
@@ -701,6 +710,81 @@ export function createBoardResearchRoutes(
 			? body.horizonsMinutes.map(Number).filter((n) => Number.isFinite(n) && n > 0)
 			: undefined;
 
+		// Validate optional R2/R3 inputs strictly (P1-5): block forged `actual_order_bill` from untrusted HTTP clients
+		let sanitizedActualRecords: Array<{ recordId: string; timeMs: number; symbol: string; netPnlUsdt: number; feeUsdt: number; fundingUsdt: number; source: "forward_simulation" }> | undefined;
+		if (body.actualRecords !== undefined) {
+			if (!Array.isArray(body.actualRecords) || body.actualRecords.length > 100) {
+				return c.json({ success: false, message: "actualRecords 必须为不超过 100 条的数组" }, 422);
+			}
+			sanitizedActualRecords = [];
+			for (const rec of body.actualRecords) {
+				if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+					return c.json({ success: false, message: "actualRecords 元素格式无效" }, 422);
+				}
+				const r = rec as Record<string, unknown>;
+				if (r.source === "actual_order_bill") {
+					return c.json({ success: false, message: "禁止通过客户端接口伪造已核验的实盘成交或资金账单记录" }, 403);
+				}
+				const timeMs = Number(r.timeMs);
+				const netPnlUsdt = Number(r.netPnlUsdt);
+				const feeUsdt = Number(r.feeUsdt ?? 0);
+				const fundingUsdt = Number(r.fundingUsdt ?? 0);
+				if (typeof r.recordId !== "string" || !r.recordId.trim() || typeof r.symbol !== "string" || !r.symbol.trim()
+					|| !Number.isFinite(timeMs) || !Number.isFinite(netPnlUsdt) || !Number.isFinite(feeUsdt) || !Number.isFinite(fundingUsdt)) {
+					return c.json({ success: false, message: "actualRecords 存在无效数值或缺失字段" }, 422);
+				}
+				sanitizedActualRecords.push({
+					recordId: r.recordId.trim().slice(0, 64),
+					timeMs,
+					symbol: r.symbol.trim().slice(0, 32),
+					netPnlUsdt,
+					feeUsdt,
+					fundingUsdt,
+					source: "forward_simulation",
+				});
+			}
+		}
+
+		let sanitizedQuoteDepth: Record<string, Array<{ observedAt: number; longAsk: number; longAskDepthUsdt: number; shortBid: number; shortBidDepthUsdt: number; disconnected?: boolean }>> | undefined;
+		if (body.quoteDepthBySymbol !== undefined) {
+			if (!body.quoteDepthBySymbol || typeof body.quoteDepthBySymbol !== "object" || Array.isArray(body.quoteDepthBySymbol)) {
+				return c.json({ success: false, message: "quoteDepthBySymbol 必须为按标的索引的对象" }, 422);
+			}
+			sanitizedQuoteDepth = {};
+			for (const [sym, frames] of Object.entries(body.quoteDepthBySymbol as Record<string, unknown>)) {
+				if (!Array.isArray(frames) || frames.length > 200) {
+					return c.json({ success: false, message: `quoteDepthBySymbol.${sym} 必须为不超过 200 帧的数组` }, 422);
+				}
+				const parsedFrames = [];
+				for (const f of frames) {
+					if (!f || typeof f !== "object" || Array.isArray(f)) {
+						return c.json({ success: false, message: `quoteDepthBySymbol.${sym} 存在非法帧` }, 422);
+					}
+					const fr = f as Record<string, unknown>;
+					const observedAt = Number(fr.observedAt);
+					const longAsk = Number(fr.longAsk);
+					const longAskDepthUsdt = Number(fr.longAskDepthUsdt);
+					const shortBid = Number(fr.shortBid);
+					const shortBidDepthUsdt = Number(fr.shortBidDepthUsdt);
+					if (!Number.isFinite(observedAt) || !Number.isFinite(longAsk) || longAsk < 0
+						|| !Number.isFinite(longAskDepthUsdt) || longAskDepthUsdt < 0
+						|| !Number.isFinite(shortBid) || shortBid < 0
+						|| !Number.isFinite(shortBidDepthUsdt) || shortBidDepthUsdt < 0) {
+						return c.json({ success: false, message: `quoteDepthBySymbol.${sym} 包含非法盘口数值` }, 422);
+					}
+					parsedFrames.push({
+						observedAt,
+						longAsk,
+						longAskDepthUsdt,
+						shortBid,
+						shortBidDepthUsdt,
+						disconnected: Boolean(fr.disconnected),
+					});
+				}
+				sanitizedQuoteDepth[sym] = parsedFrames;
+			}
+		}
+
 		const principalKey = principalOf(c);
 		try {
 			const { run } = await executeBoardResearchRun(
@@ -712,6 +796,15 @@ export function createBoardResearchRoutes(
 					horizonsMinutes,
 					cooldownMinutes: body.cooldownMinutes !== undefined ? Number(body.cooldownMinutes) : undefined,
 					extraSlippageBps: body.extraSlippageBps !== undefined ? Number(body.extraSlippageBps) : undefined,
+					replayTier: typeof body.replayTier === "string" ? body.replayTier as "R0" | "R1" | "R2" | "R3" : undefined,
+					lookbackDays: body.lookbackDays !== undefined ? Number(body.lookbackDays) : undefined,
+					notionalPerLegUsdt: body.notionalPerLegUsdt !== undefined ? Number(body.notionalPerLegUsdt) : undefined,
+					initialBalancePerVenueUsdt: body.initialBalancePerVenueUsdt !== undefined ? Number(body.initialBalancePerVenueUsdt) : undefined,
+					maintenanceMarginRate: body.maintenanceMarginRate !== undefined ? Number(body.maintenanceMarginRate) : undefined,
+					feeBpsPerLeg: body.feeBpsPerLeg !== undefined ? Number(body.feeBpsPerLeg) : undefined,
+					stressShockBps: body.stressShockBps !== undefined ? Number(body.stressShockBps) : undefined,
+					actualRecords: sanitizedActualRecords,
+					quoteDepthBySymbol: sanitizedQuoteDepth,
 				},
 				options.runDeps,
 			);

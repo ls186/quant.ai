@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-boards16">
+<html lang="zh-CN" data-asset-version="20261231-boards18">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -938,7 +938,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards16" data-board-script="/js/market-boards.js?v=20261231-boards16">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards18" data-board-script="/js/market-boards.js?v=20261231-boards18">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -1117,6 +1117,69 @@
                                             <div id="mb-watchlist-box" class="mb-registry-list"></div>
                                             <div id="mb-manifests-box" class="mb-registry-list"></div>
                                             <div id="mb-research-run-result" class="mb-registry-list"></div>
+                                        </div>
+                                    </details>
+
+                                    <details id="mb-paper-arb-section" class="advanced-settings-section mb-registry-panel">
+                                        <summary class="mb-registry-summary">
+                                            <span data-i18n>纸面跨所套利试算（无实盘权限）</span>
+                                            <span class="mb-registry-badges">
+                                                <span class="qs-badge" data-tone="ok" data-i18n>纯纸面</span>
+                                            </span>
+                                        </summary>
+                                        <div class="mb-registry-body">
+                                            <div class="text-dim" style="font-size:11px; line-height:1.45;" data-i18n>仅读取公开行情与虚拟余额，独立纸面账本，无交易所签名与实盘下单能力。</div>
+                                            <div class="mb-paper-grid">
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>套利标的</span>
+                                                    <input type="text" id="mb-paper-symbol" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="BTC" maxlength="24" placeholder="BTC" translate="no" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>做多交易所</span>
+                                                    <select id="mb-paper-long-ex" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1">
+                                                        <option value="binance">Binance</option>
+                                                        <option value="okx">OKX</option>
+                                                        <option value="gate">Gate.io</option>
+                                                    </select>
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>做空交易所</span>
+                                                    <select id="mb-paper-short-ex" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1">
+                                                        <option value="okx" selected>OKX</option>
+                                                        <option value="gate">Gate.io</option>
+                                                        <option value="binance">Binance</option>
+                                                    </select>
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>单腿目标名义 (USDT)</span>
+                                                    <input type="number" id="mb-paper-notional" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="1000" min="10" max="500000" step="50" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>保护滑点 (bps)</span>
+                                                    <input type="number" id="mb-paper-slippage" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="15" min="0" max="200" step="1" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>最大相对残余 (%)</span>
+                                                    <input type="number" id="mb-paper-max-rel" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="1" min="0" max="10" step="0.1" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>多腿虚拟余额 (USDT)</span>
+                                                    <input type="number" id="mb-paper-long-bal" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="2000" min="10" max="1000000" step="100" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>空腿虚拟余额 (USDT)</span>
+                                                    <input type="number" id="mb-paper-short-bal" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="2000" min="10" max="1000000" step="100" />
+                                                </label>
+                                                <label class="cfg-item" style="margin:0;">
+                                                    <span data-i18n>模拟随机种子</span>
+                                                    <input type="number" id="mb-paper-seed" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" value="42" min="0" max="4294967295" step="1" />
+                                                </label>
+                                            </div>
+                                            <div class="mb-paper-actions">
+                                                <button type="button" id="mb-paper-preview-btn" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>试算对齐（只读）</button>
+                                                <button type="button" id="mb-paper-simulate-btn" class="cyber-btn mb-ctrl" data-i18n>纸面模拟撮合</button>
+                                            </div>
+                                            <div id="mb-paper-arb-result" class="mb-registry-list"></div>
                                         </div>
                                     </details>
                                 </section>
@@ -4545,7 +4608,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261231-boards16"></script>
+    <script src="/locales/en-US.js?v=20261231-boards18"></script>
     <script src="/locales/modules-en-US.js?v=20261231-boards16"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5406,7 +5469,7 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261231-boards13"></script>
+    <script src="/js/shared/ui-core.js?v=20261231-boards18"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261231-boards10"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>

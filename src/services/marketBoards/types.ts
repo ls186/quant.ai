@@ -752,7 +752,9 @@ export interface BoardResearchObservation {
 	createdAt: string;
 }
 
-export type BoardResearchRunType = "forward_eval" | "scenario_snapshot";
+export type BoardResearchRunType = "forward_eval" | "scenario_snapshot" | "historical_replay";
+
+export type HistoricalReplayTierType = "R0" | "R1" | "R2" | "R3";
 
 export interface ForwardEvalOutcomeRow {
 	outcomeId: string;
@@ -853,7 +855,13 @@ export interface BoardResearchRun {
 		horizonsMinutes: number[];
 		cooldownMinutes: number;
 		extraSlippageBps: number;
+		replayTier?: HistoricalReplayTierType;
+		lookbackDays?: number;
+		notionalPerLegUsdt?: number;
+		initialBalancePerVenueUsdt?: number;
+		stressShockBps?: number;
 	};
 	result: ForwardEvaluationSummary | null;
+	historicalReplay?: unknown | null;
 	errorMessage: string | null;
 }
