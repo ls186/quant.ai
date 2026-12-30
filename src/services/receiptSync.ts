@@ -10,12 +10,15 @@ export function equityStatus(actions:Leg[]){
   if(!legs.length) return undefined;
   if(legs.some(a=>a.state==="reconciling"))return "reconciling";
   // A terminal, zero-fill entry is neither an execution failure nor a successful fill.
-  if(legs.every(a=>a.state==="expired" || a.state==="cancelled" || a.state==="unfilled")){
-    if(legs.every(a=>a.state==="expired"))return "expired";
-    if(legs.every(a=>a.state==="cancelled"))return "cancelled";
+  const submitted = legs.filter(a => a.state !== "rejected");
+  if (submitted.length && submitted.every(a => ["expired","cancelled","unfilled"].includes(a.state ?? ""))) {
+    if(submitted.every(a=>a.state==="expired"))return "expired";
+    if(submitted.every(a=>a.state==="cancelled"))return "cancelled";
     return "unfilled";
   }
   if(legs.every(a=>a.state==="rejected"))return "rejected";
+  if (submitted.length && submitted.every(a => ["open","expired","cancelled","unfilled"].includes(a.state ?? "")) &&
+      submitted.some(a => a.state === "open")) return "resting";
   if(legs.some(a=>a.state==="filled" && !a.success) || legs.some(a=>a.state==="partially_filled") || (legs.some(a=>a.success) && legs.some(a=>!a.success)))return "partial";
   if(legs.some(a=>a.state==="open"))return "resting";
   return legs.every(a=>a.success)?"executed":"failed";
@@ -135,23 +138,27 @@ export async function syncBusinessReceipts(db:Client,client:IExchangeClient,env=
   if(tables.has("tokenized_stock_contract_cycles")){
     try {
       if (ensureIndexes) await db.execute("CREATE INDEX IF NOT EXISTS idx_equity_cycle_receipts ON tokenized_stock_contract_cycles(environment,status)");
-      for(const row of await rows(`SELECT id,status,actions_json FROM tokenized_stock_contract_cycles WHERE environment=? AND (status IN ('reconciling','resting') OR (status='failed' AND instr(actions_json,'"state":"cancelled"')>0) OR (status='partial' AND instr(actions_json,'"state":"open"')>0))`,env)){
+      for(const row of await rows(`SELECT id,status,actions_json FROM tokenized_stock_contract_cycles WHERE environment=? AND (status IN ('reconciling','resting') OR (status='failed' AND (instr(actions_json,'"state":"cancelled"')>0 OR instr(actions_json,'"state":"expired"')>0)) OR (status='partial' AND instr(actions_json,'"state":"open"')>0))`,env)){
         try {
           const legs:Leg[]=parse(row.actions_json);
           if(!Array.isArray(legs))continue;
           let confirmed=false;
           const legacy=row.status==="failed";
-          if(legacy && !(legs.length===1 && legs[0].type==="place_limit" && legs[0].state==="cancelled"))continue;
+          const terminal = legs.filter(a => a.state !== "rejected");
+          if(legacy && (!terminal.length || legs.some(a => a.type !== "place_limit") ||
+            terminal.some(a => !a.intentId || a.dryRun || !["expired","cancelled"].includes(a.state ?? ""))))continue;
+          let matched = 0;
           for(const a of legs){
-            if(!a.intentId || a.dryRun || (!legacy && !["reconciling","open"].includes(a.state || "")))continue;
+            if(!a.intentId || a.dryRun || (legacy && a.state==="rejected") || (!legacy && !["reconciling","open"].includes(a.state || "")))continue;
             const result=await lookup(a.intentId,a.type.endsWith("_limit")?"tokenized_stock_resting_orders":"tokenized_stock_contract_orders");
             if(!result || (a.type==="cancel_limit" && result.state==="open"))continue;
             if(legacy && (!a.orderId || result.orderId!==a.orderId || !["expired","cancelled"].includes(result.state)))continue;
+            matched++;
             confirmed=true;
             Object.assign(a,result,{success:a.type==="cancel_limit"?result.state==="cancelled":result.success});
           }
           const json=JSON.stringify(legs);
-          if(confirmed && (legacy || json!==row.actions_json))await rows("UPDATE tokenized_stock_contract_cycles SET actions_json=?,status=?,updated_at=? WHERE environment=? AND id=? AND actions_json=? AND status=?",
+          if(confirmed && (!legacy || matched===terminal.length) && (legacy || json!==row.actions_json))await rows("UPDATE tokenized_stock_contract_cycles SET actions_json=?,status=?,updated_at=? WHERE environment=? AND id=? AND actions_json=? AND status=?",
             json,equityStatus(legs),new Date().toISOString(),env,row.id,row.actions_json,row.status);
         } catch {}
       }

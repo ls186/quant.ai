@@ -38,6 +38,16 @@ export function tradingWindow(now: number) {
 		blocked: !close || (close === 780 && minutes >= close),
 	};
 }
+/** Leave one minute for local GTX cancellation before the regular close.
+ * Bind existing orders to their creation day even after a restart. */
+export function closingOrderDeadline(strategy: string | null | undefined, created: number) {
+	if (strategy !== "xsec_momentum" && strategy !== "ibs_rsi2_daily") return Infinity;
+	if (!Number.isFinite(created)) return 0;
+	const window = tradingWindow(created);
+	if (!window.close || !window.closing || window.blocked) return 0;
+	const minute = classifyTokenizedStockSession(new Date(created)).minutesOfDay;
+	return created - created % 60000 + (window.close - minute - 1) * 60000;
+}
 const H = 3600000;
 export function closedBars(raw: any[], step: number, cutoff: number) {
 	const seen = new Map<number, Bar>();

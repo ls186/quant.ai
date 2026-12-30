@@ -13,6 +13,7 @@ export const safetySuites = {
     'equitySupply.test.ts',
     'positionAdjustQuantGuard.test.ts',
     'binancePositionFundingOverlap.test.ts',
+    'businessReceipts.test.ts',
     'midTerm4hPartialTp.test.ts',
     'midTerm4hP0.test.ts',
     'capitalScaling.test.ts',

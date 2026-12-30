@@ -709,6 +709,28 @@ try {
 	assert.equal(nonPassiveRes.success, false, "Non-passive long GTX order above ask must be rejected");
 	assert.equal(nonPassiveRes.reasonCode, "limit_not_passive");
 
+	// A late polling tick must expire a closing signal before considering a simulated touch.
+	const closingNow = Date.parse("2026-12-29T20:15:06Z");
+	Date.now = () => closingNow;
+	try {
+		const closingOrder = await tradingService.placeTokenizedStockRestingOrder({
+			symbol: "NVDAUSDT", side: "long", limitPrice: 193, stopLoss: 186, takeProfit: 207,
+			leverage: 2, marginUsdt: 50, confidence: 0.86, ttlMinutes: 120, strategy: "xsec_momentum",
+			session: classifyTokenizedStockSession(new Date(closingNow)),
+			market: { price: 195, bid: 194.98, ask: 195.02, depthUsdt: 50_000, referencePrice: 195 },
+		}, {client: plannerClient, nowMs: closingNow});
+		assert.equal(closingOrder.success,true,closingOrder.message);
+		assert.equal(closingOrder.order?.expiresAt,"2026-12-29T20:59:00.000Z");
+		const afterClose = Date.parse("2026-12-29T21:00:10Z");
+		Date.now = () => afterClose;
+		const expired = await tradingService.syncTokenizedStockRestingOrders({
+			client: {getFuturesTicker: async () => ({last:192.9,markPrice:192.9})}, nowMs: afterClose,
+		});
+		assert.equal(expired.settled,0);
+		assert.equal(expired.cancelled,1);
+		assert.equal(expired.actions[0].action,"expired");
+	} finally { Date.now = () => fixedNow; }
+
 	const dryRestRes = await tradingService.placeTokenizedStockRestingOrder(
 		{
 			symbol: "NVDAUSDT",

@@ -1,3 +1,4 @@
+import { closingOrderDeadline } from "../marketDiscovery/equitySupply";
 import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
@@ -3687,6 +3688,7 @@ export async function placeTokenizedStockRestingOrder(
 				: await resolveTrustedExecutionMarket(client, normalized.contract, rules.multiplier);
 
 		const checkWindow = () => {
+			if (Date.now() >= deadline) throw new OrderNotSubmittedError("当前时段不允许新开仓");
 			if (!options.entryWindow) return;
 			const reason = checkEquityEntry(options.entryWindow, isDryRun, quoteStartedAt, market.exchangeTimestamp);
 			if (reason) throw new OrderNotSubmittedError(reason);
@@ -3790,9 +3792,13 @@ export async function placeTokenizedStockRestingOrder(
 		const actualMarginUsdt = Number((notionalUsdt / leverage).toFixed(4));
 
 		const maxTtl = isMidTerm4h ? Math.max(settings.restingMaxTtlMinutes, 720) : settings.restingMaxTtlMinutes;
-		const ttlMinutes = Math.max(10, Math.min(maxTtl, Math.round(safeNumber(input.ttlMinutes, settings.restingMaxTtlMinutes))));
+		const requestedMinutes = Math.max(10, Math.min(maxTtl, Math.round(safeNumber(input.ttlMinutes, settings.restingMaxTtlMinutes))));
 		const nowIso = new Date(nowMs).toISOString();
-		const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
+		const deadline = closingOrderDeadline(input.strategy, nowMs);
+		if (deadline <= nowMs) return { success: false, reasonCode: "session_closed", message: "当前时段不允许新开仓" };
+		const expiresMs = Math.min(deadline, nowMs + requestedMinutes * 60_000);
+		const expiresAt = new Date(expiresMs).toISOString();
+		const ttlMinutes = Math.ceil((expiresMs - nowMs) / 60_000);
 		const stopDistanceRatio = Math.abs(alignedLimit - alignedStop) / alignedLimit;
 		const invalidationRaw = toOptionalPositive(input.invalidationPrice);
 		const invalidationPrice = invalidationRaw ?? alignedStop;
@@ -4159,6 +4165,8 @@ export async function syncTokenizedStockRestingOrders(
 		try {
 			if (order.environment !== quantEnvironment().id) throw new Error("resting_environment_mismatch");
 			const orderMode = order.executionMode;
+			const expires = Math.min(Date.parse(order.expiresAt), closingOrderDeadline(order.strategy, Date.parse(order.createdAt)));
+			const expired = !Number.isFinite(expires) || nowMs >= expires;
 			const isDryRun = orderMode === "dry_run";
 			const client =
 				options.client ||
@@ -4171,7 +4179,7 @@ export async function syncTokenizedStockRestingOrders(
 				const mark = safeNumber(ticker?.last ?? ticker?.markPrice ?? ticker?.price, 0);
 				const restriction = await entryRestriction(order.symbol, orderMode);
 				if (
-					!restriction && mark > 0 &&
+					!expired && !restriction && mark > 0 &&
 					((order.side === "long" && mark <= order.limitPrice) ||
 						(order.side === "short" && mark >= order.limitPrice))
 				) {
@@ -4190,7 +4198,7 @@ export async function syncTokenizedStockRestingOrders(
 				}
 				let cancelReason: string | null = revocationReason(restriction);
 				if (preWeekendCancel) cancelReason = "pre_weekend_guard";
-				else if (nowMs >= Date.parse(order.expiresAt)) cancelReason = "ttl_expired";
+				else if (expired) cancelReason = "ttl_expired";
 				else if (mark > 0) {
 					if (order.side === "long" && mark <= order.invalidationPrice) cancelReason = "structure_invalidated";
 					else if (order.side === "short" && mark >= order.invalidationPrice) cancelReason = "structure_invalidated";
@@ -4272,7 +4280,7 @@ export async function syncTokenizedStockRestingOrders(
 					actions.push({
 						id: order.id,
 						symbol: order.symbol,
-						action: parsed.status==="rejected"?"rejected":parsed.status==="expired" || nowMs>=Date.parse(order.expiresAt)?"expired":"cancelled",
+						action: parsed.status==="rejected"?"rejected":parsed.status==="expired" || expired?"expired":"cancelled",
 						detail: `交易所挂单终态关闭 (${parsed.status || "terminal"})`,
 					});
 				}
@@ -4300,7 +4308,7 @@ export async function syncTokenizedStockRestingOrders(
 				cancelReason = "macro_event_risk_block";
 			} else if (preWeekendCancel && !isCryptoProxyOrder) {
 				cancelReason = "pre_weekend_guard";
-			} else if (nowMs >= Date.parse(order.expiresAt)) {
+			} else if (expired) {
 				cancelReason = "ttl_expired";
 			} else {
 				const ticker = await client.getFuturesTicker?.(order.contract).catch(() => null);
@@ -5024,7 +5032,9 @@ export async function modifyTokenizedStockRestingOrder(
 			: Number.isFinite(Number(params.extendMinutes)) && Number(params.extendMinutes) !== 0
 				? Math.max(nowMs + 5 * 60_000, curExpMs + Math.round(Number(params.extendMinutes)) * 60_000)
 				: curExpMs;
-	const nextExpIso = new Date(nextExpMs).toISOString();
+	const deadline = closingOrderDeadline(order.strategy, Date.parse(order.createdAt));
+	if (deadline <= nowMs) return { success: false, message: "当前时段不允许新开仓" };
+	const nextExpIso = new Date(Math.min(nextExpMs, deadline)).toISOString();
 
 	const priceChanged =
 		Number.isFinite(Number(params.limitPrice)) &&

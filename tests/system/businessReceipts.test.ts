@@ -58,6 +58,17 @@ try {
   assert.equal(JSON.parse(String((await row("agent_decisions")).actions_taken))[0].status,"filled");
   assert.equal((await row("tokenized_stock_contract_cycles")).status,"partial");
   assert.equal(JSON.parse(String((await row("system_config")).value)).executions[0].status,"filled");
+  const rejected = {type:"place_limit",success:false,state:"rejected"};
+  for (const state of ["expired","open","failed"]) {
+    assert.equal(equityStatus([{...rejected,state,success:state==="open"},rejected]),state==="open"?"resting":state);
+  }
+  const {closingOrderDeadline} = await import("../../src/marketDiscovery/equitySupply");
+  for (const strategy of ["xsec_momentum","ibs_rsi2_daily"]) {
+    assert.equal(closingOrderDeadline(strategy,Date.parse("2026-12-29T20:15:06Z")),Date.parse("2026-12-29T20:59:00Z"));
+    assert.equal(closingOrderDeadline(strategy,Date.parse("2026-12-24T17:30:06Z")),Date.parse("2026-12-24T17:59:00Z"));
+    assert.equal(closingOrderDeadline(strategy,Date.parse("2026-12-29T21:00:00Z")),0);
+  }
+  assert.equal(closingOrderDeadline("crypto_proxy_zscore",Date.now()),Infinity);
   assert.equal(equityStatus([{type:"open",success:true},{type:"close",success:false,state:"reconciling"}]),"reconciling");
   for(const state of ["expired","cancelled","unfilled","rejected","failed"]){
     assert.equal(equityStatus([{type:"place_limit",success:false,state}]),state);
@@ -71,6 +82,10 @@ try {
     INSERT INTO tokenized_stock_contract_cycles VALUES('new','${env}','resting','[{"type":"place_limit","intentId":"pltr","orderId":"123","state":"open","success":true}]',null);`);
   for(let i=0;i<2;i++)await syncBusinessReceipts(db,client);
   const statuses=(await db.execute("SELECT status FROM tokenized_stock_contract_cycles WHERE id!='c1' ORDER BY id")).rows;
+  await db.execute({sql:"INSERT INTO tokenized_stock_contract_cycles VALUES('mixed',?,'failed',?,null)",
+    args:[env,JSON.stringify([{type:"place_limit",intentId:"pltr",orderId:"123",state:"expired",success:false},rejected])]});
+  await syncBusinessReceipts(db,client);
+  assert.equal((await db.execute("SELECT status FROM tokenized_stock_contract_cycles WHERE id='mixed'")).rows[0].status,"expired");
   assert.deepEqual(statuses.map(r=>r.status),["expired","expired","failed"]);
   console.log("PASS business receipts");
 }finally{db.close();}
