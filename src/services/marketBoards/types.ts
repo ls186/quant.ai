@@ -251,8 +251,15 @@ export interface MarketBoardRow {
 	markPrice: number | null;
 	indexPrice: number | null;
 	basisBps: number | null;
+	openInterestBase?: number | null;
 	openInterestUsd: number | null;
 	oiChange15mPct: number | null;
+	freshness?: {
+		quote: "live" | "delayed" | "stale" | "unavailable";
+		book: "live" | "delayed" | "stale" | "unavailable";
+		funding: "live" | "delayed" | "stale" | "unavailable";
+		quoteAgeMs: number | null;
+	};
 	listedAtMs: number | null;
 	listedDays: number | null;
 	sparkline: number[];
@@ -343,6 +350,10 @@ export interface MarketBoardQuery {
 	sortBy?: string;
 	sortDir?: "asc" | "desc";
 	onlyPositiveArb?: boolean;
+	formulaMode?: "field" | "weighted_template" | "expression";
+	weightedTemplateId?: string;
+	expression?: string;
+	missingPolicy?: "exclude" | "bottom";
 }
 
 export interface MarketBoardSnapshotResponse {
@@ -365,6 +376,8 @@ export interface MarketBoardSnapshotResponse {
 export interface MarketBoardPreset {
 	id: string;
 	name: string;
+	schemaVersion?: number;
+	revision?: number;
 	scope: MarketBoardScope;
 	board: BoardCategory;
 	minVolume24h: number;
@@ -373,7 +386,12 @@ export interface MarketBoardPreset {
 	limit: number;
 	sortBy?: string;
 	sortDir?: "asc" | "desc";
+	formulaMode?: "field" | "weighted_template" | "expression";
+	weightedTemplateId?: string | null;
+	expression?: string | null;
+	missingPolicy?: "exclude" | "bottom";
 	createdAt: string;
+	updatedAt?: string;
 }
 
 export type PortfolioAiAnalysisMode = "rank" | "pair" | "parity" | "funding" | "cross_arb";

@@ -21,6 +21,14 @@ import {
 	sortCuratedSingleRows,
 } from "./curatedEngine";
 import {
+	compileFormulaExpression,
+	evaluateFormulaOnUniverse,
+	extractCrossRowFormulaValues,
+	extractSingleRowFormulaValues,
+	FormulaValidationError,
+	WEIGHTED_FORMULA_TEMPLATES,
+} from "./formulaEngine";
+import {
 	buildResolveResponse,
 	normalizeBoardSymbol,
 	promoteSelection,
@@ -535,46 +543,8 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 			const viewMode = query.viewMode === "curated" ? "curated" as const : "raw" as const;
 			const effectiveQuery = { ...query, scope: "cross" as const, board: arbBoard, viewMode };
 			const now = Date.now();
-			let sorted: CrossExchangeArbRow[];
-
-			if (viewMode === "curated") {
-				// Enumerate ALL 6 directed combinations per symbol BEFORE filtering/ranking (v2 Section 4.2)
-				const grouped = new Map<string, MarketBoardRow[]>();
-				for (const ex of VENUES) {
-					for (const row of all[ex].rows) {
-						if (row.exchange !== ex || row.assetClass !== "crypto_perp") continue;
-						const list = grouped.get(row.symbol) ?? [];
-						list.push(row);
-						grouped.set(row.symbol, list);
-					}
-				}
-				const curatedAll = buildCuratedCrossCandidates(
-					grouped,
-					arbBoard,
-					now,
-					evaluateDirectedPair,
-					(rows) => {
-						const vMap: CrossExchangeArbRow["venues"] = {};
-						for (const r of rows) vMap[r.exchange] = legQuote(r);
-						return vMap;
-					},
-					{
-						query: effectiveQuery.query,
-						minVolume24h: effectiveQuery.minVolume24h,
-						maxSpreadBps: effectiveQuery.maxSpreadBps,
-						onlyPositiveArb: effectiveQuery.onlyPositiveArb,
-						excludeStablecoins: effectiveQuery.excludeStablecoins,
-						isStable: isDiscoveryStable,
-						heldSymbols,
-					},
-				);
-				sorted = query.sortBy && query.sortBy !== "arbScore"
-					? sortCrossExchangeRows(curatedAll, arbBoard, query.sortBy, query.sortDir)
-					: curatedAll;
-			} else {
-				const allCross = sharedCrossRows(all, { ...effectiveQuery, heldSymbols });
-				sorted = sortCrossExchangeRows(allCross, arbBoard, query.sortBy, query.sortDir);
-			}
+			const rankedCross = rankCrossBoardUniverse(all, arbBoard, effectiveQuery, heldSymbols, now);
+			const sorted = rankedCross.ranked.map((it) => it.row);
 
 			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
 			const crossRows = sorted.slice(0, limit).map((row, idx) => {
@@ -650,26 +620,12 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 		const rows = board === "us_equity" ? snap.equities ?? [] : snap.rows;
 		const held = board === "us_equity" && scope !== activeExchange ? undefined : heldSymbols;
 		const viewMode = query.viewMode === "curated" ? "curated" as const : "raw" as const;
-		const effectiveQuery: MarketBoardQuery = { ...query, scope, board, viewMode };
+		const effectiveQuery = { ...query, scope, board, viewMode };
 		const now = Date.now();
-		let rankedRows: MarketBoardRow[];
-		let totalMatched: number;
-		if (viewMode === "curated") {
-			// Evaluate curated quality on the ENTIRE filtered candidate universe BEFORE truncating to limit!
-			const fullRanked = filterAndRankSingleBoard(rows, effectiveQuery, held, { unbounded: true });
-			totalMatched = fullRanked.totalMatched;
-			const withCurated = fullRanked.rows.map((row) => ({
-				...row,
-				curated: evaluateCuratedSingleRow(row, board, now),
-			}));
-			const ordered = query.sortBy ? withCurated : sortCuratedSingleRows(withCurated, board);
-			const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
-			rankedRows = ordered.slice(0, limit);
-		} else {
-			const ranked = filterAndRankSingleBoard(rows, effectiveQuery, held);
-			totalMatched = ranked.totalMatched;
-			rankedRows = ranked.rows;
-		}
+		const limit = Math.max(5, Math.min(100, Math.floor(Number(query.limit ?? 30) || 30)));
+		const rankedSingle = rankSingleBoardUniverse(rows, effectiveQuery, held, now);
+		const totalMatched = rankedSingle.ranked.length;
+		const rankedRows = rankedSingle.ranked.slice(0, limit).map((it) => it.row);
 		const taggedRows = rankedRows.map((row, idx) => {
 			const { candidateKey, selectionId, instrumentRef } = registerSingleRowSelection(row, effectiveQuery, idx + 1, now);
 			return { ...row, candidateKey, selectionId, instrumentRef };
@@ -718,6 +674,45 @@ async function ensureConfigTable(db: Pick<Client, "execute">): Promise<void> {
 	`);
 }
 
+export class PresetConflictError extends Error {
+	readonly currentPresets: MarketBoardPreset[];
+	constructor(message: string, currentPresets: MarketBoardPreset[]) {
+		super(message);
+		this.currentPresets = currentPresets;
+	}
+}
+
+function normalizeStoredPreset(raw: any): MarketBoardPreset {
+	const scope = normalizeBoardScope(raw?.scope);
+	const board = normalizeBoardCategory(raw?.board, scope);
+	const formulaMode = raw?.formulaMode === "weighted_template" || raw?.formulaMode === "expression"
+		? raw.formulaMode
+		: "field";
+	return {
+		id: String(raw?.id || `mbp_${randomUUID().slice(0, 10)}`),
+		name: String(raw?.name || "").trim().slice(0, 40),
+		schemaVersion: Number.isFinite(Number(raw?.schemaVersion)) ? Math.max(1, Math.floor(Number(raw.schemaVersion))) : 1,
+		revision: Number.isFinite(Number(raw?.revision)) ? Math.max(1, Math.floor(Number(raw.revision))) : 1,
+		scope,
+		board,
+		minVolume24h: Math.max(0, Number(raw?.minVolume24h ?? 0) || 0),
+		maxSpreadBps:
+			raw?.maxSpreadBps !== undefined && raw?.maxSpreadBps !== null && Number.isFinite(Number(raw.maxSpreadBps)) && Number(raw.maxSpreadBps) > 0
+				? Number(raw.maxSpreadBps)
+				: null,
+		excludeStablecoins: raw?.excludeStablecoins !== false,
+		limit: Math.max(5, Math.min(100, Math.floor(Number(raw?.limit ?? 30) || 30))),
+		...(raw?.sortBy ? { sortBy: String(raw.sortBy).slice(0, 32) } : {}),
+		...(raw?.sortDir === "asc" || raw?.sortDir === "desc" ? { sortDir: raw.sortDir } : {}),
+		formulaMode,
+		...(raw?.weightedTemplateId ? { weightedTemplateId: String(raw.weightedTemplateId).slice(0, 48) } : {}),
+		...(raw?.expression ? { expression: String(raw.expression).slice(0, 256) } : {}),
+		missingPolicy: raw?.missingPolicy === "bottom" ? "bottom" : "exclude",
+		createdAt: String(raw?.createdAt || new Date().toISOString()),
+		updatedAt: String(raw?.updatedAt || raw?.createdAt || new Date().toISOString()),
+	};
+}
+
 async function readPresets(db: Pick<Client, "execute">): Promise<MarketBoardPreset[]> {
 	const res = await db.execute({
 		sql: "SELECT value FROM system_config WHERE key = ?",
@@ -726,7 +721,7 @@ async function readPresets(db: Pick<Client, "execute">): Promise<MarketBoardPres
 	if (!res.rows.length) return [];
 	const parsed = JSON.parse(String(res.rows[0].value));
 	if (!Array.isArray(parsed)) throw new Error("invalid_board_presets");
-	return parsed;
+	return parsed.map(normalizeStoredPreset);
 }
 
 export async function loadBoardPresets(db: Pick<Client, "execute">): Promise<MarketBoardPreset[]> {
@@ -763,6 +758,7 @@ async function updatePresets(
 export async function saveBoardPreset(
 	db: Pick<Client, "execute">,
 	input: {
+		id?: string;
 		name: string;
 		scope: MarketBoardScope;
 		board: BoardCategory;
@@ -772,30 +768,389 @@ export async function saveBoardPreset(
 		limit?: number;
 		sortBy?: string;
 		sortDir?: "asc" | "desc";
+		formulaMode?: "field" | "weighted_template" | "expression";
+		weightedTemplateId?: string | null;
+		expression?: string | null;
+		missingPolicy?: "exclude" | "bottom";
+		expectedRevision?: number;
 	},
 ): Promise<MarketBoardPreset[]> {
 	const name = String(input.name || "").trim().slice(0, 40);
 	if (!name) throw new Error("请输入榜单名称");
 	const scope = normalizeBoardScope(input.scope);
 	const board = normalizeBoardCategory(input.board, scope);
-	const preset: MarketBoardPreset = {
-		id: `mbp_${randomUUID().slice(0, 10)}`,
-		name,
+	const formulaScope = scope === "cross" || isCrossBoard(board) ? "cross" : "single";
+	const formulaMode = input.formulaMode === "weighted_template" || input.formulaMode === "expression"
+		? input.formulaMode
+		: "field";
+
+	if (formulaMode === "weighted_template") {
+		const tplId = String(input.weightedTemplateId || "").trim();
+		const matched = WEIGHTED_FORMULA_TEMPLATES.find((t) => t.id === tplId && t.scope === formulaScope);
+		if (!matched) {
+			throw new FormulaValidationError("unknown_template", `未找到适用于当前榜单的加权模板: ${tplId}`);
+		}
+	} else if (formulaMode === "expression") {
+		compileFormulaExpression(String(input.expression || ""), formulaScope);
+	}
+
+	const nowIso = new Date().toISOString();
+	return updatePresets(db, (current) => {
+		const existingById = input.id ? current.find((p) => p.id === input.id) : undefined;
+		const existingByName = current.find((p) => p.name === name);
+		// Prevent silently clobbering another preset when renaming to an already-taken name (P1-2)
+		if (existingById && existingByName && existingById.id !== existingByName.id) {
+			throw new PresetConflictError("同名自定义榜已存在，请先刷新或更换名称", current);
+		}
+		const existing = existingById ?? existingByName;
+		if (existing) {
+			// Strict optimistic concurrency: updating/overwriting an existing preset MUST present matching expectedRevision!
+			const expected = input.expectedRevision !== undefined ? Math.floor(Number(input.expectedRevision)) : NaN;
+			if (!Number.isFinite(expected) || (existing.revision ?? 1) !== expected) {
+				throw new PresetConflictError("自定义榜已被其他会话更新，请先刷新后再保存", current);
+			}
+		}
+		const nextRevision = existing ? (existing.revision ?? 1) + 1 : 1;
+		const preset: MarketBoardPreset = {
+			id: existing?.id ?? `mbp_${randomUUID().slice(0, 10)}`,
+			name,
+			schemaVersion: 2,
+			revision: nextRevision,
+			scope,
+			board,
+			minVolume24h: Math.max(0, Number(input.minVolume24h ?? 0) || 0),
+			maxSpreadBps:
+				input.maxSpreadBps !== undefined && input.maxSpreadBps !== null && Number.isFinite(Number(input.maxSpreadBps)) && Number(input.maxSpreadBps) > 0
+					? Number(input.maxSpreadBps)
+					: null,
+			excludeStablecoins: input.excludeStablecoins !== false,
+			limit: Math.max(5, Math.min(100, Math.floor(Number(input.limit ?? 30) || 30))),
+			...(input.sortBy ? { sortBy: String(input.sortBy).slice(0, 32) } : {}),
+			...(input.sortDir === "asc" || input.sortDir === "desc" ? { sortDir: input.sortDir } : {}),
+			formulaMode,
+			...(formulaMode === "weighted_template" && input.weightedTemplateId ? { weightedTemplateId: String(input.weightedTemplateId).trim() } : {}),
+			...(formulaMode === "expression" && input.expression ? { expression: String(input.expression).trim() } : {}),
+			missingPolicy: input.missingPolicy === "bottom" ? "bottom" : "exclude",
+			createdAt: existing?.createdAt ?? nowIso,
+			updatedAt: nowIso,
+		};
+		return [preset, ...current.filter((p) => p.id !== preset.id)].slice(0, MAX_PRESETS);
+	});
+}
+
+/**
+ * Single authoritative cross-venue ranking pipeline shared identically by BOTH
+ * live `computeSnapshot` and read-only `previewBoardPreset` (guarantees Preview == Live invariant!).
+ */
+function rankCrossBoardUniverse(
+	all: Record<MarketBoardExchange, RawVenueSnapshot>,
+	arbBoard: "cross_arb" | "cross_spread",
+	effectiveQuery: MarketBoardQuery & { scope: "cross"; board: "cross_arb" | "cross_spread"; viewMode: "raw" | "curated" },
+	heldSymbols: ReadonlySet<string> | undefined,
+	now: number,
+) {
+	let baseRows: CrossExchangeArbRow[];
+	if (effectiveQuery.viewMode === "curated") {
+		const grouped = new Map<string, MarketBoardRow[]>();
+		for (const ex of VENUES) {
+			for (const row of all[ex].rows) {
+				if (row.exchange !== ex || row.assetClass !== "crypto_perp") continue;
+				const list = grouped.get(row.symbol) ?? [];
+				list.push(row);
+				grouped.set(row.symbol, list);
+			}
+		}
+		baseRows = buildCuratedCrossCandidates(
+			grouped,
+			arbBoard,
+			now,
+			evaluateDirectedPair,
+			(rows) => {
+				const vMap: CrossExchangeArbRow["venues"] = {};
+				for (const r of rows) vMap[r.exchange] = legQuote(r);
+				return vMap;
+			},
+			{
+				query: effectiveQuery.query,
+				minVolume24h: effectiveQuery.minVolume24h,
+				maxSpreadBps: effectiveQuery.maxSpreadBps,
+				onlyPositiveArb: effectiveQuery.onlyPositiveArb,
+				excludeStablecoins: effectiveQuery.excludeStablecoins,
+				isStable: isDiscoveryStable,
+				heldSymbols,
+			},
+		);
+	} else {
+		baseRows = sharedCrossRows(all, { ...effectiveQuery, heldSymbols });
+	}
+
+	if (effectiveQuery.formulaMode === "weighted_template" || effectiveQuery.formulaMode === "expression") {
+		// Deterministic pre-order so >500 cap and missingPolicy=bottom stay 100% identical between preview & live
+		const deterministic = [...baseRows].sort((a, b) =>
+			a.symbol.localeCompare(b.symbol) || `${a.longExchange}->${a.shortExchange}`.localeCompare(`${b.longExchange}->${b.shortExchange}`),
+		);
+		return evaluateFormulaOnUniverse(
+			deterministic.map((r) => ({
+				row: r,
+				symbol: r.symbol,
+				candidateKey: `${r.symbol}:${r.longExchange}->${r.shortExchange}`,
+				values: extractCrossRowFormulaValues(r),
+			})),
+			"cross",
+			{
+				formulaMode: effectiveQuery.formulaMode,
+				weightedTemplateId: effectiveQuery.weightedTemplateId,
+				expression: effectiveQuery.expression,
+				sortDir: effectiveQuery.sortDir ?? "desc",
+				missingPolicy: effectiveQuery.missingPolicy,
+			},
+		);
+	}
+
+	const ordered = effectiveQuery.viewMode === "curated"
+		? (effectiveQuery.sortBy && effectiveQuery.sortBy !== "arbScore"
+			? sortCrossExchangeRows(baseRows, arbBoard, effectiveQuery.sortBy, effectiveQuery.sortDir)
+			: baseRows)
+		: sortCrossExchangeRows(baseRows, arbBoard, effectiveQuery.sortBy, effectiveQuery.sortDir);
+
+	const scoreField = effectiveQuery.sortBy || (arbBoard === "cross_spread" ? "maxPriceSpreadBps" : "arbScore");
+	return {
+		ranked: ordered.map((r) => {
+			const vals = extractCrossRowFormulaValues(r);
+			return {
+				row: r,
+				symbol: r.symbol,
+				candidateKey: `${r.symbol}:${r.longExchange}->${r.shortExchange}`,
+				score: vals[scoreField] ?? r.arbScore ?? null,
+				excludedReason: null,
+			};
+		}),
+		matchedCount: ordered.length,
+		totalCandidates: ordered.length,
+		excludedBreakdown: {} as Record<string, number>,
+		fieldCoverage: {
+			[scoreField]: {
+				available: ordered.filter((r) => extractCrossRowFormulaValues(r)[scoreField] != null).length,
+				total: ordered.length,
+				coveragePct: ordered.length > 0
+					? Number(((ordered.filter((r) => extractCrossRowFormulaValues(r)[scoreField] != null).length / ordered.length) * 100).toFixed(1))
+					: 0,
+			},
+		},
+		ruleSummary: effectiveQuery.viewMode === "curated" && !effectiveQuery.sortBy
+			? `精选质量档排序（${arbBoard}）`
+			: `字段排序：${scoreField}（${effectiveQuery.sortDir === "asc" ? "升序" : "降序"}）`,
+		astStats: undefined,
+	};
+}
+
+/**
+ * Single authoritative single-venue ranking pipeline shared identically by BOTH
+ * live `computeSnapshot` and read-only `previewBoardPreset`.
+ */
+function rankSingleBoardUniverse(
+	rows: MarketBoardRow[],
+	effectiveQuery: MarketBoardQuery & { scope: MarketBoardExchange; board: BoardCategory; viewMode: "raw" | "curated" },
+	held: ReadonlySet<string> | undefined,
+	now: number,
+) {
+	const fullRanked = filterAndRankSingleBoard(rows, effectiveQuery, held, { unbounded: true });
+	const baseRows = effectiveQuery.viewMode === "curated"
+		? fullRanked.rows.map((row) => ({ ...row, curated: evaluateCuratedSingleRow(row, effectiveQuery.board, now) }))
+		: fullRanked.rows;
+
+	if (effectiveQuery.formulaMode === "weighted_template" || effectiveQuery.formulaMode === "expression") {
+		const deterministic = [...baseRows].sort((a, b) => a.symbol.localeCompare(b.symbol));
+		return evaluateFormulaOnUniverse(
+			deterministic.map((r) => ({
+				row: r,
+				symbol: r.symbol,
+				candidateKey: `${r.exchange}:${r.assetClass}:${r.contract || r.symbol}`,
+				values: extractSingleRowFormulaValues(r),
+			})),
+			"single",
+			{
+				formulaMode: effectiveQuery.formulaMode,
+				weightedTemplateId: effectiveQuery.weightedTemplateId,
+				expression: effectiveQuery.expression,
+				sortDir: effectiveQuery.sortDir ?? "desc",
+				missingPolicy: effectiveQuery.missingPolicy,
+			},
+		);
+	}
+
+	const ordered = effectiveQuery.viewMode === "curated"
+		? (effectiveQuery.sortBy ? baseRows : sortCuratedSingleRows(baseRows, effectiveQuery.board))
+		: baseRows;
+
+	const defaultFieldByBoard: Record<string, string> = {
+		gainers: "priceChange24h",
+		losers: "priceChange24h",
+		volume: "quoteVolume24h",
+		funding_high: "fundingAnnualizedPct",
+		funding_low: "fundingAnnualizedPct",
+		funding_abs: "fundingAnnualizedPct",
+		volatility: "amplitude24hPct",
+		spread: "spreadBps",
+		momentum_5m: "priceChange5m",
+		oi: "openInterestUsd",
+		new_listing: "listedDays",
+		us_equity: "quoteVolume24h",
+	};
+	const scoreField = effectiveQuery.sortBy || defaultFieldByBoard[effectiveQuery.board] || "priceChange24h";
+	return {
+		ranked: ordered.map((r) => ({
+			row: r,
+			symbol: r.symbol,
+			candidateKey: `${r.exchange}:${r.assetClass}:${r.contract || r.symbol}`,
+			score: extractSingleRowFormulaValues(r)[scoreField] ?? null,
+			excludedReason: null,
+		})),
+		matchedCount: ordered.length,
+		totalCandidates: ordered.length,
+		excludedBreakdown: {} as Record<string, number>,
+		fieldCoverage: {
+			[scoreField]: {
+				available: ordered.filter((r) => extractSingleRowFormulaValues(r)[scoreField] != null).length,
+				total: ordered.length,
+				coveragePct: ordered.length > 0
+					? Number(((ordered.filter((r) => extractSingleRowFormulaValues(r)[scoreField] != null).length / ordered.length) * 100).toFixed(1))
+					: 0,
+			},
+		},
+		ruleSummary: effectiveQuery.viewMode === "curated" && !effectiveQuery.sortBy
+			? `精选质量档排序（${effectiveQuery.board}）`
+			: `字段排序：${scoreField}`,
+		astStats: undefined,
+	};
+}
+
+/**
+ * Pure read-only formula & preset preview sharing the EXACT same evaluator & candidate universe
+ * as live board ranking (v2 Section 5.3). NEVER mutates presets or database.
+ */
+export async function previewBoardPreset(
+	input: {
+		scope?: string;
+		board?: string;
+		viewMode?: "raw" | "curated";
+		query?: string;
+		minVolume24h?: number;
+		maxSpreadBps?: number | null;
+		excludeStablecoins?: boolean;
+		onlyPositiveArb?: boolean;
+		limit?: number;
+		sortBy?: string;
+		sortDir?: "asc" | "desc";
+		formulaMode?: "field" | "weighted_template" | "expression";
+		weightedTemplateId?: string;
+		expression?: string;
+		missingPolicy?: "exclude" | "bottom";
+	},
+) {
+	const activeExchange = getExchangeType();
+	const rawScope = normalizeBoardScope(input.scope, activeExchange);
+	const board = normalizeBoardCategory(input.board, rawScope);
+	const scope = isCrossBoard(board) ? ("cross" as const) : rawScope;
+	const viewMode = input.viewMode === "curated" ? ("curated" as const) : ("raw" as const);
+	const formulaMode = input.formulaMode === "weighted_template" || input.formulaMode === "expression"
+		? input.formulaMode
+		: "field";
+	const searchQuery = String(input.query || "").trim().slice(0, 32);
+	const now = Date.now();
+
+	if (scope === "cross") {
+		const all = await fetchAllVenuesBoardSnapshots();
+		const arbBoard: "cross_arb" | "cross_spread" = board === "cross_spread" ? "cross_spread" : "cross_arb";
+		const evalRes = rankCrossBoardUniverse(
+			all,
+			arbBoard,
+			{
+				scope: "cross",
+				board: arbBoard,
+				viewMode,
+				query: searchQuery,
+				minVolume24h: Math.max(0, Number(input.minVolume24h ?? 0) || 0),
+				maxSpreadBps: input.maxSpreadBps && Number.isFinite(Number(input.maxSpreadBps)) ? Number(input.maxSpreadBps) : undefined,
+				excludeStablecoins: input.excludeStablecoins !== false,
+				onlyPositiveArb: Boolean(input.onlyPositiveArb),
+				sortBy: input.sortBy,
+				sortDir: input.sortDir,
+				formulaMode,
+				weightedTemplateId: input.weightedTemplateId,
+				expression: input.expression,
+				missingPolicy: input.missingPolicy,
+			},
+			undefined,
+			now,
+		);
+		return {
+			scope,
+			board: arbBoard,
+			formulaMode,
+			totalCandidates: evalRes.totalCandidates,
+			matchedCount: evalRes.matchedCount,
+			excludedBreakdown: evalRes.excludedBreakdown,
+			fieldCoverage: evalRes.fieldCoverage,
+			ruleSummary: evalRes.ruleSummary,
+			astStats: evalRes.astStats ?? null,
+			topSamples: evalRes.ranked.slice(0, 5).map((item, idx) => ({
+				rank: idx + 1,
+				symbol: item.symbol,
+				candidateKey: item.candidateKey,
+				score: item.score,
+				excludedReason: item.excludedReason,
+				pair: `${item.row.longExchange.toUpperCase()}→${item.row.shortExchange.toUpperCase()}`,
+				annualizedSpreadPct: item.row.annualizedSpreadPct,
+				entryPriceSpreadBps: item.row.entryPriceSpreadBps,
+			})),
+		};
+	}
+
+	const snap = await fetchVenueBoardSnapshot(scope);
+	const rows = board === "us_equity" ? snap.equities ?? [] : snap.rows;
+	const evalRes = rankSingleBoardUniverse(
+		rows,
+		{
+			scope,
+			board,
+			viewMode,
+			query: searchQuery,
+			minVolume24h: Math.max(0, Number(input.minVolume24h ?? 0) || 0),
+			maxSpreadBps: input.maxSpreadBps && Number.isFinite(Number(input.maxSpreadBps)) ? Number(input.maxSpreadBps) : undefined,
+			excludeStablecoins: input.excludeStablecoins !== false,
+			sortBy: input.sortBy,
+			sortDir: input.sortDir,
+			formulaMode,
+			weightedTemplateId: input.weightedTemplateId,
+			expression: input.expression,
+			missingPolicy: input.missingPolicy,
+		},
+		undefined,
+		now,
+	);
+	return {
 		scope,
 		board,
-		minVolume24h: Math.max(0, Number(input.minVolume24h ?? 0) || 0),
-		maxSpreadBps:
-			input.maxSpreadBps !== undefined && input.maxSpreadBps !== null && Number.isFinite(Number(input.maxSpreadBps)) && Number(input.maxSpreadBps) > 0
-				? Number(input.maxSpreadBps)
-				: null,
-		excludeStablecoins: input.excludeStablecoins !== false,
-		limit: Math.max(5, Math.min(100, Math.floor(Number(input.limit ?? 30) || 30))),
-		...(input.sortBy ? { sortBy: String(input.sortBy).slice(0, 32) } : {}),
-		...(input.sortDir === "asc" || input.sortDir === "desc" ? { sortDir: input.sortDir } : {}),
-		createdAt: new Date().toISOString(),
+		formulaMode,
+		totalCandidates: evalRes.totalCandidates,
+		matchedCount: evalRes.matchedCount,
+		excludedBreakdown: evalRes.excludedBreakdown,
+		fieldCoverage: evalRes.fieldCoverage,
+		ruleSummary: evalRes.ruleSummary,
+		astStats: evalRes.astStats ?? null,
+		topSamples: evalRes.ranked.slice(0, 5).map((item, idx) => ({
+			rank: idx + 1,
+			symbol: item.symbol,
+			candidateKey: item.candidateKey,
+			score: item.score,
+			excludedReason: item.excludedReason,
+			price: item.row.price,
+			priceChange24h: item.row.priceChange24h,
+			fundingAnnualizedPct: item.row.fundingAnnualizedPct,
+			spreadBps: item.row.spreadBps,
+		})),
 	};
-
-	return updatePresets(db, current => [preset, ...current.filter(p => p.name !== name)].slice(0, MAX_PRESETS));
 }
 
 export async function deleteBoardPreset(

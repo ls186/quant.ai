@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { type Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -8,6 +8,8 @@ import { getExchangeType } from "../services/exchangeClient";
 import {
 	BoardBusyError,
 	evaluateDirectedPair,
+	PresetConflictError,
+	previewBoardPreset,
 	serializeBoardSnapshot,
 	deleteBoardPreset,
 	getMarketBoardSnapshot,
@@ -17,6 +19,14 @@ import {
 	resolveBoardSelections,
 	saveBoardPreset,
 } from "../services/marketBoards/boardEngine";
+import {
+	CROSS_FORMULA_FIELDS,
+	FormulaValidationError,
+	SINGLE_FORMULA_FIELDS,
+	WEIGHTED_FORMULA_TEMPLATES,
+} from "../services/marketBoards/formulaEngine";
+import { fetchPublicSymbolSentiment } from "../services/marketBoards/enrichmentFeeds";
+import { marketBoardRealtimeHub } from "../services/marketBoards/realtimeHub";
 import {
 	deleteWatchlistItem,
 	evaluatePrincipalWatchlist,
@@ -37,7 +47,14 @@ import {
 	SelectionValidationError,
 	type PortfolioAnalyzerDeps,
 } from "../services/marketBoards/portfolioAnalyzer";
-import { fetchAllVenuesBoardSnapshots, fetchVenueBoardSnapshot, getVenueHealthSnapshot } from "../services/marketBoards/publicFeeds";
+import {
+	fetchAllVenuesBoardSnapshots,
+	fetchVenueBoardSnapshot,
+	getBoardBudgetSnapshot,
+	getMarketBoardHubDiagnostics,
+	getVenueHealthSnapshot,
+	tryReserveBoardBudget,
+} from "../services/marketBoards/publicFeeds";
 import type {
 	BoardViewMode,
 	MarketBoardExchange,
@@ -136,6 +153,12 @@ function parseSnapshotQuery(c: Context): MarketBoardQuery {
 	const sortDir = sortDirRaw === "asc" || sortDirRaw === "desc" ? sortDirRaw : undefined;
 	const viewModeRaw = (c.req.query("viewMode") || "").trim().toLowerCase();
 	const viewMode: BoardViewMode | undefined = viewModeRaw === "curated" ? "curated" : viewModeRaw === "raw" ? "raw" : undefined;
+	const formulaModeRaw = (c.req.query("formulaMode") || "").trim();
+	const formulaMode = formulaModeRaw === "weighted_template" || formulaModeRaw === "expression" ? formulaModeRaw : undefined;
+	const weightedTemplateId = (c.req.query("weightedTemplateId") || "").trim().slice(0, 48) || undefined;
+	const expression = (c.req.query("expression") || "").trim().slice(0, 256) || undefined;
+	const missingPolicyRaw = (c.req.query("missingPolicy") || "").trim();
+	const missingPolicy = missingPolicyRaw === "bottom" ? ("bottom" as const) : missingPolicyRaw === "exclude" ? ("exclude" as const) : undefined;
 	return {
 		scope,
 		board,
@@ -148,6 +171,10 @@ function parseSnapshotQuery(c: Context): MarketBoardQuery {
 		limit,
 		sortBy,
 		sortDir,
+		...(formulaMode ? { formulaMode } : {}),
+		...(weightedTemplateId ? { weightedTemplateId } : {}),
+		...(expression ? { expression } : {}),
+		...(missingPolicy ? { missingPolicy } : {}),
 	};
 }
 
@@ -260,6 +287,14 @@ export function createMarketBoardRoutes(
 				activeExchange: getExchangeType(),
 				capabilities: getAllExchangeCapabilities(),
 				venueHealth: getVenueHealthSnapshot(),
+				hub: getMarketBoardHubDiagnostics(),
+				formulaMeta: {
+					templates: WEIGHTED_FORMULA_TEMPLATES,
+					fields: {
+						single: SINGLE_FORMULA_FIELDS,
+						cross: CROSS_FORMULA_FIELDS,
+					},
+				},
 				presets,
 				limits: {
 					maxSymbolsPerAnalysis: 8,
@@ -273,6 +308,60 @@ export function createMarketBoardRoutes(
 				{ success: false, message: "读取榜单元数据失败" },
 				500,
 			);
+		}
+	});
+
+	app.get("/hub/status", (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		c.header("Cache-Control", "no-store");
+		return c.json({
+			success: true,
+			requestId: `req_${randomUUID().slice(0, 12)}`,
+			contractVersion: 2,
+			asOf: Date.now(),
+			hub: getMarketBoardHubDiagnostics(),
+			formulaMeta: {
+				templates: WEIGHTED_FORMULA_TEMPLATES,
+				fields: {
+					single: SINGLE_FORMULA_FIELDS,
+					cross: CROSS_FORMULA_FIELDS,
+				},
+			},
+		});
+	});
+
+	app.get("/sentiment", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const exRaw = String(c.req.query("exchange") || getExchangeType()).trim().toLowerCase();
+		if (exRaw !== "binance" && exRaw !== "okx" && exRaw !== "gate") {
+			return c.json({ success: false, message: "不支持的交易所参数" }, 400);
+		}
+		const symbol = normalizeBoardSymbol(c.req.query("symbol"));
+		if (!symbol) {
+			return c.json({ success: false, message: "缺少有效的标的符号" }, 400);
+		}
+		const periodRaw = String(c.req.query("period") || "15m").trim();
+		const period = periodRaw === "5m" || periodRaw === "1h" ? periodRaw : "15m";
+		const budget = getBoardBudgetSnapshot(exRaw);
+		try {
+			const report = await fetchPublicSymbolSentiment(exRaw, symbol, {
+				period,
+				budgetUsed: budget.marketUsed,
+				budgetLimit: budget.marketLimit,
+				reserveWeight: (w) => tryReserveBoardBudget(exRaw, false, w),
+			});
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				requestId: `req_${randomUUID().slice(0, 12)}`,
+				contractVersion: 2,
+				asOf: Date.now(),
+				sentiment: report,
+			});
+		} catch {
+			return c.json({ success: false, message: "公开情绪指标暂不可用" }, 503);
 		}
 	});
 
@@ -290,6 +379,9 @@ export function createMarketBoardRoutes(
 			c.header("Content-Type", "application/json; charset=utf-8");
 			return c.body('{"success":true,"snapshot":' + serializeBoardSnapshot(snapshot) + "}");
 		} catch (error) {
+			if (error instanceof FormulaValidationError) {
+				return c.json({ success: false, code: error.code, message: error.message }, 400);
+			}
 			return c.json(
 				{ success: false, message: error instanceof BoardBusyError ? error.message : "读取实时榜单失败" },
 				error instanceof BoardBusyError ? 429 : 503,
@@ -307,18 +399,38 @@ export function createMarketBoardRoutes(
 		}
 
 		const query = parseSnapshotQuery(c);
-		const reqInterval = Number(c.req.query("intervalSec") ?? (query.scope === "cross" ? 8 : 5));
-		const intervalMs = Math.max(3, Math.min(30, Number.isFinite(reqInterval) ? Math.floor(reqInterval) : 5)) * 1000;
+		const diffEnabled = c.req.query("diff") === "1" || c.req.query("schema") === "2";
+		const reqInterval = Number(c.req.query("intervalSec") ?? (diffEnabled ? 1 : (query.scope === "cross" ? 8 : 5)));
+		const minIntervalSec = diffEnabled ? 1 : 3;
+		let actualIntervalSec = Math.max(minIntervalSec, Math.min(30, Number.isFinite(reqInterval) ? Math.floor(reqInterval) : minIntervalSec));
+
+		const leaseVenues: MarketBoardExchange[] = query.scope === "cross" ? ["binance", "okx", "gate"] : [query.scope];
+		const hubDiagInit = getMarketBoardHubDiagnostics();
+		const anyDegraded = leaseVenues.some((v) => hubDiagInit.venues[v].degraded);
+		if (diffEnabled && anyDegraded && actualIntervalSec < 3) {
+			actualIntervalSec = 3;
+		}
+		const intervalMs = actualIntervalSec * 1000;
 
 		c.header("X-Accel-Buffering", "no");
 		c.header("Cache-Control", "no-store, no-transform");
 
 		activeSseClients++;
+		const leaseId = `sse_${randomUUID().slice(0, 12)}`;
+		const releaseLease = marketBoardRealtimeHub.acquireLease(leaseId, leaseVenues);
+
 		return streamSSE(c, async (stream) => {
 			let closed = false;
 			let timer: ReturnType<typeof setInterval> | undefined;
 			let expiry: ReturnType<typeof setTimeout> | undefined;
 			let pushing = false;
+			let pendingCoalesced = false;
+			let slowMissCount = 0;
+			const viewId = createHash("sha256").update(JSON.stringify(query)).digest("hex").slice(0, 12);
+			let epoch = 1;
+			let seq = 0;
+			let prevSerializedByKey = new Map<string, string>();
+			let prevOrder: string[] = [];
 			let finish!: () => void;
 			const done = new Promise<void>((resolve) => {
 				finish = () => {
@@ -332,44 +444,200 @@ export function createMarketBoardRoutes(
 			c.req.raw.signal.addEventListener("abort", finish, { once: true });
 			if (c.req.raw.signal.aborted) finish();
 
-			const pushSnapshot = async () => {
-				if (closed || pushing) return;
+			const rowKeyOf = (row: any): string => String(row?.candidateKey || `${row?.exchange || ""}:${row?.symbol || ""}:${row?.longExchange || ""}:${row?.shortExchange || ""}`);
+
+			const pushTick = async () => {
+				if (closed) return;
+				if (pushing) {
+					// Single-pending slow-consumer coalescing (v2 Section 5.4); NEVER await writeSSE on a stalled stream!
+					pendingCoalesced = true;
+					slowMissCount++;
+					if (slowMissCount >= 8) {
+						finish();
+					}
+					return;
+				}
 				pushing = true;
 				try {
 					const snapshot = await getMarketBoardSnapshot(query, { db });
 					if (closed) return;
-					await stream.writeSSE({
-						event: "snapshot",
-						data: serializeBoardSnapshot(snapshot),
-						retry: 5000,
+					const hub = getMarketBoardHubDiagnostics();
+
+					if (!diffEnabled) {
+						await stream.writeSSE({
+							event: "snapshot",
+							data: serializeBoardSnapshot(snapshot),
+							retry: 5000,
+						});
+						slowMissCount = 0;
+						return;
+					}
+
+					const isCross = snapshot.scope === "cross";
+					const list = isCross ? snapshot.crossRows : snapshot.rows;
+					const nextOrder = list.map(rowKeyOf);
+					const nextMap = new Map<string, string>();
+					const upserts: any[] = [];
+					const removed: string[] = [];
+					for (const item of list) {
+						const k = rowKeyOf(item);
+						const encoded = JSON.stringify(item);
+						nextMap.set(k, encoded);
+						if (prevSerializedByKey.get(k) !== encoded) {
+							upserts.push(item);
+						}
+					}
+					for (const oldKey of prevSerializedByKey.keys()) {
+						if (!nextMap.has(oldKey)) removed.push(oldKey);
+					}
+					const orderChanged = nextOrder.length !== prevOrder.length || nextOrder.some((k, i) => k !== prevOrder[i]);
+					// Preserve true oldest-quote observedAt semantics (Math.min, null when empty — NEVER invert to Math.max or generatedAt!)
+					const observedAt = snapshot.observedAt ?? (list.length > 0
+						? list.reduce((min, r: any) => Math.min(min, Number(r?.observedAt || Infinity)), Infinity)
+						: null);
+					const safeObservedAt = typeof observedAt === "number" && Number.isFinite(observedAt) ? observedAt : null;
+
+					// Update hotspot pool on the hub (top visible symbols bounded <= 30)
+					const hotspotMap: Partial<Record<MarketBoardExchange, string[]>> = {};
+					if (isCross) {
+						const syms = list.slice(0, 10).map((r: any) => r.symbol);
+						hotspotMap.binance = syms.map((s: string) => `${s}USDT`);
+						hotspotMap.okx = syms.map((s: string) => `${s}-USDT-SWAP`);
+						hotspotMap.gate = syms.map((s: string) => `${s}_USDT`);
+					} else if (snapshot.scope !== "cross") {
+						const ex: MarketBoardExchange = snapshot.scope;
+						hotspotMap[ex] = list.slice(0, 15).map((r: any) => r.instrumentRef?.nativeInstrumentId || r.contract || r.symbol);
+					}
+					marketBoardRealtimeHub.updateLeaseHotspots(leaseId, hotspotMap);
+
+					const buildFullPayload = (curEpoch: number, curSeq: number) => {
+						const baseSerialized = serializeBoardSnapshot(snapshot);
+						const envelopePrefix = JSON.stringify({
+							schema: 2,
+							viewId,
+							epoch: curEpoch,
+							seq: curSeq,
+							asOf: Date.now(),
+							actualIntervalSec,
+							degradedReason: snapshot.degradedNotice ?? null,
+							order: nextOrder,
+							health: snapshot.venueHealth,
+							hub,
+						}).slice(0, -1);
+						return `${envelopePrefix},${baseSerialized.slice(1)}`;
+					};
+
+					const needFull = seq === 0 || slowMissCount >= 3;
+					if (needFull) {
+						if (slowMissCount >= 3) epoch++;
+						slowMissCount = 0;
+						seq++;
+						prevSerializedByKey = nextMap;
+						prevOrder = nextOrder;
+						await stream.writeSSE({
+							event: "snapshot",
+							data: buildFullPayload(epoch, seq),
+							retry: 3000,
+						});
+						return;
+					}
+
+					// No row or ordering change -> emit lightweight heartbeat (NEVER overwrites row observedAt!)
+					if (upserts.length === 0 && removed.length === 0 && !orderChanged) {
+						slowMissCount = 0;
+						const venueDegraded = leaseVenues.flatMap((v) => hub.venues[v].degradedReasons);
+						await stream.writeSSE({
+							event: venueDegraded.length ? "degraded" : "heartbeat",
+							data: JSON.stringify({
+								schema: 2,
+								viewId,
+								epoch,
+								seq,
+								serverTime: Date.now(),
+								actualIntervalSec,
+								degradedReason: venueDegraded[0] ?? snapshot.degradedNotice ?? null,
+								health: snapshot.venueHealth,
+								hub,
+							}),
+						});
+						return;
+					}
+
+					const baseSeq = seq;
+					seq++;
+					slowMissCount = 0;
+					const deltaPayload = JSON.stringify({
+						schema: 2,
+						viewId,
+						epoch,
+						baseSeq,
+						seq,
+						observedAt: safeObservedAt,
+						asOf: Date.now(),
+						actualIntervalSec,
+						scope: snapshot.scope,
+						board: snapshot.board,
+						viewMode: snapshot.viewMode,
+						totalMatched: snapshot.totalMatched,
+						isCross,
+						upserts,
+						removed,
+						order: nextOrder,
+						health: snapshot.venueHealth,
+						degradedNotice: snapshot.degradedNotice,
+						hub,
 					});
+					prevSerializedByKey = nextMap;
+					prevOrder = nextOrder;
+
+					// Only build full payload when upsert ratio suggests delta might exceed full size
+					const likelySmaller = upserts.length * 2 < Math.max(1, list.length);
+					if (likelySmaller) {
+						await stream.writeSSE({ event: "delta", data: deltaPayload, retry: 3000 });
+					} else {
+						const fullPayload = buildFullPayload(epoch, seq);
+						if (Buffer.byteLength(deltaPayload, "utf8") >= Buffer.byteLength(fullPayload, "utf8")) {
+							await stream.writeSSE({ event: "snapshot", data: fullPayload, retry: 3000 });
+						} else {
+							await stream.writeSSE({ event: "delta", data: deltaPayload, retry: 3000 });
+						}
+					}
 				} catch (err) {
 					if (!closed) {
 						await stream
 							.writeSSE({
-								event: "error",
+								event: diffEnabled ? "degraded" : "error",
 								data: JSON.stringify({
+									schema: diffEnabled ? 2 : 1,
+									...(diffEnabled ? { viewId, epoch, seq, actualIntervalSec } : {}),
+									serverTime: Date.now(),
 									message: err instanceof BoardBusyError ? err.message : "实时榜单刷新失败",
+									degradedReason: err instanceof BoardBusyError ? "busy" : "upstream_error",
 								}),
 							})
 							.catch(finish);
 					}
 				} finally {
 					pushing = false;
+					if (pendingCoalesced && !closed) {
+						pendingCoalesced = false;
+						queueMicrotask(() => void pushTick());
+					}
 				}
 			};
 
 			try {
 				expiry = setTimeout(finish, SSE_REVALIDATE_MS);
-				void pushSnapshot();
+				void pushTick();
 				timer = setInterval(() => {
-					void pushSnapshot();
+					void pushTick();
 				}, intervalMs);
 				await done;
 			} finally {
 				c.req.raw.signal.removeEventListener("abort", finish);
 				if (timer) clearInterval(timer);
 				if (expiry) clearTimeout(expiry);
+				releaseLease();
 				activeSseClients = Math.max(0, activeSseClients - 1);
 			}
 		});
@@ -380,6 +648,41 @@ export function createMarketBoardRoutes(
 		if (denied) return denied;
 		const presets = await loadBoardPresets(db);
 		return c.json({ success: true, presets });
+	});
+
+	// Pure read-only preset & AST formula preview (zero DB writes, exempt from global write overlay via /preview)
+	app.post("/presets/preview", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		let body: Record<string, unknown>;
+		try {
+			const parsed = await readBoundedJson(c);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return c.json({ success: false, message: "请求体必须为 JSON 对象" }, 400);
+			}
+			body = parsed as Record<string, unknown>;
+		} catch (error) {
+			if (error instanceof PayloadTooLargeError) {
+				return c.json({ success: false, message: "请求体过大" }, 413);
+			}
+			return c.json({ success: false, message: "请求体必须为合法 JSON" }, 400);
+		}
+		try {
+			const preview = await previewBoardPreset(body as Parameters<typeof previewBoardPreset>[0]);
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				requestId: `req_${randomUUID().slice(0, 12)}`,
+				contractVersion: 2,
+				asOf: Date.now(),
+				preview,
+			});
+		} catch (error) {
+			if (error instanceof FormulaValidationError) {
+				return c.json({ success: false, code: error.code, message: error.message }, 400);
+			}
+			return c.json({ success: false, message: "公式预览失败，请稍后重试" }, 503);
+		}
 	});
 
 	app.post("/presets", async (c) => {
@@ -394,6 +697,12 @@ export function createMarketBoardRoutes(
 		} catch (error) {
 			if (error instanceof PayloadTooLargeError) {
 				return c.json({ success: false, message: "请求体过大" }, 413);
+			}
+			if (error instanceof PresetConflictError) {
+				return c.json({ success: false, code: "preset_revision_conflict", message: error.message, presets: error.currentPresets }, 409);
+			}
+			if (error instanceof FormulaValidationError) {
+				return c.json({ success: false, code: error.code, message: error.message }, 400);
 			}
 			return c.json(
 				{ success: false, message: error instanceof Error && error.message === "请输入榜单名称" ? error.message : "保存失败" },

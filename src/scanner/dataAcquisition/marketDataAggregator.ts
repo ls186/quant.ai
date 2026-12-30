@@ -919,6 +919,23 @@ export class MarketDataAggregator {
 	}
 
 	/**
+	 * Side-effect-free read-only snapshot of an existing symbol's rolling price series.
+	 * Never instantiates streams, fetches candles, or mutates aggregator state.
+	 */
+	public readImmutableSeriesSnapshot(
+		symbol: string,
+		maxAgeMs = 70 * 60_000,
+		now = Date.now(),
+	): ReadonlyArray<{ readonly ts: number; readonly price: number }> | null {
+		const base = normalizeBaseSymbol(symbol);
+		if (!base) return null;
+		const series = this.series.get(base) || this.series.get(`${base}_USDT`) || this.series.get(`${base}USDT`);
+		if (!series || series.pointCount === 0) return null;
+		const pts = series.readImmutablePoints(maxAgeMs, now);
+		return pts.length > 0 ? pts : null;
+	}
+
+	/**
 	 * 中文注释：标准化 symbol 到合约名（例如 BTC_USDT）
 	 */
 	private toContract(symbol: string): string {

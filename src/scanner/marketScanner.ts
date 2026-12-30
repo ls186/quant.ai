@@ -2156,6 +2156,32 @@ export function peekScannerResourceStats() {
 	return aggregator?.getResourceStats();
 }
 
+/**
+ * Side-effect-free read-only cold-start accessor for existing scanner rolling series.
+ * NEVER constructs a MarketScanner instance or acquires a discovery lease.
+ * Enforces exact exchange, assetClass (`crypto_perp`), and mainnet network match (v2 Section 5.1).
+ */
+export function peekExistingScannerSeries(
+	symbol: string,
+	expectedExchange: string,
+	assetClass: "crypto_perp" | "us_equity" = "crypto_perp",
+	maxAgeMs = 70 * 60_000,
+	now = Date.now(),
+): ReadonlyArray<{ readonly ts: number; readonly price: number }> | null {
+	if (assetClass !== "crypto_perp") return null;
+	const targetEx = String(expectedExchange || "").trim().toLowerCase();
+	const activeEx = String(process.env.EXCHANGE || "gate").trim().toLowerCase();
+	if (!targetEx || activeEx !== targetEx) return null;
+	// Board feeds always read public MAINNET quotes: never mix testnet scanner prices into mainnet boards!
+	const envPrefix = targetEx.toUpperCase();
+	const usingTestnet = process.env[`${envPrefix}_USE_TESTNET`] === "true" || (targetEx === "okx" && process.env.OKX_DEMO === "true");
+	const scannerForcedMainnet = process.env.SCANNER_USE_MAINNET === "true";
+	if (usingTestnet && !scannerForcedMainnet) return null;
+	const aggregator = sharedDiscovery() ? sharedFeeds.aggregator : scannerInstance?.getDataAggregator();
+	if (!aggregator) return null;
+	return aggregator.readImmutableSeriesSnapshot(symbol, maxAgeMs, now);
+}
+
 export function getMarketScanner(
 	config?: Partial<MarketScannerConfig>,
 ): MarketScanner {

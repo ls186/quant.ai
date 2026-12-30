@@ -22,6 +22,23 @@ export class RollingWindowSeries {
 		return this.points.length;
 	}
 
+	/**
+	 * Side-effect-free immutable snapshot of recent rolling price points for read-only cold-start seeding.
+	 */
+	readImmutablePoints(
+		maxAgeMs = 70 * 60_000,
+		now = Date.now(),
+	): ReadonlyArray<{ readonly ts: number; readonly price: number }> {
+		const cutoff = now - Math.max(60_000, maxAgeMs);
+		const copy: Array<{ readonly ts: number; readonly price: number }> = [];
+		for (const pt of this.points) {
+			if (pt.ts >= cutoff && pt.ts <= now + 5_000 && Number.isFinite(pt.price) && pt.price > 0) {
+				copy.push(Object.freeze({ ts: pt.ts, price: pt.price }));
+			}
+		}
+		return Object.freeze(copy);
+	}
+
 	// Keep the inclusive boundary used by push(), even after marketState expires.
 	isExpired(now: number): boolean {
 		const latest = this.points.at(-1);

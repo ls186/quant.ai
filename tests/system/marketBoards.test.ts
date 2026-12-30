@@ -45,6 +45,25 @@ import {
 	executeBoardResearchRun,
 	validateWeightedManifestPool,
 } from "../../src/services/marketBoards/researchRuns";
+import {
+	compileFormulaExpression,
+	evaluateCompiledFormula,
+	evaluateFormulaOnUniverse,
+	FormulaValidationError,
+} from "../../src/services/marketBoards/formulaEngine";
+import {
+	decodeBinanceBoardWsMessage,
+	decodeGateBoardWsMessage,
+	decodeOkxBoardWsMessage,
+	MarketBoardRealtimeHub,
+	marketBoardRealtimeHub,
+} from "../../src/services/marketBoards/realtimeHub";
+import {
+	clearEnrichmentCaches,
+	fetchPublicSymbolSentiment,
+	refreshBinanceTopOiSamples,
+	setEnrichmentTestOverride,
+} from "../../src/services/marketBoards/enrichmentFeeds";
 import { unifiedLabMutex } from "../../src/services/labMutex";
 
 function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange: MarketBoardExchange }): MarketBoardRow {
@@ -156,6 +175,7 @@ async function verifyFeedVersions() {
 				return ["BB", "XAU", "KR200", "UNCLASSIFIED"].map((base, i) => ({
 					name: base + "_USDT", contract: base + "_USDT", contract_type: ["", "metals", "indices"][i],
 					type: "direct", status: "trading", quanto_multiplier: 0.01, total_size: 100, funding_interval: 14400,
+					funding_next_apply: Math.floor((now + 3_600_000) / 1000),
 					funding_rate: -0.001, last: price, highest_bid: price - 0.02, lowest_ask: price + 0.02,
 					volume_24h_quote: 1e8, cur_time: now, create_time: now / 1000 - 3600,
 				}));
@@ -164,16 +184,19 @@ async function verifyFeedVersions() {
 				assert.equal(new URL(url).searchParams.get("limit"), "241");
 				return { data: Array.from({ length: 241 }, (_, i) => [now - i * 3_600_000, 1, 2, 1, 2, 100, 100, 200, i ? "1" : "0"]) };
 			}
+			if (path.endsWith("index-tickers")) {
+				return { data: ["BB", "XAU", "SOL", "UNCLASSIFIED"].map((base) => ({ instId: base + "-USDT", idxPx: 12, ts: now })) };
+			}
 			return { data: ["BB", "XAU", "SOL", "UNCLASSIFIED"].map((base, i) => ({
 				instId: base + "-USDT-SWAP", state: "live", instCategory: ["3", "4", "1"][i],
 				ctType: "linear", settleCcy: "USDT", ctValCcy: base, uly: base + "-USDT", ts: now,
-				last: 12, bidPx: 11.99, askPx: 12.01, volCcy24h: 1e7, oiUsd: 1e6,
+				last: 12, markPx: 12.012, bidPx: 11.99, askPx: 12.01, volCcy24h: 1e7, oiUsd: 1e6,
 				fundingRate: 0.0001, fundingTime: now + 3_600_000, nextFundingTime: now + 18_000_000,
 			})) };
 		} });
 		const query = { scope: "cross", board: "cross_arb" } as const;
 		const batch = await Promise.all(Array.from({ length: 32 }, () => getMarketBoardSnapshot(query, { db: counter })));
-		assert.equal(calls, 12);
+		assert.equal(calls, 13);
 		assert.equal(reads, 1);
 		assert.ok(batch.every(item => item === batch[0]));
 		assert.equal(JSON.parse(serializeBoardSnapshot(batch[0])).crossRows.length, 1);
@@ -181,6 +204,7 @@ async function verifyFeedVersions() {
 		assert.equal(batch[0].crossRows[0].longExchange, "gate");
 		const all = await fetchAllVenuesBoardSnapshots();
 		assert.deepEqual(all.okx.rows.map(r => r.symbol), ["SOL"]);
+		assert.equal(all.okx.rows[0].basisBps, 10, "OKX index-tickers must compute genuine mark-vs-index basis");
 		assert.deepEqual(all.gate.rows.map(r => r.symbol), ["BB"]);
 		assert.equal(all.gate.rows[0].openInterestUsd, 100);
 		assert.equal(all.gate.rows[0].listedDays, 0);
@@ -201,7 +225,7 @@ async function verifyFeedVersions() {
 		assert.equal(research.quant.holdingsOverlap.activeHoldingsCount, 1);
 		assert.equal(research.quant.holdingsOverlap.overlaps[0].heldSide, "long");
 		assert.equal(research.quant.holdingsOverlap.coverage, "complete");
-		assert.equal(calls, 12);
+		assert.equal(calls, 13);
 		assert.equal((await fetchPublicHourlyCandles("okx", "SOL")).length, 241);
 
 		const momentum = { scope: "binance", board: "momentum_5m" } as const;
@@ -239,6 +263,17 @@ async function verifyFeedVersions() {
 		staleTicker = true;
 		assert.equal((await fetchVenueBoardSnapshot("binance")).rows.length, 0);
 		staleTicker = false;
+		staleBook = false;
+		now += 31_000;
+		const beforeWs = await fetchVenueBoardSnapshot("binance");
+		assert.equal(beforeWs.rows[0]?.price, price);
+		const callsBeforeWs = calls;
+		// P0-1 regression: live WS overlay patch MUST invalidate normalized REST cache immediately without extra REST calls!
+		marketBoardRealtimeHub.ingestWsPatches([{ exchange: "binance", nativeContract: "BBUSDT", price: 987.65, observedAt: now + 500 }], now + 500);
+		const afterWs = await fetchVenueBoardSnapshot("binance");
+		assert.equal(afterWs.rows[0]?.price, 987.65, "WS overlay must bypass stale 20s REST normalized cache");
+		assert.equal(calls, callsBeforeWs, "WS overlay merge must NOT trigger extra REST calls");
+		marketBoardRealtimeHub.resetForTests();
 		emptyDirectory = true;
 		now += 16 * 60_000;
 		assert.equal((await fetchVenueBoardSnapshot("binance")).rows.length, 0);
@@ -910,6 +945,7 @@ async function run() {
 	await verifyUsabilityM20Batch02(db, now, candlesMap, fundingHist);
 	await verifyCuratedAndRegistryBatch03(db, now);
 	await verifyLabHandoffAndForwardEvalBatch04(db, now);
+	await verifyRealtimeHubFormulaAndSseV2Batch05(db, now);
 	await verifyMacroIsolation();
 	await verifyPublicQuota();
 	db.close();
@@ -2301,6 +2337,360 @@ async function verifyLabHandoffAndForwardEvalBatch04(
 	assert.equal(unifiedLabMutex.current(), null, "cancelled research run must release unifiedLabMutex promptly");
 
 	unifiedLabMutex.resetForTests();
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+}
+
+async function verifyRealtimeHubFormulaAndSseV2Batch05(
+	db: Pick<ReturnType<typeof createClient>, "execute">,
+	now: number,
+) {
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+	clearEnrichmentCaches();
+	marketBoardRealtimeHub.resetForTests();
+
+	// 1. Safe AST Formula Compiler & Evaluator (v2 Section 5.3)
+	const compiled = compileFormulaExpression("priceChange24h - spreadBps * 0.5 + clamp(fundingAnnualizedPct, -50, 50)", "single");
+	assert.ok(compiled.nodeCount <= 64 && compiled.maxDepth <= 8);
+	const okEval = evaluateCompiledFormula(compiled, { priceChange24h: 12, spreadBps: 4, fundingAnnualizedPct: 120 });
+	assert.equal(okEval.value, 60, "12 - 2 + clamp(120, -50, 50) = 60");
+	const divZero = evaluateCompiledFormula(compileFormulaExpression("priceChange24h / spreadBps", "single"), { priceChange24h: 10, spreadBps: 0 });
+	assert.equal(divZero.value, null);
+	assert.equal(divZero.reason, "division_by_zero");
+	const missingEval = evaluateCompiledFormula(compiled, { priceChange24h: 12, spreadBps: null, fundingAnnualizedPct: 10 });
+	assert.equal(missingEval.value, null, "missing field must NEVER silently turn into 0");
+	assert.equal(missingEval.reason, "missing_field");
+	assert.equal(missingEval.missingField, "spreadBps");
+
+	// Reject forbidden constructs: eval/Function, Object.prototype names, member access, unknown field, >256 chars, >8 depth, >64 nodes
+	assert.throws(() => compileFormulaExpression("eval(price)", "single"), FormulaValidationError);
+	assert.throws(() => compileFormulaExpression("constructor(price, 0, 100)", "single"), FormulaValidationError, "Object.prototype.constructor MUST be rejected");
+	assert.throws(() => compileFormulaExpression("toString(price, 0, 100)", "single"), FormulaValidationError, "Object.prototype.toString MUST be rejected");
+	assert.throws(() => compileFormulaExpression("price.constructor", "single"), FormulaValidationError);
+	assert.throws(() => compileFormulaExpression("entryPriceSpreadBps * 2", "single"), FormulaValidationError);
+	assert.throws(() => compileFormulaExpression("price + ".repeat(40) + "price", "single"), FormulaValidationError);
+	assert.throws(() => compileFormulaExpression("((((((((((price))))))))))", "single"), FormulaValidationError);
+	assert.throws(() => compileFormulaExpression("price + price + price + price + price + price + price + price + price", "single"), FormulaValidationError, "left-leaning chain exceeding depth 8 must be rejected");
+
+	// 2. Ranked-percentile template & Preview == Live Board exact-order invariant + 409 Preset Revision Conflict
+	const tLive = Date.now();
+	const rowsForFormula = [
+		makeRow({ symbol: "AAA", exchange: "binance", price: 10, priceChange24h: 25, spreadBps: 2, quoteVolume24h: 500_000_000, observedAt: tLive }),
+		makeRow({ symbol: "BBB", exchange: "binance", price: 20, priceChange24h: 15, spreadBps: 10, quoteVolume24h: 400_000_000, observedAt: tLive }),
+		makeRow({ symbol: "CCC", exchange: "binance", price: 30, priceChange24h: 5, spreadBps: 1, quoteVolume24h: 800_000_000, observedAt: tLive }),
+		makeRow({ symbol: "DDD", exchange: "binance", price: 40, priceChange24h: 2, spreadBps: 5, quoteVolume24h: 300_000_000, observedAt: tLive }),
+		makeRow({ symbol: "EEE", exchange: "binance", price: 50, priceChange24h: 8, spreadBps: null, quoteVolume24h: 250_000_000, observedAt: tLive }),
+	];
+	const snapVenues: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		binance: {
+			exchange: "binance",
+			rows: rowsForFormula,
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: rowsForFormula.length, fetchedAt: tLive, fundingFetchedAt: tLive, oiFetchedAt: null, error: null },
+		},
+		okx: { exchange: "okx", rows: [], health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 0, fetchedAt: tLive, fundingFetchedAt: tLive, oiFetchedAt: null, error: null } },
+		gate: { exchange: "gate", rows: [], health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 0, fetchedAt: tLive, fundingFetchedAt: tLive, oiFetchedAt: null, error: null } },
+	};
+	setMarketBoardTestOverrides({ snapshot: async (ex) => snapVenues[ex] });
+
+	const b05App = createMarketBoardRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance" },
+	);
+	const expr = "priceChange24h - spreadBps * 2";
+	const previewRes = await b05App.request("/presets/preview", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "binance", board: "gainers", formulaMode: "expression", expression: expr, missingPolicy: "exclude" }),
+	});
+	assert.equal(previewRes.status, 200);
+	const previewJson = (await previewRes.json()) as any;
+	assert.equal(previewJson.preview.matchedCount, 4, "EEE with null spreadBps must be excluded, not turned into 0");
+	assert.equal(previewJson.preview.excludedBreakdown["missing_field:spreadBps"], 1);
+	const previewSymbols = previewJson.preview.topSamples.map((s: any) => s.symbol);
+
+	const liveFormulaRes = await b05App.request(
+		`/snapshot?scope=binance&board=gainers&formulaMode=expression&expression=${encodeURIComponent(expr)}&missingPolicy=exclude`,
+		{ headers: { Authorization: "Bearer b05-u1" } },
+	);
+	assert.equal(liveFormulaRes.status, 200);
+	const liveFormulaJson = (await liveFormulaRes.json()) as any;
+	assert.deepEqual(
+		liveFormulaJson.snapshot.rows.map((r: any) => r.symbol),
+		previewSymbols,
+		"Preview and live snapshot MUST produce identical ordering on same snapshot",
+	);
+
+	// Weighted template insufficient samples guard (< 5)
+	const smallEval = evaluateFormulaOnUniverse(
+		rowsForFormula.slice(0, 3).map((r) => ({ row: r, symbol: r.symbol, candidateKey: r.symbol, values: { priceChange24h: r.priceChange24h, quoteVolume24h: r.quoteVolume24h, spreadBps: r.spreadBps } })),
+		"single",
+		{ formulaMode: "weighted_template", weightedTemplateId: "single_momentum_quality" },
+	);
+	assert.equal(smallEval.matchedCount, 0);
+	assert.ok(smallEval.excludedBreakdown["insufficient_samples(<5)"] === 1);
+
+	// P0-3: field-mode preview on `spread` (ascending default) MUST match live snapshot exact order!
+	const spreadPrev = await b05App.request("/presets/preview", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "binance", board: "spread", formulaMode: "field" }),
+	});
+	const spreadLive = await b05App.request("/snapshot?scope=binance&board=spread", { headers: { Authorization: "Bearer b05-u1" } });
+	assert.deepEqual(
+		((await spreadPrev.json()) as any).preview.topSamples.map((s: any) => s.symbol),
+		((await spreadLive.json()) as any).snapshot.rows.slice(0, 5).map((r: any) => r.symbol),
+		"field-mode preview on spread board MUST match live ascending spread order",
+	);
+
+	// P1-7: invalid formula on /snapshot MUST return 400 (not 503)
+	const badSnapFormula = await b05App.request(
+		`/snapshot?scope=binance&board=gainers&formulaMode=expression&expression=${encodeURIComponent("eval(price)")}`,
+		{ headers: { Authorization: "Bearer b05-u1" } },
+	);
+	assert.equal(badSnapFormula.status, 400);
+
+	// Preset optimistic concurrency: omitting expectedRevision OR stale revision OR renaming into another preset MUST fail 409 (P1-2)
+	const save1 = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ name: "AST榜", scope: "binance", board: "gainers", formulaMode: "expression", expression: expr }),
+	});
+	assert.equal(save1.status, 200);
+	const p1 = ((await save1.json()) as any).presets.find((p: any) => p.name === "AST榜");
+	assert.equal(p1.revision, 1);
+	const omitRevOverwrite = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ name: "AST榜", scope: "binance", board: "gainers", formulaMode: "expression", expression: "priceChange24h" }),
+	});
+	assert.equal(omitRevOverwrite.status, 409, "omitting expectedRevision on existing preset MUST fail with 409");
+	const save2 = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ id: p1.id, expectedRevision: 1, name: "AST榜", scope: "binance", board: "gainers", formulaMode: "expression", expression: "priceChange24h" }),
+	});
+	assert.equal(save2.status, 200);
+	const p2 = ((await save2.json()) as any).presets.find((p: any) => p.name === "AST榜");
+	assert.equal(p2.revision, 2);
+	const staleSave = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ id: p1.id, expectedRevision: 1, name: "AST榜", scope: "binance", board: "gainers", formulaMode: "expression", expression: "spreadBps" }),
+	});
+	assert.equal(staleSave.status, 409, "stale expectedRevision must fail with 409 conflict");
+	// Create second preset and ensure renaming p1 into pOther's name returns 409 without deleting pOther
+	const saveOther = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ name: "其他榜", scope: "binance", board: "gainers" }),
+	});
+	assert.equal(saveOther.status, 200);
+	const pOther = ((await saveOther.json()) as any).presets.find((p: any) => p.name === "其他榜");
+	const renameCollide = await b05App.request("/presets", {
+		method: "POST",
+		headers: { Authorization: "Bearer b05-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ id: p1.id, expectedRevision: 2, name: "其他榜", scope: "binance", board: "gainers" }),
+	});
+	assert.equal(renameCollide.status, 409, "renaming into an existing preset name MUST return 409 instead of deleting it");
+	await deleteBoardPreset(db, p1.id);
+	await deleteBoardPreset(db, pOther.id);
+
+	// 3. Demand-leased MarketBoardRealtimeHub + injected WS transport + 3-venue WS decoders + 60s idle release + budget shedding
+	let teardownCount = 0;
+	const openedSockets: Array<{ url: string; closed: boolean; listeners: Record<string, Array<(ev: any) => void>> }> = [];
+	const testHub = new MarketBoardRealtimeHub({
+		idleReleaseMs: 60,
+		onTeardown: () => { teardownCount++; },
+		wsFactory: (url) => {
+			const rec = { url, closed: false, listeners: {} as Record<string, Array<(ev: any) => void>> };
+			openedSockets.push(rec);
+			return {
+				readyState: 1,
+				send() {},
+				close() { rec.closed = true; },
+				addEventListener(type, fn) { (rec.listeners[type] ||= []).push(fn); },
+			};
+		},
+	});
+	testHub.setKnownContracts("binance", ["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
+	const relA = testHub.acquireLease("lease-a", ["binance"], { binance: ["BTCUSDT", "UNKNOWNUSDT"] }, tLive);
+	const relB = testHub.acquireLease("lease-b", ["binance"], { binance: ["ETHUSDT", "SOLUSDT"] }, tLive);
+	assert.ok(openedSockets.some((s) => s.url.includes("/market/stream")), "Binance hub must open /market/stream");
+	assert.ok(openedSockets.some((s) => s.url.includes("/public/stream")), "Binance hotspots must open separate /public/stream");
+	const mergedHotspots = testHub.getEffectiveHotspots("binance");
+	assert.deepEqual(mergedHotspots, ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "unknown contract rejected & fair round-robin merged");
+	assert.ok(mergedHotspots.length <= 30);
+
+	// Binance combined stream decoder: missing symbol NEVER refreshes its old clock!
+	const bnPatches = decodeBinanceBoardWsMessage({
+		stream: "!ticker@arr",
+		data: [{ e: "24hrTicker", E: tLive, s: "BTCUSDT", c: "99000", P: "3.2", q: "5000000000" }],
+	}, tLive);
+	assert.equal(bnPatches.length, 1);
+	assert.equal(testHub.ingestWsPatches(bnPatches, tLive), 1);
+	assert.equal(testHub.readWsOverlay("binance", "BTCUSDT")?.price, 99000);
+	assert.equal(testHub.readWsOverlay("binance", "ETHUSDT"), null, "omitted symbol must NOT fabricate or refresh overlay");
+
+	const bnBook = decodeBinanceBoardWsMessage({ stream: "btcusdt@bookTicker", data: { e: "bookTicker", E: tLive + 500, s: "BTCUSDT", b: "98999", a: "99001" } }, tLive + 500);
+	assert.equal(bnBook[0]?.bid, 98999);
+	assert.equal(bnBook[0]?.ask, 99001);
+
+	const okxAck = decodeOkxBoardWsMessage({ event: "subscribe", arg: { channel: "tickers", instId: "BTC-USDT-SWAP" } }, tLive);
+	assert.equal(okxAck.ack, true);
+	const okxTick = decodeOkxBoardWsMessage({ arg: { channel: "tickers" }, data: [{ instId: "BTC-USDT-SWAP", last: "99010", bidPx: "99009", askPx: "99011", ts: String(tLive) }] }, tLive);
+	assert.equal(okxTick.patches[0]?.price, 99010);
+
+	const gateTick = decodeGateBoardWsMessage({
+		event: "update",
+		channel: "futures.tickers",
+		time_ms: tLive,
+		result: [{ contract: "BTC_USDT", last: "99005", funding_rate: "0.0002", funding_next_apply: Math.floor((tLive + 3_600_000) / 1000) }],
+	}, tLive);
+	assert.equal(gateTick.patches[0]?.price, 99005);
+	assert.ok((gateTick.patches[0]?.nextFundingTimeMs ?? 0) > tLive);
+
+	// Priority budget shedding: Binance fallback 157/165 -> optional enrichment MUST be false!
+	assert.equal(testHub.isOptionalEnrichmentAllowed("binance", 157, 165, false), false, "fallback 157/165 must shed OI & sentiment");
+	assert.equal(testHub.isOptionalEnrichmentAllowed("binance", 40, 165, true), false, "coolingDown must shed optional enrichment");
+	assert.equal(testHub.isOptionalEnrichmentAllowed("binance", 40, 165, false), true);
+
+	// Releasing all leases tears down overlays & closes ALL isolated sockets after idleReleaseMs!
+	relA();
+	assert.equal(teardownCount, 0, "still 1 active lease");
+	relB();
+	await new Promise((r) => setTimeout(r, 110));
+	assert.equal(teardownCount, 1, "idle timer must tear down all board-only resources after last lease exits");
+	assert.ok(openedSockets.every((s) => s.closed), "all demand-leased sockets must close on idle teardown");
+	assert.equal(testHub.readWsOverlay("binance", "BTCUSDT"), null);
+
+	// P1-NEW regression: OKX socket starting in CONNECTING (readyState=0) MUST subscribe once 'open' fires!
+	const okxSentFrames: string[] = [];
+	let okxSockObj: { readyState: number; listeners: Record<string, Array<(ev: any) => void>> } | null = null;
+	const okxHub = new MarketBoardRealtimeHub({
+		idleReleaseMs: 60,
+		wsFactory: () => {
+			okxSockObj = { readyState: 0, listeners: {} };
+			return {
+				get readyState() { return okxSockObj!.readyState; },
+				send(data: string) { okxSentFrames.push(data); },
+				close() { okxSockObj!.readyState = 3; },
+				addEventListener(type, fn) { (okxSockObj!.listeners[type] ||= []).push(fn); },
+			};
+		},
+	});
+	okxHub.setKnownContracts("okx", ["BTC-USDT-SWAP"]);
+	const relOkx = okxHub.acquireLease("okx-l1", ["okx"], undefined, tLive);
+	okxHub.updateLeaseHotspots("okx-l1", { okx: ["BTC-USDT-SWAP"] });
+	assert.equal(okxSentFrames.length, 0, "must not send subscribe before socket is OPEN");
+	okxSockObj!.readyState = 1;
+	for (const fn of (okxSockObj!.listeners.open || [])) fn({});
+	assert.equal(okxSentFrames.length, 1, "must send OKX subscribe immediately upon open after pre-open hotspot update");
+	assert.match(okxSentFrames[0], /BTC-USDT-SWAP/);
+	relOkx();
+	okxHub.teardownAllResources();
+
+	// 4. Binance Top-50 OI sampling (requires active lease!) & 3-venue raw public sentiment (budget-reserved!)
+	let gateCalls = 0;
+	setEnrichmentTestOverride(async (url, ex) => {
+		if (ex === "binance" && url.includes("/fapi/v1/openInterest")) {
+			return { openInterest: "1234.5" };
+		}
+		if (ex === "gate" && url.includes("/contract_stats")) {
+			gateCalls++;
+			return [{ time: Math.floor(tLive / 1000), lsr_account: 1.45, top_lsr_account: 1.62, top_lsr_size: 1.18, lsr_taker: 0.94 }];
+		}
+		if (ex === "okx") {
+			if (url.includes("taker-volume")) return { data: [[String(tLive), "100", "125"]] };
+			return { data: [[String(tLive), "1.32"]] };
+		}
+		return [];
+	});
+	// Zero active lease MUST refuse background Binance OI sampling (P0-2)
+	const oiIdle = await refreshBinanceTopOiSamples(
+		[{ symbol: "BTC", contract: "BTCUSDT", refPrice: 100_000 }],
+		{ budgetUsed: 10, budgetLimit: 165, coolingDown: false, now: tLive },
+	);
+	assert.equal(oiIdle.sampledCount, 0);
+	assert.equal(oiIdle.degradedReason, "no_active_lease");
+	const relOi = marketBoardRealtimeHub.acquireLease("oi-test", ["binance"], undefined, tLive);
+	const oiCov = await refreshBinanceTopOiSamples(
+		[{ symbol: "BTC", contract: "BTCUSDT", refPrice: 100_000 }, { symbol: "ETH", contract: "ETHUSDT", refPrice: 3_000 }],
+		{ budgetUsed: 20, budgetLimit: 165, coolingDown: false, now: tLive },
+	);
+	assert.equal(oiCov.sampledCount, 2);
+	assert.equal(oiCov.denominatorCount, 2);
+	assert.equal(oiCov.coveragePct, 100);
+	const oiShed = await refreshBinanceTopOiSamples(
+		[{ symbol: "SOL", contract: "SOLUSDT", refPrice: 200 }],
+		{ budgetUsed: 155, budgetLimit: 165, coolingDown: false, now: tLive },
+	);
+	assert.equal(oiShed.degradedReason, "budget_shed");
+	relOi();
+
+	let reservedSentWeight = 0;
+	const gateSent = await fetchPublicSymbolSentiment("gate", "BTC", {
+		budgetUsed: 2,
+		budgetLimit: 24,
+		reserveWeight: (w) => { reservedSentWeight += w; return true; },
+		now: tLive,
+	});
+	assert.equal(gateCalls, 1, "Gate sentiment MUST coalesce into 1 contract_stats call");
+	assert.equal(reservedSentWeight, 1, "Gate sentiment MUST reserve 1 budget unit");
+	assert.equal(gateSent.metrics.length, 4);
+	assert.equal(gateSent.metrics.find((m) => m.key === "topPositionRatio")?.value, 1.18);
+
+	// Exhausted reserveWeight MUST shed sentiment requests instead of bypassing budget (P0-2)
+	const shedSent = await fetchPublicSymbolSentiment("binance", "SOL", {
+		budgetUsed: 10,
+		budgetLimit: 165,
+		reserveWeight: () => false,
+		now: tLive,
+	});
+	assert.ok(shedSent.metrics.every((m) => m.status === "budget_shed"));
+
+	const okxSent = await fetchPublicSymbolSentiment("okx", "BTC", { budgetUsed: 2, budgetLimit: 24, now: tLive });
+	assert.equal(okxSent.metrics.find((m) => m.key === "globalAccountRatio")?.granularity, "currency");
+	assert.equal(okxSent.metrics.find((m) => m.key === "topPositionRatio")?.granularity, "contract");
+	assert.equal(okxSent.metrics.find((m) => m.key === "takerBuySellRatio")?.value, 1.25);
+
+	// 5. SSE v2 negotiation (`?diff=1&intervalSec=1`) emits schema=2 snapshot -> heartbeat -> delta
+	const v2Ctrl = new AbortController();
+	const v2Res = await b05App.request("/stream?scope=binance&board=gainers&diff=1&intervalSec=1", {
+		headers: { Authorization: "Bearer b05-u1" },
+		signal: v2Ctrl.signal,
+	});
+	assert.equal(v2Res.status, 200);
+	const v2Reader = v2Res.body!.getReader();
+	const chunk1 = new TextDecoder().decode((await v2Reader.read()).value);
+	assert.match(chunk1, /event: snapshot/);
+	assert.match(chunk1, /"schema":2/);
+	assert.match(chunk1, /"seq":1/);
+	// Wait 1.1s with unchanged data -> must emit heartbeat (NOT overwriting observedAt)
+	const chunk2 = new TextDecoder().decode((await v2Reader.read()).value);
+	assert.match(chunk2, /event: (heartbeat|degraded)/);
+	// Mutate price in a fresh immutable snapshot -> next tick emits delta (or snapshot if smaller) with seq=2
+	const tLive2 = Date.now();
+	snapVenues.binance = {
+		...snapVenues.binance,
+		rows: rowsForFormula.map((r, i) => (i === 0 ? { ...r, price: 11.5, priceChange24h: 30, observedAt: tLive2 } : { ...r, observedAt: tLive2 })),
+		health: { ...snapVenues.binance.health, fetchedAt: tLive2 },
+	};
+	const chunk3 = new TextDecoder().decode((await v2Reader.read()).value);
+	assert.match(chunk3, /event: (delta|snapshot)/);
+	assert.match(chunk3, /"seq":2/);
+	v2Ctrl.abort();
+	await v2Reader.cancel();
+
+	// /hub/status returns diagnostics + formulaMeta
+	const hubRes = await b05App.request("/hub/status", { headers: { Authorization: "Bearer b05-u1" } });
+	assert.equal(hubRes.status, 200);
+	const hubJson = (await hubRes.json()) as any;
+	assert.ok(Array.isArray(hubJson.formulaMeta?.templates) && hubJson.formulaMeta.templates.length >= 3);
+
+	setEnrichmentTestOverride(null);
+	marketBoardRealtimeHub.resetForTests();
 	clearSelectionStore();
 	clearPortfolioAnalysisCache();
 }

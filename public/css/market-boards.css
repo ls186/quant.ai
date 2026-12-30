@@ -1622,3 +1622,14 @@
         height: 34px;
     }
 }
+
+/* Batch 05 preset formula modal layout & strict [hidden] visibility */
+#mb-preset-modal [hidden] {
+    display: none !important;
+}
+
+.mb-preset-mode-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 8px;
+}

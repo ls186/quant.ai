@@ -295,8 +295,19 @@
         excludeStables: saved.excludeStables !== false,
         limit: Number(saved.limit || 30) || 30,
         sortBy: '',
-        sortDir: 'desc',
-        intervalSec: [0, 5, 8, 15].includes(saved.intervalSec) ? saved.intervalSec : 5,
+        sortDir: saved.sortDir === 'asc' ? 'asc' : 'desc',
+        formulaMode: ['weighted_template', 'expression'].includes(saved.formulaMode) ? saved.formulaMode : 'field',
+        weightedTemplateId: typeof saved.weightedTemplateId === 'string' ? saved.weightedTemplateId : '',
+        expression: typeof saved.expression === 'string' ? saved.expression : '',
+        missingPolicy: saved.missingPolicy === 'bottom' ? 'bottom' : 'exclude',
+        formulaMeta: null,
+        lastPresetPreview: null,
+        hubDiag: null,
+        streamViewId: '',
+        streamEpoch: 0,
+        streamSeq: 0,
+        sentimentCache: new Map(),
+        intervalSec: [0, 1, 5, 8, 15].includes(saved.intervalSec) ? saved.intervalSec : 5,
         paused: false,
         capabilities: null,
         venueHealth: null,
@@ -350,6 +361,11 @@
                 maxSpreadBps: state.maxSpreadBps,
                 excludeStables: state.excludeStables,
                 limit: state.limit,
+                sortDir: state.sortDir,
+                formulaMode: state.formulaMode,
+                weightedTemplateId: state.weightedTemplateId,
+                expression: state.expression,
+                missingPolicy: state.missingPolicy,
                 intervalSec: state.intervalSec,
                 basket: state.basket,
                 basketEntries: state.basketEntries,
@@ -439,6 +455,17 @@
             params.set('sortBy', state.sortBy);
             params.set('sortDir', state.sortDir);
         }
+        if (state.formulaMode === 'weighted_template' && state.weightedTemplateId) {
+            params.set('formulaMode', 'weighted_template');
+            params.set('weightedTemplateId', state.weightedTemplateId);
+            params.set('sortDir', state.sortDir || 'desc');
+            params.set('missingPolicy', state.missingPolicy || 'exclude');
+        } else if (state.formulaMode === 'expression' && state.expression) {
+            params.set('formulaMode', 'expression');
+            params.set('expression', state.expression);
+            params.set('sortDir', state.sortDir || 'desc');
+            params.set('missingPolicy', state.missingPolicy || 'exclude');
+        }
         for (const [k, v] of Object.entries(extra)) {
             if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
         }
@@ -470,6 +497,8 @@
             state.activeExchange = data.activeExchange || state.activeExchange;
             state.capabilities = data.capabilities || state.capabilities;
             state.venueHealth = data.venueHealth || state.venueHealth;
+            if (data.hub) state.hubDiag = data.hub;
+            if (data.formulaMeta) state.formulaMeta = data.formulaMeta;
             state.presets = Array.isArray(data.presets) ? data.presets : [];
             if (!state.initializedScope) {
                 state.initializedScope = true;
@@ -567,17 +596,20 @@
             return;
         }
 
-        const qs = buildQueryString({ intervalSec: state.intervalSec });
+        const qs = buildQueryString({ intervalSec: state.intervalSec, diff: 1 });
         if (!forceRestart && state.sse && state.sseKey === qs) return;
 
         stopStream();
         state.sseKey = qs;
+        state.streamViewId = '';
+        state.streamEpoch = 0;
+        state.streamSeq = 0;
 
         if (typeof EventSource === 'undefined') {
             void fetchSnapshotOnce();
             state.fallbackTimer = setInterval(() => {
                 if (!state.snapshotRequest) void fetchSnapshotOnce();
-            }, state.intervalSec * 1000);
+            }, Math.max(1, state.intervalSec) * 1000);
             setLiveIndicator('live', '定时刷新中');
             return;
         }
@@ -586,13 +618,96 @@
         const es = new EventSource(`/api/market-boards/stream?${qs}`);
         state.sse = es;
 
+        const rowKeyOf = (r) => String(r?.candidateKey || `${r?.exchange || ''}:${r?.symbol || ''}:${r?.longExchange || ''}:${r?.shortExchange || ''}`);
+
         es.addEventListener('snapshot', (ev) => {
-            if (state.sse !== es || qs !== buildQueryString({ intervalSec: state.intervalSec })) return;
+            if (state.sse !== es || qs !== buildQueryString({ intervalSec: state.intervalSec, diff: 1 })) return;
             try {
                 const snap = JSON.parse(ev.data);
                 state.snapshotRequest?.abort();
+                if (snap.schema === 2) {
+                    state.streamViewId = snap.viewId || '';
+                    state.streamEpoch = Number(snap.epoch || 0);
+                    state.streamSeq = Number(snap.seq || 0);
+                    if (snap.hub) state.hubDiag = snap.hub;
+                }
                 applySnapshot(snap);
-                setLiveIndicator('live', '实时推送中');
+                setLiveIndicator('live', snap.schema === 2 ? '增量推送中' : '实时推送中');
+            } catch {}
+        });
+
+        es.addEventListener('delta', (ev) => {
+            if (state.sse !== es || qs !== buildQueryString({ intervalSec: state.intervalSec, diff: 1 })) return;
+            try {
+                const d = JSON.parse(ev.data);
+                // Strictly verify viewId, epoch, and baseSeq continuity; resync full on any gap/mismatch!
+                if (
+                    d.schema !== 2
+                    || !state.snapshot
+                    || d.viewId !== state.streamViewId
+                    || Number(d.epoch) !== state.streamEpoch
+                    || Number(d.baseSeq) !== state.streamSeq
+                ) {
+                    startStream(true);
+                    return;
+                }
+                state.streamSeq = Number(d.seq);
+                if (d.hub) state.hubDiag = d.hub;
+                const isCross = Boolean(d.isCross || state.snapshot.scope === 'cross');
+                const currentList = isCross ? (state.snapshot.crossRows || []) : (state.snapshot.rows || []);
+                const byKey = new Map();
+                for (const item of currentList) byKey.set(rowKeyOf(item), item);
+                for (const rm of (d.removed || [])) byKey.delete(rm);
+                for (const up of (d.upserts || [])) byKey.set(rowKeyOf(up), up);
+                const ordered = [];
+                for (const k of (d.order || [])) {
+                    const hit = byKey.get(k);
+                    if (!hit) {
+                        // Unknown key in order -> trigger full snapshot recovery
+                        startStream(true);
+                        return;
+                    }
+                    ordered.push(hit);
+                }
+                const merged = {
+                    ...state.snapshot,
+                    generatedAt: typeof d.asOf === 'number' && Number.isFinite(d.asOf)
+                        ? Math.max(state.snapshot.generatedAt || 0, d.asOf)
+                        : (state.snapshot.generatedAt || 0),
+                    observedAt: d.observedAt !== undefined ? d.observedAt : state.snapshot.observedAt,
+                    totalMatched: d.totalMatched ?? ordered.length,
+                    rows: isCross ? [] : ordered,
+                    crossRows: isCross ? ordered : [],
+                    venueHealth: d.health || state.snapshot.venueHealth,
+                    degradedNotice: d.degradedNotice,
+                };
+                applySnapshot(merged);
+                setLiveIndicator('live', '增量推送中');
+            } catch {
+                startStream(true);
+            }
+        });
+
+        // Heartbeat / degraded NEVER overwrite market field observedAt clocks (v2 Section 5.4)!
+        es.addEventListener('heartbeat', (ev) => {
+            if (state.sse !== es) return;
+            try {
+                const hb = JSON.parse(ev.data);
+                if (hb.health) state.venueHealth = hb.health;
+                if (hb.hub) state.hubDiag = hb.hub;
+                renderHealthStrip();
+                setLiveIndicator('live', '增量推送中');
+            } catch {}
+        });
+
+        es.addEventListener('degraded', (ev) => {
+            if (state.sse !== es) return;
+            try {
+                const dg = JSON.parse(ev.data);
+                if (dg.health) state.venueHealth = dg.health;
+                if (dg.hub) state.hubDiag = dg.hub;
+                renderHealthStrip();
+                setLiveIndicator('connecting', '已降级限频');
             } catch {}
         });
 
@@ -985,6 +1100,37 @@
         }
 
         const existingWatch = state.watchlist.find((w) => w.candidateKey === rowKey);
+        const freshMap = { live: { lbl: '实时', tone: 'ok' }, delayed: { lbl: '延迟', tone: 'warn' }, stale: { lbl: '过期', tone: 'danger' }, unavailable: { lbl: '不可用', tone: 'warn' } };
+        const fresh = !isCross && row.freshness ? row.freshness : null;
+        const freshnessHtml = fresh
+            ? `<div class="mono text-dim" style="font-size:10.5px; margin-top:4px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span>${esc(t('字段新鲜度'))}:</span>
+                <span class="mb-row-tag" data-tone="${freshMap[fresh.quote]?.tone || ''}">${esc(t(freshMap[fresh.quote]?.lbl || fresh.quote))}</span>
+                ${fresh.quoteAgeMs != null ? `<span>${Math.round(fresh.quoteAgeMs / 1000)}s</span>` : ''}
+            </div>`
+            : '';
+        const sentimentVenue = isCross ? row.longExchange : row.exchange;
+        const sentimentCacheKey = `${sentimentVenue}:${row.symbol}`;
+        const sentimentData = state.sentimentCache.get(sentimentCacheKey);
+        const sentLabelMap = {
+            globalAccountRatio: '全体账户多空比',
+            topAccountRatio: '大户账户多空比',
+            topPositionRatio: '大户持仓多空比',
+            takerBuySellRatio: '主动买卖量比',
+        };
+        const sentimentHtml = sentimentData
+            ? (sentimentData.loading
+                ? `<div class="text-dim" style="font-size:10.5px;">${esc(t('正在查询公开情绪…'))}</div>`
+                : `<div class="mono text-dim" style="font-size:10.5px; display:flex; flex-direction:column; gap:2px; margin-top:4px;">
+                    ${(sentimentData.metrics || []).map((m) => {
+                        const gran = m.granularity === 'currency' ? t('币种粒度') : t('合约粒度');
+                        const valStr = m.status === 'ok' && m.value != null
+                            ? `${m.value}`
+                            : (m.status === 'budget_shed' ? t('预算降级') : t('不可用'));
+                        return `<div>${esc(t(sentLabelMap[m.key] || m.key))} (${esc(gran)}): <strong>${esc(valStr)}</strong></div>`;
+                    }).join('')}
+                </div>`)
+            : '';
         const defaultMetric = isCross
             ? (state.board === 'cross_spread' ? 'entryPriceSpreadBps' : 'annualizedSpreadPct')
             : 'priceChange24h';
@@ -1006,6 +1152,8 @@
                         ${drivers.length ? `<ul class="mb-detail-list">${drivers.map((d) => `<li>${esc(translateCuratedText(d))}</li>`).join('')}</ul>` : ''}
                         <div class="text-dim" style="font-size:11.5px;"><strong>${esc(t('主要不确定性'))}:</strong> ${esc(translateCuratedText(uncertainty))}</div>
                         ${scenarioHtml}
+                        ${freshnessHtml}
+                        ${sentimentHtml}
                         ${altDirs}
                     </div>
                     <div class="mb-detail-card">
@@ -1013,6 +1161,7 @@
                         ${diagBody}
                         <div style="margin-top:auto; display:flex; gap:6px; flex-wrap:wrap;">
                             <button type="button" class="mb-mini-btn is-secondary" data-mb-register-row-manifest="${esc(rowKey)}" data-row-sel="${esc(row.selectionId || '')}">${esc(t('登记此候选清单'))}</button>
+                            ${sentimentVenue ? `<button type="button" class="mb-mini-btn is-secondary" data-mb-load-sentiment="${esc(sentimentVenue)}:${esc(row.symbol)}" data-readonly-exempt="1">${esc(t('查询公开情绪'))}</button>` : ''}
                         </div>
                     </div>
                     <div class="mb-detail-card">
@@ -1615,7 +1764,14 @@
             if (state.scope !== 'cross' && state.capabilities?.[state.scope]) {
                 const cap = state.capabilities[state.scope];
                 caps.push(t('批量费率'));
-                caps.push(cap.supportsBulkOpenInterest ? t('全量 OI') : t('OI 需切所/跨所'));
+                if (cap.supportsBulkOpenInterest) {
+                    caps.push(t('全量 OI'));
+                } else if (state.scope === 'binance' && state.hubDiag?.binanceOiCoverage?.sampledCount > 0) {
+                    const cov = state.hubDiag.binanceOiCoverage;
+                    caps.push(t('Top50 OI 采样 {n}/{d}', { n: cov.sampledCount, d: cov.denominatorCount }));
+                } else {
+                    caps.push(t('OI 需切所/跨所'));
+                }
                 if (cap.supportsTradFiEquityPerp) caps.push(t('支持美股永续'));
             } else if (state.scope === 'cross') {
                 caps.push(t('周期已归一化年化'));
@@ -1650,10 +1806,63 @@
         return state.sortDir === 'asc' ? ' ▲' : ' ▼';
     }
 
+    function captureTableFocusState() {
+        const tableWrap = document.querySelector('#tab-boards .mb-table-wrap');
+        const active = document.activeElement;
+        const tbody = $('mb-table-body');
+        let focusMeta = null;
+        if (active && tbody && tbody.contains(active)) {
+            const tr = active.closest('tr[data-row-key], tr[data-detail-for]');
+            const rk = tr?.dataset?.rowKey || tr?.dataset?.detailFor || '';
+            const attrs = ['data-mb-toggle', 'data-mb-expand', 'data-mb-watch', 'data-mb-chart', 'data-mb-load-sentiment', 'data-mb-register-row-manifest', 'data-wf'];
+            let matchedAttr = null;
+            for (const a of attrs) {
+                if (active.hasAttribute(a)) {
+                    matchedAttr = [a, active.getAttribute(a) || ''];
+                    break;
+                }
+            }
+            const isChk = active.classList?.contains('mb-row-chk');
+            if (rk && (matchedAttr || isChk)) {
+                focusMeta = { rk, matchedAttr, isChk };
+            }
+        }
+        return {
+            scrollLeft: tableWrap?.scrollLeft ?? 0,
+            scrollTop: tableWrap?.scrollTop ?? 0,
+            focusMeta,
+        };
+    }
+
+    function restoreTableFocusState(savedFocus) {
+        if (!savedFocus) return;
+        const tableWrap = document.querySelector('#tab-boards .mb-table-wrap');
+        if (tableWrap) {
+            tableWrap.scrollLeft = savedFocus.scrollLeft;
+            tableWrap.scrollTop = savedFocus.scrollTop;
+        }
+        const fm = savedFocus.focusMeta;
+        if (!fm) return;
+        const tbody = $('mb-table-body');
+        if (!tbody) return;
+        const rowSel = `tr[data-row-key="${CSS.escape(fm.rk)}"], tr[data-detail-for="${CSS.escape(fm.rk)}"]`;
+        const tr = tbody.querySelector(rowSel);
+        if (!tr) return;
+        const target = fm.isChk
+            ? tr.querySelector('.mb-row-chk')
+            : fm.matchedAttr
+                ? tr.querySelector(`[${fm.matchedAttr[0]}="${CSS.escape(fm.matchedAttr[1])}"]`)
+                : null;
+        if (target && typeof target.focus === 'function') {
+            try { target.focus({ preventScroll: true }); } catch {}
+        }
+    }
+
     function renderBoardTable(flashes = new Map()) {
         const thead = $('mb-table-head');
         const tbody = $('mb-table-body');
         if (!thead || !tbody) return;
+        const savedFocus = captureTableFocusState();
 
         if (!state.snapshot) {
             tbody.innerHTML = `<tr><td colspan="11" class="mb-empty-state">${esc(t(state.paused ? '已暂停，请手动刷新或恢复推送。' : '正在同步交易所实时榜单…'))}</td></tr>`;
@@ -1662,6 +1871,7 @@
 
         if (state.scope === 'cross') {
             renderCrossTable(thead, tbody);
+            restoreTableFocusState(savedFocus);
             return;
         }
 
@@ -1767,6 +1977,7 @@
             </tr>${expanded ? renderRowDetailExpansion(r, rowKey, 11, false) : ''}`;
         }).join('');
         syncWriteGating();
+        restoreTableFocusState(savedFocus);
     }
 
     function renderCrossTable(thead, tbody) {
@@ -2650,6 +2861,39 @@
     // CUSTOM PRESET MODAL & NAVIGATION ACTIONS
     // =========================================================================
 
+    function syncPresetModalFormulaUI() {
+        const mode = $('mb-preset-formula-mode')?.value || 'field';
+        const tplWrap = $('mb-preset-template-wrap');
+        const exprWrap = $('mb-preset-expr-wrap');
+        const tplSel = $('mb-preset-template-select');
+        const hintEl = $('mb-preset-fields-hint');
+        const formulaScope = state.scope === 'cross' ? 'cross' : 'single';
+        if (tplWrap) {
+            tplWrap.hidden = mode !== 'weighted_template';
+            tplWrap.style.display = mode === 'weighted_template' ? '' : 'none';
+        }
+        if (exprWrap) {
+            exprWrap.hidden = mode !== 'expression';
+            exprWrap.style.display = mode === 'expression' ? '' : 'none';
+        }
+        if (tplSel) {
+            const templates = (state.formulaMeta?.templates || []).filter((it) => it.scope === formulaScope);
+            const fallbackTpls = formulaScope === 'cross'
+                ? [{ id: 'cross_arb_quality', label: '跨所费率差与入场价差综合' }]
+                : [{ id: 'single_momentum_quality', label: '动量与流动性质量均衡' }, { id: 'single_carry_liquidity', label: '费率收益与盘口质量' }];
+            const list = templates.length ? templates : fallbackTpls;
+            const prev = tplSel.value;
+            tplSel.innerHTML = list.map((it) => `<option value="${esc(it.id)}">${esc(t(it.label))}</option>`).join('');
+            if (prev && list.some((it) => it.id === prev)) tplSel.value = prev;
+        }
+        if (hintEl) {
+            const fields = state.formulaMeta?.fields?.[formulaScope] || (formulaScope === 'cross'
+                ? ['annualizedSpreadPct', 'entryPriceSpreadBps', 'minLegVolume24h', 'estimatedRoundTripCostBps', 'breakEvenDays']
+                : ['priceChange24h', 'priceChange5m', 'quoteVolume24h', 'spreadBps', 'fundingAnnualizedPct', 'basisBps', 'openInterestUsd']);
+            hintEl.textContent = `${t('白名单字段')}: ${fields.join(', ')} · min/max/abs/clamp`;
+        }
+    }
+
     function openSavePresetModal() {
         if (isWriteConfigLocked()) {
             showToast(t('自定义榜单'), t('当前为配置只读态，无法保存自定义榜'), 'warning');
@@ -2658,16 +2902,99 @@
         const modal = $('mb-preset-modal');
         const input = $('mb-preset-name-input');
         const summary = $('mb-preset-summary');
+        const previewBox = $('mb-preset-preview-box');
         if (!modal || !input) return;
         const boardLabel = [...SINGLE_BOARDS, ...CROSS_BOARDS].find((b) => b.id === state.board)?.label || state.board;
         input.value = `${state.scope === 'cross' ? t('跨三所对比') : VENUE_NAME[state.scope]} · ${t(boardLabel)}`;
+        if ($('mb-preset-formula-mode')) $('mb-preset-formula-mode').value = state.formulaMode || 'field';
+        if ($('mb-preset-missing-policy')) $('mb-preset-missing-policy').value = state.missingPolicy || 'exclude';
+        if ($('mb-preset-expression-input')) $('mb-preset-expression-input').value = state.expression || '';
+        syncPresetModalFormulaUI();
+        if (state.weightedTemplateId && $('mb-preset-template-select')) {
+            $('mb-preset-template-select').value = state.weightedTemplateId;
+        }
+        state.lastPresetPreview = null;
+        if (previewBox) {
+            previewBox.hidden = true;
+            previewBox.innerHTML = '';
+        }
         if (summary) {
             const describe = () => `${t('范围')}: ${state.scope.toUpperCase()} | ${t('榜单')}: ${t(boardLabel)} | ${t('最低成交额')}: ${state.minVol > 0 ? fmtUsdCompact(state.minVol) : t('不限')} | ${t('最大价差')}: ${state.maxSpreadBps ? `${state.maxSpreadBps}bps` : t('不限')} | Top ${state.limit}`;
             if (window.QuantI18n?.bind) window.QuantI18n.bind(summary, describe);
             else summary.textContent = describe();
         }
         modal.classList.add('show');
-        setTimeout(() => input.focus(), 60);
+        input.focus();
+    }
+
+    function renderPresetPreviewBox() {
+        const previewBox = $('mb-preset-preview-box');
+        if (!previewBox) return;
+        const p = state.lastPresetPreview;
+        if (!p) return;
+        if (p.error) {
+            previewBox.hidden = false;
+            previewBox.innerHTML = `<div class="text-red" style="font-size:11.5px;">${esc(t(p.error))}</div>`;
+            return;
+        }
+        const exclParts = Object.entries(p.excludedBreakdown || {}).map(([k, v]) => `${k}:${v}`).join(' · ');
+        const covParts = Object.entries(p.fieldCoverage || {}).map(([k, v]) => `${k} ${v.coveragePct}%`).join(' · ');
+        const topHtml = (p.topSamples || []).map((s) =>
+            `<span class="mb-row-tag" translate="no">#${esc(s.rank)} ${esc(s.symbol)} (${s.score != null ? esc(s.score) : '--'})</span>`,
+        ).join(' ');
+        previewBox.hidden = false;
+        previewBox.innerHTML = `
+            <div class="mb-reg-item-head">
+                <span style="font-weight:700; font-size:11.5px;">${esc(t('命中 {m}/{tot} 标的', { m: p.matchedCount, tot: p.totalCandidates }))}</span>
+                ${p.astStats ? `<span class="mono text-dim" style="font-size:10.5px;">AST ${esc(p.astStats.nodeCount)}n/${esc(p.astStats.maxDepth)}d</span>` : ''}
+            </div>
+            <div class="mono text-dim" style="font-size:10.5px;">${esc(t('前五样本'))}: ${topHtml || '--'}</div>
+            ${covParts ? `<div class="mono text-dim" style="font-size:10.5px;">${esc(t('字段覆盖'))}: ${esc(covParts)}</div>` : ''}
+            ${exclParts ? `<div class="mono text-dim" style="font-size:10.5px;">${esc(t('排除原因'))}: ${esc(exclParts)}</div>` : ''}
+        `;
+    }
+
+    async function previewPresetFormula() {
+        const previewBox = $('mb-preset-preview-box');
+        if (!previewBox) return;
+        const formulaMode = $('mb-preset-formula-mode')?.value || 'field';
+        const weightedTemplateId = $('mb-preset-template-select')?.value || '';
+        const expression = ($('mb-preset-expression-input')?.value || '').trim();
+        const missingPolicy = $('mb-preset-missing-policy')?.value || 'exclude';
+        previewBox.hidden = false;
+        previewBox.innerHTML = `<div class="text-dim" style="font-size:11.5px;">${esc(t('正在预览公式…'))}</div>`;
+        try {
+            const resp = await fetch('/api/market-boards/presets/preview', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                body: JSON.stringify({
+                    scope: state.scope,
+                    board: state.board,
+                    viewMode: state.viewMode,
+                    query: state.query || undefined,
+                    minVolume24h: state.minVol,
+                    maxSpreadBps: state.maxSpreadBps ? Number(state.maxSpreadBps) : null,
+                    excludeStablecoins: state.excludeStables,
+                    limit: state.limit,
+                    sortBy: state.sortBy || undefined,
+                    sortDir: state.sortDir,
+                    formulaMode,
+                    weightedTemplateId: formulaMode === 'weighted_template' ? weightedTemplateId : undefined,
+                    expression: formulaMode === 'expression' ? expression : undefined,
+                    missingPolicy,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.success || !data.preview) {
+                throw new Error(data.message || '公式预览失败，请稍后重试');
+            }
+            state.lastPresetPreview = data.preview;
+            renderPresetPreviewBox();
+        } catch (err) {
+            state.lastPresetPreview = { error: err.message || '公式预览失败，请稍后重试' };
+            renderPresetPreviewBox();
+        }
     }
 
     async function submitSavePreset() {
@@ -2681,6 +3008,11 @@
             showToast(t('自定义榜单'), t('请输入榜单名称'), 'warning');
             return;
         }
+        const formulaMode = $('mb-preset-formula-mode')?.value || 'field';
+        const weightedTemplateId = $('mb-preset-template-select')?.value || '';
+        const expression = ($('mb-preset-expression-input')?.value || '').trim();
+        const missingPolicy = $('mb-preset-missing-policy')?.value || 'exclude';
+        const existing = state.presets.find((p) => p.name === name);
         try {
             const resp = await fetch('/api/market-boards/presets', {
                 method: 'POST',
@@ -2690,6 +3022,8 @@
                     'X-Quant-No-Overlay': '1',
                 }),
                 body: JSON.stringify({
+                    id: existing?.id,
+                    expectedRevision: existing?.revision,
                     name,
                     scope: state.scope,
                     board: state.board,
@@ -2699,18 +3033,55 @@
                     limit: state.limit,
                     sortBy: state.sortBy || undefined,
                     sortDir: state.sortDir,
+                    formulaMode,
+                    weightedTemplateId: formulaMode === 'weighted_template' ? weightedTemplateId : undefined,
+                    expression: formulaMode === 'expression' ? expression : undefined,
+                    missingPolicy,
                 }),
             });
             const data = await resp.json().catch(() => ({}));
+            if (resp.status === 409) {
+                if (Array.isArray(data.presets)) {
+                    state.presets = data.presets;
+                    renderPresetsRow();
+                }
+                throw new Error(data.message || '自定义榜已被其他会话更新，请先刷新后再保存');
+            }
             if (!resp.ok || !data.success) throw new Error(data.message || `HTTP ${resp.status}`);
             state.presets = Array.isArray(data.presets) ? data.presets : state.presets;
+            state.formulaMode = formulaMode;
+            state.weightedTemplateId = formulaMode === 'weighted_template' ? weightedTemplateId : '';
+            state.expression = formulaMode === 'expression' ? expression : '';
+            state.missingPolicy = missingPolicy;
             renderPresetsRow();
             const modal = $('mb-preset-modal');
             if (modal) window.QuantUI?.Modal?.closeModalElement?.(modal) || modal.classList.remove('show');
             showToast(t('自定义榜单'), t('已保存自定义实时榜：{name}', { name }), 'success');
+            if (formulaMode !== 'field') startStream(true);
         } catch (err) {
             showToast(t('自定义榜单'), t(err.message || '保存失败'), 'error');
         }
+    }
+
+    async function loadSymbolSentiment(venue, symbol) {
+        const key = `${venue}:${symbol}`;
+        state.sentimentCache.set(key, { loading: true });
+        renderBoardTable();
+        try {
+            const resp = await fetch(`/api/market-boards/sentiment?exchange=${encodeURIComponent(venue)}&symbol=${encodeURIComponent(symbol)}&period=15m`, {
+                credentials: 'same-origin',
+                headers: getAuthHeaders(),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data.success && data.sentiment) {
+                state.sentimentCache.set(key, data.sentiment);
+            } else {
+                state.sentimentCache.set(key, { metrics: [], degradedReason: 'unavailable' });
+            }
+        } catch {
+            state.sentimentCache.set(key, { metrics: [], degradedReason: 'unavailable' });
+        }
+        renderBoardTable();
     }
 
     async function removePreset(id) {
@@ -2839,6 +3210,9 @@
             } else if (state.board === 'cross_arb' || state.board === 'cross_spread') {
                 state.board = 'gainers';
             }
+            state.formulaMode = 'field';
+            state.weightedTemplateId = '';
+            state.expression = '';
             syncBasketClass();
             persistPrefs();
             renderScopeButtons();
@@ -2862,6 +3236,9 @@
                 state.board = board;
             }
             state.sortBy = '';
+            state.formulaMode = 'field';
+            state.weightedTemplateId = '';
+            state.expression = '';
             syncBasketClass();
             persistPrefs();
             renderScopeButtons();
@@ -2891,6 +3268,10 @@
             state.limit = preset.limit || 30;
             state.sortBy = preset.sortBy || '';
             state.sortDir = preset.sortDir || 'desc';
+            state.formulaMode = preset.formulaMode || 'field';
+            state.weightedTemplateId = preset.weightedTemplateId || '';
+            state.expression = preset.expression || '';
+            state.missingPolicy = preset.missingPolicy || 'exclude';
             syncBasketClass();
             persistPrefs();
             syncFilterInputsFromState();
@@ -2942,6 +3323,8 @@
         });
         $('mb-refresh-btn')?.addEventListener('click', () => void fetchSnapshotOnce());
         $('mb-save-preset-btn')?.addEventListener('click', openSavePresetModal);
+        $('mb-preset-formula-mode')?.addEventListener('change', syncPresetModalFormulaUI);
+        $('mb-preset-preview-btn')?.addEventListener('click', () => void previewPresetFormula());
         $('mb-preset-save-confirm')?.addEventListener('click', event => {
             void window.QuantUI?.ActionGuard?.run({
                 key: 'boards-presets', button: event.currentTarget, targetEl: $('mb-preset-modal')?.querySelector('.modal-content'),
@@ -3069,12 +3452,16 @@
             const th = e.target.closest('th[data-sort]');
             if (!th) return;
             const field = th.dataset.sort;
+            state.formulaMode = 'field';
+            state.weightedTemplateId = '';
+            state.expression = '';
             if (state.sortBy === field) {
                 state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
             } else {
                 state.sortBy = field;
                 state.sortDir = field === 'spreadBps' || field === 'breakEvenDays' || field === 'listedDays' ? 'asc' : 'desc';
             }
+            persistPrefs();
             startStream(true);
         });
 
@@ -3232,6 +3619,13 @@
                 handoffManifestToLab(handoffBtn.dataset.mbHandoffLab || '');
                 return;
             }
+            const sentBtn = e.target.closest('[data-mb-load-sentiment]');
+            if (sentBtn) {
+                const raw = String(sentBtn.dataset.mbLoadSentiment || '');
+                const [venue, sym] = raw.split(':');
+                if (venue && sym) void loadSymbolSentiment(venue, sym);
+                return;
+            }
             const cancelRunBtn = e.target.closest('[data-mb-cancel-run]');
             if (cancelRunBtn) {
                 void cancelResearchRun(cancelRunBtn.dataset.mbCancelRun || '');
@@ -3325,6 +3719,10 @@
             renderHistorySelect();
             renderAiReport();
             renderRegistryPanel();
+            if ($('mb-preset-modal')?.classList.contains('show')) {
+                syncPresetModalFormulaUI();
+                renderPresetPreviewBox();
+            }
             syncFilterInputsFromState();
             updateRunButtonState();
             syncWriteGating();

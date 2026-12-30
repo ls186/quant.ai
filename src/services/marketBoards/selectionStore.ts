@@ -97,6 +97,10 @@ export function computeFilterHash(query: MarketBoardQuery): string {
 				onlyPositiveArb: query.onlyPositiveArb === true,
 				sortBy: query.sortBy || "",
 				sortDir: query.sortDir || "",
+				formulaMode: query.formulaMode || "field",
+				weightedTemplateId: query.weightedTemplateId || "",
+				expression: query.expression || "",
+				missingPolicy: query.missingPolicy || "exclude",
 			}),
 		)
 		.digest("hex")

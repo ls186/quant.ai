@@ -14,6 +14,15 @@ import { getOkxRestBaseUrl, getOkxRestFallbackBaseUrls } from "../okxEndpointCon
 import { okxFetch } from "../okxHttpFetch";
 import type { FundingRateHistoryPoint } from "../exchangeClient";
 import { quoteTurnover } from "../../scanner/utils/liquidityEvidence";
+import { peekExistingScannerSeries } from "../../scanner/marketScanner";
+import {
+	clearEnrichmentCaches,
+	getBinanceOiCoverageSnapshot,
+	getBinanceOiRevision,
+	getBinanceOiSample,
+	refreshBinanceTopOiSamples,
+} from "./enrichmentFeeds";
+import { classifyFieldFreshness, marketBoardRealtimeHub } from "./realtimeHub";
 import { buildInstrumentRef } from "./selectionStore";
 import type { MarketBoardExchange, MarketBoardRow, VenueFeedHealth } from "./types";
 
@@ -136,6 +145,7 @@ export function clearMarketBoardFeedCaches(): void {
 	inflightStore.clear();
 	failCooldownStore.clear();
 	rollingHistory.clear();
+	clearEnrichmentCaches();
 	venueHealthMap.binance = defaultHealth("binance");
 	venueHealthMap.okx = defaultHealth("okx");
 	venueHealthMap.gate = defaultHealth("gate");
@@ -208,8 +218,26 @@ function recordRollingPoint(exchange: MarketBoardExchange, symbol: string, price
 	}
 }
 
-function computeRollingMetrics(exchange: MarketBoardExchange, symbol: string, currentPrice: number, currentOi: number | null, now: number) {
-	const points = rollingHistory.get(`${exchange}:${symbol}`);
+function computeRollingMetrics(
+	exchange: MarketBoardExchange,
+	symbol: string,
+	currentPrice: number,
+	currentOi: number | null,
+	now: number,
+	assetClass: "crypto_perp" | "us_equity" = "crypto_perp",
+) {
+	let points = rollingHistory.get(`${exchange}:${symbol}`);
+	// Cold-start side-effect-free read from an already-running scanner aggregator (NEVER instantiates scanner or crosses assetClass/network!)
+	if ((!points || points.length <= 1) && assetClass === "crypto_perp" && !customFetchOverride && !customSnapshotOverride) {
+		const seeded = peekExistingScannerSeries(symbol, exchange, assetClass, 70 * 60_000, now);
+		if (seeded && seeded.length > 1) {
+			const seededPts: HistoryPoint[] = seeded.map((pt) => ({ ts: pt.ts, price: pt.price, oiUsd: null }));
+			if (currentPrice > 0 && seededPts[seededPts.length - 1].ts < now) {
+				seededPts.push({ ts: now, price: currentPrice, oiUsd: currentOi });
+			}
+			points = seededPts;
+		}
+	}
 	if (!points || points.length === 0) {
 		return {
 			priceChange5m: null as number | null,
@@ -270,6 +298,42 @@ function computeRollingMetrics(exchange: MarketBoardExchange, symbol: string, cu
 const requestCosts = new Map<string, { at: number; cost: number }[]>();
 class BoardBudgetError extends Error {}
 
+function getLocalBudgetUsage(exchange: MarketBoardExchange, history: boolean, now = Date.now()): { used: number; limit: number } {
+	const key = exchange + (history ? ":analysis" : ":market");
+	const costs = (requestCosts.get(key) ?? []).filter((x) => x.at > now - 60_000);
+	const limit = history ? 32 : getExchangeCapabilities(exchange).usesPublicWeightBudget ? 165 : 24;
+	const used = costs.reduce((sum, item) => sum + item.cost, 0);
+	return { used, limit };
+}
+
+export function getBoardBudgetSnapshot(exchange: MarketBoardExchange, now = Date.now()) {
+	const market = getLocalBudgetUsage(exchange, false, now);
+	const analysis = getLocalBudgetUsage(exchange, true, now);
+	return {
+		marketUsed: market.used,
+		marketLimit: market.limit,
+		analysisUsed: analysis.used,
+		analysisLimit: analysis.limit,
+		coolingDown: isExchangeEndpointCoolingDown("ticker", exchange),
+	};
+}
+
+export function getMarketBoardHubDiagnostics(now = Date.now()) {
+	return {
+		...marketBoardRealtimeHub.getDiagnostics((ex) => getBoardBudgetSnapshot(ex, now)),
+		binanceOiCoverage: getBinanceOiCoverageSnapshot(now),
+	};
+}
+
+export function tryReserveBoardBudget(exchange: MarketBoardExchange, history: boolean, weight: number): boolean {
+	try {
+		reserveBoardBudget(exchange, history, weight);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function reserveBoardBudget(exchange: MarketBoardExchange, history: boolean, weight: number) {
 	const key = exchange + (history ? ":analysis" : ":market");
 	const now = Date.now();
@@ -288,6 +352,7 @@ async function fetchPublicJson(
 	group: "ticker" | "exchangeInfo" | "funding" | "openInterest" | "candles",
 	weight = 1,
 	timeoutMs = 10_000,
+	opts?: { trustRateLimitHeaders?: boolean },
 ): Promise<any> {
 	if (customFetchOverride) {
 		return customFetchOverride(url, exchange, timeoutMs);
@@ -309,8 +374,11 @@ async function fetchPublicJson(
 			headers: { "Content-Type": "application/json" },
 			signal: AbortSignal.timeout(timeoutMs),
 		});
+		// Binance docs explicitly warn `bookTicker` X-MBX-USED-WEIGHT-1M is inaccurate; never feed untrusted headers!
+		const trustHeaders = opts?.trustRateLimitHeaders !== false && !/\/fapi\/v1\/ticker\/bookTicker/i.test(url);
 		if (response.status === 429 || response.status === 418) {
-			noteExchangeRateLimit(group, new Error(`HTTP ${response.status}`), exchange, response.headers);
+			marketBoardRealtimeHub.markDegraded(exchange, `http_${response.status}`);
+			noteExchangeRateLimit(group, new Error(`HTTP ${response.status}`), exchange, trustHeaders ? response.headers : undefined);
 		}
 		if (!response.ok) {
 			throw new Error(`${exchange} HTTP ${response.status}`);
@@ -387,7 +455,7 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/ticker/24hr`, "binance", "ticker", publicWeight("/fapi/v1/ticker/24hr")),
 			),
 			cachedRead("mb:binance:bookTicker", BINANCE_TICKER_TTL_MS, () =>
-				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/ticker/bookTicker`, "binance", "ticker", publicWeight("/fapi/v1/ticker/bookTicker")),
+				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/ticker/bookTicker`, "binance", "ticker", publicWeight("/fapi/v1/ticker/bookTicker"), 10_000, { trustRateLimitHeaders: false }),
 			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true })),
 			cachedRead("mb:binance:premiumIndex", DERIVATIVE_TTL_MS, () =>
 				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/premiumIndex`, "binance", "ticker", publicWeight("/fapi/v1/premiumIndex")),
@@ -398,7 +466,8 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 		]);
 
 		const now = Date.now();
-		const version = versionOf(infoRes, tickerRes, bookRes, premiumRes, fundingInfoRes);
+		// Include WS overlay & Binance OI sample revisions so live updates immediately invalidate normalized cache (P0-1)
+		const version = `${versionOf(infoRes, tickerRes, bookRes, premiumRes, fundingInfoRes)}|ws:${marketBoardRealtimeHub.getOverlayRevision("binance")}|oi:${getBinanceOiRevision()}`;
 		const previous = normalized.get("binance");
 		if (previous?.key === version && previous.expiresAt > now) return previous.snapshot;
 
@@ -466,23 +535,34 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			if (!rawSym.endsWith("USDT")) continue;
 			const meta = allowedMeta.get(rawSym);
 			const base = normalizeBase(rawSym);
-			const observedAt = eventTime(item.closeTime, tickerRes.fetchedAt);
+			const wsOverlay = marketBoardRealtimeHub.readWsOverlay("binance", rawSym);
+			const restObservedAt = eventTime(item.closeTime, tickerRes.fetchedAt);
+			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
+			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
 			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
 
-			const price = num(item.lastPrice) ?? 0;
+			const price = (useWsTick && wsOverlay?.price != null ? wsOverlay.price : num(item.lastPrice)) ?? 0;
 			if (price <= 0) continue;
-			const high24h = num(item.highPrice);
-			const low24h = num(item.lowPrice);
-			const priceChange24h = num(item.priceChangePercent) ?? 0;
-			const quoteVolume24h = quoteTurnover(item.quoteVolume, "quote") ?? 0;
+			const high24h = (useWsTick && wsOverlay?.high24h != null ? wsOverlay.high24h : num(item.highPrice));
+			const low24h = (useWsTick && wsOverlay?.low24h != null ? wsOverlay.low24h : num(item.lowPrice));
+			const priceChange24h = (useWsTick && wsOverlay?.priceChange24h != null ? wsOverlay.priceChange24h : num(item.priceChangePercent)) ?? 0;
+			const quoteVolume24h = (useWsTick && wsOverlay?.quoteVolume24h != null ? wsOverlay.quoteVolume24h : quoteTurnover(item.quoteVolume, "quote")) ?? 0;
 			const book = bookMap.get(rawSym);
-			const bid = book?.bid ?? null;
-			const ask = book?.ask ?? null;
+			const useWsBook = Boolean(wsOverlay?.bookAt && wsOverlay.bookAt > (book?.at ?? 0) && recent(wsOverlay.bookAt, MAX_QUOTE_AGE_MS, now));
+			const bid = useWsBook ? (wsOverlay?.bid ?? null) : (book?.bid ?? null);
+			const ask = useWsBook ? (wsOverlay?.ask ?? null) : (book?.ask ?? null);
+			const bookAt = useWsBook ? wsOverlay?.bookAt : book?.at;
 			const spreadBps = calcSpreadBps(bid, ask);
 			const prem = premiumMap.get(rawSym);
+			const useWsFunding = Boolean(wsOverlay?.fundingAt && wsOverlay.fundingAt > (prem?.at ?? 0) && recent(wsOverlay.fundingAt, MAX_FUNDING_AGE_MS, now));
+			const fundingAt = useWsFunding ? wsOverlay?.fundingAt : prem?.at;
+			const markPrice = useWsFunding && wsOverlay?.markPrice != null ? wsOverlay.markPrice : (prem?.mark ?? null);
+			const indexPrice = useWsFunding && wsOverlay?.indexPrice != null ? wsOverlay.indexPrice : (prem?.index ?? null);
+			const rawNextMs = useWsFunding && wsOverlay?.nextFundingTimeMs !== undefined ? wsOverlay.nextFundingTimeMs : (prem?.nextMs ?? null);
+			const rawFundingRate = useWsFunding && wsOverlay?.fundingRate !== undefined ? wsOverlay.fundingRate : (prem?.rate ?? null);
 			const fundingIntervalHours = intervalMap.get(rawSym) ?? 8;
 			const fundingRate = fundingInfoRes.stale || !Array.isArray(fundingInfoRes.value) ||
-				(prem?.nextMs ?? 0) <= now ? null : prem?.rate ?? null;
+				(rawNextMs ?? 0) <= now ? null : rawFundingRate;
 			const { dailyPct, annualizedPct } = calcFundingNormalized(fundingRate, fundingIntervalHours);
 			const amplitude24hPct =
 				high24h !== null && low24h !== null && low24h > 0
@@ -494,9 +574,17 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 					: null;
 			const listedAtMs = meta?.listedAtMs ?? null;
 			const listedDays = listedAtMs ? Math.max(0, Math.floor((now - listedAtMs) / 86_400_000)) : null;
+			const oiSample = meta.equity ? null : getBinanceOiSample(base, now);
+			const openInterestBase = oiSample?.openInterestBase ?? null;
+			const openInterestUsd = oiSample
+				? (oiSample.openInterestUsd ?? (price > 0 ? Number((oiSample.openInterestBase * price).toFixed(2)) : null))
+				: null;
 
-			recordRollingPoint("binance", base, price, null, observedAt);
-			const rolling = computeRollingMetrics("binance", base, price, null, observedAt);
+			recordRollingPoint("binance", base, price, openInterestUsd, observedAt);
+			const rolling = computeRollingMetrics("binance", base, price, openInterestUsd, observedAt, meta.equity ? "us_equity" : "crypto_perp");
+			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
+			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
+			const fundingFresh = classifyFieldFreshness(fundingAt, now, MAX_FUNDING_AGE_MS);
 
 			(meta.equity ? equities : rows).push({
 				symbol: base,
@@ -529,20 +617,47 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 				fundingIntervalHours,
 				fundingDailyPct: dailyPct,
 				fundingAnnualizedPct: annualizedPct,
-				nextFundingTimeMs: prem?.nextMs && prem.nextMs > now ? prem.nextMs : null,
-				markPrice: prem?.mark ?? null,
-				indexPrice: prem?.index ?? null,
-				basisBps: calcBasisBps(prem?.mark ?? null, prem?.index ?? null),
-				openInterestUsd: null,
-				oiChange15mPct: null,
+				nextFundingTimeMs: rawNextMs && rawNextMs > now ? rawNextMs : null,
+				markPrice,
+				indexPrice,
+				basisBps: calcBasisBps(markPrice, indexPrice),
+				openInterestBase,
+				openInterestUsd,
+				oiChange15mPct: rolling.oiChange15mPct,
+				freshness: {
+					quote: quoteFresh.state,
+					book: bookFresh.state,
+					funding: fundingFresh.state,
+					quoteAgeMs: quoteFresh.ageMs,
+				},
 				listedAtMs,
 				listedDays,
 				sparkline: rolling.sparkline,
 				tags: meta.equity ? ["us_equity"] : deriveRowTags({ listedDays, fundingRate, amplitude24hPct, spreadBps }),
 				observedAt,
-				bookAt: book?.at,
-				fundingAt: prem?.at,
+				bookAt,
+				fundingAt,
 			});
+		}
+
+		marketBoardRealtimeHub.setKnownContracts("binance", allowedMeta.keys());
+		// Trigger non-blocking Top-50 OI budget sampling ONLY when an active Binance viewer lease exists & budget allows (P0-2)
+		if (!customFetchOverride && !customSnapshotOverride && rows.length > 0 && marketBoardRealtimeHub.hasActiveLease("binance")) {
+			const bSnap = getBoardBudgetSnapshot("binance", now);
+			if (marketBoardRealtimeHub.isOptionalEnrichmentAllowed("binance", bSnap.marketUsed, bSnap.marketLimit, bSnap.coolingDown, { requireActiveLease: true })) {
+				const top50 = [...rows]
+					.sort((a, b) => b.quoteVolume24h - a.quoteVolume24h)
+					.slice(0, 50)
+					.map((r) => ({ symbol: r.symbol, contract: `${r.symbol}USDT`, refPrice: r.markPrice ?? r.price }));
+				void refreshBinanceTopOiSamples(top50, {
+					budgetUsed: bSnap.marketUsed,
+					budgetLimit: bSnap.marketLimit,
+					coolingDown: bSnap.coolingDown,
+					requireActiveLease: true,
+					reserveWeight: (w) => tryReserveBoardBudget("binance", false, w),
+					now,
+				}).catch(() => {});
+			}
 		}
 
 		const health: VenueFeedHealth = {
@@ -600,7 +715,7 @@ async function fetchOkxPublicPath(
 
 async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 	try {
-		const [instRes, tickerRes, oiRes, markRes, fundingRes] = await Promise.all([
+		const [instRes, tickerRes, oiRes, markRes, fundingRes, indexRes] = await Promise.all([
 			cachedRead("mb:okx:instruments", META_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/public/instruments?instType=SWAP", "exchangeInfo"),
 			),
@@ -616,14 +731,17 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			cachedRead("mb:okx:fundingAll", DERIVATIVE_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/public/funding-rate?instId=ANY", "funding"),
 			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
+			cachedRead("mb:okx:indexTickers", DERIVATIVE_TTL_MS, () =>
+				fetchOkxPublicPath("/api/v5/market/index-tickers?quoteCcy=USDT", "ticker"),
+			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
 		]);
 
 		const now = Date.now();
-		const version = versionOf(instRes, tickerRes, oiRes, markRes, fundingRes);
+		const version = `${versionOf(instRes, tickerRes, oiRes, markRes, fundingRes, indexRes)}|ws:${marketBoardRealtimeHub.getOverlayRevision("okx")}`;
 		const previous = normalized.get("okx");
 		if (previous?.key === version && previous.expiresAt > now) return previous.snapshot;
 
-		const metaMap = new Map<string, { listedAtMs: number | null; unitScale: number }>();
+		const metaMap = new Map<string, { listedAtMs: number | null; unitScale: number; uly: string }>();
 		const instRows = Array.isArray(instRes.value?.data) ? instRes.value.data : [];
 		for (const inst of instRows) {
 			const instId = String(inst?.instId || "").toUpperCase();
@@ -634,10 +752,10 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				!shouldIncludeInScannerUniverse(base) || !cryptoContractKind(inst, "okx", base)) continue;
 			const listTime = num(inst.listTime);
 			const ctVal = num(inst.ctVal);
-			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null, unitScale: ctVal && ctVal > 0 ? ctVal : 1 });
+			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null, unitScale: ctVal && ctVal > 0 ? ctVal : 1, uly: String(inst.uly).toUpperCase() });
 		}
 
-		const oiMap = new Map<string, number>();
+		const oiMap = new Map<string, { usd: number; base: number | null }>();
 		let derivativesExpireAt = Infinity;
 		const oiRows = Array.isArray(oiRes.value?.data) ? oiRes.value.data : [];
 		for (const row of oiRows) {
@@ -646,10 +764,14 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			if (!recent(at, MAX_FUNDING_AGE_MS, now)) continue;
 			derivativesExpireAt = Math.min(derivativesExpireAt, at + MAX_FUNDING_AGE_MS);
 			const oiUsd = num(row?.oiUsd);
-			if (instId && oiUsd !== null && oiUsd >= 0) oiMap.set(instId, oiUsd);
+			const oiCcy = num(row?.oiCcy);
+			const oiContracts = num(row?.oi);
+			const unitScale = metaMap.get(instId)?.unitScale ?? 1;
+			const oiBase = oiCcy !== null && oiCcy >= 0 ? oiCcy : (oiContracts !== null && oiContracts >= 0 ? oiContracts * unitScale : null);
+			if (instId && oiUsd !== null && oiUsd >= 0) oiMap.set(instId, { usd: oiUsd, base: oiBase });
 		}
 
-		const markMap = new Map<string, number>();
+		const markMap = new Map<string, { price: number; at: number }>();
 		const markRows = Array.isArray(markRes.value?.data) ? markRes.value.data : [];
 		for (const row of markRows) {
 			const instId = String(row?.instId || "").toUpperCase();
@@ -657,7 +779,19 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			if (!recent(at, MAX_FUNDING_AGE_MS, now)) continue;
 			derivativesExpireAt = Math.min(derivativesExpireAt, at + MAX_FUNDING_AGE_MS);
 			const mp = num(row?.markPx);
-			if (instId && mp !== null && mp > 0) markMap.set(instId, mp);
+			if (instId && mp !== null && mp > 0) markMap.set(instId, { price: mp, at });
+		}
+
+		// OKX official USDT index tickers for genuine mark-vs-index basis (v2 Section 5.1, quote freshness <= MAX_QUOTE_AGE_MS)
+		const indexMap = new Map<string, { price: number; at: number }>();
+		const indexRows = Array.isArray(indexRes.value?.data) ? indexRes.value.data : [];
+		for (const row of indexRows) {
+			const idxInstId = String(row?.instId || "").toUpperCase();
+			const at = eventTime(row.ts, indexRes.fetchedAt);
+			if (!recent(at, MAX_QUOTE_AGE_MS, now)) continue;
+			derivativesExpireAt = Math.min(derivativesExpireAt, at + MAX_QUOTE_AGE_MS);
+			const idxPx = num(row?.idxPx);
+			if (idxInstId && idxPx !== null && idxPx > 0) indexMap.set(idxInstId, { price: idxPx, at });
 		}
 
 		const fundingMap = new Map<string, { at: number; rate: number | null; nextMs: number | null; intervalHours: number }>();
@@ -684,27 +818,44 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			const instId = String(item?.instId || "").toUpperCase();
 			if (!instId.endsWith("-USDT-SWAP")) continue;
 			const meta = metaMap.get(instId);
-			const observedAt = eventTime(item.ts, tickerRes.fetchedAt);
+			const wsOverlay = marketBoardRealtimeHub.readWsOverlay("okx", instId);
+			const restObservedAt = eventTime(item.ts, tickerRes.fetchedAt);
+			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
+			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
 			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
 			const base = normalizeBase(instId);
 			if (!base || !shouldIncludeInScannerUniverse(base)) continue;
 
-			const price = num(item.last) ?? 0;
+			const price = (useWsTick && wsOverlay?.price != null ? wsOverlay.price : num(item.last)) ?? 0;
 			if (price <= 0) continue;
 			const open24h = num(item.open24h);
-			const high24h = num(item.high24h);
-			const low24h = num(item.low24h);
+			const high24h = (useWsTick && wsOverlay?.high24h != null ? wsOverlay.high24h : num(item.high24h));
+			const low24h = (useWsTick && wsOverlay?.low24h != null ? wsOverlay.low24h : num(item.low24h));
 			const priceChange24h = open24h && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
 			const quoteVolume24h = quoteTurnover(item.volCcy24h, "base", price) ?? 0;
-			const bid = num(item.bidPx);
-			const ask = num(item.askPx);
+			const useWsBook = Boolean(useWsTick && wsOverlay?.bid != null && wsOverlay?.ask != null && wsOverlay?.bookAt);
+			const bid = useWsBook ? (wsOverlay?.bid ?? null) : num(item.bidPx);
+			const ask = useWsBook ? (wsOverlay?.ask ?? null) : num(item.askPx);
+			const bookAt = useWsBook ? wsOverlay!.bookAt! : restObservedAt;
 			const spreadBps = calcSpreadBps(bid, ask);
 			const fInfo = fundingMap.get(instId);
 			const fundingRate = fInfo?.rate ?? null;
 			const fundingIntervalHours = fInfo?.intervalHours ?? 8;
 			const { dailyPct, annualizedPct } = calcFundingNormalized(fundingRate, fundingIntervalHours);
-			const markPrice = markMap.get(instId) ?? null;
-			const openInterestUsd = oiMap.get(instId) ?? null;
+			const markEntry = markMap.get(instId);
+			const idxEntry = indexMap.get(meta.uly);
+			const markPrice = markEntry?.price ?? null;
+			const indexPrice = idxEntry?.price ?? null;
+			// Only compute basis when BOTH mark and index prices satisfy quote freshness (<= MAX_QUOTE_AGE_MS) and align via uly
+			const basisBps = markEntry && idxEntry
+				&& recent(markEntry.at, MAX_QUOTE_AGE_MS, now)
+				&& recent(idxEntry.at, MAX_QUOTE_AGE_MS, now)
+				&& Math.abs(markEntry.at - idxEntry.at) <= MAX_QUOTE_AGE_MS
+				? calcBasisBps(markPrice, indexPrice)
+				: null;
+			const oiInfo = oiMap.get(instId);
+			const openInterestUsd = oiInfo?.usd ?? null;
+			const openInterestBase = oiInfo?.base ?? null;
 			const amplitude24hPct =
 				high24h !== null && low24h !== null && low24h > 0
 					? Number((((high24h - low24h) / low24h) * 100).toFixed(2))
@@ -718,6 +869,9 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 
 			recordRollingPoint("okx", base, price, openInterestUsd, observedAt);
 			const rolling = computeRollingMetrics("okx", base, price, openInterestUsd, observedAt);
+			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
+			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
+			const fundingFresh = classifyFieldFreshness(fInfo?.at, now, MAX_FUNDING_AGE_MS);
 
 			rows.push({
 				symbol: base,
@@ -751,19 +905,28 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				fundingAnnualizedPct: annualizedPct,
 				nextFundingTimeMs: fInfo?.nextMs ?? null,
 				markPrice,
-				indexPrice: null,
-				basisBps: null, // Mark vs. last trade is not an index basis.
+				indexPrice,
+				basisBps,
+				openInterestBase,
 				openInterestUsd,
 				oiChange15mPct: rolling.oiChange15mPct,
+				freshness: {
+					quote: quoteFresh.state,
+					book: bookFresh.state,
+					funding: fundingFresh.state,
+					quoteAgeMs: quoteFresh.ageMs,
+				},
 				listedAtMs,
 				listedDays,
 				sparkline: rolling.sparkline,
 				tags: deriveRowTags({ listedDays, fundingRate, amplitude24hPct, spreadBps }),
 				observedAt,
-				bookAt: observedAt,
+				bookAt,
 				fundingAt: fInfo?.at,
 			});
 		}
+
+		marketBoardRealtimeHub.setKnownContracts("okx", metaMap.keys());
 
 		const health: VenueFeedHealth = {
 			exchange: "okx",
@@ -800,6 +963,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 	const baseUrl = gatePublicRestBaseUrl(false);
 	try {
+		// Split static 15m contract metadata from dynamic funding_next_apply clock (v2 Section 5.1)
 		const [contractsRes, tickersRes] = await Promise.all([
 			cachedRead("mb:gate:contracts", META_TTL_MS, () =>
 				fetchPublicJson(`${baseUrl}/api/v4/futures/usdt/contracts`, "gate", "exchangeInfo", 1),
@@ -810,32 +974,58 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 		]);
 
 		const now = Date.now();
-		const version = versionOf(contractsRes, tickersRes);
+		// Filter active tradable contracts FIRST before checking expired funding_next_apply clocks (P1-4)
+		const rawContracts = Array.isArray(contractsRes.value) ? contractsRes.value : [];
+		const eligibleContracts = rawContracts.filter((c: any) => {
+			const name = String(c?.name || "").toUpperCase();
+			if (!name.endsWith("_USDT") || c.in_delisting || c.is_pre_market || c.status !== "trading" ||
+				c.type !== "direct" || c.contract_type !== "") return false;
+			const base = normalizeBase(name);
+			return Boolean(base && shouldIncludeInScannerUniverse(base) && cryptoContractKind(c, "gate", base));
+		});
+		const hasExpiredClock = eligibleContracts.some((c: any) => {
+			const na = num(c?.funding_next_apply);
+			const ms = na && na > 0 ? (na < 1e12 ? na * 1000 : na) : null;
+			return ms !== null && ms <= now;
+		});
+		const clockRes = hasExpiredClock
+			? await cachedRead("mb:gate:fundingClock", 60_000, () =>
+				fetchPublicJson(`${baseUrl}/api/v4/futures/usdt/contracts`, "gate", "funding", 1),
+			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true }))
+			: null;
+
+		const baseVersion = clockRes ? versionOf(contractsRes, tickersRes, clockRes) : versionOf(contractsRes, tickersRes);
+		const version = `${baseVersion}|ws:${marketBoardRealtimeHub.getOverlayRevision("gate")}`;
 		const previous = normalized.get("gate");
 		if (previous?.key === version && previous.expiresAt > now) return previous.snapshot;
+
+		const dynamicClockMap = new Map<string, number>();
+		if (clockRes && Array.isArray(clockRes.value)) {
+			for (const c of clockRes.value) {
+				const name = String(c?.name || "").toUpperCase();
+				const na = num(c?.funding_next_apply);
+				const ms = na && na > 0 ? (na < 1e12 ? na * 1000 : na) : null;
+				if (name && ms && ms > now) dynamicClockMap.set(name, ms);
+			}
+		}
 
 		const contractMeta = new Map<
 			string,
 			{ quantoMultiplier: number; intervalHours: number; nextFundingMs: number | null; listedAtMs: number | null }
 		>();
-		const contractRows = Array.isArray(contractsRes.value) ? contractsRes.value : [];
-		for (const c of contractRows) {
+		for (const c of eligibleContracts) {
 			const name = String(c?.name || "").toUpperCase();
-			// Direct crypto perpetuals explicitly carry an empty contract_type.
-			if (!name.endsWith("_USDT") || c.in_delisting || c.is_pre_market || c.status !== "trading" ||
-				c.type !== "direct" || c.contract_type !== "") continue;
-			const base = normalizeBase(name);
-			if (!base || !shouldIncludeInScannerUniverse(base) || !cryptoContractKind(c, "gate", base)) continue;
 			const mult = num(c.quanto_multiplier);
 			if (!mult || mult <= 0) continue;
 			const intervalSec = num(c.funding_interval);
 			if (!intervalSec || intervalSec % 3600 || intervalSec < 3600 || intervalSec > 86400) continue;
 			const intervalHours = intervalSec / 3600;
 			const nextApply = num(c.funding_next_apply);
-			const nextFundingMs = nextApply && nextApply > 0 ? (nextApply < 1e12 ? nextApply * 1000 : nextApply) : null;
+			const staticNextMs = nextApply && nextApply > 0 ? (nextApply < 1e12 ? nextApply * 1000 : nextApply) : null;
+			const freshDynamicMs = dynamicClockMap.get(name) ?? (staticNextMs && staticNextMs > now ? staticNextMs : null);
 			const rawCreate = num(c.launch_time) || num(c.create_time);
 			const listedAtMs = rawCreate && rawCreate > 0 ? (rawCreate < 1e12 ? rawCreate * 1000 : rawCreate) : null;
-			contractMeta.set(name, { quantoMultiplier: mult, intervalHours, nextFundingMs, listedAtMs });
+			contractMeta.set(name, { quantoMultiplier: mult, intervalHours, nextFundingMs: freshDynamicMs, listedAtMs });
 		}
 
 		const rows: MarketBoardRow[] = [];
@@ -847,29 +1037,44 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			const contract = String(item?.contract || "").toUpperCase();
 			if (!contract.endsWith("_USDT")) continue;
 			const meta = contractMeta.get(contract);
-			const observedAt = eventTime(item.cur_time, tickersRes.fetchedAt);
+			const wsOverlay = marketBoardRealtimeHub.readWsOverlay("gate", contract);
+			const restObservedAt = eventTime(item.cur_time, tickersRes.fetchedAt);
+			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
+			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
 			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
 			const base = normalizeBase(contract);
 			if (!base || !shouldIncludeInScannerUniverse(base)) continue;
 
-			const price = num(item.last) ?? 0;
+			const price = (useWsTick && wsOverlay?.price != null ? wsOverlay.price : num(item.last)) ?? 0;
 			if (price <= 0) continue;
-			const high24h = num(item.high_24h);
-			const low24h = num(item.low_24h);
-			const priceChange24h = num(item.change_percentage) ?? 0;
-			const quoteVolume24h = num(item.volume_24h_quote) ?? 0;
-			const bid = num(item.highest_bid);
-			const ask = num(item.lowest_ask);
+			const high24h = (useWsTick && wsOverlay?.high24h != null ? wsOverlay.high24h : num(item.high_24h));
+			const low24h = (useWsTick && wsOverlay?.low24h != null ? wsOverlay.low24h : num(item.low_24h));
+			const priceChange24h = (useWsTick && wsOverlay?.priceChange24h != null ? wsOverlay.priceChange24h : num(item.change_percentage)) ?? 0;
+			const quoteVolume24h = (useWsTick && wsOverlay?.quoteVolume24h != null ? wsOverlay.quoteVolume24h : num(item.volume_24h_quote)) ?? 0;
+			const useWsBook = Boolean(wsOverlay?.bookAt && wsOverlay.bookAt > restObservedAt && recent(wsOverlay.bookAt, MAX_QUOTE_AGE_MS, now));
+			const bid = useWsBook ? (wsOverlay?.bid ?? null) : num(item.highest_bid);
+			const ask = useWsBook ? (wsOverlay?.ask ?? null) : num(item.lowest_ask);
+			const bookAt = useWsBook ? wsOverlay?.bookAt : observedAt;
 			const spreadBps = calcSpreadBps(bid, ask);
-			const fundingRate = num(item.funding_rate);
+			// Dynamic Gate funding clock: test each candidate strictly against `> now` so stale WS never masks fresh REST clock!
+			const itemNextApplyRaw = num(item.funding_next_apply);
+			const itemNextMs = itemNextApplyRaw && itemNextApplyRaw > 0 ? (itemNextApplyRaw < 1e12 ? itemNextApplyRaw * 1000 : itemNextApplyRaw) : null;
+			const wsNextMs = useWsTick && wsOverlay?.nextFundingTimeMs && wsOverlay.nextFundingTimeMs > now ? wsOverlay.nextFundingTimeMs : null;
+			const nextFundingTimeMs = wsNextMs
+				?? (itemNextMs && itemNextMs > now ? itemNextMs : null)
+				?? (meta.nextFundingMs && meta.nextFundingMs > now ? meta.nextFundingMs : null);
+			const rawFundingRate = (useWsTick && wsOverlay?.fundingRate !== undefined ? wsOverlay.fundingRate : num(item.funding_rate));
+			// If Gate funding clock is expired/unavailable, invalidate funding rate & cashflow consistently with Binance/OKX (P1-4)
+			const fundingRate = nextFundingTimeMs !== null ? rawFundingRate : null;
 			const fundingIntervalHours = meta.intervalHours;
 			const { dailyPct, annualizedPct } = calcFundingNormalized(fundingRate, fundingIntervalHours);
-			const markPrice = num(item.mark_price);
-			const indexPrice = num(item.index_price);
+			const markPrice = (useWsTick && wsOverlay?.markPrice != null ? wsOverlay.markPrice : num(item.mark_price));
+			const indexPrice = (useWsTick && wsOverlay?.indexPrice != null ? wsOverlay.indexPrice : num(item.index_price));
 			const totalSize = num(item.total_size);
 			const mult = meta.quantoMultiplier;
 			const refPx = markPrice ?? price;
-			const openInterestUsd = totalSize !== null && totalSize >= 0 && refPx > 0 ? Number((totalSize * mult * refPx).toFixed(2)) : null;
+			const openInterestBase = totalSize !== null && totalSize >= 0 ? Number((totalSize * mult).toFixed(6)) : null;
+			const openInterestUsd = openInterestBase !== null && refPx > 0 ? Number((openInterestBase * refPx).toFixed(2)) : null;
 			const amplitude24hPct =
 				high24h !== null && low24h !== null && low24h > 0
 					? Number((((high24h - low24h) / low24h) * 100).toFixed(2))
@@ -883,6 +1088,8 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 
 			recordRollingPoint("gate", base, price, openInterestUsd, observedAt);
 			const rolling = computeRollingMetrics("gate", base, price, openInterestUsd, observedAt);
+			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
+			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
 
 			rows.push({
 				symbol: base,
@@ -914,21 +1121,30 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 				fundingIntervalHours,
 				fundingDailyPct: dailyPct,
 				fundingAnnualizedPct: annualizedPct,
-				nextFundingTimeMs: meta.nextFundingMs && meta.nextFundingMs > now ? meta.nextFundingMs : null,
+				nextFundingTimeMs,
 				markPrice,
 				indexPrice,
 				basisBps: calcBasisBps(markPrice, indexPrice),
+				openInterestBase,
 				openInterestUsd,
 				oiChange15mPct: rolling.oiChange15mPct,
+				freshness: {
+					quote: quoteFresh.state,
+					book: bookFresh.state,
+					funding: nextFundingTimeMs ? quoteFresh.state : "stale",
+					quoteAgeMs: quoteFresh.ageMs,
+				},
 				listedAtMs,
 				listedDays,
 				sparkline: rolling.sparkline,
 				tags: deriveRowTags({ listedDays, fundingRate, amplitude24hPct, spreadBps }),
 				observedAt,
-				bookAt: observedAt,
+				bookAt,
 				fundingAt: observedAt,
 			});
 		}
+
+		marketBoardRealtimeHub.setKnownContracts("gate", contractMeta.keys());
 
 		const health: VenueFeedHealth = {
 			exchange: "gate",

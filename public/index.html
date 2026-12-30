@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-boards14">
+<html lang="zh-CN" data-asset-version="20261231-boards16">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -938,7 +938,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards14" data-board-script="/js/market-boards.js?v=20261231-boards14">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards16" data-board-script="/js/market-boards.js?v=20261231-boards16">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -956,6 +956,7 @@
                                 <div class="mb-topbar-controls">
                                     <div id="mb-scope-group" class="mb-scope-group" role="group" aria-label="选择交易所或跨所视图" data-i18n-attrs></div>
                                     <select id="mb-interval-select" class="cyber-input mb-ctrl" data-readonly-exempt="1" aria-label="刷新频率" data-i18n-attrs>
+                                        <option value="1" data-i18n>增量流 1s</option>
                                         <option value="5" data-i18n>实时流 5s</option>
                                         <option value="8" data-i18n>实时流 8s</option>
                                         <option value="15" data-i18n>实时流 15s</option>
@@ -1123,19 +1124,51 @@
                         </div>
                     </div>
 
-                    <!-- Save Custom Preset Modal -->
+                    <!-- Save Custom Preset & Safe Formula Modal -->
                     <div id="mb-preset-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="mb-preset-modal-title">
-                        <div class="modal-content" style="max-width:460px;">
+                        <div class="modal-content" style="max-width:560px;">
                             <div class="modal-inner" style="display:flex; flex-direction:column; gap:12px;">
                                 <h3 id="mb-preset-modal-title" class="panel-title" style="font-size:15px;" data-i18n>保存当前筛选为自定义实时榜</h3>
-                                <p id="mb-preset-summary" class="text-dim" style="font-size:12px;"></p>
-                                <label style="display:flex; flex-direction:column; gap:6px; font-size:12.5px;">
-                                    <span data-i18n>自定义榜单名称</span>
-                                    <input type="text" id="mb-preset-name-input" class="cyber-input mb-ctrl" data-readonly-exempt="1" maxlength="40" placeholder="例如：高流动性负费率异动榜" />
-                                </label>
-                                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
-                                    <button type="button" id="mb-preset-save-cancel" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
-                                    <button type="button" id="mb-preset-save-confirm" class="cyber-btn mb-ctrl" data-i18n>保存榜单</button>
+                                <p id="mb-preset-summary" class="text-dim" style="font-size:12px; margin:0;"></p>
+                                <div class="cfg-grid" style="grid-template-columns:1fr; gap:10px;">
+                                    <label class="cfg-item" style="margin:0;">
+                                        <span data-i18n>自定义榜单名称</span>
+                                        <input type="text" id="mb-preset-name-input" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1" maxlength="40" placeholder="例如：高流动性负费率异动榜" />
+                                    </label>
+                                    <div class="mb-preset-mode-row">
+                                        <label class="cfg-item" style="margin:0;">
+                                            <span data-i18n>排序与公式模式</span>
+                                            <select id="mb-preset-formula-mode" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1">
+                                                <option value="field" data-i18n>字段排序</option>
+                                                <option value="weighted_template" data-i18n>加权分位模板</option>
+                                                <option value="expression" data-i18n>安全 AST 表达式</option>
+                                            </select>
+                                        </label>
+                                        <label class="cfg-item" style="margin:0;">
+                                            <span data-i18n>缺值处理策略</span>
+                                            <select id="mb-preset-missing-policy" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1">
+                                                <option value="exclude" data-i18n>排除缺值候选</option>
+                                                <option value="bottom" data-i18n>置底保留展示</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <label id="mb-preset-template-wrap" class="cfg-item" style="margin:0;" hidden>
+                                        <span data-i18n>分位加权模板</span>
+                                        <select id="mb-preset-template-select" class="cyber-input mb-ctrl" style="margin:0;" data-readonly-exempt="1"></select>
+                                    </label>
+                                    <label id="mb-preset-expr-wrap" class="cfg-item" style="margin:0;" hidden>
+                                        <span data-i18n>受限安全公式（≤256 字符，禁动态执行）</span>
+                                        <input type="text" id="mb-preset-expression-input" class="cyber-input mb-ctrl mono" style="margin:0;" data-readonly-exempt="1" maxlength="256" placeholder="priceChange24h - spreadBps * 0.5" translate="no" />
+                                        <span id="mb-preset-fields-hint" class="text-dim mono" style="font-size:10.5px;"></span>
+                                    </label>
+                                </div>
+                                <div id="mb-preset-preview-box" class="mb-reg-item" hidden></div>
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px; flex-wrap:wrap;">
+                                    <button type="button" id="mb-preset-preview-btn" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>预览公式（只读）</button>
+                                    <div style="display:flex; gap:8px;">
+                                        <button type="button" id="mb-preset-save-cancel" class="cyber-btn mb-ctrl btn-muted" data-readonly-exempt="1" data-i18n>取消</button>
+                                        <button type="button" id="mb-preset-save-confirm" class="cyber-btn mb-ctrl" data-i18n>保存榜单</button>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -4512,8 +4545,8 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261231-boards13"></script>
-    <script src="/locales/modules-en-US.js?v=20261231-boards13"></script>
+    <script src="/locales/en-US.js?v=20261231-boards16"></script>
+    <script src="/locales/modules-en-US.js?v=20261231-boards16"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
     <script>

@@ -360,9 +360,85 @@ try {
       deletes++;
       return route.fulfill({ json: { success: true, presets: [] } });
     }
+    if (url.pathname === '/api/market-boards/presets/preview' && req.method() === 'POST') {
+      const b = req.postDataJSON();
+      return route.fulfill({
+        json: {
+          success: true,
+          requestId: 'req_prev_1',
+          contractVersion: 2,
+          asOf: Date.now(),
+          preview: {
+            scope: b.scope || 'cross',
+            board: b.board || 'cross_arb',
+            formulaMode: b.formulaMode || 'expression',
+            totalCandidates: 2,
+            matchedCount: 2,
+            excludedBreakdown: {},
+            fieldCoverage: { annualizedSpreadPct: { available: 2, total: 2, coveragePct: 100 } },
+            ruleSummary: `表达式排序：${b.expression || 'annualizedSpreadPct'}`,
+            astStats: { nodeCount: 3, maxDepth: 2, constantCount: 1, referencedFields: ['annualizedSpreadPct'] },
+            topSamples: [
+              { rank: 1, symbol: 'HYPER', candidateKey: 'cross:HYPER:okx->binance:cross_arb', score: 197.1, excludedReason: null },
+              { rank: 2, symbol: 'SOL', candidateKey: 'cross:SOL:gate->okx:cross_arb', score: 54.75, excludedReason: null },
+            ],
+          },
+        },
+      });
+    }
+    if (url.pathname === '/api/market-boards/sentiment' && req.method() === 'GET') {
+      return route.fulfill({
+        json: {
+          success: true,
+          requestId: 'req_sent_1',
+          contractVersion: 2,
+          asOf: Date.now(),
+          sentiment: {
+            exchange: url.searchParams.get('exchange') || 'okx',
+            symbol: url.searchParams.get('symbol') || 'HYPER',
+            asOf: Date.now(),
+            degradedReason: null,
+            metrics: [
+              { key: 'globalAccountRatio', value: 1.42, period: '15m', granularity: 'currency', sourceEndpoint: 'rubik', unit: 'ratio', observedAt: Date.now(), status: 'ok', reason: null },
+              { key: 'topAccountRatio', value: 1.55, period: '15m', granularity: 'contract', sourceEndpoint: 'rubik', unit: 'ratio', observedAt: Date.now(), status: 'ok', reason: null },
+              { key: 'topPositionRatio', value: 1.18, period: '15m', granularity: 'contract', sourceEndpoint: 'rubik', unit: 'ratio', observedAt: Date.now(), status: 'ok', reason: null },
+              { key: 'takerBuySellRatio', value: null, period: '15m', granularity: 'currency', sourceEndpoint: 'rubik', unit: 'ratio', observedAt: null, status: 'unavailable', reason: 'empty_upstream_sample' },
+            ],
+          },
+        },
+      });
+    }
     if (url.pathname === '/api/market-boards/stream') {
       streams++;
-      const body = `event: snapshot\ndata: ${JSON.stringify(snapshotFor(url))}\n\n`;
+      const snap = snapshotFor(url);
+      if (url.searchParams.get('diff') === '1') {
+        const isCross = snap.scope === 'cross';
+        const list = isCross ? snap.crossRows : snap.rows;
+        const keyOf = (r) => r.candidateKey || r.symbol;
+        const fullV2 = {
+          schema: 2,
+          viewId: 'view_mock_v2',
+          epoch: 1,
+          seq: 1,
+          observedAt: snap.observedAt,
+          asOf: Date.now(),
+          actualIntervalSec: Number(url.searchParams.get('intervalSec') || 5),
+          ...snap,
+          order: list.map(keyOf),
+          health: snap.venueHealth,
+        };
+        const hbV2 = {
+          schema: 2,
+          viewId: 'view_mock_v2',
+          epoch: 1,
+          seq: 1,
+          serverTime: Date.now() + 99999,
+          health: snap.venueHealth,
+        };
+        const body = `event: snapshot\ndata: ${JSON.stringify(fullV2)}\n\nevent: heartbeat\ndata: ${JSON.stringify(hbV2)}\n\n`;
+        return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body });
+      }
+      const body = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`;
       return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body });
     }
     if (url.pathname === '/api/market-boards/snapshot') {
@@ -509,6 +585,25 @@ try {
   await page.click('#mb-table-body [data-mb-expand]');
   await page.waitForSelector('.mb-detail-row');
   await page.waitForFunction(() => document.querySelector('.mb-detail-row')?.textContent?.includes('政策放行'));
+  // Batch 05: On-demand raw public sentiment inside detail row
+  await page.click('.mb-detail-row [data-mb-load-sentiment]');
+  await page.waitForFunction(() => document.querySelector('.mb-detail-row')?.textContent?.includes('1.42'));
+  assert.match(await page.locator('.mb-detail-row').textContent(), /全体账户多空比/);
+
+  // Batch 05: Safe AST formula modal read-only preview (zero global write overlay!)
+  await page.click('#mb-save-preset-btn');
+  await page.waitForSelector('#mb-preset-modal.show');
+  await page.selectOption('#mb-preset-formula-mode', 'expression');
+  await page.fill('#mb-preset-expression-input', 'annualizedSpreadPct * 1');
+  await page.click('#mb-preset-preview-btn');
+  await page.waitForFunction(() => document.getElementById('mb-preset-preview-box')?.textContent?.includes('命中 2/2 标的'));
+  const formulaPreviewOverlayHidden = await page.evaluate(() => {
+    const ov = document.getElementById('global-overlay');
+    return !ov || getComputedStyle(ov).display === 'none';
+  });
+  assert.equal(formulaPreviewOverlayHidden, true, '/presets/preview must not trigger global write overlay');
+  await page.click('#mb-preset-save-cancel');
+  await page.waitForFunction(() => !document.getElementById('mb-preset-modal')?.classList.contains('show'));
   assert.ok(explainCalls >= 2, 'Expanding row on active-covered cross leg must query observe + open explain');
   assert.match(await page.locator('.mb-detail-row').textContent(), /跨所策略未接入/);
   assert.match(await page.locator('.mb-detail-row').textContent(), /其余有向组合/);
@@ -645,6 +740,7 @@ try {
   previewWithMissing = false;
   await page.click('#mb-remove-missing-recompute');
   await page.waitForFunction(() => document.getElementById('mb-basket-counter')?.textContent?.startsWith('1'));
+  await page.waitForFunction(() => !document.getElementById('mb-remove-missing-recompute'));
   assert.equal(quantPreviewCalls, 2);
 
   // Re-select Top 3 -> run AI portfolio analysis (ensure selectionIds + manifestVersion=2 sent, no global overlay!)

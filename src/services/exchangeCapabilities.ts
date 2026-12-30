@@ -42,6 +42,20 @@ export interface ExchangeCapabilities {
   readonly usesPublicWeightBudget: boolean;
   /** Supports contract listing timestamp metadata for new-listing rankings. */
   readonly supportsListingTimestamp: boolean;
+  /** Declarative M2.1b market board feed & factor capability metadata (v2 Section 5.1 & 5.3). */
+  readonly marketBoardFeed: {
+    readonly wsHybridSupported: boolean;
+    readonly maxHotspotSubscriptions: number;
+    readonly supportsIndexBasis: boolean;
+    readonly oiMode: "bulk_rest" | "top_n_sampled";
+    readonly oiSamplePoolCap: number | null;
+    readonly sentimentMetrics: ReadonlyArray<{
+      readonly key: "globalAccountRatio" | "topAccountRatio" | "topPositionRatio" | "takerBuySellRatio";
+      readonly granularity: "contract" | "currency";
+      readonly sourceEndpoint: string;
+      readonly unit: "ratio";
+    }>;
+  };
 }
 
 const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> = {
@@ -66,6 +80,19 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsBulkOpenInterest: false,
     usesPublicWeightBudget: true,
     supportsListingTimestamp: true,
+    marketBoardFeed: Object.freeze({
+      wsHybridSupported: true,
+      maxHotspotSubscriptions: 30,
+      supportsIndexBasis: true,
+      oiMode: "top_n_sampled" as const,
+      oiSamplePoolCap: 50,
+      sentimentMetrics: Object.freeze([
+        Object.freeze({ key: "globalAccountRatio" as const, granularity: "contract" as const, sourceEndpoint: "/futures/data/globalLongShortAccountRatio", unit: "ratio" as const }),
+        Object.freeze({ key: "topAccountRatio" as const, granularity: "contract" as const, sourceEndpoint: "/futures/data/topLongShortAccountRatio", unit: "ratio" as const }),
+        Object.freeze({ key: "topPositionRatio" as const, granularity: "contract" as const, sourceEndpoint: "/futures/data/topLongShortPositionRatio", unit: "ratio" as const }),
+        Object.freeze({ key: "takerBuySellRatio" as const, granularity: "contract" as const, sourceEndpoint: "/futures/data/takerlongshortRatio", unit: "ratio" as const }),
+      ]),
+    }),
   }),
   okx: Object.freeze({
     exchange: "okx",
@@ -88,6 +115,19 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsBulkOpenInterest: true,
     usesPublicWeightBudget: false,
     supportsListingTimestamp: true,
+    marketBoardFeed: Object.freeze({
+      wsHybridSupported: true,
+      maxHotspotSubscriptions: 30,
+      supportsIndexBasis: true,
+      oiMode: "bulk_rest" as const,
+      oiSamplePoolCap: null,
+      sentimentMetrics: Object.freeze([
+        Object.freeze({ key: "globalAccountRatio" as const, granularity: "currency" as const, sourceEndpoint: "/api/v5/rubik/stat/contracts/long-short-account-ratio", unit: "ratio" as const }),
+        Object.freeze({ key: "topAccountRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader", unit: "ratio" as const }),
+        Object.freeze({ key: "topPositionRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader", unit: "ratio" as const }),
+        Object.freeze({ key: "takerBuySellRatio" as const, granularity: "currency" as const, sourceEndpoint: "/api/v5/rubik/stat/taker-volume", unit: "ratio" as const }),
+      ]),
+    }),
   }),
   gate: Object.freeze({
     exchange: "gate",
@@ -110,6 +150,19 @@ const CAPABILITIES_BY_EXCHANGE: Record<SupportedExchange, ExchangeCapabilities> 
     supportsBulkOpenInterest: true,
     usesPublicWeightBudget: false,
     supportsListingTimestamp: true,
+    marketBoardFeed: Object.freeze({
+      wsHybridSupported: true,
+      maxHotspotSubscriptions: 30,
+      supportsIndexBasis: true,
+      oiMode: "bulk_rest" as const,
+      oiSamplePoolCap: null,
+      sentimentMetrics: Object.freeze([
+        Object.freeze({ key: "globalAccountRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v4/futures/usdt/contract_stats:lsr_account", unit: "ratio" as const }),
+        Object.freeze({ key: "topAccountRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v4/futures/usdt/contract_stats:top_lsr_account", unit: "ratio" as const }),
+        Object.freeze({ key: "topPositionRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v4/futures/usdt/contract_stats:top_lsr_size", unit: "ratio" as const }),
+        Object.freeze({ key: "takerBuySellRatio" as const, granularity: "contract" as const, sourceEndpoint: "/api/v4/futures/usdt/contract_stats:lsr_taker", unit: "ratio" as const }),
+      ]),
+    }),
   }),
 };
 
