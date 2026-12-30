@@ -1052,8 +1052,12 @@
 		else if (mode === "us_equity") {
 			if (eqLab) window.QuantI18n?.apply?.(eqLab);
 			window.UsEquityPerp?.syncBacktestPanel?.();
+			window.usEquityBacktestLab?.activate?.();
 		} else {
 			window.quantLabBacktest.activate();
+		}
+		if (typeof CustomEvent === "function") {
+			window.dispatchEvent(new CustomEvent("quant:lab-activated", { detail: { mode } }));
 		}
 	}
 	el("lab-scan")?.addEventListener("click", () => activate("scanner"));

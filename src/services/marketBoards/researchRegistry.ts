@@ -183,6 +183,7 @@ export async function registerImmutableManifest(
 	const manifestId = `mf_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 	const createdAt = new Date(now).toISOString();
 
+	const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 	// Sanitize: strip any sensitive notes or excessive lengths; never store raw prompts/positions/keys
 	const sanitizedCandidates: BoardResearchManifestCandidate[] = input.candidates.map((c) => ({
 		symbol: String(c.symbol).slice(0, 32),
@@ -195,11 +196,22 @@ export async function registerImmutableManifest(
 		longExchange: c.longExchange ?? null,
 		shortExchange: c.shortExchange ?? null,
 		role: c.role ? String(c.role).slice(0, 32) : null,
-		weightPct: typeof c.weightPct === "number" && Number.isFinite(c.weightPct) ? c.weightPct : null,
-		observedAt: typeof c.observedAt === "number" && Number.isFinite(c.observedAt) ? c.observedAt : null,
-		price: typeof c.price === "number" && Number.isFinite(c.price) ? c.price : null,
-		entryPriceSpreadBps: typeof c.entryPriceSpreadBps === "number" && Number.isFinite(c.entryPriceSpreadBps) ? c.entryPriceSpreadBps : null,
-		annualizedSpreadPct: typeof c.annualizedSpreadPct === "number" && Number.isFinite(c.annualizedSpreadPct) ? c.annualizedSpreadPct : null,
+		weightPct: numOrNull(c.weightPct),
+		observedAt: numOrNull(c.observedAt),
+		price: numOrNull(c.price),
+		bid: numOrNull(c.bid),
+		ask: numOrNull(c.ask),
+		longAsk: numOrNull(c.longAsk),
+		shortBid: numOrNull(c.shortBid),
+		fundingRate: numOrNull(c.fundingRate),
+		longFundingRate: numOrNull(c.longFundingRate),
+		shortFundingRate: numOrNull(c.shortFundingRate),
+		longIntervalHours: numOrNull(c.longIntervalHours),
+		shortIntervalHours: numOrNull(c.shortIntervalHours),
+		longNextFundingTimeMs: numOrNull(c.longNextFundingTimeMs),
+		shortNextFundingTimeMs: numOrNull(c.shortNextFundingTimeMs),
+		entryPriceSpreadBps: numOrNull(c.entryPriceSpreadBps),
+		annualizedSpreadPct: numOrNull(c.annualizedSpreadPct),
 		curatedTier: c.curatedTier ?? null,
 	}));
 

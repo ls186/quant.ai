@@ -21,9 +21,18 @@ import {
 	recordBoardObservation,
 	registerImmutableManifest,
 } from "../services/marketBoards/researchRegistry";
+import {
+	cancelBoardResearchRun,
+	executeBoardResearchRun,
+	getBoardResearchRun,
+	listBoardResearchRuns,
+	ResearchRunError,
+	type RunExecutionDeps,
+} from "../services/marketBoards/researchRuns";
 import { normalizeBoardSymbol } from "../services/marketBoards/selectionStore";
 import type {
 	BoardResearchManifestCandidate,
+	BoardResearchRunType,
 	BoardViewMode,
 	MarketBoardExchange,
 	PortfolioAiAnalysisMode,
@@ -52,6 +61,13 @@ const ALLOWED_OBSERVATION_KEYS = new Set([
 	"maxSpreadBps",
 	"excludeStablecoins",
 	"bucketMinutes",
+]);
+const ALLOWED_RUN_KEYS = new Set([
+	"manifestId",
+	"researchRunType",
+	"horizonsMinutes",
+	"cooldownMinutes",
+	"extraSlippageBps",
 ]);
 
 class ResearchPayloadTooLargeError extends Error {}
@@ -102,6 +118,7 @@ export interface BoardResearchRoutesOptions {
 	activeExchange?: MarketBoardExchange;
 	isConfigReadOnly?: () => boolean;
 	resolvePrincipalKey?: (c: Context) => string;
+	runDeps?: RunExecutionDeps;
 }
 
 /**
@@ -236,12 +253,24 @@ export function createBoardResearchRoutes(
 			quantReadyAt = saved.quant.observedAt;
 			aiReadyAt = saved.llmStatus === "ok" ? Date.parse(saved.createdAt) : null;
 			const allocMap = new Map((saved.ai?.allocations || []).map((a) => [a.symbol, a]));
+			const liveAllForReport = saved.scope === "cross" ? await fetchAllVenuesBoardSnapshots().catch(() => null) : null;
+			const liveSingleForReport = saved.scope !== "cross" ? await fetchVenueBoardSnapshot(saved.scope).catch(() => null) : null;
 			quantOnlyParityWeights = {};
 			aiWeights = saved.ai ? {} : null;
 			for (const f of saved.quant.features) {
 				quantOnlyParityWeights[f.symbol] = f.volatilityParityWeightPct;
 				const alloc = allocMap.get(f.symbol);
 				if (aiWeights && alloc) aiWeights[f.symbol] = alloc.suggestedWeightPct;
+				const lRow = saved.scope === "cross" && f.crossArbSummary?.longExchange
+					? liveAllForReport?.[f.crossArbSummary.longExchange]?.rows.find((r) => r.symbol === f.symbol && r.assetClass === "crypto_perp")
+					: undefined;
+				const sRow = saved.scope === "cross" && f.crossArbSummary?.shortExchange
+					? liveAllForReport?.[f.crossArbSummary.shortExchange]?.rows.find((r) => r.symbol === f.symbol && r.assetClass === "crypto_perp")
+					: undefined;
+				const fSingleRows = (f.assetClass ?? assetClass) === "us_equity" ? (liveSingleForReport?.equities ?? []) : (liveSingleForReport?.rows ?? []);
+				const fRow = saved.scope !== "cross"
+					? fSingleRows.find((r) => r.symbol === f.symbol && r.assetClass === (f.assetClass ?? assetClass))
+					: undefined;
 				candidates.push({
 					symbol: f.symbol,
 					candidateKey: f.candidateKey || `${saved.scope}:${f.symbol}`,
@@ -256,6 +285,17 @@ export function createBoardResearchRoutes(
 					weightPct: alloc ? alloc.suggestedWeightPct : f.volatilityParityWeightPct,
 					observedAt: f.observedAt,
 					price: f.price,
+					bid: fRow?.bid ?? null,
+					ask: fRow?.ask ?? null,
+					longAsk: lRow?.ask ?? null,
+					shortBid: sRow?.bid ?? null,
+					fundingRate: fRow?.fundingRate ?? f.fundingRate ?? null,
+					longFundingRate: lRow?.fundingRate ?? null,
+					shortFundingRate: sRow?.fundingRate ?? null,
+					longIntervalHours: lRow?.fundingIntervalHours ?? null,
+					shortIntervalHours: sRow?.fundingIntervalHours ?? null,
+					longNextFundingTimeMs: lRow?.nextFundingTimeMs ?? null,
+					shortNextFundingTimeMs: sRow?.nextFundingTimeMs ?? null,
 					entryPriceSpreadBps: f.crossArbSummary?.entryPriceSpreadBps ?? null,
 					annualizedSpreadPct: f.crossArbSummary?.annualizedSpreadPct ?? null,
 				});
@@ -273,6 +313,8 @@ export function createBoardResearchRoutes(
 				{ selectionIds: ids, scope, assetClass },
 				{ principalKey, now },
 			);
+			const liveAllVenues = scope === "cross" ? await fetchAllVenuesBoardSnapshots().catch(() => null) : null;
+			const liveSingleSnap = scope !== "cross" ? await fetchVenueBoardSnapshot(scope).catch(() => null) : null;
 			for (const item of resolved.response.items) {
 				if (item.status === "selection_expired") {
 					return c.json({ success: false, message: "候选快照已过期，请刷新榜单后重新登记" }, 409);
@@ -282,6 +324,16 @@ export function createBoardResearchRoutes(
 					continue;
 				}
 				const src = item.current || item.original;
+				const lRow = scope === "cross" && src?.longExchange
+					? liveAllVenues?.[src.longExchange]?.rows.find((r) => r.symbol === item.symbol && r.assetClass === "crypto_perp")
+					: undefined;
+				const sRow = scope === "cross" && src?.shortExchange
+					? liveAllVenues?.[src.shortExchange]?.rows.find((r) => r.symbol === item.symbol && r.assetClass === "crypto_perp")
+					: undefined;
+				const singleRows = assetClass === "us_equity" ? (liveSingleSnap?.equities ?? []) : (liveSingleSnap?.rows ?? []);
+				const fRow = scope !== "cross"
+					? singleRows.find((r) => r.symbol === item.symbol && r.assetClass === assetClass)
+					: undefined;
 				candidates.push({
 					symbol: item.symbol,
 					candidateKey: item.candidateKey || `${scope}:${item.symbol}`,
@@ -294,6 +346,17 @@ export function createBoardResearchRoutes(
 					shortExchange: src?.shortExchange ?? null,
 					observedAt: src?.observedAt ?? now,
 					price: src?.price ?? null,
+					bid: fRow?.bid ?? null,
+					ask: fRow?.ask ?? null,
+					longAsk: lRow?.ask ?? null,
+					shortBid: sRow?.bid ?? null,
+					fundingRate: fRow?.fundingRate ?? null,
+					longFundingRate: lRow?.fundingRate ?? null,
+					shortFundingRate: sRow?.fundingRate ?? null,
+					longIntervalHours: lRow?.fundingIntervalHours ?? null,
+					shortIntervalHours: sRow?.fundingIntervalHours ?? null,
+					longNextFundingTimeMs: lRow?.nextFundingTimeMs ?? null,
+					shortNextFundingTimeMs: sRow?.nextFundingTimeMs ?? null,
 					entryPriceSpreadBps: src?.entryPriceSpreadBps ?? null,
 					annualizedSpreadPct: src?.annualizedSpreadPct ?? null,
 				});
@@ -330,6 +393,14 @@ export function createBoardResearchRoutes(
 						shortExchange: shortEx,
 						observedAt: Math.min(lRow.observedAt, sRow.observedAt),
 						price: lRow.price,
+						longAsk: lRow.ask,
+						shortBid: sRow.bid,
+						longFundingRate: lRow.fundingRate,
+						shortFundingRate: sRow.fundingRate,
+						longIntervalHours: lRow.fundingIntervalHours,
+						shortIntervalHours: sRow.fundingIntervalHours,
+						longNextFundingTimeMs: lRow.nextFundingTimeMs,
+						shortNextFundingTimeMs: sRow.nextFundingTimeMs,
 						entryPriceSpreadBps: pair?.entryPriceSpreadBps ?? null,
 						annualizedSpreadPct: pair?.annualizedSpreadPct ?? null,
 					});
@@ -349,6 +420,9 @@ export function createBoardResearchRoutes(
 						exchange: scope,
 						observedAt: found.observedAt,
 						price: found.price,
+						bid: found.bid,
+						ask: found.ask,
+						fundingRate: found.fundingRate,
 					});
 				}
 			}
@@ -554,7 +628,128 @@ export function createBoardResearchRoutes(
 		}
 	});
 
-	// Hard-reject any live apply attempt on research routes (defense-in-depth per v2 Section 6.1)
+	// =========================================================================
+	// INDEPENDENT RESEARCH RUNS & FORWARD EVALUATION (M3.1a — READ-ONLY, NO APPLY)
+	// =========================================================================
+	app.get("/runs", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const principalKey = principalOf(c);
+		const limit = Number(c.req.query("limit") ?? 20);
+		try {
+			const runs = await listBoardResearchRuns(db, principalKey, Number.isFinite(limit) ? limit : 20);
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				requestId: `req_${randomUUID().slice(0, 12)}`,
+				contractVersion: 2,
+				asOf: Date.now(),
+				runs,
+			});
+		} catch {
+			return c.json({ success: false, message: "读取研究任务列表失败" }, 500);
+		}
+	});
+
+	app.get("/runs/:id", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const principalKey = principalOf(c);
+		try {
+			const run = await getBoardResearchRun(db, principalKey, c.req.param("id"));
+			if (!run) return c.json({ success: false, message: "研究任务不存在" }, 404);
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				requestId: `req_${randomUUID().slice(0, 12)}`,
+				contractVersion: 2,
+				asOf: Date.now(),
+				run,
+			});
+		} catch {
+			return c.json({ success: false, message: "读取研究任务详情失败" }, 500);
+		}
+	});
+
+	app.post("/runs", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		const locked = checkWritable(c);
+		if (locked) return locked;
+
+		let body: Record<string, unknown>;
+		try {
+			body = await readBoundedJson(c);
+		} catch (err) {
+			if (err instanceof ResearchPayloadTooLargeError) {
+				return c.json({ success: false, message: "请求体过大" }, 413);
+			}
+			return c.json({ success: false, message: "请求体必须为合法 JSON 对象" }, 400);
+		}
+		for (const key of Object.keys(body)) {
+			if (!ALLOWED_RUN_KEYS.has(key)) {
+				return c.json({ success: false, message: `不允许传入未声明字段: ${key}` }, 400);
+			}
+		}
+
+		const manifestId = typeof body.manifestId === "string" ? body.manifestId.trim() : "";
+		if (!manifestId) {
+			return c.json({ success: false, message: "缺少有效的 manifestId" }, 400);
+		}
+		const runType = String(body.researchRunType || "forward_eval") as BoardResearchRunType;
+		const horizonsMinutes = Array.isArray(body.horizonsMinutes)
+			? body.horizonsMinutes.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+			: undefined;
+
+		const principalKey = principalOf(c);
+		try {
+			const { run } = await executeBoardResearchRun(
+				db,
+				{
+					principalKey,
+					manifestId,
+					researchRunType: runType,
+					horizonsMinutes,
+					cooldownMinutes: body.cooldownMinutes !== undefined ? Number(body.cooldownMinutes) : undefined,
+					extraSlippageBps: body.extraSlippageBps !== undefined ? Number(body.extraSlippageBps) : undefined,
+				},
+				options.runDeps,
+			);
+			c.header("Cache-Control", "no-store");
+			return c.json({
+				success: true,
+				requestId: `req_${randomUUID().slice(0, 12)}`,
+				contractVersion: 2,
+				asOf: Date.now(),
+				run,
+			}, 202);
+		} catch (err) {
+			if (err instanceof ResearchRunError) {
+				return c.json({ success: false, message: err.message }, err.status as 400 | 403 | 404 | 409 | 422);
+			}
+			return c.json({ success: false, message: "启动研究任务失败" }, 500);
+		}
+	});
+
+	app.post("/runs/:id/cancel", async (c) => {
+		const denied = authorize(c);
+		if (denied) return denied;
+		// Allow cancelling an in-flight research run even in read-only mode so host mutex can always be released.
+		const principalKey = principalOf(c);
+		try {
+			const res = await cancelBoardResearchRun(db, principalKey, c.req.param("id"));
+			return c.json({ success: true, ...res });
+		} catch (err) {
+			if (err instanceof ResearchRunError) {
+				return c.json({ success: false, message: err.message }, err.status as 400 | 403 | 404 | 409 | 422);
+			}
+			return c.json({ success: false, message: "取消研究任务失败" }, 500);
+		}
+	});
+
+	// Hard-reject any live apply attempt on research routes or research runs (defense-in-depth per v2 Section 6.1)
+	app.all("/runs/:id/apply/*", (c) => c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403));
+	app.all("/runs/:id/apply", (c) => c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403));
 	app.all("/apply/*", (c) => c.json({ success: false, message: "研究通道禁止任何实盘参数应用或下单操作" }, 403));
 	app.all("/apply", (c) => c.json({ success: false, message: "研究通道禁止任何实盘参数应用或下单操作" }, 403));
 

@@ -686,6 +686,9 @@ export async function previewUsEquityBacktestApply(
 	runId: string,
 	db: Client = defaultDb,
 ): Promise<UsEquityBacktestApplyPreview> {
+	if (String(runId || "").trim().startsWith("brr_")) {
+		throw new Error("研究任务结果仅限只读验证，禁止进入实盘应用流程");
+	}
 	const record = await getUsEquityBacktestRun(runId, db);
 	if (!record) throw new Error("未找到对应的美股回测记录");
 

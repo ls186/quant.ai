@@ -1534,12 +1534,14 @@
             buildShell();
             initialized = true;
         }
-        if (opts.watchlist && !initialWatchlistSynced && !currentResult && el('eql-symbols')) {
+        const preserveHandoff = Boolean(window.QuantUI?.LabHandoff?.shouldPreserveDraft?.('us_equity'));
+        if (opts.watchlist && !preserveHandoff && !initialWatchlistSynced && !currentResult && el('eql-symbols')) {
             el('eql-symbols').value = opts.watchlist;
             initialWatchlistSynced = true;
         }
         void syncActiveJob();
         void loadHistory();
+        void window.QuantUI?.LabHandoff?.presentPendingForLab?.('us_equity');
     }
 
     document.addEventListener('quant:locale', () => {

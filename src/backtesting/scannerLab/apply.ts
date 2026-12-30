@@ -24,6 +24,9 @@ const msKey = "SCANNER_SYMBOL_SIDE_COOLDOWN_MS";
 
 // Reconstruct exclusively from the archived request or its validated candidate.
 async function prepare(db: Client, choice: z.infer<typeof selection>) {
+	if (String(choice.id || "").trim().startsWith("brr_")) {
+		throw Error("research_run_apply_forbidden");
+	}
 	const report = await scannerLabReport(choice.id);
 	const trial = choice.trial < 0 ? undefined : report.study?.trials?.[choice.trial];
 	if (report.id !== choice.id || (choice.trial >= 0 && (!trial?.patch || report.study.status !== "validated")))

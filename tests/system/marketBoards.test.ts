@@ -40,6 +40,12 @@ import { createMarketBoardRoutes } from "../../src/api/marketBoardRoutes";
 import { createBoardResearchRoutes } from "../../src/api/boardResearchRoutes";
 import { computeCrossLegScenarioAccounting, CURATED_RULE_VERSION } from "../../src/services/marketBoards/curatedEngine";
 import { defaultWatchRuntime, evaluateWatchAlertTransition } from "../../src/services/marketBoards/researchRegistry";
+import {
+	dedupeForwardEntryEvents,
+	executeBoardResearchRun,
+	validateWeightedManifestPool,
+} from "../../src/services/marketBoards/researchRuns";
+import { unifiedLabMutex } from "../../src/services/labMutex";
 
 function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange: MarketBoardExchange }): MarketBoardRow {
 	const price = overrides.price ?? 100;
@@ -903,6 +909,7 @@ async function run() {
 	await verifySelectionConsistencyM20(db, now, candlesMap, fundingHist);
 	await verifyUsabilityM20Batch02(db, now, candlesMap, fundingHist);
 	await verifyCuratedAndRegistryBatch03(db, now);
+	await verifyLabHandoffAndForwardEvalBatch04(db, now);
 	await verifyMacroIsolation();
 	await verifyPublicQuota();
 	db.close();
@@ -1881,6 +1888,419 @@ async function verifyCuratedAndRegistryBatch03(
 	);
 	assert.equal((await roBoardApp.request("/watchlist/evaluate", { method: "POST", headers: { Authorization: "Bearer u-ro" } })).status, 403);
 
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+}
+
+async function verifyLabHandoffAndForwardEvalBatch04(
+	db: Pick<ReturnType<typeof createClient>, "execute">,
+	now: number,
+) {
+	unifiedLabMutex.resetForTests();
+	clearSelectionStore();
+	clearPortfolioAnalysisCache();
+
+	// 1. Entry event deduplication within cooldown (v2 Section 6.2)
+	const deduped = dedupeForwardEntryEvents(
+		[
+			{ candidateKey: "single:binance:crypto_perp:SOL", direction: "core_long", eventAt: 1_000_000 },
+			{ candidateKey: "single:binance:crypto_perp:SOL", direction: "core_long", eventAt: 1_000_000 + 10 * 60_000 },
+			{ candidateKey: "single:binance:crypto_perp:SOL", direction: "core_long", eventAt: 1_000_000 + 45 * 60_000 },
+		],
+		30 * 60_000,
+	);
+	assert.equal(deduped.kept.length, 2, "within-cooldown repeat must merge; after-cooldown must be kept");
+	assert.equal(deduped.mergedCount, 1);
+
+	// 2. AI weighted pool validation: watch/avoid/zero-weight excluded, NEVER re-normalized to 100%
+	const weightedPool = validateWeightedManifestPool({
+		manifestId: "mf_test_w",
+		parentManifestId: null,
+		environment: "test",
+		scope: "binance",
+		board: "gainers",
+		viewMode: "curated",
+		mode: "rank",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		algorithmVersion: "test",
+		modelVersion: "mock",
+		reportId: null,
+		selectedAt: now,
+		dataAvailableAt: now,
+		quantReadyAt: now,
+		aiReadyAt: now,
+		firstTradableAt: now,
+		candidates: [
+			{ symbol: "SOL", candidateKey: "k1", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 35, observedAt: now, price: 150 },
+			{ symbol: "ETH", candidateKey: "k2", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "watch", weightPct: 0, observedAt: now, price: 3000 },
+			{ symbol: "DOGE", candidateKey: "k3", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "avoid", weightPct: 0, observedAt: now, price: 0.2 },
+		],
+		comparisonGroup: { rawTopSymbols: ["SOL"], curatedTopSymbols: ["SOL"] },
+		costAssumptions: { feeBpsPerLeg: 3, slippageBps: 0, referenceNotionalUsdt: 1000, fundingWindowHours: 8 },
+		missingReasons: [],
+		evidenceSummary: {},
+		immutable: true,
+		createdAt: new Date(now).toISOString(),
+	});
+	assert.deepEqual(weightedPool.active.map((c) => c.symbol), ["SOL"]);
+	assert.equal(weightedPool.excluded.length, 2);
+	assert.equal(weightedPool.grossWeightPct, 35, "must NOT re-normalize 35% to 100%");
+	assert.equal(weightedPool.netExposurePct, 35);
+	assert.equal(weightedPool.overAllocated, false);
+	assert.equal(weightedPool.cashPct, 65, "residual 65% must remain explicit cash");
+
+	// 3. Forward evaluation separating evaluated vs unobserved vs untradable + horizon tolerance + undirected isolation
+	const tSelect = Date.now() - 20 * 60_000; // 20m ago -> 15m elapsed & within 7.5m tolerance; 60m still unobserved!
+	const tEval = Date.now();
+	const liveVenues: Record<MarketBoardExchange, RawVenueSnapshot> = {
+		binance: {
+			exchange: "binance",
+			rows: [
+				makeRow({ symbol: "SOL", exchange: "binance", price: 150, bid: 149.95, ask: 150.05, spreadBps: 6.6, observedAt: tEval }),
+				makeRow({ symbol: "GHOST", exchange: "binance", price: 10, bid: 9.99, ask: 10.01, spreadBps: 20, observedAt: tEval }),
+			],
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: tEval, fundingFetchedAt: tEval, oiFetchedAt: null, error: null },
+		},
+		okx: {
+			exchange: "okx",
+			rows: [],
+			health: { exchange: "okx", ok: true, stale: false, coolingDown: false, symbolCount: 0, fetchedAt: tEval, fundingFetchedAt: tEval, oiFetchedAt: null, error: null },
+		},
+		gate: {
+			exchange: "gate",
+			rows: [],
+			health: { exchange: "gate", ok: true, stale: false, coolingDown: false, symbolCount: 0, fetchedAt: tEval, fundingFetchedAt: tEval, oiFetchedAt: null, error: null },
+		},
+	};
+	setMarketBoardTestOverrides({ snapshot: async (ex) => liveVenues[ex] });
+
+	const evalQuoteSnap: RawVenueSnapshot = {
+		exchange: "binance",
+		rows: [
+			// SOL moved +2% (150 -> 153) with fresh quote; GHOST is missing at eval time -> untradable!
+			makeRow({ symbol: "SOL", exchange: "binance", price: 153, bid: 152.95, ask: 153.05, spreadBps: 6.5, observedAt: tEval }),
+		],
+		health: liveVenues.binance.health,
+	};
+
+	const researchApp = createBoardResearchRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{
+			activeExchange: "binance",
+			runDeps: {
+				now: () => tEval,
+				quoteReader: async () => ({ singleSnap: evalQuoteSnap }),
+			},
+		},
+	);
+
+	// Register an immutable manifest for SOL + GHOST at tSelect (20m ago)
+	const mfRes = await researchApp.request("/manifests", {
+		method: "POST",
+		headers: { Authorization: "Bearer b04-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({
+			scope: "binance",
+			board: "gainers",
+			viewMode: "curated",
+			mode: "rank",
+			selectedAt: tSelect,
+			candidates: [
+				{ symbol: "SOL", candidateKey: "single:binance:crypto_perp:SOL" },
+				{ symbol: "GHOST", candidateKey: "single:binance:crypto_perp:GHOST" },
+			],
+		}),
+	});
+	assert.equal(mfRes.status, 201);
+	const manifestId = ((await mfRes.json()) as any).manifest.manifestId;
+
+	// Reject unknown researchRunType (400)
+	const badTypeRes = await researchApp.request("/runs", {
+		method: "POST",
+		headers: { Authorization: "Bearer b04-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ manifestId, researchRunType: "auto_live_trade" }),
+	});
+	assert.equal(badTypeRes.status, 400);
+
+	// Unified labOwner mutex blocks /runs with 409 while US Equity lab holds the host lease!
+	const heldLease = unifiedLabMutex.tryAcquire("us_equity");
+	assert.ok(heldLease);
+	const busyRes = await researchApp.request("/runs", {
+		method: "POST",
+		headers: { Authorization: "Bearer b04-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ manifestId, researchRunType: "forward_eval", horizonsMinutes: [15, 60] }),
+	});
+	assert.equal(busyRes.status, 409, "unifiedLabMutex must block board_research while us_equity is active");
+	heldLease!.release();
+
+	const { registerImmutableManifest, getResearchManifest } = await import("../../src/services/marketBoards/researchRegistry");
+
+	// Run directed forward_eval (within 15m tolerance; 60m still unobserved)
+	const directedMf = await registerImmutableManifest(db, {
+		principalKey: "manual-b04",
+		environment: "test",
+		scope: "binance",
+		board: "gainers",
+		viewMode: "curated",
+		mode: "rank",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		selectedAt: tSelect,
+		dataAvailableAt: tSelect + 5_000,
+		candidates: [
+			{ symbol: "SOL", candidateKey: "single:binance:crypto_perp:SOL", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tSelect, price: 150, bid: 149.95, ask: 150.05 },
+			{ symbol: "GHOST", candidateKey: "single:binance:crypto_perp:GHOST", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tSelect, price: 10, bid: 9.99, ask: 10.01 },
+		],
+		comparisonGroup: { rawTopSymbols: ["SOL", "GHOST"], curatedTopSymbols: ["SOL"] },
+	}, tSelect);
+	// Verify persistence retains exact orderbook bid/ask fields on read-back (P0-R1)
+	const reloadedDirectedMf = await getResearchManifest(db, "manual-b04", directedMf.manifestId);
+	assert.equal(reloadedDirectedMf?.candidates[0]?.bid, 149.95, "persisted manifest must retain bid");
+	assert.equal(reloadedDirectedMf?.candidates[0]?.ask, 150.05, "persisted manifest must retain ask");
+
+	const { run: createdRun, done } = await executeBoardResearchRun(
+		db,
+		{
+			principalKey: "manual-b04",
+			manifestId: directedMf.manifestId,
+			researchRunType: "forward_eval",
+			horizonsMinutes: [15, 60],
+		},
+		{ now: () => tEval, quoteReader: async () => ({ singleSnap: evalQuoteSnap }) },
+	);
+	assert.equal(createdRun.canApplyToLive, false);
+	const finished = await done;
+	assert.equal(finished.status, "completed");
+	assert.equal(finished.canApplyToLive, false);
+	assert.ok(finished.result);
+	const sol15 = finished.result!.outcomes.find((o) => o.symbol === "SOL" && o.horizonMin === 15);
+	assert.equal(sol15?.entryPrice, 150.05, "directed long forward_eval must enter at persisted ask price");
+	assert.equal(sol15?.evalPrice, 152.95, "directed long forward_eval must exit at live bid price");
+
+	// Verify cross_arb persistence retains longAsk/shortBid/funding metadata AND accounts for discrete funding inside (firstTradableAt, evaluatedAt]
+	const settleTs = tSelect + 10 * 60_000;
+	const crossFundedMf = await registerImmutableManifest(db, {
+		principalKey: "manual-b04",
+		environment: "test",
+		scope: "cross",
+		board: "cross_arb",
+		viewMode: "curated",
+		mode: "cross_arb",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		selectedAt: tSelect,
+		dataAvailableAt: tSelect,
+		candidates: [
+			{
+				symbol: "SOL",
+				candidateKey: "cross:SOL:okx->binance:cross_arb",
+				selectionId: null,
+				scope: "cross",
+				board: "cross_arb",
+				assetClass: "crypto_perp",
+				longExchange: "okx",
+				shortExchange: "binance",
+				observedAt: tSelect,
+				price: 100,
+				longAsk: 100.0,
+				shortBid: 100.0,
+				longFundingRate: -0.0005, // long receives +0.05%
+				shortFundingRate: 0.001,  // short receives +0.10%
+				longIntervalHours: 8,
+				shortIntervalHours: 8,
+				longNextFundingTimeMs: settleTs,
+				shortNextFundingTimeMs: settleTs,
+				entryPriceSpreadBps: 0,
+			},
+		],
+		comparisonGroup: { rawTopSymbols: ["SOL"], curatedTopSymbols: ["SOL"] },
+	}, tSelect);
+	const reloadedCrossMf = await getResearchManifest(db, "manual-b04", crossFundedMf.manifestId);
+	assert.equal(reloadedCrossMf?.candidates[0]?.longAsk, 100);
+	assert.equal(reloadedCrossMf?.candidates[0]?.shortBid, 100);
+	assert.equal(reloadedCrossMf?.candidates[0]?.longNextFundingTimeMs, settleTs);
+	const flatExitVenues = {
+		binance: { ...liveVenues.binance, rows: [makeRow({ symbol: "SOL", exchange: "binance", price: 100, bid: 100, ask: 100, spreadBps: 0, observedAt: tEval })] },
+		okx: { ...liveVenues.okx, rows: [makeRow({ symbol: "SOL", exchange: "okx", price: 100, bid: 100, ask: 100, spreadBps: 0, observedAt: tEval })] },
+		gate: liveVenues.gate,
+	};
+	const crossFundedRun = await (await executeBoardResearchRun(
+		db,
+		{ principalKey: "manual-b04", manifestId: crossFundedMf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
+		{ now: () => tEval, quoteReader: async () => ({ allVenues: flatExitVenues }) },
+	)).done;
+	const crossOut = crossFundedRun.result!.outcomes[0];
+	assert.equal(crossOut.status, "evaluated");
+	assert.equal(crossOut.fundingCashflowCovered, true, "single known funding settlement inside window must be covered");
+	// Price PnL = 0, discrete funding = +0.50 (long) + 1.00 (short) = +1.50 USDT (+15 bps), 4-leg fee @3bps = -1.20 USDT -> net = +0.30 USDT (+3 bps)
+	assert.equal(crossOut.grossReturnBps, 15, "gross must include +15bps discrete funding");
+	assert.equal(crossOut.netReturnBps, 3, "net must be +15bps funding minus 12bps 4-leg fees = +3bps");
+	// At 15m horizon: SOL is evaluated, GHOST is untradable -> coverageRate = 1/(1+1) = 0.5
+	assert.equal(finished.result!.counts.evaluated, 1);
+	assert.equal(finished.result!.counts.untradable, 1);
+	assert.equal(finished.result!.counts.unobserved, 0);
+	assert.equal(finished.result!.coverageRate, 0.5);
+	// At 60m horizon (20m elapsed < 60m): BOTH SOL and GHOST are strictly `unobserved`!
+	const h60 = finished.result!.outcomes.filter((o) => o.horizonMin === 60);
+	assert.equal(h60.length, 2);
+	assert.ok(h60.every((o) => o.status === "unobserved"), "unelapsed 60m horizon must be strictly unobserved");
+	assert.equal(finished.result!.verdict, "pending_verification", "small sample must report pending_verification");
+	assert.equal(finished.result!.costSensitivity.length, 6);
+	// Verify costSensitivity at 6bps (3bps/leg * 2) matches avgNetReturnBps!
+	const sens6 = finished.result!.costSensitivity.find((s) => s.totalFeeBps === 6);
+	assert.equal(sens6?.meanNetBps, finished.result!.avgNetReturnBps, "costSensitivity must match avgNetReturnBps at same fee tier");
+
+	// Verify 5-hour-old manifest NEVER fakes a 15m horizon with live price (exceeds horizon tolerance -> untradable!)
+	const tOld = tEval - 5 * 3_600_000;
+	const oldMf = await registerImmutableManifest(db, {
+		principalKey: "manual-b04",
+		environment: "test",
+		scope: "binance",
+		board: "gainers",
+		viewMode: "curated",
+		mode: "rank",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		selectedAt: tOld,
+		dataAvailableAt: tOld,
+		candidates: [
+			{ symbol: "SOL", candidateKey: "single:binance:crypto_perp:SOL", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tOld, price: 150, bid: 149.95, ask: 150.05 },
+		],
+		comparisonGroup: { rawTopSymbols: ["SOL"], curatedTopSymbols: ["SOL"] },
+	}, tOld);
+	const oldRun = await (await executeBoardResearchRun(
+		db,
+		{ principalKey: "manual-b04", manifestId: oldMf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
+		{ now: () => tEval, quoteReader: async () => ({ singleSnap: evalQuoteSnap }) },
+	)).done;
+	assert.equal(oldRun.result!.counts.evaluated, 0, "5h-old manifest MUST NOT fake 15m horizon with live price");
+	assert.equal(oldRun.result!.counts.untradable, 1);
+
+	// Verify undirected volatility board NEVER fabricates positive netReturnBps or promising_needs_holdout
+	const undirectedMf = await registerImmutableManifest(db, {
+		principalKey: "manual-b04",
+		environment: "test",
+		scope: "binance",
+		board: "volatility",
+		viewMode: "raw",
+		mode: "board_selection",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		selectedAt: tSelect,
+		dataAvailableAt: tSelect,
+		candidates: Array.from({ length: 6 }, (_, idx) => ({
+			symbol: `SYM${idx}`,
+			candidateKey: `single:binance:crypto_perp:SYM${idx}`,
+			selectionId: null,
+			scope: "binance" as const,
+			board: "volatility" as const,
+			assetClass: "crypto_perp" as const,
+			role: null,
+			weightPct: null,
+			observedAt: tSelect,
+			price: 100,
+		})),
+		comparisonGroup: { rawTopSymbols: ["SYM0"], curatedTopSymbols: ["SYM0"] },
+	}, tSelect);
+	const crashSnap: RawVenueSnapshot = {
+		exchange: "binance",
+		rows: Array.from({ length: 6 }, (_, idx) => makeRow({
+			symbol: `SYM${idx}`, exchange: "binance", price: 90, bid: 89.95, ask: 90.05, spreadBps: 11, observedAt: tEval,
+		})),
+		health: liveVenues.binance.health,
+	};
+	const undirectedRun = await (await executeBoardResearchRun(
+		db,
+		{ principalKey: "manual-b04", manifestId: undirectedMf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
+		{ now: () => tEval, quoteReader: async () => ({ singleSnap: crashSnap }) },
+	)).done;
+	assert.equal(undirectedRun.result!.evaluationMode, "undirected_volatility");
+	assert.equal(undirectedRun.result!.avgNetReturnBps, null, "undirected crash must NEVER become positive netReturnBps");
+	assert.equal(undirectedRun.result!.avgAbsMoveBps, 1000, "10% crash must report 1000 bps absMoveBps");
+	assert.equal(undirectedRun.result!.verdict, "pending_verification", "undirected run must NEVER output promising_needs_holdout");
+
+	// Verify cross_arb missing entry book NEVER silently assumes 0 spread (marks untradable!)
+	const crossNoSpreadMf = await registerImmutableManifest(db, {
+		principalKey: "manual-b04",
+		environment: "test",
+		scope: "cross",
+		board: "cross_arb",
+		viewMode: "curated",
+		mode: "cross_arb",
+		assetClass: "crypto_perp",
+		ruleVersion: CURATED_RULE_VERSION,
+		selectedAt: tSelect,
+		dataAvailableAt: tSelect,
+		candidates: [
+			{ symbol: "SOL", candidateKey: "cross:SOL:okx->binance:cross_arb", selectionId: null, scope: "cross", board: "cross_arb", assetClass: "crypto_perp", longExchange: "okx", shortExchange: "binance", observedAt: tSelect, price: 150, entryPriceSpreadBps: null },
+		],
+		comparisonGroup: { rawTopSymbols: ["SOL"], curatedTopSymbols: ["SOL"] },
+	}, tSelect);
+	const crossSnap = {
+		binance: { ...liveVenues.binance, rows: [makeRow({ symbol: "SOL", exchange: "binance", price: 151, bid: 150.95, ask: 151.05, spreadBps: 6.6, observedAt: tEval })] },
+		okx: { ...liveVenues.okx, rows: [makeRow({ symbol: "SOL", exchange: "okx", price: 151, bid: 150.95, ask: 151.05, spreadBps: 6.6, observedAt: tEval })] },
+		gate: liveVenues.gate,
+	};
+	const crossMissingRun = await (await executeBoardResearchRun(
+		db,
+		{ principalKey: "manual-b04", manifestId: crossNoSpreadMf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
+		{ now: () => tEval, quoteReader: async () => ({ allVenues: crossSnap }) },
+	)).done;
+	assert.equal(crossMissingRun.result!.counts.untradable, 1, "cross_arb without longAsk/shortBid/entryPriceSpreadBps must be untradable");
+
+	// Hard 403 on /runs/:id/apply and /runs/:id/apply/preview
+	assert.equal((await researchApp.request(`/runs/${finished.runId}/apply`, { method: "POST", headers: { Authorization: "Bearer b04-u1" } })).status, 403);
+	assert.equal((await researchApp.request(`/runs/${finished.runId}/apply/preview`, { method: "POST", headers: { Authorization: "Bearer b04-u1" } })).status, 403);
+
+	// Service-level defense-in-depth rejects brr_* in QuantLab & US Equity apply previews
+	const { previewQuantLabApply } = await import("../../src/backtesting/quantLabApply");
+	await assert.rejects(() => previewQuantLabApply("brr_forged_1", db as any), /禁止进入实盘应用流程/);
+	const { previewUsEquityBacktestApply } = await import("../../src/services/usEquityBacktestLabService");
+	await assert.rejects(() => previewUsEquityBacktestApply("brr_forged_1", db as any), /禁止进入实盘应用流程/);
+
+	// Principal isolation + cooperative cancellation (even in read-only mode!) via HTTP
+	const slowApp = createBoardResearchRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{
+			activeExchange: "binance",
+			isConfigReadOnly: () => false,
+			runDeps: {
+				quoteReader: async () => {
+					await new Promise((r) => setTimeout(r, 300));
+					return { singleSnap: evalQuoteSnap };
+				},
+			},
+		},
+	);
+	const startRes = await slowApp.request("/runs", {
+		method: "POST",
+		headers: { Authorization: "Bearer b04-u1", "Content-Type": "application/json" },
+		body: JSON.stringify({ manifestId, researchRunType: "forward_eval" }),
+	});
+	assert.equal(startRes.status, 202);
+	const startedRunId = ((await startRes.json()) as any).run.runId;
+	// Principal B cannot inspect or cancel Principal A's run
+	assert.equal((await slowApp.request(`/runs/${startedRunId}`, { headers: { Authorization: "Bearer b04-u2" } })).status, 404);
+	assert.equal((await slowApp.request(`/runs/${startedRunId}/cancel`, { method: "POST", headers: { Authorization: "Bearer b04-u2" } })).status, 404);
+	// Cancel via a read-only route instance must STILL succeed to release host mutex!
+	const roCancelApp = createBoardResearchRoutes(
+		db,
+		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
+		{ activeExchange: "binance", isConfigReadOnly: () => true },
+	);
+	const cancelRes = await roCancelApp.request(`/runs/${startedRunId}/cancel`, {
+		method: "POST",
+		headers: { Authorization: "Bearer b04-u1" },
+	});
+	assert.equal(cancelRes.status, 200);
+	const cancelBody = (await cancelRes.json()) as any;
+	assert.equal(cancelBody.status, "cancelled");
+	await new Promise((r) => setTimeout(r, 60));
+	assert.equal(unifiedLabMutex.current(), null, "cancelled research run must release unifiedLabMutex promptly");
+
+	unifiedLabMutex.resetForTests();
 	clearSelectionStore();
 	clearPortfolioAnalysisCache();
 }

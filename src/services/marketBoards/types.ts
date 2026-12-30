@@ -651,6 +651,17 @@ export interface BoardResearchManifestCandidate {
 	weightPct?: number | null;
 	observedAt: number | null;
 	price?: number | null;
+	bid?: number | null;
+	ask?: number | null;
+	longAsk?: number | null;
+	shortBid?: number | null;
+	fundingRate?: number | null;
+	longFundingRate?: number | null;
+	shortFundingRate?: number | null;
+	longIntervalHours?: number | null;
+	shortIntervalHours?: number | null;
+	longNextFundingTimeMs?: number | null;
+	shortNextFundingTimeMs?: number | null;
 	entryPriceSpreadBps?: number | null;
 	annualizedSpreadPct?: number | null;
 	curatedTier?: CuratedQualityTier | null;
@@ -721,4 +732,110 @@ export interface BoardResearchObservation {
 	}>;
 	gaps: string[];
 	createdAt: string;
+}
+
+export type BoardResearchRunType = "forward_eval" | "scenario_snapshot";
+
+export interface ForwardEvalOutcomeRow {
+	outcomeId: string;
+	candidateKey: string;
+	symbol: string;
+	horizonMin: number;
+	evaluationMode: "directed" | "undirected_volatility" | "cross_arb";
+	status: "evaluated" | "unobserved" | "untradable";
+	reason: string;
+	selectedAt: number;
+	dataAvailableAt: number;
+	quantReadyAt: number | null;
+	aiReadyAt: number | null;
+	firstTradableAt: number;
+	evaluatedAt: number;
+	entryPrice: number | null;
+	evalPrice: number | null;
+	absMoveBps?: number | null;
+	grossReturnBps: number | null;
+	netReturnBps: number | null;
+	netPnlUsdt: number | null;
+	fundingCashflowCovered?: boolean;
+}
+
+export interface ForwardEvaluationSummary {
+	researchRunType: BoardResearchRunType;
+	evaluationMode: "directed" | "undirected_volatility" | "cross_arb" | "mixed";
+	manifestId: string;
+	ruleVersion: string;
+	viewMode: BoardViewMode;
+	primaryHorizonMin: number;
+	clocks: {
+		selectedAt: number;
+		dataAvailableAt: number;
+		quantReadyAt: number | null;
+		aiReadyAt: number | null;
+		firstTradableAt: number;
+		evaluatedAt: number;
+		waitDelayMs: number;
+	};
+	counts: {
+		manifestTotal: number;
+		activeEvaluatedPool: number;
+		excludedByRoleOrWeight: number;
+		dedupedMergedEvents: number;
+		evaluated: number;
+		unobserved: number;
+		untradable: number;
+		allHorizons: {
+			evaluated: number;
+			unobserved: number;
+			untradable: number;
+		};
+	};
+	weightsAudit: {
+		longWeightPct: number;
+		shortWeightPct: number;
+		grossWeightPct: number;
+		netExposurePct: number;
+		cashPct: number;
+		overAllocated: boolean;
+		excludedItems: Array<{ symbol: string; reason: string }>;
+	};
+	coverageRate: number | null;
+	avgNetReturnBps: number | null;
+	avgAbsMoveBps: number | null;
+	costSensitivity: Array<{
+		totalFeeBps: number;
+		positiveCount: number;
+		totalEvaluated: number;
+		meanNetBps: number | null;
+	}>;
+	pairedComparison: {
+		rawTopCount: number;
+		curatedTopCount: number;
+		rawCuratedOverlap: number;
+		hasQuantBaseline: boolean;
+		hasAiWeights: boolean;
+	};
+	biasDisclosures: string[];
+	verdict: "pending_verification" | "promising_needs_holdout" | "no_clear_edge";
+	outcomes: ForwardEvalOutcomeRow[];
+}
+
+export interface BoardResearchRun {
+	runId: string;
+	manifestId: string;
+	researchRunType: BoardResearchRunType;
+	environment: string;
+	status: "running" | "completed" | "cancelled" | "failed";
+	/** Always false: board research runs are strictly read-only and never eligible for live apply. */
+	canApplyToLive: false;
+	createdAt: string;
+	startedAt: string | null;
+	completedAt: string | null;
+	cancelledAt: string | null;
+	params: {
+		horizonsMinutes: number[];
+		cooldownMinutes: number;
+		extraSlippageBps: number;
+	};
+	result: ForwardEvaluationSummary | null;
+	errorMessage: string | null;
 }

@@ -158,7 +158,21 @@ try {
   let previewWithMissing = false;
   let watchItems = [];
   let watchEvents = [];
-  let registeredManifests = [];
+  let registeredManifests = [{
+    manifestId: 'mf_mock_bin_002',
+    scope: 'binance',
+    board: 'gainers',
+    viewMode: 'curated',
+    assetClass: 'crypto_perp',
+    candidates: [
+      { symbol: 'SOL', role: 'core_long', weightPct: 50 },
+      { symbol: 'SUI', role: 'core_long', weightPct: 50 },
+      { symbol: 'ETH', role: 'watch', weightPct: 0 },
+      { symbol: '龙虾', role: 'core_long', weightPct: 10 },
+    ],
+    createdAt: new Date().toISOString(),
+  }];
+  let quantLabAutoRunCalls = 0;
   let explainCalls = 0;
   let deletes = 0;
   let boardRequests = 0;
@@ -250,9 +264,79 @@ try {
       return route.fulfill({ json: { success: true, manifests: registeredManifests } });
     }
     if (url.pathname === '/api/board-research/manifests' && req.method() === 'POST') {
-      const mf = { manifestId: 'mf_mock_001', viewMode: 'curated', candidates: [{ symbol: 'HYPER' }], createdAt: new Date().toISOString() };
-      registeredManifests = [mf, ...registeredManifests];
+      const mf = { manifestId: 'mf_mock_001', scope: 'cross', board: 'cross_arb', viewMode: 'curated', candidates: [{ symbol: 'HYPER' }], createdAt: new Date().toISOString() };
+      registeredManifests = [mf, ...registeredManifests.filter((m) => m.manifestId !== 'mf_mock_001')];
       return route.fulfill({ status: 201, json: { success: true, manifest: mf } });
+    }
+    if (url.pathname === '/api/quant-lab/run' && req.method() === 'POST') {
+      quantLabAutoRunCalls++;
+      return route.fulfill({ status: 500, json: { success: false, message: 'handoff must NEVER auto-run' } });
+    }
+    if (url.pathname === '/api/quant-lab/runs' && req.method() === 'GET') {
+      return route.fulfill({
+        json: {
+          success: true,
+          runs: [{
+            id: 'ql_hist_1',
+            createdAt: new Date().toISOString(),
+            strategy: 'midterm_4h_dual_trend',
+            config: { strategy: 'midterm_4h_dual_trend', days: 30, symbols: ['BTC', 'ETH', 'DOGE'] },
+            summary: { trades: 12, netPnlUsdt: 120, profitFactor: 1.5, maxDrawdownPct: 4.2, positiveFolds: 2, totalFolds: 3 },
+          }],
+        },
+      });
+    }
+    if (url.pathname === '/api/quant-lab/runs/ql_hist_1' && req.method() === 'GET') {
+      // Delayed response simulating background history load arriving after LabHandoff confirm
+      await new Promise((r) => setTimeout(r, 80));
+      return route.fulfill({
+        json: {
+          success: true,
+          result: {
+            id: 'ql_hist_1',
+            config: { strategy: 'midterm_4h_dual_trend', days: 30, symbols: ['BTC', 'ETH', 'DOGE'] },
+            summary: { trades: 12, netPnlUsdt: 120, profitFactor: 1.5, maxDrawdownPct: 4.2, positiveFolds: 2, totalFolds: 3, winRatePct: 55, totalReturnPct: 6, sharpeRatio: 1.1 },
+            folds: [],
+            bySymbol: [],
+            equityCurve: [],
+            recentTrades: [],
+          },
+        },
+      });
+    }
+    if (url.pathname === '/api/board-research/runs' && req.method() === 'POST') {
+      return route.fulfill({ status: 202, json: { success: true, run: { runId: 'brr_mock_001', manifestId: 'mf_mock_001', researchRunType: 'forward_eval', status: 'running', canApplyToLive: false } } });
+    }
+    if (url.pathname === '/api/board-research/runs/brr_mock_001' && req.method() === 'GET') {
+      return route.fulfill({
+        json: {
+          success: true,
+          run: {
+            runId: 'brr_mock_001',
+            manifestId: 'mf_mock_001',
+            researchRunType: 'forward_eval',
+            status: 'completed',
+            canApplyToLive: false,
+            result: {
+              evaluationMode: 'directed',
+              primaryHorizonMin: 15,
+              verdict: 'pending_verification',
+              coverageRate: 0.5,
+              avgNetReturnBps: 4.2,
+              avgAbsMoveBps: 12.5,
+              counts: { evaluated: 1, unobserved: 0, untradable: 1, allHorizons: { evaluated: 1, unobserved: 2, untradable: 1 } },
+              weightsAudit: { longWeightPct: 50, shortWeightPct: 0, grossWeightPct: 50, netExposurePct: 50, cashPct: 50, overAllocated: false, excludedItems: [] },
+              costSensitivity: [
+                { totalFeeBps: 0, positiveCount: 1, totalEvaluated: 1, meanNetBps: 10 },
+                { totalFeeBps: 12, positiveCount: 0, totalEvaluated: 1, meanNetBps: -2 },
+                { totalFeeBps: 24, positiveCount: 0, totalEvaluated: 1, meanNetBps: -14 },
+              ],
+              pairedComparison: { rawTopCount: 2, curatedTopCount: 2, rawCuratedOverlap: 2 },
+              biasDisclosures: ['有效定向到期样本数（1）低于最低验证门槛（10），当前结论为「待验证」。'],
+            },
+          },
+        },
+      });
     }
     if (url.pathname === '/api/board-research/observations' && req.method() === 'POST') {
       return route.fulfill({ status: 201, json: { success: true, deduplicated: false, observation: { observationId: 'obs_mock_001' } } });
@@ -431,7 +515,7 @@ try {
   await page.click('.mb-detail-row [data-mb-save-watch]');
   await page.waitForFunction(() => document.getElementById('mb-watch-count')?.textContent === '1');
   await page.click('.mb-detail-row [data-mb-register-row-manifest]');
-  await page.waitForFunction(() => document.getElementById('mb-manifest-count')?.textContent === '1');
+  await page.waitForFunction(() => document.getElementById('mb-manifest-count')?.textContent === '2');
   await page.click('#mb-registry-section > summary');
   await page.click('#mb-watch-eval-btn');
   const watchOverlayHidden = await page.evaluate(() => {
@@ -439,6 +523,81 @@ try {
     return !ov || getComputedStyle(ov).display === 'none';
   });
   assert.equal(watchOverlayHidden, true, '/watchlist/evaluate must not trigger global write overlay');
+  // Batch 04: Run forward evaluation from manifest (zero global overlay, read-only verdict, refuse cross->Binance Lab handoff)
+  await page.click('#mb-manifests-box [data-mb-run-forward="mf_mock_001"]');
+  await page.waitForFunction(() => document.getElementById('mb-research-run-result')?.textContent?.includes('待验证'));
+  // Verify syncWriteGating keeps [data-mb-cancel-run] enabled even when config is read-only
+  const cancelEnabledInReadOnly = await page.evaluate(() => {
+    const host = document.getElementById('mb-research-run-result');
+    const prevHtml = host.innerHTML;
+    const prevLocked = document.documentElement.dataset.configLocked;
+    host.innerHTML = '<button type="button" data-mb-cancel-run="brr_ro_test" data-readonly-exempt="1">取消</button>';
+    document.documentElement.dataset.configLocked = '1';
+    window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readOnly: true } }));
+    const runFwdDisabled = Boolean(document.querySelector('#mb-manifests-box [data-mb-run-forward]')?.disabled);
+    const cancelDisabled = Boolean(host.querySelector('[data-mb-cancel-run]')?.disabled);
+    if (prevLocked === undefined) delete document.documentElement.dataset.configLocked;
+    else document.documentElement.dataset.configLocked = prevLocked;
+    window.dispatchEvent(new CustomEvent('quant:config-readonly-change', { detail: { readOnly: false } }));
+    host.innerHTML = prevHtml;
+    return { runFwdDisabled, cancelEnabled: !cancelDisabled };
+  });
+  assert.equal(cancelEnabledInReadOnly.runFwdDisabled, true, 'Write buttons must be disabled when read-only');
+  assert.equal(cancelEnabledInReadOnly.cancelEnabled, true, 'Cancel research run button must stay enabled in read-only mode');
+  const runOverlayHidden = await page.evaluate(() => {
+    const ov = document.getElementById('global-overlay');
+    return !ov || getComputedStyle(ov).display === 'none';
+  });
+  assert.equal(runOverlayHidden, true, '/board-research/runs must not trigger global write overlay');
+  // Cross manifest handoff must refuse silently switching to Binance Quant Lab
+  await page.click('#mb-manifests-box [data-mb-handoff-lab="mf_mock_001"]');
+  const stillOnBoards = await page.evaluate(() => document.getElementById('tab-boards')?.classList.contains('active'));
+  assert.equal(stillOnBoards, true, 'Cross-venue manifest must NOT silently switch to Binance Lab');
+
+  // Real end-to-end Binance manifest handoff -> QuantLab -> cancel preserves draft -> confirm applies SOL,SUI (excluding watch ETH & non-ASCII 龙虾), zero auto-run, async history does NOT overwrite!
+  await page.click('#mb-manifests-box [data-mb-handoff-lab="mf_mock_bin_002"]');
+  await page.waitForSelector('#quant-ui-confirm-dialog[open]');
+  const modalText = await page.locator('#quant-ui-confirm-dialog').textContent();
+  assert.match(modalText, /SOL,SUI/, 'Prefill diff modal must show filtered ASCII positive-weight symbols');
+  assert.match(modalText, /ETH/, 'Prefill diff modal must disclose excluded watch symbol');
+  // Cancel first -> keeps original QuantLab draft
+  await page.click('#quant-ui-confirm-cancel');
+  await page.waitForFunction(() => !document.getElementById('quant-ui-confirm-dialog')?.open);
+  const afterCancelVal = await page.locator('#ql-symbols').inputValue();
+  assert.notEqual(afterCancelVal, 'SOL,SUI', 'Cancelling prefill modal must preserve existing draft');
+  // Go back to Boards and click handoff again -> confirm -> updates #ql-symbols and survives delayed history load!
+  await page.click('#boards-tab');
+  await page.waitForSelector('#mb-manifests-box [data-mb-handoff-lab="mf_mock_bin_002"]');
+  await page.click('#mb-manifests-box [data-mb-handoff-lab="mf_mock_bin_002"]');
+  await page.waitForSelector('#quant-ui-confirm-dialog[open]');
+  await page.click('#quant-ui-confirm-ok');
+  await page.waitForFunction(() => !document.getElementById('quant-ui-confirm-dialog')?.open);
+  await page.waitForTimeout(160);
+  assert.equal(await page.locator('#ql-symbols').inputValue(), 'SOL,SUI', 'Confirmed prefill must update #ql-symbols and resist background history overwrite');
+  assert.equal(quantLabAutoRunCalls, 0, 'LabHandoff must NEVER auto-run QuantLab');
+
+  // Verify AppNav.go dispatches us_equity lab cleanly + one-time LabHandoff consume
+  const handoffResult = await page.evaluate(async () => {
+    window.QuantUI.AppNav.go({ tab: 'tab-intelligent-backtest', subTab: 'us_equity' });
+    const eqPressed = document.getElementById('lab-us-equity')?.getAttribute('aria-pressed');
+    const eqVisible = !document.getElementById('us-equity-lab')?.hidden;
+    const refId = window.QuantUI.LabHandoff.stage({
+      manifestId: 'mf_eq_1',
+      targetLab: 'us_equity',
+      symbols: ['NVDAUSDT', 'TSLAUSDT'],
+      excludedItems: [{ symbol: 'AAPL', reason: 'watch' }],
+    });
+    const firstConsume = window.QuantUI.LabHandoff.consume(refId);
+    const secondConsume = window.QuantUI.LabHandoff.consume(refId);
+    return { eqPressed, eqVisible, firstSymbols: firstConsume?.symbols || null, secondConsume };
+  });
+  assert.equal(handoffResult.eqPressed, 'true', 'AppNav.go(us_equity) must activate #lab-us-equity');
+  assert.equal(handoffResult.eqVisible, true, 'AppNav.go(us_equity) must unhide #us-equity-lab');
+  assert.deepEqual(handoffResult.firstSymbols, ['NVDAUSDT', 'TSLAUSDT']);
+  assert.equal(handoffResult.secondConsume, null, 'One-time handoff ticket must be deleted on consume');
+  // Return to #tab-boards for remaining checks
+  await page.click('#boards-tab');
+  await page.waitForSelector('.mb-detail-row');
   // Verify en-US translation inside expanded detail row & registry panel has zero stray Chinese (excluding translate="no")
   await page.evaluate(() => {
     const picker = document.querySelector('[data-language-picker]');

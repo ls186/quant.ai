@@ -243,7 +243,7 @@
     // Intercept global window.fetch lightly to:
     // 1. Track backend /api/ sync health & 401 session sync
     // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
-    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/observations|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/(observations|runs(\/[^/]+\/cancel)?)(?:$|\?)|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
     const inFlightAutoWrites = new Set();
     let explicitGuardDepth = 0;
 
@@ -813,12 +813,12 @@
             return String(sym || '').trim().toUpperCase().replace(/[_-]?USDT$/i, '');
         }
 
-        function go({ tab, subTab, symbol, focus, updateHash = true } = {}) {
+        function go({ tab, subTab, symbol, focus, updateHash = true, onReady } = {}) {
             if (tab) {
                 const btn = document.querySelector(`.main-tab-btn[data-tab="${tab}"]`);
-                if (btn && btn.style.display !== 'none') {
-                    btn.click();
-                }
+                const btnHidden = !btn || btn.hidden || btn.style.display === 'none' || Boolean(btn.closest('[hidden]'));
+                if (btnHidden) return false;
+                btn.click();
             }
 
             if (subTab) {
@@ -829,7 +829,12 @@
                     const quantBtn = document.querySelector(`#quant-workspace .quant-view-button[data-quant-view="${subTab}"]`);
                     quantBtn?.click();
                 } else if (tab === 'tab-intelligent-backtest') {
-                    const btBtn = document.getElementById(subTab === 'scanner' ? 'lab-scan' : 'lab-quant');
+                    const btnId = subTab === 'scanner'
+                        ? 'lab-scan'
+                        : subTab === 'us_equity'
+                            ? 'lab-us-equity'
+                            : 'lab-quant';
+                    const btBtn = document.getElementById(btnId);
                     btBtn?.click();
                 }
             }
@@ -882,6 +887,13 @@
             if (updateHash && tab) {
                 writeHash({ tab, subTab, symbol: cleanSym });
             }
+
+            if (typeof onReady === 'function') {
+                setTimeout(() => {
+                    try { onReady({ tab, subTab, symbol: cleanSym }); } catch {}
+                }, 80);
+            }
+            return true;
         }
 
         function syncFromHash() {
@@ -1345,6 +1357,136 @@
         init();
     }
 
+    // =========================================
+    // 9b. ONE-TIME IN-MEMORY LAB HANDOFF (ZERO URL/STORAGE PII OR AUTO-RUN)
+    // =========================================
+    const LabHandoff = (() => {
+        const tickets = new Map();
+        const TTL_MS = 60_000;
+
+        const preserveUntil = new Map();
+        const pendingByLab = new Map();
+
+        function prune() {
+            const now = Date.now();
+            for (const [k, v] of tickets.entries()) {
+                if (now >= v.expiresAt) {
+                    tickets.delete(k);
+                    if (pendingByLab.get(v.targetLab) === k) pendingByLab.delete(v.targetLab);
+                }
+            }
+            for (const [lab, ts] of preserveUntil.entries()) {
+                if (now >= ts) preserveUntil.delete(lab);
+            }
+        }
+
+        function stage(payload) {
+            prune();
+            if (!payload || !Array.isArray(payload.symbols) || !payload.symbols.length) return null;
+            const targetLab = payload.targetLab === 'us_equity' ? 'us_equity' : 'quant';
+            const maxSymbols = targetLab === 'quant' ? 12 : 16;
+            const excludedItems = Array.isArray(payload.excludedItems) ? payload.excludedItems.slice(0, 24) : [];
+            const symbols = [];
+            for (const raw of payload.symbols) {
+                const sym = String(raw || '').trim().toUpperCase();
+                if (!sym) continue;
+                if (targetLab === 'quant' && !/^[A-Z0-9._-]+$/.test(sym)) {
+                    excludedItems.push({ symbol: sym, reason: 'non_ascii' });
+                    continue;
+                }
+                if (symbols.includes(sym)) continue;
+                if (symbols.length >= maxSymbols) {
+                    excludedItems.push({ symbol: sym, reason: 'pool_limit' });
+                    continue;
+                }
+                symbols.push(sym);
+            }
+            if (!symbols.length) return null;
+            const refId = `lh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+            // Only keep sanitized research pool metadata (never tokens, positions, or raw LLM prose)
+            tickets.set(refId, {
+                refId,
+                manifestId: String(payload.manifestId || '').slice(0, 48),
+                targetLab,
+                symbols,
+                excludedItems: excludedItems.slice(0, 24),
+                expiresAt: Date.now() + TTL_MS,
+            });
+            pendingByLab.set(targetLab, refId);
+            return refId;
+        }
+
+        function clear(refId) {
+            const existing = tickets.get(refId);
+            if (existing && pendingByLab.get(existing.targetLab) === refId) {
+                pendingByLab.delete(existing.targetLab);
+            }
+            tickets.delete(refId);
+        }
+
+        function hasPending(targetLab) {
+            prune();
+            const refId = pendingByLab.get(targetLab);
+            return Boolean(refId && tickets.has(refId));
+        }
+
+        function shouldPreserveDraft(targetLab) {
+            prune();
+            return hasPending(targetLab) || (preserveUntil.get(targetLab) || 0) > Date.now();
+        }
+
+        function consume(refId) {
+            prune();
+            const ticket = tickets.get(refId) || null;
+            clear(refId);
+            if (!ticket || Date.now() >= ticket.expiresAt) return null;
+            return ticket;
+        }
+
+        async function presentPrefillDiff(refId) {
+            const ticket = consume(refId);
+            if (!ticket || !ticket.symbols.length) return { applied: false, reason: 'expired_or_empty' };
+            const inputId = ticket.targetLab === 'us_equity' ? 'eql-symbols' : 'ql-symbols';
+            const inputEl = document.getElementById(inputId);
+            if (!inputEl) return { applied: false, reason: 'target_input_missing' };
+
+            // Shield target form from concurrent background loadHistory overwriting the draft while confirming
+            preserveUntil.set(ticket.targetLab, Date.now() + 60_000);
+            const tr = (k, p) => (window.QuantI18n ? window.QuantI18n.t(k, p) : k);
+            const currentVal = String(inputEl.value || '').trim();
+            const nextVal = ticket.symbols.join(',');
+            const excludedText = ticket.excludedItems.length
+                ? `\n${tr('已排除观望/回避或零权重标的')}: ${ticket.excludedItems.map((x) => x.symbol).join(', ')}`
+                : '';
+            const confirmed = await Modal.confirm({
+                title: tr('确认预填回测标的池（仅预填不自动运行）'),
+                message: tr('将研究清单 {id} 的标的池预填至当前实验室？不会自动运行回测，亦不代表 AI 权重或择时归因。', { id: ticket.manifestId || '--' }),
+                detail: `${tr('当前标的池')}: ${currentVal || '--'}\n${tr('预填标的池')}: ${nextVal}${excludedText}`,
+                confirmText: tr('确认预填标的池'),
+                cancelText: tr('保留原草稿'),
+                tone: 'warning',
+            });
+            if (!confirmed) {
+                preserveUntil.delete(ticket.targetLab);
+                return { applied: false, reason: 'cancelled' };
+            }
+            preserveUntil.set(ticket.targetLab, Date.now() + 60_000);
+            inputEl.value = nextVal;
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+            return { applied: true, targetLab: ticket.targetLab, symbols: ticket.symbols };
+        }
+
+        function presentPendingForLab(targetLab) {
+            prune();
+            const refId = pendingByLab.get(targetLab);
+            if (!refId || !tickets.has(refId)) return Promise.resolve({ applied: false, reason: 'none' });
+            return presentPrefillDiff(refId);
+        }
+
+        return { stage, clear, hasPending, shouldPreserveDraft, consume, presentPrefillDiff, presentPendingForLab };
+    })();
+
     window.QuantUI = {
         escapeHtml,
         el,
@@ -1357,6 +1499,7 @@
         ActionGuard,
         Modal,
         AppNav,
+        LabHandoff,
         TableKit,
         KlineExtremaOverlay,
         refreshAfterConfigApply

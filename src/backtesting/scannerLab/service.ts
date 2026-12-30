@@ -214,7 +214,7 @@ export async function scannerLabReport(name: string) {
 	if (!reportName.test(name)) throw Error("invalid");
 	return JSON.parse(await readFile(join(folder(quantEnvironment().id), name), "utf8"));
 }
-export async function submit(input: unknown) {
+export async function submit(input: unknown, opts?: { onSettled?: () => void }) {
 	const req = requestSchema.parse(input);
 	if (req.research && !researchEnabled()) throw Error("research_disabled");
 	const now = Date.now(),
@@ -326,13 +326,21 @@ export async function submit(input: unknown) {
 		await rename(path + ".tmp", path);
 		active.state = "done";
 		for (const n of (await reports(environment)).slice(20)) await unlink(join(dir, n)).catch(() => {});
-	})().catch((e) => {
-		active.state = "failed";
-		active.error = ["worker", "history_gap", "no_capture", "market_unavailable", "alignment"].includes(
-			e.message,
-		)
-			? e.message
-			: "failed";
-	});
+	})()
+		.catch((e) => {
+			active.state = "failed";
+			active.error = ["worker", "history_gap", "no_capture", "market_unavailable", "alignment"].includes(
+				e.message,
+			)
+				? e.message
+				: "failed";
+		})
+		.finally(() => {
+			try {
+				opts?.onSettled?.();
+			} catch {
+				// never let release hook throw unhandled rejection
+			}
+		});
 	return name;
 }

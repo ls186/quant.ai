@@ -693,11 +693,12 @@
         }
     }
 
-    function applyConfigToForm(cfg) {
+    function applyConfigToForm(cfg, opts = {}) {
         if (!cfg) return;
         if (cfg.strategy && el('ql-strategy')) el('ql-strategy').value = cfg.strategy;
         syncStrategyFields();
-        if (Array.isArray(cfg.symbols) && el('ql-symbols')) el('ql-symbols').value = cfg.symbols.join(',');
+        const keepSymbols = Boolean(opts.preserveSymbols);
+        if (!keepSymbols && Array.isArray(cfg.symbols) && el('ql-symbols')) el('ql-symbols').value = cfg.symbols.join(',');
         const setVal = (id, v) => { if (v !== undefined && v !== null && el(id)) el(id).value = String(v); };
         setVal('ql-days', cfg.days);
         setVal('ql-equity', cfg.initialEquity);
@@ -1403,14 +1404,14 @@
         updateFlowSteps();
     }
 
-    async function loadRunDetail(id) {
+    async function loadRunDetail(id, opts = {}) {
         try {
             setStatus('正在加载历史回测详情…');
             const data = await api(`/api/quant-lab/runs/${encodeURIComponent(id)}`);
             currentResult = data.result;
             currentDiagnosis = data.aiDiagnosis || null;
             currentAppliedAt = data.appliedAt || null;
-            applyConfigToForm(data.result.config);
+            applyConfigToForm(data.result.config, opts);
             renderResult();
             renderHistory();
             setStatus(`已加载历史回测 ${id.slice(-8)}。`);
@@ -1499,7 +1500,9 @@
             historyRuns = data.runs || [];
             renderHistory();
             if (!currentResult && historyRuns.length) {
-                void loadRunDetail(historyRuns[0].id);
+                void loadRunDetail(historyRuns[0].id, {
+                    preserveSymbols: Boolean(window.QuantUI?.LabHandoff?.shouldPreserveDraft?.('quant')),
+                });
             }
         } catch (err) {
             setStatus(`读取历史回测记录失败：${err.message}`, 'error');
@@ -1512,7 +1515,9 @@
             initialized = true;
         }
         void syncActiveJob();
-        return loadHistory();
+        const historyPromise = loadHistory();
+        void window.QuantUI?.LabHandoff?.presentPendingForLab?.('quant');
+        return historyPromise;
     }
 
     window.quantLabBacktest = { activate, loadHistory };

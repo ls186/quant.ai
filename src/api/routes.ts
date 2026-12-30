@@ -19,6 +19,7 @@ import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloa
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { createMarketBoardRoutes } from "./marketBoardRoutes";
 import { createBoardResearchRoutes } from "./boardResearchRoutes";
+import { unifiedLabMutex } from "../services/labMutex";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
 import { createEntrySizingRoutes } from "./entrySizingRoutes";
@@ -2225,6 +2226,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	};
 	const usEquityBacktestJobs = new Map<string, UsEquityAsyncJob>();
 	let usEquityBacktestRunning = false;
+	let scannerLabLoadedModule: { running(): boolean } | null = null;
+	const isAnyHeavyLabBusy = () => usEquityBacktestRunning || Boolean(scannerLabLoadedModule?.running?.());
 	const pruneUsEquityBacktestJobs = () => {
 		const cutoff = Date.now() - 30 * 60_000;
 		for (const [id, job] of usEquityBacktestJobs.entries()) {
@@ -2296,9 +2299,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 			const asyncMode = body.async === true;
-			if (usEquityBacktestRunning) {
-				return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
+			const eqLease = unifiedLabMutex.tryAcquire("us_equity", { extraBusy: isAnyHeavyLabBusy });
+			if (!eqLease) {
+				return c.json({ success: false, message: "已有回测或研究任务正在后台运行，请等待当前任务完成" }, 409);
 			}
+			let leaseHandedOff = false;
+			try {
 			const symbols = Array.isArray(body.symbols)
 				? body.symbols.map((s) => String(s || ""))
 				: typeof body.symbols === "string" && body.symbols.trim()
@@ -2378,6 +2384,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				};
 				usEquityBacktestJobs.set(jobId, job);
 				usEquityBacktestRunning = true;
+				leaseHandedOff = true;
 				void (async () => {
 					try {
 						const { result, aiDiagnosis } = await executeRun((stage, pct) => {
@@ -2398,6 +2405,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						job.finishedAt = Date.now();
 					} finally {
 						usEquityBacktestRunning = false;
+						eqLease.release();
 					}
 				})();
 				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
@@ -2410,6 +2418,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			} finally {
 				usEquityBacktestRunning = false;
 			}
+			} finally {
+				if (!leaseHandedOff) eqLease.release();
+			}
 		} catch (e: any) {
 			return c.json({ success: false, error: String(e?.message || e), message: String(e?.message || e) }, 500);
 		}
@@ -2419,9 +2430,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		const auth = requireDashboardAuth(c);
 		if (!auth.ok) return auth.response;
 		try {
-			if (usEquityBacktestRunning) {
-				return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
+			const eqVerifyLease = unifiedLabMutex.tryAcquire("us_equity", { extraBusy: isAnyHeavyLabBusy });
+			if (!eqVerifyLease) {
+				return c.json({ success: false, message: "已有回测或研究任务正在后台运行，请等待当前任务完成" }, 409);
 			}
+			let verifyLeaseHandedOff = false;
+			try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 			const asyncMode = body.async === true;
 			let baseParams: Record<string, unknown> = (body.params && typeof body.params === "object" ? body.params : body) as Record<string, unknown>;
@@ -2496,6 +2510,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				};
 				usEquityBacktestJobs.set(jobId, job);
 				usEquityBacktestRunning = true;
+				verifyLeaseHandedOff = true;
 				void (async () => {
 					try {
 						const verification = await executeVerify((stage, pct) => {
@@ -2513,6 +2528,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						job.finishedAt = Date.now();
 					} finally {
 						usEquityBacktestRunning = false;
+						eqVerifyLease.release();
 					}
 				})();
 				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
@@ -2524,6 +2540,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				return c.json({ success: true, verification });
 			} finally {
 				usEquityBacktestRunning = false;
+			}
+			} finally {
+				if (!verifyLeaseHandedOff) eqVerifyLease.release();
 			}
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
@@ -2606,46 +2625,59 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 			const runId = String(body.runId || "").trim();
 			const record = runId ? await getUsEquityBacktestRun(runId, dbClient) : null;
 			if (!record) return c.json({ success: false, message: "未找到对应的美股回测记录" }, 404);
-			if (body.async === true) {
-				if (usEquityBacktestRunning) {
-					return c.json({ success: false, message: "已有美股回测任务正在后台运行，请等待当前任务完成" }, 409);
-				}
-				pruneUsEquityBacktestJobs();
-				const jobId = `eql_diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-				const job: UsEquityAsyncJob = {
-					jobId,
-					kind: "diagnose",
-					title: "美股回测 AI 深度诊断",
-					status: "running",
-					stage: "正在调用 AI 评审 Walk-Forward 多折一致性与过拟合风险…",
-					progressPct: 30,
-					startedAt: Date.now(),
-					runId,
-				};
-				usEquityBacktestJobs.set(jobId, job);
-				usEquityBacktestRunning = true;
-				void (async () => {
-					try {
-						const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
-						await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
-						job.status = "done";
-						job.stage = "AI 深度诊断完成";
-						job.progressPct = 100;
-						job.aiDiagnosis = aiDiagnosis;
-						job.finishedAt = Date.now();
-					} catch (e: any) {
-						job.status = "error";
-						job.message = String(e?.message || e);
-						job.finishedAt = Date.now();
-					} finally {
-						usEquityBacktestRunning = false;
-					}
-				})();
-				return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
+			const eqDiagLease = unifiedLabMutex.tryAcquire("us_equity", { extraBusy: isAnyHeavyLabBusy });
+			if (!eqDiagLease) {
+				return c.json({ success: false, message: "已有回测或研究任务正在后台运行，请等待当前任务完成" }, 409);
 			}
-			const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
-			await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
-			return c.json({ success: true, aiDiagnosis });
+			let diagLeaseHandedOff = false;
+			try {
+				if (body.async === true) {
+					pruneUsEquityBacktestJobs();
+					const jobId = `eql_diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+					const job: UsEquityAsyncJob = {
+						jobId,
+						kind: "diagnose",
+						title: "美股回测 AI 深度诊断",
+						status: "running",
+						stage: "正在调用 AI 评审 Walk-Forward 多折一致性与过拟合风险…",
+						progressPct: 30,
+						startedAt: Date.now(),
+						runId,
+					};
+					usEquityBacktestJobs.set(jobId, job);
+					usEquityBacktestRunning = true;
+					diagLeaseHandedOff = true;
+					void (async () => {
+						try {
+							const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
+							await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
+							job.status = "done";
+							job.stage = "AI 深度诊断完成";
+							job.progressPct = 100;
+							job.aiDiagnosis = aiDiagnosis;
+							job.finishedAt = Date.now();
+						} catch (e: any) {
+							job.status = "error";
+							job.message = String(e?.message || e);
+							job.finishedAt = Date.now();
+						} finally {
+							usEquityBacktestRunning = false;
+							eqDiagLease.release();
+						}
+					})();
+					return c.json({ success: true, async: true, ...serializeUsEquityJob(job) }, 202);
+				}
+				usEquityBacktestRunning = true;
+				try {
+					const aiDiagnosis = await diagnoseUsEquityBacktestResult(record.result);
+					await saveUsEquityBacktestDiagnosis(runId, aiDiagnosis, dbClient).catch(() => {});
+					return c.json({ success: true, aiDiagnosis });
+				} finally {
+					usEquityBacktestRunning = false;
+				}
+			} finally {
+				if (!diagLeaseHandedOff) eqDiagLease.release();
+			}
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 500);
 		}
@@ -2656,7 +2688,11 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		if (!auth.ok) return auth.response;
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-			const preview = await previewUsEquityBacktestApply(String(body.runId || "").trim(), dbClient);
+			const runId = String(body.runId || "").trim();
+			if (runId.startsWith("brr_")) {
+				return c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403);
+			}
+			const preview = await previewUsEquityBacktestApply(runId, dbClient);
 			return c.json({ success: true, preview });
 		} catch (e: any) {
 			return c.json({ success: false, message: String(e?.message || e) }, 400);
@@ -2668,8 +2704,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		if (!auth.ok) return auth.response;
 		try {
 			const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+			const runId = String(body.runId || "").trim();
+			if (runId.startsWith("brr_")) {
+				return c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403);
+			}
 			const applied = await applyUsEquityBacktestToLive(
-				String(body.runId || "").trim(),
+				runId,
 				{ force: body.force === true },
 				dbClient,
 			);
@@ -11985,17 +12025,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       return c.json({ success: false, message: error.message }, 500);
     }
   });
-  // Claim synchronously after preflight awaits, before publishing a job.
-  let labOwner: { kind: "quant" | "scanner" } | undefined;
+  // Claim synchronously via host-wide unifiedLabMutex covering Quant, Scanner, US Equity & Board Research.
   const tryClaimLab = (scanner: { running(): boolean }, kind: "quant" | "scanner" = "quant") => {
-    if (labOwner || scanner.running()) return;
-    const owner = { kind };
-    labOwner = owner;
-    return () => {
-      if (labOwner === owner) labOwner = undefined;
-    };
+    scannerLabLoadedModule = scanner;
+    const lease = unifiedLabMutex.tryAcquire(kind, { extraBusy: () => scanner.running() || isAnyHeavyLabBusy() });
+    return lease ? lease.release : undefined;
   };
-  const scannerLab = () => import("../backtesting/scannerLab/service");
+  const scannerLab = async () => {
+    const mod = await import("../backtesting/scannerLab/service");
+    scannerLabLoadedModule = mod;
+    return mod;
+  };
   app.get("/api/scanner-lab", async c => {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
@@ -12015,6 +12055,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       try {
         const { previewScannerApply, applyScannerRun }=await import("../backtesting/scannerLab/apply");
         const input=await c.req.json();
+        const candidateId = String(input?.id || input?.runId || "").trim();
+        if (candidateId.startsWith("brr_")) {
+          return c.json({ success: false, error: "research_run_apply_forbidden", message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403);
+        }
         if (preview)return c.json({success:true,preview:await previewScannerApply(dbClient,input)});
         const applied=await applyScannerRun(dbClient,input);
         scannerStatusCache=null;
@@ -12033,12 +12077,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const scanner = await scannerLab();
       const release = tryClaimLab(scanner, "scanner");
       if (!release) return c.json({success:false,error:"busy"},409);
+      let leaseHandedOff = false;
       try {
-        const id = await scanner.submit(input);
+        const id = await scanner.submit(input, { onSettled: release });
+        leaseHandedOff = true;
         return c.json({success:true,id},202);
       } finally {
-        // On success scanner.running() now protects the background work.
-        release();
+        if (!leaseHandedOff) release();
       }
     } catch(e:any) {
       const error=["busy","stale","invalid_filter","research_disabled"].includes(e.message)?e.message:"invalid";
@@ -12128,7 +12173,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const active = jobs.find((j) => j.status === "running") || null;
     return c.json({
       success: true,
-      running: Boolean(active || labOwner?.kind === "quant"),
+      running: Boolean(active || unifiedLabMutex.current()?.kind === "quant"),
       activeJob: active ? serializeQuantLabJob(active) : null,
       recentJobs: jobs.slice(0, 5).map((j) => ({
         jobId: j.jobId,
@@ -12167,7 +12212,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
     const scanner = await scannerLab();
-    if (labOwner || scanner.running()) {
+    if (unifiedLabMutex.isBusy(() => scanner.running() || usEquityBacktestRunning)) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12248,7 +12293,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
     const auth = requireDashboardAuth(c);
     if (!auth.ok) return auth.response;
     const scanner = await scannerLab();
-    if (labOwner || scanner.running()) {
+    if (unifiedLabMutex.isBusy(() => scanner.running() || usEquityBacktestRunning)) {
       return c.json({ success: false, message: "已有回测任务正在运行，请等待当前任务完成" }, 409);
     }
     const body = await c.req.json().catch(() => ({}));
@@ -12384,10 +12429,18 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
         })();
         return c.json({ success: true, async: true, ...serializeQuantLabJob(job) }, 202);
       }
-      const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
-      const aiDiagnosis = await diagnoseQuantLabResult(record.result);
-      await saveQuantLabDiagnosis(runId, aiDiagnosis, dbClient);
-      return c.json({ success: true, aiDiagnosis });
+      const syncRelease = tryClaimLab(await scannerLab());
+      if (!syncRelease) {
+        return c.json({ success: false, message: "已有回测或研究任务正在运行，请等待当前任务完成" }, 409);
+      }
+      try {
+        const { diagnoseQuantLabResult } = await import("../backtesting/quantLabLlm");
+        const aiDiagnosis = await diagnoseQuantLabResult(record.result);
+        await saveQuantLabDiagnosis(runId, aiDiagnosis, dbClient);
+        return c.json({ success: true, aiDiagnosis });
+      } finally {
+        syncRelease();
+      }
     } catch (error: any) {
       return c.json({ success: false, message: error.message }, 500);
     }
@@ -12399,6 +12452,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const body = await c.req.json().catch(() => ({}));
       const runId = String(body?.runId || "").trim();
       if (!runId) return c.json({ success: false, message: "缺少 runId" }, 400);
+      if (runId.startsWith("brr_")) {
+        return c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403);
+      }
       const { previewQuantLabApply } = await import("../backtesting/quantLabApply");
       const preview = await previewQuantLabApply(runId, dbClient);
       return c.json({ success: true, preview });
@@ -12413,6 +12469,9 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
       const body = await c.req.json().catch(() => ({}));
       const runId = String(body?.runId || "").trim();
       if (!runId) return c.json({ success: false, message: "缺少 runId" }, 400);
+      if (runId.startsWith("brr_")) {
+        return c.json({ success: false, message: "研究任务结果仅限只读验证，禁止进入实盘应用流程" }, 403);
+      }
       const { applyQuantLabRunToLive } = await import("../backtesting/quantLabApply");
       const applied = await applyQuantLabRunToLive(
         runId,
@@ -13385,7 +13444,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 	app.route('/api/board-research', createBoardResearchRoutes(dbClient, c => {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
-	}, { resolvePrincipalKey: resolveStableBoardPrincipal }));
+	}, {
+		resolvePrincipalKey: resolveStableBoardPrincipal,
+		runDeps: {
+			extraBusy: isAnyHeavyLabBusy,
+		},
+	}));
 
 	app.get("/api/backtest/intelligent", async (c) => {
 		try {

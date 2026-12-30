@@ -335,6 +335,8 @@
         watchlist: [],
         alertEvents: [],
         manifests: [],
+        activeResearchRun: null,
+        researchPollTimer: null,
     };
 
     function persistPrefs() {
@@ -762,7 +764,7 @@
                 el.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
             }
         }
-        document.querySelectorAll('#tab-boards [data-mb-watch], #tab-boards [data-mb-save-watch], #tab-boards [data-mb-watch-del], #tab-boards [data-mb-register-row-manifest], #tab-boards [data-mb-alert-review]').forEach((btn) => {
+        document.querySelectorAll('#tab-boards [data-mb-watch], #tab-boards [data-mb-save-watch], #tab-boards [data-mb-watch-del], #tab-boards [data-mb-register-row-manifest], #tab-boards [data-mb-alert-review], #tab-boards [data-mb-run-forward]').forEach((btn) => {
             btn.disabled = locked;
             btn.title = locked ? t('当前为配置只读态，无法修改关注或登记研究数据') : '';
         });
@@ -1090,11 +1092,292 @@
                             <span class="mb-row-tag" data-tone="${mf.viewMode === 'curated' ? 'ok' : 'warn'}">${esc(t(mf.viewMode === 'curated' ? '精选复核' : '原始'))}</span>
                         </div>
                         <div class="mono text-dim" style="font-size:10.5px;" translate="no">${esc((mf.candidates || []).map((c) => c.symbol).join('/'))} · ${esc(String(mf.createdAt || '').slice(5, 16).replace('T', ' '))}</div>
+                        <div class="mb-row-actions">
+                            <button type="button" class="mb-mini-btn" data-mb-run-forward="${esc(mf.manifestId)}">${esc(t('前向评估'))}</button>
+                            <button type="button" class="mb-mini-btn is-secondary" data-mb-handoff-lab="${esc(mf.manifestId)}" data-readonly-exempt="1">${esc(t('预填实验室'))}</button>
+                        </div>
                     </div>
                 `).join('');
             }
         }
+        renderResearchRunResult();
         syncWriteGating();
+    }
+
+    function renderResearchRunResult() {
+        const box = $('mb-research-run-result');
+        if (!box) return;
+        const run = state.activeResearchRun;
+        if (!run) {
+            box.innerHTML = '';
+            return;
+        }
+        if (run.status === 'running') {
+            box.innerHTML = `<div class="mb-reg-item">
+                <div class="mb-reg-item-head">
+                    <span class="mono" translate="no">${esc(run.runId)} · ${esc(t('研究任务运行中…'))}</span>
+                    <button type="button" class="mb-mini-btn is-secondary" data-mb-cancel-run="${esc(run.runId)}" data-readonly-exempt="1">${esc(t('取消研究任务'))}</button>
+                </div>
+            </div>`;
+            return;
+        }
+        if (run.status === 'cancelled' || run.status === 'failed') {
+            box.innerHTML = `<div class="mb-reg-item">
+                <div class="mb-reg-item-head">
+                    <span class="mono" translate="no">${esc(run.runId)}</span>
+                    <span class="mb-row-tag" data-tone="warn">${esc(t(run.status === 'cancelled' ? '研究任务已取消' : '分析失败，请重试'))}</span>
+                </div>
+                ${run.errorMessage ? `<div class="text-dim" style="font-size:11px;">${esc(t(run.errorMessage))}</div>` : ''}
+            </div>`;
+            return;
+        }
+        const r = run.result;
+        if (!r) {
+            box.innerHTML = '';
+            return;
+        }
+        const verdictMap = {
+            pending_verification: { text: '待验证', tone: 'warn' },
+            promising_needs_holdout: { text: '需留出验证', tone: 'ok' },
+            no_clear_edge: { text: '暂未见显著优势', tone: 'danger' },
+        };
+        const vm = verdictMap[r.verdict] || verdictMap.pending_verification;
+        const sens = (r.costSensitivity || [])
+            .filter((s) => [0, 12, 24].includes(s.totalFeeBps))
+            .map((s) => `${s.totalFeeBps}bp:${s.positiveCount}/${s.totalEvaluated}`)
+            .join(' · ');
+        const covStr = r.coverageRate != null ? `${Math.round(r.coverageRate * 100)}%` : '--';
+        const isUndirected = r.evaluationMode === 'undirected_volatility';
+        const perfMetric = isUndirected
+            ? `${esc(t('平均绝对波动'))}: ${esc(r.avgAbsMoveBps != null ? `${r.avgAbsMoveBps}bps` : '--')}`
+            : `${esc(t('平均净收益'))}: ${esc(r.avgNetReturnBps != null ? `${r.avgNetReturnBps}bps` : '--')}`;
+        const horizonLabel = r.primaryHorizonMin != null ? `${r.primaryHorizonMin}m` : '--';
+        const allH = r.counts?.allHorizons;
+        const allHNote = allH && (allH.unobserved > (r.counts?.unobserved ?? 0))
+            ? ` (${esc(t('全周期未到期'))}: ${esc(allH.unobserved)})`
+            : '';
+        const wAudit = r.weightsAudit;
+        const weightLine = wAudit && (wAudit.grossWeightPct > 0 || (wAudit.excludedItems?.length || 0) > 0)
+            ? `<div class="mono text-dim" style="font-size:10.5px;">${esc(t('配置权重'))}: ${esc(wAudit.grossWeightPct)}% · ${esc(t('现金占比'))}: ${esc(wAudit.cashPct)}%${wAudit.overAllocated ? ` · ${esc(t('超配提醒'))}` : ''}</div>`
+            : '';
+        const disclosures = Array.isArray(r.biasDisclosures) && r.biasDisclosures.length
+            ? `<div class="text-dim" style="font-size:10.5px; line-height:1.45; margin-top:2px;">${r.biasDisclosures.slice(0, 3).map((d) => `<div>• ${esc(translateResearchDisclosure(d))}</div>`).join('')}</div>`
+            : '';
+        box.innerHTML = `<div class="mb-reg-item">
+            <div class="mb-reg-item-head">
+                <span style="font-weight:700; font-size:11.5px;">${esc(t('研究任务结果（只读禁实盘应用）'))}</span>
+                <span class="mb-row-tag" data-tone="${vm.tone}">${esc(t(vm.text))}</span>
+            </div>
+            <div class="mono text-dim" style="font-size:10.5px;">
+                [${esc(horizonLabel)}] ${esc(t('已到期评估'))}: ${esc(r.counts?.evaluated ?? 0)} ·
+                ${esc(t('未到期观测'))}: ${esc(r.counts?.unobserved ?? 0)}${allHNote} ·
+                ${esc(t('不可成交'))}: ${esc(r.counts?.untradable ?? 0)}
+            </div>
+            <div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('有效覆盖率'))}: ${esc(covStr)} · ${perfMetric}
+            </div>
+            ${!isUndirected ? `<div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('成本敏感度 (0/12/24bps)'))}: ${esc(sens || '--')} ·
+                ${esc(t('原始 vs 精选重合'))}: ${esc(r.pairedComparison?.rawCuratedOverlap ?? 0)}/${esc(r.pairedComparison?.curatedTopCount ?? 0)}
+            </div>` : `<div class="mono text-dim" style="font-size:10.5px;">
+                ${esc(t('原始 vs 精选重合'))}: ${esc(r.pairedComparison?.rawCuratedOverlap ?? 0)}/${esc(r.pairedComparison?.curatedTopCount ?? 0)}
+            </div>`}
+            ${weightLine}
+            ${disclosures}
+        </div>`;
+    }
+
+    function translateResearchDisclosure(raw) {
+        const s = String(raw || '');
+        if (!s) return '';
+        const direct = t(s);
+        if (direct !== s) return direct;
+        let m = s.match(/^有效定向到期样本数（(\d+)）低于最低验证门槛（(\d+)），当前结论为「待验证」。$/);
+        if (m) return t('有效定向到期样本数（{n}）低于最低验证门槛（{min}），当前结论为「待验证」。', { n: m[1], min: m[2] });
+        m = s.match(/^组合总配置权重 ([\d.]+)% 超过 100%，需在回测与风控中显式按杠杆或现金约束审视。$/);
+        if (m) return t('组合总配置权重 {w}% 超过 100%，需在回测与风控中显式按杠杆或现金约束审视。', { w: m[1] });
+        m = s.match(/^清单从入选到首个可交易时刻存在 (\d+)s 等待延迟，入场基准价采用清单登记快照。$/);
+        if (m) return t('清单从入选到首个可交易时刻存在 {s}s 等待延迟，入场基准价采用清单登记快照。', { s: m[1] });
+        m = s.match(/^清单登记时存在缺失项：(.+)$/);
+        if (m) {
+            const parts = m[1].split(/;\s*/).map((part) => t(part)).join('; ');
+            return t('清单登记时存在缺失项：{items}', { items: parts });
+        }
+        return s;
+    }
+
+    function stopResearchRunPoll() {
+        if (state.researchPollTimer) {
+            clearInterval(state.researchPollTimer);
+            state.researchPollTimer = null;
+        }
+        if (state.researchAbort) {
+            try { state.researchAbort.abort(); } catch {}
+            state.researchAbort = null;
+        }
+    }
+
+    async function runForwardEvalForManifest(manifestId) {
+        if (isWriteConfigLocked()) {
+            showToast(t('前向评估'), t('当前为配置只读态，无法修改关注或登记研究数据'), 'warning');
+            return;
+        }
+        const execTask = async () => {
+            stopResearchRunPoll();
+            const act = state.activation;
+            const ctrl = new AbortController();
+            state.researchAbort = ctrl;
+            try {
+                const resp = await fetch('/api/board-research/runs', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    signal: ctrl.signal,
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json', 'X-Quant-No-Overlay': '1' }),
+                    body: JSON.stringify({
+                        manifestId,
+                        researchRunType: 'forward_eval',
+                        horizonsMinutes: [15, 60, 240],
+                    }),
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!state.active || state.activation !== act) return;
+                if (!resp.ok || !data.success || !data.run) throw new Error(data.message || `HTTP ${resp.status}`);
+                state.activeResearchRun = data.run;
+                renderResearchRunResult();
+                showToast(t('前向评估'), t('已启动独立前向评估任务：{id}', { id: data.run.runId }), 'info');
+
+                const runId = data.run.runId;
+                let consecutiveFailures = 0;
+                const pollOnce = async () => {
+                    if (!state.active || state.activation !== act || state.activeResearchRun?.runId !== runId) {
+                        stopResearchRunPoll();
+                        return;
+                    }
+                    try {
+                        const rResp = await fetch(`/api/board-research/runs/${encodeURIComponent(runId)}`, {
+                            credentials: 'same-origin',
+                            signal: ctrl.signal,
+                            headers: getAuthHeaders(),
+                        });
+                        if (rResp.status === 401 || rResp.status === 403 || rResp.status === 404 || rResp.status >= 500) {
+                            stopResearchRunPoll();
+                            return;
+                        }
+                        const rData = await rResp.json().catch(() => ({}));
+                        if (!state.active || state.activation !== act || state.activeResearchRun?.runId !== runId) {
+                            stopResearchRunPoll();
+                            return;
+                        }
+                        if (rResp.ok && rData.success && rData.run) {
+                            consecutiveFailures = 0;
+                            state.activeResearchRun = rData.run;
+                            renderResearchRunResult();
+                            if (rData.run.status !== 'running') stopResearchRunPoll();
+                        } else if (++consecutiveFailures >= 2) {
+                            stopResearchRunPoll();
+                        }
+                    } catch (err) {
+                        if (err?.name === 'AbortError' || ++consecutiveFailures >= 2) {
+                            stopResearchRunPoll();
+                        }
+                    }
+                };
+                void pollOnce();
+                if (state.active && state.activation === act && state.activeResearchRun?.runId === runId && state.activeResearchRun.status === 'running') {
+                    state.researchPollTimer = setInterval(() => void pollOnce(), 1200);
+                }
+            } catch (err) {
+                if (err?.name === 'AbortError') return;
+                showToast(t('前向评估'), t(err.message || '分析失败，请重试'), 'error');
+            }
+        };
+        if (window.QuantUI?.ActionGuard?.run) {
+            await window.QuantUI.ActionGuard.run({ key: `mb-forward-eval-${manifestId}`, overlay: false }, execTask);
+        } else {
+            await execTask();
+        }
+    }
+
+    async function cancelResearchRun(runId) {
+        try {
+            const resp = await fetch(`/api/board-research/runs/${encodeURIComponent(runId)}/cancel`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: getAuthHeaders({ 'X-Quant-No-Overlay': '1' }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data.success) {
+                stopResearchRunPoll();
+                if (state.activeResearchRun?.runId === runId) {
+                    state.activeResearchRun = { ...state.activeResearchRun, status: 'cancelled' };
+                    renderResearchRunResult();
+                }
+                showToast(t('前向评估'), t('研究任务已取消'), 'info');
+            } else if (data.message) {
+                showToast(t('前向评估'), t(data.message), 'error');
+            }
+        } catch {}
+    }
+
+    function handoffManifestToLab(manifestId) {
+        const mf = state.manifests.find((m) => m.manifestId === manifestId);
+        if (!mf || !Array.isArray(mf.candidates) || !mf.candidates.length) {
+            showToast(t('预填实验室'), t('该清单缺少有效正权重标的，无法预填回测池。'), 'warning');
+            return;
+        }
+        // Strictly refuse silently substituting Binance for OKX / Gate / cross-venue pools!
+        if (mf.scope !== 'binance') {
+            showToast(t('预填实验室'), t('量化实验室仅支持 Binance 单所策略回测，禁止静默替换为 Binance；请点击「前向评估」执行独立研究验证。'), 'warning');
+            return;
+        }
+        const isEquity = mf.assetClass === 'us_equity' || mf.board === 'us_equity';
+        if (isEquity && window.monitor?.tokenizedStockModuleEnabled !== true) {
+            showToast(t('预填实验室'), t('美股永续模块未启用，无法预填美股实验室。'), 'warning');
+            return;
+        }
+        const activeRoles = new Set(['core_long', 'core_short', 'hedge_long', 'hedge_short']);
+        const maxPool = isEquity ? 16 : 12;
+        const symbols = [];
+        const excludedItems = [];
+        for (const c of mf.candidates) {
+            if ((c.role && !activeRoles.has(c.role)) || (typeof c.weightPct === 'number' && c.weightPct <= 0)) {
+                excludedItems.push({ symbol: c.symbol, reason: c.role || 'zero_weight' });
+                continue;
+            }
+            const formatted = isEquity
+                ? (String(c.symbol).toUpperCase().endsWith('USDT') ? String(c.symbol).toUpperCase() : `${String(c.symbol).toUpperCase()}USDT`)
+                : String(c.symbol).toUpperCase();
+            if (!isEquity && !/^[A-Z0-9._-]+$/.test(formatted)) {
+                excludedItems.push({ symbol: c.symbol, reason: 'non_ascii' });
+                continue;
+            }
+            if (symbols.includes(formatted)) continue;
+            if (symbols.length >= maxPool) {
+                excludedItems.push({ symbol: c.symbol, reason: 'pool_limit' });
+                continue;
+            }
+            symbols.push(formatted);
+        }
+        if (!symbols.length) {
+            showToast(t('预填实验室'), t('该清单缺少有效正权重标的，无法预填回测池。'), 'warning');
+            return;
+        }
+        const targetLab = isEquity ? 'us_equity' : 'quant';
+        const refId = window.QuantUI?.LabHandoff?.stage({
+            manifestId: mf.manifestId,
+            targetLab,
+            symbols,
+            excludedItems,
+        });
+        if (!refId) return;
+        const navigated = window.QuantUI?.AppNav?.go?.({
+            tab: 'tab-intelligent-backtest',
+            subTab: targetLab,
+        });
+        if (navigated === false) {
+            window.QuantUI?.LabHandoff?.clear?.(refId);
+            showToast(t('预填实验室'), t('智能回测页签当前不可用，请登录后重试。'), 'warning');
+        }
     }
 
     async function saveWatchRuleForRow(rowKey) {
@@ -2939,6 +3222,21 @@
                 }
                 return;
             }
+            const fwdBtn = e.target.closest('[data-mb-run-forward]');
+            if (fwdBtn) {
+                void runForwardEvalForManifest(fwdBtn.dataset.mbRunForward || '');
+                return;
+            }
+            const handoffBtn = e.target.closest('[data-mb-handoff-lab]');
+            if (handoffBtn) {
+                handoffManifestToLab(handoffBtn.dataset.mbHandoffLab || '');
+                return;
+            }
+            const cancelRunBtn = e.target.closest('[data-mb-cancel-run]');
+            if (cancelRunBtn) {
+                void cancelResearchRun(cancelRunBtn.dataset.mbCancelRun || '');
+                return;
+            }
             if (e.target.closest('#mb-export-md-btn')) {
                 exportCurrentReportMarkdown();
             }
@@ -3073,6 +3371,7 @@
         state.historySequence++;
         state.analysis?.abort();
         state.diagController?.abort();
+        stopResearchRunPoll();
         stopStream();
     }
 

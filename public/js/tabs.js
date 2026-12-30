@@ -371,7 +371,13 @@
     window.refreshOperationModeBanners = refreshOperationModeBanners;
 
     function loadBacktestWorkbench() {
-        return window.scannerLab?.active() ? window.scannerLab.open() : window.quantLabBacktest?.activate?.();
+        const eqLab = document.getElementById('us-equity-lab');
+        if (window.scannerLab?.active?.()) return window.scannerLab.open();
+        if (eqLab && !eqLab.hidden) {
+            window.UsEquityPerp?.syncBacktestPanel?.();
+            return window.usEquityBacktestLab?.activate?.();
+        }
+        return window.quantLabBacktest?.activate?.();
     }
 
     function loadQuantWorkspace() {
