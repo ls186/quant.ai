@@ -4,6 +4,7 @@ import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
+import { isProxyEntry, proxyMessages, proxyStopBlock, readProxyStops } from "./equityProxyCooldown";
 import {US_EQUITY_CRYPTO_PROXY_BASES,US_EQUITY_IBS_CORE_BASES} from "./usEquityThreeEngines";
 import {limits as equityLimits} from "../marketDiscovery/equitySupply";
 import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
@@ -1063,10 +1064,15 @@ export async function evaluateTokenizedStockContractRisk(input: {
 		);
 	}
 	const strategyKey = String(input.strategy || input.source || "").trim().toLowerCase();
-	const strategy=strategyKey.replace(/^us_equity_quant(?:_ai)?:/,"");
+	const strategy = strategyKey.replace(/^us_equity_quant(?:_ai)?:/, "");
 	const isXsecStrategy = strategy==="xsec_momentum" && settings.enabledStrategies.includes(strategy);
 	const isIbsStrategy = strategy==="ibs_rsi2_daily" && settings.enabledStrategies.includes(strategy) && US_EQUITY_IBS_CORE_BASES.has(normalized.baseSymbol);
 	const isCryptoProxyStrategy = strategy==="crypto_proxy_zscore" && settings.enabledStrategies.includes(strategy) && US_EQUITY_CRYPTO_PROXY_BASES.has(normalized.baseSymbol);
+	if (isProxyEntry(strategyKey) && US_EQUITY_CRYPTO_PROXY_BASES.has(normalized.baseSymbol)) {
+		const stops = await readProxyStops(dbClient, settings.executionMode, quantEnvironment().id, Date.now());
+		const block = proxyStopBlock(stops, normalized.symbol, input.side);
+		if (block) addReason(reasons, block, proxyMessages[block], "block");
+	}
 	if(isUsEquityThreeEngineStrategy(strategy)&&!isXsecStrategy&&!isIbsStrategy&&!isCryptoProxyStrategy)
 		addReason(reasons,"outside_strategy_scope","策略未启用或合约不在策略范围内","block");
 	const distinctOpenContracts = new Set([
@@ -1546,12 +1552,13 @@ async function verifyTokenizedExchangePosition(client: ExecutionClient, contract
   return exchange.length > 0;
 }
 
-async function assertTokenizedAccountSafety(client: ExecutionClient, margin: number) {
+async function assertTokenizedAccountSafety(client: ExecutionClient, margin: number, peerMarginUsdt=0) {
+  if (!Number.isFinite(peerMarginUsdt) || peerMarginUsdt<0) throw new OrderNotSubmittedError("xsec_capacity_or_pair_unavailable");
   await assertAccountRiskIncreaseAllowed(dbClient, async () => {
     const account = await client.getFuturesAccount?.();
     if (!account) throw new OrderNotSubmittedError("账户快照不可核验");
     return account;
-  }, margin);
+  }, margin + peerMarginUsdt);
 }
 
 async function assertTokenizedExecutionMode(environment: QuantEnvironment) {
@@ -1731,7 +1738,7 @@ async function readRealOrderResult(order: TokenizedOrder, action: TokenizedOrder
 
 export async function executeTokenizedStockContractOpen(
   input: TokenizedStockContractOpenInput,
-  options: { client?: ExecutionClient; entryWindow?: EquityEntryWindow } = {},
+  options: { client?: ExecutionClient; entryWindow?: EquityEntryWindow; peerMarginUsdt?: number } = {},
 ): Promise<TokenizedStockContractOpenResult> {
   await ensureStorage();
   const settings = await getTokenizedStockContractSettings();
@@ -1839,7 +1846,7 @@ export async function executeTokenizedStockContractOpen(
       throw new OrderNotSubmittedError("equity_price_changed");
     }
     const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
-    await assertTokenizedAccountSafety(client, input.marginUsdt);
+    await assertTokenizedAccountSafety(client, input.marginUsdt, options.peerMarginUsdt);
     await assertConditionalRiskClear(dbClient, client);
     if (!hasPosition) {
       assertQuantEnvironment(environment.network, environment.id);
@@ -1881,7 +1888,7 @@ export async function executeTokenizedStockContractOpen(
           throw new Error(`二次重试风控未通过：${attemptRisk.reasons.map(reason => reason.message).join("，")}`);
         }
         await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
-        await assertTokenizedAccountSafety(client, input.marginUsdt);
+        await assertTokenizedAccountSafety(client, input.marginUsdt, options.peerMarginUsdt);
       }
 
       if (attempt > 0) await assertConditionalRiskClear(dbClient, client);
@@ -1957,7 +1964,7 @@ export async function executeTokenizedStockContractOpen(
         await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
         const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
         await assertDispatchOpen(dbClient, environment.id, admission!);
-        await assertTokenizedAccountSafety(client, input.marginUsdt);
+        await assertTokenizedAccountSafety(client, input.marginUsdt, options.peerMarginUsdt);
         await assertRuntimeConfigSnapshot(digest, dbClient);
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
@@ -3606,7 +3613,7 @@ async function cancelAndFinalizeTokenizedRestingOrder(
 
 export async function placeTokenizedStockRestingOrder(
 	input: TokenizedStockRestingOrderInput,
-	options: { client?: ExecutionClient; nowMs?: number; entryWindow?: EquityEntryWindow } = {},
+	options: { client?: ExecutionClient; nowMs?: number; entryWindow?: EquityEntryWindow; peerMarginUsdt?: number } = {},
 ): Promise<TokenizedStockRestingOrderResult> {
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
@@ -3954,9 +3961,15 @@ export async function placeTokenizedStockRestingOrder(
 			}, dbClient);
 			const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
 			await assertDispatchOpen(dbClient, envObj.id, admission!);
-			await assertTokenizedAccountSafety(client, notionalUsdt / leverage);
+			await assertTokenizedAccountSafety(client, notionalUsdt / leverage, options.peerMarginUsdt);
 			await assertRuntimeConfigSnapshot(digest, dbClient);
 			await assertEntryAuthorized(normalized.symbol, execMode, dbClient);
+			// A different order may have stopped out since the candidate snapshot.
+			if (isProxyEntry(input.strategy || input.source)) {
+				const stops = await readProxyStops(dbClient, execMode, envObj.id, Date.now());
+				const block = proxyStopBlock(stops, normalized.symbol, side);
+				if (block) throw new OrderNotSubmittedError(block);
+			}
 			await finalAuthorization(dbClient, envObj.id, normalized.symbol, verifyTerminals, admission!, { stockMode: execMode })();
 			checkWindow();
 		};

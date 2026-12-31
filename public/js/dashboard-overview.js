@@ -19,12 +19,8 @@
         quant15mStatus: null,
         quant15mChecked: false,
         quant15mConfirmedAt: null,
-        cryptoPosCount: 0,
-        equityPosCount: 0,
-        equityRestingCount: 0,
         midtermRestingOrders: [],
         exchangeOpenOrders: [],
-        openOrdersLoaded: false,
         pollingTimer: null,
         inFlight: false,
         openOrdersInFlight: false,
@@ -76,18 +72,6 @@
     }
 
     // 2. L2 Positions & Resting Orders 4-Tab Controller
-    function parseEquityCounts() {
-        const raw = ($('dash-equity-counts')?.textContent || '').trim();
-        const m = raw.match(/(\d+)\s*\/\s*(\d+)/);
-        state.equityPosCount = m ? Number(m[1]) : 0;
-        state.equityRestingCount = m ? Number(m[2]) : 0;
-    }
-
-    function parseCryptoPosCount() {
-        const raw = Number(($('dash-position-count')?.textContent || '').trim());
-        state.cryptoPosCount = Number.isFinite(raw) && raw >= 0 ? raw : 0;
-    }
-
     function collectMergedOrders() {
         const merged = [];
         const seen = new Set();
@@ -214,32 +198,15 @@
         return merged;
     }
 
-    function updatePositionTabCounts(precomputedOrders) {
-        parseCryptoPosCount();
-        parseEquityCounts();
-        const mergedOrders = Array.isArray(precomputedOrders) ? precomputedOrders : collectMergedOrders();
-        const totalOrders = state.openOrdersLoaded
-            ? mergedOrders.length
-            : Math.max(mergedOrders.length, state.equityRestingCount);
-        const totalAll = state.cryptoPosCount + state.equityPosCount;
-        const setBadge = (id, val) => {
-            const el = $(id);
-            if (el) el.textContent = String(val);
-        };
-        setBadge('dash-tab-count-all', totalAll);
-        setBadge('dash-tab-count-crypto', state.cryptoPosCount);
-        setBadge('dash-tab-count-equity', state.equityPosCount);
-        setBadge('dash-tab-count-orders', totalOrders);
-
-        const pnlCap = $('overview-pnl-caption');
-        if (pnlCap && totalAll > 0) {
-            window.QuantI18n?.bind?.(pnlCap, '{count} 笔当前未平仓', { count: totalAll });
-        } else if (pnlCap) {
-            window.QuantI18n?.bind?.(pnlCap, '当前未平仓');
-        }
+    function setPosTab(tab) {
+        state.posTab = tab;
+        window.monitor?.renderDashboardPositionsSummary?.();
+        renderRestingOrders();
     }
 
-    function applyPositionTabView(precomputedOrders) {
+    function applyPositionTabView(orderCount) {
+        const badge = $('dash-tab-count-orders');
+        if (badge) badge.textContent = String(orderCount);
         const active = state.posTab;
         document.querySelectorAll('#dash-pos-tabs [data-pos-tab]').forEach((btn) => {
             const isAct = btn.getAttribute('data-pos-tab') === active;
@@ -247,13 +214,15 @@
             btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
         });
 
-        const cryptoSec = $('dash-sec-crypto');
+        const summary = $('dash-positions-summary');
+        const positionsSec = $('dash-sec-positions');
         const equitySec = $('dash-sec-equity');
         const ordersSec = $('dash-resting-orders-block');
         const equityBox = $('dash-equity-summary');
         const equityEmpty = $('dash-equity-tab-empty');
 
-        if (cryptoSec) cryptoSec.hidden = active !== 'all' && active !== 'crypto';
+        if (summary) summary.hidden = active === 'orders';
+        if (positionsSec) positionsSec.hidden = active === 'orders';
         if (equitySec) {
             const showEq = active === 'all' || active === 'equity';
             equitySec.hidden = !showEq;
@@ -261,11 +230,7 @@
                 equityEmpty.hidden = !(active === 'equity' && equityBox.hidden);
             }
         }
-        if (ordersSec) {
-            const mergedOrders = Array.isArray(precomputedOrders) ? precomputedOrders : collectMergedOrders();
-            const hasOrders = mergedOrders.length > 0 || (!state.openOrdersLoaded && state.equityRestingCount > 0);
-            ordersSec.hidden = active === 'orders' ? false : active === 'all' ? !hasOrders : true;
-        }
+        if (ordersSec) ordersSec.hidden = active !== 'orders' && !(active === 'all' && orderCount > 0);
     }
 
     function renderRestingOrders() {
@@ -308,8 +273,7 @@
             list.innerHTML = rows.join('');
         }
         window.QuantI18n?.apply?.(list);
-        updatePositionTabCounts(mergedOrders);
-        applyPositionTabView(mergedOrders);
+        applyPositionTabView(mergedOrders.length);
     }
 
     // 3. L3 Engine Matrix Sync (4H Dual, US Equity, 15m Quant)
@@ -428,7 +392,6 @@
                 .catch(() => null);
             if (res && Array.isArray(res.openOrders)) {
                 state.exchangeOpenOrders = res.openOrders;
-                state.openOrdersLoaded = true;
                 renderRestingOrders();
             }
         } finally {
@@ -519,8 +482,7 @@
     $('dash-pos-tabs')?.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-pos-tab]');
         if (!btn) return;
-        state.posTab = btn.getAttribute('data-pos-tab') || 'all';
-        renderRestingOrders();
+        setPosTab(btn.getAttribute('data-pos-tab') || 'all');
     });
 
     $('dash-dec-tabs')?.addEventListener('click', (e) => {
@@ -570,10 +532,6 @@
     };
 
     observe($('ops-safety-mode'), { attributes: true, childList: true, characterData: true, subtree: true }, syncSafetyBannerTone);
-    observe($('dash-position-count'), { childList: true, characterData: true, subtree: true }, () => {
-        updatePositionTabCounts();
-        applyPositionTabView();
-    });
     observe($('dash-equity-summary'), { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true }, () => {
         syncEquityEngineCard();
         renderRestingOrders();
@@ -585,8 +543,7 @@
     // Initial sync
     syncSafetyBannerTone();
     syncEquityEngineCard();
-    updatePositionTabCounts();
-    applyPositionTabView();
+    renderRestingOrders();
     syncDecisionTabs();
     syncHaltDrawer();
 
@@ -611,13 +568,10 @@
         syncOpenOrders(orders) {
             if (!Array.isArray(orders)) return;
             state.exchangeOpenOrders = orders;
-            state.openOrdersLoaded = true;
             renderRestingOrders();
         },
-        setPosTab(tab) {
-            state.posTab = tab;
-            renderRestingOrders();
-        },
+        get posTab() { return state.posTab; },
+        setPosTab,
         setDecTab(tab) {
             state.decTab = tab;
             syncDecisionTabs();

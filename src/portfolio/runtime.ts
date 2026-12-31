@@ -444,7 +444,7 @@ export async function runPortfolio(
 			options.cycle !== "recheck-"+options.recheckOf || !ctx?.valid ||
 			ctx.job.sources.length !== 1 || ctx.job.sources[0] !== "periodic" || ctx.job.symbol !== "ALL" ||
 			ctx.job.options.recheckOf !== options.recheckOf) throw Error("invalid_wait");
-		recheck = await (await import("./review")).resolveRecheck(db,environment,epoch,options.recheckOf,Date.now(),cfg.minIntervalMinutes);
+		recheck = await (await import("./review")).resolveRecheck(db,environment,epoch,options.recheckOf,Date.now(),cfg.minIntervalMinutes,cfg.gapMinutes);
 	}
 	const allowed = readOnly ? (options.focusSymbols ?? []) : await getPortfolioSymbols();
 	if (batch?.signals.some(item=>!allowed.includes(item.symbol))) throw Error("portfolio_scope");

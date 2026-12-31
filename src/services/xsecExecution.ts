@@ -73,22 +73,59 @@ export function unmatchedXsecOrder<T extends {type: string; success: boolean; st
 		["rejected", "cancelled", "expired", "failed"].includes(peer.state ?? ""))) return first;
 }
 
-// Keep the selected leader and existing ordering within each side. Never spend
-// an odd spare slot opening a new pair or add to the more exposed side.
-export function xsecBatch<T extends XsecLeg>(leader: T, others: T[], occupied: XsecLeg[], slots: number) {
-	let balance = xsecBalance(occupied);
-	// Wait for the missing legs to fill before committing any new pair.
-	if (balance) slots = Math.min(slots, Math.abs(balance));
+// First leg: verify both margins against the same fresh account snapshot.
+// The peer and any subsequent repair must never be charged for a leg already submitted.
+export function xsecPeerMargin(batch: (XsecLeg & {budget:{marginUsdt:number}})[], index: number, openingPairs: boolean) {
+	if (!openingPairs || index % 2) return 0;
+	const first = batch[index], peer = batch[index+1];
+	if (!first || !peer || peer.side === first.side || peer.symbol === first.symbol ||
+		!Number.isFinite(peer.budget.marginUsdt) || peer.budget.marginUsdt <= 0) {
+		throw Error("xsec_capacity_or_pair_unavailable");
+	}
+	return peer.budget.marginUsdt;
+}
+
+export function matchesXsecBatch(legs: XsecLeg[], approved: string[] | undefined) {
+	return legs.length > 0 && legs.length === approved?.length && legs.every((leg, i) => leg.symbol === approved[i]);
+}
+
+// Select only affordable whole pairs, or repair existing confirmed exposure.
+// No substitute for the approved leader. A peer must fit the same shared budget.
+export function xsecBatch<T extends XsecLeg & { budget?: { marginUsdt: number } }>(
+	leader: T, others: T[], occupied: XsecLeg[], slots: number, available?: number,
+): T[] {
+	if (!Number.isSafeInteger(slots) || slots < 1 ||
+		(available !== undefined && (!Number.isFinite(available) || available <= 0))) return [];
+	const balance = xsecBalance(occupied);
 	const remaining = [leader, ...others];
+	if (new Set(remaining.map(leg=>leg.symbol)).size !== remaining.length) return [];
 	const batch: T[] = [];
-	while (batch.length < slots && remaining.length) {
-		const i = balance ? remaining.findIndex(p => sign(p) * balance < 0) : 0;
-		if (i < 0 || (!batch.length && i !== 0)) break;
-		const next = remaining[i];
-		if (!balance && (slots - batch.length < 2 || !remaining.some(p => p.side !== next.side))) break;
-		batch.push(next);
-		balance += sign(next);
-		remaining.splice(i, 1);
+	let funds = available ?? Infinity;
+	const cost = (leg: T) => {
+		if (available === undefined) return 0;
+		const amount = leg.budget?.marginUsdt;
+		return amount && amount > 0 && Number.isFinite(amount) ? amount : Infinity;
+	};
+	if (balance) {
+		if (balance * sign(leader) > 0 || cost(leader) > funds) return [];
+		for (const leg of remaining) {
+			if (batch.length >= Math.min(slots, Math.abs(balance))) break;
+			if (balance * sign(leg) > 0 || cost(leg) > funds + 1e-9) continue;
+			batch.push(leg);
+			funds -= cost(leg);
+		}
+		return batch;
+	}
+	while (batch.length + 2 <= slots && remaining.length >= 2) {
+		const first = remaining.shift()!;
+		const i = remaining.findIndex(p => p.side !== first.side && cost(first) + cost(p) <= funds + 1e-9);
+		if (i < 0) {
+			if (!batch.length) break;
+			continue;
+		}
+		const [peer] = remaining.splice(i, 1);
+		batch.push(first, peer);
+		funds -= cost(first) + cost(peer);
 	}
 	return batch;
 }

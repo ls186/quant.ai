@@ -1,3 +1,5 @@
+import { alignedPreviewOpen, type GateDiagnostics } from "../../portfolio/gateStudy";
+import { computeWilderAdx14 } from "../../quant/regimeQuality";
 import { observedFundingRate } from "../../services/fundingRateHistory";
 import { scannerMarketDataCache } from "../../services/scannerMarketDataCache";
 import { scannerMarketSource } from "../../services/scannerMarketSource";
@@ -247,7 +249,7 @@ function calculateADX(candles: any[], period: number = 14) {
     trArr.push(tr);
   }
   if (dmPlusArr.length < period || dmMinusArr.length < period || trArr.length < period) return 20;
-  // Wilder 平滑
+  // Legacy execution DX uses rolling sums. Wilder smoothing is evaluated separately.
   const smooth = (arr: number[]) => arr.slice(-period).reduce((a, b) => a + b, 0);
   const dmPlusSmooth = smooth(dmPlusArr);
   const dmMinusSmooth = smooth(dmMinusArr);
@@ -686,21 +688,7 @@ export const getMicrostructureTool = createTool({
 /**
  * 市场状态识别（Regime）工具：趋势/横盘/高波动
  */
-export async function getMarketRegime(symbol: string, source: "scanner" | "execution" = "execution") {
-    const contract = `${symbol}_USDT`;
-    const cache = source === "scanner" ? scannerMarketDataCache : sharedMarketDataCache;
-    const now = Date.now();
-    // Scanner strategy checks use the signal market and fully closed candles.
-    const raw15m = await cache.getCandles(contract, "15m", 120);
-    const candles15m = source === "scanner" ? closedRegimeCandles(raw15m, 900_000, now) : raw15m;
-    const raw5m = await cache.getCandles(contract, "5m", 120);
-    const candles5m = source === "scanner" ? closedRegimeCandles(raw5m, 300_000, now) : raw5m;
-    const indicators15m = calculateIndicators(candles15m, { durationMs: 900_000, nowMs: now });
-    const indicators5m = calculateIndicators(candles5m, { durationMs: 300_000, nowMs: now });
-    const adx = ensureFinite(indicators15m.adx14 ?? 0, 20);
-    const bb = ensureFinite(indicators15m.bbWidthNorm ?? 0, 0);
-    const ci = ensureFinite(indicators15m.choppiness14 ?? 50, 50);
-    const atrPct = ensureFinite(indicators15m.atrPct14 ?? 0, 0);
+function regimeReading(adx: number, bb: number, ci: number, atrPct: number) {
     // 阈值（可在风险配置中外部化）
     const TREND_ADX = 22;
     const CHOP_ADX = 18;
@@ -717,6 +705,49 @@ export async function getMarketRegime(symbol: string, source: "scanner" | "execu
     score += Math.min(20, (bb - BB_COMPRESS) * 100);
     score -= Math.max(0, ci - 55);
     score = ensureRange(score, 0, 100, 50);
+    return {regime, score};
+}
+
+// Hold the 15m sample, BB width, CI and ATR constant, including the live bar if present.
+// Missing or misaligned history is never treated as a zero ADX observation.
+export function compareRegimeAdx(candles: any[], asOf: number, dx14: number, bb: number, ci: number,
+  atrPct: number): GateDiagnostics["adx"] {
+  try {
+    const lastOpen = alignedPreviewOpen(candles, asOf, 900_000);
+    if (candles.length < 29 || !lastOpen || ![dx14, bb, ci, atrPct].every(Number.isFinite)) return null;
+    const bars = candles.map(row => {
+      const h = Number(row?.h ?? row?.[3]), l = Number(row?.l ?? row?.[4]), c = Number(row?.c ?? row?.[2]);
+      if (!(h >= c && c >= l && l > 0 && Number.isFinite(h))) throw Error("invalid_adx_sample");
+      return {h,l,c};
+    });
+    const wilder14 = computeWilderAdx14(bars);
+    if (!Number.isFinite(wilder14)) return null;
+    return {basis:"latest", asOf, lastOpen, bars:bars.length, dx14, wilder14,
+      live:regimeReading(dx14,bb,ci,atrPct), wilder:regimeReading(wilder14,bb,ci,atrPct)};
+  } catch {
+    return null;
+  }
+}
+
+export async function getMarketRegime(symbol: string, source: "scanner" | "execution" = "execution", study?: GateDiagnostics) {
+    const contract = `${symbol}_USDT`;
+    const cache = source === "scanner" ? scannerMarketDataCache : sharedMarketDataCache;
+    const now = Date.now();
+    // Scanner strategy checks use the signal market and fully closed candles.
+    const raw15m = await cache.getCandles(contract, "15m", 120);
+    const candles15m = source === "scanner" ? closedRegimeCandles(raw15m, 900_000, now) : raw15m;
+    const raw5m = await cache.getCandles(contract, "5m", 120);
+    const candles5m = source === "scanner" ? closedRegimeCandles(raw5m, 300_000, now) : raw5m;
+    const indicators15m = calculateIndicators(candles15m, { durationMs: 900_000, nowMs: now });
+    const indicators5m = calculateIndicators(candles5m, { durationMs: 300_000, nowMs: now });
+    const adx = ensureFinite(indicators15m.adx14 ?? 0, 20);
+    const bb = ensureFinite(indicators15m.bbWidthNorm ?? 0, 0);
+    const ci = ensureFinite(indicators15m.choppiness14 ?? 50, 50);
+    const atrPct = ensureFinite(indicators15m.atrPct14 ?? 0, 0);
+    const {regime,score} = regimeReading(adx, bb, ci, atrPct);
+    if (study && source === "execution") {
+      study.adx = compareRegimeAdx(candles15m, now, adx, bb, ci, atrPct);
+    }
     // 中文日志：输出Regime识别的关键指标与判定结果
     logger.info(`[Regime] ${symbol} regime=${regime} score=${score.toFixed(1)} ADX=${adx.toFixed(2)} BB%=${(bb*100).toFixed(2)} CI=${ci.toFixed(2)} ATR%=${(atrPct*100).toFixed(2)}`);
     return {

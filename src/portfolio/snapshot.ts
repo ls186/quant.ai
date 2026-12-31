@@ -1,3 +1,4 @@
+import type { GateDiagnostics, GateObservation } from "./gateStudy";
 import { closedRegimeCandles } from "../utils/closedRegimeCandles";
 import { candleOpenTimeMs } from "../utils/candleTiming";
 import { signalLifetime, type SignalBatch, type BridgeEvidence } from "../scanner/portfolioSignals";
@@ -322,6 +323,7 @@ export async function buildPortfolioSnapshot(
 		side: Side,
 		margin: number,
 		leverage: number,
+		study?: GateDiagnostics,
 	) => Promise<string | null>,
 ) {
 	const {
@@ -447,7 +449,7 @@ export async function buildPortfolioSnapshot(
 		// or >2.5x ATR AND >2.5% stretched beyond 1H EMA20) while allowing normal trend pullbacks.
 		if (
 			!signal &&
-			!raw.recheck &&
+			(!raw.recheck || raw.recheck.kind === "entry_window") &&
 			(dirSign * f.return24h > 0.08 ||
 				dirSign * f.return4h > knobs.antiChase4hPct ||
 				(extAtr > 2.5 && extPct > 0.025))
@@ -565,7 +567,8 @@ export async function buildPortfolioSnapshot(
 		// Only offer a maker quote within the original approved price band.
 		const passive = alignOrderPrice(long ? Math.min(m.bid, entry - band / 2) : Math.max(m.ask, entry + band / 2),
 			m.tick, long ? "down" : "up");
-		const gtx = !raw.recheck && policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
+		const gtx = (!w || (w.kind === "entry_window" && passive >= w.low && passive <= w.high))
+			&& policy.resting && raw.makerEnabled !== false && !raw.reviewSignals && passive >= entry - band && passive <= entry + band &&
 			(long ? passive < entry && passive > stop : passive > entry && passive < stop);
 		if (gtxOnly && !gtx) {
 			reject("htf_exhausted");
@@ -599,6 +602,7 @@ export async function buildPortfolioSnapshot(
 	// Check the next ranked names too, so a rejected leader cannot consume a shortlist slot.
 	// Bound I/O to six per side and six concurrent reads, preserving deterministic ranking,
 	// while reserving 1 slot per side for the top eligible major symbol so BTC/ETH/SOL/BNB are never crowded out.
+	const gateObservations: GateObservation[] = [];
 	if (marketGate && policy.mode === "execute" && !blocks.size) {
 		const eligible = entries.filter((c) => c.budget.ok);
 		const pool = (["long", "short"] as const).flatMap((side) => {
@@ -611,10 +615,13 @@ export async function buildPortfolioSnapshot(
 			return top;
 		});
 		const reasons = new Map<string, string | null>();
+		const studies = new Map<string, GateDiagnostics>();
 		for (let start = 0; start < pool.length; start += 6) {
 			await Promise.all(
 				pool.slice(start, start + 6).map(async ({ quote, budget }) => {
 					if (!budget.ok) return;
+					const study: GateDiagnostics = {};
+					studies.set(quote.symbol, study);
 					try {
 						reasons.set(
 							quote.symbol,
@@ -623,6 +630,7 @@ export async function buildPortfolioSnapshot(
 								quote.side,
 								budget.margin,
 								budget.leverage,
+								study,
 							),
 						);
 					} catch {
@@ -630,6 +638,14 @@ export async function buildPortfolioSnapshot(
 					}
 				}),
 			);
+		}
+		// Rank order must be independent of the completion order of concurrent reads.
+		for (const {quote, range} of entries) {
+			const diagnostics = studies.get(quote.symbol);
+			if (diagnostics) gateObservations.push({
+				symbol:quote.symbol, side:quote.side, entry:quote.entry, range:[range[0],range[1]],
+				reason:reasons.get(quote.symbol) ?? null, diagnostics,
+			});
 		}
 		for (let i = entries.length - 1; i >= 0; --i) {
 			const { quote, budget } = entries[i];
@@ -927,6 +943,7 @@ export async function buildPortfolioSnapshot(
 		candidates,
 		excluded,
 		events,
+		...(gateObservations.length ? {gateObservations} : {}),
 		...(raw.optionsMacro &&
 		Number.isSafeInteger(raw.optionsMacro.observedAtMs) &&
 		raw.optionsMacro.observedAtMs <= asOf &&

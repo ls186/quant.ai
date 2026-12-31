@@ -111,7 +111,7 @@ export function portfolioPrompt(
 	recentPerformance?: RecentPerformanceFeedback | null,
 	standingExperience: ExperienceLessonSummary[] = [],
 ) {
-	const { environment, epoch, policyHash, cycle, excluded, ...facts } = s;
+	const { environment, epoch, policyHash, cycle, excluded, gateObservations, ...facts } = s;
 	const compared=s.blocks.length ? [] : comparison(s,prior);
 	const repeat=compared.some(c=>c.previousWait);
 	return [

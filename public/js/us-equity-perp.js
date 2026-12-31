@@ -299,6 +299,8 @@
 			live_env_gate_closed: "服务端实盘未授权",
 			max_concurrent_resting_orders: "活动挂单已满",
 			resting_limit_disabled: "限价挂单已关闭",
+			equity_proxy_stop_cooldown: "跨市场残差同向止损冷却中（6 小时）",
+			equity_proxy_cooldown_unavailable: "跨市场残差止损记录待核验",
 			xsec_capacity_or_pair_unavailable: "横截面挂单额度不足或缺少配对标的",
 			xsec_waiting_receipts: "横截面挂单待结算",
 			xsec_quantity_mismatch: "横截面持仓与委托数量不符",
@@ -1019,9 +1021,25 @@
 		if (!raw) return "";
 		const text = String(raw).trim();
 		return text.replace(
-			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
+			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|equity_proxy_stop_cooldown|equity_proxy_cooldown_unavailable|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
 			(code) => budgetReasonLabel(code),
 		);
+	}
+
+	function dashboardRestingOrders(data) {
+		return (data.restingOrders || []).filter((o) =>
+			["open", "preparing", "uncertain"].includes(o.status),
+		);
+	}
+
+	function syncDashboardCounts() {
+		const data = state.status;
+		const countsEl = el("dash-equity-counts");
+		if (!data?.success || !countsEl) return;
+		const simulated = (data.settings?.executionMode || "dry_run") === "dry_run";
+		const count = simulated ? (data.state?.positions || []).length : window.monitor?.dashboardPositions?.equity.length;
+		const counts = `${count ?? "--"} / ${dashboardRestingOrders(data).length}`;
+		if (countsEl.textContent !== counts) countsEl.textContent = counts;
 	}
 
 	function renderDashboardSummary() {
@@ -1037,10 +1055,6 @@
 		const session = data.session || {};
 		const risk = data.riskSummary || {};
 		const mode = settings.executionMode || "dry_run";
-		const positions = data.state?.positions || [];
-		const resting = (data.restingOrders || []).filter((o) =>
-			["open", "preparing", "uncertain"].includes(o.status),
-		);
 
 		const modePill = el("dash-equity-mode-pill");
 		if (modePill) {
@@ -1052,10 +1066,7 @@
 			sessBadge.dataset.session = session.session || "closed";
 			sessBadge.textContent = sessionLabel(session.session, session.label);
 		}
-		const countsEl = el("dash-equity-counts");
-		if (countsEl) {
-			countsEl.textContent = `${positions.length} / ${resting.length}`;
-		}
+		syncDashboardCounts();
 		const budgetEl = el("dash-equity-budget");
 		if (budgetEl) {
 			budgetEl.textContent = `$${fmtNum(risk.usedMarginUsdt || 0, 1)} / $${fmtNum(risk.budgetUsdt ?? settings.budgetUsdt ?? 0, 0)}`;
@@ -1073,7 +1084,12 @@
 		}
 
 		const itemsEl = el("dash-equity-items");
-		if (itemsEl) {
+		// 实际账户明细由首页统一展示，独立模拟仓位仅保留在带模式标识的美股卡片中。
+		if (itemsEl && mode !== "dry_run") {
+			itemsEl.replaceChildren();
+		} else if (itemsEl) {
+			const positions = data.state?.positions || [];
+			const resting = dashboardRestingOrders(data);
 			const rows = [];
 			for (const p of positions.slice(0, 2)) {
 				const pnl = Number(p.unrealizedPnl || 0);
@@ -1168,7 +1184,9 @@
 
 		const kvBox = panel.querySelector(".dash-equity-decision-kv");
 		if (kvBox) {
-			kvBox.hidden = !plan.select;
+			// 独立平仓或挂单到期也有回执，无开仓计划时仅收起入场指标。
+			kvBox.hidden = !plan.select && !latest.actions?.length;
+			kvBox.classList.toggle("receipt-only", !plan.select);
 		}
 
 		const targetEl = el("dash-equity-dec-target");
@@ -1199,8 +1217,11 @@
 					cancel_limit: "撤销挂单",
 					protection: "保护同步",
 				};
-				receiptEl.textContent = latest.actions.length>1 ? cycleStatusLabel(latest.status) + " · " + latest.actions.length :
-                    t(typeMap[firstAct.type] || firstAct.type)+" · "+(window.tradeReceiptLabel(firstAct.state,firstAct.source) || t(firstAct.success?"成功":"失败"));
+				receiptEl.textContent = latest.actions.length > 1
+					? cycleStatusLabel(latest.status) + " · " + latest.actions.length
+					: [!plan.select && firstAct.symbol, t(typeMap[firstAct.type] || firstAct.type),
+						window.tradeReceiptLabel(firstAct.state, firstAct.source) || t(firstAct.success ? "成功" : "失败")]
+						.filter(Boolean).join(" · ");
 			}
 		}
 		window.QuantI18n?.apply?.(panel);
@@ -3262,6 +3283,7 @@
 
 	window.UsEquityPerp = {
 		load,
+		syncDashboardCounts,
 		loadAuditView,
 		refresh: (opts = {}) => load({ force: true, ...opts }),
 		setTab,

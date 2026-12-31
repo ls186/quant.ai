@@ -18,6 +18,7 @@ import {
 	portfolioPrompt,
 } from "../../src/portfolio/planner";
 
+import { summarizePreviews } from "../../scripts/portfolio-gate-study";
 const now = Date.UTC(2026, 0, 5);
 const markets = ["BTC", "ETH", "SOL", "ADA"].map((symbol, index) => {
 	const slope = [0.01, 0.02, 0.04, -0.05][index];
@@ -93,6 +94,53 @@ const input: SnapshotInput = {
 	events: [],
 };
 const s = await buildPortfolioSnapshot(input);
+{
+	const snap = await buildPortfolioSnapshot({...input,cycle:"123",policy:{...input.policy,mode:"execute"}},
+		async (symbol,_side,_margin,_leverage,study)=>{
+			if(study) study.macd = {asOf:now,bandOpen:now,confirmedThrough:now,absolute:0.001,reference:0.1,relativePct:1,live:"wait",normalized:"degraded"};
+			return symbol==="SOL" ? "entry_window_wait" : "execution_market_gate";
+		});
+	assert.equal(snap.candidates.length,0);
+	const observed = snap.gateObservations?.find(item=>item.symbol==="SOL");
+	assert.equal(observed?.reason,"entry_window_wait");
+	assert.equal(observed?.diagnostics.macd?.normalized,"degraded");
+	assert.equal(observed?.entry,100);
+	assert.ok(observed && observed.range[0]<100 && observed.range[1]>100);
+	assert.ok(Object.isFrozen(observed.diagnostics));
+	assert.doesNotMatch(portfolioPrompt(snap), /gateObservations|relativePct/);
+	assert.equal(s.gateObservations,undefined);
+	const later = {...snap,asOf:now+3600000,gateObservations:undefined,
+		universe:[{symbol:"SOL",closedThrough:now+3600000,last:101}]};
+	const report=summarizePreviews([snap,later]);
+	assert.equal(report.observedCycles,1);
+	assert.equal(report.unobservedCycles,1);
+	const changed=report.macd["wait->degraded"];
+	assert.equal(changed.observations,snap.gateObservations!.length);
+	assert.equal(changed.nextClose.count,1);
+	assert.equal(changed.nextClose.meanDirectionalPct,1);
+	assert.equal(changed.fourthClose.count,0);
+	assert.equal(changed.fourthClose.meanDirectionalPct,null);
+	const request = {...input,cycle:"recheck-"+snap.snapshotId,policy:{...snap.policy,resting:true},
+		recheck:{kind:"entry_window" as const, parent:snap.snapshotId, symbol:"SOL", side:"long" as const,
+			low:99.98,high:100.01,until:now+10000}};
+	const repeated:string[]=[];
+	const fresh = await buildPortfolioSnapshot(request,async symbol=>{repeated.push(symbol);return null;});
+	assert.deepEqual(repeated,["SOL"]);
+	assert.equal(fresh.candidates.length,1);
+	assert.deepEqual(fresh.candidates[0].range,[99.98,100.01]);
+	assert.equal(fresh.candidates[0].makerPrice,undefined,"no passive entry outside the original band");
+	assert.equal(fresh.expiresAt,now+10000);
+	const blocked=await buildPortfolioSnapshot(request,async ()=>"execution_market_gate");
+	assert.equal(blocked.candidates.length,0);
+	for(const override of [{side:"short" as const},{low:100.01},{until:now}]) {
+		const invalid = await buildPortfolioSnapshot({...request,recheck:{...request.recheck,...override}},
+			async ()=>{repeated.push("invalid"); return null;});
+		assert.ok(invalid.excluded.some(item=>item.symbol==="SOL" && item.reason==="wait_scope"));
+	}
+	assert.deepEqual(repeated,["SOL"]);
+
+}
+
 assert.deepEqual(s.blocks, []);
 assert.equal(s.breadth, 2 / 3);
 assert(Object.isFrozen(s.candidates[0].quote));
@@ -351,6 +399,12 @@ assert.equal(missing.holdings[0].manageable, false);
 		v2Snap.excluded.some((e) => e.symbol === "PUMP" && e.reason === "overextended"),
 		`expected PUMP rejected as overextended, excluded=${JSON.stringify(v2Snap.excluded)}`,
 	);
+	const retryPump = await buildPortfolioSnapshot({
+		...input,holdings:[],account:{...input.account,held:0},
+		markets:[mkMarket("BTC",btcCloses,0.4),mkMarket("ETH",ethCloses,0.4),mkMarket("PUMP",pumpCloses,0.5)],
+		allowed:["PUMP"],recheck:{kind:"entry_window",parent:"prior",symbol:"PUMP",side:"long",low:109,high:111,until:now+50000},
+	});
+	assert(retryPump.excluded.some(e=>e.symbol==="PUMP" && e.reason==="overextended"));
 	const tightCand = v2Snap.candidates.find((c) => c.quote.symbol === "TIGHT");
 	assert(tightCand, "expected TIGHT candidate");
 	const tightStopPct = (tightCand.quote.entry - tightCand.quote.stop) / tightCand.quote.entry;

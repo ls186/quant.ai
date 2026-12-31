@@ -1,4 +1,4 @@
-import { priceXsec, xsecBatch, completeXsec, xsecEntryBlock, unmatchedXsecOrder } from "../../src/services/xsecExecution";
+import { priceXsec, xsecBatch, matchesXsecBatch, xsecPeerMargin, completeXsec, xsecEntryBlock, unmatchedXsecOrder } from "../../src/services/xsecExecution";
 import assert from "node:assert/strict";
 import {
 	DEFAULT_US_EQUITY_ENABLED_STRATEGIES,
@@ -152,6 +152,31 @@ function run() {
 		assert.equal(buy.price, 273.91);
 		assert.equal(buy.stopLoss, 259.5);
 		assert.deepEqual(xsecBatch(long, [other, short], [], 2), [long, short]);
+		const costly = { ...long, budget:{marginUsdt:14.95} };
+		const peer = { ...short, budget:{marginUsdt:16.98} };
+		const cheap = { ...short, symbol:"OTHER", budget:{marginUsdt:7.04} };
+		// Same portfolio as a normal and as an xsec entry, without increasing either limit.
+		assert.deepEqual(xsecBatch(costly,[peer],[],2,10.9157),[]);
+		assert.deepEqual(xsecBatch(costly,[peer],[],2,78.4157),[costly,peer]);
+		const approved = [costly.symbol,peer.symbol];
+		assert.equal(matchesXsecBatch([costly,peer],approved),true);
+		assert.equal(matchesXsecBatch([costly,peer],[...approved,cheap.symbol]),false);
+		assert.equal(matchesXsecBatch([peer,costly],approved),false);
+		assert.equal(matchesXsecBatch([costly,peer],undefined),false);
+		assert.equal(xsecPeerMargin([costly,peer],0,true),peer.budget.marginUsdt);
+		assert.equal(xsecPeerMargin([costly,peer],1,true),0);
+		assert.equal(xsecPeerMargin([costly,peer,costly,cheap],2,true),cheap.budget.marginUsdt);
+		assert.equal(xsecPeerMargin([cheap],0,false),0);
+		assert.throws(()=>xsecPeerMargin([costly],0,true),/xsec_capacity_or_pair_unavailable/);
+		assert.throws(()=>xsecPeerMargin([costly,costly],0,true),/xsec_capacity_or_pair_unavailable/);
+		assert.deepEqual(xsecBatch(costly,[{...peer,symbol:costly.symbol}],[],2,78.4157),[]);
+		assert.deepEqual(xsecBatch(costly,[peer],[],2.5,78.4157),[]);
+		assert.deepEqual(xsecBatch(costly,[peer,cheap],[],2,22),[costly,cheap]);
+		assert.deepEqual(xsecBatch(costly,[peer],[],2,NaN),[]);
+		assert.deepEqual(xsecBatch(costly,[peer],[],1,78),[]);
+		assert.deepEqual(xsecBatch(cheap,[costly],[long],1,7.04),[cheap]);
+		assert.deepEqual(xsecBatch(cheap,[costly],[long],1,7.03),[]);
+
 		assert.deepEqual(xsecBatch(long, [short], [], 1), []);
 		assert.deepEqual(xsecBatch(long, [other], [], 2), []);
 		assert.deepEqual(xsecBatch(short, [other], [long], 1), [short]);

@@ -150,7 +150,7 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
       if(!config.enabled||input.source!=='periodic'||input.symbol!=='ALL'||input.options.review||
         input.options.signalBatch||input.options.reviewSignals||cycle!=='recheck-'+recheckOf)throw Error('invalid_wait');
       const {resolveRecheck}=await import('../portfolio/review');
-      const window=await resolveRecheck(tx,input.environment,epoch,recheckOf,now,config.minIntervalMinutes);
+      const window=await resolveRecheck(tx,input.environment,epoch,recheckOf,now,config.minIntervalMinutes,config.gapMinutes);
       // A missing job behind an event or a legacy claim is ambiguous. Never replay it.
       if(seen||pending)throw Error('wait_already_claimed');
       const claim=await tx.execute({

@@ -12,8 +12,8 @@ Object.assign(process.env, { DATABASE_URL: url, EXCHANGE: "gate", GATE_USE_TESTN
 globalThis.fetch = async () => { throw Error("offline"); };
 const { bootstrapSchema } = await import("../../src/database/bootstrapSchema");
 const { initPortfolio, saveConfiguration } = await import("../../src/portfolio/store");
-const { defaults } = await import("../../src/portfolio/policy");
-const { dueReview } = await import("../../src/portfolio/review");
+const { defaults, digest } = await import("../../src/portfolio/policy");
+const { dueReview, resolveRecheck } = await import("../../src/portfolio/review");
 const { saveDispatchConfig, DISPATCH_DEFAULTS, dispatchJobs, enqueueDispatch, DecisionDispatcher } =
 	await import("../../src/services/decisionDispatch");
 const { runDecisionOnce } = await import("../../src/scheduler/tradingLoop");
@@ -95,6 +95,69 @@ try {
 	await drain();
 	assert.equal(calls,1);
 	assert.deepEqual((await dispatchJobs(db)).map(j=>j.status),["completed"]);
+
+	// Numeric periodic cycle skipped before the model. The first 15m close
+	// offers one new assessment, scoped to the original market, side and range.
+	const bar = 900_000;
+	const start = Math.ceil((until+bar)/bar)*bar + 60_000;
+	const closedAt = start + bar - 60_000;
+	const at = closedAt + 2_000;
+	const execute = {...policy, mode:"execute", trigger:"hybrid"};
+	const data = {environment, epoch, cycle:"911", asOf:start, expiresAt:start+60000, policy:execute,
+		policyHash:digest(execute), blocks:[], holdings:[], orders:[], allowed:["BTC","SOL"], candidates:[],
+		excluded:[{symbol:"BTC",reason:"execution_market_gate"},{symbol:"SOL",reason:"entry_window_wait"}],
+		gateObservations:[
+			{symbol:"BTC",side:"short",entry:90,range:[89.5,90.5],reason:"execution_market_gate",diagnostics:{}},
+			{symbol:"SOL",side:"long",entry:100,range:[99.5,100.5],reason:"entry_window_wait",diagnostics:{}},
+		]};
+	const gateId=digest(data);
+	const saved=JSON.stringify({...data,snapshotId:gateId});
+	await db.execute({sql:"INSERT INTO ai_portfolio_cycles(id,environment,epoch,cycle,mode,as_of,expires,snapshot,status,reason,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+		args:[gateId,environment,epoch,data.cycle,"execute",start,start+60000,saved,"reviewed","no_eligible_entry",start+1000]});
+	const gateDue=(time=at,price=100,lag=0,gap=60,interval=10) => dueReview(db,{getOrderBook:async(symbol:string)=>{
+		assert.equal(symbol,"SOL_USDT");
+		return {bids:[{p:price-0.001}], asks:[{p:price}], exchangeTimestamp:time-lag};
+	}} as any,environment,epoch,time,gap,interval);
+	assert.equal(await gateDue(at-1),null);
+	assert.equal(await gateDue(at,100,0,60,15),null);
+	assert.equal(await gateDue(at,100,0,0),null);
+	assert.equal(await gateDue(at,100,0,20),null);
+	assert.equal(await gateDue(at,101),null);
+	assert.equal(await gateDue(at,100,5001),null);
+	assert.equal(await gateDue(closedAt+bar),null);
+	assert.deepEqual(await gateDue(),{recheckOf:gateId});
+	const resolve=()=>resolveRecheck(db,environment,epoch,gateId,at,10,60);
+	assert.deepEqual(await resolve(),{kind:"entry_window",parent:gateId,symbol:"SOL",side:"long",low:99.5,high:100.5,until:closedAt+bar});
+	await db.execute({sql:"UPDATE ai_portfolio_cycles SET snapshot=? WHERE id=?",args:[saved.replace("99.5","50"),gateId]});
+	await assert.rejects(resolve,/stale_wait/);
+	await db.execute({sql:"UPDATE ai_portfolio_cycles SET snapshot=? WHERE id=?",args:[saved,gateId]});
+	const gateInput={...input,options:{...input.options,cycle:"recheck-"+gateId,recheckOf:gateId}};
+	await assert.rejects(enqueueDispatch(db,gateInput,closedAt),/stale_wait/);
+	await enqueueDispatch(db,gateInput,at);
+	assert.equal(await gateDue(),null);
+	assert.equal((await enqueueDispatch(db,gateInput,at+1000)).duplicate,true);
+	await db.execute({sql:"UPDATE ai_portfolio_cycles SET reason='portfolio_entry_blocked' WHERE id=?",args:[gateId]});
+	await assert.rejects(resolve,/stale_wait/);
+
+	const noWake = async (overrides: object) => {
+		const original = {...data,...overrides};
+		const id = digest(original);
+		await db.execute({sql:"UPDATE ai_portfolio_cycles SET id=?, snapshot=?,reason='no_eligible_entry' WHERE cycle=?",
+			args:[id,JSON.stringify({...original,snapshotId:id}),data.cycle]});
+		assert.equal(await gateDue(),null);
+		await assert.rejects(resolveRecheck(db,environment,epoch,id,at,10,60),/stale_wait/);
+	};
+	for (const policy of [{...execute,trigger:"event"},{...execute,waitRecheck:false}]) {
+		await noWake({policy,policyHash:digest(policy)});
+	}
+	for (const reason of ["execution_market_gate","execution_market_timing","check_failed"]) {
+		await noWake({gateObservations:[{...data.gateObservations[1],reason}],excluded:[{symbol:"SOL",reason}]});
+	}
+	for (const changes of [
+		{blocks:["guard"]},{holdings:[{manageable:true}]},{orders:[{owner:"ai",status:"resting"}]},
+		{candidates:[{budget:{ok:true}}]},{allowed:["BTC"]},{recheck:{parent:"older"}},
+		{signalBatch:{}},{reviewSignals:[]},{gateObservations:undefined},{excluded:[]},
+	]) await noWake(changes);
 } finally {
 	stopUnifiedDecisionScheduler();
 	db.close();

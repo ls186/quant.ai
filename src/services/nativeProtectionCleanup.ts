@@ -75,6 +75,17 @@ export async function resumeNativeStopCleanup(db: Client, client: IExchangeClien
 
 // A flat leg and a terminal conditional are independent facts. One bounded pass per
 // maintenance tick, with the original client ID retained even after locating an algo ID.
+/** Exchange error indicating a conditional stop order was already auto-cancelled or filled before DELETE.
+ * Callers must still independently verify terminal status via read/lookup before closing tracking. */
+export function isAlreadyGoneProtectiveCancelError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || "");
+  const status = Number((err as any)?.status ?? (err as any)?.httpStatus ?? 0);
+  return (
+    status === 404 ||
+    /unknown order|-2011|-2013|does not exist|not found|already closed|already cancel|51400|51603|AUTO_ORDER_NOT_FOUND|ORDER_NOT_FOUND/i.test(msg)
+  );
+}
+
 export async function reconcileFlatBinanceSubmission(db: Client, client: IExchangeClient,
     environment: string, key: string, raw: string) {
   const state = JSON.parse(raw);
@@ -172,9 +183,18 @@ export async function reconcileFlatBinanceSubmission(db: Client, client: IExchan
       await assertFlat();
       if (!(await db.execute({sql:"SELECT 1 FROM system_config WHERE key=? AND value=?",args:[key,raw]})).rows.length)
         throw new Error("撤单前追踪已变化，保留追踪");
-      await client.cancelProtectiveStop!(contract, detail.id);
+      let cancelErr: unknown = null;
+      try {
+        await client.cancelProtectiveStop!(contract, detail.id);
+      } catch (err) {
+        if (!isAlreadyGoneProtectiveCancelError(err)) throw err;
+        cancelErr = err;
+      }
       detail = await lookup();
-      if (!detail || detail.active) throw new Error("原生止损撤单终态未确认，保留追踪");
+      if (!detail || detail.active) {
+        if (cancelErr) throw cancelErr;
+        throw new Error("原生止损撤单终态未确认，保留追踪");
+      }
     }
     await advance(detail.id, true);
   } finally { release(); }

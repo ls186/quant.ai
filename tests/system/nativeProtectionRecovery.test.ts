@@ -532,6 +532,66 @@ async function main() {
   (okx as any).request=async(method:string,path:string,args:any,body:any)=>{assert.equal(path,"/api/v5/trade/order-algo");assert.equal((method==="GET"?args:body).algoClOrdId,"pfixture");return [o];};
   assert.equal(await okx.placeProtectiveStop("BTC_USDT","long",99.85,"pfixture"),"42");assert.equal((await okx.getProtectiveStopByClientId("BTC_USDT","pfixture"))!.id,"42");
   (okx as any).request=async()=>[o,o];await assert.rejects(()=>okx.getProtectiveStopByClientId("BTC_USDT","pfixture"),/不唯一/);
+
+  // Auto-cancelled stop race on flat cleanup (e.g. Binance TP filled -> -2011 Unknown order sent on DELETE):
+  // must re-verify terminal status via getProtectiveStop instead of false-halting, while still failing closed if still active.
+  for (const [venue, cancelErrorMsg] of [
+    ["binance", "Binance DELETE /fapi/v1/algoOrder failed: 400 (code -2011) Unknown order sent."],
+    ["okx", "OKX 撤销保护单失败: 51400 Cancellation failed as the order does not exist"],
+    ["gate", "Gate DELETE price_orders failed: 404 AUTO_ORDER_NOT_FOUND"],
+  ] as const) {
+    const raceDir = mkdtempSync(join(tmpdir(), `np-cancel-race-${venue}-`));
+    const raceDb = createClient({ url: `file:${join(raceDir, "test.db").replaceAll("\\", "/")}` });
+    await raceDb.executeMultiple(CREATE_TABLES_SQL);
+    const prevExchange = process.env.EXCHANGE;
+    process.env.EXCHANGE = venue;
+    if (venue === "okx") Object.assign(process.env, { OKX_API_KEY: "fixture", OKX_USE_TESTNET: "true" });
+    if (venue === "gate") Object.assign(process.env, { GATE_API_KEY: "fixture", GATE_USE_TESTNET: "true" });
+    try {
+      await bindRuntimeOwner(raceDb);
+      await initQuantStorage(raceDb);
+      const raceEnv = quantEnvironment().id;
+      const raceKey = `safety:native_stop:ZEC_USDT:long`;
+      await raceDb.execute({
+        sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+        args: [raceKey, JSON.stringify({ contract: "ZEC_USDT", side: "long", id: "9001", price: 726.78, environment: raceEnv }), new Date().toISOString()],
+      });
+      // Case 1: DELETE throws already-gone because exchange auto-cancelled right after TP; next read confirms active=false -> clean close, 0 halt
+      let reads = 0;
+      const raceClient: any = {
+        getPositions: async () => [],
+        getOpenOrders: async () => [],
+        getOpenConditionalOrders: async () => [],
+        getContractInfo: async () => ({ priceTick: 0.01 }),
+        placeProtectiveStop: async () => "9002",
+        findProtectiveStop: async () => null,
+        getProtectiveStop: async (c: string, id: string) => ({
+          ...stopDetails(c, id, "long", 726.78, ++reads === 1),
+          environment: raceEnv,
+        }),
+        cancelProtectiveStop: async () => { throw new Error(cancelErrorMsg); },
+      };
+      await ensureNativeProtection(raceDb, raceClient);
+      assert.equal(await getAccountHalt(raceDb), null, `${venue}: confirmed terminal stop after already-gone DELETE must not halt`);
+      assert.equal((await raceDb.execute({ sql: "SELECT 1 FROM system_config WHERE key=?", args: [raceKey] })).rows.length, 0);
+
+      // Case 2: Fail-closed when DELETE throws already-gone BUT exchange read still shows active=true
+      await raceDb.execute({
+        sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+        args: [raceKey, JSON.stringify({ contract: "ZEC_USDT", side: "long", id: "9003", price: 726.78, environment: raceEnv }), new Date().toISOString()],
+      });
+      raceClient.getProtectiveStop = async (c: string, id: string) => ({
+        ...stopDetails(c, id, "long", 726.78, true),
+        environment: raceEnv,
+      });
+      await assert.rejects(() => ensureNativeProtection(raceDb, raceClient), /Unknown order|51400|AUTO_ORDER_NOT_FOUND/);
+      assert.ok(await getAccountHalt(raceDb), `${venue}: active stop after already-gone DELETE must still fail closed`);
+    } finally {
+      process.env.EXCHANGE = prevExchange;
+      raceDb.close();
+    }
+  }
+
   console.log("PASS native protection submission recovery: durable intent, atomic writes, lost ACK, reopen, identity, entry/halt gate, flat cleanup, unsupported exchange, actual adapters");
 }
 main().then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});

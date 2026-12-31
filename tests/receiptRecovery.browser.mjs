@@ -6,6 +6,17 @@ import { chromium } from 'playwright';
 const origin = 'http://quant.test';
 const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {} : { channel: 'chrome' });
 const errors = [];
+const cycle = {session:'regular',executionMode:'testnet',asOf:new Date().toISOString()};
+const takeProfit = {type:'close',symbol:'TSLA',success:true,state:'filled',source:'native_take_profit',orderId:'76349297'};
+const equityCycles = [
+    {...cycle,id:'settled',status:'executed',actions:[takeProfit]},
+    {...cycle,id:'pending',status:'reconciling',actions:[
+        {type:'open',symbol:'NVDA',success:true,state:'filled',orderId:'76349296'}, takeProfit,
+        {type:'close',symbol:'QQQ',success:false,state:'reconciling',message:'成交待核验'},
+        {type:'place_limit',symbol:'AAPL',success:true,state:'open',orderId:'76349298'}]},
+    {...cycle,id:'expired',status:'expired',actions:[
+        {type:'place_limit',symbol:'PLTR',success:false,state:'expired',orderId:'130876322'}]}
+];
 try {
     const page = await browser.newPage({ locale: 'zh-CN', serviceWorkers: 'block' });
     page.setDefaultTimeout(5000);
@@ -19,6 +30,12 @@ try {
             const path = fileURLToPath(new URL('../public' + (url.pathname === '/' ? '/index.html' : url.pathname), import.meta.url));
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
+        if(url.pathname==='/api/tokenized-stock-contracts/status')return route.fulfill({json:{
+            success:true,settings:{enabled:true,executionMode:'testnet'},state:{positions:[]},cycles:equityCycles
+        }});
+        if(url.pathname==='/api/tokenized-stock-contracts/cycles')return route.fulfill({json:{
+            success:true,items:equityCycles,page:1,total:equityCycles.length,totalPages:1
+        }});
         if(url.pathname==='/api/decision-dispatch/portfolio'){
             const cycle={id:'c'.repeat(64),asOf:Date.now(),mode:'execute',status:'reviewed',source:'review',
               account:{equity:500,available:490,aiHeld:0,aiSlots:2,aiReserved:0},totals:{gross:0,net:0},
@@ -105,34 +122,27 @@ try {
     for(const lang of ['zh-CN','en-US']){
         await page.setViewportSize({width:lang==='zh-CN'?1440:390,height:1040});
         await page.locator('#account-menu [data-language-picker]').evaluate((el,v)=>{el.value=v;el.dispatchEvent(new Event('change',{bubbles:true}))},lang);
-        await page.evaluate(()=>{
-            window.UsEquityPerp.getState().cycles=[{status:'reconciling',session:'regular',executionMode:'testnet',asOf:new Date().toISOString(),
-                actions:[{type:'open',symbol:'NVDA',success:true,state:'filled',orderId:'76349296'},
-                    {type:'close',symbol:'TSLA',success:true,state:'filled',source:'native_take_profit',orderId:'76349297'},
-                    {type:'close',symbol:'QQQ',success:false,state:'reconciling',message:'成交待核验'},
-                    {type:'place_limit',symbol:'AAPL',success:true,state:'open',orderId:'76349298'}]},
-                {status:'expired',session:'regular',executionMode:'testnet',asOf:new Date().toISOString(),
-                 actions:[{type:'place_limit',symbol:'PLTR',success:false,state:'expired',orderId:'130876322'}]}];
-            document.dispatchEvent(new Event('quant:locale'));
-        });
-        const card=page.locator('#equity-cycles-list');
-        await card.evaluate(e=>e.scrollIntoView({block:'center'}));
-        await page.waitForTimeout(500);
-        console.log(await card.innerText());
-        assert.match(await card.innerText(),lang==='zh-CN'?/待核验/:/Reconciling/);
-        assert.match(await card.innerText(),lang==='zh-CN'?/原生止盈已成交/:/Exchange take-profit filled/);
-        assert.match(await card.innerText(),lang==='zh-CN'?/挂单到期 · 未成交/:/Expired · No fill/);
-        await card.screenshot({path:'reports/r7-'+lang+'.png'});
-        await card.evaluate(e=>{
-            const items=e.querySelectorAll('details.equity-cycle-item');
-            items[0].open=false;
-            items[1].open=true;
-            e.scrollTop=e.scrollHeight;
-        });
-        assert.match(await card.innerText(),/PLTR/);
-        await page.waitForTimeout(350);
-        await card.screenshot({path:'reports/demo-expiry-'+lang+'.png'});
+        // Single-action receipts are on the dashboard. Inspect multi-action and expired cycles in the audit workspace.
+        await page.evaluate(()=>document.querySelector('.main-tab-btn[data-tab="tab-dashboard"]').click());
+        await page.click('#dash-dec-tabs [data-dec-tab="equity"]');
+        const nativeReceipt = page.locator('#dash-equity-dec-receipt');
+        await nativeReceipt.waitFor();
+        assert.match(await nativeReceipt.innerText(),lang==='zh-CN'?/原生止盈已成交/:/Exchange take-profit filled/);
+        assert.match(await nativeReceipt.innerText(),/TSLA/);
+        assert.equal(await page.locator('#dash-equity-dec-sltp').isVisible(),false);
+        assert.equal(await page.locator('#dash-equity-dec-target').isVisible(),false);
         await page.evaluate(()=>document.querySelector('.main-tab-btn[data-tab="tab-ai-logs"]').click());
+        await page.click('#ai-tab-equity');
+        const card=page.locator('#equity-audit-detail');
+        await page.locator('[data-equity-audit-cycle-id="pending"]').click();
+        assert.match(await card.innerText(),lang==='zh-CN'?/待核验/:/Reconciling/);
+        assert.match(await card.innerText(),/QQQ/);
+        assert.match(await card.innerText(),/TSLA/);
+        await card.screenshot({path:'reports/r7-'+lang+'.png'});
+        await page.locator('[data-equity-audit-cycle-id="expired"]').click();
+        assert.match(await card.innerText(),lang==='zh-CN'?/挂单到期 · 未成交/:/Expired · No fill/);
+        assert.match(await card.innerText(),/PLTR/);
+        await card.screenshot({path:'reports/demo-expiry-'+lang+'.png'});
         await page.click('#ai-tab-review');
         await page.evaluate(()=>{const f=document.getElementById('portfolio-archive-fold'); if(f) f.open=true;});
         const detail=page.locator('#portfolio-history > details').first();

@@ -526,11 +526,28 @@
   color: var(--neon-cyan);
 }
 
+#dash-pos-tabs .overview-pill-tab {
+  box-sizing: border-box;
+  justify-content: center;
+  white-space: nowrap;
+  min-height: 38px;
+}
+
+#dash-pos-tabs .overview-tab-count {
+  flex-shrink: 0;
+}
+
 #tab-dashboard .positions-summary-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 12px;
+}
+
+#tab-dashboard .positions-summary-grid[hidden],
+#tab-dashboard #dash-positions-stale[hidden],
+#tab-dashboard #dash-equity-items:empty {
+  display: none;
 }
 
 #tab-dashboard .positions-summary-grid .metric-tile {
@@ -907,8 +924,18 @@
   padding: 10px 12px;
   gap: 7px;
 }
+#tab-dashboard .dash-equity-decision-kv.receipt-only > :not(.dash-equity-receipt),
 #tab-dashboard .dash-equity-decision-kv[hidden] {
   display: none;
+}
+
+#tab-dashboard .dash-equity-decision-kv.receipt-only .dash-equity-receipt {
+  grid-column: 1 / -1;
+}
+
+#tab-dashboard .dash-equity-decision-kv.receipt-only strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 #tab-dashboard .decision-panes-stack[data-mode="all"] .dash-equity-decision-rationale {
@@ -975,6 +1002,16 @@
   #tab-dashboard .asset-performance-section { order: 2; }
   #tab-dashboard .overview-positions-body { max-height: none; overflow: visible; }
   #tab-dashboard .chart-container { height: 260px; }
+}
+
+@media (max-width: 768px) {
+  #tab-dashboard #dash-pos-tabs { gap: 4px; }
+  #tab-dashboard #dash-pos-tabs .overview-pill-tab {
+    flex: 1 0 auto;
+    gap: 4px;
+    padding-inline: 5px;
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 600px) {

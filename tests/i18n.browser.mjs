@@ -46,6 +46,12 @@ const livePhrase="确认启用组合正式盘实盘执行";
 const closes = [];
 const position = { symbol: 'BTC_USDT', side: 'long', positionUid: 'fixture-1', quantity: 1,
     leverage: 2, entryPrice: 100, currentPrice: 103, openValue: 50, unrealizedPnl: 3 };
+const crypto = {symbol:'SOL', side:'long', positionUid:'sol-1', leverage:1, openValue:40.2515, unrealizedPnl:7.25};
+const equities = [
+    {symbol:'AAPL', side:'short', positionUid:'aapl-1', assetClass:'us_equity', leverage:2, openValue:11.696, unrealizedPnl:-1.20},
+    {symbol:'MSFT', side:'long', positionUid:'msft-1', assetClass:'us_equity', leverage:2, openValue:8.054, unrealizedPnl:0.50},
+];
+let positionsResponse = {positions:[crypto, ...equities]};
 let closeResponse;
 let missingAsset;
 try {
@@ -122,7 +128,11 @@ try {
             return route.fulfill({json:{success:true,epoch:'fixture',executionNetwork:liveFixture?'live':'testnet',executionPhrase:liveFixture?livePhrase:'确认启用组合测试网执行',policy:{mode:liveFixture?'execute':'shadow',riskPercent:0.2,tradeLoss:1,groupLoss:3,accountLoss:8,aiLoss:4,dailyLoss:8,strategyLoss:4,marginLimit:25,leverage:2,controlledA:true,waitRecheck:true},admission:{gates:{hits:43,emitted:20,gradeRejected:3},rows:[{source:'recheck',cycles:2,calls:1,selected:1,intents:1,receipts:1,fills:0}]},executionAvailable:liveFixture,cycles}});
         }
         if (url.pathname === '/api/features') return route.fulfill({ json: { tokenizedStockModule: true } });
-        if (url.pathname === '/api/positions') return route.fulfill({ json: { success: true, positions: [position] } });
+        if (url.pathname === '/api/positions') return route.fulfill({json:{success:true, ...positionsResponse}});
+        if (url.pathname === '/api/tokenized-stock-contracts/status') return route.fulfill({json:{
+            success:true, settings:{executionMode:'live'}, session:{session:'overnight'}, restingOrders:[],
+            state:{positions:equities.map(p=>({...p,symbol:p.symbol+'USDT'}))}
+        }});
         if (url.pathname === '/api/close-position') {
             closes.push(request.postDataJSON());
             return route.fulfill({ status: closeResponse.state === 'queued' ? 202 : 200, json: closeResponse });
@@ -221,6 +231,89 @@ try {
     assert.equal(await text('#login-btn'), 'Sign out');
     assert.equal(await text('#overview-title'), 'Trading overview');
     assert.equal(await page.locator('.main-tab-btn.active').getAttribute('data-tab'), 'tab-dashboard');
+    {
+        const tabs = page.locator('#dash-pos-tabs');
+        const select = tab => tabs.locator(`[data-pos-tab="${tab}"]`).click();
+        const counts = () => tabs.locator('.overview-tab-count').allTextContents();
+        const summary = () => page.locator('#tab-dashboard .positions-summary-grid .stat-val:visible').allTextContents();
+        const symbols = () => page.locator('.overview-positions-body :is([data-dash-symbol],[data-dash-equity-symbol]):visible')
+            .evaluateAll(rows => rows.map(row => (row.dataset.dashSymbol || row.dataset.dashEquitySymbol).replace(/_?USDT$/, '')));
+        const refresh = async (rows, stale = false) => {
+            positionsResponse = {positions:rows, stale};
+            await page.evaluate(async () => {
+                await window.monitor._requestInflight.get('positions');
+                window.monitor._requestCache.delete('positions');
+                await window.monitor.loadDashboardPositionsSummary();
+            });
+        };
+        await page.waitForFunction(()=>document.getElementById('dash-equity-counts').textContent === '2 / 0');
+        await refresh([crypto, ...equities]);
+        assert.deepEqual(await counts(), ['3','1','2','0'], 'Equity module must not add positions already in the account');
+        assert.equal(await text('#overview-pnl-caption'), '3 open positions');
+        assert.deepEqual(await symbols(), ['SOL','AAPL','MSFT']);
+        assert.deepEqual(await summary(), ['3','$60.00','+$6.55']);
+        await page.setViewportSize({width:390,height:844});
+        const sizes = await tabs.locator('[data-pos-tab]').evaluateAll(items => items.map(item => ({
+            top:item.offsetTop, height:item.offsetHeight, fits:item.scrollWidth <= item.clientWidth + 1
+        })));
+        assert.ok(sizes.every(item => item.height >= 44 && item.fits && item.top === sizes[0].top),
+            'Mobile position filters must fit on one row with full touch targets');
+        await select('crypto');
+        assert.deepEqual(await symbols(), ['SOL']);
+        assert.deepEqual(await summary(), ['1','$40.25','+$7.25']);
+        await select('equity');
+        assert.deepEqual(await symbols(), ['AAPL','MSFT']);
+        assert.deepEqual(await summary(), ['2','$19.75','-$0.70']);
+        assert.equal(await text('#overview-pnl-caption'), '3 open positions');
+        await refresh([], true);
+        assert.deepEqual(await counts(), ['3','1','2','0'], 'An unavailable snapshot is not a flat account');
+        assert.equal(await page.locator('#dash-positions-stale').isVisible(), true);
+        await select('crypto');
+        assert.deepEqual(await summary(), ['1','$40.25','+$7.25']);
+        assert.equal(await page.locator('#dash-positions-stale').isVisible(), true);
+        await select('orders');
+        assert.deepEqual(await summary(), []);
+        assert.deepEqual(await symbols(), []);
+        await page.evaluate(() => window.DashboardOverview.syncOpenOrders([
+            {symbol:'ETH', side:'long', price:1800, orderType:'LIMIT', tif:'gtx'}
+        ]));
+        assert.deepEqual(await counts(), ['3','1','2','1']);
+        assert.equal(await text('#dash-resting-orders-list .dash-resting-sym'), 'ETH');
+        await page.evaluate(() => window.DashboardOverview.syncOpenOrders([]));
+        await select('crypto');
+        await refresh(equities);
+        assert.equal(await page.locator('#dash-positions-stale').isVisible(), false);
+        assert.deepEqual(await counts(), ['2','0','2','0']);
+        assert.deepEqual(await summary(), ['0','$0.00','+$0.00']);
+        assert.deepEqual(await symbols(), []);
+        assert.equal(await text('#dash-position-list .dashboard-empty'), 'No open positions');
+        // The independent equity snapshot is still non-empty. An empty account must win.
+        await refresh([]);
+        await select('all');
+        assert.deepEqual(await counts(), ['0','0','0','0']);
+        assert.deepEqual(await symbols(), []);
+        assert.equal(await text('#dash-equity-counts'), '0 / 0');
+        assert.equal(await text('#overview-pnl-caption'), 'Open positions');
+        // Keep distinct logical positions, apply the asset filter before ranking, and sum beyond the top three.
+        await refresh([
+            {...equities[0], assetClass:undefined, source:'us_equity', unrealizedPnl:100},
+            {...equities[1], assetClass:undefined, riskProfile:'us_equity', unrealizedPnl:200},
+            crypto, {...crypto,positionUid:'sol-2',unrealizedPnl:-6},
+            position, {...position,symbol:'ETH',positionUid:'eth-1',unrealizedPnl:-1}
+        ]);
+        await select('crypto');
+        assert.deepEqual(await counts(), ['6','4','2','0']);
+        assert.deepEqual(await symbols(), ['SOL','SOL','BTC']);
+        assert.deepEqual(await summary(), ['4','$180.50','+$3.25']);
+        assert.match(await text('#dash-position-list [data-open-portfolio-all]'), /1 more/);
+        await account.evaluate(el => {el.value='zh-CN'; el.dispatchEvent(new Event('change'));});
+        assert.equal(await text('#overview-pnl-caption'), '6 笔当前未平仓');
+        assert.deepEqual(await counts(), ['6','4','2','0']);
+        assert.deepEqual(await summary(), ['4','$180.50','+$3.25']);
+        await account.evaluate(el => {el.value='en-US'; el.dispatchEvent(new Event('change'));});
+        await select('all');
+        await refresh([position]);
+    }
     for (const width of [1400, 1280, 1181, 1025, 1024, 360]) {
         await page.setViewportSize({ width, height: 740 });
         const clipped = await page.locator('.main-tab-btn:visible').evaluateAll(buttons =>
@@ -580,6 +673,7 @@ try {
     assert(await confirmation.isDisabled());
     await page.click('#login-btn');
     await password.waitFor();
+    assert.equal(await page.locator('#dash-position-list [data-dash-symbol]').count(), 0, 'Sign out must clear dashboard positions');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), null);
     assert.deepEqual(logins, [{ password: 'wrong' }, { password: 'valid' }]);
     assert.deepEqual(writes, ['/api/login', '/api/login', ...Array(6).fill('/api/close-position'), ...Array(2).fill('/api/decision-dispatch/portfolio'), '/api/logout']);
