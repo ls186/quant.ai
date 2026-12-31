@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import {
+	compareRegimeAdx,
 	calculateIndicators,
 	computeEffectiveCandleVolume,
 } from "../../src/tools/trading/marketData";
 import {
+	previewEntryWindow,
 	classifyExecutionMarketGate,
 	resolveIndicatorVolumeRatio,
 } from "../../src/tools/trading/tradeExecution";
+
+import type { GateDiagnostics } from "../../src/portfolio/gateStudy";
+import { computeWilderAdx14 } from "../../src/quant/regimeQuality";
 
 const BAR_15M = 900_000;
 const BASE_OPEN = Date.UTC(2026, 11, 25, 10, 0, 0);
@@ -53,6 +58,46 @@ function makeCandles(
 }
 
 async function run() {
+	{
+		const bars = makeCandles(Array(60).fill(100)) as any[];
+		const now = BASE_OPEN + 60 * BAR_15M;
+		const hourly = makeCandles(Array(120).fill(100), {startOpenMs:now-120*3600000, durationMs:3600000});
+		const first = bars.map((b,i) => {
+			const c = i<43 ? 100+i*0.4 : 117-(i-43)*0.8;
+			return {...b, o:c+0.01,h:c+0.5,l:c-0.5,c};
+		});
+		const ind = calculateIndicators(first);
+		const compare = compareRegimeAdx(first, now, ind.adx14!, 0.04, 40, 0.02)!;
+		assert.equal(compare.dx14, ind.adx14);
+		assert.equal(compare.wilder14, computeWilderAdx14(first));
+		assert.notEqual(compare.dx14, compare.wilder14);
+		for(const divisor of [1,1000]) {
+			const legacy=first.map(b=>[b.t/divisor,b.v,b.c,b.h,b.l,b.o]);
+			assert.deepEqual(compareRegimeAdx(legacy,now,ind.adx14!,0.04,40,0.02),compare);
+		}
+		assert.equal(compareRegimeAdx(first.slice(0,28),now,20,0.04,40,0.02),null);
+		assert.equal(compareRegimeAdx(first.slice(1),now-2*BAR_15M,20,0.04,40,0.02),null);
+		assert.equal(compareRegimeAdx(first.filter((_,i)=>i!==15),now,20,0.04,40,0.02),null);
+		const replay = (scale:number) => {
+			const m=first.map(b=>({...b,o:b.o*scale,h:b.h*scale,l:b.l*scale,c:b.c*scale}));
+			const study: GateDiagnostics = {};
+			const live = previewEntryWindow(m,hourly,now,"long",study);
+			assert.equal(live,previewEntryWindow(m,hourly,now,"long"));
+			assert.equal(live,study.macd!.live==="wait" ? "entry_window_wait" : null);
+			return study.macd!;
+		};
+		const small = replay(0.001), big = replay(1);
+		assert.ok(Math.abs(small.relativePct-big.relativePct)<1e-9);
+		assert.equal(small.normalized,big.normalized);
+		assert.equal(small.live,"wait");
+		assert.equal(big.live,"degraded");
+		assert.equal(small.normalized,"degraded");
+		const future = {...first.at(-1),t:now+BAR_15M};
+		const sample: GateDiagnostics = {};
+		previewEntryWindow([...first,future],hourly,now,"long",sample);
+		assert.equal(sample.macd,null,"ignore future/misaligned samples in research");
+	}
+
 	// 1. Live 19:15:51 scenario: 51s into a new 15m bar, raw volume is 0.001x avg,
 	//    while previous completed 15m bar had healthy 1.0x volume.
 	{

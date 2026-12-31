@@ -1,5 +1,6 @@
 import {signalBatch} from "../scanner/portfolioSignals";
-import type { Client } from "@libsql/client";
+import type { Client, Row } from "@libsql/client";
+import { digest } from "./policy";
 import type { IExchangeClient } from "../services/exchangeClient";
 import {readSnapshots} from "../database/portfolioArchive";
 import type { Proposal } from "./planner";
@@ -8,6 +9,7 @@ import { initPortfolio } from "./store";
 import type { PortfolioSnapshot } from "./snapshot";
 
 export type WaitWindow = {
+	kind?: "entry_window";
 	parent: string;
 	symbol: string;
 	side: "long" | "short";
@@ -36,14 +38,44 @@ export function waitWindow(s: PortfolioSnapshot, plan: Proposal, now: number, in
 		high:side === "long" ? (entry+low)/2 : high};
 }
 
-export async function resolveRecheck(db: Pick<Client,"execute">, environment:string, epoch:string, parent:string, now:number, minutes:number) {
+// A model-free skip can only request a fresh assessment after the next close.
+// It carries no model intent or scanner authorization. Never reuse a hard block,
+// an execution timing cooldown, or experimental ADX/MACD evidence as a trigger.
+function entryGateWindow(row: Row, s: PortfolioSnapshot, now: number, minutes: number, gap: number): WaitWindow | null {
+	const observed = Number(row.updated);
+	const bar = 900_000;
+	if (row.proposal != null || row.status !== "reviewed" || row.reason !== "no_eligible_entry" ||
+		row.mode !== "execute" || s.policy.mode !== "execute" || !s.policy.waitRecheck || s.policy.trigger === "event" ||
+		s.signalBatch || s.reviewSignals || s.recheck || !/^\d+$/.test(s.cycle) || s.blocks.length ||
+		s.holdings.some(h => h.manageable) || s.orders.some(o => o.owner === "ai" && o.status === "resting") ||
+		s.candidates.some(c => c.budget.ok) || !s.gateObservations?.length ||
+		![observed, now, minutes, gap].every(Number.isSafeInteger) || minutes < 1 || gap <= minutes ||
+		observed < s.asOf || observed >= s.expiresAt || row.as_of !== s.asOf || row.cycle !== s.cycle ||
+		row.id !== s.snapshotId || row.environment !== s.environment || row.epoch !== s.epoch) return null;
+	const nextClose = (Math.floor(observed / bar) + 1) * bar;
+	const interval = Math.max(5,minutes) * 60_000;
+	const until = Math.min(nextClose + bar, s.asOf + gap*60_000 - interval);
+	if (now < Math.max(nextClose + 2000, s.asOf + interval) || now >= until) return null;
+	const {snapshotId, ...body} = s;
+	if (digest(body) !== snapshotId || digest(s.policy) !== s.policyHash) return null;
+	const first = s.gateObservations.find(o => o.reason === "entry_window_wait");
+	if (!first || !s.allowed.includes(first.symbol) ||
+		!s.excluded.some(x => x.symbol === first.symbol && x.reason === first.reason)) return null;
+	const {symbol,side,entry,range:[low,high]} = first;
+	if ((side !== "long" && side !== "short") || ![low,entry,high].every(Number.isFinite) ||
+		!(low > 0 && low < entry && entry < high)) return null;
+	return {kind:"entry_window",parent:snapshotId,symbol,side,low,high,until};
+}
+
+export async function resolveRecheck(db: Pick<Client,"execute">, environment:string, epoch:string, parent:string, now:number, minutes:number, gapMinutes=0) {
 	const row = (await db.execute({
 		sql:"SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' ORDER BY as_of DESC LIMIT 1",
 		args:[environment,epoch],
 	})).rows[0];
-	if (!row || row.id !== parent || !["reviewed","shadow"].includes(String(row.status)) || !row.proposal) throw Error("stale_wait");
+	if (!row || row.id !== parent || !["reviewed","shadow"].includes(String(row.status))) throw Error("stale_wait");
 	const [s] = await readSnapshots(db,[row]);
-	const window = waitWindow(s,JSON.parse(String(row.proposal)),now,minutes);
+	const window = row.proposal ? waitWindow(s,JSON.parse(String(row.proposal)),now,minutes)
+		: entryGateWindow(row,s,now,minutes,gapMinutes);
 	if (!window || window.parent !== parent) throw Error("stale_wait");
 	return window;
 }
@@ -61,18 +93,21 @@ export async function dueReview(
 	await initPortfolio(db);
 	const row = (
 		await db.execute({
-			sql: `SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' AND cycle NOT LIKE 'recheck-%' AND proposal IS NOT NULL ORDER BY as_of DESC LIMIT 1`,
+			sql: `SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' AND cycle NOT LIKE 'recheck-%' AND (proposal IS NOT NULL OR (mode='execute' AND status='reviewed' AND reason='no_eligible_entry')) ORDER BY as_of DESC LIMIT 1`,
 			args: [environment, epoch],
 		})
 	).rows[0];
 	if (!row || now - Number(row.as_of) < 60000) return null;
 	const [s] = await readSnapshots(db,[row]);
-	const plan = JSON.parse(String(row.proposal)) as Proposal;
+	const plan = row.proposal ? JSON.parse(String(row.proposal)) as Proposal : null;
+	const gateWindow = !plan && entryGateWindow(row,s,now,intervalMinutes,gapMinutes);
+	if (!plan && !gateWindow) return null;
 	const due = new Set<string>();
 	if (gapMinutes > 0 && now - s.asOf >= gapMinutes * 60000) {
 		for (const h of s.holdings) if (h.manageable) due.add(h.symbol);
 	}
-	const window = !due.size && gapMinutes > 0 && ["reviewed","shadow"].includes(String(row.status)) ? waitWindow(s,plan,now,intervalMinutes) : null;
+	const window = gateWindow || (plan && !due.size && gapMinutes > 0 && ["reviewed","shadow"].includes(String(row.status))
+		? waitWindow(s,plan,now,intervalMinutes) : null);
 	const key = (window ? "portfolio-recheck:" : "portfolio-review:") + s.snapshotId;
 	if ((await db.execute({sql:"SELECT 1 FROM system_config WHERE key=?",args:[key]})).rows.length) return null;
 	if (window) {
@@ -84,7 +119,7 @@ export async function dueReview(
 			((ask-bid)*20000)/(ask+bid) <= s.policy.maxSpreadBps)) return null;
 		// Only the dispatch transaction can consume this wakeup.
 		return {recheckOf:window.parent};
-	} else if (!s.policy.waitRecheck && now - s.asOf < 3600000) {
+	} else if (plan && !s.policy.waitRecheck && now - s.asOf < 3600000) {
 		for (const w of plan.choices.filter((w) => w.action === "wait")) {
 			const c = s.candidates.find(
 				(c) => c.ruleId === w.ruleId && c.id === w.candidateId,

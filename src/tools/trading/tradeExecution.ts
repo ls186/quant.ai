@@ -25,6 +25,7 @@ import {resolveOpenStructureExit} from '../../quant/openStructureExit';
 import {captureQuantOrderBudget,observeQuantFilledBudget,type QuantOrderBudget} from '../../quant/orderBudget';
 import { QuantEntryBlockedError, quantLiquidityBlockResult } from "../../quant/entryGuard";
 import { recordPositionCycleTransitionFeedback } from "../../utils/positionCycleTransitionFeedback";
+import { alignedPreviewOpen, type GateDiagnostics } from "../../portfolio/gateStudy";
 import { entryWindowCandles, entryWindowWait } from "../../utils/entryWindowCandles";
 import { evaluateBreakoutRetest } from "../../utils/breakoutRetest";
 import { calculateCloseSizePlan } from "../../utils/closeSizePlan";
@@ -1456,7 +1457,8 @@ function entryBand(bars15m: any[], bars1h: any[]) {
   const flatBand = Math.abs(bandSlopePercent) < 0.25;
   const macdNearZero = macd15mAbs < 0.25;
   const superNarrow = (bbWidthPercent < 0.6) && (Math.abs(bandSlopePercent) < 0.15) && (macd15mAbs < 0.1);
-  return { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow };
+  return { bbWidthPercent, bandSlopePercent, upTrend1h, downTrend1h, narrowWidth, flatBand, macdNearZero, superNarrow,
+    macd15mAbs, reference: closes15m.at(-1) ?? 0, samples: closes15m.length };
 }
 
 function entryConfirmation(bars15m: any[], bars1h: any[], windowTime: number,
@@ -1603,10 +1605,11 @@ async function chopHighScoreMin() {
 }
 
 // Advisory only. Submission repeats the full risk check against a fresh quote.
-export async function portfolioMarketGate(symbol: string, side: "long" | "short", amountUsdt: number, leverage: number) {
+export async function portfolioMarketGate(symbol: string, side: "long" | "short", amountUsdt: number, leverage: number,
+  study?: GateDiagnostics) {
   const warnings: string[] = [];
   const result = await checkExecutionMarketGate({
-    source: "llm", symbol, side, riskProfile: "medium_term", portfolioPreview: true,
+    source: "llm", symbol, side, riskProfile: "medium_term", portfolioPreview: true, study,
     base: { symbol, side, amountUsdt, leverage, warnings }, activePositionsCount: 0,
   });
   if (warnings.length) return "check_failed";
@@ -1617,15 +1620,43 @@ export async function portfolioMarketGate(symbol: string, side: "long" | "short"
   const [m, h] = await Promise.all([
     client.getFuturesCandles(contract, "15m", 60), client.getFuturesCandles(contract, "1h", 120),
   ]);
+  return previewEntryWindow(m, h, now, side, study);
+}
+
+export function previewEntryWindow(m: any[], h: any[], now: number, side: "long" | "short", study?: GateDiagnostics) {
   const band = entryBand(m, h);
-  if (band.superNarrow && !(side === "long" ? band.upTrend1h : band.downTrend1h)) return "entry_window_wait";
-  const window = entryConfirmation(m, h, now, side, false, band.narrowWidth || band.macdNearZero,
-    POSITION_PROFILES.medium_term.entryGate.minConfirmationChecks);
-  return window.allEntryChecksOk || window.allowDegraded ? null : "entry_window_wait";
+  const evaluate = (nearZero: boolean, superNarrow: boolean) => {
+    if (superNarrow && !(side === "long" ? band.upTrend1h : band.downTrend1h)) return "wait";
+    const window = entryConfirmation(m, h, now, side, false, band.narrowWidth || nearZero,
+      POSITION_PROFILES.medium_term.entryGate.minConfirmationChecks);
+    return window.allEntryChecksOk ? "strong" : window.allowDegraded ? "degraded" : "wait";
+  };
+  const live = evaluate(band.macdNearZero, band.superNarrow);
+  if (study) {
+    // Replay the SAME window with |EMA12-EMA26|/price expressed in percentage points.
+    // The 0.25% / 0.10% cutoffs are experimental. They cannot change the actual result.
+    study.macd = null;
+    try {
+      const { reference, macd15mAbs: absolute, bbWidthPercent, bandSlopePercent } = band;
+      const relativePct = absolute / reference * 100;
+      const bandOpen = alignedPreviewOpen(m, now, 900_000);
+      if (bandOpen && alignedPreviewOpen(h, now, 3_600_000) && reference > 0 && Number.isFinite(relativePct) &&
+          band.samples >= 26 && band.samples === m.length) {
+        const normalized = evaluate(relativePct < 0.25,
+          bbWidthPercent < 0.6 && Math.abs(bandSlopePercent) < 0.15 && relativePct < 0.1);
+        study.macd = {asOf:now, bandOpen, confirmedThrough:Math.floor(now/900_000)*900_000,
+          absolute, reference, relativePct, live, normalized};
+      }
+    } catch {
+      // A skipped live confirmation (super-narrow) may lack valid history for replay.
+    }
+  }
+  return live === "wait" ? "entry_window_wait" : null;
 }
 
 async function checkExecutionMarketGate(params: {
   portfolioPreview?: boolean;
+  study?: GateDiagnostics;
   source?: "llm" | "scanner" | "manual";
   symbol: string;
   side: "long" | "short";
@@ -1667,7 +1698,7 @@ async function checkExecutionMarketGate(params: {
     let regimeRes = params.source === "scanner" ? undefined : params.executionContext?.regimeResult;
     if (!regimeRes) {
       recordOpenContextRequest(params.executionContext, "regime");
-      regimeRes = await mdMod.getMarketRegime(params.symbol, params.source === "scanner" ? "scanner" : "execution");
+      regimeRes = await mdMod.getMarketRegime(params.symbol, params.source === "scanner" ? "scanner" : "execution", params.study);
       if (params.executionContext) params.executionContext.regimeResult = regimeRes;
     }
     const regime = String(regimeRes?.regime || "chop");
