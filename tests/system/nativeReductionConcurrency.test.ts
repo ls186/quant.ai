@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { createClient } from "@libsql/client";
+import { createClient } from "../../src/database/runtimeClient";
+import { ensureDatabaseWal } from "../../src/database/wal";
 import { CREATE_TABLES_SQL } from "../../src/database/schema";
 import { initQuantStorage } from "../../src/quant/storage";
 import { bindRuntimeOwner, quantEnvironment } from "../../src/quant/environment";
@@ -20,7 +21,8 @@ process.env.TRADING_ACCOUNT_ID = "offline-nativeReductionConcurrency";
 const [role,dir] = process.argv.slice(2);
 const root = dir || mkdtempSync(join(tmpdir(),"leg-concurrency-"));
 const venues = ["gate","binance","okx"];
-const connect = (name:string) => createClient({url:"file:"+join(root,name+".db").replaceAll("\\","/")});
+const databaseUrl = (name: string) => `file:${join(root, `${name}.db`).replaceAll("\\", "/")}`;
+const connect = (name: string) => createClient({ url: databaseUrl(name) });
 const contract = "BTC_USDT";
 const leg = {symbol:"BTC",positionUid:"btc",side:"long" as const,entryId:"101",haltReason:"native_stop_failed:BTC"};
 const waitFor = async (path:string) => {
@@ -40,7 +42,11 @@ const child = (task:string) => new Promise<void>((resolve,reject)=>{
 if (!role) {
   for (const name of [...venues,"stale","crash","sent","renew","protected"]) {
     process.env.EXCHANGE=venues.includes(name)?name:"gate";
+    // Match startup and the order journal's reconnect-on-BUSY client. The raw
+    // driver can report a successful retry while a fresh reader sees "submitted".
+    await ensureDatabaseWal(databaseUrl(name));
     const db=connect(name);
+    assert.equal((await db.execute("PRAGMA journal_mode")).rows[0].journal_mode, "wal");
     await db.executeMultiple(CREATE_TABLES_SQL);
     await bindRuntimeOwner(db);
     await initQuantStorage(db);
@@ -54,7 +60,10 @@ if (!role) {
   await Promise.all([child("a"),child("b")]);
   for (const name of venues) {
     const db=connect(name);
-    assert.deepEqual((await pendingQuantOrders(db)).map(o=>o.status),["uncertain"]);
+    const pending = await pendingQuantOrders(db);
+    assert.deepEqual(pending.map(o=>o.status),["uncertain"]);
+    assert.equal(pending[0].last_error, "lost receipt");
+    assert.equal(readFileSync(join(root, `${name}.sent`), "utf8").trim().split("\n").length, 1);
     assert(existsSync(join(root,name+".a")) && existsSync(join(root,name+".b")));
     db.close();
   }
@@ -87,7 +96,6 @@ if (!role) {
   for(const name of names) {
     process.env.EXCHANGE=venues.includes(name)?name:"gate";
     const db=connect(name), env=quantEnvironment().id, key=join(root,name);
-    await db.execute("PRAGMA busy_timeout=5000");
     const position=(await db.execute("SELECT * FROM positions")).rows[0];
     let covered=role==="restore";
     const client:any={
